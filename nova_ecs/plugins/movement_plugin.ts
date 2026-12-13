@@ -437,6 +437,31 @@ export function copyMovementState(state: MovementState): MovementState {
     };
 }
 
+export function copyMovementStateInto(dst: MovementState, src: MovementState): void {
+    (dst.position as { x: number; y: number }).x = src.position.x;
+    (dst.position as { x: number; y: number }).y = src.position.y;
+    (dst.velocity as { x: number; y: number }).x = src.velocity.x;
+    (dst.velocity as { x: number; y: number }).y = src.velocity.y;
+    (dst.rotation as { angle: number }).angle = src.rotation.angle;
+    dst.turning = src.turning;
+    dst.turnBack = src.turnBack;
+    dst.accelerating = src.accelerating;
+    if (src.turnTo instanceof Angle) {
+        if (dst.turnTo instanceof Angle) {
+            (dst.turnTo as { angle: number }).angle = src.turnTo.angle;
+        } else {
+            dst.turnTo = new Angle(src.turnTo.angle);
+        }
+    } else {
+        dst.turnTo = src.turnTo;
+    }
+    if (src.targetSpeed === undefined) {
+        delete dst.targetSpeed;
+    } else {
+        dst.targetSpeed = src.targetSpeed;
+    }
+}
+
 export function queueRemoteMovementSnapshot(
     presentation: RemoteMovementPresentation,
     state: MovementState,
@@ -444,21 +469,54 @@ export function queueRemoteMovementSnapshot(
     sequence?: number,
 ): void {
     presentation.revision = (presentation.revision ?? 0) + 1;
+    const snapshots = presentation.snapshots;
+    const last = snapshots.length > 0 ? snapshots[snapshots.length - 1] : undefined;
+    if (!last || (serverTime > last.serverTime
+        && (sequence === undefined || last.sequence === undefined
+            || sequence > last.sequence))) {
+        // Common in-order append: avoid O(N) scan and O(N log N) sort.
+        let snapshot: MovementSnapshot;
+        if (snapshots.length >= 24) {
+            // Recycle the evicted oldest snapshot to avoid 5 allocations per tick.
+            const recycled = snapshots.shift()! as {
+                state: MovementState;
+                serverTime: number;
+                sequence?: number;
+            };
+            copyMovementStateInto(recycled.state, state);
+            recycled.serverTime = serverTime;
+            recycled.sequence = sequence;
+            snapshot = recycled;
+        } else {
+            snapshot = {
+                state: copyMovementState(state),
+                serverTime,
+                sequence,
+            };
+        }
+        snapshots.push(snapshot);
+        return;
+    }
     const snapshot = {
         state: copyMovementState(state),
         serverTime,
         sequence,
     };
-    const existing = presentation.snapshots.findIndex(
-        candidate => (sequence !== undefined
-            && candidate.sequence === sequence)
-            || candidate.serverTime === serverTime);
-    if (existing >= 0) {
-        presentation.snapshots[existing] = snapshot;
-    } else {
-        presentation.snapshots.push(snapshot);
+    let existing = -1;
+    for (let i = 0; i < snapshots.length; i++) {
+        const candidate = snapshots[i];
+        if ((sequence !== undefined && candidate.sequence === sequence)
+            || candidate.serverTime === serverTime) {
+            existing = i;
+            break;
+        }
     }
-    presentation.snapshots.sort((a, b) => {
+    if (existing >= 0) {
+        snapshots[existing] = snapshot;
+    } else {
+        snapshots.push(snapshot);
+    }
+    snapshots.sort((a, b) => {
         if (a.sequence !== undefined && b.sequence !== undefined
             && a.sequence !== b.sequence) {
             return a.sequence - b.sequence;
@@ -467,8 +525,8 @@ export function queueRemoteMovementSnapshot(
     });
     // Reordered packets older than the retained interpolation window cannot
     // affect presentation and should not grow the component indefinitely.
-    if (presentation.snapshots.length > 24) {
-        presentation.snapshots.splice(0, presentation.snapshots.length - 24);
+    if (snapshots.length > 24) {
+        snapshots.splice(0, snapshots.length - 24);
     }
 }
 
@@ -478,55 +536,90 @@ export function queueGuidanceTargetSnapshot(
     serverTime: number,
     sequence?: number,
 ): void {
+    const snapshots = track.snapshots;
+    const last = snapshots.length > 0 ? snapshots[snapshots.length - 1] : undefined;
+    if (!last || (serverTime > last.serverTime
+        && (sequence === undefined || last.sequence === undefined
+            || sequence > last.sequence))) {
+        // Common in-order append (every frame for local recording): avoid
+        // sort/scan/filter and recycle expired snapshots in-place.
+        let drop = 0;
+        const cutoff = serverTime - 4000;
+        while (drop < snapshots.length && snapshots[drop].serverTime <= cutoff) {
+            drop++;
+        }
+        if (snapshots.length - drop >= 64) {
+            drop = snapshots.length - 63;
+        }
+        let snapshot: MovementSnapshot;
+        if (drop > 0) {
+            const recycled = snapshots[0] as {
+                state: MovementState;
+                serverTime: number;
+                sequence?: number;
+            };
+            if (drop === 1) {
+                snapshots.shift();
+            } else {
+                snapshots.splice(0, drop);
+            }
+            copyMovementStateInto(recycled.state, state);
+            recycled.serverTime = serverTime;
+            recycled.sequence = sequence;
+            snapshot = recycled;
+        } else {
+            snapshot = {
+                state: copyMovementState(state),
+                serverTime,
+                sequence,
+            };
+        }
+        snapshots.push(snapshot);
+        return;
+    }
     const snapshot = {
         state: copyMovementState(state),
         serverTime,
         sequence,
     };
-    const last = track.snapshots.at(-1);
-    if (!last || (serverTime > last.serverTime
-        && (sequence === undefined || last.sequence === undefined
-            || sequence > last.sequence))) {
-        // Common in-order append (every frame for local recording): avoid
-        // the sort/scan/filter below.
-        track.snapshots.push(snapshot);
-        let drop = 0;
-        while (drop < track.snapshots.length - 1
-            && track.snapshots[drop].serverTime <= serverTime - 4000) {
-            drop++;
-        }
-        if (track.snapshots.length - drop > 64) {
-            drop = track.snapshots.length - 64;
-        }
-        if (drop > 0) track.snapshots.splice(0, drop);
-        return;
-    }
-    const existing = track.snapshots.findIndex(
+    const existing = snapshots.findIndex(
         candidate => (sequence !== undefined
             && candidate.sequence === sequence)
             || candidate.serverTime === serverTime);
     if (existing >= 0) {
-        track.snapshots[existing] = snapshot;
+        snapshots[existing] = snapshot;
     } else {
-        track.snapshots.push(snapshot);
+        snapshots.push(snapshot);
     }
-    track.snapshots.sort((a, b) => {
+    snapshots.sort((a, b) => {
         if (a.sequence !== undefined && b.sequence !== undefined
             && a.sequence !== b.sequence) {
             return a.sequence - b.sequence;
         }
         return a.serverTime - b.serverTime;
     });
-    const latestServerTime = Math.max(
-        ...track.snapshots.map(snapshot => snapshot.serverTime));
-    track.snapshots = track.snapshots.filter(snapshot =>
-        snapshot.serverTime > latestServerTime - 4000);
-    if (track.snapshots.length > 64) {
-        track.snapshots.splice(0, track.snapshots.length - 64);
+    let latestServerTime = -Infinity;
+    for (let i = 0; i < snapshots.length; i++) {
+        if (snapshots[i].serverTime > latestServerTime) {
+            latestServerTime = snapshots[i].serverTime;
+        }
+    }
+    const minTime = latestServerTime - 4000;
+    let write = 0;
+    for (let i = 0; i < snapshots.length; i++) {
+        if (snapshots[i].serverTime > minTime) {
+            snapshots[write++] = snapshots[i];
+        }
+    }
+    snapshots.length = write;
+    if (snapshots.length > 64) {
+        snapshots.splice(0, snapshots.length - 64);
     }
 }
 
 const WORLD_PERIOD = BOUNDARY * 2;
+const TWO_PI = 2 * Math.PI;
+const ZERO_CORRECTION = new Vector(0, 0);
 
 function shortestWrappedDelta(from: number, to: number): number {
     let delta = to - from;
@@ -536,6 +629,14 @@ function shortestWrappedDelta(from: number, to: number): number {
         delta += WORLD_PERIOD;
     }
     return delta;
+}
+
+function wrapAngleDiff(fromAngle: number, toAngle: number): number {
+    let diff = ((toAngle - fromAngle) % TWO_PI + TWO_PI) % TWO_PI;
+    if (diff >= Math.PI) {
+        diff -= TWO_PI;
+    }
+    return diff;
 }
 
 function interpolateMovementState(
@@ -551,7 +652,7 @@ function interpolateMovementState(
         return copyMovementState(after);
     }
     const inverse = 1 - amount;
-    const rotationDelta = before.rotation.distanceTo(after.rotation).angle;
+    const rotationDelta = wrapAngleDiff(before.rotation.angle, after.rotation.angle);
     const discrete = amount < 1 ? before : after;
     return {
         position: new Position(
@@ -562,7 +663,7 @@ function interpolateMovementState(
             before.velocity.x * inverse + after.velocity.x * amount,
             before.velocity.y * inverse + after.velocity.y * amount,
         ),
-        rotation: before.rotation.add(rotationDelta * amount),
+        rotation: new Angle(before.rotation.angle + rotationDelta * amount),
         turning: discrete.turning,
         turnBack: discrete.turnBack,
         accelerating: discrete.accelerating,
@@ -572,6 +673,47 @@ function interpolateMovementState(
             ? discrete.targetSpeed
             : before.targetSpeed * inverse + after.targetSpeed * amount,
     };
+}
+
+const stepTimeScratch: Time = {
+    time: 0,
+    delta_s: 0,
+    delta_ms: 0,
+    frame: 0,
+};
+
+/**
+ * Advance `state` in place by `delta_s` seconds (in 1/60s sub-steps).
+ * Callers that own a scratch `MovementState` (such as input prediction replay)
+ * avoid redundant `copyMovementState` allocations per sub-command.
+ */
+export function advanceMovementStateInPlace(
+    state: MovementState,
+    physics: MovementPhysics,
+    delta_s: number,
+    entities: EntityMap,
+    onStep?: (
+        state: MovementState,
+        stepSeconds: number,
+        elapsedSeconds: number,
+    ) => void,
+): MovementState {
+    let remaining = Math.max(0, delta_s);
+    let elapsed = 0;
+    while (remaining > 0) {
+        const step = Math.min(remaining, 1 / 60);
+        stepTimeScratch.delta_s = step;
+        stepTimeScratch.delta_ms = step * 1000;
+        onStep?.(state, step, elapsed);
+        if (physics.movementType === MovementType.INERTIAL) {
+            inertialControls(state, physics, stepTimeScratch, entities);
+        } else if (physics.movementType === MovementType.INERTIALESS) {
+            inertialessControls(state, physics, stepTimeScratch, entities);
+        }
+        remaining -= step;
+        elapsed += step;
+    }
+    return state;
 }
 
 export function advanceMovementState(
@@ -585,27 +727,13 @@ export function advanceMovementState(
         elapsedSeconds: number,
     ) => void,
 ): MovementState {
-    const advanced = copyMovementState(state);
-    let remaining = Math.max(0, delta_s);
-    let elapsed = 0;
-    while (remaining > 0) {
-        const step = Math.min(remaining, 1 / 60);
-        const time: Time = {
-            time: 0,
-            delta_s: step,
-            delta_ms: step * 1000,
-            frame: 0,
-        };
-        onStep?.(advanced, step, elapsed);
-        if (physics.movementType === MovementType.INERTIAL) {
-            inertialControls(advanced, physics, time, entities);
-        } else if (physics.movementType === MovementType.INERTIALESS) {
-            inertialessControls(advanced, physics, time, entities);
-        }
-        remaining -= step;
-        elapsed += step;
-    }
-    return advanced;
+    return advanceMovementStateInPlace(
+        copyMovementState(state),
+        physics,
+        delta_s,
+        entities,
+        onStep,
+    );
 }
 
 export function sampleRemoteMovement(
@@ -618,11 +746,17 @@ export function sampleRemoteMovement(
     // Buffers retain capture timestamps, so clock refinement cannot leave half
     // the history on an obsolete offset or collapse a relayed pose's age.
     renderTime -= presentation.clock?.offset ?? 0;
-    if (snapshots.length === 0) {
+    const len = snapshots.length;
+    if (len === 0) {
         return;
     }
-    const afterIndex = snapshots.findIndex(
-        snapshot => snapshot.serverTime >= renderTime);
+    let afterIndex = -1;
+    for (let i = 0; i < len; i++) {
+        if (snapshots[i].serverTime >= renderTime) {
+            afterIndex = i;
+            break;
+        }
+    }
     if (afterIndex === 0) {
         return copyMovementState(snapshots[0].state);
     }
@@ -635,7 +769,7 @@ export function sampleRemoteMovement(
                 (renderTime - before.serverTime) / span));
         return interpolateMovementState(before.state, after.state, amount);
     }
-    const latest = snapshots[snapshots.length - 1];
+    const latest = snapshots[len - 1];
     const extrapolationMs = Math.min(
         REMOTE_MAX_EXTRAPOLATION_MS,
         Math.max(0, renderTime - latest.serverTime),
@@ -644,6 +778,13 @@ export function sampleRemoteMovement(
         latest.state, physics, extrapolationMs / 1000, entities);
 }
 
+const DEFAULT_GUIDANCE_PHYSICS: MovementPhysics = {
+    acceleration: 0,
+    maxVelocity: Infinity,
+    turnRate: 0,
+    movementType: MovementType.INERTIAL,
+};
+
 export function sampleGuidanceTarget(
     targetEntity: Entity,
     atTime: number,
@@ -651,12 +792,7 @@ export function sampleGuidanceTarget(
 ): MovementState | undefined {
     const movement = targetEntity.components.get(MovementStateComponent);
     const physics = targetEntity.components.get(MovementPhysicsComponent)
-        ?? {
-            acceleration: 0,
-            maxVelocity: Infinity,
-            turnRate: 0,
-            movementType: MovementType.INERTIAL,
-        };
+        ?? DEFAULT_GUIDANCE_PHYSICS;
     // Guidance needs older history than the low-latency visual buffer retains.
     const track = targetEntity.components.get(GuidanceTargetTrackComponent);
     if (track?.snapshots.length) {
@@ -669,6 +805,13 @@ export function sampleGuidanceTarget(
     }
     return movement ? copyMovementState(movement) : undefined;
 }
+
+const playbackTimeScratch: Time = {
+    time: 0,
+    delta_s: 0,
+    delta_ms: 0,
+    frame: 0,
+};
 
 export const MovementSystem = new System({
     name: 'movement',
@@ -689,19 +832,17 @@ export const MovementSystem = new System({
         if (playback) {
             const dt_s = Math.max(0, playback.deltaMs / 1000);
             if (dt_s <= 1 / 30) {
-                const playbackTime: Time = {
-                    time: time.time,
-                    delta_s: dt_s,
-                    delta_ms: playback.deltaMs,
-                    frame: time.frame,
-                };
+                playbackTimeScratch.time = time.time;
+                playbackTimeScratch.delta_s = dt_s;
+                playbackTimeScratch.delta_ms = playback.deltaMs;
+                playbackTimeScratch.frame = time.frame;
                 if (physics.movementType === MovementType.INERTIAL) {
-                    inertialControls(state, physics, playbackTime, entities);
+                    inertialControls(state, physics, playbackTimeScratch, entities);
                 } else if (physics.movementType === MovementType.INERTIALESS) {
-                    inertialessControls(state, physics, playbackTime, entities);
+                    inertialessControls(state, physics, playbackTimeScratch, entities);
                 }
             } else {
-                Object.assign(state, advanceMovementState(state, physics, dt_s, entities));
+                advanceMovementStateInPlace(state, physics, dt_s, entities);
             }
         } else if (physics.movementType === MovementType.INERTIAL) {
             inertialControls(state, physics, time, entities);
@@ -739,55 +880,77 @@ export const RemoteMovementPresentationSystem = new System({
         if (!sampled) {
             return;
         }
-        const latest = presentation.snapshots.at(-1);
+        const snapshots = presentation.snapshots;
+        const latest = snapshots.length > 0 ? snapshots[snapshots.length - 1] : undefined;
         const isExtrapolating = Boolean(latest && sourceRenderTime > latest.serverTime);
         const exitedExtrapolation = Boolean(presentation.wasExtrapolating && !isExtrapolating);
         const elapsed = Math.max(0, sourceRenderTime - (presentation.lastSourceRenderTime ?? sourceRenderTime));
-        const decay = Math.pow(0.5, elapsed / MOVEMENT_CORRECTION_HALF_LIFE_MS);
-        const prevCorrection = presentation.positionCorrection ?? new Vector(0, 0);
+        const decay = elapsed > 0 ? Math.pow(0.5, elapsed / MOVEMENT_CORRECTION_HALF_LIFE_MS) : 1;
+        const prevCorr = presentation.positionCorrection;
+        const prevCorrX = prevCorr ? prevCorr.x : 0;
+        const prevCorrY = prevCorr ? prevCorr.y : 0;
         const prevRotCorrection = presentation.rotationCorrection ?? 0;
-        let correction = prevCorrection.scale(decay);
+        let corrX = prevCorrX * decay;
+        let corrY = prevCorrY * decay;
         let rotationCorrection = prevRotCorrection * decay;
         if (presentation.lastSample && elapsed > 0 && elapsed < 250
             && (presentation.presentedRevision !== presentation.revision
                 || presentation.lastClockOffset !== presentation.clock?.offset
                 || exitedExtrapolation)) {
             const lastRendered = copyMovementState(presentation.lastSample);
-            lastRendered.position = lastRendered.position.add(prevCorrection) as Position;
-            lastRendered.rotation = lastRendered.rotation.add(prevRotCorrection);
-            const expected = advanceMovementState(lastRendered, physics, elapsed / 1000, entities);
-            const error = new Vector(
-                shortestWrappedDelta(sampled.position.x, expected.position.x),
-                shortestWrappedDelta(sampled.position.y, expected.position.y),
-            );
-            if (error.lengthSquared < 256 * 256) {
-                correction = error.scale(decay);
-                rotationCorrection = sampled.rotation.distanceTo(expected.rotation).angle * decay;
+            if (prevCorrX !== 0 || prevCorrY !== 0) {
+                lastRendered.position = new Position(
+                    lastRendered.position.x + prevCorrX,
+                    lastRendered.position.y + prevCorrY,
+                );
+            }
+            if (prevRotCorrection !== 0) {
+                lastRendered.rotation = new Angle(lastRendered.rotation.angle + prevRotCorrection);
+            }
+            const expected = advanceMovementStateInPlace(lastRendered, physics, elapsed / 1000, entities);
+            const errX = shortestWrappedDelta(sampled.position.x, expected.position.x);
+            const errY = shortestWrappedDelta(sampled.position.y, expected.position.y);
+            if (errX * errX + errY * errY < 256 * 256) {
+                corrX = errX * decay;
+                corrY = errY * decay;
+                rotationCorrection = wrapAngleDiff(sampled.rotation.angle, expected.rotation.angle) * decay;
             } else {
                 // Teleports/room placement must not animate a long sweep.
-                correction = new Vector(0, 0);
+                corrX = 0;
+                corrY = 0;
                 rotationCorrection = 0;
             }
         }
         if (elapsed > 0) {
-            if (correction.lengthSquared < 0.05 * 0.05) {
-                correction = new Vector(0, 0);
+            if (corrX * corrX + corrY * corrY < 0.05 * 0.05) {
+                corrX = 0;
+                corrY = 0;
             }
             if (Math.abs(rotationCorrection) < 0.0005) {
                 rotationCorrection = 0;
             }
         }
-        presentation.lastSample = copyMovementState(sampled);
+        if (presentation.lastSample) {
+            copyMovementStateInto(presentation.lastSample, sampled);
+        } else {
+            presentation.lastSample = copyMovementState(sampled);
+        }
         presentation.lastRenderTime = renderTime;
         presentation.lastSourceRenderTime = sourceRenderTime;
         presentation.lastClockOffset = presentation.clock?.offset;
         presentation.presentedRevision = presentation.revision;
-        presentation.positionCorrection = correction;
+        presentation.positionCorrection = (corrX === 0 && corrY === 0)
+            ? ZERO_CORRECTION
+            : new Vector(corrX, corrY);
         presentation.rotationCorrection = rotationCorrection;
         presentation.wasExtrapolating = isExtrapolating;
-        state.position = sampled.position.add(correction) as Position;
+        state.position = (corrX === 0 && corrY === 0)
+            ? sampled.position
+            : new Position(sampled.position.x + corrX, sampled.position.y + corrY);
         state.velocity = sampled.velocity;
-        state.rotation = sampled.rotation.add(rotationCorrection);
+        state.rotation = rotationCorrection === 0
+            ? sampled.rotation
+            : new Angle(sampled.rotation.angle + rotationCorrection);
         if (network) {
             network.sampledEntities++;
             if (isExtrapolating) {
@@ -802,9 +965,15 @@ export const RemoteMovementPresentationSystem = new System({
 
         // Keep one snapshot before the render cursor so the next frame can
         // continue interpolating across the same interval.
-        while (presentation.snapshots.length > 2
-            && presentation.snapshots[1].serverTime <= sourceRenderTime) {
-            presentation.snapshots.shift();
+        let dropCount = 0;
+        while (snapshots.length - dropCount > 2
+            && snapshots[dropCount + 1].serverTime <= sourceRenderTime) {
+            dropCount++;
+        }
+        if (dropCount === 1) {
+            snapshots.shift();
+        } else if (dropCount > 1) {
+            snapshots.splice(0, dropCount);
         }
     },
     after: [MovementSystem],
@@ -814,13 +983,17 @@ function inertialControls(state: MovementState, physics: MovementPhysics,
     time: Time, entities: EntityMap) {
     handleTurning(state, physics, time, entities);
 
+    const dt = time.delta_s;
+    const vx = state.velocity.x;
+    const vy = state.velocity.y;
+    const maxV = physics.maxVelocity;
+
     // Acceleration: scalar math avoids intermediate vector allocations
     if (state.accelerating > 0) {
         const theta = state.rotation.angle;
-        const dV = state.accelerating * physics.acceleration * time.delta_s;
-        const newVx = state.velocity.x + Math.sin(theta) * dV;
-        const newVy = state.velocity.y - Math.cos(theta) * dV;
-        const maxV = physics.maxVelocity;
+        const dV = state.accelerating * physics.acceleration * dt;
+        const newVx = vx + Math.sin(theta) * dV;
+        const newVy = vy - Math.cos(theta) * dV;
         const speedSq = newVx * newVx + newVy * newVy;
         if (speedSq > maxV * maxV && maxV > 0) {
             const ratio = maxV / Math.sqrt(speedSq);
@@ -828,72 +1001,103 @@ function inertialControls(state: MovementState, physics: MovementPhysics,
         } else {
             state.velocity = new Vector(newVx, newVy);
         }
-    } else {
-        state.velocity = state.velocity.shortenToLengthInPlace(physics.maxVelocity);
+    } else if (maxV >= 0) {
+        const speedSq = vx * vx + vy * vy;
+        if (speedSq > maxV * maxV && speedSq > 0) {
+            const ratio = maxV / Math.sqrt(speedSq);
+            state.velocity = new Vector(vx * ratio, vy * ratio);
+        }
     }
 
-    // Velocity
-    // TODO: Make it so you don't have to cast
-    state.position = state.position
-        .addScaledInPlace(state.velocity, time.delta_s) as Position;
+    // Velocity -> Position (skip allocation when stationary)
+    const fvx = state.velocity.x;
+    const fvy = state.velocity.y;
+    if (fvx !== 0 || fvy !== 0) {
+        state.position = new Position(
+            state.position.x + fvx * dt,
+            state.position.y + fvy * dt,
+        );
+    }
 }
 
 function inertialessControls(state: MovementState, physics: MovementPhysics,
     time: Time, entities: EntityMap) {
     handleTurning(state, physics, time, entities);
 
+    const dt = time.delta_s;
     if (state.targetSpeed === undefined) {
-        state.targetSpeed = state.velocity.length;
+        state.targetSpeed = Math.hypot(state.velocity.x, state.velocity.y);
     }
 
-    state.targetSpeed += state.accelerating * physics.acceleration * time.delta_s;
-    state.targetSpeed = Math.min(state.targetSpeed, physics.maxVelocity);
-    state.targetSpeed = Math.max(state.targetSpeed, 0);
+    state.targetSpeed += state.accelerating * physics.acceleration * dt;
+    if (state.targetSpeed > physics.maxVelocity) state.targetSpeed = physics.maxVelocity;
+    if (state.targetSpeed < 0) state.targetSpeed = 0;
 
     const theta = state.rotation.angle;
-    const targetVelocity = new Vector(
-        Math.sin(theta) * state.targetSpeed,
-        -Math.cos(theta) * state.targetSpeed,
-    );
-    state.velocity = approachVec(targetVelocity, state.velocity,
-        physics.acceleration * time.delta_s * 2);
-    updatePosition(state, time);
+    const targetVx = Math.sin(theta) * state.targetSpeed;
+    const targetVy = -Math.cos(theta) * state.targetSpeed;
+    const curVx = state.velocity.x;
+    const curVy = state.velocity.y;
+    if (curVx !== targetVx || curVy !== targetVy) {
+        const maxDelta = physics.acceleration * dt * 2;
+        const diffX = targetVx - curVx;
+        const diffY = targetVy - curVy;
+        const diffSq = diffX * diffX + diffY * diffY;
+        if (diffSq < maxDelta ** 1.2) {
+            state.velocity = new Vector(targetVx, targetVy);
+        } else {
+            const scale = maxDelta / Math.sqrt(diffSq);
+            state.velocity = new Vector(curVx + diffX * scale, curVy + diffY * scale);
+        }
+    }
+    const fvx = state.velocity.x;
+    const fvy = state.velocity.y;
+    if (fvx !== 0 || fvy !== 0) {
+        state.position = new Position(
+            state.position.x + fvx * dt,
+            state.position.y + fvy * dt,
+        );
+    }
 }
 
-function updatePosition(state: MovementState, time: Time) {
-    state.position = state.position
-        .addScaledInPlace(state.velocity, time.delta_s) as Position;
-}
 function handleTurning(state: MovementState, physics: MovementPhysics,
     time: Time, entities: EntityMap) {
     // Turning
     if (state.turnTo) {
-        let angle: Angle | undefined;
+        let targetRad: number | undefined;
+        let targetAngleObj: Angle | undefined;
         if (state.turnTo instanceof Angle) {
-            angle = state.turnTo;
+            targetRad = state.turnTo.angle;
+            targetAngleObj = state.turnTo;
         } else {
             const otherPosition = entities.get(state.turnTo)
                 ?.components.get(MovementStateComponent)?.position;
             if (otherPosition) {
-                angle = otherPosition.subtract(state.position).angle;
+                const dx = shortestWrappedDelta(state.position.x, otherPosition.x);
+                const dy = shortestWrappedDelta(state.position.y, otherPosition.y);
+                targetRad = Math.atan2(dx, -dy);
             }
         }
-        if (angle) {
-            turnToAngle(state, physics, time, angle);
+        if (targetRad !== undefined) {
+            turnToAngleRad(state, physics, time, targetRad, targetAngleObj);
         } else {
             state.turning = 0;
         }
     } else if (state.turnBack) {
-        if (state.velocity.length > 0) {
-            let reverseAngle = state.velocity.angle.add(Math.PI);
-            turnToAngle(state, physics, time, reverseAngle);
+        const vx = state.velocity.x;
+        const vy = state.velocity.y;
+        if (vx !== 0 || vy !== 0) {
+            turnToAngleRad(state, physics, time, Math.atan2(vx, -vy) + Math.PI);
         } else {
             state.turning = 0;
         }
     }
 
-    state.rotation = state.rotation
-        .add(state.turning * physics.turnRate * time.delta_s);
+    if (state.turning !== 0 && physics.turnRate !== 0) {
+        state.rotation = new Angle(
+            state.rotation.angle + state.turning * physics.turnRate * time.delta_s,
+        );
+    }
 }
 
 export function approachVec<T extends Vector>(target: T, current: T, maxDelta: number): T {
@@ -908,20 +1112,18 @@ export function approachVec<T extends Vector>(target: T, current: T, maxDelta: n
     return current.addInPlace(difference.normalize().scale(maxDelta)) as T;
 }
 
-function turnToAngle(state: MovementState, physics: MovementPhysics,
-    time: Time, target: Angle) {
+function turnToAngleRad(state: MovementState, physics: MovementPhysics,
+    time: Time, targetRad: number, targetObj?: Angle) {
     // Used for turning retrograde and pointing at a target
-    let difference = state.rotation.distanceTo(target);
+    const diff = wrapAngleDiff(state.rotation.angle, targetRad);
 
     // If we would turn past the target direction, just go to the target direction.
-    if (physics.turnRate * time.delta_s > Math.abs(difference.angle)) {
+    if (physics.turnRate * time.delta_s > Math.abs(diff)) {
         state.turning = 0;
-        state.rotation = target;
-    }
-    else if (difference.angle > 0) {
+        state.rotation = targetObj ?? new Angle(targetRad);
+    } else if (diff > 0) {
         state.turning = 1;
-    }
-    else {
+    } else {
         state.turning = -1;
     }
 }

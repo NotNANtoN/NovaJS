@@ -444,11 +444,14 @@ const ShipDeathBlastSystem = new System({
                     if (!otherMov) {
                         continue;
                     }
-                    const dist = otherMov.position.subtract(movement.position).length;
-                    const effectiveDist = Math.max(0, dist - 24);
-                    if (effectiveDist > shockwave.radius) {
+                    const dx = otherMov.position.x - movement.position.x;
+                    const dy = otherMov.position.y - movement.position.y;
+                    const maxRange = shockwave.radius + 24;
+                    const distSq = dx * dx + dy * dy;
+                    if (distSq > maxRange * maxRange) {
                         continue;
                     }
+                    const effectiveDist = Math.max(0, Math.sqrt(distSq) - 24);
                     const falloff = Math.max(
                         0.25,
                         1 - 0.75 * (effectiveDist / shockwave.radius),
@@ -517,22 +520,31 @@ const KnockbackSystem = new System({
             targetMass = shipPhysics.mass || 1;
         }
 
-        let direction: Vector;
+        const magnitude = damage.knockback * scale / targetMass * 5;
+        if (magnitude === 0) {
+            return;
+        }
+        let impX: number;
+        let impY: number;
         if (isBlast) {
-            const offset =
-                movementState.position.subtract(otherMovement.position);
+            const ox = movementState.position.x - otherMovement.position.x;
+            const oy = movementState.position.y - otherMovement.position.y;
+            const lenSq = ox * ox + oy * oy;
             // A blast commonly originates exactly at its victim's position.
             // Normalizing that zero vector throws and aborts the entire world
             // step, freezing every ship in the system.
-            if (offset.lengthSquared === 0) {
+            if (lenSq === 0) {
                 return;
             }
-            direction = offset.normalize();
+            const invLen = magnitude / Math.sqrt(lenSq);
+            impX = ox * invLen;
+            impY = oy * invLen;
         } else {
-            direction = otherMovement.rotation.getUnitVector();
+            const theta = otherMovement.rotation.angle;
+            impX = Math.sin(theta) * magnitude;
+            impY = -Math.cos(theta) * magnitude;
         }
-        const impulse = direction.scale(damage.knockback * scale / targetMass * 5);
-        if (impulse.x === 0 && impulse.y === 0) {
+        if (impX === 0 && impY === 0) {
             return;
         }
         if (platform === 'node' && multiplayer && multiplayer.owner !== 'server'
@@ -541,10 +553,13 @@ const KnockbackSystem = new System({
             // knockback through the owner-reconciled impulse channel, since
             // the owner authors its own movement.
             authorExternalImpulse(entity, movementState, multiplayer.owner,
-                time.time, impulse.x, impulse.y);
+                time.time, impX, impY);
             return;
         }
-        movementState.velocity = movementState.velocity.add(impulse);
+        movementState.velocity = new Vector(
+            movementState.velocity.x + impX,
+            movementState.velocity.y + impY,
+        );
     }
 });
 

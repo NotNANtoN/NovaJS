@@ -179,6 +179,50 @@ describe('Binary packet codec (P4) & Unreliable datagram channel (P5)', () => {
         expect(tryEncodeFastBinaryPacket(chatMsg)).toBeUndefined();
     });
 
+    it('binary-encodes mixed deltas and stateHashes for reliable WebSocket while keeping them off unreliable datagrams', () => {
+        const delta = new Map<string, any>([
+            [
+                '550e8400-e29b-41d4-a716-446655440001',
+                {
+                    componentStates: new Map<string, unknown>([
+                        [
+                            'MovementState',
+                            MovementState.encode(quantizeMovementState({
+                                position: new Position(420.5, -180.25),
+                                velocity: new Vector(55.2, -33.4),
+                                rotation: new Angle(0.785),
+                                turning: 0,
+                                turnBack: false,
+                                accelerating: 1,
+                            })),
+                        ],
+                        ['Shield', { current: 85.5, max: 100 }],
+                    ]),
+                    removeComponents: new Set(['Cloaked']),
+                },
+            ],
+        ]);
+        const original = wrapGameMessage({
+            sentAt: 123456.5,
+            delta,
+            movementTimestamps: new Map([
+                ['550e8400-e29b-41d4-a716-446655440001', 123456.5],
+            ]),
+            movementSequences: new Map([
+                ['550e8400-e29b-41d4-a716-446655440001', 9001],
+            ]),
+            stateHashes: new Map([
+                ['550e8400-e29b-41d4-a716-446655440001', 0xdeadbeef],
+            ]),
+        });
+
+        expect(isUnreliableDatagramCandidate(original)).toBeFalse();
+        const bytes = tryEncodeFastBinaryPacket(original);
+        expect(bytes).toBeDefined();
+        const decoded = decodeFastBinaryPacket(bytes!);
+        expect(decoded).toEqual(original);
+    });
+
     it('routes ephemeral movement/input packets over the unreliable datagram channel when open and falls back to WebSocket when closed', () => {
         const [callbacks, on] = trackOn();
         const webSocket = jasmine.createSpyObj<WebSocket>(

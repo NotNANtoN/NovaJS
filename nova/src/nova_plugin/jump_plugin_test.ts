@@ -42,7 +42,7 @@ import { ControlStateEvent } from './control_state_event';
 import { AppliedDamageEvent } from './death_plugin';
 import { CancelJumpOnDamageSystem } from './jump_plugin';
 import { PlayerStateComponent } from './player_state';
-import { ShipDataComponent } from './ship_plugin';
+import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { SoundEvent } from './sound_event';
 import { DeltaPlugin } from 'nova_ecs/plugins/delta_plugin';
 import { Position } from 'nova_ecs/datatypes/position';
@@ -92,6 +92,7 @@ function npcJumpEntity(
     y = 0,
 ): Entity {
     return new Entity('npc')
+        .addComponent(ShipComponent, { id: 'nova:128' })
         .addComponent(NpcAIComponent, undefined)
         .addComponent(MultiplayerData, { owner: 'server' })
         .addComponent(MovementStateComponent, npcMovementAt(x, y))

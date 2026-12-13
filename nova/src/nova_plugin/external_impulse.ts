@@ -74,7 +74,12 @@ interface Cursor {
     entity: Entity;
     owner: string;
     sequence: number;
-    boundary: string;
+    shipId: string | undefined;
+    playerShipId: string | undefined;
+    playerSystem: string | undefined;
+    worldSystemId: string | undefined;
+    playerDiedAt: number | undefined;
+    deathFallbackAt: number | undefined;
     blocked: boolean;
     acceptAfter: number;
 }
@@ -111,6 +116,7 @@ export const ExternalImpulseSystem = new System({
         for (const id of reception.cursors.keys()) {
             if (!entities.has(id)) reception.cursors.delete(id);
         }
+        const worldSystemId = world.resources.get(SystemIdResource);
         for (const [id, entity] of entities) {
             const owner = entity.components.get(MultiplayerData)?.owner;
             const movement = entity.components.get(MovementStateComponent);
@@ -126,24 +132,37 @@ export const ExternalImpulseSystem = new System({
                 || entity.components.has(JumpStateComponent);
             // Store primitives, never component/draft identity. Respawn and
             // ship replacement can reuse both the entity and movement object.
-            const boundary = JSON.stringify([
-                entity.components.get(ShipComponent)?.id,
-                player?.shipId, player?.currentSystem, world.resources.get(SystemIdResource),
-                player?.diedAt, death?.visualFallbackAt,
-            ]);
+            const shipId = entity.components.get(ShipComponent)?.id;
+            const playerShipId = player?.shipId;
+            const playerSystem = player?.currentSystem;
+            const playerDiedAt = player?.diedAt;
+            const deathFallbackAt = death?.visualFallbackAt;
             // Full-state creation/re-entry and ownership handoff already carry
             // a movement baseline. Never add its historical impulse backlog.
             if (!cursor || cursor.entity !== entity || cursor.owner !== owner) {
                 reception.cursors.set(id, {
                     entity, owner, sequence: state?.sequence ?? 0,
-                    boundary, blocked, acceptAfter: now,
+                    shipId, playerShipId, playerSystem, worldSystemId,
+                    playerDiedAt, deathFallbackAt,
+                    blocked, acceptAfter: now,
                 });
                 continue;
             }
-            if (blocked || cursor.blocked || cursor.boundary !== boundary) {
+            const boundaryChanged = cursor.shipId !== shipId
+                || cursor.playerShipId !== playerShipId
+                || cursor.playerSystem !== playerSystem
+                || cursor.worldSystemId !== worldSystemId
+                || cursor.playerDiedAt !== playerDiedAt
+                || cursor.deathFallbackAt !== deathFallbackAt;
+            if (blocked || cursor.blocked || boundaryChanged) {
                 cursor.sequence = Math.max(cursor.sequence, state?.sequence ?? 0);
                 cursor.acceptAfter = Math.max(cursor.acceptAfter, now);
-                cursor.boundary = boundary;
+                cursor.shipId = shipId;
+                cursor.playerShipId = playerShipId;
+                cursor.playerSystem = playerSystem;
+                cursor.worldSystemId = worldSystemId;
+                cursor.playerDiedAt = playerDiedAt;
+                cursor.deathFallbackAt = deathFallbackAt;
                 cursor.blocked = blocked;
                 continue;
             }

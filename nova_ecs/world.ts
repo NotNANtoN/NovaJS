@@ -11,11 +11,11 @@ import { SyncSubject } from "./event_map";
 import { Plugin } from './plugin';
 import { ProvidePlugin } from "./provide";
 import { Query } from "./query";
-import { QueryCache } from "./query_cache";
+import { MISSING_ARG, QueryCache, QueryCacheEntry } from "./query_cache";
 import { Resource, UnknownResource } from "./resource";
 import { ResourceMapWrapped } from "./resource_map";
 import { Marker, Phase, Sortable, System, SystemSet } from "./system";
-import { DefaultMap, isPromise, topologicalSort, topologicalSortList } from './utils';
+import { DefaultMap, isPromise, topologicalSortList } from './utils';
 
 // Idea: Run other nova systems in webworkers and pass the state to the main
 // thread when you jump between systems.
@@ -24,6 +24,7 @@ import { DefaultMap, isPromise, topologicalSort, topologicalSortList } from './u
 // available?
 
 export const SingletonComponent = new Component<undefined>('SingletonComponent');
+const STEP_EVENT_TUPLE = [StepEvent, true] as const;
 
 interface EcsEventWithEntities<Data> {
     event: EcsEvent<Data, any>;
@@ -34,6 +35,11 @@ interface EcsEventWithEntities<Data> {
 interface WorldEventsMap extends ReadonlyMap<UnknownEvent, SyncSubject<unknown>> {
     get<Data>(event: EcsEvent<Data>): SyncSubject<Data>
     has<Data>(event: EcsEvent<Data>): true;
+}
+
+interface BoundSystem {
+    system: System;
+    queryEntry: QueryCacheEntry;
 }
 
 function filterSystems(sortables: Sortable[]): System[] {
@@ -61,12 +67,18 @@ export class World {
 
     private sortables: Array<Sortable> = []; // This includes systems and markers
     private systems: Array<System> = []; // Not a map because order matters.
-    private systemsByEvent = new Map<UnknownEvent, System[]>();
+    private sortDirty = false;
+    private systemsByEvent = new Map<UnknownEvent, BoundSystem[]>();
     singletonEntity: Entity;
 
     private eventQueue: EcsEventWithEntities<unknown>[] = [];
 
-    private queries = new QueryCache(this.entities, this.resources, this.getArg.bind(this));
+    private queries = new QueryCache(
+        this.entities,
+        this.resources,
+        this.getArg.bind(this),
+        this.resolveArg.bind(this),
+    );
     readonly events = new DefaultMap<UnknownEvent, SyncSubject<unknown>>(
         () => new SyncSubject()) as WorldEventsMap;
     private pluginPromises = new Map<Plugin, Promise<void>>();
@@ -111,7 +123,10 @@ export class World {
             data,
             entities,
         });
-        this.events.get(event).next(data);
+        const subj = this.events.has(event) ? this.events.get(event) : undefined;
+        if (subj?.hasSubscribers) {
+            subj.next(data);
+        }
     }
     /**
      * Emit an event to systems that listen for it. This event enters the event
@@ -125,7 +140,10 @@ export class World {
             entities,
         });
         // TODO: Should this emit now, or once the event runs?
-        this.events.get(event).next(data);
+        const subj = this.events.has(event) ? this.events.get(event) : undefined;
+        if (subj?.hasSubscribers) {
+            subj.next(data);
+        }
     }
 
     
@@ -214,6 +232,7 @@ export class World {
             return false;
         }
 
+        this.ensureSorted();
         for (const system of this.systems) {
             if (system.query.resources.has(resource)) {
                 throw new Error(`Cannot remove resource ${resource.name} `
@@ -244,6 +263,15 @@ export class World {
         this.nameComponentMap.set(component.name, component);
     }
 
+    private ensureSorted() {
+        if (!this.sortDirty) {
+            return;
+        }
+        this.sortables = topologicalSortList(this.sortables);
+        this.systems = filterSystems(this.sortables);
+        this.sortDirty = false;
+    }
+
     /**
      * Add a `System` to the `World` to be called on supported entities whenever a
      * supported event fires. Unless configured differently, a system will run
@@ -262,10 +290,13 @@ export class World {
             throw new Error(`A system with name ${system.name} already exists`)
         }
 
-        this.sortables = topologicalSortList([...this.sortables, system]);
-        this.systems = filterSystems(this.sortables);
-        this.systemsByEvent.clear();
-        this.nameSystemMap.set(system.name, system);
+        if (!this.nameSystemMap.has(system.name)) {
+            this.sortables.push(system);
+            this.systems.push(system);
+            this.sortDirty = true;
+            this.systemsByEvent.clear();
+            this.nameSystemMap.set(system.name, system);
+        }
 
         for (const component of system.query.components) {
             this.addComponent(component);
@@ -274,8 +305,8 @@ export class World {
     }
 
     private addAnyMarker(marker: Marker): this {
-        this.sortables = topologicalSortList([...this.sortables, marker]);
-        this.systems = filterSystems(this.sortables);
+        this.sortables.push(marker);
+        this.sortDirty = true;
         this.systemsByEvent.clear();
         return this;
     }
@@ -308,8 +339,6 @@ export class World {
     addSystemSet(systemSet: SystemSet): this {
         this.addPhase(systemSet.phase);
 
-        // TODO? This is not as efficient as it could be (it sorts every time),
-        // but that probably doesn't matter since it's very rarely called.
         for (const system of systemSet.systems) {
             this.addSystem(system);
         }
@@ -335,7 +364,11 @@ export class World {
         if (index >= 0) {
             this.sortables.splice(index, 1);
         }
-        this.systems = filterSystems(this.sortables);
+        const sysIndex = this.systems.indexOf(system);
+        if (sysIndex >= 0) {
+            this.systems.splice(sysIndex, 1);
+        }
+        this.sortDirty = true;
         this.systemsByEvent.clear();
 
         return this;
@@ -355,22 +388,36 @@ export class World {
         } finally {
             // Remove processed events in one operation, preserving any events
             // left queued if event processing throws.
-            this.eventQueue.splice(0, cursor);
+            if (cursor >= this.eventQueue.length) {
+                this.eventQueue.length = 0;
+            } else {
+                this.eventQueue.splice(0, cursor);
+            }
         }
     }
 
-    private getSystemsForEvent(event: UnknownEvent): System[] {
-        let systems = this.systemsByEvent.get(event);
-        if (!systems) {
-            systems = this.systems.filter(s => s.events.has(event));
-            this.systemsByEvent.set(event, systems);
+    private getSystemsForEvent(event: UnknownEvent): BoundSystem[] {
+        this.ensureSorted();
+        let bound = this.systemsByEvent.get(event);
+        if (!bound) {
+            bound = [];
+            for (let i = 0; i < this.systems.length; i++) {
+                const system = this.systems[i];
+                if (system.events.has(event)) {
+                    bound.push({
+                        system,
+                        queryEntry: this.queries.get(system.query),
+                    });
+                }
+            }
+            this.systemsByEvent.set(event, bound);
         }
-        return systems;
+        return bound;
     }
 
     private runEvent(eventWithEntities: EcsEventWithEntities<unknown>) {
-        const systems = this.getSystemsForEvent(eventWithEntities.event);
-        if (systems.length === 0) {
+        const boundSystems = this.getSystemsForEvent(eventWithEntities.event);
+        if (boundSystems.length === 0) {
             return;
         }
 
@@ -378,21 +425,31 @@ export class World {
         // this includes entities added in the same step.
         let entities: Entity[] | undefined;
         if (eventWithEntities.entities) {
-            entities = eventWithEntities.entities.map(entry => {
-                if (typeof entry === 'string') {
-                    return this.state.entities.get(entry);
-                } else {
-                    return entry;
+            entities = [];
+            const raw = eventWithEntities.entities;
+            for (let i = 0; i < raw.length; i++) {
+                const entry = raw[i];
+                const resolved = typeof entry === 'string'
+                    ? this.state.entities.get(entry)
+                    : entry;
+                if (resolved) {
+                    entities.push(resolved);
                 }
-            }).filter((entry): entry is Entity => Boolean(entry));
+            }
         }
 
-        const event = [eventWithEntities.event, eventWithEntities.data] as const;
-        for (const system of systems) {
-            const argList = this.queries.get(system.query)
-                .getResult({ entities, event });
-            for (const args of argList) {
-                system.step(...args);
+        const isStep = eventWithEntities.event === StepEvent && eventWithEntities.data === true;
+        const event: readonly [UnknownEvent, unknown] = isStep
+            ? (STEP_EVENT_TUPLE as unknown as readonly [UnknownEvent, unknown])
+            : [eventWithEntities.event as UnknownEvent, eventWithEntities.data];
+        for (let s = 0; s < boundSystems.length; s++) {
+            const { system, queryEntry } = boundSystems[s];
+            const argList = queryEntry.getResult({ entities, event });
+            const len = argList.length;
+            if (len === 0) continue;
+            const stepFn = system.step;
+            for (let i = 0; i < len; i++) {
+                stepFn(...argList[i]);
             }
         }
     }
@@ -402,7 +459,6 @@ export class World {
      * flush the queue by calling Systems on the entities they support.
      */
     step() {
-        this.queries.clearStepCache();
         this.eventQueue.push({
             event: StepEvent as UnknownEvent,
             data: true,
@@ -412,10 +468,82 @@ export class World {
     }
 
     /**
+     * Fast zero-allocation argument resolver returning `MISSING_ARG` on miss.
+     */
+    private resolveArg(
+        arg: ArgTypes,
+        entity: Entity,
+        event?: readonly [EcsEvent<unknown>, unknown],
+    ): unknown {
+        if (arg instanceof Resource) {
+            if (this.state.resources.has(arg)) {
+                return this.state.resources.get(arg);
+            }
+            throw new Error(`Missing resource ${String(arg)}`);
+        } else if (arg instanceof Component) {
+            const val = entity.components.get(arg);
+            if (val !== undefined || entity.components.has(arg)) {
+                return val;
+            }
+            return MISSING_ARG;
+        } else if (arg instanceof Query) {
+            return this.queries.get(arg).getResult();
+        } else if (arg === Components) {
+            return this.nameComponentMap;
+        } else if (arg === UUID) {
+            return entity.uuid;
+        } else if (arg === GetEntity) {
+            return entity;
+        } else if (arg === GetArg) {
+            return <T extends ArgTypes = ArgTypes>(a: T) =>
+                this.getArg<T>(a, entity, event);
+        } else if (arg instanceof EcsEvent) {
+            if (!event || event[0] !== arg) {
+                return MISSING_ARG;
+            }
+            return event[1];
+        } else if (arg instanceof ArgModifier) {
+            const modifier = arg as UnknownArgModifier;
+            if (modifier.optionalValue !== undefined) {
+                const inner = modifier.optionalValue;
+                if (inner instanceof Component && !(inner instanceof Resource)) {
+                    return entity.components.get(inner);
+                }
+                if (inner instanceof Resource) {
+                    return this.state.resources.get(inner);
+                }
+                if (inner instanceof EcsEvent) {
+                    return event && event[0] === inner ? event[1] : undefined;
+                }
+                try {
+                    const result = this.resolveArg(inner, entity, event);
+                    return result === MISSING_ARG ? undefined : result;
+                } catch {
+                    return undefined;
+                }
+            }
+            const subArgs = modifier.query.args;
+            const len = subArgs.length;
+            const rightResults: unknown[] = new Array(len);
+            for (let i = 0; i < len; i++) {
+                const subResult = this.resolveArg(subArgs[i], entity, event);
+                if (subResult === MISSING_ARG) {
+                    return MISSING_ARG;
+                }
+                rightResults[i] = subResult;
+            }
+            const transformed = modifier.transform(...rightResults);
+            return isLeft(transformed) ? MISSING_ARG : transformed.right;
+        } else {
+            throw new Error(`Internal error: unrecognized arg ${String(arg)}`);
+        }
+    }
+
+    /**
      * Get the value for an `ArgType` from a given entity and event. This
      * function is usually mapped over a `Query`'s arg list, but it can also be
      * called separately.
-     * 
+     *
      * This can be accessed within a system via the `GetArg` arg type, but its
      * use is discouraged. Prefer using a `Query` in the systems arguments or,
      * if necessary, the `RunQuery` arg type.
@@ -424,71 +552,11 @@ export class World {
         entity: Entity,
         event?: readonly [EcsEvent<unknown>, unknown]):
         Either<undefined, ArgData<T>> {
-        if (arg instanceof Resource) {
-            if (this.state.resources.has(arg)) {
-                return right(this.state.resources.get(arg) as ArgData<T>);
-            } else {
-                throw new Error(`Missing resource ${String(arg)}`);
-            }
-        } else if (arg instanceof Component) {
-            if (entity.components.has(arg)) {
-                return right(entity.components.get(arg) as ArgData<T>);
-            }
+        const val = this.resolveArg(arg, entity, event);
+        if (val === MISSING_ARG) {
             return left(undefined);
-        } else if (arg instanceof Query) {
-            // Queries always fulfill because if no entities match, they return [].
-            const query = this.queries.get(arg);
-            return right(query.getResult() as ArgData<T>);
-        } else if (arg === Components) {
-            return right(this.nameComponentMap as ArgData<T>);
-        } else if (arg === UUID) {
-            return right(entity.uuid as ArgData<T>);
-        } else if (arg === GetEntity) {
-            return right(entity as ArgData<T>);
-        } else if (arg === GetArg) {
-            // TODO: Why don't these types work?
-            return right(<T extends ArgTypes = ArgTypes>(arg: T) =>
-                this.getArg<T>(arg, entity, event)) as Right<ArgData<T>>;
-        } else if (arg instanceof EcsEvent) {
-            if (!event) {
-                return left(undefined);
-            }
-            const [ecsEvent, data] = event;
-            if (ecsEvent === arg) {
-                return right(data as ArgData<T>);
-            }
-            return left(undefined);
-        } else if (arg instanceof ArgModifier) {
-            const modifier = arg as UnknownArgModifier;
-            if (modifier.optionalValue !== undefined) {
-                const inner = modifier.optionalValue;
-                if (inner instanceof Component && !(inner instanceof Resource)) {
-                    return right(entity.components.get(inner) as ArgData<T>);
-                }
-                try {
-                    const result = this.getArg(inner, entity, event);
-                    if (!isLeft(result)) {
-                        return result as Right<ArgData<T>>;
-                    }
-                } catch {
-                    return right(undefined as ArgData<T>);
-                }
-                return right(undefined as ArgData<T>);
-            }
-            const subArgs = modifier.query.args;
-            const rightResults: unknown[] = new Array(subArgs.length);
-            for (let i = 0; i < subArgs.length; i++) {
-                const subResult = this.getArg(subArgs[i], entity, event);
-                if (isLeft(subResult)) {
-                    return left(undefined);
-                }
-                rightResults[i] = subResult.right;
-            }
-            return modifier.transform(...rightResults) as
-                Either<undefined, ArgData<T>>;
-        } else {
-            throw new Error(`Internal error: unrecognized arg ${String(arg)}`);
         }
+        return right(val as ArgData<T>);
     }
 
     /**

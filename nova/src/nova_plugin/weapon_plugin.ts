@@ -598,7 +598,14 @@ export class ServerFireCadenceState {
     readonly cadence = new FireCadence<FireIntentShot>(() => this.now, {
         onDiscard: shot => this.rejectedSeqs.push(shot.seq),
     });
-    boundary: string | undefined;
+    hasBoundary = false;
+    boundaryOwner: string | undefined;
+    boundaryShipId: string | undefined;
+    boundaryPlayerShipId: string | undefined;
+    boundaryCurrentSystem: string | undefined;
+    boundaryDiedAt: number | undefined;
+    boundaryLandingCount: number | undefined;
+    boundarySystemId: string | undefined;
     blocked = false;
     hadIntent = false;
     invalidated = false;
@@ -783,22 +790,38 @@ export const ServerFireIntentSystem = new System({
         sync.highestIntentSeq = Math.max(sync.highestIntentSeq, local.highestIntentSeq);
         sync.nextLogSeq = Math.max(sync.nextLogSeq, local.nextLogSeq);
         const player = entity.components.get(PlayerStateComponent);
-        const boundary = JSON.stringify([
-            multiplayer.owner, entity.components.get(ShipComponent)?.id,
-            player?.shipId, player?.currentSystem, player?.diedAt,
-            player?.landingCount, systemId,
-        ]);
+        const curOwner = multiplayer.owner;
+        const curShipId = entity.components.get(ShipComponent)?.id;
+        const curPlayerShipId = player?.shipId;
+        const curPlayerSystem = player?.currentSystem;
+        const curDiedAt = player?.diedAt;
+        const curLandingCount = player?.landingCount;
         const blocked = multiplayer.owner === 'server' || !weapons
             || entity.components.has(DestructionStartedComponent)
             || entity.components.has(PlayerDeathComponent)
             || entity.components.has(JumpStateComponent)
             || entity.components.get(DisabledComponent) === true
             || (entity.components.get(ArmorComponent)?.current ?? 1) <= 0;
-        const boundaryChanged = local.boundary !== undefined && local.boundary !== boundary;
+        const boundaryChanged = local.hasBoundary && (
+            local.boundaryOwner !== curOwner
+            || local.boundaryShipId !== curShipId
+            || local.boundaryPlayerShipId !== curPlayerShipId
+            || local.boundaryCurrentSystem !== curPlayerSystem
+            || local.boundaryDiedAt !== curDiedAt
+            || local.boundaryLandingCount !== curLandingCount
+            || local.boundarySystemId !== systemId
+        );
         const invalidate = blocked || local.blocked || local.invalidated
             || boundaryChanged;
         local.invalidated = false;
-        local.boundary = boundary;
+        local.hasBoundary = true;
+        local.boundaryOwner = curOwner;
+        local.boundaryShipId = curShipId;
+        local.boundaryPlayerShipId = curPlayerShipId;
+        local.boundaryCurrentSystem = curPlayerSystem;
+        local.boundaryDiedAt = curDiedAt;
+        local.boundaryLandingCount = curLandingCount;
+        local.boundarySystemId = systemId;
         local.blocked = blocked;
         if (boundaryChanged && !intent) {
             local.highestIntentSeq = 0;

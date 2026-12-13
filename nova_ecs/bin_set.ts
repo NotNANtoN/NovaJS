@@ -42,28 +42,20 @@ export class BinSetCollection<T> {
         return binSet;
     }
 
-    private getIndexAndVal(val: T) {
-        const bit = this.bitMap.get(val);
-        const bitIndex = Math.floor(bit / BITS_PER_NUMBER);
-        const bitVal = 1 << (bit % BITS_PER_NUMBER);
-        return [bitIndex, bitVal];
-    }
-
     add(s: BinSet<T>, val: T) {
-        const [bitIndex, bitVal] = this.getIndexAndVal(val);
-        s.bits[bitIndex] |= bitVal;
+        const bit = this.bitMap.get(val);
+        s.bits[bit >>> 5] |= 1 << (bit & 31);
     }
 
     delete(s: BinSet<T>, val: T) {
-        const [bitIndex, bitVal] = this.getIndexAndVal(val);
-        s.bits[bitIndex] &= ~bitVal;
+        const bit = this.bitMap.get(val);
+        s.bits[bit >>> 5] &= ~(1 << (bit & 31));
     }
 
     toSet(binSet: BinSet<T>): Set<T> {
         const s = new Set<T>();
-        for (const val of this.bitMap.keys()) {
-            const [bitIndex, bitVal] = this.getIndexAndVal(val);
-            if (binSet.bits[bitIndex] & bitVal) {
+        for (const [val, bit] of this.bitMap) {
+            if (binSet.bits[bit >>> 5] & (1 << (bit & 31))) {
                 s.add(val);
             }
         }
@@ -75,9 +67,12 @@ export class BinSetCollection<T> {
             throw new Error('Cannot compare BinSetVals across BinSets');
         }
 
-        const len = Math.max(a.bits.length, b.bits.length);
+        const aBits = a.bits;
+        const bBits = b.bits;
+        const len = aBits.length;
         for (let i = 0; i < len; i++) {
-            if (((a.bits[i] ?? 0) | (b.bits[i] ?? 0)) !== (b.bits[i] ?? 0)) {
+            const av = aBits[i] | 0;
+            if ((av & (bBits[i] | 0)) !== av) {
                 return false;
             }
         }

@@ -316,6 +316,37 @@ function applyListDelta<T>(target: T[], before: readonly T[],
  * state. Anything else the owner changed meanwhile (the owner keeps writing
  * its PlayerState while mission data loads) is preserved.
  */
+function deepEqual(a: unknown, b: unknown): boolean {
+    if (Object.is(a, b)) return true;
+    if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) {
+        return false;
+    }
+    if (Array.isArray(a)) {
+        if (!Array.isArray(b) || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) {
+            if (!deepEqual(a[i], b[i])) return false;
+        }
+        return true;
+    }
+    if (Array.isArray(b)) return false;
+    const objA = a as Record<string, unknown>;
+    const objB = b as Record<string, unknown>;
+    const keysA = Object.keys(objA);
+    let countA = 0;
+    for (let i = 0; i < keysA.length; i++) {
+        const k = keysA[i];
+        if (objA[k] === undefined) continue;
+        countA++;
+        if (!deepEqual(objA[k], objB[k])) return false;
+    }
+    const keysB = Object.keys(objB);
+    let countB = 0;
+    for (let i = 0; i < keysB.length; i++) {
+        if (objB[keysB[i]] !== undefined) countB++;
+    }
+    return countA === countB;
+}
+
 export function applyGoalRecordingDelta(
     current: PlayerState,
     before: PlayerState,
@@ -332,7 +363,7 @@ export function applyGoalRecordingDelta(
         }
     }
     const beforeEntries = new Map(before.activeMissions.map(entry =>
-        [activeEntryKey(entry), JSON.stringify(entry)] as const));
+        [activeEntryKey(entry), entry] as const));
     const afterKeys = new Set(after.activeMissions.map(activeEntryKey));
     state.activeMissions = state.activeMissions.filter(entry =>
         !beforeEntries.has(activeEntryKey(entry))
@@ -340,7 +371,7 @@ export function applyGoalRecordingDelta(
     for (const entry of after.activeMissions) {
         const key = activeEntryKey(entry);
         const previous = beforeEntries.get(key);
-        if (previous === JSON.stringify(entry)) continue;
+        if (previous !== undefined && deepEqual(previous, entry)) continue;
         const index = state.activeMissions.findIndex(candidate =>
             activeEntryKey(candidate) === key);
         if (index >= 0) {
@@ -349,7 +380,7 @@ export function applyGoalRecordingDelta(
             state.activeMissions.push(entry);
         }
     }
-    if (JSON.stringify(after.holds) !== JSON.stringify(before.holds)) {
+    if (!deepEqual(after.holds, before.holds)) {
         state.holds = after.holds;
     }
     state.credits = Math.max(0, state.credits + after.credits - before.credits);
@@ -405,7 +436,7 @@ export function recordShipGoalDetached(
         if (before._tag === 'Left') return;
         const working = decoded.right;
         await runtime.recordShipGoal(working, missionUuid, event);
-        if (JSON.stringify(working) === JSON.stringify(before.right)) return;
+        if (deepEqual(working, before.right)) return;
         const entity = entities.get(playerUuid);
         const current = entity?.components.get(PlayerStateComponent);
         if (!entity || !current) return;
@@ -943,6 +974,7 @@ export const MissionShipBoardedSystem = new System({
         Optional(PlayerStoreResource),
         MissionRuntimeResource,
         PlatformResource,
+        SingletonComponent,
     ] as const,
     step(outcome, entities, players, playerStore, runtime, platform) {
         if (platform !== 'node') {

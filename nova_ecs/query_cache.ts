@@ -10,7 +10,15 @@ import { DefaultMap } from "./utils";
 import { World } from "./world";
 
 
-interface QueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes[]> {
+export const MISSING_ARG = Symbol('MISSING_ARG');
+
+export type FastResolveArg = (
+    arg: ArgTypes,
+    entity: Entity,
+    event?: readonly [EcsEvent<unknown>, unknown],
+) => unknown;
+
+export interface QueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes[]> {
     readonly valid: boolean;
     unsubscribe: () => void;
     clearStepCache?: () => void;
@@ -26,8 +34,9 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
     private entities: Map<string, Entity>;
     private entityResults = new Map<Entity, ArgsToData<Args>>();
     private resources: Map<UnknownResource, unknown>;
-    private wrappedResult: ArgsToData<Args>[] = []
+    private wrappedResult: ArgsToData<Args>[] = [];
     private resultValid = false;
+    private childEntries: QueryCacheEntry[] | undefined;
     unsubscribe: () => void;
 
     private entitySupportedCacheHit = 0;
@@ -37,26 +46,33 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
         private query: Query,
         private getArg: World['getArg'],
         entities: EntityMapWithEvents,
-        resources: ResourceMapWrapped) {
-        this.entities = new Map([...entities].filter(
-            ([, entity]) => query.supportsEntity(entity)));
-        this.resources = new Map([...resources].filter(
-            ([resource]) => query.resources.has(resource)));
+        resources: ResourceMapWrapped,
+        private resolveArg?: FastResolveArg) {
+        this.entities = new Map();
+        for (const [uuid, entity] of entities) {
+            if (query.supportsEntity(entity)) {
+                this.entities.set(uuid, entity);
+            }
+        }
+        this.resources = new Map();
+        const trackedResources = query.allResources;
+        for (const [resource, val] of resources) {
+            if (trackedResources === null || trackedResources.has(resource)) {
+                this.resources.set(resource, val);
+            }
+        }
 
         const supported = (query: Query, entity: Entity) => {
             const savedVal = entity.supportedQueries.get(query);
-            if (savedVal) {
+            if (savedVal !== undefined) {
                 this.entitySupportedCacheHit++;
-                return true;
-            } else if (savedVal === false) {
-                this.entitySupportedCacheHit++;
-                return false;
+                return savedVal;
             }
             const newVal = query.supportsEntity(entity);
             entity.supportedQueries.set(query, newVal);
             this.entitySupportedCacheMiss++;
             return newVal;
-        }
+        };
 
         const subscriptions = [
             entities.events.setAlways.subscribe(([uuid, entity]) => {
@@ -127,12 +143,12 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
                 this.resultValid = false;
             }),
             resources.events.setAlways.subscribe(([resource, val]) => {
-                if (!query.resources.has(resource)) {
+                if (query.allResources !== null && !query.allResources.has(resource)) {
                     // Don't need to care about or track resources
                     // that the query doesn't use.
                     return;
                 }
-                if (this.resources.get(resource) === val) {
+                if (this.resources.has(resource) && this.resources.get(resource) === val) {
                     return;
                 }
                 this.resources.set(resource, val);
@@ -140,106 +156,160 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
                 this.entityResults.clear();
                 this.resultValid = false;
             }),
+            resources.events.delete.subscribe((vals) => {
+                let affected = false;
+                for (const [resource] of vals) {
+                    if (query.allResources === null || query.allResources.has(resource)) {
+                        this.resources.delete(resource);
+                        affected = true;
+                    }
+                }
+                if (affected) {
+                    this.entityResults.clear();
+                    this.resultValid = false;
+                }
+            }),
         ];
 
         this.unsubscribe = () => {
             for (const subscription of subscriptions) {
                 subscription.unsubscribe();
             }
+        };
+    }
+
+    private getChildEntries(): QueryCacheEntry[] {
+        let entries = this.childEntries;
+        if (!entries) {
+            const subQueries = this.query.queries;
+            entries = new Array(subQueries.length);
+            for (let i = 0; i < subQueries.length; i++) {
+                entries[i] = this.queryCache.get(subQueries[i]);
+            }
+            this.childEntries = entries;
+        }
+        return entries;
+    }
+
+    private canCacheStep(event?: readonly [EcsEvent<unknown>, unknown]): boolean {
+        if (!event) {
+            return !this.query.hasEventArg;
+        }
+        return event[0] === StepEvent;
+    }
+
+    private buildArgsForEntity(
+        entity: Entity,
+        event?: readonly [EcsEvent<unknown>, unknown],
+        cacheStep = false,
+    ): ArgsToData<Args> | typeof MISSING_ARG {
+        if (cacheStep) {
+            const cached = this.entityResults.get(entity);
+            if (cached !== undefined) {
+                if (this.query.queries.length > 0) {
+                    const children = this.getChildEntries();
+                    for (let i = 0; i < children.length; i++) {
+                        children[i].getResult();
+                    }
+                }
+                return cached;
+            }
+        }
+
+        try {
+            const args = this.query.args;
+            const len = args.length;
+            const rightResults: unknown[] = new Array(len);
+            const resolve = this.resolveArg;
+            if (resolve) {
+                for (let i = 0; i < len; i++) {
+                    const val = resolve(args[i], entity, event);
+                    if (val === MISSING_ARG) {
+                        return MISSING_ARG;
+                    }
+                    rightResults[i] = val;
+                }
+            } else {
+                for (let i = 0; i < len; i++) {
+                    const result = this.getArg(args[i], entity, event);
+                    if (isLeft(result)) {
+                        return MISSING_ARG;
+                    }
+                    rightResults[i] = result.right;
+                }
+            }
+
+            const result = rightResults as unknown as ArgsToData<Args>;
+            if (cacheStep) {
+                this.entityResults.set(entity, result);
+            }
+            return result;
+        } catch (e) {
+            if (!(e instanceof Error)) {
+                throw e;
+            } else {
+                e.message = `${e.message} at query ${this.query.name}`;
+                throw e;
+            }
         }
     }
 
     getResultForEntity(entity: Entity,
         event?: readonly [EcsEvent<unknown>, unknown]): Either<undefined, ArgsToData<Args>> {
-
-        const isStep = event ? event[0] === StepEvent : true;
-        if (isStep && this.entityResults.has(entity)) {
-            // Update referenced queries
-            for (const arg of this.query.queries) {
-                const cached = this.queryCache.get(arg);
-                cached.getResult();
-            }
-            // Return from cache
-            return right(this.entityResults.get(entity)!);
-        } else {
-            // Create cache entry / result for entity.
-            try {
-                const args = this.query.args;
-                const rightResults: unknown[] = new Array(args.length);
-                for (let i = 0; i < args.length; i++) {
-                    const result = this.getArg(args[i], entity, event);
-                    if (isLeft(result)) {
-                        return left(undefined);
-                    }
-                    rightResults[i] = result.right;
-                }
-
-                const result = rightResults as unknown as ArgsToData<Args>;
-
-                if (isStep) {
-                    this.entityResults.set(entity, result);
-                }
-                return right(result);
-            } catch (e) {
-                if (!(e instanceof Error)) {
-                    throw e;
-                } else {
-                    e.message = `${e.message} at query ${this.query.name}`;
-                    throw e;
-                }
-            }
+        const res = this.buildArgsForEntity(entity, event, this.canCacheStep(event));
+        if (res === MISSING_ARG) {
+            return left(undefined);
         }
+        return right(res);
     }
 
     getResult({ entities, event }: {
         entities?: Iterable<Entity>,
         event?: readonly [EcsEvent<unknown>, unknown],
     } = {}): QueryResults<Query<Args>> {
+        const cacheStep = !entities && this.canCacheStep(event);
 
-        // Only use the cache if the event is a step event and there are
-        // no entities specified (i.e. use all entities).
-        const isStep = event ? event[0] === StepEvent : true;
-
-        if (isStep && !entities && this.valid) {
+        if (cacheStep && this.valid) {
             return this.wrappedResult;
         }
 
-        let supportedEntities: Iterable<Entity>;
-        if (entities || event?.[0] === DeleteEvent) {
-            supportedEntities = [...entities ?? this.entities.values()].filter(entity => {
-                // Don't rely on the cached query when checking if the entity is supported
-                // because the entity (and its entry in the cached query) may have already
-                // been removed (e.g. in the case of DeleteEvent).
-                return this.entities.has(entity.uuid) || this.query.supportsEntity(entity);
-            });
-        } else {
-            supportedEntities = this.entities.values();
+        if (cacheStep && event?.[0] !== DeleteEvent) {
+            // Fast path: rebuild wrappedResult in place without allocating intermediate arrays
+            const out = this.wrappedResult;
+            let outIdx = 0;
+            for (const entity of this.entities.values()) {
+                const row = this.buildArgsForEntity(entity, event, true);
+                if (row !== MISSING_ARG) {
+                    out[outIdx++] = row;
+                }
+            }
+            out.length = outIdx;
+            this.resultValid = true;
+            return out;
         }
 
         const queryResults: QueryResults<Query<Args>> = [];
-        for (const entity of supportedEntities) {
-            const result = this.getResultForEntity(entity, event);
-            if (isLeft(result)) {
-                continue;
+        if (entities || event?.[0] === DeleteEvent) {
+            const source = entities ?? this.entities.values();
+            for (const entity of source) {
+                if (!this.entities.has(entity.uuid) && !this.query.supportsEntity(entity)) {
+                    continue;
+                }
+                const row = this.buildArgsForEntity(entity, event, false);
+                if (row !== MISSING_ARG) {
+                    queryResults.push(row);
+                }
             }
-            queryResults.push(result.right);
+        } else {
+            for (const entity of this.entities.values()) {
+                const row = this.buildArgsForEntity(entity, event, false);
+                if (row !== MISSING_ARG) {
+                    queryResults.push(row);
+                }
+            }
         }
 
-        // Don't cache events other than Step
-        if (!isStep || entities) {
-            return queryResults;
-        }
-
-        // We use the same wrappedResult instead of reassigning it because
-        // otherwise, we'd have to update the references of all queries
-        // that depend on this query.
-        this.wrappedResult.length = 0;
-        for (let i = 0; i < queryResults.length; i++) {
-            this.wrappedResult[i] = queryResults[i];
-        }
-
-        this.resultValid = true;
-        return this.wrappedResult;
+        return queryResults;
     }
 
     clearStepCache() {
@@ -252,9 +322,12 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
         if (!this.resultValid) {
             return false;
         }
-        for (const arg of this.query.args) {
-            if (arg instanceof Query && !this.queryCache.get(arg).valid) {
-                return false;
+        if (this.query.queries.length > 0) {
+            const children = this.getChildEntries();
+            for (let i = 0; i < children.length; i++) {
+                if (!children[i].valid) {
+                    return false;
+                }
             }
         }
         return true;
@@ -315,8 +388,13 @@ class CachelessQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTy
 
 type QueryArgsList = readonly ArgTypes[];
 export class QueryCache extends DefaultMap<Query, QueryCacheEntry> {
-    constructor(entities: EntityMapWithEvents, resources: ResourceMapWrapped, getArg: World['getArg']) {
-        super((query: Query) => new CachedQueryCacheEntry(this, query, getArg, entities, resources));
+    constructor(
+        entities: EntityMapWithEvents,
+        resources: ResourceMapWrapped,
+        getArg: World['getArg'],
+        resolveArg?: FastResolveArg,
+    ) {
+        super((query: Query) => new CachedQueryCacheEntry(this, query, getArg, entities, resources, resolveArg));
     }
 
     override get<Args extends QueryArgsList>(query: Query<Args>): QueryCacheEntry<Args> {

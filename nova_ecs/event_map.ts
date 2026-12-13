@@ -18,6 +18,9 @@ export interface SyncSubscription {
 type Callback<V> = (val: V) => void;
 export class SyncSubject<V> {
     private subscriptions = new Map<SyncSubscription, Callback<V>>();
+    get hasSubscribers(): boolean {
+        return this.subscriptions.size > 0;
+    }
     subscribe(callback: Callback<V>) {
         const subscription: SyncSubscription = {
             unsubscribe: () => {
@@ -30,6 +33,9 @@ export class SyncSubject<V> {
     }
 
     next(val: V) {
+        if (this.subscriptions.size === 0) {
+            return;
+        }
         for (const callback of this.subscriptions.values()) {
             callback(val);
         }
@@ -50,29 +56,37 @@ export class EventMap<K, V> extends Map<K, V> {
     }
 
     override clear(): void {
-        const toDelete = new Set([...this.entries()]);
-        super.clear();
-        this.events.delete.next(toDelete);
+        if (this.events.delete.hasSubscribers) {
+            const toDelete = new Set<[K, V]>(this.entries());
+            super.clear();
+            this.events.delete.next(toDelete);
+        } else {
+            super.clear();
+        }
     }
     override set(key: K, value: V, silent = false): this {
-        let hadKeyAlready = this.has(key);
-        super.set(key, value);
-        this.events?.setAlways.next([key, value]);
-        if (silent) {
-            // Do not emit events, except for setAlways
-            // because QueryCache must always know about changes.
+        const events = this.events;
+        if (!events) {
+            super.set(key, value);
             return this;
         }
-
-        // When constructing with entries, events may
-        // not yet be defined, hence the `?`.
-        this.events?.set.next([key, value]);
-        if (!hadKeyAlready) {
-            this.events?.add.next([key, value]);
+        const hadKeyAlready = !silent && events.add.hasSubscribers ? this.has(key) : true;
+        super.set(key, value);
+        const emitAlways = events.setAlways.hasSubscribers;
+        const emitSet = !silent && events.set.hasSubscribers;
+        const emitAdd = !silent && !hadKeyAlready && events.add.hasSubscribers;
+        if (emitAlways || emitSet || emitAdd) {
+            const pair: [K, V] = [key, value];
+            if (emitAlways) events.setAlways.next(pair);
+            if (emitSet) events.set.next(pair);
+            if (emitAdd) events.add.next(pair);
         }
         return this;
     }
     override delete(key: K) {
+        if (!this.events.delete.hasSubscribers) {
+            return super.delete(key);
+        }
         let toDelete: Set<[K, V]> | undefined;
         if (this.has(key)) {
             const val = this.get(key)!;

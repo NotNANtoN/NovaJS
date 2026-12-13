@@ -1,7 +1,7 @@
 import { Entities, GetEntity, UUID } from 'nova_ecs/arg_types';
 import { AsyncSystem } from 'nova_ecs/async_system';
 import { Angle } from 'nova_ecs/datatypes/angle';
-import { Position } from 'nova_ecs/datatypes/position';
+import { BOUNDARY, Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
 import { Optional } from 'nova_ecs/optional';
@@ -230,25 +230,100 @@ function warmConquestHulls(
     }
 }
 
+const ORIGIN_POSITION = new Position(0, 0);
+const ZERO_VECTOR = new Vector(0, 0);
+const WORLD_PERIOD = BOUNDARY * 2;
+const CONQUEST_TACTICAL_REASSESS_MS = 125; // ~8 Hz tactical reassessment (steering/aim stay 60 Hz)
+
+function wrappedDelta(from: number, to: number): number {
+    let d = to - from;
+    if (d >= BOUNDARY) d -= WORLD_PERIOD;
+    else if (d < -BOUNDARY) d += WORLD_PERIOD;
+    return d;
+}
+
+function wrappedDistSq(ax: number, ay: number, bx: number, by: number): number {
+    const dx = wrappedDelta(ax, bx);
+    const dy = wrappedDelta(ay, by);
+    return dx * dx + dy * dy;
+}
+
+function wrappedAngleBetween(fromX: number, fromY: number, toX: number, toY: number): Angle {
+    const dx = wrappedDelta(fromX, toX);
+    const dy = wrappedDelta(fromY, toY);
+    return new Angle(Math.atan2(dx, -dy));
+}
+
+function conquestJumpAngle(sourceSystem: string, destSystem: string): Angle {
+    const sourcePos = CONQUEST_SYSTEM_POSITIONS[sourceSystem] ?? [-45, 0];
+    const destPos = CONQUEST_SYSTEM_POSITIONS[destSystem] ?? [45, 0];
+    return new Angle(Math.atan2(destPos[0] - sourcePos[0], -(destPos[1] - sourcePos[1])));
+}
+
+interface BotTacticalCache {
+    friendlyPower: number;
+    enemyPower: number;
+    maxEnemyTier: number;
+    bestEnemyUuid: string | undefined;
+    closestEnemyUuid: string | undefined;
+    closestEnemyDistSq: number;
+    retreatRecommended: boolean;
+    assessedAt: number;
+    lastAttacker: string | undefined;
+    provocationSig: number;
+    shipCount: number;
+}
+
+interface TacticalShipSummary {
+    uuid: string;
+    x: number;
+    y: number;
+    govtId: number | undefined;
+    isPlayer: boolean;
+    isConquestPlayer: boolean;
+    playerFaction: number | undefined;
+    hpRatio: number;
+    tier: number;
+    power: number;
+}
+
+const botTacticalCache = new WeakMap<Entity, BotTacticalCache>();
+const tacticalShipScratch: TacticalShipSummary[] = [];
+const planetPositionsScratch: Position[] = [];
+const allPlanetPositionsScratch: Position[] = [];
+const cachedSystemPlanets = new WeakMap<object, Map<string, Position[]>>();
+const fallbackOriginPlanets: Position[] = [ORIGIN_POSITION];
+
 function resolveConquestSystemPlanets(
     gameData: import('novadatainterface/GameDataInterface').GameDataInterface,
     systemId: string,
     livePlanets: ReadonlyArray<readonly [string, import('nova_ecs/plugins/movement_plugin').MovementState, import('./planet_plugin').PlanetType]>,
 ): Position[] {
-    const inhabitedLive: Position[] = [];
-    const allLive: Position[] = [];
-    for (const [, mov, planet] of livePlanets) {
-        const pos = new Position(mov.position.x, mov.position.y);
-        allLive.push(pos);
+    planetPositionsScratch.length = 0;
+    allPlanetPositionsScratch.length = 0;
+    for (let i = 0; i < livePlanets.length; i++) {
+        const entry = livePlanets[i];
+        const pos = entry[1].position;
+        allPlanetPositionsScratch.push(pos);
+        const planet = entry[2];
         if (planet.inhabited !== false && planet.canLand !== false) {
-            inhabitedLive.push(pos);
+            planetPositionsScratch.push(pos);
         }
     }
-    if (inhabitedLive.length > 0) {
-        return inhabitedLive;
+    if (planetPositionsScratch.length > 0) {
+        return planetPositionsScratch;
     }
-    if (allLive.length > 0) {
-        return allLive;
+    if (allPlanetPositionsScratch.length > 0) {
+        return allPlanetPositionsScratch;
+    }
+    let perGameData = cachedSystemPlanets.get(gameData);
+    if (!perGameData) {
+        perGameData = new Map();
+        cachedSystemPlanets.set(gameData, perGameData);
+    }
+    const existing = perGameData.get(systemId);
+    if (existing) {
+        return existing;
     }
     const sys = gameData.data.System.getCached?.(systemId);
     const cachedPositions: Position[] = [];
@@ -259,10 +334,11 @@ function resolveConquestSystemPlanets(
         }
     }
     if (cachedPositions.length > 0) {
+        perGameData.set(systemId, cachedPositions);
         return cachedPositions;
     }
     // Fallback to homeworld center (Sol / Earth at [0, 0])
-    return [new Position(0, 0)];
+    return fallbackOriginPlanets;
 }
 
 function resolveBotShipData(
@@ -670,58 +746,22 @@ const ConquestBotLifecycleSystem = new System({
             }
         }
 
-        // Reusable zero-allocation scratch result for 60 Hz Tactical Utility AI
-        const tacticalScratch = {
-            friendlyPower: 0,
-            enemyPower: 0,
-            maxEnemyTier: 0,
-            bestEnemyUuid: undefined as string | undefined,
-            closestEnemyUuid: undefined as string | undefined,
-            closestEnemyDistSq: Infinity,
-        };
-
-        const assessLocalForceBalance = (
-            botUuid: string,
-            botState: ConquestBotState,
-            position: Position,
-            botEntity: Entity,
-            selfEffectiveTier: number,
-            selfPower: number,
-            squadLeaderTargetUuid: string | undefined,
-        ) => {
-            tacticalScratch.friendlyPower = selfPower;
-            tacticalScratch.enemyPower = 0;
-            tacticalScratch.maxEnemyTier = 0;
-            tacticalScratch.bestEnemyUuid = undefined;
-            tacticalScratch.closestEnemyUuid = undefined;
-            tacticalScratch.closestEnemyDistSq = Infinity;
-
-            let bestUtility = -Infinity;
-            const awarenessRadiusSq =
-                CONQUEST_TACTICAL_AWARENESS_RADIUS * CONQUEST_TACTICAL_AWARENESS_RADIUS;
-            const lastAttacker = botEntity.components.get(LastAttackerComponent);
-
-            for (const [
-                candidateUuid,
-                candidateMov,
-                candidateShip,
-                ,
-                candidateGovt,
-                candidatePlayer,
-                candidateDisabled,
-                candidateBot,
-                ,
-                ,
-                candidateDestruction,
-                candidatePlayerDeath,
-                candidateJump,
-                candidateCloak,
-                candidateShield,
-                candidateArmor,
-            ] of ships) {
+        const awarenessRadiusSq =
+            CONQUEST_TACTICAL_AWARENESS_RADIUS * CONQUEST_TACTICAL_AWARENESS_RADIUS;
+        let shipSummariesBuilt = false;
+        const ensureShipSummaries = () => {
+            if (shipSummariesBuilt) return;
+            shipSummariesBuilt = true;
+            let count = 0;
+            for (let i = 0; i < ships.length; i++) {
+                const row = ships[i];
+                const candidateDisabled = row[6];
+                const candidateDestruction = row[10];
+                const candidatePlayerDeath = row[11];
+                const candidateJump = row[12];
+                const candidateCloak = row[13];
                 if (
-                    candidateUuid === botUuid
-                    || candidateDisabled
+                    candidateDisabled
                     || candidateDestruction
                     || candidatePlayerDeath
                     || candidateJump?.phase === 'departing'
@@ -730,107 +770,171 @@ const ConquestBotLifecycleSystem = new System({
                 ) {
                     continue;
                 }
-                const candGovtId = candidateBot?.factionGovt ?? candidateGovt?.id;
-                const isEnemyNpc = candGovtId !== undefined
-                    && candGovtId !== botState.factionGovt
-                    && (candGovtId === FEDERATION_GOVT
-                        || candGovtId === AURORAN_GOVT
-                        || candGovtId === 130);
-                const provoked = provocations
-                    ? (
-                        isPersonallyProvoked(provocations, botUuid, candidateUuid)
-                        || isProvoked(
-                            provocations,
-                            botState.factionGovt,
-                            candidateUuid,
-                            (a, b) => (a === b ? 'ally' : 'enemy'),
-                        )
-                    )
-                    : lastAttacker === candidateUuid;
-                const isEnemyPlayer = Boolean(
-                    candidatePlayer && (
-                        provoked
-                        || (
-                            isConquestMode(candidatePlayer)
-                            && (
-                                playerConquestFaction(candidatePlayer, candidateShip?.id) !== botState.factionGovt
-                                || systemId !== botState.homeSystem
-                            )
-                        )
-                    ),
-                );
-                const isEnemy = isEnemyNpc || isEnemyPlayer;
-                const isAlly = !isEnemy && (
-                    candGovtId === botState.factionGovt
-                    || Boolean(
-                        candidatePlayer
-                        && isConquestMode(candidatePlayer)
-                        && playerConquestFaction(candidatePlayer, candidateShip?.id) === botState.factionGovt,
-                    )
-                );
-                if (!isEnemy && !isAlly) {
-                    continue;
-                }
-
-                const dx = candidateMov.position.x - position.x;
-                const dy = candidateMov.position.y - position.y;
-                const dSq = dx * dx + dy * dy;
+                const candidateUuid = row[0];
+                const candidateMov = row[1];
+                const candidateShip = row[2];
+                const candidateGovt = row[4];
+                const candidatePlayer = row[5];
+                const candidateBot = row[7];
+                const candidateShield = row[14];
+                const candidateArmor = row[15];
 
                 const candMaxHp = (candidateShield?.max ?? 0) + (candidateArmor?.max ?? 0);
                 const candCurHp = (candidateShield?.current ?? 0) + (candidateArmor?.current ?? 0);
                 const candHpRatio = candMaxHp > 0 ? candCurHp / candMaxHp : 1;
                 const candTier = estimateHullCombatTier(candidateShip?.id, candidateBot?.tier);
                 const candPower = evaluateShipCombatPower(candTier, candHpRatio, candMaxHp);
+                const isConqPlayer = Boolean(candidatePlayer && isConquestMode(candidatePlayer));
+                const playerFaction = isConqPlayer
+                    ? playerConquestFaction(candidatePlayer!, candidateShip?.id)
+                    : undefined;
+
+                let entry = tacticalShipScratch[count];
+                if (!entry) {
+                    entry = {
+                        uuid: candidateUuid,
+                        x: candidateMov.position.x,
+                        y: candidateMov.position.y,
+                        govtId: candidateBot?.factionGovt ?? candidateGovt?.id,
+                        isPlayer: Boolean(candidatePlayer),
+                        isConquestPlayer: isConqPlayer,
+                        playerFaction,
+                        hpRatio: candHpRatio,
+                        tier: candTier,
+                        power: candPower,
+                    };
+                    tacticalShipScratch[count] = entry;
+                } else {
+                    entry.uuid = candidateUuid;
+                    entry.x = candidateMov.position.x;
+                    entry.y = candidateMov.position.y;
+                    entry.govtId = candidateBot?.factionGovt ?? candidateGovt?.id;
+                    entry.isPlayer = Boolean(candidatePlayer);
+                    entry.isConquestPlayer = isConqPlayer;
+                    entry.playerFaction = playerFaction;
+                    entry.hpRatio = candHpRatio;
+                    entry.tier = candTier;
+                    entry.power = candPower;
+                }
+                count++;
+            }
+            tacticalShipScratch.length = count;
+        };
+
+        const assessLocalForceBalanceInto = (
+            out: BotTacticalCache,
+            botUuid: string,
+            botState: ConquestBotState,
+            posX: number,
+            posY: number,
+            botEntity: Entity,
+            selfEffectiveTier: number,
+            selfPower: number,
+            squadLeaderTargetUuid: string | undefined,
+        ) => {
+            ensureShipSummaries();
+            out.friendlyPower = selfPower;
+            out.enemyPower = 0;
+            out.maxEnemyTier = 0;
+            out.bestEnemyUuid = undefined;
+            out.closestEnemyUuid = undefined;
+            out.closestEnemyDistSq = Infinity;
+
+            let bestUtility = -Infinity;
+            const lastAttacker = botEntity.components.get(LastAttackerComponent);
+            const botFaction = botState.factionGovt;
+            const notInHomeSystem = systemId !== botState.homeSystem;
+
+            for (let i = 0; i < tacticalShipScratch.length; i++) {
+                const cand = tacticalShipScratch[i];
+                const candidateUuid = cand.uuid;
+                if (candidateUuid === botUuid) {
+                    continue;
+                }
+                const candGovtId = cand.govtId;
+                const isEnemyNpc = candGovtId !== undefined
+                    && candGovtId !== botFaction
+                    && (candGovtId === FEDERATION_GOVT
+                        || candGovtId === AURORAN_GOVT
+                        || candGovtId === 130);
+                let isEnemyPlayer = false;
+                if (cand.isPlayer) {
+                    const provoked = provocations
+                        ? (
+                            isPersonallyProvoked(provocations, botUuid, candidateUuid)
+                            || isProvoked(
+                                provocations,
+                                botFaction,
+                                candidateUuid,
+                                (a, b) => (a === b ? 'ally' : 'enemy'),
+                            )
+                        )
+                        : lastAttacker === candidateUuid;
+                    isEnemyPlayer = provoked
+                        || (cand.isConquestPlayer && (cand.playerFaction !== botFaction || notInHomeSystem));
+                }
+                const isEnemy = isEnemyNpc || isEnemyPlayer;
+                const isAlly = !isEnemy && (
+                    candGovtId === botFaction
+                    || (cand.isConquestPlayer && cand.playerFaction === botFaction)
+                );
+                if (!isEnemy && !isAlly) {
+                    continue;
+                }
+
+                const dx = cand.x - posX;
+                const dy = cand.y - posY;
+                const dSq = dx * dx + dy * dy;
 
                 if (isAlly) {
                     if (dSq <= awarenessRadiusSq) {
-                        tacticalScratch.friendlyPower += candPower;
+                        out.friendlyPower += cand.power;
                     }
                     continue;
                 }
 
-                if (dSq < tacticalScratch.closestEnemyDistSq) {
-                    tacticalScratch.closestEnemyDistSq = dSq;
-                    tacticalScratch.closestEnemyUuid = candidateUuid;
+                if (dSq < out.closestEnemyDistSq) {
+                    out.closestEnemyDistSq = dSq;
+                    out.closestEnemyUuid = candidateUuid;
                 }
                 if (dSq <= awarenessRadiusSq) {
-                    tacticalScratch.enemyPower += candPower;
-                    if (candTier > tacticalScratch.maxEnemyTier) {
-                        tacticalScratch.maxEnemyTier = candTier;
+                    out.enemyPower += cand.power;
+                    if (cand.tier > out.maxEnemyTier) {
+                        out.maxEnemyTier = cand.tier;
                     }
                 }
 
                 const utility = scoreEnemyTargetUtility({
                     distance: Math.sqrt(dSq),
                     selfTier: selfEffectiveTier,
-                    targetTier: candTier,
-                    targetHealthRatio: candHpRatio,
+                    targetTier: cand.tier,
+                    targetHealthRatio: cand.hpRatio,
                     isSquadTarget: candidateUuid === squadLeaderTargetUuid,
                     isLastAttacker: candidateUuid === lastAttacker,
                 });
                 if (utility > bestUtility) {
                     bestUtility = utility;
-                    tacticalScratch.bestEnemyUuid = candidateUuid;
+                    out.bestEnemyUuid = candidateUuid;
                 }
             }
-            return tacticalScratch;
         };
 
         // 4. Drive Conquest Tactical Utility AI state machine
         // ('gather' -> shipyard upgrade -> 'attack' / 'raid' <-> 'retreat')
-        for (const [
-            botUuid,
-            botState,
-            movement,
-            physics,
-            shipComp,
-            targetComp,
-            weapons,
-            disabled,
-            selfShield,
-            selfArmor,
-            botEntity,
-        ] of bots) {
+        for (let botIdx = 0; botIdx < bots.length; botIdx++) {
+            const [
+                botUuid,
+                botState,
+                movement,
+                physics,
+                shipComp,
+                targetComp,
+                weapons,
+                disabled,
+                selfShield,
+                selfArmor,
+                botEntity,
+            ] = bots[botIdx];
             if (disabled || botEntity.components.has(JumpStateComponent)) {
                 continue;
             }
@@ -845,36 +949,87 @@ const ConquestBotLifecycleSystem = new System({
             const selfEffectiveTier = estimateHullCombatTier(shipComp.id, botState.tier);
             const selfPower = evaluateShipCombatPower(selfEffectiveTier, selfHealthRatio, selfMaxHp);
 
-            const squadLeaderTargetUuid = (
-                botState.squadLeaderUuid
-                && botState.squadLeaderUuid !== botUuid
-            )
-                ? entities.get(botState.squadLeaderUuid)?.components.get(TargetComponent)?.target
-                : undefined;
+            let tactical = botTacticalCache.get(botEntity);
+            const curLastAttacker = botEntity.components.get(LastAttackerComponent);
+            const curProvocationSig = provocations
+                ? ((provocations.attackersByVictimGovernment.get(botState.factionGovt)?.size ?? 0) * 1024
+                    + (provocations.personalAttackersByVictim.get(botUuid)?.size ?? 0) * 32
+                    + provocations.lastProvocationAt.size)
+                : 0;
+            const cachedEnemyInvalid = tactical?.bestEnemyUuid !== undefined && (() => {
+                const e = entities.get(tactical!.bestEnemyUuid!);
+                return !e
+                    || e.components.get(DisabledComponent) === true
+                    || e.components.has(DestructionStartedComponent)
+                    || e.components.has(PlayerDeathComponent);
+            })();
+            // Reassess immediately on first sight, provocation/attacker change, or target loss; otherwise stagger at ~8 Hz
+            const needsReassess = !tactical
+                || cachedEnemyInvalid
+                || tactical.lastAttacker !== curLastAttacker
+                || tactical.provocationSig !== curProvocationSig
+                || tactical.shipCount !== ships.length
+                || time.time < tactical.assessedAt
+                || (time.time - tactical.assessedAt) >= CONQUEST_TACTICAL_REASSESS_MS;
+            const firstAssess = !tactical;
+            if (!tactical) {
+                tactical = {
+                    friendlyPower: selfPower,
+                    enemyPower: 0,
+                    maxEnemyTier: 0,
+                    bestEnemyUuid: undefined,
+                    closestEnemyUuid: undefined,
+                    closestEnemyDistSq: Infinity,
+                    retreatRecommended: false,
+                    assessedAt: time.time,
+                    lastAttacker: curLastAttacker,
+                    provocationSig: curProvocationSig,
+                    shipCount: ships.length,
+                };
+                botTacticalCache.set(botEntity, tactical);
+            }
+            if (needsReassess) {
+                const squadLeaderTargetUuid = (
+                    botState.squadLeaderUuid
+                    && botState.squadLeaderUuid !== botUuid
+                )
+                    ? entities.get(botState.squadLeaderUuid)?.components.get(TargetComponent)?.target
+                    : undefined;
+                assessLocalForceBalanceInto(
+                    tactical,
+                    botUuid,
+                    botState,
+                    movement.position.x,
+                    movement.position.y,
+                    botEntity,
+                    selfEffectiveTier,
+                    selfPower,
+                    squadLeaderTargetUuid,
+                );
+                tactical.retreatRecommended = shouldBotRetreat({
+                    selfTier: selfEffectiveTier,
+                    selfHealthRatio,
+                    friendlyPower: tactical.friendlyPower,
+                    enemyPower: tactical.enemyPower,
+                    maxEnemyTier: tactical.maxEnemyTier,
+                    isGarrison: botState.garrison,
+                });
+                tactical.lastAttacker = curLastAttacker;
+                tactical.provocationSig = curProvocationSig;
+                tactical.shipCount = ships.length;
+                tactical.assessedAt = firstAssess
+                    ? time.time - ((botIdx * 16) % CONQUEST_TACTICAL_REASSESS_MS)
+                    : time.time;
+            }
+            const retreatRecommended = tactical.retreatRecommended;
 
-            const tactical = assessLocalForceBalance(
-                botUuid,
-                botState,
-                movement.position,
-                botEntity,
-                selfEffectiveTier,
-                selfPower,
-                squadLeaderTargetUuid,
-            );
-            const retreatRecommended = shouldBotRetreat({
-                selfTier: selfEffectiveTier,
-                selfHealthRatio,
-                friendlyPower: tactical.friendlyPower,
-                enemyPower: tactical.enemyPower,
-                maxEnemyTier: tactical.maxEnemyTier,
-                isGarrison: botState.garrison,
-            });
-
-            let closestPlanet = systemPlanets[0] ?? new Position(0, 0);
-            let closestPlanetDistSq = closestPlanet.subtract(movement.position).lengthSquared;
+            const posX = movement.position.x;
+            const posY = movement.position.y;
+            let closestPlanet = systemPlanets[0] ?? ORIGIN_POSITION;
+            let closestPlanetDistSq = wrappedDistSq(posX, posY, closestPlanet.x, closestPlanet.y);
             for (let pIdx = 1; pIdx < systemPlanets.length; pIdx++) {
                 const candidatePlanet = systemPlanets[pIdx]!;
-                const dSq = candidatePlanet.subtract(movement.position).lengthSquared;
+                const dSq = wrappedDistSq(posX, posY, candidatePlanet.x, candidatePlanet.y);
                 if (dSq < closestPlanetDistSq) {
                     closestPlanetDistSq = dSq;
                     closestPlanet = candidatePlanet;
@@ -909,15 +1064,9 @@ const ConquestBotLifecycleSystem = new System({
                             }
                         }
                     }
-                    const sourcePos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [-45, 0];
-                    const destPos = CONQUEST_SYSTEM_POSITIONS[otherSystem] ?? [45, 0];
-                    const jumpDir = new Vector(
-                        destPos[0] - sourcePos[0],
-                        destPos[1] - sourcePos[1],
-                    ).normalize();
 
                     if (distanceFromSystemOrigin(movement.position) < 950) {
-                        movement.turnTo = jumpDir.angle;
+                        movement.turnTo = conquestJumpAngle(systemId, otherSystem);
                         movement.accelerating = 1;
                         movement.turnBack = false;
                     } else {
@@ -940,15 +1089,15 @@ const ConquestBotLifecycleSystem = new System({
                     if (physics) {
                         const cmd = approachTarget(
                             movement,
-                            { position: closestPlanet, velocity: new Vector(0, 0) },
+                            { position: closestPlanet, velocity: ZERO_VECTOR },
                             physics,
                             { standoff: 0 },
                         );
-                        movement.turnTo = cmd.turnTo ?? closestPlanet.subtract(movement.position).angle;
+                        movement.turnTo = cmd.turnTo ?? wrappedAngleBetween(posX, posY, closestPlanet.x, closestPlanet.y);
                         movement.accelerating = 1;
                         movement.turnBack = false;
                     } else {
-                        movement.turnTo = closestPlanet.subtract(movement.position).angle;
+                        movement.turnTo = wrappedAngleBetween(posX, posY, closestPlanet.x, closestPlanet.y);
                         movement.accelerating = 1;
                         movement.turnBack = false;
                     }
@@ -1007,15 +1156,15 @@ const ConquestBotLifecycleSystem = new System({
                         if (physics) {
                             const cmd = approachTarget(
                                 movement,
-                                { position: closestPlanet, velocity: new Vector(0, 0) },
+                                { position: closestPlanet, velocity: ZERO_VECTOR },
                                 physics,
                                 { standoff: 0 },
                             );
-                            movement.turnTo = cmd.turnTo ?? closestPlanet.subtract(movement.position).angle;
+                            movement.turnTo = cmd.turnTo ?? wrappedAngleBetween(posX, posY, closestPlanet.x, closestPlanet.y);
                             movement.accelerating = 1;
                             movement.turnBack = false;
                         } else {
-                            movement.turnTo = closestPlanet.subtract(movement.position).angle;
+                            movement.turnTo = wrappedAngleBetween(posX, posY, closestPlanet.x, closestPlanet.y);
                             movement.accelerating = 1;
                             movement.turnBack = false;
                         }
@@ -1152,8 +1301,11 @@ const ConquestBotLifecycleSystem = new System({
                 // 3. Physically pull and scoop nearby floating Ore / Salvage packages!
                 let nearestOreUuid: string | undefined;
                 let nearestOreMov: import('nova_ecs/plugins/movement_plugin').MovementState | undefined;
-                let nearestOreDist = 550;
-                for (const [oreUuid, ore, oreMov] of ores) {
+                let nearestOreDistSq = 550 * 550;
+                const magnetRadius = CONQUEST_BASE_MAGNET_RADIUS + botState.tier * 20;
+                const magnetRadiusSq = magnetRadius * magnetRadius;
+                for (let oIdx = 0; oIdx < ores.length; oIdx++) {
+                    const [oreUuid, ore, oreMov] = ores[oIdx];
                     if (!entities.has(oreUuid)) continue;
                     if (
                         ore.spawnedAt !== undefined
@@ -1161,9 +1313,10 @@ const ConquestBotLifecycleSystem = new System({
                     ) {
                         continue;
                     }
-                    const delta = movement.position.subtract(oreMov.position);
-                    const dist = delta.length;
-                    if (dist <= 34) {
+                    const dx = wrappedDelta(oreMov.position.x, posX);
+                    const dy = wrappedDelta(oreMov.position.y, posY);
+                    const distSq = dx * dx + dy * dy;
+                    if (distSq <= 34 * 34) {
                         botState.gatheredCredits += conquestOreCreditValue(
                             ore.commodity,
                             ore.tons,
@@ -1172,12 +1325,15 @@ const ConquestBotLifecycleSystem = new System({
                         entities.delete(oreUuid);
                         continue;
                     }
-                    if (dist <= CONQUEST_BASE_MAGNET_RADIUS + botState.tier * 20) {
-                        const pull = delta.normalize().scale(CONQUEST_MAGNET_ACCEL * 0.016);
-                        oreMov.velocity = oreMov.velocity.add(pull);
+                    if (distSq <= magnetRadiusSq && distSq > 0) {
+                        const pullScale = (CONQUEST_MAGNET_ACCEL * 0.016) / Math.sqrt(distSq);
+                        oreMov.velocity = new Vector(
+                            oreMov.velocity.x + dx * pullScale,
+                            oreMov.velocity.y + dy * pullScale,
+                        );
                     }
-                    if (dist < nearestOreDist) {
-                        nearestOreDist = dist;
+                    if (distSq < nearestOreDistSq) {
+                        nearestOreDistSq = distSq;
                         nearestOreUuid = oreUuid;
                         nearestOreMov = oreMov;
                     }
@@ -1197,7 +1353,7 @@ const ConquestBotLifecycleSystem = new System({
                     const cmd = approachTarget(movement, nearestOreMov, physics, {
                         standoff: 0,
                     });
-                    movement.turnTo = cmd.turnTo ?? nearestOreMov.position.subtract(movement.position).angle;
+                    movement.turnTo = cmd.turnTo ?? wrappedAngleBetween(posX, posY, nearestOreMov.position.x, nearestOreMov.position.y);
                     movement.accelerating = 1;
                     movement.turnBack = false;
                 } else {
@@ -1205,8 +1361,9 @@ const ConquestBotLifecycleSystem = new System({
                     let closestRockUuid: string | undefined;
                     let closestRockMov: import('nova_ecs/plugins/movement_plugin').MovementState | undefined;
                     let closestRockDistSq = Infinity;
-                    for (const [rockUuid, rockMov] of asteroids) {
-                        const dSq = rockMov.position.subtract(movement.position).lengthSquared;
+                    for (let aIdx = 0; aIdx < asteroids.length; aIdx++) {
+                        const [rockUuid, rockMov] = asteroids[aIdx];
+                        const dSq = wrappedDistSq(posX, posY, rockMov.position.x, rockMov.position.y);
                         if (dSq < closestRockDistSq) {
                             closestRockDistSq = dSq;
                             closestRockUuid = rockUuid;
@@ -1218,8 +1375,10 @@ const ConquestBotLifecycleSystem = new System({
                         if (targetComp.target !== closestRockUuid) {
                             targetComp.target = closestRockUuid;
                         }
-                        const toRock = closestRockMov.position.subtract(movement.position);
-                        const dist = toRock.length;
+                        const rdx = wrappedDelta(posX, closestRockMov.position.x);
+                        const rdy = wrappedDelta(posY, closestRockMov.position.y);
+                        const dist = Math.sqrt(rdx * rdx + rdy * rdy);
+                        const toRockAngle = new Angle(Math.atan2(rdx, -rdy));
                         const effRange = getEffectiveWeaponRange(weapons, gameData) ?? 200;
                         const miningStandoff = Math.min(130, Math.max(85, effRange * 0.58));
                         if (physics) {
@@ -1227,12 +1386,12 @@ const ConquestBotLifecycleSystem = new System({
                                 standoff: miningStandoff,
                             });
                             movement.turnTo = dist <= Math.max(260, effRange * 1.3)
-                                ? toRock.angle
-                                : (cmd.turnTo ?? toRock.angle);
+                                ? toRockAngle
+                                : (cmd.turnTo ?? toRockAngle);
                             movement.accelerating = dist > miningStandoff + 25 ? cmd.accelerating : 0;
                             movement.turnBack = cmd.turnBack;
                         }
-                        const noseAngleDiff = Math.abs(movement.rotation.distanceTo(toRock.angle).angle);
+                        const noseAngleDiff = Math.abs(movement.rotation.distanceTo(toRockAngle).angle);
                         const canMine = dist <= Math.max(220, effRange * 1.1) && noseAngleDiff <= 0.38;
                         if (canMine) {
                             const nextAccum = (miningCreditAccumByBot.get(botUuid) ?? 0)
@@ -1289,12 +1448,7 @@ const ConquestBotLifecycleSystem = new System({
                     }
                 }
 
-                const sourcePos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [-45, 0];
-                const destPos = CONQUEST_SYSTEM_POSITIONS[otherSystem] ?? [45, 0];
-                const jumpDir = new Vector(
-                    destPos[0] - sourcePos[0],
-                    destPos[1] - sourcePos[1],
-                ).normalize();
+                const jumpAngle = conquestJumpAngle(systemId, otherSystem);
 
                 const isWingman = Boolean(
                     botState.squadId
@@ -1326,7 +1480,7 @@ const ConquestBotLifecycleSystem = new System({
                         const cmd = approachTarget(movement, leaderMov, physics, {
                             standoff: 110,
                         });
-                        movement.turnTo = cmd.turnTo ?? jumpDir.angle;
+                        movement.turnTo = cmd.turnTo ?? jumpAngle;
                         movement.accelerating = 1;
                         movement.turnBack = false;
                         continue;
@@ -1335,7 +1489,7 @@ const ConquestBotLifecycleSystem = new System({
 
                 // Solo raider or Squad Leader: fly along jumpDir until >= 980 units from origin
                 if (distanceFromSystemOrigin(movement.position) < 980) {
-                    movement.turnTo = jumpDir.angle;
+                    movement.turnTo = jumpAngle;
                     movement.accelerating = 1;
                     movement.turnBack = false;
                 } else {
@@ -1438,18 +1592,17 @@ const ConquestBotLifecycleSystem = new System({
                     } else {
                         // Active orbital patrol around the system center while
                         // scanning for threats.
-                        const distFromOrigin = movement.position.length;
-                        if (distFromOrigin > 520) {
-                            movement.turnTo = new Position(0, 0).subtract(movement.position).angle;
+                        const distSqFromOrigin = posX * posX + posY * posY;
+                        if (distSqFromOrigin > 520 * 520) {
+                            movement.turnTo = wrappedAngleBetween(posX, posY, 0, 0);
                             movement.accelerating = 1;
                             movement.turnBack = false;
-                        } else if (distFromOrigin < 220) {
-                            movement.turnTo = movement.position.angle;
+                        } else if (distSqFromOrigin < 220 * 220) {
+                            movement.turnTo = new Angle(Math.atan2(posX, -posY));
                             movement.accelerating = 1;
                             movement.turnBack = false;
                         } else {
-                            const tangentAngle = movement.position.angle.add(Math.PI * 0.5);
-                            movement.turnTo = tangentAngle;
+                            movement.turnTo = new Angle(Math.atan2(posX, -posY) + Math.PI * 0.5);
                             movement.accelerating = 1;
                             movement.turnBack = false;
                         }

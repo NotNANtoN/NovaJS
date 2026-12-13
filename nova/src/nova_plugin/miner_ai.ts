@@ -2,6 +2,9 @@ import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { ShipData } from 'novadatainterface/ShipData';
 import { Entities, GetEntity, UUID } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
+import { Angle } from 'nova_ecs/datatypes/angle';
+import { BOUNDARY } from 'nova_ecs/datatypes/position';
+import { Vector } from 'nova_ecs/datatypes/vector';
 import { Optional } from 'nova_ecs/optional';
 import {
     MovementPhysicsComponent,
@@ -147,6 +150,19 @@ export function createMinerSystems(
     };
 }
 
+const MINER_WORLD_PERIOD = BOUNDARY * 2;
+function minerWrappedDelta(from: number, to: number): number {
+    let d = to - from;
+    if (d >= BOUNDARY) d -= MINER_WORLD_PERIOD;
+    else if (d < -BOUNDARY) d += MINER_WORLD_PERIOD;
+    return d;
+}
+function minerWrappedDistSq(ax: number, ay: number, bx: number, by: number): number {
+    const dx = minerWrappedDelta(ax, bx);
+    const dy = minerWrappedDelta(ay, by);
+    return dx * dx + dy * dy;
+}
+
 function makeMinerTargetAI(chooseTarget: System) {
     return new System({
         name: 'MinerTargetAI',
@@ -165,8 +181,15 @@ function makeMinerTargetAI(chooseTarget: System) {
             if (destructionStarted || armor && armor.current <= 0) {
                 return;
             }
-            const currentTargetIsAsteroid = target.target !== undefined
-                && asteroids.some(([asteroidUuid]) => asteroidUuid === target.target);
+            let currentTargetIsAsteroid = false;
+            if (target.target !== undefined) {
+                for (let i = 0; i < asteroids.length; i++) {
+                    if (asteroids[i][0] === target.target) {
+                        currentTargetIsAsteroid = true;
+                        break;
+                    }
+                }
+            }
 
             // When the hold is full, stop targeting rocks so the miner returns to a planet to sell.
             if (isHoldFull(cargoHold)) {
@@ -181,10 +204,14 @@ function makeMinerTargetAI(chooseTarget: System) {
                 return;
             }
 
+            const mx = movement.position.x;
+            const my = movement.position.y;
+
             // If floating ore is nearby, clear any rock target so we pause shooting and scoop it.
             const oreSeekSq = MINING_ORE_SEEK_RANGE * MINING_ORE_SEEK_RANGE;
-            for (const [, oreMovement] of ores) {
-                if (oreMovement.position.subtract(movement.position).lengthSquared <= oreSeekSq) {
+            for (let i = 0; i < ores.length; i++) {
+                const orePos = ores[i][1].position;
+                if (minerWrappedDistSq(mx, my, orePos.x, orePos.y) <= oreSeekSq) {
                     target.target = undefined;
                     return;
                 }
@@ -196,9 +223,9 @@ function makeMinerTargetAI(chooseTarget: System) {
 
             let closest: string | undefined;
             let closestDistance = MINING_SEEK_RANGE * MINING_SEEK_RANGE;
-            for (const [asteroidUuid, asteroidMovement] of asteroids) {
-                const distance = asteroidMovement.position
-                    .subtract(movement.position).lengthSquared;
+            for (let i = 0; i < asteroids.length; i++) {
+                const [asteroidUuid, asteroidMovement] = asteroids[i];
+                const distance = minerWrappedDistSq(mx, my, asteroidMovement.position.x, asteroidMovement.position.y);
                 if (distance < closestDistance) {
                     closestDistance = distance;
                     closest = asteroidUuid;
@@ -228,17 +255,19 @@ function makeMinerApproachAI(follow: System) {
                 return;
             }
 
+            const mx = movement.position.x;
+            const my = movement.position.y;
             const targetUuid = target.target;
             // Full cargo hold and not in combat: fly to nearest planet, dock, and offload/sell.
             if (!targetUuid && isHoldFull(cargoHold) && cargoHold) {
                 let bestPlanet: typeof planets[number][0] | undefined;
                 let bestDistSq = Infinity;
-                for (const [planetMovement, planet] of planets) {
+                for (let i = 0; i < planets.length; i++) {
+                    const [planetMovement, planet] = planets[i];
                     if (planet.inhabited === false) {
                         continue;
                     }
-                    const distSq = planetMovement.position
-                        .subtract(movement.position).lengthSquared;
+                    const distSq = minerWrappedDistSq(mx, my, planetMovement.position.x, planetMovement.position.y);
                     if (distSq < bestDistSq) {
                         bestDistSq = distSq;
                         bestPlanet = planetMovement;
@@ -246,7 +275,7 @@ function makeMinerApproachAI(follow: System) {
                 }
                 if (!bestPlanet && planets.length > 0) {
                     bestPlanet = planets[0][0];
-                    bestDistSq = bestPlanet.position.subtract(movement.position).lengthSquared;
+                    bestDistSq = minerWrappedDistSq(mx, my, bestPlanet.position.x, bestPlanet.position.y);
                 }
                 if (!bestPlanet) {
                     return;
@@ -270,9 +299,9 @@ function makeMinerApproachAI(follow: System) {
             if (!targetUuid) {
                 let closestOre: typeof ores[number][1] | undefined;
                 let closestDistSq = MINING_ORE_SEEK_RANGE * MINING_ORE_SEEK_RANGE;
-                for (const [, oreMovement] of ores) {
-                    const distSq = oreMovement.position
-                        .subtract(movement.position).lengthSquared;
+                for (let i = 0; i < ores.length; i++) {
+                    const oreMovement = ores[i][1];
+                    const distSq = minerWrappedDistSq(mx, my, oreMovement.position.x, oreMovement.position.y);
                     if (distSq < closestDistSq) {
                         closestDistSq = distSq;
                         closestOre = oreMovement;
@@ -287,18 +316,27 @@ function makeMinerApproachAI(follow: System) {
                 return;
             }
 
-            const asteroid = asteroids.find(([uuid]) => uuid === targetUuid);
-            if (!asteroid) {
+            let asteroidMov: typeof asteroids[number][1] | undefined;
+            for (let i = 0; i < asteroids.length; i++) {
+                if (asteroids[i][0] === targetUuid) {
+                    asteroidMov = asteroids[i][1];
+                    break;
+                }
+            }
+            if (!asteroidMov) {
                 return;
             }
-            const command = approachTarget(movement, asteroid[1], physics, {
+            const command = approachTarget(movement, asteroidMov, physics, {
                 standoff: MINING_STANDOFF,
             });
             // Holding station leaves the nose wherever braking pointed it,
             // which is away from the rock. Track the rock instead so mining
             // fire keeps landing.
             movement.turnTo = command.turnTo
-                ?? asteroid[1].position.subtract(movement.position).angle;
+                ?? new Angle(Math.atan2(
+                    minerWrappedDelta(mx, asteroidMov.position.x),
+                    -minerWrappedDelta(my, asteroidMov.position.y),
+                ));
             movement.accelerating = command.accelerating;
             movement.turnBack = command.turnBack;
         },
@@ -306,6 +344,8 @@ function makeMinerApproachAI(follow: System) {
 }
 
 function makeMinerOreScoopSystem() {
+    const magnetRadiusSq = MINER_ORE_MAGNET_RADIUS * MINER_ORE_MAGNET_RADIUS;
+    const pickupRadiusSq = MINER_ORE_PICKUP_RADIUS * MINER_ORE_PICKUP_RADIUS;
     return new System({
         name: 'MinerOreScoopSystem',
         args: [OreComponent, MovementStateComponent, UUID, Entities,
@@ -314,7 +354,10 @@ function makeMinerOreScoopSystem() {
             if (platform !== 'node' || multiplayer.owner !== 'server' || !entities.has(selfUuid)) {
                 return;
             }
-            for (const [minerMovement, miner, existingHold, shipData, minerEntity] of collectors) {
+            const ox = movement.position.x;
+            const oy = movement.position.y;
+            for (let i = 0; i < collectors.length; i++) {
+                const [minerMovement, miner, existingHold, shipData, minerEntity] = collectors[i];
                 if (!miner.mining) {
                     continue;
                 }
@@ -325,17 +368,24 @@ function makeMinerOreScoopSystem() {
                 if (freeSpace <= 0) {
                     continue;
                 }
-                const delta = minerMovement.position.subtract(movement.position);
-                const distance = delta.length;
-                if (distance > MINER_ORE_MAGNET_RADIUS) {
+                const dx = minerWrappedDelta(ox, minerMovement.position.x);
+                const dy = minerWrappedDelta(oy, minerMovement.position.y);
+                const distSq = dx * dx + dy * dy;
+                if (distSq > magnetRadiusSq) {
                     continue;
                 }
-                if (distance > MINER_ORE_PICKUP_RADIUS) {
-                    const pull = delta.normalize().scale(140 * 0.016);
-                    movement.velocity = movement.velocity.add(pull);
-                    const speed = movement.velocity.length;
-                    if (speed > 120) {
-                        movement.velocity = movement.velocity.normalize().scale(120);
+                if (distSq > pickupRadiusSq) {
+                    if (distSq > 0) {
+                        const pullScale = (140 * 0.016) / Math.sqrt(distSq);
+                        let vx = movement.velocity.x + dx * pullScale;
+                        let vy = movement.velocity.y + dy * pullScale;
+                        const speedSq = vx * vx + vy * vy;
+                        if (speedSq > 120 * 120) {
+                            const s = 120 / Math.sqrt(speedSq);
+                            vx *= s;
+                            vy *= s;
+                        }
+                        movement.velocity = new Vector(vx, vy);
                     }
                     continue;
                 }
