@@ -23,6 +23,11 @@ import { EntityBudgetPlugin } from "./entity_budget";
 import { EscortPlugin } from "./escort_plugin";
 import { FireWeaponPlugin } from "./fire_weapon_plugin";
 import { FleetMemberComponent, FleetMemberDataCodec } from "./fleet_component";
+import { GameDataResource } from "./game_data_resource";
+import {
+    GovernmentRelationResource,
+    GovernmentRelationStore,
+} from "./govt_relations";
 import { HealthPlugin } from "./health_plugin";
 import { IonizedPlugin } from "./ionization_plugin";
 import { JettisonPlugin } from "./jettison_plugin";
@@ -31,6 +36,7 @@ import { LegalRecordPlugin } from "./legal_record_plugin";
 import { MissionPlugin } from "./mission_plugin";
 import { MissionShipsPlugin } from "./mission_ship_plugin";
 import { GovtComponent, GovtData } from "./npc_components";
+import { createProvocationState, ProvocationResource } from "./npc_hostility";
 import { OutfitPlugin } from "./outfit_plugin";
 import {
     PersComponent,
@@ -66,9 +72,11 @@ import { WeaponPlugin } from "./weapon_plugin";
  * Browser-trimmed counterpart to `SystemPlugin`.
  *
  * Registers every client-side gameplay plugin AND the replicated component
- * codecs needed to deserialize server-authored entities (`GovtComponent`,
- * `ConquestBotComponent`, `ConquestWorldStateComponent`, `FleetMemberComponent`,
- * `DerelictComponent`, `PersComponent`, `PersLinkAcceptedRequestComponent`,
+ * codecs and shared resources (`GovernmentRelationResource`,
+ * `ProvocationResource`) needed by client gameplay/display systems and to
+ * deserialize server-authored entities (`GovtComponent`, `ConquestBotComponent`,
+ * `ConquestWorldStateComponent`, `FleetMemberComponent`, `DerelictComponent`,
+ * `PersComponent`, `PersLinkAcceptedRequestComponent`,
  * `SandboxBountyTargetComponent`, `ContrabandScanComponent`), while keeping
  * server-only AI, spawning, conquest bot simulation, traffic, patrol, and
  * ambient chatter systems out of `browser_bundle.js`.
@@ -76,6 +84,17 @@ import { WeaponPlugin } from "./weapon_plugin";
 export const ClientSystemPlugin: Plugin = {
     name: "ClientSystemPlugin",
     build(world) {
+        const gameData = world.resources.get(GameDataResource);
+        if (gameData && !world.resources.has(GovernmentRelationResource)) {
+            world.resources.set(
+                GovernmentRelationResource,
+                new GovernmentRelationStore(gameData),
+            );
+        }
+        if (!world.resources.has(ProvocationResource)) {
+            world.resources.set(ProvocationResource, createProvocationState());
+        }
+
         world.addPlugin(TimePlugin);
         world.addPlugin(CreateTimePlugin);
         world.addPlugin(EntityBudgetPlugin);
