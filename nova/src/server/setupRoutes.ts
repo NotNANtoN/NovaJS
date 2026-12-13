@@ -3,7 +3,7 @@ import * as express from "express";
 import { Express } from "express";
 import fs from 'fs';
 import * as path from 'path';
-import { gzip } from "zlib";
+import { brotliCompress, constants as zlibConstants, gzip } from "zlib";
 import { idsPath, dataPath, settingsPrefix } from "../common/GameDataPaths";
 import { GameDataInterface } from "../../../novadatainterface/GameDataInterface";
 import { NovaDataType } from "../../../novadatainterface/NovaDataInterface";
@@ -23,10 +23,44 @@ export const IMMUTABLE_ASSET_CACHE =
 export const REVALIDATE_METADATA_CACHE =
     'public, max-age=86400, stale-while-revalidate=604800';
 
+const MIN_COMPRESSIBLE_BYTES = 256;
+
 export function gameDataCacheControl(requestPath: string): string {
     return /\.(?:png|webp|mp3)$/i.test(requestPath)
         ? IMMUTABLE_ASSET_CACHE
         : REVALIDATE_METADATA_CACHE;
+}
+
+export function negotiateEncoding(
+    acceptEncoding: string | string[] | undefined,
+): 'br' | 'gzip' | undefined {
+    const header = Array.isArray(acceptEncoding)
+        ? acceptEncoding.join(',')
+        : (acceptEncoding ?? '');
+    if (/\bbr\b/i.test(header)) return 'br';
+    if (/\bgzip\b/i.test(header)) return 'gzip';
+    return undefined;
+}
+
+function compressBuffer(
+    data: Buffer,
+    encoding: 'br' | 'gzip',
+    maxCompression = false,
+): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+        if (encoding === 'br') {
+            brotliCompress(data, {
+                params: {
+                    [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_TEXT,
+                    [zlibConstants.BROTLI_PARAM_QUALITY]: maxCompression ? 11 : 4,
+                    [zlibConstants.BROTLI_PARAM_SIZE_HINT]: data.length,
+                },
+            }, (err, res) => err ? reject(err) : resolve(res));
+        } else {
+            gzip(data, { level: maxCompression ? 9 : 6 }, (err, res) =>
+                err ? reject(err) : resolve(res));
+        }
+    });
 }
 
 /**
@@ -37,12 +71,10 @@ export function setupRoutes(gameData: GameDataInterface, app: Express, htmlPath:
     return new GameDataServer(gameData, app, htmlPath, bundlePath, bundleMapPath, settingsPath, novaDataPath, playerStore, debug);
 }
 
-function gzipMiddleware(req: express.Request, res: express.Response,
+function compressionMiddleware(req: express.Request, res: express.Response,
     next: express.NextFunction) {
-    const acceptedEncoding = req.headers['accept-encoding'];
-    if (typeof acceptedEncoding !== 'string'
-        || !/\bgzip\b/i.test(acceptedEncoding)
-        || /\.(?:png|webp|mp3)(?:$|\?)/i.test(req.path)) {
+    const preferred = negotiateEncoding(req.headers['accept-encoding']);
+    if (!preferred || /\.(?:png|webp|mp3)(?:$|\?)/i.test(req.path)) {
         next();
         return;
     }
@@ -77,21 +109,23 @@ function gzipMiddleware(req: express.Request, res: express.Response,
         const contentType = String(res.getHeader('Content-Type') ?? '');
         const compressible = /^(text\/|application\/(json|javascript|xml)|image\/svg\+xml)/
             .test(contentType);
-        if (!compressible || body.length === 0
+        if (!compressible || body.length < MIN_COMPRESSIBLE_BYTES
             || res.getHeader('Content-Encoding')) {
             (originalEnd as any)(body, endCallback);
             return res;
         }
 
-        gzip(body, (error, compressed) => {
-            if (error) {
+        void compressBuffer(body, preferred, false).then(compressed => {
+            if (compressed.length >= body.length) {
                 (originalEnd as any)(body, endCallback);
                 return;
             }
-            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Content-Encoding', preferred);
             res.vary('Accept-Encoding');
             res.removeHeader('Content-Length');
             (originalEnd as any)(compressed, endCallback);
+        }, () => {
+            (originalEnd as any)(body, endCallback);
         });
         return res;
     }) as typeof res.end;
@@ -99,29 +133,95 @@ function gzipMiddleware(req: express.Request, res: express.Response,
     next();
 }
 
+interface CachedCompressedAsset {
+    mtimeMs: number;
+    raw: Buffer;
+    gzip: Buffer;
+    br: Buffer;
+    etag: string;
+}
+
 // This is a helper class used by `setupRoutes`
 class GameDataServer {
     private readonly losslessWebP = new LosslessWebPCache();
-    private preloadedJsonBuffer?: Buffer;
-    private preloadedGzipBuffer?: Buffer;
-    private preloadedEtag?: string;
+    private readonly compressedFileCache = new Map<string, Promise<CachedCompressedAsset>>();
+    private readonly compressedFileMtime = new Map<string, number>();
+    private preloadedBuffers?: Promise<{ json: Buffer; gzip: Buffer; br: Buffer; etag: string }>;
 
-    private async getPreloadedBuffers(): Promise<{ json: Buffer; gzip: Buffer; etag: string }> {
-        if (!this.preloadedJsonBuffer || !this.preloadedGzipBuffer || !this.preloadedEtag) {
-            const data = this.gameData.preloadData ? await this.gameData.preloadData : {};
-            const jsonString = JSON.stringify(data);
-            this.preloadedJsonBuffer = Buffer.from(jsonString, 'utf8');
-            this.preloadedGzipBuffer = await new Promise<Buffer>((resolve, reject) => {
-                gzip(this.preloadedJsonBuffer!, (err, res) => err ? reject(err) : resolve(res));
-            });
-            const hash = crypto.createHash('md5').update(this.preloadedJsonBuffer).digest('hex');
-            this.preloadedEtag = `W/"${this.preloadedJsonBuffer.length.toString(16)}-${hash.slice(0, 16)}"`;
+    private getCachedFile(filePath: string): Promise<CachedCompressedAsset> {
+        const mtimeMs = fs.statSync(filePath).mtimeMs;
+        const cached = this.compressedFileCache.get(filePath);
+        if (cached && this.compressedFileMtime.get(filePath) === mtimeMs) {
+            return cached;
         }
-        return {
-            json: this.preloadedJsonBuffer,
-            gzip: this.preloadedGzipBuffer,
-            etag: this.preloadedEtag,
-        };
+        this.compressedFileMtime.set(filePath, mtimeMs);
+        const promise = (async (): Promise<CachedCompressedAsset> => {
+            const raw = await fs.promises.readFile(filePath);
+            const [gzipBuf, brBuf] = await Promise.all([
+                compressBuffer(raw, 'gzip', true),
+                compressBuffer(raw, 'br', true),
+            ]);
+            const hash = crypto.createHash('md5').update(raw).digest('hex');
+            const etag = `"${raw.length.toString(16)}-${hash.slice(0, 16)}"`;
+            return { mtimeMs, raw, gzip: gzipBuf, br: brBuf, etag };
+        })();
+        this.compressedFileCache.set(filePath, promise);
+        return promise;
+    }
+
+    private async serveCompressedAsset(
+        req: express.Request,
+        res: express.Response,
+        filePath: string,
+        contentType: string,
+        cacheControl: (mtimeMs: number) => string,
+    ): Promise<void> {
+        try {
+            const asset = await this.getCachedFile(filePath);
+            res.setHeader('Cache-Control', cacheControl(asset.mtimeMs));
+            res.setHeader('ETag', asset.etag);
+            res.setHeader('Vary', 'Accept-Encoding');
+
+            if (req.headers['if-none-match'] === asset.etag) {
+                res.status(304).end();
+                return;
+            }
+
+            const encoding = negotiateEncoding(req.headers['accept-encoding']);
+            res.setHeader('Content-Type', contentType);
+            if (encoding === 'br' && asset.br.length < asset.raw.length) {
+                res.setHeader('Content-Encoding', 'br');
+                res.setHeader('Content-Length', asset.br.length);
+                res.end(req.method === 'HEAD' ? undefined : asset.br);
+            } else if (encoding === 'gzip' && asset.gzip.length < asset.raw.length) {
+                res.setHeader('Content-Encoding', 'gzip');
+                res.setHeader('Content-Length', asset.gzip.length);
+                res.end(req.method === 'HEAD' ? undefined : asset.gzip);
+            } else {
+                res.setHeader('Content-Length', asset.raw.length);
+                res.end(req.method === 'HEAD' ? undefined : asset.raw);
+            }
+        } catch {
+            res.status(404).send('Not found');
+        }
+    }
+
+    private getPreloadedBuffers(): Promise<{ json: Buffer; gzip: Buffer; br: Buffer; etag: string }> {
+        if (!this.preloadedBuffers) {
+            this.preloadedBuffers = (async () => {
+                const data = this.gameData.preloadData ? await this.gameData.preloadData : {};
+                const jsonString = JSON.stringify(data);
+                const json = Buffer.from(jsonString, 'utf8');
+                const [gzipBuf, brBuf] = await Promise.all([
+                    compressBuffer(json, 'gzip', true),
+                    compressBuffer(json, 'br', true),
+                ]);
+                const hash = crypto.createHash('md5').update(json).digest('hex');
+                const etag = `W/"${json.length.toString(16)}-${hash.slice(0, 16)}"`;
+                return { json, gzip: gzipBuf, br: brBuf, etag };
+            })();
+        }
+        return this.preloadedBuffers;
     }
 
     constructor(
@@ -158,7 +258,7 @@ class GameDataServer {
             });
             next();
         });
-        this.app.use(gzipMiddleware);
+        this.app.use(compressionMiddleware);
         this.app.use(dataPath, (req, res, next) => {
             res.setHeader('Cache-Control', gameDataCacheControl(req.path));
             next();
@@ -186,32 +286,28 @@ class GameDataServer {
         this.app.all('/preloadData.json', async (req, res) => {
             res.setHeader('Cache-Control', REVALIDATE_METADATA_CACHE);
             try {
-                const { json, gzip, etag } = await this.getPreloadedBuffers();
+                const { json, gzip: gzipBuf, br: brBuf, etag } = await this.getPreloadedBuffers();
                 res.setHeader('ETag', etag);
+                res.setHeader('Vary', 'Accept-Encoding');
 
                 if (req.headers['if-none-match'] === etag) {
                     res.status(304).end();
                     return;
                 }
 
-                if (req.method === 'HEAD') {
-                    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-                    res.setHeader('Content-Length', json.length);
-                    res.status(200).end();
-                    return;
-                }
-
-                const acceptEncoding = String(req.headers['accept-encoding'] || '');
-                if (/\bgzip\b/i.test(acceptEncoding)) {
-                    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                const encoding = negotiateEncoding(req.headers['accept-encoding']);
+                res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                if (encoding === 'br' && brBuf.length < json.length) {
+                    res.setHeader('Content-Encoding', 'br');
+                    res.setHeader('Content-Length', brBuf.length);
+                    res.status(200).end(req.method === 'HEAD' ? undefined : brBuf);
+                } else if (encoding === 'gzip' && gzipBuf.length < json.length) {
                     res.setHeader('Content-Encoding', 'gzip');
-                    res.setHeader('Vary', 'Accept-Encoding');
-                    res.setHeader('Content-Length', gzip.length);
-                    res.end(gzip);
+                    res.setHeader('Content-Length', gzipBuf.length);
+                    res.status(200).end(req.method === 'HEAD' ? undefined : gzipBuf);
                 } else {
-                    res.setHeader('Content-Type', 'application/json; charset=utf-8');
                     res.setHeader('Content-Length', json.length);
-                    res.end(json);
+                    res.status(200).end(req.method === 'HEAD' ? undefined : json);
                 }
             } catch (err) {
                 res.status(500).send('Failed to serve preload data');
@@ -430,14 +526,48 @@ class GameDataServer {
             res.sendFile(this.settingsPath);
         });
 
-        this.app.use("/browser_bundle.js", (_req: express.Request, res: express.Response) => {
-            res.setHeader('Cache-Control', 'no-cache');
-            res.sendFile(this.bundlePath);
+        const chunksDir = path.join(path.dirname(this.bundlePath), 'chunks');
+        this.app.get('/chunks/:chunkFile', async (req: express.Request, res: express.Response) => {
+            const rawName = Array.isArray(req.params.chunkFile)
+                ? req.params.chunkFile[0]
+                : req.params.chunkFile;
+            if (!/^[A-Za-z0-9._-]+\.js(?:\.map)?$/.test(rawName)) {
+                res.status(400).send('Invalid chunk name');
+                return;
+            }
+            const chunkPath = path.join(chunksDir, rawName);
+            const contentType = rawName.endsWith('.map')
+                ? 'application/json; charset=utf-8'
+                : 'application/javascript; charset=utf-8';
+            await this.serveCompressedAsset(
+                req,
+                res,
+                chunkPath,
+                contentType,
+                () => IMMUTABLE_ASSET_CACHE,
+            );
         });
 
-        this.app.use("/browser_bundle.js.map", (_req: express.Request, res: express.Response) => {
-            res.setHeader('Cache-Control', 'no-cache');
-            res.sendFile(this.bundleMapPath);
+        this.app.use("/browser_bundle.js", async (req: express.Request, res: express.Response) => {
+            await this.serveCompressedAsset(
+                req,
+                res,
+                this.bundlePath,
+                'application/javascript; charset=utf-8',
+                mtimeMs => req.query.v === String(Math.floor(mtimeMs))
+                    ? IMMUTABLE_ASSET_CACHE
+                    : 'no-cache',
+            );
+        });
+
+        this.app.use("/browser_bundle.js.map", async (req: express.Request, res: express.Response) => {
+            await this.serveCompressedAsset(
+                req,
+                res,
+                this.bundleMapPath,
+                'application/json; charset=utf-8',
+                () => 'no-cache',
+            );
         });
 
         this.app.use("/", (_req: express.Request, res: express.Response) => {

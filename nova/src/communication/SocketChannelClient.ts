@@ -1,6 +1,7 @@
 import { isRight } from 'nova_ecs/either';
 import { BehaviorSubject, Subject } from "rxjs";
 import {
+    BinaryPacketSession,
     decodeFastBinaryPacket,
     isBinaryPacket,
     isUnreliableDatagramCandidate,
@@ -51,6 +52,7 @@ export class SocketChannelClient implements ChannelClient {
     private maxPings: number
     readonly playerToken: string;
     private datagram?: UnreliableDatagramClient;
+    private binarySession = new BinaryPacketSession();
 
     constructor({ webSocket, warn, timeout, webSocketFactory, maxPings,
         playerToken, datagram }: {
@@ -117,12 +119,13 @@ export class SocketChannelClient implements ChannelClient {
 
     private sendWireMessage(message: SocketMessage) {
         const encoded = SocketMessage.encode(message);
-        const binary = tryEncodeFastBinaryPacket(encoded);
-        if (binary && this.datagram?.isOpen && isUnreliableDatagramCandidate(encoded)) {
-            if (this.datagram.send(binary)) {
+        if (this.datagram?.isOpen && isUnreliableDatagramCandidate(encoded)) {
+            const datagramBinary = tryEncodeFastBinaryPacket(encoded);
+            if (datagramBinary && this.datagram.send(datagramBinary)) {
                 return;
             }
         }
+        const binary = tryEncodeFastBinaryPacket(encoded, this.binarySession);
         this.webSocket.send(binary ?? JSON.stringify(encoded));
     }
 
@@ -186,6 +189,7 @@ export class SocketChannelClient implements ChannelClient {
             } catch {}
         }
         try {
+            this.binarySession.reset();
             this.webSocket = this.webSocketFactory();
             this.bindSocket();
             this.resetTimeout();
@@ -258,7 +262,7 @@ export class SocketChannelClient implements ChannelClient {
         const data = messageEvent.data;
         let socketMessage: SocketMessage;
         if (isBinaryPacket(data)) {
-            const decodedBinary = decodeFastBinaryPacket(data);
+            const decodedBinary = decodeFastBinaryPacket(data, this.binarySession);
             if (!decodedBinary) {
                 this.warn('Failed to deserialize binary message from server');
                 return;

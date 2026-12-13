@@ -241,10 +241,33 @@ const ExactPlayerStateFields = t.intersection([
     t.exact(PlayerStateFields.types[1]),
 ]);
 
+function trimTrailingFalseBits(bits: readonly boolean[]): boolean[] {
+    let end = bits.length;
+    while (end > 0 && !bits[end - 1]) {
+        end--;
+    }
+    return bits.slice(0, end);
+}
+
+function expandMissionBits(bits: readonly boolean[]): boolean[] {
+    if (bits.length >= MAX_MISSION_BITS) {
+        return bits.slice(0, MAX_MISSION_BITS);
+    }
+    const expanded = new Array<boolean>(MAX_MISSION_BITS).fill(false);
+    for (let i = 0; i < bits.length; i++) {
+        expanded[i] = Boolean(bits[i]);
+    }
+    return expanded;
+}
+
 function encodePersistentPlayerState(
     state: PersistentPlayerState,
 ): PersistentPlayerState {
-    return ExactPlayerStateFields.encode(state) as PersistentPlayerState;
+    const encoded = ExactPlayerStateFields.encode(state) as PersistentPlayerState;
+    return {
+        ...encoded,
+        missionBits: trimTrailingFalseBits(encoded.missionBits),
+    };
 }
 
 /**
@@ -273,8 +296,11 @@ export const PlayerStateCodec = new t.Type<
         if (decoded._tag === 'Left') {
             return decoded;
         }
-        return t.success(withComputedFreeSpace(
-            migrateDominatedStellars(decoded.right)));
+        const migrated = migrateDominatedStellars(decoded.right);
+        return t.success(withComputedFreeSpace({
+            ...migrated,
+            missionBits: expandMissionBits(migrated.missionBits),
+        }));
     },
     state => encodePersistentPlayerState(state),
 );
@@ -741,6 +767,141 @@ export function formatGameDate(gameDate: number): string {
         + `${date.getUTCFullYear()} NC`;
 }
 
+const PUBLIC_OBSERVER_PLAYER_FIELDS = new Set<string>([
+    'pilotName',
+    'shipName',
+    'gender',
+    'shipId',
+    'currentSystem',
+    'lastLandedPlanet',
+    'lastLandedSystem',
+    'wingId',
+    'gameMode',
+    'kills',
+    'activeRanks',
+]);
+
+const WINGMATE_OBSERVER_PLAYER_FIELDS = new Set<string>([
+    ...PUBLIC_OBSERVER_PLAYER_FIELDS,
+    'missionBits',
+    'activeMissions',
+]);
+
+function isWingmateObserver(
+    subjectWingId: unknown,
+    recipientEntity: { components: Map<any, any> } | undefined,
+): boolean {
+    if (typeof subjectWingId !== 'string') {
+        return false;
+    }
+    const trimmed = subjectWingId.trim();
+    if (!trimmed || !recipientEntity) {
+        return false;
+    }
+    const recipientState = recipientEntity.components.get(PlayerStateComponent) as
+        | Pick<PlayerState, 'wingId'>
+        | undefined;
+    const recipientWing = recipientState?.wingId?.trim();
+    return Boolean(recipientWing && recipientWing === trimmed);
+}
+
+function stripMissionData(missions: unknown): ActiveMission[] {
+    if (!Array.isArray(missions)) return [];
+    const out: ActiveMission[] = [];
+    for (const entry of missions) {
+        if (!entry || typeof entry !== 'object') continue;
+        const m = entry as ActiveMission;
+        if (m.state !== 'active') continue;
+        const { missionData: _omitted, ...slim } = m;
+        out.push(slim);
+    }
+    return out;
+}
+
+/**
+ * Projects a full encoded PlayerState for a non-owning peer in the same star
+ * system, stripping private/large arrays (`exploredSystems`, `legalRecords`,
+ * `crons`, `holds`, `combatResources`, `escorts`, `destroyedStellars`, and
+ * `missionBits`/`activeMissions` for non-wingmates) while keeping all public
+ * identification, conquest faction, and co-op wing fields intact.
+ */
+export function projectPlayerStateForObserver(
+    encodedValue: unknown,
+    recipientEntity?: { components: Map<any, any> },
+): unknown {
+    if (!encodedValue || typeof encodedValue !== 'object') {
+        return encodedValue;
+    }
+    const raw = encodedValue as Record<string, any>;
+    const wingmate = isWingmateObserver(raw.wingId, recipientEntity);
+    const projected: Record<string, unknown> = {
+        credits: 0,
+        missionBits: wingmate && Array.isArray(raw.missionBits)
+            ? trimTrailingFalseBits(raw.missionBits)
+            : [],
+        gameDate: 0,
+        activeMissions: wingmate ? stripMissionData(raw.activeMissions) : [],
+        shipId: raw.shipId ?? 'nova:128',
+        currentSystem: raw.currentSystem ?? '',
+        lastLandedPlanet: raw.lastLandedPlanet ?? '',
+        lastLandedSystem: raw.lastLandedSystem ?? '',
+        lastLandedPosition: [0, 0],
+        cargoCapacity: 0,
+        holds: [],
+        pilotName: raw.pilotName ?? 'Captain',
+        shipName: raw.shipName ?? 'Nova',
+        gender: raw.gender ?? 'male',
+        destroyedStellars: [],
+        activeRanks: Array.isArray(raw.activeRanks) ? raw.activeRanks : [],
+        exploredSystems: [],
+    };
+    if (typeof raw.kills === 'number') projected.kills = raw.kills;
+    if (typeof raw.wingId === 'string') projected.wingId = raw.wingId;
+    if (typeof raw.gameMode === 'string') projected.gameMode = raw.gameMode;
+    return projected;
+}
+
+/**
+ * Filters an Immer patch delta on PlayerStateComponent before broadcasting it
+ * to a non-owning peer. Patches touching only private fields are dropped so
+ * fuel burn, exploration, cargo trades, and private missions generate 0 bytes
+ * for remote observers.
+ */
+export function filterPlayerStateDeltaForObserver(
+    encodedDelta: unknown,
+    subjectWingId: unknown,
+    recipientEntity?: { components: Map<any, any> },
+): unknown | undefined {
+    if (!Array.isArray(encodedDelta)) {
+        return encodedDelta;
+    }
+    const allowed = isWingmateObserver(subjectWingId, recipientEntity)
+        ? WINGMATE_OBSERVER_PLAYER_FIELDS
+        : PUBLIC_OBSERVER_PLAYER_FIELDS;
+    const kept: unknown[] = [];
+    for (const patch of encodedDelta) {
+        if (!patch || typeof patch !== 'object') continue;
+        const p = patch as { op?: string; path?: unknown[]; value?: unknown };
+        if (!Array.isArray(p.path) || p.path.length === 0) continue;
+        const root = String(p.path[0]);
+        if (!allowed.has(root)) continue;
+        if (root === 'activeMissions' && p.path[2] === 'missionData') {
+            continue;
+        }
+        if (root === 'activeMissions' && p.path.length === 1 && Array.isArray(p.value)) {
+            kept.push({ ...p, value: stripMissionData(p.value) });
+            continue;
+        }
+        if (root === 'activeMissions' && p.path.length === 2 && p.value && typeof p.value === 'object') {
+            const { missionData: _omitted, ...slim } = p.value as ActiveMission;
+            kept.push({ ...p, value: slim });
+            continue;
+        }
+        kept.push(patch);
+    }
+    return kept.length > 0 ? kept : undefined;
+}
+
 export const PlayerStatePlugin: Plugin = {
     name: 'PlayerStatePlugin',
     build(world) {
@@ -750,6 +911,17 @@ export const PlayerStatePlugin: Plugin = {
             authority: 'entity-owner',
             allowOwnerRemoval: false,
             merge: mergeCombatPlayerState,
+            projectStateForPeer: (encoded, context) =>
+                projectPlayerStateForObserver(encoded, context.recipientEntity),
+            filterDeltaForPeer: (encodedDelta, context) => {
+                const subjectWing = context.sourceEntity?.components
+                    .get(PlayerStateComponent)?.wingId;
+                return filterPlayerStateDeltaForObserver(
+                    encodedDelta,
+                    subjectWing,
+                    context.recipientEntity,
+                );
+            },
         });
         const deltaMaker = world.resources.get(DeltaResource);
         if (!deltaMaker) {

@@ -14,7 +14,7 @@ import { persLinkMissionFor, PersState } from '../nova_plugin/pers';
 import {
     PersComponent,
     PersLinkAcceptedRequestComponent,
-} from '../nova_plugin/pers_plugin';
+} from '../nova_plugin/pers_components';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
 import {

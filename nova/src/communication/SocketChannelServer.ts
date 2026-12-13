@@ -5,6 +5,7 @@ import { BehaviorSubject, Subject } from "rxjs";
 import { v4 } from "uuid";
 import WebSocket, { WebSocketServer } from "ws";
 import {
+    BinaryPacketSession,
     decodeFastBinaryPacket,
     isBinaryPacket,
     isUnreliableDatagramCandidate,
@@ -20,6 +21,7 @@ interface Client {
     socket: WebSocket;
     playerToken?: string;
     keepaliveTimeout?: NodeJS.Timeout;
+    binarySession: BinaryPacketSession;
 }
 
 export class SocketChannelServer implements ChannelServer {
@@ -101,12 +103,13 @@ export class SocketChannelServer implements ChannelServer {
             this.warn(`No such client ${destination}`);
         } else if (client.socket.readyState === WebSocket.OPEN) {
             const encoded = SocketMessage.encode(socketMessage);
-            const binary = tryEncodeFastBinaryPacket(encoded);
-            if (binary && this.datagram?.isOpen(destination) && isUnreliableDatagramCandidate(encoded)) {
-                if (this.datagram.send(destination, binary)) {
+            if (this.datagram?.isOpen(destination) && isUnreliableDatagramCandidate(encoded)) {
+                const datagramBinary = tryEncodeFastBinaryPacket(encoded);
+                if (datagramBinary && this.datagram.send(destination, datagramBinary)) {
                     return true;
                 }
             }
+            const binary = tryEncodeFastBinaryPacket(encoded, client.binarySession);
             client.socket.send(binary ?? JSON.stringify(encoded));
             return true;
         }
@@ -160,6 +163,7 @@ export class SocketChannelServer implements ChannelServer {
         const client: Client = {
             socket: webSocket,
             playerToken: this.getTokenFromRequest(request),
+            binarySession: new BinaryPacketSession(),
         };
         this.clientMap.set(clientUUID, client);
         this.resetClientTimeout(clientUUID);
@@ -202,7 +206,7 @@ export class SocketChannelServer implements ChannelServer {
 
         let socketMessage: SocketMessage;
         if (isBinaryPacket(serialized)) {
-            const decodedBinary = decodeFastBinaryPacket(serialized);
+            const decodedBinary = decodeFastBinaryPacket(serialized, client.binarySession);
             if (!decodedBinary) {
                 this.warn(`Received invalid binary packet from client ${clientUUID}`);
                 return;

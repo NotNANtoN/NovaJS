@@ -20,9 +20,9 @@ export function packedPngPlugin(projectRoot) {
                 { filter: /\.png$/, namespace: "packed-png" },
                 async ({ path: pngPath }) => {
                     const png = await readFile(pngPath);
+                    const b64 = png.toString("base64");
                     return {
-                        contents: `export default new Uint8Array(${
-                            JSON.stringify([...png])})`,
+                        contents: `const b=${JSON.stringify(b64)};export default typeof Buffer!=="undefined"?new Uint8Array(Buffer.from(b,"base64")):Uint8Array.from(atob(b),c=>c.charCodeAt(0));`,
                         loader: "js",
                     };
                 });

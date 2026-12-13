@@ -42,7 +42,7 @@ import {
 import { describeHail } from '../nova_plugin/hail_target';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { PlanetDataComponent } from '../nova_plugin/planet_plugin';
-import { FleetMemberComponent } from '../nova_plugin/fleet_plugin';
+import { FleetMemberComponent } from '../nova_plugin/fleet_component';
 import { ScreenSize } from './screen_size_plugin';
 import {
     acceptPersLinkOffer,

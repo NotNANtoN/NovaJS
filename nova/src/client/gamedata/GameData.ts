@@ -24,10 +24,52 @@ import { WeaponData } from 'novadatainterface/WeaponData';
 import * as PIXI from 'pixi.js';
 import * as sound from '@pixi/sound';
 import { dataPath, idsPath } from '../../common/GameDataPaths';
-import PQueue from 'p-queue';
 import { artworkUrl } from '../artwork_url';
 
 const METADATA_SCHEMA_VERSION = '3';
+
+interface QueuedTask<T> {
+    priority: number;
+    run: () => Promise<T> | T;
+    resolve: (value: T) => void;
+    reject: (reason?: unknown) => void;
+}
+
+/** Lightweight priority-ordered concurrency limiter replacing `p-queue`. */
+class PriorityTaskQueue {
+    private readonly pending: Array<QueuedTask<any>> = [];
+    private active = 0;
+
+    constructor(private readonly concurrency: number) {}
+
+    add<T>(run: () => Promise<T> | T, options?: { priority?: number }): Promise<T> {
+        const priority = options?.priority ?? 0;
+        return new Promise<T>((resolve, reject) => {
+            const task: QueuedTask<T> = { priority, run, resolve, reject };
+            // Insert before the first item with strictly lower priority (FIFO within same priority).
+            let idx = this.pending.length;
+            while (idx > 0 && this.pending[idx - 1].priority < priority) {
+                idx--;
+            }
+            this.pending.splice(idx, 0, task);
+            this.drain();
+        });
+    }
+
+    private drain(): void {
+        while (this.active < this.concurrency && this.pending.length > 0) {
+            const task = this.pending.shift()!;
+            this.active++;
+            Promise.resolve()
+                .then(task.run)
+                .then(task.resolve, task.reject)
+                .finally(() => {
+                    this.active--;
+                    this.drain();
+                });
+        }
+    }
+}
 
 class WeaponGettable extends Gettable<WeaponData> {
     override async get(id: string, priority = 0) {
@@ -53,10 +95,7 @@ export class GameData implements GameDataInterface {
     public readonly ids: Promise<NovaIDs>;
     readonly preloadData: Promise<PreloadData>;
     public loaded = Promise.resolve();
-    private loadQueue = new PQueue({
-        autoStart: true,
-        concurrency: 16,
-    });
+    private loadQueue = new PriorityTaskQueue(16);
 
     constructor() {
         const table: Record<string, Gettable<unknown>> = {

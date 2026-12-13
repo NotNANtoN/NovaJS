@@ -5,13 +5,30 @@ import { Resource } from "nova_ecs/resource";
 import { System } from "nova_ecs/system";
 import { SingletonComponent } from "nova_ecs/world";
 import * as PIXI from "pixi.js";
-import { alea } from 'seedrandom';
 import { GameDataResource } from "../nova_plugin/game_data_resource";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { ResizeEvent } from "./screen_size_plugin";
 import { Stage } from "./stage_resource";
 import { texturesFromFrames } from "./textures_from_frames";
 import { createGraphicHandle, ManagedGraphic } from './managed_graphic';
+
+/** Compact deterministic PRNG (xmur3 seed hash + mulberry32) replacing `seedrandom`. */
+function createSeededRng(seed: string): () => number {
+    let h = 1779033703 ^ seed.length;
+    for (let i = 0; i < seed.length; i++) {
+        h = Math.imul(h ^ seed.charCodeAt(i), 3432918353);
+        h = (h << 13) | (h >>> 19);
+    }
+    h = Math.imul(h ^ (h >>> 16), 2246822507);
+    h = Math.imul(h ^ (h >>> 13), 3266489909);
+    let state = (h ^ (h >>> 16)) >>> 0;
+    return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
 
 const STAR_ID = "nova:700";
 
@@ -101,7 +118,7 @@ class Starfield {
         this.baseY = new Float32Array(count);
         this.parallax = new Float32Array(count);
 
-        const rng = alea(this.seed);
+        const rng = createSeededRng(this.seed);
         if (this.useParticleContainer && count > 0) {
             const pc = new PIXI.ParticleContainer({
                 texture: this.textures[0],

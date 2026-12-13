@@ -64,7 +64,7 @@ import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { stopHyperjumpSounds } from "./display/sound_plugin";
 import { WeaponEntries } from "./nova_plugin/fire_weapon_plugin";
 import { makeShip } from "./nova_plugin/make_ship";
-import { makeSystem } from "./nova_plugin/make_system";
+import { makeBrowserSystem } from "./nova_plugin/make_browser_system";
 import { MultiRoomResource, NovaPlugin, SystemComponent } from "./nova_plugin/nova_plugin";
 import { OutfitsStateComponent } from "./nova_plugin/outfit_plugin";
 import { PlayerShipSelector } from "./nova_plugin/player_ship_plugin";
@@ -86,7 +86,8 @@ import {
 import { SystemIdResource } from "./nova_plugin/system_id_resource";
 import { ShipComponent } from "./nova_plugin/ship_plugin";
 import { fetchNewPilotState } from "./client/new_pilot_state";
-import { DebugMenu, installDebugMenu } from "./client/debug_menu";
+import type { DebugMenu } from "./client/debug_menu";
+import { readDebugToken } from "./client/debug_menu_model";
 import { liveMissionWorld, loadMissionWorld } from "./spaceport/mission_bbs";
 import { StatusBarResource } from "./display/status_bar";
 import {
@@ -367,7 +368,7 @@ async function transitionTo(
             await leaveGameWorld();
         }
 
-        const newSystem = makeSystem(to, gameData, undefined, compatibilityProfile);
+        const newSystem = makeBrowserSystem(to, gameData, compatibilityProfile);
         system = newSystem;
         const transitionEntity = typeof entity === 'function'
             ? entity(newSystem) : entity;
@@ -992,20 +993,25 @@ async function bootstrap() {
     ]);
     const initialPlayerData = await loadPersistedPlayerData()
         ?? await playerDataPromise;
-    // Only when the server has NOVA_DEBUG_TOKEN set and this browser holds it
-    // (`?debug=<token>`, remembered in localStorage).
-    void installDebugMenu({
-        gameData,
-        player: () => {
-            const entity = gameRunning && playerShipUuid
-                ? system?.entities.get(playerShipUuid) : undefined;
-            return entity && system && entity.components.has(PlayerShipSelector)
-                ? { entity, world: system } : undefined;
-        },
-        statusBarWidth: () => system?.resources.get(StatusBarResource)?.width ?? 0,
-        missionWorld: async state => liveMissionWorld(
-            await loadMissionWorld(gameData), state.missionBits),
-    }, channel.playerToken).then(menu => { debugMenu = menu; });
+    // Only load and install the debug menu chunk when this browser actually
+    // holds a debug token (`?debug=<token>`, remembered in localStorage).
+    if (readDebugToken(window.location.search, window.localStorage)) {
+        void import('./client/debug_menu')
+            .then(({ installDebugMenu }) => installDebugMenu({
+                gameData,
+                player: () => {
+                    const entity = gameRunning && playerShipUuid
+                        ? system?.entities.get(playerShipUuid) : undefined;
+                    return entity && system && entity.components.has(PlayerShipSelector)
+                        ? { entity, world: system } : undefined;
+                },
+                statusBarWidth: () => system?.resources.get(StatusBarResource)?.width ?? 0,
+                missionWorld: async state => liveMissionWorld(
+                    await loadMissionWorld(gameData), state.missionBits),
+            }, channel.playerToken))
+            .then(menu => { debugMenu = menu; })
+            .catch(err => { console.warn('Failed to load debug menu chunk', err); });
+    }
     await showMainMenu(initialPlayerData);
 }
 

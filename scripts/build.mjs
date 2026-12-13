@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execSync } from "node:child_process";
@@ -10,6 +10,7 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 const distPath = path.join(projectRoot, "dist");
 const buildInfoFile = path.join(projectRoot, "nova/src/client/build_info.json");
 
+await rm(path.join(distPath, "chunks"), { recursive: true, force: true });
 await mkdir(distPath, { recursive: true });
 
 let commitHash = process.env.BUILD_COMMIT || process.env.GITHUB_SHA?.slice(0, 7) || "";
@@ -79,6 +80,35 @@ const dedupePixiPlugin = {
     },
 };
 
+const browserOptimizationPlugin = {
+    name: "browser-byte-minimization",
+    setup(buildContext) {
+        const pixiEntry = path.join(projectRoot, "scripts/pixi_browser_entry.mjs");
+        const xmldomShim = path.join(projectRoot, "scripts/xmldom_browser_shim.mjs");
+        const npcShim = path.join(projectRoot, "scripts/npc_plugin_browser_shim.mjs");
+        const trackerShim = path.join(projectRoot, "scripts/system_state_tracker_browser_shim.mjs");
+
+        buildContext.onResolve({ filter: /^pixi\.js$/ }, () => ({
+            path: pixiEntry,
+        }));
+        buildContext.onResolve({ filter: /^@xmldom\/xmldom$/ }, () => ({
+            path: xmldomShim,
+        }));
+        buildContext.onResolve({ filter: /^\.\/npc_plugin$/ }, args => {
+            if (args.resolveDir.endsWith(path.join("nova", "src", "nova_plugin"))) {
+                return { path: npcShim };
+            }
+            return undefined;
+        });
+        buildContext.onResolve({ filter: /^\.\/system_state_tracker$/ }, args => {
+            if (args.resolveDir.endsWith(path.join("nova", "src", "nova_plugin"))) {
+                return { path: trackerShim };
+            }
+            return undefined;
+        });
+    },
+};
+
 const commonOptions = {
     absWorkingDir: projectRoot,
     bundle: true,
@@ -102,11 +132,17 @@ await Promise.all([
         alias: {
             path: "path-browserify",
         },
-        entryPoints: [path.join(projectRoot, "nova/src/browser.ts")],
+        chunkNames: "chunks/[name]-[hash]",
+        entryPoints: {
+            browser_bundle: path.join(projectRoot, "nova/src/browser.ts"),
+        },
+        format: "esm",
         mainFields: ["browser", "module", "main"],
         minify: true,
-        outfile: path.join(distPath, "browser_bundle.js"),
+        outdir: distPath,
         platform: "browser",
+        plugins: [packedPngPlugin(projectRoot), browserOptimizationPlugin],
+        splitting: true,
     }),
     build({
         ...commonOptions,

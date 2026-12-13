@@ -404,6 +404,13 @@ export interface ReplicationMergeContext {
     readonly owner: string;
 }
 
+export interface ReplicationPeerContext {
+    readonly owner: string;
+    readonly recipient: string;
+    readonly sourceEntity?: Entity;
+    readonly recipientEntity?: Entity;
+}
+
 export interface ReplicationPolicy<T = unknown, Intent = unknown> {
     readonly codec: t.Type<T, unknown, unknown>;
     readonly authority: ComponentAuthority;
@@ -414,6 +421,14 @@ export interface ReplicationPolicy<T = unknown, Intent = unknown> {
     ) => T;
     readonly captureClientIntent?: (value: T) => Intent | undefined;
     readonly restoreClientIntent?: (value: T, intent: Intent) => void;
+    readonly projectStateForPeer?: (
+        encodedValue: unknown,
+        context: ReplicationPeerContext,
+    ) => unknown;
+    readonly filterDeltaForPeer?: (
+        encodedDelta: unknown,
+        context: ReplicationPeerContext,
+    ) => unknown | undefined;
     readonly acceptInitialOwnerState?: boolean;
     readonly allowOwnerRemoval?: boolean;
     readonly relayOwnerChanges?: boolean;
@@ -723,6 +738,97 @@ function filterEncodedEntity(
                     : value,
             ] as [string, unknown]),
     };
+}
+
+function projectEncodedEntityForPeer(
+    encodedEntity: EncodedEntity,
+    owner: string,
+    recipient: string,
+    sourceEntity: Entity | undefined,
+    recipientEntity: Entity | undefined,
+): EncodedEntity {
+    if (recipient === owner) {
+        return encodedEntity;
+    }
+    let changed = false;
+    const context: ReplicationPeerContext = { owner, recipient, sourceEntity, recipientEntity };
+    const components = encodedEntity.components.map(([name, value]) => {
+        const project = policyFor(name).projectStateForPeer;
+        if (!project) {
+            return [name, value] as [string, unknown];
+        }
+        const projected = project(value, context);
+        if (projected !== value) {
+            changed = true;
+        }
+        return [name, projected] as [string, unknown];
+    });
+    return changed ? { ...encodedEntity, components } : encodedEntity;
+}
+
+function projectEntityDeltaForPeer(
+    entityDelta: EntityDelta,
+    owner: string,
+    recipient: string,
+    sourceEntity: Entity | undefined,
+    recipientEntity: Entity | undefined,
+): EntityDelta | undefined {
+    if (recipient === owner) {
+        return entityDelta;
+    }
+    const context: ReplicationPeerContext = { owner, recipient, sourceEntity, recipientEntity };
+    let changed = false;
+
+    let componentStates = entityDelta.componentStates;
+    if (componentStates && componentStates.size > 0) {
+        for (const [name, value] of componentStates) {
+            const project = policyFor(name).projectStateForPeer;
+            if (!project) continue;
+            const projected = project(value, context);
+            if (projected !== value) {
+                if (!changed) {
+                    componentStates = new Map(componentStates);
+                    changed = true;
+                }
+                componentStates.set(name, projected);
+            }
+        }
+    }
+
+    let componentDeltas = entityDelta.componentDeltas;
+    if (componentDeltas && componentDeltas.size > 0) {
+        for (const [name, value] of componentDeltas) {
+            const filterDelta = policyFor(name).filterDeltaForPeer;
+            if (!filterDelta) continue;
+            const filtered = filterDelta(value, context);
+            if (filtered !== value) {
+                if (componentDeltas === entityDelta.componentDeltas) {
+                    componentDeltas = new Map(componentDeltas);
+                }
+                changed = true;
+                if (filtered === undefined) {
+                    componentDeltas.delete(name);
+                } else {
+                    componentDeltas.set(name, filtered);
+                }
+            }
+        }
+    }
+
+    if (!changed) {
+        return entityDelta;
+    }
+    const result: EntityDelta = {};
+    if (componentStates && componentStates.size > 0) {
+        result.componentStates = componentStates;
+    }
+    if (componentDeltas && componentDeltas.size > 0) {
+        result.componentDeltas = componentDeltas;
+    }
+    if (entityDelta.removeComponents && entityDelta.removeComponents.size > 0) {
+        result.removeComponents = entityDelta.removeComponents;
+    }
+    return Object.keys(result).length > 0 ? result : undefined;
 }
 
 function quantizeEncodedMovement(value: unknown): unknown {
@@ -1612,6 +1718,9 @@ export function multiplayer(communicator: Communicator,
                             uuid => interested.has(uuid));
                     }
 
+                    const recipientEntity = isAdmin
+                        ? [...entityMap.values()].find(({ data }) => data.owner === source)?.entity
+                        : undefined;
                     const stateMovementTimestamps = new Map<string, number>();
                     const stateMovementSequences = new Map<string, number>();
                     const state = new Map(uuidsToSend.map(entityUuid => {
@@ -1624,8 +1733,14 @@ export function multiplayer(communicator: Communicator,
                             stateMovementSequences.set(
                                 entityUuid, nextMovementSequence(entityUuid));
                         }
-                        return [entityUuid, encodeReplicatedEntity(
-                            entity, entityUuid, owner)];
+                        const encoded = encodeReplicatedEntity(entity, entityUuid, owner);
+                        return [
+                            entityUuid,
+                            isAdmin
+                                ? projectEncodedEntityForPeer(
+                                    encoded, owner, source, entity, recipientEntity)
+                                : encoded,
+                        ];
                     }));
 
                     sendMessage({
@@ -2488,14 +2603,34 @@ export function multiplayer(communicator: Communicator,
             // Serialize each entering entity once, not once per peer.
             const enteringStates = new Map<string, EncodedEntity>();
 
+            // Map each peer to its owned entity once per step for peer projections.
+            const entityByOwner = new Map<string, Entity>();
+            if (isAdmin) {
+                for (const { entity, data } of entityMap.values()) {
+                    if (data.owner !== comms.uuid && !entityByOwner.has(data.owner)) {
+                        entityByOwner.set(data.owner, entity);
+                    }
+                }
+            }
+
             function sendInterestManagedChanges(peer: string): void {
                 const interested = interestByPeer.get(peer)!;
                 const previous = interestedEntitiesByPeer.get(peer)
                     ?? new Set<string>();
                 const entering = setDifference(interested, previous);
                 const leaving = setDifference(previous, interested);
-                const peerState = new Map(
-                    [...state].filter(([uuid]) => interested.has(uuid)));
+                const recipientEntity = entityByOwner.get(peer);
+                const peerState = new Map<string, EncodedEntity>();
+                for (const [uuid, encoded] of state) {
+                    if (!interested.has(uuid)) continue;
+                    const entry = entityMap.get(uuid);
+                    const owner = entry ? (ownerOf(entry.entity) ?? '') : '';
+                    peerState.set(
+                        uuid,
+                        projectEncodedEntityForPeer(
+                            encoded, owner, peer, entry?.entity, recipientEntity),
+                    );
+                }
                 for (const uuid of entering) {
                     if (peerState.has(uuid)) {
                         continue;
@@ -2504,24 +2639,32 @@ export function multiplayer(communicator: Communicator,
                     if (!entry) {
                         continue;
                     }
+                    const owner = ownerOf(entry.entity) ?? '';
                     let encoded = enteringStates.get(uuid);
                     if (!encoded) {
                         encoded = encodeReplicatedEntity(
-                            entry.entity, uuid, ownerOf(entry.entity) ?? '');
+                            entry.entity, uuid, owner);
                         enteringStates.set(uuid, encoded);
                     }
-                    peerState.set(uuid, encoded);
+                    peerState.set(
+                        uuid,
+                        projectEncodedEntityForPeer(
+                            encoded, owner, peer, entry.entity, recipientEntity),
+                    );
                 }
                 const peerDelta = new Map([...delta]
                     .filter(([uuid]) => interested.has(uuid) && !entering.has(uuid))
                     .flatMap(([uuid, entityDelta]): [string, EntityDelta][] => {
+                        const entry = entityMap.get(uuid);
+                        const owner = entry ? (ownerOf(entry.entity) ?? '') : '';
                         // The owner reconciles to its input acks instead.
-                        if (inputQueues.has(uuid)
-                            && ownerOf(entityMap.get(uuid)!.entity) === peer) {
+                        if (inputQueues.has(uuid) && owner === peer) {
                             const stripped = withoutMovement(entityDelta);
                             return stripped ? [[uuid, stripped]] : [];
                         }
-                        return [[uuid, entityDelta]];
+                        const projected = projectEntityDeltaForPeer(
+                            entityDelta, owner, peer, entry?.entity, recipientEntity);
+                        return projected ? [[uuid, projected]] : [];
                     }));
                 const peerRemove = new Set([
                     ...remove.filter(uuid => previous.has(uuid)),

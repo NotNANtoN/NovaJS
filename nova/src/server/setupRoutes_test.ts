@@ -13,9 +13,12 @@ import { combatLedger } from '../nova_plugin/combat_resources';
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import { createInitialPlayerState } from '../nova_plugin/player_state';
 import { PlayerStore } from './player_store';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
+import { mkdir, writeFile } from 'node:fs/promises';
 import {
     gameDataCacheControl,
     IMMUTABLE_ASSET_CACHE,
+    negotiateEncoding,
     REVALIDATE_METADATA_CACHE,
     setupRoutes,
 } from './setupRoutes';
@@ -37,6 +40,100 @@ describe('game-data cache policy', () => {
             .toBe(IMMUTABLE_ASSET_CACHE);
         expect(gameDataCacheControl('/SoundFile/nova%3A128.mp3'))
             .toBe(IMMUTABLE_ASSET_CACHE);
+    });
+
+    it('prefers brotli over gzip when negotiating Accept-Encoding', () => {
+        expect(negotiateEncoding('gzip, deflate, br')).toBe('br');
+        expect(negotiateEncoding('gzip, deflate')).toBe('gzip');
+        expect(negotiateEncoding('identity')).toBeUndefined();
+    });
+});
+
+describe('HTTP wire compression and immutable bundle caching', () => {
+    let directory: string;
+    let server: Server;
+    let baseUrl: string;
+    let bundleVersion: number;
+    const sampleJs = 'export const payload = ' + JSON.stringify('nova-js-wire-bytes-'.repeat(400)) + ';\n';
+    const sampleChunk = 'export function debugPanel() { return ' + JSON.stringify('debug-ui-'.repeat(200)) + '; }\n';
+
+    beforeEach(async () => {
+        directory = await mkdtemp(join(tmpdir(), 'novajs-http-compress-'));
+        const bundlePath = join(directory, 'browser_bundle.js');
+        const mapPath = join(directory, 'browser_bundle.js.map');
+        const htmlPath = join(directory, 'index.html');
+        const chunksDir = join(directory, 'chunks');
+        await mkdir(chunksDir, { recursive: true });
+        await writeFile(bundlePath, sampleJs);
+        await writeFile(mapPath, '{}');
+        await writeFile(htmlPath, '<script type="module" src="browser_bundle.js"></script>');
+        await writeFile(join(chunksDir, 'debug_menu-TEST1234.js'), sampleChunk);
+        const fsMod = await import('node:fs');
+        bundleVersion = Math.floor(fsMod.statSync(bundlePath).mtimeMs);
+
+        const app = express();
+        const gameData = new MockGameData();
+        setupRoutes(gameData, app, htmlPath, bundlePath, mapPath, '/dev/null');
+        await new Promise<void>(resolve => {
+            server = app.listen(0, '127.0.0.1', () => resolve());
+        });
+        const address = server.address();
+        if (!address || typeof address === 'string') {
+            throw new Error('Test server did not bind a TCP port');
+        }
+        baseUrl = `http://127.0.0.1:${address.port}`;
+    });
+
+    afterEach(async () => {
+        await new Promise<void>((resolve, reject) =>
+            server.close(error => error ? reject(error) : resolve()));
+        await rm(directory, { recursive: true, force: true });
+    });
+
+    it('serves /browser_bundle.js with Brotli, Gzip, immutable versioned Cache-Control, and 304 ETag', async () => {
+        const httpMod = await import('node:http');
+        const getRaw = (pathStr: string, headers: Record<string, string> = {}) =>
+            new Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: Buffer }>((resolve, reject) => {
+                httpMod.get(`${baseUrl}${pathStr}`, { headers }, res => {
+                    const chunks: Buffer[] = [];
+                    res.on('data', c => chunks.push(c));
+                    res.on('end', () => resolve({
+                        status: res.statusCode ?? 0,
+                        headers: res.headers,
+                        body: Buffer.concat(chunks),
+                    }));
+                }).on('error', reject);
+            });
+
+        const brRes = await getRaw(`/browser_bundle.js?v=${bundleVersion}`, { 'Accept-Encoding': 'gzip, br' });
+        expect(brRes.status).toBe(200);
+        expect(brRes.headers['content-encoding']).toBe('br');
+        expect(brRes.headers['cache-control']).toBe(IMMUTABLE_ASSET_CACHE);
+        expect(brRes.body.length).toBeLessThan(Buffer.byteLength(sampleJs) * 0.15);
+        expect(brotliDecompressSync(brRes.body).toString('utf8')).toBe(sampleJs);
+
+        const gzRes = await getRaw('/browser_bundle.js', { 'Accept-Encoding': 'gzip' });
+        expect(gzRes.status).toBe(200);
+        expect(gzRes.headers['content-encoding']).toBe('gzip');
+        expect(gzRes.headers['cache-control']).toBe('no-cache');
+        expect(gunzipSync(gzRes.body).toString('utf8')).toBe(sampleJs);
+
+        const etag = String(brRes.headers['etag']);
+        const notMod = await getRaw(`/browser_bundle.js?v=${bundleVersion}`, {
+            'Accept-Encoding': 'br',
+            'If-None-Match': etag,
+        });
+        expect(notMod.status).toBe(304);
+        expect(notMod.body.length).toBe(0);
+
+        const chunkRes = await getRaw('/chunks/debug_menu-TEST1234.js', { 'Accept-Encoding': 'br' });
+        expect(chunkRes.status).toBe(200);
+        expect(chunkRes.headers['content-encoding']).toBe('br');
+        expect(chunkRes.headers['cache-control']).toBe(IMMUTABLE_ASSET_CACHE);
+        expect(brotliDecompressSync(chunkRes.body).toString('utf8')).toBe(sampleChunk);
+
+        const badChunk = await getRaw('/chunks/..%2Fsecret.js', { 'Accept-Encoding': 'br' });
+        expect(badChunk.status).toBe(400);
     });
 });
 

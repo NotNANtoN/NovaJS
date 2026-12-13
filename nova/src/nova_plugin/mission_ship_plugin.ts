@@ -41,7 +41,7 @@ import {
     PlayerStorePort,
 } from './player_state';
 import { MissionGoalEvent } from './mission_goals';
-import { PersBecomesSpecialShipComponent, PersComponent } from './pers_plugin';
+import { PersBecomesSpecialShipComponent, PersComponent } from './pers_components';
 import { noteServerMissionBits, takePlayerStateEcho, CombatAuthorityComponent } from './combat_resources';
 import {
     areWingmates,

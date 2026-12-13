@@ -31,7 +31,7 @@ import {
     ShipPhysicsComponent,
 } from '../nova_plugin/ship_plugin';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
-import { SystemPlugin } from '../nova_plugin/system_plugin';
+import { ClientSystemPlugin } from '../nova_plugin/client_system_plugin';
 import { WeaponsStateComponent } from '../nova_plugin/weapons_state';
 import {
     FireIntentComponent,
@@ -275,7 +275,7 @@ export class Spaceport extends Menu<Entity> {
                     const shipBuildWorld = new World('outfit builder');
                     shipBuildWorld.resources.set(GameDataResource, gameData);
                     shipBuildWorld.resources.set(SystemIdResource, 'nova:128');
-                    await shipBuildWorld.addPlugin(SystemPlugin);
+                    await shipBuildWorld.addPlugin(ClientSystemPlugin);
                     const preservedOutfits = plainSnapshot(
                         newInput.components.get(OutfitsStateComponent));
                     shipBuildWorld.entities.set('ship', newInput);
