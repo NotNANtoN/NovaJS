@@ -308,13 +308,6 @@ describe("WeapResource", function() {
 
     // });
 
-    it("should parse decay", function() {
-        expect(unguided.decay).toEqual(15);
-        expect(beam.decay).toEqual(115);
-        expect(missile.decay).toEqual(5);
-        expect(turret.decay).toEqual(32767);
-    });
-
     it("should parse trailParticles number", function() {
         expect(unguided.trailParticles.count).toEqual(34);
         expect(beam.trailParticles.count).toEqual(-1);
@@ -618,13 +611,6 @@ describe("WeapResource", function() {
         expect(beam.turnRate).toEqual(0);
         expect(missile.turnRate).toEqual(9);
         expect(turret.turnRate).toEqual(0);
-    });
-
-    it("should parse maxAmmo", function() {
-        expect(unguided.maxAmmo).toEqual(22);
-        expect(beam.maxAmmo).toEqual(-1);
-        expect(missile.maxAmmo).toEqual(13);
-        expect(turret.maxAmmo).toEqual(32767);
     });
 
     it("should parse maxAmmo", function() {

@@ -46,10 +46,6 @@ describe("ShipResource", function() {
         expect(s1.deathDelay).toEqual(67);
     });
 
-    it("should parse deathDelay", function() {
-        expect(s1.deathDelay).toEqual(67);
-    });
-
     it("should parse initialExplosion", function() {
         expect(s1.initialExplosion).toEqual(168);
     });

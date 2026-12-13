@@ -24,6 +24,19 @@ export function takePlayerStateEcho(owner: string): boolean {
     return playerStateEchoes.delete(owner);
 }
 
+/** Clear pending server-authored reconciliation state (for one owner, or all). */
+export function clearServerReconciliation(owner?: string): void {
+    if (owner === undefined) {
+        serverMissionBits.clear();
+        serverStellars.clear();
+        playerStateEchoes.clear();
+        return;
+    }
+    serverMissionBits.delete(owner);
+    serverStellars.delete(owner);
+    playerStateEchoes.delete(owner);
+}
+
 /** Copy with overrides, keeping the non-enumerable freeSpace getter. */
 export function withPlayerStateOverrides(
     state: PlayerState,

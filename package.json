@@ -12,9 +12,9 @@
         "path": "path-browserify"
     },
     "devDependencies": {
-        "@pixi/sound": "^6.0.3",
+        "@pixi/sound": "^6.2.0",
         "@types/express": "^5.0.6",
-        "@types/jasmine": "^5.1.7",
+        "@types/jasmine": "^7.0.0",
         "@types/node": "^24.19.2",
         "@types/pngjs": "^6.0.5",
         "@types/rbush": "^4.0.0",
@@ -26,12 +26,12 @@
         "comlink": "^4.4.2",
         "esbuild": "^0.28.2",
         "esbuild-visualizer": "^0.7.0",
-        "immer": "11.2.10",
+        "immer": "11.2.14",
         "io-ts-types": "^0.5.19",
-        "jasmine": "^5.6.0",
-        "jasmine-core": "^5.6.0",
+        "jasmine": "^7.1.0",
+        "jasmine-core": "^7.1.0",
         "lamejs": "1.2.1",
-        "p-queue": "^9.3.5",
+        "p-queue": "^10.0.0",
         "path-browserify": "^1.0.1",
         "rbush": "^4.0.1",
         "sat": "^0.9.0",
@@ -55,9 +55,9 @@
         "pixi.js": "^8.23.0",
         "pngjs": "^7.0.0",
         "rxjs": "^7.8.2",
-        "sharp": "^0.35.5",
+        "sharp": "^0.35.6",
         "uuid": "^14.0.3",
-        "ws": "^8.23.0"
+        "ws": "^8.23.2"
     },
     "overrides": {
         "glob": "^14.0.6",

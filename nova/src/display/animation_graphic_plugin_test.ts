@@ -72,7 +72,7 @@ describe('animation graphic lifecycle', () => {
         expect(orphanAtOrigin).toBeUndefined();
     });
 
-    it('disposes and detaches the old container if a graphic is ever replaced', () => {
+    it('disposes and detaches the old container if a graphic is ever replaced', async () => {
         const oldGraphic = new AnimationGraphic({
             gameData: world.resources.get(GameDataResource)!,
             animation: getDefaultAnimation(),
@@ -96,9 +96,10 @@ describe('animation graphic lifecycle', () => {
         oldGraphic.dispose();
         expect(space.children).not.toContain(oldGraphic.container);
         expect(space.children).toContain(newGraphic.container);
+        await Promise.allSettled([oldGraphic.buildPromise, newGraphic.buildPromise]);
     });
 
-    it('cleans up graphics when an entity is replaced under the same uuid', () => {
+    it('cleans up graphics when an entity is replaced under the same uuid', async () => {
         const first = new Entity('first')
             .addComponent(AnimationComponent, getDefaultAnimation())
             .addComponent(MovementStateComponent, {
@@ -121,5 +122,6 @@ describe('animation graphic lifecycle', () => {
 
         // The replaced entity's graphic was cleaned up
         expect(space.children).not.toContain(graphic.container);
+        await Promise.allSettled([graphic.buildPromise]);
     });
 });
