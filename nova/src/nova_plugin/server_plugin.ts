@@ -60,6 +60,7 @@ import {
     RealmModeResource,
     realmRoomId,
 } from './realm';
+import { SystemGameModeResource } from './conquest_config';
 export { parseRealmRoomId, RealmModeResource, realmRoomId } from './realm';
 export type { RealmGameMode } from './realm';
 
@@ -519,6 +520,7 @@ export const ServerPlugin: Plugin = {
                         );
                         if (realmMode) {
                             system.resources.set(RealmModeResource, realmMode);
+                            system.resources.set(SystemGameModeResource, realmMode);
                         }
                         world.entities.set(roomId, new Entity()
                             .addComponent(SystemComponent, system));

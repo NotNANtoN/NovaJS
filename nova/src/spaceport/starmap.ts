@@ -43,7 +43,11 @@ import {
     TerritoryPoint,
 } from "./territory_field";
 import { isSystemVisible, variantIndexFor } from "../nova_plugin/system_variants";
-import { applyConquestPocketSystems } from "../nova_plugin/conquest_config";
+import {
+    applyConquestPocketSystems,
+    ConquestSectorOwner,
+} from "../nova_plugin/conquest_config";
+import type { StarmapConquestSector } from "./starmap_state";
 
 export { shortestRoute, shortestRoutes } from "./route_planning";
 
@@ -593,6 +597,60 @@ export class SystemGraph {
         }
     }
 
+    private conquestSectors?: readonly StarmapConquestSector[];
+
+    private buildConquestTerritoryPoints(): TerritoryPoint[] {
+        const ownerBySystem = new Map<string, ConquestSectorOwner>();
+        for (const s of this.conquestSectors ?? []) {
+            ownerBySystem.set(s.systemId, s.owner);
+        }
+        const points: TerritoryPoint[] = [];
+        for (const sys of this.systems.values()) {
+            const owner = ownerBySystem.get(sys.id)
+                ?? (sys.government === 128
+                    ? 'federation'
+                    : sys.government === 129
+                        ? 'auroran'
+                        : 'neutral');
+            const color = owner === 'federation'
+                ? 0x2563eb
+                : owner === 'auroran'
+                    ? 0xdc2626
+                    : 0xd97706;
+            points.push({
+                x: sys.position[0],
+                y: sys.position[1],
+                color,
+                systemId: sys.id,
+            });
+        }
+        return points;
+    }
+
+    setConquestSectors(
+        sectors: readonly StarmapConquestSector[] | undefined,
+        redraw = true,
+    ) {
+        this.conquestSectors = sectors;
+        if (this.gameMode !== 'conquest') {
+            return;
+        }
+        const ownerRecord: Record<string, ConquestSectorOwner> = {};
+        for (const s of sectors ?? []) {
+            ownerRecord[s.systemId] = s.owner;
+        }
+        const effective = applyConquestPocketSystems(
+            [...this.baseSystems.values()],
+            'conquest',
+            ownerRecord,
+        );
+        this.systems = new Map(effective.map(s => [s.id, s]));
+        this.links = [...this.getUniqueLinks()];
+        this.routes = this.computeShortestPaths();
+        this.territoryPoints = this.buildConquestTerritoryPoints();
+        this.rebuildTerritory(redraw);
+    }
+
     setGameMode(
         gameMode: 'story' | 'sandbox' | 'conquest' | undefined,
         redraw = true,
@@ -601,13 +659,23 @@ export class SystemGraph {
             return;
         }
         this.gameMode = gameMode;
+        const ownerRecord: Record<string, ConquestSectorOwner> = {};
+        for (const s of this.conquestSectors ?? []) {
+            ownerRecord[s.systemId] = s.owner;
+        }
         const effective = applyConquestPocketSystems(
             [...this.baseSystems.values()],
             gameMode,
+            gameMode === 'conquest' ? ownerRecord : undefined,
         );
         this.systems = new Map(effective.map(s => [s.id, s]));
         this.links = [...this.getUniqueLinks()];
         this.routes = this.computeShortestPaths();
+        if (gameMode === 'conquest') {
+            this.territoryPoints = this.buildConquestTerritoryPoints();
+            this.rebuildTerritory(redraw);
+            return;
+        }
         if (redraw) {
             this.draw();
         }
@@ -1036,6 +1104,10 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
         if (!this.systemGraph || this.managed.disposed) {
             return;
         }
+        if (this.playerState?.gameMode === 'conquest') {
+            this.systemGraph.setConquestSectors(this.playerState.conquestSectors);
+            return;
+        }
         const points: TerritoryPoint[] = [];
         for (const system of claimed) {
             const color = colors.get(system.government as number);
@@ -1095,6 +1167,8 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
                     ? [...playerState.activeMissions] : undefined,
                 missionBits: playerState.missionBits
                     ? [...playerState.missionBits] : undefined,
+                conquestSectors: playerState.conquestSectors
+                    ? playerState.conquestSectors.map(s => ({ ...s })) : undefined,
             }
             : undefined;
         if (this.systemId && this.playerState) {
@@ -1102,6 +1176,9 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
         }
         const currentSystem = this.currentSystemId();
         this.systemGraph?.setGameMode(this.playerState?.gameMode, false);
+        if (this.playerState?.gameMode === 'conquest') {
+            this.systemGraph?.setConquestSectors(this.playerState.conquestSectors, false);
+        }
         this.systemGraph?.setCurrentSystem(currentSystem, false);
         // Use the copies: the caller's arrays may be drafts that are revoked
         // while the map is open, and an unreadable bit list would make every
@@ -1249,6 +1326,20 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
         const transmissions = this.playerMarkersList
             .filter(p => p.systemId === systemId)
             .map(p => `[${p.kind === 'sos' ? 'SOS' : 'PILOT'}] ${p.name}`);
+
+        const conquestSector = this.playerState?.conquestSectors?.find(
+            s => s.systemId === systemId,
+        );
+        if (conquestSector) {
+            const ownerLabel = conquestSector.owner === 'federation'
+                ? 'Federation'
+                : conquestSector.owner === 'auroran'
+                    ? 'Auroran Empire'
+                    : 'Neutral / Contested';
+            const pct = Math.abs(Math.round(conquestSector.captureProgress));
+            const contestedTag = conquestSector.contested ? ' [CONTESTED]' : '';
+            transmissions.unshift(`[WAR] Control: ${ownerLabel} (${pct}%)${contestedTag}`);
+        }
 
         const markerInfo = getSystemMissionDetails(
             systemId,

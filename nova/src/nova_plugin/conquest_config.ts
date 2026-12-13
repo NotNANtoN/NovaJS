@@ -1,29 +1,125 @@
 import * as t from 'io-ts';
 import { Component } from 'nova_ecs/component';
 import { excludeFromStateHash, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
+import { Resource } from 'nova_ecs/resource';
 import type { SystemData } from 'novadatainterface/SystemData';
 import type { PlayerState } from './player_state';
 import { fnv1a32 } from '../common/hash';
 
-/** Sol (Earth, Federation) */
+/** Sol (Earth, Federation Home) */
 export const CONQUEST_SOL_SYSTEM = 'nova:130';
-/** Aurora (Auroran Empire) */
+/** Contested Frontier Sector (Alpha Centauri — Neutral battleground & rich mining belt) */
+export const CONQUEST_FRONTIER_SYSTEM = 'nova:129';
+/** Aurora (Auroran Empire Home) */
 export const CONQUEST_AURORA_SYSTEM = 'nova:315';
 /** Earth spöb in Sol */
 export const CONQUEST_SOL_PLANET = 'nova:128';
+/** Aurora spöb in Aurora */
+export const CONQUEST_AURORA_PLANET = 'nova:382';
 
-export const CONQUEST_POCKET_SYSTEMS = new Set<string>([
+export const CONQUEST_CORRIDOR_SYSTEMS = [
     CONQUEST_SOL_SYSTEM,
+    CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_AURORA_SYSTEM,
-]);
+] as const;
+
+export const CONQUEST_POCKET_SYSTEMS = new Set<string>(CONQUEST_CORRIDOR_SYSTEMS);
 
 export const CONQUEST_SYSTEM_POSITIONS: Readonly<Record<string, [number, number]>> = {
-    [CONQUEST_SOL_SYSTEM]: [-45, 0],
-    [CONQUEST_AURORA_SYSTEM]: [45, 0],
+    [CONQUEST_SOL_SYSTEM]: [-65, 0],
+    [CONQUEST_FRONTIER_SYSTEM]: [0, 0],
+    [CONQUEST_AURORA_SYSTEM]: [65, 0],
+};
+
+export const CONQUEST_SYSTEM_LABELS: Readonly<Record<string, string>> = {
+    [CONQUEST_SOL_SYSTEM]: 'Sol',
+    [CONQUEST_FRONTIER_SYSTEM]: 'Frontier',
+    [CONQUEST_AURORA_SYSTEM]: 'Aurora',
+};
+
+export const CONQUEST_CORRIDOR_LINKS: Readonly<Record<string, readonly string[]>> = {
+    [CONQUEST_SOL_SYSTEM]: [CONQUEST_FRONTIER_SYSTEM],
+    [CONQUEST_FRONTIER_SYSTEM]: [CONQUEST_SOL_SYSTEM, CONQUEST_AURORA_SYSTEM],
+    [CONQUEST_AURORA_SYSTEM]: [CONQUEST_FRONTIER_SYSTEM],
 };
 
 export const FEDERATION_GOVT = 128;
 export const AURORAN_GOVT = 129;
+
+export const ConquestFactionCodec = t.union([
+    t.literal('federation'),
+    t.literal('auroran'),
+]);
+export type ConquestFaction = t.TypeOf<typeof ConquestFactionCodec>;
+
+export const ConquestSectorOwnerCodec = t.union([
+    t.literal('federation'),
+    t.literal('auroran'),
+    t.literal('neutral'),
+]);
+export type ConquestSectorOwner = t.TypeOf<typeof ConquestSectorOwnerCodec>;
+
+/**
+ * Resource attached to server/client system Worlds indicating which game mode
+ * realm owns the room (prevents Conquest bots from ever mixing with Story NPCs).
+ */
+export const SystemGameModeResource =
+    new Resource<'story' | 'sandbox' | 'conquest'>('SystemGameModeResource');
+
+const CONQUEST_ROOM_PREFIX = 'conquest:';
+
+/**
+ * Namespaces Conquest multiplayer rooms as `conquest:${systemId}` while
+ * keeping Story/Sandbox/unscoped callers on the bare `${systemId}` room name
+ * for full backward compatibility.
+ */
+export function systemRoomId(systemId: string, gameMode?: string): string {
+    if (gameMode === 'conquest') {
+        return systemId.startsWith(CONQUEST_ROOM_PREFIX)
+            ? systemId
+            : `${CONQUEST_ROOM_PREFIX}${systemId}`;
+    }
+    return systemId;
+}
+
+export function parseSystemRoomId(roomId: string): {
+    gameMode?: 'conquest';
+    systemId: string;
+} {
+    if (roomId.startsWith(CONQUEST_ROOM_PREFIX)) {
+        return {
+            gameMode: 'conquest',
+            systemId: roomId.slice(CONQUEST_ROOM_PREFIX.length),
+        };
+    }
+    return { systemId: roomId };
+}
+
+export function normalizeConquestFaction(value: unknown): ConquestFaction {
+    return value === 'auroran' ? 'auroran' : 'federation';
+}
+
+export function conquestFactionFromGovt(govt: number): ConquestFaction {
+    return govt === AURORAN_GOVT ? 'auroran' : 'federation';
+}
+
+export function conquestGovtFromFaction(faction: ConquestFaction): number {
+    return faction === 'auroran' ? AURORAN_GOVT : FEDERATION_GOVT;
+}
+
+export function conquestHomeSystemForFaction(
+    faction: ConquestFaction | number,
+): string {
+    const isAuroran = faction === 'auroran' || faction === AURORAN_GOVT;
+    return isAuroran ? CONQUEST_AURORA_SYSTEM : CONQUEST_SOL_SYSTEM;
+}
+
+export function conquestHomePlanetForFaction(
+    faction: ConquestFaction | number,
+): string {
+    const isAuroran = faction === 'auroran' || faction === AURORAN_GOVT;
+    return isAuroran ? CONQUEST_AURORA_PLANET : CONQUEST_SOL_PLANET;
+}
 
 export const CONQUEST_STARTING_SHIP_ID = 'nova:128'; // Shuttle
 
@@ -348,6 +444,7 @@ export const CONQUEST_UPGRADED_MAGNET_RADIUS = 380;
 export const CONQUEST_MAGNET_ACCEL = 220;
 export const CONQUEST_ORE_SCATTER_DELAY_MS = 650;
 export const CONQUEST_MIN_ASTEROID_DENSITY = 15;
+export const CONQUEST_FRONTIER_ASTEROID_DENSITY = 20;
 export const CONQUEST_ASTEROID_RESPAWN_MS = 2_500;
 export const MAX_CONQUEST_BOTS_PER_SYSTEM = 9;
 export const CONQUEST_BOT_SPAWN_INTERVAL_MS = 3_500;
@@ -358,6 +455,7 @@ export const CONQUEST_EARLY_PEACE_DURATION_MS = 45_000;
 export const CONQUEST_RETREAT_POWER_RATIO = 1.65;
 export const CONQUEST_RETREAT_CRITICAL_HP_RATIO = 0.35;
 export const CONQUEST_TACTICAL_AWARENESS_RADIUS = 2_200;
+export const CONQUEST_TACTICAL_REASSESS_INTERVAL_MS = 200;
 
 const SHIP_COMBAT_TIER_BY_ID: Readonly<Record<string, number>> = {
     'nova:128': 0, // Shuttle
@@ -510,13 +608,20 @@ const AURORAN_HULL_SET = new Set<string>([
 
 /**
  * Determines which faction a player belongs to in Galactic Conquest:
- * - Players who fly Auroran hulls or last landed on Aurora belong to AURORAN_GOVT (129).
- * - Players who spawned/landed on Sol (Earth) or fly Federation/Vell-os hulls belong to FEDERATION_GOVT (128).
+ * - Respects explicit `state.conquestFaction` ('federation' | 'auroran') when set.
+ * - Falls back to Auroran if flying an Auroran hull or last landed on Aurora.
+ * - Otherwise defaults to Federation (`FEDERATION_GOVT = 128`).
  */
 export function playerConquestFaction(
-    state: Pick<PlayerState, 'lastLandedSystem' | 'lastLandedPlanet' | 'shipId'> | undefined,
+    state: Pick<PlayerState, 'lastLandedSystem' | 'lastLandedPlanet' | 'shipId' | 'conquestFaction'> | undefined,
     shipId?: string,
 ): number {
+    if (state?.conquestFaction === 'auroran') {
+        return AURORAN_GOVT;
+    }
+    if (state?.conquestFaction === 'federation') {
+        return FEDERATION_GOVT;
+    }
     const hull = shipId ?? state?.shipId ?? '';
     if (AURORAN_HULL_SET.has(hull)) {
         return AURORAN_GOVT;
@@ -537,6 +642,48 @@ export function isConquestPocketSystem(systemId: string | undefined): boolean {
     return Boolean(systemId && CONQUEST_POCKET_SYSTEMS.has(systemId));
 }
 
+export function conquestLinksFor(systemId: string): readonly string[] {
+    return CONQUEST_CORRIDOR_LINKS[systemId] ?? [];
+}
+
+/**
+ * Returns the next single-hop Conquest corridor system along the frontline
+ * (`Sol <-> Frontier <-> Aurora`) from `fromSystem` toward `targetSystem`.
+ */
+export function conquestNextHopToward(
+    fromSystem: string,
+    targetSystem: string,
+): string | undefined {
+    if (fromSystem === targetSystem) {
+        return undefined;
+    }
+    const fromIdx = CONQUEST_CORRIDOR_SYSTEMS.indexOf(
+        fromSystem as typeof CONQUEST_CORRIDOR_SYSTEMS[number],
+    );
+    const toIdx = CONQUEST_CORRIDOR_SYSTEMS.indexOf(
+        targetSystem as typeof CONQUEST_CORRIDOR_SYSTEMS[number],
+    );
+    if (fromIdx === -1 || toIdx === -1) {
+        return undefined;
+    }
+    return CONQUEST_CORRIDOR_SYSTEMS[fromIdx + (toIdx > fromIdx ? 1 : -1)];
+}
+
+/**
+ * Picks the forward offensive jump target for a Conquest faction bot:
+ * - From Homeworld -> Frontier Sector
+ * - From Frontier Sector -> Rival Homeworld
+ */
+export function conquestRaidDestination(
+    fromSystem: string,
+    factionGovt: number,
+): string | undefined {
+    const enemyHome = factionGovt === AURORAN_GOVT
+        ? CONQUEST_SOL_SYSTEM
+        : CONQUEST_AURORA_SYSTEM;
+    return conquestNextHopToward(fromSystem, enemyHome);
+}
+
 export function oppositeConquestSystem(
     systemId: string,
 ): string | undefined {
@@ -551,60 +698,113 @@ export function oppositeConquestSystem(
 
 /**
  * Normalizes a pilot's starting/current system when entering Galactic Conquest
- * mode so they always spawn inside the Two-System Pocket (Sol <-> Aurora).
+ * mode so they spawn at their chosen faction's homeworld (`Sol` for Federation,
+ * `Aurora` for Auroran Empire) with all 3 corridor sectors charted and clean
+ * faction standing.
  */
-export function ensureConquestPocketState(state: PlayerState): void {
+export function ensureConquestPocketState(
+    state: PlayerState,
+    forceFactionSpawn = false,
+): void {
     if (!isConquestMode(state)) {
         return;
     }
-    if (!isConquestPocketSystem(state.currentSystem)) {
-        state.currentSystem = CONQUEST_SOL_SYSTEM;
-        state.lastLandedSystem = CONQUEST_SOL_SYSTEM;
-        state.lastLandedPlanet = CONQUEST_SOL_PLANET;
+    const resolvedGovt = playerConquestFaction(state);
+    const faction = conquestFactionFromGovt(resolvedGovt);
+    state.conquestFaction = faction;
+    const homeSystem = conquestHomeSystemForFaction(faction);
+    const homePlanet = conquestHomePlanetForFaction(faction);
+
+    if (forceFactionSpawn || !isConquestPocketSystem(state.currentSystem)) {
+        state.currentSystem = homeSystem;
+        state.lastLandedSystem = homeSystem;
+        state.lastLandedPlanet = homePlanet;
         state.lastLandedPosition = [0, 0];
     }
-    for (const sysId of CONQUEST_POCKET_SYSTEMS) {
+    for (const sysId of CONQUEST_CORRIDOR_SYSTEMS) {
         if (!state.exploredSystems.includes(sysId)) {
             state.exploredSystems.push(sysId);
+        }
+    }
+    // Clear any retail criminal records against Federation/Auroran in Conquest
+    if (state.legalRecords) {
+        for (const key of ['nova:128', '128', 'nova:129', '129']) {
+            if ((state.legalRecords[key] ?? 0) < 0) {
+                state.legalRecords[key] = 0;
+            }
         }
     }
 }
 
 /**
- * Returns the 2-system pocket view of SystemData records when in Conquest mode:
- * Sol (`nova:130`) and Aurora (`nova:315`) placed 1 jump apart with a direct
- * bidirectional hyperlink.
+ * Returns the 3-system frontline corridor view of SystemData records when in
+ * Conquest mode: `Sol (nova:130) <-> Frontier (nova:129) <-> Aurora (nova:315)`.
+ * When `sectorOwners` is provided, updates each system's political `government`
+ * to reflect live sector control on the starmap.
+ * Gracefully falls back to a 2-system `Sol <-> Aurora` link if a minimal test
+ * fixture omits the Frontier system.
  */
 export function applyConquestPocketSystems(
     systems: readonly SystemData[],
     gameMode?: string,
+    sectorOwners?: Readonly<Record<string, ConquestSectorOwner>>,
 ): SystemData[] {
     if (gameMode !== 'conquest') {
         return [...systems];
     }
-    const pocket = systems
-        .filter(sys => CONQUEST_POCKET_SYSTEMS.has(sys.id))
-        .map(sys => {
-            const other = oppositeConquestSystem(sys.id);
-            const position = CONQUEST_SYSTEM_POSITIONS[sys.id] ?? sys.position;
-            return {
-                ...sys,
-                position: [position[0], position[1]] as [number, number],
-                links: other ? [other] : [...sys.links],
-                visBit: '',
-            };
-        });
-    return pocket.length === 2 ? pocket : [...systems];
+    const byId = new Map<string, SystemData>();
+    for (const sys of systems) {
+        if (CONQUEST_POCKET_SYSTEMS.has(sys.id)) {
+            byId.set(sys.id, sys);
+        }
+    }
+    const hasSol = byId.has(CONQUEST_SOL_SYSTEM);
+    const hasFrontier = byId.has(CONQUEST_FRONTIER_SYSTEM);
+    const hasAurora = byId.has(CONQUEST_AURORA_SYSTEM);
+
+    if (!hasSol || !hasAurora) {
+        return [...systems];
+    }
+
+    const useThreeSystemCorridor = hasFrontier;
+    const orderedIds = useThreeSystemCorridor
+        ? CONQUEST_CORRIDOR_SYSTEMS
+        : ([CONQUEST_SOL_SYSTEM, CONQUEST_AURORA_SYSTEM] as const);
+
+    return orderedIds.map(id => {
+        const sys = byId.get(id)!;
+        const position = CONQUEST_SYSTEM_POSITIONS[id] ?? sys.position;
+        const links = useThreeSystemCorridor
+            ? [...(CONQUEST_CORRIDOR_LINKS[id] ?? [])]
+            : [oppositeConquestSystem(id)!];
+        const liveOwner = sectorOwners?.[id];
+        let government = sys.government;
+        if (liveOwner === 'federation') {
+            government = FEDERATION_GOVT;
+        } else if (liveOwner === 'auroran') {
+            government = AURORAN_GOVT;
+        } else if (liveOwner === 'neutral' || id === CONQUEST_FRONTIER_SYSTEM) {
+            government = -1;
+        }
+        return {
+            ...sys,
+            position: [position[0], position[1]] as [number, number],
+            links,
+            government,
+            visBit: '',
+        };
+    });
 }
 
 /**
  * Compute the direct credit payout when scooping floating asteroid/salvage ore
- * in Galactic Conquest mode.
+ * in Galactic Conquest mode. Frontier Sector yields a +25% hazard bonus.
  */
 export function conquestOreCreditValue(
     commodity: string,
     tons: number,
     hasUpgradedScoop = false,
+    isFrontier = false,
 ): number {
     const cleanTons = Math.max(1, Math.floor(tons));
     const lower = commodity.toLowerCase();
@@ -622,13 +822,14 @@ export function conquestOreCreditValue(
     } else if (lower.includes('metal') || lower.includes('equipment')) {
         perTon = 2_400;
     }
-    const multiplier = hasUpgradedScoop ? 1.5 : 1;
-    return Math.round(cleanTons * perTon * multiplier);
+    const scoopMultiplier = hasUpgradedScoop ? 1.5 : 1;
+    const frontierMultiplier = isFrontier ? 1.25 : 1;
+    return Math.round(cleanTons * perTon * scoopMultiplier * frontierMultiplier);
 }
 
 /**
  * Ensure pocket systems in Conquest mode always have a rich asteroid belt even
- * if retail sÿst data had a low density.
+ * if retail sÿst data had a low density (with extra richness in the Frontier).
  */
 export function effectiveAsteroidDensity(
     systemId: string,
@@ -636,7 +837,10 @@ export function effectiveAsteroidDensity(
     hasConquestPlayers: boolean,
 ): number {
     if (hasConquestPlayers && isConquestPocketSystem(systemId)) {
-        return Math.max(CONQUEST_MIN_ASTEROID_DENSITY, retailDensity);
+        const minDensity = systemId === CONQUEST_FRONTIER_SYSTEM
+            ? CONQUEST_FRONTIER_ASTEROID_DENSITY
+            : CONQUEST_MIN_ASTEROID_DENSITY;
+        return Math.max(minDensity, retailDensity);
     }
     return retailDensity;
 }

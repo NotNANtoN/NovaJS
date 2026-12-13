@@ -49,12 +49,16 @@ import { authorExternalImpulse, ExternalImpulsePlugin } from './external_impulse
 import { CombatAuthorityComponent } from './combat_resources';
 import {
     CONQUEST_BASE_MAGNET_RADIUS,
+    CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_MAGNET_ACCEL,
     CONQUEST_ORE_SCATTER_DELAY_MS,
     CONQUEST_UPGRADED_MAGNET_RADIUS,
     conquestOreCreditValue,
     isConquestMode,
 } from './conquest_config';
+import { advanceConquestContracts } from './conquest_contracts';
+import { getConquestMatchController } from './conquest_match';
+import { SystemIdResource } from './system_id_resource';
 
 /** Drift speed of a freshly spawned asteroid, in engine units per second. */
 const ASTEROID_DRIFT_SPEED = 90;
@@ -486,8 +490,8 @@ const OrePickupSystem = new System({
     name: 'OrePickupSystem',
     args: [OreComponent, MovementStateComponent, UUID, Entities,
         OreCollectorsQuery, MultiplayerData, PlatformResource, Emit,
-        TimeResource] as const,
-    step(ore, movement, selfUuid, entities, collectors, multiplayer, platform, emit, time) {
+        TimeResource, Optional(SystemIdResource)] as const,
+    step(ore, movement, selfUuid, entities, collectors, multiplayer, platform, emit, time, systemId) {
         if (platform !== 'node' || multiplayer.owner !== 'server') {
             return;
         }
@@ -500,6 +504,7 @@ const OrePickupSystem = new System({
             && time.time - ore.spawnedAt < CONQUEST_ORE_SCATTER_DELAY_MS) {
             return;
         }
+        const inFrontier = systemId === CONQUEST_FRONTIER_SYSTEM;
         for (const [collectorMovement, playerState, cargoScoop, collectorEntity, shield] of collectors) {
             const conquest = isConquestMode(playerState);
             const hasScoopOutfit = Boolean(cargoScoop && cargoScoop.enabled);
@@ -534,16 +539,29 @@ const OrePickupSystem = new System({
                     ore.commodity,
                     ore.tons,
                     hasScoopOutfit,
+                    inFrontier,
                 );
                 playerState.credits = Math.max(0, (playerState.credits ?? 0) + creditYield);
+                const contractCompletions = advanceConquestContracts(
+                    playerState,
+                    { kind: 'ore', tons: ore.tons },
+                    true,
+                );
+                const matchController = getConquestMatchController();
+                for (const completed of contractCompletions) {
+                    matchController.addWarScore(completed.faction, completed.warScoreReward, time.time);
+                }
                 const authority = collectorEntity.components.get(CombatAuthorityComponent);
                 if (authority && !authority.retired) {
                     authority.state.credits = playerState.credits;
                     authority.commit();
                     authority.project(collectorEntity);
                 }
+                const noticeText = contractCompletions.length > 0
+                    ? `🏆 ${contractCompletions[0]!.title} complete! +${contractCompletions[0]!.creditReward.toLocaleString()} cr & +${contractCompletions[0]!.warScoreReward} War Score`
+                    : `+${creditYield.toLocaleString()} cr collected (${ore.commodity}${inFrontier ? ' • Frontier +25%' : ''}) — Wallet: ${playerState.credits.toLocaleString()} cr`;
                 collectorEntity.components.set(BoardingNoticeComponent, {
-                    text: `+${creditYield.toLocaleString()} cr collected (${ore.commodity}) — Wallet: ${playerState.credits.toLocaleString()} cr`,
+                    text: noticeText,
                 });
                 SoundEvent.emit(emit, {
                     id: 'nova:150',

@@ -41,6 +41,7 @@ import {
 } from '../nova_plugin/fire_sync';
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
 import { isConquestMode } from '../nova_plugin/conquest_config';
+import { claimCompletedConquestContracts } from '../nova_plugin/conquest_contracts';
 import { deImmerify } from '../util/deimmerify';
 import { Button } from './button';
 import {
@@ -851,9 +852,25 @@ export class Spaceport extends Menu<Entity> {
             this.controls.bind();
             this.missionNotice.text = '';
 
-            if (landingNotices.length > 0) {
+            const allLandingNotices = [...landingNotices];
+            const landedState = input.components.get(PlayerStateComponent);
+            if (landedState && isConquestMode(landedState)) {
+                const { claimed, totalCredits, totalWarScore } = claimCompletedConquestContracts(landedState);
+                if (claimed.length > 0) {
+                    this.onUpdateShip?.(input);
+                    allLandingNotices.push({
+                        missionId: claimed[0]!.missionId,
+                        kind: 'success',
+                        text: claimed.map(c =>
+                            `🏆 ${c.title} complete — +${c.creditReward.toLocaleString()} cr & +${c.warScoreReward} War Score`
+                        ).join('\n') + `\n\nTotal payout: +${totalCredits.toLocaleString()} cr (+${totalWarScore} War Score)`,
+                    });
+                }
+            }
+
+            if (allLandingNotices.length > 0) {
                 this.controls.unbind();
-                for (const notice of landingNotices) {
+                for (const notice of allLandingNotices) {
                     this.setActiveDialog(this.landingNoticeDialog.container);
                     try {
                         await this.landingNoticeDialog.show(notice);

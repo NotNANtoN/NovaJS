@@ -12,6 +12,7 @@ import { BoardingPlugin } from "./boarding_plugin";
 import { CloakingPlugin } from "./cloaking_plugin";
 import { CollisionsPlugin } from "./collisions_plugin";
 import { ConquestBotComponent, ConquestBotStateCodec } from "./conquest_config";
+import { ConquestWorldStateCodec, ConquestWorldStateComponent } from "./conquest_match";
 import { ControlsPlugin } from "./controls_plugin";
 import { CreateTimePlugin } from "./create_time";
 import { DeathPlugin } from "./death_plugin";
@@ -56,10 +57,10 @@ import { WeaponPlugin } from "./weapon_plugin";
  *
  * Registers every client-side gameplay plugin AND the replicated component
  * codecs needed to deserialize server-authored entities (`GovtComponent`,
- * `ConquestBotComponent`, `FleetMemberComponent`, `DerelictComponent`,
- * `PersComponent`, `PersLinkAcceptedRequestComponent`), while keeping
- * server-only AI, spawning, conquest bot simulation, traffic, patrol, and
- * ambient chatter systems out of `browser_bundle.js`.
+ * `ConquestBotComponent`, `ConquestWorldStateComponent`, `FleetMemberComponent`,
+ * `DerelictComponent`, `PersComponent`, `PersLinkAcceptedRequestComponent`),
+ * while keeping server-only AI, spawning, conquest bot simulation, traffic,
+ * patrol, and ambient chatter systems out of `browser_bundle.js`.
  */
 export const ClientSystemPlugin: Plugin = {
     name: "ClientSystemPlugin",
@@ -111,6 +112,7 @@ export const ClientSystemPlugin: Plugin = {
         const deltaMaker = world.resources.get(DeltaResource);
         world.addComponent(GovtComponent);
         world.addComponent(ConquestBotComponent);
+        world.addComponent(ConquestWorldStateComponent);
         world.addComponent(FleetMemberComponent);
         world.addComponent(DerelictComponent);
         world.addComponent(PersComponent);
@@ -122,6 +124,9 @@ export const ClientSystemPlugin: Plugin = {
             });
             deltaMaker.addComponent(ConquestBotComponent, {
                 componentType: ConquestBotStateCodec,
+            });
+            deltaMaker.addComponent(ConquestWorldStateComponent, {
+                componentType: ConquestWorldStateCodec,
             });
             deltaMaker.addComponent(FleetMemberComponent, {
                 componentType: FleetMemberDataCodec,

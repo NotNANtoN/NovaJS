@@ -22,7 +22,7 @@ import { assert, assertNever } from "../common/assert";
 import { deImmerify } from "../util/deimmerify";
 import {
     CONQUEST_SYSTEM_POSITIONS, ConquestBotComponent, enqueueConquestBotTransfer,
-    isConquestMode, isConquestPocketSystem, oppositeConquestSystem,
+    conquestLinksFor, isConquestMode, isConquestPocketSystem, oppositeConquestSystem,
 } from "./conquest_config";
 import { ControlStateEvent } from "./control_state_event";
 import { AppliedDamageEvent } from "./damage_events";
@@ -192,7 +192,7 @@ export function isValidNextHop(
     if (!currentSystem?.links || !nextSystem) return false;
     if (conquestMode && currentSystem.id
         && isConquestPocketSystem(currentSystem.id)
-        && oppositeConquestSystem(currentSystem.id) === nextSystem) {
+        && conquestLinksFor(currentSystem.id).includes(nextSystem)) {
         return true;
     }
     return currentSystem.links.some(link => sameSystemOrVariant(String(link), nextSystem, systems));

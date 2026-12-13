@@ -44,7 +44,15 @@ import {
     PlayerStateComponent,
     setCargoCapacity,
 } from '../nova_plugin/player_state';
-import { isConquestMode } from '../nova_plugin/conquest_config';
+import {
+    conquestFactionFromGovt,
+    isConquestMode,
+    playerConquestFaction,
+} from '../nova_plugin/conquest_config';
+import {
+    formatConquestContractProgress,
+    generateConquestWarContracts,
+} from '../nova_plugin/conquest_contracts';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import {
     generateProceduralMissions,
@@ -638,9 +646,10 @@ export class MissionInfo extends Menu<Entity> {
             },
         );
 
+        const conquestProgress = formatConquestContractProgress(selected.entry);
         const detailLines = [
             brief,
-            `Objective: ${objective}`,
+            conquestProgress ? `Progress: ${conquestProgress}` : `Objective: ${objective}`,
             destination && destination !== 'any destination'
                 ? `Destination: ${destination}${destinationSystem ? ` (${destinationSystem})` : ''}`
                 : undefined,
@@ -932,10 +941,48 @@ export abstract class MissionBoard extends Menu<Entity> {
         // the world step, which revokes the component draft.
         const state = plainSnapshot(
             this.input.components.get(PlayerStateComponent));
-        if (!state || isConquestMode(state)) {
+        if (!state) {
             this.offers = [];
             this.loading = false;
             this.render();
+            return;
+        }
+        if (isConquestMode(state)) {
+            if (this.offerLocation !== MissionOfferLocation.MissionComputer) {
+                this.offers = [];
+                this.loading = false;
+                this.render();
+                return;
+            }
+            const fullWorld = await loadMissionWorld(this.gameData);
+            if (generation !== this.refreshGeneration) {
+                return;
+            }
+            const world = liveMissionWorld(fullWorld, state.missionBits);
+            this.world = world;
+            const faction = conquestFactionFromGovt(playerConquestFaction(state));
+            const warContracts = generateConquestWarContracts({
+                currentSystemId: state.currentSystem,
+                currentPlanetId: this.planetId,
+                faction,
+                activeMissions: state.activeMissions,
+            });
+            this.offers = warContracts.map(offer => ({
+                mission: offer.mission,
+                resolved: {
+                    travelDestination: offer.destinationPlanetId,
+                    returnDestination: offer.destinationPlanetId,
+                    shipSystem: offer.destinationSystemId,
+                },
+                available: true,
+            }));
+            this.selectionIndex = this.offers.length > 0 ? 0 : -1;
+            this.firstVisible = 0;
+            this.loading = false;
+            this.render();
+            if (statusOverride) {
+                this.status.text = statusOverride;
+            }
             return;
         }
         const outfits = plainSnapshot(

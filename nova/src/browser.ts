@@ -52,7 +52,11 @@ import {
     JumpStateComponent,
     restartJumpArrival,
 } from "./nova_plugin/jump_plugin";
-import { oppositeConquestSystem } from "./nova_plugin/conquest_config";
+import {
+    conquestLinksFor,
+    SystemGameModeResource,
+    systemRoomId,
+} from "./nova_plugin/conquest_config";
 import { copyMovementState } from "nova_ecs/plugins/movement_plugin";
 import { variantIndexForCatalog } from "./nova_plugin/system_variants";
 import {
@@ -330,10 +334,10 @@ async function preloadNeighboringSystems(
 ) {
     try {
         const currentSystem = await gameData.data.System.get(currentSystemId);
-        const conquestNeighbor = oppositeConquestSystem(currentSystemId);
+        const conquestNeighbors = conquestLinksFor(currentSystemId);
         const neighborIds = new Set<string>([
             ...(currentSystem?.links ?? []),
-            ...(conquestNeighbor ? [conquestNeighbor] : []),
+            ...conquestNeighbors,
         ]);
         for (const neighborId of neighborIds) {
             void warmSystemInBackground(neighborId, gameData, app);
@@ -429,6 +433,7 @@ async function transitionTo(
         const realmMode = transitionEntity.components.get(PlayerStateComponent)?.gameMode
             ?? world?.resources.get(PlayerStateResource)?.gameMode
             ?? 'story';
+        newSystem.resources.set(SystemGameModeResource, realmMode);
         const roomId = realmRoomId(realmMode, to);
         currentRoomId = roomId;
         const room = multiRoom.join(roomId);
@@ -471,7 +476,7 @@ async function transitionTo(
         if (!world) {
             throw new Error('Game world was not initialized');
         }
-        world.entities.set(to, new Entity()
+        world.entities.set(roomId, new Entity()
             .addComponent(SystemComponent, newSystem));
 
         // Wait for the server to connect

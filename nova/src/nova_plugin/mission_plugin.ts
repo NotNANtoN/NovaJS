@@ -614,6 +614,7 @@ export function acceptMission(
         ...(shipSystem === undefined ? {} : { shipSystem }),
         ...(cargo ? { cargo } : {}),
         ...(mission.id.startsWith('proc:')
+            || mission.id.startsWith('conquest:contract:')
             ? { missionData: mission }
             : {}),
         ...(mission.shipCount > 0 && mission.shipGoal >= 0

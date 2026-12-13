@@ -22,6 +22,7 @@ import { applyCrime, Crime } from './legal_record';
 import { PlunderEvent } from './boarding_plugin';
 import { ShipDisabledEvent } from './disabled_plugin';
 import { resolveDamageSource } from './npc_hostility';
+import { isConquestMode } from './conquest_config';
 
 /**
  * Turns the player's kills into a lasting legal record.
@@ -101,7 +102,7 @@ function chargePlayerCrime(
     victimGovernment: { id: number },
     players: readonly (readonly [
         string,
-        { legalRecords?: Record<string, number> },
+        { legalRecords?: Record<string, number>; gameMode?: 'story' | 'sandbox' | 'conquest' },
     ])[],
     ledger: LegalLedger,
     relations: GovernmentRelationStore,
@@ -109,7 +110,7 @@ function chargePlayerCrime(
 ): void {
     const player = players.find(([uuid]) => uuid === attacker);
     const govt = fullGovernment(relations, victimGovernment.id);
-    if (!player || !govt) {
+    if (!player || !govt || isConquestMode(player[1])) {
         return;
     }
     // Bible, gövt Flags 0x0800: ships of other governments "don't care if
@@ -144,7 +145,7 @@ const PlayerCrimeDamageSystem = new System({
             return;
         }
         const player = players.find(([uuid]) => uuid === attacker);
-        if (!player) {
+        if (!player || isConquestMode(player[1])) {
             return;
         }
         // Note who is shooting whom so a kill can be attributed, but do not
@@ -184,6 +185,11 @@ const PlayerCrimeDeathSystem = new System({
             return;
         }
         const state = player[1];
+        // In Galactic Conquest, kills and war scoring are owned by
+        // ConquestSalvageDropSystem; retail crime records do not apply.
+        if (isConquestMode(state)) {
+            return;
+        }
         state.kills = (state.kills ?? 0) + 1;
         const govt = victimGovernment
             && fullGovernment(relations, victimGovernment.id);
