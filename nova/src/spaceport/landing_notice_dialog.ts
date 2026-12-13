@@ -5,16 +5,6 @@ import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { MissionNotice } from '../nova_plugin/mission_plugin';
 import { ClassicDialog, CLASSIC_MAC_FONT, CLASSIC_MAC_TITLE_FONT } from './classic_dialog';
 
-// Retail PICT 8524 (upper, 441x9), 8525 (middle, 441x365), 8526 (lower, 441x40)
-// "Generic text/briefing" 3-piece modal dialog frame (total 441x414)
-export const LANDING_NOTICE_FRAME = {
-    width: 441,
-    height: 414,
-    topHeight: 9,
-    middleHeight: 365,
-    bottomHeight: 40,
-} as const;
-
 export class LandingNoticeDialog extends ClassicDialog<MissionNotice> {
     constructor(
         gameData: GameData,

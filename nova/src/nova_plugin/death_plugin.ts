@@ -498,7 +498,7 @@ const KnockbackSystem = new System({
         Optional(MultiplayerData), PlatformResource,
         Optional(RemoteMovementPresentationComponent),
         Optional(TimeResource), GetEntity] as const,
-    step({ damage, damager, scale = 1 }, movementState, movementPhysics,
+    step({ damage, damager, scale = 1, fromExplosion }, movementState, movementPhysics,
         shipPhysics, runQuery, multiplayer, platform, presentation, time, entity) {
         const serverForPlayer = platform === 'node' && multiplayer !== undefined
             && multiplayer.owner !== 'server' && presentation === undefined;
@@ -518,7 +518,7 @@ const KnockbackSystem = new System({
         }
 
         let direction: Vector;
-        if (isBlast) {
+        if (isBlast || fromExplosion) {
             const offset =
                 movementState.position.subtract(otherMovement.position);
             // A blast commonly originates exactly at its victim's position.
@@ -532,7 +532,8 @@ const KnockbackSystem = new System({
             direction = otherMovement.rotation.getUnitVector();
         }
         const impulse = direction.scale(damage.knockback * scale / targetMass * 5);
-        if (impulse.x === 0 && impulse.y === 0) {
+        if (!Number.isFinite(impulse.x) || !Number.isFinite(impulse.y)
+            || (impulse.x === 0 && impulse.y === 0)) {
             return;
         }
         if (platform === 'node' && multiplayer && multiplayer.owner !== 'server'

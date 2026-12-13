@@ -333,12 +333,6 @@ export function shouldShowPersHailQuote(
         || context.linkMissionAvailable === true;
 }
 
-export function recordPersQuoteShown(
-    state: PersState = {},
-): PersState {
-    return { ...state, quoteShown: true };
-}
-
 export function resolvePersCommQuote(
     pers: Pick<PersData, "commQuote">,
 ): number | undefined {

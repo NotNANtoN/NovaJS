@@ -13,13 +13,16 @@ import { artworkUrl } from './artwork_url';
 import { showEnteringOverlay } from '../display/flight_load_overlay';
 import {
     CompatibilityProfileName,
-    PANEL_STYLE,
     RetailMenuDialogs,
     canEnterShip,
     containDialogFocus,
     makeThemedButton,
     shouldArchivePilot,
 } from './start_menu_dialogs';
+import {
+    ensureStartMenuStyles,
+    PILOT_STATS_RED,
+} from './start_menu_styles';
 import {
     RETAIL_LOGO_FRAME_DURATION_MS,
     nextLogoFrameDeadline,
@@ -39,6 +42,8 @@ import {
     normalizeGameMode,
     requestPilotTargetPicture,
 } from './start_menu_model';
+
+export { PILOT_STATS_RED };
 
 export interface StartMenuSelection {
     playerState: PlayerState;
@@ -74,7 +79,6 @@ const LOGO_FRAME_HEIGHT = 209;
 const ROLLOVER_WIDTH = 136;
 const ROLLOVER_HEIGHT = 98;
 const INITIAL_PLAYER_STATE = createInitialPlayerState();
-export const PILOT_STATS_RED = '#98000e';
 export const PILOT_TARGET_PICT_SLOT = {
     left: 458,
     top: 646,
@@ -143,12 +147,6 @@ export function retailRolloverPosition(): { left: number; top: number } {
         top: RETAIL_ROLLOVER_SLOT.top,
     };
 }
-
-const MENU_STYLE = `
-    position: fixed; inset: 0; z-index: 1000; overflow: hidden;
-    color: #f4f0e4; font-family: Charcoal, Geneva, Arial, sans-serif;
-    background: #000;
-`;
 
 type RetailMenuAssets = {
     background: string;
@@ -248,14 +246,13 @@ function makeRetailButton(
     button.textContent = text;
     button.setAttribute('aria-label', text);
     button.title = text;
-    button.style.cssText = `
-      position: absolute; left: ${x}px; top: ${y}px;
-      width: ${width}px; height: ${height}px; padding: 0;
-      overflow: hidden; border: 0; border-radius: 0; cursor: pointer;
-      color: transparent; font-size: 0; text-indent: -10000px;
-      background: transparent url("${spriteUrl}") 0 0 /
-        ${width * 2}px auto no-repeat;
-    `;
+    button.className = 'nova-retail-btn';
+    button.style.left = `${x}px`;
+    button.style.top = `${y}px`;
+    button.style.width = `${width}px`;
+    button.style.height = `${height}px`;
+    button.style.backgroundImage = `url("${spriteUrl}")`;
+    button.style.backgroundSize = `${width * 2}px auto`;
     const setFrame = (frame: number) => {
         if (!button.disabled) {
             button.style.backgroundPosition = `${-width * frame}px 0`;
@@ -270,14 +267,10 @@ function makeRetailButton(
         onRollover?.({ type: 'pointer-leave', action: text });
     });
     button.addEventListener('focus', () => {
-        button.style.outline = '1px solid #e6c3a0';
-        button.style.outlineOffset = '2px';
         setFrame(1);
         onRollover?.({ type: 'focus', action: text });
     });
     button.addEventListener('blur', () => {
-        button.style.outline = '';
-        button.style.outlineOffset = '';
         setFrame(0);
         onRollover?.({ type: 'blur', action: text });
     });
@@ -293,31 +286,19 @@ export function makePilotStatBlockElement(
     if (!stats) {
         return undefined;
     }
+    ensureStartMenuStyles();
     const section = document.createElement('section');
+    section.className = 'nova-pilot-stats';
     section.dataset.pilotStats = '';
     section.setAttribute('aria-label', 'Pilot statistics');
-    section.style.cssText = `
-      position: absolute; left: 336px; top: 608px; width: 392px;
-      display: grid; grid-template-columns: 145px 105px;
-      justify-content: space-between; color: ${PILOT_STATS_RED};
-      text-align: left; font: 10px/12px Geneva, Arial, sans-serif;
-      text-shadow: 0 0 1px #280000;
-    `;
-    const makeColumn = (fields: readonly {
-        label: string;
-        value: string;
-    }[]) => {
+    const makeColumn = (fields: readonly { label: string; value: string }[]) => {
         const list = document.createElement('dl');
-        list.style.cssText = 'margin: 0; padding: 0;';
         for (const field of fields) {
             const row = document.createElement('div');
-            row.style.cssText = 'margin: 0 0 7px;';
             const label = document.createElement('dt');
             label.textContent = field.label;
-            label.style.cssText = 'margin: 0; font-weight: 400;';
             const value = document.createElement('dd');
             value.textContent = field.value;
-            value.style.cssText = 'margin: 0; font-weight: 400;';
             row.append(label, value);
             list.appendChild(row);
         }
@@ -326,12 +307,9 @@ export function makePilotStatBlockElement(
     section.append(makeColumn(stats.left), makeColumn(stats.right));
     if (deathNotice) {
         const notice = document.createElement('p');
+        notice.className = 'nova-pilot-death';
         notice.dataset.pilotDeath = '';
         notice.textContent = deathNotice;
-        notice.style.cssText = `
-          grid-column: 1 / -1; margin: 1px 0 0; color: ${PILOT_STATS_RED};
-          font: 10px/12px Geneva, Arial, sans-serif;
-        `;
         section.appendChild(notice);
     }
     return section;
@@ -373,17 +351,11 @@ export class StartMenu {
         private readonly gameData?: GameDataInterface,
         private readonly options: StartMenuOptions = {},
     ) {
+        ensureStartMenuStyles();
+        this.root.className = 'nova-menu-root';
         this.root.setAttribute('aria-label', 'Nova main menu');
-        this.root.style.cssText = MENU_STYLE;
-        this.scene.style.cssText = `
-          position: absolute; left: 50%; top: 50%;
-          width: ${DESIGN_WIDTH}px; height: ${DESIGN_HEIGHT}px;
-          transform-origin: center center;
-          background: #000 center / 100% 100% no-repeat;
-        `;
-        this.content.style.cssText = `
-          position: absolute; inset: 0; text-align: center;
-        `;
+        this.scene.className = 'nova-menu-scene';
+        this.content.className = 'nova-menu-content';
         this.scene.appendChild(this.content);
         this.root.appendChild(this.scene);
         document.body.appendChild(this.root);
@@ -471,18 +443,18 @@ export class StartMenu {
                 }).catch(() => applyNewPilot());
             };
             showMainMenu = (focusLabel?: string) => this.renderMainMenu(
-                    current,
-                    currentShip,
-                    quarantine,
-                    snapshots,
-                    savedAt,
-                    resolve,
-                    !currentIsNew,
-                    onNewPilotCreated,
-                    showMainMenu,
-                    focusLabel,
-                    refreshSnapshots,
-                );
+                current,
+                currentShip,
+                quarantine,
+                snapshots,
+                savedAt,
+                resolve,
+                !currentIsNew,
+                onNewPilotCreated,
+                showMainMenu,
+                focusLabel,
+                refreshSnapshots,
+            );
             this.dialogs = new RetailMenuDialogs({
                 content: this.content,
                 compatibilityProfile:
@@ -567,10 +539,45 @@ export class StartMenu {
             artwork.remove();
         }
         this.content.replaceChildren();
-        this.content.style.cssText = `
-          position: absolute; inset: 0; text-align: center;
-        `;
+        this.content.className = 'nova-menu-content';
+
         const quarantineNotice = pilotQuarantineNotice(quarantine);
+        const invokeAction = (action: RetailMenuAction, stopLogo: boolean) => {
+            if (action === 'New Pilot') {
+                this.menuRenderVersion++;
+                this.showNameEntry(
+                    onNewPilotCreated,
+                    () => showMainMenu('New Pilot'),
+                );
+            } else if (action === 'Enter Ship') {
+                if (canEnterShip(existing)) {
+                    resolve(existing, continued, existingShip);
+                }
+            } else if (action === 'Open Pilot') {
+                this.menuRenderVersion++;
+                if (stopLogo) this.stopLogoAnimation(true);
+                this.dialogs?.showOpenPilot(
+                    existing,
+                    existingShip,
+                    snapshots,
+                    savedAt,
+                    refreshSnapshots,
+                );
+            } else if (action === 'Set Prefs') {
+                this.menuRenderVersion++;
+                if (stopLogo) this.stopLogoAnimation(true);
+                this.dialogs?.showPreferences();
+            } else if (action === 'Quit Nova') {
+                this.menuRenderVersion++;
+                if (stopLogo) this.stopLogoAnimation(true);
+                this.dialogs?.showQuit();
+            } else if (action === 'About Nova') {
+                this.menuRenderVersion++;
+                if (stopLogo) this.stopLogoAnimation(true);
+                this.dialogs?.showAbout();
+            }
+        };
+
         if (menuPresentationForRetailAssets(this.retailAssetStatus) === 'retail'
             && this.retailAssets) {
             this.scene.style.backgroundImage =
@@ -578,22 +585,15 @@ export class StartMenu {
             const title = document.createElement('h1');
             title.dataset.novaMenuArtwork = '';
             title.textContent = 'Escape Velocity Nova';
-            title.style.cssText = `
-              position: absolute; width: 1px; height: 1px; padding: 0;
-              margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0);
-              white-space: nowrap; border: 0;
-            `;
+            title.className = 'nova-sr-only';
+
             const logo = document.createElement('div');
             logo.dataset.novaMenuArtwork = '';
             logo.dataset.novaLogo = '';
             logo.setAttribute('role', 'img');
             logo.setAttribute('aria-label', 'Escape Velocity Nova');
-            logo.style.cssText = `
-              position: absolute; left: 191px; top: 162px;
-              width: 654px; height: ${LOGO_FRAME_HEIGHT}px;
-              background: transparent url("${this.retailAssets.logo}") 0 0 /
-                654px auto no-repeat;
-            `;
+            logo.className = 'nova-menu-logo';
+            logo.style.backgroundImage = `url("${this.retailAssets.logo}")`;
             // PICT 8010 contains the background pixels around the logo. It is
             // opaque by design, so it must be drawn at cölr LogoX/LogoY
             // (191,162) rather than treated as a centered transparent image.
@@ -651,18 +651,12 @@ export class StartMenu {
                 }
             };
             if (this.retailAssets.rollover) {
-                const position = retailRolloverPosition();
                 rollover = document.createElement('div');
                 rollover.dataset.menuRollover = '';
                 rollover.setAttribute('aria-hidden', 'true');
-                rollover.style.cssText = `
-                  position: absolute; left: ${position.left}px;
-                  top: ${position.top}px; width: ${ROLLOVER_WIDTH}px;
-                  height: ${ROLLOVER_HEIGHT}px; pointer-events: none;
-                  background: transparent
-                    url("${this.retailAssets.rollover}") 0 0 /
-                    ${ROLLOVER_WIDTH * 7}px auto no-repeat;
-                `;
+                rollover.className = 'nova-menu-rollover';
+                rollover.style.backgroundImage =
+                    `url("${this.retailAssets.rollover}")`;
                 displayRolloverFrame();
                 this.content.appendChild(rollover);
             }
@@ -676,90 +670,38 @@ export class StartMenu {
                 button.dataset.menuAction = label;
                 button.disabled = isStartMenuActionDisabled(
                     label, existing, quarantine);
-                if (id === '8050') {
-                    if (button.disabled && quarantineNotice) {
-                        button.title = quarantineNotice;
-                    }
-                    button.addEventListener('click', () => {
-                        if (button.disabled) {
-                            return;
-                        }
-                        this.menuRenderVersion++;
-                        this.showNameEntry(
-                            onNewPilotCreated,
-                            () => showMainMenu('New Pilot'),
-                        );
-                    });
+                if (id === '8050' && button.disabled && quarantineNotice) {
+                    button.title = quarantineNotice;
                 } else if (id === '8051') {
                     button.title = 'Choose a saved pilot or snapshot';
-                    button.addEventListener('click', () => {
-                        this.menuRenderVersion++;
-                        this.stopLogoAnimation(true);
-                        this.dialogs?.showOpenPilot(
-                            existing,
-                            existingShip,
-                            snapshots,
-                            savedAt,
-                            refreshSnapshots,
-                        );
-                    });
-                } else if (id === '8052') {
-                    button.addEventListener('click', () => {
-                        this.menuRenderVersion++;
-                        this.stopLogoAnimation(true);
-                        this.dialogs?.showQuit();
-                    });
                 } else if (id === '8053') {
                     button.title = quarantineNotice
                         ?? pilotDeathNotice(existing)
                         ?? (existing
                             ? 'Enter the ship with the selected pilot'
                             : 'No saved pilot selected');
-                    button.addEventListener('click', () => {
-                        if (!button.disabled && canEnterShip(existing)) {
-                            resolve(existing, continued, existingShip);
-                        }
-                    });
-                } else if (id === '8054') {
-                    button.addEventListener('click', () => {
-                        this.menuRenderVersion++;
-                        this.stopLogoAnimation(true);
-                        this.dialogs?.showPreferences();
-                    });
-                } else if (id === '8055') {
-                    button.addEventListener('click', () => {
-                        this.menuRenderVersion++;
-                        this.stopLogoAnimation(true);
-                        this.dialogs?.showAbout();
-                    });
                 }
-                if (button.disabled) {
-                    button.style.opacity = '.48';
-                    button.style.filter = 'grayscale(.8)';
-                    button.style.cursor = 'default';
-                }
+                button.addEventListener('click', () => {
+                    if (!button.disabled) {
+                        invokeAction(label, true);
+                    }
+                });
                 this.content.appendChild(button);
             }
             this.content.appendChild(this.makeGameModeSelectorElement(true, existing));
             if (quarantineNotice) {
                 const notice = document.createElement('p');
+                notice.className = 'nova-pilot-quarantine';
                 notice.dataset.pilotQuarantine = '';
                 notice.textContent = quarantineNotice;
-                notice.style.cssText = `
-                  position: absolute; left: 300px; top: 604px; width: 424px;
-                  margin: 0; color: ${PILOT_STATS_RED};
-                  font: 11px/14px Geneva, Arial, sans-serif;
-                `;
                 this.content.appendChild(notice);
             }
             void buildPilotStatBlock(existing, this.gameData)
                 .then(stats => {
                     if (renderVersion !== this.menuRenderVersion
                         || !this.root.isConnected
-                        || !this.content.querySelector('[data-menu-action]')) {
-                        return;
-                    }
-                    if (!stats) {
+                        || !this.content.querySelector('[data-menu-action]')
+                        || !stats) {
                         return;
                     }
                     const statBlock = makePilotStatBlockElement(
@@ -785,16 +727,12 @@ export class StartMenu {
                 });
         } else {
             this.scene.style.backgroundImage = '';
-            this.content.style.cssText = `
-              position: absolute; inset: 0; display: flex;
-              align-items: center; justify-content: center; text-align: center;
-            `;
+            this.content.className = 'nova-menu-content nova-menu-fallback-content';
             const fallback = document.createElement('section');
-            fallback.style.cssText =
-                `${PANEL_STYLE} width: 420px; padding: 28px;`;
+            fallback.className = 'nova-panel nova-fallback-panel';
             const title = document.createElement('h1');
             title.textContent = 'Escape Velocity Nova';
-            title.style.cssText = 'margin: 0 0 26px; letter-spacing: .08em;';
+            title.className = 'nova-fallback-title';
             fallback.appendChild(title);
             const deathNotice = pilotDeathNotice(existing);
             const noticeText = quarantineNotice ?? deathNotice;
@@ -806,16 +744,11 @@ export class StartMenu {
                     notice.dataset.pilotDeath = '';
                 }
                 notice.textContent = noticeText;
-                notice.style.cssText = `
-                  margin: -12px 0 20px; color: ${PILOT_STATS_RED};
-                  font: 12px/15px Geneva, Arial, sans-serif;
-                `;
+                notice.className = 'nova-fallback-notice';
                 fallback.appendChild(notice);
             }
             const actions = document.createElement('div');
-            actions.style.cssText = `
-              display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
-            `;
+            actions.className = 'nova-fallback-actions';
             const labels = [
                 'New Pilot',
                 'Enter Ship',
@@ -835,34 +768,8 @@ export class StartMenu {
                         ?? 'No saved pilot selected';
                 }
                 button.addEventListener('click', () => {
-                    if (label === 'New Pilot' && !button.disabled) {
-                        this.menuRenderVersion++;
-                        this.showNameEntry(
-                            onNewPilotCreated,
-                            () => showMainMenu('New Pilot'),
-                        );
-                    } else if (label === 'Enter Ship'
-                        && !button.disabled
-                        && canEnterShip(existing)) {
-                        resolve(existing, continued, existingShip);
-                    } else if (label === 'Open Pilot') {
-                        this.menuRenderVersion++;
-                        this.dialogs?.showOpenPilot(
-                            existing,
-                            existingShip,
-                            snapshots,
-                            savedAt,
-                            refreshSnapshots,
-                        );
-                    } else if (label === 'Set Prefs') {
-                        this.menuRenderVersion++;
-                        this.dialogs?.showPreferences();
-                    } else if (label === 'Quit Nova') {
-                        this.menuRenderVersion++;
-                        this.dialogs?.showQuit();
-                    } else if (label === 'About Nova') {
-                        this.menuRenderVersion++;
-                        this.dialogs?.showAbout();
+                    if (!button.disabled) {
+                        invokeAction(label, false);
                     }
                 });
                 actions.appendChild(button);
@@ -890,29 +797,14 @@ export class StartMenu {
         }
         const wrapper = document.createElement('div');
         wrapper.dataset.gameModeSelector = '';
-        wrapper.style.cssText = retailLayout
-            ? `
-              position: absolute; left: 336px; top: 582px; width: 352px;
-              display: flex; align-items: center; justify-content: center;
-              gap: 6px; font: 10px/12px Geneva, Arial, sans-serif;
-              color: #d7b296;
-            `
-            : `
-              margin-top: 16px; padding-top: 12px;
-              border-top: 1px solid rgba(180, 120, 90, 0.25);
-              display: flex; align-items: center; justify-content: center;
-              gap: 8px; font: 12px/14px Geneva, Arial, sans-serif;
-              color: #e6c3a0;
-            `;
+        wrapper.className = retailLayout
+            ? 'nova-mode-selector nova-mode-retail'
+            : 'nova-mode-selector nova-mode-fallback';
         const label = document.createElement('label');
         label.textContent = 'Realm / Mode:';
         const select = document.createElement('select');
         select.setAttribute('aria-label', 'Game mode selector');
-        select.style.cssText = `
-          background: #140808; color: #f4e2d0;
-          border: 1px solid #783028; border-radius: 2px;
-          padding: 2px 6px; font: inherit; cursor: pointer;
-        `;
+        select.className = 'nova-mode-select';
         for (const option of GAME_MODE_OPTIONS) {
             const opt = document.createElement('option');
             opt.value = option.id;
@@ -964,23 +856,12 @@ export class StartMenu {
                         artworkUrl('PictImage', targetPict),
                     );
                     image.dataset.pilotTargetPict = targetPict;
+                    image.className = 'nova-pilot-target-pict';
                     image.alt = `${
                         current.left.find(
                             field => field.label === 'Ship Class',
                         )?.value ?? 'Pilot ship'
                     } targeting silhouette`;
-                    image.style.cssText = `
-                      position: absolute;
-                      left: ${PILOT_TARGET_PICT_SLOT.left
-                        + PILOT_TARGET_PICT_SLOT.width / 2}px;
-                      top: ${PILOT_TARGET_PICT_SLOT.top
-                        + PILOT_TARGET_PICT_SLOT.height / 2}px;
-                      width: auto; height: auto;
-                      max-width: ${PILOT_TARGET_PICT_SLOT.width}px;
-                      max-height: ${PILOT_TARGET_PICT_SLOT.height}px;
-                      transform: translate(-50%, -50%);
-                      object-fit: contain; pointer-events: none;
-                    `;
                     return image;
                 })
                 .catch(() => undefined),
@@ -998,57 +879,27 @@ export class StartMenu {
         this.content.replaceChildren();
         const dialog = document.createElement('section');
         dialog.tabIndex = -1;
+        dialog.className = 'nova-panel nova-dialog nova-dialog-name';
         dialog.setAttribute('role', 'dialog');
         dialog.setAttribute('aria-modal', 'true');
         dialog.setAttribute('aria-label', 'Create new pilot');
-        dialog.style.cssText = `
-          position: absolute; left: 272px; top: 334px; width: 480px;
-          padding: 19px 25px 22px; text-align: center; ${PANEL_STYLE}
-        `;
         const heading = document.createElement('h2');
         heading.textContent = 'NEW PILOT';
-        heading.style.cssText = `
-          margin: 0 0 5px; color: #f0d4be; font-size: 22px;
-          letter-spacing: .12em; text-shadow: 2px 2px #180000;
-        `;
+        heading.className = 'nova-dialog-heading';
         const subtitle = document.createElement('p');
         subtitle.textContent = 'Enter your name, Captain';
-        subtitle.style.cssText = `
-          margin: 0 0 15px; color: #d7d1c1;
-          font: 14px Geneva, Arial, sans-serif;
-        `;
+        subtitle.className = 'nova-dialog-subtitle';
         const input = document.createElement('input');
         input.type = 'text';
         input.maxLength = 32;
         input.autocomplete = 'off';
         input.placeholder = 'Pilot name';
         input.value = INITIAL_PLAYER_STATE.pilotName;
-        input.style.cssText = `
-          box-sizing: border-box; width: 100%; height: 43px; margin: 0 0 17px;
-          padding: 7px 12px; color: #fff8e8; caret-color: #f0c2a2;
-          background: linear-gradient(#080606, #1c0c0b);
-          border: 1px solid #a29b8d; border-radius: 2px;
-          outline: 0; font: 18px Geneva, Arial, sans-serif;
-          box-shadow: inset 0 2px 7px #000, 0 1px 0 rgba(255, 255, 255, .25);
-        `;
-        input.addEventListener('focus', () => {
-            input.style.borderColor = '#dd8a66';
-            input.style.boxShadow =
-                'inset 0 2px 7px #000, 0 0 0 2px rgba(148, 44, 30, .55)';
-        });
-        input.addEventListener('blur', () => {
-            input.style.borderColor = '#a29b8d';
-            input.style.boxShadow =
-                'inset 0 2px 7px #000, 0 1px 0 rgba(255, 255, 255, .25)';
-        });
-        const launch = makeThemedButton('Launch');
-        const cancel = makeThemedButton('Back');
+        input.className = 'nova-name-input';
+        const launch = makeThemedButton('Launch', 'nova-btn-wide');
+        const cancel = makeThemedButton('Back', 'nova-btn-wide');
         const actions = document.createElement('div');
-        actions.style.cssText = `
-          display: flex; justify-content: center; gap: 14px;
-        `;
-        launch.style.minWidth = '150px';
-        cancel.style.minWidth = '150px';
+        actions.className = 'nova-dialog-actions';
         actions.append(launch, cancel);
         dialog.append(heading, subtitle, input, actions);
         this.content.appendChild(dialog);
@@ -1091,23 +942,14 @@ export class EscapeMenu {
         private readonly onResume: () => void,
         private readonly onMainMenu: () => void | Promise<void>,
     ) {
-        this.root.style.cssText = `
-          ${MENU_STYLE} display: none; align-items: center;
-          justify-content: center; background: rgba(0, 0, 0, .78);
-        `;
-        this.card.style.cssText = `
-          ${PANEL_STYLE} width: 390px; padding: 26px 34px;
-          text-align: center;
-        `;
+        ensureStartMenuStyles();
+        this.root.className = 'nova-menu-root nova-escape-root';
+        this.card.className = 'nova-panel nova-escape-card';
         const heading = document.createElement('h2');
         heading.textContent = 'Paused';
-        heading.style.cssText = `
-          margin: 0 0 22px; color: #efd5c1; letter-spacing: .12em;
-        `;
-        const resume = makeThemedButton('Resume');
-        const mainMenu = makeThemedButton('Return to Main Menu');
-        resume.style.width = '100%';
-        mainMenu.style.width = '100%';
+        heading.className = 'nova-escape-heading';
+        const resume = makeThemedButton('Resume', 'nova-btn-full');
+        const mainMenu = makeThemedButton('Return to Main Menu', 'nova-btn-full');
         this.card.append(heading, resume, mainMenu);
         this.root.appendChild(this.card);
         document.body.appendChild(this.root);

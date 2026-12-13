@@ -434,31 +434,3 @@ export function resolveStellarSelector(
     return undefined;
 }
 
-/**
- * Resolve the completion destination used by phase-one cargo missions.
- *
- * Drop-off missions complete at TravelStel. ReturnStel is only the
- * completion point when the mission is not a travel drop-off and a return
- * stellar is actually set.
- */
-export function resolveMissionCompletionDestination(
-    mission: MissionData,
-    initialPlanetId: string,
-    options: {
-        planets?: readonly MissionPlanetSelector[];
-        systems?: readonly MissionSystemSelector[];
-        governments?: readonly GovernmentRelation[];
-        random?: () => number;
-    } = {},
-): string | '*' | undefined {
-    const selector = mission.returnStel === -1 || mission.dropOffMode === 0
-        ? mission.travelStel
-        : mission.returnStel;
-    return resolveStellarSelector(selector, {
-        initialPlanetId,
-        systems: options.systems,
-        governments: options.governments,
-        ...options,
-    });
-}
-

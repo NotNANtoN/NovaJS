@@ -172,19 +172,6 @@ function upgradeCostForTier(tier: number): number {
     return CONQUEST_BOT_UPGRADE_BASE_COST * (tier + 1);
 }
 
-export function hullTiersForGovt(
-    govt: number,
-    archetype?: ConquestBotArchetype,
-): readonly string[] {
-    return hullTiersForBot(govt, archetype);
-}
-
-export function garrisonTiersForGovt(govt: number): readonly number[] {
-    return govt === AURORAN_GOVT
-        ? AURORAN_GARRISON_TIERS
-        : FEDERATION_GARRISON_TIERS;
-}
-
 const nextConquestBotSpawnBySystem = new Map<string, number>();
 const nextRivalRaidWaveBySystem = new Map<string, number>();
 const conquestMatchStartedAtBySystem = new Map<string, number>();

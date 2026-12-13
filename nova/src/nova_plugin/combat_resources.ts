@@ -399,18 +399,6 @@ function applyShipChange(balance: CombatResources, ship: { id: string; fuelCapac
     }
 }
 
-/**
- * Server-originated hull change (e.g. a mission's OnShipDone recorded by the
- * server). The caller has already established that the change is legitimate.
- */
-export async function grantShipFromServer(authority: CombatAuthority, gameData: GameDataInterface,
-    shipId: string, change: Pick<ShipChange, 'includeDefaults' | 'resetNonPersistent'>): Promise<boolean> {
-    const ship = await gameData.data.Ship.get(shipId);
-    if (authority.retired) return false;
-    applyShipChange(authority.balance, ship, change);
-    authority.commit();
-    return true;
-}
 export type CombatShopResult = { balance: CombatResources; credits: number; landed?: string | null; resolved?: boolean };
 
 /** One ledger per PlayerStore, shared across rooms and retained while landed. */

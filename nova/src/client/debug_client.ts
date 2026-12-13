@@ -1,3 +1,4 @@
+import { deepEqual } from 'nova_ecs/deep_equal';
 import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Entity } from 'nova_ecs/entity';
 import { World } from 'nova_ecs/world';
@@ -20,7 +21,7 @@ import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import {
     ActiveMission,
     advanceGameDate,
-    decodePlayerState,
+    cloneDecodedPlayerState,
     PlayerState,
     PlayerStateComponent,
     releaseMissionCargo,
@@ -56,9 +57,9 @@ export interface DebugServerResult {
 type FetchLike = (input: string, init?: RequestInit) => Promise<Pick<Response, 'ok' | 'status' | 'text' | 'json'>>;
 
 function detachedCopy(state: PlayerState): PlayerState {
-    const decoded = decodePlayerState(JSON.parse(JSON.stringify(plainSnapshot(state))));
-    if (decoded._tag === 'Left') throw new Error('Pilot state could not be copied');
-    return decoded.right;
+    const copy = cloneDecodedPlayerState(state);
+    if (!copy) throw new Error('Pilot state could not be copied');
+    return copy;
 }
 
 function outfitsCopy(entity: Entity): Map<string, { count: number }> {
@@ -334,7 +335,7 @@ export class DebugClient {
         const player = this.requirePlayer();
         const before = detachedCopy(player.entity.components.get(PlayerStateComponent)!);
         const working = detachedCopy(before);
-        const outfitsBefore = JSON.stringify([...outfitsCopy(player.entity)]);
+        const outfitsBefore = outfitsCopy(player.entity);
         const outfits = outfitsCopy(player.entity);
         const systemId = player.world.resources.get(SystemIdResource) ?? working.currentSystem;
         const system = this.host.gameData.data.System.getCached(systemId);
@@ -355,10 +356,10 @@ export class DebugClient {
         // Usually nothing else touched the pilot meanwhile: keep every field
         // the expression changed (crons, escorts, regen dates, ...). Otherwise
         // merge only the delta, like server-side goal recording.
-        const merged = JSON.stringify(live) === JSON.stringify(before)
+        const merged = deepEqual(live, before)
             ? working : applyGoalRecordingDelta(live, before, working);
         current.entity.components.set(PlayerStateComponent, merged);
-        if (JSON.stringify([...outfits]) !== outfitsBefore) {
+        if (!deepEqual(outfits, outfitsBefore)) {
             current.entity.components.set(OutfitsStateComponent, outfits);
         }
         this.note(what, detail);

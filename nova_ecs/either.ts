@@ -29,7 +29,3 @@ export function isRight<E, A>(ma: Either<E, A>): ma is Right<A> {
 export function map<A, B>(f: (a: A) => B): <E>(fa: Either<E, A>) => Either<E, B> {
     return fa => (isRight(fa) ? right(f(fa.right)) : fa);
 }
-
-export function getOrElse<E, A>(onLeft: (e: E) => A): (ma: Either<E, A>) => A {
-    return ma => (isRight(ma) ? ma.right : onLeft(ma.left));
-}

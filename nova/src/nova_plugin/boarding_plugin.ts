@@ -59,7 +59,6 @@ import { PlayerShipSelector } from './player_ship_plugin';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { TargetComponent } from './target_component';
 import { WeaponsStateComponent } from './weapons_state';
-import { CombatAuthorityComponent } from './combat_resources';
 import { AdoptServerHullSystem, RefreshChangedHullSystem, transferFlagship } from './flagship_swap';
 import { DerelictComponent } from './derelict_component';
 import { executeSetOperations, parseSetExpression } from './ncb';
@@ -577,6 +576,17 @@ export const PlayerBoardingSystem = new System({
         let selfDestruct: boolean | undefined;
         let commandeered: boolean | undefined;
 
+        const triggerVictimSelfDestruct = () => {
+            const victimEntity = entities.get(request.target);
+            if (!victimEntity) return;
+            const nowTime: Time = time ?? { time: Date.now(), delta_s: 0, delta_ms: 0, frame: 0 };
+            victimEntity.components.delete(DisableOnZeroArmorComponent);
+            victimEntity.components.set(DestructionStartedComponent, true);
+            victimEntity.components.set(ExplodingComponent, nowTime.time + 1500);
+            emitNow(ZeroArmorEvent, nowTime, [request.target]);
+            emitNow(SoundEvent, { id: 'nova:153' });
+        };
+
         const isDerelict = Boolean(victim[9]);
         if (action === 'capture' || action === 'commandeer') {
             if (isNpc && (victimShip || victimShipData)) {
@@ -598,66 +608,37 @@ export const PlayerBoardingSystem = new System({
                         isDerelict,
                     });
                     if (Math.random() < captureChance) {
+                        applyCaptureBits(player, victimShipData?.onCapture);
                         if (action === 'commandeer') {
                             commandeered = true;
                             transferFlagship(player, entity, victimShipId, uuid, maxEscorts);
-                            capturedShip = shipName;
-                            applyCaptureBits(player, victimShipData?.onCapture);
-                            entities.delete(request.target);
-                            emitNow(SoundEvent, { id: CAPTURE_SOUND_ID });
                         } else {
                             const dailyPay = isDerelict ? 10 : Math.max(10, Math.floor((victimShipData?.cost ?? 50000) * 0.001));
-                            const newContract = {
+                            player.escorts = [...currentEscorts, {
                                 id: `capture-${uuid}-${Date.now()}`,
                                 shipId: victimShipId,
                                 dailyPay,
-                            };
-                            player.escorts = [...currentEscorts, newContract];
-                            applyCaptureBits(player, victimShipData?.onCapture);
+                            }];
                             entity.components.set(PlayerStateComponent, player);
-                            capturedShip = shipName;
-                            entities.delete(request.target);
-                            emitNow(SoundEvent, { id: CAPTURE_SOUND_ID });
                         }
+                        capturedShip = shipName;
+                        entities.delete(request.target);
+                        emitNow(SoundEvent, { id: CAPTURE_SOUND_ID });
                     } else if (isDerelict) {
                         selfDestruct = true;
-                        const victimEntity = entities.get(request.target);
-                        if (victimEntity) {
-                            const nowTime: Time = time ?? { time: Date.now(), delta_s: 0, delta_ms: 0, frame: 0 };
-                            victimEntity.components.delete(DisableOnZeroArmorComponent);
-                            victimEntity.components.set(DestructionStartedComponent, true);
-                            victimEntity.components.set(ExplodingComponent, nowTime.time + 1500);
-                            emitNow(ZeroArmorEvent, nowTime, [request.target]);
-                            emitNow(SoundEvent, { id: 'nova:153' });
-                        }
+                        triggerVictimSelfDestruct();
                     } else {
                         resisted = true;
                         // Defending crew repels the boarding party and triggers
                         // self-destruct so the ship visibly explodes!
-                        const victimEntity = entities.get(request.target);
-                        if (victimEntity) {
-                            const nowTime: Time = time ?? { time: Date.now(), delta_s: 0, delta_ms: 0, frame: 0 };
-                            victimEntity.components.delete(DisableOnZeroArmorComponent);
-                            victimEntity.components.set(DestructionStartedComponent, true);
-                            victimEntity.components.set(ExplodingComponent, nowTime.time + 1500);
-                            emitNow(ZeroArmorEvent, nowTime, [request.target]);
-                            emitNow(SoundEvent, { id: 'nova:153' });
-                        }
+                        triggerVictimSelfDestruct();
                     }
                 } else {
                     fleetFull = true;
                 }
             } else if (isDerelict) {
                 selfDestruct = true;
-                const victimEntity = entities.get(request.target);
-                if (victimEntity) {
-                    const nowTime: Time = time ?? { time: Date.now(), delta_s: 0, delta_ms: 0, frame: 0 };
-                    victimEntity.components.delete(DisableOnZeroArmorComponent);
-                    victimEntity.components.set(DestructionStartedComponent, true);
-                    victimEntity.components.set(ExplodingComponent, nowTime.time + 1500);
-                    emitNow(ZeroArmorEvent, nowTime, [request.target]);
-                    emitNow(SoundEvent, { id: 'nova:153' });
-                }
+                triggerVictimSelfDestruct();
             } else {
                 resisted = true;
             }

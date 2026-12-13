@@ -13,6 +13,7 @@ import {
     sameResourceId,
 } from '../common/resource_id';
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
+import { plainSnapshot, unwrapDraftsDeep } from 'nova_ecs/draft_snapshot';
 
 const CombatBalance = new t.Type<number, number, unknown>('CombatBalance',
     (v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0,
@@ -300,29 +301,42 @@ export function decodePlayerState(
 export function toPersistentPlayerState(
     state: PlayerState | PersistentPlayerState,
 ): PersistentPlayerState {
-    const decoded = PersistentPlayerStateCodec.decode(state);
+    const detached = plainSnapshot(state);
+    const decoded = PersistentPlayerStateCodec.decode(detached);
     if (decoded._tag === 'Left') {
         throw new Error('Cannot persist invalid player state');
     }
-    // Runtime state is commonly an Immer draft. Encoding alone preserves
-    // references to draft-backed arrays and objects; the draft is revoked at
-    // the end of the ECS step, before an async PlayerStore save resumes.
-    // Detach the canonical encoded shape synchronously so persistence never
-    // observes revoked proxies.
-    return JSON.parse(JSON.stringify(
+    // Runtime state is commonly an Immer draft. Detach and deep-clone the
+    // canonical encoded shape synchronously so async PlayerStore saves never
+    // observe revoked proxies.
+    return structuredClone(unwrapDraftsDeep(
         encodePersistentPlayerState(decoded.right),
-    )) as PersistentPlayerState;
+    ));
 }
 
 /**
  * Clone via the canonical encoded shape rather than another hand-maintained
- * list of state fields. Player data is JSON persistence data by definition.
+ * list of state fields.
  */
 export function clonePlayerState(
     state: PersistentPlayerState,
 ): PersistentPlayerState {
-    return JSON.parse(JSON.stringify(
-        PersistentPlayerStateCodec.encode(state))) as PersistentPlayerState;
+    return structuredClone(unwrapDraftsDeep(
+        PersistentPlayerStateCodec.encode(plainSnapshot(state)),
+    ));
+}
+
+/**
+ * Detach and deep-clone a live (possibly Immer-drafted) PlayerState into a
+ * fresh decoded PlayerState with its computed `freeSpace` getter restored.
+ */
+export function cloneDecodedPlayerState(
+    state: PlayerState,
+): PlayerState | undefined {
+    const decoded = decodePlayerState(structuredClone(
+        unwrapDraftsDeep(encodePersistentPlayerState(plainSnapshot(state))),
+    ));
+    return decoded._tag === 'Right' ? decoded.right : undefined;
 }
 
 export const PlayerStateComponent =

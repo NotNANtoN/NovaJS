@@ -1,6 +1,7 @@
 import { WeaponData, ammoOutfitIds } from 'novadatainterface/WeaponData';
 import { Emit, Entities, GetEntity, UUID } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
+import { shallowTupleEqual } from 'nova_ecs/deep_equal';
 import { Entity } from 'nova_ecs/entity';
 import { EcsEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
@@ -598,7 +599,7 @@ export class ServerFireCadenceState {
     readonly cadence = new FireCadence<FireIntentShot>(() => this.now, {
         onDiscard: shot => this.rejectedSeqs.push(shot.seq),
     });
-    boundary: string | undefined;
+    boundary: readonly unknown[] | undefined;
     blocked = false;
     hadIntent = false;
     invalidated = false;
@@ -783,18 +784,19 @@ export const ServerFireIntentSystem = new System({
         sync.highestIntentSeq = Math.max(sync.highestIntentSeq, local.highestIntentSeq);
         sync.nextLogSeq = Math.max(sync.nextLogSeq, local.nextLogSeq);
         const player = entity.components.get(PlayerStateComponent);
-        const boundary = JSON.stringify([
+        const boundary = [
             multiplayer.owner, entity.components.get(ShipComponent)?.id,
             player?.shipId, player?.currentSystem, player?.diedAt,
             player?.landingCount, systemId,
-        ]);
+        ];
         const blocked = multiplayer.owner === 'server' || !weapons
             || entity.components.has(DestructionStartedComponent)
             || entity.components.has(PlayerDeathComponent)
             || entity.components.has(JumpStateComponent)
             || entity.components.get(DisabledComponent) === true
             || (entity.components.get(ArmorComponent)?.current ?? 1) <= 0;
-        const boundaryChanged = local.boundary !== undefined && local.boundary !== boundary;
+        const boundaryChanged = local.boundary !== undefined
+            && !shallowTupleEqual(local.boundary, boundary);
         const invalidate = blocked || local.blocked || local.invalidated
             || boundaryChanged;
         local.invalidated = false;

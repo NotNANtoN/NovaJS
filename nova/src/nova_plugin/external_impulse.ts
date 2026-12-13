@@ -2,6 +2,7 @@ import * as t from 'io-ts';
 import { Entities, GetWorld } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
 import { Vector } from 'nova_ecs/datatypes/vector';
+import { shallowTupleEqual } from 'nova_ecs/deep_equal';
 import { Entity } from 'nova_ecs/entity';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
@@ -54,6 +55,9 @@ export function authorExternalImpulse(
     entity: Entity, movement: MovementState, owner: string,
     now: number, x: number, y: number,
 ): void {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return;
+    }
     const previous = entity.components.get(ExternalImpulseComponent);
     const sequence = (previous?.sequence ?? 0) + 1;
     // Keep every live entry, not merely the last collision in a network tick.
@@ -74,7 +78,7 @@ interface Cursor {
     entity: Entity;
     owner: string;
     sequence: number;
-    boundary: string;
+    boundary: readonly unknown[];
     blocked: boolean;
     acceptAfter: number;
 }
@@ -126,11 +130,11 @@ export const ExternalImpulseSystem = new System({
                 || entity.components.has(JumpStateComponent);
             // Store primitives, never component/draft identity. Respawn and
             // ship replacement can reuse both the entity and movement object.
-            const boundary = JSON.stringify([
+            const boundary = [
                 entity.components.get(ShipComponent)?.id,
                 player?.shipId, player?.currentSystem, world.resources.get(SystemIdResource),
                 player?.diedAt, death?.visualFallbackAt,
-            ]);
+            ];
             // Full-state creation/re-entry and ownership handoff already carry
             // a movement baseline. Never add its historical impulse backlog.
             if (!cursor || cursor.entity !== entity || cursor.owner !== owner) {
@@ -140,7 +144,7 @@ export const ExternalImpulseSystem = new System({
                 });
                 continue;
             }
-            if (blocked || cursor.blocked || cursor.boundary !== boundary) {
+            if (blocked || cursor.blocked || !shallowTupleEqual(cursor.boundary, boundary)) {
                 cursor.sequence = Math.max(cursor.sequence, state?.sequence ?? 0);
                 cursor.acceptAfter = Math.max(cursor.acceptAfter, now);
                 cursor.boundary = boundary;

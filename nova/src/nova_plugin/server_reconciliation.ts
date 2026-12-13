@@ -211,7 +211,7 @@ export function mergeServerMissionProgress(
                     || serverProgress.shipDoneApplied,
             };
         }
-        if (!failed && JSON.stringify(progress) === JSON.stringify(ownerProgress)) return;
+        if (!failed && shipGoalProgressEqual(progress, ownerProgress)) return;
         if (activeMissions === merged.activeMissions) activeMissions = [...activeMissions];
         activeMissions[index] = {
             ...entry,
@@ -246,4 +246,23 @@ export function mergeServerMissionProgress(
     // so the owner would keep its stale copy. Ask the server to echo it.
     playerStateEchoes.add(owner);
     return withPlayerStateOverrides(merged, { activeMissions, missionBits, ...stellars });
+}
+
+type ShipGoalProgress = NonNullable<PlayerState['activeMissions'][number]['shipGoalProgress']>;
+
+function shipGoalProgressEqual(
+    a: ShipGoalProgress | undefined,
+    b: ShipGoalProgress | undefined,
+): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.goal === b.goal
+        && a.total === b.total
+        && a.destroyed === b.destroyed
+        && a.disabled === b.disabled
+        && a.boarded === b.boarded
+        && a.observed === b.observed
+        && a.lost === b.lost
+        && a.completed === b.completed
+        && a.shipDoneApplied === b.shipDoneApplied;
 }

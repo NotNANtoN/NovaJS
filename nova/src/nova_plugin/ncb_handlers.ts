@@ -239,7 +239,3 @@ export function createNcbHandlers(
     };
     return handlers;
 }
-
-export function copyOutfits(outfits: OutfitsState): OutfitsState {
-    return cloneOutfits(outfits);
-}

@@ -729,22 +729,12 @@ export const CollisionSystem = new System({
     }
 });
 
-const LogCollisionSystem = new System({
-    name: "LogCollisionSystem",
-    events: [CollisionEvent],
-    args: [CollisionEvent, UUID] as const,
-    step({ other }, uuid) {
-        console.log(`${uuid} hit by ${other}`);
-    }
-});
-
 export const CollisionsPlugin: Plugin = {
     name: 'CollisionsPlugin',
     build(world) {
         void initNovaWasm().catch(() => {
             // CollisionSystem retains the SAT.js fallback if WASM is unavailable.
         });
-        //world.addComponent(HullComponent);
         world.resources.set(RBushResource, new RBush());
 
         world.addSystem(HitboxHullProvider);
@@ -753,6 +743,5 @@ export const CollisionsPlugin: Plugin = {
         world.addSystem(UpdateHitboxHullSystem);
         world.addSystem(UpdateHurtboxHullSystem);
         world.addSystem(CollisionSystem);
-        //world.addSystem(LogCollisionSystem);
     }
 };

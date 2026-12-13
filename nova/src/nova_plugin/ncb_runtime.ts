@@ -253,7 +253,3 @@ export class NcbRuntime {
         }
     }
 }
-
-export function playerStateFromEntity(entity: Entity): PlayerState | undefined {
-    return entity.components.get(PlayerStateComponent);
-}

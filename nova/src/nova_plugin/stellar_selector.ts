@@ -598,31 +598,3 @@ export function resolveSystemSelector(
         wildcard: false,
     };
 }
-
-/**
- * Expose the predicate form for code that needs to evaluate a selector
- * without choosing a random destination.
- */
-export function stellarSelectorPredicate(
-    selectorValue: number,
-    context: StellarSelectorContext,
-    domain: 'availability' | 'destination' = 'availability',
-): (planet: StellarPlanet) => boolean {
-    return planet => matchesStellarSelector(
-        selectorValue, planet, context, domain);
-}
-
-export const STELLAR_SELECTOR_RANGES = {
-    specificStellar: [STELLAR_MIN, STELLAR_MAX] as const,
-    adjacentSystem: [SYSTEM_ADJACENCY_MIN, SYSTEM_ADJACENCY_MAX] as const,
-    // The Bible prints this family as 9999-10255. 9999 is the random/any
-    // sentinel; indexed governments begin at 10000 (see the Bible's offset
-    // note), through index 255 at 10255.
-    government: [GOVERNMENT_RANDOM, GOVERNMENT_MAX] as const,
-    governmentIndex: [GOVERNMENT_MIN, GOVERNMENT_MAX] as const,
-    ally: [GOVERNMENT_ALLY_MIN, GOVERNMENT_ALLY_MAX] as const,
-    other: [GOVERNMENT_OTHER_MIN, GOVERNMENT_OTHER_MAX] as const,
-    enemy: [GOVERNMENT_ENEMY_MIN, GOVERNMENT_ENEMY_MAX] as const,
-    classMate: [GOVERNMENT_CLASS_MIN, GOVERNMENT_CLASS_MAX] as const,
-    notClassMate: [GOVERNMENT_NOT_CLASS_MIN, GOVERNMENT_NOT_CLASS_MAX] as const,
-} as const;

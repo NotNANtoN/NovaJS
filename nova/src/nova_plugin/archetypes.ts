@@ -8,7 +8,6 @@ import { HiredEscortComponent } from './escort_plugin';
 import { PlanetComponent } from './planet_plugin';
 import { ProjectileComponent } from './projectile_data';
 import { HurtboxHullComponent } from './collisions_plugin';
-import { BeamDataComponent } from './beam_plugin';
 
 export const ShipArchetypeComponents = [
     ShipComponent,
@@ -34,10 +33,6 @@ export const ProjectileArchetypeComponents = [
     HurtboxHullComponent,
 ] as const;
 
-export const BeamArchetypeComponents = [
-    BeamDataComponent,
-] as const;
-
 /**
  * Checks whether an entity has all components required by an archetype.
  */
@@ -54,12 +49,4 @@ export function assertShipArchetype(entity: Entity, context = 'Ship'): void {
 
 export function assertEscortArchetype(entity: Entity, context = 'Escort'): void {
     assertArchetype(entity, EscortArchetypeComponents, context);
-}
-
-export function assertPlanetArchetype(entity: Entity, context = 'Planet'): void {
-    assertArchetype(entity, PlanetArchetypeComponents, context);
-}
-
-export function assertProjectileArchetype(entity: Entity, context = 'Projectile'): void {
-    assertArchetype(entity, ProjectileArchetypeComponents, context);
 }

@@ -8,7 +8,6 @@
  * PlayerState, the pool resets so everyone else keeps the stellar, and a
  * replicated counter lets every client play the ExplodType explosion.
  */
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Entities } from 'nova_ecs/arg_types';
 import { Entity } from 'nova_ecs/entity';
 import { EntityMap } from 'nova_ecs/entity_map';
@@ -31,7 +30,7 @@ import { NcbRuntime, NcbRuntimeResource } from './ncb_runtime';
 import { resolveDamageSource } from './npc_hostility';
 import { PlanetComponent, PlanetDataComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
-import { decodePlayerState, isStellarDestroyed, PlayerState, PlayerStateComponent } from './player_state';
+import { cloneDecodedPlayerState, isStellarDestroyed, PlayerState, PlayerStateComponent } from './player_state';
 import { DestroyableStellar, recordStellarDestroyed, recordStellarRegenerated } from './stellar_destruction';
 import { StellarBlastCodec, StellarBlastComponent, StellarHealthComponent } from './stellar_blast';
 import { sameResourceId } from '../common/resource_id';
@@ -86,12 +85,6 @@ function noteServerChanges(entity: Entity, before: PlayerState, after: PlayerSta
     noteServerStellarChanges(owner, changedStellars(before, after));
 }
 
-/** A detached deep copy: plainSnapshot returns non-draft values as-is. */
-function decodedCopy(state: PlayerState): PlayerState | undefined {
-    const decoded = decodePlayerState(JSON.parse(JSON.stringify(plainSnapshot(state))));
-    return decoded._tag === 'Right' ? decoded.right : undefined;
-}
-
 /**
  * NCB `S` in OnDestroy starts missions, which needs mission data. Run it
  * detached from the step's drafts and write back only its delta.
@@ -99,8 +92,8 @@ function decodedCopy(state: PlayerState): PlayerState | undefined {
 async function startQueuedMissions(gameData: GameDataInterface, entities: EntityMap,
     pilot: string, ids: number[]): Promise<void> {
     const live = entities.get(pilot)?.components.get(PlayerStateComponent);
-    const before = live && decodedCopy(live);
-    const working = live && decodedCopy(live);
+    const before = live && cloneDecodedPlayerState(live);
+    const working = live && cloneDecodedPlayerState(live);
     if (!before || !working) return;
     queuePendingMissionStarts(working, ids);
     await startPendingNcbMissions(gameData, working, {
@@ -126,8 +119,8 @@ export function recordPilotStellarDestruction(entities: EntityMap, pilot: string
     ncbRuntime?: NcbRuntime): boolean {
     const entity = entities.get(pilot);
     const live = entity?.components.get(PlayerStateComponent);
-    const before = live && decodedCopy(live);
-    const working = live && decodedCopy(live);
+    const before = live && cloneDecodedPlayerState(live);
+    const working = live && cloneDecodedPlayerState(live);
     if (!entity || !before || !working) return false;
     const context = ncbRuntime?.setContext(entity, working)
         ?? { stellar: (id: string) => gameData.data.Planet.getCached(id) };
@@ -152,8 +145,8 @@ export function recordPilotStellarRegeneration(entities: EntityMap, pilot: strin
     ncbRuntime?: NcbRuntime): boolean {
     const entity = entities.get(pilot);
     const live = entity?.components.get(PlayerStateComponent);
-    const before = live && decodedCopy(live);
-    const working = live && decodedCopy(live);
+    const before = live && cloneDecodedPlayerState(live);
+    const working = live && cloneDecodedPlayerState(live);
     if (!entity || !before || !working) return false;
     const context = ncbRuntime?.setContext(entity, working)
         ?? { stellar: (id: string) => gameData.data.Planet.getCached(id) };
