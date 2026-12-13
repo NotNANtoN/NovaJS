@@ -928,7 +928,6 @@ const ConquestBotLifecycleSystem = new System({
                             phaseStartedAt: time.time,
                             transitionAt: time.time + JUMP_BRAKE_MS,
                             requiresAdjacency: false,
-                            arrivalSoundPending: false,
                             createdAt: time.time,
                         });
                     }
@@ -1317,7 +1316,6 @@ const ConquestBotLifecycleSystem = new System({
                             phaseStartedAt: time.time,
                             transitionAt: time.time + JUMP_BRAKE_MS,
                             requiresAdjacency: false,
-                            arrivalSoundPending: false,
                             createdAt: time.time,
                         });
                         continue;
@@ -1346,7 +1344,6 @@ const ConquestBotLifecycleSystem = new System({
                         phaseStartedAt: time.time,
                         transitionAt: time.time + JUMP_BRAKE_MS,
                         requiresAdjacency: false,
-                        arrivalSoundPending: false,
                         createdAt: time.time,
                     });
                     // Trigger hyperjump for any squad wingmen in this squad!
@@ -1365,7 +1362,6 @@ const ConquestBotLifecycleSystem = new System({
                                     phaseStartedAt: time.time,
                                     transitionAt: time.time + JUMP_BRAKE_MS,
                                     requiresAdjacency: false,
-                                    arrivalSoundPending: false,
                                     createdAt: time.time,
                                 });
                             }

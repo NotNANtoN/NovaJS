@@ -185,39 +185,33 @@ describe('authoritative combat resources', () => {
     it('authorizes landed refuel, ammo buy/sell and hull stock once per revision', async () => {
         const { ledger, authority, entity } = await setup();
         const state = entity.components.get(PlayerStateComponent)!;
-        const request = (action: 'open' | 'refuel' | 'buy' | 'sell' | 'ship' | 'close', item?: string) => ({
-            action, item, planet: 'port', state, revision: authority.balance.revision,
-        });
-        await expectAsync(ledger.transact('pilot', request('buy', 'ammo'))).toBeRejected();
-        await ledger.transact('pilot', request('open'));
+        const base = () => ({ planet: 'port', state, revision: authority.balance.revision });
+        await expectAsync(ledger.transact('pilot', { ...base(), action: 'buy', item: 'ammo' })).toBeRejected();
+        await ledger.transact('pilot', { ...base(), action: 'open' });
         expect(canPay(entity, ['energy', 1])).toBeFalse();
-        const buy = request('buy', 'ammo');
+        const buy = { ...base(), action: 'buy' as const, item: 'ammo' };
         const receipt = await ledger.transact('pilot', buy);
         expect(receipt.balance.ammo.ammo).toBe(4);
         expect(receipt.credits).toBe(9980);
         expect(await ledger.transact('pilot', buy)).toEqual(receipt);
         expect(authority.balance.ammo.ammo).toBe(4);
         await expectAsync(ledger.transact('pilot', { ...buy, action: 'sell' })).toBeRejected();
-        expect((await ledger.transact('pilot', request('sell', 'ammo'))).balance.ammo.ammo).toBe(3);
-        const refuel = await ledger.transact('pilot', request('refuel'));
+        expect((await ledger.transact('pilot', { ...base(), action: 'sell', item: 'ammo' })).balance.ammo.ammo).toBe(3);
+        const refuel = await ledger.transact('pilot', { ...base(), action: 'refuel' });
         expect(refuel.balance.fuel).toBe(300);
         expect(refuel.credits).toBe(9800);
-        const ship = await ledger.transact('pilot', request('ship', 'upgrade'));
+        const ship = await ledger.transact('pilot', { ...base(), action: 'ship', item: 'upgrade' });
         expect(ship.balance.shipId).toBe('upgrade');
         expect(ship.balance.ammo.ammo).toBe(5);
         expect(ship.balance.fuel).toBe(200);
-        await ledger.transact('pilot', request('close'));
+        await ledger.transact('pilot', { ...base(), action: 'close' });
         expect(authority.landed).toBeUndefined();
     });
 
     it('rejects hulls and ammo whose Require the pilot does not Contribute', async () => {
         const { ledger, authority, entity, gameData } = await setup();
         const state = entity.components.get(PlayerStateComponent)!;
-        const request = (action: 'open' | 'buy' | 'ship', item?: string,
-            outfits?: [string, number][]) => ({
-            action, item, planet: 'port', state, outfits,
-            revision: authority.balance.revision,
-        });
+        const base = () => ({ planet: 'port', state, revision: authority.balance.revision });
         gameData.data.Ship.map.set('licensed', { ...getDefaultShipData(), id: 'licensed',
             cost: 1000, displayWeight: 1, buyRandom: 100, techLevel: 0, require: [0x40, 0] });
         gameData.data.Outfit.map.set('ammo', { ...getDefaultOutfitData(), id: 'ammo',
@@ -225,14 +219,14 @@ describe('authoritative combat resources', () => {
             require: [0, 1] });
         gameData.data.Outfit.map.set('license', { ...getDefaultOutfitData(), id: 'license',
             contribute: [0x40, 0] });
-        await ledger.transact('pilot', request('open'));
+        await ledger.transact('pilot', { ...base(), action: 'open' });
         // The default hull contributes nothing, so ammo requiring low bit 1 fails.
-        await expectAsync(ledger.transact('pilot', request('buy', 'ammo')))
+        await expectAsync(ledger.transact('pilot', { ...base(), action: 'buy', item: 'ammo' }))
             .toBeRejectedWithError(/Ammo unavailable/);
-        await expectAsync(ledger.transact('pilot', request('ship', 'licensed')))
+        await expectAsync(ledger.transact('pilot', { ...base(), action: 'ship', item: 'licensed' }))
             .toBeRejectedWithError(/Ship unavailable/);
         const ship = await ledger.transact('pilot',
-            request('ship', 'licensed', [['license', 1]]));
+            { ...base(), action: 'ship', item: 'licensed', outfits: [['license', 1]] });
         expect(ship.balance.shipId).toBe('licensed');
     });
 

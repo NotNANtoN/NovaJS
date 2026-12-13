@@ -2,23 +2,21 @@ import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { ShipData } from 'novadatainterface/ShipData';
 import { Entities, GetEntity, UUID } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
+import { Position } from 'nova_ecs/datatypes/position';
 import { Optional } from 'nova_ecs/optional';
-import {
-    MovementPhysicsComponent,
-    MovementStateComponent,
-} from 'nova_ecs/plugins/movement_plugin';
+import { MovementPhysicsComponent, MovementState, MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { ProvideAsync } from 'nova_ecs/provide_async';
 import { Query } from 'nova_ecs/query';
 import { System } from 'nova_ecs/system';
 import { AsteroidComponent, OreComponent } from './asteroid_plugin';
-import { PlanetComponent } from './planet_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { approachTarget } from './flight_controller';
 import { GameDataResource } from './game_data_resource';
 import { ArmorComponent } from './health_plugin';
 import { JumpStateComponent } from './jump_plugin';
 import { CommandedEscortComponent, NpcAIComponent } from './npc_components';
+import { PlanetComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
 import { ShipDataComponent } from './ship_plugin';
 import { TargetComponent } from './target_component';
@@ -45,19 +43,16 @@ export interface NpcCargoHold {
 }
 
 /** Local server-side cargo hold for NPC miners collecting and selling ore. */
-export const NpcCargoHoldComponent =
-    new Component<NpcCargoHold>('NpcCargoHoldComponent');
+export const NpcCargoHoldComponent = new Component<NpcCargoHold>('NpcCargoHoldComponent');
 
 /**
  * Whether an NPC prospects asteroids when it has no one to fight. Combat
  * always wins: the mining behaviour only runs when no hostile target was
  * selected.
  */
-export const MiningShipComponent =
-    new Component<{ mining: boolean }>('MiningShipComponent');
+export const MiningShipComponent = new Component<{ mining: boolean }>('MiningShipComponent');
 
 const MINING_NAME_PATTERN = /min(e|er|ing)\b/i;
-
 const miningShipCache = new WeakMap<GameDataInterface, Map<string, boolean>>();
 
 /**
@@ -66,29 +61,17 @@ const miningShipCache = new WeakMap<GameDataInterface, Map<string, boolean>>();
  * which carries four Asteroid Mining Lasers, while still recognising mining
  * ships added by plug-ins.
  */
-export async function isMiningShip(
-    shipData: ShipData, gameData: GameDataInterface,
-): Promise<boolean> {
+export async function isMiningShip(shipData: ShipData, gameData: GameDataInterface): Promise<boolean> {
     let cache = miningShipCache.get(gameData);
-    if (!cache) {
-        cache = new Map();
-        miningShipCache.set(gameData, cache);
-    }
+    if (!cache) { cache = new Map(); miningShipCache.set(gameData, cache); }
     const cached = cache.get(shipData.id);
-    if (cached !== undefined) {
-        return cached;
-    }
+    if (cached !== undefined) return cached;
 
     let mining = MINING_NAME_PATTERN.test(shipData.name);
     const outfits = gameData.data.Outfit;
     if (!mining && outfits) {
-        const outfitIds = Object.keys(shipData.outfits ?? {});
-        const names = await Promise.all(outfitIds.map(async id => {
-            try {
-                return (await outfits.get(id)).name;
-            } catch (_error) {
-                return '';
-            }
+        const names = await Promise.all(Object.keys(shipData.outfits ?? {}).map(async id => {
+            try { return (await outfits.get(id)).name; } catch { return ''; }
         }));
         mining = names.some(name => MINING_NAME_PATTERN.test(name));
     }
@@ -106,30 +89,45 @@ export const MiningShipProvider = ProvideAsync({
     provided: MiningShipComponent,
     update: [ShipDataComponent],
     args: [ShipDataComponent, GameDataResource, NpcAIComponent] as const,
-    factory: async (shipData, gameData) => ({
-        mining: await isMiningShip(shipData, gameData),
-    }),
+    factory: async (shipData, gameData) => ({ mining: await isMiningShip(shipData, gameData) }),
 });
 
-const AsteroidTargetsQuery = new Query(
-    [UUID, MovementStateComponent, AsteroidComponent] as const,
-    'AsteroidTargets');
-const OreTargetsQuery = new Query(
-    [UUID, MovementStateComponent, OreComponent] as const,
-    'MinerOreTargets');
-const MinerPlanetsQuery = new Query(
-    [MovementStateComponent, PlanetComponent] as const,
-    'MinerPlanets');
+const AsteroidTargetsQuery = new Query([UUID, MovementStateComponent, AsteroidComponent] as const, 'AsteroidTargets');
+const OreTargetsQuery = new Query([UUID, MovementStateComponent, OreComponent] as const, 'MinerOreTargets');
+const MinerPlanetsQuery = new Query([MovementStateComponent, PlanetComponent] as const, 'MinerPlanets');
 const NpcOreCollectorsQuery = new Query([
-    MovementStateComponent,
-    MiningShipComponent,
-    Optional(NpcCargoHoldComponent),
-    Optional(ShipDataComponent),
-    GetEntity,
+    MovementStateComponent, MiningShipComponent, Optional(NpcCargoHoldComponent),
+    Optional(ShipDataComponent), GetEntity,
 ] as const, 'NpcOreCollectors');
 
-function isHoldFull(hold: NpcCargoHold | undefined): boolean {
-    return Boolean(hold && hold.capacity > 0 && hold.tons >= hold.capacity);
+function isHoldFull(hold: NpcCargoHold | undefined): hold is NpcCargoHold {
+    return hold !== undefined && hold.capacity > 0 && hold.tons >= hold.capacity;
+}
+
+function isAutonomousServerMiner(
+    miner: { mining: boolean }, platform: string, owner: string, commandedEscort: unknown,
+): boolean {
+    return miner.mining && platform === 'node' && owner === 'server' && commandedEscort === undefined;
+}
+
+function findClosest<T>(
+    origin: Position, items: readonly T[], getPosition: (item: T) => Position, maxDistSq = Infinity,
+): { item: T; distSq: number } | undefined {
+    let best: T | undefined;
+    let bestDistSq = maxDistSq;
+    for (const item of items) {
+        const distSq = getPosition(item).subtract(origin).lengthSquared;
+        if (distSq < bestDistSq) { bestDistSq = distSq; best = item; }
+    }
+    return best !== undefined ? { item: best, distSq: bestDistSq } : undefined;
+}
+
+function applyApproach(movement: MovementState, target: MovementState,
+    physics: Parameters<typeof approachTarget>[2], standoff: number, trackWhenHolding = false): void {
+    const command = approachTarget(movement, target, physics, { standoff });
+    movement.turnTo = command.turnTo ?? (trackWhenHolding ? target.position.subtract(movement.position).angle : null);
+    movement.accelerating = command.accelerating;
+    movement.turnBack = command.turnBack;
 }
 
 /**
@@ -137,9 +135,7 @@ function isHoldFull(hold: NpcCargoHold | undefined): boolean {
  * with the rest of the NPC behaviour; importing them here would form a cycle
  * that leaves the ordering markers undefined at module load.
  */
-export function createMinerSystems(
-    { chooseTarget, follow }: { chooseTarget: System, follow: System },
-) {
+export function createMinerSystems({ chooseTarget, follow }: { chooseTarget: System; follow: System }) {
     return {
         target: makeMinerTargetAI(chooseTarget),
         approach: makeMinerApproachAI(follow),
@@ -150,61 +146,40 @@ export function createMinerSystems(
 function makeMinerTargetAI(chooseTarget: System) {
     return new System({
         name: 'MinerTargetAI',
-        args: [MiningShipComponent, TargetComponent, MovementStateComponent,
+        args: [
+            MiningShipComponent, TargetComponent, MovementStateComponent,
             AsteroidTargetsQuery, OreTargetsQuery, MultiplayerData, PlatformResource,
-            NpcAIComponent, Optional(DestructionStartedComponent),
-            Optional(ArmorComponent), Optional(CommandedEscortComponent),
-            Optional(NpcCargoHoldComponent)] as const,
+            NpcAIComponent, Optional(DestructionStartedComponent), Optional(ArmorComponent),
+            Optional(CommandedEscortComponent), Optional(NpcCargoHoldComponent),
+        ] as const,
         after: [chooseTarget],
         step(miner, target, movement, asteroids, ores, multiplayer, platform, _npcAI,
             destructionStarted, armor, commandedEscort, cargoHold) {
-            if (!miner.mining || platform !== 'node'
-                || multiplayer.owner !== 'server' || commandedEscort !== undefined) {
-                return;
-            }
-            if (destructionStarted || armor && armor.current <= 0) {
-                return;
-            }
+            if (!isAutonomousServerMiner(miner, platform, multiplayer.owner, commandedEscort)
+                || destructionStarted || (armor && armor.current <= 0)) return;
+
             const currentTargetIsAsteroid = target.target !== undefined
                 && asteroids.some(([asteroidUuid]) => asteroidUuid === target.target);
 
             // When the hold is full, stop targeting rocks so the miner returns to a planet to sell.
             if (isHoldFull(cargoHold)) {
-                if (currentTargetIsAsteroid) {
-                    target.target = undefined;
-                }
+                if (currentTargetIsAsteroid) target.target = undefined;
                 return;
             }
-
             // If a hostile (non-asteroid) target was already chosen, stay in the fight.
-            if (target.target && !currentTargetIsAsteroid) {
-                return;
-            }
+            if (target.target && !currentTargetIsAsteroid) return;
 
             // If floating ore is nearby, clear any rock target so we pause shooting and scoop it.
             const oreSeekSq = MINING_ORE_SEEK_RANGE * MINING_ORE_SEEK_RANGE;
-            for (const [, oreMovement] of ores) {
-                if (oreMovement.position.subtract(movement.position).lengthSquared <= oreSeekSq) {
-                    target.target = undefined;
-                    return;
-                }
-            }
-
-            if (target.target) {
+            if (ores.some(([, oreMovement]) => oreMovement.position.subtract(movement.position).lengthSquared <= oreSeekSq)) {
+                target.target = undefined;
                 return;
             }
+            if (target.target) return;
 
-            let closest: string | undefined;
-            let closestDistance = MINING_SEEK_RANGE * MINING_SEEK_RANGE;
-            for (const [asteroidUuid, asteroidMovement] of asteroids) {
-                const distance = asteroidMovement.position
-                    .subtract(movement.position).lengthSquared;
-                if (distance < closestDistance) {
-                    closestDistance = distance;
-                    closest = asteroidUuid;
-                }
-            }
-            target.target = closest;
+            const closest = findClosest(
+                movement.position, asteroids, ([, m]) => m.position, MINING_SEEK_RANGE * MINING_SEEK_RANGE);
+            target.target = closest?.item[0];
         },
     });
 }
@@ -212,46 +187,24 @@ function makeMinerTargetAI(chooseTarget: System) {
 function makeMinerApproachAI(follow: System) {
     return new System({
         name: 'MinerApproachAI',
-        args: [MiningShipComponent, TargetComponent, MovementStateComponent,
-            MovementPhysicsComponent, AsteroidTargetsQuery, OreTargetsQuery,
-            MinerPlanetsQuery, MultiplayerData, PlatformResource, NpcAIComponent,
-            Optional(JumpStateComponent), Optional(CommandedEscortComponent),
-            Optional(NpcCargoHoldComponent)] as const,
+        args: [
+            MiningShipComponent, TargetComponent, MovementStateComponent,
+            MovementPhysicsComponent, AsteroidTargetsQuery, OreTargetsQuery, MinerPlanetsQuery,
+            MultiplayerData, PlatformResource, NpcAIComponent, Optional(JumpStateComponent),
+            Optional(CommandedEscortComponent), Optional(NpcCargoHoldComponent),
+        ] as const,
         after: [follow],
         step(miner, target, movement, physics, asteroids, ores, planets, multiplayer,
             platform, _npcAI, jumpState, commandedEscort, cargoHold) {
-            if (!miner.mining || platform !== 'node'
-                || multiplayer.owner !== 'server' || commandedEscort !== undefined) {
-                return;
-            }
-            if (jumpState) {
-                return;
-            }
+            if (!isAutonomousServerMiner(miner, platform, multiplayer.owner, commandedEscort) || jumpState) return;
 
             const targetUuid = target.target;
-            // Full cargo hold and not in combat: fly to nearest planet, dock, and offload/sell.
-            if (!targetUuid && isHoldFull(cargoHold) && cargoHold) {
-                let bestPlanet: typeof planets[number][0] | undefined;
-                let bestDistSq = Infinity;
-                for (const [planetMovement, planet] of planets) {
-                    if (planet.inhabited === false) {
-                        continue;
-                    }
-                    const distSq = planetMovement.position
-                        .subtract(movement.position).lengthSquared;
-                    if (distSq < bestDistSq) {
-                        bestDistSq = distSq;
-                        bestPlanet = planetMovement;
-                    }
-                }
-                if (!bestPlanet && planets.length > 0) {
-                    bestPlanet = planets[0][0];
-                    bestDistSq = bestPlanet.position.subtract(movement.position).lengthSquared;
-                }
-                if (!bestPlanet) {
-                    return;
-                }
-                if (bestDistSq <= MINER_DOCK_DISTANCE * MINER_DOCK_DISTANCE) {
+            if (!targetUuid && isHoldFull(cargoHold)) {
+                // Full cargo hold and not in combat: fly to nearest planet, dock, and offload/sell.
+                const inhabited = planets.filter(([, planet]) => planet.inhabited !== false);
+                const best = findClosest(movement.position, inhabited.length > 0 ? inhabited : planets, ([m]) => m.position);
+                if (!best) return;
+                if (best.distSq <= MINER_DOCK_DISTANCE * MINER_DOCK_DISTANCE) {
                     cargoHold.tons = 0;
                     cargoHold.commodity = undefined;
                     movement.accelerating = 0;
@@ -259,48 +212,24 @@ function makeMinerApproachAI(follow: System) {
                     movement.turnBack = true;
                     return;
                 }
-                const command = approachTarget(movement, bestPlanet, physics, { standoff: 0 });
-                movement.turnTo = command.turnTo;
-                movement.accelerating = command.accelerating;
-                movement.turnBack = command.turnBack;
+                applyApproach(movement, best.item[0], physics, 0);
                 return;
             }
 
-            // No target and space in hold: fly directly to nearest floating ore chunk to scoop it.
             if (!targetUuid) {
-                let closestOre: typeof ores[number][1] | undefined;
-                let closestDistSq = MINING_ORE_SEEK_RANGE * MINING_ORE_SEEK_RANGE;
-                for (const [, oreMovement] of ores) {
-                    const distSq = oreMovement.position
-                        .subtract(movement.position).lengthSquared;
-                    if (distSq < closestDistSq) {
-                        closestDistSq = distSq;
-                        closestOre = oreMovement;
-                    }
-                }
-                if (closestOre) {
-                    const command = approachTarget(movement, closestOre, physics, { standoff: 0 });
-                    movement.turnTo = command.turnTo;
-                    movement.accelerating = command.accelerating;
-                    movement.turnBack = command.turnBack;
-                }
+                // No target and space in hold: fly directly to nearest floating ore chunk to scoop it.
+                const closestOre = findClosest(
+                    movement.position, ores, ([, m]) => m.position, MINING_ORE_SEEK_RANGE * MINING_ORE_SEEK_RANGE);
+                if (closestOre) applyApproach(movement, closestOre.item[1], physics, 0);
                 return;
             }
 
             const asteroid = asteroids.find(([uuid]) => uuid === targetUuid);
-            if (!asteroid) {
-                return;
-            }
-            const command = approachTarget(movement, asteroid[1], physics, {
-                standoff: MINING_STANDOFF,
-            });
+            if (!asteroid) return;
             // Holding station leaves the nose wherever braking pointed it,
             // which is away from the rock. Track the rock instead so mining
             // fire keeps landing.
-            movement.turnTo = command.turnTo
-                ?? asteroid[1].position.subtract(movement.position).angle;
-            movement.accelerating = command.accelerating;
-            movement.turnBack = command.turnBack;
+            applyApproach(movement, asteroid[1], physics, MINING_STANDOFF, true);
         },
     });
 }
@@ -308,52 +237,37 @@ function makeMinerApproachAI(follow: System) {
 function makeMinerOreScoopSystem() {
     return new System({
         name: 'MinerOreScoopSystem',
-        args: [OreComponent, MovementStateComponent, UUID, Entities,
-            NpcOreCollectorsQuery, MultiplayerData, PlatformResource] as const,
+        args: [
+            OreComponent, MovementStateComponent, UUID, Entities,
+            NpcOreCollectorsQuery, MultiplayerData, PlatformResource,
+        ] as const,
         step(ore, movement, selfUuid, entities, collectors, multiplayer, platform) {
-            if (platform !== 'node' || multiplayer.owner !== 'server' || !entities.has(selfUuid)) {
-                return;
-            }
+            if (platform !== 'node' || multiplayer.owner !== 'server' || !entities.has(selfUuid)) return;
             for (const [minerMovement, miner, existingHold, shipData, minerEntity] of collectors) {
-                if (!miner.mining) {
-                    continue;
-                }
+                if (!miner.mining) continue;
                 const capacity = existingHold?.capacity
                     ?? Math.max(1, shipData?.cargoCapacity || DEFAULT_MINER_CARGO_CAPACITY);
-                const currentTons = existingHold?.tons ?? 0;
-                const freeSpace = capacity - currentTons;
-                if (freeSpace <= 0) {
-                    continue;
-                }
+                const freeSpace = capacity - (existingHold?.tons ?? 0);
+                if (freeSpace <= 0) continue;
+
                 const delta = minerMovement.position.subtract(movement.position);
                 const distance = delta.length;
-                if (distance > MINER_ORE_MAGNET_RADIUS) {
-                    continue;
-                }
+                if (distance > MINER_ORE_MAGNET_RADIUS) continue;
+
                 if (distance > MINER_ORE_PICKUP_RADIUS) {
-                    const pull = delta.normalize().scale(140 * 0.016);
-                    movement.velocity = movement.velocity.add(pull);
-                    const speed = movement.velocity.length;
-                    if (speed > 120) {
-                        movement.velocity = movement.velocity.normalize().scale(120);
-                    }
+                    movement.velocity = movement.velocity.add(delta.normalize().scale(140 * 0.016));
+                    if (movement.velocity.length > 120) movement.velocity = movement.velocity.normalize().scale(120);
                     continue;
                 }
                 const taken = Math.min(ore.tons, freeSpace);
-                if (taken <= 0) {
-                    continue;
-                }
+                if (taken <= 0) continue;
+
                 const hold: NpcCargoHold = existingHold ?? { tons: 0, capacity };
                 hold.tons += taken;
                 hold.commodity = ore.commodity;
-                if (!existingHold) {
-                    minerEntity.components.set(NpcCargoHoldComponent, hold);
-                }
-                if (taken >= ore.tons) {
-                    entities.delete(selfUuid);
-                } else {
-                    ore.tons -= taken;
-                }
+                if (!existingHold) minerEntity.components.set(NpcCargoHoldComponent, hold);
+                if (taken >= ore.tons) entities.delete(selfUuid);
+                else ore.tons -= taken;
                 return;
             }
         },
