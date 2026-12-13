@@ -70,6 +70,7 @@ import {
 } from "../nova_plugin/boarding_plugin";
 import { EscortOrderNoticeComponent, HiredEscortComponent } from "../nova_plugin/escort_plugin";
 import { ConquestBotComponent } from "../nova_plugin/conquest_config";
+import { SandboxBountyTargetComponent, bountyTargetDisplayLabel } from "../nova_plugin/sandbox_bounty";
 import { targetLabel, TargetLabelPieces } from "./target_label";
 
 
@@ -866,7 +867,8 @@ const DrawStatusBarSecondaryWeapon = new System({
 const TargetQuery = new Query([ShipDataComponent, Optional(ShieldComponent),
     Optional(ArmorComponent), Optional(AnimationGraphicComponent),
     Optional(GovtComponent), Optional(DisabledComponent),
-    Optional(PlayerStateComponent), Optional(ConquestBotComponent)] as const);
+    Optional(PlayerStateComponent), Optional(ConquestBotComponent),
+    Optional(SandboxBountyTargetComponent)] as const);
 
 const AsteroidTargetInfoQuery = new Query([
     AsteroidComponent,
@@ -895,16 +897,18 @@ const DrawStatusBarTarget = new System({
         if (target) {
             const result = runQuery(TargetQuery, target)[0];
             if (result) {
-                const [shipData, shield, armor, shipGraphic, government, disabled, playerState, conquestBot] = result;
+                const [shipData, shield, armor, shipGraphic, government, disabled, playerState, conquestBot, sandboxBounty] = result;
                 const governmentData = government
                     ? governments.getCached(government.id)
                     : undefined;
                 const isPlayer = Boolean(playerState);
-                const subtitle = playerState?.pilotName
-                    ? playerState.pilotName
-                    : conquestBot?.callsign
-                        ? `${conquestBot.callsign} • Tier ${conquestBot.tier + 1}`
-                        : shipData.subtitle;
+                const subtitle = sandboxBounty
+                    ? bountyTargetDisplayLabel(sandboxBounty)
+                    : playerState?.pilotName
+                        ? playerState.pilotName
+                        : conquestBot?.callsign
+                            ? `${conquestBot.callsign} • Tier ${conquestBot.tier + 1}`
+                            : shipData.subtitle;
                 statusBar.drawTarget(
                     targetLabel(
                         shipData.name, subtitle, governmentData, isPlayer),

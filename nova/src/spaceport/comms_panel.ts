@@ -15,6 +15,10 @@ import {
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { DisabledComponent, PlayerDeathComponent } from '../nova_plugin/death_plugin';
 import {
+    ContrabandResolutionRequestComponent,
+    ContrabandScanState,
+} from '../nova_plugin/sandbox_economy';
+import {
     DemandTributeRequestComponent,
     DominationOutcomeComponent,
     HOSTILE_BRIBE_COST,
@@ -76,11 +80,14 @@ export interface HailTarget {
     onDominate?: string;
     /** Set when the hailed ship is a përs; its LinkMission may be offered. */
     pers?: PersLinkInfo;
+    /** Set when a lawful patrol has flagged the pilot for contraband cargo in Sandbox mode. */
+    contrabandScan?: ContrabandScanState;
 }
 
 type CommsChannelMode =
     | { kind: 'planet'; name: string }
     | { kind: 'escort'; name: string }
+    | { kind: 'contraband'; name: string; scan: ContrabandScanState }
     | { kind: 'hostile'; name: string }
     | { kind: 'friendly'; name: string; relation: GovernmentRelation; record: number; roadsideAssistance: boolean };
 
@@ -88,6 +95,9 @@ function classifyChannel(target: HailTarget | undefined): CommsChannelMode {
     const name = target?.name ?? '';
     if (target?.isPlanet) return { kind: 'planet', name };
     if (target?.isEscort) return { kind: 'escort', name };
+    if (target?.contrabandScan?.active) {
+        return { kind: 'contraband', name, scan: target.contrabandScan };
+    }
     const relation = target?.relation ?? 'neutral';
     if (target?.hostile || relation === 'enemy') return { kind: 'hostile', name };
     return {
@@ -103,6 +113,7 @@ function backgroundForMode(mode: CommsChannelMode): string {
     switch (mode.kind) {
         case 'escort': return COMMS_ESCORT_BACKGROUND;
         case 'planet': return COMMS_PLANET_BACKGROUND;
+        case 'contraband':
         case 'hostile':
         case 'friendly': return COMMS_SHIP_BACKGROUND;
         default: return assertNever(mode, 'Unknown comms channel mode');
@@ -333,6 +344,15 @@ export class Comms extends Menu<Entity> {
                 this.buttons.greetings.setText('Form Up');
                 this.buttons.assistance.setText('Attack Target');
                 return;
+            case 'contraband': {
+                const { scan } = mode;
+                this.message.text = `Customs channel open to ${mode.name}.\n\n`
+                    + `${scan.governmentName} Customs: "Our scanners detected ${scan.contrabandTons}t of illegal contraband in your hold! `
+                    + `Pay the ${scan.fineAmount.toLocaleString()} cr fine and surrender the cargo, offer a ${scan.bribeAmount.toLocaleString()} cr bribe, or face enforcement!"`;
+                this.buttons.greetings.setText('Pay Fine');
+                this.buttons.assistance.setText('Offer Bribe');
+                return;
+            }
             case 'hostile':
                 this.message.text = `Channel open to hostile vessel ${mode.name}.\n\nHostile Pilot: "Power down your shields and prepare to be boarded!"`;
                 this.buttons.greetings.setText('Demand Yield');
@@ -361,6 +381,9 @@ export class Comms extends Menu<Entity> {
                 return;
             case 'escort':
                 this.orderFormUp();
+                return;
+            case 'contraband':
+                this.submitContrabandResolution('pay_fine');
                 return;
             case 'hostile':
                 this.demandSurrender();
@@ -615,6 +638,7 @@ export class Comms extends Menu<Entity> {
         switch (mode.kind) {
             case 'planet': this.demandPlanetTribute(); return;
             case 'escort': this.orderAttackTarget(); return;
+            case 'contraband': this.submitContrabandResolution('bribe'); return;
             case 'hostile': this.offerBribe(); return;
             case 'friendly': break;
             default: assertNever(mode, 'Unknown comms channel mode');
@@ -648,6 +672,35 @@ export class Comms extends Menu<Entity> {
             this.pendingPrice = decision.price;
             this.buttons.assistance.setText('Accept Price');
         }
+    }
+
+    private submitContrabandResolution(action: 'pay_fine' | 'bribe') {
+        const scan = this.target?.contrabandScan;
+        const state = this.input?.components.get(PlayerStateComponent);
+        if (!scan?.active || !this.input || !state) {
+            return;
+        }
+        if (action === 'bribe' && (state.credits ?? 0) < scan.bribeAmount) {
+            this.message.text = `${this.message.text}\n\n${scan.governmentName} Customs: "That bribe doesn't even cover ${scan.bribeAmount.toLocaleString()} credits! Prepare for inspection!"`;
+            return;
+        }
+        const prevSeq = this.input.components.get(ContrabandResolutionRequestComponent)?.sequence ?? 0;
+        this.input.components.set(ContrabandResolutionRequestComponent, {
+            action,
+            patrolUuid: scan.patrolUuid,
+            sequence: Math.max(prevSeq, scan.sequence) + 1,
+        });
+        this.target = {
+            ...this.target!,
+            contrabandScan: { ...scan, active: false },
+        };
+        if (action === 'bribe') {
+            this.message.text = `${this.message.text}\n\n${scan.governmentName} Patrol: "Bribe transmitted (${scan.bribeAmount.toLocaleString()} cr). Move along before my wingman notices."`;
+        } else {
+            this.message.text = `${this.message.text}\n\n${scan.governmentName} Customs: "Fine processed (${scan.fineAmount.toLocaleString()} cr). Contraband seized. You are cleared to depart."`;
+        }
+        this.buttons.greetings.setText('Greetings');
+        this.buttons.assistance.setText('Request Assistance');
     }
 
     private priceSuffix(outcome: AssistanceOutcome, price: number): string {

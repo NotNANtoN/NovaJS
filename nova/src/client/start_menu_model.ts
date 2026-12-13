@@ -28,6 +28,21 @@ export const RETAIL_MENU_ACTIONS = [
 
 export type RetailMenuAction = typeof RETAIL_MENU_ACTIONS[number];
 
+import {
+    SANDBOX_ORIGIN_LIST,
+    SandboxOriginConfig,
+    SandboxOriginId,
+    getSandboxOrigin,
+    normalizeSandboxOrigin,
+} from '../nova_plugin/sandbox_config';
+
+export {
+    SANDBOX_ORIGIN_LIST,
+    getSandboxOrigin,
+    normalizeSandboxOrigin,
+};
+export type { SandboxOriginConfig, SandboxOriginId };
+
 export type NovaGameMode = 'story' | 'sandbox' | 'conquest';
 
 export interface GameModeOption {
@@ -45,7 +60,7 @@ export const GAME_MODE_OPTIONS: readonly GameModeOption[] = [
     {
         id: 'sandbox',
         label: 'Freelancer Sandbox',
-        description: 'Open galaxy without story locks — trade, pirate, and fight freely.',
+        description: 'Open galaxy without story locks — choose a career origin, hunt bounties, trade booms, and smuggle contraband.',
     },
     {
         id: 'conquest',

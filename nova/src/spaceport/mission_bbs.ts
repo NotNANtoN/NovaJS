@@ -53,6 +53,7 @@ import {
     formatConquestContractProgress,
     generateConquestWarContracts,
 } from '../nova_plugin/conquest_contracts';
+import { isSandboxMode } from '../nova_plugin/sandbox_config';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import {
     generateProceduralMissions,
@@ -1007,21 +1008,24 @@ export abstract class MissionBoard extends Menu<Entity> {
             };
         const currentPlanet = world.planets.find(planet =>
             sameId(planet.id, this.planetId)) ?? { id: this.planetId };
-        const offerable = getOfferableMissions({
-            missionIds: [...missions.keys()],
-            missions,
-            playerState: state,
-            currentPlanet,
-            currentSystem,
-            offerLocation: this.offerLocation,
-            destinationPlanets: world.planets,
-            destinationSystems: world.systems,
-            governments: world.governments,
-            outfits,
-            playerShipGovt: ship?.inherentGovt,
-            playerShipAI,
-            contribute,
-        }).sort((a, b) => b.displayWeight - a.displayWeight);
+        const sandboxMode = isSandboxMode(state);
+        const offerable = sandboxMode
+            ? []
+            : getOfferableMissions({
+                missionIds: [...missions.keys()],
+                missions,
+                playerState: state,
+                currentPlanet,
+                currentSystem,
+                offerLocation: this.offerLocation,
+                destinationPlanets: world.planets,
+                destinationSystems: world.systems,
+                governments: world.governments,
+                outfits,
+                playerShipGovt: ship?.inherentGovt,
+                playerShipAI,
+                contribute,
+            }).sort((a, b) => b.displayWeight - a.displayWeight);
         const offerSeed = this.sessionKey
             ?? `${state.currentSystem}:${this.planetId}:${state.gameDate}`;
         const resourceOffers = offerable
@@ -1051,6 +1055,8 @@ export abstract class MissionBoard extends Menu<Entity> {
                 currentPlanetId: this.planetId,
                 gameDate: state.gameDate,
                 freeSpace: getFreeSpace(state),
+                gameMode: state.gameMode,
+                kills: state.kills,
                 systems: world.systems.map(s => ({
                     ...s,
                     name: world.systemNames.get(s.id) ?? (s as any).name,
@@ -1416,7 +1422,7 @@ export async function getConcourseMissionOffers(
 }> {
     const state = plainSnapshot(input.components.get(PlayerStateComponent));
     const ship = input.components.get(ShipDataComponent);
-    if (!state || !ship) {
+    if (!state || !ship || isSandboxMode(state)) {
         return {
             offers: [],
             destinationOptions: (resolved) => ({ initialPlanetId: planetId, resolved }),

@@ -7,6 +7,7 @@ import {
     PlayerSnapshotSummary,
 } from '../nova_plugin/player_state';
 import { ensureConquestPocketState } from '../nova_plugin/conquest_config';
+import { applySandboxOrigin } from '../nova_plugin/sandbox_config';
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { artworkUrl } from './artwork_url';
@@ -38,11 +39,15 @@ import {
     PilotStatBlock,
     PilotTargetPictureCache,
     RetailMenuAction,
+    SANDBOX_ORIGIN_LIST,
+    SandboxOriginId,
     buildPilotStatBlock,
+    getSandboxOrigin,
     menuRolloverFrame,
     nextMenuRolloverState,
     normalizeConquestFaction,
     normalizeGameMode,
+    normalizeSandboxOrigin,
     requestPilotTargetPicture,
 } from './start_menu_model';
 
@@ -344,6 +349,11 @@ export class StartMenu {
             ? localStorage.getItem('novaConquestFaction')
             : undefined,
     );
+    private selectedSandboxOrigin: SandboxOriginId = normalizeSandboxOrigin(
+        typeof localStorage !== 'undefined'
+            ? localStorage.getItem('novaSandboxOrigin')
+            : undefined,
+    );
     private readonly targetPictImages =
         new PilotTargetPictureCache<HTMLImageElement>();
     private readonly resizeScene = () => {
@@ -424,6 +434,12 @@ export class StartMenu {
                         previousFaction !== undefined
                             && previousFaction !== this.selectedConquestFaction,
                     );
+                } else if (state.gameMode === 'sandbox' && !state.sandboxOrigin) {
+                    void applySandboxOrigin(state, this.selectedSandboxOrigin, this.gameData)
+                        .finally(() => {
+                            resolvePromise({ playerState: state, ship: undefined, continued });
+                        });
+                    return;
                 }
                 resolvePromise({ playerState: state, ship, continued });
             };
@@ -819,6 +835,9 @@ export class StartMenu {
                 existing.conquestFaction,
             );
         }
+        if (existing?.sandboxOrigin) {
+            this.selectedSandboxOrigin = normalizeSandboxOrigin(existing.sandboxOrigin);
+        }
         const wrapper = document.createElement('div');
         wrapper.dataset.gameModeSelector = '';
         wrapper.className = retailLayout
@@ -906,9 +925,50 @@ export class StartMenu {
         }
         syncFactionButtonStyles();
 
+        const originRow = document.createElement('div');
+        originRow.dataset.sandboxOriginSelector = '';
+        originRow.style.cssText = `
+          display: ${this.selectedGameMode === 'sandbox' ? 'inline-flex' : 'none'};
+          align-items: center; justify-content: center; flex-wrap: wrap; gap: 6px;
+        `;
+        const originLabel = document.createElement('label');
+        originLabel.textContent = 'Career Origin:';
+        const originSelect = document.createElement('select');
+        originSelect.setAttribute('aria-label', 'Sandbox career origin');
+        originSelect.className = 'nova-mode-select';
+        for (const origin of SANDBOX_ORIGIN_LIST) {
+            const opt = document.createElement('option');
+            opt.value = origin.id;
+            opt.textContent = origin.name;
+            opt.title = origin.description;
+            opt.selected = origin.id === this.selectedSandboxOrigin;
+            originSelect.appendChild(opt);
+        }
+        const originHint = document.createElement('span');
+        originHint.dataset.sandboxOriginSummary = '';
+        originHint.textContent = getSandboxOrigin(this.selectedSandboxOrigin).tagline;
+        originHint.style.cssText = `
+          color: #f0c98a; font-size: ${retailLayout ? '9px' : '11px'};
+        `;
+        originSelect.addEventListener('change', () => {
+            this.selectedSandboxOrigin = normalizeSandboxOrigin(originSelect.value);
+            originHint.textContent = getSandboxOrigin(this.selectedSandboxOrigin).tagline;
+            try {
+                if (typeof localStorage !== 'undefined') {
+                    localStorage.setItem('novaSandboxOrigin', this.selectedSandboxOrigin);
+                }
+            } catch {
+                // Ignore storage quota / privacy mode errors
+            }
+        });
+        originRow.append(originLabel, originSelect, originHint);
+
         select.addEventListener('change', () => {
             this.selectedGameMode = normalizeGameMode(select.value);
             factionRow.style.display = this.selectedGameMode === 'conquest'
+                ? 'inline-flex'
+                : 'none';
+            originRow.style.display = this.selectedGameMode === 'sandbox'
                 ? 'inline-flex'
                 : 'none';
             if (existing) {
@@ -925,7 +985,7 @@ export class StartMenu {
                 // Ignore storage quota / privacy mode errors
             }
         });
-        wrapper.append(modeRow, factionRow);
+        wrapper.append(modeRow, factionRow, originRow);
         return wrapper;
     }
 
@@ -976,17 +1036,25 @@ export class StartMenu {
         this.dialogCleanup = undefined;
         this.stopLogoAnimation();
         this.content.replaceChildren();
+        const isSandbox = this.selectedGameMode === 'sandbox';
         const dialog = document.createElement('section');
         dialog.tabIndex = -1;
         dialog.className = 'nova-panel nova-dialog nova-dialog-name';
         dialog.setAttribute('role', 'dialog');
         dialog.setAttribute('aria-modal', 'true');
         dialog.setAttribute('aria-label', 'Create new pilot');
+        if (isSandbox) {
+            dialog.style.left = '212px';
+            dialog.style.top = '196px';
+            dialog.style.width = '600px';
+        }
         const heading = document.createElement('h2');
-        heading.textContent = 'NEW PILOT';
+        heading.textContent = isSandbox ? 'NEW FREELANCER PILOT' : 'NEW PILOT';
         heading.className = 'nova-dialog-heading';
         const subtitle = document.createElement('p');
-        subtitle.textContent = 'Enter your name, Captain';
+        subtitle.textContent = isSandbox
+            ? 'Enter your callsign and choose your starting career'
+            : 'Enter your name, Captain';
         subtitle.className = 'nova-dialog-subtitle';
         const input = document.createElement('input');
         input.type = 'text';
@@ -995,12 +1063,75 @@ export class StartMenu {
         input.placeholder = 'Pilot name';
         input.value = INITIAL_PLAYER_STATE.pilotName;
         input.className = 'nova-name-input';
+
+        let originGrid: HTMLDivElement | undefined;
+        if (isSandbox) {
+            originGrid = document.createElement('div');
+            originGrid.dataset.sandboxOriginPicker = '';
+            originGrid.style.cssText = `
+              display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+              margin: 0 0 16px; text-align: left;
+            `;
+            const cardButtons: HTMLButtonElement[] = [];
+            const updateCardStyles = () => {
+                for (const card of cardButtons) {
+                    const selected = card.dataset.sandboxOrigin === this.selectedSandboxOrigin;
+                    card.setAttribute('aria-pressed', selected ? 'true' : 'false');
+                    card.style.borderColor = selected ? '#f0a868' : '#5c3028';
+                    card.style.background = selected
+                        ? 'linear-gradient(#341610, #1f0c09)'
+                        : 'linear-gradient(#1a0b09, #100605)';
+                    card.style.boxShadow = selected
+                        ? '0 0 0 1px rgba(240, 168, 104, 0.45), inset 0 1px 4px rgba(0,0,0,0.6)'
+                        : 'inset 0 1px 4px rgba(0,0,0,0.6)';
+                }
+            };
+            for (const origin of SANDBOX_ORIGIN_LIST) {
+                const card = document.createElement('button');
+                card.type = 'button';
+                card.dataset.sandboxOrigin = origin.id;
+                card.style.cssText = `
+                  padding: 9px 11px; border: 1px solid #5c3028; border-radius: 3px;
+                  color: #f4e2d0; text-align: left; cursor: pointer;
+                  font: 11px/14px Geneva, Arial, sans-serif;
+                `;
+                const title = document.createElement('div');
+                title.textContent = origin.name;
+                title.style.cssText = 'font-weight: bold; font-size: 13px; color: #ffe0b8; margin-bottom: 3px;';
+                const tag = document.createElement('div');
+                tag.textContent = origin.tagline;
+                tag.style.cssText = 'font-size: 10px; color: #e8b37a; margin-bottom: 4px;';
+                const desc = document.createElement('div');
+                desc.textContent = origin.description;
+                desc.style.cssText = 'font-size: 10px; color: #c9beb2;';
+                card.append(title, tag, desc);
+                card.addEventListener('click', () => {
+                    this.selectedSandboxOrigin = origin.id;
+                    try {
+                        if (typeof localStorage !== 'undefined') {
+                            localStorage.setItem('novaSandboxOrigin', origin.id);
+                        }
+                    } catch {
+                        // Ignore storage errors
+                    }
+                    updateCardStyles();
+                });
+                cardButtons.push(card);
+                originGrid.appendChild(card);
+            }
+            updateCardStyles();
+        }
+
         const launch = makeThemedButton('Launch', 'nova-btn-wide');
         const cancel = makeThemedButton('Back', 'nova-btn-wide');
         const actions = document.createElement('div');
         actions.className = 'nova-dialog-actions';
         actions.append(launch, cancel);
-        dialog.append(heading, subtitle, input, actions);
+        if (originGrid) {
+            dialog.append(heading, subtitle, input, originGrid, actions);
+        } else {
+            dialog.append(heading, subtitle, input, actions);
+        }
         this.content.appendChild(dialog);
         input.focus();
         let submitting = false;
@@ -1014,6 +1145,9 @@ export class StartMenu {
             const state = await fetchNewPilotState();
             state.pilotName = name || state.pilotName
                 || INITIAL_PLAYER_STATE.pilotName;
+            if (this.selectedGameMode === 'sandbox') {
+                await applySandboxOrigin(state, this.selectedSandboxOrigin, this.gameData);
+            }
             onCreated(state);
         };
         const goBack = () => {

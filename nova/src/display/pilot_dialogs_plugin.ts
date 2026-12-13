@@ -46,6 +46,7 @@ import { describeHail } from '../nova_plugin/hail_target';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { PlanetDataComponent } from '../nova_plugin/planet_plugin';
 import { FleetMemberComponent } from '../nova_plugin/fleet_component';
+import { ContrabandScanComponent } from '../nova_plugin/sandbox_economy';
 import { ScreenSize } from './screen_size_plugin';
 import {
     acceptPersLinkOffer,
@@ -166,9 +167,15 @@ export const CommsSystem = new AsyncSystem({
             return;
         }
         const playerState = entity.components.get(PlayerStateComponent);
+        const activeScan = entity.components.get(ContrabandScanComponent);
         const fleetMember = hailed.components.get(FleetMemberComponent);
         const isEscort = fleetMember?.role === 'escort';
         const isTargetDisabled = Boolean(hailed.components.get(DisabledComponent));
+        const matchesCustomsScan = Boolean(
+            activeScan?.active
+            && (activeScan.patrolUuid === target.target
+                || activeScan.governmentId === govtId),
+        );
         comms.setTarget({
             ...describeHail({
                 name: government
@@ -181,6 +188,7 @@ export const CommsSystem = new AsyncSystem({
             }, playerState?.legalRecords),
             disabled: isTargetDisabled,
             pers: persLinkInfo(hailed),
+            contrabandScan: matchesCustomsScan ? activeScan : undefined,
         });
         comms.container.position.set(screenSize.x / 2, screenSize.y / 2);
         await comms.show(entity);

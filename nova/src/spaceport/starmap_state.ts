@@ -1,4 +1,4 @@
-import type { ActiveMission } from '../nova_plugin/player_state';
+import type { ActiveMission, SandboxBountyContract } from '../nova_plugin/player_state';
 import type { ConquestSectorOwner } from '../nova_plugin/conquest_config';
 
 export interface StarmapConquestSector {
@@ -20,6 +20,7 @@ export interface StarmapPlayerState {
     legalRecords?: Readonly<Record<string, number>>;
     exploredSystems?: readonly string[];
     activeMissions?: readonly ActiveMission[];
+    sandboxBounties?: readonly SandboxBountyContract[];
     missionBits?: readonly boolean[];
     gameMode?: 'story' | 'sandbox' | 'conquest';
     conquestSectors?: readonly StarmapConquestSector[];

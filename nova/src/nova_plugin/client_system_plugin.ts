@@ -49,6 +49,16 @@ import { ShipPlugin } from "./ship_plugin";
 import { StellarDamagePlugin } from "./stellar_damage_plugin";
 import { SurrenderPlugin } from "./surrender_plugin";
 import { DominationPlugin } from "./domination_plugin";
+import {
+    SandboxBountyTargetCodec,
+    SandboxBountyTargetComponent,
+} from "./sandbox_bounty";
+import {
+    ContrabandResolutionRequestCodec,
+    ContrabandResolutionRequestComponent,
+    ContrabandScanCodec,
+    ContrabandScanComponent,
+} from "./sandbox_economy";
 import { TargetPlugin } from "./target_plugin";
 import { WeaponPlugin } from "./weapon_plugin";
 
@@ -58,9 +68,10 @@ import { WeaponPlugin } from "./weapon_plugin";
  * Registers every client-side gameplay plugin AND the replicated component
  * codecs needed to deserialize server-authored entities (`GovtComponent`,
  * `ConquestBotComponent`, `ConquestWorldStateComponent`, `FleetMemberComponent`,
- * `DerelictComponent`, `PersComponent`, `PersLinkAcceptedRequestComponent`),
- * while keeping server-only AI, spawning, conquest bot simulation, traffic,
- * patrol, and ambient chatter systems out of `browser_bundle.js`.
+ * `DerelictComponent`, `PersComponent`, `PersLinkAcceptedRequestComponent`,
+ * `SandboxBountyTargetComponent`, `ContrabandScanComponent`), while keeping
+ * server-only AI, spawning, conquest bot simulation, traffic, patrol, and
+ * ambient chatter systems out of `browser_bundle.js`.
  */
 export const ClientSystemPlugin: Plugin = {
     name: "ClientSystemPlugin",
@@ -118,6 +129,9 @@ export const ClientSystemPlugin: Plugin = {
         world.addComponent(PersComponent);
         world.addComponent(PersLinkAcceptedRequestComponent);
         world.addComponent(PersLinkSequenceComponent);
+        world.addComponent(SandboxBountyTargetComponent);
+        world.addComponent(ContrabandScanComponent);
+        world.addComponent(ContrabandResolutionRequestComponent);
         if (deltaMaker) {
             deltaMaker.addComponent(GovtComponent, {
                 componentType: GovtData,
@@ -139,6 +153,15 @@ export const ClientSystemPlugin: Plugin = {
             });
             deltaMaker.addComponent(PersLinkAcceptedRequestComponent, {
                 componentType: PersLinkAcceptedRequest,
+            });
+            deltaMaker.addComponent(SandboxBountyTargetComponent, {
+                componentType: SandboxBountyTargetCodec,
+            });
+            deltaMaker.addComponent(ContrabandScanComponent, {
+                componentType: ContrabandScanCodec,
+            });
+            deltaMaker.addComponent(ContrabandResolutionRequestComponent, {
+                componentType: ContrabandResolutionRequestCodec,
             });
         }
     },

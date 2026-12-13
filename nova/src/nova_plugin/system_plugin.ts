@@ -47,6 +47,8 @@ import { CloakingPlugin } from "./cloaking_plugin";
 import { WeaponPlugin } from "./weapon_plugin";
 import { StellarDamagePlugin } from "./stellar_damage_plugin";
 import { ConquestModePlugin } from "./conquest_mode";
+import { SandboxBountyPlugin } from "./sandbox_bounty";
+import { SandboxEconomyPlugin } from "./sandbox_economy";
 
 // Users must add the multiplayer plugin and a display plugin.
 // Users must also add the NovaData resource.
@@ -101,6 +103,8 @@ export const SystemPlugin: Plugin = {
         world.addPlugin(NpcInteractionPlugin);
         world.addPlugin(CloakingPlugin);
         world.addPlugin(ConquestModePlugin);
+        world.addPlugin(SandboxBountyPlugin);
+        world.addPlugin(SandboxEconomyPlugin);
     }
 };
 

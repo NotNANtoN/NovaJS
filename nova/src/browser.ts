@@ -55,8 +55,11 @@ import {
 import {
     conquestLinksFor,
     SystemGameModeResource,
-    systemRoomId,
 } from "./nova_plugin/conquest_config";
+import {
+    isSandboxMode,
+    resolveSandboxOriginOutfits,
+} from "./nova_plugin/sandbox_config";
 import { copyMovementState } from "nova_ecs/plugins/movement_plugin";
 import { variantIndexForCatalog } from "./nova_plugin/system_variants";
 import {
@@ -284,6 +287,7 @@ async function leaveGameWorld() {
     if (currentSystemUuid) {
         world?.entities.delete(currentSystemUuid);
     }
+    currentRoomId = undefined;
     // Removing every non-base plugin also unsubscribes the multiplayer
     // communicator, so the old world cannot continue receiving room events.
     await system.removeAllPlugins();
@@ -616,6 +620,22 @@ async function startGame(
             console.warn('Stored ship was unusable; using a fresh hull');
         }
         const shipEntity = result.entity;
+        if (!result.restored && isSandboxMode(playerState) && playerState.sandboxOrigin) {
+            const originOutfits = resolveSandboxOriginOutfits(
+                playerState.sandboxOrigin,
+                ids.Outfit,
+            );
+            if (Object.keys(originOutfits).length > 0) {
+                const merged = new Map<string, { count: number }>(
+                    Object.entries(shipData.outfits).map(([id, count]) => [id, { count }]),
+                );
+                for (const [outfitId, count] of Object.entries(originOutfits)) {
+                    const prev = merged.get(outfitId)?.count ?? 0;
+                    merged.set(outfitId, { count: prev + count });
+                }
+                shipEntity.components.set(OutfitsStateComponent, merged);
+            }
+        }
         placeShipAtLanding(shipEntity, playerState.lastLandedPosition);
         shipEntity.components.set(PlayerStateComponent, playerState);
         shipEntity.components.set(MultiplayerData, {
