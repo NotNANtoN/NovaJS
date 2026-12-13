@@ -8,6 +8,13 @@ import {
     getMasterVolume,
     setMasterVolume,
 } from '../display/music';
+import {
+    clearCustomControlOverrides,
+    CustomControlOverrides,
+    loadCustomControlOverrides,
+    mergeControlSettings,
+    rebindControlAction,
+} from '../nova_plugin/custom_controls';
 import { getBuildInfo } from './build_info';
 
 export const THEMED_BUTTON_STYLE = `
@@ -148,6 +155,7 @@ function sortPilotChoices(choices: PilotChoice[]): PilotChoice[] {
 }
 
 export interface ControlReferenceEntry {
+    key?: string;
     action: string;
     binding: string;
 }
@@ -231,6 +239,7 @@ export function controlReference(controls: unknown): ControlReferenceEntry[] {
         ? controls as Record<string, unknown>
         : {};
     return Object.entries(CONTROL_LABELS).map(([key, action]) => ({
+        key,
         action,
         binding: formatControlInput(
             configured[key] ?? DEFAULT_CONTROL_CODES[key],
@@ -747,38 +756,106 @@ export class RetailMenuDialogs {
           simulation behavior.
         `;
 
+        let customOverrides: CustomControlOverrides = loadCustomControlOverrides();
+        let capturingAction: string | undefined;
+
         const controlsHeading = document.createElement('div');
         controlsHeading.style.cssText = `
-          display: flex; justify-content: space-between; margin: 0 2px 7px;
-          color: #e7c2a5; font: 13px Charcoal, Geneva, Arial, sans-serif;
-          letter-spacing: .08em;
+          display: flex; justify-content: space-between; align-items: center;
+          margin: 0 2px 7px; color: #e7c2a5;
+          font: 13px Charcoal, Geneva, Arial, sans-serif; letter-spacing: .08em;
         `;
-        controlsHeading.innerHTML =
-            '<span>CONTROLS</span><span style="color:#a9a092">READ-ONLY</span>';
+        const controlsTitle = document.createElement('span');
+        controlsTitle.textContent = 'CONTROLS';
+        const controlsStatus = document.createElement('span');
+        controlsStatus.setAttribute('role', 'status');
+        controlsStatus.textContent = 'CLICK ANY KEY TO REBIND';
+        controlsStatus.style.cssText = 'color: #c8bfa9; font: 11px Geneva, Arial, sans-serif; letter-spacing: .03em;';
+        const resetDefaults = makeThemedButton('Reset to Defaults');
+        resetDefaults.style.cssText += `
+          min-height: 24px; padding: 2px 10px; font-size: 11px; letter-spacing: .04em;
+        `;
+        controlsHeading.append(controlsTitle, controlsStatus, resetDefaults);
+
         const controlsList = document.createElement('div');
         controlsList.style.cssText = `
           ${FIELD_STYLE} flex: 1 1 auto; min-height: 0; padding: 7px 12px;
           overflow-y: auto; display: grid; grid-template-columns: 1fr 1fr;
           column-gap: 28px; text-align: left;
         `;
-        for (const entry of controlReference(this.options.controls)) {
-            const row = document.createElement('div');
-            row.style.cssText = `
-              display: flex; justify-content: space-between; gap: 10px;
-              padding: 5px 0; border-bottom: 1px solid rgba(130, 120, 107, .2);
-              color: #cfc8ba; font: 12px Geneva, Arial, sans-serif;
-            `;
-            const action = document.createElement('span');
-            action.textContent = entry.action;
-            const binding = document.createElement('kbd');
-            binding.textContent = entry.binding;
-            binding.style.cssText = `
-              color: #efcfaa; font: 11px Geneva, Arial, sans-serif;
-              white-space: nowrap;
-            `;
-            row.append(action, binding);
-            controlsList.appendChild(row);
-        }
+
+        const renderControlsRows = () => {
+            controlsList.replaceChildren();
+            const merged = mergeControlSettings(this.options.controls, customOverrides);
+            for (const entry of controlReference(merged)) {
+                const actionKey = entry.key ?? entry.action;
+                const row = document.createElement('div');
+                row.style.cssText = `
+                  display: flex; justify-content: space-between; align-items: center;
+                  gap: 10px; padding: 4px 0;
+                  border-bottom: 1px solid rgba(130, 120, 107, .2);
+                  color: #cfc8ba; font: 12px Geneva, Arial, sans-serif;
+                `;
+                const action = document.createElement('span');
+                action.textContent = entry.action;
+
+                const isCapturing = capturingAction === actionKey;
+                const isCustomized = Object.prototype.hasOwnProperty.call(customOverrides, actionKey);
+                const bindingBtn = document.createElement('button');
+                bindingBtn.type = 'button';
+                bindingBtn.dataset.controlAction = actionKey;
+                bindingBtn.textContent = isCapturing ? 'Press key…' : entry.binding;
+                bindingBtn.title = `Click to rebind ${entry.action}`;
+                bindingBtn.style.cssText = `
+                  min-width: 78px; padding: 2px 7px; border-radius: 2px;
+                  cursor: pointer; white-space: nowrap; text-align: center;
+                  font: 11px Geneva, Arial, sans-serif;
+                  color: ${isCapturing ? '#fff7d6' : isCustomized ? '#7de8ff' : '#efcfaa'};
+                  background: ${isCapturing ? '#6b221e' : 'rgba(28, 22, 20, .88)'};
+                  border: 1px solid ${isCapturing ? '#ffd27d' : isCustomized ? '#4db8d8' : '#6e665c'};
+                `;
+                bindingBtn.addEventListener('click', () => {
+                    capturingAction = capturingAction === actionKey ? undefined : actionKey;
+                    controlsStatus.textContent = capturingAction
+                        ? `Press any key for "${entry.action}" (Esc to cancel)`
+                        : 'CLICK ANY KEY TO REBIND';
+                    renderControlsRows();
+                });
+                row.append(action, bindingBtn);
+                controlsList.appendChild(row);
+            }
+        };
+
+        const onCaptureKeyDown = (event: KeyboardEvent) => {
+            if (!capturingAction) {
+                return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            const targetKey = capturingAction;
+            capturingAction = undefined;
+            if (event.code === 'Escape' || event.key === 'Escape') {
+                controlsStatus.textContent = 'Rebind cancelled.';
+                renderControlsRows();
+                return;
+            }
+            customOverrides = rebindControlAction(customOverrides, targetKey, event.code);
+            const label = CONTROL_LABELS[targetKey] ?? targetKey;
+            controlsStatus.textContent = `Rebound "${label}" to ${humanizeKey(event.code)}`;
+            renderControlsRows();
+        };
+
+        resetDefaults.addEventListener('click', () => {
+            capturingAction = undefined;
+            clearCustomControlOverrides();
+            customOverrides = {};
+            controlsStatus.textContent = 'Controls reset to defaults.';
+            renderControlsRows();
+        });
+
+        renderControlsRows();
+        window.addEventListener('keydown', onCaptureKeyDown, true);
+
         const back = makeThemedButton('Back');
         back.style.minWidth = '170px';
         const actions = document.createElement('div');
@@ -798,6 +875,8 @@ export class RetailMenuDialogs {
         volume.focus();
         const focusCleanup = containDialogFocus(dialog, goBack, back);
         this.cleanup = () => {
+            capturingAction = undefined;
+            window.removeEventListener('keydown', onCaptureKeyDown, true);
             focusCleanup();
             document.removeEventListener(
                 'fullscreenchange',

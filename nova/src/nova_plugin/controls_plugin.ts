@@ -9,6 +9,11 @@ import { SingletonComponent } from 'nova_ecs/world';
 import { Subject } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { ControlAction, Controls, getActions, SavedControls } from './controls';
+import {
+    CONTROLS_UPDATED_EVENT,
+    loadCustomControlOverrides,
+    mergeControlSettings,
+} from './custom_controls';
 import { GameDataResource } from './game_data_resource';
 import { PlatformResource } from './platform_plugin';
 
@@ -21,6 +26,7 @@ export interface ControlEvent {
 export const ControlsResource = new Resource<Controls>('ControlsResource');
 export const EcsControlEvent = new EcsEvent<ControlEvent[]>('ControlEvent');
 export const ControlsSubject = new Resource<Subject<ControlEvent>>('ControlsObservable');
+const ControlsUpdateCleanupResource = new Resource<() => void>('ControlsUpdateCleanupResource');
 
 export const ControlEventSystem = new System({
     name: 'ControlEventSystem',
@@ -47,6 +53,20 @@ export const ControlEventSystem = new System({
     }
 });
 
+export function decodeMergedControls(baseControlsJson: unknown): Controls {
+    const merged = mergeControlSettings(baseControlsJson, loadCustomControlOverrides());
+    const mergedDecoded = SavedControls.pipe(Controls).decode(merged);
+    if (!isLeft(mergedDecoded)) {
+        return mergedDecoded.right;
+    }
+    const baseDecoded = SavedControls.pipe(Controls).decode(baseControlsJson);
+    if (isLeft(baseDecoded)) {
+        console.error(baseDecoded.left);
+        throw new Error('Failed to parse controls');
+    }
+    return baseDecoded.right;
+}
+
 export const ControlsPlugin: Plugin = {
     name: 'ControlsPlugin',
     async build(world) {
@@ -59,13 +79,26 @@ export const ControlsPlugin: Plugin = {
                 throw new Error('Expected world to have gameData');
             }
             const controlsJson = await gameData.getSettings('controls.json');
-            const decoded = SavedControls.pipe(Controls).decode(controlsJson);
-            if (isLeft(decoded)) {
-                console.error(decoded.left);
-                throw new Error('Failed to parse controls');
-            }
-            world.resources.set(ControlsResource, decoded.right);
+            world.resources.set(ControlsResource, decodeMergedControls(controlsJson));
             world.addSystem(ControlEventSystem);
+
+            if (typeof window !== 'undefined') {
+                const onControlsUpdated = () => {
+                    try {
+                        world.resources.set(ControlsResource, decodeMergedControls(controlsJson));
+                    } catch (error) {
+                        console.warn('Failed to apply updated custom controls', error);
+                    }
+                };
+                window.addEventListener(CONTROLS_UPDATED_EVENT, onControlsUpdated);
+                world.resources.set(ControlsUpdateCleanupResource, () => {
+                    window.removeEventListener(CONTROLS_UPDATED_EVENT, onControlsUpdated);
+                });
+            }
         }
-    }
+    },
+    remove(world) {
+        world.resources.get(ControlsUpdateCleanupResource)?.();
+        world.resources.delete(ControlsUpdateCleanupResource);
+    },
 }

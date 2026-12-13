@@ -5,6 +5,7 @@ import { Comms } from '../spaceport/comms_panel';
 import { commsButtonSlots } from '../spaceport/comms_panel_layout';
 import { AssistanceOutcomeComponent, AssistanceRequestComponent } from './assistance_plugin';
 import { SurrenderRequestComponent, SurrenderOutcomeComponent } from './surrender_plugin';
+import { DemandTributeRequestComponent, DominationOutcomeComponent } from './domination_plugin';
 import { getDefaultMissionData } from 'novadatainterface/MissionData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { createInitialPlayerState, PlayerStateComponent } from './player_state';
@@ -755,27 +756,51 @@ describe('receiving repairs', () => {
 describe('comms planet domination', () => {
     function panel(target: object) {
         const comms = Object.create(Comms.prototype) as any;
+        comms.lifecycle = 0;
         comms.input = new Entity().addComponent(
             PlayerStateComponent, createInitialPlayerState());
         comms.target = { name: 'Earth', relation: 'neutral', isPlanet: true, ...target };
         comms.hailedUuid = 'planet-entity-uuid';
         comms.message = { text: '' };
+        comms.controls = { bind() {}, unbind() {} };
+        comms.container = { visible: true };
         return comms;
     }
 
-    it('stores the spöb id and runs OnDominate once', () => {
+    it('sends a server tribute demand and runs OnDominate once when domination completes', () => {
         const comms = panel({ planetId: 'nova:128', onDominate: 'b6100' });
         comms.demandPlanetTribute();
         const state = comms.input.components.get(PlayerStateComponent);
+        // Must NOT instantly dominate on the client without defeating the defense fleet
+        expect(state.dominatedStellars).toEqual([]);
+        expect(state.missionBits[6100]).toBeFalsy();
+        expect(comms.input.components.get(DemandTributeRequestComponent)).toEqual({
+            planetId: 'nova:128',
+            planetUuid: 'planet-entity-uuid',
+            sequence: 1,
+        });
+
+        // When server signals siege victory, planet is recorded and OnDominate runs
+        comms.input.components.set(DominationOutcomeComponent, {
+            planetId: 'nova:128',
+            planetName: 'Earth',
+            sequence: 1,
+            status: 'dominated',
+            remainingDefenders: 0,
+            totalDefenders: 3,
+            initialTribute: 5_000,
+            dailyTribute: 5_000,
+        });
+        comms.updateDominationOutcome();
         expect(state.dominatedStellars).toEqual(['nova:128']);
         expect(state.missionBits[6100]).toBeTrue();
-        expect(state.credits).toBe(15_000);
 
+        // Demanding again after domination does not re-run OnDominate or send another request
         state.missionBits[6100] = false;
         comms.demandPlanetTribute();
         expect(state.dominatedStellars).toEqual(['nova:128']);
         expect(state.missionBits[6100]).toBeFalsy();
-        expect(state.credits).toBe(15_000);
+        comms.done();
     });
 });
 

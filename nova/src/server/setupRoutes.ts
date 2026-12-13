@@ -408,9 +408,17 @@ class GameDataServer {
                         snapshots: player.snapshots,
                     }));
                 });
-            this.app.get('/api/galaxy/pilots', async (_req, res) => {
+            this.app.get('/api/galaxy/pilots', async (req, res) => {
                 try {
-                    const list = await this.playerStore!.getAllPilotsSummary?.() ?? [];
+                    const rawMode = typeof req.query.gameMode === 'string'
+                        ? req.query.gameMode
+                        : undefined;
+                    const gameMode = rawMode === 'story'
+                        || rawMode === 'sandbox'
+                        || rawMode === 'conquest'
+                        ? rawMode
+                        : undefined;
+                    const list = await this.playerStore!.getAllPilotsSummary?.(gameMode) ?? [];
                     res.json(list);
                 } catch (error) {
                     console.error('Failed to get pilot directory', error);

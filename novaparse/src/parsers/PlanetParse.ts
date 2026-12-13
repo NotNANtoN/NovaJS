@@ -158,6 +158,10 @@ export async function PlanetParse(spob: SpobResource, notFoundFunction: (m: stri
         ...(secondaryExplosion ? { secondaryExplosion } : {}),
         techLevel: spob.techLevel,
         tribute: spob.tribute,
+        ...(spob.defDude >= 128 && spob.idSpace.düde?.[spob.defDude]
+            ? { defenseFleet: spob.idSpace.düde[spob.defDude].globalID }
+            : {}),
+        ...(spob.defCount > 0 ? { defenseCount: spob.defCount } : {}),
         specialTech: [...spob.specialTech],
         canLand: (spob.flags & 0x00000001) !== 0,
         government: spob.government,

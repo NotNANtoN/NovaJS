@@ -598,13 +598,10 @@ export const PlayerBoardingSystem = new System({
                         isDerelict,
                     });
                     if (Math.random() < captureChance) {
+                        applyCaptureBits(player, victimShipData?.onCapture);
                         if (action === 'commandeer') {
                             commandeered = true;
                             transferFlagship(player, entity, victimShipId, uuid, maxEscorts);
-                            capturedShip = shipName;
-                            applyCaptureBits(player, victimShipData?.onCapture);
-                            entities.delete(request.target);
-                            emitNow(SoundEvent, { id: CAPTURE_SOUND_ID });
                         } else {
                             const dailyPay = isDerelict ? 10 : Math.max(10, Math.floor((victimShipData?.cost ?? 50000) * 0.001));
                             const newContract = {
@@ -613,12 +610,11 @@ export const PlayerBoardingSystem = new System({
                                 dailyPay,
                             };
                             player.escorts = [...currentEscorts, newContract];
-                            applyCaptureBits(player, victimShipData?.onCapture);
                             entity.components.set(PlayerStateComponent, player);
-                            capturedShip = shipName;
-                            entities.delete(request.target);
-                            emitNow(SoundEvent, { id: CAPTURE_SOUND_ID });
                         }
+                        capturedShip = shipName;
+                        entities.delete(request.target);
+                        emitNow(SoundEvent, { id: CAPTURE_SOUND_ID });
                     } else if (isDerelict) {
                         selfDestruct = true;
                         const victimEntity = entities.get(request.target);

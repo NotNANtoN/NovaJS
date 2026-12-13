@@ -511,7 +511,7 @@ export class PlayerStore implements PlayerStorePort {
         return clonePlayer(this.players.get(token)!);
     }
 
-    async getAllPilotsSummary(): Promise<Array<{
+    async getAllPilotsSummary(gameMode?: string): Promise<Array<{
         token: string;
         pilotName: string;
         shipName: string;
@@ -523,11 +523,22 @@ export class PlayerStore implements PlayerStorePort {
         credits: number;
         savedAt?: number;
         isOnline: boolean;
+        gameMode: 'story' | 'sandbox' | 'conquest';
+        wingId?: string;
     }>> {
         await this.ready;
+        const normalizeMode = (value?: string): 'story' | 'sandbox' | 'conquest' =>
+            value === 'sandbox' || value === 'conquest' ? value : 'story';
+        const filterMode = gameMode === 'story' || gameMode === 'sandbox' || gameMode === 'conquest'
+            ? gameMode
+            : undefined;
         const onlineTokens = new Set(this.peerTokens.values());
         const entries = [];
         for (const [token, player] of this.players) {
+            const pilotMode = normalizeMode(player.gameMode);
+            if (filterMode && pilotMode !== filterMode) {
+                continue;
+            }
             entries.push({
                 token,
                 pilotName: player.pilotName || 'Unknown Pilot',
@@ -540,6 +551,8 @@ export class PlayerStore implements PlayerStorePort {
                 credits: player.credits ?? 0,
                 savedAt: player.savedAt,
                 isOnline: onlineTokens.has(token),
+                gameMode: pilotMode,
+                wingId: player.wingId,
             });
         }
         return entries;
