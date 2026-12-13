@@ -84,6 +84,7 @@ export const ShipOutfitsProvider = new System({
         );
     },
 });
+ShipOutfitsProvider.query.stepExcludeComponent = ShipOutfitsHullComponent;
 
 export const ShipPhysicsComponent = new Component<ShipPhysics>('ShipPhysicsComponent');
 
@@ -271,6 +272,13 @@ export const ShipPlugin: Plugin = {
 
         deltaMaker.addComponent(ShipComponent, {
             componentType: ShipType,
+            snapshotValue: d => ({ id: d.id }),
+            isSnapshotDirty: (a, b) => a.id !== b.id,
+            getDelta: (a, b) => (
+                a.id !== b.id
+                    ? [{ op: 'replace' as const, path: ['id'], value: b.id }]
+                    : undefined
+            ),
         });
     }
 }

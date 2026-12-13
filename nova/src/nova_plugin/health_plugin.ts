@@ -86,6 +86,13 @@ export const HealthPlugin: Plugin = {
         }
         deltaMaker.addComponent(IonizationColorComponent, {
             componentType: IonizationColor,
+            snapshotValue: d => ({ color: d.color }),
+            isSnapshotDirty: (a, b) => a.color !== b.color,
+            getDelta: (a, b) => (
+                a.color !== b.color
+                    ? [{ op: 'replace' as const, path: ['color'], value: b.color }]
+                    : undefined
+            ),
         });
     }
 }

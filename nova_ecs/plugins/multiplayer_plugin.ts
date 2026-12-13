@@ -5,9 +5,11 @@ import { BehaviorSubject, Observable, Subject } from 'rxjs';
 import { Emit, Entities, GetEntity, UUID } from '../arg_types';
 import { Optional } from '../optional';
 import { Component } from '../component';
+import { Angle } from '../datatypes/angle';
 import { map } from '../datatypes/map';
-import { BOUNDARY } from '../datatypes/position';
+import { BOUNDARY, Position } from '../datatypes/position';
 import { set } from '../datatypes/set';
+import { Vector } from '../datatypes/vector';
 import { Entity } from '../entity';
 import { EcsEvent } from '../events';
 import { Plugin } from '../plugin';
@@ -15,8 +17,9 @@ import { Query } from '../query';
 import { Resource } from '../resource';
 import { Phase, System } from '../system';
 import { DefaultMap, setDifference } from '../utils';
+import { WasmInterestKernel } from '../wasm_kernels';
 import { World } from '../world';
-import { DeltaPlugin, DeltaResource, EntityDelta } from './delta_plugin';
+import { DeltaPlugin, DeltaResource, EntityDelta, isImmerDraftModified } from './delta_plugin';
 import {
     EncodedEntity,
     Serializer,
@@ -24,7 +27,11 @@ import {
 } from './serializer_plugin';
 import {
     applyMovementStateDelta,
+    clearGuidanceTargetTrack,
     copyMovementState,
+    MOVEMENT_ANGLE_QUANTUM,
+    MOVEMENT_POSITION_QUANTUM,
+    MOVEMENT_VELOCITY_QUANTUM,
     MovementDriver,
     MovementDriverComponent,
     MovementPhysicsComponent,
@@ -37,6 +44,7 @@ import {
     queueGuidanceTargetSnapshot,
     queueRemoteMovementSnapshot,
     RemoteMovementPresentationComponent,
+    shiftGuidanceTargetTrackTime,
 } from './movement_plugin';
 import { TimeResource, wallClockNow } from './time_plugin';
 import { NetworkReceivePhase, NetworkTiming, NetworkTimingResource, MOVEMENT_SNAPSHOT_INTERVAL_MS, NEARBY_MOVEMENT_SNAPSHOT_INTERVAL_MS } from './network_timing';
@@ -181,28 +189,94 @@ export const STATE_HASH_INTERVAL_MS = 500;
  */
 export const STATE_HASH_GRACE_MS = 250;
 
-/** FNV-1a over a stable JSON encoding. */
-function hashString(text: string): number {
-    let hash = 0x811c9dc5;
-    for (let i = 0; i < text.length; i++) {
-        hash ^= text.charCodeAt(i);
-        hash = Math.imul(hash, 0x01000193);
-    }
-    return hash >>> 0;
+const FNV_OFFSET_BASIS = 0x811c9dc5;
+const FNV_PRIME = 0x01000193;
+
+function hashCharCode(hash: number, code: number): number {
+    return Math.imul(hash ^ code, FNV_PRIME);
 }
 
-function stableStringify(value: unknown): string {
-    if (value === null || typeof value !== 'object') {
-        return JSON.stringify(typeof value === 'number' && !Number.isFinite(value)
-            ? null : value) ?? 'undefined';
+function hashRawStringInto(hash: number, text: string): number {
+    for (let i = 0; i < text.length; i++) {
+        hash = Math.imul(hash ^ text.charCodeAt(i), FNV_PRIME);
+    }
+    return hash;
+}
+
+function hashJsonStringInto(hash: number, text: string): number {
+    // Fast path for normal strings with no JSON escape characters.
+    let needsEscape = false;
+    for (let i = 0; i < text.length; i++) {
+        const c = text.charCodeAt(i);
+        if (c === 34 /* " */ || c === 92 /* \ */ || c < 0x20) {
+            needsEscape = true;
+            break;
+        }
+    }
+    if (needsEscape) {
+        return hashRawStringInto(hash, JSON.stringify(text));
+    }
+    hash = Math.imul(hash ^ 34, FNV_PRIME);
+    for (let i = 0; i < text.length; i++) {
+        hash = Math.imul(hash ^ text.charCodeAt(i), FNV_PRIME);
+    }
+    return Math.imul(hash ^ 34, FNV_PRIME);
+}
+
+/**
+ * Zero-allocation streaming FNV-1a over the exact canonical JSON grammar
+ * (matching `hashString(stableStringify(value))` without allocating intermediate
+ * strings or arrays).
+ */
+function hashStableValueInto(hash: number, value: unknown): number {
+    if (value === null) {
+        return hashRawStringInto(hash, 'null');
+    }
+    const kind = typeof value;
+    if (kind === 'number') {
+        if (!Number.isFinite(value as number)) {
+            return hashRawStringInto(hash, 'null');
+        }
+        return hashRawStringInto(hash, String(value));
+    }
+    if (kind === 'string') {
+        return hashJsonStringInto(hash, value as string);
+    }
+    if (kind === 'boolean') {
+        return hashRawStringInto(hash, value ? 'true' : 'false');
+    }
+    if (kind === 'undefined') {
+        return hashRawStringInto(hash, 'undefined');
+    }
+    if (kind !== 'object') {
+        return hashRawStringInto(hash, JSON.stringify(value) ?? 'undefined');
     }
     if (Array.isArray(value)) {
-        return `[${value.map(stableStringify).join(',')}]`;
+        hash = hashCharCode(hash, 91 /* [ */);
+        for (let i = 0; i < value.length; i++) {
+            if (i > 0) hash = hashCharCode(hash, 44 /* , */);
+            hash = hashStableValueInto(hash, value[i]);
+        }
+        return hashCharCode(hash, 93 /* ] */);
     }
-    const entries = Object.keys(value as object).sort()
-        .filter(key => (value as Record<string, unknown>)[key] !== undefined)
-        .map(key => `${JSON.stringify(key)}:${stableStringify((value as Record<string, unknown>)[key])}`);
-    return `{${entries.join(',')}}`;
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    if (keys.length > 1) {
+        keys.sort();
+    }
+    hash = hashCharCode(hash, 123 /* { */);
+    let wrote = false;
+    for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const prop = rec[key];
+        if (prop === undefined) continue;
+        if (wrote) hash = hashCharCode(hash, 44 /* , */);
+        wrote = true;
+        hash = hashJsonStringInto(hash, key);
+        hash = hashCharCode(hash, 58 /* : */);
+        hash = hashStableValueInto(hash, prop);
+    }
+    return hashCharCode(hash, 125 /* } */);
 }
 
 /**
@@ -294,12 +368,22 @@ function encodeMovementCommandFast(cmd: MovementCommand): Record<string, unknown
     };
 }
 
-function encodeMessageFast(message: Message, sentAt: number): Record<string, unknown> {
+function encodeMessageFast(
+    message: Message,
+    sentAt: number,
+    encodedDeltaCache?: Map<EntityDelta, Record<string, unknown>>,
+): Record<string, unknown> {
     const out: Record<string, unknown> = { sentAt };
     if (message.delta !== undefined) {
-        const entries: Array<[string, Record<string, unknown>]> = [];
+        const entries: Array<[string, Record<string, unknown>]> = new Array(message.delta.size);
+        let i = 0;
         for (const [uuid, ed] of message.delta) {
-            entries.push([uuid, encodeEntityDeltaFast(ed)]);
+            let enc = encodedDeltaCache?.get(ed);
+            if (enc === undefined) {
+                enc = encodeEntityDeltaFast(ed);
+                encodedDeltaCache?.set(ed, enc);
+            }
+            entries[i++] = [uuid, enc];
         }
         out.delta = entries;
     }
@@ -353,8 +437,336 @@ function encodeMessageFast(message: Message, sentAt: number): Record<string, unk
     return out;
 }
 
+const inboundMovementScratch: MovementState = {
+    position: new Position(0, 0),
+    velocity: new Vector(0, 0),
+    rotation: new Angle(0),
+    turning: 0,
+    turnBack: false,
+    accelerating: 0,
+    turnTo: undefined,
+    targetSpeed: undefined,
+};
+
+function decodeMovementStateInto(dst: MovementState, raw: unknown): boolean {
+    if (typeof raw !== 'object' || raw === null) return false;
+    const o = raw as Record<string, any>;
+    const pos = o.position;
+    const vel = o.velocity;
+    const rot = o.rotation;
+    if (
+        typeof pos !== 'object' || pos === null || typeof pos.x !== 'number' || typeof pos.y !== 'number'
+        || typeof vel !== 'object' || vel === null || typeof vel.x !== 'number' || typeof vel.y !== 'number'
+        || typeof rot !== 'object' || rot === null || typeof rot.angle !== 'number'
+        || typeof o.turning !== 'number' || typeof o.turnBack !== 'boolean' || typeof o.accelerating !== 'number'
+    ) {
+        return false;
+    }
+    let turnToAngle: number | undefined;
+    let turnToRef: string | null | undefined;
+    if (o.turnTo === undefined || o.turnTo === null || typeof o.turnTo === 'string') {
+        turnToRef = o.turnTo;
+    } else if (typeof o.turnTo === 'object' && typeof o.turnTo.angle === 'number') {
+        turnToAngle = o.turnTo.angle;
+    } else {
+        return false;
+    }
+    if (o.targetSpeed !== undefined && typeof o.targetSpeed !== 'number') {
+        return false;
+    }
+    // Position/Angle normalization matches Position/Angle constructors.
+    let px = pos.x;
+    if (px < -BOUNDARY || px >= BOUNDARY) {
+        px = (((px + BOUNDARY) % (BOUNDARY * 2)) + (BOUNDARY * 2)) % (BOUNDARY * 2) - BOUNDARY;
+    }
+    let py = pos.y;
+    if (py < -BOUNDARY || py >= BOUNDARY) {
+        py = (((py + BOUNDARY) % (BOUNDARY * 2)) + (BOUNDARY * 2)) % (BOUNDARY * 2) - BOUNDARY;
+    }
+    let ra = rot.angle;
+    if (ra < -Math.PI || ra >= Math.PI) {
+        ra = ((ra % (2 * Math.PI)) + (2 * Math.PI)) % (2 * Math.PI);
+        if (ra >= Math.PI) ra -= 2 * Math.PI;
+    }
+    (dst.position as { x: number; y: number }).x = px === 0 ? 0 : px;
+    (dst.position as { x: number; y: number }).y = py === 0 ? 0 : py;
+    (dst.velocity as { x: number; y: number }).x = vel.x;
+    (dst.velocity as { x: number; y: number }).y = vel.y;
+    (dst.rotation as { angle: number }).angle = ra;
+    dst.turning = o.turning;
+    dst.turnBack = o.turnBack;
+    dst.accelerating = o.accelerating;
+    if (turnToAngle !== undefined) {
+        if (dst.turnTo instanceof Angle) {
+            let ta = turnToAngle;
+            if (ta < -Math.PI || ta >= Math.PI) {
+                ta = ((ta % (2 * Math.PI)) + (2 * Math.PI)) % (2 * Math.PI);
+                if (ta >= Math.PI) ta -= 2 * Math.PI;
+            }
+            (dst.turnTo as { angle: number }).angle = ta;
+        } else {
+            dst.turnTo = new Angle(turnToAngle);
+        }
+    } else {
+        dst.turnTo = turnToRef;
+    }
+    dst.targetSpeed = o.targetSpeed;
+    return true;
+}
+
+function decodeStringNumberMapFast(raw: unknown): Map<string, number> | undefined {
+    if (!Array.isArray(raw)) return undefined;
+    const out = new Map<string, number>();
+    for (let i = 0; i < raw.length; i++) {
+        const pair = raw[i];
+        if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' || typeof pair[1] !== 'number') {
+            return undefined;
+        }
+        out.set(pair[0], pair[1]);
+    }
+    return out;
+}
+
+function decodeEntityDeltaFast(raw: unknown): EntityDelta | undefined {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+    const obj = raw as Record<string, unknown>;
+    const out: EntityDelta = {};
+    if (obj.componentStates !== undefined) {
+        if (!Array.isArray(obj.componentStates)) return undefined;
+        const m = new Map<string, unknown>();
+        for (let i = 0; i < obj.componentStates.length; i++) {
+            const pair = obj.componentStates[i];
+            if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string') return undefined;
+            m.set(pair[0], pair[1]);
+        }
+        out.componentStates = m;
+    }
+    if (obj.componentDeltas !== undefined) {
+        if (!Array.isArray(obj.componentDeltas)) return undefined;
+        const m = new Map<string, unknown>();
+        for (let i = 0; i < obj.componentDeltas.length; i++) {
+            const pair = obj.componentDeltas[i];
+            if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string') return undefined;
+            m.set(pair[0], pair[1]);
+        }
+        out.componentDeltas = m;
+    }
+    if (obj.removeComponents !== undefined) {
+        if (!Array.isArray(obj.removeComponents)) return undefined;
+        const s = new Set<string>();
+        for (let i = 0; i < obj.removeComponents.length; i++) {
+            const item = obj.removeComponents[i];
+            if (typeof item !== 'string') return undefined;
+            s.add(item);
+        }
+        out.removeComponents = s;
+    }
+    return out;
+}
+
+function decodeMovementStateFast(raw: unknown): MovementState | undefined {
+    if (typeof raw !== 'object' || raw === null) return undefined;
+    const o = raw as Record<string, any>;
+    const pos = o.position;
+    const vel = o.velocity;
+    const rot = o.rotation;
+    if (
+        typeof pos !== 'object' || pos === null || typeof pos.x !== 'number' || typeof pos.y !== 'number'
+        || typeof vel !== 'object' || vel === null || typeof vel.x !== 'number' || typeof vel.y !== 'number'
+        || typeof rot !== 'object' || rot === null || typeof rot.angle !== 'number'
+        || typeof o.turning !== 'number' || typeof o.turnBack !== 'boolean' || typeof o.accelerating !== 'number'
+    ) {
+        return undefined;
+    }
+    let turnTo: Angle | string | null | undefined;
+    if (o.turnTo === undefined || o.turnTo === null || typeof o.turnTo === 'string') {
+        turnTo = o.turnTo;
+    } else if (typeof o.turnTo === 'object' && typeof o.turnTo.angle === 'number') {
+        turnTo = new Angle(o.turnTo.angle);
+    } else {
+        return undefined;
+    }
+    if (o.targetSpeed !== undefined && typeof o.targetSpeed !== 'number') {
+        return undefined;
+    }
+    const decoded: MovementState = {
+        position: new Position(pos.x, pos.y),
+        velocity: new Vector(vel.x, vel.y),
+        rotation: new Angle(rot.angle),
+        turning: o.turning,
+        turnBack: o.turnBack,
+        accelerating: o.accelerating,
+    };
+    if (turnTo !== undefined) decoded.turnTo = turnTo;
+    if (o.targetSpeed !== undefined) decoded.targetSpeed = o.targetSpeed;
+    return decoded;
+}
+
 /**
- * Entities relevant to each peer, computed in one pass over the world.
+ * Fast zero-combinator decoder for high-frequency wire Messages (delta,
+ * movementTimestamps, movementSequences, stateHashes, inputs, inputAcks,
+ * clockProbe, clockReply, remove). Falls back to `Message.decode` for complex
+ * or malformed payloads (e.g., full state, chat, requestState).
+ */
+function decodeMessageFast(raw: unknown): Message | undefined {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+        return undefined;
+    }
+    const o = raw as Record<string, any>;
+    // Fall back to io-ts for rare/complex control messages.
+    if (o.state !== undefined || o.chat !== undefined || o.requestState !== undefined) {
+        return undefined;
+    }
+    const msg: Message = {};
+    if (o.sentAt !== undefined) {
+        if (typeof o.sentAt !== 'number') return undefined;
+        msg.sentAt = o.sentAt;
+    }
+    if (o.clockProbe !== undefined) {
+        if (typeof o.clockProbe !== 'object' || o.clockProbe === null || typeof o.clockProbe.id !== 'number') {
+            return undefined;
+        }
+        msg.clockProbe = { id: o.clockProbe.id };
+    }
+    if (o.clockReply !== undefined) {
+        const cr = o.clockReply;
+        if (typeof cr !== 'object' || cr === null
+            || typeof cr.id !== 'number' || typeof cr.receivedAt !== 'number' || typeof cr.sentAt !== 'number') {
+            return undefined;
+        }
+        msg.clockReply = { id: cr.id, receivedAt: cr.receivedAt, sentAt: cr.sentAt };
+    }
+    if (o.delta !== undefined) {
+        if (!Array.isArray(o.delta)) return undefined;
+        const delta = new Map<string, EntityDelta>();
+        for (let i = 0; i < o.delta.length; i++) {
+            const pair = o.delta[i];
+            if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string') return undefined;
+            const ed = decodeEntityDeltaFast(pair[1]);
+            if (!ed) return undefined;
+            delta.set(pair[0], ed);
+        }
+        msg.delta = delta;
+    }
+    if (o.movementTimestamps !== undefined) {
+        const m = decodeStringNumberMapFast(o.movementTimestamps);
+        if (!m) return undefined;
+        msg.movementTimestamps = m;
+    }
+    if (o.movementSequences !== undefined) {
+        const m = decodeStringNumberMapFast(o.movementSequences);
+        if (!m) return undefined;
+        msg.movementSequences = m;
+    }
+    if (o.stateHashes !== undefined) {
+        const m = decodeStringNumberMapFast(o.stateHashes);
+        if (!m) return undefined;
+        msg.stateHashes = m;
+    }
+    if (o.remove !== undefined) {
+        if (!Array.isArray(o.remove)) return undefined;
+        for (let i = 0; i < o.remove.length; i++) {
+            if (typeof o.remove[i] !== 'string') return undefined;
+        }
+        msg.remove = o.remove;
+    }
+    if (o.ownedUuids !== undefined) {
+        if (!Array.isArray(o.ownedUuids)) return undefined;
+        for (let i = 0; i < o.ownedUuids.length; i++) {
+            if (typeof o.ownedUuids[i] !== 'string') return undefined;
+        }
+        msg.ownedUuids = o.ownedUuids;
+    }
+    if (o.admins !== undefined) {
+        if (!Array.isArray(o.admins)) return undefined;
+        const s = new Set<string>();
+        for (let i = 0; i < o.admins.length; i++) {
+            if (typeof o.admins[i] !== 'string') return undefined;
+            s.add(o.admins[i]);
+        }
+        msg.admins = s;
+    }
+    if (o.peers !== undefined) {
+        if (!Array.isArray(o.peers)) return undefined;
+        const s = new Set<string>();
+        for (let i = 0; i < o.peers.length; i++) {
+            if (typeof o.peers[i] !== 'string') return undefined;
+            s.add(o.peers[i]);
+        }
+        msg.peers = s;
+    }
+    if (o.inputs !== undefined) {
+        if (!Array.isArray(o.inputs)) return undefined;
+        const inputs = new Map<string, MovementCommand[]>();
+        for (let i = 0; i < o.inputs.length; i++) {
+            const pair = o.inputs[i];
+            if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string' || !Array.isArray(pair[1])) {
+                return undefined;
+            }
+            const rawCmds = pair[1];
+            const cmds = new Array<MovementCommand>(rawCmds.length);
+            for (let j = 0; j < rawCmds.length; j++) {
+                const c = rawCmds[j];
+                if (typeof c !== 'object' || c === null
+                    || typeof c.seq !== 'number' || typeof c.dtMs !== 'number'
+                    || typeof c.accelerating !== 'number' || typeof c.turning !== 'number'
+                    || typeof c.turnBack !== 'boolean') {
+                    return undefined;
+                }
+                let turnTo: Angle | string | null;
+                if (c.turnTo === null || typeof c.turnTo === 'string') {
+                    turnTo = c.turnTo;
+                } else if (typeof c.turnTo === 'object' && c.turnTo !== null && typeof c.turnTo.angle === 'number') {
+                    turnTo = new Angle(c.turnTo.angle);
+                } else {
+                    return undefined;
+                }
+                cmds[j] = {
+                    seq: c.seq,
+                    dtMs: c.dtMs,
+                    accelerating: c.accelerating,
+                    turning: c.turning,
+                    turnBack: c.turnBack,
+                    turnTo,
+                };
+            }
+            inputs.set(pair[0], cmds);
+        }
+        msg.inputs = inputs;
+    }
+    if (o.inputAcks !== undefined) {
+        if (!Array.isArray(o.inputAcks)) return undefined;
+        const acks = new Map<string, InputAck>();
+        for (let i = 0; i < o.inputAcks.length; i++) {
+            const pair = o.inputAcks[i];
+            if (!Array.isArray(pair) || pair.length !== 2 || typeof pair[0] !== 'string') return undefined;
+            const rawAck = pair[1];
+            if (typeof rawAck !== 'object' || rawAck === null || typeof rawAck.seq !== 'number') return undefined;
+            const state = decodeMovementStateFast(rawAck.state);
+            if (!state) return undefined;
+            acks.set(pair[0], { seq: rawAck.seq, state });
+        }
+        msg.inputAcks = acks;
+    }
+    return msg;
+}
+
+const wasmInterestKernel = new WasmInterestKernel(16, 256);
+const ciPeerList: string[] = [];
+const ciPeerIndexById = new Map<string, number>();
+let ciPeerHasCentre = new Uint8Array(16);
+const ciCentrePeerIdx: number[] = [];
+const ciCentreX: number[] = [];
+const ciCentreY: number[] = [];
+const ciSpatialUuids: string[] = [];
+const ciSpatialOwners: Array<string | undefined> = [];
+const ciSpatialX: number[] = [];
+const ciSpatialY: number[] = [];
+const ciAlwaysRelevantUuids: string[] = [];
+
+/**
+ * Entities relevant to each peer, computed in one pass over the world using
+ * the zero-copy WASM wrapped-torus interest kernel.
  * `previous` supplies the hysteresis: an entity a peer already has uses the
  * larger exit radius.
  */
@@ -363,58 +775,138 @@ export function computeInterest(
     peers: Iterable<string>,
     previous: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
 ): Map<string, Set<string>> {
-    const centresByPeer = new Map<string, MovementState[]>();
+    ciPeerList.length = 0;
+    ciPeerIndexById.clear();
     for (const peer of peers) {
-        centresByPeer.set(peer, []);
+        if (!ciPeerIndexById.has(peer)) {
+            ciPeerIndexById.set(peer, ciPeerList.length);
+            ciPeerList.push(peer);
+        }
     }
-    if (centresByPeer.size === 0) {
+    const peerCount = ciPeerList.length;
+    if (peerCount === 0) {
         return new Map();
     }
-    for (const { entity } of entityMap.values()) {
-        const owner = ownerOf(entity);
-        if (owner === undefined) continue;
-        const centres = centresByPeer.get(owner);
-        if (!centres) continue;
-        const movement = entity.components.get(MovementStateComponent);
-        if (movement) {
-            centres.push(movement);
-        }
-    }
+
     const result = new Map<string, Set<string>>();
-    for (const [peer, centres] of centresByPeer) {
-        if (centres.length === 0) {
-            result.set(peer, new Set(entityMap.keys()));
-            continue;
-        }
-        const known = previous.get(peer);
-        const interested = new Set<string>();
-        const centreCount = centres.length;
-        for (const [uuid, { entity }] of entityMap) {
-            if (ownerOf(entity) === peer
-                || entity.components.has(AlwaysRelevantComponent)) {
-                interested.add(uuid);
-                continue;
-            }
-            const movement = entity.components.get(MovementStateComponent);
-            if (movement === undefined) {
-                interested.add(uuid);
-                continue;
-            }
-            const radius = known?.has(uuid)
-                ? MULTIPLAYER_INTEREST_EXIT_RADIUS
-                : MULTIPLAYER_INTEREST_RADIUS;
-            const mx = movement.position.x;
-            const my = movement.position.y;
-            for (let i = 0; i < centreCount; i++) {
-                const cp = centres[i].position;
-                if (coordsWithinRadius(cp.x, cp.y, mx, my, radius)) {
-                    interested.add(uuid);
-                    break;
-                }
-            }
-        }
-        result.set(peer, interested);
+    const peerSets: Set<string>[] = new Array(peerCount);
+    if (ciPeerHasCentre.length < peerCount) {
+        ciPeerHasCentre = new Uint8Array(Math.max(peerCount * 2, 16));
     }
+    ciPeerHasCentre.fill(0, 0, peerCount);
+    ciCentrePeerIdx.length = 0;
+    ciCentreX.length = 0;
+    ciCentreY.length = 0;
+    ciSpatialUuids.length = 0;
+    ciSpatialOwners.length = 0;
+    ciSpatialX.length = 0;
+    ciSpatialY.length = 0;
+    ciAlwaysRelevantUuids.length = 0;
+
+    for (let p = 0; p < peerCount; p++) {
+        const set = new Set<string>();
+        peerSets[p] = set;
+        result.set(ciPeerList[p], set);
+    }
+
+    for (const [uuid, { entity }] of entityMap) {
+        const owner = ownerOf(entity);
+        const movement = entity.components.get(MovementStateComponent);
+        if (owner !== undefined && movement !== undefined) {
+            const pIdx = ciPeerIndexById.get(owner);
+            if (pIdx !== undefined) {
+                ciPeerHasCentre[pIdx] = 1;
+                ciCentrePeerIdx.push(pIdx);
+                ciCentreX.push(movement.position.x);
+                ciCentreY.push(movement.position.y);
+            }
+        }
+        if (movement === undefined || entity.components.has(AlwaysRelevantComponent)) {
+            ciAlwaysRelevantUuids.push(uuid);
+        } else {
+            ciSpatialUuids.push(uuid);
+            ciSpatialOwners.push(owner);
+            ciSpatialX.push(movement.position.x);
+            ciSpatialY.push(movement.position.y);
+        }
+    }
+
+    // Peers with no owned spatial centre receive all entities.
+    for (let p = 0; p < peerCount; p++) {
+        const interested = peerSets[p];
+        if (!ciPeerHasCentre[p]) {
+            for (const uuid of entityMap.keys()) {
+                interested.add(uuid);
+            }
+        } else {
+            for (let i = 0; i < ciAlwaysRelevantUuids.length; i++) {
+                interested.add(ciAlwaysRelevantUuids[i]);
+            }
+        }
+    }
+
+    const centreCount = ciCentrePeerIdx.length;
+    const spatialCount = ciSpatialUuids.length;
+    if (centreCount === 0 || spatialCount === 0) {
+        return result;
+    }
+
+    // Add owned spatial entities directly before distance checks.
+    for (let e = 0; e < spatialCount; e++) {
+        const owner = ciSpatialOwners[e];
+        if (owner !== undefined) {
+            const pIdx = ciPeerIndexById.get(owner);
+            if (pIdx !== undefined && ciPeerHasCentre[pIdx]) {
+                peerSets[pIdx].add(ciSpatialUuids[e]);
+            }
+        }
+    }
+
+    // Run wrapped-torus hysteresis distance matrix in WebAssembly linear memory.
+    wasmInterestKernel.ensureCapacity(centreCount, spatialCount);
+    const pCoords = wasmInterestKernel.peerCoords;
+    const eCoords = wasmInterestKernel.entCoords;
+    const prevFlags = wasmInterestKernel.prevFlags;
+    const outFlags = wasmInterestKernel.outFlags;
+
+    for (let c = 0; c < centreCount; c++) {
+        pCoords[c * 2] = ciCentreX[c];
+        pCoords[c * 2 + 1] = ciCentreY[c];
+    }
+    for (let e = 0; e < spatialCount; e++) {
+        eCoords[e * 2] = ciSpatialX[e];
+        eCoords[e * 2 + 1] = ciSpatialY[e];
+    }
+    for (let c = 0; c < centreCount; c++) {
+        const known = previous.get(ciPeerList[ciCentrePeerIdx[c]]);
+        const rowBase = c * spatialCount;
+        if (known && known.size > 0) {
+            for (let e = 0; e < spatialCount; e++) {
+                prevFlags[rowBase + e] = known.has(ciSpatialUuids[e]) ? 1 : 0;
+            }
+        } else {
+            prevFlags.fill(0, rowBase, rowBase + spatialCount);
+        }
+    }
+
+    wasmInterestKernel.run(
+        centreCount,
+        spatialCount,
+        MULTIPLAYER_INTEREST_RADIUS,
+        MULTIPLAYER_INTEREST_EXIT_RADIUS,
+        BOUNDARY,
+    );
+
+    for (let c = 0; c < centreCount; c++) {
+        const interested = peerSets[ciCentrePeerIdx[c]];
+        const rowBase = c * spatialCount;
+        for (let e = 0; e < spatialCount; e++) {
+            if (outFlags[rowBase + e] !== 0) {
+                interested.add(ciSpatialUuids[e]);
+            }
+        }
+    }
+
     return result;
 }
 
@@ -445,6 +937,11 @@ const MessageSystem = new System({
     events: [MultiplayerMessageEvent],
     args: [MultiplayerMessageEvent, Comms] as const,
     step: ({ message, source }, comms) => {
+        const fast = decodeMessageFast(message);
+        if (fast !== undefined) {
+            comms.messages.push({ message: fast, source });
+            return;
+        }
         const maybeMessage = Message.decode(message);
         if (isLeft(maybeMessage)) {
             console.warn('Failed to decode message');
@@ -532,6 +1029,7 @@ export interface ReplicationPolicy<T = unknown, Intent = unknown> {
 export class ReplicationPolicyRegistry {
     private readonly policies = new Map<string, ReplicationPolicy<any, any>>();
     private readonly components = new Map<string, Component<any>>();
+    private cachedIntentEntries: Array<readonly [string, ReplicationPolicy<any, any>]> | undefined;
 
     register<T, Intent = unknown>(
         component: Component<T>,
@@ -546,6 +1044,7 @@ export class ReplicationPolicyRegistry {
         policy: ReplicationPolicy<T, Intent>,
     ): this {
         this.policies.set(componentName, policy);
+        this.cachedIntentEntries = undefined;
         return this;
     }
 
@@ -557,12 +1056,19 @@ export class ReplicationPolicyRegistry {
         return this.components.get(componentName);
     }
 
-    entriesWithIntent(): Array<readonly [string, ReplicationPolicy<any, any>]> {
-        return [...this.policies.entries()].filter(
-            ([, policy]) =>
-                policy.captureClientIntent !== undefined
-                && policy.restoreClientIntent !== undefined,
-        );
+    entriesWithIntent(): ReadonlyArray<readonly [string, ReplicationPolicy<any, any>]> {
+        if (this.cachedIntentEntries === undefined) {
+            const out: Array<readonly [string, ReplicationPolicy<any, any>]> = [];
+            for (const entry of this.policies.entries()) {
+                const policy = entry[1];
+                if (policy.captureClientIntent !== undefined
+                    && policy.restoreClientIntent !== undefined) {
+                    out.push(entry);
+                }
+            }
+            this.cachedIntentEntries = out;
+        }
+        return this.cachedIntentEntries;
     }
 }
 
@@ -639,13 +1145,15 @@ function restoreEntityClientIntents(
     return allRestored;
 }
 
+const DEFAULT_REPLICATION_POLICY: ReplicationPolicy = {
+    codec: t.unknown,
+    authority: 'entity-owner',
+};
+
 function policyFor(componentName: string): ReplicationPolicy {
     // Components without a special policy retain the historical
     // entity-owner replication behavior.
-    return replicationPolicies.get(componentName) ?? {
-        codec: t.unknown,
-        authority: 'entity-owner',
-    };
+    return replicationPolicies.get(componentName) ?? DEFAULT_REPLICATION_POLICY;
 }
 
 function canApplyInbound(
@@ -721,8 +1229,16 @@ function isOwnerToServer(context: ReplicationMergeContext): boolean {
 }
 
 function hasComponentNamed(entity: Entity, componentName: string): boolean {
-    return [...entity.components.keys()]
-        .some(component => component.name === componentName);
+    const registered = replicationPolicies.getComponent(componentName);
+    if (registered && entity.components.has(registered)) {
+        return true;
+    }
+    for (const component of entity.components.keys()) {
+        if (component.name === componentName) {
+            return true;
+        }
+    }
+    return false;
 }
 
 function encodeComponentSnapshot(
@@ -787,31 +1303,38 @@ function filterEntityDelta(
 ): EntityDelta | undefined {
     const context = mergeContext(
         source, peerIsAdmin, localUuid, localIsAdmin, owner);
-    const componentStates = new Map(
-        [...entityDelta.componentStates ?? []]
-            .filter(([name]) => canApplyComponentUpdate(
-                name, entity, context)),
-    );
-    const componentDeltas = new Map(
-        [...entityDelta.componentDeltas ?? []]
-            .filter(([name]) => canApplyComponentUpdate(
-                name, entity, context)),
-    );
-    const removeComponents = new Set(
-        [...entityDelta.removeComponents ?? []]
-            .filter(name => canApplyComponentRemoval(name, context)),
-    );
+    let componentStates: Map<string, unknown> | undefined;
+    if (entityDelta.componentStates) {
+        for (const [name, value] of entityDelta.componentStates) {
+            if (canApplyComponentUpdate(name, entity, context)) {
+                (componentStates ??= new Map()).set(name, value);
+            }
+        }
+    }
+    let componentDeltas: Map<string, unknown> | undefined;
+    if (entityDelta.componentDeltas) {
+        for (const [name, value] of entityDelta.componentDeltas) {
+            if (canApplyComponentUpdate(name, entity, context)) {
+                (componentDeltas ??= new Map()).set(name, value);
+            }
+        }
+    }
+    let removeComponents: Set<string> | undefined;
+    if (entityDelta.removeComponents) {
+        for (const name of entityDelta.removeComponents) {
+            if (canApplyComponentRemoval(name, context)) {
+                (removeComponents ??= new Set()).add(name);
+            }
+        }
+    }
+    if (!componentStates && !componentDeltas && !removeComponents) {
+        return undefined;
+    }
     const filtered: EntityDelta = {};
-    if (componentStates.size > 0) {
-        filtered.componentStates = componentStates;
-    }
-    if (componentDeltas.size > 0) {
-        filtered.componentDeltas = componentDeltas;
-    }
-    if (removeComponents.size > 0) {
-        filtered.removeComponents = removeComponents;
-    }
-    return Object.keys(filtered).length > 0 ? filtered : undefined;
+    if (componentStates) filtered.componentStates = componentStates;
+    if (componentDeltas) filtered.componentDeltas = componentDeltas;
+    if (removeComponents) filtered.removeComponents = removeComponents;
+    return filtered;
 }
 
 function filterEncodedEntity(
@@ -1400,7 +1923,7 @@ export function multiplayer(communicator: Communicator,
         }
         // Rewind history is in server time; owner poses use the owner clock.
         const track = record.entity.components.get(GuidanceTargetTrackComponent);
-        if (track) track.snapshots = [];
+        if (track) clearGuidanceTargetTrack(track);
     }
 
     function startServerInputMode(uuid: string, entity: Entity, firstSeq: number) {
@@ -1420,10 +1943,7 @@ export function multiplayer(communicator: Communicator,
         };
         const track = entity.components.get(GuidanceTargetTrackComponent);
         if (track?.clock) {
-            const offset = track.clock.offset;
-            track.snapshots = track.snapshots.map(snapshot => ({
-                ...snapshot, serverTime: snapshot.serverTime + offset,
-            }));
+            shiftGuidanceTargetTrackTime(track, track.clock.offset);
             track.clock = undefined;
         }
         entity.components.set(MovementDriverComponent, driver);
@@ -1484,7 +2004,7 @@ export function multiplayer(communicator: Communicator,
         };
     }
 
-    const encodedDraftComponentHashCache = new WeakMap<object, Map<Component<unknown>, string>>();
+    const encodedDraftComponentHashCache = new WeakMap<object, Map<Component<unknown>, number>>();
 
     /**
      * Hash of the server-authored replicated state of `entity`, computed the
@@ -1495,7 +2015,8 @@ export function multiplayer(communicator: Communicator,
      */
     function replicatedStateHash(serializer: Serializer, entity: Entity,
         owner: string, receiver: string): number | undefined {
-        const parts: string[] = [];
+        const names: string[] = [];
+        const hashes: number[] = [];
         for (const [component, data] of entity.components) {
             const name = component.name;
             if (name === MovementStateComponent.name
@@ -1514,33 +2035,75 @@ export function multiplayer(communicator: Communicator,
                 continue;
             }
             try {
+                let compHash: number;
                 if (isDraft(data)) {
-                    const cur = current(data);
-                    const orig = original(data);
-                    if (cur === orig && orig && typeof orig === 'object') {
-                        let byComp = encodedDraftComponentHashCache.get(orig);
-                        let cached = byComp?.get(component);
-                        if (cached === undefined) {
-                            cached = `${name}=${stableStringify(componentType.encode(cur))}`;
-                            if (!byComp) {
-                                byComp = new Map();
-                                encodedDraftComponentHashCache.set(orig, byComp);
+                    if (!isImmerDraftModified(data)) {
+                        const orig = original(data);
+                        if (orig && typeof orig === 'object') {
+                            let byComp = encodedDraftComponentHashCache.get(orig);
+                            let cached = byComp?.get(component);
+                            if (cached === undefined) {
+                                cached = hashStableValueInto(
+                                    FNV_OFFSET_BASIS,
+                                    componentType.encode(orig),
+                                ) >>> 0;
+                                if (!byComp) {
+                                    byComp = new Map();
+                                    encodedDraftComponentHashCache.set(orig, byComp);
+                                }
+                                byComp.set(component, cached);
                             }
-                            byComp.set(component, cached);
+                            compHash = cached;
+                        } else {
+                            compHash = hashStableValueInto(
+                                FNV_OFFSET_BASIS,
+                                componentType.encode(current(data)),
+                            ) >>> 0;
                         }
-                        parts.push(cached);
-                        continue;
+                    } else {
+                        compHash = hashStableValueInto(
+                            FNV_OFFSET_BASIS,
+                            componentType.encode(current(data)),
+                        ) >>> 0;
                     }
-                    parts.push(`${name}=${stableStringify(componentType.encode(cur))}`);
                 } else {
-                    parts.push(`${name}=${stableStringify(componentType.encode(data))}`);
+                    compHash = hashStableValueInto(
+                        FNV_OFFSET_BASIS,
+                        componentType.encode(data),
+                    ) >>> 0;
                 }
+                names.push(name);
+                hashes.push(compHash);
             } catch {
                 return undefined;
             }
         }
-        parts.sort();
-        return hashString(parts.join('|'));
+        const n = names.length;
+        // Insertion sort small array (typically 5-15 components) in place.
+        for (let i = 1; i < n; i++) {
+            const keyName = names[i];
+            const keyHash = hashes[i];
+            let j = i - 1;
+            while (j >= 0 && names[j] > keyName) {
+                names[j + 1] = names[j];
+                hashes[j + 1] = hashes[j];
+                j--;
+            }
+            names[j + 1] = keyName;
+            hashes[j + 1] = keyHash;
+        }
+        let total = FNV_OFFSET_BASIS;
+        for (let i = 0; i < n; i++) {
+            if (i > 0) total = hashCharCode(total, 124 /* | */);
+            total = hashRawStringInto(total, names[i]);
+            total = hashCharCode(total, 61 /* = */);
+            const h = hashes[i];
+            total = hashCharCode(total, h & 0xff);
+            total = hashCharCode(total, (h >>> 8) & 0xff);
+            total = hashCharCode(total, (h >>> 16) & 0xff);
+            total = hashCharCode(total, (h >>> 24) & 0xff);
+        }
+        return total >>> 0;
     }
 
     const lastStateHashAt = new Map<string, number>();
@@ -1683,52 +2246,35 @@ export function multiplayer(communicator: Communicator,
                 sourceTime: number | undefined,
             ): boolean {
                 const previous = latestInboundMovement.get(uuid);
-                const current = {
-                    source,
-                    peerIsAdmin,
-                    sequence,
-                    sourceTime,
-                };
                 if (!previous) {
-                    latestInboundMovement.set(uuid, current);
+                    latestInboundMovement.set(uuid, {
+                        source,
+                        peerIsAdmin,
+                        sequence,
+                        sourceTime,
+                    });
                     return true;
                 }
                 if (previous.peerIsAdmin && !peerIsAdmin) {
                     return false;
                 }
-                if (peerIsAdmin && !previous.peerIsAdmin) {
-                    latestInboundMovement.set(uuid, current);
-                    return true;
-                }
-                if (previous.source !== source) {
-                    latestInboundMovement.set(uuid, current);
-                    return true;
-                }
-                if (sequence !== undefined && previous.sequence !== undefined) {
-                    if (sequence <= previous.sequence) {
+                if (!(peerIsAdmin && !previous.peerIsAdmin) && previous.source === source) {
+                    if (sequence !== undefined && previous.sequence !== undefined) {
+                        if (sequence <= previous.sequence) {
+                            return false;
+                        }
+                    } else if (sequence === undefined && previous.sequence !== undefined) {
                         return false;
+                    } else if (sourceTime !== undefined && previous.sourceTime !== undefined) {
+                        if (sourceTime <= previous.sourceTime) {
+                            return false;
+                        }
                     }
-                    latestInboundMovement.set(uuid, current);
-                    return true;
                 }
-                if (sequence === undefined && previous.sequence !== undefined) {
-                    return false;
-                }
-                if (sourceTime !== undefined && previous.sourceTime !== undefined) {
-                    if (sourceTime <= previous.sourceTime) {
-                        return false;
-                    }
-                    latestInboundMovement.set(uuid, current);
-                    return true;
-                }
-                if (sourceTime === undefined && previous.sourceTime === undefined) {
-                    // There is no ordering metadata in this legacy packet.
-                    // Preserve the old arrival-order behavior; newer peers
-                    // always include at least a send timestamp.
-                    latestInboundMovement.set(uuid, current);
-                    return true;
-                }
-                latestInboundMovement.set(uuid, current);
+                previous.source = source;
+                previous.peerIsAdmin = peerIsAdmin;
+                previous.sequence = sequence;
+                previous.sourceTime = sourceTime;
                 return true;
             }
 
@@ -1803,18 +2349,22 @@ export function multiplayer(communicator: Communicator,
             }
 
             function sendMessage(message: Message, destination?: string) {
-                communicator.sendMessage(Message.encode({
-                    ...message,
-                    // `sentAt` is always in this communicator's clock
-                    // domain. In particular, a server must not forward a
-                    // client-owned timestamp from an incoming packet.
-                    sentAt: localTime,
-                }), destination);
+                // `sentAt` is always in this communicator's clock domain.
+                // In particular, a server must not forward a client-owned
+                // timestamp from an incoming packet.
+                communicator.sendMessage(
+                    encodeMessageFast(message, localTime),
+                    destination,
+                );
             }
 
-            const entityMap = new Map(query.map(([uuid, entity, data]) =>
-                [uuid, { entity, data }]));
-            const entityUuids = new Set(entityMap.keys());
+            const entityMap = new Map<string, { entity: Entity; data: { owner: string } }>();
+            for (let i = 0; i < query.length; i++) {
+                const row = query[i];
+                entityMap.set(row[0], { entity: row[1], data: row[2] });
+            }
+            let cachedEntityUuids: Set<string> | undefined;
+            const getEntityUuids = () => cachedEntityUuids ??= new Set(entityMap.keys());
             function interestedEntityUuids(peer: string): Set<string> {
                 return computeInterest(entityMap, [peer],
                     interestedEntitiesByPeer).get(peer)!;
@@ -1904,6 +2454,7 @@ export function multiplayer(communicator: Communicator,
 
                 // Send requested states
                 if (message.requestState) {
+                    const entityUuids = getEntityUuids();
                     let uuidsToSend: string[];
                     if (message.requestState.invert) {
                         uuidsToSend = [...setDifference(entityUuids, message.requestState.uuids)];
@@ -2194,17 +2745,52 @@ export function multiplayer(communicator: Communicator,
                 }
 
                 // Apply deltas
+                const sourceClock = peerIsAdmin ? networkTiming.clock(source) : undefined;
                 for (const [uuid, entityDelta] of message.delta ?? []) {
-                    if (!entityMap.has(uuid)) {
+                    const entry = entityMap.get(uuid);
+                    if (!entry) {
                         fullStateRequests.get(source).add(uuid);
                         continue;
                     }
-                    const { entity, data } = entityMap.get(uuid)!;
+                    const { entity, data } = entry;
                     const owner = data.owner;
 
                     if (source !== owner && !peerIsAdmin) {
                         warn(`'${source}' tried to modify entity '${uuid}'`);
                         continue;
+                    }
+                    // Zero-allocation hot path for remote ship movement snapshots from server
+                    // (99% of inbound client delta entries at 60Hz).
+                    if (peerIsAdmin
+                        && owner !== comms.uuid
+                        && !entityDelta.removeComponents
+                        && !entityDelta.componentDeltas
+                        && entityDelta.componentStates?.size === 1) {
+                        const encodedMove = entityDelta.componentStates.get(MovementStateComponent.name);
+                        if (encodedMove !== undefined && decodeMovementStateInto(inboundMovementScratch, encodedMove)) {
+                            const sourceTimeVal = message.movementTimestamps?.get(uuid) ?? message.sentAt;
+                            const sourceTime = sourceTimeVal !== undefined && Number.isFinite(sourceTimeVal)
+                                ? sourceTimeVal : undefined;
+                            const seqVal = message.movementSequences?.get(uuid);
+                            const seq = seqVal !== undefined && Number.isInteger(seqVal) && seqVal >= 0
+                                ? seqVal : undefined;
+                            if (sourceTime !== undefined && sourceClock && !sourceClock.initialized) {
+                                sourceClock.observeArrival(sourceTime, localTime);
+                            }
+                            if (acceptMovement(uuid, source, true, seq, sourceTime)) {
+                                const clk = sourceClock ?? networkTiming.clock(source);
+                                const snapTime = sourceTime ?? localTime - clk.offset;
+                                let presentation = entity.components.get(RemoteMovementPresentationComponent);
+                                if (!presentation) {
+                                    presentation = { snapshots: [] };
+                                    entity.components.set(RemoteMovementPresentationComponent, presentation);
+                                }
+                                recordRemoteGuidance(entity, inboundMovementScratch, source, sourceTime, seq);
+                                presentation.clock = clk;
+                                queueRemoteMovementSnapshot(presentation, inboundMovementScratch, snapTime, seq);
+                            }
+                            continue;
+                        }
                     }
                     try {
                         let delta = filterEntityDelta(
@@ -2479,10 +3065,11 @@ export function multiplayer(communicator: Communicator,
                 ? Math.max(time.time, wallClockNow())
                 : time.time;
 
+            const encodedDeltaCache = new Map<EntityDelta, Record<string, unknown>>();
             function sendMessage(message: Message,
                 destination?: string | Set<string>) {
                 communicator.sendMessage(
-                    encodeMessageFast(message, localTime),
+                    encodeMessageFast(message, localTime, encodedDeltaCache),
                     destination,
                 );
             }
@@ -2701,16 +3288,54 @@ export function multiplayer(communicator: Communicator,
                     && (lastSnapshot === undefined || controlEdge
                         || localTime - lastSnapshot >= entitySnapshotIntervalMs - 0.001);
                 if (periodicSnapshotDue && movement) {
-                    const snapshot = quantizeMovementState(movement);
+                    const qpx = roundQuantum(movement.position.x, MOVEMENT_POSITION_QUANTUM);
+                    const qpy = roundQuantum(movement.position.y, MOVEMENT_POSITION_QUANTUM);
+                    const qvx = roundQuantum(movement.velocity.x, MOVEMENT_VELOCITY_QUANTUM);
+                    const qvy = roundQuantum(movement.velocity.y, MOVEMENT_VELOCITY_QUANTUM);
+                    const qrot = roundQuantum(movement.rotation.angle, MOVEMENT_ANGLE_QUANTUM);
+                    const qTurnToAngle = movement.turnTo instanceof Angle
+                        ? roundQuantum(movement.turnTo.angle, MOVEMENT_ANGLE_QUANTUM)
+                        : undefined;
+                    const qTargetSpeed = movement.targetSpeed === undefined
+                        ? undefined
+                        : roundQuantum(movement.targetSpeed, MOVEMENT_VELOCITY_QUANTUM);
+
                     const previous = lastMovementWireState.get(uuid);
                     const changed = previous === undefined
-                        || quantizedMovementDelta(previous, movement)
-                            !== undefined;
+                        || previous.position.x !== qpx
+                        || previous.position.y !== qpy
+                        || previous.velocity.x !== qvx
+                        || previous.velocity.y !== qvy
+                        || previous.rotation.angle !== qrot
+                        || previous.turning !== movement.turning
+                        || previous.turnBack !== movement.turnBack
+                        || previous.accelerating !== movement.accelerating
+                        || previous.targetSpeed !== qTargetSpeed
+                        || (qTurnToAngle !== undefined
+                            ? !(previous.turnTo instanceof Angle) || previous.turnTo.angle !== qTurnToAngle
+                            : previous.turnTo !== movement.turnTo);
+
                     if (changed) {
+                        const encodedMove: Record<string, unknown> = {
+                            position: { x: qpx, y: qpy },
+                            velocity: { x: qvx, y: qvy },
+                            rotation: { angle: qrot },
+                            turning: movement.turning,
+                            turnBack: movement.turnBack,
+                            accelerating: movement.accelerating,
+                        };
+                        if (qTurnToAngle !== undefined) {
+                            encodedMove.turnTo = { angle: qTurnToAngle };
+                        } else if (movement.turnTo !== undefined) {
+                            encodedMove.turnTo = movement.turnTo;
+                        }
+                        if (qTargetSpeed !== undefined) {
+                            encodedMove.targetSpeed = qTargetSpeed;
+                        }
                         const snapshotDelta: EntityDelta = {
                             componentStates: new Map([[
                                 MovementStateComponent.name,
-                                MovementState.encode(snapshot),
+                                encodedMove,
                             ]]),
                         };
                         entityDelta = entityDelta
@@ -2718,7 +3343,28 @@ export function multiplayer(communicator: Communicator,
                             : snapshotDelta;
                         markMovement(uuid, inputDriven
                             ? movementTimestamp(uuid, localTime) : localTime);
-                        lastMovementWireState.set(uuid, snapshot);
+                        if (previous !== undefined) {
+                            (previous.position as { x: number; y: number }).x = qpx;
+                            (previous.position as { x: number; y: number }).y = qpy;
+                            (previous.velocity as { x: number; y: number }).x = qvx;
+                            (previous.velocity as { x: number; y: number }).y = qvy;
+                            (previous.rotation as { angle: number }).angle = qrot;
+                            previous.turning = movement.turning;
+                            previous.turnBack = movement.turnBack;
+                            previous.accelerating = movement.accelerating;
+                            if (qTurnToAngle !== undefined) {
+                                if (previous.turnTo instanceof Angle) {
+                                    (previous.turnTo as { angle: number }).angle = qTurnToAngle;
+                                } else {
+                                    previous.turnTo = new Angle(qTurnToAngle);
+                                }
+                            } else {
+                                previous.turnTo = movement.turnTo;
+                            }
+                            previous.targetSpeed = qTargetSpeed;
+                        } else {
+                            lastMovementWireState.set(uuid, quantizeMovementState(movement));
+                        }
                     }
                     lastMovementSnapshotAt.set(uuid, localTime);
                 }
@@ -2829,10 +3475,10 @@ export function multiplayer(communicator: Communicator,
                 const interested = interestByPeer.get(peer)!;
                 const previous = interestedEntitiesByPeer.get(peer);
                 const recipientEntity = entityByOwner.get(peer);
-                const entering = new Set<string>();
+                let entering: Set<string> | undefined;
                 for (const uuid of interested) {
                     if (!previous || !previous.has(uuid)) {
-                        entering.add(uuid);
+                        (entering ??= new Set()).add(uuid);
                     }
                 }
                 let peerRemove: string[] | undefined;
@@ -2862,7 +3508,7 @@ export function multiplayer(communicator: Communicator,
                         );
                     }
                 }
-                if (entering.size > 0) {
+                if (entering) {
                     for (const uuid of entering) {
                         if (peerState?.has(uuid)) {
                             continue;
@@ -2887,7 +3533,7 @@ export function multiplayer(communicator: Communicator,
                 let peerDelta: Map<string, EntityDelta> | undefined;
                 if (delta.size > 0) {
                     for (const [uuid, entityDelta] of delta) {
-                        if (!interested.has(uuid) || entering.has(uuid)) {
+                        if (!interested.has(uuid) || (entering !== undefined && entering.has(uuid))) {
                             continue;
                         }
                         const entry = entityMap.get(uuid);
@@ -2898,6 +3544,14 @@ export function multiplayer(communicator: Communicator,
                             if (stripped) {
                                 (peerDelta ??= new Map()).set(uuid, stripped);
                             }
+                        } else if (
+                            !entityDelta.removeComponents
+                            && !entityDelta.componentDeltas
+                            && entityDelta.componentStates?.size === 1
+                            && entityDelta.componentStates.has(MovementStateComponent.name)
+                        ) {
+                            // MovementState has no peer projection; skip per-peer projection walk.
+                            (peerDelta ??= new Map()).set(uuid, entityDelta);
                         } else {
                             const projected = projectEntityDeltaForPeer(
                                 entityDelta, owner, peer, entry?.entity, recipientEntity);
@@ -2974,7 +3628,7 @@ export function multiplayer(communicator: Communicator,
                     lastStateHashAt.set(peer, localTime);
                     const hashes = new Map<string, number>();
                     for (const uuid of interested) {
-                        if (entering.has(uuid)) continue;
+                        if (entering !== undefined && entering.has(uuid)) continue;
                         const entry = entityMap.get(uuid);
                         if (!entry) continue;
                         const owner = ownerOf(entry.entity) ?? '';
@@ -3044,7 +3698,14 @@ export function multiplayer(communicator: Communicator,
         deltaMaker.addComponent(MultiplayerData, {
             componentType: t.type({
                 owner: t.string,
-            })
+            }),
+            snapshotValue: data => ({ owner: data.owner }),
+            isSnapshotDirty: (baseline, current) => baseline.owner !== current.owner,
+            getDelta: (baseline, current) => (
+                baseline.owner !== current.owner
+                    ? [{ op: 'replace' as const, path: ['owner'], value: current.owner }]
+                    : undefined
+            ),
         });
 
         world.addSystem(inboundMultiplayerSystem);

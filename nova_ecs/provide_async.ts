@@ -30,7 +30,7 @@ export type ProvideAsyncArgs<Data, Args extends readonly ArgTypes[]> =
 export function ProvideAsync<Data, Args extends readonly ArgTypes[]>({ name, provided, update, factory, args, before, after, onError, dispose }: ProvideAsyncArgs<Data, Args>) {
     const updateEvents = [...update ?? []].map(component => ChangeEvents.get(component));
 
-    return new AsyncSystem({
+    const system = new AsyncSystem({
         name,
         events: [StepEvent, ...updateEvents],
         before, after,
@@ -97,16 +97,20 @@ export function ProvideAsync<Data, Args extends readonly ArgTypes[]>({ name, pro
                     dispose?.(providedValue);
                 }
             } catch (e) {
+                if (originalDataForProvider.get(uuid) === runningSymbol) {
+                    asyncProviderData.get(name)?.delete(uuid);
+                }
                 (onError ?? console.warn)(e);
             } finally {
                 if (originalDataForProvider.get(uuid) === runningSymbol) {
-                    // Set this on the draft so it gets applied after the async system
-                    // runs and applies the changes that were made.
-                    asyncProviderData.get(name)?.delete(uuid);
+                    originalDataForProvider.delete(uuid);
                 }
             }
         }
     });
+    system.query.stepExcludeComponent = provided;
+    system.query.stepHasPendingWork = () => system.pendingPatchUuids.size > 0;
+    return system;
 }
 
 export function originalIfDraft<T>(val: T): T {

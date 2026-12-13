@@ -60,6 +60,12 @@ export const CloakDeviceProvider = new System({
     args: [OutfitsStateComponent, GameDataResource, GetEntity] as const,
     step(outfits, gameData, entity) {
         const rawOutfits = isDraft(outfits) ? (original(outfits) ?? outfits) : outfits;
+        if (rawOutfits.size === 0) {
+            if (entity.components.has(CloakDeviceComponent)) {
+                entity.components.delete(CloakDeviceComponent);
+            }
+            return;
+        }
         let canCloak = false;
         for (const [id, { count }] of rawOutfits) {
             if (count <= 0) continue;

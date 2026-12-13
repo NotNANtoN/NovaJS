@@ -26,6 +26,7 @@ import { AdvanceNetworkPlaybackSystem, MovementPlaybackComponent, NetworkReceive
 import { ProvideAsync } from "nova_ecs/provide_async";
 import { Query } from "nova_ecs/query";
 import { System } from 'nova_ecs/system';
+import { SingletonComponent } from 'nova_ecs/world';
 import * as SAT from "sat";
 import { v4 } from 'uuid';
 import { FactoryQueue } from '../common/factory_queue';
@@ -393,33 +394,39 @@ const ProjectileLifespanSystem = new System({
     },
 });
 
+const GuidanceTrackQuery = new Query([
+    MovementStateComponent,
+    Optional(RemoteMovementPresentationComponent),
+    MultiplayerData,
+    Optional(GuidanceTargetTrackComponent),
+    GetEntity,
+] as const);
+
 export const RecordGuidanceTrackSystem = new System({
     name: 'RecordGuidanceTrackSystem',
     // Only replicated entities (ships, asteroids) are guidance or hit-rewind
-    // targets. Recording every projectile each frame was pure overhead.
-    args: [MovementStateComponent,
-        Optional(RemoteMovementPresentationComponent),
-        MultiplayerData, TimeResource, PlatformResource,
-        GetEntity] as const,
+    // targets. Batch in a single singleton loop to avoid per-entity ECS dispatch.
+    args: [GuidanceTrackQuery, TimeResource, PlatformResource, SingletonComponent] as const,
     after: [MovementSystem, RemoteMovementPresentationSystem],
-    step(movement, presentation, multiplayer, time, platform, entity) {
-        if (presentation) {
-            return;
-        }
-        if (platform === 'node' && multiplayer.owner !== 'server') {
-            return;
-        }
-        let track = entity.components.get(GuidanceTargetTrackComponent);
-        if (!track) {
-            // Skip stationary entities that have never moved (e.g. planets) once stationary.
-            if (movement.velocity.x === 0 && movement.velocity.y === 0
-                && movement.accelerating === 0 && movement.turning === 0) {
-                return;
+    step(targets, time, platform) {
+        const isNode = platform === 'node';
+        const now = time.time;
+        for (let i = 0; i < targets.length; i++) {
+            const row = targets[i];
+            if (row[1]) continue; // skip RemoteMovementPresentation
+            if (isNode && row[2].owner !== 'server') continue;
+            const movement = row[0];
+            let track = row[3];
+            if (!track) {
+                if (movement.velocity.x === 0 && movement.velocity.y === 0
+                    && movement.accelerating === 0 && movement.turning === 0) {
+                    continue;
+                }
+                track = { snapshots: [] };
+                row[4].components.set(GuidanceTargetTrackComponent, track);
             }
-            track = { snapshots: [] };
-            entity.components.set(GuidanceTargetTrackComponent, track);
+            queueGuidanceTargetSnapshot(track, movement, now);
         }
-        queueGuidanceTargetSnapshot(track, movement, time.time);
     },
 });
 

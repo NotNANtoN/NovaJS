@@ -121,7 +121,18 @@ export const TargetPlugin: Plugin = {
     build(world) {
         const deltaMaker = world.resources.get(DeltaResource);
         assert(deltaMaker, 'Expected delta maker resource to exist');
-        deltaMaker.addComponent(TargetComponent, { componentType: Target });
+        deltaMaker.addComponent(TargetComponent, {
+            componentType: Target,
+            snapshotValue: d => ({ target: d.target }),
+            isSnapshotDirty: (a, b) => a.target !== b.target,
+            getDelta: (a, b) => {
+                if (a.target === b.target) return undefined;
+                if (b.target === undefined) {
+                    return [{ op: 'replace' as const, path: ['target'], value: undefined }];
+                }
+                return [{ op: 'replace' as const, path: ['target'], value: b.target }];
+            },
+        });
         world.addComponent(TargetComponent);
         world.addSystem(TargetIndexProvider);
         world.addSystem(ChooseTargetSystem);

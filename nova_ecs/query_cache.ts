@@ -28,6 +28,7 @@ export interface QueryCacheEntry<Args extends readonly ArgTypes[] = readonly Arg
         entities?: Iterable<Entity>,
         event?: readonly [EcsEvent<unknown>, unknown],
     }): QueryResults<Query<Args>>;
+    getStepResult(stepEventTuple: readonly [EcsEvent<unknown>, unknown]): QueryResults<Query<Args>>;
 }
 
 class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes[]> {
@@ -276,15 +277,23 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
         if (cacheStep && event?.[0] !== DeleteEvent) {
             // Fast path: rebuild wrappedResult in place without allocating intermediate arrays
             const out = this.wrappedResult;
+            const hasPending = this.query.stepHasPendingWork?.() === true;
+            const excludeComp = (event?.[0] === StepEvent && !hasPending)
+                ? this.query.stepExcludeComponent
+                : undefined;
             let outIdx = 0;
             for (const entity of this.entities.values()) {
+                if (excludeComp !== undefined
+                    && entity.components.get(excludeComp) !== undefined) {
+                    continue;
+                }
                 const row = this.buildArgsForEntity(entity, event, true);
                 if (row !== MISSING_ARG) {
                     out[outIdx++] = row;
                 }
             }
             out.length = outIdx;
-            this.resultValid = true;
+            this.resultValid = !hasPending;
             return out;
         }
 
@@ -312,6 +321,34 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
         return queryResults;
     }
 
+    getStepResult(stepEventTuple: readonly [EcsEvent<unknown>, unknown]): QueryResults<Query<Args>> {
+        if (this.resultValid
+            && this.query.stepHasPendingWork?.() !== true
+            && this.query.queries.length === 0) {
+            return this.wrappedResult;
+        }
+        if (this.valid) {
+            return this.wrappedResult;
+        }
+        const out = this.wrappedResult;
+        const hasPending = this.query.stepHasPendingWork?.() === true;
+        const excludeComp = !hasPending ? this.query.stepExcludeComponent : undefined;
+        let outIdx = 0;
+        for (const entity of this.entities.values()) {
+            if (excludeComp !== undefined
+                && entity.components.get(excludeComp) !== undefined) {
+                continue;
+            }
+            const row = this.buildArgsForEntity(entity, stepEventTuple, true);
+            if (row !== MISSING_ARG) {
+                out[outIdx++] = row;
+            }
+        }
+        out.length = outIdx;
+        this.resultValid = !hasPending;
+        return out;
+    }
+
     clearStepCache() {
         this.entityResults.clear();
         this.resultValid = false;
@@ -319,7 +356,7 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
     }
 
     get valid() {
-        if (!this.resultValid) {
+        if (!this.resultValid || this.query.stepHasPendingWork?.() === true) {
             return false;
         }
         if (this.query.queries.length > 0) {
@@ -346,6 +383,10 @@ class CachelessQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTy
     }
 
     unsubscribe = () => { };
+
+    getStepResult(stepEventTuple: readonly [EcsEvent<unknown>, unknown]): QueryResults<Query<Args>> {
+        return this.getResult({ event: stepEventTuple });
+    }
 
     getResultForEntity(entity: Entity,
         event?: readonly [EcsEvent<unknown>, unknown]): Either<undefined, ArgsToData<Args>> {

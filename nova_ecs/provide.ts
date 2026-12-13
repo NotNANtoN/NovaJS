@@ -22,7 +22,7 @@ type ProvideArgs<Data, Args extends readonly ArgTypes[]> =
 export function Provide<Data, Args extends readonly ArgTypes[]>({ name, provided, update, factory, args, before, after }: ProvideArgs<Data, Args>) {
     const updateEvents = [...update ?? []].map(component => ChangeEvents.get(component));
 
-    return new System({
+    const system = new System({
         name,
         events: [StepEvent, ...updateEvents],
         before, after,
@@ -39,6 +39,8 @@ export function Provide<Data, Args extends readonly ArgTypes[]>({ name, provided
             entity.components.set(provided, providedValue);
         }
     });
+    system.query.stepExcludeComponent = provided;
+    return system;
 }
 
 // Keeps track of whether entity change events are being re-emitted into

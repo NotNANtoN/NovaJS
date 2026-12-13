@@ -1,9 +1,10 @@
+import { isDraft } from 'immer';
 import * as t from 'io-ts';
 import { Entities } from '../arg_types';
 import { EntityMap } from '../entity_map';
 import { Component } from '../component';
 import { Angle, AngleType } from '../datatypes/angle';
-import { BOUNDARY, Position, PositionType } from '../datatypes/position';
+import { BOUNDARY, Position, PositionType, wrapCoordinate } from '../datatypes/position';
 import { Vector, VectorLike, VectorType } from '../datatypes/vector';
 import { Entity } from '../entity';
 import { Optional } from '../optional';
@@ -397,9 +398,121 @@ export interface RemoteMovementPresentation {
 export const RemoteMovementPresentationComponent =
     new Component<RemoteMovementPresentation>('RemoteMovementPresentation');
 
+const GUIDANCE_RING_CAPACITY = 64;
+const GUIDANCE_RING_MASK = GUIDANCE_RING_CAPACITY - 1;
+const GUIDANCE_RING_STRIDE = 9; // [serverTime, px, py, vx, vy, rot, turning, accel, targetSpeed]
+const GUIDANCE_RING_HISTORY_MS = 4000;
+
+export interface GuidanceRingBuffer {
+    readonly data: Float64Array;
+    readonly seq: Float64Array;
+    readonly flags: Uint8Array; // bit 0 = turnBack, bit 1 = hasTargetSpeed, bit 2 = turnToIsAngle
+    readonly turnToAngle: Float64Array;
+    readonly turnToRef: Array<string | null | undefined>;
+    head: number;
+    count: number;
+}
+
+function createGuidanceRingBuffer(): GuidanceRingBuffer {
+    const seq = new Float64Array(GUIDANCE_RING_CAPACITY);
+    seq.fill(NaN);
+    return {
+        data: new Float64Array(GUIDANCE_RING_CAPACITY * GUIDANCE_RING_STRIDE),
+        seq,
+        flags: new Uint8Array(GUIDANCE_RING_CAPACITY),
+        turnToAngle: new Float64Array(GUIDANCE_RING_CAPACITY),
+        turnToRef: new Array<string | null | undefined>(GUIDANCE_RING_CAPACITY),
+        head: 0,
+        count: 0,
+    };
+}
+
+function writeRingSlot(
+    ring: GuidanceRingBuffer,
+    slot: number,
+    state: MovementState,
+    serverTime: number,
+    sequence?: number,
+): void {
+    const base = slot * GUIDANCE_RING_STRIDE;
+    const d = ring.data;
+    d[base] = serverTime;
+    d[base + 1] = state.position.x;
+    d[base + 2] = state.position.y;
+    d[base + 3] = state.velocity.x;
+    d[base + 4] = state.velocity.y;
+    d[base + 5] = state.rotation.angle;
+    d[base + 6] = state.turning;
+    d[base + 7] = state.accelerating;
+    let f = state.turnBack ? 1 : 0;
+    if (state.targetSpeed !== undefined) {
+        f |= 2;
+        d[base + 8] = state.targetSpeed;
+    } else {
+        d[base + 8] = 0;
+    }
+    if (state.turnTo instanceof Angle) {
+        f |= 4;
+        ring.turnToAngle[slot] = state.turnTo.angle;
+        ring.turnToRef[slot] = undefined;
+    } else {
+        ring.turnToRef[slot] = state.turnTo;
+    }
+    ring.flags[slot] = f;
+    ring.seq[slot] = sequence === undefined ? NaN : sequence;
+}
+
+function readRingSlotState(ring: GuidanceRingBuffer, slot: number): MovementState {
+    const base = slot * GUIDANCE_RING_STRIDE;
+    const d = ring.data;
+    const f = ring.flags[slot];
+    const state: MovementState = {
+        position: new Position(d[base + 1], d[base + 2]),
+        velocity: new Vector(d[base + 3], d[base + 4]),
+        rotation: new Angle(d[base + 5]),
+        turning: d[base + 6],
+        turnBack: (f & 1) !== 0,
+        accelerating: d[base + 7],
+    };
+    if ((f & 4) !== 0) {
+        state.turnTo = new Angle(ring.turnToAngle[slot]);
+    } else if (ring.turnToRef[slot] !== undefined) {
+        state.turnTo = ring.turnToRef[slot];
+    }
+    if ((f & 2) !== 0) {
+        state.targetSpeed = d[base + 8];
+    }
+    return state;
+}
+
 export interface GuidanceTargetTrack {
     snapshots: MovementSnapshot[];
+    ring?: GuidanceRingBuffer;
     clock?: PeerClock;
+}
+
+export function clearGuidanceTargetTrack(track: GuidanceTargetTrack): void {
+    track.snapshots = [];
+    if (track.ring) {
+        track.ring.head = 0;
+        track.ring.count = 0;
+    }
+}
+
+export function shiftGuidanceTargetTrackTime(track: GuidanceTargetTrack, offset: number): void {
+    if (track.snapshots.length > 0) {
+        track.snapshots = track.snapshots.map(snapshot => ({
+            ...snapshot, serverTime: snapshot.serverTime + offset,
+        }));
+    }
+    const ring = track.ring;
+    if (ring && ring.count > 0) {
+        const d = ring.data;
+        for (let i = 0; i < ring.count; i++) {
+            const slot = (ring.head + i) & GUIDANCE_RING_MASK;
+            d[slot * GUIDANCE_RING_STRIDE] += offset;
+        }
+    }
 }
 
 export const GuidanceTargetTrackComponent =
@@ -455,11 +568,7 @@ export function copyMovementStateInto(dst: MovementState, src: MovementState): v
     } else {
         dst.turnTo = src.turnTo;
     }
-    if (src.targetSpeed === undefined) {
-        delete dst.targetSpeed;
-    } else {
-        dst.targetSpeed = src.targetSpeed;
-    }
+    dst.targetSpeed = src.targetSpeed;
 }
 
 export function queueRemoteMovementSnapshot(
@@ -530,6 +639,23 @@ export function queueRemoteMovementSnapshot(
     }
 }
 
+function flushRingToSnapshots(track: GuidanceTargetTrack): void {
+    const ring = track.ring;
+    if (!ring || ring.count === 0) return;
+    const snapshots = track.snapshots;
+    for (let i = 0; i < ring.count; i++) {
+        const slot = (ring.head + i) & GUIDANCE_RING_MASK;
+        const seqVal = ring.seq[slot];
+        snapshots.push({
+            state: readRingSlotState(ring, slot),
+            serverTime: ring.data[slot * GUIDANCE_RING_STRIDE],
+            sequence: Number.isNaN(seqVal) ? undefined : seqVal,
+        });
+    }
+    ring.head = 0;
+    ring.count = 0;
+}
+
 export function queueGuidanceTargetSnapshot(
     track: GuidanceTargetTrack,
     state: MovementState,
@@ -537,19 +663,53 @@ export function queueGuidanceTargetSnapshot(
     sequence?: number,
 ): void {
     const snapshots = track.snapshots;
+    if (snapshots.length === 0) {
+        let ring = track.ring;
+        if (!ring) {
+            ring = createGuidanceRingBuffer();
+            track.ring = ring;
+        }
+        if (ring.count === 0) {
+            ring.head = 0;
+            ring.count = 1;
+            writeRingSlot(ring, 0, state, serverTime, sequence);
+            return;
+        }
+        const lastSlot = (ring.head + ring.count - 1) & GUIDANCE_RING_MASK;
+        const lastTime = ring.data[lastSlot * GUIDANCE_RING_STRIDE];
+        const lastSeq = ring.seq[lastSlot];
+        const inOrder = serverTime > lastTime
+            && (sequence === undefined || Number.isNaN(lastSeq) || sequence > lastSeq);
+        if (inOrder) {
+            const cutoff = serverTime - GUIDANCE_RING_HISTORY_MS;
+            while (ring.count > 0 && ring.data[ring.head * GUIDANCE_RING_STRIDE] <= cutoff) {
+                ring.head = (ring.head + 1) & GUIDANCE_RING_MASK;
+                ring.count--;
+            }
+            if (ring.count === GUIDANCE_RING_CAPACITY) {
+                ring.head = (ring.head + 1) & GUIDANCE_RING_MASK;
+                ring.count--;
+            }
+            const writeSlot = (ring.head + ring.count) & GUIDANCE_RING_MASK;
+            writeRingSlot(ring, writeSlot, state, serverTime, sequence);
+            ring.count++;
+            return;
+        }
+        // Rare out-of-order / duplicate packet: materialize into snapshots and sort.
+        flushRingToSnapshots(track);
+    }
+
     const last = snapshots.length > 0 ? snapshots[snapshots.length - 1] : undefined;
     if (!last || (serverTime > last.serverTime
         && (sequence === undefined || last.sequence === undefined
             || sequence > last.sequence))) {
-        // Common in-order append (every frame for local recording): avoid
-        // sort/scan/filter and recycle expired snapshots in-place.
         let drop = 0;
-        const cutoff = serverTime - 4000;
+        const cutoff = serverTime - GUIDANCE_RING_HISTORY_MS;
         while (drop < snapshots.length && snapshots[drop].serverTime <= cutoff) {
             drop++;
         }
-        if (snapshots.length - drop >= 64) {
-            drop = snapshots.length - 63;
+        if (snapshots.length - drop >= GUIDANCE_RING_CAPACITY) {
+            drop = snapshots.length - (GUIDANCE_RING_CAPACITY - 1);
         }
         let snapshot: MovementSnapshot;
         if (drop > 0) {
@@ -604,7 +764,7 @@ export function queueGuidanceTargetSnapshot(
             latestServerTime = snapshots[i].serverTime;
         }
     }
-    const minTime = latestServerTime - 4000;
+    const minTime = latestServerTime - GUIDANCE_RING_HISTORY_MS;
     let write = 0;
     for (let i = 0; i < snapshots.length; i++) {
         if (snapshots[i].serverTime > minTime) {
@@ -612,8 +772,8 @@ export function queueGuidanceTargetSnapshot(
         }
     }
     snapshots.length = write;
-    if (snapshots.length > 64) {
-        snapshots.splice(0, snapshots.length - 64);
+    if (snapshots.length > GUIDANCE_RING_CAPACITY) {
+        snapshots.splice(0, snapshots.length - GUIDANCE_RING_CAPACITY);
     }
 }
 
@@ -785,6 +945,96 @@ const DEFAULT_GUIDANCE_PHYSICS: MovementPhysics = {
     movementType: MovementType.INERTIAL,
 };
 
+function sampleGuidanceRing(
+    ring: GuidanceRingBuffer,
+    clockOffset: number,
+    atTime: number,
+    physics: MovementPhysics,
+    entities: EntityMap,
+): MovementState | undefined {
+    const count = ring.count;
+    if (count === 0) {
+        return undefined;
+    }
+    const renderTime = atTime - clockOffset;
+    const d = ring.data;
+    const head = ring.head;
+
+    // Binary search for first index i in [0, count) with serverTime >= renderTime.
+    let lo = 0;
+    let hi = count;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const slot = (head + mid) & GUIDANCE_RING_MASK;
+        if (d[slot * GUIDANCE_RING_STRIDE] < renderTime) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    if (lo === 0) {
+        return readRingSlotState(ring, head);
+    }
+    if (lo < count) {
+        const beforeSlot = (head + lo - 1) & GUIDANCE_RING_MASK;
+        const afterSlot = (head + lo) & GUIDANCE_RING_MASK;
+        const beforeBase = beforeSlot * GUIDANCE_RING_STRIDE;
+        const afterBase = afterSlot * GUIDANCE_RING_STRIDE;
+        const beforeTime = d[beforeBase];
+        const afterTime = d[afterBase];
+        const span = afterTime - beforeTime;
+        const amount = span <= 0 ? 1
+            : Math.max(0, Math.min(1, (renderTime - beforeTime) / span));
+        const dx = shortestWrappedDelta(d[beforeBase + 1], d[afterBase + 1]);
+        const dy = shortestWrappedDelta(d[beforeBase + 2], d[afterBase + 2]);
+        if (dx * dx + dy * dy > 900 * 900) {
+            return readRingSlotState(ring, afterSlot);
+        }
+        const inverse = 1 - amount;
+        const rotationDelta = wrapAngleDiff(d[beforeBase + 5], d[afterBase + 5]);
+        const discreteSlot = amount < 1 ? beforeSlot : afterSlot;
+        const discreteBase = discreteSlot * GUIDANCE_RING_STRIDE;
+        const discreteFlags = ring.flags[discreteSlot];
+        const beforeHasTs = (ring.flags[beforeSlot] & 2) !== 0;
+        const afterHasTs = (ring.flags[afterSlot] & 2) !== 0;
+        const result: MovementState = {
+            position: new Position(
+                d[beforeBase + 1] + dx * amount,
+                d[beforeBase + 2] + dy * amount,
+            ),
+            velocity: new Vector(
+                d[beforeBase + 3] * inverse + d[afterBase + 3] * amount,
+                d[beforeBase + 4] * inverse + d[afterBase + 4] * amount,
+            ),
+            rotation: new Angle(d[beforeBase + 5] + rotationDelta * amount),
+            turning: d[discreteBase + 6],
+            turnBack: (discreteFlags & 1) !== 0,
+            accelerating: d[discreteBase + 7],
+        };
+        if ((discreteFlags & 4) !== 0) {
+            result.turnTo = new Angle(ring.turnToAngle[discreteSlot]);
+        } else if (ring.turnToRef[discreteSlot] !== undefined) {
+            result.turnTo = ring.turnToRef[discreteSlot];
+        }
+        if (beforeHasTs && afterHasTs) {
+            result.targetSpeed = d[beforeBase + 8] * inverse + d[afterBase + 8] * amount;
+        } else if ((discreteFlags & 2) !== 0) {
+            result.targetSpeed = d[discreteBase + 8];
+        }
+        return result;
+    }
+
+    const latestSlot = (head + count - 1) & GUIDANCE_RING_MASK;
+    const latestTime = d[latestSlot * GUIDANCE_RING_STRIDE];
+    const extrapolationMs = Math.min(
+        REMOTE_MAX_EXTRAPOLATION_MS,
+        Math.max(0, renderTime - latestTime),
+    );
+    return advanceMovementStateInPlace(
+        readRingSlotState(ring, latestSlot), physics, extrapolationMs / 1000, entities);
+}
+
 export function sampleGuidanceTarget(
     targetEntity: Entity,
     atTime: number,
@@ -795,8 +1045,13 @@ export function sampleGuidanceTarget(
         ?? DEFAULT_GUIDANCE_PHYSICS;
     // Guidance needs older history than the low-latency visual buffer retains.
     const track = targetEntity.components.get(GuidanceTargetTrackComponent);
-    if (track?.snapshots.length) {
-        return sampleRemoteMovement(track, atTime, physics, entities);
+    if (track) {
+        if (track.ring && track.ring.count > 0) {
+            return sampleGuidanceRing(track.ring, track.clock?.offset ?? 0, atTime, physics, entities);
+        }
+        if (track.snapshots.length > 0) {
+            return sampleRemoteMovement(track, atTime, physics, entities);
+        }
     }
     const presentation = targetEntity.components
         .get(RemoteMovementPresentationComponent);
@@ -853,6 +1108,147 @@ export const MovementSystem = new System({
     after: [TimeSystem, NetworkReceivePhase, AdvanceNetworkPlaybackSystem],
 });
 
+function wrapAngle(val: number): number {
+    if (val >= -Math.PI && val < Math.PI) {
+        return val;
+    }
+    val = ((val % TWO_PI) + TWO_PI) % TWO_PI;
+    if (val >= Math.PI) {
+        val -= TWO_PI;
+    }
+    return val;
+}
+
+const IMMER_STATE = Symbol.for('immer-state');
+
+function setPositionInPlace(state: MovementState, x: number, y: number): void {
+    const wx = wrapCoordinate(x);
+    const wy = wrapCoordinate(y);
+    if (!(state as unknown as Record<symbol, unknown>)[IMMER_STATE]
+        && !(state.position as unknown as Record<symbol, unknown>)[IMMER_STATE]) {
+        (state.position as { x: number; y: number }).x = wx;
+        (state.position as { x: number; y: number }).y = wy;
+    } else {
+        state.position = new Position(wx, wy);
+    }
+}
+
+function setVelocityInPlace(state: MovementState, x: number, y: number): void {
+    if (!(state as unknown as Record<symbol, unknown>)[IMMER_STATE]
+        && !(state.velocity as unknown as Record<symbol, unknown>)[IMMER_STATE]) {
+        (state.velocity as { x: number; y: number }).x = x;
+        (state.velocity as { x: number; y: number }).y = y;
+    } else {
+        state.velocity = new Vector(x, y);
+    }
+}
+
+function setRotationInPlace(state: MovementState, angle: number): void {
+    const wa = wrapAngle(angle);
+    if (!(state as unknown as Record<symbol, unknown>)[IMMER_STATE]
+        && !(state.rotation as unknown as Record<symbol, unknown>)[IMMER_STATE]) {
+        (state.rotation as { angle: number }).angle = wa;
+    } else {
+        state.rotation = new Angle(wa);
+    }
+}
+
+function interpolateMovementStateInto(
+    dst: MovementState,
+    before: MovementState,
+    after: MovementState,
+    amount: number,
+): void {
+    const dx = shortestWrappedDelta(before.position.x, after.position.x);
+    const dy = shortestWrappedDelta(before.position.y, after.position.y);
+    if (dx * dx + dy * dy > 900 * 900) {
+        copyMovementStateInto(dst, after);
+        return;
+    }
+    const inverse = 1 - amount;
+    const rotationDelta = wrapAngleDiff(before.rotation.angle, after.rotation.angle);
+    const discrete = amount < 1 ? before : after;
+    (dst.position as { x: number; y: number }).x = wrapCoordinate(before.position.x + dx * amount);
+    (dst.position as { x: number; y: number }).y = wrapCoordinate(before.position.y + dy * amount);
+    (dst.velocity as { x: number; y: number }).x = before.velocity.x * inverse + after.velocity.x * amount;
+    (dst.velocity as { x: number; y: number }).y = before.velocity.y * inverse + after.velocity.y * amount;
+    (dst.rotation as { angle: number }).angle = wrapAngle(before.rotation.angle + rotationDelta * amount);
+    dst.turning = discrete.turning;
+    dst.turnBack = discrete.turnBack;
+    dst.accelerating = discrete.accelerating;
+    dst.turnTo = discrete.turnTo;
+    dst.targetSpeed = before.targetSpeed === undefined || after.targetSpeed === undefined
+        ? discrete.targetSpeed
+        : before.targetSpeed * inverse + after.targetSpeed * amount;
+}
+
+function sampleRemoteMovementInto(
+    dst: MovementState,
+    presentation: RemoteMovementPresentation,
+    renderTime: number,
+    physics: MovementPhysics,
+    entities: EntityMap,
+): boolean {
+    const snapshots = presentation.snapshots;
+    renderTime -= presentation.clock?.offset ?? 0;
+    const len = snapshots.length;
+    if (len === 0) {
+        return false;
+    }
+    let afterIndex = -1;
+    for (let i = 0; i < len; i++) {
+        if (snapshots[i].serverTime >= renderTime) {
+            afterIndex = i;
+            break;
+        }
+    }
+    if (afterIndex === 0) {
+        copyMovementStateInto(dst, snapshots[0].state);
+        return true;
+    }
+    if (afterIndex > 0) {
+        const before = snapshots[afterIndex - 1];
+        const after = snapshots[afterIndex];
+        const span = after.serverTime - before.serverTime;
+        const amount = span <= 0 ? 1
+            : Math.max(0, Math.min(1, (renderTime - before.serverTime) / span));
+        interpolateMovementStateInto(dst, before.state, after.state, amount);
+        return true;
+    }
+    const latest = snapshots[len - 1];
+    const extrapolationMs = Math.min(
+        REMOTE_MAX_EXTRAPOLATION_MS,
+        Math.max(0, renderTime - latest.serverTime),
+    );
+    copyMovementStateInto(dst, latest.state);
+    if (extrapolationMs > 0) {
+        advanceMovementStateInPlace(dst, physics, extrapolationMs / 1000, entities);
+    }
+    return true;
+}
+
+const remoteSampleScratch: MovementState = {
+    position: new Position(0, 0),
+    velocity: new Vector(0, 0),
+    rotation: new Angle(0),
+    turning: 0,
+    turnBack: false,
+    accelerating: 0,
+    turnTo: undefined,
+    targetSpeed: undefined,
+};
+
+const remoteExpectedScratch: MovementState = {
+    position: new Position(0, 0),
+    velocity: new Vector(0, 0),
+    rotation: new Angle(0),
+    turning: 0,
+    turnBack: false,
+    accelerating: 0,
+    turnTo: undefined,
+    targetSpeed: undefined,
+};
+
 export const RemoteMovementPresentationSystem = new System({
     name: 'RemoteMovementPresentationSystem',
     args: [MovementStateComponent, MovementPhysicsComponent,
@@ -875,11 +1271,12 @@ export const RemoteMovementPresentationSystem = new System({
             ? renderTime - offset
             : Math.max(previousSourceTime, Math.min(renderTime - offset,
                 previousSourceTime + localElapsed * (presentation.clock?.rate ?? 1) * 1.1));
-        const sampled = sampleRemoteMovement(
-            presentation, sourceRenderTime + offset, physics, entities);
-        if (!sampled) {
+        if (!sampleRemoteMovementInto(
+            remoteSampleScratch, presentation, sourceRenderTime + offset, physics, entities,
+        )) {
             return;
         }
+        const sampled = remoteSampleScratch;
         const snapshots = presentation.snapshots;
         const latest = snapshots.length > 0 ? snapshots[snapshots.length - 1] : undefined;
         const isExtrapolating = Boolean(latest && sourceRenderTime > latest.serverTime);
@@ -897,17 +1294,19 @@ export const RemoteMovementPresentationSystem = new System({
             && (presentation.presentedRevision !== presentation.revision
                 || presentation.lastClockOffset !== presentation.clock?.offset
                 || exitedExtrapolation)) {
-            const lastRendered = copyMovementState(presentation.lastSample);
+            copyMovementStateInto(remoteExpectedScratch, presentation.lastSample);
             if (prevCorrX !== 0 || prevCorrY !== 0) {
-                lastRendered.position = new Position(
-                    lastRendered.position.x + prevCorrX,
-                    lastRendered.position.y + prevCorrY,
-                );
+                (remoteExpectedScratch.position as { x: number; y: number }).x = wrapCoordinate(
+                    remoteExpectedScratch.position.x + prevCorrX);
+                (remoteExpectedScratch.position as { x: number; y: number }).y = wrapCoordinate(
+                    remoteExpectedScratch.position.y + prevCorrY);
             }
             if (prevRotCorrection !== 0) {
-                lastRendered.rotation = new Angle(lastRendered.rotation.angle + prevRotCorrection);
+                (remoteExpectedScratch.rotation as { angle: number }).angle = wrapAngle(
+                    remoteExpectedScratch.rotation.angle + prevRotCorrection);
             }
-            const expected = advanceMovementStateInPlace(lastRendered, physics, elapsed / 1000, entities);
+            const expected = advanceMovementStateInPlace(
+                remoteExpectedScratch, physics, elapsed / 1000, entities);
             const errX = shortestWrappedDelta(sampled.position.x, expected.position.x);
             const errY = shortestWrappedDelta(sampled.position.y, expected.position.y);
             if (errX * errX + errY * errY < 256 * 256) {
@@ -939,18 +1338,20 @@ export const RemoteMovementPresentationSystem = new System({
         presentation.lastSourceRenderTime = sourceRenderTime;
         presentation.lastClockOffset = presentation.clock?.offset;
         presentation.presentedRevision = presentation.revision;
-        presentation.positionCorrection = (corrX === 0 && corrY === 0)
-            ? ZERO_CORRECTION
-            : new Vector(corrX, corrY);
+        if (corrX === 0 && corrY === 0) {
+            presentation.positionCorrection = ZERO_CORRECTION;
+        } else if (prevCorr && prevCorr !== ZERO_CORRECTION) {
+            (prevCorr as { x: number; y: number }).x = corrX;
+            (prevCorr as { x: number; y: number }).y = corrY;
+        } else {
+            presentation.positionCorrection = new Vector(corrX, corrY);
+        }
         presentation.rotationCorrection = rotationCorrection;
         presentation.wasExtrapolating = isExtrapolating;
-        state.position = (corrX === 0 && corrY === 0)
-            ? sampled.position
-            : new Position(sampled.position.x + corrX, sampled.position.y + corrY);
-        state.velocity = sampled.velocity;
-        state.rotation = rotationCorrection === 0
-            ? sampled.rotation
-            : new Angle(sampled.rotation.angle + rotationCorrection);
+
+        setPositionInPlace(state, sampled.position.x + corrX, sampled.position.y + corrY);
+        setVelocityInPlace(state, sampled.velocity.x, sampled.velocity.y);
+        setRotationInPlace(state, sampled.rotation.angle + rotationCorrection);
         if (network) {
             network.sampledEntities++;
             if (isExtrapolating) {
@@ -960,7 +1361,15 @@ export const RemoteMovementPresentationSystem = new System({
         state.turning = sampled.turning;
         state.turnBack = sampled.turnBack;
         state.accelerating = sampled.accelerating;
-        state.turnTo = sampled.turnTo;
+        if (sampled.turnTo instanceof Angle) {
+            if (state.turnTo instanceof Angle && !isDraft(state.turnTo)) {
+                (state.turnTo as { angle: number }).angle = sampled.turnTo.angle;
+            } else {
+                state.turnTo = new Angle(sampled.turnTo.angle);
+            }
+        } else {
+            state.turnTo = sampled.turnTo;
+        }
         state.targetSpeed = sampled.targetSpeed;
 
         // Keep one snapshot before the render cursor so the next frame can
@@ -984,38 +1393,39 @@ function inertialControls(state: MovementState, physics: MovementPhysics,
     handleTurning(state, physics, time, entities);
 
     const dt = time.delta_s;
-    const vx = state.velocity.x;
-    const vy = state.velocity.y;
+    let vx = state.velocity.x;
+    let vy = state.velocity.y;
     const maxV = physics.maxVelocity;
 
-    // Acceleration: scalar math avoids intermediate vector allocations
+    // Acceleration: in-place scalar math avoids intermediate vector allocations
     if (state.accelerating > 0) {
         const theta = state.rotation.angle;
         const dV = state.accelerating * physics.acceleration * dt;
-        const newVx = vx + Math.sin(theta) * dV;
-        const newVy = vy - Math.cos(theta) * dV;
-        const speedSq = newVx * newVx + newVy * newVy;
+        vx += Math.sin(theta) * dV;
+        vy -= Math.cos(theta) * dV;
+        const speedSq = vx * vx + vy * vy;
         if (speedSq > maxV * maxV && maxV > 0) {
             const ratio = maxV / Math.sqrt(speedSq);
-            state.velocity = new Vector(newVx * ratio, newVy * ratio);
-        } else {
-            state.velocity = new Vector(newVx, newVy);
+            vx *= ratio;
+            vy *= ratio;
         }
+        setVelocityInPlace(state, vx, vy);
     } else if (maxV >= 0) {
         const speedSq = vx * vx + vy * vy;
         if (speedSq > maxV * maxV && speedSq > 0) {
             const ratio = maxV / Math.sqrt(speedSq);
-            state.velocity = new Vector(vx * ratio, vy * ratio);
+            vx *= ratio;
+            vy *= ratio;
+            setVelocityInPlace(state, vx, vy);
         }
     }
 
-    // Velocity -> Position (skip allocation when stationary)
-    const fvx = state.velocity.x;
-    const fvy = state.velocity.y;
-    if (fvx !== 0 || fvy !== 0) {
-        state.position = new Position(
-            state.position.x + fvx * dt,
-            state.position.y + fvy * dt,
+    // Velocity -> Position (in-place wrapped update, zero allocations)
+    if (vx !== 0 || vy !== 0) {
+        setPositionInPlace(
+            state,
+            state.position.x + vx * dt,
+            state.position.y + vy * dt,
         );
     }
 }
@@ -1036,26 +1446,28 @@ function inertialessControls(state: MovementState, physics: MovementPhysics,
     const theta = state.rotation.angle;
     const targetVx = Math.sin(theta) * state.targetSpeed;
     const targetVy = -Math.cos(theta) * state.targetSpeed;
-    const curVx = state.velocity.x;
-    const curVy = state.velocity.y;
-    if (curVx !== targetVx || curVy !== targetVy) {
+    let vx = state.velocity.x;
+    let vy = state.velocity.y;
+    if (vx !== targetVx || vy !== targetVy) {
         const maxDelta = physics.acceleration * dt * 2;
-        const diffX = targetVx - curVx;
-        const diffY = targetVy - curVy;
+        const diffX = targetVx - vx;
+        const diffY = targetVy - vy;
         const diffSq = diffX * diffX + diffY * diffY;
         if (diffSq < maxDelta ** 1.2) {
-            state.velocity = new Vector(targetVx, targetVy);
+            vx = targetVx;
+            vy = targetVy;
         } else {
             const scale = maxDelta / Math.sqrt(diffSq);
-            state.velocity = new Vector(curVx + diffX * scale, curVy + diffY * scale);
+            vx += diffX * scale;
+            vy += diffY * scale;
         }
+        setVelocityInPlace(state, vx, vy);
     }
-    const fvx = state.velocity.x;
-    const fvy = state.velocity.y;
-    if (fvx !== 0 || fvy !== 0) {
-        state.position = new Position(
-            state.position.x + fvx * dt,
-            state.position.y + fvy * dt,
+    if (vx !== 0 || vy !== 0) {
+        setPositionInPlace(
+            state,
+            state.position.x + vx * dt,
+            state.position.y + vy * dt,
         );
     }
 }
@@ -1094,7 +1506,8 @@ function handleTurning(state: MovementState, physics: MovementPhysics,
     }
 
     if (state.turning !== 0 && physics.turnRate !== 0) {
-        state.rotation = new Angle(
+        setRotationInPlace(
+            state,
             state.rotation.angle + state.turning * physics.turnRate * time.delta_s,
         );
     }
@@ -1120,7 +1533,11 @@ function turnToAngleRad(state: MovementState, physics: MovementPhysics,
     // If we would turn past the target direction, just go to the target direction.
     if (physics.turnRate * time.delta_s > Math.abs(diff)) {
         state.turning = 0;
-        state.rotation = targetObj ?? new Angle(targetRad);
+        if (targetObj !== undefined) {
+            setRotationInPlace(state, targetObj.angle);
+        } else {
+            setRotationInPlace(state, targetRad);
+        }
     } else if (diff > 0) {
         state.turning = 1;
     } else {
@@ -1151,7 +1568,27 @@ export const MovementPlugin: Plugin = {
         });
 
         deltaMaker.addComponent(MovementPhysicsComponent, {
-            componentType: MovementPhysics
+            componentType: MovementPhysics,
+            snapshotValue: d => ({
+                maxVelocity: d.maxVelocity,
+                turnRate: d.turnRate,
+                acceleration: d.acceleration,
+                movementType: d.movementType,
+            }),
+            isSnapshotDirty: (a, b) => (
+                a.maxVelocity !== b.maxVelocity
+                || a.turnRate !== b.turnRate
+                || a.acceleration !== b.acceleration
+                || a.movementType !== b.movementType
+            ),
+            getDelta: (a, b) => {
+                const patches: Array<{ op: 'replace'; path: [string]; value: number }> = [];
+                if (a.maxVelocity !== b.maxVelocity) patches.push({ op: 'replace', path: ['maxVelocity'], value: b.maxVelocity });
+                if (a.turnRate !== b.turnRate) patches.push({ op: 'replace', path: ['turnRate'], value: b.turnRate });
+                if (a.acceleration !== b.acceleration) patches.push({ op: 'replace', path: ['acceleration'], value: b.acceleration });
+                if (a.movementType !== b.movementType) patches.push({ op: 'replace', path: ['movementType'], value: b.movementType });
+                return patches.length > 0 ? patches : undefined;
+            },
         });
 
         world.addComponent(MovementPhysicsComponent);

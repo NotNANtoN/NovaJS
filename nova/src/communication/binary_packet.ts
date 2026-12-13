@@ -142,14 +142,25 @@ class BinaryWriter {
     readonly strings: string[] = [];
     readonly newSessionStrings: string[] = [];
     sessionReset = false;
+    private session?: BinaryPacketSession;
 
     constructor(
         initialCapacity = 512,
-        private readonly session?: BinaryPacketSession,
+        session?: BinaryPacketSession,
     ) {
         this.buffer = new ArrayBuffer(initialCapacity);
         this.view = new DataView(this.buffer);
         this.bytes = new Uint8Array(this.buffer);
+        this.reset(session);
+    }
+
+    reset(session?: BinaryPacketSession): void {
+        this.offset = 0;
+        this.session = session;
+        this.sessionReset = false;
+        if (this.stringIndices.size > 0) this.stringIndices.clear();
+        if (this.strings.length > 0) this.strings.length = 0;
+        if (this.newSessionStrings.length > 0) this.newSessionStrings.length = 0;
         if (session && session.txAliases.size >= MAX_SESSION_ALIASES) {
             session.resetTx();
             this.sessionReset = true;
@@ -189,8 +200,7 @@ class BinaryWriter {
 
     writeU8(value: number): void {
         this.ensure(1);
-        this.view.setUint8(this.offset, value & 0xff);
-        this.offset += 1;
+        this.bytes[this.offset++] = value & 0xff;
     }
 
     writeU16(value: number): void {
@@ -301,8 +311,38 @@ class BinaryWriter {
         this.offset += data.byteLength;
     }
 
+    writeUtf8String(value: string): void {
+        const len = value.length;
+        // Fast ASCII path avoids TextEncoder allocation for UUIDs and IDs.
+        let isAscii = true;
+        for (let i = 0; i < len; i++) {
+            if (value.charCodeAt(i) >= 0x80) {
+                isAscii = false;
+                break;
+            }
+        }
+        if (isAscii) {
+            this.writeVarUint(len);
+            this.ensure(len);
+            const b = this.bytes;
+            let off = this.offset;
+            for (let i = 0; i < len; i++) {
+                b[off++] = value.charCodeAt(i);
+            }
+            this.offset = off;
+            return;
+        }
+        const encoded = textEncoder.encode(value);
+        this.writeVarUint(encoded.byteLength);
+        this.writeRawBytes(encoded);
+    }
+
     writeStringRef(value: string): void {
         this.writeVarUint(this.internString(value));
+    }
+
+    subarray(): Uint8Array {
+        return this.bytes.subarray(0, this.offset);
     }
 
     finish(): Uint8Array {
@@ -310,13 +350,24 @@ class BinaryWriter {
     }
 }
 
+const pooledBodyWriter = new BinaryWriter(2048);
+const pooledFrameWriter = new BinaryWriter(2048);
+
 class BinaryReader {
-    private view: DataView;
-    private bytes: Uint8Array;
+    private view!: DataView;
+    private bytes!: Uint8Array;
     offset = 0;
     strings: readonly string[] = [];
 
-    constructor(data: ArrayBuffer | ArrayBufferView) {
+    constructor(data?: ArrayBuffer | ArrayBufferView) {
+        if (data !== undefined) {
+            this.reset(data);
+        }
+    }
+
+    reset(data: ArrayBuffer | ArrayBufferView): void {
+        this.offset = 0;
+        this.strings = [];
         if (ArrayBuffer.isView(data)) {
             this.bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
             this.view = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -327,9 +378,10 @@ class BinaryReader {
     }
 
     readU8(): number {
-        const v = this.view.getUint8(this.offset);
-        this.offset += 1;
-        return v;
+        if (this.offset >= this.bytes.byteLength) {
+            throw new RangeError('Unexpected end of packet');
+        }
+        return this.bytes[this.offset++];
     }
 
     readU16(): number {
@@ -479,21 +531,25 @@ function isPlainRecord(value: unknown): value is Record<string, any> {
 
 function isVec2(value: unknown): value is { x: number; y: number } {
     if (!isPlainRecord(value)) return false;
-    const keys = Object.keys(value);
-    return keys.length === 2 && typeof value.x === 'number' && typeof value.y === 'number';
+    if (typeof value.x !== 'number' || typeof value.y !== 'number') return false;
+    let count = 0;
+    for (const _k in value) count++;
+    return count === 2;
 }
 
 function isAngleObj(value: unknown): value is { angle: number } {
     if (!isPlainRecord(value)) return false;
-    const keys = Object.keys(value);
-    return keys.length === 1 && typeof value.angle === 'number';
+    if (typeof value.angle !== 'number') return false;
+    let count = 0;
+    for (const _k in value) count++;
+    return count === 1;
 }
 
 function isPlainMovementObject(value: unknown): value is Record<string, any> {
     if (!isPlainRecord(value)) {
         return false;
     }
-    for (const key of Object.keys(value)) {
+    for (const key in value) {
         if (
             key !== 'position'
             && key !== 'velocity'
@@ -507,32 +563,31 @@ function isPlainMovementObject(value: unknown): value is Record<string, any> {
             return false;
         }
     }
-    if ('position' in value && value.position !== undefined && !isVec2(value.position)) {
+    if (value.position !== undefined && !isVec2(value.position)) {
         return false;
     }
-    if ('velocity' in value && value.velocity !== undefined && !isVec2(value.velocity)) {
+    if (value.velocity !== undefined && !isVec2(value.velocity)) {
         return false;
     }
-    if ('rotation' in value && value.rotation !== undefined && !isAngleObj(value.rotation)) {
+    if (value.rotation !== undefined && !isAngleObj(value.rotation)) {
         return false;
     }
-    if ('turning' in value && value.turning !== undefined && typeof value.turning !== 'number') {
+    if (value.turning !== undefined && typeof value.turning !== 'number') {
         return false;
     }
-    if ('turnBack' in value && value.turnBack !== undefined && typeof value.turnBack !== 'boolean') {
+    if (value.turnBack !== undefined && typeof value.turnBack !== 'boolean') {
         return false;
     }
-    if ('accelerating' in value && value.accelerating !== undefined && typeof value.accelerating !== 'number') {
+    if (value.accelerating !== undefined && typeof value.accelerating !== 'number') {
         return false;
     }
-    if ('turnTo' in value && value.turnTo !== undefined && value.turnTo !== null) {
+    if (value.turnTo !== undefined && value.turnTo !== null) {
         if (typeof value.turnTo !== 'string' && !isAngleObj(value.turnTo)) {
             return false;
         }
     }
     if (
-        'targetSpeed' in value
-        && value.targetSpeed !== undefined
+        value.targetSpeed !== undefined
         && value.targetSpeed !== null
         && typeof value.targetSpeed !== 'number'
     ) {
@@ -847,7 +902,7 @@ function extractFastDeltas(deltaArray: unknown): {
         if (!isPlainRecord(entityDelta)) {
             return undefined;
         }
-        for (const key of Object.keys(entityDelta)) {
+        for (const key in entityDelta) {
             if (key !== 'componentStates' && key !== 'componentDeltas' && key !== 'removeComponents') {
                 return undefined;
             }
@@ -980,17 +1035,24 @@ function readCompactAngle(reader: BinaryReader): number {
     return mode === 1 ? reader.readVarInt() * 0.001 : reader.readF64();
 }
 
+const STANDARD_MOVEMENT_MASK =
+    MOVE_HAS_POSITION | MOVE_HAS_VELOCITY | MOVE_HAS_ROTATION
+    | MOVE_HAS_TURNING | MOVE_HAS_TURN_BACK | MOVE_HAS_ACCELERATING;
+
 function writeMovementObject(writer: BinaryWriter, m: Record<string, any>): void {
     let mask = 0;
     let mask2 = 0;
-    const hasPos = m.position !== undefined;
-    const hasVel = m.velocity !== undefined;
-    const hasRot = m.rotation !== undefined;
+    const pos = m.position;
+    const vel = m.velocity;
+    const rot = m.rotation;
+    const hasPos = pos !== undefined;
+    const hasVel = vel !== undefined;
+    const hasRot = rot !== undefined;
     const hasTurning = m.turning !== undefined;
     const hasTurnBack = m.turnBack !== undefined;
     const hasAcc = m.accelerating !== undefined;
-    const hasTurnTo = 'turnTo' in m && m.turnTo !== undefined;
-    const hasTargetSpeed = 'targetSpeed' in m && m.targetSpeed !== undefined;
+    const hasTurnTo = m.turnTo !== undefined;
+    const hasTargetSpeed = m.targetSpeed !== undefined;
 
     if (hasPos) mask |= MOVE_HAS_POSITION;
     if (hasVel) mask |= MOVE_HAS_VELOCITY;
@@ -1001,9 +1063,41 @@ function writeMovementObject(writer: BinaryWriter, m: Record<string, any>): void
     if (hasTurnTo) mask |= MOVE_HAS_TURN_TO;
     if (hasTargetSpeed) mask |= MOVE_HAS_TARGET_SPEED;
 
-    const qPos = hasPos && isExactQuarter(m.position.x) && isExactQuarter(m.position.y);
-    const qVel = hasVel && isExactTenth(m.velocity.x) && isExactTenth(m.velocity.y);
-    const qRot = hasRot && isExactMilliAngle(m.rotation.angle);
+    let qpx = 0, qpy = 0;
+    let qPos = false;
+    if (hasPos) {
+        const px = pos.x;
+        const py = pos.y;
+        if (Number.isFinite(px) && Number.isFinite(py) && !Object.is(px, -0) && !Object.is(py, -0)) {
+            qpx = Math.round(px * 4);
+            qpy = Math.round(py * 4);
+            qPos = qpx >= -0x3fffffff && qpx <= 0x3fffffff
+                && qpy >= -0x3fffffff && qpy <= 0x3fffffff
+                && Object.is(qpx * 0.25, px) && Object.is(qpy * 0.25, py);
+        }
+    }
+    let qvx = 0, qvy = 0;
+    let qVel = false;
+    if (hasVel) {
+        const vx = vel.x;
+        const vy = vel.y;
+        if (Number.isFinite(vx) && Number.isFinite(vy) && !Object.is(vx, -0) && !Object.is(vy, -0)) {
+            qvx = Math.round(vx / 0.1);
+            qvy = Math.round(vy / 0.1);
+            qVel = qvx >= -0x3fffffff && qvx <= 0x3fffffff
+                && qvy >= -0x3fffffff && qvy <= 0x3fffffff
+                && Object.is(qvx * 0.1, vx) && Object.is(qvy * 0.1, vy);
+        }
+    }
+    let qra = 0;
+    let qRot = false;
+    if (hasRot) {
+        const ra = rot.angle;
+        if (Number.isFinite(ra) && !Object.is(ra, -0)) {
+            qra = Math.round(ra / 0.001);
+            qRot = qra >= -32767 && qra <= 32767 && Object.is(qra * 0.001, ra);
+        }
+    }
     if (qPos) mask2 |= MOVE2_QUANTIZED_POS;
     if (qVel) mask2 |= MOVE2_QUANTIZED_VEL;
     if (qRot) mask2 |= MOVE2_QUANTIZED_ROT;
@@ -1030,27 +1124,27 @@ function writeMovementObject(writer: BinaryWriter, m: Record<string, any>): void
 
     if (hasPos) {
         if (qPos) {
-            writer.writeVarInt(Math.round(m.position.x * 4));
-            writer.writeVarInt(Math.round(m.position.y * 4));
+            writer.writeVarInt(qpx);
+            writer.writeVarInt(qpy);
         } else {
-            writer.writeF64(m.position.x);
-            writer.writeF64(m.position.y);
+            writer.writeF64(pos.x);
+            writer.writeF64(pos.y);
         }
     }
     if (hasVel) {
         if (qVel) {
-            writer.writeVarInt(Math.round(m.velocity.x / 0.1));
-            writer.writeVarInt(Math.round(m.velocity.y / 0.1));
+            writer.writeVarInt(qvx);
+            writer.writeVarInt(qvy);
         } else {
-            writer.writeF64(m.velocity.x);
-            writer.writeF64(m.velocity.y);
+            writer.writeF64(vel.x);
+            writer.writeF64(vel.y);
         }
     }
     if (hasRot) {
         if (qRot) {
-            writer.writeVarInt(Math.round(m.rotation.angle / 0.001));
+            writer.writeVarInt(qra);
         } else {
-            writer.writeF64(m.rotation.angle);
+            writer.writeF64(rot.angle);
         }
     }
     if (compactControls) {
@@ -1076,6 +1170,38 @@ function writeMovementObject(writer: BinaryWriter, m: Record<string, any>): void
 function readMovementObject(reader: BinaryReader): Record<string, any> {
     const mask = reader.readU8();
     const mask2 = reader.readU8();
+
+    // Fast monomorphic literal path for standard 6-field MovementState (99.9% of packets).
+    if (mask === STANDARD_MOVEMENT_MASK) {
+        const position = (mask2 & MOVE2_QUANTIZED_POS)
+            ? { x: reader.readVarInt() * 0.25, y: reader.readVarInt() * 0.25 }
+            : { x: reader.readF64(), y: reader.readF64() };
+        const velocity = (mask2 & MOVE2_QUANTIZED_VEL)
+            ? { x: reader.readVarInt() * 0.1, y: reader.readVarInt() * 0.1 }
+            : { x: reader.readF64(), y: reader.readF64() };
+        const rotation = (mask2 & MOVE2_QUANTIZED_ROT)
+            ? { angle: reader.readVarInt() * 0.001 }
+            : { angle: reader.readF64() };
+        let turning: number;
+        let accelerating: number;
+        if (mask2 & MOVE2_COMPACT_CONTROLS) {
+            const packed = reader.readU8();
+            turning = decodeSmallIntControl((packed >> 2) & 0x03);
+            accelerating = decodeSmallIntControl(packed & 0x03);
+        } else {
+            turning = reader.readF64();
+            accelerating = reader.readF64();
+        }
+        return {
+            position,
+            velocity,
+            rotation,
+            turning,
+            turnBack: (mask2 & MOVE2_TURN_BACK_VALUE) !== 0,
+            accelerating,
+        };
+    }
+
     const out: Record<string, any> = {};
 
     if (mask & MOVE_HAS_POSITION) {
@@ -1635,7 +1761,7 @@ function inspectFastEnvelope(socketMessage: SocketMessage): ParsedFastEnvelope |
     ) {
         return undefined;
     }
-    for (const k of Object.keys(commMsg)) {
+    for (const k in commMsg) {
         if (k !== 'type' && k !== 'message' && k !== 'source' && k !== 'destination') {
             return undefined;
         }
@@ -1655,21 +1781,23 @@ function inspectFastEnvelope(socketMessage: SocketMessage): ParsedFastEnvelope |
     if (typeof roomMsg.room !== 'string' || typeof roomMsg.message !== 'object' || roomMsg.message === null) {
         return undefined;
     }
-    for (const k of Object.keys(roomMsg)) {
+    for (const k in roomMsg) {
         if (k !== 'room' && k !== 'message' && roomMsg[k] !== undefined) {
             return undefined;
         }
     }
 
     const innerMsg = roomMsg.message as Record<string, any>;
-    const innerKeys = Object.keys(innerMsg).filter(k => innerMsg[k] !== undefined);
-    if (innerKeys.length === 0) {
-        return undefined;
-    }
-    for (const k of innerKeys) {
+    let innerKeyCount = 0;
+    for (const k in innerMsg) {
+        if (innerMsg[k] === undefined) continue;
         if (!ALLOWED_FAST_MESSAGE_KEYS.has(k)) {
             return undefined;
         }
+        innerKeyCount++;
+    }
+    if (innerKeyCount === 0) {
+        return undefined;
     }
 
     let deltaEntries: ExtractedEntityDelta[] = [];
@@ -1802,7 +1930,8 @@ export function tryEncodeFastBinaryPacket(
         return undefined;
     }
     const { commMsg, roomMsg, innerMsg, deltaEntries } = inspected;
-    const body = new BinaryWriter(512, session);
+    const body = pooledBodyWriter;
+    body.reset(session);
     const sentAt = typeof innerMsg.sentAt === 'number' ? innerMsg.sentAt : undefined;
 
     let flags1 = 0;
@@ -2012,30 +2141,29 @@ export function tryEncodeFastBinaryPacket(
         }
     }
 
-    const bodyBytes = body.finish();
-    const out = new BinaryWriter(32 + bodyBytes.byteLength);
+    const bodyBytes = body.subarray();
+    const out = pooledFrameWriter;
+    out.reset();
     out.writeU8(BINARY_PACKET_MAGIC);
     if (session) {
         out.writeU8(BINARY_PACKET_VERSION_SESSION);
         out.writeU8(body.sessionReset ? SESSION_FLAG_RESET : 0);
         out.writeVarUint(body.newSessionStrings.length);
-        for (const s of body.newSessionStrings) {
-            const encoded = textEncoder.encode(s);
-            out.writeVarUint(encoded.byteLength);
-            out.writeRawBytes(encoded);
+        for (let i = 0; i < body.newSessionStrings.length; i++) {
+            out.writeUtf8String(body.newSessionStrings[i]);
         }
     } else {
         out.writeU8(BINARY_PACKET_VERSION);
         out.writeVarUint(body.strings.length);
-        for (const s of body.strings) {
-            const encoded = textEncoder.encode(s);
-            out.writeVarUint(encoded.byteLength);
-            out.writeRawBytes(encoded);
+        for (let i = 0; i < body.strings.length; i++) {
+            out.writeUtf8String(body.strings[i]);
         }
     }
     out.writeRawBytes(bodyBytes);
     return out.finish();
 }
+
+const pooledReader = new BinaryReader();
 
 export function isBinaryPacket(data: unknown): data is ArrayBuffer | ArrayBufferView {
     let view: Uint8Array;
@@ -2057,7 +2185,8 @@ export function decodeFastBinaryPacket(
     session?: BinaryPacketSession,
 ): SocketMessage | undefined {
     try {
-        const reader = new BinaryReader(data);
+        const reader = pooledReader;
+        reader.reset(data);
         const magic = reader.readU8();
         const version = reader.readU8();
         if (magic !== BINARY_PACKET_MAGIC) {
@@ -2231,7 +2360,12 @@ export function decodeFastBinaryPacket(
                 if (!deltaUuids || sentAt === undefined) {
                     return undefined;
                 }
-                innerMsg.movementTimestamps = deltaUuids.map(uuid => [uuid, sentAt!]);
+                const tsLen = deltaUuids.length;
+                const ts: Array<[string, number]> = new Array(tsLen);
+                for (let i = 0; i < tsLen; i++) {
+                    ts[i] = [deltaUuids[i], sentAt!];
+                }
+                innerMsg.movementTimestamps = ts;
             } else if (flags2 & FLAG2_ALIGNED_MOVEMENT_TIMESTAMPS) {
                 if (!deltaUuids) return undefined;
                 const ts: Array<[string, number]> = new Array(deltaUuids.length);

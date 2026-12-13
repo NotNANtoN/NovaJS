@@ -69,6 +69,18 @@ export class Query<QueryArgs extends readonly ArgTypes[]
     readonly hasEventArg: boolean;
     readonly queries: Query[];
     readonly componentsBinSet: BinSet<UnknownComponent>;
+    /**
+     * Optional component whose non-undefined presence excludes an entity from
+     * cached StepEvent results (used by Provide / ProvideAsync so already-
+     * populated entities incur zero per-frame ECS cost while update events
+     * still run normally).
+     */
+    stepExcludeComponent?: Component<any>;
+    /**
+     * Optional O(1) predicate indicating pending deferred work (e.g. AsyncSystem
+     * patches) that must bypass `stepExcludeComponent` until flushed.
+     */
+    stepHasPendingWork?: () => boolean;
 
     constructor(readonly args: QueryArgs, readonly name?: string) {
         const modifiers = args.filter(arg => arg instanceof ArgModifier) as UnknownArgModifier[];

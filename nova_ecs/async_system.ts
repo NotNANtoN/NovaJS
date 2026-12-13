@@ -45,6 +45,8 @@ const OptionalStepEvent = Optional(StepEvent);
 
 export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly ArgTypes[]>
     extends System<[typeof AsyncSystemResource, typeof UUID, typeof OptionalStepEvent, ...StepArgTypes]> {
+    readonly pendingPatchUuids = new Set<string>();
+
     constructor(systemArgs: AsyncSystemArgs<StepArgTypes>) {
         const alwaysRunOnEvents = systemArgs.alwaysRunOnEvents ?? true;
         super({
@@ -79,6 +81,7 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                     }
                     (stepArgs as any)[Symbol.for('immer-state')] = false;
                     entityStatus.patches = [];
+                    this.pendingPatchUuids.delete(UUID);
                 }
                 if (willSkip || (canSkip && systemArgs.canSkipStep?.(...stepArgs))) {
                     entityStatus.running = false;
@@ -133,6 +136,7 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
 
                         if (shouldApply && patches.length > 0) {
                             entityStatus.patches.push(patches);
+                            this.pendingPatchUuids.add(UUID);
                         }
                     })
                     .finally(() => {

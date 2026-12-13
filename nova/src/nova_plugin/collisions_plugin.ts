@@ -17,6 +17,7 @@ import { Query } from "nova_ecs/query";
 import { Resource } from "nova_ecs/resource";
 import { System } from "nova_ecs/system";
 import { SingletonComponent } from "nova_ecs/world";
+import { WasmAabbBroadphase } from "nova_ecs/wasm_kernels";
 import { init as initNovaWasm, isInitialized as isNovaWasmInitialized, satBatch } from "../../../nova_wasm";
 import RBush, { BBox } from "rbush";
 import * as SAT from "sat";
@@ -76,20 +77,34 @@ function getPolygonBatchGeometry(hull: Hull): PolygonBatchGeometry | undefined {
     return geometry;
 }
 
-function makePairIndices(aCount: number, bCount: number): Uint32Array {
-    const pairs = new Uint32Array(aCount * bCount * 2);
-    for (let a = 0; a < aCount; a++) {
-        for (let b = 0; b < bCount; b++) {
-            const pairIndex = (a * bCount + b) * 2;
-            pairs[pairIndex] = a;
-            pairs[pairIndex + 1] = b;
+const pairIndicesCache = new Map<number, Uint32Array>();
+
+function getPairIndices(aCount: number, bCount: number): Uint32Array {
+    const key = (aCount << 12) | bCount;
+    let pairs = pairIndicesCache.get(key);
+    if (!pairs) {
+        pairs = new Uint32Array(aCount * bCount * 2);
+        for (let a = 0; a < aCount; a++) {
+            for (let b = 0; b < bCount; b++) {
+                const pairIndex = (a * bCount + b) * 2;
+                pairs[pairIndex] = a;
+                pairs[pairIndex + 1] = b;
+            }
+        }
+        if (pairIndicesCache.size < 256) {
+            pairIndicesCache.set(key, pairs);
         }
     }
     return pairs;
 }
 
-// Below this many shape-pair tests, the WASM call overhead (typed array
-// allocation + boundary crossing) exceeds the cost of the JS SAT tests.
+let satScratchPosA = new Float32Array(32);
+let satScratchRotA = new Float32Array(16);
+let satScratchPosB = new Float32Array(32);
+let satScratchRotB = new Float32Array(16);
+
+// Below this many shape-pair tests, the WASM call overhead (boundary crossing)
+// exceeds the cost of the JS SAT tests.
 const RUST_SAT_MIN_PAIRS = 4;
 
 function rustPolygonCollision(hull: Hull, other: Hull): boolean | undefined {
@@ -104,17 +119,27 @@ function rustPolygonCollision(hull: Hull, other: Hull): boolean | undefined {
         return undefined;
     }
 
-    const positions = new Float32Array(geometry.polygons.length * 2);
-    const rotations = new Float32Array(geometry.polygons.length);
-    for (let i = 0; i < geometry.polygons.length; i++) {
+    const lenA = geometry.polygons.length;
+    const lenB = otherGeometry.polygons.length;
+    if (satScratchRotA.length < lenA) {
+        satScratchPosA = new Float32Array(lenA * 2);
+        satScratchRotA = new Float32Array(lenA);
+    }
+    if (satScratchRotB.length < lenB) {
+        satScratchPosB = new Float32Array(lenB * 2);
+        satScratchRotB = new Float32Array(lenB);
+    }
+    const positions = satScratchPosA.subarray(0, lenA * 2);
+    const rotations = satScratchRotA.subarray(0, lenA);
+    for (let i = 0; i < lenA; i++) {
         positions[i * 2] = geometry.polygons[i].pos.x;
         positions[i * 2 + 1] = geometry.polygons[i].pos.y;
         rotations[i] = geometry.polygons[i].angle;
     }
 
-    const otherPositions = new Float32Array(otherGeometry.polygons.length * 2);
-    const otherRotations = new Float32Array(otherGeometry.polygons.length);
-    for (let i = 0; i < otherGeometry.polygons.length; i++) {
+    const otherPositions = satScratchPosB.subarray(0, lenB * 2);
+    const otherRotations = satScratchRotB.subarray(0, lenB);
+    for (let i = 0; i < lenB; i++) {
         otherPositions[i * 2] = otherGeometry.polygons[i].pos.x;
         otherPositions[i * 2 + 1] = otherGeometry.polygons[i].pos.y;
         otherRotations[i] = otherGeometry.polygons[i].angle;
@@ -130,12 +155,12 @@ function rustPolygonCollision(hull: Hull, other: Hull): boolean | undefined {
             otherGeometry.offsets,
             otherPositions,
             otherRotations,
-            makePairIndices(
-                geometry.polygons.length,
-                otherGeometry.polygons.length,
-            ),
+            getPairIndices(lenA, lenB),
         );
-        return results.some(result => result !== 0);
+        for (let i = 0; i < results.length; i++) {
+            if (results[i] !== 0) return true;
+        }
+        return false;
     } catch (_error) {
         // A failed WASM call must not disable the existing JS collision path.
         return undefined;
@@ -180,6 +205,8 @@ export abstract class Hull {
 }
 
 export class CompositeHull extends Hull {
+    private rawShapes: Shape[];
+    private shapesAngleDirty = false;
     private bboxShape: BBox;
     private rotatedBbox?: BBox;
     private cachedBbox?: BBox;
@@ -188,18 +215,43 @@ export class CompositeHull extends Hull {
     private cachedBboxY?: number;
     private wrappedAngle = 0;
     private wrappedPos = new SAT.Vector(0, 0);
-    constructor(readonly shapes: Shape[]) {
+    constructor(shapes: Shape[]) {
         super();
+        this.rawShapes = shapes;
         this.pos = new SAT.Vector(0, 0); // Set position on shapes
         this.bboxShape = getBoundingBox(shapes);
     }
 
+    get shapes(): Shape[] {
+        if (this.shapesAngleDirty) {
+            const angle = this.wrappedAngle;
+            const raw = this.rawShapes;
+            for (let i = 0; i < raw.length; i++) {
+                const shape = raw[i];
+                if ('setAngle' in shape) {
+                    shape.setAngle(angle);
+                }
+            }
+            this.shapesAngleDirty = false;
+        }
+        return this.rawShapes;
+    }
+
+    set shapes(shapes: Shape[]) {
+        this.rawShapes = shapes;
+        this.shapesAngleDirty = this.wrappedAngle !== 0;
+        this.bboxShape = getBoundingBox(shapes);
+        this.rotatedBbox = undefined;
+        this.cachedBbox = undefined;
+    }
+
     set pos(position: SAT.Vector) {
-        if (this.pos === position) {
+        if (this.wrappedPos === position) {
             return;
         }
-        for (const shape of this.shapes) {
-            shape.pos = position;
+        const raw = this.rawShapes;
+        for (let i = 0; i < raw.length; i++) {
+            raw[i].pos = position;
         }
         this.wrappedPos = position;
         this.cachedBbox = undefined;
@@ -213,30 +265,26 @@ export class CompositeHull extends Hull {
         if (angle === this.wrappedAngle) {
             return;
         }
-        for (const shape of this.shapes) {
-            if ('setAngle' in shape) {
-                shape.setAngle(angle);
-            }
-        }
         this.wrappedAngle = angle;
+        this.shapesAngleDirty = true;
         this.rotatedBbox = undefined;
         this.cachedBbox = undefined;
     }
     get angle() {
-        return this.wrappedAngle
+        return this.wrappedAngle;
     }
 
     get bbox() {
-        const angle = this.angle;
+        const angle = this.wrappedAngle;
         if (!this.rotatedBbox || this.cachedBboxAngle !== angle) {
             this.rotatedBbox = rotateAabb(this.bboxShape, angle);
             this.cachedBboxAngle = angle;
             this.cachedBbox = undefined;
         }
 
-        const { x, y } = this.pos;
+        const { x, y } = this.wrappedPos;
         if (!this.cachedBbox || this.cachedBboxX !== x || this.cachedBboxY !== y) {
-            this.cachedBbox = translateAabb(this.rotatedBbox, this.pos);
+            this.cachedBbox = translateAabb(this.rotatedBbox, this.wrappedPos);
             this.cachedBboxX = x;
             this.cachedBboxY = y;
         }
@@ -362,9 +410,30 @@ type RBushHitboxEntry = RBushBaseEntry & {
 
 type RBushEntry = RBushHurtboxEntry | RBushHitboxEntry;
 
+interface MovementStartStore {
+    indexById: Map<string, number>;
+    coords: Float64Array;
+    count: number;
+}
+
 export const RBushResource = new Resource<RBush<RBushEntry>>("RBushResource");
-const movementStarts = new WeakMap<RBush<RBushEntry>, Map<string, { x: number, y: number }>>();
+const movementStarts = new WeakMap<RBush<RBushEntry>, MovementStartStore>();
 const spawnedMovementStarts = new WeakMap<object, { x: number, y: number }>();
+const wasmBroadphase = new WasmAabbBroadphase(256, 256, 4096);
+const ZERO_VEC = { x: 0, y: 0 };
+
+function getMovementStartStore(tree: RBush<RBushEntry>): MovementStartStore {
+    let store = movementStarts.get(tree);
+    if (!store) {
+        store = {
+            indexById: new Map(),
+            coords: new Float64Array(512),
+            count: 0,
+        };
+        movementStarts.set(tree, store);
+    }
+    return store;
+}
 
 /**
  * Records the initial muzzle position for an entity spawned (and potentially
@@ -387,16 +456,28 @@ export const CaptureCollisionMovementSystem = new System({
     after: [TimeSystem],
     before: [MovementSystem],
     step(tree, time, movements) {
-        const starts = new Map<string, { x: number, y: number }>();
+        const store = getMovementStartStore(tree);
+        store.indexById.clear();
+        store.count = 0;
         // Never join separate ticks, pauses, or observer snapshot corrections.
         if (Number.isFinite(time.delta_s) && time.delta_s > 0) {
-            for (const [id, movement, presentation] of movements) {
-                if (!presentation) starts.set(id, {
-                    x: movement.position.x, y: movement.position.y,
-                });
+            const len = movements.length;
+            if (store.coords.length < len * 2) {
+                store.coords = new Float64Array(Math.max(len * 4, 512));
             }
+            const coords = store.coords;
+            let count = 0;
+            for (let i = 0; i < len; i++) {
+                const row = movements[i];
+                if (row[2]) continue; // skip RemoteMovementPresentation
+                store.indexById.set(row[0], count);
+                const pos = row[1].position;
+                coords[count * 2] = pos.x;
+                coords[count * 2 + 1] = pos.y;
+                count++;
+            }
+            store.count = count;
         }
-        movementStarts.set(tree, starts);
     },
 });
 
@@ -436,21 +517,30 @@ function translateAabb(bbox: BBox, { x, y }: { x: number, y: number }): BBox {
 }
 
 function rotateAabb(bbox: BBox, angle: number | Angle): BBox {
-    const points = [
-        new Vector(bbox.minX, bbox.minY).rotate(angle),
-        new Vector(bbox.minX, bbox.maxY).rotate(angle),
-        new Vector(bbox.maxX, bbox.minY).rotate(angle),
-        new Vector(bbox.maxX, bbox.maxY).rotate(angle),
-    ];
-
-    const x = points.map(v => v.x);
-    const y = points.map(v => v.y);
-
+    const rad = typeof angle === 'number' ? angle : angle.angle;
+    if (rad === 0) {
+        return { minX: bbox.minX, minY: bbox.minY, maxX: bbox.maxX, maxY: bbox.maxY };
+    }
+    const c = Math.cos(rad);
+    const s = Math.sin(rad);
+    const x0 = bbox.minX;
+    const x1 = bbox.maxX;
+    const y0 = bbox.minY;
+    const y1 = bbox.maxY;
+    // Vector.rotate: x' = x*cos - y*sin, y' = x*sin + y*cos
+    const rx0 = x0 * c - y0 * s;
+    const ry0 = x0 * s + y0 * c;
+    const rx1 = x0 * c - y1 * s;
+    const ry1 = x0 * s + y1 * c;
+    const rx2 = x1 * c - y0 * s;
+    const ry2 = x1 * s + y0 * c;
+    const rx3 = x1 * c - y1 * s;
+    const ry3 = x1 * s + y1 * c;
     return {
-        maxX: Math.max(...x),
-        maxY: Math.max(...y),
-        minX: Math.min(...x),
-        minY: Math.min(...y),
+        minX: Math.min(rx0, rx1, rx2, rx3),
+        minY: Math.min(ry0, ry1, ry2, ry3),
+        maxX: Math.max(rx0, rx1, rx2, rx3),
+        maxY: Math.max(ry0, ry1, ry2, ry3),
     };
 }
 
@@ -500,76 +590,253 @@ export const CollisionSystem = new System({
         Optional(PlatformResource), Optional(CommunicatorResource)] as const,
     step(rbush, hitboxColliders, hurtboxColliders, emitNow, time, entities, _singleton, platform, communicator) {
         const starts = movementStarts.get(rbush);
-        movementStarts.delete(rbush);
-        // Hulls and interaction components can be mutable or revocable drafts.
-        // Keep tree entries only for this invocation, never across ticks.
-        rbush.clear();
-        const hitboxEntries: RBushHitboxEntry[] = [];
-        const hurtboxEntries: RBushHurtboxEntry[] = [];
-        function makeEntry(type: RBushEntryType.hitbox, hull: Hull, uuid: string,
-            interaction: CollisionVulnerability,
-            movement: MovementState | undefined): RBushHitboxEntry;
-        function makeEntry(type: RBushEntryType.hurtbox, hull: Hull, uuid: string,
-            interaction: CollisionHitter,
-            movement: MovementState | undefined, projectile?: boolean): RBushHurtboxEntry;
-        function makeEntry(type: RBushEntryType, hull: Hull, uuid: string,
-            interaction: CollisionHitter | CollisionVulnerability,
-            movement: MovementState | undefined, projectile = false): RBushEntry {
-            let start = starts?.get(uuid);
-            if (!start) {
-                const entity = entities.get(uuid);
-                if (entity) {
-                    start = spawnedMovementStarts.get(entity);
-                    if (start) {
-                        spawnedMovementStarts.delete(entity);
-                    }
-                }
+        const hitCount = hitboxColliders.length;
+        const hurtCount = hurtboxColliders.length;
+        if (hitCount === 0 || hurtCount === 0) {
+            if (starts) {
+                starts.indexById.clear();
+                starts.count = 0;
             }
-            // Translate endpoint geometry by actual entity travel, not by the
-            // hull origin: an offset hull is not additional movement.
-            let displacement = start && movement
-                ? { x: movement.position.x - start.x, y: movement.position.y - start.y }
-                : { x: 0, y: 0 };
-            if (!Number.isFinite(displacement.x) || !Number.isFinite(displacement.y)
-                || Math.abs(displacement.x) >= BOUNDARY
-                || Math.abs(displacement.y) >= BOUNDARY) {
-                displacement = { x: 0, y: 0 };
-            }
-            const bbox = hull.bbox;
-            return {
-                ...(type === RBushEntryType.hitbox || projectile ? {
-                    minX: Math.min(bbox.minX, bbox.minX - displacement.x),
-                    minY: Math.min(bbox.minY, bbox.minY - displacement.y),
-                    maxX: Math.max(bbox.maxX, bbox.maxX - displacement.x),
-                    maxY: Math.max(bbox.maxY, bbox.maxY - displacement.y),
-                } : bbox),
-                uuid, hull, type, displacement, projectile,
-                position: {
-                    x: movement?.position.x ?? hull.pos.x,
-                    y: movement?.position.y ?? hull.pos.y,
-                },
-                ...('vulnerableTo' in interaction
-                    ? { vulnerability: interaction } : { hitter: interaction }),
-            } as RBushEntry;
-        }
-        for (const [hull, uuid, interaction, movement] of hitboxColliders) {
-            hitboxEntries.push(makeEntry(RBushEntryType.hitbox, hull, uuid, interaction, movement));
-        }
-        for (const [hull, uuid, interaction, projectile, movement, lag] of hurtboxColliders) {
-            const entry = makeEntry(RBushEntryType.hurtbox, hull, uuid, interaction, movement,
-                projectile !== undefined);
-            if (lag && lag.viewDelayMs > 0) {
-                // Targets may have moved since the shooter saw them.
-                entry.viewDelayMs = lag.viewDelayMs;
-                entry.minX -= LAG_COMPENSATION_SEARCH_MARGIN;
-                entry.minY -= LAG_COMPENSATION_SEARCH_MARGIN;
-                entry.maxX += LAG_COMPENSATION_SEARCH_MARGIN;
-                entry.maxY += LAG_COMPENSATION_SEARCH_MARGIN;
-            }
-            hurtboxEntries.push(entry);
+            return;
         }
 
-        // Check for collisions
+        const maxPairs = Math.max(4096, Math.min(65536, hitCount * hurtCount));
+        wasmBroadphase.ensureCapacity(hitCount, hurtCount, maxPairs);
+        const hitAabbs = wasmBroadphase.hitAabbs;
+        const hurtAabbs = wasmBroadphase.hurtAabbs;
+
+        const hitboxEntries: RBushHitboxEntry[] = new Array(hitCount);
+        const hurtboxEntries: RBushHurtboxEntry[] = new Array(hurtCount);
+
+        function resolveDisplacement(
+            uuid: string,
+            movement: MovementState | undefined,
+        ): { x: number; y: number } {
+            if (!movement) return ZERO_VEC;
+            let sx: number;
+            let sy: number;
+            const startIdx = starts?.indexById.get(uuid);
+            if (startIdx !== undefined) {
+                sx = starts!.coords[startIdx * 2];
+                sy = starts!.coords[startIdx * 2 + 1];
+            } else {
+                const entity = entities.get(uuid);
+                const spawned = entity ? spawnedMovementStarts.get(entity) : undefined;
+                if (!spawned) return ZERO_VEC;
+                spawnedMovementStarts.delete(entity!);
+                sx = spawned.x;
+                sy = spawned.y;
+            }
+            const dx = movement.position.x - sx;
+            const dy = movement.position.y - sy;
+            if (!Number.isFinite(dx) || !Number.isFinite(dy)
+                || Math.abs(dx) >= BOUNDARY
+                || Math.abs(dy) >= BOUNDARY
+                || (dx === 0 && dy === 0)) {
+                return ZERO_VEC;
+            }
+            return { x: dx, y: dy };
+        }
+
+        for (let i = 0; i < hitCount; i++) {
+            const [hull, uuid, vulnerability, movement] = hitboxColliders[i];
+            const displacement = resolveDisplacement(uuid, movement);
+            const bbox = hull.bbox;
+            const minX = displacement.x > 0 ? bbox.minX - displacement.x : bbox.minX;
+            const minY = displacement.y > 0 ? bbox.minY - displacement.y : bbox.minY;
+            const maxX = displacement.x < 0 ? bbox.maxX - displacement.x : bbox.maxX;
+            const maxY = displacement.y < 0 ? bbox.maxY - displacement.y : bbox.maxY;
+            const off = i << 2;
+            // Conservative 0.5px pad guarantees zero false negatives under f32 rounding.
+            hitAabbs[off] = minX - 0.5;
+            hitAabbs[off + 1] = minY - 0.5;
+            hitAabbs[off + 2] = maxX + 0.5;
+            hitAabbs[off + 3] = maxY + 0.5;
+            hitboxEntries[i] = {
+                minX, minY, maxX, maxY,
+                uuid, hull, type: RBushEntryType.hitbox,
+                displacement,
+                projectile: false,
+                position: movement ? movement.position : hull.pos,
+                vulnerability,
+            };
+        }
+
+        for (let i = 0; i < hurtCount; i++) {
+            const [hull, uuid, hitter, projectile, movement, lag] = hurtboxColliders[i];
+            const isProj = projectile !== undefined;
+            const displacement = resolveDisplacement(uuid, movement);
+            const bbox = hull.bbox;
+            let minX = isProj && displacement.x > 0 ? bbox.minX - displacement.x : bbox.minX;
+            let minY = isProj && displacement.y > 0 ? bbox.minY - displacement.y : bbox.minY;
+            let maxX = isProj && displacement.x < 0 ? bbox.maxX - displacement.x : bbox.maxX;
+            let maxY = isProj && displacement.y < 0 ? bbox.maxY - displacement.y : bbox.maxY;
+            let viewDelayMs: number | undefined;
+            if (lag && lag.viewDelayMs > 0) {
+                viewDelayMs = lag.viewDelayMs;
+                minX -= LAG_COMPENSATION_SEARCH_MARGIN;
+                minY -= LAG_COMPENSATION_SEARCH_MARGIN;
+                maxX += LAG_COMPENSATION_SEARCH_MARGIN;
+                maxY += LAG_COMPENSATION_SEARCH_MARGIN;
+            }
+            const off = i << 2;
+            hurtAabbs[off] = minX - 0.5;
+            hurtAabbs[off + 1] = minY - 0.5;
+            hurtAabbs[off + 2] = maxX + 0.5;
+            hurtAabbs[off + 3] = maxY + 0.5;
+            hurtboxEntries[i] = {
+                minX, minY, maxX, maxY,
+                uuid, hull, type: RBushEntryType.hurtbox,
+                displacement,
+                projectile: isProj,
+                position: movement ? movement.position : hull.pos,
+                hitter,
+                viewDelayMs,
+            };
+        }
+
+        if (starts) {
+            starts.indexById.clear();
+            starts.count = 0;
+        }
+
+        const pairCount = wasmBroadphase.run(hitCount, hurtCount);
+        if (pairCount === 0) {
+            return;
+        }
+
+        const outPairs = wasmBroadphase.outPairs;
+        const contacts: { entry: RBushHurtboxEntry, other: RBushHitboxEntry, time: number }[] = [];
+
+        // Cache per-hurtbox projectile metadata across multiple overlapping hitboxes.
+        let lastHurtIdx = -1;
+        let entryOwner: string | undefined;
+        let remoteLoggedProjectileOnBrowser = false;
+
+        for (let p = 0; p < pairCount; p++) {
+            const hurtIdx = outPairs[p << 1];
+            const hitIdx = outPairs[(p << 1) + 1];
+            const entry = hurtboxEntries[hurtIdx];
+            const other = hitboxEntries[hitIdx];
+            if (other.uuid === entry.uuid) {
+                continue;
+            }
+            if (hurtIdx !== lastHurtIdx) {
+                lastHurtIdx = hurtIdx;
+                if (entry.projectile) {
+                    const entryEntity = entities.get(entry.uuid);
+                    entryOwner = entryEntity?.components.get(OwnerComponent)?.owner;
+                    const logged = platform === 'browser'
+                        ? parseLoggedShotEntityId(entry.uuid)
+                        : undefined;
+                    remoteLoggedProjectileOnBrowser = Boolean(
+                        logged && (() => {
+                            const shooterOwner = entities.get(logged.source)
+                                ?.components.get(MultiplayerData)?.owner;
+                            return shooterOwner !== undefined && shooterOwner !== communicator?.uuid;
+                        })(),
+                    );
+                } else {
+                    entryOwner = undefined;
+                    remoteLoggedProjectileOnBrowser = false;
+                }
+            }
+
+            if (!aHitsB(entry.hitter, other.vulnerability)) {
+                continue;
+            }
+            if (entry.projectile) {
+                if (entryOwner !== undefined && other.uuid === entryOwner) {
+                    continue;
+                }
+                const otherEntity = entities.get(other.uuid);
+                if (
+                    entryOwner !== undefined
+                    && otherEntity?.components.get(OwnerComponent)?.owner === entryOwner
+                ) {
+                    continue;
+                }
+                // On the browser, remote-owned synchronized shots vs replicated
+                // ships/asteroids are resolved by the server via ShotImpactLog.
+                if (remoteLoggedProjectileOnBrowser && otherEntity?.components.has(MultiplayerData)) {
+                    continue;
+                }
+            }
+            let shift = ZERO_VEC;
+            let otherDisplacement = other.displacement;
+            const target = entry.viewDelayMs !== undefined && time
+                ? entities.get(other.uuid)
+                : undefined;
+            const rewind = target && time && entry.viewDelayMs !== undefined
+                ? rewindOffset(target, other.position, time.time - entry.viewDelayMs, entities)
+                : undefined;
+            if (rewind && time) {
+                const margin = entry.viewDelayMs !== undefined ? LAG_COMPENSATION_SEARCH_MARGIN : 0;
+                const rawMinX = entry.minX + margin - rewind.x;
+                const rawMaxX = entry.maxX - margin - rewind.x;
+                const rawMinY = entry.minY + margin - rewind.y;
+                const rawMaxY = entry.maxY - margin - rewind.y;
+                const rotPad = 48;
+                if (
+                    rawMaxX < other.minX - rotPad
+                    || rawMinX > other.maxX + rotPad
+                    || rawMaxY < other.minY - rotPad
+                    || rawMinY > other.maxY + rotPad
+                ) {
+                    continue;
+                }
+            }
+            const prevAngle = other.hull.angle;
+            const prevFrame = other.hull instanceof MultiFrameHull
+                ? other.hull.frame
+                : undefined;
+            let hullRewound = false;
+            if (rewind && time) {
+                // Move the shot by the inverse of the target's
+                // rewind, and treat the rewound target as still.
+                shift = { x: -rewind.x, y: -rewind.y };
+                otherDisplacement = ZERO_VEC;
+                let rewoundAngle = rewind.angle;
+                if (other.hull instanceof MultiFrameHull) {
+                    const animation = target?.components.get(AnimationComponent);
+                    let rewoundFrame = 0;
+                    if (animation) {
+                        ({ frame: rewoundFrame, angle: rewoundAngle } =
+                            getFrameFromMovement(animation, rewind.movement));
+                    }
+                    other.hull.frame = rewoundFrame;
+                }
+                other.hull.angle = rewoundAngle;
+                hullRewound = true;
+            }
+            const rewound = rewind !== undefined;
+            let contactTime: number | undefined;
+            try {
+                contactTime = entry.projectile
+                    ? sweptHullTime(entry.hull.shapes, other.hull.shapes,
+                        entry.displacement, otherDisplacement, shift)
+                    : rewound
+                        // Static overlap of a blast/beam with where the
+                        // shooter saw the target.
+                        ? sweptHullTime(entry.hull.shapes, other.hull.shapes,
+                            ZERO_VEC, ZERO_VEC, shift) === undefined
+                            ? undefined : 1
+                        : entry.hull.collides(other.hull) ? 1 : undefined;
+            } finally {
+                if (hullRewound) {
+                    if (prevFrame !== undefined && other.hull instanceof MultiFrameHull) {
+                        other.hull.frame = prevFrame;
+                    }
+                    other.hull.angle = prevAngle;
+                }
+            }
+            if (contactTime !== undefined) contacts.push({ entry, other, time: contactTime });
+        }
+
+        if (contacts.length === 0) {
+            return;
+        }
+
         const alreadyCollided = new Map<string, Set<string>>();
         function hasAlreadyCollided(a: string, b: string) {
             return alreadyCollided.get(a)?.has(b) || alreadyCollided.get(b)?.has(a);
@@ -583,148 +850,26 @@ export const CollisionSystem = new System({
             collisionsWith.add(b);
         }
 
-        const contacts: { entry: RBushEntry, other: RBushEntry, time: number }[] = [];
-        try {
-            // Only hitboxes are searched for; indexing hurtboxes wastes tree
-            // work, particularly with many projectiles in flight.
-            rbush.load(hitboxEntries);
-            for (const entry of hurtboxEntries) {
-                const maybeCollisions = rbush.search(entry);
-                if (maybeCollisions.length === 0) {
-                    continue;
-                }
-                const entryEntity = entry.projectile ? entities.get(entry.uuid) : undefined;
-                const entryOwner = entryEntity?.components.get(OwnerComponent)?.owner;
-                const logged = entry.projectile && platform === 'browser'
-                    ? parseLoggedShotEntityId(entry.uuid)
-                    : undefined;
-                const remoteLoggedProjectileOnBrowser = Boolean(
-                    logged && (() => {
-                        const shooterOwner = entities.get(logged.source)
-                            ?.components.get(MultiplayerData)?.owner;
-                        return shooterOwner !== undefined && shooterOwner !== communicator?.uuid;
-                    })(),
-                );
-
-                for (const other of maybeCollisions) {
-                    if (other.type !== RBushEntryType.hitbox || other.uuid === entry.uuid) {
-                        continue;
-                    }
-                    const hitter = entry.hitter;
-                    const vulnerability = (other as { vulnerability: CollisionVulnerability }).vulnerability;
-
-                    if (!aHitsB(hitter, vulnerability)) {
-                        continue;
-                    }
-                    if (entry.projectile) {
-                        if (entryOwner !== undefined && other.uuid === entryOwner) {
-                            continue;
-                        }
-                        const otherEntity = entities.get(other.uuid);
-                        if (
-                            entryOwner !== undefined
-                            && otherEntity?.components.get(OwnerComponent)?.owner === entryOwner
-                        ) {
-                            continue;
-                        }
-                        // On the browser, remote-owned synchronized shots vs replicated
-                        // ships/asteroids are resolved by the server via ShotImpactLog.
-                        if (remoteLoggedProjectileOnBrowser && otherEntity?.components.has(MultiplayerData)) {
-                            continue;
-                        }
-                    }
-                    let shift = { x: 0, y: 0 };
-                    let otherDisplacement = other.displacement;
-                    const target = entry.viewDelayMs !== undefined && time
-                        ? entities.get(other.uuid)
-                        : undefined;
-                    const rewind = target && time && entry.viewDelayMs !== undefined
-                        ? rewindOffset(target, other.position, time.time - entry.viewDelayMs, entities)
-                        : undefined;
-                    if (rewind && time) {
-                        const margin = entry.viewDelayMs !== undefined ? LAG_COMPENSATION_SEARCH_MARGIN : 0;
-                        const rawMinX = entry.minX + margin - rewind.x;
-                        const rawMaxX = entry.maxX - margin - rewind.x;
-                        const rawMinY = entry.minY + margin - rewind.y;
-                        const rawMaxY = entry.maxY - margin - rewind.y;
-                        const rotPad = 48;
-                        if (
-                            rawMaxX < other.minX - rotPad
-                            || rawMinX > other.maxX + rotPad
-                            || rawMaxY < other.minY - rotPad
-                            || rawMinY > other.maxY + rotPad
-                        ) {
-                            continue;
-                        }
-                    }
-                    const prevAngle = other.hull.angle;
-                    const prevFrame = other.hull instanceof MultiFrameHull
-                        ? other.hull.frame
-                        : undefined;
-                    let hullRewound = false;
-                    if (rewind && time) {
-                        // Move the shot by the inverse of the target's
-                        // rewind, and treat the rewound target as still.
-                        shift = { x: -rewind.x, y: -rewind.y };
-                        otherDisplacement = { x: 0, y: 0 };
-                        let rewoundAngle = rewind.angle;
-                        if (other.hull instanceof MultiFrameHull) {
-                            const animation = target?.components.get(AnimationComponent);
-                            let rewoundFrame = 0;
-                            if (animation) {
-                                ({ frame: rewoundFrame, angle: rewoundAngle } =
-                                    getFrameFromMovement(animation, rewind.movement));
-                            }
-                            other.hull.frame = rewoundFrame;
-                        }
-                        other.hull.angle = rewoundAngle;
-                        hullRewound = true;
-                    }
-                    const rewound = rewind !== undefined;
-                    let contactTime: number | undefined;
-                    try {
-                        contactTime = entry.projectile
-                            ? sweptHullTime(entry.hull.shapes, other.hull.shapes,
-                                entry.displacement, otherDisplacement, shift)
-                            : rewound
-                                // Static overlap of a blast/beam with where the
-                                // shooter saw the target.
-                                ? sweptHullTime(entry.hull.shapes, other.hull.shapes,
-                                    { x: 0, y: 0 }, { x: 0, y: 0 }, shift) === undefined
-                                    ? undefined : 1
-                                : entry.hull.collides(other.hull) ? 1 : undefined;
-                    } finally {
-                        if (hullRewound) {
-                            if (prevFrame !== undefined && other.hull instanceof MultiFrameHull) {
-                                other.hull.frame = prevFrame;
-                            }
-                            other.hull.angle = prevAngle;
-                        }
-                    }
-                    if (contactTime !== undefined) contacts.push({ entry, other, time: contactTime });
-                }
-            }
-            // Emit all candidates: ownership/proximity checks may reject the first.
-            // Queued UUID events for a consumed projectile are skipped by the ECS.
+        // Emit all candidates: ownership/proximity checks may reject the first.
+        // Queued UUID events for a consumed projectile are skipped by the ECS.
+        if (contacts.length > 1) {
             contacts.sort((a, b) => a.time - b.time
                 || a.entry.uuid.localeCompare(b.entry.uuid)
                 || a.other.uuid.localeCompare(b.other.uuid));
-            for (const { entry, other, time } of contacts) {
-                if (hasAlreadyCollided(entry.uuid, other.uuid)) continue;
-                recordCollision(entry.uuid, other.uuid);
-                const contact: SweptCollisionContact = { other: other.uuid, initiator: true };
-                if (entry.projectile && time < 1
-                    && (entry.displacement.x !== 0 || entry.displacement.y !== 0)) {
-                    contact.impactPosition = {
-                        x: entry.position.x - entry.displacement.x * (1 - time),
-                        y: entry.position.y - entry.displacement.y * (1 - time),
-                    };
-                }
-                emitNow(CollisionEvent, contact, [entry.uuid]);
-                emitNow(CollisionEvent, { other: entry.uuid, initiator: false }, [other.uuid]);
+        }
+        for (const { entry, other, time } of contacts) {
+            if (hasAlreadyCollided(entry.uuid, other.uuid)) continue;
+            recordCollision(entry.uuid, other.uuid);
+            const contact: SweptCollisionContact = { other: other.uuid, initiator: true };
+            if (entry.projectile && time < 1
+                && (entry.displacement.x !== 0 || entry.displacement.y !== 0)) {
+                contact.impactPosition = {
+                    x: entry.position.x - entry.displacement.x * (1 - time),
+                    y: entry.position.y - entry.displacement.y * (1 - time),
+                };
             }
-        } finally {
-            rbush.clear();
+            emitNow(CollisionEvent, contact, [entry.uuid]);
+            emitNow(CollisionEvent, { other: entry.uuid, initiator: false }, [other.uuid]);
         }
     }
 });

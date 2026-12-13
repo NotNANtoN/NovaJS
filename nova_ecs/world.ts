@@ -40,6 +40,7 @@ interface WorldEventsMap extends ReadonlyMap<UnknownEvent, SyncSubject<unknown>>
 interface BoundSystem {
     system: System;
     queryEntry: QueryCacheEntry;
+    arity: number;
 }
 
 function filterSystems(sortables: Sortable[]): System[] {
@@ -407,6 +408,7 @@ export class World {
                     bound.push({
                         system,
                         queryEntry: this.queries.get(system.query),
+                        arity: system.args.length,
                     });
                 }
             }
@@ -417,7 +419,8 @@ export class World {
 
     private runEvent(eventWithEntities: EcsEventWithEntities<unknown>) {
         const boundSystems = this.getSystemsForEvent(eventWithEntities.event);
-        if (boundSystems.length === 0) {
+        const sysCount = boundSystems.length;
+        if (sysCount === 0) {
             return;
         }
 
@@ -442,14 +445,46 @@ export class World {
         const event: readonly [UnknownEvent, unknown] = isStep
             ? (STEP_EVENT_TUPLE as unknown as readonly [UnknownEvent, unknown])
             : [eventWithEntities.event as UnknownEvent, eventWithEntities.data];
-        for (let s = 0; s < boundSystems.length; s++) {
-            const { system, queryEntry } = boundSystems[s];
-            const argList = queryEntry.getResult({ entities, event });
+        const useFastStep = isStep && entities === undefined;
+        for (let s = 0; s < sysCount; s++) {
+            const bound = boundSystems[s];
+            const argList = useFastStep
+                ? bound.queryEntry.getStepResult(event)
+                : bound.queryEntry.getResult({ entities, event });
             const len = argList.length;
             if (len === 0) continue;
-            const stepFn = system.step;
-            for (let i = 0; i < len; i++) {
-                stepFn(...argList[i]);
+            const stepFn = bound.system.step as (...a: unknown[]) => void;
+            switch (bound.arity) {
+                case 0:
+                    for (let i = 0; i < len; i++) stepFn();
+                    break;
+                case 1:
+                    for (let i = 0; i < len; i++) { const a = argList[i]; stepFn(a[0]); }
+                    break;
+                case 2:
+                    for (let i = 0; i < len; i++) { const a = argList[i]; stepFn(a[0], a[1]); }
+                    break;
+                case 3:
+                    for (let i = 0; i < len; i++) { const a = argList[i]; stepFn(a[0], a[1], a[2]); }
+                    break;
+                case 4:
+                    for (let i = 0; i < len; i++) { const a = argList[i]; stepFn(a[0], a[1], a[2], a[3]); }
+                    break;
+                case 5:
+                    for (let i = 0; i < len; i++) { const a = argList[i]; stepFn(a[0], a[1], a[2], a[3], a[4]); }
+                    break;
+                case 6:
+                    for (let i = 0; i < len; i++) { const a = argList[i]; stepFn(a[0], a[1], a[2], a[3], a[4], a[5]); }
+                    break;
+                case 7:
+                    for (let i = 0; i < len; i++) { const a = argList[i]; stepFn(a[0], a[1], a[2], a[3], a[4], a[5], a[6]); }
+                    break;
+                case 8:
+                    for (let i = 0; i < len; i++) { const a = argList[i]; stepFn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]); }
+                    break;
+                default:
+                    for (let i = 0; i < len; i++) stepFn(...argList[i]);
+                    break;
             }
         }
     }
