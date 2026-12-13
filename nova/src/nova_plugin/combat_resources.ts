@@ -7,7 +7,7 @@ import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { AmmoType, ammoOutfitIds } from 'novadatainterface/WeaponData';
 import { type CombatResources, CombatResourcesCodec, type PlayerState, PlayerStateComponent, type PlayerStorePort, createInitialPlayerState, toPersistentPlayerState } from './player_state';
 export { type CombatResources, CombatResourcesCodec } from './player_state';
-import { OutfitsState, OutfitsStateComponent } from './outfit_plugin';
+import { OutfitsState, OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
 import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
 import { ShipComponent, ShipType } from './ship_component';
 import { buyFuel, clampFuel, refuelsOnLanding } from './fuel';
@@ -448,7 +448,7 @@ export class CombatLedger {
         const state = (stored ?? (starting ? await starting.call(this.store) : createInitialPlayerState())) as PlayerState;
         const hull = await this.gameData.data.Ship.get(state.shipId);
         const saved = state.combatResources;
-        const stock = new Map(Object.entries(hull.outfits).map(([id, count]) => [id, { count }]));
+        const stock = outfitsStateFromRecord(hull.outfits);
         const encoded = stored?.ship?.components.find(([name]) => name === 'OutfitsStateComponent')?.[1];
         if (!saved && Array.isArray(encoded)) for (const entry of encoded) {
             if (Array.isArray(entry) && typeof entry[0] === 'string' && Count.is(entry[1]?.count)) {

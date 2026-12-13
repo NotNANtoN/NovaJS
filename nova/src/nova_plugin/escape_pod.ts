@@ -1,6 +1,6 @@
 import { OutfitData } from 'novadatainterface/OutfitData';
 import { ShipData } from 'novadatainterface/ShipData';
-import { OutfitsState } from './outfit_plugin';
+import { OutfitsState, outfitsStateFromRecord } from './outfit_plugin';
 import { PersistentPlayerState } from './player_state';
 
 export const BASIC_ESCAPE_POD_SHIP_ID = 'nova:128';
@@ -65,8 +65,7 @@ export function recoverPilotAfterEscapePod(
                 }
                 : { ...mission }),
         },
-        outfits: new Map(Object.entries(basicHull.outfits)
-            .map(([id, count]) => [id, { count }])),
+        outfits: outfitsStateFromRecord(basicHull.outfits),
     };
 }
 

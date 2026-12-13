@@ -16,7 +16,7 @@ import { Query } from 'nova_ecs/query';
 import { System } from 'nova_ecs/system';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { v4 as uuid } from 'uuid';
-import { resourceId } from '../common/resource_id';
+import { resourceId, sameResourceId as sameId } from '../common/resource_id';
 import { SingletonComponent } from 'nova_ecs/world';
 import { MissionData } from 'novadatainterface/MissionData';
 import { DudeData } from 'novadatainterface/DudeData';
@@ -108,11 +108,6 @@ const MissionPlayersQuery = new Query([
 const StellarTargetsQuery = new Query([
     UUID, MovementStateComponent, PlanetComponent,
 ] as const, 'MissionStellarTargets');
-
-function sameId(a: string | undefined, b: string): boolean {
-    return a !== undefined
-        && (a === b || a.replace(/^.*:/, '') === b.replace(/^.*:/, ''));
-}
 
 export function missionShipSystemForEntry(
     entry: ActiveMission,

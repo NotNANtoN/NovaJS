@@ -3,6 +3,7 @@ import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { PilotDirectoryEntry } from '../nova_plugin/player_state';
+import { bareResourceId } from '../common/resource_id';
 import { ClassicDialog } from './classic_dialog';
 
 const DIRECTORY_TITLE_FONT = {
@@ -113,7 +114,7 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
             this.onlineEntriesText.text = 'No other pilots detected in this sector.';
         } else {
             this.onlineEntriesText.text = online.map((p, idx) => {
-                const sys = p.currentSystem.replace(/^.*:/, '');
+                const sys = bareResourceId(p.currentSystem);
                 return `${idx + 1}. ${p.pilotName} [${p.shipName}] - In flight in System ${sys} (${p.kills} kills)`;
             }).slice(0, 5).join('\n');
             this.selectedSystem = online[0]?.currentSystem;
@@ -123,8 +124,8 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
             this.offlineEntriesText.text = 'No registered records found in local database.';
         } else {
             this.offlineEntriesText.text = offline.map(p => {
-                const planet = p.lastLandedPlanet ? p.lastLandedPlanet.replace(/^.*:/, '') : 'Deep Space';
-                const sys = p.lastLandedSystem ? p.lastLandedSystem.replace(/^.*:/, '') : p.currentSystem.replace(/^.*:/, '');
+                const planet = p.lastLandedPlanet ? bareResourceId(p.lastLandedPlanet) : 'Deep Space';
+                const sys = bareResourceId(p.lastLandedSystem || p.currentSystem);
                 return `• ${p.pilotName} [${p.shipName}] - Last docked at ${planet} (${sys})`;
             }).slice(0, 6).join('\n');
             if (!this.selectedSystem && offline[0]?.currentSystem) {

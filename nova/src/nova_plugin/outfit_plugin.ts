@@ -28,6 +28,20 @@ export type OutfitsState = t.TypeOf<typeof OutfitsState>;
 export const OutfitsStateComponent = new Component<OutfitsState>('OutfitsStateComponent');
 export const AppliedOutfitsComponent = new Component<{}>('AppliedOutfitsComponent');
 
+/** Build an OutfitsState map from a ShipData/serialized `{ [outfitId]: count }` record. */
+export function outfitsStateFromRecord(
+    outfits: Readonly<Record<string, number>> | undefined,
+): OutfitsState {
+    const state: OutfitsState = new Map();
+    if (!outfits) {
+        return state;
+    }
+    for (const [id, count] of Object.entries(outfits)) {
+        state.set(id, { count });
+    }
+    return state;
+}
+
 export function applyOutfitPhysics(basePhysics: ShipPhysics,
     outfits: Iterable<readonly [OutfitData, number /* count */]>) {
     return produce(basePhysics, (basePhysics) => {

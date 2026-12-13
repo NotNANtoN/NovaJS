@@ -17,19 +17,20 @@ import {
     getFreeSpace,
 } from './player_state';
 import { getOfferableMissions } from './mission_availability';
+import { bareResourceId } from '../common/resource_id';
 
 function fakeGameData(...missions: MissionData[]): GameDataInterface {
     const byId = new Map<string, MissionData>();
     for (const mission of missions) {
         byId.set(mission.id, mission);
-        byId.set(mission.id.replace(/^.*:/, ''), mission);
+        byId.set(bareResourceId(mission.id), mission);
     }
     return {
         data: {
             Mission: {
                 get: async (id: string) => {
                     const found = byId.get(id)
-                        ?? byId.get(id.replace(/^.*:/, ''));
+                        ?? byId.get(bareResourceId(id));
                     if (!found) {
                         throw new Error(`missing mission ${id}`);
                     }

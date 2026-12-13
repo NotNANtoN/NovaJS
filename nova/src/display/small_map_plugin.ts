@@ -1,4 +1,4 @@
-import { Entities, GetEntity, UUID } from "nova_ecs/arg_types";
+import { UUID } from "nova_ecs/arg_types";
 import { Optional } from "nova_ecs/optional";
 import { Plugin } from "nova_ecs/plugin";
 import { MovementStateComponent } from "nova_ecs/plugins/movement_plugin";

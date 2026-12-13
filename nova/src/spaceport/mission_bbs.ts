@@ -10,7 +10,7 @@ import { Entity } from 'nova_ecs/entity';
 import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
-import { resourceId } from '../common/resource_id';
+import { resourceId, sameResourceId as sameId } from '../common/resource_id';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import {
     acceptMission,
@@ -276,10 +276,6 @@ async function loadMissionCatalog(
 function firstBriefLine(mission: MissionData): string {
     const text = mission.quickBrief || mission.briefText || mission.offerText;
     return text.split(/\r?\n/, 1)[0] || 'Mission briefing unavailable.';
-}
-
-function sameId(a: string, b: string) {
-    return a === b || a.replace(/^.*:/, '') === b.replace(/^.*:/, '');
 }
 
 function planetName(
@@ -1245,8 +1241,7 @@ export abstract class MissionBoard extends Menu<Entity> {
         const ncb = this.ncbRuntime.setContext(this.input, state);
         ncb.onStartMission = (missionId: number) => {
             const target = this.offers.find(candidate =>
-                candidate.mission.id === resourceId(missionId)
-                || candidate.mission.id.replace(/^.*:/, '') === String(missionId));
+                sameId(candidate.mission.id, missionId));
             if (!target || !target.available) {
                 return;
             }

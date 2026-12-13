@@ -23,6 +23,7 @@ import {
     PlayerState,
     PlayerStateComponent,
 } from './player_state';
+import { bareResourceId } from '../common/resource_id';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { SoundEvent } from './sound_event';
 
@@ -47,7 +48,7 @@ function normalizeNcbIds(
     for (const id of ids) {
         normalized.add(id);
         if (typeof id === 'string') {
-            normalized.add(id.replace(/^.*:/, ''));
+            normalized.add(bareResourceId(id));
         }
     }
     return normalized;

@@ -7,6 +7,8 @@ import {
     MissionData,
 } from 'novadatainterface/MissionData';
 import { clampRandom } from '../common/random';
+import { fnv1a32 } from '../common/hash';
+import { bareResourceId, sameResourceId } from '../common/resource_id';
 
 export type ProceduralMissionType = 'cargo' | 'rush' | 'passenger' | 'bounty';
 
@@ -62,30 +64,13 @@ export interface ProceduralMissionInput {
     seed?: string;
 }
 
-function normalizedId(id: string): string {
-    return id.replace(/^.*:/, '');
-}
-
-function sameId(a: string, b: string): boolean {
-    return a === b || normalizedId(a) === normalizedId(b);
-}
-
-function hashString(value: string): number {
-    let hash = 2166136261;
-    for (let index = 0; index < value.length; index++) {
-        hash ^= value.charCodeAt(index);
-        hash = Math.imul(hash, 16777619);
-    }
-    return hash >>> 0;
-}
-
 /**
  * Small deterministic PRNG used for mission boards. Board generation is
  * intentionally a pure function of stellar, pilot/date and sorted catalogs,
  * so reopening a board cannot reroll it.
  */
 export function seededRandom(seed: string): () => number {
-    let value = hashString(seed) || 0x6d2b79f5;
+    let value = fnv1a32(seed) || 0x6d2b79f5;
     return () => {
         value = Math.imul(value ^ (value >>> 15), value | 1);
         value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
@@ -97,7 +82,7 @@ function systemForId(
     systems: readonly ProceduralSystem[],
     id: string,
 ): ProceduralSystem | undefined {
-    return systems.find(system => sameId(system.id, id));
+    return systems.find(system => sameResourceId(system.id, id));
 }
 
 /**
@@ -152,7 +137,7 @@ function planetSystemId(
         return systemForId(systems, planet.systemId)?.id;
     }
     return systems.find(system =>
-        system.planets?.some(planetId => sameId(planetId, planet.id)))?.id;
+        system.planets?.some(planetId => sameResourceId(planetId, planet.id)))?.id;
 }
 
 function destinationCandidates(input: ProceduralMissionInput) {
@@ -165,7 +150,7 @@ function destinationCandidates(input: ProceduralMissionInput) {
     }> = [];
     for (const planet of input.planets) {
         if (planet.inhabited === false
-            || (input.currentPlanetId && sameId(planet.id, input.currentPlanetId))) {
+            || (input.currentPlanetId && sameResourceId(planet.id, input.currentPlanetId))) {
             continue;
         }
         const systemId = planetSystemId(planet, input.systems);
@@ -175,7 +160,7 @@ function destinationCandidates(input: ProceduralMissionInput) {
         const distance = distances.get(systemId);
         if (distance !== undefined && distance >= 1 && distance <= 4) {
             const sys = systemForId(input.systems, systemId);
-            const systemName = sys?.name ?? systemId.replace(/^.*:/, '');
+            const systemName = sys?.name ?? bareResourceId(systemId);
             candidates.push({ planet, systemId, systemName, distance });
         }
     }
@@ -214,7 +199,7 @@ export function generateProceduralMissions(
 
     const count = 6 + Math.floor(clampRandom(random()) * 7);
     const freeSpace = Math.max(0, Math.floor(input.freeSpace ?? 0));
-    const boardSeed = hashString(seed).toString(16);
+    const boardSeed = fnv1a32(seed).toString(16);
     const offers: ProceduralMissionOffer[] = [];
 
     for (let index = 0; index < count; index++) {
@@ -251,7 +236,7 @@ export function generateProceduralMissions(
                 timeLimit: deadline,
                 shipGoal: 1,
                 shipCount: 1,
-                shipSyst: parseInt(candidate.systemId.replace(/^.*:/, ''), 10) || -6,
+                shipSyst: parseInt(bareResourceId(candidate.systemId), 10) || -6,
                 shipDude: outlawShip.dudeId,
                 shipBehav: 2,
                 canAbort: true,

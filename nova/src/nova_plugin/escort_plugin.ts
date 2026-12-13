@@ -3,7 +3,6 @@ import { ShipData } from 'novadatainterface/ShipData';
 import { Emit, Entities, GetEntity, GetWorld, UUID } from 'nova_ecs/arg_types';
 import { AsyncSystem } from 'nova_ecs/async_system';
 import { Position } from 'nova_ecs/datatypes/position';
-import { Vector } from 'nova_ecs/datatypes/vector';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { Component } from 'nova_ecs/component';
 import { Entity } from 'nova_ecs/entity';
@@ -24,7 +23,6 @@ import {
 import { System } from 'nova_ecs/system';
 import { v4 as uuid } from 'uuid';
 import { GameDataResource } from './game_data_resource';
-import { approachTarget } from './flight_controller';
 import { InitiateJumpEvent, JumpStateComponent } from './jump_plugin';
 import { ChooseRandomTargetComponent, FollowAI, makeNpc, ShootAllWeaponsAI, WanderComponent } from './npc_plugin';
 import { CommandedEscortComponent, GovtComponent, NpcAIComponent } from './npc_components';
@@ -33,12 +31,13 @@ import { TargetComponent } from './target_component';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import { DeathEvent, DisabledComponent, LastAttackerComponent } from './death_plugin';
 import { DestructionStartedComponent } from './destruction_state';
-import { OutfitsStateComponent } from './outfit_plugin';
 import { WeaponsStateComponent } from './weapons_state';
 import { ConquestBotComponent, isConquestMode, playerConquestFaction } from './conquest_config';
 import { ControlStateEvent } from './control_state_event';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
+import { fnv1aPercent } from '../common/hash';
+import { steerTowardPoint, stopShipControls, syncOutfitsStateComponent } from './ship_actions';
 import {
     EscortContract,
     EscortContractData,
@@ -65,15 +64,6 @@ export function isEscortOfferAvailable(
         && Math.floor(sample) < chance;
 }
 
-function hashSample(value: string): number {
-    let hash = 2166136261;
-    for (let index = 0; index < value.length; index++) {
-        hash ^= value.charCodeAt(index);
-        hash = Math.imul(hash, 16777619);
-    }
-    return (hash >>> 0) % 100;
-}
-
 /** Stable within a planet/day, different on the following retail day. */
 export function availableEscortOffers<T extends EscortOfferSource>(
     ships: readonly T[],
@@ -82,7 +72,7 @@ export function availableEscortOffers<T extends EscortOfferSource>(
 ): T[] {
     return ships.filter(ship => isEscortOfferAvailable(
         ship.hireRandom,
-        hashSample(`${planetId}:${Math.floor(gameDate)}:${ship.id}`),
+        fnv1aPercent(`${planetId}:${Math.floor(gameDate)}:${ship.id}`),
     ));
 }
 
@@ -318,12 +308,7 @@ export function makeHiredEscort(
 ) {
     const escort = makeNpc(shipData);
     escort.components.set(ShipDataComponent, shipData);
-    escort.components.set(
-        OutfitsStateComponent,
-        new Map(Object.entries(shipData.outfits ?? {}).map(
-            ([id, count]) => [id, { count }],
-        )),
-    );
+    syncOutfitsStateComponent(escort, shipData.outfits);
     escort.components.set(HiredEscortComponent, {
         ownerUuid,
         contractId,
@@ -520,9 +505,7 @@ const FollowEscortOwner = new System({
             entity.components.delete(HoldPositionComponent);
         }
         if (!owner) {
-            movement.accelerating = 0;
-            movement.turnTo = null;
-            movement.turnBack = false;
+            stopShipControls(movement);
             return;
         }
         if (ownerOrder?.mode === 'hold') {
@@ -534,18 +517,10 @@ const FollowEscortOwner = new System({
             if (!hold) {
                 entity.components.set(HoldPositionComponent, station);
             }
-            const command = approachTarget(
-                movement,
-                { position: new Position(station.x, station.y), velocity: new Vector(0, 0) },
-                physics,
-                { standoff: 0, tolerance: 15 },
-            );
-            movement.turnTo = command.turnTo;
-            movement.accelerating = command.accelerating;
-            movement.turnBack = command.turnBack;
-            if (command.turnTo === null && !command.turnBack) {
-                movement.turning = 0;
-            }
+            steerTowardPoint(movement, new Position(station.x, station.y), physics, {
+                tolerance: 15,
+                stopTurnWhenIdle: true,
+            });
             return;
         }
         if (combatTarget?.target) {
@@ -572,16 +547,12 @@ const FollowEscortOwner = new System({
             escort.slot,
             ownerOrder?.formationShape ?? 'wedge',
         );
-        const command = approachTarget(
-            movement,
-            { position: slotPosition, velocity: ownerMovement.velocity },
-            physics,
-            { standoff: 0, tolerance: 20 },
-        );
-        movement.turnTo = command.turnTo ?? (ownerMovement.rotation
-            ? new Angle(ownerMovement.rotation.angle) : null);
-        movement.accelerating = command.accelerating;
-        movement.turnBack = command.turnBack;
+        steerTowardPoint(movement, slotPosition, physics, {
+            velocity: ownerMovement.velocity,
+            tolerance: 20,
+            fallbackHeading: ownerMovement.rotation
+                ? new Angle(ownerMovement.rotation.angle) : null,
+        });
     },
 });
 

@@ -22,7 +22,7 @@ import {
     requestShipGrant,
 } from '../nova_plugin/combat_resources';
 import type { ShipGrantRequester } from '../nova_plugin/ncb_runtime';
-import type { OutfitsState } from '../nova_plugin/outfit_plugin';
+import { OutfitsState, outfitsStateFromRecord } from '../nova_plugin/outfit_plugin';
 import { PlayerState, setCargoCapacity } from '../nova_plugin/player_state';
 import { ShipComponent, ShipDataComponent } from '../nova_plugin/ship_plugin';
 
@@ -109,8 +109,7 @@ export async function runShopSetExpression(
         }
     }));
     const shipDefaults = new Map<string, OutfitsState>([...ships].map(
-        ([id, ship]) => [id, new Map(Object.entries(ship.outfits ?? {})
-            .map(([outfitId, count]) => [outfitId, { count }]))]));
+        ([id, ship]) => [id, outfitsStateFromRecord(ship.outfits)]));
 
     const shipBefore = state.shipId;
     const context: NcbHandlerContext = {

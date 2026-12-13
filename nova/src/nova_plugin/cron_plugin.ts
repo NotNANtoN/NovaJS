@@ -8,6 +8,7 @@ import {
 } from "./ncb";
 import { createNcbHandlers, NcbHandlerContext } from "./ncb_handlers";
 import { Bits64, meetsRequire, orBits, toBits64 } from "./contribute";
+import { sameResourceId as sameCronId } from "../common/resource_id";
 import { hashSample } from "../spaceport/availability";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -101,10 +102,6 @@ export interface CronAdvanceResult {
     ended: string[];
     /** Days processed. */
     days: number;
-}
-
-function sameCronId(a: string, b: string): boolean {
-    return a === b || a.replace(/^.*:/, '') === b.replace(/^.*:/, '');
 }
 
 /** Ids of crons whose events are currently running (phase `active`). */

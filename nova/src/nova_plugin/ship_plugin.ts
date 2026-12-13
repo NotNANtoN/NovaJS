@@ -17,7 +17,7 @@ import { AnimationComponent } from './animation_plugin';
 import { CollisionVulnerabilityComponent } from './collision_interaction';
 import { GameDataResource } from './game_data_resource';
 import { ArmorComponent, IonizationColorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
-import { applyOutfitPhysics, OutfitsStateComponent } from './outfit_plugin';
+import { applyOutfitPhysics, OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { Stat } from './stat';
 import { TargetComponent } from './target_component';
@@ -80,8 +80,7 @@ export const ShipOutfitsProvider = new System({
         entity.components.set(ShipOutfitsHullComponent, ship.id);
         entity.components.set(
             OutfitsStateComponent,
-            new Map(Object.entries(shipData.outfits)
-                .map(([id, count]) => [id, { count }])),
+            outfitsStateFromRecord(shipData.outfits),
         );
     },
 });

@@ -1,4 +1,5 @@
 import { SystemData } from 'novadatainterface/SystemData';
+import { bareResourceId as bare } from '../common/resource_id';
 import { evaluateTestExpression } from './ncb';
 
 /**
@@ -55,10 +56,6 @@ export function isSystemVisible(
 function numeric(id: string): number {
     const match = /(\d+)$/.exec(id);
     return match ? Number(match[1]) : Number.MAX_SAFE_INTEGER;
-}
-
-function bare(id: string): string {
-    return String(id).replace(/^.*:/, '');
 }
 
 function placeKey(system: Partial<Pick<SystemData, 'id' | 'name' | 'position'>>): string {

@@ -3,6 +3,7 @@ import { Component } from 'nova_ecs/component';
 import { excludeFromStateHash, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import type { SystemData } from 'novadatainterface/SystemData';
 import type { PlayerState } from './player_state';
+import { fnv1a32 } from '../common/hash';
 
 /** Sol (Earth, Federation) */
 export const CONQUEST_SOL_SYSTEM = 'nova:130';
@@ -160,12 +161,7 @@ export const ALL_CONQUEST_UPGRADE_HULLS: readonly string[] = Array.from(
 );
 
 export function pickConquestArchetype(callsign: string): ConquestBotArchetype {
-    let hash = 2166136261;
-    for (let i = 0; i < callsign.length; i++) {
-        hash ^= callsign.charCodeAt(i);
-        hash = Math.imul(hash, 16777619);
-    }
-    return CONQUEST_BOT_ARCHETYPES[(hash >>> 0) % CONQUEST_BOT_ARCHETYPES.length];
+    return CONQUEST_BOT_ARCHETYPES[fnv1a32(callsign) % CONQUEST_BOT_ARCHETYPES.length];
 }
 
 export function hullTiersForBot(

@@ -10,6 +10,7 @@ import {
     RETAIL_DATA_WIRING,
     RETAIL_WIRING,
 } from './storyline_reachability';
+import { numericResourceId } from '../common/resource_id';
 
 /**
  * Every faction storyline must stay reachable. When an engine change breaks
@@ -35,7 +36,7 @@ describe('retail storyline reachability', () => {
             all<any>(NovaDataType.Planet, ids.Planet),
         ]);
         data = { missions: misn, crons, outfits, ships, planets };
-        missions = new Map(misn.map(m => [Number(m.id.replace(/^.*:/, '')), m]));
+        missions = new Map(misn.map(m => [numericResourceId(m.id), m]));
     }, 120_000);
 
     const describeIds = (ids: number[]) =>

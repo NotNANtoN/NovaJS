@@ -9,7 +9,7 @@ import {
     releaseMissionCargo,
 } from './player_state';
 import { OutfitsState } from './outfit_plugin';
-import { resourceId } from '../common/resource_id';
+import { bareResourceId, resourceId, sameResourceId } from '../common/resource_id';
 import {
     DestroyableStellar,
     recordStellarDestroyed,
@@ -68,7 +68,7 @@ function defaultsFor(
     id: string,
 ): OutfitsState | undefined {
     return context.shipDefaults?.get(id)
-        ?? context.shipDefaults?.get(id.replace(/^.*:/, ''));
+        ?? context.shipDefaults?.get(bareResourceId(id));
 }
 
 function grantOutfit(
@@ -136,8 +136,7 @@ function activeMissionId(
 ): string {
     const wanted = resourceId(id);
     return context.state.activeMissions.find(entry =>
-        entry.missionId === wanted
-        || entry.missionId.replace(/^.*:/, '') === String(id))
+        sameResourceId(entry.missionId, id))
         ?.missionId ?? wanted;
 }
 
