@@ -417,19 +417,17 @@ export class RadialMenu {
             this.optionLabels.push(text);
         }
 
-        window.addEventListener("mousemove", (e) => {
+        this.onMouseMove = (e: MouseEvent) => {
             if (!this.container.visible) return;
             this.mousePos.x = e.clientX;
             this.mousePos.y = e.clientY;
             this.updateSelection();
-        });
-
-        window.addEventListener("mousedown", (e) => {
+        };
+        this.onMouseDown = (e: MouseEvent) => {
             if (!this.container.visible || e.button !== 0) return;
             this.executeCurrent();
-        });
-
-        window.addEventListener("keydown", (e) => {
+        };
+        this.onKeyDown = (e: KeyboardEvent) => {
             if (!this.container.visible) return;
 
             const num = parseInt(e.key, 10);
@@ -469,20 +467,46 @@ export class RadialMenu {
                 this.hide();
                 return;
             }
-        });
+        };
+
+        if (typeof window !== "undefined") {
+            window.addEventListener("mousemove", this.onMouseMove);
+            window.addEventListener("mousedown", this.onMouseDown);
+            window.addEventListener("keydown", this.onKeyDown);
+        }
+    }
+
+    private readonly onMouseMove: (e: MouseEvent) => void;
+    private readonly onMouseDown: (e: MouseEvent) => void;
+    private readonly onKeyDown: (e: KeyboardEvent) => void;
+    private lastDrawnIndex = -2;
+    private lastDrawnCenterX = Number.NaN;
+    private lastDrawnCenterY = Number.NaN;
+
+    dispose() {
+        if (typeof window !== "undefined") {
+            window.removeEventListener("mousemove", this.onMouseMove);
+            window.removeEventListener("mousedown", this.onMouseDown);
+            window.removeEventListener("keydown", this.onKeyDown);
+        }
+        this.container.destroy({ children: true });
     }
 
     selectIndex(index: number) {
-        if (index < 0 || index >= RADIAL_OPTIONS.length) {
-            this.selectedIndex = -1;
-        } else {
-            this.selectedIndex = index;
+        const nextIndex = (index < 0 || index >= RADIAL_OPTIONS.length) ? -1 : index;
+        if (nextIndex === this.selectedIndex && this.lastDrawnIndex === nextIndex) {
+            return;
         }
+        this.selectedIndex = nextIndex;
         this.drawWheel();
     }
 
     cycleSelection(delta: number) {
-        this.selectedIndex = cycleRadialIndex(this.selectedIndex, delta, RADIAL_OPTIONS.length);
+        const nextIndex = cycleRadialIndex(this.selectedIndex, delta, RADIAL_OPTIONS.length);
+        if (nextIndex === this.selectedIndex && this.lastDrawnIndex === nextIndex) {
+            return;
+        }
+        this.selectedIndex = nextIndex;
         this.drawWheel();
     }
 
@@ -495,28 +519,40 @@ export class RadialMenu {
         this.center = { x: centerX, y: centerY };
         this.container.position.set(0, 0);
         this.container.visible = true;
+        this.lastDrawnIndex = -2;
         this.updateSelection();
     }
 
     hide() {
         this.container.visible = false;
         this.selectedIndex = -1;
+        this.lastDrawnIndex = -2;
     }
 
     private updateSelection() {
         const dx = this.mousePos.x - this.center.x;
         const dy = this.mousePos.y - this.center.y;
-        this.selectedIndex = computeRadialSelection(
+        const nextIndex = computeRadialSelection(
             dx,
             dy,
             RADIAL_OPTIONS.length,
             this.innerRadius,
             this.outerRadius,
         );
+        if (nextIndex === this.selectedIndex
+            && this.lastDrawnIndex === nextIndex
+            && this.lastDrawnCenterX === this.center.x
+            && this.lastDrawnCenterY === this.center.y) {
+            return;
+        }
+        this.selectedIndex = nextIndex;
         this.drawWheel();
     }
 
     private drawWheel() {
+        this.lastDrawnIndex = this.selectedIndex;
+        this.lastDrawnCenterX = this.center.x;
+        this.lastDrawnCenterY = this.center.y;
         const numOptions = RADIAL_OPTIONS.length;
         const arc = (Math.PI * 2) / numOptions;
 
@@ -669,7 +705,7 @@ export const RadialMenuPlugin: Plugin = {
         world.removeSystem(RadialGamepadSystem);
         const menu = world.resources.get(RadialMenuResource);
         if (menu) {
-            menu.container.destroy({ children: true });
+            menu.dispose();
         }
         world.resources.delete(RadialMenuResource);
     },

@@ -9,6 +9,7 @@ import { GameData } from '../client/gamedata/GameData';
 import { GameDataResource } from '../nova_plugin/game_data_resource';
 import { PlanetComponent, PlanetDataComponent, PlanetTargetComponent } from '../nova_plugin/planet_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
+import { ScreenSize } from './screen_size_plugin';
 import { AnimationGraphicComponent, ObjectDrawSystem } from './animation_graphic_plugin';
 import { StatusBarResource } from './status_bar';
 import { Space } from './space_resource';
@@ -16,6 +17,9 @@ import { TargetCorners } from "./target_corners_plugin";
 
 
 const PlanetCornersResource = new Resource<TargetCorners>('PlanetCornersResource');
+const cachedPlanetScreenBounds = { width: 1280, height: 720, statusBarWidth: 0 };
+const fallbackPlanetSize = { x: 72, y: 72 };
+const cachedPlanetSize = { x: 72, y: 72 };
 
 const DrawPlanetCornersSystem = new System({
     name: "DrawPlanetCornersSystem",
@@ -27,8 +31,9 @@ const DrawPlanetCornersSystem = new System({
         PlayerShipSelector,
         Optional(MovementStateComponent),
         Optional(StatusBarResource),
+        Optional(ScreenSize),
     ] as const,
-    step({ target }, time, targetCorners, entities, _player, playerMovement, statusBar) {
+    step({ target }, time, targetCorners, entities, _player, playerMovement, statusBar, screenSize) {
         if (!target) {
             targetCorners.visible = false;
             targetCorners.targetUuid = undefined;
@@ -54,19 +59,33 @@ const DrawPlanetCornersSystem = new System({
         }
 
         const pos = targetGraphic?.container?.position ?? targetMovement?.position ?? { x: 0, y: 0 };
-        const size = (targetGraphic?.size && targetGraphic.size.x > 0)
-            ? targetGraphic.size
-            : ((planetData as any)?.size ? { x: (planetData as any).size, y: (planetData as any).size } : { x: 72, y: 72 });
+        let size: { x: number; y: number };
+        if (targetGraphic?.size && targetGraphic.size.x > 0) {
+            size = targetGraphic.size;
+        } else if ((planetData as any)?.size) {
+            const s = (planetData as any).size;
+            cachedPlanetSize.x = s;
+            cachedPlanetSize.y = s;
+            size = cachedPlanetSize;
+        } else {
+            size = fallbackPlanetSize;
+        }
         const name = planetComponent?.name ?? planetData?.name ?? 'Stellar Object';
+
+        cachedPlanetScreenBounds.width = screenSize?.x ?? (typeof window !== 'undefined' ? window.innerWidth : 1280);
+        cachedPlanetScreenBounds.height = screenSize?.y ?? (typeof window !== 'undefined' ? window.innerHeight : 720);
+        cachedPlanetScreenBounds.statusBarWidth = statusBar?.width ?? 0;
 
         targetCorners.setStyle("neutral");
         targetCorners.setPosition(pos);
-        targetCorners.step(time.time, target, size, name,
-            playerMovement?.position, {
-                width: typeof window !== 'undefined' ? window.innerWidth : 1280,
-                height: typeof window !== 'undefined' ? window.innerHeight : 720,
-                statusBarWidth: statusBar?.width ?? 0,
-            });
+        targetCorners.step(
+            time.time,
+            target,
+            size,
+            name,
+            playerMovement?.position,
+            cachedPlanetScreenBounds,
+        );
         targetCorners.visible = true;
     },
     after: [ObjectDrawSystem],

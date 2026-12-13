@@ -83,7 +83,13 @@ export class AnimationGraphic {
         }
     }
 
+    private currentFramesToUse?: string;
+
     setFramesToUse(frames: string) {
+        if (frames === this.currentFramesToUse) {
+            return;
+        }
+        this.currentFramesToUse = frames;
         for (const sprite of this.sprites.values()) {
             sprite.setFramesToUse(frames);
         }

@@ -82,7 +82,7 @@ export function showEnteringOverlay(status = 'Entering system', percentage?: num
 
         statusNode = document.createElement('span');
         const dot = document.createElement('span');
-        dot.textContent = ' ▮';
+        dot.textContent = '...';
         dot.setAttribute('style', WAIT_DOT_STYLE);
         headerRow.append(statusNode, dot);
 

@@ -45,7 +45,15 @@ const EscortVoiceSystem = new System({
                     .filter(Number.isFinite));
             }).catch(() => undefined);
         }
+        if (escorts.length === 0) {
+            if (state.targets.size > 0) state.targets.clear();
+            return;
+        }
         const mine = escorts.filter(([, hired]) => hired.ownerUuid === playerUuid);
+        if (mine.length === 0) {
+            if (state.targets.size > 0) state.targets.clear();
+            return;
+        }
         const now = Date.now();
 
         const speak = (escortUuid: string, govt: number, line: VoiceLine) => {

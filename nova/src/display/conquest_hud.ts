@@ -623,6 +623,8 @@ class ConquestHudController {
 
 const ConquestHudResource = new Resource<ConquestHudController>('ConquestHudResource');
 
+const lastConquestHudScanAt = new WeakMap<ConquestHudController, number>();
+
 const ConquestHudUpdateSystem = new System({
     name: 'ConquestHudUpdate',
     args: [
@@ -634,6 +636,18 @@ const ConquestHudUpdateSystem = new System({
         Optional(StatusBarResource),
     ] as const,
     step(_singleton, hud, entities, time, systemId, statusBar) {
+        const lastScan = lastConquestHudScanAt.get(hud) ?? -Infinity;
+        if (time.time - lastScan >= 0 && time.time - lastScan < 100) {
+            return;
+        }
+        lastConquestHudScanAt.set(hud, time.time);
+
+        const worldState = findConquestWorldState(entities);
+        if (!worldState) {
+            hud.update({ visible: false, scoreboard: [] } as unknown as ReturnType<typeof formatConquestHudSnapshot>, statusBar?.width ?? 0, time.time);
+            return;
+        }
+
         let playerState: PlayerState | undefined;
         let shipId: string | undefined;
         for (const entity of entities.values()) {
@@ -643,7 +657,6 @@ const ConquestHudUpdateSystem = new System({
                 break;
             }
         }
-        const worldState = findConquestWorldState(entities);
         const snapshot = formatConquestHudSnapshot({
             worldState,
             playerState,

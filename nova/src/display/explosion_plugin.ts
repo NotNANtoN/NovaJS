@@ -303,6 +303,7 @@ export const ShipFinalExplosionSystem = new System({
     args: [Entities, DyingShips, GameDataResource, EntityBudgetResource,
         ActiveDestructionVisuals, SingletonComponent] as const,
     step(entities, dying, gameData, budget, activeDestructionVisuals) {
+        if (dying.size === 0) return;
         for (const [uuid, entry] of [...dying]) {
             if (entities.has(uuid)) {
                 continue;
@@ -390,6 +391,7 @@ export const PlayerDestructionAftermathSystem = new System({
     args: [TimeResource, PendingDestructionCompletions, Emit,
         SingletonComponent] as const,
     step(time, pending, emit) {
+        if (pending.size === 0) return;
         for (const [target, releaseAt] of [...pending]) {
             if (time.time >= releaseAt) {
                 pending.delete(target);

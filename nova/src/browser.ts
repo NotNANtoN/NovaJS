@@ -24,6 +24,7 @@ import { Display } from "./display/display_plugin";
 import {
     outfitIdsFromState,
     warmFlightAssets,
+    warmGalaxyAssetsInBackground,
 } from "./display/flight_asset_warmup";
 import {
     AnimationGraphicComponent,
@@ -315,6 +316,7 @@ function warmSystemInBackground(
     const promise = warmFlightAssets({
         gameData,
         systemId,
+        preloadAll: false,
         loadSound: id => gameData.data.Sound.get(id),
         loadFrames: async frames => {
             const textures = await texturesFromFrames(frames);
@@ -418,6 +420,7 @@ async function transitionTo(
         await firstValueFrom(from(warmFlightAssets({
             gameData,
             systemId: to,
+            preloadAll: false,
             playerShipId: transitionEntity.components.get(ShipComponent)?.id,
             extraOutfitIds: outfitIdsFromState(
                 transitionEntity.components.get(OutfitsStateComponent)),
@@ -565,6 +568,15 @@ async function transitionTo(
             }
             newStage.visible = true;
             preloadNeighboringSystems(to, gameData as GameData, app);
+            warmGalaxyAssetsInBackground({
+                gameData,
+                weaponEntries: newSystem.resources.get(WeaponEntries),
+                loadSound: id => gameData.data.Sound.get(id),
+                loadFrames: async frames => {
+                    const textures = await texturesFromFrames(frames);
+                    await app.renderer.prepare.upload(textures);
+                },
+            });
         }
     } catch (error) {
         await leaveGameWorld();

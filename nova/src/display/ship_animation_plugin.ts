@@ -35,7 +35,9 @@ export const ShipAnimationSystem = new System({
         // Shield flash animation on taking damage
         const shield = animation.sprites.get('shieldImage');
         if (shield) {
-            shield.pixiSprite.blendMode = 'add';
+            if (shield.pixiSprite.blendMode !== 'add') {
+                shield.pixiSprite.blendMode = 'add';
+            }
             if (shieldStat) {
                 const prev = (shieldStat as any)._prevAnimShield ?? shieldStat.current;
                 (shieldStat as any)._prevAnimShield = shieldStat.current;
@@ -60,9 +62,14 @@ export const ShipAnimationSystem = new System({
         // last thrust and faded rather than strobing on and off.
         const glow = animation.sprites.get('glowImage');
         if (glow) {
-            glow.pixiSprite.blendMode = 'add';
-            const state = engineGlow.get(animation) ?? { lastThrustAt: -Infinity };
-            engineGlow.set(animation, state);
+            if (glow.pixiSprite.blendMode !== 'add') {
+                glow.pixiSprite.blendMode = 'add';
+            }
+            let state = engineGlow.get(animation);
+            if (!state) {
+                state = { lastThrustAt: -Infinity };
+                engineGlow.set(animation, state);
+            }
             if (movement && movement.accelerating > 0) {
                 state.lastThrustAt = time.time;
             }
@@ -97,12 +104,13 @@ export const ShipAnimationSystem = new System({
             runningLights.pixiSprite.visible = time.time % 2000 < 1000;
         }
 
-        const sprite =animation.sprites.get('baseImage')?.pixiSprite;
+        const sprite = animation.sprites.get('baseImage')?.pixiSprite;
         if (sprite) {
-            if (ionized) {
-                sprite.tint = (ionizationColor.color ?? 0x888888) & 0xffffff;
-            } else {
-                sprite.tint = 0xffffff;
+            const nextTint = ionized
+                ? ((ionizationColor.color ?? 0x888888) & 0xffffff)
+                : 0xffffff;
+            if (sprite.tint !== nextTint) {
+                sprite.tint = nextTint;
             }
         }
     },
@@ -112,5 +120,8 @@ export const ShipAnimationPlugin: Plugin = {
     name: "ShipAnimationPlugin",
     build(world) {
         world.addSystem(ShipAnimationSystem);
-    }
-}
+    },
+    remove(world) {
+        world.removeSystem(ShipAnimationSystem);
+    },
+};

@@ -1,3 +1,4 @@
+import { UUID } from 'nova_ecs/arg_types';
 import { Plugin } from 'nova_ecs/plugin';
 import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
@@ -139,23 +140,23 @@ export const RecordDamageFxSystem = new System({
 export const DisabledSmokeSystem = new System({
     name: 'DisabledSmokeSystem',
     args: [
+        UUID,
         DisabledComponent,
         MovementStateComponent,
         TimeResource,
         CombatFxResource,
     ] as const,
-    step(disabled, movement, time, state) {
+    step(uuid, disabled, movement, time, state) {
         if (!disabled || state.smokePuffs.length >= 80) {
             return;
         }
 
         const now = time.time;
-        const key = `${Math.round(movement.position.x / 100)},${Math.round(movement.position.y / 100)}`;
-        const last = state.lastSmokeAt.get(key) ?? 0;
+        const last = state.lastSmokeAt.get(uuid) ?? 0;
         if (now - last < 140) {
             return;
         }
-        state.lastSmokeAt.set(key, now);
+        state.lastSmokeAt.set(uuid, now);
 
         // Drift behind ship velocity
         const speed = movement.velocity.length;
@@ -234,7 +235,7 @@ export const DrawCombatFxSystem = new System({
         }
         state.shieldFlares.length = flareWrite;
 
-        // 2. Render Hull Sparks
+        // 2. Render Velocity-Stretched Hull Sparks (punchier combat hit feedback)
         let sparkWrite = 0;
         for (let i = 0; i < state.sparks.length; i++) {
             const spark = state.sparks[i];
@@ -246,9 +247,13 @@ export const DrawCombatFxSystem = new System({
             spark.y += spark.vy * dt;
             const progress = elapsed / spark.duration;
             const alpha = (1 - progress) * 0.95;
-
-            g.circle(spark.x, spark.y, 1.8 * (1 - progress * 0.5))
-                .fill({ color: spark.color, alpha });
+            const tailScale = 0.032 * (1 - progress * 0.4);
+            g.moveTo(spark.x, spark.y)
+                .lineTo(spark.x - spark.vx * tailScale, spark.y - spark.vy * tailScale)
+                .stroke({ width: Math.max(1, 2.2 * (1 - progress * 0.5)), color: spark.color, alpha });
+            if (progress < 0.35) {
+                g.circle(spark.x, spark.y, 1.4).fill({ color: 0xffffff, alpha: alpha * 0.9 });
+            }
             drewAnything = true;
 
             state.sparks[sparkWrite++] = spark;

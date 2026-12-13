@@ -23,6 +23,12 @@ export interface WarmFlightAssets {
     loadFrames?: (frames: SpriteSheetFramesData) => Promise<unknown>;
     loadSound?: (id: string) => Promise<unknown>;
     onProgress?: (progress: WarmFlightProgress) => void;
+    /**
+     * When true (default), preload all galaxy weapons/explosions/ships/asteroids
+     * before resolving. Pass false for fast system entry paired with
+     * `warmGalaxyAssetsInBackground`.
+     */
+    preloadAll?: boolean;
 }
 
 async function tryGet<T>(load: () => Promise<T>): Promise<T | undefined> {
@@ -53,10 +59,12 @@ function collectAnimationSheets(
  */
 export const globallyWarmedSheets = new Set<string>();
 export const globallyWarmedSounds = new Set<string>();
+let backgroundGalaxyWarmStarted = false;
 
 export function resetWarmFlightAssetsCache(): void {
     globallyWarmedSheets.clear();
     globallyWarmedSounds.clear();
+    backgroundGalaxyWarmStarted = false;
 }
 
 export async function warmFlightAssets({
@@ -68,6 +76,7 @@ export async function warmFlightAssets({
     loadFrames = texturesFromFrames,
     loadSound,
     onProgress,
+    preloadAll = true,
 }: WarmFlightAssets): Promise<void> {
     const ships = new Set<string>();
     const outfits = new Set<string>();
@@ -159,60 +168,55 @@ export async function warmFlightAssets({
         if (!system) {
             return;
         }
-        for (const planetId of system.planets ?? []) {
-            const planet = await tryGet(() => gameData.data.Planet.get(planetId));
-            collectAnimationSheets(planet?.animation, sheets);
-        }
-        for (const npc of system.npcs ?? []) {
-            if (npc.fleet) {
-                await visitShip(npc.fleet.leader.id);
-                for (const escort of npc.fleet.escorts) {
-                    await visitShip(escort.id);
+        await Promise.all([
+            ...(system.planets ?? []).map(async planetId => {
+                const planet = await tryGet(() => gameData.data.Planet.get(planetId));
+                collectAnimationSheets(planet?.animation, sheets);
+            }),
+            ...(system.npcs ?? []).map(async npc => {
+                if (npc.fleet) {
+                    await visitShip(npc.fleet.leader.id);
+                    await Promise.all(npc.fleet.escorts.map(escort => visitShip(escort.id)));
                 }
-            }
-            for (const ship of npc.ships ?? []) {
-                await visitShip(ship.id);
-            }
-        }
-        const dudes = gameData.data.Dude;
-        if (dudes) {
-            for (const entry of system.dudes ?? []) {
-                const dude = await tryGet(() => dudes.get(entry.id));
-                for (const ship of dude?.ships ?? []) {
-                    await visitShip(ship.id);
-                }
-            }
-        }
+                await Promise.all((npc.ships ?? []).map(ship => visitShip(ship.id)));
+            }),
+            ...(gameData.data.Dude ? (system.dudes ?? []).map(async entry => {
+                const dude = await tryGet(() => gameData.data.Dude!.get(entry.id));
+                await Promise.all((dude?.ships ?? []).map(ship => visitShip(ship.id)));
+            }) : []),
+        ]);
     };
 
     // The destination is required, unlike optional references in retail data.
     const system = await gameData.data.System.get(systemId);
-    await visitSystem(system);
-    await visitShip(playerShipId);
-    for (const outfitId of extraOutfitIds) {
-        await visitOutfit(outfitId);
-    }
+    await Promise.all([
+        visitSystem(system),
+        visitShip(playerShipId),
+        ...[...extraOutfitIds].map(outfitId => visitOutfit(outfitId)),
+    ]);
 
-    // Preload all weapon entries and explosion sprite sheets in the game so any
-    // ship jumping in (such as a Thunderbird with lances or cruisers with heavy beams)
-    // has its WeaponEntries initialized and its combat textures cached immediately.
-    const allIds = await tryGet(() => gameData.ids);
-    if (allIds?.Weapon) {
-        await Promise.all(allIds.Weapon.map(id => visitWeapon(id)));
-    }
-    if (allIds?.Explosion) {
-        await Promise.all(allIds.Explosion.map(id => visitExplosion(id)));
-    }
-    if (allIds?.Ship) {
-        await Promise.all(allIds.Ship.map(id => visitShip(id)));
-    }
+    if (preloadAll) {
+        // Preload all weapon entries and explosion sprite sheets in the game so any
+        // ship jumping in (such as a Thunderbird with lances or cruisers with heavy beams)
+        // has its WeaponEntries initialized and its combat textures cached immediately.
+        const allIds = await tryGet(() => gameData.ids);
+        if (allIds?.Weapon) {
+            await Promise.all(allIds.Weapon.map(id => visitWeapon(id)));
+        }
+        if (allIds?.Explosion) {
+            await Promise.all(allIds.Explosion.map(id => visitExplosion(id)));
+        }
+        if (allIds?.Ship) {
+            await Promise.all(allIds.Ship.map(id => visitShip(id)));
+        }
 
-    if (allIds?.Asteroid && gameData.data.Asteroid) {
-        await Promise.all(allIds.Asteroid.map(async id => {
-            const asteroid = await tryGet(() => gameData.data.Asteroid!.get(id));
-            collectAnimationSheets(asteroid?.animation, sheets);
-            collectAnimationSheets(asteroid?.yieldAnimation, sheets);
-        }));
+        if (allIds?.Asteroid && gameData.data.Asteroid) {
+            await Promise.all(allIds.Asteroid.map(async id => {
+                const asteroid = await tryGet(() => gameData.data.Asteroid!.get(id));
+                collectAnimationSheets(asteroid?.animation, sheets);
+                collectAnimationSheets(asteroid?.yieldAnimation, sheets);
+            }));
+        }
     }
 
     // Atlas downloads bypass GameData's metadata queue. Bound them here so a
@@ -279,6 +283,97 @@ export async function warmFlightAssets({
             + (failures.length > 5 ? ` and ${failures.length - 5} more` : '');
         throw new Error(`Could not load flight artwork (${detail}). Please retry entering the game.`);
     }
+}
+
+/**
+ * Low-priority background warmer for remaining galaxy weapons, explosions,
+ * asteroids, and hulls once the pilot is already flying smoothly. Yields
+ * between uploads so GPU texture uploads never cause visible frame hitches.
+ */
+export function warmGalaxyAssetsInBackground({
+    gameData,
+    weaponEntries,
+    loadFrames = texturesFromFrames,
+    loadSound,
+}: {
+    gameData: GameDataInterface;
+    weaponEntries?: Gettable<unknown>;
+    loadFrames?: (frames: SpriteSheetFramesData) => Promise<unknown>;
+    loadSound?: (id: string) => Promise<unknown>;
+}): void {
+    if (backgroundGalaxyWarmStarted) {
+        return;
+    }
+    backgroundGalaxyWarmStarted = true;
+
+    const yieldToFrame = () => new Promise<void>(resolve => setTimeout(resolve, 25));
+
+    void (async () => {
+        try {
+            const allIds = await tryGet(() => gameData.ids);
+            if (!allIds) return;
+            const sheets = new Set<string>();
+            const sounds = new Set<string>();
+
+            // Warm weapons & explosions first so any jumping ship's ordnance is ready.
+            for (const id of allIds.Weapon ?? []) {
+                const weapon = await tryGet(() => gameData.data.Weapon.get(id));
+                if (weaponEntries) {
+                    void tryGet(() => weaponEntries.get(id));
+                }
+                if (weapon?.sound) sounds.add(weapon.sound);
+                if (weapon?.type === 'ProjectileWeaponData') {
+                    collectAnimationSheets(weapon.animation, sheets);
+                }
+            }
+            for (const id of allIds.Explosion ?? []) {
+                const explosion = await tryGet(() => gameData.data.Explosion.get(id));
+                collectAnimationSheets(explosion?.animation, sheets);
+                if (explosion?.sound) sounds.add(explosion.sound);
+            }
+            if (gameData.data.Asteroid) {
+                for (const id of allIds.Asteroid ?? []) {
+                    const asteroid = await tryGet(() => gameData.data.Asteroid!.get(id));
+                    collectAnimationSheets(asteroid?.animation, sheets);
+                    collectAnimationSheets(asteroid?.yieldAnimation, sheets);
+                }
+            }
+            for (const id of allIds.Ship ?? []) {
+                const ship = await tryGet(() => gameData.data.Ship.get(id));
+                collectAnimationSheets(ship?.animation, sheets);
+            }
+
+            const sheetsToWarm = [...sheets].filter(id => !globallyWarmedSheets.has(id));
+            const pendingSheets = sheetsToWarm.values();
+            await Promise.all(Array.from({ length: 2 }, async () => {
+                for (const id of pendingSheets) {
+                    if (globallyWarmedSheets.has(id)) continue;
+                    try {
+                        const [frames] = await Promise.all([
+                            gameData.data.SpriteSheetFrames.get(id),
+                            gameData.data.SpriteSheet?.get(id),
+                        ]);
+                        await loadFrames(frames);
+                        globallyWarmedSheets.add(id);
+                    } catch {
+                        // Best-effort background cache; ignore individual failures.
+                    }
+                    await yieldToFrame();
+                }
+            }));
+
+            if (loadSound) {
+                for (const id of sounds) {
+                    if (globallyWarmedSounds.has(id)) continue;
+                    await tryGet(() => loadSound(id));
+                    globallyWarmedSounds.add(id);
+                    await yieldToFrame();
+                }
+            }
+        } catch {
+            // Background warming must never disrupt flight.
+        }
+    })();
 }
 
 export function outfitIdsFromState(

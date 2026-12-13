@@ -94,6 +94,8 @@ class StatusBar {
     private targetSprite = new PIXI.Sprite();
     private targetRenderTexture?: PIXI.RenderTexture;
     private targetRenderTextureSize = { width: 0, height: 0 };
+    private lastLiveTargetGraphicId = -1;
+    private lastLiveTargetRenderAt = -Infinity;
     private requestedTargetPict?: string;
     private readyTargetPict?: string;
     private targetPictRequest = 0;
@@ -140,15 +142,27 @@ class StatusBar {
         }
     }
 
+    private readableDimColor(): number {
+        const raw = this.statusBarData.colors.dimText & 0xffffff;
+        const r = (raw >> 16) & 0xff;
+        const g = (raw >> 8) & 0xff;
+        const b = raw & 0xff;
+        const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        // Boost very dark retail dimText colors so HUD labels remain crisp on dark backgrounds.
+        return lum < 140 ? 0xaab4be : raw;
+    }
+
     private makeLandingMessage() {
         this.landingMessageContainer.label = 'LandingMessage';
         this.landingMessageContainer.visible = false;
-        this.landingMessageContainer.position.set(7, 405);
+        const cargoArea = this.statusBarData.dataAreas.cargo;
+        const messageY = Math.max(520, cargoArea.position[1] + cargoArea.size[1] + 10);
+        this.landingMessageContainer.position.set(7, messageY);
         const background = new PIXI.Graphics();
         background.label = 'LandingMessageBackground';
         background.roundRect(0, 0, Math.max(80, this.width - 14), 76, 4)
-            .fill({ color: 0x080808, alpha: 0.82 })
-            .stroke({ width: 1, color: this.statusBarData.colors.dimText, alpha: 0.8 });
+            .fill({ color: 0x0a0d12, alpha: 0.92 })
+            .stroke({ width: 1, color: 0x55a8d8, alpha: 0.85 });
         this.landingMessage = new PIXI.Text({
             text: '',
             style: {
@@ -181,7 +195,7 @@ class StatusBar {
             fontFamily: 'Geneva',
             fontSize: 12,
             align: 'center',
-            fill: this.statusBarData.colors.dimText,
+            fill: this.readableDimColor(),
         });
 
         const navigationArea = this.statusBarData.dataAreas.navigation;
@@ -428,17 +442,17 @@ class StatusBar {
         }
     }
 
-    private drawDot(dotPos: Position, color: number, source = new Position(0, 0), size = 1) {
-        // draws a dot from nova position
-        const radarSize = new Vector(...this.statusBarData.dataAreas.radar.size);
-        const pixiPos = new Vector(dotPos.x, dotPos.y).subtract(source)
-            .times(radarSize).div(this.radarScale).add(radarSize.scale(0.5));
+    private drawDot(dotPos: Position, color: number, source: Position, size = 1) {
+        // Pure scalar math avoids 7 Vector allocations per radar contact per redraw.
+        const radarW = this.statusBarData.dataAreas.radar.size[0];
+        const radarH = this.statusBarData.dataAreas.radar.size[1];
+        const px = ((dotPos.x - source.x) * radarW) / this.radarScale.x + radarW * 0.5;
+        const py = ((dotPos.y - source.y) * radarH) / this.radarScale.y + radarH * 0.5;
 
-        if (pixiPos.x <= radarSize.x && pixiPos.x >= 0 &&
-            pixiPos.y <= radarSize.y && pixiPos.y >= 0) {
-            const offset = Math.floor(size / 2);
-            const rx = Math.max(0, Math.min(radarSize.x - size, pixiPos.x - offset));
-            const ry = Math.max(0, Math.min(radarSize.y - size, pixiPos.y - offset));
+        if (px <= radarW && px >= 0 && py <= radarH && py >= 0) {
+            const offset = size >> 1;
+            const rx = Math.max(0, Math.min(radarW - size, px - offset));
+            const ry = Math.max(0, Math.min(radarH - size, py - offset));
             this.radar.rect(rx, ry, size, size).fill(color);
         }
     }
@@ -668,6 +682,15 @@ class StatusBar {
             return;
         }
 
+        const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        const sameTarget = shipGraphic.id === this.lastLiveTargetGraphicId;
+        if (sameTarget && this.targetRenderTexture && now - this.lastLiveTargetRenderAt < 66) {
+            this.targetSprite.visible = true;
+            return;
+        }
+        this.lastLiveTargetGraphicId = shipGraphic.id;
+        this.lastLiveTargetRenderAt = now;
+
         const shipContainer = shipGraphic.container;
         const { x: width, y: height } = shipGraphic.size;
         if (!this.targetRenderTexture) {
@@ -679,9 +702,12 @@ class StatusBar {
             this.targetRenderTextureSize = { width, height };
         }
 
+        const prevX = shipContainer.position.x;
+        const prevY = shipContainer.position.y;
         shipContainer.position.set(width / 2, height / 2);
         const renderTexture = this.targetRenderTexture;
         this.renderer.render({ container: shipContainer, target: renderTexture });
+        shipContainer.position.set(prevX, prevY);
         this.targetSprite.texture = renderTexture;
         this.layoutTargetSprite(width, height, hasSubtitle);
         this.targetSprite.visible = true;
@@ -813,11 +839,11 @@ const DrawRadar = new System({
         const targetChanged = radarTime.lastTargetUuid !== targetUuid
             || radarTime.lastNavTargetUuid !== navTargetUuid;
 
-        if (lockingPlayer
-            || hasPlayerPeer
-            || hasTarget
-            || targetChanged
-            || time - radarTime.lastTime > statusBar.radarPeriod) {
+        const activePeriod = (lockingPlayer || hasPlayerPeer || hasTarget)
+            ? 50
+            : statusBar.radarPeriod;
+
+        if (targetChanged || time - radarTime.lastTime >= activePeriod) {
             statusBar.drawRadar(
                 position,
                 playerUuid,

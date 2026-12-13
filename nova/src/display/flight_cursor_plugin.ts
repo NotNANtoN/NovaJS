@@ -196,6 +196,20 @@ const PlayerShipTargetQuery = new Query([
     Optional(PlayerStateComponent),
 ] as const);
 
+let lastBodyCursor: string | undefined;
+const cursorGlobalPoint = new PIXI.Point();
+const cursorWorldPoint = new PIXI.Point();
+
+function setBodyCursor(cursor: string): void {
+    if (cursor === lastBodyCursor) {
+        return;
+    }
+    lastBodyCursor = cursor;
+    if (typeof document !== 'undefined' && document.body) {
+        document.body.style.cursor = cursor;
+    }
+}
+
 export const FlightCursorSystem = new System({
     name: 'FlightCursorSystem',
     args: [
@@ -226,7 +240,7 @@ export const FlightCursorSystem = new System({
             stage.getChildByLabel('Spaceport')?.visible ||
             stage.getChildByLabel('StarMap')?.visible ||
             stage.getChildByLabel('PlayerDeathOverlay')?.visible ||
-            stage.getChildByLabel('RadialMenu')?.visible
+            stage.getChildByLabel('RadialMenuContainer')?.visible
         );
 
         // Check if cursor or its container has been destroyed or unmounted
@@ -236,9 +250,7 @@ export const FlightCursorSystem = new System({
 
         if (modalOpen || !pointerState.inWindow) {
             cursor.container.visible = false;
-            if (typeof document !== 'undefined' && document.body) {
-                document.body.style.cursor = '';
-            }
+            setBodyCursor('');
             pointerState.pendingClick = false;
             return;
         }
@@ -248,16 +260,15 @@ export const FlightCursorSystem = new System({
         if (cursor.container.position) {
             cursor.container.position.set(pointerState.x, pointerState.y);
         }
-        if (typeof document !== 'undefined' && document.body) {
-            document.body.style.cursor = 'none';
-        }
+        setBodyCursor('none');
 
         if (!space || (space as any).destroyed || typeof space.toLocal !== 'function') {
             return;
         }
 
-        // Convert pointer position to space world coordinates
-        const worldPos = space.toLocal(new PIXI.Point(pointerState.x, pointerState.y));
+        // Convert pointer position to space world coordinates without per-frame Point allocations
+        cursorGlobalPoint.set(pointerState.x, pointerState.y);
+        const worldPos = space.toLocal(cursorGlobalPoint, undefined, cursorWorldPoint);
 
         const playerShipMatches = runQuery(PlayerShipTargetQuery);
         const playerShip = playerShipMatches[0];

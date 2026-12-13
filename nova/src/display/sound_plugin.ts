@@ -292,15 +292,37 @@ export const TargetSelectionSoundSystem = new System({
     },
 });
 
+const reusableInboundCheck = {
+    target: undefined as string | undefined,
+    owner: '',
+    guidance: '' as string,
+    vulnerableToPointDefense: true,
+    position: { x: 0, y: 0 },
+    velocity: { x: 0, y: 0 },
+};
+
 export const IncomingMissileWarningSystem = new System({
     name: 'IncomingMissileWarningSystem',
     args: [IncomingProjectileQuery, PlayerMovementQuery,
         IncomingMissileStateResource, Emit, SingletonComponent, Optional(TimeResource)] as const,
     step(projectiles, players, warned, emit, _singleton, time) {
-        const active = new Set(projectiles.map(([uuid]) => uuid));
-        for (const uuid of warned) {
-            if (!active.has(uuid)) {
-                warned.delete(uuid);
+        if (projectiles.length === 0) {
+            if (warned.size > 0) warned.clear();
+            delete (warned as any)._lastMissilePing;
+            return;
+        }
+        if (warned.size > 0) {
+            for (const uuid of warned) {
+                let stillActive = false;
+                for (let i = 0; i < projectiles.length; i++) {
+                    if (projectiles[i][0] === uuid) {
+                        stillActive = true;
+                        break;
+                    }
+                }
+                if (!stillActive) {
+                    warned.delete(uuid);
+                }
             }
         }
 
@@ -309,32 +331,32 @@ export const IncomingMissileWarningSystem = new System({
             return;
         }
         const [playerUuid, _player, playerMovement] = player;
-        let closestDist = Infinity;
+        let closestDistSq = Infinity;
         let hasInbound = false;
-        for (const [uuid, _projectile, projectileData, target, owner,
-            movement] of projectiles) {
-            if (!isInboundMissile({
-                target: target.target,
-                owner: owner.owner,
-                guidance: projectileData.guidance,
-                vulnerableToPointDefense: true,
-                position: movement.position,
-                velocity: movement.velocity,
-            }, playerUuid, playerMovement)) {
+        for (let i = 0; i < projectiles.length; i++) {
+            const [uuid, _projectile, projectileData, target, owner, movement] = projectiles[i];
+            reusableInboundCheck.target = target.target;
+            reusableInboundCheck.owner = owner.owner;
+            reusableInboundCheck.guidance = projectileData.guidance;
+            reusableInboundCheck.position = movement.position;
+            reusableInboundCheck.velocity = movement.velocity;
+            if (!isInboundMissile(reusableInboundCheck, playerUuid, playerMovement)) {
                 continue;
             }
             hasInbound = true;
-            const dist = movement.position.subtract(playerMovement.position).length;
-            if (dist < closestDist) closestDist = dist;
+            const dx = movement.position.x - playerMovement.position.x;
+            const dy = movement.position.y - playerMovement.position.y;
+            const distSq = dx * dx + dy * dy;
+            if (distSq < closestDistSq) closestDistSq = distSq;
             if (!warned.has(uuid)) {
                 warned.add(uuid);
                 emit(SoundEvent, { id: INCOMING_MISSILE_SOUND_ID });
             }
         }
 
-        if (hasInbound && time && closestDist < Infinity) {
+        if (hasInbound && time && closestDistSq < Infinity) {
             const lastPing = (warned as any)._lastMissilePing ?? time.time;
-            const interval = Math.max(300, Math.min(1500, (closestDist / 800) * 1200));
+            const interval = Math.max(300, Math.min(1500, (Math.sqrt(closestDistSq) / 800) * 1200));
             if (time.time - lastPing >= interval) {
                 (warned as any)._lastMissilePing = time.time;
                 emit(SoundEvent, { id: INCOMING_MISSILE_SOUND_ID });
@@ -356,19 +378,51 @@ export const TargetedWarningSystem = new System({
     step(ships, players, state, time, emit) {
         const player = players[0]?.[0];
         if (!player) {
-            state.targeters.clear();
+            if (state.targeters.size > 0) state.targeters.clear();
             state.player = undefined;
             return;
         }
-        const { current, added } = newTargeters(player,
-            ships.map(([uuid, target]) => [uuid, target.target] as const),
-            state.player === player ? state.targeters : new Set(ships
-                .filter(([, target]) => target.target === player)
-                .map(([uuid]) => uuid)));
-        state.targeters = current;
-        state.player = player;
+        const firstForPlayer = state.player !== player;
+        if (firstForPlayer) {
+            state.targeters.clear();
+            for (let i = 0; i < ships.length; i++) {
+                const [uuid, target] = ships[i];
+                if (uuid !== player && target.target === player) {
+                    state.targeters.add(uuid);
+                }
+            }
+            state.player = player;
+            return;
+        }
+
+        let hasNewTargeter = false;
+        let currentCount = 0;
+        for (let i = 0; i < ships.length; i++) {
+            const [uuid, target] = ships[i];
+            if (uuid !== player && target.target === player) {
+                currentCount++;
+                if (!state.targeters.has(uuid)) {
+                    state.targeters.add(uuid);
+                    hasNewTargeter = true;
+                }
+            }
+        }
+        if (state.targeters.size > currentCount) {
+            for (const prevUuid of state.targeters) {
+                let stillTargeting = false;
+                for (let i = 0; i < ships.length; i++) {
+                    if (ships[i][0] === prevUuid && ships[i][1].target === player) {
+                        stillTargeting = true;
+                        break;
+                    }
+                }
+                if (!stillTargeting) {
+                    state.targeters.delete(prevUuid);
+                }
+            }
+        }
         const now = time?.time ?? 0;
-        if (added.length > 0
+        if (hasNewTargeter
             && now - state.lastWarnAt >= TARGETED_WARNING_COOLDOWN_MS) {
             state.lastWarnAt = now;
             emit(SoundEvent, { id: TARGETED_WARNING_SOUND_ID });
@@ -380,6 +434,8 @@ export const TargetedWarningSystem = new System({
 export const DISABLED_ALERT_SOUND_ID = 'nova:370';
 export const EJECT_SOUND_ID = 'nova:372';
 
+const HEALTHY_CRISIS_STATE = { disabled: false, ejected: false } as const;
+
 /** Red alert when the player's ship becomes disabled; eject on escape pod. */
 export const ShipCrisisSoundSystem = new System({
     name: 'ShipCrisisSoundSystem',
@@ -387,7 +443,7 @@ export const ShipCrisisSoundSystem = new System({
         Optional(PlayerDeathComponent), GetEntity, Emit] as const,
     step(_player, disabled, death, entity, emit) {
         const state = entity.components.get(CrisisSoundState)
-            ?? { disabled: false, ejected: false };
+            ?? HEALTHY_CRISIS_STATE;
         const isDisabled = disabled === true;
         if (isDisabled && !state.disabled) {
             emit(SoundEvent, { id: DISABLED_ALERT_SOUND_ID });

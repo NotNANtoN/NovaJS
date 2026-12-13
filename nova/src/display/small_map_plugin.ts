@@ -179,16 +179,19 @@ export class SmallMap {
         const rangeLabel = `${Math.round(currentRadius / 1000)}k u`;
         const isTargetBlinkOn = isRadarTargetBlinkOn(now);
 
+        const nextTitle = interference > 0
+            ? `TACTICAL GRID [${rangeLabel}] [STATIC ${interference}%]`
+            : `TACTICAL GRID (H) [${rangeLabel}]`;
+        if (this.titleText.text !== nextTitle) {
+            this.titleText.text = nextTitle;
+        }
         if (interference > 0) {
-            this.titleText.text = `TACTICAL GRID [${rangeLabel}] [STATIC ${interference}%]`;
             const staticCount = Math.floor((interference / 100) * 20);
             for (let i = 0; i < staticCount; i++) {
                 const sx = Math.random() * MAP_SIZE;
                 const sy = 30 + Math.random() * (MAP_SIZE - 30);
                 this.blipsGraphics.rect(sx, sy, 1, 1).fill({ color: 0x608090, alpha: 0.4 });
             }
-        } else {
-            this.titleText.text = `TACTICAL GRID (H) [${rangeLabel}]`;
         }
         const cx = HALF_SIZE;
         const cy = HALF_SIZE + 10;
@@ -209,7 +212,9 @@ export class SmallMap {
             }
 
             const label = this.getLabel(labelIdx++);
-            label.text = planet.name;
+            if (label.text !== planet.name) {
+                label.text = planet.name;
+            }
             label.position.set(px, py + 4);
             label.visible = true;
         }
@@ -327,6 +332,9 @@ export const SmallMapControlSystem = new System({
     },
 });
 
+const SMALL_MAP_REDRAW_INTERVAL_MS = 66;
+const lastSmallMapDrawAt = new WeakMap<SmallMap, { time: number; target?: string; range: number }>();
+
 export const DrawSmallMapSystem = new System({
     name: "DrawSmallMapSystem",
     args: [
@@ -347,10 +355,6 @@ export const DrawSmallMapSystem = new System({
         Optional(PlayerStateComponent),
     ] as const,
     step(smallMap, screenSize, playerMovement, _selector, playerUuid, playerTarget, jumpRoute, ships, allPlanets, ores, systemId, gameData, time, planetTarget, localState) {
-        const planets = targetableStellars(allPlanets, row => row[2].id, localState);
-        const interference = (systemId && gameData)
-            ? (gameData.data.System.getCached(systemId)?.interference ?? 0)
-            : 0;
         if (!smallMap.visible) {
             return;
         }
@@ -360,6 +364,23 @@ export const DrawSmallMapSystem = new System({
             screenSize.x / 2 - MAP_SIZE - 20,
             -screenSize.y / 2 + 20,
         );
+
+        const now = time?.time ?? 0;
+        const activeTarget = playerTarget?.target ?? planetTarget?.target;
+        const prev = lastSmallMapDrawAt.get(smallMap);
+        if (prev
+            && prev.target === activeTarget
+            && prev.range === smallMap.currentRange
+            && now - prev.time >= 0
+            && now - prev.time < SMALL_MAP_REDRAW_INTERVAL_MS) {
+            return;
+        }
+        lastSmallMapDrawAt.set(smallMap, { time: now, target: activeTarget, range: smallMap.currentRange });
+
+        const planets = targetableStellars(allPlanets, row => row[2].id, localState);
+        const interference = (systemId && gameData)
+            ? (gameData.data.System.getCached(systemId)?.interference ?? 0)
+            : 0;
 
         const shipEntries: Array<{ uuid: string; pos: { x: number; y: number }; isPlayer: boolean; isEscort: boolean; isHostile: boolean; isMission?: boolean }> = [];
         for (const [uuid, movement, , target, playerState, escort, missionShip] of ships) {
@@ -398,13 +419,13 @@ export const DrawSmallMapSystem = new System({
         smallMap.renderTacticalState(
             playerMovement.position,
             playerMovement.rotation.angle,
-            playerTarget?.target ?? planetTarget?.target,
+            activeTarget,
             jumpRoute?.route,
             shipEntries,
             planetEntries,
             interference,
             oreEntries,
-            time?.time ?? 0,
+            now,
         );
     },
 });

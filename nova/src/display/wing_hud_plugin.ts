@@ -249,6 +249,7 @@ function createWingHudController(): WingHudController | undefined {
     let activePlayer: Entity | undefined;
     let activeGameData: GameDataInterface | undefined;
     let activeSystemId = '';
+    let lastHudSyncAt = 0;
 
     const controller: WingHudController = {
         root,
@@ -266,6 +267,16 @@ function createWingHudController(): WingHudController | undefined {
             activeSystemId = systemId;
 
             const now = Date.now();
+            if (!playerState.wingId && controller.lastRenderKey === 'solo') {
+                return;
+            }
+            if (playerState.wingId
+                && controller.lastRenderKey !== ''
+                && now - lastHudSyncAt < 200) {
+                return;
+            }
+            lastHudSyncAt = now;
+
             if (playerState.wingId && now - controller.lastDirectoryFetchAt > DIRECTORY_POLL_INTERVAL_MS) {
                 controller.lastDirectoryFetchAt = now;
                 const mode = playerState.gameMode ?? 'story';
@@ -277,6 +288,18 @@ function createWingHudController(): WingHudController | undefined {
                         }
                     })
                     .catch(() => {});
+            }
+
+            if (!playerState.wingId) {
+                controller.lastRenderKey = 'solo';
+                renderWingHud(root, { wingId: undefined, leaderSystemId: undefined, members: [], needsJumpToWing: false }, controller, {
+                    onOpenRoster: () => {
+                        activeWorld?.emitNow(OpenPilotDirectoryEvent, undefined);
+                    },
+                    onTargetWingmate: () => {},
+                    onPlotToSystem: () => {},
+                });
+                return;
             }
 
             const summary = collectWingHudMembers({

@@ -42,6 +42,9 @@ interface StarfieldArgs {
 interface PositionedStar {
     x: number;
     y: number;
+    rotation: number;
+    scaleX?: number;
+    scale?: { x: number };
 }
 
 /**
@@ -124,8 +127,8 @@ class Starfield {
                 texture: this.textures[0],
                 dynamicProperties: {
                     position: true,
-                    scale: false,
-                    rotation: false,
+                    scale: true,
+                    rotation: true,
                     color: false,
                 },
             });
@@ -162,7 +165,9 @@ class Starfield {
         this.updatePositions(this.lastShipX, this.lastShipY);
     }
 
-    private updatePositions(sx: number, sy: number) {
+    private wasWarping = false;
+
+    private updatePositions(sx: number, sy: number, vx = 0, vy = 0) {
         const spanX = this.screen.width;
         const spanY = this.screen.height;
         const halfW = spanX * 0.5;
@@ -173,6 +178,13 @@ class Starfield {
         const items = this.items;
         const count = items.length;
 
+        const speedSq = vx * vx + vy * vy;
+        const isWarping = speedSq > 480 * 480;
+        const warpAngle = isWarping ? Math.atan2(vy, vx) : 0;
+        const warpExcess = isWarping ? Math.min(18, (Math.sqrt(speedSq) - 480) / 70) : 0;
+        const resetWarp = !isWarping && this.wasWarping;
+        this.wasWarping = isWarping;
+
         for (let i = 0; i < count; i++) {
             const p = parallax[i];
             let x = (baseX[i] - sx * p) % spanX;
@@ -182,13 +194,37 @@ class Starfield {
             const item = items[i];
             item.x = x - halfW;
             item.y = y - halfH;
+            if (isWarping) {
+                item.rotation = warpAngle;
+                const nextScale = 1 + warpExcess * (0.4 + p);
+                if (item.scaleX !== undefined) {
+                    item.scaleX = nextScale;
+                } else if (item.scale) {
+                    item.scale.x = nextScale;
+                }
+            } else if (resetWarp) {
+                item.rotation = 0;
+                if (item.scaleX !== undefined) {
+                    item.scaleX = 1;
+                } else if (item.scale) {
+                    item.scale.x = 1;
+                }
+            }
         }
     }
 
-    draw(shipPos: Vector) {
+    draw(shipPos: Vector, shipVel?: Vector) {
+        const vx = shipVel?.x ?? 0;
+        const vy = shipVel?.y ?? 0;
+        if (shipPos.x === this.lastShipX
+            && shipPos.y === this.lastShipY
+            && !this.wasWarping
+            && vx * vx + vy * vy <= 480 * 480) {
+            return;
+        }
         this.lastShipX = shipPos.x;
         this.lastShipY = shipPos.y;
-        this.updatePositions(shipPos.x, shipPos.y);
+        this.updatePositions(shipPos.x, shipPos.y, vx, vy);
     }
 
     resize(width: number, height: number) {
@@ -210,7 +246,7 @@ export function starfield({ density = 0.00002,
         args: [MovementStateComponent, StarfieldResource,
             PlayerShipSelector] as const,
         step(movementState, starfield) {
-            starfield.draw(movementState.position);
+            starfield.draw(movementState.position, movementState.velocity);
         }
     });
 

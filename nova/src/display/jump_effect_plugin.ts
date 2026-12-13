@@ -123,6 +123,8 @@ function applyJumpGraphic(
         : progress;
 }
 
+const activeJumpingGraphics = new WeakSet<object>();
+
 export const JumpEffectSystem = new System({
     name: 'JumpEffectSystem',
     after: [ClearJumpWakes, ObjectDrawSystem],
@@ -150,9 +152,13 @@ export const JumpEffectSystem = new System({
             return;
         }
         if (!jump) {
-            resetGraphic(graphic);
+            if (activeJumpingGraphics.has(graphic)) {
+                activeJumpingGraphics.delete(graphic);
+                resetGraphic(graphic);
+            }
             return;
         }
+        activeJumpingGraphics.add(graphic);
 
         const isArriving = jump.phase === 'arriving';
         const progress = isArriving

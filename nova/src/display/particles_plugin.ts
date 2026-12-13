@@ -16,6 +16,7 @@ import { DamagedEvent, DisabledComponent } from "../nova_plugin/death_plugin";
 import { HitFeedbackEvent } from "../nova_plugin/damage_events";
 import { IsIonizedComponent } from "../nova_plugin/ionization_plugin";
 import { AsteroidComponent, AsteroidDataComponent } from "../nova_plugin/asteroid_plugin";
+import { AnimationGraphicComponent } from "./animation_graphic_plugin";
 import { Space } from "./space_resource";
 import { attachGraphic, ManagedGraphic } from './managed_graphic';
 
@@ -164,35 +165,72 @@ const HitEmitterSystem = new System({
     }
 });
 
+const IONIZED_SPARK_TINTS = [0xa040ff, 0xd070ff, 0x7020ff] as const;
+const DISABLED_SPARK_TINTS = [0x60d0ff, 0x90f0ff, 0xffe060] as const;
+const THRUSTER_TINTS = [0xd8f8ff, 0x66ccff, 0x3898ff] as const;
+
 const ShipExhaustParticleSystem = new System({
     name: "ShipExhaustParticleSystem",
     args: [ShipComponent, MovementStateComponent,
-        ParticleContainerResource, ActiveParticlesResource, TimeResource] as const,
-    step(_ship, movementState, container, activeList, time) {
-        if (movementState.accelerating <= 0 || !movementState.position) return;
-        if (activeList.length >= MAX_ACTIVE_PARTICLES) return;
-        if (time.frame % 2 !== 0) return;
+        ParticleContainerResource, ActiveParticlesResource, TimeResource,
+        Optional(AnimationGraphicComponent)] as const,
+    step(_ship, movementState, container, activeList, time, graphic) {
+        if (!movementState.position || activeList.length >= MAX_ACTIVE_PARTICLES) return;
+        const accelerating = movementState.accelerating > 0;
+        const turning = movementState.turning !== 0;
+        if (!accelerating && !turning) return;
 
-        const forward = movementState.rotation.getUnitVector();
-        const offset = 18;
-        const originX = movementState.position.x - forward.x * offset;
-        const originY = movementState.position.y - forward.y * offset;
+        const theta = movementState.rotation.angle;
+        const fwdX = Math.sin(theta);
+        const fwdY = -Math.cos(theta);
+        const shipSpan = graphic && graphic.size.y > 0
+            ? Math.max(12, Math.min(48, graphic.size.y * 0.36))
+            : 18;
 
-        const spreadAngle = (Math.random() - 0.5) * 0.4;
-        const exhaustSpeed = 60 + Math.random() * 40;
-        const backX = -forward.x * exhaustSpeed + forward.y * spreadAngle * exhaustSpeed;
-        const backY = -forward.y * exhaustSpeed - forward.x * spreadAngle * exhaustSpeed;
+        if (accelerating && time.frame % 2 === 0) {
+            const originX = movementState.position.x - fwdX * shipSpan;
+            const originY = movementState.position.y - fwdY * shipSpan;
 
-        const lifetime = 0.35 + Math.random() * 0.15;
-        const particle = acquireParticle(originX, originY, 1.8, 0x58c0ff, 0.85);
-        container.addParticle(particle);
-        activeList.push({
-            particle,
-            vx: movementState.velocity.x * 0.3 + backX,
-            vy: movementState.velocity.y * 0.3 + backY,
-            lifetime,
-            maxLifetime: lifetime,
-        });
+            const spreadAngle = (Math.random() - 0.5) * 0.32;
+            const exhaustSpeed = 75 + Math.random() * 55;
+            const backX = -fwdX * exhaustSpeed + fwdY * spreadAngle * exhaustSpeed;
+            const backY = -fwdY * exhaustSpeed - fwdX * spreadAngle * exhaustSpeed;
+
+            const lifetime = 0.28 + Math.random() * 0.18;
+            const tint = THRUSTER_TINTS[Math.floor(Math.random() * THRUSTER_TINTS.length)]!;
+            const size = 1.6 + Math.random() * 0.9;
+            const particle = acquireParticle(originX, originY, size, tint, 0.9);
+            container.addParticle(particle);
+            activeList.push({
+                particle,
+                vx: movementState.velocity.x * 0.35 + backX,
+                vy: movementState.velocity.y * 0.35 + backY,
+                lifetime,
+                maxLifetime: lifetime,
+            });
+        }
+
+        // Subtle RCS lateral attitude-thruster puff while banking/turning
+        if (turning && time.frame % 4 === 0 && activeList.length < MAX_ACTIVE_PARTICLES) {
+            const rightX = Math.cos(theta);
+            const rightY = Math.sin(theta);
+            // Turning right (+1) pushes nose right via a puff firing left (-right) from the nose
+            const dir = -Math.sign(movementState.turning);
+            const noseOffset = shipSpan * 0.65;
+            const rcsX = movementState.position.x + fwdX * noseOffset + rightX * dir * 4;
+            const rcsY = movementState.position.y + fwdY * noseOffset + rightY * dir * 4;
+            const puffSpeed = 35 + Math.random() * 20;
+            const lifetime = 0.14 + Math.random() * 0.08;
+            const particle = acquireParticle(rcsX, rcsY, 1.1, 0x99ddff, 0.55);
+            container.addParticle(particle);
+            activeList.push({
+                particle,
+                vx: movementState.velocity.x * 0.6 + rightX * dir * puffSpeed,
+                vy: movementState.velocity.y * 0.6 + rightY * dir * puffSpeed,
+                lifetime,
+                maxLifetime: lifetime,
+            });
+        }
     },
 });
 
@@ -216,6 +254,7 @@ const DisabledShipSparkSystem = new System({
         if (Math.random() > 0.12) return;
 
         const count = 1 + (Math.random() < 0.25 ? 1 : 0);
+        const tints = ionized ? IONIZED_SPARK_TINTS : DISABLED_SPARK_TINTS;
         for (let i = 0; i < count; i++) {
             const radius = 8 + Math.random() * 20;
             const posAngle = Math.random() * Math.PI * 2;
@@ -225,7 +264,6 @@ const DisabledShipSparkSystem = new System({
             const ejectAngle = Math.random() * Math.PI * 2;
             const speed = 25 + Math.random() * 35;
             const lifetime = 0.10 + Math.random() * 0.15;
-            const tints = ionized ? [0xa040ff, 0xd070ff, 0x7020ff] : [0x60d0ff, 0x90f0ff, 0xffe060];
             const tint = tints[Math.floor(Math.random() * tints.length)]!;
 
             const particle = acquireParticle(sparkX, sparkY, 1.5, tint, 1);
