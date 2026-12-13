@@ -404,7 +404,7 @@ export const PilotDialogsPlugin: Plugin = {
         playerChatDialog?.container.parent?.removeChild(playerChatDialog.container);
         world.resources.delete(PlayerChatDialogResource);
         const boardingDialog = world.resources.get(BoardingDialogResource);
-        (boardingDialog as any)?.container.parent?.removeChild(boardingDialog.container);
+        boardingDialog?.container.parent?.removeChild(boardingDialog.container);
         world.resources.delete(BoardingDialogResource);
         const missionOffer = world.resources.get(FlightMissionOfferResource);
         missionOffer?.container.parent?.removeChild(missionOffer.container);

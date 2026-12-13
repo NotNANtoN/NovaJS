@@ -131,7 +131,6 @@ describe('stored ship restoration', () => {
                 phaseStartedAt: 1,
                 transitionAt: 2,
                 requiresAdjacency: true,
-                arrivalSoundPending: false,
             });
 
         const result = restoreStoredShip(

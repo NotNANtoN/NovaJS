@@ -145,7 +145,6 @@ describe('PatrolPlugin', () => {
                 phaseStartedAt: 0,
                 transitionAt: 1,
                 requiresAdjacency: true,
-                arrivalSoundPending: false,
             } as const);
             const disabled = makePatroller('disabled');
             disabled.components.set(DisabledComponent, true);

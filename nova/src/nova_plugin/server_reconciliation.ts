@@ -7,17 +7,37 @@ export interface RevisionCommitter {
     commit(): void;
 }
 
-type PendingServerBits = Map<number, { value: boolean; revision?: number }>;
-// Mission bits the server authored (special-ship goals) that the owner has
+export type StellarChange =
+    | { id: string; destroyed: true; regenAt?: number }
+    | { id: string; destroyed: false };
+
+type PendingBit = { value: boolean; revision?: number };
+type PendingStellar =
+    | { destroyed: true; regenAt?: number; revision?: number }
+    | { destroyed: false; revision?: number };
+
+// Mission bits and stellar destructions the server authored that the owner has
 // not yet acknowledged. Keyed by owning peer.
-const serverMissionBits = new Map<string, PendingServerBits>();
-
-type PendingStellar = { destroyed: boolean; regenAt?: number; revision?: number };
-// Stellar destructions the server recorded for a pilot (spöb Strength
-// broken by its weapons) that the owner has not yet acknowledged.
+const serverMissionBits = new Map<string, Map<number, PendingBit>>();
 const serverStellars = new Map<string, Map<string, PendingStellar>>();
-
 const playerStateEchoes = new Set<string>();
+
+function commitRevision(authority: RevisionCommitter | undefined): number | undefined {
+    if (!authority || authority.retired) return undefined;
+    authority.commit();
+    return authority.balance.revision;
+}
+
+function getOrCreateMap<K, V>(outer: Map<string, Map<K, V>>, owner: string): Map<K, V> {
+    let inner = outer.get(owner);
+    if (!inner) { inner = new Map(); outer.set(owner, inner); }
+    return inner;
+}
+
+function isAcknowledged(revision: number | undefined, remoteRevision: number | undefined,
+    matchesFallback: () => boolean): boolean {
+    return revision !== undefined ? (remoteRevision ?? -1) >= revision : matchesFallback();
+}
 
 /** True once after an owner write had server mission progress merged in. */
 export function takePlayerStateEcho(owner: string): boolean {
@@ -38,45 +58,25 @@ export function clearServerReconciliation(owner?: string): void {
 }
 
 /** Copy with overrides, keeping the non-enumerable freeSpace getter. */
-export function withPlayerStateOverrides(
-    state: PlayerState,
-    overrides: Partial<PlayerState>,
-): PlayerState {
+export function withPlayerStateOverrides(state: PlayerState, overrides: Partial<PlayerState>): PlayerState {
     const copy = { ...state, ...overrides } as PlayerState;
     const freeSpace = Object.getOwnPropertyDescriptor(state, 'freeSpace');
-    if (freeSpace?.get) {
-        Object.defineProperty(copy, 'freeSpace', freeSpace);
-    }
+    if (freeSpace?.get) Object.defineProperty(copy, 'freeSpace', freeSpace);
     return copy;
 }
 
 /**
  * Remember server-authored mission bit changes until the owner has seen them.
- * With a combat authority the change is stamped with a fresh ledger revision,
- * which the next projection carries to the owner in the same PlayerState
- * delta; an owner write at or past that revision has observed the bits. Without
- * an authority (tests, legacy stores) echoing the value acknowledges it.
+ * With a combat authority the change is stamped with a fresh ledger revision;
+ * without an authority (tests, legacy stores) echoing the value acknowledges it.
  */
-export function recordServerMissionBits(
-    owner: string,
-    authority: RevisionCommitter | undefined,
-    changes: Iterable<readonly [number, boolean]>,
-): void {
+export function recordServerMissionBits(owner: string, authority: RevisionCommitter | undefined,
+    changes: Iterable<readonly [number, boolean]>): void {
     const list = [...changes];
     if (list.length === 0) return;
-    let revision: number | undefined;
-    if (authority && !authority.retired) {
-        authority.commit();
-        revision = authority.balance.revision;
-    }
-    let pending = serverMissionBits.get(owner);
-    if (!pending) {
-        pending = new Map();
-        serverMissionBits.set(owner, pending);
-    }
-    for (const [bit, value] of list) {
-        pending.set(bit, { value, revision });
-    }
+    const revision = commitRevision(authority);
+    const pending = getOrCreateMap(serverMissionBits, owner);
+    for (const [bit, value] of list) pending.set(bit, { value, revision });
 }
 
 /**
@@ -84,79 +84,54 @@ export function recordServerMissionBits(
  * owner has seen it: a stale full PlayerState from the owner must not
  * resurrect a stellar it destroyed or drop its regeneration date.
  */
-export function recordServerStellarChanges(
-    owner: string,
-    authority: RevisionCommitter | undefined,
-    changes: Iterable<{ id: string; destroyed: boolean; regenAt?: number }>,
-): void {
+export function recordServerStellarChanges(owner: string, authority: RevisionCommitter | undefined,
+    changes: Iterable<StellarChange>): void {
     const list = [...changes];
     if (list.length === 0) return;
-    let revision: number | undefined;
-    if (authority && !authority.retired) {
-        authority.commit();
-        revision = authority.balance.revision;
-    }
-    let pending = serverStellars.get(owner);
-    if (!pending) {
-        pending = new Map();
-        serverStellars.set(owner, pending);
-    }
-    for (const { id, destroyed, regenAt } of list) {
-        pending.set(resourceId(id), { destroyed, regenAt, revision });
+    const revision = commitRevision(authority);
+    const pending = getOrCreateMap(serverStellars, owner);
+    for (const change of list) {
+        pending.set(resourceId(change.id), change.destroyed
+            ? { destroyed: true, regenAt: change.regenAt, revision }
+            : { destroyed: false, revision });
     }
 }
 
 /** A server-recorded destruction the owner has not acknowledged yet. */
-export function hasPendingServerDestruction(
-    owner: string,
-    planetId: string,
-): boolean {
+export function hasPendingServerDestruction(owner: string, planetId: string): boolean {
     for (const [id, entry] of serverStellars.get(owner) ?? []) {
         if (entry.destroyed && sameResourceId(id, planetId)) return true;
     }
     return false;
 }
 
-function stellarMatches(
-    state: PlayerState,
-    id: string,
-    entry: PendingStellar,
-): boolean {
-    const destroyed = state.destroyedStellars.some(stellar =>
-        sameResourceId(stellar, id));
+function stellarMatches(destroyedStellars: readonly string[],
+    stellarRegen: Readonly<Record<string, number>> | undefined, id: string, entry: PendingStellar): boolean {
+    const destroyed = destroyedStellars.some(stellar => sameResourceId(stellar, id));
     if (destroyed !== entry.destroyed) return false;
     if (!entry.destroyed) return true;
-    const regenKey = Object.keys(state.stellarRegen ?? {})
-        .find(key => sameResourceId(key, id));
-    const regenAt = regenKey === undefined ? undefined : state.stellarRegen![regenKey];
-    return regenAt === entry.regenAt;
+    const regenKey = Object.keys(stellarRegen ?? {}).find(key => sameResourceId(key, id));
+    return (regenKey === undefined ? undefined : stellarRegen![regenKey]) === entry.regenAt;
 }
 
-function mergeServerStellars(
-    merged: PlayerState,
-    owner: string,
-    remoteRevision: number | undefined,
-): Pick<PlayerState, 'destroyedStellars' | 'stellarRegen'> | undefined {
+function mergeServerStellars(merged: PlayerState, owner: string,
+    remoteRevision: number | undefined): Pick<PlayerState, 'destroyedStellars' | 'stellarRegen'> | undefined {
     const pending = serverStellars.get(owner);
     if (!pending) return undefined;
     let destroyedStellars = merged.destroyedStellars;
     let stellarRegen = merged.stellarRegen;
     let changed = false;
     for (const [id, entry] of pending) {
-        const acknowledged = entry.revision !== undefined
-            ? (remoteRevision ?? -1) >= entry.revision
-            : stellarMatches(merged, id, entry);
-        if (acknowledged) {
+        if (isAcknowledged(entry.revision, remoteRevision, () =>
+            stellarMatches(merged.destroyedStellars, merged.stellarRegen, id, entry))) {
             pending.delete(id);
             continue;
         }
-        const current = { ...merged, destroyedStellars, stellarRegen } as PlayerState;
-        if (stellarMatches(current, id, entry)) continue;
+        if (stellarMatches(destroyedStellars, stellarRegen, id, entry)) continue;
         changed = true;
-        destroyedStellars = destroyedStellars.filter(stellar =>
-            !sameResourceId(stellar, id));
-        const schedule = Object.fromEntries(Object.entries(stellarRegen ?? {})
-            .filter(([key]) => !sameResourceId(key, id)));
+        destroyedStellars = destroyedStellars.filter(stellar => !sameResourceId(stellar, id));
+        const schedule = Object.fromEntries(
+            Object.entries(stellarRegen ?? {}).filter(([key]) => !sameResourceId(key, id)));
         if (entry.destroyed) {
             destroyedStellars = [...destroyedStellars, id];
             if (entry.regenAt !== undefined) schedule[id] = entry.regenAt;
@@ -167,8 +142,37 @@ function mergeServerStellars(
     return changed ? { destroyedStellars, stellarRegen } : undefined;
 }
 
-function missionEntryKey(entry: PlayerState['activeMissions'][number]): string {
+type MissionEntry = PlayerState['activeMissions'][number];
+type ShipGoalProgress = NonNullable<MissionEntry['shipGoalProgress']>;
+
+function missionEntryKey(entry: MissionEntry): string {
     return entry.missionUuid ?? `${entry.missionId}:${entry.acceptedDate ?? 0}`;
+}
+
+function progressEquals(a: ShipGoalProgress | undefined, b: ShipGoalProgress | undefined): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    return a.goal === b.goal && a.total === b.total
+        && a.destroyed === b.destroyed && a.disabled === b.disabled
+        && a.boarded === b.boarded && a.observed === b.observed && a.lost === b.lost
+        && a.completed === b.completed && a.shipDoneApplied === b.shipDoneApplied;
+}
+
+function mergeShipGoalProgress(owner: ShipGoalProgress | undefined,
+    server: ShipGoalProgress | undefined): ShipGoalProgress | undefined {
+    if (!server) return owner;
+    if (!owner) return server;
+    if (server.goal !== owner.goal || server.total !== owner.total) return owner;
+    return {
+        ...owner,
+        destroyed: Math.max(owner.destroyed, server.destroyed),
+        disabled: Math.max(owner.disabled, server.disabled),
+        boarded: Math.max(owner.boarded, server.boarded),
+        observed: Math.max(owner.observed, server.observed),
+        lost: Math.max(owner.lost, server.lost),
+        completed: owner.completed || server.completed,
+        shipDoneApplied: owner.shipDoneApplied || server.shipDoneApplied,
+    };
 }
 
 /**
@@ -178,52 +182,17 @@ function missionEntryKey(entry: PlayerState['activeMissions'][number]): string {
  * of each; a mission the server failed cannot be revived by a stale write.
  * Entries the owner removed (completed/aborted on landing) stay removed.
  */
-export function mergeServerMissionProgress(
-    local: PlayerState,
-    merged: PlayerState,
-    owner: string,
-    remoteRevision: number | undefined,
-): PlayerState {
-    const localEntries = new Map(local.activeMissions?.map(entry =>
-        [missionEntryKey(entry), entry] as const) ?? []);
+export function mergeServerMissionProgress(local: PlayerState, merged: PlayerState,
+    owner: string, remoteRevision: number | undefined): PlayerState {
+    const localEntries = new Map(
+        (local.activeMissions ?? []).map(entry => [missionEntryKey(entry), entry] as const));
     let activeMissions = merged.activeMissions;
-    activeMissions?.forEach((entry, index) => {
+    (activeMissions ?? []).forEach((entry, index) => {
         const server = localEntries.get(missionEntryKey(entry));
         if (!server) return;
-        const serverProgress = server.shipGoalProgress;
-        const ownerProgress = entry.shipGoalProgress;
         const failed = server.state === 'failed' && entry.state === 'active';
-        let progress = ownerProgress;
-        if (serverProgress && (!ownerProgress
-            || serverProgress.goal !== ownerProgress.goal
-            || serverProgress.total !== ownerProgress.total)) {
-            progress = ownerProgress ?? serverProgress;
-        } else if (serverProgress && ownerProgress) {
-            progress = {
-                ...ownerProgress,
-                destroyed: Math.max(ownerProgress.destroyed, serverProgress.destroyed),
-                disabled: Math.max(ownerProgress.disabled, serverProgress.disabled),
-                boarded: Math.max(ownerProgress.boarded, serverProgress.boarded),
-                observed: Math.max(ownerProgress.observed, serverProgress.observed),
-                lost: Math.max(ownerProgress.lost, serverProgress.lost),
-                completed: ownerProgress.completed || serverProgress.completed,
-                shipDoneApplied: ownerProgress.shipDoneApplied
-                    || serverProgress.shipDoneApplied,
-            };
-        }
-        const progressEqual = progress === ownerProgress || (
-            progress !== undefined && ownerProgress !== undefined
-            && progress.goal === ownerProgress.goal
-            && progress.total === ownerProgress.total
-            && progress.destroyed === ownerProgress.destroyed
-            && progress.disabled === ownerProgress.disabled
-            && progress.boarded === ownerProgress.boarded
-            && progress.observed === ownerProgress.observed
-            && progress.lost === ownerProgress.lost
-            && progress.completed === ownerProgress.completed
-            && progress.shipDoneApplied === ownerProgress.shipDoneApplied
-        );
-        if (!failed && progressEqual) return;
+        const progress = mergeShipGoalProgress(entry.shipGoalProgress, server.shipGoalProgress);
+        if (!failed && progressEquals(progress, entry.shipGoalProgress)) return;
         if (activeMissions === merged.activeMissions) activeMissions = [...activeMissions];
         activeMissions[index] = {
             ...entry,
@@ -231,14 +200,12 @@ export function mergeServerMissionProgress(
             ...(progress ? { shipGoalProgress: progress } : {}),
         };
     });
+
     let missionBits = merged.missionBits;
     const pending = serverMissionBits.get(owner);
     if (pending) {
         for (const [bit, { value, revision }] of pending) {
-            const acknowledged = revision !== undefined
-                ? (remoteRevision ?? -1) >= revision
-                : missionBits[bit] === value;
-            if (acknowledged) {
+            if (isAcknowledged(revision, remoteRevision, () => missionBits[bit] === value)) {
                 pending.delete(bit);
                 continue;
             }
@@ -249,9 +216,9 @@ export function mergeServerMissionProgress(
         }
         if (pending.size === 0) serverMissionBits.delete(owner);
     }
+
     const stellars = mergeServerStellars(merged, owner, remoteRevision);
-    if (activeMissions === merged.activeMissions && missionBits === merged.missionBits
-        && !stellars) {
+    if (activeMissions === merged.activeMissions && missionBits === merged.missionBits && !stellars) {
         return merged;
     }
     // The merged value becomes the replication baseline without being sent,

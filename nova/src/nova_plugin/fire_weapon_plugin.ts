@@ -14,66 +14,55 @@ import { Plugin } from 'nova_ecs/plugin';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import { MovementState, MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
-import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { AdvanceNetworkPlaybackSystem, MovementPlayback, MovementPlaybackComponent, PeerClock } from 'nova_ecs/plugins/network_timing';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Provide } from 'nova_ecs/provide';
 import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { DefaultMap } from 'nova_ecs/utils';
 import { SingletonComponent } from 'nova_ecs/world';
+import { assert, assertNever } from '../common/assert';
 import { AnimationComponent } from './animation_plugin';
+import { DestructionStartedComponent } from './destruction_state';
 import { EntityBudget, EntityBudgetResource } from './entity_budget';
 import { applyExitPoint, ExitPointData, getExitPointData } from './exit_point';
+import { FireLogShot, fireLogReplayTiming, loggedShotEntityId } from './fire_sync';
 import { GameDataResource } from './game_data_resource';
 import { firstOrderWithFallback } from './guidance';
-import { TargetComponent } from './target_component';
-import { WeaponsStateComponent } from './weapons_state';
 import { ArmorComponent } from './health_plugin';
-import { DestructionStartedComponent } from './destruction_state';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { PlayerStateComponent } from './player_state';
-import { FireLogShot, fireLogReplayTiming, loggedShotEntityId } from './fire_sync';
 import { createShotRng, ShotRng } from './shot_rng';
+import { TargetComponent } from './target_component';
+import { WeaponsStateComponent } from './weapons_state';
 
-export const WeaponConstructors = new Resource<Map<WeaponData['type'],
-    { new(data: WeaponData, runQuery: RunQueryFunction): WeaponEntry }>>('WeaponConstructors');
+type WeaponEntryConstructor = { new(data: WeaponData, runQuery: RunQueryFunction): WeaponEntry };
 
+export const WeaponConstructors = new Resource<Map<WeaponData['type'], WeaponEntryConstructor>>('WeaponConstructors');
 export const WeaponEntries = new Resource<Gettable<WeaponEntry | undefined>>('WeaponEntries');
 
 type FireSubs = (id: string, source: string, sourceExpired?: boolean) => Entity[];
 export const FireSubs = new Resource<FireSubs>('FireSubs');
-
 export const SubCounts = new Component<DefaultMap<string, number>>('SubCount');
 
 export interface WeaponLocalState {
-    /**
-     * Fractional firing opportunities carried between simulation steps.
-     * Optional so state created by older clients can be upgraded in place.
-     */
-    shotsOwed?: number,
-    burstCount: number,
-    reloadingBurst: boolean,
-    wasFiring: boolean,
-    exitIndex: number,
-    /**
-     * Set once a simulation step has seen the current press. A press and its
-     * release can both arrive from the browser between two steps; without
-     * this the whole tap is discarded and no shot is ever fired.
-     */
-    pressObserved?: boolean,
-    /**
-     * The trigger was released before any step observed the press. Firing
-     * intent is held for exactly one step and then cleared.
-     */
-    releaseAfterStep?: boolean,
+    /** Fractional firing opportunities carried between simulation steps. */
+    shotsOwed?: number;
+    burstCount: number;
+    reloadingBurst: boolean;
+    wasFiring: boolean;
+    exitIndex: number;
+    /** Set once a simulation step has seen the current press. */
+    pressObserved?: boolean;
+    /** The trigger was released before any step observed the press. */
+    releaseAfterStep?: boolean;
 }
 export type WeaponsLocalState = DefaultMap<string, WeaponLocalState>;
-export const WeaponsComponent = new Component<WeaponsLocalState>('WeaponsComponent')
+export const WeaponsComponent = new Component<WeaponsLocalState>('WeaponsComponent');
 
 export function getDefaultWeaponLocalState(): WeaponLocalState {
     return {
-        // Preserve the old behavior of allowing a weapon to fire immediately
-        // when it is first pressed, while subsequent shots use the accumulator.
+        // Allow firing immediately on initial press, while subsequent shots use the accumulator.
         shotsOwed: 1,
         burstCount: 0,
         reloadingBurst: false,
@@ -85,78 +74,60 @@ export function getDefaultWeaponLocalState(): WeaponLocalState {
 }
 
 export const WeaponsComponentProvider = Provide({
-    name: "WeaponsComponentProvider",
+    name: 'WeaponsComponentProvider',
     provided: WeaponsComponent,
     update: [WeaponsStateComponent],
     args: [WeaponsStateComponent, Optional(WeaponsComponent)] as const,
     factory(weaponsState, previous) {
         // Preserve per-weapon reload/burst progress for retained weapons while
-        // pruning weapons removed from WeaponsState and seeding newly added ones.
-        const localState: WeaponsLocalState =
-            new DefaultMap<string, WeaponLocalState>(
-                getDefaultWeaponLocalState);
+        // pruning removed weapons and seeding newly added ones.
+        const localState: WeaponsLocalState = new DefaultMap(getDefaultWeaponLocalState);
         for (const [id, state] of previous ?? []) {
-            if (weaponsState.has(id)) {
-                localState.set(id, state);
-            }
+            if (weaponsState.has(id)) localState.set(id, state);
         }
         for (const id of weaponsState.keys()) {
-            if (!localState.has(id)) {
-                localState.set(id, getDefaultWeaponLocalState());
-            }
+            if (!localState.has(id)) localState.set(id, getDefaultWeaponLocalState());
         }
         return localState;
-    }
+    },
 });
 
+const CENTER_EXIT_POINT: ExitPointData = {
+    position: [0, 0, 0], upCompress: [0, 0], downCompress: [0, 0],
+};
+
 function getNextExitpoint(sourceMovement: MovementState, sourceAnimation: Animation,
-    weapon: WeaponData, localState: WeaponLocalState,
-    requestedExitIndex?: number) {
-    let exitPoint = sourceMovement.position;
-    let exitIndex = requestedExitIndex ?? localState.exitIndex;
-    let exitPointData: ExitPointData = {
-        position: [0, 0, 0],
-        upCompress: [0, 0],
-        downCompress: [0, 0],
+    weapon: WeaponData, localState: WeaponLocalState, requestedExitIndex?: number) {
+    if (weapon.exitType === 'center') {
+        return {
+            exitPoint: sourceMovement.position,
+            exitPointData: CENTER_EXIT_POINT,
+            exitIndex: requestedExitIndex ?? localState.exitIndex,
+        };
     }
-    if (weapon.exitType !== "center") {
-        const offset = sourceAnimation.exitPoints[weapon.exitType];
-        if (requestedExitIndex === undefined) {
-            localState.exitIndex =
-                ((localState.exitIndex ?? 0) + 1) % offset.length;
-            exitIndex = localState.exitIndex;
-        } else {
-            exitIndex = ((requestedExitIndex % offset.length) + offset.length)
-                % offset.length;
-        }
-
-        exitPointData = getExitPointData(sourceAnimation, weapon, {
-            ...localState,
-            exitIndex,
-        });
-        exitPoint = exitPoint.add(
-            applyExitPoint(exitPointData, sourceMovement.rotation)
-        ) as Position;
+    const offset = sourceAnimation.exitPoints[weapon.exitType];
+    let exitIndex: number;
+    if (requestedExitIndex === undefined) {
+        localState.exitIndex = ((localState.exitIndex ?? 0) + 1) % offset.length;
+        exitIndex = localState.exitIndex;
+    } else {
+        exitIndex = ((requestedExitIndex % offset.length) + offset.length) % offset.length;
     }
-
+    const exitPointData = getExitPointData(sourceAnimation, weapon, { ...localState, exitIndex });
+    const exitPoint = sourceMovement.position.add(applyExitPoint(exitPointData, sourceMovement.rotation)) as Position;
     return { exitPoint, exitPointData, exitIndex };
 }
 
 type Quadrant = 'frontQuadrant' | 'sidesQuadrant' | 'rearQuadrant';
 function getQuadrantForAngle(shipAngle: Angle, fireAngle: Angle): Quadrant {
-    const relativeAngle = shipAngle.subtract(fireAngle);
-    const absAngle = Math.abs(relativeAngle.angle);
-    if (absAngle < Math.PI / 4) {
-        return 'frontQuadrant';
-    } else if (absAngle > 3 * Math.PI / 4) {
-        return 'rearQuadrant';
-    }
+    const absAngle = Math.abs(shipAngle.subtract(fireAngle).angle);
+    if (absAngle < Math.PI / 4) return 'frontQuadrant';
+    if (absAngle > 3 * Math.PI / 4) return 'rearQuadrant';
     return 'sidesQuadrant';
 }
 
 function getQuadrant(source: Position, angle: Angle, target: Position): Quadrant {
-    const angleToOther = target.subtract(source).angle;
-    return getQuadrantForAngle(angle, angleToOther);
+    return getQuadrantForAngle(angle, target.subtract(source).angle);
 }
 
 /**
@@ -164,27 +135,23 @@ function getQuadrant(source: Position, angle: Angle, target: Position): Quadrant
  * `shipAngle` falls inside one of the weapon's configured blind spots.
  */
 export function isAngleInTurretBlindSpot(
-    shipAngle: Angle,
-    fireAngle: Angle,
-    blindSpots?: TurretBlindSpots,
+    shipAngle: Angle, fireAngle: Angle, blindSpots?: TurretBlindSpots,
 ): boolean {
-    if (!blindSpots || (!blindSpots.front && !blindSpots.side && !blindSpots.back)) {
-        return false;
-    }
+    if (!blindSpots || (!blindSpots.front && !blindSpots.side && !blindSpots.back)) return false;
     const quadrant = getQuadrantForAngle(shipAngle, fireAngle);
-    return (quadrant === 'frontQuadrant' && blindSpots.front)
-        || (quadrant === 'sidesQuadrant' && blindSpots.side)
-        || (quadrant === 'rearQuadrant' && blindSpots.back);
+    switch (quadrant) {
+        case 'frontQuadrant': return blindSpots.front;
+        case 'sidesQuadrant': return blindSpots.side;
+        case 'rearQuadrant': return blindSpots.back;
+        default: return assertNever(quadrant, 'Unknown turret quadrant');
+    }
 }
 
 export function sampleInaccuracy(accuracy: number, rng: ShotRng) {
     return 2 * (rng.next() - 0.5) * accuracy * (2 * Math.PI / 360);
 }
 
-/**
- * Returns evenly spaced angles centered around zero with a given spacing
- * inbetween.
- */
+/** Returns evenly spaced angles centered around zero with a given spacing inbetween. */
 export function getEvenlySpacedAngles(spacing: number, count: number) {
     const angles: Angle[] = [];
     let offset: number;
@@ -195,96 +162,80 @@ export function getEvenlySpacedAngles(spacing: number, count: number) {
     } else {
         offset = spacing / 2;
     }
-
     for (let i = 0; i < count / 2; i++) {
         const angle = i * spacing + offset;
-        angles.push(new Angle(angle));
-        angles.push(new Angle(-angle));
+        angles.push(new Angle(angle), new Angle(-angle));
     }
     return angles;
 }
 
 export function getRandomInCone(angle: number, count: number, rng: ShotRng) {
     const angles: Angle[] = [];
-    for (let i = 0; i < count; i++) {
-        angles[i] = new Angle((2 * rng.next() - 1) * angle);
-    }
+    for (let i = 0; i < count; i++) angles[i] = new Angle((2 * rng.next() - 1) * angle);
     return angles;
 }
 
 export const SourceComponent = new Component<string>('Source');
-export const ShotSeedComponent =
-    new Component<{ seed: number }>('ShotSeedComponent');
+export const ShotSeedComponent = new Component<{ seed: number }>('ShotSeedComponent');
 export const ShotPresentationDelayComponent = new Component<number>('ShotPresentationDelay');
-export interface AttackIntent {
-    target: string;
-}
+
+export interface AttackIntent { target: string; }
 /**
- * Immutable per-shot targeting evidence. It is intentionally server-local:
- * the authoritative server creates its own shot from the firing ship's
- * accepted TargetComponent and trigger state, so a client cannot attach or
- * rewrite this evidence on an in-flight projectile.
+ * Immutable per-shot targeting evidence. Server-local so a client cannot
+ * attach or rewrite targeting evidence on an in-flight projectile.
  */
-export const AttackIntentComponent =
-    new Component<AttackIntent>('AttackIntentComponent');
+export const AttackIntentComponent = new Component<AttackIntent>('AttackIntentComponent');
 replicationPolicies.register(AttackIntentComponent, {
-    codec: t.type({ target: t.string }),
-    authority: 'local-only',
+    codec: t.type({ target: t.string }), authority: 'local-only',
 });
 
 export function setAttackIntent(entity: Entity, target?: string): void {
-    if (target) {
-        entity.components.set(AttackIntentComponent, { target });
-    } else {
-        entity.components.delete(AttackIntentComponent);
-    }
+    if (target) entity.components.set(AttackIntentComponent, { target });
+    else entity.components.delete(AttackIntentComponent);
 }
 
 export function inheritedAttackTarget(
-    currentTarget: string | undefined,
-    attackIntent: AttackIntent | undefined,
+    currentTarget: string | undefined, attackIntent: AttackIntent | undefined,
 ): string | undefined {
     return attackIntent?.target ?? currentTarget;
 }
 
 export function attackOriginLocked(
-    destructionStarted: boolean | undefined,
-    armorCurrent: number | undefined,
+    destructionStarted: boolean | undefined, armorCurrent: number | undefined,
 ): boolean {
-    return Boolean(destructionStarted)
-        || armorCurrent !== undefined && armorCurrent <= 0;
+    return Boolean(destructionStarted) || (armorCurrent !== undefined && armorCurrent <= 0);
 }
-// TODO: Fix delta system to allow stuff that isn't an object.
-const OwnerComponentType = t.type({owner: t.string});
+
+const OwnerComponentType = t.type({ owner: t.string });
 type OwnerComponentType = t.TypeOf<typeof OwnerComponentType>;
 export const OwnerComponent = new Component<OwnerComponentType>('Owner');
 
-const FireFromEntityQuery = new Query([Optional(WeaponsComponent),
-    Entities, MovementStateComponent, AnimationComponent, UUID,
-    Optional(OwnerComponent), Optional(TargetComponent),
-    Optional(DestructionStartedComponent), Optional(ArmorComponent),
-    GetEntity, TimeResource] as const, 'FireFromEntityQuery');
+const FireFromEntityQuery = new Query([
+    Optional(WeaponsComponent), Entities, MovementStateComponent, AnimationComponent, UUID,
+    Optional(OwnerComponent), Optional(TargetComponent), Optional(DestructionStartedComponent),
+    Optional(ArmorComponent), GetEntity, TimeResource,
+] as const, 'FireFromEntityQuery');
 
-const SubsQuery = new Query([WeaponEntries, MovementStateComponent, Optional(SubCounts),
-    Optional(OwnerComponent), Optional(TargetComponent),
-    Optional(AttackIntentComponent), GetEntity, Optional(ShotSeedComponent),
-    TimeResource, Optional(ShotPresentationDelayComponent), Optional(MovementPlaybackComponent)] as const);
+const SubsQuery = new Query([
+    WeaponEntries, MovementStateComponent, Optional(SubCounts), Optional(OwnerComponent),
+    Optional(TargetComponent), Optional(AttackIntentComponent), GetEntity,
+    Optional(ShotSeedComponent), TimeResource, Optional(ShotPresentationDelayComponent),
+    Optional(MovementPlaybackComponent),
+] as const);
 
 const FireLogSourceQuery = new Query([
-    MovementStateComponent,
-    AnimationComponent,
-    Optional(OwnerComponent),
-    Optional(TargetComponent),
-    Optional(DestructionStartedComponent),
-    Optional(ArmorComponent),
+    MovementStateComponent, AnimationComponent, Optional(OwnerComponent),
+    Optional(TargetComponent), Optional(DestructionStartedComponent), Optional(ArmorComponent),
 ] as const, 'FireLogSourceQuery');
 
-const ConstructorQuery = new Query([Entities, Emit, WeaponEntries,
-    SingletonComponent, EntityBudgetResource] as const);
+const ConstructorQuery = new Query([
+    Entities, Emit, WeaponEntries, SingletonComponent, EntityBudgetResource,
+] as const);
 
 export const VulnerableToPD = new Component<undefined>('VulnerableToPD');
-const PointDefenseQuery = new Query([MovementStateComponent, Optional(OwnerComponent),
-    UUID, Optional(TargetComponent), VulnerableToPD] as const);
+const PointDefenseQuery = new Query([
+    MovementStateComponent, Optional(OwnerComponent), UUID, Optional(TargetComponent), VulnerableToPD,
+] as const);
 
 export interface ShotCreation {
     seed: number;
@@ -306,86 +257,59 @@ export interface FiredShot {
     inaccuracy: number;
 }
 
+function isPointDefenseGuidance(guidance: WeaponData['guidance']): boolean {
+    return guidance === 'pointDefense' || guidance === 'pointDefenseBeam';
+}
+
 export abstract class WeaponEntry {
     protected entities: EntityMap;
     protected emit: EmitFunction;
     protected budget: EntityBudget;
     protected abstract pointDefenseRangeSquared: number;
     readonly syncAsFireEvent: boolean = true;
+
     constructor(public data: WeaponData, protected runQuery: RunQueryFunction) {
         let weaponEntries: Gettable<WeaponEntry | undefined>;
-        [this.entities, this.emit, weaponEntries, , this.budget] =
-            runQuery(ConstructorQuery)[0];
+        [this.entities, this.emit, weaponEntries, , this.budget] = runQuery(ConstructorQuery)[0];
         if ('submunitions' in this.data) {
-            for (const sub of this.data.submunitions) {
-                weaponEntries.get(sub.id);
-            }
+            for (const sub of this.data.submunitions) weaponEntries.get(sub.id);
         }
     }
 
     protected guidance(exitPoint: Position, source: MovementState, target: MovementState) {
-        return firstOrderWithFallback(exitPoint, source.velocity, target.position,
-            target.velocity, this.data.shotSpeed);
+        return firstOrderWithFallback(
+            exitPoint, source.velocity, target.position, target.velocity, this.data.shotSpeed);
     }
 
-    abstract fire(position: Position, angle: Angle, owner?: string,
-        target?: string, source?: string, sourceVelocity?: Vector,
-        exitPointData?: ExitPointData,
+    abstract fire(position: Position, angle: Angle, owner?: string, target?: string,
+        source?: string, sourceVelocity?: Vector, exitPointData?: ExitPointData,
         shot?: ShotCreation): Entity | undefined;
 
-    fireFromEntity(source: string, seed: number,
-        inaccuracy = true, exitIndex?: number): Entity | undefined {
-        return this.fireFromEntityDetailed(
-            source, seed, inaccuracy, exitIndex)?.entity;
+    fireFromEntity(source: string, seed: number, inaccuracy = true, exitIndex?: number): Entity | undefined {
+        return this.fireFromEntityDetailed(source, seed, inaccuracy, exitIndex)?.entity;
     }
 
-    fireFromEntityDetailed(source: string, seed: number,
-        inaccuracy = true, exitIndex?: number,
-        extras?: { entityId?: string, target?: string }): FiredShot | undefined {
-        if ('guidance' in this.data
-            && (this.data.guidance === 'pointDefense'
-                || this.data.guidance === 'pointDefenseBeam')
-            && this.runQuery(PointDefenseQuery).length === 0) {
+    fireFromEntityDetailed(source: string, seed: number, inaccuracy = true, exitIndex?: number,
+        extras?: { entityId?: string; target?: string }): FiredShot | undefined {
+        if (isPointDefenseGuidance(this.data.guidance) && this.runQuery(PointDefenseQuery).length === 0) {
             return undefined;
         }
-        // TODO: This is expensive. Cache queries for different sources in nova_ecs or
-        // add a 'number of shots' argument.
         const results = this.runQuery(FireFromEntityQuery, source);
-        if (!results[0]) {
-            return undefined;
-        }
-        let [
-            weapons,
-            entities,
-            movement,
-            animation,
-            uuid,
-            owner,
-            targetVal,
-            destructionStarted,
-            armor,
-            entity,
-            time,
-        ] = results[0];
-        if (attackOriginLocked(destructionStarted, armor?.current)) {
-            return undefined;
-        }
-        if (!owner) {
-            owner = {owner: uuid};
-        }
+        if (!results[0]) return undefined;
+
+        let [weapons, entities, movement, animation, uuid, owner, targetVal,
+            destructionStarted, armor, entity, time] = results[0];
+        if (attackOriginLocked(destructionStarted, armor?.current)) return undefined;
+        owner = owner ?? { owner: uuid };
+
         let target = extras?.target ?? targetVal?.target;
         if (target && !entities.has(target)) {
             target = undefined;
-            if (targetVal) {
-                targetVal.target = undefined;
-            }
+            if (targetVal) targetVal.target = undefined;
         }
         let weapon: WeaponLocalState;
         if (exitIndex !== undefined) {
-            weapon = {
-                ...getDefaultWeaponLocalState(),
-                exitIndex,
-            };
+            weapon = { ...getDefaultWeaponLocalState(), exitIndex };
         } else {
             if (!weapons) {
                 weapons = new DefaultMap(getDefaultWeaponLocalState);
@@ -393,117 +317,78 @@ export abstract class WeaponEntry {
             }
             weapon = weapons.get(this.data.id);
         }
-        const { exitPoint, exitPointData } = getNextExitpoint(
-            movement, animation, this.data, weapon, exitIndex);
-
-        let targetMovement: MovementState | undefined;
-        if (target) {
-            targetMovement = entities.get(target)?.components
-                .get(MovementStateComponent);
-        }
+        const { exitPoint, exitPointData } = getNextExitpoint(movement, animation, this.data, weapon, exitIndex);
+        const targetMovement = target ? entities.get(target)?.components.get(MovementStateComponent) : undefined;
 
         let angle = movement.rotation;
-        if ('guidance' in this.data) {
-            // Player ships can fire turrets/beamTurrets straight ahead when no
-            // target is locked (for example when blasting asteroids or firing
-            // Vell-os Summer Bloom / Autumn Petal untargeted). NPCs still
-            // require a target before firing turrets.
-            if (!target
-                && !entity.components.has(PlayerShipSelector)
-                && !entity.components.has(PlayerStateComponent)
-                && (this.data.guidance === 'beamTurret'
-                    || this.data.guidance === 'turret')) {
-                return undefined;
-            }
-
-            if (this.data.guidance === 'rearQuadrant') {
+        const guidance = this.data.guidance;
+        switch (guidance) {
+            case 'unguided':
+            case 'guided':
+            case 'rocket':
+            case 'freefallBomb':
+            case 'beam':
+            case 'bay':
+                break;
+            case 'frontQuadrant':
+            case 'sidesQuadrant':
+                if (targetMovement && getQuadrant(movement.position, movement.rotation, targetMovement.position) === guidance) {
+                    angle = this.guidance(exitPoint, movement, targetMovement);
+                }
+                break;
+            case 'rearQuadrant':
                 angle = angle.add(Math.PI);
+                if (targetMovement && getQuadrant(movement.position, movement.rotation, targetMovement.position) === 'rearQuadrant') {
+                    angle = this.guidance(exitPoint, movement, targetMovement);
+                }
+                break;
+            case 'turret':
+            case 'beamTurret': {
+                // Player ships can fire turrets straight ahead untargeted; NPCs require a target.
+                const isPlayer = entity.components.has(PlayerShipSelector) || entity.components.has(PlayerStateComponent);
+                if (!target && !isPlayer) return undefined;
+                if (targetMovement) angle = this.guidance(exitPoint, movement, targetMovement);
+                if (isAngleInTurretBlindSpot(movement.rotation, angle, this.data.turretBlindSpots)) return undefined;
+                break;
             }
-
-            const quadrant = targetMovement
-                ? getQuadrant(movement.position, movement.rotation,
-                    targetMovement.position)
-                : undefined;
-
-            if ((this.data.guidance === quadrant
-                || this.data.guidance === 'turret'
-                || this.data.guidance === 'beamTurret')
-                && targetMovement) {
-                angle = this.guidance(exitPoint, movement, targetMovement);
-            }
-
-            if (this.data.guidance === 'pointDefense' ||
-                this.data.guidance === 'pointDefenseBeam') {
-                const targets = this.runQuery(PointDefenseQuery);
-                let closest: MovementState | undefined = undefined
-                let closestUuid: string | undefined = undefined;
+            case 'pointDefense':
+            case 'pointDefenseBeam': {
+                let closest: MovementState | undefined;
+                let closestUuid: string | undefined;
                 let distance2 = Infinity;
-                for (let [pdMovement, targetOwner, uuid, otherTarget] of targets) {
-                    if (!targetOwner) {
-                        targetOwner = {owner: uuid};
-                    }
-                    if (targetOwner === owner) {
-                        continue;
-                    }
-                    if (!(otherTarget?.target === owner.owner
-                        || otherTarget?.target === source)) {
-                        continue;
-                    }
+                for (const [pdMovement, pdOwner, pdUuid, pdTarget] of this.runQuery(PointDefenseQuery)) {
+                    if ((pdOwner ?? { owner: pdUuid }) === owner) continue;
+                    if (pdTarget?.target !== owner.owner && pdTarget?.target !== source) continue;
                     const newDistance2 = pdMovement.position.subtract(exitPoint).lengthSquared;
-                    if (newDistance2 < distance2) {
-                        const aimAngle = this.guidance(exitPoint, movement, pdMovement);
-                        if (isAngleInTurretBlindSpot(movement.rotation, aimAngle, this.data.turretBlindSpots)) {
-                            continue;
-                        }
-                        closest = pdMovement;
-                        closestUuid = uuid;
-                        distance2 = newDistance2;
-                    }
+                    if (newDistance2 >= distance2) continue;
+                    const aimAngle = this.guidance(exitPoint, movement, pdMovement);
+                    if (isAngleInTurretBlindSpot(movement.rotation, aimAngle, this.data.turretBlindSpots)) continue;
+                    closest = pdMovement;
+                    closestUuid = pdUuid;
+                    distance2 = newDistance2;
                 }
-
-                if (closest && distance2 <= this.pointDefenseRangeSquared) {
-                    angle = this.guidance(exitPoint, movement, closest);
-                    target = closestUuid;
-                } else {
-                    return undefined;
-                }
+                if (!closest || distance2 > this.pointDefenseRangeSquared) return undefined;
+                angle = this.guidance(exitPoint, movement, closest);
+                target = closestUuid;
+                if (isAngleInTurretBlindSpot(movement.rotation, angle, this.data.turretBlindSpots)) return undefined;
+                break;
             }
-
-            if ((this.data.guidance === 'turret'
-                || this.data.guidance === 'beamTurret'
-                || this.data.guidance === 'pointDefense'
-                || this.data.guidance === 'pointDefenseBeam')
-                && isAngleInTurretBlindSpot(
-                    movement.rotation, angle, this.data.turretBlindSpots,
-                )) {
-                return undefined;
-            }
+            default:
+                return assertNever(guidance, 'Unknown weapon guidance');
         }
 
-        const inaccuracyOffset = inaccuracy
-            ? sampleInaccuracy(this.data.accuracy, createShotRng(seed))
-            : 0;
-        const shot = this.fire(exitPoint, angle.add(inaccuracyOffset),
-            owner.owner ?? source, target, source, movement.velocity,
-            exitPointData, {
-                seed,
-                inaccuracy: inaccuracyOffset,
-                createdAt: time.time,
-                fastForwardMs: 0,
-                entityId: extras?.entityId,
+        const inaccuracyOffset = inaccuracy ? sampleInaccuracy(this.data.accuracy, createShotRng(seed)) : 0;
+        const shot = this.fire(exitPoint, angle.add(inaccuracyOffset), owner.owner, target,
+            source, movement.velocity, exitPointData, {
+                seed, inaccuracy: inaccuracyOffset, createdAt: time.time,
+                fastForwardMs: 0, entityId: extras?.entityId,
             });
-        if (!shot) {
-            return undefined;
-        }
+        if (!shot) return undefined;
         const spawned = shot.components.get(MovementStateComponent);
         return {
             entity: shot,
-            position: spawned
-                ? Position.fromVectorLike(spawned.position)
-                : Position.fromVectorLike(exitPoint),
-            rotation: spawned
-                ? Angle.fromAngleLike(spawned.rotation)
-                : angle.add(inaccuracyOffset),
+            position: Position.fromVectorLike(spawned?.position ?? exitPoint),
+            rotation: spawned ? Angle.fromAngleLike(spawned.rotation) : angle.add(inaccuracyOffset),
             sourceVelocity: new Vector(movement.velocity.x, movement.velocity.y),
             target,
             inaccuracy: inaccuracyOffset,
@@ -512,67 +397,36 @@ export abstract class WeaponEntry {
 
     /**
      * Authoritative server fire from a pose the owning client already
-     * predicted. The server's copy of a client ship is up to RTT/2 behind;
-     * firing from it would make every player shot jump on confirmation.
-     * Returns undefined when this weapon cannot use a client pose (turrets
-     * and point defense still aim on the server) or when the pose is not
-     * plausible for the server's copy of the ship.
+     * predicted. Returns undefined for point defense or implausible poses.
      */
     fireFromPose(source: string, shot: {
-        seed: number,
-        exitIndex: number,
-        at: number,
-        position: Position,
-        rotation: Angle,
-        sourceVelocity: Vector,
-        inaccuracy: number,
-        entityId: string,
-        target?: string,
+        seed: number; exitIndex: number; at: number; position: Position; rotation: Angle;
+        sourceVelocity: Vector; inaccuracy: number; entityId: string; target?: string;
     }, now: number, maxAgeMs: number, maxDistance: number): FiredShot | undefined {
-        if ('guidance' in this.data && (this.data.guidance === 'pointDefense'
-            || this.data.guidance === 'pointDefenseBeam')) {
-            return undefined;
-        }
+        if (isPointDefenseGuidance(this.data.guidance)) return undefined;
         const age = now - shot.at;
-        if (!Number.isFinite(age) || age < -maxAgeMs || age > maxAgeMs) {
-            return undefined;
-        }
+        if (!Number.isFinite(age) || age < -maxAgeMs || age > maxAgeMs) return undefined;
         const result = this.runQuery(FireFromEntityQuery, source)[0];
-        if (!result) {
-            return undefined;
-        }
-        const [, entities, movement, animation, , owner, targetVal,
-            destructionStarted, armor] = result;
-        if (attackOriginLocked(destructionStarted, armor?.current)) {
-            return undefined;
-        }
+        if (!result) return undefined;
+
+        const [, entities, movement, animation, , owner, targetVal, destructionStarted, armor] = result;
+        if (attackOriginLocked(destructionStarted, armor?.current)) return undefined;
         const offset = shot.position.subtract(movement.position);
         const dx = Math.abs(offset.x) > BOUNDARY ? BOUNDARY * 2 - Math.abs(offset.x) : offset.x;
         const dy = Math.abs(offset.y) > BOUNDARY ? BOUNDARY * 2 - Math.abs(offset.y) : offset.y;
-        if (dx * dx + dy * dy > maxDistance * maxDistance) {
-            return undefined;
-        }
+        if (dx * dx + dy * dy > maxDistance * maxDistance) return undefined;
+
         let target = shot.target ?? targetVal?.target;
-        if (target && !entities.has(target)) {
-            target = undefined;
-        }
-        const { exitPointData } = getNextExitpoint(movement, animation, this.data, {
-            ...getDefaultWeaponLocalState(),
-            exitIndex: shot.exitIndex,
-        }, shot.exitIndex);
+        if (target && !entities.has(target)) target = undefined;
+        const { exitPointData } = getNextExitpoint(movement, animation, this.data,
+            { ...getDefaultWeaponLocalState(), exitIndex: shot.exitIndex }, shot.exitIndex);
         const fastForwardMs = Math.max(0, age);
-        const entity = this.fire(shot.position, shot.rotation,
-            owner?.owner ?? source, target, source, shot.sourceVelocity,
-            exitPointData, {
-                seed: shot.seed,
-                inaccuracy: shot.inaccuracy,
-                createdAt: now - fastForwardMs,
-                fastForwardMs,
-                entityId: shot.entityId,
+        const entity = this.fire(shot.position, shot.rotation, owner?.owner ?? source, target,
+            source, shot.sourceVelocity, exitPointData, {
+                seed: shot.seed, inaccuracy: shot.inaccuracy,
+                createdAt: now - fastForwardMs, fastForwardMs, entityId: shot.entityId,
             });
-        if (!entity) {
-            return undefined;
-        }
+        if (!entity) return undefined;
         return {
             entity,
             position: Position.fromVectorLike(shot.position),
@@ -583,141 +437,84 @@ export abstract class WeaponEntry {
         };
     }
 
-    reconcileFromLog(source: string, shot: FireLogShot, now: number, presentationDelayMs = 0, clock?: PeerClock): void {
+    reconcileFromLog(source: string, shot: FireLogShot, now: number,
+        presentationDelayMs = 0, clock?: PeerClock): void {
         // Do not resurrect a prediction that already hit something or expired.
         if (this.entities.has(loggedShotEntityId(source, shot.seq))) {
             this.fireFromLog(source, shot, now, true, presentationDelayMs, clock);
         }
     }
 
-    fireFromLog(source: string, shot: FireLogShot,
-        now: number, reconcile = false, presentationDelayMs = 0, clock?: PeerClock): Entity | undefined {
-        const duration = 'shotDuration' in this.data
-            ? this.data.shotDuration : 0;
+    fireFromLog(source: string, shot: FireLogShot, now: number,
+        reconcile = false, presentationDelayMs = 0, clock?: PeerClock): Entity | undefined {
+        const duration = 'shotDuration' in this.data ? this.data.shotDuration : 0;
         const timing = fireLogReplayTiming(shot.at + presentationDelayMs, now, duration);
         if (timing.expired) {
             if (reconcile) this.entities.delete(loggedShotEntityId(source, shot.seq));
             return undefined;
         }
         const result = this.runQuery(FireLogSourceQuery, source)[0];
-        if (!result) {
-            return undefined;
-        }
-        // A ship dying after firing does not cancel shots already accepted by
-        // the server. The spawn lockout applies to new intent, not historical logs.
+        if (!result) return undefined;
+        // A ship dying after firing does not cancel shots already accepted by the server.
         const [movement, animation, owner] = result;
-        const { exitPointData } = getNextExitpoint(
-            movement,
-            animation,
-            this.data,
-            {
-                ...getDefaultWeaponLocalState(),
-                exitIndex: shot.exitIndex,
-            },
-            shot.exitIndex,
-        );
+        const { exitPointData } = getNextExitpoint(movement, animation, this.data,
+            { ...getDefaultWeaponLocalState(), exitIndex: shot.exitIndex }, shot.exitIndex);
         const sourceVelocity = shot.sourceVelocity
-            ? new Vector(shot.sourceVelocity.x, shot.sourceVelocity.y)
-            : movement.velocity;
+            ? new Vector(shot.sourceVelocity.x, shot.sourceVelocity.y) : movement.velocity;
         return this.fire(
-            Position.fromVectorLike(shot.position),
-            Angle.fromAngleLike(shot.rotation),
-            owner?.owner ?? source,
-            shot.target,
-            source,
-            sourceVelocity,
-            exitPointData,
-            {
-                seed: shot.seed,
-                inaccuracy: shot.inaccuracy ?? 0,
-                createdAt: timing.createdAt,
-                fastForwardMs: timing.fastForwardMs,
-                entityId: loggedShotEntityId(source, shot.seq),
-                reconcile,
-                presentationDelayMs,
+            Position.fromVectorLike(shot.position), Angle.fromAngleLike(shot.rotation),
+            owner?.owner ?? source, shot.target, source, sourceVelocity, exitPointData, {
+                seed: shot.seed, inaccuracy: shot.inaccuracy ?? 0,
+                createdAt: timing.createdAt, fastForwardMs: timing.fastForwardMs,
+                entityId: loggedShotEntityId(source, shot.seq), reconcile, presentationDelayMs,
                 playback: clock ? {
                     clock, createdAt: shot.at - clock.offset,
-                    cursor: now - presentationDelayMs - clock.offset,
-                    deltaMs: 0, delayMs: presentationDelayMs,
+                    cursor: now - presentationDelayMs - clock.offset, deltaMs: 0, delayMs: presentationDelayMs,
                 } : undefined,
-            },
-        );
+            });
     }
 
     fireSubs(source: string, sourceExpired = false, position?: Position): Entity[] {
-        if (!('submunitions' in this.data)) {
-            return [];
-        }
+        if (!('submunitions' in this.data)) return [];
         const result = this.runQuery(SubsQuery, source)[0];
-        if (!result) {
-            return [];
-        }
-        let [
-            weaponEntries,
-            movement,
-            subCounts,
-            owner,
-            target,
-            attackIntent,
-            sourceEntity,
-            shotSeed,
-            time,
-            presentationDelayMs,
-            playback,
-        ] = result;
-        if (!shotSeed) {
-            return [];
-        }
+        if (!result) return [];
+
+        let [weaponEntries, movement, subCounts, owner, target, attackIntent,
+            sourceEntity, shotSeed, time, presentationDelayMs, playback] = result;
+        if (!shotSeed) return [];
         if (!owner) {
-            owner = {owner: source};
-            // Does this really need to be set?
+            owner = { owner: source };
             sourceEntity.components.set(OwnerComponent, owner);
         }
         if (!subCounts) {
             subCounts = new DefaultMap(() => 0);
-            // Does this really need to be set?
             sourceEntity.components.set(SubCounts, subCounts);
         }
 
         const subs: Entity[] = [];
         const rng = createShotRng(shotSeed.seed);
         for (const sub of this.data.submunitions) {
-            if (subCounts.get(sub.id) > sub.limit) {
-                continue;
-            }
+            if (subCounts.get(sub.id) > sub.limit || (!sub.subIfExpire && sourceExpired)) continue;
+            const subWeapon = weaponEntries.getCached(sub.id);
+            if (!subWeapon) continue;
 
             const angles = sub.theta < 0
                 ? getEvenlySpacedAngles(Math.abs(sub.theta), sub.count)
                 : getRandomInCone(sub.theta, sub.count, rng);
-
-            const subWeapon = weaponEntries.getCached(sub.id);
-            if (!subWeapon) {
-                continue;
-            }
-            if (!sub.subIfExpire && sourceExpired) {
-                continue;
-            }
-
             for (let i = 0; i < sub.count; i++) {
-                const angle = angles[i] || new Angle(0);
                 const seed = Math.floor(rng.next() * 0x1_0000_0000) >>> 0;
-                const subEntity = subWeapon.fire(position ?? movement.position,
-                    movement.rotation.add(angle), owner.owner,
-                    inheritedAttackTarget(target?.target, attackIntent), source,
-                    undefined, undefined, {
-                        seed,
-                        inaccuracy: 0,
-                        createdAt: time.time,
-                        fastForwardMs: 0,
-                        presentationDelayMs,
+                const subEntity = subWeapon.fire(
+                    position ?? movement.position, movement.rotation.add(angles[i]),
+                    owner.owner, inheritedAttackTarget(target?.target, attackIntent),
+                    source, undefined, undefined, {
+                        seed, inaccuracy: 0, createdAt: time.time, fastForwardMs: 0, presentationDelayMs,
                         playback: playback ? { ...playback, createdAt: playback.cursor, deltaMs: 0 } : undefined,
                     });
-                if (subEntity) {
-                    subs.push(subEntity);
-                    const newCounts = new DefaultMap(() => 0, subCounts);
-                    newCounts.set(sub.id, newCounts.get(sub.id) + 1);
-                    subEntity.components.set(SubCounts, newCounts);
-                }
+                if (!subEntity) continue;
+                subs.push(subEntity);
+                const newCounts = new DefaultMap(() => 0, subCounts);
+                newCounts.set(sub.id, newCounts.get(sub.id) + 1);
+                subEntity.components.set(SubCounts, newCounts);
             }
         }
         return subs;
@@ -728,81 +525,42 @@ export const FireWeaponPlugin: Plugin = {
     name: 'FireWeaponPlugin',
     build(world) {
         const gameData = world.resources.get(GameDataResource);
-        if (!gameData) {
-            throw new Error('Expected GameDataResource to exist');
-        }
-
+        assert(gameData, 'Expected GameDataResource to exist');
         const runQuery = world.resources.get(RunQuery);
-        if (!runQuery) {
-            throw new Error('Expected RunQuery to exist');
-        }
-
+        assert(runQuery, 'Expected RunQuery to exist');
         const deltaMaker = world.resources.get(DeltaResource);
-        if (!deltaMaker) {
-            throw new Error('Expected DeltaMaker to exist');
-        }
-        deltaMaker.addComponent(OwnerComponent, {
-            componentType: OwnerComponentType,
-        });
+        assert(deltaMaker, 'Expected DeltaMaker to exist');
+
+        deltaMaker.addComponent(OwnerComponent, { componentType: OwnerComponentType });
 
         world.addSystem(AdvanceNetworkPlaybackSystem);
         world.addSystem(WeaponsComponentProvider);
         world.addComponent(WeaponsComponent);
-        // Server-local presence marker used by point-defense targeting.
-        // Undefined tuple values become null over JSON, so this must not be
-        // registered for delta serialization.
+        // Server-local presence marker used by point-defense targeting (not delta-serialized).
         world.addComponent(VulnerableToPD);
         world.addComponent(OwnerComponent);
         world.addComponent(SourceComponent);
         world.addComponent(ShotSeedComponent);
         world.addComponent(AttackIntentComponent);
-        world.resources.set(WeaponConstructors, new Map());
-        const weaponConstructors = world.resources.get(WeaponConstructors)!;
 
-        const createWeaponEntrySync = (id: string): WeaponEntry | undefined => {
-            const cachedData = (gameData.data.Weapon as unknown as { gotten?: Record<string, WeaponData> })?.gotten?.[id];
-            if (cachedData) {
-                const construct = weaponConstructors.get(cachedData.type);
-                if (construct) {
-                    return new construct(cachedData, runQuery);
-                }
-            }
-            return undefined;
+        const weaponConstructors = new Map<WeaponData['type'], WeaponEntryConstructor>();
+        world.resources.set(WeaponConstructors, weaponConstructors);
+
+        const constructEntry = (data: WeaponData): WeaponEntry | undefined => {
+            const Ctor = weaponConstructors.get(data.type);
+            return Ctor ? new Ctor(data, runQuery) : undefined;
         };
+        const weaponEntries = new Gettable<WeaponEntry | undefined>(async id =>
+            constructEntry(gameData.data.Weapon.getCached?.(id) ?? await gameData.data.Weapon.get(id)));
 
-        const weaponEntries = new Gettable<WeaponEntry | undefined>(async id => {
-            const syncEntry = createWeaponEntrySync(id);
-            if (syncEntry) {
-                return syncEntry;
-            }
-            const data = await gameData.data.Weapon.get(id);
-            const construct = weaponConstructors.get(data.type);
-            if (!construct) {
-                return undefined;
-            }
-            return new construct(data, runQuery);
-        });
-
-        // Prepopulate weaponEntries for all weapons already loaded in gameData
-        const weaponGotten = (gameData.data.Weapon as unknown as { gotten?: Record<string, WeaponData> })?.gotten;
-        if (weaponGotten) {
-            for (const [id, data] of Object.entries(weaponGotten)) {
-                const construct = weaponConstructors.get(data.type);
-                if (construct) {
-                    weaponEntries.gotten[id] = new construct(data, runQuery);
-                }
-            }
+        // Prepopulate weaponEntries for all weapons already loaded in gameData.
+        for (const [id, data] of Object.entries(gameData.data.Weapon.gotten ?? {})) {
+            const entry = constructEntry(data);
+            if (entry) weaponEntries.gotten[id] = entry;
         }
 
         world.resources.set(WeaponEntries, weaponEntries);
-
-        world.resources.set(FireSubs, (id: string, source: string,
-            sourceExpired?: boolean) => {
-            const weaponEntry = weaponEntries.getCached(id);
-            if (!weaponEntry) {
-                return [];
-            }
-            return weaponEntry.fireSubs(source, sourceExpired);
-        });
-    }
-}
+        world.resources.set(FireSubs, (id: string, source: string, sourceExpired?: boolean) =>
+            weaponEntries.getCached(id)?.fireSubs(source, sourceExpired) ?? []);
+    },
+};

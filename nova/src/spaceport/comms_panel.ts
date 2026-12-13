@@ -1,75 +1,53 @@
-import {
-    ConcourseMissionOffer,
-} from './mission_bbs';
-import {
-    acceptMission,
-    startPendingNcbMissions,
-} from '../nova_plugin/mission_plugin';
 import { Entity } from 'nova_ecs/entity';
 import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Observable } from 'rxjs';
 import * as PIXI from 'pixi.js';
+import { assertNever } from '../common/assert';
 import { GameData } from '../client/gamedata/GameData';
-import { ControlEvent } from '../nova_plugin/controls_plugin';
 import {
-    ASSISTANCE_PRICE,
-    assistanceDecision,
-    assistanceGenerosity,
-    AssistanceOutcome,
-    COMMS_CHANNEL_STRING_LIST,
-    COMMS_STRING_LIST,
-    CommsBlockName,
-    commsLineIndex,
-    hailPromptBlock,
-} from '../nova_plugin/comms';
-import { DisabledComponent, PlayerDeathComponent } from '../nova_plugin/death_plugin';
-import {
-    GovernmentRelation,
-    canHailGovernment,
-    getGovernmentCommName,
-} from '../nova_plugin/govt_relations';
-import { PlayerStateComponent } from '../nova_plugin/player_state';
-import { ShipDataComponent } from '../nova_plugin/ship_plugin';
-import { EscortOrderComponent } from '../nova_plugin/escort_plugin';
-import { TargetComponent } from '../nova_plugin/target_component';
-import {
-    AssistanceFailureReason,
-    AssistanceOutcomeComponent,
-    AssistanceRequestComponent,
+    AssistanceFailureReason, AssistanceOutcomeComponent, AssistanceRequestComponent,
 } from '../nova_plugin/assistance_plugin';
 import {
-    SurrenderRequestComponent,
-    SurrenderOutcomeComponent,
-} from '../nova_plugin/surrender_plugin';
-import { Button } from './button';
+    ASSISTANCE_PRICE, assistanceDecision, assistanceGenerosity, AssistanceOutcome,
+    COMMS_CHANNEL_STRING_LIST, COMMS_STRING_LIST, CommsBlockName, commsLineIndex, hailPromptBlock,
+} from '../nova_plugin/comms';
+import { ControlEvent } from '../nova_plugin/controls_plugin';
+import { DisabledComponent, PlayerDeathComponent } from '../nova_plugin/death_plugin';
+import { EscortOrderComponent } from '../nova_plugin/escort_plugin';
+import { GovernmentRelation, canHailGovernment, getGovernmentCommName } from '../nova_plugin/govt_relations';
 import {
-    COMMS_LAYOUT,
-    COMMS_SHIP_BACKGROUND,
-    COMMS_PLANET_BACKGROUND,
-    COMMS_ESCORT_BACKGROUND,
-    commsButtonSlots,
-} from './comms_panel_layout';
-import { Menu } from './menu';
-import { MenuControls } from './menu_controls';
+    acceptMission, MissionDestinationOptions, ResolvedMissionDestinations, startPendingNcbMissions,
+} from '../nova_plugin/mission_plugin';
 import { executeSetOperations, parseSetExpression } from '../nova_plugin/ncb';
 import { createNcbHandlers } from '../nova_plugin/ncb_handlers';
 import { PersFlags } from '../nova_plugin/pers';
+import { PlayerStateComponent } from '../nova_plugin/player_state';
+import { ShipDataComponent } from '../nova_plugin/ship_plugin';
+import { SurrenderOutcomeComponent, SurrenderRequestComponent } from '../nova_plugin/surrender_plugin';
+import { TargetComponent } from '../nova_plugin/target_component';
+import { Button } from './button';
+import {
+    COMMS_ESCORT_BACKGROUND, COMMS_LAYOUT, COMMS_PLANET_BACKGROUND,
+    COMMS_SHIP_BACKGROUND, commsButtonSlots,
+} from './comms_panel_layout';
+import { Menu } from './menu';
+import { MenuControls } from './menu_controls';
+import { ConcourseMissionOffer } from './mission_bbs';
+import { findPersLinkOffer, notifyPersLinkAccepted, PersLinkInfo } from './pers_link_offer';
 
 /** STR# 7100: përs CommQuote lines. */
 const PERS_COMM_QUOTES = 'nova:7100';
-import {
-    findPersLinkOffer,
-    notifyPersLinkAccepted,
-    PersLinkInfo,
-} from './pers_link_offer';
 
 const COMMS_FONT = {
-    fontFamily: 'Geneva',
-    fontSize: 12,
-    fill: 0xe0e0e0,
-    align: 'left',
-    wordWrap: true,
+    fontFamily: 'Geneva', fontSize: 12, fill: 0xe0e0e0, align: 'left', wordWrap: true,
 } as const;
+
+const FORMATION_LABELS: Record<string, string> = {
+    wedge: 'V-formation',
+    line: 'Line Abreast formation',
+    column: 'Column formation',
+    diamond: 'Diamond formation',
+};
 
 /** What the panel needs to know about the ship on the other end. */
 export interface HailTarget {
@@ -92,21 +70,45 @@ export interface HailTarget {
     pers?: PersLinkInfo;
 }
 
+type CommsChannelMode =
+    | { kind: 'planet'; name: string }
+    | { kind: 'escort'; name: string }
+    | { kind: 'hostile'; name: string }
+    | { kind: 'friendly'; name: string; relation: GovernmentRelation; record: number; roadsideAssistance: boolean };
+
+function classifyChannel(target: HailTarget | undefined): CommsChannelMode {
+    const name = target?.name ?? '';
+    if (target?.isPlanet) return { kind: 'planet', name };
+    if (target?.isEscort) return { kind: 'escort', name };
+    const relation = target?.relation ?? 'neutral';
+    if (target?.hostile || relation === 'enemy') return { kind: 'hostile', name };
+    return {
+        kind: 'friendly',
+        name,
+        relation,
+        record: target?.record ?? 0,
+        roadsideAssistance: target?.roadsideAssistance ?? false,
+    };
+}
+
+function backgroundForMode(mode: CommsChannelMode): string {
+    switch (mode.kind) {
+        case 'escort': return COMMS_ESCORT_BACKGROUND;
+        case 'planet': return COMMS_PLANET_BACKGROUND;
+        case 'hostile':
+        case 'friendly': return COMMS_SHIP_BACKGROUND;
+        default: return assertNever(mode, 'Unknown comms channel mode');
+    }
+}
+
 /**
  * Retail's hail dialog, opened with the hail key while a ship is targeted.
- *
  * Every line spoken here is looked up in `STR#` 3000 so the ships use the
- * game's own words. Offering a bribe and begging for mercy are retail buttons
- * too, but they need bribery and surrender mechanics that do not exist yet, so
- * this panel carries the three that work.
+ * game's own words.
  */
 export class Comms extends Menu<Entity> {
     private readonly message: PIXI.Text;
-    private readonly buttons: {
-        assistance: Button,
-        greetings: Button,
-        close: Button,
-    };
+    private readonly buttons: { assistance: Button; greetings: Button; close: Button };
     private target?: HailTarget;
     private lines?: readonly string[];
     private channelLines?: readonly string[];
@@ -117,7 +119,7 @@ export class Comms extends Menu<Entity> {
     private assistanceSequence?: number;
     private assistancePoll?: ReturnType<typeof setInterval>;
     private pendingShipboardOffer?: ConcourseMissionOffer;
-    private pendingDestinationOptions?: (resolved: any) => any;
+    private pendingDestinationOptions?: (resolved: ResolvedMissionDestinations) => MissionDestinationOptions;
     private isOfferingContract = false;
     private acceptingContract = false;
     private lifecycle = 0;
@@ -130,6 +132,8 @@ export class Comms extends Menu<Entity> {
     private surrenderDeadline = 0;
     private surrenderTarget?: string;
     private surrenderSequence?: number;
+    /** përs whose quote was shown this session (Flags 0x0080 "only once"). */
+    private readonly persQuotesShown = new Set<string>();
     private static readonly OUTCOME_TIMEOUT_MS = 120_000;
 
     constructor(gameData: GameData, controlEvents: Observable<ControlEvent>) {
@@ -137,19 +141,14 @@ export class Comms extends Menu<Entity> {
         this.initialBackground = this.container.children[0];
 
         this.message = new PIXI.Text({ text: '', style: COMMS_FONT });
-        this.message.position.set(
-            COMMS_LAYOUT.message.x, COMMS_LAYOUT.message.y);
+        this.message.position.set(COMMS_LAYOUT.message.x, COMMS_LAYOUT.message.y);
         this.message.style.wordWrapWidth = COMMS_LAYOUT.message.width;
         this.container.addChild(this.message);
 
-        const [closeSlot, greetSlot, assistSlot] =
-            commsButtonSlots([75, 75, 95]);
-        const close = new Button(
-            gameData, 'Close Channel', closeSlot.width, closeSlot);
-        const greetings = new Button(
-            gameData, 'Greetings', greetSlot.width, greetSlot);
-        const assistance = new Button(
-            gameData, 'Request Assistance', assistSlot.width, assistSlot);
+        const [closeSlot, greetSlot, assistSlot] = commsButtonSlots([75, 75, 95]);
+        const close = new Button(gameData, 'Close Channel', closeSlot.width, closeSlot);
+        const greetings = new Button(gameData, 'Greetings', greetSlot.width, greetSlot);
+        const assistance = new Button(gameData, 'Request Assistance', assistSlot.width, assistSlot);
         this.buttons = { assistance, greetings, close };
         this.addButtons(this.buttons);
 
@@ -172,7 +171,6 @@ export class Comms extends Menu<Entity> {
                 return;
             }
             sprite.eventMode = 'static';
-            (sprite as any).interactive = true;
             sprite.anchor.set(0.5);
             if (this.container.children.length > 0) {
                 const previous = this.container.removeChildAt(0);
@@ -181,27 +179,21 @@ export class Comms extends Menu<Entity> {
             } else {
                 this.container.addChild(sprite);
             }
-        } catch (e) {
-            console.warn(`Failed to load comms background ${pictId}`, e);
+        } catch (error) {
+            console.warn(`Failed to load comms background ${pictId}`, error);
         }
     }
 
     setTarget(target: HailTarget | undefined) {
         this.done();
         this.target = target;
-        const bg = target?.isEscort
-            ? COMMS_ESCORT_BACKGROUND
-            : target?.isPlanet
-                ? COMMS_PLANET_BACKGROUND
-                : COMMS_SHIP_BACKGROUND;
-        void this.setBackgroundPict(bg);
+        void this.setBackgroundPict(backgroundForMode(classifyChannel(target)));
     }
 
     override async show(input: Entity): Promise<Entity> {
         this.done();
         const lifecycle = this.lifecycle;
-        void this.setBackgroundPict(this.target?.isEscort ? COMMS_ESCORT_BACKGROUND
-            : this.target?.isPlanet ? COMMS_PLANET_BACKGROUND : COMMS_SHIP_BACKGROUND);
+        void this.setBackgroundPict(backgroundForMode(classifyChannel(this.target)));
         this.setInput(input);
         const result = new Promise<Entity>(resolve => {
             this.finishShow = () => resolve(input);
@@ -259,22 +251,13 @@ export class Comms extends Menu<Entity> {
         void this.offerPersLinkMission(input, current);
     }
 
-    /** përs whose quote was shown this session (Flags 0x0080 "only once"). */
-    private readonly persQuotesShown = new Set<string>();
-
-    /**
-     * EV Nova Bible, përs CommQuote: "Index number of an entry in STR#
-     * resource 7100, to be displayed in the communications dialog."
-     */
+    /** EV Nova Bible, përs CommQuote: one-based index into STR# 7100. */
     private async sayPersQuote(current: () => boolean) {
         const pers = this.target?.pers;
         if (!pers || pers.commQuote === undefined || pers.commQuote < 1) return;
-        if ((pers.flags & PersFlags.hailOnce) !== 0
-            && this.persQuotesShown.has(pers.persId)) return;
+        if ((pers.flags & PersFlags.hailOnce) !== 0 && this.persQuotesShown.has(pers.persId)) return;
         const strings = await this.gameData.data.StringList?.get(PERS_COMM_QUOTES)
-            .then(list => list.strings)
-            .catch(() => undefined);
-        // STR# indexes in resources are one-based.
+            .then(list => list.strings).catch(() => undefined);
         const quote = strings?.[pers.commQuote - 1];
         if (!quote || !current()) return;
         this.persQuotesShown.add(pers.persId);
@@ -282,9 +265,8 @@ export class Comms extends Menu<Entity> {
     }
 
     /**
-     * EV Nova Bible, përs LinkMission: "What mission to activate when the
-     * ship is boarded or hailed." A hailed përs (without Flags 0x0200) whose
-     * linked mïsn is available offers it here; Request Assistance becomes
+     * EV Nova Bible, përs LinkMission: a hailed përs (without Flags 0x0200)
+     * whose linked mïsn is available offers it here; Request Assistance becomes
      * the accept button and Close Channel declines.
      */
     private async offerPersLinkMission(input: Entity, current: () => boolean) {
@@ -292,92 +274,71 @@ export class Comms extends Menu<Entity> {
         const ship = this.hailedUuid;
         if (!pers || !ship || this.target?.hostile) return;
         try {
-            const link = await findPersLinkOffer(
-                this.gameData, input, pers, 'hail', ship);
+            const link = await findPersLinkOffer(this.gameData, input, pers, 'hail', ship);
             if (!link || !current()) return;
             this.pendingShipboardOffer = link.offer;
             this.pendingDestinationOptions = link.destinationOptions;
             this.isOfferingContract = true;
             this.message.text = `${this.message.text}\n\n${link.offer.displayText}`.trim();
-            this.buttons.assistance.setText(
-                link.offer.mission.acceptButton || 'Accept');
+            this.buttons.assistance.setText(link.offer.mission.acceptButton || 'Accept');
         } catch (error) {
             console.warn('Could not load përs mission offer', error);
         }
     }
 
-    private relation(): GovernmentRelation {
-        return this.target?.relation ?? 'neutral';
-    }
-
-    private record(): number {
-        return this.target?.record ?? 0;
-    }
-
     private say(block: CommsBlockName, suffix = '') {
-        const index = commsLineIndex(block);
-        const line = this.lines?.[index] ?? '';
+        const line = this.lines?.[commsLineIndex(block)] ?? '';
         this.message.text = `${this.message.text}\n${line}${suffix}`.trim();
     }
 
     private openChannel() {
-        const name = this.target?.name ?? '';
-        if (this.target?.isPlanet) {
-            this.message.text = `Communications channel open to ${name}.\n\nTraffic Control: "Approach vector clear. Welcome to ${name}, Captain."`;
-            this.buttons.greetings.setText('Greetings');
-            this.buttons.assistance.setText('Demand Tribute');
-            return;
+        const mode = classifyChannel(this.target);
+        switch (mode.kind) {
+            case 'planet':
+                this.message.text = `Communications channel open to ${mode.name}.\n\nTraffic Control: "Approach vector clear. Welcome to ${mode.name}, Captain."`;
+                this.buttons.greetings.setText('Greetings');
+                this.buttons.assistance.setText('Demand Tribute');
+                return;
+            case 'escort':
+                this.message.text = `Channel open to escort ${mode.name}.\n\nEscort Pilot: "Awaiting orders, Flagship. All fleet systems green."`;
+                this.buttons.greetings.setText('Form Up');
+                this.buttons.assistance.setText('Attack Target');
+                return;
+            case 'hostile':
+                this.message.text = `Channel open to hostile vessel ${mode.name}.\n\nHostile Pilot: "Power down your shields and prepare to be boarded!"`;
+                this.buttons.greetings.setText('Demand Yield');
+                this.buttons.assistance.setText('Offer Bribe');
+                return;
+            case 'friendly': {
+                this.buttons.greetings.setText('Greetings');
+                this.buttons.assistance.setText('Request Assistance');
+                const prefix = this.channelLines?.[commsLineIndex('channelOpen')] ?? '';
+                this.message.text = prefix ? `${prefix}${mode.name}.` : `Channel open to ${mode.name}.`;
+                this.say(hailPromptBlock({ relation: mode.relation, hostile: false, record: mode.record }));
+                return;
+            }
+            default:
+                assertNever(mode, 'Unknown comms channel mode');
         }
-        if (this.target?.isEscort) {
-            this.message.text = `Channel open to escort ${name}.\n\nEscort Pilot: "Awaiting orders, Flagship. All fleet systems green."`;
-            this.buttons.greetings.setText('Form Up');
-            this.buttons.assistance.setText('Attack Target');
-            return;
-        }
-        const isHostile = Boolean(this.target?.hostile || this.relation() === 'enemy');
-        if (isHostile) {
-            this.message.text = `Channel open to hostile vessel ${name}.\n\nHostile Pilot: "Power down your shields and prepare to be boarded!"`;
-            this.buttons.greetings.setText('Demand Yield');
-            this.buttons.assistance.setText('Offer Bribe');
-            return;
-        }
-
-        this.buttons.greetings.setText('Greetings');
-        this.buttons.assistance.setText('Request Assistance');
-        const prefix = this.channelLines?.[
-            commsLineIndex('channelOpen')] ?? '';
-        this.message.text = prefix
-            ? `${prefix}${name}.`
-            : `Channel open to ${name}.`;
-        this.say(hailPromptBlock({
-            relation: this.relation(),
-            hostile: false,
-            record: this.record(),
-        }));
     }
 
     private sayGreetings() {
-        if (this.target?.isPlanet) {
-            this.message.text = `${this.target.name} Traffic Control: "Safe travels, Captain. Transmitting current landing and trade advisories."`;
-            return;
-        }
-        if (this.target?.isEscort) {
-            this.orderFormUp();
-            return;
-        }
-        const isHostile = Boolean(this.target?.hostile || this.relation() === 'enemy');
-        if (isHostile) {
-            this.demandSurrender();
-            return;
-        }
-
-        const rel = this.relation();
-        if (this.target?.hostile || rel === 'enemy') {
-            this.say('greetingHostile');
-        } else if (rel === 'ally' || this.record() > 0) {
-            this.say('greetingWarm');
-        } else {
-            this.say('greetingIndifferent');
+        const mode = classifyChannel(this.target);
+        switch (mode.kind) {
+            case 'planet':
+                this.message.text = `${mode.name} Traffic Control: "Safe travels, Captain. Transmitting current landing and trade advisories."`;
+                return;
+            case 'escort':
+                this.orderFormUp();
+                return;
+            case 'hostile':
+                this.demandSurrender();
+                return;
+            case 'friendly':
+                this.say(mode.relation === 'ally' || mode.record > 0 ? 'greetingWarm' : 'greetingIndifferent');
+                return;
+            default:
+                assertNever(mode, 'Unknown comms channel mode');
         }
     }
 
@@ -386,18 +347,11 @@ export class Comms extends Menu<Entity> {
         let shapeName = 'V-formation';
         if (this.input) {
             const currentOrder = this.input.components.get(EscortOrderComponent);
-            const sequence = (currentOrder?.sequence ?? 0) + 1;
             const currentShape = currentOrder?.formationShape ?? 'wedge';
-            const names: Record<string, string> = {
-                wedge: 'V-formation',
-                line: 'Line Abreast formation',
-                column: 'Column formation',
-                diamond: 'Diamond formation',
-            };
-            shapeName = names[currentShape] ?? 'formation';
+            shapeName = FORMATION_LABELS[currentShape] ?? 'formation';
             this.input.components.set(EscortOrderComponent, {
                 mode: 'formation',
-                sequence,
+                sequence: (currentOrder?.sequence ?? 0) + 1,
                 formationShape: currentShape,
             });
         }
@@ -409,9 +363,8 @@ export class Comms extends Menu<Entity> {
         // Keyed by spöb id so it survives the planet entity being recreated.
         const targetId = this.target?.planetId ?? this.hailedUuid ?? 'planet';
         const state = this.input?.components.get(PlayerStateComponent);
-        if (!state) {
-            return;
-        }
+        if (!state) return;
+
         state.dominatedStellars = state.dominatedStellars ?? [];
         if (state.dominatedStellars.includes(targetId)) {
             this.message.text = `${this.message.text}\n\n${name} Traffic Control: "We are already paying your daily tribute! Please do not bombard our orbital installations."`;
@@ -422,8 +375,9 @@ export class Comms extends Menu<Entity> {
         const onDominate = this.target?.onDominate;
         if (onDominate?.trim()) {
             try {
-                executeSetOperations(parseSetExpression(onDominate),
-                    state.missionBits, { handlers: createNcbHandlers({ state }) });
+                executeSetOperations(parseSetExpression(onDominate), state.missionBits, {
+                    handlers: createNcbHandlers({ state }),
+                });
             } catch (error) {
                 console.warn(`Could not run OnDominate '${onDominate}'`, error);
             }
@@ -441,8 +395,8 @@ export class Comms extends Menu<Entity> {
         const pending = request && (!outcome || outcome.sequence < request.sequence
             || (outcome.sequence === request.sequence && outcome.target !== request.target));
         this.surrenderTarget = pending ? request.target : this.hailedUuid;
-        this.surrenderSequence = pending ? request.sequence
-            : Math.max(request?.sequence ?? 0, outcome?.sequence ?? 0) + 1;
+        this.surrenderSequence = pending
+            ? request.sequence : Math.max(request?.sequence ?? 0, outcome?.sequence ?? 0) + 1;
         if (!pending) {
             this.input.components.set(SurrenderRequestComponent, {
                 target: this.surrenderTarget, sequence: this.surrenderSequence,
@@ -464,44 +418,40 @@ export class Comms extends Menu<Entity> {
 
     private updateSurrenderOutcome() {
         const outcome = this.input?.components.get(SurrenderOutcomeComponent);
-        if (outcome && outcome.target === this.surrenderTarget
-            && outcome.sequence === this.surrenderSequence) {
-            const name = this.target?.name ?? 'Target vessel';
-            if (outcome.status === 'paid') {
+        if (!outcome || outcome.target !== this.surrenderTarget || outcome.sequence !== this.surrenderSequence) {
+            if (Date.now() < this.surrenderDeadline) return;
+            this.message.text = 'Surrender response timed out; result unknown. No new demand was sent.';
+            this.stopSurrenderOutcomePolling();
+            return;
+        }
+        const name = this.target?.name ?? 'Target vessel';
+        switch (outcome.status) {
+            case 'paid':
                 this.say('takeItAndGo');
                 this.message.text += `\n\nSurrender confirmed: ${outcome.amount.toLocaleString()} credits transferred.`;
-            } else {
+                break;
+            case 'rejected':
                 switch (outcome.reason) {
                     case 'refused':
-                    case 'target-unavailable':
-                        this.say('mockingRefusal');
-                        break;
+                    case 'target-unavailable': this.say('mockingRefusal'); break;
                     case 'no-credits':
-                    case 'cannot-afford':
-                        this.say('cannotAffordDemand');
-                        break;
-                    case 'already-surrendered':
-                        this.message.text = `${name} has already surrendered all available credits.`;
-                        break;
-                    case 'out-of-range':
-                        this.message.text = `${name} is out of communication range. (out-of-range)`;
-                        break;
-                    default:
-                        this.say('inYourDreams');
-                        break;
+                    case 'cannot-afford': this.say('cannotAffordDemand'); break;
+                    case 'already-surrendered': this.message.text = `${name} has already surrendered all available credits.`; break;
+                    case 'out-of-range': this.message.text = `${name} is out of communication range. (out-of-range)`; break;
+                    default: this.say('inYourDreams'); break;
                 }
-            }
-        } else if (Date.now() >= this.surrenderDeadline) {
-            this.message.text = 'Surrender response timed out; result unknown. No new demand was sent.';
-        } else {
-            return;
+                break;
+            default:
+                assertNever(outcome.status, 'Unknown surrender outcome status');
         }
         this.stopSurrenderOutcomePolling();
     }
 
     private stopSurrenderOutcomePolling() {
-        if (this.surrenderPoll !== undefined) clearInterval(this.surrenderPoll);
-        this.surrenderPoll = undefined;
+        if (this.surrenderPoll !== undefined) {
+            clearInterval(this.surrenderPoll);
+            this.surrenderPoll = undefined;
+        }
     }
 
     private async acceptContract() {
@@ -511,6 +461,7 @@ export class Comms extends Menu<Entity> {
         const offer = this.pendingShipboardOffer;
         const state = structuredClone(plainSnapshot(input?.components.get(PlayerStateComponent)));
         if (!state || !offer) return;
+
         const baseline = JSON.stringify(state);
         const current = this.contextGuard();
         this.acceptingContract = true;
@@ -525,15 +476,13 @@ export class Comms extends Menu<Entity> {
             }
             await startPendingNcbMissions(this.gameData, state, options);
             if (!current()) return;
-            const fresh = plainSnapshot(input.components.get(PlayerStateComponent));
-            if (JSON.stringify(fresh) !== baseline) {
+            if (JSON.stringify(plainSnapshot(input.components.get(PlayerStateComponent))) !== baseline) {
                 this.message.text = 'Pilot state changed while loading the contract. Please try again.';
                 return;
             }
             input.components.set(PlayerStateComponent, state);
             if (this.target?.pers && this.hailedUuid) {
-                notifyPersLinkAccepted(input, this.hailedUuid, offer.mission.id,
-                    accepted.missionUuid);
+                notifyPersLinkAccepted(input, this.hailedUuid, offer.mission.id, accepted.missionUuid);
             }
             this.message.text = 'Contract confirmed!';
             this.buttons.assistance.setText('Request Assistance');
@@ -555,49 +504,37 @@ export class Comms extends Menu<Entity> {
             void this.acceptContract();
             return;
         }
-
-        if (this.target?.isPlanet) {
-            this.demandPlanetTribute();
-            return;
+        const mode = classifyChannel(this.target);
+        switch (mode.kind) {
+            case 'planet': this.demandPlanetTribute(); return;
+            case 'escort': this.orderAttackTarget(); return;
+            case 'hostile': this.offerBribe(); return;
+            case 'friendly': break;
+            default: assertNever(mode, 'Unknown comms channel mode');
         }
-        if (this.target?.isEscort) {
-            this.orderAttackTarget();
-            return;
-        }
-        const isHostile = Boolean(this.target?.hostile || this.relation() === 'enemy');
-        if (isHostile) {
-            this.offerBribe();
-            return;
-        }
-        if (this.assistancePoll !== undefined) {
-            return;
-        }
-        if (this.reconcileAssistance()) return;
+        if (this.assistancePoll !== undefined || this.reconcileAssistance()) return;
         const state = this.input?.components.get(PlayerStateComponent);
         const shipData = this.input?.components.get(ShipDataComponent);
         const helper = this.hailedUuid;
-        if (!state || !helper) {
-            return;
-        }
+        if (!state || !helper) return;
+
         if (this.pendingPrice > 0) {
             this.acceptPrice(this.pendingPrice);
             return;
         }
         const request = this.input.components.get(AssistanceRequestComponent);
         const decision = assistanceDecision({
-            relation: this.relation(),
-            hostile: this.target?.hostile ?? false,
-            record: this.record(),
+            relation: mode.relation,
+            hostile: false,
+            record: mode.record,
             fuel: state.fuel ?? 0,
             fuelCapacity: shipData?.fuelCapacity ?? 0,
-            disabled: Boolean(
-                this.input?.components.get(DisabledComponent)),
-            roadsideAssistance: this.target?.roadsideAssistance,
-            isEscort: this.target?.isEscort,
+            disabled: Boolean(this.input.components.get(DisabledComponent)),
+            roadsideAssistance: mode.roadsideAssistance,
+            isEscort: false,
             generosity: assistanceGenerosity(this.input.uuid, helper),
         });
-        this.say(decision.block, this.priceSuffix(decision.outcome,
-            decision.price));
+        this.say(decision.block, this.priceSuffix(decision.outcome, decision.price));
         if (decision.outcome === 'granted') {
             this.submitAssistance('request', helper, request?.sequence ?? 0);
         } else if (decision.outcome === 'wantsPayment') {
@@ -607,32 +544,29 @@ export class Comms extends Menu<Entity> {
     }
 
     private priceSuffix(outcome: AssistanceOutcome, price: number): string {
-        return outcome === 'wantsPayment' && price > 0
-            ? ` (${price} credits)` : '';
+        return outcome === 'wantsPayment' && price > 0 ? ` (${price} credits)` : '';
     }
-
 
     private orderAttackTarget() {
         const name = this.target?.name ?? 'Escort';
-        const targetComponent = this.input?.components?.get(TargetComponent);
-        if (!targetComponent?.target) {
+        const targetUuid = this.input?.components.get(TargetComponent)?.target;
+        if (!targetUuid) {
             this.message.text = `${this.message.text}\n\n${name}: "No target currently locked on flagship sensors."`;
             return;
         }
         if (this.input) {
             const currentOrder = this.input.components.get(EscortOrderComponent);
-            const sequence = (currentOrder?.sequence ?? 0) + 1;
             this.input.components.set(EscortOrderComponent, {
                 mode: 'attack',
-                sequence,
-                targetUuid: targetComponent.target,
+                sequence: (currentOrder?.sequence ?? 0) + 1,
+                targetUuid,
             });
         }
         this.message.text = `${this.message.text}\n\n${name}: "Target locked! Engaging target with full weapon batteries."`;
     }
 
     private offerBribe() {
-        const state = this.input?.components?.get(PlayerStateComponent);
+        const state = this.input?.components.get(PlayerStateComponent);
         const name = this.target?.name ?? 'Vessel';
         const bribe = 2_000;
         if (!state || state.credits < bribe) {
@@ -642,17 +576,13 @@ export class Comms extends Menu<Entity> {
         state.credits -= bribe;
         this.message.text = `${this.message.text}\n\n${name}: "Credits received (2,000 cr). We will hold fire. Get out of our sight!"`;
     }
+
     private acceptPrice(price: number) {
         const state = this.input?.components.get(PlayerStateComponent);
-        if (!state) {
-            return;
-        }
+        const helper = this.hailedUuid;
+        if (!state || !helper) return;
         if (state.credits < price) {
             this.say('cannotAfford');
-            return;
-        }
-        const helper = this.hailedUuid;
-        if (!helper) {
             return;
         }
         const request = this.input.components.get(AssistanceRequestComponent);
@@ -661,24 +591,12 @@ export class Comms extends Menu<Entity> {
         this.submitAssistance('accept', helper, request?.sequence ?? 0);
     }
 
-    private submitAssistance(
-        action: 'request' | 'accept',
-        helper: string,
-        previousSequence: number,
-    ) {
-        if (!this.input) {
-            return;
-        }
-        if (this.reconcileAssistance()) return;
+    private submitAssistance(action: 'request' | 'accept', helper: string, previousSequence: number) {
+        if (!this.input || this.reconcileAssistance()) return;
         const outcome = this.input.components.get(AssistanceOutcomeComponent);
         const request = this.input.components.get(AssistanceRequestComponent);
-        const sequence = Math.max(previousSequence, request?.sequence ?? 0,
-            outcome?.sequence ?? 0) + 1;
-        this.input.components.set(AssistanceRequestComponent, {
-            helper,
-            sequence,
-            action,
-        });
+        const sequence = Math.max(previousSequence, request?.sequence ?? 0, outcome?.sequence ?? 0) + 1;
+        this.input.components.set(AssistanceRequestComponent, { helper, sequence, action });
         this.assistanceHelper = helper;
         this.assistanceSequence = sequence;
         this.say('onMyWay');
@@ -689,7 +607,8 @@ export class Comms extends Menu<Entity> {
         const outcome = this.input?.components.get(AssistanceOutcomeComponent);
         const request = this.input?.components.get(AssistanceRequestComponent);
         // A paid rescue remains authoritative even when a later request was ignored.
-        const pending = outcome?.phase === 'approaching' ? outcome
+        const pending = outcome?.phase === 'approaching'
+            ? outcome
             : request && (!outcome || request.sequence > outcome.sequence
                 || (request.sequence === outcome.sequence && request.helper !== outcome.helper))
                 ? request : undefined;
@@ -728,8 +647,7 @@ export class Comms extends Menu<Entity> {
     private updateAssistanceOutcome() {
         const helper = this.assistanceHelper;
         const sequence = this.assistanceSequence;
-        const outcome = this.input?.components.get(
-            AssistanceOutcomeComponent);
+        const outcome = this.input?.components.get(AssistanceOutcomeComponent);
         if (outcome?.phase === 'approaching'
             && (outcome.helper !== helper || outcome.sequence !== sequence)) {
             // The server may retain a paid rescue and ignore the request we sent.
@@ -746,43 +664,46 @@ export class Comms extends Menu<Entity> {
             }
             return;
         }
-        if (outcome.phase === 'completed') {
-            this.say('takeItAndGo');
-        } else {
-            this.say(this.failureBlock(outcome.reason));
-            const explanation = outcome.reason === 'helper-disabled'
-                ? 'The assisting ship is disabled and cannot complete the rescue.'
-                : outcome.reason === 'government-unavailable'
-                    ? 'Assistance is unavailable because government information could not be verified.'
-                    : '';
-            if (explanation) this.message.text += `\n${explanation}`;
-            const refunded = outcome.refundedCredits;
-            if (refunded !== undefined && Number.isFinite(refunded) && refunded > 0) {
-                this.message.text += `\nServer confirmed a refund of ${refunded.toLocaleString()} credits.`;
+        switch (outcome.phase) {
+            case 'completed':
+                this.say('takeItAndGo');
+                break;
+            case 'failed': {
+                this.say(this.failureBlock(outcome.reason));
+                const explanation = outcome.reason === 'helper-disabled'
+                    ? 'The assisting ship is disabled and cannot complete the rescue.'
+                    : outcome.reason === 'government-unavailable'
+                        ? 'Assistance is unavailable because government information could not be verified.'
+                        : '';
+                if (explanation) this.message.text += `\n${explanation}`;
+                const refunded = outcome.refundedCredits;
+                if (refunded !== undefined && Number.isFinite(refunded) && refunded > 0) {
+                    this.message.text += `\nServer confirmed a refund of ${refunded.toLocaleString()} credits.`;
+                }
+                break;
             }
+            default:
+                assertNever(outcome.phase, 'Unknown assistance outcome phase');
         }
         this.stopAssistanceOutcomePolling();
     }
 
-    private failureBlock(
-        reason: AssistanceFailureReason | undefined,
-    ): CommsBlockName {
+    private failureBlock(reason: AssistanceFailureReason | undefined): CommsBlockName {
+        if (reason === undefined) return 'cannotHelp';
         switch (reason) {
-            case 'cannot-afford':
-                return 'cannotAfford';
-            case 'hostile':
-                return 'inYourDreams';
-            case 'not-stranded':
-                return 'notInTrouble';
-            case 'payment-required':
-                return 'helpForPay';
-            case 'refused':
-                return 'tooBusy';
-            case 'helper-disabled':
-            case 'government-unavailable':
+            case 'cannot-afford': return 'cannotAfford';
+            case 'hostile': return 'inYourDreams';
+            case 'not-stranded': return 'notInTrouble';
+            case 'payment-required': return 'helpForPay';
+            case 'refused': return 'tooBusy';
+            case 'invalid-request': case 'invalid-helper': case 'helper-disabled':
+            case 'government-unavailable': case 'invalid-player': case 'busy':
+            case 'timeout': case 'helper-destroyed': case 'player-destroyed':
+            case 'helper-jumped': case 'player-jumped': case 'helper-left-system':
+            case 'player-left-system':
                 return 'cannotHelp';
             default:
-                return 'cannotHelp';
+                return assertNever(reason, 'Unknown assistance failure reason');
         }
     }
 
@@ -805,15 +726,9 @@ export class Comms extends Menu<Entity> {
 
     private async loadLines() {
         const lists = this.gameData.data.StringList;
-        if (!lists) {
-            return;
-        }
-        this.lines ??= await lists.get(COMMS_STRING_LIST)
-            .then(list => list.strings)
-            .catch(() => undefined);
-        this.channelLines ??= await lists.get(COMMS_CHANNEL_STRING_LIST)
-            .then(list => list.strings)
-            .catch(() => undefined);
+        if (!lists) return;
+        this.lines ??= await lists.get(COMMS_STRING_LIST).then(list => list.strings).catch(() => undefined);
+        this.channelLines ??= await lists.get(COMMS_CHANNEL_STRING_LIST).then(list => list.strings).catch(() => undefined);
     }
 }
 

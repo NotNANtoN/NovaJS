@@ -293,7 +293,6 @@ describe('hyperjump lifecycle', () => {
                 phaseStartedAt: 0,
                 transitionAt: JUMP_SPOOL_MS,
                 requiresAdjacency: true,
-                arrivalSoundPending: false,
             })
             .addComponent(RemoteMovementPresentationComponent, {
                 snapshots: [],
@@ -394,7 +393,6 @@ describe('NPC hyperjump lifecycle', () => {
             phaseStartedAt: 0,
             transitionAt: JUMP_BAM_MS,
             requiresAdjacency: false,
-            arrivalSoundPending: false,
             createdAt: 0,
         });
         world.entities.set('npc', npc);
@@ -421,7 +419,6 @@ describe('NPC hyperjump lifecycle', () => {
             phaseStartedAt: 0,
             transitionAt: JUMP_BAM_MS,
             requiresAdjacency: false,
-            arrivalSoundPending: false,
             createdAt: 0,
         });
         world.entities.set('npc', npc);
@@ -479,7 +476,6 @@ describe('NPC hyperjump lifecycle', () => {
                 phaseStartedAt: 0,
                 transitionAt: JUMP_BAM_MS,
                 requiresAdjacency: false,
-                arrivalSoundPending: false,
                 createdAt: 0,
             });
         world.entities.set('player', player);
@@ -627,11 +623,27 @@ describe('player hyperjump checks and controls', () => {
 
     it('initiates braking jump when beyond JUMP_MIN_DISTANCE with destination', async () => {
         const { world, player } = await playerJumpWorld({ x: 1200, y: 0 });
+        const bystanderShip = new Entity('bystander-ship')
+            .addComponent(ShipComponent, { id: 'nova:128' });
+        const planet = new Entity('planet');
+        world.entities.set('bystander-ship', bystanderShip);
+        world.entities.set('planet', planet);
 
         world.emitNow(ControlStateEvent, new Map([['hyperjump', 'start']]), ['player']);
+        world.step();
 
         expect(player.components.has(JumpStateComponent)).toBeTrue();
         expect(player.components.get(JumpStateComponent)?.phase).toBe('braking');
+        expect(bystanderShip.components.has(JumpStateComponent))
+            .withContext('InitiateJumpEvent must be scoped to the jumping player')
+            .toBeFalse();
+        expect(planet.components.has(JumpStateComponent))
+            .withContext('non-ship entities must never receive JumpStateComponent')
+            .toBeFalse();
+
+        // Direct InitiateJumpEvent on a non-ship entity must also be ignored.
+        world.emitNow(InitiateJumpEvent, { to: 'nova:dest' }, ['planet']);
+        expect(planet.components.has(JumpStateComponent)).toBeFalse();
     });
 
     it('cancels braking jump when tapping hyperjump again', async () => {
@@ -664,14 +676,13 @@ describe('player hyperjump checks and controls', () => {
     });
 
     it('advanceJumpFlight holds player in braking until aligned with jump heading', () => {
-        const state = {
+        const state: JumpState = {
             from: 'nova:source',
             to: 'nova:dest',
-            phase: 'braking' as const,
+            phase: 'braking',
             phaseStartedAt: 0,
             transitionAt: JUMP_BRAKE_MS,
             requiresAdjacency: true,
-            arrivalSoundPending: false,
         };
         const physics = { maxVelocity: 40 };
         const time = { time: 10, delta_s: 0.01 };
@@ -726,7 +737,6 @@ describe('player hyperjump checks and controls', () => {
             phaseStartedAt: 0,
             transitionAt: 25_000,
             requiresAdjacency: true,
-            arrivalSoundPending: false,
         };
         const physics = { maxVelocity: 100 };
         const direction = new Vector(1, 0); // East
@@ -761,7 +771,7 @@ describe('player hyperjump checks and controls', () => {
         advanceJumpFlight(state, stoppedMisaligned, physics, { time: 400, delta_s: 0.016 }, direction, undefined, onBeginSpooling);
         expect(state.phase).toBe('braking');
         expect(spoolSoundCount).toBe(1);
-        expect(state.stoppedAt).toBe(400);
+        expect(state.phase === 'braking' ? state.stoppedAt : undefined).toBe(400);
 
         // Frame 3 (t=900ms, 500ms after stopping): Ship finishes turning East -> enters 'spooling' without re-triggering sound,
         // and deducts the 500ms turn duration from JUMP_SPOOL_MS (1200 - 500 = 700ms remaining).
@@ -805,7 +815,6 @@ describe('CancelJumpOnDamageSystem', () => {
                 phaseStartedAt: 500,
                 transitionAt: 1500,
                 requiresAdjacency: true,
-                arrivalSoundPending: false,
             });
 
         world.entities.set('ship', ship);
@@ -858,7 +867,6 @@ describe('CancelJumpOnDamageSystem', () => {
                 phaseStartedAt: 1900,
                 transitionAt: 2500,
                 requiresAdjacency: true,
-                arrivalSoundPending: false,
             });
 
         world.entities.set('ship', ship);
@@ -933,7 +941,6 @@ describe('CancelJumpOnDamageSystem', () => {
                 phaseStartedAt: 0,
                 transitionAt: JUMP_DEPARTURE_MS,
                 requiresAdjacency: false,
-                arrivalSoundPending: false,
                 createdAt: 0,
             });
         world.entities.set('player', player);

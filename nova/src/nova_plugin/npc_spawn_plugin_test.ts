@@ -544,7 +544,6 @@ describe('NPC spawning', () => {
                     phaseStartedAt: 0,
                     transitionAt: 500,
                     requiresAdjacency: false,
-                    arrivalSoundPending: false,
                     createdAt: 0,
                 });
             sourceWorld.entities.set('flagship-uuid', flagship);

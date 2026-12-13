@@ -1,32 +1,34 @@
 import * as t from 'io-ts';
-import { Component } from 'nova_ecs/component';
-import { Entity } from 'nova_ecs/entity';
-import { ReplicationMergeContext, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
-import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { AmmoType, ammoOutfitIds } from 'novadatainterface/WeaponData';
-import { type CombatResources, CombatResourcesCodec, type PlayerState, PlayerStateComponent, type PlayerStorePort, createInitialPlayerState, toPersistentPlayerState } from './player_state';
-export { type CombatResources, CombatResourcesCodec } from './player_state';
-import { OutfitsState, OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
-import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
-import { ShipComponent, ShipType } from './ship_component';
-import { buyFuel, clampFuel, refuelsOnLanding } from './fuel';
-import { areSystemsSameOrVariants, isPlanetInSystem } from './system_variants';
+import { Component } from 'nova_ecs/component';
 import { BOUNDARY } from 'nova_ecs/datatypes/position';
-import { NcbOperation, parseSetExpression } from './ncb';
+import { Entity } from 'nova_ecs/entity';
+import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import { ReplicationMergeContext, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
+import { assert, assertNever } from '../common/assert';
 import { resourceId, sameResourceId } from '../common/resource_id';
+import { getPersistentPlayerToken } from '../communication/player_identity';
+import { buyFuel, clampFuel, refuelsOnLanding } from './fuel';
+import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
+import { NcbOperation, parseSetExpression } from './ncb';
+import { OutfitsState, OutfitsStateComponent } from './outfit_plugin';
+import { makePlayerData, StoredPlayerData } from './player_data_projection';
 import {
-    hasPendingServerDestruction,
-    mergeServerMissionProgress,
-    recordServerMissionBits,
-    recordServerStellarChanges,
-    takePlayerStateEcho,
+    type CombatResources, CombatResourcesCodec, createInitialPlayerState,
+    type PlayerState, PlayerStateComponent, type PlayerStorePort, toPersistentPlayerState,
+} from './player_state';
+import {
+    hasPendingServerDestruction, mergeServerMissionProgress, recordServerMissionBits,
+    recordServerStellarChanges, type StellarChange, takePlayerStateEcho,
     withPlayerStateOverrides as withState,
 } from './server_reconciliation';
-export { hasPendingServerDestruction, takePlayerStateEcho };
+import { ShipComponent, ShipType } from './ship_component';
+import { Stat } from './stat';
+import { isPlanetInSystem } from './system_variants';
 
-import { getPersistentPlayerToken } from '../communication/player_identity';
-import { makePlayerData, StoredPlayerData } from './player_data_projection';
+export { type CombatResources, CombatResourcesCodec } from './player_state';
+export { hasPendingServerDestruction, takePlayerStateEcho };
 
 /** Extend the legacy explicit PlayerData whitelist without exposing store metadata. */
 export function makePlayerDataWithCombatResources(uuid: string, stored: StoredPlayerData | undefined) {
@@ -40,52 +42,62 @@ export function makePlayerDataWithCombatResources(uuid: string, stored: StoredPl
 
 const Nonnegative = new t.Type<number, number, unknown>('CombatBalance',
     (v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0,
-    (v, c) => typeof v === 'number' && Number.isFinite(v) && v >= 0
-        ? t.success(v) : t.failure(v, c), v => v);
+    (v, c) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? t.success(v) : t.failure(v, c), v => v);
 const Count = new t.Type<number, number, unknown>('AmmoCount',
     (v): v is number => Nonnegative.is(v) && Number.isSafeInteger(v),
-    (v, c) => Nonnegative.is(v) && Number.isSafeInteger(v)
-        ? t.success(v) : t.failure(v, c), v => v);
+    (v, c) => Nonnegative.is(v) && Number.isSafeInteger(v) ? t.success(v) : t.failure(v, c), v => v);
 
 export function copyCombatResources(value: CombatResources): CombatResources {
     return { ...value, ammo: { ...value.ammo } };
 }
 
+function evictOldest<K, V>(map: Map<K, V>, maxSize: number): void {
+    while (map.size > maxSize) {
+        const oldest = map.keys().next();
+        if (oldest.done) break;
+        map.delete(oldest.value);
+    }
+}
+
+function projectStat(entity: Entity, component: Component<Stat>, value: number | undefined): void {
+    if (value === undefined) return;
+    const stat = entity.components.get(component);
+    if (stat) stat.current = Math.min(stat.max, Math.max(0, value));
+}
+
+function resolveSystemIds(ids: unknown, systemLookup: unknown): readonly string[] {
+    if (ids && typeof ids === 'object' && 'System' in ids && Array.isArray(ids.System)) {
+        return ids.System as string[];
+    }
+    if (systemLookup instanceof Map) return [...systemLookup.keys()];
+    if (systemLookup && typeof systemLookup === 'object' && 'map' in systemLookup && systemLookup.map instanceof Map) {
+        return [...systemLookup.map.keys()];
+    }
+    return [];
+}
+
 // Filled from the weapon catalog, never from an owner's proposed inventory.
 const ammoIds = new Set<string>();
 const owners = new Map<string, CombatAuthority>();
-export function bindCombatOwner(owner: string, authority: CombatAuthority): void {
-    owners.set(owner, authority);
-}
-export function registerCombatAmmoIds(ids: Iterable<string>): void {
-    for (const id of ids) ammoIds.add(id);
-}
+export function bindCombatOwner(owner: string, authority: CombatAuthority): void { owners.set(owner, authority); }
+export function registerCombatAmmoIds(ids: Iterable<string>): void { for (const id of ids) ammoIds.add(id); }
 /** Whether the server ledger (not the owner) holds this outfit's count. */
-export function isCombatAmmoId(id: string): boolean {
-    return ammoIds.has(id);
-}
+export function isCombatAmmoId(id: string): boolean { return ammoIds.has(id); }
 /** Hull stock for every ledger ammo id, as a ship purchase resets it. */
-export function resetAmmoToHullDefaults(balance: CombatResources,
-    ship: { outfits: Record<string, number> }): void {
+export function resetAmmoToHullDefaults(balance: CombatResources, ship: { outfits: Record<string, number> }): void {
     for (const id of ammoIds) balance.ammo[id] = Math.max(0, Math.floor(ship.outfits[id] ?? 0));
 }
 function ownerWrite(context: ReplicationMergeContext): boolean {
     return context.localIsAdmin && !context.peerIsAdmin && context.source === context.owner;
 }
-export function noteServerMissionBits(owner: string,
-    changes: Iterable<readonly [number, boolean]>): void {
+export function noteServerMissionBits(owner: string, changes: Iterable<readonly [number, boolean]>): void {
     recordServerMissionBits(owner, owners.get(owner), changes);
 }
-
-export function noteServerStellarChanges(owner: string,
-    changes: Iterable<{ id: string; destroyed: boolean; regenAt?: number }>): void {
+export function noteServerStellarChanges(owner: string, changes: Iterable<StellarChange>): void {
     recordServerStellarChanges(owner, owners.get(owner), changes);
 }
-
 function ownerForAuthority(authority: CombatAuthority): string | undefined {
-    for (const [owner, candidate] of owners) {
-        if (candidate === authority) return owner;
-    }
+    for (const [owner, candidate] of owners) if (candidate === authority) return owner;
     return undefined;
 }
 
@@ -104,9 +116,7 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     }
     const fuel = authority ? authority.balance.fuel : Math.max(0, (local.fuel ?? 0) - debit);
     const serverHasNewerRevision = Boolean(
-        authority
-        && remoteRevision !== undefined
-        && remoteRevision < authority.balance.revision,
+        authority && remoteRevision !== undefined && remoteRevision < authority.balance.revision,
     );
     return mergeServerMissionProgress(local, withState(remote, {
         fuel,
@@ -115,6 +125,7 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
         combatResources: authority?.state.combatResources ?? local.combatResources,
     }), context.owner, remoteRevision);
 }
+
 export function mergeCombatOutfits(local: OutfitsState, remote: OutfitsState,
     context: ReplicationMergeContext): OutfitsState {
     if (!ownerWrite(context)) return remote;
@@ -141,6 +152,7 @@ export class CombatAuthority {
     position?: readonly [number, number];
     system?: string;
     private readonly issuedFuel = new Map<number, { fuel: number; spent: number }>();
+
     advancePast(revision: number): void {
         this.issuedFuel.clear();
         this.balance.revision = Math.max(this.balance.revision, revision + 1);
@@ -150,31 +162,21 @@ export class CombatAuthority {
         if (this.retired || !Nonnegative.is(nextFuel) || nextFuel <= this.balance.fuel) return;
         this.balance.fuel = nextFuel;
         this.state.fuel = nextFuel;
-        if (this.state.combatResources) {
-            this.state.combatResources.fuel = nextFuel;
-        }
+        if (this.state.combatResources) this.state.combatResources.fuel = nextFuel;
         const basis = this.issuedFuel.get(this.balance.revision);
-        if (basis && nextFuel > basis.fuel) {
-            basis.fuel = nextFuel;
-        }
+        if (basis && nextFuel > basis.fuel) basis.fuel = nextFuel;
     }
     acceptOwnerFuel(state: PlayerState): number {
         if (!Nonnegative.is(state.fuel)) return 0;
         const rev = state.combatResources?.revision;
-        if (typeof rev === 'number' && rev < this.balance.revision && !this.issuedFuel.has(rev)) {
-            return 0;
-        }
+        if (typeof rev === 'number' && rev < this.balance.revision && !this.issuedFuel.has(rev)) return 0;
         const targetRev = rev ?? this.balance.revision;
         const basis = this.issuedFuel.get(targetRev);
         const baseFuel = basis?.fuel ?? this.balance.fuel;
         const spent = Math.max(0, baseFuel - state.fuel);
-        const prevSpent = basis?.spent ?? 0;
-        const debit = Math.max(0, spent - prevSpent);
-        if (basis) {
-            basis.spent = Math.max(basis.spent, spent);
-        } else {
-            this.issuedFuel.set(targetRev, { fuel: baseFuel, spent });
-        }
+        const debit = Math.max(0, spent - (basis?.spent ?? 0));
+        if (basis) basis.spent = Math.max(basis.spent, spent);
+        else this.issuedFuel.set(targetRev, { fuel: baseFuel, spent });
         return debit;
     }
     project(entity: Entity): void {
@@ -206,18 +208,9 @@ export class CombatAuthority {
                 else if (outfits.get(id)?.count !== count) outfits.set(id, { count });
             }
         }
-        if (typeof this.shield === 'number') {
-            const shield = entity.components.get(ShieldComponent);
-            if (shield) shield.current = Math.min(shield.max, Math.max(0, this.shield));
-        }
-        if (typeof this.armor === 'number') {
-            const armor = entity.components.get(ArmorComponent);
-            if (armor) armor.current = Math.min(armor.max, Math.max(0, this.armor));
-        }
-        if (typeof this.ionization === 'number') {
-            const ionization = entity.components.get(IonizationComponent);
-            if (ionization) ionization.current = Math.min(ionization.max, Math.max(0, this.ionization));
-        }
+        projectStat(entity, ShieldComponent, this.shield);
+        projectStat(entity, ArmorComponent, this.armor);
+        projectStat(entity, IonizationComponent, this.ionization);
     }
     /** Observe only already-filtered gameplay state; also captures server
      * assistance/transfer/respawn mutations without retaining an ECS draft. */
@@ -234,7 +227,6 @@ export class CombatAuthority {
             return;
         }
         let changed = false;
-        const hullChanged = state.shipId !== this.balance.shipId;
         if (Nonnegative.is(state.fuel) && state.fuel !== this.balance.fuel) {
             this.balance.fuel = state.fuel;
             changed = true;
@@ -244,13 +236,12 @@ export class CombatAuthority {
             // is allowed to replace hull and its explicit stock inventory.
             this.balance.shipId = state.shipId;
             changed = true;
-        }
-        const outfits = entity.components.get(OutfitsStateComponent);
-        if (outfits && hullChanged) for (const id of ammoIds) {
-            const count = outfits.get(id)?.count ?? 0;
-            if (Count.is(count) && count !== this.balance.ammo[id]) {
-                this.balance.ammo[id] = count;
-                changed = true;
+            const outfits = entity.components.get(OutfitsStateComponent);
+            if (outfits) {
+                for (const id of ammoIds) {
+                    const count = outfits.get(id)?.count ?? 0;
+                    if (Count.is(count) && count !== this.balance.ammo[id]) this.balance.ammo[id] = count;
+                }
             }
         }
         if (snapshotPlayer) {
@@ -281,12 +272,15 @@ export class CombatAuthority {
         this.state.shipId = this.balance.shipId;
         this.state.combatResources = copyCombatResources(this.balance);
         this.issuedFuel.set(this.balance.revision, { fuel: this.balance.fuel, spent: 0 });
-        while (this.issuedFuel.size > 256) this.issuedFuel.delete(this.issuedFuel.keys().next().value!);
+        evictOldest(this.issuedFuel, 256);
         this.ledger.persist(this);
     }
 }
+
 export const CombatAuthorityComponent = new Component<CombatAuthority>('CombatAuthority');
-replicationPolicies.register(CombatAuthorityComponent, { codec: t.unknown as any, authority: 'local-only' });
+replicationPolicies.register(CombatAuthorityComponent, {
+    codec: t.unknown as t.Type<CombatAuthority>, authority: 'local-only',
+});
 replicationPolicies.register(ShipComponent, {
     codec: ShipType, authority: 'entity-owner', allowOwnerRemoval: false,
     merge: (local, remote, context) =>
@@ -299,17 +293,17 @@ export function canPay(entity: Entity, ammoType: AmmoType): boolean {
     if (!authority || authority.retired || authority.landed) return false;
     authority.capture(entity, false);
     if (ammoType === 'unlimited') return true;
-    if (ammoType[0] === 'energy') return Nonnegative.is(ammoType[1])
-        && authority.balance.fuel >= ammoType[1];
+    if (ammoType[0] === 'energy') return Nonnegative.is(ammoType[1]) && authority.balance.fuel >= ammoType[1];
     return ammoOutfitIds(ammoType).some(id => (authority.balance.ammo[id] ?? 0) >= 1);
 }
 export function consumeShot(entity: Entity, ammoType: AmmoType): boolean {
     if (!canPay(entity, ammoType)) return false;
-    const authority = entity.components.get(CombatAuthorityComponent)!;
+    const authority = entity.components.get(CombatAuthorityComponent);
+    assert(authority, 'CombatAuthorityComponent must exist after canPay');
     if (ammoType === 'unlimited') return true;
     if (ammoType[0] === 'energy') authority.balance.fuel -= ammoType[1];
     else {
-        const id = ammoOutfitIds(ammoType).find(id => (authority.balance.ammo[id] ?? 0) >= 1);
+        const id = ammoOutfitIds(ammoType).find(ammoId => (authority.balance.ammo[ammoId] ?? 0) >= 1);
         if (id === undefined) return false;
         authority.balance.ammo[id]--;
     }
@@ -318,8 +312,7 @@ export function consumeShot(entity: Entity, ammoType: AmmoType): boolean {
     return true;
 }
 /** The callback must be synchronous. Undefined/false means no shot, no debit. */
-export function withCost<T>(entity: Entity, ammoType: AmmoType,
-    fire: () => T | undefined): T | undefined {
+export function withCost<T>(entity: Entity, ammoType: AmmoType, fire: () => T | undefined): T | undefined {
     if (!canPay(entity, ammoType)) return undefined;
     const fired = fire();
     if (fired !== undefined && fired !== false) consumeShot(entity, ammoType);
@@ -329,17 +322,19 @@ export function withCost<T>(entity: Entity, ammoType: AmmoType,
 /** The resource whose control-bit set expression granted a hull. */
 export type ShipGrantSource = { kind: 'mission' | 'outfit'; id: string };
 
-export type CombatShopRequest = {
-    action: 'open' | 'close' | 'refuel' | 'buy' | 'sell' | 'ship' | 'recover' | 'sync' | 'grant';
-    planet: string;
-    revision: number;
-    item?: string;
-    state: PlayerState;
-    outfits?: Array<[string, number]>;
-    resolveAction?: CombatShopRequest['action'];
-    /** Required for `grant`: the mïsn/oütf whose NCB set changes the hull. */
-    source?: ShipGrantSource;
-};
+export type CombatShopAction =
+    | 'open' | 'close' | 'refuel' | 'buy' | 'sell' | 'ship' | 'recover' | 'sync' | 'grant';
+
+type CombatShopRequestBase = { planet: string; revision: number; state: PlayerState };
+type FenceShopRequest =
+    | (CombatShopRequestBase & { action: 'recover'; item?: string; resolveAction?: CombatShopAction })
+    | (CombatShopRequestBase & { action: 'sync'; item?: string; resolveAction?: CombatShopAction });
+type TransactShopRequest =
+    | (CombatShopRequestBase & { action: 'open' | 'close' | 'refuel' })
+    | (CombatShopRequestBase & { action: 'buy' | 'sell' | 'ship'; item: string; outfits?: Array<[string, number]> })
+    | (CombatShopRequestBase & { action: 'grant'; item: string; source: ShipGrantSource; outfits?: Array<[string, number]> });
+
+export type CombatShopRequest = FenceShopRequest | TransactShopRequest;
 
 export function isShipGrantSource(value: unknown): value is ShipGrantSource {
     const source = value as ShipGrantSource | undefined;
@@ -352,9 +347,7 @@ type ShipChange = Extract<NcbOperation, { type: 'changeShip' }>;
 
 function findShipChange(operations: readonly NcbOperation[], shipId: string): ShipChange | undefined {
     for (const operation of operations) {
-        if (operation.type === 'changeShip' && sameResourceId(resourceId(operation.id), shipId)) {
-            return operation;
-        }
+        if (operation.type === 'changeShip' && sameResourceId(resourceId(operation.id), shipId)) return operation;
         if (operation.type === 'randomChoice') {
             for (const choice of operation.choices) {
                 const found = findShipChange(choice, shipId);
@@ -369,16 +362,11 @@ function findShipChange(operations: readonly NcbOperation[], shipId: string): Sh
  * The C/E/H operator in a mission or outfit set expression that changes the
  * player's hull to `shipId` (EV Nova Bible, NCB set expressions), if any.
  */
-export function grantedShipChange(expressions: readonly (string | undefined)[],
-    shipId: string): ShipChange | undefined {
+export function grantedShipChange(expressions: readonly (string | undefined)[], shipId: string): ShipChange | undefined {
     for (const expression of expressions) {
         if (!expression?.trim()) continue;
         let operations: NcbOperation[];
-        try {
-            operations = parseSetExpression(expression);
-        } catch {
-            continue;
-        }
+        try { operations = parseSetExpression(expression); } catch { continue; }
         const found = findShipChange(operations, shipId);
         if (found) return found;
     }
@@ -386,8 +374,9 @@ export function grantedShipChange(expressions: readonly (string | undefined)[],
 }
 
 /** Apply a validated hull change to a combat balance. */
-function applyShipChange(balance: CombatResources, ship: { id: string; fuelCapacity: number;
-    outfits: Record<string, number> }, change: Pick<ShipChange, 'includeDefaults' | 'resetNonPersistent'>): void {
+function applyShipChange(balance: CombatResources,
+    ship: { id: string; fuelCapacity: number; outfits: Record<string, number> },
+    change: Pick<ShipChange, 'includeDefaults' | 'resetNonPersistent'>): void {
     balance.shipId = ship.id;
     balance.fuel = clampFuel(balance.fuel, ship.fuelCapacity);
     if (!change.includeDefaults) return;
@@ -411,6 +400,7 @@ export async function grantShipFromServer(authority: CombatAuthority, gameData: 
     authority.commit();
     return true;
 }
+
 export type CombatShopResult = { balance: CombatResources; credits: number; landed?: string | null; resolved?: boolean };
 
 /** One ledger per PlayerStore, shared across rooms and retained while landed. */
@@ -425,9 +415,7 @@ export class CombatLedger {
             registerCombatAmmoIds(weapons.flatMap(weapon => [...ammoOutfitIds(weapon.ammoType)]));
         })();
     }
-    getSync(token: string): CombatAuthority | undefined {
-        return this.records.get(token);
-    }
+    getSync(token: string): CombatAuthority | undefined { return this.records.get(token); }
     get(token: string): Promise<CombatAuthority> {
         const existing = this.records.get(token);
         if (existing) return Promise.resolve(existing);
@@ -448,37 +436,32 @@ export class CombatLedger {
         const state = (stored ?? (starting ? await starting.call(this.store) : createInitialPlayerState())) as PlayerState;
         const hull = await this.gameData.data.Ship.get(state.shipId);
         const saved = state.combatResources;
-        const stock = outfitsStateFromRecord(hull.outfits);
+        const stock = new Map(Object.entries(hull.outfits).map(([id, count]) => [id, { count }]));
         const encoded = stored?.ship?.components.find(([name]) => name === 'OutfitsStateComponent')?.[1];
-        if (!saved && Array.isArray(encoded)) for (const entry of encoded) {
-            if (Array.isArray(entry) && typeof entry[0] === 'string' && Count.is(entry[1]?.count)) {
-                stock.set(entry[0], { count: entry[1].count });
+        if (!saved && Array.isArray(encoded)) {
+            for (const entry of encoded) {
+                if (Array.isArray(entry) && typeof entry[0] === 'string' && Count.is(entry[1]?.count)) {
+                    stock.set(entry[0], { count: entry[1].count });
+                }
             }
         }
         const balance: CombatResources = saved && CombatResourcesCodec.is(saved)
-            ? copyCombatResources(saved) : {
-                shipId: state.shipId, fuel: clampFuel(state.fuel ?? hull.fuelCapacity, hull.fuelCapacity),
-                ammo: {}, revision: 0,
-            };
-        for (const id of ammoIds) if (balance.ammo[id] === undefined) {
-            balance.ammo[id] = saved ? 0 : Math.max(0, Math.floor(stock.get(id)?.count ?? 0));
+            ? copyCombatResources(saved)
+            : { shipId: state.shipId, fuel: clampFuel(state.fuel ?? hull.fuelCapacity, hull.fuelCapacity), ammo: {}, revision: 0 };
+        for (const id of ammoIds) {
+            if (balance.ammo[id] === undefined) balance.ammo[id] = saved ? 0 : Math.max(0, Math.floor(stock.get(id)?.count ?? 0));
         }
-        const authority = new CombatAuthority(this, token, balance,
-            toPersistentPlayerState(state) as PlayerState);
+        const authority = new CombatAuthority(this, token, balance, toPersistentPlayerState(state) as PlayerState);
         this.records.set(token, authority);
         authority.commit();
         return authority;
     }
     async startNewPilot(token: string, metadata: Pick<PlayerState, 'pilotName' | 'shipName' | 'gender'>): Promise<void> {
-        if (!this.store.startNewPilot) throw new Error('Pilot replacement unavailable');
+        assert(this.store.startNewPilot, 'Pilot replacement unavailable');
         const old = await this.get(token);
         old.retired = true;
-        try {
-            await this.store.startNewPilot(token, metadata);
-        } catch (error) {
-            old.retired = false;
-            throw error;
-        }
+        try { await this.store.startNewPilot(token, metadata); }
+        catch (error) { old.retired = false; throw error; }
         this.records.delete(token);
         this.loading.delete(token);
         for (const [owner, authority] of owners) if (authority === old) owners.delete(owner);
@@ -489,71 +472,79 @@ export class CombatLedger {
     }
     persist(authority: CombatAuthority): void {
         if (authority.retired) return;
-        const revision = this.store.saveCombatResources?.(authority.token, copyCombatResources(authority.balance), authority.state.credits);
+        const revision = this.store.saveCombatResources?.(
+            authority.token, copyCombatResources(authority.balance), authority.state.credits);
         if (typeof revision === 'number') authority.storeRevision = revision;
     }
     async transact(token: string, request: CombatShopRequest): Promise<CombatShopResult> {
         // Do not initialize a pilot from an HTTP request or trust its balances.
         const authority = this.records.get(token) ?? await this.loading.get(token);
-        if (!authority || authority.retired || this.records.get(token) !== authority) throw new Error('Player combat resources are not ready');
-        // Recovery is a synchronous fence: once acknowledged, no older open
+        assert(authority && !authority.retired && this.records.get(token) === authority, 'Player combat resources are not ready');
+        // Recovery/sync is a synchronous fence: once acknowledged, no older open
         // or purchase can resume after an await and change the landing state.
         if (request.action === 'recover' || request.action === 'sync') {
             const fenceKey = JSON.stringify([request.revision, request.action, request.planet, request.item, request.resolveAction]);
             const receipt = authority.receipts.get(fenceKey);
             if (receipt) return { ...receipt, balance: copyCombatResources(receipt.balance) };
-            if (authority.landed && authority.landed !== request.planet) throw new Error('Landed elsewhere');
+            assert(!authority.landed || authority.landed === request.planet, 'Landed elsewhere');
             if (request.action === 'recover') authority.landed = undefined;
             const resolved = request.resolveAction !== undefined && authority.receipts.has(
                 JSON.stringify([request.revision, request.resolveAction, request.planet, request.item]));
             authority.commit();
-            const result = { balance: copyCombatResources(authority.balance), credits: authority.state.credits,
-                landed: authority.landed ?? null, resolved };
+            const result: CombatShopResult = {
+                balance: copyCombatResources(authority.balance), credits: authority.state.credits,
+                landed: authority.landed ?? null, resolved,
+            };
             authority.receipts.set(fenceKey, result);
-            while (authority.receipts.size > 128) authority.receipts.delete(authority.receipts.keys().next().value!);
+            evictOldest(authority.receipts, 128);
             return { ...result, balance: copyCombatResources(result.balance) };
         }
+
         const originalRevision = authority.balance.revision;
-        request = { ...request, state: toPersistentPlayerState(request.state) as PlayerState,
-            outfits: request.outfits?.map(([id, count]) => [id, count]) };
-        const key = JSON.stringify([request.revision, request.action, request.planet, request.item]);
+        const sanitizedState = toPersistentPlayerState(request.state) as PlayerState;
+        const sanitizedOutfits = 'outfits' in request
+            ? request.outfits?.map(([id, count]): [string, number] => [id, count]) : undefined;
+        const requestItem = 'item' in request ? request.item : undefined;
+        const key = JSON.stringify([request.revision, request.action, request.planet, requestItem]);
         const previous = authority.receipts.get(key);
         if (previous) return { ...previous, balance: copyCombatResources(previous.balance) };
+
         // Availability imports the mission runtime; load it at transaction
         // time rather than creating an outfit/provider initialization cycle.
         const { hasSpaceportService, isPurchaseAvailable } = await import('../spaceport/availability');
         const { loadPlayerContribute } = await import('./player_contribute');
         const { activeCronIds } = await import('./cron_plugin');
+
         const planet = await this.gameData.data.Planet.get(request.planet);
         const hull = await this.gameData.data.Ship.get(authority.balance.shipId);
-        const item = (request.action === 'ship' || request.action === 'grant') && request.item
+        const shipItem = (request.action === 'ship' || request.action === 'grant') && request.item
             ? await this.gameData.data.Ship.get(request.item) : undefined;
+
         let grant: ShipChange | undefined;
         if (request.action === 'grant') {
-            const source = request.source;
-            if (!item || !isShipGrantSource(source)) throw new Error('Invalid ship grant');
-            if (source.kind === 'mission') {
-                const mission = await this.gameData.data.Mission?.get(source.id);
-                if (!mission) throw new Error('Unknown grant source');
-                const active = request.state.activeMissions.some(entry =>
-                    sameResourceId(entry.missionId, mission.id));
-                if (!active && !authority.landed) throw new Error('Grant source mission is not active');
+            assert(shipItem && isShipGrantSource(request.source), 'Invalid ship grant');
+            if (request.source.kind === 'mission') {
+                const mission = await this.gameData.data.Mission?.get(request.source.id);
+                assert(mission, 'Unknown grant source');
+                const active = sanitizedState.activeMissions.some(entry => sameResourceId(entry.missionId, mission.id));
+                assert(active || authority.landed, 'Grant source mission is not active');
                 grant = grantedShipChange([mission.onAccept, mission.onRefuse, mission.onSuccess,
-                    mission.onFailure, mission.onAbort, mission.onShipDone], item.id);
+                    mission.onFailure, mission.onAbort, mission.onShipDone], shipItem.id);
             } else {
-                const outfit = await this.gameData.data.Outfit.get(source.id);
-                if (!authority.landed) throw new Error('Not landed');
-                grant = grantedShipChange([outfit.onPurchase], item.id);
+                const outfitSource = await this.gameData.data.Outfit.get(request.source.id);
+                assert(authority.landed, 'Not landed');
+                grant = grantedShipChange([outfitSource.onPurchase], shipItem.id);
             }
-            if (!grant) throw new Error('Ship not granted by source');
+            assert(grant, 'Ship not granted by source');
         }
+
         const outfit = (request.action === 'buy' || request.action === 'sell') && request.item
             ? await this.gameData.data.Outfit.get(request.item) : undefined;
         const inventory = new Map<string, number>();
-        if (request.outfits !== undefined) {
-            if (!Array.isArray(request.outfits) || request.outfits.length > 1024) throw new Error('Invalid shop inventory');
-            for (const entry of request.outfits) {
-                if (!Array.isArray(entry) || typeof entry[0] !== 'string' || !Count.is(entry[1])) throw new Error('Invalid shop inventory');
+        if (sanitizedOutfits !== undefined) {
+            assert(Array.isArray(sanitizedOutfits) && sanitizedOutfits.length <= 1024, 'Invalid shop inventory');
+            for (const entry of sanitizedOutfits) {
+                assert(Array.isArray(entry) && typeof entry[0] === 'string' && Count.is(entry[1]), 'Invalid shop inventory');
                 inventory.set(entry[0], entry[1]);
             }
         }
@@ -562,125 +553,130 @@ export class CombatLedger {
             [await this.gameData.data.Outfit.get(id), count] as const)) : [];
         // oütf/shïp Require: the current authoritative hull plus the reported
         // inventory, ränks and cröns (all owner-writable) form the Contribute.
-        const contribute = item || outfit ? await loadPlayerContribute(this.gameData, {
+        const contribute = shipItem || outfit ? await loadPlayerContribute(this.gameData, {
             shipId: authority.balance.shipId,
             outfits: new Map([...inventory].map(([id, count]) => [id, { count }])),
-            activeRanks: request.state.activeRanks ?? [],
-            activeCrons: activeCronIds({ crons: request.state.crons ?? [] }),
+            activeRanks: sanitizedState.activeRanks ?? [],
+            activeCrons: activeCronIds({ crons: sanitizedState.crons ?? [] }),
         }) : undefined;
-        const effectiveSystemId = authority.system ?? authority.state.currentSystem ?? request.state?.currentSystem;
-        const system = request.action === 'open'
-            ? await this.gameData.data.System.get(effectiveSystemId)
-            : undefined;
-        const ids = await this.gameData.ids;
-        const systemLookup = this.gameData.data.System;
-        const systemIds = (ids && 'System' in ids && Array.isArray((ids as any).System))
-            ? (ids as any).System
-            : (systemLookup instanceof Map ? [...systemLookup.keys()] : (systemLookup as any)?.map instanceof Map ? [...(systemLookup as any).map.keys()] : []);
+
+        const effectiveSystemId = authority.system ?? authority.state.currentSystem ?? sanitizedState.currentSystem;
+        const system = request.action === 'open' ? await this.gameData.data.System.get(effectiveSystemId) : undefined;
+        const systemIds = resolveSystemIds(await this.gameData.ids, this.gameData.data.System);
         const planetInSystem = request.action === 'open'
-            ? await isPlanetInSystem(planet.id, system, this.gameData.data.System, systemIds)
-            : false;
+            ? await isPlanetInSystem(planet.id, system, this.gameData.data.System, systemIds) : false;
+
         // No await is allowed below this point. Recheck after the FINAL catalog
         // read, including System.get: a close/recovery may have run meanwhile.
-        if (authority.retired || this.records.get(token) !== authority) throw new Error('Pilot session replaced');
+        assert(!authority.retired && this.records.get(token) === authority, 'Pilot session replaced');
         const completed = authority.receipts.get(key);
         if (completed) return { ...completed, balance: copyCombatResources(completed.balance) };
-        if (authority.balance.revision !== originalRevision
-            || request.revision !== originalRevision) throw new Error('Stale combat transaction');
-        let credits = request.state.credits;
-        if (!Nonnegative.is(credits)) throw new Error('Invalid credits');
-        if (request.action === 'grant') {
-            // No credits change: a control-bit hull change is not a sale.
-            applyShipChange(authority.balance, item!, grant!);
-        } else if (request.action === 'open') {
-            // Destruction is per pilot: the owner's own record, plus any
-            // destruction the server recorded that it has not seen yet.
-            const owner = ownerForAuthority(authority);
-            if (request.state.destroyedStellars?.some(id => sameResourceId(id, planet.id))
-                || (owner && hasPendingServerDestruction(owner, planet.id))) {
-                throw new Error(`${planet.name || planet.id} has been destroyed`);
-            }
-            if (!planet.canLand || !planetInSystem) {
-                throw new Error(`Not at this spaceport (planet: ${planet.id} (${planet.name || 'unknown'}), current system: ${system?.id} (${system?.name || 'unknown'}))`);
-            }
-            if (authority.position && planet.position) {
-                const dx = Math.abs(authority.position[0] - planet.position[0]);
-                const dy = Math.abs(authority.position[1] - planet.position[1]);
-                const wrappedDx = Math.min(dx, BOUNDARY * 2 - dx);
-                const wrappedDy = Math.min(dy, BOUNDARY * 2 - dy);
-                if (Math.hypot(wrappedDx, wrappedDy) > 750) {
-                    throw new Error('Too far from spaceport');
+        assert(authority.balance.revision === originalRevision && request.revision === originalRevision, 'Stale combat transaction');
+
+        let credits = sanitizedState.credits;
+        assert(Nonnegative.is(credits), 'Invalid credits');
+        const requireLanded = () => assert(authority.landed === planet.id, 'Not landed');
+
+        switch (request.action) {
+            case 'grant':
+                assert(shipItem && grant, 'Invalid ship grant');
+                // No credits change: a control-bit hull change is not a sale.
+                applyShipChange(authority.balance, shipItem, grant);
+                break;
+            case 'open': {
+                // Destruction is per pilot: the owner's own record, plus any
+                // destruction the server recorded that it has not seen yet.
+                const owner = ownerForAuthority(authority);
+                const destroyed = sanitizedState.destroyedStellars?.some(id => sameResourceId(id, planet.id))
+                    || Boolean(owner && hasPendingServerDestruction(owner, planet.id));
+                assert(!destroyed, `${planet.name || planet.id} has been destroyed`);
+                assert(planet.canLand && planetInSystem,
+                    `Not at this spaceport (planet: ${planet.id} (${planet.name || 'unknown'}), current system: ${system?.id} (${system?.name || 'unknown'}))`);
+                if (authority.position && planet.position) {
+                    const dx = Math.abs(authority.position[0] - planet.position[0]);
+                    const dy = Math.abs(authority.position[1] - planet.position[1]);
+                    assert(Math.hypot(Math.min(dx, BOUNDARY * 2 - dx), Math.min(dy, BOUNDARY * 2 - dy)) <= 750, 'Too far from spaceport');
                 }
+                const debit = authority.acceptOwnerFuel(sanitizedState);
+                authority.balance.fuel = Math.max(0, authority.balance.fuel - debit);
+                authority.landed = planet.id;
+                authority.system = system?.id;
+                delete authority.shield;
+                delete authority.armor;
+                delete authority.ionization;
+                break;
             }
-            if (authority.retired) throw new Error('Pilot session replaced');
-            const debit = authority.acceptOwnerFuel(request.state);
-            authority.balance.fuel = Math.max(0, authority.balance.fuel - debit);
-            authority.landed = planet.id;
-            authority.system = system?.id;
-            delete authority.shield;
-            delete authority.armor;
-            delete authority.ionization;
-        } else {
-            if (authority.landed !== planet.id
-                && !(request.action === 'close' && !authority.landed)) throw new Error('Not landed');
-            if (request.action === 'close') authority.landed = undefined;
-            else if (request.action === 'refuel') {
-                if (!refuelsOnLanding(planet)) throw new Error('No refuelling here');
-                const result = buyFuel(authority.balance.fuel, hull.fuelCapacity, credits);
-                authority.balance.fuel = result.fuel;
-                credits = result.credits;
-            } else if (item) {
-                if (!hasSpaceportService(planet, 'shipyard') || !isPurchaseAvailable(item, planet, request.state, inventory, contribute)) {
-                    throw new Error('Ship unavailable');
-                }
-                const price = Math.max(0, Math.floor(item.cost) - Math.floor(hull.cost * 0.8));
-                if (credits < price) throw new Error('Insufficient credits');
+            case 'close':
+                assert(authority.landed === planet.id || !authority.landed, 'Not landed');
+                authority.landed = undefined;
+                break;
+            case 'refuel': {
+                requireLanded();
+                assert(refuelsOnLanding(planet), 'No refuelling here');
+                const refueled = buyFuel(authority.balance.fuel, hull.fuelCapacity, credits);
+                authority.balance.fuel = refueled.fuel;
+                credits = refueled.credits;
+                break;
+            }
+            case 'ship': {
+                requireLanded();
+                assert(shipItem, 'Invalid combat transaction');
+                assert(hasSpaceportService(planet, 'shipyard')
+                    && isPurchaseAvailable(shipItem, planet, sanitizedState, inventory, contribute), 'Ship unavailable');
+                const price = Math.max(0, Math.floor(shipItem.cost) - Math.floor(hull.cost * 0.8));
+                assert(credits >= price, 'Insufficient credits');
                 credits -= price;
-                authority.balance.shipId = item.id;
-                const isVellosOrConquest = request.state.gameMode === 'conquest'
-                    || ['nova:173', 'nova:174', 'nova:175'].includes(item.id);
+                authority.balance.shipId = shipItem.id;
+                const isVellosOrConquest = sanitizedState.gameMode === 'conquest'
+                    || ['nova:173', 'nova:174', 'nova:175'].includes(shipItem.id);
                 authority.balance.fuel = isVellosOrConquest
-                    ? Math.max(0, item.fuelCapacity)
-                    : clampFuel(authority.balance.fuel, item.fuelCapacity);
-                for (const id of ammoIds) authority.balance.ammo[id] = item.outfits[id] ?? 0;
-                if (item.id === 'nova:175') {
-                    authority.balance.ammo['nova:226'] = Math.max(
-                        authority.balance.ammo['nova:226'] ?? 0,
-                        3,
-                    );
+                    ? Math.max(0, shipItem.fuelCapacity) : clampFuel(authority.balance.fuel, shipItem.fuelCapacity);
+                for (const id of ammoIds) authority.balance.ammo[id] = shipItem.outfits[id] ?? 0;
+                if (shipItem.id === 'nova:175') {
+                    authority.balance.ammo['nova:226'] = Math.max(authority.balance.ammo['nova:226'] ?? 0, 3);
                 }
-            } else if (outfit && ammoIds.has(outfit.id)) {
-                if (!hasSpaceportService(planet, 'outfitter')) throw new Error('No outfitter');
+                break;
+            }
+            case 'buy':
+            case 'sell': {
+                requireLanded();
+                assert(outfit && ammoIds.has(outfit.id), 'Invalid combat transaction');
+                assert(hasSpaceportService(planet, 'outfitter'), 'No outfitter');
                 const held = authority.balance.ammo[outfit.id] ?? 0;
                 if (request.action === 'buy') {
-                    if (!isPurchaseAvailable(outfit, planet, request.state, inventory, contribute)
-                        || outfit.max > 0 && held >= outfit.max) throw new Error('Ammo unavailable');
+                    assert(isPurchaseAvailable(outfit, planet, sanitizedState, inventory, contribute)
+                        && !(outfit.max > 0 && held >= outfit.max), 'Ammo unavailable');
                     const usedMass = installed.reduce((sum, [data, count]) => sum + (data.physics.freeMass ?? 0) * count, 0);
                     const flags = outfit.flags ?? 0;
                     const mounts = (mask: number) => installed.reduce((sum, [data, count]) => sum + (((data.flags ?? 0) & mask) !== 0 ? count : 0), 0);
-                    if ((outfit.physics.freeMass ?? 0) > Math.max(0, hull.physics.freeMass - usedMass)
-                        || (flags & 1) !== 0 && mounts(1) >= hull.maxGuns
-                        || (flags & 2) !== 0 && mounts(2) >= hull.maxTurrets) throw new Error('No outfit capacity');
+                    assert((outfit.physics.freeMass ?? 0) <= Math.max(0, hull.physics.freeMass - usedMass)
+                        && !((flags & 1) !== 0 && mounts(1) >= hull.maxGuns)
+                        && !((flags & 2) !== 0 && mounts(2) >= hull.maxTurrets), 'No outfit capacity');
                     const price = Math.max(0, Math.floor(outfit.price));
-                    if (credits < price) throw new Error('Insufficient credits');
+                    assert(credits >= price, 'Insufficient credits');
                     credits -= price;
                     authority.balance.ammo[outfit.id] = (flags & 0x0010) === 0 ? held + 1 : held;
                 } else {
-                    if (held < 1 || ((outfit.flags ?? 0) & 0x0008) !== 0) throw new Error('Cannot sell ammo');
+                    assert(held >= 1 && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell ammo');
                     authority.balance.ammo[outfit.id] = held - 1;
                     credits += Math.floor(Math.max(0, outfit.price) * 0.25);
                 }
-            } else throw new Error('Invalid combat transaction');
+                break;
+            }
+            default:
+                assertNever(request, 'Unknown combat shop action');
         }
-        authority.state = toPersistentPlayerState(request.state) as PlayerState;
+
+        authority.state = sanitizedState;
         authority.state.credits = credits;
         authority.commit();
-        const result = { balance: copyCombatResources(authority.balance), credits, landed: authority.landed ?? null };
+        const result: CombatShopResult = { balance: copyCombatResources(authority.balance), credits, landed: authority.landed ?? null };
         authority.receipts.set(key, result);
-        while (authority.receipts.size > 128) authority.receipts.delete(authority.receipts.keys().next().value!);
+        evictOldest(authority.receipts, 128);
         return { ...result, balance: copyCombatResources(result.balance) };
     }
 }
+
 const ledgers = new WeakMap<PlayerStorePort, CombatLedger>();
 export function combatLedger(store: PlayerStorePort, gameData: GameDataInterface): CombatLedger {
     let ledger = ledgers.get(store);
@@ -704,15 +700,13 @@ export async function fetchCombatShop(body: string, timeoutMs = COMBAT_SHOP_TIME
     try {
         return await Promise.race([timeout, (async () => {
             const response = await fetch('/player/combat/shop', {
-                method: 'POST', headers: { 'Content-Type': 'application/json' }, body,
-                signal: controller.signal,
+                method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: controller.signal,
             });
             if (!response.ok) throw new CombatShopRejected(await response.text());
             const result = await response.json() as CombatShopResult;
-            if (!CombatResourcesCodec.is(result.balance) || !Nonnegative.is(result.credits)
-                || result.landed !== undefined && result.landed !== null && typeof result.landed !== 'string') {
-                throw new Error('Invalid combat receipt');
-            }
+            assert(CombatResourcesCodec.is(result.balance) && Nonnegative.is(result.credits)
+                && (result.landed === undefined || result.landed === null || typeof result.landed === 'string'),
+                'Invalid combat receipt');
             return result;
         })()]);
     } finally { clearTimeout(timer); }
@@ -731,15 +725,13 @@ export function applyCombatReceipt(state: PlayerState, result: CombatShopResult)
  * the server's next projection would revert the change. Retries once against
  * a fresh revision when the ledger moved on (e.g. a shot or jump debit).
  */
-export async function requestShipGrant(state: PlayerState, shipId: string,
-    source: ShipGrantSource,
-    apply: (result: CombatShopResult) => void = result => applyCombatReceipt(state, result),
-): Promise<CombatShopResult> {
+export async function requestShipGrant(state: PlayerState, shipId: string, source: ShipGrantSource,
+    apply: (result: CombatShopResult) => void = result => applyCombatReceipt(state, result)): Promise<CombatShopResult> {
     // Snapshot now: the caller's state is often an ECS draft that is revoked
     // before the response arrives, and the mission entry that justifies the
     // grant may be removed right after its OnSuccess runs.
     const snapshot = toPersistentPlayerState(state);
-    const send = (revision: number, action: CombatShopRequest['action'] = 'grant') => fetchCombatShop(JSON.stringify({
+    const send = (revision: number, action: CombatShopAction = 'grant') => fetchCombatShop(JSON.stringify({
         token: getPersistentPlayerToken(), action, planet: snapshot.lastLandedPlanet,
         item: shipId, source, revision, state: snapshot,
         ...(action === 'sync' ? { resolveAction: 'grant' } : {}),
@@ -752,8 +744,7 @@ export async function requestShipGrant(state: PlayerState, shipId: string,
         if (!(error instanceof CombatShopRejected)) {
             // The response was lost; the grant may already be committed.
             const sync = await send(revision, 'sync');
-            if (!sync.resolved) result = await send(sync.balance.revision);
-            else result = sync;
+            result = sync.resolved ? sync : await send(sync.balance.revision);
         } else if (error.message.includes('Stale combat transaction')) {
             const sync = await send(revision, 'sync');
             result = await send(sync.balance.revision);
@@ -768,17 +759,14 @@ export async function requestShipGrant(state: PlayerState, shipId: string,
 /** Retry one identical request. On an uncertain shop spend, fence pending
  * requests and reconcile its receipt before allowing the dialog to continue. */
 export async function combatShopTransaction(state: PlayerState, planet: string,
-    action: CombatShopRequest['action'], item?: string,
+    action: CombatShopAction, item?: string,
     outfits?: ReadonlyMap<string, number | { count: number }>): Promise<CombatShopResult> {
     const normalizedOutfits: Array<[string, number]> | undefined = outfits
-        ? [...outfits].map(([id, val]) => [
-            id,
-            typeof val === 'number' ? val : val.count,
-        ])
-        : undefined;
-    const request = { token: getPersistentPlayerToken(), action, planet, item,
-        outfits: normalizedOutfits,
-        revision: state.combatResources?.revision ?? -1, state: toPersistentPlayerState(state) };
+        ? [...outfits].map(([id, val]) => [id, typeof val === 'number' ? val : val.count]) : undefined;
+    const request = {
+        token: getPersistentPlayerToken(), action, planet, item, outfits: normalizedOutfits,
+        revision: state.combatResources?.revision ?? -1, state: toPersistentPlayerState(state),
+    };
     const body = JSON.stringify(request);
     try {
         const result = await fetchCombatShop(body).catch(error => {
@@ -791,15 +779,16 @@ export async function combatShopTransaction(state: PlayerState, planet: string,
         if (action === 'open' && error instanceof CombatShopRejected && error.message.includes('Stale combat transaction')) {
             const syncResult = await fetchCombatShop(JSON.stringify({ ...request, action: 'sync' }));
             applyCombatReceipt(state, syncResult);
-            const retryRequest = { ...request, revision: state.combatResources?.revision ?? syncResult.balance.revision };
-            const result = await fetchCombatShop(JSON.stringify(retryRequest));
+            const result = await fetchCombatShop(JSON.stringify({
+                ...request, revision: state.combatResources?.revision ?? syncResult.balance.revision,
+            }));
             applyCombatReceipt(state, result);
             return result;
         }
         if (action !== 'open' && action !== 'recover' && action !== 'sync') {
             const result = await fetchCombatShop(JSON.stringify({ ...request, action: 'sync', resolveAction: action }));
             applyCombatReceipt(state, result);
-            if (result.resolved || action === 'close' && result.landed === null) return result;
+            if (result.resolved || (action === 'close' && result.landed === null)) return result;
         }
         throw error;
     }

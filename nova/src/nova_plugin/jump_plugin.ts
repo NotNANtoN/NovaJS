@@ -7,51 +7,39 @@ import { BOUNDARY, Position } from "nova_ecs/datatypes/position";
 import { Vector } from "nova_ecs/datatypes/vector";
 import { Entity } from "nova_ecs/entity";
 import { EcsEvent } from "nova_ecs/events";
-import { Plugin } from "nova_ecs/plugin";
 import { Optional } from "nova_ecs/optional";
+import { Plugin } from "nova_ecs/plugin";
 import { DeltaResource } from "nova_ecs/plugins/delta_plugin";
 import {
-    MovementPhysicsComponent,
-    MovementPhysics,
-    MovementType,
-    RemoteMovementPresentationComponent,
-    MovementState,
-    MovementStateComponent,
-    MovementSystem,
+    MovementPhysics, MovementPhysicsComponent, MovementState, MovementStateComponent,
+    MovementSystem, MovementType, RemoteMovementPresentationComponent,
 } from "nova_ecs/plugins/movement_plugin";
-import {
-    MultiplayerData,
-    replicationPolicies,
-} from "nova_ecs/plugins/multiplayer_plugin";
+import { MultiplayerData, replicationPolicies } from "nova_ecs/plugins/multiplayer_plugin";
 import { Time, TimeResource, wallClockNow } from "nova_ecs/plugins/time_plugin";
 import { Provide } from "nova_ecs/provide";
 import { System } from "nova_ecs/system";
+import { assert, assertNever } from "../common/assert";
 import { deImmerify } from "../util/deimmerify";
+import {
+    CONQUEST_SYSTEM_POSITIONS, ConquestBotComponent, enqueueConquestBotTransfer,
+    isConquestMode, isConquestPocketSystem, oppositeConquestSystem,
+} from "./conquest_config";
 import { ControlStateEvent } from "./control_state_event";
+import { AppliedDamageEvent } from "./damage_events";
+import { canJump, spendJumpFuel } from "./fuel";
 import { GameDataResource } from "./game_data_resource";
 import { ArmorComponent } from "./health_plugin";
-import { PlayerShipSelector } from "./player_ship_plugin";
-import { advanceGameDate, PlayerStateComponent } from "./player_state";
-import { canJump, spendJumpFuel } from "./fuel";
-import { ShipComponent, ShipDataComponent } from "./ship_plugin";
-import { sameResourceId } from "../common/resource_id";
-import { ControlPlayerShip } from "./ship_controller_plugin";
-import { SoundEvent } from "./sound_event";
-import { SystemIdResource } from "./system_id_resource";
 import { NpcAIComponent, NpcDepartureComponent } from "./npc_components";
 import { PlatformResource } from "./platform_plugin";
-import { AppliedDamageEvent } from "./damage_events";
+import { PlayerShipSelector } from "./player_ship_plugin";
+import { advanceGameDate, PlayerStateComponent } from "./player_state";
+import { ControlPlayerShip } from "./ship_controller_plugin";
+import { ShipComponent, ShipDataComponent } from "./ship_plugin";
+import { SoundEvent } from "./sound_event";
+import { SystemIdResource } from "./system_id_resource";
+import { recordStorylineNpcJumpDeparture } from "./system_state_tracker";
 import { areSystemsSameOrVariants, variantIndexForCatalog, type SystemLookup } from "./system_variants";
 import { resolveWingJumpTarget } from "./wing";
-import {
-    CONQUEST_SYSTEM_POSITIONS,
-    ConquestBotComponent,
-    enqueueConquestBotTransfer,
-    isConquestMode,
-    isConquestPocketSystem,
-    oppositeConquestSystem,
-} from './conquest_config';
-import { recordStorylineNpcJumpDeparture } from './system_state_tracker';
 export { areSystemsSameOrVariants, type SystemLookup };
 
 export const JUMP_SPOOL_MS = 1_200;
@@ -82,125 +70,86 @@ export const NPC_JUMP_TIMEOUT_MS = 30_000;
 // Retail snd 130 is "Warp out": the bang as the arrival flash collapses.
 export const JUMP_ARRIVAL_SOUND_ID = 'nova:130';
 
-/**
- * Consumes the pending arrival bang. It belongs at the end of the arrival
- * flash, and must sound only once even if the phase is evaluated again.
- */
-export function takeArrivalSound(
-    state: { arrivalSoundPending: boolean },
-): string | undefined {
-    if (!state.arrivalSoundPending) {
-        return undefined;
-    }
-    state.arrivalSoundPending = false;
-    return JUMP_ARRIVAL_SOUND_ID;
-}
-
-export interface InitiateJump {
-    to: string /* system uuid */,
-}
+export interface InitiateJump { to: string /* system uuid */; }
 export const InitiateJumpEvent = new EcsEvent<InitiateJump>('InitiateJumpEvent');
 
+export type JumpRefusalReason = 'fuel' | 'distance' | 'destination' | 'invalid-hop' | 'damage';
 /** Raised when a jump the pilot asked for cannot happen. */
-export interface JumpRefusal {
-    reason: 'fuel' | 'distance' | 'destination' | string;
-}
-export const JumpRefusedEvent =
-    new EcsEvent<JumpRefusal>('JumpRefusedEvent');
+export interface JumpRefusal { reason: JumpRefusalReason; }
+export const JumpRefusedEvent = new EcsEvent<JumpRefusal>('JumpRefusedEvent');
 
 const JumpRouteCodec = t.type({ route: t.array(t.string) });
 export type JumpRoute = t.TypeOf<typeof JumpRouteCodec>;
 export const JumpRouteComponent = new Component<JumpRoute>('JumpRouteComponent');
-replicationPolicies.register(JumpRouteComponent, {
-    codec: JumpRouteCodec,
-    authority: 'owning-client',
-});
+replicationPolicies.register(JumpRouteComponent, { codec: JumpRouteCodec, authority: 'owning-client' });
 const JumpRouteProvider = Provide({
     name: 'JumpRouteProvider',
     args: [PlayerShipSelector] as const,
     provided: JumpRouteComponent,
-    factory() {
-        return { route: [] };
-    }
+    factory: () => ({ route: [] }),
 });
 
-const JumpStateCodec = t.intersection([
+const JumpStateBase = t.intersection([
     t.type({
-        from: t.string,
-        to: t.string,
-        phase: t.union([
-            t.literal('braking'),
-            t.literal('spooling'),
-            t.literal('departing'),
-            t.literal('arriving'),
-        ]),
-        phaseStartedAt: t.number,
-        transitionAt: t.number,
-        requiresAdjacency: t.boolean,
-        arrivalSoundPending: t.boolean,
+        from: t.string, to: t.string, phaseStartedAt: t.number,
+        transitionAt: t.number, requiresAdjacency: t.boolean,
     }),
-    t.partial({
-        createdAt: t.number,
-        spoolSoundStarted: t.boolean,
-        stoppedAt: t.number,
-    }),
+    t.partial({ createdAt: t.number }),
 ]);
+
+const BrakingJumpStateCodec = t.intersection([
+    JumpStateBase,
+    t.type({ phase: t.literal('braking') }),
+    t.partial({ spoolSoundStarted: t.boolean, stoppedAt: t.number }),
+]);
+const SpoolingJumpStateCodec = t.intersection([JumpStateBase, t.type({ phase: t.literal('spooling') })]);
+const DepartingJumpStateCodec = t.intersection([JumpStateBase, t.type({ phase: t.literal('departing') })]);
+const ArrivingJumpStateCodec = t.intersection([
+    JumpStateBase,
+    t.type({ phase: t.literal('arriving'), arrivalSoundPending: t.boolean }),
+]);
+
+const JumpStateCodec = t.union([
+    BrakingJumpStateCodec, SpoolingJumpStateCodec, DepartingJumpStateCodec, ArrivingJumpStateCodec,
+]);
+
+export type BrakingJumpState = t.TypeOf<typeof BrakingJumpStateCodec>;
+export type SpoolingJumpState = t.TypeOf<typeof SpoolingJumpStateCodec>;
+export type DepartingJumpState = t.TypeOf<typeof DepartingJumpStateCodec>;
+export type ArrivingJumpState = t.TypeOf<typeof ArrivingJumpStateCodec>;
 export type JumpState = t.TypeOf<typeof JumpStateCodec>;
-export const JumpStateComponent = new Component<JumpState>(
-    'JumpStateComponent');
-replicationPolicies.register(JumpStateComponent, {
-    codec: JumpStateCodec,
-    authority: 'owning-client',
-});
 
-export type JumpTransition =
-    | 'none'
-    | 'begin-spooling'
-    | 'begin-departure'
-    | 'transfer'
-    | 'finish-arrival';
+export const JumpStateComponent = new Component<JumpState>('JumpStateComponent');
+replicationPolicies.register(JumpStateComponent, { codec: JumpStateCodec, authority: 'owning-client' });
 
-export function pendingJumpTransition(
-    state: Pick<JumpState, 'phase' | 'transitionAt'>,
-    now: number,
-): JumpTransition {
-    if (now < state.transitionAt) {
-        return 'none';
-    }
+/** Consumes the pending arrival bang once at the end of the arrival flash. */
+export function takeArrivalSound(state: Pick<ArrivingJumpState, 'arrivalSoundPending'>): string | undefined {
+    if (!state.arrivalSoundPending) return undefined;
+    state.arrivalSoundPending = false;
+    return JUMP_ARRIVAL_SOUND_ID;
+}
+
+export type JumpTransition = 'none' | 'begin-spooling' | 'begin-departure' | 'transfer' | 'finish-arrival';
+
+export function pendingJumpTransition(state: Pick<JumpState, 'phase' | 'transitionAt'>, now: number): JumpTransition {
+    if (now < state.transitionAt) return 'none';
     switch (state.phase) {
-        case 'braking':
-            return 'begin-spooling';
-        case 'spooling':
-            return 'begin-departure';
-        case 'departing':
-            return 'transfer';
-        case 'arriving':
-            return 'finish-arrival';
+        case 'braking': return 'begin-spooling';
+        case 'spooling': return 'begin-departure';
+        case 'departing': return 'transfer';
+        case 'arriving': return 'finish-arrival';
+        default: return assertNever(state.phase, 'Unknown jump phase');
     }
 }
 
-export interface FinishJump {
-    entity: Entity,
-    uuid: string,
-    from: string,
-    to: string,
-}
+export interface FinishJump { entity: Entity; uuid: string; from: string; to: string; }
 export const FinishJumpEvent = new EcsEvent<FinishJump>('FinishJumpEvent');
 
-export interface JumpArrivalGeometry {
-    position: Position;
-    velocity: Vector;
-    rotation: Angle;
-}
+export interface JumpArrivalGeometry { position: Position; velocity: Vector; rotation: Angle; }
 
 /**
  * Enter on the side facing the source and travel toward the destination
- * system's center. Thus a destination east of the source enters from its west.
- *
- * When `departurePosition` is provided, the ship's lateral offset perpendicular
- * to the jump vector is preserved along the arrival circle so jumping from a
- * lower/upper point in System A arrives at a corresponding lower/upper point
- * in System B instead of a single campable coordinate.
+ * system's center. Preserves lateral offset when `departurePosition` is given.
  */
 export function calculateJumpArrival(
     source: readonly [number, number],
@@ -209,29 +158,17 @@ export function calculateJumpArrival(
     speed = 80,
     departurePosition?: { x: number; y: number } | readonly [number, number],
 ): JumpArrivalGeometry {
-    const delta = new Vector(
-        destination[0] - source[0],
-        destination[1] - source[1],
-    );
-    const direction = delta.lengthSquared > 0
-        ? delta.normalize()
-        : new Vector(0, -1);
+    const delta = new Vector(destination[0] - source[0], destination[1] - source[1]);
+    const direction = delta.lengthSquared > 0 ? delta.normalize() : new Vector(0, -1);
     const safeRadius = Math.max(0, radius);
     let offset = direction.scale(-safeRadius);
     if (departurePosition && safeRadius > 0) {
-        const depX = Array.isArray(departurePosition)
-            ? departurePosition[0]
-            : (departurePosition as { x: number }).x;
-        const depY = Array.isArray(departurePosition)
-            ? departurePosition[1]
-            : (departurePosition as { y: number }).y;
+        const [depX, depY] = 'x' in departurePosition
+            ? [departurePosition.x, departurePosition.y] : departurePosition;
         const perp = new Vector(-direction.y, direction.x);
-        const rawLateral = depX * perp.x + depY * perp.y;
         const maxLateral = safeRadius * 0.85;
-        const lateral = Math.max(-maxLateral, Math.min(maxLateral, rawLateral));
-        const longitudinal = -Math.sqrt(
-            Math.max(0, safeRadius * safeRadius - lateral * lateral),
-        );
+        const lateral = Math.max(-maxLateral, Math.min(maxLateral, depX * perp.x + depY * perp.y));
+        const longitudinal = -Math.sqrt(Math.max(0, safeRadius * safeRadius - lateral * lateral));
         offset = direction.scale(longitudinal).add(perp.scale(lateral));
     }
     return {
@@ -241,17 +178,9 @@ export function calculateJumpArrival(
     };
 }
 
-function sameOrVariantSystem(
-    a: string | number | undefined,
-    b: string | undefined,
-    systems?: SystemLookup,
-): boolean {
-    if (a === undefined || !b) {
-        return false;
-    }
-    const strA = String(a);
-    return sameResourceId(strA, b)
-        || Boolean(systems && areSystemsSameOrVariants(strA, b, systems));
+function sameSystemOrVariant(a: string, b: string, systems?: SystemLookup): boolean {
+    if (a === b || a.replace(/^.*:/, '') === b.replace(/^.*:/, '')) return true;
+    return Boolean(systems && areSystemsSameOrVariants(a, b, systems));
 }
 
 export function isValidNextHop(
@@ -260,34 +189,26 @@ export function isValidNextHop(
     systems?: SystemLookup,
     conquestMode = false,
 ): nextSystem is string {
-    if (!currentSystem?.links || !nextSystem) {
-        return false;
-    }
+    if (!currentSystem?.links || !nextSystem) return false;
     if (conquestMode && currentSystem.id
         && isConquestPocketSystem(currentSystem.id)
         && oppositeConquestSystem(currentSystem.id) === nextSystem) {
         return true;
     }
-    return currentSystem.links.some(link =>
-        sameOrVariantSystem(link, nextSystem, systems));
-}
-
-export function isCurrentRouteHop(
-    route: readonly string[],
-    destination: string,
-    systems?: SystemLookup,
-): boolean {
-    return sameOrVariantSystem(route[0], destination, systems);
+    return currentSystem.links.some(link => sameSystemOrVariant(String(link), nextSystem, systems));
 }
 
 export function consumeCompletedHop(
-    route: readonly string[],
-    completedDestination: string,
-    systems?: SystemLookup,
+    route: readonly string[], completedDestination: string, systems?: SystemLookup,
 ): string[] {
-    return isCurrentRouteHop(route, completedDestination, systems)
-        ? route.slice(1)
-        : [...route];
+    return route[0] && sameSystemOrVariant(route[0], completedDestination, systems)
+        ? route.slice(1) : [...route];
+}
+
+export function isCurrentRouteHop(
+    route: readonly string[], destination: string, systems?: SystemLookup,
+): boolean {
+    return Boolean(route[0] && destination && sameSystemOrVariant(route[0], destination, systems));
 }
 
 export function routeChangeCancelsJump(
@@ -295,85 +216,51 @@ export function routeChangeCancelsJump(
     route: readonly string[],
     systems?: SystemLookup,
 ): boolean {
-    return state.phase !== 'arriving'
-        && state.requiresAdjacency
-        && !isCurrentRouteHop(route, state.to, systems);
+    return state.phase !== 'arriving' && state.requiresAdjacency && !isCurrentRouteHop(route, state.to, systems);
 }
 
-export function restartJumpArrival(
-    entity: Entity,
-    now = wallClockNow(),
-): void {
+export function restartJumpArrival(entity: Entity, now = wallClockNow()): void {
     const state = entity.components.get(JumpStateComponent);
-    if (!state || state.phase !== 'arriving') {
-        return;
-    }
+    if (!state || state.phase !== 'arriving') return;
     state.phaseStartedAt = now;
     state.transitionAt = now + JUMP_ARRIVAL_MS;
     entity.components.delete(RemoteMovementPresentationComponent);
 }
 
-export function jumpFlightSpeed(
-    phase: JumpState['phase'],
-    elapsedMs: number,
-    maxVelocity: number,
-): number {
+export function jumpFlightSpeed(phase: JumpState['phase'], elapsedMs: number, maxVelocity: number): number {
     const safeMax = Math.max(0, maxVelocity);
-    if (phase === 'braking') {
-        return 0;
+    switch (phase) {
+        case 'braking': return 0;
+        case 'spooling': {
+            const p = Math.max(0, Math.min(1, elapsedMs / JUMP_SPOOL_MS));
+            return safeMax * JUMP_DEPARTURE_SPEED_MULTIPLIER * p * p * p;
+        }
+        case 'departing': {
+            const p = Math.max(0, Math.min(1, elapsedMs / JUMP_DEPARTURE_MS));
+            return safeMax * (JUMP_DEPARTURE_SPEED_MULTIPLIER
+                + (JUMP_DEPARTURE_PEAK_SPEED_MULTIPLIER - JUMP_DEPARTURE_SPEED_MULTIPLIER) * Math.pow(p, 1.8));
+        }
+        case 'arriving': {
+            // Smoothly bleed the arrival boost down to an ordinary controllable speed.
+            const p = Math.max(0, Math.min(1, elapsedMs / JUMP_ARRIVAL_MS));
+            const eased = p * p * (3 - 2 * p);
+            return safeMax * (JUMP_ARRIVAL_SPEED_MULTIPLIER
+                + (JUMP_ARRIVAL_END_SPEED_MULTIPLIER - JUMP_ARRIVAL_SPEED_MULTIPLIER) * eased);
+        }
+        default: return assertNever(phase, 'Unknown jump phase');
     }
-    if (phase === 'departing') {
-        const progress = Math.max(0, Math.min(1, elapsedMs / JUMP_DEPARTURE_MS));
-        const eased = Math.pow(progress, 1.8);
-        return safeMax * (
-            JUMP_DEPARTURE_SPEED_MULTIPLIER
-            + (JUMP_DEPARTURE_PEAK_SPEED_MULTIPLIER - JUMP_DEPARTURE_SPEED_MULTIPLIER) * eased
-        );
-    }
-    const duration = phase === 'spooling'
-        ? JUMP_SPOOL_MS : JUMP_ARRIVAL_MS;
-    const progress = Math.max(0, Math.min(1, elapsedMs / duration));
-    if (phase === 'spooling') {
-        const eased = progress * progress * progress;
-        return safeMax * JUMP_DEPARTURE_SPEED_MULTIPLIER * eased;
-    }
-    // Smoothly bleed the arrival boost down to an ordinary controllable speed.
-    const eased = progress * progress * (3 - 2 * progress);
-    return safeMax * (
-        JUMP_ARRIVAL_SPEED_MULTIPLIER
-        + (JUMP_ARRIVAL_END_SPEED_MULTIPLIER
-            - JUMP_ARRIVAL_SPEED_MULTIPLIER) * eased
-    );
 }
 
-export function applyJumpFlightMovement(
-    movement: MovementState,
-    direction: Vector,
-    speed: number,
-    deltaSeconds: number,
-    showThrust: boolean,
-    snapRotation: boolean,
-): void {
-    const alignment = snapRotation
-        ? 1
-        : Math.max(0, Math.min(
-            1,
-            movement.rotation.getUnitVector().dot(direction),
-        ));
+export function applyJumpFlightMovement(movement: MovementState, direction: Vector, speed: number,
+    deltaSeconds: number, showThrust: boolean, snapRotation: boolean): void {
+    const alignment = snapRotation ? 1 : Math.max(0, Math.min(1, movement.rotation.getUnitVector().dot(direction)));
     const appliedSpeed = Math.max(0, speed) * alignment;
     const velocity = direction.scale(appliedSpeed);
-    // MovementSystem has already integrated this frame at its normal capped
-    // velocity. Correct that integration to the bounded jump-flight velocity,
-    // then publish the same velocity as authoritative world state.
-    const correction = velocity.subtract(movement.velocity);
+    // MovementSystem already integrated at normal capped velocity; correct it to jump-flight velocity.
     movement.position = movement.position.addScaledInPlace(
-        correction,
-        Math.max(0, deltaSeconds),
-    ) as Position;
+        velocity.subtract(movement.velocity), Math.max(0, deltaSeconds)) as Position;
     movement.velocity = velocity;
-    if (snapRotation) {
-        movement.rotation = direction.angle;
-    }
+    if (snapRotation) movement.rotation = direction.angle;
     movement.turning = 0;
     movement.turnBack = false;
     movement.turnTo = direction.angle;
@@ -387,24 +274,12 @@ function wrappedAxisDistance(a: number, b: number): number {
 }
 
 export function distanceFromSystemOrigin(position: Position): number {
-    return Math.hypot(
-        wrappedAxisDistance(position.x, 0),
-        wrappedAxisDistance(position.y, 0),
-    );
+    return Math.hypot(wrappedAxisDistance(position.x, 0), wrappedAxisDistance(position.y, 0));
 }
 
-export function applyJumpBrakingControls(
-    movement: MovementState,
-    maxVelocity: number,
-    targetDirection?: Vector,
-    movementType: MovementType = MovementType.INERTIAL,
-): void {
-    // Inertialess ships (such as Vell-os Dart, Arrow, and Javelin) do not
-    // turn 180 degrees to retro-thrust: in inertialess physics, positive
-    // `accelerating` increases `targetSpeed` and `velocity` rotates with the
-    // nose, which would make `turnBack` spin forever at full speed! Instead,
-    // an inertialess ship bleeds speed immediately and turns straight toward
-    // the jump vector.
+export function applyJumpBrakingControls(movement: MovementState, maxVelocity: number,
+    targetDirection?: Vector, movementType: MovementType = MovementType.INERTIAL): void {
+    // Inertialess ships bleed speed directly instead of spinning 180° to retro-thrust.
     if (movementType === MovementType.INERTIALESS) {
         movement.accelerating = -1;
         movement.targetSpeed = 0;
@@ -414,16 +289,11 @@ export function applyJumpBrakingControls(
         movement.turnTo = targetDirection ? targetDirection.angle : null;
         return;
     }
-    const brakeSpeed = Math.max(0, maxVelocity)
-        * JUMP_BRAKE_SPEED_THRESHOLD;
+    const brakeSpeed = Math.max(0, maxVelocity) * JUMP_BRAKE_SPEED_THRESHOLD;
     if (movement.velocity.length <= brakeSpeed) {
         movement.accelerating = 0;
-        if (movement.velocity.lengthSquared > 0) {
-            movement.velocity = new Vector(0, 0);
-        }
-        if (movement.targetSpeed !== undefined) {
-            movement.targetSpeed = 0;
-        }
+        if (movement.velocity.lengthSquared > 0) movement.velocity = new Vector(0, 0);
+        if (movement.targetSpeed !== undefined) movement.targetSpeed = 0;
         movement.turning = 0;
         movement.turnBack = false;
         movement.turnTo = targetDirection ? targetDirection.angle : null;
@@ -433,10 +303,24 @@ export function applyJumpBrakingControls(
     movement.turnTo = null;
     movement.turnBack = true;
     const reverse = movement.velocity.normalize(-1);
-    movement.accelerating = Math.max(
-        0,
-        movement.rotation.getUnitVector().dot(reverse),
-    );
+    movement.accelerating = Math.max(0, movement.rotation.getUnitVector().dot(reverse));
+}
+
+/** Mutates a JumpState (plain object or Immer draft) cleanly into another union variant. */
+function setJumpPhase(state: JumpState, next: JumpState): void {
+    const record = state as Record<string, unknown>;
+    delete record.stoppedAt;
+    delete record.spoolSoundStarted;
+    delete record.arrivalSoundPending;
+    Object.assign(record, next);
+}
+
+function baseJumpFields(state: JumpState, phaseStartedAt: number, transitionAt: number) {
+    return {
+        from: state.from, to: state.to, phaseStartedAt, transitionAt,
+        requiresAdjacency: state.requiresAdjacency,
+        ...(state.createdAt !== undefined ? { createdAt: state.createdAt } : {}),
+    };
 }
 
 export function advanceJumpFlight(
@@ -448,94 +332,52 @@ export function advanceJumpFlight(
     onBeginDeparture?: () => void,
     onBeginSpooling?: () => void,
 ): JumpTransition {
-    if (state.phase === 'braking') {
-        const brakeSpeed = Math.max(0, physics.maxVelocity)
-            * JUMP_BRAKE_SPEED_THRESHOLD;
-        const stopped = movement.velocity.length <= brakeSpeed;
-        if (stopped && state.stoppedAt === undefined) {
-            state.stoppedAt = time.time;
-        }
-        const timedOut = pendingJumpTransition(state, time.time) === 'begin-spooling';
-        if ((stopped || timedOut) && onBeginSpooling && !state.spoolSoundStarted) {
-            state.spoolSoundStarted = true;
-            onBeginSpooling();
-        }
-        const alignment = movement.rotation.getUnitVector().dot(direction);
-        const aligned = alignment >= 0.975;
-        const brakeComplete = (stopped && (aligned || !state.requiresAdjacency)) || timedOut;
-        if (!brakeComplete) {
+    switch (state.phase) {
+        case 'braking': {
+            const stopped = movement.velocity.length <= Math.max(0, physics.maxVelocity) * JUMP_BRAKE_SPEED_THRESHOLD;
+            if (stopped && state.stoppedAt === undefined) state.stoppedAt = time.time;
+            const timedOut = pendingJumpTransition(state, time.time) === 'begin-spooling';
+            if ((stopped || timedOut) && onBeginSpooling && !state.spoolSoundStarted) {
+                state.spoolSoundStarted = true;
+                onBeginSpooling();
+            }
+            const aligned = movement.rotation.getUnitVector().dot(direction) >= 0.975;
+            if (!((stopped && (aligned || !state.requiresAdjacency)) || timedOut)) return 'none';
+            const turnElapsedMs = state.requiresAdjacency && state.stoppedAt !== undefined
+                ? Math.max(0, time.time - state.stoppedAt) : 0;
+            const remainingSpoolMs = turnElapsedMs > 0
+                ? Math.max(JUMP_MIN_SPOOL_AFTER_TURN_MS, JUMP_SPOOL_MS - turnElapsedMs) : JUMP_SPOOL_MS;
+            setJumpPhase(state, { ...baseJumpFields(state, time.time, time.time + remainingSpoolMs), phase: 'spooling' });
+            applyJumpFlightMovement(movement, direction, 0, time.delta_s, false, true);
             return 'none';
         }
-        const turnElapsedMs = state.requiresAdjacency && state.stoppedAt !== undefined
-            ? Math.max(0, time.time - state.stoppedAt)
-            : 0;
-        const remainingSpoolMs = turnElapsedMs > 0
-            ? Math.max(JUMP_MIN_SPOOL_AFTER_TURN_MS, JUMP_SPOOL_MS - turnElapsedMs)
-            : JUMP_SPOOL_MS;
-        state.phase = 'spooling';
-        state.phaseStartedAt = time.time;
-        state.transitionAt = time.time + remainingSpoolMs;
-    }
-
-    if (state.phase === 'spooling') {
-        if (pendingJumpTransition(state, time.time)
-            === 'begin-departure') {
-            state.phase = 'departing';
-            state.phaseStartedAt = time.time;
-            state.transitionAt = time.time + JUMP_BAM_MS;
-            onBeginDeparture?.();
+        case 'spooling': {
+            if (pendingJumpTransition(state, time.time) === 'begin-departure') {
+                setJumpPhase(state, { ...baseJumpFields(state, time.time, time.time + JUMP_BAM_MS), phase: 'departing' });
+                onBeginDeparture?.();
+            }
+            const activePhase = (state as JumpState).phase;
+            applyJumpFlightMovement(
+                movement, direction, jumpFlightSpeed(activePhase, time.time - state.phaseStartedAt, physics.maxVelocity),
+                time.delta_s, activePhase === 'departing', true);
+            return 'none';
         }
-        applyJumpFlightMovement(
-            movement,
-            direction,
-            jumpFlightSpeed(
-                state.phase,
-                time.time - state.phaseStartedAt,
-                physics.maxVelocity,
-            ),
-            time.delta_s,
-            state.phase === 'departing',
-            true,
-        );
-        return 'none';
+        case 'departing':
+            applyJumpFlightMovement(
+                movement, direction, jumpFlightSpeed('departing', time.time - state.phaseStartedAt, physics.maxVelocity),
+                time.delta_s, true, true);
+            return pendingJumpTransition(state, time.time);
+        case 'arriving':
+            applyJumpFlightMovement(
+                movement, direction, jumpFlightSpeed('arriving', time.time - state.phaseStartedAt, physics.maxVelocity),
+                time.delta_s, false, true);
+            return pendingJumpTransition(state, time.time);
+        default:
+            return assertNever(state, 'Unknown jump phase');
     }
-
-    if (state.phase === 'departing') {
-        applyJumpFlightMovement(
-            movement,
-            direction,
-            jumpFlightSpeed(
-                state.phase,
-                time.time - state.phaseStartedAt,
-                physics.maxVelocity,
-            ),
-            time.delta_s,
-            true,
-            true,
-        );
-        return pendingJumpTransition(state, time.time);
-    }
-
-    applyJumpFlightMovement(
-        movement,
-        direction,
-        jumpFlightSpeed(
-            state.phase,
-            time.time - state.phaseStartedAt,
-            physics.maxVelocity,
-        ),
-        time.delta_s,
-        false,
-        true,
-    );
-    return pendingJumpTransition(state, time.time);
 }
 
-export function cancelJumpFlight(
-    entity: Entity,
-    movement: MovementState,
-    physics?: MovementPhysics,
-): void {
+export function cancelJumpFlight(entity: Entity, movement: MovementState, physics?: MovementPhysics): void {
     entity.components.delete(JumpStateComponent);
     entity.components.delete(RemoteMovementPresentationComponent);
     entity.components.delete(NpcDepartureComponent);
@@ -554,101 +396,97 @@ export function cancelJumpFlight(
     }
 }
 
+function resolveJumpSystemCoords(
+    fromId: string, toId: string,
+    systems: { getCached?: (id: string) => SystemData | undefined; get?: (id: string) => Promise<SystemData> },
+    useConquestCoords: boolean,
+) {
+    const source = systems.getCached?.(fromId);
+    const destination = systems.getCached?.(toId);
+    if (!source) void systems.get?.(fromId);
+    if (!destination) void systems.get?.(toId);
+    if (!source || !destination) return { source, destination, coords: undefined };
+    const sourcePos = (useConquestCoords && CONQUEST_SYSTEM_POSITIONS[fromId]) || source.position;
+    const destPos = (useConquestCoords && CONQUEST_SYSTEM_POSITIONS[toId]) || destination.position;
+    return {
+        source, destination,
+        coords: { sourcePos, destPos, delta: new Vector(destPos[0] - sourcePos[0], destPos[1] - sourcePos[1]) },
+    };
+}
+
 const PlayerJumpControl = new System({
     name: 'PlayerJumpControl',
     events: [ControlStateEvent],
-    args: [ControlStateEvent, Emit, UUID, SystemIdResource, JumpRouteComponent,
-        Optional(JumpStateComponent), Optional(ArmorComponent),
-        GameDataResource, GetEntity, TimeResource,
-        Optional(PlayerStateComponent), Optional(ShipDataComponent),
-        PlayerShipSelector, Optional(MovementStateComponent), Entities] as const,
+    args: [
+        ControlStateEvent, Emit, UUID, SystemIdResource, JumpRouteComponent,
+        Optional(JumpStateComponent), Optional(ArmorComponent), GameDataResource,
+        GetEntity, TimeResource, Optional(PlayerStateComponent), Optional(ShipDataComponent),
+        PlayerShipSelector, Optional(MovementStateComponent), Entities,
+    ] as const,
     step(controlState, emit, uuid, systemId, jumpRoute, jumpState, armor,
         gameData, entity, time, playerState, shipData, _playerShip, movement, entities) {
-        if (controlState.get('hyperjump') !== 'start'
-            || armor && armor.current <= 0) {
-            return;
-        }
+        if (controlState.get('hyperjump') !== 'start' || (armor && armor.current <= 0)) return;
         if (jumpState) {
             if (jumpState.phase === 'braking') {
-                if (movement) {
-                    cancelJumpFlight(entity, movement);
-                } else {
-                    entity.components.delete(JumpStateComponent);
-                }
+                if (movement) cancelJumpFlight(entity, movement);
+                else entity.components.delete(JumpStateComponent);
                 emit(SoundEvent, { id: 'nova:128', stop: true });
             }
             return;
         }
+        const refuse = (reason: JumpRefusalReason) => {
+            emit(JumpRefusedEvent, { reason });
+            emit(SoundEvent, { id: 'nova:153' });
+        };
+
+        const conquest = isConquestMode(playerState);
         let nextSystem = jumpRoute.route[0];
-        if (!nextSystem && isConquestMode(playerState)) {
+        if (!nextSystem && conquest) {
             const conquestOpposite = oppositeConquestSystem(systemId);
             if (conquestOpposite) {
                 nextSystem = conquestOpposite;
                 jumpRoute.route = [conquestOpposite];
             }
         }
-        if (!nextSystem) {
-            emit(JumpRefusedEvent, { reason: 'destination' });
-            emit(SoundEvent, { id: 'nova:153' });
-            return;
+        if (!nextSystem) { refuse('destination'); return; }
+        // A hull with no tank at all is not fuel limited.
+        if (playerState && (shipData?.fuelCapacity ?? 0) > 0 && !canJump(playerState.fuel ?? 0)) {
+            refuse('fuel'); return;
         }
-        // A hull with no tank at all is not fuel limited; only refuse when
-        // the ship has a tank and it cannot pay for the jump.
-        if (playerState && (shipData?.fuelCapacity ?? 0) > 0
-            && !canJump(playerState.fuel ?? 0)) {
-            emit(JumpRefusedEvent, { reason: 'fuel' });
-            emit(SoundEvent, { id: 'nova:153' });
-            return;
-        }
-        const minJumpDist = isConquestMode(playerState)
-            ? CONQUEST_JUMP_MIN_DISTANCE
-            : JUMP_MIN_DISTANCE;
+        const minJumpDist = conquest ? CONQUEST_JUMP_MIN_DISTANCE : JUMP_MIN_DISTANCE;
         if (movement && distanceFromSystemOrigin(movement.position) < minJumpDist) {
-            emit(JumpRefusedEvent, { reason: 'distance' });
-            emit(SoundEvent, { id: 'nova:153' });
-            return;
+            refuse('distance'); return;
         }
         const currentSystem = gameData.data.System.getCached(systemId);
         if (!currentSystem) {
             void gameData.data.System.get(systemId);
-            emit(JumpRefusedEvent, { reason: 'destination' });
-            emit(SoundEvent, { id: 'nova:153' });
+            refuse('destination');
             return;
         }
-        // Never arrive in a hidden storyline clone of the destination, and
-        // prefer a wingmate's active system variant when jumping together.
+        // Never arrive in a hidden storyline clone; prefer a wingmate's active variant.
         const visibleTarget = resolveWingJumpTarget(
-            nextSystem,
-            currentSystem.links,
-            playerState,
-            entities,
-            gameData.data.System,
-            peer => peer.components.get(JumpStateComponent)?.to,
-        );
+            nextSystem, currentSystem.links, playerState, entities, gameData.data.System,
+            peer => peer.components.get(JumpStateComponent)?.to);
         if (visibleTarget !== nextSystem) {
             jumpRoute.route = [visibleTarget, ...jumpRoute.route.slice(1)];
             nextSystem = visibleTarget;
         }
-        if (!isValidNextHop(currentSystem, nextSystem, gameData.data.System, isConquestMode(playerState))) {
+        if (!isValidNextHop(currentSystem, nextSystem, gameData.data.System, conquest)) {
             console.warn(`[JUMP REFUSED] Not a valid next hop. Current system: ${systemId} (${currentSystem.name ?? 'unknown'}), links: [${currentSystem.links.join(', ')}], nextSystem: ${nextSystem}`);
             jumpRoute.route = [];
-            emit(JumpRefusedEvent, { reason: 'invalid-hop' });
-            emit(SoundEvent, { id: 'nova:153' });
+            refuse('invalid-hop');
             return;
         }
-        entity.components.set(JumpStateComponent, createBrakingJumpState(
-            systemId,
-            nextSystem,
-            time.time,
-            true,
-            PLAYER_JUMP_BRAKE_TIMEOUT_MS,
-        ));
+        entity.components.set(
+            JumpStateComponent,
+            createBrakingJumpState(systemId, nextSystem, time.time, true, PLAYER_JUMP_BRAKE_TIMEOUT_MS),
+        );
         entity.components.delete(RemoteMovementPresentationComponent);
         const soundTable = (gameData.data as { Sound?: { get?: (id: string) => Promise<unknown> } }).Sound;
         void soundTable?.get?.('nova:128')?.catch?.(() => {});
         void soundTable?.get?.('nova:130')?.catch?.(() => {});
         emit(InitiateJumpEvent, { to: nextSystem }, [uuid]);
-    }
+    },
 });
 
 export function createBrakingJumpState(
@@ -657,7 +495,7 @@ export function createBrakingJumpState(
     now: number,
     requiresAdjacency = false,
     brakeMs = JUMP_BRAKE_MS,
-): JumpState {
+): BrakingJumpState {
     return {
         from,
         to,
@@ -665,7 +503,6 @@ export function createBrakingJumpState(
         phaseStartedAt: now,
         transitionAt: now + brakeMs,
         requiresAdjacency,
-        arrivalSoundPending: false,
         createdAt: now,
     };
 }
@@ -674,18 +511,11 @@ const InitiateJumpSystem = new System({
     name: 'InitiateJumpSystem',
     events: [InitiateJumpEvent],
     args: [
-        InitiateJumpEvent,
-        ShipComponent,
-        Optional(JumpStateComponent),
-        Optional(ArmorComponent),
-        SystemIdResource,
-        TimeResource,
-        GetEntity,
+        InitiateJumpEvent, ShipComponent, Optional(JumpStateComponent),
+        Optional(ArmorComponent), SystemIdResource, TimeResource, GetEntity,
     ] as const,
     step({ to }, _ship, jumpState, armor, from, time, entity) {
-        if (jumpState || to === from || armor && armor.current <= 0) {
-            return;
-        }
+        if (jumpState || to === from || (armor && armor.current <= 0)) return;
         entity.components.set(JumpStateComponent, createBrakingJumpState(from, to, time.time));
         entity.components.delete(RemoteMovementPresentationComponent);
     },
@@ -696,43 +526,18 @@ const JumpBrakeControlSystem = new System({
     after: [ControlPlayerShip],
     before: [MovementSystem],
     args: [
-        JumpStateComponent,
-        MovementStateComponent,
-        MovementPhysicsComponent,
-        Optional(GameDataResource),
-        Optional(PlayerStateComponent),
-        Optional(ConquestBotComponent),
+        JumpStateComponent, MovementStateComponent, MovementPhysicsComponent,
+        Optional(GameDataResource), Optional(PlayerStateComponent), Optional(ConquestBotComponent),
     ] as const,
     step(state, movement, physics, gameData, playerState, conquestBot) {
-        if (state.phase === 'braking') {
-            let direction: Vector | undefined;
-            if (gameData) {
-                const source = gameData.data.System.getCached(state.from);
-                const destination = gameData.data.System.getCached(state.to);
-                const useConquestCoords = isConquestMode(playerState) || Boolean(conquestBot);
-                const sourcePos = useConquestCoords && CONQUEST_SYSTEM_POSITIONS[state.from]
-                    ? CONQUEST_SYSTEM_POSITIONS[state.from]
-                    : source?.position;
-                const destPos = useConquestCoords && CONQUEST_SYSTEM_POSITIONS[state.to]
-                    ? CONQUEST_SYSTEM_POSITIONS[state.to]
-                    : destination?.position;
-                if (sourcePos && destPos) {
-                    const dx = destPos[0] - sourcePos[0];
-                    const dy = destPos[1] - sourcePos[1];
-                    const lenSq = dx * dx + dy * dy;
-                    if (lenSq > 0) {
-                        const invLen = 1 / Math.sqrt(lenSq);
-                        direction = new Vector(dx * invLen, dy * invLen);
-                    }
-                }
-            }
-            applyJumpBrakingControls(
-                movement,
-                physics.maxVelocity,
-                direction,
-                physics.movementType,
-            );
+        if (state.phase !== 'braking') return;
+        let direction: Vector | undefined;
+        if (gameData) {
+            const { coords } = resolveJumpSystemCoords(
+                state.from, state.to, gameData.data.System, isConquestMode(playerState) || Boolean(conquestBot));
+            if (coords && coords.delta.lengthSquared > 0) direction = coords.delta.normalize();
         }
+        applyJumpBrakingControls(movement, physics.maxVelocity, direction, physics.movementType);
     },
 });
 
@@ -740,175 +545,101 @@ export const JumpLifecycleSystem = new System({
     name: 'JumpLifecycleSystem',
     after: [ControlPlayerShip, MovementSystem],
     args: [
-        JumpStateComponent,
-        MovementStateComponent,
-        MovementPhysicsComponent,
-        JumpRouteComponent,
-        TimeResource,
-        GameDataResource,
-        Entities,
-        GetEntity,
-        UUID,
-        Emit,
-        Optional(PlayerStateComponent),
-        Optional(ArmorComponent),
-        PlayerShipSelector,
+        JumpStateComponent, MovementStateComponent, MovementPhysicsComponent, JumpRouteComponent,
+        TimeResource, GameDataResource, Entities, GetEntity, UUID, Emit,
+        Optional(PlayerStateComponent), Optional(ArmorComponent), PlayerShipSelector,
     ] as const,
-    step(state, movement, physics, route, time, gameData, entities, entity,
-        uuid, emit, playerState, armor) {
+    step(state, movement, physics, route, time, gameData, entities, entity, uuid, emit, playerState, armor) {
         if (armor && armor.current <= 0) {
             cancelJumpFlight(entity, movement, physics);
             return;
         }
-
-        let source = gameData.data.System.getCached(state.from);
-        let destination = gameData.data.System.getCached(state.to);
-        if (!source && typeof gameData.data.System.get === 'function') {
-            void gameData.data.System.get(state.from);
-        }
-        if (!destination && typeof gameData.data.System.get === 'function') {
-            void gameData.data.System.get(state.to);
-        }
+        const conquest = isConquestMode(playerState);
+        const { source, destination, coords } = resolveJumpSystemCoords(
+            state.from, state.to, gameData.data.System, conquest);
         if (routeChangeCancelsJump(state, route.route, gameData.data.System)) {
-            // An explicit route change before departure cancels the old jump
-            // without discarding the newly selected route.
+            // An explicit route change before departure cancels the old jump without clearing the new route.
             cancelJumpFlight(entity, movement, physics);
             emit(SoundEvent, { id: 'nova:128', stop: true });
             return;
         }
-        if (source && state.requiresAdjacency
-            && !isValidNextHop(source, state.to, gameData.data.System, isConquestMode(playerState))) {
+        if (source && state.requiresAdjacency && !isValidNextHop(source, state.to, gameData.data.System, conquest)) {
             cancelJumpFlight(entity, movement, physics);
             route.route = [];
             emit(SoundEvent, { id: 'nova:128', stop: true });
             emit(SoundEvent, { id: 'nova:153' });
             return;
         }
-        if (!source || !destination) {
-            // Destination or source is currently being loaded; keep braking or spooling
-            if (state.phase === 'departing') {
-                return;
-            }
-            const brakeHeading = movement.rotation.getUnitVector();
+        const onSpooling = () => emit(SoundEvent, { id: 'nova:128' });
+        if (!coords || !source || !destination) {
+            if (state.phase === 'departing') return;
             const fallbackTransition = advanceJumpFlight(
-                state,
-                movement,
-                physics,
-                time,
-                brakeHeading,
-                undefined,
-                () => emit(SoundEvent, { id: 'nova:128' }),
-            );
-            if (fallbackTransition === 'finish-arrival') {
+                state, movement, physics, time, movement.rotation.getUnitVector(), undefined, onSpooling);
+            if (fallbackTransition === 'finish-arrival' && state.phase === 'arriving') {
                 const arrivalSound = takeArrivalSound(state);
-                if (arrivalSound) {
-                    emit(SoundEvent, { id: arrivalSound });
-                }
+                if (arrivalSound) emit(SoundEvent, { id: arrivalSound });
                 movement.turnTo = null;
                 entity.components.delete(JumpStateComponent);
             }
             return;
         }
 
-        const sourcePos = isConquestMode(playerState)
-            && CONQUEST_SYSTEM_POSITIONS[state.from]
-            ? CONQUEST_SYSTEM_POSITIONS[state.from]
-            : source.position;
-        const destPos = isConquestMode(playerState)
-            && CONQUEST_SYSTEM_POSITIONS[state.to]
-            ? CONQUEST_SYSTEM_POSITIONS[state.to]
-            : destination.position;
-        const ddx = destPos[0] - sourcePos[0];
-        const ddy = destPos[1] - sourcePos[1];
-        const dLenSq = ddx * ddx + ddy * ddy;
-        const travelDirection = dLenSq > 0
-            ? new Vector(ddx / Math.sqrt(dLenSq), ddy / Math.sqrt(dLenSq))
-            : new Vector(0, -1);
+        const travelDirection = coords.delta.lengthSquared > 0 ? coords.delta.normalize() : new Vector(0, -1);
+        const transition = advanceJumpFlight(state, movement, physics, time, travelDirection, undefined, onSpooling);
 
-        const transition = advanceJumpFlight(
-            state,
-            movement,
-            physics,
-            time,
-            travelDirection,
-            undefined,
-            () => emit(SoundEvent, { id: 'nova:128' }),
-        );
-        if (state.phase === 'braking' || state.phase === 'spooling') {
-            return;
-        }
+        switch (state.phase) {
+            case 'braking':
+            case 'spooling':
+                return;
+            case 'departing': {
+                const hasLeftSystem = distanceFromSystemOrigin(movement.position) >= SYSTEM_DEPARTURE_RADIUS;
+                const elapsed = time.time - state.phaseStartedAt;
+                const canTransfer = (hasLeftSystem && elapsed >= JUMP_MIN_DEPARTURE_MS)
+                    || elapsed >= JUMP_DEPARTURE_MS || transition === 'transfer';
+                if (!canTransfer) return;
 
-        if (state.phase === 'departing') {
-            const hasLeftSystem = distanceFromSystemOrigin(movement.position)
-                >= SYSTEM_DEPARTURE_RADIUS;
-            const elapsed = time.time - state.phaseStartedAt;
-            const canTransfer = (hasLeftSystem && elapsed >= JUMP_MIN_DEPARTURE_MS)
-                || elapsed >= JUMP_DEPARTURE_MS
-                || transition === 'transfer';
-            if (!canTransfer) {
+                route.route = consumeCompletedHop(route.route, state.to, gameData.data.System);
+                if (playerState) {
+                    const liveTarget = variantIndexForCatalog(gameData.data.System)
+                        ?.visibleVariant(state.to, playerState.missionBits);
+                    if (liveTarget && liveTarget !== state.to) state.to = liveTarget;
+                    if (state.requiresAdjacency) {
+                        // Hypergates and mission jumps move the ship without spending fuel.
+                        playerState.fuel = spendJumpFuel(playerState.fuel ?? 0);
+                    }
+                    advanceGameDate(playerState);
+                    playerState.currentSystem = state.to;
+                    if (!playerState.exploredSystems.includes(state.to)) playerState.exploredSystems.push(state.to);
+                }
+                const arrival = calculateJumpArrival(
+                    coords.sourcePos, coords.destPos, JUMP_ARRIVAL_RADIUS,
+                    physics.maxVelocity * JUMP_ARRIVAL_SPEED_MULTIPLIER, movement.position);
+                movement.position = new Position(arrival.position.x, arrival.position.y);
+                movement.velocity = new Vector(arrival.velocity.x, arrival.velocity.y);
+                movement.rotation = new Angle(arrival.rotation.angle);
+                movement.turnTo = new Angle(arrival.rotation.angle);
+                movement.accelerating = 0;
+                const { from, to } = state;
+                setJumpPhase(state, {
+                    ...baseJumpFields(state, time.time, time.time + JUMP_ARRIVAL_MS),
+                    phase: 'arriving', arrivalSoundPending: true,
+                });
+                entity.components.delete(RemoteMovementPresentationComponent);
+                entities.delete(uuid);
+                deImmerify(entity);
+                emit(FinishJumpEvent, { entity, uuid, from, to });
                 return;
             }
-
-            route.route = consumeCompletedHop(route.route, state.to, gameData.data.System);
-            // Last line of defence for every kind of jump (player, hypergate,
-            // mission "move to system"): arrive in the copy of the destination
-            // that exists for the pilot's bits, never in a hidden one.
-            if (playerState) {
-                const liveTarget = variantIndexForCatalog(gameData.data.System)
-                    ?.visibleVariant(state.to, playerState.missionBits);
-                if (liveTarget && liveTarget !== state.to) {
-                    state.to = liveTarget;
-                    destination = gameData.data.System.getCached(liveTarget) ?? destination;
-                }
+            case 'arriving': {
+                if (transition !== 'finish-arrival') return;
+                const arrivalSound = takeArrivalSound(state);
+                if (arrivalSound) emit(SoundEvent, { id: arrivalSound });
+                movement.turnTo = null;
+                entity.components.delete(JumpStateComponent);
+                return;
             }
-            if (playerState) {
-                if (state.requiresAdjacency) {
-                    // Hypergates and mission jumps move the ship without
-                    // spending the pilot's own fuel.
-                    playerState.fuel = spendJumpFuel(playerState.fuel ?? 0);
-                }
-                advanceGameDate(playerState);
-                playerState.currentSystem = state.to;
-                if (!playerState.exploredSystems.includes(state.to)) {
-                    playerState.exploredSystems.push(state.to);
-                }
-            }
-            const arrival = calculateJumpArrival(
-                sourcePos,
-                destPos,
-                JUMP_ARRIVAL_RADIUS,
-                physics.maxVelocity * JUMP_ARRIVAL_SPEED_MULTIPLIER,
-                movement.position,
-            );
-            movement.position = arrival.position ? new Position(arrival.position.x, arrival.position.y) : movement.position;
-            movement.velocity = arrival.velocity ? new Vector(arrival.velocity.x, arrival.velocity.y) : movement.velocity;
-            movement.rotation = arrival.rotation ? new Angle(arrival.rotation.angle) : movement.rotation;
-            movement.turnTo = arrival.rotation ? new Angle(arrival.rotation.angle) : null;
-            movement.accelerating = 0;
-            state.phase = 'arriving';
-            state.phaseStartedAt = time.time;
-            state.transitionAt = time.time + JUMP_ARRIVAL_MS;
-            state.arrivalSoundPending = true;
-            entity.components.delete(RemoteMovementPresentationComponent);
-
-            entities.delete(uuid);
-            deImmerify(entity);
-            emit(FinishJumpEvent, {
-                entity,
-                uuid,
-                from: state.from,
-                to: state.to,
-            });
-            return;
-        }
-
-        if (transition === 'finish-arrival') {
-            const arrivalSound = takeArrivalSound(state);
-            if (arrivalSound) {
-                emit(SoundEvent, { id: arrivalSound });
-            }
-            movement.turnTo = null;
-            entity.components.delete(JumpStateComponent);
+            default:
+                assertNever(state, 'Unknown jump phase');
         }
     },
 });
@@ -917,128 +648,77 @@ export const NpcJumpLifecycleSystem = new System({
     name: 'NpcJumpLifecycleSystem',
     after: [MovementSystem],
     args: [
-        JumpStateComponent,
-        MovementStateComponent,
-        MovementPhysicsComponent,
-        NpcAIComponent,
-        MultiplayerData,
-        PlatformResource,
-        Entities,
-        UUID,
-        GetEntity,
-        TimeResource,
-        Optional(GameDataResource),
+        JumpStateComponent, MovementStateComponent, MovementPhysicsComponent, NpcAIComponent,
+        MultiplayerData, PlatformResource, Entities, UUID, GetEntity, TimeResource, Optional(GameDataResource),
     ] as const,
-    step(state, movement, physics, _npc, multiplayer, platform, entities,
-        uuid, entity, time, gameData) {
-        if (entity.components.has(PlayerShipSelector)) {
-            return;
+    step(state, movement, physics, _npc, multiplayer, platform, entities, uuid, entity, time, gameData) {
+        if (entity.components.has(PlayerShipSelector) || platform !== 'node' || multiplayer.owner !== 'server') return;
+        const fallbackDirection = movement.position.lengthSquared > 0
+            ? movement.position.normalize() : movement.rotation.getUnitVector();
+        let direction = state.phase === 'arriving' ? movement.rotation.getUnitVector() : fallbackDirection;
+        if (state.phase !== 'arriving' && gameData) {
+            const { coords } = resolveJumpSystemCoords(
+                state.from, state.to, gameData.data.System, entity.components.has(ConquestBotComponent));
+            if (coords && coords.delta.lengthSquared > 0) direction = coords.delta.normalize();
         }
-        if (platform !== 'node' || multiplayer.owner !== 'server') {
-            return;
-        }
-        let direction: Vector;
-        if (state.phase === 'arriving') {
-            direction = movement.rotation.getUnitVector();
-        } else {
-            let source = gameData?.data.System.getCached?.(state.from);
-            let destination = gameData?.data.System.getCached?.(state.to);
-            if (!source && typeof gameData?.data.System?.get === 'function') {
-                void gameData.data.System.get(state.from);
-            }
-            if (!destination && typeof gameData?.data.System?.get === 'function') {
-                void gameData.data.System.get(state.to);
-            }
-            if (source && destination) {
-                const isConquestBot = entity.components.has(ConquestBotComponent);
-                const sourcePos = isConquestBot && CONQUEST_SYSTEM_POSITIONS[state.from]
-                    ? CONQUEST_SYSTEM_POSITIONS[state.from]
-                    : source.position;
-                const destPos = isConquestBot && CONQUEST_SYSTEM_POSITIONS[state.to]
-                    ? CONQUEST_SYSTEM_POSITIONS[state.to]
-                    : destination.position;
-                const delta = new Vector(
-                    destPos[0] - sourcePos[0],
-                    destPos[1] - sourcePos[1],
-                );
-                direction = delta.lengthSquared > 0
-                    ? delta.normalize()
-                    : (movement.position.lengthSquared > 0
-                        ? movement.position.normalize()
-                        : movement.rotation.getUnitVector());
-            } else {
-                direction = movement.position.lengthSquared > 0
-                    ? movement.position.normalize()
-                    : movement.rotation.getUnitVector();
-            }
-        }
-        const transition = advanceJumpFlight(
-            state, movement, physics, time, direction);
+        const transition = advanceJumpFlight(state, movement, physics, time, direction);
 
-        if (state.phase === 'arriving') {
-            if (transition === 'finish-arrival') {
-                movement.turnTo = null;
-                entity.components.delete(JumpStateComponent);
+        switch (state.phase) {
+            case 'braking':
+            case 'spooling':
+                return;
+            case 'arriving':
+                if (transition === 'finish-arrival') {
+                    movement.turnTo = null;
+                    entity.components.delete(JumpStateComponent);
+                }
+                return;
+            case 'departing': {
+                const timedOut = time.time - (state.createdAt ?? state.phaseStartedAt) >= NPC_JUMP_TIMEOUT_MS;
+                if (distanceFromSystemOrigin(movement.position) <= SYSTEM_DEPARTURE_RADIUS && !timedOut) return;
+                if (state.from && state.to && state.from !== state.to) {
+                    const conquestBot = entity.components.get(ConquestBotComponent);
+                    const departurePosition: [number, number] = [movement.position.x, movement.position.y];
+                    if (conquestBot) {
+                        enqueueConquestBotTransfer({
+                            from: state.from, to: state.to, departurePosition,
+                            botState: { ...conquestBot, mode: conquestBot.mode === 'retreat' ? 'retreat' : 'attack' },
+                        });
+                    } else {
+                        recordStorylineNpcJumpDeparture(gameData, entity, uuid, state.from, state.to, departurePosition);
+                    }
+                }
+                entities.delete(uuid);
+                return;
             }
-            return;
-        }
-
-        if (state.phase !== 'departing') {
-            return;
-        }
-        const createdAt = state.createdAt ?? state.phaseStartedAt;
-        const timedOut = time.time - createdAt >= NPC_JUMP_TIMEOUT_MS;
-        if (distanceFromSystemOrigin(movement.position)
-            > SYSTEM_DEPARTURE_RADIUS || timedOut) {
-            const conquestBot = entity.components.get(ConquestBotComponent);
-            if (conquestBot && state.from && state.to && state.from !== state.to) {
-                enqueueConquestBotTransfer({
-                    from: state.from,
-                    to: state.to,
-                    departurePosition: [movement.position.x, movement.position.y],
-                    botState: {
-                        ...conquestBot,
-                        mode: conquestBot.mode === 'retreat' ? 'retreat' : 'attack',
-                    },
-                });
-            } else if (state.from && state.to && state.from !== state.to) {
-                recordStorylineNpcJumpDeparture(
-                    gameData,
-                    entity,
-                    uuid,
-                    state.from,
-                    state.to,
-                    [movement.position.x, movement.position.y],
-                );
-            }
-            entities.delete(uuid);
+            default:
+                assertNever(state, 'Unknown jump phase');
         }
     },
 });
 
-// For a single system to emit jump events.
 export const CancelJumpOnDamageSystem = new System({
     name: 'CancelJumpOnDamageSystem',
     events: [AppliedDamageEvent],
     args: [
-        AppliedDamageEvent,
-        JumpStateComponent,
-        MovementStateComponent,
-        GetEntity,
-        Emit,
-        Optional(MovementPhysicsComponent),
+        AppliedDamageEvent, JumpStateComponent, MovementStateComponent,
+        GetEntity, Emit, Optional(MovementPhysicsComponent),
     ] as const,
     step(damage, jumpState, movement, entity, emit, physics) {
-        if (damage.shield + damage.armor <= 0) {
-            return;
-        }
-        if (jumpState.phase === 'braking'
-            || jumpState.phase === 'spooling'
-            || jumpState.phase === 'departing') {
-            cancelJumpFlight(entity, movement, physics);
-            emit(JumpRefusedEvent, { reason: 'damage' });
-            emit(SoundEvent, { id: 'nova:128', stop: true });
-            emit(SoundEvent, { id: 'nova:130', stop: true });
+        if (damage.shield + damage.armor <= 0) return;
+        switch (jumpState.phase) {
+            case 'braking':
+            case 'spooling':
+            case 'departing':
+                cancelJumpFlight(entity, movement, physics);
+                emit(JumpRefusedEvent, { reason: 'damage' as const });
+                emit(SoundEvent, { id: 'nova:128', stop: true });
+                emit(SoundEvent, { id: 'nova:130', stop: true });
+                return;
+            case 'arriving':
+                return;
+            default:
+                assertNever(jumpState, 'Unknown jump phase');
         }
     },
 });
@@ -1047,17 +727,11 @@ export const JumpPlugin: Plugin = {
     name: 'JumpPlugin',
     build(world) {
         const deltaMaker = world.resources.get(DeltaResource);
-        if (!deltaMaker) {
-            throw new Error('Expected delta maker resource to exist');
-        }
+        assert(deltaMaker, 'Expected delta maker resource to exist');
         world.addComponent(JumpRouteComponent);
         world.addComponent(JumpStateComponent);
-        deltaMaker.addComponent(JumpRouteComponent, {
-            componentType: JumpRouteCodec,
-        });
-        deltaMaker.addComponent(JumpStateComponent, {
-            componentType: JumpStateCodec,
-        });
+        deltaMaker.addComponent(JumpRouteComponent, { componentType: JumpRouteCodec });
+        deltaMaker.addComponent(JumpStateComponent, { componentType: JumpStateCodec });
         world.addSystem(InitiateJumpSystem);
         world.addSystem(PlayerJumpControl);
         world.addSystem(JumpBrakeControlSystem);
@@ -1065,25 +739,5 @@ export const JumpPlugin: Plugin = {
         world.addSystem(NpcJumpLifecycleSystem);
         world.addSystem(JumpRouteProvider);
         world.addSystem(CancelJumpOnDamageSystem);
-    }
+    },
 };
-
-// // Pass jump events between systems.
-// // TODO: Support changing set of systems.
-// export const WorldJumpPlugin: Plugin = {
-//     name: 'WorldJumpPlugin',
-//     build(world) {
-//         const systems = world.resources.get(SystemsResource);
-//         if (!systems) {
-//             throw new Error('World must have systems resource');
-//         }
-
-//         for (const [, system] of systems) {
-//             system.events.get(FinishJumpEvent).subscribe(
-//                 ({ entity, to, uuid }) => {
-//                     const destination = systems.get(to) ?? system;
-//                     destination.entities.set(uuid, entity);
-//                 });
-//         }
-//     }
-// }
