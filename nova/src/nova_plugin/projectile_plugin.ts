@@ -1,7 +1,7 @@
 import { ProjectileWeaponData, WeaponData } from 'novadatainterface/WeaponData';
 import { Emit, EmitNow, Entities, GetEntity, RunQueryFunction, UUID } from 'nova_ecs/arg_types';
 import { Angle } from 'nova_ecs/datatypes/angle';
-import { Position } from 'nova_ecs/datatypes/position';
+import { BOUNDARY, Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
 import { DeleteEvent, EcsEvent } from 'nova_ecs/events';
@@ -191,14 +191,17 @@ class ProjectileWeaponEntry extends WeaponEntry {
             throw new Error('Projectile shots require deterministic creation data');
         }
 
-        let velocity = new Vector(0, 0);
+        let vx = 0;
+        let vy = 0;
         if (this.data.guidance !== 'guided' && sourceVelocity) {
-            velocity = velocity.add(sourceVelocity);
+            vx += sourceVelocity.x;
+            vy += sourceVelocity.y;
         }
         if (this.data.guidance !== 'rocket') {
-            velocity = velocity.add(angle.getUnitVector()
-                .scale(this.data.physics.speed));
+            vx += Math.sin(angle.angle) * this.data.physics.speed;
+            vy += -Math.cos(angle.angle) * this.data.physics.speed;
         }
+        const velocity = new Vector(vx, vy);
 
         const existing = shot.entityId ? this.entities.get(shot.entityId) : undefined;
         if (existing && !shot.reconcile) {
@@ -212,13 +215,13 @@ class ProjectileWeaponEntry extends WeaponEntry {
 
         const movementState = projectile.components.get(MovementStateComponent)!;
         const previousPosition = existing
-            ? new Position(movementState.position.x, movementState.position.y)
+            ? movementState.position
             : undefined;
         const previousRotation = existing
-            ? new Angle(movementState.rotation.angle)
+            ? movementState.rotation
             : undefined;
         const previousVelocity = existing
-            ? new Vector(movementState.velocity.x, movementState.velocity.y)
+            ? movementState.velocity
             : undefined;
         if (!existing || shot.fastForwardMs > 0) {
             movementState.position = position;
@@ -307,8 +310,22 @@ class ProjectileWeaponEntry extends WeaponEntry {
             // jitter (< 36px), preserve the smooth local in-flight position
             // instead of snapping the projectile backward or forward in mid-air!
             if (existing && shot.reconcile && previousPosition && previousRotation && previousVelocity) {
-                const movedFromMuzzleSq = previousPosition.subtract(position).lengthSquared;
-                const driftSq = movementState.position.subtract(previousPosition).lengthSquared;
+                const worldPeriod = BOUNDARY * 2;
+                let mdx = previousPosition.x - position.x;
+                if (mdx >= BOUNDARY) mdx -= worldPeriod;
+                else if (mdx < -BOUNDARY) mdx += worldPeriod;
+                let mdy = previousPosition.y - position.y;
+                if (mdy >= BOUNDARY) mdy -= worldPeriod;
+                else if (mdy < -BOUNDARY) mdy += worldPeriod;
+                const movedFromMuzzleSq = mdx * mdx + mdy * mdy;
+
+                let ddx = movementState.position.x - previousPosition.x;
+                if (ddx >= BOUNDARY) ddx -= worldPeriod;
+                else if (ddx < -BOUNDARY) ddx += worldPeriod;
+                let ddy = movementState.position.y - previousPosition.y;
+                if (ddy >= BOUNDARY) ddy -= worldPeriod;
+                else if (ddy < -BOUNDARY) ddy += worldPeriod;
+                const driftSq = ddx * ddx + ddy * ddy;
                 if (movedFromMuzzleSq > 1 && driftSq < 36 * 36) {
                     movementState.position = previousPosition;
                     movementState.rotation = previousRotation;
@@ -394,6 +411,11 @@ export const RecordGuidanceTrackSystem = new System({
         }
         let track = entity.components.get(GuidanceTargetTrackComponent);
         if (!track) {
+            // Skip stationary entities that have never moved (e.g. planets) once stationary.
+            if (movement.velocity.x === 0 && movement.velocity.y === 0
+                && movement.accelerating === 0 && movement.turning === 0) {
+                return;
+            }
             track = { snapshots: [] };
             entity.components.set(GuidanceTargetTrackComponent, track);
         }

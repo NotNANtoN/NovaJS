@@ -19,9 +19,12 @@ const FLAG_HAS_INPUTS = 1 << 6;
 const FLAG_HAS_SECTION_2 = 1 << 7;
 
 const FLAG2_HAS_INPUT_ACKS = 1 << 0;
-const FLAG2_HAS_MOVEMENT_DELTAS = 1 << 1;
+const FLAG2_HAS_DELTAS = 1 << 1;
 const FLAG2_HAS_MOVEMENT_TIMESTAMPS = 1 << 2;
 const FLAG2_HAS_MOVEMENT_SEQUENCES = 1 << 3;
+const FLAG2_HAS_STATE_HASHES = 1 << 4;
+const FLAG2_TS_SAME_AS_SENT_AT = 1 << 5;
+const FLAG2_HAS_MIXED_DELTAS = 1 << 6;
 
 const MOVE_HAS_POSITION = 1 << 0;
 const MOVE_HAS_VELOCITY = 1 << 1;
@@ -40,7 +43,13 @@ const MOVE2_TURN_BACK_VALUE = 1 << 4;
 const MOVE2_TURN_TO_KIND_SHIFT = 5; // 2 bits: 0=null, 1=angle, 2=string
 const MOVE2_TARGET_SPEED_NULL = 1 << 7;
 
-const ALLOWED_FAST_MESSAGE_KEYS = new Set([
+const COMP_TAG_MOVEMENT = 0;
+const COMP_TAG_JSON = 1;
+const COMP_TAG_UNDEFINED = 2;
+
+const STD_DT_60HZ_MS = 1000 / 60;
+
+const ALLOWED_EPHEMERAL_KEYS = new Set([
     'sentAt',
     'clockProbe',
     'clockReply',
@@ -51,8 +60,57 @@ const ALLOWED_FAST_MESSAGE_KEYS = new Set([
     'movementSequences',
 ]);
 
+const ALLOWED_BINARY_KEYS = new Set([
+    'sentAt',
+    'clockProbe',
+    'clockReply',
+    'inputs',
+    'inputAcks',
+    'delta',
+    'movementTimestamps',
+    'movementSequences',
+    'stateHashes',
+]);
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+
+const HEX_BYTES: string[] = new Array(256);
+for (let i = 0; i < 256; i++) {
+    HEX_BYTES[i] = i.toString(16).padStart(2, '0');
+}
+
+function parseHexNibbleLower(code: number): number {
+    if (code >= 48 && code <= 57) return code - 48;       // '0'-'9'
+    if (code >= 97 && code <= 102) return code - 87;      // 'a'-'f'
+    return -1;
+}
+
+const uuidScratch = new Uint8Array(16);
+const asciiScratch: number[] = [];
+
+function tryParseLowerUuid(s: string, out: Uint8Array): boolean {
+    if (s.length !== 36
+        || s.charCodeAt(8) !== 45
+        || s.charCodeAt(13) !== 45
+        || s.charCodeAt(18) !== 45
+        || s.charCodeAt(23) !== 45) {
+        return false;
+    }
+    let outIdx = 0;
+    for (let i = 0; i < 36;) {
+        if (i === 8 || i === 13 || i === 18 || i === 23) {
+            i++;
+            continue;
+        }
+        const hi = parseHexNibbleLower(s.charCodeAt(i));
+        const lo = parseHexNibbleLower(s.charCodeAt(i + 1));
+        if (hi < 0 || lo < 0) return false;
+        out[outIdx++] = (hi << 4) | lo;
+        i += 2;
+    }
+    return true;
+}
 
 class BinaryWriter {
     private buffer: ArrayBuffer;
@@ -62,10 +120,16 @@ class BinaryWriter {
     readonly stringIndices = new Map<string, number>();
     readonly strings: string[] = [];
 
-    constructor(initialCapacity = 512) {
+    constructor(initialCapacity = 4096) {
         this.buffer = new ArrayBuffer(initialCapacity);
         this.view = new DataView(this.buffer);
         this.bytes = new Uint8Array(this.buffer);
+    }
+
+    reset(): void {
+        this.offset = 0;
+        this.strings.length = 0;
+        this.stringIndices.clear();
     }
 
     internString(value: string): number {
@@ -92,26 +156,31 @@ class BinaryWriter {
 
     writeU8(value: number): void {
         this.ensure(1);
-        this.view.setUint8(this.offset, value & 0xff);
-        this.offset += 1;
+        this.bytes[this.offset++] = value & 0xff;
     }
 
-    writeU16(value: number): void {
-        this.ensure(2);
-        this.view.setUint16(this.offset, value & 0xffff, true);
-        this.offset += 2;
-    }
-
-    writeI16(value: number): void {
-        this.ensure(2);
-        this.view.setInt16(this.offset, value, true);
-        this.offset += 2;
-    }
-
-    writeI32(value: number): void {
+    writeU32(value: number): void {
         this.ensure(4);
-        this.view.setInt32(this.offset, value, true);
+        this.view.setUint32(this.offset, value >>> 0, true);
         this.offset += 4;
+    }
+
+    writeVarU32(value: number): void {
+        this.ensure(5);
+        let v = value >>> 0;
+        const bytes = this.bytes;
+        let off = this.offset;
+        while (v >= 0x80) {
+            bytes[off++] = (v & 0x7f) | 0x80;
+            v >>>= 7;
+        }
+        bytes[off++] = v;
+        this.offset = off;
+    }
+
+    writeVarS32(value: number): void {
+        const zz = ((value << 1) ^ (value >> 31)) >>> 0;
+        this.writeVarU32(zz);
     }
 
     writeF64(value: number): void {
@@ -120,20 +189,57 @@ class BinaryWriter {
         this.offset += 8;
     }
 
-    writeRawBytes(data: Uint8Array): void {
-        this.ensure(data.byteLength);
-        this.bytes.set(data, this.offset);
-        this.offset += data.byteLength;
+    writeRawBytes(data: Uint8Array, length = data.byteLength): void {
+        this.ensure(length);
+        if (length === data.byteLength) {
+            this.bytes.set(data, this.offset);
+        } else {
+            this.bytes.set(data.subarray(0, length), this.offset);
+        }
+        this.offset += length;
+    }
+
+    writeString(s: string): void {
+        const len = s.length;
+        // Compress standard 36-char lowercase UUID strings into 16 binary bytes (tag=1).
+        if (len === 36 && tryParseLowerUuid(s, uuidScratch)) {
+            this.writeVarU32(1);
+            this.ensure(16);
+            this.bytes.set(uuidScratch, this.offset);
+            this.offset += 16;
+            return;
+        }
+        // Normal strings use header = (byteLen << 1) | 0.
+        let isAscii = true;
+        for (let i = 0; i < len; i++) {
+            if (s.charCodeAt(i) >= 0x80) {
+                isAscii = false;
+                break;
+            }
+        }
+        if (isAscii) {
+            this.writeVarU32(len * 2);
+            this.ensure(len);
+            const bytes = this.bytes;
+            let off = this.offset;
+            for (let i = 0; i < len; i++) {
+                bytes[off++] = s.charCodeAt(i);
+            }
+            this.offset = off;
+            return;
+        }
+        const encoded = textEncoder.encode(s);
+        this.writeVarU32(encoded.byteLength * 2);
+        this.writeRawBytes(encoded);
     }
 
     writeStringRef(value: string): void {
         const idx = this.internString(value);
-        if (this.strings.length <= 255 && idx < 255) {
-            this.writeU8(idx);
-        } else {
-            this.writeU8(255);
-            this.writeU16(idx);
-        }
+        this.writeVarU32(idx);
+    }
+
+    rawSubarray(): Uint8Array {
+        return this.bytes.subarray(0, this.offset);
     }
 
     finish(): Uint8Array {
@@ -158,27 +264,52 @@ class BinaryReader {
     }
 
     readU8(): number {
-        const v = this.view.getUint8(this.offset);
-        this.offset += 1;
-        return v;
+        if (this.offset >= this.bytes.byteLength) {
+            throw new RangeError('Unexpected EOF');
+        }
+        return this.bytes[this.offset++];
     }
 
-    readU16(): number {
-        const v = this.view.getUint16(this.offset, true);
-        this.offset += 2;
-        return v;
-    }
-
-    readI16(): number {
-        const v = this.view.getInt16(this.offset, true);
-        this.offset += 2;
-        return v;
-    }
-
-    readI32(): number {
-        const v = this.view.getInt32(this.offset, true);
+    readU32(): number {
+        const v = this.view.getUint32(this.offset, true);
         this.offset += 4;
         return v;
+    }
+
+    readVarU32(): number {
+        const bytes = this.bytes;
+        const len = bytes.byteLength;
+        let off = this.offset;
+        if (off >= len) {
+            throw new RangeError('Unexpected EOF in varU32');
+        }
+        let b = bytes[off++];
+        if (b < 0x80) {
+            this.offset = off;
+            return b;
+        }
+        let result = b & 0x7f;
+        let shift = 7;
+        while (true) {
+            if (off >= len) {
+                throw new RangeError('Unexpected EOF in varU32');
+            }
+            b = bytes[off++];
+            result |= (b & 0x7f) << shift;
+            if ((b & 0x80) === 0) {
+                this.offset = off;
+                return result >>> 0;
+            }
+            shift += 7;
+            if (shift > 28) {
+                throw new RangeError('varU32 overflow');
+            }
+        }
+    }
+
+    readVarS32(): number {
+        const zz = this.readVarU32();
+        return (zz >>> 1) ^ -(zz & 1);
     }
 
     readF64(): number {
@@ -188,8 +319,7 @@ class BinaryReader {
     }
 
     readStringRef(): string {
-        const first = this.readU8();
-        const idx = first === 255 ? this.readU16() : first;
+        const idx = this.readVarU32();
         if (idx >= this.strings.length) {
             throw new RangeError('String table index out of bounds');
         }
@@ -197,14 +327,75 @@ class BinaryReader {
     }
 
     readRawString(): string {
-        const byteLen = this.readU16();
-        if (this.offset + byteLen > this.bytes.byteLength) {
+        const header = this.readVarU32();
+        const bytes = this.bytes;
+        if (header === 1) {
+            const o = this.offset;
+            if (o + 16 > bytes.byteLength) {
+                throw new RangeError('UUID exceeds packet bounds');
+            }
+            this.offset = o + 16;
+            return HEX_BYTES[bytes[o]]
+                + HEX_BYTES[bytes[o + 1]]
+                + HEX_BYTES[bytes[o + 2]]
+                + HEX_BYTES[bytes[o + 3]]
+                + '-'
+                + HEX_BYTES[bytes[o + 4]]
+                + HEX_BYTES[bytes[o + 5]]
+                + '-'
+                + HEX_BYTES[bytes[o + 6]]
+                + HEX_BYTES[bytes[o + 7]]
+                + '-'
+                + HEX_BYTES[bytes[o + 8]]
+                + HEX_BYTES[bytes[o + 9]]
+                + '-'
+                + HEX_BYTES[bytes[o + 10]]
+                + HEX_BYTES[bytes[o + 11]]
+                + HEX_BYTES[bytes[o + 12]]
+                + HEX_BYTES[bytes[o + 13]]
+                + HEX_BYTES[bytes[o + 14]]
+                + HEX_BYTES[bytes[o + 15]];
+        }
+        if ((header & 1) !== 0) {
+            throw new RangeError('Unknown string encoding tag');
+        }
+        const byteLen = header >>> 1;
+        const start = this.offset;
+        const end = start + byteLen;
+        if (end > bytes.byteLength) {
             throw new RangeError('String length exceeds packet bounds');
         }
-        const slice = this.bytes.subarray(this.offset, this.offset + byteLen);
-        this.offset += byteLen;
-        return textDecoder.decode(slice);
+        this.offset = end;
+        if (byteLen === 0) {
+            return '';
+        }
+        // Fast path for short ASCII strings without per-char concatenation
+        if (byteLen <= 64) {
+            let isAscii = true;
+            for (let i = start; i < end; i++) {
+                if (bytes[i] >= 0x80) {
+                    isAscii = false;
+                    break;
+                }
+            }
+            if (isAscii) {
+                asciiScratch.length = byteLen;
+                for (let i = 0; i < byteLen; i++) {
+                    asciiScratch[i] = bytes[start + i];
+                }
+                return String.fromCharCode.apply(null, asciiScratch);
+            }
+        }
+        return textDecoder.decode(bytes.subarray(start, end));
     }
+}
+
+// Reusable scratch buffers to avoid per-packet ArrayBuffer/DataView/Map allocations
+const scratchBodyWriter = new BinaryWriter(4096);
+const scratchOutWriter = new BinaryWriter(4096);
+
+function isSafeU32(value: number): boolean {
+    return Number.isInteger(value) && value >= 0 && value <= 0xffffffff && !Object.is(value, -0);
 }
 
 function isExactQuarter(value: number): boolean {
@@ -249,7 +440,7 @@ function isPlainMovementObject(value: unknown): value is Record<string, any> {
         return false;
     }
     const obj = value as Record<string, any>;
-    for (const key of Object.keys(obj)) {
+    for (const key in obj) {
         if (
             key !== 'position'
             && key !== 'velocity'
@@ -263,7 +454,7 @@ function isPlainMovementObject(value: unknown): value is Record<string, any> {
             return false;
         }
     }
-    if ('position' in obj && obj.position !== undefined) {
+    if (obj.position !== undefined) {
         if (
             typeof obj.position !== 'object'
             || obj.position === null
@@ -273,7 +464,7 @@ function isPlainMovementObject(value: unknown): value is Record<string, any> {
             return false;
         }
     }
-    if ('velocity' in obj && obj.velocity !== undefined) {
+    if (obj.velocity !== undefined) {
         if (
             typeof obj.velocity !== 'object'
             || obj.velocity === null
@@ -283,7 +474,7 @@ function isPlainMovementObject(value: unknown): value is Record<string, any> {
             return false;
         }
     }
-    if ('rotation' in obj && obj.rotation !== undefined) {
+    if (obj.rotation !== undefined) {
         if (
             typeof obj.rotation !== 'object'
             || obj.rotation === null
@@ -292,16 +483,16 @@ function isPlainMovementObject(value: unknown): value is Record<string, any> {
             return false;
         }
     }
-    if ('turning' in obj && obj.turning !== undefined && typeof obj.turning !== 'number') {
+    if (obj.turning !== undefined && typeof obj.turning !== 'number') {
         return false;
     }
-    if ('turnBack' in obj && obj.turnBack !== undefined && typeof obj.turnBack !== 'boolean') {
+    if (obj.turnBack !== undefined && typeof obj.turnBack !== 'boolean') {
         return false;
     }
-    if ('accelerating' in obj && obj.accelerating !== undefined && typeof obj.accelerating !== 'number') {
+    if (obj.accelerating !== undefined && typeof obj.accelerating !== 'number') {
         return false;
     }
-    if ('turnTo' in obj && obj.turnTo !== undefined && obj.turnTo !== null) {
+    if (obj.turnTo !== undefined && obj.turnTo !== null) {
         if (
             typeof obj.turnTo !== 'string'
             && (typeof obj.turnTo !== 'object' || typeof obj.turnTo.angle !== 'number')
@@ -310,8 +501,7 @@ function isPlainMovementObject(value: unknown): value is Record<string, any> {
         }
     }
     if (
-        'targetSpeed' in obj
-        && obj.targetSpeed !== undefined
+        obj.targetSpeed !== undefined
         && obj.targetSpeed !== null
         && typeof obj.targetSpeed !== 'number'
     ) {
@@ -322,16 +512,18 @@ function isPlainMovementObject(value: unknown): value is Record<string, any> {
 
 function extractMovementOnlyDeltas(deltaArray: unknown): ExtractedMovementEntry[] | undefined {
     if (!Array.isArray(deltaArray)) return undefined;
-    const out: ExtractedMovementEntry[] = [];
-    for (const item of deltaArray) {
+    const out: ExtractedMovementEntry[] = new Array(deltaArray.length);
+    for (let i = 0; i < deltaArray.length; i++) {
+        const item = deltaArray[i];
         if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string') {
             return undefined;
         }
-        const [uuid, entityDelta] = item as [string, Record<string, any>];
+        const uuid = item[0];
+        const entityDelta = item[1] as Record<string, any>;
         if (typeof entityDelta !== 'object' || entityDelta === null) {
             return undefined;
         }
-        for (const key of Object.keys(entityDelta)) {
+        for (const key in entityDelta) {
             if (key !== 'componentStates' && key !== 'componentDeltas' && key !== 'removeComponents') {
                 return undefined;
             }
@@ -343,10 +535,7 @@ function extractMovementOnlyDeltas(deltaArray: unknown): ExtractedMovementEntry[
         const deltas = entityDelta.componentDeltas;
         const hasStates = Array.isArray(states) && states.length > 0;
         const hasDeltas = Array.isArray(deltas) && deltas.length > 0;
-        if (hasStates && hasDeltas) {
-            return undefined;
-        }
-        if (!hasStates && !hasDeltas) {
+        if (hasStates === hasDeltas) {
             return undefined;
         }
         const list = (hasStates ? states : deltas) as unknown[];
@@ -362,13 +551,55 @@ function extractMovementOnlyDeltas(deltaArray: unknown): ExtractedMovementEntry[
         ) {
             return undefined;
         }
-        out.push({
+        out[i] = {
             uuid,
             section: hasStates ? 'componentStates' : 'componentDeltas',
             movement: entry[1],
-        });
+        };
     }
     return out;
+}
+
+function isValidMixedDeltas(deltaArray: unknown): deltaArray is Array<[string, Record<string, any>]> {
+    if (!Array.isArray(deltaArray)) return false;
+    for (let i = 0; i < deltaArray.length; i++) {
+        const item = deltaArray[i];
+        if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string') {
+            return false;
+        }
+        const entityDelta = item[1] as Record<string, any>;
+        if (typeof entityDelta !== 'object' || entityDelta === null || Array.isArray(entityDelta)) {
+            return false;
+        }
+        for (const key in entityDelta) {
+            if (key !== 'componentStates' && key !== 'componentDeltas' && key !== 'removeComponents') {
+                return false;
+            }
+        }
+        if (entityDelta.componentStates !== undefined) {
+            if (!Array.isArray(entityDelta.componentStates)) return false;
+            for (const entry of entityDelta.componentStates) {
+                if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string') {
+                    return false;
+                }
+            }
+        }
+        if (entityDelta.componentDeltas !== undefined) {
+            if (!Array.isArray(entityDelta.componentDeltas)) return false;
+            for (const entry of entityDelta.componentDeltas) {
+                if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string') {
+                    return false;
+                }
+            }
+        }
+        if (entityDelta.removeComponents !== undefined) {
+            if (!Array.isArray(entityDelta.removeComponents)) return false;
+            for (const name of entityDelta.removeComponents) {
+                if (typeof name !== 'string') return false;
+            }
+        }
+    }
+    return true;
 }
 
 function collectMovementStrings(writer: BinaryWriter, m: Record<string, any>): void {
@@ -427,8 +658,8 @@ function writeMovementObject(writer: BinaryWriter, m: Record<string, any>): void
 
     if (hasPos) {
         if (qPos) {
-            writer.writeI32(Math.round(m.position.x * 4));
-            writer.writeI32(Math.round(m.position.y * 4));
+            writer.writeVarS32(Math.round(m.position.x * 4));
+            writer.writeVarS32(Math.round(m.position.y * 4));
         } else {
             writer.writeF64(m.position.x);
             writer.writeF64(m.position.y);
@@ -436,8 +667,8 @@ function writeMovementObject(writer: BinaryWriter, m: Record<string, any>): void
     }
     if (hasVel) {
         if (qVel) {
-            writer.writeI32(Math.round(m.velocity.x / 0.1));
-            writer.writeI32(Math.round(m.velocity.y / 0.1));
+            writer.writeVarS32(Math.round(m.velocity.x / 0.1));
+            writer.writeVarS32(Math.round(m.velocity.y / 0.1));
         } else {
             writer.writeF64(m.velocity.x);
             writer.writeF64(m.velocity.y);
@@ -445,7 +676,7 @@ function writeMovementObject(writer: BinaryWriter, m: Record<string, any>): void
     }
     if (hasRot) {
         if (qRot) {
-            writer.writeI16(Math.round(m.rotation.angle / 0.001));
+            writer.writeVarS32(Math.round(m.rotation.angle / 0.001));
         } else {
             writer.writeF64(m.rotation.angle);
         }
@@ -478,8 +709,8 @@ function readMovementObject(reader: BinaryReader): Record<string, any> {
     if (mask & MOVE_HAS_POSITION) {
         if (mask2 & MOVE2_QUANTIZED_POS) {
             out.position = {
-                x: reader.readI32() * 0.25,
-                y: reader.readI32() * 0.25,
+                x: reader.readVarS32() * 0.25,
+                y: reader.readVarS32() * 0.25,
             };
         } else {
             out.position = {
@@ -491,8 +722,8 @@ function readMovementObject(reader: BinaryReader): Record<string, any> {
     if (mask & MOVE_HAS_VELOCITY) {
         if (mask2 & MOVE2_QUANTIZED_VEL) {
             out.velocity = {
-                x: reader.readI32() * 0.1,
-                y: reader.readI32() * 0.1,
+                x: reader.readVarS32() * 0.1,
+                y: reader.readVarS32() * 0.1,
             };
         } else {
             out.velocity = {
@@ -503,7 +734,7 @@ function readMovementObject(reader: BinaryReader): Record<string, any> {
     }
     if (mask & MOVE_HAS_ROTATION) {
         if (mask2 & MOVE2_QUANTIZED_ROT) {
-            out.rotation = { angle: reader.readI16() * 0.001 };
+            out.rotation = { angle: reader.readVarS32() * 0.001 };
         } else {
             out.rotation = { angle: reader.readF64() };
         }
@@ -537,14 +768,60 @@ function readMovementObject(reader: BinaryReader): Record<string, any> {
     return out;
 }
 
+function writeComponentEntries(
+    writer: BinaryWriter,
+    entries: Array<[string, unknown]>,
+): void {
+    writer.writeVarU32(entries.length);
+    for (let i = 0; i < entries.length; i++) {
+        const compName = entries[i][0];
+        const val = entries[i][1];
+        if (compName === 'MovementState' && isPlainMovementObject(val)) {
+            writer.writeU8(COMP_TAG_MOVEMENT);
+            writeMovementObject(writer, val);
+        } else if (val === undefined) {
+            writer.writeU8(COMP_TAG_UNDEFINED);
+            writer.writeStringRef(compName);
+        } else {
+            writer.writeU8(COMP_TAG_JSON);
+            writer.writeStringRef(compName);
+            writer.writeString(JSON.stringify(val));
+        }
+    }
+}
+
+function readComponentEntries(reader: BinaryReader): Array<[string, unknown]> {
+    const count = reader.readVarU32();
+    const out: Array<[string, unknown]> = new Array(count);
+    for (let i = 0; i < count; i++) {
+        const tag = reader.readU8();
+        if (tag === COMP_TAG_MOVEMENT) {
+            out[i] = ['MovementState', readMovementObject(reader)];
+        } else if (tag === COMP_TAG_UNDEFINED) {
+            out[i] = [reader.readStringRef(), undefined];
+        } else if (tag === COMP_TAG_JSON) {
+            const compName = reader.readStringRef();
+            const jsonStr = reader.readRawString();
+            out[i] = [compName, JSON.parse(jsonStr)];
+        } else {
+            throw new RangeError('Unknown component entry tag');
+        }
+    }
+    return out;
+}
+
 interface ParsedFastEnvelope {
     commMsg: Record<string, any>;
     roomMsg: Record<string, any>;
     innerMsg: Record<string, any>;
-    movementDeltas: ExtractedMovementEntry[];
+    movementDeltas: ExtractedMovementEntry[] | undefined;
+    mixedDeltas: Array<[string, Record<string, any>]> | undefined;
 }
 
-function inspectFastEnvelope(socketMessage: SocketMessage): ParsedFastEnvelope | undefined {
+function inspectFastEnvelope(
+    socketMessage: SocketMessage,
+    allowReliableExtensions: boolean,
+): ParsedFastEnvelope | undefined {
     if (socketMessage.ping || socketMessage.pong || !socketMessage.message) {
         return undefined;
     }
@@ -558,7 +835,7 @@ function inspectFastEnvelope(socketMessage: SocketMessage): ParsedFastEnvelope |
     ) {
         return undefined;
     }
-    for (const k of Object.keys(commMsg)) {
+    for (const k in commMsg) {
         if (k !== 'type' && k !== 'message' && k !== 'source' && k !== 'destination') {
             return undefined;
         }
@@ -566,51 +843,66 @@ function inspectFastEnvelope(socketMessage: SocketMessage): ParsedFastEnvelope |
     if (commMsg.source !== undefined && typeof commMsg.source !== 'string') {
         return undefined;
     }
-    if (
-        commMsg.destination !== undefined
-        && typeof commMsg.destination !== 'string'
-        && !(Array.isArray(commMsg.destination) && commMsg.destination.every((d: unknown) => typeof d === 'string'))
-    ) {
-        return undefined;
+    if (commMsg.destination !== undefined && typeof commMsg.destination !== 'string') {
+        if (!Array.isArray(commMsg.destination)) {
+            return undefined;
+        }
+        for (let i = 0; i < commMsg.destination.length; i++) {
+            if (typeof commMsg.destination[i] !== 'string') {
+                return undefined;
+            }
+        }
     }
 
     const roomMsg = commMsg.message as Record<string, any>;
     if (typeof roomMsg.room !== 'string' || typeof roomMsg.message !== 'object' || roomMsg.message === null) {
         return undefined;
     }
-    for (const k of Object.keys(roomMsg)) {
+    for (const k in roomMsg) {
         if (k !== 'room' && k !== 'message' && roomMsg[k] !== undefined) {
             return undefined;
         }
     }
 
     const innerMsg = roomMsg.message as Record<string, any>;
-    const innerKeys = Object.keys(innerMsg).filter(k => innerMsg[k] !== undefined);
-    if (innerKeys.length === 0) {
+    const allowedKeys = allowReliableExtensions ? ALLOWED_BINARY_KEYS : ALLOWED_EPHEMERAL_KEYS;
+    let keyCount = 0;
+    for (const k in innerMsg) {
+        if (innerMsg[k] === undefined) {
+            continue;
+        }
+        keyCount++;
+        if (!allowedKeys.has(k)) {
+            return undefined;
+        }
+    }
+    if (keyCount === 0) {
         return undefined;
     }
-    for (const k of innerKeys) {
-        if (!ALLOWED_FAST_MESSAGE_KEYS.has(k)) {
-            return undefined;
-        }
-    }
 
-    let movementDeltas: ExtractedMovementEntry[] = [];
+    let movementDeltas: ExtractedMovementEntry[] | undefined;
+    let mixedDeltas: Array<[string, Record<string, any>]> | undefined;
     if (innerMsg.delta !== undefined) {
         const extracted = extractMovementOnlyDeltas(innerMsg.delta);
-        if (!extracted) {
+        if (extracted) {
+            movementDeltas = extracted;
+        } else if (allowReliableExtensions && isValidMixedDeltas(innerMsg.delta)) {
+            mixedDeltas = innerMsg.delta;
+        } else {
             return undefined;
         }
-        movementDeltas = extracted;
     }
 
     if (innerMsg.inputs !== undefined) {
         if (!Array.isArray(innerMsg.inputs)) return undefined;
-        for (const entry of innerMsg.inputs) {
+        for (let i = 0; i < innerMsg.inputs.length; i++) {
+            const entry = innerMsg.inputs[i];
             if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string' || !Array.isArray(entry[1])) {
                 return undefined;
             }
-            for (const cmd of entry[1]) {
+            const cmds = entry[1];
+            for (let j = 0; j < cmds.length; j++) {
+                const cmd = cmds[j];
                 if (
                     typeof cmd !== 'object'
                     || cmd === null
@@ -628,7 +920,8 @@ function inspectFastEnvelope(socketMessage: SocketMessage): ParsedFastEnvelope |
 
     if (innerMsg.inputAcks !== undefined) {
         if (!Array.isArray(innerMsg.inputAcks)) return undefined;
-        for (const entry of innerMsg.inputAcks) {
+        for (let i = 0; i < innerMsg.inputAcks.length; i++) {
+            const entry = innerMsg.inputAcks[i];
             if (
                 !Array.isArray(entry)
                 || entry.length !== 2
@@ -644,28 +937,36 @@ function inspectFastEnvelope(socketMessage: SocketMessage): ParsedFastEnvelope |
     }
 
     if (innerMsg.movementTimestamps !== undefined) {
-        if (
-            !Array.isArray(innerMsg.movementTimestamps)
-            || !innerMsg.movementTimestamps.every(
-                (e: unknown) => Array.isArray(e) && e.length === 2 && typeof e[0] === 'string' && typeof e[1] === 'number',
-            )
-        ) {
-            return undefined;
+        if (!Array.isArray(innerMsg.movementTimestamps)) return undefined;
+        for (let i = 0; i < innerMsg.movementTimestamps.length; i++) {
+            const e = innerMsg.movementTimestamps[i];
+            if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== 'string' || typeof e[1] !== 'number') {
+                return undefined;
+            }
         }
     }
 
     if (innerMsg.movementSequences !== undefined) {
-        if (
-            !Array.isArray(innerMsg.movementSequences)
-            || !innerMsg.movementSequences.every(
-                (e: unknown) => Array.isArray(e) && e.length === 2 && typeof e[0] === 'string' && typeof e[1] === 'number',
-            )
-        ) {
-            return undefined;
+        if (!Array.isArray(innerMsg.movementSequences)) return undefined;
+        for (let i = 0; i < innerMsg.movementSequences.length; i++) {
+            const e = innerMsg.movementSequences[i];
+            if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== 'string' || typeof e[1] !== 'number') {
+                return undefined;
+            }
         }
     }
 
-    return { commMsg, roomMsg, innerMsg, movementDeltas };
+    if (innerMsg.stateHashes !== undefined) {
+        if (!Array.isArray(innerMsg.stateHashes)) return undefined;
+        for (let i = 0; i < innerMsg.stateHashes.length; i++) {
+            const e = innerMsg.stateHashes[i];
+            if (!Array.isArray(e) || e.length !== 2 || typeof e[0] !== 'string' || typeof e[1] !== 'number') {
+                return undefined;
+            }
+        }
+    }
+
+    return { commMsg, roomMsg, innerMsg, movementDeltas, mixedDeltas };
 }
 
 /**
@@ -675,22 +976,62 @@ function inspectFastEnvelope(socketMessage: SocketMessage): ParsedFastEnvelope |
  * risking desynchronization of reliable entity/component state.
  */
 export function isUnreliableDatagramCandidate(socketMessage: SocketMessage): boolean {
-    return inspectFastEnvelope(socketMessage) !== undefined;
+    return inspectFastEnvelope(socketMessage, false) !== undefined;
 }
 
 /**
- * Encodes a high-frequency gameplay `SocketMessage` into a compact binary
- * `Uint8Array` frame with packet-local string interning and lossless fixed-point
- * movement quantization. Returns `undefined` for control/reliable packets that
- * should use the standard JSON frame path.
+ * Encodes a gameplay `SocketMessage` into a compact binary `Uint8Array` frame
+ * with packet-local string interning, zigzag varint fixed-point movement
+ * quantization, and timestamp/sequence order elision. Returns `undefined` for
+ * control packets (pings, chat, full-state joins) that should use JSON.
  */
 export function tryEncodeFastBinaryPacket(socketMessage: SocketMessage): Uint8Array | undefined {
-    const inspected = inspectFastEnvelope(socketMessage);
+    const inspected = inspectFastEnvelope(socketMessage, true);
     if (!inspected) {
         return undefined;
     }
-    const { commMsg, roomMsg, innerMsg, movementDeltas } = inspected;
-    const body = new BinaryWriter(512);
+    const { commMsg, roomMsg, innerMsg, movementDeltas, mixedDeltas } = inspected;
+    const body = scratchBodyWriter;
+    body.reset();
+
+    // Check if movementTimestamps can be elided completely (same UUID order as delta & all === sentAt)
+    const hasSentAt = typeof innerMsg.sentAt === 'number';
+    const rawDelta = innerMsg.delta as Array<[string, Record<string, any>]> | undefined;
+    const tsArray = Array.isArray(innerMsg.movementTimestamps)
+        ? innerMsg.movementTimestamps as Array<[string, number]>
+        : undefined;
+    let tsSameAsSentAt = false;
+    let tsSameOrderAsDelta = false;
+    if (tsArray && rawDelta && tsArray.length === rawDelta.length) {
+        tsSameOrderAsDelta = true;
+        tsSameAsSentAt = hasSentAt;
+        const sentAtVal = innerMsg.sentAt;
+        for (let i = 0; i < tsArray.length; i++) {
+            if (tsArray[i][0] !== rawDelta[i][0]) {
+                tsSameOrderAsDelta = false;
+                tsSameAsSentAt = false;
+                break;
+            }
+            if (tsSameAsSentAt && !Object.is(tsArray[i][1], sentAtVal)) {
+                tsSameAsSentAt = false;
+            }
+        }
+    }
+
+    // Check if movementSequences matches delta UUID order
+    const seqArray = Array.isArray(innerMsg.movementSequences)
+        ? innerMsg.movementSequences as Array<[string, number]>
+        : undefined;
+    let seqSameOrderAsDelta = false;
+    if (seqArray && rawDelta && seqArray.length === rawDelta.length) {
+        seqSameOrderAsDelta = true;
+        for (let i = 0; i < seqArray.length; i++) {
+            if (seqArray[i][0] !== rawDelta[i][0]) {
+                seqSameOrderAsDelta = false;
+                break;
+            }
+        }
+    }
 
     // Pre-intern all strings in deterministic order
     body.internString(roomMsg.room);
@@ -700,38 +1041,75 @@ export function tryEncodeFastBinaryPacket(socketMessage: SocketMessage): Uint8Ar
     if (typeof commMsg.destination === 'string') {
         body.internString(commMsg.destination);
     } else if (Array.isArray(commMsg.destination)) {
-        for (const dest of commMsg.destination) {
-            body.internString(dest);
+        for (let i = 0; i < commMsg.destination.length; i++) {
+            body.internString(commMsg.destination[i]);
         }
     }
     if (Array.isArray(innerMsg.inputs)) {
-        for (const [uuid, cmds] of innerMsg.inputs) {
+        for (let i = 0; i < innerMsg.inputs.length; i++) {
+            const [uuid, cmds] = innerMsg.inputs[i];
             body.internString(uuid);
-            for (const cmd of cmds) {
-                if (typeof cmd.turnTo === 'string') {
-                    body.internString(cmd.turnTo);
+            for (let j = 0; j < cmds.length; j++) {
+                if (typeof cmds[j].turnTo === 'string') {
+                    body.internString(cmds[j].turnTo);
                 }
             }
         }
     }
     if (Array.isArray(innerMsg.inputAcks)) {
-        for (const [uuid, ack] of innerMsg.inputAcks) {
+        for (let i = 0; i < innerMsg.inputAcks.length; i++) {
+            const [uuid, ack] = innerMsg.inputAcks[i];
             body.internString(uuid);
             collectMovementStrings(body, ack.state);
         }
     }
-    for (const entry of movementDeltas) {
-        body.internString(entry.uuid);
-        collectMovementStrings(body, entry.movement);
-    }
-    if (Array.isArray(innerMsg.movementTimestamps)) {
-        for (const [uuid] of innerMsg.movementTimestamps) {
+    if (movementDeltas) {
+        for (let i = 0; i < movementDeltas.length; i++) {
+            body.internString(movementDeltas[i].uuid);
+            collectMovementStrings(body, movementDeltas[i].movement);
+        }
+    } else if (mixedDeltas) {
+        for (let i = 0; i < mixedDeltas.length; i++) {
+            const [uuid, entityDelta] = mixedDeltas[i];
             body.internString(uuid);
+            if (entityDelta.componentStates) {
+                for (const [compName, val] of entityDelta.componentStates) {
+                    if (compName === 'MovementState' && isPlainMovementObject(val)) {
+                        collectMovementStrings(body, val);
+                    } else {
+                        body.internString(compName);
+                    }
+                }
+            }
+            if (entityDelta.componentDeltas) {
+                for (const [compName, val] of entityDelta.componentDeltas) {
+                    if (compName === 'MovementState' && isPlainMovementObject(val)) {
+                        collectMovementStrings(body, val);
+                    } else {
+                        body.internString(compName);
+                    }
+                }
+            }
+            if (entityDelta.removeComponents) {
+                for (const compName of entityDelta.removeComponents) {
+                    body.internString(compName);
+                }
+            }
         }
     }
-    if (Array.isArray(innerMsg.movementSequences)) {
-        for (const [uuid] of innerMsg.movementSequences) {
-            body.internString(uuid);
+    if (tsArray && !tsSameOrderAsDelta) {
+        for (let i = 0; i < tsArray.length; i++) {
+            body.internString(tsArray[i][0]);
+        }
+    }
+    if (seqArray && !seqSameOrderAsDelta) {
+        for (let i = 0; i < seqArray.length; i++) {
+            body.internString(seqArray[i][0]);
+        }
+    }
+    if (Array.isArray(innerMsg.stateHashes)) {
+        for (let i = 0; i < innerMsg.stateHashes.length; i++) {
+            body.internString(innerMsg.stateHashes[i][0]);
         }
     }
 
@@ -740,15 +1118,27 @@ export function tryEncodeFastBinaryPacket(socketMessage: SocketMessage): Uint8Ar
     if (typeof commMsg.source === 'string') flags1 |= FLAG_HAS_SOURCE;
     if (typeof commMsg.destination === 'string') flags1 |= FLAG_HAS_DEST_STRING;
     else if (Array.isArray(commMsg.destination)) flags1 |= FLAG_HAS_DEST_ARRAY;
-    if (typeof innerMsg.sentAt === 'number') flags1 |= FLAG_HAS_SENT_AT;
+    if (hasSentAt) flags1 |= FLAG_HAS_SENT_AT;
     if (innerMsg.clockProbe !== undefined) flags1 |= FLAG_HAS_CLOCK_PROBE;
     if (innerMsg.clockReply !== undefined) flags1 |= FLAG_HAS_CLOCK_REPLY;
     if (Array.isArray(innerMsg.inputs)) flags1 |= FLAG_HAS_INPUTS;
 
     if (Array.isArray(innerMsg.inputAcks)) flags2 |= FLAG2_HAS_INPUT_ACKS;
-    if (innerMsg.delta !== undefined) flags2 |= FLAG2_HAS_MOVEMENT_DELTAS;
-    if (Array.isArray(innerMsg.movementTimestamps)) flags2 |= FLAG2_HAS_MOVEMENT_TIMESTAMPS;
-    if (Array.isArray(innerMsg.movementSequences)) flags2 |= FLAG2_HAS_MOVEMENT_SEQUENCES;
+    if (innerMsg.delta !== undefined) {
+        flags2 |= FLAG2_HAS_DELTAS;
+        if (mixedDeltas) {
+            flags2 |= FLAG2_HAS_MIXED_DELTAS;
+        }
+    }
+    if (tsArray) {
+        if (tsSameAsSentAt) {
+            flags2 |= FLAG2_TS_SAME_AS_SENT_AT;
+        } else {
+            flags2 |= FLAG2_HAS_MOVEMENT_TIMESTAMPS;
+        }
+    }
+    if (seqArray) flags2 |= FLAG2_HAS_MOVEMENT_SEQUENCES;
+    if (Array.isArray(innerMsg.stateHashes)) flags2 |= FLAG2_HAS_STATE_HASHES;
     if (flags2 !== 0) flags1 |= FLAG_HAS_SECTION_2;
 
     body.writeU8(flags1);
@@ -763,9 +1153,9 @@ export function tryEncodeFastBinaryPacket(socketMessage: SocketMessage): Uint8Ar
     if (flags1 & FLAG_HAS_DEST_STRING) {
         body.writeStringRef(commMsg.destination);
     } else if (flags1 & FLAG_HAS_DEST_ARRAY) {
-        body.writeU16(commMsg.destination.length);
-        for (const dest of commMsg.destination) {
-            body.writeStringRef(dest);
+        body.writeVarU32(commMsg.destination.length);
+        for (let i = 0; i < commMsg.destination.length; i++) {
+            body.writeStringRef(commMsg.destination[i]);
         }
     }
 
@@ -783,13 +1173,48 @@ export function tryEncodeFastBinaryPacket(socketMessage: SocketMessage): Uint8Ar
 
     if (flags1 & FLAG_HAS_INPUTS) {
         const inputs = innerMsg.inputs as Array<[string, Array<Record<string, any>>]>;
-        body.writeU16(inputs.length);
-        for (const [uuid, cmds] of inputs) {
+        body.writeVarU32(inputs.length);
+        for (let i = 0; i < inputs.length; i++) {
+            const [uuid, cmds] = inputs[i];
             body.writeStringRef(uuid);
-            body.writeU16(cmds.length);
-            for (const cmd of cmds) {
-                body.writeF64(cmd.seq);
-                body.writeF64(cmd.dtMs);
+            body.writeVarU32(cmds.length);
+            let allStdDt = cmds.length > 0;
+            let allU32Seq = cmds.length > 0;
+            let consecutiveSeq = cmds.length > 0 && isSafeU32(cmds[0].seq);
+            const baseSeq = consecutiveSeq ? cmds[0].seq : 0;
+            for (let j = 0; j < cmds.length; j++) {
+                const cmd = cmds[j];
+                if (allStdDt && !Object.is(cmd.dtMs, STD_DT_60HZ_MS)) {
+                    allStdDt = false;
+                }
+                if (allU32Seq && !isSafeU32(cmd.seq)) {
+                    allU32Seq = false;
+                    consecutiveSeq = false;
+                }
+                if (consecutiveSeq && !Object.is(cmd.seq, baseSeq + j)) {
+                    consecutiveSeq = false;
+                }
+            }
+            let batchFlags = 0;
+            if (allStdDt) batchFlags |= 1 << 0;
+            if (consecutiveSeq) batchFlags |= 1 << 1;
+            else if (allU32Seq) batchFlags |= 1 << 2;
+            body.writeU8(batchFlags);
+            if (consecutiveSeq) {
+                body.writeVarU32(baseSeq);
+            }
+            for (let j = 0; j < cmds.length; j++) {
+                const cmd = cmds[j];
+                if (!consecutiveSeq) {
+                    if (allU32Seq) {
+                        body.writeVarU32(cmd.seq);
+                    } else {
+                        body.writeF64(cmd.seq);
+                    }
+                }
+                if (!allStdDt) {
+                    body.writeF64(cmd.dtMs);
+                }
                 const accCode = encodeSmallIntControl(cmd.accelerating);
                 const turnCode = encodeSmallIntControl(cmd.turning);
                 const compact = accCode !== undefined && turnCode !== undefined;
@@ -821,52 +1246,199 @@ export function tryEncodeFastBinaryPacket(socketMessage: SocketMessage): Uint8Ar
 
     if (flags2 & FLAG2_HAS_INPUT_ACKS) {
         const acks = innerMsg.inputAcks as Array<[string, { seq: number; state: Record<string, any> }]>;
-        body.writeU16(acks.length);
-        for (const [uuid, ack] of acks) {
+        body.writeVarU32(acks.length);
+        for (let i = 0; i < acks.length; i++) {
+            const [uuid, ack] = acks[i];
             body.writeStringRef(uuid);
-            body.writeF64(ack.seq);
+            if (isSafeU32(ack.seq)) {
+                body.writeU8(1);
+                body.writeVarU32(ack.seq);
+            } else {
+                body.writeU8(0);
+                body.writeF64(ack.seq);
+            }
             writeMovementObject(body, ack.state);
         }
     }
 
-    if (flags2 & FLAG2_HAS_MOVEMENT_DELTAS) {
-        body.writeU16(movementDeltas.length);
-        for (const entry of movementDeltas) {
-            body.writeStringRef(entry.uuid);
-            body.writeU8(entry.section === 'componentStates' ? 0 : 1);
-            writeMovementObject(body, entry.movement);
+    if (flags2 & FLAG2_HAS_DELTAS) {
+        if (movementDeltas) {
+            let allStates = true;
+            let allDeltas = true;
+            for (let i = 0; i < movementDeltas.length; i++) {
+                if (movementDeltas[i].section === 'componentStates') {
+                    allDeltas = false;
+                } else {
+                    allStates = false;
+                }
+            }
+            const sectionMode = allStates ? 0 : allDeltas ? 1 : 2;
+            body.writeU8(sectionMode);
+            body.writeVarU32(movementDeltas.length);
+            for (let i = 0; i < movementDeltas.length; i++) {
+                const entry = movementDeltas[i];
+                body.writeStringRef(entry.uuid);
+                if (sectionMode === 2) {
+                    body.writeU8(entry.section === 'componentStates' ? 0 : 1);
+                }
+                writeMovementObject(body, entry.movement);
+            }
+        } else if (mixedDeltas) {
+            body.writeVarU32(mixedDeltas.length);
+            for (let i = 0; i < mixedDeltas.length; i++) {
+                const [uuid, entityDelta] = mixedDeltas[i];
+                body.writeStringRef(uuid);
+                let entityFlags = 0;
+                if (entityDelta.componentStates !== undefined) entityFlags |= 1 << 0;
+                if (entityDelta.componentDeltas !== undefined) entityFlags |= 1 << 1;
+                if (entityDelta.removeComponents !== undefined) entityFlags |= 1 << 2;
+                body.writeU8(entityFlags);
+                if (entityFlags & (1 << 0)) {
+                    writeComponentEntries(body, entityDelta.componentStates);
+                }
+                if (entityFlags & (1 << 1)) {
+                    writeComponentEntries(body, entityDelta.componentDeltas);
+                }
+                if (entityFlags & (1 << 2)) {
+                    const removes = entityDelta.removeComponents as string[];
+                    body.writeVarU32(removes.length);
+                    for (let j = 0; j < removes.length; j++) {
+                        body.writeStringRef(removes[j]);
+                    }
+                }
+            }
         }
     }
 
     if (flags2 & FLAG2_HAS_MOVEMENT_TIMESTAMPS) {
-        const ts = innerMsg.movementTimestamps as Array<[string, number]>;
-        body.writeU16(ts.length);
-        for (const [uuid, at] of ts) {
-            body.writeStringRef(uuid);
-            body.writeF64(at);
+        const ts = tsArray!;
+        let hasAnyEqualSentAt = false;
+        if (hasSentAt) {
+            const sentAtVal = innerMsg.sentAt;
+            for (let i = 0; i < ts.length; i++) {
+                if (Object.is(ts[i][1], sentAtVal)) {
+                    hasAnyEqualSentAt = true;
+                    break;
+                }
+            }
+        }
+        let tsMode = 0;
+        if (tsSameOrderAsDelta) tsMode |= 1 << 0;
+        if (hasAnyEqualSentAt) tsMode |= 1 << 1;
+        body.writeU8(tsMode);
+        if (!tsSameOrderAsDelta) {
+            body.writeVarU32(ts.length);
+        }
+        if (hasAnyEqualSentAt) {
+            const sentAtVal = innerMsg.sentAt;
+            const byteCount = (ts.length + 7) >> 3;
+            for (let b = 0; b < byteCount; b++) {
+                let bits = 0;
+                const base = b << 3;
+                const lim = Math.min(8, ts.length - base);
+                for (let k = 0; k < lim; k++) {
+                    if (Object.is(ts[base + k][1], sentAtVal)) {
+                        bits |= 1 << k;
+                    }
+                }
+                body.writeU8(bits);
+            }
+            for (let i = 0; i < ts.length; i++) {
+                if (!tsSameOrderAsDelta) {
+                    body.writeStringRef(ts[i][0]);
+                }
+                if (!Object.is(ts[i][1], sentAtVal)) {
+                    body.writeF64(ts[i][1]);
+                }
+            }
+        } else {
+            for (let i = 0; i < ts.length; i++) {
+                if (!tsSameOrderAsDelta) {
+                    body.writeStringRef(ts[i][0]);
+                }
+                body.writeF64(ts[i][1]);
+            }
         }
     }
 
     if (flags2 & FLAG2_HAS_MOVEMENT_SEQUENCES) {
-        const seqs = innerMsg.movementSequences as Array<[string, number]>;
-        body.writeU16(seqs.length);
-        for (const [uuid, seq] of seqs) {
-            body.writeStringRef(uuid);
-            body.writeF64(seq);
+        const seqs = seqArray!;
+        let allU32 = seqs.length > 0;
+        let minSeq = 0xffffffff;
+        for (let i = 0; i < seqs.length; i++) {
+            const s = seqs[i][1];
+            if (!isSafeU32(s)) {
+                allU32 = false;
+                break;
+            }
+            if (s < minSeq) {
+                minSeq = s;
+            }
+        }
+        const useDelta = allU32 && seqs.length > 1 && minSeq > 0;
+        let seqMode = 0;
+        if (seqSameOrderAsDelta) seqMode |= 1 << 0;
+        if (allU32) seqMode |= 1 << 1;
+        if (useDelta) seqMode |= 1 << 2;
+        body.writeU8(seqMode);
+        if (!seqSameOrderAsDelta) {
+            body.writeVarU32(seqs.length);
+        }
+        if (useDelta) {
+            body.writeVarU32(minSeq);
+            for (let i = 0; i < seqs.length; i++) {
+                if (!seqSameOrderAsDelta) {
+                    body.writeStringRef(seqs[i][0]);
+                }
+                body.writeVarU32(seqs[i][1] - minSeq);
+            }
+        } else if (allU32) {
+            for (let i = 0; i < seqs.length; i++) {
+                if (!seqSameOrderAsDelta) {
+                    body.writeStringRef(seqs[i][0]);
+                }
+                body.writeVarU32(seqs[i][1]);
+            }
+        } else {
+            for (let i = 0; i < seqs.length; i++) {
+                if (!seqSameOrderAsDelta) {
+                    body.writeStringRef(seqs[i][0]);
+                }
+                body.writeF64(seqs[i][1]);
+            }
         }
     }
 
-    const bodyBytes = body.finish();
-    const out = new BinaryWriter(64 + bodyBytes.byteLength);
+    if (flags2 & FLAG2_HAS_STATE_HASHES) {
+        const hashes = innerMsg.stateHashes as Array<[string, number]>;
+        let allU32 = true;
+        for (let i = 0; i < hashes.length; i++) {
+            if (!isSafeU32(hashes[i][1])) {
+                allU32 = false;
+                break;
+            }
+        }
+        body.writeVarU32(hashes.length);
+        body.writeU8(allU32 ? 1 : 0);
+        for (let i = 0; i < hashes.length; i++) {
+            body.writeStringRef(hashes[i][0]);
+            if (allU32) {
+                body.writeU32(hashes[i][1]);
+            } else {
+                body.writeF64(hashes[i][1]);
+            }
+        }
+    }
+
+    const out = scratchOutWriter;
+    out.reset();
     out.writeU8(BINARY_PACKET_MAGIC);
     out.writeU8(BINARY_PACKET_VERSION);
-    out.writeU16(body.strings.length);
-    for (const s of body.strings) {
-        const encoded = textEncoder.encode(s);
-        out.writeU16(encoded.byteLength);
-        out.writeRawBytes(encoded);
+    out.writeVarU32(body.strings.length);
+    for (let i = 0; i < body.strings.length; i++) {
+        out.writeString(body.strings[i]);
     }
-    out.writeRawBytes(bodyBytes);
+    out.writeRawBytes(body.rawSubarray());
     return out.finish();
 }
 
@@ -892,7 +1464,7 @@ export function decodeFastBinaryPacket(data: ArrayBuffer | ArrayBufferView): Soc
         if (magic !== BINARY_PACKET_MAGIC || version !== BINARY_PACKET_VERSION) {
             return undefined;
         }
-        const stringCount = reader.readU16();
+        const stringCount = reader.readVarU32();
         const strings: string[] = new Array(stringCount);
         for (let i = 0; i < stringCount; i++) {
             strings[i] = reader.readRawString();
@@ -912,7 +1484,7 @@ export function decodeFastBinaryPacket(data: ArrayBuffer | ArrayBufferView): Soc
         if (flags1 & FLAG_HAS_DEST_STRING) {
             commMsg.destination = reader.readStringRef();
         } else if (flags1 & FLAG_HAS_DEST_ARRAY) {
-            const count = reader.readU16();
+            const count = reader.readVarU32();
             const dests: string[] = new Array(count);
             for (let i = 0; i < count; i++) {
                 dests[i] = reader.readStringRef();
@@ -935,15 +1507,24 @@ export function decodeFastBinaryPacket(data: ArrayBuffer | ArrayBufferView): Soc
             };
         }
         if (flags1 & FLAG_HAS_INPUTS) {
-            const entityCount = reader.readU16();
+            const entityCount = reader.readVarU32();
             const inputs: Array<[string, Array<Record<string, any>>]> = new Array(entityCount);
             for (let i = 0; i < entityCount; i++) {
                 const uuid = reader.readStringRef();
-                const cmdCount = reader.readU16();
+                const cmdCount = reader.readVarU32();
+                const batchFlags = reader.readU8();
+                const allStdDt = (batchFlags & (1 << 0)) !== 0;
+                const consecutiveSeq = (batchFlags & (1 << 1)) !== 0;
+                const allU32Seq = (batchFlags & (1 << 2)) !== 0;
+                const baseSeq = consecutiveSeq ? reader.readVarU32() : 0;
                 const cmds: Array<Record<string, any>> = new Array(cmdCount);
                 for (let j = 0; j < cmdCount; j++) {
-                    const seq = reader.readF64();
-                    const dtMs = reader.readF64();
+                    const seq = consecutiveSeq
+                        ? baseSeq + j
+                        : allU32Seq
+                            ? reader.readVarU32()
+                            : reader.readF64();
+                    const dtMs = allStdDt ? STD_DT_60HZ_MS : reader.readF64();
                     const cmdFlags = reader.readU8();
                     const turnBack = (cmdFlags & (1 << 0)) !== 0;
                     const turnToKind = (cmdFlags >> 1) & 0x03;
@@ -977,48 +1558,140 @@ export function decodeFastBinaryPacket(data: ArrayBuffer | ArrayBufferView): Soc
             innerMsg.inputs = inputs;
         }
         if (flags2 & FLAG2_HAS_INPUT_ACKS) {
-            const count = reader.readU16();
+            const count = reader.readVarU32();
             const acks: Array<[string, { seq: number; state: Record<string, any> }]> = new Array(count);
             for (let i = 0; i < count; i++) {
                 const uuid = reader.readStringRef();
-                const seq = reader.readF64();
+                const seqIsU32 = reader.readU8() !== 0;
+                const seq = seqIsU32 ? reader.readVarU32() : reader.readF64();
                 const state = readMovementObject(reader);
                 acks[i] = [uuid, { seq, state }];
             }
             innerMsg.inputAcks = acks;
         }
-        if (flags2 & FLAG2_HAS_MOVEMENT_DELTAS) {
-            const count = reader.readU16();
-            const delta: Array<[string, Record<string, any>]> = new Array(count);
-            for (let i = 0; i < count; i++) {
-                const uuid = reader.readStringRef();
-                const sectionKind = reader.readU8();
-                const movement = readMovementObject(reader);
-                const entry: [string, Record<string, any>] = ['MovementState', movement];
-                delta[i] = [
-                    uuid,
-                    sectionKind === 0
-                        ? { componentStates: [entry] }
-                        : { componentDeltas: [entry] },
-                ];
+        let decodedDelta: Array<[string, Record<string, any>]> | undefined;
+        if (flags2 & FLAG2_HAS_DELTAS) {
+            if (flags2 & FLAG2_HAS_MIXED_DELTAS) {
+                const count = reader.readVarU32();
+                const delta: Array<[string, Record<string, any>]> = new Array(count);
+                for (let i = 0; i < count; i++) {
+                    const uuid = reader.readStringRef();
+                    const entityFlags = reader.readU8();
+                    const entityDelta: Record<string, any> = {};
+                    if (entityFlags & (1 << 0)) {
+                        entityDelta.componentStates = readComponentEntries(reader);
+                    }
+                    if (entityFlags & (1 << 1)) {
+                        entityDelta.componentDeltas = readComponentEntries(reader);
+                    }
+                    if (entityFlags & (1 << 2)) {
+                        const removeCount = reader.readVarU32();
+                        const removes: string[] = new Array(removeCount);
+                        for (let j = 0; j < removeCount; j++) {
+                            removes[j] = reader.readStringRef();
+                        }
+                        entityDelta.removeComponents = removes;
+                    }
+                    delta[i] = [uuid, entityDelta];
+                }
+                decodedDelta = delta;
+            } else {
+                const sectionMode = reader.readU8();
+                const count = reader.readVarU32();
+                const delta: Array<[string, Record<string, any>]> = new Array(count);
+                for (let i = 0; i < count; i++) {
+                    const uuid = reader.readStringRef();
+                    const sectionKind = sectionMode === 2 ? reader.readU8() : sectionMode;
+                    const movement = readMovementObject(reader);
+                    const entry: [string, Record<string, any>] = ['MovementState', movement];
+                    delta[i] = [
+                        uuid,
+                        sectionKind === 0
+                            ? { componentStates: [entry] }
+                            : { componentDeltas: [entry] },
+                    ];
+                }
+                decodedDelta = delta;
             }
-            innerMsg.delta = delta;
+            innerMsg.delta = decodedDelta;
         }
-        if (flags2 & FLAG2_HAS_MOVEMENT_TIMESTAMPS) {
-            const count = reader.readU16();
+        if (flags2 & FLAG2_TS_SAME_AS_SENT_AT) {
+            if (!decodedDelta || typeof innerMsg.sentAt !== 'number') {
+                return undefined;
+            }
+            const sentAt = innerMsg.sentAt;
+            const ts: Array<[string, number]> = new Array(decodedDelta.length);
+            for (let i = 0; i < decodedDelta.length; i++) {
+                ts[i] = [decodedDelta[i][0], sentAt];
+            }
+            innerMsg.movementTimestamps = ts;
+        } else if (flags2 & FLAG2_HAS_MOVEMENT_TIMESTAMPS) {
+            const tsMode = reader.readU8();
+            const sameOrder = (tsMode & (1 << 0)) !== 0;
+            const hasBitset = (tsMode & (1 << 1)) !== 0;
+            const count = sameOrder ? (decodedDelta ? decodedDelta.length : 0) : reader.readVarU32();
+            if (sameOrder && !decodedDelta) {
+                return undefined;
+            }
             const ts: Array<[string, number]> = new Array(count);
-            for (let i = 0; i < count; i++) {
-                ts[i] = [reader.readStringRef(), reader.readF64()];
+            if (hasBitset) {
+                const sentAt = innerMsg.sentAt as number;
+                const byteCount = (count + 7) >> 3;
+                const bits: number[] = new Array(byteCount);
+                for (let b = 0; b < byteCount; b++) {
+                    bits[b] = reader.readU8();
+                }
+                for (let i = 0; i < count; i++) {
+                    const uuid = sameOrder ? decodedDelta![i][0] : reader.readStringRef();
+                    const isSentAt = (bits[i >> 3] & (1 << (i & 7))) !== 0;
+                    ts[i] = [uuid, isSentAt ? sentAt : reader.readF64()];
+                }
+            } else {
+                for (let i = 0; i < count; i++) {
+                    const uuid = sameOrder ? decodedDelta![i][0] : reader.readStringRef();
+                    ts[i] = [uuid, reader.readF64()];
+                }
             }
             innerMsg.movementTimestamps = ts;
         }
         if (flags2 & FLAG2_HAS_MOVEMENT_SEQUENCES) {
-            const count = reader.readU16();
+            const seqMode = reader.readU8();
+            const sameOrder = (seqMode & (1 << 0)) !== 0;
+            const allU32 = (seqMode & (1 << 1)) !== 0;
+            const useDelta = (seqMode & (1 << 2)) !== 0;
+            const count = sameOrder ? (decodedDelta ? decodedDelta.length : 0) : reader.readVarU32();
+            if (sameOrder && !decodedDelta) {
+                return undefined;
+            }
             const seqs: Array<[string, number]> = new Array(count);
-            for (let i = 0; i < count; i++) {
-                seqs[i] = [reader.readStringRef(), reader.readF64()];
+            if (useDelta) {
+                const minSeq = reader.readVarU32();
+                for (let i = 0; i < count; i++) {
+                    const uuid = sameOrder ? decodedDelta![i][0] : reader.readStringRef();
+                    seqs[i] = [uuid, minSeq + reader.readVarU32()];
+                }
+            } else if (allU32) {
+                for (let i = 0; i < count; i++) {
+                    const uuid = sameOrder ? decodedDelta![i][0] : reader.readStringRef();
+                    seqs[i] = [uuid, reader.readVarU32()];
+                }
+            } else {
+                for (let i = 0; i < count; i++) {
+                    const uuid = sameOrder ? decodedDelta![i][0] : reader.readStringRef();
+                    seqs[i] = [uuid, reader.readF64()];
+                }
             }
             innerMsg.movementSequences = seqs;
+        }
+        if (flags2 & FLAG2_HAS_STATE_HASHES) {
+            const count = reader.readVarU32();
+            const allU32 = reader.readU8() !== 0;
+            const hashes: Array<[string, number]> = new Array(count);
+            for (let i = 0; i < count; i++) {
+                const uuid = reader.readStringRef();
+                hashes[i] = [uuid, allU32 ? reader.readU32() : reader.readF64()];
+            }
+            innerMsg.stateHashes = hashes;
         }
 
         commMsg.message = {

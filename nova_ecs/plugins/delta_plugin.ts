@@ -128,23 +128,33 @@ export class DeltaMaker {
         }
 
         // Immer draft property mutations do not emit component-map events.
-        // current() returns the original object for an unmodified draft.
+        // When tracking.dirty is false, deltaComponent.components already holds
+        // the exact set of tracked replicated components (any set/delete sets
+        // tracking.dirty = true via subscriptions).
         const deltaComponent = entity.components.get(DeltaComponent);
-        for (const [component, data] of entity.components) {
+        if (!deltaComponent) {
+            for (const component of entity.components.keys()) {
+                if (this.componentDeltas.has(component)) {
+                    tracking.dirty = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        const snapshots = deltaComponent.snapshots;
+        for (const [component, trackedData] of deltaComponent.components) {
             const deltaFuncs = this.componentDeltas.get(component);
             if (!deltaFuncs) {
                 continue;
             }
+            const data = entity.components.get(component);
+            if (!Object.is(trackedData, data)) {
+                tracking.dirty = true;
+                return true;
+            }
             if (deltaFuncs.snapshotValue) {
-                if (
-                    !deltaComponent
-                    || !deltaComponent.components.has(component)
-                    || !Object.is(deltaComponent.components.get(component), data)
-                ) {
-                    tracking.dirty = true;
-                    return true;
-                }
-                const baseline = deltaComponent.snapshots?.get(component);
+                const baseline = snapshots?.get(component);
                 if (
                     baseline === undefined
                     || (deltaFuncs.isSnapshotDirty
@@ -303,13 +313,15 @@ export class DeltaMaker {
 
         this.internalUpdates.add(entity);
         try {
-        const componentStates = new Map<string, unknown>();
-        const componentDeltas = new Map<string, unknown>();
+        let componentStates: Map<string, unknown> | undefined;
+        let componentDeltas: Map<string, unknown> | undefined;
 
-        if (!entity.components.has(DeltaComponent)) {
-            entity.components.set(DeltaComponent, { components: new Map() });
+        let deltaComponent = entity.components.get(DeltaComponent);
+        if (!deltaComponent) {
+            deltaComponent = { components: new Map() };
+            entity.components.set(DeltaComponent, deltaComponent);
         }
-        const deltaComponent = entity.components.get(DeltaComponent)!;
+        const trackedComponents = deltaComponent.components;
 
         for (const [component, data] of entity.components) {
             // Ignore unsupported components
@@ -318,9 +330,9 @@ export class DeltaMaker {
                 continue;
             }
 
-            const hasBaseline = deltaComponent.components.has(component);
+            const hasBaseline = trackedComponents.has(component);
             const matchesBaseline = hasBaseline
-                && Object.is(deltaComponent.components.get(component), data);
+                && Object.is(trackedComponents.get(component), data);
             if (matchesBaseline) {
                 // Use deltas for components we've already seen.
                 const { getDelta, deltaType, snapshotValue } = componentDeltaFuncs;
@@ -333,10 +345,11 @@ export class DeltaMaker {
                         : plainData;
                     const delta = getDelta(baseline, plainData, []);
                     if (delta !== undefined) {
+                        const encodedDelta = deltaType.encode(delta);
                         snapshots.set(component, snapshotValue(plainData));
-                        componentDeltas.set(
+                        (componentDeltas ??= new Map()).set(
                             component.name,
-                            deltaType.encode(delta),
+                            encodedDelta,
                         );
                     }
                 } else if (isDraft(data)) {
@@ -360,13 +373,18 @@ export class DeltaMaker {
 
                     const delta = getDelta(originalData, currentData, patches);
                     if (delta !== undefined) {
-                        componentDeltas.set(component.name,
-                            deltaType.encode(delta));
+                        const encodedDelta = deltaType.encode(delta);
+                        (componentDeltas ??= new Map()).set(
+                            component.name,
+                            encodedDelta,
+                        );
                     }
+                    trackedComponents.set(component, entity.components.get(component));
                 } else if (isDraftable(data)) {
                     // A draftable value can be plain after an inbound state
                     // replacement. Re-establish its object tracking baseline.
-                    this.installTrackingValue(entity, component, data);
+                    const installed = this.installTrackingValue(entity, component, data);
+                    trackedComponents.set(component, installed);
                 }
             } else {
                 // Use the full state for components we haven't seen before or which
@@ -376,9 +394,10 @@ export class DeltaMaker {
                     throw new Error(`Expected to have component type for ${component.name}`);
                 }
                 const currentData = isDraft(data) ? current(data) : data;
-                componentStates.set(
+                const encodedState = componentType.encode(currentData);
+                (componentStates ??= new Map()).set(
                     component.name,
-                    componentType.encode(currentData),
+                    encodedState,
                 );
                 if (componentDeltaFuncs.snapshotValue) {
                     const snapshots = deltaComponent.snapshots ??= new Map();
@@ -386,15 +405,18 @@ export class DeltaMaker {
                         component,
                         componentDeltaFuncs.snapshotValue(currentData),
                     );
-                    this.installTrackingValue(entity, component, currentData);
+                    const installed = this.installTrackingValue(entity, component, currentData);
+                    trackedComponents.set(component, installed);
                 } else if (isDraft(data)) {
                     this.finishAndInstall(
                         entity,
                         component,
                         data as Objectish,
                     );
+                    trackedComponents.set(component, entity.components.get(component));
                 } else {
-                    this.installTrackingValue(entity, component, data);
+                    const installed = this.installTrackingValue(entity, component, data);
+                    trackedComponents.set(component, installed);
                 }
             }
         }
@@ -402,37 +424,30 @@ export class DeltaMaker {
         // Only replicated components belong in the baseline. A server-only
         // marker such as NpcTrafficComponent would otherwise appear in
         // removeComponents, and clients warn "Missing component".
-        const removedComponents = new Set<string>();
-        for (const component of deltaComponent.components.keys()) {
+        let removedComponents: Set<string> | undefined;
+        for (const component of trackedComponents.keys()) {
             if (!entity.components.has(component)) {
-                removedComponents.add(component.name);
-            }
-        }
-        deltaComponent.components.clear();
-        for (const [component, data] of entity.components) {
-            if (this.componentDeltas.has(component)) {
-                deltaComponent.components.set(component, data);
+                (removedComponents ??= new Set()).add(component.name);
+                trackedComponents.delete(component);
+                deltaComponent.snapshots?.delete(component);
             }
         }
 
+        this.clearDirty(entity);
+        if (!componentStates && !componentDeltas && !removedComponents) {
+            return;
+        }
         const entityDelta: EntityDelta = {};
-        if (componentStates.size > 0) {
+        if (componentStates) {
             entityDelta.componentStates = componentStates;
         }
-        if (componentDeltas.size > 0) {
+        if (componentDeltas) {
             entityDelta.componentDeltas = componentDeltas;
         }
-        if (removedComponents.size > 0) {
+        if (removedComponents) {
             entityDelta.removeComponents = removedComponents;
         }
-
-        if (Object.keys(entityDelta).length > 0) {
-            // TODO: Encode this here???
-            this.clearDirty(entity);
-            return entityDelta;
-        }
-        this.clearDirty(entity);
-        return;
+        return entityDelta;
         } finally {
             this.internalUpdates.delete(entity);
         }

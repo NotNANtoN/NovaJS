@@ -11,33 +11,22 @@ export class GraphCycleError extends Error {}
 
 export function topologicalSortList(list: Sortable[]): Sortable[] {
     // Construct a graph with no edges.
-    const graph = new Map<Sortable, Set<Sortable>>(
-        list.map(val => [val, new Set()]));
-
-    // Create a map to look up edges by reference or by name.
-    const entries = new Map<Sortable | string, Sortable>(
-        [...[...graph.keys()].map(key => [key, key] as const)]);
+    const graph = new Map<Sortable, Set<Sortable>>();
+    for (let i = 0; i < list.length; i++) {
+        graph.set(list[i], new Set());
+    }
 
     // Add all edges to the graph. Store directed edges from node A to B on node B.
-    // Include the sortable itself and its name as mapping to the sortable
     for (const [sortable, incomingEdges] of graph) {
-        // Add incoming edges to sortables that this sortable runs before.
         for (const before of sortable.before) {
-            const beforeSortable = entries.get(before);
-            if (beforeSortable) {
-                const incomingBeforeEdges = graph.get(beforeSortable);
-                // Ignore if the referenced node is not present in the graph.
-                // This is fine because if it's not in the graph, then we can't
-                // accidentally violate one of its order requirements.
-                incomingBeforeEdges?.add(sortable)
+            const incomingBeforeEdges = graph.get(before);
+            if (incomingBeforeEdges) {
+                incomingBeforeEdges.add(sortable);
             }
         }
-
-        // Add incoming edges to this sortable from the sortables that it runs after.
         for (const after of sortable.after) {
-            const afterSortable = entries.get(after);
-            if (afterSortable) {
-                incomingEdges.add(afterSortable);
+            if (graph.has(after)) {
+                incomingEdges.add(after);
             }
         }
     }
@@ -49,59 +38,37 @@ export function topologicalSortList(list: Sortable[]): Sortable[] {
  * Topologically sort a directed graph stored as a map from nodes to incoming edges.
  */
 export function topologicalSort<T>(graph: Map<T, Set<T>>): T[] {
-    if (graph.size == 0){
+    if (graph.size === 0) {
         return [];
     }
-    const domain = new Set<T>(graph.keys());
-    const nonleafs = new Set<T>();
-    const placed = new Set<T>();
-    const remaining = new Set<T>();
-    const result:T[] = [];
-    for (let [k,v] of graph.entries()){
-        if (setDifference(setIntersection(v,domain),placed).size == 0){
-            result.push(k);
-            placed.add(k);
-        }else{
-            remaining.add(k);
-        }
-        for (let n of v){
-            if (domain.has(n)){
-                nonleafs.add(n)
-            }
-        }
-    }
-    if (result.length == 0){
-        const cyclicPart = trimToCyclic(graph);
-        throw new GraphCycleError("Graph has no roots (contains cycles)\n"+graphListString(cyclicPart));
-    }
-    if (remaining.size == 0){
-        return result;
-    }
-    //find start set for depth-first-search
-    const leafs = setDifference(remaining, nonleafs);
-    if (leafs.size == 0){
-        const cyclicPart = trimToCyclic(graph);
-        throw new GraphCycleError("Graph has no leaves (contains cycles)\n"+graphListString(cyclicPart));
-    }
-    function dfs(c:Set<T>,ancestors:Set<T>){
-        for (let n of c) {
-            if (domain.has(n)){
-                if (ancestors.has(n)){
+    // 0 = unvisited, 1 = visiting (on stack), 2 = placed
+    const state = new Map<T, number>();
+    const result: T[] = [];
+
+    const visit = (node: T) => {
+        state.set(node, 1);
+        const deps = graph.get(node);
+        if (deps && deps.size > 0) {
+            for (const dep of deps) {
+                if (!graph.has(dep)) continue;
+                const depState = state.get(dep) ?? 0;
+                if (depState === 2) continue;
+                if (depState === 1) {
                     const cyclicPart = trimToCyclic(graph);
-                    throw new GraphCycleError("Graph contains cycle\n"+graphListString(cyclicPart));
+                    throw new GraphCycleError("Graph contains cycle\n" + graphListString(cyclicPart));
                 }
-                ancestors.add(n);
-                const next = graph.get(n);
-                if (next) {
-                    dfs(setDifference(next,placed),ancestors);
-                }
-                ancestors.delete(n);
-                result.push(n);
-                placed.add(n);
+                visit(dep);
             }
         }
+        state.set(node, 2);
+        result.push(node);
+    };
+
+    for (const node of graph.keys()) {
+        if ((state.get(node) ?? 0) === 0) {
+            visit(node);
+        }
     }
-    dfs(leafs,new Set<T>());
     return result;
 }
 

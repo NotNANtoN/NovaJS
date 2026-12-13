@@ -6,6 +6,7 @@ import { TimeResource } from "nova_ecs/plugins/time_plugin";
 import { Query } from "nova_ecs/query";
 import { Resource } from "nova_ecs/resource";
 import { System } from "nova_ecs/system";
+import { SingletonComponent } from "nova_ecs/world";
 import * as PIXI from "pixi.js";
 import { EcsControlEvent } from "../nova_plugin/controls_plugin";
 import { HiredEscortComponent } from "../nova_plugin/escort_plugin";
@@ -316,7 +317,7 @@ const OreQuery = new Query([
 export const SmallMapControlSystem = new System({
     name: "SmallMapControlSystem",
     events: [EcsControlEvent],
-    args: [EcsControlEvent, SmallMapResource] as const,
+    args: [EcsControlEvent, SmallMapResource, SingletonComponent] as const,
     step(events, smallMap) {
         for (const event of events) {
             if (event.action === "smallMap" && event.state === "start") {

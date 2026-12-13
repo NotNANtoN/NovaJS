@@ -267,6 +267,92 @@ function ownerOf(entity: Entity): string | undefined {
     return entity.components.get(MultiplayerData)?.owner;
 }
 
+function encodeEntityDeltaFast(delta: EntityDelta): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    if (delta.componentStates !== undefined) {
+        out.componentStates = Array.from(delta.componentStates.entries());
+    }
+    if (delta.componentDeltas !== undefined) {
+        out.componentDeltas = Array.from(delta.componentDeltas.entries());
+    }
+    if (delta.removeComponents !== undefined) {
+        out.removeComponents = Array.from(delta.removeComponents);
+    }
+    return out;
+}
+
+function encodeMovementCommandFast(cmd: MovementCommand): Record<string, unknown> {
+    return {
+        seq: cmd.seq,
+        dtMs: cmd.dtMs,
+        accelerating: cmd.accelerating,
+        turning: cmd.turning,
+        turnBack: cmd.turnBack,
+        turnTo: cmd.turnTo instanceof Object && 'angle' in cmd.turnTo
+            ? { angle: cmd.turnTo.angle }
+            : cmd.turnTo,
+    };
+}
+
+function encodeMessageFast(message: Message, sentAt: number): Record<string, unknown> {
+    const out: Record<string, unknown> = { sentAt };
+    if (message.delta !== undefined) {
+        const entries: Array<[string, Record<string, unknown>]> = [];
+        for (const [uuid, ed] of message.delta) {
+            entries.push([uuid, encodeEntityDeltaFast(ed)]);
+        }
+        out.delta = entries;
+    }
+    if (message.state !== undefined) {
+        const entries: Array<[string, unknown]> = [];
+        for (const [uuid, enc] of message.state) {
+            entries.push([uuid, EncodedEntity.encode(enc)]);
+        }
+        out.state = entries;
+    }
+    if (message.clockProbe !== undefined) out.clockProbe = message.clockProbe;
+    if (message.clockReply !== undefined) out.clockReply = message.clockReply;
+    if (message.movementTimestamps !== undefined) {
+        out.movementTimestamps = Array.from(message.movementTimestamps.entries());
+    }
+    if (message.movementSequences !== undefined) {
+        out.movementSequences = Array.from(message.movementSequences.entries());
+    }
+    if (message.requestState !== undefined) {
+        out.requestState = {
+            uuids: Array.from(message.requestState.uuids),
+            invert: message.requestState.invert,
+        };
+    }
+    if (message.remove !== undefined) out.remove = message.remove;
+    if (message.ownedUuids !== undefined) out.ownedUuids = message.ownedUuids;
+    if (message.admins !== undefined) out.admins = Array.from(message.admins);
+    if (message.peers !== undefined) out.peers = Array.from(message.peers);
+    if (message.chat !== undefined) out.chat = message.chat;
+    if (message.stateHashes !== undefined) {
+        out.stateHashes = Array.from(message.stateHashes.entries());
+    }
+    if (message.inputs !== undefined) {
+        const entries: Array<[string, Record<string, unknown>[]]> = [];
+        for (const [uuid, cmds] of message.inputs) {
+            const encodedCmds = new Array<Record<string, unknown>>(cmds.length);
+            for (let i = 0; i < cmds.length; i++) {
+                encodedCmds[i] = encodeMovementCommandFast(cmds[i]);
+            }
+            entries.push([uuid, encodedCmds]);
+        }
+        out.inputs = entries;
+    }
+    if (message.inputAcks !== undefined) {
+        const entries: Array<[string, { seq: number; state: unknown }]> = [];
+        for (const [uuid, ack] of message.inputAcks) {
+            entries.push([uuid, { seq: ack.seq, state: MovementState.encode(ack.state) }]);
+        }
+        out.inputAcks = entries;
+    }
+    return out;
+}
+
 /**
  * Entities relevant to each peer, computed in one pass over the world.
  * `previous` supplies the hysteresis: an entity a peer already has uses the
@@ -277,27 +363,32 @@ export function computeInterest(
     peers: Iterable<string>,
     previous: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
 ): Map<string, Set<string>> {
-    const peerList = [...peers];
-    const centresByPeer = new Map<string, MovementState[]>(
-        peerList.map(peer => [peer, []]));
+    const centresByPeer = new Map<string, MovementState[]>();
+    for (const peer of peers) {
+        centresByPeer.set(peer, []);
+    }
+    if (centresByPeer.size === 0) {
+        return new Map();
+    }
     for (const { entity } of entityMap.values()) {
         const owner = ownerOf(entity);
-        const centres = owner === undefined
-            ? undefined : centresByPeer.get(owner);
+        if (owner === undefined) continue;
+        const centres = centresByPeer.get(owner);
+        if (!centres) continue;
         const movement = entity.components.get(MovementStateComponent);
-        if (centres && movement) {
+        if (movement) {
             centres.push(movement);
         }
     }
     const result = new Map<string, Set<string>>();
-    for (const peer of peerList) {
-        const centres = centresByPeer.get(peer)!;
+    for (const [peer, centres] of centresByPeer) {
         if (centres.length === 0) {
             result.set(peer, new Set(entityMap.keys()));
             continue;
         }
         const known = previous.get(peer);
         const interested = new Set<string>();
+        const centreCount = centres.length;
         for (const [uuid, { entity }] of entityMap) {
             if (ownerOf(entity) === peer
                 || entity.components.has(AlwaysRelevantComponent)) {
@@ -312,8 +403,11 @@ export function computeInterest(
             const radius = known?.has(uuid)
                 ? MULTIPLAYER_INTEREST_EXIT_RADIUS
                 : MULTIPLAYER_INTEREST_RADIUS;
-            for (const centre of centres) {
-                if (positionsWithinInterest(centre, movement, radius)) {
+            const mx = movement.position.x;
+            const my = movement.position.y;
+            for (let i = 0; i < centreCount; i++) {
+                const cp = centres[i].position;
+                if (coordsWithinRadius(cp.x, cp.y, mx, my, radius)) {
                     interested.add(uuid);
                     break;
                 }
@@ -725,7 +819,73 @@ function filterEncodedEntity(
     };
 }
 
+function roundQuantum(value: number, quantum: number): number {
+    if (!Number.isFinite(value)) {
+        return value;
+    }
+    const rounded = Math.round(value / quantum) * quantum;
+    return Object.is(rounded, -0) ? 0 : rounded;
+}
+
 function quantizeEncodedMovement(value: unknown): unknown {
+    if (typeof value === 'object' && value !== null) {
+        const raw = value as Record<string, any>;
+        const pos = raw.position;
+        const vel = raw.velocity;
+        const rot = raw.rotation;
+        if (
+            typeof pos === 'object' && pos !== null
+            && typeof pos.x === 'number' && typeof pos.y === 'number'
+            && typeof vel === 'object' && vel !== null
+            && typeof vel.x === 'number' && typeof vel.y === 'number'
+            && typeof rot === 'object' && rot !== null
+            && typeof rot.angle === 'number'
+            && typeof raw.turning === 'number'
+            && typeof raw.turnBack === 'boolean'
+            && typeof raw.accelerating === 'number'
+        ) {
+            const out: Record<string, unknown> = {
+                position: {
+                    x: roundQuantum(pos.x, 0.25),
+                    y: roundQuantum(pos.y, 0.25),
+                },
+                velocity: {
+                    x: roundQuantum(vel.x, 0.1),
+                    y: roundQuantum(vel.y, 0.1),
+                },
+                rotation: {
+                    angle: roundQuantum(rot.angle, 0.001),
+                },
+                turning: raw.turning,
+                turnBack: raw.turnBack,
+                accelerating: raw.accelerating,
+            };
+            if ('turnTo' in raw && raw.turnTo !== undefined) {
+                const tt = raw.turnTo;
+                if (tt !== null && typeof tt === 'object' && typeof tt.angle === 'number') {
+                    out.turnTo = { angle: roundQuantum(tt.angle, 0.001) };
+                } else if (tt === null || typeof tt === 'string') {
+                    out.turnTo = tt;
+                } else {
+                    const decoded = MovementState.decode(value);
+                    return isLeft(decoded)
+                        ? value
+                        : MovementState.encode(quantizeMovementState(decoded.right));
+                }
+            }
+            if ('targetSpeed' in raw && raw.targetSpeed !== undefined) {
+                if (typeof raw.targetSpeed === 'number') {
+                    out.targetSpeed = roundQuantum(raw.targetSpeed, 0.1);
+                } else {
+                    const decoded = MovementState.decode(value);
+                    return isLeft(decoded)
+                        ? value
+                        : MovementState.encode(quantizeMovementState(decoded.right));
+                }
+            }
+            return out;
+        }
+    }
     const decoded = MovementState.decode(value);
     return isLeft(decoded)
         ? value
@@ -755,40 +915,38 @@ function owningClientDelta(
     entity: Entity,
     serializer: Serializer,
 ): EntityDelta | undefined {
-    const componentStates = new Map(
-        [...entityDelta.componentStates ?? []]
-            .filter(([name]) => relaysOwnerEditVerbatim(name)),
-    );
-    const componentDeltas = new Map(
-        [...entityDelta.componentDeltas ?? []]
-            .filter(([name]) => relaysOwnerEditVerbatim(name)),
-    );
-    const removeComponents = new Set(
-        [...entityDelta.removeComponents ?? []]
-            .filter(name => relaysOwnerEditVerbatim(name)),
-    );
-    const filtered: EntityDelta = {};
-    if (componentStates.size > 0) {
-        filtered.componentStates = componentStates;
+    let componentStates: Map<string, unknown> | undefined;
+    if (entityDelta.componentStates) {
+        for (const [name, value] of entityDelta.componentStates) {
+            if (relaysOwnerEditVerbatim(name)) {
+                (componentStates ??= new Map()).set(name, value);
+            }
+        }
     }
-    if (componentDeltas.size > 0) {
-        filtered.componentDeltas = componentDeltas;
+    let componentDeltas: Map<string, unknown> | undefined;
+    if (entityDelta.componentDeltas) {
+        for (const [name, value] of entityDelta.componentDeltas) {
+            if (relaysOwnerEditVerbatim(name)) {
+                (componentDeltas ??= new Map()).set(name, value);
+            }
+        }
     }
-    if (removeComponents.size > 0) {
-        filtered.removeComponents = removeComponents;
+    let removeComponents: Set<string> | undefined;
+    if (entityDelta.removeComponents) {
+        for (const name of entityDelta.removeComponents) {
+            if (relaysOwnerEditVerbatim(name)) {
+                (removeComponents ??= new Set()).add(name);
+            }
+        }
     }
 
-    const changedNames = new Set([
-        ...entityDelta.componentStates?.keys() ?? [],
-        ...entityDelta.componentDeltas?.keys() ?? [],
-    ]);
-    for (const componentName of changedNames) {
+    const maybeRelaySnapshot = (componentName: string) => {
         if (!policyFor(componentName).relayOwnerChanges) {
-            continue;
+            return;
         }
         const component = serializer.componentsByName.get(componentName);
         if (!component || !entity.components.has(component)) {
-            continue;
+            return;
         }
         const encoded = encodeComponentSnapshot(
             serializer,
@@ -796,14 +954,30 @@ function owningClientDelta(
             entity.components.get(component),
         );
         if (encoded === undefined) {
-            continue;
+            return;
         }
-        if (!filtered.componentStates) {
-            filtered.componentStates = new Map();
+        (componentStates ??= new Map()).set(componentName, encoded);
+    };
+    if (entityDelta.componentStates) {
+        for (const componentName of entityDelta.componentStates.keys()) {
+            maybeRelaySnapshot(componentName);
         }
-        filtered.componentStates.set(componentName, encoded);
     }
-    return Object.keys(filtered).length > 0 ? filtered : undefined;
+    if (entityDelta.componentDeltas) {
+        for (const componentName of entityDelta.componentDeltas.keys()) {
+            if (!entityDelta.componentStates?.has(componentName)) {
+                maybeRelaySnapshot(componentName);
+            }
+        }
+    }
+    if (!componentStates && !componentDeltas && !removeComponents) {
+        return undefined;
+    }
+    const filtered: EntityDelta = {};
+    if (componentStates) filtered.componentStates = componentStates;
+    if (componentDeltas) filtered.componentDeltas = componentDeltas;
+    if (removeComponents) filtered.removeComponents = removeComponents;
+    return filtered;
 }
 
 function mergeEntityDeltas(
@@ -811,26 +985,38 @@ function mergeEntityDeltas(
     second: EntityDelta,
 ): EntityDelta {
     const merged: EntityDelta = {};
-    const componentStates = new Map([
-        ...(first.componentStates ?? []),
-        ...(second.componentStates ?? []),
-    ]);
-    const componentDeltas = new Map([
-        ...(first.componentDeltas ?? []),
-        ...(second.componentDeltas ?? []),
-    ]);
-    const removeComponents = new Set([
-        ...(first.removeComponents ?? []),
-        ...(second.removeComponents ?? []),
-    ]);
-    if (componentStates.size > 0) {
-        merged.componentStates = componentStates;
+    if (first.componentStates || second.componentStates) {
+        const componentStates = new Map<string, unknown>(first.componentStates);
+        if (second.componentStates) {
+            for (const [k, v] of second.componentStates) {
+                componentStates.set(k, v);
+            }
+        }
+        if (componentStates.size > 0) {
+            merged.componentStates = componentStates;
+        }
     }
-    if (componentDeltas.size > 0) {
-        merged.componentDeltas = componentDeltas;
+    if (first.componentDeltas || second.componentDeltas) {
+        const componentDeltas = new Map<string, unknown>(first.componentDeltas);
+        if (second.componentDeltas) {
+            for (const [k, v] of second.componentDeltas) {
+                componentDeltas.set(k, v);
+            }
+        }
+        if (componentDeltas.size > 0) {
+            merged.componentDeltas = componentDeltas;
+        }
     }
-    if (removeComponents.size > 0) {
-        merged.removeComponents = removeComponents;
+    if (first.removeComponents || second.removeComponents) {
+        const removeComponents = new Set<string>(first.removeComponents);
+        if (second.removeComponents) {
+            for (const k of second.removeComponents) {
+                removeComponents.add(k);
+            }
+        }
+        if (removeComponents.size > 0) {
+            merged.removeComponents = removeComponents;
+        }
     }
     return merged;
 }
@@ -884,22 +1070,8 @@ function separateMovementSnapshot(
         }
     }
 
-    const componentStates = new Map(entityDelta.componentStates ?? []);
-    const componentDeltas = new Map(entityDelta.componentDeltas ?? []);
-    componentStates.delete(MovementStateComponent.name);
-    componentDeltas.delete(MovementStateComponent.name);
-    const filtered: EntityDelta = {};
-    if (componentStates.size > 0) {
-        filtered.componentStates = componentStates;
-    }
-    if (componentDeltas.size > 0) {
-        filtered.componentDeltas = componentDeltas;
-    }
-    if (entityDelta.removeComponents?.size) {
-        filtered.removeComponents = entityDelta.removeComponents;
-    }
     return {
-        delta: Object.keys(filtered).length > 0 ? filtered : undefined,
+        delta: withoutMovement(entityDelta),
         movement,
     };
 }
@@ -910,35 +1082,43 @@ function filterOutboundDelta(
     isAdmin: boolean,
     owner: string,
 ): EntityDelta | undefined {
-    const componentStates = new Map(
-        [...entityDelta.componentStates ?? []]
-            .filter(([name]) => canSendOutbound(name, localUuid, isAdmin, owner))
-            .map(([name, value]) => [
-                name,
-                name === MovementStateComponent.name
-                    ? quantizeEncodedMovement(value)
-                    : value,
-            ] as [string, unknown]),
-    );
-    const componentDeltas = new Map(
-        [...entityDelta.componentDeltas ?? []]
-            .filter(([name]) => canSendOutbound(name, localUuid, isAdmin, owner)),
-    );
-    const removeComponents = new Set(
-        [...entityDelta.removeComponents ?? []]
-            .filter(name => canSendOutbound(name, localUuid, isAdmin, owner)),
-    );
+    let componentStates: Map<string, unknown> | undefined;
+    if (entityDelta.componentStates) {
+        for (const [name, value] of entityDelta.componentStates) {
+            if (canSendOutbound(name, localUuid, isAdmin, owner)) {
+                (componentStates ??= new Map()).set(
+                    name,
+                    name === MovementStateComponent.name
+                        ? quantizeEncodedMovement(value)
+                        : value,
+                );
+            }
+        }
+    }
+    let componentDeltas: Map<string, unknown> | undefined;
+    if (entityDelta.componentDeltas) {
+        for (const [name, value] of entityDelta.componentDeltas) {
+            if (canSendOutbound(name, localUuid, isAdmin, owner)) {
+                (componentDeltas ??= new Map()).set(name, value);
+            }
+        }
+    }
+    let removeComponents: Set<string> | undefined;
+    if (entityDelta.removeComponents) {
+        for (const name of entityDelta.removeComponents) {
+            if (canSendOutbound(name, localUuid, isAdmin, owner)) {
+                (removeComponents ??= new Set()).add(name);
+            }
+        }
+    }
+    if (!componentStates && !componentDeltas && !removeComponents) {
+        return undefined;
+    }
     const filtered: EntityDelta = {};
-    if (componentStates.size > 0) {
-        filtered.componentStates = componentStates;
-    }
-    if (componentDeltas.size > 0) {
-        filtered.componentDeltas = componentDeltas;
-    }
-    if (removeComponents.size > 0) {
-        filtered.removeComponents = removeComponents;
-    }
-    return Object.keys(filtered).length > 0 ? filtered : undefined;
+    if (componentStates) filtered.componentStates = componentStates;
+    if (componentDeltas) filtered.componentDeltas = componentDeltas;
+    if (removeComponents) filtered.removeComponents = removeComponents;
+    return filtered;
 }
 
 function sanitizeInboundEntity(
@@ -1010,17 +1190,41 @@ function mergeInboundState(
 }
 
 function withoutMovement(entityDelta: EntityDelta): EntityDelta | undefined {
-    const componentStates = new Map(entityDelta.componentStates ?? []);
-    const componentDeltas = new Map(entityDelta.componentDeltas ?? []);
-    componentStates.delete(MovementStateComponent.name);
-    componentDeltas.delete(MovementStateComponent.name);
-    const filtered: EntityDelta = {};
-    if (componentStates.size > 0) filtered.componentStates = componentStates;
-    if (componentDeltas.size > 0) filtered.componentDeltas = componentDeltas;
-    if (entityDelta.removeComponents?.size) {
-        filtered.removeComponents = entityDelta.removeComponents;
+    const states = entityDelta.componentStates;
+    const deltas = entityDelta.componentDeltas;
+    const removes = entityDelta.removeComponents;
+    const hasStateMove = states?.has(MovementStateComponent.name) ?? false;
+    const hasDeltaMove = deltas?.has(MovementStateComponent.name) ?? false;
+    if (!hasStateMove && !hasDeltaMove) {
+        return entityDelta;
     }
-    return Object.keys(filtered).length > 0 ? filtered : undefined;
+    let componentStates: Map<string, unknown> | undefined;
+    if (states) {
+        if (!hasStateMove) {
+            if (states.size > 0) componentStates = states;
+        } else if (states.size > 1) {
+            componentStates = new Map(states);
+            componentStates.delete(MovementStateComponent.name);
+        }
+    }
+    let componentDeltas: Map<string, unknown> | undefined;
+    if (deltas) {
+        if (!hasDeltaMove) {
+            if (deltas.size > 0) componentDeltas = deltas;
+        } else if (deltas.size > 1) {
+            componentDeltas = new Map(deltas);
+            componentDeltas.delete(MovementStateComponent.name);
+        }
+    }
+    const removeComponents = removes && removes.size > 0 ? removes : undefined;
+    if (!componentStates && !componentDeltas && !removeComponents) {
+        return undefined;
+    }
+    const filtered: EntityDelta = {};
+    if (componentStates) filtered.componentStates = componentStates;
+    if (componentDeltas) filtered.componentDeltas = componentDeltas;
+    if (removeComponents) filtered.removeComponents = removeComponents;
+    return filtered;
 }
 
 export function multiplayer(communicator: Communicator,
@@ -2162,15 +2366,17 @@ export function multiplayer(communicator: Communicator,
 
             function sendMessage(message: Message,
                 destination?: string | Set<string>) {
-                communicator.sendMessage(Message.encode({
-                    ...message,
-                    sentAt: localTime,
-                }), destination);
+                communicator.sendMessage(
+                    encodeMessageFast(message, localTime),
+                    destination,
+                );
             }
 
-            const entityMap = new Map(query.map(([uuid, entity, data]) =>
-                [uuid, { entity, data }]));
-            const entityUuids = new Set(entityMap.keys());
+            const entityMap = new Map<string, { entity: Entity; data: { owner: string } }>();
+            for (let i = 0; i < query.length; i++) {
+                const row = query[i];
+                entityMap.set(row[0], { entity: row[1], data: row[2] });
+            }
 
             function encodeReplicatedEntity(
                 entity: Entity,
@@ -2181,61 +2387,58 @@ export function multiplayer(communicator: Communicator,
                     serializer, entity, uuid, owner, comms.uuid!, isAdmin);
             }
 
-            const currentOwners = new Map([...entityMap].map(([uuid, val]) =>
-                [uuid, val.entity.components.get(MultiplayerData)!.owner]));
-            const entityOwners = new Map([
-                ...currentOwners,
-                ...comms.lastEntities,
-            ]);
-
-            // Entities added by us in the current step. `entityUuids` is a
-            // snapshot taken before inbound messages were applied, so an
-            // entity that a peer removed during this same step is still
-            // listed here while already gone from `entityMap`. Announcing it
-            // would describe an entity that no longer exists.
-            const addedEntities = setDifference(entityUuids,
-                new Set([...comms.lastEntities.keys(), ...added.keys(),
-                    ...removed]));
-            // Entities removed by us in the current step
-            const removedEntities = setDifference(
-                new Set([...comms.lastEntities.keys()]),
-                new Set([...entityUuids, ...removed]));
-            for (const uuid of removedEntities) {
-                clearMovementLifecycle(uuid);
+            const prevEntities = comms.lastEntities;
+            // Entities added by us in the current step.
+            const addedEntities: string[] = [];
+            for (const uuid of entityMap.keys()) {
+                if (!prevEntities.has(uuid) && !added.has(uuid) && !removed.has(uuid)) {
+                    addedEntities.push(uuid);
+                }
             }
-            // Update the set of last seen entities.
-            comms.lastEntities = new Map([
-                ...currentOwners,
-                ...added,
-            ]);
+            // Entities removed by us in the current step.
+            const remove: string[] = [];
+            for (const [uuid, prevOwner] of prevEntities) {
+                if (!entityMap.has(uuid) && !removed.has(uuid)) {
+                    clearMovementLifecycle(uuid);
+                    if (prevOwner === comms.uuid || isAdmin) {
+                        remove.push(uuid);
+                    }
+                }
+            }
+            // Update the set of last seen entities in-place.
+            const nextLastEntities = new Map<string, string>();
+            for (const [uuid, val] of entityMap) {
+                nextLastEntities.set(uuid, val.entity.components.get(MultiplayerData)!.owner);
+            }
+            for (const [uuid, owner] of added) {
+                nextLastEntities.set(uuid, owner);
+            }
+            comms.lastEntities = nextLastEntities;
 
             // A client can send more than one packet before this world steps.
             // Serialize relayed full states after all packets are applied so
             // a shared sequence cannot pair an old state with a newer delta.
-            for (const uuid of [...relayedStates.keys()]) {
-                const entry = entityMap.get(uuid);
-                if (!entry) {
-                    relayedStates.delete(uuid);
-                    continue;
+            if (relayedStates.size > 0) {
+                for (const uuid of [...relayedStates.keys()]) {
+                    const entry = entityMap.get(uuid);
+                    if (!entry) {
+                        relayedStates.delete(uuid);
+                        continue;
+                    }
+                    relayedStates.set(uuid, encodeReplicatedEntity(
+                        entry.entity, uuid, entry.data.owner));
                 }
-                relayedStates.set(uuid, encodeReplicatedEntity(
-                    entry.entity, uuid, entry.data.owner));
             }
 
             const delta = new Map<string, EntityDelta>(relayedDeltas);
             const state = new Map<string, EncodedEntity>(relayedStates);
             let ownedUuids: string[] = [];
-            const remove = [...removedEntities].filter(entityUuid =>
-                entityOwners.get(entityUuid) === comms.uuid || isAdmin);
 
             // Send states for new entities
-            for (const uuid of addedEntities) {
+            for (let i = 0; i < addedEntities.length; i++) {
+                const uuid = addedEntities[i];
                 const val = entityMap.get(uuid);
                 if (!val) {
-                    // This runs inside world.step(), so throwing would abort
-                    // the rest of the frame and stall the game outright. An
-                    // entity that disappeared mid-step simply has nothing to
-                    // announce.
                     warn(`No entity to announce for ${uuid}`);
                     continue;
                 }
@@ -2259,28 +2462,26 @@ export function multiplayer(communicator: Communicator,
             // Get deltas and create drafts 
             const ownedEntities = new Set<Entity>();
             const inputs = new Map<string, MovementCommand[]>();
-            const playerCentres: Array<{ x: number; y: number }> = [];
+            const playerCentresX: number[] = [];
+            const playerCentresY: number[] = [];
             if (isAdmin) {
                 for (const { entity, data: multiplayerData } of entityMap.values()) {
                     if (multiplayerData.owner !== comms.uuid) {
                         const m = entity.components.get(MovementStateComponent);
-                        if (m) playerCentres.push({ x: m.position.x, y: m.position.y });
+                        if (m) {
+                            playerCentresX.push(m.position.x);
+                            playerCentresY.push(m.position.y);
+                        }
                     }
                 }
             }
+            const playerCentreCount = playerCentresX.length;
             for (const [uuid, { entity, data: multiplayerData }] of entityMap) {
                 if (entityMap.get(uuid)?.entity !== entity) {
-                    // A full-state replacement may have untracked and
-                    // replaced this entity earlier in this same step.
                     continue;
                 }
                 const owner = multiplayerData.owner;
                 if (owner === comms.uuid) {
-                    // Interpolated presentation replaces local integration
-                    // entirely. Once this peer owns the entity it must
-                    // simulate its own movement, so a snapshot buffer left
-                    // over from when the server owned it would freeze the
-                    // ship between stale 10 Hz samples.
                     entity.components.delete(
                         RemoteMovementPresentationComponent);
                 }
@@ -2329,11 +2530,11 @@ export function multiplayer(communicator: Communicator,
                         }
                     }
                 }
-                const predicted = predictions.get(uuid)?.entity === entity
-                    ? predictions.get(uuid)!.prediction
+                const predRecord = predictions.get(uuid);
+                const predicted = predRecord?.entity === entity
+                    ? predRecord.prediction
                     : undefined;
                 if (predicted) {
-                    // The server authors this pose from our commands.
                     entityDelta = entityDelta && withoutMovement(entityDelta);
                     if (localTime - lastInputSendAt >= INPUT_SEND_INTERVAL_MS) {
                         const commands = predicted.takeOutbox();
@@ -2356,18 +2557,22 @@ export function multiplayer(communicator: Communicator,
 
                 const lastSnapshot = lastMovementSnapshotAt.get(uuid);
                 const lastWire = lastMovementWireState.get(uuid);
-                // Relay input-driven control edges at once, as the owner
-                // itself does on the pose path.
                 const controlEdge = inputDriven && movement !== undefined
                     && lastWire !== undefined && controlsDiffer(lastWire, movement);
-                // A final stop/teleport also needs a snapshot. Testing only the
-                // new velocity would leave observers extrapolating the old one.
-                const entitySnapshotIntervalMs = (isAdmin && (inputDriven
-                    || (movement !== undefined && playerCentres.some(
-                        centre => coordsWithinRadius(
-                            centre.x, centre.y, movement.position.x, movement.position.y, NEARBY_SNAPSHOT_RADIUS,
-                        ),
-                    ))))
+                let nearPlayer = false;
+                if (isAdmin && !inputDriven && movement !== undefined && playerCentreCount > 0) {
+                    const mx = movement.position.x;
+                    const my = movement.position.y;
+                    for (let c = 0; c < playerCentreCount; c++) {
+                        if (coordsWithinRadius(
+                            playerCentresX[c], playerCentresY[c], mx, my, NEARBY_SNAPSHOT_RADIUS,
+                        )) {
+                            nearPlayer = true;
+                            break;
+                        }
+                    }
+                }
+                const entitySnapshotIntervalMs = (isAdmin && (inputDriven || nearPlayer))
                     ? NEARBY_MOVEMENT_SNAPSHOT_INTERVAL_MS
                     : movementSnapshotIntervalMs;
                 const periodicSnapshotDue = movement !== undefined
@@ -2387,9 +2592,6 @@ export function multiplayer(communicator: Communicator,
                         || quantizedMovementDelta(previous, movement)
                             !== undefined;
                     if (changed) {
-                        // Send a complete pose, not a partial delta. A
-                        // velocity-only server mutation (knockback) must not
-                        // survive once the owner publishes again.
                         const snapshotDelta: EntityDelta = {
                             componentStates: new Map([[
                                 MovementStateComponent.name,
@@ -2419,30 +2621,36 @@ export function multiplayer(communicator: Communicator,
 
             const inputAcksByOwner = new DefaultMap<string, Map<string, InputAck>>(
                 () => new Map());
-            for (const [uuid, record] of [...inputQueues]) {
-                const entry = entityMap.get(uuid);
-                if (!isAdmin || !entry || entry.entity !== record.entity) {
-                    endServerInputMode(uuid);
-                    continue;
+            if (inputQueues.size > 0) {
+                for (const [uuid, record] of [...inputQueues]) {
+                    const entry = entityMap.get(uuid);
+                    if (!isAdmin || !entry || entry.entity !== record.entity) {
+                        endServerInputMode(uuid);
+                        continue;
+                    }
+                    if (!record.queue.processedAny
+                        || localTime - record.lastAckAt < INPUT_ACK_INTERVAL_MS - 0.001) {
+                        continue;
+                    }
+                    const movement = entry.entity.components.get(MovementStateComponent);
+                    if (!movement) continue;
+                    const owner = ownerOf(entry.entity);
+                    if (!owner) continue;
+                    record.lastAckAt = localTime;
+                    inputAcksByOwner.get(owner).set(uuid, {
+                        seq: record.queue.lastProcessedSeq,
+                        state: copyMovementState(
+                            isDraft(movement) ? current(movement) : movement),
+                    });
                 }
-                if (!record.queue.processedAny
-                    || localTime - record.lastAckAt < INPUT_ACK_INTERVAL_MS - 0.001) {
-                    continue;
-                }
-                const movement = entry.entity.components.get(MovementStateComponent);
-                if (!movement) continue;
-                const owner = ownerOf(entry.entity);
-                if (!owner) continue;
-                record.lastAckAt = localTime;
-                inputAcksByOwner.get(owner).set(uuid, {
-                    seq: record.queue.lastProcessedSeq,
-                    state: copyMovementState(
-                        isDraft(movement) ? current(movement) : movement),
-                });
             }
 
-            const outboundChat = [...(comms.outboundChat ?? []), ...relayedChat];
-            comms.outboundChat = [];
+            const outboundChat = relayedChat.length > 0 || (comms.outboundChat?.length ?? 0) > 0
+                ? [...(comms.outboundChat ?? []), ...relayedChat]
+                : [];
+            if (comms.outboundChat && comms.outboundChat.length > 0) {
+                comms.outboundChat = [];
+            }
 
             const changes: Message = {};
 
@@ -2479,94 +2687,132 @@ export function multiplayer(communicator: Communicator,
                 send = true;
             }
 
-            const interestByPeer = isAdmin
-                ? computeInterest(entityMap,
-                    [...communicator.peers.current.value]
-                        .filter(peer => peer !== comms.uuid),
-                    interestedEntitiesByPeer)
+            const remotePeers: string[] = [];
+            if (isAdmin) {
+                for (const p of communicator.peers.current.value) {
+                    if (p !== comms.uuid) remotePeers.push(p);
+                }
+            }
+            const interestByPeer = isAdmin && remotePeers.length > 0
+                ? computeInterest(entityMap, remotePeers, interestedEntitiesByPeer)
                 : new Map<string, Set<string>>();
-            // Serialize each entering entity once, not once per peer.
+            // Serialize each entering entity and observer state hash once per tick, not once per peer.
             const enteringStates = new Map<string, EncodedEntity>();
+            const observerHashCache = new Map<string, number | undefined>();
 
             function sendInterestManagedChanges(peer: string): void {
                 const interested = interestByPeer.get(peer)!;
-                const previous = interestedEntitiesByPeer.get(peer)
-                    ?? new Set<string>();
-                const entering = setDifference(interested, previous);
-                const leaving = setDifference(previous, interested);
-                const peerState = new Map(
-                    [...state].filter(([uuid]) => interested.has(uuid)));
-                for (const uuid of entering) {
-                    if (peerState.has(uuid)) {
-                        continue;
+                const previous = interestedEntitiesByPeer.get(peer);
+                const entering = new Set<string>();
+                for (const uuid of interested) {
+                    if (!previous || !previous.has(uuid)) {
+                        entering.add(uuid);
                     }
-                    const entry = entityMap.get(uuid);
-                    if (!entry) {
-                        continue;
-                    }
-                    let encoded = enteringStates.get(uuid);
-                    if (!encoded) {
-                        encoded = encodeReplicatedEntity(
-                            entry.entity, uuid, ownerOf(entry.entity) ?? '');
-                        enteringStates.set(uuid, encoded);
-                    }
-                    peerState.set(uuid, encoded);
                 }
-                const peerDelta = new Map([...delta]
-                    .filter(([uuid]) => interested.has(uuid) && !entering.has(uuid))
-                    .flatMap(([uuid, entityDelta]): [string, EntityDelta][] => {
-                        // The owner reconciles to its input acks instead.
+                let peerRemove: string[] | undefined;
+                if (previous) {
+                    for (const uuid of previous) {
+                        if (!interested.has(uuid)) {
+                            (peerRemove ??= []).push(uuid);
+                        }
+                    }
+                    for (let i = 0; i < remove.length; i++) {
+                        const uuid = remove[i];
+                        if (previous.has(uuid) && (!peerRemove || !peerRemove.includes(uuid))) {
+                            (peerRemove ??= []).push(uuid);
+                        }
+                    }
+                }
+
+                let peerState: Map<string, EncodedEntity> | undefined;
+                if (state.size > 0) {
+                    for (const [uuid, enc] of state) {
+                        if (interested.has(uuid)) {
+                            (peerState ??= new Map()).set(uuid, enc);
+                        }
+                    }
+                }
+                if (entering.size > 0) {
+                    for (const uuid of entering) {
+                        if (peerState?.has(uuid)) {
+                            continue;
+                        }
+                        const entry = entityMap.get(uuid);
+                        if (!entry) {
+                            continue;
+                        }
+                        let encoded = enteringStates.get(uuid);
+                        if (!encoded) {
+                            encoded = encodeReplicatedEntity(
+                                entry.entity, uuid, ownerOf(entry.entity) ?? '');
+                            enteringStates.set(uuid, encoded);
+                        }
+                        (peerState ??= new Map()).set(uuid, encoded);
+                    }
+                }
+
+                let peerDelta: Map<string, EntityDelta> | undefined;
+                if (delta.size > 0) {
+                    for (const [uuid, entityDelta] of delta) {
+                        if (!interested.has(uuid) || entering.has(uuid)) {
+                            continue;
+                        }
                         if (inputQueues.has(uuid)
                             && ownerOf(entityMap.get(uuid)!.entity) === peer) {
                             const stripped = withoutMovement(entityDelta);
-                            return stripped ? [[uuid, stripped]] : [];
+                            if (stripped) {
+                                (peerDelta ??= new Map()).set(uuid, stripped);
+                            }
+                        } else {
+                            (peerDelta ??= new Map()).set(uuid, entityDelta);
                         }
-                        return [[uuid, entityDelta]];
-                    }));
-                const peerRemove = new Set([
-                    ...remove.filter(uuid => previous.has(uuid)),
-                    ...leaving,
-                ]);
-                const movementUuids = new Set<string>();
-                for (const [uuid, entityDelta] of peerDelta) {
-                    if (containsMovementState(entityDelta)) {
-                        movementUuids.add(uuid);
                     }
                 }
-                for (const [uuid, encodedEntity] of peerState) {
-                    if (encodedEntity.components.some(
-                        ([name]) => name === MovementStateComponent.name)) {
-                        movementUuids.add(uuid);
+
+                let peerMovementTimestamps: Map<string, number> | undefined;
+                let peerMovementSequences: Map<string, number> | undefined;
+                if (peerDelta) {
+                    for (const [uuid, entityDelta] of peerDelta) {
+                        if (containsMovementState(entityDelta)) {
+                            (peerMovementTimestamps ??= new Map()).set(
+                                uuid, movementTimestamps.get(uuid) ?? localTime);
+                            (peerMovementSequences ??= new Map()).set(
+                                uuid, movementSequences.get(uuid) ?? nextMovementSequence(uuid));
+                        }
                     }
                 }
-                const peerMovementTimestamps = new Map<string, number>();
-                const peerMovementSequences = new Map<string, number>();
-                for (const uuid of movementUuids) {
-                    peerMovementTimestamps.set(
-                        uuid, movementTimestamps.get(uuid) ?? localTime);
-                    peerMovementSequences.set(
-                        uuid,
-                        movementSequences.get(uuid)
-                            ?? nextMovementSequence(uuid),
-                    );
+                if (peerState) {
+                    for (const [uuid, encodedEntity] of peerState) {
+                        if (peerMovementTimestamps?.has(uuid)) continue;
+                        const comps = encodedEntity.components;
+                        for (let i = 0; i < comps.length; i++) {
+                            if (comps[i][0] === MovementStateComponent.name) {
+                                (peerMovementTimestamps ??= new Map()).set(
+                                    uuid, movementTimestamps.get(uuid) ?? localTime);
+                                (peerMovementSequences ??= new Map()).set(
+                                    uuid, movementSequences.get(uuid) ?? nextMovementSequence(uuid));
+                                break;
+                            }
+                        }
+                    }
                 }
 
                 const peerChanges: Message = {};
                 let peerSend = false;
-                if (peerDelta.size > 0) {
+                if (peerDelta && peerDelta.size > 0) {
                     peerChanges.delta = peerDelta;
                     peerSend = true;
                 }
-                if (peerState.size > 0) {
+                if (peerState && peerState.size > 0) {
                     peerChanges.state = peerState;
                     peerSend = true;
                 }
-                if (peerMovementTimestamps.size > 0) {
+                if (peerMovementTimestamps && peerMovementTimestamps.size > 0) {
                     peerChanges.movementTimestamps = peerMovementTimestamps;
                     peerChanges.movementSequences = peerMovementSequences;
                 }
-                if (peerRemove.size > 0) {
-                    peerChanges.remove = [...peerRemove];
+                if (peerRemove && peerRemove.length > 0) {
+                    peerChanges.remove = peerRemove;
                     peerSend = true;
                 }
                 if (ownedUuids.length > 0) {
@@ -2577,25 +2823,31 @@ export function multiplayer(communicator: Communicator,
                     peerChanges.inputAcks = inputAcksByOwner.get(peer);
                     peerSend = true;
                 }
-                const peerChat = outboundChat.filter(c => c.to === 'all' || c.to === peer || c.from === peer);
-                if (peerChat.length > 0) {
-                    peerChanges.chat = peerChat;
-                    peerSend = true;
+                if (outboundChat.length > 0) {
+                    const peerChat = outboundChat.filter(c => c.to === 'all' || c.to === peer || c.from === peer);
+                    if (peerChat.length > 0) {
+                        peerChanges.chat = peerChat;
+                        peerSend = true;
+                    }
                 }
                 if (localTime - (lastStateHashAt.get(peer) ?? -Infinity)
                     >= STATE_HASH_INTERVAL_MS) {
                     lastStateHashAt.set(peer, localTime);
                     const hashes = new Map<string, number>();
                     for (const uuid of interested) {
-                        // Not yet known to the peer: its full state is in
-                        // this very packet.
                         if (entering.has(uuid)) continue;
                         const entry = entityMap.get(uuid);
                         if (!entry) continue;
                         const owner = ownerOf(entry.entity) ?? '';
                         if (owner === peer) continue;
-                        const hash = replicatedStateHash(
-                            serializer, entry.entity, owner, peer);
+                        let hash: number | undefined;
+                        if (observerHashCache.has(uuid)) {
+                            hash = observerHashCache.get(uuid);
+                        } else {
+                            hash = replicatedStateHash(
+                                serializer, entry.entity, owner, peer);
+                            observerHashCache.set(uuid, hash);
+                        }
                         if (hash !== undefined) hashes.set(uuid, hash);
                     }
                     if (hashes.size > 0) {
@@ -2610,10 +2862,8 @@ export function multiplayer(communicator: Communicator,
             }
 
             if (isAdmin) {
-                for (const peer of communicator.peers.current.value) {
-                    if (peer !== comms.uuid) {
-                        sendInterestManagedChanges(peer);
-                    }
+                for (let i = 0; i < remotePeers.length; i++) {
+                    sendInterestManagedChanges(remotePeers[i]);
                 }
             } else if (send) {
                 // Clients talk only to the authority. A room broadcast made

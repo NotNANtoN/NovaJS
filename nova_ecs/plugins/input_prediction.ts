@@ -1,11 +1,11 @@
 import * as t from 'io-ts';
-import { AngleType } from '../datatypes/angle';
-import { BOUNDARY } from '../datatypes/position';
+import { Angle, AngleType } from '../datatypes/angle';
+import { BOUNDARY, Position } from '../datatypes/position';
 import { Vector } from '../datatypes/vector';
 import { Entity } from '../entity';
 import { EntityMap } from '../entity_map';
 import {
-    advanceMovementState, copyMovementState, MovementPhysics, MovementState,
+    advanceMovementStateInPlace, copyMovementState, MovementPhysics, MovementState,
 } from './movement_plugin';
 
 /**
@@ -94,11 +94,27 @@ export function sanitizeCommand(command: MovementCommand): MovementCommand | und
     };
 }
 
-function applyControls(state: MovementState, command: Omit<MovementCommand, 'seq' | 'dtMs'>) {
+type ControlInput = Pick<MovementState, 'accelerating' | 'turning' | 'turnBack' | 'turnTo'>;
+
+function applyControls(state: MovementState, command: ControlInput) {
     state.accelerating = command.accelerating;
     state.turning = command.turning;
     state.turnBack = command.turnBack;
-    state.turnTo = command.turnTo;
+    state.turnTo = command.turnTo ?? null;
+}
+
+function applyCommandInPlace(
+    state: MovementState,
+    physics: MovementPhysics,
+    command: ControlInput,
+    entities: EntityMap,
+    dtMs: number,
+): MovementState {
+    applyControls(state, command);
+    if (dtMs <= 0) {
+        return state;
+    }
+    return advanceMovementStateInPlace(state, physics, dtMs / 1000, entities);
 }
 
 /** Apply one command's controls and integrate its duration. */
@@ -110,11 +126,7 @@ export function applyCommand(
     dtMs = command.dtMs,
 ): MovementState {
     const controlled = copyMovementState(state);
-    applyControls(controlled, command);
-    if (dtMs <= 0) {
-        return controlled;
-    }
-    return advanceMovementState(controlled, physics, dtMs / 1000, entities);
+    return applyCommandInPlace(controlled, physics, command, entities, dtMs);
 }
 
 export function commandFromState(state: MovementState, seq: number, dtMs: number): MovementCommand {
@@ -151,6 +163,13 @@ function wrappedDelta(from: number, to: number): number {
     return delta;
 }
 
+const TWO_PI = 2 * Math.PI;
+function wrapAngleDiff(fromAngle: number, toAngle: number): number {
+    let diff = ((toAngle - fromAngle) % TWO_PI + TWO_PI) % TWO_PI;
+    if (diff >= Math.PI) diff -= TWO_PI;
+    return diff;
+}
+
 export type ReconcileResult = 'adopted' | 'blended' | 'snapped' | 'stale';
 
 /** Client side of one predicted entity. */
@@ -169,7 +188,13 @@ export class ClientPrediction {
     visualOffsetY = 0;
     visualOffsetAngle = 0;
     private simState?: MovementState;
-    private lastPresentedState?: MovementState;
+    private hasLastPresented = false;
+    private lastPosX = 0;
+    private lastPosY = 0;
+    private lastVelX = 0;
+    private lastVelY = 0;
+    private lastRotAngle = 0;
+    private lastTargetSpeed: number | undefined = undefined;
 
     constructor(private nextSeq: () => number) { }
 
@@ -177,6 +202,16 @@ export class ClientPrediction {
         this.visualOffsetX = 0;
         this.visualOffsetY = 0;
         this.visualOffsetAngle = 0;
+    }
+
+    private recordLastPresented(state: MovementState): void {
+        this.hasLastPresented = true;
+        this.lastPosX = state.position.x;
+        this.lastPosY = state.position.y;
+        this.lastVelX = state.velocity.x;
+        this.lastVelY = state.velocity.y;
+        this.lastRotAngle = state.rotation.angle;
+        this.lastTargetSpeed = state.targetSpeed;
     }
 
     private decayVisualOffset(dtMs: number): void {
@@ -187,7 +222,8 @@ export class ClientPrediction {
         this.visualOffsetX *= factor;
         this.visualOffsetY *= factor;
         this.visualOffsetAngle *= factor;
-        if (Math.hypot(this.visualOffsetX, this.visualOffsetY) < VISUAL_OFFSET_EPSILON) {
+        if (this.visualOffsetX * this.visualOffsetX + this.visualOffsetY * this.visualOffsetY
+            < VISUAL_OFFSET_EPSILON * VISUAL_OFFSET_EPSILON) {
             this.visualOffsetX = 0;
             this.visualOffsetY = 0;
         }
@@ -199,40 +235,44 @@ export class ClientPrediction {
     private present(into: MovementState, base: MovementState): void {
         assignMovement(into, base);
         if (this.visualOffsetX !== 0 || this.visualOffsetY !== 0) {
-            into.position = into.position.add(
-                new Vector(this.visualOffsetX, this.visualOffsetY),
-            ) as typeof into.position;
+            into.position = new Position(
+                into.position.x + this.visualOffsetX,
+                into.position.y + this.visualOffsetY,
+            );
         }
         if (this.visualOffsetAngle !== 0) {
-            into.rotation = into.rotation.add(this.visualOffsetAngle);
+            into.rotation = new Angle(into.rotation.angle + this.visualOffsetAngle);
         }
     }
 
     private syncExternalMutation(state: MovementState): void {
-        if (!this.simState || !this.lastPresentedState) {
+        if (!this.simState || !this.hasLastPresented) {
             this.simState = copyMovementState(state);
             this.accumulatorMs = 0;
             this.clearVisualOffset();
             return;
         }
-        const last = this.lastPresentedState;
-        if (state.position.x !== last.position.x
-            || state.position.y !== last.position.y
-            || state.velocity.x !== last.velocity.x
-            || state.velocity.y !== last.velocity.y
-            || state.rotation.angle !== last.rotation.angle
-            || state.targetSpeed !== last.targetSpeed) {
-            const dx = wrappedDelta(last.position.x, state.position.x);
-            const dy = wrappedDelta(last.position.y, state.position.y);
-            const dAngle = last.rotation.distanceTo(state.rotation).angle;
-            if (Math.hypot(dx, dy) > SNAP_DISTANCE) {
+        if (state.position.x !== this.lastPosX
+            || state.position.y !== this.lastPosY
+            || state.velocity.x !== this.lastVelX
+            || state.velocity.y !== this.lastVelY
+            || state.rotation.angle !== this.lastRotAngle
+            || state.targetSpeed !== this.lastTargetSpeed) {
+            const dx = wrappedDelta(this.lastPosX, state.position.x);
+            const dy = wrappedDelta(this.lastPosY, state.position.y);
+            const dAngle = wrapAngleDiff(this.lastRotAngle, state.rotation.angle);
+            if (dx * dx + dy * dy > SNAP_DISTANCE * SNAP_DISTANCE) {
                 this.clearVisualOffset();
             }
-            this.simState.position = this.simState.position.add(
-                new Vector(dx, dy)) as typeof state.position;
-            this.simState.velocity = this.simState.velocity.add(
-                state.velocity.subtract(last.velocity));
-            this.simState.rotation = this.simState.rotation.add(dAngle);
+            this.simState.position = new Position(
+                this.simState.position.x + dx,
+                this.simState.position.y + dy,
+            );
+            this.simState.velocity = new Vector(
+                this.simState.velocity.x + (state.velocity.x - this.lastVelX),
+                this.simState.velocity.y + (state.velocity.y - this.lastVelY),
+            );
+            this.simState.rotation = new Angle(this.simState.rotation.angle + dAngle);
             if (state.targetSpeed === undefined) {
                 delete this.simState.targetSpeed;
             } else {
@@ -260,16 +300,16 @@ export class ClientPrediction {
         while (this.accumulatorMs + COMMAND_DT_EPSILON_MS >= FIXED_COMMAND_DT_MS) {
             const command = commandFromState(state, this.nextSeq(), FIXED_COMMAND_DT_MS);
             this.firstSeq ??= command.seq;
-            assignMovement(sim, applyCommand(sim, physics, command, entities));
+            applyCommandInPlace(sim, physics, command, entities, command.dtMs);
             this.pending.push(command);
             this.outbox.push(command);
             this.accumulatorMs = Math.max(0, this.accumulatorMs - FIXED_COMMAND_DT_MS);
         }
         const base = this.accumulatorMs > COMMAND_DT_EPSILON_MS
-            ? applyCommand(sim, physics, commandFromState(state, 0, this.accumulatorMs), entities, this.accumulatorMs)
+            ? applyCommandInPlace(copyMovementState(sim), physics, state, entities, this.accumulatorMs)
             : sim;
         this.present(state, base);
-        this.lastPresentedState = copyMovementState(state);
+        this.recordLastPresented(state);
     }
 
     takeOutbox(): MovementCommand[] {
@@ -294,37 +334,47 @@ export class ClientPrediction {
             return 'stale';
         }
         this.syncExternalMutation(current);
-        const prevPresented = copyMovementState(current);
+        const prevPosX = current.position.x;
+        const prevPosY = current.position.y;
+        const prevRotAngle = current.rotation.angle;
         this.lastAckSeq = ack.seq;
-        while (this.pending.length > 0 && this.pending[0].seq <= ack.seq) {
-            this.pending.shift();
+        let drop = 0;
+        while (drop < this.pending.length && this.pending[drop].seq <= ack.seq) {
+            drop++;
         }
-        let corrected = copyMovementState(ack.state);
-        for (const command of this.pending) {
-            corrected = applyCommand(corrected, physics, command, entities);
+        if (drop === this.pending.length) {
+            this.pending.length = 0;
+        } else if (drop > 0) {
+            this.pending.splice(0, drop);
+        }
+        const corrected = copyMovementState(ack.state);
+        for (let i = 0; i < this.pending.length; i++) {
+            const command = this.pending[i];
+            applyCommandInPlace(corrected, physics, command, entities, command.dtMs);
         }
         const sim = this.simState ?? copyMovementState(current);
         const dx = wrappedDelta(sim.position.x, corrected.position.x);
         const dy = wrappedDelta(sim.position.y, corrected.position.y);
         const distance = Math.hypot(dx, dy);
-        const angle = sim.rotation.distanceTo(corrected.rotation).angle;
+        const angle = wrapAngleDiff(sim.rotation.angle, corrected.rotation.angle);
         this.lastError = distance;
         // Controls stay local: they are this frame's input, and the replay
         // ended with the same controls anyway.
-        const controls = {
-            accelerating: current.accelerating,
-            turning: current.turning,
-            turnBack: current.turnBack,
-            turnTo: current.turnTo,
-        };
+        const acc = current.accelerating;
+        const turning = current.turning;
+        const turnBack = current.turnBack;
+        const turnTo = current.turnTo;
 
         // Keep authoritative simState exact; handle smoothing purely via visualOffset.
         assignMovement(sim, corrected);
-        Object.assign(sim, controls);
+        sim.accelerating = acc;
+        sim.turning = turning;
+        sim.turnBack = turnBack;
+        sim.turnTo = turnTo;
         this.simState = sim;
 
         const base = this.accumulatorMs > COMMAND_DT_EPSILON_MS
-            ? applyCommand(sim, physics, commandFromState(current, 0, this.accumulatorMs), entities, this.accumulatorMs)
+            ? applyCommandInPlace(copyMovementState(sim), physics, current, entities, this.accumulatorMs)
             : sim;
 
         let result: ReconcileResult;
@@ -334,9 +384,9 @@ export class ClientPrediction {
         } else if (distance <= ADOPT_DISTANCE && Math.abs(angle) <= ADOPT_ANGLE) {
             result = 'adopted';
         } else {
-            const errX = wrappedDelta(base.position.x, prevPresented.position.x);
-            const errY = wrappedDelta(base.position.y, prevPresented.position.y);
-            const errAngle = base.rotation.distanceTo(prevPresented.rotation).angle;
+            const errX = wrappedDelta(base.position.x, prevPosX);
+            const errY = wrappedDelta(base.position.y, prevPosY);
+            const errAngle = wrapAngleDiff(base.rotation.angle, prevRotAngle);
             const remain = 1 - CORRECTION_BLEND;
             this.visualOffsetX = errX * remain;
             this.visualOffsetY = errY * remain;
@@ -345,8 +395,11 @@ export class ClientPrediction {
         }
 
         this.present(current, base);
-        Object.assign(current, controls);
-        this.lastPresentedState = copyMovementState(current);
+        current.accelerating = acc;
+        current.turning = turning;
+        current.turnBack = turnBack;
+        current.turnTo = turnTo;
+        this.recordLastPresented(current);
         return result;
     }
 }
@@ -377,8 +430,8 @@ export class ServerCommandQueue {
     }
 
     push(commands: readonly MovementCommand[]): void {
-        for (const raw of commands) {
-            const command = sanitizeCommand(raw);
+        for (let i = 0; i < commands.length; i++) {
+            const command = sanitizeCommand(commands[i]);
             if (!command || command.seq <= this.lastProcessedSeq) {
                 continue;
             }
@@ -414,7 +467,8 @@ export class ServerCommandQueue {
                 break;
             }
             const command = this.queue.shift()!;
-            current = applyCommand(current ?? state, physics, command, entities);
+            current ??= copyMovementState(state);
+            applyCommandInPlace(current, physics, command, entities, command.dtMs);
             this.budgetMs -= command.dtMs;
             this.lastProcessedSeq = command.seq;
             this.processedAny = true;
@@ -427,8 +481,8 @@ export class ServerCommandQueue {
             const controls = this.extrapolatedMs >= MAX_SERVER_EXTRAPOLATION_MS
                 ? { accelerating: 0, turning: 0, turnBack: false, turnTo: null }
                 : this.lastControls;
-            current = applyCommand(current ?? state, physics,
-                { ...controls, seq: 0, dtMs: extrapolateMs }, entities);
+            current ??= copyMovementState(state);
+            applyCommandInPlace(current, physics, controls, entities, extrapolateMs);
             this.budgetMs = SERVER_STARVATION_MS;
             this.extrapolatedMs += extrapolateMs;
         }

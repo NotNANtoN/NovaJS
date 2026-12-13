@@ -6,8 +6,15 @@ import { Vector, VectorLike } from './vector';
 
 export const BOUNDARY = 10000;
 
-function wrap(n: number): number {
+export function wrapCoordinate(n: number): number {
+    if (n >= -BOUNDARY && n < BOUNDARY) {
+        return n === 0 ? 0 : n;
+    }
     return mod((n + BOUNDARY), (BOUNDARY * 2)) - BOUNDARY;
+}
+
+function wrap(n: number): number {
+    return wrapCoordinate(n);
 }
 
 export const PositionType = new t.Type<Position, VectorLike>(

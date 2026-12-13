@@ -33,7 +33,7 @@ import { ArmorComponent } from "./health_plugin";
 import { PlayerShipSelector } from "./player_ship_plugin";
 import { advanceGameDate, PlayerStateComponent } from "./player_state";
 import { canJump, spendJumpFuel } from "./fuel";
-import { ShipDataComponent } from "./ship_plugin";
+import { ShipComponent, ShipDataComponent } from "./ship_plugin";
 import { ControlPlayerShip } from "./ship_controller_plugin";
 import { SoundEvent } from "./sound_event";
 import { SystemIdResource } from "./system_id_resource";
@@ -657,7 +657,7 @@ const PlayerJumpControl = new System({
         const soundTable = (gameData.data as { Sound?: { get?: (id: string) => Promise<unknown> } }).Sound;
         void soundTable?.get?.('nova:128')?.catch?.(() => {});
         void soundTable?.get?.('nova:130')?.catch?.(() => {});
-        emit(InitiateJumpEvent, { to: nextSystem });
+        emit(InitiateJumpEvent, { to: nextSystem }, [entity]);
     }
 });
 
@@ -666,6 +666,7 @@ const InitiateJumpSystem = new System({
     events: [InitiateJumpEvent],
     args: [
         InitiateJumpEvent,
+        ShipComponent,
         Optional(JumpStateComponent),
         Optional(ArmorComponent),
         SystemIdResource,
@@ -673,7 +674,7 @@ const InitiateJumpSystem = new System({
         GetEntity,
         Emit,
     ] as const,
-    step({ to }, jumpState, armor, from, time, entity, emit) {
+    step({ to }, _ship, jumpState, armor, from, time, entity, emit) {
         if (jumpState || to === from || armor && armor.current <= 0) {
             return;
         }
@@ -718,12 +719,12 @@ const JumpBrakeControlSystem = new System({
                     ? CONQUEST_SYSTEM_POSITIONS[state.to]
                     : destination?.position;
                 if (sourcePos && destPos) {
-                    const delta = new Vector(
-                        destPos[0] - sourcePos[0],
-                        destPos[1] - sourcePos[1],
-                    );
-                    if (delta.lengthSquared > 0) {
-                        direction = delta.normalize();
+                    const dx = destPos[0] - sourcePos[0];
+                    const dy = destPos[1] - sourcePos[1];
+                    const lenSq = dx * dx + dy * dy;
+                    if (lenSq > 0) {
+                        const invLen = 1 / Math.sqrt(lenSq);
+                        direction = new Vector(dx * invLen, dy * invLen);
                     }
                 }
             }
@@ -819,12 +820,11 @@ export const JumpLifecycleSystem = new System({
             && CONQUEST_SYSTEM_POSITIONS[state.to]
             ? CONQUEST_SYSTEM_POSITIONS[state.to]
             : destination.position;
-        const direction = new Vector(
-            destPos[0] - sourcePos[0],
-            destPos[1] - sourcePos[1],
-        );
-        const travelDirection = direction.lengthSquared > 0
-            ? direction.normalize()
+        const ddx = destPos[0] - sourcePos[0];
+        const ddy = destPos[1] - sourcePos[1];
+        const dLenSq = ddx * ddx + ddy * ddy;
+        const travelDirection = dLenSq > 0
+            ? new Vector(ddx / Math.sqrt(dLenSq), ddy / Math.sqrt(dLenSq))
             : new Vector(0, -1);
 
         const transition = advanceJumpFlight(

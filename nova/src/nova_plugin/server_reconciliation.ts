@@ -211,7 +211,19 @@ export function mergeServerMissionProgress(
                     || serverProgress.shipDoneApplied,
             };
         }
-        if (!failed && JSON.stringify(progress) === JSON.stringify(ownerProgress)) return;
+        const progressEqual = progress === ownerProgress || (
+            progress !== undefined && ownerProgress !== undefined
+            && progress.goal === ownerProgress.goal
+            && progress.total === ownerProgress.total
+            && progress.destroyed === ownerProgress.destroyed
+            && progress.disabled === ownerProgress.disabled
+            && progress.boarded === ownerProgress.boarded
+            && progress.observed === ownerProgress.observed
+            && progress.lost === ownerProgress.lost
+            && progress.completed === ownerProgress.completed
+            && progress.shipDoneApplied === ownerProgress.shipDoneApplied
+        );
+        if (!failed && progressEqual) return;
         if (activeMissions === merged.activeMissions) activeMissions = [...activeMissions];
         activeMissions[index] = {
             ...entry,

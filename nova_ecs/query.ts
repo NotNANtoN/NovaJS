@@ -3,6 +3,7 @@ import { ArgTypes, Components, GetArg } from "./arg_types";
 import { BinSet, BinSetC } from "./bin_set";
 import { Component, UnknownComponent } from "./component";
 import { Entity } from "./entity";
+import { EcsEvent } from "./events";
 import { Resource, UnknownResource } from "./resource";
 
 const querySymbol = Symbol('Query');
@@ -64,6 +65,8 @@ export class Query<QueryArgs extends readonly ArgTypes[]
     readonly components: ReadonlySet<UnknownComponent>;
     readonly allComponents: ReadonlySet<UnknownComponent> | null;
     readonly resources: ReadonlySet<UnknownResource>;
+    readonly allResources: ReadonlySet<UnknownResource> | null;
+    readonly hasEventArg: boolean;
     readonly queries: Query[];
     readonly componentsBinSet: BinSet<UnknownComponent>;
 
@@ -110,6 +113,41 @@ export class Query<QueryArgs extends readonly ArgTypes[]
         this.resources = new Set([...(this.args.filter(
             a => (a instanceof Resource)) as UnknownResource[]),
         ...modifierResources]);
+
+        let allResources: Set<UnknownResource> | null = new Set(this.resources);
+        let hasEventArg = false;
+        for (const arg of this.args) {
+            if (arg instanceof EcsEvent || arg === GetArg) {
+                hasEventArg = true;
+            } else if (arg instanceof ArgModifier) {
+                if (arg.optionalValue instanceof EcsEvent || arg.optionalValue === GetArg) {
+                    hasEventArg = true;
+                } else if (arg.optionalValue === undefined && arg.query.hasEventArg) {
+                    hasEventArg = true;
+                }
+            }
+            if (allResources !== null) {
+                if (arg === GetArg) {
+                    allResources = null;
+                } else if (arg instanceof ArgModifier) {
+                    const modRes = arg.modifierResources !== undefined
+                        ? arg.modifierResources
+                        : arg.query.allResources;
+                    if (modRes === null) {
+                        allResources = null;
+                    } else {
+                        for (const r of modRes) {
+                            allResources.add(r);
+                        }
+                        for (const r of arg.query.resources) {
+                            allResources.add(r);
+                        }
+                    }
+                }
+            }
+        }
+        this.allResources = allResources;
+        this.hasEventArg = hasEventArg;
 
         this.queries = [...(this.args.filter(
             (a): a is Query => (a instanceof Query)))];

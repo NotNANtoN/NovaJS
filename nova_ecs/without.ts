@@ -10,6 +10,7 @@ export function Without<V extends ArgTypes>(value: V) {
     return new ArgModifier({
         query: new Query([opt]),
         modifierComponents: opt.modifierComponents,
+        modifierResources: opt.modifierResources,
         transform: (val) => {
             if (val !== undefined) {
                 // Fail since the value was found
