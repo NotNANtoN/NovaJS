@@ -389,39 +389,3 @@ export function createClassicDialog<TData = void>(
 ): ClassicDialog<TData> {
     return new ClassicDialog(gameData, controlEvents, config);
 }
-
-/**
- * Convenience helper for simple informational notices.
- */
-export function createNoticeDialog(
-    gameData: GameData,
-    controlEvents: Observable<ControlEvent>,
-    options: {
-        title: string;
-        message: string;
-        okText?: string;
-        okPosition?: ClassicDialogPosition;
-    },
-) {
-    return createClassicDialog<void>(gameData, controlEvents, {
-        title: options.title,
-        sections: [
-            {
-                type: "text",
-                position: { x: -210, y: -42 },
-                width: 420,
-                content: options.message,
-            },
-        ],
-        buttons: [
-            {
-                id: "ok",
-                label: options.okText || "OK",
-                width: 50,
-                position: options.okPosition || { x: 130, y: 38 },
-                isDefault: true,
-                isCancel: true,
-            },
-        ],
-    });
-}

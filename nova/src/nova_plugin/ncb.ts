@@ -241,9 +241,6 @@ export function evaluateTestExpression(
         context);
 }
 
-/** Short alias for callers evaluating AvailBits-style fields. */
-export const evaluateTest = evaluateTestExpression;
-
 export type NcbOperation =
     | { type: 'setBit', bit: number }
     | { type: 'clearBit', bit: number }

@@ -147,7 +147,7 @@ function clonePlainValue<T>(value: T): T {
         return copy as unknown as T;
     }
     try {
-        return JSON.parse(JSON.stringify(value)) as T;
+        return structuredClone(value);
     } catch {
         return value;
     }

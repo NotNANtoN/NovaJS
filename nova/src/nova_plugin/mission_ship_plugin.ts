@@ -2,6 +2,7 @@ import * as t from 'io-ts';
 import { Entities, GetEntity, UUID } from 'nova_ecs/arg_types';
 import { AsyncSystem } from 'nova_ecs/async_system';
 import { Component } from 'nova_ecs/component';
+import { deepEqual } from 'nova_ecs/deep_equal';
 import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Entity } from 'nova_ecs/entity';
 import { DeathEvent } from './death_plugin';
@@ -35,6 +36,7 @@ import {
 } from './npc_plugin';
 import {
     ActiveMission,
+    cloneDecodedPlayerState,
     decodePlayerState,
     PlayerState,
     PlayerStateComponent,
@@ -311,36 +313,6 @@ function applyListDelta<T>(target: T[], before: readonly T[],
  * state. Anything else the owner changed meanwhile (the owner keeps writing
  * its PlayerState while mission data loads) is preserved.
  */
-function deepEqual(a: unknown, b: unknown): boolean {
-    if (Object.is(a, b)) return true;
-    if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) {
-        return false;
-    }
-    if (Array.isArray(a)) {
-        if (!Array.isArray(b) || a.length !== b.length) return false;
-        for (let i = 0; i < a.length; i++) {
-            if (!deepEqual(a[i], b[i])) return false;
-        }
-        return true;
-    }
-    if (Array.isArray(b)) return false;
-    const objA = a as Record<string, unknown>;
-    const objB = b as Record<string, unknown>;
-    const keysA = Object.keys(objA);
-    let countA = 0;
-    for (let i = 0; i < keysA.length; i++) {
-        const k = keysA[i];
-        if (objA[k] === undefined) continue;
-        countA++;
-        if (!deepEqual(objA[k], objB[k])) return false;
-    }
-    const keysB = Object.keys(objB);
-    let countB = 0;
-    for (let i = 0; i < keysB.length; i++) {
-        if (objB[keysB[i]] !== undefined) countB++;
-    }
-    return countA === countB;
-}
 
 export function applyGoalRecordingDelta(
     current: PlayerState,
@@ -425,29 +397,27 @@ export function recordShipGoalDetached(
         const live = entities.get(playerUuid)
             ?.components.get(PlayerStateComponent);
         if (!live) return;
-        const decoded = decodePlayerState(plainSnapshot(live));
-        if (decoded._tag === 'Left') return;
-        const before = decodePlayerState(plainSnapshot(live));
-        if (before._tag === 'Left') return;
-        const working = decoded.right;
+        const working = cloneDecodedPlayerState(live);
+        const before = cloneDecodedPlayerState(live);
+        if (!working || !before) return;
         await runtime.recordShipGoal(working, missionUuid, event);
-        if (deepEqual(working, before.right)) return;
+        if (deepEqual(working, before)) return;
         const entity = entities.get(playerUuid);
         const current = entity?.components.get(PlayerStateComponent);
         if (!entity || !current) return;
-        const nextState = applyGoalRecordingDelta(current, before.right, working);
+        const nextState = applyGoalRecordingDelta(current, before, working);
         entity.components.set(PlayerStateComponent, nextState);
         const owner = entity.components.get(MultiplayerData)?.owner;
         if (owner) {
             noteServerMissionBits(owner, working.missionBits
                 .map((value, bit) => [bit, value] as const)
-                .filter(([bit, value]) => before.right.missionBits[bit] !== value));
+                .filter(([bit, value]) => before.missionBits[bit] !== value));
         }
 
         // If a combat mission goal just completed in this system and the pilot
         // has wingmates present in the same system, award assisting wingmates
         // a Co-op Wing combat share.
-        const beforeEntry = before.right.activeMissions.find(
+        const beforeEntry = before.activeMissions.find(
             entry => activeEntryKey(entry) === missionUuid,
         );
         const afterEntry = working.activeMissions.find(

@@ -51,7 +51,6 @@ export function makeSystem(
     playerStore?: PlayerStorePort,
     compatibilityProfile: CompatibilityProfile = 'modern',
 ) {
-    //const system = await gameData.data.System.get(systemId);
     const world = new World(systemId);
 
     world.resources.set(AddedPlanetsResource, { val: false });
@@ -70,13 +69,9 @@ export function makeSystem(
             // Do not let server wall-clock jitter alter gameplay rates.
             time.fixedDelta_ms = FIXED_TIME_STEP_MS;
         }
-    }
-    if (playerStore !== undefined) {
-        // NPC population is authoritative on the server. Browser-created
-        // system worlds must not independently generate ships.
+        // NPC and asteroid populations are authoritative on the server.
+        // Browser-created system worlds must not independently generate them.
         world.addPlugin(NpcSpawnPlugin);
-        // Asteroid population is authoritative on the server for the same
-        // reason NPC population is.
         world.addPlugin(AsteroidSpawnPlugin);
     }
 

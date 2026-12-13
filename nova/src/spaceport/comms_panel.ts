@@ -1,4 +1,5 @@
 import { Entity } from 'nova_ecs/entity';
+import { deepEqual } from 'nova_ecs/deep_equal';
 import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Observable } from 'rxjs';
 import * as PIXI from 'pixi.js';
@@ -207,11 +208,15 @@ export class Comms extends Menu<Entity> {
         return result;
     }
 
-    private contextKey(input: Entity): string {
+    private contextKey(input: Entity): readonly unknown[] {
         const state = input.components.get(PlayerStateComponent);
-        return JSON.stringify([state?.currentSystem, state?.shipId, state?.diedAt,
+        return [
+            state?.currentSystem,
+            state?.shipId,
+            state?.diedAt,
             input.components.get(TargetComponent)?.target,
-            plainSnapshot(input.components.get(PlayerDeathComponent))]);
+            plainSnapshot(input.components.get(PlayerDeathComponent)),
+        ];
     }
 
     private contextGuard() {
@@ -220,7 +225,7 @@ export class Comms extends Menu<Entity> {
         const key = this.contextKey(input);
         return () => {
             if (this.lifecycle !== lifecycle) return false;
-            if (this.input !== input || this.contextKey(input) !== key) {
+            if (this.input !== input || !deepEqual(this.contextKey(input), key)) {
                 this.done();
                 return false;
             }
@@ -461,8 +466,7 @@ export class Comms extends Menu<Entity> {
         const offer = this.pendingShipboardOffer;
         const state = structuredClone(plainSnapshot(input?.components.get(PlayerStateComponent)));
         if (!state || !offer) return;
-
-        const baseline = JSON.stringify(state);
+        const baseline = structuredClone(state);
         const current = this.contextGuard();
         this.acceptingContract = true;
         try {
@@ -476,7 +480,8 @@ export class Comms extends Menu<Entity> {
             }
             await startPendingNcbMissions(this.gameData, state, options);
             if (!current()) return;
-            if (JSON.stringify(plainSnapshot(input.components.get(PlayerStateComponent))) !== baseline) {
+            const fresh = plainSnapshot(input.components.get(PlayerStateComponent));
+            if (!deepEqual(fresh, baseline)) {
                 this.message.text = 'Pilot state changed while loading the contract. Please try again.';
                 return;
             }

@@ -2,6 +2,7 @@ import * as t from 'io-ts';
 import { Entities, GetWorld } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
 import { Vector } from 'nova_ecs/datatypes/vector';
+import { shallowTupleEqual } from 'nova_ecs/deep_equal';
 import { Entity } from 'nova_ecs/entity';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
@@ -54,6 +55,9 @@ export function authorExternalImpulse(
     entity: Entity, movement: MovementState, owner: string,
     now: number, x: number, y: number,
 ): void {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        return;
+    }
     const previous = entity.components.get(ExternalImpulseComponent);
     const sequence = (previous?.sequence ?? 0) + 1;
     // Keep every live entry, not merely the last collision in a network tick.

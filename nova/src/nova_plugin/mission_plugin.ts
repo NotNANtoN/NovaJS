@@ -1,6 +1,7 @@
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { MissionData } from 'novadatainterface/MissionData';
 import { Optional } from 'nova_ecs/optional';
+import { deepEqual } from 'nova_ecs/deep_equal';
 import { Emit, GetEntity, UUID } from 'nova_ecs/arg_types';
 import { Plugin } from 'nova_ecs/plugin';
 import { Resource } from 'nova_ecs/resource';
@@ -1387,13 +1388,14 @@ const MissionExpirationSystem = new AsyncSystem({
         // The outfit map is a component draft revoked at the end of this
         // step, but cröns and regeneration read and change it after awaits.
         // Work on a plain copy and write it back if NCB changed it.
-        const outfits = new Map(
+        const before = new Map(
             [...(plainSnapshot(context.outfits) ?? new Map())].map(
                 ([id, value]) => [id, { count: value.count }] as const));
-        const before = JSON.stringify([...outfits]);
+        const outfits = new Map(
+            [...before].map(([id, value]) => [id, { count: value.count }] as const));
         context.outfits = outfits;
         await missionRuntime.checkDate(state, context);
-        if (JSON.stringify([...outfits]) !== before) {
+        if (!deepEqual(outfits, before)) {
             playerShip.components.set(OutfitsStateComponent, outfits);
         }
     },

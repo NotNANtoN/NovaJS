@@ -646,53 +646,6 @@ async function startGame(
         hideEnteringOverlay();
     }
 
-    // if (activeSystem) {
-    //     await activeSystem.addPlugin(Display);
-
-    //     const systemStage = activeSystem.resources.get(Stage);
-    //     if (!systemStage) {
-    //         throw new Error('World did not have Pixi Container');
-    //     }
-    //     app.stage.addChild(systemStage);
-    //     systemStage.visible = true;
-    // }
-
-    // system.events.get(FinishJumpEvent).subscribe(
-    // ({ entity, to, uuid }) => {
-
-    //     const destination = systems.get(to) ?? system;
-    //     destination.entities.set(uuid, entity);
-    // });
-
-
-
-    // Set active system when the player ship is added    
-    // for (const [systemId, system] of systems) {
-    //     system.events.get(AddEvent).subscribe(([, entity]) => {
-    //         //console.log('hi');
-    //         if (entity.components.has(PlayerShipSelector) &&
-    //             system !== activeSystem) {
-    //             console.log(`Player ship is in ${systemId}`);
-    //             const systemStage = activeSystem?.resources.get(Stage);
-    //             if (systemStage) {
-    //                 app.stage.removeChild(systemStage);
-    //             }
-
-    //             activeSystem?.removePlugin(Display);
-    //             activeSystem = system;
-    //             activeSystem.addPlugin(Display);
-
-    //             const newSystemStage = activeSystem?.resources.get(Stage);
-
-    //             if (!newSystemStage) {
-    //                 throw new Error('World did not have Pixi Container');
-    //             }
-    //             app.stage.addChild(newSystemStage);
-    //         }
-    //     });
-    // }
-    // console.log('Got past for loop');
-
     (window as any).world = world;
 
     function resize() {

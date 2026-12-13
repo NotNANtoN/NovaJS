@@ -9,8 +9,6 @@
  */
 export type Bits64 = readonly [number, number];
 
-export const NO_BITS: Bits64 = [0, 0];
-
 export function toBits64(value: readonly number[] | undefined | null): Bits64 {
     return [(value?.[0] ?? 0) >>> 0, (value?.[1] ?? 0) >>> 0];
 }

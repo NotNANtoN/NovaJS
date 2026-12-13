@@ -63,24 +63,6 @@ class BayWeaponEntry extends WeaponEntry {
         super(data, runQuery);
         
         this.pointDefenseRangeSquared = 0;
-
-        // const queueHolder = {} as { queue: FactoryQueue<Entity> };
-        // this.factoryQueue = new FactoryQueue(() => {
-        //     const ship = new Entity();
-        //     ship.components.set(ShipComponent, {
-        //         id: data.shipID,
-        //     }).set(MovementStateComponent, {
-        //         accelerating: 0,
-        //         position: new Position(0, 0),
-        //         rotation: new Angle(0),
-        //         turnBack: false,
-        //         turning: 0,
-        //         velocity: new Vector(0, 0),
-        //     }).set(ReturnToQueueComponent, queueHolder)
-        //         .set(DeathAIComponent, undefined);
-        //     return ship;
-        // });
-        // queueHolder.queue = this.factoryQueue;
     }
 
     private makeShip() {

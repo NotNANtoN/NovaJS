@@ -81,5 +81,3 @@ export function rewindOffset(
         movement: sampled,
     };
 }
-
-export const rewindTargetPose = rewindOffset;

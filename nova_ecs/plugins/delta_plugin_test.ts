@@ -319,6 +319,38 @@ describe('Delta Plugin', () => {
             || delta?.componentDeltas?.has('Bar')).toBeTrue();
     });
 
+    it('does not duplicate a local array push when a remote patch arrives on the same component', () => {
+        const ListComponent = new Component<{ count: number; items: string[] }>('List');
+        deltaMaker1.addComponent(ListComponent, {
+            componentType: t.type({ count: t.number, items: t.array(t.string) }),
+        });
+        deltaMaker2.addComponent(ListComponent, {
+            componentType: t.type({ count: t.number, items: t.array(t.string) }),
+        });
+
+        const serverEntity = new Entity().addComponent(ListComponent, { count: 0, items: [] });
+        const clientEntity = new Entity().addComponent(ListComponent, { count: 0, items: [] });
+        deltaMaker1.getDelta(serverEntity);
+        deltaMaker1.clearDirty(serverEntity);
+        deltaMaker2.getDelta(clientEntity);
+        deltaMaker2.clearDirty(clientEntity);
+
+        // Local server edit pushes to `items` (non-idempotent Immer `add` patch).
+        serverEntity.components.get(ListComponent)!.items.push('Food');
+        // Concurrent remote client edit updates `count`.
+        clientEntity.components.get(ListComponent)!.count = 5;
+        const remoteDelta = deltaMaker2.getDelta(clientEntity)!;
+
+        deltaMaker1.applyRemoteDelta(serverEntity, remoteDelta);
+
+        expect(serverEntity.components.get(ListComponent)).toEqual({
+            count: 5,
+            items: ['Food'],
+        });
+        const outbound = deltaMaker1.getDelta(serverEntity);
+        expect(outbound?.componentDeltas?.has('List')).toBeTrue();
+    });
+
     it('tracks an initial boolean without drafting it', () => {
         const entity = new Entity()
             .addComponent(BooleanComponent, true);

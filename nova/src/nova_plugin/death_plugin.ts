@@ -501,7 +501,7 @@ const KnockbackSystem = new System({
         Optional(MultiplayerData), PlatformResource,
         Optional(RemoteMovementPresentationComponent),
         Optional(TimeResource), GetEntity] as const,
-    step({ damage, damager, scale = 1 }, movementState, movementPhysics,
+    step({ damage, damager, scale = 1, fromExplosion }, movementState, movementPhysics,
         shipPhysics, runQuery, multiplayer, platform, presentation, time, entity) {
         const serverForPlayer = platform === 'node' && multiplayer !== undefined
             && multiplayer.owner !== 'server' && presentation === undefined;
@@ -521,12 +521,12 @@ const KnockbackSystem = new System({
         }
 
         const magnitude = damage.knockback * scale / targetMass * 5;
-        if (magnitude === 0) {
+        if (!Number.isFinite(magnitude) || magnitude === 0) {
             return;
         }
         let impX: number;
         let impY: number;
-        if (isBlast) {
+        if (isBlast || fromExplosion) {
             const ox = movementState.position.x - otherMovement.position.x;
             const oy = movementState.position.y - otherMovement.position.y;
             const lenSq = ox * ox + oy * oy;
@@ -544,7 +544,8 @@ const KnockbackSystem = new System({
             impX = Math.sin(theta) * magnitude;
             impY = -Math.cos(theta) * magnitude;
         }
-        if (impX === 0 && impY === 0) {
+        if (!Number.isFinite(impX) || !Number.isFinite(impY)
+            || (impX === 0 && impY === 0)) {
             return;
         }
         if (platform === 'node' && multiplayer && multiplayer.owner !== 'server'

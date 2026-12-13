@@ -100,14 +100,6 @@ function addMaskedText(
     return text;
 }
 
-/** Whether the system's own visibility expression holds for these bits. */
-export function isSystemActive(
-    system: SystemData,
-    missionBits?: ReadonlySet<number> | readonly boolean[],
-): boolean {
-    return isSystemVisible(system, missionBits);
-}
-
 /**
  * Filters territory points down to currently live system variants so changing
  * mission bits immediately swaps political borders on the galaxy map.

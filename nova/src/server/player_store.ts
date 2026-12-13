@@ -2,6 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import * as t from 'io-ts';
+import { unwrapDraftsDeep } from 'nova_ecs/draft_snapshot';
 import {
     clonePlayerState,
     createInitialPlayerState,
@@ -82,15 +83,17 @@ function initialPlayerState(
 export type StartingStateFactory =
     () => PersistentPlayerState | Promise<PersistentPlayerState>;
 
+function cloneEncodedEntity(ship: EncodedEntity): EncodedEntity {
+    return structuredClone(unwrapDraftsDeep(ship));
+}
+
 function cloneSnapshot(snapshot: PlayerSnapshot): PlayerSnapshot {
     return {
         ...snapshot,
         state: clonePlayerState(snapshot.state),
         ...(snapshot.ship === undefined
             ? {}
-            : {
-                ship: JSON.parse(JSON.stringify(snapshot.ship)) as EncodedEntity,
-            }),
+            : { ship: cloneEncodedEntity(snapshot.ship) }),
     };
 }
 
@@ -100,7 +103,7 @@ function clonePlayer(player: StoredPlayer): StoredPlayer {
         ...clonePlayerState(player),
         ...(player.ship === undefined
             ? {}
-            : { ship: JSON.parse(JSON.stringify(player.ship)) as EncodedEntity }),
+            : { ship: cloneEncodedEntity(player.ship) }),
         snapshots: player.snapshots.map(cloneSnapshot),
     };
 }
@@ -115,7 +118,7 @@ function normalizePlayer(
         ...(player.savedAt === undefined ? {} : { savedAt: player.savedAt }),
         ...(player.ship === undefined
             ? {}
-            : { ship: JSON.parse(JSON.stringify(player.ship)) as EncodedEntity }),
+            : { ship: cloneEncodedEntity(player.ship) }),
         snapshots: (player.snapshots ?? []).map(cloneSnapshot),
         ...(player.revision === undefined
             ? {}
@@ -408,9 +411,7 @@ export class PlayerStore implements PlayerStorePort {
             state: clonePlayerState(persistedState),
             ...(ship === undefined
                 ? {}
-                : {
-                    ship: JSON.parse(JSON.stringify(ship)) as EncodedEntity,
-                }),
+                : { ship: cloneEncodedEntity(ship) }),
         };
         player.snapshots = [
             ...player.snapshots,
@@ -446,9 +447,7 @@ export class PlayerStore implements PlayerStorePort {
             state: clonePlayerState(persistedState),
             ...(ship === undefined
                 ? {}
-                : {
-                    ship: JSON.parse(JSON.stringify(ship)) as EncodedEntity,
-                }),
+                : { ship: cloneEncodedEntity(ship) }),
         };
         player.snapshots = [
             ...player.snapshots,
@@ -502,9 +501,7 @@ export class PlayerStore implements PlayerStorePort {
             // hull is rebuilt from the restored shipId instead.
             ...(snapshot.ship === undefined
                 ? {}
-                : {
-                    ship: JSON.parse(JSON.stringify(snapshot.ship)) as EncodedEntity,
-                }),
+                : { ship: cloneEncodedEntity(snapshot.ship) }),
         });
         this.lastWholeStateRevision.set(token, (player.revision ?? 0) + 1);
         this.scheduleSave();

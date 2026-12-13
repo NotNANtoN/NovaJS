@@ -1,16 +1,3 @@
-export class MapEvent<V> {
-    private wrappedCancelled = false;
-    constructor(public value: V) { }
-
-    get cancelled() {
-        return this.wrappedCancelled;
-    }
-
-    cancel() {
-        this.wrappedCancelled = true;
-    }
-}
-
 export interface SyncSubscription {
     unsubscribe: () => void;
 }

@@ -540,12 +540,33 @@ export class DeltaMaker {
      */
     applyRemoteUpdate(entity: Entity, update: () => void): void {
         const wasTracked = this.trackedEntities.has(entity);
+        // Capture pre-edit baselines for drafted components before getDelta
+        // finishes those drafts. Otherwise `update()` applies remote patches on
+        // top of the local edit and replaying `pending` applies non-idempotent
+        // patches (such as array `add` from `push()`) a second time.
+        const originals = new Map<UnknownComponent, unknown>();
+        if (wasTracked && this.isDirty(entity)) {
+            for (const [component, data] of entity.components) {
+                if (isDraft(data)) {
+                    originals.set(component, original(data));
+                }
+            }
+        }
         const pending = wasTracked && this.isDirty(entity)
             ? this.getDelta(entity)
             : undefined;
 
         if (wasTracked) {
             this.untrack(entity);
+        }
+        if (pending?.componentDeltas?.size) {
+            for (const componentName of pending.componentDeltas.keys()) {
+                const component = this.serializer.componentsByName.get(componentName);
+                if (component && originals.has(component)) {
+                    (entity.components as EventMap<UnknownComponent, unknown>)
+                        .set(component, originals.get(component), true /* Silent */);
+                }
+            }
         }
         update();
         if (!wasTracked) {

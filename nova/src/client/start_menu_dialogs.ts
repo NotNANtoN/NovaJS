@@ -9,39 +9,10 @@ import {
     setMasterVolume,
 } from '../display/music';
 import { getBuildInfo } from './build_info';
+import { ensureStartMenuStyles, PANEL_STYLE } from './start_menu_styles';
 
-export const THEMED_BUTTON_STYLE = `
-    box-sizing: border-box; min-height: 40px; padding: 7px 20px;
-    border: 1px solid #85827b; border-radius: 2px;
-    color: #fff8e8; cursor: pointer; font: 16px Charcoal, Geneva, Arial, sans-serif;
-    letter-spacing: .08em; text-shadow: 1px 1px #140000;
-    background:
-      linear-gradient(to bottom, rgba(255, 255, 255, .16), transparent 32%),
-      linear-gradient(to bottom, #8f2524 0%, #571010 46%, #240606 100%);
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, .4),
-      inset 0 -2px 0 rgba(0, 0, 0, .75),
-      0 2px 4px rgba(0, 0, 0, .65);
-`;
+export { PANEL_STYLE };
 
-export const PANEL_STYLE = `
-    box-sizing: border-box; border: 2px solid #77766f;
-    background:
-      linear-gradient(rgba(110, 24, 20, .48), rgba(13, 8, 8, .96)),
-      repeating-linear-gradient(0deg, rgba(255, 255, 255, .035) 0 1px,
-        rgba(0, 0, 0, .04) 1px 3px),
-      #211b1a;
-    box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, .35),
-      inset 0 -2px 0 rgba(0, 0, 0, .8),
-      0 4px 14px rgba(0, 0, 0, .8);
-`;
-
-const FIELD_STYLE = `
-    box-sizing: border-box; border: 1px solid #716d64;
-    background: linear-gradient(#090707, #1b0e0c);
-    box-shadow: inset 0 2px 6px rgba(0, 0, 0, .78);
-`;
 const INITIAL_PLAYER_STATE = createInitialPlayerState();
 
 const CONTROL_LABELS: Readonly<Record<string, string>> = {
@@ -140,10 +111,9 @@ function sortPilotChoices(choices: PilotChoice[]): PilotChoice[] {
     return [...choices].sort((left, right) => {
         const [leftDeceased, leftUsed] = pilotChoiceSortKey(left);
         const [rightDeceased, rightUsed] = pilotChoiceSortKey(right);
-        if (leftDeceased !== rightDeceased) {
-            return leftDeceased - rightDeceased;
-        }
-        return leftUsed - rightUsed;
+        return leftDeceased !== rightDeceased
+            ? leftDeceased - rightDeceased
+            : leftUsed - rightUsed;
     });
 }
 
@@ -171,28 +141,29 @@ export interface RetailDialogOptions {
     ) => void;
 }
 
+const KEY_ALIASES: Readonly<Record<string, string>> = {
+    ArrowUp: '↑',
+    ArrowDown: '↓',
+    ArrowLeft: '←',
+    ArrowRight: '→',
+    Space: 'Space',
+    ControlLeft: 'Left Control',
+    ControlRight: 'Right Control',
+    ShiftLeft: 'Left Shift',
+    ShiftRight: 'Right Shift',
+    AltLeft: 'Left Option/Alt',
+    AltRight: 'Right Option/Alt',
+    Equal: '+',
+    Minus: '−',
+    Backquote: '`',
+    Escape: 'Escape',
+    Tab: 'Tab',
+    Enter: 'Enter',
+};
+
 function humanizeKey(code: string): string {
-    const aliases: Readonly<Record<string, string>> = {
-        ArrowUp: '↑',
-        ArrowDown: '↓',
-        ArrowLeft: '←',
-        ArrowRight: '→',
-        Space: 'Space',
-        ControlLeft: 'Left Control',
-        ControlRight: 'Right Control',
-        ShiftLeft: 'Left Shift',
-        ShiftRight: 'Right Shift',
-        AltLeft: 'Left Option/Alt',
-        AltRight: 'Right Option/Alt',
-        Equal: '+',
-        Minus: '−',
-        Backquote: '`',
-        Escape: 'Escape',
-        Tab: 'Tab',
-        Enter: 'Enter',
-    };
-    if (aliases[code]) {
-        return aliases[code];
+    if (KEY_ALIASES[code]) {
+        return KEY_ALIASES[code];
     }
     if (/^(Key|Digit)/.test(code)) {
         return code.replace(/^(Key|Digit)/, '');
@@ -289,31 +260,12 @@ export function canEnterShip(
     }
 }
 
-export function makeThemedButton(text: string): HTMLButtonElement {
+export function makeThemedButton(text: string, extraClass?: string): HTMLButtonElement {
+    ensureStartMenuStyles();
     const button = document.createElement('button');
     button.type = 'button';
     button.textContent = text;
-    button.style.cssText = THEMED_BUTTON_STYLE;
-    const setHover = (hovered: boolean) => {
-        button.style.background = hovered ? `
-          linear-gradient(to bottom, rgba(255, 255, 255, .25), transparent 32%),
-          linear-gradient(to bottom, #b43b31 0%, #761817 46%, #3c0a08 100%)
-        ` : `
-          linear-gradient(to bottom, rgba(255, 255, 255, .16), transparent 32%),
-          linear-gradient(to bottom, #8f2524 0%, #571010 46%, #240606 100%)
-        `;
-        button.style.borderColor = hovered ? '#d5cbb3' : '#85827b';
-    };
-    button.addEventListener('mouseenter', () => setHover(true));
-    button.addEventListener('mouseleave', () => setHover(false));
-    button.addEventListener('focus', () => {
-        button.style.outline = '1px solid #e4b18b';
-        button.style.outlineOffset = '2px';
-    });
-    button.addEventListener('blur', () => {
-        button.style.outline = '';
-        button.style.outlineOffset = '';
-    });
+    button.className = extraClass ? `nova-btn ${extraClass}` : 'nova-btn';
     return button;
 }
 
@@ -363,34 +315,41 @@ export function containDialogFocus(
     return () => dialog.removeEventListener('keydown', onKeyDown);
 }
 
+function makeDialogShell(
+    variantClass: string,
+    labelledBy: string,
+    role: 'dialog' | 'alertdialog' = 'dialog',
+): HTMLElement {
+    ensureStartMenuStyles();
+    const dialog = document.createElement('section');
+    dialog.tabIndex = -1;
+    dialog.className = `nova-panel nova-dialog ${variantClass}`;
+    dialog.setAttribute('role', role);
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', labelledBy);
+    return dialog;
+}
+
 function makeHeading(text: string, subtitle?: string): HTMLElement[] {
     const heading = document.createElement('h2');
     heading.textContent = text;
-    heading.style.cssText = `
-      margin: 0 0 6px; color: #f0d4be; font-size: 22px;
-      letter-spacing: .12em; text-shadow: 2px 2px #180000;
-    `;
+    heading.className = subtitle
+        ? 'nova-dialog-heading'
+        : 'nova-dialog-heading nova-dialog-heading-solo';
     if (!subtitle) {
-        heading.style.marginBottom = '18px';
         return [heading];
     }
     const description = document.createElement('p');
     description.textContent = subtitle;
-    description.style.cssText = `
-      margin: 0 0 16px; color: #cfc8b9;
-      font: 14px/1.45 Geneva, Arial, sans-serif;
-    `;
+    description.className = 'nova-dialog-subtitle';
     return [heading, description];
 }
 
 function makeActions(primary: HTMLButtonElement, back: HTMLButtonElement) {
     const actions = document.createElement('div');
-    actions.style.cssText = `
-      display: flex; flex: 0 0 auto; justify-content: center;
-      gap: 14px; margin-top: 16px;
-    `;
-    primary.style.minWidth = '150px';
-    back.style.minWidth = '150px';
+    actions.className = 'nova-dialog-actions';
+    primary.classList.add('nova-btn-wide');
+    back.classList.add('nova-btn-wide');
     actions.append(primary, back);
     return actions;
 }
@@ -427,16 +386,7 @@ export class RetailMenuDialogs {
     ) {
         this.clear();
         this.options.content.replaceChildren();
-        const dialog = document.createElement('section');
-        dialog.tabIndex = -1;
-        dialog.setAttribute('role', 'dialog');
-        dialog.setAttribute('aria-modal', 'true');
-        dialog.setAttribute('aria-labelledby', 'nova-open-pilot-heading');
-        dialog.style.cssText = `
-          position: absolute; left: 172px; top: 128px; width: 680px;
-          height: 516px; padding: 20px 24px 22px; text-align: center;
-          display: flex; flex-direction: column; ${PANEL_STYLE}
-        `;
+        const dialog = makeDialogShell('nova-dialog-open', 'nova-open-pilot-heading');
         const [heading, subtitle] = makeHeading(
             'OPEN PILOT',
             'Living pilots appear first, most recently used at the top. '
@@ -444,18 +394,13 @@ export class RetailMenuDialogs {
         );
         heading.id = 'nova-open-pilot-heading';
         const list = document.createElement('div');
+        list.className = 'nova-field nova-pilot-list';
         list.setAttribute('role', 'radiogroup');
         list.setAttribute('aria-label', 'Pilot saves');
-        list.style.cssText = `
-          ${FIELD_STYLE} flex: 1 1 auto; min-height: 0; padding: 8px;
-          overflow-y: auto; text-align: left;
-        `;
         const status = document.createElement('p');
+        status.className = 'nova-dialog-status';
         status.setAttribute('role', 'status');
-        status.style.cssText = `
-          min-height: 18px; margin: 10px 0 -5px; color: #edc777;
-          font: 13px Geneva, Arial, sans-serif;
-        `;
+
         let choices: PilotChoice[] = [];
         let selected: PilotChoice | undefined;
         const rows: HTMLButtonElement[] = [];
@@ -465,18 +410,11 @@ export class RetailMenuDialogs {
         const updateSelection = (choice: PilotChoice) => {
             selected = choice;
             for (const [index, row] of rows.entries()) {
-                const active = choices[index] === selected;
-                row.setAttribute('aria-checked', String(active));
-                row.style.borderColor = active ? '#c2825e' : '#4d4943';
-                row.style.background = active
-                    ? 'linear-gradient(90deg, #581a17, #2b1110)'
-                    : 'linear-gradient(90deg, #181414, #0d0b0b)';
+                row.setAttribute('aria-checked', String(choices[index] === selected));
             }
             const deceased = choice.diedAt !== undefined;
             select.disabled = choices.length === 0
                 || (deceased && choice.kind === 'current');
-            select.style.opacity = select.disabled ? '.5' : '';
-            select.style.cursor = select.disabled ? 'default' : 'pointer';
         };
         const renderChoices = (
             nextSnapshots: readonly PlayerSnapshotSummary[],
@@ -489,45 +427,36 @@ export class RetailMenuDialogs {
                 const row = document.createElement('button');
                 row.type = 'button';
                 row.setAttribute('role', 'radio');
-                row.style.cssText = `
-              box-sizing: border-box; display: grid; width: 100%; margin: 0 0 7px;
-              padding: 10px 12px; grid-template-columns: 1.2fr 1fr;
-              gap: 5px 15px; border: 1px solid #4d4943; border-radius: 2px;
-              color: #f3ead9; cursor: pointer; text-align: left;
-              background: linear-gradient(90deg, #181414, #0d0b0b);
-              font-family: Geneva, Arial, sans-serif;
-            `;
-                if (choice.diedAt !== undefined) {
-                    row.style.opacity = '.72';
-                }
+                row.className = choice.diedAt !== undefined
+                    ? 'nova-pilot-row nova-pilot-deceased'
+                    : 'nova-pilot-row';
+
                 const name = document.createElement('strong');
                 name.textContent = choice.pilotName;
-                name.style.cssText =
-                    'color: #f4d4bd; font-size: 16px; letter-spacing: .04em;';
+                name.className = 'nova-pilot-name';
+
                 const kind = document.createElement('span');
                 if (choice.diedAt !== undefined) {
                     kind.textContent = 'DECEASED';
-                    kind.style.cssText =
-                        'color: #d17a6f; font-size: 11px; text-align: right;';
-                } else if (choice.kind === 'current') {
-                    kind.textContent = 'CURRENT PILOT';
-                    kind.style.cssText =
-                        'color: #b9aa99; font-size: 11px; text-align: right;';
+                    kind.className = 'nova-pilot-kind nova-pilot-kind-dead';
                 } else {
-                    kind.textContent = choice.reason === 'manual'
-                        ? 'MANUAL SNAPSHOT'
-                        : 'LANDING SNAPSHOT';
-                    kind.style.cssText =
-                        'color: #b9aa99; font-size: 11px; text-align: right;';
+                    kind.textContent = choice.kind === 'current'
+                        ? 'CURRENT PILOT'
+                        : choice.reason === 'manual'
+                            ? 'MANUAL SNAPSHOT'
+                            : 'LANDING SNAPSHOT';
+                    kind.className = 'nova-pilot-kind';
                 }
+
                 const date = document.createElement('span');
                 date.textContent = formatDate(choice.savedAt);
-                date.style.cssText = 'font-size: 12px; color: #c9c1b4;';
+                date.className = 'nova-pilot-date';
+
                 const location = document.createElement('span');
                 location.textContent = choice.currentSystem;
                 location.dataset.systemId = choice.currentSystem;
-                location.style.cssText =
-                    'font-size: 12px; color: #d7b98d; text-align: right;';
+                location.className = 'nova-pilot-loc';
+
                 row.append(name, kind, date, location);
                 row.addEventListener('click', () => updateSelection(choice));
                 row.addEventListener('keydown', event => {
@@ -555,19 +484,13 @@ export class RetailMenuDialogs {
             }
             if (choices.length === 0) {
                 const empty = document.createElement('p');
+                empty.className = 'nova-pilot-empty';
                 empty.textContent =
                     'No saved pilot was found. Return and choose New Pilot to begin.';
-                empty.style.cssText = `
-              margin: 112px 30px; color: #cfc7b8;
-              font: 15px/1.5 Geneva, Arial, sans-serif; text-align: center;
-            `;
                 list.appendChild(empty);
             }
             select.disabled = choices.length === 0;
-            if (select.disabled) {
-                select.style.opacity = '.5';
-                select.style.cursor = 'default';
-            } else {
+            if (!select.disabled) {
                 updateSelection(choices[0]);
                 rows[0]?.focus();
             }
@@ -635,32 +558,19 @@ export class RetailMenuDialogs {
     showPreferences() {
         this.clear();
         this.options.content.replaceChildren();
-        const dialog = document.createElement('section');
-        dialog.tabIndex = -1;
-        dialog.setAttribute('role', 'dialog');
-        dialog.setAttribute('aria-modal', 'true');
-        dialog.setAttribute('aria-labelledby', 'nova-prefs-heading');
-        dialog.style.cssText = `
-          position: absolute; left: 157px; top: 82px; width: 710px;
-          height: 604px; padding: 19px 24px 21px; text-align: center;
-          display: flex; flex-direction: column; ${PANEL_STYLE}
-        `;
+        const dialog = makeDialogShell('nova-dialog-prefs', 'nova-prefs-heading');
         const [heading] = makeHeading('SET PREFS');
         heading.id = 'nova-prefs-heading';
+
         const settings = document.createElement('div');
-        settings.style.cssText = `
-          display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
-          margin-bottom: 12px; text-align: left;
-        `;
+        settings.className = 'nova-prefs-grid';
+
         const volumeBox = document.createElement('section');
-        volumeBox.style.cssText = `${FIELD_STYLE} padding: 12px 14px;`;
+        volumeBox.className = 'nova-field nova-prefs-box';
         const volumeLabel = document.createElement('label');
         volumeLabel.htmlFor = 'nova-master-volume';
         volumeLabel.textContent = 'MASTER VOLUME';
-        volumeLabel.style.cssText = `
-          display: flex; justify-content: space-between; color: #e7c2a5;
-          font: 13px Charcoal, Geneva, Arial, sans-serif; letter-spacing: .08em;
-        `;
+        volumeLabel.className = 'nova-prefs-label';
         const volumeValue = document.createElement('span');
         const volume = document.createElement('input');
         volume.id = 'nova-master-volume';
@@ -670,10 +580,7 @@ export class RetailMenuDialogs {
         volume.step = '1';
         volume.value = String(Math.round(getMasterVolume() * 100));
         volume.setAttribute('aria-valuetext', `${volume.value} percent`);
-        volume.style.cssText = `
-          width: 100%; height: 18px; margin: 12px 0 2px; cursor: pointer;
-          accent-color: #9b3229; background: transparent;
-        `;
+        volume.className = 'nova-prefs-range';
         const updateVolume = () => {
             const percent = Number(volume.value);
             volumeValue.textContent = `${percent}%`;
@@ -686,23 +593,14 @@ export class RetailMenuDialogs {
         volume.addEventListener('input', updateVolume);
 
         const displayBox = document.createElement('section');
-        displayBox.style.cssText = `${FIELD_STYLE} padding: 12px 14px;`;
+        displayBox.className = 'nova-field nova-prefs-box';
         const displayLabel = document.createElement('h3');
         displayLabel.textContent = 'DISPLAY';
-        displayLabel.style.cssText = `
-          margin: 0 0 8px; color: #e7c2a5;
-          font: 13px Charcoal, Geneva, Arial, sans-serif; letter-spacing: .08em;
-        `;
-        const fullscreen = makeThemedButton('');
-        fullscreen.style.cssText += `
-          width: 100%; min-height: 34px; padding: 4px 10px; font-size: 13px;
-        `;
+        displayLabel.className = 'nova-prefs-label nova-prefs-display-heading';
+        const fullscreen = makeThemedButton('', 'nova-btn-compact');
         const fullscreenStatus = document.createElement('p');
         fullscreenStatus.setAttribute('role', 'status');
-        fullscreenStatus.style.cssText = `
-          min-height: 15px; margin: 6px 0 0; color: #bdb4a5;
-          font: 11px Geneva, Arial, sans-serif; text-align: center;
-        `;
+        fullscreenStatus.className = 'nova-prefs-fs-status';
         const updateFullscreenLabel = () => {
             fullscreen.textContent = document.fullscreenElement
                 ? 'Exit Full Screen'
@@ -731,58 +629,36 @@ export class RetailMenuDialogs {
         settings.append(volumeBox, displayBox);
 
         const compatibility = document.createElement('section');
-        compatibility.style.cssText = `
-          ${FIELD_STYLE} margin-bottom: 12px; padding: 10px 14px;
-          text-align: left; color: #cfc8ba;
-          font: 12px/1.45 Geneva, Arial, sans-serif;
-        `;
+        compatibility.className = 'nova-field nova-prefs-compat';
         const profileName = this.options.compatibilityProfile === 'classic'
             ? 'CLASSIC' : 'MODERN';
         compatibility.innerHTML = `
-          <strong style="color:#e7c2a5;letter-spacing:.08em">
-            COMPATIBILITY PROFILE: ${profileName}
-          </strong><br>
+          <strong>COMPATIBILITY PROFILE: ${profileName}</strong><br>
           This profile is selected by the server and applies to every pilot.
           It is shown here as read-only; a browser-only change would not alter
           simulation behavior.
         `;
 
         const controlsHeading = document.createElement('div');
-        controlsHeading.style.cssText = `
-          display: flex; justify-content: space-between; margin: 0 2px 7px;
-          color: #e7c2a5; font: 13px Charcoal, Geneva, Arial, sans-serif;
-          letter-spacing: .08em;
-        `;
+        controlsHeading.className = 'nova-prefs-controls-head';
         controlsHeading.innerHTML =
-            '<span>CONTROLS</span><span style="color:#a9a092">READ-ONLY</span>';
+            '<span>CONTROLS</span><span class="nova-prefs-readonly">READ-ONLY</span>';
         const controlsList = document.createElement('div');
-        controlsList.style.cssText = `
-          ${FIELD_STYLE} flex: 1 1 auto; min-height: 0; padding: 7px 12px;
-          overflow-y: auto; display: grid; grid-template-columns: 1fr 1fr;
-          column-gap: 28px; text-align: left;
-        `;
+        controlsList.className = 'nova-field nova-prefs-controls-list';
         for (const entry of controlReference(this.options.controls)) {
             const row = document.createElement('div');
-            row.style.cssText = `
-              display: flex; justify-content: space-between; gap: 10px;
-              padding: 5px 0; border-bottom: 1px solid rgba(130, 120, 107, .2);
-              color: #cfc8ba; font: 12px Geneva, Arial, sans-serif;
-            `;
+            row.className = 'nova-prefs-control-row';
             const action = document.createElement('span');
             action.textContent = entry.action;
             const binding = document.createElement('kbd');
             binding.textContent = entry.binding;
-            binding.style.cssText = `
-              color: #efcfaa; font: 11px Geneva, Arial, sans-serif;
-              white-space: nowrap;
-            `;
+            binding.className = 'nova-prefs-kbd';
             row.append(action, binding);
             controlsList.appendChild(row);
         }
-        const back = makeThemedButton('Back');
-        back.style.minWidth = '170px';
+        const back = makeThemedButton('Back', 'nova-btn-back');
         const actions = document.createElement('div');
-        actions.style.cssText = 'flex:0 0 auto;margin-top:14px;';
+        actions.className = 'nova-dialog-actions-single';
         actions.appendChild(back);
         const goBack = () => this.options.onBack('Set Prefs');
         back.addEventListener('click', goBack);
@@ -809,15 +685,7 @@ export class RetailMenuDialogs {
     showAbout() {
         this.clear();
         this.options.content.replaceChildren();
-        const dialog = document.createElement('section');
-        dialog.tabIndex = -1;
-        dialog.setAttribute('role', 'dialog');
-        dialog.setAttribute('aria-modal', 'true');
-        dialog.setAttribute('aria-labelledby', 'nova-about-heading');
-        dialog.style.cssText = `
-          position: absolute; left: 207px; top: 118px; width: 610px;
-          padding: 22px 28px 24px; text-align: center; ${PANEL_STYLE}
-        `;
+        const dialog = makeDialogShell('nova-dialog-about', 'nova-about-heading');
         const [heading, subtitle] = makeHeading(
             'ABOUT NOVA',
             'Credits and preservation context',
@@ -825,51 +693,39 @@ export class RetailMenuDialogs {
         heading.id = 'nova-about-heading';
         const buildInfo = getBuildInfo();
         const credits = document.createElement('div');
-        credits.style.cssText = `
-          ${FIELD_STYLE} padding: 17px 20px; color: #d3ccbf;
-          font: 14px/1.55 Geneva, Arial, sans-serif; text-align: left;
-        `;
+        credits.className = 'nova-field nova-about-credits';
         credits.innerHTML = `
-          <h3 style="margin:0 0 5px;color:#efc9ac;font-size:15px;
-              letter-spacing:.08em">ORIGINAL ESCAPE VELOCITY: NOVA</h3>
-          <p style="margin:0 0 12px">
+          <h3>ORIGINAL ESCAPE VELOCITY: NOVA</h3>
+          <p>
             Created by Matt Burch and ATMOS Software; published by Ambrosia
             Software. Original game names, artwork, writing, and other
             materials are credited to their respective creators and rights
             holders.
           </p>
-          <h3 style="margin:0 0 5px;color:#efc9ac;font-size:15px;
-              letter-spacing:.08em">NOVAJS</h3>
-          <p style="margin:0 0 10px">
+          <h3>NOVAJS</h3>
+          <p>
             An open-source browser reimplementation initiated by Matt
             Soulanille, maintained separately from the original commercial
             release for engineering and preservation purposes.
           </p>
-          <p style="margin:0 0 14px">
+          <p class="nova-about-links">
             <a href="https://github.com/mattsoulanille/NovaJS"
-              target="_blank" rel="noopener noreferrer"
-              style="color:#efb77f">Upstream NovaJS</a>
-            <span aria-hidden="true" style="color:#766d62"> · </span>
+              target="_blank" rel="noopener noreferrer">Upstream NovaJS</a>
+            <span aria-hidden="true" class="nova-about-sep"> · </span>
             <a href="https://github.com/NotNANtoN/NovaJS"
-              target="_blank" rel="noopener noreferrer"
-              style="color:#efb77f">This fork</a>
+              target="_blank" rel="noopener noreferrer">This fork</a>
           </p>
-          <h3 style="margin:0 0 5px;color:#efc9ac;font-size:13px;
-              letter-spacing:.08em">BUILD INFORMATION</h3>
-          <p style="margin:0;font-size:12px;color:#cfc8ba;line-height:1.4">
-            <span style="color:#e0a472">Commit:</span> <code>${buildInfo.commit}</code> — ${buildInfo.message}<br>
-            <span style="color:#e0a472">Updated:</span> ${buildInfo.date}
+          <h3 class="nova-about-build-heading">BUILD INFORMATION</h3>
+          <p class="nova-about-build">
+            <span class="nova-about-meta">Commit:</span> <code>${buildInfo.commit}</code> — ${buildInfo.message}<br>
+            <span class="nova-about-meta">Updated:</span> ${buildInfo.date}
           </p>
         `;
         const note = document.createElement('p');
+        note.className = 'nova-about-note';
         note.textContent =
             'This screen supplies attribution and historical context; it is not legal advice.';
-        note.style.cssText = `
-          margin: 13px 8px 0; color: #9f978a;
-          font: 11px/1.4 Geneva, Arial, sans-serif;
-        `;
-        const back = makeThemedButton('Back');
-        back.style.cssText += 'min-width:170px;margin-top:18px;';
+        const back = makeThemedButton('Back', 'nova-btn-back nova-about-back');
         const goBack = () => this.options.onBack('About Nova');
         back.addEventListener('click', goBack);
         dialog.append(heading, subtitle!, credits, note, back);
@@ -881,26 +737,15 @@ export class RetailMenuDialogs {
     showQuit() {
         this.clear();
         this.options.content.replaceChildren();
-        const dialog = document.createElement('section');
-        dialog.tabIndex = -1;
-        dialog.setAttribute('role', 'alertdialog');
-        dialog.setAttribute('aria-modal', 'true');
-        dialog.setAttribute('aria-labelledby', 'nova-quit-heading');
+        const dialog = makeDialogShell(
+            'nova-dialog-quit', 'nova-quit-heading', 'alertdialog');
         dialog.setAttribute('aria-describedby', 'nova-quit-message');
-        dialog.style.cssText = `
-          position: absolute; left: 272px; top: 282px; width: 480px;
-          padding: 22px 26px 24px; text-align: center; ${PANEL_STYLE}
-        `;
         const [heading] = makeHeading('QUIT NOVA');
         heading.id = 'nova-quit-heading';
         const message = document.createElement('p');
         message.id = 'nova-quit-message';
-        message.textContent =
-            'Quit Nova and close this browser tab?';
-        message.style.cssText = `
-          min-height: 42px; margin: 0 10px 18px; color: #d7d0c3;
-          font: 15px/1.5 Geneva, Arial, sans-serif;
-        `;
+        message.className = 'nova-quit-message';
+        message.textContent = 'Quit Nova and close this browser tab?';
         const quit = makeThemedButton('Quit Nova');
         const cancel = makeThemedButton('Cancel');
         const goBack = () => this.options.onBack('Quit Nova');
