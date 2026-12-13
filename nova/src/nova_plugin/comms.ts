@@ -10,6 +10,7 @@
 
 import { GovernmentRelation } from './govt_relations';
 import { FUEL_PER_JUMP } from './fuel';
+import { fnv1a32 } from '../common/hash';
 
 /** The `STR#` list holding every hail response. */
 export const COMMS_STRING_LIST = 'nova:3000';
@@ -87,12 +88,7 @@ export function assistanceGenerosity(
     pilotUuid: string,
     helperUuid: string,
 ): number {
-    let hash = 2166136261;
-    for (const character of `${pilotUuid}:${helperUuid}`) {
-        hash ^= character.charCodeAt(0);
-        hash = Math.imul(hash, 16777619);
-    }
-    return (hash >>> 0) / 0x1_0000_0000;
+    return fnv1a32(`${pilotUuid}:${helperUuid}`) / 0x1_0000_0000;
 }
 
 /**

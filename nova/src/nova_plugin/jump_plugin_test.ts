@@ -42,7 +42,7 @@ import { ControlStateEvent } from './control_state_event';
 import { AppliedDamageEvent } from './death_plugin';
 import { CancelJumpOnDamageSystem } from './jump_plugin';
 import { PlayerStateComponent } from './player_state';
-import { ShipDataComponent } from './ship_plugin';
+import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { SoundEvent } from './sound_event';
 import { DeltaPlugin } from 'nova_ecs/plugins/delta_plugin';
 import { Position } from 'nova_ecs/datatypes/position';
@@ -92,6 +92,7 @@ function npcJumpEntity(
     y = 0,
 ): Entity {
     return new Entity('npc')
+        .addComponent(ShipComponent, { id: 'nova:128' })
         .addComponent(NpcAIComponent, undefined)
         .addComponent(MultiplayerData, { owner: 'server' })
         .addComponent(MovementStateComponent, npcMovementAt(x, y))
@@ -962,5 +963,55 @@ describe('CancelJumpOnDamageSystem', () => {
 
         // Now that ship is past SYSTEM_DEPARTURE_RADIUS and minimum duration elapsed, it transfers!
         expect(world.entities.has('player')).toBeFalse();
+    });
+
+    it('ignores non-ship entities on InitiateJumpEvent and scopes player jump initiation to the player', async () => {
+        const world = await npcJumpWorld();
+        const sourceSystem = {
+            ...getDefaultSystemData(),
+            id: 'nova:source',
+            name: 'Source',
+            links: ['nova:next'],
+        };
+        const nextSystem = {
+            ...getDefaultSystemData(),
+            id: 'nova:next',
+            name: 'Next',
+            links: ['nova:source'],
+        };
+        world.resources.set(GameDataResource, {
+            data: {
+                System: {
+                    getCached: (id: string) => id === 'nova:source' ? sourceSystem : id === 'nova:next' ? nextSystem : undefined,
+                    get: async (id: string) => id === 'nova:source' ? sourceSystem : nextSystem,
+                },
+            },
+        } as never);
+        const nonShip = new Entity('planet-like')
+            .addComponent(MovementStateComponent, npcMovementAt(0, 0));
+        const bystanderNpc = npcJumpEntity(500, 0);
+        const player = new Entity('player')
+            .addComponent(ShipComponent, { id: 'nova:128' })
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(JumpRouteComponent, { route: ['nova:next'] })
+            .addComponent(MovementStateComponent, npcMovementAt(JUMP_MIN_DISTANCE + 200, 0))
+            .addComponent(MovementPhysicsComponent, NPC_PHYSICS);
+
+        world.entities.set('planet-like', nonShip);
+        world.entities.set('bystander', bystanderNpc);
+        world.entities.set('player', player);
+
+        // Non-ship entity must never receive JumpStateComponent even if targeted directly.
+        world.emitNow(InitiateJumpEvent, { to: 'nova:next' }, ['planet-like']);
+        expect(nonShip.components.has(JumpStateComponent)).toBeFalse();
+
+        // Triggering player hyperjump must NOT cause bystander NPCs or non-ships to jump.
+        const control = new Map<string, 'start'>([['hyperjump', 'start']]);
+        world.emitNow(ControlStateEvent, control as unknown as Map<never, never>, ['player']);
+        world.step();
+
+        expect(player.components.get(JumpStateComponent)?.to).toBe('nova:next');
+        expect(bystanderNpc.components.has(JumpStateComponent)).toBeFalse();
+        expect(nonShip.components.has(JumpStateComponent)).toBeFalse();
     });
 });

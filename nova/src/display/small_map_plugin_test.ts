@@ -1,4 +1,5 @@
 import 'jasmine';
+import { Entity } from 'nova_ecs/entity';
 import { World } from 'nova_ecs/world';
 import { SmallMap, SmallMapControlSystem, SmallMapResource } from './small_map_plugin';
 import { EcsControlEvent } from '../nova_plugin/controls_plugin';
@@ -29,8 +30,9 @@ describe('SmallMap', () => {
         expect(smallMap.currentRange).toBe(10_000);
     });
 
-    it('toggles visibility upon smallMap control event', () => {
+    it('toggles visibility exactly once per smallMap control event regardless of entity count', () => {
         const world = new World('small-map-control-test');
+        world.entities.set('extra-ship', new Entity('extra-ship'));
         const smallMap = new SmallMap();
         world.resources.set(SmallMapResource, smallMap);
         world.addSystem(SmallMapControlSystem);

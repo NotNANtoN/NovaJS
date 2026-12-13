@@ -16,7 +16,7 @@ import {
 } from '../nova_plugin/mission_plugin';
 import { applyGoalRecordingDelta } from '../nova_plugin/mission_ship_plugin';
 import { NcbRuntimeResource, PendingMissionJumpComponent } from '../nova_plugin/ncb_runtime';
-import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
+import { OutfitsStateComponent, outfitsStateFromRecord } from '../nova_plugin/outfit_plugin';
 import {
     ActiveMission,
     advanceGameDate,
@@ -148,8 +148,7 @@ export class DebugClient {
         // then the stock loadout, like a shipyard purchase.
         entity.components.set(ShipDataComponent, hull);
         entity.components.set(ShipComponent, { id: hull.id });
-        entity.components.set(OutfitsStateComponent, new Map(
-            Object.entries(hull.outfits).map(([id, count]) => [id, { count }])));
+        entity.components.set(OutfitsStateComponent, outfitsStateFromRecord(hull.outfits));
         return hull;
     }
 

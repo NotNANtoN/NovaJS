@@ -6,7 +6,7 @@ import { Component } from 'nova_ecs/component';
 import { CombatAuthority, CombatAuthorityComponent, bindCombatOwner, combatLedger,
     makePlayerDataWithCombatResources as makePlayerData } from './combat_resources';
 import { ShipComponent } from './ship_plugin';
-import { OutfitsStateComponent } from './outfit_plugin';
+import { OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
 import { ServerEnergyTransferSystem } from './energy_transfer_plugin';
 import { CloakEnergyDrainSystem } from './cloaking_plugin';
 import { Entity } from "nova_ecs/entity";
@@ -270,8 +270,7 @@ export const InitializeCombatResourcesSystem = new System({
             const hull = gameData.data.Ship.getCached?.(auth.balance.shipId);
             if (hull && target.components.get(ShipComponent)?.id !== hull.id) {
                 target.components.set(ShipComponent, { id: hull.id });
-                target.components.set(OutfitsStateComponent, new Map(
-                    Object.entries(hull.outfits).map(([id, count]) => [id, { count }])));
+                target.components.set(OutfitsStateComponent, outfitsStateFromRecord(hull.outfits));
             }
             target.components.set(CombatAuthorityComponent, auth);
             auth.project(target);
@@ -306,8 +305,7 @@ export const InitializeCombatResourcesSystem = new System({
             }
             if (current.components.get(ShipComponent)?.id !== hull.id) {
                 current.components.set(ShipComponent, { id: hull.id });
-                current.components.set(OutfitsStateComponent, new Map(
-                    Object.entries(hull.outfits).map(([id, count]) => [id, { count }])));
+                current.components.set(OutfitsStateComponent, outfitsStateFromRecord(hull.outfits));
             }
             current.components.set(CombatAuthorityComponent, authority);
             authority.project(current);

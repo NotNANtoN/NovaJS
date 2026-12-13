@@ -6,7 +6,7 @@ import * as PIXI from 'pixi.js';
 import { Observable } from "rxjs";
 import { GameData } from "../client/gamedata/GameData";
 import { ControlEvent } from "../nova_plugin/controls_plugin";
-import { resourceId } from "../common/resource_id";
+import { bareResourceId, resourceId } from "../common/resource_id";
 import { Button } from "./button";
 import { Menu } from "./menu";
 import { MenuControls } from "./menu_controls";
@@ -153,55 +153,43 @@ export function resolveActiveSystemId(
     return resolveActiveSystem(systemId, systems, missionBits)?.id ?? systemId;
 }
 
+function buildSystemLookupIndex(systems: readonly SystemData[]) {
+    const planetToSystem = new Map<string, string>();
+    const systemIds = new Set<string>();
+    const bareSystemIds = new Map<string, string>();
+    for (const sys of systems) {
+        systemIds.add(sys.id);
+        bareSystemIds.set(bareResourceId(sys.id), sys.id);
+        for (const planetId of sys.planets ?? []) {
+            planetToSystem.set(planetId, sys.id);
+            planetToSystem.set(bareResourceId(planetId), sys.id);
+        }
+    }
+    return { planetToSystem, systemIds, bareSystemIds };
+}
+
 export function resolveMissionTargetSystem(
     mission: ActiveMission,
     planetToSystem: ReadonlyMap<string, string>,
     systemIds: ReadonlySet<string>,
     bareSystemIds: ReadonlyMap<string, string>,
 ): string | undefined {
-    const resolvePlanetSystem = (targetId: string | undefined): string | undefined => {
-        if (!targetId || targetId === '*') return undefined;
-        // In EV Nova, missions target planets (spöbs). Always prioritize planetToSystem
-        // resolution because planet IDs and system IDs overlap numerically (e.g. spöb:163 Altia vs sÿst:163 Gefjon).
-        if (planetToSystem.has(targetId)) return planetToSystem.get(targetId);
-        const bare = targetId.replace(/^.*:/, '');
-        if (planetToSystem.has(bare)) return planetToSystem.get(bare);
-        // Fallback: if it was not found in any system's planet list, check if it was directly a system ID
-        if (systemIds.has(targetId)) return targetId;
-        if (bareSystemIds.has(bare)) return bareSystemIds.get(bare);
-        return undefined;
+    const resolveTarget = (
+        id: string | undefined,
+        preferSystem: boolean,
+    ): string | undefined => {
+        if (!id || id === '*') return undefined;
+        const bare = bareResourceId(id);
+        const byPlanet = planetToSystem.get(id) ?? planetToSystem.get(bare);
+        const bySystem = systemIds.has(id) ? id : bareSystemIds.get(bare);
+        return preferSystem ? (bySystem ?? byPlanet) : (byPlanet ?? bySystem);
     };
 
-    const resolveSystemId = (systemId: string | undefined): string | undefined => {
-        if (!systemId || systemId === '*') return undefined;
-        if (systemIds.has(systemId)) return systemId;
-        const bare = systemId.replace(/^.*:/, '');
-        if (bareSystemIds.has(bare)) return bareSystemIds.get(bare);
-        if (planetToSystem.has(systemId)) return planetToSystem.get(systemId);
-        if (planetToSystem.has(bare)) return planetToSystem.get(bare);
-        return undefined;
-    };
-
-    let targetSystem: string | undefined;
-    // 1. If we have not visited the travel destination yet, and it is a concrete destination (not '*')
-    if (!mission.travelVisited && mission.travelDestination && mission.travelDestination !== '*') {
-        targetSystem = resolvePlanetSystem(mission.travelDestination);
-    }
-    // 2. If travel destination is complete, or travel is anywhere ('*'), or travel destination could not be resolved,
-    // target the return destination
-    if (!targetSystem && mission.returnDestination && mission.returnDestination !== '*') {
-        targetSystem = resolvePlanetSystem(mission.returnDestination);
-    }
-    // 3. Otherwise try destination
-    if (!targetSystem && mission.destination && mission.destination !== '*') {
-        targetSystem = resolvePlanetSystem(mission.destination);
-    }
-    // 4. If this is a ship encounter in a system
-    if (!targetSystem && mission.shipSystem) {
-        targetSystem = resolveSystemId(mission.shipSystem);
-    }
-
-    return targetSystem;
+    // In EV Nova, missions target planets (spöbs) first because planet and system IDs overlap numerically.
+    return (!mission.travelVisited ? resolveTarget(mission.travelDestination, false) : undefined)
+        ?? resolveTarget(mission.returnDestination, false)
+        ?? resolveTarget(mission.destination, false)
+        ?? resolveTarget(mission.shipSystem, true);
 }
 
 export function getMissionDestinationMarkers(
@@ -214,17 +202,7 @@ export function getMissionDestinationMarkers(
         return markers;
     }
 
-    const planetToSystem = new Map<string, string>();
-    for (const sys of systems) {
-        for (const planetId of sys.planets ?? []) {
-            planetToSystem.set(planetId, sys.id);
-            const barePlanetId = planetId.replace(/^.*:/, '');
-            planetToSystem.set(barePlanetId, sys.id);
-        }
-    }
-
-    const systemIds = new Set(systems.map(s => s.id));
-    const bareSystemIds = new Map(systems.map(s => [s.id.replace(/^.*:/, ''), s.id]));
+    const { planetToSystem, systemIds, bareSystemIds } = buildSystemLookupIndex(systems);
 
     for (const mission of activeMissions) {
         if (mission.state !== 'active') {
@@ -273,17 +251,7 @@ export function getSystemMissionDetails(
     }
 
     const activeSystemId = resolveActiveSystemId(systemId, systems, missionBits) ?? systemId;
-
-    const planetToSystem = new Map<string, string>();
-    for (const sys of systems) {
-        for (const planetId of sys.planets ?? []) {
-            planetToSystem.set(planetId, sys.id);
-            planetToSystem.set(planetId.replace(/^.*:/, ''), sys.id);
-        }
-    }
-
-    const systemIds = new Set(systems.map(s => s.id));
-    const bareSystemIds = new Map(systems.map(s => [s.id.replace(/^.*:/, ''), s.id]));
+    const { planetToSystem, systemIds, bareSystemIds } = buildSystemLookupIndex(systems);
 
     for (const mission of activeMissions) {
         if (mission.state !== 'active') continue;

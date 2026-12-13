@@ -3,15 +3,26 @@ export function resourceId(id: string | number): string {
     return typeof id === 'number' ? `nova:${id}` : id;
 }
 
+/** Strip any namespace prefix (e.g. "nova:128" -> "128"). */
+export function bareResourceId(id: string | number): string {
+    return String(id).replace(/^.*:/, '');
+}
+
+/** Parse the numeric suffix of a resource id (e.g. "nova:128" -> 128), or NaN. */
+export function numericResourceId(id: string | number): number {
+    return Number(bareResourceId(id));
+}
+
 export function sameResourceId(
-    a: string | undefined,
-    b: string | undefined,
+    a: string | number | undefined,
+    b: string | number | undefined,
 ): boolean {
-    if (!a || !b) {
+    if (a === undefined || b === undefined || a === '' || b === '') {
         return false;
     }
-    return a === b
-        || a.replace(/^.*:/, '') === b.replace(/^.*:/, '');
+    const sa = String(a);
+    const sb = String(b);
+    return sa === sb || bareResourceId(sa) === bareResourceId(sb);
 }
 
 export const novaResourceId = (id: number): string => resourceId(id);

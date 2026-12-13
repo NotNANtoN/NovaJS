@@ -667,6 +667,43 @@ function canApplyComponentRemoval(
         && policyFor(componentName).allowOwnerRemoval === false);
 }
 
+function packEntityDelta(
+    componentStates: Map<string, unknown> | undefined,
+    componentDeltas: Map<string, unknown> | undefined,
+    removeComponents: Set<string> | undefined,
+): EntityDelta | undefined {
+    const packed: EntityDelta = {};
+    if (componentStates && componentStates.size > 0) packed.componentStates = componentStates;
+    if (componentDeltas && componentDeltas.size > 0) packed.componentDeltas = componentDeltas;
+    if (removeComponents && removeComponents.size > 0) packed.removeComponents = removeComponents;
+    return (packed.componentStates || packed.componentDeltas || packed.removeComponents)
+        ? packed
+        : undefined;
+}
+
+function filterDeltaComponents(
+    entityDelta: EntityDelta,
+    keepUpdate: (name: string) => boolean,
+    keepRemove: (name: string) => boolean = keepUpdate,
+    mapState?: (name: string, value: unknown) => unknown,
+): EntityDelta | undefined {
+    const componentStates = new Map<string, unknown>();
+    for (const [name, value] of entityDelta.componentStates ?? []) {
+        if (keepUpdate(name)) {
+            componentStates.set(name, mapState ? mapState(name, value) : value);
+        }
+    }
+    const componentDeltas = new Map<string, unknown>();
+    for (const [name, value] of entityDelta.componentDeltas ?? []) {
+        if (keepUpdate(name)) componentDeltas.set(name, value);
+    }
+    const removeComponents = new Set<string>();
+    for (const name of entityDelta.removeComponents ?? []) {
+        if (keepRemove(name)) removeComponents.add(name);
+    }
+    return packEntityDelta(componentStates, componentDeltas, removeComponents);
+}
+
 function filterEntityDelta(
     entityDelta: EntityDelta,
     entity: Entity,
@@ -678,31 +715,11 @@ function filterEntityDelta(
 ): EntityDelta | undefined {
     const context = mergeContext(
         source, peerIsAdmin, localUuid, localIsAdmin, owner);
-    const componentStates = new Map(
-        [...entityDelta.componentStates ?? []]
-            .filter(([name]) => canApplyComponentUpdate(
-                name, entity, context)),
+    return filterDeltaComponents(
+        entityDelta,
+        name => canApplyComponentUpdate(name, entity, context),
+        name => canApplyComponentRemoval(name, context),
     );
-    const componentDeltas = new Map(
-        [...entityDelta.componentDeltas ?? []]
-            .filter(([name]) => canApplyComponentUpdate(
-                name, entity, context)),
-    );
-    const removeComponents = new Set(
-        [...entityDelta.removeComponents ?? []]
-            .filter(name => canApplyComponentRemoval(name, context)),
-    );
-    const filtered: EntityDelta = {};
-    if (componentStates.size > 0) {
-        filtered.componentStates = componentStates;
-    }
-    if (componentDeltas.size > 0) {
-        filtered.componentDeltas = componentDeltas;
-    }
-    if (removeComponents.size > 0) {
-        filtered.removeComponents = removeComponents;
-    }
-    return Object.keys(filtered).length > 0 ? filtered : undefined;
 }
 
 function filterEncodedEntity(
@@ -755,84 +772,40 @@ function owningClientDelta(
     entity: Entity,
     serializer: Serializer,
 ): EntityDelta | undefined {
-    const componentStates = new Map(
-        [...entityDelta.componentStates ?? []]
-            .filter(([name]) => relaysOwnerEditVerbatim(name)),
-    );
-    const componentDeltas = new Map(
-        [...entityDelta.componentDeltas ?? []]
-            .filter(([name]) => relaysOwnerEditVerbatim(name)),
-    );
-    const removeComponents = new Set(
-        [...entityDelta.removeComponents ?? []]
-            .filter(name => relaysOwnerEditVerbatim(name)),
-    );
-    const filtered: EntityDelta = {};
-    if (componentStates.size > 0) {
-        filtered.componentStates = componentStates;
-    }
-    if (componentDeltas.size > 0) {
-        filtered.componentDeltas = componentDeltas;
-    }
-    if (removeComponents.size > 0) {
-        filtered.removeComponents = removeComponents;
-    }
+    const filtered: EntityDelta = filterDeltaComponents(
+        entityDelta, relaysOwnerEditVerbatim,
+    ) ?? {};
 
     const changedNames = new Set([
         ...entityDelta.componentStates?.keys() ?? [],
         ...entityDelta.componentDeltas?.keys() ?? [],
     ]);
     for (const componentName of changedNames) {
-        if (!policyFor(componentName).relayOwnerChanges) {
-            continue;
-        }
+        if (!policyFor(componentName).relayOwnerChanges) continue;
         const component = serializer.componentsByName.get(componentName);
-        if (!component || !entity.components.has(component)) {
-            continue;
-        }
+        if (!component || !entity.components.has(component)) continue;
         const encoded = encodeComponentSnapshot(
-            serializer,
-            component,
-            entity.components.get(component),
-        );
-        if (encoded === undefined) {
-            continue;
-        }
-        if (!filtered.componentStates) {
-            filtered.componentStates = new Map();
-        }
+            serializer, component, entity.components.get(component));
+        if (encoded === undefined) continue;
+        filtered.componentStates ??= new Map();
         filtered.componentStates.set(componentName, encoded);
     }
-    return Object.keys(filtered).length > 0 ? filtered : undefined;
+    return packEntityDelta(
+        filtered.componentStates,
+        filtered.componentDeltas,
+        filtered.removeComponents,
+    );
 }
 
 function mergeEntityDeltas(
     first: EntityDelta,
     second: EntityDelta,
 ): EntityDelta {
-    const merged: EntityDelta = {};
-    const componentStates = new Map([
-        ...(first.componentStates ?? []),
-        ...(second.componentStates ?? []),
-    ]);
-    const componentDeltas = new Map([
-        ...(first.componentDeltas ?? []),
-        ...(second.componentDeltas ?? []),
-    ]);
-    const removeComponents = new Set([
-        ...(first.removeComponents ?? []),
-        ...(second.removeComponents ?? []),
-    ]);
-    if (componentStates.size > 0) {
-        merged.componentStates = componentStates;
-    }
-    if (componentDeltas.size > 0) {
-        merged.componentDeltas = componentDeltas;
-    }
-    if (removeComponents.size > 0) {
-        merged.removeComponents = removeComponents;
-    }
-    return merged;
+    return packEntityDelta(
+        new Map([...(first.componentStates ?? []), ...(second.componentStates ?? [])]),
+        new Map([...(first.componentDeltas ?? []), ...(second.componentDeltas ?? [])]),
+        new Set([...(first.removeComponents ?? []), ...(second.removeComponents ?? [])]),
+    ) ?? {};
 }
 
 function containsMovementState(entityDelta: EntityDelta): boolean {
@@ -854,6 +827,14 @@ function canApplyMovementInbound(
     }
     // Client movement is accepted by the server, not directly by observers.
     return localIsAdmin && source === owner;
+}
+
+function withoutMovement(entityDelta: EntityDelta): EntityDelta | undefined {
+    return filterDeltaComponents(
+        entityDelta,
+        name => name !== MovementStateComponent.name,
+        () => true,
+    );
 }
 
 function separateMovementSnapshot(
@@ -883,23 +864,8 @@ function separateMovementSnapshot(
             }
         }
     }
-
-    const componentStates = new Map(entityDelta.componentStates ?? []);
-    const componentDeltas = new Map(entityDelta.componentDeltas ?? []);
-    componentStates.delete(MovementStateComponent.name);
-    componentDeltas.delete(MovementStateComponent.name);
-    const filtered: EntityDelta = {};
-    if (componentStates.size > 0) {
-        filtered.componentStates = componentStates;
-    }
-    if (componentDeltas.size > 0) {
-        filtered.componentDeltas = componentDeltas;
-    }
-    if (entityDelta.removeComponents?.size) {
-        filtered.removeComponents = entityDelta.removeComponents;
-    }
     return {
-        delta: Object.keys(filtered).length > 0 ? filtered : undefined,
+        delta: withoutMovement(entityDelta),
         movement,
     };
 }
@@ -910,35 +876,15 @@ function filterOutboundDelta(
     isAdmin: boolean,
     owner: string,
 ): EntityDelta | undefined {
-    const componentStates = new Map(
-        [...entityDelta.componentStates ?? []]
-            .filter(([name]) => canSendOutbound(name, localUuid, isAdmin, owner))
-            .map(([name, value]) => [
-                name,
-                name === MovementStateComponent.name
-                    ? quantizeEncodedMovement(value)
-                    : value,
-            ] as [string, unknown]),
+    const allowed = (name: string) => canSendOutbound(name, localUuid, isAdmin, owner);
+    return filterDeltaComponents(
+        entityDelta,
+        allowed,
+        allowed,
+        (name, value) => name === MovementStateComponent.name
+            ? quantizeEncodedMovement(value)
+            : value,
     );
-    const componentDeltas = new Map(
-        [...entityDelta.componentDeltas ?? []]
-            .filter(([name]) => canSendOutbound(name, localUuid, isAdmin, owner)),
-    );
-    const removeComponents = new Set(
-        [...entityDelta.removeComponents ?? []]
-            .filter(name => canSendOutbound(name, localUuid, isAdmin, owner)),
-    );
-    const filtered: EntityDelta = {};
-    if (componentStates.size > 0) {
-        filtered.componentStates = componentStates;
-    }
-    if (componentDeltas.size > 0) {
-        filtered.componentDeltas = componentDeltas;
-    }
-    if (removeComponents.size > 0) {
-        filtered.removeComponents = removeComponents;
-    }
-    return Object.keys(filtered).length > 0 ? filtered : undefined;
 }
 
 function sanitizeInboundEntity(
@@ -950,21 +896,22 @@ function sanitizeInboundEntity(
     hasExistingEntity: boolean,
 ): Entity {
     const owner = entity.components.get(MultiplayerData)?.owner ?? '';
+    const context = mergeContext(source, peerIsAdmin, localUuid, localIsAdmin, owner);
     for (const component of [...entity.components.keys()]) {
+        const policy = policyFor(component.name);
         if (!canApplyInbound(
             component.name, source, peerIsAdmin, localUuid, owner)) {
             // An owning-client component is retained on first creation: there
             // is no local state to preserve yet. local-only and server-owned
             // components still follow their policy on every full-state path
             // unless explicit initial owner state is accepted.
-            if (policyFor(component.name).authority !== 'owning-client'
-                && !(!hasExistingEntity && policyFor(component.name).acceptInitialOwnerState === true)) {
+            if (policy.authority !== 'owning-client'
+                && !(!hasExistingEntity && policy.acceptInitialOwnerState === true)) {
                 entity.components.delete(component);
             }
         } else if (!hasExistingEntity
-            && isOwnerToServer(mergeContext(
-                source, peerIsAdmin, localUuid, localIsAdmin, owner))
-            && policyFor(component.name).acceptInitialOwnerState === false) {
+            && isOwnerToServer(context)
+            && policy.acceptInitialOwnerState === false) {
             entity.components.delete(component);
         }
     }
@@ -1007,20 +954,6 @@ function mergeInboundState(
         }
     }
     return localEntity;
-}
-
-function withoutMovement(entityDelta: EntityDelta): EntityDelta | undefined {
-    const componentStates = new Map(entityDelta.componentStates ?? []);
-    const componentDeltas = new Map(entityDelta.componentDeltas ?? []);
-    componentStates.delete(MovementStateComponent.name);
-    componentDeltas.delete(MovementStateComponent.name);
-    const filtered: EntityDelta = {};
-    if (componentStates.size > 0) filtered.componentStates = componentStates;
-    if (componentDeltas.size > 0) filtered.componentDeltas = componentDeltas;
-    if (entityDelta.removeComponents?.size) {
-        filtered.removeComponents = entityDelta.removeComponents;
-    }
-    return Object.keys(filtered).length > 0 ? filtered : undefined;
 }
 
 export function multiplayer(communicator: Communicator,
@@ -1253,6 +1186,66 @@ export function multiplayer(communicator: Communicator,
         }
     }
 
+    function sendMessage(
+        message: Message,
+        sentAt: number,
+        destination?: string | Set<string>,
+    ) {
+        communicator.sendMessage(Message.encode({
+            ...message,
+            // `sentAt` is always in this communicator's clock domain.
+            sentAt,
+        }), destination);
+    }
+
+    function resolveLocalTime(time: { time: number; fixedDelta_ms?: number }, syncTime = false): number {
+        const localTime = time.fixedDelta_ms === undefined
+            ? Math.max(time.time, wallClockNow())
+            : time.time;
+        if (syncTime && time.fixedDelta_ms === undefined) {
+            // A lightweight multiplayer-only world (such as the browser
+            // room shell) may not install TimePlugin. Keep its sender
+            // clock advancing instead of reusing its initial fallback.
+            time.time = localTime;
+        }
+        return localTime;
+    }
+
+    function isChatVisibleToPeer(entry: ChatMessageEntry, peer: string): boolean {
+        return entry.to === 'all' || entry.to === peer || entry.from === peer;
+    }
+
+    function packOutboundMessage(fields: {
+        delta?: Map<string, EntityDelta>;
+        state?: Map<string, EncodedEntity>;
+        movementTimestamps?: Map<string, number>;
+        movementSequences?: Map<string, number>;
+        remove?: string[];
+        ownedUuids?: string[];
+        inputs?: Map<string, MovementCommand[]>;
+        inputAcks?: Map<string, InputAck>;
+        chat?: ChatMessageEntry[];
+        stateHashes?: Map<string, number>;
+    }): Message | undefined {
+        const message: Message = {};
+        let hasPayload = false;
+        if (fields.delta && fields.delta.size > 0) { message.delta = fields.delta; hasPayload = true; }
+        if (fields.state && fields.state.size > 0) { message.state = fields.state; hasPayload = true; }
+        if (fields.movementTimestamps && fields.movementTimestamps.size > 0) {
+            message.movementTimestamps = fields.movementTimestamps;
+        }
+        if (fields.movementSequences && fields.movementSequences.size > 0) {
+            message.movementSequences = fields.movementSequences;
+        }
+        if (fields.remove && fields.remove.length > 0) { message.remove = fields.remove; hasPayload = true; }
+        if (fields.ownedUuids && fields.ownedUuids.length > 0) { message.ownedUuids = fields.ownedUuids; hasPayload = true; }
+        if (fields.inputs && fields.inputs.size > 0) { message.inputs = fields.inputs; hasPayload = true; }
+        if (fields.inputAcks && fields.inputAcks.size > 0) { message.inputAcks = fields.inputAcks; hasPayload = true; }
+        if (fields.chat && fields.chat.length > 0) { message.chat = fields.chat; hasPayload = true; }
+        if (fields.stateHashes && fields.stateHashes.size > 0) { message.stateHashes = fields.stateHashes; hasPayload = true; }
+        return hasPayload ? message : undefined;
+    }
+
     const relayedDeltas = new Map<string, EntityDelta>();
     const relayedStates = new Map<string, EncodedEntity>();
     const movementTimestamps = new Map<string, number>();
@@ -1295,15 +1288,7 @@ export function multiplayer(communicator: Communicator,
             }
 
             const isAdmin = comms.admins.has(comms.uuid);
-            const localTime = time.fixedDelta_ms === undefined
-                ? Math.max(time.time, wallClockNow())
-                : time.time;
-            if (time.fixedDelta_ms === undefined) {
-                // A lightweight multiplayer-only world (such as the browser
-                // room shell) may not install TimePlugin. Keep its sender
-                // clock advancing instead of reusing its initial fallback.
-                time.time = localTime;
-            }
+            const localTime = resolveLocalTime(time, true);
 
             function observeSourceClock(source: string, sourceTime: number) {
                 const clock = networkTiming.clock(source);
@@ -1456,21 +1441,31 @@ export function multiplayer(communicator: Communicator,
                 }
             }
 
-            function encodeReplicatedEntity(
+            function enqueueRemotePresentation(
                 entity: Entity,
-                uuid: string,
-                owner: string,
-            ): EncodedEntity {
-                return encodeEntityForPeers(
-                    serializer, entity, uuid, owner, comms.uuid!, isAdmin);
-            }
-
-            function randomAdmin() {
-                const remoteAdmins = [...comms.admins]
-                    .filter(admin => admin !== comms.uuid);
-                return remoteAdmins[
-                    Math.floor(Math.random() * remoteAdmins.length)
-                ];
+                movementState: MovementState,
+                source: string,
+                sourceTime: number | undefined,
+                sequence: number | undefined,
+            ): void {
+                let presentation = entity.components
+                    .get(RemoteMovementPresentationComponent);
+                if (!presentation) {
+                    presentation = { snapshots: [] };
+                    entity.components.set(
+                        RemoteMovementPresentationComponent,
+                        presentation,
+                    );
+                }
+                recordRemoteGuidance(entity, movementState, source, sourceTime, sequence);
+                const clock = networkTiming.clock(source);
+                presentation.clock = clock;
+                queueRemoteMovementSnapshot(
+                    presentation,
+                    movementState,
+                    sourceTime ?? localTime - clock.offset,
+                    sequence,
+                );
             }
 
             // Request initial state
@@ -1479,27 +1474,21 @@ export function multiplayer(communicator: Communicator,
                     // The authoritative world is already the source of truth.
                     comms.initialStateRequested = true;
                 } else {
-                    const admin = randomAdmin();
+                    const remoteAdmins = [...comms.admins]
+                        .filter(admin => admin !== comms.uuid);
+                    const admin = remoteAdmins[
+                        Math.floor(Math.random() * remoteAdmins.length)
+                    ];
                     if (admin) {
                         sendMessage({
                             requestState: {
                                 uuids: new Set(),
                                 invert: true,
                             }
-                        }, admin);
+                        }, localTime, admin);
                         comms.initialStateRequested = true;
                     }
                 }
-            }
-
-            function sendMessage(message: Message, destination?: string) {
-                communicator.sendMessage(Message.encode({
-                    ...message,
-                    // `sentAt` is always in this communicator's clock
-                    // domain. In particular, a server must not forward a
-                    // client-owned timestamp from an incoming packet.
-                    sentAt: localTime,
-                }), destination);
             }
 
             const entityMap = new Map(query.map(([uuid, entity, data]) =>
@@ -1571,7 +1560,7 @@ export function multiplayer(communicator: Communicator,
                     lastClockReplyAt.set(source, localTime);
                     sendMessage({ clockReply: {
                         id: message.clockProbe.id, receivedAt: localTime, sentAt: localTime,
-                    } }, source);
+                    } }, localTime, source);
                 }
 
                 // Set admins
@@ -1580,59 +1569,46 @@ export function multiplayer(communicator: Communicator,
                 }
 
                 // Handle chat messages
-                if (message.chat && message.chat.length > 0) {
-                    for (const entry of message.chat) {
-                        if (isAdmin) {
-                            relayedChat.push(entry);
-                        } else {
-                            if (entry.to === comms.uuid || entry.to === 'all' || entry.from === comms.uuid) {
-                                emit(ChatMessageEvent, entry);
-                            }
-                        }
+                for (const entry of message.chat ?? []) {
+                    if (isAdmin) {
+                        relayedChat.push(entry);
+                    } else if (isChatVisibleToPeer(entry, comms.uuid)) {
+                        emit(ChatMessageEvent, entry);
                     }
                 }
 
                 // Send requested states
                 if (message.requestState) {
-                    let uuidsToSend: string[];
-                    if (message.requestState.invert) {
-                        uuidsToSend = [...setDifference(entityUuids, message.requestState.uuids)];
-                    } else {
-                        uuidsToSend = [...message.requestState.uuids].filter(
-                            uuid => entityUuids.has(uuid));
-                    }
+                    let uuidsToSend = message.requestState.invert
+                        ? [...setDifference(entityUuids, message.requestState.uuids)]
+                        : [...message.requestState.uuids].filter(uuid => entityUuids.has(uuid));
                     // The filters above use the start-of-step snapshot, which
                     // can still name an entity a peer removed earlier in this
                     // same step.
-                    uuidsToSend = uuidsToSend.filter(
-                        uuid => entityMap.has(uuid));
+                    uuidsToSend = uuidsToSend.filter(uuid => entityMap.has(uuid));
                     if (isAdmin) {
                         const interested = interestedEntityUuids(source);
-                        uuidsToSend = uuidsToSend.filter(
-                            uuid => interested.has(uuid));
+                        uuidsToSend = uuidsToSend.filter(uuid => interested.has(uuid));
                     }
 
                     const stateMovementTimestamps = new Map<string, number>();
                     const stateMovementSequences = new Map<string, number>();
                     const state = new Map(uuidsToSend.map(entityUuid => {
-                        const entry = entityMap.get(entityUuid)!;
-                        const { entity } = entry;
-                        const owner = entity.components
-                            .get(MultiplayerData)?.owner ?? '';
+                        const { entity } = entityMap.get(entityUuid)!;
+                        const owner = entity.components.get(MultiplayerData)?.owner ?? '';
                         if (entity.components.has(MovementStateComponent)) {
                             stateMovementTimestamps.set(entityUuid, movementTimestamp(entityUuid, localTime));
-                            stateMovementSequences.set(
-                                entityUuid, nextMovementSequence(entityUuid));
+                            stateMovementSequences.set(entityUuid, nextMovementSequence(entityUuid));
                         }
-                        return [entityUuid, encodeReplicatedEntity(
-                            entity, entityUuid, owner)];
+                        return [entityUuid, encodeEntityForPeers(
+                            serializer, entity, entityUuid, owner, comms.uuid!, isAdmin)];
                     }));
 
                     sendMessage({
                         state,
                         movementTimestamps: stateMovementTimestamps,
                         movementSequences: stateMovementSequences,
-                    }, source);
+                    }, localTime, source);
                     if (isAdmin) {
                         const known = interestedEntitiesByPeer.get(source)
                             ?? new Set<string>();
@@ -1809,23 +1785,8 @@ export function multiplayer(communicator: Communicator,
                     }
                     if (remoteMovement && decodedMovement
                         && movementAccepted && movement) {
-                        let presentation = entity.components
-                            .get(RemoteMovementPresentationComponent);
-                        if (!presentation) {
-                            presentation = { snapshots: [] };
-                            entity.components.set(
-                                RemoteMovementPresentationComponent,
-                                presentation,
-                            );
-                        }
-                        recordRemoteGuidance(entity, decodedMovement, source, movement.sourceTime, movement.sequence);
-                        presentation.clock = networkTiming.clock(source);
-                        queueRemoteMovementSnapshot(
-                            presentation,
-                            decodedMovement,
-                            movement.sourceTime ?? localTime - networkTiming.clock(source).offset,
-                            movement.sequence,
-                        );
+                        enqueueRemotePresentation(
+                            entity, decodedMovement, source, movement.sourceTime, movement.sequence);
                     }
                     if (decodedMovement && movementAccepted) {
                         rememberOwnerMovement(
@@ -1856,8 +1817,8 @@ export function multiplayer(communicator: Communicator,
                         // Forward the authoritative basis for a newly seen
                         // client-owned entity. Its movement metadata is
                         // restamped below just like a delta relay.
-                        relayedStates.set(uuid, encodeReplicatedEntity(
-                            entity, uuid, multiplayerData.owner));
+                        relayedStates.set(uuid, encodeEntityForPeers(
+                            serializer, entity, uuid, multiplayerData.owner, comms.uuid!, isAdmin));
                         if (entity.components.has(MovementStateComponent)) {
                             markMovement(uuid, movementTimestamp(uuid, localTime));
                         }
@@ -1897,58 +1858,25 @@ export function multiplayer(communicator: Communicator,
                             isAdmin,
                             owner,
                         );
-                        const remoteMovement = peerIsAdmin
-                            && owner !== comms.uuid
-                            && delta !== undefined
-                            && containsMovementState(delta);
-                        const movementCanApply = delta !== undefined
-                            && containsMovementState(delta)
-                            && canApplyMovementInbound(
-                                source,
-                                peerIsAdmin,
-                                isAdmin,
-                                comms.uuid!,
-                                owner,
-                            );
+                        const hasMovement = delta !== undefined && containsMovementState(delta);
+                        const remoteMovement = peerIsAdmin && owner !== comms.uuid && hasMovement;
+                        const movementCanApply = hasMovement && canApplyMovementInbound(
+                            source, peerIsAdmin, isAdmin, comms.uuid!, owner);
                         let movementAccepted = true;
-                        let movement: ReturnType<typeof movementMetadata>
-                            | undefined;
-                        if (delta && containsMovementState(delta)) {
+                        let movement: ReturnType<typeof movementMetadata> | undefined;
+                        if (delta && hasMovement) {
                             const separated = separateMovementSnapshot(delta, entity);
                             movement = movementMetadata(source, uuid, message);
                             movementAccepted = movementCanApply
                                 && separated.movement !== undefined
                                 && acceptMovement(
-                                    uuid,
-                                    source,
-                                    peerIsAdmin,
-                                    movement.sequence,
-                                    movement.sourceTime,
-                                );
-                            if (remoteMovement) {
-                                delta = separated.delta;
-                            } else if (!movementAccepted) {
+                                    uuid, source, peerIsAdmin, movement.sequence, movement.sourceTime);
+                            if (remoteMovement || !movementAccepted) {
                                 delta = separated.delta;
                             }
-                            if (remoteMovement && separated.movement
-                                && movementAccepted && movement) {
-                                let presentation = entity.components
-                                    .get(RemoteMovementPresentationComponent);
-                                if (!presentation) {
-                                    presentation = { snapshots: [] };
-                                    entity.components.set(
-                                        RemoteMovementPresentationComponent,
-                                        presentation,
-                                    );
-                                }
-                                recordRemoteGuidance(entity, separated.movement, source, movement.sourceTime, movement.sequence);
-                                presentation.clock = networkTiming.clock(source);
-                                queueRemoteMovementSnapshot(
-                                    presentation,
-                                    separated.movement,
-                                    movement.sourceTime ?? localTime - networkTiming.clock(source).offset,
-                                    movement.sequence,
-                                );
+                            if (remoteMovement && separated.movement && movementAccepted && movement) {
+                                enqueueRemotePresentation(
+                                    entity, separated.movement, source, movement.sourceTime, movement.sequence);
                             }
                             if (separated.movement && movementAccepted) {
                                 rememberOwnerMovement(
@@ -2128,7 +2056,7 @@ export function multiplayer(communicator: Communicator,
             for (const peer of communicator.peers.current.value) {
                 if (peer === comms.uuid || (!isAdmin && !comms.admins.has(peer))) continue;
                 const probe = networkTiming.clock(peer).probe(localTime);
-                if (probe) sendMessage({ clockProbe: probe }, peer);
+                if (probe) sendMessage({ clockProbe: probe }, localTime, peer);
             }
 
             if (fullStateRequests.size > 0) {
@@ -2138,7 +2066,7 @@ export function multiplayer(communicator: Communicator,
                         requestState: {
                             uuids, invert: false,
                         }
-                    }, source);
+                    }, localTime, source);
                 }
             }
         },
@@ -2156,30 +2084,11 @@ export function multiplayer(communicator: Communicator,
             }
 
             const isAdmin = comms.admins.has(comms.uuid);
-            const localTime = time.fixedDelta_ms === undefined
-                ? Math.max(time.time, wallClockNow())
-                : time.time;
-
-            function sendMessage(message: Message,
-                destination?: string | Set<string>) {
-                communicator.sendMessage(Message.encode({
-                    ...message,
-                    sentAt: localTime,
-                }), destination);
-            }
+            const localTime = resolveLocalTime(time);
 
             const entityMap = new Map(query.map(([uuid, entity, data]) =>
                 [uuid, { entity, data }]));
             const entityUuids = new Set(entityMap.keys());
-
-            function encodeReplicatedEntity(
-                entity: Entity,
-                uuid: string,
-                owner: string,
-            ): EncodedEntity {
-                return encodeEntityForPeers(
-                    serializer, entity, uuid, owner, comms.uuid!, isAdmin);
-            }
 
             const currentOwners = new Map([...entityMap].map(([uuid, val]) =>
                 [uuid, val.entity.components.get(MultiplayerData)!.owner]));
@@ -2218,13 +2127,13 @@ export function multiplayer(communicator: Communicator,
                     relayedStates.delete(uuid);
                     continue;
                 }
-                relayedStates.set(uuid, encodeReplicatedEntity(
-                    entry.entity, uuid, entry.data.owner));
+                relayedStates.set(uuid, encodeEntityForPeers(
+                    serializer, entry.entity, uuid, entry.data.owner, comms.uuid!, isAdmin));
             }
 
             const delta = new Map<string, EntityDelta>(relayedDeltas);
             const state = new Map<string, EncodedEntity>(relayedStates);
-            let ownedUuids: string[] = [];
+            const ownedUuids: string[] = [];
             const remove = [...removedEntities].filter(entityUuid =>
                 entityOwners.get(entityUuid) === comms.uuid || isAdmin);
 
@@ -2244,8 +2153,8 @@ export function multiplayer(communicator: Communicator,
                     continue;
                 }
 
-                state.set(uuid, encodeReplicatedEntity(
-                    entity, uuid, val.data.owner));
+                state.set(uuid, encodeEntityForPeers(
+                    serializer, entity, uuid, val.data.owner, comms.uuid!, isAdmin));
                 if (entity.components.has(MovementStateComponent)) {
                     markMovement(uuid, movementTimestamp(uuid, localTime));
                     lastMovementSnapshotAt.set(uuid, localTime);
@@ -2444,40 +2353,19 @@ export function multiplayer(communicator: Communicator,
             const outboundChat = [...(comms.outboundChat ?? []), ...relayedChat];
             comms.outboundChat = [];
 
-            const changes: Message = {};
-
-            let send = false;
-            if (outboundChat.length > 0) {
-                changes.chat = outboundChat;
-                send = true;
-            }
-            if (delta.size > 0) {
-                changes.delta = delta;
-                send = true;
-            }
-            if (state.size > 0) {
-                changes.state = state;
-                send = true;
-            }
-            if (movementTimestamps.size > 0) {
-                changes.movementTimestamps = movementTimestamps;
-            }
-            if (movementSequences.size > 0) {
-                changes.movementSequences = movementSequences;
-            }
-            if (remove.length > 0) {
-                changes.remove = remove;
-                send = true;
-            }
-            if (ownedUuids.length > 0) {
-                changes.ownedUuids = ownedUuids;
-                send = true;
-            }
             if (inputs.size > 0) {
-                changes.inputs = inputs;
                 lastInputSendAt = localTime;
-                send = true;
             }
+            const changes = packOutboundMessage({
+                chat: outboundChat,
+                delta,
+                state,
+                movementTimestamps,
+                movementSequences,
+                remove,
+                ownedUuids,
+                inputs,
+            });
 
             const interestByPeer = isAdmin
                 ? computeInterest(entityMap,
@@ -2490,24 +2378,19 @@ export function multiplayer(communicator: Communicator,
 
             function sendInterestManagedChanges(peer: string): void {
                 const interested = interestByPeer.get(peer)!;
-                const previous = interestedEntitiesByPeer.get(peer)
-                    ?? new Set<string>();
+                const previous = interestedEntitiesByPeer.get(peer) ?? new Set<string>();
                 const entering = setDifference(interested, previous);
                 const leaving = setDifference(previous, interested);
                 const peerState = new Map(
                     [...state].filter(([uuid]) => interested.has(uuid)));
                 for (const uuid of entering) {
-                    if (peerState.has(uuid)) {
-                        continue;
-                    }
+                    if (peerState.has(uuid)) continue;
                     const entry = entityMap.get(uuid);
-                    if (!entry) {
-                        continue;
-                    }
+                    if (!entry) continue;
                     let encoded = enteringStates.get(uuid);
                     if (!encoded) {
-                        encoded = encodeReplicatedEntity(
-                            entry.entity, uuid, ownerOf(entry.entity) ?? '');
+                        encoded = encodeEntityForPeers(
+                            serializer, entry.entity, uuid, ownerOf(entry.entity) ?? '', comms.uuid!, isAdmin);
                         enteringStates.set(uuid, encoded);
                     }
                     peerState.set(uuid, encoded);
@@ -2523,89 +2406,55 @@ export function multiplayer(communicator: Communicator,
                         }
                         return [[uuid, entityDelta]];
                     }));
-                const peerRemove = new Set([
+                const peerRemove = [...new Set([
                     ...remove.filter(uuid => previous.has(uuid)),
                     ...leaving,
-                ]);
+                ])];
                 const movementUuids = new Set<string>();
                 for (const [uuid, entityDelta] of peerDelta) {
-                    if (containsMovementState(entityDelta)) {
-                        movementUuids.add(uuid);
-                    }
+                    if (containsMovementState(entityDelta)) movementUuids.add(uuid);
                 }
                 for (const [uuid, encodedEntity] of peerState) {
-                    if (encodedEntity.components.some(
-                        ([name]) => name === MovementStateComponent.name)) {
+                    if (encodedEntity.components.some(([name]) => name === MovementStateComponent.name)) {
                         movementUuids.add(uuid);
                     }
                 }
                 const peerMovementTimestamps = new Map<string, number>();
                 const peerMovementSequences = new Map<string, number>();
                 for (const uuid of movementUuids) {
-                    peerMovementTimestamps.set(
-                        uuid, movementTimestamps.get(uuid) ?? localTime);
-                    peerMovementSequences.set(
-                        uuid,
-                        movementSequences.get(uuid)
-                            ?? nextMovementSequence(uuid),
-                    );
+                    peerMovementTimestamps.set(uuid, movementTimestamps.get(uuid) ?? localTime);
+                    peerMovementSequences.set(uuid, movementSequences.get(uuid) ?? nextMovementSequence(uuid));
                 }
 
-                const peerChanges: Message = {};
-                let peerSend = false;
-                if (peerDelta.size > 0) {
-                    peerChanges.delta = peerDelta;
-                    peerSend = true;
-                }
-                if (peerState.size > 0) {
-                    peerChanges.state = peerState;
-                    peerSend = true;
-                }
-                if (peerMovementTimestamps.size > 0) {
-                    peerChanges.movementTimestamps = peerMovementTimestamps;
-                    peerChanges.movementSequences = peerMovementSequences;
-                }
-                if (peerRemove.size > 0) {
-                    peerChanges.remove = [...peerRemove];
-                    peerSend = true;
-                }
-                if (ownedUuids.length > 0) {
-                    peerChanges.ownedUuids = ownedUuids;
-                    peerSend = true;
-                }
-                if (inputAcksByOwner.has(peer)) {
-                    peerChanges.inputAcks = inputAcksByOwner.get(peer);
-                    peerSend = true;
-                }
-                const peerChat = outboundChat.filter(c => c.to === 'all' || c.to === peer || c.from === peer);
-                if (peerChat.length > 0) {
-                    peerChanges.chat = peerChat;
-                    peerSend = true;
-                }
-                if (localTime - (lastStateHashAt.get(peer) ?? -Infinity)
-                    >= STATE_HASH_INTERVAL_MS) {
+                let stateHashes: Map<string, number> | undefined;
+                if (localTime - (lastStateHashAt.get(peer) ?? -Infinity) >= STATE_HASH_INTERVAL_MS) {
                     lastStateHashAt.set(peer, localTime);
-                    const hashes = new Map<string, number>();
+                    stateHashes = new Map<string, number>();
                     for (const uuid of interested) {
-                        // Not yet known to the peer: its full state is in
-                        // this very packet.
                         if (entering.has(uuid)) continue;
                         const entry = entityMap.get(uuid);
                         if (!entry) continue;
                         const owner = ownerOf(entry.entity) ?? '';
                         if (owner === peer) continue;
-                        const hash = replicatedStateHash(
-                            serializer, entry.entity, owner, peer);
-                        if (hash !== undefined) hashes.set(uuid, hash);
-                    }
-                    if (hashes.size > 0) {
-                        peerChanges.stateHashes = hashes;
-                        peerSend = true;
+                        const hash = replicatedStateHash(serializer, entry.entity, owner, peer);
+                        if (hash !== undefined) stateHashes.set(uuid, hash);
                     }
                 }
+
+                const peerChanges = packOutboundMessage({
+                    delta: peerDelta,
+                    state: peerState,
+                    movementTimestamps: peerMovementTimestamps,
+                    movementSequences: peerMovementSequences,
+                    remove: peerRemove,
+                    ownedUuids,
+                    inputAcks: inputAcksByOwner.has(peer) ? inputAcksByOwner.get(peer) : undefined,
+                    chat: outboundChat.filter(entry => isChatVisibleToPeer(entry, peer)),
+                    stateHashes,
+                });
                 interestedEntitiesByPeer.set(peer, interested);
-                if (peerSend) {
-                    sendMessage(peerChanges, peer);
+                if (peerChanges) {
+                    sendMessage(peerChanges, localTime, peer);
                 }
             }
 
@@ -2615,17 +2464,16 @@ export function multiplayer(communicator: Communicator,
                         sendInterestManagedChanges(peer);
                     }
                 }
-            } else if (send) {
+            } else if (changes) {
                 // Clients talk only to the authority. A room broadcast made
                 // every other client apply this peer's changes directly and
                 // then again from the server relay, bypassing interest
                 // management and server-side filtering.
                 const peers = communicator.peers.current.value;
                 const admins = new Set([...comms.admins]
-                    .filter(admin => admin !== comms.uuid
-                        && peers.has(admin)));
+                    .filter(admin => admin !== comms.uuid && peers.has(admin)));
                 // Serverless peer-to-peer rooms (tests, demos) still broadcast.
-                sendMessage(changes, admins.size > 0 ? admins : undefined);
+                sendMessage(changes, localTime, admins.size > 0 ? admins : undefined);
             }
         }
     });

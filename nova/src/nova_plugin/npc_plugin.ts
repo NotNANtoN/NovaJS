@@ -67,6 +67,13 @@ import {
 import { SystemIdResource } from "./system_id_resource";
 import { CloakStateComponent } from "./cloaking_plugin";
 import { ConquestBotComponent, estimateHullCombatTier } from "./conquest_config";
+import { fnv1a32 } from "../common/hash";
+import {
+    applyFlightCommand,
+    isTargetInactive,
+    setThrustHeading,
+    stopAllWeapons,
+} from "./ship_actions";
 export {
     ChooseRandomTargetComponent,
     GovtComponent,
@@ -906,9 +913,12 @@ export function calculateLeadAimAngle(
     if (!weaponData || weaponData.type === "BeamWeaponData") {
         return targetPosition.subtract(sourcePosition).angle;
     }
-    const shotSpeed = weaponData.shotSpeed
-        ?? (weaponData as any).physics?.speed
-        ?? 300;
+    const physicsSpeed = "physics" in weaponData && typeof weaponData.physics === "object"
+        && weaponData.physics !== null && "speed" in weaponData.physics
+        && typeof weaponData.physics.speed === "number"
+        ? weaponData.physics.speed
+        : undefined;
+    const shotSpeed = weaponData.shotSpeed ?? physicsSpeed ?? 300;
     if (!(shotSpeed > 0)) {
         return targetPosition.subtract(sourcePosition).angle;
     }
@@ -977,23 +987,17 @@ export const FollowAI = new System({
             movementState.accelerating = 0;
             return;
         }
-        if (jumpState) {
-            return;
-        }
-        if (!target.target) {
+        if (jumpState || !target.target) {
             return;
         }
         const targetEntity = entities.get(target.target);
-        if (!targetEntity
-            || targetEntity.components.has(DestructionStartedComponent)
-            || targetEntity.components.has(PlayerDeathComponent)
-            || targetEntity.components.get(JumpStateComponent)?.phase === 'departing') {
+        if (isTargetInactive(targetEntity)) {
             target.target = undefined;
             movementState.turnTo = null;
             movementState.accelerating = 0;
             return;
         }
-        const targetMovement = targetEntity.components.get(MovementStateComponent);
+        const targetMovement = targetEntity!.components.get(MovementStateComponent);
         if (!targetMovement) {
             movementState.turnTo = null;
             movementState.accelerating = 0;
@@ -1017,15 +1021,9 @@ export const FollowAI = new System({
         const baseStandoff = getCombatStandoff(weapons, gameData, standoffMultiplier);
 
         if (fleeing?.threat === target.target) {
-            const command = fleeFromTarget(
-                movementState,
-                targetMovement,
-                physics,
-                { distance: fleeing.distance },
-            );
-            movementState.turnTo = command.turnTo;
-            movementState.accelerating = command.accelerating;
-            movementState.turnBack = command.turnBack;
+            applyFlightCommand(movementState, fleeFromTarget(
+                movementState, targetMovement, physics, { distance: fleeing.distance },
+            ));
         } else if (!shipData) {
             // Legacy/minimal test entities without ShipDataComponent use the
             // station-keeping approach controller directly.
@@ -1034,56 +1032,39 @@ export const FollowAI = new System({
             });
             const isBraking = command.turnTo !== null
                 && Math.abs(headingError(leadAngle, command.turnTo)) > Math.PI * 0.5;
-            if (isBraking) {
-                movementState.turnTo = command.turnTo;
-            } else if (distance <= effectiveRange * 1.1) {
-                movementState.turnTo = leadAngle;
-            } else {
-                movementState.turnTo = command.turnTo ?? leadAngle;
-            }
-            movementState.accelerating = command.accelerating;
-            movementState.turnBack = command.turnBack;
+            applyFlightCommand(movementState, {
+                ...command,
+                turnTo: isBraking
+                    ? command.turnTo
+                    : (distance <= effectiveRange * 1.1 ? leadAngle : (command.turnTo ?? leadAngle)),
+            });
         } else if (tactic === "broadside") {
             // Capital ship / Carrier combat orbit: stay under power while keeping
             // 360° heavy turrets, missile tubes, and fighter bays in optimal range.
             const orbitRadius = Math.max(280, Math.min(480, baseStandoff));
             if (distance > orbitRadius * 1.35) {
-                movementState.turnTo = leadAngle;
                 const err = Math.abs(headingError(movementState.rotation, leadAngle));
-                movementState.accelerating = err <= Math.PI * 0.35 ? 1 : 0;
-                movementState.turnBack = false;
+                setThrustHeading(movementState, leadAngle, err <= Math.PI * 0.35 ? 1 : 0);
             } else {
-                const tangentA = toTarget.angle.add(Math.PI * 0.5);
-                const tangentB = toTarget.angle.subtract(Math.PI * 0.5);
-                const diffA = Math.abs(headingError(movementState.rotation, tangentA));
-                const diffB = Math.abs(headingError(movementState.rotation, tangentB));
+                const diffA = Math.abs(headingError(movementState.rotation, toTarget.angle.add(Math.PI * 0.5)));
+                const diffB = Math.abs(headingError(movementState.rotation, toTarget.angle.subtract(Math.PI * 0.5)));
                 const sign = diffA <= diffB ? 1 : -1;
-                // Spiral slightly inward when far, tangent at orbitRadius, slightly outward when point-blank
                 const spiralOffset = distance > orbitRadius * 1.05
                     ? Math.PI * 0.36
                     : distance < orbitRadius * 0.6
                         ? Math.PI * 0.66
                         : Math.PI * 0.48;
-                movementState.turnTo = toTarget.angle.add(sign * spiralOffset);
-                movementState.accelerating = 1;
-                movementState.turnBack = false;
+                setThrustHeading(movementState, toTarget.angle.add(sign * spiralOffset));
             }
         } else {
-            // Active combat engagement for fighters, gunboats, destroyers, and cruisers:
-            // Keep nose aimed at leadAngle inside weapon range so forward guns/beams/railguns
-            // fire continuously instead of spinning 180° around to brake!
+            // Active combat engagement for fighters, gunboats, destroyers, and cruisers
             const breakawayDist = Math.min(65, Math.max(46, effectiveRange * 0.25));
             const engagementDist = Math.max(effectiveRange * 1.25, baseStandoff * 1.45, 320);
-            const bankSign = (hashUuid(selfUuid) & 1) === 0 ? 1 : -1;
+            const bankSign = (fnv1a32(selfUuid) & 1) === 0 ? 1 : -1;
 
             if (distance < breakawayDist) {
-                // Point-blank slash pass: bank sharply past the target to avoid ramming
-                movementState.turnTo = leadAngle.add(bankSign * Math.PI * 0.55);
-                movementState.accelerating = 1;
-                movementState.turnBack = false;
+                setThrustHeading(movementState, leadAngle.add(bankSign * Math.PI * 0.55));
             } else if (distance <= engagementDist) {
-                movementState.turnTo = leadAngle;
-                movementState.turnBack = false;
                 const aimError = Math.abs(headingError(movementState.rotation, leadAngle));
                 const relVel = movementState.velocity.subtract(targetMovement.velocity);
                 const closingSpeed = distance > 0
@@ -1092,24 +1073,15 @@ export const FollowAI = new System({
                 const desiredMinRange = tactic === "dogfight"
                     ? Math.max(85, effectiveRange * 0.42)
                     : Math.max(130, baseStandoff * 0.65);
-                if (aimError > Math.PI * 0.35) {
-                    movementState.accelerating = 0;
-                } else if (
-                    distance > desiredMinRange
-                    || closingSpeed < physics.maxVelocity * 0.25
-                ) {
-                    movementState.accelerating = 1;
-                } else {
-                    movementState.accelerating = 0;
-                }
+                const throttle = aimError <= Math.PI * 0.35
+                    && (distance > desiredMinRange || closingSpeed < physics.maxVelocity * 0.25)
+                    ? 1 : 0;
+                setThrustHeading(movementState, leadAngle, throttle);
             } else {
-                // Long-range pursuit: close rapidly toward weapon range
                 const command = approachTarget(movementState, targetMovement, physics, {
                     standoff: Math.max(110, baseStandoff * 0.65),
                 });
-                movementState.turnTo = command.turnTo ?? leadAngle;
-                movementState.accelerating = command.accelerating;
-                movementState.turnBack = false;
+                setThrustHeading(movementState, command.turnTo ?? leadAngle, command.accelerating);
             }
         }
 
@@ -1304,21 +1276,12 @@ export const ShootAllWeaponsAI = new System({
             return;
         }
         if (destructionStarted || armor && armor.current <= 0) {
-            for (const weapon of weapons.values()) {
-                if (weapon.firing) weapon.firing = false;
-                if (weapon.target !== undefined) weapon.target = undefined;
-            }
+            stopAllWeapons(weapons, true);
             return;
         }
         const targetUuid = target.target;
-        if (targetUuid) {
-            const ent = entities.get(targetUuid);
-            if (!ent
-                || ent.components.has(DestructionStartedComponent)
-                || ent.components.has(PlayerDeathComponent)
-                || ent.components.get(JumpStateComponent)?.phase === 'departing') {
-                target.target = undefined;
-            }
+        if (targetUuid && isTargetInactive(entities.get(targetUuid))) {
+            target.target = undefined;
         }
         const targetEntity = target.target
             ? entities.get(target.target)
@@ -1344,29 +1307,17 @@ export const ShootAllWeaponsAI = new System({
             const targetBot = targetEntity.components.get(ConquestBotComponent);
             const targetWeapons = targetEntity.components.get(WeaponsStateComponent);
             const isClassifiedTarget = Boolean(
-                targetShip
-                || targetShipData
-                || targetShield
-                || targetArmor
-                || targetPlayerState
-                || targetBot,
+                targetShip || targetShipData || targetShield
+                || targetArmor || targetPlayerState || targetBot,
             );
-            let targetHasHeavyOrSecondaryWeapons = false;
+            let targetHasHeavyOrSecondaryWeapons = Boolean(targetWeapons && targetWeapons.size >= 3);
             let targetFiringSecondaryAtSelf = false;
-            if (targetWeapons) {
-                if (targetWeapons.size >= 3) {
-                    targetHasHeavyOrSecondaryWeapons = true;
-                }
-                for (const [wId, wState] of targetWeapons) {
-                    const wData = gameData.data.Weapon.getCached(wId);
-                    if (!wData) continue;
-                    const ordTier = classifyWeaponOrdnanceTier(wData);
-                    if (ordTier !== 'primary') {
-                        targetHasHeavyOrSecondaryWeapons = true;
-                        if (wState.firing && (!wState.target || wState.target === selfUuid)) {
-                            targetFiringSecondaryAtSelf = true;
-                        }
-                    }
+            for (const [wId, wState] of targetWeapons ?? []) {
+                const wData = gameData.data.Weapon.getCached(wId);
+                if (!wData || classifyWeaponOrdnanceTier(wData) === 'primary') continue;
+                targetHasHeavyOrSecondaryWeapons = true;
+                if (wState.firing && (!wState.target || wState.target === selfUuid)) {
+                    targetFiringSecondaryAtSelf = true;
                 }
             }
             const selfMaxHp = (selfShield?.max ?? selfShipData?.physics.shield ?? 0)
@@ -1380,26 +1331,17 @@ export const ShootAllWeaponsAI = new System({
                 ? isPersonallyProvoked(provocations, selfUuid, target.target)
                 : false;
             const damageDealtToSelf = provocations
-                ? (provocations.damageByVictimAttacker.get(`${selfUuid}:${target.target}`)?.damage ?? 0)
-                : 0;
+                ?.damageByVictimAttacker.get(`${selfUuid}:${target.target}`)?.damage ?? 0;
             let totalDamageDealtByTarget = 0;
             if (provocations) {
                 const suffix = `:${target.target}`;
                 for (const [k, acc] of provocations.damageByVictimAttacker) {
-                    if (k.endsWith(suffix)) {
-                        totalDamageDealtByTarget += acc.damage;
-                    }
+                    if (k.endsWith(suffix)) totalDamageDealtByTarget += acc.damage;
                 }
             }
-            let legalRecord: number | undefined;
-            let crimeTolerance: number | undefined;
-            if (targetPlayerState && selfGovt && relationStore) {
-                const govtData = relationStore.getCached(selfGovt.id);
-                if (govtData) {
-                    legalRecord = recordFor(targetPlayerState.legalRecords, govtData.id, govtData);
-                    crimeTolerance = govtData.crimeTolerance ?? 20;
-                }
-            }
+            const govtData = (targetPlayerState && selfGovt && relationStore)
+                ? relationStore.getCached(selfGovt.id)
+                : undefined;
             threatAssessment = evaluateTargetThreatForOrdnance({
                 selfTotalHp: selfMaxHp,
                 selfHealthRatio,
@@ -1412,112 +1354,53 @@ export const ShootAllWeaponsAI = new System({
                 personallyProvoked,
                 damageDealtToSelf,
                 totalDamageDealtByTarget,
-                legalRecord,
-                crimeTolerance,
+                legalRecord: govtData && targetPlayerState
+                    ? recordFor(targetPlayerState.legalRecords, govtData.id, govtData)
+                    : undefined,
+                crimeTolerance: govtData ? (govtData.crimeTolerance ?? 20) : undefined,
                 isClassifiedTarget,
             });
         }
 
+        const directAngleDiff = movement && targetMovement
+            ? Math.abs(movement.rotation.distanceTo(
+                targetMovement.position.subtract(movement.position).angle).angle)
+            : 0;
+
         for (const [id, weapon] of weapons) {
             const weaponData = gameData.data.Weapon.getCached(id);
-            if (weaponData == null) {
-                continue;
-            }
+            if (weaponData == null) continue;
+            if (weapon.target !== target.target) weapon.target = target.target;
+
             if (weaponData.type === 'BayWeaponData') {
-                if (weapon.target !== target.target) {
-                    weapon.target = target.target;
-                }
                 const nextFiring = Boolean(
-                    target.target
-                    && threatAssessment.allowBayLaunch
+                    target.target && threatAssessment.allowBayLaunch
                     && (targetDistance === undefined || targetDistance <= 1_800),
                 );
-                if (weapon.firing !== nextFiring) {
-                    weapon.firing = nextFiring;
-                }
+                if (weapon.firing !== nextFiring) weapon.firing = nextFiring;
                 continue;
             }
-            if (weapon.target !== target.target) {
-                weapon.target = target.target;
-            }
+
             const pointDefense = weaponData.guidance === 'pointDefense'
                 || weaponData.guidance === 'pointDefenseBeam';
             const range = weaponRange(weaponData);
             const inRange = pointDefense || range === undefined
                 || targetDistance === undefined || targetDistance <= range;
-
             if (!target.target || !inRange) {
-                if (weapon.firing) {
-                    weapon.firing = false;
-                }
+                if (weapon.firing) weapon.firing = false;
                 continue;
             }
-
             if (pointDefense) {
-                if (!weapon.firing) {
-                    weapon.firing = true;
-                }
+                if (!weapon.firing) weapon.firing = true;
                 continue;
             }
-
             if (!shouldNpcFireWeaponAtTarget(weaponData, threatAssessment)) {
-                if (weapon.firing) {
-                    weapon.firing = false;
-                }
+                if (weapon.firing) weapon.firing = false;
                 continue;
             }
 
-            // Check firing arc for directional / fixed weapons
-            let canBear = true;
-            if (movement && targetMovement) {
-                const guidance = "guidance" in weaponData ? weaponData.guidance : undefined;
-
-                if (guidance === "turret" || guidance === "beamTurret") {
-                    canBear = true;
-                } else if (guidance === "guided") {
-                    if (weaponData.exitType === "turret") {
-                        canBear = true;
-                    } else {
-                        const angleToTarget = targetMovement.position.subtract(movement.position).angle;
-                        const angleDiff = Math.abs(movement.rotation.distanceTo(angleToTarget).angle);
-                        canBear = angleDiff <= (Math.PI * 0.36);
-                    }
-                } else if (guidance === "frontQuadrant") {
-                    // EV Nova frontQuadrant weapons auto-track within ±45 degrees (PI / 4)
-                    const angleToTarget = targetMovement.position.subtract(movement.position).angle;
-                    const angleDiff = Math.abs(movement.rotation.distanceTo(angleToTarget).angle);
-                    canBear = angleDiff < (Math.PI / 4);
-                } else if (guidance === "sidesQuadrant") {
-                    const angleToTarget = targetMovement.position.subtract(movement.position).angle;
-                    const angleDiff = Math.abs(movement.rotation.distanceTo(angleToTarget).angle);
-                    canBear = angleDiff >= (Math.PI / 4) && angleDiff <= (3 * Math.PI / 4);
-                } else if (guidance === "rearQuadrant") {
-                    const angleToTarget = targetMovement.position.subtract(movement.position).angle;
-                    const angleDiff = Math.abs(movement.rotation.distanceTo(angleToTarget).angle);
-                    canBear = angleDiff > (Math.PI * 0.65);
-                } else {
-                    // Fixed forward guns, unguided, rockets, fixed beams
-                    const aimAngle = calculateLeadAimAngle(
-                        movement.position,
-                        movement.velocity,
-                        targetMovement.position,
-                        targetMovement.velocity,
-                        weaponData,
-                    );
-                    const angleDiff = Math.abs(movement.rotation.distanceTo(aimAngle).angle);
-                    const maxArc = weaponData.type === "BeamWeaponData"
-                        ? 0.12  // ~6.9 degrees for precision beams
-                        : guidance === "rocket"
-                            ? 0.34 // ~19.5 degrees for rocket salvos
-                            : 0.26; // ~15 degrees for forward projectile guns
-                    const targetAngularRadius = (targetDistance && targetDistance > 0)
-                        ? Math.min(0.32, 28 / targetDistance)
-                        : 0;
-                    const allowedArc = Math.max(maxArc, targetAngularRadius);
-                    canBear = angleDiff <= allowedArc;
-                }
-            }
-
+            const canBear = !movement || !targetMovement
+                || canWeaponBearOnTarget(weaponData, movement, targetMovement, targetDistance, directAngleDiff);
             if (weapon.firing !== canBear) {
                 weapon.firing = canBear;
             }
@@ -1525,18 +1408,47 @@ export const ShootAllWeaponsAI = new System({
     }
 });
 
-function hashUuid(uuid: string): number {
-    let hash = 2166136261;
-    for (let i = 0; i < uuid.length; i++) {
-        hash ^= uuid.charCodeAt(i);
-        hash = Math.imul(hash, 16777619);
+function canWeaponBearOnTarget(
+    weaponData: Exclude<WeaponData, { type: 'BayWeaponData' }>,
+    movement: MovementState,
+    targetMovement: MovementState,
+    targetDistance: number | undefined,
+    directAngleDiff: number,
+): boolean {
+    const guidance = 'guidance' in weaponData ? weaponData.guidance : undefined;
+    switch (guidance) {
+        case 'turret':
+        case 'beamTurret':
+            return true;
+        case 'guided':
+            return weaponData.exitType === 'turret' || directAngleDiff <= Math.PI * 0.36;
+        case 'frontQuadrant':
+            return directAngleDiff < Math.PI / 4;
+        case 'sidesQuadrant':
+            return directAngleDiff >= Math.PI / 4 && directAngleDiff <= (3 * Math.PI) / 4;
+        case 'rearQuadrant':
+            return directAngleDiff > Math.PI * 0.65;
+        default: {
+            const aimAngle = calculateLeadAimAngle(
+                movement.position, movement.velocity,
+                targetMovement.position, targetMovement.velocity,
+                weaponData,
+            );
+            const angleDiff = Math.abs(movement.rotation.distanceTo(aimAngle).angle);
+            const maxArc = weaponData.type === 'BeamWeaponData'
+                ? 0.12
+                : guidance === 'rocket' ? 0.34 : 0.26;
+            const targetAngularRadius = targetDistance && targetDistance > 0
+                ? Math.min(0.32, 28 / targetDistance)
+                : 0;
+            return angleDiff <= Math.max(maxArc, targetAngularRadius);
+        }
     }
-    return hash >>> 0;
 }
 
 function getWanderHeadingDrift(uuid: string, time: number): number {
     const slot = Math.floor(time / 18_000);
-    const mixed = (hashUuid(uuid) + Math.imul(slot, 0x9e3779b9)) >>> 0;
+    const mixed = (fnv1a32(uuid) + Math.imul(slot, 0x9e3779b9)) >>> 0;
     const normalized = mixed / 0x1_0000_0000;
     return (normalized - 0.5) * 0.32;
 }

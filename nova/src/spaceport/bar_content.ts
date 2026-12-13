@@ -1,3 +1,5 @@
+import { bareResourceId } from '../common/resource_id';
+
 /**
  * Retail bar wording. STR# 150 supplies controls, STR# 8100 is named
  * “Commercials”, and STR# 8101 is named “Generic News” in the retail fork.
@@ -215,7 +217,7 @@ export function barRumorText(
     }
 
     // Faction-specific rumors
-    const govtKey = (context.governmentId || '').toLowerCase().replace(/^.*:/, '');
+    const govtKey = bareResourceId((context.governmentId || '').toLowerCase());
     const factionPool = FACTION_RUMORS[govtKey]
         || (context.governmentName?.toLowerCase().includes('auror') ? FACTION_RUMORS.auroran : undefined)
         || (context.governmentName?.toLowerCase().includes('polar') ? FACTION_RUMORS.polaris : undefined)

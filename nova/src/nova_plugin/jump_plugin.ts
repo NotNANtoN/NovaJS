@@ -33,17 +33,17 @@ import { ArmorComponent } from "./health_plugin";
 import { PlayerShipSelector } from "./player_ship_plugin";
 import { advanceGameDate, PlayerStateComponent } from "./player_state";
 import { canJump, spendJumpFuel } from "./fuel";
-import { ShipDataComponent } from "./ship_plugin";
+import { ShipComponent, ShipDataComponent } from "./ship_plugin";
+import { sameResourceId } from "../common/resource_id";
 import { ControlPlayerShip } from "./ship_controller_plugin";
 import { SoundEvent } from "./sound_event";
 import { SystemIdResource } from "./system_id_resource";
 import { NpcAIComponent, NpcDepartureComponent } from "./npc_components";
 import { PlatformResource } from "./platform_plugin";
 import { AppliedDamageEvent } from "./damage_events";
-import { areSystemsSameOrVariants, variantIndexForCatalog, visibleJumpTarget, type SystemLookup } from "./system_variants";
+import { areSystemsSameOrVariants, variantIndexForCatalog, type SystemLookup } from "./system_variants";
 import { resolveWingJumpTarget } from "./wing";
 import {
-    CONQUEST_POCKET_SYSTEMS,
     CONQUEST_SYSTEM_POSITIONS,
     ConquestBotComponent,
     enqueueConquestBotTransfer,
@@ -241,6 +241,19 @@ export function calculateJumpArrival(
     };
 }
 
+function sameOrVariantSystem(
+    a: string | number | undefined,
+    b: string | undefined,
+    systems?: SystemLookup,
+): boolean {
+    if (a === undefined || !b) {
+        return false;
+    }
+    const strA = String(a);
+    return sameResourceId(strA, b)
+        || Boolean(systems && areSystemsSameOrVariants(strA, b, systems));
+}
+
 export function isValidNextHop(
     currentSystem: Pick<SystemData, 'id' | 'links'> | undefined,
     nextSystem: string | undefined,
@@ -255,33 +268,8 @@ export function isValidNextHop(
         && oppositeConquestSystem(currentSystem.id) === nextSystem) {
         return true;
     }
-    const targetBare = String(nextSystem).replace(/^.*:/, '');
-    return currentSystem.links.some(link => {
-        const linkStr = String(link);
-        if (linkStr === nextSystem || linkStr.replace(/^.*:/, '') === targetBare) {
-            return true;
-        }
-        if (systems && areSystemsSameOrVariants(linkStr, nextSystem, systems)) {
-            return true;
-        }
-        return false;
-    });
-}
-
-export function consumeCompletedHop(
-    route: readonly string[],
-    completedDestination: string,
-    systems?: SystemLookup,
-): string[] {
-    const targetBare = completedDestination.replace(/^.*:/, '');
-    if (route[0] && (
-        route[0] === completedDestination
-        || route[0].replace(/^.*:/, '') === targetBare
-        || (systems && areSystemsSameOrVariants(route[0], completedDestination, systems))
-    )) {
-        return route.slice(1);
-    }
-    return [...route];
+    return currentSystem.links.some(link =>
+        sameOrVariantSystem(link, nextSystem, systems));
 }
 
 export function isCurrentRouteHop(
@@ -289,11 +277,17 @@ export function isCurrentRouteHop(
     destination: string,
     systems?: SystemLookup,
 ): boolean {
-    if (!route[0] || !destination) return false;
-    const destBare = destination.replace(/^.*:/, '');
-    return route[0] === destination
-        || route[0].replace(/^.*:/, '') === destBare
-        || Boolean(systems && areSystemsSameOrVariants(route[0], destination, systems));
+    return sameOrVariantSystem(route[0], destination, systems);
+}
+
+export function consumeCompletedHop(
+    route: readonly string[],
+    completedDestination: string,
+    systems?: SystemLookup,
+): string[] {
+    return isCurrentRouteHop(route, completedDestination, systems)
+        ? route.slice(1)
+        : [...route];
 }
 
 export function routeChangeCancelsJump(
@@ -642,52 +636,57 @@ const PlayerJumpControl = new System({
             emit(SoundEvent, { id: 'nova:153' });
             return;
         }
-        const state: JumpState = {
-            from: systemId,
-            to: nextSystem,
-            phase: 'braking',
-            phaseStartedAt: time.time,
-            transitionAt: time.time + PLAYER_JUMP_BRAKE_TIMEOUT_MS,
-            requiresAdjacency: true,
-            arrivalSoundPending: false,
-            createdAt: time.time,
-        };
-        entity.components.set(JumpStateComponent, state);
+        entity.components.set(JumpStateComponent, createBrakingJumpState(
+            systemId,
+            nextSystem,
+            time.time,
+            true,
+            PLAYER_JUMP_BRAKE_TIMEOUT_MS,
+        ));
         entity.components.delete(RemoteMovementPresentationComponent);
         const soundTable = (gameData.data as { Sound?: { get?: (id: string) => Promise<unknown> } }).Sound;
         void soundTable?.get?.('nova:128')?.catch?.(() => {});
         void soundTable?.get?.('nova:130')?.catch?.(() => {});
-        emit(InitiateJumpEvent, { to: nextSystem });
+        emit(InitiateJumpEvent, { to: nextSystem }, [uuid]);
     }
 });
+
+export function createBrakingJumpState(
+    from: string,
+    to: string,
+    now: number,
+    requiresAdjacency = false,
+    brakeMs = JUMP_BRAKE_MS,
+): JumpState {
+    return {
+        from,
+        to,
+        phase: 'braking',
+        phaseStartedAt: now,
+        transitionAt: now + brakeMs,
+        requiresAdjacency,
+        arrivalSoundPending: false,
+        createdAt: now,
+    };
+}
 
 const InitiateJumpSystem = new System({
     name: 'InitiateJumpSystem',
     events: [InitiateJumpEvent],
     args: [
         InitiateJumpEvent,
+        ShipComponent,
         Optional(JumpStateComponent),
         Optional(ArmorComponent),
         SystemIdResource,
         TimeResource,
         GetEntity,
-        Emit,
     ] as const,
-    step({ to }, jumpState, armor, from, time, entity, emit) {
+    step({ to }, _ship, jumpState, armor, from, time, entity) {
         if (jumpState || to === from || armor && armor.current <= 0) {
             return;
         }
-        const state: JumpState = {
-            from,
-            to,
-            phase: 'braking',
-            phaseStartedAt: time.time,
-            transitionAt: time.time + JUMP_BRAKE_MS,
-            requiresAdjacency: false,
-            arrivalSoundPending: false,
-            createdAt: time.time,
-        };
-        entity.components.set(JumpStateComponent, state);
+        entity.components.set(JumpStateComponent, createBrakingJumpState(from, to, time.time));
         entity.components.delete(RemoteMovementPresentationComponent);
     },
 });

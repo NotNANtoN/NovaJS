@@ -6,6 +6,7 @@ import {
     PlayerStateComponent,
     PlayerStorePort,
 } from './player_state';
+import { sameResourceId as sameId } from '../common/resource_id';
 import {
     areSystemsSameOrVariants,
     SystemLookup,
@@ -67,11 +68,6 @@ export function calculateWingCombatShare(payVal: number | undefined): number {
         return 2_500;
     }
     return Math.max(2_500, Math.floor(payVal * 0.25));
-}
-
-function sameId(a: string | undefined, b: string | undefined): boolean {
-    if (!a || !b) return false;
-    return a === b || a.replace(/^.*:/, '') === b.replace(/^.*:/, '');
 }
 
 /**

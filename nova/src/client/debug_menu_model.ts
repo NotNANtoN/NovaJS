@@ -3,6 +3,8 @@
  * free of DOM and ECS so they can be unit tested.
  */
 
+import { bareResourceId as bareId } from '../common/resource_id';
+
 export const DEBUG_TOKEN_STORAGE_KEY = 'novaDebugToken';
 
 type TokenStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -42,10 +44,6 @@ export interface CatalogEntry {
     detail?: string;
     /** Retail never offers entries with displayWeight <= 0 (NPC-only hulls). */
     hidden?: boolean;
-}
-
-function bareId(id: string): string {
-    return id.replace(/^.*:/, '');
 }
 
 /**

@@ -12,6 +12,7 @@
  * mission that is reachable in retail but not in the engine.
  */
 import { MissionData } from 'novadatainterface/MissionData';
+import { numericResourceId as numericId } from '../common/resource_id';
 import { parseTestExpression, NcbTestExpression } from './ncb';
 
 export interface ReachabilityData {
@@ -64,10 +65,6 @@ export const RETAIL_DATA_WIRING: EngineWiring = {
     ...RETAIL_WIRING,
     planetOnDestroy: false,
 };
-
-function numericId(id: string): number {
-    return Number(id.replace(/^.*:/, ''));
-}
 
 const setBits = (expression: string | undefined) =>
     [...(expression ?? '').matchAll(/(^|[\s(])\^?b(\d+)/gi)].map(match => Number(match[2]));

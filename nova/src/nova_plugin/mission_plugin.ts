@@ -7,7 +7,7 @@ import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { AsyncSystem } from 'nova_ecs/async_system';
 import { v4 as uuid } from 'uuid';
-import { resourceId } from '../common/resource_id';
+import { resourceId, sameResourceId } from '../common/resource_id';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { InitiateJumpEvent } from './jump_plugin';
 import { SoundEvent } from './sound_event';
@@ -337,7 +337,7 @@ function adjustLegalRecord(
     const records = { ...state.legalRecords };
     const current = records[governmentId]
         ?? Object.entries(records).find(([key]) =>
-            key.replace(/^.*:/, '') === String(govt))?.[1]
+            sameResourceId(key, govt))?.[1]
         ?? initialRecordOf(governments, govt);
     records[governmentId] = update(current);
     state.legalRecords = records;
@@ -493,10 +493,7 @@ const MAX_NCB_MISSION_STARTS = 16;
 
 function alreadyActive(state: PlayerState, missionId: string): boolean {
     return state.activeMissions.some(entry =>
-        entry.state === 'active'
-        && (entry.missionId === missionId
-            || entry.missionId.replace(/^.*:/, '')
-                === missionId.replace(/^.*:/, '')));
+        entry.state === 'active' && sameResourceId(entry.missionId, missionId));
 }
 
 /**
@@ -711,8 +708,7 @@ async function destinationMatches(
     if (!destination) {
         return false;
     }
-    if (destination === planetId
-        || destination.replace(/^.*:/, '') === planetId.replace(/^.*:/, '')) {
+    if (sameResourceId(destination, planetId)) {
         return true;
     }
     if (gameData) {

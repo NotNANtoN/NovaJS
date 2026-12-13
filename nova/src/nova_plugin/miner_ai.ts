@@ -14,7 +14,7 @@ import { System } from 'nova_ecs/system';
 import { AsteroidComponent, OreComponent } from './asteroid_plugin';
 import { PlanetComponent } from './planet_plugin';
 import { DestructionStartedComponent } from './destruction_state';
-import { approachTarget } from './flight_controller';
+import { steerTowardPoint, stopShipControls } from './ship_actions';
 import { GameDataResource } from './game_data_resource';
 import { ArmorComponent } from './health_plugin';
 import { JumpStateComponent } from './jump_plugin';
@@ -234,11 +234,8 @@ function makeMinerApproachAI(follow: System) {
                 let bestPlanet: typeof planets[number][0] | undefined;
                 let bestDistSq = Infinity;
                 for (const [planetMovement, planet] of planets) {
-                    if (planet.inhabited === false) {
-                        continue;
-                    }
-                    const distSq = planetMovement.position
-                        .subtract(movement.position).lengthSquared;
+                    if (planet.inhabited === false) continue;
+                    const distSq = planetMovement.position.subtract(movement.position).lengthSquared;
                     if (distSq < bestDistSq) {
                         bestDistSq = distSq;
                         bestPlanet = planetMovement;
@@ -248,21 +245,14 @@ function makeMinerApproachAI(follow: System) {
                     bestPlanet = planets[0][0];
                     bestDistSq = bestPlanet.position.subtract(movement.position).lengthSquared;
                 }
-                if (!bestPlanet) {
-                    return;
-                }
+                if (!bestPlanet) return;
                 if (bestDistSq <= MINER_DOCK_DISTANCE * MINER_DOCK_DISTANCE) {
                     cargoHold.tons = 0;
                     cargoHold.commodity = undefined;
-                    movement.accelerating = 0;
-                    movement.turnTo = null;
-                    movement.turnBack = true;
+                    stopShipControls(movement, true);
                     return;
                 }
-                const command = approachTarget(movement, bestPlanet, physics, { standoff: 0 });
-                movement.turnTo = command.turnTo;
-                movement.accelerating = command.accelerating;
-                movement.turnBack = command.turnBack;
+                steerTowardPoint(movement, bestPlanet.position, physics, { velocity: bestPlanet.velocity });
                 return;
             }
 
@@ -271,36 +261,26 @@ function makeMinerApproachAI(follow: System) {
                 let closestOre: typeof ores[number][1] | undefined;
                 let closestDistSq = MINING_ORE_SEEK_RANGE * MINING_ORE_SEEK_RANGE;
                 for (const [, oreMovement] of ores) {
-                    const distSq = oreMovement.position
-                        .subtract(movement.position).lengthSquared;
+                    const distSq = oreMovement.position.subtract(movement.position).lengthSquared;
                     if (distSq < closestDistSq) {
                         closestDistSq = distSq;
                         closestOre = oreMovement;
                     }
                 }
                 if (closestOre) {
-                    const command = approachTarget(movement, closestOre, physics, { standoff: 0 });
-                    movement.turnTo = command.turnTo;
-                    movement.accelerating = command.accelerating;
-                    movement.turnBack = command.turnBack;
+                    steerTowardPoint(movement, closestOre.position, physics, { velocity: closestOre.velocity });
                 }
                 return;
             }
 
             const asteroid = asteroids.find(([uuid]) => uuid === targetUuid);
-            if (!asteroid) {
-                return;
-            }
-            const command = approachTarget(movement, asteroid[1], physics, {
+            if (!asteroid) return;
+            // Track the rock when holding station so mining fire keeps landing.
+            steerTowardPoint(movement, asteroid[1].position, physics, {
+                velocity: asteroid[1].velocity,
                 standoff: MINING_STANDOFF,
+                fallbackHeading: asteroid[1].position.subtract(movement.position).angle,
             });
-            // Holding station leaves the nose wherever braking pointed it,
-            // which is away from the rock. Track the rock instead so mining
-            // fire keeps landing.
-            movement.turnTo = command.turnTo
-                ?? asteroid[1].position.subtract(movement.position).angle;
-            movement.accelerating = command.accelerating;
-            movement.turnBack = command.turnBack;
         },
     });
 }
