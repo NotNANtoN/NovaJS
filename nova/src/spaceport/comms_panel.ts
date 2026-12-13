@@ -14,6 +14,13 @@ import {
 } from '../nova_plugin/comms';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { DisabledComponent, PlayerDeathComponent } from '../nova_plugin/death_plugin';
+import {
+    DemandTributeRequestComponent,
+    DominationOutcomeComponent,
+    HOSTILE_BRIBE_COST,
+    MercyOutcomeComponent,
+    MercyRequestComponent,
+} from '../nova_plugin/domination_plugin';
 import { EscortOrderComponent } from '../nova_plugin/escort_plugin';
 import { GovernmentRelation, canHailGovernment, getGovernmentCommName } from '../nova_plugin/govt_relations';
 import {
@@ -109,7 +116,7 @@ function backgroundForMode(mode: CommsChannelMode): string {
  */
 export class Comms extends Menu<Entity> {
     private readonly message: PIXI.Text;
-    private readonly buttons: { assistance: Button; greetings: Button; close: Button };
+    private readonly buttons: { assistance: Button; greetings: Button; close: Button; mercy: Button };
     private target?: HailTarget;
     private lines?: readonly string[];
     private channelLines?: readonly string[];
@@ -135,6 +142,14 @@ export class Comms extends Menu<Entity> {
     private surrenderSequence?: number;
     /** përs whose quote was shown this session (Flags 0x0080 "only once"). */
     private readonly persQuotesShown = new Set<string>();
+    private dominationPoll?: ReturnType<typeof setInterval>;
+    private dominationDeadline = 0;
+    private dominationPlanetId?: string;
+    private dominationSequence?: number;
+    private mercyPoll?: ReturnType<typeof setInterval>;
+    private mercyDeadline = 0;
+    private mercyTarget?: string;
+    private mercySequence?: number;
     private static readonly OUTCOME_TIMEOUT_MS = 120_000;
 
     constructor(gameData: GameData, controlEvents: Observable<ControlEvent>) {
@@ -150,12 +165,20 @@ export class Comms extends Menu<Entity> {
         const close = new Button(gameData, 'Close Channel', closeSlot.width, closeSlot);
         const greetings = new Button(gameData, 'Greetings', greetSlot.width, greetSlot);
         const assistance = new Button(gameData, 'Request Assistance', assistSlot.width, assistSlot);
-        this.buttons = { assistance, greetings, close };
+        const mercy = new Button(
+            gameData,
+            'Beg for Mercy',
+            assistSlot.width,
+            { x: assistSlot.x, y: COMMS_LAYOUT.footerY - 28 },
+        );
+        mercy.container.visible = false;
+        this.buttons = { assistance, greetings, close, mercy };
         this.addButtons(this.buttons);
 
         close.click.subscribe(this.done.bind(this));
         greetings.click.subscribe(this.sayGreetings.bind(this));
         assistance.click.subscribe(this.requestAssistance.bind(this));
+        mercy.click.subscribe(this.begForMercy.bind(this));
 
         this.controls = new MenuControls(controlEvents, {
             hail: this.done.bind(this),
@@ -298,6 +321,7 @@ export class Comms extends Menu<Entity> {
 
     private openChannel() {
         const mode = classifyChannel(this.target);
+        this.buttons.mercy.container.visible = false;
         switch (mode.kind) {
             case 'planet':
                 this.message.text = `Communications channel open to ${mode.name}.\n\nTraffic Control: "Approach vector clear. Welcome to ${mode.name}, Captain."`;
@@ -313,6 +337,8 @@ export class Comms extends Menu<Entity> {
                 this.message.text = `Channel open to hostile vessel ${mode.name}.\n\nHostile Pilot: "Power down your shields and prepare to be boarded!"`;
                 this.buttons.greetings.setText('Demand Yield');
                 this.buttons.assistance.setText('Offer Bribe');
+                this.buttons.mercy.setText('Beg for Mercy');
+                this.buttons.mercy.container.visible = true;
                 return;
             case 'friendly': {
                 this.buttons.greetings.setText('Greetings');
@@ -364,32 +390,108 @@ export class Comms extends Menu<Entity> {
     }
 
     private demandPlanetTribute() {
+        if (this.dominationPoll !== undefined || !this.input) {
+            return;
+        }
         const name = this.target?.name ?? 'Stellar';
         // Keyed by spöb id so it survives the planet entity being recreated.
         const targetId = this.target?.planetId ?? this.hailedUuid ?? 'planet';
-        const state = this.input?.components.get(PlayerStateComponent);
-        if (!state) return;
-
-        state.dominatedStellars = state.dominatedStellars ?? [];
-        if (state.dominatedStellars.includes(targetId)) {
+        const planetUuid = this.hailedUuid ?? targetId;
+        const state = this.input.components.get(PlayerStateComponent);
+        if (!state) {
+            return;
+        }
+        if (state.dominatedStellars?.includes(targetId)) {
             this.message.text = `${this.message.text}\n\n${name} Traffic Control: "We are already paying your daily tribute! Please do not bombard our orbital installations."`;
             return;
         }
-        state.dominatedStellars.push(targetId);
-        // spöb OnDominate (retail: b61xx bits read by the "Avoid ..." chain).
-        const onDominate = this.target?.onDominate;
-        if (onDominate?.trim()) {
-            try {
-                executeSetOperations(parseSetExpression(onDominate), state.missionBits, {
-                    handlers: createNcbHandlers({ state }),
-                });
-            } catch (error) {
-                console.warn(`Could not run OnDominate '${onDominate}'`, error);
+
+        const previousReq = this.input.components.get(DemandTributeRequestComponent);
+        const previousOut = this.input.components.get(DominationOutcomeComponent);
+        const sequence = Math.max(previousReq?.sequence ?? 0, previousOut?.sequence ?? 0) + 1;
+        this.dominationPlanetId = targetId;
+        this.dominationSequence = sequence;
+        this.input.components.set(DemandTributeRequestComponent, {
+            planetId: targetId,
+            planetUuid,
+            sequence,
+        });
+        this.message.text = `${name} Traffic Control: "Evaluating your ultimatum..."`;
+        this.dominationDeadline = Date.now() + Comms.OUTCOME_TIMEOUT_MS;
+        const current = this.contextGuard();
+        const poll = setInterval(() => {
+            if (!current()) {
+                clearInterval(poll);
+                if (this.dominationPoll === poll) this.dominationPoll = undefined;
+                return;
             }
+            this.updateDominationOutcome();
+        }, 100);
+        (poll as { unref?: () => void }).unref?.();
+        this.dominationPoll = poll;
+    }
+
+    private updateDominationOutcome() {
+        const outcome = this.input?.components.get(DominationOutcomeComponent);
+        const name = this.target?.name ?? outcome?.planetName ?? 'Stellar';
+        if (outcome && outcome.planetId === this.dominationPlanetId
+            && outcome.sequence === this.dominationSequence) {
+            switch (outcome.status) {
+                case 'too-weak':
+                    this.message.text = `${name} Traffic Control: "Ha! You think a ship like yours can intimidate ${name}? Come back when you command a real warship!"`
+                        + (outcome.reason ? `\n\n(${outcome.reason})` : '');
+                    break;
+                case 'uninhabited':
+                    this.message.text = `${name}: "No inhabited governance detected. Tribute cannot be demanded here."`;
+                    break;
+                case 'already-dominated':
+                    this.message.text = `${name} Traffic Control: "We are already paying your daily tribute! Please hold your fire."`;
+                    break;
+                case 'siege-started':
+                    this.message.text = `${name} Defense Control: "Never! Launching planetary defense fleet (${outcome.totalDefenders ?? 0} vessels)! Prepare to be annihilated!"\n\nClose channel and defeat the defense fleet to force ${name}'s surrender.`;
+                    break;
+                case 'siege-active':
+                    this.message.text = `${name} Defense Control: "Our orbital defense fleet is still fighting! (${outcome.remainingDefenders ?? 0}/${outcome.totalDefenders ?? 0} vessels remaining). We will not surrender while they stand!"`;
+                    break;
+                case 'dominated': {
+                    const initial = outcome.initialTribute ?? 5_000;
+                    const daily = outcome.dailyTribute ?? initial;
+                    const state = this.input?.components.get(PlayerStateComponent);
+                    if (state) {
+                        state.dominatedStellars = state.dominatedStellars ?? [];
+                        if (!state.dominatedStellars.includes(outcome.planetId)) {
+                            state.dominatedStellars.push(outcome.planetId);
+                        }
+                        const onDominate = this.target?.onDominate;
+                        if (onDominate?.trim()) {
+                            try {
+                                executeSetOperations(parseSetExpression(onDominate),
+                                    state.missionBits, { handlers: createNcbHandlers({ state }) });
+                            } catch (error) {
+                                console.warn(`Could not run OnDominate '${onDominate}'`, error);
+                            }
+                        }
+                    }
+                    this.message.text = `${name} Traffic Control: "We cannot withstand your orbital superiority! We submit to your rule. ${initial.toLocaleString()} credits tribute transferred, and ${daily.toLocaleString()} credits daily tribute will follow."`;
+                    break;
+                }
+                default:
+                    this.message.text = `${name} Traffic Control: "${outcome.reason ?? 'Your ultimatum was rejected.'}"`;
+                    break;
+            }
+        } else if (Date.now() >= this.dominationDeadline) {
+            this.message.text = 'Tribute demand timed out; orbital defense response unknown.';
+        } else {
+            return;
         }
-        const initialTribute = 5_000;
-        state.credits += initialTribute;
-        this.message.text = `${this.message.text}\n\n${name} Traffic Control: "We cannot withstand your orbital superiority! We submit to your rule. ${initialTribute.toLocaleString()} credits tribute transferred, and daily tribute will follow."`;
+        this.stopDominationOutcomePolling();
+    }
+
+    private stopDominationOutcomePolling() {
+        if (this.dominationPoll !== undefined) {
+            clearInterval(this.dominationPoll);
+            this.dominationPoll = undefined;
+        }
     }
 
     private demandSurrender() {
@@ -573,13 +675,86 @@ export class Comms extends Menu<Entity> {
     private offerBribe() {
         const state = this.input?.components.get(PlayerStateComponent);
         const name = this.target?.name ?? 'Vessel';
-        const bribe = 2_000;
-        if (!state || state.credits < bribe) {
-            this.message.text = `${this.message.text}\n\n${name}: "You don't even have 2,000 credits to offer! Die!"`;
+        if (!state || state.credits < HOSTILE_BRIBE_COST) {
+            this.message.text = `${this.message.text}\n\n${name}: "You don't even have ${HOSTILE_BRIBE_COST.toLocaleString()} credits to offer! Die!"`;
             return;
         }
-        state.credits -= bribe;
-        this.message.text = `${this.message.text}\n\n${name}: "Credits received (2,000 cr). We will hold fire. Get out of our sight!"`;
+        this.submitMercyRequest('bribe');
+    }
+
+    private begForMercy() {
+        this.submitMercyRequest('mercy');
+    }
+
+    private submitMercyRequest(kind: 'mercy' | 'bribe') {
+        if (this.mercyPoll !== undefined || !this.input || !this.hailedUuid) {
+            return;
+        }
+        const prevReq = this.input.components.get(MercyRequestComponent);
+        const prevOut = this.input.components.get(MercyOutcomeComponent);
+        const sequence = Math.max(prevReq?.sequence ?? 0, prevOut?.sequence ?? 0) + 1;
+        this.mercyTarget = this.hailedUuid;
+        this.mercySequence = sequence;
+        this.input.components.set(MercyRequestComponent, {
+            target: this.hailedUuid,
+            sequence,
+            kind,
+        });
+        this.message.text = kind === 'bribe'
+            ? `Transmitting bribe offer (${HOSTILE_BRIBE_COST.toLocaleString()} cr)...`
+            : 'Transmitting plea for mercy...';
+        this.mercyDeadline = Date.now() + Comms.OUTCOME_TIMEOUT_MS;
+        const current = this.contextGuard();
+        const poll = setInterval(() => {
+            if (!current()) {
+                clearInterval(poll);
+                if (this.mercyPoll === poll) this.mercyPoll = undefined;
+                return;
+            }
+            this.updateMercyOutcome();
+        }, 100);
+        (poll as { unref?: () => void }).unref?.();
+        this.mercyPoll = poll;
+    }
+
+    private updateMercyOutcome() {
+        const outcome = this.input?.components.get(MercyOutcomeComponent);
+        const name = this.target?.name ?? 'Vessel';
+        if (outcome && outcome.target === this.mercyTarget
+            && outcome.sequence === this.mercySequence) {
+            if (outcome.accepted) {
+                if (outcome.kind === 'bribe') {
+                    this.say('pleasureDoingBusiness');
+                    const cost = outcome.cost ?? HOSTILE_BRIBE_COST;
+                    this.message.text += `\n\n${name}: "Credits received (${cost.toLocaleString()} cr). We will hold fire. Get out of our sight!"`;
+                } else {
+                    this.say('leaveYouAlone');
+                    this.message.text += `\n\n${name} agrees to spare your ship and breaks off the attack!`;
+                }
+                if (this.target) {
+                    this.target.hostile = false;
+                }
+                this.buttons.mercy.container.visible = false;
+            } else if (outcome.reason === 'cannot-afford') {
+                this.say('dieCheapskate');
+                this.message.text += `\n\n${name}: "You cannot afford the ${(outcome.cost ?? HOSTILE_BRIBE_COST).toLocaleString()} cr bribe!"`;
+            } else {
+                this.say('mockingRefusal');
+                this.message.text += `\n\n${name}: "Mercy? Not today, pilot!"`;
+            }
+        } else if (Date.now() >= this.mercyDeadline) {
+            this.message.text = 'No response to your transmission.';
+        } else {
+            return;
+        }
+        this.stopMercyOutcomePolling();
+    }
+
+    private stopMercyOutcomePolling() {
+        if (this.mercyPoll !== undefined) {
+            clearInterval(this.mercyPoll);
+            this.mercyPoll = undefined;
+        }
     }
 
     private acceptPrice(price: number) {
@@ -717,6 +892,8 @@ export class Comms extends Menu<Entity> {
         this.backgroundGeneration = (this.backgroundGeneration ?? 0) + 1;
         this.stopAssistanceOutcomePolling();
         this.stopSurrenderOutcomePolling();
+        this.stopDominationOutcomePolling();
+        this.stopMercyOutcomePolling();
         this.acceptingContract = false;
         const finishShow = this.finishShow;
         this.finishShow = undefined;

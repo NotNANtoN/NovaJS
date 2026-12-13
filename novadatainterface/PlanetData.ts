@@ -27,6 +27,10 @@ export interface PlanetData extends SpaceObjectData {
     /** Generic commodities available at this stellar and their price levels. */
     /** Tribute paid per day when dominated (EV Nova Bible, spöb/Tribute). */
     tribute?: number;
+    /** Defense fleet düde resource ID (EV Nova Bible, spöb/DefDude). */
+    defenseFleet?: string;
+    /** Number of defense ships / wave encoding (EV Nova Bible, spöb/DefCount). */
+    defenseCount?: number;
     tradeCommodities: TradeCommodity[];
     /** Ambient landscape sound played while landed (spöb CustSndID). */
     ambientSound?: string;

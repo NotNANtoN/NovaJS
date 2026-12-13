@@ -452,6 +452,8 @@ export interface PilotDirectoryEntry {
     credits: number;
     savedAt?: number;
     isOnline: boolean;
+    gameMode?: 'story' | 'sandbox' | 'conquest';
+    wingId?: string;
 }
 
 export interface PlayerStorePort {
@@ -503,7 +505,7 @@ export interface PlayerStorePort {
         token: string,
         snapshotId: string,
     ): Promise<StoredPlayerRecord | undefined>;
-    getAllPilotsSummary?(): Promise<PilotDirectoryEntry[]>;
+    getAllPilotsSummary?(gameMode?: string): Promise<PilotDirectoryEntry[]>;
     bindPeer(peerId: string, token: string): void;
     getTokenForPeer(peerId: string): string | undefined;
     flush(): Promise<void>;

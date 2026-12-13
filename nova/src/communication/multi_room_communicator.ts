@@ -79,7 +79,6 @@ export class MultiRoom {
                 if (message.inRoom) {
                     currentPeers.add(source);
                     peers.current.next(currentPeers);
-                    this.roomJoined.next({ room: message.room, peer: source });
                 } else {
                     currentPeers.delete(source);
                     peers.current.next(currentPeers);
@@ -89,6 +88,10 @@ export class MultiRoom {
                     room: message.room,
                     peers: currentPeers,
                 }), currentPeers);
+
+                if (message.inRoom) {
+                    this.roomJoined.next({ room: message.room, peer: source });
+                }
             });
         }
 

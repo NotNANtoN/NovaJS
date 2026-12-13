@@ -18,6 +18,10 @@ class SpobResource extends BaseResource {
     landingDescID: number;
     /** spöb CustSndID: ambient landscape sound, -1 for none. */
     ambientSoundID: number;
+    /** spöb DefDude: düde resource ID for planetary defense fleet, -1 for none. */
+    defDude: number;
+    /** spöb DefCount: number of defense fleet ships (or 1000*wave + total). */
+    defCount: number;
     tradeCommodities: TradeCommodity[];
     /** Control-bit set expressions (EV Nova Bible, spöb OnDominate etc.). */
     onDominate: string;
@@ -56,6 +60,8 @@ class SpobResource extends BaseResource {
         // ID. Resource IDs never exceed 32767, so this is lossless.
         this.landingPictID = d.getInt16(24);
         this.ambientSoundID = d.getInt16(26);
+        this.defDude = d.byteLength >= 30 ? d.getInt16(28) : -1;
+        this.defCount = d.byteLength >= 32 ? d.getInt16(30) : 0;
         this.landingDescID = this.id;
         this.tradeCommodities = getTradeCommodities(this.flags);
         this.flags2 = d.getUint16(32);

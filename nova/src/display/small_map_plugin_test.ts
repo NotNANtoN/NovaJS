@@ -46,6 +46,25 @@ describe('SmallMap', () => {
         expect(smallMap.visible).toBeFalse();
     });
 
+    it('toggles visibility exactly once even with an even total entity count', () => {
+        const world = new World('small-map-singleton-test');
+        const smallMap = new SmallMap();
+        world.resources.set(SmallMapResource, smallMap);
+        world.addSystem(SmallMapControlSystem);
+
+        // World starts with 1 singleton entity; add 3 more so total = 4 (even!)
+        world.entities.set('ship-1', new Entity('Ship 1'));
+        world.entities.set('ship-2', new Entity('Ship 2'));
+        world.entities.set('planet-1', new Entity('Planet 1'));
+        expect(world.entities.size % 2).toBe(0);
+
+        world.emitNow(EcsControlEvent, [{ action: 'smallMap', state: 'start' }]);
+        expect(smallMap.visible).toBeTrue();
+
+        world.emitNow(EcsControlEvent, [{ action: 'smallMap', state: 'start' }]);
+        expect(smallMap.visible).toBeFalse();
+    });
+
     it('renders tactical blips without throwing', () => {
         const smallMap = new SmallMap();
         expect(() => {

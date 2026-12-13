@@ -12,9 +12,10 @@ import {
     barRumorText,
 } from './bar_content';
 import { GambleDialog } from './gamble_dialog';
-import { HireEscortDialog, EscortCandidate } from './hire_escort_dialog';
+import { HireEscortDialog } from './hire_escort_dialog';
+import { resolveBarEscortCandidates } from './bar_escorts';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
-import { escortTerms, MAXIMUM_ESCORTS } from '../nova_plugin/escort_terms';
+import { MAXIMUM_ESCORTS } from '../nova_plugin/escort_terms';
 import { BAR_LAYOUT, barButtonSlots } from './bar_layout';
 import { Button } from './button';
 import { MissionBoard } from './mission_bbs';
@@ -257,21 +258,11 @@ export class Bar extends MissionBoard {
         const playerState = this.input?.components?.get(PlayerStateComponent);
         if (!playerState) return;
 
-        const candidateTemplates = [
-            { id: 'nova:128', shipType: 'Valkyrie Interceptor', cost: 140_000, shields: 120, armor: 60, speed: 450 },
-            { id: 'nova:130', shipType: 'Viper Heavy Fighter', cost: 220_000, shields: 180, armor: 90, speed: 380 },
-            { id: 'nova:132', shipType: 'Manta Combat Escort', cost: 350_000, shields: 260, armor: 140, speed: 320 },
-            { id: 'nova:134', shipType: 'Argosy Armed Transport', cost: 480_000, shields: 340, armor: 220, speed: 280 },
-        ];
-
-        const candidates: EscortCandidate[] = candidateTemplates.map(tpl => ({
-            id: tpl.id,
-            shipType: tpl.shipType,
-            terms: escortTerms(tpl.id, { cost: tpl.cost }),
-            shields: tpl.shields,
-            armor: tpl.armor,
-            speed: tpl.speed,
-        }));
+        const candidates = await resolveBarEscortCandidates(
+            this.gameData,
+            this.currentPlanetId,
+            playerState,
+        );
 
         await this.hireDialog.show({
             credits: playerState.credits ?? 0,

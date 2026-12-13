@@ -30,6 +30,9 @@ import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { SoundEvent } from '../nova_plugin/sound_event';
 import { PlayerChatDialog } from '../spaceport/player_chat_dialog';
+import { PlayerDirectoryDialog } from '../spaceport/player_directory_dialog';
+import { JumpRouteComponent } from '../nova_plugin/jump_plugin';
+import { OpenPilotDirectoryEvent, plotJumpRouteToSystem } from './wing_hud_plugin';
 import { TargetComponent } from '../nova_plugin/target_component';
 import { GovtComponent } from '../nova_plugin/npc_components';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
@@ -65,6 +68,7 @@ export const ShipInfoResource = new Resource<ShipInfo>('ShipInfo');
 export const MissionLogResource = new Resource<MissionInfo>('MissionLog');
 export const CommsResource = new Resource<Comms>('Comms');
 export const PlayerChatDialogResource = new Resource<PlayerChatDialog>('PlayerChatDialog');
+export const PlayerDirectoryDialogResource = new Resource<PlayerDirectoryDialog>('PlayerDirectoryDialog');
 export const FlightMissionOfferResource = new Resource<MissionOfferDialog>('FlightMissionOffer');
 export { BoardingDialogResource } from '../spaceport/boarding_dialog';
 
@@ -329,6 +333,50 @@ export const BoardingSystem = new AsyncSystem({
     },
 });
 
+export const PlayerDirectorySystem = new AsyncSystem({
+    name: 'PlayerDirectorySystem',
+    events: [OpenPilotDirectoryEvent] as const,
+    exclusive: true,
+    alwaysRunOnEvents: false,
+    skipIfApplyingPatches: true,
+    args: [
+        OpenPilotDirectoryEvent,
+        PlayerDirectoryDialogResource,
+        ScreenSize,
+        GetEntity,
+        GetWorld,
+        GameDataResource,
+        PlayerShipSelector,
+        Optional(SystemIdResource),
+    ] as const,
+    async step(_event, directoryDialog, screenSize, entity, world, gameData, _player, systemId) {
+        if (directoryDialog.container.visible) {
+            return;
+        }
+        const playerState = entity.components.get(PlayerStateComponent);
+        const currentSys = systemId ?? playerState?.currentSystem ?? 'nova:130';
+        directoryDialog.setContext({
+            gameMode: playerState?.gameMode ?? 'story',
+            world,
+            playerEntity: entity,
+            onPlotCourse: async (destSystemId) => {
+                const route = await plotJumpRouteToSystem(
+                    gameData,
+                    currentSys,
+                    destSystemId,
+                    playerState,
+                );
+                const jumpRoute = entity.components.get(JumpRouteComponent);
+                if (jumpRoute && route.length > 0) {
+                    jumpRoute.route = route;
+                }
+            },
+        });
+        directoryDialog.container.position.set(screenSize.x / 2, screenSize.y / 2);
+        await directoryDialog.show();
+    },
+});
+
 export const PilotDialogsPlugin: Plugin = {
     name: 'PilotDialogsPlugin',
     build(world) {
@@ -369,6 +417,10 @@ export const PilotDialogsPlugin: Plugin = {
         const playerChatDialog = new PlayerChatDialog(gameData as GameData, controls);
         stage.addChild(playerChatDialog.container);
 
+        const playerDirectoryDialog = new PlayerDirectoryDialog(gameData as GameData, controls);
+        stage.addChild(playerDirectoryDialog.container);
+        world.resources.set(PlayerDirectoryDialogResource, playerDirectoryDialog);
+
         const boardingDialog = new BoardingDialog(gameData as GameData, controls);
         stage.addChild(boardingDialog.container);
         world.resources.set(BoardingDialogResource, boardingDialog);
@@ -391,18 +443,23 @@ export const PilotDialogsPlugin: Plugin = {
         world.addSystem(MissionLogSystem);
         world.addSystem(CommsSystem);
         world.addSystem(BoardingSystem);
+        world.addSystem(PlayerDirectorySystem);
     },
     remove(world) {
         world.removeSystem(ShipInfoSystem);
         world.removeSystem(MissionLogSystem);
         world.removeSystem(CommsSystem);
         world.removeSystem(BoardingSystem);
+        world.removeSystem(PlayerDirectorySystem);
         const comms = world.resources.get(CommsResource);
         comms?.container.parent?.removeChild(comms.container);
         world.resources.delete(CommsResource);
         const playerChatDialog = world.resources.get(PlayerChatDialogResource);
         playerChatDialog?.container.parent?.removeChild(playerChatDialog.container);
         world.resources.delete(PlayerChatDialogResource);
+        const playerDirectoryDialog = world.resources.get(PlayerDirectoryDialogResource);
+        playerDirectoryDialog?.container.parent?.removeChild(playerDirectoryDialog.container);
+        world.resources.delete(PlayerDirectoryDialogResource);
         const boardingDialog = world.resources.get(BoardingDialogResource);
         boardingDialog?.container.parent?.removeChild(boardingDialog.container);
         world.resources.delete(BoardingDialogResource);

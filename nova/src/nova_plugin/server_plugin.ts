@@ -54,6 +54,14 @@ import {
 import { SystemIdResource } from './system_id_resource';
 import { variantIndexForCatalog } from './system_variants';
 import { captureSystemNpcState } from './system_state_tracker';
+import {
+    parseRealmRoomId,
+    RealmGameMode,
+    RealmModeResource,
+    realmRoomId,
+} from './realm';
+export { parseRealmRoomId, RealmModeResource, realmRoomId } from './realm';
+export type { RealmGameMode } from './realm';
 
 // Kept exported here for compatibility with code that used the original
 // server-plugin stub. The codec itself is browser-safe and lives with state.
@@ -470,44 +478,69 @@ export const ServerPlugin: Plugin = {
             });
         });
 
-        for (const systemId of (await gameData.ids).System) {
-            const systemRoom = multiRoom.join(systemId);
+        const validSystems = new Set((await gameData.ids).System);
+        const attachedRooms = new Set<string>();
+
+        const attachSystemRoom = (
+            roomId: string,
+            systemId: string,
+            realmMode?: RealmGameMode,
+        ) => {
+            if (attachedRooms.has(roomId)) {
+                return;
+            }
+            attachedRooms.add(roomId);
+            const systemRoom = multiRoom.join(roomId);
             systemRoom.peers.current.subscribe(async peers => {
                 // Delete systems that have no (non-server) peers.
                 const empty = [...peers].every(v => systemRoom.servers.value.has(v));
                 if (empty) {
-                    if (world.entities.has(systemId)) {
-                        log.info(`Closing empty system room: ${systemId}`);
-                        const systemEntity = world.entities.get(systemId);
-                        world.entities.delete(systemId);
+                    if (world.entities.has(roomId)) {
+                        log.info(`Closing empty system room: ${roomId}`);
+                        const systemEntity = world.entities.get(roomId);
+                        world.entities.delete(roomId);
                         const system = systemEntity?.components.get(SystemComponent);
                         if (system) {
                             try {
                                 await system.removeAllPlugins();
                             } catch (e) {
-                                log.warn(`Error cleaning up plugins for empty system ${systemId}:`, e);
+                                log.warn(`Error cleaning up plugins for empty system ${roomId}:`, e);
                             }
                         }
                     }
                 } else {
                     // Create the system if it doesn't exist yet.
-                    if (!world.entities.has(systemId)) {
+                    if (!world.entities.has(roomId)) {
                         const system = makeSystem(
                             systemId,
                             gameData,
                             playerStore,
                             compatibilityProfile ?? 'modern',
                         );
-                        world.entities.set(systemId, new Entity()
+                        if (realmMode) {
+                            system.resources.set(RealmModeResource, realmMode);
+                        }
+                        world.entities.set(roomId, new Entity()
                             .addComponent(SystemComponent, system));
 
-                        log.info(`Spawned system room: ${systemId}`);
+                        log.info(`Spawned system room: ${roomId}`);
                         await system.addPlugin(multiplayer(systemRoom,
-                            message => `System ${systemId}: ${message}`));
+                            message => `System ${roomId}: ${message}`));
                         await system.addPlugin(ServerSystemPlugin);
                     }
                 }
             });
-        }
+        };
+
+        multiRoom.roomJoined.subscribe(({ room, peer }) => {
+            if (peer === communicator.uuid || communicator.servers.value.has(peer)) {
+                return;
+            }
+            const parsed = parseRealmRoomId(room);
+            if (!validSystems.has(parsed.systemId)) {
+                return;
+            }
+            attachSystemRoom(room, parsed.systemId, parsed.gameMode);
+        });
     }
 }

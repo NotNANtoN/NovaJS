@@ -84,6 +84,7 @@ import {
     restoreStoredShip,
 } from "./nova_plugin/restore_stored_ship";
 import { SystemIdResource } from "./nova_plugin/system_id_resource";
+import { realmRoomId } from "./nova_plugin/realm";
 import { ShipComponent } from "./nova_plugin/ship_plugin";
 import { fetchNewPilotState } from "./client/new_pilot_state";
 import type { DebugMenu } from "./client/debug_menu";
@@ -239,6 +240,7 @@ let mainMenuTransitioning = false;
 // entity under the same key, and the menu must carry the ship the pilot
 // actually owns now.
 let playerShipUuid: string | undefined;
+let currentRoomId: string | undefined;
 
 function resetGameplayClocks() {
     for (const gameplayWorld of [world, system]) {
@@ -270,8 +272,12 @@ async function leaveGameWorld() {
         app.stage.removeChild(stage);
     }
     const currentSystemUuid = system.resources.get(SystemIdResource);
+    const roomToLeave = currentRoomId ?? currentSystemUuid;
+    if (roomToLeave) {
+        multiRoom.leave(roomToLeave);
+    }
+    currentRoomId = undefined;
     if (currentSystemUuid) {
-        multiRoom.leave(currentSystemUuid);
         world?.entities.delete(currentSystemUuid);
     }
     // Removing every non-base plugin also unsubscribes the multiplayer
@@ -420,7 +426,12 @@ async function transitionTo(
         })).pipe(timeout(120_000)));
 
         updateProgress(87, 'Connecting to star system...');
-        const room = multiRoom.join(to);
+        const realmMode = transitionEntity.components.get(PlayerStateComponent)?.gameMode
+            ?? world?.resources.get(PlayerStateResource)?.gameMode
+            ?? 'story';
+        const roomId = realmRoomId(realmMode, to);
+        currentRoomId = roomId;
+        const room = multiRoom.join(roomId);
         await newSystem.addPlugin(multiplayer(room, undefined, {
             // `?movement=legacy` restores owner-authored ship movement.
             inputPrediction: new URLSearchParams(window.location.search)

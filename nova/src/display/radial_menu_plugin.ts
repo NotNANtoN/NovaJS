@@ -17,6 +17,7 @@ import { ScreenSize } from "./screen_size_plugin";
 import { Space } from "./space_resource";
 import { Stage } from "./stage_resource";
 import { attachGraphic, ManagedGraphic } from "./managed_graphic";
+import { OpenPilotDirectoryEvent } from "./wing_hud_plugin";
 
 export interface RadialOption {
     id: string;
@@ -93,10 +94,10 @@ export const RADIAL_OPTIONS: RadialOption[] = [
     {
         id: "directory",
         label: "PILOT ROSTER",
-        sublabel: "Status (P)",
+        sublabel: "Wing & Transponders",
         icon: "directory",
         action: (world) => {
-            world.emitNow(EcsControlEvent, [{ action: "properties", state: "start" }]);
+            world.emitNow(OpenPilotDirectoryEvent, undefined);
         },
     },
 ];

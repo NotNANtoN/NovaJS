@@ -47,6 +47,7 @@ import { ShipController } from "./ship_controller_plugin";
 import { ShipPlugin } from "./ship_plugin";
 import { StellarDamagePlugin } from "./stellar_damage_plugin";
 import { SurrenderPlugin } from "./surrender_plugin";
+import { DominationPlugin } from "./domination_plugin";
 import { TargetPlugin } from "./target_plugin";
 import { WeaponPlugin } from "./weapon_plugin";
 
@@ -95,6 +96,7 @@ export const ClientSystemPlugin: Plugin = {
         world.addPlugin(EnergyTransferPlugin);
         world.addPlugin(AssistancePlugin);
         world.addPlugin(SurrenderPlugin);
+        world.addPlugin(DominationPlugin);
         world.addPlugin(EscortPlugin);
         world.addPlugin(AsteroidPlugin);
         world.addPlugin(LegalRecordPlugin);
