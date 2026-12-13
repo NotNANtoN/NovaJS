@@ -2135,7 +2135,7 @@ export function multiplayer(communicator: Communicator,
     const removed = new Set<string>();
     const localIntentComponentChanges = new Map<string, Set<string>>();
     const fullStateRequests = new DefaultMap<string, Set<string>>(() => new Set());
-    const INITIAL_STATE_RETRY_MS = 1500;
+    const INITIAL_STATE_RETRY_MS = 500;
     let lastInitialStateRequestAt = -Infinity;
     const inboundMultiplayerSystem = new System({
         name: 'InboundMultiplayer',
@@ -2421,8 +2421,15 @@ export function multiplayer(communicator: Communicator,
                 }
             }
 
+            // Drain incoming messages before processing so an exception on one
+            // message can never re-run and wedge InboundMultiplayer on every
+            // subsequent tick.
+            const incomingMessages = comms.messages;
+            comms.messages = [];
+
             // Apply changes from messages
-            for (const { source, message } of comms.messages) {
+            for (const { source, message } of incomingMessages) {
+                try {
                 const peerIsAdmin = comms.admins.has(source);
                 if (peerIsAdmin && message.state !== undefined) {
                     comms.initialStateReceived = true;
@@ -2496,25 +2503,29 @@ export function multiplayer(communicator: Communicator,
                         : undefined;
                     const stateMovementTimestamps = new Map<string, number>();
                     const stateMovementSequences = new Map<string, number>();
-                    const state = new Map(uuidsToSend.map(entityUuid => {
-                        const entry = entityMap.get(entityUuid)!;
-                        const { entity } = entry;
-                        const owner = entity.components
-                            .get(MultiplayerData)?.owner ?? '';
-                        if (entity.components.has(MovementStateComponent)) {
-                            stateMovementTimestamps.set(entityUuid, movementTimestamp(entityUuid, localTime));
-                            stateMovementSequences.set(
-                                entityUuid, nextMovementSequence(entityUuid));
-                        }
-                        const encoded = encodeReplicatedEntity(entity, entityUuid, owner);
-                        return [
-                            entityUuid,
-                            isAdmin
+                    const state = new Map<string, EncodedEntity>();
+                    for (const entityUuid of uuidsToSend) {
+                        const entry = entityMap.get(entityUuid);
+                        if (!entry) continue;
+                        try {
+                            const { entity } = entry;
+                            const owner = entity.components
+                                .get(MultiplayerData)?.owner ?? '';
+                            const encoded = encodeReplicatedEntity(entity, entityUuid, owner);
+                            const projected = isAdmin
                                 ? projectEncodedEntityForPeer(
                                     encoded, owner, source, entity, recipientEntity)
-                                : encoded,
-                        ];
-                    }));
+                                : encoded;
+                            state.set(entityUuid, projected);
+                            if (entity.components.has(MovementStateComponent)) {
+                                stateMovementTimestamps.set(entityUuid, movementTimestamp(entityUuid, localTime));
+                                stateMovementSequences.set(
+                                    entityUuid, nextMovementSequence(entityUuid));
+                            }
+                        } catch (error) {
+                            warn(`Failed to encode entity '${entityUuid}' for state request: ${error}`);
+                        }
+                    }
 
                     sendMessage({
                         state,
@@ -2968,6 +2979,9 @@ export function multiplayer(communicator: Communicator,
                         }
                     }
                 }
+                } catch (error) {
+                    warn(`Error processing inbound message from '${source}': ${error}`);
+                }
             }
             // Choose, per owned ship, between input prediction and the
             // owner-authored pose path. This runs before MovementSystem.
@@ -3012,7 +3026,7 @@ export function multiplayer(communicator: Communicator,
             // a delta was lost or misapplied.
             if (!isAdmin) {
                 const seenHashes = new Set<string>();
-                for (const { source, message } of comms.messages) {
+                for (const { source, message } of incomingMessages) {
                     if (!comms.admins.has(source) || !message.stateHashes) {
                         continue;
                     }
@@ -3045,8 +3059,6 @@ export function multiplayer(communicator: Communicator,
                     if (!entityMap.has(uuid)) hashMismatchSince.delete(uuid);
                 }
             }
-            // Reset messages since they've been processed.
-            comms.messages = [];
             networkTiming.advance(localTime);
             for (const peer of communicator.peers.current.value) {
                 if (peer === comms.uuid || (!isAdmin && !comms.admins.has(peer))) continue;

@@ -461,12 +461,12 @@ async function transitionTo(
         showEnteringOverlay(overlayTitle, latestPct, latestLabel);
     } else {
         // For hyperjump, the white departure flash covers the transition. Only show the
-        // progress bar as a fallback if warmup or room connection takes >600ms, and
+        // progress bar as a fallback if warmup or room connection takes >1200ms, and
         // once visible keep updating it live so it never appears frozen.
         overlayFallbackTimeout = setTimeout(() => {
             overlayVisible = true;
             showEnteringOverlay(overlayTitle, latestPct, latestLabel);
-        }, 600);
+        }, 1200);
     }
     const updateProgress = (pct: number, label: string) => {
         latestPct = pct;
@@ -534,30 +534,34 @@ async function transitionTo(
                 new Promise<void>(resolve => setTimeout(resolve, 8_000)),
             ]);
         }
-        // Do not publish the player into combat while its hull or weapon art is
-        // still downloading. Later room entries reuse the loaded atlas cache.
-        await firstValueFrom(from(warmFlightAssets({
-            gameData,
-            systemId: to,
-            preloadAll: false,
-            priority: 20,
-            concurrency: 8,
-            bestEffort: cause === 'hyperjump',
-            playerShipId: transitionEntity.components.get(ShipComponent)?.id,
-            extraOutfitIds: outfitIdsFromState(
-                transitionEntity.components.get(OutfitsStateComponent)),
-            weaponEntries: newSystem.resources.get(WeaponEntries),
-            loadSound: id => gameData.data.Sound.get(id),
-            loadFrames: async frames => {
-                const textures = await texturesFromFrames(frames);
-                await app.renderer.prepare.upload(textures);
-            },
-            onProgress: progress => {
-                const percent = Math.min(85, Math.round(5 + progress.fraction * 80));
-                updateProgress(percent, progress.label);
-            },
-        })).pipe(timeout(60_000)));
-        warmedNeighborSystems.add(to);
+        // Skip redundant metadata/texture walk when hyperjumping into a system
+        // that was already preloaded in full via adjacent or selection preload.
+        if (!(cause === 'hyperjump' && warmedNeighborSystems.has(to))) {
+            // Do not publish the player into combat while its hull or weapon art is
+            // still downloading. Later room entries reuse the loaded atlas cache.
+            await firstValueFrom(from(warmFlightAssets({
+                gameData,
+                systemId: to,
+                preloadAll: false,
+                priority: 20,
+                concurrency: 8,
+                bestEffort: cause === 'hyperjump',
+                playerShipId: transitionEntity.components.get(ShipComponent)?.id,
+                extraOutfitIds: outfitIdsFromState(
+                    transitionEntity.components.get(OutfitsStateComponent)),
+                weaponEntries: newSystem.resources.get(WeaponEntries),
+                loadSound: id => gameData.data.Sound.get(id),
+                loadFrames: async frames => {
+                    const textures = await texturesFromFrames(frames);
+                    await app.renderer.prepare.upload(textures);
+                },
+                onProgress: progress => {
+                    const percent = Math.min(85, Math.round(5 + progress.fraction * 80));
+                    updateProgress(percent, progress.label);
+                },
+            })).pipe(timeout(60_000)));
+            warmedNeighborSystems.add(to);
+        }
 
         updateProgress(87, 'Connecting to star system...');
         const realmMode = transitionEntity.components.get(PlayerStateComponent)?.gameMode
@@ -671,10 +675,19 @@ async function transitionTo(
                 },
             });
             if (!ready) {
-                console.error('Flight scene readiness timeout', JSON.stringify({
+                const commsState = newSystem.singletonEntity.components.get(Comms);
+                const diag = {
+                    roomId,
+                    cause,
                     ...flightSceneReadiness(newSystem.entities, uuid, systemData?.planets.length ?? 0),
-                    snapshotReceived: newSystem.singletonEntity.components.get(Comms)?.initialStateReceived,
-                }));
+                    snapshotRequested: commsState?.initialStateRequested,
+                    snapshotReceived: commsState?.initialStateReceived,
+                    connected: room.connected.value,
+                    roomPeers: [...room.peers.current.value],
+                    entityCount: newSystem.entities.size,
+                };
+                console.error('Flight scene readiness timeout', JSON.stringify(diag));
+                reportClientError(new Error(`Flight scene readiness timeout: ${JSON.stringify(diag)}`), 'flightSceneTimeout', to);
                 throw new Error('The flight scene did not finish loading. Please retry entering the game.');
             }
             updateProgress(100, 'All systems ready');

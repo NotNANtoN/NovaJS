@@ -1562,4 +1562,75 @@ describe('Multiplayer Plugin', () => {
         expect(world2.singletonEntity.components.get(Comms)!.outboundChat)
             .toEqual([]);
     });
+
+    it('drains failing inbound messages without wedging subsequent requestState snapshots', () => {
+        const warnings: string[] = [];
+        const serverWorld = new World('serverWorld');
+        serverWorld.addPlugin(multiplayer(world1Communicator, msg => warnings.push(msg)));
+        serverWorld.addComponent(BarComponent);
+        serverWorld.resources.get(DeltaResource)!.addComponent(
+            BarComponent, { componentType: t.type({ y: t.string }) });
+        serverWorld.singletonEntity.components.get(Comms)!.admins =
+            new Set(['world1 uuid']);
+        serverWorld.entities.set('planet-1', new Entity()
+            .addComponent(MultiplayerData, { owner: 'world1 uuid' })
+            .addComponent(BarComponent, { y: 'Terra' }));
+
+        // Inject a malformed message object whose getter throws during processing,
+        // followed by a valid requestState from world2.
+        const serverComms = serverWorld.singletonEntity.components.get(Comms)!;
+        const poison = {} as any;
+        Object.defineProperty(poison, 'state', {
+            get() {
+                throw new Error('simulated corrupt inbound payload');
+            },
+        });
+        serverComms.messages.push({ source: 'world2 uuid', message: poison });
+        serverComms.messages.push({
+            source: 'world2 uuid',
+            message: { requestState: { uuids: new Set(), invert: true } },
+        });
+
+        world2.singletonEntity.components.get(Comms)!.admins =
+            new Set(['world1 uuid']);
+
+        expect(() => serverWorld.step()).not.toThrow();
+        expect(serverComms.messages.length).toBe(0);
+        expect(warnings.some(w => w.includes('simulated corrupt inbound payload'))).toBeTrue();
+
+        world2.step();
+        expect(world2.singletonEntity.components.get(Comms)!.initialStateReceived).toBeTrue();
+        expect(world2.entities.get('planet-1')?.components.get(BarComponent))
+            .toEqual({ y: 'Terra' });
+    });
+
+    it('retries requestState when the first request is missed before admin is ready', () => {
+        world1.singletonEntity.components.get(Comms)!.admins =
+            new Set(['world1 uuid']);
+        world2.singletonEntity.components.get(Comms)!.admins =
+            new Set(['world1 uuid']);
+        world1.entities.set('planet-2', new Entity()
+            .addComponent(MultiplayerData, { owner: 'world1 uuid' })
+            .addComponent(BarComponent, { y: 'Pollux' }));
+
+        // First client step sends initial requestState; drop it before server steps
+        // to simulate joining a cold room before ServerPlugin finishes building.
+        world2.step();
+        world1.singletonEntity.components.get(Comms)!.messages = [];
+        expect(world2.singletonEntity.components.get(Comms)!.initialStateReceived)
+            .toBeFalsy();
+
+        // Advance client clock past INITIAL_STATE_RETRY_MS and step again.
+        const time2 = world2.resources.get(TimeResource)!;
+        time2.fixedDelta_ms = 600;
+        time2.time += 600;
+        world2.step();
+        world1.step();
+        world2.step();
+
+        expect(world2.singletonEntity.components.get(Comms)!.initialStateReceived)
+            .toBeTrue();
+        expect(world2.entities.get('planet-2')?.components.get(BarComponent))
+            .toEqual({ y: 'Pollux' });
+    });
 });

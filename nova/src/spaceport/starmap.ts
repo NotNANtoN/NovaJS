@@ -1071,8 +1071,11 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
     override async build() {
         await super.build();
         const systemIds = (await this.gameData.ids).System;
-        const systems = await Promise.all(
+        const settled = await Promise.allSettled(
             systemIds.map(s => this.gameData.data.System.get(s, 10)));
+        const systems = settled
+            .filter((r): r is PromiseFulfilledResult<SystemData> => r.status === 'fulfilled' && Boolean(r.value))
+            .map(r => r.value);
         this.systemGraph = new SystemGraph(
             systems,
             this.systemId,
