@@ -17,21 +17,34 @@ import {
 } from './asteroid_spawn_plugin';
 import { EntityBudgetPlugin, EntityBudgetResource, createEntityBudget } from './entity_budget';
 import {
+    advanceConquestContracts,
+    advanceSectorCapture,
     applyConquestPocketSystems,
     AURORAN_ARCHETYPE_TREES,
     AURORAN_GARRISON_TIERS,
     AURORAN_GOVT,
     AURORAN_UPGRADE_TIERS,
+    claimCompletedConquestContracts,
     clearConquestBotTransfers,
+    CONQUEST_AURORA_PLANET,
     CONQUEST_AURORA_SYSTEM,
     CONQUEST_BOT_ARCHETYPES,
+    CONQUEST_CAPTURE_TEAM_CREDIT_BONUS,
+    CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_ORE_SCATTER_DELAY_MS,
+    CONQUEST_SOL_PLANET,
     CONQUEST_SOL_SYSTEM,
     CONQUEST_STARTING_SHIP_ID,
+    CONQUEST_STATE_ENTITY_UUID,
     ConquestBotComponent,
+    ConquestMatchController,
     ConquestModePlugin,
+    ConquestWorldStateComponent,
+    conquestNextHopToward,
     conquestOreCreditValue,
+    conquestRaidDestination,
     drainConquestBotTransfers,
+    effectiveAsteroidDensity,
     enqueueConquestBotTransfer,
     ensureConquestPocketState,
     estimateHullCombatTier,
@@ -40,12 +53,17 @@ import {
     FEDERATION_GARRISON_TIERS,
     FEDERATION_GOVT,
     FEDERATION_UPGRADE_TIERS,
+    generateConquestWarContracts,
     hullTiersForBot,
     oppositeConquestSystem,
+    parseSystemRoomId,
     pickConquestArchetype,
     pickUniqueConquestCallsign,
     playerConquestFaction,
+    resetDefaultConquestMatchController,
     shouldBotRetreat,
+    SystemGameModeResource,
+    systemRoomId,
 } from './conquest_mode';
 import { GameDataResource } from './game_data_resource';
 import { SystemIdResource } from './system_id_resource';
@@ -66,7 +84,7 @@ import {
 } from '../../../nova_wasm';
 import { computeBoardingCaptureChance } from './boarding_plugin';
 import { computeShipDeathShockwave } from './ship_death_blast';
-import { DeathPlugin } from './death_plugin';
+import { AppliedDamageEvent, DeathPlugin } from './death_plugin';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { Stat } from './stat';
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
@@ -80,6 +98,12 @@ import { TargetComponent } from './target_component';
 import { OutfitsStateComponent } from './outfit_plugin';
 import { PlanetComponent } from './planet_plugin';
 import { BASIC_ESCAPE_POD_SHIP_ID } from './escape_pod';
+import { LegalRecordPlugin } from './legal_record_plugin';
+import { GovernmentRelationResource, GovernmentRelationStore } from './govt_relations';
+import { acceptMission } from './mission_plugin';
+import { formatConquestHudSnapshot } from '../display/conquest_hud';
+import { CONQUEST_FACTION_OPTIONS } from '../client/start_menu_model';
+import { getDefaultGovtData } from 'novadatainterface/GovtData';
 
 describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
     it('preserves lateral offset when hyperjumping from a lower or upper point in System A to System B', () => {
@@ -114,7 +138,7 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
             .toBeCloseTo(radius, 5);
     });
 
-    it('configures the Sol <-> Aurora two-system pocket and direct 1-hop link', () => {
+    it('configures the 3-system Sol <-> Frontier <-> Aurora frontline corridor and 1-hop links', () => {
         const state = createInitialPlayerState();
         state.gameMode = 'conquest';
         state.currentSystem = 'nova:999';
@@ -122,22 +146,48 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
 
         expect(state.currentSystem).toBe(CONQUEST_SOL_SYSTEM);
         expect(state.exploredSystems).toContain(CONQUEST_SOL_SYSTEM);
+        expect(state.exploredSystems).toContain(CONQUEST_FRONTIER_SYSTEM);
         expect(state.exploredSystems).toContain(CONQUEST_AURORA_SYSTEM);
         expect(oppositeConquestSystem(CONQUEST_SOL_SYSTEM)).toBe(CONQUEST_AURORA_SYSTEM);
         expect(oppositeConquestSystem(CONQUEST_AURORA_SYSTEM)).toBe(CONQUEST_SOL_SYSTEM);
+        expect(conquestNextHopToward(CONQUEST_SOL_SYSTEM, CONQUEST_AURORA_SYSTEM)).toBe(CONQUEST_FRONTIER_SYSTEM);
+        expect(conquestNextHopToward(CONQUEST_FRONTIER_SYSTEM, CONQUEST_AURORA_SYSTEM)).toBe(CONQUEST_AURORA_SYSTEM);
+        expect(conquestRaidDestination(CONQUEST_SOL_SYSTEM, FEDERATION_GOVT)).toBe(CONQUEST_FRONTIER_SYSTEM);
+        expect(conquestRaidDestination(CONQUEST_AURORA_SYSTEM, AURORAN_GOVT)).toBe(CONQUEST_FRONTIER_SYSTEM);
 
         const rawSystems = [
-            { ...getDefaultSystemData(), id: CONQUEST_SOL_SYSTEM, name: 'Sol', links: ['nova:129'] },
+            { ...getDefaultSystemData(), id: CONQUEST_SOL_SYSTEM, name: 'Sol', links: ['nova:999'] },
             { ...getDefaultSystemData(), id: CONQUEST_AURORA_SYSTEM, name: 'Aurora', links: ['nova:316'] },
-            { ...getDefaultSystemData(), id: 'nova:129', name: 'Alpha Centauri', links: [CONQUEST_SOL_SYSTEM] },
+            { ...getDefaultSystemData(), id: CONQUEST_FRONTIER_SYSTEM, name: 'Alpha Centauri', links: [CONQUEST_SOL_SYSTEM] },
         ];
-        const pocket = applyConquestPocketSystems(rawSystems, 'conquest');
-        expect(pocket.map(s => s.id)).toEqual([CONQUEST_SOL_SYSTEM, CONQUEST_AURORA_SYSTEM]);
-        expect(pocket[0].links).toEqual([CONQUEST_AURORA_SYSTEM]);
-        expect(pocket[1].links).toEqual([CONQUEST_SOL_SYSTEM]);
+        const corridor = applyConquestPocketSystems(rawSystems, 'conquest');
+        expect(corridor.map(s => s.id)).toEqual([
+            CONQUEST_SOL_SYSTEM,
+            CONQUEST_FRONTIER_SYSTEM,
+            CONQUEST_AURORA_SYSTEM,
+        ]);
+        expect(corridor[0].links).toEqual([CONQUEST_FRONTIER_SYSTEM]);
+        expect(corridor[1].links).toEqual([CONQUEST_SOL_SYSTEM, CONQUEST_AURORA_SYSTEM]);
+        expect(corridor[2].links).toEqual([CONQUEST_FRONTIER_SYSTEM]);
+        expect(corridor[1].government).toBe(-1);
 
-        expect(isValidNextHop(rawSystems[0], CONQUEST_AURORA_SYSTEM, undefined, false)).toBeFalse();
-        expect(isValidNextHop(rawSystems[0], CONQUEST_AURORA_SYSTEM, undefined, true)).toBeTrue();
+        // Live sector ownership overrides political territory on starmap
+        const capturedCorridor = applyConquestPocketSystems(rawSystems, 'conquest', {
+            [CONQUEST_FRONTIER_SYSTEM]: 'federation',
+        });
+        expect(capturedCorridor[1].government).toBe(FEDERATION_GOVT);
+
+        // Corridor jump validation
+        expect(isValidNextHop(rawSystems[0], CONQUEST_FRONTIER_SYSTEM, undefined, false)).toBeFalse();
+        expect(isValidNextHop(rawSystems[0], CONQUEST_FRONTIER_SYSTEM, undefined, true)).toBeTrue();
+        expect(isValidNextHop(rawSystems[2], CONQUEST_AURORA_SYSTEM, undefined, true)).toBeTrue();
+        expect(isValidNextHop(rawSystems[1], CONQUEST_FRONTIER_SYSTEM, undefined, true)).toBeTrue();
+
+        // Graceful 2-system fallback if Frontier is absent in minimal test fixtures
+        const minimalTwo = applyConquestPocketSystems([rawSystems[0], rawSystems[1]], 'conquest');
+        expect(minimalTwo.map(s => s.id)).toEqual([CONQUEST_SOL_SYSTEM, CONQUEST_AURORA_SYSTEM]);
+        expect(minimalTwo[0].links).toEqual([CONQUEST_AURORA_SYSTEM]);
+        expect(minimalTwo[1].links).toEqual([CONQUEST_SOL_SYSTEM]);
     });
 
     it('auto-collects asteroid ore directly into credits in Conquest mode without requiring a Cargo Scoop outfit', () => {
@@ -1114,5 +1164,472 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
         world.step();
         expect(auroranShuttleMiner.components.get(ShieldComponent)?.current).toBe(100);
         expect(auroranShuttleMiner.components.get(ArmorComponent)?.current).toBe(80);
+    });
+});
+
+describe('Galactic Conquest Faction Warfare, Sector Capture, War Contracts, Realm Isolation & HUD', () => {
+    beforeEach(() => {
+        resetDefaultConquestMatchController();
+    });
+
+    it('namespaces Conquest rooms by conquest:${systemId} while preserving backward compatibility for Story/Sandbox', () => {
+        expect(systemRoomId(CONQUEST_SOL_SYSTEM, 'conquest')).toBe(`conquest:${CONQUEST_SOL_SYSTEM}`);
+        expect(systemRoomId(`conquest:${CONQUEST_SOL_SYSTEM}`, 'conquest')).toBe(`conquest:${CONQUEST_SOL_SYSTEM}`);
+        expect(systemRoomId(CONQUEST_SOL_SYSTEM, 'story')).toBe(CONQUEST_SOL_SYSTEM);
+        expect(systemRoomId(CONQUEST_SOL_SYSTEM, 'sandbox')).toBe(CONQUEST_SOL_SYSTEM);
+        expect(systemRoomId(CONQUEST_SOL_SYSTEM)).toBe(CONQUEST_SOL_SYSTEM);
+
+        expect(parseSystemRoomId(`conquest:${CONQUEST_FRONTIER_SYSTEM}`)).toEqual({
+            gameMode: 'conquest',
+            systemId: CONQUEST_FRONTIER_SYSTEM,
+        });
+        expect(parseSystemRoomId(CONQUEST_SOL_SYSTEM)).toEqual({
+            systemId: CONQUEST_SOL_SYSTEM,
+        });
+
+        // Verify ConquestBotLifecycleSystem refuses to spawn bots or purge NPCs in a Story room!
+        const storyWorld = new World('story-sol-isolation-test');
+        storyWorld.resources.set(GameDataResource, new MockGameData());
+        storyWorld.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
+        storyWorld.resources.set(PlatformResource, 'node');
+        storyWorld.resources.set(SystemGameModeResource, 'story');
+        storyWorld.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+        storyWorld.addPlugin(DeltaPlugin);
+        storyWorld.addPlugin(TimePlugin);
+        storyWorld.addPlugin(MovementPlugin);
+        storyWorld.addPlugin(ConquestModePlugin);
+
+        const storyNpc = new Entity('Story Trader')
+            .addComponent(ShipComponent, { id: 'nova:128' })
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(50, 50),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                turning: 0,
+                turnBack: false,
+                accelerating: 0,
+            });
+        storyWorld.entities.set('story-npc-1', storyNpc);
+
+        const strayConquestState = createInitialPlayerState();
+        strayConquestState.gameMode = 'conquest';
+        storyWorld.entities.set(
+            'player-stray',
+            new Entity('Player')
+                .addComponent(PlayerStateComponent, strayConquestState)
+                .addComponent(MultiplayerData, { owner: 'client-1' })
+                .addComponent(MovementStateComponent, {
+                    position: new Position(0, 0),
+                    velocity: new Vector(0, 0),
+                    rotation: new Angle(0),
+                    turning: 0,
+                    turnBack: false,
+                    accelerating: 0,
+                }),
+        );
+
+        storyWorld.step();
+        expect(storyWorld.entities.has('story-npc-1')).toBeTrue();
+        const botsInStory = [...storyWorld.entities.values()].filter(e =>
+            e.components.has(ConquestBotComponent));
+        expect(botsInStory.length).toBe(0);
+    });
+
+    it('supports Federation and Auroran faction choice, spawns at faction homeworlds, and boosts Frontier mining', () => {
+        expect(CONQUEST_FACTION_OPTIONS.map(o => o.id)).toEqual(['federation', 'auroran']);
+
+        const fedPilot = createInitialPlayerState();
+        fedPilot.gameMode = 'conquest';
+        fedPilot.conquestFaction = 'federation';
+        fedPilot.currentSystem = 'nova:999';
+        fedPilot.legalRecords = { 'nova:128': -30 };
+        ensureConquestPocketState(fedPilot);
+        expect(fedPilot.currentSystem).toBe(CONQUEST_SOL_SYSTEM);
+        expect(fedPilot.lastLandedPlanet).toBe(CONQUEST_SOL_PLANET);
+        expect(playerConquestFaction(fedPilot)).toBe(FEDERATION_GOVT);
+        expect(fedPilot.legalRecords['nova:128']).toBe(0);
+
+        const aurPilot = createInitialPlayerState();
+        aurPilot.gameMode = 'conquest';
+        aurPilot.conquestFaction = 'auroran';
+        aurPilot.legalRecords = { 'nova:129': -40 };
+        ensureConquestPocketState(aurPilot, true);
+        expect(aurPilot.currentSystem).toBe(CONQUEST_AURORA_SYSTEM);
+        expect(aurPilot.lastLandedSystem).toBe(CONQUEST_AURORA_SYSTEM);
+        expect(aurPilot.lastLandedPlanet).toBe(CONQUEST_AURORA_PLANET);
+        expect(playerConquestFaction(aurPilot)).toBe(AURORAN_GOVT);
+        expect(aurPilot.legalRecords['nova:129']).toBe(0);
+
+        // Frontier belt is richer and yields +25% mining credit bonus
+        expect(effectiveAsteroidDensity(CONQUEST_FRONTIER_SYSTEM, 4, true))
+            .toBeGreaterThan(effectiveAsteroidDensity(CONQUEST_SOL_SYSTEM, 4, true));
+        const solValue = conquestOreCreditValue('Metal', 4, false, false);
+        const frontierValue = conquestOreCreditValue('Metal', 4, false, true);
+        expect(frontierValue).toBe(Math.round(solValue * 1.25));
+    });
+
+    it('advances orbital sector capture, handles contested stalemates, flips ownership, pays team bonus, spawns patrols, and replicates ConquestWorldState', async () => {
+        // 1. Pure capture progression & contested stalemate
+        const controller = resetDefaultConquestMatchController({ targetScore: 500, resetDelayMs: 5_000 }, 1_000);
+        const frontier = controller.getSector(CONQUEST_FRONTIER_SYSTEM)!;
+        expect(frontier.owner).toBe('neutral');
+        expect(frontier.captureProgress).toBe(0);
+
+        // Equal ships inside capture radius stalemate
+        const stalemate = advanceSectorCapture(frontier, 2, 2, 1.0);
+        expect(frontier.contested).toBeTrue();
+        expect(frontier.capturingRate).toBe(0);
+        expect(frontier.captureProgress).toBe(0);
+        expect(stalemate.flippedTo).toBeUndefined();
+
+        // 2 Federation vs 1 Auroran pushes capture toward +100
+        advanceSectorCapture(frontier, 2, 1, 1.0);
+        expect(frontier.contested).toBeTrue();
+        expect(frontier.capturingRate).toBeGreaterThan(0);
+        expect(frontier.captureProgress).toBeGreaterThan(0);
+
+        // 2. Live ECS ConquestMatchSystem integration in Frontier Sector
+        resetDefaultConquestMatchController({ targetScore: 500, resetDelayMs: 5_000 }, 1_000);
+        const world = new World('conquest-frontier-capture-test');
+        const gameData = new MockGameData();
+        for (const id of ['nova:128', 'nova:187', 'nova:144', 'nova:129', 'nova:145', 'nova:167']) {
+            gameData.data.Ship.map.set(id, {
+                ...getDefaultShipData(),
+                id,
+                name: `Hull ${id}`,
+                outfits: {},
+            });
+        }
+        world.resources.set(GameDataResource, gameData);
+        world.resources.set(SystemIdResource, CONQUEST_FRONTIER_SYSTEM);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(SystemGameModeResource, 'conquest');
+        world.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(TimePlugin);
+        await world.addPlugin(MovementPlugin);
+        await world.addPlugin(ConquestModePlugin);
+
+        world.entities.set(
+            'planet-frontier',
+            new Entity('Alpha Centauri')
+                .addComponent(PlanetComponent, {
+                    id: 'nova:129',
+                    name: 'Alpha Centauri',
+                    inhabited: true,
+                    canLand: true,
+                })
+                .addComponent(MovementStateComponent, {
+                    position: new Position(0, 0),
+                    velocity: new Vector(0, 0),
+                    rotation: new Angle(0),
+                    turning: 0,
+                    turnBack: false,
+                    accelerating: 0,
+                }),
+        );
+
+        const fedState = createInitialPlayerState();
+        fedState.gameMode = 'conquest';
+        fedState.conquestFaction = 'federation';
+        fedState.currentSystem = CONQUEST_FRONTIER_SYSTEM;
+        fedState.credits = 10_000;
+        const frontierOffer = generateConquestWarContracts({
+            currentSystemId: CONQUEST_FRONTIER_SYSTEM,
+            currentPlanetId: CONQUEST_SOL_PLANET,
+            faction: 'federation',
+            activeMissions: [],
+        }).find(o => o.meta.kind === 'frontier')!;
+        acceptMission(fedState, frontierOffer.mission, { initialPlanetId: CONQUEST_SOL_PLANET });
+
+        const fedPlayer = new Entity('Fed Capturer')
+            .addComponent(PlayerStateComponent, fedState)
+            .addComponent(ShipComponent, { id: 'nova:144' })
+            .addComponent(MultiplayerData, { owner: 'client-fed' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(80, 0), // inside capture zone
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                turning: 0,
+                turnBack: false,
+                accelerating: 0,
+            });
+        world.entities.set('fed-player-1', fedPlayer);
+
+        // Step with 1-second fixed deltas until Frontier flips to Federation
+        const time = world.resources.get(TimeResource)!;
+        time.fixedDelta_ms = 1_000;
+        for (let s = 1; s <= 15; s++) {
+            time.time = 1_000 + s * 1_000;
+            world.step();
+        }
+
+        const stateEnt = world.entities.get(CONQUEST_STATE_ENTITY_UUID);
+        expect(stateEnt).toBeDefined();
+        const replicated = stateEnt!.components.get(ConquestWorldStateComponent)!;
+        const frontierSector = replicated.sectors.find(s => s.systemId === CONQUEST_FRONTIER_SYSTEM)!;
+        expect(frontierSector.owner).toBe('federation');
+        expect(frontierSector.captureProgress).toBe(100);
+        expect(replicated.federationScore).toBeGreaterThanOrEqual(160);
+
+        // Team capture bonus (+25,000 cr) + Frontier War Contract (+60,000 cr) paid out!
+        const updatedCredits = fedPlayer.components.get(PlayerStateComponent)!.credits;
+        expect(updatedCredits).toBe(10_000 + CONQUEST_CAPTURE_TEAM_CREDIT_BONUS + 60_000);
+
+        // Allied Federation defense patrol warships spawned upon capture
+        const spawnedFedPatrols = [...world.entities.values()].filter(e =>
+            e.components.get(ConquestBotComponent)?.factionGovt === FEDERATION_GOVT);
+        expect(spawnedFedPatrols.length).toBeGreaterThanOrEqual(2);
+    });
+
+    it('triggers Victory on target war score or 3-sector domination and auto-resets cleanly to the next match', () => {
+        const controller = new ConquestMatchController({ targetScore: 300, resetDelayMs: 10_000 }, 0);
+        controller.tickMatch(0);
+
+        // Ticket accumulation: both sides start with 1 homeworld (3 pts/sec each)
+        controller.tickMatch(5_000);
+        expect(controller.getState().federationScore).toBe(15);
+        expect(controller.getState().auroranScore).toBe(15);
+
+        // Reach war score target -> Federation Victory!
+        controller.addWarScore('federation', 300, 6_000);
+        expect(controller.getState().status).toBe('victory');
+        expect(controller.getState().winner).toBe('federation');
+        expect(controller.getState().resetAt).toBe(16_000);
+
+        // Before resetAt, stay in victory state
+        expect(controller.tickMatch(12_000).matchReset).toBeFalse();
+        expect(controller.getState().status).toBe('victory');
+
+        // At resetAt, match cleanly resets to Match #2
+        const resetResult = controller.tickMatch(16_000);
+        expect(resetResult.matchReset).toBeTrue();
+        expect(controller.getState().matchNumber).toBe(2);
+        expect(controller.getState().status).toBe('active');
+        expect(controller.getState().winner).toBeUndefined();
+        expect(controller.getState().federationScore).toBe(0);
+        expect(controller.getState().auroranScore).toBe(0);
+        expect(controller.getSector(CONQUEST_FRONTIER_SYSTEM)?.owner).toBe('neutral');
+
+        // Total Sector Domination victory (Auroran captures all 3 sectors)
+        for (const sector of controller.getState().sectors) {
+            sector.owner = 'auroran';
+            sector.captureProgress = -100;
+        }
+        const domTick = controller.tickMatch(17_000);
+        expect(domTick.victoryTriggered).toBe('auroran');
+        expect(controller.getState().status).toBe('victory');
+        expect(controller.getState().victoryReason).toContain('Domination');
+    });
+
+    it('generates and completes Conquest War Contracts (raiders, ore, frontier, capital) and supports spaceport turn-in', () => {
+        const state = createInitialPlayerState();
+        state.gameMode = 'conquest';
+        state.conquestFaction = 'federation';
+        state.credits = 5_000;
+
+        const offers = generateConquestWarContracts({
+            currentSystemId: CONQUEST_SOL_SYSTEM,
+            currentPlanetId: CONQUEST_SOL_PLANET,
+            faction: 'federation',
+            activeMissions: state.activeMissions,
+        });
+        expect(offers.map(o => o.meta.kind)).toEqual(['raiders', 'ore', 'frontier', 'capital']);
+
+        // Accept raiders, ore, and capital contracts
+        for (const offer of offers.filter(o => o.meta.kind !== 'frontier')) {
+            acceptMission(state, offer.mission, { initialPlanetId: CONQUEST_SOL_PLANET });
+        }
+
+        // Duplicate kinds are excluded from fresh board offers
+        const remaining = generateConquestWarContracts({
+            currentSystemId: CONQUEST_SOL_SYSTEM,
+            currentPlanetId: CONQUEST_SOL_PLANET,
+            faction: 'federation',
+            activeMissions: state.activeMissions,
+        });
+        expect(remaining.map(o => o.meta.kind)).toEqual(['frontier']);
+
+        // 2 Tier-1 Auroran kills advance raiders (2/3) but do NOT complete capital (requires Tier 3+)
+        expect(advanceConquestContracts(state, { kind: 'kill', victimTier: 1, victimFaction: 'auroran' }).length).toBe(0);
+        expect(advanceConquestContracts(state, { kind: 'kill', victimTier: 1, victimFaction: 'auroran' }).length).toBe(0);
+        // 3rd kill is a Tier 4 Abomination -> completes BOTH raiders (+45k) and capital (+85k)!
+        const killCompletions = advanceConquestContracts(state, { kind: 'kill', victimTier: 4, victimFaction: 'auroran' });
+        expect(killCompletions.map(c => c.kind).sort()).toEqual(['capital', 'raiders']);
+        expect(state.credits).toBe(5_000 + 45_000 + 85_000);
+
+        // Ore contract completed without autoClaim -> claimed upon spaceport landing
+        advanceConquestContracts(state, { kind: 'ore', tons: 12 }, false);
+        const claimed = claimCompletedConquestContracts(state);
+        expect(claimed.claimed.length).toBe(1);
+        expect(claimed.claimed[0].kind).toBe('ore');
+        expect(claimed.totalCredits).toBe(35_000);
+        expect(claimed.totalWarScore).toBe(30);
+        expect(state.credits).toBe(5_000 + 45_000 + 85_000 + 35_000);
+    });
+
+    it('counts kills exactly once and applies zero criminal legal-record penalties when LegalRecordPlugin and ConquestModePlugin both run', async () => {
+        const world = new World('conquest-single-kill-test');
+        const gameData = new MockGameData();
+        const fedGovt = {
+            ...getDefaultGovtData(),
+            id: 'nova:128',
+            killPenalty: 50,
+            crimeTolerance: 6,
+        };
+        const aurGovt = {
+            ...getDefaultGovtData(),
+            id: 'nova:129',
+            killPenalty: 50,
+            crimeTolerance: 6,
+        };
+        gameData.data.Govt.map.set('nova:128', fedGovt);
+        gameData.data.Govt.map.set('nova:129', aurGovt);
+        await gameData.data.Govt.get('nova:128');
+        await gameData.data.Govt.get('nova:129');
+
+        world.resources.set(GameDataResource, gameData);
+        world.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(SystemGameModeResource, 'conquest');
+        const relations = new GovernmentRelationStore(gameData);
+        relations.getCached(FEDERATION_GOVT);
+        relations.getCached(AURORAN_GOVT);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        world.resources.set(GovernmentRelationResource, relations);
+
+        await world.addPlugin(TimePlugin);
+        await world.addPlugin(EntityBudgetPlugin);
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(MovementPlugin);
+        await world.addPlugin(AsteroidPlugin);
+        await world.addPlugin(LegalRecordPlugin);
+        await world.addPlugin(ConquestModePlugin);
+
+        const playerState = createInitialPlayerState();
+        playerState.gameMode = 'conquest';
+        playerState.conquestFaction = 'federation';
+        playerState.kills = 0;
+        playerState.legalRecords = {};
+
+        const playerEnt = new Entity('Player')
+            .addComponent(PlayerStateComponent, playerState)
+            .addComponent(ShipComponent, { id: 'nova:144' })
+            .addComponent(MultiplayerData, { owner: 'peer-1' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                turning: 0,
+                turnBack: false,
+                accelerating: 0,
+            });
+        world.entities.set('player-1', playerEnt);
+
+        const enemyEnt = new Entity('Auroran Phoenix')
+            .addComponent(ShipComponent, { id: 'nova:156' })
+            .addComponent(ShipDataComponent, { ...getDefaultShipData(), id: 'nova:156', name: 'Phoenix', cost: 100_000 })
+            .addComponent(GovtComponent, { id: AURORAN_GOVT })
+            .addComponent(LastAttackerComponent, 'player-1')
+            .addComponent(ConquestBotComponent, {
+                callsign: "Kar'Vosh",
+                mode: 'attack',
+                factionGovt: AURORAN_GOVT,
+                homeSystem: CONQUEST_AURORA_SYSTEM,
+                tier: 2,
+                gatheredCredits: 0,
+                lastModeSwitchAt: 0,
+                upgradePending: false,
+            })
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(100, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                turning: 0,
+                turnBack: false,
+                accelerating: 0,
+            });
+        world.entities.set('enemy-1', enemyEnt);
+
+        const time = world.resources.get(TimeResource)!;
+        // Record hit via AppliedDamageEvent (which triggers LegalRecordPlugin in non-Conquest) then destroy
+        world.emitNow(AppliedDamageEvent, { shield: 50, armor: 100, damager: 'player-1' }, ['enemy-1']);
+        world.emitNow(DeathEvent, time, ['enemy-1']);
+
+        const updatedState = world.entities.get('player-1')!.components.get(PlayerStateComponent)!;
+        // Single-counted kill (NOT 2!) and zero criminal legal record penalty!
+        expect(updatedState.kills).toBe(1);
+        expect(updatedState.legalRecords?.['nova:129']).toBeUndefined();
+        expect(updatedState.legalRecords?.['nova:128']).toBeUndefined();
+    });
+
+    it('formats skimmable Conquest HUD snapshots with sector pips, capture progress, victory banner, and scoreboard', () => {
+        const storyPlayer = createInitialPlayerState();
+        storyPlayer.gameMode = 'story';
+        expect(formatConquestHudSnapshot({
+            worldState: undefined,
+            playerState: storyPlayer,
+            currentSystemId: CONQUEST_SOL_SYSTEM,
+            now: 1_000,
+        }).visible).toBeFalse();
+
+        const controller = new ConquestMatchController({ targetScore: 500, resetDelayMs: 12_000 }, 1_000);
+        controller.stepSectorCapture({
+            systemId: CONQUEST_FRONTIER_SYSTEM,
+            fedShipsInZone: 2,
+            aurShipsInZone: 0,
+            capturingPilotIds: { federation: ['p1'], auroran: [] },
+            dtSeconds: 2.0,
+            now: 3_000,
+        });
+        controller.recordKill({
+            killerId: 'p1',
+            killerName: 'Cmdr. Nova',
+            killerFaction: 'federation',
+            killerTier: 3,
+            systemId: CONQUEST_FRONTIER_SYSTEM,
+            isBot: false,
+            victimTier: 2,
+            bounty: 25_000,
+            now: 3_000,
+        });
+
+        const conquestPlayer = createInitialPlayerState();
+        conquestPlayer.gameMode = 'conquest';
+        conquestPlayer.conquestFaction = 'federation';
+        conquestPlayer.kills = 4;
+        conquestPlayer.shipId = 'nova:141'; // Fed Destroyer (Tier 6 -> display Tier 7)
+
+        const hud = formatConquestHudSnapshot({
+            worldState: controller.toReplicatedSnapshot(),
+            playerState: conquestPlayer,
+            currentSystemId: CONQUEST_FRONTIER_SYSTEM,
+            shipId: 'nova:141',
+            now: 3_500,
+        });
+        expect(hud.visible).toBeTrue();
+        expect(hud.sectors.map(s => s.label)).toEqual(['Sol', 'Frontier', 'Aurora']);
+        expect(hud.sectors[1].isCurrent).toBeTrue();
+        expect(hud.activeCapture).toBeDefined();
+        expect(hud.activeCapture!.fedShips).toBe(2);
+        expect(hud.activeCapture!.statusText).toContain('FEDERATION CAPTURING FRONTIER');
+        expect(hud.pilotTier).toBe(7);
+        expect(hud.pilotKills).toBe(4);
+        expect(hud.federationRoster.length).toBe(1);
+        expect(hud.federationRoster[0].name).toBe('Cmdr. Nova');
+
+        // Trigger victory and verify victory banner countdown
+        controller.addWarScore('federation', 500, 4_000);
+        const victoryHud = formatConquestHudSnapshot({
+            worldState: controller.toReplicatedSnapshot(),
+            playerState: conquestPlayer,
+            currentSystemId: CONQUEST_FRONTIER_SYSTEM,
+            now: 6_000,
+        });
+        expect(victoryHud.victoryBanner?.title).toBe('VICTORY');
+        expect(victoryHud.victoryBanner?.isPlayerVictory).toBeTrue();
+        expect(victoryHud.victoryBanner?.resetInSec).toBe(10);
     });
 });

@@ -82,16 +82,24 @@ import {
     CONQUEST_BOT_SPAWN_INTERVAL_MS,
     CONQUEST_BOT_UPGRADE_BASE_COST,
     CONQUEST_EARLY_PEACE_DURATION_MS,
+    CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_MAGNET_ACCEL,
     CONQUEST_ORE_SCATTER_DELAY_MS,
     CONQUEST_SOL_SYSTEM,
+    CONQUEST_SYSTEM_LABELS,
     CONQUEST_SYSTEM_POSITIONS,
     CONQUEST_TACTICAL_AWARENESS_RADIUS,
+    CONQUEST_TACTICAL_REASSESS_INTERVAL_MS,
     ConquestBotArchetype,
     ConquestBotComponent,
     ConquestBotState,
     ConquestBotStateCodec,
+    ConquestFaction,
+    conquestFactionFromGovt,
+    conquestGovtFromFaction,
+    conquestNextHopToward,
     conquestOreCreditValue,
+    conquestRaidDestination,
     drainConquestBotTransfers,
     estimateHullCombatTier,
     evaluateShipCombatPower,
@@ -108,8 +116,21 @@ import {
     playerConquestFaction,
     scoreEnemyTargetUtility,
     shouldBotRetreat,
+    SystemGameModeResource,
 } from './conquest_config';
+import {
+    CONQUEST_CAPTURE_TEAM_CREDIT_BONUS,
+    CONQUEST_SECTOR_CAPTURE_RADIUS,
+    CONQUEST_STATE_BROADCAST_INTERVAL_MS,
+    CONQUEST_STATE_ENTITY_UUID,
+    ConquestWorldStateCodec,
+    ConquestWorldStateComponent,
+    getConquestMatchController,
+} from './conquest_match';
+import { advanceConquestContracts } from './conquest_contracts';
 export * from './conquest_config';
+export * from './conquest_match';
+export * from './conquest_contracts';
 
 const ConquestPlayersQuery = new Query([
     UUID,
@@ -185,12 +206,27 @@ export function garrisonTiersForGovt(govt: number): readonly number[] {
         : FEDERATION_GARRISON_TIERS;
 }
 
+interface CachedTacticalAssessment {
+    evaluatedAt: number;
+    provocationCount: number;
+    friendlyPower: number;
+    enemyPower: number;
+    maxEnemyTier: number;
+    bestEnemyUuid: string | undefined;
+    closestEnemyUuid: string | undefined;
+    closestEnemyDistSq: number;
+}
+
 const nextConquestBotSpawnBySystem = new Map<string, number>();
 const nextRivalRaidWaveBySystem = new Map<string, number>();
 const conquestMatchStartedAtBySystem = new Map<string, number>();
 const lastEnemySeenByBot = new Map<string, number>();
 const miningCreditAccumByBot = new Map<string, number>();
+const tacticalCacheByBot = new Map<string, CachedTacticalAssessment>();
+const lastStateBroadcastBySystem = new Map<string, { at: number; version: number }>();
+const lastPilotSyncBySystem = new Map<string, number>();
 const CONQUEST_RIVAL_RAID_WAVE_INTERVAL_MS = 32_000;
+const CONQUEST_FRONTIER_WAVE_INTERVAL_MS = 18_000;
 const warmedGameDataSets = new WeakSet<object>();
 
 export function resetConquestRuntimeState(): void {
@@ -199,6 +235,9 @@ export function resetConquestRuntimeState(): void {
     conquestMatchStartedAtBySystem.clear();
     lastEnemySeenByBot.clear();
     miningCreditAccumByBot.clear();
+    tacticalCacheByBot.clear();
+    lastStateBroadcastBySystem.clear();
+    lastPilotSyncBySystem.clear();
 }
 
 function warmConquestHulls(
@@ -389,6 +428,7 @@ const ConquestBotLifecycleSystem = new System({
         ConquestShipsQuery,
         ConquestPlanetsQuery,
         Optional(ProvocationResource),
+        Optional(SystemGameModeResource),
     ] as const,
     step(
         _singleton,
@@ -405,8 +445,13 @@ const ConquestBotLifecycleSystem = new System({
         ships,
         planets,
         provocations,
+        systemGameMode,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
+            return;
+        }
+        // Realm isolation: never touch Story/Sandbox rooms.
+        if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
             return;
         }
         const hasConquestPlayer = players.some(([, state]) =>
@@ -455,20 +500,32 @@ const ConquestBotLifecycleSystem = new System({
         const usedCallsigns = new Set<string>(
             bots.map(([, b]) => b.callsign),
         );
-        const homeGovt = systemId === CONQUEST_AURORA_SYSTEM
-            ? AURORAN_GOVT
-            : FEDERATION_GOVT;
+        const matchController = getConquestMatchController();
+        const isFrontier = systemId === CONQUEST_FRONTIER_SYSTEM;
+        const sectorOwner = matchController.getSectorOwner(systemId);
+        const homeGovt: number | undefined = isFrontier
+            ? (sectorOwner === 'federation'
+                ? FEDERATION_GOVT
+                : sectorOwner === 'auroran'
+                    ? AURORAN_GOVT
+                    : undefined)
+            : (systemId === CONQUEST_AURORA_SYSTEM ? AURORAN_GOVT : FEDERATION_GOVT);
         const rivalGovt = homeGovt === AURORAN_GOVT
             ? FEDERATION_GOVT
             : AURORAN_GOVT;
-        const otherSystem = oppositeConquestSystem(systemId);
+        const corridorInboundSystem = isFrontier
+            ? undefined
+            : (conquestNextHopToward(
+                systemId,
+                oppositeConquestSystem(systemId) ?? CONQUEST_FRONTIER_SYSTEM,
+            ) ?? oppositeConquestSystem(systemId));
 
         // 1. Materialize any Conquest bots that hyperjumped into this system
-        // from the opposite pocket system!
+        // from an adjacent corridor system!
         const incomingTransfers = drainConquestBotTransfers(systemId);
         for (const transfer of incomingTransfers) {
-            const sourcePos = CONQUEST_SYSTEM_POSITIONS[transfer.from] ?? [-45, 0];
-            const destPos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [45, 0];
+            const sourcePos = CONQUEST_SYSTEM_POSITIONS[transfer.from] ?? [-65, 0];
+            const destPos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [65, 0];
             const arrival = calculateJumpArrival(
                 sourcePos,
                 destPos,
@@ -514,15 +571,20 @@ const ConquestBotLifecycleSystem = new System({
         // Every home faction pilot launches from Sol/Earth or Aurora at Tier 0
         // in a Shuttle (`nova:128`) with 0 credits and progresses upward by
         // mining asteroids, scooping salvage, and upgrading along their archetype branch.
+        // In an owned Frontier sector, allied defense patrols also launch from the outpost.
         const rawNextSpawnAt = nextConquestBotSpawnBySystem.get(systemId) ?? 0;
         const nextSpawnAt = time.time < rawNextSpawnAt - CONQUEST_BOT_SPAWN_INTERVAL_MS * 2
             ? 0
             : rawNextSpawnAt;
-        const homeBotsCount = bots.filter(([, b]) => b.factionGovt === homeGovt).length;
+        const homeBotsCount = homeGovt !== undefined
+            ? bots.filter(([, b]) => b.factionGovt === homeGovt).length
+            : 0;
+        const maxHomeBots = isFrontier ? 4 : MAX_CONQUEST_BOTS_PER_SYSTEM - 1;
 
         if (
-            bots.length < MAX_CONQUEST_BOTS_PER_SYSTEM
-            && homeBotsCount < MAX_CONQUEST_BOTS_PER_SYSTEM - 1
+            homeGovt !== undefined
+            && bots.length < MAX_CONQUEST_BOTS_PER_SYSTEM
+            && homeBotsCount < maxHomeBots
             && (homeBotsCount === 0 || time.time >= nextSpawnAt)
         ) {
             nextConquestBotSpawnBySystem.set(
@@ -532,8 +594,6 @@ const ConquestBotLifecycleSystem = new System({
             const callsign = pickUniqueConquestCallsign(homeGovt, usedCallsigns);
             usedCallsigns.add(callsign);
             const archetype = pickConquestArchetype(callsign);
-            // Always launch home faction ships directly from Sol or another
-            // planet in the system — never pop into empty space!
             const launchPlanet = systemPlanets[
                 Math.floor(Math.random() * systemPlanets.length)
             ] ?? new Position(0, 0);
@@ -551,10 +611,12 @@ const ConquestBotLifecycleSystem = new System({
                     {
                         callsign,
                         archetype,
-                        mode: 'gather',
+                        mode: isFrontier ? 'attack' : 'gather',
                         factionGovt: homeGovt,
-                        homeSystem: systemId,
-                        tier: 0,
+                        homeSystem: homeGovt === AURORAN_GOVT
+                            ? CONQUEST_AURORA_SYSTEM
+                            : CONQUEST_SOL_SYSTEM,
+                        tier: isFrontier ? 1 : 0,
                         gatheredCredits: 0,
                         lastModeSwitchAt: time.time,
                         upgradePending: false,
@@ -571,45 +633,65 @@ const ConquestBotLifecycleSystem = new System({
             }
         }
 
-        // 3. Progression-Scaled Rival Faction Cross-System Raid Waves
-        // Only begins after CONQUEST_EARLY_PEACE_DURATION_MS so rival pilots
-        // have time to mine and upgrade out of their starting Shuttles, and
-        // scales raider tier strictly with match elapsed time.
+        // 3. Progression-Scaled Cross-System Raid / Frontier Contestation Waves
+        const waveIntervalMs = isFrontier
+            ? CONQUEST_FRONTIER_WAVE_INTERVAL_MS
+            : CONQUEST_RIVAL_RAID_WAVE_INTERVAL_MS;
+        const earlyPeaceMs = isFrontier ? 6_000 : CONQUEST_EARLY_PEACE_DURATION_MS;
         const nextRaidAt = nextRivalRaidWaveBySystem.get(systemId)
-            ?? (matchStartedAt + CONQUEST_EARLY_PEACE_DURATION_MS);
+            ?? (matchStartedAt + earlyPeaceMs);
         if (!nextRivalRaidWaveBySystem.has(systemId)) {
             nextRivalRaidWaveBySystem.set(systemId, nextRaidAt);
         }
-        const activeRivalBots = bots.filter(([, b]) => b.factionGovt === rivalGovt).length;
+
+        // In Frontier, spawn waves for whichever faction has fewer ships present
+        // so the contested sector stays an active tug-of-war!
+        let raidGovt = rivalGovt;
+        let raidOriginSystem = corridorInboundSystem;
+        let activeRaidersForWave = bots.filter(([, b]) => b.factionGovt === rivalGovt).length;
+        if (isFrontier) {
+            const fedCount = bots.filter(([, b]) => b.factionGovt === FEDERATION_GOVT).length;
+            const aurCount = bots.filter(([, b]) => b.factionGovt === AURORAN_GOVT).length;
+            if (fedCount <= aurCount) {
+                raidGovt = FEDERATION_GOVT;
+                raidOriginSystem = CONQUEST_SOL_SYSTEM;
+                activeRaidersForWave = fedCount;
+            } else {
+                raidGovt = AURORAN_GOVT;
+                raidOriginSystem = CONQUEST_AURORA_SYSTEM;
+                activeRaidersForWave = aurCount;
+            }
+        }
+
         if (
-            otherSystem
-            && matchElapsedMs >= CONQUEST_EARLY_PEACE_DURATION_MS
-            && activeRivalBots < 3
+            raidOriginSystem
+            && matchElapsedMs >= earlyPeaceMs
+            && activeRaidersForWave < (isFrontier ? 4 : 3)
             && bots.length < MAX_CONQUEST_BOTS_PER_SYSTEM + 2
             && time.time >= nextRaidAt
         ) {
             nextRivalRaidWaveBySystem.set(
                 systemId,
-                time.time + CONQUEST_RIVAL_RAID_WAVE_INTERVAL_MS,
+                time.time + waveIntervalMs,
             );
             const progressionSteps = Math.floor(
-                (matchElapsedMs - CONQUEST_EARLY_PEACE_DURATION_MS) / 45_000,
+                Math.max(0, matchElapsedMs - earlyPeaceMs) / 45_000,
             );
             const maxEarnedTier = Math.max(1, Math.min(4, 1 + progressionSteps));
             const groupSize = maxEarnedTier >= 2 && Math.random() < 0.55
                 ? (Math.random() < 0.65 ? 2 : 3)
                 : 1;
             const squadId = groupSize > 1 ? uuid() : undefined;
-            const sourcePos = CONQUEST_SYSTEM_POSITIONS[otherSystem] ?? [45, 0];
-            const destPos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [-45, 0];
+            const sourcePos = CONQUEST_SYSTEM_POSITIONS[raidOriginSystem] ?? [65, 0];
+            const destPos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [-65, 0];
             const baseLateralY = (Math.random() - 0.5) * 700;
             let leaderUuid: string | undefined;
 
             for (let i = 0; i < groupSize; i++) {
-                const callsign = pickUniqueConquestCallsign(rivalGovt, usedCallsigns);
+                const callsign = pickUniqueConquestCallsign(raidGovt, usedCallsigns);
                 usedCallsigns.add(callsign);
                 const archetype = pickConquestArchetype(callsign);
-                const rivalBranch = hullTiersForBot(rivalGovt, archetype);
+                const rivalBranch = hullTiersForBot(raidGovt, archetype);
                 const baseTier = Math.min(rivalBranch.length - 1, maxEarnedTier);
                 const tier = i === 0
                     ? baseTier
@@ -622,6 +704,9 @@ const ConquestBotLifecycleSystem = new System({
                     320 * JUMP_ARRIVAL_SPEED_MULTIPLIER,
                     new Position(0, lateralOffset),
                 );
+                const raiderHome = raidGovt === AURORAN_GOVT
+                    ? CONQUEST_AURORA_SYSTEM
+                    : CONQUEST_SOL_SYSTEM;
                 try {
                     const memberUuid = uuid();
                     if (i === 0) {
@@ -634,8 +719,8 @@ const ConquestBotLifecycleSystem = new System({
                             callsign,
                             archetype,
                             mode: 'attack',
-                            factionGovt: rivalGovt,
-                            homeSystem: otherSystem,
+                            factionGovt: raidGovt,
+                            homeSystem: raiderHome,
                             tier,
                             gatheredCredits: 0,
                             lastModeSwitchAt: time.time,
@@ -646,19 +731,20 @@ const ConquestBotLifecycleSystem = new System({
                         arrival.position,
                         arrival.rotation,
                         arrival.velocity,
-                        { from: otherSystem, to: systemId, now: time.time },
+                        { from: raidOriginSystem, to: systemId, now: time.time },
                     );
                     if (bot) {
                         entities.set(memberUuid, bot);
                         if (i === 0) {
-                            const factionLabel = rivalGovt === AURORAN_GOVT ? 'Auroran' : 'Federation';
+                            const factionLabel = raidGovt === AURORAN_GOVT ? 'Auroran' : 'Federation';
                             const waveDesc = groupSize > 1
                                 ? `${factionLabel} Strike Group (${callsign} + ${groupSize - 1} wing)`
                                 : `${factionLabel} Raider ${callsign}`;
+                            const fromLabel = CONQUEST_SYSTEM_LABELS[raidOriginSystem] ?? 'Frontier';
                             for (const [playerUuid, pState] of players) {
                                 if (isConquestMode(pState)) {
                                     entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
-                                        text: `⚠️ Incoming ${waveDesc} jumping in from ${otherSystem === CONQUEST_AURORA_SYSTEM ? 'Aurora' : 'Sol'}!`,
+                                        text: `⚠️ Incoming ${waveDesc} jumping in from ${fromLabel}!`,
                                     });
                                 }
                             }
@@ -816,8 +902,21 @@ const ConquestBotLifecycleSystem = new System({
             return tacticalScratch;
         };
 
+        // Sweep stale cache entries for bots that left or died
+        if (tacticalCacheByBot.size > bots.length + 12) {
+            const activeBotIds = new Set(bots.map(([id]) => id));
+            for (const cachedId of tacticalCacheByBot.keys()) {
+                if (!activeBotIds.has(cachedId)) {
+                    tacticalCacheByBot.delete(cachedId);
+                    lastEnemySeenByBot.delete(cachedId);
+                    miningCreditAccumByBot.delete(cachedId);
+                }
+            }
+        }
+
         // 4. Drive Conquest Tactical Utility AI state machine
         // ('gather' -> shipyard upgrade -> 'attack' / 'raid' <-> 'retreat')
+        let botIndex = 0;
         for (const [
             botUuid,
             botState,
@@ -831,6 +930,7 @@ const ConquestBotLifecycleSystem = new System({
             selfArmor,
             botEntity,
         ] of bots) {
+            const currentBotIndex = botIndex++;
             if (disabled || botEntity.components.has(JumpStateComponent)) {
                 continue;
             }
@@ -852,15 +952,54 @@ const ConquestBotLifecycleSystem = new System({
                 ? entities.get(botState.squadLeaderUuid)?.components.get(TargetComponent)?.target
                 : undefined;
 
-            const tactical = assessLocalForceBalance(
-                botUuid,
-                botState,
-                movement.position,
-                botEntity,
-                selfEffectiveTier,
-                selfPower,
-                squadLeaderTargetUuid,
+            // Throttle O(B×S) tactical reassessment to 5 Hz per bot (staggered),
+            // forcing immediate re-evaluation when a cached target disappears or is disabled.
+            const cachedTactical = tacticalCacheByBot.get(botUuid);
+            const cachedTargetEnt = cachedTactical?.bestEnemyUuid
+                ? entities.get(cachedTactical.bestEnemyUuid)
+                : undefined;
+            const cachedTargetInvalid = Boolean(
+                cachedTactical?.bestEnemyUuid && (
+                    !cachedTargetEnt
+                    || cachedTargetEnt.components.has(DisabledComponent)
+                    || cachedTargetEnt.components.has(DestructionStartedComponent)
+                    || cachedTargetEnt.components.has(PlayerDeathComponent)
+                ),
             );
+            const currentProvocationCount = provocations
+                ? (provocations.personalAttackersByVictim.get(botUuid)?.size ?? 0)
+                    + (provocations.attackersByVictimGovernment.get(botState.factionGovt)?.size ?? 0)
+                : 0;
+            const staggerOffsetMs = (currentBotIndex % 4) * 35;
+            const cacheExpired = !cachedTactical
+                || cachedTactical.provocationCount !== currentProvocationCount
+                || time.time < cachedTactical.evaluatedAt
+                || (time.time - cachedTactical.evaluatedAt) >= (CONQUEST_TACTICAL_REASSESS_INTERVAL_MS + staggerOffsetMs);
+            let tactical: CachedTacticalAssessment;
+            if (cacheExpired || cachedTargetInvalid) {
+                const fresh = assessLocalForceBalance(
+                    botUuid,
+                    botState,
+                    movement.position,
+                    botEntity,
+                    selfEffectiveTier,
+                    selfPower,
+                    squadLeaderTargetUuid,
+                );
+                tactical = {
+                    evaluatedAt: time.time,
+                    provocationCount: currentProvocationCount,
+                    friendlyPower: fresh.friendlyPower,
+                    enemyPower: fresh.enemyPower,
+                    maxEnemyTier: fresh.maxEnemyTier,
+                    bestEnemyUuid: fresh.bestEnemyUuid,
+                    closestEnemyUuid: fresh.closestEnemyUuid,
+                    closestEnemyDistSq: fresh.closestEnemyDistSq,
+                };
+                tacticalCacheByBot.set(botUuid, tactical);
+            } else {
+                tactical = cachedTactical;
+            }
             const retreatRecommended = shouldBotRetreat({
                 selfTier: selfEffectiveTier,
                 selfHealthRatio,
@@ -869,6 +1008,10 @@ const ConquestBotLifecycleSystem = new System({
                 maxEnemyTier: tactical.maxEnemyTier,
                 isGarrison: botState.garrison,
             });
+
+            const raidDestSystem = conquestRaidDestination(systemId, botState.factionGovt);
+            const retreatHopSystem = conquestNextHopToward(systemId, botState.homeSystem)
+                ?? oppositeConquestSystem(systemId);
 
             let closestPlanet = systemPlanets[0] ?? new Position(0, 0);
             let closestPlanetDistSq = closestPlanet.subtract(movement.position).lengthSquared;
@@ -893,8 +1036,8 @@ const ConquestBotLifecycleSystem = new System({
                     }
                 }
                 const inHomeSystem = systemId === botState.homeSystem;
-                if (!inHomeSystem && otherSystem) {
-                    // Outmatched in enemy territory: rally squad to retreat and hyperjump back home!
+                if (!inHomeSystem && retreatHopSystem) {
+                    // Outmatched in enemy territory: rally squad to retreat and hyperjump back toward home!
                     if (botState.squadId && botState.squadLeaderUuid === botUuid) {
                         for (const [allyUuid, allyState, , , , allyTarget, , allyDisabled] of bots) {
                             if (
@@ -909,8 +1052,8 @@ const ConquestBotLifecycleSystem = new System({
                             }
                         }
                     }
-                    const sourcePos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [-45, 0];
-                    const destPos = CONQUEST_SYSTEM_POSITIONS[otherSystem] ?? [45, 0];
+                    const sourcePos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [-65, 0];
+                    const destPos = CONQUEST_SYSTEM_POSITIONS[retreatHopSystem] ?? [65, 0];
                     const jumpDir = new Vector(
                         destPos[0] - sourcePos[0],
                         destPos[1] - sourcePos[1],
@@ -923,7 +1066,7 @@ const ConquestBotLifecycleSystem = new System({
                     } else {
                         botEntity.components.set(JumpStateComponent, {
                             from: systemId,
-                            to: otherSystem,
+                            to: retreatHopSystem,
                             phase: 'braking',
                             phaseStartedAt: time.time,
                             transitionAt: time.time + JUMP_BRAKE_MS,
@@ -1082,7 +1225,7 @@ const ConquestBotLifecycleSystem = new System({
                         botState.lastModeSwitchAt = time.time;
                         targetComp.target = tactical.bestEnemyUuid;
                     } else if (
-                        otherSystem
+                        raidDestSystem
                         && botState.tier >= 2
                         && !tactical.bestEnemyUuid
                         && Math.random() < 0.65
@@ -1277,8 +1420,8 @@ const ConquestBotLifecycleSystem = new System({
                     continue;
                 }
                 // Fly outward along the jump vector (alone or in squad formation)
-                // and hyperjump to the opposite system!
-                if (!otherSystem) {
+                // and hyperjump to the next frontline corridor system!
+                if (!raidDestSystem) {
                     botState.mode = 'attack';
                     continue;
                 }
@@ -1289,8 +1432,8 @@ const ConquestBotLifecycleSystem = new System({
                     }
                 }
 
-                const sourcePos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [-45, 0];
-                const destPos = CONQUEST_SYSTEM_POSITIONS[otherSystem] ?? [45, 0];
+                const sourcePos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [-65, 0];
+                const destPos = CONQUEST_SYSTEM_POSITIONS[raidDestSystem] ?? [65, 0];
                 const jumpDir = new Vector(
                     destPos[0] - sourcePos[0],
                     destPos[1] - sourcePos[1],
@@ -1312,7 +1455,7 @@ const ConquestBotLifecycleSystem = new System({
                     ) {
                         botEntity.components.set(JumpStateComponent, {
                             from: systemId,
-                            to: otherSystem,
+                            to: raidDestSystem,
                             phase: 'braking',
                             phaseStartedAt: time.time,
                             transitionAt: time.time + JUMP_BRAKE_MS,
@@ -1341,7 +1484,7 @@ const ConquestBotLifecycleSystem = new System({
                 } else {
                     botEntity.components.set(JumpStateComponent, {
                         from: systemId,
-                        to: otherSystem,
+                        to: raidDestSystem,
                         phase: 'braking',
                         phaseStartedAt: time.time,
                         transitionAt: time.time + JUMP_BRAKE_MS,
@@ -1360,7 +1503,7 @@ const ConquestBotLifecycleSystem = new System({
                             ) {
                                 allyEnt.components.set(JumpStateComponent, {
                                     from: systemId,
-                                    to: otherSystem,
+                                    to: raidDestSystem,
                                     phase: 'braking',
                                     phaseStartedAt: time.time,
                                     transitionAt: time.time + JUMP_BRAKE_MS,
@@ -1416,13 +1559,18 @@ const ConquestBotLifecycleSystem = new System({
                             }
                         }
                     }
+                    const botFaction = conquestFactionFromGovt(botState.factionGovt);
+                    const sectorUnclaimedOrEnemy = sectorOwner !== botFaction;
                     const idleElapsed = time.time - (lastEnemySeenByBot.get(botUuid) ?? botState.lastModeSwitchAt);
-                    if (!botState.garrison && idleElapsed >= CONQUEST_BOT_RAID_IDLE_MS) {
-                        // No enemies in sight: either jump to the rival system to raid (if Tier 2+),
-                        // or return to mining asteroids if in home system.
+                    if (
+                        !botState.garrison
+                        && !sectorUnclaimedOrEnemy
+                        && idleElapsed >= CONQUEST_BOT_RAID_IDLE_MS
+                    ) {
+                        // Sector is already secured by our faction: push forward or mine
                         const inHomeSystem = systemId === botState.homeSystem;
                         if (
-                            otherSystem
+                            raidDestSystem
                             && (!inHomeSystem || (botState.tier >= 2 && Math.random() < 0.45))
                         ) {
                             botState.mode = 'raid';
@@ -1436,19 +1584,23 @@ const ConquestBotLifecycleSystem = new System({
                             delete botState.squadLeaderUuid;
                         }
                     } else {
-                        // Active orbital patrol around the system center while
-                        // scanning for threats.
-                        const distFromOrigin = movement.position.length;
-                        if (distFromOrigin > 520) {
-                            movement.turnTo = new Position(0, 0).subtract(movement.position).angle;
+                        // Active orbital patrol around the sector's primary stellar/capture zone
+                        const patrolCenter = systemPlanets[0] ?? new Position(0, 0);
+                        const rel = movement.position.subtract(patrolCenter);
+                        const distFromCenter = rel.length;
+                        const maxOrbit = sectorUnclaimedOrEnemy
+                            ? Math.min(420, CONQUEST_SECTOR_CAPTURE_RADIUS - 120)
+                            : 520;
+                        if (distFromCenter > maxOrbit) {
+                            movement.turnTo = patrolCenter.subtract(movement.position).angle;
                             movement.accelerating = 1;
                             movement.turnBack = false;
-                        } else if (distFromOrigin < 220) {
-                            movement.turnTo = movement.position.angle;
+                        } else if (distFromCenter < 180) {
+                            movement.turnTo = rel.lengthSquared > 0 ? rel.angle : movement.rotation;
                             movement.accelerating = 1;
                             movement.turnBack = false;
                         } else {
-                            const tangentAngle = movement.position.angle.add(Math.PI * 0.5);
+                            const tangentAngle = rel.angle.add(Math.PI * 0.5);
                             movement.turnTo = tangentAngle;
                             movement.accelerating = 1;
                             movement.turnBack = false;
@@ -1461,9 +1613,296 @@ const ConquestBotLifecycleSystem = new System({
 });
 
 /**
+ * Server-authoritative Galactic Conquest match coordinator:
+ * - Evaluates orbital sector capture around each corridor sector's primary stellar
+ * - Awards team-wide capture credits, spawns allied defense patrols on flip,
+ *   and advances active Capture War Contracts
+ * - Advances war score tickets, checks Victory conditions & schedules auto-reset
+ * - Replicates `ConquestWorldStateComponent` to connected Conquest clients
+ */
+const ConquestMatchSystem = new System({
+    name: 'ConquestMatch',
+    args: [
+        SingletonComponent,
+        GameDataResource,
+        SystemIdResource,
+        PlatformResource,
+        TimeResource,
+        Entities,
+        EntityBudgetResource,
+        ConquestPlayersQuery,
+        ConquestShipsQuery,
+        ConquestPlanetsQuery,
+        Optional(SystemGameModeResource),
+    ] as const,
+    step(
+        _singleton,
+        gameData,
+        systemId,
+        platform,
+        time,
+        entities,
+        budget,
+        players,
+        ships,
+        planets,
+        systemGameMode,
+    ) {
+        if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
+            return;
+        }
+        if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
+            return;
+        }
+        const conquestPlayers = players.filter(([, state]) => isConquestMode(state));
+        if (conquestPlayers.length === 0) {
+            return;
+        }
+
+        const controller = getConquestMatchController();
+        const systemPlanets = resolveConquestSystemPlanets(gameData, systemId, planets);
+        const captureCenter = systemPlanets[0] ?? new Position(0, 0);
+        const captureRadiusSq = CONQUEST_SECTOR_CAPTURE_RADIUS * CONQUEST_SECTOR_CAPTURE_RADIUS;
+
+        // 1. Periodically sync live player & bot roster metadata into match scoreboard
+        const lastSyncAt = lastPilotSyncBySystem.get(systemId) ?? -Infinity;
+        const shouldSyncPilots = time.time < lastSyncAt || (time.time - lastSyncAt) >= 500;
+        if (shouldSyncPilots) {
+            lastPilotSyncBySystem.set(systemId, time.time);
+        }
+
+        let fedInZone = 0;
+        let aurInZone = 0;
+        const capturingPilotIds: { federation: string[]; auroran: string[] } = {
+            federation: [],
+            auroran: [],
+        };
+
+        for (const [
+            shipUuid,
+            mov,
+            shipComp,
+            ,
+            ,
+            playerState,
+            disabled,
+            conquestBot,
+            ,
+            ,
+            destruction,
+            playerDeath,
+            jump,
+            cloak,
+        ] of ships) {
+            if (
+                disabled
+                || destruction
+                || playerDeath
+                || jump?.phase === 'departing'
+                || jump?.phase === 'arriving'
+                || (cloak?.cloaked && (cloak.alpha ?? 1) < 0.5)
+            ) {
+                continue;
+            }
+            let faction: ConquestFaction | undefined;
+            if (playerState && isConquestMode(playerState)) {
+                faction = conquestFactionFromGovt(playerConquestFaction(playerState, shipComp?.id));
+                if (shouldSyncPilots) {
+                    controller.upsertPilot({
+                        id: shipUuid,
+                        name: playerState.pilotName || 'Captain',
+                        faction,
+                        tier: estimateHullCombatTier(shipComp?.id),
+                        systemId,
+                        isBot: false,
+                    });
+                }
+            } else if (conquestBot) {
+                faction = conquestFactionFromGovt(conquestBot.factionGovt);
+                if (shouldSyncPilots) {
+                    controller.upsertPilot({
+                        id: shipUuid,
+                        name: conquestBot.callsign,
+                        faction,
+                        tier: estimateHullCombatTier(shipComp?.id, conquestBot.tier),
+                        systemId,
+                        isBot: true,
+                    });
+                }
+            }
+            if (!faction) {
+                continue;
+            }
+            const dx = mov.position.x - captureCenter.x;
+            const dy = mov.position.y - captureCenter.y;
+            if (dx * dx + dy * dy <= captureRadiusSq) {
+                if (faction === 'federation') {
+                    fedInZone++;
+                    capturingPilotIds.federation.push(shipUuid);
+                } else {
+                    aurInZone++;
+                    capturingPilotIds.auroran.push(shipUuid);
+                }
+            }
+        }
+
+        // 2. Advance Orbital Sector Capture
+        const dtSeconds = time.delta_s > 0 ? time.delta_s : 0.016;
+        const captureResult = controller.stepSectorCapture({
+            systemId,
+            fedShipsInZone: fedInZone,
+            aurShipsInZone: aurInZone,
+            capturingPilotIds,
+            dtSeconds,
+            now: time.time,
+        });
+
+        let forceBroadcast = false;
+
+        if (captureResult.flippedTo) {
+            forceBroadcast = true;
+            const winnerFaction = captureResult.flippedTo;
+            const winnerGovt = conquestGovtFromFaction(winnerFaction);
+            const factionLabel = winnerFaction === 'federation' ? 'Federation' : 'Auroran Empire';
+            const sectorLabel = CONQUEST_SYSTEM_LABELS[systemId] ?? systemId;
+
+            // Pay team-wide credit bonus + advance Capture War Contracts
+            for (const [playerUuid, pState] of conquestPlayers) {
+                const playerEnt = entities.get(playerUuid);
+                if (!playerEnt) continue;
+                const pFaction = conquestFactionFromGovt(playerConquestFaction(pState));
+                if (pFaction === winnerFaction) {
+                    pState.credits = Math.max(0, (pState.credits ?? 0) + CONQUEST_CAPTURE_TEAM_CREDIT_BONUS);
+                    const contractCompletions = advanceConquestContracts(
+                        pState,
+                        { kind: 'capture', systemId, newOwner: winnerFaction },
+                        true,
+                    );
+                    for (const completed of contractCompletions) {
+                        controller.addWarScore(completed.faction, completed.warScoreReward, time.time);
+                    }
+                    const authority = playerEnt.components.get(CombatAuthorityComponent);
+                    if (authority && !authority.retired) {
+                        authority.state.credits = pState.credits;
+                        authority.commit();
+                        authority.project(playerEnt);
+                    }
+                    const extraContract = contractCompletions.length > 0
+                        ? ` + Contract (+${contractCompletions[0]!.creditReward.toLocaleString()} cr)`
+                        : '';
+                    playerEnt.components.set(BoardingNoticeComponent, {
+                        text: `🚩 ${sectorLabel} captured by ${factionLabel}! +${CONQUEST_CAPTURE_TEAM_CREDIT_BONUS.toLocaleString()} cr team bonus${extraContract}`,
+                    });
+                } else {
+                    playerEnt.components.set(BoardingNoticeComponent, {
+                        text: `⚠️ ${factionLabel} seized orbital control of ${sectorLabel}!`,
+                    });
+                }
+            }
+
+            // Spawn 2 allied defense patrol warships at the newly captured sector
+            const usedCallsigns = new Set<string>();
+            for (const ent of entities.values()) {
+                const b = ent.components.get(ConquestBotComponent);
+                if (b) usedCallsigns.add(b.callsign);
+            }
+            for (let i = 0; i < 2; i++) {
+                const callsign = pickUniqueConquestCallsign(winnerGovt, usedCallsigns);
+                usedCallsigns.add(callsign);
+                const archetype = pickConquestArchetype(callsign);
+                const bearing = (i * Math.PI) + Math.random() * 0.6;
+                const spawnPos = new Position(
+                    captureCenter.x + Math.cos(bearing) * 90,
+                    captureCenter.y + Math.sin(bearing) * 90,
+                );
+                try {
+                    const patrol = spawnConquestBotEntity(
+                        gameData,
+                        budget,
+                        {
+                            callsign,
+                            archetype,
+                            mode: 'attack',
+                            factionGovt: winnerGovt,
+                            homeSystem: winnerFaction === 'auroran'
+                                ? CONQUEST_AURORA_SYSTEM
+                                : CONQUEST_SOL_SYSTEM,
+                            tier: 2,
+                            gatheredCredits: 0,
+                            lastModeSwitchAt: time.time,
+                            upgradePending: false,
+                        },
+                        spawnPos,
+                        new Angle(bearing),
+                        new Vector(Math.cos(bearing) * 55, Math.sin(bearing) * 55),
+                    );
+                    if (patrol) {
+                        entities.set(uuid(), patrol);
+                    }
+                } catch {
+                    break;
+                }
+            }
+        }
+
+        // 3. Tick global war tickets, Victory trigger & Auto-Reset loop
+        const matchTick = controller.tickMatch(time.time);
+        if (matchTick.victoryTriggered) {
+            forceBroadcast = true;
+            const winnerLabel = matchTick.victoryTriggered === 'federation'
+                ? 'FEDERATION VICTORY'
+                : 'AURORAN EMPIRE VICTORY';
+            const reason = controller.getState().victoryReason ?? '';
+            for (const [playerUuid] of conquestPlayers) {
+                entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
+                    text: `🏆 ${winnerLabel}! ${reason}`,
+                });
+            }
+        } else if (matchTick.matchReset) {
+            forceBroadcast = true;
+            const matchNum = controller.getState().matchNumber;
+            conquestMatchStartedAtBySystem.set(systemId, time.time);
+            nextRivalRaidWaveBySystem.delete(systemId);
+            for (const [playerUuid] of conquestPlayers) {
+                entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
+                    text: `⚔️ Galactic Conquest Match #${matchNum} started — contest the Frontier!`,
+                });
+            }
+        }
+
+        // 4. Replicate server-authoritative ConquestWorldStateComponent to clients
+        const version = controller.getVersion();
+        const prevBroadcast = lastStateBroadcastBySystem.get(systemId);
+        const stateEnt = entities.get(CONQUEST_STATE_ENTITY_UUID);
+        const broadcastDue = !stateEnt
+            || forceBroadcast
+            || !prevBroadcast
+            || time.time < prevBroadcast.at
+            || (
+                prevBroadcast.version !== version
+                && (time.time - prevBroadcast.at) >= CONQUEST_STATE_BROADCAST_INTERVAL_MS
+            );
+
+        if (broadcastDue) {
+            const snapshot = controller.toReplicatedSnapshot();
+            if (stateEnt) {
+                stateEnt.components.set(ConquestWorldStateComponent, snapshot);
+            } else {
+                const created = new Entity('ConquestMatchState')
+                    .addComponent(MultiplayerData, { owner: 'server' })
+                    .addComponent(ConquestWorldStateComponent, snapshot);
+                entities.set(CONQUEST_STATE_ENTITY_UUID, created);
+            }
+            lastStateBroadcastBySystem.set(systemId, { at: time.time, version });
+        }
+    },
+});
+
+/**
  * When any ship is destroyed in a Conquest pocket system, drop floating Salvage
  * Ore chunks proportional to the ship's hull cost so kills reward nearby
- * fighters directly via their auto-collector!
+ * fighters directly via their auto-collector, record war score & scoreboard
+ * stats, and advance active Kill War Contracts!
  */
 const ConquestSalvageDropSystem = new System({
     name: 'ConquestSalvageDrop',
@@ -1472,6 +1911,7 @@ const ConquestSalvageDropSystem = new System({
         ShipComponent,
         Optional(ShipDataComponent),
         Optional(ConquestBotComponent),
+        Optional(PlayerStateComponent),
         Optional(LastAttackerComponent),
         MovementStateComponent,
         Entities,
@@ -1480,9 +1920,27 @@ const ConquestSalvageDropSystem = new System({
         EntityBudgetResource,
         ConquestPlayersQuery,
         Optional(TimeResource),
+        Optional(SystemGameModeResource),
     ] as const,
-    step(_ship, shipData, victimBot, lastAttackerUuid, movement, entities, platform, systemId, budget, players, time) {
+    step(
+        shipComp,
+        shipData,
+        victimBot,
+        victimPlayer,
+        lastAttackerUuid,
+        movement,
+        entities,
+        platform,
+        systemId,
+        budget,
+        players,
+        time,
+        systemGameMode,
+    ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
+            return;
+        }
+        if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
             return;
         }
         const hasConquestPlayer = players.some(([, state]) => isConquestMode(state));
@@ -1491,15 +1949,60 @@ const ConquestSalvageDropSystem = new System({
         }
         const cost = shipData?.cost ?? 30_000;
         const bounty = Math.max(4_500, Math.round(cost * 0.35));
+        const victimTier = estimateHullCombatTier(shipComp?.id, victimBot?.tier);
+        const victimFaction: ConquestFaction | undefined = victimBot
+            ? conquestFactionFromGovt(victimBot.factionGovt)
+            : (victimPlayer && isConquestMode(victimPlayer)
+                ? conquestFactionFromGovt(playerConquestFaction(victimPlayer, shipComp?.id))
+                : undefined);
+        const now = time?.time ?? 0;
+        const matchController = getConquestMatchController();
 
-        // Award direct Combat Kill Bounty to the killer (Player or Conquest Bot)
+        // Award direct Combat Kill Bounty, War Score & Contract progress to the killer
         if (lastAttackerUuid) {
             const killerEnt = entities.get(lastAttackerUuid);
             const killerPlayer = killerEnt?.components.get(PlayerStateComponent);
             const killerBot = killerEnt?.components.get(ConquestBotComponent);
+            const killerShipId = killerEnt?.components.get(ShipComponent)?.id;
+
             if (killerEnt && killerPlayer && isConquestMode(killerPlayer)) {
+                const killerFaction = conquestFactionFromGovt(
+                    playerConquestFaction(killerPlayer, killerShipId),
+                );
+                const isFriendlyFire = victimFaction !== undefined && victimFaction === killerFaction;
+
                 killerPlayer.credits = Math.max(0, (killerPlayer.credits ?? 0) + bounty);
                 killerPlayer.kills = (killerPlayer.kills ?? 0) + 1;
+
+                let warPoints = 0;
+                let contractNotice = '';
+                if (!isFriendlyFire) {
+                    warPoints = matchController.recordKill({
+                        killerId: lastAttackerUuid,
+                        killerName: killerPlayer.pilotName || 'Captain',
+                        killerFaction,
+                        killerTier: estimateHullCombatTier(killerShipId),
+                        systemId,
+                        isBot: false,
+                        victimTier,
+                        bounty,
+                        now,
+                    });
+                    const enemyFaction: ConquestFaction = victimFaction
+                        ?? (killerFaction === 'federation' ? 'auroran' : 'federation');
+                    const completed = advanceConquestContracts(
+                        killerPlayer,
+                        { kind: 'kill', victimTier, victimFaction: enemyFaction },
+                        true,
+                    );
+                    for (const c of completed) {
+                        matchController.addWarScore(c.faction, c.warScoreReward, now);
+                    }
+                    if (completed.length > 0) {
+                        contractNotice = ` • 🏆 ${completed[0]!.title} (+${completed[0]!.creditReward.toLocaleString()} cr)`;
+                    }
+                }
+
                 const authority = killerEnt.components.get(CombatAuthorityComponent);
                 if (authority && !authority.retired) {
                     authority.state.credits = killerPlayer.credits;
@@ -1508,12 +2011,29 @@ const ConquestSalvageDropSystem = new System({
                 }
                 const victimLabel = victimBot?.callsign
                     ? `${victimBot.callsign} (${shipData?.name ?? 'Warship'})`
-                    : (shipData?.name ?? 'Enemy Ship');
+                    : (victimPlayer?.pilotName
+                        ? `CMDR ${victimPlayer.pilotName} (${shipData?.name ?? 'Warship'})`
+                        : (shipData?.name ?? 'Enemy Ship'));
+                const warScoreTag = warPoints > 0 ? ` • +${warPoints} War Score` : '';
                 killerEnt.components.set(BoardingNoticeComponent, {
-                    text: `💥 Destroyed ${victimLabel} — +${bounty.toLocaleString()} cr bounty (+Salvage dropped!)`,
+                    text: `💥 Destroyed ${victimLabel} — +${bounty.toLocaleString()} cr bounty${warScoreTag}${contractNotice}`,
                 });
             } else if (killerBot) {
                 killerBot.gatheredCredits += bounty;
+                const killerFaction = conquestFactionFromGovt(killerBot.factionGovt);
+                if (victimFaction === undefined || victimFaction !== killerFaction) {
+                    matchController.recordKill({
+                        killerId: lastAttackerUuid,
+                        killerName: killerBot.callsign,
+                        killerFaction,
+                        killerTier: estimateHullCombatTier(killerShipId, killerBot.tier),
+                        systemId,
+                        isBot: true,
+                        victimTier,
+                        bounty,
+                        now,
+                    });
+                }
             }
         }
 
@@ -1545,9 +2065,14 @@ export const ConquestModePlugin: Plugin = {
             deltaMaker.addComponent(ConquestBotComponent, {
                 componentType: ConquestBotStateCodec,
             });
+            deltaMaker.addComponent(ConquestWorldStateComponent, {
+                componentType: ConquestWorldStateCodec,
+            });
         }
         world.addComponent(ConquestBotComponent);
+        world.addComponent(ConquestWorldStateComponent);
         world.addSystem(ConquestBotLifecycleSystem);
+        world.addSystem(ConquestMatchSystem);
         world.addSystem(ConquestSalvageDropSystem);
         world.addSystem(VellosFuelRegenSystem);
     },
@@ -1555,6 +2080,7 @@ export const ConquestModePlugin: Plugin = {
         resetConquestRuntimeState();
         world.removeSystem(VellosFuelRegenSystem);
         world.removeSystem(ConquestSalvageDropSystem);
+        world.removeSystem(ConquestMatchSystem);
         world.removeSystem(ConquestBotLifecycleSystem);
     },
 };

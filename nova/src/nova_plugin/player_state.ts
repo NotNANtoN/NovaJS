@@ -226,6 +226,13 @@ const PlayerStateFields = t.intersection([
             t.literal('sandbox'),
             t.literal('conquest'),
         ]),
+        /**
+         * Chosen faction in Galactic Conquest ('federation' | 'auroran').
+         */
+        conquestFaction: t.union([
+            t.literal('federation'),
+            t.literal('auroran'),
+        ]),
     }),
 ]);
 type PlayerStateFields = t.TypeOf<typeof PlayerStateFields>;

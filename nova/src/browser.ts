@@ -52,7 +52,11 @@ import {
     JumpStateComponent,
     restartJumpArrival,
 } from "./nova_plugin/jump_plugin";
-import { oppositeConquestSystem } from "./nova_plugin/conquest_config";
+import {
+    conquestLinksFor,
+    SystemGameModeResource,
+    systemRoomId,
+} from "./nova_plugin/conquest_config";
 import { copyMovementState } from "nova_ecs/plugins/movement_plugin";
 import { variantIndexForCatalog } from "./nova_plugin/system_variants";
 import {
@@ -238,6 +242,7 @@ let mainMenuTransitioning = false;
 // entity under the same key, and the menu must carry the ship the pilot
 // actually owns now.
 let playerShipUuid: string | undefined;
+let activeRoomId: string | undefined;
 
 function resetGameplayClocks() {
     for (const gameplayWorld of [world, system]) {
@@ -268,11 +273,12 @@ async function leaveGameWorld() {
     if (stage) {
         app.stage.removeChild(stage);
     }
-    const currentSystemUuid = system.resources.get(SystemIdResource);
-    if (currentSystemUuid) {
-        multiRoom.leave(currentSystemUuid);
-        world?.entities.delete(currentSystemUuid);
+    const roomToLeave = activeRoomId ?? system.resources.get(SystemIdResource);
+    if (roomToLeave) {
+        multiRoom.leave(roomToLeave);
+        world?.entities.delete(roomToLeave);
     }
+    activeRoomId = undefined;
     // Removing every non-base plugin also unsubscribes the multiplayer
     // communicator, so the old world cannot continue receiving room events.
     await system.removeAllPlugins();
@@ -323,10 +329,10 @@ async function preloadNeighboringSystems(
 ) {
     try {
         const currentSystem = await gameData.data.System.get(currentSystemId);
-        const conquestNeighbor = oppositeConquestSystem(currentSystemId);
+        const conquestNeighbors = conquestLinksFor(currentSystemId);
         const neighborIds = new Set<string>([
             ...(currentSystem?.links ?? []),
-            ...(conquestNeighbor ? [conquestNeighbor] : []),
+            ...conquestNeighbors,
         ]);
         for (const neighborId of neighborIds) {
             void warmSystemInBackground(neighborId, gameData, app);
@@ -419,7 +425,14 @@ async function transitionTo(
         })).pipe(timeout(120_000)));
 
         updateProgress(87, 'Connecting to star system...');
-        const room = multiRoom.join(to);
+        const gameMode = transitionEntity.components.get(PlayerStateComponent)?.gameMode
+            ?? world?.resources.get(PlayerStateResource)?.gameMode;
+        if (gameMode) {
+            newSystem.resources.set(SystemGameModeResource, gameMode);
+        }
+        const roomId = systemRoomId(to, gameMode);
+        activeRoomId = roomId;
+        const room = multiRoom.join(roomId);
         await newSystem.addPlugin(multiplayer(room, undefined, {
             // `?movement=legacy` restores owner-authored ship movement.
             inputPrediction: new URLSearchParams(window.location.search)
@@ -459,7 +472,7 @@ async function transitionTo(
         if (!world) {
             throw new Error('Game world was not initialized');
         }
-        world.entities.set(to, new Entity()
+        world.entities.set(roomId, new Entity()
             .addComponent(SystemComponent, newSystem));
 
         // Wait for the server to connect

@@ -46,6 +46,7 @@ import {
     CONQUEST_POCKET_SYSTEMS,
     CONQUEST_SYSTEM_POSITIONS,
     ConquestBotComponent,
+    conquestLinksFor,
     enqueueConquestBotTransfer,
     isConquestMode,
     isConquestPocketSystem,
@@ -252,7 +253,7 @@ export function isValidNextHop(
     }
     if (conquestMode && currentSystem.id
         && isConquestPocketSystem(currentSystem.id)
-        && oppositeConquestSystem(currentSystem.id) === nextSystem) {
+        && conquestLinksFor(currentSystem.id).includes(nextSystem)) {
         return true;
     }
     const targetBare = String(nextSystem).replace(/^.*:/, '');

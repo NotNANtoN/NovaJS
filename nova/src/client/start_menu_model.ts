@@ -11,6 +11,11 @@ import {
     recordFor,
 } from '../nova_plugin/legal_record';
 import { resourceId } from '../common/resource_id';
+import {
+    ConquestFaction,
+    normalizeConquestFaction,
+} from '../nova_plugin/conquest_config';
+export { normalizeConquestFaction, type ConquestFaction };
 
 export const RETAIL_MENU_ACTIONS = [
     'New Pilot',
@@ -45,7 +50,35 @@ export const GAME_MODE_OPTIONS: readonly GameModeOption[] = [
     {
         id: 'conquest',
         label: 'Galactic Conquest',
-        description: 'Faction warfare realm — capture planets and shift territory borders.',
+        description: '3-system faction war — capture the Frontier Sector and win the war.',
+    },
+] as const;
+
+export interface ConquestFactionOption {
+    readonly id: ConquestFaction;
+    readonly label: string;
+    readonly shortLabel: string;
+    readonly homeLabel: string;
+    readonly accentColor: string;
+    readonly description: string;
+}
+
+export const CONQUEST_FACTION_OPTIONS: readonly ConquestFactionOption[] = [
+    {
+        id: 'federation',
+        label: 'Federation (Sol)',
+        shortLabel: 'Federation',
+        homeLabel: 'Earth, Sol',
+        accentColor: '#3b82f6',
+        description: 'Spawn at Earth (Sol) with Federation & Vell-os shipyards.',
+    },
+    {
+        id: 'auroran',
+        label: 'Auroran Empire (Aurora)',
+        shortLabel: 'Auroran',
+        homeLabel: 'Aurora',
+        accentColor: '#ef4444',
+        description: 'Spawn at Aurora with Auroran Empire warship yards.',
     },
 ] as const;
 

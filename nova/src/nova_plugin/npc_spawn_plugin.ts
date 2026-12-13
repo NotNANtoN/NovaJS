@@ -51,7 +51,11 @@ import {
     JUMP_ARRIVAL_MS,
     JumpStateComponent,
 } from './jump_plugin';
-import { isConquestMode, isConquestPocketSystem } from './conquest_config';
+import {
+    isConquestMode,
+    isConquestPocketSystem,
+    SystemGameModeResource,
+} from './conquest_config';
 import { PlayerStateComponent } from './player_state';
 import {
     advanceCachedSystemState,
@@ -744,6 +748,9 @@ const NpcSpawnSystem = new AsyncSystem({
         if (!activeWorlds.has(world) || state.disabled) {
             return true;
         }
+        if (world.resources.get(SystemGameModeResource) === 'conquest') {
+            return true;
+        }
         if (isConquestPocketSystem(systemId)) {
             for (const entity of world.entities.values()) {
                 const playerState = entity.components.get(PlayerStateComponent);
@@ -762,6 +769,9 @@ const NpcSpawnSystem = new AsyncSystem({
     },
     async step(_singleton, gameData, systemId, time, state, npcs, world, budget) {
         if (!activeWorlds.has(world) || state.disabled) {
+            return;
+        }
+        if (world.resources.get(SystemGameModeResource) === 'conquest') {
             return;
         }
         // In Galactic Conquest pocket systems, ConquestBotLifecycleSystem owns

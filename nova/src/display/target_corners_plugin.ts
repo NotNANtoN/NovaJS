@@ -373,8 +373,20 @@ const DrawTargetCornersSystem = new System({
                 targetCorners.setStyle("escort");
                 callsign = `ESCORT`;
             } else if (targetPlayer) {
-                targetCorners.setStyle("player");
-                callsign = targetPlayer.pilotName ? `CMDR ${targetPlayer.pilotName}` : `TRANSPONDER: ONLINE`;
+                if (isConquestMode(playerState)) {
+                    const myFaction = playerConquestFaction(playerState);
+                    const targetFaction = playerConquestFaction(targetPlayer);
+                    const tag = targetFaction === 129 ? 'AUR' : 'FED';
+                    const sameFaction = myFaction === targetFaction;
+                    targetCorners.setStyle(sameFaction ? "friendly" : "hostile");
+                    const pilotLabel = targetPlayer.pilotName || 'PILOT';
+                    callsign = sameFaction
+                        ? `[${tag}] CMDR ${pilotLabel}`
+                        : `HOSTILE [${tag}] ${pilotLabel}`;
+                } else {
+                    targetCorners.setStyle("player");
+                    callsign = targetPlayer.pilotName ? `CMDR ${targetPlayer.pilotName}` : `TRANSPONDER: ONLINE`;
+                }
             } else if (conquestBot && isConquestMode(playerState)) {
                 const myFaction = playerConquestFaction(playerState);
                 targetCorners.setStyle(

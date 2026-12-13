@@ -1,4 +1,12 @@
 import type { ActiveMission } from '../nova_plugin/player_state';
+import type { ConquestSectorOwner } from '../nova_plugin/conquest_config';
+
+export interface StarmapConquestSector {
+    systemId: string;
+    owner: ConquestSectorOwner;
+    captureProgress: number;
+    contested?: boolean;
+}
 
 export interface StarmapViewState {
     centeredOnce: boolean;
@@ -14,6 +22,7 @@ export interface StarmapPlayerState {
     activeMissions?: readonly ActiveMission[];
     missionBits?: readonly boolean[];
     gameMode?: 'story' | 'sandbox' | 'conquest';
+    conquestSectors?: readonly StarmapConquestSector[];
 }
 
 export function consumeInitialCenter(state: StarmapViewState): boolean {

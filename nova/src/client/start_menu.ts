@@ -26,6 +26,8 @@ import {
     nextLogoFrame,
 } from './menu_logo_timing';
 import {
+    CONQUEST_FACTION_OPTIONS,
+    ConquestFaction,
     GAME_MODE_OPTIONS,
     MenuRolloverEvent,
     MenuRolloverState,
@@ -36,6 +38,7 @@ import {
     buildPilotStatBlock,
     menuRolloverFrame,
     nextMenuRolloverState,
+    normalizeConquestFaction,
     normalizeGameMode,
     requestPilotTargetPicture,
 } from './start_menu_model';
@@ -358,6 +361,11 @@ export class StartMenu {
             ? localStorage.getItem('novaGameMode')
             : undefined,
     );
+    private selectedConquestFaction: ConquestFaction = normalizeConquestFaction(
+        typeof localStorage !== 'undefined'
+            ? localStorage.getItem('novaConquestFaction')
+            : undefined,
+    );
     private readonly targetPictImages =
         new PilotTargetPictureCache<HTMLImageElement>();
     private readonly resizeScene = () => {
@@ -435,8 +443,16 @@ export class StartMenu {
                 window.removeEventListener('resize', this.resizeScene);
                 showEnteringOverlay();
                 this.root.remove();
+                const previousFaction = state.conquestFaction;
                 state.gameMode = this.selectedGameMode;
-                ensureConquestPocketState(state);
+                if (this.selectedGameMode === 'conquest') {
+                    state.conquestFaction = this.selectedConquestFaction;
+                    ensureConquestPocketState(
+                        state,
+                        previousFaction !== undefined
+                            && previousFaction !== this.selectedConquestFaction,
+                    );
+                }
                 resolvePromise({ playerState: state, ship, continued });
             };
             let showMainMenu: (focusLabel?: string) => void;
@@ -447,7 +463,10 @@ export class StartMenu {
                     previous, currentIsNew, savedAt);
                 const applyNewPilot = () => {
                     state.gameMode = this.selectedGameMode;
-                    ensureConquestPocketState(state);
+                    if (this.selectedGameMode === 'conquest') {
+                        state.conquestFaction = this.selectedConquestFaction;
+                        ensureConquestPocketState(state, true);
+                    }
                     current = state;
                     currentShip = undefined;
                     savedAt = undefined;
@@ -888,24 +907,32 @@ export class StartMenu {
         if (existing?.gameMode) {
             this.selectedGameMode = normalizeGameMode(existing.gameMode);
         }
+        if (existing?.conquestFaction) {
+            this.selectedConquestFaction = normalizeConquestFaction(
+                existing.conquestFaction,
+            );
+        }
         const wrapper = document.createElement('div');
         wrapper.dataset.gameModeSelector = '';
         wrapper.style.cssText = retailLayout
             ? `
-              position: absolute; left: 336px; top: 582px; width: 352px;
+              position: absolute; left: 244px; top: 580px; width: 536px;
               display: flex; align-items: center; justify-content: center;
-              gap: 6px; font: 10px/12px Geneva, Arial, sans-serif;
-              color: #d7b296;
+              flex-wrap: nowrap; gap: 10px;
+              font: 10px/12px Geneva, Arial, sans-serif; color: #d7b296;
             `
             : `
               margin-top: 16px; padding-top: 12px;
               border-top: 1px solid rgba(180, 120, 90, 0.25);
-              display: flex; align-items: center; justify-content: center;
-              gap: 8px; font: 12px/14px Geneva, Arial, sans-serif;
-              color: #e6c3a0;
+              display: flex; flex-direction: column; align-items: center;
+              justify-content: center; gap: 8px;
+              font: 12px/14px Geneva, Arial, sans-serif; color: #e6c3a0;
             `;
+
+        const modeRow = document.createElement('div');
+        modeRow.style.cssText = 'display: inline-flex; align-items: center; gap: 6px;';
         const label = document.createElement('label');
-        label.textContent = 'Realm / Mode:';
+        label.textContent = 'Realm:';
         const select = document.createElement('select');
         select.setAttribute('aria-label', 'Game mode selector');
         select.style.cssText = `
@@ -921,10 +948,83 @@ export class StartMenu {
             opt.selected = option.id === this.selectedGameMode;
             select.appendChild(opt);
         }
+        modeRow.append(label, select);
+
+        const factionRow = document.createElement('div');
+        factionRow.dataset.conquestFactionSelector = '';
+        factionRow.style.cssText = `
+          display: ${this.selectedGameMode === 'conquest' ? 'inline-flex' : 'none'};
+          align-items: center; gap: 5px;
+        `;
+        const factionLabel = document.createElement('span');
+        factionLabel.textContent = 'Faction:';
+        factionRow.appendChild(factionLabel);
+
+        const factionButtons: Array<{
+            id: ConquestFaction;
+            button: HTMLButtonElement;
+            accentColor: string;
+        }> = [];
+
+        const syncFactionButtonStyles = () => {
+            for (const entry of factionButtons) {
+                const active = entry.id === this.selectedConquestFaction;
+                entry.button.setAttribute('aria-pressed', String(active));
+                entry.button.style.borderColor = active ? entry.accentColor : '#5a3a32';
+                entry.button.style.background = active
+                    ? (entry.id === 'federation'
+                        ? 'rgba(59, 130, 246, 0.28)'
+                        : 'rgba(239, 68, 68, 0.28)')
+                    : '#140808';
+                entry.button.style.color = active ? '#ffffff' : '#c9b4a0';
+                entry.button.style.fontWeight = active ? '700' : '400';
+            }
+        };
+
+        for (const option of CONQUEST_FACTION_OPTIONS) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.dataset.conquestFaction = option.id;
+            btn.textContent = option.shortLabel;
+            btn.title = option.description;
+            btn.style.cssText = `
+              padding: 2px 8px; border-radius: 2px; border: 1px solid #5a3a32;
+              background: #140808; color: #c9b4a0; font: inherit; cursor: pointer;
+              transition: background 120ms ease, border-color 120ms ease;
+            `;
+            btn.addEventListener('click', () => {
+                this.selectedConquestFaction = option.id;
+                if (existing) {
+                    existing.conquestFaction = option.id;
+                }
+                try {
+                    if (typeof localStorage !== 'undefined') {
+                        localStorage.setItem('novaConquestFaction', option.id);
+                    }
+                } catch {
+                    // Ignore storage quota / privacy mode errors
+                }
+                syncFactionButtonStyles();
+            });
+            factionButtons.push({
+                id: option.id,
+                button: btn,
+                accentColor: option.accentColor,
+            });
+            factionRow.appendChild(btn);
+        }
+        syncFactionButtonStyles();
+
         select.addEventListener('change', () => {
             this.selectedGameMode = normalizeGameMode(select.value);
+            factionRow.style.display = this.selectedGameMode === 'conquest'
+                ? 'inline-flex'
+                : 'none';
             if (existing) {
                 existing.gameMode = this.selectedGameMode;
+                if (this.selectedGameMode === 'conquest') {
+                    existing.conquestFaction = this.selectedConquestFaction;
+                }
             }
             try {
                 if (typeof localStorage !== 'undefined') {
@@ -934,7 +1034,7 @@ export class StartMenu {
                 // Ignore storage quota / privacy mode errors
             }
         });
-        wrapper.append(label, select);
+        wrapper.append(modeRow, factionRow);
         return wrapper;
     }
 

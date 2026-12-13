@@ -11,6 +11,7 @@ import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { Optional } from 'nova_ecs/optional';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { Starmap, StarmapPlayerMarker } from '../spaceport/starmap';
+import { findConquestWorldState } from '../nova_plugin/conquest_match';
 import { ChatHistoryResource } from './chat_feed_plugin';
 import { ScreenSize } from './screen_size_plugin';
 import { Stage } from './stage_resource';
@@ -52,9 +53,25 @@ export const MapSystem = new AsyncSystem({
                 }
             }
         }
+        const conquestWorldState = findConquestWorldState(entities);
+        const mapPlayerState: MapPlayerState | undefined = playerState
+            ? {
+                ...(playerState as MapPlayerState),
+                ...(conquestWorldState
+                    ? {
+                        conquestSectors: conquestWorldState.sectors.map(s => ({
+                            systemId: s.systemId,
+                            owner: s.owner,
+                            captureProgress: s.captureProgress,
+                            contested: s.contested,
+                        })),
+                    }
+                    : {}),
+            }
+            : undefined;
         return handleMapControlEvent(
             controlEvent, starmap, jumpRoute, screenSize,
-            playerState as MapPlayerState | undefined,
+            mapPlayerState,
             // Resolved after the map closes, because the component read on the
             // way in belongs to a step that has long since ended.
             route => {

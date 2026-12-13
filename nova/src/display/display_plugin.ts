@@ -46,6 +46,7 @@ import { RadialMenuPlugin } from "./radial_menu_plugin";
 import { SmallMapPlugin } from "./small_map_plugin";
 import { FlightCursorPlugin } from "./flight_cursor_plugin";
 import { StellarPresentationPlugin } from "./stellar_presentation_plugin";
+import { ConquestHudPlugin } from "./conquest_hud";
 
 
 const CenterShipSystem = new System({
@@ -245,8 +246,10 @@ export const Display: Plugin = {
         await world.addPlugin(EscortVoicePlugin);
         await world.addPlugin(ShipAnimationPlugin);
         await world.addPlugin(FlightCursorPlugin);
+        await world.addPlugin(ConquestHudPlugin);
     },
     async remove(world) {
+        await world.removePlugin(ConquestHudPlugin);
         await world.removePlugin(FlightCursorPlugin);
         await world.removePlugin(ShipAnimationPlugin);
         await world.removePlugin(EscortVoicePlugin);
