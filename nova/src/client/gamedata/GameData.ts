@@ -36,11 +36,25 @@ interface QueuedTask<T> {
 }
 
 /** Lightweight priority-ordered concurrency limiter replacing `p-queue`. */
-class PriorityTaskQueue {
+export class PriorityTaskQueue {
     private readonly pending: Array<QueuedTask<any>> = [];
     private active = 0;
+    private paused = false;
 
     constructor(private readonly concurrency: number) {}
+
+    get size(): number {
+        return this.pending.length;
+    }
+
+    pause(): void {
+        this.paused = true;
+    }
+
+    start(): void {
+        this.paused = false;
+        this.drain();
+    }
 
     add<T>(run: () => Promise<T> | T, options?: { priority?: number }): Promise<T> {
         const priority = options?.priority ?? 0;
@@ -57,7 +71,7 @@ class PriorityTaskQueue {
     }
 
     private drain(): void {
-        while (this.active < this.concurrency && this.pending.length > 0) {
+        while (!this.paused && this.active < this.concurrency && this.pending.length > 0) {
             const task = this.pending.shift()!;
             this.active++;
             Promise.resolve()

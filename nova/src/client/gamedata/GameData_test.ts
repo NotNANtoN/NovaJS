@@ -1,13 +1,13 @@
 import 'jasmine';
 import * as PIXI from 'pixi.js';
-import PQueue from 'p-queue';
-import type { GameData } from './GameData';
+import type { GameData, PriorityTaskQueue } from './GameData';
 import { artworkUrl } from '../artwork_url';
 
 // Exercise the real image methods without constructor metadata/network preload.
 
 describe('GameData image cache', () => {
     let GameDataClass: typeof GameData;
+    let PriorityTaskQueueClass: typeof PriorityTaskQueue;
     let data: GameData;
 
     beforeAll(async () => {
@@ -21,7 +21,9 @@ describe('GameData image cache', () => {
         });
         Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
         try {
-            GameDataClass = (await import('./GameData')).GameData;
+            const mod = await import('./GameData');
+            GameDataClass = mod.GameData;
+            PriorityTaskQueueClass = mod.PriorityTaskQueue;
         } finally {
             if (documentDescriptor) Object.defineProperty(globalThis, 'document', documentDescriptor);
             else Reflect.deleteProperty(globalThis, 'document');
@@ -29,7 +31,7 @@ describe('GameData image cache', () => {
             else Reflect.deleteProperty(globalThis, 'window');
         }
     });
-    let queue: PQueue;
+    let queue: PriorityTaskQueue;
     let cache: Map<string, unknown>;
     let load: jasmine.Spy;
     let get: jasmine.Spy;
@@ -38,7 +40,7 @@ describe('GameData image cache', () => {
     const texture = PIXI.Texture.WHITE;
 
     beforeEach(() => {
-        queue = new PQueue({ concurrency: 1 });
+        queue = new PriorityTaskQueueClass(1);
         data = Object.assign(Object.create(GameDataClass.prototype), { loadQueue: queue });
         cache = new Map();
         spyOn(PIXI.Assets.cache, 'has').and.callFake(key => cache.has(key));
