@@ -29,6 +29,64 @@ export interface WarmFlightAssets {
      * `warmGalaxyAssetsInBackground`.
      */
     preloadAll?: boolean;
+    /** Max parallel sheet/sound workers (default 8). */
+    concurrency?: number;
+    /** Delay between background asset uploads to avoid frame hitches (default 0). */
+    yieldMs?: number;
+    /** GameData queue priority (higher runs first; use negative for background). */
+    priority?: number;
+    /** When true, ignore individual sheet load failures instead of throwing. */
+    bestEffort?: boolean;
+    /** Optional cancellation predicate checked between asset fetches. */
+    shouldAbort?: () => boolean;
+}
+
+const SHEET_LOAD_TIMEOUT_MS = 20_000;
+const SOUND_LOAD_TIMEOUT_MS = 10_000;
+
+let activePriorityWarmups = 0;
+let priorityWakeResolvers: Array<() => void> = [];
+
+/**
+ * Pause low-priority background warmups (adjacent systems & galaxy warmup)
+ * while an active system transition or selected hyperjump preload is running.
+ */
+export function beginPriorityWarmup(): () => void {
+    activePriorityWarmups++;
+    let released = false;
+    return () => {
+        if (released) return;
+        released = true;
+        activePriorityWarmups = Math.max(0, activePriorityWarmups - 1);
+        if (activePriorityWarmups === 0 && priorityWakeResolvers.length > 0) {
+            const waiters = priorityWakeResolvers;
+            priorityWakeResolvers = [];
+            for (const wake of waiters) wake();
+        }
+    };
+}
+
+function waitWhilePriorityWarmupActive(): Promise<void> {
+    if (activePriorityWarmups <= 0) {
+        return Promise.resolve();
+    }
+    return new Promise<void>(resolve => {
+        priorityWakeResolvers.push(resolve);
+    });
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise<never>((_resolve, reject) => {
+                timer = setTimeout(() => reject(new Error(`Timed out loading ${label}`)), ms);
+            }),
+        ]);
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
+    }
 }
 
 async function tryGet<T>(load: () => Promise<T>): Promise<T | undefined> {
@@ -65,6 +123,10 @@ export function resetWarmFlightAssetsCache(): void {
     globallyWarmedSheets.clear();
     globallyWarmedSounds.clear();
     backgroundGalaxyWarmStarted = false;
+    activePriorityWarmups = 0;
+    const waiters = priorityWakeResolvers;
+    priorityWakeResolvers = [];
+    for (const wake of waiters) wake();
 }
 
 export async function warmFlightAssets({
@@ -77,6 +139,11 @@ export async function warmFlightAssets({
     loadSound,
     onProgress,
     preloadAll = true,
+    concurrency = 8,
+    yieldMs = 0,
+    priority = 0,
+    bestEffort = false,
+    shouldAbort,
 }: WarmFlightAssets): Promise<void> {
     const ships = new Set<string>();
     const outfits = new Set<string>();
@@ -84,6 +151,7 @@ export async function warmFlightAssets({
     const explosions = new Set<string>();
     const sheets = new Set<string>();
     const sounds = new Set<string>(COCKPIT_SOUND_IDS);
+    const isBackground = priority < 0;
 
     onProgress?.({
         loaded: 0,
@@ -97,7 +165,7 @@ export async function warmFlightAssets({
             return;
         }
         explosions.add(id);
-        const explosion = await tryGet(() => gameData.data.Explosion.get(id));
+        const explosion = await tryGet(() => gameData.data.Explosion.get(id, priority));
         collectAnimationSheets(explosion?.animation, sheets);
         if (explosion?.sound) sounds.add(explosion.sound);
     };
@@ -188,7 +256,10 @@ export async function warmFlightAssets({
     };
 
     // The destination is required, unlike optional references in retail data.
-    const system = await gameData.data.System.get(systemId);
+    const system = await gameData.data.System.get(systemId, priority);
+    if (shouldAbort?.()) {
+        return;
+    }
     await Promise.all([
         visitSystem(system),
         visitShip(playerShipId),
@@ -212,11 +283,15 @@ export async function warmFlightAssets({
 
         if (allIds?.Asteroid && gameData.data.Asteroid) {
             await Promise.all(allIds.Asteroid.map(async id => {
-                const asteroid = await tryGet(() => gameData.data.Asteroid!.get(id));
+                const asteroid = await tryGet(() => gameData.data.Asteroid!.get(id, priority));
                 collectAnimationSheets(asteroid?.animation, sheets);
                 collectAnimationSheets(asteroid?.yieldAnimation, sheets);
             }));
         }
+    }
+
+    if (shouldAbort?.()) {
+        return;
     }
 
     // Atlas downloads bypass GameData's metadata queue. Bound them here so a
@@ -245,18 +320,40 @@ export async function warmFlightAssets({
         return;
     }
 
+    const workerCount = Math.max(1, Math.min(concurrency, totalItems));
+    const yieldGap = yieldMs > 0
+        ? () => new Promise<void>(resolve => setTimeout(resolve, yieldMs))
+        : undefined;
+
     const pendingSheets = sheetsToWarm.values();
     const failures: string[] = [];
-    await Promise.all(Array.from({ length: 8 }, async () => {
+    await Promise.all(Array.from({ length: workerCount }, async () => {
         for (const id of pendingSheets) {
+            if (shouldAbort?.()) return;
+            if (isBackground) {
+                await waitWhilePriorityWarmupActive();
+                if (shouldAbort?.()) return;
+            }
+            if (globallyWarmedSheets.has(id)) {
+                reportProgress('textures');
+                continue;
+            }
             try {
                 // Collision polygons are a separate asset from artwork. Fetch
                 // them before flight too, so a visible first volley can hit.
-                const [frames] = await Promise.all([
-                    gameData.data.SpriteSheetFrames.get(id),
-                    gameData.data.SpriteSheet?.get(id),
-                ]);
-                await loadFrames(frames);
+                const [frames] = await withTimeout(
+                    Promise.all([
+                        gameData.data.SpriteSheetFrames.get(id, priority),
+                        gameData.data.SpriteSheet?.get(id, priority),
+                    ]),
+                    SHEET_LOAD_TIMEOUT_MS,
+                    `sprite sheet metadata ${id}`,
+                );
+                await withTimeout(
+                    loadFrames(frames),
+                    SHEET_LOAD_TIMEOUT_MS,
+                    `sprite sheet frames ${id}`,
+                );
                 globallyWarmedSheets.add(id);
                 reportProgress('textures');
             } catch (error) {
@@ -264,21 +361,36 @@ export async function warmFlightAssets({
                 reportProgress('textures');
                 console.warn(`Failed to preload flight sprite sheet ${id}`, error);
             }
+            if (yieldGap) await yieldGap();
         }
     }));
-    if (loadSound) {
+    if (loadSound && !shouldAbort?.()) {
         const pendingSounds = soundsToWarm.values();
-        await Promise.all(Array.from({ length: 8 }, async () => {
+        await Promise.all(Array.from({ length: workerCount }, async () => {
             for (const id of pendingSounds) {
+                if (shouldAbort?.()) return;
+                if (isBackground) {
+                    await waitWhilePriorityWarmupActive();
+                    if (shouldAbort?.()) return;
+                }
+                if (globallyWarmedSounds.has(id)) {
+                    reportProgress('audio');
+                    continue;
+                }
                 // Browsers may disallow audio until a user gesture. Missing audio
                 // must not make an otherwise playable scene inaccessible.
-                await tryGet(() => loadSound(id));
+                await tryGet(() => withTimeout(
+                    loadSound(id),
+                    SOUND_LOAD_TIMEOUT_MS,
+                    `sound ${id}`,
+                ));
                 globallyWarmedSounds.add(id);
                 reportProgress('audio');
+                if (yieldGap) await yieldGap();
             }
         }));
     }
-    if (failures.length) {
+    if (failures.length && !bestEffort && !shouldAbort?.()) {
         const detail = failures.slice(0, 5).join(', ')
             + (failures.length > 5 ? ` and ${failures.length - 5} more` : '');
         throw new Error(`Could not load flight artwork (${detail}). Please retry entering the game.`);
@@ -288,7 +400,9 @@ export async function warmFlightAssets({
 /**
  * Low-priority background warmer for remaining galaxy weapons, explosions,
  * asteroids, and hulls once the pilot is already flying smoothly. Yields
- * between uploads so GPU texture uploads never cause visible frame hitches.
+ * between uploads so GPU texture uploads never cause visible frame hitches,
+ * and pauses immediately whenever a higher-priority jump preload or system
+ * transition is active.
  */
 export function warmGalaxyAssetsInBackground({
     gameData,
@@ -306,10 +420,12 @@ export function warmGalaxyAssetsInBackground({
     }
     backgroundGalaxyWarmStarted = true;
 
+    const GALAXY_PRIORITY = -20;
     const yieldToFrame = () => new Promise<void>(resolve => setTimeout(resolve, 25));
 
     void (async () => {
         try {
+            await waitWhilePriorityWarmupActive();
             const allIds = await tryGet(() => gameData.ids);
             if (!allIds) return;
             const sheets = new Set<string>();
@@ -317,9 +433,9 @@ export function warmGalaxyAssetsInBackground({
 
             // Warm weapons & explosions first so any jumping ship's ordnance is ready.
             for (const id of allIds.Weapon ?? []) {
-                const weapon = await tryGet(() => gameData.data.Weapon.get(id));
+                const weapon = await tryGet(() => gameData.data.Weapon.get(id, GALAXY_PRIORITY));
                 if (weaponEntries) {
-                    void tryGet(() => weaponEntries.get(id));
+                    void tryGet(() => weaponEntries.get(id, GALAXY_PRIORITY));
                 }
                 if (weapon?.sound) sounds.add(weapon.sound);
                 if (weapon?.type === 'ProjectileWeaponData') {
@@ -327,19 +443,19 @@ export function warmGalaxyAssetsInBackground({
                 }
             }
             for (const id of allIds.Explosion ?? []) {
-                const explosion = await tryGet(() => gameData.data.Explosion.get(id));
+                const explosion = await tryGet(() => gameData.data.Explosion.get(id, GALAXY_PRIORITY));
                 collectAnimationSheets(explosion?.animation, sheets);
                 if (explosion?.sound) sounds.add(explosion.sound);
             }
             if (gameData.data.Asteroid) {
                 for (const id of allIds.Asteroid ?? []) {
-                    const asteroid = await tryGet(() => gameData.data.Asteroid!.get(id));
+                    const asteroid = await tryGet(() => gameData.data.Asteroid!.get(id, GALAXY_PRIORITY));
                     collectAnimationSheets(asteroid?.animation, sheets);
                     collectAnimationSheets(asteroid?.yieldAnimation, sheets);
                 }
             }
             for (const id of allIds.Ship ?? []) {
-                const ship = await tryGet(() => gameData.data.Ship.get(id));
+                const ship = await tryGet(() => gameData.data.Ship.get(id, GALAXY_PRIORITY));
                 collectAnimationSheets(ship?.animation, sheets);
             }
 
@@ -347,13 +463,22 @@ export function warmGalaxyAssetsInBackground({
             const pendingSheets = sheetsToWarm.values();
             await Promise.all(Array.from({ length: 2 }, async () => {
                 for (const id of pendingSheets) {
+                    await waitWhilePriorityWarmupActive();
                     if (globallyWarmedSheets.has(id)) continue;
                     try {
-                        const [frames] = await Promise.all([
-                            gameData.data.SpriteSheetFrames.get(id),
-                            gameData.data.SpriteSheet?.get(id),
-                        ]);
-                        await loadFrames(frames);
+                        const [frames] = await withTimeout(
+                            Promise.all([
+                                gameData.data.SpriteSheetFrames.get(id, GALAXY_PRIORITY),
+                                gameData.data.SpriteSheet?.get(id, GALAXY_PRIORITY),
+                            ]),
+                            SHEET_LOAD_TIMEOUT_MS,
+                            `background sheet ${id}`,
+                        );
+                        await withTimeout(
+                            loadFrames(frames),
+                            SHEET_LOAD_TIMEOUT_MS,
+                            `background frames ${id}`,
+                        );
                         globallyWarmedSheets.add(id);
                     } catch {
                         // Best-effort background cache; ignore individual failures.
@@ -364,8 +489,13 @@ export function warmGalaxyAssetsInBackground({
 
             if (loadSound) {
                 for (const id of sounds) {
+                    await waitWhilePriorityWarmupActive();
                     if (globallyWarmedSounds.has(id)) continue;
-                    await tryGet(() => loadSound(id));
+                    await tryGet(() => withTimeout(
+                        loadSound(id),
+                        SOUND_LOAD_TIMEOUT_MS,
+                        `background sound ${id}`,
+                    ));
                     globallyWarmedSounds.add(id);
                     await yieldToFrame();
                 }

@@ -2135,6 +2135,8 @@ export function multiplayer(communicator: Communicator,
     const removed = new Set<string>();
     const localIntentComponentChanges = new Map<string, Set<string>>();
     const fullStateRequests = new DefaultMap<string, Set<string>>(() => new Set());
+    const INITIAL_STATE_RETRY_MS = 1500;
+    let lastInitialStateRequestAt = -Infinity;
     const inboundMultiplayerSystem = new System({
         name: 'InboundMultiplayer',
         args: [MultiplayerQuery, Entities, Comms,
@@ -2329,7 +2331,8 @@ export function multiplayer(communicator: Communicator,
                 ];
             }
 
-            // Request initial state
+            // Request initial state (and retry periodically if the first request
+            // raced with server room initialization or was dropped).
             if (!comms.initialStateRequested) {
                 if (isAdmin) {
                     // The authoritative world is already the source of truth.
@@ -2344,7 +2347,22 @@ export function multiplayer(communicator: Communicator,
                             }
                         }, admin);
                         comms.initialStateRequested = true;
+                        lastInitialStateRequestAt = localTime;
                     }
+                }
+            } else if (!isAdmin
+                && !comms.initialStateReceived
+                && communicator.connected.value
+                && localTime - lastInitialStateRequestAt >= INITIAL_STATE_RETRY_MS) {
+                const admin = randomAdmin();
+                if (admin) {
+                    sendMessage({
+                        requestState: {
+                            uuids: new Set(),
+                            invert: true,
+                        }
+                    }, admin);
+                    lastInitialStateRequestAt = localTime;
                 }
             }
 

@@ -24,6 +24,7 @@ import {
 export { handleMapControlEvent, isMapStartEdge } from './starmap_control';
 
 export const StarmapResource = new Resource<Starmap>("Starmap");
+export const JumpRoutePreviewCallbackResource = new Resource<(route: readonly string[]) => void>('JumpRoutePreviewCallbackResource');
 
 export const MapSystem = new AsyncSystem({
     name: 'MapSystem',
@@ -108,6 +109,9 @@ export const StarmapPlugin: Plugin = {
         }
 
         const starmap = new Starmap(gameData as GameData, systemId, controls);
+        starmap.onRouteSelected = route => {
+            world.resources.get(JumpRoutePreviewCallbackResource)?.(route);
+        };
         starmap.attachTo(stage);
         world.resources.set(StarmapResource, starmap);
 

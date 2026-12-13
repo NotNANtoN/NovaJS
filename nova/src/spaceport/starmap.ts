@@ -1066,11 +1066,13 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
         });
 
     }
+    public onRouteSelected?: (route: readonly string[]) => void;
+
     override async build() {
         await super.build();
         const systemIds = (await this.gameData.ids).System;
         const systems = await Promise.all(
-            systemIds.map(s => this.gameData.data.System.get(s)));
+            systemIds.map(s => this.gameData.data.System.get(s, 10)));
         this.systemGraph = new SystemGraph(
             systems,
             this.systemId,
@@ -1284,6 +1286,7 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
         this.selectedSystemId = activeId;
         if (this.systemGraph) {
             this.input = this.systemGraph.route;
+            this.onRouteSelected?.(this.input);
         }
         void this.renderPanel(activeId);
     }

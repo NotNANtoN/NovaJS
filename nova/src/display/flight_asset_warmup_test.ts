@@ -12,6 +12,7 @@ import {
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { Gettable } from 'novadatainterface/Gettable';
 import {
+    beginPriorityWarmup,
     outfitIdsFromState,
     resetWarmFlightAssetsCache,
     warmFlightAssets,
@@ -276,5 +277,73 @@ describe('warmFlightAssets', () => {
             ['nova:gun', { count: 2 }],
             ['nova:empty', { count: 0 }],
         ]))).toEqual(['nova:gun']);
+    });
+
+    it('pauses low-priority background warmups while a priority warmup is active', async () => {
+        const ship = { ...getDefaultShipData(), animation: animationWith('sheet:bg'), outfits: {} };
+        const loaded: string[] = [];
+        const gameData = {
+            ids: Promise.resolve({ Ship: ['bg'] }),
+            data: {
+                Ship: { get: async () => ship },
+                System: { get: async () => ({ ...getDefaultSystemData(), npcs: [{ ships: [{ id: 'bg' }] }] }) },
+                SpriteSheetFrames: {
+                    get: async (id: string) => {
+                        loaded.push(id);
+                        return { frames: {}, meta: { image: `${id}.png` } };
+                    },
+                },
+            },
+        } as unknown as GameDataInterface;
+
+        const release = beginPriorityWarmup();
+        let bgFinished = false;
+        const bgPromise = warmFlightAssets({
+            gameData,
+            systemId: 'nova:bg',
+            preloadAll: false,
+            priority: -10,
+            concurrency: 1,
+            loadFrames: async () => undefined,
+        }).then(() => { bgFinished = true; });
+
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(loaded).toEqual([]);
+        expect(bgFinished).toBeFalse();
+
+        release();
+        await bgPromise;
+        expect(loaded).toEqual(['sheet:bg']);
+        expect(bgFinished).toBeTrue();
+    });
+
+    it('honors bestEffort and shouldAbort without throwing', async () => {
+        const ship = { ...getDefaultShipData(), animation: animationWith('sheet:fail'), outfits: {} };
+        const gameData = {
+            ids: Promise.resolve({ Ship: ['fail'] }),
+            data: {
+                Ship: { get: async () => ship },
+                System: { get: async () => ({ ...getDefaultSystemData(), npcs: [{ ships: [{ id: 'fail' }] }] }) },
+                SpriteSheetFrames: { get: async () => ({ frames: {}, meta: { image: 'fail.png' } }) },
+            },
+        } as unknown as GameDataInterface;
+        spyOn(console, 'warn');
+        await expectAsync(warmFlightAssets({
+            gameData,
+            systemId: 'nova:fail',
+            preloadAll: false,
+            bestEffort: true,
+            loadFrames: async () => { throw new Error('offline'); },
+        })).toBeResolved();
+
+        let calls = 0;
+        await warmFlightAssets({
+            gameData,
+            systemId: 'nova:fail',
+            preloadAll: false,
+            shouldAbort: () => true,
+            loadFrames: async () => { calls++; },
+        });
+        expect(calls).toBe(0);
     });
 });

@@ -481,6 +481,7 @@ export const ServerPlugin: Plugin = {
 
         const validSystems = new Set((await gameData.ids).System);
         const attachedRooms = new Set<string>();
+        const roomLifecycleChains = new Map<string, Promise<void>>();
 
         const attachSystemRoom = (
             roomId: string,
@@ -492,45 +493,66 @@ export const ServerPlugin: Plugin = {
             }
             attachedRooms.add(roomId);
             const systemRoom = multiRoom.join(roomId);
-            systemRoom.peers.current.subscribe(async peers => {
-                // Delete systems that have no (non-server) peers.
-                const empty = [...peers].every(v => systemRoom.servers.value.has(v));
-                if (empty) {
-                    if (world.entities.has(roomId)) {
-                        log.info(`Closing empty system room: ${roomId}`);
-                        const systemEntity = world.entities.get(roomId);
-                        world.entities.delete(roomId);
-                        const system = systemEntity?.components.get(SystemComponent);
-                        if (system) {
-                            try {
-                                await system.removeAllPlugins();
-                            } catch (e) {
-                                log.warn(`Error cleaning up plugins for empty system ${roomId}:`, e);
+            const enqueueRoomUpdate = () => {
+                const previous = roomLifecycleChains.get(roomId) ?? Promise.resolve();
+                const next = previous.then(async () => {
+                    const currentPeers = systemRoom.peers.current.value;
+                    // Delete systems that have no (non-server) peers.
+                    const empty = [...currentPeers].every(v => systemRoom.servers.value.has(v));
+                    if (empty) {
+                        if (world.entities.has(roomId)) {
+                            log.info(`Closing empty system room: ${roomId}`);
+                            const systemEntity = world.entities.get(roomId);
+                            world.entities.delete(roomId);
+                            const system = systemEntity?.components.get(SystemComponent);
+                            if (system) {
+                                try {
+                                    await system.removeAllPlugins();
+                                } catch (e) {
+                                    log.warn(`Error cleaning up plugins for empty system ${roomId}:`, e);
+                                }
                             }
                         }
-                    }
-                } else {
-                    // Create the system if it doesn't exist yet.
-                    if (!world.entities.has(roomId)) {
-                        const system = makeSystem(
-                            systemId,
-                            gameData,
-                            playerStore,
-                            compatibilityProfile ?? 'modern',
-                        );
-                        if (realmMode) {
-                            system.resources.set(RealmModeResource, realmMode);
-                            system.resources.set(SystemGameModeResource, realmMode);
-                        }
-                        world.entities.set(roomId, new Entity()
-                            .addComponent(SystemComponent, system));
+                    } else {
+                        // Create the system if it doesn't exist yet.
+                        if (!world.entities.has(roomId)) {
+                            const system = makeSystem(
+                                systemId,
+                                gameData,
+                                playerStore,
+                                compatibilityProfile ?? 'modern',
+                            );
+                            if (realmMode) {
+                                system.resources.set(RealmModeResource, realmMode);
+                                system.resources.set(SystemGameModeResource, realmMode);
+                            }
 
-                        log.info(`Spawned system room: ${roomId}`);
-                        await system.addPlugin(multiplayer(systemRoom,
-                            message => `System ${roomId}: ${message}`));
-                        await system.addPlugin(ServerSystemPlugin);
+                            log.info(`Spawned system room: ${roomId}`);
+                            await system.addPlugin(multiplayer(systemRoom,
+                                message => `System ${roomId}: ${message}`));
+                            await system.addPlugin(ServerSystemPlugin);
+                            // Re-check emptiness after async plugin build in case the peer
+                            // already disconnected while the room was initializing.
+                            const stillEmpty = [...systemRoom.peers.current.value]
+                                .every(v => systemRoom.servers.value.has(v));
+                            if (stillEmpty) {
+                                await system.removeAllPlugins();
+                                return;
+                            }
+                            world.entities.set(roomId, new Entity()
+                                .addComponent(SystemComponent, system));
+                            // Kick off MakePlanetsSystem immediately so the room's planets
+                            // are populated before answering the first requestState.
+                            system.step();
+                        }
                     }
-                }
+                }).catch(e => {
+                    log.warn(`Room lifecycle error for ${roomId}:`, e);
+                });
+                roomLifecycleChains.set(roomId, next);
+            };
+            systemRoom.peers.current.subscribe(() => {
+                enqueueRoomUpdate();
             });
         };
 

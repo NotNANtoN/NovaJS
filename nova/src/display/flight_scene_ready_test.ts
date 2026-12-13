@@ -134,4 +134,28 @@ describe('flight scene readiness', () => {
             expect(ready).toBeTrue();
             expect(steps).toBeGreaterThanOrEqual(2);
         });
+
+    it('recovers cleanly when a server-destroyed planet leaves fewer planets than expected', async () => {
+        const entities = new Map<string, Entity>([
+            ['player', ship('nova:128', true)],
+            ['planet nova:128', planet('nova:128', true)],
+        ]);
+        let now = 0;
+        const ready = await waitForFlightScene({
+            step: () => undefined,
+            entities: () => entities,
+            playerUuid: 'player',
+            expectedPlanetCount: 2,
+            snapshotRequested: () => true,
+            now: () => now,
+            sleep: async ms => {
+                now += ms;
+            },
+            timeoutMs: 10_000,
+            snapshotGraceMs: 250,
+            stableFrames: 2,
+        });
+        expect(ready).toBeTrue();
+        expect(now).toBeLessThan(4_000);
+    });
 });

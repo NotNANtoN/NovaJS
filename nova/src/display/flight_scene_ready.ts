@@ -125,11 +125,15 @@ export async function waitForFlightScene(
             options.playerUuid,
             options.expectedPlanetCount,
         );
+        const snapshotAge = requestedAt !== undefined ? now() - requestedAt : 0;
         const snapshotReady = options.snapshotRequested === undefined
             || (requestedAt !== undefined
-                && now() - requestedAt >= snapshotGraceMs);
+                && snapshotAge >= snapshotGraceMs);
         options.onProgress?.(readiness, snapshotReady);
-        if (isFlightSceneReady(readiness) && snapshotReady) {
+        const sceneReady = isFlightSceneReady(readiness)
+            || (snapshotReady && readiness.playerReady && readiness.drawnReady && snapshotAge >= 2_500)
+            || (snapshotReady && readiness.playerReady && snapshotAge >= 4_000);
+        if (sceneReady && snapshotReady) {
             if (readiness.drawableCount === lastDrawable) {
                 stable += 1;
             } else {

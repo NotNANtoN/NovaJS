@@ -8,6 +8,7 @@ import type { EncodedEntity } from "nova_ecs/plugins/serializer_plugin";
 import { resetWallClock, TimeResource } from "nova_ecs/plugins/time_plugin";
 import { NetworkTimingResource } from 'nova_ecs/plugins/network_timing';
 import { World } from "nova_ecs/world";
+import { System } from "nova_ecs/system";
 import { isRight } from 'nova_ecs/either';
 import * as PIXI from "pixi.js";
 import 'pixi.js/prepare';
@@ -22,6 +23,7 @@ import { SocketChannelClient } from "./communication/SocketChannelClient";
 import { DebugSettings } from "./debug_settings";
 import { Display } from "./display/display_plugin";
 import {
+    beginPriorityWarmup,
     outfitIdsFromState,
     warmFlightAssets,
     warmGalaxyAssetsInBackground,
@@ -46,10 +48,12 @@ import {
 import { PixiAppResource } from "./display/pixi_app_resource";
 import { ResizeEvent } from "./display/screen_size_plugin";
 import { Stage } from "./display/stage_resource";
+import { JumpRoutePreviewCallbackResource } from "./display/starmap_plugin";
 import { GameDataResource } from "./nova_plugin/game_data_resource";
 import {
     FinishJumpEvent,
     InitiateJumpEvent,
+    JumpRouteComponent,
     JumpStateComponent,
     restartJumpArrival,
 } from "./nova_plugin/jump_plugin";
@@ -266,6 +270,8 @@ function resumeGameplay() {
 }
 
 async function leaveGameWorld() {
+    preloadGeneration++;
+    selectedJumpPreloadGeneration++;
     if (!system) {
         return;
     }
@@ -283,9 +289,9 @@ async function leaveGameWorld() {
     const roomToLeave = currentRoomId ?? currentSystemUuid;
     if (roomToLeave) {
         multiRoom.leave(roomToLeave);
+        world?.entities.delete(roomToLeave);
     }
-    currentRoomId = undefined;
-    if (currentSystemUuid) {
+    if (currentSystemUuid && currentSystemUuid !== roomToLeave) {
         world?.entities.delete(currentSystemUuid);
     }
     currentRoomId = undefined;
@@ -299,17 +305,57 @@ type SystemTransitionCause = 'initial' | 'hyperjump' | 'respawn';
 type TransitionEntity = Entity | ((newSystem: World) => Entity);
 
 const warmedNeighborSystems = new Set<string>();
-const inFlightSystemWarmups = new Map<string, Promise<void>>();
+const inFlightNeighborWarmups = new Map<string, Promise<void>>();
+const inFlightSelectedWarmups = new Map<string, Promise<void>>();
+let preloadGeneration = 0;
+let selectedJumpPreloadGeneration = 0;
+let transitionInFlight = false;
 
 function warmSystemInBackground(
     systemId: string,
     gameData: GameData,
     app: PIXI.Application,
+    mode: 'selected' | 'neighbor' = 'neighbor',
+    generation = mode === 'selected' ? selectedJumpPreloadGeneration : preloadGeneration,
 ): Promise<void> {
-    if (warmedNeighborSystems.has(systemId)) {
+    if (!systemId || warmedNeighborSystems.has(systemId)) {
         return Promise.resolve();
     }
-    const existing = inFlightSystemWarmups.get(systemId);
+    if (mode === 'selected') {
+        const existingSelected = inFlightSelectedWarmups.get(systemId);
+        if (existingSelected) {
+            return existingSelected;
+        }
+        const releasePriority = beginPriorityWarmup();
+        const promise = warmFlightAssets({
+            gameData,
+            systemId,
+            preloadAll: false,
+            priority: 5,
+            concurrency: 6,
+            yieldMs: 0,
+            bestEffort: true,
+            shouldAbort: () => generation !== selectedJumpPreloadGeneration,
+            loadSound: id => gameData.data.Sound.get(id),
+            loadFrames: async frames => {
+                const textures = await texturesFromFrames(frames);
+                await app.renderer.prepare.upload(textures);
+            },
+        }).then(() => {
+            if (generation === selectedJumpPreloadGeneration) {
+                warmedNeighborSystems.add(systemId);
+            }
+        }).catch(e => {
+            console.warn("Priority preload for selected system " + systemId + " deferred", e);
+        }).finally(() => {
+            releasePriority();
+            inFlightSelectedWarmups.delete(systemId);
+        });
+        inFlightSelectedWarmups.set(systemId, promise);
+        return promise;
+    }
+
+    const existing = inFlightSelectedWarmups.get(systemId) ?? inFlightNeighborWarmups.get(systemId);
     if (existing) {
         return existing;
     }
@@ -317,20 +363,46 @@ function warmSystemInBackground(
         gameData,
         systemId,
         preloadAll: false,
+        priority: -10,
+        concurrency: 2,
+        yieldMs: 16,
+        bestEffort: true,
+        shouldAbort: () => generation !== preloadGeneration,
         loadSound: id => gameData.data.Sound.get(id),
         loadFrames: async frames => {
             const textures = await texturesFromFrames(frames);
             await app.renderer.prepare.upload(textures);
         },
     }).then(() => {
-        warmedNeighborSystems.add(systemId);
+        if (generation === preloadGeneration) {
+            warmedNeighborSystems.add(systemId);
+        }
     }).catch(e => {
         console.warn("Background warmup for system " + systemId + " deferred", e);
     }).finally(() => {
-        inFlightSystemWarmups.delete(systemId);
+        inFlightNeighborWarmups.delete(systemId);
     });
-    inFlightSystemWarmups.set(systemId, promise);
+    inFlightNeighborWarmups.set(systemId, promise);
     return promise;
+}
+
+function preloadJumpRoute(
+    route: readonly string[],
+    gameData: GameData,
+    app: PIXI.Application,
+): void {
+    const nextHop = route[0];
+    if (!nextHop) {
+        return;
+    }
+    const secondHop = route[1];
+    const gen = ++selectedJumpPreloadGeneration;
+    void (async () => {
+        await warmSystemInBackground(nextHop, gameData, app, 'selected', gen);
+        if (secondHop && gen === selectedJumpPreloadGeneration) {
+            await warmSystemInBackground(secondHop, gameData, app, 'selected', gen);
+        }
+    })();
 }
 
 async function preloadNeighboringSystems(
@@ -338,15 +410,24 @@ async function preloadNeighboringSystems(
     gameData: GameData,
     app: PIXI.Application,
 ) {
+    const gen = ++preloadGeneration;
     try {
         const currentSystem = await gameData.data.System.get(currentSystemId);
+        if (gen !== preloadGeneration) {
+            return;
+        }
         const conquestNeighbors = conquestLinksFor(currentSystemId);
         const neighborIds = new Set<string>([
             ...(currentSystem?.links ?? []),
             ...conquestNeighbors,
         ]);
+        // Warm adjacent systems sequentially at low priority so all linked
+        // systems become ready without flooding HTTP connections or starving UI.
         for (const neighborId of neighborIds) {
-            void warmSystemInBackground(neighborId, gameData, app);
+            if (gen !== preloadGeneration) {
+                return;
+            }
+            await warmSystemInBackground(neighborId, gameData, app, 'neighbor', gen);
         }
     } catch (e) {
         console.warn('Failed to scan neighboring systems for preloading', e);
@@ -361,21 +442,36 @@ async function transitionTo(
     },
     cause: SystemTransitionCause,
 ) {
+    if (transitionInFlight) {
+        return;
+    }
+    transitionInFlight = true;
+    const releasePriority = beginPriorityWarmup();
     const wasPaused = gamePaused;
     gamePaused = true;
-    const systemDataPromise = gameData.data.System.get(to).catch(() => undefined);
+    const systemDataPromise = gameData.data.System.get(to, 20).catch(() => undefined);
     let overlayFallbackTimeout: ReturnType<typeof setTimeout> | undefined;
-    if (cause !== 'hyperjump') {
-        showEnteringOverlay('Entering system', 0, 'Scanning stellar catalog...');
+    let overlayVisible = cause !== 'hyperjump';
+    let overlayTitle = 'Entering system';
+    let latestPct = cause === 'hyperjump' ? 50 : 0;
+    let latestLabel = cause === 'hyperjump'
+        ? 'Preparing destination system...'
+        : 'Scanning stellar catalog...';
+    if (overlayVisible) {
+        showEnteringOverlay(overlayTitle, latestPct, latestLabel);
     } else {
         // For hyperjump, the white departure flash covers the transition. Only show the
-        // progress bar as a fallback if background warmup or room connection stalls.
+        // progress bar as a fallback if warmup or room connection takes >600ms, and
+        // once visible keep updating it live so it never appears frozen.
         overlayFallbackTimeout = setTimeout(() => {
-            showEnteringOverlay('Entering system', 85, 'Connecting to star system...');
+            overlayVisible = true;
+            showEnteringOverlay(overlayTitle, latestPct, latestLabel);
         }, 600);
     }
     const updateProgress = (pct: number, label: string) => {
-        if (cause !== 'hyperjump') {
+        latestPct = pct;
+        latestLabel = label;
+        if (overlayVisible) {
             setEnteringProgress(pct, label);
         }
     };
@@ -392,6 +488,26 @@ async function transitionTo(
 
         (window as any).system = newSystem;
         newSystem.resources.set(PixiAppResource, app);
+        newSystem.resources.set(JumpRoutePreviewCallbackResource, route => {
+            preloadJumpRoute(route, gameData as GameData, app);
+        });
+        let lastObservedNextHop: string | undefined;
+        let lastObservedSecondHop: string | undefined;
+        newSystem.addSystem(new System({
+            name: 'PreloadJumpTargetSystem',
+            args: [PlayerShipSelector, JumpRouteComponent] as const,
+            step(_playerShip, jumpRoute) {
+                const first = jumpRoute.route[0];
+                const second = jumpRoute.route[1];
+                if (first !== lastObservedNextHop || second !== lastObservedSecondHop) {
+                    lastObservedNextHop = first;
+                    lastObservedSecondHop = second;
+                    if (first) {
+                        preloadJumpRoute(jumpRoute.route, gameData as GameData, app);
+                    }
+                }
+            },
+        }));
         await newSystem.addPlugin(Display);
 
         const newStage = newSystem.resources.get(Stage);
@@ -404,16 +520,19 @@ async function transitionTo(
         newStage.visible = false;
 
         const systemData = await systemDataPromise;
-        const systemTitle = systemData?.name ? `Entering ${systemData.name}` : 'Entering system';
-        if (cause !== 'hyperjump') {
-            showEnteringOverlay(systemTitle, 5, 'Preloading assets...');
+        overlayTitle = systemData?.name ? `Entering ${systemData.name}` : 'Entering system';
+        if (overlayVisible) {
+            showEnteringOverlay(overlayTitle, Math.max(5, latestPct), 'Preloading assets...');
         }
 
-        // Reuse any background warmup already started during hyperjump/neighbor preload
-        // instead of duplicating fetches and GPU texture uploads.
-        const pendingWarmup = inFlightSystemWarmups.get(to);
+        // Reuse any high-priority warmup already in flight for this destination,
+        // bounded so a stalled background fetch can never block entry forever.
+        const pendingWarmup = inFlightSelectedWarmups.get(to);
         if (pendingWarmup) {
-            await pendingWarmup;
+            await Promise.race([
+                pendingWarmup,
+                new Promise<void>(resolve => setTimeout(resolve, 8_000)),
+            ]);
         }
         // Do not publish the player into combat while its hull or weapon art is
         // still downloading. Later room entries reuse the loaded atlas cache.
@@ -421,6 +540,9 @@ async function transitionTo(
             gameData,
             systemId: to,
             preloadAll: false,
+            priority: 20,
+            concurrency: 8,
+            bestEffort: cause === 'hyperjump',
             playerShipId: transitionEntity.components.get(ShipComponent)?.id,
             extraOutfitIds: outfitIdsFromState(
                 transitionEntity.components.get(OutfitsStateComponent)),
@@ -434,7 +556,8 @@ async function transitionTo(
                 const percent = Math.min(85, Math.round(5 + progress.fraction * 80));
                 updateProgress(percent, progress.label);
             },
-        })).pipe(timeout(120_000)));
+        })).pipe(timeout(60_000)));
+        warmedNeighborSystems.add(to);
 
         updateProgress(87, 'Connecting to star system...');
         const realmMode = transitionEntity.components.get(PlayerStateComponent)?.gameMode
@@ -457,13 +580,23 @@ async function transitionTo(
             await showFlightLoadError(error);
             await returnToMainMenu();
         };
+        const scheduleTransition = (
+            transition: { entity: TransitionEntity; to: string; uuid: string },
+            nextCause: SystemTransitionCause,
+        ) => {
+            // Defer out of the active world.step() so leaveGameWorld() never
+            // calls system.step() re-entrantly during JumpLifecycleSystem.
+            queueMicrotask(() => {
+                void transitionTo(transition, nextCause).catch(failedTransition);
+            });
+        };
         newSystem.events.get(FinishJumpEvent).subscribe(transition =>
-            void transitionTo(transition, 'hyperjump').catch(failedTransition));
+            scheduleTransition(transition, 'hyperjump'));
         newSystem.events.get(InitiateJumpEvent).subscribe(({ to: targetSystem }) => {
-            void warmSystemInBackground(targetSystem, gameData as GameData, app);
+            preloadJumpRoute([targetSystem], gameData as GameData, app);
         });
         newSystem.events.get(RespawnRelocationEvent).subscribe(transition =>
-            void transitionTo(transition, 'respawn').catch(failedTransition));
+            scheduleTransition(transition, 'respawn'));
         newSystem.events.get(PlayerDestructionCompleteEvent)
             .subscribe(({ playerUuid }) => {
                 if (playerUuid !== uuid || !gameRunning) {
@@ -567,7 +700,15 @@ async function transitionTo(
                 );
             }
             newStage.visible = true;
-            preloadNeighboringSystems(to, gameData as GameData, app);
+            // Release priority pause before starting background preloads for
+            // the newly entered system's adjacent links and remaining route.
+            releasePriority();
+            const remainingRoute = (newSystem.entities.get(uuid) ?? transitionEntity)
+                .components.get(JumpRouteComponent)?.route;
+            if (remainingRoute && remainingRoute.length > 0) {
+                preloadJumpRoute(remainingRoute, gameData as GameData, app);
+            }
+            void preloadNeighboringSystems(to, gameData as GameData, app);
             warmGalaxyAssetsInBackground({
                 gameData,
                 weaponEntries: newSystem.resources.get(WeaponEntries),
@@ -582,6 +723,8 @@ async function transitionTo(
         await leaveGameWorld();
         throw error;
     } finally {
+        releasePriority();
+        transitionInFlight = false;
         if (overlayFallbackTimeout) clearTimeout(overlayFallbackTimeout);
         hideEnteringOverlay();
         if (!wasPaused) resumeGameplay();
