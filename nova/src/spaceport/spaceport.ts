@@ -592,7 +592,8 @@ export class Spaceport extends Menu<Entity> {
         location: MissionOfferLocation,
         returnToDialog?: PIXI.Container,
     ): Promise<void> {
-        if (isConquestMode(this.input?.components.get(PlayerStateComponent))) {
+        const currentState = this.input?.components.get(PlayerStateComponent);
+        if (isConquestMode(currentState) || currentState?.gameMode === 'sandbox') {
             return;
         }
         try {

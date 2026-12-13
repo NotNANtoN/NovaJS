@@ -53,6 +53,11 @@ import {
     restartJumpArrival,
 } from "./nova_plugin/jump_plugin";
 import { oppositeConquestSystem } from "./nova_plugin/conquest_config";
+import {
+    isSandboxMode,
+    resolveSandboxOriginOutfits,
+    roomIdForSystem,
+} from "./nova_plugin/sandbox_config";
 import { copyMovementState } from "nova_ecs/plugins/movement_plugin";
 import { variantIndexForCatalog } from "./nova_plugin/system_variants";
 import {
@@ -238,6 +243,7 @@ let mainMenuTransitioning = false;
 // entity under the same key, and the menu must carry the ship the pilot
 // actually owns now.
 let playerShipUuid: string | undefined;
+let currentRoomId: string | undefined;
 
 function resetGameplayClocks() {
     for (const gameplayWorld of [world, system]) {
@@ -268,11 +274,12 @@ async function leaveGameWorld() {
     if (stage) {
         app.stage.removeChild(stage);
     }
-    const currentSystemUuid = system.resources.get(SystemIdResource);
+    const currentSystemUuid = currentRoomId ?? system.resources.get(SystemIdResource);
     if (currentSystemUuid) {
         multiRoom.leave(currentSystemUuid);
         world?.entities.delete(currentSystemUuid);
     }
+    currentRoomId = undefined;
     // Removing every non-base plugin also unsubscribes the multiplayer
     // communicator, so the old world cannot continue receiving room events.
     await system.removeAllPlugins();
@@ -419,7 +426,10 @@ async function transitionTo(
         })).pipe(timeout(120_000)));
 
         updateProgress(87, 'Connecting to star system...');
-        const room = multiRoom.join(to);
+        const playerGameMode = transitionEntity.components.get(PlayerStateComponent)?.gameMode;
+        const roomId = roomIdForSystem(to, playerGameMode);
+        currentRoomId = roomId;
+        const room = multiRoom.join(roomId);
         await newSystem.addPlugin(multiplayer(room, undefined, {
             // `?movement=legacy` restores owner-authored ship movement.
             inputPrediction: new URLSearchParams(window.location.search)
@@ -459,7 +469,7 @@ async function transitionTo(
         if (!world) {
             throw new Error('Game world was not initialized');
         }
-        world.entities.set(to, new Entity()
+        world.entities.set(roomId, new Entity()
             .addComponent(SystemComponent, newSystem));
 
         // Wait for the server to connect
@@ -599,6 +609,22 @@ async function startGame(
             console.warn('Stored ship was unusable; using a fresh hull');
         }
         const shipEntity = result.entity;
+        if (!result.restored && isSandboxMode(playerState) && playerState.sandboxOrigin) {
+            const originOutfits = resolveSandboxOriginOutfits(
+                playerState.sandboxOrigin,
+                ids.Outfit,
+            );
+            if (Object.keys(originOutfits).length > 0) {
+                const merged = new Map<string, { count: number }>(
+                    Object.entries(shipData.outfits).map(([id, count]) => [id, { count }]),
+                );
+                for (const [outfitId, count] of Object.entries(originOutfits)) {
+                    const prev = merged.get(outfitId)?.count ?? 0;
+                    merged.set(outfitId, { count: prev + count });
+                }
+                shipEntity.components.set(OutfitsStateComponent, merged);
+            }
+        }
         placeShipAtLanding(shipEntity, playerState.lastLandedPosition);
         shipEntity.components.set(PlayerStateComponent, playerState);
         shipEntity.components.set(MultiplayerData, {

@@ -208,9 +208,11 @@ export function getMissionDestinationMarkers(
     activeMissions: readonly ActiveMission[] | undefined,
     systems: readonly SystemData[],
     missionBits?: ReadonlySet<number> | readonly boolean[],
+    sandboxBounties?: readonly import("../nova_plugin/player_state").SandboxBountyContract[],
 ): Map<string, MissionMarkerType> {
     const markers = new Map<string, MissionMarkerType>();
-    if (!activeMissions || activeMissions.length === 0) {
+    const hasBounties = Boolean(sandboxBounties?.some(b => b.status === 'active'));
+    if ((!activeMissions || activeMissions.length === 0) && !hasBounties) {
         return markers;
     }
 
@@ -226,7 +228,7 @@ export function getMissionDestinationMarkers(
     const systemIds = new Set(systems.map(s => s.id));
     const bareSystemIds = new Map(systems.map(s => [s.id.replace(/^.*:/, ''), s.id]));
 
-    for (const mission of activeMissions) {
+    for (const mission of activeMissions ?? []) {
         if (mission.state !== 'active') {
             continue;
         }
@@ -258,6 +260,17 @@ export function getMissionDestinationMarkers(
         }
     }
 
+    for (const bounty of sandboxBounties ?? []) {
+        if (bounty.status !== 'active') continue;
+        const bare = bounty.systemId.replace(/^.*:/, '');
+        const resolved = systemIds.has(bounty.systemId)
+            ? bounty.systemId
+            : bareSystemIds.get(bare);
+        if (!resolved) continue;
+        const live = resolveActiveSystemId(resolved, systems, missionBits) ?? resolved;
+        markers.set(live, 'storyline');
+    }
+
     return markers;
 }
 
@@ -266,9 +279,11 @@ export function getSystemMissionDetails(
     activeMissions: readonly ActiveMission[] | undefined,
     systems: readonly SystemData[],
     missionBits?: ReadonlySet<number> | readonly boolean[],
+    sandboxBounties?: readonly import("../nova_plugin/player_state").SandboxBountyContract[],
 ): string[] {
     const details: string[] = [];
-    if (!activeMissions || activeMissions.length === 0) {
+    const hasBounties = Boolean(sandboxBounties?.some(b => b.status === 'active'));
+    if ((!activeMissions || activeMissions.length === 0) && !hasBounties) {
         return details;
     }
 
@@ -285,7 +300,19 @@ export function getSystemMissionDetails(
     const systemIds = new Set(systems.map(s => s.id));
     const bareSystemIds = new Map(systems.map(s => [s.id.replace(/^.*:/, ''), s.id]));
 
-    for (const mission of activeMissions) {
+    for (const bounty of sandboxBounties ?? []) {
+        if (bounty.status !== 'active') continue;
+        const bare = bounty.systemId.replace(/^.*:/, '');
+        const resolved = systemIds.has(bounty.systemId)
+            ? bounty.systemId
+            : bareSystemIds.get(bare);
+        if (!resolved) continue;
+        const live = resolveActiveSystemId(resolved, systems, missionBits) ?? resolved;
+        if (live !== activeSystemId) continue;
+        details.push(`▲ [BOUNTY] ${bounty.targetName} (${bounty.shipName}) — ${bounty.reward.toLocaleString()} cr`);
+    }
+
+    for (const mission of activeMissions ?? []) {
         if (mission.state !== 'active') continue;
         let targetSystem = resolveMissionTargetSystem(
             mission, planetToSystem, systemIds, bareSystemIds);
@@ -576,9 +603,13 @@ export class SystemGraph {
     setMissionBits(missionBits?: ReadonlySet<number> | readonly boolean[], redraw = true) {
         this.missionBits = missionBits;
         this.routes = this.computeShortestPaths();
-        if (this.activeMissions) {
+        if (this.activeMissions || this.sandboxBounties) {
             this.missionMarkers = getMissionDestinationMarkers(
-                this.activeMissions, [...this.systems.values()], this.missionBits);
+                this.activeMissions,
+                [...this.systems.values()],
+                this.missionBits,
+                this.sandboxBounties,
+            );
         }
         if (this.territoryPoints.length > 0) {
             this.rebuildTerritory(false);
@@ -623,11 +654,21 @@ export class SystemGraph {
     }
 
     private activeMissions?: readonly ActiveMission[];
+    private sandboxBounties?: readonly import("../nova_plugin/player_state").SandboxBountyContract[];
 
-    setMissionMarkers(activeMissions?: readonly ActiveMission[], redraw = true) {
+    setMissionMarkers(
+        activeMissions?: readonly ActiveMission[],
+        redraw = true,
+        sandboxBounties?: readonly import("../nova_plugin/player_state").SandboxBountyContract[],
+    ) {
         this.activeMissions = activeMissions;
+        this.sandboxBounties = sandboxBounties;
         this.missionMarkers = getMissionDestinationMarkers(
-            activeMissions, [...this.systems.values()], this.missionBits);
+            activeMissions,
+            [...this.systems.values()],
+            this.missionBits,
+            sandboxBounties,
+        );
         if (redraw) {
             this.draw();
         }
@@ -1133,6 +1174,8 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
                     ? { ...playerState.legalRecords } : undefined,
                 activeMissions: playerState.activeMissions
                     ? [...playerState.activeMissions] : undefined,
+                sandboxBounties: playerState.sandboxBounties
+                    ? playerState.sandboxBounties.map(b => ({ ...b })) : undefined,
                 missionBits: playerState.missionBits
                     ? [...playerState.missionBits] : undefined,
             }
@@ -1147,7 +1190,11 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
         // while the map is open, and an unreadable bit list would make every
         // hidden storyline clone look visible.
         this.systemGraph?.setMissionBits(this.playerState?.missionBits, false);
-        this.systemGraph?.setMissionMarkers(this.playerState?.activeMissions, false);
+        this.systemGraph?.setMissionMarkers(
+            this.playerState?.activeMissions,
+            false,
+            this.playerState?.sandboxBounties,
+        );
         if (this.container.visible && this.selectedSystemId) {
             void this.renderPanel(this.selectedSystemId);
         }
@@ -1295,6 +1342,7 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
             this.playerState?.activeMissions,
             graph.getAllSystems(),
             this.playerState?.missionBits,
+            this.playerState?.sandboxBounties,
         );
 
         this.setPanelData(starmapPanelData({

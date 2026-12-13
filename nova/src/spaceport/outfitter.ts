@@ -666,7 +666,8 @@ export class Outfitter extends Menu<OutfitsState> {
         this.text.description.text = formatShopItemDescription(
             outfitTile.item.desc,
             outfitTile.item.id,
-            this.playerState?.gameMode === 'conquest',
+            this.playerState?.gameMode === 'conquest'
+                || this.playerState?.gameMode === 'sandbox',
         );
 
         // Set price text

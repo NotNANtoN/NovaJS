@@ -41,6 +41,10 @@ import {
     SurrenderRequestComponent,
     SurrenderOutcomeComponent,
 } from '../nova_plugin/surrender_plugin';
+import {
+    ContrabandResolutionRequestComponent,
+    ContrabandScanState,
+} from '../nova_plugin/sandbox_economy';
 import { Button } from './button';
 import {
     COMMS_LAYOUT,
@@ -90,6 +94,8 @@ export interface HailTarget {
     onDominate?: string;
     /** Set when the hailed ship is a përs; its LinkMission may be offered. */
     pers?: PersLinkInfo;
+    /** Set when a lawful patrol has flagged the pilot for contraband cargo in Sandbox mode. */
+    contrabandScan?: ContrabandScanState;
 }
 
 /**
@@ -334,6 +340,15 @@ export class Comms extends Menu<Entity> {
             this.buttons.assistance.setText('Attack Target');
             return;
         }
+        if (this.target?.contrabandScan?.active) {
+            const scan = this.target.contrabandScan;
+            this.message.text = `Customs channel open to ${name}.\n\n`
+                + `${scan.governmentName} Customs: "Our scanners detected ${scan.contrabandTons}t of illegal contraband in your hold! `
+                + `Pay the ${scan.fineAmount.toLocaleString()} cr fine and surrender the cargo, offer a ${scan.bribeAmount.toLocaleString()} cr bribe, or face enforcement!"`;
+            this.buttons.greetings.setText('Pay Fine');
+            this.buttons.assistance.setText('Offer Bribe');
+            return;
+        }
         const isHostile = Boolean(this.target?.hostile || this.relation() === 'enemy');
         if (isHostile) {
             this.message.text = `Channel open to hostile vessel ${name}.\n\nHostile Pilot: "Power down your shields and prepare to be boarded!"`;
@@ -363,6 +378,10 @@ export class Comms extends Menu<Entity> {
         }
         if (this.target?.isEscort) {
             this.orderFormUp();
+            return;
+        }
+        if (this.target?.contrabandScan?.active) {
+            this.submitContrabandResolution('pay_fine');
             return;
         }
         const isHostile = Boolean(this.target?.hostile || this.relation() === 'enemy');
@@ -564,6 +583,10 @@ export class Comms extends Menu<Entity> {
             this.orderAttackTarget();
             return;
         }
+        if (this.target?.contrabandScan?.active) {
+            this.submitContrabandResolution('bribe');
+            return;
+        }
         const isHostile = Boolean(this.target?.hostile || this.relation() === 'enemy');
         if (isHostile) {
             this.offerBribe();
@@ -604,6 +627,35 @@ export class Comms extends Menu<Entity> {
             this.pendingPrice = decision.price;
             this.buttons.assistance.setText('Accept Price');
         }
+    }
+
+    private submitContrabandResolution(action: 'pay_fine' | 'bribe') {
+        const scan = this.target?.contrabandScan;
+        const state = this.input?.components.get(PlayerStateComponent);
+        if (!scan?.active || !this.input || !state) {
+            return;
+        }
+        if (action === 'bribe' && (state.credits ?? 0) < scan.bribeAmount) {
+            this.message.text = `${this.message.text}\n\n${scan.governmentName} Customs: "That bribe doesn't even cover ${scan.bribeAmount.toLocaleString()} credits! Prepare for inspection!"`;
+            return;
+        }
+        const prevSeq = this.input.components.get(ContrabandResolutionRequestComponent)?.sequence ?? 0;
+        this.input.components.set(ContrabandResolutionRequestComponent, {
+            action,
+            patrolUuid: scan.patrolUuid,
+            sequence: Math.max(prevSeq, scan.sequence) + 1,
+        });
+        this.target = {
+            ...this.target!,
+            contrabandScan: { ...scan, active: false },
+        };
+        if (action === 'bribe') {
+            this.message.text = `${this.message.text}\n\n${scan.governmentName} Patrol: "Bribe transmitted (${scan.bribeAmount.toLocaleString()} cr). Move along before my wingman notices."`;
+        } else {
+            this.message.text = `${this.message.text}\n\n${scan.governmentName} Customs: "Fine processed (${scan.fineAmount.toLocaleString()} cr). Contraband seized. You are cleared to depart."`;
+        }
+        this.buttons.greetings.setText('Greetings');
+        this.buttons.assistance.setText('Request Assistance');
     }
 
     private priceSuffix(outcome: AssistanceOutcome, price: number): string {

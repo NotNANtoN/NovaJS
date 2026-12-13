@@ -15,6 +15,7 @@ import { AsteroidComponent } from "../nova_plugin/asteroid_plugin";
 import { DisabledComponent } from "../nova_plugin/disabled_plugin";
 import { GovtComponent } from "../nova_plugin/npc_components";
 import { ConquestBotComponent, isConquestMode, playerConquestFaction } from "../nova_plugin/conquest_config";
+import { SandboxBountyTargetComponent, bountyTargetDisplayLabel } from "../nova_plugin/sandbox_bounty";
 import { PlayerStateComponent } from "../nova_plugin/player_state";
 import { areWingmates } from "../nova_plugin/wing";
 import { HiredEscortComponent } from "../nova_plugin/escort_plugin";
@@ -305,6 +306,7 @@ const TargetEntityQuery = new Query([
     Optional(HiredEscortComponent),
     Optional(ConquestBotComponent),
     Optional(AsteroidComponent),
+    Optional(SandboxBountyTargetComponent),
 ] as const);
 
 const DrawTargetCornersSystem = new System({
@@ -341,13 +343,15 @@ const DrawTargetCornersSystem = new System({
         let callsign: string | undefined;
         const targetComponents = runQuery(TargetEntityQuery, target)[0];
         if (targetComponents) {
-            const [disabled, targetGovt, targetLock, targetPlayer, targetEscort, conquestBot, asteroid] = targetComponents;
+            const [disabled, targetGovt, targetLock, targetPlayer, targetEscort, conquestBot, asteroid, sandboxBounty] = targetComponents;
             const isWingmate = areWingmates(playerState, targetPlayer);
             if (asteroid) {
                 targetCorners.setStyle("neutral");
                 callsign = undefined;
             } else {
-            if (conquestBot) {
+            if (sandboxBounty) {
+                callsign = bountyTargetDisplayLabel(sandboxBounty);
+            } else if (conquestBot) {
                 const roleTag = conquestBot.garrison
                     ? 'FLEET'
                     : conquestBot.mode === 'gather'
@@ -359,6 +363,8 @@ const DrawTargetCornersSystem = new System({
             }
             if (disabled) {
                 targetCorners.setStyle("disabled");
+            } else if (sandboxBounty) {
+                targetCorners.setStyle("hostile");
             } else if (isWingmate) {
                 targetCorners.setStyle("friendly");
                 callsign = targetPlayer?.pilotName

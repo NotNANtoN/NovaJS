@@ -13,6 +13,9 @@ export interface TradeDisplayOffer {
     price: number;
     canBuy?: boolean;
     canSell?: boolean;
+    marketBadge?: string;
+    marketNote?: string;
+    isContraband?: boolean;
 }
 
 export interface TradeColumnText {
@@ -128,7 +131,10 @@ export function tradeOfferRows(
         commodities: visible.map((offer, index) => {
             const absoluteIndex = Math.max(0, start) + index;
             const marker = absoluteIndex === selected ? '▶ ' : '  ';
-            return `${marker}${displayCommodity(offer.commodity)}`;
+            const label = offer.marketBadge
+                ? `${offer.commodity} ${offer.marketBadge}`
+                : offer.commodity;
+            return `${marker}${displayCommodity(label)}`;
         }).join('\n'),
         held: visible.map(offer =>
             formatNumber(Math.max(
@@ -154,9 +160,13 @@ export function tradeSelectionText(
         : canBuy
             ? 'Buy only at this stellar'
             : 'Sell only at this stellar';
+    const headline = offer.marketBadge
+        ? `${offer.commodity} ${offer.marketBadge}`
+        : offer.commodity;
     return [
-        offer.commodity,
+        headline,
         `${price} · ${formatNumber(offer.price)} cr per ton`,
+        offer.marketNote,
         availability,
     ].filter((line): line is string => line !== undefined).join('\n');
 }

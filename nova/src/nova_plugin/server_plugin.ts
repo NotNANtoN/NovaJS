@@ -54,6 +54,7 @@ import {
 import { SystemIdResource } from './system_id_resource';
 import { variantIndexForCatalog } from './system_variants';
 import { captureSystemNpcState } from './system_state_tracker';
+import { parseRoomSystemId } from './sandbox_config';
 
 // Kept exported here for compatibility with code that used the original
 // server-plugin stub. The codec itself is browser-safe and lives with state.
@@ -472,44 +473,67 @@ export const ServerPlugin: Plugin = {
             });
         });
 
-        for (const systemId of (await gameData.ids).System) {
-            const systemRoom = multiRoom.join(systemId);
+        const knownSystemIds = new Set((await gameData.ids).System);
+        const boundRooms = new Set<string>();
+
+        const bindSystemRoom = (roomId: string, systemId: string) => {
+            if (boundRooms.has(roomId)) {
+                return;
+            }
+            boundRooms.add(roomId);
+            const systemRoom = multiRoom.join(roomId);
             systemRoom.peers.current.subscribe(async peers => {
                 // Delete systems that have no (non-server) peers.
                 const empty = [...peers].every(v => systemRoom.servers.value.has(v));
                 if (empty) {
-                    if (world.entities.has(systemId)) {
-                        log.info(`Closing empty system room: ${systemId}`);
-                        const systemEntity = world.entities.get(systemId);
-                        world.entities.delete(systemId);
+                    if (world.entities.has(roomId)) {
+                        log.info(`Closing empty system room: ${roomId}`);
+                        const systemEntity = world.entities.get(roomId);
+                        world.entities.delete(roomId);
                         const system = systemEntity?.components.get(SystemComponent);
                         if (system) {
                             try {
                                 await system.removeAllPlugins();
                             } catch (e) {
-                                log.warn(`Error cleaning up plugins for empty system ${systemId}:`, e);
+                                log.warn(`Error cleaning up plugins for empty system ${roomId}:`, e);
                             }
                         }
                     }
                 } else {
                     // Create the system if it doesn't exist yet.
-                    if (!world.entities.has(systemId)) {
+                    if (!world.entities.has(roomId)) {
                         const system = makeSystem(
                             systemId,
                             gameData,
                             playerStore,
                             compatibilityProfile ?? 'modern',
                         );
-                        world.entities.set(systemId, new Entity()
+                        world.entities.set(roomId, new Entity()
                             .addComponent(SystemComponent, system));
 
-                        log.info(`Spawned system room: ${systemId}`);
+                        log.info(`Spawned system room: ${roomId}`);
                         await system.addPlugin(multiplayer(systemRoom,
-                            message => `System ${systemId}: ${message}`));
+                            message => `System ${roomId}: ${message}`));
                         await system.addPlugin(ServerSystemPlugin);
                     }
                 }
             });
+        };
+
+        for (const systemId of knownSystemIds) {
+            bindSystemRoom(systemId, systemId);
         }
+
+        // Dynamically bind isolated Freelancer Sandbox rooms (`sandbox:<systemId>`)
+        // on demand when a Sandbox pilot enters a star system. Deferring via
+        // microtask avoids racing with MultiRoom's synchronous peer broadcast.
+        multiRoom.roomJoined.subscribe(({ room }) => {
+            const parsed = parseRoomSystemId(room);
+            if (parsed.gameMode === 'sandbox'
+                && knownSystemIds.has(parsed.systemId)
+                && !boundRooms.has(room)) {
+                queueMicrotask(() => bindSystemRoom(room, parsed.systemId));
+            }
+        });
     }
 }

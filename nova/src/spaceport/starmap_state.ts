@@ -1,4 +1,4 @@
-import type { ActiveMission } from '../nova_plugin/player_state';
+import type { ActiveMission, SandboxBountyContract } from '../nova_plugin/player_state';
 
 export interface StarmapViewState {
     centeredOnce: boolean;
@@ -12,6 +12,7 @@ export interface StarmapPlayerState {
     legalRecords?: Readonly<Record<string, number>>;
     exploredSystems?: readonly string[];
     activeMissions?: readonly ActiveMission[];
+    sandboxBounties?: readonly SandboxBountyContract[];
     missionBits?: readonly boolean[];
     gameMode?: 'story' | 'sandbox' | 'conquest';
 }

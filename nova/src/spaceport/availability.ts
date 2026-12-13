@@ -388,14 +388,79 @@ export function hasRequiredTechnology(
         || (planet.specialTech ?? []).includes(itemTechLevel);
 }
 
+export const SANDBOX_HEAVY_CAPITAL_COST = 4_000_000;
+export const SANDBOX_HEAVY_CAPITAL_KILLS = 5;
+export const SANDBOX_SUPER_CAPITAL_COST = 12_000_000;
+export const SANDBOX_SUPER_CAPITAL_KILLS = 25;
+export const SANDBOX_LEGAL_RESTRICTED_RECORD = -50;
+
+type AvailabilityPlayerState = Pick<PlayerState, 'missionBits' | 'gender' | 'exploredSystems'> &
+    Partial<Pick<
+        PlayerState,
+        'gameDate' | 'registered' | 'daysSinceRegistration' | 'gameMode' | 'kills' | 'legalRecords'
+    >>;
+
+type AvailabilityPlayerInput =
+    | AvailabilityPlayerState
+    | ReadonlySet<number>
+    | readonly boolean[];
+
+function asSandboxPlayerState(
+    input: AvailabilityPlayerInput,
+): AvailabilityPlayerState | undefined {
+    if (
+        input
+        && typeof input === 'object'
+        && 'gameMode' in input
+        && input.gameMode === 'sandbox'
+    ) {
+        return input;
+    }
+    return undefined;
+}
+
+/**
+ * In Freelancer Sandbox mode, storyline NCB and license/require locks are
+ * bypassed so players can freely acquire ships and outfits across all factions
+ * based on planet tech level, credits (checked at purchase), combat rating,
+ * and local legal standing.
+ */
+export function meetsSandboxStandingGates(
+    item: PurchaseData,
+    planet: PlanetData,
+    playerState: Partial<Pick<PlayerState, 'kills' | 'legalRecords'>>,
+): boolean {
+    const hullCost = item.cost ?? 0;
+    if (playerState.kills !== undefined) {
+        if (hullCost >= SANDBOX_SUPER_CAPITAL_COST && playerState.kills < SANDBOX_SUPER_CAPITAL_KILLS) {
+            return false;
+        }
+        if (hullCost >= SANDBOX_HEAVY_CAPITAL_COST && playerState.kills < SANDBOX_HEAVY_CAPITAL_KILLS) {
+            return false;
+        }
+    }
+    const govt = planet.government;
+    if (govt !== undefined && govt >= 128 && playerState.legalRecords) {
+        const record = playerState.legalRecords[`nova:${govt}`]
+            ?? playerState.legalRecords[String(govt)];
+        const isRestrictedMilitary = item.techLevel >= 6
+            || hullCost >= 500_000
+            || (item.price ?? 0) >= 250_000;
+        if (
+            record !== undefined
+            && record <= SANDBOX_LEGAL_RESTRICTED_RECORD
+            && isRestrictedMilitary
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
 export function isPurchaseAvailable(
     item: PurchaseData,
     planet: PlanetData,
-    playerStateOrMissionBits:
-        | (Pick<PlayerState, 'missionBits' | 'gender' | 'exploredSystems'> &
-            Partial<Pick<PlayerState, 'gameDate' | 'registered' | 'daysSinceRegistration' | 'gameMode'>>)
-        | ReadonlySet<number>
-        | readonly boolean[] = new Set(),
+    playerStateOrMissionBits: AvailabilityPlayerInput = new Set(),
     outfits?: ReadonlyMap<string, unknown>,
     contribute?: readonly number[],
 ): boolean {
@@ -424,6 +489,24 @@ export function isPurchaseAvailable(
     }
     if (!hasRequiredTechnology(item.techLevel, planet)) {
         return false;
+    }
+    const sandboxState = asSandboxPlayerState(playerStateOrMissionBits);
+    if (sandboxState) {
+        if (!meetsSandboxStandingGates(item, planet, sandboxState)) {
+            return false;
+        }
+        if (item.buyRandom !== undefined && item.buyRandom < 100
+            && sandboxState.gameDate !== undefined) {
+            const planetId = planet.id ?? '';
+            const itemId = item.id ?? '';
+            const sample = hashSample(
+                planetId + ":" + Math.floor(sandboxState.gameDate) + ":" + itemId,
+            );
+            if (sample >= item.buyRandom) {
+                return false;
+            }
+        }
+        return true;
     }
     if (!meetsPurchaseRequire(item, contribute)) {
         return false;
@@ -467,11 +550,7 @@ export function isPurchaseAvailable(
 export function isPurchaseUnlocked(
     item: PurchaseData,
     planet: PlanetData,
-    playerStateOrMissionBits:
-        | (Pick<PlayerState, 'missionBits' | 'gender' | 'exploredSystems'> &
-            Partial<Pick<PlayerState, 'gameDate' | 'registered' | 'daysSinceRegistration' | 'gameMode'>>)
-        | ReadonlySet<number>
-        | readonly boolean[] = new Set(),
+    playerStateOrMissionBits: AvailabilityPlayerInput = new Set(),
     outfits?: ReadonlyMap<string, unknown>,
     contribute?: readonly number[],
 ): boolean {
@@ -495,6 +574,10 @@ export function isPurchaseUnlocked(
     }
     if (!hasRequiredTechnology(item.techLevel, planet)) {
         return false;
+    }
+    const sandboxState = asSandboxPlayerState(playerStateOrMissionBits);
+    if (sandboxState) {
+        return meetsSandboxStandingGates(item, planet, sandboxState);
     }
     if (!meetsPurchaseRequire(item, contribute)) {
         return false;

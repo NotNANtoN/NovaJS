@@ -267,7 +267,8 @@ export class Shipyard extends Menu<Entity> {
         this.text.description.text = formatShopItemDescription(
             shipTile.item.desc,
             shipTile.item.id,
-            this.playerState?.gameMode === 'conquest',
+            this.playerState?.gameMode === 'conquest'
+                || this.playerState?.gameMode === 'sandbox',
         );
         this.text.price.text = formatPrice(
             Math.max(0, Math.floor(shipTile.item.cost)));
