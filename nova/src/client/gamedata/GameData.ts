@@ -195,7 +195,7 @@ export class GameData implements GameDataInterface {
                 try {
                     const headRes = await fetch(url, { method: 'HEAD' });
                     const serverEtag = headRes.headers.get('ETag');
-                    if (headRes.ok && serverEtag && serverEtag === cached.etag) {
+                    if ((headRes.ok || headRes.status === 304) && serverEtag && serverEtag === cached.etag) {
                         return { data: cached.data, etag: cached.etag };
                     }
                 } catch {

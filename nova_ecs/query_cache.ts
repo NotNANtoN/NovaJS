@@ -178,7 +178,7 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
             this.entities.clear();
             this.entityResults.clear();
             this.resources.clear();
-            this.wrappedResult.length = 0;
+            this.wrappedResult = [];
             this.childEntries = undefined;
             this.resultValid = false;
         };

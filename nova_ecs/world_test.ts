@@ -1639,4 +1639,75 @@ describe('world', () => {
         world.removeSystem(sysB);
         expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
     });
+
+    it('does not crash when a system removes itself mid-step across multiple entities', () => {
+        world.step();
+        const baselineEntitySubs = world.entities.events.setAlways.subscriberCount;
+
+        const visited: number[] = [];
+        const selfRemovingSystem = new System({
+            name: 'SelfRemovingSystem',
+            args: [FOO_COMPONENT, GetWorld] as const,
+            step: (foo, w) => {
+                visited.push(foo.x);
+                if (visited.length === 1) {
+                    w.removeSystem(selfRemovingSystem);
+                }
+            },
+        });
+
+        world.entities.set('e1', new Entity().addComponent(FOO_COMPONENT, { x: 10 }));
+        world.entities.set('e2', new Entity().addComponent(FOO_COMPONENT, { x: 20 }));
+        world.addSystem(selfRemovingSystem);
+
+        expect(() => world.step()).not.toThrow();
+        expect(visited.length).toBe(2);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+
+        // System no longer runs on subsequent steps.
+        world.step();
+        expect(visited.length).toBe(2);
+    });
+
+    it('cleans up and preserves Optional(subQuery) listeners when systems are removed', () => {
+        world.step();
+        const baselineEntitySubs = world.entities.events.setAlways.subscriberCount;
+
+        const subQuery = new Query([FOO_COMPONENT] as const, 'OptionalSubQuery');
+        const seenB: number[] = [];
+        const sysA = new System({
+            name: 'OptionalSubQuerySysA',
+            args: [SingletonComponent, Optional(subQuery)] as const,
+            step: () => { },
+        });
+        const sysB = new System({
+            name: 'OptionalSubQuerySysB',
+            args: [SingletonComponent, Optional(subQuery)] as const,
+            step: (_s, rows) => {
+                for (const [foo] of rows ?? []) {
+                    seenB.push(foo.x);
+                }
+            },
+        });
+
+        world.entities.set('e1', new Entity().addComponent(FOO_COMPONENT, { x: 1 }));
+        world.addSystem(sysA);
+        world.addSystem(sysB);
+        world.step();
+        expect(seenB).toEqual([1]);
+        // sysA.query + sysB.query + subQuery = 3 entries
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs + 3);
+
+        // Removing sysA must evict sysA.query while keeping subQuery alive for sysB.
+        world.removeSystem(sysA);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs + 2);
+
+        world.entities.set('e2', new Entity().addComponent(FOO_COMPONENT, { x: 2 }));
+        world.step();
+        expect(seenB).toEqual([1, 1, 2]);
+
+        // Removing sysB must evict both sysB.query and subQuery with no leaked listeners.
+        world.removeSystem(sysB);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+    });
 });

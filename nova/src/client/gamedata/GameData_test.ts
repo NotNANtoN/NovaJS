@@ -296,25 +296,55 @@ describe('GameData metadata preload and retries', () => {
         expect(calls).toEqual([{ url: '/preloadData.json', method: 'HEAD' }]);
     });
 
+    it('reuses cached preload payload when HEAD returns HTTP 304 with matching ETag', async () => {
+        idbRecords.set('/preloadData.json', {
+            url: '/preloadData.json',
+            etag: '"v2"',
+            data: { Ship: { cached304: true } },
+            timestamp: 1,
+        });
+
+        const calls: Array<{ url: string; method: string }> = [];
+        Object.defineProperty(globalThis, 'fetch', {
+            configurable: true,
+            value: async (input: string, init?: RequestInit) => {
+                const method = init?.method ?? 'GET';
+                calls.push({ url: input, method });
+                return new Response(null, { status: 304, headers: { ETag: '"v2"' } });
+            },
+        });
+
+        const shipGettable = { gotten: {} as Record<string, unknown> };
+        const instance = Object.assign(Object.create(GameDataClass.prototype), {
+            data: { Ship: shipGettable },
+        }) as unknown as { preload(): Promise<Record<string, unknown>> };
+
+        const result = await instance.preload();
+        expect(result).toEqual({ Ship: { cached304: true } });
+        expect(shipGettable.gotten).toEqual({ cached304: true });
+        expect(calls).toEqual([{ url: '/preloadData.json', method: 'HEAD' }]);
+    });
+
     it('does not retry 404 or other non-retryable 4xx responses in fetchMetadataWithEtag', async () => {
         const harness = Object.create(GameDataClass.prototype) as unknown as {
             fetchMetadataWithEtag(url: string, maxRetries?: number, delayMs?: number): Promise<{ data: unknown; etag: string | null }>;
         };
 
         for (const status of [400, 403, 404]) {
-            let fetchCount = 0;
+            idbRecords.clear();
+            const methods: string[] = [];
             Object.defineProperty(globalThis, 'fetch', {
                 configurable: true,
-                value: async () => {
-                    fetchCount++;
+                value: async (_input: string, init?: RequestInit) => {
+                    methods.push(init?.method ?? 'GET');
                     return new Response('missing', { status, statusText: 'Client Error' });
                 },
             });
 
             await expectAsync(
-                harness.fetchMetadataWithEtag('/missing.json', 4, 1),
-            ).toBeRejectedWithError(`Failed to load metadata /missing.json: ${status} Client Error`);
-            expect(fetchCount).toBe(1);
+                harness.fetchMetadataWithEtag(`/missing-${status}.json`, 4, 1),
+            ).toBeRejectedWithError(`Failed to load metadata /missing-${status}.json: ${status} Client Error`);
+            expect(methods).toEqual(['GET']);
         }
     });
 
@@ -324,24 +354,25 @@ describe('GameData metadata preload and retries', () => {
         };
 
         for (const status of [408, 429, 503]) {
-            let fetchCount = 0;
+            idbRecords.clear();
+            const methods: string[] = [];
             Object.defineProperty(globalThis, 'fetch', {
                 configurable: true,
-                value: async () => {
-                    fetchCount++;
-                    if (fetchCount === 1) {
+                value: async (_input: string, init?: RequestInit) => {
+                    methods.push(init?.method ?? 'GET');
+                    if (methods.length === 1) {
                         return new Response('retry later', { status, statusText: 'Transient' });
                     }
-                    return new Response(JSON.stringify({ ok: true }), {
+                    return new Response(JSON.stringify({ ok: true, status }), {
                         status: 200,
-                        headers: { ETag: '"ok"' },
+                        headers: { ETag: `"ok-${status}"` },
                     });
                 },
             });
 
-            const res = await harness.fetchMetadataWithEtag('/transient.json', 3, 1);
-            expect(fetchCount).toBe(2);
-            expect(res).toEqual({ data: { ok: true }, etag: '"ok"' });
+            const res = await harness.fetchMetadataWithEtag(`/transient-${status}.json`, 3, 1);
+            expect(methods).toEqual(['GET', 'GET']);
+            expect(res).toEqual({ data: { ok: true, status }, etag: `"ok-${status}"` });
         }
     });
 });

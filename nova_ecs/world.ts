@@ -352,13 +352,28 @@ export class World {
         return this;
     }
 
+    private collectQueriesFromArg(arg: ArgTypes, out: Set<Query>) {
+        if (arg instanceof Query) {
+            this.collectQueries(arg, out);
+        } else if (arg instanceof ArgModifier) {
+            const modifier = arg as UnknownArgModifier;
+            if (modifier.optionalValue !== undefined) {
+                this.collectQueriesFromArg(modifier.optionalValue, out);
+            } else {
+                for (const subArg of modifier.query.args) {
+                    this.collectQueriesFromArg(subArg, out);
+                }
+            }
+        }
+    }
+
     private collectQueries(query: Query, out: Set<Query>) {
         if (out.has(query)) {
             return;
         }
         out.add(query);
-        for (const subQuery of query.queries) {
-            this.collectQueries(subQuery, out);
+        for (const arg of query.args) {
+            this.collectQueriesFromArg(arg, out);
         }
     }
 

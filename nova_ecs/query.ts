@@ -162,8 +162,25 @@ export class Query<QueryArgs extends readonly ArgTypes[]
         this.allResources = allResources;
         this.hasEventArg = hasEventArg;
 
-        this.queries = [...(this.args.filter(
-            (a): a is Query => (a instanceof Query)))];
+        const nestedQueries = new Set<Query>();
+        const collectArgQueries = (arg: ArgTypes) => {
+            if (arg instanceof Query) {
+                nestedQueries.add(arg);
+            } else if (arg instanceof ArgModifier) {
+                const modifier = arg as UnknownArgModifier;
+                if (modifier.optionalValue !== undefined) {
+                    collectArgQueries(modifier.optionalValue);
+                } else {
+                    for (const subArg of modifier.query.args) {
+                        collectArgQueries(subArg);
+                    }
+                }
+            }
+        };
+        for (const arg of this.args) {
+            collectArgQueries(arg);
+        }
+        this.queries = [...nestedQueries];
 
         this.componentsBinSet = BinSetC.of(this.components);
     }
