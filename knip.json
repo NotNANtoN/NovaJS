@@ -25,7 +25,6 @@
   ],
   "ignore": [
     "dist/**",
-    "nova_wasm/**",
     "nova_ecs/demo/**",
     "novaparse/test/**"
   ]
