@@ -1,6 +1,5 @@
 import 'jasmine';
 import * as SAT from 'sat';
-import RBush from 'rbush';
 import { Entity } from 'nova_ecs/entity';
 import { World } from 'nova_ecs/world';
 import { Position } from 'nova_ecs/datatypes/position';
@@ -30,7 +29,7 @@ import {
     CompositeHull,
     HitboxHullComponent,
     HurtboxHullComponent,
-    RBushResource,
+    MovementStartsResource,
     recordSpawnMovementStart,
     UpdateHitboxHullSystem,
     UpdateHurtboxHullSystem,
@@ -77,7 +76,7 @@ async function combatWorld(platform: 'node' | 'browser', targetY: number,
     options: { viewDelayMs?: number, historyY?: number } = {}) {
     const world = new World(`combat-${platform}`);
     world.resources.set(PlatformResource, platform);
-    world.resources.set(RBushResource, new RBush());
+    world.resources.set(MovementStartsResource, new Map());
     world.resources.set(TimeResource, { time: 1000, frame: 1, delta_s: 0.1, delta_ms: 100 });
     await world.addPlugin(DeltaPlugin);
     await world.addPlugin(FireSyncPlugin);

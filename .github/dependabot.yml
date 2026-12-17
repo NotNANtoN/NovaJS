@@ -15,8 +15,3 @@ updates:
     target-branch: "main"
     schedule:
       interval: "weekly"
-  - package-ecosystem: "cargo"
-    directory: "/nova_wasm"
-    target-branch: "main"
-    schedule:
-      interval: "weekly"

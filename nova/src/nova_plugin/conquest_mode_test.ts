@@ -79,11 +79,8 @@ import {
 import { classifyOutfitCategory, formatShopItemDescription, isPurchaseAvailable } from '../spaceport/availability';
 import { isDraft } from 'immer';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
-import {
-    init as initNovaWasm,
-    sweptCirclePolygonTime,
-    sweptPolygonPolygonTime,
-} from '../../../nova_wasm';
+import * as SAT from 'sat';
+import { sweptHullTime } from './swept_collision';
 import { computeBoardingCaptureChance } from './boarding_plugin';
 import { computeShipDeathShockwave } from './ship_death_blast';
 import { AppliedDamageEvent, DeathPlugin } from './death_plugin';
@@ -678,12 +675,13 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
         expect(nearbyNpc.components.get(ShieldComponent)!.current).toBeLessThan(120);
     });
 
-    it('bypasses Immer Proxy drafts on MovementStateComponent and runs Rust/Wasm swept collision kernels', async () => {
-        await initNovaWasm();
-        const poly = new Float32Array([-10, -10, 10, -10, 10, 10, -10, 10]);
-        const tCircle = sweptCirclePolygonTime(-50, 0, 10, poly, 0, 0, 100, 0);
+    it('bypasses Immer Proxy drafts on MovementStateComponent and runs pure-TS swept collision geometry', async () => {
+        const polyA = new SAT.Box(new SAT.Vector(40, -10), 20, 20).toPolygon();
+        const polyB = new SAT.Box(new SAT.Vector(-10, -10), 20, 20).toPolygon();
+        const circle = new SAT.Circle(new SAT.Vector(50, 0), 10);
+        const tCircle = sweptHullTime([circle], [polyB], { x: 100, y: 0 }, { x: 0, y: 0 });
         expect(tCircle).toBeCloseTo(0.3, 4);
-        const tPoly = sweptPolygonPolygonTime(poly, -50, 0, poly, 0, 0, 100, 0);
+        const tPoly = sweptHullTime([polyA], [polyB], { x: 100, y: 0 }, { x: 0, y: 0 });
         expect(tPoly).toBeCloseTo(0.3, 4);
 
         const world = new World();

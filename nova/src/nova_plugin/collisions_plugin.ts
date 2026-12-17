@@ -1,10 +1,8 @@
-import { isDraft } from 'immer';
 import { Animation } from "novadatainterface/Animation";
 import { GameDataInterface } from "novadatainterface/GameDataInterface";
-import { Emit, EmitNow, UUID } from "nova_ecs/arg_types";
+import { EmitNow, UUID, Entities } from "nova_ecs/arg_types";
 import { Component } from "nova_ecs/component";
 import { Angle } from "nova_ecs/datatypes/angle";
-import { Vector } from "nova_ecs/datatypes/vector";
 import { Optional } from "nova_ecs/optional";
 import { Plugin } from "nova_ecs/plugin";
 import { MovementState, MovementStateComponent, MovementSystem, RemoteMovementPresentationSystem, RemoteMovementPresentationComponent } from "nova_ecs/plugins/movement_plugin";
@@ -17,15 +15,12 @@ import { Query } from "nova_ecs/query";
 import { Resource } from "nova_ecs/resource";
 import { System } from "nova_ecs/system";
 import { SingletonComponent } from "nova_ecs/world";
-import { WasmAabbBroadphase } from "nova_ecs/wasm_kernels";
-import { init as initNovaWasm, isInitialized as isNovaWasmInitialized, satBatch } from "../../../nova_wasm";
-import RBush, { BBox } from "rbush";
+import { AabbBroadphase } from "nova_ecs/spatial_kernels";
 import * as SAT from "sat";
 import { getFrameFromMovement } from "../util/get_frame_and_angle";
 import { AnimationComponent } from "./animation_plugin";
 import { CollisionEvent, CollisionHitter, CollisionHitterComponent, CollisionVulnerability, CollisionVulnerabilityComponent } from "./collision_interaction";
 import { GameDataResource } from "./game_data_resource";
-import { Entities } from "nova_ecs/arg_types";
 import { CommunicatorResource, MultiplayerData, MultiplayerPhase } from "nova_ecs/plugins/multiplayer_plugin";
 import { parseLoggedShotEntityId } from "./fire_sync";
 import { OwnerComponent } from "./fire_weapon_plugin";
@@ -34,137 +29,11 @@ import { LAG_COMPENSATION_SEARCH_MARGIN, LagCompensationComponent, rewindOffset 
 
 type Shape = SAT.Polygon | SAT.Circle;
 
-interface PolygonBatchGeometry {
-    polygons: SAT.Polygon[];
-    vertices: Float32Array;
-    offsets: Uint32Array;
-}
-
-const polygonBatchGeometry = new WeakMap<Hull, PolygonBatchGeometry>();
-
-function getPolygonBatchGeometry(hull: Hull): PolygonBatchGeometry | undefined {
-    if (!hull.shapes.every(shape => shape instanceof SAT.Polygon)) {
-        return undefined;
-    }
-
-    const polygons = hull.shapes as SAT.Polygon[];
-    const cached = polygonBatchGeometry.get(hull);
-    if (cached &&
-        cached.polygons.length === polygons.length &&
-        cached.polygons.every((polygon, index) => polygon === polygons[index])) {
-        return cached;
-    }
-
-    const vertices: number[] = [];
-    const offsets = [0];
-    for (const polygon of polygons) {
-        for (const point of polygon.points) {
-            vertices.push(point.x, point.y);
-        }
-        offsets.push(vertices.length);
-    }
-
-    const geometry = {
-        // Copy the collection: a WeakMap does not make its values weak, and
-        // hull.shapes can be a revocable draft array on a long-lived hull.
-        polygons: [...polygons],
-        vertices: new Float32Array(vertices),
-        offsets: new Uint32Array(offsets),
-    };
-    if (!isDraft(hull) && !polygons.some(polygon => isDraft(polygon))) {
-        polygonBatchGeometry.set(hull, geometry);
-    }
-    return geometry;
-}
-
-const pairIndicesCache = new Map<number, Uint32Array>();
-
-function getPairIndices(aCount: number, bCount: number): Uint32Array {
-    const key = (aCount << 12) | bCount;
-    let pairs = pairIndicesCache.get(key);
-    if (!pairs) {
-        pairs = new Uint32Array(aCount * bCount * 2);
-        for (let a = 0; a < aCount; a++) {
-            for (let b = 0; b < bCount; b++) {
-                const pairIndex = (a * bCount + b) * 2;
-                pairs[pairIndex] = a;
-                pairs[pairIndex + 1] = b;
-            }
-        }
-        if (pairIndicesCache.size < 256) {
-            pairIndicesCache.set(key, pairs);
-        }
-    }
-    return pairs;
-}
-
-let satScratchPosA = new Float32Array(32);
-let satScratchRotA = new Float32Array(16);
-let satScratchPosB = new Float32Array(32);
-let satScratchRotB = new Float32Array(16);
-
-// Below this many shape-pair tests, the WASM call overhead (boundary crossing)
-// exceeds the cost of the JS SAT tests.
-const RUST_SAT_MIN_PAIRS = 4;
-
-function rustPolygonCollision(hull: Hull, other: Hull): boolean | undefined {
-    if (!isNovaWasmInitialized()
-        || hull.shapes.length * other.shapes.length < RUST_SAT_MIN_PAIRS) {
-        return undefined;
-    }
-
-    const geometry = getPolygonBatchGeometry(hull);
-    const otherGeometry = getPolygonBatchGeometry(other);
-    if (!geometry || !otherGeometry) {
-        return undefined;
-    }
-
-    const lenA = geometry.polygons.length;
-    const lenB = otherGeometry.polygons.length;
-    if (satScratchRotA.length < lenA) {
-        satScratchPosA = new Float32Array(lenA * 2);
-        satScratchRotA = new Float32Array(lenA);
-    }
-    if (satScratchRotB.length < lenB) {
-        satScratchPosB = new Float32Array(lenB * 2);
-        satScratchRotB = new Float32Array(lenB);
-    }
-    const positions = satScratchPosA.subarray(0, lenA * 2);
-    const rotations = satScratchRotA.subarray(0, lenA);
-    for (let i = 0; i < lenA; i++) {
-        positions[i * 2] = geometry.polygons[i].pos.x;
-        positions[i * 2 + 1] = geometry.polygons[i].pos.y;
-        rotations[i] = geometry.polygons[i].angle;
-    }
-
-    const otherPositions = satScratchPosB.subarray(0, lenB * 2);
-    const otherRotations = satScratchRotB.subarray(0, lenB);
-    for (let i = 0; i < lenB; i++) {
-        otherPositions[i * 2] = otherGeometry.polygons[i].pos.x;
-        otherPositions[i * 2 + 1] = otherGeometry.polygons[i].pos.y;
-        otherRotations[i] = otherGeometry.polygons[i].angle;
-    }
-
-    try {
-        const results = satBatch(
-            geometry.vertices,
-            geometry.offsets,
-            positions,
-            rotations,
-            otherGeometry.vertices,
-            otherGeometry.offsets,
-            otherPositions,
-            otherRotations,
-            getPairIndices(lenA, lenB),
-        );
-        for (let i = 0; i < results.length; i++) {
-            if (results[i] !== 0) return true;
-        }
-        return false;
-    } catch (_error) {
-        // A failed WASM call must not disable the existing JS collision path.
-        return undefined;
-    }
+export interface BBox {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
 }
 
 export abstract class Hull {
@@ -174,11 +43,6 @@ export abstract class Hull {
     abstract readonly bbox: BBox;
 
     collides(other: Hull) {
-        const rustResult = rustPolygonCollision(this, other);
-        if (rustResult !== undefined) {
-            return rustResult;
-        }
-
         for (const shape of this.shapes) {
             for (const otherShape of other.shapes) {
                 if (shape instanceof SAT.Polygon) {
@@ -383,12 +247,12 @@ const HitboxHullProvider = ProvideAsync({
     factory: hullFromAnimation,
 });
 
-enum RBushEntryType {
+enum ColliderEntryType {
     hurtbox,
     hitbox,
 }
 
-type RBushBaseEntry = BBox & {
+type ColliderBaseEntry = BBox & {
     uuid: string,
     hull: Hull,
     displacement: { x: number, y: number },
@@ -398,42 +262,25 @@ type RBushBaseEntry = BBox & {
     viewDelayMs?: number,
 };
 
-type RBushHurtboxEntry = RBushBaseEntry & {
-    type: RBushEntryType.hurtbox,
+type HurtboxEntry = ColliderBaseEntry & {
+    type: ColliderEntryType.hurtbox,
     hitter: CollisionHitter,
 };
 
-type RBushHitboxEntry = RBushBaseEntry & {
-    type: RBushEntryType.hitbox,
+type HitboxEntry = ColliderBaseEntry & {
+    type: ColliderEntryType.hitbox,
     vulnerability: CollisionVulnerability,
 };
 
-type RBushEntry = RBushHurtboxEntry | RBushHitboxEntry;
-
-interface MovementStartStore {
-    indexById: Map<string, number>;
-    coords: Float64Array;
-    count: number;
+export interface MovementStart {
+    x: number;
+    y: number;
 }
 
-export const RBushResource = new Resource<RBush<RBushEntry>>("RBushResource");
-const movementStarts = new WeakMap<RBush<RBushEntry>, MovementStartStore>();
-const spawnedMovementStarts = new WeakMap<object, { x: number, y: number }>();
-const wasmBroadphase = new WasmAabbBroadphase(256, 256, 4096);
+export const MovementStartsResource = new Resource<Map<string, MovementStart>>("MovementStartsResource");
+const spawnedMovementStarts = new WeakMap<object, MovementStart>();
+const aabbBroadphase = new AabbBroadphase(256, 256, 4096);
 const ZERO_VEC = { x: 0, y: 0 };
-
-function getMovementStartStore(tree: RBush<RBushEntry>): MovementStartStore {
-    let store = movementStarts.get(tree);
-    if (!store) {
-        store = {
-            indexById: new Map(),
-            coords: new Float64Array(512),
-            count: 0,
-        };
-        movementStarts.set(tree, store);
-    }
-    return store;
-}
 
 /**
  * Records the initial muzzle position for an entity spawned (and potentially
@@ -450,33 +297,22 @@ export function recordSpawnMovementStart(
 
 export const CaptureCollisionMovementSystem = new System({
     name: 'CaptureCollisionMovementSystem',
-    args: [RBushResource, TimeResource, new Query([
+    args: [MovementStartsResource, TimeResource, new Query([
         UUID, MovementStateComponent, Optional(RemoteMovementPresentationComponent),
     ] as const), SingletonComponent] as const,
     after: [TimeSystem],
     before: [MovementSystem],
-    step(tree, time, movements) {
-        const store = getMovementStartStore(tree);
-        store.indexById.clear();
-        store.count = 0;
+    step(starts, time, movements) {
+        starts.clear();
         // Never join separate ticks, pauses, or observer snapshot corrections.
         if (Number.isFinite(time.delta_s) && time.delta_s > 0) {
             const len = movements.length;
-            if (store.coords.length < len * 2) {
-                store.coords = new Float64Array(Math.max(len * 4, 512));
-            }
-            const coords = store.coords;
-            let count = 0;
             for (let i = 0; i < len; i++) {
                 const row = movements[i];
                 if (row[2]) continue; // skip RemoteMovementPresentation
-                store.indexById.set(row[0], count);
                 const pos = row[1].position;
-                coords[count * 2] = pos.x;
-                coords[count * 2 + 1] = pos.y;
-                count++;
+                starts.set(row[0], { x: pos.x, y: pos.y });
             }
-            store.count = count;
         }
     },
 });
@@ -582,31 +418,27 @@ export const CollisionSystem = new System({
     name: "CollisionSystem",
     after: [UpdateHitboxHullSystem, UpdateHurtboxHullSystem],
     before: [MultiplayerPhase],
-    args: [RBushResource,
+    args: [MovementStartsResource,
         new Query([HitboxHullComponent, UUID, CollisionVulnerabilityComponent, Optional(MovementStateComponent)] as const),
         new Query([HurtboxHullComponent, UUID, CollisionHitterComponent, Optional(ProjectileComponent), Optional(MovementStateComponent),
             Optional(LagCompensationComponent)] as const),
         EmitNow, Optional(TimeResource), Entities, SingletonComponent,
         Optional(PlatformResource), Optional(CommunicatorResource)] as const,
-    step(rbush, hitboxColliders, hurtboxColliders, emitNow, time, entities, _singleton, platform, communicator) {
-        const starts = movementStarts.get(rbush);
+    step(starts, hitboxColliders, hurtboxColliders, emitNow, time, entities, _singleton, platform, communicator) {
         const hitCount = hitboxColliders.length;
         const hurtCount = hurtboxColliders.length;
         if (hitCount === 0 || hurtCount === 0) {
-            if (starts) {
-                starts.indexById.clear();
-                starts.count = 0;
-            }
+            starts.clear();
             return;
         }
 
         const maxPairs = Math.max(4096, Math.min(65536, hitCount * hurtCount));
-        wasmBroadphase.ensureCapacity(hitCount, hurtCount, maxPairs);
-        const hitAabbs = wasmBroadphase.hitAabbs;
-        const hurtAabbs = wasmBroadphase.hurtAabbs;
+        aabbBroadphase.ensureCapacity(hitCount, hurtCount, maxPairs);
+        const hitAabbs = aabbBroadphase.hitAabbs;
+        const hurtAabbs = aabbBroadphase.hurtAabbs;
 
-        const hitboxEntries: RBushHitboxEntry[] = new Array(hitCount);
-        const hurtboxEntries: RBushHurtboxEntry[] = new Array(hurtCount);
+        const hitboxEntries: HitboxEntry[] = new Array(hitCount);
+        const hurtboxEntries: HurtboxEntry[] = new Array(hurtCount);
 
         function resolveDisplacement(
             uuid: string,
@@ -615,10 +447,10 @@ export const CollisionSystem = new System({
             if (!movement) return ZERO_VEC;
             let sx: number;
             let sy: number;
-            const startIdx = starts?.indexById.get(uuid);
-            if (startIdx !== undefined) {
-                sx = starts!.coords[startIdx * 2];
-                sy = starts!.coords[startIdx * 2 + 1];
+            const start = starts.get(uuid);
+            if (start !== undefined) {
+                sx = start.x;
+                sy = start.y;
             } else {
                 const entity = entities.get(uuid);
                 const spawned = entity ? spawnedMovementStarts.get(entity) : undefined;
@@ -654,7 +486,7 @@ export const CollisionSystem = new System({
             hitAabbs[off + 3] = maxY + 0.5;
             hitboxEntries[i] = {
                 minX, minY, maxX, maxY,
-                uuid, hull, type: RBushEntryType.hitbox,
+                uuid, hull, type: ColliderEntryType.hitbox,
                 displacement,
                 projectile: false,
                 position: movement ? movement.position : hull.pos,
@@ -686,7 +518,7 @@ export const CollisionSystem = new System({
             hurtAabbs[off + 3] = maxY + 0.5;
             hurtboxEntries[i] = {
                 minX, minY, maxX, maxY,
-                uuid, hull, type: RBushEntryType.hurtbox,
+                uuid, hull, type: ColliderEntryType.hurtbox,
                 displacement,
                 projectile: isProj,
                 position: movement ? movement.position : hull.pos,
@@ -695,18 +527,15 @@ export const CollisionSystem = new System({
             };
         }
 
-        if (starts) {
-            starts.indexById.clear();
-            starts.count = 0;
-        }
+        starts.clear();
 
-        const pairCount = wasmBroadphase.run(hitCount, hurtCount);
+        const pairCount = aabbBroadphase.run(hitCount, hurtCount);
         if (pairCount === 0) {
             return;
         }
 
-        const outPairs = wasmBroadphase.outPairs;
-        const contacts: { entry: RBushHurtboxEntry, other: RBushHitboxEntry, time: number }[] = [];
+        const outPairs = aabbBroadphase.outPairs;
+        const contacts: { entry: HurtboxEntry, other: HitboxEntry, time: number }[] = [];
 
         // Cache per-hurtbox projectile metadata across multiple overlapping hitboxes.
         let lastHurtIdx = -1;
@@ -877,10 +706,7 @@ export const CollisionSystem = new System({
 export const CollisionsPlugin: Plugin = {
     name: 'CollisionsPlugin',
     build(world) {
-        void initNovaWasm().catch(() => {
-            // CollisionSystem retains the SAT.js fallback if WASM is unavailable.
-        });
-        world.resources.set(RBushResource, new RBush());
+        world.resources.set(MovementStartsResource, new Map());
 
         world.addSystem(HitboxHullProvider);
 

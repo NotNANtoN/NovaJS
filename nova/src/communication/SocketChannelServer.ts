@@ -8,11 +8,9 @@ import {
     BinaryPacketSession,
     decodeFastBinaryPacket,
     isBinaryPacket,
-    isUnreliableDatagramCandidate,
     tryEncodeFastBinaryPacket,
 } from "./binary_packet";
 import { ChannelServer, MessageWithSourceType } from "./Channel";
-import { UnreliableDatagramServer } from "./datagram_channel";
 import { SocketMessage } from "./SocketMessage";
 
 const MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
@@ -37,14 +35,12 @@ export class SocketChannelServer implements ChannelServer {
     // Send a ping if a packet hasn't been received in this long
     // If the ping doesn't get back in this much time, disconnect them.
     readonly timeout: number;
-    private datagram?: UnreliableDatagramServer;
 
-    constructor({ server, warn, wss, timeout, datagram }: {
+    constructor({ server, warn, wss, timeout }: {
         server?: http.Server | https.Server,
         warn?: ((m: string) => void),
         wss?: WebSocketServer,
         timeout?: number,
-        datagram?: UnreliableDatagramServer,
     }) {
 
         if (warn) {
@@ -71,24 +67,7 @@ export class SocketChannelServer implements ChannelServer {
             this.timeout = 30000;
         }
 
-        if (datagram) {
-            this.setDatagramServer(datagram);
-        }
         this.wss.on("connection", this.onConnect.bind(this));
-    }
-
-    setDatagramServer(datagram: UnreliableDatagramServer | undefined) {
-        if (this.datagram && this.datagram !== datagram) {
-            this.datagram.onDatagram = undefined;
-        }
-        this.datagram = datagram;
-        if (this.datagram) {
-            this.datagram.onDatagram = (clientId, payload) => {
-                if (this.clientMap.has(clientId)) {
-                    this.handleMessageFromClient(clientId, payload);
-                }
-            };
-        }
     }
 
     get clients() {
@@ -103,12 +82,6 @@ export class SocketChannelServer implements ChannelServer {
             this.warn(`No such client ${destination}`);
         } else if (client.socket.readyState === WebSocket.OPEN) {
             const encoded = SocketMessage.encode(socketMessage);
-            if (this.datagram?.isOpen(destination) && isUnreliableDatagramCandidate(encoded)) {
-                const datagramBinary = tryEncodeFastBinaryPacket(encoded);
-                if (datagramBinary && this.datagram.send(destination, datagramBinary)) {
-                    return true;
-                }
-            }
             const binary = tryEncodeFastBinaryPacket(encoded, client.binarySession);
             client.socket.send(binary ?? JSON.stringify(encoded));
             return true;
@@ -263,7 +236,6 @@ export class SocketChannelServer implements ChannelServer {
         }
 
         client.socket.removeAllListeners();
-        this.datagram?.removeClient?.(clientUUID);
         this.clientMap.delete(clientUUID);
         this.clientDisconnect.next(clientUUID);
     }

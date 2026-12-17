@@ -51,6 +51,7 @@ import { FIXED_TIME_STEP_MS, TimePlugin, TimeResource } from 'nova_ecs/plugins/t
 import { CommunicatorMessage, MessageType } from '../nova/src/communication/CommunicatorMessage';
 import { SocketMessage } from '../nova/src/communication/SocketMessage';
 import {
+    BinaryPacketSession,
     decodeFastBinaryPacket,
     tryEncodeFastBinaryPacket,
 } from '../nova/src/communication/binary_packet';
@@ -731,6 +732,8 @@ async function benchMultiplayerDeltaAndWireBytes() {
     const stepSamples: number[] = new Array(TICKS);
     const encodeSamples: number[] = [];
     const decodeSamples: number[] = [];
+    const txSessions = new Map<string, BinaryPacketSession>();
+    const rxSessions = new Map<string, BinaryPacketSession>();
     let totalWireBytes = 0;
     let totalJsonBytes = 0;
     let totalPackets = 0;
@@ -771,14 +774,24 @@ async function benchMultiplayerDeltaAndWireBytes() {
             const jsonLen = Buffer.byteLength(jsonStr);
             totalJsonBytes += jsonLen;
 
+            const sessionKey = pkt.destination ?? '__broadcast__';
+            let txSession = txSessions.get(sessionKey);
+            let rxSession = rxSessions.get(sessionKey);
+            if (!txSession || !rxSession) {
+                txSession = new BinaryPacketSession();
+                rxSession = new BinaryPacketSession();
+                txSessions.set(sessionKey, txSession);
+                rxSessions.set(sessionKey, rxSession);
+            }
+
             const te0 = performance.now();
-            const bin = tryEncodeFastBinaryPacket(sockMsg);
+            const bin = tryEncodeFastBinaryPacket(sockMsg, txSession);
             encodeSamples.push(performance.now() - te0);
             if (bin) {
                 binaryPackets++;
                 totalWireBytes += bin.byteLength;
                 const td0 = performance.now();
-                decodeFastBinaryPacket(bin);
+                decodeFastBinaryPacket(bin, rxSession);
                 decodeSamples.push(performance.now() - td0);
             } else {
                 totalWireBytes += jsonLen;

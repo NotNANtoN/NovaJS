@@ -1,6 +1,5 @@
 import 'jasmine';
 import * as SAT from 'sat';
-import RBush from 'rbush';
 import { Entity } from 'nova_ecs/entity';
 import { World } from 'nova_ecs/world';
 import { Position } from 'nova_ecs/datatypes/position';
@@ -23,7 +22,7 @@ import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { CollisionHitterComponent, CollisionVulnerabilityComponent } from './collision_interaction';
 import {
     CaptureCollisionMovementSystem, CollisionSystem, CompositeHull, HitboxHullComponent,
-    HurtboxHullComponent, RBushResource, UpdateHitboxHullSystem, UpdateHurtboxHullSystem,
+    HurtboxHullComponent, MovementStartsResource, UpdateHitboxHullSystem, UpdateHurtboxHullSystem,
 } from './collisions_plugin';
 import { CreateTime } from './create_time';
 import { DamagedEvent, HitFeedbackEvent } from './damage_events';
@@ -67,7 +66,7 @@ function combatWorld(uuid: string, communicator: ReturnType<DeterministicDelayed
     time.time = 0;
     time.fixedDelta_ms = FRAME_MS;
     world.resources.set(PlatformResource, uuid === 'server' ? 'node' : 'browser');
-    world.resources.set(RBushResource, new RBush());
+    world.resources.set(MovementStartsResource, new Map());
     world.resources.set(FireSubs, () => []);
     world.addSystem(CaptureCollisionMovementSystem);
     world.addSystem(UpdateHitboxHullSystem);

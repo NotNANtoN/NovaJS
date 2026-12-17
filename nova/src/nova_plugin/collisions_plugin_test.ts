@@ -2,7 +2,6 @@ import 'jasmine';
 import * as SAT from 'sat';
 import { Entity } from 'nova_ecs/entity';
 import { SingletonComponent, World } from 'nova_ecs/world';
-import RBush from 'rbush';
 import {
     CollisionHitterComponent,
     CollisionVulnerabilityComponent,
@@ -15,7 +14,7 @@ import {
     hullFromAnimation,
     HurtboxHullComponent,
     HitboxHullComponent,
-    RBushResource,
+    MovementStartsResource,
     UpdateHitboxHullSystem,
 } from './collisions_plugin';
 import { readResourceFork } from 'resource_fork';
@@ -42,7 +41,6 @@ import { DamagedEvent } from './death_plugin';
 import { System } from 'nova_ecs/system';
 import { EmitNow, UUID } from 'nova_ecs/arg_types';
 import { createDraft, finishDraft } from 'immer';
-import { init as initNovaWasm } from '../../../nova_wasm';
 
 describe('translational swept hull geometry', () => {
     const zero = { x: 0, y: 0 };
@@ -85,7 +83,7 @@ function triangle(): CompositeHull {
 
 function makeWorld(hurtbox: CompositeHull, hitbox: CompositeHull) {
     const world = new World('collision-test');
-    world.resources.set(RBushResource, new RBush());
+    world.resources.set(MovementStartsResource, new Map());
     world.addSystem(CollisionSystem);
     world.entities.set('hitter', new Entity()
         .addComponent(HurtboxHullComponent, hurtbox)
@@ -161,8 +159,7 @@ describe('collision broad and narrow phases', () => {
         expect(collisions).toEqual([]);
     });
 
-    it('does not retain a revoked shape-array draft in the WASM geometry cache', async () => {
-        await initNovaWasm();
+    it('does not retain a revoked shape-array draft when colliding', () => {
         const draft = createDraft([triangle().shapes[0], triangle().shapes[0]]);
         const hull = new CompositeHull(draft as unknown as CompositeHull['shapes']);
         const other = new CompositeHull([triangle().shapes[0], triangle().shapes[0]]);
@@ -213,20 +210,20 @@ describe('collision broad and narrow phases', () => {
             .addComponent(CollisionHitterComponent, { hitTypes: new Set(['unrelated']) }));
         world.step();
         expect(collisions).toEqual([]);
-        expect(world.resources.get(RBushResource)!.all()).toEqual([]);
+        expect(world.resources.get(MovementStartsResource)!.size).toBe(0);
     });
 
     it('copies pre-movement coordinates rather than retaining revoked drafts', () => {
         const world = movingWorld();
         const movement = createDraft(world.entities.get('hitter')!.components.get(MovementStateComponent)!);
-        const tree = world.resources.get(RBushResource)!;
-        CaptureCollisionMovementSystem.step(tree, world.resources.get(TimeResource)!, [
+        const starts = world.resources.get(MovementStartsResource)!;
+        CaptureCollisionMovementSystem.step(starts, world.resources.get(TimeResource)!, [
             ['hitter', movement as unknown as MovementState, undefined],
         ], undefined);
         finishDraft(movement);
         world.removeSystem(CaptureCollisionMovementSystem);
         expect(() => world.step()).not.toThrow();
-        expect(tree.all()).toEqual([]);
+        expect(starts.size).toBe(0);
     });
 
     for (const ignoreNearest of [false, true]) {
@@ -314,14 +311,14 @@ describe('collision broad and narrow phases', () => {
         expect(world.entities.has('hitter')).toBeFalse();
     });
 
-    it('clears the tree even if narrowphase throws', () => {
+    it('clears movement starts even if narrowphase throws', () => {
         const world = movingWorld(false);
         const hitter = world.entities.get('hitter')!;
         hitter.components.get(MovementStateComponent)!.velocity = new Vector(0, 0);
         hitter.components.get(MovementStateComponent)!.position = new Position(1, 2);
         spyOn(hitter.components.get(HurtboxHullComponent)!, 'collides').and.throwError('narrowphase failure');
         expect(() => world.step()).toThrowError('narrowphase failure');
-        expect(world.resources.get(RBushResource)!.all()).toEqual([]);
+        expect(world.resources.get(MovementStartsResource)!.size).toBe(0);
     });
 
     it('rejects a parallel near miss even when swept AABBs overlap', () => {

@@ -1,65 +1,14 @@
 import * as SAT from 'sat';
-import {
-    init as initNovaWasm,
-    isInitialized as isNovaWasmInitialized,
-    sweptCirclePolygonTime as wasmSweptCirclePolygonTime,
-    sweptPolygonPolygonTime as wasmSweptPolygonPolygonTime,
-} from '../../../nova_wasm';
-
-let wasmInitStarted = false;
-function ensureWasmReady(): boolean {
-    if (isNovaWasmInitialized()) {
-        return true;
-    }
-    if (!wasmInitStarted) {
-        wasmInitStarted = true;
-        void initNovaWasm().catch(() => {});
-    }
-    return false;
-}
-
-const cachedPolygonVertices = new WeakMap<
-    SAT.Polygon,
-    { angle: number; len: number; x0: number; y0: number; flat: Float32Array }
->();
-
-function flatPolygonVertices(shape: SAT.Polygon): Float32Array {
-    const calc = shape.calcPoints;
-    const len = calc.length;
-    const x0 = len > 0 ? calc[0].x : 0;
-    const y0 = len > 0 ? calc[0].y : 0;
-    const cached = cachedPolygonVertices.get(shape);
-    if (
-        cached
-        && cached.angle === shape.angle
-        && cached.len === len
-        && cached.x0 === x0
-        && cached.y0 === y0
-    ) {
-        return cached.flat;
-    }
-    const flat = cached && cached.len === len
-        ? cached.flat
-        : new Float32Array(len * 2);
-    for (let i = 0; i < len; i++) {
-        flat[i * 2] = calc[i].x;
-        flat[i * 2 + 1] = calc[i].y;
-    }
-    cachedPolygonVertices.set(shape, { angle: shape.angle, len, x0, y0, flat });
-    return flat;
-}
 
 interface Point { x: number; y: number }
 type Shape = SAT.Polygon | SAT.Circle;
-const dot = (a: Point, b: Point) => a.x * b.x + a.y * b.y;
-const sub = (a: Point, b: Point): Point => ({ x: a.x - b.x, y: a.y - b.y });
 const EPSILON = 1e-9;
 
-function circleTime(p: Point, velocity: Point, radius: number): number | undefined {
-    const c = dot(p, p) - radius * radius;
+function circleTime(px: number, py: number, vx: number, vy: number, radius: number): number | undefined {
+    const c = px * px + py * py - radius * radius;
     if (c <= EPSILON) return 0;
-    const a = dot(velocity, velocity);
-    const b = dot(p, velocity);
+    const a = vx * vx + vy * vy;
+    const b = px * vx + py * vy;
     if (a === 0 || b >= 0) return undefined;
     const discriminant = b * b - a * c;
     if (discriminant < -EPSILON) return undefined;
@@ -68,80 +17,134 @@ function circleTime(p: Point, velocity: Point, radius: number): number | undefin
     return t >= 0 && t <= 1 ? t : undefined;
 }
 
-function points(shape: SAT.Polygon, offset: Point): Point[] {
-    return shape.calcPoints.map(p => ({
-        x: p.x + shape.pos.x + offset.x,
-        y: p.y + shape.pos.y + offset.y,
-    }));
-}
+function polygonTime(
+    aPoints: readonly SAT.Vector[],
+    aOx: number,
+    aOy: number,
+    bPoints: readonly SAT.Vector[],
+    bOx: number,
+    bOy: number,
+    vx: number,
+    vy: number,
+): number | undefined {
+    const aCount = aPoints.length;
+    const bCount = bPoints.length;
+    if (aCount === 0 || bCount === 0) return undefined;
 
-function polygonTime(a: Point[], b: Point[], velocity: Point): number | undefined {
     let enter = 0;
     let exit = 1;
-    for (const polygon of [a, b]) {
-        for (let i = 0; i < polygon.length; i++) {
-            const edge = sub(polygon[(i + 1) % polygon.length], polygon[i]);
-            const axis = { x: -edge.y, y: edge.x };
-            if (dot(axis, axis) === 0) continue;
-            let minA = Infinity, maxA = -Infinity;
-            let minB = Infinity, maxB = -Infinity;
-            for (const point of a) {
-                const projection = dot(point, axis);
-                minA = Math.min(minA, projection);
-                maxA = Math.max(maxA, projection);
+
+    for (let which = 0; which < 2; which++) {
+        const poly = which === 0 ? aPoints : bPoints;
+        const count = poly.length;
+        for (let i = 0; i < count; i++) {
+            const p0 = poly[i];
+            const p1 = poly[(i + 1) % count];
+            const axisX = -(p1.y - p0.y);
+            const axisY = p1.x - p0.x;
+            if (axisX * axisX + axisY * axisY === 0) continue;
+
+            let minA = Infinity;
+            let maxA = -Infinity;
+            for (let j = 0; j < aCount; j++) {
+                const pt = aPoints[j];
+                const proj = (pt.x + aOx) * axisX + (pt.y + aOy) * axisY;
+                if (proj < minA) minA = proj;
+                if (proj > maxA) maxA = proj;
             }
-            for (const point of b) {
-                const projection = dot(point, axis);
-                minB = Math.min(minB, projection);
-                maxB = Math.max(maxB, projection);
+
+            let minB = Infinity;
+            let maxB = -Infinity;
+            for (let j = 0; j < bCount; j++) {
+                const pt = bPoints[j];
+                const proj = (pt.x + bOx) * axisX + (pt.y + bOy) * axisY;
+                if (proj < minB) minB = proj;
+                if (proj > maxB) maxB = proj;
             }
+
             const low = minB - maxA;
             const high = maxB - minA;
-            const speed = dot(velocity, axis);
+            const speed = vx * axisX + vy * axisY;
             if (speed === 0) {
                 if (low > EPSILON || high < -EPSILON) return undefined;
             } else {
-                enter = Math.max(enter, Math.min(low / speed, high / speed));
-                exit = Math.min(exit, Math.max(low / speed, high / speed));
+                const t0 = low / speed;
+                const t1 = high / speed;
+                const lo = t0 < t1 ? t0 : t1;
+                const hi = t0 < t1 ? t1 : t0;
+                if (lo > enter) enter = lo;
+                if (hi < exit) exit = hi;
                 if (enter > exit + EPSILON) return undefined;
             }
         }
     }
+
     return enter <= 1 && exit >= 0 ? enter : undefined;
 }
 
-function circlePolygonTime(center: Point, radius: number, polygon: Point[],
-    velocity: Point): number | undefined {
+function circlePolygonTime(
+    cx: number,
+    cy: number,
+    radius: number,
+    polyPoints: readonly SAT.Vector[],
+    polyOx: number,
+    polyOy: number,
+    vx: number,
+    vy: number,
+): number | undefined {
+    const count = polyPoints.length;
+    if (count === 0) return undefined;
+
     // The rounded polygon is the polygon interior plus its edge capsules.
-    const candidates: number[] = [];
+    let best: number | undefined;
     let positive = false;
     let negative = false;
-    for (let i = 0; i < polygon.length; i++) {
-        const start = polygon[i];
-        const edge = sub(polygon[(i + 1) % polygon.length], start);
-        const relative = sub(center, start);
-        const cross = edge.x * relative.y - edge.y * relative.x;
-        positive ||= cross > EPSILON;
-        negative ||= cross < -EPSILON;
-        const vertexTime = circleTime(relative, velocity, radius);
-        if (vertexTime !== undefined) candidates.push(vertexTime);
-        const length = Math.hypot(edge.x, edge.y);
+
+    for (let i = 0; i < count; i++) {
+        const p0 = polyPoints[i];
+        const p1 = polyPoints[(i + 1) % count];
+        const sx = p0.x + polyOx;
+        const sy = p0.y + polyOy;
+        const ex = p1.x - p0.x;
+        const ey = p1.y - p0.y;
+        const rx = cx - sx;
+        const ry = cy - sy;
+        const cross = ex * ry - ey * rx;
+        if (cross > EPSILON) positive = true;
+        if (cross < -EPSILON) negative = true;
+
+        const vertexTime = circleTime(rx, ry, vx, vy, radius);
+        if (vertexTime !== undefined) {
+            if (vertexTime === 0) return 0;
+            if (best === undefined || vertexTime < best) best = vertexTime;
+        }
+
+        const length = Math.hypot(ex, ey);
         if (length === 0) continue;
-        const tangent = { x: edge.x / length, y: edge.y / length };
-        const normal = { x: -tangent.y, y: tangent.x };
-        const distance = dot(relative, normal);
-        const speed = dot(velocity, normal);
-        const along = dot(relative, tangent);
+        const tx = ex / length;
+        const ty = ey / length;
+        const nx = -ty;
+        const ny = tx;
+        const distance = rx * nx + ry * ny;
+        const speed = vx * nx + vy * ny;
+        const along = rx * tx + ry * ty;
         if (Math.abs(distance) <= radius && along >= 0 && along <= length) return 0;
         if (speed === 0) continue;
-        for (const side of [-radius, radius]) {
+
+        const vAlong = vx * tx + vy * ty;
+        for (let s = -1; s <= 1; s += 2) {
+            const side = s * radius;
             const t = (side - distance) / speed;
-            const projection = along + t * dot(velocity, tangent);
-            if (t >= 0 && t <= 1 && projection >= 0 && projection <= length) candidates.push(t);
+            const projection = along + t * vAlong;
+            if (t >= 0 && t <= 1 && projection >= 0 && projection <= length) {
+                if (t === 0) return 0;
+                if (best === undefined || t < best) best = t;
+            }
         }
     }
-    if (polygon.length >= 3 && !(positive && negative)) return 0;
-    return candidates.length ? Math.min(...candidates) : undefined;
+
+    if (count >= 3 && !(positive && negative)) return 0;
+    return best;
 }
 
 /** Earliest translational contact in [0, 1]. Shapes are endpoint geometry;
@@ -160,91 +163,31 @@ export function sweptHullTime(a: readonly Shape[], b: readonly Shape[],
     const offsetBx = -db.x;
     const offsetBy = -db.y;
 
-    if (ensureWasmReady()) {
-        let first: number | undefined;
-        for (const sa of a) {
-            for (const sb of b) {
-                let t: number | undefined;
-                if (sa instanceof SAT.Circle) {
-                    const cx = sa.pos.x + offsetAx;
-                    const cy = sa.pos.y + offsetAy;
-                    if (sb instanceof SAT.Circle) {
-                        const bx = sb.pos.x + offsetBx;
-                        const by = sb.pos.y + offsetBy;
-                        t = circleTime(
-                            { x: cx - bx, y: cy - by },
-                            { x: vx, y: vy },
-                            sa.r + sb.r,
-                        );
-                    } else {
-                        const raw = wasmSweptCirclePolygonTime(
-                            cx,
-                            cy,
-                            sa.r,
-                            flatPolygonVertices(sb),
-                            sb.pos.x + offsetBx,
-                            sb.pos.y + offsetBy,
-                            vx,
-                            vy,
-                        );
-                        t = raw >= 0 ? raw : undefined;
-                    }
-                } else if (sb instanceof SAT.Circle) {
-                    const cx = sb.pos.x + offsetBx;
-                    const cy = sb.pos.y + offsetBy;
-                    const raw = wasmSweptCirclePolygonTime(
-                        cx,
-                        cy,
-                        sb.r,
-                        flatPolygonVertices(sa),
-                        sa.pos.x + offsetAx,
-                        sa.pos.y + offsetAy,
-                        -vx,
-                        -vy,
-                    );
-                    t = raw >= 0 ? raw : undefined;
-                } else {
-                    const raw = wasmSweptPolygonPolygonTime(
-                        flatPolygonVertices(sa),
-                        sa.pos.x + offsetAx,
-                        sa.pos.y + offsetAy,
-                        flatPolygonVertices(sb),
-                        sb.pos.x + offsetBx,
-                        sb.pos.y + offsetBy,
-                        vx,
-                        vy,
-                    );
-                    t = raw >= 0 ? raw : undefined;
-                }
-                if (t === 0) return 0;
-                if (t !== undefined && (first === undefined || t < first)) first = t;
-            }
-        }
-        return first;
-    }
-
-    const velocity = { x: vx, y: vy };
-    const offsetA = { x: offsetAx, y: offsetAy };
-    const offsetB = { x: offsetBx, y: offsetBy };
-    // Prepare each polygon once per hull pair, not once for every convex
-    // shape pair. These arrays are invocation-local, never a draft/hull cache.
-    const preparedA = a.map(shape => shape instanceof SAT.Polygon ? points(shape, offsetA) : shape);
-    const preparedB = b.map(shape => shape instanceof SAT.Polygon ? points(shape, offsetB) : shape);
     let first: number | undefined;
-    for (const sa of preparedA) for (const sb of preparedB) {
-        let t: number | undefined;
-        if (sa instanceof SAT.Circle) {
-            t = sb instanceof SAT.Circle
-                ? circleTime(sub(sub(sa.pos, sub(da, shiftA)), sub(sb.pos, db)), velocity, sa.r + sb.r)
-                : circlePolygonTime(sub(sa.pos, sub(da, shiftA)), sa.r, sb, velocity);
-        } else if (sb instanceof SAT.Circle) {
-            t = circlePolygonTime(sub(sb.pos, db), sb.r, sa,
-                { x: -velocity.x, y: -velocity.y });
-        } else {
-            t = polygonTime(sa, sb, velocity);
+    for (let i = 0; i < a.length; i++) {
+        const sa = a[i];
+        const aIsCircle = sa instanceof SAT.Circle;
+        const aOx = sa.pos.x + offsetAx;
+        const aOy = sa.pos.y + offsetAy;
+        for (let j = 0; j < b.length; j++) {
+            const sb = b[j];
+            const bOx = sb.pos.x + offsetBx;
+            const bOy = sb.pos.y + offsetBy;
+            let t: number | undefined;
+            if (aIsCircle) {
+                if (sb instanceof SAT.Circle) {
+                    t = circleTime(aOx - bOx, aOy - bOy, vx, vy, sa.r + sb.r);
+                } else {
+                    t = circlePolygonTime(aOx, aOy, sa.r, sb.calcPoints, bOx, bOy, vx, vy);
+                }
+            } else if (sb instanceof SAT.Circle) {
+                t = circlePolygonTime(bOx, bOy, sb.r, sa.calcPoints, aOx, aOy, -vx, -vy);
+            } else {
+                t = polygonTime(sa.calcPoints, aOx, aOy, sb.calcPoints, bOx, bOy, vx, vy);
+            }
+            if (t === 0) return 0;
+            if (t !== undefined && (first === undefined || t < first)) first = t;
         }
-        if (t === 0) return 0;
-        if (t !== undefined && (first === undefined || t < first)) first = t;
     }
     return first;
 }

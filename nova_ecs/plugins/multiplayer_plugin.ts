@@ -17,7 +17,7 @@ import { Query } from '../query';
 import { Resource } from '../resource';
 import { Phase, System } from '../system';
 import { DefaultMap, setDifference } from '../utils';
-import { WasmInterestKernel } from '../wasm_kernels';
+import { InterestKernel } from '../spatial_kernels';
 import { World } from '../world';
 import { DeltaPlugin, DeltaResource, EntityDelta, isImmerDraftModified } from './delta_plugin';
 import {
@@ -751,7 +751,7 @@ function decodeMessageFast(raw: unknown): Message | undefined {
     return msg;
 }
 
-const wasmInterestKernel = new WasmInterestKernel(16, 256);
+const interestKernel = new InterestKernel(16, 256);
 const ciPeerList: string[] = [];
 const ciPeerIndexById = new Map<string, number>();
 let ciPeerHasCentre = new Uint8Array(16);
@@ -766,7 +766,7 @@ const ciAlwaysRelevantUuids: string[] = [];
 
 /**
  * Entities relevant to each peer, computed in one pass over the world using
- * the zero-copy WASM wrapped-torus interest kernel.
+ * the flat typed-array wrapped-torus interest kernel.
  * `previous` supplies the hysteresis: an entity a peer already has uses the
  * larger exit radius.
  */
@@ -862,12 +862,12 @@ export function computeInterest(
         }
     }
 
-    // Run wrapped-torus hysteresis distance matrix in WebAssembly linear memory.
-    wasmInterestKernel.ensureCapacity(centreCount, spatialCount);
-    const pCoords = wasmInterestKernel.peerCoords;
-    const eCoords = wasmInterestKernel.entCoords;
-    const prevFlags = wasmInterestKernel.prevFlags;
-    const outFlags = wasmInterestKernel.outFlags;
+    // Run wrapped-torus hysteresis distance matrix in flat typed arrays.
+    interestKernel.ensureCapacity(centreCount, spatialCount);
+    const pCoords = interestKernel.peerCoords;
+    const eCoords = interestKernel.entCoords;
+    const prevFlags = interestKernel.prevFlags;
+    const outFlags = interestKernel.outFlags;
 
     for (let c = 0; c < centreCount; c++) {
         pCoords[c * 2] = ciCentreX[c];
@@ -889,7 +889,7 @@ export function computeInterest(
         }
     }
 
-    wasmInterestKernel.run(
+    interestKernel.run(
         centreCount,
         spatialCount,
         MULTIPLAYER_INTEREST_RADIUS,
