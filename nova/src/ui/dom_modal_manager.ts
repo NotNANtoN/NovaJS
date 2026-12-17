@@ -9,7 +9,7 @@
 
 export interface DomModalEntry {
     readonly id: string;
-    readonly element: HTMLElement;
+    readonly element?: HTMLElement;
     readonly onEscape?: () => void;
     readonly onEnter?: () => void;
     readonly onKeyDown?: (event: KeyboardEvent) => boolean | void;
@@ -64,11 +64,12 @@ export class DomModalManager {
     >();
 
     private isTargetInOpenModal(target: EventTarget | null): boolean {
-        return this.stack.some(entry => containsTarget(entry.element, target));
+        return this.stack.some(entry => entry.element ? containsTarget(entry.element, target) : false);
     }
 
     private attachBubbleBlocker(entry: DomModalEntry): void {
         this.detachBubbleBlocker(entry.id);
+        if (!entry.element) return;
         const handler = (event: KeyboardEvent) => {
             if (this.isBlockingFlightKeys()) {
                 event.stopPropagation();
@@ -97,11 +98,13 @@ export class DomModalManager {
             event.preventDefault();
             event.stopPropagation();
             event.stopImmediatePropagation();
-            top.onEscape?.();
+            if (!event.repeat) {
+                top.onEscape?.();
+            }
             return;
         }
 
-        if (event.key === 'Tab' && top.trapFocus !== false && blockFlight) {
+        if (event.key === 'Tab' && top.trapFocus !== false && blockFlight && top.element) {
             this.trapTab(top.element, event);
             event.stopPropagation();
             return;
@@ -121,7 +124,9 @@ export class DomModalManager {
             event.preventDefault();
             event.stopPropagation();
             event.stopImmediatePropagation();
-            top.onEnter();
+            if (!event.repeat) {
+                top.onEnter();
+            }
             return;
         }
 
@@ -202,6 +207,7 @@ export class DomModalManager {
     private syncZIndices(): void {
         for (let i = 0; i < this.stack.length; i++) {
             const entry = this.stack[i]!;
+            if (!entry.element) continue;
             const z = entry.zIndex ?? (BASE_Z_INDEX + i * Z_INDEX_STEP);
             entry.element.style.zIndex = String(z);
         }

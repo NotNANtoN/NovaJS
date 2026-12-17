@@ -199,17 +199,18 @@ export class PlayerDirectoryDialog extends DomModal<string | undefined> {
     }
 
     protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
-        if (!this.controls.isBound || isTextEntryTarget(event.target)
-            || event.ctrlKey || event.metaKey || event.altKey) {
+        if (!this.controls.isBound || isTextEntryTarget(event.target)) {
             return false;
         }
-        if (event.key === 'ArrowUp') {
-            this.moveSelection(-1);
-            return true;
-        }
-        if (event.key === 'ArrowDown') {
-            this.moveSelection(1);
-            return true;
+        if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+            if (event.key === 'ArrowUp') {
+                this.moveSelection(-1);
+                return true;
+            }
+            if (event.key === 'ArrowDown') {
+                this.moveSelection(1);
+                return true;
+            }
         }
         return super.onModalKeyDown(event);
     }

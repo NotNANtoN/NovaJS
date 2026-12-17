@@ -167,14 +167,15 @@ export abstract class ShopMenuBase<
     }
 
     protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
-        if (!this.controls.isBound || isTextEntryTarget(event.target)
-            || event.ctrlKey || event.metaKey || event.altKey) {
+        if (!this.controls.isBound || isTextEntryTarget(event.target)) {
             return false;
         }
-        if (event.key === 'ArrowLeft') { this.moveSelection(-1); return true; }
-        if (event.key === 'ArrowRight') { this.moveSelection(1); return true; }
-        if (event.key === 'ArrowUp') { this.moveSelection(-3); return true; }
-        if (event.key === 'ArrowDown') { this.moveSelection(3); return true; }
+        if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+            if (event.key === 'ArrowLeft') { this.moveSelection(-1); return true; }
+            if (event.key === 'ArrowRight') { this.moveSelection(1); return true; }
+            if (event.key === 'ArrowUp') { this.moveSelection(-3); return true; }
+            if (event.key === 'ArrowDown') { this.moveSelection(3); return true; }
+        }
         return super.onModalKeyDown(event);
     }
 

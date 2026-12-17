@@ -123,21 +123,28 @@ function isVisibleAndEnabled(element: HTMLElement): boolean {
     return true;
 }
 
-function eventModifiersMatch(event: KeyboardEvent, modifiers: readonly string[]): boolean {
+const FORBIDDEN_UNLISTED_MODIFIERS = ['Control', 'Alt', 'Meta'] as const;
+const REPEATABLE_MODAL_ACTIONS = new Set<string>(['up', 'down', 'left', 'right']);
+
+function hasEventModifier(event: KeyboardEvent, modifier: string): boolean {
+    if (typeof event.getModifierState === 'function') {
+        return event.getModifierState(modifier);
+    }
+    if (modifier === 'Shift') return Boolean(event.shiftKey);
+    if (modifier === 'Control') return Boolean(event.ctrlKey);
+    if (modifier === 'Alt') return Boolean(event.altKey);
+    if (modifier === 'Meta') return Boolean(event.metaKey);
+    return false;
+}
+
+export function eventModifiersMatch(event: KeyboardEvent, modifiers: readonly string[]): boolean {
     for (const modifier of modifiers) {
-        if (typeof event.getModifierState === 'function') {
-            if (!event.getModifierState(modifier)) {
-                return false;
-            }
-        } else if (modifier === 'Shift') {
-            if (!event.shiftKey) return false;
-        } else if (modifier === 'Control') {
-            if (!event.ctrlKey) return false;
-        } else if (modifier === 'Alt') {
-            if (!event.altKey) return false;
-        } else if (modifier === 'Meta') {
-            if (!event.metaKey) return false;
-        } else {
+        if (!hasEventModifier(event, modifier)) {
+            return false;
+        }
+    }
+    for (const modifier of FORBIDDEN_UNLISTED_MODIFIERS) {
+        if (!modifiers.includes(modifier) && hasEventModifier(event, modifier)) {
             return false;
         }
     }
@@ -387,9 +394,6 @@ export abstract class DomModal<T> {
         if (!this.controls.isBound) {
             return false;
         }
-        if (event.ctrlKey || event.metaKey || event.altKey) {
-            return false;
-        }
         if (isTextEntryTarget(event.target)) {
             return false;
         }
@@ -406,7 +410,9 @@ export abstract class DomModal<T> {
             }
             const handler = this.controls.controls[action];
             if (handler) {
-                handler();
+                if (!event.repeat || REPEATABLE_MODAL_ACTIONS.has(action)) {
+                    handler();
+                }
                 return true;
             }
         }

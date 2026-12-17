@@ -198,6 +198,91 @@ describe('DomModalManager', () => {
         dom.dispatchKey('keydown', { key: 'Tab', shiftKey: true, target: firstBtn });
         expect(dom.document.activeElement).toBe(secondBtn);
     });
+
+    it('consumes repeated Escape and Enter without re-invoking onEscape or onEnter', () => {
+        const dialogEl = dom.document.createElement('div');
+        dom.body.append(dialogEl);
+
+        let escapeCalls = 0;
+        let enterCalls = 0;
+        let bubbleEscapeCalls = 0;
+        dom.window.addEventListener('keydown', (e: any) => {
+            if (e.key === 'Escape' && !e.defaultPrevented) {
+                bubbleEscapeCalls++;
+            }
+        });
+
+        manager.open({
+            id: 'repeat-guard',
+            element: dialogEl as unknown as HTMLElement,
+            onEscape: () => { escapeCalls++; },
+            onEnter: () => { enterCalls++; },
+        });
+
+        const repeatEsc = dom.dispatchKey('keydown', { key: 'Escape', repeat: true });
+        expect(repeatEsc.defaultPrevented).toBeTrue();
+        expect(repeatEsc.propagationStopped).toBeTrue();
+        expect(repeatEsc.immediateStopped).toBeTrue();
+        expect(escapeCalls).toBe(0);
+        expect(bubbleEscapeCalls).toBe(0);
+
+        const freshEsc = dom.dispatchKey('keydown', { key: 'Escape', repeat: false });
+        expect(freshEsc.defaultPrevented).toBeTrue();
+        expect(escapeCalls).toBe(1);
+        expect(bubbleEscapeCalls).toBe(0);
+
+        const repeatEnter = dom.dispatchKey('keydown', { key: 'Enter', repeat: true, target: dialogEl });
+        expect(repeatEnter.defaultPrevented).toBeTrue();
+        expect(repeatEnter.propagationStopped).toBeTrue();
+        expect(repeatEnter.immediateStopped).toBeTrue();
+        expect(enterCalls).toBe(0);
+
+        const freshEnter = dom.dispatchKey('keydown', { key: 'Enter', repeat: false, target: dialogEl });
+        expect(freshEnter.defaultPrevented).toBeTrue();
+        expect(enterCalls).toBe(1);
+    });
+
+    it('closes a lightweight non-DOM modal (Starmap) on Escape without triggering a bubble EscapeMenu listener while letting M/D reach document', () => {
+        const documentKeys: string[] = [];
+        let escapeMenuOpened = 0;
+        dom.document.addEventListener('keydown', (e: any) => documentKeys.push(e.code ?? e.key));
+        dom.window.addEventListener('keydown', (e: any) => {
+            if (e.key === 'Escape' && !e.repeat && !e.defaultPrevented && !manager.hasOpenModal()) {
+                escapeMenuOpened++;
+            }
+        });
+
+        let starmapClosed = 0;
+        manager.open({
+            id: 'nova-starmap-test',
+            blockFlightKeys: false,
+            trapFocus: false,
+            onEscape: () => {
+                starmapClosed++;
+                manager.close('nova-starmap-test');
+            },
+        });
+
+        // Non-blocking PIXI modal still lets M/D reach document KeyboardPlugin
+        dom.dispatchKey('keydown', { key: 'm', code: 'KeyM' });
+        dom.dispatchKey('keydown', { key: 'd', code: 'KeyD' });
+        expect(documentKeys).toEqual(['KeyM', 'KeyD']);
+
+        // Repeated Escape is swallowed without closing or opening EscapeMenu
+        dom.dispatchKey('keydown', { key: 'Escape', repeat: true });
+        expect(starmapClosed).toBe(0);
+        expect(escapeMenuOpened).toBe(0);
+
+        // Fresh Escape closes ONLY the Starmap without opening EscapeMenu
+        dom.dispatchKey('keydown', { key: 'Escape' });
+        expect(starmapClosed).toBe(1);
+        expect(manager.hasOpenModal()).toBeFalse();
+        expect(escapeMenuOpened).toBe(0);
+
+        // Subsequent Escape now reaches bubble listener and opens EscapeMenu
+        dom.dispatchKey('keydown', { key: 'Escape' });
+        expect(escapeMenuOpened).toBe(1);
+    });
 });
 
 describe('DomModal keyboard hotkeys via DomModalManager', () => {
@@ -366,6 +451,179 @@ describe('DomModal keyboard hotkeys via DomModalManager', () => {
             expect(returned).toBe(ship);
             expect(leakedToDocument).toEqual([]);
         } finally {
+            domModalManager.clear();
+            dom.cleanup();
+        }
+    });
+
+    it('swallows repeated KeyD and KeyB hotkeys without invoking handlers while allowing navigation repeat', async () => {
+        const { Subject } = await import('rxjs');
+        const { Entity } = await import('nova_ecs/entity');
+        const { MockGameData } = await import('novadatainterface/MockGameData');
+        const { getDefaultPlanetData } = await import('novadatainterface/PlanetData');
+        const { getDefaultShipData } = await import('novadatainterface/ShipData');
+        const { createInitialPlayerState, PlayerStateComponent } = await import('../nova_plugin/player_state');
+        const { OutfitsStateComponent } = await import('../nova_plugin/outfit_plugin');
+        const { ShipDataComponent } = await import('../nova_plugin/ship_plugin');
+        const { Spaceport } = await import('../spaceport/spaceport');
+        const { domModalManager } = await import('./dom_modal_manager');
+
+        const dom = installFakeDom();
+        try {
+            const leakedToDocument: string[] = [];
+            dom.document.addEventListener('keydown', (e: any) => leakedToDocument.push(e.code ?? e.key));
+
+            const data = new MockGameData();
+            const planet = {
+                ...getDefaultPlanetData(),
+                id: 'nova:155',
+                name: 'Earth',
+                hasOutfitter: true,
+                hasShipyard: true,
+                hasBar: true,
+                hasCommodity: true,
+                services: ['outfitter', 'shipyard', 'bar', 'commodity'],
+            };
+            data.data.Planet.map.set(planet.id, planet);
+
+            const controlEvents = new Subject<any>();
+            const spaceport = new Spaceport(data as any, planet, controlEvents);
+            await spaceport.buildPromise;
+            (spaceport as any).presentServiceMissionOffers = async () => {};
+
+            const ship = new Entity()
+                .addComponent(PlayerStateComponent, createInitialPlayerState())
+                .addComponent(ShipDataComponent, getDefaultShipData())
+                .addComponent(OutfitsStateComponent, new Map());
+
+            const showPromise = spaceport.show(ship, [], true);
+            await new Promise(resolve => setTimeout(resolve, 10));
+
+            expect(domModalManager.top()?.id).toBe(spaceport.modalId);
+
+            // Repeated KeyB is swallowed without opening Bar
+            const repeatB = dom.dispatchKey('keydown', { key: 'b', code: 'KeyB', repeat: true });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(repeatB.defaultPrevented).toBeTrue();
+            expect(repeatB.propagationStopped).toBeTrue();
+            expect(domModalManager.top()?.id).toBe(spaceport.modalId);
+
+            // Repeated KeyD is swallowed without departing Spaceport
+            const repeatD = dom.dispatchKey('keydown', { key: 'd', code: 'KeyD', repeat: true });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(repeatD.defaultPrevented).toBeTrue();
+            expect(repeatD.propagationStopped).toBeTrue();
+            expect(domModalManager.top()?.id).toBe(spaceport.modalId);
+
+            // Fresh KeyB opens Bar, and repeated ArrowDown continues navigating flavor
+            dom.dispatchKey('keydown', { key: 'b', code: 'KeyB', repeat: false });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            const bar = (spaceport as any).bar;
+            expect(domModalManager.top()?.id).toBe(bar.modalId);
+            const beforeIdx = bar.flavorIndex;
+            dom.dispatchKey('keydown', { key: 'ArrowDown', code: 'ArrowDown', repeat: true });
+            expect(bar.flavorIndex).toBe(beforeIdx + 1);
+
+            // Bar.cancelSubDialogs resets subDialogOpen
+            bar.subDialogOpen = true;
+            bar.cancelSubDialogs();
+            expect(bar.subDialogOpen).toBeFalse();
+
+            // Fresh KeyD closes Bar, repeated KeyD does not also depart Spaceport
+            dom.dispatchKey('keydown', { key: 'd', code: 'KeyD', repeat: false });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(domModalManager.top()?.id).toBe(spaceport.modalId);
+
+            dom.dispatchKey('keydown', { key: 'd', code: 'KeyD', repeat: true });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(domModalManager.top()?.id).toBe(spaceport.modalId);
+
+            // Fresh KeyD departs Spaceport
+            dom.dispatchKey('keydown', { key: 'd', code: 'KeyD', repeat: false });
+            const returned = await showPromise;
+            expect(returned).toBe(ship);
+            expect(leakedToDocument).toEqual([]);
+        } finally {
+            domModalManager.clear();
+            dom.cleanup();
+        }
+    });
+
+    it('matches custom Alt-modified bindings across modals and subclasses while rejecting unwanted Ctrl+KeyO', async () => {
+        const { Subject } = await import('rxjs');
+        const { Entity } = await import('nova_ecs/entity');
+        const { MockGameData } = await import('novadatainterface/MockGameData');
+        const { getDefaultPlanetData } = await import('novadatainterface/PlanetData');
+        const { getDefaultShipData } = await import('novadatainterface/ShipData');
+        const { createInitialPlayerState, PlayerStateComponent } = await import('../nova_plugin/player_state');
+        const { OutfitsStateComponent } = await import('../nova_plugin/outfit_plugin');
+        const { ShipDataComponent } = await import('../nova_plugin/ship_plugin');
+        const { DEFAULT_CONTROL_SETTINGS, setActiveBaseControls } = await import('../nova_plugin/controls_plugin');
+        const { Spaceport } = await import('../spaceport/spaceport');
+        const { domModalManager } = await import('./dom_modal_manager');
+
+        const dom = installFakeDom();
+        try {
+            setActiveBaseControls({
+                ...DEFAULT_CONTROL_SETTINGS,
+                outfitter: { key: 'KeyO', modifiers: ['Alt'] },
+                depart: { key: 'KeyD', modifiers: ['Alt'] },
+            });
+
+            const data = new MockGameData();
+            const planet = {
+                ...getDefaultPlanetData(),
+                id: 'nova:155',
+                name: 'Earth',
+                hasOutfitter: true,
+                hasShipyard: true,
+                hasBar: true,
+                hasCommodity: true,
+                services: ['outfitter', 'shipyard', 'bar', 'commodity'],
+            };
+            data.data.Planet.map.set(planet.id, planet);
+
+            const controlEvents = new Subject<any>();
+            const spaceport = new Spaceport(data as any, planet, controlEvents);
+            await spaceport.buildPromise;
+            (spaceport as any).presentServiceMissionOffers = async () => {};
+
+            const ship = new Entity()
+                .addComponent(PlayerStateComponent, createInitialPlayerState())
+                .addComponent(ShipDataComponent, getDefaultShipData())
+                .addComponent(OutfitsStateComponent, new Map());
+
+            const showPromise = spaceport.show(ship, [], true);
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(domModalManager.top()?.id).toBe(spaceport.modalId);
+
+            // Unmodified KeyO, Ctrl+KeyO, and Ctrl+Alt+KeyO must NOT trigger Alt+KeyO outfitter rebind
+            dom.dispatchKey('keydown', { key: 'o', code: 'KeyO' });
+            dom.dispatchKey('keydown', { key: 'o', code: 'KeyO', ctrlKey: true });
+            dom.dispatchKey('keydown', { key: 'o', code: 'KeyO', ctrlKey: true, altKey: true });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(domModalManager.top()?.id).toBe(spaceport.modalId);
+
+            // Alt+KeyO triggers custom Outfitter binding
+            dom.dispatchKey('keydown', { key: 'o', code: 'KeyO', altKey: true });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(domModalManager.top()?.id).toBe((spaceport as any).outfitter.modalId);
+
+            // Inside Outfitter (ShopMenuBase subclass override), Ctrl+KeyD must NOT close, while Alt+KeyD DOES close
+            dom.dispatchKey('keydown', { key: 'd', code: 'KeyD', ctrlKey: true });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(domModalManager.top()?.id).toBe((spaceport as any).outfitter.modalId);
+
+            dom.dispatchKey('keydown', { key: 'd', code: 'KeyD', altKey: true });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(domModalManager.top()?.id).toBe(spaceport.modalId);
+
+            // Alt+KeyD departs Spaceport
+            dom.dispatchKey('keydown', { key: 'd', code: 'KeyD', altKey: true });
+            const returned = await showPromise;
+            expect(returned).toBe(ship);
+        } finally {
+            setActiveBaseControls(DEFAULT_CONTROL_SETTINGS);
             domModalManager.clear();
             dom.cleanup();
         }

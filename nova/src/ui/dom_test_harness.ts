@@ -543,6 +543,7 @@ export interface FakeDomEnv {
             altKey?: boolean;
             ctrlKey?: boolean;
             metaKey?: boolean;
+            repeat?: boolean;
             target?: FakeElement | null;
         },
     ): { defaultPrevented: boolean; propagationStopped: boolean; immediateStopped: boolean };
@@ -674,6 +675,7 @@ export function installFakeDom(options: { search?: string; innerWidth?: number; 
             altKey?: boolean;
             ctrlKey?: boolean;
             metaKey?: boolean;
+            repeat?: boolean;
             target?: FakeElement | null;
         },
     ) => {
@@ -689,7 +691,7 @@ export function installFakeDom(options: { search?: string; innerWidth?: number; 
             altKey: Boolean(init.altKey),
             ctrlKey: Boolean(init.ctrlKey),
             metaKey: Boolean(init.metaKey),
-            repeat: false,
+            repeat: Boolean(init.repeat),
             target,
             get defaultPrevented() { return defaultPrevented; },
             preventDefault() { defaultPrevented = true; },

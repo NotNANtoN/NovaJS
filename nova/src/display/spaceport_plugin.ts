@@ -109,7 +109,12 @@ interface RecoveryDialogHandle {
     close(): void;
 }
 
+interface SpaceportPluginState {
+    disposed: boolean;
+}
+
 const LandingRecoveryDialogResource = new Resource<RecoveryDialogHandle>('LandingRecoveryDialog');
+const SpaceportPluginStateResource = new Resource<SpaceportPluginState>('SpaceportPluginState');
 
 function landingRecoveryDialog(error: unknown, retry: () => Promise<void>): RecoveryDialogHandle {
     ensureStartMenuStyles();
@@ -199,6 +204,13 @@ export const LandSystem = new System({
             });
             return;
         }
+        let pluginState = world.resources.get(SpaceportPluginStateResource);
+        if (!pluginState) {
+            pluginState = { disposed: false };
+            world.resources.set(SpaceportPluginStateResource, pluginState);
+        }
+        const sessionState = pluginState;
+
         deImmerify(playerShip);
         const preservedFireSync = getFireSyncLocalState(
             playerShip,
@@ -223,6 +235,7 @@ export const LandSystem = new System({
         void runLandingSession({
             authorize: () => spaceport.authorizeLanding(playerShip),
             land: async () => {
+                if (sessionState.disposed) return playerShip;
                 if (landingState) {
                     landingState.lastLandedPlanet = id;
                     landingState.landingCount = (landingState.landingCount ?? 0) + 1;
@@ -234,6 +247,7 @@ export const LandSystem = new System({
                 const notices = landingState && missionRuntime && !isConquestMode(landingState)
                     ? await missionRuntime.processLanding(
                         landingState, id, ncbRuntime.setContext(playerShip, landingState)) : [];
+                if (sessionState.disposed) return playerShip;
                 if (landingState) advanceGameDate(landingState);
                 if (landingState && playerStore && owner && communicator) {
                     const token = playerStore.getTokenForPeer(owner);
@@ -259,6 +273,7 @@ export const LandSystem = new System({
                 return playerShip;
             },
             restore: newShip => {
+                if (sessionState.disposed) return;
                 world.resources.get(LandingRecoveryDialogResource)?.close();
                 world.resources.delete(LandingRecoveryDialogResource);
                 if (communicator?.uuid) newShip.components.set(MultiplayerData, { owner: communicator.uuid });
@@ -275,6 +290,7 @@ export const LandSystem = new System({
             },
             abort: () => spaceport.cancelLandingPresentation(),
             failed: (error, retry) => {
+                if (sessionState.disposed) return;
                 world.resources.get(LandingRecoveryDialogResource)?.close();
                 const handle = landingRecoveryDialog(error, retry);
                 world.resources.set(LandingRecoveryDialogResource, handle);
@@ -296,11 +312,17 @@ const SpaceportResizeSystem = new System({
 export const SpaceportPlugin: Plugin = {
     name: 'SpaceportPlugin',
     build(world) {
+        world.resources.set(SpaceportPluginStateResource, { disposed: false });
         world.addSystem(SpaceportProvider);
         world.addSystem(LandSystem);
         world.addSystem(SpaceportResizeSystem);
     },
     remove(world) {
+        const pluginState = world.resources.get(SpaceportPluginStateResource);
+        if (pluginState) {
+            pluginState.disposed = true;
+        }
+        world.resources.delete(SpaceportPluginStateResource);
         world.resources.get(LandingRecoveryDialogResource)?.close();
         world.resources.delete(LandingRecoveryDialogResource);
         domModalManager.close(LANDING_RECOVERY_MODAL_ID);

@@ -153,19 +153,20 @@ export class Bar extends MissionBoard {
 
     protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
         if (this.mode === 'hub') {
-            if (!this.controls.isBound || isTextEntryTarget(event.target)
-                || event.ctrlKey || event.metaKey || event.altKey) {
+            if (!this.controls.isBound || isTextEntryTarget(event.target)) {
                 return false;
             }
-            if (event.key === 'ArrowUp') {
-                this.flavorIndex--;
-                this.renderFlavor();
-                return true;
-            }
-            if (event.key === 'ArrowDown') {
-                this.flavorIndex++;
-                this.renderFlavor();
-                return true;
+            if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+                if (event.key === 'ArrowUp') {
+                    this.flavorIndex--;
+                    this.renderFlavor();
+                    return true;
+                }
+                if (event.key === 'ArrowDown') {
+                    this.flavorIndex++;
+                    this.renderFlavor();
+                    return true;
+                }
             }
             return super.onModalKeyDown(event);
         }
@@ -328,6 +329,7 @@ export class Bar extends MissionBoard {
     }
 
     cancelSubDialogs(): void {
+        this.subDialogOpen = false;
         this.gambleDialog.container.visible = false;
         this.gambleDialog.suspendControls();
         this.hireDialog.container.visible = false;

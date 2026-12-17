@@ -48,6 +48,9 @@ import {
     ConquestSectorOwner,
 } from "../nova_plugin/conquest_config";
 import type { StarmapConquestSector } from "./starmap_state";
+import { domModalManager } from "../ui/dom_modal_manager";
+
+let nextStarmapModalId = 1;
 
 export { shortestRoute, shortestRoutes } from "./route_planning";
 
@@ -976,6 +979,7 @@ export class SystemGraph {
 }
 
 export class Starmap extends Menu<string[] /* route list of systems */> {
+    readonly modalId = `nova-starmap-${nextStarmapModalId++}`;
     private systemGraph?: SystemGraph;
     private readonly viewState: StarmapViewState = { centeredOnce: false };
     private readonly planetDataCache =
@@ -1154,9 +1158,16 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
         void this.renderPanel(this.selectedSystemId);
         this.systemGraph.route = route;
         this.systemGraph.bindWheel();
+        domModalManager.open({
+            id: this.modalId,
+            blockFlightKeys: false,
+            trapFocus: false,
+            onEscape: () => this.done(),
+        });
         try {
             return await super.show(route);
         } finally {
+            domModalManager.close(this.modalId);
             this.systemGraph.unbindWheel();
         }
     }
@@ -1222,6 +1233,7 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
     }
 
     dispose(): void {
+        domModalManager.close(this.modalId);
         this.systemGraph?.unbindWheel();
         this.managed.dispose();
     }
@@ -1238,6 +1250,7 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
     }
 
     override done() {
+        domModalManager.close(this.modalId);
         if (this.systemGraph) {
             this.input = this.systemGraph.route;
         }

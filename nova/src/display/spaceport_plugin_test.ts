@@ -323,6 +323,71 @@ describe('spaceport landing recovery', () => {
         }
     });
 
+    it('does not mount LANDING RECOVERY backdrop if an in-flight recover() fails after SpaceportPlugin.remove()', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { domModalManager } = await import('../ui/dom_modal_manager');
+        const { SpaceportPlugin } = await import('./spaceport_plugin');
+        const dom = installFakeDom();
+        try {
+            const { world, spaceport, land, fetchSpy, settle } = await setupLanding();
+            spaceport.authorizeLanding = async () => {
+                throw new Error('Lost open response');
+            };
+
+            let rejectRecover!: () => void;
+            fetchSpy.and.callFake(() => new Promise<Response>(resolve => {
+                rejectRecover = () => resolve(new Response('Server offline', { status: 503 }));
+            }));
+
+            land();
+            await settle();
+
+            // Plugin is removed (e.g. returning to Main Menu) while recover() is still in flight
+            SpaceportPlugin.remove!(world);
+
+            // In-flight recover() now fails -> must NOT mount an orphaned zIndex:10000 backdrop
+            rejectRecover();
+            await settle();
+            await settle();
+
+            expect(domModalManager.isOpen('nova-landing-recovery')).toBeFalse();
+            expect(domModalManager.hasOpenModal()).toBeFalse();
+            expect(dom.body.querySelector('[data-nova-modal-id="nova-landing-recovery"]')).toBeNull();
+            expect(dom.body.querySelector('[role="alertdialog"]')).toBeNull();
+            expect(world.entities.has('player')).toBeFalse();
+        } finally {
+            domModalManager.clear();
+            dom.cleanup();
+        }
+    });
+
+    it('does not restore the ship entity if an in-flight recover() succeeds after SpaceportPlugin.remove()', async () => {
+        const { SpaceportPlugin } = await import('./spaceport_plugin');
+        const { ledger, world, spaceport, land, fetchSpy, settle } = await setupLanding();
+        spaceport.authorizeLanding = async () => {
+            throw new Error('Lost open response');
+        };
+
+        let releaseRecover!: () => void;
+        const recoverGate = new Promise<void>(resolve => { releaseRecover = resolve; });
+        fetchSpy.and.callFake(async (_url, options) => {
+            const request = JSON.parse(String(options?.body));
+            if (request.action === 'recover') await recoverGate;
+            const receipt = await ledger.transact('pilot', request);
+            return new Response(JSON.stringify(receipt), { status: 200 });
+        });
+
+        land();
+        await settle();
+
+        SpaceportPlugin.remove!(world);
+        releaseRecover();
+        await settle();
+        await settle();
+
+        expect(world.entities.has('player')).toBeFalse();
+    });
+
     it('blocks premature service clicks and departure while MainSpaceport mission offers are pending', async () => {
         const { Subject } = await import('rxjs');
         const { installFakeDom } = await import('../ui/dom_test_harness');

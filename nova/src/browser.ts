@@ -50,7 +50,7 @@ import {
 import { PixiAppResource } from "./display/pixi_app_resource";
 import { ResizeEvent } from "./display/screen_size_plugin";
 import { Stage } from "./display/stage_resource";
-import { JumpRoutePreviewCallbackResource } from "./display/starmap_plugin";
+import { JumpRoutePreviewCallbackResource, StarmapResource } from "./display/starmap_plugin";
 import { GameDataResource } from "./nova_plugin/game_data_resource";
 import {
     FinishJumpEvent,
@@ -1062,6 +1062,10 @@ async function showMainMenu(playerData: PlayerData | undefined) {
         } else {
             delete retryPlayerData.ship;
         }
+        if (!selection.continued) {
+            delete retryPlayerData.savedAt;
+            delete retryPlayerData.quarantine;
+        }
         await showMainMenu(retryPlayerData);
     }
 }
@@ -1139,9 +1143,16 @@ const escapeMenu = new EscapeMenu(
 let debugMenu: DebugMenu | undefined;
 
 // Runs in bubble phase so DomModalManager (capture phase on window) closes any
-// open Spaceport, Pilot, Comms, EscapeMenu, or DebugMenu modal first.
+// open Spaceport, Pilot, Comms, Starmap, EscapeMenu, or DebugMenu modal first.
 window.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || !gameRunning || event.defaultPrevented) {
+    if (event.key !== 'Escape' || event.repeat || !gameRunning || event.defaultPrevented) {
+        return;
+    }
+    const starmap = system?.resources.get(StarmapResource);
+    if (starmap?.container.visible) {
+        event.preventDefault();
+        event.stopPropagation();
+        starmap.done();
         return;
     }
     if (domModalManager.hasOpenModal() || debugMenu?.visible || escapeMenu.visible) {
