@@ -1,5 +1,5 @@
 import 'jasmine';
-import { applyPatches, enablePatches, produceWithPatches } from 'immer';
+import { applyPatches, enablePatches, type Patch, produceWithPatches } from 'immer';
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { getDefaultSystemData } from 'novadatainterface/SystemData';
@@ -9,10 +9,13 @@ import { Entity } from 'nova_ecs/entity';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
+import { DeltaPlugin, DeltaResource } from 'nova_ecs/plugins/delta_plugin';
+import { MockCommunicator } from 'nova_ecs/plugins/mock_communicator';
 import { MovementPhysicsComponent, MovementStateComponent, MovementType } from 'nova_ecs/plugins/movement_plugin';
-import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
+import { multiplayer, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
+import { MultiRoom } from '../communication/multi_room_communicator';
 import { BayPlugin, BayReplenishStateResource } from './bay_plugin';
 import { DudeSourceComponent } from './boarding_plugin';
 import {
@@ -21,6 +24,7 @@ import {
     combatLedger,
     hasCombatOwnerBinding,
     mergeCombatPlayerState,
+    noteServerMissionBits,
     unbindCombatOwner,
 } from './combat_resources';
 import {
@@ -51,6 +55,7 @@ import { createEntityBudget, EntityBudgetResource } from './entity_budget';
 import { HiredEscortComponent } from './escort_plugin';
 import { WeaponConstructors } from './fire_weapon_plugin';
 import { FleetMemberComponent } from './fleet_component';
+import { FuelRegenPlugin } from './fuel_regen_plugin';
 import { GameDataResource } from './game_data_resource';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { JumpStateComponent } from './jump_plugin';
@@ -59,6 +64,7 @@ import { makeNpc } from './make_npc';
 import { makeSystem } from './make_system';
 import { MissionShipComponent } from './mission_ship_plugin';
 import { executeSetOperations, parseSetExpression } from './ncb';
+import { MultiRoomResource } from './nova_plugin';
 import {
     addNpcAIPhases,
     DeathAIComponent,
@@ -79,6 +85,7 @@ import {
     MissionBitsCodec,
     PlayerStateCodec,
     PlayerStateComponent,
+    PlayerStatePlugin,
     PlayerStorePort,
     PlayerStoreResource,
     projectPlayerStateForObserver,
@@ -89,6 +96,7 @@ import {
     ManageClientsSystem,
     PlayerStateSnapshots,
     RemovedPeerEvent,
+    ServerPlugin,
 } from './server_plugin';
 import {
     ServerReconciliationResource,
@@ -428,62 +436,102 @@ describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
         expect(serverWorld.entities.has('fighter-1')).toBeFalse();
     });
 
-    it('regenerates Vell-os and reactor fuel in makeBrowserSystem across all game modes', () => {
+    it('keeps VellosFuelRegen server-authoritative across Story and Conquest and does not mutate fuel in browser worlds', () => {
         const gameData = new MockGameData();
         gameData.data.System.map.set('nova:130', { ...getDefaultSystemData(), id: 'nova:130', planets: [] });
-        const browserWorld = makeBrowserSystem('nova:130', gameData);
-        const time = browserWorld.resources.get(TimeResource)!;
-        time.fixedDelta_ms = 500;
 
-        const vellosState = createInitialPlayerState();
-        vellosState.gameMode = 'story';
-        vellosState.shipId = 'nova:173';
-        vellosState.fuel = 100;
-        vellosState.combatResources = { shipId: 'nova:173', fuel: 100, ammo: {}, revision: 1 };
-        const vellosShip = new Entity('vellos')
-            .addComponent(PlayerStateComponent, vellosState)
-            .addComponent(ShipComponent, { id: 'nova:173' })
-            .addComponent(ShipDataComponent, { ...getDefaultShipData(), id: 'nova:173', fuelCapacity: 500 });
+        const makeVellosEntity = (name: string, gameMode: 'story' | 'conquest') => {
+            const state = createInitialPlayerState();
+            state.gameMode = gameMode;
+            state.shipId = 'nova:173';
+            state.fuel = 100;
+            state.combatResources = { shipId: 'nova:173', fuel: 100, ammo: {}, revision: 1 };
+            return new Entity(name)
+                .addComponent(PlayerStateComponent, state)
+                .addComponent(ShipComponent, { id: 'nova:173' })
+                .addComponent(ShipDataComponent, { ...getDefaultShipData(), id: 'nova:173', fuelCapacity: 500 });
+        };
 
-        const reactorState = createInitialPlayerState();
-        reactorState.shipId = 'nova:128';
-        reactorState.fuel = 100;
-        const reactorShip = new Entity('reactor')
-            .addComponent(PlayerStateComponent, reactorState)
-            .addComponent(ShipComponent, { id: 'nova:128' })
-            .addComponent(ShipDataComponent, { ...getDefaultShipData(), id: 'nova:128', fuelCapacity: 400 })
-            .addComponent(ShipPhysicsComponent, {
-                ...getDefaultShipData().physics,
-                energy: 400,
-                energyRecharge: 60,
-            });
+        const makeReactorEntity = (name: string) => {
+            const state = createInitialPlayerState();
+            state.shipId = 'nova:128';
+            state.fuel = 100;
+            return new Entity(name)
+                .addComponent(PlayerStateComponent, state)
+                .addComponent(ShipComponent, { id: 'nova:128' })
+                .addComponent(ShipDataComponent, { ...getDefaultShipData(), id: 'nova:128', fuelCapacity: 400 })
+                .addComponent(ShipPhysicsComponent, {
+                    ...getDefaultShipData().physics,
+                    energy: 400,
+                    energyRecharge: 60,
+                });
+        };
 
-        const normalState = createInitialPlayerState();
-        normalState.shipId = 'nova:128';
-        normalState.fuel = 100;
-        const normalShip = new Entity('normal')
-            .addComponent(PlayerStateComponent, normalState)
-            .addComponent(ShipComponent, { id: 'nova:128' })
-            .addComponent(ShipDataComponent, { ...getDefaultShipData(), id: 'nova:128', fuelCapacity: 400 })
-            .addComponent(ShipPhysicsComponent, {
-                ...getDefaultShipData().physics,
-                energy: 400,
-                energyRecharge: 0,
-            });
+        const makeNormalEntity = (name: string) => {
+            const state = createInitialPlayerState();
+            state.shipId = 'nova:128';
+            state.fuel = 100;
+            return new Entity(name)
+                .addComponent(PlayerStateComponent, state)
+                .addComponent(ShipComponent, { id: 'nova:128' })
+                .addComponent(ShipDataComponent, { ...getDefaultShipData(), id: 'nova:128', fuelCapacity: 400 })
+                .addComponent(ShipPhysicsComponent, {
+                    ...getDefaultShipData().physics,
+                    energy: 400,
+                    energyRecharge: 0,
+                });
+        };
 
-        browserWorld.entities.set('vellos', vellosShip);
-        browserWorld.entities.set('reactor', reactorShip);
-        browserWorld.entities.set('normal', normalShip);
-        browserWorld.step();
+        // 1. Server world regenerates Vell-os (Story & Conquest) and reactor ships, not normal ships.
+        const serverWorld = makeSystem('nova:130', gameData);
+        serverWorld.resources.set(PlatformResource, 'node');
+        const serverTime = serverWorld.resources.get(TimeResource)!;
+        serverTime.fixedDelta_ms = 500;
 
-        expect(vellosShip.components.get(PlayerStateComponent)!.fuel).toBeGreaterThan(100);
-        expect(vellosShip.components.get(PlayerStateComponent)!.combatResources?.fuel)
-            .toBe(vellosShip.components.get(PlayerStateComponent)!.fuel);
+        const storyVellos = makeVellosEntity('story-vellos', 'story');
+        const conquestVellos = makeVellosEntity('conquest-vellos', 'conquest');
+        const reactorShip = makeReactorEntity('reactor');
+        const normalShip = makeNormalEntity('normal');
+        serverWorld.entities.set('story-vellos', storyVellos);
+        serverWorld.entities.set('conquest-vellos', conquestVellos);
+        serverWorld.entities.set('reactor', reactorShip);
+        serverWorld.entities.set('normal', normalShip);
+        serverWorld.step();
+
+        expect(storyVellos.components.get(PlayerStateComponent)!.fuel).toBeGreaterThan(100);
+        expect(storyVellos.components.get(PlayerStateComponent)!.combatResources?.fuel)
+            .toBe(storyVellos.components.get(PlayerStateComponent)!.fuel);
+        expect(conquestVellos.components.get(PlayerStateComponent)!.fuel).toBeGreaterThan(100);
         expect(reactorShip.components.get(PlayerStateComponent)!.fuel).toBeGreaterThan(100);
         expect(normalShip.components.get(PlayerStateComponent)!.fuel).toBe(100);
+
+        // 2. Browser world does NOT register VellosFuelRegen and never mutates local or remote players' fuel.
+        const browserWorld = makeBrowserSystem('nova:130', gameData);
+        browserWorld.resources.set(PlatformResource, 'browser');
+        const browserTime = browserWorld.resources.get(TimeResource)!;
+        browserTime.fixedDelta_ms = 500;
+        const browserSystems = (browserWorld as unknown as { systems: readonly { name: string }[] }).systems;
+        expect(browserSystems.some(s => s.name === 'VellosFuelRegen')).toBeFalse();
+
+        const localPlayer = makeVellosEntity('local-player', 'story')
+            .addComponent(MultiplayerData, { owner: 'peer-local' });
+        const remotePlayer = makeVellosEntity('remote-player', 'conquest')
+            .addComponent(MultiplayerData, { owner: 'peer-remote' });
+        browserWorld.entities.set('local-player', localPlayer);
+        browserWorld.entities.set('remote-player', remotePlayer);
+        browserWorld.step();
+
+        expect(localPlayer.components.get(PlayerStateComponent)!.fuel).toBe(100);
+        expect(remotePlayer.components.get(PlayerStateComponent)!.fuel).toBe(100);
+
+        // Even if FuelRegenPlugin is manually added to a browser world, PlatformResource guards it.
+        browserWorld.addPlugin(FuelRegenPlugin);
+        browserWorld.step();
+        expect(localPlayer.components.get(PlayerStateComponent)!.fuel).toBe(100);
+        expect(remotePlayer.components.get(PlayerStateComponent)!.fuel).toBe(100);
     });
 
-    it('isolates concurrent server worlds with overlapping peer IDs and unbinds combat owners on disconnect', async () => {
+    it('isolates concurrent CombatLedgers with overlapping peer IDs, preserves bindings on room leave, and unbinds on server disconnect', async () => {
         const makeStore = (): PlayerStorePort => ({
             ready: Promise.resolve(),
             getTokenForPeer: () => 'tok-shared',
@@ -512,16 +560,29 @@ describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
         worldA.resources.set(PlatformResource, 'node');
         worldB.resources.set(PlatformResource, 'node');
 
-        const authA = await combatLedger(storeA, gameData).get('tok-shared');
-        const authB = await combatLedger(storeB, gameData).get('tok-shared');
+        const ledgerA = combatLedger(storeA, gameData);
+        const ledgerB = combatLedger(storeB, gameData);
+        const authA = await ledgerA.get('tok-shared');
+        const authB = await ledgerB.get('tok-shared');
         authA.balance.fuel = 400;
         authA.commit();
         authB.balance.fuel = 400;
         authB.commit();
-        // Deliberately bind overlapping peer ID 'peer-1' to authB last to prove worldA
-        // still uses entityA's CombatAuthorityComponent and worldA's ServerReconciliationResource.
+
+        // Both concurrent ledgers bind overlapping peer ID 'peer-1' independently with zero collision.
         bindCombatOwner('peer-1', authA);
         bindCombatOwner('peer-1', authB);
+        expect(ledgerA.owners.get('peer-1')).toBe(authA);
+        expect(ledgerB.owners.get('peer-1')).toBe(authB);
+        expect(hasCombatOwnerBinding('peer-1', ledgerA)).toBeTrue();
+        expect(hasCombatOwnerBinding('peer-1', ledgerB)).toBeTrue();
+
+        // unbindCombatOwner never unbinds when expected is undefined or belongs to another authority.
+        unbindCombatOwner('peer-1', undefined);
+        ledgerA.unbindOwner('peer-1', undefined);
+        ledgerA.unbindOwner('peer-1', authB);
+        expect(ledgerA.owners.get('peer-1')).toBe(authA);
+        expect(ledgerB.owners.get('peer-1')).toBe(authB);
 
         const stateA = createInitialPlayerState();
         stateA.fuel = 400;
@@ -590,16 +651,140 @@ describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
         expect(reconB.takePlayerStateEcho('peer-1')).toBeFalse();
         expect(authB.balance.fuel).toBe(400);
 
-        // ManageClientsSystem removes the disconnected entity and unbinds its combat owner.
-        worldB.resources.set(PlayerStoreResource, storeB);
-        worldB.resources.set(PlayerStateSnapshots, new Map());
-        worldB.addSystem(ManageClientsSystem);
-        expect(hasCombatOwnerBinding('peer-1')).toBeTrue();
-        worldB.emit(RemovedPeerEvent, 'peer-1');
-        worldB.step();
-        expect(worldB.entities.has('pB')).toBeFalse();
-        expect(hasCombatOwnerBinding('peer-1')).toBeFalse();
-        unbindCombatOwner('peer-1');
+        // (a) Hyperjump room leave (ManageClientsSystem) removes the room entity
+        //     but does NOT unbind the live pilot's authority or clear reconciliation.
+        worldA.resources.set(PlayerStateSnapshots, new Map());
+        worldA.addSystem(ManageClientsSystem);
+        worldA.emit(RemovedPeerEvent, 'peer-1');
+        worldA.step();
+        expect(worldA.entities.has('pA')).toBeFalse();
+        expect(hasCombatOwnerBinding('peer-1', ledgerA)).toBeTrue();
+        expect(ledgerA.owners.get('peer-1')).toBe(authA);
+        expect(reconA.hasPendingServerDestruction('peer-1', planet.id)).toBeTrue();
+
+        // (b) Server-level peer disconnect (communicator.peers.leave in ServerPlugin)
+        //     DOES unbind the peer's authority and clear reconciliation on that server's
+        //     ledger, while leaving concurrent ledgerB's 'peer-1' completely untouched.
+        const serverPeers = new Map<string, MockCommunicator>();
+        const serverComm = new MockCommunicator('server', serverPeers) as MockCommunicator & {
+            getPlayerToken(peer: string): string | undefined;
+        };
+        serverComm.getPlayerToken = () => 'tok-shared';
+        serverPeers.set('server', serverComm);
+        const serverWorldA = new World('server-a');
+        serverWorldA.resources.set(GameDataResource, gameData);
+        serverWorldA.resources.set(MultiRoomResource, new MultiRoom(serverComm));
+        serverWorldA.resources.set(PlayerStoreResource, storeA);
+        await serverWorldA.addPlugin(multiplayer(serverComm));
+        await serverWorldA.addPlugin(ServerPlugin);
+
+        serverComm.peers.current.next(new Set(['peer-1']));
+        expect(hasCombatOwnerBinding('peer-1', ledgerA)).toBeTrue();
+
+        // Disconnect peer-1 at server level -> ledgerA unbinds & clears reconciliation, ledgerB unaffected.
+        serverComm.peers.current.next(new Set());
+        expect(hasCombatOwnerBinding('peer-1', ledgerA)).toBeFalse();
+        expect(reconA.hasPendingServerDestruction('peer-1', planet.id)).toBeFalse();
+        expect(hasCombatOwnerBinding('peer-1', ledgerB)).toBeTrue();
+        expect(ledgerB.owners.get('peer-1')).toBe(authB);
+    });
+
+    it('coalesces missionBits Immer patches in PlayerStatePlugin getDelta without index shifting on merge', () => {
+        const makeDeltaWorld = (name: string) => {
+            const world = new World(name);
+            world.addPlugin(DeltaPlugin);
+            world.addPlugin(PlayerStatePlugin);
+            return world;
+        };
+
+        const clientWorld = makeDeltaWorld('client-delta');
+        const serverWorld = makeDeltaWorld('server-delta');
+        const clientDeltaMaker = clientWorld.resources.get(DeltaResource)!;
+        const serverDeltaMaker = serverWorld.resources.get(DeltaResource)!;
+
+        // Client starts with empty missionBits [].
+        const clientEntity = new Entity('pilot')
+            .addComponent(PlayerStateComponent, createInitialPlayerState());
+        clientDeltaMaker.getDelta(clientEntity); // Establish baseline
+
+        // Server already has b50 = true (pending server-authored bit in its reconciliation store).
+        const serverRecon = new ServerReconciliationStore();
+        serverWorld.resources.set(ServerReconciliationResource, serverRecon);
+        const serverInitial = createInitialPlayerState();
+        setMissionBit(serverInitial.missionBits, 50, true);
+        noteServerMissionBits('peer-delta', [[50, true]], serverRecon);
+        const serverEntity = new Entity('pilot')
+            .addComponent(PlayerStateComponent, serverInitial);
+        serverDeltaMaker.getDelta(serverEntity); // Establish baseline
+
+        const mergeContext = {
+            source: 'peer-delta',
+            peerIsAdmin: false,
+            localUuid: 'server',
+            localIsAdmin: true,
+            owner: 'peer-delta',
+            localEntity: serverEntity,
+            world: serverWorld,
+        };
+        const mergeFn = (component: any, local: unknown, remote: unknown) =>
+            component === PlayerStateComponent
+                ? mergeCombatPlayerState(local as any, remote as any, mergeContext)
+                : remote;
+
+        // 1. Client sets b10 from [] AND updates credits in the same tick.
+        const clientState = clientEntity.components.get(PlayerStateComponent)!;
+        setMissionBit(clientState.missionBits, 10, true);
+        clientState.credits = 12_345;
+        const setDelta = clientDeltaMaker.getDelta(clientEntity);
+        expect(setDelta?.componentDeltas?.has(PlayerStateComponent.name)).toBeTrue();
+        const setPatches = setDelta!.componentDeltas!.get(PlayerStateComponent.name) as Patch[];
+        const setMissionBitPatches = setPatches.filter(p => p.path[0] === 'missionBits');
+        expect(setMissionBitPatches.length).toBe(1);
+        expect(setMissionBitPatches[0]).toEqual({
+            op: 'replace',
+            path: ['missionBits'],
+            value: [false, false, false, false, false, false, false, false, false, false, true],
+        });
+        // Non-missionBits patches are preserved intact.
+        expect(setPatches.some(p => p.path[0] === 'credits')).toBeTrue();
+
+        // Apply onto server whose missionBits already has b50 = true -> NO splice shift (b61 stays false!).
+        serverDeltaMaker.applyRemoteDelta(serverEntity, setDelta!, mergeFn);
+        const serverAfterSet = serverEntity.components.get(PlayerStateComponent)!;
+        expect(hasMissionBit(serverAfterSet.missionBits, 10)).toBeTrue();
+        expect(hasMissionBit(serverAfterSet.missionBits, 50)).toBeTrue();
+        expect(hasMissionBit(serverAfterSet.missionBits, 61)).toBeFalse();
+        expect(serverAfterSet.credits).toBe(12_345);
+
+        // 2. Symmetry case: client clears b10 (trimming via pop() back to []).
+        const clientStateAfterSet = clientEntity.components.get(PlayerStateComponent)!;
+        setMissionBit(clientStateAfterSet.missionBits, 10, false);
+        expect(clientStateAfterSet.missionBits.length).toBe(0);
+        const clearDelta = clientDeltaMaker.getDelta(clientEntity);
+        const clearPatches = clearDelta!.componentDeltas!.get(PlayerStateComponent.name) as Patch[];
+        const clearMissionBitPatches = clearPatches.filter(p => p.path[0] === 'missionBits');
+        expect(clearMissionBitPatches).toEqual([
+            { op: 'replace', path: ['missionBits'], value: [] },
+        ]);
+
+        // Apply clear onto server -> b10 cleanly clears, server's pending b50 stays true, b61 stays false.
+        serverDeltaMaker.applyRemoteDelta(serverEntity, clearDelta!, mergeFn);
+        const serverAfterClear = serverEntity.components.get(PlayerStateComponent)!;
+        expect(hasMissionBit(serverAfterClear.missionBits, 10)).toBeFalse();
+        expect(hasMissionBit(serverAfterClear.missionBits, 50)).toBeTrue();
+        expect(hasMissionBit(serverAfterClear.missionBits, 61)).toBeFalse();
+
+        // 3. Setting a high bit (b9000) emits exactly 1 coalesced missionBits patch (not 9,001 add patches).
+        const clientStateBeforeHigh = clientEntity.components.get(PlayerStateComponent)!;
+        setMissionBit(clientStateBeforeHigh.missionBits, 9000, true);
+        const highDelta = clientDeltaMaker.getDelta(clientEntity);
+        const highPatches = highDelta!.componentDeltas!.get(PlayerStateComponent.name) as Patch[];
+        const highMissionBitPatches = highPatches.filter(p => p.path[0] === 'missionBits');
+        expect(highMissionBitPatches.length).toBe(1);
+        expect(highMissionBitPatches[0].op).toBe('replace');
+        expect(highMissionBitPatches[0].path).toEqual(['missionBits']);
+        expect((highMissionBitPatches[0].value as boolean[]).length).toBe(9001);
+        expect((highMissionBitPatches[0].value as boolean[])[9000]).toBeTrue();
     });
 
     it('handles compact missionBits JSON nulls, over-limit rejection, clear trimming, and wingmate Immer deltas without holes', () => {

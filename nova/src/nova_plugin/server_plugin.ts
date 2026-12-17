@@ -234,7 +234,6 @@ export const ManageClientsSystem = new System({
                     void playerStore.flush().catch(error => console.error(
                         'Failed to flush player state on disconnect', error));
                 }
-                unbindCombatOwner(removedPeer, authority);
                 snapshots.delete(uuid);
                 entities.delete(uuid);
             }
@@ -455,7 +454,8 @@ export const ServerPlugin: Plugin = {
             throw new Error('PlayerStoreResource must exist');
         }
         await playerStore.ready;
-        await combatLedger(playerStore, gameData).ready;
+        const ledger = combatLedger(playerStore, gameData);
+        await ledger.ready;
         const compatibilityProfile = world.resources.get(
             CompatibilityProfileResource) as CompatibilityProfile | undefined;
 
@@ -488,6 +488,14 @@ export const ServerPlugin: Plugin = {
             });
         });
 
+        communicator.peers.leave.subscribe(peer => {
+            const bound = ledger.owners.get(peer);
+            if (bound) {
+                unbindCombatOwner(peer, bound);
+            }
+            ledger.reconciliation.clear(peer);
+        });
+
         const validSystems = new Set((await gameData.ids).System);
         const attachedRooms = new Set<string>();
         const roomLifecycleChains = new Map<string, Promise<void>>();
@@ -497,7 +505,7 @@ export const ServerPlugin: Plugin = {
         const serverConquestTransferQueue =
             world.resources.get(ConquestBotTransferQueueResource)
             ?? new ConquestBotTransferQueue();
-        const serverReconciliation = combatLedger(playerStore, gameData).reconciliation;
+        const serverReconciliation = ledger.reconciliation;
 
         const attachSystemRoom = (
             roomId: string,

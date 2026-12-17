@@ -35,7 +35,6 @@ import {
 } from "./entity_budget";
 import { EscortPlugin } from "./escort_plugin";
 import { FireWeaponPlugin } from "./fire_weapon_plugin";
-import { FuelRegenPlugin } from "./fuel_regen_plugin";
 import { GameDataResource } from "./game_data_resource";
 import { HealthPlugin } from "./health_plugin";
 import { IonizedPlugin } from "./ionization_plugin";
@@ -126,7 +125,6 @@ export const SHARED_CORE_SYSTEM_PLUGINS: readonly Plugin[] = [
     WeaponPlugin,
     OutfitPlugin,
     PlayerStatePlugin,
-    FuelRegenPlugin,
     CollisionsPlugin,
     HealthPlugin,
     TargetPlugin,

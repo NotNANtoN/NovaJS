@@ -4,6 +4,7 @@ import { Plugin } from 'nova_ecs/plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { System } from 'nova_ecs/system';
 import { CombatAuthorityComponent } from './combat_resources';
+import { PlatformPlugin, PlatformResource } from './platform_plugin';
 import { PlayerStateComponent } from './player_state';
 import { ShipComponent, ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
 
@@ -17,10 +18,12 @@ export const VELLOS_FUEL_REGEN_PER_SEC: Readonly<Record<string, number>> = {
 };
 
 /**
- * Regenerates jump/weapon energy (`playerState.fuel`) for Vell-os psychic ships
- * and ships with positive `energyRecharge` so fuel-powered psychic beams and
- * hyperspace jumps work continuously in flight across both Story Co-op and
- * Galactic Conquest on both client and server.
+ * Server-authoritatively regenerates jump/weapon energy (`playerState.fuel`)
+ * for Vell-os psychic ships and ships with positive `energyRecharge` so
+ * fuel-powered psychic beams and hyperspace jumps work continuously in flight
+ * across both Story Co-op and Galactic Conquest. Server-authored
+ * `PlayerStateComponent` deltas replicate the updated fuel back to the owning
+ * client.
  */
 export const VellosFuelRegenSystem = new System({
     name: 'VellosFuelRegen',
@@ -30,9 +33,13 @@ export const VellosFuelRegenSystem = new System({
         Optional(ShipDataComponent),
         Optional(ShipPhysicsComponent),
         TimeResource,
+        PlatformResource,
         GetEntity,
     ] as const,
-    step(playerState, ship, shipData, shipPhysics, time, entity) {
+    step(playerState, ship, shipData, shipPhysics, time, platform, entity) {
+        if (platform !== 'node') {
+            return;
+        }
         const vellosRegen = VELLOS_FUEL_REGEN_PER_SEC[ship.id];
         const rawEnergyRecharge = shipPhysics?.energyRecharge ?? 0;
         const finiteEnergyRecharge = Number.isFinite(rawEnergyRecharge) ? rawEnergyRecharge : 0;
@@ -69,6 +76,9 @@ export const VellosFuelRegenSystem = new System({
 export const FuelRegenPlugin: Plugin = {
     name: 'FuelRegenPlugin',
     build(world) {
+        if (!world.resources.has(PlatformResource)) {
+            world.addPlugin(PlatformPlugin);
+        }
         world.addSystem(VellosFuelRegenSystem);
     },
     remove(world) {

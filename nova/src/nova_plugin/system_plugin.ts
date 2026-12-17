@@ -2,6 +2,7 @@ import { Plugin } from "nova_ecs/plugin";
 import { ConquestModePlugin } from "./conquest_mode";
 import { DerelictPlugin } from "./derelict_plugin";
 import { FleetPlugin } from "./fleet_plugin";
+import { FuelRegenPlugin } from "./fuel_regen_plugin";
 import { StorylineNpcDepartureRecorderResource } from "./jump_plugin";
 import { NpcInteractionPlugin } from "./npc_interaction_plugin";
 import { NpcPlugin } from "./npc_plugin";
@@ -27,6 +28,7 @@ export const SystemPlugin: Plugin = {
             );
         }
         addSystemPlugins(world, SHARED_CORE_SYSTEM_PLUGINS);
+        world.addPlugin(FuelRegenPlugin);
         world.addPlugin(NpcPlugin);
         world.addPlugin(PersPlugin);
         world.addPlugin(FleetPlugin);

@@ -17,7 +17,8 @@ import { makePlayerData, StoredPlayerData } from './player_data_projection';
 import {
     CombatBalance as Nonnegative, CombatCount as Count,
     type CombatResources, CombatResourcesCodec, createInitialPlayerState,
-    type PlayerState, PlayerStateComponent, type PlayerStorePort, toPersistentPlayerState,
+    type PlayerState, PlayerStateComponent, type PlayerStorePort,
+    PlayerStoreResource, toPersistentPlayerState,
 } from './player_state';
 import {
     hasPendingServerDestruction as hasPendingServerDestructionInStore,
@@ -74,15 +75,18 @@ function resolveSystemIds(ids: unknown, systemLookup: unknown): readonly string[
 
 // Filled from the weapon catalog, never from an owner's proposed inventory.
 const ammoIds = new Set<string>();
-const owners = new Map<string, CombatAuthority>();
-export function bindCombatOwner(owner: string, authority: CombatAuthority): void { owners.set(owner, authority); }
+export function bindCombatOwner(owner: string, authority: CombatAuthority): void {
+    authority.ledger.bindOwner(owner, authority);
+}
 export function unbindCombatOwner(owner: string, expected?: CombatAuthority): void {
-    if (expected !== undefined && owners.get(owner) !== expected) {
+    if (expected === undefined) {
         return;
     }
-    owners.delete(owner);
+    expected.ledger.unbindOwner(owner, expected);
 }
-export function hasCombatOwnerBinding(owner: string): boolean { return owners.has(owner); }
+export function hasCombatOwnerBinding(owner: string, ledger: CombatLedger): boolean {
+    return ledger.hasOwnerBinding(owner);
+}
 export function registerCombatAmmoIds(ids: Iterable<string>): void { for (const id of ids) ammoIds.add(id); }
 /** Whether the server ledger (not the owner) holds this outfit's count. */
 export function isCombatAmmoId(id: string): boolean { return ammoIds.has(id); }
@@ -93,12 +97,18 @@ export function resetAmmoToHullDefaults(balance: CombatResources, ship: { outfit
 function ownerWrite(context: ReplicationMergeContext): boolean {
     return context.localIsAdmin && !context.peerIsAdmin && context.source === context.owner;
 }
-function reconciliationForOwner(
+function authorityFromWorld(
+    world: ReplicationMergeContext['world'],
     owner: string,
+): CombatAuthority | undefined {
+    const store = world?.resources.get(PlayerStoreResource);
+    return store ? ledgers.get(store)?.owners.get(owner) : undefined;
+}
+function reconciliationForOwner(
     store?: ServerReconciliationStore,
     authority?: CombatAuthority,
 ): ServerReconciliationStore | undefined {
-    return store ?? authority?.ledger.reconciliation ?? owners.get(owner)?.ledger.reconciliation;
+    return store ?? authority?.ledger.reconciliation;
 }
 export function noteServerMissionBits(
     owner: string,
@@ -106,12 +116,11 @@ export function noteServerMissionBits(
     store?: ServerReconciliationStore,
     authority?: CombatAuthority,
 ): void {
-    const resolvedAuthority = authority ?? owners.get(owner);
     recordServerMissionBits(
         owner,
-        resolvedAuthority,
+        authority,
         changes,
-        reconciliationForOwner(owner, store, resolvedAuthority),
+        reconciliationForOwner(store, authority),
     );
 }
 export function noteServerStellarChanges(
@@ -120,12 +129,11 @@ export function noteServerStellarChanges(
     store?: ServerReconciliationStore,
     authority?: CombatAuthority,
 ): void {
-    const resolvedAuthority = authority ?? owners.get(owner);
     recordServerStellarChanges(
         owner,
-        resolvedAuthority,
+        authority,
         changes,
-        reconciliationForOwner(owner, store, resolvedAuthority),
+        reconciliationForOwner(store, authority),
     );
 }
 export function hasPendingServerDestruction(
@@ -137,7 +145,7 @@ export function hasPendingServerDestruction(
     return hasPendingServerDestructionInStore(
         owner,
         planetId,
-        reconciliationForOwner(owner, store, authority),
+        reconciliationForOwner(store, authority),
     );
 }
 export function takePlayerStateEcho(
@@ -147,12 +155,8 @@ export function takePlayerStateEcho(
 ): boolean {
     return takePlayerStateEchoInStore(
         owner,
-        reconciliationForOwner(owner, store, authority),
+        reconciliationForOwner(store, authority),
     );
-}
-function ownerForAuthority(authority: CombatAuthority): string | undefined {
-    for (const [owner, candidate] of owners) if (candidate === authority) return owner;
-    return undefined;
 }
 
 export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
@@ -163,7 +167,7 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     // once. Absolute min(local, remote) would erase transfers/refills when an
     // older client snapshot arrives; trusting the submitted basis would mint fuel.
     const authority = context.localEntity?.components.get(CombatAuthorityComponent)
-        ?? owners.get(context.owner);
+        ?? authorityFromWorld(context.world, context.owner);
     const debit = authority ? authority.acceptOwnerFuel(remote) : 0;
     if (authority && debit > 0) {
         authority.balance.fuel = Math.max(0, authority.balance.fuel - debit);
@@ -450,6 +454,7 @@ export type CombatShopResult = { balance: CombatResources; credits: number; land
 /** One ledger per PlayerStore, shared across rooms and retained while landed. */
 export class CombatLedger {
     readonly records = new Map<string, CombatAuthority>();
+    readonly owners = new Map<string, CombatAuthority>();
     readonly reconciliation = new ServerReconciliationStore();
     private readonly loading = new Map<string, Promise<CombatAuthority>>();
     readonly ready: Promise<void>;
@@ -459,6 +464,24 @@ export class CombatLedger {
             const weapons = await Promise.all(ids.Weapon.map(id => gameData.data.Weapon.get(id)));
             registerCombatAmmoIds(weapons.flatMap(weapon => [...ammoOutfitIds(weapon.ammoType)]));
         })();
+    }
+    bindOwner(owner: string, authority: CombatAuthority): void {
+        this.owners.set(owner, authority);
+    }
+    unbindOwner(owner: string, expected: CombatAuthority | undefined): void {
+        if (expected === undefined || this.owners.get(owner) !== expected) {
+            return;
+        }
+        this.owners.delete(owner);
+    }
+    hasOwnerBinding(owner: string): boolean {
+        return this.owners.has(owner);
+    }
+    ownerForAuthority(authority: CombatAuthority): string | undefined {
+        for (const [owner, candidate] of this.owners) {
+            if (candidate === authority) return owner;
+        }
+        return undefined;
     }
     getSync(token: string): CombatAuthority | undefined { return this.records.get(token); }
     get(token: string): Promise<CombatAuthority> {
@@ -509,10 +532,10 @@ export class CombatLedger {
         catch (error) { old.retired = false; throw error; }
         this.records.delete(token);
         this.loading.delete(token);
-        for (const [owner, authority] of owners) {
+        for (const [owner, authority] of [...this.owners]) {
             if (authority === old) {
                 this.reconciliation.clear(owner);
-                owners.delete(owner);
+                this.unbindOwner(owner, old);
             }
         }
         const fresh = await this.get(token);
@@ -636,9 +659,9 @@ export class CombatLedger {
             case 'open': {
                 // Destruction is per pilot: the owner's own record, plus any
                 // destruction the server recorded that it has not seen yet.
-                const owner = ownerForAuthority(authority);
+                const owner = this.ownerForAuthority(authority);
                 const destroyed = sanitizedState.destroyedStellars?.some(id => sameResourceId(id, planet.id))
-                    || Boolean(owner && hasPendingServerDestruction(owner, planet.id, this.reconciliation));
+                    || Boolean(owner && hasPendingServerDestruction(owner, planet.id, this.reconciliation, authority));
                 assert(!destroyed, `${planet.name || planet.id} has been destroyed`);
                 assert(planet.canLand && planetInSystem,
                     `Not at this spaceport (planet: ${planet.id} (${planet.name || 'unknown'}), current system: ${system?.id} (${system?.name || 'unknown'}))`);

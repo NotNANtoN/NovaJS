@@ -1,3 +1,4 @@
+import type { Patch } from 'immer';
 import { Either } from 'nova_ecs/either';
 import * as t from 'io-ts';
 import { FUEL_PER_JUMP } from './fuel';
@@ -5,7 +6,7 @@ import { mergeCombatPlayerState } from './combat_resources';
 import { replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Errors } from 'io-ts';
 import { Component } from 'nova_ecs/component';
-import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
+import { DeltaResource, immerGetDelta } from 'nova_ecs/plugins/delta_plugin';
 import { Plugin } from 'nova_ecs/plugin';
 import { Resource } from 'nova_ecs/resource';
 import {
@@ -1055,6 +1056,34 @@ export const PlayerStatePlugin: Plugin = {
         }
         deltaMaker.addComponent(PlayerStateComponent, {
             componentType: PlayerStateCodec,
+            getDelta(a, b, patches) {
+                const raw = immerGetDelta(a, b, patches);
+                if (!raw) {
+                    return undefined;
+                }
+                let hasMissionBitsPatch = false;
+                for (const patch of raw) {
+                    if (patch.path[0] === 'missionBits') {
+                        hasMissionBitsPatch = true;
+                        break;
+                    }
+                }
+                if (!hasMissionBitsPatch) {
+                    return raw;
+                }
+                const coalesced: Patch[] = [];
+                for (const patch of raw) {
+                    if (patch.path[0] !== 'missionBits') {
+                        coalesced.push(patch);
+                    }
+                }
+                coalesced.push({
+                    op: 'replace',
+                    path: ['missionBits'],
+                    value: trimTrailingFalseBits(b.missionBits),
+                });
+                return coalesced;
+            },
         });
     },
 };
