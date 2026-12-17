@@ -530,7 +530,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
 export function formatPrice(p: number): string {
     const mil = 1_000_000;
     if (p >= mil) {
-        const modmil = String(p % mil).substring(0, 3).padEnd(3, '0');
+        const modmil = String(Math.floor(p % mil)).padStart(6, '0').slice(0, 3);
         return `${Math.floor(p / mil).toLocaleString()}.${modmil}M cr`;
     }
     return `${p.toLocaleString()} cr`;

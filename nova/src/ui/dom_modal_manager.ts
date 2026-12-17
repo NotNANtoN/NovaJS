@@ -40,7 +40,7 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
         || tag === 'SELECT' || tag === 'TEXTAREA';
 }
 
-function isTextEntryTarget(target: EventTarget | null): boolean {
+export function isTextEntryTarget(target: EventTarget | null): boolean {
     const el = target as HTMLElement | null;
     if (!el) return false;
     const tag = el.tagName;

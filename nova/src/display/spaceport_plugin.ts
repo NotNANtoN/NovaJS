@@ -13,6 +13,7 @@ import { Plugin } from 'nova_ecs/plugin';
 import { CommunicatorResource, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Provide } from 'nova_ecs/provide';
 import { Query } from 'nova_ecs/query';
+import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { GameData } from '../client/gamedata/GameData';
 import { reportClientError } from '../client/client_telemetry';
@@ -108,9 +109,12 @@ interface RecoveryDialogHandle {
     close(): void;
 }
 
+const LandingRecoveryDialogResource = new Resource<RecoveryDialogHandle>('LandingRecoveryDialog');
+
 function landingRecoveryDialog(error: unknown, retry: () => Promise<void>): RecoveryDialogHandle {
     ensureStartMenuStyles();
     const backdrop = document.createElement('div');
+    backdrop.dataset.novaModalId = LANDING_RECOVERY_MODAL_ID;
     backdrop.setAttribute('style', 'position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.78);');
     const panel = document.createElement('div');
     panel.className = 'nova-panel';
@@ -215,7 +219,6 @@ export const LandSystem = new System({
         }
         spaceport.container.position.x = x / 2;
         spaceport.container.position.y = y / 2;
-        let recoveryDialog: RecoveryDialogHandle | undefined;
 
         void runLandingSession({
             authorize: () => spaceport.authorizeLanding(playerShip),
@@ -256,8 +259,8 @@ export const LandSystem = new System({
                 return playerShip;
             },
             restore: newShip => {
-                recoveryDialog?.close();
-                recoveryDialog = undefined;
+                world.resources.get(LandingRecoveryDialogResource)?.close();
+                world.resources.delete(LandingRecoveryDialogResource);
                 if (communicator?.uuid) newShip.components.set(MultiplayerData, { owner: communicator.uuid });
                 if (!newShip.components.has(FireSyncLocalStateComponent)) {
                     newShip.components.set(FireSyncLocalStateComponent, preservedFireSync);
@@ -272,8 +275,9 @@ export const LandSystem = new System({
             },
             abort: () => spaceport.cancelLandingPresentation(),
             failed: (error, retry) => {
-                recoveryDialog?.close();
-                recoveryDialog = landingRecoveryDialog(error, retry);
+                world.resources.get(LandingRecoveryDialogResource)?.close();
+                const handle = landingRecoveryDialog(error, retry);
+                world.resources.set(LandingRecoveryDialogResource, handle);
             },
         });
     }
@@ -297,6 +301,8 @@ export const SpaceportPlugin: Plugin = {
         world.addSystem(SpaceportResizeSystem);
     },
     remove(world) {
+        world.resources.get(LandingRecoveryDialogResource)?.close();
+        world.resources.delete(LandingRecoveryDialogResource);
         domModalManager.close(LANDING_RECOVERY_MODAL_ID);
         for (const entity of world.entities.values()) {
             entity.components.get(SpaceportComponent)?.dispose();

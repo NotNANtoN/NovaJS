@@ -511,10 +511,12 @@ async function transitionTo(
         }, 1200);
     }
     const updateProgress = (pct: number, label: string) => {
-        if (signal?.aborted || !overlayVisible) return;
+        if (signal?.aborted) return;
         latestPct = pct;
         latestLabel = label;
-        setEnteringProgress(pct, label);
+        if (overlayVisible) {
+            setEnteringProgress(pct, label);
+        }
     };
     try {
         throwIfCancelled();
@@ -1050,12 +1052,17 @@ async function showMainMenu(playerData: PlayerData | undefined) {
             console.error('Failed to enter game', error);
             await showFlightLoadError(error);
         }
-        await showMainMenu({
+        const retryPlayerData: PlayerData = {
             ...playerData,
             uuid: communicator.uuid ?? 'client',
             playerState: selection.playerState,
-            ...(selection.ship === undefined ? {} : { ship: selection.ship }),
-        });
+        };
+        if (selection.ship !== undefined) {
+            retryPlayerData.ship = selection.ship;
+        } else {
+            delete retryPlayerData.ship;
+        }
+        await showMainMenu(retryPlayerData);
     }
 }
 

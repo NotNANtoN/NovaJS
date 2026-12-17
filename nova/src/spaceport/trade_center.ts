@@ -20,6 +20,7 @@ import {
     heldCommodityTons,
     sellCommodity,
 } from '../nova_plugin/trade_model';
+import { isTextEntryTarget } from '../ui/dom_modal_manager';
 import { DomModal, el, isDomAvailable, makeUiButton } from '../ui/dom_ui';
 import { MenuControls } from './menu_controls';
 import {
@@ -151,6 +152,10 @@ export class TradeCenter extends DomModal<Entity> {
     }
 
     protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
+        if (!this.controls.isBound || isTextEntryTarget(event.target)
+            || event.ctrlKey || event.metaKey || event.altKey) {
+            return false;
+        }
         if (event.key === 'ArrowUp') {
             this.moveSelection(-1);
             return true;
@@ -159,7 +164,7 @@ export class TradeCenter extends DomModal<Entity> {
             this.moveSelection(1);
             return true;
         }
-        return false;
+        return super.onModalKeyDown(event);
     }
 
     override async show(input: Entity): Promise<Entity> {

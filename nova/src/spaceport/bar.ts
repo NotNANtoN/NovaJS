@@ -4,6 +4,7 @@ import { GameData } from '../client/gamedata/GameData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { MAXIMUM_ESCORTS } from '../nova_plugin/escort_terms';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
+import { isTextEntryTarget } from '../ui/dom_modal_manager';
 import { el, makeUiButton, setElementVisible } from '../ui/dom_ui';
 import {
     BAR_STRING_LISTS,
@@ -150,6 +151,27 @@ export class Bar extends MissionBoard {
         }
     }
 
+    protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
+        if (this.mode === 'hub') {
+            if (!this.controls.isBound || isTextEntryTarget(event.target)
+                || event.ctrlKey || event.metaKey || event.altKey) {
+                return false;
+            }
+            if (event.key === 'ArrowUp') {
+                this.flavorIndex--;
+                this.renderFlavor();
+                return true;
+            }
+            if (event.key === 'ArrowDown') {
+                this.flavorIndex++;
+                this.renderFlavor();
+                return true;
+            }
+            return super.onModalKeyDown(event);
+        }
+        return super.onModalKeyDown(event);
+    }
+
     protected override onOffersUpdated(): void {
         if (this.missionsBtn) {
             this.missionsBtn.disabled = this.offerCount === 0;
@@ -191,6 +213,9 @@ export class Bar extends MissionBoard {
             this.controls.bind();
         }
         this.renderFlavor();
+        if (this.visible) {
+            this.focusInitialElement();
+        }
     }
 
     private showMissions() {
@@ -202,6 +227,9 @@ export class Bar extends MissionBoard {
         setElementVisible(this.boardFooterEl, true);
         this.controls.controls = this.missionControls;
         this.controls.bind();
+        if (this.visible) {
+            this.focusInitialElement();
+        }
     }
 
     private async loadRetailStrings() {

@@ -132,7 +132,7 @@ export class Spaceport extends DomModal<Entity> {
         this.missionInfo.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
 
         const showMissionInfo = async (from?: MissionBoard) => {
-            if (this.combatBusy || this.missionInfoOpen || (!from && this.subDialogOpen)) return;
+            if (this.combatBusy || !this.readyToDepart || this.missionInfoOpen || (!from && this.subDialogOpen)) return;
             this.missionInfoOpen = true;
             if (!from) this.subDialogOpen = true;
             this.controls.unbind();
@@ -170,7 +170,7 @@ export class Spaceport extends DomModal<Entity> {
         this.tradeCenter.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
 
         const showOutfitter = async () => {
-            if (this.combatBusy || this.subDialogOpen) return;
+            if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
             if (!this.data || !hasSpaceportService(this.data, 'outfitter')) {
                 return;
             }
@@ -215,7 +215,7 @@ export class Spaceport extends DomModal<Entity> {
         };
 
         const showShipyard = async () => {
-            if (this.combatBusy || this.subDialogOpen) return;
+            if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
             if (!this.data || !hasSpaceportService(this.data, 'shipyard')) {
                 return;
             }
@@ -282,7 +282,7 @@ export class Spaceport extends DomModal<Entity> {
         };
 
         const showMissionBbs = async () => {
-            if (this.combatBusy || this.subDialogOpen) return;
+            if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
             this.subDialogOpen = true;
             this.controls.unbind();
             try {
@@ -300,7 +300,7 @@ export class Spaceport extends DomModal<Entity> {
         };
 
         const showBar = async () => {
-            if (this.combatBusy || this.subDialogOpen) return;
+            if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
             if (!this.data || !hasSpaceportService(this.data, 'bar')) {
                 return;
             }
@@ -323,7 +323,7 @@ export class Spaceport extends DomModal<Entity> {
         };
 
         const showTradeCenter = async () => {
-            if (this.combatBusy || this.subDialogOpen) return;
+            if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
             if (!this.data || !this.tradeCenterAvailable) {
                 return;
             }
@@ -346,7 +346,7 @@ export class Spaceport extends DomModal<Entity> {
         };
 
         const showShipInfo = async () => {
-            if (this.combatBusy || this.subDialogOpen) return;
+            if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
             this.subDialogOpen = true;
             this.controls.unbind();
             try {
@@ -539,7 +539,7 @@ export class Spaceport extends DomModal<Entity> {
             try {
                 const outfit = await this.gameData.data.Outfit.get(id);
                 if (outfit.isAutoRecharger) {
-                    await this.recharge(ship, 'Auto-recharger');
+                    await this.performRecharge(ship, 'Auto-recharger');
                     return;
                 }
             } catch {
@@ -549,6 +549,11 @@ export class Spaceport extends DomModal<Entity> {
     }
 
     private async recharge(ship: Entity = this.input, buyer = 'Recharged'): Promise<void> {
+        if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
+        await this.performRecharge(ship, buyer);
+    }
+
+    private async performRecharge(ship: Entity, buyer: string): Promise<void> {
         if (this.combatBusy) return;
         const state = ship.components.get(PlayerStateComponent);
         const capacity = ship.components.get(ShipDataComponent)?.fuelCapacity ?? 0;
@@ -622,9 +627,6 @@ export class Spaceport extends DomModal<Entity> {
                     }
                     this.input.components.set(PlayerStateComponent, { ...state });
                     this.onUpdateShip?.(this.input);
-                }
-                if (location === MissionOfferLocation.MainSpaceport && this.container.visible) {
-                    this.controls.bind();
                 }
                 this.onUpdateShip?.(this.input);
                 this.refreshHeaderAndRecharge();
@@ -705,6 +707,8 @@ export class Spaceport extends DomModal<Entity> {
 
     cancelLandingPresentation(): void {
         this.setReadyToDepart(false);
+        this.subDialogOpen = false;
+        this.missionInfoOpen = false;
         this.container.visible = false;
         this.suspendControls();
         this.bar.cancelSubDialogs();
@@ -756,26 +760,47 @@ export class Spaceport extends DomModal<Entity> {
 
             if (allLandingNotices.length > 0) {
                 this.controls.unbind();
-                for (const notice of allLandingNotices) {
-                    try {
-                        await this.landingNoticeDialog.show(notice);
-                    } catch (error) {
-                        reportDialogFailure('landing notice', error);
+                this.subDialogOpen = true;
+                try {
+                    for (const notice of allLandingNotices) {
+                        if (!this.container.visible) break;
+                        try {
+                            await this.landingNoticeDialog.show(notice);
+                        } catch (error) {
+                            reportDialogFailure('landing notice', error);
+                        }
                     }
+                } finally {
+                    this.subDialogOpen = false;
                 }
+            }
+
+            if (!this.container.visible) {
+                return input;
+            }
+
+            this.subDialogOpen = true;
+            try {
+                await this.presentServiceMissionOffers(MissionOfferLocation.MainSpaceport);
+            } finally {
+                this.subDialogOpen = false;
+            }
+
+            if (!this.container.visible) {
+                return input;
             }
 
             this.startAmbientSound();
             this.setReadyToDepart(true);
-            const showing = super.show(input);
-            void this.presentServiceMissionOffers(MissionOfferLocation.MainSpaceport);
-            return await showing;
+            return await super.show(input);
         } catch (error) {
             this.container.visible = false;
             this.controls.unbind();
             throw error;
         } finally {
             this.setReadyToDepart(false);
+            this.subDialogOpen = false;
+            this.missionInfoOpen = false;
             this.rechargeNoticeText = '';
             this.stopAmbientSound();
         }
@@ -815,7 +840,7 @@ export class Spaceport extends DomModal<Entity> {
     }
 
     protected override async done() {
-        if (this.combatBusy || this.readyToDepart === false) return;
+        if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
         const state = this.input.components.get(PlayerStateComponent);
         if (state?.combatResources) {
             this.combatBusy = true;

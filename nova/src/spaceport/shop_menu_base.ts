@@ -6,6 +6,7 @@ import { Bits64 } from '../nova_plugin/contribute';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
 import { PlayerState } from '../nova_plugin/player_state';
+import { isTextEntryTarget } from '../ui/dom_modal_manager';
 import { DomModal, DomModalShellOptions, el, isDomAvailable, makeArtImage } from '../ui/dom_ui';
 import { formatShopItemDescription } from './availability';
 import { contributeForPlayer } from './player_contribute_context';
@@ -166,11 +167,15 @@ export abstract class ShopMenuBase<
     }
 
     protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
+        if (!this.controls.isBound || isTextEntryTarget(event.target)
+            || event.ctrlKey || event.metaKey || event.altKey) {
+            return false;
+        }
         if (event.key === 'ArrowLeft') { this.moveSelection(-1); return true; }
         if (event.key === 'ArrowRight') { this.moveSelection(1); return true; }
         if (event.key === 'ArrowUp') { this.moveSelection(-3); return true; }
         if (event.key === 'ArrowDown') { this.moveSelection(3); return true; }
-        return false;
+        return super.onModalKeyDown(event);
     }
 
     protected async refreshGrid(prebuilt?: TItem[]): Promise<void> {

@@ -15,6 +15,7 @@ import {
 } from '../nova_plugin/player_state';
 import { normalizeRealmMode, RealmGameMode } from '../nova_plugin/realm';
 import { deriveWingId } from '../nova_plugin/wing';
+import { isTextEntryTarget } from '../ui/dom_modal_manager';
 import { DomModal, el, isDomAvailable, makeUiButton } from '../ui/dom_ui';
 import { MenuControls } from './menu_controls';
 
@@ -198,6 +199,10 @@ export class PlayerDirectoryDialog extends DomModal<string | undefined> {
     }
 
     protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
+        if (!this.controls.isBound || isTextEntryTarget(event.target)
+            || event.ctrlKey || event.metaKey || event.altKey) {
+            return false;
+        }
         if (event.key === 'ArrowUp') {
             this.moveSelection(-1);
             return true;
@@ -206,7 +211,7 @@ export class PlayerDirectoryDialog extends DomModal<string | undefined> {
             this.moveSelection(1);
             return true;
         }
-        return false;
+        return super.onModalKeyDown(event);
     }
 
     setContext(context: PlayerDirectoryContext): void {

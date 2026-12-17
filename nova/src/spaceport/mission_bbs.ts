@@ -55,6 +55,7 @@ import {
 } from '../nova_plugin/procedural_missions';
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { visibleGalaxy } from '../nova_plugin/system_variants';
+import { isTextEntryTarget } from '../ui/dom_modal_manager';
 import { DomModal, el, isDomAvailable, makeArtImage, makeUiButton } from '../ui/dom_ui';
 import { MenuControls } from './menu_controls';
 import { contributeForPlayer } from './player_contribute_context';
@@ -354,9 +355,13 @@ export class MissionInfo extends DomModal<Entity> {
     get statusText(): string { return this.statusTextValue; }
 
     protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
+        if (!this.controls.isBound || isTextEntryTarget(event.target)
+            || event.ctrlKey || event.metaKey || event.altKey) {
+            return false;
+        }
         if (event.key === 'ArrowUp') { this.moveSelection(-1); return true; }
         if (event.key === 'ArrowDown') { this.moveSelection(1); return true; }
-        return false;
+        return super.onModalKeyDown(event);
     }
 
     private async loadCargoNames() {
@@ -732,9 +737,13 @@ export abstract class MissionBoard extends DomModal<Entity> {
     }
 
     protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
+        if (!this.controls.isBound || isTextEntryTarget(event.target)
+            || event.ctrlKey || event.metaKey || event.altKey) {
+            return false;
+        }
         if (event.key === 'ArrowUp') { this.moveSelection(-1); return true; }
         if (event.key === 'ArrowDown') { this.moveSelection(1); return true; }
-        return false;
+        return super.onModalKeyDown(event);
     }
 
     override async show(input: Entity): Promise<Entity> {

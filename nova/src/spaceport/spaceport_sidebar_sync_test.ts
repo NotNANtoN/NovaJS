@@ -328,6 +328,7 @@ describe('spaceport sidebar status bar synchronization', () => {
         (spaceport as any).input = ship;
         (spaceport as any).data = planet;
         (spaceport as any).tradeCenterAvailable = true;
+        (spaceport as any).readyToDepart = true;
 
         const presentedLocations: MissionOfferLocation[] = [];
         spyOn(spaceport as any, 'presentServiceMissionOffers').and.callFake(async (location: MissionOfferLocation) => {

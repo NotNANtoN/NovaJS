@@ -444,12 +444,15 @@ export class StartMenu {
                 resolvePromise({ playerState: state, ship, continued });
             };
             let showMainMenu: (focusLabel?: string) => void;
-            const onNewPilotCreated = (state: PlayerState) => {
+            const onNewPilotCreated = (state: PlayerState, isCancelled?: () => boolean) => {
                 const previous = current;
                 const previousShip = currentShip;
                 const archive = shouldArchivePilot(
                     previous, currentIsNew, savedAt);
                 const launchNewPilot = () => {
+                    if (isCancelled?.()) {
+                        return;
+                    }
                     state.gameMode = this.selectedGameMode;
                     if (this.selectedGameMode === 'conquest') {
                         state.conquestFaction = this.selectedConquestFaction;
@@ -560,7 +563,7 @@ export class StartMenu {
             ship?: EncodedEntity,
         ) => void,
         continued: boolean,
-        onNewPilotCreated: (state: PlayerState) => void,
+        onNewPilotCreated: (state: PlayerState, isCancelled?: () => boolean) => void,
         showMainMenu: (focusLabel?: string) => void,
         focusLabel?: string,
         refreshSnapshots?: () => Promise<readonly PlayerSnapshotSummary[]>,
@@ -993,7 +996,7 @@ export class StartMenu {
     }
 
     private showNameEntry(
-        onCreated: (state: PlayerState) => void,
+        onCreated: (state: PlayerState, isCancelled: () => boolean) => void,
         showMainMenu: () => void,
     ) {
         this.dialogs?.clear();
@@ -1044,7 +1047,7 @@ export class StartMenu {
             }
             state.pilotName = name || state.pilotName
                 || INITIAL_PLAYER_STATE.pilotName;
-            onCreated(state);
+            onCreated(state, () => cancelled);
         };
         const goBack = () => {
             cancelled = true;

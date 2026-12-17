@@ -9,7 +9,7 @@ import { createInitialPlayerState, PlayerState } from '../nova_plugin/player_sta
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
 import { FakeDomEnv, installFakeDom } from '../ui/dom_test_harness';
 import { domModalManager } from '../ui/dom_modal_manager';
-import { Outfitter } from './outfitter';
+import { formatPrice, Outfitter } from './outfitter';
 
 describe('Outfitter Conquest buy/sell workflow', () => {
     let dom: FakeDomEnv;
@@ -208,5 +208,13 @@ describe('Outfitter Conquest buy/sell workflow', () => {
 
         dom.dispatchKey('keydown', { key: 'Escape' });
         await resultPromise;
+    });
+
+    it('formats million-credit prices with leading zero padding on fractional digits', () => {
+        expect(formatPrice(1_050_000)).toBe('1.050M cr');
+        expect(formatPrice(1_000_000)).toBe('1.000M cr');
+        expect(formatPrice(1_005_000)).toBe('1.005M cr');
+        expect(formatPrice(2_500_000)).toBe('2.500M cr');
+        expect(formatPrice(999_999)).toBe('999,999 cr');
     });
 });

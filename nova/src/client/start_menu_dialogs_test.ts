@@ -233,4 +233,59 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             dom.cleanup();
         }
     });
+
+    it('does not launch New Pilot if cancelled while archivePilot POST is still in flight', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu } = await import('./start_menu');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+        const origFetch = globalThis.fetch;
+        (globalThis as any).fetch = async () => ({
+            ok: true,
+            json: async () => createInitialPlayerState(),
+        });
+        try {
+            let resolveArchive!: (value: any) => void;
+            const archivePromise = new Promise<any>(resolve => {
+                resolveArchive = resolve;
+            });
+            const existingState = createInitialPlayerState();
+            existingState.pilotName = 'Existing Captain';
+
+            const menu = new StartMenu(undefined, { compatibilityProfile: 'modern' });
+            let resolved = false;
+            void menu.show(
+                {
+                    uuid: 'pilot-1',
+                    playerState: existingState,
+                    savedAt: 1_000,
+                } as any,
+                undefined,
+                undefined,
+                () => archivePromise,
+            ).then(() => {
+                resolved = true;
+            });
+
+            const newPilotBtn = dom.body.querySelector('[data-menu-action="New Pilot"]')!;
+            newPilotBtn.click();
+
+            const launchBtn = dom.body.querySelectorAll('button').find(b => b.textContent === 'Launch')!;
+            const backBtn = dom.body.querySelectorAll('button').find(b => b.textContent === 'Back')!;
+            launchBtn.click();
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            // User clicks Back while archivePilot POST is still in flight
+            backBtn.click();
+            resolveArchive([]);
+            await new Promise(resolve => setTimeout(resolve, 10));
+
+            expect(resolved).toBeFalse();
+            expect(dom.body.querySelector('[data-menu-action="Enter Ship"]')).toBeTruthy();
+        } finally {
+            hideEnteringOverlay();
+            globalThis.fetch = origFetch;
+            dom.cleanup();
+        }
+    });
 });

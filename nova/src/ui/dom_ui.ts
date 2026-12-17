@@ -1,9 +1,9 @@
 import { firstValueFrom, Observable, Subject } from 'rxjs';
 import { artworkUrl } from '../client/artwork_url';
 import { GameData } from '../client/gamedata/GameData';
-import { ControlEvent } from '../nova_plugin/controls_plugin';
+import { ControlEvent, getActiveControls } from '../nova_plugin/controls_plugin';
 import { MenuControls } from '../spaceport/menu_controls';
-import { domModalManager } from './dom_modal_manager';
+import { domModalManager, isTextEntryTarget } from './dom_modal_manager';
 import { ensureDomUiStyles } from './dom_ui_styles';
 
 export type DomChild = Node | HTMLElement | string | undefined | false | null;
@@ -101,6 +101,47 @@ export function makeArtImage(
 export function setElementVisible(element: HTMLElement | undefined, visible: boolean): void {
     if (!element) return;
     element.style.display = visible ? '' : 'none';
+}
+
+function isVisibleAndEnabled(element: HTMLElement): boolean {
+    if ((element as HTMLButtonElement).disabled || element.hasAttribute?.('disabled')) {
+        return false;
+    }
+    let node: HTMLElement | null = element;
+    while (node) {
+        if (node.hidden || node.style?.display === 'none' || node.classList?.contains('is-hidden')) {
+            return false;
+        }
+        node = node.parentElement;
+    }
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+        const computed = window.getComputedStyle(element);
+        if (computed.display === 'none' || computed.visibility === 'hidden') {
+            return false;
+        }
+    }
+    return true;
+}
+
+function eventModifiersMatch(event: KeyboardEvent, modifiers: readonly string[]): boolean {
+    for (const modifier of modifiers) {
+        if (typeof event.getModifierState === 'function') {
+            if (!event.getModifierState(modifier)) {
+                return false;
+            }
+        } else if (modifier === 'Shift') {
+            if (!event.shiftKey) return false;
+        } else if (modifier === 'Control') {
+            if (!event.ctrlKey) return false;
+        } else if (modifier === 'Alt') {
+            if (!event.altKey) return false;
+        } else if (modifier === 'Meta') {
+            if (!event.metaKey) return false;
+        } else {
+            return false;
+        }
+    }
+    return true;
 }
 
 export interface CompatContainer {
@@ -324,12 +365,14 @@ export abstract class DomModal<T> {
 
     protected focusInitialElement(): void {
         if (!this.dialogEl) return;
-        const autoFocus = this.dialogEl.querySelector<HTMLElement>('[data-autofocus]');
-        if (autoFocus) {
-            autoFocus.focus?.();
-        } else {
-            this.dialogEl.focus?.();
+        const candidates = this.dialogEl.querySelectorAll<HTMLElement>('[data-autofocus]');
+        for (const candidate of candidates) {
+            if (isVisibleAndEnabled(candidate)) {
+                candidate.focus?.();
+                return;
+            }
         }
+        this.dialogEl.focus?.();
     }
 
     protected onEscape(): void {
@@ -340,7 +383,33 @@ export abstract class DomModal<T> {
         // Subclasses may override for default primary confirmation.
     }
 
-    protected onModalKeyDown(_event: KeyboardEvent): boolean | void {
+    protected onModalKeyDown(event: KeyboardEvent): boolean | void {
+        if (!this.controls.isBound) {
+            return false;
+        }
+        if (event.ctrlKey || event.metaKey || event.altKey) {
+            return false;
+        }
+        if (isTextEntryTarget(event.target)) {
+            return false;
+        }
+        if (event.key === 'Enter' || event.key === 'Escape') {
+            return false;
+        }
+        const possibleActions = getActiveControls().get(event.code);
+        if (!possibleActions) {
+            return false;
+        }
+        for (const { action, modifiers } of possibleActions) {
+            if (!eventModifiersMatch(event, modifiers)) {
+                continue;
+            }
+            const handler = this.controls.controls[action];
+            if (handler) {
+                handler();
+                return true;
+            }
+        }
         return false;
     }
 

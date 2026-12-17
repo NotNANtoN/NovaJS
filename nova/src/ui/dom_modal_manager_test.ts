@@ -199,3 +199,175 @@ describe('DomModalManager', () => {
         expect(dom.document.activeElement).toBe(secondBtn);
     });
 });
+
+describe('DomModal keyboard hotkeys via DomModalManager', () => {
+    it('dispatches classic EV Nova hotkeys inside Spaceport without leaking keydown to document', async () => {
+        const { Subject } = await import('rxjs');
+        const { Entity } = await import('nova_ecs/entity');
+        const { MockGameData } = await import('novadatainterface/MockGameData');
+        const { getDefaultPlanetData } = await import('novadatainterface/PlanetData');
+        const { getDefaultShipData } = await import('novadatainterface/ShipData');
+        const { createInitialPlayerState, PlayerStateComponent } = await import('../nova_plugin/player_state');
+        const { OutfitsStateComponent } = await import('../nova_plugin/outfit_plugin');
+        const { ShipDataComponent } = await import('../nova_plugin/ship_plugin');
+        const { Spaceport } = await import('../spaceport/spaceport');
+        const { domModalManager } = await import('./dom_modal_manager');
+
+        const dom = installFakeDom();
+        try {
+            const leakedToDocument: string[] = [];
+            dom.document.addEventListener('keydown', (e: any) => leakedToDocument.push(e.code ?? e.key));
+
+            const data = new MockGameData();
+            const planet = {
+                ...getDefaultPlanetData(),
+                id: 'nova:155',
+                name: 'Earth',
+                hasOutfitter: true,
+                hasShipyard: true,
+                hasBar: true,
+                hasCommodity: true,
+                services: ['outfitter', 'shipyard', 'bar', 'commodity'],
+            };
+            data.data.Planet.map.set(planet.id, planet);
+
+            const controlEvents = new Subject<any>();
+            const spaceport = new Spaceport(data as any, planet, controlEvents);
+            await spaceport.buildPromise;
+            (spaceport as any).presentServiceMissionOffers = async () => {};
+
+            const ship = new Entity()
+                .addComponent(PlayerStateComponent, createInitialPlayerState())
+                .addComponent(ShipDataComponent, getDefaultShipData())
+                .addComponent(OutfitsStateComponent, new Map());
+
+            const showPromise = spaceport.show(ship, [], true);
+            await new Promise(resolve => setTimeout(resolve, 10));
+
+            expect(domModalManager.top()?.id).toBe(spaceport.modalId);
+
+            // Ctrl+O should not trigger Outfitter hotkey
+            dom.dispatchKey('keydown', { key: 'o', code: 'KeyO', ctrlKey: true });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(domModalManager.top()?.id).toBe(spaceport.modalId);
+
+            // O opens Outfitter
+            dom.dispatchKey('keydown', { key: 'o', code: 'KeyO' });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(domModalManager.top()?.id).toBe((spaceport as any).outfitter.modalId);
+
+            // D closes Outfitter back to Spaceport
+            dom.dispatchKey('keydown', { key: 'd', code: 'KeyD' });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(domModalManager.top()?.id).toBe(spaceport.modalId);
+
+            // P opens ShipInfo, then P closes ShipInfo
+            dom.dispatchKey('keydown', { key: 'p', code: 'KeyP' });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(domModalManager.top()?.id).toBe((spaceport as any).shipInfo.modalId);
+
+            dom.dispatchKey('keydown', { key: 'p', code: 'KeyP' });
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(domModalManager.top()?.id).toBe(spaceport.modalId);
+
+            // D departs Spaceport
+            dom.dispatchKey('keydown', { key: 'd', code: 'KeyD' });
+            const returned = await showPromise;
+            expect(returned).toBe(ship);
+            expect(domModalManager.hasOpenModal()).toBeFalse();
+            expect(leakedToDocument).toEqual([]);
+        } finally {
+            domModalManager.clear();
+            dom.cleanup();
+        }
+    });
+
+    it('cycles Bar hub flavor with ArrowUp/ArrowDown, switches to missions with I, and focuses visible hub Done button', async () => {
+        const { Subject } = await import('rxjs');
+        const { Entity } = await import('nova_ecs/entity');
+        const { MockGameData } = await import('novadatainterface/MockGameData');
+        const { getDefaultMissionData } = await import('novadatainterface/MissionData');
+        const { createInitialPlayerState, PlayerStateComponent } = await import('../nova_plugin/player_state');
+        const { OutfitsStateComponent } = await import('../nova_plugin/outfit_plugin');
+        const { Bar } = await import('../spaceport/bar');
+        const { BAR_STRING_LISTS } = await import('../spaceport/bar_content');
+        const { domModalManager } = await import('./dom_modal_manager');
+
+        const dom = installFakeDom();
+        try {
+            const leakedToDocument: string[] = [];
+            dom.document.addEventListener('keydown', (e: any) => leakedToDocument.push(e.code ?? e.key));
+
+            const data = new MockGameData();
+            data.data.StringList.map.set(`nova:${BAR_STRING_LISTS.news}`, {
+                id: `nova:${BAR_STRING_LISTS.news}`,
+                name: 'Bar News',
+                prefix: 'nova',
+                strings: ['News Bulletin Alpha', 'News Bulletin Beta', 'News Bulletin Gamma'],
+            } as any);
+
+            const controlEvents = new Subject<any>();
+            const bar = new Bar(data as any, 'nova:155', controlEvents);
+            await bar.buildPromise;
+
+            const ship = new Entity()
+                .addComponent(PlayerStateComponent, createInitialPlayerState())
+                .addComponent(OutfitsStateComponent, new Map());
+
+            const showPromise = bar.show(ship);
+            await new Promise(resolve => setTimeout(resolve, 10));
+
+            // Focus must land on the visible hub Done button, not the hidden boardFooterEl Done button
+            const hubDoneBtn = dom.body.querySelector('[data-test-id="bar-done"]');
+            expect(hubDoneBtn).toBeTruthy();
+            expect(dom.document.activeElement).toBe(hubDoneBtn);
+
+            const initialText = (bar as any).hubContentEl?.textContent;
+            expect(initialText).toContain('News Bulletin Alpha');
+
+            // ArrowDown cycles flavor forward in hub mode
+            dom.dispatchKey('keydown', { key: 'ArrowDown', code: 'ArrowDown' });
+            expect((bar as any).hubContentEl?.textContent).toContain('News Bulletin Beta');
+
+            // ArrowUp cycles flavor back in hub mode
+            dom.dispatchKey('keydown', { key: 'ArrowUp', code: 'ArrowUp' });
+            expect((bar as any).hubContentEl?.textContent).toContain('News Bulletin Alpha');
+
+            // Inject two mission offers and switch to missions mode via KeyI
+            (bar as any).offers = [
+                {
+                    mission: { ...getDefaultMissionData(), id: 'm1', name: 'Bar Mission 1' },
+                    resolved: {},
+                    available: true,
+                },
+                {
+                    mission: { ...getDefaultMissionData(), id: 'm2', name: 'Bar Mission 2' },
+                    resolved: {},
+                    available: true,
+                },
+            ];
+            (bar as any).selectionIndex = 0;
+            (bar as any).onOffersUpdated();
+
+            dom.dispatchKey('keydown', { key: 'i', code: 'KeyI' });
+            expect((bar as any).mode).toBe('missions');
+            expect((bar as any).selectionIndex).toBe(0);
+
+            // ArrowDown in missions mode delegates to MissionBoard.onModalKeyDown
+            dom.dispatchKey('keydown', { key: 'ArrowDown', code: 'ArrowDown' });
+            expect((bar as any).selectionIndex).toBe(1);
+
+            // Escape returns from missions mode to hub mode, then D closes Bar
+            dom.dispatchKey('keydown', { key: 'Escape', code: 'Escape' });
+            expect((bar as any).mode).toBe('hub');
+            dom.dispatchKey('keydown', { key: 'd', code: 'KeyD' });
+
+            const returned = await showPromise;
+            expect(returned).toBe(ship);
+            expect(leakedToDocument).toEqual([]);
+        } finally {
+            domModalManager.clear();
+            dom.cleanup();
+        }
+    });
+});

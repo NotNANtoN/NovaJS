@@ -48,6 +48,7 @@ function filterExclusiveDisplayWeights(ships: readonly ShipData[]): ShipData[] {
 
 export class Shipyard extends ShopMenuBase<Entity, ShipData> {
     private readonly infoDialog: ShipyardInfoDialog;
+    private infoDialogOpen = false;
     private infoBtn?: HTMLButtonElement;
     private buyBtn?: HTMLButtonElement;
 
@@ -129,6 +130,7 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
     }
 
     private async showInfo() {
+        if (this.infoDialogOpen) return;
         let selection = this.selection;
         if (!selection && this.itemCount > 0) {
             this.selectIndex(0);
@@ -137,13 +139,17 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
         if (!selection) {
             return;
         }
+        this.infoDialogOpen = true;
         this.suspendControls();
         try {
             await this.infoDialog.show(selection);
         } catch (error) {
             console.warn('Failed to display shipyard info dialog', error);
         } finally {
-            this.resumeControls();
+            this.infoDialogOpen = false;
+            if (this.container.visible) {
+                this.resumeControls();
+            }
         }
     }
 
@@ -256,6 +262,7 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
     }
 
     cancelSubDialogs(): void {
+        this.infoDialogOpen = false;
         this.infoDialog.container.visible = false;
         this.infoDialog.suspendControls();
     }

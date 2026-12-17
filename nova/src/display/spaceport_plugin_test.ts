@@ -125,7 +125,7 @@ describe('spaceport landing recovery', () => {
         const { ship, fetchSpy } = await setupLanding();
         fetchSpy.and.callFake(() => new Promise<Response>(() => {}));
         const menu = Object.assign(Object.create(Spaceport.prototype), {
-            input: ship, id: 'port', combatBusy: false, container: { visible: true },
+            input: ship, id: 'port', combatBusy: false, readyToDepart: true, subDialogOpen: false, container: { visible: true },
         });
         jasmine.clock().install();
         try {
@@ -281,6 +281,105 @@ describe('spaceport landing recovery', () => {
             await new Promise(resolve => setTimeout(resolve, 0));
 
             expect(leaveBtn?.disabled).toBeFalse();
+            leaveBtn.click();
+            const returned = await showPromise;
+            expect(departed).toBeTrue();
+            expect(returned).toBe(ship);
+        } finally {
+            domModalManager.clear();
+            dom.cleanup();
+        }
+    });
+
+    it('removes LANDING RECOVERY backdrop DOM element and modal entry on SpaceportPlugin.remove()', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { domModalManager } = await import('../ui/dom_modal_manager');
+        const { SpaceportPlugin } = await import('./spaceport_plugin');
+        const dom = installFakeDom();
+        try {
+            const { world, spaceport, land, fetchSpy, settle } = await setupLanding();
+            spaceport.authorizeLanding = async () => {
+                throw new Error('Lost open response');
+            };
+            fetchSpy.and.callFake(async () => new Response('Server offline', { status: 503 }));
+
+            land();
+            await settle();
+            await settle();
+
+            expect(domModalManager.isOpen('nova-landing-recovery')).toBeTrue();
+            expect(dom.body.querySelector('[data-nova-modal-id="nova-landing-recovery"]')).toBeTruthy();
+            expect(dom.body.querySelector('[role="alertdialog"]')?.textContent).toContain('LANDING RECOVERY');
+
+            SpaceportPlugin.remove!(world);
+
+            expect(domModalManager.isOpen('nova-landing-recovery')).toBeFalse();
+            expect(domModalManager.hasOpenModal()).toBeFalse();
+            expect(dom.body.querySelector('[data-nova-modal-id="nova-landing-recovery"]')).toBeNull();
+            expect(dom.body.querySelector('[role="alertdialog"]')).toBeNull();
+        } finally {
+            domModalManager.clear();
+            dom.cleanup();
+        }
+    });
+
+    it('blocks premature service clicks and departure while MainSpaceport mission offers are pending', async () => {
+        const { Subject } = await import('rxjs');
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { domModalManager } = await import('../ui/dom_modal_manager');
+        const dom = installFakeDom();
+        try {
+            const data = new MockGameData();
+            const planet = {
+                ...getDefaultPlanetData(),
+                id: 'nova:155',
+                name: 'Trusa',
+                landingDesc: 'Trusa description.',
+                hasOutfitter: true,
+                hasShipyard: true,
+                hasBar: true,
+                services: ['outfitter', 'shipyard', 'bar'],
+            };
+            data.data.Planet.map.set('nova:155', planet);
+
+            const controlEvents = new Subject<any>();
+            const spaceport = new Spaceport(data as any, planet, controlEvents);
+            await spaceport.buildPromise;
+
+            let releaseOffer!: () => void;
+            const offerGate = new Promise<void>(resolve => { releaseOffer = resolve; });
+            (spaceport as any).presentServiceMissionOffers = async () => {
+                await offerGate;
+            };
+            const outfitterShowSpy = spyOn((spaceport as any).outfitter, 'show').and.callThrough();
+
+            const ship = new Entity()
+                .addComponent(PlayerStateComponent, createInitialPlayerState())
+                .addComponent(OutfitsStateComponent, new Map());
+
+            let departed = false;
+            const showPromise = spaceport.show(ship, [], true).then(result => {
+                departed = true;
+                return result;
+            });
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            // While MainSpaceport offers are pending, readyToDepart is false and subDialogOpen is true
+            expect((spaceport as any).subDialogOpen).toBeTrue();
+            const outfitterBtn = dom.body.querySelector('[data-test-id="spaceport-outfitter"]') as any;
+            const leaveBtn = dom.body.querySelector('[data-test-id="spaceport-leave"]') as any;
+            expect(leaveBtn?.disabled).toBeTrue();
+            outfitterBtn?.click();
+            await (spaceport as any).done();
+            expect(outfitterShowSpy).not.toHaveBeenCalled();
+            expect(departed).toBeFalse();
+
+            // Once MainSpaceport offers finish, Spaceport becomes ready to depart
+            releaseOffer();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            expect((spaceport as any).subDialogOpen).toBeFalse();
+            expect(leaveBtn?.disabled).toBeFalse();
+
             leaveBtn.click();
             const returned = await showPromise;
             expect(departed).toBeTrue();
