@@ -124,7 +124,7 @@ describe('Delta Plugin', () => {
             return;
         }
 
-        expect([...firstDelta.componentStates?.keys()])
+        expect([...firstDelta.componentStates.keys()])
             .toEqual(['Foo', 'Bar']);
 
         expect(firstDelta.componentDeltas).toBeUndefined();
@@ -146,7 +146,7 @@ describe('Delta Plugin', () => {
             return;
         }
 
-        expect([...firstDelta.componentStates?.keys()])
+        expect([...firstDelta.componentStates.keys()])
             .toEqual(['Foo', 'Bar']);
 
         expect(firstDelta.componentDeltas).toBeUndefined();

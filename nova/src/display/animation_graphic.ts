@@ -71,7 +71,7 @@ export class AnimationGraphic {
         if (this.managed.disposed) return this;
         this.size.x = Math.max(0, ...[...this.sprites.values()].map(s => s.size.x));
         this.size.y = Math.max(0, ...[...this.sprites.values()].map(s => s.size.y));
-        this.rotation = this.rotation;
+        this.rotation = this.wrappedRotation;
         this.built = true;
         return this;
     }

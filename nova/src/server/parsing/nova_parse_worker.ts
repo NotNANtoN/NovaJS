@@ -3,13 +3,12 @@ import nodeEndpoint from "comlink/dist/esm/node-adapter";
 import { NovaParse } from "novaparse/NovaParse";
 import { parentPort } from "worker_threads";
 
-let novaParse: NovaParse | undefined;
-const api = {
+const api: { init(path: string): void; novaParse: NovaParse | undefined } = {
     init(path: string) {
         this.novaParse = Comlink.proxy(new NovaParse(path, false));
     },
-    novaParse,
-}
+    novaParse: undefined,
+};
 
 export type NovaParseWorkerApi = typeof api;
 

@@ -5,28 +5,29 @@
  * Chrome for Testing binary directly over the DevTools WebSocket.
  */
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import WebSocket from 'ws';
 
 const CHROME_CANDIDATES = [
-    process.env.NOVA_CHROME,
     join(process.env.HOME ?? '', '.cache/puppeteer/chrome/mac_arm-134.0.6998.35'
         + '/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS'
         + '/Google Chrome for Testing'),
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
 ].filter(Boolean);
 
 function chromeBinary() {
+    if (process.env.NOVA_CHROME) {
+        return process.env.NOVA_CHROME;
+    }
     for (const candidate of CHROME_CANDIDATES) {
-        try {
-            // eslint-disable-next-line no-undef
-            if (require('node:fs').existsSync(candidate)) {
-                return candidate;
-            }
-        } catch {
-            // Fall through to the import-based check below.
+        if (existsSync(candidate)) {
+            return candidate;
         }
     }
     return CHROME_CANDIDATES[CHROME_CANDIDATES.length - 1];
@@ -48,9 +49,7 @@ async function fetchJson(url, attempts = 100) {
 }
 
 export async function launchChrome({ port = 9333, headless = true } = {}) {
-    const fs = await import('node:fs');
-    const binary = CHROME_CANDIDATES.find(c => fs.existsSync(c))
-        ?? chromeBinary();
+    const binary = chromeBinary();
     const profile = mkdtempSync(join(tmpdir(), 'nova-probe-'));
     const args = [
         `--remote-debugging-port=${port}`,

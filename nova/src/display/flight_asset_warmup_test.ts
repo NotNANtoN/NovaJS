@@ -262,10 +262,15 @@ describe('warmFlightAssets', () => {
         await expectAsync(warmFlightAssets({ gameData, systemId: 'system', loadFrames }))
             .toBeRejectedWithError(/sheet:player/);
         let finish!: () => void;
-        loadFrames.and.callFake(() => new Promise<void>(resolve => { finish = resolve; }));
+        let markStarted!: () => void;
+        const loadStarted = new Promise<void>(resolve => { markStarted = resolve; });
+        loadFrames.and.callFake(() => {
+            markStarted();
+            return new Promise<void>(resolve => { finish = resolve; });
+        });
         let complete = false;
         const warm = warmFlightAssets({ gameData, systemId: 'system', loadFrames }).then(() => { complete = true; });
-        while (!finish) await Promise.resolve();
+        await loadStarted;
         expect(complete).toBeFalse();
         finish();
         await warm;

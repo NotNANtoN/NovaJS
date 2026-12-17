@@ -50,7 +50,8 @@ const explosionGraphicPool = new Map<string, AnimationGraphic[]>();
 
 function takePooledExplosionGraphic(key: string): AnimationGraphic | undefined {
     const bucket = explosionGraphicPool.get(key);
-    while (bucket && bucket.length > 0) {
+    if (!bucket) return undefined;
+    while (bucket.length > 0) {
         const candidate = bucket.pop()!;
         if (!candidate.managed.disposed && candidate.built) {
             candidate.progress = 0;

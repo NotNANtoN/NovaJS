@@ -2,21 +2,21 @@ version: 2
 updates:
   - package-ecosystem: "npm"
     directory: "/"
-    target-branch: "feat-performance-and-modernization"
+    target-branch: "main"
     schedule:
       interval: "daily"
   - package-ecosystem: "docker"
     directory: "/"
-    target-branch: "feat-performance-and-modernization"
+    target-branch: "main"
     schedule:
       interval: "daily"
   - package-ecosystem: "github-actions"
     directory: "/"
-    target-branch: "feat-performance-and-modernization"
+    target-branch: "main"
     schedule:
       interval: "weekly"
   - package-ecosystem: "cargo"
     directory: "/nova_wasm"
-    target-branch: "feat-performance-and-modernization"
+    target-branch: "main"
     schedule:
       interval: "weekly"

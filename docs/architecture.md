@@ -1,0 +1,67 @@
+# NovaJS Architecture
+
+NovaJS is a TypeScript browser and Node.js engine for *Escape Velocity: Nova* that parses user-supplied retail data files and runs online multiplayer realms (**Story Co-op** and **Galactic Conquest**).
+
+## 1. Package Map
+
+| Package / Directory | Role |
+| :--- | :--- |
+| `nova/` | Main application: Express + WebSocket server (`nova/server.ts`), browser client (`nova/src/browser.ts`), PixiJS renderer (`nova/src/display/`), spaceport UI (`nova/src/spaceport/`), shared gameplay plugins (`nova/src/nova_plugin/`), and server infrastructure (`nova/src/server/`). |
+| `nova_ecs/` | Custom Entity Component System: `World`, `Entity`, `Component`, `Resource`, `Query`, `System`, `AsyncSystem`, Immer-backed snapshots, and multiplayer delta/replication plugins (`nova_ecs/plugins/`). |
+| `novaparse/` | Retail EV Nova binary data parser (`.ndat` / Mac resource forks) turning raw resources (`shïp`, `wëap`, `oütf`, `spöb`, `sÿst`, `mïsn`, `gövt`, `düde`, `përs`, `jünk`, `rlëD`, `PICT`, `snd`, etc.) into typed game objects. |
+| `novadatainterface/` | Pure TypeScript data contracts (`GameDataInterface`, `NovaDataInterface`, `ShipData`, `WeaponData`, `SystemData`, etc.) shared between `novaparse` and `nova`. |
+| `resource_fork/` | Low-level Classic Mac resource fork and `.rez` reader plus the shared pure-JS MacRoman decoder (`decodeMacRoman`). |
+| `nova_wasm/` | Optional Rust/WASM geometry and collision helpers (`convexHullRgba`, SAT batches) with prebuilt artifacts in `nova_wasm/pkg/`. |
+| `scripts/` | Build (`build.mjs`), parallel test runner (`test.mjs`), invariant gate (`check_invariants.ts`), benchmarks (`bench_perf.*`), and live CDP/PvP probes. |
+| `deploy/` | Linode cloud-init, systemd updater/backup timers, Caddy renderer, and shell tests (`deploy/tests/run.sh`). |
+
+## 2. ECS & Simulation Architecture
+
+Each active star system runs an independent `nova_ecs` `World` stepped at a fixed 60 Hz tick rate on the server (with bounded catch-up) and predicted/interpolated on the client:
+
+- **Entities & Components:** Entities map `Component<T>` definitions to data. `World.singletonEntity` holds `SingletonComponent` for global/per-frame systems.
+- **Systems & Ordering:** `System` and `AsyncSystem` run on `StepEvent` (default) or explicit `EcsEvent` triggers, ordered topologically via `before`, `after`, `during`, and `Phase` markers.
+- **Singleton Rule:** Any `StepEvent` system that only reads Resources, Events, or nested Queries **must** include `SingletonComponent` in `args`; an empty component filter matches every entity in the world and executes $N$ times per tick.
+- **Spatial Indexing & Collisions:** `collisions_plugin.ts` maintains an incremental RBush spatial index with swept/SAT collision detection.
+- **Server/Client Separation:** `nova/src/server/` must never import browser or rendering modules (`client/`, `display/`, `spaceport/`, `pixi.js`, `@pixi/sound`). Browser-only bundling trims server-only plugins via shims in `scripts/build.mjs`.
+
+## 3. Multiplayer Netcode & Authority
+
+- **Transport:** WebSocket server (`SocketChannelServer` + `CommunicatorServer`) multiplexes per-system rooms through `MultiRoom`.
+- **Replication:** `nova_ecs/plugins/multiplayer_plugin.ts` and `delta_plugin.ts` replicate component states with dirty tracking, interest management, and explicit per-component authority policies.
+- **Authority Split:**
+  - **Server-authoritative:** Combat ledger (`combat_resources.ts`: shields, armor, ionization, fuel, ammo, credits), hull swaps, NPC simulation, stellar destruction, and persistence (`PlayerStore` with atomic rename writes and revision checks).
+  - **Owner-authored:** Pilot flight inputs (`ControlState`), local prediction/reconciliation, and client-initiated state mutations validated against server policy (bits, missions, outfits, date, legal records, jumps).
+- **Opt-in Debug Menu:** Server-gated via `NOVA_DEBUG_TOKEN` (`nova/src/server/debug_routes.ts`). Disabled by default (`404` and `debug:*` assets withheld). Debug resource IDs must never use numeric suffixes (`debug:<digits>`) because `sameResourceId` compares the suffix and would alias `nova:<digits>`.
+
+## 4. Realms
+
+`MultiRoom` partitions star-system worlds by game-mode prefix (`realmRoomId` in `nova/src/nova_plugin/realm.ts`) so pilots in different modes never collide:
+
+- **Story Co-op (`story`):** Online EV Nova campaign using retail missions, NCB expressions/effects, governments, bar/spaceport services, escort wings, and persistent pilots saved in `PlayerStore`.
+- **Galactic Conquest (`conquest`):** Fast-paced territory-control and progression mode built on the same retail ship/weapon/system engine with sector capture, contracts, mining, and conquest upgrades (`nova/objects/Outfit/conquest%3A*.json`).
+
+## 5. Retail Data Pipeline
+
+EV Nova data files are copyrighted and **never committed** to this repository.
+
+1. Operators place legally obtained `Nova Files` and `Plug-ins` under `nova/Nova_Data/` (converting `.rez` archives via `tools/rez2ndat.py` if needed).
+2. `nova/server.ts` spawns a worker (`nova/src/server/parsing/nova_parse_worker.ts`) running `novaparse` over `Nova_Data/`, layered with local overrides (`FilesystemData` reading `nova/objects/`) via `GameDataAggregator`.
+3. `setupRoutes.ts` serves parsed JSON metadata (revalidated) and binary sprites/audio (immutable), with dynamic cache-busting (`browser_bundle.js?v=<mtime>`) on `index.html`, lossless WebP conversion, and configurable HTTP rate/byte limits (`http_limiter.ts`).
+
+## 6. Verification & Guardrails
+
+Run the full verification gate before committing or opening a PR:
+
+```bash
+bun run verify
+```
+
+`bun run verify` executes in sequence:
+1. `bun run typecheck` (`tsc --noEmit` — strict, blocking, zero errors)
+2. `bun run lint` (`oxlint --config .oxlintrc.json`)
+3. `bun run check:invariants` (`scripts/check_invariants.ts` — checks all 5 repo invariants)
+4. `bun run build` (`scripts/build.mjs` — esbuild browser bundle, parse worker, server)
+5. `bun run test` (`scripts/test.mjs` — parallel Jasmine test suite across all active `*_test.ts` files)
+
+Additional checks: `bun run check:deadcode` (Knip dead-code audit) and `deploy/tests/run.sh` (deployment script tests).

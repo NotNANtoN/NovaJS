@@ -98,7 +98,7 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                 // look at the original arg's proxy, which is revoked.
                 const draftArgs = stepArgs.map(arg => {
                     if (isDraftable(arg)) {
-                        return createDraft(arg as Object);
+                        return createDraft(arg as object);
                     }
                     return arg;
                 }) as typeof stepArgs;

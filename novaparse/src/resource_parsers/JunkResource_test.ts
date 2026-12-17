@@ -85,4 +85,18 @@ describe("JunkResource", () => {
         expect(parsed.boughtAt).toEqual(["nova:164"]);
         expect(parsed.basePrice).toBe(750);
     });
+
+    it("decodes non-ASCII MacRoman strings in commodity names", () => {
+        const resource = retailShapedJunk(130, "Vell-os Spice", [], [], 500);
+        // "café\u00a0€" in MacRoman: c(0x63) a(0x61) f(0x66) é(0x8e) NBSP(0xca) €(0xdb)
+        const macRomanBytes = [0x63, 0x61, 0x66, 0x8e, 0xca, 0xdb, 0x00];
+        macRomanBytes.forEach((b, i) => resource.data.setUint8(38 + i, b));
+        // "jünk" in MacRoman: j(0x6a) ü(0x9f) n(0x6e) k(0x6b)
+        [0x6a, 0x9f, 0x6e, 0x6b, 0x00].forEach((b, i) => resource.data.setUint8(102 + i, b));
+
+        const junk = new JunkResource(resource, getEmptyNovaResources());
+
+        expect(junk.lcName).toBe("café\u00a0€");
+        expect(junk.abbreviation).toBe("jünk");
+    });
 });

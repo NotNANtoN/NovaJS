@@ -5,4 +5,5 @@ root=$(git rev-parse --show-toplevel)
 cd "$root"
 
 git diff --cached --check
-npm run build
+bun run lint
+bun run check:invariants

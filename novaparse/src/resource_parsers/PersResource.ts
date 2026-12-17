@@ -1,4 +1,4 @@
-import { Resource } from "resource_fork";
+import { decodeMacRoman, Resource } from "resource_fork";
 import { NovaResources } from "./ResourceHolderBase";
 import { BaseResource } from "./NovaResourceBase";
 
@@ -58,7 +58,7 @@ function fixedCString(
         data.byteOffset + offset,
         Math.max(0, terminator - offset),
     );
-    return new TextDecoder("macintosh").decode(bytes);
+    return decodeMacRoman(bytes);
 }
 
 /**

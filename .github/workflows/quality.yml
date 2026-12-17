@@ -40,5 +40,11 @@ jobs:
         run: bun audit
       - name: Typecheck
         run: bun run typecheck
+      - name: Lint
+        run: bun run lint
+      - name: Check invariants
+        run: bun run check:invariants
+      - name: Test deployment scripts
+        run: deploy/tests/run.sh
       - name: Build and test
         run: bun run check

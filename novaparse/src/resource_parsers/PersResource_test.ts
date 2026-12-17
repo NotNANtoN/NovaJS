@@ -79,6 +79,17 @@ describe("PersResource", () => {
         expect(pers.flags2).toBe(1);
     });
 
+    it("decodes non-ASCII MacRoman strings in shipSubtitle", () => {
+        const resource = shapedPersResource();
+        // "Étoile–€" in MacRoman: É(0x83) t o i l e –(0xd0) €(0xdb)
+        const bytes = [0x83, 0x74, 0x6f, 0x69, 0x6c, 0x65, 0xd0, 0xdb, 0x00];
+        bytes.forEach((b, i) => resource.data.setUint8(314 + i, b));
+
+        const pers = new PersResource(resource, getEmptyNovaResources());
+
+        expect(pers.shipSubtitle).toBe("Étoile–€");
+    });
+
     it("parses all 516 retail persons through NovaParse", async () => {
         if (skipWithoutRetailData()) {
             return;

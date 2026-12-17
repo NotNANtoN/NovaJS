@@ -238,24 +238,25 @@ function readFile(filePath: string): Promise<ArrayBuffer> {
 }
 
 // see https://gist.github.com/jrus/3113240
-function decode_macroman(mac_roman_bytearray: Array<number>): string {
-    let byte, char_array, idx;
-    const high_chars_unicode = 'ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü\n†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø\n¿¡¬√ƒ≈∆«»… ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ\n‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ'.replace(/\n/g, '');
+const MACROMAN_HIGH_CHARS =
+    'ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü' +
+    '†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø' +
+    '¿¡¬√ƒ≈∆«»…\u00a0ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ' +
+    '‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ';
 
-    char_array = (function() {
-        let i, ref, results;
-        results = [];
-        for (idx = i = 0, ref = mac_roman_bytearray.length; 0 <= ref ? i < ref : i > ref; idx = 0 <= ref ? ++i : --i) {
-            byte = mac_roman_bytearray[idx];
-            if (byte < 0x80) {
-                results.push(String.fromCharCode(byte));
-            } else {
-                results.push(high_chars_unicode.charAt(byte - 0x80));
-            }
-        }
-        return results;
-    })();
-    return char_array.join('');
+export function decodeMacRoman(bytes: ArrayLike<number>): string {
+    const chars: string[] = new Array(bytes.length);
+    for (let i = 0; i < bytes.length; i++) {
+        const byte = bytes[i];
+        chars[i] = byte < 0x80
+            ? String.fromCharCode(byte)
+            : MACROMAN_HIGH_CHARS.charAt(byte - 0x80);
+    }
+    return chars.join('');
+}
+
+function decode_macroman(mac_roman_bytearray: ArrayLike<number>): string {
+    return decodeMacRoman(mac_roman_bytearray);
 }
 
 class Resource {

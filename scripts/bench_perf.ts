@@ -444,7 +444,8 @@ async function benchEcsCoreAndFanout() {
             name: `BenchSys_${s}`,
             args: [CompA, Optional(CompB), Res1] as const,
             step(a, b, r) {
-                a.v += (b?.v ?? 1) * 0.001 + r.tick * 0;
+                a.v += (b?.v ?? 1) * 0.001;
+                if (r.tick < 0) a.v += r.tick;
             },
         }));
     }
@@ -453,7 +454,7 @@ async function benchEcsCoreAndFanout() {
             name: `BenchSingletonSys_${s}`,
             args: [SingletonComponent, sharedQ, Res1] as const,
             step(_s, rows, r) {
-                r.tick += rows.length * 0;
+                if (rows.length < 0) r.tick += rows.length;
             },
         }));
     }

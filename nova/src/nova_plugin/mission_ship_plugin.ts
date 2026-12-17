@@ -833,7 +833,7 @@ const MissionShipBehaviorSystem = new System({
                 .sort((a, b) =>
                     a[1].position.subtract(movement.position).lengthSquared
                     - b[1].position.subtract(movement.position).lengthSquared)
-                [0];
+                .at(0);
             if (stellar) {
                 if (target) {
                     target.target = stellar[0];
