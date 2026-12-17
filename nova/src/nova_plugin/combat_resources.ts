@@ -477,12 +477,6 @@ export class CombatLedger {
     hasOwnerBinding(owner: string): boolean {
         return this.owners.has(owner);
     }
-    ownerForAuthority(authority: CombatAuthority): string | undefined {
-        for (const [owner, candidate] of this.owners) {
-            if (candidate === authority) return owner;
-        }
-        return undefined;
-    }
     getSync(token: string): CombatAuthority | undefined { return this.records.get(token); }
     get(token: string): Promise<CombatAuthority> {
         const existing = this.records.get(token);
@@ -659,9 +653,18 @@ export class CombatLedger {
             case 'open': {
                 // Destruction is per pilot: the owner's own record, plus any
                 // destruction the server recorded that it has not seen yet.
-                const owner = this.ownerForAuthority(authority);
+                // Check every owner bound to this authority so a dual-connection
+                // same-token reconnect never shadows pending destruction.
+                let pendingServerDestruction = false;
+                for (const [owner, candidate] of this.owners) {
+                    if (candidate === authority
+                        && hasPendingServerDestruction(owner, planet.id, this.reconciliation, authority)) {
+                        pendingServerDestruction = true;
+                        break;
+                    }
+                }
                 const destroyed = sanitizedState.destroyedStellars?.some(id => sameResourceId(id, planet.id))
-                    || Boolean(owner && hasPendingServerDestruction(owner, planet.id, this.reconciliation, authority));
+                    || pendingServerDestruction;
                 assert(!destroyed, `${planet.name || planet.id} has been destroyed`);
                 assert(planet.canLand && planetInSystem,
                     `Not at this spaceport (planet: ${planet.id} (${planet.name || 'unknown'}), current system: ${system?.id} (${system?.name || 'unknown'}))`);

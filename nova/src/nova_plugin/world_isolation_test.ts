@@ -12,7 +12,7 @@ import { Vector } from 'nova_ecs/datatypes/vector';
 import { DeltaPlugin, DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import { MockCommunicator } from 'nova_ecs/plugins/mock_communicator';
 import { MovementPhysicsComponent, MovementStateComponent, MovementType } from 'nova_ecs/plugins/movement_plugin';
-import { multiplayer, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
+import { CommunicatorResource, multiplayer, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
 import { MultiRoom } from '../communication/multi_room_communicator';
@@ -25,6 +25,7 @@ import {
     hasCombatOwnerBinding,
     mergeCombatPlayerState,
     noteServerMissionBits,
+    noteServerStellarChanges,
     unbindCombatOwner,
 } from './combat_resources';
 import {
@@ -93,6 +94,7 @@ import {
     toPersistentPlayerState,
 } from './player_state';
 import {
+    InitializeCombatResourcesSystem,
     ManageClientsSystem,
     PlayerStateSnapshots,
     RemovedPeerEvent,
@@ -689,7 +691,7 @@ describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
         expect(ledgerB.owners.get('peer-1')).toBe(authB);
     });
 
-    it('coalesces missionBits Immer patches in PlayerStatePlugin getDelta without index shifting on merge', () => {
+    it('emits per-bit missionBits deltas and preserves concurrent bits on server & client merges', async () => {
         const makeDeltaWorld = (name: string) => {
             const world = new World(name);
             world.addPlugin(DeltaPlugin);
@@ -697,25 +699,61 @@ describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
             return world;
         };
 
+        const makeStore = (): PlayerStorePort => ({
+            ready: Promise.resolve(),
+            getTokenForPeer: () => 'tok-delta',
+            get: async () => undefined,
+            getOrCreate: async () => createInitialPlayerState(),
+            save: async () => undefined,
+            bindPeer() {},
+            snapshot: async () => ({ id: 'snap', createdAt: 0, reason: 'manual' as const, state: createInitialPlayerState() }),
+            archiveSnapshot: async () => ({ id: 'snap', createdAt: 0, reason: 'manual' as const, state: createInitialPlayerState() }),
+            getSnapshots: async () => [],
+            restoreSnapshot: async () => undefined,
+            flush: async () => undefined,
+        });
+
+        const gameData = new MockGameData();
+        const shuttle = { ...getDefaultShipData(), id: 'nova:128', fuelCapacity: 400 };
+        gameData.data.Ship.map.set(shuttle.id, shuttle);
+        const store = makeStore();
+        const ledger = combatLedger(store, gameData);
+        const authority = await ledger.get('tok-delta');
+        // Start both client and server synced at revision 5.
+        authority.balance.revision = 5;
+        authority.state.combatResources = { shipId: shuttle.id, fuel: authority.balance.fuel, ammo: {}, revision: 5 };
+        bindCombatOwner('peer-delta', authority);
+
         const clientWorld = makeDeltaWorld('client-delta');
         const serverWorld = makeDeltaWorld('server-delta');
         const clientDeltaMaker = clientWorld.resources.get(DeltaResource)!;
         const serverDeltaMaker = serverWorld.resources.get(DeltaResource)!;
+        const serverRecon = ledger.reconciliation;
+        serverWorld.resources.set(ServerReconciliationResource, serverRecon);
+        serverWorld.resources.set(PlayerStoreResource, store);
 
-        // Client starts with empty missionBits [].
+        // Client starts at revision 5 with empty missionBits [].
+        const clientInitial = createInitialPlayerState();
+        clientInitial.combatResources = { shipId: shuttle.id, fuel: authority.balance.fuel, ammo: {}, revision: 5 };
         const clientEntity = new Entity('pilot')
-            .addComponent(PlayerStateComponent, createInitialPlayerState());
+            .addComponent(PlayerStateComponent, clientInitial);
         clientDeltaMaker.getDelta(clientEntity); // Establish baseline
 
-        // Server already has b50 = true (pending server-authored bit in its reconciliation store).
-        const serverRecon = new ServerReconciliationStore();
-        serverWorld.resources.set(ServerReconciliationResource, serverRecon);
+        // Scenario A: Server has a live CombatAuthority, records server-authored b50 = true
+        // (bumping revision 5 -> 6), while an in-flight revision-5 client delta sets b10 = true.
         const serverInitial = createInitialPlayerState();
-        setMissionBit(serverInitial.missionBits, 50, true);
-        noteServerMissionBits('peer-delta', [[50, true]], serverRecon);
+        serverInitial.combatResources = { shipId: shuttle.id, fuel: authority.balance.fuel, ammo: {}, revision: 5 };
         const serverEntity = new Entity('pilot')
-            .addComponent(PlayerStateComponent, serverInitial);
+            .addComponent(PlayerStateComponent, serverInitial)
+            .addComponent(CombatAuthorityComponent, authority);
         serverDeltaMaker.getDelta(serverEntity); // Establish baseline
+
+        const serverStateBeforeMerge = serverEntity.components.get(PlayerStateComponent)!;
+        setMissionBit(serverStateBeforeMerge.missionBits, 50, true);
+        noteServerMissionBits('peer-delta', [[50, true]], serverRecon, authority);
+        expect(authority.balance.revision).toBe(6);
+        authority.project(serverEntity);
+        const serverUpdateDelta = serverDeltaMaker.getDelta(serverEntity)!;
 
         const mergeContext = {
             source: 'peer-delta',
@@ -731,7 +769,7 @@ describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
                 ? mergeCombatPlayerState(local as any, remote as any, mergeContext)
                 : remote;
 
-        // 1. Client sets b10 from [] AND updates credits in the same tick.
+        // Client sets b10 = true AND updates credits at revision 5.
         const clientState = clientEntity.components.get(PlayerStateComponent)!;
         setMissionBit(clientState.missionBits, 10, true);
         clientState.credits = 12_345;
@@ -739,52 +777,258 @@ describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
         expect(setDelta?.componentDeltas?.has(PlayerStateComponent.name)).toBeTrue();
         const setPatches = setDelta!.componentDeltas!.get(PlayerStateComponent.name) as Patch[];
         const setMissionBitPatches = setPatches.filter(p => p.path[0] === 'missionBits');
-        expect(setMissionBitPatches.length).toBe(1);
-        expect(setMissionBitPatches[0]).toEqual({
-            op: 'replace',
-            path: ['missionBits'],
-            value: [false, false, false, false, false, false, false, false, false, false, true],
-        });
-        // Non-missionBits patches are preserved intact.
+        expect(setMissionBitPatches).toEqual([
+            { op: 'replace', path: ['missionBits', 10], value: true },
+        ]);
         expect(setPatches.some(p => p.path[0] === 'credits')).toBeTrue();
 
-        // Apply onto server whose missionBits already has b50 = true -> NO splice shift (b61 stays false!).
+        // Apply onto server whose live CombatAuthority is at revision 6 with b50 = true ->
+        // BOTH b10 and b50 survive, b61 stays false, and freeSpace getter stays intact.
         serverDeltaMaker.applyRemoteDelta(serverEntity, setDelta!, mergeFn);
         const serverAfterSet = serverEntity.components.get(PlayerStateComponent)!;
+        expect(serverAfterSet.freeSpace).toBe(serverAfterSet.cargoCapacity);
         expect(hasMissionBit(serverAfterSet.missionBits, 10)).toBeTrue();
         expect(hasMissionBit(serverAfterSet.missionBits, 50)).toBeTrue();
         expect(hasMissionBit(serverAfterSet.missionBits, 61)).toBeFalse();
         expect(serverAfterSet.credits).toBe(12_345);
 
-        // 2. Symmetry case: client clears b10 (trimming via pop() back to []).
+        // Plain (untracked) applyDelta preserves the non-enumerable freeSpace getter
+        // and remains compatible with full-array ['missionBits'] replace patches.
+        const plainEntity = new Entity('plain-pilot')
+            .addComponent(PlayerStateComponent, createInitialPlayerState());
+        serverDeltaMaker.applyDelta(plainEntity, setDelta!);
+        const plainAfterPerBit = plainEntity.components.get(PlayerStateComponent)!;
+        expect(hasMissionBit(plainAfterPerBit.missionBits, 10)).toBeTrue();
+        expect(plainAfterPerBit.freeSpace).toBe(plainAfterPerBit.cargoCapacity);
+        serverDeltaMaker.applyDelta(plainEntity, {
+            componentDeltas: new Map([
+                [PlayerStateComponent.name, [{ op: 'replace', path: ['missionBits'], value: [false, true, false] }]],
+            ]),
+        });
+        const plainAfterFull = plainEntity.components.get(PlayerStateComponent)!;
+        expect(plainAfterFull.missionBits).toEqual([false, true]);
+        expect(plainAfterFull.freeSpace).toBe(plainAfterFull.cargoCapacity);
+
+        // Symmetry: client clears b10 -> server clears b10 while keeping b50 = true and b61 = false.
         const clientStateAfterSet = clientEntity.components.get(PlayerStateComponent)!;
         setMissionBit(clientStateAfterSet.missionBits, 10, false);
         expect(clientStateAfterSet.missionBits.length).toBe(0);
         const clearDelta = clientDeltaMaker.getDelta(clientEntity);
         const clearPatches = clearDelta!.componentDeltas!.get(PlayerStateComponent.name) as Patch[];
-        const clearMissionBitPatches = clearPatches.filter(p => p.path[0] === 'missionBits');
-        expect(clearMissionBitPatches).toEqual([
-            { op: 'replace', path: ['missionBits'], value: [] },
+        expect(clearPatches.filter(p => p.path[0] === 'missionBits')).toEqual([
+            { op: 'replace', path: ['missionBits', 10], value: false },
         ]);
-
-        // Apply clear onto server -> b10 cleanly clears, server's pending b50 stays true, b61 stays false.
         serverDeltaMaker.applyRemoteDelta(serverEntity, clearDelta!, mergeFn);
         const serverAfterClear = serverEntity.components.get(PlayerStateComponent)!;
         expect(hasMissionBit(serverAfterClear.missionBits, 10)).toBeFalse();
         expect(hasMissionBit(serverAfterClear.missionBits, 50)).toBeTrue();
         expect(hasMissionBit(serverAfterClear.missionBits, 61)).toBeFalse();
 
-        // 3. Setting a high bit (b9000) emits exactly 1 coalesced missionBits patch (not 9,001 add patches).
+        // Scenario B: Client has unsent local edit b10 = true when server update arrives
+        // with b50 = true + revision = 6 via applyRemoteDelta -> BOTH b10 and b50 survive,
+        // and the unsent local b10 edit remains outbound on the next getDelta.
+        const clientWorldB = makeDeltaWorld('client-delta-b');
+        const clientDeltaMakerB = clientWorldB.resources.get(DeltaResource)!;
+        const clientInitB = createInitialPlayerState();
+        clientInitB.combatResources = { shipId: shuttle.id, fuel: authority.balance.fuel, ammo: {}, revision: 5 };
+        const clientEntityB = new Entity('pilot')
+            .addComponent(PlayerStateComponent, clientInitB);
+        clientDeltaMakerB.getDelta(clientEntityB); // Establish baseline at revision 5
+
+        // Local unsent edit before server update arrives.
+        setMissionBit(clientEntityB.components.get(PlayerStateComponent)!.missionBits, 10, true);
+        clientDeltaMakerB.applyRemoteDelta(clientEntityB, serverUpdateDelta);
+        const clientAfterServerUpdate = clientEntityB.components.get(PlayerStateComponent)!;
+        expect(hasMissionBit(clientAfterServerUpdate.missionBits, 10)).toBeTrue();
+        expect(hasMissionBit(clientAfterServerUpdate.missionBits, 50)).toBeTrue();
+        expect(clientAfterServerUpdate.combatResources?.revision).toBe(6);
+
+        // The replayed local b10 edit remained draft-tracked and is emitted cleanly on next getDelta.
+        const outboundAfterReplay = clientDeltaMakerB.getDelta(clientEntityB);
+        const outboundPatches = outboundAfterReplay?.componentDeltas?.get(PlayerStateComponent.name) as Patch[];
+        expect(outboundPatches).toEqual([
+            { op: 'replace', path: ['missionBits', 10], value: true },
+        ]);
+
+        // Scenario C: Setting high bit b9000 emits 1 tiny per-bit patch (NOT a 9,001-element array),
+        // and subsequently setting b10 emits only the single b10 patch.
         const clientStateBeforeHigh = clientEntity.components.get(PlayerStateComponent)!;
         setMissionBit(clientStateBeforeHigh.missionBits, 9000, true);
         const highDelta = clientDeltaMaker.getDelta(clientEntity);
         const highPatches = highDelta!.componentDeltas!.get(PlayerStateComponent.name) as Patch[];
-        const highMissionBitPatches = highPatches.filter(p => p.path[0] === 'missionBits');
-        expect(highMissionBitPatches.length).toBe(1);
-        expect(highMissionBitPatches[0].op).toBe('replace');
-        expect(highMissionBitPatches[0].path).toEqual(['missionBits']);
-        expect((highMissionBitPatches[0].value as boolean[]).length).toBe(9001);
-        expect((highMissionBitPatches[0].value as boolean[])[9000]).toBeTrue();
+        expect(highPatches.filter(p => p.path[0] === 'missionBits')).toEqual([
+            { op: 'replace', path: ['missionBits', 9000], value: true },
+        ]);
+
+        setMissionBit(clientEntity.components.get(PlayerStateComponent)!.missionBits, 10, true);
+        const followUpDelta = clientDeltaMaker.getDelta(clientEntity);
+        const followUpPatches = followUpDelta!.componentDeltas!.get(PlayerStateComponent.name) as Patch[];
+        expect(followUpPatches.filter(p => p.path[0] === 'missionBits')).toEqual([
+            { op: 'replace', path: ['missionBits', 10], value: true },
+        ]);
+    });
+
+    it('guards async InitializeCombatResourcesSystem against peer disconnect before resolution', async () => {
+        const gameData = new MockGameData();
+        const shuttle = { ...getDefaultShipData(), id: 'nova:128', fuelCapacity: 400 };
+        gameData.data.Ship.map.set(shuttle.id, shuttle);
+        gameData.data.System.map.set('nova:130', { ...getDefaultSystemData(), id: 'nova:130', planets: [] });
+
+        let resolveDisconnected!: (state: ReturnType<typeof createInitialPlayerState>) => void;
+        let resolveConnected!: (state: ReturnType<typeof createInitialPlayerState>) => void;
+        const disconnectedPromise = new Promise<ReturnType<typeof createInitialPlayerState>>(resolve => {
+            resolveDisconnected = resolve;
+        });
+        const connectedPromise = new Promise<ReturnType<typeof createInitialPlayerState>>(resolve => {
+            resolveConnected = resolve;
+        });
+
+        const tokenByPeer = new Map<string, string>([
+            ['peer-dc', 'tok-dc'],
+            ['peer-ok', 'tok-ok'],
+        ]);
+        const store: PlayerStorePort = {
+            ready: Promise.resolve(),
+            getTokenForPeer: peer => tokenByPeer.get(peer),
+            get: async token => {
+                if (token === 'tok-dc') return disconnectedPromise;
+                if (token === 'tok-ok') return connectedPromise;
+                return undefined;
+            },
+            getOrCreate: async () => createInitialPlayerState(),
+            save: async () => undefined,
+            bindPeer() {},
+            snapshot: async () => ({ id: 'snap', createdAt: 0, reason: 'manual' as const, state: createInitialPlayerState() }),
+            archiveSnapshot: async () => ({ id: 'snap', createdAt: 0, reason: 'manual' as const, state: createInitialPlayerState() }),
+            getSnapshots: async () => [],
+            restoreSnapshot: async () => undefined,
+            flush: async () => undefined,
+        };
+
+        const world = new World('async-init-dc-test');
+        const roomComm = new MockCommunicator('server');
+        roomComm.peers.current.next(new Set(['server', 'peer-dc', 'peer-ok']));
+        world.resources.set(CommunicatorResource, roomComm);
+        world.resources.set(PlayerStoreResource, store);
+        world.resources.set(GameDataResource, gameData);
+        world.resources.set(SystemIdResource, 'nova:130');
+        world.addSystem(InitializeCombatResourcesSystem);
+
+        const dcEntity = new Entity('dc-pilot')
+            .addComponent(MultiplayerData, { owner: 'peer-dc' })
+            .addComponent(PlayerStateComponent, createInitialPlayerState());
+        const okEntity = new Entity('ok-pilot')
+            .addComponent(MultiplayerData, { owner: 'peer-ok' })
+            .addComponent(PlayerStateComponent, createInitialPlayerState());
+        world.entities.set('dc-pilot', dcEntity);
+        world.entities.set('ok-pilot', okEntity);
+
+        // Kick off async initialization for both peers while both are connected.
+        world.step();
+
+        // peer-dc disconnects BEFORE ledger.get() resolves; peer-ok stays connected.
+        roomComm.peers.current.next(new Set(['server', 'peer-ok']));
+
+        const savedDc = createInitialPlayerState();
+        savedDc.currentSystem = 'nova:999';
+        const savedOk = createInitialPlayerState();
+        savedOk.currentSystem = 'nova:999';
+        resolveDisconnected(savedDc);
+        resolveConnected(savedOk);
+
+        const ledger = combatLedger(store, gameData);
+        const dcAuth = await ledger.get('tok-dc');
+        const okAuth = await ledger.get('tok-ok');
+        await new Promise(resolve => setTimeout(resolve, 0));
+
+        // Disconnected peer must NOT bind an owner or mutate authority or attach CombatAuthorityComponent.
+        expect(hasCombatOwnerBinding('peer-dc', ledger)).toBeFalse();
+        expect(dcEntity.components.has(CombatAuthorityComponent)).toBeFalse();
+        expect(dcAuth.system).toBeUndefined();
+        expect(dcAuth.state.currentSystem).toBe('nova:999');
+
+        // Connected peer initializes normally.
+        expect(hasCombatOwnerBinding('peer-ok', ledger)).toBeTrue();
+        expect(okEntity.components.get(CombatAuthorityComponent)).toBe(okAuth);
+        expect(okAuth.system).toBe('nova:130');
+    });
+
+    it('blocks destroyed-planet landing in CombatLedger.transact across all owners bound to the same authority', async () => {
+        const gameData = new MockGameData();
+        const shuttle = { ...getDefaultShipData(), id: 'nova:128', fuelCapacity: 400 };
+        const destroyedPlanet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:300',
+            name: 'Doomed World',
+            canLand: true,
+            position: [0, 0] as [number, number],
+        };
+        const safePlanet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:301',
+            name: 'Safe Haven',
+            canLand: true,
+            position: [0, 0] as [number, number],
+        };
+        gameData.data.Ship.map.set(shuttle.id, shuttle);
+        gameData.data.Planet.map.set(destroyedPlanet.id, destroyedPlanet);
+        gameData.data.Planet.map.set(safePlanet.id, safePlanet);
+        gameData.data.System.map.set('nova:130', {
+            ...getDefaultSystemData(),
+            id: 'nova:130',
+            planets: [destroyedPlanet.id, safePlanet.id],
+        });
+
+        const store: PlayerStorePort = {
+            ready: Promise.resolve(),
+            getTokenForPeer: () => 'tok-dual',
+            get: async () => undefined,
+            getOrCreate: async () => createInitialPlayerState(),
+            save: async () => undefined,
+            bindPeer() {},
+            snapshot: async () => ({ id: 'snap', createdAt: 0, reason: 'manual' as const, state: createInitialPlayerState() }),
+            archiveSnapshot: async () => ({ id: 'snap', createdAt: 0, reason: 'manual' as const, state: createInitialPlayerState() }),
+            getSnapshots: async () => [],
+            restoreSnapshot: async () => undefined,
+            flush: async () => undefined,
+        };
+
+        const ledger = combatLedger(store, gameData);
+        const authority = await ledger.get('tok-dual');
+        authority.system = 'nova:130';
+        authority.position = [0, 0];
+
+        // Dual-connection same-token reconnect: peer-old is first in owners map with NO
+        // pending destruction, while peer-new (second) has pending destruction for nova:300.
+        bindCombatOwner('peer-old', authority);
+        bindCombatOwner('peer-new', authority);
+        noteServerStellarChanges(
+            'peer-new',
+            [{ id: destroyedPlanet.id, destroyed: true, regenAt: 10 }],
+            ledger.reconciliation,
+            authority,
+        );
+
+        const openState = createInitialPlayerState();
+        openState.currentSystem = 'nova:130';
+        openState.destroyedStellars = [];
+
+        await expectAsync(ledger.transact('tok-dual', {
+            action: 'open',
+            revision: authority.balance.revision,
+            planet: destroyedPlanet.id,
+            state: openState,
+        })).toBeRejectedWithError(/Doomed World has been destroyed/);
+        expect(authority.landed).toBeUndefined();
+
+        // Non-destroyed planet in the same system remains landable.
+        const okResult = await ledger.transact('tok-dual', {
+            action: 'open',
+            revision: authority.balance.revision,
+            planet: safePlanet.id,
+            state: openState,
+        });
+        expect(okResult.landed).toBe(safePlanet.id);
     });
 
     it('handles compact missionBits JSON nulls, over-limit rejection, clear trimming, and wingmate Immer deltas without holes', () => {

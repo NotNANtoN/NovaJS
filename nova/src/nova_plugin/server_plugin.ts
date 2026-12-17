@@ -306,6 +306,8 @@ export const InitializeCombatResourcesSystem = new System({
                 || current.components.has(CombatAuthorityComponent)) return;
             const state = current.components.get(PlayerStateComponent);
             if (!state) return;
+            const roomComm = world.resources.get(CommunicatorResource);
+            if (roomComm && !roomComm.peers.current.value.has(owner)) return;
             bindCombatOwner(owner, authority);
             authority.landed = undefined;
             const currentSysId = world.resources.get(SystemIdResource) ?? arrivalState.currentSystem;

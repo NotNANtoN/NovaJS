@@ -1,4 +1,4 @@
-import type { Patch } from 'immer';
+import { isDraft, type Patch } from 'immer';
 import { Either } from 'nova_ecs/either';
 import * as t from 'io-ts';
 import { FUEL_PER_JUMP } from './fuel';
@@ -6,7 +6,7 @@ import { mergeCombatPlayerState } from './combat_resources';
 import { replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Errors } from 'io-ts';
 import { Component } from 'nova_ecs/component';
-import { DeltaResource, immerGetDelta } from 'nova_ecs/plugins/delta_plugin';
+import { DeltaResource, immerApplyDelta, immerGetDelta } from 'nova_ecs/plugins/delta_plugin';
 import { Plugin } from 'nova_ecs/plugin';
 import { Resource } from 'nova_ecs/resource';
 import {
@@ -1077,12 +1077,71 @@ export const PlayerStatePlugin: Plugin = {
                         coalesced.push(patch);
                     }
                 }
-                coalesced.push({
-                    op: 'replace',
-                    path: ['missionBits'],
-                    value: trimTrailingFalseBits(b.missionBits),
-                });
-                return coalesced;
+                for (const [bit, value] of diffMissionBits(a.missionBits, b.missionBits)) {
+                    coalesced.push({ op: 'replace', path: ['missionBits', bit], value });
+                }
+                return coalesced.length > 0 ? coalesced : undefined;
+            },
+            applyDelta(componentData, delta) {
+                if (!delta || delta.length === 0) {
+                    return componentData;
+                }
+                let hasMissionBitsPatch = false;
+                for (const patch of delta) {
+                    if (patch.path[0] === 'missionBits') {
+                        hasMissionBitsPatch = true;
+                        break;
+                    }
+                }
+                if (!hasMissionBitsPatch) {
+                    return immerApplyDelta(componentData, delta);
+                }
+                const otherPatches: Patch[] = [];
+                const bitPatches: Patch[] = [];
+                for (const patch of delta) {
+                    if (patch.path[0] === 'missionBits') {
+                        bitPatches.push(patch);
+                    } else {
+                        otherPatches.push(patch);
+                    }
+                }
+                const next = otherPatches.length > 0
+                    ? immerApplyDelta(componentData, otherPatches)
+                    : componentData;
+                if (isDraft(next)) {
+                    if (!Array.isArray(next.missionBits)) {
+                        next.missionBits = [];
+                    }
+                    for (const patch of bitPatches) {
+                        if (patch.path.length === 1 && Array.isArray(patch.value)) {
+                            next.missionBits = trimTrailingFalseBits(
+                                patch.value as Array<boolean | null | undefined>,
+                            );
+                        } else if (patch.path.length === 2 && typeof patch.path[1] === 'number') {
+                            setMissionBit(
+                                next.missionBits,
+                                patch.path[1],
+                                patch.op === 'remove' ? false : Boolean(patch.value),
+                            );
+                        }
+                    }
+                    return next;
+                }
+                let nextBits = [...(next.missionBits ?? [])];
+                for (const patch of bitPatches) {
+                    if (patch.path.length === 1 && Array.isArray(patch.value)) {
+                        nextBits = trimTrailingFalseBits(
+                            patch.value as Array<boolean | null | undefined>,
+                        );
+                    } else if (patch.path.length === 2 && typeof patch.path[1] === 'number') {
+                        setMissionBit(
+                            nextBits,
+                            patch.path[1],
+                            patch.op === 'remove' ? false : Boolean(patch.value),
+                        );
+                    }
+                }
+                return withComputedFreeSpace({ ...next, missionBits: nextBits });
             },
         });
     },
