@@ -192,17 +192,15 @@ export function getMissionDestinationMarkers(
     activeMissions: readonly ActiveMission[] | undefined,
     systems: readonly SystemData[],
     missionBits?: ReadonlySet<number> | readonly boolean[],
-    sandboxBounties?: readonly import("../nova_plugin/player_state").SandboxBountyContract[],
 ): Map<string, MissionMarkerType> {
     const markers = new Map<string, MissionMarkerType>();
-    const hasBounties = Boolean(sandboxBounties?.some(b => b.status === 'active'));
-    if ((!activeMissions || activeMissions.length === 0) && !hasBounties) {
+    if (!activeMissions || activeMissions.length === 0) {
         return markers;
     }
 
     const { planetToSystem, systemIds, bareSystemIds } = buildSystemLookupIndex(systems);
 
-    for (const mission of activeMissions ?? []) {
+    for (const mission of activeMissions) {
         if (mission.state !== 'active') {
             continue;
         }
@@ -234,17 +232,6 @@ export function getMissionDestinationMarkers(
         }
     }
 
-    for (const bounty of sandboxBounties ?? []) {
-        if (bounty.status !== 'active') continue;
-        const bare = bounty.systemId.replace(/^.*:/, '');
-        const resolved = systemIds.has(bounty.systemId)
-            ? bounty.systemId
-            : bareSystemIds.get(bare);
-        if (!resolved) continue;
-        const live = resolveActiveSystemId(resolved, systems, missionBits) ?? resolved;
-        markers.set(live, 'storyline');
-    }
-
     return markers;
 }
 
@@ -253,30 +240,16 @@ export function getSystemMissionDetails(
     activeMissions: readonly ActiveMission[] | undefined,
     systems: readonly SystemData[],
     missionBits?: ReadonlySet<number> | readonly boolean[],
-    sandboxBounties?: readonly import("../nova_plugin/player_state").SandboxBountyContract[],
 ): string[] {
     const details: string[] = [];
-    const hasBounties = Boolean(sandboxBounties?.some(b => b.status === 'active'));
-    if ((!activeMissions || activeMissions.length === 0) && !hasBounties) {
+    if (!activeMissions || activeMissions.length === 0) {
         return details;
     }
 
     const activeSystemId = resolveActiveSystemId(systemId, systems, missionBits) ?? systemId;
     const { planetToSystem, systemIds, bareSystemIds } = buildSystemLookupIndex(systems);
 
-    for (const bounty of sandboxBounties ?? []) {
-        if (bounty.status !== 'active') continue;
-        const bare = bounty.systemId.replace(/^.*:/, '');
-        const resolved = systemIds.has(bounty.systemId)
-            ? bounty.systemId
-            : bareSystemIds.get(bare);
-        if (!resolved) continue;
-        const live = resolveActiveSystemId(resolved, systems, missionBits) ?? resolved;
-        if (live !== activeSystemId) continue;
-        details.push(`▲ [BOUNTY] ${bounty.targetName} (${bounty.shipName}) — ${bounty.reward.toLocaleString()} cr`);
-    }
-
-    for (const mission of activeMissions ?? []) {
+    for (const mission of activeMissions) {
         if (mission.state !== 'active') continue;
         let targetSystem = resolveMissionTargetSystem(
             mission, planetToSystem, systemIds, bareSystemIds);
@@ -430,7 +403,7 @@ export class SystemGraph {
     private readonly graphics: PIXI.Graphics;
     private readonly baseSystems: Map<string, SystemData>;
     private systems: Map<string, SystemData>;
-    private gameMode?: 'story' | 'sandbox' | 'conquest';
+    private gameMode?: 'story' | 'conquest';
     private links: [SystemData, SystemData][];
     private scale = 1;
     private dragData?: {
@@ -567,12 +540,11 @@ export class SystemGraph {
     setMissionBits(missionBits?: ReadonlySet<number> | readonly boolean[], redraw = true) {
         this.missionBits = missionBits;
         this.routes = this.computeShortestPaths();
-        if (this.activeMissions || this.sandboxBounties) {
+        if (this.activeMissions) {
             this.missionMarkers = getMissionDestinationMarkers(
                 this.activeMissions,
                 [...this.systems.values()],
                 this.missionBits,
-                this.sandboxBounties,
             );
         }
         if (this.territoryPoints.length > 0) {
@@ -618,20 +590,16 @@ export class SystemGraph {
     }
 
     private activeMissions?: readonly ActiveMission[];
-    private sandboxBounties?: readonly import("../nova_plugin/player_state").SandboxBountyContract[];
 
     setMissionMarkers(
         activeMissions?: readonly ActiveMission[],
         redraw = true,
-        sandboxBounties?: readonly import("../nova_plugin/player_state").SandboxBountyContract[],
     ) {
         this.activeMissions = activeMissions;
-        this.sandboxBounties = sandboxBounties;
         this.missionMarkers = getMissionDestinationMarkers(
             activeMissions,
             [...this.systems.values()],
             this.missionBits,
-            sandboxBounties,
         );
         if (redraw) {
             this.draw();
@@ -693,7 +661,7 @@ export class SystemGraph {
     }
 
     setGameMode(
-        gameMode: 'story' | 'sandbox' | 'conquest' | undefined,
+        gameMode: 'story' | 'conquest' | undefined,
         redraw = true,
     ) {
         if (this.gameMode === gameMode) {
@@ -1211,8 +1179,6 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
                     ? { ...playerState.legalRecords } : undefined,
                 activeMissions: playerState.activeMissions
                     ? [...playerState.activeMissions] : undefined,
-                sandboxBounties: playerState.sandboxBounties
-                    ? playerState.sandboxBounties.map(b => ({ ...b })) : undefined,
                 missionBits: playerState.missionBits
                     ? [...playerState.missionBits] : undefined,
                 conquestSectors: playerState.conquestSectors
@@ -1235,7 +1201,6 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
         this.systemGraph?.setMissionMarkers(
             this.playerState?.activeMissions,
             false,
-            this.playerState?.sandboxBounties,
         );
         if (this.container.visible && this.selectedSystemId) {
             void this.renderPanel(this.selectedSystemId);
@@ -1399,7 +1364,6 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
             this.playerState?.activeMissions,
             graph.getAllSystems(),
             this.playerState?.missionBits,
-            this.playerState?.sandboxBounties,
         );
 
         this.setPanelData(starmapPanelData({

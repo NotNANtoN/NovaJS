@@ -220,11 +220,10 @@ const PlayerStateFields = t.intersection([
          */
         wingId: t.string,
         /**
-         * Selected server realm / game mode ('story' | 'sandbox' | 'conquest').
+         * Selected server realm / game mode ('story' | 'conquest').
          */
         gameMode: t.union([
             t.literal('story'),
-            t.literal('sandbox'),
             t.literal('conquest'),
         ]),
         /**
@@ -234,39 +233,9 @@ const PlayerStateFields = t.intersection([
             t.literal('federation'),
             t.literal('auroran'),
         ]),
-        /**
-         * Chosen Freelancer Sandbox starting career / origin.
-         */
-        sandboxOrigin: t.union([
-            t.literal('merchant'),
-            t.literal('bounty_hunter'),
-            t.literal('pirate'),
-            t.literal('explorer'),
-        ]),
-        /**
-         * Active and completed Freelancer Sandbox Spaceport Bar bounty contracts.
-         */
-        sandboxBounties: t.array(t.type({
-            id: t.string,
-            targetName: t.string,
-            callsign: t.string,
-            shipId: t.string,
-            shipName: t.string,
-            systemId: t.string,
-            systemName: t.string,
-            tier: t.number,
-            reward: t.number,
-            ratingBonus: t.number,
-            acceptedDate: t.number,
-            status: t.union([
-                t.literal('active'),
-                t.literal('completed'),
-            ]),
-        })),
     }),
 ]);
 type PlayerStateFields = t.TypeOf<typeof PlayerStateFields>;
-export type SandboxBountyContract = NonNullable<PlayerStateFields['sandboxBounties']>[number];
 export type PersistentPlayerState = PlayerStateFields;
 export type PlayerState = PlayerStateFields & {
     /** Derived getter; it is intentionally excluded from persisted state. */
@@ -489,7 +458,7 @@ export interface PilotDirectoryEntry {
     credits: number;
     savedAt?: number;
     isOnline: boolean;
-    gameMode?: 'story' | 'sandbox' | 'conquest';
+    gameMode?: 'story' | 'conquest';
     wingId?: string;
 }
 

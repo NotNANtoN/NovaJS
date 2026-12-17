@@ -102,7 +102,7 @@ function chargePlayerCrime(
     victimGovernment: { id: number },
     players: readonly (readonly [
         string,
-        { legalRecords?: Record<string, number>; gameMode?: 'story' | 'sandbox' | 'conquest' },
+        { legalRecords?: Record<string, number>; gameMode?: 'story' | 'conquest' },
     ])[],
     ledger: LegalLedger,
     relations: GovernmentRelationStore,

@@ -1,7 +1,6 @@
 import * as t from 'io-ts';
 import { Component } from 'nova_ecs/component';
 import { excludeFromStateHash, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
-import { Resource } from 'nova_ecs/resource';
 import type { SystemData } from 'novadatainterface/SystemData';
 import type { PlayerState } from './player_state';
 import { fnv1a32 } from '../common/hash';
@@ -58,42 +57,6 @@ export const ConquestSectorOwnerCodec = t.union([
     t.literal('neutral'),
 ]);
 export type ConquestSectorOwner = t.TypeOf<typeof ConquestSectorOwnerCodec>;
-
-/**
- * Resource attached to server/client system Worlds indicating which game mode
- * realm owns the room (prevents Conquest bots from ever mixing with Story NPCs).
- */
-export const SystemGameModeResource =
-    new Resource<'story' | 'sandbox' | 'conquest'>('SystemGameModeResource');
-
-const CONQUEST_ROOM_PREFIX = 'conquest:';
-
-/**
- * Namespaces Conquest multiplayer rooms as `conquest:${systemId}` while
- * keeping Story/Sandbox/unscoped callers on the bare `${systemId}` room name
- * for full backward compatibility.
- */
-export function systemRoomId(systemId: string, gameMode?: string): string {
-    if (gameMode === 'conquest') {
-        return systemId.startsWith(CONQUEST_ROOM_PREFIX)
-            ? systemId
-            : `${CONQUEST_ROOM_PREFIX}${systemId}`;
-    }
-    return systemId;
-}
-
-export function parseSystemRoomId(roomId: string): {
-    gameMode?: 'conquest';
-    systemId: string;
-} {
-    if (roomId.startsWith(CONQUEST_ROOM_PREFIX)) {
-        return {
-            gameMode: 'conquest',
-            systemId: roomId.slice(CONQUEST_ROOM_PREFIX.length),
-        };
-    }
-    return { systemId: roomId };
-}
 
 export function normalizeConquestFaction(value: unknown): ConquestFaction {
     return value === 'auroran' ? 'auroran' : 'federation';

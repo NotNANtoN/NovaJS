@@ -59,12 +59,7 @@ import {
 } from "./nova_plugin/jump_plugin";
 import {
     conquestLinksFor,
-    SystemGameModeResource,
 } from "./nova_plugin/conquest_config";
-import {
-    isSandboxMode,
-    resolveSandboxOriginOutfits,
-} from "./nova_plugin/sandbox_config";
 import { copyMovementState } from "nova_ecs/plugins/movement_plugin";
 import { variantIndexForCatalog } from "./nova_plugin/system_variants";
 import {
@@ -96,7 +91,7 @@ import {
     restoreStoredShip,
 } from "./nova_plugin/restore_stored_ship";
 import { SystemIdResource } from "./nova_plugin/system_id_resource";
-import { realmRoomId } from "./nova_plugin/realm";
+import { RealmModeResource, realmRoomId } from "./nova_plugin/realm";
 import { ShipComponent } from "./nova_plugin/ship_plugin";
 import { fetchNewPilotState } from "./client/new_pilot_state";
 import type { DebugMenu } from "./client/debug_menu";
@@ -567,7 +562,7 @@ async function transitionTo(
         const realmMode = transitionEntity.components.get(PlayerStateComponent)?.gameMode
             ?? world?.resources.get(PlayerStateResource)?.gameMode
             ?? 'story';
-        newSystem.resources.set(SystemGameModeResource, realmMode);
+        newSystem.resources.set(RealmModeResource, realmMode);
         const roomId = realmRoomId(realmMode, to);
         currentRoomId = roomId;
         const room = multiRoom.join(roomId);
@@ -788,22 +783,6 @@ async function startGame(
             console.warn('Stored ship was unusable; using a fresh hull');
         }
         const shipEntity = result.entity;
-        if (!result.restored && isSandboxMode(playerState) && playerState.sandboxOrigin) {
-            const originOutfits = resolveSandboxOriginOutfits(
-                playerState.sandboxOrigin,
-                ids.Outfit,
-            );
-            if (Object.keys(originOutfits).length > 0) {
-                const merged = new Map<string, { count: number }>(
-                    Object.entries(shipData.outfits).map(([id, count]) => [id, { count }]),
-                );
-                for (const [outfitId, count] of Object.entries(originOutfits)) {
-                    const prev = merged.get(outfitId)?.count ?? 0;
-                    merged.set(outfitId, { count: prev + count });
-                }
-                shipEntity.components.set(OutfitsStateComponent, merged);
-            }
-        }
         placeShipAtLanding(shipEntity, playerState.lastLandedPosition);
         shipEntity.components.set(PlayerStateComponent, playerState);
         shipEntity.components.set(MultiplayerData, {

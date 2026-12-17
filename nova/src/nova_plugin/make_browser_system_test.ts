@@ -29,11 +29,6 @@ import {
     PersLinkAcceptedRequestComponent,
 } from './pers_components';
 import { PlatformResource } from './platform_plugin';
-import { SandboxBountyTargetComponent } from './sandbox_bounty';
-import {
-    ContrabandResolutionRequestComponent,
-    ContrabandScanComponent,
-} from './sandbox_economy';
 import { SystemIdResource } from './system_id_resource';
 
 function makeStubGameData(): GameDataInterface {
@@ -180,9 +175,6 @@ describe('makeBrowserSystem', () => {
             DerelictComponent,
             PersComponent,
             PersLinkAcceptedRequestComponent,
-            SandboxBountyTargetComponent,
-            ContrabandScanComponent,
-            ContrabandResolutionRequestComponent,
         ];
         for (const component of replicatedComponents) {
             expect(deltaMaker?.componentDeltas.get(component))

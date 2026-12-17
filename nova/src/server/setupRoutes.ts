@@ -510,7 +510,6 @@ class GameDataServer {
                         ? req.query.gameMode
                         : undefined;
                     const gameMode = rawMode === 'story'
-                        || rawMode === 'sandbox'
                         || rawMode === 'conquest'
                         ? rawMode
                         : undefined;

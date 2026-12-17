@@ -5,6 +5,7 @@ import { getDefaultSystemData } from 'novadatainterface/SystemData';
 import { createInitialPlayerState } from '../nova_plugin/player_state';
 import { starmapPanelData } from '../spaceport/starmap_content';
 import {
+    GAME_MODE_OPTIONS,
     PilotTargetPictureCache,
     RETAIL_MENU_ACTIONS,
     RETAIL_MENU_IDLE_FRAME,
@@ -12,6 +13,7 @@ import {
     buildPilotStatBlock,
     menuRolloverFrame,
     nextMenuRolloverState,
+    normalizeGameMode,
     requestPilotTargetPicture,
 } from './start_menu_model';
 
@@ -221,5 +223,18 @@ describe('start menu rollover state', () => {
 
         expect(menuRolloverFrame(state))
             .toBe(RETAIL_MENU_ROLLOVER_FRAMES['Set Prefs']);
+    });
+});
+
+describe('start menu game modes', () => {
+    it('offers only Story & Co-op Universe and Galactic Conquest', () => {
+        expect(GAME_MODE_OPTIONS.map(o => o.id)).toEqual(['story', 'conquest']);
+    });
+
+    it('normalizes legacy or unknown game modes to story', () => {
+        expect(normalizeGameMode('story')).toBe('story');
+        expect(normalizeGameMode('conquest')).toBe('conquest');
+        expect(normalizeGameMode('sandbox')).toBe('story');
+        expect(normalizeGameMode(undefined)).toBe('story');
     });
 });

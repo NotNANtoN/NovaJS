@@ -14,18 +14,11 @@ import {
 import { GambleDialog } from './gamble_dialog';
 import { HireEscortDialog } from './hire_escort_dialog';
 import { resolveBarEscortCandidates } from './bar_escorts';
-import { BountyBoardDialog } from './bounty_board_dialog';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { MAXIMUM_ESCORTS } from '../nova_plugin/escort_terms';
-import { isSandboxMode } from '../nova_plugin/sandbox_config';
-import {
-    acceptSandboxBounty,
-    activeSandboxBounties,
-    generateSandboxBountyBoard,
-} from '../nova_plugin/sandbox_bounty';
 import { BAR_LAYOUT, barButtonSlots } from './bar_layout';
 import { Button } from './button';
-import { loadMissionWorld, MissionBoard } from './mission_bbs';
+import { MissionBoard } from './mission_bbs';
 import { MenuControls } from './menu_controls';
 
 export class Bar extends MissionBoard {
@@ -47,7 +40,6 @@ export class Bar extends MissionBoard {
     private readonly missionControls: MenuControls['controls'];
     private readonly gambleDialog: GambleDialog;
     private readonly hireDialog: HireEscortDialog;
-    private readonly bountyDialog: BountyBoardDialog;
     private missionsButton!: Button;
     private rumorsButton!: Button;
     private flavorKind: BarFlavorKind = 'news';
@@ -94,11 +86,9 @@ export class Bar extends MissionBoard {
 
         this.gambleDialog = new GambleDialog(gameData, controlEvents);
         this.hireDialog = new HireEscortDialog(gameData, controlEvents);
-        this.bountyDialog = new BountyBoardDialog(gameData, controlEvents);
         this.container.addChild(
             this.gambleDialog.container,
             this.hireDialog.container,
-            this.bountyDialog.container,
         );
 
         const firstRow = barButtonSlots([45, 48, 75]);
@@ -145,7 +135,7 @@ export class Bar extends MissionBoard {
 
         this.missionsButton = missions;
         this.rumorsButton = rumors;
-        missions.click.subscribe(() => this.onMissionsOrBountyClick());
+        missions.click.subscribe(() => this.showMissions());
         done.click.subscribe(this.done.bind(this));
         for (const button of [gamble, holovid, hire, missions, rumors, done]) {
             this.hub.addChild(button.container);
@@ -159,7 +149,7 @@ export class Bar extends MissionBoard {
         this.controls.controls = {
             up: () => cycle(-1),
             down: () => cycle(1),
-            missions: () => this.onMissionsOrBountyClick(),
+            missions: () => this.showMissions(),
             depart: this.done.bind(this),
         };
 
@@ -186,30 +176,13 @@ export class Bar extends MissionBoard {
         return showing;
     }
 
-    private isSandboxActive(): boolean {
-        return isSandboxMode(this.input?.components?.get(PlayerStateComponent));
-    }
-
-    private onMissionsOrBountyClick() {
-        if (this.isSandboxActive()) {
-            void this.openBountyBoard();
-            return;
-        }
-        this.showMissions();
-    }
-
     private showHub(bind = true) {
         for (const child of this.inheritedVisibility.keys()) {
             child.visible = false;
         }
         this.hub.visible = true;
-        if (this.isSandboxActive()) {
-            this.missionsButton.setText('Bounty Board');
-            this.missionsButton.state = 'normal';
-        } else {
-            this.missionsButton.setText('Ask Around');
-            this.missionsButton.state = this.offerCount > 0 ? 'normal' : 'grey';
-        }
+        this.missionsButton.setText('Ask Around');
+        this.missionsButton.state = this.offerCount > 0 ? 'normal' : 'grey';
         this.controls.controls = {
             up: () => {
                 this.flavorIndex--;
@@ -219,7 +192,7 @@ export class Bar extends MissionBoard {
                 this.flavorIndex++;
                 this.renderFlavor();
             },
-            missions: () => this.onMissionsOrBountyClick(),
+            missions: () => this.showMissions(),
             depart: this.done.bind(this),
         };
         if (bind) {
@@ -238,48 +211,6 @@ export class Bar extends MissionBoard {
         }
         this.controls.controls = this.missionControls;
         this.controls.bind();
-    }
-
-    private async openBountyBoard() {
-        const playerState = this.input?.components?.get(PlayerStateComponent);
-        if (!playerState || !isSandboxMode(playerState)) {
-            return;
-        }
-        const [world, ids] = await Promise.all([
-            loadMissionWorld(this.gameData),
-            this.gameData.ids,
-        ]);
-        const offers = generateSandboxBountyBoard({
-            currentSystemId: playerState.currentSystem,
-            currentPlanetId: this.currentPlanetId,
-            gameDate: playerState.gameDate,
-            kills: playerState.kills,
-            availableShipIds: ids.Ship,
-            systems: world.systems.map(s => ({
-                ...s,
-                name: world.systemNames.get(s.id) ?? (s as any).name,
-            })),
-        });
-        const active = activeSandboxBounties(playerState);
-        await this.bountyDialog.show({
-            offers,
-            selectedIndex: 0,
-            activeBountyIds: new Set(active.map(b => b.id)),
-            activeCount: active.length,
-            onAccept: offer => {
-                const live = this.input?.components?.get(PlayerStateComponent);
-                if (!live) {
-                    return { accepted: false, reason: 'Pilot state unavailable.' };
-                }
-                const result = acceptSandboxBounty(live, offer);
-                if (result.accepted) {
-                    this.onUpdateShip?.(this.input);
-                }
-                return result;
-            },
-        });
-        this.onUpdateShip?.(this.input);
-        this.showHub();
     }
 
     private async loadRetailStrings() {

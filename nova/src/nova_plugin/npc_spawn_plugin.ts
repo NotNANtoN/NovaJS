@@ -54,8 +54,8 @@ import {
 import {
     isConquestMode,
     isConquestPocketSystem,
-    SystemGameModeResource,
 } from './conquest_config';
+import { RealmModeResource } from './realm';
 import { PlayerStateComponent } from './player_state';
 import {
     advanceCachedSystemState,
@@ -748,7 +748,7 @@ const NpcSpawnSystem = new AsyncSystem({
         if (!activeWorlds.has(world) || state.disabled) {
             return true;
         }
-        if (world.resources.get(SystemGameModeResource) === 'conquest') {
+        if (world.resources.get(RealmModeResource) === 'conquest') {
             return true;
         }
         if (isConquestPocketSystem(systemId)) {
@@ -771,7 +771,7 @@ const NpcSpawnSystem = new AsyncSystem({
         if (!activeWorlds.has(world) || state.disabled) {
             return;
         }
-        if (world.resources.get(SystemGameModeResource) === 'conquest') {
+        if (world.resources.get(RealmModeResource) === 'conquest') {
             return;
         }
         // In Galactic Conquest pocket systems, ConquestBotLifecycleSystem owns

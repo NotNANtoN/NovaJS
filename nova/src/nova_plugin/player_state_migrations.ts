@@ -4,7 +4,7 @@ import {
     toPersistentPlayerState,
 } from './player_state';
 
-export const CURRENT_PLAYER_RECORD_SCHEMA_VERSION = 1;
+export const CURRENT_PLAYER_RECORD_SCHEMA_VERSION = 2;
 
 type UnknownRecord = Record<string, unknown>;
 
@@ -112,6 +112,29 @@ function migrateSnapshot(value: unknown): unknown {
     };
 }
 
+function migrateLegacyGameModeState(value: unknown): unknown {
+    if (!isRecord(value)) {
+        return value;
+    }
+    const migrated: UnknownRecord = { ...value };
+    if (migrated.gameMode === 'sandbox') {
+        migrated.gameMode = 'story';
+    }
+    delete migrated.sandboxOrigin;
+    delete migrated.sandboxBounties;
+    return migrated;
+}
+
+function migrateSnapshotV1ToV2(value: unknown): unknown {
+    if (!isRecord(value)) {
+        return value;
+    }
+    return {
+        ...value,
+        state: migrateLegacyGameModeState(value.state),
+    };
+}
+
 export function migratePlayerRecordV0ToV1(value: unknown): unknown {
     if (!isRecord(value)) {
         return value;
@@ -125,12 +148,30 @@ export function migratePlayerRecordV0ToV1(value: unknown): unknown {
     };
 }
 
+export function migratePlayerRecordV1ToV2(value: unknown): unknown {
+    if (!isRecord(value)) {
+        return value;
+    }
+    return {
+        ...migrateLegacyGameModeState(value) as UnknownRecord,
+        schemaVersion: 2,
+        snapshots: Array.isArray(value.snapshots)
+            ? value.snapshots.map(migrateSnapshotV1ToV2)
+            : value.snapshots,
+    };
+}
+
 export const PLAYER_RECORD_MIGRATIONS:
 ReadonlyArray<PlayerRecordMigration> = [
     {
         fromVersion: 0,
         toVersion: 1,
         migrate: migratePlayerRecordV0ToV1,
+    },
+    {
+        fromVersion: 1,
+        toVersion: 2,
+        migrate: migratePlayerRecordV1ToV2,
     },
 ];
 

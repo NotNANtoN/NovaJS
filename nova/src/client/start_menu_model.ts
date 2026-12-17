@@ -28,22 +28,7 @@ export const RETAIL_MENU_ACTIONS = [
 
 export type RetailMenuAction = typeof RETAIL_MENU_ACTIONS[number];
 
-import {
-    SANDBOX_ORIGIN_LIST,
-    SandboxOriginConfig,
-    SandboxOriginId,
-    getSandboxOrigin,
-    normalizeSandboxOrigin,
-} from '../nova_plugin/sandbox_config';
-
-export {
-    SANDBOX_ORIGIN_LIST,
-    getSandboxOrigin,
-    normalizeSandboxOrigin,
-};
-export type { SandboxOriginConfig, SandboxOriginId };
-
-export type NovaGameMode = 'story' | 'sandbox' | 'conquest';
+export type NovaGameMode = 'story' | 'conquest';
 
 export interface GameModeOption {
     readonly id: NovaGameMode;
@@ -56,11 +41,6 @@ export const GAME_MODE_OPTIONS: readonly GameModeOption[] = [
         id: 'story',
         label: 'Story & Co-op Universe',
         description: 'Classic EV Nova storylines with multiplayer Wings and shared combat goals.',
-    },
-    {
-        id: 'sandbox',
-        label: 'Freelancer Sandbox',
-        description: 'Open galaxy without story locks — choose a career origin, hunt bounties, trade booms, and smuggle contraband.',
     },
     {
         id: 'conquest',
@@ -98,7 +78,7 @@ export const CONQUEST_FACTION_OPTIONS: readonly ConquestFactionOption[] = [
 ] as const;
 
 export function normalizeGameMode(value: unknown): NovaGameMode {
-    if (value === 'sandbox' || value === 'conquest') {
+    if (value === 'conquest') {
         return value;
     }
     return 'story';
