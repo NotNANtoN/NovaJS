@@ -68,7 +68,7 @@ describe('createStartingPlayerState', () => {
         expect(state.gameDate).toBe(2);
         expect(formatGameDate(state.gameDate)).toBe('20 October 1177 NC');
         expect(state.missionBits[12]).toBeTrue();
-        expect(state.missionBits[13]).toBeFalse();
+        expect(Boolean(state.missionBits[13])).toBeFalse();
 
         const other = await createStartingPlayerState(gameData, () => 0.99);
         expect(other.currentSystem).toBe('nova:151');

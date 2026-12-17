@@ -88,6 +88,7 @@ function recordingStore(): RecordingStore {
 function setup(includeLeaveSystem = false) {
     const store = recordingStore();
     const communicator = new MockCommunicator('server');
+    communicator.peers.current.next(new Set(['server', 'peer']));
     const world = new World('server persistence test');
     world.addPlugin(multiplayer(communicator));
     world.resources.set(

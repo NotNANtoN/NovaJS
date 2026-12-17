@@ -272,11 +272,12 @@ export class DebugActions {
         if (!ids.Planet.includes(planetId)) throw new DebugActionError(400, `Unknown stellar ${planetId}`);
         const planet: PlanetData = await this.gameData.data.Planet.get(planetId);
         const pilot = this.pilot(playerToken);
+        const reconciliation = combatLedger(this.store, this.gameData).reconciliation;
         const changed = destroyed
             ? recordPilotStellarDestruction(pilot.entities, pilot.uuid, planet,
-                this.gameData, pilot.ncbRuntime)
+                this.gameData, pilot.ncbRuntime, reconciliation)
             : recordPilotStellarRegeneration(pilot.entities, pilot.uuid, planet,
-                this.gameData, pilot.ncbRuntime);
+                this.gameData, pilot.ncbRuntime, reconciliation);
         const state = pilot.entities.get(pilot.uuid)?.components.get(PlayerStateComponent);
         return {
             ok: true,

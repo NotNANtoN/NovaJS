@@ -1,3 +1,4 @@
+import { isDraft, type Patch } from 'immer';
 import { Either } from 'nova_ecs/either';
 import * as t from 'io-ts';
 import { FUEL_PER_JUMP } from './fuel';
@@ -5,7 +6,7 @@ import { mergeCombatPlayerState } from './combat_resources';
 import { replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Errors } from 'io-ts';
 import { Component } from 'nova_ecs/component';
-import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
+import { DeltaResource, immerApplyDelta, immerGetDelta } from 'nova_ecs/plugins/delta_plugin';
 import { Plugin } from 'nova_ecs/plugin';
 import { Resource } from 'nova_ecs/resource';
 import {
@@ -15,11 +16,11 @@ import {
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import { plainSnapshot, unwrapDraftsDeep } from 'nova_ecs/draft_snapshot';
 
-const CombatBalance = new t.Type<number, number, unknown>('CombatBalance',
+export const CombatBalance = new t.Type<number, number, unknown>('CombatBalance',
     (v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0,
     (v, c) => typeof v === 'number' && Number.isFinite(v) && v >= 0
         ? t.success(v) : t.failure(v, c), v => v);
-const CombatCount = new t.Type<number, number, unknown>('CombatCount',
+export const CombatCount = new t.Type<number, number, unknown>('CombatCount',
     (v): v is number => CombatBalance.is(v) && Number.isSafeInteger(v),
     (v, c) => CombatBalance.is(v) && Number.isSafeInteger(v)
         ? t.success(v) : t.failure(v, c), v => v);
@@ -29,6 +30,55 @@ export const CombatResourcesCodec = t.type({
 export type CombatResources = t.TypeOf<typeof CombatResourcesCodec>;
 
 export const MAX_MISSION_BITS = 10_000;
+
+export function hasMissionBit(
+    bits: readonly boolean[] | ReadonlySet<number> | undefined,
+    bit: number,
+): boolean {
+    if (!bits || !Number.isInteger(bit) || bit < 0 || bit >= MAX_MISSION_BITS) {
+        return false;
+    }
+    return Array.isArray(bits) ? Boolean(bits[bit]) : (bits as ReadonlySet<number>).has(bit);
+}
+
+export function setMissionBit(
+    bits: boolean[],
+    bit: number,
+    value: boolean,
+): void {
+    if (!Number.isInteger(bit) || bit < 0 || bit >= MAX_MISSION_BITS) {
+        return;
+    }
+    if (value) {
+        while (bits.length <= bit) {
+            bits.push(false);
+        }
+        bits[bit] = true;
+        return;
+    }
+    if (bit < bits.length) {
+        bits[bit] = false;
+        while (bits.length > 0 && !bits[bits.length - 1]) {
+            bits.pop();
+        }
+    }
+}
+
+export function diffMissionBits(
+    before: readonly boolean[],
+    after: readonly boolean[],
+): Array<readonly [number, boolean]> {
+    const len = Math.max(before.length, after.length);
+    const changes: Array<readonly [number, boolean]> = [];
+    for (let bit = 0; bit < len; bit++) {
+        const prev = Boolean(before[bit]);
+        const next = Boolean(after[bit]);
+        if (prev !== next) {
+            changes.push([bit, next]);
+        }
+    }
+    return changes;
+}
 export const EV_NOVA_START_YEAR = 1177;
 export const EV_NOVA_START_MONTH = 10;
 export const EV_NOVA_START_DAY = 18;
@@ -158,10 +208,53 @@ export const CronStateEntry = t.type({
 });
 export type CronStateEntry = t.TypeOf<typeof CronStateEntry>;
 
+export function trimTrailingFalseBits(
+    bits: readonly (boolean | null | undefined)[],
+): boolean[] {
+    let end = Math.min(bits.length, MAX_MISSION_BITS);
+    while (end > 0 && !bits[end - 1]) {
+        end--;
+    }
+    const trimmed = new Array<boolean>(end);
+    for (let i = 0; i < end; i++) {
+        trimmed[i] = Boolean(bits[i]);
+    }
+    return trimmed;
+}
+
+export const MissionBitsCodec = new t.Type<boolean[], boolean[], unknown>(
+    'MissionBits',
+    (value): value is boolean[] => {
+        if (!Array.isArray(value) || value.length > MAX_MISSION_BITS) {
+            return false;
+        }
+        for (let i = 0; i < value.length; i++) {
+            const entry = value[i];
+            if (entry !== undefined && entry !== null && typeof entry !== 'boolean') {
+                return false;
+            }
+        }
+        return true;
+    },
+    (value, context) => {
+        if (!Array.isArray(value) || value.length > MAX_MISSION_BITS) {
+            return t.failure(value, context);
+        }
+        for (let i = 0; i < value.length; i++) {
+            const entry = value[i];
+            if (entry !== undefined && entry !== null && typeof entry !== 'boolean') {
+                return t.failure(value, context);
+            }
+        }
+        return t.success(trimTrailingFalseBits(value));
+    },
+    bits => trimTrailingFalseBits(bits),
+);
+
 const PlayerStateFields = t.intersection([
     t.type({
         credits: t.number,
-        missionBits: t.array(t.boolean),
+        missionBits: MissionBitsCodec,
         gameDate: t.number,
         activeMissions: t.array(ActiveMissionDetails),
         shipId: t.string,
@@ -248,25 +341,6 @@ const ExactPlayerStateFields = t.intersection([
     t.exact(PlayerStateFields.types[1]),
 ]);
 
-function trimTrailingFalseBits(bits: readonly boolean[]): boolean[] {
-    let end = bits.length;
-    while (end > 0 && !bits[end - 1]) {
-        end--;
-    }
-    return bits.slice(0, end);
-}
-
-function expandMissionBits(bits: readonly boolean[]): boolean[] {
-    if (bits.length >= MAX_MISSION_BITS) {
-        return bits.slice(0, MAX_MISSION_BITS);
-    }
-    const expanded = new Array<boolean>(MAX_MISSION_BITS).fill(false);
-    for (let i = 0; i < bits.length; i++) {
-        expanded[i] = Boolean(bits[i]);
-    }
-    return expanded;
-}
-
 function encodePersistentPlayerState(
     state: PersistentPlayerState,
 ): PersistentPlayerState {
@@ -306,7 +380,7 @@ export const PlayerStateCodec = new t.Type<
         const migrated = migrateDominatedStellars(decoded.right);
         return t.success(withComputedFreeSpace({
             ...migrated,
-            missionBits: expandMissionBits(migrated.missionBits),
+            missionBits: trimTrailingFalseBits(migrated.missionBits),
         }));
     },
     state => encodePersistentPlayerState(state),
@@ -544,7 +618,7 @@ export type PlayerData = t.TypeOf<typeof PlayerData>;
 export function createInitialPlayerState(): PlayerState {
     return withComputedFreeSpace({
         credits: 10_000,
-        missionBits: new Array<boolean>(MAX_MISSION_BITS).fill(false),
+        missionBits: [],
         gameDate: 0,
         activeMissions: [],
         shipId: 'nova:128',
@@ -893,6 +967,7 @@ export function filterPlayerStateDeltaForObserver(
     encodedDelta: unknown,
     subjectWingId: unknown,
     recipientEntity?: { components: Map<any, any> },
+    sourceMissionBits?: readonly (boolean | null | undefined)[],
 ): unknown | undefined {
     if (!Array.isArray(encodedDelta)) {
         return encodedDelta;
@@ -901,12 +976,17 @@ export function filterPlayerStateDeltaForObserver(
         ? WINGMATE_OBSERVER_PLAYER_FIELDS
         : PUBLIC_OBSERVER_PLAYER_FIELDS;
     const kept: unknown[] = [];
+    const missionBitsPatches: Array<{ op?: string; path?: unknown[]; value?: unknown }> = [];
     for (const patch of encodedDelta) {
         if (!patch || typeof patch !== 'object') continue;
         const p = patch as { op?: string; path?: unknown[]; value?: unknown };
         if (!Array.isArray(p.path) || p.path.length === 0) continue;
         const root = String(p.path[0]);
         if (!allowed.has(root)) continue;
+        if (root === 'missionBits') {
+            missionBitsPatches.push(p);
+            continue;
+        }
         if (root === 'activeMissions' && p.path[2] === 'missionData') {
             continue;
         }
@@ -920,6 +1000,30 @@ export function filterPlayerStateDeltaForObserver(
             continue;
         }
         kept.push(patch);
+    }
+    if (missionBitsPatches.length > 0) {
+        if (sourceMissionBits !== undefined) {
+            kept.push({
+                op: 'replace',
+                path: ['missionBits'],
+                value: trimTrailingFalseBits(sourceMissionBits),
+            });
+        } else {
+            const fullReplace = [...missionBitsPatches]
+                .reverse()
+                .find(p => p.path?.length === 1 && Array.isArray(p.value));
+            if (fullReplace && Array.isArray(fullReplace.value)) {
+                kept.push({
+                    op: 'replace',
+                    path: ['missionBits'],
+                    value: trimTrailingFalseBits(fullReplace.value as Array<boolean | null | undefined>),
+                });
+            } else {
+                for (const p of missionBitsPatches) {
+                    kept.push(p);
+                }
+            }
+        }
     }
     return kept.length > 0 ? kept : undefined;
 }
@@ -936,12 +1040,13 @@ export const PlayerStatePlugin: Plugin = {
             projectStateForPeer: (encoded, context) =>
                 projectPlayerStateForObserver(encoded, context.recipientEntity),
             filterDeltaForPeer: (encodedDelta, context) => {
-                const subjectWing = context.sourceEntity?.components
-                    .get(PlayerStateComponent)?.wingId;
+                const sourceState = context.sourceEntity?.components
+                    .get(PlayerStateComponent);
                 return filterPlayerStateDeltaForObserver(
                     encodedDelta,
-                    subjectWing,
+                    sourceState?.wingId,
                     context.recipientEntity,
+                    sourceState?.missionBits,
                 );
             },
         });
@@ -951,6 +1056,93 @@ export const PlayerStatePlugin: Plugin = {
         }
         deltaMaker.addComponent(PlayerStateComponent, {
             componentType: PlayerStateCodec,
+            getDelta(a, b, patches) {
+                const raw = immerGetDelta(a, b, patches);
+                if (!raw) {
+                    return undefined;
+                }
+                let hasMissionBitsPatch = false;
+                for (const patch of raw) {
+                    if (patch.path[0] === 'missionBits') {
+                        hasMissionBitsPatch = true;
+                        break;
+                    }
+                }
+                if (!hasMissionBitsPatch) {
+                    return raw;
+                }
+                const coalesced: Patch[] = [];
+                for (const patch of raw) {
+                    if (patch.path[0] !== 'missionBits') {
+                        coalesced.push(patch);
+                    }
+                }
+                for (const [bit, value] of diffMissionBits(a.missionBits, b.missionBits)) {
+                    coalesced.push({ op: 'replace', path: ['missionBits', bit], value });
+                }
+                return coalesced.length > 0 ? coalesced : undefined;
+            },
+            applyDelta(componentData, delta) {
+                if (!delta || delta.length === 0) {
+                    return componentData;
+                }
+                let hasMissionBitsPatch = false;
+                for (const patch of delta) {
+                    if (patch.path[0] === 'missionBits') {
+                        hasMissionBitsPatch = true;
+                        break;
+                    }
+                }
+                if (!hasMissionBitsPatch) {
+                    return immerApplyDelta(componentData, delta);
+                }
+                const otherPatches: Patch[] = [];
+                const bitPatches: Patch[] = [];
+                for (const patch of delta) {
+                    if (patch.path[0] === 'missionBits') {
+                        bitPatches.push(patch);
+                    } else {
+                        otherPatches.push(patch);
+                    }
+                }
+                const next = otherPatches.length > 0
+                    ? immerApplyDelta(componentData, otherPatches)
+                    : componentData;
+                if (isDraft(next)) {
+                    if (!Array.isArray(next.missionBits)) {
+                        next.missionBits = [];
+                    }
+                    for (const patch of bitPatches) {
+                        if (patch.path.length === 1 && Array.isArray(patch.value)) {
+                            next.missionBits = trimTrailingFalseBits(
+                                patch.value as Array<boolean | null | undefined>,
+                            );
+                        } else if (patch.path.length === 2 && typeof patch.path[1] === 'number') {
+                            setMissionBit(
+                                next.missionBits,
+                                patch.path[1],
+                                patch.op === 'remove' ? false : Boolean(patch.value),
+                            );
+                        }
+                    }
+                    return next;
+                }
+                let nextBits = [...(next.missionBits ?? [])];
+                for (const patch of bitPatches) {
+                    if (patch.path.length === 1 && Array.isArray(patch.value)) {
+                        nextBits = trimTrailingFalseBits(
+                            patch.value as Array<boolean | null | undefined>,
+                        );
+                    } else if (patch.path.length === 2 && typeof patch.path[1] === 'number') {
+                        setMissionBit(
+                            nextBits,
+                            patch.path[1],
+                            patch.op === 'remove' ? false : Boolean(patch.value),
+                        );
+                    }
+                }
+                return withComputedFreeSpace({ ...next, missionBits: nextBits });
+            },
         });
     },
 };

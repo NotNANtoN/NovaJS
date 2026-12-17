@@ -15,12 +15,17 @@ import { NcbOperation, parseSetExpression } from './ncb';
 import { OutfitsState, OutfitsStateComponent } from './outfit_plugin';
 import { makePlayerData, StoredPlayerData } from './player_data_projection';
 import {
+    CombatBalance as Nonnegative, CombatCount as Count,
     type CombatResources, CombatResourcesCodec, createInitialPlayerState,
-    type PlayerState, PlayerStateComponent, type PlayerStorePort, toPersistentPlayerState,
+    type PlayerState, PlayerStateComponent, type PlayerStorePort,
+    PlayerStoreResource, toPersistentPlayerState,
 } from './player_state';
 import {
-    hasPendingServerDestruction, mergeServerMissionProgress, recordServerMissionBits,
-    recordServerStellarChanges, type StellarChange, takePlayerStateEcho,
+    hasPendingServerDestruction as hasPendingServerDestructionInStore,
+    mergeServerMissionProgress, recordServerMissionBits,
+    recordServerStellarChanges, ServerReconciliationResource,
+    ServerReconciliationStore, type StellarChange,
+    takePlayerStateEcho as takePlayerStateEchoInStore,
     withPlayerStateOverrides as withState,
 } from './server_reconciliation';
 import { ShipComponent, ShipType } from './ship_component';
@@ -28,7 +33,6 @@ import { Stat } from './stat';
 import { isPlanetInSystem } from './system_variants';
 
 export { type CombatResources, CombatResourcesCodec } from './player_state';
-export { hasPendingServerDestruction, takePlayerStateEcho };
 
 /** Extend the legacy explicit PlayerData whitelist without exposing store metadata. */
 export function makePlayerDataWithCombatResources(uuid: string, stored: StoredPlayerData | undefined) {
@@ -39,13 +43,6 @@ export function makePlayerDataWithCombatResources(uuid: string, stored: StoredPl
     }
     return data;
 }
-
-const Nonnegative = new t.Type<number, number, unknown>('CombatBalance',
-    (v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0,
-    (v, c) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? t.success(v) : t.failure(v, c), v => v);
-const Count = new t.Type<number, number, unknown>('AmmoCount',
-    (v): v is number => Nonnegative.is(v) && Number.isSafeInteger(v),
-    (v, c) => Nonnegative.is(v) && Number.isSafeInteger(v) ? t.success(v) : t.failure(v, c), v => v);
 
 export function copyCombatResources(value: CombatResources): CombatResources {
     return { ...value, ammo: { ...value.ammo } };
@@ -78,8 +75,18 @@ function resolveSystemIds(ids: unknown, systemLookup: unknown): readonly string[
 
 // Filled from the weapon catalog, never from an owner's proposed inventory.
 const ammoIds = new Set<string>();
-const owners = new Map<string, CombatAuthority>();
-export function bindCombatOwner(owner: string, authority: CombatAuthority): void { owners.set(owner, authority); }
+export function bindCombatOwner(owner: string, authority: CombatAuthority): void {
+    authority.ledger.bindOwner(owner, authority);
+}
+export function unbindCombatOwner(owner: string, expected?: CombatAuthority): void {
+    if (expected === undefined) {
+        return;
+    }
+    expected.ledger.unbindOwner(owner, expected);
+}
+export function hasCombatOwnerBinding(owner: string, ledger: CombatLedger): boolean {
+    return ledger.hasOwnerBinding(owner);
+}
 export function registerCombatAmmoIds(ids: Iterable<string>): void { for (const id of ids) ammoIds.add(id); }
 /** Whether the server ledger (not the owner) holds this outfit's count. */
 export function isCombatAmmoId(id: string): boolean { return ammoIds.has(id); }
@@ -90,15 +97,66 @@ export function resetAmmoToHullDefaults(balance: CombatResources, ship: { outfit
 function ownerWrite(context: ReplicationMergeContext): boolean {
     return context.localIsAdmin && !context.peerIsAdmin && context.source === context.owner;
 }
-export function noteServerMissionBits(owner: string, changes: Iterable<readonly [number, boolean]>): void {
-    recordServerMissionBits(owner, owners.get(owner), changes);
+function authorityFromWorld(
+    world: ReplicationMergeContext['world'],
+    owner: string,
+): CombatAuthority | undefined {
+    const store = world?.resources.get(PlayerStoreResource);
+    return store ? ledgers.get(store)?.owners.get(owner) : undefined;
 }
-export function noteServerStellarChanges(owner: string, changes: Iterable<StellarChange>): void {
-    recordServerStellarChanges(owner, owners.get(owner), changes);
+function reconciliationForOwner(
+    store?: ServerReconciliationStore,
+    authority?: CombatAuthority,
+): ServerReconciliationStore | undefined {
+    return store ?? authority?.ledger.reconciliation;
 }
-function ownerForAuthority(authority: CombatAuthority): string | undefined {
-    for (const [owner, candidate] of owners) if (candidate === authority) return owner;
-    return undefined;
+export function noteServerMissionBits(
+    owner: string,
+    changes: Iterable<readonly [number, boolean]>,
+    store?: ServerReconciliationStore,
+    authority?: CombatAuthority,
+): void {
+    recordServerMissionBits(
+        owner,
+        authority,
+        changes,
+        reconciliationForOwner(store, authority),
+    );
+}
+export function noteServerStellarChanges(
+    owner: string,
+    changes: Iterable<StellarChange>,
+    store?: ServerReconciliationStore,
+    authority?: CombatAuthority,
+): void {
+    recordServerStellarChanges(
+        owner,
+        authority,
+        changes,
+        reconciliationForOwner(store, authority),
+    );
+}
+export function hasPendingServerDestruction(
+    owner: string,
+    planetId: string,
+    store?: ServerReconciliationStore,
+    authority?: CombatAuthority,
+): boolean {
+    return hasPendingServerDestructionInStore(
+        owner,
+        planetId,
+        reconciliationForOwner(store, authority),
+    );
+}
+export function takePlayerStateEcho(
+    owner: string,
+    store?: ServerReconciliationStore,
+    authority?: CombatAuthority,
+): boolean {
+    return takePlayerStateEchoInStore(
+        owner,
+        reconciliationForOwner(store, authority),
+    );
 }
 
 export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
@@ -108,7 +166,8 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     // A decrease is an intent relative to a server-issued fuel basis, consumed
     // once. Absolute min(local, remote) would erase transfers/refills when an
     // older client snapshot arrives; trusting the submitted basis would mint fuel.
-    const authority = owners.get(context.owner);
+    const authority = context.localEntity?.components.get(CombatAuthorityComponent)
+        ?? authorityFromWorld(context.world, context.owner);
     const debit = authority ? authority.acceptOwnerFuel(remote) : 0;
     if (authority && debit > 0) {
         authority.balance.fuel = Math.max(0, authority.balance.fuel - debit);
@@ -118,12 +177,14 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     const serverHasNewerRevision = Boolean(
         authority && remoteRevision !== undefined && remoteRevision < authority.balance.revision,
     );
+    const reconciliation = context.world?.resources.get(ServerReconciliationResource)
+        ?? authority?.ledger.reconciliation;
     return mergeServerMissionProgress(local, withState(remote, {
         fuel,
         shipId: local.shipId,
         ...(serverHasNewerRevision ? { credits: authority!.state.credits } : {}),
         combatResources: authority?.state.combatResources ?? local.combatResources,
-    }), context.owner, remoteRevision);
+    }), context.owner, remoteRevision, reconciliation);
 }
 
 export function mergeCombatOutfits(local: OutfitsState, remote: OutfitsState,
@@ -393,6 +454,8 @@ export type CombatShopResult = { balance: CombatResources; credits: number; land
 /** One ledger per PlayerStore, shared across rooms and retained while landed. */
 export class CombatLedger {
     readonly records = new Map<string, CombatAuthority>();
+    readonly owners = new Map<string, CombatAuthority>();
+    readonly reconciliation = new ServerReconciliationStore();
     private readonly loading = new Map<string, Promise<CombatAuthority>>();
     readonly ready: Promise<void>;
     constructor(readonly store: PlayerStorePort, readonly gameData: GameDataInterface) {
@@ -401,6 +464,18 @@ export class CombatLedger {
             const weapons = await Promise.all(ids.Weapon.map(id => gameData.data.Weapon.get(id)));
             registerCombatAmmoIds(weapons.flatMap(weapon => [...ammoOutfitIds(weapon.ammoType)]));
         })();
+    }
+    bindOwner(owner: string, authority: CombatAuthority): void {
+        this.owners.set(owner, authority);
+    }
+    unbindOwner(owner: string, expected: CombatAuthority | undefined): void {
+        if (expected === undefined || this.owners.get(owner) !== expected) {
+            return;
+        }
+        this.owners.delete(owner);
+    }
+    hasOwnerBinding(owner: string): boolean {
+        return this.owners.has(owner);
     }
     getSync(token: string): CombatAuthority | undefined { return this.records.get(token); }
     get(token: string): Promise<CombatAuthority> {
@@ -451,7 +526,12 @@ export class CombatLedger {
         catch (error) { old.retired = false; throw error; }
         this.records.delete(token);
         this.loading.delete(token);
-        for (const [owner, authority] of owners) if (authority === old) owners.delete(owner);
+        for (const [owner, authority] of [...this.owners]) {
+            if (authority === old) {
+                this.reconciliation.clear(owner);
+                this.unbindOwner(owner, old);
+            }
+        }
         const fresh = await this.get(token);
         // Do not reuse old revision numbers: delayed old-pilot fuel intents
         // must not be interpreted against the new pilot's starting tank.
@@ -498,7 +578,7 @@ export class CombatLedger {
 
         // Availability imports the mission runtime; load it at transaction
         // time rather than creating an outfit/provider initialization cycle.
-        const { hasSpaceportService, isPurchaseAvailable } = await import('../spaceport/availability');
+        const { hasSpaceportService, isPurchaseAvailable } = await import('./availability_core');
         const { loadPlayerContribute } = await import('./player_contribute');
         const { activeCronIds } = await import('./cron_plugin');
 
@@ -573,9 +653,18 @@ export class CombatLedger {
             case 'open': {
                 // Destruction is per pilot: the owner's own record, plus any
                 // destruction the server recorded that it has not seen yet.
-                const owner = ownerForAuthority(authority);
+                // Check every owner bound to this authority so a dual-connection
+                // same-token reconnect never shadows pending destruction.
+                let pendingServerDestruction = false;
+                for (const [owner, candidate] of this.owners) {
+                    if (candidate === authority
+                        && hasPendingServerDestruction(owner, planet.id, this.reconciliation, authority)) {
+                        pendingServerDestruction = true;
+                        break;
+                    }
+                }
                 const destroyed = sanitizedState.destroyedStellars?.some(id => sameResourceId(id, planet.id))
-                    || Boolean(owner && hasPendingServerDestruction(owner, planet.id));
+                    || pendingServerDestruction;
                 assert(!destroyed, `${planet.name || planet.id} has been destroyed`);
                 assert(planet.canLand && planetInSystem,
                     `Not at this spaceport (planet: ${planet.id} (${planet.name || 'unknown'}), current system: ${system?.id} (${system?.name || 'unknown'}))`);

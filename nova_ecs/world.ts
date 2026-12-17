@@ -306,6 +306,9 @@ export class World {
     }
 
     private addAnyMarker(marker: Marker): this {
+        if (this.sortables.includes(marker)) {
+            return this;
+        }
         this.sortables.push(marker);
         this.sortDirty = true;
         this.systemsByEvent.clear();

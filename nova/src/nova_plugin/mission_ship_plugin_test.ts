@@ -207,6 +207,7 @@ describe('MissionShipBoardedSystem', () => {
             mockRuntime as never,
             'node',
             undefined,
+            undefined,
         );
         await new Promise(resolve => setTimeout(resolve, 0));
 

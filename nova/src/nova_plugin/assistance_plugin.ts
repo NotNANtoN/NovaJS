@@ -46,18 +46,19 @@ import {
 import { isCriminal, recordFor } from './legal_record';
 import { HiredEscortComponent } from './escort_plugin';
 import {
-    FollowAI,
+    addNpcAIPhases,
+    FollowAIPhase,
+    GovtComponent,
     NpcAIComponent,
-    NpcPurposeAI,
-    ShootAllWeaponsAI,
-} from './npc_plugin';
+    NpcPurposeAIPhase,
+    ShootAllWeaponsAIPhase,
+} from './npc_components';
 import { ArmorComponent } from './health_plugin';
 import { JumpStateComponent } from './jump_plugin';
 import { PlayerStateComponent } from './player_state';
 import { PlatformResource } from './platform_plugin';
 import { ShipDataComponent } from './ship_plugin';
 import { TargetComponent } from './target_component';
-import { GovtComponent } from './npc_components';
 import { WeaponsStateComponent } from './weapons_state';
 
 const AssistanceAction = t.union([
@@ -317,7 +318,7 @@ function finishOrder(
 
 export const AssistanceApproachSystem = new System({
     name: 'AssistanceApproachSystem',
-    after: [NpcPurposeAI, FollowAI, ShootAllWeaponsAI],
+    after: [NpcPurposeAIPhase, FollowAIPhase, ShootAllWeaponsAIPhase],
     args: [
         AssistanceOrderComponent,
         MovementStateComponent,
@@ -795,6 +796,7 @@ export const AssistancePlugin: Plugin = {
             throw new Error('Expected delta maker resource to exist');
         }
         world.addComponent(AssistancePaymentComponent);
+        addNpcAIPhases(world);
         world.addComponent(AssistanceIgnoredSequenceComponent);
         world.addComponent(AssistanceRequestComponent);
         deltaMaker.addComponent(AssistanceRequestComponent, {

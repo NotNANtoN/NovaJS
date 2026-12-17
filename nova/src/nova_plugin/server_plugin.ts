@@ -4,7 +4,7 @@ import { wallClockNow } from 'nova_ecs/plugins/time_plugin';
 import { Entities, GetEntity, GetWorld, UUID } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
 import { CombatAuthority, CombatAuthorityComponent, bindCombatOwner, combatLedger,
-    makePlayerDataWithCombatResources as makePlayerData } from './combat_resources';
+    makePlayerDataWithCombatResources as makePlayerData, unbindCombatOwner } from './combat_resources';
 import { ShipComponent } from './ship_plugin';
 import { OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
 import { ServerEnergyTransferSystem } from './energy_transfer_plugin';
@@ -54,6 +54,15 @@ import {
 import { SystemIdResource } from './system_id_resource';
 import { variantIndexForCatalog } from './system_variants';
 import { captureSystemNpcState } from './system_state_tracker';
+import {
+    ConquestBotTransferQueue,
+    ConquestBotTransferQueueResource,
+} from './conquest_config';
+import {
+    ConquestMatchController,
+    ConquestMatchControllerResource,
+} from './conquest_match';
+import { ServerReconciliationResource } from './server_reconciliation';
 import {
     parseRealmRoomId,
     RealmGameMode,
@@ -297,6 +306,8 @@ export const InitializeCombatResourcesSystem = new System({
                 || current.components.has(CombatAuthorityComponent)) return;
             const state = current.components.get(PlayerStateComponent);
             if (!state) return;
+            const roomComm = world.resources.get(CommunicatorResource);
+            if (roomComm && !roomComm.peers.current.value.has(owner)) return;
             bindCombatOwner(owner, authority);
             authority.landed = undefined;
             const currentSysId = world.resources.get(SystemIdResource) ?? arrivalState.currentSystem;
@@ -445,7 +456,8 @@ export const ServerPlugin: Plugin = {
             throw new Error('PlayerStoreResource must exist');
         }
         await playerStore.ready;
-        await combatLedger(playerStore, gameData).ready;
+        const ledger = combatLedger(playerStore, gameData);
+        await ledger.ready;
         const compatibilityProfile = world.resources.get(
             CompatibilityProfileResource) as CompatibilityProfile | undefined;
 
@@ -478,9 +490,24 @@ export const ServerPlugin: Plugin = {
             });
         });
 
+        communicator.peers.leave.subscribe(peer => {
+            const bound = ledger.owners.get(peer);
+            if (bound) {
+                unbindCombatOwner(peer, bound);
+            }
+            ledger.reconciliation.clear(peer);
+        });
+
         const validSystems = new Set((await gameData.ids).System);
         const attachedRooms = new Set<string>();
         const roomLifecycleChains = new Map<string, Promise<void>>();
+        const serverConquestMatchController =
+            world.resources.get(ConquestMatchControllerResource)
+            ?? new ConquestMatchController();
+        const serverConquestTransferQueue =
+            world.resources.get(ConquestBotTransferQueueResource)
+            ?? new ConquestBotTransferQueue();
+        const serverReconciliation = ledger.reconciliation;
 
         const attachSystemRoom = (
             roomId: string,
@@ -520,6 +547,18 @@ export const ServerPlugin: Plugin = {
                                 gameData,
                                 playerStore,
                                 compatibilityProfile ?? 'modern',
+                            );
+                            system.resources.set(
+                                ConquestMatchControllerResource,
+                                serverConquestMatchController,
+                            );
+                            system.resources.set(
+                                ConquestBotTransferQueueResource,
+                                serverConquestTransferQueue,
+                            );
+                            system.resources.set(
+                                ServerReconciliationResource,
+                                serverReconciliation,
                             );
                             if (realmMode) {
                                 system.resources.set(RealmModeResource, realmMode);

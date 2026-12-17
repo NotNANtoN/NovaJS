@@ -2,7 +2,7 @@ import { isLeft } from 'nova_ecs/either';
 import { current, isDraft, original, produce } from 'immer';
 import * as t from 'io-ts';
 import { BehaviorSubject, Observable, Subject } from 'rxjs';
-import { Emit, Entities, GetEntity, UUID } from '../arg_types';
+import { Emit, Entities, GetEntity, GetWorld, UUID } from '../arg_types';
 import { Optional } from '../optional';
 import { Component } from '../component';
 import { Angle } from '../datatypes/angle';
@@ -993,6 +993,8 @@ export interface ReplicationMergeContext {
     readonly localUuid: string;
     readonly localIsAdmin: boolean;
     readonly owner: string;
+    readonly localEntity?: Entity;
+    readonly world?: World;
 }
 
 export interface ReplicationPeerContext {
@@ -1218,8 +1220,10 @@ function mergeContext(
     localUuid: string,
     localIsAdmin: boolean,
     owner: string,
+    localEntity?: Entity,
+    world?: World,
 ): ReplicationMergeContext {
-    return { source, peerIsAdmin, localUuid, localIsAdmin, owner };
+    return { source, peerIsAdmin, localUuid, localIsAdmin, owner, localEntity, world };
 }
 
 function isOwnerToServer(context: ReplicationMergeContext): boolean {
@@ -1788,12 +1792,13 @@ function mergeInboundState(
     localUuid: string,
     localIsAdmin: boolean,
     serializer?: Serializer,
+    world?: World,
 ): Entity {
     const owner = localEntity.components.get(MultiplayerData)?.owner
         ?? remoteEntity.components.get(MultiplayerData)?.owner
         ?? '';
     const context = mergeContext(
-        source, peerIsAdmin, localUuid, localIsAdmin, owner);
+        source, peerIsAdmin, localUuid, localIsAdmin, owner, localEntity, world);
     for (const [component, data] of remoteEntity.components) {
         if (canApplyInbound(
             component.name, source, peerIsAdmin, localUuid, owner)) {
@@ -2141,9 +2146,9 @@ export function multiplayer(communicator: Communicator,
         name: 'InboundMultiplayer',
         args: [MultiplayerQuery, Entities, Comms,
                DeltaResource, SerializerResource, Emit,
-               TimeResource, Optional(ServerClockOffsetResource)] as const,
+               TimeResource, Optional(ServerClockOffsetResource), GetWorld] as const,
         during: [InboundMultiplayerPhase],
-        step: (query, entities, comms, deltaMaker, serializer, emit, time, serverClockOffset) => {
+        step: (query, entities, comms, deltaMaker, serializer, emit, time, serverClockOffset, world) => {
             relayedDeltas.clear();
             relayedStates.clear();
             movementTimestamps.clear();
@@ -2697,6 +2702,7 @@ export function multiplayer(communicator: Communicator,
                                 comms.uuid!,
                                 isAdmin,
                                 serializer,
+                                world,
                             );
                         });
                         // The merge policy handles full states. Reapply the
@@ -2900,6 +2906,8 @@ export function multiplayer(communicator: Communicator,
                                 comms.uuid,
                                 isAdmin,
                                 owner,
+                                entity,
+                                world,
                             );
                             deltaMaker.applyRemoteDelta(
                                 entity,

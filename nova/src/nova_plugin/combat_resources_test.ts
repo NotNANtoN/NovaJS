@@ -137,12 +137,13 @@ describe('authoritative combat resources', () => {
         // Assistance or another player's transfer happens before this intent arrives.
         entity.components.get(PlayerStateComponent)!.fuel = 250;
         authority.capture(entity);
-        const merged = mergeCombatPlayerState(entity.components.get(PlayerStateComponent)!, remote, ownerContext);
+        const context = { ...ownerContext, localEntity: entity };
+        const merged = mergeCombatPlayerState(entity.components.get(PlayerStateComponent)!, remote, context);
         expect(merged.fuel).toBe(150);
         entity.components.set(PlayerStateComponent, merged);
         authority.capture(entity);
-        expect(mergeCombatPlayerState(merged, remote, ownerContext).fuel).toBe(150);
-        expect(mergeCombatPlayerState(merged, { ...remote, fuel: 10000, shipId: 'forged' }, ownerContext).shipId).toBe('nova:128');
+        expect(mergeCombatPlayerState(merged, remote, context).fuel).toBe(150);
+        expect(mergeCombatPlayerState(merged, { ...remote, fuel: 10000, shipId: 'forged' }, context).shipId).toBe('nova:128');
         expect(authority.balance.fuel).toBe(150);
     });
 
@@ -287,9 +288,9 @@ describe('authoritative combat resources', () => {
         await expectAsync(ledger.transact('pilot', open())).toBeRejectedWithError(/destroyed/);
         // A server-recorded destruction the owner has not seen yet also counts.
         state.destroyedStellars = [];
-        noteServerStellarChanges('player', [{ id: 'port', destroyed: true }]);
+        noteServerStellarChanges('player', [{ id: 'port', destroyed: true }], ledger.reconciliation, authority);
         await expectAsync(ledger.transact('pilot', open())).toBeRejectedWithError(/destroyed/);
-        noteServerStellarChanges('player', [{ id: 'port', destroyed: false }]);
+        noteServerStellarChanges('player', [{ id: 'port', destroyed: false }], ledger.reconciliation, authority);
         await expectAsync(ledger.transact('pilot', open())).toBeResolved();
     });
 

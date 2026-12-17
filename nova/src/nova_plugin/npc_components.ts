@@ -1,5 +1,7 @@
 import * as t from "io-ts";
 import { Component } from "nova_ecs/component";
+import { Phase } from "nova_ecs/system";
+import type { World } from "nova_ecs/world";
 
 export const GovtData = t.type({
     id: t.number,
@@ -28,6 +30,26 @@ export const ChooseRandomTargetComponent = new Component<{
     nextTime?: number,
 }>('ChooseRandomTargetComponent');
 
+export const FollowComponent = new Component<undefined>('FollowComponent');
+export const ShootAllWeaponsComponent = new Component<undefined>('ShootAllWeaponsComponent');
+export const DeathAIComponent = new Component<undefined>('DeathAIComponent');
+
+export interface NpcFleeState {
+    threat: string;
+    distance: number;
+    reason: "attacked" | "out-of-range" | "retreat";
+}
+export const NpcFleeComponent =
+    new Component<NpcFleeState>("NpcFleeComponent");
+
+export interface WanderState {
+    heading?: number;
+    nextTurnAt: number;
+    enteredAt?: number;
+}
+export const WanderComponent =
+    new Component<WanderState>('NpcWanderComponent');
+
 /**
  * A player's escort: its movement and targeting follow the player's orders
  * (escort_plugin), so the autonomous NPC behaviours that would steer it away
@@ -38,3 +60,33 @@ export const CommandedEscortComponent =
 
 export const NpcDepartureComponent =
     new Component<undefined>("NpcDepartureComponent");
+
+/**
+ * Ordering phases for server-authoritative NPC AI systems so shared gameplay
+ * plugins (boarding, assistance, escorts, mission ships) can order relative
+ * to NPC AI without importing server-only `npc_plugin.ts` into browser bundles.
+ */
+export const ChooseRandomTargetAIPhase = new Phase({
+    name: 'ChooseRandomTargetAIPhase',
+});
+export const NpcPurposeAIPhase = new Phase({
+    name: 'NpcPurposeAIPhase',
+    after: [ChooseRandomTargetAIPhase],
+});
+export const FollowAIPhase = new Phase({
+    name: 'FollowAIPhase',
+});
+export const ShootAllWeaponsAIPhase = new Phase({
+    name: 'ShootAllWeaponsAIPhase',
+});
+export const DeathAIPhase = new Phase({
+    name: 'DeathAIPhase',
+});
+
+export function addNpcAIPhases(world: World): void {
+    world.addPhase(ChooseRandomTargetAIPhase);
+    world.addPhase(NpcPurposeAIPhase);
+    world.addPhase(FollowAIPhase);
+    world.addPhase(ShootAllWeaponsAIPhase);
+    world.addPhase(DeathAIPhase);
+}

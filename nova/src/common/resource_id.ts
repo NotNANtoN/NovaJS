@@ -26,3 +26,8 @@ export function sameResourceId(
 }
 
 export const novaResourceId = (id: number): string => resourceId(id);
+
+/** True when `id` belongs to the canonical `nova:` namespace. */
+export function isNovaResourceId(id: string | undefined): boolean {
+    return Boolean(id && id.startsWith('nova:'));
+}

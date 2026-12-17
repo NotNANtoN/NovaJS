@@ -5,17 +5,19 @@ import { Angle } from 'nova_ecs/datatypes/angle';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
+import { DeleteEvent } from 'nova_ecs/events';
 import { Plugin } from 'nova_ecs/plugin';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { CommunicatorResource, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Query } from 'nova_ecs/query';
+import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { v4 } from 'uuid';
 import { HitboxHullComponent, HurtboxHullComponent } from './collisions_plugin';
 import { CollisionEvent, CollisionHitterComponent, CollisionVulnerabilityComponent } from './collision_interaction';
 import { ExitPointData } from './exit_point';
 import { OwnerComponent, ShotCreation, ShotSeedComponent, SourceComponent, WeaponConstructors, WeaponEntry } from './fire_weapon_plugin';
-import { DeathAIComponent, FollowComponent, GovtComponent, NpcAIComponent, NpcCombatRoleComponent, ShootAllWeaponsComponent } from './npc_plugin';
+import { DeathAIComponent, FollowComponent, GovtComponent, NpcAIComponent, NpcCombatRoleComponent, ShootAllWeaponsComponent } from './npc_components';
 import { reserveEntity } from './entity_budget';
 import { ShipComponent } from './ship_plugin';
 import { TargetComponent } from './target_component';
@@ -294,7 +296,8 @@ const BayFighterSupervisorSystem = new System({
     },
 });
 
-const lastBayReplenishByCarrier = new Map<string, number>();
+export const BayReplenishStateResource =
+    new Resource<Map<string, number>>('BayReplenishStateResource');
 const BAY_REPLENISH_INTERVAL_MS = 12_000;
 
 const ActiveBayFightersQuery = new Query([
@@ -310,23 +313,24 @@ const BayCarrierReplenishSystem = new System({
         UUID,
         GetEntity,
         ActiveBayFightersQuery,
+        BayReplenishStateResource,
         Optional(TimeResource),
         Optional(PlatformResource),
     ] as const,
-    step(npcAmmo, weapons, carrierUuid, carrier, activeFighters, time, platform) {
+    step(npcAmmo, weapons, carrierUuid, carrier, activeFighters, lastReplenishByCarrier, time, platform) {
         if (platform && platform !== 'node') {
             return;
         }
         const now = time?.time ?? 0;
-        const lastAt = lastBayReplenishByCarrier.get(carrierUuid) ?? now;
-        if (!lastBayReplenishByCarrier.has(carrierUuid)) {
-            lastBayReplenishByCarrier.set(carrierUuid, now);
+        const lastAt = lastReplenishByCarrier.get(carrierUuid);
+        if (lastAt === undefined) {
+            lastReplenishByCarrier.set(carrierUuid, now);
             return;
         }
         if (now - lastAt < BAY_REPLENISH_INTERVAL_MS) {
             return;
         }
-        lastBayReplenishByCarrier.set(carrierUuid, now);
+        lastReplenishByCarrier.set(carrierUuid, now);
 
         for (const [weaponId, remaining] of npcAmmo) {
             if (!weapons.has(weaponId)) {
@@ -346,6 +350,15 @@ const BayCarrierReplenishSystem = new System({
     },
 });
 
+const BayCarrierCleanupSystem = new System({
+    name: 'BayCarrierCleanup',
+    events: [DeleteEvent],
+    args: [NpcWeaponAmmoComponent, UUID, BayReplenishStateResource] as const,
+    step(_npcAmmo, carrierUuid, lastReplenishByCarrier) {
+        lastReplenishByCarrier.delete(carrierUuid);
+    },
+});
+
 export const BayPlugin: Plugin = {
     name: 'BayPlugin',
     build(world) {
@@ -354,10 +367,21 @@ export const BayPlugin: Plugin = {
             throw new Error('Expected WeaponConstructors to exist');
         }
         weaponConstructors.set('BayWeaponData', BayWeaponEntry);
+        world.resources.set(BayReplenishStateResource, new Map());
         world.addSystem(ReturnAI);
         world.addSystem(ReturnWhenTargetRemovedAI);
         world.addSystem(CollectableEscortAI);
         world.addSystem(BayFighterSupervisorSystem);
         world.addSystem(BayCarrierReplenishSystem);
-    }
-}
+        world.addSystem(BayCarrierCleanupSystem);
+    },
+    remove(world) {
+        world.removeSystem(BayCarrierCleanupSystem);
+        world.removeSystem(BayCarrierReplenishSystem);
+        world.removeSystem(BayFighterSupervisorSystem);
+        world.removeSystem(CollectableEscortAI);
+        world.removeSystem(ReturnWhenTargetRemovedAI);
+        world.removeSystem(ReturnAI);
+        world.resources.delete(BayReplenishStateResource);
+    },
+};

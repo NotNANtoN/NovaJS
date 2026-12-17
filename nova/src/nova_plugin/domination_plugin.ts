@@ -48,7 +48,7 @@ import {
     recordPersonalProvocation,
     recordProvocation,
 } from './npc_hostility';
-import { makeNpc } from './npc_plugin';
+import { makeNpc } from './make_npc';
 import { PlanetDataComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlayerState, PlayerStateComponent } from './player_state';

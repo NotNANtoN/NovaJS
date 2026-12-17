@@ -13,7 +13,7 @@ import { makePlanet } from './make_planet';
 import { makeShip } from './make_ship';
 import { makeSystem } from './make_system';
 import { PlatformResource } from './platform_plugin';
-import { createInitialPlayerState, isStellarDestroyed, PlayerState, PlayerStateComponent } from './player_state';
+import { createInitialPlayerState, isStellarDestroyed, PlayerState, PlayerStateComponent, setMissionBit } from './player_state';
 import { StellarBlastComponent, StellarHealthComponent } from './stellar_blast';
 import { recordPilotStellarDestruction } from './stellar_damage_plugin';
 
@@ -131,9 +131,11 @@ describe('server-recorded destruction vs. stale owner writes', () => {
 
         // Once the owner echoes the destruction it is no longer forced, so
         // the pilot's own later regeneration wins.
+        const echoedBits = [...stale.missionBits];
+        setMissionBit(echoedBits, 50, true);
         const echoed = { ...stale, destroyedStellars: [PLANET.id],
             stellarRegen: { [PLANET.id]: 11 },
-            missionBits: stale.missionBits.map((bit, i) => i === 50 ? true : bit) };
+            missionBits: echoedBits };
         mergeCombatPlayerState(merged, echoed, context);
         const regenerated = { ...echoed, destroyedStellars: [], stellarRegen: {} };
         expect(isStellarDestroyed(mergeCombatPlayerState(merged, regenerated, context),

@@ -1,4 +1,5 @@
 import * as t from "io-ts";
+import { GameDataInterface } from "novadatainterface/GameDataInterface";
 import { SystemData } from "novadatainterface/SystemData";
 import { Emit, Entities, GetEntity, UUID } from "nova_ecs/arg_types";
 import { Component } from "nova_ecs/component";
@@ -17,12 +18,14 @@ import {
 import { MultiplayerData, replicationPolicies } from "nova_ecs/plugins/multiplayer_plugin";
 import { Time, TimeResource, wallClockNow } from "nova_ecs/plugins/time_plugin";
 import { Provide } from "nova_ecs/provide";
+import { Resource } from "nova_ecs/resource";
 import { System } from "nova_ecs/system";
 import { assert, assertNever } from "../common/assert";
 import { deImmerify } from "../util/deimmerify";
 import {
-    CONQUEST_SYSTEM_POSITIONS, ConquestBotComponent, enqueueConquestBotTransfer,
-    conquestLinksFor, isConquestMode, isConquestPocketSystem, oppositeConquestSystem,
+    CONQUEST_SYSTEM_POSITIONS, ConquestBotComponent, ConquestBotTransferQueueResource,
+    enqueueConquestBotTransfer, conquestLinksFor, isConquestMode,
+    isConquestPocketSystem, oppositeConquestSystem,
 } from "./conquest_config";
 import { ControlStateEvent } from "./control_state_event";
 import { AppliedDamageEvent } from "./damage_events";
@@ -37,10 +40,21 @@ import { ControlPlayerShip } from "./ship_controller_plugin";
 import { ShipComponent, ShipDataComponent } from "./ship_plugin";
 import { SoundEvent } from "./sound_event";
 import { SystemIdResource } from "./system_id_resource";
-import { recordStorylineNpcJumpDeparture } from "./system_state_tracker";
 import { areSystemsSameOrVariants, variantIndexForCatalog, type SystemLookup } from "./system_variants";
 import { resolveWingJumpTarget } from "./wing";
 export { areSystemsSameOrVariants, type SystemLookup };
+
+export type StorylineNpcDepartureRecorder = (
+    gameData: GameDataInterface | undefined,
+    entity: Entity,
+    uuid: string,
+    from: string,
+    to: string,
+    departurePosition: [number, number],
+) => boolean;
+
+export const StorylineNpcDepartureRecorderResource =
+    new Resource<StorylineNpcDepartureRecorder>('StorylineNpcDepartureRecorderResource');
 
 export const JUMP_SPOOL_MS = 1_200;
 export const JUMP_MIN_SPOOL_AFTER_TURN_MS = 450;
@@ -650,8 +664,10 @@ export const NpcJumpLifecycleSystem = new System({
     args: [
         JumpStateComponent, MovementStateComponent, MovementPhysicsComponent, NpcAIComponent,
         MultiplayerData, PlatformResource, Entities, UUID, GetEntity, TimeResource, Optional(GameDataResource),
+        Optional(StorylineNpcDepartureRecorderResource),
+        Optional(ConquestBotTransferQueueResource),
     ] as const,
-    step(state, movement, physics, _npc, multiplayer, platform, entities, uuid, entity, time, gameData) {
+    step(state, movement, physics, _npc, multiplayer, platform, entities, uuid, entity, time, gameData, recordDeparture, transferQueue) {
         if (entity.components.has(PlayerShipSelector) || platform !== 'node' || multiplayer.owner !== 'server') return;
         const fallbackDirection = movement.position.lengthSquared > 0
             ? movement.position.normalize() : movement.rotation.getUnitVector();
@@ -683,9 +699,9 @@ export const NpcJumpLifecycleSystem = new System({
                         enqueueConquestBotTransfer({
                             from: state.from, to: state.to, departurePosition,
                             botState: { ...conquestBot, mode: conquestBot.mode === 'retreat' ? 'retreat' : 'attack' },
-                        });
+                        }, transferQueue);
                     } else {
-                        recordStorylineNpcJumpDeparture(gameData, entity, uuid, state.from, state.to, departurePosition);
+                        recordDeparture?.(gameData, entity, uuid, state.from, state.to, departurePosition);
                     }
                 }
                 entities.delete(uuid);
