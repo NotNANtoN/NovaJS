@@ -24,6 +24,9 @@ describe('Cross-Mode Realm Isolation', () => {
     it('partitions room IDs by game mode and preserves raw systemId when omitted', () => {
         expect(realmRoomId('story', 'nova:130')).toBe('story:nova:130');
         expect(realmRoomId('conquest', 'nova:130')).toBe('conquest:nova:130');
+        // Legacy sandbox mode/prefix normalizes cleanly into story
+        expect(realmRoomId('sandbox', 'nova:130')).toBe('story:nova:130');
+        expect(realmRoomId('story', 'sandbox:nova:130')).toBe('story:nova:130');
         // Backward compatibility when gameMode is omitted
         expect(realmRoomId(undefined, 'nova:130')).toBe('nova:130');
         expect(realmRoomId('', 'nova:130')).toBe('nova:130');
@@ -41,10 +44,16 @@ describe('Cross-Mode Realm Isolation', () => {
             gameMode: 'conquest',
             systemId: 'nova:130',
         });
+        expect(parseRealmRoomId('sandbox:nova:130')).toEqual({
+            gameMode: 'story',
+            systemId: 'nova:130',
+        });
         expect(parseRealmRoomId('nova:130')).toEqual({
             systemId: 'nova:130',
         });
+        expect(normalizeRealmMode('sandbox')).toBe('story');
         expect(normalizeRealmMode('unknown')).toBe('story');
+        expect(normalizeRealmMode(42)).toBe('story');
     });
 
     it('spawns isolated ECS worlds per realm in ServerPlugin for the same star system', async () => {

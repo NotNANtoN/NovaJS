@@ -15,6 +15,10 @@ import {
     ConquestFaction,
     normalizeConquestFaction,
 } from '../nova_plugin/conquest_config';
+import {
+    normalizeRealmMode,
+    type RealmGameMode,
+} from '../nova_plugin/realm';
 export { normalizeConquestFaction, type ConquestFaction };
 
 export const RETAIL_MENU_ACTIONS = [
@@ -28,7 +32,7 @@ export const RETAIL_MENU_ACTIONS = [
 
 export type RetailMenuAction = typeof RETAIL_MENU_ACTIONS[number];
 
-export type NovaGameMode = 'story' | 'conquest';
+export type NovaGameMode = RealmGameMode;
 
 export interface GameModeOption {
     readonly id: NovaGameMode;
@@ -77,12 +81,7 @@ export const CONQUEST_FACTION_OPTIONS: readonly ConquestFactionOption[] = [
     },
 ] as const;
 
-export function normalizeGameMode(value: unknown): NovaGameMode {
-    if (value === 'conquest') {
-        return value;
-    }
-    return 'story';
-}
+export const normalizeGameMode = normalizeRealmMode;
 
 /**
  * rlëD 8020 is ordered like the six retail buttons. Its final frame is the

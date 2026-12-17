@@ -11,7 +11,7 @@ export const ALL_REALM_MODES: readonly RealmGameMode[] = [
 
 export const RealmModeResource = new Resource<RealmGameMode>('RealmModeResource');
 
-export function normalizeRealmMode(mode?: string | null): RealmGameMode {
+export function normalizeRealmMode(mode?: unknown): RealmGameMode {
     if (mode === 'story' || mode === 'conquest') {
         return mode;
     }
@@ -52,6 +52,12 @@ export function parseRealmRoomId(
                 systemId: roomId.slice(prefix.length),
             };
         }
+    }
+    if (roomId.startsWith('sandbox:')) {
+        return {
+            gameMode: DEFAULT_REALM_MODE,
+            systemId: roomId.slice('sandbox:'.length),
+        };
     }
     return { systemId: roomId };
 }

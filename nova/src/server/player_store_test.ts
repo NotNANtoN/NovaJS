@@ -635,4 +635,118 @@ describe('player data safety', () => {
         expect((await reloaded.get('pilot'))?.gameDate).toBe(2);
         await fs.rm(directory, { recursive: true, force: true });
     });
+
+    it('migrates legacy v1 sandbox records and snapshots end-to-end through PlayerStore', async () => {
+        const { directory, filePath } = await temporaryFile(
+            'novajs-player-store-v1-sandbox-migration-');
+        try {
+            const storedShip: EncodedEntity = {
+                components: [['Ship', { id: 'nova:131' }]],
+            };
+            const legacySandboxRecord = {
+                ...stateFor(55),
+                schemaVersion: 1,
+                pilotName: 'Legacy Freelancer',
+                credits: 77_500,
+                shipId: 'nova:131',
+                gameMode: 'sandbox',
+                sandboxOrigin: 'bounty_hunter',
+                sandboxBounties: [
+                    {
+                        id: 'bounty-42',
+                        targetName: 'Blackbeard',
+                        callsign: 'Pirate',
+                        shipId: 'nova:128',
+                        shipName: 'Viper',
+                        systemId: 'nova:130',
+                        systemName: 'Sol',
+                        tier: 1,
+                        reward: 25_000,
+                        ratingBonus: 5,
+                        acceptedDate: 10,
+                        status: 'active',
+                    },
+                ],
+                ship: storedShip,
+                snapshots: [
+                    {
+                        id: 'legacy-snap-1',
+                        createdAt: 1_700_000_000_000,
+                        reason: 'landing',
+                        ship: storedShip,
+                        state: {
+                            ...stateFor(40),
+                            pilotName: 'Legacy Freelancer',
+                            credits: 42_000,
+                            shipId: 'nova:131',
+                            gameMode: 'sandbox',
+                            sandboxOrigin: 'pirate',
+                            sandboxBounties: [],
+                        },
+                    },
+                ],
+            };
+            const conquestRecord = {
+                ...stateFor(10),
+                schemaVersion: CURRENT_PLAYER_RECORD_SCHEMA_VERSION,
+                pilotName: 'Conquest Ace',
+                gameMode: 'conquest',
+                snapshots: [],
+            };
+            await fs.writeFile(filePath, JSON.stringify({
+                'legacy-sandbox': legacySandboxRecord,
+                'conquest-pilot': conquestRecord,
+            }));
+
+            const store = new PlayerStore(filePath);
+            await store.ready;
+
+            expect(await store.quarantine('legacy-sandbox')).toBe('none');
+
+            const loaded = await store.get('legacy-sandbox');
+            expect(loaded).toBeDefined();
+            expect(loaded?.schemaVersion).toBe(2);
+            expect(loaded?.schemaVersion).toBe(CURRENT_PLAYER_RECORD_SCHEMA_VERSION);
+            expect(loaded?.gameMode).toBe('story');
+            expect(loaded?.credits).toBe(77_500);
+            expect(loaded?.shipId).toBe('nova:131');
+            expect(loaded?.ship).toEqual(storedShip);
+            expect('sandboxOrigin' in (loaded as unknown as Record<string, unknown>)).toBeFalse();
+            expect('sandboxBounties' in (loaded as unknown as Record<string, unknown>)).toBeFalse();
+
+            const storySummary = await store.getAllPilotsSummary('story');
+            expect(storySummary.map(p => p.pilotName)).toEqual(['Legacy Freelancer']);
+            expect(storySummary[0].gameMode).toBe('story');
+
+            const conquestSummary = await store.getAllPilotsSummary('conquest');
+            expect(conquestSummary.map(p => p.pilotName)).toEqual(['Conquest Ace']);
+
+            const restored = await store.restoreSnapshot('legacy-sandbox', 'legacy-snap-1');
+            expect(restored).toBeDefined();
+            expect(restored?.gameMode).toBe('story');
+            expect(restored?.credits).toBe(42_000);
+            expect(restored?.ship).toEqual(storedShip);
+            expect('sandboxOrigin' in (restored as unknown as Record<string, unknown>)).toBeFalse();
+            expect('sandboxBounties' in (restored as unknown as Record<string, unknown>)).toBeFalse();
+
+            await store.save('legacy-sandbox', {
+                ...restored!,
+                credits: 88_000,
+            }, storedShip);
+            await store.flush();
+
+            const reloadedStore = new PlayerStore(filePath);
+            await reloadedStore.ready;
+            expect(await reloadedStore.quarantine('legacy-sandbox')).toBe('none');
+            const reloadedRecord = await reloadedStore.get('legacy-sandbox');
+            expect(reloadedRecord?.schemaVersion).toBe(2);
+            expect(reloadedRecord?.gameMode).toBe('story');
+            expect(reloadedRecord?.credits).toBe(88_000);
+            expect(reloadedRecord?.ship).toEqual(storedShip);
+            expect('sandboxOrigin' in (reloadedRecord as unknown as Record<string, unknown>)).toBeFalse();
+            expect('sandboxBounties' in (reloadedRecord as unknown as Record<string, unknown>)).toBeFalse();
+        } finally {
+            await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
 });

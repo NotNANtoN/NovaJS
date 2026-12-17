@@ -420,4 +420,38 @@ describe('/player/state', () => {
         expect(response.status).toBe(404);
         expect(await response.text()).toBe('Player not found');
     });
+
+    it('normalizes legacy or unrecognized gameMode query params on /api/galaxy/pilots to story',
+        async () => {
+        const storyPilot = createInitialPlayerState();
+        storyPilot.pilotName = 'Story Pilot';
+        storyPilot.gameMode = 'story';
+        const conquestPilot = createInitialPlayerState();
+        conquestPilot.pilotName = 'Conquest Pilot';
+        conquestPilot.gameMode = 'conquest';
+
+        await playerStore.save('tok-story', storyPilot);
+        await playerStore.save('tok-conquest', conquestPilot);
+
+        const sandboxRes = await fetch(`${baseUrl}/api/galaxy/pilots?gameMode=sandbox`);
+        expect(sandboxRes.status).toBe(200);
+        const sandboxList = await sandboxRes.json() as Array<{ pilotName: string; gameMode: string }>;
+        expect(sandboxList.map(p => p.pilotName)).toEqual(['Story Pilot']);
+        expect(sandboxList[0].gameMode).toBe('story');
+
+        const unknownRes = await fetch(`${baseUrl}/api/galaxy/pilots?gameMode=legacy_invalid`);
+        expect(unknownRes.status).toBe(200);
+        const unknownList = await unknownRes.json() as Array<{ pilotName: string }>;
+        expect(unknownList.map(p => p.pilotName)).toEqual(['Story Pilot']);
+
+        const conquestRes = await fetch(`${baseUrl}/api/galaxy/pilots?gameMode=conquest`);
+        expect(conquestRes.status).toBe(200);
+        const conquestList = await conquestRes.json() as Array<{ pilotName: string }>;
+        expect(conquestList.map(p => p.pilotName)).toEqual(['Conquest Pilot']);
+
+        const allRes = await fetch(`${baseUrl}/api/galaxy/pilots`);
+        expect(allRes.status).toBe(200);
+        const allList = await allRes.json() as Array<{ pilotName: string }>;
+        expect(allList.length).toBe(2);
+    });
 });
