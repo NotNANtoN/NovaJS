@@ -510,6 +510,12 @@ function resolveLocalModule(fromFile: string, spec: string, root: string): strin
         path.join(basePath, 'index.ts'),
         path.join(basePath, 'index.js'),
     ];
+    if (/\.(?:m?js|cjs)$/.test(basePath)) {
+        candidates.push(
+            basePath.replace(/\.(?:m?js|cjs)$/, '.ts'),
+            basePath.replace(/\.(?:m?js|cjs)$/, '.tsx'),
+        );
+    }
 
     for (const candidate of candidates) {
         try {
@@ -621,7 +627,7 @@ export function checkNumericDebugIds(
     const objectsDir = options.objectsDir ?? path.join(root, 'nova/objects');
     const files = walkFiles(root, objectsDir, () => true);
     const numericDebugPattern = /\bdebug:[0-9]+\b/i;
-    const filenameNumericDebugPattern = /debug(?:%3A|:)[0-9]+/i;
+    const filenameNumericDebugPattern = /debug(?:%3A|:)[0-9]+(?:\.|$)/i;
 
     for (const file of files) {
         const relPath = normalizeRel(root, file);
@@ -731,24 +737,33 @@ export function checkTsSuppressions(
         }
         const relPath = normalizeRel(root, file);
         const sourceFile = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
-        const scanner = ts.createScanner(ts.ScriptTarget.Latest, /* skipTrivia */ false, sourceFile.languageVariant, content);
+        const commentRanges = new Map<number, ts.CommentRange>();
 
-        let token = scanner.scan();
-        while (token !== ts.SyntaxKind.EndOfFileToken) {
-            if (token === ts.SyntaxKind.SingleLineCommentTrivia
-                || token === ts.SyntaxKind.MultiLineCommentTrivia) {
-                const commentText = scanner.getTokenText();
-                if (pattern.test(commentText)) {
-                    const { line } = sourceFile.getLineAndCharacterOfPosition(scanner.getTokenPos());
-                    violations.push({
-                        rule: 'no-ts-suppression',
-                        file: relPath,
-                        line: line + 1,
-                        message: 'Do not use @ts-ignore, @ts-expect-error, or @ts-nocheck in production TypeScript',
-                    });
-                }
+        function collectComments(node: ts.Node) {
+            for (const range of ts.getLeadingCommentRanges(content, node.pos) ?? []) {
+                commentRanges.set(range.pos, range);
             }
-            token = scanner.scan();
+            for (const child of node.getChildren(sourceFile)) {
+                collectComments(child);
+            }
+            for (const range of ts.getTrailingCommentRanges(content, node.end) ?? []) {
+                commentRanges.set(range.pos, range);
+            }
+        }
+        collectComments(sourceFile);
+
+        const sortedRanges = [...commentRanges.values()].sort((a, b) => a.pos - b.pos);
+        for (const range of sortedRanges) {
+            const commentText = content.slice(range.pos, range.end);
+            if (pattern.test(commentText)) {
+                const { line } = sourceFile.getLineAndCharacterOfPosition(range.pos);
+                violations.push({
+                    rule: 'no-ts-suppression',
+                    file: relPath,
+                    line: line + 1,
+                    message: 'Do not use @ts-ignore, @ts-expect-error, or @ts-nocheck in production TypeScript',
+                });
+            }
         }
     }
 }

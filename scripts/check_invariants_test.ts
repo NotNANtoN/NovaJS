@@ -232,6 +232,40 @@ describe('check_invariants', () => {
 
             expect(violations).toEqual([]);
         });
+
+        it('resolves TypeScript ESM .js/.mjs/.cjs imports to .ts/.tsx files across server boundaries', () => {
+            const serverEntry = writeFixture(tempDir, 'nova/server.ts', `
+                import { a } from './src/nova_plugin/esm_helper.js';
+                import { b } from './src/nova_plugin/mjs_helper.mjs';
+                import { c } from './src/nova_plugin/cjs_helper.cjs';
+                void [a, b, c];
+            `);
+            const esmHelper = writeFixture(tempDir, 'nova/src/nova_plugin/esm_helper.ts', `
+                import { view } from '../client/widget.js';
+                export const a = view;
+            `);
+            const mjsHelper = writeFixture(tempDir, 'nova/src/nova_plugin/mjs_helper.ts', `
+                import * as PIXI from 'pixi.js';
+                export const b = PIXI;
+            `);
+            const cjsHelper = writeFixture(tempDir, 'nova/src/nova_plugin/cjs_helper.tsx', `
+                import { bad } from '../display/overlay.js';
+                export const c = bad;
+            `);
+            writeFixture(tempDir, 'nova/src/client/widget.tsx', 'export const view = 1;');
+            writeFixture(tempDir, 'nova/src/display/overlay.ts', 'export const bad = 2;');
+
+            const violations: Violation[] = [];
+            checkServerImportBoundary([serverEntry, esmHelper, mjsHelper, cjsHelper], violations, {
+                root: tempDir,
+                allowlist: new Map(),
+            });
+
+            const specs = violations.map(v => `${v.file}:${v.message}`);
+            expect(specs.some(s => s.includes('nova/src/nova_plugin/esm_helper.ts') && s.includes('../client/widget.js'))).toBeTrue();
+            expect(specs.some(s => s.includes('nova/src/nova_plugin/mjs_helper.ts') && s.includes('pixi.js'))).toBeTrue();
+            expect(specs.some(s => s.includes('nova/src/nova_plugin/cjs_helper.tsx') && s.includes('../display/overlay.js'))).toBeTrue();
+        });
     });
 
     describe('no-numeric-debug-id', () => {
@@ -240,6 +274,7 @@ describe('check_invariants', () => {
             writeFixture(tempDir, 'nova/objects/Outfit/debug:42.json', '{"id":"debug:ok"}');
             writeFixture(tempDir, 'nova/objects/Weapon/debug%3Acustom.json', '{"id":"debug:999"}');
             writeFixture(tempDir, 'nova/objects/Weapon/debug%3Aplanetbuster.json', '{"id":"debug:planetbuster"}');
+            writeFixture(tempDir, 'nova/objects/Weapon/debug%3A2fast.json', '{"id":"debug:2fast"}');
 
             const violations: Violation[] = [];
             checkNumericDebugIds(violations, { root: tempDir });
@@ -291,6 +326,25 @@ describe('check_invariants', () => {
 
             expect(violations.length).toBe(3);
             expect(violations.map(v => v.line)).toEqual([2, 4, 6]);
+        });
+
+        it('handles template expressions, template tails, and regex literals without desynchronizing', () => {
+            const fixture = writeFixture(tempDir, 'nova/src/template_regex.ts', `
+                const x = 42;
+                const tplTail = \`\${x} // @ts-ignore\`;
+                const re = /https:\\/\\/@ts-ignore/;
+                const afterTpl = \`\${x}\`;
+                // @ts-ignore
+                const caughtNextLine = 1;
+                const caughtSameLine = \`\${x}\`; // @ts-ignore
+                void [tplTail, re, afterTpl, caughtNextLine, caughtSameLine];
+            `);
+
+            const violations: Violation[] = [];
+            checkTsSuppressions([fixture], violations, { root: tempDir });
+
+            expect(violations.length).toBe(2);
+            expect(violations.map(v => v.line)).toEqual([6, 8]);
         });
     });
 });

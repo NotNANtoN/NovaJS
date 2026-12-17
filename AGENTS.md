@@ -38,4 +38,4 @@ Enforced automatically by `bun run check:invariants` (`scripts/check_invariants.
 2. **Server Import Boundary:** `nova/src/server/` must never import `client/`, `display/`, `spaceport/`, `pixi.js`, or `@pixi/sound`.
 3. **No Numeric Debug IDs:** Never add `debug:<digits>` in `nova/objects/` (`sameResourceId` compares the suffix and aliases `nova:<digits>`).
 4. **Pure-JS MacRoman:** Never call `new TextDecoder('macintosh')` (unsupported in Bun); import `decodeMacRoman` from `resource_fork`.
-5. **No Type Suppressions:** Never use `@ts-ignore` or `@ts-expect-error` in production TypeScript.
+5. **No Type Suppressions:** Never use `@ts-ignore`, `@ts-expect-error`, or `@ts-nocheck` in production TypeScript.

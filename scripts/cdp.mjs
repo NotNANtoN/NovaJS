@@ -11,7 +11,6 @@ import { join } from 'node:path';
 import WebSocket from 'ws';
 
 const CHROME_CANDIDATES = [
-    process.env.NOVA_CHROME,
     join(process.env.HOME ?? '', '.cache/puppeteer/chrome/mac_arm-134.0.6998.35'
         + '/chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS'
         + '/Google Chrome for Testing'),
@@ -23,6 +22,9 @@ const CHROME_CANDIDATES = [
 ].filter(Boolean);
 
 function chromeBinary() {
+    if (process.env.NOVA_CHROME) {
+        return process.env.NOVA_CHROME;
+    }
     for (const candidate of CHROME_CANDIDATES) {
         if (existsSync(candidate)) {
             return candidate;

@@ -8,7 +8,7 @@ description: Workflow for adding or modifying a NovaECS System, AsyncSystem, Com
 Follow this checklist whenever adding or editing a `System` or `AsyncSystem` in `nova/` or `nova_ecs/`.
 
 ## 1. Choose the Trigger & Entity Filter
-- **Per-entity `StepEvent` system:** Put at least one required `Component` (not `Resource`, `Optional`, `Without`, or `Query`) in `args`.
+- **Per-entity `StepEvent` system:** Put at least one required `Component` (not `Resource`, `Optional`, or `Query`) in `args`.
 - **Global / singleton `StepEvent` system:** Include `SingletonComponent` in `args` so it runs exactly once per step on `world.singletonEntity`.
 - **Event-driven system:** Specify `events: [MyEvent]` explicitly; include `SingletonComponent` if the handler is global rather than per-entity.
 - **Async work:** Use `AsyncSystem` or `ProvideAsync` for I/O or asset loading; never `await` inside a synchronous `System.step`.
