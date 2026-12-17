@@ -192,3 +192,45 @@ describe('start menu action state', () => {
         });
     });
 });
+
+describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
+    it('does not apply transform: scale() to .nova-menu-scene and launches immediately on New Pilot -> Launch', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu } = await import('./start_menu');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const dom = installFakeDom({ innerWidth: 390, innerHeight: 844 });
+        const origFetch = globalThis.fetch;
+        (globalThis as any).fetch = async () => ({
+            ok: true,
+            json: async () => createInitialPlayerState(),
+        });
+        try {
+            const menu = new StartMenu(undefined, { compatibilityProfile: 'modern' });
+            const selectionPromise = menu.show(undefined);
+
+            const scene = dom.body.querySelector('.nova-menu-scene')!;
+            expect(scene).toBeTruthy();
+            expect(scene.style.transform).toBe('');
+
+            const newPilotBtn = dom.body.querySelector('[data-menu-action="New Pilot"]')!;
+            expect(newPilotBtn).toBeTruthy();
+            newPilotBtn.click();
+
+            const nameInput = dom.body.querySelector('.nova-name-input')!;
+            expect(nameInput).toBeTruthy();
+            nameInput.value = 'Captain Vega';
+
+            const launchBtn = dom.body.querySelectorAll('button').find(b => b.textContent === 'Launch')!;
+            expect(launchBtn).toBeTruthy();
+            launchBtn.click();
+
+            const selection = await selectionPromise;
+            expect(selection.continued).toBeFalse();
+            expect(selection.playerState.pilotName).toBe('Captain Vega');
+        } finally {
+            hideEnteringOverlay();
+            globalThis.fetch = origFetch;
+            dom.cleanup();
+        }
+    });
+});

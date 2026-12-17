@@ -1,10 +1,6 @@
 import {
     CommodityPriceLevel,
 } from 'novadatainterface/CommodityData';
-import {
-    TRADE_COMMODITY_COLUMN_WIDTH,
-    TRADE_COMMODITY_TEXT_WIDTH,
-} from './trade_center_layout';
 
 export interface TradeDisplayOffer {
     commodity: string;
@@ -52,14 +48,8 @@ export const TRADE_PRICE_COLORS = {
     neutral: 0xffffff,
 } as const;
 
-const ORIGINAL_COMMODITY_MAX_LENGTH = 33;
-
-/** Scale the old 220px character budget to the glyph-reduced text region. */
-export const TRADE_COMMODITY_MAX_LENGTH = Math.floor(
-    ORIGINAL_COMMODITY_MAX_LENGTH
-    * TRADE_COMMODITY_TEXT_WIDTH
-    / TRADE_COMMODITY_COLUMN_WIDTH,
-);
+/** Maximum character width for compact commodity names before ellipsis. */
+export const TRADE_COMMODITY_MAX_LENGTH = 31;
 
 function formatNumber(value: number): string {
     return PRICE_FORMAT.format(Math.floor(value));

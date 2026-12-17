@@ -10,7 +10,11 @@ import { ensureConquestPocketState } from '../nova_plugin/conquest_config';
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { artworkUrl } from './artwork_url';
-import { showEnteringOverlay } from '../display/flight_load_overlay';
+import {
+    formatEnteringSystemTitle,
+    showEnteringOverlay,
+} from '../display/flight_load_overlay';
+import { domModalManager } from '../ui/dom_modal_manager';
 import {
     CompatibilityProfileName,
     RetailMenuDialogs,
@@ -235,6 +239,10 @@ async function loadRetailMenuAssets(
     }
 }
 
+function isCompactViewport(): boolean {
+    return typeof window !== 'undefined' && window.innerWidth < 640;
+}
+
 function makeRetailButton(
     text: RetailMenuAction,
     spriteUrl: string,
@@ -250,15 +258,15 @@ function makeRetailButton(
     button.setAttribute('aria-label', text);
     button.title = text;
     button.className = 'nova-retail-btn';
-    button.style.left = `${x}px`;
-    button.style.top = `${y}px`;
-    button.style.width = `${width}px`;
-    button.style.height = `${height}px`;
+    button.style.left = `${(x / DESIGN_WIDTH) * 100}%`;
+    button.style.top = `${(y / DESIGN_HEIGHT) * 100}%`;
+    button.style.width = `${(width / DESIGN_WIDTH) * 100}%`;
+    button.style.height = `${(height / DESIGN_HEIGHT) * 100}%`;
     button.style.backgroundImage = `url("${spriteUrl}")`;
-    button.style.backgroundSize = `${width * 2}px auto`;
+    button.style.backgroundSize = '200% 100%';
     const setFrame = (frame: number) => {
         if (!button.disabled) {
-            button.style.backgroundPosition = `${-width * frame}px 0`;
+            button.style.backgroundPosition = frame === 0 ? '0% 0%' : '100% 0%';
         }
     };
     button.addEventListener('mouseenter', () => {
@@ -346,13 +354,14 @@ export class StartMenu {
     );
     private readonly targetPictImages =
         new PilotTargetPictureCache<HTMLImageElement>();
-    private readonly resizeScene = () => {
-        const scale = Math.min(
-            window.innerWidth / DESIGN_WIDTH,
-            window.innerHeight / DESIGN_HEIGHT,
-        );
-        this.scene.style.transform =
-            `translate(-50%, -50%) scale(${scale})`;
+    private lastCompactViewport = isCompactViewport();
+    private onViewportModeChange?: () => void;
+    private readonly handleViewportResize = () => {
+        const compact = isCompactViewport();
+        if (compact !== this.lastCompactViewport) {
+            this.lastCompactViewport = compact;
+            this.onViewportModeChange?.();
+        }
     };
 
     constructor(
@@ -367,8 +376,7 @@ export class StartMenu {
         this.scene.appendChild(this.content);
         this.root.appendChild(this.scene);
         document.body.appendChild(this.root);
-        window.addEventListener('resize', this.resizeScene);
-        this.resizeScene();
+        window.addEventListener('resize', this.handleViewportResize);
     }
 
     async show(
@@ -407,14 +415,13 @@ export class StartMenu {
                 resolved = true;
                 this.dialogs?.clear();
                 this.dialogCleanup?.();
+                this.onViewportModeChange = undefined;
                 const activeElement = document.activeElement;
                 if (activeElement instanceof HTMLElement) {
                     activeElement.blur();
                 }
                 this.stopLogoAnimation();
-                window.removeEventListener('resize', this.resizeScene);
-                showEnteringOverlay();
-                this.root.remove();
+                window.removeEventListener('resize', this.handleViewportResize);
                 const previousFaction = state.conquestFaction;
                 state.gameMode = this.selectedGameMode;
                 if (this.selectedGameMode === 'conquest') {
@@ -425,6 +432,15 @@ export class StartMenu {
                             && previousFaction !== this.selectedConquestFaction,
                     );
                 }
+                const cachedSysName = state.currentSystem
+                    ? this.gameData?.data.System?.getCached?.(state.currentSystem)?.name
+                    : undefined;
+                showEnteringOverlay(
+                    formatEnteringSystemTitle(cachedSysName, this.selectedGameMode),
+                    2,
+                    'Preparing launch sequence...',
+                );
+                this.root.remove();
                 resolvePromise({ playerState: state, ship, continued });
             };
             let showMainMenu: (focusLabel?: string) => void;
@@ -433,7 +449,7 @@ export class StartMenu {
                 const previousShip = currentShip;
                 const archive = shouldArchivePilot(
                     previous, currentIsNew, savedAt);
-                const applyNewPilot = () => {
+                const launchNewPilot = () => {
                     state.gameMode = this.selectedGameMode;
                     if (this.selectedGameMode === 'conquest') {
                         state.conquestFaction = this.selectedConquestFaction;
@@ -443,10 +459,10 @@ export class StartMenu {
                     currentShip = undefined;
                     savedAt = undefined;
                     currentIsNew = true;
-                    showMainMenu('New Pilot');
+                    resolve(state, false, undefined);
                 };
                 if (!archive || !archivePilot || !previous) {
-                    applyNewPilot();
+                    launchNewPilot();
                     return;
                 }
                 void archivePilot({
@@ -458,8 +474,8 @@ export class StartMenu {
                         snapshots.length = 0;
                         snapshots.push(...updated);
                     }
-                    applyNewPilot();
-                }).catch(() => applyNewPilot());
+                    launchNewPilot();
+                }).catch(() => launchNewPilot());
             };
             showMainMenu = (focusLabel?: string) => this.renderMainMenu(
                 current,
@@ -510,6 +526,7 @@ export class StartMenu {
                     : undefined;
                 showMainMenu(focusLabel);
             };
+            this.onViewportModeChange = upgradeVisibleMenu;
             showMainMenu();
             void loadRetailMenuAssets(this.gameData).then(retailLoad => {
                 if (!retailLoad) {
@@ -559,11 +576,18 @@ export class StartMenu {
         }
         this.content.replaceChildren();
         this.content.className = 'nova-menu-content';
+        this.scene.classList.remove('is-retail');
+
+        const enterDialogSurface = (stopLogo: boolean) => {
+            this.menuRenderVersion++;
+            if (stopLogo) this.stopLogoAnimation(true);
+            this.content.className = 'nova-menu-content';
+        };
 
         const quarantineNotice = pilotQuarantineNotice(quarantine);
         const invokeAction = (action: RetailMenuAction, stopLogo: boolean) => {
             if (action === 'New Pilot') {
-                this.menuRenderVersion++;
+                enterDialogSurface(stopLogo);
                 this.showNameEntry(
                     onNewPilotCreated,
                     () => showMainMenu('New Pilot'),
@@ -573,8 +597,7 @@ export class StartMenu {
                     resolve(existing, continued, existingShip);
                 }
             } else if (action === 'Open Pilot') {
-                this.menuRenderVersion++;
-                if (stopLogo) this.stopLogoAnimation(true);
+                enterDialogSurface(stopLogo);
                 this.dialogs?.showOpenPilot(
                     existing,
                     existingShip,
@@ -583,22 +606,22 @@ export class StartMenu {
                     refreshSnapshots,
                 );
             } else if (action === 'Set Prefs') {
-                this.menuRenderVersion++;
-                if (stopLogo) this.stopLogoAnimation(true);
+                enterDialogSurface(stopLogo);
                 this.dialogs?.showPreferences();
             } else if (action === 'Quit Nova') {
-                this.menuRenderVersion++;
-                if (stopLogo) this.stopLogoAnimation(true);
+                enterDialogSurface(stopLogo);
                 this.dialogs?.showQuit();
             } else if (action === 'About Nova') {
-                this.menuRenderVersion++;
-                if (stopLogo) this.stopLogoAnimation(true);
+                enterDialogSurface(stopLogo);
                 this.dialogs?.showAbout();
             }
         };
 
         if (menuPresentationForRetailAssets(this.retailAssetStatus) === 'retail'
-            && this.retailAssets) {
+            && this.retailAssets
+            && !isCompactViewport()) {
+            this.scene.classList.add('is-retail');
+            this.content.className = 'nova-menu-content is-retail-home';
             this.scene.style.backgroundImage =
                 `url("${this.retailAssets.background}")`;
             const title = document.createElement('h1');
@@ -613,14 +636,16 @@ export class StartMenu {
             logo.setAttribute('aria-label', 'Escape Velocity Nova');
             logo.className = 'nova-menu-logo';
             logo.style.backgroundImage = `url("${this.retailAssets.logo}")`;
+            const logoFrames = Math.max(1, this.retailAssets.logoFrameCount);
+            logo.style.backgroundSize = `100% ${logoFrames * 100}%`;
             // PICT 8010 contains the background pixels around the logo. It is
             // opaque by design, so it must be drawn at cölr LogoX/LogoY
             // (191,162) rather than treated as a centered transparent image.
             let logoFrame = 0;
             let nextFrameAt: number | undefined;
             const displayLogoFrame = (frame: number, now: number) => {
-                logo.style.backgroundPosition =
-                    `0 -${frame * LOGO_FRAME_HEIGHT}px`;
+                const pct = logoFrames > 1 ? (frame / (logoFrames - 1)) * 100 : 0;
+                logo.style.backgroundPosition = `0% ${pct}%`;
                 logo.dataset.logoFrame = String(frame);
                 logo.dataset.logoTimestamp = String(now);
             };
@@ -654,8 +679,7 @@ export class StartMenu {
                     return;
                 }
                 const frame = menuRolloverFrame(rolloverState);
-                rollover.style.backgroundPosition =
-                    `${-ROLLOVER_WIDTH * frame}px 0`;
+                rollover.style.backgroundPosition = `${(frame / 6) * 100}% 0%`;
                 rollover.dataset.rolloverFrame = String(frame);
             };
             const updateRollover = (event: MenuRolloverEvent) => {
@@ -745,6 +769,7 @@ export class StartMenu {
                     // A malformed old save should not make the menu unusable.
                 });
         } else {
+            this.scene.classList.remove('is-retail');
             this.scene.style.backgroundImage = '';
             this.content.className = 'nova-menu-content nova-menu-fallback-content';
             const fallback = document.createElement('section');
@@ -1036,6 +1061,7 @@ export class StartMenu {
 export class EscapeMenu {
     readonly root = document.createElement('div');
     private readonly card = document.createElement('div');
+    private readonly modalId = 'nova-escape-menu';
     private shown = false;
 
     constructor(
@@ -1045,6 +1071,10 @@ export class EscapeMenu {
         ensureStartMenuStyles();
         this.root.className = 'nova-menu-root nova-escape-root';
         this.card.className = 'nova-panel nova-escape-card';
+        this.card.setAttribute('role', 'dialog');
+        this.card.setAttribute('aria-modal', 'true');
+        this.card.setAttribute('aria-label', 'Paused');
+        this.card.tabIndex = -1;
         const heading = document.createElement('h2');
         heading.textContent = 'Paused';
         heading.className = 'nova-escape-heading';
@@ -1072,10 +1102,21 @@ export class EscapeMenu {
     show() {
         this.shown = true;
         this.root.style.display = 'flex';
+        domModalManager.open({
+            id: this.modalId,
+            element: this.root,
+            zIndex: 1300,
+            onEscape: () => {
+                this.hide();
+                this.onResume();
+            },
+        });
+        this.card.focus?.();
     }
 
     hide() {
         this.shown = false;
         this.root.style.display = 'none';
+        domModalManager.close(this.modalId);
     }
 }

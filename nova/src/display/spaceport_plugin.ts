@@ -48,11 +48,11 @@ import {
 } from '../nova_plugin/player_state';
 import { SerializerResource } from 'nova_ecs/plugins/serializer_plugin';
 import { PlanetDataComponent } from '../nova_plugin/planet_plugin';
+import { ensureStartMenuStyles } from '../client/start_menu_styles';
 import { Spaceport } from '../spaceport/spaceport';
 import { deImmerify } from '../util/deimmerify';
 import { ResizeEvent, ScreenSize } from './screen_size_plugin';
 import { persistDeparture } from './spaceport_departure';
-import { Stage } from './stage_resource';
 import { StatusBarResource } from './status_bar';
 import { combatShopTransaction } from '../nova_plugin/combat_resources';
 
@@ -62,12 +62,9 @@ export const SpaceportComponent = new Component<Spaceport>("Spaceport");
 const SpaceportProvider = Provide({
     name: "SpaceportProvider",
     provided: SpaceportComponent,
-    args: [GameDataResource, ControlsSubject, Stage, PlanetComponent] as const,
-    factory(gameData, controls, stage, planet) {
-        const spaceport = new Spaceport(
-            gameData as GameData, planet, controls);
-        stage.addChild(spaceport.container);
-        return spaceport;
+    args: [GameDataResource, ControlsSubject, PlanetComponent] as const,
+    factory(gameData, controls, planet) {
+        return new Spaceport(gameData as GameData, planet, controls);
     }
 });
 
@@ -105,25 +102,41 @@ export async function runLandingSession(actions: LandingSessionActions): Promise
 }
 
 function landingRecoveryDialog(error: unknown, retry: () => Promise<void>): HTMLElement {
+    ensureStartMenuStyles();
+    const backdrop = document.createElement('div');
+    backdrop.setAttribute('style', 'position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.78);');
     const panel = document.createElement('div');
+    panel.className = 'nova-panel';
     panel.setAttribute('role', 'alertdialog');
-    Object.assign(panel.style, { position: 'fixed', inset: '30% 15% auto', padding: '24px',
-        background: '#111', color: '#fff', zIndex: '10000', border: '1px solid #888' });
+    panel.setAttribute('aria-modal', 'true');
+    panel.setAttribute('style', 'width:min(92vw,480px);padding:24px 26px;text-align:center;color:#f4f0e4;');
+    const heading = document.createElement('h2');
+    heading.className = 'nova-dialog-heading';
+    heading.textContent = 'LANDING RECOVERY';
     const message = document.createElement('p');
+    message.className = 'nova-dialog-subtitle';
     message.textContent = `Landing recovery is waiting for the server. Your ship will not resume flight until recovery is confirmed. ${error instanceof Error ? error.message : ''}`;
+    const actions = document.createElement('div');
+    actions.className = 'nova-dialog-actions';
     const retryButton = document.createElement('button');
-    retryButton.textContent = 'Retry recovery';
+    retryButton.type = 'button';
+    retryButton.className = 'nova-btn nova-btn-wide';
+    retryButton.textContent = 'Retry Recovery';
     retryButton.onclick = () => {
         retryButton.disabled = true;
         void retry().finally(() => { retryButton.disabled = false; });
     };
     const reloadButton = document.createElement('button');
-    reloadButton.textContent = 'Reload / return to menu';
+    reloadButton.type = 'button';
+    reloadButton.className = 'nova-btn nova-btn-wide';
+    reloadButton.textContent = 'Return to Menu';
     reloadButton.onclick = () => window.location.reload();
-    panel.append(message, retryButton, reloadButton);
-    document.body.append(panel);
+    actions.append(retryButton, reloadButton);
+    panel.append(heading, message, actions);
+    backdrop.append(panel);
+    document.body.append(backdrop);
     retryButton.focus();
-    return panel;
+    return backdrop;
 }
 
 export const LandSystem = new System({

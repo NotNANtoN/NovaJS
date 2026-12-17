@@ -2,6 +2,7 @@ import { PreloadData } from 'novadatainterface/GameDataInterface';
 import { PLANET_BUSTER_OUTFIT_ID } from '../common/debug_content';
 import { isStellarDestroyed } from '../nova_plugin/player_state';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
+import { domModalManager } from '../ui/dom_modal_manager';
 import { DebugClient, DebugClientHost, entryKey } from './debug_client';
 import {
     catalogFrom,
@@ -154,17 +155,27 @@ export class DebugMenu {
     show(): void {
         if (this.body.childElementCount === 0) this.build();
         this.panel.style.display = 'block';
+        domModalManager.open({
+            id: 'nova-debug-menu',
+            element: this.panel,
+            zIndex: 9001,
+            blockFlightKeys: false,
+            trapFocus: false,
+            onEscape: () => this.hide(),
+        });
         this.refresh();
     }
 
     hide(): void {
         this.panel.style.display = 'none';
+        domModalManager.close('nova-debug-menu');
         (document.activeElement as HTMLElement | null)?.blur?.();
     }
 
     dispose(): void {
         this.disposed = true;
         clearInterval(this.timer);
+        domModalManager.close('nova-debug-menu');
         this.button.remove();
         this.panel.remove();
     }

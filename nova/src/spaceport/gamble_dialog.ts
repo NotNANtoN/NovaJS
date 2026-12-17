@@ -1,8 +1,8 @@
 import { Observable } from 'rxjs';
-import * as PIXI from 'pixi.js';
 import { GameData } from '../client/gamedata/GameData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
-import { ClassicDialog, CLASSIC_MAC_FONT } from './classic_dialog';
+import { DomModal, el, makeUiButton } from '../ui/dom_ui';
+import { MenuControls } from './menu_controls';
 
 export interface GambleState {
     credits: number;
@@ -15,9 +15,9 @@ export interface GambleState {
 export const GAMBLE_BACKGROUND = 'nova:8515';
 
 /**
- * Authentic Classic Mac OS Spaceport Cantina Dice Gambling Dialog.
+ * Spaceport Cantina Dice Gambling Dialog.
  */
-export class GambleDialog extends ClassicDialog<GambleState> {
+export class GambleDialog extends DomModal<GambleState> {
     private stateData: GambleState = {
         credits: 10_000,
         lastWager: 0,
@@ -25,104 +25,54 @@ export class GambleDialog extends ClassicDialog<GambleState> {
         totalWon: 0,
     };
 
-    private resultTextNode?: PIXI.Text;
+    private statsEl?: HTMLDivElement;
+    private resultEl?: HTMLParagraphElement;
+    private bet1kBtn?: HTMLButtonElement;
+    private bet5kBtn?: HTMLButtonElement;
 
     constructor(
         gameData: GameData,
         controlEvents: Observable<ControlEvent>,
     ) {
         super(gameData, controlEvents, {
-            background: GAMBLE_BACKGROUND,
-            title: () => 'Cantina High-Stakes Gambling',
-            titlePosition: { x: 0, y: -72 },
-            subtitle: () => 'Roll 2d6 against the house dealer. Highest roll wins!',
-            subtitlePosition: { x: 0, y: -52 },
-            sections: [
-                {
-                    type: 'columns',
-                    id: 'stats',
-                    position: { x: -140, y: -25 },
-                    colWidth: 140,
-                    items: [
-                        {
-                            label: 'Credits:',
-                            value: data => `${data.credits.toLocaleString()} cr`,
-                            color: 0xffd588,
-                        },
-                        {
-                            label: 'Last Wager:',
-                            value: data => data.lastWager > 0 ? `${data.lastWager.toLocaleString()} cr` : 'None',
-                        },
-                        {
-                            label: 'Session Net:',
-                            value: data => `${data.totalWon >= 0 ? '+' : ''}${data.totalWon.toLocaleString()} cr`,
-                            color: 0x44ff88,
-                        },
-                    ],
-                },
-                {
-                    type: 'custom',
-                    id: 'resultPane',
-                    render: (container, data) => {
-                        this.resultTextNode = new PIXI.Text({
-                            text: data.lastResult,
-                            style: {
-                                ...CLASSIC_MAC_FONT,
-                                fontSize: 11,
-                                fill: 0xffffff,
-                                align: 'center',
-                                wordWrap: true,
-                                wordWrapWidth: 260,
-                            },
-                        });
-                        this.resultTextNode.anchor.set(0.5, 0);
-                        this.resultTextNode.position.set(0, 20);
-                        container.addChild(this.resultTextNode);
-                    },
-                },
-            ],
-            buttons: [
-                {
-                    id: 'bet1000',
-                    label: 'Bet 1,000',
-                    width: 48,
-                    position: { x: -126, y: 56 },
-                    action: async () => {
-                        this.playRound(1_000);
-                        return this.stateData;
-                    },
-                },
-                {
-                    id: 'bet5000',
-                    label: 'Bet 5,000',
-                    width: 48,
-                    position: { x: -37, y: 56 },
-                    action: async () => {
-                        this.playRound(5_000);
-                        return this.stateData;
-                    },
-                },
-                {
-                    id: 'leave',
-                    label: 'Leave',
-                    width: 48,
-                    position: { x: 52, y: 56 },
-                    isDefault: true,
-                    isCancel: true,
-                    action: async () => {
-                        return this.stateData;
-                    },
-                },
-            ],
+            title: 'Cantina High-Stakes Gambling',
+            subtitle: 'Roll 2d6 against the house dealer. Highest roll wins!',
+            size: 'sm',
+            testId: 'gamble',
+        });
+        this.buildDom();
+        this.controls = new MenuControls(controlEvents, {
+            depart: () => this.done(),
         });
     }
 
-    private playRound(wager: number) {
+    private buildDom(): void {
+        if (!this.bodyEl || !this.footerEl) return;
+        this.statsEl = el('div', { className: 'nova-ui-field nova-ui-kv' });
+        this.resultEl = el('p', { className: 'nova-ui-field nova-ui-pre' });
+        this.bodyEl.append(this.statsEl, this.resultEl);
+
+        this.bet1kBtn = makeUiButton('Bet 1,000', {
+            testId: 'gamble-bet-1000',
+            onClick: () => this.playRound(1_000),
+        });
+        this.bet5kBtn = makeUiButton('Bet 5,000', {
+            testId: 'gamble-bet-5000',
+            onClick: () => this.playRound(5_000),
+        });
+        const leaveBtn = makeUiButton('Leave', {
+            variant: 'secondary',
+            testId: 'gamble-leave',
+            onClick: () => this.done(),
+        });
+        leaveBtn.dataset.autofocus = 'true';
+        this.footerEl.append(this.bet1kBtn, this.bet5kBtn, leaveBtn);
+    }
+
+    private playRound(wager: number): void {
         if (this.stateData.credits < wager) {
             this.stateData.lastResult = `You need at least ${wager.toLocaleString()} credits to place this wager!`;
-            if (this.resultTextNode) {
-                this.resultTextNode.text = this.stateData.lastResult;
-            }
+            this.render();
             return;
         }
 
@@ -143,16 +93,37 @@ export class GambleDialog extends ClassicDialog<GambleState> {
             this.stateData.lastResult = `Standoff! Both rolled a ${playerRoll}. Bets returned.`;
         }
 
-        if (this.resultTextNode) {
-            this.resultTextNode.text = this.stateData.lastResult;
-        }
         this.stateData.onCreditsChange?.(this.stateData.credits);
-        // Refresh display
-        void this.show(this.stateData);
+        this.render();
+    }
+
+    private render(): void {
+        const data = this.stateData;
+        if (this.statsEl) {
+            const netClass = data.totalWon >= 0 ? 'is-good' : 'is-danger';
+            const rows: Array<[string, string, string?]> = [
+                ['Credits', `${data.credits.toLocaleString()} cr`, 'is-accent'],
+                ['Last Wager', data.lastWager > 0 ? `${data.lastWager.toLocaleString()} cr` : 'None'],
+                ['Session Net', `${data.totalWon >= 0 ? '+' : ''}${data.totalWon.toLocaleString()} cr`, netClass],
+            ];
+            this.statsEl.replaceChildren(...rows.map(([label, value, cls]) =>
+                el('div', { className: 'nova-ui-kv-item' },
+                    el('span', { className: 'nova-ui-kv-label', textContent: label }),
+                    el('span', { className: cls ? `nova-ui-kv-value ${cls}` : 'nova-ui-kv-value', textContent: value }),
+                ),
+            ));
+        }
+        if (this.resultEl) {
+            this.resultEl.textContent = data.lastResult;
+        }
+        if (this.bet1kBtn) this.bet1kBtn.disabled = data.credits < 1_000;
+        if (this.bet5kBtn) this.bet5kBtn.disabled = data.credits < 5_000;
     }
 
     override async show(input: GambleState): Promise<GambleState> {
         this.stateData = input;
+        this.setInput(input);
+        this.render();
         return super.show(input);
     }
 }

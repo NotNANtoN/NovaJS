@@ -5,7 +5,6 @@ import {
     Comms as MultiplayerComms,
 } from 'nova_ecs/plugins/multiplayer_plugin';
 import { World } from 'nova_ecs/world';
-import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
@@ -16,48 +15,8 @@ import {
 } from '../nova_plugin/player_state';
 import { normalizeRealmMode, RealmGameMode } from '../nova_plugin/realm';
 import { deriveWingId } from '../nova_plugin/wing';
-import { ClassicDialog } from './classic_dialog';
-
-const DIRECTORY_TITLE_FONT = {
-    fontFamily: 'Geneva, Chicago, Arial, sans-serif',
-    fontSize: 14,
-    fontWeight: 'bold',
-    fill: 0xffd588,
-    align: 'center',
-} as const;
-
-const SECTION_HEADER_FONT = {
-    fontFamily: 'Geneva, Arial, sans-serif',
-    fontSize: 11,
-    fontWeight: 'bold',
-    fill: 0x44ddff,
-    align: 'left',
-} as const;
-
-const ENTRY_FONT = {
-    fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-    fontSize: 10,
-    fill: 0xe0e0e0,
-    align: 'left',
-} as const;
-
-const SELECTED_ENTRY_FONT = {
-    fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-    fontSize: 10,
-    fontWeight: 'bold',
-    fill: 0xffffff,
-    align: 'left',
-} as const;
-
-const STATUS_FONT = {
-    fontFamily: 'Geneva, Arial, sans-serif',
-    fontSize: 10,
-    fill: 0xffe088,
-    align: 'left',
-} as const;
-
-const MAX_VISIBLE_ROWS = 10;
-const ROW_HEIGHT = 21;
+import { DomModal, el, isDomAvailable, makeUiButton } from '../ui/dom_ui';
+import { MenuControls } from './menu_controls';
 
 export interface ResolvedPilotRow {
     entry: PilotDirectoryEntry;
@@ -185,11 +144,8 @@ export function buildDirectoryWingInvite(
     return { wingId, message, joinedExisting };
 }
 
-export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
-    private rowsContainer = new PIXI.Container();
-    private emptyMessageText = new PIXI.Text({ text: 'Fetching active transponders...', style: ENTRY_FONT });
-    private statusText = new PIXI.Text({ text: '', style: STATUS_FONT });
-    private headerText = new PIXI.Text({ text: '● ACTIVE PILOTS & GALAXY REGISTRY', style: SECTION_HEADER_FONT });
+export class PlayerDirectoryDialog extends DomModal<string | undefined> {
+    private listEl?: HTMLDivElement;
     private resolvedRows: ResolvedPilotRow[] = [];
     private selectedIndex = 0;
     private context: PlayerDirectoryContext = {};
@@ -199,88 +155,61 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
         controlEvents: Observable<ControlEvent>,
     ) {
         super(gameData, controlEvents, {
-            background: 'nova:8509',
-            title: 'GALAXY PILOT DIRECTORY & TRANSPONDERS',
-            titlePosition: { x: 0, y: -180 },
-            titleStyle: DIRECTORY_TITLE_FONT,
-            sections: [
-                {
-                    type: 'custom',
-                    id: 'directoryContent',
-                    render: (container) => {
-                        this.headerText.position.set(-205, -148);
-                        this.emptyMessageText.position.set(-195, -120);
-                        this.rowsContainer.position.set(-205, -124);
-                        this.statusText.position.set(-205, 118);
-
-                        container.addChild(
-                            this.headerText,
-                            this.emptyMessageText,
-                            this.rowsContainer,
-                            this.statusText,
-                        );
-                    },
-                },
-            ],
-            buttons: [
-                {
-                    id: 'wingInvite',
-                    label: 'Wing Invite',
-                    width: 82,
-                    position: { x: -200, y: 155 },
-                    action: async () => {
-                        this.sendWingInvite();
-                        return undefined;
-                    },
-                },
-                {
-                    id: 'plot',
-                    label: 'Plot Course',
-                    width: 82,
-                    position: { x: -85, y: 155 },
-                    action: async () => {
-                        const chosen = this.getSelectedRow();
-                        if (!chosen) {
-                            this.statusText.text = 'Select a pilot first.';
-                            return undefined;
-                        }
-                        await this.context.onPlotCourse?.(chosen.entry.currentSystem, chosen.entry);
-                        this.statusText.text = `Course plotted to ${chosen.systemName}.`;
-                        return chosen.entry.currentSystem;
-                    },
-                },
-                {
-                    id: 'refresh',
-                    label: 'Refresh',
-                    width: 60,
-                    position: { x: 30, y: 155 },
-                    action: async () => {
-                        await this.refresh();
-                        return undefined;
-                    },
-                },
-                {
-                    id: 'done',
-                    label: 'Done',
-                    width: 62,
-                    position: { x: 120, y: 155 },
-                    isDefault: true,
-                    isCancel: true,
-                    action: async () => {
-                        return undefined;
-                    },
-                },
-            ],
+            title: 'Galaxy Pilot Directory',
+            subtitle: 'Active transponders & fleet registry',
+            size: 'lg',
+            closeOnBackdropClick: true,
+            testId: 'player-directory',
         });
         this.container.label = 'PlayerDirectoryDialog';
-        this.controls.controls = {
-            ...this.controls.controls,
+        this.buildDom();
+        this.controls = new MenuControls(controlEvents, {
             up: () => this.moveSelection(-1),
             down: () => this.moveSelection(1),
-        };
+            depart: () => this.done(),
+        });
     }
 
-    setContext(context: PlayerDirectoryContext) {
+    private buildDom(): void {
+        if (!this.bodyEl || !this.footerEl) return;
+        this.listEl = el('div', { className: 'nova-ui-field nova-ui-list' });
+        this.bodyEl.append(this.listEl);
+
+        const inviteBtn = makeUiButton('Wing Invite', {
+            testId: 'directory-wing-invite',
+            onClick: () => this.sendWingInvite(),
+        });
+        const plotBtn = makeUiButton('Plot Course', {
+            testId: 'directory-plot-course',
+            onClick: () => void this.plotCourse(),
+        });
+        const refreshBtn = makeUiButton('Refresh', {
+            variant: 'secondary',
+            testId: 'directory-refresh',
+            onClick: () => void this.refresh(),
+        });
+        const doneBtn = makeUiButton('Done', {
+            variant: 'secondary',
+            testId: 'directory-done',
+            onClick: () => this.done(),
+        });
+        doneBtn.dataset.autofocus = 'true';
+        this.footerEl.append(inviteBtn, plotBtn, refreshBtn, doneBtn);
+    }
+
+    protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
+        if (event.key === 'ArrowUp') {
+            this.moveSelection(-1);
+            return true;
+        }
+        if (event.key === 'ArrowDown') {
+            this.moveSelection(1);
+            return true;
+        }
+        return false;
+    }
+
+    setContext(context: PlayerDirectoryContext): void {
         this.context = context;
     }
 
@@ -288,7 +217,7 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
         return this.resolvedRows[this.selectedIndex];
     }
 
-    selectIndex(index: number) {
+    selectIndex(index: number): void {
         if (this.resolvedRows.length === 0) {
             this.selectedIndex = 0;
             return;
@@ -297,22 +226,33 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
         this.renderEntries();
     }
 
-    private moveSelection(delta: number) {
+    private moveSelection(delta: number): void {
         if (this.resolvedRows.length === 0) return;
         this.selectedIndex =
             (this.selectedIndex + delta + this.resolvedRows.length) % this.resolvedRows.length;
         this.renderEntries();
     }
 
-    private sendWingInvite() {
+    private async plotCourse(): Promise<void> {
+        const chosen = this.getSelectedRow();
+        if (!chosen) {
+            this.setStatus('Select a pilot first.');
+            return;
+        }
+        await this.context.onPlotCourse?.(chosen.entry.currentSystem, chosen.entry);
+        this.setStatus(`Course plotted to ${chosen.systemName}.`, 'success');
+        this.input = chosen.entry.currentSystem;
+    }
+
+    private sendWingInvite(): void {
         const selected = this.getSelectedRow();
         if (!selected) {
-            this.statusText.text = 'Select a pilot to invite to your Wing.';
+            this.setStatus('Select a pilot to invite to your Wing.');
             return;
         }
         const playerState = this.context.playerEntity?.components.get(PlayerStateComponent);
         if (!playerState) {
-            this.statusText.text = 'Unable to send Wing invite without active pilot state.';
+            this.setStatus('Unable to send Wing invite without active pilot state.', 'error');
             return;
         }
         const myUuid = this.context.world?.singletonEntity.components.get(MultiplayerComms)?.uuid
@@ -334,17 +274,29 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
                 system: playerState.currentSystem,
             });
         }
-        this.statusText.text = joinedExisting
-            ? `Joined ${selected.entry.pilotName}'s Wing!`
-            : `Wing invite transmitted to ${selected.entry.pilotName}!`;
+        this.setStatus(
+            joinedExisting
+                ? `Joined ${selected.entry.pilotName}'s Wing!`
+                : `Wing invite transmitted to ${selected.entry.pilotName}!`,
+            'success',
+        );
         this.renderEntries();
     }
 
-    async refresh() {
+    async refresh(): Promise<void> {
         const mode = this.context.gameMode
             ?? this.context.playerEntity?.components.get(PlayerStateComponent)?.gameMode
             ?? 'story';
-        this.headerText.text = `● ${mode.toUpperCase()} REALM PILOTS & TRANSPONDERS (click a pilot to select)`;
+        this.setTitle(
+            'Galaxy Pilot Directory',
+            `${mode.toUpperCase()} Realm transponders · click a pilot to select`,
+        );
+        if (this.listEl && this.resolvedRows.length === 0) {
+            this.listEl.replaceChildren(el('p', {
+                className: 'nova-ui-pre',
+                textContent: 'Fetching active transponders…',
+            }));
+        }
         try {
             const response = await fetch(pilotDirectoryUrl(mode));
             if (response.ok) {
@@ -357,60 +309,45 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
             }
         } catch {
             this.resolvedRows = [];
-            this.emptyMessageText.visible = true;
-            this.emptyMessageText.text = 'Unable to reach galaxy transponder relay.';
-            this.rowsContainer.removeChildren();
+            if (this.listEl) {
+                this.listEl.replaceChildren(el('p', {
+                    className: 'nova-ui-pre',
+                    textContent: 'Unable to reach galaxy transponder relay.',
+                }));
+            }
         }
     }
 
-    private renderEntries() {
-        this.rowsContainer.removeChildren();
+    private renderEntries(): void {
+        if (!this.listEl || !isDomAvailable()) return;
         if (this.resolvedRows.length === 0) {
-            this.emptyMessageText.visible = true;
-            this.emptyMessageText.text = 'No pilots detected in this realm yet.';
+            this.listEl.replaceChildren(el('p', {
+                className: 'nova-ui-pre',
+                textContent: 'No pilots detected in this realm yet.',
+            }));
             return;
         }
-        this.emptyMessageText.visible = false;
         const myWingId = this.context.playerEntity?.components.get(PlayerStateComponent)?.wingId;
-        const visible = this.resolvedRows.slice(0, MAX_VISIBLE_ROWS);
-
-        visible.forEach((row, idx) => {
+        this.listEl.replaceChildren(...this.resolvedRows.map((row, idx) => {
             const isSelected = idx === this.selectedIndex;
-            const rowContainer = new PIXI.Container();
-            rowContainer.position.set(0, idx * ROW_HEIGHT);
-            rowContainer.eventMode = 'static';
-            (rowContainer as any).interactive = true;
-            rowContainer.cursor = 'pointer';
-
-            const bg = new PIXI.Graphics();
-            bg.roundRect(0, 0, 410, ROW_HEIGHT - 2, 3).fill({
-                color: isSelected ? 0x1b4c6b : (row.entry.isOnline ? 0x10202a : 0x141418),
-                alpha: isSelected ? 0.92 : 0.65,
+            const item = el('button', {
+                type: 'button',
+                className: isSelected ? 'nova-ui-list-item is-selected' : 'nova-ui-list-item',
+                textContent: formatPilotDirectoryRow(row, isSelected, myWingId),
             });
-            if (isSelected) {
-                bg.stroke({ width: 1, color: 0x44ddff, alpha: 0.95 });
+            if (!row.entry.isOnline) {
+                item.style.color = isSelected ? '#fff9eb' : '#a8aeb8';
             }
-            const label = new PIXI.Text({
-                text: formatPilotDirectoryRow(row, isSelected, myWingId),
-                style: isSelected
-                    ? SELECTED_ENTRY_FONT
-                    : {
-                        ...ENTRY_FONT,
-                        fill: row.entry.isOnline ? 0xdff6ff : 0xa8aeb8,
-                    },
-            });
-            label.position.set(6, 3);
-            rowContainer.addChild(bg, label);
-            rowContainer.on('pointerdown', () => {
+            item.addEventListener('click', () => {
                 this.selectIndex(idx);
-                this.statusText.text = `Selected ${row.entry.pilotName} in ${row.systemName}.`;
+                this.setStatus(`Selected ${row.entry.pilotName} in ${row.systemName}.`);
             });
-            this.rowsContainer.addChild(rowContainer);
-        });
+            return item;
+        }));
     }
 
     override async show(input?: string | undefined): Promise<string | undefined> {
-        this.statusText.text = '';
+        this.setStatus('');
         void this.refresh();
         return super.show(input);
     }

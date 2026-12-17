@@ -1,26 +1,35 @@
-import { JumpRouteComponent } from '../nova_plugin/jump_plugin';
-import { shortestRoute } from './route_planning';
-import { shipInfoCargo } from './ship_info_content';
+import { STANDARD_COMMODITIES } from 'novadatainterface/CommodityData';
+import { GovtData } from 'novadatainterface/GovtData';
 import { MissionData, MissionOfferLocation } from 'novadatainterface/MissionData';
 import { PlanetData } from 'novadatainterface/PlanetData';
 import { SystemData } from 'novadatainterface/SystemData';
-import { GovtData } from 'novadatainterface/GovtData';
-import { STANDARD_COMMODITIES } from 'novadatainterface/CommodityData';
+import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Entity } from 'nova_ecs/entity';
-import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { resourceId, sameResourceId as sameId } from '../common/resource_id';
-import { ControlEvent } from '../nova_plugin/controls_plugin';
 import {
-    acceptMission,
+    conquestFactionFromGovt,
+    isConquestMode,
+    playerConquestFaction,
+} from '../nova_plugin/conquest_config';
+import {
+    formatConquestContractProgress,
+    generateConquestWarContracts,
+} from '../nova_plugin/conquest_contracts';
+import { ControlEvent } from '../nova_plugin/controls_plugin';
+import { JumpRouteComponent } from '../nova_plugin/jump_plugin';
+import {
+    getOfferableMissions,
+    MissionPlanetSelector,
+} from '../nova_plugin/mission_availability';
+import {
     abortMission,
+    acceptMission,
     MissionDestinationOptions,
-    PendingMissionJumpComponent,
-    PendingMissionSoundComponent,
-    resolveMissionDestinations,
-    ResolvedMissionDestinations,
     refuseMission,
+    ResolvedMissionDestinations,
+    resolveMissionDestinations,
     startPendingNcbMissions,
 } from '../nova_plugin/mission_plugin';
 import {
@@ -29,12 +38,7 @@ import {
     missionOfferDisplayText,
 } from '../nova_plugin/mission_text';
 import { NcbRuntime } from '../nova_plugin/ncb_runtime';
-import { ShipDataComponent } from '../nova_plugin/ship_plugin';
-import {
-    getOfferableMissions,
-    MissionPlanetSelector,
-} from '../nova_plugin/mission_availability';
-import { visibleGalaxy } from '../nova_plugin/system_variants';
+import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import {
     ActiveMission,
     cargoTons,
@@ -45,62 +49,16 @@ import {
     setCargoCapacity,
 } from '../nova_plugin/player_state';
 import {
-    conquestFactionFromGovt,
-    isConquestMode,
-    playerConquestFaction,
-} from '../nova_plugin/conquest_config';
-import {
-    formatConquestContractProgress,
-    generateConquestWarContracts,
-} from '../nova_plugin/conquest_contracts';
-import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
-import {
     generateProceduralMissions,
     ProceduralMissionOffer,
     seededRandom,
 } from '../nova_plugin/procedural_missions';
-import { Button } from './button';
-import { Menu } from './menu';
+import { ShipDataComponent } from '../nova_plugin/ship_plugin';
+import { visibleGalaxy } from '../nova_plugin/system_variants';
+import { DomModal, el, isDomAvailable, makeArtImage, makeUiButton } from '../ui/dom_ui';
 import { MenuControls } from './menu_controls';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { contributeForPlayer } from './player_contribute_context';
-import {
-    barOfferView,
-    BAR_LAYOUT,
-    fitLinesToHeight,
-    MISSION_BBS_LAYOUT,
-    MISSION_BBS_HEADER_TEXT,
-    MISSION_INFO_LAYOUT,
-    MissionPanelLayout,
-    preferRetailOffers,
-    selectionPage,
-} from './mission_bbs_layout';
-
-const MISSION_FONT = {
-    title: {
-        fontFamily: 'Geneva', fontSize: 16, fill: 0xffffff, align: 'center',
-    } as const,
-    flavor: {
-        fontFamily: 'Geneva', fontSize: 10, fill: 0xffffff,
-        align: 'left', wordWrap: true, wordWrapWidth: 420,
-    } as const,
-    list: {
-        fontFamily: 'Geneva', fontSize: 10, fill: 0xffffff,
-        align: 'left', wordWrap: true, wordWrapWidth: 205,
-    } as const,
-    unavailableList: {
-        fontFamily: 'Geneva', fontSize: 10, fill: 0x777777,
-        align: 'left', wordWrap: true, wordWrapWidth: 205,
-    } as const,
-    detail: {
-        fontFamily: 'Geneva', fontSize: 10, fill: 0xffffff,
-        align: 'left', wordWrap: true, wordWrapWidth: 215,
-    } as const,
-    status: {
-        fontFamily: 'Geneva', fontSize: 10, fill: 0xffff00,
-        align: 'left', wordWrap: true, wordWrapWidth: 420,
-    } as const,
-};
+import { shipInfoCargo } from './ship_info_content';
 
 export interface MissionBoardWorld {
     systems: readonly SystemData[];
@@ -114,29 +72,6 @@ interface MissionOffer {
     mission: MissionData;
     resolved: ResolvedMissionDestinations;
     available: boolean;
-}
-
-function panelPosition(
-    layout: MissionPanelLayout,
-    region: { x: number; y: number },
-) {
-    return {
-        x: region.x - layout.width / 2,
-        y: region.y - layout.height / 2,
-    };
-}
-
-function addViewportMask(
-    owner: PIXI.Container,
-    target: PIXI.Container,
-    layout: MissionPanelLayout,
-    region: { x: number; y: number; width: number; height: number },
-) {
-    const mask = new PIXI.Graphics();
-    const position = panelPosition(layout, region);
-    mask.rect(position.x, position.y, region.width, region.height).fill(0xffffff);
-    target.mask = mask;
-    owner.addChild(mask, target);
 }
 
 function preparedMission(
@@ -229,8 +164,7 @@ const liveWorldCache = new WeakMap<MissionBoardWorld, { key: string, world: Miss
 /**
  * The mission world as it exists for this pilot: hidden storyline copies of
  * systems and the stellars only they contain are removed, and links point at
- * the live copies. Offers and random destinations must never pick Earth 426
- * while the pilot's galaxy has Earth 128 (and vice versa).
+ * the live copies.
  */
 export function liveMissionWorld(
     world: MissionBoardWorld,
@@ -281,11 +215,6 @@ async function loadMissionCatalog(
     return promise;
 }
 
-function firstBriefLine(mission: MissionData): string {
-    const text = mission.quickBrief || mission.briefText || mission.offerText;
-    return text.split(/\r?\n/, 1)[0] || 'Mission briefing unavailable.';
-}
-
 function planetName(
     id: string | '*' | undefined,
     world: MissionBoardWorld,
@@ -315,7 +244,7 @@ function systemNameForPlanet(
 
 function missionValues(
     mission: MissionData,
-    planetId: string,
+    _planetId: string,
     world: MissionBoardWorld,
     stateDate: number,
     resolved?: ResolvedMissionDestinations,
@@ -331,10 +260,8 @@ function missionValues(
         ?? (mission.returnStel === -1 ? '*' : undefined);
     const destinationLabel = planetName(travelDestination, world);
     const returnLabel = planetName(returnDestination, world);
-    const destinationSystem = systemNameForPlanet(
-        travelDestination, world);
-    const returnSystem = systemNameForPlanet(
-        returnDestination, world);
+    const destinationSystem = systemNameForPlanet(travelDestination, world);
+    const returnSystem = systemNameForPlanet(returnDestination, world);
     return {
         destination: destinationLabel,
         destinationSystem,
@@ -355,20 +282,23 @@ function missionValues(
     };
 }
 
-export class MissionInfo extends Menu<Entity> {
+/**
+ * Active Missions log ("I"), available both in flight and while landed.
+ */
+export class MissionInfo extends DomModal<Entity> {
     onUpdateShip?: (ship: Entity) => void;
-    private readonly title = new PIXI.Text({ text: 'Active Missions', style: MISSION_FONT.title });
-    private readonly list = new PIXI.Text({ text: '', style: MISSION_FONT.list });
-    private readonly detail = new PIXI.Text({ text: '', style: MISSION_FONT.detail });
-    private readonly status = new PIXI.Text({ text: '', style: MISSION_FONT.status });
+    private listEl?: HTMLDivElement;
+    private detailEl?: HTMLPreElement;
+    private abortBtn?: HTMLButtonElement;
+    private listTextValue = '';
+    private detailTextValue = '';
+    private statusTextValue = '';
     private missionWorld?: MissionBoardWorld;
-    private readonly abortButton: Button;
     private entries: Array<{
         entry: ActiveMission;
         mission: MissionData;
     }> = [];
     private selectionIndex = -1;
-    private firstVisible = 0;
     private readonly ncbRuntime: NcbRuntime;
     private cargoNames: readonly string[] = [];
 
@@ -376,38 +306,57 @@ export class MissionInfo extends Menu<Entity> {
         gameData: GameData,
         controlEvents: Observable<ControlEvent>,
     ) {
-        super(gameData, MISSION_INFO_LAYOUT.background, controlEvents);
+        super(gameData, controlEvents, {
+            title: 'Active Missions',
+            size: 'lg',
+            closeOnBackdropClick: true,
+            testId: 'mission-log',
+        });
         this.ncbRuntime = new NcbRuntime(gameData);
-        this.abortButton = new Button(gameData, 'Abort', 50, { x: -85, y: 44 });
-        const done = new Button(gameData, 'Done', 50, { x: 15, y: 44 });
-        this.addButtons({ abort: this.abortButton, done });
-        this.abortButton.click.subscribe(() => this.abortSelected());
-        done.click.subscribe(this.done.bind(this));
-
-        this.title.anchor.x = 0.5;
-        this.title.style.fontSize = 10;
-        this.title.position.set(0, -74);
-        this.list.position.set(-226.5, -53.5);
-        this.detail.position.set(-21.5, -53.5);
-        this.status.position.set(-21.5, 18);
-        this.status.style.wordWrapWidth = 240;
-        this.container.addChild(this.title);
-        addViewportMask(
-            this.container, this.list, MISSION_INFO_LAYOUT,
-            MISSION_INFO_LAYOUT.list);
-        addViewportMask(
-            this.container, this.detail, MISSION_INFO_LAYOUT,
-            MISSION_INFO_LAYOUT.detail!);
-        addViewportMask(
-            this.container, this.status, MISSION_INFO_LAYOUT,
-            MISSION_INFO_LAYOUT.detail!);
+        this.buildDom();
         this.controls = new MenuControls(controlEvents, {
             up: () => this.moveSelection(-1),
             down: () => this.moveSelection(1),
             buy: () => this.abortSelected(),
-            missions: this.done.bind(this),
-            depart: this.done.bind(this),
+            missions: () => this.done(),
+            depart: () => this.done(),
         });
+    }
+
+    private buildDom(): void {
+        if (!this.bodyEl || !this.footerEl) return;
+        this.listEl = el('div', { className: 'nova-ui-field nova-ui-list' });
+        this.detailEl = el('pre', { className: 'nova-ui-field nova-ui-pre nova-ui-detail-pane' });
+        this.bodyEl.append(
+            el('div', { className: 'nova-ui-split' }, this.listEl, this.detailEl),
+        );
+
+        this.abortBtn = makeUiButton('Abort Mission', {
+            variant: 'danger',
+            testId: 'mission-log-abort',
+            onClick: () => this.abortSelected(),
+        });
+        const doneBtn = makeUiButton('Done', {
+            variant: 'secondary',
+            testId: 'mission-log-done',
+            onClick: () => this.done(),
+        });
+        doneBtn.dataset.autofocus = 'true';
+        this.footerEl.append(
+            this.abortBtn,
+            el('div', { className: 'nova-ui-footer-spacer' }),
+            doneBtn,
+        );
+    }
+
+    get listText(): string { return this.listTextValue; }
+    get detailText(): string { return this.detailTextValue; }
+    get statusText(): string { return this.statusTextValue; }
+
+    protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
+        if (event.key === 'ArrowUp') { this.moveSelection(-1); return true; }
+        if (event.key === 'ArrowDown') { this.moveSelection(1); return true; }
+        return false;
     }
 
     private async loadCargoNames() {
@@ -429,9 +378,6 @@ export class MissionInfo extends Menu<Entity> {
     }
 
     private async refresh() {
-        // The mission log is available in flight, so the world keeps stepping
-        // while this awaits. Copy the state, and with it the mission entries
-        // kept in `this.entries`, before that revokes the draft.
         const state = plainSnapshot(
             this.input.components.get(PlayerStateComponent));
         this.entries = [];
@@ -452,10 +398,7 @@ export class MissionInfo extends Menu<Entity> {
                             && typeof entry.missionData === 'object'
                             ? entry.missionData as MissionData
                             : await this.gameData.data.Mission.get(entry.missionId);
-                        return {
-                            entry,
-                            mission,
-                        };
+                        return { entry, mission };
                     } catch {
                         return undefined;
                     }
@@ -467,19 +410,21 @@ export class MissionInfo extends Menu<Entity> {
                 && (entry.mission.flags & 0x0400) === 0);
         }
         this.selectionIndex = this.entries.length > 0 ? 0 : -1;
-        this.firstVisible = 0;
         this.render();
     }
 
     private moveSelection(delta: number) {
-        if (this.entries.length === 0) {
-            return;
-        }
+        if (this.entries.length === 0) return;
         this.selectionIndex = Math.max(
             0,
             Math.min(this.entries.length - 1, this.selectionIndex + delta),
         );
         this.render();
+    }
+
+    private setStatusText(text: string): void {
+        this.statusTextValue = text;
+        this.setStatus(text);
     }
 
     private render() {
@@ -488,8 +433,12 @@ export class MissionInfo extends Menu<Entity> {
         const jumpRoute = this.input.components.get(JumpRouteComponent)?.route;
 
         if (this.entries.length === 0 || this.selectionIndex < 0) {
-            this.list.text = 'No active missions.';
-            this.abortButton.state = 'grey';
+            this.listTextValue = 'No active missions.';
+            if (this.listEl && isDomAvailable()) {
+                this.listEl.replaceChildren(el('p', { className: 'nova-ui-pre', textContent: this.listTextValue }));
+            }
+            if (this.abortBtn) this.abortBtn.disabled = true;
+
             const totalCapacity = state?.cargoCapacity ?? 0;
             const usedTons = state ? cargoTons(state) : 0;
             const freeTons = Math.max(0, totalCapacity - usedTons);
@@ -501,7 +450,7 @@ export class MissionInfo extends Menu<Entity> {
                 ? `${jumpRoute.length} jump${jumpRoute.length === 1 ? '' : 's'} plotted`
                 : 'No hyperjump route';
 
-            this.detail.text = [
+            this.detailTextValue = [
                 'CARGO MANIFEST',
                 `Hold: ${usedTons} of ${totalCapacity} tons (${freeTons}t free)`,
                 `Holds: ${holdsSummary}`,
@@ -509,13 +458,13 @@ export class MissionInfo extends Menu<Entity> {
                 `Current System: ${currentSystem}`,
                 `Navigation: ${routeText}`,
             ].join('\n');
-            this.status.text = 'No active contracts in pilot log.';
+            if (this.detailEl) this.detailEl.textContent = this.detailTextValue;
+            this.setStatusText('No active contracts in pilot log.');
             return;
         }
 
         const rows = this.entries.map(({ entry, mission }, index) => {
-            const destinationId = entry.travelDestination
-                ?? entry.destination;
+            const destinationId = entry.travelDestination ?? entry.destination;
             const destination = world
                 ? planetName(destinationId, world) : destinationId ?? 'any destination';
             const name = formatVisibleMissionText(mission.name, {
@@ -533,20 +482,29 @@ export class MissionInfo extends Menu<Entity> {
             const statusTag = entry.state === 'failed' ? ' [failed]' : '';
             return `${index === this.selectionIndex ? '▶ ' : '  '}${name}${statusTag}`;
         });
-        const heights = rows.map(row => Math.max(
-            14,
-            PIXI.CanvasTextMetrics.measureText(row, this.list.style).height + 3));
-        const page = selectionPage(
-            heights, this.selectionIndex, this.firstVisible,
-            MISSION_INFO_LAYOUT.list.height);
-        this.firstVisible = page.start;
-        this.list.text = rows.slice(page.start, page.end).join('\n');
-        const selected = this.entries[this.selectionIndex];
-        if (!selected) {
-            return;
+        this.listTextValue = rows.join('\n');
+        if (this.listEl && isDomAvailable()) {
+            this.listEl.replaceChildren(...rows.map((rowText, idx) => {
+                const isSelected = idx === this.selectionIndex;
+                const item = el('button', {
+                    type: 'button',
+                    className: isSelected ? 'nova-ui-list-item is-selected' : 'nova-ui-list-item',
+                    textContent: rowText.trim(),
+                });
+                item.addEventListener('click', () => {
+                    this.selectionIndex = idx;
+                    this.render();
+                });
+                return item;
+            }));
         }
-        this.abortButton.state = selected.mission.canAbort
-            && selected.entry.state === 'active' ? 'normal' : 'grey';
+
+        const selected = this.entries[this.selectionIndex];
+        if (!selected) return;
+
+        if (this.abortBtn) {
+            this.abortBtn.disabled = !(selected.mission.canAbort && selected.entry.state === 'active');
+        }
         const worldForMission = world ?? {
             systems: [], planets: [], governments: [],
             planetNames: new Map(), systemNames: new Map(),
@@ -558,40 +516,9 @@ export class MissionInfo extends Menu<Entity> {
         const destinationSystem = systemNameForPlanet(destinationStel, worldForMission);
         const deadline = selected.entry.acceptedDate !== undefined
             && selected.mission.timeLimit > 0
-            ? formatGameDate(
-                selected.entry.acceptedDate + selected.mission.timeLimit)
+            ? formatGameDate(selected.entry.acceptedDate + selected.mission.timeLimit)
             : undefined;
 
-        // Destination hops calculation
-        const destSystem = destinationStel ? worldForMission.systems.find(sys =>
-            sys.planets.some(p => sameId(p, destinationStel))) : undefined;
-        const currentSystemId = state?.currentSystem;
-        let hopsText = '';
-        if (destSystem && currentSystemId) {
-            if (sameId(destSystem.id, currentSystemId)) {
-                hopsText = 'In this system';
-            } else {
-                const route = shortestRoute(
-                    worldForMission.systems,
-                    currentSystemId,
-                    destSystem.id,
-                    state?.exploredSystems,
-                );
-                if (route && route.length > 0) {
-                    const hopsCount = route.length;
-                    const hopsList = route.slice(0, 3).map((id: string) => worldForMission.systemNames.get(id) ?? id).join(' → ');
-                    hopsText = `${hopsCount} jump${hopsCount === 1 ? '' : 's'} (${hopsList}${hopsCount > 3 ? '…' : ''})`;
-                } else {
-                    hopsText = 'Route uncharted';
-                }
-            }
-        }
-
-        const plottedHops = jumpRoute && jumpRoute.length > 0
-            ? `${jumpRoute.length} jump${jumpRoute.length === 1 ? '' : 's'} plotted`
-            : undefined;
-
-        // Mission objective summary
         let objective = '';
         const isPassenger = (selected.mission.flags & 0x0002) !== 0
             || Boolean(selected.mission.cargo?.toLowerCase().includes('passenger'))
@@ -621,11 +548,6 @@ export class MissionInfo extends Menu<Entity> {
             objective = `Travel to ${destination}`;
         }
 
-        const totalCapacity = state?.cargoCapacity ?? 0;
-        const usedTons = state ? cargoTons(state) : 0;
-        const freeTons = Math.max(0, totalCapacity - usedTons);
-        const holdManifest = state ? shipInfoCargo(state, this.cargoNames) : '';
-
         const brief = formatVisibleMissionText(
             missionInfoDisplayText(selected.mission),
             {
@@ -635,8 +557,7 @@ export class MissionInfo extends Menu<Entity> {
                 deadline,
                 cargo: selected.mission.cargo ?? undefined,
                 quantity: selected.entry.cargo?.quantity,
-                pay: selected.mission.payVal > 0
-                    ? selected.mission.payVal : undefined,
+                pay: selected.mission.payVal > 0 ? selected.mission.payVal : undefined,
                 pilotName: state?.pilotName,
                 shipName: state?.shipName,
                 shipType: state?.shipId,
@@ -657,7 +578,8 @@ export class MissionInfo extends Menu<Entity> {
                 ? `Return: ${returnDestination}` : undefined,
         ].filter((line): line is string => line !== undefined);
 
-        this.detail.text = detailLines.join('\n');
+        this.detailTextValue = detailLines.join('\n');
+        if (this.detailEl) this.detailEl.textContent = this.detailTextValue;
 
         const payText = selected.mission.payVal > 0
             ? `${selected.mission.payVal.toLocaleString()} cr` : 'None';
@@ -668,7 +590,7 @@ export class MissionInfo extends Menu<Entity> {
                 ? 'Select Abort to cancel.'
                 : 'Non-abortable.';
 
-        this.status.text = `${deadlineText}  |  Pay: ${payText}  |  ${abortText}`;
+        this.setStatusText(`${deadlineText}  |  Pay: ${payText}  |  ${abortText}`);
     }
 
     private abortSelected() {
@@ -684,7 +606,7 @@ export class MissionInfo extends Menu<Entity> {
             if (ncb.outfits) {
                 this.input.components.set(OutfitsStateComponent, ncb.outfits);
             }
-            this.status.text = 'Mission aborted.';
+            this.setStatusText('Mission aborted.');
             this.onUpdateShip?.(this.input);
             void startPendingNcbMissions(this.gameData, state, {
                 initialPlanetId: state.lastLandedPlanet,
@@ -692,7 +614,7 @@ export class MissionInfo extends Menu<Entity> {
                 currentSystemId: state.currentSystem,
                 ncb,
             }).then(() => {
-                this.refresh();
+                void this.refresh();
                 this.onUpdateShip?.(this.input);
             });
         }
@@ -700,37 +622,28 @@ export class MissionInfo extends Menu<Entity> {
 }
 
 /**
- * Shared BBS/bar implementation. The two public subclasses only select the
- * Bible AvailLoc and their flavor copy.
+ * Shared Mission Computer / Bar mission board DOM modal.
  */
-/** Height reserved for the status line under a text pane. */
-const STATUS_HEIGHT = 16;
-
-export abstract class MissionBoard extends Menu<Entity> {
+export abstract class MissionBoard extends DomModal<Entity> {
     onUpdateShip?: (ship: Entity) => void;
-    private readonly title: PIXI.Text;
-    private readonly date?: PIXI.Text;
-    private readonly flavor: PIXI.Text;
-    private readonly list: PIXI.Text;
-    private readonly detail: PIXI.Text;
-    private readonly status: PIXI.Text;
-    private readonly briefingGraphic = new PIXI.Container();
-    private readonly layout: MissionPanelLayout;
-    private offers: MissionOffer[] = [];
+    protected boardSplitEl?: HTMLDivElement;
+    protected boardListEl?: HTMLDivElement;
+    protected boardDetailEl?: HTMLPreElement;
+    protected boardGraphicSlotEl?: HTMLDivElement;
+    protected boardFooterEl?: HTMLDivElement;
+    protected acceptBtn?: HTMLButtonElement;
+    protected refuseBtn?: HTMLButtonElement;
 
-    /** How many offers are posted here, so a caller can hide an empty board. */
+    private offers: MissionOffer[] = [];
     protected get offerCount(): number {
         return this.offers.length;
     }
     private world?: MissionBoardWorld;
     private selectionIndex = -1;
-    private firstVisible = 0;
     private readonly planetId: string;
     private readonly offerLocation: MissionOfferLocation;
     private readonly onInfo?: () => void | Promise<void>;
     private readonly ncbRuntime: NcbRuntime;
-    private readonly acceptButton: Button;
-    private refuseButton?: Button;
     private showing?: Promise<Entity>;
     private refreshGeneration = 0;
     private sessionKey?: string;
@@ -745,129 +658,87 @@ export abstract class MissionBoard extends Menu<Entity> {
         flavorText: string,
         onInfo?: () => void | Promise<void>,
     ) {
-        super(
-            gameData,
-            offerLocation === MissionOfferLocation.Bar
-                ? BAR_LAYOUT.background : MISSION_BBS_LAYOUT.background,
-            controlEvents,
-        );
+        super(gameData, controlEvents, {
+            title: offerLocation === MissionOfferLocation.Bar ? 'The Bar' : 'Mission Computer',
+            subtitle: flavorText || undefined,
+            size: 'lg',
+            testId: offerLocation === MissionOfferLocation.Bar ? 'bar' : 'mission-bbs',
+        });
         this.ncbRuntime = new NcbRuntime(gameData);
-        this.layout = offerLocation === MissionOfferLocation.Bar
-            ? BAR_LAYOUT : MISSION_BBS_LAYOUT;
         this.planetId = planetId;
         this.offerLocation = offerLocation;
         this.onInfo = onInfo;
 
-        this.title = new PIXI.Text({
-            text: offerLocation === MissionOfferLocation.Bar
-                ? 'The Bar' : 'Mission Computer',
-            style: MISSION_FONT.title,
-        });
-        this.date = offerLocation === MissionOfferLocation.MissionComputer
-            ? new PIXI.Text({ text: '', style: MISSION_FONT.title })
-            : undefined;
-        this.flavor = new PIXI.Text({ text: flavorText, style: MISSION_FONT.flavor });
-        this.list = new PIXI.Text({ text: '', style: MISSION_FONT.list });
-        this.detail = new PIXI.Text({ text: '', style: MISSION_FONT.detail });
-        this.status = new PIXI.Text({ text: '', style: MISSION_FONT.status });
-        this.title.style.fontSize = 10;
-        const headerPosition = panelPosition(
-            this.layout, this.layout.header);
-        if (this.date) {
-            const titleSlot = MISSION_BBS_HEADER_TEXT.title;
-            this.title.anchor.x = 0;
-            this.title.position.set(
-                headerPosition.x + titleSlot.x - this.layout.header.x,
-                headerPosition.y + titleSlot.y - this.layout.header.y,
-            );
-            this.date.anchor.x = 1;
-            this.date.style.fontSize = 10;
-            const dateSlot = MISSION_BBS_HEADER_TEXT.date;
-            this.date.position.set(
-                headerPosition.x + dateSlot.x - this.layout.header.x
-                    + dateSlot.width,
-                headerPosition.y + dateSlot.y - this.layout.header.y,
-            );
-        } else {
-            this.title.anchor.x = 0.5;
-            this.title.position.set(
-                0, this.layout.header.y - this.layout.height / 2);
-        }
-        this.flavor.visible = false;
-        const listPosition = panelPosition(this.layout, this.layout.list);
-        this.list.position.set(listPosition.x, listPosition.y);
-        this.list.style.wordWrapWidth = this.layout.list.width - 4;
-        if (this.layout.detail) {
-            const detailPosition = panelPosition(
-                this.layout, this.layout.detail);
-            this.detail.position.set(detailPosition.x, detailPosition.y);
-            this.detail.style.wordWrapWidth = this.layout.detail.width - 4;
-            this.status.position.set(
-                detailPosition.x,
-                detailPosition.y + this.layout.detail.height - STATUS_HEIGHT);
-            this.status.style.wordWrapWidth = this.layout.detail.width - 4;
-        } else {
-            // A single-pane board (the bar) has nowhere to put a detail
-            // column, so the status line sits at the foot of the one pane.
-            this.detail.visible = false;
-            this.status.position.set(
-                listPosition.x,
-                listPosition.y + this.layout.list.height - STATUS_HEIGHT);
-            this.status.style.wordWrapWidth = this.layout.list.width - 4;
-        }
-
-        const footerY = this.layout.footerY - this.layout.height / 2;
-        const buttonStart = -this.layout.width / 2 + 8;
-        const buttonGap = this.layout === BAR_LAYOUT ? 64 : 120;
-        const accept = new Button(
-            gameData, 'Accept', 35, { x: buttonStart, y: footerY });
-        this.acceptButton = accept;
-        const refuse = new Button(
-            gameData, 'Refuse', 35, { x: buttonStart + buttonGap, y: footerY });
-        this.refuseButton = refuse;
-        const info = new Button(
-            gameData, 'Info', 30, { x: buttonStart + buttonGap * 2, y: footerY });
-        const done = new Button(
-            gameData, 'Done', 30, {
-                x: buttonStart + buttonGap * 3 - 5, y: footerY,
-            });
-        this.addButtons({ accept, refuse, info, done });
-        accept.click.subscribe(() => this.acceptSelected());
-        refuse.click.subscribe(() => this.refuseSelected());
-        info.click.subscribe(() => this.onInfo?.());
-        done.click.subscribe(this.done.bind(this));
-
-        this.container.addChild(this.title);
-        if (this.date) {
-            this.container.addChild(this.date);
-        }
-        this.container.addChild(this.flavor, this.briefingGraphic);
-        addViewportMask(
-            this.container, this.list, this.layout, this.layout.list);
-        if (this.layout.detail) {
-            addViewportMask(
-                this.container, this.detail, this.layout, this.layout.detail);
-            addViewportMask(
-                this.container, this.status, this.layout, this.layout.detail);
-        } else {
-            addViewportMask(
-                this.container, this.status, this.layout, this.layout.list);
-        }
+        this.buildBoardDom();
         this.controls = new MenuControls(controlEvents, {
             up: () => this.moveSelection(-1),
             down: () => this.moveSelection(1),
             buy: () => this.acceptSelected(),
             missions: () => this.onInfo?.(),
-            depart: this.done.bind(this),
+            depart: () => this.done(),
         });
+    }
+
+    private buildBoardDom(): void {
+        if (!this.bodyEl || !this.footerEl) return;
+        this.boardListEl = el('div', { className: 'nova-ui-field nova-ui-list' });
+        this.boardGraphicSlotEl = el('div');
+        this.boardDetailEl = el('pre', { className: 'nova-ui-pre nova-ui-brief-text nova-ui-scroll' });
+        const detailWrap = el('div', { className: 'nova-ui-field nova-ui-detail-pane' },
+            el('div', { className: 'nova-ui-brief-layout' },
+                this.boardDetailEl,
+                this.boardGraphicSlotEl,
+            ),
+        );
+        this.boardSplitEl = el('div', { className: 'nova-ui-split' },
+            this.boardListEl,
+            detailWrap,
+        );
+        this.bodyEl.append(this.boardSplitEl);
+
+        this.acceptBtn = makeUiButton('Accept', {
+            testId: 'mission-accept',
+            onClick: () => this.acceptSelected(),
+        });
+        this.refuseBtn = makeUiButton('Refuse', {
+            variant: 'secondary',
+            testId: 'mission-refuse',
+            onClick: () => this.refuseSelected(),
+        });
+        const infoBtn = makeUiButton('Active Log', {
+            variant: 'secondary',
+            testId: 'mission-info-btn',
+            onClick: () => void this.onInfo?.(),
+        });
+        const doneBtn = makeUiButton('Done', {
+            variant: 'secondary',
+            testId: 'mission-done',
+            onClick: () => this.done(),
+        });
+        doneBtn.dataset.autofocus = 'true';
+        this.boardFooterEl = el('div', { className: 'nova-ui-footer' });
+        this.boardFooterEl.style.padding = '0';
+        this.boardFooterEl.style.border = 'none';
+        this.boardFooterEl.style.background = 'transparent';
+        this.boardFooterEl.style.width = '100%';
+        this.boardFooterEl.append(
+            this.acceptBtn,
+            this.refuseBtn,
+            infoBtn,
+            el('div', { className: 'nova-ui-footer-spacer' }),
+            doneBtn,
+        );
+        this.footerEl.append(this.boardFooterEl);
+    }
+
+    protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
+        if (event.key === 'ArrowUp') { this.moveSelection(-1); return true; }
+        if (event.key === 'ArrowDown') { this.moveSelection(1); return true; }
+        return false;
     }
 
     override async show(input: Entity): Promise<Entity> {
         if (this.showing) {
-            // A previous show() is still pending. Its container may have been
-            // hidden while another dialog was on top, so make this board
-            // visible and interactive again instead of handing back a promise
-            // nothing can close.
             this.container.visible = true;
             this.resumeControls();
             return this.showing;
@@ -887,8 +758,8 @@ export abstract class MissionBoard extends Menu<Entity> {
         await this.buildPromise;
         this.setInput(input);
         const state = input.components.get(PlayerStateComponent);
-        if (this.date) {
-            this.date.text = state ? formatGameDate(state.gameDate) : '';
+        if (this.offerLocation === MissionOfferLocation.MissionComputer) {
+            this.setHeaderMeta(state ? formatGameDate(state.gameDate) : '');
         }
         const nextSessionKey = state
             ? `${this.planetId}:${state.currentSystem}:${state.gameDate}`
@@ -898,15 +769,18 @@ export abstract class MissionBoard extends Menu<Entity> {
             this.loading = true;
             this.offers = [];
             this.selectionIndex = -1;
-            this.firstVisible = 0;
-            this.list.text = 'Loading mission postings…';
-            this.detail.text = '';
-            this.status.text = '';
-            this.acceptButton.state = 'grey';
+            if (this.boardListEl) {
+                this.boardListEl.replaceChildren(el('p', { className: 'nova-ui-pre', textContent: 'Loading mission postings…' }));
+            }
+            if (this.boardDetailEl) this.boardDetailEl.textContent = '';
+            this.setStatus('');
+            if (this.acceptBtn) this.acceptBtn.disabled = true;
         } else if (this.loading) {
-            this.list.text = 'Loading mission postings…';
-            this.detail.text = '';
-            this.status.text = '';
+            if (this.boardListEl) {
+                this.boardListEl.replaceChildren(el('p', { className: 'nova-ui-pre', textContent: 'Loading mission postings…' }));
+            }
+            if (this.boardDetailEl) this.boardDetailEl.textContent = '';
+            this.setStatus('');
         } else {
             this.render();
         }
@@ -917,34 +791,40 @@ export abstract class MissionBoard extends Menu<Entity> {
                 console.error('Unable to load mission postings', error);
                 this.loading = false;
                 this.offers = [];
-                this.list.text = 'Mission postings are temporarily unavailable.';
-                this.detail.text = '';
-                this.status.text = '';
+                if (this.boardListEl) {
+                    this.boardListEl.replaceChildren(el('p', {
+                        className: 'nova-ui-pre',
+                        textContent: 'Mission postings are temporarily unavailable.',
+                    }));
+                }
+                if (this.boardDetailEl) this.boardDetailEl.textContent = '';
+                this.setStatus('');
+                this.onOffersUpdated();
             });
         }
         return result;
     }
 
+    protected onOffersUpdated(): void {}
+
     private async refreshOffers(statusOverride?: string) {
         const generation = ++this.refreshGeneration;
-        const shipId = this.input.components
-            .get(PlayerStateComponent)?.shipId;
+        const shipId = this.input.components.get(PlayerStateComponent)?.shipId;
         if (shipId === undefined) {
             this.offers = [];
             this.loading = false;
             this.render();
+            this.onOffersUpdated();
             return;
         }
         const ship = await this.syncCargoCapacity(shipId);
         this.shipTypeName = ship.name;
-        // Copied once the capacity is written, because the awaits below let
-        // the world step, which revokes the component draft.
-        const state = plainSnapshot(
-            this.input.components.get(PlayerStateComponent));
+        const state = plainSnapshot(this.input.components.get(PlayerStateComponent));
         if (!state) {
             this.offers = [];
             this.loading = false;
             this.render();
+            this.onOffersUpdated();
             return;
         }
         if (isConquestMode(state)) {
@@ -952,12 +832,11 @@ export abstract class MissionBoard extends Menu<Entity> {
                 this.offers = [];
                 this.loading = false;
                 this.render();
+                this.onOffersUpdated();
                 return;
             }
             const fullWorld = await loadMissionWorld(this.gameData);
-            if (generation !== this.refreshGeneration) {
-                return;
-            }
+            if (generation !== this.refreshGeneration) return;
             const world = liveMissionWorld(fullWorld, state.missionBits);
             this.world = world;
             const faction = conquestFactionFromGovt(playerConquestFaction(state));
@@ -977,26 +856,21 @@ export abstract class MissionBoard extends Menu<Entity> {
                 available: true,
             }));
             this.selectionIndex = this.offers.length > 0 ? 0 : -1;
-            this.firstVisible = 0;
             this.loading = false;
             this.render();
-            if (statusOverride) {
-                this.status.text = statusOverride;
-            }
+            this.onOffersUpdated();
+            if (statusOverride) this.setStatus(statusOverride);
             return;
         }
-        const outfits = plainSnapshot(
-            this.input.components.get(OutfitsStateComponent));
-        const playerShipAI = this.input.components
-            .get(ShipDataComponent)?.inherentAI;
+
+        const outfits = plainSnapshot(this.input.components.get(OutfitsStateComponent));
+        const playerShipAI = this.input.components.get(ShipDataComponent)?.inherentAI;
         const [fullWorld, missions, contribute] = await Promise.all([
             loadMissionWorld(this.gameData),
             loadMissionCatalog(this.gameData),
             contributeForPlayer(this.gameData, state, outfits),
         ]);
-        if (generation !== this.refreshGeneration) {
-            return;
-        }
+        if (generation !== this.refreshGeneration) return;
         const world = liveMissionWorld(fullWorld, state.missionBits);
         this.world = world;
         const currentSystem = world.systems.find(system =>
@@ -1028,24 +902,22 @@ export abstract class MissionBoard extends Menu<Entity> {
             .map(sourceMission => {
                 const mission = preparedMission(sourceMission, offerSeed);
                 return {
-                mission,
-                resolved: resolveMissionDestinations(state, mission, {
-                    initialPlanetId: this.planetId,
-                    planets: world.planets,
-                    systems: world.systems,
-                    governments: world.governments,
-                    initialSystemId: state.currentSystem,
-                    currentSystemId: state.currentSystem,
-                    random: seededRandom(`${offerSeed}:${mission.id}:destination`),
-                }),
-                available: mission.cargoType < 0 || mission.cargoQty === -1
-                    || mission.cargoQty <= getFreeSpace(state),
-            };
+                    mission,
+                    resolved: resolveMissionDestinations(state, mission, {
+                        initialPlanetId: this.planetId,
+                        planets: world.planets,
+                        systems: world.systems,
+                        governments: world.governments,
+                        initialSystemId: state.currentSystem,
+                        currentSystemId: state.currentSystem,
+                        random: seededRandom(`${offerSeed}:${mission.id}:destination`),
+                    }),
+                    available: mission.cargoType < 0 || mission.cargoQty === -1
+                        || mission.cargoQty <= getFreeSpace(state),
+                };
             })
-            .filter((offer): offer is MissionOffer =>
-                offer.resolved !== undefined);
-        const proceduralOffers: MissionOffer[] = this.offerLocation
-            === MissionOfferLocation.MissionComputer
+            .filter((offer): offer is MissionOffer => offer.resolved !== undefined);
+        const proceduralOffers: MissionOffer[] = this.offerLocation === MissionOfferLocation.MissionComputer
             ? generateProceduralMissions({
                 currentSystemId: state.currentSystem,
                 currentPlanetId: this.planetId,
@@ -1072,23 +944,14 @@ export abstract class MissionBoard extends Menu<Entity> {
                 available: offer.available,
             }))
             : [];
-        // Present retail and story missions at the top, followed by
-        // available procedural contracts (deliveries, bounties, ferry).
         this.offers = [...resourceOffers, ...proceduralOffers];
         this.selectionIndex = this.offers.length > 0 ? 0 : -1;
-        this.firstVisible = 0;
         this.loading = false;
         this.render();
-        if (statusOverride) {
-            this.status.text = statusOverride;
-        }
+        this.onOffersUpdated();
+        if (statusOverride) this.setStatus(statusOverride);
     }
 
-    /**
-     * Capacity is written to the component as it stands after the await,
-     * because loading ship data lets the world step: a draft read beforehand
-     * is revoked by then, and writing to a copy would drop the change.
-     */
     private async syncCargoCapacity(
         shipId: string,
     ): Promise<{ name?: string, inherentGovt?: number }> {
@@ -1114,23 +977,12 @@ export abstract class MissionBoard extends Menu<Entity> {
                 inherentGovt: ship.inherentGovt,
             };
         } catch {
-            // The persisted fallback capacity remains usable for old data
-            // providers which do not expose ship cargo fields.
             return {};
         }
     }
 
-    /** Vertical room the status line needs at the foot of a pane. */
-    private get listTextHeight(): number {
-        return this.layout.detail
-            ? this.layout.list.height
-            : this.layout.list.height - STATUS_HEIGHT;
-    }
-
     private moveSelection(delta: number) {
-        if (this.offers.length === 0) {
-            return;
-        }
+        if (this.offers.length === 0) return;
         this.selectionIndex = Math.max(
             0,
             Math.min(this.offers.length - 1, this.selectionIndex + delta),
@@ -1153,125 +1005,81 @@ export abstract class MissionBoard extends Menu<Entity> {
         };
     }
 
-    /** Trims text that would spill past the bottom of the list pane. */
-    private fitToListPane(text: string): string {
-        const heights = text.split('\n').map(line => PIXI.CanvasTextMetrics
-            .measureText(line || ' ', this.list.style).height);
-        return fitLinesToHeight(text, heights, this.listTextHeight);
-    }
-
     private render() {
-        for (const child of this.briefingGraphic.removeChildren()) {
-            child.destroy();
-        }
-        const state = this.input.components.get(PlayerStateComponent);
-        if (this.date) {
-            this.date.text = state ? formatGameDate(state.gameDate) : '';
+        if (this.boardGraphicSlotEl) this.boardGraphicSlotEl.replaceChildren();
+        const state = this.input?.components.get(PlayerStateComponent);
+        if (this.offerLocation === MissionOfferLocation.MissionComputer) {
+            this.setHeaderMeta(state ? formatGameDate(state.gameDate) : '');
         }
         if (this.offers.length === 0 || this.selectionIndex < 0) {
-            this.list.text = 'No missions are available here.';
-            this.detail.text = '';
-            this.status.text = '';
-            this.acceptButton.state = 'grey';
-            // Info stays live because it opens the mission log, which is
-            // useful with nothing on offer.
-            if (this.refuseButton) {
-                this.refuseButton.state = 'grey';
+            if (this.boardListEl && isDomAvailable()) {
+                this.boardListEl.replaceChildren(el('p', {
+                    className: 'nova-ui-pre',
+                    textContent: 'No missions are available here.',
+                }));
             }
+            if (this.boardDetailEl) this.boardDetailEl.textContent = '';
+            this.setStatus('');
+            if (this.acceptBtn) this.acceptBtn.disabled = true;
+            if (this.refuseBtn) this.refuseBtn.disabled = true;
             return;
         }
-        if (this.refuseButton) {
-            this.refuseButton.state = 'normal';
-        }
+        if (this.refuseBtn) this.refuseBtn.disabled = false;
         const world = this.world;
-        if (!world) {
-            return;
-        }
+        if (!world) return;
+
         const valuesFor = (offer: MissionOffer) => ({
             ...missionValues(
                 offer.mission, this.planetId, world, state?.gameDate ?? 0,
                 offer.resolved, state),
             shipType: this.shipTypeName ?? state?.shipId,
         });
-        const rows = this.offers.map((candidate, index) => {
-            const values = valuesFor(candidate);
-            const name = formatVisibleMissionText(
-                candidate.mission.name, values);
-            const summary = formatVisibleMissionText(
-                firstBriefLine(candidate.mission), values);
-            const body = this.layout === BAR_LAYOUT
-                ? `${name}: ${summary}` : name;
-            return `${index === this.selectionIndex ? '▶ ' : '  '}${
-                candidate.available ? '' : '[NO ROOM] '}${body}`;
-        });
-        const heights = rows.map(row => Math.max(
-            14,
-            PIXI.CanvasTextMetrics.measureText(row, this.list.style).height + 3));
+
+        if (this.boardListEl && isDomAvailable()) {
+            this.boardListEl.replaceChildren(...this.offers.map((candidate, idx) => {
+                const isSelected = idx === this.selectionIndex;
+                const name = formatVisibleMissionText(candidate.mission.name, valuesFor(candidate));
+                const classes = ['nova-ui-list-item'];
+                if (isSelected) classes.push('is-selected');
+                if (!candidate.available) classes.push('is-unavailable');
+                const item = el('button', {
+                    type: 'button',
+                    className: classes.join(' '),
+                    textContent: `${candidate.available ? '' : '[NO ROOM] '}${name}`,
+                });
+                item.addEventListener('click', () => {
+                    this.selectionIndex = idx;
+                    this.render();
+                });
+                return item;
+            }));
+        }
+
         const offer = this.offers[this.selectionIndex];
-        if (!offer) {
-            return;
-        }
-        if (this.layout.detail) {
-            const page = selectionPage(
-                heights, this.selectionIndex, this.firstVisible,
-                this.listTextHeight);
-            this.firstVisible = page.start;
-            this.list.text = rows.slice(page.start, page.end).join('\n');
-        } else {
-            this.firstVisible = this.selectionIndex;
-            this.list.text = this.fitToListPane(barOfferView(
-                {
-                    name: formatVisibleMissionText(
-                        offer.mission.name, valuesFor(offer)),
-                    text: formatVisibleMissionText(
-                        missionOfferDisplayText(offer.mission),
-                        valuesFor(offer)),
-                },
-                this.selectionIndex,
-                this.offers.length,
-            ));
-        }
-        this.acceptButton.state = offer.available ? 'normal' : 'grey';
+        if (!offer) return;
+
+        if (this.acceptBtn) this.acceptBtn.disabled = !offer.available;
         const values = valuesFor(offer);
         const detailText = formatVisibleMissionText(
             missionOfferDisplayText(offer.mission),
             values,
         );
-        this.status.text = `Payment: ${offer.mission.payVal > 0
-            ? `${offer.mission.payVal.toLocaleString()} cr` : 'none'}`
-            + (offer.mission.cargo ? `  Cargo: ${offer.mission.cargo}` : '');
-        if (this.layout.detail) {
-            const availableHeight = this.layout.detail.height - STATUS_HEIGHT - 4;
-            const heights = detailText.split('\n').map(line => PIXI.CanvasTextMetrics
-                .measureText(line || ' ', this.detail.style).height);
-            this.detail.text = fitLinesToHeight(detailText, heights, availableHeight);
-        } else {
-            this.detail.text = detailText;
+        if (this.boardDetailEl) {
+            this.boardDetailEl.textContent = detailText;
         }
+        this.setStatus(
+            `Payment: ${offer.mission.payVal > 0
+                ? `${offer.mission.payVal.toLocaleString()} cr` : 'none'}`
+            + (offer.mission.cargo ? `   ·   Cargo: ${offer.mission.cargo}` : ''),
+        );
 
-        if (offer.mission.briefGraphic && offer.mission.briefGraphic > 0) {
-            try {
-                const sprite = this.gameData.spriteFromPict(resourceId(offer.mission.briefGraphic));
-                sprite.anchor.set(1, 0);
-                const maxWidth = 90;
-                const maxHeight = 60;
-                const scale = Math.min(
-                    maxWidth / (sprite.width || maxWidth),
-                    maxHeight / (sprite.height || maxHeight),
-                    1,
-                );
-                sprite.scale.set(scale);
-                if (this.layout.detail) {
-                    const pos = panelPosition(this.layout, {
-                        x: this.layout.detail.x + this.layout.detail.width,
-                        y: this.layout.detail.y,
-                    });
-                    sprite.position.set(pos.x, pos.y);
-                }
-                this.briefingGraphic.addChild(sprite);
-            } catch {
-                // Ignore missing graphic
-            }
+        if (offer.mission.briefGraphic && offer.mission.briefGraphic > 0 && this.boardGraphicSlotEl) {
+            const img = makeArtImage(
+                resourceId(offer.mission.briefGraphic),
+                offer.mission.name,
+                'nova-ui-brief-graphic',
+            );
+            if (img) this.boardGraphicSlotEl.append(img);
         }
     }
 
@@ -1280,7 +1088,7 @@ export abstract class MissionBoard extends Menu<Entity> {
         const state = this.input.components.get(PlayerStateComponent);
         if (!offer || !state || !offer.available) {
             if (offer && !offer.available) {
-                this.status.text = 'This mission needs more cargo space.';
+                this.setStatus('This mission needs more cargo space.', 'error');
             }
             return;
         }
@@ -1289,22 +1097,19 @@ export abstract class MissionBoard extends Menu<Entity> {
         ncb.onStartMission = (missionId: number) => {
             const target = this.offers.find(candidate =>
                 sameId(candidate.mission.id, missionId));
-            if (!target || !target.available) {
-                return;
-            }
+            if (!target || !target.available) return;
             acceptMission(state, target.mission, {
                 ...this.destinationOptions(state, target.resolved),
                 ncb: this.ncbRuntime.setContext(this.input, state),
             });
             this.onUpdateShip?.(this.input);
         };
-        const accepted = acceptMission(
-            state, offer.mission, {
-                ...this.destinationOptions(state, offer.resolved),
-                ncb,
-            });
+        const accepted = acceptMission(state, offer.mission, {
+            ...this.destinationOptions(state, offer.resolved),
+            ncb,
+        });
         if (!accepted) {
-            this.status.text = 'This mission cannot be accepted.';
+            this.setStatus('This mission cannot be accepted.', 'error');
             return;
         }
         void startPendingNcbMissions(this.gameData, state, {
@@ -1320,31 +1125,29 @@ export abstract class MissionBoard extends Menu<Entity> {
             this.input.components.set(OutfitsStateComponent, ncb.outfits);
         }
         this.onUpdateShip?.(this.input);
-        this.offers = this.offers.filter(entry =>
-            entry.mission.id !== offer.mission.id);
+        this.offers = this.offers.filter(entry => entry.mission.id !== offer.mission.id);
         const freeSpace = getFreeSpace(state);
         for (const entry of this.offers) {
             entry.available = entry.mission.cargoType < 0
                 || entry.mission.cargoQty === -1
                 || entry.mission.cargoQty <= freeSpace;
         }
-        this.selectionIndex = Math.min(
-            this.selectionIndex, this.offers.length - 1);
+        this.selectionIndex = Math.min(this.selectionIndex, this.offers.length - 1);
         this.render();
-        this.status.text = `Mission accepted: ${formatVisibleMissionText(
-            offer.mission.name,
-            missionValues(
-                offer.mission, this.planetId, this.world!,
-                state.gameDate, offer.resolved, state),
-        )}`;
+        this.onOffersUpdated();
+        this.setStatus(
+            `Mission accepted: ${formatVisibleMissionText(
+                offer.mission.name,
+                missionValues(offer.mission, this.planetId, this.world!, state.gameDate, offer.resolved, state),
+            )}`,
+            'success',
+        );
     }
 
     private refuseSelected() {
         const offer = this.offers[this.selectionIndex];
         const state = this.input.components.get(PlayerStateComponent);
-        if (!offer || !state) {
-            return;
-        }
+        if (!offer || !state) return;
         const ncb = this.ncbRuntime.setContext(this.input, state);
         refuseMission(state, offer.mission, undefined, ncb);
         void startPendingNcbMissions(this.gameData, state, {
@@ -1360,23 +1163,20 @@ export abstract class MissionBoard extends Menu<Entity> {
             this.input.components.set(OutfitsStateComponent, ncb.outfits);
         }
         this.onUpdateShip?.(this.input);
-        this.offers = this.offers.filter(entry =>
-            entry.mission.id !== offer.mission.id);
+        this.offers = this.offers.filter(entry => entry.mission.id !== offer.mission.id);
         const freeSpace = getFreeSpace(state);
         for (const entry of this.offers) {
             entry.available = entry.mission.cargoType < 0
                 || entry.mission.cargoQty === -1
                 || entry.mission.cargoQty <= freeSpace;
         }
-        this.selectionIndex = Math.min(
-            this.selectionIndex, this.offers.length - 1);
+        this.selectionIndex = Math.min(this.selectionIndex, this.offers.length - 1);
         this.render();
-        this.status.text = formatVisibleMissionText(
+        this.onOffersUpdated();
+        this.setStatus(formatVisibleMissionText(
             offer.mission.refuseText || 'Mission refused.',
-            missionValues(
-                offer.mission, this.planetId, this.world!, state.gameDate,
-                offer.resolved, state),
-        );
+            missionValues(offer.mission, this.planetId, this.world!, state.gameDate, offer.resolved, state),
+        ));
     }
 }
 
@@ -1392,7 +1192,7 @@ export class MissionBbs extends MissionBoard {
             planetId,
             controlEvents,
             MissionOfferLocation.MissionComputer,
-            'The mission computer lists contracts currently posted by local employers.',
+            'Contracts currently posted by local employers',
             onInfo,
         );
     }
@@ -1469,20 +1269,12 @@ export async function getConcourseMissionOffers(
             currentSystemId: state.currentSystem,
             random: seededRandom(`${offerSeed}:${mission.id}:destination`),
         });
-        if (!resolved) {
-            continue;
-        }
-        const values = missionValues(
-            mission, planetId, world, state.gameDate, resolved, state);
+        if (!resolved) continue;
+        const values = missionValues(mission, planetId, world, state.gameDate, resolved, state);
         const title = formatVisibleMissionText(mission.name, values) || 'Special Assignment';
         const rawText = mission.offerText || mission.briefText || 'You are approached with a special assignment.';
         const displayText = formatVisibleMissionText(rawText, values);
-        resourceOffers.push({
-            mission,
-            resolved,
-            title,
-            displayText,
-        });
+        resourceOffers.push({ mission, resolved, title, displayText });
     }
 
     const currentSystemId = state.currentSystem;
@@ -1500,13 +1292,7 @@ export async function getConcourseMissionOffers(
 }
 
 export interface ShipboardOfferOptions {
-    /**
-     * Only consider this mïsn: a përs ship's LinkMission. AvailStel does not
-     * apply to a ship offer (the offer comes from the ship, wherever it is),
-     * so it is ignored for this mission.
-     */
     missionId?: string;
-    /** Seeds AvailRandom and destinations, e.g. per hailed ship. */
     seed?: string;
 }
 
@@ -1550,8 +1336,6 @@ export async function getShipboardMissionOffers(
         const linked = [...missions.values()].find(mission =>
             sameId(mission.id, options.missionId!));
         missionIds = linked ? [linked.id] : [];
-        // AvailStel -1 only asks for an inhabited current stellar, which a
-        // ship in space does not have.
         offerMissions = new Map(linked
             ? [[linked.id, { ...linked, availStel: -1 }]] : []);
         currentPlanet = { ...landedPlanet, inhabited: true };
@@ -1589,20 +1373,13 @@ export async function getShipboardMissionOffers(
             currentSystemId: state.currentSystem,
             random: seededRandom(`${offerSeed}:${mission.id}:destination`),
         });
-        if (!resolved) {
-            continue;
-        }
+        if (!resolved) continue;
         const values = missionValues(
             mission, state.lastLandedPlanet || 'nova:128', world, state.gameDate, resolved, state);
         const title = formatVisibleMissionText(mission.name, values) || 'Shipboard Contract';
         const rawText = mission.offerText || mission.briefText || 'An urgent distress hail comes over the comms.';
         const displayText = formatVisibleMissionText(rawText, values);
-        resourceOffers.push({
-            mission,
-            resolved,
-            title,
-            displayText,
-        });
+        resourceOffers.push({ mission, resolved, title, displayText });
     }
 
     const currentSystemId = state.currentSystem;

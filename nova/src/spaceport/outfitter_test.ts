@@ -1,5 +1,4 @@
 import 'jasmine';
-import * as PIXI from 'pixi.js';
 import { Subject } from 'rxjs';
 import { MockGameData } from 'novadatainterface/MockGameData';
 import { getDefaultOutfitData, OutfitData } from 'novadatainterface/OutfitData';
@@ -8,9 +7,12 @@ import { getDefaultShipData, ShipData } from 'novadatainterface/ShipData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { createInitialPlayerState, PlayerState } from '../nova_plugin/player_state';
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
+import { FakeDomEnv, installFakeDom } from '../ui/dom_test_harness';
+import { domModalManager } from '../ui/dom_modal_manager';
 import { Outfitter } from './outfitter';
 
 describe('Outfitter Conquest buy/sell workflow', () => {
+    let dom: FakeDomEnv;
     let gameData: MockGameData;
     let controlEvents: Subject<ControlEvent>;
     let lightning: ShipData;
@@ -20,22 +22,9 @@ describe('Outfitter Conquest buy/sell workflow', () => {
     let mediumBlaster: OutfitData;
 
     beforeEach(() => {
+        dom = installFakeDom();
         gameData = new MockGameData();
         controlEvents = new Subject<ControlEvent>();
-
-        (gameData as any).spriteFromPict = () => new PIXI.Sprite(PIXI.Texture.EMPTY);
-        (gameData as any).spriteFromPictAsync = async () => new PIXI.Sprite(PIXI.Texture.EMPTY);
-        (gameData as any).textureFromPict = () => PIXI.Texture.EMPTY;
-        (gameData as any).textureFromPictAsync = async () => PIXI.Texture.EMPTY;
-
-        spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({
-            width: 50,
-            height: 12,
-            lines: ['test'],
-            lineHeight: 12,
-            maxLineWidth: 50,
-            fontProperties: { ascent: 10, descent: 2, fontSize: 12 },
-        } as any);
 
         lightning = {
             ...getDefaultShipData(),
@@ -89,8 +78,8 @@ describe('Outfitter Conquest buy/sell workflow', () => {
         };
 
         gameData.data.Ship.map.set(lightning.id, lightning);
-        // Deliberately keep nova:438 out of ids.Outfit or only installed on the ship
-        // to verify installed stock outfits are still loaded and sellable.
+        // Deliberately keep nova:438 out of ids.Outfit to verify installed stock
+        // outfits are still loaded and sellable.
         gameData.data.Outfit.map.set(lightCannon.id, lightCannon);
         gameData.data.Outfit.map.set(irLauncher.id, irLauncher);
         gameData.data.Outfit.map.set(irMissile.id, irMissile);
@@ -103,6 +92,11 @@ describe('Outfitter Conquest buy/sell workflow', () => {
                 Outfit: [mediumBlaster.id, irLauncher.id, irMissile.id],
             }),
         });
+    });
+
+    afterEach(() => {
+        domModalManager.clear();
+        dom.cleanup();
     });
 
     it('sells stock outfits, updates credits/space, buys Medium Blaster, and returns clean OutfitsState without zero entries', async () => {
@@ -130,44 +124,46 @@ describe('Outfitter Conquest buy/sell workflow', () => {
             ['nova:135', { count: 5 }],
         ]);
         const resultPromise = outfitter.show(initialOutfits);
-        // Wait for show() -> refreshGrid() to settle
         await new Promise(resolve => setTimeout(resolve, 20));
 
-        const grid = (outfitter as any).itemGrid;
-        expect(grid).toBeDefined();
+        // Verify tiles rendered into the DOM
+        const blasterTile = dom.body.querySelector('[data-item-id="nova:129"]')!;
+        expect(blasterTile).toBeTruthy();
+        blasterTile.click();
 
         // Trying to buy Medium Blaster with 15,000 cr should fail with feedback
-        expect(grid.selectId('nova:129')).toBe(true);
-        await (outfitter as any).buyOutfit(1);
-        expect((outfitter as any).text.feedback.text).toContain('Not enough credits');
+        await outfitter.buyOutfit(1);
+        expect(outfitter.feedback).toContain('Not enough credits');
 
         // Sell IR Missile Launcher (+5,000 cr -> 20,000 cr, +5t -> 25t free)
-        expect(grid.selectId('nova:134')).toBe(true);
-        await (outfitter as any).sellOutfit(1);
+        expect(outfitter.selectId('nova:134')).toBeTrue();
+        await outfitter.sellOutfit(1);
         expect(playerState.credits).toBe(20000);
-        expect((outfitter as any).getAvailableMass()).toBe(25);
+        expect(outfitter.getAvailableMass()).toBe(25);
 
         // Sell all 3 Light Cannons (+7,500 cr -> 27,500 cr, +6t -> 31t free)
-        expect(grid.selectId('nova:438')).toBe(true);
-        await (outfitter as any).sellOutfit(3);
+        expect(outfitter.selectId('nova:438')).toBeTrue();
+        await outfitter.sellOutfit(3);
         expect(playerState.credits).toBe(27500);
-        expect((outfitter as any).getAvailableMass()).toBe(31);
+        expect(outfitter.getAvailableMass()).toBe(31);
 
         // Buy Medium Blaster (-20,000 cr -> 7,500 cr, -8t -> 23t free)
-        expect(grid.selectId('nova:129')).toBe(true);
-        await (outfitter as any).buyOutfit(1);
+        expect(outfitter.selectId('nova:129')).toBeTrue();
+        await outfitter.buyOutfit(1);
         expect(playerState.credits).toBe(7500);
-        expect((outfitter as any).getAvailableMass()).toBe(23);
-        expect((outfitter as any).text.feedback.text).toBe('');
+        expect(outfitter.getAvailableMass()).toBe(23);
+        expect(outfitter.feedback).toBe('');
 
-        // Close outfitter and inspect returned OutfitsState
-        (outfitter as any).done();
+        // Close outfitter via real DOM Done button and inspect returned OutfitsState
+        const doneBtn = dom.body.querySelector('[data-test-id="outfitter-done"]')!;
+        expect(doneBtn).toBeTruthy();
+        doneBtn.click();
+
         const finalOutfits = await resultPromise;
         expect(finalOutfits.get('nova:129')).toEqual({ count: 1 });
         expect(finalOutfits.get('nova:135')).toEqual({ count: 5 });
-        expect(finalOutfits.has('nova:134')).toBe(false);
-        expect(finalOutfits.has('nova:438')).toBe(false);
-        // Ensure no zero-count pollution
+        expect(finalOutfits.has('nova:134')).toBeFalse();
+        expect(finalOutfits.has('nova:438')).toBeFalse();
         for (const [, val] of finalOutfits) {
             expect(val.count).toBeGreaterThan(0);
         }
@@ -200,19 +196,17 @@ describe('Outfitter Conquest buy/sell workflow', () => {
         const resultPromise = outfitter.show(new Map([['nova:438', { count: 1 }]]));
         await new Promise(resolve => setTimeout(resolve, 20));
 
-        const grid = (outfitter as any).itemGrid;
-        expect(grid.selectId('nova:129')).toBe(true);
-        await (outfitter as any).buyOutfit(1);
-        expect((outfitter as any).text.feedback.text).toContain('No fixed gun mounts available');
+        expect(outfitter.selectId('nova:129')).toBeTrue();
+        await outfitter.buyOutfit(1);
+        expect(outfitter.feedback).toContain('No fixed gun mounts available');
 
-        // Raise maxGuns to 6, keep tight mass (10 - 2 = 8, buy 1 -> 0 left, 2nd should fail on space)
         tightShip.maxGuns = 6;
-        await (outfitter as any).buyOutfit(1);
-        expect((outfitter as any).getAvailableMass()).toBe(0);
-        await (outfitter as any).buyOutfit(1);
-        expect((outfitter as any).text.feedback.text).toContain('Not enough space');
+        await outfitter.buyOutfit(1);
+        expect(outfitter.getAvailableMass()).toBe(0);
+        await outfitter.buyOutfit(1);
+        expect(outfitter.feedback).toContain('Not enough space');
 
-        (outfitter as any).done();
+        dom.dispatchKey('keydown', { key: 'Escape' });
         await resultPromise;
     });
 });
