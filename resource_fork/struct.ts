@@ -52,14 +52,6 @@ const decodeFuncs: {
 type CodeChar = keyof CodeMap;
 //type Code = `${CodeChar | ''}${Code}`
 //type Code<N> = `${CodeChar[]}`;
-
-type TupleToString<T> = T extends [infer First, ...infer Rest]
-    ? First extends string
-    ? `${First}${TupleToString<Rest>}`
-    : never : '';
-
-type Asdf = TupleToString<['foo', 'bar', 'baz']>;
-
 //type CodeString = TupleToString<CodeChar[]>
 //type StructCode = `${'<' | '>'}${CodeString}`;
 

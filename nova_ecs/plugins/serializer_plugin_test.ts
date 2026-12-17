@@ -104,4 +104,22 @@ describe('Serializer Plugin', () => {
         }
         expect(decoded.right).toEqual({ x: 123 });
     });
+
+    it('handles empty entities in Entity.is without throwing', () => {
+        const empty = new Entity('Empty Entity');
+        expect(() => serializer.Entity.is(empty)).not.toThrow();
+        expect(serializer.Entity.is(empty)).toBeTrue();
+
+        const invalid = { components: new Map<unknown, unknown>([['not-a-component', 123]]) };
+        expect(serializer.Entity.is(invalid)).toBeFalse();
+
+        const encoded = serializer.encode(empty);
+        const decoded = serializer.decode(encoded);
+        if (isLeft(decoded)) {
+            fail('Expected empty entity to decode successfully');
+            return;
+        }
+        expect(decoded.right.name).toEqual('Empty Entity');
+        expect(decoded.right.components.size).toBe(0);
+    });
 });

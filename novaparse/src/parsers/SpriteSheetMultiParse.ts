@@ -20,7 +20,7 @@ class DimensionError extends Error { };
 
 function getWH(frames: Array<PNG>): { singleFrameWidth: number, singleFrameHeight: number, fullPixelWidth: number, fullPixelHeight: number } {
     var singleFrameWidth = frames[0].width;
-    var singleFrameHeight = frames[0].width;
+    var singleFrameHeight = frames[0].height;
 
     var fullPixelWidth: number = Math.min(SHEET_LOOP, frames.length) * singleFrameWidth;
     var fullPixelHeight: number = Math.ceil(frames.length / SHEET_LOOP) * singleFrameHeight;

@@ -36,7 +36,7 @@ export class Serializer {
             (u as Entity).components instanceof Map &&
             [...(u as Entity).components.keys()]
                 .map(k => k instanceof Component)
-                .reduce((a, b) => a && b),
+                .reduce((a, b) => a && b, true),
 
         // Decode / deserialize entities.
         (i, context): Either<Errors, Entity> => {

@@ -5,6 +5,7 @@ import { Component, UnknownComponent } from "./component";
 import { Entity } from "./entity";
 import { EcsEvent } from "./events";
 import { Resource, UnknownResource } from "./resource";
+import { ReadonlyResourceMap } from "./resource_map";
 
 const querySymbol = Symbol('Query');
 
@@ -68,6 +69,7 @@ export class Query<QueryArgs extends readonly ArgTypes[]
     readonly allResources: ReadonlySet<UnknownResource> | null;
     readonly hasEventArg: boolean;
     readonly queries: Query[];
+    readonly hasModifierQueries: boolean;
     readonly componentsBinSet: BinSet<UnknownComponent>;
     /**
      * Optional component whose non-undefined presence excludes an entity from
@@ -80,7 +82,7 @@ export class Query<QueryArgs extends readonly ArgTypes[]
      * Optional O(1) predicate indicating pending deferred work (e.g. AsyncSystem
      * patches) that must bypass `stepExcludeComponent` until flushed.
      */
-    stepHasPendingWork?: () => boolean;
+    stepHasPendingWork?: (resources: ReadonlyResourceMap) => boolean;
 
     constructor(readonly args: QueryArgs, readonly name?: string) {
         const modifiers = args.filter(arg => arg instanceof ArgModifier) as UnknownArgModifier[];
@@ -161,8 +163,30 @@ export class Query<QueryArgs extends readonly ArgTypes[]
         this.allResources = allResources;
         this.hasEventArg = hasEventArg;
 
-        this.queries = [...(this.args.filter(
-            (a): a is Query => (a instanceof Query)))];
+        const nestedQueries = new Set<Query>();
+        let hasModifierQueries = false;
+        const collectArgQueries = (arg: ArgTypes, inModifier: boolean) => {
+            if (arg instanceof Query) {
+                nestedQueries.add(arg);
+                if (inModifier) {
+                    hasModifierQueries = true;
+                }
+            } else if (arg instanceof ArgModifier) {
+                const modifier = arg as UnknownArgModifier;
+                if (modifier.optionalValue !== undefined) {
+                    collectArgQueries(modifier.optionalValue, true);
+                } else {
+                    for (const subArg of modifier.query.args) {
+                        collectArgQueries(subArg, true);
+                    }
+                }
+            }
+        };
+        for (const arg of this.args) {
+            collectArgQueries(arg, false);
+        }
+        this.queries = [...nestedQueries];
+        this.hasModifierQueries = hasModifierQueries;
 
         this.componentsBinSet = BinSetC.of(this.components);
     }

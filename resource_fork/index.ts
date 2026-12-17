@@ -24,23 +24,6 @@ interface RezOffset {
     size: number,
 }
 
-interface RezMapHeader {
-    numTypes: number,
-}
-
-interface RezTypeInfo {
-    resType: string,
-    offset: number,
-    quantity: number,
-}
-
-interface RezResourceInfo {
-    index: number,
-    resType: string,
-    id: number,
-    name: string;
-}
-
 /**
  * Read a rez file and return a resource fork dataview
  *
@@ -51,7 +34,7 @@ export function readRez(dataView: DataView): ResourceMap {
     const [[h1, h2, h3, h4, version], newPos] = unpack('<ccccII', dataView);
     pos = newPos;
     const header = h1 + h2 + h3 + h4;
-    if (version !== 1 && header !== 'BRGR') {
+    if (version !== 1 || header !== 'BRGR') {
         throw new Error('Invalid rez format');
     }
 
@@ -77,19 +60,8 @@ export function readRez(dataView: DataView): ResourceMap {
 
     const resources: ResourceMap = {};
     pos += 12 * numTypes; // Skip the RezTypeInfo map since we don't need it
-    // const resourceTypes: RezTypeInfo[] = []
-    // for (let i = 0; i < numTypes; i++) {
-    //     const res = unpack('>BBBBII', dataView, pos);
-    //     pos = res[1];
-    //     const [c1, c2, c3, c4, offset, quantity] = res[0];
-    //     const resType = decode_macroman([c1, c2, c3, c4]);
-    //     resourceTypes.push({resType, offset, quantity});
-    // }
     
-    const resourceInfos: RezResourceInfo[] = [];
     for (let i = 0; i < numResources; i++) {
-        //let [index, id]: [number, number];
-        //let [resType, name]: [string, string];
         const [[index, c1, c2, c3, c4, id], newPos] = unpack('>IBBBBH', dataView, pos);
         pos = newPos;
         const resType = decode_macroman([c1, c2, c3, c4]);
@@ -106,7 +78,6 @@ export function readRez(dataView: DataView): ResourceMap {
             nameList.push(val);
         }
         const name = decode_macroman(nameList);
-        resourceInfos.push({id, index, name, resType});
 
         if (!resources.hasOwnProperty(resType)) {
             resources[resType] = {};
@@ -146,7 +117,7 @@ async function readResourceFork(p: string, readResourceFork = true): Promise<Res
         o_map !== dataView.getUint32(o_map + 4) ||
         l_data !== dataView.getUint32(o_map + 8) ||
         l_map !== dataView.getUint32(o_map + 12)) {
-        throw ("Not a valid resourceFork file");
+        throw new Error("Not a valid resourceFork file");
     }
 
     // Get resource map
@@ -183,9 +154,9 @@ async function readResourceFork(p: string, readResourceFork = true): Promise<Res
 
 
         if (resources.hasOwnProperty(resource_type)) {
-            throw Error("Duplicate resource type " + resource_type);
+            throw new Error("Duplicate resource type " + resource_type);
         }
-        resources[resource_type] = [];
+        resources[resource_type] = {};
 
         for (let j = 0; j < quantity; j++) {
             const resType = resource_type;
@@ -225,6 +196,10 @@ async function readResourceFork(p: string, readResourceFork = true): Promise<Res
 }
 
 
+export function bufferToArrayBuffer(data: Buffer): ArrayBuffer {
+    return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+}
+
 function readFile(filePath: string): Promise<ArrayBuffer> {
     return new Promise((fulfill, reject) => {
         fs.readFile(filePath, function(err, data) {
@@ -232,7 +207,7 @@ function readFile(filePath: string): Promise<ArrayBuffer> {
                 reject(err);
                 return;
             }
-            fulfill(data.buffer);
+            fulfill(bufferToArrayBuffer(data));
         });
     });
 }

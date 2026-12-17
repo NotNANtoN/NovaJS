@@ -1,5 +1,6 @@
 import { AsyncSystemResource } from './async_system';
-import { ProvideAsync } from "./provide_async";
+import { ProvideAsync, ProvideAsyncPlugin } from "./provide_async";
+import { ProvidePlugin } from './provide';
 import { createDraft, finishDraft } from 'immer';
 import { World } from './world';
 import { Component } from './component';
@@ -426,5 +427,10 @@ describe('ProvideAsync', () => {
         // Not ['hello', 5] since 123 was provided while the provider was running.
         expect(wordLengths).toEqual([['hello', 123]]);
         expect(entity.components.get(FOO_COMPONENT)?.x).toEqual(123);
+    });
+
+    it('exposes ProvideAsyncPlugin with a distinct plugin name', () => {
+        expect(ProvideAsyncPlugin.name).toEqual('ProvideAsyncPlugin');
+        expect(ProvideAsyncPlugin.name).not.toEqual(ProvidePlugin.name);
     });
 });

@@ -1,7 +1,7 @@
 import { isDraft, original } from "immer";
 import { unwrapDraftsDeep } from "./draft_snapshot";
 import { ArgsToData, ArgTypes, GetEntity, GetWorld, UUID } from "./arg_types";
-import { AsyncSystem } from "./async_system";
+import { AsyncSystem, AsyncSystemResource } from "./async_system";
 import { Component } from "./component";
 import { DeleteEvent, StepEvent } from "./events";
 import { Optional } from "./optional";
@@ -109,7 +109,8 @@ export function ProvideAsync<Data, Args extends readonly ArgTypes[]>({ name, pro
         }
     });
     system.query.stepExcludeComponent = provided;
-    system.query.stepHasPendingWork = () => system.pendingPatchUuids.size > 0;
+    system.query.stepHasPendingWork = (resources) =>
+        resources.get(AsyncSystemResource)?.hasPendingPatches(system.name) ?? false;
     return system;
 }
 
@@ -132,7 +133,7 @@ const AsyncProviderCleanup = new System({
 });
 
 export const ProvideAsyncPlugin: Plugin = {
-    name: 'ProvidePlugin',
+    name: 'ProvideAsyncPlugin',
     build: (world) => {
         world.addPlugin(ProvidePlugin); // for component change events.
         world.resources.set(AsyncProviderResource, new Map());

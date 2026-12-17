@@ -352,6 +352,16 @@ export class World {
         return this;
     }
 
+    private collectQueries(query: Query, out: Set<Query>) {
+        if (out.has(query)) {
+            return;
+        }
+        out.add(query);
+        for (const subQuery of query.queries) {
+            this.collectQueries(subQuery, out);
+        }
+    }
+
     /**
      * Remove a `System` from the `World`.
      */
@@ -371,6 +381,18 @@ export class World {
         }
         this.sortDirty = true;
         this.systemsByEvent.clear();
+
+        const removedQueries = new Set<Query>();
+        this.collectQueries(system.query, removedQueries);
+        const activeQueries = new Set<Query>();
+        for (const active of this.systems) {
+            this.collectQueries(active.query, activeQueries);
+        }
+        for (const query of removedQueries) {
+            if (!activeQueries.has(query)) {
+                this.queries.delete(query);
+            }
+        }
 
         return this;
     }
@@ -448,9 +470,16 @@ export class World {
         const useFastStep = isStep && entities === undefined;
         for (let s = 0; s < sysCount; s++) {
             const bound = boundSystems[s];
+            let queryEntry = bound.queryEntry;
+            if (this.systemsByEvent.get(eventWithEntities.event) !== boundSystems) {
+                if (this.nameSystemMap.get(bound.system.name) !== bound.system) {
+                    continue;
+                }
+                queryEntry = this.queries.get(bound.system.query);
+            }
             const argList = useFastStep
-                ? bound.queryEntry.getStepResult(event)
-                : bound.queryEntry.getResult({ entities, event });
+                ? queryEntry.getStepResult(event)
+                : queryEntry.getResult({ entities, event });
             const len = argList.length;
             if (len === 0) continue;
             const stepFn = bound.system.step as (...a: unknown[]) => void;

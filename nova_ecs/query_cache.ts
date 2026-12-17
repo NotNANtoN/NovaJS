@@ -1,4 +1,4 @@
-import { Either, isLeft, isRight, left, Right, right } from 'nova_ecs/either';
+import { Either, isLeft, left, right } from 'nova_ecs/either';
 import { ArgsToData, ArgTypes, QueryResults } from "./arg_types";
 import { Entity } from "./entity";
 import { EntityMapWithEvents } from "./entity_map";
@@ -21,7 +21,7 @@ export type FastResolveArg = (
 export interface QueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes[]> {
     readonly valid: boolean;
     unsubscribe: () => void;
-    clearStepCache?: () => void;
+    invalidateChildEntries?(): void;
     getResultForEntity(entity: Entity,
         event?: readonly [EcsEvent<unknown>, unknown]): Either<undefined, ArgsToData<Args>>;
     getResult(args?: {
@@ -31,7 +31,7 @@ export interface QueryCacheEntry<Args extends readonly ArgTypes[] = readonly Arg
     getStepResult(stepEventTuple: readonly [EcsEvent<unknown>, unknown]): QueryResults<Query<Args>>;
 }
 
-class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes[]> {
+class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes[]> implements QueryCacheEntry<Args> {
     private entities: Map<string, Entity>;
     private entityResults = new Map<Entity, ArgsToData<Args>>();
     private resources: Map<UnknownResource, unknown>;
@@ -40,14 +40,11 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
     private childEntries: QueryCacheEntry[] | undefined;
     unsubscribe: () => void;
 
-    private entitySupportedCacheHit = 0;
-    private entitySupportedCacheMiss = 0;
-
     constructor(private queryCache: QueryCache,
         private query: Query,
         private getArg: World['getArg'],
         entities: EntityMapWithEvents,
-        resources: ResourceMapWrapped,
+        private worldResources: ResourceMapWrapped,
         private resolveArg?: FastResolveArg) {
         this.entities = new Map();
         for (const [uuid, entity] of entities) {
@@ -57,7 +54,7 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
         }
         this.resources = new Map();
         const trackedResources = query.allResources;
-        for (const [resource, val] of resources) {
+        for (const [resource, val] of worldResources) {
             if (trackedResources === null || trackedResources.has(resource)) {
                 this.resources.set(resource, val);
             }
@@ -66,12 +63,10 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
         const supported = (query: Query, entity: Entity) => {
             const savedVal = entity.supportedQueries.get(query);
             if (savedVal !== undefined) {
-                this.entitySupportedCacheHit++;
                 return savedVal;
             }
             const newVal = query.supportsEntity(entity);
             entity.supportedQueries.set(query, newVal);
-            this.entitySupportedCacheMiss++;
             return newVal;
         };
 
@@ -143,7 +138,7 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
                 this.entityResults.delete(entity);
                 this.resultValid = false;
             }),
-            resources.events.setAlways.subscribe(([resource, val]) => {
+            worldResources.events.setAlways.subscribe(([resource, val]) => {
                 if (query.allResources !== null && !query.allResources.has(resource)) {
                     // Don't need to care about or track resources
                     // that the query doesn't use.
@@ -157,7 +152,7 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
                 this.entityResults.clear();
                 this.resultValid = false;
             }),
-            resources.events.delete.subscribe((vals) => {
+            worldResources.events.delete.subscribe((vals) => {
                 let affected = false;
                 for (const [resource] of vals) {
                     if (query.allResources === null || query.allResources.has(resource)) {
@@ -172,11 +167,28 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
             }),
         ];
 
+        let unsubscribed = false;
         this.unsubscribe = () => {
+            if (unsubscribed) {
+                return;
+            }
+            unsubscribed = true;
             for (const subscription of subscriptions) {
                 subscription.unsubscribe();
             }
+            this.entities.clear();
+            this.entityResults.clear();
+            this.resources.clear();
+            this.wrappedResult = [];
+            this.childEntries = undefined;
+            this.resultValid = false;
         };
+    }
+
+    invalidateChildEntries(): void {
+        this.childEntries = undefined;
+        this.entityResults.clear();
+        this.resultValid = false;
     }
 
     private getChildEntries(): QueryCacheEntry[] {
@@ -204,7 +216,8 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
         event?: readonly [EcsEvent<unknown>, unknown],
         cacheStep = false,
     ): ArgsToData<Args> | typeof MISSING_ARG {
-        if (cacheStep) {
+        const useEntityCache = cacheStep && !this.query.hasModifierQueries;
+        if (useEntityCache) {
             const cached = this.entityResults.get(entity);
             if (cached !== undefined) {
                 if (this.query.queries.length > 0) {
@@ -241,7 +254,7 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
             }
 
             const result = rightResults as unknown as ArgsToData<Args>;
-            if (cacheStep) {
+            if (useEntityCache) {
                 this.entityResults.set(entity, result);
             }
             return result;
@@ -277,7 +290,7 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
         if (cacheStep && event?.[0] !== DeleteEvent) {
             // Fast path: rebuild wrappedResult in place without allocating intermediate arrays
             const out = this.wrappedResult;
-            const hasPending = this.query.stepHasPendingWork?.() === true;
+            const hasPending = this.query.stepHasPendingWork?.(this.worldResources) === true;
             const excludeComp = (event?.[0] === StepEvent && !hasPending)
                 ? this.query.stepExcludeComponent
                 : undefined;
@@ -323,7 +336,7 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
 
     getStepResult(stepEventTuple: readonly [EcsEvent<unknown>, unknown]): QueryResults<Query<Args>> {
         if (this.resultValid
-            && this.query.stepHasPendingWork?.() !== true
+            && this.query.stepHasPendingWork?.(this.worldResources) !== true
             && this.query.queries.length === 0) {
             return this.wrappedResult;
         }
@@ -331,7 +344,7 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
             return this.wrappedResult;
         }
         const out = this.wrappedResult;
-        const hasPending = this.query.stepHasPendingWork?.() === true;
+        const hasPending = this.query.stepHasPendingWork?.(this.worldResources) === true;
         const excludeComp = !hasPending ? this.query.stepExcludeComponent : undefined;
         let outIdx = 0;
         for (const entity of this.entities.values()) {
@@ -349,14 +362,8 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
         return out;
     }
 
-    clearStepCache() {
-        this.entityResults.clear();
-        this.resultValid = false;
-        this.wrappedResult.length = 0;
-    }
-
     get valid() {
-        if (!this.resultValid || this.query.stepHasPendingWork?.() === true) {
+        if (!this.resultValid || this.query.stepHasPendingWork?.(this.worldResources) === true) {
             return false;
         }
         if (this.query.queries.length > 0) {
@@ -368,62 +375,6 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
             }
         }
         return true;
-    }
-}
-
-class CachelessQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes[]> implements QueryCacheEntry<Args> {
-
-    readonly valid = true;
-
-    constructor(private queryCache: QueryCache,
-        private query: Query,
-        private getArg: World['getArg'],
-        private entities: EntityMapWithEvents,
-        private resources: ResourceMapWrapped) {
-    }
-
-    unsubscribe = () => { };
-
-    getStepResult(stepEventTuple: readonly [EcsEvent<unknown>, unknown]): QueryResults<Query<Args>> {
-        return this.getResult({ event: stepEventTuple });
-    }
-
-    getResultForEntity(entity: Entity,
-        event?: readonly [EcsEvent<unknown>, unknown]): Either<undefined, ArgsToData<Args>> {
-        try {
-            const results = this.query.args.map(arg => this.getArg(arg, entity, event));
-            const rightResults: unknown[] = [];
-            for (const result of results) {
-                if (isLeft(result)) {
-                    return left(undefined);
-                }
-                rightResults.push(result.right);
-            }
-
-            const result = rightResults as unknown as ArgsToData<Args>;
-            return right(result);
-        } catch (e) {
-            if (!(e instanceof Error)) {
-                throw e;
-            } else {
-                e.message = `${e.message} at query ${this.query.name}`;
-                throw e;
-            }
-        }
-    }
-    getResult({ entities, event }: {
-        entities?: Iterable<Entity>,
-        event?: readonly [EcsEvent<unknown>, unknown],
-    } = {}): ArgsToData<Args>[] {
-        const supportedEntities = [...entities ?? this.entities.values()].filter(
-            entity => this.query.supportsEntity(entity));
-
-        const queryResults = supportedEntities.map(entity =>
-            [entity, this.getResultForEntity(entity, event)] as const)
-            .filter((results): results is [Entity, Right<ArgsToData<Args>>] => isRight(results[1]))
-            .map(rightResults => rightResults[1].right);
-
-        return queryResults;
     }
 }
 
@@ -452,12 +403,24 @@ export class QueryCache extends DefaultMap<Query, QueryCacheEntry> {
     };
 
     override delete<Args extends QueryArgsList>(query: Query<Args>): boolean {
-        return super.delete(query);
+        if (super.has(query)) {
+            super.get(query).unsubscribe();
+        }
+        const deleted = super.delete(query);
+        if (deleted) {
+            for (const [otherQuery, entry] of this) {
+                if (otherQuery.queries.includes(query)) {
+                    entry.invalidateChildEntries?.();
+                }
+            }
+        }
+        return deleted;
     };
 
-    clearStepCache() {
+    override clear(): void {
         for (const entry of this.values()) {
-            entry.clearStepCache?.();
+            entry.unsubscribe();
         }
+        super.clear();
     }
 }

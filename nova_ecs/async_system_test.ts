@@ -653,4 +653,82 @@ describe('async system', () => {
         expect(entity.components.get(FOO_COMPONENT)?.x)
             .toEqual(1);
     });
+
+    it('isolates pending patch tracking across multiple worlds sharing a ProvideAsync singleton', async () => {
+        const { ProvideAsync } = await import('./provide_async');
+        const ProvidedComp = new Component<{ len: number }>('ProvidedLen');
+        const sharedProvider = ProvideAsync({
+            name: 'SharedProvider',
+            provided: ProvidedComp,
+            args: [BAR_COMPONENT] as const,
+            factory: async (bar) => {
+                await sleep(10);
+                bar.y = bar.y + '!';
+                return { len: bar.y.length };
+            },
+        });
+
+        const worldA = new World('worldA');
+        const worldB = new World('worldB');
+        worldA.addSystem(sharedProvider);
+        worldB.addSystem(sharedProvider);
+
+        const entityA = new Entity().addComponent(BAR_COMPONENT, { y: 'alpha' });
+        const entityB = new Entity()
+            .addComponent(BAR_COMPONENT, { y: 'beta' })
+            .addComponent(ProvidedComp, { len: 4 });
+        worldA.entities.set('e-a', entityA);
+        worldB.entities.set('e-b', entityB);
+
+        // Start async work in worldA only.
+        worldA.step();
+        worldB.step();
+        clock.tick(11);
+        await worldA.resources.get(AsyncSystemResource)?.done;
+
+        // worldA has a pending patch from mutating `bar.y`, while worldB must NOT see it.
+        expect(worldA.resources.get(AsyncSystemResource)?.hasPendingPatches(sharedProvider.name)).toBeTrue();
+        expect(worldB.resources.get(AsyncSystemResource)?.hasPendingPatches(sharedProvider.name)).toBeFalse();
+        expect(sharedProvider.query.stepHasPendingWork?.(worldA.resources)).toBeTrue();
+        expect(sharedProvider.query.stepHasPendingWork?.(worldB.resources)).toBeFalse();
+
+        // Stepping worldA applies its pending patch and clears pendingPatchUuids.
+        worldA.step();
+        expect(entityA.components.get(BAR_COMPONENT)?.y).toEqual('alpha!');
+        expect(entityA.components.get(ProvidedComp)).toEqual({ len: 6 });
+        expect(worldA.resources.get(AsyncSystemResource)?.hasPendingPatches(sharedProvider.name)).toBeFalse();
+        expect(entityB.components.get(BAR_COMPONENT)?.y).toEqual('beta');
+    });
+
+    it('clears pendingPatchUuids when an entity is deleted before or after patches resolve', async () => {
+        const asyncSystem = new AsyncSystem({
+            name: 'PendingCleanupSystem',
+            args: [FOO_COMPONENT],
+            step: async (foo) => {
+                await sleep(10);
+                foo.x += 1;
+            },
+        });
+        world.addSystem(asyncSystem);
+
+        // Case 1: promise resolves (queues pending patch), then entity is deleted before next step applies it.
+        world.entities.set('e1', new Entity().addComponent(FOO_COMPONENT, { x: 0 }));
+        world.step();
+        clock.tick(11);
+        await world.resources.get(AsyncSystemResource)?.done;
+        expect(world.resources.get(AsyncSystemResource)?.hasPendingPatches(asyncSystem.name)).toBeTrue();
+
+        world.entities.delete('e1');
+        world.step(); // flushes DeleteEvent -> AsyncSystemCleanup
+        expect(world.resources.get(AsyncSystemResource)?.hasPendingPatches(asyncSystem.name)).toBeFalse();
+
+        // Case 2: entity is deleted & DeleteEvent flushed while async step is still in flight, then promise resolves.
+        world.entities.set('e2', new Entity().addComponent(FOO_COMPONENT, { x: 0 }));
+        world.step();
+        world.entities.delete('e2');
+        world.step(); // flushes DeleteEvent while promise is still pending
+        clock.tick(11);
+        await world.resources.get(AsyncSystemResource)?.done;
+        expect(world.resources.get(AsyncSystemResource)?.hasPendingPatches(asyncSystem.name)).toBeFalse();
+    });
 });

@@ -151,31 +151,8 @@ export class GameData implements GameDataInterface {
     }
 
     private async preload(): Promise<PreloadData> {
-        let data: PreloadData | undefined;
-        try {
-            const cached = await getCachedPayload<PreloadData>('/preloadData.json');
-            if (cached) {
-                try {
-                    const headRes = await fetch('/preloadData.json', { method: 'HEAD' });
-                    const serverEtag = headRes.headers.get('ETag');
-                    if (serverEtag && serverEtag === cached.etag) {
-                        data = cached.data;
-                    }
-                } catch {
-                    // Fallback to fetch
-                }
-            }
-        } catch {
-            // IndexedDB fallback
-        }
-
-        if (!data) {
-            const { data: fetchedData, etag } = await this.fetchMetadataWithEtag('/preloadData.json');
-            data = fetchedData as PreloadData;
-            if (etag) {
-                void setCachedPayload('/preloadData.json', etag, data).catch(() => {});
-            }
-        }
+        const { data: fetchedData } = await this.fetchMetadataWithEtag('/preloadData.json');
+        const data = fetchedData as PreloadData;
 
         for (const [uncastKey, val] of Object.entries(data)) {
             const key = uncastKey as keyof typeof data;
@@ -207,6 +184,10 @@ export class GameData implements GameDataInterface {
         );
     }
 
+    private isRetryableHttpStatus(status: number): boolean {
+        return status === 408 || status === 429 || status >= 500;
+    }
+
     private async fetchMetadataWithEtag(url: string, maxRetries = 4, delayMs = 1200): Promise<{ data: unknown; etag: string | null }> {
         try {
             const cached = await getCachedPayload<unknown>(url);
@@ -214,7 +195,7 @@ export class GameData implements GameDataInterface {
                 try {
                     const headRes = await fetch(url, { method: 'HEAD' });
                     const serverEtag = headRes.headers.get('ETag');
-                    if (serverEtag && serverEtag === cached.etag) {
+                    if ((headRes.ok || headRes.status === 304) && serverEtag && serverEtag === cached.etag) {
                         return { data: cached.data, etag: cached.etag };
                     }
                 } catch {
@@ -226,8 +207,9 @@ export class GameData implements GameDataInterface {
         }
 
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
+            let response: Response;
             try {
-                const response = await fetch(url);
+                response = await fetch(url);
                 if (response.ok) {
                     const etag = response.headers.get('ETag');
                     const data = await response.json();
@@ -236,12 +218,6 @@ export class GameData implements GameDataInterface {
                     }
                     return { data, etag };
                 }
-                if (attempt < maxRetries && (response.status === 502 || response.status === 503 || response.status === 504 || response.status === 404)) {
-                    await new Promise(resolve => setTimeout(resolve, delayMs * (attempt + 1)));
-                    continue;
-                }
-                throw new Error(`Failed to load metadata ${url}: ${
-                    response.status} ${response.statusText}`);
             } catch (error) {
                 if (attempt < maxRetries) {
                     await new Promise(resolve => setTimeout(resolve, delayMs * (attempt + 1)));
@@ -249,6 +225,14 @@ export class GameData implements GameDataInterface {
                 }
                 throw error;
             }
+
+            if (attempt < maxRetries && this.isRetryableHttpStatus(response.status)) {
+                await new Promise(resolve => setTimeout(resolve, delayMs * (attempt + 1)));
+                continue;
+            }
+
+            throw new Error(`Failed to load metadata ${url}: ${
+                response.status} ${response.statusText}`);
         }
         throw new Error(`Failed to load metadata ${url} after ${maxRetries} attempts`);
     }
