@@ -1,6 +1,5 @@
 import { Entities, UUID } from 'nova_ecs/arg_types';
 import { Position } from 'nova_ecs/datatypes/position';
-import { Vector } from 'nova_ecs/datatypes/vector';
 import { DeleteEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
@@ -12,8 +11,6 @@ import { enforceOreEntityCap, makeOre } from '../asteroid_plugin';
 import { BoardingNoticeComponent } from '../boarding_notice';
 import { DeathEvent, LastAttackerComponent } from '../death_plugin';
 import { EntityBudgetResource, reserveEntity } from '../entity_budget';
-import { GameDataResource } from '../game_data_resource';
-import { OwnerComponent } from '../fire_weapon_plugin';
 import { PlatformResource } from '../platform_plugin';
 import { PlayerStateComponent } from '../player_state';
 import { ShipComponent, ShipDataComponent } from '../ship_plugin';

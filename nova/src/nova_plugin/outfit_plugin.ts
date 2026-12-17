@@ -139,6 +139,7 @@ export const OutfitPlugin: Plugin = {
             codec: OutfitsState,
             authority: 'entity-owner',
             allowOwnerRemoval: false,
+            preserveOwnerLocalDelta: true,
             merge: mergeCombatOutfits,
         });
         world.addComponent(AppliedOutfitsComponent);

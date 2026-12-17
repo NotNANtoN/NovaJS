@@ -8,7 +8,7 @@ import { Resource } from '../resource';
 import { isLeft } from 'nova_ecs/either';
 import { Serializer, SerializerPlugin, SerializerResource } from './serializer_plugin';
 import { EventMap } from '../event_map';
-import { applyPatches, cloneValue, diffValues, Patch, valuesEqual } from '../patch';
+import { applyPatches, cloneValue, diffValues, isCloneableContainer, Patch, valuesEqual } from '../patch';
 
 
 export interface OptionalComponentDelta<Data, Delta> {
@@ -449,82 +449,229 @@ export class DeltaMaker {
         return missingComponents;
     }
 
+    private makeBaseline(
+        deltaFuncs: ComponentDelta<unknown, unknown>,
+        data: unknown,
+    ): unknown {
+        return deltaFuncs.snapshotValue
+            ? deltaFuncs.snapshotValue(data)
+            : cloneValue(data);
+    }
+
+    private isBaselineDirty(
+        deltaFuncs: ComponentDelta<unknown, unknown>,
+        baseline: unknown,
+        current: unknown,
+    ): boolean {
+        return deltaFuncs.isSnapshotDirty
+            ? deltaFuncs.isSnapshotDirty(baseline, current)
+            : !valuesEqual(baseline, current);
+    }
+
+    private captureReadOnlySnapshot(
+        deltaFuncs: ComponentDelta<unknown, unknown>,
+        data: unknown,
+    ): unknown {
+        if (typeof data !== 'object' || data === null || isCloneableContainer(data)) {
+            return cloneValue(data);
+        }
+        return deltaFuncs.componentType.encode(data);
+    }
+
+    private cloneForRemoteBase(
+        deltaFuncs: ComponentDelta<unknown, unknown>,
+        source: unknown,
+    ): unknown {
+        if (typeof source !== 'object' || source === null || isCloneableContainer(source)) {
+            return cloneValue(source);
+        }
+        const decoded = deltaFuncs.componentType.decode(
+            deltaFuncs.componentType.encode(source),
+        );
+        return isLeft(decoded) ? source : decoded.right;
+    }
+
+    private hasUnbaselinedRegisteredComponent(
+        entity: Entity,
+        deltaComponent: { components: Map<UnknownComponent, unknown> },
+    ): boolean {
+        for (const component of entity.components.keys()) {
+            if (this.componentDeltas.has(component) && !deltaComponent.components.has(component)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Applies replicated state without treating it as a new local edit.
      *
-     * Tracked entities can have unsent local input when a remote update
-     * arrives. Capture that input, establish the remote result as the new
-     * tracking baseline, then reapply the local delta so it remains outbound.
-     * This prevents client/server echo storms without dropping input.
+     * Only components actually touched by `update()` have their tracking
+     * baselines updated; untouched components keep their existing baselines
+     * and dirty state (including `Stat` recharge/damage flags and in-place
+     * `snapshotValue` mutations) without re-encoding or calling `untrack()`.
      */
     applyRemoteUpdate(entity: Entity, update: () => void): void {
-        const wasTracked = this.trackedEntities.has(entity);
-        // Capture pre-edit baselines for patch-tracked components before
-        // getDelta consumes them. Otherwise `update()` applies remote patches
-        // on top of the local edit and replaying `pending` applies non-idempotent
-        // patches (such as array `add` from `push()`) a second time.
-        let originals: Map<UnknownComponent, unknown> | undefined;
-        let pending: EntityDelta | undefined;
-        if (wasTracked && this.isDirty(entity)) {
-            const deltaComponent = entity.components.get(DeltaComponent);
-            if (deltaComponent) {
-                for (const [component, baseline] of deltaComponent.snapshots) {
-                    const deltaFuncs = this.componentDeltas.get(component);
-                    if (
-                        deltaFuncs
-                        && !deltaFuncs.snapshotValue
-                        && Object.is(deltaComponent.components.get(component), entity.components.get(component))
-                    ) {
-                        (originals ??= new Map()).set(component, cloneValue(baseline));
-                    }
-                }
-            }
-            pending = this.getDelta(entity);
-        }
-
-        if (wasTracked) {
-            this.untrack(entity);
-        }
-        if (pending?.componentDeltas?.size && originals) {
-            for (const componentName of pending.componentDeltas.keys()) {
-                const component = this.serializer.componentsByName.get(componentName);
-                if (component && originals.has(component)) {
-                    (entity.components as EventMap<UnknownComponent, unknown>)
-                        .set(component, originals.get(component), true /* Silent */);
-                }
-            }
-        }
-        update();
-        if (!wasTracked) {
+        const tracking = this.trackedEntities.get(entity);
+        if (!tracking) {
+            update();
             return;
         }
 
-        this.track(entity);
-        // A newly tracked entity initially reports its complete state. Consume
-        // that snapshot so the remote update becomes the baseline.
-        this.getDelta(entity);
-        this.clearDirty(entity);
-        if (pending) {
-            if (pending.componentStates) {
-                const deltaComponent = entity.components.get(DeltaComponent);
-                if (deltaComponent) {
-                    for (const componentName of pending.componentStates.keys()) {
-                        const component = this.serializer.componentsByName.get(componentName);
-                        if (component) {
-                            deltaComponent.components.delete(component);
-                            deltaComponent.snapshots.delete(component);
-                        }
-                    }
-                    deltaComponent.checkList = undefined;
+        const existingDeltaComp = entity.components.get(DeltaComponent);
+        const preRefs = new Map<UnknownComponent, unknown>();
+        const preSnaps = new Map<UnknownComponent, unknown>();
+        const wasDirtyBefore = new Set<UnknownComponent>();
+
+        for (const [component, data] of entity.components) {
+            const deltaFuncs = this.componentDeltas.get(component);
+            if (!deltaFuncs) {
+                continue;
+            }
+            preRefs.set(component, data);
+            preSnaps.set(component, this.captureReadOnlySnapshot(deltaFuncs, data));
+            if (existingDeltaComp && existingDeltaComp.snapshots.has(component)) {
+                const trackedRef = existingDeltaComp.components.get(component);
+                const baseline = existingDeltaComp.snapshots.get(component);
+                if (!Object.is(trackedRef, data)
+                    || this.isBaselineDirty(deltaFuncs, baseline, data)) {
+                    wasDirtyBefore.add(component);
                 }
             }
-            this.applyDelta(entity, pending);
-            // applyDelta writes silently. Mark the entity explicitly so the
-            // preserved local edit is still sent on the next delta pass.
-            this.trackedEntities.get(entity)!.dirty = true;
+        }
+
+        const setComponents = new Set<UnknownComponent>();
+        const deletedComponents = new Set<UnknownComponent>();
+        const subSet = entity.components.events.setAlways.subscribe(([component]) => {
+            if (this.componentDeltas.has(component)) {
+                setComponents.add(component);
+            }
+        });
+        const subDel = entity.components.events.delete.subscribe(components => {
+            for (const [component] of components) {
+                if (this.componentDeltas.has(component)) {
+                    deletedComponents.add(component);
+                }
+            }
+        });
+
+        this.internalUpdates.add(entity);
+        try {
+            update();
+        } finally {
+            subSet.unsubscribe();
+            subDel.unsubscribe();
+            this.internalUpdates.delete(entity);
+        }
+
+        const touched = new Set<UnknownComponent>();
+        for (const component of setComponents) {
+            touched.add(component);
+        }
+        for (const component of deletedComponents) {
+            touched.add(component);
+        }
+        for (const [component, data] of entity.components) {
+            const deltaFuncs = this.componentDeltas.get(component);
+            if (!deltaFuncs || touched.has(component)) {
+                continue;
+            }
+            if (!preRefs.has(component) || !Object.is(preRefs.get(component), data)) {
+                touched.add(component);
+                continue;
+            }
+            const postSnap = this.captureReadOnlySnapshot(deltaFuncs, data);
+            if (!valuesEqual(preSnaps.get(component), postSnap)) {
+                touched.add(component);
+            }
+        }
+        for (const component of preRefs.keys()) {
+            if (!entity.components.has(component)) {
+                touched.add(component);
+            }
+        }
+
+        if (touched.size === 0) {
+            return;
+        }
+
+        this.internalUpdates.add(entity);
+        try {
+            let deltaComponent = entity.components.get(DeltaComponent);
+            if (!deltaComponent) {
+                deltaComponent = { components: new Map(), snapshots: new Map() };
+                entity.components.set(DeltaComponent, deltaComponent);
+            }
+
+            let anyTouchedStillDirty = false;
+            for (const component of touched) {
+                const deltaFuncs = this.componentDeltas.get(component);
+                if (!deltaFuncs) {
+                    continue;
+                }
+                if (!entity.components.has(component)) {
+                    deltaComponent.components.delete(component);
+                    deltaComponent.snapshots.delete(component);
+                    continue;
+                }
+                const postData = entity.components.get(component);
+                const hadBaseline = deltaComponent.snapshots.has(component);
+                if (!wasDirtyBefore.has(component) || !hadBaseline) {
+                    deltaComponent.components.set(component, postData);
+                    deltaComponent.snapshots.set(component, this.makeBaseline(deltaFuncs, postData));
+                    continue;
+                }
+
+                const origBaseline = deltaComponent.snapshots.get(component);
+                const isSelfTracking = Boolean(
+                    deltaFuncs.snapshotValue && Object.is(origBaseline, preRefs.get(component)),
+                );
+                if (isSelfTracking) {
+                    if (setComponents.has(component)) {
+                        deltaComponent.components.set(component, postData);
+                        deltaComponent.snapshots.set(
+                            component,
+                            this.makeBaseline(deltaFuncs, postData),
+                        );
+                    } else {
+                        deltaComponent.components.set(component, postData);
+                        deltaComponent.snapshots.set(component, postData);
+                        anyTouchedStillDirty = true;
+                    }
+                    continue;
+                }
+
+                const postSnap = this.captureReadOnlySnapshot(deltaFuncs, postData);
+                const remoteChanges = diffValues(preSnaps.get(component), postSnap);
+                let nextBaseline: unknown;
+                try {
+                    nextBaseline = applyPatches(cloneValue(origBaseline), remoteChanges);
+                } catch {
+                    nextBaseline = this.makeBaseline(deltaFuncs, postData);
+                }
+                deltaComponent.components.set(component, postData);
+                deltaComponent.snapshots.set(component, nextBaseline);
+                if (this.isBaselineDirty(deltaFuncs, nextBaseline, postData)) {
+                    anyTouchedStillDirty = true;
+                }
+            }
+
+            deltaComponent.checkList = undefined;
+            tracking.dirty = anyTouchedStillDirty
+                || this.hasUnbaselinedRegisteredComponent(entity, deltaComponent);
+        } finally {
+            this.internalUpdates.delete(entity);
         }
     }
 
+    /**
+     * Applies a remote `EntityDelta` directly to the components named in `delta`
+     * without disturbing untouched components' baselines or `Stat` dirty flags.
+     *
+     * When `mergeComponent` is supplied, merged components record the pre-merge
+     * remote value as their new baseline and install `merged` as the live value
+     * without replaying `pending` on top of the merge result.
+     */
     applyRemoteDelta(
         entity: Entity,
         delta: EntityDelta,
@@ -534,75 +681,233 @@ export class DeltaMaker {
             remote: unknown,
         ) => unknown,
     ): void {
-        let localComponents: Map<UnknownComponent, unknown> | undefined;
-        if (mergeComponent) {
-            const captureLocal = (componentName: string) => {
-                const component = this.serializer.componentsByName.get(componentName);
-                if (!component || localComponents?.has(component) || !entity.components.has(component)) {
-                    return;
-                }
-                const data = entity.components.get(component);
-                (localComponents ??= new Map()).set(component, cloneValue(data));
-            };
-            if (delta.componentStates) {
-                for (const componentName of delta.componentStates.keys()) {
-                    captureLocal(componentName);
-                }
-            }
-            if (delta.componentDeltas) {
-                for (const componentName of delta.componentDeltas.keys()) {
-                    captureLocal(componentName);
-                }
-            }
+        const tracking = this.trackedEntities.get(entity);
+        const wasTracked = tracking !== undefined;
+        const hasAnyWork = Boolean(
+            delta.componentStates?.size
+            || delta.componentDeltas?.size
+            || delta.removeComponents?.size,
+        );
+        if (!hasAnyWork) {
+            return;
         }
 
-        this.applyRemoteUpdate(entity, () => {
-            if (mergeComponent && delta.componentStates?.size && localComponents) {
-                const filteredStates = new Map(delta.componentStates);
-                const mergedStates = new Map<UnknownComponent, unknown>();
-                for (const [componentName, componentState] of delta.componentStates) {
-                    const component = this.serializer.componentsByName.get(componentName);
-                    if (!component || !localComponents.has(component)) {
-                        continue;
-                    }
-                    const componentType = this.serializer.componentTypes.get(component);
-                    if (!componentType) {
-                        continue;
-                    }
-                    const decoded = componentType.decode(componentState);
-                    if (isLeft(decoded)) {
-                        continue;
-                    }
-                    const local = localComponents.get(component);
-                    const merged = mergeComponent(component, local, decoded.right);
-                    filteredStates.delete(componentName);
-                    localComponents.delete(component);
+        this.internalUpdates.add(entity);
+        try {
+            let deltaComponent = wasTracked ? entity.components.get(DeltaComponent) : undefined;
+            if (wasTracked && !deltaComponent) {
+                deltaComponent = { components: new Map(), snapshots: new Map() };
+                entity.components.set(DeltaComponent, deltaComponent);
+            }
+
+            let anyTouchedStillDirty = false;
+
+            // 1. Apply full component states
+            for (const [componentName, componentState] of delta.componentStates ?? []) {
+                const component = this.serializer.componentsByName.get(componentName);
+                if (!component) {
+                    console.warn(`Missing component ${componentName}`);
+                    continue;
+                }
+                const componentType = this.serializer.componentTypes.get(component);
+                if (!componentType) {
+                    console.warn(`Missing component type for ${componentName}`);
+                    continue;
+                }
+                const decoded = componentType.decode(componentState);
+                if (isLeft(decoded)) {
+                    console.warn(`Failed to decode component ${componentName}`, decoded.left);
+                    continue;
+                }
+                const remote = decoded.right;
+                const deltaFuncs = this.componentDeltas.get(component);
+                const hadLocal = entity.components.has(component);
+
+                if (mergeComponent && hadLocal) {
+                    const local = entity.components.get(component);
+                    const merged = mergeComponent(component, local, remote);
                     if (!Object.is(local, merged)) {
-                        mergedStates.set(component, merged);
+                        entity.components.set(component, merged);
+                    }
+                    if (wasTracked && deltaComponent && deltaFuncs) {
+                        const remoteBaseline = this.makeBaseline(deltaFuncs, remote);
+                        deltaComponent.components.set(component, merged);
+                        deltaComponent.snapshots.set(component, remoteBaseline);
+                        if (this.isBaselineDirty(deltaFuncs, remoteBaseline, merged)) {
+                            anyTouchedStillDirty = true;
+                        }
+                    }
+                } else {
+                    entity.components.set(component, remote);
+                    if (wasTracked && deltaComponent && deltaFuncs) {
+                        deltaComponent.components.set(component, remote);
+                        deltaComponent.snapshots.set(
+                            component,
+                            this.makeBaseline(deltaFuncs, remote),
+                        );
                     }
                 }
-                this.applyDelta(entity, {
-                    ...delta,
-                    componentStates: filteredStates.size > 0 ? filteredStates : undefined,
-                });
-                for (const [component, merged] of mergedStates) {
-                    entity.components.set(component, merged);
-                }
-            } else {
-                this.applyDelta(entity, delta);
             }
-            if (localComponents) {
-                for (const [component, local] of localComponents) {
-                    if (!entity.components.has(component)) {
+
+            // 2. Apply component deltas
+            for (const [componentName, encodedDelta] of delta.componentDeltas ?? []) {
+                const component = this.serializer.componentsByName.get(componentName);
+                if (!component) {
+                    console.warn(`Missing component ${componentName}`);
+                    continue;
+                }
+                const deltaFuncs = this.componentDeltas.get(component);
+                if (!deltaFuncs) {
+                    console.warn(`Missing component delta type for ${componentName}`);
+                    continue;
+                }
+                if (!entity.components.has(component)) {
+                    continue;
+                }
+                const componentDelta = deltaFuncs.deltaType.decode(encodedDelta);
+                if (isLeft(componentDelta)) {
+                    console.warn(`Failed to decode delta for component ${componentName}`);
+                    continue;
+                }
+
+                const local = entity.components.get(component);
+                const hasBaseline = Boolean(
+                    wasTracked && deltaComponent && deltaComponent.snapshots.has(component),
+                );
+                const baseline = hasBaseline ? deltaComponent!.snapshots.get(component) : undefined;
+                const isSelfTracking = Boolean(
+                    deltaFuncs.snapshotValue && hasBaseline && Object.is(baseline, local),
+                );
+
+                if (mergeComponent) {
+                    const remoteSource = hasBaseline && !isSelfTracking ? baseline : local;
+                    const remoteBase = this.cloneForRemoteBase(deltaFuncs, remoteSource);
+                    const applied = deltaFuncs.applyDelta(remoteBase, componentDelta.right);
+                    const remote = applied !== undefined ? applied : remoteBase;
+                    const merged = mergeComponent(component, local, remote);
+                    if (merged !== undefined) {
+                        if (!Object.is(local, merged)) {
+                            (entity.components as EventMap<UnknownComponent, unknown>)
+                                .set(component, merged, true /* Silent */);
+                        }
+                        if (wasTracked && deltaComponent) {
+                            if (isSelfTracking) {
+                                if (Object.is(merged, remote)) {
+                                    deltaComponent.components.set(component, merged);
+                                    deltaComponent.snapshots.set(
+                                        component,
+                                        this.makeBaseline(deltaFuncs, remote),
+                                    );
+                                } else {
+                                    deltaComponent.components.set(component, merged);
+                                    deltaComponent.snapshots.set(component, merged);
+                                    if (this.isBaselineDirty(deltaFuncs, merged, merged)) {
+                                        anyTouchedStillDirty = true;
+                                    }
+                                }
+                            } else {
+                                const remoteBaseline = this.makeBaseline(deltaFuncs, remote);
+                                deltaComponent.components.set(component, merged);
+                                deltaComponent.snapshots.set(component, remoteBaseline);
+                                if (this.isBaselineDirty(deltaFuncs, remoteBaseline, merged)) {
+                                    anyTouchedStillDirty = true;
+                                }
+                            }
+                        }
                         continue;
                     }
-                    const remote = entity.components.get(component);
-                    const merged = mergeComponent!(component, local, remote);
+                }
+
+                if (!wasTracked || !deltaComponent) {
+                    const applied = deltaFuncs.applyDelta(local, componentDelta.right);
+                    if (applied !== undefined && !Object.is(applied, local)) {
+                        (entity.components as EventMap<UnknownComponent, unknown>)
+                            .set(component, applied, true /* Silent */);
+                    }
+                    continue;
+                }
+
+                if (isSelfTracking) {
+                    const hadPending = this.isBaselineDirty(deltaFuncs, baseline, local);
+                    const applied = deltaFuncs.applyDelta(local, componentDelta.right);
+                    const finalData = applied !== undefined ? applied : local;
+                    if (!Object.is(finalData, local)) {
+                        (entity.components as EventMap<UnknownComponent, unknown>)
+                            .set(component, finalData, true /* Silent */);
+                    }
+                    deltaComponent.components.set(component, finalData);
+                    deltaComponent.snapshots.set(component, finalData);
+                    if (hadPending || this.isBaselineDirty(deltaFuncs, finalData, finalData)) {
+                        anyTouchedStillDirty = true;
+                    }
+                    continue;
+                }
+
+                const replacedLocally = !hasBaseline
+                    || !Object.is(deltaComponent.components.get(component), local);
+                const dirtyLocally = hasBaseline
+                    && (replacedLocally || this.isBaselineDirty(deltaFuncs, baseline, local));
+
+                if (dirtyLocally && hasBaseline) {
+                    const patches = deltaFuncs.snapshotValue ? [] : diffValues(baseline, local);
+                    const pendingLocalDelta = deltaFuncs.getDelta(baseline, local, patches);
+
+                    const remoteBase = this.cloneForRemoteBase(deltaFuncs, baseline);
+                    const appliedRemote = deltaFuncs.applyDelta(remoteBase, componentDelta.right);
+                    const remote = appliedRemote !== undefined ? appliedRemote : remoteBase;
+                    const remoteBaseline = this.makeBaseline(deltaFuncs, remote);
+
+                    let finalData = remote;
+                    if (pendingLocalDelta !== undefined) {
+                        const replayed = deltaFuncs.applyDelta(remote, pendingLocalDelta);
+                        if (replayed !== undefined) {
+                            finalData = replayed;
+                        }
+                    }
                     (entity.components as EventMap<UnknownComponent, unknown>)
-                        .set(component, merged, true /* Silent */);
+                        .set(component, finalData, true /* Silent */);
+                    deltaComponent.components.set(component, finalData);
+                    deltaComponent.snapshots.set(component, remoteBaseline);
+                    if (this.isBaselineDirty(deltaFuncs, remoteBaseline, finalData)) {
+                        anyTouchedStillDirty = true;
+                    }
+                } else {
+                    const applied = deltaFuncs.applyDelta(local, componentDelta.right);
+                    const finalData = applied !== undefined ? applied : local;
+                    if (!Object.is(finalData, local)) {
+                        (entity.components as EventMap<UnknownComponent, unknown>)
+                            .set(component, finalData, true /* Silent */);
+                    }
+                    deltaComponent.components.set(component, finalData);
+                    deltaComponent.snapshots.set(
+                        component,
+                        this.makeBaseline(deltaFuncs, finalData),
+                    );
                 }
             }
-        });
+
+            // 3. Remove components
+            for (const componentName of delta.removeComponents ?? []) {
+                const component = this.serializer.componentsByName.get(componentName);
+                if (!component) {
+                    console.warn(`Missing component ${componentName}`);
+                    continue;
+                }
+                entity.components.delete(component);
+                if (wasTracked && deltaComponent) {
+                    deltaComponent.components.delete(component);
+                    deltaComponent.snapshots.delete(component);
+                }
+            }
+
+            if (wasTracked && tracking && deltaComponent) {
+                deltaComponent.checkList = undefined;
+                tracking.dirty = anyTouchedStillDirty
+                    || this.hasUnbaselinedRegisteredComponent(entity, deltaComponent);
+            }
+        } finally {
+            this.internalUpdates.delete(entity);
+        }
     }
 }
 

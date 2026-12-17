@@ -5,7 +5,7 @@ import { EntityDelta } from '../delta_plugin';
 import { EncodedEntity } from '../serializer_plugin';
 import { MovementState } from '../movement_plugin';
 import { InputAck, MovementCommand } from '../input_prediction';
-import { ChatMessageEntry, Message } from './types';
+import type { Message } from './types';
 
 export function encodeEntityDeltaFast(delta: EntityDelta): Record<string, unknown> {
     const out: Record<string, unknown> = {};

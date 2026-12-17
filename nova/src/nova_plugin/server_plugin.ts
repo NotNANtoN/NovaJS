@@ -387,8 +387,8 @@ export const PersistPlayerStateSystem = new System({
                 continue;
             }
 
-            // Copy before yielding: multiplayer may replace this Immer draft
-            // before PlayerStore.save reaches its first await.
+            // Snapshot before yielding: multiplayer may mutate or replace this
+            // PlayerState before PlayerStore.save reaches its first await.
             const persistedState = toPersistentPlayerState(state);
             const expected = previous?.token === token
                 ? previous.revision : authority?.storeRevision;

@@ -1,11 +1,7 @@
-import { isLeft } from 'nova_ecs/either';
 import { Serializer } from '../serializer_plugin';
 import {
-    applyMovementStateDelta,
-    copyMovementStateInto,
     MovementPhysicsComponent,
     MovementStateComponent,
-    MovementStateDelta,
     queueRemoteMovementSnapshot,
     RemoteMovementPresentationComponent,
 } from '../movement_plugin';
@@ -22,10 +18,8 @@ import {
     canApplyMovementInbound,
     containsMovementState,
     mergeEntityDeltas,
-    mergeInboundState,
     owningClientDelta,
     separateMovementSnapshot,
-    withoutMovement,
 } from './delta_filters';
 import { decodeMovementStateInto, inboundMovementScratch } from './fast_codec';
 import {
@@ -62,7 +56,6 @@ export function applyInboundEntityDeltas(ctx: InboundMessageContext, message: Me
         networkTiming,
         fullStateRequests,
         relayedDeltas,
-        deferredOwnerClientIntent,
         inputQueues,
         predictions,
         endServerInputMode,
@@ -205,11 +198,22 @@ export function applyInboundEntityDeltas(ctx: InboundMessageContext, message: Me
                                 entity,
                                 delta,
                                 (component, local, remote) => {
-                                    const merge = policyFor(
-                                        component.name).merge;
-                                    return merge
-                                        ? merge(local, remote, context)
-                                        : remote;
+                                    const policy = policyFor(component.name);
+                                    if (policy.merge) {
+                                        const merged = policy.merge(local, remote, context);
+                                        if (
+                                            policy.preserveOwnerLocalDelta
+                                            && !isAdmin
+                                            && peerIsAdmin
+                                            && owner === comms.uuid
+                                            && !delta.componentStates?.has(component.name)
+                                            && Object.is(merged, remote)
+                                        ) {
+                                            return undefined;
+                                        }
+                                        return merged;
+                                    }
+                                    return remote;
                                 },
                             );
                             // DeltaMaker only preserves changes that are

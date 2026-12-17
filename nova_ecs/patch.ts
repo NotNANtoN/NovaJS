@@ -97,11 +97,7 @@ export function cloneValue<T>(value: T): T {
         return out as unknown as T;
     }
     if (value instanceof Set) {
-        const out = new Set<unknown>();
-        for (const v of value) {
-            out.add(cloneValue(v));
-        }
-        return out as unknown as T;
+        return new Set<unknown>(value) as unknown as T;
     }
     const proto = Object.getPrototypeOf(value);
     if (proto === Object.prototype || proto === null) {
@@ -110,6 +106,9 @@ export function cloneValue<T>(value: T): T {
         const keys = Object.keys(src);
         for (let i = 0; i < keys.length; i++) {
             const key = keys[i];
+            if (FORBIDDEN_KEYS.has(key)) {
+                continue;
+            }
             out[key] = cloneValue(src[key]);
         }
         return out as T;
@@ -139,13 +138,14 @@ export function valuesEqual(a: unknown, b: unknown): boolean {
         return true;
     }
     if (a instanceof Position) {
-        return b instanceof Position && a.x === b.x && a.y === b.y;
+        return b instanceof Position && sameScalar(a.x, b.x) && sameScalar(a.y, b.y);
     }
     if (a instanceof Vector) {
-        return b instanceof Vector && !(b instanceof Position) && a.x === b.x && a.y === b.y;
+        return b instanceof Vector && !(b instanceof Position)
+            && sameScalar(a.x, b.x) && sameScalar(a.y, b.y);
     }
     if (a instanceof Angle) {
-        return b instanceof Angle && a.angle === b.angle;
+        return b instanceof Angle && sameScalar(a.angle, b.angle);
     }
     if (a instanceof Map) {
         if (!(b instanceof Map) || a.size !== b.size) {
@@ -210,20 +210,20 @@ export function diffValues(
     }
 
     if (base instanceof Position && next instanceof Position) {
-        if (base.x !== next.x || base.y !== next.y) {
+        if (!sameScalar(base.x, next.x) || !sameScalar(base.y, next.y)) {
             out.push({ op: 'replace', path: basePath.slice(), value: new Position(next.x, next.y) });
         }
         return out;
     }
     if (base instanceof Vector && next instanceof Vector
         && !(base instanceof Position) && !(next instanceof Position)) {
-        if (base.x !== next.x || base.y !== next.y) {
+        if (!sameScalar(base.x, next.x) || !sameScalar(base.y, next.y)) {
             out.push({ op: 'replace', path: basePath.slice(), value: new Vector(next.x, next.y) });
         }
         return out;
     }
     if (base instanceof Angle && next instanceof Angle) {
-        if (base.angle !== next.angle) {
+        if (!sameScalar(base.angle, next.angle)) {
             out.push({ op: 'replace', path: basePath.slice(), value: new Angle(next.angle) });
         }
         return out;
@@ -275,14 +275,14 @@ export function diffValues(
         let idx = 0;
         for (const bv of base) {
             if (!next.has(bv)) {
-                out.push({ op: 'remove', path: [...basePath, idx], value: cloneValue(bv) });
+                out.push({ op: 'remove', path: [...basePath, idx], value: bv });
             }
             idx++;
         }
         idx = 0;
         for (const nv of next) {
             if (!base.has(nv)) {
-                out.push({ op: 'add', path: [...basePath, idx], value: cloneValue(nv) });
+                out.push({ op: 'add', path: [...basePath, idx], value: nv });
             }
             idx++;
         }
@@ -347,7 +347,19 @@ export function applyPatches<T>(target: T, patches: readonly Patch[]): T {
                 if (FORBIDDEN_KEYS.has(segment)) {
                     throw new Error(`Forbidden patch path segment: ${String(segment)}`);
                 }
-                curr = (curr as Record<string | number, unknown>)[segment];
+                if (Array.isArray(curr)) {
+                    if (
+                        typeof segment !== 'number'
+                        || !Number.isInteger(segment)
+                        || segment < 0
+                        || segment >= curr.length
+                    ) {
+                        throw new Error(`Invalid array traversal index: ${String(segment)}`);
+                    }
+                    curr = curr[segment];
+                } else {
+                    curr = (curr as Record<string | number, unknown>)[segment];
+                }
             } else {
                 throw new Error(`Cannot traverse patch path ${path.join('/')} at segment ${String(segment)}`);
             }
@@ -364,40 +376,68 @@ export function applyPatches<T>(target: T, patches: readonly Patch[]): T {
             if (patch.op === 'remove') {
                 curr.delete(patch.value);
             } else if (patch.op === 'add') {
-                curr.add(cloneValue(patch.value));
+                curr.add(patch.value);
             } else {
                 curr.delete(key);
-                curr.add(cloneValue(patch.value));
-            }
-        } else if (Array.isArray(curr)) {
-            if (key === 'length' && patch.op === 'replace' && typeof patch.value === 'number') {
-                curr.length = patch.value;
-            } else if (patch.op === 'add') {
-                if (key === '-') {
-                    curr.push(cloneValue(patch.value));
-                } else if (typeof key === 'number') {
-                    if (key < curr.length) {
-                        curr.splice(key, 0, cloneValue(patch.value));
-                    } else {
-                        curr[key] = cloneValue(patch.value);
-                    }
-                } else {
-                    (curr as unknown as Record<string, unknown>)[key] = cloneValue(patch.value);
-                }
-            } else if (patch.op === 'remove') {
-                if (typeof key === 'number') {
-                    curr.splice(key, 1);
-                } else {
-                    delete (curr as unknown as Record<string, unknown>)[key];
-                }
-            } else {
-                (curr as unknown as Record<string | number, unknown>)[key] = cloneValue(patch.value);
+                curr.add(patch.value);
             }
         } else if (curr !== null && typeof curr === 'object') {
             if (FORBIDDEN_KEYS.has(key)) {
                 throw new Error(`Forbidden patch key: ${String(key)}`);
             }
-            if (patch.op === 'remove') {
+            if (Array.isArray(curr)) {
+                if (key === 'length') {
+                    if (
+                        patch.op !== 'replace'
+                        || typeof patch.value !== 'number'
+                        || !Number.isInteger(patch.value)
+                        || patch.value < 0
+                        || patch.value > curr.length
+                    ) {
+                        throw new Error(`Invalid array length patch: ${String(patch.value)}`);
+                    }
+                    curr.length = patch.value;
+                } else if (patch.op === 'add') {
+                    if (key === '-') {
+                        curr.push(cloneValue(patch.value));
+                    } else if (
+                        typeof key === 'number'
+                        && Number.isInteger(key)
+                        && key >= 0
+                        && key <= curr.length
+                    ) {
+                        if (key < curr.length) {
+                            curr.splice(key, 0, cloneValue(patch.value));
+                        } else {
+                            curr.push(cloneValue(patch.value));
+                        }
+                    } else {
+                        throw new Error(`Invalid array add index: ${String(key)}`);
+                    }
+                } else if (patch.op === 'remove') {
+                    if (
+                        typeof key === 'number'
+                        && Number.isInteger(key)
+                        && key >= 0
+                        && key < curr.length
+                    ) {
+                        curr.splice(key, 1);
+                    } else {
+                        throw new Error(`Invalid array remove index: ${String(key)}`);
+                    }
+                } else {
+                    if (
+                        typeof key === 'number'
+                        && Number.isInteger(key)
+                        && key >= 0
+                        && key < curr.length
+                    ) {
+                        curr[key] = cloneValue(patch.value);
+                    } else {
+                        throw new Error(`Invalid array replace index: ${String(key)}`);
+                    }
+                }
+            } else if (patch.op === 'remove') {
                 delete (curr as Record<string | number, unknown>)[key];
             } else {
                 (curr as Record<string | number, unknown>)[key] = cloneValue(patch.value);

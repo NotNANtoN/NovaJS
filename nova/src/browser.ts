@@ -86,7 +86,7 @@ import {
     PlayerStateResource,
     createInitialPlayerState,
     setCargoCapacity,
-    decodePlayerState,
+    cloneDecodedPlayerState,
 } from "./nova_plugin/player_state";
 import {
     placeShipAtLanding,
@@ -1078,13 +1078,10 @@ async function returnToMainMenu(playerState?: PlayerState) {
     gamePaused = true;
     gameRunning = false;
     try {
-        // Leaving the world steps it once more, which revokes any component
-        // draft the caller read this out of. The menu reads it afterwards.
+        // Snapshot player state before leaving the world so the menu keeps an
+        // isolated copy after world teardown.
         const raw = playerState ?? world?.resources.get(PlayerStateResource);
-        const decoded = raw ? decodePlayerState(raw) : undefined;
-        const currentState = decoded && isRight(decoded)
-            ? decoded.right
-            : raw;
+        const currentState = (raw ? cloneDecodedPlayerState(raw) : undefined) ?? raw;
         const serializer = system?.resources.get(SerializerResource);
         let currentShip;
         try {

@@ -1,4 +1,4 @@
-import { BOUNDARY, Position } from '../../datatypes/position';
+import { BOUNDARY } from '../../datatypes/position';
 import { InterestKernel } from '../../spatial_kernels';
 import { MovementState, MovementStateComponent } from '../movement_plugin';
 import {

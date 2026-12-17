@@ -456,16 +456,33 @@ function extractModuleImports(sourceFile: ts.SourceFile): ExtractedImport[] {
     }
 
     function visit(node: ts.Node) {
-        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
             const isTypeOnly = Boolean(node.importClause?.isTypeOnly);
             pushSpecifier(node.moduleSpecifier, isTypeOnly);
-        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+        } else if (
+            ts.isExportDeclaration(node)
+            && node.moduleSpecifier
+            && ts.isStringLiteralLike(node.moduleSpecifier)
+        ) {
             pushSpecifier(node.moduleSpecifier, Boolean(node.isTypeOnly));
+        } else if (
+            ts.isImportEqualsDeclaration(node)
+            && ts.isExternalModuleReference(node.moduleReference)
+            && ts.isStringLiteralLike(node.moduleReference.expression)
+        ) {
+            pushSpecifier(node.moduleReference.expression, Boolean(node.isTypeOnly));
+        } else if (
+            ts.isImportTypeNode(node)
+            && ts.isLiteralTypeNode(node.argument)
+            && ts.isStringLiteralLike(node.argument.literal)
+        ) {
+            pushSpecifier(node.argument.literal, true);
         } else if (
             ts.isCallExpression(node)
             && node.expression.kind === ts.SyntaxKind.ImportKeyword
             && node.arguments.length === 1
-            && ts.isStringLiteral(node.arguments[0])
+            && (ts.isStringLiteral(node.arguments[0])
+                || ts.isNoSubstitutionTemplateLiteral(node.arguments[0]))
         ) {
             pushSpecifier(node.arguments[0], false);
         } else if (
@@ -473,7 +490,8 @@ function extractModuleImports(sourceFile: ts.SourceFile): ExtractedImport[] {
             && ts.isIdentifier(node.expression)
             && node.expression.text === 'require'
             && node.arguments.length === 1
-            && ts.isStringLiteral(node.arguments[0])
+            && (ts.isStringLiteral(node.arguments[0])
+                || ts.isNoSubstitutionTemplateLiteral(node.arguments[0]))
         ) {
             pushSpecifier(node.arguments[0], false);
         }

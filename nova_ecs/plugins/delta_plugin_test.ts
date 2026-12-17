@@ -541,4 +541,214 @@ describe('Delta Plugin', () => {
         expect(subsequent?.componentDeltas?.has(ThrowingComponent.name))
             .toBeTrue();
     });
+
+    it('preserves untouched Stat throttled recharge and sharp damage across applyRemoteUpdate and applyRemoteDelta', () => {
+        // Minimal self-tracking Stat analogue matching HealthPlugin's snapshotValue/isSnapshotDirty contract
+        class TrackedStat {
+            changed = false;
+            markSentCalls = 0;
+            lastSentValue: number;
+            throttled = true;
+            constructor(public current: number) {
+                this.lastSentValue = current;
+            }
+            set(next: number) {
+                if (next !== this.current) {
+                    this.current = next;
+                    this.changed = true;
+                }
+            }
+            hasPendingDelta(): boolean {
+                if (!this.changed) return false;
+                // Sharp loss goes out immediately; small recharge waits until unthrottled.
+                return this.current < this.lastSentValue || !this.throttled;
+            }
+            markSent() {
+                this.markSentCalls++;
+                this.lastSentValue = this.current;
+                this.changed = false;
+            }
+        }
+
+        const StatCodec = new t.Type<TrackedStat, { current: number }, unknown>(
+            'TrackedStat',
+            (u): u is TrackedStat => u instanceof TrackedStat,
+            (u, c) => t.type({ current: t.number }).validate(u, c)._tag === 'Right'
+                ? t.success(new TrackedStat((u as { current: number }).current))
+                : t.failure(u, c),
+            s => ({ current: s.current }),
+        );
+        const StatDeltaCodec = t.partial({ current: t.number });
+        const StatComponent = new Component<TrackedStat>('TrackedStat');
+
+        deltaMaker1.addComponent(StatComponent, {
+            componentType: StatCodec,
+            deltaType: StatDeltaCodec,
+            snapshotValue: s => {
+                s.markSent();
+                return s;
+            },
+            isSnapshotDirty: (_a, b) => b.hasPendingDelta(),
+            getDelta: (_a, b) => {
+                if (!b.hasPendingDelta()) return undefined;
+                const val = b.current;
+                b.changed = false;
+                b.lastSentValue = val;
+                return { current: val };
+            },
+            applyDelta: (s, d) => {
+                if (d.current !== undefined) s.current = d.current;
+            },
+        });
+
+        const stat = new TrackedStat(50);
+        const entity = new Entity()
+            .addComponent(FooComponent, { x: 1 })
+            .addComponent(StatComponent, stat);
+        deltaMaker1.getDelta(entity);
+        deltaMaker1.clearDirty(entity);
+        expect(stat.markSentCalls).toBe(1);
+
+        // 1. Throttled recharge on Stat + remote delta on Foo must NOT call markSent() or clear changed!
+        stat.set(50.5);
+        expect(stat.changed).toBeTrue();
+        expect(stat.hasPendingDelta()).toBeFalse();
+
+        deltaMaker1.applyRemoteUpdate(entity, () => {
+            entity.components.set(FooComponent, { x: 2 });
+        });
+        deltaMaker1.applyRemoteDelta(entity, {
+            componentDeltas: new Map([
+                [FooComponent.name, [{ op: 'replace', path: ['x'], value: 3 }]],
+            ]),
+        });
+        expect(stat.markSentCalls).toBe(1);
+        expect(stat.changed).toBeTrue();
+
+        // Once throttle window opens, recharge is still emitted!
+        stat.throttled = false;
+        const rechargeDelta = deltaMaker1.getDelta(entity);
+        expect(rechargeDelta?.componentDeltas?.get(StatComponent.name)).toEqual({ current: 50.5 });
+
+        // 2. Sharp damage on Stat + remote update on Foo must NOT drop damage!
+        stat.throttled = true;
+        stat.set(20);
+        expect(stat.hasPendingDelta()).toBeTrue();
+
+        deltaMaker1.applyRemoteUpdate(entity, () => {
+            entity.components.set(FooComponent, { x: 4 });
+        });
+        expect(stat.hasPendingDelta()).toBeTrue();
+        const damageDelta = deltaMaker1.getDelta(entity);
+        expect(damageDelta?.componentDeltas?.get(StatComponent.name)).toEqual({ current: 20 });
+        expect(damageDelta?.componentStates?.has(FooComponent.name)).toBeFalsy();
+        expect(damageDelta?.componentDeltas?.has(FooComponent.name)).toBeFalsy();
+    });
+
+    it('preserves pending in-place snapshotValue component mutations (FireIntent analogue) across remote updates', () => {
+        const IntentCodec = t.type({ shots: t.array(t.number) });
+        const IntentComponent = new Component<{ shots: number[] }>('FireIntentTest');
+        deltaMaker1.addComponent(IntentComponent, {
+            componentType: IntentCodec,
+            deltaType: IntentCodec,
+            snapshotValue: intent => ({ shots: [...intent.shots] }),
+            isSnapshotDirty: (prev, curr) => curr.shots.length > prev.shots.length,
+            getDelta: (prev, curr) => curr.shots.length > prev.shots.length
+                ? { shots: curr.shots.slice(prev.shots.length) }
+                : undefined,
+            applyDelta: (intent, delta) => {
+                intent.shots.push(...delta.shots);
+            },
+        });
+
+        const entity = new Entity()
+            .addComponent(FooComponent, { x: 1 })
+            .addComponent(IntentComponent, { shots: [] });
+        deltaMaker1.getDelta(entity);
+        deltaMaker1.clearDirty(entity);
+
+        // In-place local mutation on snapshotValue component
+        entity.components.get(IntentComponent)!.shots.push(101);
+
+        deltaMaker1.applyRemoteUpdate(entity, () => {
+            entity.components.set(FooComponent, { x: 7 });
+        });
+        deltaMaker1.applyRemoteDelta(entity, {
+            componentDeltas: new Map([
+                [FooComponent.name, [{ op: 'replace', path: ['x'], value: 8 }]],
+            ]),
+        });
+
+        const outbound = deltaMaker1.getDelta(entity);
+        expect(outbound?.componentDeltas?.get(IntentComponent.name)).toEqual({ shots: [101] });
+        expect(outbound?.componentStates?.has(FooComponent.name)).toBeFalsy();
+        expect(outbound?.componentDeltas?.has(FooComponent.name)).toBeFalsy();
+    });
+
+    it('applyRemoteDelta with mergeComponent preserves local array push without duplication and diffs only merged vs remote', () => {
+        const ListComponent = new Component<{ count: number; items: string[] }>('MergedList');
+        const ListCodec = t.type({ count: t.number, items: t.array(t.string) });
+        deltaMaker1.addComponent(ListComponent, { componentType: ListCodec });
+        deltaMaker2.addComponent(ListComponent, { componentType: ListCodec });
+
+        const localEntity = new Entity().addComponent(ListComponent, { count: 0, items: ['A'] });
+        const remoteEntity = new Entity().addComponent(ListComponent, { count: 0, items: ['A'] });
+        deltaMaker1.getDelta(localEntity);
+        deltaMaker1.clearDirty(localEntity);
+        deltaMaker2.getDelta(remoteEntity);
+        deltaMaker2.clearDirty(remoteEntity);
+
+        // Local pushes 'B' while remote updates count to 5
+        localEntity.components.get(ListComponent)!.items.push('B');
+        remoteEntity.components.get(ListComponent)!.count = 5;
+        const remoteDelta = deltaMaker2.getDelta(remoteEntity)!;
+
+        deltaMaker1.applyRemoteDelta(localEntity, remoteDelta, (_comp, local, remote) => {
+            const l = local as { count: number; items: string[] };
+            const r = remote as { count: number; items: string[] };
+            return { count: r.count, items: [...l.items] };
+        });
+
+        // Must NOT replay pending push a second time!
+        expect(localEntity.components.get(ListComponent)).toEqual({
+            count: 5,
+            items: ['A', 'B'],
+        });
+
+        const outbound = deltaMaker1.getDelta(localEntity);
+        expect(outbound?.componentDeltas?.get(ListComponent.name)).toEqual([
+            { op: 'add', path: ['items', 1], value: 'B' },
+        ]);
+    });
+
+    it('applyRemoteDelta with remote-wins mergeComponent discards rejected local edits without re-applying them', () => {
+        const AuthComponent = new Component<{ credits: number; fuel: number }>('ServerAuth');
+        const AuthCodec = t.type({ credits: t.number, fuel: t.number });
+        deltaMaker1.addComponent(AuthComponent, { componentType: AuthCodec });
+        deltaMaker2.addComponent(AuthComponent, { componentType: AuthCodec });
+
+        const clientEntity = new Entity().addComponent(AuthComponent, { credits: 100, fuel: 50 });
+        const serverEntity = new Entity().addComponent(AuthComponent, { credits: 100, fuel: 50 });
+        deltaMaker1.getDelta(clientEntity);
+        deltaMaker1.clearDirty(clientEntity);
+        deltaMaker2.getDelta(serverEntity);
+        deltaMaker2.clearDirty(serverEntity);
+
+        // Unauthoritative local edit on credits; authoritative server delta updates fuel.
+        clientEntity.components.get(AuthComponent)!.credits = 999999;
+        serverEntity.components.get(AuthComponent)!.fuel = 40;
+        const serverDelta = deltaMaker2.getDelta(serverEntity)!;
+
+        deltaMaker1.applyRemoteDelta(
+            clientEntity,
+            serverDelta,
+            (_comp, _local, remote) => remote,
+        );
+
+        expect(clientEntity.components.get(AuthComponent)).toEqual({
+            credits: 100,
+            fuel: 40,
+        });
+        expect(deltaMaker1.getDelta(clientEntity)).toBeUndefined();
+    });
 });

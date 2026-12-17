@@ -13,7 +13,6 @@ import {
 } from '../movement_plugin';
 import {
     captureEntityClientIntents,
-    mergeContext,
     policyFor,
     restoreEntityClientIntents,
 } from './policy';

@@ -12,6 +12,7 @@ import { setDifference } from '../../utils';
 import { World } from '../../world';
 import { EntityDelta } from '../delta_plugin';
 import { EncodedEntity } from '../serializer_plugin';
+import { MovementState, quantizeMovementState } from '../movement_plugin';
 import { NetworkReceivePhase } from '../network_timing';
 import { InputAck, MovementCommand } from '../input_prediction';
 import { decodeMessageFast } from './fast_codec';
@@ -361,4 +362,77 @@ export function broadcastChat(world: World, chat: {
     comms.outboundChat ??= [];
     comms.outboundChat.push(entry);
     world.emitNow(ChatMessageEvent, entry);
+}
+
+export function roundQuantum(value: number, quantum: number): number {
+    if (!Number.isFinite(value)) {
+        return value;
+    }
+    const rounded = Math.round(value / quantum) * quantum;
+    return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+export function quantizeEncodedMovement(value: unknown): unknown {
+    if (typeof value === 'object' && value !== null) {
+        const raw = value as Record<string, any>;
+        const pos = raw.position;
+        const vel = raw.velocity;
+        const rot = raw.rotation;
+        if (
+            typeof pos === 'object' && pos !== null
+            && typeof pos.x === 'number' && typeof pos.y === 'number'
+            && typeof vel === 'object' && vel !== null
+            && typeof vel.x === 'number' && typeof vel.y === 'number'
+            && typeof rot === 'object' && rot !== null
+            && typeof rot.angle === 'number'
+            && typeof raw.turning === 'number'
+            && typeof raw.turnBack === 'boolean'
+            && typeof raw.accelerating === 'number'
+        ) {
+            const out: Record<string, unknown> = {
+                position: {
+                    x: roundQuantum(pos.x, 0.25),
+                    y: roundQuantum(pos.y, 0.25),
+                },
+                velocity: {
+                    x: roundQuantum(vel.x, 0.1),
+                    y: roundQuantum(vel.y, 0.1),
+                },
+                rotation: {
+                    angle: roundQuantum(rot.angle, 0.001),
+                },
+                turning: raw.turning,
+                turnBack: raw.turnBack,
+                accelerating: raw.accelerating,
+            };
+            if ('turnTo' in raw && raw.turnTo !== undefined) {
+                const tt = raw.turnTo;
+                if (tt !== null && typeof tt === 'object' && typeof tt.angle === 'number') {
+                    out.turnTo = { angle: roundQuantum(tt.angle, 0.001) };
+                } else if (tt === null || typeof tt === 'string') {
+                    out.turnTo = tt;
+                } else {
+                    const decoded = MovementState.decode(value);
+                    return isLeft(decoded)
+                        ? value
+                        : MovementState.encode(quantizeMovementState(decoded.right));
+                }
+            }
+            if ('targetSpeed' in raw && raw.targetSpeed !== undefined) {
+                if (typeof raw.targetSpeed === 'number') {
+                    out.targetSpeed = roundQuantum(raw.targetSpeed, 0.1);
+                } else {
+                    const decoded = MovementState.decode(value);
+                    return isLeft(decoded)
+                        ? value
+                        : MovementState.encode(quantizeMovementState(decoded.right));
+                }
+            }
+            return out;
+        }
+    }
+    const decoded = MovementState.decode(value);
+    return isLeft(decoded)
+        ? value
+        : MovementState.encode(quantizeMovementState(decoded.right));
 }

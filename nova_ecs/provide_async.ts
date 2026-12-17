@@ -57,7 +57,10 @@ export function ProvideAsync<Data, Args extends readonly ArgTypes[]>({ name, pro
         async step(providedValue, world, uuid, entity, step, ...args) {
             const originalProvidedValue = entity.components.get(provided);
 
-            const liveProviderData = world.resources.get(AsyncProviderResource)!;
+            const liveProviderData = world.resources.get(AsyncProviderResource);
+            if (!liveProviderData) {
+                return;
+            }
             const running = liveProviderData.get(name)?.get(uuid);
             if ((running || providedValue !== undefined) && step) {
                 return;

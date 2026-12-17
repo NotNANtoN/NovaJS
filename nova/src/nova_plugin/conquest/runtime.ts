@@ -16,27 +16,23 @@ import { DisabledComponent, PlayerDeathComponent } from '../death_plugin';
 import { DestructionStartedComponent } from '../destruction_state';
 import { HiredEscortComponent } from '../escort_plugin';
 import { OwnerComponent } from '../fire_weapon_plugin';
-import { GameDataResource } from '../game_data_resource';
 import { ArmorComponent, ShieldComponent } from '../health_plugin';
 import { JumpStateComponent } from '../jump_plugin';
 import { GovtComponent } from '../npc_components';
 import { PlanetComponent } from '../planet_plugin';
 import { PlayerStateComponent } from '../player_state';
-import { ShipComponent, ShipDataComponent } from '../ship_plugin';
+import { ShipComponent } from '../ship_plugin';
 import { TargetComponent } from '../target_component';
 import { WeaponsStateComponent } from '../weapons_state';
 import {
     ALL_CONQUEST_UPGRADE_HULLS,
     AURORAN_GARRISON_TIERS,
     AURORAN_GOVT,
-    AURORAN_UPGRADE_TIERS,
     CONQUEST_BOT_UPGRADE_BASE_COST,
     CONQUEST_SYSTEM_POSITIONS,
     ConquestBotArchetype,
     ConquestBotComponent,
     FEDERATION_GARRISON_TIERS,
-    FEDERATION_GOVT,
-    FEDERATION_UPGRADE_TIERS,
     hullTiersForBot,
 } from '../conquest_config';
 

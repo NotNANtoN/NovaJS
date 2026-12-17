@@ -157,4 +157,75 @@ describe('patch engine', () => {
         expect(() => applyPatches({ a: 1 }, [{ op: 'add', path: ['__proto__', 'polluted'], value: true }])).toThrow();
         expect(() => applyPatches({ a: 1 }, [{ op: 'replace', path: ['constructor'], value: {} }])).toThrow();
     });
+
+    it('blocks prototype pollution on arrays and in cloneValue from JSON.parse', () => {
+        expect(() => applyPatches([1, 2], [{ op: 'replace', path: ['__proto__'], value: {} }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'add', path: ['constructor'], value: 'evil' }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'remove', path: ['prototype'] }])).toThrow();
+
+        const parsed = JSON.parse('{"__proto__":{"polluted":true},"a":1}');
+        const cloned = cloneValue(parsed) as Record<string, unknown>;
+        expect(cloned.a).toBe(1);
+        expect(Object.prototype.hasOwnProperty.call(cloned, '__proto__')).toBeFalse();
+        expect((cloned as { polluted?: boolean }).polluted).toBeUndefined();
+        expect(Object.getPrototypeOf(cloned)).toBe(Object.prototype);
+    });
+
+    it('enforces array bounds and rejects invalid array patch keys (DoS protection)', () => {
+        expect(() => applyPatches([1, 2], [{ op: 'replace', path: ['length'], value: 1e9 }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'replace', path: ['length'], value: -1 }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'replace', path: ['length'], value: 1.5 }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'add', path: [1e6], value: 'x' }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'add', path: [-1], value: 'x' }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'replace', path: [2], value: 'x' }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'replace', path: [-1], value: 'x' }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'remove', path: [2] }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'remove', path: [-1] }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'add', path: ['foo'], value: 'bar' }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'replace', path: ['foo'], value: 'bar' }])).toThrow();
+        expect(() => applyPatches([1, 2], [{ op: 'remove', path: ['foo'] }])).toThrow();
+
+        // Valid array patches still work
+        const arr = [1, 2, 3];
+        applyPatches(arr, [
+            { op: 'add', path: [3], value: 4 },
+            { op: 'add', path: ['-'], value: 5 },
+            { op: 'replace', path: ['length'], value: 2 },
+        ]);
+        expect(arr).toEqual([1, 2]);
+    });
+
+    it('treats NaN coordinates on Position, Vector, and Angle as equal in valuesEqual and diffValues', () => {
+        const p1 = new Position(NaN, 5);
+        const p2 = new Position(NaN, 5);
+        const v1 = new Vector(1, NaN);
+        const v2 = new Vector(1, NaN);
+        const a1 = new Angle(NaN);
+        const a2 = new Angle(NaN);
+
+        expect(valuesEqual(p1, p2)).toBeTrue();
+        expect(valuesEqual(v1, v2)).toBeTrue();
+        expect(valuesEqual(a1, a2)).toBeTrue();
+        expect(diffValues(p1, p2)).toEqual([]);
+        expect(diffValues(v1, v2)).toEqual([]);
+        expect(diffValues(a1, a2)).toEqual([]);
+    });
+
+    it('preserves object element identity in Set across cloneValue, valuesEqual, and diffValues', () => {
+        const itemA = { id: 'a' };
+        const itemB = { id: 'b' };
+        const itemC = { id: 'c' };
+        const set1 = new Set([itemA, itemB]);
+        const cloned = cloneValue(set1);
+        expect(cloned).not.toBe(set1);
+        expect(valuesEqual(cloned, set1)).toBeTrue();
+
+        const set2 = new Set([itemB, itemC]);
+        const patches = diffValues(set1, set2);
+        const patched = applyPatches(cloneValue(set1), patches);
+        expect(valuesEqual(patched, set2)).toBeTrue();
+        expect(patched.has(itemB)).toBeTrue();
+        expect(patched.has(itemC)).toBeTrue();
+        expect(patched.has(itemA)).toBeFalse();
+    });
 });

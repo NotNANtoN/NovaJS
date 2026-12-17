@@ -17,7 +17,6 @@ import { CombatAuthorityComponent } from '../combat_resources';
 import { SystemIdResource } from '../system_id_resource';
 import { RealmModeResource } from '../realm';
 import {
-    AURORAN_GOVT,
     CONQUEST_AURORA_SYSTEM,
     CONQUEST_SOL_SYSTEM,
     CONQUEST_SYSTEM_LABELS,
@@ -26,7 +25,6 @@ import {
     conquestFactionFromGovt,
     conquestGovtFromFaction,
     estimateHullCombatTier,
-    FEDERATION_GOVT,
     isConquestMode,
     isConquestPocketSystem,
     pickConquestArchetype,
@@ -49,7 +47,6 @@ import {
     ConquestRuntimeResource,
     ConquestShipsQuery,
     resolveConquestSystemPlanets,
-    wrappedDistSq,
 } from './runtime';
 import { spawnConquestBotEntity } from './bot_spawning';
 

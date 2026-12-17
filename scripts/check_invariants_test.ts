@@ -367,5 +367,26 @@ describe('check_invariants', () => {
             expect(violations.map(v => v.rule)).toEqual(['no-immer', 'no-immer']);
             expect(violations.map(v => v.line)).toEqual([3, 4]);
         });
+
+        it('catches require, dynamic import, import type, import() types, import = require, and template literals', () => {
+            const fixture = writeFixture(tempDir, 'nova_ecs/variants.ts', `
+                import type { Patch } from 'immer';
+                type DynPatch = import('immer').Patch;
+                import immerEq = require('immer');
+                const req = require('immer');
+                const reqTpl = require(\`immer/dist/immer\`);
+                const dyn = import('immer');
+                const dynTpl = import(\`immer\`);
+                export type { Patch, DynPatch };
+                void [immerEq, req, reqTpl, dyn, dynTpl];
+            `);
+
+            const violations: Violation[] = [];
+            checkNoImmer([fixture], violations, { root: tempDir });
+
+            expect(violations.length).toBe(7);
+            expect(violations.every(v => v.rule === 'no-immer')).toBeTrue();
+            expect(violations.map(v => v.line)).toEqual([2, 3, 4, 5, 6, 7, 8]);
+        });
     });
 });

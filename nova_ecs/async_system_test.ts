@@ -729,4 +729,86 @@ describe('async system', () => {
         await world.resources.get(AsyncSystemResource)?.done;
         expect(world.resources.get(AsyncSystemResource)?.hasPendingPatches(asyncSystem.name)).toBeFalse();
     });
+
+    it('skips stale patches without throwing forever or wedging exclusive systems when arrays shrink or optional components disappear', async () => {
+        const ListComp = new Component<{ items: number[]; ok: number }>('AsyncShrinkList');
+        const OptComp = new Component<{ note: string }>('AsyncOptComp');
+        let runs = 0;
+
+        const asyncSystem = new AsyncSystem({
+            name: 'ExclusiveStalePatchSystem',
+            exclusive: true,
+            args: [ListComp, Optional(OptComp)] as const,
+            step: async (list, opt) => {
+                runs++;
+                const runNum = runs;
+                await sleep(10);
+                if (runNum === 1) {
+                    list.items[2] = 999; // will become out-of-bounds when sync shrinks array
+                    list.ok = 42;        // remains valid and should still apply!
+                    if (opt) {
+                        opt.note = 'from-async'; // will become stale when OptComp is deleted
+                    }
+                } else {
+                    list.ok = 100;
+                }
+            },
+        });
+        world.addSystem(asyncSystem);
+
+        const entity = new Entity()
+            .addComponent(ListComp, { items: [1, 2, 3], ok: 0 })
+            .addComponent(OptComp, { note: 'initial' });
+        world.entities.set('e-stale', entity);
+
+        // Kick off run 1
+        world.step();
+        expect(runs).toBe(1);
+
+        // Concurrently shrink the array and remove the optional component before run 1 finishes
+        entity.components.get(ListComp)!.items.length = 1;
+        entity.components.delete(OptComp);
+
+        clock.tick(11);
+        await world.resources.get(AsyncSystemResource)?.done;
+
+        // Next step applies patches safely (skipping stale indices/components) and starts run 2
+        expect(() => world.step()).not.toThrow();
+        expect(entity.components.get(ListComp)).toEqual({ items: [1], ok: 42 });
+        expect(world.resources.get(AsyncSystemResource)?.hasPendingPatches(asyncSystem.name)).toBeFalse();
+        expect(runs).toBe(2);
+
+        // Exclusive system is NOT wedged: run 2 completes and applies on the following step
+        clock.tick(11);
+        await world.resources.get(AsyncSystemResource)?.done;
+        expect(() => world.step()).not.toThrow();
+        expect(entity.components.get(ListComp)!.ok).toBe(100);
+    });
+
+    it('preserves concurrent synchronous mutation of field B when async step mutates field A on the same component', async () => {
+        const PairComp = new Component<{ a: number; b: number }>('ConcurrentPair');
+        const asyncSystem = new AsyncSystem({
+            name: 'MutateAOnly',
+            exclusive: true,
+            args: [PairComp] as const,
+            step: async (pair) => {
+                await sleep(10);
+                pair.a = 10;
+            },
+        });
+        world.addSystem(asyncSystem);
+
+        const entity = new Entity().addComponent(PairComp, { a: 1, b: 1 });
+        world.entities.set('e-pair', entity);
+
+        world.step();
+        // Synchronous mutation to field B while async run is in flight
+        entity.components.get(PairComp)!.b = 99;
+
+        clock.tick(11);
+        await world.resources.get(AsyncSystemResource)?.done;
+        world.step();
+
+        expect(entity.components.get(PairComp)).toEqual({ a: 10, b: 99 });
+    });
 });

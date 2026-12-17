@@ -5,7 +5,7 @@ import { InputAck } from '../input_prediction';
 import { MovementStateComponent } from '../movement_plugin';
 import { DefaultMap } from '../../utils';
 import { containsMovementState, withoutMovement } from './delta_filters';
-import { computeInterest, coordsWithinRadius } from './interest';
+import { computeInterest } from './interest';
 import {
     projectEncodedEntityForPeer,
     projectEntityDeltaForPeer,
@@ -14,7 +14,6 @@ import {
 import {
     ChatMessageEntry,
     Message,
-    NEARBY_SNAPSHOT_RADIUS,
     ownerOf,
     ReplicatedEntry,
     STATE_HASH_INTERVAL_MS,
@@ -62,7 +61,6 @@ export function sendInterestManagedChangesForPeers(ctx: OutboundInterestContext)
         lastStateHashAt,
         movementTimestamps,
         movementSequences,
-        movementTimestamp,
         nextMovementSequence,
     } = session;
     const comms = { uuid: commsUuid };

@@ -376,8 +376,8 @@ type GoalRecorder = Pick<MissionRuntime, 'recordShipGoal'>;
 const goalQueues = new WeakMap<object, Map<string, Promise<void>>>();
 
 /**
- * Record a special-ship goal without holding a step's Immer draft across the
- * mission-data await. Recordings for one pilot run in order, each starting
+ * Record a special-ship goal without holding a live component reference across
+ * the mission-data await. Recordings for one pilot run in order, each starting
  * from the entity's then-current state, and the result is written back onto
  * whatever PlayerState the entity carries once the await finishes.
  */

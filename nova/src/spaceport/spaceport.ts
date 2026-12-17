@@ -586,8 +586,7 @@ export class Spaceport extends DomModal<Entity> {
             const { offers, destinationOptions } = await getConcourseMissionOffers(
                 this.gameData, this.input, this.id, location);
             if (!this.container.visible) return;
-            const rawState = this.input.components.get(PlayerStateComponent);
-            const state = rawState;
+            const state = this.input.components.get(PlayerStateComponent);
             if (state && offers.length > 0) {
                 this.controls.unbind();
                 for (const offer of offers) {
@@ -620,7 +619,7 @@ export class Spaceport extends DomModal<Entity> {
                     if (ncb.outfits) {
                         this.input.components.set(OutfitsStateComponent, ncb.outfits);
                     }
-                    this.input.components.set(PlayerStateComponent, { ...state });
+                    this.input.components.set(PlayerStateComponent, state);
                     this.onUpdateShip?.(this.input);
                 }
                 this.onUpdateShip?.(this.input);

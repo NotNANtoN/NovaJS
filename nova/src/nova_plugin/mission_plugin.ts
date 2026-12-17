@@ -1059,8 +1059,8 @@ export class MissionRuntime {
     }
 
     /**
-     * Mark overdue missions failed. The async-system caller supplies an Immer
-     * draft, so mutations made after data loading are safely turned into ECS
+     * Mark overdue missions failed. The async-system caller supplies a cloned
+     * snapshot, so mutations made after data loading are diffed into ECS
      * patches.
      */
     async failExpired(

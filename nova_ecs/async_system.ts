@@ -45,6 +45,23 @@ export interface AsyncSystemArgs<StepArgTypes extends readonly ArgTypes[]>
 
 const OptionalStepEvent = Optional(StepEvent);
 
+function applyAsyncPatchesSafely(stepArgs: unknown[], patches: readonly Patch[]): void {
+    try {
+        applyPatches(stepArgs, patches);
+    } catch {
+        // Concurrent synchronous mutations may have shrunk an array or removed
+        // an optional component while the async step was in flight. Apply each
+        // still-valid patch individually and skip stale paths cleanly.
+        for (let i = 0; i < patches.length; i++) {
+            try {
+                applyPatches(stepArgs, [patches[i]]);
+            } catch {
+                // Ignore stale/invalid path from concurrent mutation.
+            }
+        }
+    }
+}
+
 export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly ArgTypes[]>
     extends System<[typeof AsyncSystemResource, typeof UUID, typeof OptionalStepEvent, ...StepArgTypes]> {
 
@@ -66,40 +83,55 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                 }
                 entityStatus.running = true; // Only for exclusive systems.
 
-                // Apply patches from the previous complete run.
-                // Note that this only runs if the entity still exists.
-                const hasPatches = entityStatus.patches.length > 0;
+                // Drain queued patches before applying so a stale/failed patch
+                // can never replay on every subsequent frame or wedge exclusive systems.
+                const queued = entityStatus.patches;
+                const hasPatches = queued.length > 0;
                 const willSkip = systemArgs.skipIfApplyingPatches &&
                     hasPatches && canSkip;
                 if (hasPatches) {
-                    for (const patches of entityStatus.patches) {
-                        applyPatches(stepArgs, patches);
-                    }
                     entityStatus.patches = [];
                     asyncSystemData.pendingPatchUuids.get(this.name)?.delete(UUID);
-                }
-                if (willSkip || (canSkip && systemArgs.canSkipStep?.(...stepArgs))) {
-                    entityStatus.running = false;
-                    return;
+                    try {
+                        for (const patches of queued) {
+                            applyAsyncPatchesSafely(stepArgs, patches);
+                        }
+                    } catch (e) {
+                        entityStatus.running = false;
+                        throw e;
+                    }
                 }
 
-                // Snapshot mutable container arguments before running the async
-                // step so mutations performed asynchronously are isolated from
-                // live world state and can be diffed back as forward patches on
-                // the next synchronous step.
-                const baseSnapshots = new Array<unknown>(stepArgs.length);
-                const workingArgs = new Array<unknown>(stepArgs.length);
-                const diffIndices: number[] = [];
-                for (let i = 0; i < stepArgs.length; i++) {
-                    const arg = stepArgs[i];
-                    if (isCloneableContainer(arg)) {
-                        baseSnapshots[i] = cloneValue(arg);
-                        workingArgs[i] = cloneValue(arg);
-                        diffIndices.push(i);
-                    } else {
-                        baseSnapshots[i] = arg;
-                        workingArgs[i] = arg;
+                let baseSnapshots: unknown[];
+                let workingArgs: unknown[];
+                let diffIndices: number[];
+                try {
+                    if (willSkip || (canSkip && systemArgs.canSkipStep?.(...stepArgs))) {
+                        entityStatus.running = false;
+                        return;
                     }
+
+                    // Snapshot mutable container arguments before running the async
+                    // step so mutations performed asynchronously are isolated from
+                    // live world state and can be diffed back as forward patches on
+                    // the next synchronous step.
+                    baseSnapshots = new Array<unknown>(stepArgs.length);
+                    workingArgs = new Array<unknown>(stepArgs.length);
+                    diffIndices = [];
+                    for (let i = 0; i < stepArgs.length; i++) {
+                        const arg = stepArgs[i];
+                        if (isCloneableContainer(arg)) {
+                            baseSnapshots[i] = cloneValue(arg);
+                            workingArgs[i] = cloneValue(arg);
+                            diffIndices.push(i);
+                        } else {
+                            baseSnapshots[i] = arg;
+                            workingArgs[i] = arg;
+                        }
+                    }
+                } catch (e) {
+                    entityStatus.running = false;
+                    throw e;
                 }
 
                 entityStatus.promise = systemArgs.step(...(workingArgs as typeof stepArgs))

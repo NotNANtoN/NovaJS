@@ -1029,6 +1029,7 @@ export const PlayerStatePlugin: Plugin = {
             codec: PlayerStateCodec,
             authority: 'entity-owner',
             allowOwnerRemoval: false,
+            preserveOwnerLocalDelta: true,
             merge: mergeCombatPlayerState,
             projectStateForPeer: (encoded, context) =>
                 projectPlayerStateForObserver(encoded, context.recipientEntity),

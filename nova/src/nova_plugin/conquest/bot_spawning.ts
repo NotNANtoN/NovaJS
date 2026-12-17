@@ -11,7 +11,6 @@ import { Time } from 'nova_ecs/plugins/time_plugin';
 import { v4 as uuid } from 'uuid';
 import { BoardingNoticeComponent } from '../boarding_notice';
 import { EntityBudget, reserveEntity } from '../entity_budget';
-import { HiredEscortComponent } from '../escort_plugin';
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import {
     calculateJumpArrival,
@@ -42,7 +41,6 @@ import {
     ConquestBotState,
     ConquestBotTransferQueue,
     ConquestSectorOwner,
-    conquestGovtFromFaction,
     conquestNextHopToward,
     drainConquestBotTransfers,
     FEDERATION_GOVT,
@@ -65,8 +63,6 @@ import {
     ConquestPlayersRows,
     ConquestRuntimeState,
     ConquestShipsRows,
-    ORIGIN_POSITION,
-    ZERO_VECTOR,
 } from './runtime';
 
 export function resolveBotShipData(

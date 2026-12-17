@@ -10,10 +10,8 @@ import {
     MOVEMENT_ANGLE_QUANTUM,
     MOVEMENT_POSITION_QUANTUM,
     MOVEMENT_VELOCITY_QUANTUM,
-    MovementState,
     MovementStateComponent,
     quantizeMovementState,
-    quantizedMovementDelta,
     RemoteMovementPresentationComponent,
 } from '../movement_plugin';
 import { NEARBY_MOVEMENT_SNAPSHOT_INTERVAL_MS } from '../network_timing';
@@ -25,14 +23,11 @@ import {
     canSendOutbound,
     encodeComponentSnapshot,
     findEntityComponentByName,
-    policyFor,
-    replicationPolicies,
 } from './policy';
 import {
     containsMovementState,
     filterOutboundDelta,
     mergeEntityDeltas,
-    roundQuantum,
     withoutMovement,
 } from './delta_filters';
 import {
@@ -43,6 +38,7 @@ import {
     MultiplayerData,
     MultiplayerPhase,
     NEARBY_SNAPSHOT_RADIUS,
+    roundQuantum,
     ownerOf,
 } from './types';
 import { MultiplayerSession } from './session';

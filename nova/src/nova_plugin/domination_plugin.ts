@@ -523,7 +523,7 @@ export const DominationRequestSystem = new AsyncSystem({
             );
         }
 
-        // Load defense fleet ship definitions asynchronously without holding Immer drafts
+        // Load defense fleet ship definitions asynchronously using detached snapshots
         const count = computeDefenseFleetCount(planetSnap);
         const shipPool = await resolveDefenseShipIds(gameData, planetSnap, systemId);
         const defenderShips: ShipData[] = [];

@@ -14,9 +14,9 @@ import {
     hashCharCode,
     hashRawStringInto,
     hashStableValueInto,
+    quantizeEncodedMovement,
     UNHASHED_COMPONENTS,
 } from './types';
-import { quantizeEncodedMovement } from './delta_filters';
 
 /**
  * Gameplay authority contract
@@ -79,6 +79,7 @@ export interface ReplicationPolicy<T = unknown, Intent = unknown> {
     ) => unknown | undefined;
     readonly acceptInitialOwnerState?: boolean;
     readonly allowOwnerRemoval?: boolean;
+    readonly preserveOwnerLocalDelta?: boolean;
     readonly relayOwnerChanges?: boolean;
     readonly relay?: boolean;
 }
