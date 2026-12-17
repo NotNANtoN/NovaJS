@@ -124,9 +124,6 @@ export class NovaParse implements GameDataInterface {
             return e;
         });
 
-
-        this.idSpace.catch((_e: Error) => { });
-
         this.shipPICTMap = this.makeShipPictMap();
         this.targetPICTMap = this.makeShipPictMap(
             ship => ship.targetPictID, false, null);

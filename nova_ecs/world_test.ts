@@ -1563,4 +1563,80 @@ describe('world', () => {
         world.entities.set('foo', new Entity());
         expect(world.entities.get('foo')?.uuid).toEqual('foo');
     });
+
+    it('unsubscribes query cache listeners when removing a system', () => {
+        world.step();
+        const baselineEntitySubs = world.entities.events.setAlways.subscriberCount;
+        const baselineResourceSubs = world.resources.events.setAlways.subscriberCount;
+
+        const seen: number[] = [];
+        const tempSystem = new System({
+            name: 'TempSystem',
+            args: [FOO_COMPONENT] as const,
+            step: (foo) => {
+                seen.push(foo.x);
+            },
+        });
+
+        world.entities.set('e1', new Entity().addComponent(FOO_COMPONENT, { x: 7 }));
+        world.addSystem(tempSystem);
+        world.step();
+
+        expect(seen).toEqual([7]);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs + 1);
+        expect(world.resources.events.setAlways.subscriberCount).toBe(baselineResourceSubs + 1);
+
+        world.removeSystem(tempSystem);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+        expect(world.resources.events.setAlways.subscriberCount).toBe(baselineResourceSubs);
+
+        // Re-adding the removed system still works cleanly.
+        world.addSystem(tempSystem);
+        world.step();
+        expect(seen).toEqual([7, 7]);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs + 1);
+    });
+
+    it('keeps shared nested query subscriptions alive when another active system still uses them', () => {
+        world.step();
+        const baselineEntitySubs = world.entities.events.setAlways.subscriberCount;
+
+        const sharedSubQuery = new Query([FOO_COMPONENT] as const, 'SharedSubQuery');
+        const seenB: number[] = [];
+        const sysA = new System({
+            name: 'SysA',
+            args: [SingletonComponent, sharedSubQuery] as const,
+            step: () => { },
+        });
+        const sysB = new System({
+            name: 'SysB',
+            args: [SingletonComponent, sharedSubQuery] as const,
+            step: (_s, rows) => {
+                for (const [foo] of rows) {
+                    seenB.push(foo.x);
+                }
+            },
+        });
+
+        world.entities.set('e1', new Entity().addComponent(FOO_COMPONENT, { x: 1 }));
+        world.addSystem(sysA);
+        world.addSystem(sysB);
+        world.step();
+        expect(seenB).toEqual([1]);
+        // sysA.query + sysB.query + sharedSubQuery = 3 entries
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs + 3);
+
+        // Removing sysA must evict sysA.query, but keep sharedSubQuery subscribed for sysB.
+        world.removeSystem(sysA);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs + 2);
+
+        // Mutating entities must still invalidate sharedSubQuery for sysB.
+        world.entities.set('e2', new Entity().addComponent(FOO_COMPONENT, { x: 2 }));
+        world.step();
+        expect(seenB).toEqual([1, 1, 2]);
+
+        // Removing sysB evicts both sysB.query and sharedSubQuery.
+        world.removeSystem(sysB);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+    });
 });

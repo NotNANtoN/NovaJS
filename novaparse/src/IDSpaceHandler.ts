@@ -207,6 +207,7 @@ function isDirectory(path: string): Promise<boolean> {
             if (err) {
                 if (err.code == "ENOENT") {
                     fulfill(false);
+                    return;
                 }
                 reject(err);
             }
@@ -237,4 +238,4 @@ function readdir(path: string): Promise<Array<string>> {
 
 
 
-export { IDSpaceHandler, BadDirectoryStructureError };
+export { IDSpaceHandler, BadDirectoryStructureError, isDirectory };

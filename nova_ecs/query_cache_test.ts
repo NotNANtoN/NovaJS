@@ -126,26 +126,31 @@ describe('query cache', () => {
         expect(getArg).toHaveBeenCalledTimes(1);
     });
 
-    it('clearStepCache refreshes component results across step frames', () => {
-        const query = new Query([FooComponent]);
-        const e1 = new Entity().addComponent(FooComponent, { x: 100 });
-        entities.set('e1', e1);
+    it('unsubscribes entity and resource listeners on delete and clear', () => {
+        const q1 = new Query([FooComponent]);
+        const q2 = new Query([BazResource]);
 
-        const cached = queryCache.get(query);
-        getArg.and.returnValue(right({ x: 100 }));
-        cached.getResult();
-        expect(getArg).toHaveBeenCalledTimes(1);
+        expect(entities.events.setAlways.subscriberCount).toBe(0);
+        expect(resources.events.setAlways.subscriberCount).toBe(0);
 
-        // Within the same step, result is cached
-        cached.getResult();
-        expect(getArg).toHaveBeenCalledTimes(1);
+        queryCache.get(q1);
+        queryCache.get(q2);
+        expect(entities.events.setAlways.subscriberCount).toBe(2);
+        expect(resources.events.setAlways.subscriberCount).toBe(2);
 
-        // Between steps, clearStepCache invalidates cached values so updated/drafted components are refreshed
-        queryCache.clearStepCache();
-        getArg.and.returnValue(right({ x: 200 }));
-        const results = cached.getResult();
-        expect(getArg).toHaveBeenCalledTimes(2);
-        expect(results).toEqual([[{ x: 200 }]]);
+        queryCache.delete(q1);
+        expect(entities.events.setAlways.subscriberCount).toBe(1);
+        expect(resources.events.setAlways.subscriberCount).toBe(1);
+
+        // Deleting a query not in the cache must not create an entry or leak listeners.
+        const neverCached = new Query([BarComponent]);
+        expect(queryCache.delete(neverCached)).toBeFalse();
+        expect(entities.events.setAlways.subscriberCount).toBe(1);
+        expect(resources.events.setAlways.subscriberCount).toBe(1);
+
+        queryCache.clear();
+        expect(entities.events.setAlways.subscriberCount).toBe(0);
+        expect(resources.events.setAlways.subscriberCount).toBe(0);
     });
 
     it('invalidates the cache when a resource changes', () => {

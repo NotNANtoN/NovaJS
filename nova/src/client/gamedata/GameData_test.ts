@@ -149,3 +149,199 @@ describe('GameData image cache', () => {
         expect(load).not.toHaveBeenCalled();
     });
 });
+
+function createFakeIndexedDB(initialRecords: Map<string, { url: string; etag: string; data: unknown; timestamp: number }>) {
+    const store = {
+        get(key: string) {
+            const req: { result?: unknown; onsuccess?: () => void; onerror?: () => void } = {};
+            queueMicrotask(() => {
+                req.result = initialRecords.get(key);
+                req.onsuccess?.();
+            });
+            return req;
+        },
+        put(value: { url: string; etag: string; data: unknown; timestamp: number }) {
+            initialRecords.set(value.url, value);
+        },
+    };
+    const db = {
+        objectStoreNames: { contains: () => true },
+        createObjectStore: () => store,
+        transaction: () => {
+            const tx: { objectStore: () => typeof store; oncomplete?: () => void; onerror?: () => void } = {
+                objectStore: () => store,
+            };
+            queueMicrotask(() => tx.oncomplete?.());
+            return tx;
+        },
+    };
+    return {
+        open() {
+            const req: { result?: typeof db; onupgradeneeded?: () => void; onsuccess?: () => void; onerror?: () => void } = {};
+            queueMicrotask(() => {
+                req.result = db;
+                req.onsuccess?.();
+            });
+            return req;
+        },
+    };
+}
+
+describe('GameData metadata preload and retries', () => {
+    let GameDataClass: typeof GameData;
+    let idbRecords: Map<string, { url: string; etag: string; data: unknown; timestamp: number }>;
+    let origIndexedDB: PropertyDescriptor | undefined;
+    let origFetch: PropertyDescriptor | undefined;
+
+    beforeAll(async () => {
+        const documentDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
+        const windowDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'window');
+        Object.defineProperty(globalThis, 'document', {
+            configurable: true,
+            value: { createElement: () => ({ canPlayType: () => '' }) },
+        });
+        Object.defineProperty(globalThis, 'window', { configurable: true, value: {} });
+        try {
+            const mod = await import('./GameData');
+            GameDataClass = mod.GameData;
+        } finally {
+            if (documentDescriptor) Object.defineProperty(globalThis, 'document', documentDescriptor);
+            else Reflect.deleteProperty(globalThis, 'document');
+            if (windowDescriptor) Object.defineProperty(globalThis, 'window', windowDescriptor);
+            else Reflect.deleteProperty(globalThis, 'window');
+        }
+    });
+
+    beforeEach(() => {
+        idbRecords = new Map();
+        origIndexedDB = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+        origFetch = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+        Object.defineProperty(globalThis, 'indexedDB', {
+            configurable: true,
+            value: createFakeIndexedDB(idbRecords),
+        });
+    });
+
+    afterEach(() => {
+        if (origIndexedDB) Object.defineProperty(globalThis, 'indexedDB', origIndexedDB);
+        else Reflect.deleteProperty(globalThis, 'indexedDB');
+        if (origFetch) Object.defineProperty(globalThis, 'fetch', origFetch);
+        else Reflect.deleteProperty(globalThis, 'fetch');
+    });
+
+    it('issues only a single HEAD request on preload cache miss (stale ETag)', async () => {
+        idbRecords.set('/preloadData.json', {
+            url: '/preloadData.json',
+            etag: '"v1"',
+            data: { Ship: { old: true } },
+            timestamp: 1,
+        });
+
+        const calls: Array<{ url: string; method: string }> = [];
+        Object.defineProperty(globalThis, 'fetch', {
+            configurable: true,
+            value: async (input: string, init?: RequestInit) => {
+                const method = init?.method ?? 'GET';
+                calls.push({ url: input, method });
+                if (method === 'HEAD') {
+                    return new Response(null, { status: 200, headers: { ETag: '"v2"' } });
+                }
+                return new Response(JSON.stringify({ Ship: { fresh: true } }), {
+                    status: 200,
+                    headers: { ETag: '"v2"', 'Content-Type': 'application/json' },
+                });
+            },
+        });
+
+        const shipGettable = { gotten: {} as Record<string, unknown> };
+        const instance = Object.assign(Object.create(GameDataClass.prototype), {
+            data: { Ship: shipGettable },
+        }) as unknown as { preload(): Promise<Record<string, unknown>> };
+
+        const result = await instance.preload();
+        expect(result).toEqual({ Ship: { fresh: true } });
+        expect(shipGettable.gotten).toEqual({ fresh: true });
+        expect(calls).toEqual([
+            { url: '/preloadData.json', method: 'HEAD' },
+            { url: '/preloadData.json', method: 'GET' },
+        ]);
+    });
+
+    it('reuses cached preload payload with a single HEAD request when ETag matches', async () => {
+        idbRecords.set('/preloadData.json', {
+            url: '/preloadData.json',
+            etag: '"v2"',
+            data: { Ship: { cached: true } },
+            timestamp: 1,
+        });
+
+        const calls: Array<{ url: string; method: string }> = [];
+        Object.defineProperty(globalThis, 'fetch', {
+            configurable: true,
+            value: async (input: string, init?: RequestInit) => {
+                const method = init?.method ?? 'GET';
+                calls.push({ url: input, method });
+                return new Response(null, { status: 200, headers: { ETag: '"v2"' } });
+            },
+        });
+
+        const shipGettable = { gotten: {} as Record<string, unknown> };
+        const instance = Object.assign(Object.create(GameDataClass.prototype), {
+            data: { Ship: shipGettable },
+        }) as unknown as { preload(): Promise<Record<string, unknown>> };
+
+        const result = await instance.preload();
+        expect(result).toEqual({ Ship: { cached: true } });
+        expect(shipGettable.gotten).toEqual({ cached: true });
+        expect(calls).toEqual([{ url: '/preloadData.json', method: 'HEAD' }]);
+    });
+
+    it('does not retry 404 or other non-retryable 4xx responses in fetchMetadataWithEtag', async () => {
+        const harness = Object.create(GameDataClass.prototype) as unknown as {
+            fetchMetadataWithEtag(url: string, maxRetries?: number, delayMs?: number): Promise<{ data: unknown; etag: string | null }>;
+        };
+
+        for (const status of [400, 403, 404]) {
+            let fetchCount = 0;
+            Object.defineProperty(globalThis, 'fetch', {
+                configurable: true,
+                value: async () => {
+                    fetchCount++;
+                    return new Response('missing', { status, statusText: 'Client Error' });
+                },
+            });
+
+            await expectAsync(
+                harness.fetchMetadataWithEtag('/missing.json', 4, 1),
+            ).toBeRejectedWithError(`Failed to load metadata /missing.json: ${status} Client Error`);
+            expect(fetchCount).toBe(1);
+        }
+    });
+
+    it('retries transient 408, 429, and 503 responses in fetchMetadataWithEtag', async () => {
+        const harness = Object.create(GameDataClass.prototype) as unknown as {
+            fetchMetadataWithEtag(url: string, maxRetries?: number, delayMs?: number): Promise<{ data: unknown; etag: string | null }>;
+        };
+
+        for (const status of [408, 429, 503]) {
+            let fetchCount = 0;
+            Object.defineProperty(globalThis, 'fetch', {
+                configurable: true,
+                value: async () => {
+                    fetchCount++;
+                    if (fetchCount === 1) {
+                        return new Response('retry later', { status, statusText: 'Transient' });
+                    }
+                    return new Response(JSON.stringify({ ok: true }), {
+                        status: 200,
+                        headers: { ETag: '"ok"' },
+                    });
+                },
+            });
+
+            const res = await harness.fetchMetadataWithEtag('/transient.json', 3, 1);
+            expect(fetchCount).toBe(2);
+            expect(res).toEqual({ data: { ok: true }, etag: '"ok"' });
+        }
+    });
+});

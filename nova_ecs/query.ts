@@ -5,6 +5,7 @@ import { Component, UnknownComponent } from "./component";
 import { Entity } from "./entity";
 import { EcsEvent } from "./events";
 import { Resource, UnknownResource } from "./resource";
+import { ReadonlyResourceMap } from "./resource_map";
 
 const querySymbol = Symbol('Query');
 
@@ -80,7 +81,7 @@ export class Query<QueryArgs extends readonly ArgTypes[]
      * Optional O(1) predicate indicating pending deferred work (e.g. AsyncSystem
      * patches) that must bypass `stepExcludeComponent` until flushed.
      */
-    stepHasPendingWork?: () => boolean;
+    stepHasPendingWork?: (resources: ReadonlyResourceMap) => boolean;
 
     constructor(readonly args: QueryArgs, readonly name?: string) {
         const modifiers = args.filter(arg => arg instanceof ArgModifier) as UnknownArgModifier[];

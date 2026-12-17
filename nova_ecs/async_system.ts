@@ -8,7 +8,7 @@ import { BaseSystemArgs, System } from "./system";
 import { DefaultMap } from "./utils";
 
 
-class AsyncSystemData {
+export class AsyncSystemData {
     systems: DefaultMap<string /* system name */,
         DefaultMap<string /* entity uuid */, {
             patches: Patch[][],
@@ -22,7 +22,13 @@ class AsyncSystemData {
                 }
             })
         );
+    pendingPatchUuids = new Map<string /* system name */, Set<string>>();
     done: Promise<void> = Promise.resolve();
+
+    hasPendingPatches(systemName: string): boolean {
+        const pending = this.pendingPatchUuids.get(systemName);
+        return pending !== undefined && pending.size > 0;
+    }
 }
 
 export const AsyncSystemResource = new Resource<AsyncSystemData>('AsyncSystemResource');
@@ -45,7 +51,6 @@ const OptionalStepEvent = Optional(StepEvent);
 
 export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly ArgTypes[]>
     extends System<[typeof AsyncSystemResource, typeof UUID, typeof OptionalStepEvent, ...StepArgTypes]> {
-    readonly pendingPatchUuids = new Set<string>();
 
     constructor(systemArgs: AsyncSystemArgs<StepArgTypes>) {
         const alwaysRunOnEvents = systemArgs.alwaysRunOnEvents ?? true;
@@ -81,7 +86,7 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                     }
                     (stepArgs as any)[Symbol.for('immer-state')] = false;
                     entityStatus.patches = [];
-                    this.pendingPatchUuids.delete(UUID);
+                    asyncSystemData.pendingPatchUuids.get(this.name)?.delete(UUID);
                 }
                 if (willSkip || (canSkip && systemArgs.canSkipStep?.(...stepArgs))) {
                     entityStatus.running = false;
@@ -134,9 +139,15 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                         }
                         draftsFinished = true;
 
-                        if (shouldApply && patches.length > 0) {
+                        if (shouldApply && patches.length > 0
+                            && system.has(UUID) && system.get(UUID) === entityStatus) {
                             entityStatus.patches.push(patches);
-                            this.pendingPatchUuids.add(UUID);
+                            let pending = asyncSystemData.pendingPatchUuids.get(this.name);
+                            if (!pending) {
+                                pending = new Set<string>();
+                                asyncSystemData.pendingPatchUuids.set(this.name, pending);
+                            }
+                            pending.add(UUID);
                         }
                     })
                     .finally(() => {
@@ -170,6 +181,9 @@ const AsyncSystemCleanup = new System({
     step(deleted, asyncSystemData) {
         for (const entities of asyncSystemData.systems.values()) {
             entities.delete(deleted);
+        }
+        for (const pending of asyncSystemData.pendingPatchUuids.values()) {
+            pending.delete(deleted);
         }
     }
 });

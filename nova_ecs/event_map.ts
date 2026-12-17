@@ -8,6 +8,9 @@ export class SyncSubject<V> {
     get hasSubscribers(): boolean {
         return this.subscriptions.size > 0;
     }
+    get subscriberCount(): number {
+        return this.subscriptions.size;
+    }
     subscribe(callback: Callback<V>) {
         const subscription: SyncSubscription = {
             unsubscribe: () => {

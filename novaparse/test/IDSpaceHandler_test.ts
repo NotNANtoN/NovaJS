@@ -1,5 +1,6 @@
 import "jasmine";
-import { IDSpaceHandler } from "../src/IDSpaceHandler";
+import * as path from "path";
+import { BadDirectoryStructureError, IDSpaceHandler, isDirectory } from "../src/IDSpaceHandler";
 import { NovaResources } from "../src/resource_parsers/ResourceHolderBase";
 import { fixturePath } from "../../test/fixture_path";
 
@@ -64,6 +65,15 @@ describe("IDSpaceHandler", function() {
     it("should defer errors to when a specific idSpace is requested", async function() {
         const broken = new IDSpaceHandler("./not/a/real/path/");
         const brokenSpace = broken.getIDSpace("nova");
-        await expectAsync(brokenSpace).toBeRejected();
+        await expectAsync(brokenSpace).toBeRejectedWithError(BadDirectoryStructureError);
+    });
+
+    it("isDirectory resolves false on ENOENT, true on directories, false on files, and rejects non-ENOENT errors", async function() {
+        const dirPath = fixturePath("novaparse/test/IDSpaceHandlerTestFilesystem");
+        const filePath = fixturePath("resource_fork/test.rez");
+        expect(await isDirectory(dirPath)).toBeTrue();
+        expect(await isDirectory(filePath)).toBeFalse();
+        expect(await isDirectory(path.join(dirPath, "does-not-exist-enoent"))).toBeFalse();
+        await expectAsync(isDirectory(path.join(filePath, "child-under-file"))).toBeRejected();
     });
 });
