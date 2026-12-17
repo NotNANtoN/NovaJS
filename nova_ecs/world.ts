@@ -470,13 +470,16 @@ export class World {
         const useFastStep = isStep && entities === undefined;
         for (let s = 0; s < sysCount; s++) {
             const bound = boundSystems[s];
-            if (this.systemsByEvent.get(eventWithEntities.event) !== boundSystems
-                && this.nameSystemMap.get(bound.system.name) !== bound.system) {
-                continue;
+            let queryEntry = bound.queryEntry;
+            if (this.systemsByEvent.get(eventWithEntities.event) !== boundSystems) {
+                if (this.nameSystemMap.get(bound.system.name) !== bound.system) {
+                    continue;
+                }
+                queryEntry = this.queries.get(bound.system.query);
             }
             const argList = useFastStep
-                ? bound.queryEntry.getStepResult(event)
-                : bound.queryEntry.getResult({ entities, event });
+                ? queryEntry.getStepResult(event)
+                : queryEntry.getResult({ entities, event });
             const len = argList.length;
             if (len === 0) continue;
             const stepFn = bound.system.step as (...a: unknown[]) => void;

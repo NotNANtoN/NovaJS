@@ -1964,4 +1964,162 @@ describe('world', () => {
         expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
         expect(world.resources.events.setAlways.subscriberCount).toBe(baselineResourceSubs);
     });
+
+    it('runs a downstream system removed and re-added mid-step against live entities and subscriptions', () => {
+        world.step();
+        const baselineEntitySubs = world.entities.events.setAlways.subscriberCount;
+        const baselineResourceSubs = world.resources.events.setAlways.subscriberCount;
+
+        const seenByB: number[][] = [];
+        let shouldReAdd = false;
+
+        const sysB = new System({
+            name: 'DownstreamReAddedStepSysB',
+            args: [FOO_COMPONENT] as const,
+            step: (foo) => {
+                seenByB[seenByB.length - 1].push(foo.x);
+            },
+        });
+
+        const sysA = new System({
+            name: 'ReAdderStepSysA',
+            before: [sysB],
+            args: [SingletonComponent, GetWorld] as const,
+            step: (_s, w) => {
+                seenByB.push([]);
+                if (shouldReAdd) {
+                    shouldReAdd = false;
+                    w.removeSystem(sysB);
+                    w.addSystem(sysB);
+                }
+            },
+        });
+
+        world.entities.set('e1', new Entity().addComponent(FOO_COMPONENT, { x: 1 }));
+        world.addSystem(sysA);
+        world.addSystem(sysB);
+
+        // Warm up boundSystems and query cache.
+        world.step();
+        expect(seenByB).toEqual([[1]]);
+
+        // Remove and re-add sysB mid-step: sysB must still run on live entities this step.
+        shouldReAdd = true;
+        world.step();
+        expect(seenByB).toEqual([[1], [1]]);
+
+        // Subsequent entity mutations must be observed by sysB's live QueryCacheEntry.
+        world.entities.set('e2', new Entity().addComponent(FOO_COMPONENT, { x: 2 }));
+        world.step();
+        expect(seenByB).toEqual([[1], [1], [1, 2]]);
+
+        world.removeSystem(sysA);
+        world.removeSystem(sysB);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+        expect(world.resources.events.setAlways.subscriberCount).toBe(baselineResourceSubs);
+    });
+
+    it('runs a downstream system removed and re-added mid-targeted-event against live entities and subscriptions', () => {
+        world.step();
+        const baselineEntitySubs = world.entities.events.setAlways.subscriberCount;
+        const baselineResourceSubs = world.resources.events.setAlways.subscriberCount;
+
+        const TargetedEvent = new EcsEvent<'noop' | 'readd'>('TargetedReAddEvent');
+        const subQuery = new Query([BAR_COMPONENT] as const, 'TargetedReAddSubQuery');
+        const seenByB: Array<[number, string[]]> = [];
+
+        const sysB = new System({
+            name: 'DownstreamReAddedEventSysB',
+            events: [TargetedEvent],
+            args: [FOO_COMPONENT, subQuery] as const,
+            step: (foo, bars) => {
+                seenByB.push([foo.x, bars.map(([bar]) => bar.y)]);
+            },
+        });
+
+        const sysA = new System({
+            name: 'ReAdderEventSysA',
+            events: [TargetedEvent],
+            before: [sysB],
+            args: [TargetedEvent, FOO_COMPONENT, GetWorld] as const,
+            step: (action, _foo, w) => {
+                if (action === 'readd') {
+                    w.removeSystem(sysB);
+                    w.addSystem(sysB);
+                }
+            },
+        });
+
+        world.entities.set('target', new Entity().addComponent(FOO_COMPONENT, { x: 10 }));
+        world.entities.set('bar1', new Entity().addComponent(BAR_COMPONENT, { y: 'b1' }));
+        world.addSystem(sysA);
+        world.addSystem(sysB);
+
+        // Warm up boundSystems and query cache.
+        world.emitNow(TargetedEvent, 'noop', ['target']);
+        expect(seenByB).toEqual([[10, ['b1']]]);
+
+        // Remove and re-add sysB mid-targeted-event: sysB must still run with live entries.
+        world.emitNow(TargetedEvent, 'readd', ['target']);
+        expect(seenByB).toEqual([
+            [10, ['b1']],
+            [10, ['b1']],
+        ]);
+
+        // Subsequent mutations to both targeted entities and subQuery entities must stay live.
+        world.entities.set('bar2', new Entity().addComponent(BAR_COMPONENT, { y: 'b2' }));
+        world.entities.set('target2', new Entity().addComponent(FOO_COMPONENT, { x: 20 }));
+        world.emitNow(TargetedEvent, 'noop', ['target2']);
+        expect(seenByB).toEqual([
+            [10, ['b1']],
+            [10, ['b1']],
+            [20, ['b1', 'b2']],
+        ]);
+
+        world.removeSystem(sysA);
+        world.removeSystem(sysB);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+        expect(world.resources.events.setAlways.subscriberCount).toBe(baselineResourceSubs);
+    });
+
+    it('keeps runQuery(parentQuery) live after removing a system that shares its subQuery', () => {
+        const subQuery = new Query([FOO_COMPONENT] as const, 'SharedRunQuerySub');
+        const parentQuery = new Query([SingletonComponent, subQuery] as const, 'ParentRunQuery');
+
+        const sysA = new System({
+            name: 'SharedSubQueryOwnerSysA',
+            args: [SingletonComponent, subQuery] as const,
+            step: () => { },
+        });
+
+        const runQuery = world.resources.get(RunQuery)!;
+        const readParentXs = () => {
+            const rows = runQuery(parentQuery);
+            expect(rows.length).toBe(1);
+            return rows[0][1].map(([foo]) => foo.x);
+        };
+
+        world.entities.set('e1', new Entity().addComponent(FOO_COMPONENT, { x: 1 }));
+        world.addSystem(sysA);
+        world.step();
+
+        // Populate parentQuery cache and childEntries while sysA shares subQuery.
+        expect(readParentXs()).toEqual([1]);
+        expect(readParentXs()).toEqual([1]);
+
+        // Removing sysA deletes subQuery from QueryCache; parentQuery must invalidate childEntries.
+        world.removeSystem(sysA);
+
+        // Add a new entity matching subQuery: runQuery(parentQuery) must reflect it.
+        world.entities.set('e2', new Entity().addComponent(FOO_COMPONENT, { x: 2 }));
+        expect(readParentXs()).toEqual([1, 2]);
+        expect(readParentXs()).toEqual([1, 2]);
+
+        // Subsequent mutations must continue to update runQuery(parentQuery) live.
+        world.entities.set('e3', new Entity().addComponent(FOO_COMPONENT, { x: 3 }));
+        expect(readParentXs()).toEqual([1, 2, 3]);
+
+        world.entities.delete('e1');
+        expect(readParentXs()).toEqual([2, 3]);
+    });
 });

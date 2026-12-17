@@ -170,4 +170,57 @@ describe('query cache', () => {
 
         expect(getArg).toHaveBeenCalledTimes(2);
     });
+
+    it('invalidates surviving parent entries when a cached child query is deleted', () => {
+        const subQuery = new Query([FooComponent] as const, 'ChildQuery');
+        const parentQuery = new Query([BarComponent, subQuery] as const, 'ParentQuery');
+
+        let cache: QueryCache;
+        const resolveArg: World['getArg'] = (arg, entity) => {
+            if (arg === FooComponent) {
+                return right(entity.components.get(FooComponent) as never);
+            }
+            if (arg === BarComponent) {
+                return right(entity.components.get(BarComponent) as never);
+            }
+            if (arg instanceof Query) {
+                return right(cache.get(arg).getResult() as never);
+            }
+            throw new Error(`Unexpected arg ${String(arg)}`);
+        };
+        cache = new QueryCache(entities, resources, resolveArg);
+
+        entities.set('parent', new Entity().addComponent(BarComponent, { y: 'p' }));
+        entities.set('f1', new Entity().addComponent(FooComponent, { x: 1 }));
+
+        const parentEntry = cache.get(parentQuery);
+        const readParent = () => parentEntry.getResult().map(
+            ([bar, foos]) => [bar.y, foos.map(([foo]) => foo.x)]
+        );
+
+        // Warm up parentEntry and its cached childEntries reference to subQuery.
+        expect(readParent()).toEqual([['p', [1]]]);
+        expect(parentEntry.valid).toBeTrue();
+        expect(readParent()).toEqual([['p', [1]]]);
+
+        // Deleting subQuery must invalidate parentEntry so it drops the dead child reference.
+        expect(cache.delete(subQuery)).toBeTrue();
+        expect(parentEntry.valid).toBeFalse();
+
+        // Adding a new entity matching subQuery must be reflected and stay live afterwards.
+        entities.set('f2', new Entity().addComponent(FooComponent, { x: 2 }));
+        expect(readParent()).toEqual([['p', [1, 2]]]);
+        expect(parentEntry.valid).toBeTrue();
+
+        entities.set('f3', new Entity().addComponent(FooComponent, { x: 3 }));
+        expect(parentEntry.valid).toBeFalse();
+        expect(readParent()).toEqual([['p', [1, 2, 3]]]);
+
+        entities.delete('f1');
+        expect(parentEntry.valid).toBeFalse();
+        expect(readParent()).toEqual([['p', [2, 3]]]);
+
+        cache.clear();
+        expect(entities.events.setAlways.subscriberCount).toBe(0);
+    });
 });

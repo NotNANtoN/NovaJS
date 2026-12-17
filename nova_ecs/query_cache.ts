@@ -21,6 +21,7 @@ export type FastResolveArg = (
 export interface QueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes[]> {
     readonly valid: boolean;
     unsubscribe: () => void;
+    invalidateChildEntries?(): void;
     getResultForEntity(entity: Entity,
         event?: readonly [EcsEvent<unknown>, unknown]): Either<undefined, ArgsToData<Args>>;
     getResult(args?: {
@@ -182,6 +183,12 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
             this.childEntries = undefined;
             this.resultValid = false;
         };
+    }
+
+    invalidateChildEntries(): void {
+        this.childEntries = undefined;
+        this.entityResults.clear();
+        this.resultValid = false;
     }
 
     private getChildEntries(): QueryCacheEntry[] {
@@ -399,7 +406,15 @@ export class QueryCache extends DefaultMap<Query, QueryCacheEntry> {
         if (super.has(query)) {
             super.get(query).unsubscribe();
         }
-        return super.delete(query);
+        const deleted = super.delete(query);
+        if (deleted) {
+            for (const [otherQuery, entry] of this) {
+                if (otherQuery.queries.includes(query)) {
+                    entry.invalidateChildEntries?.();
+                }
+            }
+        }
+        return deleted;
     };
 
     override clear(): void {
