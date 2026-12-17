@@ -1,6 +1,6 @@
 import { Resource } from 'nova_ecs/resource';
 import { resourceId, sameResourceId } from '../common/resource_id';
-import { hasMissionBit, type PlayerState, setMissionBit } from './player_state';
+import { hasMissionBit, type PlayerState, setMissionBit, withComputedFreeSpace } from './player_state';
 
 export interface RevisionCommitter {
     readonly retired: boolean;
@@ -36,10 +36,7 @@ function isAcknowledged(revision: number | undefined, remoteRevision: number | u
 
 /** Copy with overrides, keeping the non-enumerable freeSpace getter. */
 export function withPlayerStateOverrides(state: PlayerState, overrides: Partial<PlayerState>): PlayerState {
-    const copy = { ...state, ...overrides } as PlayerState;
-    const freeSpace = Object.getOwnPropertyDescriptor(state, 'freeSpace');
-    if (freeSpace?.get) Object.defineProperty(copy, 'freeSpace', freeSpace);
-    return copy;
+    return withComputedFreeSpace({ ...state, ...overrides });
 }
 
 function stellarMatches(destroyedStellars: readonly string[],

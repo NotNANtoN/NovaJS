@@ -1,7 +1,7 @@
 import 'jasmine';
 import { Angle, Vector } from './datatypes/vector';
 import { Position } from './datatypes/position';
-import { applyPatches, cloneValue, diffValues, Patch, valuesEqual } from './patch';
+import { applyPatches, applyPatchesBestEffort, cloneValue, diffValues, Patch, valuesEqual } from './patch';
 
 describe('patch engine', () => {
     function roundTrip<T>(base: T, next: T): { patches: Patch[]; result: T } {
@@ -227,5 +227,23 @@ describe('patch engine', () => {
         expect(patched.has(itemB)).toBeTrue();
         expect(patched.has(itemC)).toBeTrue();
         expect(patched.has(itemA)).toBeFalse();
+    });
+
+    it('applyPatchesBestEffort applies each patch at most once when a later patch fails and handles missing replace value', () => {
+        const stepArgs: [{ items: string[]; note?: string }, { deleted?: string } | undefined] = [
+            { items: ['initial'], note: 'keep' },
+            undefined,
+        ];
+        const patches: Patch[] = [
+            { op: 'add', path: [0, 'items', 1], value: 'pushed-once' },
+            { op: 'replace', path: [1, 'deleted'], value: 'stale' },
+            { op: 'replace', path: [0, 'note'] }, // JSON-stripped undefined value
+        ];
+
+        applyPatchesBestEffort(stepArgs, patches);
+
+        expect(stepArgs[0].items).toEqual(['initial', 'pushed-once']);
+        expect('note' in stepArgs[0]).toBeTrue();
+        expect(stepArgs[0].note).toBeUndefined();
     });
 });

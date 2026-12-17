@@ -1,7 +1,7 @@
 import { ArgsToData, ArgTypes, UUID } from "./arg_types";
 import { DeleteEvent, StepEvent } from "./events";
 import { Optional } from "./optional";
-import { applyPatches, cloneValue, diffValues, isCloneableContainer, Patch } from "./patch";
+import { applyPatchesBestEffort, cloneValue, diffValues, isCloneableContainer, Patch } from "./patch";
 import { Plugin } from "./plugin";
 import { Resource } from "./resource";
 import { BaseSystemArgs, System } from "./system";
@@ -46,20 +46,11 @@ export interface AsyncSystemArgs<StepArgTypes extends readonly ArgTypes[]>
 const OptionalStepEvent = Optional(StepEvent);
 
 function applyAsyncPatchesSafely(stepArgs: unknown[], patches: readonly Patch[]): void {
-    try {
-        applyPatches(stepArgs, patches);
-    } catch {
-        // Concurrent synchronous mutations may have shrunk an array or removed
-        // an optional component while the async step was in flight. Apply each
-        // still-valid patch individually and skip stale paths cleanly.
-        for (let i = 0; i < patches.length; i++) {
-            try {
-                applyPatches(stepArgs, [patches[i]]);
-            } catch {
-                // Ignore stale/invalid path from concurrent mutation.
-            }
-        }
-    }
+    // Concurrent synchronous mutations may have shrunk an array or removed
+    // an optional component while the async step was in flight. Apply each
+    // patch at most once so stale paths skip cleanly without re-running
+    // earlier non-idempotent patches (such as array pushes).
+    applyPatchesBestEffort(stepArgs, patches);
 }
 
 export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly ArgTypes[]>
@@ -105,6 +96,7 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                 let baseSnapshots: unknown[];
                 let workingArgs: unknown[];
                 let diffIndices: number[];
+                let stepPromise: Promise<void | boolean>;
                 try {
                     if (willSkip || (canSkip && systemArgs.canSkipStep?.(...stepArgs))) {
                         entityStatus.running = false;
@@ -129,12 +121,14 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                             workingArgs[i] = arg;
                         }
                     }
+
+                    stepPromise = systemArgs.step(...(workingArgs as typeof stepArgs));
                 } catch (e) {
                     entityStatus.running = false;
                     throw e;
                 }
 
-                entityStatus.promise = systemArgs.step(...(workingArgs as typeof stepArgs))
+                entityStatus.promise = stepPromise
                     .then(apply => {
                         const shouldApply = apply == null || Boolean(apply);
                         if (!shouldApply) {

@@ -76,7 +76,7 @@ class DeferredSerializeCommunicator implements Communicator {
 
     sendMessage(message: unknown): void {
         // Model a real transport that serializes after the ECS step has
-        // finalized and revoked its Immer drafts.
+        // completed and subsequent mutations may occur.
         this.sent.push(message);
     }
 }

@@ -319,6 +319,128 @@ export function diffValues(
     return out;
 }
 
+function applySinglePatch(root: unknown, patch: Patch): unknown {
+    const path = patch.path;
+    const len = path.length;
+    const value = patch.op === 'replace' && !('value' in patch) ? undefined : patch.value;
+    if (len === 0) {
+        if (patch.op === 'remove') {
+            return undefined;
+        }
+        return cloneValue(value);
+    }
+
+    let curr: unknown = root;
+    for (let j = 0; j < len - 1; j++) {
+        const segment = path[j];
+        if (curr instanceof Map) {
+            curr = curr.get(segment);
+        } else if (curr !== null && typeof curr === 'object') {
+            if (FORBIDDEN_KEYS.has(segment)) {
+                throw new Error(`Forbidden patch path segment: ${String(segment)}`);
+            }
+            if (Array.isArray(curr)) {
+                if (
+                    typeof segment !== 'number'
+                    || !Number.isInteger(segment)
+                    || segment < 0
+                    || segment >= curr.length
+                ) {
+                    throw new Error(`Invalid array traversal index: ${String(segment)}`);
+                }
+                curr = curr[segment];
+            } else {
+                curr = (curr as Record<string | number, unknown>)[segment];
+            }
+        } else {
+            throw new Error(`Cannot traverse patch path ${path.join('/')} at segment ${String(segment)}`);
+        }
+    }
+
+    const key = path[len - 1];
+    if (curr instanceof Map) {
+        if (patch.op === 'remove') {
+            curr.delete(key);
+        } else {
+            curr.set(key, cloneValue(value));
+        }
+    } else if (curr instanceof Set) {
+        if (patch.op === 'remove') {
+            curr.delete(value);
+        } else if (patch.op === 'add') {
+            curr.add(value);
+        } else {
+            curr.delete(key);
+            curr.add(value);
+        }
+    } else if (curr !== null && typeof curr === 'object') {
+        if (FORBIDDEN_KEYS.has(key)) {
+            throw new Error(`Forbidden patch key: ${String(key)}`);
+        }
+        if (Array.isArray(curr)) {
+            if (key === 'length') {
+                if (
+                    patch.op !== 'replace'
+                    || typeof value !== 'number'
+                    || !Number.isInteger(value)
+                    || value < 0
+                    || value > curr.length
+                ) {
+                    throw new Error(`Invalid array length patch: ${String(value)}`);
+                }
+                curr.length = value;
+            } else if (patch.op === 'add') {
+                if (key === '-') {
+                    curr.push(cloneValue(value));
+                } else if (
+                    typeof key === 'number'
+                    && Number.isInteger(key)
+                    && key >= 0
+                    && key <= curr.length
+                ) {
+                    if (key < curr.length) {
+                        curr.splice(key, 0, cloneValue(value));
+                    } else {
+                        curr.push(cloneValue(value));
+                    }
+                } else {
+                    throw new Error(`Invalid array add index: ${String(key)}`);
+                }
+            } else if (patch.op === 'remove') {
+                if (
+                    typeof key === 'number'
+                    && Number.isInteger(key)
+                    && key >= 0
+                    && key < curr.length
+                ) {
+                    curr.splice(key, 1);
+                } else {
+                    throw new Error(`Invalid array remove index: ${String(key)}`);
+                }
+            } else {
+                if (
+                    typeof key === 'number'
+                    && Number.isInteger(key)
+                    && key >= 0
+                    && key < curr.length
+                ) {
+                    curr[key] = cloneValue(value);
+                } else {
+                    throw new Error(`Invalid array replace index: ${String(key)}`);
+                }
+            }
+        } else if (patch.op === 'remove') {
+            delete (curr as Record<string | number, unknown>)[key];
+        } else {
+            (curr as Record<string | number, unknown>)[key] = cloneValue(value);
+        }
+    } else {
+        throw new Error(`Cannot apply patch op "${patch.op}" at path ${path.join('/')}`);
+    }
+
+    return root;
+}
+
 /**
  * Applies `patches` onto `target` in place (or returns a replaced root when
  * a patch targets `path: []`). Never uses proxies.
@@ -326,124 +448,23 @@ export function diffValues(
 export function applyPatches<T>(target: T, patches: readonly Patch[]): T {
     let root: unknown = target;
     for (let i = 0; i < patches.length; i++) {
-        const patch = patches[i];
-        const path = patch.path;
-        const len = path.length;
-        if (len === 0) {
-            if (patch.op === 'remove') {
-                root = undefined;
-            } else {
-                root = cloneValue(patch.value);
-            }
-            continue;
-        }
+        root = applySinglePatch(root, patches[i]);
+    }
+    return root as T;
+}
 
-        let curr: unknown = root;
-        for (let j = 0; j < len - 1; j++) {
-            const segment = path[j];
-            if (curr instanceof Map) {
-                curr = curr.get(segment);
-            } else if (curr !== null && typeof curr === 'object') {
-                if (FORBIDDEN_KEYS.has(segment)) {
-                    throw new Error(`Forbidden patch path segment: ${String(segment)}`);
-                }
-                if (Array.isArray(curr)) {
-                    if (
-                        typeof segment !== 'number'
-                        || !Number.isInteger(segment)
-                        || segment < 0
-                        || segment >= curr.length
-                    ) {
-                        throw new Error(`Invalid array traversal index: ${String(segment)}`);
-                    }
-                    curr = curr[segment];
-                } else {
-                    curr = (curr as Record<string | number, unknown>)[segment];
-                }
-            } else {
-                throw new Error(`Cannot traverse patch path ${path.join('/')} at segment ${String(segment)}`);
-            }
-        }
-
-        const key = path[len - 1];
-        if (curr instanceof Map) {
-            if (patch.op === 'remove') {
-                curr.delete(key);
-            } else {
-                curr.set(key, cloneValue(patch.value));
-            }
-        } else if (curr instanceof Set) {
-            if (patch.op === 'remove') {
-                curr.delete(patch.value);
-            } else if (patch.op === 'add') {
-                curr.add(patch.value);
-            } else {
-                curr.delete(key);
-                curr.add(patch.value);
-            }
-        } else if (curr !== null && typeof curr === 'object') {
-            if (FORBIDDEN_KEYS.has(key)) {
-                throw new Error(`Forbidden patch key: ${String(key)}`);
-            }
-            if (Array.isArray(curr)) {
-                if (key === 'length') {
-                    if (
-                        patch.op !== 'replace'
-                        || typeof patch.value !== 'number'
-                        || !Number.isInteger(patch.value)
-                        || patch.value < 0
-                        || patch.value > curr.length
-                    ) {
-                        throw new Error(`Invalid array length patch: ${String(patch.value)}`);
-                    }
-                    curr.length = patch.value;
-                } else if (patch.op === 'add') {
-                    if (key === '-') {
-                        curr.push(cloneValue(patch.value));
-                    } else if (
-                        typeof key === 'number'
-                        && Number.isInteger(key)
-                        && key >= 0
-                        && key <= curr.length
-                    ) {
-                        if (key < curr.length) {
-                            curr.splice(key, 0, cloneValue(patch.value));
-                        } else {
-                            curr.push(cloneValue(patch.value));
-                        }
-                    } else {
-                        throw new Error(`Invalid array add index: ${String(key)}`);
-                    }
-                } else if (patch.op === 'remove') {
-                    if (
-                        typeof key === 'number'
-                        && Number.isInteger(key)
-                        && key >= 0
-                        && key < curr.length
-                    ) {
-                        curr.splice(key, 1);
-                    } else {
-                        throw new Error(`Invalid array remove index: ${String(key)}`);
-                    }
-                } else {
-                    if (
-                        typeof key === 'number'
-                        && Number.isInteger(key)
-                        && key >= 0
-                        && key < curr.length
-                    ) {
-                        curr[key] = cloneValue(patch.value);
-                    } else {
-                        throw new Error(`Invalid array replace index: ${String(key)}`);
-                    }
-                }
-            } else if (patch.op === 'remove') {
-                delete (curr as Record<string | number, unknown>)[key];
-            } else {
-                (curr as Record<string | number, unknown>)[key] = cloneValue(patch.value);
-            }
-        } else {
-            throw new Error(`Cannot apply patch op "${patch.op}" at path ${path.join('/')}`);
+/**
+ * Applies each patch at most once inside its own `try/catch` so a stale or
+ * unresolvable patch is skipped cleanly without aborting subsequent patches or
+ * double-applying earlier non-idempotent patches (such as array pushes).
+ */
+export function applyPatchesBestEffort<T>(target: T, patches: readonly Patch[]): T {
+    let root: unknown = target;
+    for (let i = 0; i < patches.length; i++) {
+        try {
+            root = applySinglePatch(root, patches[i]);
+        } catch {
+            // Skip individual stale/unresolvable patch.
         }
     }
     return root as T;

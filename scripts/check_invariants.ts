@@ -480,7 +480,7 @@ function extractModuleImports(sourceFile: ts.SourceFile): ExtractedImport[] {
         } else if (
             ts.isCallExpression(node)
             && node.expression.kind === ts.SyntaxKind.ImportKeyword
-            && node.arguments.length === 1
+            && node.arguments.length >= 1
             && (ts.isStringLiteral(node.arguments[0])
                 || ts.isNoSubstitutionTemplateLiteral(node.arguments[0]))
         ) {
@@ -489,7 +489,7 @@ function extractModuleImports(sourceFile: ts.SourceFile): ExtractedImport[] {
             ts.isCallExpression(node)
             && ts.isIdentifier(node.expression)
             && node.expression.text === 'require'
-            && node.arguments.length === 1
+            && node.arguments.length >= 1
             && (ts.isStringLiteral(node.arguments[0])
                 || ts.isNoSubstitutionTemplateLiteral(node.arguments[0]))
         ) {

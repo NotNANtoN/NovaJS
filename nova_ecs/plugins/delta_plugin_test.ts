@@ -751,4 +751,179 @@ describe('Delta Plugin', () => {
         });
         expect(deltaMaker1.getDelta(clientEntity)).toBeUndefined();
     });
+
+    it('mutates Stat in-place with zero encode/decode calls on applyRemoteDelta when no merge policy applies', () => {
+        class InPlaceStat {
+            changed = false;
+            constructor(public current: number) { }
+            hasPendingDelta() { return this.changed; }
+            markSent() { this.changed = false; }
+        }
+        let encodeCalls = 0;
+        let decodeCalls = 0;
+        const InPlaceStatCodec = new t.Type<InPlaceStat, { current: number }, unknown>(
+            'InPlaceStat',
+            (u): u is InPlaceStat => u instanceof InPlaceStat,
+            (u, c) => {
+                decodeCalls++;
+                return t.type({ current: t.number }).validate(u, c)._tag === 'Right'
+                    ? t.success(new InPlaceStat((u as { current: number }).current))
+                    : t.failure(u, c);
+            },
+            s => {
+                encodeCalls++;
+                return { current: s.current };
+            },
+        );
+        const StatComp = new Component<InPlaceStat>('InPlaceStatComp');
+        deltaMaker1.addComponent(StatComp, {
+            componentType: InPlaceStatCodec,
+            deltaType: t.partial({ current: t.number }),
+            snapshotValue: s => {
+                s.markSent();
+                return s;
+            },
+            isSnapshotDirty: (_a, b) => b.hasPendingDelta(),
+            getDelta: (_a, b) => (b.hasPendingDelta() ? { current: b.current } : undefined),
+            applyDelta: (s, d) => {
+                if (d.current !== undefined) s.current = d.current;
+            },
+        });
+
+        const stat = new InPlaceStat(100);
+        const entity = new Entity().addComponent(StatComp, stat);
+        deltaMaker1.getDelta(entity);
+        deltaMaker1.clearDirty(entity);
+        encodeCalls = 0;
+        decodeCalls = 0;
+
+        let mergeCalled = false;
+        deltaMaker1.applyRemoteDelta(
+            entity,
+            {
+                componentDeltas: new Map<string, unknown>([
+                    [StatComp.name, { current: 75 }],
+                ]),
+            },
+            (_comp, _local, remote) => {
+                mergeCalled = true;
+                return remote;
+            },
+            () => false,
+        );
+
+        expect(mergeCalled).toBeFalse();
+        expect(encodeCalls).toBe(0);
+        expect(decodeCalls).toBe(0);
+        expect(entity.components.get(StatComp)).toBe(stat);
+        expect(stat.current).toBe(75);
+    });
+
+    it('preserves pending local edits on non-merge components and falls back when componentStates merge returns undefined', () => {
+        const PairComponent = new Component<{ a: number; b: number }>('NonMergePair');
+        const PairCodec = t.type({ a: t.number, b: t.number });
+        deltaMaker1.addComponent(PairComponent, { componentType: PairCodec });
+        deltaMaker2.addComponent(PairComponent, { componentType: PairCodec });
+
+        const localEntity = new Entity().addComponent(PairComponent, { a: 1, b: 1 });
+        const remoteEntity = new Entity().addComponent(PairComponent, { a: 1, b: 1 });
+        deltaMaker1.getDelta(localEntity);
+        deltaMaker1.clearDirty(localEntity);
+        deltaMaker2.getDelta(remoteEntity);
+        deltaMaker2.clearDirty(remoteEntity);
+
+        // Local edits `a`, remote edits `b`. With hasMergePolicy returning false,
+        // local edits on non-merge components must be preserved across applyRemoteDelta.
+        localEntity.components.get(PairComponent)!.a = 10;
+        remoteEntity.components.get(PairComponent)!.b = 20;
+        const remoteDelta = deltaMaker2.getDelta(remoteEntity)!;
+
+        deltaMaker1.applyRemoteDelta(
+            localEntity,
+            remoteDelta,
+            (_comp, _local, remote) => remote,
+            () => false,
+        );
+
+        expect(localEntity.components.get(PairComponent)).toEqual({ a: 10, b: 20 });
+        const outbound = deltaMaker1.getDelta(localEntity);
+        expect(outbound?.componentDeltas?.get(PairComponent.name)).toEqual([
+            { op: 'replace', path: ['a'], value: 10 },
+        ]);
+
+        // Returning undefined from mergeComponent on componentStates falls back to default remote apply.
+        deltaMaker1.applyRemoteDelta(
+            localEntity,
+            {
+                componentStates: new Map<string, unknown>([
+                    [PairComponent.name, { a: 55, b: 66 }],
+                ]),
+            },
+            () => undefined,
+            () => true,
+        );
+        expect(localEntity.components.get(PairComponent)).toEqual({ a: 55, b: 66 });
+    });
+
+    it('reports deleted undefined-valued marker components as dirty in isDirty and isComponentDirty', () => {
+        const entity = new Entity().addComponent(UndefinedMarkerComponent, undefined);
+        deltaMaker1.getDelta(entity);
+        deltaMaker1.clearDirty(entity);
+
+        expect(deltaMaker1.isDirty(entity)).toBeFalse();
+        expect(deltaMaker1.isComponentDirty(entity, UndefinedMarkerComponent)).toBeFalse();
+
+        // Populate checkList via isDirty while clean, then delete the marker and clear the flag
+        // to exercise the checkList loop in isDirty as well as isComponentDirty.
+        entity.components.delete(UndefinedMarkerComponent);
+        deltaMaker1.clearDirty(entity);
+
+        expect(deltaMaker1.isComponentDirty(entity, UndefinedMarkerComponent)).toBeTrue();
+        expect(deltaMaker1.isDirty(entity)).toBeTrue();
+        const removed = deltaMaker1.getDelta(entity);
+        expect(removed?.removeComponents).toEqual(new Set([UndefinedMarkerComponent.name]));
+        expect(deltaMaker1.isComponentDirty(entity, UndefinedMarkerComponent)).toBeFalse();
+    });
+
+    it('does not mutate opaque non-self-tracking class baselines in-place during applyRemoteUpdate', () => {
+        class OpaqueBox {
+            constructor(public value: number) { }
+        }
+        const OpaqueCodec = new t.Type<OpaqueBox, { value: number }, unknown>(
+            'OpaqueBox',
+            (u): u is OpaqueBox => u instanceof OpaqueBox,
+            (u, c) => t.type({ value: t.number }).validate(u, c)._tag === 'Right'
+                ? t.success(new OpaqueBox((u as { value: number }).value))
+                : t.failure(u, c),
+            box => ({ value: box.value }),
+        );
+        const OpaqueComp = new Component<OpaqueBox>('OpaqueBoxComp');
+        const baselines: OpaqueBox[] = [];
+        deltaMaker1.addComponent(OpaqueComp, {
+            componentType: OpaqueCodec,
+            snapshotValue: box => {
+                const snap = new OpaqueBox(box.value);
+                baselines.push(snap);
+                return snap;
+            },
+            isSnapshotDirty: (a, b) => a.value !== b.value,
+            getDelta: (a, b) => (a.value !== b.value ? [{ op: 'replace', path: ['value'], value: b.value }] : undefined),
+        });
+
+        const entity = new Entity().addComponent(OpaqueComp, new OpaqueBox(1));
+        deltaMaker1.getDelta(entity);
+        deltaMaker1.clearDirty(entity);
+        const firstBaseline = baselines[0];
+
+        // Dirty locally, then apply a remote update that changes the value.
+        entity.components.get(OpaqueComp)!.value = 2;
+        deltaMaker1.applyRemoteUpdate(entity, () => {
+            entity.components.get(OpaqueComp)!.value = 3;
+        });
+
+        // Original opaque baseline object must never be mutated in place.
+        expect(firstBaseline.value).toBe(1);
+        expect(entity.components.get(OpaqueComp)!.value).toBe(3);
+        expect(deltaMaker1.getDelta(entity)).toBeUndefined();
+    });
 });

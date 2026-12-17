@@ -213,8 +213,9 @@ export function applyInboundEntityDeltas(ctx: InboundMessageContext, message: Me
                                         }
                                         return merged;
                                     }
-                                    return remote;
+                                    return undefined;
                                 },
+                                component => Boolean(policyFor(component.name).merge),
                             );
                             // DeltaMaker only preserves changes that are
                             // still pending. A held trigger can already have

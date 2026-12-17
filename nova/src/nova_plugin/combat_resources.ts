@@ -210,7 +210,7 @@ export function mergeCombatOutfits(local: OutfitsState, remote: OutfitsState,
     return result;
 }
 
-/** Not serialized: class instances are intentionally not Immer drafts. */
+/** Not serialized: opaque class instances are kept out of ECS patch cloning. */
 export class CombatAuthority {
     constructor(readonly ledger: CombatLedger, readonly token: string,
         public balance: CombatResources, public state: PlayerState) {}
@@ -814,9 +814,9 @@ export function applyCombatReceipt(state: PlayerState, result: CombatShopResult)
  */
 export async function requestShipGrant(state: PlayerState, shipId: string, source: ShipGrantSource,
     apply: (result: CombatShopResult) => void = result => applyCombatReceipt(state, result)): Promise<CombatShopResult> {
-    // Snapshot now: the caller's state is often an ECS draft that is revoked
-    // before the response arrives, and the mission entry that justifies the
-    // grant may be removed right after its OnSuccess runs.
+    // Snapshot now: the live state may mutate before the response arrives,
+    // and the mission entry that justifies the grant may be removed right
+    // after its OnSuccess runs.
     const snapshot = toPersistentPlayerState(state);
     const send = (revision: number, action: CombatShopAction = 'grant') => fetchCombatShop(JSON.stringify({
         token: getPersistentPlayerToken(), action, planet: snapshot.lastLandedPlanet,

@@ -811,4 +811,70 @@ describe('async system', () => {
 
         expect(entity.components.get(PairComp)).toEqual({ a: 10, b: 99 });
     });
+
+    it('does not double-apply an array push when a subsequent patch fails on a concurrently deleted optional component', async () => {
+        const ListComp = new Component<{ items: string[] }>('AsyncPushList');
+        const OptComp = new Component<{ note: string }>('AsyncDeletedOpt');
+
+        const asyncSystem = new AsyncSystem({
+            name: 'PushAndMutateOptSystem',
+            exclusive: true,
+            args: [ListComp, Optional(OptComp)] as const,
+            step: async (list, opt) => {
+                await sleep(10);
+                list.items.push('once');
+                if (opt) {
+                    opt.note = 'stale-after-delete';
+                }
+            },
+        });
+        world.addSystem(asyncSystem);
+
+        const entity = new Entity()
+            .addComponent(ListComp, { items: ['existing'] })
+            .addComponent(OptComp, { note: 'initial' });
+        world.entities.set('e-push-once', entity);
+
+        world.step();
+        // Concurrently delete the optional component while the async step is in flight.
+        entity.components.delete(OptComp);
+
+        clock.tick(11);
+        await world.resources.get(AsyncSystemResource)?.done;
+
+        expect(() => world.step()).not.toThrow();
+        expect(entity.components.get(ListComp)!.items).toEqual(['existing', 'once']);
+    });
+
+    it('resets exclusive running flag if system step throws synchronously', async () => {
+        let calls = 0;
+        const asyncSystem = new AsyncSystem({
+            name: 'SyncThrowExclusiveSystem',
+            exclusive: true,
+            args: [FOO_COMPONENT] as const,
+            step: (foo) => {
+                calls++;
+                if (calls === 1) {
+                    throw new Error('sync boom');
+                }
+                return sleep(5).then(() => {
+                    foo.x = 77;
+                });
+            },
+        });
+        world.addSystem(asyncSystem);
+
+        const entity = new Entity().addComponent(FOO_COMPONENT, { x: 1 });
+        world.entities.set('e-sync-throw', entity);
+
+        expect(() => world.step()).toThrowError('sync boom');
+        // Next step must NOT be wedged by running === true.
+        expect(() => world.step()).not.toThrow();
+        expect(calls).toBe(2);
+
+        clock.tick(10);
+        await world.resources.get(AsyncSystemResource)?.done;
+        world.step();
+        expect(entity.components.get(FOO_COMPONENT)!.x).toBe(77);
+    });
 });

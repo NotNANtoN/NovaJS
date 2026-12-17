@@ -8,7 +8,7 @@ import { Resource } from '../resource';
 import { isLeft } from 'nova_ecs/either';
 import { Serializer, SerializerPlugin, SerializerResource } from './serializer_plugin';
 import { EventMap } from '../event_map';
-import { applyPatches, cloneValue, diffValues, isCloneableContainer, Patch, valuesEqual } from '../patch';
+import { applyPatches, applyPatchesBestEffort, cloneValue, diffValues, isCloneableContainer, Patch, valuesEqual } from '../patch';
 
 
 export interface OptionalComponentDelta<Data, Delta> {
@@ -167,6 +167,10 @@ export class DeltaMaker {
 
         for (let i = 0; i < checkList.length; i++) {
             const entry = checkList[i];
+            if (!entity.components.has(entry.component)) {
+                tracking.dirty = true;
+                return true;
+            }
             const data = entity.components.get(entry.component);
             if (!Object.is(entry.trackedData, data)) {
                 tracking.dirty = true;
@@ -203,8 +207,11 @@ export class DeltaMaker {
             return false;
         }
         this.track(entity);
-        const data = entity.components.get(comp);
         const deltaComponent = entity.components.get(DeltaComponent);
+        if (!entity.components.has(comp)) {
+            return Boolean(deltaComponent?.components.has(comp));
+        }
+        const data = entity.components.get(comp);
         if (!deltaComponent
             || !deltaComponent.components.has(comp)
             || !Object.is(deltaComponent.components.get(comp), data)
@@ -641,13 +648,17 @@ export class DeltaMaker {
                     continue;
                 }
 
-                const postSnap = this.captureReadOnlySnapshot(deltaFuncs, postData);
-                const remoteChanges = diffValues(preSnaps.get(component), postSnap);
                 let nextBaseline: unknown;
-                try {
-                    nextBaseline = applyPatches(cloneValue(origBaseline), remoteChanges);
-                } catch {
+                if (typeof origBaseline === 'object' && origBaseline !== null && !isCloneableContainer(origBaseline)) {
                     nextBaseline = this.makeBaseline(deltaFuncs, postData);
+                } else {
+                    const postSnap = this.captureReadOnlySnapshot(deltaFuncs, postData);
+                    const remoteChanges = diffValues(preSnaps.get(component), postSnap);
+                    try {
+                        nextBaseline = applyPatches(cloneValue(origBaseline), remoteChanges);
+                    } catch {
+                        nextBaseline = this.makeBaseline(deltaFuncs, postData);
+                    }
                 }
                 deltaComponent.components.set(component, postData);
                 deltaComponent.snapshots.set(component, nextBaseline);
@@ -668,7 +679,8 @@ export class DeltaMaker {
      * Applies a remote `EntityDelta` directly to the components named in `delta`
      * without disturbing untouched components' baselines or `Stat` dirty flags.
      *
-     * When `mergeComponent` is supplied, merged components record the pre-merge
+     * When `mergeComponent` is supplied (and `hasMergePolicy` returns true for
+     * the component, or is omitted), merged components record the pre-merge
      * remote value as their new baseline and install `merged` as the live value
      * without replaying `pending` on top of the merge result.
      */
@@ -680,6 +692,7 @@ export class DeltaMaker {
             local: unknown,
             remote: unknown,
         ) => unknown,
+        hasMergePolicy?: (component: UnknownComponent) => boolean,
     ): void {
         const tracking = this.trackedEntities.get(entity);
         const wasTracked = tracking !== undefined;
@@ -722,30 +735,36 @@ export class DeltaMaker {
                 const remote = decoded.right;
                 const deltaFuncs = this.componentDeltas.get(component);
                 const hadLocal = entity.components.has(component);
+                const useMerge = Boolean(
+                    mergeComponent && hadLocal && (!hasMergePolicy || hasMergePolicy(component)),
+                );
 
-                if (mergeComponent && hadLocal) {
+                if (useMerge && mergeComponent) {
                     const local = entity.components.get(component);
                     const merged = mergeComponent(component, local, remote);
-                    if (!Object.is(local, merged)) {
-                        entity.components.set(component, merged);
-                    }
-                    if (wasTracked && deltaComponent && deltaFuncs) {
-                        const remoteBaseline = this.makeBaseline(deltaFuncs, remote);
-                        deltaComponent.components.set(component, merged);
-                        deltaComponent.snapshots.set(component, remoteBaseline);
-                        if (this.isBaselineDirty(deltaFuncs, remoteBaseline, merged)) {
-                            anyTouchedStillDirty = true;
+                    if (merged !== undefined) {
+                        if (!Object.is(local, merged)) {
+                            entity.components.set(component, merged);
                         }
+                        if (wasTracked && deltaComponent && deltaFuncs) {
+                            const remoteBaseline = this.makeBaseline(deltaFuncs, remote);
+                            deltaComponent.components.set(component, merged);
+                            deltaComponent.snapshots.set(component, remoteBaseline);
+                            if (this.isBaselineDirty(deltaFuncs, remoteBaseline, merged)) {
+                                anyTouchedStillDirty = true;
+                            }
+                        }
+                        continue;
                     }
-                } else {
-                    entity.components.set(component, remote);
-                    if (wasTracked && deltaComponent && deltaFuncs) {
-                        deltaComponent.components.set(component, remote);
-                        deltaComponent.snapshots.set(
-                            component,
-                            this.makeBaseline(deltaFuncs, remote),
-                        );
-                    }
+                }
+
+                entity.components.set(component, remote);
+                if (wasTracked && deltaComponent && deltaFuncs) {
+                    deltaComponent.components.set(component, remote);
+                    deltaComponent.snapshots.set(
+                        component,
+                        this.makeBaseline(deltaFuncs, remote),
+                    );
                 }
             }
 
@@ -778,8 +797,11 @@ export class DeltaMaker {
                 const isSelfTracking = Boolean(
                     deltaFuncs.snapshotValue && hasBaseline && Object.is(baseline, local),
                 );
+                const useMerge = Boolean(
+                    mergeComponent && (!hasMergePolicy || hasMergePolicy(component)),
+                );
 
-                if (mergeComponent) {
+                if (useMerge && mergeComponent) {
                     const remoteSource = hasBaseline && !isSelfTracking ? baseline : local;
                     const remoteBase = this.cloneForRemoteBase(deltaFuncs, remoteSource);
                     const applied = deltaFuncs.applyDelta(remoteBase, componentDelta.right);
@@ -948,25 +970,8 @@ export function patchApplyDelta<T>(componentData: T, delta: Patch[]) {
     if (!delta || delta.length === 0) {
         return componentData;
     }
-    try {
-        return applyPatches(componentData, delta);
-    } catch {
-        // If a batch patch fails (e.g. due to a concurrent local merge or a
-        // missing intermediate path), apply each valid patch individually so
-        // one stale path never aborts delta application for the whole entity.
-        let currentVal = componentData;
-        for (const patch of delta) {
-            try {
-                // JSON serialization strips `value: undefined` on replace patches
-                const normalizedPatch: Patch =
-                    patch.op === 'replace' && !('value' in patch)
-                        ? { ...patch, value: undefined }
-                        : patch;
-                currentVal = applyPatches(currentVal, [normalizedPatch]);
-            } catch {
-                // Ignore individual unresolvable patch
-            }
-        }
-        return currentVal;
-    }
+    // Apply each patch at most once so a stale path (e.g. from a concurrent
+    // local merge or missing intermediate path) skips cleanly without aborting
+    // the entity update or double-applying earlier non-idempotent patches.
+    return applyPatchesBestEffort(componentData, delta);
 }
