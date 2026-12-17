@@ -454,4 +454,100 @@ describe('spaceport landing recovery', () => {
             dom.cleanup();
         }
     });
+
+    it('disposes Spaceport DOM backdrops and modal entries even when non-singleton entities are deleted before SpaceportPlugin.remove()', async () => {
+        const { Subject } = await import('rxjs');
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { domModalManager } = await import('../ui/dom_modal_manager');
+        const { SpaceportComponent, SpaceportPlugin } = await import('./spaceport_plugin');
+        const { ControlsSubject } = await import('../nova_plugin/controls_plugin');
+        const { PlanetComponent } = await import('../nova_plugin/planet_plugin');
+        const { GameDataResource } = await import('../nova_plugin/game_data_resource');
+        const { ScreenSize } = await import('./screen_size_plugin');
+        const { SerializerPlugin } = await import('nova_ecs/plugins/serializer_plugin');
+        const { NcbRuntimeResource } = await import('../nova_plugin/ncb_runtime');
+        const dom = installFakeDom();
+        try {
+            const world = new World();
+            const data = new MockGameData();
+            const planet = {
+                ...getDefaultPlanetData(),
+                id: 'nova:160',
+                name: 'New Ireland',
+                landingDesc: 'New Ireland landing.',
+                hasOutfitter: true,
+                services: ['outfitter'],
+            };
+            data.data.Planet.map.set('nova:160', planet);
+            world.addPlugin(SerializerPlugin);
+            world.resources.set(GameDataResource, data);
+            world.resources.set(ControlsSubject, new Subject());
+            world.resources.set(ScreenSize, { x: 1280, y: 800 });
+            world.resources.set(NcbRuntimeResource, {} as any);
+            world.addPlugin(SpaceportPlugin);
+
+            const planetEntity = new Entity().addComponent(PlanetComponent, planet);
+            world.entities.set('planet-160', planetEntity);
+            // Step once so SpaceportProvider attaches SpaceportComponent and tracks it
+            world.step();
+
+            const spaceport = planetEntity.components.get(SpaceportComponent)!;
+            expect(spaceport).toBeDefined();
+            await spaceport.buildPromise;
+            // Mount visible backdrop and open modal entry
+            spaceport.container.visible = true;
+            expect(domModalManager.hasOpenModal()).toBeTrue();
+            expect(dom.body.querySelector('.nova-ui-backdrop')).not.toBeNull();
+
+            // Simulate leaveGameWorld(): delete all non-singleton entities BEFORE removeAllPlugins()
+            for (const uuid of [...world.entities.keys()]) {
+                if (uuid !== 'singleton') {
+                    world.entities.delete(uuid);
+                }
+            }
+            SpaceportPlugin.remove!(world);
+
+            expect(domModalManager.hasOpenModal()).toBeFalse();
+            expect(dom.body.querySelector('.nova-ui-backdrop')).toBeNull();
+        } finally {
+            domModalManager.clear();
+            dom.cleanup();
+        }
+    });
+
+    it('does not leak domModalManager entry or wheel listener if Starmap.dispose() runs while buildPromise is pending', async () => {
+        const { Subject } = await import('rxjs');
+        const PIXI = await import('pixi.js');
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { domModalManager } = await import('../ui/dom_modal_manager');
+        const { Starmap } = await import('../spaceport/starmap');
+        const dom = installFakeDom();
+        try {
+            const data = new MockGameData() as any;
+            let releaseBuild!: () => void;
+            const buildGate = new Promise<void>(resolve => { releaseBuild = resolve; });
+            const originalIds = data.ids;
+            Object.defineProperty(data, 'ids', {
+                value: buildGate.then(() => originalIds),
+                configurable: true,
+            });
+            data.spriteFromPict = () => new PIXI.Sprite();
+            data.textureFromPict = async () => PIXI.Texture.EMPTY;
+
+            const controlEvents = new Subject<any>();
+            const starmap = new Starmap(data, 'nova:128', controlEvents);
+
+            const showPromise = starmap.show(['nova:128']);
+            // Dispose Starmap before buildPromise resolves
+            starmap.dispose();
+            releaseBuild();
+            const result = await showPromise;
+
+            expect(result).toEqual(['nova:128']);
+            expect(domModalManager.hasOpenModal()).toBeFalse();
+        } finally {
+            domModalManager.clear();
+            dom.cleanup();
+        }
+    });
 });

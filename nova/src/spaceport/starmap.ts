@@ -1144,6 +1144,9 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
 
     override async show(route: string[]) {
         await this.buildPromise
+        if (this.managed.disposed) {
+            return route;
+        }
         if (!this.systemGraph) {
             throw new Error('Expected system graph to be built')
         }

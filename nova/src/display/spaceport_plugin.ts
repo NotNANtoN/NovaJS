@@ -63,12 +63,21 @@ export const SpaceportComponent = new Component<Spaceport>("Spaceport");
 
 const LANDING_RECOVERY_MODAL_ID = 'nova-landing-recovery';
 
+interface SpaceportPluginState {
+    disposed: boolean;
+    spaceports: Set<Spaceport>;
+}
+
+const SpaceportPluginStateResource = new Resource<SpaceportPluginState>('SpaceportPluginState');
+
 const SpaceportProvider = Provide({
     name: "SpaceportProvider",
     provided: SpaceportComponent,
-    args: [GameDataResource, ControlsSubject, PlanetComponent] as const,
-    factory(gameData, controls, planet) {
-        return new Spaceport(gameData as GameData, planet, controls);
+    args: [GameDataResource, ControlsSubject, PlanetComponent, Optional(SpaceportPluginStateResource)] as const,
+    factory(gameData, controls, planet, pluginState) {
+        const spaceport = new Spaceport(gameData as GameData, planet, controls);
+        pluginState?.spaceports.add(spaceport);
+        return spaceport;
     }
 });
 
@@ -109,12 +118,7 @@ interface RecoveryDialogHandle {
     close(): void;
 }
 
-interface SpaceportPluginState {
-    disposed: boolean;
-}
-
 const LandingRecoveryDialogResource = new Resource<RecoveryDialogHandle>('LandingRecoveryDialog');
-const SpaceportPluginStateResource = new Resource<SpaceportPluginState>('SpaceportPluginState');
 
 function landingRecoveryDialog(error: unknown, retry: () => Promise<void>): RecoveryDialogHandle {
     ensureStartMenuStyles();
@@ -206,9 +210,10 @@ export const LandSystem = new System({
         }
         let pluginState = world.resources.get(SpaceportPluginStateResource);
         if (!pluginState) {
-            pluginState = { disposed: false };
+            pluginState = { disposed: false, spaceports: new Set<Spaceport>() };
             world.resources.set(SpaceportPluginStateResource, pluginState);
         }
+        pluginState.spaceports.add(spaceport);
         const sessionState = pluginState;
 
         deImmerify(playerShip);
@@ -312,7 +317,10 @@ const SpaceportResizeSystem = new System({
 export const SpaceportPlugin: Plugin = {
     name: 'SpaceportPlugin',
     build(world) {
-        world.resources.set(SpaceportPluginStateResource, { disposed: false });
+        world.resources.set(SpaceportPluginStateResource, {
+            disposed: false,
+            spaceports: new Set<Spaceport>(),
+        });
         world.addSystem(SpaceportProvider);
         world.addSystem(LandSystem);
         world.addSystem(SpaceportResizeSystem);
@@ -321,6 +329,10 @@ export const SpaceportPlugin: Plugin = {
         const pluginState = world.resources.get(SpaceportPluginStateResource);
         if (pluginState) {
             pluginState.disposed = true;
+            for (const spaceport of pluginState.spaceports) {
+                spaceport.dispose?.();
+            }
+            pluginState.spaceports.clear();
         }
         world.resources.delete(SpaceportPluginStateResource);
         world.resources.get(LandingRecoveryDialogResource)?.close();
