@@ -48,6 +48,7 @@ import {
 import { MissionGoalEvent } from './mission_goals';
 import { PersBecomesSpecialShipComponent, PersComponent } from './pers_components';
 import { noteServerMissionBits, takePlayerStateEcho, CombatAuthorityComponent } from './combat_resources';
+import { ServerReconciliationResource, ServerReconciliationStore } from './server_reconciliation';
 import {
     areWingmates,
     calculateWingCombatShare,
@@ -387,6 +388,7 @@ export function recordShipGoalDetached(
     playerUuid: string,
     missionUuid: string,
     event: MissionGoalEvent,
+    reconciliation?: ServerReconciliationStore,
 ): Promise<void> {
     let queues = goalQueues.get(entities);
     if (!queues) {
@@ -410,7 +412,13 @@ export function recordShipGoalDetached(
         entity.components.set(PlayerStateComponent, nextState);
         const owner = entity.components.get(MultiplayerData)?.owner;
         if (owner) {
-            noteServerMissionBits(owner, diffMissionBits(before.missionBits, working.missionBits));
+            const authority = entity.components.get(CombatAuthorityComponent);
+            noteServerMissionBits(
+                owner,
+                diffMissionBits(before.missionBits, working.missionBits),
+                reconciliation,
+                authority,
+            );
         }
 
         // If a combat mission goal just completed in this system and the pilot
@@ -857,9 +865,10 @@ const MissionShipDeathSystem = new System({
         Entities,
         Optional(SystemIdResource),
         Optional(GameDataResource),
+        Optional(ServerReconciliationResource),
     ] as const,
     step(missionShip, players, playerStore, runtime, platform, entities,
-        systemId, gameData) {
+        systemId, gameData, reconciliation) {
         if (platform !== 'node') {
             return;
         }
@@ -878,6 +887,7 @@ const MissionShipDeathSystem = new System({
                 recipient.playerUuid,
                 recipient.missionUuid,
                 'destroyed',
+                reconciliation,
             );
         }
     },
@@ -896,9 +906,10 @@ const MissionShipChaseOffSystem = new System({
         Entities,
         Optional(SystemIdResource),
         Optional(GameDataResource),
+        Optional(ServerReconciliationResource),
     ] as const,
     step(jump, players, playerStore, runtime, platform, _singleton, entities,
-        systemId, gameData) {
+        systemId, gameData, reconciliation) {
         if (platform !== 'node') {
             return;
         }
@@ -923,6 +934,7 @@ const MissionShipChaseOffSystem = new System({
                 recipient.playerUuid,
                 recipient.missionUuid,
                 'chasedOff',
+                reconciliation,
             );
         }
     },
@@ -939,8 +951,9 @@ export const MissionShipBoardedSystem = new System({
         MissionRuntimeResource,
         PlatformResource,
         SingletonComponent,
+        Optional(ServerReconciliationResource),
     ] as const,
-    step(outcome, entities, players, playerStore, runtime, platform) {
+    step(outcome, entities, players, playerStore, runtime, platform, _singleton, reconciliation) {
         if (platform !== 'node') {
             return;
         }
@@ -952,7 +965,7 @@ export const MissionShipBoardedSystem = new System({
         const player = findPlayer(players, missionShip.playerToken, playerStore);
         if (player) {
             void recordShipGoalDetached(runtime, entities, player[0],
-                missionShip.missionUuid, 'boarded');
+                missionShip.missionUuid, 'boarded', reconciliation);
         }
     },
 });
@@ -970,9 +983,10 @@ const MissionShipDisabledSystem = new System({
         Entities,
         Optional(SystemIdResource),
         Optional(GameDataResource),
+        Optional(ServerReconciliationResource),
     ] as const,
     step(missionShip, _disabled, status, players, playerStore,
-        runtime, platform, entities, systemId, gameData) {
+        runtime, platform, entities, systemId, gameData, reconciliation) {
         if (platform !== 'node' || status.disabledRecorded) {
             return;
         }
@@ -992,6 +1006,7 @@ const MissionShipDisabledSystem = new System({
                 recipient.playerUuid,
                 recipient.missionUuid,
                 'disabled',
+                reconciliation,
             );
         }
     },
@@ -1009,9 +1024,10 @@ const MissionShipObservationSystem = new System({
         SystemIdResource,
         PlatformResource,
         Entities,
+        Optional(ServerReconciliationResource),
     ] as const,
     step(missionShip, status, behavior, players, playerStore,
-        runtime, systemId, platform, entities) {
+        runtime, systemId, platform, entities, reconciliation) {
         if (platform !== 'node' || status.observedRecorded
             || behavior.cloaked) {
             return;
@@ -1024,7 +1040,7 @@ const MissionShipObservationSystem = new System({
         }
         status.observedRecorded = true;
         void recordShipGoalDetached(runtime, entities, player[0],
-            missionShip.missionUuid, 'observed');
+            missionShip.missionUuid, 'observed', reconciliation);
     },
 });
 
@@ -1035,9 +1051,17 @@ const MissionShipObservationSystem = new System({
  */
 const MissionProgressEchoSystem = new System({
     name: 'MissionProgressEcho',
-    args: [MultiplayerData, PlayerStateComponent, GetEntity, PlatformResource] as const,
-    step(multiplayer, state, entity, platform) {
-        if (platform !== 'node' || !takePlayerStateEcho(multiplayer.owner)) {
+    args: [
+        MultiplayerData,
+        PlayerStateComponent,
+        GetEntity,
+        PlatformResource,
+        Optional(ServerReconciliationResource),
+    ] as const,
+    step(multiplayer, state, entity, platform, reconciliation) {
+        const authority = entity.components.get(CombatAuthorityComponent);
+        if (platform !== 'node'
+            || !takePlayerStateEcho(multiplayer.owner, reconciliation, authority)) {
             return;
         }
         const copy = decodePlayerState(plainSnapshot(state));
@@ -1115,6 +1139,7 @@ export const MissionShipsPlugin: Plugin = {
         world.removeSystem(MissionShipSpawnSystem);
         world.removeSystem(MissionShipBehaviorSystem);
         world.removeSystem(MissionShipDeathSystem);
+        world.removeSystem(MissionShipBoardedSystem);
         world.removeSystem(MissionShipChaseOffSystem);
         world.removeSystem(MissionShipDisabledSystem);
         world.removeSystem(MissionShipObservationSystem);

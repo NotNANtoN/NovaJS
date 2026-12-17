@@ -22,7 +22,8 @@ import {
 import {
     hasPendingServerDestruction as hasPendingServerDestructionInStore,
     mergeServerMissionProgress, recordServerMissionBits,
-    recordServerStellarChanges, ServerReconciliationStore, type StellarChange,
+    recordServerStellarChanges, ServerReconciliationResource,
+    ServerReconciliationStore, type StellarChange,
     takePlayerStateEcho as takePlayerStateEchoInStore,
     withPlayerStateOverrides as withState,
 } from './server_reconciliation';
@@ -75,6 +76,13 @@ function resolveSystemIds(ids: unknown, systemLookup: unknown): readonly string[
 const ammoIds = new Set<string>();
 const owners = new Map<string, CombatAuthority>();
 export function bindCombatOwner(owner: string, authority: CombatAuthority): void { owners.set(owner, authority); }
+export function unbindCombatOwner(owner: string, expected?: CombatAuthority): void {
+    if (expected !== undefined && owners.get(owner) !== expected) {
+        return;
+    }
+    owners.delete(owner);
+}
+export function hasCombatOwnerBinding(owner: string): boolean { return owners.has(owner); }
 export function registerCombatAmmoIds(ids: Iterable<string>): void { for (const id of ids) ammoIds.add(id); }
 /** Whether the server ledger (not the owner) holds this outfit's count. */
 export function isCombatAmmoId(id: string): boolean { return ammoIds.has(id); }
@@ -88,37 +96,59 @@ function ownerWrite(context: ReplicationMergeContext): boolean {
 function reconciliationForOwner(
     owner: string,
     store?: ServerReconciliationStore,
+    authority?: CombatAuthority,
 ): ServerReconciliationStore | undefined {
-    return store ?? owners.get(owner)?.ledger.reconciliation;
+    return store ?? authority?.ledger.reconciliation ?? owners.get(owner)?.ledger.reconciliation;
 }
 export function noteServerMissionBits(
     owner: string,
     changes: Iterable<readonly [number, boolean]>,
     store?: ServerReconciliationStore,
+    authority?: CombatAuthority,
 ): void {
-    const authority = owners.get(owner);
-    recordServerMissionBits(owner, authority, changes, store ?? authority?.ledger.reconciliation);
+    const resolvedAuthority = authority ?? owners.get(owner);
+    recordServerMissionBits(
+        owner,
+        resolvedAuthority,
+        changes,
+        reconciliationForOwner(owner, store, resolvedAuthority),
+    );
 }
 export function noteServerStellarChanges(
     owner: string,
     changes: Iterable<StellarChange>,
     store?: ServerReconciliationStore,
+    authority?: CombatAuthority,
 ): void {
-    const authority = owners.get(owner);
-    recordServerStellarChanges(owner, authority, changes, store ?? authority?.ledger.reconciliation);
+    const resolvedAuthority = authority ?? owners.get(owner);
+    recordServerStellarChanges(
+        owner,
+        resolvedAuthority,
+        changes,
+        reconciliationForOwner(owner, store, resolvedAuthority),
+    );
 }
 export function hasPendingServerDestruction(
     owner: string,
     planetId: string,
     store?: ServerReconciliationStore,
+    authority?: CombatAuthority,
 ): boolean {
-    return hasPendingServerDestructionInStore(owner, planetId, reconciliationForOwner(owner, store));
+    return hasPendingServerDestructionInStore(
+        owner,
+        planetId,
+        reconciliationForOwner(owner, store, authority),
+    );
 }
 export function takePlayerStateEcho(
     owner: string,
     store?: ServerReconciliationStore,
+    authority?: CombatAuthority,
 ): boolean {
-    return takePlayerStateEchoInStore(owner, reconciliationForOwner(owner, store));
+    return takePlayerStateEchoInStore(
+        owner,
+        reconciliationForOwner(owner, store, authority),
+    );
 }
 function ownerForAuthority(authority: CombatAuthority): string | undefined {
     for (const [owner, candidate] of owners) if (candidate === authority) return owner;
@@ -132,7 +162,8 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     // A decrease is an intent relative to a server-issued fuel basis, consumed
     // once. Absolute min(local, remote) would erase transfers/refills when an
     // older client snapshot arrives; trusting the submitted basis would mint fuel.
-    const authority = owners.get(context.owner);
+    const authority = context.localEntity?.components.get(CombatAuthorityComponent)
+        ?? owners.get(context.owner);
     const debit = authority ? authority.acceptOwnerFuel(remote) : 0;
     if (authority && debit > 0) {
         authority.balance.fuel = Math.max(0, authority.balance.fuel - debit);
@@ -142,12 +173,14 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     const serverHasNewerRevision = Boolean(
         authority && remoteRevision !== undefined && remoteRevision < authority.balance.revision,
     );
+    const reconciliation = context.world?.resources.get(ServerReconciliationResource)
+        ?? authority?.ledger.reconciliation;
     return mergeServerMissionProgress(local, withState(remote, {
         fuel,
         shipId: local.shipId,
         ...(serverHasNewerRevision ? { credits: authority!.state.credits } : {}),
         combatResources: authority?.state.combatResources ?? local.combatResources,
-    }), context.owner, remoteRevision, authority?.ledger.reconciliation);
+    }), context.owner, remoteRevision, reconciliation);
 }
 
 export function mergeCombatOutfits(local: OutfitsState, remote: OutfitsState,

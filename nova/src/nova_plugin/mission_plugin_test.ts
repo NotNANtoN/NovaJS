@@ -814,7 +814,7 @@ describe('auto-abort missions (Flags 0x0001)', () => {
         const state = createInitialPlayerState();
         acceptMission(state, mission, { initialPlanetId: 'nova:130' });
         expect(state.activeMissions.length).toBe(1);
-        expect(state.missionBits[6100]).toBe(false);
+        expect(Boolean(state.missionBits[6100])).toBe(false);
         await new MissionRuntime(fakeGameData(mission)).processLanding(state, 'nova:131');
         expect(state.activeMissions).toEqual([]);
         expect(state.missionBits[6100]).toBe(true);

@@ -48,10 +48,19 @@ export function setMissionBit(
     if (!Number.isInteger(bit) || bit < 0 || bit >= MAX_MISSION_BITS) {
         return;
     }
-    while (bits.length <= bit) {
-        bits.push(false);
+    if (value) {
+        while (bits.length <= bit) {
+            bits.push(false);
+        }
+        bits[bit] = true;
+        return;
     }
-    bits[bit] = value;
+    if (bit < bits.length) {
+        bits[bit] = false;
+        while (bits.length > 0 && !bits[bits.length - 1]) {
+            bits.pop();
+        }
+    }
 }
 
 export function diffMissionBits(
@@ -198,7 +207,9 @@ export const CronStateEntry = t.type({
 });
 export type CronStateEntry = t.TypeOf<typeof CronStateEntry>;
 
-function trimTrailingFalseBits(bits: readonly (boolean | undefined)[]): boolean[] {
+export function trimTrailingFalseBits(
+    bits: readonly (boolean | null | undefined)[],
+): boolean[] {
     let end = Math.min(bits.length, MAX_MISSION_BITS);
     while (end > 0 && !bits[end - 1]) {
         end--;
@@ -210,7 +221,7 @@ function trimTrailingFalseBits(bits: readonly (boolean | undefined)[]): boolean[
     return trimmed;
 }
 
-const MissionBitsCodec = new t.Type<boolean[], boolean[], unknown>(
+export const MissionBitsCodec = new t.Type<boolean[], boolean[], unknown>(
     'MissionBits',
     (value): value is boolean[] => {
         if (!Array.isArray(value) || value.length > MAX_MISSION_BITS) {
@@ -218,20 +229,19 @@ const MissionBitsCodec = new t.Type<boolean[], boolean[], unknown>(
         }
         for (let i = 0; i < value.length; i++) {
             const entry = value[i];
-            if (entry !== undefined && typeof entry !== 'boolean') {
+            if (entry !== undefined && entry !== null && typeof entry !== 'boolean') {
                 return false;
             }
         }
         return true;
     },
     (value, context) => {
-        if (!Array.isArray(value)) {
+        if (!Array.isArray(value) || value.length > MAX_MISSION_BITS) {
             return t.failure(value, context);
         }
-        const limit = Math.min(value.length, MAX_MISSION_BITS);
-        for (let i = 0; i < limit; i++) {
+        for (let i = 0; i < value.length; i++) {
             const entry = value[i];
-            if (entry !== undefined && typeof entry !== 'boolean') {
+            if (entry !== undefined && entry !== null && typeof entry !== 'boolean') {
                 return t.failure(value, context);
             }
         }
@@ -956,6 +966,7 @@ export function filterPlayerStateDeltaForObserver(
     encodedDelta: unknown,
     subjectWingId: unknown,
     recipientEntity?: { components: Map<any, any> },
+    sourceMissionBits?: readonly (boolean | null | undefined)[],
 ): unknown | undefined {
     if (!Array.isArray(encodedDelta)) {
         return encodedDelta;
@@ -964,12 +975,17 @@ export function filterPlayerStateDeltaForObserver(
         ? WINGMATE_OBSERVER_PLAYER_FIELDS
         : PUBLIC_OBSERVER_PLAYER_FIELDS;
     const kept: unknown[] = [];
+    const missionBitsPatches: Array<{ op?: string; path?: unknown[]; value?: unknown }> = [];
     for (const patch of encodedDelta) {
         if (!patch || typeof patch !== 'object') continue;
         const p = patch as { op?: string; path?: unknown[]; value?: unknown };
         if (!Array.isArray(p.path) || p.path.length === 0) continue;
         const root = String(p.path[0]);
         if (!allowed.has(root)) continue;
+        if (root === 'missionBits') {
+            missionBitsPatches.push(p);
+            continue;
+        }
         if (root === 'activeMissions' && p.path[2] === 'missionData') {
             continue;
         }
@@ -983,6 +999,30 @@ export function filterPlayerStateDeltaForObserver(
             continue;
         }
         kept.push(patch);
+    }
+    if (missionBitsPatches.length > 0) {
+        if (sourceMissionBits !== undefined) {
+            kept.push({
+                op: 'replace',
+                path: ['missionBits'],
+                value: trimTrailingFalseBits(sourceMissionBits),
+            });
+        } else {
+            const fullReplace = [...missionBitsPatches]
+                .reverse()
+                .find(p => p.path?.length === 1 && Array.isArray(p.value));
+            if (fullReplace && Array.isArray(fullReplace.value)) {
+                kept.push({
+                    op: 'replace',
+                    path: ['missionBits'],
+                    value: trimTrailingFalseBits(fullReplace.value as Array<boolean | null | undefined>),
+                });
+            } else {
+                for (const p of missionBitsPatches) {
+                    kept.push(p);
+                }
+            }
+        }
     }
     return kept.length > 0 ? kept : undefined;
 }
@@ -999,12 +1039,13 @@ export const PlayerStatePlugin: Plugin = {
             projectStateForPeer: (encoded, context) =>
                 projectPlayerStateForObserver(encoded, context.recipientEntity),
             filterDeltaForPeer: (encodedDelta, context) => {
-                const subjectWing = context.sourceEntity?.components
-                    .get(PlayerStateComponent)?.wingId;
+                const sourceState = context.sourceEntity?.components
+                    .get(PlayerStateComponent);
                 return filterPlayerStateDeltaForObserver(
                     encodedDelta,
-                    subjectWing,
+                    sourceState?.wingId,
                     context.recipientEntity,
+                    sourceState?.missionBits,
                 );
             },
         });

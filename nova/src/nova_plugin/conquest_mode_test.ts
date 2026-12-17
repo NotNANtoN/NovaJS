@@ -38,6 +38,7 @@ import {
     CONQUEST_STATE_ENTITY_UUID,
     ConquestBotComponent,
     ConquestMatchController,
+    ConquestMatchControllerResource,
     ConquestModePlugin,
     ConquestWorldStateComponent,
     conquestNextHopToward,
@@ -1289,7 +1290,7 @@ describe('Galactic Conquest Faction Warfare, Sector Capture, War Contracts, Real
         expect(frontier.captureProgress).toBeGreaterThan(0);
 
         // 2. Live ECS ConquestMatchSystem integration in Frontier Sector
-        resetDefaultConquestMatchController({ targetScore: 500, resetDelayMs: 5_000 }, 1_000);
+        const matchController = new ConquestMatchController({ targetScore: 500, resetDelayMs: 5_000 }, 1_000);
         const world = new World('conquest-frontier-capture-test');
         const gameData = new MockGameData();
         for (const id of ['nova:128', 'nova:187', 'nova:144', 'nova:129', 'nova:145', 'nova:167']) {
@@ -1305,6 +1306,7 @@ describe('Galactic Conquest Faction Warfare, Sector Capture, War Contracts, Real
         world.resources.set(PlatformResource, 'node');
         world.resources.set(RealmModeResource, 'conquest');
         world.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+        world.resources.set(ConquestMatchControllerResource, matchController);
         await world.addPlugin(DeltaPlugin);
         await world.addPlugin(TimePlugin);
         await world.addPlugin(MovementPlugin);

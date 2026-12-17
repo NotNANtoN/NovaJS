@@ -17,7 +17,6 @@ import { makeSystem } from './make_system';
 import { PlatformResource } from './platform_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { createInitialPlayerState, decodePlayerState, isStellarDestroyed, PlayerStateComponent } from './player_state';
-import { clearServerReconciliation } from './server_reconciliation';
 import { StellarBlastComponent } from './stellar_blast';
 import { stellarPresentation } from './stellar_visibility';
 
@@ -35,14 +34,12 @@ const PLANET_UUID = `planet ${PLANET.id}`;
  * other pilot in the room keeps the planet.
  */
 describe('networked stellar destruction', () => {
-    beforeEach(() => clearServerReconciliation());
-    const store = {
-        ready: Promise.resolve(), getTokenForPeer: (peer: string) => `tok-${peer}`,
-        get: async () => undefined, save: async () => undefined, bindPeer() { },
-        getSnapshots: async () => [],
-    } as any;
-
     async function setup() {
+        const store = {
+            ready: Promise.resolve(), getTokenForPeer: (peer: string) => `tok-${peer}`,
+            get: async () => undefined, save: async () => undefined, bindPeer() { },
+            getSnapshots: async () => [],
+        } as any;
         const gameData = new MockGameData();
         gameData.data.Planet.map.set(PLANET.id, PLANET);
         gameData.data.System.map.set('nova:130', {

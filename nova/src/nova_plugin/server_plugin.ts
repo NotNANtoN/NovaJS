@@ -4,7 +4,7 @@ import { wallClockNow } from 'nova_ecs/plugins/time_plugin';
 import { Entities, GetEntity, GetWorld, UUID } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
 import { CombatAuthority, CombatAuthorityComponent, bindCombatOwner, combatLedger,
-    makePlayerDataWithCombatResources as makePlayerData } from './combat_resources';
+    makePlayerDataWithCombatResources as makePlayerData, unbindCombatOwner } from './combat_resources';
 import { ShipComponent } from './ship_plugin';
 import { OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
 import { ServerEnergyTransferSystem } from './energy_transfer_plugin';
@@ -234,6 +234,7 @@ export const ManageClientsSystem = new System({
                     void playerStore.flush().catch(error => console.error(
                         'Failed to flush player state on disconnect', error));
                 }
+                unbindCombatOwner(removedPeer, authority);
                 snapshots.delete(uuid);
                 entities.delete(uuid);
             }

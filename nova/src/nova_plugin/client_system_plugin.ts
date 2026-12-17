@@ -10,6 +10,7 @@ import {
     GovernmentRelationStore,
 } from "./govt_relations";
 import { GovtComponent, GovtData } from "./npc_components";
+import { BayFighterAIPlugin } from "./npc_fighter_ai";
 import { createProvocationState, ProvocationResource } from "./npc_hostility";
 import {
     PersComponent,
@@ -27,8 +28,9 @@ import {
 /**
  * Browser-trimmed counterpart to `SystemPlugin`.
  *
- * Registers every client-side gameplay plugin AND the replicated component
- * codecs and shared resources (`GovernmentRelationResource`,
+ * Registers every client-side gameplay plugin (including lightweight
+ * `BayFighterAIPlugin` for player-launched bay fighters) AND the replicated
+ * component codecs and shared resources (`GovernmentRelationResource`,
  * `ProvocationResource`) needed by client gameplay/display systems and to
  * deserialize server-authored entities (`GovtComponent`, `ConquestBotComponent`,
  * `ConquestWorldStateComponent`, `FleetMemberComponent`, `DerelictComponent`,
@@ -51,6 +53,7 @@ export const ClientSystemPlugin: Plugin = {
         }
 
         addSystemPlugins(world, SHARED_CORE_SYSTEM_PLUGINS);
+        world.addPlugin(BayFighterAIPlugin);
         addSystemPlugins(world, SHARED_INTERACTION_SYSTEM_PLUGINS);
 
         // Register replicated components owned by server-only plugins so the

@@ -159,8 +159,8 @@ describe("cron_plugin", () => {
         const state = createInitialPlayerState();
         state.missionBits[11] = true;
         advanceCrons([make(0x0001)], state);
-        expect(state.missionBits[10]).toBe(false);
-        expect(state.missionBits[11]).toBe(false);
+        expect(Boolean(state.missionBits[10])).toBe(false);
+        expect(Boolean(state.missionBits[11])).toBe(false);
 
         const single = createInitialPlayerState();
         single.missionBits[11] = true;
@@ -184,7 +184,7 @@ describe("cron_plugin", () => {
         advanceCrons([knockoff], state, { ncb: { outfits }, random: () => 0 });
         expect(outfits.has("nova:358")).toBe(false);
         expect(outfits.get("nova:374")?.count).toBe(1);
-        expect(state.missionBits[9011]).toBe(false);
+        expect(Boolean(state.missionBits[9011])).toBe(false);
         expect(takePendingMissionStarts(state)).toEqual([700]);
     });
 

@@ -151,8 +151,15 @@ describe('makeBrowserSystem', () => {
             expect(systemNames.has('DominationRequestSystem')).toBeTrue();
             expect(systemNames.has('PlayerCrimeDamage')).toBeTrue();
 
+            // Client-safe bay fighter AI and fuel regeneration run in the browser world.
+            expect(systemNames.has('FollowAndShootAI')).toBeTrue();
+            expect(systemNames.has('ShootAllWeaponsAI')).toBeTrue();
+            expect(systemNames.has('DeathAISystem')).toBeTrue();
+            expect(systemNames.has('VellosFuelRegen')).toBeTrue();
+
             // Server-only AI systems stay out of the browser world.
-            expect(systemNames.has('WanderAI')).toBeFalse();
+            expect(systemNames.has('NpcWanderAI')).toBeFalse();
+            expect(systemNames.has('ChooseRandomTarget')).toBeFalse();
             expect(systemNames.has('NpcPurposeAI')).toBeFalse();
 
             // Stepping the world must succeed cleanly.

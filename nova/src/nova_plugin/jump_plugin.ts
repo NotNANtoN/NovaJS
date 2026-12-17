@@ -56,14 +56,6 @@ export type StorylineNpcDepartureRecorder = (
 export const StorylineNpcDepartureRecorderResource =
     new Resource<StorylineNpcDepartureRecorder>('StorylineNpcDepartureRecorderResource');
 
-let defaultStorylineNpcDepartureRecorder: StorylineNpcDepartureRecorder | undefined;
-
-export function registerDefaultStorylineNpcDepartureRecorder(
-    recorder: StorylineNpcDepartureRecorder,
-): void {
-    defaultStorylineNpcDepartureRecorder = recorder;
-}
-
 export const JUMP_SPOOL_MS = 1_200;
 export const JUMP_MIN_SPOOL_AFTER_TURN_MS = 450;
 export const JUMP_BRAKE_MS = 800;
@@ -709,8 +701,7 @@ export const NpcJumpLifecycleSystem = new System({
                             botState: { ...conquestBot, mode: conquestBot.mode === 'retreat' ? 'retreat' : 'attack' },
                         }, transferQueue);
                     } else {
-                        const recorder = recordDeparture ?? defaultStorylineNpcDepartureRecorder;
-                        recorder?.(gameData, entity, uuid, state.from, state.to, departurePosition);
+                        recordDeparture?.(gameData, entity, uuid, state.from, state.to, departurePosition);
                     }
                 }
                 entities.delete(uuid);

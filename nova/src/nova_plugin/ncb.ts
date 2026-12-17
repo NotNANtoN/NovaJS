@@ -477,11 +477,16 @@ function writeBit(bits: MissionBits, bit: number, value: boolean) {
         } else {
             bits.delete(bit);
         }
-    } else {
+    } else if (value) {
         while (bits.length <= bit) {
             bits.push(false);
         }
-        bits[bit] = value;
+        bits[bit] = true;
+    } else if (bit < bits.length) {
+        bits[bit] = false;
+        while (bits.length > 0 && !bits[bits.length - 1]) {
+            bits.pop();
+        }
     }
 }
 

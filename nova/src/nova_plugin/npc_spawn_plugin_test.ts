@@ -29,12 +29,14 @@ import {
     JumpPlugin,
     JumpStateComponent,
     SYSTEM_DEPARTURE_RADIUS,
+    StorylineNpcDepartureRecorderResource,
 } from './jump_plugin';
 import { ShipComponent } from './ship_plugin';
 import {
     advanceCachedSystemState,
     captureSystemNpcState,
     getCachedSystemState,
+    recordStorylineNpcJumpDeparture,
     resetSystemStateTracker,
 } from './system_state_tracker';
 import { DeathEvent, DeathPlugin } from './death_plugin';
@@ -513,6 +515,10 @@ describe('NPC spawning', () => {
             sourceWorld.resources.set(PlatformResource, 'node');
             sourceWorld.resources.set(TimeResource, time);
             sourceWorld.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+            sourceWorld.resources.set(
+                StorylineNpcDepartureRecorderResource,
+                recordStorylineNpcJumpDeparture,
+            );
             await sourceWorld.addPlugin(DeltaPlugin);
             await sourceWorld.addPlugin(MovementPlugin);
             await sourceWorld.addPlugin(JumpPlugin);

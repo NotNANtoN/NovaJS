@@ -21,10 +21,7 @@ import { DestructionStartedComponent } from './destruction_state';
 import { HiredEscortComponent } from './escort_plugin';
 import { FleetMemberComponent } from './fleet_component';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
-import {
-    JumpStateComponent,
-    registerDefaultStorylineNpcDepartureRecorder,
-} from './jump_plugin';
+import { JumpStateComponent } from './jump_plugin';
 import { MissionShipComponent } from './mission_ship_plugin';
 import {
     CommandedEscortComponent,
@@ -328,8 +325,6 @@ export function recordStorylineNpcJumpDeparture(
     });
     return true;
 }
-
-registerDefaultStorylineNpcDepartureRecorder(recordStorylineNpcJumpDeparture);
 
 export function hasPendingStorylineNpcTransfers(
     gameData: object | undefined,

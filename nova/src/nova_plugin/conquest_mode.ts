@@ -70,7 +70,6 @@ import {
 import {
     ShipComponent,
     ShipDataComponent,
-    ShipPhysicsComponent,
 } from './ship_plugin';
 import { CombatAuthorityComponent } from './combat_resources';
 import { SystemIdResource } from './system_id_resource';
@@ -101,6 +100,7 @@ import {
     ConquestBotComponent,
     ConquestBotState,
     ConquestBotStateCodec,
+    ConquestBotTransferQueue,
     ConquestBotTransferQueueResource,
     ConquestFaction,
     conquestFactionFromGovt,
@@ -131,6 +131,7 @@ import {
     CONQUEST_SECTOR_CAPTURE_RADIUS,
     CONQUEST_STATE_BROADCAST_INTERVAL_MS,
     CONQUEST_STATE_ENTITY_UUID,
+    ConquestMatchController,
     ConquestMatchControllerResource,
     ConquestWorldStateCodec,
     ConquestWorldStateComponent,
@@ -1969,6 +1970,18 @@ export const ConquestModePlugin: Plugin = {
     name: 'ConquestModePlugin',
     build(world) {
         world.resources.set(ConquestRuntimeResource, createConquestRuntimeState());
+        if (!world.resources.has(ConquestMatchControllerResource)) {
+            world.resources.set(
+                ConquestMatchControllerResource,
+                new ConquestMatchController(),
+            );
+        }
+        if (!world.resources.has(ConquestBotTransferQueueResource)) {
+            world.resources.set(
+                ConquestBotTransferQueueResource,
+                new ConquestBotTransferQueue(),
+            );
+        }
         const deltaMaker = world.resources.get(DeltaResource);
         if (deltaMaker) {
             deltaMaker.addComponent(ConquestBotComponent, {
@@ -1984,11 +1997,9 @@ export const ConquestModePlugin: Plugin = {
         world.addSystem(ConquestMatchSystem);
         world.addSystem(ConquestBotRuntimeCleanupSystem);
         world.addSystem(ConquestSalvageDropSystem);
-        world.addSystem(VellosFuelRegenSystem);
     },
     remove(world) {
         resetConquestRuntimeState(world.resources.get(ConquestRuntimeResource));
-        world.removeSystem(VellosFuelRegenSystem);
         world.removeSystem(ConquestSalvageDropSystem);
         world.removeSystem(ConquestBotRuntimeCleanupSystem);
         world.removeSystem(ConquestMatchSystem);
@@ -1996,61 +2007,3 @@ export const ConquestModePlugin: Plugin = {
         world.resources.delete(ConquestRuntimeResource);
     },
 };
-
-const VELLOS_FUEL_REGEN_PER_SEC: Readonly<Record<string, number>> = {
-    'nova:173': 90,
-    'nova:381': 90,
-    'nova:174': 180,
-    'nova:382': 180,
-    'nova:175': 800,
-    'nova:383': 800,
-};
-
-/**
- * Regenerates jump/weapon energy (`playerState.fuel`) for Vell-os psychic ships
- * and ships with positive `energyRecharge` so fuel-powered psychic beams and
- * hyperspace jumps work continuously in flight.
- */
-const VellosFuelRegenSystem = new System({
-    name: 'VellosFuelRegen',
-    args: [
-        PlayerStateComponent,
-        ShipComponent,
-        Optional(ShipDataComponent),
-        Optional(ShipPhysicsComponent),
-        TimeResource,
-        GetEntity,
-    ] as const,
-    step(playerState, ship, shipData, shipPhysics, time, entity) {
-        const vellosRegen = VELLOS_FUEL_REGEN_PER_SEC[ship.id];
-        const rawEnergyRecharge = shipPhysics?.energyRecharge ?? 0;
-        const finiteEnergyRecharge = Number.isFinite(rawEnergyRecharge) ? rawEnergyRecharge : 0;
-        const regenPerSec = vellosRegen !== undefined
-            ? Math.max(vellosRegen, finiteEnergyRecharge)
-            : finiteEnergyRecharge;
-        if (regenPerSec <= 0) {
-            return;
-        }
-        const maxFuel = Math.max(
-            shipData?.fuelCapacity ?? 0,
-            shipPhysics?.energy ?? 0,
-            vellosRegen !== undefined ? 1_000 : 0,
-        );
-        const currentFuel = playerState.fuel ?? 0;
-        if (currentFuel >= maxFuel) {
-            return;
-        }
-        const nextFuel = Math.min(
-            maxFuel,
-            currentFuel + regenPerSec * (time.delta_s || 0.016),
-        );
-        playerState.fuel = nextFuel;
-        if (playerState.combatResources) {
-            playerState.combatResources.fuel = nextFuel;
-        }
-        const authority = entity.components.get(CombatAuthorityComponent);
-        if (authority && !authority.retired) {
-            authority.regenFuel(nextFuel);
-        }
-    },
-});
