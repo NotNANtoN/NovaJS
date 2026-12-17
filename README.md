@@ -87,7 +87,6 @@ See [`docs/architecture.md`](docs/architecture.md) for the full architecture ove
 - `novaparse/` — EV Nova binary resource parser
 - `novadatainterface/` — shared typed game-data contracts
 - `resource_fork/` — Classic Mac resource fork / `.rez` reader and pure-JS MacRoman decoder
-- `nova_wasm/` — Rust/WebAssembly geometry/collision helpers (prebuilt under `nova_wasm/pkg/`)
 - `tools/` — standalone utilities (`rez2ndat.py`, `dump_resource.py`)
 
 ## Credits

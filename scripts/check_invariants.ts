@@ -24,7 +24,6 @@ const IGNORED_DIRS = new Set([
     'node_modules',
     'dist',
     '.git',
-    'nova_wasm',
     'lamejs',
     '__pycache__',
 ]);

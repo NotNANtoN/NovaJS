@@ -14,12 +14,10 @@ import {
     projectPlayerStateForObserver,
 } from '../nova_plugin/player_state';
 import {
-    BINARY_PACKET_VERSION,
     BINARY_PACKET_VERSION_SESSION,
     BinaryPacketSession,
     decodeFastBinaryPacket,
     isBinaryPacket,
-    isUnreliableDatagramCandidate,
     tryEncodeFastBinaryPacket,
 } from './binary_packet';
 import { CommunicatorMessage, MessageType } from './CommunicatorMessage';
@@ -48,11 +46,10 @@ describe('Wire byte minimization protocol v2 & benchmarks', () => {
         (_, i) => `550e8400-e29b-41d4-a716-4466554400${String(i).padStart(2, '0')}`,
     );
 
-    it('round-trips session-aliased 30-ship movement over 120 ticks with >70% reduction vs v1 and >93% vs JSON', () => {
+    it('round-trips session-aliased 30-ship movement over 120 ticks with >70% reduction vs historical v1 and >93% vs JSON', () => {
         const txSession = new BinaryPacketSession();
         const rxSession = new BinaryPacketSession();
         let jsonTotal = 0;
-        let statelessTotal = 0;
         let sessionTotal = 0;
 
         for (let tick = 0; tick < 120; tick++) {
@@ -84,14 +81,8 @@ describe('Wire byte minimization protocol v2 & benchmarks', () => {
                 movementTimestamps,
                 movementSequences,
             });
-            expect(isUnreliableDatagramCandidate(msg)).toBeTrue();
 
             jsonTotal += Buffer.byteLength(JSON.stringify(msg));
-
-            const stateless = tryEncodeFastBinaryPacket(msg)!;
-            expect(stateless).toBeDefined();
-            expect(stateless[1]).toBe(BINARY_PACKET_VERSION);
-            statelessTotal += stateless.byteLength;
 
             const aliased = tryEncodeFastBinaryPacket(msg, txSession)!;
             expect(aliased).toBeDefined();
@@ -107,7 +98,6 @@ describe('Wire byte minimization protocol v2 & benchmarks', () => {
         const BASELINE_V1_MOVEMENT_BYTES = 308_982;
         expect(sessionTotal).toBeLessThan(BASELINE_V1_MOVEMENT_BYTES * 0.30);
         expect(sessionTotal).toBeLessThan(jsonTotal * 0.07);
-        expect(sessionTotal).toBeLessThan(statelessTotal * 0.40);
     });
 
     it('keeps active combat frames (Shield, Armor, Ionization, Target, FireIntent, FireLog, ShotImpactLog, WeaponsState, stateHashes) on binary v2 with >90% reduction vs JSON', () => {
@@ -199,8 +189,6 @@ describe('Wire byte minimization protocol v2 & benchmarks', () => {
                 movementSequences,
                 ...(stateHashes ? { stateHashes } : {}),
             });
-            // Combat packets carry reliable component deltas and must NOT go over unreliable datagrams.
-            expect(isUnreliableDatagramCandidate(msg)).toBeFalse();
 
             const jsonBytes = Buffer.byteLength(JSON.stringify(msg));
             jsonTotal += jsonBytes;
@@ -253,7 +241,6 @@ describe('Wire byte minimization protocol v2 & benchmarks', () => {
             ]]),
         }, { source: 'client-1', destination: 'server' });
 
-        expect(isUnreliableDatagramCandidate(msg)).toBeFalse();
         const bytes = tryEncodeFastBinaryPacket(msg, tx)!;
         expect(bytes).toBeDefined();
         expect(bytes.byteLength).toBeLessThan(Buffer.byteLength(JSON.stringify(msg)) * 0.5);

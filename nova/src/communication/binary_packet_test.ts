@@ -6,13 +6,14 @@ import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
 import { MovementState, quantizeMovementState } from 'nova_ecs/plugins/movement_plugin';
 import {
+    BINARY_PACKET_MAGIC,
+    BINARY_PACKET_VERSION_SESSION,
+    BinaryPacketSession,
     decodeFastBinaryPacket,
     isBinaryPacket,
-    isUnreliableDatagramCandidate,
     tryEncodeFastBinaryPacket,
 } from './binary_packet';
 import { CommunicatorMessage, MessageType } from './CommunicatorMessage';
-import { RtcDatagramClient, UnreliableDatagramClient } from './datagram_channel';
 import { SocketChannelClient } from './SocketChannelClient';
 import { SocketMessage } from './SocketMessage';
 import { trackOn } from './test_utils';
@@ -34,8 +35,10 @@ function wrapGameMessage(
     })));
 }
 
-describe('Binary packet codec (P4) & Unreliable datagram channel (P5)', () => {
+describe('Binary packet codec (v2 session-aliased)', () => {
     it('round-trips client input command batches and clock probes with zero precision loss', () => {
+        const tx = new BinaryPacketSession();
+        const rx = new BinaryPacketSession();
         const original = wrapGameMessage({
             sentAt: 1712345678.125,
             clockProbe: { id: 42 },
@@ -72,19 +75,77 @@ describe('Binary packet codec (P4) & Unreliable datagram channel (P5)', () => {
             ]),
         }, { source: 'client-1', destination: 'server' });
 
-        expect(isUnreliableDatagramCandidate(original)).toBeTrue();
-        const bytes = tryEncodeFastBinaryPacket(original);
+        const bytes = tryEncodeFastBinaryPacket(original, tx);
         expect(bytes).toBeDefined();
         expect(isBinaryPacket(bytes)).toBeTrue();
+        expect(bytes![0]).toBe(BINARY_PACKET_MAGIC);
+        expect(bytes![1]).toBe(BINARY_PACKET_VERSION_SESSION);
 
         const jsonBytes = Buffer.byteLength(JSON.stringify(original));
         expect(bytes!.byteLength).toBeLessThan(jsonBytes * 0.6);
 
-        const decoded = decodeFastBinaryPacket(bytes!);
+        const decoded = decodeFastBinaryPacket(bytes!, rx);
         expect(decoded).toEqual(original);
     });
 
+    it('reuses v2 session string aliases with zero new strings on subsequent packets', () => {
+        const tx = new BinaryPacketSession();
+        const rx = new BinaryPacketSession();
+        const makePacket = (seq: number) => wrapGameMessage({
+            sentAt: 10_000 + seq * 16.666666666666668,
+            inputs: new Map([[
+                '550e8400-e29b-41d4-a716-446655440000',
+                [{
+                    seq,
+                    dtMs: 1000 / 60,
+                    accelerating: 1,
+                    turning: 0,
+                    turnBack: false,
+                    turnTo: null,
+                }],
+            ]]),
+        }, { source: 'client-1', destination: 'server', room: 'nova:128' });
+
+        const pkt1 = tryEncodeFastBinaryPacket(makePacket(1), tx)!;
+        const pkt2 = tryEncodeFastBinaryPacket(makePacket(2), tx)!;
+        expect(pkt1[2]).toBe(0); // no reset flag
+        expect(pkt1[3]).toBeGreaterThan(0); // first packet interns room, source, dest, entity UUID
+        expect(pkt2[2]).toBe(0);
+        expect(pkt2[3]).toBe(0); // second packet reuses all aliases -> 0 new strings
+        expect(pkt2.byteLength).toBeLessThan(pkt1.byteLength * 0.5);
+
+        expect(decodeFastBinaryPacket(pkt1, rx)).toEqual(makePacket(1));
+        expect(decodeFastBinaryPacket(pkt2, rx)).toEqual(makePacket(2));
+        expect(rx.rxStrings.length).toBe(tx.txAliases.size);
+    });
+
+    it('emits SESSION_FLAG_RESET when txAliases reaches MAX_SESSION_ALIASES and resynchronizes rx', () => {
+        const tx = new BinaryPacketSession();
+        const rx = new BinaryPacketSession();
+        for (let i = 0; i < 60_000; i++) {
+            const s = `stale-${i}`;
+            tx.txAliases.set(s, i);
+            rx.rxStrings.push(s);
+        }
+
+        const msg = wrapGameMessage({
+            sentAt: 42_000,
+            clockProbe: { id: 99 },
+        }, { source: 'client-1', destination: 'server', room: 'nova:128' });
+
+        const bytes = tryEncodeFastBinaryPacket(msg, tx)!;
+        expect(bytes).toBeDefined();
+        expect(bytes[2] & 1).toBe(1); // SESSION_FLAG_RESET set
+        expect(tx.txAliases.size).toBe(3); // room, source, destination
+
+        const decoded = decodeFastBinaryPacket(bytes, rx);
+        expect(decoded).toEqual(msg);
+        expect(rx.rxStrings.length).toBe(3);
+    });
+
     it('round-trips server inputAcks and clock replies with exact IEEE-754 float64 fidelity', () => {
+        const tx = new BinaryPacketSession();
+        const rx = new BinaryPacketSession();
         const original = wrapGameMessage({
             sentAt: 987654.321,
             clockReply: { id: 7, receivedAt: 987650.1, sentAt: 987654.321 },
@@ -107,14 +168,15 @@ describe('Binary packet codec (P4) & Unreliable datagram channel (P5)', () => {
             ]),
         });
 
-        expect(isUnreliableDatagramCandidate(original)).toBeTrue();
-        const bytes = tryEncodeFastBinaryPacket(original)!;
+        const bytes = tryEncodeFastBinaryPacket(original, tx)!;
         expect(bytes).toBeDefined();
-        const decoded = decodeFastBinaryPacket(bytes)!;
+        const decoded = decodeFastBinaryPacket(bytes, rx)!;
         expect(decoded).toEqual(original);
     });
 
     it('compresses multi-ship quantized movement snapshots by >60% compared to JSON', () => {
+        const tx = new BinaryPacketSession();
+        const rx = new BinaryPacketSession();
         const delta = new Map<string, any>();
         const movementTimestamps = new Map<string, number>();
         const movementSequences = new Map<string, number>();
@@ -144,11 +206,11 @@ describe('Binary packet codec (P4) & Unreliable datagram channel (P5)', () => {
         });
 
         const jsonBytes = Buffer.byteLength(JSON.stringify(original));
-        const binary = tryEncodeFastBinaryPacket(original)!;
+        const binary = tryEncodeFastBinaryPacket(original, tx)!;
         expect(binary).toBeDefined();
         expect(binary.byteLength).toBeLessThan(jsonBytes * 0.4);
 
-        const decoded = decodeFastBinaryPacket(binary)!;
+        const decoded = decodeFastBinaryPacket(binary, rx)!;
         expect(decoded).toEqual(original);
         const commDecoded = CommunicatorMessage.decode(decoded.message);
         expect(isRight(commDecoded)).toBeTrue();
@@ -159,10 +221,10 @@ describe('Binary packet codec (P4) & Unreliable datagram channel (P5)', () => {
         }
     });
 
-    it('keeps reliable messages (full state, chat, non-movement deltas, pings) on the JSON reliable path', () => {
+    it('keeps reliable messages (full state, chat, pings) on the JSON reliable path', () => {
+        const tx = new BinaryPacketSession();
         const pingMsg: SocketMessage = { ping: true };
-        expect(isUnreliableDatagramCandidate(pingMsg)).toBeFalse();
-        expect(tryEncodeFastBinaryPacket(pingMsg)).toBeUndefined();
+        expect(tryEncodeFastBinaryPacket(pingMsg, tx)).toBeUndefined();
 
         const chatMsg = wrapGameMessage({
             sentAt: 1000,
@@ -175,11 +237,12 @@ describe('Binary packet codec (P4) & Unreliable datagram channel (P5)', () => {
                 time: 1000,
             }],
         });
-        expect(isUnreliableDatagramCandidate(chatMsg)).toBeFalse();
-        expect(tryEncodeFastBinaryPacket(chatMsg)).toBeUndefined();
+        expect(tryEncodeFastBinaryPacket(chatMsg, tx)).toBeUndefined();
     });
 
-    it('binary-encodes mixed deltas and stateHashes for reliable WebSocket while keeping them off unreliable datagrams', () => {
+    it('binary-encodes mixed deltas and stateHashes over reliable WebSocket', () => {
+        const tx = new BinaryPacketSession();
+        const rx = new BinaryPacketSession();
         const delta = new Map<string, any>([
             [
                 '550e8400-e29b-41d4-a716-446655440001',
@@ -216,101 +279,81 @@ describe('Binary packet codec (P4) & Unreliable datagram channel (P5)', () => {
             ]),
         });
 
-        expect(isUnreliableDatagramCandidate(original)).toBeFalse();
-        const bytes = tryEncodeFastBinaryPacket(original);
+        const bytes = tryEncodeFastBinaryPacket(original, tx);
         expect(bytes).toBeDefined();
-        const decoded = decodeFastBinaryPacket(bytes!);
+        const decoded = decodeFastBinaryPacket(bytes!, rx);
         expect(decoded).toEqual(original);
     });
 
-    it('routes ephemeral movement/input packets over the unreliable datagram channel when open and falls back to WebSocket when closed', () => {
-        const [callbacks, on] = trackOn();
-        const webSocket = jasmine.createSpyObj<WebSocket>(
-            'webSocketSpy',
-            ['addEventListener', 'send', 'close', 'removeEventListener'],
-            {
-                CONNECTING: 0,
-                OPEN: 1,
-                CLOSING: 2,
-                CLOSED: 3,
-                readyState: 1,
-            },
-        );
-        webSocket.addEventListener.and.callFake(on);
+    it('rejects obsolete binary protocol v1 frames cleanly', () => {
+        const rx = new BinaryPacketSession();
+        const obsoleteV1 = new Uint8Array([BINARY_PACKET_MAGIC, 0x01, 0x00, 0x00]);
+        expect(isBinaryPacket(obsoleteV1)).toBeFalse();
+        expect(decodeFastBinaryPacket(obsoleteV1, rx)).toBeUndefined();
+    });
 
-        const sentDatagrams: Uint8Array[] = [];
-        let datagramOpen = true;
-        const datagram: UnreliableDatagramClient = {
-            get isOpen() {
-                return datagramOpen;
-            },
-            send(payload: Uint8Array) {
-                if (!datagramOpen) return false;
-                sentDatagrams.push(payload);
-                return true;
-            },
-            close: jasmine.createSpy('close'),
+    it('sends fast binary v2 frames over WebSocket, falls back to JSON for control packets, and resets binarySession on reconnect', () => {
+        const makeMockSocket = () => {
+            const [callbacks, on] = trackOn();
+            const ws = jasmine.createSpyObj<WebSocket>(
+                'webSocketSpy',
+                ['addEventListener', 'send', 'close', 'removeEventListener'],
+                {
+                    CONNECTING: 0,
+                    OPEN: 1,
+                    CLOSING: 2,
+                    CLOSED: 3,
+                    readyState: 1,
+                },
+            );
+            ws.addEventListener.and.callFake(on);
+            return { ws, callbacks };
         };
 
-        const client = new SocketChannelClient({ webSocket, datagram, warn: () => {} });
+        const first = makeMockSocket();
+        const second = makeMockSocket();
+        const client = new SocketChannelClient({
+            webSocket: first.ws,
+            webSocketFactory: () => second.ws,
+            warn: () => {},
+        });
         const received: unknown[] = [];
         client.message.subscribe(m => received.push(m));
 
-        // 1. Ephemeral input packet goes through the unreliable datagram channel
-        const ephemeral = wrapGameMessage({
+        // 1. Fast gameplay packet is encoded as a binary v2 frame on WebSocket
+        const fastMsg = wrapGameMessage({
             sentAt: 100,
             clockProbe: { id: 1 },
         });
-        client.send(ephemeral.message);
-        expect(sentDatagrams.length).toBe(1);
-        expect(webSocket.send).not.toHaveBeenCalled();
+        client.send(fastMsg.message);
+        expect(first.ws.send).toHaveBeenCalledTimes(1);
+        const sentBinary = first.ws.send.calls.mostRecent().args[0] as Uint8Array;
+        expect(sentBinary).toBeInstanceOf(Uint8Array);
+        expect(isBinaryPacket(sentBinary)).toBeTrue();
 
-        // 2. Receiving that binary datagram on the client decodes and emits the message
-        datagram.onDatagram!(sentDatagrams[0]);
+        // 2. Receiving a binary v2 frame over WebSocket decodes and emits the message
+        first.callbacks.message[0]({ data: sentBinary } as MessageEvent);
         expect(received.length).toBe(1);
-        expect(received[0]).toEqual(ephemeral.message);
+        expect(received[0]).toEqual(fastMsg.message);
 
-        // 3. Reliable packet (e.g. room join) goes through the reliable WebSocket as JSON
+        // 3. Control packet (e.g. room join) goes through WebSocket as JSON
         client.send({ type: MessageType.message, message: { room: 'nova:128', inRoom: true } });
-        expect(sentDatagrams.length).toBe(1);
-        expect(webSocket.send).toHaveBeenCalledTimes(1);
-        expect(typeof webSocket.send.calls.mostRecent().args[0]).toBe('string');
+        expect(first.ws.send).toHaveBeenCalledTimes(2);
+        expect(typeof first.ws.send.calls.mostRecent().args[0]).toBe('string');
 
-        // 4. When datagram channel closes, ephemeral packets seamlessly fall back to binary WebSocket frames
-        datagramOpen = false;
-        client.send(ephemeral.message);
-        expect(webSocket.send).toHaveBeenCalledTimes(2);
-        expect(webSocket.send.calls.mostRecent().args[0]).toBeInstanceOf(Uint8Array);
+        // 4. Reconnecting resets binarySession so a fresh server session can decode the next packet
+        client.reconnect();
+        const fastMsg2 = wrapGameMessage({
+            sentAt: 200,
+            clockProbe: { id: 2 },
+        });
+        client.send(fastMsg2.message);
+        const postReconnectFrame = second.ws.send.calls.mostRecent().args[0] as Uint8Array;
+        expect(postReconnectFrame).toBeInstanceOf(Uint8Array);
+        expect(postReconnectFrame[3]).toBeGreaterThan(0); // strings re-emitted after session reset
+        const freshServerRx = new BinaryPacketSession();
+        expect(decodeFastBinaryPacket(postReconnectFrame, freshServerRx)).toEqual(fastMsg2);
 
-        // 5. Receiving a binary frame over WebSocket also decodes and emits
-        callbacks.message[0]({ data: webSocket.send.calls.mostRecent().args[0] } as MessageEvent);
-        expect(received.length).toBe(2);
-    });
-
-    it('adapts an RTCDataChannel-like object via RtcDatagramClient', () => {
-        const listeners = new Map<string, (ev: any) => void>();
-        const rtcMock = {
-            readyState: 'open',
-            binaryType: 'blob',
-            send: jasmine.createSpy('send'),
-            close: jasmine.createSpy('close'),
-            addEventListener: (type: string, fn: (ev: any) => void) => listeners.set(type, fn),
-            removeEventListener: (type: string) => listeners.delete(type),
-        };
-        const adapter = new RtcDatagramClient(rtcMock);
-        expect(rtcMock.binaryType).toBe('arraybuffer');
-        expect(adapter.isOpen).toBeTrue();
-
-        const sample = new Uint8Array([1, 2, 3]);
-        expect(adapter.send(sample)).toBeTrue();
-        expect(rtcMock.send).toHaveBeenCalledWith(sample);
-
-        let received: ArrayBuffer | ArrayBufferView | undefined;
-        adapter.onDatagram = data => { received = data; };
-        listeners.get('message')?.({ data: sample });
-        expect(received).toBe(sample);
-
-        adapter.close();
-        expect(rtcMock.close).toHaveBeenCalled();
+        client.disconnect();
     });
 });

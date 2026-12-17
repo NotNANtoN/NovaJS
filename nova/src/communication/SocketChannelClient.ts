@@ -4,11 +4,9 @@ import {
     BinaryPacketSession,
     decodeFastBinaryPacket,
     isBinaryPacket,
-    isUnreliableDatagramCandidate,
     tryEncodeFastBinaryPacket,
 } from "./binary_packet";
 import { ChannelClient } from "./Channel";
-import { UnreliableDatagramClient } from "./datagram_channel";
 import { getPersistentPlayerToken } from "./player_identity";
 import { SocketMessage } from "./SocketMessage";
 
@@ -51,18 +49,16 @@ export class SocketChannelClient implements ChannelClient {
     private readonly maxQueuedMessageAgeMs = 1000;
     private maxPings: number
     readonly playerToken: string;
-    private datagram?: UnreliableDatagramClient;
     private binarySession = new BinaryPacketSession();
 
     constructor({ webSocket, warn, timeout, webSocketFactory, maxPings,
-        playerToken, datagram }: {
+        playerToken }: {
         webSocket?: WebSocket,
         warn?: ((m: string) => void),
         timeout?: number,
         webSocketFactory?: () => WebSocket,
         maxPings?: number,
         playerToken?: string,
-        datagram?: UnreliableDatagramClient,
     }) {
         this.playerToken = playerToken ?? getPersistentPlayerToken();
         this.webSocketFactory = webSocketFactory ?? (() => {
@@ -81,23 +77,8 @@ export class SocketChannelClient implements ChannelClient {
         this.maxPings = maxPings ?? 4;
 
         this.messageListener = this.handleMessage.bind(this)
-        if (datagram) {
-            this.setDatagramChannel(datagram);
-        }
         this.bindSocket();
         this.resetTimeout();
-    }
-
-    setDatagramChannel(datagram: UnreliableDatagramClient | undefined) {
-        if (this.datagram && this.datagram !== datagram) {
-            this.datagram.onDatagram = undefined;
-        }
-        this.datagram = datagram;
-        if (this.datagram) {
-            this.datagram.onDatagram = (payload) => {
-                this.handleMessage({ data: payload } as MessageEvent);
-            };
-        }
     }
 
     private bindSocket() {
@@ -119,12 +100,6 @@ export class SocketChannelClient implements ChannelClient {
 
     private sendWireMessage(message: SocketMessage) {
         const encoded = SocketMessage.encode(message);
-        if (this.datagram?.isOpen && isUnreliableDatagramCandidate(encoded)) {
-            const datagramBinary = tryEncodeFastBinaryPacket(encoded);
-            if (datagramBinary && this.datagram.send(datagramBinary)) {
-                return;
-            }
-        }
         const binary = tryEncodeFastBinaryPacket(encoded, this.binarySession);
         this.webSocket.send(binary ?? JSON.stringify(encoded));
     }
@@ -318,9 +293,6 @@ export class SocketChannelClient implements ChannelClient {
             clearTimeout(this.reconnectTimeout);
             this.reconnectTimeout = undefined;
         }
-        try {
-            this.datagram?.close();
-        } catch {}
         try {
             this.webSocket.close();
         } catch {}

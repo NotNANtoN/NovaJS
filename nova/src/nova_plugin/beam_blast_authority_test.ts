@@ -1,6 +1,5 @@
 import 'jasmine';
 import * as SAT from 'sat';
-import RBush from 'rbush';
 import { Entity } from 'nova_ecs/entity';
 import { World } from 'nova_ecs/world';
 import { Position } from 'nova_ecs/datatypes/position';
@@ -16,8 +15,8 @@ import { DeltaPlugin } from 'nova_ecs/plugins/delta_plugin';
 import { getDefaultBeamWeaponData, getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { CollisionHitterComponent, CollisionVulnerabilityComponent } from './collision_interaction';
 import {
-    CollisionSystem, CompositeHull, HitboxHullComponent, HurtboxHullComponent,
-    RBushResource, UpdateHitboxHullSystem, UpdateHurtboxHullSystem,
+    CollisionSystem, CompositeHull, createMovementStartStore, HitboxHullComponent, HurtboxHullComponent,
+    MovementStartsResource, UpdateHitboxHullSystem, UpdateHurtboxHullSystem,
 } from './collisions_plugin';
 import { CreateTime } from './create_time';
 import { DamagedEvent, HitFeedbackEvent } from './damage_events';
@@ -43,7 +42,7 @@ function movement(x: number, y: number) {
 async function world(platform: 'node' | 'browser', localUuid = 'client-b') {
     const w = new World(`beam-blast-${platform}`);
     w.resources.set(PlatformResource, platform);
-    w.resources.set(RBushResource, new RBush());
+    w.resources.set(MovementStartsResource, createMovementStartStore());
     w.resources.set(TimeResource, { time: 1000, frame: 1, delta_s: 1 / 60, delta_ms: 1000 / 60 });
     w.resources.set(WeaponConstructors, new Map());
     w.resources.set(FireSubs, () => []);

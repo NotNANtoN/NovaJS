@@ -11,7 +11,6 @@ NovaJS is a TypeScript browser and Node.js engine for *Escape Velocity: Nova* th
 | `novaparse/` | Retail EV Nova binary data parser (`.ndat` / Mac resource forks) turning raw resources (`shïp`, `wëap`, `oütf`, `spöb`, `sÿst`, `mïsn`, `gövt`, `düde`, `përs`, `jünk`, `rlëD`, `PICT`, `snd`, etc.) into typed game objects. |
 | `novadatainterface/` | Pure TypeScript data contracts (`GameDataInterface`, `NovaDataInterface`, `ShipData`, `WeaponData`, `SystemData`, etc.) shared between `novaparse` and `nova`. |
 | `resource_fork/` | Low-level Classic Mac resource fork and `.rez` reader plus the shared pure-JS MacRoman decoder (`decodeMacRoman`). |
-| `nova_wasm/` | Optional Rust/WASM geometry and collision helpers (`convexHullRgba`, SAT batches) with prebuilt artifacts in `nova_wasm/pkg/`. |
 | `scripts/` | Build (`build.mjs`), parallel test runner (`test.mjs`), invariant gate (`check_invariants.ts`), benchmarks (`bench_perf.*`), and live CDP/PvP probes. |
 | `deploy/` | Linode cloud-init, systemd updater/backup timers, Caddy renderer, and shell tests (`deploy/tests/run.sh`). |
 
@@ -22,7 +21,7 @@ Each active star system runs an independent `nova_ecs` `World` stepped at a fixe
 - **Entities & Components:** Entities map `Component<T>` definitions to data. `World.singletonEntity` holds `SingletonComponent` for global/per-frame systems.
 - **Systems & Ordering:** `System` and `AsyncSystem` run on `StepEvent` (default) or explicit `EcsEvent` triggers, ordered topologically via `before`, `after`, `during`, and `Phase` markers.
 - **Singleton Rule:** Any `StepEvent` system that only reads Resources, Events, or nested Queries **must** include `SingletonComponent` in `args`; an empty component filter matches every entity in the world and executes $N$ times per tick.
-- **Spatial Indexing & Collisions:** `collisions_plugin.ts` maintains an incremental RBush spatial index with swept/SAT collision detection.
+- **Spatial Indexing & Collisions:** `collisions_plugin.ts` uses zero-allocation flat `Float32Array` broadphase (`nova_ecs/spatial_kernels.ts`) with swept/SAT collision detection.
 - **Server/Client Separation:** `nova/src/server/` must never import browser or rendering modules (`client/`, `display/`, `spaceport/`, `pixi.js`, `@pixi/sound`). Browser-only bundling trims server-only plugins via shims in `scripts/build.mjs`.
 
 ## 3. Multiplayer Netcode & Authority

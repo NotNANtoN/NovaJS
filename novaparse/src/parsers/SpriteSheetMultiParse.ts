@@ -4,7 +4,7 @@ import { SpriteSheetData, SpriteSheetFramesData, SpriteSheetImageData, Hull, Fra
 import { RledResource } from "../resource_parsers/RledResource";
 import { PNG } from "pngjs";
 import * as path from "path";
-import { convexHullRgba, init as initNovaWasm } from "../../../nova_wasm";
+import { convexHullRgba } from "./convex_hull";
 import { bufferToArrayBuffer } from "./buffer_to_array_buffer";
 
 
@@ -150,7 +150,6 @@ function buildSpriteSheetFrames(rled: RledResource): SpriteSheetFramesData {
 // Parses SpriteSheet, SpriteSheetImage, and SpriteSheetFrames at the same time
 // They are separated from each other due to PIXI.js peculiarities.
 export async function SpriteSheetMultiParse(rled: RledResource, notFoundFunction: (m: string) => void): Promise<SpriteSheetMulti> {
-    await initNovaWasm();
     const base: BaseData = await BaseParse(rled, notFoundFunction);
 
     const assembledPNG: PNG = buildPNG(rled.frames);

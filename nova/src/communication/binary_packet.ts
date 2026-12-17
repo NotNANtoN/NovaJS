@@ -4,11 +4,9 @@ import { SocketMessage } from './SocketMessage';
 /**
  * Magic header for NovaJS binary wire frames:
  * Byte 0: 0x4e ('N') — distinct from JSON frames which always start with 0x7b ('{').
- * Byte 1: 0x01 (stateless packet-local string table, safe for unreliable datagrams)
- *      or 0x02 (session-scoped 16-bit string alias table, for ordered reliable WebSocket).
+ * Byte 1: 0x02 (session-scoped 16-bit string alias table, for ordered reliable WebSocket).
  */
 export const BINARY_PACKET_MAGIC = 0x4e;
-export const BINARY_PACKET_VERSION = 0x01;
 export const BINARY_PACKET_VERSION_SESSION = 0x02;
 
 const SESSION_FLAG_RESET = 1 << 0;
@@ -138,8 +136,6 @@ class BinaryWriter {
     private view: DataView;
     private bytes: Uint8Array;
     offset = 0;
-    readonly stringIndices = new Map<string, number>();
-    readonly strings: string[] = [];
     readonly newSessionStrings: string[] = [];
     sessionReset = false;
     private session?: BinaryPacketSession;
@@ -158,8 +154,6 @@ class BinaryWriter {
         this.offset = 0;
         this.session = session;
         this.sessionReset = false;
-        if (this.stringIndices.size > 0) this.stringIndices.clear();
-        if (this.strings.length > 0) this.strings.length = 0;
         if (this.newSessionStrings.length > 0) this.newSessionStrings.length = 0;
         if (session && session.txAliases.size >= MAX_SESSION_ALIASES) {
             session.resetTx();
@@ -167,23 +161,23 @@ class BinaryWriter {
         }
     }
 
+    clearSession(): void {
+        this.session = undefined;
+        if (this.newSessionStrings.length > 0) this.newSessionStrings.length = 0;
+    }
+
     internString(value: string): number {
-        if (this.session) {
-            let alias = this.session.txAliases.get(value);
-            if (alias === undefined) {
-                alias = this.session.txAliases.size;
-                this.session.txAliases.set(value, alias);
-                this.newSessionStrings.push(value);
-            }
-            return alias;
+        const session = this.session;
+        if (!session) {
+            throw new Error('BinaryWriter.internString requires an active BinaryPacketSession');
         }
-        let index = this.stringIndices.get(value);
-        if (index === undefined) {
-            index = this.strings.length;
-            this.strings.push(value);
-            this.stringIndices.set(value, index);
+        let alias = session.txAliases.get(value);
+        if (alias === undefined) {
+            alias = session.txAliases.size;
+            session.txAliases.set(value, alias);
+            this.newSessionStrings.push(value);
         }
-        return index;
+        return alias;
     }
 
     private ensure(extra: number): void {
@@ -886,13 +880,9 @@ function validateComponentPayload(compId: number, section: 'componentStates' | '
     }
 }
 
-function extractFastDeltas(deltaArray: unknown): {
-    entries: ExtractedEntityDelta[];
-    allMovementOnly: boolean;
-} | undefined {
+function extractFastDeltas(deltaArray: unknown): ExtractedEntityDelta[] | undefined {
     if (!Array.isArray(deltaArray)) return undefined;
     const entries: ExtractedEntityDelta[] = [];
-    let allMovementOnly = true;
 
     for (const item of deltaArray) {
         if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string') {
@@ -972,9 +962,6 @@ function extractFastDeltas(deltaArray: unknown): {
             && !removeComponents,
         );
         const isMovementOnly = isMoveStateOnly || isMoveDeltaOnly;
-        if (!isMovementOnly) {
-            allMovementOnly = false;
-        }
 
         entries.push({
             uuid,
@@ -990,7 +977,7 @@ function extractFastDeltas(deltaArray: unknown): {
         });
     }
 
-    return { entries, allMovementOnly };
+    return entries;
 }
 
 function writeCompactVec2(writer: BinaryWriter, v: { x: number; y: number }, scale: 'quarter' | 'tenth'): void {
@@ -1744,7 +1731,6 @@ interface ParsedFastEnvelope {
     roomMsg: Record<string, any>;
     innerMsg: Record<string, any>;
     deltaEntries: ExtractedEntityDelta[];
-    isPureEphemeral: boolean;
 }
 
 function inspectFastEnvelope(socketMessage: SocketMessage): ParsedFastEnvelope | undefined {
@@ -1801,20 +1787,15 @@ function inspectFastEnvelope(socketMessage: SocketMessage): ParsedFastEnvelope |
     }
 
     let deltaEntries: ExtractedEntityDelta[] = [];
-    let isPureEphemeral = true;
     if (innerMsg.delta !== undefined) {
         const extracted = extractFastDeltas(innerMsg.delta);
         if (!extracted) {
             return undefined;
         }
-        deltaEntries = extracted.entries;
-        if (!extracted.allMovementOnly) {
-            isPureEphemeral = false;
-        }
+        deltaEntries = extracted;
     }
 
     if (innerMsg.stateHashes !== undefined) {
-        isPureEphemeral = false;
         if (
             !Array.isArray(innerMsg.stateHashes)
             || !innerMsg.stateHashes.every(
@@ -1886,7 +1867,7 @@ function inspectFastEnvelope(socketMessage: SocketMessage): ParsedFastEnvelope |
         }
     }
 
-    return { commMsg, roomMsg, innerMsg, deltaEntries, isPureEphemeral };
+    return { commMsg, roomMsg, innerMsg, deltaEntries };
 }
 
 function keysAlignWithDeltas(
@@ -1901,29 +1882,16 @@ function keysAlignWithDeltas(
 }
 
 /**
- * Classifies whether a `SocketMessage` is a pure ephemeral high-frequency
- * gameplay packet (movement snapshots, input commands, input acks, clock probes)
- * that can safely travel over an unordered, unreliable datagram channel without
- * risking desynchronization of reliable entity/component state.
- */
-export function isUnreliableDatagramCandidate(socketMessage: SocketMessage): boolean {
-    return inspectFastEnvelope(socketMessage)?.isPureEphemeral === true;
-}
-
-/**
  * Encodes a high-frequency gameplay or combat `SocketMessage` into a compact
- * binary `Uint8Array` frame with lossless fixed-point quantization and either:
- * - protocol v2 session-scoped 16-bit string aliases (when `session` is passed
- *   for reliable ordered WebSocket streams), or
- * - protocol v1 self-contained packet-local string table (when `session` is
- *   omitted, safe for stateless/unreliable datagrams).
+ * protocol v2 binary `Uint8Array` frame with lossless fixed-point quantization
+ * and session-scoped 16-bit string aliases for ordered reliable WebSockets.
  *
  * Returns `undefined` for control/full-state/chat packets that should use the
  * standard JSON frame path.
  */
 export function tryEncodeFastBinaryPacket(
     socketMessage: SocketMessage,
-    session?: BinaryPacketSession,
+    session: BinaryPacketSession,
 ): Uint8Array | undefined {
     const inspected = inspectFastEnvelope(socketMessage);
     if (!inspected) {
@@ -1932,6 +1900,7 @@ export function tryEncodeFastBinaryPacket(
     const { commMsg, roomMsg, innerMsg, deltaEntries } = inspected;
     const body = pooledBodyWriter;
     body.reset(session);
+    try {
     const sentAt = typeof innerMsg.sentAt === 'number' ? innerMsg.sentAt : undefined;
 
     let flags1 = 0;
@@ -2145,22 +2114,17 @@ export function tryEncodeFastBinaryPacket(
     const out = pooledFrameWriter;
     out.reset();
     out.writeU8(BINARY_PACKET_MAGIC);
-    if (session) {
-        out.writeU8(BINARY_PACKET_VERSION_SESSION);
-        out.writeU8(body.sessionReset ? SESSION_FLAG_RESET : 0);
-        out.writeVarUint(body.newSessionStrings.length);
-        for (let i = 0; i < body.newSessionStrings.length; i++) {
-            out.writeUtf8String(body.newSessionStrings[i]);
-        }
-    } else {
-        out.writeU8(BINARY_PACKET_VERSION);
-        out.writeVarUint(body.strings.length);
-        for (let i = 0; i < body.strings.length; i++) {
-            out.writeUtf8String(body.strings[i]);
-        }
+    out.writeU8(BINARY_PACKET_VERSION_SESSION);
+    out.writeU8(body.sessionReset ? SESSION_FLAG_RESET : 0);
+    out.writeVarUint(body.newSessionStrings.length);
+    for (let i = 0; i < body.newSessionStrings.length; i++) {
+        out.writeUtf8String(body.newSessionStrings[i]);
     }
     out.writeRawBytes(bodyBytes);
     return out.finish();
+    } finally {
+        body.clearSession();
+    }
 }
 
 const pooledReader = new BinaryReader();
@@ -2177,44 +2141,30 @@ export function isBinaryPacket(data: unknown): data is ArrayBuffer | ArrayBuffer
         return false;
     }
     return view[0] === BINARY_PACKET_MAGIC
-        && (view[1] === BINARY_PACKET_VERSION || view[1] === BINARY_PACKET_VERSION_SESSION);
+        && view[1] === BINARY_PACKET_VERSION_SESSION;
 }
 
 export function decodeFastBinaryPacket(
     data: ArrayBuffer | ArrayBufferView,
-    session?: BinaryPacketSession,
+    session: BinaryPacketSession,
 ): SocketMessage | undefined {
     try {
         const reader = pooledReader;
         reader.reset(data);
         const magic = reader.readU8();
         const version = reader.readU8();
-        if (magic !== BINARY_PACKET_MAGIC) {
+        if (magic !== BINARY_PACKET_MAGIC || version !== BINARY_PACKET_VERSION_SESSION) {
             return undefined;
         }
-        if (version === BINARY_PACKET_VERSION_SESSION) {
-            if (!session) {
-                return undefined;
-            }
-            const sessionFlags = reader.readU8();
-            if (sessionFlags & SESSION_FLAG_RESET) {
-                session.resetRx();
-            }
-            const newCount = reader.readVarUint();
-            for (let i = 0; i < newCount; i++) {
-                session.rxStrings.push(reader.readRawString());
-            }
-            reader.strings = session.rxStrings;
-        } else if (version === BINARY_PACKET_VERSION) {
-            const stringCount = reader.readVarUint();
-            const strings: string[] = new Array(stringCount);
-            for (let i = 0; i < stringCount; i++) {
-                strings[i] = reader.readRawString();
-            }
-            reader.strings = strings;
-        } else {
-            return undefined;
+        const sessionFlags = reader.readU8();
+        if (sessionFlags & SESSION_FLAG_RESET) {
+            session.resetRx();
         }
+        const newCount = reader.readVarUint();
+        for (let i = 0; i < newCount; i++) {
+            session.rxStrings.push(reader.readRawString());
+        }
+        reader.strings = session.rxStrings;
 
         const flags1 = reader.readU8();
         const flags2 = (flags1 & FLAG_HAS_SECTION_2) ? reader.readU8() : 0;
@@ -2417,5 +2367,7 @@ export function decodeFastBinaryPacket(
         return { message: commMsg };
     } catch {
         return undefined;
+    } finally {
+        pooledReader.strings = [];
     }
 }
