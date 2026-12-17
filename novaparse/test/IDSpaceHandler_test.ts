@@ -19,7 +19,7 @@ describe("IDSpaceHandler", function() {
         expect(idSpace.wëap['plug pack:153'].name).toEqual("Overwritten by pp2");
         expect(idSpace.wëap['nova:129'].name).toEqual("Overwritten by plugin2");
 
-        expect(idSpace.wëap['Plugin 1:150'].name).toEqual("Also doesn\'t get overwritten");
+        expect(idSpace.wëap['Plugin 1:150'].name).toEqual("Also doesn't get overwritten");
         expect(idSpace.wëap['A first plug:150'].name).toEqual("this one also not overwritten");
     });
 

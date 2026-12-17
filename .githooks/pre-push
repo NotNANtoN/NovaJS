@@ -4,4 +4,7 @@ set -eu
 root=$(git rev-parse --show-toplevel)
 cd "$root"
 
-npm run check
+bun run typecheck
+bun run lint
+bun run check:invariants
+bun run check

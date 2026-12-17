@@ -24,7 +24,7 @@ class IDSpaceHandler {
     constructor(novaPath: string,
         { novaFiles, novaPlugins }:
             { novaFiles: string, novaPlugins: string } =
-            { novaFiles: "Nova\ Files", novaPlugins: "Plug-ins" }) {
+            { novaFiles: "Nova Files", novaPlugins: "Plug-ins" }) {
 
         this.novaFilesPath = path.join(novaPath, novaFiles);
         this.novaPluginsPath = path.join(novaPath, novaPlugins);

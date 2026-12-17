@@ -1,9 +1,13 @@
 # Deploying NovaJS on Linode
 
-The checked-in deployment is pull-based. GitHub Actions builds the image and
-publishes it to GHCR; it does not SSH to the server. A Linode created by the
-workflow runs a systemd timer which checks the public `latest` tag every five
-minutes and redeploys the Compose application when its manifest digest changes.
+The checked-in deployment is pull-based with an optional SSH trigger. GitHub
+Actions builds the image and publishes it to GHCR. A Linode created by the
+workflow runs a systemd timer (`novajs-updater.timer`) that checks the public
+`latest` tag every two minutes (`2min`) and redeploys the Compose application
+when its manifest digest changes. If the optional `LINODE_SSH_KEY` Actions
+secret is configured, the workflow also connects over SSH after publishing to
+sync `NOVA_DEBUG_TOKEN` into `/opt/novajs/.env` and trigger
+`/opt/novajs/scripts/novajs-updater.sh` immediately without rebooting the VM.
 
 GitHub Actions receives the Linode API token and the Nova data-source
 configuration needed to bootstrap a new host. The API token must have Linodes
@@ -25,16 +29,17 @@ without its data.
 
 ## What happens automatically
 
-The `Deploy NovaJS` workflow runs on pushes to
-`feat-performance-and-modernization` and on manual dispatch:
+The `Deploy NovaJS` workflow runs on pushes to `main` (and configured release
+branches) and on manual dispatch:
 
 It uses `curl` against the REST API rather than installing `linode-cli` on a
 runner. That keeps the runner dependencies small and makes the
 non-retriable create request and post-timeout label recheck explicit.
 
-1. It installs with Bun 1.4.0, runs the supported `npm test` suite, and runs
-   `npm run typecheck` as a non-blocking diagnostic.
-2. It builds the existing Dockerfile and pushes both
+1. The `quality` job installs dependencies with Bun 1.4.3 (`bun install
+   --frozen-lockfile`), runs `bun audit`, `bun run typecheck` (blocking),
+   `deploy/tests/run.sh`, and `bun run test`.
+2. The `deploy` job builds the Dockerfile and pushes both
    `ghcr.io/OWNER/NovaJS:<commit-sha>` and
    `ghcr.io/OWNER/NovaJS:latest`. The commit-SHA image remains available for
    rollback.
@@ -51,24 +56,30 @@ non-retriable create request and post-timeout label recheck explicit.
    extracts the matching host assets from the image, validates and installs
    them, fetches the retail data, and starts one `novajs` container and Caddy.
    Player data remains in the named `novajs_player_data` volume.
-6. The workflow waits for an IPv4 address and polls the public
+6. If `LINODE_SSH_KEY` is set, the workflow syncs `NOVA_DEBUG_TOKEN` over SSH
+   stdin and triggers `/opt/novajs/scripts/novajs-updater.sh` directly.
+   Otherwise, the host's 2-minute systemd timer pulls the new image
+   automatically.
+7. The workflow waits for an IPv4 address and polls the public
    `http://INSTANCE_IP/__novajs_health` endpoint for up to 15 minutes.
 
 The workflow has a non-canceling `novajs-deploy` concurrency group. The create
 request itself is never retried: if its response is lost, the workflow
-re-queries the `novajs` label before deciding whether it can continue. It
-never deletes, powers off, or replaces an instance. If the post-create query
-does not find exactly one instance, the job fails rather than risking a
-duplicate.
+re-queries the `novajs` label before deciding whether it can continue. Unless
+`recreate_instance` is explicitly checked on manual dispatch, it never deletes,
+powers off, or replaces an instance. If the post-create query does not find
+exactly one instance, the job fails rather than risking a duplicate.
 
 Cloud-init only runs automatically when an instance is created. After the
 one-time updater bootstrap documented below, an existing instance refreshes
-all version-controlled host assets from each image without CI SSH access.
+all version-controlled host assets from each image automatically (via the
+2-minute timer, or immediately when `LINODE_SSH_KEY` is configured).
 
 ## One-time setup
 
-Complete these steps in order. The workflow has no SSH key or SSH-based
-deployment step; Lish is only needed for later manual host changes.
+Complete these steps in order. SSH from CI is optional (`LINODE_SSH_KEY`); the
+2-minute host timer handles pull-based updates without it. Lish is only needed
+for break-glass host administration.
 
 ### 1. Create the Object Storage bucket and runtime key
 
@@ -144,31 +155,37 @@ instance. Do not add quotes to the secret values. The workflow supports
 `/`, `+`, `=`, and `@`, but rejects whitespace, quotes, `#`, newlines, and
 other characters that would make the generated `.env` unsafe to source.
 
-Do not create `LINODE_HOST`, SSH key, known-hosts, deploy-path, GHCR, or
+Optional secrets:
+- `LINODE_SSH_KEY`: if set, the workflow connects over SSH to sync
+  `NOVA_DEBUG_TOKEN` and immediately run `/opt/novajs/scripts/novajs-updater.sh`
+  without waiting for the 2-minute systemd timer.
+- `NOVA_DEBUG_TOKEN`: enables the opt-in in-game debug menu (see below).
+
+Do not create `LINODE_HOST`, known-hosts, deploy-path, GHCR, or
 `NOVA_DATA_URL` secrets. `NOVA_DATA_URL` remains blank because this setup uses
 Linode Object Storage. The Caddy values also remain blank until HTTPS is
 configured manually.
 
 ### 4. Push the deployment branch
 
-Push `feat-performance-and-modernization` after the bucket, archive, and
-secrets are ready:
+Push `main` after the bucket, archive, and secrets are ready:
 
 ```bash
-git push origin feat-performance-and-modernization
+git push origin main
 ```
 
-The `publish` job builds the image first. The `provision` job then creates a
-new `novajs` instance with the Object Storage values in cloud-init. It
-validates those values only when no instance with the `novajs` label exists;
-an existing instance is reused without rerunning cloud-init.
+After the `quality` job passes, the `deploy` job builds and pushes the image,
+then creates a new `novajs` instance with the Object Storage values in
+cloud-init if none exists. It validates those values only when no instance with
+the `novajs` label exists; an existing instance is reused without rerunning
+cloud-init.
 
 ### 5. Make the GHCR package public after the first successful publish
 
 The VM has no GHCR credential. This is intentional: the host must read its
-manifests and pull its images anonymously. After the first `publish` job
-succeeds, open the `OWNER/NovaJS` package's **Package settings**, choose
-**Change visibility**, and make it public.
+manifests and pull its images anonymously. After the first `deploy` job
+publishes the image, open the `OWNER/NovaJS` package's **Package settings**,
+choose **Change visibility**, and make it public.
 
 The health job may have started before the visibility change and fail to read
 the private package. The host timer retries after the package becomes public;
@@ -234,15 +251,12 @@ token they also have, so treat it like a password and unset it when done.
   deploy. Without `LINODE_SSH_KEY`, set or remove
   `NOVA_DEBUG_TOKEN=...` in `/opt/novajs/.env` by hand and run
   `/opt/novajs/scripts/novajs-updater.sh`.
-- **Dev host (abakus):** export `NOVA_DEBUG_TOKEN` in the environment of the
-  `node dist/server.js` process that `/home/anton/deploy-novajs-from-git.sh`
-  restarts (for example in that script or the service it launches).
-- **Local:** `NOVA_DEBUG_TOKEN=local-debug-token npm run dev`, or set
+- **Local:** `NOVA_DEBUG_TOKEN=local-debug-token bun run dev`, or set
   `"debugToken"` in `nova/settings/server.json` (the environment wins; never
   commit a token there).
 
 To use it, open the game once with `?debug=<token>`
-(e.g. `https://172.104.203.136/?debug=<token>`). The browser checks it with
+(e.g. `https://<instance-host>/?debug=<token>`). The browser checks it with
 `GET /debug/status`, stores it in `localStorage` (`novaDebugToken`) and removes
 it from the address bar; `?debug=off` forgets it. In flight a red `DEBUG`
 button sits at the bottom of the right sidebar. Every debug action is logged by
@@ -306,7 +320,7 @@ offline. `disable_tlsalpn_challenge` forces HTTP-01 because Caddy upstream has
 had TLS-ALPN interoperability failures for IP identifiers. Port 80 must remain
 public for validation.
 
-The Compose image is pinned to `caddy:2.11.7-alpine`. The floating
+The Compose image is pinned to `caddy:2.11.9-alpine`. The floating
 `caddy:2-alpine` tag currently resolves to the same version and is new enough,
 but the explicit patch version makes that verified behavior repeatable.
 
@@ -322,7 +336,7 @@ CADDY_BASIC_AUTH_HASH='$2a$14$PASTE_THE_BCRYPT_HASH_HERE'
 Generate the hash without putting the plaintext password in Git or `.env`:
 
 ```bash
-docker run --rm caddy:2.11.7-alpine caddy hash-password \
+docker run --rm caddy:2.11.9-alpine caddy hash-password \
   --plaintext 'choose-a-long-private-password'
 ```
 
@@ -572,13 +586,15 @@ restored file. Starting NovaJS reloads it before accepting players.
 - **Readiness endpoint:** `/__novajs_health` is intentionally unauthenticated
   on port 80 and reveals only readiness. It is not an authenticated game
   health check.
-- **No CI SSH:** the workflow has no inbound SSH dependency and no host-key
-  trust decision. Cloud-init disables password SSH and allows port 22 only for
-  the public keys fetched from the GitHub account. Use strict host-key
-  checking for manual administration. Do not add SSH to Actions.
-- **API token:** the token can create and list Linodes within its Linode
-  scope. The workflow never calls a destructive endpoint, but the token itself
-  must still be protected and rotated if exposed.
+- **Optional CI SSH trigger:** when `LINODE_SSH_KEY` is omitted, the workflow
+  has no inbound SSH dependency and relies on the 2-minute host timer. When
+  `LINODE_SSH_KEY` is configured, the workflow connects over SSH to sync
+  `NOVA_DEBUG_TOKEN` via stdin and run `/opt/novajs/scripts/novajs-updater.sh`
+  immediately. Cloud-init disables password SSH and allows port 22 only for
+  the public keys fetched from the GitHub account.
+- **API token:** the token can list, create, and (only when `recreate_instance`
+  is explicitly set on manual dispatch) delete the `novajs` Linode within its
+  Linode scope. Protect and rotate the token if exposed.
 - **Host-specific TLS name:** the Linode IP is assigned after cloud-init is
   submitted, and API access does not select a DNS name. The updater therefore
   derives the IP on the host itself; `CADDY_HOSTNAME` only has to be set by

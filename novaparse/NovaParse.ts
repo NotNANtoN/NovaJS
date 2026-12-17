@@ -105,7 +105,7 @@ export class NovaParse implements GameDataInterface {
     constructor(dataPath: string, strict: boolean = true,
         subPaths:
             { novaFiles: string, novaPlugins: string } =
-            { novaFiles: "Nova\ Files", novaPlugins: "Plug-ins" }) {
+            { novaFiles: "Nova Files", novaPlugins: "Plug-ins" }) {
 
         // Strict will throw an error if any resource is not found.
         // Otherwise, it will try to substitute default resources whenever possible (success may vary).

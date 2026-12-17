@@ -13,7 +13,7 @@ import { Plugin } from "./plugin";
 type AsyncProviderData =
     Map<string /* provider system name */,
         Map<string /* entity uuid */,
-            Symbol | undefined /* running */>>;
+            symbol | undefined /* running */>>;
 
 export const AsyncProviderResource =
     new Resource<AsyncProviderData>('AsyncProviderResource');

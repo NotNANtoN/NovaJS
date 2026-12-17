@@ -1,0 +1,27 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "nova/server.ts",
+    "nova/src/browser.ts",
+    "nova/src/server/parsing/nova_parse_worker.ts",
+    "scripts/build.mjs",
+    "scripts/test.mjs",
+    "scripts/check_invariants.ts",
+    "scripts/bench_perf.ts",
+    "**/*_test.ts"
+  ],
+  "project": [
+    "nova/**/*.ts",
+    "nova_ecs/**/*.ts",
+    "novaparse/**/*.ts",
+    "novadatainterface/**/*.ts",
+    "resource_fork/**/*.ts",
+    "scripts/**/*.{ts,mjs}"
+  ],
+  "ignore": [
+    "dist/**",
+    "nova_wasm/**",
+    "nova_ecs/demo/**",
+    "novaparse/test/**"
+  ]
+}

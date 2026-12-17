@@ -1,0 +1,7 @@
+# `nova_ecs/` — Scoped Agent Rules
+
+- **Singleton filter:** Every `StepEvent` `System` or `AsyncSystem` that only reads Resources, Events, or nested Queries **must** include `SingletonComponent` in `args`; an empty component set matches every entity in the `World`.
+- **Stateless systems:** Systems must not store mutable per-world state in module-level variables; store shared state in `Resource`s and per-entity state in `Component`s so multiple `World` instances (realms/tests) stay isolated.
+- **Query & cache invalidation:** Any change to `Entity.components`, `Query`, `QueryCache`, or `ArgModifier` must preserve cached `StepEvent` query correctness (including `stepExcludeComponent` / `Provide` / `ProvideAsync`).
+- **Immer & replication safety:** `AsyncSystem` patches and `delta_plugin` / `multiplayer_plugin` snapshots must unwrap drafts (`unwrapDraftsDeep`) and remain primitive-safe and deterministic across serialization boundaries.
+- **No game-specific imports:** `nova_ecs/` is a standalone ECS package and must never import from `nova/`, `novaparse/`, or `novadatainterface/`.
