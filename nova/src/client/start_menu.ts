@@ -1030,19 +1030,24 @@ export class StartMenu {
         this.content.appendChild(dialog);
         input.focus();
         let submitting = false;
+        let cancelled = false;
         const submit = async () => {
-            if (submitting) {
+            if (submitting || cancelled) {
                 return;
             }
             submitting = true;
             launch.disabled = true;
             const name = input.value.trim();
             const state = await fetchNewPilotState();
+            if (cancelled) {
+                return;
+            }
             state.pilotName = name || state.pilotName
                 || INITIAL_PLAYER_STATE.pilotName;
             onCreated(state);
         };
         const goBack = () => {
+            cancelled = true;
             input.blur();
             showMainMenu();
         };
@@ -1054,7 +1059,11 @@ export class StartMenu {
             }
         });
         cancel.addEventListener('click', goBack);
-        this.dialogCleanup = containDialogFocus(dialog, goBack, launch);
+        const cleanupFocus = containDialogFocus(dialog, goBack, launch);
+        this.dialogCleanup = () => {
+            cancelled = true;
+            cleanupFocus();
+        };
     }
 }
 

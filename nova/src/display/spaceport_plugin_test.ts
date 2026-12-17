@@ -178,4 +178,116 @@ describe('spaceport landing recovery', () => {
             dom.cleanup();
         }
     });
+
+    it('disposes Spaceport DOM nodes and clears domModalManager when SpaceportPlugin is removed', async () => {
+        const { Subject } = await import('rxjs');
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { domModalManager } = await import('../ui/dom_modal_manager');
+        const { SpaceportComponent, SpaceportPlugin } = await import('./spaceport_plugin');
+        const { GameDataResource } = await import('../nova_plugin/game_data_resource');
+        const { ControlsSubject } = await import('../nova_plugin/controls_plugin');
+        const { ScreenSize } = await import('./screen_size_plugin');
+        const { SerializerResource } = await import('nova_ecs/plugins/serializer_plugin');
+        const { NcbRuntime, NcbRuntimeResource } = await import('../nova_plugin/ncb_runtime');
+        const dom = installFakeDom();
+        try {
+            const data = new MockGameData();
+            const planet = {
+                ...getDefaultPlanetData(),
+                id: 'nova:155',
+                name: 'Trusa',
+                landingDesc: 'Trusa description.',
+            };
+            data.data.Planet.map.set('nova:155', planet);
+
+            const controlEvents = new Subject<any>();
+            const spaceport = new Spaceport(data as any, planet, controlEvents);
+            await spaceport.buildPromise;
+            (spaceport as any).presentServiceMissionOffers = async () => {};
+
+            const world = new World();
+            world.resources.set(GameDataResource, data as any);
+            world.resources.set(ControlsSubject, controlEvents);
+            world.resources.set(ScreenSize, { x: 800, y: 600 } as any);
+            world.resources.set(SerializerResource, {} as any);
+            world.resources.set(NcbRuntimeResource, new NcbRuntime(data as any));
+            SpaceportPlugin.build(world);
+            world.entities.set('planet-1', new Entity().addComponent(SpaceportComponent, spaceport));
+
+            const ship = new Entity()
+                .addComponent(PlayerStateComponent, createInitialPlayerState())
+                .addComponent(OutfitsStateComponent, new Map());
+            void spaceport.show(ship, [], true);
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            expect(dom.body.querySelector('[data-nova-dialog="spaceport"]')).toBeTruthy();
+            expect(domModalManager.isOpen(spaceport.modalId)).toBeTrue();
+
+            SpaceportPlugin.remove!(world);
+
+            expect(dom.body.querySelector('[data-nova-dialog="spaceport"]')).toBeNull();
+            expect(domModalManager.isOpen(spaceport.modalId)).toBeFalse();
+            expect(domModalManager.hasOpenModal()).toBeFalse();
+        } finally {
+            domModalManager.clear();
+            dom.cleanup();
+        }
+    });
+
+    it('blocks premature departure while landing notices are still open', async () => {
+        const { Subject } = await import('rxjs');
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { domModalManager } = await import('../ui/dom_modal_manager');
+        const dom = installFakeDom();
+        try {
+            const data = new MockGameData();
+            const planet = {
+                ...getDefaultPlanetData(),
+                id: 'nova:155',
+                name: 'Trusa',
+                landingDesc: 'Trusa description.',
+            };
+            data.data.Planet.map.set('nova:155', planet);
+
+            const controlEvents = new Subject<any>();
+            const spaceport = new Spaceport(data as any, planet, controlEvents);
+            await spaceport.buildPromise;
+            (spaceport as any).presentServiceMissionOffers = async () => {};
+
+            const ship = new Entity()
+                .addComponent(PlayerStateComponent, createInitialPlayerState())
+                .addComponent(OutfitsStateComponent, new Map());
+            let departed = false;
+            const showPromise = spaceport.show(
+                ship,
+                [{ missionId: 'm1', kind: 'success', text: 'Delivery complete.' }],
+                true,
+            ).then(result => {
+                departed = true;
+                return result;
+            });
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            // While landing notice is open, Leave button is disabled and done() is a no-op
+            const leaveBtn = dom.body.querySelector('[data-test-id="spaceport-leave"]') as any;
+            expect(leaveBtn?.disabled).toBeTrue();
+            await (spaceport as any).done();
+            expect(departed).toBeFalse();
+
+            // Dismiss landing notice -> Spaceport becomes ready to depart
+            const okBtn = dom.body.querySelector('[data-test-id="landing-notice-ok"]') as any;
+            expect(okBtn).toBeTruthy();
+            okBtn.click();
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            expect(leaveBtn?.disabled).toBeFalse();
+            leaveBtn.click();
+            const returned = await showPromise;
+            expect(departed).toBeTrue();
+            expect(returned).toBe(ship);
+        } finally {
+            domModalManager.clear();
+            dom.cleanup();
+        }
+    });
 });

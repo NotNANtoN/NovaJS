@@ -330,6 +330,25 @@ export class FakeElement {
         this.listeners[type] = next.map(e => e.callback);
     }
 
+    _invokeListeners(
+        type: string,
+        event: Record<string, any>,
+        phase: 'capture' | 'bubble' | 'all',
+        isImmediateStopped: () => boolean,
+    ): void {
+        const entries = [...(this.listenerEntries.get(type) ?? [])];
+        for (const entry of entries) {
+            if (phase === 'capture' && !entry.capture) continue;
+            if (phase === 'bubble' && entry.capture) continue;
+            if (isImmediateStopped()) break;
+            if (entry.once) {
+                this.removeEventListener(type, entry.callback, entry.capture);
+            }
+            event.currentTarget = this;
+            entry.callback(event);
+        }
+    }
+
     dispatchEvent(event: Record<string, any>): boolean {
         const type = String(event.type ?? '');
         let defaultPrevented = Boolean(event.defaultPrevented);
@@ -349,14 +368,7 @@ export class FakeElement {
                 immediateStopped = true;
             },
         };
-        const entries = [...(this.listenerEntries.get(type) ?? [])];
-        for (const entry of entries) {
-            if (immediateStopped) break;
-            if (entry.once) {
-                this.removeEventListener(type, entry.callback, entry.capture);
-            }
-            entry.callback(fullEvent);
-        }
+        this._invokeListeners(type, fullEvent, 'all', () => immediateStopped);
         if (fullEvent.bubbles && !propagationStopped && this.parentElement) {
             this.parentElement.dispatchEvent({ ...fullEvent, target: fullEvent.target });
         }
@@ -705,20 +717,35 @@ export function installFakeDom(options: { search?: string; innerWidth?: number; 
         runList(docListeners, true);
         if (propagationStopped) return { defaultPrevented, propagationStopped, immediateStopped };
 
-        // 3. Target + ancestors bubble
-        let current: FakeElement | null = target;
-        while (current) {
-            current.dispatchEvent({ ...event, bubbles: false });
-            if (propagationStopped) break;
-            current = current.parentElement;
+        // Build ancestor chain from target up to root (excluding target).
+        const ancestors: FakeElement[] = [];
+        let node: FakeElement | null = target.parentElement;
+        while (node) {
+            ancestors.push(node);
+            node = node.parentElement;
         }
+
+        // 3. Ancestor capture (top-down)
+        for (let i = ancestors.length - 1; i >= 0; i--) {
+            ancestors[i]!._invokeListeners(type, event, 'capture', () => immediateStopped);
+            if (propagationStopped) return { defaultPrevented, propagationStopped, immediateStopped };
+        }
+
+        // 4. Target (all listeners)
+        target._invokeListeners(type, event, 'all', () => immediateStopped);
         if (propagationStopped) return { defaultPrevented, propagationStopped, immediateStopped };
 
-        // 4. Document bubble
+        // 5. Ancestor bubble (bottom-up)
+        for (const ancestor of ancestors) {
+            ancestor._invokeListeners(type, event, 'bubble', () => immediateStopped);
+            if (propagationStopped) return { defaultPrevented, propagationStopped, immediateStopped };
+        }
+
+        // 6. Document bubble
         runList(docListeners, false);
         if (propagationStopped) return { defaultPrevented, propagationStopped, immediateStopped };
 
-        // 5. Window bubble
+        // 7. Window bubble
         runList(winListeners, false);
         return { defaultPrevented, propagationStopped, immediateStopped };
     };

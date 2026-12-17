@@ -48,16 +48,50 @@ function isTextEntryTarget(target: EventTarget | null): boolean {
         || Boolean(el.isContentEditable);
 }
 
+function containsTarget(element: HTMLElement, target: EventTarget | null): boolean {
+    if (!target) return false;
+    if (element === target) return true;
+    return typeof element.contains === 'function' && element.contains(target as Node);
+}
+
 export class DomModalManager {
     private readonly stack: DomModalEntry[] = [];
     private listenersInstalled = false;
     private readonly previousFocus = new Map<string, HTMLElement | null>();
+    private readonly bubbleBlockers = new Map<
+        string,
+        { element: HTMLElement; handler: (event: KeyboardEvent) => void }
+    >();
+
+    private isTargetInOpenModal(target: EventTarget | null): boolean {
+        return this.stack.some(entry => containsTarget(entry.element, target));
+    }
+
+    private attachBubbleBlocker(entry: DomModalEntry): void {
+        this.detachBubbleBlocker(entry.id);
+        const handler = (event: KeyboardEvent) => {
+            if (this.isBlockingFlightKeys()) {
+                event.stopPropagation();
+            }
+        };
+        entry.element.addEventListener('keydown', handler, false);
+        entry.element.addEventListener('keypress', handler, false);
+        this.bubbleBlockers.set(entry.id, { element: entry.element, handler });
+    }
+
+    private detachBubbleBlocker(id: string): void {
+        const existing = this.bubbleBlockers.get(id);
+        if (!existing) return;
+        existing.element.removeEventListener('keydown', existing.handler, false);
+        existing.element.removeEventListener('keypress', existing.handler, false);
+        this.bubbleBlockers.delete(id);
+    }
 
     private readonly handleKeyDown = (event: KeyboardEvent) => {
         const top = this.top();
         if (!top) return;
 
-        const blockFlight = top.blockFlightKeys !== false;
+        const blockFlight = this.isBlockingFlightKeys();
 
         if (event.key === 'Escape') {
             event.preventDefault();
@@ -69,9 +103,7 @@ export class DomModalManager {
 
         if (event.key === 'Tab' && top.trapFocus !== false && blockFlight) {
             this.trapTab(top.element, event);
-            if (blockFlight) {
-                event.stopPropagation();
-            }
+            event.stopPropagation();
             return;
         }
 
@@ -94,11 +126,12 @@ export class DomModalManager {
         }
 
         // Prevent gameplay keys from reaching KeyboardPlugin on `document`.
+        // When event.target is inside an open modal, let descendant listeners
+        // (such as text inputs handling Enter-to-send) fire first; the modal
+        // root's bubble-phase listener stops propagation before `document`.
         if (blockFlight) {
-            // Allow typing inside inputs/textareas/selects without default prevention,
-            // while still stopping propagation before document listeners see it.
             if (!isTextEntryTarget(event.target) && (
-                event.key === ' '
+                (event.key === ' ' && !isInteractiveTarget(event.target))
                 || event.key === 'ArrowUp'
                 || event.key === 'ArrowDown'
                 || event.key === 'ArrowLeft'
@@ -106,14 +139,16 @@ export class DomModalManager {
             )) {
                 event.preventDefault();
             }
-            event.stopPropagation();
+            if (!this.isTargetInOpenModal(event.target)) {
+                event.stopPropagation();
+            }
         }
     };
 
-    private readonly handleKeyUpOrPress = (event: KeyboardEvent) => {
+    private readonly handleKeyPress = (event: KeyboardEvent) => {
         const top = this.top();
         if (!top) return;
-        if (top.blockFlightKeys !== false) {
+        if (this.isBlockingFlightKeys() && !this.isTargetInOpenModal(event.target)) {
             event.stopPropagation();
         }
     };
@@ -123,8 +158,7 @@ export class DomModalManager {
             return;
         }
         window.addEventListener('keydown', this.handleKeyDown, true);
-        window.addEventListener('keyup', this.handleKeyUpOrPress, true);
-        window.addEventListener('keypress', this.handleKeyUpOrPress, true);
+        window.addEventListener('keypress', this.handleKeyPress, true);
         this.listenersInstalled = true;
     }
 
@@ -133,8 +167,7 @@ export class DomModalManager {
             return;
         }
         window.removeEventListener('keydown', this.handleKeyDown, true);
-        window.removeEventListener('keyup', this.handleKeyUpOrPress, true);
-        window.removeEventListener('keypress', this.handleKeyUpOrPress, true);
+        window.removeEventListener('keypress', this.handleKeyPress, true);
         this.listenersInstalled = false;
     }
 
@@ -186,6 +219,7 @@ export class DomModalManager {
             );
         }
         this.stack.push(entry);
+        this.attachBubbleBlocker(entry);
         this.syncZIndices();
     }
 
@@ -193,6 +227,7 @@ export class DomModalManager {
         const index = this.stack.findIndex(item => item.id === id);
         if (index < 0) return;
         this.stack.splice(index, 1);
+        this.detachBubbleBlocker(id);
         this.syncZIndices();
         const previous = this.previousFocus.get(id);
         this.previousFocus.delete(id);
@@ -228,6 +263,9 @@ export class DomModalManager {
     }
 
     clear(): void {
+        for (const id of [...this.bubbleBlockers.keys()]) {
+            this.detachBubbleBlocker(id);
+        }
         this.stack.length = 0;
         this.previousFocus.clear();
         this.detachListenersIfEmpty();

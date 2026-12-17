@@ -306,15 +306,25 @@ export class PlayerDirectoryDialog extends DomModal<string | undefined> {
                     this.selectedIndex = 0;
                 }
                 this.renderEntries();
+            } else {
+                this.resolvedRows = [];
+                if (this.listEl && isDomAvailable()) {
+                    this.listEl.replaceChildren(el('p', {
+                        className: 'nova-ui-pre',
+                        textContent: `Galaxy transponder relay unavailable (HTTP ${response.status}).`,
+                    }));
+                }
+                this.setStatus(`Unable to fetch pilot directory (HTTP ${response.status}).`, 'error');
             }
         } catch {
             this.resolvedRows = [];
-            if (this.listEl) {
+            if (this.listEl && isDomAvailable()) {
                 this.listEl.replaceChildren(el('p', {
                     className: 'nova-ui-pre',
                     textContent: 'Unable to reach galaxy transponder relay.',
                 }));
             }
+            this.setStatus('Unable to reach galaxy transponder relay.', 'error');
         }
     }
 

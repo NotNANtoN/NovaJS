@@ -50,6 +50,7 @@ import { SerializerResource } from 'nova_ecs/plugins/serializer_plugin';
 import { PlanetDataComponent } from '../nova_plugin/planet_plugin';
 import { ensureStartMenuStyles } from '../client/start_menu_styles';
 import { Spaceport } from '../spaceport/spaceport';
+import { domModalManager } from '../ui/dom_modal_manager';
 import { deImmerify } from '../util/deimmerify';
 import { ResizeEvent, ScreenSize } from './screen_size_plugin';
 import { persistDeparture } from './spaceport_departure';
@@ -58,6 +59,8 @@ import { combatShopTransaction } from '../nova_plugin/combat_resources';
 
 
 export const SpaceportComponent = new Component<Spaceport>("Spaceport");
+
+const LANDING_RECOVERY_MODAL_ID = 'nova-landing-recovery';
 
 const SpaceportProvider = Provide({
     name: "SpaceportProvider",
@@ -101,7 +104,11 @@ export async function runLandingSession(actions: LandingSessionActions): Promise
     }
 }
 
-function landingRecoveryDialog(error: unknown, retry: () => Promise<void>): HTMLElement {
+interface RecoveryDialogHandle {
+    close(): void;
+}
+
+function landingRecoveryDialog(error: unknown, retry: () => Promise<void>): RecoveryDialogHandle {
     ensureStartMenuStyles();
     const backdrop = document.createElement('div');
     backdrop.setAttribute('style', 'position:fixed;inset:0;z-index:10000;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(0,0,0,.78);');
@@ -135,8 +142,21 @@ function landingRecoveryDialog(error: unknown, retry: () => Promise<void>): HTML
     panel.append(heading, message, actions);
     backdrop.append(panel);
     document.body.append(backdrop);
+    domModalManager.open({
+        id: LANDING_RECOVERY_MODAL_ID,
+        element: backdrop,
+        zIndex: 10000,
+        onEscape: () => {
+            // Landing recovery cannot be dismissed with Escape until reconciled.
+        },
+    });
     retryButton.focus();
-    return backdrop;
+    return {
+        close() {
+            domModalManager.close(LANDING_RECOVERY_MODAL_ID);
+            backdrop.remove();
+        },
+    };
 }
 
 export const LandSystem = new System({
@@ -195,7 +215,7 @@ export const LandSystem = new System({
         }
         spaceport.container.position.x = x / 2;
         spaceport.container.position.y = y / 2;
-        let recoveryDialog: HTMLElement | undefined;
+        let recoveryDialog: RecoveryDialogHandle | undefined;
 
         void runLandingSession({
             authorize: () => spaceport.authorizeLanding(playerShip),
@@ -236,7 +256,8 @@ export const LandSystem = new System({
                 return playerShip;
             },
             restore: newShip => {
-                recoveryDialog?.remove();
+                recoveryDialog?.close();
+                recoveryDialog = undefined;
                 if (communicator?.uuid) newShip.components.set(MultiplayerData, { owner: communicator.uuid });
                 if (!newShip.components.has(FireSyncLocalStateComponent)) {
                     newShip.components.set(FireSyncLocalStateComponent, preservedFireSync);
@@ -251,7 +272,7 @@ export const LandSystem = new System({
             },
             abort: () => spaceport.cancelLandingPresentation(),
             failed: (error, retry) => {
-                recoveryDialog?.remove();
+                recoveryDialog?.close();
                 recoveryDialog = landingRecoveryDialog(error, retry);
             },
         });
@@ -276,6 +297,10 @@ export const SpaceportPlugin: Plugin = {
         world.addSystem(SpaceportResizeSystem);
     },
     remove(world) {
+        domModalManager.close(LANDING_RECOVERY_MODAL_ID);
+        for (const entity of world.entities.values()) {
+            entity.components.get(SpaceportComponent)?.dispose();
+        }
         world.removeSystem(SpaceportProvider);
         world.removeSystem(LandSystem);
         world.removeSystem(SpaceportResizeSystem);

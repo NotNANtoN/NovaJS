@@ -305,13 +305,15 @@ export abstract class DomModal<T> {
             }
             this.backdrop.classList.remove('is-hidden');
             this.backdrop.style.display = 'flex';
-            domModalManager.open({
-                id: this.modalId,
-                element: this.backdrop,
-                onEscape: () => this.onEscape(),
-                onEnter: () => this.onEnter(),
-                onKeyDown: event => this.onModalKeyDown(event),
-            });
+            if (!domModalManager.isOpen(this.modalId)) {
+                domModalManager.open({
+                    id: this.modalId,
+                    element: this.backdrop,
+                    onEscape: () => this.onEscape(),
+                    onEnter: () => this.onEnter(),
+                    onKeyDown: event => this.onModalKeyDown(event),
+                });
+            }
             this.focusInitialElement();
         } else {
             this.backdrop.classList.add('is-hidden');
@@ -365,10 +367,12 @@ export abstract class DomModal<T> {
         this.setInput(input);
         this.setVisible(true);
         this.controls.bind();
-        const result = await firstValueFrom(this.results);
-        this.setVisible(false);
-        this.controls.unbind();
-        return result;
+        try {
+            return await firstValueFrom(this.results);
+        } finally {
+            this.setVisible(false);
+            this.controls.unbind();
+        }
     }
 
     protected done(): void {

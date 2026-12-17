@@ -38,6 +38,7 @@ export class Bar extends MissionBoard {
     private flavorIndex = 0;
     private retailStrings: RetailStringLists = {};
     private retailStringsPromise?: Promise<void>;
+    private subDialogOpen = false;
 
     constructor(
         gameData: GameData,
@@ -160,6 +161,7 @@ export class Bar extends MissionBoard {
 
     override async show(input: Parameters<MissionBoard['show']>[0]) {
         await this.loadRetailStrings();
+        this.setInput(input);
         const showing = super.show(input);
         this.showHub();
         return showing;
@@ -228,8 +230,10 @@ export class Bar extends MissionBoard {
     }
 
     private async openGamble() {
+        if (this.subDialogOpen) return;
         const playerState = this.input?.components?.get(PlayerStateComponent);
         if (!playerState) return;
+        this.subDialogOpen = true;
         this.suspendControls();
         try {
             await this.gambleDialog.show({
@@ -243,14 +247,19 @@ export class Bar extends MissionBoard {
                 },
             });
         } finally {
+            this.subDialogOpen = false;
             this.onUpdateShip?.(this.input);
-            this.showHub();
+            if (this.container.visible) {
+                this.showHub();
+            }
         }
     }
 
     private async openHireEscort() {
+        if (this.subDialogOpen) return;
         const playerState = this.input?.components?.get(PlayerStateComponent);
         if (!playerState) return;
+        this.subDialogOpen = true;
         this.suspendControls();
         try {
             const candidates = await resolveBarEscortCandidates(
@@ -258,6 +267,7 @@ export class Bar extends MissionBoard {
                 this.currentPlanetId,
                 playerState,
             );
+            if (!this.container.visible) return;
             await this.hireDialog.show({
                 credits: playerState.credits ?? 0,
                 roster: playerState.escorts ?? [],
@@ -281,9 +291,25 @@ export class Bar extends MissionBoard {
                 },
             });
         } finally {
+            this.subDialogOpen = false;
             this.onUpdateShip?.(this.input);
-            this.showHub();
+            if (this.container.visible) {
+                this.showHub();
+            }
         }
+    }
+
+    cancelSubDialogs(): void {
+        this.gambleDialog.container.visible = false;
+        this.gambleDialog.suspendControls();
+        this.hireDialog.container.visible = false;
+        this.hireDialog.suspendControls();
+    }
+
+    override dispose(): void {
+        this.gambleDialog.dispose();
+        this.hireDialog.dispose();
+        super.dispose();
     }
 
     private renderFlavor() {

@@ -91,10 +91,28 @@ describe('flight load overlay', () => {
         expect(dom.document.querySelector('[data-nova-overlay="entering"]')).toBeNull();
     });
 
-    it('completely removes overlay on hide', () => {
+    it('completely removes overlay on hide and ignores subsequent setEnteringProgress calls', () => {
         showEnteringOverlay('Entering Sol', 80);
         expect(dom.document.querySelector('[data-nova-overlay="entering"]')).toBeTruthy();
         hideEnteringOverlay();
+        expect(dom.document.querySelector('[data-nova-overlay="entering"]')).toBeNull();
+
+        setEnteringProgress(95, 'Late progress tick');
+        expect(dom.document.querySelector('[data-nova-overlay="entering"]')).toBeNull();
+    });
+
+    it('does not resurrect the overlay when setEnteringProgress runs after Cancel', () => {
+        let cancelled = false;
+        showEnteringOverlay('Entering Sol', 20, 'Loading...', {
+            onCancel: () => { cancelled = true; },
+            cancelDelayMs: 0,
+        });
+        const cancelBtn = dom.document.querySelector('[data-nova-overlay-cancel]') as FakeElement;
+        cancelBtn.click();
+        expect(cancelled).toBeTrue();
+        expect(dom.document.querySelector('[data-nova-overlay="entering"]')).toBeNull();
+
+        setEnteringProgress(94, 'Receiving sector snapshot...');
         expect(dom.document.querySelector('[data-nova-overlay="entering"]')).toBeNull();
     });
 });

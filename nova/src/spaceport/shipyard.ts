@@ -166,91 +166,103 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
     }
 
     private async buyShip() {
-        const selection = this.combatBusy ? undefined : this.selection;
-        if (!selection) return;
-        if (!this.playerState) {
-            console.warn('Cannot buy ship without player state.');
-            return;
-        }
-        const previousOutfits = this.currentOutfitsForContribute();
-        if (this.planetData && !isPurchaseAvailable(
-            selection, this.planetData, this.playerState, previousOutfits, await this.contribute(),
-        )) {
-            this.setStatus('This ship is not available here.', 'error');
-            console.warn(`Ship ${selection.id} is not available here.`);
-            return;
-        }
-        const previousShip = this.input.components.get(ShipDataComponent);
-        const multiplayerData = this.input.components.get(MultiplayerData);
-        if (!multiplayerData) {
-            console.warn('Missing multiplayer data for prior ship.');
-            return;
-        }
-
-        const netCost = Math.max(0, Math.max(0, Math.floor(selection.cost)) - this.getCurrentTradeInValue());
-        if (this.playerState.credits < netCost) {
-            this.setStatus(`Not enough credits (requires ${formatPrice(netCost)} after trade-in).`, 'error');
-            console.warn(`Not enough credits to buy ship ${selection.id} (requires ${netCost} after trade-in)`);
-            return;
-        }
-        if (this.playerState.combatResources) {
-            const tx = await this.withCombatLock(() =>
-                this.executeCombatShopTransaction('ship', selection.id, previousOutfits, 'Ship purchase rejected'));
-            if (!tx.ok) {
-                this.setStatus('Ship purchase rejected.', 'error');
+        if (this.combatBusy) return;
+        await this.withCombatLock(async () => {
+            const selection = this.selection;
+            if (!selection) return;
+            if (!this.playerState) {
+                console.warn('Cannot buy ship without player state.');
                 return;
             }
-        } else {
-            this.playerState.credits -= netCost;
-            this.playerState.fuel = Math.max(this.playerState.fuel ?? 0, selection.fuelCapacity ?? 0);
-        }
-        await this.withCombatLock(async () => {
+            const previousOutfits = this.currentOutfitsForContribute();
+            if (this.planetData && !isPurchaseAvailable(
+                selection, this.planetData, this.playerState, previousOutfits, await this.contribute(),
+            )) {
+                this.setStatus('This ship is not available here.', 'error');
+                console.warn(`Ship ${selection.id} is not available here.`);
+                return;
+            }
+            const previousShip = this.input.components.get(ShipDataComponent);
+            const multiplayerData = this.input.components.get(MultiplayerData);
+            if (!multiplayerData) {
+                console.warn('Missing multiplayer data for prior ship.');
+                return;
+            }
+
+            const netCost = Math.max(0, Math.max(0, Math.floor(selection.cost)) - this.getCurrentTradeInValue());
+            if (this.playerState.credits < netCost) {
+                this.setStatus(`Not enough credits (requires ${formatPrice(netCost)} after trade-in).`, 'error');
+                console.warn(`Not enough credits to buy ship ${selection.id} (requires ${netCost} after trade-in)`);
+                return;
+            }
+            if (this.playerState.combatResources) {
+                const tx = await this.executeCombatShopTransaction(
+                    'ship', selection.id, previousOutfits, 'Ship purchase rejected');
+                if (!tx.ok) {
+                    this.setStatus('Ship purchase rejected.', 'error');
+                    return;
+                }
+            } else {
+                this.playerState.credits -= netCost;
+                this.playerState.fuel = Math.max(this.playerState.fuel ?? 0, selection.fuelCapacity ?? 0);
+            }
+
             const destination = this.planetData ? { initialPlanetId: this.planetData.id } : undefined;
             await runShopSetExpression({
                 gameData: this.gameData,
-                state: this.playerState!,
+                state: this.playerState,
                 expression: previousShip?.onRetire,
                 destination,
             });
-            this.playerState!.shipId = selection.id;
-            setCargoCapacity(this.playerState!, selection.cargoCapacity);
+            this.playerState.shipId = selection.id;
+            setCargoCapacity(this.playerState, selection.cargoCapacity);
             await runShopSetExpression({
                 gameData: this.gameData,
-                state: this.playerState!,
+                state: this.playerState,
                 expression: selection.onPurchase,
                 destination,
             });
-        });
 
-        const previousFireSync = getFireSyncLocalState(
-            this.input,
-            this.input.components.get(FireIntentComponent),
-            this.input.components.get(FireLogComponent),
-        );
-        this.input = makeShip(selection);
-        this.input.components.set(FireSyncLocalStateComponent, previousFireSync);
-        this.input.components.set(ShipDataComponent, selection);
-        this.input.components.set(PlayerShipSelector, undefined);
-        this.input.components.set(MultiplayerData, multiplayerData);
-        this.input.components.set(PlayerStateComponent, this.playerState);
+            const previousFireSync = getFireSyncLocalState(
+                this.input,
+                this.input.components.get(FireIntentComponent),
+                this.input.components.get(FireLogComponent),
+            );
+            this.input = makeShip(selection);
+            this.input.components.set(FireSyncLocalStateComponent, previousFireSync);
+            this.input.components.set(ShipDataComponent, selection);
+            this.input.components.set(PlayerShipSelector, undefined);
+            this.input.components.set(MultiplayerData, multiplayerData);
+            this.input.components.set(PlayerStateComponent, this.playerState);
 
-        const baseOutfits = outfitsStateFromRecord(selection.outfits);
-        for (const [id, val] of previousOutfits ?? []) {
-            if (id.startsWith('conquest:vellos_') && val.count > 0) {
-                baseOutfits.set(id, { count: val.count });
+            const baseOutfits = outfitsStateFromRecord(selection.outfits);
+            for (const [id, val] of previousOutfits ?? []) {
+                if (id.startsWith('conquest:vellos_') && val.count > 0) {
+                    baseOutfits.set(id, { count: val.count });
+                }
             }
-        }
-        if (selection.id === 'nova:175') {
-            baseOutfits.set('nova:224', { count: 1 });
-            baseOutfits.set('nova:336', { count: 1 });
-            baseOutfits.set('nova:226', { count: 3 });
-        }
-        this.input.components.set(OutfitsStateComponent, baseOutfits);
-        (globalThis as typeof globalThis & { myShip?: Entity }).myShip = this.input;
-        this.updateCreditsText();
-        this.setStatus(`Purchased ${selection.name}!`, 'success');
-        this.playUiSound('nova:150');
-        this.playUiSound('nova:390');
+            if (selection.id === 'nova:175') {
+                baseOutfits.set('nova:224', { count: 1 });
+                baseOutfits.set('nova:336', { count: 1 });
+                baseOutfits.set('nova:226', { count: 3 });
+            }
+            this.input.components.set(OutfitsStateComponent, baseOutfits);
+            (globalThis as typeof globalThis & { myShip?: Entity }).myShip = this.input;
+            this.updateCreditsText();
+            this.setStatus(`Purchased ${selection.name}!`, 'success');
+            this.playUiSound('nova:150');
+            this.playUiSound('nova:390');
+        });
+    }
+
+    cancelSubDialogs(): void {
+        this.infoDialog.container.visible = false;
+        this.infoDialog.suspendControls();
+    }
+
+    override dispose(): void {
+        this.infoDialog.dispose();
+        super.dispose();
     }
 
     protected override updateCreditsText() {

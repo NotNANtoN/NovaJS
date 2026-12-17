@@ -52,13 +52,14 @@ describe('DomModalManager', () => {
         expect(manager.hasOpenModal()).toBeFalse();
     });
 
-    it('blocks flight keys from reaching document listeners while a modal is open', () => {
+    it('blocks flight keydown from reaching document while allowing keyup through to release held keys', () => {
         const dialogEl = dom.document.createElement('div');
         dom.body.append(dialogEl);
 
-        const leakedToDocument: string[] = [];
-        dom.document.addEventListener('keydown', (e: any) => leakedToDocument.push(e.key));
-        dom.document.addEventListener('keyup', (e: any) => leakedToDocument.push(`up:${e.key}`));
+        const leakedDown: string[] = [];
+        const receivedUp: string[] = [];
+        dom.document.addEventListener('keydown', (e: any) => leakedDown.push(e.key));
+        dom.document.addEventListener('keyup', (e: any) => receivedUp.push(e.key));
 
         manager.open({
             id: 'shop',
@@ -70,12 +71,73 @@ describe('DomModalManager', () => {
             const down = dom.dispatchKey('keydown', { key });
             expect(down.propagationStopped).toBeTrue();
             const up = dom.dispatchKey('keyup', { key });
-            expect(up.propagationStopped).toBeTrue();
+            expect(up.propagationStopped).toBeFalse();
         }
-        expect(leakedToDocument).toEqual([]);
+        expect(leakedDown).toEqual([]);
+        expect(receivedUp).toEqual([' ', 'ArrowUp', 'ArrowLeft', 'l', 'm', 'p', 'i']);
 
         manager.close('shop');
         dom.dispatchKey('keydown', { key: 'ArrowUp' });
+        expect(leakedDown).toEqual(['ArrowUp']);
+    });
+
+    it('delivers keydown Enter to descendant inputs inside a blocking modal while stopping propagation before document', () => {
+        const dialogEl = dom.document.createElement('div');
+        const inputEl = dom.document.createElement('input');
+        dialogEl.append(inputEl);
+        dom.body.append(dialogEl);
+
+        const inputKeys: string[] = [];
+        const documentKeys: string[] = [];
+        inputEl.addEventListener('keydown', (e: any) => inputKeys.push(e.key));
+        dom.document.addEventListener('keydown', (e: any) => documentKeys.push(e.key));
+
+        let onEnterCalls = 0;
+        manager.open({
+            id: 'chat',
+            element: dialogEl as unknown as HTMLElement,
+            onEnter: () => { onEnterCalls++; },
+        });
+
+        dom.dispatchKey('keydown', { key: 'Enter', target: inputEl });
+        dom.dispatchKey('keydown', { key: 'a', target: inputEl });
+        expect(inputKeys).toEqual(['Enter', 'a']);
+        expect(onEnterCalls).toBe(0);
+        expect(documentKeys).toEqual([]);
+    });
+
+    it('still blocks flight keys when a non-blocking drawer (DebugMenu) is stacked on top of a blocking modal', () => {
+        const spaceportEl = dom.document.createElement('div');
+        const debugEl = dom.document.createElement('div');
+        const debugBtn = dom.document.createElement('button');
+        debugEl.append(debugBtn);
+        dom.body.append(spaceportEl, debugEl);
+
+        const leakedToDocument: string[] = [];
+        dom.document.addEventListener('keydown', (e: any) => leakedToDocument.push(e.key));
+
+        manager.open({
+            id: 'spaceport',
+            element: spaceportEl as unknown as HTMLElement,
+            blockFlightKeys: true,
+        });
+        manager.open({
+            id: 'debug',
+            element: debugEl as unknown as HTMLElement,
+            blockFlightKeys: false,
+            trapFocus: false,
+        });
+
+        expect(manager.isBlockingFlightKeys()).toBeTrue();
+        dom.dispatchKey('keydown', { key: 'ArrowUp' });
+        dom.dispatchKey('keydown', { key: ' ', target: debugBtn });
+        dom.dispatchKey('keypress', { key: 'w', target: debugBtn });
+        expect(leakedToDocument).toEqual([]);
+
+        // Closing the blocking modal beneath restores flight keys while debug stays open
+        manager.close('spaceport');
+        expect(manager.isBlockingFlightKeys()).toBeFalse();
+        dom.dispatchKey('keydown', { key: 'ArrowUp', target: debugBtn });
         expect(leakedToDocument).toEqual(['ArrowUp']);
     });
 

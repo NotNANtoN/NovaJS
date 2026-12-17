@@ -86,6 +86,7 @@ export class DebugMenu {
     }>;
     private timer?: ReturnType<typeof setInterval>;
     private disposed = false;
+    private readonly handleResize = () => this.layout();
 
     constructor(private readonly host: DebugMenuHost, debugToken: string, playerToken: string) {
         this.client = new DebugClient(debugToken, playerToken, host);
@@ -128,18 +129,15 @@ export class DebugMenu {
             zIndex: '9001', display: 'none', boxShadow: '-4px 0 16px rgba(0,0,0,.6)',
         });
         // Typing in the panel must not fly the ship: KeyboardPlugin listens on
-        // document, so stop text-entry keys at the panel.
-        for (const type of ['keydown', 'keyup', 'keypress'] as const) {
+        // document, so stop text-entry keydown/keypress at the panel (Escape is
+        // handled by domModalManager, and keyup passes through to release keys).
+        for (const type of ['keydown', 'keypress'] as const) {
             this.panel.addEventListener(type, event => {
                 if (isTextEntry(event.target)) event.stopPropagation();
-                if (type === 'keydown' && (event as KeyboardEvent).key === 'Escape') {
-                    event.stopPropagation();
-                    this.hide();
-                }
             });
         }
         document.body.append(this.button, this.panel);
-        window.addEventListener('resize', () => this.layout());
+        window.addEventListener('resize', this.handleResize);
         this.timer = setInterval(() => this.tick(), 500);
     }
 
@@ -175,6 +173,7 @@ export class DebugMenu {
     dispose(): void {
         this.disposed = true;
         clearInterval(this.timer);
+        window.removeEventListener('resize', this.handleResize);
         domModalManager.close('nova-debug-menu');
         this.button.remove();
         this.panel.remove();

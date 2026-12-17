@@ -252,11 +252,8 @@ export function showEnteringOverlay(
 }
 
 export function setEnteringProgress(percentage: number, detail?: string): void {
-    if (typeof document === 'undefined') {
+    if (typeof document === 'undefined' || !overlay) {
         return;
-    }
-    if (!overlay) {
-        showEnteringOverlay();
     }
     const clamped = Math.max(0, Math.min(100, Math.round(percentage)));
     if (progressContainer) {

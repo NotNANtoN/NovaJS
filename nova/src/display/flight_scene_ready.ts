@@ -82,6 +82,7 @@ export interface WaitForFlightScene {
     snapshotGraceMs?: number;
     stableFrames?: number;
     onProgress?: (readiness: FlightSceneReadiness, snapshotReady: boolean) => void;
+    shouldAbort?: () => boolean;
 }
 
 /**
@@ -106,6 +107,9 @@ export async function waitForFlightScene(
     let stable = 0;
 
     while (now() < deadline) {
+        if (options.shouldAbort?.()) {
+            return false;
+        }
         options.step();
         if (options.afterStep) {
             const remaining = deadline - now();
@@ -116,6 +120,9 @@ export async function waitForFlightScene(
             // completed patches on the next tick). Do not stop pumping the
             // scene until the entire world's async work finishes.
             await Promise.race([options.afterStep(), sleep(Math.min(remaining, 16))]);
+            if (options.shouldAbort?.()) {
+                return false;
+            }
         }
         if (requestedAt === undefined && options.snapshotRequested?.()) {
             requestedAt = now();
@@ -129,6 +136,9 @@ export async function waitForFlightScene(
         const snapshotReady = options.snapshotRequested === undefined
             || (requestedAt !== undefined
                 && snapshotAge >= snapshotGraceMs);
+        if (options.shouldAbort?.()) {
+            return false;
+        }
         options.onProgress?.(readiness, snapshotReady);
         const sceneReady = isFlightSceneReady(readiness)
             || (snapshotReady && readiness.playerReady && readiness.drawnReady && snapshotAge >= 2_500)
@@ -146,6 +156,9 @@ export async function waitForFlightScene(
         } else {
             stable = 0;
             lastDrawable = readiness.drawableCount;
+        }
+        if (options.shouldAbort?.()) {
+            return false;
         }
         await sleep(16);
     }

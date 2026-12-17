@@ -969,6 +969,11 @@ export class Comms extends DomModal<Entity> {
         finishShow?.();
     }
 
+    override dispose(): void {
+        this.done();
+        super.dispose();
+    }
+
     private async loadLines() {
         const lists = this.gameData.data.StringList;
         if (!lists) return;
