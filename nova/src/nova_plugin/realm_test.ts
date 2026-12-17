@@ -23,8 +23,10 @@ import { SystemIdResource } from './system_id_resource';
 describe('Cross-Mode Realm Isolation', () => {
     it('partitions room IDs by game mode and preserves raw systemId when omitted', () => {
         expect(realmRoomId('story', 'nova:130')).toBe('story:nova:130');
-        expect(realmRoomId('sandbox', 'nova:130')).toBe('sandbox:nova:130');
         expect(realmRoomId('conquest', 'nova:130')).toBe('conquest:nova:130');
+        // Legacy sandbox mode/prefix normalizes cleanly into story
+        expect(realmRoomId('sandbox', 'nova:130')).toBe('story:nova:130');
+        expect(realmRoomId('story', 'sandbox:nova:130')).toBe('story:nova:130');
         // Backward compatibility when gameMode is omitted
         expect(realmRoomId(undefined, 'nova:130')).toBe('nova:130');
         expect(realmRoomId('', 'nova:130')).toBe('nova:130');
@@ -42,10 +44,16 @@ describe('Cross-Mode Realm Isolation', () => {
             gameMode: 'conquest',
             systemId: 'nova:130',
         });
+        expect(parseRealmRoomId('sandbox:nova:130')).toEqual({
+            gameMode: 'story',
+            systemId: 'nova:130',
+        });
         expect(parseRealmRoomId('nova:130')).toEqual({
             systemId: 'nova:130',
         });
+        expect(normalizeRealmMode('sandbox')).toBe('story');
         expect(normalizeRealmMode('unknown')).toBe('story');
+        expect(normalizeRealmMode(42)).toBe('story');
     });
 
     it('spawns isolated ECS worlds per realm in ServerPlugin for the same star system', async () => {
@@ -134,13 +142,8 @@ describe('Cross-Mode Realm Isolation', () => {
             conquestPilot.pilotName = 'Conquest Commander';
             conquestPilot.gameMode = 'conquest';
 
-            const sandboxPilot = createInitialPlayerState();
-            sandboxPilot.pilotName = 'Sandbox Trader';
-            sandboxPilot.gameMode = 'sandbox';
-
             await store.save('tok-story', storyPilot);
             await store.save('tok-conquest', conquestPilot);
-            await store.save('tok-sandbox', sandboxPilot);
 
             const storyOnly = await store.getAllPilotsSummary('story');
             expect(storyOnly.map(p => p.pilotName)).toEqual(['Story Hero']);
@@ -151,9 +154,53 @@ describe('Cross-Mode Realm Isolation', () => {
             expect(conquestOnly.map(p => p.pilotName)).toEqual(['Conquest Commander']);
 
             const all = await store.getAllPilotsSummary();
-            expect(all.length).toBe(3);
+            expect(all.length).toBe(2);
         } finally {
             await rm(dir, { recursive: true, force: true });
         }
+    });
+
+    it('logs a warning instead of silently ignoring joins to unknown system rooms', async () => {
+        const peers = new Map<string, MockCommunicator>();
+        const server = new MockCommunicator('server', peers);
+        const client = new MockCommunicator('pilot-unknown', peers);
+        peers.set('server', server);
+        peers.set('pilot-unknown', client);
+
+        const serverMultiRoom = new MultiRoom(server);
+        const clientMultiRoom = new MultiRoom(client);
+
+        const gameData = new MockGameData();
+        const baseIds = await gameData.ids;
+        Object.defineProperty(gameData, 'ids', {
+            value: Promise.resolve({
+                ...baseIds,
+                System: ['nova:130'],
+            }),
+        });
+        const store = {
+            ready: Promise.resolve(),
+            bindPeer: () => {},
+            getTokenForPeer: () => 'tok',
+            get: async () => undefined,
+            getSnapshots: async () => [],
+        };
+
+        const rootWorld = new World('server-unknown-room-warn-test');
+        rootWorld.resources.set(GameDataResource, gameData);
+        rootWorld.resources.set(MultiRoomResource, serverMultiRoom);
+        rootWorld.resources.set(PlayerStoreResource, store as any);
+        await rootWorld.addPlugin(multiplayer(server));
+        await rootWorld.addPlugin(ServerPlugin);
+
+        const warnSpy = spyOn(console, 'warn');
+        clientMultiRoom.join('story:nova:99999');
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        expect(rootWorld.entities.has('story:nova:99999')).toBeFalse();
+        expect(warnSpy).toHaveBeenCalled();
+        const warningText = warnSpy.calls.allArgs().map(a => a.join(' ')).join('\n');
+        expect(warningText).toContain('story:nova:99999');
+        expect(warningText).toContain('nova:99999');
     });
 });

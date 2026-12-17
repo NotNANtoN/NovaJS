@@ -17,6 +17,7 @@ import { LosslessWebPCache } from './lossless_webp';
 import {
     summarizeSnapshot,
 } from '../nova_plugin/player_data_projection';
+import { normalizeRealmMode } from '../nova_plugin/realm';
 
 export const IMMUTABLE_ASSET_CACHE =
     'public, max-age=31536000, immutable';
@@ -509,11 +510,7 @@ class GameDataServer {
                     const rawMode = typeof req.query.gameMode === 'string'
                         ? req.query.gameMode
                         : undefined;
-                    const gameMode = rawMode === 'story'
-                        || rawMode === 'sandbox'
-                        || rawMode === 'conquest'
-                        ? rawMode
-                        : undefined;
+                    const gameMode = rawMode ? normalizeRealmMode(rawMode) : undefined;
                     const list = await this.playerStore!.getAllPilotsSummary?.(gameMode) ?? [];
                     res.json(list);
                 } catch (error) {

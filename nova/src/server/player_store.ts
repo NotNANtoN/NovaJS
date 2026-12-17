@@ -520,13 +520,13 @@ export class PlayerStore implements PlayerStorePort {
         credits: number;
         savedAt?: number;
         isOnline: boolean;
-        gameMode: 'story' | 'sandbox' | 'conquest';
+        gameMode: 'story' | 'conquest';
         wingId?: string;
     }>> {
         await this.ready;
-        const normalizeMode = (value?: string): 'story' | 'sandbox' | 'conquest' =>
-            value === 'sandbox' || value === 'conquest' ? value : 'story';
-        const filterMode = gameMode === 'story' || gameMode === 'sandbox' || gameMode === 'conquest'
+        const normalizeMode = (value?: string): 'story' | 'conquest' =>
+            value === 'conquest' ? 'conquest' : 'story';
+        const filterMode = gameMode === 'story' || gameMode === 'conquest'
             ? gameMode
             : undefined;
         const onlineTokens = new Set(this.peerTokens.values());

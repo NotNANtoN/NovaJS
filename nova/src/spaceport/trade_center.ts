@@ -20,7 +20,6 @@ import {
 } from '../nova_plugin/trade_model';
 import { ncbTestContext } from '../nova_plugin/ncb_runtime';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
-import { applySandboxMarketPricing } from '../nova_plugin/sandbox_economy';
 import { Button } from './button';
 import { Menu } from './menu';
 import { MenuControls } from './menu_controls';
@@ -302,7 +301,7 @@ export class TradeCenter extends Menu<Entity> {
             try {
                 this.planet = await this.gameData.data.Planet.get(this.planetId);
                 const junkGoods = await this.loadJunkGoods();
-                const baseOffers: TradeDisplayOffer[] = [
+                this.offers = [
                     ...(this.planet.tradeCommodities ?? []),
                     ...junkTradeOffersAt(
                         junkGoods,
@@ -313,27 +312,6 @@ export class TradeCenter extends Menu<Entity> {
                         ),
                     ),
                 ];
-                let government;
-                if (state.gameMode === 'sandbox'
-                    && this.planet.government !== undefined
-                    && this.planet.government >= 0) {
-                    try {
-                        government = await this.gameData.data.Govt?.get(
-                            `nova:${this.planet.government}`,
-                        );
-                    } catch {
-                        government = undefined;
-                    }
-                }
-                this.offers = applySandboxMarketPricing(baseOffers, {
-                    gameMode: state.gameMode,
-                    planet: this.planet,
-                    systemId: state.currentSystem,
-                    gameDate: state.gameDate,
-                    government,
-                    junkGoods,
-                    playerState: state,
-                });
             } catch {
                 // A missing stellar is displayed as an unavailable market.
             }

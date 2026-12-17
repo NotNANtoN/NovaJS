@@ -56,15 +56,17 @@ import {
     generateConquestWarContracts,
     hullTiersForBot,
     oppositeConquestSystem,
-    parseSystemRoomId,
     pickConquestArchetype,
     pickUniqueConquestCallsign,
     playerConquestFaction,
     resetDefaultConquestMatchController,
     shouldBotRetreat,
-    SystemGameModeResource,
-    systemRoomId,
 } from './conquest_mode';
+import {
+    parseRealmRoomId,
+    RealmModeResource,
+    realmRoomId,
+} from './realm';
 import { GameDataResource } from './game_data_resource';
 import { SystemIdResource } from './system_id_resource';
 import { applyJumpBrakingControls, calculateJumpArrival, isValidNextHop } from './jump_plugin';
@@ -1172,18 +1174,17 @@ describe('Galactic Conquest Faction Warfare, Sector Capture, War Contracts, Real
         resetDefaultConquestMatchController();
     });
 
-    it('namespaces Conquest rooms by conquest:${systemId} while preserving backward compatibility for Story/Sandbox', () => {
-        expect(systemRoomId(CONQUEST_SOL_SYSTEM, 'conquest')).toBe(`conquest:${CONQUEST_SOL_SYSTEM}`);
-        expect(systemRoomId(`conquest:${CONQUEST_SOL_SYSTEM}`, 'conquest')).toBe(`conquest:${CONQUEST_SOL_SYSTEM}`);
-        expect(systemRoomId(CONQUEST_SOL_SYSTEM, 'story')).toBe(CONQUEST_SOL_SYSTEM);
-        expect(systemRoomId(CONQUEST_SOL_SYSTEM, 'sandbox')).toBe(CONQUEST_SOL_SYSTEM);
-        expect(systemRoomId(CONQUEST_SOL_SYSTEM)).toBe(CONQUEST_SOL_SYSTEM);
+    it('namespaces Conquest and Story rooms via realmRoomId while preserving bare systemId when unscoped', () => {
+        expect(realmRoomId('conquest', CONQUEST_SOL_SYSTEM)).toBe(`conquest:${CONQUEST_SOL_SYSTEM}`);
+        expect(realmRoomId('conquest', `conquest:${CONQUEST_SOL_SYSTEM}`)).toBe(`conquest:${CONQUEST_SOL_SYSTEM}`);
+        expect(realmRoomId('story', CONQUEST_SOL_SYSTEM)).toBe(`story:${CONQUEST_SOL_SYSTEM}`);
+        expect(realmRoomId(undefined, CONQUEST_SOL_SYSTEM)).toBe(CONQUEST_SOL_SYSTEM);
 
-        expect(parseSystemRoomId(`conquest:${CONQUEST_FRONTIER_SYSTEM}`)).toEqual({
+        expect(parseRealmRoomId(`conquest:${CONQUEST_FRONTIER_SYSTEM}`)).toEqual({
             gameMode: 'conquest',
             systemId: CONQUEST_FRONTIER_SYSTEM,
         });
-        expect(parseSystemRoomId(CONQUEST_SOL_SYSTEM)).toEqual({
+        expect(parseRealmRoomId(CONQUEST_SOL_SYSTEM)).toEqual({
             systemId: CONQUEST_SOL_SYSTEM,
         });
 
@@ -1192,7 +1193,7 @@ describe('Galactic Conquest Faction Warfare, Sector Capture, War Contracts, Real
         storyWorld.resources.set(GameDataResource, new MockGameData());
         storyWorld.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
         storyWorld.resources.set(PlatformResource, 'node');
-        storyWorld.resources.set(SystemGameModeResource, 'story');
+        storyWorld.resources.set(RealmModeResource, 'story');
         storyWorld.resources.set(EntityBudgetResource, createEntityBudget('modern'));
         storyWorld.addPlugin(DeltaPlugin);
         storyWorld.addPlugin(TimePlugin);
@@ -1304,7 +1305,7 @@ describe('Galactic Conquest Faction Warfare, Sector Capture, War Contracts, Real
         world.resources.set(GameDataResource, gameData);
         world.resources.set(SystemIdResource, CONQUEST_FRONTIER_SYSTEM);
         world.resources.set(PlatformResource, 'node');
-        world.resources.set(SystemGameModeResource, 'conquest');
+        world.resources.set(RealmModeResource, 'conquest');
         world.resources.set(EntityBudgetResource, createEntityBudget('modern'));
         await world.addPlugin(DeltaPlugin);
         await world.addPlugin(TimePlugin);
@@ -1492,7 +1493,7 @@ describe('Galactic Conquest Faction Warfare, Sector Capture, War Contracts, Real
         world.resources.set(GameDataResource, gameData);
         world.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
         world.resources.set(PlatformResource, 'node');
-        world.resources.set(SystemGameModeResource, 'conquest');
+        world.resources.set(RealmModeResource, 'conquest');
         const relations = new GovernmentRelationStore(gameData);
         relations.getCached(FEDERATION_GOVT);
         relations.getCached(AURORAN_GOVT);

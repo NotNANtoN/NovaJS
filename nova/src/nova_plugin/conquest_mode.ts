@@ -121,8 +121,8 @@ import {
     playerConquestFaction,
     scoreEnemyTargetUtility,
     shouldBotRetreat,
-    SystemGameModeResource,
 } from './conquest_config';
+import { RealmModeResource } from './realm';
 import {
     CONQUEST_CAPTURE_TEAM_CREDIT_BONUS,
     CONQUEST_SECTOR_CAPTURE_RADIUS,
@@ -488,7 +488,7 @@ const ConquestBotLifecycleSystem = new System({
         ConquestShipsQuery,
         ConquestPlanetsQuery,
         Optional(ProvocationResource),
-        Optional(SystemGameModeResource),
+        Optional(RealmModeResource),
     ] as const,
     step(
         _singleton,
@@ -510,7 +510,7 @@ const ConquestBotLifecycleSystem = new System({
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
         }
-        // Realm isolation: never touch Story/Sandbox rooms.
+        // Realm isolation: never touch Story rooms.
         if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
             return;
         }
@@ -1507,7 +1507,7 @@ const ConquestMatchSystem = new System({
         ConquestPlayersQuery,
         ConquestShipsQuery,
         ConquestPlanetsQuery,
-        Optional(SystemGameModeResource),
+        Optional(RealmModeResource),
     ] as const,
     step(
         _singleton,
@@ -1794,7 +1794,7 @@ const ConquestSalvageDropSystem = new System({
         EntityBudgetResource,
         ConquestPlayersQuery,
         Optional(TimeResource),
-        Optional(SystemGameModeResource),
+        Optional(RealmModeResource),
     ] as const,
     step(
         shipComp,
