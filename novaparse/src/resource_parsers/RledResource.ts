@@ -14,7 +14,7 @@ class RledResource extends BaseResource {
     get bitsPerPixel(): number {
         var depth = this.data.getUint16(4);
         if (depth !== 16) {
-            throw new Error("Only color depth of 16 bits / pixel supported but got " + this.bitsPerPixel);
+            throw new Error("Only color depth of 16 bits / pixel supported but got " + depth);
         }
         return depth;
     }

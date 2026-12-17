@@ -8,7 +8,7 @@ NovaJS is a TypeScript browser and Node.js engine for *Escape Velocity: Nova* th
 | :--- | :--- |
 | `nova/` | Main application: Express + WebSocket server (`nova/server.ts`), browser client (`nova/src/browser.ts`), PixiJS renderer (`nova/src/display/`), spaceport UI (`nova/src/spaceport/`), shared gameplay plugins (`nova/src/nova_plugin/`), and server infrastructure (`nova/src/server/`). |
 | `nova_ecs/` | Custom Entity Component System: `World`, `Entity`, `Component`, `Resource`, `Query`, `System`, `AsyncSystem`, Immer-backed snapshots, and multiplayer delta/replication plugins (`nova_ecs/plugins/`). |
-| `novaparse/` | Retail EV Nova binary data parser (`.ndat` / Mac resource forks) turning raw resources (`shïp`, `wëap`, `oütf`, `spöb`, `sÿst`, `mïsn`, `gövt`, `düdê`, `përs`, `jünk`, `rlëD`, `PICT`, `snd`, etc.) into typed game objects. |
+| `novaparse/` | Retail EV Nova binary data parser (`.ndat` / Mac resource forks) turning raw resources (`shïp`, `wëap`, `oütf`, `spöb`, `sÿst`, `mïsn`, `gövt`, `düde`, `përs`, `jünk`, `rlëD`, `PICT`, `snd`, etc.) into typed game objects. |
 | `novadatainterface/` | Pure TypeScript data contracts (`GameDataInterface`, `NovaDataInterface`, `ShipData`, `WeaponData`, `SystemData`, etc.) shared between `novaparse` and `nova`. |
 | `resource_fork/` | Low-level Classic Mac resource fork and `.rez` reader plus the shared pure-JS MacRoman decoder (`decodeMacRoman`). |
 | `nova_wasm/` | Optional Rust/WASM geometry and collision helpers (`convexHullRgba`, SAT batches) with prebuilt artifacts in `nova_wasm/pkg/`. |
@@ -62,6 +62,6 @@ bun run verify
 2. `bun run lint` (`oxlint --config .oxlintrc.json`)
 3. `bun run check:invariants` (`scripts/check_invariants.ts` — checks all 5 repo invariants)
 4. `bun run build` (`scripts/build.mjs` — esbuild browser bundle, parse worker, server)
-5. `bun run test` (`scripts/test.mjs` — parallel Jasmine test suite across 235 active test files)
+5. `bun run test` (`scripts/test.mjs` — parallel Jasmine test suite across all active `*_test.ts` files)
 
 Additional checks: `bun run check:deadcode` (Knip dead-code audit) and `deploy/tests/run.sh` (deployment script tests).

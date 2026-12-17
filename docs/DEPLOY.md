@@ -38,7 +38,8 @@ non-retriable create request and post-timeout label recheck explicit.
 
 1. The `quality` job installs dependencies with Bun 1.4.3 (`bun install
    --frozen-lockfile`), runs `bun audit`, `bun run typecheck` (blocking),
-   `deploy/tests/run.sh`, and `bun run test`.
+   `bun run lint`, `bun run check:invariants`, `deploy/tests/run.sh`, and
+   `bun run test`.
 2. The `deploy` job builds the Dockerfile and pushes both
    `ghcr.io/OWNER/NovaJS:<commit-sha>` and
    `ghcr.io/OWNER/NovaJS:latest`. The commit-SHA image remains available for
@@ -224,7 +225,7 @@ negative numeric values stop startup rather than silently weakening the limit.
 For unrestricted local single-player development, disable the limiter:
 
 ```bash
-NOVA_HTTP_LIMIT_ENABLED=false npm run dev
+NOVA_HTTP_LIMIT_ENABLED=false bun run dev
 ```
 
 The public readiness path at `/__novajs_health` and WebSocket upgrades are
@@ -600,10 +601,9 @@ restored file. Starting NovaJS reloads it before accepting players.
   derives the IP on the host itself; `CADDY_HOSTNAME` only has to be set by
   hand for a DNS name.
 
-## What has not been verified here
+## Verification checklist
 
-This change deliberately does not call the Linode API, create a resource, or
-run a deployment. The first real run should verify:
+After bootstrapping a fresh Linode, verify:
 
 1. The API token can list and create Linodes in `eu-central` and the selected
    `g6-standard-1` plan is available to the account.

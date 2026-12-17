@@ -1,9 +1,9 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const PROD_TS_ROOTS = [
     'nova',
@@ -52,14 +52,58 @@ const SERVER_FORBIDDEN_IMPORTS = [
     /^@pixi\/sound(?:\/|$)/,
 ];
 
-interface Violation {
+const MONOREPO_PREFIXES = [
+    'nova/',
+    'nova_ecs/',
+    'novaparse/',
+    'novadatainterface/',
+    'resource_fork/',
+];
+
+const MACROMAN_ENCODING_ALIASES = /^(?:macintosh|mac|x-mac-roman|csmacintosh)$/i;
+
+/**
+ * Narrow temporary allowlist for pre-existing transitive edges from shared
+ * `nova_plugin` modules into client/spaceport helpers.
+ * Zero *new* server -> client/display/spaceport/pixi leaks are permitted.
+ * TODO(PR 5): remove after boundary split.
+ */
+export const DEFAULT_SERVER_BOUNDARY_ALLOWLIST: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+    ['nova/src/nova_plugin/controls_plugin.ts', new Set(['../client/gamedata/GameData'])],
+    ['nova/src/nova_plugin/cron_plugin.ts', new Set(['../spaceport/availability'])],
+    ['nova/src/nova_plugin/combat_resources.ts', new Set(['../spaceport/availability'])],
+]);
+
+/**
+ * Narrow allowlist for Provide() calls that intentionally attach a component
+ * to every entity once (and exclude populated entities via stepExcludeComponent).
+ */
+export const DEFAULT_PROVIDE_SYSTEM_ALLOWLIST: ReadonlySet<string> = new Set([
+    'nova/src/nova_plugin/create_time.ts:CreateTimeProvider',
+]);
+
+export interface Violation {
     rule: string;
     file: string;
     line?: number;
     message: string;
 }
 
-function walkFiles(dir: string, predicate: (relPath: string) => boolean, out: string[] = []): string[] {
+export interface GlobalSymbols {
+    nonComponents: Set<string>;
+    components: Set<string>;
+}
+
+function normalizeRel(root: string, filePath: string): string {
+    return path.relative(root, filePath).split(path.sep).join('/');
+}
+
+function walkFiles(
+    root: string,
+    dir: string,
+    predicate: (relPath: string) => boolean,
+    out: string[] = [],
+): string[] {
     let entries;
     try {
         entries = readdirSync(dir, { withFileTypes: true });
@@ -71,9 +115,9 @@ function walkFiles(dir: string, predicate: (relPath: string) => boolean, out: st
             continue;
         }
         const fullPath = path.join(dir, entry.name);
-        const relPath = path.relative(ROOT, fullPath).split(path.sep).join('/');
+        const relPath = normalizeRel(root, fullPath);
         if (entry.isDirectory()) {
-            walkFiles(fullPath, predicate, out);
+            walkFiles(root, fullPath, predicate, out);
         } else if (entry.isFile() && predicate(relPath)) {
             out.push(fullPath);
         }
@@ -81,7 +125,7 @@ function walkFiles(dir: string, predicate: (relPath: string) => boolean, out: st
     return out;
 }
 
-function isProdTs(relPath: string): boolean {
+export function isProdTs(relPath: string): boolean {
     if (!relPath.endsWith('.ts') || relPath.endsWith('.d.ts')) {
         return false;
     }
@@ -106,6 +150,17 @@ function unwrapExpression(expr: ts.Expression): ts.Expression {
     return current;
 }
 
+function isUndefinedExpr(expr: ts.Expression): boolean {
+    const unwrapped = unwrapExpression(expr);
+    if (ts.isIdentifier(unwrapped) && unwrapped.text === 'undefined') {
+        return true;
+    }
+    if (ts.isVoidExpression(unwrapped)) {
+        return true;
+    }
+    return false;
+}
+
 function containsIdentifier(node: ts.Node, target: string): boolean {
     let found = false;
     function visit(n: ts.Node) {
@@ -118,11 +173,6 @@ function containsIdentifier(node: ts.Node, target: string): boolean {
     }
     visit(node);
     return found;
-}
-
-interface GlobalSymbols {
-    nonComponents: Set<string>;
-    components: Set<string>;
 }
 
 function collectBindingsFromSource(
@@ -160,6 +210,7 @@ function argFiltersEntities(
     sourceFile: ts.SourceFile,
     local: GlobalSymbols,
     globalSymbols: GlobalSymbols,
+    arrayAliases: Map<string, ts.ArrayLiteralExpression>,
 ): boolean {
     const expr = unwrapExpression(arg);
 
@@ -199,28 +250,21 @@ function argFiltersEntities(
         if (callee === 'Optional' || callee === 'Without') {
             return false;
         }
-        if (callee === 'Provide' || callee === 'ProvideAsync') {
-            const inner = expr.arguments[0];
-            if (inner && ts.isObjectLiteralExpression(inner)) {
-                const argsProp = inner.properties.find(
-                    p => ts.isPropertyAssignment(p) && p.name.getText(sourceFile) === 'args',
-                );
-                if (argsProp && ts.isPropertyAssignment(argsProp)) {
-                    const arr = unwrapExpression(argsProp.initializer);
-                    if (ts.isArrayLiteralExpression(arr)) {
-                        return arr.elements.some(el =>
-                            !ts.isSpreadElement(el)
-                            && argFiltersEntities(el, sourceFile, local, globalSymbols),
-                        );
-                    }
-                }
-            }
-            return true;
-        }
         if (callee === 'FirstAvailable') {
-            return expr.arguments.some(a =>
-                !ts.isSpreadElement(a)
-                && argFiltersEntities(a, sourceFile, local, globalSymbols),
+            const firstArg = expr.arguments[0];
+            if (!firstArg) {
+                return false;
+            }
+            let resolved = unwrapExpression(firstArg);
+            if (ts.isIdentifier(resolved) && arrayAliases.has(resolved.text)) {
+                resolved = arrayAliases.get(resolved.text)!;
+            }
+            if (!ts.isArrayLiteralExpression(resolved) || resolved.elements.length === 0) {
+                return false;
+            }
+            return resolved.elements.every(el =>
+                !ts.isSpreadElement(el)
+                && argFiltersEntities(el, sourceFile, local, globalSymbols, arrayAliases),
             );
         }
         if (/(?:Resource|Event|Query)$/.test(callee)) {
@@ -243,7 +287,25 @@ function argFiltersEntities(
     return true;
 }
 
-function checkSingletonStepSystems(prodFiles: string[], violations: Violation[]): void {
+function extractStringName(expr: ts.Expression | undefined, sourceFile: ts.SourceFile): string {
+    if (!expr) return '<unnamed>';
+    const unwrapped = unwrapExpression(expr);
+    if (ts.isStringLiteral(unwrapped) || ts.isNoSubstitutionTemplateLiteral(unwrapped)) {
+        return unwrapped.text;
+    }
+    return expr.getText(sourceFile);
+}
+
+export function checkSingletonStepSystems(
+    prodFiles: string[],
+    violations: Violation[],
+    options: {
+        root?: string;
+        provideAllowlist?: ReadonlySet<string>;
+    } = {},
+): void {
+    const root = options.root ?? REPO_ROOT;
+    const provideAllowlist = options.provideAllowlist ?? DEFAULT_PROVIDE_SYSTEM_ALLOWLIST;
     const parsedFiles: Array<{ file: string; relPath: string; sourceFile: ts.SourceFile }> = [];
     const globalSymbols: GlobalSymbols = {
         nonComponents: new Set<string>(),
@@ -253,16 +315,17 @@ function checkSingletonStepSystems(prodFiles: string[], violations: Violation[])
     for (const file of prodFiles) {
         const content = readFileSync(file, 'utf8');
         if (!content.includes('System')
+            && !content.includes('Provide')
             && !content.includes('new Resource')
             && !content.includes('new EcsEvent')
             && !content.includes('new Query')
             && !content.includes('new Component')) {
             continue;
         }
-        const relPath = path.relative(ROOT, file).split(path.sep).join('/');
+        const relPath = normalizeRel(root, file);
         const sourceFile = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
         collectBindingsFromSource(sourceFile, globalSymbols.nonComponents, globalSymbols.components);
-        if (content.includes('System')) {
+        if (content.includes('System') || content.includes('Provide')) {
             parsedFiles.push({ file, relPath, sourceFile });
         }
     }
@@ -275,6 +338,70 @@ function checkSingletonStepSystems(prodFiles: string[], violations: Violation[])
         const arrayAliases = new Map<string, ts.ArrayLiteralExpression>();
         collectBindingsFromSource(sourceFile, local.nonComponents, local.components, arrayAliases);
 
+        function checkArgsArray(
+            argsInit: ts.Expression | undefined,
+            node: ts.Node,
+            kindLabel: string,
+            nameText: string,
+        ): void {
+            if (!argsInit) return;
+            let resolved = unwrapExpression(argsInit);
+            if (ts.isIdentifier(resolved) && arrayAliases.has(resolved.text)) {
+                resolved = arrayAliases.get(resolved.text)!;
+            }
+            if (!ts.isArrayLiteralExpression(resolved)) {
+                return;
+            }
+            let hasEntityFilter = false;
+            for (const elem of resolved.elements) {
+                if (ts.isSpreadElement(elem)) {
+                    hasEntityFilter = true;
+                    break;
+                }
+                if (argFiltersEntities(elem, sourceFile, local, globalSymbols, arrayAliases)) {
+                    hasEntityFilter = true;
+                    break;
+                }
+            }
+            if (!hasEntityFilter) {
+                const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
+                violations.push({
+                    rule: 'ecs-singleton-step-system',
+                    file: relPath,
+                    line: line + 1,
+                    message: `StepEvent ${kindLabel} "${nameText}" has no entity component filter and no SingletonComponent`,
+                });
+            }
+        }
+
+        function readConfigProps(config: ts.ObjectLiteralExpression) {
+            let nameExpr: ts.Expression | undefined;
+            let eventsInit: ts.Expression | undefined;
+            let argsInit: ts.Expression | undefined;
+            for (const prop of config.properties) {
+                if (ts.isPropertyAssignment(prop)) {
+                    const key = prop.name.getText(sourceFile);
+                    if (key === 'name') {
+                        nameExpr = prop.initializer;
+                    } else if (key === 'events') {
+                        eventsInit = prop.initializer;
+                    } else if (key === 'args') {
+                        argsInit = prop.initializer;
+                    }
+                } else if (ts.isShorthandPropertyAssignment(prop)) {
+                    const key = prop.name.text;
+                    if (key === 'name') {
+                        nameExpr = prop.name;
+                    } else if (key === 'events') {
+                        eventsInit = prop.name;
+                    } else if (key === 'args') {
+                        argsInit = prop.name;
+                    }
+                }
+            }
+            return { nameExpr, eventsInit, argsInit };
+        }
+
         function visit(node: ts.Node) {
             if (ts.isNewExpression(node) && node.arguments && node.arguments.length >= 1) {
                 const callee = node.expression.getText(sourceFile);
@@ -282,58 +409,32 @@ function checkSingletonStepSystems(prodFiles: string[], violations: Violation[])
                     || callee.endsWith('.System') || callee.endsWith('.AsyncSystem')) {
                     const config = unwrapExpression(node.arguments[0]);
                     if (ts.isObjectLiteralExpression(config)) {
-                        let nameText = '<unnamed>';
-                        let eventsInit: ts.Expression | undefined;
-                        let argsInit: ts.Expression | undefined;
-
-                        for (const prop of config.properties) {
-                            if (ts.isPropertyAssignment(prop)) {
-                                const key = prop.name.getText(sourceFile);
-                                if (key === 'name') {
-                                    nameText = prop.initializer.getText(sourceFile);
-                                } else if (key === 'events') {
-                                    eventsInit = prop.initializer;
-                                } else if (key === 'args') {
-                                    argsInit = prop.initializer;
-                                }
-                            } else if (ts.isShorthandPropertyAssignment(prop)) {
-                                const key = prop.name.text;
-                                if (key === 'events') {
-                                    eventsInit = prop.name;
-                                } else if (key === 'args') {
-                                    argsInit = prop.name;
-                                }
+                        const { nameExpr, eventsInit, argsInit } = readConfigProps(config);
+                        let listensToStep: boolean;
+                        if (!eventsInit || isUndefinedExpr(eventsInit)) {
+                            listensToStep = true;
+                        } else {
+                            let resolvedEvents = unwrapExpression(eventsInit);
+                            if (ts.isIdentifier(resolvedEvents) && arrayAliases.has(resolvedEvents.text)) {
+                                resolvedEvents = arrayAliases.get(resolvedEvents.text)!;
                             }
+                            listensToStep = containsIdentifier(resolvedEvents, 'StepEvent');
                         }
-
-                        const listensToStep = !eventsInit || containsIdentifier(eventsInit, 'StepEvent');
-                        if (listensToStep && argsInit) {
-                            let resolved = unwrapExpression(argsInit);
-                            if (ts.isIdentifier(resolved) && arrayAliases.has(resolved.text)) {
-                                resolved = arrayAliases.get(resolved.text)!;
-                            }
-                            if (ts.isArrayLiteralExpression(resolved)) {
-                                let hasEntityFilter = false;
-                                for (const elem of resolved.elements) {
-                                    if (ts.isSpreadElement(elem)) {
-                                        hasEntityFilter = true;
-                                        break;
-                                    }
-                                    if (argFiltersEntities(elem, sourceFile, local, globalSymbols)) {
-                                        hasEntityFilter = true;
-                                        break;
-                                    }
-                                }
-                                if (!hasEntityFilter) {
-                                    const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
-                                    violations.push({
-                                        rule: 'ecs-singleton-step-system',
-                                        file: relPath,
-                                        line: line + 1,
-                                        message: `StepEvent ${callee} ${nameText} has no entity component filter and no SingletonComponent`,
-                                    });
-                                }
-                            }
+                        if (listensToStep) {
+                            checkArgsArray(argsInit, node, callee, extractStringName(nameExpr, sourceFile));
+                        }
+                    }
+                }
+            } else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
+                const callee = node.expression.getText(sourceFile);
+                if (callee === 'Provide' || callee === 'ProvideAsync'
+                    || callee.endsWith('.Provide') || callee.endsWith('.ProvideAsync')) {
+                    const config = unwrapExpression(node.arguments[0]);
+                    if (ts.isObjectLiteralExpression(config)) {
+                        const { nameExpr, argsInit } = readConfigProps(config);
+                        const nameText = extractStringName(nameExpr, sourceFile);
+                        if (!provideAllowlist.has(`${relPath}:${nameText}`)) {
+                            checkArgsArray(argsInit, node, callee, nameText);
                         }
                     }
                 }
@@ -344,61 +445,187 @@ function checkSingletonStepSystems(prodFiles: string[], violations: Violation[])
     }
 }
 
-function checkServerImportBoundary(prodFiles: string[], violations: Violation[]): void {
-    const serverFiles = prodFiles.filter(f => {
-        const rel = path.relative(ROOT, f).split(path.sep).join('/');
-        return rel.startsWith('nova/src/server/');
+interface ExtractedImport {
+    spec: string;
+    line: number;
+    isTypeOnly: boolean;
+}
+
+function extractModuleImports(sourceFile: ts.SourceFile): ExtractedImport[] {
+    const imports: ExtractedImport[] = [];
+
+    function pushSpecifier(specNode: ts.StringLiteralLike, isTypeOnly: boolean) {
+        const { line } = sourceFile.getLineAndCharacterOfPosition(specNode.getStart(sourceFile));
+        imports.push({
+            spec: specNode.text,
+            line: line + 1,
+            isTypeOnly,
+        });
+    }
+
+    function visit(node: ts.Node) {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+            const isTypeOnly = Boolean(node.importClause?.isTypeOnly);
+            pushSpecifier(node.moduleSpecifier, isTypeOnly);
+        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+            pushSpecifier(node.moduleSpecifier, Boolean(node.isTypeOnly));
+        } else if (
+            ts.isCallExpression(node)
+            && node.expression.kind === ts.SyntaxKind.ImportKeyword
+            && node.arguments.length === 1
+            && ts.isStringLiteral(node.arguments[0])
+        ) {
+            pushSpecifier(node.arguments[0], false);
+        } else if (
+            ts.isCallExpression(node)
+            && ts.isIdentifier(node.expression)
+            && node.expression.text === 'require'
+            && node.arguments.length === 1
+            && ts.isStringLiteral(node.arguments[0])
+        ) {
+            pushSpecifier(node.arguments[0], false);
+        }
+        ts.forEachChild(node, visit);
+    }
+    visit(sourceFile);
+    return imports;
+}
+
+function resolveLocalModule(fromFile: string, spec: string, root: string): string | undefined {
+    let basePath: string | undefined;
+    if (spec.startsWith('./') || spec.startsWith('../')) {
+        basePath = path.resolve(path.dirname(fromFile), spec);
+    } else if (MONOREPO_PREFIXES.some(prefix => spec.startsWith(prefix)) || spec === 'resource_fork') {
+        basePath = path.resolve(root, spec);
+    } else {
+        return undefined;
+    }
+
+    const candidates = [
+        basePath,
+        `${basePath}.ts`,
+        `${basePath}.tsx`,
+        `${basePath}.mjs`,
+        `${basePath}.js`,
+        path.join(basePath, 'index.ts'),
+        path.join(basePath, 'index.js'),
+    ];
+
+    for (const candidate of candidates) {
+        try {
+            if (existsSync(candidate) && statSync(candidate).isFile()) {
+                return candidate;
+            }
+        } catch {
+            // Ignore unreadable paths
+        }
+    }
+    return undefined;
+}
+
+function isForbiddenServerImport(spec: string, resolvedRel?: string): boolean {
+    if (SERVER_FORBIDDEN_IMPORTS.some(pattern => pattern.test(spec))) {
+        return true;
+    }
+    if (resolvedRel) {
+        if (
+            resolvedRel.startsWith('nova/src/client/')
+            || resolvedRel.startsWith('nova/src/display/')
+            || resolvedRel.startsWith('nova/src/spaceport/')
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+export function checkServerImportBoundary(
+    prodFiles: string[],
+    violations: Violation[],
+    options: {
+        root?: string;
+        allowlist?: ReadonlyMap<string, ReadonlySet<string>>;
+    } = {},
+): void {
+    const root = options.root ?? REPO_ROOT;
+    const allowlist = options.allowlist ?? DEFAULT_SERVER_BOUNDARY_ALLOWLIST;
+
+    const serverEntryFiles = prodFiles.filter(f => {
+        const rel = normalizeRel(root, f);
+        return rel === 'nova/server.ts' || rel.startsWith('nova/src/server/');
     });
 
-    for (const file of serverFiles) {
-        const content = readFileSync(file, 'utf8');
-        const relPath = path.relative(ROOT, file).split(path.sep).join('/');
-        const sourceFile = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
+    const visited = new Set<string>();
+    const reportedEdges = new Set<string>();
+    const queue: Array<{ file: string; origin: string }> = serverEntryFiles.map(file => ({
+        file,
+        origin: normalizeRel(root, file),
+    }));
 
-        function checkSpecifier(specifierNode: ts.StringLiteralLike) {
-            const spec = specifierNode.text;
-            for (const pattern of SERVER_FORBIDDEN_IMPORTS) {
-                if (pattern.test(spec)) {
-                    const { line } = sourceFile.getLineAndCharacterOfPosition(specifierNode.getStart(sourceFile));
+    while (queue.length > 0) {
+        const current = queue.shift()!;
+        const relPath = normalizeRel(root, current.file);
+        if (visited.has(relPath)) {
+            continue;
+        }
+        visited.add(relPath);
+
+        if (!/\.(?:ts|tsx|js|mjs|cjs)$/.test(current.file)) {
+            continue;
+        }
+
+        const content = readFileSync(current.file, 'utf8');
+        const sourceFile = ts.createSourceFile(current.file, content, ts.ScriptTarget.Latest, true);
+        const imports = extractModuleImports(sourceFile);
+
+        for (const imp of imports) {
+            if (imp.isTypeOnly && relPath !== current.origin) {
+                continue;
+            }
+            const resolved = resolveLocalModule(current.file, imp.spec, root);
+            const resolvedRel = resolved ? normalizeRel(root, resolved) : undefined;
+
+            if (isForbiddenServerImport(imp.spec, resolvedRel)) {
+                const allowedSpecs = allowlist.get(relPath);
+                if (allowedSpecs?.has(imp.spec)) {
+                    continue;
+                }
+                const edgeKey = `${relPath}:${imp.line}:${imp.spec}`;
+                if (!reportedEdges.has(edgeKey)) {
+                    reportedEdges.add(edgeKey);
+                    const viaNote = relPath === current.origin
+                        ? ''
+                        : ` (reachable from ${current.origin})`;
                     violations.push({
                         rule: 'server-import-boundary',
                         file: relPath,
-                        line: line + 1,
-                        message: `Server module imports forbidden client/rendering dependency "${spec}"`,
+                        line: imp.line,
+                        message: `Server graph imports forbidden client/rendering dependency "${imp.spec}"${viaNote}`,
                     });
-                    break;
                 }
+                continue;
             }
-        }
 
-        function visit(node: ts.Node) {
-            if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-                checkSpecifier(node.moduleSpecifier);
-            } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
-                checkSpecifier(node.moduleSpecifier);
-            } else if (
-                ts.isCallExpression(node)
-                && node.expression.kind === ts.SyntaxKind.ImportKeyword
-                && node.arguments.length === 1
-                && ts.isStringLiteral(node.arguments[0])
-            ) {
-                checkSpecifier(node.arguments[0]);
+            if (resolved && resolvedRel && !visited.has(resolvedRel)) {
+                queue.push({ file: resolved, origin: current.origin });
             }
-            ts.forEachChild(node, visit);
         }
-        visit(sourceFile);
     }
 }
 
-function checkNumericDebugIds(violations: Violation[]): void {
-    const objectsDir = path.join(ROOT, 'nova/objects');
-    const files = walkFiles(objectsDir, () => true);
-    const numericDebugPattern = /\bdebug:[0-9]+\b/;
-    const encodedNumericDebugPattern = /debug%3A[0-9]+/i;
+export function checkNumericDebugIds(
+    violations: Violation[],
+    options: { root?: string; objectsDir?: string } = {},
+): void {
+    const root = options.root ?? REPO_ROOT;
+    const objectsDir = options.objectsDir ?? path.join(root, 'nova/objects');
+    const files = walkFiles(root, objectsDir, () => true);
+    const numericDebugPattern = /\bdebug:[0-9]+\b/i;
+    const filenameNumericDebugPattern = /debug(?:%3A|:)[0-9]+/i;
 
     for (const file of files) {
-        const relPath = path.relative(ROOT, file).split(path.sep).join('/');
-        if (encodedNumericDebugPattern.test(path.basename(file))) {
+        const relPath = normalizeRel(root, file);
+        if (filenameNumericDebugPattern.test(path.basename(file))) {
             violations.push({
                 rule: 'no-numeric-debug-id',
                 file: relPath,
@@ -422,85 +649,140 @@ function checkNumericDebugIds(violations: Violation[]): void {
     }
 }
 
-function checkMacIntoshTextDecoder(violations: Violation[]): void {
-    const pattern = /new\s+TextDecoder\s*\(\s*['"]macintosh['"]\s*\)/;
-    const files: string[] = [];
-    for (const root of ALL_CODE_ROOTS) {
-        const dir = path.join(ROOT, root);
-        try {
-            if (statSync(dir).isDirectory()) {
-                walkFiles(dir, rel => /\.(?:ts|tsx|js|mjs|cjs)$/.test(rel), files);
+function extractStaticString(expr: ts.Expression): string | undefined {
+    const unwrapped = unwrapExpression(expr);
+    if (ts.isStringLiteral(unwrapped) || ts.isNoSubstitutionTemplateLiteral(unwrapped)) {
+        return unwrapped.text;
+    }
+    return undefined;
+}
+
+export function checkMacIntoshTextDecoder(
+    violations: Violation[],
+    options: { root?: string; files?: string[] } = {},
+): void {
+    const root = options.root ?? REPO_ROOT;
+    let files: string[];
+    if (options.files) {
+        files = options.files;
+    } else {
+        files = [];
+        for (const dirName of ALL_CODE_ROOTS) {
+            const dir = path.join(root, dirName);
+            try {
+                if (statSync(dir).isDirectory()) {
+                    walkFiles(root, dir, rel => /\.(?:ts|tsx|js|mjs|cjs)$/.test(rel), files);
+                }
+            } catch {
+                // Optional directory
             }
-        } catch {
-            // Optional directory
         }
     }
-    const selfRel = 'scripts/check_invariants.ts';
+
     for (const file of files) {
-        const relPath = path.relative(ROOT, file).split(path.sep).join('/');
-        if (relPath === selfRel) {
+        const relPath = normalizeRel(root, file);
+        if (relPath === 'scripts/check_invariants.ts' || relPath === 'scripts/check_invariants_test.ts') {
             continue;
         }
         const content = readFileSync(file, 'utf8');
         if (!content.includes('TextDecoder')) {
             continue;
         }
-        const lines = content.split('\n');
-        for (let i = 0; i < lines.length; i++) {
-            if (pattern.test(lines[i])) {
-                violations.push({
-                    rule: 'no-macintosh-text-decoder',
-                    file: relPath,
-                    line: i + 1,
-                    message: 'Use decodeMacRoman from resource_fork instead of new TextDecoder("macintosh") (unsupported in Bun)',
-                });
+        const sourceFile = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
+
+        function visit(node: ts.Node) {
+            if (
+                (ts.isNewExpression(node) || ts.isCallExpression(node))
+                && node.arguments
+                && node.arguments.length >= 1
+            ) {
+                const callee = node.expression.getText(sourceFile);
+                if (callee === 'TextDecoder' || callee.endsWith('.TextDecoder')) {
+                    const encoding = extractStaticString(node.arguments[0]);
+                    if (encoding !== undefined && MACROMAN_ENCODING_ALIASES.test(encoding.trim())) {
+                        const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
+                        violations.push({
+                            rule: 'no-macintosh-text-decoder',
+                            file: relPath,
+                            line: line + 1,
+                            message: `Use decodeMacRoman from resource_fork instead of TextDecoder("${encoding}") (unsupported in Bun)`,
+                        });
+                    }
+                }
             }
+            ts.forEachChild(node, visit);
         }
+        visit(sourceFile);
     }
 }
 
-function checkTsSuppressions(prodFiles: string[], violations: Violation[]): void {
-    const pattern = /@ts-(?:ignore|expect-error)\b/;
+export function checkTsSuppressions(
+    prodFiles: string[],
+    violations: Violation[],
+    options: { root?: string } = {},
+): void {
+    const root = options.root ?? REPO_ROOT;
+    const pattern = /@ts-(?:ignore|expect-error|nocheck)\b/;
+
     for (const file of prodFiles) {
         const content = readFileSync(file, 'utf8');
         if (!content.includes('@ts-')) {
             continue;
         }
-        const relPath = path.relative(ROOT, file).split(path.sep).join('/');
-        const lines = content.split('\n');
-        for (let i = 0; i < lines.length; i++) {
-            if (pattern.test(lines[i])) {
-                violations.push({
-                    rule: 'no-ts-suppression',
-                    file: relPath,
-                    line: i + 1,
-                    message: 'Do not use @ts-ignore or @ts-expect-error in production TypeScript',
-                });
+        const relPath = normalizeRel(root, file);
+        const sourceFile = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
+        const scanner = ts.createScanner(ts.ScriptTarget.Latest, /* skipTrivia */ false, sourceFile.languageVariant, content);
+
+        let token = scanner.scan();
+        while (token !== ts.SyntaxKind.EndOfFileToken) {
+            if (token === ts.SyntaxKind.SingleLineCommentTrivia
+                || token === ts.SyntaxKind.MultiLineCommentTrivia) {
+                const commentText = scanner.getTokenText();
+                if (pattern.test(commentText)) {
+                    const { line } = sourceFile.getLineAndCharacterOfPosition(scanner.getTokenPos());
+                    violations.push({
+                        rule: 'no-ts-suppression',
+                        file: relPath,
+                        line: line + 1,
+                        message: 'Do not use @ts-ignore, @ts-expect-error, or @ts-nocheck in production TypeScript',
+                    });
+                }
             }
+            token = scanner.scan();
         }
     }
 }
 
-const prodTsFiles: string[] = [];
-for (const root of PROD_TS_ROOTS) {
-    walkFiles(path.join(ROOT, root), isProdTs, prodTsFiles);
-}
-prodTsFiles.sort();
-
-const violations: Violation[] = [];
-checkSingletonStepSystems(prodTsFiles, violations);
-checkServerImportBoundary(prodTsFiles, violations);
-checkNumericDebugIds(violations);
-checkMacIntoshTextDecoder(violations);
-checkTsSuppressions(prodTsFiles, violations);
-
-if (violations.length > 0) {
-    console.error(`Found ${violations.length} invariant violation(s):`);
-    for (const v of violations) {
-        const loc = v.line !== undefined ? `${v.file}:${v.line}` : v.file;
-        console.error(`  [${v.rule}] ${loc}: ${v.message}`);
+export function runAllInvariants(root: string = REPO_ROOT): { prodFileCount: number; violations: Violation[] } {
+    const prodTsFiles: string[] = [];
+    for (const dirName of PROD_TS_ROOTS) {
+        walkFiles(root, path.join(root, dirName), isProdTs, prodTsFiles);
     }
-    process.exit(1);
+    prodTsFiles.sort();
+
+    const violations: Violation[] = [];
+    checkSingletonStepSystems(prodTsFiles, violations, { root });
+    checkServerImportBoundary(prodTsFiles, violations, { root });
+    checkNumericDebugIds(violations, { root });
+    checkMacIntoshTextDecoder(violations, { root });
+    checkTsSuppressions(prodTsFiles, violations, { root });
+
+    return { prodFileCount: prodTsFiles.length, violations };
 }
 
-console.log(`All 5 invariant checks passed across ${prodTsFiles.length} production TypeScript files.`);
+const isEntrypoint = Boolean(
+    process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url),
+);
+
+if (isEntrypoint) {
+    const { prodFileCount, violations } = runAllInvariants(REPO_ROOT);
+    if (violations.length > 0) {
+        console.error(`Found ${violations.length} invariant violation(s):`);
+        for (const v of violations) {
+            const loc = v.line !== undefined ? `${v.file}:${v.line}` : v.file;
+            console.error(`  [${v.rule}] ${loc}: ${v.message}`);
+        }
+        process.exit(1);
+    }
+    console.log(`All 5 invariant checks passed across ${prodFileCount} production TypeScript files.`);
+}

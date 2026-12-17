@@ -65,7 +65,7 @@ It runs:
 2. `bun run lint` — `oxlint --config .oxlintrc.json`
 3. `bun run check:invariants` — `bun scripts/check_invariants.ts` (enforces ECS singleton, server boundary, debug ID, MacRoman decoder, and TS-suppression invariants)
 4. `bun run build` — `bun scripts/build.mjs` (esbuild browser bundle, parse worker, server bundle)
-5. `bun run test` — `bun scripts/test.mjs` (runs all 235 active `*_test.ts` files in parallel; 3 environment-specific tests are explicitly skipped)
+5. `bun run test` — `bun scripts/test.mjs` (runs all active `*_test.ts` files in parallel; 3 environment-specific tests are explicitly skipped)
 
 Other useful commands:
 
@@ -76,7 +76,7 @@ Other useful commands:
 
 ### Git Hooks
 
-`bun install` runs `node scripts/install-git-hooks.mjs` to install `.githooks/pre-commit` (`git diff --cached --check`, `bun run lint`, `bun run check:invariants`) and `.githooks/pre-push` (`bun run typecheck`, `bun run lint`, `bun run check:invariants`, `bun run check`). GitHub Actions (`.github/workflows/quality.yml` and `.github/workflows/deploy.yml`) enforces typecheck, lint, invariants, security audit, and tests on `main` and pull requests.
+`bun install` runs `node scripts/install-git-hooks.mjs` to install `.githooks/pre-commit` (`git diff --cached --check`, `bun run lint`, `bun run check:invariants`) and `.githooks/pre-push` (`bun run verify`). GitHub Actions (`.github/workflows/quality.yml` and `.github/workflows/deploy.yml`) enforces typecheck, lint, invariants, deployment script tests, security audit, and tests on `main` and pull requests.
 
 ## Project Structure
 

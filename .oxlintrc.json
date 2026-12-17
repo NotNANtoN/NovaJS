@@ -20,8 +20,6 @@
     "no-underscore-dangle": "off",
     "no-new": "off",
     "no-useless-constructor": "off",
-    "no-unmodified-loop-condition": "off",
-    "no-unexpected-multiline": "off",
     "typescript/no-explicit-any": "off",
     "unicorn/no-new-array": "off",
     "unicorn/no-useless-spread": "off",
@@ -29,11 +27,20 @@
     "unicorn/consistent-function-scoping": "off",
     "unicorn/no-array-sort": "off",
     "unicorn/no-array-reverse": "off",
-    "unicorn/no-array-fill-with-reference-type": "off",
     "unicorn/prefer-add-event-listener": "off",
     "unicorn/no-instanceof-builtins": "off",
-    "unicorn/no-accessor-recursion": "off",
     "oxc/no-async-endpoint-handlers": "off",
     "oxc/approx-constant": "off"
-  }
+  },
+  "overrides": [
+    {
+      "files": [
+        "nova/src/display/**",
+        "nova/src/spaceport/**"
+      ],
+      "rules": {
+        "unicorn/no-array-fill-with-reference-type": "off"
+      }
+    }
+  ]
 }

@@ -642,7 +642,8 @@ describe('E2E core gameplay loop', () => {
         client.emit(ControlStateEvent, new Map([['hyperjump', 'start']]), ['player']);
 
         const jumpPhases: string[] = [];
-        for (let i = 0; i < 420 && !jumpedTo; i++) {
+        for (let i = 0; i < 420; i++) {
+            if (jumpedTo) break;
             await step(1);
             const phase = client.entities.get('player')
                 ?.components.get(JumpStateComponent)?.phase ?? 'none';
