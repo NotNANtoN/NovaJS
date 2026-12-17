@@ -6,7 +6,7 @@ import { ProjectileWeaponData, WeaponData } from 'novadatainterface/WeaponData';
 import { PLANET_BUSTER_OUTFIT_ID, PLANET_BUSTER_WEAPON_ID } from '../../common/debug_content';
 import { sameResourceId } from '../../common/resource_id';
 import { planetVulnerableTo, PLANET_BUSTER, stellarDamageAmount, weaponHitTypes } from '../../nova_plugin/hit_types';
-import { createInitialPlayerState } from '../../nova_plugin/player_state';
+import { createInitialPlayerState, MAX_MISSION_BITS } from '../../nova_plugin/player_state';
 import { isPurchaseAvailable, isPurchaseUnlocked } from '../../spaceport/availability';
 import { FilesystemData, filenameForId, idForFilename } from './FilesystemData';
 import { GameDataAggregator } from './GameDataAggregator';
@@ -72,7 +72,7 @@ describe('Planet Buster debug content', () => {
 
     it('is never offered by a spaceport, whatever the bits or tech level', () => {
         const state = createInitialPlayerState();
-        state.missionBits = state.missionBits.map(() => true);
+        state.missionBits = new Array<boolean>(MAX_MISSION_BITS).fill(true);
         const planets: PlanetData[] = [
             { ...getDefaultPlanetData(), id: 'nova:128', techLevel: 10_000, specialTech: [9999] },
             { ...getDefaultPlanetData(), id: 'nova:129', techLevel: undefined },

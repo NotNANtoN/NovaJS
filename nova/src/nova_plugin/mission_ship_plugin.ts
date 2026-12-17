@@ -27,20 +27,23 @@ import {
     DisabledComponent,
 } from './death_plugin';
 import {
-    ChooseRandomTargetAI,
-    DeathAISystem,
-    FollowAI,
+    addNpcAIPhases,
+    ChooseRandomTargetAIPhase,
+    DeathAIPhase,
+    FollowAIPhase,
     GovtComponent,
-    makeNpc,
-    ShootAllWeaponsAI,
-} from './npc_plugin';
+    ShootAllWeaponsAIPhase,
+} from './npc_components';
+import { makeNpc } from './make_npc';
 import {
     ActiveMission,
     cloneDecodedPlayerState,
     decodePlayerState,
+    diffMissionBits,
     PlayerState,
     PlayerStateComponent,
     PlayerStorePort,
+    setMissionBit,
 } from './player_state';
 import { MissionGoalEvent } from './mission_goals';
 import { PersBecomesSpecialShipComponent, PersComponent } from './pers_components';
@@ -324,10 +327,8 @@ export function applyGoalRecordingDelta(
         throw new Error('Cannot merge goal progress into invalid player state');
     }
     const state = next.right;
-    for (let bit = 0; bit < after.missionBits.length; bit++) {
-        if (after.missionBits[bit] !== before.missionBits[bit]) {
-            state.missionBits[bit] = after.missionBits[bit];
-        }
+    for (const [bit, value] of diffMissionBits(before.missionBits, after.missionBits)) {
+        setMissionBit(state.missionBits, bit, value);
     }
     const beforeEntries = new Map(before.activeMissions.map(entry =>
         [activeEntryKey(entry), entry] as const));
@@ -409,9 +410,7 @@ export function recordShipGoalDetached(
         entity.components.set(PlayerStateComponent, nextState);
         const owner = entity.components.get(MultiplayerData)?.owner;
         if (owner) {
-            noteServerMissionBits(owner, working.missionBits
-                .map((value, bit) => [bit, value] as const)
-                .filter(([bit, value]) => before.missionBits[bit] !== value));
+            noteServerMissionBits(owner, diffMissionBits(before.missionBits, working.missionBits));
         }
 
         // If a combat mission goal just completed in this system and the pilot
@@ -782,7 +781,7 @@ const MissionShipSpawnSystem = new AsyncSystem({
 
 const MissionShipBehaviorSystem = new System({
     name: 'MissionShipBehavior',
-    after: [ChooseRandomTargetAI, FollowAI, ShootAllWeaponsAI],
+    after: [ChooseRandomTargetAIPhase, FollowAIPhase, ShootAllWeaponsAIPhase],
     args: [
         MissionShipBehaviorComponent,
         MovementStateComponent,
@@ -847,7 +846,7 @@ const MissionShipBehaviorSystem = new System({
 
 const MissionShipDeathSystem = new System({
     name: 'MissionShipGoalDeath',
-    before: [DeathAISystem],
+    before: [DeathAIPhase],
     events: [DeathEvent],
     args: [
         MissionShipComponent,
@@ -1084,6 +1083,7 @@ export const MissionShipsPlugin: Plugin = {
             throw new Error('Expected delta maker resource to exist');
         }
         world.addComponent(MissionShipComponent);
+        addNpcAIPhases(world);
         world.addComponent(MissionShipBehaviorComponent);
         world.addComponent(MissionShipStatusComponent);
         deltaMaker.addComponent(MissionShipComponent, {

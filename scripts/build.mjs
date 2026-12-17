@@ -55,8 +55,6 @@ const browserOptimizationPlugin = {
     setup(buildContext) {
         const pixiEntry = path.join(projectRoot, "scripts/pixi_browser_entry.mjs");
         const xmldomShim = path.join(projectRoot, "scripts/xmldom_browser_shim.mjs");
-        const npcShim = path.join(projectRoot, "scripts/npc_plugin_browser_shim.mjs");
-        const trackerShim = path.join(projectRoot, "scripts/system_state_tracker_browser_shim.mjs");
 
         buildContext.onResolve({ filter: /^pixi\.js$/ }, () => ({
             path: pixiEntry,
@@ -64,18 +62,6 @@ const browserOptimizationPlugin = {
         buildContext.onResolve({ filter: /^@xmldom\/xmldom$/ }, () => ({
             path: xmldomShim,
         }));
-        buildContext.onResolve({ filter: /^\.\/npc_plugin$/ }, args => {
-            if (args.resolveDir.endsWith(path.join("nova", "src", "nova_plugin"))) {
-                return { path: npcShim };
-            }
-            return undefined;
-        });
-        buildContext.onResolve({ filter: /^\.\/system_state_tracker$/ }, args => {
-            if (args.resolveDir.endsWith(path.join("nova", "src", "nova_plugin"))) {
-                return { path: trackerShim };
-            }
-            return undefined;
-        });
     },
 };
 

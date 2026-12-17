@@ -13,7 +13,7 @@ import { DestructionStartedComponent } from './destruction_state';
 import { ENERGY_TRANSFER_RANGE } from './energy_transfer_plugin';
 import { ArmorComponent } from './health_plugin';
 import { JumpStateComponent } from './jump_plugin';
-import { NpcAIComponent } from './npc_plugin';
+import { NpcAIComponent } from './npc_components';
 import { PlayerStateComponent } from './player_state';
 import { PlatformResource } from './platform_plugin';
 import { consumeRequest } from 'nova_ecs/transient_request';

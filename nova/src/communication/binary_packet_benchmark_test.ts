@@ -8,7 +8,7 @@ import { Message } from 'nova_ecs/plugins/multiplayer_plugin';
 import {
     createInitialPlayerState,
     filterPlayerStateDeltaForObserver,
-    MAX_MISSION_BITS,
+    hasMissionBit,
     PlayerStateCodec,
     PlayerStateComponent,
     projectPlayerStateForObserver,
@@ -262,16 +262,16 @@ describe('Wire byte minimization protocol v2 & benchmarks', () => {
             missionData: { largeSyntheticBlob: 'x'.repeat(2000) },
         }];
 
-        // Owner wire encoding trims trailing false missionBits (from 10,000 down to 43)
-        // and decoding restores full MAX_MISSION_BITS length in memory.
+        // Owner wire encoding trims trailing false missionBits and decoding
+        // preserves compact length in memory without allocating 10,000 booleans.
         const ownerEncoded = PlayerStateCodec.encode(ps);
         expect(ownerEncoded.missionBits.length).toBe(43);
         const ownerDecoded = PlayerStateCodec.decode(ownerEncoded);
         expect(ownerDecoded._tag).toBe('Right');
         if (ownerDecoded._tag === 'Right') {
-            expect(ownerDecoded.right.missionBits.length).toBe(MAX_MISSION_BITS);
+            expect(ownerDecoded.right.missionBits.length).toBe(43);
             expect(ownerDecoded.right.missionBits[42]).toBeTrue();
-            expect(ownerDecoded.right.missionBits[43]).toBeFalse();
+            expect(hasMissionBit(ownerDecoded.right.missionBits, 43)).toBeFalse();
         }
 
         // Non-wingmate observer receives compact public pilot summary (< 500 bytes vs 61,848 baseline).

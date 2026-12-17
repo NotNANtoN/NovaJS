@@ -478,6 +478,9 @@ function writeBit(bits: MissionBits, bit: number, value: boolean) {
             bits.delete(bit);
         }
     } else {
+        while (bits.length <= bit) {
+            bits.push(false);
+        }
         bits[bit] = value;
     }
 }

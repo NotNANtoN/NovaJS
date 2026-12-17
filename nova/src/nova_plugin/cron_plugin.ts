@@ -9,7 +9,7 @@ import {
 import { createNcbHandlers, NcbHandlerContext } from "./ncb_handlers";
 import { Bits64, meetsRequire, orBits, toBits64 } from "./contribute";
 import { sameResourceId as sameCronId } from "../common/resource_id";
-import { hashSample } from "../spaceport/availability";
+import { fnv1aPercent as hashSample } from "../common/hash";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 

@@ -1,6 +1,7 @@
 import * as t from 'io-ts';
 import { Component } from 'nova_ecs/component';
 import { excludeFromStateHash, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
+import { Resource } from 'nova_ecs/resource';
 import type { SystemData } from 'novadatainterface/SystemData';
 import type { PlayerState } from './player_state';
 import { fnv1a32 } from '../common/hash';
@@ -363,37 +364,64 @@ export interface ConquestBotTransfer {
     botState: ConquestBotState;
 }
 
-const pendingTransfersBySystem = new Map<string, ConquestBotTransfer[]>();
+export class ConquestBotTransferQueue {
+    private readonly pendingBySystem = new Map<string, ConquestBotTransfer[]>();
 
-export function enqueueConquestBotTransfer(transfer: ConquestBotTransfer): void {
-    let queue = pendingTransfersBySystem.get(transfer.to);
-    if (!queue) {
-        queue = [];
-        pendingTransfersBySystem.set(transfer.to, queue);
+    enqueue(transfer: ConquestBotTransfer): void {
+        let queue = this.pendingBySystem.get(transfer.to);
+        if (!queue) {
+            queue = [];
+            this.pendingBySystem.set(transfer.to, queue);
+        }
+        if (queue.length < 16) {
+            queue.push({
+                ...transfer,
+                departurePosition: [
+                    transfer.departurePosition[0],
+                    transfer.departurePosition[1],
+                ],
+                botState: { ...transfer.botState },
+            });
+        }
     }
-    if (queue.length < 16) {
-        queue.push({
-            ...transfer,
-            departurePosition: [
-                transfer.departurePosition[0],
-                transfer.departurePosition[1],
-            ],
-            botState: { ...transfer.botState },
-        });
+
+    drain(systemId: string): ConquestBotTransfer[] {
+        const queue = this.pendingBySystem.get(systemId);
+        if (!queue || queue.length === 0) {
+            return [];
+        }
+        this.pendingBySystem.delete(systemId);
+        return queue;
+    }
+
+    clear(): void {
+        this.pendingBySystem.clear();
     }
 }
 
-export function drainConquestBotTransfers(systemId: string): ConquestBotTransfer[] {
-    const queue = pendingTransfersBySystem.get(systemId);
-    if (!queue || queue.length === 0) {
-        return [];
-    }
-    pendingTransfersBySystem.delete(systemId);
-    return queue;
+export const ConquestBotTransferQueueResource =
+    new Resource<ConquestBotTransferQueue>('ConquestBotTransferQueueResource');
+
+const defaultConquestBotTransferQueue = new ConquestBotTransferQueue();
+
+export function enqueueConquestBotTransfer(
+    transfer: ConquestBotTransfer,
+    queue: ConquestBotTransferQueue = defaultConquestBotTransferQueue,
+): void {
+    queue.enqueue(transfer);
 }
 
-export function clearConquestBotTransfers(): void {
-    pendingTransfersBySystem.clear();
+export function drainConquestBotTransfers(
+    systemId: string,
+    queue: ConquestBotTransferQueue = defaultConquestBotTransferQueue,
+): ConquestBotTransfer[] {
+    return queue.drain(systemId);
+}
+
+export function clearConquestBotTransfers(
+    queue: ConquestBotTransferQueue = defaultConquestBotTransferQueue,
+): void {
+    queue.clear();
 }
 
 /**

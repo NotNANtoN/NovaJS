@@ -30,7 +30,7 @@ import { NcbRuntime, NcbRuntimeResource } from './ncb_runtime';
 import { resolveDamageSource } from './npc_hostility';
 import { PlanetComponent, PlanetDataComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
-import { cloneDecodedPlayerState, isStellarDestroyed, PlayerState, PlayerStateComponent } from './player_state';
+import { cloneDecodedPlayerState, diffMissionBits, isStellarDestroyed, PlayerState, PlayerStateComponent } from './player_state';
 import { DestroyableStellar, recordStellarDestroyed, recordStellarRegenerated } from './stellar_destruction';
 import { StellarBlastCodec, StellarBlastComponent, StellarHealthComponent } from './stellar_blast';
 import { sameResourceId } from '../common/resource_id';
@@ -74,8 +74,7 @@ function changedStellars(before: PlayerState, after: PlayerState) {
 }
 
 function changedBits(before: PlayerState, after: PlayerState) {
-    return after.missionBits.map((value, bit) => [bit, value] as const)
-        .filter(([bit, value]) => (before.missionBits[bit] ?? false) !== value);
+    return diffMissionBits(before.missionBits, after.missionBits);
 }
 
 function noteServerChanges(entity: Entity, before: PlayerState, after: PlayerState) {

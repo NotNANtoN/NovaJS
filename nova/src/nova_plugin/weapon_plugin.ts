@@ -67,7 +67,12 @@ import { Vector } from 'nova_ecs/datatypes/vector';
 import { clampLagMs, LagCompensationComponent, MAX_LAG_COMPENSATION_MS } from './lag_compensation';
 import { CreateTime } from './create_time';
 import { ConquestBotComponent } from './conquest_config';
-import { recordServerBayLaunchTelemetry, recordServerShotIntentTelemetry } from './combat_telemetry';
+import {
+    CombatTelemetryResource,
+    CombatTelemetryState,
+    recordServerBayLaunchTelemetry,
+    recordServerShotIntentTelemetry,
+} from './combat_telemetry';
 
 // Keep payment data on the entity, not keyed by revocable Immer draft identity.
 // Local cadence owns burst boundaries; replay and submunitions bypass this state.
@@ -119,6 +124,7 @@ function fireWithCost(
     fire: () => FiredShot | undefined,
     paidCopies?: Set<number>,
     copy = 0,
+    telemetry?: CombatTelemetryState,
 ): FiredShot | undefined {
     if (weapon.ammoType === 'unlimited') {
         if (weapon.type === 'BayWeaponData' && platform === 'node' && owner === 'server') {
@@ -136,7 +142,7 @@ function fireWithCost(
             if (fired) {
                 npcAmmo.set(weapon.id, remaining - 1);
                 paidCopies?.add(copy);
-                recordServerBayLaunchTelemetry(undefined);
+                recordServerBayLaunchTelemetry(undefined, telemetry);
             }
             return fired;
         }
@@ -406,10 +412,11 @@ export const WeaponsSystem = new System({
         Optional(CommunicatorResource), GetEntity,
         Optional(FireIntentComponent), Optional(FireLogComponent),
         Optional(NetworkTimingResource),
-        Optional(ServerClockOffsetResource)] as const,
+        Optional(ServerClockOffsetResource),
+        Optional(CombatTelemetryResource)] as const,
     step(weaponsState, weaponsLocalState, time, uuid, weaponEntries,
         destructionStarted, armor, multiplayer, platform, communicator, entity,
-        intent, log, network, serverClockOffset) {
+        intent, log, network, serverClockOffset, telemetry) {
         if (!worldOwnsWeaponCadence(
             platform, multiplayer.owner, communicator?.uuid)) {
             return;
@@ -506,7 +513,7 @@ export const WeaponsSystem = new System({
                             () => weapon.fireFromEntityDetailed(
                                 uuid, seed, true, undefined,
                                 fireEventEntityId(weapon, uuid, sync.nextSeq),
-                            ), paidCopies, copy);
+                            ), paidCopies, copy, telemetry);
                         fired = shot !== undefined || fired;
                         if (shot && weapon.syncAsFireEvent !== false) {
                             ({ intent, log } = recordOwnedShot(
@@ -522,7 +529,7 @@ export const WeaponsSystem = new System({
                         () => weapon.fireFromEntityDetailed(
                             uuid, seed, true, undefined,
                             fireEventEntityId(weapon, uuid, sync.nextSeq),
-                        ), paidCopies, localState.burstCount % count);
+                        ), paidCopies, localState.burstCount % count, telemetry);
                     fired = shot !== undefined;
                     if (shot && weapon.syncAsFireEvent !== false) {
                         ({ intent, log } = recordOwnedShot(
@@ -659,7 +666,7 @@ export const MAX_CLIENT_MUZZLE_DRIFT = 400;
 
 function fireIntentShot(
     weapon: WeaponEntry, source: string, shot: FireIntentShot, now: number,
-    systemId?: string,
+    systemId?: string, telemetry?: CombatTelemetryState,
 ): FiredShot | undefined {
     const entityId = loggedShotEntityId(source, shot.seq);
     if (shot.at !== undefined && shot.position && shot.rotation
@@ -683,6 +690,8 @@ function fireIntentShot(
                 'pose-accepted',
                 Math.max(0, now - shot.at),
                 shot.viewDelayMs ?? 0,
+                0,
+                telemetry,
             );
             return fired;
         }
@@ -695,9 +704,10 @@ function fireIntentShot(
             age,
             shot.viewDelayMs ?? 0,
             MAX_CLIENT_MUZZLE_DRIFT,
+            telemetry,
         );
     } else {
-        recordServerShotIntentTelemetry(systemId, 'entity-fallback');
+        recordServerShotIntentTelemetry(systemId, 'entity-fallback', 0, 0, 0, telemetry);
     }
     return weapon.fireFromEntityDetailed(source, shot.seed, true, shot.exitIndex, {
         entityId, target: shot.target,
@@ -707,12 +717,13 @@ function fireIntentShot(
 export function fireScheduledIntent(
     entity: Entity, weapon: WeaponEntry, source: string, shot: FireIntentShot,
     context: FireCadenceShotContext, now = -Infinity, systemId?: string,
+    telemetry?: CombatTelemetryState,
 ): FiredShot | undefined {
     // Even a prepaid burst requires a live flight authority (not a landed or
     // retired pilot). Unlimited also gates asynchronous ledger initialization.
     if (!canPay(entity, 'unlimited')) return undefined;
     const fire = () => {
-        const fired = fireIntentShot(weapon, source, shot, now, systemId);
+        const fired = fireIntentShot(weapon, source, shot, now, systemId, telemetry);
         const viewDelayMs = clampLagMs(shot.viewDelayMs);
         const isTrackedBeam = weapon.data.type === 'BeamWeaponData'
             && (weapon.data.guidance === 'beamTurret'
@@ -759,9 +770,10 @@ export const ServerFireIntentSystem = new System({
         GetEntity,
         Optional(FireLogComponent),
         Optional(SystemIdResource),
+        Optional(CombatTelemetryResource),
     ] as const,
     step(intent, weapons, multiplayer, platform, weaponEntries, time, uuid,
-        entity, log, systemId) {
+        entity, log, systemId, telemetry) {
         if (platform !== 'node') return;
         let local = entity.components.get(ServerFireCadenceComponent);
         if (multiplayer.owner === 'server' && !local) return;
@@ -906,7 +918,7 @@ export const ServerFireIntentSystem = new System({
         for (const id of active) {
             const weapon = weaponEntries.getCached(id)!;
             local.cadence.drain(id, (shot, at, context) => {
-                const fired = fireScheduledIntent(entity, weapon, uuid, shot, context, time.time, systemId);
+                const fired = fireScheduledIntent(entity, weapon, uuid, shot, context, time.time, systemId, telemetry);
                 if (!fired) {
                     if (entity.components.has(CombatAuthorityComponent)
                         && !canPay(entity, weapon.data.ammoType)) {

@@ -6,7 +6,7 @@ import { World } from "nova_ecs/world";
 import { MultiRoom } from "../communication/multi_room_communicator";
 import { PlatformResource } from "./platform_plugin";
 import { SystemIdResource } from "./system_id_resource";
-import { recordServerSystemStepTelemetry } from "./combat_telemetry";
+import { CombatTelemetryResource, recordServerSystemStepTelemetry } from "./combat_telemetry";
 
 
 export const SystemComponent = new Component<World>('SystemComponent');
@@ -22,7 +22,12 @@ const StepSystemSystem = new System({
             if (isNode) {
                 const dt = performance.now() - t0;
                 const sysId = system.resources.get(SystemIdResource) ?? system.name ?? 'system';
-                recordServerSystemStepTelemetry(sysId, dt, system.entities.size);
+                recordServerSystemStepTelemetry(
+                    sysId,
+                    dt,
+                    system.entities.size,
+                    system.resources.get(CombatTelemetryResource),
+                );
             }
         } catch (error) {
             console.error(`[SYSTEM STEP ERROR on ${system.name}]:`, error);

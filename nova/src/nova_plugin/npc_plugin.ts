@@ -2,7 +2,6 @@ import { ShipData } from "novadatainterface/ShipData";
 import { GameDataInterface } from "novadatainterface/GameDataInterface";
 import { WeaponData } from "novadatainterface/WeaponData";
 import { Emit, Entities, GetEntity, UUID } from "nova_ecs/arg_types";
-import { Component } from "nova_ecs/component";
 import { Plugin } from "nova_ecs/plugin";
 import { DeltaResource } from "nova_ecs/plugins/delta_plugin";
 import { MultiplayerData } from "nova_ecs/plugins/multiplayer_plugin";
@@ -27,7 +26,6 @@ import {
     GovernmentRelationStore,
     canTargetPlayer,
 } from "./govt_relations";
-import { makeShip } from "./make_ship";
 import { getShipAIProfile } from "./ship_ai_profile";
 import { ShipDataComponent } from "./ship_plugin";
 import { ShipComponent } from "./ship_plugin";
@@ -42,15 +40,27 @@ import {
     isProvoked,
 } from "./npc_hostility";
 import {
+    addNpcAIPhases,
+    ChooseRandomTargetAIPhase,
     ChooseRandomTargetComponent,
     CommandedEscortComponent,
+    DeathAIComponent,
+    DeathAIPhase,
+    FollowAIPhase,
+    FollowComponent,
     GovtData as GovtDataCodec,
     GovtComponent,
     NpcAIComponent,
     NpcCombatRoleComponent,
     NpcDepartureComponent,
+    NpcFleeComponent,
+    NpcPurposeAIPhase,
+    ShootAllWeaponsAIPhase,
+    ShootAllWeaponsComponent,
+    WanderComponent,
 } from "./npc_components";
-import type { GovtData } from "./npc_components";
+import type { GovtData, NpcFleeState } from "./npc_components";
+import { makeNpc } from "./make_npc";
 import { createMinerSystems, MiningShipProvider } from "./miner_ai";
 import { PlayerState, PlayerStateComponent } from "./player_state";
 import { isCriminal, legalStatusIndex, recordFor } from "./legal_record";
@@ -75,13 +85,24 @@ import {
     stopAllWeapons,
 } from "./ship_actions";
 export {
+    ChooseRandomTargetAIPhase,
     ChooseRandomTargetComponent,
+    DeathAIComponent,
+    DeathAIPhase,
+    FollowAIPhase,
+    FollowComponent,
     GovtComponent,
     NpcAIComponent,
     NpcCombatRoleComponent,
     NpcDepartureComponent,
+    NpcFleeComponent,
+    NpcPurposeAIPhase,
+    ShootAllWeaponsAIPhase,
+    ShootAllWeaponsComponent,
+    WanderComponent,
 } from "./npc_components";
-export type { GovtData } from "./npc_components";
+export type { GovtData, NpcFleeState, WanderState } from "./npc_components";
+export { makeNpc };
 
 const TargetsQuery = new Query([
     UUID,
@@ -376,6 +397,7 @@ function hasUnresolvedTargetGovernment(
 
 export const ChooseRandomTargetAI = new System({
     name: 'ChooseRandomTarget',
+    during: [ChooseRandomTargetAIPhase],
     args: [TargetComponent, TargetsQuery, ChooseRandomTargetComponent,
         TimeResource, UUID, MovementStateComponent, Entities, GovernmentRelationResource,
         ProvocationResource, MultiplayerData, PlatformResource,
@@ -520,8 +542,6 @@ export const ChooseRandomTargetAI = new System({
     }
 });
 
-export const FollowComponent = new Component<undefined>('FollowComponent');
-
 export const DEFAULT_COMBAT_STANDOFF = 250;
 
 function weaponRange(weapon: WeaponData): number | undefined {
@@ -632,23 +652,6 @@ export function getCombatStandoff(
     return Math.max(80, effectiveRange * baseFraction * standoffMultiplier);
 }
 
-export interface NpcFleeState {
-    threat: string;
-    distance: number;
-    reason: "attacked" | "out-of-range" | "retreat";
-}
-export const NpcFleeComponent =
-    new Component<NpcFleeState>("NpcFleeComponent");
-
-export interface WanderState {
-    heading?: number;
-    nextTurnAt: number;
-    enteredAt?: number;
-}
-
-export const WanderComponent =
-    new Component<WanderState>('NpcWanderComponent');
-
 export const WARSHIP_SEARCH_DURATION_MS = 30_000;
 
 function departureSystem(
@@ -693,6 +696,7 @@ function departureSystem(
 
 export const NpcPurposeAI = new System({
     name: "NpcPurposeAI",
+    during: [NpcPurposeAIPhase],
     after: [ChooseRandomTargetAI],
     args: [
         TargetComponent,
@@ -962,6 +966,7 @@ export function getShipCombatTactic(
 
 export const FollowAI = new System({
     name: 'FollowAndShootAI',
+    during: [FollowAIPhase],
     args: [MovementStateComponent, MovementPhysicsComponent, TargetComponent,
         FollowComponent, Entities, MultiplayerData, PlatformResource,
         Optional(WeaponsStateComponent), GameDataResource,
@@ -1253,9 +1258,9 @@ export function shouldNpcFireWeaponAtTarget(
     }
 }
 
-export const ShootAllWeaponsComponent = new Component<undefined>('ShootAllWeaponsComponent');
 export const ShootAllWeaponsAI = new System({
     name: 'ShootAllWeaponsAI',
+    during: [ShootAllWeaponsAIPhase],
     args: [WeaponsStateComponent, GameDataResource, TargetComponent,
         Optional(MovementStateComponent), ShootAllWeaponsComponent,
         Entities, MultiplayerData,
@@ -1501,9 +1506,9 @@ const WanderAI = new System({
 });
 
 
-export const DeathAIComponent = new Component<undefined>('DeathAIComponent');
 export const DeathAISystem = new System({
     name: 'DeathAISystem',
+    during: [DeathAIPhase],
     events: [DeathEvent],
     args: [Entities, UUID, DeathAIComponent, MultiplayerData,
         PlatformResource] as const,
@@ -1515,22 +1520,6 @@ export const DeathAISystem = new System({
         entities.delete(uuid);
     }
 })
-
-export function makeNpc(shipData: ShipData) {
-    const ship = makeShip(shipData);
-    ship.components.set(ChooseRandomTargetComponent, {
-        interval: 1_000,
-    });
-    ship.components.set(FollowComponent, undefined);
-    ship.components.set(ShootAllWeaponsComponent, undefined);
-    ship.components.set(WanderComponent, {
-        nextTurnAt: 0,
-    });
-    ship.components.set(NpcAIComponent, undefined);
-    ship.components.set(NpcCombatRoleComponent, "personal");
-    ship.components.set(DeathAIComponent, undefined);
-    return ship;
-}
 
 /**
  * Built here rather than in miner_ai.ts so that module does not have to
@@ -1557,6 +1546,7 @@ export const NpcPlugin: Plugin = {
             new GovernmentRelationStore(world.resources.get(GameDataResource)!),
         );
         world.resources.set(ProvocationResource, createProvocationState());
+        addNpcAIPhases(world);
         world.addSystem(NpcHostilitySystems.trackDamageSources);
         world.addSystem(NpcHostilitySystems.provocation);
         world.addSystem(NpcHostilitySystems.cleanup);

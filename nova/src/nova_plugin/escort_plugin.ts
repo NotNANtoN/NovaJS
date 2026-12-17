@@ -24,8 +24,17 @@ import { System } from 'nova_ecs/system';
 import { v4 as uuid } from 'uuid';
 import { GameDataResource } from './game_data_resource';
 import { InitiateJumpEvent, JumpStateComponent } from './jump_plugin';
-import { ChooseRandomTargetComponent, FollowAI, makeNpc, ShootAllWeaponsAI, WanderComponent } from './npc_plugin';
-import { CommandedEscortComponent, GovtComponent, NpcAIComponent } from './npc_components';
+import {
+    addNpcAIPhases,
+    ChooseRandomTargetComponent,
+    CommandedEscortComponent,
+    FollowAIPhase,
+    GovtComponent,
+    NpcAIComponent,
+    ShootAllWeaponsAIPhase,
+    WanderComponent,
+} from './npc_components';
+import { makeNpc } from './make_npc';
 import { PlatformResource } from './platform_plugin';
 import { TargetComponent } from './target_component';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
@@ -481,7 +490,7 @@ const FollowEscortOwner = new System({
     name: 'FollowEscortOwner',
     // After the generic combat AI, so an escort's orders have the last word
     // on where it flies.
-    after: [FollowAI],
+    after: [FollowAIPhase],
     args: [
         HiredEscortComponent,
         MovementStateComponent,
@@ -571,7 +580,7 @@ function distanceBetween(a: Entity | undefined, b: Entity | undefined): number {
 
 export const EscortDefenseSystem = new System({
     name: 'EscortDefenseSystem',
-    before: [FollowAI, ShootAllWeaponsAI],
+    before: [FollowAIPhase, ShootAllWeaponsAIPhase],
     args: [
         HiredEscortComponent,
         TargetComponent,
@@ -827,6 +836,7 @@ export const EscortPlugin: Plugin = {
     name: 'EscortPlugin',
     build(world) {
         world.addComponent(EscortRosterComponent);
+        addNpcAIPhases(world);
         world.addComponent(HiredEscortComponent);
         world.addComponent(EscortOrderComponent);
         world.addComponent(EscortOrderNoticeComponent);

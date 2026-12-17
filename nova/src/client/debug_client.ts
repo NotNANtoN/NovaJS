@@ -26,6 +26,7 @@ import {
     PlayerStateComponent,
     releaseMissionCargo,
     setCargoCapacity,
+    setMissionBit,
 } from '../nova_plugin/player_state';
 import { ShipComponent, ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
@@ -219,7 +220,7 @@ export class DebugClient {
     }
 
     setBit(bit: number, value: boolean): void {
-        this.editState(state => { state.missionBits[bit] = value; });
+        this.editState(state => { setMissionBit(state.missionBits, bit, value); });
         this.note('bit', `b${bit}=${value ? 1 : 0}`);
     }
 

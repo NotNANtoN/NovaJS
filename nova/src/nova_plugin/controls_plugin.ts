@@ -7,7 +7,6 @@ import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { SingletonComponent } from 'nova_ecs/world';
 import { Subject } from 'rxjs';
-import { GameData } from '../client/gamedata/GameData';
 import { ControlAction, Controls, getActions, SavedControls } from './controls';
 import {
     CONTROLS_UPDATED_EVENT,
@@ -16,6 +15,17 @@ import {
 } from './custom_controls';
 import { GameDataResource } from './game_data_resource';
 import { PlatformResource } from './platform_plugin';
+
+interface SettingsCapableGameData {
+    getSettings(name: string): Promise<unknown>;
+}
+
+function hasGetSettings(gameData: unknown): gameData is SettingsCapableGameData {
+    return typeof gameData === 'object'
+        && gameData !== null
+        && 'getSettings' in gameData
+        && typeof (gameData as { getSettings?: unknown }).getSettings === 'function';
+}
 
 
 export interface ControlEvent {
@@ -74,8 +84,8 @@ export const ControlsPlugin: Plugin = {
 
         const platform = world.resources.get(PlatformResource);
         if (platform === 'browser') {
-            const gameData = world.resources.get(GameDataResource) as GameData;
-            if (!gameData) {
+            const gameData = world.resources.get(GameDataResource);
+            if (!hasGetSettings(gameData)) {
                 throw new Error('Expected world to have gameData');
             }
             const controlsJson = await gameData.getSettings('controls.json');

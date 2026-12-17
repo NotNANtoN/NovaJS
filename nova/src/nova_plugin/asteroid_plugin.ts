@@ -57,7 +57,10 @@ import {
     isConquestMode,
 } from './conquest_config';
 import { advanceConquestContracts } from './conquest_contracts';
-import { getConquestMatchController } from './conquest_match';
+import {
+    ConquestMatchControllerResource,
+    resolveConquestMatchController,
+} from './conquest_match';
 import { SystemIdResource } from './system_id_resource';
 
 /** Drift speed of a freshly spawned asteroid, in engine units per second. */
@@ -490,8 +493,9 @@ const OrePickupSystem = new System({
     name: 'OrePickupSystem',
     args: [OreComponent, MovementStateComponent, UUID, Entities,
         OreCollectorsQuery, MultiplayerData, PlatformResource, Emit,
-        TimeResource, Optional(SystemIdResource)] as const,
-    step(ore, movement, selfUuid, entities, collectors, multiplayer, platform, emit, time, systemId) {
+        TimeResource, Optional(SystemIdResource),
+        Optional(ConquestMatchControllerResource)] as const,
+    step(ore, movement, selfUuid, entities, collectors, multiplayer, platform, emit, time, systemId, matchControllerResource) {
         if (platform !== 'node' || multiplayer.owner !== 'server') {
             return;
         }
@@ -547,7 +551,7 @@ const OrePickupSystem = new System({
                     { kind: 'ore', tons: ore.tons },
                     true,
                 );
-                const matchController = getConquestMatchController();
+                const matchController = resolveConquestMatchController(matchControllerResource);
                 for (const completed of contractCompletions) {
                     matchController.addWarScore(completed.faction, completed.warScoreReward, time.time);
                 }

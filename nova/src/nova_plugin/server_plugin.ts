@@ -55,6 +55,15 @@ import { SystemIdResource } from './system_id_resource';
 import { variantIndexForCatalog } from './system_variants';
 import { captureSystemNpcState } from './system_state_tracker';
 import {
+    ConquestBotTransferQueue,
+    ConquestBotTransferQueueResource,
+} from './conquest_config';
+import {
+    ConquestMatchController,
+    ConquestMatchControllerResource,
+} from './conquest_match';
+import { ServerReconciliationResource } from './server_reconciliation';
+import {
     parseRealmRoomId,
     RealmGameMode,
     RealmModeResource,
@@ -481,6 +490,13 @@ export const ServerPlugin: Plugin = {
         const validSystems = new Set((await gameData.ids).System);
         const attachedRooms = new Set<string>();
         const roomLifecycleChains = new Map<string, Promise<void>>();
+        const serverConquestMatchController =
+            world.resources.get(ConquestMatchControllerResource)
+            ?? new ConquestMatchController();
+        const serverConquestTransferQueue =
+            world.resources.get(ConquestBotTransferQueueResource)
+            ?? new ConquestBotTransferQueue();
+        const serverReconciliation = combatLedger(playerStore, gameData).reconciliation;
 
         const attachSystemRoom = (
             roomId: string,
@@ -520,6 +536,18 @@ export const ServerPlugin: Plugin = {
                                 gameData,
                                 playerStore,
                                 compatibilityProfile ?? 'modern',
+                            );
+                            system.resources.set(
+                                ConquestMatchControllerResource,
+                                serverConquestMatchController,
+                            );
+                            system.resources.set(
+                                ConquestBotTransferQueueResource,
+                                serverConquestTransferQueue,
+                            );
+                            system.resources.set(
+                                ServerReconciliationResource,
+                                serverReconciliation,
                             );
                             if (realmMode) {
                                 system.resources.set(RealmModeResource, realmMode);

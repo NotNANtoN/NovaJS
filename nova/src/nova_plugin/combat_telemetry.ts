@@ -1,3 +1,4 @@
+import { Resource } from 'nova_ecs/resource';
 import { createLogger } from '../util/logger';
 
 const log = createLogger('COMBAT');
@@ -23,11 +24,17 @@ export interface SystemCombatMetrics {
     bayFightersLaunched: number;
 }
 
+export interface CombatTelemetryState {
+    metrics: SystemCombatMetrics;
+    lastSlowTickWarnAt: number;
+    lastPoseRejectWarnAt: number;
+}
+
+export const CombatTelemetryResource =
+    new Resource<CombatTelemetryState>('CombatTelemetryResource');
+
 const TELEMETRY_REPORT_INTERVAL_MS = 15_000;
 const SLOW_TICK_WARN_THRESHOLD_MS = 28;
-const metricsBySystem = new Map<string, SystemCombatMetrics>();
-let lastSlowTickWarnAt = 0;
-let lastPoseRejectWarnAt = 0;
 
 function createMetrics(now: number): SystemCombatMetrics {
     return {
@@ -52,13 +59,12 @@ function createMetrics(now: number): SystemCombatMetrics {
     };
 }
 
-export function getSystemCombatMetrics(systemId: string, now = Date.now()): SystemCombatMetrics {
-    let m = metricsBySystem.get(systemId);
-    if (!m) {
-        m = createMetrics(now);
-        metricsBySystem.set(systemId, m);
-    }
-    return m;
+export function createCombatTelemetryState(now = Date.now()): CombatTelemetryState {
+    return {
+        metrics: createMetrics(now),
+        lastSlowTickWarnAt: 0,
+        lastPoseRejectWarnAt: 0,
+    };
 }
 
 export function recordServerShotIntentTelemetry(
@@ -67,10 +73,14 @@ export function recordServerShotIntentTelemetry(
     fastForwardMs = 0,
     viewDelayMs = 0,
     driftPx = 0,
+    telemetry?: CombatTelemetryState,
 ): void {
+    if (!telemetry) {
+        return;
+    }
     const id = systemId ?? 'unknown';
     const now = Date.now();
-    const m = getSystemCombatMetrics(id, now);
+    const m = telemetry.metrics;
     m.playerIntentsReceived++;
     if (outcome === 'pose-accepted') {
         m.poseAccepted++;
@@ -80,16 +90,16 @@ export function recordServerShotIntentTelemetry(
         m.maxViewDelayMs = Math.max(m.maxViewDelayMs, viewDelayMs);
     } else if (outcome === 'pose-rejected-drift') {
         m.poseRejectedDrift++;
-        if (now - lastPoseRejectWarnAt > 5_000) {
-            lastPoseRejectWarnAt = now;
+        if (now - telemetry.lastPoseRejectWarnAt > 5_000) {
+            telemetry.lastPoseRejectWarnAt = now;
             log.warn(
                 `[TIMING] Shot pose rejected due to muzzle drift (${Math.round(driftPx)}px) in ${id}; fell back to server hull pose`,
             );
         }
     } else if (outcome === 'pose-rejected-age') {
         m.poseRejectedAge++;
-        if (now - lastPoseRejectWarnAt > 5_000) {
-            lastPoseRejectWarnAt = now;
+        if (now - telemetry.lastPoseRejectWarnAt > 5_000) {
+            telemetry.lastPoseRejectWarnAt = now;
             log.warn(
                 `[TIMING] Shot pose rejected due to age (${Math.round(fastForwardMs)}ms) in ${id}; fell back to server hull pose`,
             );
@@ -98,13 +108,17 @@ export function recordServerShotIntentTelemetry(
 }
 
 export function recordServerDamageTelemetry(
-    systemId: string | undefined,
+    _systemId: string | undefined,
     isShip: boolean,
     isAsteroid: boolean,
     shieldDamage: number,
     armorDamage: number,
+    telemetry?: CombatTelemetryState,
 ): void {
-    const m = getSystemCombatMetrics(systemId ?? 'unknown');
+    if (!telemetry) {
+        return;
+    }
+    const m = telemetry.metrics;
     if (isShip) {
         m.shipHitsResolved++;
     } else if (isAsteroid) {
@@ -114,25 +128,34 @@ export function recordServerDamageTelemetry(
     m.totalArmorDamage += armorDamage;
 }
 
-export function recordServerBayLaunchTelemetry(systemId: string | undefined): void {
-    const m = getSystemCombatMetrics(systemId ?? 'unknown');
-    m.bayFightersLaunched++;
+export function recordServerBayLaunchTelemetry(
+    _systemId: string | undefined,
+    telemetry?: CombatTelemetryState,
+): void {
+    if (!telemetry) {
+        return;
+    }
+    telemetry.metrics.bayFightersLaunched++;
 }
 
 export function recordServerSystemStepTelemetry(
     systemId: string,
     stepDurationMs: number,
     entityCount: number,
+    telemetry?: CombatTelemetryState,
 ): void {
+    if (!telemetry) {
+        return;
+    }
     const now = Date.now();
-    const m = getSystemCombatMetrics(systemId, now);
+    const m = telemetry.metrics;
     m.ticks++;
     m.totalTickMs += stepDurationMs;
     m.maxTickMs = Math.max(m.maxTickMs, stepDurationMs);
     if (stepDurationMs >= SLOW_TICK_WARN_THRESHOLD_MS) {
         m.slowTicks++;
-        if (now - lastSlowTickWarnAt > 5_000) {
-            lastSlowTickWarnAt = now;
+        if (now - telemetry.lastSlowTickWarnAt > 5_000) {
+            telemetry.lastSlowTickWarnAt = now;
             log.warn(
                 `[TIMING] Slow system step in ${systemId}: ${stepDurationMs.toFixed(1)}ms (entities=${entityCount})`,
             );
@@ -158,6 +181,6 @@ export function recordServerSystemStepTelemetry(
                 + `hits(ship=${m.shipHitsResolved},rock=${m.asteroidHitsResolved},shieldDmg=${Math.round(m.totalShieldDamage)},armorDmg=${Math.round(m.totalArmorDamage)},bayLaunches=${m.bayFightersLaunched})`,
             );
         }
-        metricsBySystem.set(systemId, createMetrics(now));
+        telemetry.metrics = createMetrics(now);
     }
 }

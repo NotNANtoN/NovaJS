@@ -61,7 +61,8 @@ import { OwnerComponent, SourceComponent } from './fire_weapon_plugin';
 import { parseLoggedShotEntityId } from './fire_sync';
 import { ConquestBotComponent, isConquestMode } from './conquest_config';
 import { SystemIdResource } from './system_id_resource';
-import { recordServerDamageTelemetry } from './combat_telemetry';
+import { CombatTelemetryResource, recordServerDamageTelemetry } from './combat_telemetry';
+import { isNovaResourceId } from '../common/resource_id';
 import { clearEntityHostility, ProvocationResource } from './npc_hostility';
 
 import {
@@ -239,10 +240,10 @@ const DamageSystem = new System({
         Optional(ProjectileComponent), Optional(PlayerDeathComponent),
         TimeResource, UUID, PlatformResource,
         Optional(MultiplayerData), GetEntity, Entities,
-        Optional(SystemIdResource)] as const,
+        Optional(SystemIdResource), Optional(CombatTelemetryResource)] as const,
     step(emit, emitNow, { damage, scale = 1, damager, fromExplosion },
         shield, armor, ionization, ionizationColor, isProjectile, playerDeath,
-        time, uuid, platform, multiplayer, entity, entities, systemId) {
+        time, uuid, platform, multiplayer, entity, entities, systemId, telemetry) {
         // A shot is not replicated: every world derives it from the same fire
         // event and flies its own copy, so the world holding one is the only
         // one that can resolve what happens to it. That is what lets point
@@ -326,6 +327,7 @@ const DamageSystem = new System({
                         !isShip && !isProjectile,
                         appliedShield,
                         0,
+                        telemetry,
                     );
                 }
                 emitNow(AppliedDamageEvent, {
@@ -352,6 +354,7 @@ const DamageSystem = new System({
                 !isShip && !isProjectile,
                 appliedShield,
                 appliedArmor,
+                telemetry,
             );
         }
         emitNow(AppliedDamageEvent, {
@@ -428,7 +431,7 @@ const ShipDeathBlastSystem = new System({
         }
         // Apply radial shockwave damage to nearby Player and NPC ships, scaled
         // by the exploding ship's mass and armor (e.g. Leviathan/Carrier vs fighter).
-        if (ship.id.startsWith('nova:') && (ship.physics?.armor ?? 0) > 0) {
+        if (isNovaResourceId(ship.id) && (ship.physics?.armor ?? 0) > 0) {
             const shockwave = computeShipDeathShockwave(ship);
             if (shockwave) {
                 for (const [otherUuid, otherEntity] of entities) {

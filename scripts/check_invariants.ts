@@ -62,16 +62,9 @@ const MONOREPO_PREFIXES = [
 const MACROMAN_ENCODING_ALIASES = /^(?:macintosh|mac|x-mac-roman|csmacintosh)$/i;
 
 /**
- * Narrow temporary allowlist for pre-existing transitive edges from shared
- * `nova_plugin` modules into client/spaceport helpers.
- * Zero *new* server -> client/display/spaceport/pixi leaks are permitted.
- * TODO(PR 5): remove after boundary split.
+ * Zero server -> client/display/spaceport/pixi leaks are permitted.
  */
-export const DEFAULT_SERVER_BOUNDARY_ALLOWLIST: ReadonlyMap<string, ReadonlySet<string>> = new Map([
-    ['nova/src/nova_plugin/controls_plugin.ts', new Set(['../client/gamedata/GameData'])],
-    ['nova/src/nova_plugin/cron_plugin.ts', new Set(['../spaceport/availability'])],
-    ['nova/src/nova_plugin/combat_resources.ts', new Set(['../spaceport/availability'])],
-]);
+export const DEFAULT_SERVER_BOUNDARY_ALLOWLIST: ReadonlyMap<string, ReadonlySet<string>> = new Map();
 
 /**
  * Narrow allowlist for Provide() calls that intentionally attach a component

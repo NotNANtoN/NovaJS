@@ -9,13 +9,23 @@ import {
 } from 'nova_ecs/plugins/movement_plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { wallClockNow } from 'nova_ecs/plugins/time_plugin';
+import { DudeSourceComponent } from './boarding_plugin';
 import {
     ConquestBotComponent,
     isConquestMode,
     isConquestPocketSystem,
 } from './conquest_config';
+import { DisabledComponent } from './damage_events';
 import { DerelictComponent } from './derelict_component';
 import { DestructionStartedComponent } from './destruction_state';
+import { HiredEscortComponent } from './escort_plugin';
+import { FleetMemberComponent } from './fleet_component';
+import { ArmorComponent, ShieldComponent } from './health_plugin';
+import {
+    JumpStateComponent,
+    registerDefaultStorylineNpcDepartureRecorder,
+} from './jump_plugin';
+import { MissionShipComponent } from './mission_ship_plugin';
 import {
     CommandedEscortComponent,
     GovtComponent,
@@ -24,7 +34,11 @@ import {
     NpcCombatRoleComponent,
 } from './npc_components';
 import type { TrafficPhase } from './npc_traffic';
-import type { PersInstance } from './pers_plugin';
+import { NpcTrafficComponent } from './npc_traffic_plugin';
+import { PatrolComponent } from './patrol_plugin';
+import { PersComponent, type PersInstance } from './pers_components';
+import { PlayerStateComponent } from './player_state';
+import { ShipComponent } from './ship_component';
 
 export const MAX_CACHED_SYSTEMS = 64;
 export const SYSTEM_STATE_TTL_MS = 10 * 60 * 1_000;
@@ -148,6 +162,9 @@ export function extractTrackedNpcShip(
         || entity.components.has(DerelictComponent)
         || entity.components.has(CommandedEscortComponent)
         || entity.components.has(DestructionStartedComponent)
+        || entity.components.has(PlayerStateComponent)
+        || entity.components.has(MissionShipComponent)
+        || entity.components.has(HiredEscortComponent)
     ) {
         return undefined;
     }
@@ -157,90 +174,57 @@ export function extractTrackedNpcShip(
         return undefined;
     }
 
-    let shipId: string | undefined;
-    let shieldRatio = 1;
-    let armorRatio = 1;
-    let disabled = false;
-    let dudeId: string | undefined;
-    let persInstance: PersInstance | undefined;
-    let patrolPost: [number, number] | undefined;
-    let patrolRadius: number | undefined;
-    let trafficPhase: TrafficPhase | undefined;
-    let trafficDestination: string | undefined;
-    let launchedFromPlanetId: string | undefined;
-    let jumpingTo: string | undefined;
-    let fleetId: string | undefined;
-    let leaderUuid: string | undefined;
-    let fleetRole: 'leader' | 'escort' | undefined;
-    let fleetSlot: number | undefined;
-
-    for (const [comp, val] of entity.components.entries()) {
-        const v = val as any;
-        switch (comp.name) {
-            case 'PlayerState':
-            case 'MissionShip':
-            case 'HiredEscortComponent':
-                return undefined;
-            case 'Ship':
-                shipId = v?.id;
-                break;
-            case 'Armor':
-                if (v && typeof v.current === 'number') {
-                    if (v.current <= 0) {
-                        return undefined;
-                    }
-                    if (v.max > 0) {
-                        armorRatio = Math.max(0.05, Math.min(1, v.current / v.max));
-                    }
-                }
-                break;
-            case 'Shield':
-                if (v && typeof v.current === 'number' && v.max > 0) {
-                    shieldRatio = Math.max(0, Math.min(1, v.current / v.max));
-                }
-                break;
-            case 'DisabledComponent':
-                disabled = Boolean(v);
-                break;
-            case 'DudeSource':
-                dudeId = v?.id;
-                break;
-            case 'PersComponent':
-                if (v?.data && v?.state) {
-                    persInstance = {
-                        data: v.data,
-                        state: { ...v.state },
-                    };
-                }
-                break;
-            case 'PatrolComponent':
-                if (v?.guardPost) {
-                    patrolPost = [v.guardPost[0], v.guardPost[1]];
-                    patrolRadius = v.radius;
-                }
-                break;
-            case 'NpcTrafficComponent':
-                trafficPhase = v?.phase;
-                trafficDestination = v?.destination;
-                launchedFromPlanetId = v?.launchedFromPlanetId;
-                break;
-            case 'JumpStateComponent':
-                if (v && v.phase !== 'arriving' && v.to) {
-                    jumpingTo = v.to;
-                }
-                break;
-            case 'FleetMemberComponent':
-                fleetId = v?.fleetId;
-                leaderUuid = v?.leaderUuid;
-                fleetRole = v?.role;
-                fleetSlot = v?.slot;
-                break;
-        }
-    }
-
+    const shipId = entity.components.get(ShipComponent)?.id;
     if (!shipId) {
         return undefined;
     }
+
+    let armorRatio = 1;
+    const armor = entity.components.get(ArmorComponent);
+    if (armor && typeof armor.current === 'number') {
+        if (armor.current <= 0) {
+            return undefined;
+        }
+        if (armor.max > 0) {
+            armorRatio = Math.max(0.05, Math.min(1, armor.current / armor.max));
+        }
+    }
+
+    let shieldRatio = 1;
+    const shield = entity.components.get(ShieldComponent);
+    if (shield && typeof shield.current === 'number' && shield.max > 0) {
+        shieldRatio = Math.max(0, Math.min(1, shield.current / shield.max));
+    }
+
+    const disabled = Boolean(entity.components.get(DisabledComponent));
+    const dudeId = entity.components.get(DudeSourceComponent)?.id;
+
+    const pers = entity.components.get(PersComponent);
+    const persInstance: PersInstance | undefined = pers?.data && pers?.state
+        ? { data: pers.data, state: { ...pers.state } }
+        : undefined;
+
+    const patrol = entity.components.get(PatrolComponent);
+    const patrolPost: [number, number] | undefined = patrol?.guardPost
+        ? [patrol.guardPost[0], patrol.guardPost[1]]
+        : undefined;
+    const patrolRadius = patrol?.guardPost ? patrol.radius : undefined;
+
+    const traffic = entity.components.get(NpcTrafficComponent);
+    const trafficPhase: TrafficPhase | undefined = traffic?.phase;
+    const trafficDestination = traffic?.destination;
+    const launchedFromPlanetId = traffic?.launchedFromPlanetId;
+
+    const jumpState = entity.components.get(JumpStateComponent);
+    const jumpingTo = jumpState && jumpState.phase !== 'arriving' && jumpState.to
+        ? jumpState.to
+        : undefined;
+
+    const fleet = entity.components.get(FleetMemberComponent);
+    const fleetId = fleet?.fleetId;
+    const leaderUuid = fleet?.leaderUuid;
+    const fleetRole: 'leader' | 'escort' | undefined = fleet?.role;
+    const fleetSlot = fleet?.slot;
 
     const physics = entity.components.get(MovementPhysicsComponent);
     const govt = entity.components.get(GovtComponent);
@@ -345,6 +329,8 @@ export function recordStorylineNpcJumpDeparture(
     return true;
 }
 
+registerDefaultStorylineNpcDepartureRecorder(recordStorylineNpcJumpDeparture);
+
 export function hasPendingStorylineNpcTransfers(
     gameData: object | undefined,
     systemId: string,
@@ -415,10 +401,9 @@ export function findAlignedNeighbourLink(
 
 function hasConquestModePlayerInWorld(world: World): boolean {
     for (const entity of world.entities.values()) {
-        for (const [comp, val] of entity.components.entries()) {
-            if (comp.name === 'PlayerState' && isConquestMode(val as any)) {
-                return true;
-            }
+        const playerState = entity.components.get(PlayerStateComponent);
+        if (playerState && isConquestMode(playerState)) {
+            return true;
         }
     }
     return false;

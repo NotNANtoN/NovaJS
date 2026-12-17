@@ -1,6 +1,7 @@
 import * as t from 'io-ts';
 import { Component } from 'nova_ecs/component';
 import { excludeFromStateHash, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
+import { Resource } from 'nova_ecs/resource';
 import type { Entity } from 'nova_ecs/entity';
 import {
     CONQUEST_AURORA_SYSTEM,
@@ -578,10 +579,19 @@ export class ConquestMatchController {
     }
 }
 
+export const ConquestMatchControllerResource =
+    new Resource<ConquestMatchController>('ConquestMatchControllerResource');
+
 let defaultMatchController = new ConquestMatchController();
 
 export function getConquestMatchController(): ConquestMatchController {
     return defaultMatchController;
+}
+
+export function resolveConquestMatchController(
+    controller?: ConquestMatchController,
+): ConquestMatchController {
+    return controller ?? defaultMatchController;
 }
 
 export function resetDefaultConquestMatchController(

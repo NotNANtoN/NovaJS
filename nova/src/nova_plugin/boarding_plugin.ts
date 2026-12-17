@@ -30,8 +30,14 @@ import { GovernmentData, GovernmentFlags, GovernmentRelationResource } from './g
 import { ArmorComponent } from './health_plugin';
 import { JumpStateComponent } from './jump_plugin';
 import { executeSetOperations, parseSetExpression } from './ncb';
-import { GovtComponent, NpcAIComponent } from './npc_components';
-import { ChooseRandomTargetAI, FollowAI, ShootAllWeaponsAI } from './npc_plugin';
+import {
+    addNpcAIPhases,
+    ChooseRandomTargetAIPhase,
+    FollowAIPhase,
+    GovtComponent,
+    NpcAIComponent,
+    ShootAllWeaponsAIPhase,
+} from './npc_components';
 import { OutfitsStateComponent } from './outfit_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
@@ -487,7 +493,7 @@ function departFrom(
 
 export const PirateBoardingSystem = new System({
     name: 'PirateBoardingSystem',
-    after: [ChooseRandomTargetAI, FollowAI, ShootAllWeaponsAI],
+    after: [ChooseRandomTargetAIPhase, FollowAIPhase, ShootAllWeaponsAIPhase],
     args: [
         PirateBoarderComponent, BoardingStateComponent, BoardingInventoryComponent, TargetComponent,
         MovementStateComponent, MovementPhysicsComponent, Optional(WeaponsStateComponent),
@@ -560,6 +566,7 @@ export const BoardingPlugin: Plugin = {
         world.addComponent(DudeSourceComponent);
         world.addComponent(DudeBootyComponent);
 
+        addNpcAIPhases(world);
         if (world.resources.get(GameDataResource)) world.addSystem(DudeBootyProvider);
         world.addSystem(BoardingSetupSystem);
         world.addSystem(PlayerBoardingInputSystem);

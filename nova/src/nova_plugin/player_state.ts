@@ -15,11 +15,11 @@ import {
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import { plainSnapshot, unwrapDraftsDeep } from 'nova_ecs/draft_snapshot';
 
-const CombatBalance = new t.Type<number, number, unknown>('CombatBalance',
+export const CombatBalance = new t.Type<number, number, unknown>('CombatBalance',
     (v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0,
     (v, c) => typeof v === 'number' && Number.isFinite(v) && v >= 0
         ? t.success(v) : t.failure(v, c), v => v);
-const CombatCount = new t.Type<number, number, unknown>('CombatCount',
+export const CombatCount = new t.Type<number, number, unknown>('CombatCount',
     (v): v is number => CombatBalance.is(v) && Number.isSafeInteger(v),
     (v, c) => CombatBalance.is(v) && Number.isSafeInteger(v)
         ? t.success(v) : t.failure(v, c), v => v);
@@ -29,6 +29,46 @@ export const CombatResourcesCodec = t.type({
 export type CombatResources = t.TypeOf<typeof CombatResourcesCodec>;
 
 export const MAX_MISSION_BITS = 10_000;
+
+export function hasMissionBit(
+    bits: readonly boolean[] | ReadonlySet<number> | undefined,
+    bit: number,
+): boolean {
+    if (!bits || !Number.isInteger(bit) || bit < 0 || bit >= MAX_MISSION_BITS) {
+        return false;
+    }
+    return Array.isArray(bits) ? Boolean(bits[bit]) : (bits as ReadonlySet<number>).has(bit);
+}
+
+export function setMissionBit(
+    bits: boolean[],
+    bit: number,
+    value: boolean,
+): void {
+    if (!Number.isInteger(bit) || bit < 0 || bit >= MAX_MISSION_BITS) {
+        return;
+    }
+    while (bits.length <= bit) {
+        bits.push(false);
+    }
+    bits[bit] = value;
+}
+
+export function diffMissionBits(
+    before: readonly boolean[],
+    after: readonly boolean[],
+): Array<readonly [number, boolean]> {
+    const len = Math.max(before.length, after.length);
+    const changes: Array<readonly [number, boolean]> = [];
+    for (let bit = 0; bit < len; bit++) {
+        const prev = Boolean(before[bit]);
+        const next = Boolean(after[bit]);
+        if (prev !== next) {
+            changes.push([bit, next]);
+        }
+    }
+    return changes;
+}
 export const EV_NOVA_START_YEAR = 1177;
 export const EV_NOVA_START_MONTH = 10;
 export const EV_NOVA_START_DAY = 18;
@@ -158,10 +198,52 @@ export const CronStateEntry = t.type({
 });
 export type CronStateEntry = t.TypeOf<typeof CronStateEntry>;
 
+function trimTrailingFalseBits(bits: readonly (boolean | undefined)[]): boolean[] {
+    let end = Math.min(bits.length, MAX_MISSION_BITS);
+    while (end > 0 && !bits[end - 1]) {
+        end--;
+    }
+    const trimmed = new Array<boolean>(end);
+    for (let i = 0; i < end; i++) {
+        trimmed[i] = Boolean(bits[i]);
+    }
+    return trimmed;
+}
+
+const MissionBitsCodec = new t.Type<boolean[], boolean[], unknown>(
+    'MissionBits',
+    (value): value is boolean[] => {
+        if (!Array.isArray(value) || value.length > MAX_MISSION_BITS) {
+            return false;
+        }
+        for (let i = 0; i < value.length; i++) {
+            const entry = value[i];
+            if (entry !== undefined && typeof entry !== 'boolean') {
+                return false;
+            }
+        }
+        return true;
+    },
+    (value, context) => {
+        if (!Array.isArray(value)) {
+            return t.failure(value, context);
+        }
+        const limit = Math.min(value.length, MAX_MISSION_BITS);
+        for (let i = 0; i < limit; i++) {
+            const entry = value[i];
+            if (entry !== undefined && typeof entry !== 'boolean') {
+                return t.failure(value, context);
+            }
+        }
+        return t.success(trimTrailingFalseBits(value));
+    },
+    bits => trimTrailingFalseBits(bits),
+);
+
 const PlayerStateFields = t.intersection([
     t.type({
         credits: t.number,
-        missionBits: t.array(t.boolean),
+        missionBits: MissionBitsCodec,
         gameDate: t.number,
         activeMissions: t.array(ActiveMissionDetails),
         shipId: t.string,
@@ -248,25 +330,6 @@ const ExactPlayerStateFields = t.intersection([
     t.exact(PlayerStateFields.types[1]),
 ]);
 
-function trimTrailingFalseBits(bits: readonly boolean[]): boolean[] {
-    let end = bits.length;
-    while (end > 0 && !bits[end - 1]) {
-        end--;
-    }
-    return bits.slice(0, end);
-}
-
-function expandMissionBits(bits: readonly boolean[]): boolean[] {
-    if (bits.length >= MAX_MISSION_BITS) {
-        return bits.slice(0, MAX_MISSION_BITS);
-    }
-    const expanded = new Array<boolean>(MAX_MISSION_BITS).fill(false);
-    for (let i = 0; i < bits.length; i++) {
-        expanded[i] = Boolean(bits[i]);
-    }
-    return expanded;
-}
-
 function encodePersistentPlayerState(
     state: PersistentPlayerState,
 ): PersistentPlayerState {
@@ -306,7 +369,7 @@ export const PlayerStateCodec = new t.Type<
         const migrated = migrateDominatedStellars(decoded.right);
         return t.success(withComputedFreeSpace({
             ...migrated,
-            missionBits: expandMissionBits(migrated.missionBits),
+            missionBits: trimTrailingFalseBits(migrated.missionBits),
         }));
     },
     state => encodePersistentPlayerState(state),
@@ -544,7 +607,7 @@ export type PlayerData = t.TypeOf<typeof PlayerData>;
 export function createInitialPlayerState(): PlayerState {
     return withComputedFreeSpace({
         credits: 10_000,
-        missionBits: new Array<boolean>(MAX_MISSION_BITS).fill(false),
+        missionBits: [],
         gameDate: 0,
         activeMissions: [],
         shipId: 'nova:128',

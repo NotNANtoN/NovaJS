@@ -50,6 +50,7 @@ import { EntityBudgetResource, reserveEntity } from "./entity_budget";
 import {
     JUMP_ARRIVAL_MS,
     JumpStateComponent,
+    StorylineNpcDepartureRecorderResource,
 } from './jump_plugin';
 import {
     isConquestMode,
@@ -64,6 +65,7 @@ import {
     deadReckonTransferArrival,
     drainStorylineNpcTransfers,
     hasPendingStorylineNpcTransfers,
+    recordStorylineNpcJumpDeparture,
     TrackedNpcShip,
     TransferArrivalPlacement,
 } from './system_state_tracker';
@@ -1031,6 +1033,12 @@ export const NpcSpawnPlugin: Plugin = {
     name: "NpcSpawnPlugin",
     build(world) {
         activeWorlds.add(world);
+        if (!world.resources.has(StorylineNpcDepartureRecorderResource)) {
+            world.resources.set(
+                StorylineNpcDepartureRecorderResource,
+                recordStorylineNpcJumpDeparture,
+            );
+        }
         world.resources.set(NpcSpawnStateResource, {
             initialized: false,
             disabled: false,
