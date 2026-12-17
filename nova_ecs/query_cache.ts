@@ -209,7 +209,8 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
         event?: readonly [EcsEvent<unknown>, unknown],
         cacheStep = false,
     ): ArgsToData<Args> | typeof MISSING_ARG {
-        if (cacheStep) {
+        const useEntityCache = cacheStep && !this.query.hasModifierQueries;
+        if (useEntityCache) {
             const cached = this.entityResults.get(entity);
             if (cached !== undefined) {
                 if (this.query.queries.length > 0) {
@@ -246,7 +247,7 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
             }
 
             const result = rightResults as unknown as ArgsToData<Args>;
-            if (cacheStep) {
+            if (useEntityCache) {
                 this.entityResults.set(entity, result);
             }
             return result;

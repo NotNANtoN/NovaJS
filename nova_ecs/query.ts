@@ -69,6 +69,7 @@ export class Query<QueryArgs extends readonly ArgTypes[]
     readonly allResources: ReadonlySet<UnknownResource> | null;
     readonly hasEventArg: boolean;
     readonly queries: Query[];
+    readonly hasModifierQueries: boolean;
     readonly componentsBinSet: BinSet<UnknownComponent>;
     /**
      * Optional component whose non-undefined presence excludes an entity from
@@ -163,24 +164,29 @@ export class Query<QueryArgs extends readonly ArgTypes[]
         this.hasEventArg = hasEventArg;
 
         const nestedQueries = new Set<Query>();
-        const collectArgQueries = (arg: ArgTypes) => {
+        let hasModifierQueries = false;
+        const collectArgQueries = (arg: ArgTypes, inModifier: boolean) => {
             if (arg instanceof Query) {
                 nestedQueries.add(arg);
+                if (inModifier) {
+                    hasModifierQueries = true;
+                }
             } else if (arg instanceof ArgModifier) {
                 const modifier = arg as UnknownArgModifier;
                 if (modifier.optionalValue !== undefined) {
-                    collectArgQueries(modifier.optionalValue);
+                    collectArgQueries(modifier.optionalValue, true);
                 } else {
                     for (const subArg of modifier.query.args) {
-                        collectArgQueries(subArg);
+                        collectArgQueries(subArg, true);
                     }
                 }
             }
         };
         for (const arg of this.args) {
-            collectArgQueries(arg);
+            collectArgQueries(arg, false);
         }
         this.queries = [...nestedQueries];
+        this.hasModifierQueries = hasModifierQueries;
 
         this.componentsBinSet = BinSetC.of(this.components);
     }

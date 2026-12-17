@@ -1,9 +1,12 @@
 import 'jasmine';
+import { right } from 'nova_ecs/either';
 import { v4 } from 'uuid';
+import { ArgModifier } from './arg_modifier';
 import { Emit, EmitNow, Entities, GetEntity, GetWorld, QueryResults, RunQuery, UUID } from './arg_types';
 import { Component } from './component';
 import { Entity } from './entity';
 import { AddEvent, DeleteEvent, EcsEvent } from './events';
+import { FirstAvailable } from './first_available';
 import { Optional } from './optional';
 import { Plugin } from './plugin';
 import { Query } from './query';
@@ -1709,5 +1712,256 @@ describe('world', () => {
         // Removing sysB must evict both sysB.query and subQuery with no leaked listeners.
         world.removeSystem(sysB);
         expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+    });
+
+    it('handles Optional(subQuery) with a missing resource across steps and recovers when resource is added', () => {
+        const missingResource = new Resource<string>('MissingOptionalSubQueryResource');
+        const subQuery = new Query([FOO_COMPONENT, missingResource] as const, 'MissingResSubQuery');
+        const seen: Array<Array<[number, string]> | undefined> = [];
+
+        const sys = new System({
+            name: 'OptionalMissingResSys',
+            args: [SingletonComponent, Optional(subQuery)] as const,
+            step: (_s, rows) => {
+                seen.push(rows ? rows.map(([foo, res]) => [foo.x, res]) : undefined);
+            },
+        });
+
+        world.entities.set('e1', new Entity().addComponent(FOO_COMPONENT, { x: 42 }));
+        world.addSystem(sys);
+
+        expect(() => world.step()).not.toThrow();
+        expect(() => world.step()).not.toThrow();
+        expect(() => world.step()).not.toThrow();
+        expect(seen).toEqual([undefined, undefined, undefined]);
+
+        // Adding the missing resource allows Optional(subQuery) to recover cleanly.
+        world.resources.set(missingResource, 'ready');
+        world.step();
+        world.step();
+        expect(seen).toEqual([
+            undefined,
+            undefined,
+            undefined,
+            [[42, 'ready']],
+            [[42, 'ready']],
+        ]);
+    });
+
+    it('handles Optional(subQuery) with a missing resource and recovers when matching entity is deleted', () => {
+        const missingResource = new Resource<string>('MissingResDeleteRecovery');
+        const subQuery = new Query([FOO_COMPONENT, missingResource] as const, 'MissingResDeleteSubQuery');
+        const seen: Array<number | undefined> = [];
+
+        const sys = new System({
+            name: 'OptionalMissingResDeleteSys',
+            args: [SingletonComponent, Optional(subQuery)] as const,
+            step: (_s, rows) => {
+                seen.push(rows ? rows.length : undefined);
+            },
+        });
+
+        world.entities.set('e1', new Entity().addComponent(FOO_COMPONENT, { x: 7 }));
+        world.addSystem(sys);
+
+        expect(() => world.step()).not.toThrow();
+        expect(() => world.step()).not.toThrow();
+        expect(seen).toEqual([undefined, undefined]);
+
+        // Deleting the matching entity lets subQuery succeed with an empty array instead of undefined.
+        world.entities.delete('e1');
+        world.step();
+        world.step();
+        expect(seen).toEqual([undefined, undefined, 0, 0]);
+    });
+
+    it('handles FirstAvailable([subQueryA, subQueryB]) fallback across steps and cleans up listeners', () => {
+        world.step();
+        const baselineEntitySubs = world.entities.events.setAlways.subscriberCount;
+        const baselineResourceSubs = world.resources.events.setAlways.subscriberCount;
+
+        const missingResource = new Resource<string>('MissingFirstAvailResource');
+        const subQueryA = new Query([FOO_COMPONENT, missingResource] as const, 'FirstAvailSubA');
+        const subQueryB = new Query([BAR_COMPONENT] as const, 'FirstAvailSubB');
+        const seen: string[][] = [];
+
+        const sys = new System({
+            name: 'FirstAvailSubQuerySys',
+            args: [
+                SingletonComponent,
+                FirstAvailable<typeof subQueryA | typeof subQueryB>([subQueryA, subQueryB]),
+            ] as const,
+            step: (_s, rows) => {
+                seen.push(rows.map(([comp]) => ('y' in comp ? comp.y : `foo:${comp.x}`)));
+            },
+        });
+
+        world.entities.set('eFoo', new Entity().addComponent(FOO_COMPONENT, { x: 1 }));
+        world.entities.set('eBar1', new Entity().addComponent(BAR_COMPONENT, { y: 'b1' }));
+        world.addSystem(sys);
+
+        expect(() => world.step()).not.toThrow();
+        expect(() => world.step()).not.toThrow();
+        expect(seen).toEqual([['b1'], ['b1']]);
+
+        // Adding another BAR entity must be reflected by the fallback subquery.
+        world.entities.set('eBar2', new Entity().addComponent(BAR_COMPONENT, { y: 'b2' }));
+        world.step();
+        expect(seen).toEqual([['b1'], ['b1'], ['b1', 'b2']]);
+
+        // Adding the missing resource causes subQueryA to succeed and take precedence.
+        world.resources.set(missingResource, 'ok');
+        world.step();
+        expect(seen).toEqual([['b1'], ['b1'], ['b1', 'b2'], ['foo:1']]);
+
+        // Removing the system must clean up sys.query, subQueryA, and subQueryB listeners.
+        world.removeSystem(sys);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+        expect(world.resources.events.setAlways.subscriberCount).toBe(baselineResourceSubs);
+    });
+
+    it('updates custom ArgModifier transforming a nested subQuery when entities are added', () => {
+        world.step();
+        const baselineEntitySubs = world.entities.events.setAlways.subscriberCount;
+
+        const fooQuery = new Query([FOO_COMPONENT] as const, 'CustomModifierSubQuery');
+        const fooCountModifier = new ArgModifier<readonly [typeof fooQuery], Component<number>>({
+            query: new Query([fooQuery] as const),
+            transform: (rows) => right(rows.length),
+        });
+        const counts: number[] = [];
+
+        const sys = new System({
+            name: 'CustomModifierCountSys',
+            args: [SingletonComponent, fooCountModifier] as const,
+            step: (_s, count) => {
+                counts.push(count);
+            },
+        });
+
+        world.addSystem(sys);
+        world.step();
+        expect(counts).toEqual([0]);
+
+        world.entities.set('e1', new Entity().addComponent(FOO_COMPONENT, { x: 1 }));
+        world.step();
+        world.step();
+        expect(counts).toEqual([0, 1, 1]);
+
+        world.entities.set('e2', new Entity().addComponent(FOO_COMPONENT, { x: 2 }));
+        world.step();
+        expect(counts).toEqual([0, 1, 1, 2]);
+
+        world.removeSystem(sys);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+    });
+
+    it('does not execute a downstream system removed mid-targeted-event or re-subscribe its subQuery', () => {
+        world.step();
+        const baselineEntitySubs = world.entities.events.setAlways.subscriberCount;
+        const baselineResourceSubs = world.resources.events.setAlways.subscriberCount;
+
+        const TargetedEvent = new EcsEvent<'noop' | 'remove'>('TargetedRemovalEvent');
+        const subQuery = new Query([BAR_COMPONENT] as const, 'DownstreamSubQuery');
+        let sysARuns = 0;
+        let sysBRuns = 0;
+
+        const sysB = new System({
+            name: 'DownstreamRemovedSysB',
+            events: [TargetedEvent],
+            args: [FOO_COMPONENT, subQuery] as const,
+            step: () => {
+                sysBRuns++;
+            },
+        });
+
+        const sysA = new System({
+            name: 'RemoverSysA',
+            events: [TargetedEvent],
+            before: [sysB],
+            args: [TargetedEvent, FOO_COMPONENT, GetWorld] as const,
+            step: (action, _foo, w) => {
+                sysARuns++;
+                if (action === 'remove') {
+                    w.removeSystem(sysB);
+                }
+            },
+        });
+
+        world.entities.set('target', new Entity().addComponent(FOO_COMPONENT, { x: 1 }));
+        world.entities.set('bar1', new Entity().addComponent(BAR_COMPONENT, { y: 'hello' }));
+        world.addSystem(sysA);
+        world.addSystem(sysB);
+
+        // Warm up: both systems run and subQuery is subscribed.
+        world.emitNow(TargetedEvent, 'noop', ['target']);
+        expect(sysARuns).toBe(1);
+        expect(sysBRuns).toBe(1);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs + 3);
+        expect(world.resources.events.setAlways.subscriberCount).toBe(baselineResourceSubs + 3);
+
+        // sysA removes sysB mid-event: sysB must not run and subQuery must stay unsubscribed.
+        world.emitNow(TargetedEvent, 'remove', ['target']);
+        expect(sysARuns).toBe(2);
+        expect(sysBRuns).toBe(1);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs + 1);
+        expect(world.resources.events.setAlways.subscriberCount).toBe(baselineResourceSubs + 1);
+
+        world.removeSystem(sysA);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+        expect(world.resources.events.setAlways.subscriberCount).toBe(baselineResourceSubs);
+    });
+
+    it('treats duplicate removeSystem calls as idempotent', () => {
+        world.step();
+        const baselineEntitySubs = world.entities.events.setAlways.subscriberCount;
+
+        const subQuery = new Query([BAR_COMPONENT] as const, 'IdempotentSubQuery');
+        const sys = new System({
+            name: 'IdempotentRemoveSys',
+            args: [SingletonComponent, subQuery] as const,
+            step: () => { },
+        });
+
+        world.addSystem(sys);
+        world.step();
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs + 2);
+
+        expect(() => world.removeSystem(sys)).not.toThrow();
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+
+        expect(() => world.removeSystem(sys)).not.toThrow();
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+    });
+
+    it('cleans up nested Optional(Optional(subQuery)) listeners when removing a system', () => {
+        world.step();
+        const baselineEntitySubs = world.entities.events.setAlways.subscriberCount;
+        const baselineResourceSubs = world.resources.events.setAlways.subscriberCount;
+
+        const subQuery = new Query([FOO_COMPONENT] as const, 'DoubleOptionalSubQuery');
+        const seen: number[][] = [];
+        const sys = new System({
+            name: 'DoubleOptionalSubQuerySys',
+            args: [SingletonComponent, Optional(Optional(subQuery))] as const,
+            step: (_s, rows) => {
+                seen.push((rows ?? []).map(([foo]) => foo.x));
+            },
+        });
+
+        world.entities.set('e1', new Entity().addComponent(FOO_COMPONENT, { x: 11 }));
+        world.addSystem(sys);
+        world.step();
+        expect(seen).toEqual([[11]]);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs + 2);
+        expect(world.resources.events.setAlways.subscriberCount).toBe(baselineResourceSubs + 2);
+
+        world.entities.set('e2', new Entity().addComponent(FOO_COMPONENT, { x: 22 }));
+        world.step();
+        expect(seen).toEqual([[11], [11, 22]]);
+
+        world.removeSystem(sys);
+        expect(world.entities.events.setAlways.subscriberCount).toBe(baselineEntitySubs);
+        expect(world.resources.events.setAlways.subscriberCount).toBe(baselineResourceSubs);
     });
 });
