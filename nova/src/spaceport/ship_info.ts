@@ -1,13 +1,14 @@
-import { GovtData } from 'novadatainterface/GovtData';
 import { OutfitData } from 'novadatainterface/OutfitData';
 import { Entity } from 'nova_ecs/entity';
+import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
-import { DomModal, el, makeUiButton } from '../ui/dom_ui';
+import { Button } from './button';
+import { Menu } from './menu';
 import { MenuControls } from './menu_controls';
 import {
     shipInfoCargo,
@@ -17,16 +18,50 @@ import {
     shipInfoStanding,
     StatusLadders,
 } from './ship_info_content';
+import { GovtData } from 'novadatainterface/GovtData';
+import { SHIP_INFO_LAYOUT } from './ship_info_layout';
+
+const SHIP_INFO_FONT = {
+    heading: {
+        fontFamily: 'Geneva', fontSize: 12, fill: 0xffffff, align: 'left',
+    } as const,
+    body: {
+        fontFamily: 'Geneva', fontSize: 10, fill: 0xffffff,
+        align: 'left', wordWrap: true, wordWrapWidth: 280,
+    } as const,
+    summary: {
+        fontFamily: 'Geneva', fontSize: 10, fill: 0xffff00, align: 'left',
+    } as const,
+};
+
+function addPane(
+    owner: PIXI.Container,
+    region: { x: number; y: number; width: number; height: number },
+    style: PIXI.TextStyle | PIXI.TextStyleOptions,
+): PIXI.Text {
+    const text = new PIXI.Text({ text: '', style });
+    text.position.set(region.x, region.y);
+    if (text.style.wordWrap) {
+        text.style.wordWrapWidth = region.width;
+    }
+    const mask = new PIXI.Graphics();
+    mask.rect(region.x, region.y, region.width, region.height).fill(0xffffff);
+    text.mask = mask;
+    owner.addChild(mask, text);
+    return text;
+}
 
 /**
- * Pilot & Ship Status dialog ("P"), available both in flight and while landed.
+ * The retail pilot-status dialog, reached with the "properties" key both in
+ * flight and while landed. Ranks are still absent because the ränk resources
+ * are not parsed, so there is no way to name one.
  */
-export class ShipInfo extends DomModal<Entity> {
-    private factsEl?: HTMLPreElement;
-    private outfitsEl?: HTMLPreElement;
-    private summaryEl?: HTMLDivElement;
-    private missionsEl?: HTMLPreElement;
-    private standingEl?: HTMLPreElement;
+export class ShipInfo extends Menu<Entity> {
+    private readonly facts: PIXI.Text;
+    private readonly outfits: PIXI.Text;
+    private readonly summary: PIXI.Text;
+    private readonly missions: PIXI.Text;
+    private readonly standing: PIXI.Text;
     private systemName?: string;
     private governments = new Map<string, GovtData>();
     private ladders: StatusLadders = {};
@@ -38,58 +73,30 @@ export class ShipInfo extends DomModal<Entity> {
         gameData: GameData,
         controlEvents: Observable<ControlEvent>,
     ) {
-        super(gameData, controlEvents, {
-            title: 'Pilot & Ship Status',
-            size: 'lg',
-            closeOnBackdropClick: true,
-            testId: 'ship-info',
-        });
-        this.buildDom();
+        super(gameData, SHIP_INFO_LAYOUT.background, controlEvents);
+        this.facts = addPane(
+            this.container, SHIP_INFO_LAYOUT.facts, SHIP_INFO_FONT.body);
+        this.outfits = addPane(
+            this.container, SHIP_INFO_LAYOUT.outfits, SHIP_INFO_FONT.body);
+        this.summary = addPane(
+            this.container, SHIP_INFO_LAYOUT.summary, SHIP_INFO_FONT.summary);
+        this.missions = addPane(
+            this.container, SHIP_INFO_LAYOUT.missions, SHIP_INFO_FONT.body);
+        this.standing = addPane(
+            this.container, SHIP_INFO_LAYOUT.standing, SHIP_INFO_FONT.body);
+
+        const done = new Button(
+            gameData, 'Done', 50, SHIP_INFO_LAYOUT.doneButton);
+        this.addButtons({ done });
+        done.click.subscribe(this.done.bind(this));
+
         this.controls = new MenuControls(controlEvents, {
-            properties: () => this.done(),
-            depart: () => this.done(),
+            properties: this.done.bind(this),
+            depart: this.done.bind(this),
         });
     }
 
-    private buildDom(): void {
-        if (!this.bodyEl || !this.footerEl) return;
-        this.factsEl = el('pre', { className: 'nova-ui-pre' });
-        this.outfitsEl = el('pre', { className: 'nova-ui-pre' });
-        this.standingEl = el('pre', { className: 'nova-ui-pre' });
-        this.missionsEl = el('pre', { className: 'nova-ui-pre' });
-        this.summaryEl = el('div', { className: 'nova-ui-field' });
-        this.summaryEl.style.color = '#ffd588';
-
-        const makeCard = (heading: string, content: HTMLElement) =>
-            el('section', { className: 'nova-ui-field' },
-                el('h3', { className: 'nova-ui-section-title', textContent: heading }),
-                content,
-            );
-
-        const topGrid = el('div', { className: 'nova-ui-info-grid' },
-            makeCard('Pilot & Vessel', this.factsEl),
-            makeCard('Installed Outfits', this.outfitsEl),
-        );
-        const bottomGrid = el('div', { className: 'nova-ui-info-grid' },
-            makeCard('Government Standing', this.standingEl),
-            makeCard('Active Missions', this.missionsEl),
-        );
-
-        this.bodyEl.append(topGrid, this.summaryEl, bottomGrid);
-
-        const doneBtn = makeUiButton('Done', {
-            testId: 'ship-info-done',
-            onClick: () => this.done(),
-        });
-        doneBtn.dataset.autofocus = 'true';
-        this.footerEl.append(doneBtn);
-    }
-
-    protected override onEnter(): void {
-        this.done();
-    }
-
-    setSystemName(name: string | undefined): void {
+    setSystemName(name: string | undefined) {
         this.systemName = name;
     }
 
@@ -100,27 +107,19 @@ export class ShipInfo extends DomModal<Entity> {
         return super.show(input);
     }
 
-    private async render(): Promise<void> {
+    private async render() {
         const state = this.input.components.get(PlayerStateComponent);
         const shipData = this.input.components.get(ShipDataComponent);
         const outfits = this.input.components.get(OutfitsStateComponent);
         await this.loadReferenceData(state?.legalRecords);
-
-        const factsText = shipInfoFacts(state, shipData?.name, this.systemName, this.ladders);
-        const outfitsText = shipInfoOutfits(outfits, await this.outfitNames(outfits));
-        const cargoText = shipInfoCargo(state, this.cargoNames);
-        const missionsText = shipInfoMissions(state);
-        const standingText = shipInfoStanding(state, this.governments, this.ladders);
-
-        this.setTitle(
-            state?.pilotName ? `Pilot Status — ${state.pilotName}` : 'Pilot & Ship Status',
-            this.systemName ? `Current location: ${this.systemName}` : undefined,
-        );
-        if (this.factsEl) this.factsEl.textContent = factsText;
-        if (this.outfitsEl) this.outfitsEl.textContent = outfitsText;
-        if (this.summaryEl) this.summaryEl.textContent = cargoText;
-        if (this.missionsEl) this.missionsEl.textContent = missionsText;
-        if (this.standingEl) this.standingEl.textContent = standingText;
+        this.facts.text = shipInfoFacts(
+            state, shipData?.name, this.systemName, this.ladders);
+        this.outfits.text = shipInfoOutfits(
+            outfits, await this.outfitNames(outfits));
+        this.summary.text = shipInfoCargo(state, this.cargoNames);
+        this.missions.text = shipInfoMissions(state);
+        this.standing.text = shipInfoStanding(
+            state, this.governments, this.ladders);
     }
 
     /**
@@ -179,7 +178,8 @@ export class ShipInfo extends DomModal<Entity> {
             : Object.keys(outfits);
         await Promise.all(keys.map(async id => {
             try {
-                const outfit: OutfitData = await this.gameData.data.Outfit.get(id);
+                const outfit: OutfitData = await this.gameData.data.Outfit
+                    .get(id);
                 names.set(id, outfit.name);
             } catch {
                 // An outfit from a missing plug-in still deserves a row.

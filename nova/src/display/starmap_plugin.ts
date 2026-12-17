@@ -36,6 +36,9 @@ export const MapSystem = new AsyncSystem({
         ScreenSize, Entities, UUID, PlayerShipSelector,
         Optional(PlayerStateComponent), Optional(ChatHistoryResource),
         Optional(SystemIdResource)] as const,
+    canSkipStep(controlEvent, starmap) {
+        return !isMapStartEdge(controlEvent, starmap.container.visible);
+    },
     async step(controlEvent, starmap, jumpRoute, screenSize, entities, uuid,
         _playerShipSelector, playerState, chatHistory, systemId) {
         if (!isMapStartEdge(controlEvent, starmap.container.visible)) {

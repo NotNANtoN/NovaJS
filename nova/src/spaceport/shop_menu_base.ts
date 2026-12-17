@@ -1,14 +1,15 @@
 import { PlanetData } from 'novadatainterface/PlanetData';
-import { Observable } from 'rxjs';
+import * as PIXI from 'pixi.js';
+import { Observable, Subscription } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { combatShopTransaction } from '../nova_plugin/combat_resources';
 import { Bits64 } from '../nova_plugin/contribute';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
 import { PlayerState } from '../nova_plugin/player_state';
-import { isTextEntryTarget } from '../ui/dom_modal_manager';
-import { DomModal, DomModalShellOptions, el, isDomAvailable, makeArtImage } from '../ui/dom_ui';
 import { formatShopItemDescription } from './availability';
+import { ItemGrid, ItemTile } from './item_grid';
+import { Menu } from './menu';
 import { contributeForPlayer } from './player_contribute_context';
 
 export interface ShopGridItem {
@@ -22,115 +23,47 @@ export type ShopTransactionResult =
     | { readonly ok: true }
     | { readonly ok: false; readonly error: unknown };
 
+const GRID_POSITION = { x: -373, y: -153 } as const;
+const PICT_POSITION = { x: 174, y: -152.5 } as const;
+
 /**
- * Shared DOM base for tile-grid spaceport shops (Shipyard, Outfitter):
- * manages item catalog loading/sequencing, tile selection, artwork preview,
+ * Shared base for grid-backed spaceport shops (Shipyard, Outfitter):
+ * manages item grid mounting/refresh sequencing, picture preview,
  * combat-transaction locking, player/planet state, and NCB contribute lookup.
  */
 export abstract class ShopMenuBase<
     TInput,
     TItem extends ShopGridItem,
-> extends DomModal<TInput> {
-    protected items: TItem[] = [];
-    protected selectedIndex = -1;
-    protected itemCounts = new Map<string, number>();
+> extends Menu<TInput> {
+    itemGrid?: ItemGrid<TItem>;
+    protected readonly pictContainer = new PIXI.Container();
+    protected activeTileSub?: Subscription;
     protected playerState?: PlayerState;
     protected planetData?: PlanetData;
     protected refreshPromise?: Promise<void>;
     protected refreshSeq = 0;
     protected combatBusy = false;
 
-    protected gridEl?: HTMLDivElement;
-    protected detailPaneEl?: HTMLDivElement;
-    protected previewSlotEl?: HTMLDivElement;
-    protected descriptionEl?: HTMLPreElement;
-    protected statsEl?: HTMLDivElement;
-
     constructor(
         gameData: GameData,
         controlEvents: Observable<ControlEvent>,
-        shellOptions: DomModalShellOptions = {},
+        background = 'nova:8502',
     ) {
-        super(gameData, controlEvents, {
-            size: 'xl',
-            ...shellOptions,
-        });
-        this.initShopLayout();
+        super(gameData, background, controlEvents);
+        this.pictContainer.position.set(PICT_POSITION.x, PICT_POSITION.y);
+        this.container.addChild(this.pictContainer);
     }
 
-    private initShopLayout(): void {
-        if (!this.bodyEl) return;
-        this.gridEl = el('div', { className: 'nova-ui-field nova-ui-grid-pane' });
-        this.previewSlotEl = el('div');
-        this.descriptionEl = el('pre', { className: 'nova-ui-field nova-ui-pre nova-ui-scroll' });
-        this.descriptionEl.style.maxHeight = '170px';
-        this.descriptionEl.style.overflowY = 'auto';
-        this.statsEl = el('div', { className: 'nova-ui-field nova-ui-kv' });
-        this.detailPaneEl = el('div', { className: 'nova-ui-detail-pane' },
-            this.previewSlotEl,
-            this.descriptionEl,
-            this.statsEl,
-        );
-        const split = el('div', { className: 'nova-ui-split shop-layout' },
-            this.gridEl,
-            this.detailPaneEl,
-        );
-        this.bodyEl.append(split);
-    }
-
-    protected abstract loadItems(): Promise<TItem[]>;
-    protected abstract onItemSelected(item: TItem | undefined): void;
-    protected abstract shopControls(): Record<string, () => void>;
+    protected abstract makeItemsGrid(): Promise<ItemGrid<TItem>>;
+    protected abstract onItemSelected(tile: ItemTile<TItem> | undefined): void;
+    protected abstract shopControls(itemGrid: ItemGrid<TItem>): Record<string, () => void>;
     protected abstract updateCreditsText(): void;
     protected abstract currentOutfitsForContribute(): OutfitsState | undefined;
     protected onGridRefreshed(): void {}
 
-    get selection(): TItem | undefined {
-        return this.items[this.selectedIndex];
-    }
-
-    get itemCount(): number {
-        return this.items.length;
-    }
-
-    get itemIds(): string[] {
-        return this.items.map(item => item.id);
-    }
-
-    selectId(id: string): boolean {
-        const index = this.items.findIndex(item => item.id === id);
-        if (index < 0) return false;
-        this.selectIndex(index);
-        return true;
-    }
-
-    selectIndex(index: number): void {
-        if (this.items.length === 0) {
-            this.selectedIndex = -1;
-            this.renderGrid();
-            this.onItemSelected(undefined);
-            return;
-        }
-        const clamped = Math.max(0, Math.min(this.items.length - 1, index));
-        this.selectedIndex = clamped;
-        this.renderGrid();
-        this.onItemSelected(this.items[clamped]);
-    }
-
-    protected moveSelection(delta: number): void {
-        if (this.items.length === 0) return;
-        const next = (this.selectedIndex + delta + this.items.length) % this.items.length;
-        this.selectIndex(next);
-    }
-
-    protected setCounts(counts: ReadonlyMap<string, number>): void {
-        this.itemCounts = new Map(counts);
-        this.renderGrid();
-    }
-
     protected override async build() {
         await super.build();
-        await this.refreshGrid();
+        this.mountGrid(await this.makeItemsGrid());
     }
 
     setPlayerState(playerState: PlayerState | undefined) {
@@ -155,96 +88,49 @@ export abstract class ShopMenuBase<
         );
     }
 
-    protected bindShopControls(): void {
+    protected mountGrid(itemGrid: ItemGrid<TItem>): void {
+        this.activeTileSub?.unsubscribe();
+        if (this.itemGrid) {
+            this.container.removeChild(this.itemGrid.container);
+        }
+        this.itemGrid = itemGrid;
+        this.container.addChild(itemGrid.container);
+        itemGrid.drawGrid();
+        itemGrid.container.position.set(GRID_POSITION.x, GRID_POSITION.y);
+        this.activeTileSub = itemGrid.activeTile.subscribe(
+            tile => this.onItemSelected(tile),
+        );
         this.controls.controls = {
-            left: () => this.moveSelection(-1),
-            right: () => this.moveSelection(1),
-            up: () => this.moveSelection(-3),
-            down: () => this.moveSelection(3),
-            ...this.shopControls(),
-            depart: () => this.done(),
+            left: () => itemGrid.left(),
+            right: () => itemGrid.right(),
+            up: () => itemGrid.up(),
+            down: () => itemGrid.down(),
+            ...this.shopControls(itemGrid),
+            depart: this.done.bind(this),
         };
     }
 
-    protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
-        if (!this.controls.isBound || isTextEntryTarget(event.target)) {
-            return false;
-        }
-        if (!event.ctrlKey && !event.metaKey && !event.altKey) {
-            if (event.key === 'ArrowLeft') { this.moveSelection(-1); return true; }
-            if (event.key === 'ArrowRight') { this.moveSelection(1); return true; }
-            if (event.key === 'ArrowUp') { this.moveSelection(-3); return true; }
-            if (event.key === 'ArrowDown') { this.moveSelection(3); return true; }
-        }
-        return super.onModalKeyDown(event);
-    }
-
-    protected async refreshGrid(prebuilt?: TItem[]): Promise<void> {
+    protected async refreshGrid(prebuilt?: ItemGrid<TItem>): Promise<void> {
+        // The grid is built asynchronously, so the planet can arrive first.
+        // Sequencing prevents stale async builds from overwriting newer state.
         const seq = ++this.refreshSeq;
-        if (!this.planetData) {
-            this.items = [];
-            this.selectedIndex = -1;
-            this.renderGrid();
-            this.onItemSelected(undefined);
-            this.bindShopControls();
+        await this.buildPromise;
+        if (!this.itemGrid || !this.planetData || seq !== this.refreshSeq) {
             return;
         }
-        const previousId = this.selection?.id;
-        const nextItems = prebuilt ?? await this.loadItems();
+        const itemGrid = prebuilt ?? await this.makeItemsGrid();
         if (seq !== this.refreshSeq) {
             return;
         }
-        this.items = nextItems;
-        const keptIndex = previousId ? this.items.findIndex(item => item.id === previousId) : -1;
-        this.selectedIndex = this.items.length > 0 ? (keptIndex >= 0 ? keptIndex : 0) : -1;
-        this.bindShopControls();
-        this.renderGrid();
-        this.onItemSelected(this.selection);
+        this.mountGrid(itemGrid);
         this.onGridRefreshed();
     }
 
-    protected renderGrid(): void {
-        if (!this.gridEl || !isDomAvailable()) return;
-        if (this.items.length === 0) {
-            this.gridEl.replaceChildren(el('p', {
-                className: 'nova-ui-pre',
-                textContent: 'No items available at this spaceport.',
-            }));
-            return;
+    protected setTilePicture(tile: ItemTile<TItem> | undefined): void {
+        this.pictContainer.children.length = 0;
+        if (tile?.largePict) {
+            this.pictContainer.addChild(tile.largePict);
         }
-        this.gridEl.replaceChildren(...this.items.map((item, idx) => {
-            const isSelected = idx === this.selectedIndex;
-            const count = this.itemCounts.get(item.id) ?? 0;
-            const img = makeArtImage(item.pict, item.name, 'nova-ui-tile-img');
-            const tile = el('button', {
-                type: 'button',
-                className: isSelected ? 'nova-ui-tile is-selected' : 'nova-ui-tile',
-                dataset: { itemId: item.id },
-            },
-                img,
-                el('span', { className: 'nova-ui-tile-name', textContent: item.name }),
-                count > 0 ? el('span', { className: 'nova-ui-tile-badge', textContent: `×${count}` }) : undefined,
-            );
-            tile.addEventListener('click', () => this.selectIndex(idx));
-            return tile;
-        }));
-    }
-
-    protected setPreviewPicture(pictId: string | undefined, alt: string): void {
-        if (!this.previewSlotEl || !isDomAvailable()) return;
-        this.previewSlotEl.replaceChildren();
-        const img = makeArtImage(pictId, alt, 'nova-ui-preview-art');
-        if (img) this.previewSlotEl.append(img);
-    }
-
-    protected renderStatRows(rows: ReadonlyArray<readonly [string, string, string?]>): void {
-        if (!this.statsEl || !isDomAvailable()) return;
-        this.statsEl.replaceChildren(...rows.map(([label, value, cls]) =>
-            el('div', { className: 'nova-ui-kv-item' },
-                el('span', { className: 'nova-ui-kv-label', textContent: label }),
-                el('span', { className: cls ? `nova-ui-kv-value ${cls}` : 'nova-ui-kv-value', textContent: value }),
-            ),
-        ));
     }
 
     protected formatItemDescription(item: Pick<ShopGridItem, 'desc' | 'id'>): string {
@@ -288,6 +174,15 @@ export abstract class ShopMenuBase<
         } catch (error) {
             console.warn(rejectLabel, error);
             return { ok: false, error };
+        }
+    }
+
+    protected placeTexts(
+        layout: ReadonlyArray<readonly [PIXI.Text, number, number]>,
+    ): void {
+        for (const [label, x, y] of layout) {
+            label.position.set(x, y);
+            this.container.addChild(label);
         }
     }
 

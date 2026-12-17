@@ -1,8 +1,9 @@
-import { deepEqual } from 'nova_ecs/deep_equal';
 import { Entity } from 'nova_ecs/entity';
+import { deepEqual } from 'nova_ecs/deep_equal';
 import { Observable } from 'rxjs';
-import { GameData } from '../client/gamedata/GameData';
+import * as PIXI from 'pixi.js';
 import { assertNever } from '../common/assert';
+import { GameData } from '../client/gamedata/GameData';
 import {
     AssistanceFailureReason, AssistanceOutcomeComponent, AssistanceRequestComponent,
 } from '../nova_plugin/assistance_plugin';
@@ -31,16 +32,22 @@ import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { SurrenderOutcomeComponent, SurrenderRequestComponent } from '../nova_plugin/surrender_plugin';
 import { TargetComponent } from '../nova_plugin/target_component';
-import { DomModal, el, makeUiButton, setElementVisible } from '../ui/dom_ui';
+import { Button } from './button';
 import {
-    COMMS_ESCORT_BACKGROUND, COMMS_PLANET_BACKGROUND, COMMS_SHIP_BACKGROUND,
+    COMMS_ESCORT_BACKGROUND, COMMS_LAYOUT, COMMS_PLANET_BACKGROUND,
+    COMMS_SHIP_BACKGROUND, commsButtonSlots,
 } from './comms_panel_layout';
+import { Menu } from './menu';
 import { MenuControls } from './menu_controls';
 import { ConcourseMissionOffer } from './mission_bbs';
 import { findPersLinkOffer, notifyPersLinkAccepted, PersLinkInfo } from './pers_link_offer';
 
 /** STR# 7100: përs CommQuote lines. */
 const PERS_COMM_QUOTES = 'nova:7100';
+
+const COMMS_FONT = {
+    fontFamily: 'Geneva', fontSize: 12, fill: 0xe0e0e0, align: 'left', wordWrap: true,
+} as const;
 
 const FORMATION_LABELS: Record<string, string> = {
     wedge: 'V-formation',
@@ -101,50 +108,14 @@ function backgroundForMode(mode: CommsChannelMode): string {
     }
 }
 
-interface CommsButtonAdapter {
-    readonly button?: HTMLButtonElement;
-    readonly container: { visible: boolean };
-    setText(label: string): void;
-}
-
-function makeCommsButton(
-    label: string,
-    onClick: () => void,
-    variant: 'primary' | 'secondary' | 'danger' = 'primary',
-    testId?: string,
-): CommsButtonAdapter {
-    let visible = true;
-    const button = typeof document !== 'undefined'
-        ? makeUiButton(label, { variant, onClick, testId })
-        : undefined;
-    return {
-        button,
-        container: {
-            get visible() { return visible; },
-            set visible(val: boolean) {
-                visible = val;
-                setElementVisible(button, val);
-            },
-        },
-        setText(text: string) {
-            if (button) button.textContent = text;
-        },
-    };
-}
-
 /**
- * Hail / Comms dialog, opened with the hail key while a ship or planet is targeted.
- * Every line spoken here is looked up in `STR#` 3000 so ships use the game's own words.
+ * Retail's hail dialog, opened with the hail key while a ship is targeted.
+ * Every line spoken here is looked up in `STR#` 3000 so the ships use the
+ * game's own words.
  */
-export class Comms extends DomModal<Entity> {
-    private readonly message: { text: string };
-    private messageEl?: HTMLPreElement;
-    private readonly buttons: {
-        assistance: CommsButtonAdapter;
-        greetings: CommsButtonAdapter;
-        close: CommsButtonAdapter;
-        mercy: CommsButtonAdapter;
-    };
+export class Comms extends Menu<Entity> {
+    private readonly message: PIXI.Text;
+    private readonly buttons: { assistance: Button; greetings: Button; close: Button; mercy: Button };
     private target?: HailTarget;
     private lines?: readonly string[];
     private channelLines?: readonly string[];
@@ -160,7 +131,8 @@ export class Comms extends DomModal<Entity> {
     private acceptingContract = false;
     private lifecycle = 0;
     private backgroundGeneration = 0;
-    private initialBackground?: unknown;
+    // Menu's spriteFromPict may still assign its texture after it is detached.
+    private initialBackground?: PIXI.Container;
     private finishShow?: () => void;
     private assistanceDeadline = 0;
     private surrenderPoll?: ReturnType<typeof setInterval>;
@@ -180,99 +152,62 @@ export class Comms extends DomModal<Entity> {
     private static readonly OUTCOME_TIMEOUT_MS = 120_000;
 
     constructor(gameData: GameData, controlEvents: Observable<ControlEvent>) {
-        super(gameData, controlEvents, {
-            title: 'Communications Channel',
-            size: 'md',
-            testId: 'comms',
-        });
+        super(gameData, COMMS_LAYOUT.background, controlEvents);
+        this.initialBackground = this.container.children[0];
 
-        let messageText = '';
-        if (this.bodyEl) {
-            this.messageEl = el('pre', { className: 'nova-ui-field nova-ui-pre nova-ui-scroll' });
-            this.messageEl.style.minHeight = '150px';
-            this.messageEl.style.maxHeight = '320px';
-            this.messageEl.style.overflowY = 'auto';
-            this.bodyEl.append(this.messageEl);
-        }
-        const messageEl = this.messageEl;
-        this.message = {
-            get text() { return messageText; },
-            set text(val: string) {
-                messageText = val;
-                if (messageEl) messageEl.textContent = val;
-            },
-        };
+        this.message = new PIXI.Text({ text: '', style: COMMS_FONT });
+        this.message.position.set(COMMS_LAYOUT.message.x, COMMS_LAYOUT.message.y);
+        this.message.style.wordWrapWidth = COMMS_LAYOUT.message.width;
+        this.container.addChild(this.message);
 
-        const close = makeCommsButton('Close Channel', () => this.done(), 'secondary', 'comms-close');
-        const greetings = makeCommsButton('Greetings', () => this.sayGreetings(), 'primary', 'comms-greetings');
-        const assistance = makeCommsButton('Request Assistance', () => this.requestAssistance(), 'primary', 'comms-assistance');
-        const mercy = makeCommsButton('Beg for Mercy', () => this.begForMercy(), 'danger', 'comms-mercy');
+        const [closeSlot, greetSlot, assistSlot] = commsButtonSlots([75, 75, 95]);
+        const close = new Button(gameData, 'Close Channel', closeSlot.width, closeSlot);
+        const greetings = new Button(gameData, 'Greetings', greetSlot.width, greetSlot);
+        const assistance = new Button(gameData, 'Request Assistance', assistSlot.width, assistSlot);
+        const mercy = new Button(
+            gameData,
+            'Beg for Mercy',
+            assistSlot.width,
+            { x: assistSlot.x, y: COMMS_LAYOUT.footerY - 28 },
+        );
         mercy.container.visible = false;
         this.buttons = { assistance, greetings, close, mercy };
+        this.addButtons(this.buttons);
 
-        if (this.footerEl) {
-            if (greetings.button) this.footerEl.append(greetings.button);
-            if (assistance.button) this.footerEl.append(assistance.button);
-            if (mercy.button) this.footerEl.append(mercy.button);
-            if (close.button) {
-                close.button.dataset.autofocus = 'true';
-                this.footerEl.append(close.button);
-            }
-        }
+        close.click.subscribe(this.done.bind(this));
+        greetings.click.subscribe(this.sayGreetings.bind(this));
+        assistance.click.subscribe(this.requestAssistance.bind(this));
+        mercy.click.subscribe(this.begForMercy.bind(this));
 
         this.controls = new MenuControls(controlEvents, {
-            hail: () => this.done(),
-            depart: () => this.done(),
+            hail: this.done.bind(this),
+            depart: this.done.bind(this),
         });
     }
 
-    async setBackgroundPict(pictId: string): Promise<void> {
+    async setBackgroundPict(pictId: string) {
         const generation = this.backgroundGeneration = (this.backgroundGeneration ?? 0) + 1;
-        // Preserve compatibility with unit tests in nova_plugin/comms_test.ts that
-        // inject a synthetic container with addChildAt + gameData.spriteFromPictAsync.
-        const containerAny = this.container as unknown as {
-            children?: unknown[];
-            removeChildAt?: (index: number) => { destroy?: () => void };
-            addChildAt?: (child: unknown, index: number) => void;
-            addChild?: (child: unknown) => void;
-        };
-        const gDataAny = this.gameData as unknown as {
-            spriteFromPictAsync?: (id: string) => Promise<{
-                eventMode?: string;
-                anchor?: { set(x: number): void };
-                destroy?: () => void;
-            }>;
-        };
-        if (typeof gDataAny?.spriteFromPictAsync === 'function'
-            && (typeof containerAny?.addChildAt === 'function' || typeof containerAny?.addChild === 'function' || containerAny?.children === undefined)) {
-            if (typeof containerAny?.addChildAt === 'function'
-                || typeof containerAny?.addChild === 'function'
-                || !this.backdrop) {
-                try {
-                    const sprite = await gDataAny.spriteFromPictAsync(pictId);
-                    if (generation !== this.backgroundGeneration) {
-                        sprite?.destroy?.();
-                        return;
-                    }
-                    if (sprite) {
-                        sprite.eventMode = 'static';
-                        sprite.anchor?.set(0.5);
-                        if (containerAny?.children && containerAny.children.length > 0 && containerAny.removeChildAt && containerAny.addChildAt) {
-                            const previous = containerAny.removeChildAt(0);
-                            if (previous !== this.initialBackground) previous?.destroy?.();
-                            containerAny.addChildAt(sprite, 0);
-                        } else {
-                            containerAny?.addChild?.(sprite);
-                        }
-                    }
-                } catch (error) {
-                    console.warn(`Failed to load comms background ${pictId}`, error);
-                }
+        try {
+            const sprite = await this.gameData.spriteFromPictAsync(pictId);
+            if (generation !== this.backgroundGeneration) {
+                sprite.destroy();
+                return;
             }
+            sprite.eventMode = 'static';
+            sprite.anchor.set(0.5);
+            if (this.container.children.length > 0) {
+                const previous = this.container.removeChildAt(0);
+                if (previous !== this.initialBackground) previous.destroy();
+                this.container.addChildAt(sprite, 0);
+            } else {
+                this.container.addChild(sprite);
+            }
+        } catch (error) {
+            console.warn(`Failed to load comms background ${pictId}`, error);
         }
     }
 
-    setTarget(target: HailTarget | undefined): void {
+    setTarget(target: HailTarget | undefined) {
         this.done();
         this.target = target;
         void this.setBackgroundPict(backgroundForMode(classifyChannel(target)));
@@ -388,19 +323,16 @@ export class Comms extends DomModal<Entity> {
         this.buttons.mercy.container.visible = false;
         switch (mode.kind) {
             case 'planet':
-                this.setTitle(`Comms: ${mode.name}`, 'Planetary Traffic Control');
                 this.message.text = `Communications channel open to ${mode.name}.\n\nTraffic Control: "Approach vector clear. Welcome to ${mode.name}, Captain."`;
                 this.buttons.greetings.setText('Greetings');
                 this.buttons.assistance.setText('Demand Tribute');
                 return;
             case 'escort':
-                this.setTitle(`Escort Comms: ${mode.name}`, 'Tactical Fleet Channel');
                 this.message.text = `Channel open to escort ${mode.name}.\n\nEscort Pilot: "Awaiting orders, Flagship. All fleet systems green."`;
                 this.buttons.greetings.setText('Form Up');
                 this.buttons.assistance.setText('Attack Target');
                 return;
             case 'hostile':
-                this.setTitle(`Hostile Hail: ${mode.name}`, 'Combat Frequency');
                 this.message.text = `Channel open to hostile vessel ${mode.name}.\n\nHostile Pilot: "Power down your shields and prepare to be boarded!"`;
                 this.buttons.greetings.setText('Demand Yield');
                 this.buttons.assistance.setText('Offer Bribe');
@@ -408,7 +340,6 @@ export class Comms extends DomModal<Entity> {
                 this.buttons.mercy.container.visible = true;
                 return;
             case 'friendly': {
-                this.setTitle(`Comms: ${mode.name}`, mode.relation === 'ally' ? 'Allied Vessel' : 'Open Frequency');
                 this.buttons.greetings.setText('Greetings');
                 this.buttons.assistance.setText('Request Assistance');
                 const prefix = this.channelLines?.[commsLineIndex('channelOpen')] ?? '';
@@ -462,6 +393,7 @@ export class Comms extends DomModal<Entity> {
             return;
         }
         const name = this.target?.name ?? 'Stellar';
+        // Keyed by spöb id so it survives the planet entity being recreated.
         const targetId = this.target?.planetId ?? this.hailedUuid ?? 'planet';
         const planetUuid = this.hailedUuid ?? targetId;
         const state = this.input.components.get(PlayerStateComponent);
@@ -565,6 +497,7 @@ export class Comms extends DomModal<Entity> {
         if (this.surrenderPoll !== undefined || !this.input || !this.hailedUuid) return;
         const request = this.input.components.get(SurrenderRequestComponent);
         const outcome = this.input.components.get(SurrenderOutcomeComponent);
+        // Resume an unacknowledged request, including one sent outside this panel.
         const pending = request && (!outcome || outcome.sequence < request.sequence
             || (outcome.sequence === request.sequence && outcome.target !== request.target));
         this.surrenderTarget = pending ? request.target : this.hailedUuid;
@@ -852,6 +785,7 @@ export class Comms extends DomModal<Entity> {
     private reconcileAssistance(): boolean {
         const outcome = this.input?.components.get(AssistanceOutcomeComponent);
         const request = this.input?.components.get(AssistanceRequestComponent);
+        // A paid rescue remains authoritative even when a later request was ignored.
         const pending = outcome?.phase === 'approaching'
             ? outcome
             : request && (!outcome || request.sequence > outcome.sequence
@@ -867,6 +801,7 @@ export class Comms extends DomModal<Entity> {
     }
 
     private startAssistanceOutcomePolling() {
+        // Reconciliation may switch the watched rescue, but must not extend the wait.
         if (this.assistancePoll !== undefined) return;
         this.assistanceDeadline = Date.now() + Comms.OUTCOME_TIMEOUT_MS;
         const current = this.contextGuard();
@@ -894,6 +829,8 @@ export class Comms extends DomModal<Entity> {
         const outcome = this.input?.components.get(AssistanceOutcomeComponent);
         if (outcome?.phase === 'approaching'
             && (outcome.helper !== helper || outcome.sequence !== sequence)) {
+            // The server may retain a paid rescue and ignore the request we sent.
+            // Watch that rescue explicitly, never treat its result as ours.
             this.assistanceHelper = outcome.helper;
             this.assistanceSequence = outcome.sequence;
         }
@@ -966,11 +903,6 @@ export class Comms extends DomModal<Entity> {
         this.isOfferingContract = false;
         this.pendingPrice = 0;
         finishShow?.();
-    }
-
-    override dispose(): void {
-        this.done();
-        super.dispose();
     }
 
     private async loadLines() {

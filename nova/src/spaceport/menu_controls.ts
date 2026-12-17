@@ -7,10 +7,6 @@ export class MenuControls {
     constructor(private controlEvents: Observable<ControlEvent>,
         public controls: { [index in ControlAction]?: () => void } = {}) { }
 
-    get isBound(): boolean {
-        return this.controlsSubscription !== undefined;
-    }
-
     bind() {
         this.unbind();
         this.controlsSubscription =

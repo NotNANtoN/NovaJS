@@ -49,14 +49,15 @@ export function isCloneableContainer(value: unknown): boolean {
     }
     if (
         Array.isArray(value)
-        || value instanceof Map
-        || value instanceof Set
         || value instanceof Vector
         || value instanceof Angle
     ) {
         return true;
     }
     const proto = Object.getPrototypeOf(value);
+    if (proto === Map.prototype || proto === Set.prototype) {
+        return true;
+    }
     if (proto === Object.prototype || proto === null) {
         return !isServiceObject(value as Record<string, unknown>);
     }
@@ -66,7 +67,7 @@ export function isCloneableContainer(value: unknown): boolean {
 /**
  * Fast deep clone for plain ECS component/resource data without proxies.
  * Preserves `Position`, `Vector`, `Angle`, `Map`, `Set`, arrays, and plain objects.
- * Opaque class instances (e.g. `Entity`, `World`, renderer objects) are returned as-is.
+ * Opaque class instances (e.g. `Entity`, `EntityMap`, `World`, renderer objects) are returned as-is.
  */
 export function cloneValue<T>(value: T): T {
     if (typeof value !== 'object' || value === null) {
@@ -89,17 +90,17 @@ export function cloneValue<T>(value: T): T {
     if (value instanceof Angle) {
         return new Angle(value.angle) as unknown as T;
     }
-    if (value instanceof Map) {
+    const proto = Object.getPrototypeOf(value);
+    if (value instanceof Map && proto === Map.prototype) {
         const out = new Map<unknown, unknown>();
         for (const [k, v] of value) {
             out.set(k, cloneValue(v));
         }
         return out as unknown as T;
     }
-    if (value instanceof Set) {
+    if (value instanceof Set && proto === Set.prototype) {
         return new Set<unknown>(value) as unknown as T;
     }
-    const proto = Object.getPrototypeOf(value);
     if (proto === Object.prototype || proto === null) {
         const src = value as Record<string, unknown>;
         const out: Record<string, unknown> = proto === null ? Object.create(null) : {};

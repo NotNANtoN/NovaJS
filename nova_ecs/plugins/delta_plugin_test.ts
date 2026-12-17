@@ -926,4 +926,41 @@ describe('Delta Plugin', () => {
         expect(entity.components.get(OpaqueComp)!.value).toBe(3);
         expect(deltaMaker1.getDelta(entity)).toBeUndefined();
     });
+
+    it('incrementally patches owned baselines without aliasing mutated nested values', () => {
+        const NestedComp = new Component<{ fuel: number; nested: { count: number } }>('NestedIncrementalComp');
+        const NestedType = t.type({ fuel: t.number, nested: t.type({ count: t.number }) });
+        deltaMaker1.addComponent(NestedComp, { componentType: NestedType });
+        deltaMaker2.addComponent(NestedComp, { componentType: NestedType });
+
+        const entity = new Entity().addComponent(NestedComp, { fuel: 100, nested: { count: 1 } });
+        const initial = deltaMaker1.getDelta(entity);
+        expect(initial).toBeDefined();
+
+        const receiver = new Entity();
+        deltaMaker2.applyDelta(receiver, initial!);
+
+        // Single-field scalar update (like 60 Hz fuel regen)
+        const state = entity.components.get(NestedComp)!;
+        state.fuel = 101;
+        const d1 = deltaMaker1.getDelta(entity);
+        expect(d1?.componentDeltas?.has(NestedComp.name)).toBeTrue();
+        deltaMaker2.applyDelta(receiver, d1!);
+        expect(receiver.components.get(NestedComp)).toEqual({ fuel: 101, nested: { count: 1 } });
+        expect(deltaMaker1.isDirty(entity)).toBeFalse();
+
+        // Mutating a newly assigned nested object after getDelta must still be detected as dirty
+        const replacement = { count: 2 };
+        state.nested = replacement;
+        const d2 = deltaMaker1.getDelta(entity);
+        expect(d2?.componentDeltas?.has(NestedComp.name)).toBeTrue();
+        deltaMaker2.applyDelta(receiver, d2!);
+        expect(receiver.components.get(NestedComp)).toEqual({ fuel: 101, nested: { count: 2 } });
+
+        replacement.count = 3;
+        expect(deltaMaker1.isDirty(entity)).toBeTrue();
+        const d3 = deltaMaker1.getDelta(entity);
+        deltaMaker2.applyDelta(receiver, d3!);
+        expect(receiver.components.get(NestedComp)).toEqual({ fuel: 101, nested: { count: 3 } });
+    });
 });

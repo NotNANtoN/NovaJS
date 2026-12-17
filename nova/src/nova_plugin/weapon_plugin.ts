@@ -1232,7 +1232,25 @@ export const WeaponPlugin: Plugin = {
             world.addSystem(ReleaseWeaponTriggerSystem);
         }
         deltaMaker.addComponent(WeaponsStateComponent, {
-            componentType: WeaponsState
+            componentType: WeaponsState,
+            isSnapshotDirty: (baseline, current) => {
+                if (baseline === current) {
+                    return false;
+                }
+                if (baseline.size !== current.size) {
+                    return true;
+                }
+                for (const [id, entry] of current) {
+                    const prev = baseline.get(id);
+                    if (!prev
+                        || prev.count !== entry.count
+                        || prev.firing !== entry.firing
+                        || prev.target !== entry.target) {
+                        return true;
+                    }
+                }
+                return false;
+            },
         });
     }
 }

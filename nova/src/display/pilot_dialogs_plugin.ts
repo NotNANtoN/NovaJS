@@ -53,6 +53,7 @@ import {
     persLinkInfo,
 } from '../spaceport/pers_link_offer';
 import { MissionOfferDialog } from '../spaceport/mission_offer_dialog';
+import { Stage } from './stage_resource';
 import {
     handlePilotDialogEvent,
     isDialogStartEdge,
@@ -80,6 +81,9 @@ export const ShipInfoSystem = new AsyncSystem({
     skipIfApplyingPatches: true,
     args: [EcsControlEvent, ShipInfoResource, ScreenSize, GetEntity,
         PlayerShipSelector] as const,
+    canSkipStep(controlEvent, shipInfo) {
+        return !isDialogStartEdge(controlEvent, 'properties', shipInfo.container.visible);
+    },
     async step(controlEvent, shipInfo, screenSize, entity) {
         return handlePilotDialogEvent(
             controlEvent, 'properties', shipInfo, screenSize, entity);
@@ -95,6 +99,9 @@ export const MissionLogSystem = new AsyncSystem({
     skipIfApplyingPatches: true,
     args: [EcsControlEvent, MissionLogResource, ScreenSize, GetEntity,
         PlayerShipSelector] as const,
+    canSkipStep(controlEvent, missionLog) {
+        return !isDialogStartEdge(controlEvent, 'missions', missionLog.container.visible);
+    },
     async step(controlEvent, missionLog, screenSize, entity) {
         return handlePilotDialogEvent(
             controlEvent, 'missions', missionLog, screenSize, entity);
@@ -114,6 +121,10 @@ export const CommsSystem = new AsyncSystem({
     args: [EcsControlEvent, CommsResource, PlayerChatDialogResource, ScreenSize, GetEntity, UUID,
         TargetComponent, Entities, GovernmentRelationResource,
         PlayerShipSelector, GetWorld] as const,
+    canSkipStep(controlEvent, comms, playerChatDialog) {
+        return !isDialogStartEdge(
+            controlEvent, 'hail', comms.container.visible || playerChatDialog.container.visible);
+    },
     async step(controlEvent, comms, playerChatDialog, screenSize, entity, uuid, target, entities,
         governments, _playerSelector, world) {
         if (!isDialogStartEdge(controlEvent, 'hail', comms.container.visible || playerChatDialog.container.visible)) {
@@ -213,6 +224,9 @@ export const BoardingSystem = new AsyncSystem({
         Optional(FlightMissionOfferResource),
         GameDataResource,
     ] as const,
+    canSkipStep(controlEvent, boardingDialog) {
+        return !isDialogStartEdge(controlEvent, 'board', (boardingDialog as any).container.visible);
+    },
     async step(controlEvent, boardingDialog, screenSize, entity, target,
         movement, request, boarding, disabledTargets, _player, emit,
         entities, missionOffer, gameData) {
@@ -387,11 +401,17 @@ export const PilotDialogsPlugin: Plugin = {
         if (!controls) {
             throw new Error('Expected ControlsSubject to exist');
         }
+        const stage = world.resources.get(Stage);
+        if (!stage) {
+            throw new Error('Expected Stage to exist');
+        }
 
         const shipInfo = new ShipInfo(gameData as GameData, controls);
+        stage.addChild(shipInfo.container);
         world.resources.set(ShipInfoResource, shipInfo);
 
         const missionLog = new MissionInfo(gameData as GameData, controls);
+        stage.addChild(missionLog.container);
         world.resources.set(MissionLogResource, missionLog);
 
         // Pilot status names the system the pilot is flying in, which the
@@ -404,18 +424,23 @@ export const PilotDialogsPlugin: Plugin = {
         }
 
         const comms = new Comms(gameData as GameData, controls);
+        stage.addChild(comms.container);
         world.resources.set(CommsResource, comms);
 
         const playerChatDialog = new PlayerChatDialog(gameData as GameData, controls);
-        world.resources.set(PlayerChatDialogResource, playerChatDialog);
+        stage.addChild(playerChatDialog.container);
 
         const playerDirectoryDialog = new PlayerDirectoryDialog(gameData as GameData, controls);
+        stage.addChild(playerDirectoryDialog.container);
         world.resources.set(PlayerDirectoryDialogResource, playerDirectoryDialog);
 
         const boardingDialog = new BoardingDialog(gameData as GameData, controls);
+        stage.addChild(boardingDialog.container);
         world.resources.set(BoardingDialogResource, boardingDialog);
+        world.resources.set(PlayerChatDialogResource, playerChatDialog);
 
         const missionOffer = new MissionOfferDialog(gameData as GameData, controls);
+        stage.addChild(missionOffer.container);
         world.resources.set(FlightMissionOfferResource, missionOffer);
 
         // Hailing needs the government cache. Plugin build order is not
@@ -439,19 +464,26 @@ export const PilotDialogsPlugin: Plugin = {
         world.removeSystem(CommsSystem);
         world.removeSystem(BoardingSystem);
         world.removeSystem(PlayerDirectorySystem);
-        world.resources.get(CommsResource)?.dispose();
+        const comms = world.resources.get(CommsResource);
+        comms?.container.parent?.removeChild(comms.container);
         world.resources.delete(CommsResource);
-        world.resources.get(PlayerChatDialogResource)?.dispose();
+        const playerChatDialog = world.resources.get(PlayerChatDialogResource);
+        playerChatDialog?.container.parent?.removeChild(playerChatDialog.container);
         world.resources.delete(PlayerChatDialogResource);
-        world.resources.get(PlayerDirectoryDialogResource)?.dispose();
+        const playerDirectoryDialog = world.resources.get(PlayerDirectoryDialogResource);
+        playerDirectoryDialog?.container.parent?.removeChild(playerDirectoryDialog.container);
         world.resources.delete(PlayerDirectoryDialogResource);
-        world.resources.get(BoardingDialogResource)?.dispose();
+        const boardingDialog = world.resources.get(BoardingDialogResource);
+        boardingDialog?.container.parent?.removeChild(boardingDialog.container);
         world.resources.delete(BoardingDialogResource);
-        world.resources.get(FlightMissionOfferResource)?.dispose();
+        const missionOffer = world.resources.get(FlightMissionOfferResource);
+        missionOffer?.container.parent?.removeChild(missionOffer.container);
         world.resources.delete(FlightMissionOfferResource);
-        world.resources.get(ShipInfoResource)?.dispose();
+        const shipInfo = world.resources.get(ShipInfoResource);
+        shipInfo?.container.parent?.removeChild(shipInfo.container);
         world.resources.delete(ShipInfoResource);
-        world.resources.get(MissionLogResource)?.dispose();
+        const missionLog = world.resources.get(MissionLogResource);
+        missionLog?.container.parent?.removeChild(missionLog.container);
         world.resources.delete(MissionLogResource);
     },
 };

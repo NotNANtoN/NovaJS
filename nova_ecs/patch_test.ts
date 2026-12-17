@@ -1,7 +1,7 @@
 import 'jasmine';
 import { Angle, Vector } from './datatypes/vector';
 import { Position } from './datatypes/position';
-import { applyPatches, applyPatchesBestEffort, cloneValue, diffValues, Patch, valuesEqual } from './patch';
+import { applyPatches, applyPatchesBestEffort, cloneValue, diffValues, isCloneableContainer, Patch, valuesEqual } from './patch';
 
 describe('patch engine', () => {
     function roundTrip<T>(base: T, next: T): { patches: Patch[]; result: T } {
@@ -245,5 +245,24 @@ describe('patch engine', () => {
         expect(stepArgs[0].items).toEqual(['initial', 'pushed-once']);
         expect('note' in stepArgs[0]).toBeTrue();
         expect(stepArgs[0].note).toBeUndefined();
+    });
+
+    it('treats Map and Set subclasses (like EntityMap) as opaque rather than cloning them', () => {
+        class CustomMap extends Map<string, number> {}
+        class CustomSet extends Set<string> {}
+        const plainMap = new Map([['a', 1]]);
+        const plainSet = new Set(['x']);
+        const customMap = new CustomMap([['a', 1]]);
+        const customSet = new CustomSet(['x']);
+
+        expect(isCloneableContainer(plainMap)).toBeTrue();
+        expect(isCloneableContainer(plainSet)).toBeTrue();
+        expect(isCloneableContainer(customMap)).toBeFalse();
+        expect(isCloneableContainer(customSet)).toBeFalse();
+
+        expect(cloneValue(plainMap)).not.toBe(plainMap);
+        expect(cloneValue(plainSet)).not.toBe(plainSet);
+        expect(cloneValue(customMap)).toBe(customMap);
+        expect(cloneValue(customSet)).toBe(customSet);
     });
 });

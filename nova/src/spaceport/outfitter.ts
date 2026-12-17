@@ -1,14 +1,36 @@
 import { OutfitData } from 'novadatainterface/OutfitData';
 import { ShipData } from 'novadatainterface/ShipData';
 import { Entity } from 'nova_ecs/entity';
+import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
-import { el, makeUiButton } from '../ui/dom_ui';
 import { classifyOutfitCategory, isPurchaseAvailable, OutfitCategory } from './availability';
+import { Button } from './button';
+import { ItemGrid, ItemTile } from './item_grid';
 import { ShopMenuBase } from './shop_menu_base';
 import { runShopSetExpression } from './shop_ncb';
+
+const descWidth = 190;
+export const FONT = {
+    normal: {
+        fontFamily: 'Geneva', fontSize: 10, fill: 0xffffff,
+        align: 'left', wordWrap: true, wordWrapWidth: descWidth,
+    } as const,
+    grey: {
+        fontFamily: 'Geneva', fontSize: 10, fill: 0x262626,
+        align: 'left', wordWrap: true, wordWrapWidth: descWidth,
+    } as const,
+    count: {
+        fontFamily: 'Geneva', fontSize: 10, fill: 0xffffff,
+        align: 'right', wordWrap: false, wordWrapWidth: descWidth,
+    } as const,
+    feedback: {
+        fontFamily: 'Geneva', fontSize: 11, fill: 0xffb366,
+        align: 'left', wordWrap: true, wordWrapWidth: 380,
+    } as const,
+};
 
 const OUTFIT_FLAG_FIXED_GUN = 0x0001;
 const OUTFIT_FLAG_TURRET = 0x0002;
@@ -16,13 +38,6 @@ const OUTFIT_FLAG_CANT_SELL = 0x0008;
 const OUTFIT_FLAG_REMOVE_AFTER_BUY = 0x0010;
 
 type BuyRejection = { readonly feedback: string; readonly warn?: string };
-
-const CATEGORY_TABS: ReadonlyArray<{ id: OutfitCategory; label: string }> = [
-    { id: 'all', label: 'All' },
-    { id: 'weapons', label: 'Weapons' },
-    { id: 'defenses', label: 'Defenses' },
-    { id: 'upgrades', label: 'Upgrades' },
-];
 
 function clickBatchQuantity(event?: { shiftKey?: boolean; altKey?: boolean }): number {
     if (event?.shiftKey && event?.altKey) return 50;
@@ -39,73 +54,57 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
     private ncbEntity?: Entity;
     private selectedCategory: OutfitCategory = 'all';
     private readonly outfitDataMap = new Map<string, OutfitData>();
-    private feedbackText = '';
 
-    private tabButtons = new Map<OutfitCategory, HTMLButtonElement>();
-    private buyBtn?: HTMLButtonElement;
-    private sellBtn?: HTMLButtonElement;
-    private refillBtn?: HTMLButtonElement;
+    private readonly text = {
+        description: new PIXI.Text({ text: '', style: FONT.normal }),
+        itemPrice: new PIXI.Text({ text: 'Item Price:', style: FONT.normal }),
+        price: new PIXI.Text({ text: '', style: FONT.normal }),
+        youHave: new PIXI.Text({ text: 'Credits:', style: FONT.normal }),
+        count: new PIXI.Text({ text: '0 cr', style: FONT.normal }),
+        itemMass: new PIXI.Text({ text: 'Item Mass:', style: FONT.normal }),
+        mass: new PIXI.Text({ text: '3', style: FONT.normal }),
+        availableMass: new PIXI.Text({ text: 'Available:', style: FONT.normal }),
+        freeMass: new PIXI.Text({ text: '', style: FONT.normal }),
+        feedback: new PIXI.Text({ text: '', style: FONT.feedback }),
+    };
 
     constructor(gameData: GameData, controlEvents: Observable<ControlEvent>) {
-        super(gameData, controlEvents, {
-            title: 'Outfitter',
-            subtitle: 'Install weapons, defenses & ship upgrades · Shift (×5), Alt (×25)',
-            testId: 'outfitter',
-        });
-        this.buildOutfitterChrome();
-    }
+        super(gameData, controlEvents);
+        const buttons = {
+            catAll: new Button(gameData, 'All', 46, { x: -348, y: -176 }),
+            catWeapons: new Button(gameData, 'Weapons', 72, { x: -284, y: -176 }),
+            catDefenses: new Button(gameData, 'Defenses', 74, { x: -205, y: -176 }),
+            catUpgrades: new Button(gameData, 'Upgrades', 76, { x: -124, y: -176 }),
+            buy: new Button(gameData, 'Buy', 50, { x: -140, y: 126 }),
+            sell: new Button(gameData, 'Sell', 50, { x: -50, y: 126 }),
+            refill: new Button(gameData, 'Refill Ammo', 80, { x: 50, y: 126 }),
+            done: new Button(gameData, 'Done', 50, { x: 145, y: 126 }),
+        };
 
-    private buildOutfitterChrome(): void {
-        if (this.bodyEl) {
-            const tabBar = el('div', { className: 'nova-ui-tabs', attrs: { role: 'tablist' } });
-            for (const tab of CATEGORY_TABS) {
-                const btn = el('button', {
-                    type: 'button',
-                    className: tab.id === 'all' ? 'nova-ui-tab is-active' : 'nova-ui-tab',
-                    textContent: tab.label,
-                    dataset: { outfitTab: tab.id },
-                    attrs: { role: 'tab', 'aria-selected': String(tab.id === 'all') },
-                });
-                btn.addEventListener('click', () => this.setCategory(tab.id));
-                this.tabButtons.set(tab.id, btn);
-                tabBar.append(btn);
-            }
-            this.bodyEl.insertBefore(tabBar, this.bodyEl.firstChild);
-        }
+        buttons.catAll.click.subscribe(() => this.setCategory('all'));
+        buttons.catWeapons.click.subscribe(() => this.setCategory('weapons'));
+        buttons.catDefenses.click.subscribe(() => this.setCategory('defenses'));
+        buttons.catUpgrades.click.subscribe(() => this.setCategory('upgrades'));
+        buttons.buy.click.subscribe((event?: { shiftKey?: boolean; altKey?: boolean }) =>
+            void this.buyOutfit(clickBatchQuantity(event)));
+        buttons.sell.click.subscribe((event?: { shiftKey?: boolean; altKey?: boolean }) =>
+            void this.sellOutfit(clickBatchQuantity(event)));
+        buttons.refill.click.subscribe(() => void this.refillAmmo());
+        buttons.done.click.subscribe(() => this.done());
+        this.addButtons(buttons);
 
-        if (this.footerEl) {
-            this.buyBtn = makeUiButton('Buy', {
-                testId: 'outfitter-buy',
-                onClick: event => void this.buyOutfit(clickBatchQuantity(event)),
-            });
-            this.sellBtn = makeUiButton('Sell', {
-                variant: 'secondary',
-                testId: 'outfitter-sell',
-                onClick: event => void this.sellOutfit(clickBatchQuantity(event)),
-            });
-            this.refillBtn = makeUiButton('Refill Ammo', {
-                variant: 'secondary',
-                testId: 'outfitter-refill',
-                onClick: () => void this.refillAmmo(),
-            });
-            const doneBtn = makeUiButton('Done', {
-                variant: 'secondary',
-                testId: 'outfitter-done',
-                onClick: () => this.done(),
-            });
-            doneBtn.dataset.autofocus = 'true';
-            this.footerEl.append(
-                this.buyBtn,
-                this.sellBtn,
-                this.refillBtn,
-                el('div', { className: 'nova-ui-footer-spacer' }),
-                doneBtn,
-            );
-        }
-    }
-
-    get feedback(): string {
-        return this.feedbackText;
+        this.placeTexts([
+            [this.text.description, -27, -150],
+            [this.text.itemPrice, 234, 58],
+            [this.text.price, 300, 58],
+            [this.text.youHave, 234, 70],
+            [this.text.count, 300, 70],
+            [this.text.itemMass, 234, 94],
+            [this.text.mass, 300, 94],
+            [this.text.availableMass, 234, 106],
+            [this.text.freeMass, 300, 106],
+            [this.text.feedback, -140, 158],
+        ]);
     }
 
     protected override shopControls() {
@@ -117,7 +116,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
 
     protected override onGridRefreshed() {
         this.updateCreditsText();
-        this.refreshStatsPane();
+        this.setFreeMassText();
     }
 
     protected override currentOutfitsForContribute(): OutfitsState {
@@ -148,39 +147,34 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         }
     }
 
-    private setFeedback(message: string, tone: 'default' | 'error' | 'success' = 'default'): void {
-        this.feedbackText = message;
-        this.setStatus(message, tone);
+    private setFeedback(message: string): void {
+        this.text.feedback.text = message;
     }
 
+    /**
+     * The player's ship entity, so OnPurchase/OnSell C/E/H hull changes swap
+     * the live hull (the server is asked to approve them).
+     */
     setShipEntity(entity: Entity | undefined) {
         this.ncbEntity = entity;
     }
 
     setShipData(shipData: ShipData | undefined) {
         this.shipData = shipData;
-        this.refreshStatsPane();
+        this.setFreeMassText();
     }
 
     setCategory(category: OutfitCategory) {
         if (this.selectedCategory === category) return;
         this.selectedCategory = category;
-        for (const [id, btn] of this.tabButtons) {
-            const active = id === category;
-            btn.classList.toggle('is-active', active);
-            btn.setAttribute('aria-selected', String(active));
-        }
         this.refreshPromise = this.refreshGrid();
     }
 
     override async show(input: OutfitsState): Promise<OutfitsState> {
+        // Load current outfits before building the grid so stock outfits appear
+        // immediately and populate outfitDataMap for mass/mount calculations.
         this.loadOutfitsMap(input);
         this.selectedCategory = 'all';
-        for (const [id, btn] of this.tabButtons) {
-            const active = id === 'all';
-            btn.classList.toggle('is-active', active);
-            btn.setAttribute('aria-selected', String(active));
-        }
         this.setFeedback('');
         if (!this.shipData && this.playerState?.shipId) {
             this.shipData = await this.gameData.data.Ship.get(this.playerState.shipId)
@@ -192,9 +186,9 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         return super.show(input);
     }
 
-    protected override async loadItems(): Promise<OutfitData[]> {
+    protected override async makeItemsGrid(): Promise<ItemGrid<OutfitData>> {
         if (!this.planetData) {
-            return [];
+            return new ItemGrid<OutfitData>(this.gameData, []);
         }
         const ids = (await this.gameData.ids).Outfit;
         let allOutfits = await Promise.all(ids.map(id =>
@@ -210,17 +204,29 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         let outfits = allOutfits.filter(outfit =>
             this.getOutfitCount(outfit.id) > 0
             || isPurchaseAvailable(outfit, this.planetData!, this.playerState, this.outfits, contribute));
+        // Populate outfitDataMap before category filtering so mass & mount totals
+        // always account for every installed outfit regardless of the active tab.
         for (const outfit of outfits) {
             this.outfitDataMap.set(outfit.id, outfit);
         }
         if (this.selectedCategory !== 'all') {
             outfits = outfits.filter(outfit => classifyOutfitCategory(outfit) === this.selectedCategory);
         }
+        for (const outfit of outfits) {
+            if (outfit.pict) {
+                void this.gameData.textureFromPictAsync(outfit.pict, 80).catch(() => {});
+            }
+        }
         outfits.sort((a, b) => b.displayWeight - a.displayWeight);
-        this.itemCounts = new Map(this.outfits);
-        return outfits;
+        const itemGrid = new ItemGrid(this.gameData, outfits);
+        itemGrid.setCounts(this.outfits);
+        return itemGrid;
     }
 
+    /**
+     * Run an oütf set expression with every NCB operator (G/D/H/S...), then
+     * pull the dialog's counts and hull from the result.
+     */
     private async runOutfitSetExpression(
         expression: string | undefined,
         outfit: OutfitData,
@@ -310,17 +316,17 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
     private async commitOutfitTrade(soundId: string, selectedId?: string): Promise<void> {
         this.setFeedback('');
         this.playUiSound(soundId);
-        this.setCounts(this.outfits);
+        this.itemGrid?.setCounts(this.outfits);
         this.updateCreditsText();
-        this.refreshStatsPane();
+        this.setFreeMassText();
         this.onUpdateOutfits?.(this.currentOutfitsState());
         if (selectedId) {
             await this.refreshStockIfChanged(selectedId);
         }
     }
 
-    async buyOutfit(quantity = 1): Promise<void> {
-        const outfit = this.combatBusy ? undefined : this.selection;
+    private async buyOutfit(quantity = 1) {
+        const outfit = this.combatBusy ? undefined : this.itemGrid?.selection;
         if (!outfit) return;
         let boughtCount = 0;
         await this.withCombatLock(async () => {
@@ -330,7 +336,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                 const rejection = await this.checkCanBuyOne(outfit, currentCount);
                 if (rejection) {
                     if (q === 0) {
-                        this.setFeedback(rejection.feedback, 'error');
+                        this.setFeedback(rejection.feedback);
                         if (rejection.warn) console.warn(rejection.warn);
                     }
                     break;
@@ -341,12 +347,13 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                         'buy', outfit.id, this.outfits, 'Ammo purchase rejected');
                     if (!tx.ok) {
                         this.syncCombatAmmo();
-                        this.setFeedback('Ammo purchase rejected.', 'error');
+                        this.setFeedback('Ammo purchase rejected.');
                         break;
                     }
                 } else {
                     player.credits -= Math.max(0, Math.floor(outfit.price));
                 }
+                // EV Nova Bible: flag 0x0010 removes items of this type after purchase (permits/licenses).
                 const removeAfterBuy = Boolean(outfit.flags && (outfit.flags & OUTFIT_FLAG_REMOVE_AFTER_BUY) !== 0);
                 if (!removeAfterBuy) {
                     this.setOutfitCount(outfit.id, player.combatResources?.ammo[outfit.id] ?? currentCount + 1);
@@ -361,20 +368,26 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         }
     }
 
+    /**
+     * A license (Contribute) or an OnPurchase/OnSell bit can unlock or hide
+     * other items. Rebuild the stock list when that set changes, instead of
+     * waiting for the next visit, and keep the traded item selected.
+     */
     private async refreshStockIfChanged(selectedId: string) {
-        if (!this.planetData) return;
-        const before = this.itemIds.join(',');
-        const next = await this.loadItems();
-        if (next.map(o => o.id).join(',') === before) return;
+        if (!this.itemGrid || !this.planetData) return;
+        const before = this.itemGrid.itemIds.join(',');
+        const next = await this.makeItemsGrid();
+        if (next.itemIds.join(',') === before) return;
         await this.refreshGrid(next);
-        this.selectId(selectedId);
+        this.itemGrid.selectId(selectedId);
     }
 
-    async sellOutfit(quantity = 1): Promise<void> {
-        const outfit = this.combatBusy ? undefined : this.selection;
+    private async sellOutfit(quantity = 1) {
+        const outfit = this.combatBusy ? undefined : this.itemGrid?.selection;
         if (!outfit) return;
+        // EV Nova Bible: flag 0x0008 means this item can't be sold.
         if (outfit.flags && (outfit.flags & OUTFIT_FLAG_CANT_SELL) !== 0) {
-            this.setFeedback('This item cannot be sold.', 'error');
+            this.setFeedback('This item cannot be sold.');
             console.warn(`Outfit ${outfit.id} cannot be sold.`);
             return;
         }
@@ -385,11 +398,11 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
             for (let q = 0; q < quantity; q++) {
                 const currentCount = this.getOutfitCount(id);
                 if (currentCount <= 0) {
-                    if (q === 0) this.setFeedback('None installed to sell.', 'error');
+                    if (q === 0) this.setFeedback('None installed to sell.');
                     break;
                 }
                 if (!this.playerState) {
-                    this.setFeedback('Cannot sell right now.', 'error');
+                    this.setFeedback('Cannot sell right now.');
                     console.warn('Cannot sell outfit without player state.');
                     break;
                 }
@@ -398,7 +411,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                         'sell', id, this.outfits, 'Ammo sale rejected');
                     if (!tx.ok) {
                         this.syncCombatAmmo();
-                        this.setFeedback('Ammo sale rejected.', 'error');
+                        this.setFeedback('Ammo sale rejected.');
                         break;
                     }
                 } else {
@@ -420,37 +433,33 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         if (!ammoResources) return;
 
         let boughtAny = false;
-        await this.withCombatLock(async () => {
-            const player = this.playerState!;
-            const planet = this.planetData!;
-            for (const [ammoId, count] of Object.entries(ammoResources)) {
-                const outfit = this.outfitDataMap.get(ammoId)
-                    ?? await this.gameData.data.Outfit.get(ammoId).catch(() => undefined);
-                if (!outfit) continue;
-                const max = outfit.max ?? 1;
-                let currentCount = this.getOutfitCount(ammoId) || count;
-                if (max <= 0 || currentCount >= max) continue;
-                if (!isPurchaseAvailable(outfit, planet, player,
-                    this.outfits, await this.contribute())) continue;
+        for (const [ammoId, count] of Object.entries(ammoResources)) {
+            const outfit = this.outfitDataMap.get(ammoId)
+                ?? await this.gameData.data.Outfit.get(ammoId).catch(() => undefined);
+            if (!outfit) continue;
+            const max = outfit.max ?? 1;
+            let currentCount = this.getOutfitCount(ammoId) || count;
+            if (max <= 0 || currentCount >= max) continue;
+            if (!isPurchaseAvailable(outfit, this.planetData, this.playerState,
+                this.outfits, await this.contribute())) continue;
 
-                const needed = max - currentCount;
-                for (let i = 0; i < needed; i++) {
-                    const mass = outfit.physics.freeMass ?? 0;
-                    if (player.credits < outfit.price || (mass > 0 && mass > this.getAvailableMass())) {
-                        break;
-                    }
-                    const tx = await this.executeCombatShopTransaction(
-                        'buy', outfit.id, this.outfits, 'Refill ammo rejected');
-                    if (!tx.ok) {
-                        this.syncCombatAmmo();
-                        break;
-                    }
-                    currentCount++;
-                    this.setOutfitCount(ammoId, player.combatResources?.ammo[ammoId] ?? currentCount);
-                    boughtAny = true;
+            const needed = max - currentCount;
+            for (let i = 0; i < needed; i++) {
+                const mass = outfit.physics.freeMass ?? 0;
+                if (this.playerState.credits < outfit.price || (mass > 0 && mass > this.getAvailableMass())) {
+                    break;
                 }
+                const tx = await this.withCombatLock(() =>
+                    this.executeCombatShopTransaction('buy', outfit.id, this.outfits, 'Refill ammo rejected'));
+                if (!tx.ok) {
+                    this.syncCombatAmmo();
+                    break;
+                }
+                currentCount++;
+                this.setOutfitCount(ammoId, this.playerState.combatResources?.ammo[ammoId] ?? currentCount);
+                boughtAny = true;
             }
-        });
+        }
         if (boughtAny) {
             await this.commitOutfitTrade('nova:150');
         }
@@ -460,21 +469,31 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         for (const [id, count] of Object.entries(this.playerState?.combatResources?.ammo ?? {})) {
             this.setOutfitCount(id, count);
         }
-        this.setCounts(this.outfits);
+        this.itemGrid?.setCounts(this.outfits);
         this.updateCreditsText();
-        this.refreshStatsPane();
+        this.setFreeMassText();
     }
 
-    protected override onItemSelected(outfit: OutfitData | undefined) {
-        this.setPreviewPicture(outfit?.pict, outfit?.name ?? 'Outfit');
+    protected override onItemSelected(outfitTile: ItemTile<OutfitData> | undefined) {
+        this.setTilePicture(outfitTile);
+        this.text.description.text = '';
+        this.text.price.text = '';
         this.setFeedback('');
-        if (this.descriptionEl) {
-            this.descriptionEl.textContent = outfit
-                ? `${outfit.name}\n\n${this.formatItemDescription(outfit)}`
-                : '';
-        }
+        const hasTile = Boolean(outfitTile);
+        const showMass = hasTile && Boolean(this.shipData);
+        this.text.mass.visible = hasTile;
+        this.text.itemMass.visible = hasTile;
+        this.text.availableMass.visible = showMass;
+        this.text.freeMass.visible = showMass;
+        if (!outfitTile) return;
+
+        this.text.description.text = this.formatItemDescription(outfitTile.item);
+        this.text.price.text = formatPrice(outfitTile.item.price);
         this.updateCreditsText();
-        this.refreshStatsPane();
+
+        const itemMass = outfitTile.item.physics.freeMass ?? 0;
+        this.text.mass.text = itemMass < 0 ? `+${Math.abs(itemMass)} tons` : `${itemMass} tons`;
+        this.setFreeMassText();
     }
 
     private getUsedOutfitMass(): number {
@@ -487,37 +506,24 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         return total;
     }
 
-    getAvailableMass(): number {
+    private getAvailableMass(): number {
         return Math.max(0, (this.shipData?.physics?.freeMass ?? 0) - this.getUsedOutfitMass());
     }
 
-    private refreshStatsPane(): void {
-        const outfit = this.selection;
-        const rows: Array<[string, string, string?]> = [];
-        if (outfit) {
-            rows.push(['Item Price', formatPrice(outfit.price), 'is-accent']);
-            rows.push(['Installed', `${this.getOutfitCount(outfit.id)}`]);
-            const itemMass = outfit.physics.freeMass ?? 0;
-            rows.push(['Item Mass', itemMass < 0 ? `+${Math.abs(itemMass)} tons` : `${itemMass} tons`]);
-        }
-        rows.push(['Credits', formatPrice(Math.max(0, Math.floor(this.playerState?.credits ?? 0))), 'is-good']);
-        if (this.shipData) {
-            rows.push(['Available Space', formatMass(this.getAvailableMass())]);
-        }
-        this.renderStatRows(rows);
+    private setFreeMassText() {
+        this.text.freeMass.text = formatMass(this.getAvailableMass());
     }
 
     protected override updateCreditsText() {
-        const credits = Math.max(0, Math.floor(this.playerState?.credits ?? 0));
-        this.setHeaderMeta(`${formatPrice(credits)}${this.shipData ? ` · ${formatMass(this.getAvailableMass())} free` : ''}`);
+        this.text.count.text = formatPrice(Math.max(0, Math.floor(this.playerState?.credits ?? 0)));
     }
 
     protected override setInput(input: OutfitsState) {
         this.loadOutfitsMap(input);
         super.setInput(input);
-        this.setCounts(this.outfits);
+        this.itemGrid?.setCounts(this.outfits);
         this.updateCreditsText();
-        this.refreshStatsPane();
+        this.setFreeMassText();
     }
 
     protected override done() {
@@ -530,7 +536,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
 export function formatPrice(p: number): string {
     const mil = 1_000_000;
     if (p >= mil) {
-        const modmil = String(Math.floor(p % mil)).padStart(6, '0').slice(0, 3);
+        const modmil = String(p % mil).substring(0, 3).padEnd(3, '0');
         return `${Math.floor(p / mil).toLocaleString()}.${modmil}M cr`;
     }
     return `${p.toLocaleString()} cr`;
