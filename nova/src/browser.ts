@@ -33,11 +33,13 @@ import {
     AnimationGraphicLoadedComponent,
 } from "./display/animation_graphic_plugin";
 import {
+    formatEnteringSystemTitle,
     hideEnteringOverlay,
     setEnteringProgress,
     showEnteringOverlay,
     showFlightLoadError,
 } from "./display/flight_load_overlay";
+import { domModalManager } from "./ui/dom_modal_manager";
 import { flightSceneReadiness, waitForFlightScene } from "./display/flight_scene_ready";
 import { texturesFromFrames } from "./display/textures_from_frames";
 import {
@@ -48,7 +50,7 @@ import {
 import { PixiAppResource } from "./display/pixi_app_resource";
 import { ResizeEvent } from "./display/screen_size_plugin";
 import { Stage } from "./display/stage_resource";
-import { JumpRoutePreviewCallbackResource } from "./display/starmap_plugin";
+import { JumpRoutePreviewCallbackResource, StarmapResource } from "./display/starmap_plugin";
 import { GameDataResource } from "./nova_plugin/game_data_resource";
 import {
     FinishJumpEvent,
@@ -171,10 +173,18 @@ async function loadControlSettings(): Promise<unknown> {
     }
 }
 
+const PLAYER_STATE_FETCH_TIMEOUT_MS = 5_000;
+
 async function loadPersistedPlayerData(): Promise<PlayerData | undefined> {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
+    const timer = controller
+        ? setTimeout(() => controller.abort(), PLAYER_STATE_FETCH_TIMEOUT_MS)
+        : undefined;
     try {
         const response = await fetch(
-            `/player/state?token=${encodeURIComponent(channel.playerToken)}`);
+            `/player/state?token=${encodeURIComponent(channel.playerToken)}`,
+            controller ? { signal: controller.signal } : undefined,
+        );
         if (!response.ok) {
             return undefined;
         }
@@ -182,6 +192,8 @@ async function loadPersistedPlayerData(): Promise<PlayerData | undefined> {
         return isRight(decoded) ? decoded.right : undefined;
     } catch {
         return undefined;
+    } finally {
+        if (timer !== undefined) clearTimeout(timer);
     }
 }
 
@@ -429,6 +441,32 @@ async function preloadNeighboringSystems(
     }
 }
 
+class LoadCancelledError extends Error {
+    constructor() {
+        super('Flight entry cancelled by pilot');
+        this.name = 'LoadCancelledError';
+    }
+}
+
+function raceCancel<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(new LoadCancelledError());
+    return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(new LoadCancelledError());
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(
+            val => {
+                signal.removeEventListener('abort', onAbort);
+                resolve(val);
+            },
+            err => {
+                signal.removeEventListener('abort', onAbort);
+                reject(err);
+            },
+        );
+    });
+}
+
 async function transitionTo(
     { entity, to, uuid }: {
         entity: TransitionEntity,
@@ -436,10 +474,16 @@ async function transitionTo(
         uuid: string,
     },
     cause: SystemTransitionCause,
+    signal?: AbortSignal,
 ) {
     if (transitionInFlight) {
         return;
     }
+    const throwIfCancelled = () => {
+        if (signal?.aborted) {
+            throw new LoadCancelledError();
+        }
+    };
     transitionInFlight = true;
     const releasePriority = beginPriorityWarmup();
     const wasPaused = gamePaused;
@@ -447,23 +491,27 @@ async function transitionTo(
     const systemDataPromise = gameData.data.System.get(to, 20).catch(() => undefined);
     let overlayFallbackTimeout: ReturnType<typeof setTimeout> | undefined;
     let overlayVisible = cause !== 'hyperjump';
-    let overlayTitle = 'Entering system';
+    const initialRealm = world?.resources.get(PlayerStateResource)?.gameMode ?? 'story';
+    const cachedSystemName = gameData.data.System.getCached?.(to)?.name;
+    let overlayTitle = formatEnteringSystemTitle(cachedSystemName, initialRealm);
     let latestPct = cause === 'hyperjump' ? 50 : 0;
     let latestLabel = cause === 'hyperjump'
         ? 'Preparing destination system...'
         : 'Scanning stellar catalog...';
-    if (overlayVisible) {
+    if (overlayVisible && !signal?.aborted) {
         showEnteringOverlay(overlayTitle, latestPct, latestLabel);
-    } else {
+    } else if (!signal?.aborted) {
         // For hyperjump, the white departure flash covers the transition. Only show the
         // progress bar as a fallback if warmup or room connection takes >1200ms, and
         // once visible keep updating it live so it never appears frozen.
         overlayFallbackTimeout = setTimeout(() => {
+            if (signal?.aborted) return;
             overlayVisible = true;
             showEnteringOverlay(overlayTitle, latestPct, latestLabel);
         }, 1200);
     }
     const updateProgress = (pct: number, label: string) => {
+        if (signal?.aborted) return;
         latestPct = pct;
         latestLabel = label;
         if (overlayVisible) {
@@ -471,6 +519,7 @@ async function transitionTo(
         }
     };
     try {
+        throwIfCancelled();
         if (system) {
             await leaveGameWorld();
         }
@@ -503,7 +552,8 @@ async function transitionTo(
                 }
             },
         }));
-        await newSystem.addPlugin(Display);
+        await raceCancel(newSystem.addPlugin(Display), signal);
+        throwIfCancelled();
 
         const newStage = newSystem.resources.get(Stage);
         if (!newStage) {
@@ -514,9 +564,12 @@ async function transitionTo(
         // cuts to an empty starfield and things pop in one atlas later.
         newStage.visible = false;
 
-        const systemData = await systemDataPromise;
-        overlayTitle = systemData?.name ? `Entering ${systemData.name}` : 'Entering system';
-        if (overlayVisible) {
+        const realmMode = transitionEntity.components.get(PlayerStateComponent)?.gameMode
+            ?? world?.resources.get(PlayerStateResource)?.gameMode
+            ?? 'story';
+        const systemData = await raceCancel(systemDataPromise, signal);
+        overlayTitle = formatEnteringSystemTitle(systemData?.name, realmMode);
+        if (overlayVisible && !signal?.aborted) {
             showEnteringOverlay(overlayTitle, Math.max(5, latestPct), 'Preloading assets...');
         }
 
@@ -524,23 +577,24 @@ async function transitionTo(
         // bounded so a stalled background fetch can never block entry forever.
         const pendingWarmup = inFlightSelectedWarmups.get(to);
         if (pendingWarmup) {
-            await Promise.race([
+            await raceCancel(Promise.race([
                 pendingWarmup,
                 new Promise<void>(resolve => setTimeout(resolve, 8_000)),
-            ]);
+            ]), signal);
         }
         // Skip redundant metadata/texture walk when hyperjumping into a system
         // that was already preloaded in full via adjacent or selection preload.
         if (!(cause === 'hyperjump' && warmedNeighborSystems.has(to))) {
             // Do not publish the player into combat while its hull or weapon art is
             // still downloading. Later room entries reuse the loaded atlas cache.
-            await firstValueFrom(from(warmFlightAssets({
+            await raceCancel(firstValueFrom(from(warmFlightAssets({
                 gameData,
                 systemId: to,
                 preloadAll: false,
                 priority: 20,
                 concurrency: 8,
                 bestEffort: cause === 'hyperjump',
+                shouldAbort: () => Boolean(signal?.aborted),
                 playerShipId: transitionEntity.components.get(ShipComponent)?.id,
                 extraOutfitIds: outfitIdsFromState(
                     transitionEntity.components.get(OutfitsStateComponent)),
@@ -554,23 +608,22 @@ async function transitionTo(
                     const percent = Math.min(85, Math.round(5 + progress.fraction * 80));
                     updateProgress(percent, progress.label);
                 },
-            })).pipe(timeout(60_000)));
+            })).pipe(timeout(60_000))), signal);
             warmedNeighborSystems.add(to);
         }
+        throwIfCancelled();
 
         updateProgress(87, 'Connecting to star system...');
-        const realmMode = transitionEntity.components.get(PlayerStateComponent)?.gameMode
-            ?? world?.resources.get(PlayerStateResource)?.gameMode
-            ?? 'story';
         newSystem.resources.set(RealmModeResource, realmMode);
         const roomId = realmRoomId(realmMode, to);
         currentRoomId = roomId;
         const room = multiRoom.join(roomId);
-        await newSystem.addPlugin(multiplayer(room, undefined, {
+        await raceCancel(newSystem.addPlugin(multiplayer(room, undefined, {
             // `?movement=legacy` restores owner-authored ship movement.
             inputPrediction: new URLSearchParams(window.location.search)
                 .get('movement') !== 'legacy',
-        }));
+        })), signal);
+        throwIfCancelled();
 
         const failedTransition = async (error: unknown) => {
             console.error('Failed to enter system', error);
@@ -621,9 +674,10 @@ async function transitionTo(
         // Wait for the server to connect
         if (!room.peers.current.value.has('server')) {
             updateProgress(89, 'Awaiting server handshake...');
-            await firstValueFrom(room.peers.current.pipe(
-                filter(peers => peers.has('server')), timeout(30_000)));
+            await raceCancel(firstValueFrom(room.peers.current.pipe(
+                filter(peers => peers.has('server')), timeout(30_000))), signal);
         }
+        throwIfCancelled();
         const arrivalJumpSnapshot = cause === 'hyperjump'
             ? plainSnapshot(transitionEntity.components.get(JumpStateComponent))
             : undefined;
@@ -640,7 +694,7 @@ async function transitionTo(
         resetGameplayClocks();
         {
             updateProgress(92, 'Initializing flight scene...');
-            const ready = await waitForFlightScene({
+            const ready = await raceCancel(waitForFlightScene({
                 step: () => world?.step(),
                 afterStep: async () => {
                     const pending = newSystem.resources.get(AsyncSystemResource);
@@ -657,6 +711,7 @@ async function transitionTo(
                 snapshotRequested: () => Boolean(
                     newSystem.singletonEntity.components.get(Comms)
                         ?.initialStateReceived),
+                shouldAbort: () => Boolean(signal?.aborted),
                 onProgress: (readiness, snapshotReady) => {
                     if (!snapshotReady) {
                         updateProgress(94, 'Receiving sector snapshot...');
@@ -668,7 +723,8 @@ async function transitionTo(
                         updateProgress(100, 'Entering cockpit...');
                     }
                 },
-            });
+            }), signal);
+            throwIfCancelled();
             if (!ready) {
                 const commsState = newSystem.singletonEntity.components.get(Comms);
                 const diag = {
@@ -731,6 +787,7 @@ async function transitionTo(
         await leaveGameWorld();
         throw error;
     } finally {
+        overlayVisible = false;
         releasePriority();
         transitionInFlight = false;
         if (overlayFallbackTimeout) clearTimeout(overlayFallbackTimeout);
@@ -742,89 +799,104 @@ async function transitionTo(
 async function startGame(
     selection: StartMenuSelection,
 ) {
-    showEnteringOverlay('Initializing flight systems', 2, 'Establishing pilot uplink...');
+    const abortController = new AbortController();
+    const signal = abortController.signal;
+    const cancelLoad = () => abortController.abort();
+    const initialTitle = formatEnteringSystemTitle(
+        selection.playerState.currentSystem
+            ? gameData.data.System.getCached?.(selection.playerState.currentSystem)?.name
+            : undefined,
+        selection.playerState.gameMode,
+    );
+    showEnteringOverlay(initialTitle, 2, 'Establishing pilot uplink...', {
+        onCancel: cancelLoad,
+    });
     try {
-        await waitForCommunicatorUuid();
+        await raceCancel(waitForCommunicatorUuid(), signal);
+        if (signal.aborted) throw new LoadCancelledError();
         setEnteringProgress(5, 'Loading core universe plugins...');
         world = new World();
-    world.resources.set(GameDataResource, gameData);
-    await world.addPlugin(multiplayer(multiRoom.join('main room')));
-    mainRoomJoined = true;
-    world.resources.set(MultiRoomResource, multiRoom);
-    await world.addPlugin(NovaPlugin);
+        world.resources.set(GameDataResource, gameData);
+        const mainRoom = multiRoom.join('main room');
+        mainRoomJoined = true;
+        await raceCancel(world.addPlugin(multiplayer(mainRoom)), signal);
+        world.resources.set(MultiRoomResource, multiRoom);
+        await raceCancel(world.addPlugin(NovaPlugin), signal);
+        if (signal.aborted) throw new LoadCancelledError();
 
-    // Make the player's ship
-    const ids = await gameData.ids;
-    const playerState = selection.playerState;
-    const requestedShip = playerState.shipId;
-    const shipId = ids.Ship.includes(requestedShip)
-        ? requestedShip : INITIAL_PLAYER_STATE.shipId;
-    const shipData = await gameData.data.Ship.get(shipId);
-    setCargoCapacity(playerState, shipData.cargoCapacity);
-    world.resources.set(PlayerStateResource, playerState);
-    const preparePlayerShip = (newSystem: World) => {
-        const fallback = makeShip(shipData);
-        const serializer = newSystem.resources.get(SerializerResource);
-        const result = serializer
-            ? restoreStoredShip(
-                serializer, selection.ship, fallback, shipId)
-            : {
-                entity: fallback,
-                restored: false,
-                skippedComponents: [],
-                fallbackReason: selection.ship === undefined
-                    ? undefined : 'invalid-entity' as const,
-            };
-        if (result.skippedComponents.length > 0) {
-            console.warn(`Skipped stored ship components: ${
-                result.skippedComponents.join(', ')}`);
+        // Make the player's ship
+        const ids = await raceCancel(gameData.ids, signal);
+        const playerState = selection.playerState;
+        const requestedShip = playerState.shipId;
+        const shipId = ids.Ship.includes(requestedShip)
+            ? requestedShip : INITIAL_PLAYER_STATE.shipId;
+        const shipData = await raceCancel(gameData.data.Ship.get(shipId), signal);
+        setCargoCapacity(playerState, shipData.cargoCapacity);
+        world.resources.set(PlayerStateResource, playerState);
+        const preparePlayerShip = (newSystem: World) => {
+            const fallback = makeShip(shipData);
+            const serializer = newSystem.resources.get(SerializerResource);
+            const result = serializer
+                ? restoreStoredShip(
+                    serializer, selection.ship, fallback, shipId)
+                : {
+                    entity: fallback,
+                    restored: false,
+                    skippedComponents: [],
+                    fallbackReason: selection.ship === undefined
+                        ? undefined : 'invalid-entity' as const,
+                };
+            if (result.skippedComponents.length > 0) {
+                console.warn(`Skipped stored ship components: ${
+                    result.skippedComponents.join(', ')}`);
+            }
+            if (selection.ship !== undefined && !result.restored) {
+                console.warn('Stored ship was unusable; using a fresh hull');
+            }
+            const shipEntity = result.entity;
+            placeShipAtLanding(shipEntity, playerState.lastLandedPosition);
+            shipEntity.components.set(PlayerStateComponent, playerState);
+            shipEntity.components.set(MultiplayerData, {
+                owner: communicator.uuid!,
+            });
+            shipEntity.components.set(PlayerShipSelector, undefined);
+            return shipEntity;
+        };
+        let requestedSystem = playerState.currentSystem
+            || INITIAL_PLAYER_STATE.currentSystem;
+        // Saves from before hidden storyline clones were excluded from jumps can
+        // sit in one (e.g. Sol 531 instead of 130); move them to the visible one.
+        await raceCancel(gameData.preloadData, signal);
+        if (signal.aborted) throw new LoadCancelledError();
+        const variants = variantIndexForCatalog(gameData.data.System);
+        if (variants) {
+            const visible = variants.visibleVariant(requestedSystem, playerState.missionBits);
+            if (visible !== requestedSystem) {
+                requestedSystem = visible;
+                playerState.currentSystem = visible;
+            }
+            if (playerState.lastLandedSystem) {
+                playerState.lastLandedSystem = variants.visibleVariant(
+                    playerState.lastLandedSystem, playerState.missionBits);
+            }
+            if (playerState.lastLandedPlanet) {
+                playerState.lastLandedPlanet = variants.livePlanetCopy(
+                    playerState.lastLandedPlanet, playerState.missionBits,
+                    id => gameData.data.Planet.getCached(id));
+            }
         }
-        if (selection.ship !== undefined && !result.restored) {
-            console.warn('Stored ship was unusable; using a fresh hull');
-        }
-        const shipEntity = result.entity;
-        placeShipAtLanding(shipEntity, playerState.lastLandedPosition);
-        shipEntity.components.set(PlayerStateComponent, playerState);
-        shipEntity.components.set(MultiplayerData, {
-            owner: communicator.uuid!,
-        });
-        shipEntity.components.set(PlayerShipSelector, undefined);
-        return shipEntity;
-    };
-    let requestedSystem = playerState.currentSystem
-        || INITIAL_PLAYER_STATE.currentSystem;
-    // Saves from before hidden storyline clones were excluded from jumps can
-    // sit in one (e.g. Sol 531 instead of 130); move them to the visible one.
-    await gameData.preloadData;
-    const variants = variantIndexForCatalog(gameData.data.System);
-    if (variants) {
-        const visible = variants.visibleVariant(requestedSystem, playerState.missionBits);
-        if (visible !== requestedSystem) {
-            requestedSystem = visible;
-            playerState.currentSystem = visible;
-        }
-        if (playerState.lastLandedSystem) {
-            playerState.lastLandedSystem = variants.visibleVariant(
-                playerState.lastLandedSystem, playerState.missionBits);
-        }
-        if (playerState.lastLandedPlanet) {
-            playerState.lastLandedPlanet = variants.livePlanetCopy(
-                playerState.lastLandedPlanet, playerState.missionBits,
-                id => gameData.data.Planet.getCached(id));
-        }
-    }
-    const systemId = ids.System.includes(requestedSystem)
-        ? requestedSystem : INITIAL_PLAYER_STATE.currentSystem;
+        const systemId = ids.System.includes(requestedSystem)
+            ? requestedSystem : INITIAL_PLAYER_STATE.currentSystem;
 
-    playerShipUuid = v4();
-    await transitionTo({
-        entity: preparePlayerShip,
-        to: systemId,
-        uuid: playerShipUuid,
-    }, 'initial');
-    stopTitleMusic();
-    gameRunning = true;
-    resumeGameplay();
+        playerShipUuid = v4();
+        await transitionTo({
+            entity: preparePlayerShip,
+            to: systemId,
+            uuid: playerShipUuid,
+        }, 'initial', signal);
+        stopTitleMusic();
+        gameRunning = true;
+        resumeGameplay();
     } finally {
         hideEnteringOverlay();
     }
@@ -948,7 +1020,12 @@ async function restoreSnapshot(snapshotId: string): Promise<PlayerData | undefin
     return isRight(decoded) ? decoded.right : undefined;
 }
 
+function removeBootShell(): void {
+    document.getElementById('nova-boot-shell')?.remove();
+}
+
 async function showMainMenu(playerData: PlayerData | undefined) {
+    removeBootShell();
     escapeMenu.hide();
     startTitleMusicOnGesture();
     const menu = new StartMenu(gameData, {
@@ -964,7 +1041,6 @@ async function showMainMenu(playerData: PlayerData | undefined) {
     try {
         await startGame(selection);
     } catch (error) {
-        console.error('Failed to enter game', error);
         if (mainRoomJoined) {
             multiRoom.leave('main room');
             mainRoomJoined = false;
@@ -972,13 +1048,25 @@ async function showMainMenu(playerData: PlayerData | undefined) {
         await world?.removeAllPlugins();
         world = undefined;
         playerShipUuid = undefined;
-        await showFlightLoadError(error);
-        await showMainMenu({
+        if (!(error instanceof LoadCancelledError)) {
+            console.error('Failed to enter game', error);
+            await showFlightLoadError(error);
+        }
+        const retryPlayerData: PlayerData = {
             ...playerData,
             uuid: communicator.uuid ?? 'client',
             playerState: selection.playerState,
-            ...(selection.ship === undefined ? {} : { ship: selection.ship }),
-        });
+        };
+        if (selection.ship !== undefined) {
+            retryPlayerData.ship = selection.ship;
+        } else {
+            delete retryPlayerData.ship;
+        }
+        if (!selection.continued) {
+            delete retryPlayerData.savedAt;
+            delete retryPlayerData.quarantine;
+        }
+        await showMainMenu(retryPlayerData);
     }
 }
 
@@ -1054,24 +1142,27 @@ const escapeMenu = new EscapeMenu(
 
 let debugMenu: DebugMenu | undefined;
 
+// Runs in bubble phase so DomModalManager (capture phase on window) closes any
+// open Spaceport, Pilot, Comms, Starmap, EscapeMenu, or DebugMenu modal first.
 window.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || !gameRunning) {
+    if (event.key !== 'Escape' || event.repeat || !gameRunning || event.defaultPrevented) {
+        return;
+    }
+    const starmap = system?.resources.get(StarmapResource);
+    if (starmap?.container.visible) {
+        event.preventDefault();
+        event.stopPropagation();
+        starmap.done();
+        return;
+    }
+    if (domModalManager.hasOpenModal() || debugMenu?.visible || escapeMenu.visible) {
         return;
     }
     event.preventDefault();
     event.stopPropagation();
-    if (debugMenu?.visible) {
-        debugMenu.hide();
-        return;
-    }
-    if (escapeMenu.visible) {
-        escapeMenu.hide();
-        resumeGameplay();
-    } else {
-        gamePaused = true;
-        escapeMenu.show();
-    }
-}, true);
+    gamePaused = true;
+    escapeMenu.show();
+});
 
 async function bootstrap() {
     const pixelRatio = window.devicePixelRatio || 1;
@@ -1153,6 +1244,8 @@ async function bootstrap() {
 
 void bootstrap().catch(error => {
     console.error('Failed to start NovaJS', error);
+    removeBootShell();
+    void showFlightLoadError(error).then(() => window.location.reload());
 });
 
 

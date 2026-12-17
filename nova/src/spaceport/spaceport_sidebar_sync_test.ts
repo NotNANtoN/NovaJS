@@ -1,5 +1,4 @@
 import 'jasmine';
-import * as PIXI from 'pixi.js';
 import { Entity } from 'nova_ecs/entity';
 import { Subject } from 'rxjs';
 import { MockGameData } from 'novadatainterface/MockGameData';
@@ -11,35 +10,23 @@ import { createInitialPlayerState, PlayerStateComponent } from '../nova_plugin/p
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
+import { statusBarCargoText } from '../display/status_bar_content';
+import { domModalManager } from '../ui/dom_modal_manager';
+import { FakeDomEnv, installFakeDom } from '../ui/dom_test_harness';
 import { MissionBbs, MissionInfo } from './mission_bbs';
 import { TradeCenter } from './trade_center';
 import { Spaceport } from './spaceport';
-import { statusBarCargoText } from '../display/status_bar_content';
 
 describe('spaceport sidebar status bar synchronization', () => {
+    let dom: FakeDomEnv;
     let gameData: MockGameData;
     let controlEvents: Subject<ControlEvent>;
 
     beforeEach(() => {
+        dom = installFakeDom();
         gameData = new MockGameData();
         controlEvents = new Subject<ControlEvent>();
 
-        // Provide sprite stubs required by Menu and Button components
-        (gameData as any).spriteFromPict = () => new PIXI.Sprite(PIXI.Texture.EMPTY);
-        (gameData as any).spriteFromPictAsync = async () => new PIXI.Sprite(PIXI.Texture.EMPTY);
-        (gameData as any).textureFromPict = () => PIXI.Texture.EMPTY;
-        (gameData as any).textureFromPictAsync = async () => PIXI.Texture.EMPTY;
-
-        spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({
-            width: 50,
-            height: 12,
-            lines: ['test'],
-            lineHeight: 12,
-            maxLineWidth: 50,
-            fontProperties: { ascent: 10, descent: 2, fontSize: 12 },
-        } as any);
-
-        // Set up minimal system and planets
         const earth = { ...getDefaultPlanetData(), id: 'nova:earth', name: 'Earth', canLand: true, inhabited: true };
         const mars = { ...getDefaultPlanetData(), id: 'nova:mars', name: 'Mars', canLand: true, inhabited: true };
         gameData.data.Planet.map.set('nova:earth', earth);
@@ -58,6 +45,11 @@ describe('spaceport sidebar status bar synchronization', () => {
             id: 'nova:128',
             cargoCapacity: 50,
         });
+    });
+
+    afterEach(() => {
+        domModalManager.clear();
+        dom.cleanup();
     });
 
     it('immediately calls onUpdateShip and updates free cargo when accepting a mission in MissionBbs', () => {
@@ -87,7 +79,7 @@ describe('spaceport sidebar status bar synchronization', () => {
             cargoType: 3,
             cargoQty: 30,
             payVal: 50_000,
-            travelStel: 2, // Mars
+            travelStel: 2,
             returnStel: -1,
         };
 
@@ -98,7 +90,7 @@ describe('spaceport sidebar status bar synchronization', () => {
             cargoType: 4,
             cargoQty: 25,
             payVal: 40_000,
-            travelStel: 2, // Mars
+            travelStel: 2,
             returnStel: -1,
         };
 
@@ -123,7 +115,6 @@ describe('spaceport sidebar status bar synchronization', () => {
             lastUpdatedShip = updatedShip;
         };
 
-        // Accept the first mission (30 tons)
         (bbs as any).acceptSelected();
 
         expect(updateCallCount).toBeGreaterThanOrEqual(1);
@@ -133,12 +124,9 @@ describe('spaceport sidebar status bar synchronization', () => {
         expect(updatedState.holds.length).toBe(1);
         expect(updatedState.holds[0].tons).toBe(30);
 
-        // Status bar cargo reading should immediately reflect 20 tons free
         const cargoText = statusBarCargoText(updatedState);
         expect(cargoText.free).toBe('20');
 
-        // Remaining mission requires 25 tons, which exceeds the 20 tons now free,
-        // so its available flag must have been updated to false
         const remainingOffers = (bbs as any).offers;
         expect(remainingOffers.length).toBe(1);
         expect(remainingOffers[0].mission.id).toBe('nova:cargo_mission_2');
@@ -164,13 +152,11 @@ describe('spaceport sidebar status bar synchronization', () => {
             updateCount++;
         };
 
-        // Buy 10 tons of Food
         (trade as any).buySelected(10);
         expect(updateCount).toBe(1);
         expect(state.credits).toBe(9_000);
         expect(statusBarCargoText(state).free).toBe('40');
 
-        // Sell 5 tons of Food
         (trade as any).sellSelected(5);
         expect(updateCount).toBe(2);
         expect(state.credits).toBe(9_500);
@@ -249,8 +235,8 @@ describe('spaceport sidebar status bar synchronization', () => {
             name: 'Ferry Passengers to Mars',
             cargo: '*passengers',
             cargoQty: -1,
-            shipGoal: 1, // Retail default in mïsn
-            shipCount: -1, // No ships to destroy
+            shipGoal: 1,
+            shipCount: -1,
             canAbort: true,
             quickBrief: 'These passengers need to get to Mars.',
         };
@@ -265,16 +251,12 @@ describe('spaceport sidebar status bar synchronization', () => {
 
         (info as any).render();
 
-        // The list row should only have the selection arrow and mission name, without [active] or redundant destination
-        expect((info as any).list.text).toBe('▶ Ferry Passengers to Mars');
-
-        // The detail should correctly state passenger transport, NOT destroying target vessel
-        expect((info as any).detail.text).toContain('Objective: Transport passenger(s) to Mars');
-        expect((info as any).detail.text).not.toContain('Destroy target vessel');
-        // Unnecessary clutter like hops, plotted, and hold should not be present
-        expect((info as any).detail.text).not.toContain('Hops:');
-        expect((info as any).detail.text).not.toContain('Plotted:');
-        expect((info as any).detail.text).not.toContain('Hold:');
+        expect(info.listText).toBe('▶ Ferry Passengers to Mars');
+        expect(info.detailText).toContain('Objective: Transport passenger(s) to Mars');
+        expect(info.detailText).not.toContain('Destroy target vessel');
+        expect(info.detailText).not.toContain('Hops:');
+        expect(info.detailText).not.toContain('Plotted:');
+        expect(info.detailText).not.toContain('Hold:');
     });
 
     it('wires sub-dialog onUpdateShip handlers in Spaceport', () => {
@@ -290,7 +272,6 @@ describe('spaceport sidebar status bar synchronization', () => {
 
         const ship = new Entity().addComponent(PlayerStateComponent, createInitialPlayerState());
 
-        // Calling sub-dialog onUpdateShip propagates to spaceport.onUpdateShip
         (spaceport as any).missionBbs.onUpdateShip(ship);
         expect(spaceportUpdateCalled).toBe(true);
 
@@ -322,7 +303,6 @@ describe('spaceport sidebar status bar synchronization', () => {
             containerVisibleDuringNotice = spaceport.container.visible;
         });
 
-        // Trigger done() after notice to complete super.show
         setTimeout(() => (spaceport as any).done(), 10);
 
         await spaceport.show(ship, [{ kind: 'success', text: 'Passenger delivered.', missionId: 'nova:200' }], true);
@@ -348,13 +328,13 @@ describe('spaceport sidebar status bar synchronization', () => {
         (spaceport as any).input = ship;
         (spaceport as any).data = planet;
         (spaceport as any).tradeCenterAvailable = true;
+        (spaceport as any).readyToDepart = true;
 
         const presentedLocations: MissionOfferLocation[] = [];
         spyOn(spaceport as any, 'presentServiceMissionOffers').and.callFake(async (location: MissionOfferLocation) => {
             presentedLocations.push(location);
         });
 
-        // Trigger showTradeCenter
         spyOn((spaceport as any).tradeCenter, 'show').and.returnValue(Promise.resolve(ship));
         await (spaceport as any).controls.controls.tradeCenter();
 

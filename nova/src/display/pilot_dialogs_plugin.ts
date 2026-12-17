@@ -53,7 +53,6 @@ import {
     persLinkInfo,
 } from '../spaceport/pers_link_offer';
 import { MissionOfferDialog } from '../spaceport/mission_offer_dialog';
-import { Stage } from './stage_resource';
 import {
     handlePilotDialogEvent,
     isDialogStartEdge,
@@ -388,17 +387,11 @@ export const PilotDialogsPlugin: Plugin = {
         if (!controls) {
             throw new Error('Expected ControlsSubject to exist');
         }
-        const stage = world.resources.get(Stage);
-        if (!stage) {
-            throw new Error('Expected Stage to exist');
-        }
 
         const shipInfo = new ShipInfo(gameData as GameData, controls);
-        stage.addChild(shipInfo.container);
         world.resources.set(ShipInfoResource, shipInfo);
 
         const missionLog = new MissionInfo(gameData as GameData, controls);
-        stage.addChild(missionLog.container);
         world.resources.set(MissionLogResource, missionLog);
 
         // Pilot status names the system the pilot is flying in, which the
@@ -411,23 +404,18 @@ export const PilotDialogsPlugin: Plugin = {
         }
 
         const comms = new Comms(gameData as GameData, controls);
-        stage.addChild(comms.container);
         world.resources.set(CommsResource, comms);
 
         const playerChatDialog = new PlayerChatDialog(gameData as GameData, controls);
-        stage.addChild(playerChatDialog.container);
+        world.resources.set(PlayerChatDialogResource, playerChatDialog);
 
         const playerDirectoryDialog = new PlayerDirectoryDialog(gameData as GameData, controls);
-        stage.addChild(playerDirectoryDialog.container);
         world.resources.set(PlayerDirectoryDialogResource, playerDirectoryDialog);
 
         const boardingDialog = new BoardingDialog(gameData as GameData, controls);
-        stage.addChild(boardingDialog.container);
         world.resources.set(BoardingDialogResource, boardingDialog);
-        world.resources.set(PlayerChatDialogResource, playerChatDialog);
 
         const missionOffer = new MissionOfferDialog(gameData as GameData, controls);
-        stage.addChild(missionOffer.container);
         world.resources.set(FlightMissionOfferResource, missionOffer);
 
         // Hailing needs the government cache. Plugin build order is not
@@ -451,26 +439,19 @@ export const PilotDialogsPlugin: Plugin = {
         world.removeSystem(CommsSystem);
         world.removeSystem(BoardingSystem);
         world.removeSystem(PlayerDirectorySystem);
-        const comms = world.resources.get(CommsResource);
-        comms?.container.parent?.removeChild(comms.container);
+        world.resources.get(CommsResource)?.dispose();
         world.resources.delete(CommsResource);
-        const playerChatDialog = world.resources.get(PlayerChatDialogResource);
-        playerChatDialog?.container.parent?.removeChild(playerChatDialog.container);
+        world.resources.get(PlayerChatDialogResource)?.dispose();
         world.resources.delete(PlayerChatDialogResource);
-        const playerDirectoryDialog = world.resources.get(PlayerDirectoryDialogResource);
-        playerDirectoryDialog?.container.parent?.removeChild(playerDirectoryDialog.container);
+        world.resources.get(PlayerDirectoryDialogResource)?.dispose();
         world.resources.delete(PlayerDirectoryDialogResource);
-        const boardingDialog = world.resources.get(BoardingDialogResource);
-        boardingDialog?.container.parent?.removeChild(boardingDialog.container);
+        world.resources.get(BoardingDialogResource)?.dispose();
         world.resources.delete(BoardingDialogResource);
-        const missionOffer = world.resources.get(FlightMissionOfferResource);
-        missionOffer?.container.parent?.removeChild(missionOffer.container);
+        world.resources.get(FlightMissionOfferResource)?.dispose();
         world.resources.delete(FlightMissionOfferResource);
-        const shipInfo = world.resources.get(ShipInfoResource);
-        shipInfo?.container.parent?.removeChild(shipInfo.container);
+        world.resources.get(ShipInfoResource)?.dispose();
         world.resources.delete(ShipInfoResource);
-        const missionLog = world.resources.get(MissionLogResource);
-        missionLog?.container.parent?.removeChild(missionLog.container);
+        world.resources.get(MissionLogResource)?.dispose();
         world.resources.delete(MissionLogResource);
     },
 };

@@ -1,12 +1,10 @@
 import { ShipData } from 'novadatainterface/ShipData';
-import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
-import { ClassicDialog } from './classic_dialog';
-import { FONT } from './outfitter';
+import { DomModal, el, makeArtImage, makeUiButton } from '../ui/dom_ui';
+import { MenuControls } from './menu_controls';
 import {
-    pictDisplayScale,
     shipyardInfoLeftColumn,
     shipyardInfoMiddleColumn,
     shipyardInfoPictId,
@@ -14,99 +12,88 @@ import {
     shipyardInfoWeaponsColumn,
 } from './shipyard_info_content';
 
-// Retail PICT 8507 "Ship description + pict"
-const BACKGROUND = 'nova:8507';
-const DONE_BUTTON = { x: 120, y: 218 };
+export class ShipyardInfoDialog extends DomModal<ShipData> {
+    private artSlotEl?: HTMLDivElement;
+    private leftColEl?: HTMLPreElement;
+    private midColEl?: HTMLPreElement;
+    private weaponsColEl?: HTMLPreElement;
 
-export class ShipyardInfoDialog extends ClassicDialog<ShipData> {
     constructor(
         gameData: GameData,
         controlEvents: Observable<ControlEvent>,
     ) {
         super(gameData, controlEvents, {
-            background: BACKGROUND,
-            title: ship => shipyardInfoTitle(ship),
-            titlePosition: { x: 0, y: -248 },
-            titleStyle: {
-                fontFamily: 'Geneva, Chicago, Arial, sans-serif',
-                fontSize: 12,
-                fontWeight: 'bold',
-                fill: 0xffffff,
-                align: 'center',
-            },
-            sections: [
-                {
-                    type: 'text',
-                    id: 'leftSpecs',
-                    position: { x: -280, y: 95 },
-                    content: ship => shipyardInfoLeftColumn(ship),
-                    style: FONT.normal,
-                },
-                {
-                    type: 'text',
-                    id: 'middleSpecs',
-                    position: { x: -90, y: 95 },
-                    content: ship => shipyardInfoMiddleColumn(ship),
-                    style: FONT.normal,
-                },
-                {
-                    type: 'custom',
-                    id: 'weaponsSpecs',
-                    render: async (container, ship, gData) => {
-                        let text = 'Standard Weapons\n\nNone';
-                        try {
-                            text = await shipyardInfoWeaponsColumn(
-                                ship,
-                                gData.data.Outfit!,
-                                gData.data.Weapon!,
-                            );
-                        } catch (error) {
-                            console.warn('Failed to load shipyard weapons info', error);
-                        }
-                        const label = new PIXI.Text({ text, style: FONT.normal });
-                        label.position.set(100, 95);
-                        container.addChild(label);
-                    },
-                },
-                {
-                    type: 'custom',
-                    id: 'shipPict',
-                    render: async (container, ship, gData) => {
-                        const pictContainer = new PIXI.Container();
-                        pictContainer.position.set(0, -75);
-                        const pictId = shipyardInfoPictId(ship);
-                        try {
-                            const sprite = await gData.spriteFromPictAsync(pictId);
-                            sprite.anchor.set(0.5);
-                            sprite.scale.set(pictDisplayScale(sprite.width, sprite.height));
-                            pictContainer.addChild(sprite);
-                        } catch (error) {
-                            console.warn(`Failed to load shipyard info pict ${pictId}`, error);
-                            if (ship.pict && ship.pict !== pictId) {
-                                try {
-                                    const fallback = await gData.spriteFromPictAsync(ship.pict);
-                                    fallback.anchor.set(0.5);
-                                    fallback.scale.set(pictDisplayScale(fallback.width, fallback.height));
-                                    pictContainer.addChild(fallback);
-                                } catch {
-                                    // Ignore missing fallback
-                                }
-                            }
-                        }
-                        container.addChild(pictContainer);
-                    },
-                },
-            ],
-            buttons: [
-                {
-                    id: 'done',
-                    label: 'Done',
-                    width: 50,
-                    position: DONE_BUTTON,
-                    isDefault: true,
-                    isCancel: true,
-                },
-            ],
+            title: 'Ship Specifications',
+            size: 'lg',
+            closeOnBackdropClick: true,
+            testId: 'shipyard-info',
         });
+        this.buildDom();
+        this.controls = new MenuControls(controlEvents, {
+            depart: () => this.done(),
+            properties: () => this.done(),
+        });
+    }
+
+    private buildDom(): void {
+        if (!this.bodyEl || !this.footerEl) return;
+        this.artSlotEl = el('div');
+        this.leftColEl = el('pre', { className: 'nova-ui-field nova-ui-pre' });
+        this.midColEl = el('pre', { className: 'nova-ui-field nova-ui-pre' });
+        this.weaponsColEl = el('pre', { className: 'nova-ui-field nova-ui-pre' });
+        const cols = el('div', { className: 'nova-ui-kv' },
+            this.leftColEl,
+            this.midColEl,
+            this.weaponsColEl,
+        );
+        this.bodyEl.append(this.artSlotEl, cols);
+
+        const doneBtn = makeUiButton('Done', {
+            testId: 'shipyard-info-done',
+            onClick: () => this.done(),
+        });
+        doneBtn.dataset.autofocus = 'true';
+        this.footerEl.append(doneBtn);
+    }
+
+    protected override onEnter(): void {
+        this.done();
+    }
+
+    override async show(ship: ShipData): Promise<ShipData> {
+        this.setInput(ship);
+        this.setTitle(shipyardInfoTitle(ship));
+        if (this.leftColEl) this.leftColEl.textContent = shipyardInfoLeftColumn(ship);
+        if (this.midColEl) this.midColEl.textContent = shipyardInfoMiddleColumn(ship);
+        if (this.weaponsColEl) this.weaponsColEl.textContent = 'Standard Weapons\n\nLoading…';
+
+        if (this.artSlotEl) {
+            this.artSlotEl.replaceChildren();
+            const pictId = shipyardInfoPictId(ship);
+            const img = makeArtImage(pictId, ship.name);
+            if (img) {
+                if (ship.pict && ship.pict !== pictId) {
+                    img.addEventListener('error', () => {
+                        const fallback = makeArtImage(ship.pict, ship.name);
+                        if (fallback && this.artSlotEl) {
+                            this.artSlotEl.replaceChildren(fallback);
+                        }
+                    }, { once: true });
+                }
+                this.artSlotEl.append(img);
+            }
+        }
+
+        void shipyardInfoWeaponsColumn(
+            ship,
+            this.gameData.data.Outfit!,
+            this.gameData.data.Weapon!,
+        ).then(text => {
+            if (this.weaponsColEl) this.weaponsColEl.textContent = text;
+        }).catch(() => {
+            if (this.weaponsColEl) this.weaponsColEl.textContent = 'Standard Weapons\n\nNone';
+        });
+
+        return super.show(ship);
     }
 }

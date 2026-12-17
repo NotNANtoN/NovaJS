@@ -158,4 +158,37 @@ describe('flight scene readiness', () => {
         expect(ready).toBeTrue();
         expect(now).toBeLessThan(4_000);
     });
+
+    it('exits immediately and stops calling onProgress when shouldAbort returns true', async () => {
+        const entities = new Map<string, Entity>([
+            ['player', ship('nova:128', false)],
+        ]);
+        let now = 0;
+        let steps = 0;
+        let progressCalls = 0;
+        let aborted = false;
+        const ready = await waitForFlightScene({
+            step: () => {
+                steps += 1;
+                if (steps === 2) {
+                    aborted = true;
+                }
+            },
+            entities: () => entities,
+            playerUuid: 'player',
+            expectedPlanetCount: 1,
+            now: () => now,
+            sleep: async ms => {
+                now += ms;
+            },
+            timeoutMs: 10_000,
+            shouldAbort: () => aborted,
+            onProgress: () => {
+                progressCalls += 1;
+            },
+        });
+        expect(ready).toBeFalse();
+        expect(steps).toBe(2);
+        expect(progressCalls).toBe(1);
+    });
 });

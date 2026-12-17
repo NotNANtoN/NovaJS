@@ -1,8 +1,11 @@
 import { MissionOfferLocation } from 'novadatainterface/MissionData';
-import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
+import { MAXIMUM_ESCORTS } from '../nova_plugin/escort_terms';
+import { PlayerStateComponent } from '../nova_plugin/player_state';
+import { isTextEntryTarget } from '../ui/dom_modal_manager';
+import { el, makeUiButton, setElementVisible } from '../ui/dom_ui';
 import {
     BAR_STRING_LISTS,
     BarFlavorKind,
@@ -11,41 +14,32 @@ import {
     barFlavorText,
     barRumorText,
 } from './bar_content';
+import { resolveBarEscortCandidates } from './bar_escorts';
 import { GambleDialog } from './gamble_dialog';
 import { HireEscortDialog } from './hire_escort_dialog';
-import { resolveBarEscortCandidates } from './bar_escorts';
-import { PlayerStateComponent } from '../nova_plugin/player_state';
-import { MAXIMUM_ESCORTS } from '../nova_plugin/escort_terms';
-import { BAR_LAYOUT, barButtonSlots } from './bar_layout';
-import { Button } from './button';
-import { MissionBoard } from './mission_bbs';
 import { MenuControls } from './menu_controls';
+import { MissionBoard } from './mission_bbs';
 
 export class Bar extends MissionBoard {
     private readonly currentPlanetId: string;
-    private readonly hub = new PIXI.Container();
-    private readonly inheritedVisibility:
-        ReadonlyMap<PIXI.Container, boolean>;
-    private readonly content = new PIXI.Text({
-        text: '',
-        style: {
-            fontFamily: 'Geneva, Chicago, Arial, sans-serif',
-            fontSize: 10,
-            fill: 0xffffff,
-            align: 'left',
-            wordWrap: true,
-            wordWrapWidth: BAR_LAYOUT.text.width,
-        },
-    });
     private readonly missionControls: MenuControls['controls'];
     private readonly gambleDialog: GambleDialog;
     private readonly hireDialog: HireEscortDialog;
-    private missionsButton!: Button;
-    private rumorsButton!: Button;
+
+    private hubContentEl?: HTMLPreElement;
+    private hubFooterEl?: HTMLDivElement;
+    private gambleBtn?: HTMLButtonElement;
+    private holovidBtn?: HTMLButtonElement;
+    private hireBtn?: HTMLButtonElement;
+    private missionsBtn?: HTMLButtonElement;
+    private doneBtn?: HTMLButtonElement;
+    private mode: 'hub' | 'missions' = 'hub';
+
     private flavorKind: BarFlavorKind = 'news';
     private flavorIndex = 0;
     private retailStrings: RetailStringLists = {};
     private retailStringsPromise?: Promise<void>;
+    private subDialogOpen = false;
 
     constructor(
         gameData: GameData,
@@ -58,131 +52,152 @@ export class Bar extends MissionBoard {
             planetId,
             controlEvents,
             MissionOfferLocation.Bar,
-            '',
+            'Spaceport Cantina · News, rumors, escorts & local contacts',
             onInfo,
         );
         this.currentPlanetId = planetId;
-
         this.missionControls = { ...this.controls.controls };
-        this.inheritedVisibility = new Map(this.container.children.map(child =>
-            [child, child.visible] as const));
-
-        const background = gameData.spriteFromPict(BAR_LAYOUT.background);
-        background.anchor.set(0.5);
-        background.eventMode = 'static';
-        (background as any).interactive = true;
-        this.hub.addChild(background);
-
-        this.content.position.set(BAR_LAYOUT.text.x, BAR_LAYOUT.text.y);
-        const mask = new PIXI.Graphics();
-        mask.rect(
-            BAR_LAYOUT.text.x,
-            BAR_LAYOUT.text.y,
-            BAR_LAYOUT.text.width,
-            BAR_LAYOUT.text.height,
-        ).fill(0xffffff);
-        this.content.mask = mask;
-        this.hub.addChild(mask, this.content);
-
         this.gambleDialog = new GambleDialog(gameData, controlEvents);
         this.hireDialog = new HireEscortDialog(gameData, controlEvents);
-        this.container.addChild(
-            this.gambleDialog.container,
-            this.hireDialog.container,
-        );
 
-        const firstRow = barButtonSlots([45, 48, 75]);
-        const secondRow = barButtonSlots([45, 50, 35]);
-        const gamble = new Button(gameData, 'Gamble', firstRow[0]!.width, {
-            x: firstRow[0]!.x,
-            y: firstRow[0]!.y,
-        });
-        const holovid = new Button(gameData, 'Holovid', firstRow[1]!.width, {
-            x: firstRow[1]!.x,
-            y: firstRow[1]!.y,
-        });
-        const hire = new Button(gameData, 'Hire Escort', firstRow[2]!.width, {
-            x: firstRow[2]!.x,
-            y: firstRow[2]!.y,
-        });
-        const missions = new Button(
-            gameData, 'Ask Around', secondRow[0]!.width, {
-                x: secondRow[0]!.x,
-                y: secondRow[0]!.y + 28,
-            });
-        const rumors = new Button(
-            gameData, 'Rumors', secondRow[1]!.width, {
-                x: secondRow[1]!.x,
-                y: secondRow[1]!.y + 28,
-            });
-        const done = new Button(gameData, 'Done', secondRow[2]!.width, {
-            x: secondRow[2]!.x,
-            y: secondRow[2]!.y + 28,
-        });
-
-        gamble.click.subscribe(() => this.openGamble());
-        hire.click.subscribe(() => this.openHireEscort());
-        holovid.click.subscribe(() => {
-            this.flavorKind = 'holovid';
-            this.flavorIndex++;
-            this.renderFlavor();
-        });
-        rumors.click.subscribe(() => {
-            this.flavorKind = 'rumors';
-            this.flavorIndex++;
-            this.renderFlavor();
-        });
-
-        this.missionsButton = missions;
-        this.rumorsButton = rumors;
-        missions.click.subscribe(() => this.showMissions());
-        done.click.subscribe(this.done.bind(this));
-        for (const button of [gamble, holovid, hire, missions, rumors, done]) {
-            this.hub.addChild(button.container);
-        }
-        this.container.addChild(this.hub);
-
-        const cycle = (delta: number) => {
-            this.flavorIndex += delta;
-            this.renderFlavor();
-        };
-        this.controls.controls = {
-            up: () => cycle(-1),
-            down: () => cycle(1),
-            missions: () => this.showMissions(),
-            depart: this.done.bind(this),
-        };
-
+        this.buildBarDom();
         void this.loadRetailStrings().then(() => {
-            gamble.setText(barButtonLabel(this.retailStrings, 'gamble')
-                ?? 'Gamble');
-            holovid.setText(barButtonLabel(this.retailStrings, 'holovid')
-                ?? 'Holovid');
-            hire.setText(barButtonLabel(this.retailStrings, 'hireEscort')
-                ?? 'Hire Escort');
-            done.setText(barButtonLabel(this.retailStrings, 'done') ?? 'Done');
+            if (this.gambleBtn) this.gambleBtn.textContent = barButtonLabel(this.retailStrings, 'gamble') ?? 'Gamble';
+            if (this.holovidBtn) this.holovidBtn.textContent = barButtonLabel(this.retailStrings, 'holovid') ?? 'Holovid';
+            if (this.hireBtn) this.hireBtn.textContent = barButtonLabel(this.retailStrings, 'hireEscort') ?? 'Hire Escort';
+            if (this.doneBtn) this.doneBtn.textContent = barButtonLabel(this.retailStrings, 'done') ?? 'Done';
             this.renderFlavor();
         });
-        // Lay the hub out, but leave the keys alone: this runs when the
-        // spaceport is built, and binding here would leave the bar listening
-        // for its own keys while the pilot is still on the landing screen.
         this.showHub(false);
+    }
+
+    private buildBarDom(): void {
+        if (this.bodyEl) {
+            this.hubContentEl = el('pre', { className: 'nova-ui-field nova-ui-pre nova-ui-scroll' });
+            this.hubContentEl.style.minHeight = '190px';
+            this.hubContentEl.style.maxHeight = '320px';
+            this.hubContentEl.style.overflowY = 'auto';
+            this.bodyEl.append(this.hubContentEl);
+        }
+        if (this.footerEl) {
+            this.gambleBtn = makeUiButton('Gamble', {
+                testId: 'bar-gamble',
+                onClick: () => void this.openGamble(),
+            });
+            this.holovidBtn = makeUiButton('Holovid', {
+                variant: 'secondary',
+                testId: 'bar-holovid',
+                onClick: () => {
+                    this.flavorKind = 'holovid';
+                    this.flavorIndex++;
+                    this.renderFlavor();
+                },
+            });
+            this.hireBtn = makeUiButton('Hire Escort', {
+                testId: 'bar-hire-escort',
+                onClick: () => void this.openHireEscort(),
+            });
+            this.missionsBtn = makeUiButton('Ask Around', {
+                testId: 'bar-missions',
+                onClick: () => this.showMissions(),
+            });
+            const rumorsBtn = makeUiButton('Rumors', {
+                variant: 'secondary',
+                testId: 'bar-rumors',
+                onClick: () => {
+                    this.flavorKind = 'rumors';
+                    this.flavorIndex++;
+                    this.renderFlavor();
+                },
+            });
+            this.doneBtn = makeUiButton('Done', {
+                variant: 'secondary',
+                testId: 'bar-done',
+                onClick: () => this.done(),
+            });
+            this.doneBtn.dataset.autofocus = 'true';
+
+            this.hubFooterEl = el('div', { className: 'nova-ui-footer' });
+            this.hubFooterEl.style.padding = '0';
+            this.hubFooterEl.style.border = 'none';
+            this.hubFooterEl.style.background = 'transparent';
+            this.hubFooterEl.style.width = '100%';
+            this.hubFooterEl.append(
+                this.gambleBtn,
+                this.holovidBtn,
+                this.hireBtn,
+                this.missionsBtn,
+                rumorsBtn,
+                el('div', { className: 'nova-ui-footer-spacer' }),
+                this.doneBtn,
+            );
+            this.footerEl.append(this.hubFooterEl);
+        }
+        if (this.boardFooterEl) {
+            const backBtn = makeUiButton('Back to Bar', {
+                variant: 'secondary',
+                testId: 'bar-back-to-hub',
+                onClick: () => this.showHub(),
+            });
+            this.boardFooterEl.insertBefore(backBtn, this.boardFooterEl.firstChild);
+        }
+    }
+
+    protected override onEscape(): void {
+        if (this.mode === 'missions') {
+            this.showHub();
+        } else {
+            this.done();
+        }
+    }
+
+    protected override onModalKeyDown(event: KeyboardEvent): boolean | void {
+        if (this.mode === 'hub') {
+            if (!this.controls.isBound || isTextEntryTarget(event.target)) {
+                return false;
+            }
+            if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+                if (event.key === 'ArrowUp') {
+                    this.flavorIndex--;
+                    this.renderFlavor();
+                    return true;
+                }
+                if (event.key === 'ArrowDown') {
+                    this.flavorIndex++;
+                    this.renderFlavor();
+                    return true;
+                }
+            }
+            return super.onModalKeyDown(event);
+        }
+        return super.onModalKeyDown(event);
+    }
+
+    protected override onOffersUpdated(): void {
+        if (this.missionsBtn) {
+            this.missionsBtn.disabled = this.offerCount === 0;
+            this.missionsBtn.textContent = this.offerCount > 0
+                ? `Ask Around (${this.offerCount})`
+                : 'Ask Around';
+        }
     }
 
     override async show(input: Parameters<MissionBoard['show']>[0]) {
         await this.loadRetailStrings();
+        this.setInput(input);
         const showing = super.show(input);
         this.showHub();
         return showing;
     }
 
     private showHub(bind = true) {
-        for (const child of this.inheritedVisibility.keys()) {
-            child.visible = false;
-        }
-        this.hub.visible = true;
-        this.missionsButton.setText('Ask Around');
-        this.missionsButton.state = this.offerCount > 0 ? 'normal' : 'grey';
+        this.mode = 'hub';
+        setElementVisible(this.boardSplitEl, false);
+        setElementVisible(this.boardFooterEl, false);
+        setElementVisible(this.hubContentEl, true);
+        setElementVisible(this.hubFooterEl, true);
+        this.onOffersUpdated();
+        this.setStatus('');
         this.controls.controls = {
             up: () => {
                 this.flavorIndex--;
@@ -193,24 +208,29 @@ export class Bar extends MissionBoard {
                 this.renderFlavor();
             },
             missions: () => this.showMissions(),
-            depart: this.done.bind(this),
+            depart: () => this.done(),
         };
         if (bind) {
             this.controls.bind();
         }
         this.renderFlavor();
+        if (this.visible) {
+            this.focusInitialElement();
+        }
     }
 
     private showMissions() {
-        if (this.offerCount === 0) {
-            return;
-        }
-        this.hub.visible = false;
-        for (const [child, visible] of this.inheritedVisibility) {
-            child.visible = visible;
-        }
+        if (this.offerCount === 0) return;
+        this.mode = 'missions';
+        setElementVisible(this.hubContentEl, false);
+        setElementVisible(this.hubFooterEl, false);
+        setElementVisible(this.boardSplitEl, true);
+        setElementVisible(this.boardFooterEl, true);
         this.controls.controls = this.missionControls;
         this.controls.bind();
+        if (this.visible) {
+            this.focusInitialElement();
+        }
     }
 
     private async loadRetailStrings() {
@@ -219,9 +239,7 @@ export class Bar extends MissionBoard {
         }
         this.retailStringsPromise = (async () => {
             const stringLists = this.gameData.data.StringList;
-            if (!stringLists) {
-                return;
-            }
+            if (!stringLists) return;
             const load = async (id: number) => {
                 try {
                     return (await stringLists.get(`nova:${id}`)).strings;
@@ -241,75 +259,102 @@ export class Bar extends MissionBoard {
     }
 
     private async openGamble() {
+        if (this.subDialogOpen) return;
         const playerState = this.input?.components?.get(PlayerStateComponent);
         if (!playerState) return;
-
-        await this.gambleDialog.show({
-            credits: playerState.credits ?? 0,
-            lastWager: 0,
-            lastResult: 'Place your bet against the cantina dealer.',
-            totalWon: 0,
-            onCreditsChange: (newCredits) => {
-                playerState.credits = newCredits;
-                this.onUpdateShip?.(this.input);
-            },
-        });
-        this.onUpdateShip?.(this.input);
-        this.showHub();
+        this.subDialogOpen = true;
+        this.suspendControls();
+        try {
+            await this.gambleDialog.show({
+                credits: playerState.credits ?? 0,
+                lastWager: 0,
+                lastResult: 'Place your bet against the cantina dealer.',
+                totalWon: 0,
+                onCreditsChange: (newCredits) => {
+                    playerState.credits = newCredits;
+                    this.onUpdateShip?.(this.input);
+                },
+            });
+        } finally {
+            this.subDialogOpen = false;
+            this.onUpdateShip?.(this.input);
+            if (this.container.visible) {
+                this.showHub();
+            }
+        }
     }
 
     private async openHireEscort() {
+        if (this.subDialogOpen) return;
         const playerState = this.input?.components?.get(PlayerStateComponent);
         if (!playerState) return;
+        this.subDialogOpen = true;
+        this.suspendControls();
+        try {
+            const candidates = await resolveBarEscortCandidates(
+                this.gameData,
+                this.currentPlanetId,
+                playerState,
+            );
+            if (!this.container.visible) return;
+            await this.hireDialog.show({
+                credits: playerState.credits ?? 0,
+                roster: playerState.escorts ?? [],
+                candidates,
+                selectedCandidateIndex: 0,
+                onHire: (candidate) => {
+                    if (!playerState.escorts) {
+                        playerState.escorts = [];
+                    }
+                    if (playerState.escorts.length >= MAXIMUM_ESCORTS) {
+                        return false;
+                    }
+                    playerState.credits = Math.max(0, (playerState.credits ?? 0) - candidate.terms.hirePrice);
+                    playerState.escorts.push({
+                        id: `${candidate.id}:${Date.now()}`,
+                        shipId: candidate.id,
+                        dailyPay: candidate.terms.dailyPay,
+                    });
+                    this.onUpdateShip?.(this.input);
+                    return true;
+                },
+            });
+        } finally {
+            this.subDialogOpen = false;
+            this.onUpdateShip?.(this.input);
+            if (this.container.visible) {
+                this.showHub();
+            }
+        }
+    }
 
-        const candidates = await resolveBarEscortCandidates(
-            this.gameData,
-            this.currentPlanetId,
-            playerState,
-        );
+    cancelSubDialogs(): void {
+        this.subDialogOpen = false;
+        this.gambleDialog.container.visible = false;
+        this.gambleDialog.suspendControls();
+        this.hireDialog.container.visible = false;
+        this.hireDialog.suspendControls();
+    }
 
-        await this.hireDialog.show({
-            credits: playerState.credits ?? 0,
-            roster: playerState.escorts ?? [],
-            candidates,
-            selectedCandidateIndex: 0,
-            onHire: (candidate) => {
-                if (!playerState.escorts) {
-                    playerState.escorts = [];
-                }
-                if (playerState.escorts.length >= MAXIMUM_ESCORTS) {
-                    return false;
-                }
-                playerState.credits = Math.max(0, (playerState.credits ?? 0) - candidate.terms.hirePrice);
-                playerState.escorts.push({
-                    id: `${candidate.id}:${Date.now()}`,
-                    shipId: candidate.id,
-                    dailyPay: candidate.terms.dailyPay,
-                });
-                this.onUpdateShip?.(this.input);
-                return true;
-            },
-        });
-        this.onUpdateShip?.(this.input);
-        this.showHub();
+    override dispose(): void {
+        this.gambleDialog.dispose();
+        this.hireDialog.dispose();
+        super.dispose();
     }
 
     private renderFlavor() {
         const playerState = this.input?.components?.get(PlayerStateComponent);
+        let displayText: string;
         if (this.flavorKind === 'rumors' || this.flavorKind === 'leads') {
-            this.content.text = barRumorText({
+            displayText = barRumorText({
                 planetName: this.currentPlanetId,
                 credits: playerState?.credits,
                 combatRating: playerState?.kills,
                 missionBits: playerState?.missionBits,
             }, this.flavorIndex);
         } else {
-            const text = barFlavorText(
-                this.retailStrings,
-                this.flavorKind,
-                this.flavorIndex,
-            );
-            this.content.text = (text && text.trim().length > 0)
+            const text = barFlavorText(this.retailStrings, this.flavorKind, this.flavorIndex);
+            displayText = (text && text.trim().length > 0)
                 ? text
                 : barRumorText({
                     planetName: this.currentPlanetId,
@@ -317,6 +362,9 @@ export class Bar extends MissionBoard {
                     combatRating: playerState?.kills,
                     missionBits: playerState?.missionBits,
                 }, this.flavorIndex);
+        }
+        if (this.hubContentEl) {
+            this.hubContentEl.textContent = displayText;
         }
     }
 }
