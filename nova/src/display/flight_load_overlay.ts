@@ -1,5 +1,4 @@
 import { ensureStartMenuStyles } from '../client/start_menu_styles';
-import { ensureDomUiStyles } from '../ui/dom_ui_styles';
 
 export interface EnteringOverlayOptions {
     onCancel?: () => void;
@@ -163,7 +162,6 @@ export function showEnteringOverlay(
         return;
     }
     ensureStartMenuStyles();
-    ensureDomUiStyles();
     ensureKeyframes();
     if (!overlay) {
         overlay = document.createElement('div');

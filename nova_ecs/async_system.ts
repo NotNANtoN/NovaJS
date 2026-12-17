@@ -1,4 +1,13 @@
-import { ArgsToData, ArgTypes, UUID } from "./arg_types";
+import {
+    ArgsToData,
+    ArgTypes,
+    Emit,
+    Entities,
+    GetEntity,
+    GetWorld,
+    RunQuery,
+    UUID,
+} from "./arg_types";
 import { DeleteEvent, StepEvent } from "./events";
 import { Optional } from "./optional";
 import { applyPatchesBestEffort, cloneValue, diffValues, isCloneableContainer, Patch } from "./patch";
@@ -41,9 +50,24 @@ export interface AsyncSystemArgs<StepArgTypes extends readonly ArgTypes[]>
     skipIfApplyingPatches?: boolean; // Don't run the system if there are patches to apply from previous runs. Just apply the patches.
     alwaysRunOnEvents?: boolean; // Always run the system on events other than the step event.
     canSkipStep?: (...args: ArgsToData<StepArgTypes>) => boolean;
+    /**
+     * When false, pass step arguments directly without cloning/diffing.
+     * Used by read-only providers such as `ProvideAsync` that mutate live
+     * entity components directly after awaiting. Defaults to true.
+     */
+    isolateArgs?: boolean;
 }
 
 const OptionalStepEvent = Optional(StepEvent);
+
+function isNonIsolatableArgDescriptor(arg: ArgTypes): boolean {
+    return arg === Entities
+        || arg === GetWorld
+        || arg === GetEntity
+        || arg === RunQuery
+        || arg === Emit
+        || arg === UUID;
+}
 
 function applyAsyncPatchesSafely(stepArgs: unknown[], patches: readonly Patch[]): void {
     // Concurrent synchronous mutations may have shrunk an array or removed
@@ -58,6 +82,8 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
 
     constructor(systemArgs: AsyncSystemArgs<StepArgTypes>) {
         const alwaysRunOnEvents = systemArgs.alwaysRunOnEvents ?? true;
+        const isolateArgs = systemArgs.isolateArgs ?? true;
+        const skipIsolation = systemArgs.args.map(isNonIsolatableArgDescriptor);
         super({
             ...systemArgs,
             args: [AsyncSystemResource, UUID, OptionalStepEvent, ...systemArgs.args],
@@ -93,9 +119,9 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                     }
                 }
 
-                let baseSnapshots: unknown[];
+                let baseSnapshots: unknown[] | undefined;
                 let workingArgs: unknown[];
-                let diffIndices: number[];
+                let diffIndices: number[] | undefined;
                 let stepPromise: Promise<void | boolean>;
                 try {
                     if (willSkip || (canSkip && systemArgs.canSkipStep?.(...stepArgs))) {
@@ -103,22 +129,26 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                         return;
                     }
 
-                    // Snapshot mutable container arguments before running the async
-                    // step so mutations performed asynchronously are isolated from
-                    // live world state and can be diffed back as forward patches on
-                    // the next synchronous step.
-                    baseSnapshots = new Array<unknown>(stepArgs.length);
-                    workingArgs = new Array<unknown>(stepArgs.length);
-                    diffIndices = [];
-                    for (let i = 0; i < stepArgs.length; i++) {
-                        const arg = stepArgs[i];
-                        if (isCloneableContainer(arg)) {
-                            baseSnapshots[i] = cloneValue(arg);
-                            workingArgs[i] = cloneValue(arg);
-                            diffIndices.push(i);
-                        } else {
-                            baseSnapshots[i] = arg;
-                            workingArgs[i] = arg;
+                    if (!isolateArgs) {
+                        workingArgs = stepArgs;
+                    } else {
+                        // Snapshot mutable container arguments before running the async
+                        // step so mutations performed asynchronously are isolated from
+                        // live world state and can be diffed back as forward patches on
+                        // the next synchronous step.
+                        baseSnapshots = new Array<unknown>(stepArgs.length);
+                        workingArgs = new Array<unknown>(stepArgs.length);
+                        diffIndices = [];
+                        for (let i = 0; i < stepArgs.length; i++) {
+                            const arg = stepArgs[i];
+                            if (!skipIsolation[i] && isCloneableContainer(arg)) {
+                                baseSnapshots[i] = cloneValue(arg);
+                                workingArgs[i] = cloneValue(arg);
+                                diffIndices.push(i);
+                            } else {
+                                baseSnapshots[i] = arg;
+                                workingArgs[i] = arg;
+                            }
                         }
                     }
 
@@ -130,6 +160,9 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
 
                 entityStatus.promise = stepPromise
                     .then(apply => {
+                        if (!diffIndices || diffIndices.length === 0 || !baseSnapshots) {
+                            return;
+                        }
                         const shouldApply = apply == null || Boolean(apply);
                         if (!shouldApply) {
                             return;

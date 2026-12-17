@@ -396,10 +396,9 @@ function renderWingHud(
             align-items: center;
             gap: 6px;
             padding: 4px 8px;
-            background: rgba(8, 16, 26, 0.72);
+            background: rgba(8, 16, 26, 0.86);
             border: 1px solid rgba(68, 180, 230, 0.35);
             border-radius: 4px;
-            backdrop-filter: blur(4px);
             font-size: 11px;
         `;
         const rosterBtn = makeHudChipButton('PILOTS / WING', actions.onOpenRoster, true);
@@ -412,12 +411,11 @@ function renderWingHud(
     panel.style.cssText = `
         min-width: 224px;
         max-width: 270px;
-        background: rgba(7, 16, 28, 0.84);
+        background: rgba(7, 16, 28, 0.90);
         border: 1px solid rgba(56, 217, 255, 0.45);
         border-radius: 5px;
         padding: 7px 9px;
         box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
-        backdrop-filter: blur(5px);
     `;
 
     const header = document.createElement('div');

@@ -261,10 +261,9 @@ class ConquestHudController {
         warBar.style.cssText = `
             display: flex; align-items: center; gap: 10px;
             padding: 5px 12px; border-radius: 6px;
-            background: rgba(8, 12, 24, 0.78);
+            background: rgba(8, 12, 24, 0.88);
             border: 1px solid rgba(148, 163, 184, 0.28);
             box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
-            backdrop-filter: blur(4px);
             font-size: 11px;
         `;
 

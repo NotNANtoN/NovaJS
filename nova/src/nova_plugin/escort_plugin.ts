@@ -357,6 +357,11 @@ const SpawnHiredEscorts = new AsyncSystem({
         PlatformResource,
     ] as const,
     exclusive: true,
+    canSkipStep(roster, _movement, multiplayer, _gameData, _world, _owner, platform) {
+        return platform !== 'node'
+            || multiplayer.owner === 'server'
+            || roster.contracts.length === 0;
+    },
     async step(
         roster,
         movement,

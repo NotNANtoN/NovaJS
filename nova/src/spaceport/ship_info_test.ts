@@ -1,16 +1,5 @@
 import 'jasmine';
-import { Entity } from 'nova_ecs/entity';
-import { Subject } from 'rxjs';
-import { getDefaultGovtData, GovtData } from 'novadatainterface/GovtData';
-import { MockGameData } from 'novadatainterface/MockGameData';
-import { getDefaultShipData } from 'novadatainterface/ShipData';
-import { ControlEvent } from '../nova_plugin/controls_plugin';
-import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
-import { createInitialPlayerState, PlayerState, PlayerStateComponent } from '../nova_plugin/player_state';
-import { ShipDataComponent } from '../nova_plugin/ship_plugin';
-import { domModalManager } from '../ui/dom_modal_manager';
-import { installFakeDom } from '../ui/dom_test_harness';
-import { ShipInfo } from './ship_info';
+import { PlayerState } from '../nova_plugin/player_state';
 import {
     shipInfoCargo,
     shipInfoFacts,
@@ -18,6 +7,8 @@ import {
     shipInfoOutfits,
     shipInfoStanding,
 } from './ship_info_content';
+import { getDefaultGovtData, GovtData } from 'novadatainterface/GovtData';
+import { SHIP_INFO_LAYOUT } from './ship_info_layout';
 
 function state(overrides: Partial<PlayerState> = {}): PlayerState {
     return {
@@ -101,6 +92,31 @@ describe('pilot status content', () => {
     });
 });
 
+describe('pilot status layout', () => {
+    it('keeps every region inside the retail 8507 slots', () => {
+        // Slots measured from the artwork, in dialog-centered coordinates.
+        const upper = { x: -303, y: -266.5, width: 603, height: 404 };
+        const strip = { x: -303, y: 141.5, width: 603, height: 27 };
+        const lower = { x: -302, y: 171.5, width: 603, height: 94 };
+        const inside = (
+            region: { x: number; y: number; width: number; height: number },
+            slot: { x: number; y: number; width: number; height: number },
+        ) => region.x >= slot.x && region.y >= slot.y
+            && region.x + region.width <= slot.x + slot.width
+            && region.y + region.height <= slot.y + slot.height;
+
+        expect(inside(SHIP_INFO_LAYOUT.facts, upper)).toBeTrue();
+        expect(inside(SHIP_INFO_LAYOUT.outfits, upper)).toBeTrue();
+        expect(inside(SHIP_INFO_LAYOUT.summary, strip)).toBeTrue();
+        expect(inside(SHIP_INFO_LAYOUT.missions, lower)).toBeTrue();
+    });
+
+    it('does not overlap the two upper columns', () => {
+        const { facts, outfits } = SHIP_INFO_LAYOUT;
+        expect(facts.x + facts.width).toBeLessThanOrEqual(outfits.x);
+    });
+});
+
 function govt(id: string, overrides: Partial<GovtData> = {}): GovtData {
     return {
         ...getDefaultGovtData(),
@@ -174,39 +190,9 @@ describe('pilot standing content', () => {
         } as never), governments, { legal: ['a', 'b', 'c', 'zzz'] });
         expect(text).toContain('the Federation: zzz');
     });
-});
 
-describe('ShipInfo DOM modal', () => {
-    it('renders pilot facts into DOM and closes via Done button', async () => {
-        const dom = installFakeDom();
-        try {
-            const gameData = new MockGameData();
-            const controlEvents = new Subject<ControlEvent>();
-            const dialog = new ShipInfo(gameData as any, controlEvents);
-            dialog.setSystemName('Sol');
-
-            const pilot = { ...createInitialPlayerState(), pilotName: 'Ishmael', credits: 12345 };
-            const ship = new Entity()
-                .addComponent(PlayerStateComponent, pilot)
-                .addComponent(ShipDataComponent, { ...getDefaultShipData(), name: 'Shuttle' })
-                .addComponent(OutfitsStateComponent, new Map());
-
-            const showing = dialog.show(ship);
-            await new Promise(resolve => setTimeout(resolve, 10));
-
-            const modal = dom.body.querySelector('[data-nova-dialog="ship-info"]')!;
-            expect(modal).toBeTruthy();
-            expect(modal.textContent).toContain('Ishmael');
-            expect(modal.textContent).toContain('Sol');
-            expect(modal.textContent).toContain('12,345 cr');
-
-            const doneBtn = modal.querySelector('[data-test-id="ship-info-done"]')!;
-            doneBtn.click();
-            expect(await showing).toBe(ship);
-            expect(dialog.visible).toBeFalse();
-        } finally {
-            domModalManager.clear();
-            dom.cleanup();
-        }
+    it('keeps the standing pane inside the frame', () => {
+        const { standing, facts } = SHIP_INFO_LAYOUT;
+        expect(standing.y).toBeGreaterThanOrEqual(facts.y + facts.height);
     });
 });

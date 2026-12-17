@@ -1,6 +1,7 @@
 import { ShipData } from 'novadatainterface/ShipData';
 import { Entity } from 'nova_ecs/entity';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
+import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
@@ -15,11 +16,13 @@ import { OutfitsState, OutfitsStateComponent, outfitsStateFromRecord } from '../
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent, setCargoCapacity } from '../nova_plugin/player_state';
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
-import { el, makeUiButton } from '../ui/dom_ui';
 import { isPurchaseAvailable } from './availability';
-import { formatPrice } from './outfitter';
+import { Button } from './button';
+import { ItemGrid, ItemTile } from './item_grid';
+import { FONT, formatPrice } from './outfitter';
 import { ShopMenuBase } from './shop_menu_base';
 import { runShopSetExpression } from './shop_ncb';
+import { shipyardInfoPictId } from './shipyard_info_content';
 import { ShipyardInfoDialog } from './shipyard_info_dialog';
 
 /**
@@ -47,43 +50,38 @@ function filterExclusiveDisplayWeights(ships: readonly ShipData[]): ShipData[] {
 
 export class Shipyard extends ShopMenuBase<Entity, ShipData> {
     private readonly infoDialog: ShipyardInfoDialog;
-    private infoDialogOpen = false;
-    private infoBtn?: HTMLButtonElement;
-    private buyBtn?: HTMLButtonElement;
+    private readonly text = {
+        description: new PIXI.Text({ text: '', style: FONT.normal }),
+        itemPrice: new PIXI.Text({ text: 'Price:', style: FONT.normal }),
+        price: new PIXI.Text({ text: '', style: FONT.normal }),
+        credits: new PIXI.Text({ text: 'Credits:', style: FONT.normal }),
+        creditAmount: new PIXI.Text({ text: '', style: FONT.normal }),
+        tradeIn: new PIXI.Text({ text: 'Trade-In:', style: FONT.normal }),
+        tradeInAmount: new PIXI.Text({ text: '', style: FONT.normal }),
+    };
 
     constructor(gameData: GameData, controlEvents: Observable<ControlEvent>) {
-        super(gameData, controlEvents, {
-            title: 'Shipyard',
-            subtitle: 'Inspect hulls and trade in your current vessel',
-            testId: 'shipyard',
-        });
+        super(gameData, controlEvents);
         this.infoDialog = new ShipyardInfoDialog(gameData, controlEvents);
-        this.buildShipyardFooter();
-    }
+        const buttons = {
+            info: new Button(gameData, 'Info', 63, { x: -129, y: 128 }),
+            buy: new Button(gameData, 'Buy Ship', 83, { x: -17, y: 128 }),
+            done: new Button(gameData, 'Done', 83, { x: 98, y: 128 }),
+        };
+        this.addButtons(buttons);
+        buttons.info.click.subscribe(() => void this.showInfo());
+        buttons.buy.click.subscribe(() => void this.buyShip());
+        buttons.done.click.subscribe(() => this.done());
 
-    private buildShipyardFooter(): void {
-        if (!this.footerEl) return;
-        this.infoBtn = makeUiButton('Info', {
-            variant: 'secondary',
-            testId: 'shipyard-info-btn',
-            onClick: () => void this.showInfo(),
-        });
-        this.buyBtn = makeUiButton('Buy Ship', {
-            testId: 'shipyard-buy-btn',
-            onClick: () => void this.buyShip(),
-        });
-        const doneBtn = makeUiButton('Done', {
-            variant: 'secondary',
-            testId: 'shipyard-done-btn',
-            onClick: () => this.done(),
-        });
-        doneBtn.dataset.autofocus = 'true';
-        this.footerEl.append(
-            this.infoBtn,
-            this.buyBtn,
-            el('div', { className: 'nova-ui-footer-spacer' }),
-            doneBtn,
-        );
+        this.placeTexts([
+            [this.text.description, -27, -150],
+            [this.text.itemPrice, 234, 58],
+            [this.text.price, 300, 58],
+            [this.text.credits, 234, 70],
+            [this.text.creditAmount, 300, 70],
+            [this.text.tradeIn, 234, 82],
+            [this.text.tradeInAmount, 300, 82],
+        ]);
     }
 
     protected override shopControls() {
@@ -100,15 +98,14 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
     override async show(input: Entity): Promise<Entity> {
         await this.buildPromise;
         this.setInput(input);
-        this.setStatus('');
         this.refreshPromise = this.refreshGrid();
         await this.refreshPromise;
         return super.show(input);
     }
 
-    protected override async loadItems(): Promise<ShipData[]> {
+    protected override async makeItemsGrid(): Promise<ItemGrid<ShipData>> {
         if (!this.planetData) {
-            return [];
+            return new ItemGrid<ShipData>(this.gameData, []);
         }
         const ids = (await this.gameData.ids).Ship;
         const allShips = await Promise.all(ids.map(id =>
@@ -125,43 +122,46 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
             )),
         );
         available.sort((a, b) => b.displayWeight - a.displayWeight);
-        return available;
+        for (const ship of available) {
+            if (ship.pict) {
+                void this.gameData.textureFromPictAsync(ship.pict, 90).catch(() => {});
+            }
+        }
+        return new ItemGrid(this.gameData, available);
     }
 
     private async showInfo() {
-        if (this.infoDialogOpen) return;
-        let selection = this.selection;
-        if (!selection && this.itemCount > 0) {
-            this.selectIndex(0);
-            selection = this.selection;
+        let selection = this.itemGrid?.selection;
+        if (!selection && this.itemGrid && this.itemGrid.itemCount > 0) {
+            this.itemGrid.selectionIndex = 0;
+            selection = this.itemGrid.selection;
         }
         if (!selection) {
             return;
         }
-        this.infoDialogOpen = true;
         this.suspendControls();
+        this.container.addChild(this.infoDialog.container);
         try {
             await this.infoDialog.show(selection);
         } catch (error) {
             console.warn('Failed to display shipyard info dialog', error);
         } finally {
-            this.infoDialogOpen = false;
-            if (this.container.visible) {
-                this.resumeControls();
-            }
+            this.container.removeChild(this.infoDialog.container);
+            this.resumeControls();
         }
     }
 
-    protected override onItemSelected(ship: ShipData | undefined) {
-        this.setPreviewPicture(ship?.pict, ship?.name ?? 'Ship');
-        this.setStatus('');
-        if (this.descriptionEl) {
-            this.descriptionEl.textContent = ship
-                ? `${ship.name}\n\n${this.formatItemDescription(ship)}`
-                : '';
+    protected override onItemSelected(shipTile: ItemTile<ShipData> | undefined) {
+        this.setTilePicture(shipTile);
+        if (!shipTile) {
+            return;
         }
-        if (this.infoBtn) this.infoBtn.disabled = !ship;
-        if (this.buyBtn) this.buyBtn.disabled = !ship;
+        const infoPictId = shipyardInfoPictId(shipTile.item);
+        if (infoPictId) {
+            void this.gameData.textureFromPictAsync(infoPictId, 20).catch(() => {});
+        }
+        this.text.description.text = this.formatItemDescription(shipTile.item);
+        this.text.price.text = formatPrice(Math.max(0, Math.floor(shipTile.item.cost)));
         this.updateCreditsText();
     }
 
@@ -171,121 +171,94 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
     }
 
     private async buyShip() {
-        if (this.combatBusy) return;
+        const selection = this.combatBusy ? undefined : this.itemGrid?.selection;
+        if (!selection) return;
+        if (!this.playerState) {
+            console.warn('Cannot buy ship without player state.');
+            return;
+        }
+        const previousOutfits = this.currentOutfitsForContribute();
+        if (this.planetData && !isPurchaseAvailable(
+            selection, this.planetData, this.playerState, previousOutfits, await this.contribute(),
+        )) {
+            console.warn(`Ship ${selection.id} is not available here.`);
+            return;
+        }
+        const previousShip = this.input.components.get(ShipDataComponent);
+        const multiplayerData = this.input.components.get(MultiplayerData);
+        if (!multiplayerData) {
+            console.warn('Missing multiplayer data for prior ship.');
+            return;
+        }
+
+        const netCost = Math.max(0, Math.max(0, Math.floor(selection.cost)) - this.getCurrentTradeInValue());
+        if (this.playerState.credits < netCost) {
+            console.warn(`Not enough credits to buy ship ${selection.id} (requires ${netCost} after trade-in)`);
+            return;
+        }
+        if (this.playerState.combatResources) {
+            const tx = await this.withCombatLock(() =>
+                this.executeCombatShopTransaction('ship', selection.id, previousOutfits, 'Ship purchase rejected'));
+            if (!tx.ok) return;
+        } else {
+            this.playerState.credits -= netCost;
+            this.playerState.fuel = Math.max(this.playerState.fuel ?? 0, selection.fuelCapacity ?? 0);
+        }
         await this.withCombatLock(async () => {
-            const selection = this.selection;
-            if (!selection) return;
-            if (!this.playerState) {
-                console.warn('Cannot buy ship without player state.');
-                return;
-            }
-            const previousOutfits = this.currentOutfitsForContribute();
-            if (this.planetData && !isPurchaseAvailable(
-                selection, this.planetData, this.playerState, previousOutfits, await this.contribute(),
-            )) {
-                this.setStatus('This ship is not available here.', 'error');
-                console.warn(`Ship ${selection.id} is not available here.`);
-                return;
-            }
-            const previousShip = this.input.components.get(ShipDataComponent);
-            const multiplayerData = this.input.components.get(MultiplayerData);
-            if (!multiplayerData) {
-                console.warn('Missing multiplayer data for prior ship.');
-                return;
-            }
-
-            const netCost = Math.max(0, Math.max(0, Math.floor(selection.cost)) - this.getCurrentTradeInValue());
-            if (this.playerState.credits < netCost) {
-                this.setStatus(`Not enough credits (requires ${formatPrice(netCost)} after trade-in).`, 'error');
-                console.warn(`Not enough credits to buy ship ${selection.id} (requires ${netCost} after trade-in)`);
-                return;
-            }
-            if (this.playerState.combatResources) {
-                const tx = await this.executeCombatShopTransaction(
-                    'ship', selection.id, previousOutfits, 'Ship purchase rejected');
-                if (!tx.ok) {
-                    this.setStatus('Ship purchase rejected.', 'error');
-                    return;
-                }
-            } else {
-                this.playerState.credits -= netCost;
-                this.playerState.fuel = Math.max(this.playerState.fuel ?? 0, selection.fuelCapacity ?? 0);
-            }
-
             const destination = this.planetData ? { initialPlanetId: this.planetData.id } : undefined;
+            // shïp OnRetire belongs to the hull being traded in; OnPurchase to the new one.
             await runShopSetExpression({
                 gameData: this.gameData,
-                state: this.playerState,
+                state: this.playerState!,
                 expression: previousShip?.onRetire,
                 destination,
             });
-            this.playerState.shipId = selection.id;
-            setCargoCapacity(this.playerState, selection.cargoCapacity);
+            this.playerState!.shipId = selection.id;
+            setCargoCapacity(this.playerState!, selection.cargoCapacity);
             await runShopSetExpression({
                 gameData: this.gameData,
-                state: this.playerState,
+                state: this.playerState!,
                 expression: selection.onPurchase,
                 destination,
             });
-
-            const previousFireSync = getFireSyncLocalState(
-                this.input,
-                this.input.components.get(FireIntentComponent),
-                this.input.components.get(FireLogComponent),
-            );
-            this.input = makeShip(selection);
-            this.input.components.set(FireSyncLocalStateComponent, previousFireSync);
-            this.input.components.set(ShipDataComponent, selection);
-            this.input.components.set(PlayerShipSelector, undefined);
-            this.input.components.set(MultiplayerData, multiplayerData);
-            this.input.components.set(PlayerStateComponent, this.playerState);
-
-            const baseOutfits = outfitsStateFromRecord(selection.outfits);
-            for (const [id, val] of previousOutfits ?? []) {
-                if (id.startsWith('conquest:vellos_') && val.count > 0) {
-                    baseOutfits.set(id, { count: val.count });
-                }
-            }
-            if (selection.id === 'nova:175') {
-                baseOutfits.set('nova:224', { count: 1 });
-                baseOutfits.set('nova:336', { count: 1 });
-                baseOutfits.set('nova:226', { count: 3 });
-            }
-            this.input.components.set(OutfitsStateComponent, baseOutfits);
-            (globalThis as typeof globalThis & { myShip?: Entity }).myShip = this.input;
-            this.updateCreditsText();
-            this.setStatus(`Purchased ${selection.name}!`, 'success');
-            this.playUiSound('nova:150');
-            this.playUiSound('nova:390');
         });
-    }
 
-    cancelSubDialogs(): void {
-        this.infoDialogOpen = false;
-        this.infoDialog.container.visible = false;
-        this.infoDialog.suspendControls();
-    }
+        const previousFireSync = getFireSyncLocalState(
+            this.input,
+            this.input.components.get(FireIntentComponent),
+            this.input.components.get(FireLogComponent),
+        );
+        this.input = makeShip(selection);
+        this.input.components.set(FireSyncLocalStateComponent, previousFireSync);
+        this.input.components.set(ShipDataComponent, selection);
+        this.input.components.set(PlayerShipSelector, undefined);
+        this.input.components.set(MultiplayerData, multiplayerData);
+        this.input.components.set(PlayerStateComponent, this.playerState);
 
-    override dispose(): void {
-        this.infoDialog.dispose();
-        super.dispose();
+        // Initialize stock outfits, carrying over persistent Vell-os licenses
+        // and granting the Javelin's full T1/T0 weave.
+        const baseOutfits = outfitsStateFromRecord(selection.outfits);
+        for (const [id, val] of previousOutfits ?? []) {
+            if (id.startsWith('conquest:vellos_') && val.count > 0) {
+                baseOutfits.set(id, { count: val.count });
+            }
+        }
+        if (selection.id === 'nova:175') {
+            baseOutfits.set('nova:224', { count: 1 }); // Winter Tempest
+            baseOutfits.set('nova:336', { count: 1 }); // Vell-os T1 Strength
+            baseOutfits.set('nova:226', { count: 3 }); // 3x Dart escorts for Create Dart bay
+        }
+        this.input.components.set(OutfitsStateComponent, baseOutfits);
+        (globalThis as typeof globalThis & { myShip?: Entity }).myShip = this.input;
+        this.updateCreditsText();
+        this.playUiSound('nova:150');
+        this.playUiSound('nova:390');
     }
 
     protected override updateCreditsText() {
-        const ship = this.selection;
-        const credits = Math.max(0, Math.floor(this.playerState?.credits ?? 0));
-        const tradeIn = this.getCurrentTradeInValue();
-        this.setHeaderMeta(`Credits: ${formatPrice(credits)}`);
-        const rows: Array<[string, string, string?]> = [];
-        if (ship) {
-            const price = Math.max(0, Math.floor(ship.cost));
-            const net = Math.max(0, price - tradeIn);
-            rows.push(['Price', formatPrice(price), 'is-accent']);
-            rows.push(['Net After Trade-In', formatPrice(net)]);
-        }
-        rows.push(['Credits', formatPrice(credits), 'is-good']);
-        rows.push(['Trade-In Value', formatPrice(tradeIn)]);
-        this.renderStatRows(rows);
+        this.text.creditAmount.text = formatPrice(
+            Math.max(0, Math.floor(this.playerState?.credits ?? 0)));
+        this.text.tradeInAmount.text = formatPrice(this.getCurrentTradeInValue());
     }
 }
 

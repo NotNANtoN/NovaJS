@@ -102,6 +102,9 @@ export const DerelictSpawnSystem = new AsyncSystem({
         GetWorld,
     ] as const,
     exclusive: true,
+    canSkipStep(_singleton, _gameData, _systemId, state, platform) {
+        return platform !== 'node' || state.spawned;
+    },
     async step(_singleton, gameData, systemId, state, platform, world) {
         if (platform !== 'node' || state.spawned) {
             return;

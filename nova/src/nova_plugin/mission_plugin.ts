@@ -1374,6 +1374,9 @@ const MissionExpirationSystem = new AsyncSystem({
         MissionRuntimeResource,
         NcbRuntimeResource,
     ] as const,
+    canSkipStep(_playerShip, playerShip, state) {
+        return !playerShip || !state || lastCheckedDate.get(playerShip) === state.gameDate;
+    },
     async step(_playerShip, playerShip, state, missionRuntime, ncbRuntime) {
         if (!playerShip || !state) {
             return;

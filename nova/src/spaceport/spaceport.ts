@@ -1,88 +1,103 @@
-import { MissionOfferLocation } from 'novadatainterface/MissionData';
 import { PlanetData } from 'novadatainterface/PlanetData';
 import { AsyncSystemResource } from 'nova_ecs/async_system';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
-import { cloneValue } from 'nova_ecs/patch';
 import { Entity } from 'nova_ecs/entity';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { World } from 'nova_ecs/world';
+import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
+import { AnimationGraphic } from '../display/animation_graphic';
 import { getMasterVolume } from '../display/music';
-import { ClientSystemPlugin } from '../nova_plugin/client_system_plugin';
-import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
-import { combatShopTransaction } from '../nova_plugin/combat_resources';
-import { isConquestMode } from '../nova_plugin/conquest_config';
-import { claimCompletedConquestContracts } from '../nova_plugin/conquest_contracts';
+
+const SPACEPORT_OPEN_SOUND_ID = 'nova:602';
+const SPACEPORT_CLOSE_SOUND_ID = 'nova:603';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
+import { GameDataResource } from '../nova_plugin/game_data_resource';
+import { ArmorComponent, IonizationComponent, ShieldComponent } from '../nova_plugin/health_plugin';
+import { MissionNotice } from '../nova_plugin/mission_plugin';
+import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
+import type { PlanetType } from '../nova_plugin/planet_plugin';
+import { PlayerStateComponent } from '../nova_plugin/player_state';
+import { combatShopTransaction } from '../nova_plugin/combat_resources';
+import {
+    buyFuel,
+    FUEL_PRICE_PER_JUMP,
+    refuelsOnLanding,
+} from '../nova_plugin/fuel';
+import {
+    ShipDataComponent,
+    ShipPhysicsComponent,
+} from '../nova_plugin/ship_plugin';
+import { SystemIdResource } from '../nova_plugin/system_id_resource';
+import { ClientSystemPlugin } from '../nova_plugin/client_system_plugin';
+import { WeaponsStateComponent } from '../nova_plugin/weapons_state';
 import {
     FireIntentComponent,
     FireLogComponent,
     FireSyncLocalStateComponent,
     getFireSyncLocalState,
 } from '../nova_plugin/fire_sync';
+import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
+import { isConquestMode } from '../nova_plugin/conquest_config';
+import { claimCompletedConquestContracts } from '../nova_plugin/conquest_contracts';
+import { cloneValue } from 'nova_ecs/patch';
+import { Button } from './button';
 import {
-    buyFuel,
-    FUEL_PRICE_PER_JUMP,
-    refuelsOnLanding,
-} from '../nova_plugin/fuel';
-import { GameDataResource } from '../nova_plugin/game_data_resource';
-import { ArmorComponent, IonizationComponent, ShieldComponent } from '../nova_plugin/health_plugin';
-import {
-    acceptMission,
-    MissionNotice,
-    refuseMission,
-    startPendingNcbMissions,
-} from '../nova_plugin/mission_plugin';
-import { NcbRuntime } from '../nova_plugin/ncb_runtime';
-import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
-import type { PlanetType } from '../nova_plugin/planet_plugin';
-import { PlayerStateComponent } from '../nova_plugin/player_state';
-import {
-    ShipDataComponent,
-    ShipPhysicsComponent,
-} from '../nova_plugin/ship_plugin';
-import { SystemIdResource } from '../nova_plugin/system_id_resource';
-import { WeaponsStateComponent } from '../nova_plugin/weapons_state';
-import { DomModal, el, makeArtImage, makeUiButton, setElementVisible } from '../ui/dom_ui';
-import {
-    hasSpaceportService,
-    resolveSpaceportPlanetData,
-} from './availability';
+    SERVICE_COLUMN,
+    SERVICE_FLAG,
+    SPACEPORT_LAYOUT,
+    SPACEPORT_SERVICE_COLUMNS,
+    SPACEPORT_SERVICES,
+    spaceportButtonColumn,
+    SpaceportButtonColumn,
+    SpaceportService,
+} from './spaceport_layout';
 import { Bar } from './bar';
-import { LandingNoticeDialog } from './landing_notice_dialog';
+import { Menu } from './menu';
 import { MenuControls } from './menu_controls';
-import { getConcourseMissionOffers, MissionBbs, MissionBoard, MissionInfo } from './mission_bbs';
-import { MissionOfferDialog } from './mission_offer_dialog';
+import { MissionBbs, MissionBoard, MissionInfo } from './mission_bbs';
 import { Outfitter } from './outfitter';
 import { ShipInfo } from './ship_info';
 import { Shipyard } from './shipyard';
 import { TradeCenter } from './trade_center';
+import { LandingNoticeDialog } from './landing_notice_dialog';
+import { MissionOfferDialog } from './mission_offer_dialog';
+import { getConcourseMissionOffers } from './mission_bbs';
+import { MissionOfferLocation } from 'novadatainterface/MissionData';
+import {
+    acceptMission,
+    refuseMission,
+    startPendingNcbMissions,
+} from '../nova_plugin/mission_plugin';
+import { NcbRuntime } from '../nova_plugin/ncb_runtime';
+import {
+    hasSpaceportService,
+    resolveSpaceportPlanetData,
+} from './availability';
 
-const SPACEPORT_SERVICES = [
-    'shipyard', 'outfitter', 'tradeCenter', 'bar', 'missionBBS', 'recharge',
-] as const;
+/** Initial slot for a service button before the column is laid out. */
+function buttonSlot(column: SpaceportButtonColumn, index: number) {
+    const { firstY, pitch } = SPACEPORT_LAYOUT.buttons;
+    const { x } = SPACEPORT_LAYOUT.buttons[column];
+    return { x, y: firstY + index * pitch };
+}
 
-type SpaceportService = typeof SPACEPORT_SERVICES[number];
+const LANDSCAPE_WIDTH = 612;
+const LANDSCAPE_HEIGHT = 285;
+const LANDSCAPE_X = -306;
+const LANDSCAPE_Y = -256;
 
-const SERVICE_FLAG = {
-    shipyard: 'shipyard',
-    outfitter: 'outfitter',
-    tradeCenter: 'commodity',
-    bar: 'bar',
-    missionBBS: 'bar',
-    recharge: 'commodity',
-} as const;
-
-const SPACEPORT_OPEN_SOUND_ID = 'nova:602';
-const SPACEPORT_CLOSE_SOUND_ID = 'nova:603';
-
+/**
+ * Each opener closes its dialog in a `finally`, so a rejected `show()` looks
+ * exactly like a screen that never opened. Log it instead of discarding it.
+ */
 function reportDialogFailure(dialog: string, error: unknown) {
     console.error(`Spaceport ${dialog} failed to open`, error);
 }
 
-export class Spaceport extends DomModal<Entity> {
+export class Spaceport extends Menu<Entity> {
     onUpdateShip?: (ship: Entity) => void;
     private outfitter: Outfitter;
     private shipyard: Shipyard;
@@ -94,95 +109,109 @@ export class Spaceport extends DomModal<Entity> {
     private shipInfo: ShipInfo;
     private landingNoticeDialog: LandingNoticeDialog;
     private missionOfferDialog: MissionOfferDialog;
+    private readonly modalDimmer = new PIXI.Graphics();
+    private modalOpenedAt = 0;
     private readonly ncbRuntime: NcbRuntime;
+    private readonly dialogContainers = new Set<PIXI.Container>();
     private data?: PlanetData;
     private combatBusy = false;
-    private readyToDepart = false;
-    private subDialogOpen = false;
-    private missionInfoOpen = false;
     private readonly id: string;
+    private serviceButtons?: Record<SpaceportService, Button>;
+    private missionNotice = new PIXI.Text({
+        text: "",
+        style: {
+            fontFamily: "Geneva", fontSize: 10, fill: 0xffff00,
+            align: "left", wordWrap: true, wordWrapWidth: 420,
+        },
+    });
+    // The status bar, which is where a pilot would otherwise watch their fuel
+    // and credits change, is hidden behind the landing screen. One click buys
+    // every missing jump, so without a receipt the deduction looks arbitrary.
+    private rechargeNotice = new PIXI.Text({
+        text: "",
+        style: {
+            fontFamily: "Geneva", fontSize: 10, fill: 0xffffff,
+            align: "left", wordWrap: true, wordWrapWidth: 420,
+        },
+    });
 
-    private landscapeSlotEl?: HTMLDivElement;
-    private descEl?: HTMLPreElement;
-    private serviceButtons?: Record<SpaceportService, HTMLButtonElement | undefined>;
-    private leaveBtn?: HTMLButtonElement;
-    private rechargeNoticeText = '';
+    private font = {
+        title: {
+            fontFamily: "Geneva", fontSize: 18, fill: 0xffffff,
+            align: 'center'
+        } as const,
+        desc: {
+            fontFamily: "Geneva", fontSize: 9, fill: 0xffffff,
+            align: 'left', wordWrap: true, wordWrapWidth: 301
+        } as const,
+    };
 
     constructor(
         gameData: GameData,
         private readonly authoritativePlanet: PlanetType,
-        controlEvents: Observable<ControlEvent>,
-    ) {
-        super(gameData, controlEvents, {
-            title: authoritativePlanet.name || 'Spaceport',
-            size: 'xl',
-            testId: 'spaceport',
-        });
+        controlEvents: Observable<ControlEvent>) {
+        super(gameData, "nova:8500", controlEvents);
         this.id = authoritativePlanet.id;
         this.container.label = 'Spaceport';
 
-        this.ncbRuntime = new NcbRuntime(gameData);
-        this.outfitter = new Outfitter(gameData, controlEvents);
-        this.shipyard = new Shipyard(gameData, controlEvents);
-        this.landingNoticeDialog = new LandingNoticeDialog(gameData, controlEvents);
-        this.missionOfferDialog = new MissionOfferDialog(gameData, controlEvents);
-        this.shipInfo = new ShipInfo(gameData, controlEvents);
-        this.missionInfo = new MissionInfo(gameData, controlEvents);
-        this.missionInfo.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
-
-        const showMissionInfo = async (from?: MissionBoard) => {
-            if (this.combatBusy || !this.readyToDepart || this.missionInfoOpen || (!from && this.subDialogOpen)) return;
-            this.missionInfoOpen = true;
-            if (!from) this.subDialogOpen = true;
-            this.controls.unbind();
-            from?.suspendControls();
-            try {
-                await this.missionInfo.show(this.input);
-            } catch (error) {
-                reportDialogFailure('mission log', error);
-            } finally {
-                this.missionInfoOpen = false;
-                if (!from) this.subDialogOpen = false;
-                if (this.container.visible) {
-                    if (from) {
-                        from.resumeControls();
-                    } else {
-                        this.controls.bind();
-                    }
-                }
-                this.onUpdateShip?.(this.input);
-                this.refreshHeaderAndRecharge();
-            }
+        const buttons = {
+            // Positions come from the metal strip measured on PICT 8500;
+            // the column is re-laid out per stellar in updateServiceButtons.
+            outfitter: new Button(
+                gameData, "Outfitter", SPACEPORT_LAYOUT.buttons.right.width,
+                buttonSlot('right', 1)),
+            shipyard: new Button(
+                gameData, "Shipyard", SPACEPORT_LAYOUT.buttons.right.width,
+                buttonSlot('right', 0)),
+            missionBBS: new Button(
+                gameData, "Mission BBS", SPACEPORT_LAYOUT.buttons.left.width,
+                buttonSlot('left', 1)),
+            bar: new Button(
+                gameData, "Bar", SPACEPORT_LAYOUT.buttons.left.width,
+                buttonSlot('left', 0)),
+            tradeCenter: new Button(
+                gameData, "Trade Center",
+                SPACEPORT_LAYOUT.buttons.left.width,
+                buttonSlot('left', 2)),
+            // STR# 150 string 6. Retail sells fuel by the jump on landing.
+            recharge: new Button(
+                gameData, "Recharge", SPACEPORT_LAYOUT.buttons.right.width,
+                buttonSlot('right', 2)),
+            leave: new Button(
+                gameData, "Leave", SPACEPORT_LAYOUT.buttons.right.width, {
+                x: SPACEPORT_LAYOUT.buttons.right.x,
+                y: SPACEPORT_LAYOUT.buttons.leaveY,
+            })
+        };
+        this.serviceButtons = {
+            shipyard: buttons.shipyard,
+            outfitter: buttons.outfitter,
+            tradeCenter: buttons.tradeCenter,
+            bar: buttons.bar,
+            missionBBS: buttons.missionBBS,
+            recharge: buttons.recharge,
         };
 
-        this.missionBbs = new MissionBbs(
-            gameData, this.id, controlEvents,
-            () => showMissionInfo(this.missionBbs));
-        this.missionBbs.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
+        buttons.recharge.click.subscribe(() => this.recharge());
+        buttons.leave.click.subscribe(this.done.bind(this));
 
-        this.bar = new Bar(
-            gameData, this.id, controlEvents,
-            () => showMissionInfo(this.bar));
-        this.bar.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
-
-        this.tradeCenter = new TradeCenter(gameData, this.id, controlEvents);
-        this.tradeCenter.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
-
+        this.outfitter = new Outfitter(gameData, controlEvents);
         const showOutfitter = async () => {
-            if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
-            if (!this.data || !hasSpaceportService(this.data, 'outfitter')) {
+            if (this.combatBusy) return;
+            if (!this.data || !hasSpaceportService(this.data, "outfitter")) {
                 return;
             }
-            this.subDialogOpen = true;
             this.controls.unbind();
+            await this.presentServiceMissionOffers(
+                MissionOfferLocation.Outfit, this.outfitter.container);
+            this.setActiveDialog(this.outfitter.container);
+            const outfits = this.input.components.get(OutfitsStateComponent) ?? new Map();
+            const playerState = this.input.components.get(PlayerStateComponent);
             try {
-                await this.presentServiceMissionOffers(MissionOfferLocation.Outfit);
-                if (!this.container.visible) return;
-                const outfits = this.input.components.get(OutfitsStateComponent) ?? new Map();
-                const playerState = this.input.components.get(PlayerStateComponent);
                 this.outfitter.setPlayerState(playerState);
                 this.outfitter.setShipEntity(this.input);
-                this.outfitter.setShipData(this.input.components.get(ShipDataComponent));
+                this.outfitter.setShipData(
+                    this.input.components.get(ShipDataComponent));
                 this.outfitter.onUpdateOutfits = (newOutfits) => {
                     this.input.components.set(OutfitsStateComponent, newOutfits);
                     if (playerState) {
@@ -193,33 +222,36 @@ export class Spaceport extends DomModal<Entity> {
                 const newOutfits = await this.outfitter.show(outfits);
                 this.input.components.set(OutfitsStateComponent, newOutfits);
                 if (playerState) {
-                    this.input.components.set(PlayerStateComponent, playerState);
+                    this.input.components.set(
+                        PlayerStateComponent, playerState);
                 }
+                // Delete these so they are re-created with the new outfits.
+                // TODO: Find a better way to do this.
                 this.input.components.delete(WeaponsStateComponent);
                 this.input.components.delete(ShipPhysicsComponent);
             } catch (error) {
                 reportDialogFailure('outfitter', error);
             } finally {
                 this.outfitter.onUpdateOutfits = undefined;
-                this.subDialogOpen = false;
-                if (this.container.visible) {
-                    this.controls.bind();
-                }
+                this.setActiveDialog();
+                this.controls.bind();
                 this.onUpdateShip?.(this.input);
-                this.refreshHeaderAndRecharge();
             }
         };
+        buttons.outfitter.click.subscribe(showOutfitter);
+
+        this.shipyard = new Shipyard(gameData, controlEvents);
 
         const showShipyard = async () => {
-            if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
-            if (!this.data || !hasSpaceportService(this.data, 'shipyard')) {
+            if (this.combatBusy) return;
+            if (!this.data || !hasSpaceportService(this.data, "shipyard")) {
                 return;
             }
-            this.subDialogOpen = true;
             this.controls.unbind();
+            await this.presentServiceMissionOffers(
+                MissionOfferLocation.Shipyard, this.shipyard.container);
+            this.setActiveDialog(this.shipyard.container);
             try {
-                await this.presentServiceMissionOffers(MissionOfferLocation.Shipyard);
-                if (!this.container.visible) return;
                 this.shipyard.setPlayerState(
                     this.input.components.get(PlayerStateComponent));
                 const previousInput = this.input;
@@ -230,6 +262,8 @@ export class Spaceport extends DomModal<Entity> {
                 );
                 const newInput = await this.shipyard.show(this.input);
                 if (newInput !== this.input) {
+                    // Construct a fake system and run providers so that outfits of the new
+                    // ship are provided.
                     const shipBuildWorld = new World('outfit builder');
                     shipBuildWorld.resources.set(GameDataResource, gameData);
                     shipBuildWorld.resources.set(SystemIdResource, 'nova:128');
@@ -267,106 +301,138 @@ export class Spaceport extends DomModal<Entity> {
             } catch (error) {
                 reportDialogFailure('shipyard', error);
             } finally {
-                this.subDialogOpen = false;
-                if (this.container.visible) {
+                this.setActiveDialog();
+                this.controls.bind();
+                this.onUpdateShip?.(this.input);
+            }
+        };
+        buttons.shipyard.click.subscribe(showShipyard);
+
+        this.missionInfo = new MissionInfo(gameData, controlEvents);
+        this.landingNoticeDialog = new LandingNoticeDialog(gameData, controlEvents);
+        this.ncbRuntime = new NcbRuntime(gameData);
+        this.missionOfferDialog = new MissionOfferDialog(gameData, controlEvents);
+        /**
+         * `from` is the board the mission log was opened from, so control and
+         * visibility return to that board rather than always to the mission
+         * computer. Getting this wrong leaves the bar's pending show() behind
+         * a hidden container, which cannot then be closed.
+         */
+        const showMissionInfo = async (from?: MissionBoard) => {
+            if (this.combatBusy) return;
+            this.controls.unbind();
+            from?.suspendControls();
+            this.setActiveDialog(this.missionInfo.container);
+            try {
+                await this.missionInfo.show(this.input);
+            } catch (error) {
+                reportDialogFailure('mission log', error);
+            } finally {
+                if (from) {
+                    this.setActiveDialog(from.container);
+                    from.resumeControls();
+                } else {
+                    this.setActiveDialog();
                     this.controls.bind();
                 }
                 this.onUpdateShip?.(this.input);
-                this.refreshHeaderAndRecharge();
             }
         };
+        this.missionBbs = new MissionBbs(
+            gameData, this.id, controlEvents,
+            () => showMissionInfo(this.missionBbs));
+        this.missionBbs.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
+        this.bar = new Bar(
+            gameData, this.id, controlEvents, () => showMissionInfo(this.bar));
+        this.bar.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
+        this.tradeCenter = new TradeCenter(gameData, this.id, controlEvents);
+        this.tradeCenter.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
+        this.missionInfo = new MissionInfo(gameData, controlEvents);
+        this.missionInfo.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
+        this.dialogContainers.add(this.outfitter.container);
+        this.dialogContainers.add(this.shipyard.container);
+        this.dialogContainers.add(this.missionBbs.container);
+        this.dialogContainers.add(this.bar.container);
+        this.dialogContainers.add(this.tradeCenter.container);
+        this.dialogContainers.add(this.missionInfo.container);
+        this.dialogContainers.add(this.landingNoticeDialog.container);
+        this.dialogContainers.add(this.missionOfferDialog.container);
 
         const showMissionBbs = async () => {
-            if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
-            this.subDialogOpen = true;
+            if (this.combatBusy) return;
             this.controls.unbind();
+            this.setActiveDialog(this.missionBbs.container);
             try {
                 await this.missionBbs.show(this.input);
             } catch (error) {
                 reportDialogFailure('mission BBS', error);
             } finally {
-                this.subDialogOpen = false;
-                if (this.container.visible) {
-                    this.controls.bind();
-                }
+                this.setActiveDialog();
+                this.controls.bind();
                 this.onUpdateShip?.(this.input);
-                this.refreshHeaderAndRecharge();
             }
         };
-
         const showBar = async () => {
-            if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
-            if (!this.data || !hasSpaceportService(this.data, 'bar')) {
+            if (this.combatBusy) return;
+            if (!this.data || !hasSpaceportService(this.data, "bar")) {
                 return;
             }
-            this.subDialogOpen = true;
             this.controls.unbind();
+            await this.presentServiceMissionOffers(
+                MissionOfferLocation.Bar, this.bar.container);
+            this.setActiveDialog(this.bar.container);
             try {
-                await this.presentServiceMissionOffers(MissionOfferLocation.Bar);
-                if (!this.container.visible) return;
                 await this.bar.show(this.input);
             } catch (error) {
                 reportDialogFailure('bar', error);
             } finally {
-                this.subDialogOpen = false;
-                if (this.container.visible) {
-                    this.controls.bind();
-                }
+                this.setActiveDialog();
+                this.controls.bind();
                 this.onUpdateShip?.(this.input);
-                this.refreshHeaderAndRecharge();
             }
         };
-
         const showTradeCenter = async () => {
-            if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
+            if (this.combatBusy) return;
             if (!this.data || !this.tradeCenterAvailable) {
                 return;
             }
-            this.subDialogOpen = true;
             this.controls.unbind();
+            await this.presentServiceMissionOffers(
+                MissionOfferLocation.Trading, this.tradeCenter.container);
+            this.setActiveDialog(this.tradeCenter.container);
             try {
-                await this.presentServiceMissionOffers(MissionOfferLocation.Trading);
-                if (!this.container.visible) return;
                 await this.tradeCenter.show(this.input);
             } catch (error) {
                 reportDialogFailure('trade center', error);
             } finally {
-                this.subDialogOpen = false;
-                if (this.container.visible) {
-                    this.controls.bind();
-                }
+                this.setActiveDialog();
+                this.controls.bind();
                 this.onUpdateShip?.(this.input);
-                this.refreshHeaderAndRecharge();
             }
         };
+        buttons.missionBBS.click.subscribe(showMissionBbs);
+        buttons.bar.click.subscribe(showBar);
+        buttons.tradeCenter.click.subscribe(showTradeCenter);
+        this.addButtons(buttons);
 
+        this.shipInfo = new ShipInfo(gameData, controlEvents);
+        this.dialogContainers.add(this.shipInfo.container);
         const showShipInfo = async () => {
-            if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
-            this.subDialogOpen = true;
+            if (this.combatBusy) return;
             this.controls.unbind();
+            this.setActiveDialog(this.shipInfo.container);
             try {
                 this.shipInfo.setSystemName(this.data?.name);
                 await this.shipInfo.show(this.input);
             } catch (error) {
                 reportDialogFailure('ship info', error);
             } finally {
-                this.subDialogOpen = false;
-                if (this.container.visible) {
-                    this.controls.bind();
-                }
+                this.setActiveDialog();
+                this.controls.bind();
             }
         };
 
-        this.buildSpaceportDom({
-            showBar,
-            showMissionBbs,
-            showTradeCenter,
-            showShipyard,
-            showOutfitter,
-            showShipInfo,
-            showMissionInfo: () => showMissionInfo(),
-        });
-
+        this.addButtons(buttons);
         this.updateServiceButtons(this.authoritativePlanet as unknown as PlanetData);
 
         this.controls = new MenuControls(controlEvents, {
@@ -377,164 +443,95 @@ export class Spaceport extends DomModal<Entity> {
             bar: showBar,
             tradeCenter: showTradeCenter,
             missions: () => showMissionInfo(),
-            depart: () => void this.done(),
+            depart: this.done.bind(this),
         });
-    }
-
-    private setReadyToDepart(ready: boolean): void {
-        this.readyToDepart = ready;
-        if (this.leaveBtn) {
-            this.leaveBtn.disabled = !ready;
-        }
-    }
-
-    private buildSpaceportDom(actions: {
-        showBar: () => Promise<void>;
-        showMissionBbs: () => Promise<void>;
-        showTradeCenter: () => Promise<void>;
-        showShipyard: () => Promise<void>;
-        showOutfitter: () => Promise<void>;
-        showShipInfo: () => Promise<void>;
-        showMissionInfo: () => Promise<void>;
-    }): void {
-        if (!this.bodyEl || !this.footerEl) return;
-
-        this.landscapeSlotEl = el('div');
-        const barBtn = makeUiButton('Bar', {
-            testId: 'spaceport-bar',
-            onClick: () => void actions.showBar(),
-        });
-        const bbsBtn = makeUiButton('Mission BBS', {
-            testId: 'spaceport-bbs',
-            onClick: () => void actions.showMissionBbs(),
-        });
-        const tradeBtn = makeUiButton('Trade Center', {
-            testId: 'spaceport-trade',
-            onClick: () => void actions.showTradeCenter(),
-        });
-        const shipyardBtn = makeUiButton('Shipyard', {
-            testId: 'spaceport-shipyard',
-            onClick: () => void actions.showShipyard(),
-        });
-        const outfitterBtn = makeUiButton('Outfitter', {
-            testId: 'spaceport-outfitter',
-            onClick: () => void actions.showOutfitter(),
-        });
-        const rechargeBtn = makeUiButton('Recharge', {
-            testId: 'spaceport-recharge',
-            onClick: () => void this.recharge(),
-        });
-        this.serviceButtons = {
-            bar: barBtn,
-            missionBBS: bbsBtn,
-            tradeCenter: tradeBtn,
-            shipyard: shipyardBtn,
-            outfitter: outfitterBtn,
-            recharge: rechargeBtn,
-        };
-
-        this.descEl = el('pre', { className: 'nova-ui-field nova-ui-pre nova-ui-spaceport-desc nova-ui-scroll' });
-
-        const leftCol = el('div', { className: 'nova-ui-service-col' },
-            barBtn, bbsBtn, tradeBtn,
-        );
-        const rightCol = el('div', { className: 'nova-ui-service-col' },
-            shipyardBtn, outfitterBtn, rechargeBtn,
-        );
-        const hubGrid = el('div', { className: 'nova-ui-spaceport-grid' },
-            leftCol,
-            this.descEl,
-            rightCol,
-        );
-        this.bodyEl.append(this.landscapeSlotEl, hubGrid);
-
-        const pilotBtn = makeUiButton('Pilot Status', {
-            variant: 'secondary',
-            testId: 'spaceport-pilot-info',
-            onClick: () => void actions.showShipInfo(),
-        });
-        const logBtn = makeUiButton('Active Missions', {
-            variant: 'secondary',
-            testId: 'spaceport-mission-log',
-            onClick: () => void actions.showMissionInfo(),
-        });
-        const leaveBtn = makeUiButton('Leave Spaceport', {
-            testId: 'spaceport-leave',
-            disabled: !this.readyToDepart,
-            onClick: () => void this.done(),
-        });
-        leaveBtn.dataset.autofocus = 'true';
-        this.leaveBtn = leaveBtn;
-
-        this.footerEl.append(
-            pilotBtn,
-            logBtn,
-            el('div', { className: 'nova-ui-footer-spacer' }),
-            leaveBtn,
-        );
     }
 
     get resolvedPlanetData(): PlanetData | undefined {
         return this.data;
     }
 
-    private setRechargeNotice(text: string): void {
-        this.rechargeNoticeText = text;
-        this.setStatus(text);
-    }
-
-    private refreshHeaderAndRecharge(): void {
-        const state = this.input?.components.get(PlayerStateComponent);
-        if (state) {
-            const cap = this.input?.components.get(ShipDataComponent)?.fuelCapacity ?? 0;
-            const fuelStr = cap > 0 ? ` · Fuel ${Math.round(state.fuel ?? 0)}/${cap}` : '';
-            this.setHeaderMeta(`${Math.floor(state.credits).toLocaleString()} cr${fuelStr}`);
-        }
-        this.updateRechargeState();
-    }
-
+    /**
+     * Retail omits unavailable services independently in each metal strip, so
+     * a missing button only closes the gap in its own column.
+     */
     private updateServiceButtons(data: PlanetData) {
         const buttons = this.serviceButtons;
-        if (!buttons) return;
+        if (!buttons) {
+            return;
+        }
         const available = SPACEPORT_SERVICES.filter(service => {
-            if (service === 'missionBBS'
+            if (service === "missionBBS"
                 && isConquestMode(this.input?.components.get(PlayerStateComponent))) {
                 return false;
             }
-            if (service === 'tradeCenter') {
+            if (service === "tradeCenter") {
                 return this.tradeCenterAvailable;
             }
-            if (service === 'recharge') {
+            if (service === "recharge") {
                 return refuelsOnLanding(data);
             }
             return hasSpaceportService(data, SERVICE_FLAG[service]);
         });
         const availableSet = new Set(available);
-        for (const service of SPACEPORT_SERVICES) {
-            setElementVisible(buttons[service], availableSet.has(service));
-        }
+        const columns = {
+            left: spaceportButtonColumn<SpaceportService>(
+                SPACEPORT_SERVICE_COLUMNS.left.filter(
+                    service => availableSet.has(service))),
+            right: spaceportButtonColumn<SpaceportService>(
+                SPACEPORT_SERVICE_COLUMNS.right.filter(
+                    service => availableSet.has(service))),
+        };
         this.updateRechargeState();
+        for (const service of SPACEPORT_SERVICES) {
+            const column = SERVICE_COLUMN[service];
+            const y = columns[column].get(service);
+            buttons[service].container.visible = y !== undefined;
+            if (y !== undefined) {
+                buttons[service].container.position.set(
+                    SPACEPORT_LAYOUT.buttons[column].x, y);
+            }
+        }
     }
 
+    /**
+     * A pilot with a full tank, or without the price of a single jump, has
+     * nothing to buy here. Greying the button is also the only confirmation
+     * that a recharge succeeded while the status bar is hidden behind the
+     * landing screen.
+     */
     private updateRechargeState(ship?: Entity): void {
         const button = this.serviceButtons?.recharge;
+        // build() runs before anyone has landed, so there is no ship to read.
         const landed = ship ?? this.input;
-        if (!button || !landed) return;
+        if (!button || !landed) {
+            return;
+        }
         const state = landed.components.get(PlayerStateComponent);
-        const capacity = landed.components.get(ShipDataComponent)?.fuelCapacity ?? 0;
+        const capacity = landed.components
+            .get(ShipDataComponent)?.fuelCapacity ?? 0;
         const affordable = (state?.credits ?? 0) >= FUEL_PRICE_PER_JUMP;
         const missing = capacity - (state?.fuel ?? 0) > 0;
-        button.disabled = !(missing && affordable);
+        button.state = missing && affordable ? 'normal' : 'grey';
     }
 
+    /**
+     * The Auto-recharger buys the recharge for the pilot on landing.
+     *
+     * Retail prices it at 5,000 credits and the Bible lists it as ModType 19,
+     * "auto-refueller", whose ModVal is "ignored". It saves the trip to the
+     * button rather than making the fuel any cheaper.
+     */
     private async autoRecharge(ship: Entity): Promise<void> {
         const outfits = ship.components.get(OutfitsStateComponent);
-        if (!outfits?.size) return;
+        if (!outfits?.size) {
+            return;
+        }
         for (const id of outfits.keys()) {
             try {
                 const outfit = await this.gameData.data.Outfit.get(id);
                 if (outfit.isAutoRecharger) {
-                    await this.performRecharge(ship, 'Auto-recharger');
+                    await this.recharge(ship, 'Auto-recharger');
                     return;
                 }
             } catch {
@@ -543,21 +540,26 @@ export class Spaceport extends DomModal<Entity> {
         }
     }
 
+    /**
+     * Buy fuel by the jump.
+     *
+     * The pilot leaves with as many whole jumps as their credits stretch to,
+     * and a pilot who cannot afford one is simply left as they were.
+     */
     private async recharge(ship: Entity = this.input, buyer = 'Recharged'): Promise<void> {
-        if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
-        await this.performRecharge(ship, buyer);
-    }
-
-    private async performRecharge(ship: Entity, buyer: string): Promise<void> {
         if (this.combatBusy) return;
         const state = ship.components.get(PlayerStateComponent);
-        const capacity = ship.components.get(ShipDataComponent)?.fuelCapacity ?? 0;
-        if (!state || capacity <= 0 || !this.data || !refuelsOnLanding(this.data)) {
+        const capacity = ship.components
+            .get(ShipDataComponent)?.fuelCapacity ?? 0;
+        if (!state || capacity <= 0 || !this.data
+            || !refuelsOnLanding(this.data)) {
             return;
         }
         const spent = state.credits;
         const result = buyFuel(state.fuel ?? 0, capacity, state.credits);
-        if (result.purchased <= 0) return;
+        if (result.purchased <= 0) {
+            return;
+        }
         if (state.combatResources) {
             this.combatBusy = true;
             try {
@@ -571,17 +573,20 @@ export class Spaceport extends DomModal<Entity> {
             state.credits = result.credits;
         }
         this.onUpdateShip?.(ship);
-        this.setRechargeNotice(
-            `${buyer} ${result.purchased} jump${result.purchased === 1 ? '' : 's'} for ${(spent - result.credits).toLocaleString()} cr.`,
-        );
-        this.refreshHeaderAndRecharge();
+        this.rechargeNotice.text = `${buyer} ${result.purchased} jump${
+            result.purchased === 1 ? '' : 's'} for ${
+            (spent - result.credits).toLocaleString()} cr.`;
+        this.updateRechargeState();
     }
 
     private async presentServiceMissionOffers(
         location: MissionOfferLocation,
+        returnToDialog?: PIXI.Container,
     ): Promise<void> {
         const currentState = this.input?.components.get(PlayerStateComponent);
-        if (isConquestMode(currentState)) return;
+        if (isConquestMode(currentState)) {
+            return;
+        }
         try {
             const { offers, destinationOptions } = await getConcourseMissionOffers(
                 this.gameData, this.input, this.id, location);
@@ -591,6 +596,9 @@ export class Spaceport extends DomModal<Entity> {
                 this.controls.unbind();
                 for (const offer of offers) {
                     if (!this.container.visible) break;
+                    this.setActiveDialog(this.missionOfferDialog.container);
+                    // Bible mïsn Flags 0x0004: "Can't refuse the mission."
+                    // (0x0100 is the green map arrow, set on 267 retail missions.)
                     const canRefuse = (offer.mission.flags & 0x0004) === 0;
                     const prompt = await this.missionOfferDialog.show({
                         mission: offer.mission,
@@ -610,6 +618,8 @@ export class Spaceport extends DomModal<Entity> {
                             ncb,
                         });
                     } else {
+                        // OnRefuse carries story branches too, e.g. the
+                        // tutorial's "b9215 S758" and Polaris43a's S880 S881.
                         refuseMission(state, offer.mission, undefined, ncb);
                     }
                     await startPendingNcbMissions(this.gameData, state, {
@@ -619,14 +629,46 @@ export class Spaceport extends DomModal<Entity> {
                     if (ncb.outfits) {
                         this.input.components.set(OutfitsStateComponent, ncb.outfits);
                     }
-                    this.input.components.set(PlayerStateComponent, state);
+                    this.input.components.set(PlayerStateComponent, { ...state });
                     this.onUpdateShip?.(this.input);
                 }
+                this.setActiveDialog(returnToDialog);
+                this.controls.bind();
                 this.onUpdateShip?.(this.input);
-                this.refreshHeaderAndRecharge();
             }
         } catch (error) {
             reportDialogFailure(`service mission offers (${location})`, error);
+        }
+    }
+
+    private setActiveDialog(active?: PIXI.Container) {
+        const isModal = active === this.missionOfferDialog.container
+            || active === this.landingNoticeDialog.container;
+
+        this.modalDimmer.visible = isModal;
+        if (isModal) {
+            this.modalOpenedAt = Date.now();
+        }
+        const baseFrame = this.container.children[0];
+        const landscape = this.container.children[1];
+
+        for (const child of this.container.children) {
+            if (child === this.modalDimmer) {
+                continue;
+            }
+            if (child === baseFrame || child === landscape) {
+                child.visible = isModal || active === undefined;
+            } else if (this.dialogContainers.has(child as PIXI.Container)) {
+                child.visible = child === active;
+            } else {
+                child.visible = active === undefined;
+            }
+        }
+        if (active === undefined) {
+            const planetData = this.data ?? (this.authoritativePlanet as unknown as PlanetData);
+            if (planetData) {
+                this.updateServiceButtons(planetData);
+            }
         }
     }
 
@@ -641,26 +683,91 @@ export class Spaceport extends DomModal<Entity> {
             this.landingNoticeDialog.buildPromise,
         ]);
         const localData = await this.gameData.data.Planet.get(this.id);
-        const data = resolveSpaceportPlanetData(localData, this.authoritativePlanet);
+        const data = resolveSpaceportPlanetData(
+            localData, this.authoritativePlanet);
         this.data = data;
         this.outfitter.setPlanetData(data);
         this.shipyard.setPlanetData(data);
+        // Eleven retail jünk routes run through stellars that never set the
+        // commodity flag, so the exchange has to open for them too.
         this.tradeCenterAvailable =
-            hasSpaceportService(data, 'commodity')
+            hasSpaceportService(data, "commodity")
             || await this.tradeCenter.hasJunkTradeLocation();
         this.updateServiceButtons(data);
+        const title = new PIXI.Text({ text: data.name, style: this.font.title });
+        title.position.x = -24;
+        title.position.y = 39;
+        this.container.addChild(title);
 
-        this.setTitle(data.name || 'Spaceport');
-        if (this.descEl) {
-            this.descEl.textContent = data.landingDesc || 'Spaceport docking bay.';
+        const desc = new PIXI.Text({ text: data.landingDesc, style: this.font.desc });
+        desc.position.x = -149;
+        desc.position.y = 70;
+        this.container.addChild(desc);
+
+        let spaceportLandscape: PIXI.Container | PIXI.Sprite;
+        if (data.hasCustomLandingPict) {
+            spaceportLandscape = this.gameData.spriteFromPict(data.landingPict);
         }
-        if (this.landscapeSlotEl) {
-            this.landscapeSlotEl.replaceChildren();
-            if (data.hasCustomLandingPict && data.landingPict) {
-                const img = makeArtImage(data.landingPict, data.name, 'nova-ui-landscape');
-                if (img) this.landscapeSlotEl.append(img);
+        else {
+            const standardLandscape = new PIXI.Container();
+            const background = new PIXI.Graphics();
+            background.rect(0, 0, LANDSCAPE_WIDTH, LANDSCAPE_HEIGHT).fill(0x000000);
+            standardLandscape.addChild(background);
+
+            try {
+                const planetGraphic = new AnimationGraphic({
+                    gameData: this.gameData,
+                    animation: data.animation,
+                });
+                await planetGraphic.buildPromise;
+                planetGraphic.progress = 0;
+                const graphicWidth = planetGraphic.size.x || 100;
+                const graphicHeight = planetGraphic.size.y || 100;
+                const scale = Math.min(
+                    LANDSCAPE_WIDTH * 0.85 / graphicWidth,
+                    LANDSCAPE_HEIGHT * 0.85 / graphicHeight,
+                    3,
+                );
+                planetGraphic.container.position.set(
+                    LANDSCAPE_WIDTH / 2, LANDSCAPE_HEIGHT / 2);
+                planetGraphic.container.scale.set(Number.isFinite(scale) && scale > 0 ? scale : 1);
+                standardLandscape.addChild(planetGraphic.container);
+            } catch (error) {
+                console.warn('Failed to load standard landscape planet graphic', error);
             }
+            spaceportLandscape = standardLandscape;
         }
+        spaceportLandscape.position.x = LANDSCAPE_X;
+        spaceportLandscape.position.y = LANDSCAPE_Y;
+        // The landing landscape is an opaque 612x285 retail PICT. Keep it
+        // immediately above the Spaceport frame and below every control.
+        this.container.addChildAt(spaceportLandscape, 1);
+        this.container.addChild(this.outfitter.container);
+        this.container.addChild(this.shipyard.container);
+        this.container.addChild(this.missionBbs.container);
+        this.container.addChild(this.bar.container);
+        this.container.addChild(this.tradeCenter.container);
+        this.container.addChild(this.missionInfo.container);
+        this.container.addChild(this.shipInfo.container);
+        this.modalDimmer.rect(-309, -258.5, 618, 517).fill({ color: 0x000000, alpha: 0.5 });
+        this.modalDimmer.visible = false;
+        this.modalDimmer.eventMode = 'static';
+        this.modalDimmer.cursor = 'default';
+        this.modalDimmer.on('click', () => {
+            if (Date.now() - this.modalOpenedAt < 500) {
+                return;
+            }
+            if (this.landingNoticeDialog.container.visible) {
+                this.landingNoticeDialog.getButton('ok')?.click.next(undefined);
+            }
+        });
+        this.container.addChild(this.modalDimmer);
+        this.container.addChild(this.landingNoticeDialog.container);
+        this.container.addChild(this.missionOfferDialog.container);
+        this.missionNotice.position.set(-210, 145);
+        this.container.addChild(this.missionNotice);
+        this.rechargeNotice.position.set(-210, 175);
+        this.container.addChild(this.rechargeNotice);
     }
 
     async authorizeLanding(input: Entity): Promise<void> {
@@ -674,7 +781,7 @@ export class Spaceport extends DomModal<Entity> {
                     const cloak = input.components.get(CloakStateComponent);
                     const isCloaked = Boolean(cloak?.cloaked);
                     if (isCloaked) {
-                        this.setRechargeNotice('Cloaked: bypassed orbital customs scan.');
+                        this.rechargeNotice.text = 'Cloaked: bypassed orbital customs scan.';
                     } else {
                         const fine = Math.min(combatState.credits, Math.abs(standing) * 1000 + 1500);
                         if (combatState.credits >= fine) {
@@ -682,7 +789,7 @@ export class Spaceport extends DomModal<Entity> {
                             if (combatState.legalRecords) {
                                 combatState.legalRecords[govtKey] = 0;
                             }
-                            this.setRechargeNotice(`Docked after settling ${fine.toLocaleString()} cr port security fine.`);
+                            this.rechargeNotice.text = `Docked after settling ${fine.toLocaleString()} cr port security fine.`;
                         } else {
                             throw new Error(`Docking clearance denied: outstanding criminal bounty (${Math.abs(standing)}) and insufficient funds to settle fine.`);
                         }
@@ -700,16 +807,10 @@ export class Spaceport extends DomModal<Entity> {
     }
 
     cancelLandingPresentation(): void {
-        this.setReadyToDepart(false);
-        this.subDialogOpen = false;
-        this.missionInfoOpen = false;
         this.container.visible = false;
         this.suspendControls();
-        this.bar.cancelSubDialogs();
-        this.shipyard.cancelSubDialogs();
         for (const dialog of [this.outfitter, this.shipyard, this.missionBbs, this.bar,
             this.tradeCenter, this.missionInfo, this.shipInfo, this.landingNoticeDialog, this.missionOfferDialog]) {
-            dialog.container.visible = false;
             dialog.suspendControls();
         }
     }
@@ -721,20 +822,25 @@ export class Spaceport extends DomModal<Entity> {
     ): Promise<Entity> {
         if (!authorized) await this.authorizeLanding(input);
         await this.buildPromise;
+        // Everything below (auto-recharge, concourse offers, service buttons)
+        // reads this.input; Menu.show() would only set it at the very end.
         this.setInput(input);
-        this.setReadyToDepart(false);
         this.container.visible = true;
 
         try {
-            if (!this.rechargeNoticeText) {
-                this.setRechargeNotice('');
-            }
-            if (this.data) {
-                this.updateServiceButtons(this.data);
-            }
+            this.rechargeNotice.text = '';
+            // Retail's Auto-recharger buys the recharge on landing, so this
+            // belongs to a landing and not to building the screen: build() runs
+            // when the planet loads, when there is no ship to refuel.
             await this.autoRecharge(input);
-            this.refreshHeaderAndRecharge();
+            this.updateRechargeState(input);
             this.onUpdateShip?.(input);
+            // A dialog left active by a previous landing would keep the landing
+            // artwork and buttons hidden, which reads as a black screen on
+            // reload. Start every landing on the landing screen itself.
+            this.setActiveDialog();
+            this.controls.bind();
+            this.missionNotice.text = '';
 
             const allLandingNotices = [...landingNotices];
             const landedState = input.components.get(PlayerStateComponent);
@@ -754,48 +860,28 @@ export class Spaceport extends DomModal<Entity> {
 
             if (allLandingNotices.length > 0) {
                 this.controls.unbind();
-                this.subDialogOpen = true;
-                try {
-                    for (const notice of allLandingNotices) {
-                        if (!this.container.visible) break;
-                        try {
-                            await this.landingNoticeDialog.show(notice);
-                        } catch (error) {
-                            reportDialogFailure('landing notice', error);
-                        }
+                for (const notice of allLandingNotices) {
+                    this.setActiveDialog(this.landingNoticeDialog.container);
+                    try {
+                        await this.landingNoticeDialog.show(notice);
+                    } catch (error) {
+                        reportDialogFailure('landing notice', error);
                     }
-                } finally {
-                    this.subDialogOpen = false;
                 }
+                this.setActiveDialog();
+                this.controls.bind();
             }
 
-            if (!this.container.visible) {
-                return input;
-            }
-
-            this.subDialogOpen = true;
-            try {
-                await this.presentServiceMissionOffers(MissionOfferLocation.MainSpaceport);
-            } finally {
-                this.subDialogOpen = false;
-            }
-
-            if (!this.container.visible) {
-                return input;
-            }
+            // Check for concourse storyline offers (availLoc = 3) asynchronously so spaceport opens immediately
+            void this.presentServiceMissionOffers(MissionOfferLocation.MainSpaceport);
 
             this.startAmbientSound();
-            this.setReadyToDepart(true);
             return await super.show(input);
         } catch (error) {
             this.container.visible = false;
             this.controls.unbind();
             throw error;
         } finally {
-            this.setReadyToDepart(false);
-            this.subDialogOpen = false;
-            this.missionInfoOpen = false;
-            this.rechargeNoticeText = '';
             this.stopAmbientSound();
         }
     }
@@ -810,7 +896,9 @@ export class Spaceport extends DomModal<Entity> {
         }).catch(() => undefined);
     }
 
+    /** Loop the stellar's CustSndID landscape sound while landed. */
     private startAmbientSound(): void {
+        // Retail "Menu button start" (snd 602) as the spaceport opens.
         this.playOnce(SPACEPORT_OPEN_SOUND_ID);
         this.opened = true;
         const id = this.data?.ambientSound;
@@ -826,6 +914,7 @@ export class Spaceport extends DomModal<Entity> {
     private stopAmbientSound(): void {
         this.ambientGeneration++;
         if (this.opened) {
+            // Retail "Menu button end" (snd 603) on leaving the spaceport.
             this.playOnce(SPACEPORT_CLOSE_SOUND_ID);
             this.opened = false;
         }
@@ -834,7 +923,7 @@ export class Spaceport extends DomModal<Entity> {
     }
 
     protected override async done() {
-        if (this.combatBusy || !this.readyToDepart || this.subDialogOpen) return;
+        if (this.combatBusy) return;
         const state = this.input.components.get(PlayerStateComponent);
         if (state?.combatResources) {
             this.combatBusy = true;
@@ -865,13 +954,5 @@ export class Spaceport extends DomModal<Entity> {
             }
         }
         super.done();
-    }
-
-    override dispose(): void {
-        for (const dialog of [this.outfitter, this.shipyard, this.missionBbs, this.bar,
-            this.tradeCenter, this.missionInfo, this.shipInfo, this.landingNoticeDialog, this.missionOfferDialog]) {
-            dialog.dispose();
-        }
-        super.dispose();
     }
 }

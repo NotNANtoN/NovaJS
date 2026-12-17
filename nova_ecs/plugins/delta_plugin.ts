@@ -322,7 +322,15 @@ export class DeltaMaker {
                                 encodedDelta,
                             );
                         }
-                        snapshots.set(component, cloneValue(data));
+                        if (!snapshots.has(component)) {
+                            snapshots.set(component, cloneValue(data));
+                        } else if (patches.length > 0) {
+                            try {
+                                snapshots.set(component, applyPatches(baseline, patches));
+                            } catch {
+                                snapshots.set(component, cloneValue(data));
+                            }
+                        }
                     }
                 } else {
                     // Use the full state for components we haven't seen before or which

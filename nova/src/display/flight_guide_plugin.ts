@@ -123,12 +123,11 @@ function createFlightGuideController(): FlightGuideController | undefined {
     card.style.cssText = `
         display: none;
         width: 318px;
-        background: rgba(7, 15, 26, 0.90);
+        background: rgba(7, 15, 26, 0.94);
         border: 1px solid rgba(68, 212, 255, 0.55);
         border-radius: 6px;
         padding: 10px 12px;
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.65);
-        backdrop-filter: blur(6px);
     `;
 
     const header = document.createElement('div');

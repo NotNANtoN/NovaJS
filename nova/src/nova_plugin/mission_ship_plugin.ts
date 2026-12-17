@@ -611,6 +611,9 @@ const MissionShipSpawnSystem = new AsyncSystem({
         EntityBudgetResource,
     ] as const,
     exclusive: true,
+    canSkipStep(_gameData, _systemId, platform) {
+        return platform !== 'node';
+    },
     async step(
         gameData,
         systemId,
