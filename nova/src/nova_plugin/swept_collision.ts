@@ -147,6 +147,8 @@ function circlePolygonTime(
     return best;
 }
 
+const ZERO_POINT: Point = { x: 0, y: 0 };
+
 /** Earliest translational contact in [0, 1]. Shapes are endpoint geometry;
  * displacements move them from their tick starts to those endpoints. No shape
  * is mutated or retained. Rotation/frame changes are deliberately not swept.
@@ -155,7 +157,7 @@ function circlePolygonTime(
  * projectile against where a target was, rather than where it is now.
  */
 export function sweptHullTime(a: readonly Shape[], b: readonly Shape[],
-    da: Point, db: Point, shiftA: Point = { x: 0, y: 0 }): number | undefined {
+    da: Point, db: Point, shiftA: Point = ZERO_POINT): number | undefined {
     const vx = da.x - db.x;
     const vy = da.y - db.y;
     const offsetAx = shiftA.x - da.x;

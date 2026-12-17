@@ -15,7 +15,7 @@ import { DeltaPlugin } from 'nova_ecs/plugins/delta_plugin';
 import { getDefaultBeamWeaponData, getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { CollisionHitterComponent, CollisionVulnerabilityComponent } from './collision_interaction';
 import {
-    CollisionSystem, CompositeHull, HitboxHullComponent, HurtboxHullComponent,
+    CollisionSystem, CompositeHull, createMovementStartStore, HitboxHullComponent, HurtboxHullComponent,
     MovementStartsResource, UpdateHitboxHullSystem, UpdateHurtboxHullSystem,
 } from './collisions_plugin';
 import { CreateTime } from './create_time';
@@ -42,7 +42,7 @@ function movement(x: number, y: number) {
 async function world(platform: 'node' | 'browser', localUuid = 'client-b') {
     const w = new World(`beam-blast-${platform}`);
     w.resources.set(PlatformResource, platform);
-    w.resources.set(MovementStartsResource, new Map());
+    w.resources.set(MovementStartsResource, createMovementStartStore());
     w.resources.set(TimeResource, { time: 1000, frame: 1, delta_s: 1 / 60, delta_ms: 1000 / 60 });
     w.resources.set(WeaponConstructors, new Map());
     w.resources.set(FireSubs, () => []);

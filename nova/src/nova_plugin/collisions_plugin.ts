@@ -215,9 +215,9 @@ function signedArea(points: readonly SAT.Vector[]): number {
 /**
  * Sprite-sheet hulls use image-independent y-up coordinates. SAT.js operates
  * in the screen's y-down coordinates and expects positive-winding polygons
- * for polygon/circle tests. The old hull.js parser and the Rust parser emit
- * opposite windings, so normalize after flipping y instead of blindly
- * reversing every resource.
+ * for polygon/circle tests. The old hull.js parser and the monotone-chain
+ * parser emit opposite windings, so normalize after flipping y instead of
+ * blindly reversing every resource.
  */
 export function satPolygonFromConvexHull(
     convexHull: readonly [number, number][],
@@ -272,13 +272,22 @@ type HitboxEntry = ColliderBaseEntry & {
     vulnerability: CollisionVulnerability,
 };
 
-export interface MovementStart {
-    x: number;
-    y: number;
+export interface MovementStartStore {
+    indexById: Map<string, number>;
+    coords: Float64Array;
+    count: number;
 }
 
-export const MovementStartsResource = new Resource<Map<string, MovementStart>>("MovementStartsResource");
-const spawnedMovementStarts = new WeakMap<object, MovementStart>();
+export function createMovementStartStore(): MovementStartStore {
+    return {
+        indexById: new Map(),
+        coords: new Float64Array(512),
+        count: 0,
+    };
+}
+
+export const MovementStartsResource = new Resource<MovementStartStore>("MovementStartsResource");
+const spawnedMovementStarts = new WeakMap<object, { x: number; y: number }>();
 const aabbBroadphase = new AabbBroadphase(256, 256, 4096);
 const ZERO_VEC = { x: 0, y: 0 };
 
@@ -302,17 +311,27 @@ export const CaptureCollisionMovementSystem = new System({
     ] as const), SingletonComponent] as const,
     after: [TimeSystem],
     before: [MovementSystem],
-    step(starts, time, movements) {
-        starts.clear();
+    step(store, time, movements) {
+        store.indexById.clear();
+        store.count = 0;
         // Never join separate ticks, pauses, or observer snapshot corrections.
         if (Number.isFinite(time.delta_s) && time.delta_s > 0) {
             const len = movements.length;
+            if (store.coords.length < len * 2) {
+                store.coords = new Float64Array(Math.max(len * 4, 512));
+            }
+            const coords = store.coords;
+            let count = 0;
             for (let i = 0; i < len; i++) {
                 const row = movements[i];
                 if (row[2]) continue; // skip RemoteMovementPresentation
+                store.indexById.set(row[0], count);
                 const pos = row[1].position;
-                starts.set(row[0], { x: pos.x, y: pos.y });
+                coords[count * 2] = pos.x;
+                coords[count * 2 + 1] = pos.y;
+                count++;
             }
+            store.count = count;
         }
     },
 });
@@ -428,7 +447,8 @@ export const CollisionSystem = new System({
         const hitCount = hitboxColliders.length;
         const hurtCount = hurtboxColliders.length;
         if (hitCount === 0 || hurtCount === 0) {
-            starts.clear();
+            starts.indexById.clear();
+            starts.count = 0;
             return;
         }
 
@@ -447,10 +467,10 @@ export const CollisionSystem = new System({
             if (!movement) return ZERO_VEC;
             let sx: number;
             let sy: number;
-            const start = starts.get(uuid);
-            if (start !== undefined) {
-                sx = start.x;
-                sy = start.y;
+            const startIdx = starts.indexById.get(uuid);
+            if (startIdx !== undefined) {
+                sx = starts.coords[startIdx * 2];
+                sy = starts.coords[startIdx * 2 + 1];
             } else {
                 const entity = entities.get(uuid);
                 const spawned = entity ? spawnedMovementStarts.get(entity) : undefined;
@@ -527,7 +547,8 @@ export const CollisionSystem = new System({
             };
         }
 
-        starts.clear();
+        starts.indexById.clear();
+        starts.count = 0;
 
         const pairCount = aabbBroadphase.run(hitCount, hurtCount);
         if (pairCount === 0) {
@@ -706,7 +727,7 @@ export const CollisionSystem = new System({
 export const CollisionsPlugin: Plugin = {
     name: 'CollisionsPlugin',
     build(world) {
-        world.resources.set(MovementStartsResource, new Map());
+        world.resources.set(MovementStartsResource, createMovementStartStore());
 
         world.addSystem(HitboxHullProvider);
 

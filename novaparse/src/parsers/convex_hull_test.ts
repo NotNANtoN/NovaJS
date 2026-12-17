@@ -20,6 +20,40 @@ describe('convex_hull', () => {
         ]);
     });
 
+    it('collapses 3+ collinear points (5x1 horizontal bar) to endpoints', () => {
+        const rgba = new Uint8Array(5 * 1 * 4);
+        for (let x = 0; x < 5; x++) {
+            rgba[x * 4 + 3] = 255;
+        }
+        expect([...convexHullRgba(rgba, 5, 1, 255)]).toEqual([0, 0, 4, 0]);
+        expect(convexHullPoints([
+            { x: 0, y: 0 },
+            { x: 1, y: 0 },
+            { x: 2, y: 0 },
+            { x: 3, y: 0 },
+            { x: 4, y: 0 },
+        ])).toEqual([
+            { x: 0, y: 0 },
+            { x: 4, y: 0 },
+        ]);
+    });
+
+    it('ignores non-finite coordinates cleanly', () => {
+        const hull = convexHullPoints([
+            { x: Number.NaN, y: 0 },
+            { x: 0, y: Number.POSITIVE_INFINITY },
+            { x: Number.NEGATIVE_INFINITY, y: 1 },
+            { x: 0, y: 0 },
+            { x: 2, y: 0 },
+            { x: 1, y: 2 },
+        ]);
+        expect(hull).toEqual([
+            { x: 0, y: 0 },
+            { x: 2, y: 0 },
+            { x: 1, y: 2 },
+        ]);
+    });
+
     it('extracts exact corner vertices from a solid 3x3 RGBA square', () => {
         const rgba = new Uint8Array(3 * 3 * 4);
         for (let y = 0; y < 3; y++) {

@@ -31,7 +31,7 @@ describe('spatial_kernels', () => {
         expect(pairs).toEqual([[0, 0], [0, 2], [1, 1]]);
     });
 
-    it('respects maxPairs cap and grows buffers cleanly without aliasing other kernels', () => {
+    it('respects maxPairs cap, grows geometrically, and isolates buffers between kernels', () => {
         const bp = new AabbBroadphase(2, 2, 2);
         const kernel = new InterestKernel(2, 2);
         kernel.peerCoords.set([0, 0, 100, 0]);
@@ -40,17 +40,35 @@ describe('spatial_kernels', () => {
 
         bp.hitAabbs.set([0, 0, 10, 10, 0, 0, 10, 10]);
         bp.hurtAabbs.set([0, 0, 10, 10, 0, 0, 10, 10]);
+        // 4 overlapping pairs exist, but maxPairs=2 stops early and emits the first 2
         expect(bp.run(2, 2)).toBe(2);
+        expect([bp.outPairs[0], bp.outPairs[1], bp.outPairs[2], bp.outPairs[3]])
+            .toEqual([0, 0, 0, 1]);
 
         // Running broadphase must never corrupt InterestKernel buffers (no shared memory aliasing).
         kernel.run(2, 2, 50, 60, 10000);
         expect([...kernel.outFlags.subarray(0, 4)]).toEqual([1, 1, 0, 0]);
 
-        // Growing capacity works seamlessly.
-        bp.ensureCapacity(8, 8, 64);
-        expect(bp.hitAabbs.length).toBeGreaterThanOrEqual(32);
-        expect(bp.hurtAabbs.length).toBeGreaterThanOrEqual(32);
-        expect(bp.outPairs.length).toBeGreaterThanOrEqual(128);
+        // Geometric growth: growing from 2 -> 3 allocates at least 4 slots
+        bp.ensureCapacity(3, 3, 3);
+        expect(bp.hitAabbs.length).toBe(16);
+        expect(bp.hurtAabbs.length).toBe(16);
+        expect(bp.outPairs.length).toBe(8);
+
+        kernel.ensureCapacity(3, 3);
+        expect(kernel.peerCoords.length).toBe(8);
+        expect(kernel.entCoords.length).toBe(8);
+        expect(kernel.outFlags.length).toBe(16);
+    });
+
+    it('throws RangeError when run() counts exceed allocated capacity', () => {
+        const bp = new AabbBroadphase(2, 2, 4);
+        expect(() => bp.run(3, 1)).toThrowError(RangeError);
+        expect(() => bp.run(1, 3)).toThrowError(RangeError);
+
+        const kernel = new InterestKernel(2, 3);
+        expect(() => kernel.run(3, 2, 100, 200, 10000)).toThrowError(RangeError);
+        expect(() => kernel.run(2, 4, 100, 200, 10000)).toThrowError(RangeError);
     });
 
     it('computes wrapped-torus interest matrix with hysteresis', () => {

@@ -27,6 +27,7 @@ import {
     CaptureCollisionMovementSystem,
     CollisionSystem,
     CompositeHull,
+    createMovementStartStore,
     HitboxHullComponent,
     HurtboxHullComponent,
     MovementStartsResource,
@@ -76,7 +77,7 @@ async function combatWorld(platform: 'node' | 'browser', targetY: number,
     options: { viewDelayMs?: number, historyY?: number } = {}) {
     const world = new World(`combat-${platform}`);
     world.resources.set(PlatformResource, platform);
-    world.resources.set(MovementStartsResource, new Map());
+    world.resources.set(MovementStartsResource, createMovementStartStore());
     world.resources.set(TimeResource, { time: 1000, frame: 1, delta_s: 0.1, delta_ms: 100 });
     await world.addPlugin(DeltaPlugin);
     await world.addPlugin(FireSyncPlugin);

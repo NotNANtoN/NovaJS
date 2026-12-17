@@ -5,7 +5,7 @@ import { World } from 'nova_ecs/world';
 import { getDefaultBeamWeaponData, getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import { CollisionEvent, CollisionHitterComponent, CollisionVulnerabilityComponent } from './collision_interaction';
-import { CollisionSystem, CompositeHull, HitboxHullComponent, HurtboxHullComponent, MovementStartsResource } from './collisions_plugin';
+import { CollisionSystem, CompositeHull, createMovementStartStore, HitboxHullComponent, HurtboxHullComponent, MovementStartsResource } from './collisions_plugin';
 import {
     PLANET_BUSTER, planetVulnerableTo, shipHitLayer, stellarDamageAmount, weaponHitTypes,
 } from './hit_types';
@@ -19,7 +19,7 @@ function box() {
 /** Run one collision pass of `weapon` against targets with the given layers. */
 function hits(hitTypes: Set<string>, targets: Record<string, Set<string>>): string[] {
     const world = new World('hit-types');
-    world.resources.set(MovementStartsResource, new Map());
+    world.resources.set(MovementStartsResource, createMovementStartStore());
     world.addSystem(CollisionSystem);
     world.entities.set('shot', new Entity()
         .addComponent(HurtboxHullComponent, box())

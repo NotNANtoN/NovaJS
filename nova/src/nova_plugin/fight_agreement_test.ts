@@ -21,7 +21,7 @@ import { NetworkTimingResource } from 'nova_ecs/plugins/network_timing';
 import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { CollisionHitterComponent, CollisionVulnerabilityComponent } from './collision_interaction';
 import {
-    CaptureCollisionMovementSystem, CollisionSystem, CompositeHull, HitboxHullComponent,
+    CaptureCollisionMovementSystem, CollisionSystem, CompositeHull, createMovementStartStore, HitboxHullComponent,
     HurtboxHullComponent, MovementStartsResource, UpdateHitboxHullSystem, UpdateHurtboxHullSystem,
 } from './collisions_plugin';
 import { CreateTime } from './create_time';
@@ -66,7 +66,7 @@ function combatWorld(uuid: string, communicator: ReturnType<DeterministicDelayed
     time.time = 0;
     time.fixedDelta_ms = FRAME_MS;
     world.resources.set(PlatformResource, uuid === 'server' ? 'node' : 'browser');
-    world.resources.set(MovementStartsResource, new Map());
+    world.resources.set(MovementStartsResource, createMovementStartStore());
     world.resources.set(FireSubs, () => []);
     world.addSystem(CaptureCollisionMovementSystem);
     world.addSystem(UpdateHitboxHullSystem);

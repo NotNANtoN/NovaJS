@@ -25,32 +25,32 @@ export class AabbBroadphase {
     }
 
     ensureCapacity(hitCount: number, hurtCount: number, maxPairs?: number): void {
-        const targetHit = Math.max(this.maxHit, hitCount);
-        const targetHurt = Math.max(this.maxHurt, hurtCount);
-        const targetPairs = Math.max(
-            this.maxPairs,
-            maxPairs ?? Math.max(1024, Math.min(65536, targetHit * 8)),
-        );
-        if (targetHit <= this.maxHit
-            && targetHurt <= this.maxHurt
-            && targetPairs <= this.maxPairs) {
+        const reqPairs = maxPairs ?? Math.max(1024, Math.min(65536, Math.max(this.maxHit, hitCount) * 8));
+        if (hitCount <= this.maxHit
+            && hurtCount <= this.maxHurt
+            && reqPairs <= this.maxPairs) {
             return;
         }
-        if (targetHit > this.maxHit) {
-            this.maxHit = targetHit;
-            this.hitAabbs = new Float32Array(targetHit * 4);
+        if (hitCount > this.maxHit) {
+            this.maxHit = Math.max(hitCount, this.maxHit * 2);
+            this.hitAabbs = new Float32Array(this.maxHit * 4);
         }
-        if (targetHurt > this.maxHurt) {
-            this.maxHurt = targetHurt;
-            this.hurtAabbs = new Float32Array(targetHurt * 4);
+        if (hurtCount > this.maxHurt) {
+            this.maxHurt = Math.max(hurtCount, this.maxHurt * 2);
+            this.hurtAabbs = new Float32Array(this.maxHurt * 4);
         }
-        if (targetPairs > this.maxPairs) {
-            this.maxPairs = targetPairs;
-            this.outPairs = new Uint32Array(targetPairs * 2);
+        if (reqPairs > this.maxPairs) {
+            this.maxPairs = Math.max(reqPairs, this.maxPairs * 2);
+            this.outPairs = new Uint32Array(this.maxPairs * 2);
         }
     }
 
     run(hitCount: number, hurtCount: number): number {
+        if (hitCount > this.maxHit || hurtCount > this.maxHurt) {
+            throw new RangeError(
+                `AabbBroadphase capacity exceeded (hit=${hitCount}/${this.maxHit}, hurt=${hurtCount}/${this.maxHurt})`,
+            );
+        }
         if (hitCount === 0 || hurtCount === 0) {
             return 0;
         }
@@ -76,11 +76,12 @@ export class AabbBroadphase {
                 ) {
                     continue;
                 }
-                if (count < maxPairs) {
-                    const o = count << 1;
-                    out[o] = i;
-                    out[o + 1] = j;
-                    count++;
+                const o = count << 1;
+                out[o] = i;
+                out[o + 1] = j;
+                count++;
+                if (count === maxPairs) {
+                    return count;
                 }
             }
         }
@@ -105,18 +106,16 @@ export class InterestKernel {
     }
 
     ensureCapacity(peerCount: number, entityCount: number): void {
-        const targetPeers = Math.max(this.maxPeers, peerCount);
-        const targetEnts = Math.max(this.maxEntities, entityCount);
-        if (targetPeers <= this.maxPeers && targetEnts <= this.maxEntities) {
+        if (peerCount <= this.maxPeers && entityCount <= this.maxEntities) {
             return;
         }
-        if (targetPeers > this.maxPeers) {
-            this.maxPeers = targetPeers;
-            this.peerCoords = new Float64Array(targetPeers * 2);
+        if (peerCount > this.maxPeers) {
+            this.maxPeers = Math.max(peerCount, this.maxPeers * 2);
+            this.peerCoords = new Float64Array(this.maxPeers * 2);
         }
-        if (targetEnts > this.maxEntities) {
-            this.maxEntities = targetEnts;
-            this.entCoords = new Float64Array(targetEnts * 2);
+        if (entityCount > this.maxEntities) {
+            this.maxEntities = Math.max(entityCount, this.maxEntities * 2);
+            this.entCoords = new Float64Array(this.maxEntities * 2);
         }
         const cells = this.maxPeers * this.maxEntities;
         if (this.prevFlags.length < cells) {
@@ -132,6 +131,11 @@ export class InterestKernel {
         exitRadius: number,
         boundary: number,
     ): void {
+        if (peerCount > this.maxPeers || entityCount > this.maxEntities) {
+            throw new RangeError(
+                `InterestKernel capacity exceeded (peers=${peerCount}/${this.maxPeers}, entities=${entityCount}/${this.maxEntities})`,
+            );
+        }
         if (peerCount === 0 || entityCount === 0) {
             return;
         }

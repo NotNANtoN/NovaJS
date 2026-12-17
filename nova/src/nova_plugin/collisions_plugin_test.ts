@@ -11,6 +11,7 @@ import {
     CollisionSystem,
     CaptureCollisionMovementSystem,
     CompositeHull,
+    createMovementStartStore,
     hullFromAnimation,
     HurtboxHullComponent,
     HitboxHullComponent,
@@ -83,7 +84,7 @@ function triangle(): CompositeHull {
 
 function makeWorld(hurtbox: CompositeHull, hitbox: CompositeHull) {
     const world = new World('collision-test');
-    world.resources.set(MovementStartsResource, new Map());
+    world.resources.set(MovementStartsResource, createMovementStartStore());
     world.addSystem(CollisionSystem);
     world.entities.set('hitter', new Entity()
         .addComponent(HurtboxHullComponent, hurtbox)
@@ -210,7 +211,8 @@ describe('collision broad and narrow phases', () => {
             .addComponent(CollisionHitterComponent, { hitTypes: new Set(['unrelated']) }));
         world.step();
         expect(collisions).toEqual([]);
-        expect(world.resources.get(MovementStartsResource)!.size).toBe(0);
+        expect(world.resources.get(MovementStartsResource)!.indexById.size).toBe(0);
+        expect(world.resources.get(MovementStartsResource)!.count).toBe(0);
     });
 
     it('copies pre-movement coordinates rather than retaining revoked drafts', () => {
@@ -223,7 +225,8 @@ describe('collision broad and narrow phases', () => {
         finishDraft(movement);
         world.removeSystem(CaptureCollisionMovementSystem);
         expect(() => world.step()).not.toThrow();
-        expect(starts.size).toBe(0);
+        expect(starts.indexById.size).toBe(0);
+        expect(starts.count).toBe(0);
     });
 
     for (const ignoreNearest of [false, true]) {
@@ -318,7 +321,8 @@ describe('collision broad and narrow phases', () => {
         hitter.components.get(MovementStateComponent)!.position = new Position(1, 2);
         spyOn(hitter.components.get(HurtboxHullComponent)!, 'collides').and.throwError('narrowphase failure');
         expect(() => world.step()).toThrowError('narrowphase failure');
-        expect(world.resources.get(MovementStartsResource)!.size).toBe(0);
+        expect(world.resources.get(MovementStartsResource)!.indexById.size).toBe(0);
+        expect(world.resources.get(MovementStartsResource)!.count).toBe(0);
     });
 
     it('rejects a parallel near miss even when swept AABBs overlap', () => {

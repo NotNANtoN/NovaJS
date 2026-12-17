@@ -161,6 +161,11 @@ class BinaryWriter {
         }
     }
 
+    clearSession(): void {
+        this.session = undefined;
+        if (this.newSessionStrings.length > 0) this.newSessionStrings.length = 0;
+    }
+
     internString(value: string): number {
         const session = this.session;
         if (!session) {
@@ -1895,6 +1900,7 @@ export function tryEncodeFastBinaryPacket(
     const { commMsg, roomMsg, innerMsg, deltaEntries } = inspected;
     const body = pooledBodyWriter;
     body.reset(session);
+    try {
     const sentAt = typeof innerMsg.sentAt === 'number' ? innerMsg.sentAt : undefined;
 
     let flags1 = 0;
@@ -2116,6 +2122,9 @@ export function tryEncodeFastBinaryPacket(
     }
     out.writeRawBytes(bodyBytes);
     return out.finish();
+    } finally {
+        body.clearSession();
+    }
 }
 
 const pooledReader = new BinaryReader();
@@ -2358,5 +2367,7 @@ export function decodeFastBinaryPacket(
         return { message: commMsg };
     } catch {
         return undefined;
+    } finally {
+        pooledReader.strings = [];
     }
 }

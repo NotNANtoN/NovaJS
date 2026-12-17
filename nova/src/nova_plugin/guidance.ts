@@ -18,7 +18,7 @@ export function zeroOrderGuidance(position: Position, targetPosition: Position):
 
 export function firstOrderGuidance(position: Position, velocity: Vector,
     targetPosition: Position, targetVelocity: Vector, shotSpeed: number): Angle[] {
-    if (shotSpeed <= 0) {
+    if (!(shotSpeed > 0)) {
         return [];
     }
     const invSpeed = 1 / shotSpeed;
@@ -73,7 +73,7 @@ export function firstOrderWithFallback(position: Position, velocity: Vector,
     targetPosition: Position, targetVelocity: Vector, shotSpeed: number): Angle {
     const dx = wrapCoordinate(targetPosition.x - position.x);
     const dy = wrapCoordinate(targetPosition.y - position.y);
-    if (shotSpeed <= 0) {
+    if (!(shotSpeed > 0)) {
         return new Angle(Math.atan2(dx, -dy));
     }
 

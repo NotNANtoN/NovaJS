@@ -88,6 +88,61 @@ describe('Binary packet codec (v2 session-aliased)', () => {
         expect(decoded).toEqual(original);
     });
 
+    it('reuses v2 session string aliases with zero new strings on subsequent packets', () => {
+        const tx = new BinaryPacketSession();
+        const rx = new BinaryPacketSession();
+        const makePacket = (seq: number) => wrapGameMessage({
+            sentAt: 10_000 + seq * 16.666666666666668,
+            inputs: new Map([[
+                '550e8400-e29b-41d4-a716-446655440000',
+                [{
+                    seq,
+                    dtMs: 1000 / 60,
+                    accelerating: 1,
+                    turning: 0,
+                    turnBack: false,
+                    turnTo: null,
+                }],
+            ]]),
+        }, { source: 'client-1', destination: 'server', room: 'nova:128' });
+
+        const pkt1 = tryEncodeFastBinaryPacket(makePacket(1), tx)!;
+        const pkt2 = tryEncodeFastBinaryPacket(makePacket(2), tx)!;
+        expect(pkt1[2]).toBe(0); // no reset flag
+        expect(pkt1[3]).toBeGreaterThan(0); // first packet interns room, source, dest, entity UUID
+        expect(pkt2[2]).toBe(0);
+        expect(pkt2[3]).toBe(0); // second packet reuses all aliases -> 0 new strings
+        expect(pkt2.byteLength).toBeLessThan(pkt1.byteLength * 0.5);
+
+        expect(decodeFastBinaryPacket(pkt1, rx)).toEqual(makePacket(1));
+        expect(decodeFastBinaryPacket(pkt2, rx)).toEqual(makePacket(2));
+        expect(rx.rxStrings.length).toBe(tx.txAliases.size);
+    });
+
+    it('emits SESSION_FLAG_RESET when txAliases reaches MAX_SESSION_ALIASES and resynchronizes rx', () => {
+        const tx = new BinaryPacketSession();
+        const rx = new BinaryPacketSession();
+        for (let i = 0; i < 60_000; i++) {
+            const s = `stale-${i}`;
+            tx.txAliases.set(s, i);
+            rx.rxStrings.push(s);
+        }
+
+        const msg = wrapGameMessage({
+            sentAt: 42_000,
+            clockProbe: { id: 99 },
+        }, { source: 'client-1', destination: 'server', room: 'nova:128' });
+
+        const bytes = tryEncodeFastBinaryPacket(msg, tx)!;
+        expect(bytes).toBeDefined();
+        expect(bytes[2] & 1).toBe(1); // SESSION_FLAG_RESET set
+        expect(tx.txAliases.size).toBe(3); // room, source, destination
+
+        const decoded = decodeFastBinaryPacket(bytes, rx);
+        expect(decoded).toEqual(msg);
+        expect(rx.rxStrings.length).toBe(3);
+    });
+
     it('round-trips server inputAcks and clock replies with exact IEEE-754 float64 fidelity', () => {
         const tx = new BinaryPacketSession();
         const rx = new BinaryPacketSession();
@@ -237,22 +292,31 @@ describe('Binary packet codec (v2 session-aliased)', () => {
         expect(decodeFastBinaryPacket(obsoleteV1, rx)).toBeUndefined();
     });
 
-    it('sends fast binary v2 frames over WebSocket and falls back to JSON for control packets', () => {
-        const [callbacks, on] = trackOn();
-        const webSocket = jasmine.createSpyObj<WebSocket>(
-            'webSocketSpy',
-            ['addEventListener', 'send', 'close', 'removeEventListener'],
-            {
-                CONNECTING: 0,
-                OPEN: 1,
-                CLOSING: 2,
-                CLOSED: 3,
-                readyState: 1,
-            },
-        );
-        webSocket.addEventListener.and.callFake(on);
+    it('sends fast binary v2 frames over WebSocket, falls back to JSON for control packets, and resets binarySession on reconnect', () => {
+        const makeMockSocket = () => {
+            const [callbacks, on] = trackOn();
+            const ws = jasmine.createSpyObj<WebSocket>(
+                'webSocketSpy',
+                ['addEventListener', 'send', 'close', 'removeEventListener'],
+                {
+                    CONNECTING: 0,
+                    OPEN: 1,
+                    CLOSING: 2,
+                    CLOSED: 3,
+                    readyState: 1,
+                },
+            );
+            ws.addEventListener.and.callFake(on);
+            return { ws, callbacks };
+        };
 
-        const client = new SocketChannelClient({ webSocket, warn: () => {} });
+        const first = makeMockSocket();
+        const second = makeMockSocket();
+        const client = new SocketChannelClient({
+            webSocket: first.ws,
+            webSocketFactory: () => second.ws,
+            warn: () => {},
+        });
         const received: unknown[] = [];
         client.message.subscribe(m => received.push(m));
 
@@ -262,19 +326,34 @@ describe('Binary packet codec (v2 session-aliased)', () => {
             clockProbe: { id: 1 },
         });
         client.send(fastMsg.message);
-        expect(webSocket.send).toHaveBeenCalledTimes(1);
-        const sentBinary = webSocket.send.calls.mostRecent().args[0];
+        expect(first.ws.send).toHaveBeenCalledTimes(1);
+        const sentBinary = first.ws.send.calls.mostRecent().args[0] as Uint8Array;
         expect(sentBinary).toBeInstanceOf(Uint8Array);
         expect(isBinaryPacket(sentBinary)).toBeTrue();
 
         // 2. Receiving a binary v2 frame over WebSocket decodes and emits the message
-        callbacks.message[0]({ data: sentBinary } as MessageEvent);
+        first.callbacks.message[0]({ data: sentBinary } as MessageEvent);
         expect(received.length).toBe(1);
         expect(received[0]).toEqual(fastMsg.message);
 
         // 3. Control packet (e.g. room join) goes through WebSocket as JSON
         client.send({ type: MessageType.message, message: { room: 'nova:128', inRoom: true } });
-        expect(webSocket.send).toHaveBeenCalledTimes(2);
-        expect(typeof webSocket.send.calls.mostRecent().args[0]).toBe('string');
+        expect(first.ws.send).toHaveBeenCalledTimes(2);
+        expect(typeof first.ws.send.calls.mostRecent().args[0]).toBe('string');
+
+        // 4. Reconnecting resets binarySession so a fresh server session can decode the next packet
+        client.reconnect();
+        const fastMsg2 = wrapGameMessage({
+            sentAt: 200,
+            clockProbe: { id: 2 },
+        });
+        client.send(fastMsg2.message);
+        const postReconnectFrame = second.ws.send.calls.mostRecent().args[0] as Uint8Array;
+        expect(postReconnectFrame).toBeInstanceOf(Uint8Array);
+        expect(postReconnectFrame[3]).toBeGreaterThan(0); // strings re-emitted after session reset
+        const freshServerRx = new BinaryPacketSession();
+        expect(decodeFastBinaryPacket(postReconnectFrame, freshServerRx)).toEqual(fastMsg2);
+
+        client.disconnect();
     });
 });
