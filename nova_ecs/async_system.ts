@@ -1,7 +1,7 @@
-import { applyPatches, createDraft, enableMapSet, enablePatches, finishDraft, isDraft, isDraftable, Patch, setAutoFreeze } from "immer";
 import { ArgsToData, ArgTypes, UUID } from "./arg_types";
 import { DeleteEvent, StepEvent } from "./events";
 import { Optional } from "./optional";
+import { applyPatchesBestEffort, cloneValue, diffValues, isCloneableContainer, Patch } from "./patch";
 import { Plugin } from "./plugin";
 import { Resource } from "./resource";
 import { BaseSystemArgs, System } from "./system";
@@ -43,11 +43,15 @@ export interface AsyncSystemArgs<StepArgTypes extends readonly ArgTypes[]>
     canSkipStep?: (...args: ArgsToData<StepArgTypes>) => boolean;
 }
 
-enablePatches();
-enableMapSet();
-setAutoFreeze(false);
-
 const OptionalStepEvent = Optional(StepEvent);
+
+function applyAsyncPatchesSafely(stepArgs: unknown[], patches: readonly Patch[]): void {
+    // Concurrent synchronous mutations may have shrunk an array or removed
+    // an optional component while the async step was in flight. Apply each
+    // patch at most once so stale paths skip cleanly without re-running
+    // earlier non-idempotent patches (such as array pushes).
+    applyPatchesBestEffort(stepArgs, patches);
+}
 
 export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly ArgTypes[]>
     extends System<[typeof AsyncSystemResource, typeof UUID, typeof OptionalStepEvent, ...StepArgTypes]> {
@@ -70,76 +74,73 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                 }
                 entityStatus.running = true; // Only for exclusive systems.
 
-                // Apply patches from the previous complete run.
-                // Note that this only runs if the entity still exists.
-
-                const hasPatches = entityStatus.patches.length > 0;
+                // Drain queued patches before applying so a stale/failed patch
+                // can never replay on every subsequent frame or wedge exclusive systems.
+                const queued = entityStatus.patches;
+                const hasPatches = queued.length > 0;
                 const willSkip = systemArgs.skipIfApplyingPatches &&
                     hasPatches && canSkip;
                 if (hasPatches) {
-                    // This is a hack to force immer to treat stepArgs
-                    // as if it were a draft. It greatly simplifies the rest
-                    // of the code, but may break in the future.
-                    (stepArgs as any)[Symbol.for('immer-state')] = true;
-                    for (const patches of entityStatus.patches) {
-                        applyPatches(stepArgs, patches);
-                    }
-                    (stepArgs as any)[Symbol.for('immer-state')] = false;
                     entityStatus.patches = [];
                     asyncSystemData.pendingPatchUuids.get(this.name)?.delete(UUID);
-                }
-                if (willSkip || (canSkip && systemArgs.canSkipStep?.(...stepArgs))) {
-                    entityStatus.running = false;
-                    return;
-                }
-
-                // Although, it looks simpler, can't do the following:
-                // 'const draftArgs = createDraft(stepArgs);'
-                // Must individually draft arguments so that if the argument
-                // is already a draft, immer knows to use the original
-                // (instead of the draft proxy) as the new draft's base.
-                // Otherwise, when the original argument (which is a draft) is
-                // finished, looking at the async system's draft of it will
-                // look at the original arg's proxy, which is revoked.
-                const draftArgs = stepArgs.map(arg => {
-                    if (isDraftable(arg)) {
-                        return createDraft(arg as object);
+                    try {
+                        for (const patches of queued) {
+                            applyAsyncPatchesSafely(stepArgs, patches);
+                        }
+                    } catch (e) {
+                        entityStatus.running = false;
+                        throw e;
                     }
-                    return arg;
-                }) as typeof stepArgs;
+                }
 
-                let draftsFinished = false;
-                entityStatus.promise = systemArgs.step(...draftArgs)
+                let baseSnapshots: unknown[];
+                let workingArgs: unknown[];
+                let diffIndices: number[];
+                let stepPromise: Promise<void | boolean>;
+                try {
+                    if (willSkip || (canSkip && systemArgs.canSkipStep?.(...stepArgs))) {
+                        entityStatus.running = false;
+                        return;
+                    }
+
+                    // Snapshot mutable container arguments before running the async
+                    // step so mutations performed asynchronously are isolated from
+                    // live world state and can be diffed back as forward patches on
+                    // the next synchronous step.
+                    baseSnapshots = new Array<unknown>(stepArgs.length);
+                    workingArgs = new Array<unknown>(stepArgs.length);
+                    diffIndices = [];
+                    for (let i = 0; i < stepArgs.length; i++) {
+                        const arg = stepArgs[i];
+                        if (isCloneableContainer(arg)) {
+                            baseSnapshots[i] = cloneValue(arg);
+                            workingArgs[i] = cloneValue(arg);
+                            diffIndices.push(i);
+                        } else {
+                            baseSnapshots[i] = arg;
+                            workingArgs[i] = arg;
+                        }
+                    }
+
+                    stepPromise = systemArgs.step(...(workingArgs as typeof stepArgs));
+                } catch (e) {
+                    entityStatus.running = false;
+                    throw e;
+                }
+
+                entityStatus.promise = stepPromise
                     .then(apply => {
                         const shouldApply = apply == null || Boolean(apply);
-                        const patches: Patch[] = [];
-                        for (let i = 0; i < draftArgs.length; i++) {
-                            const arg = draftArgs[i];
-                            if (!isDraft(arg)) {
-                                continue;
-                            }
-
-                            let argPatches: Patch[] | undefined;
-                            finishDraft(arg, (forwardPatches) => {
-                                argPatches = forwardPatches;
-                            });
-
-                            if (!shouldApply) {
-                                continue;
-                            }
-                            if (!argPatches) {
-                                throw new Error('Got no patches when calling async system');
-                            }
-                            for (const patch of argPatches) {
-                                // Edit the patch path to include the index
-                                // of the argument.
-                                patch.path.unshift(i);
-                            }
-                            patches.push(...argPatches);
+                        if (!shouldApply) {
+                            return;
                         }
-                        draftsFinished = true;
+                        const patches: Patch[] = [];
+                        for (let k = 0; k < diffIndices.length; k++) {
+                            const i = diffIndices[k];
+                            diffValues(baseSnapshots[i], workingArgs[i], [i], patches);
+                        }
 
-                        if (shouldApply && patches.length > 0
+                        if (patches.length > 0
                             && system.has(UUID) && system.get(UUID) === entityStatus) {
                             entityStatus.patches.push(patches);
                             let pending = asyncSystemData.pendingPatchUuids.get(this.name);
@@ -151,17 +152,6 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                         }
                     })
                     .finally(() => {
-                        if (!draftsFinished) {
-                            for (const arg of draftArgs) {
-                                try {
-                                    if (isDraft(arg)) {
-                                        finishDraft(arg);
-                                    }
-                                } catch {
-                                    // Ignore cleanup errors on failed drafts
-                                }
-                            }
-                        }
                         entityStatus.running = false;
                     });
 

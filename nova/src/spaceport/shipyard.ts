@@ -1,5 +1,4 @@
 import { ShipData } from 'novadatainterface/ShipData';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Entity } from 'nova_ecs/entity';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Observable } from 'rxjs';
@@ -95,7 +94,7 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
     }
 
     protected override currentOutfitsForContribute(): OutfitsState | undefined {
-        return plainSnapshot(this.input?.components?.get(OutfitsStateComponent));
+        return this.input?.components?.get(OutfitsStateComponent);
     }
 
     override async show(input: Entity): Promise<Entity> {

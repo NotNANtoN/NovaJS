@@ -4,7 +4,6 @@ import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { getDefaultSystemData } from 'novadatainterface/SystemData';
 import { MockGameData } from 'novadatainterface/MockGameData';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Entity } from 'nova_ecs/entity';
 import { DeterministicDelayedNetwork } from 'nova_ecs/plugins/delayed_network';
 import { Comms, multiplayer, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
@@ -119,7 +118,7 @@ describe('networked stellar destruction', () => {
     it('survives a stale full-state replacement from the owner', async () => {
         const { server, alice, step } = await setup();
         const entity = alice.entities.get('alice')!;
-        const stale = decodePlayerState(plainSnapshot(
+        const stale = decodePlayerState(structuredClone(
             entity.components.get(PlayerStateComponent)!));
         if (stale._tag === 'Left') throw new Error('invalid state');
         destroyFor(server, 'alice');

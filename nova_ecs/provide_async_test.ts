@@ -1,7 +1,6 @@
 import { AsyncSystemResource } from './async_system';
 import { ProvideAsync, ProvideAsyncPlugin } from "./provide_async";
 import { ProvidePlugin } from './provide';
-import { createDraft, finishDraft } from 'immer';
 import { World } from './world';
 import { Component } from './component';
 import { System } from './system';
@@ -292,15 +291,14 @@ describe('ProvideAsync', () => {
 
         world.addSystem(fooProvider);
 
-        let otherFooData = { x: 123 };
-        const draftFoo = createDraft(otherFooData);
+        const otherFooData = { x: 123 };
 
         const testEntity = new Entity()
-            .addComponent(OtherFoo, draftFoo);
+            .addComponent(OtherFoo, otherFooData);
         world.entities.set('testEntity', testEntity);
 
         world.step();
-        finishDraft(draftFoo);
+        otherFooData.x = 999;
         testEntity.components.set(OtherFoo, { x: 456 });
         clock.tick(11);
         await world.resources.get(AsyncSystemResource)?.done;

@@ -1,5 +1,5 @@
 import 'jasmine';
-import { createDraft, finishDraft } from 'immer';
+import { cloneValue } from 'nova_ecs/patch';
 import { Gettable } from 'novadatainterface/Gettable';
 import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
@@ -354,22 +354,23 @@ describe('authoritative server intent scheduling', () => {
         expect(f.log().map(s => s.seq)).toEqual([1, 101]);
     });
 
-    it('detaches intent and clock drafts before deferred emission', () => {
+    it('detaches intent and clock snapshots before deferred emission', () => {
         const f = setup();
         f.send(1, 2);
-        const intent = createDraft(f.ship.components.get(FireIntentComponent)!);
-        intent.shots[1].target = 'original-target';
-        const time = createDraft(f.time);
-        f.ship.components.set(FireIntentComponent, intent as FireIntent);
+        const rawIntent = cloneValue(f.ship.components.get(FireIntentComponent)!);
+        rawIntent.shots[1].target = 'original-target';
+        const { proxy: intent, revoke: revokeIntent } = Proxy.revocable(rawIntent, {});
+        const { proxy: time, revoke: revokeTime } = Proxy.revocable({ ...f.time }, {});
+        f.ship.components.set(FireIntentComponent, intent);
         f.world.resources.set(TimeResource, time);
         const fire = spyOn(f.entry, 'fireFromEntityDetailed').and.callThrough();
         f.world.step();
-        // Changing the source draft after enqueue cannot change the snapshot.
-        intent.shots[1].target = 'changed-target';
-        intent.shots[1].seed = 999;
-        const completed = finishDraft(intent) as FireIntent;
-        finishDraft(time);
-        f.ship.components.set(FireIntentComponent, completed);
+        // Changing the source object after enqueue cannot change the snapshot.
+        rawIntent.shots[1].target = 'changed-target';
+        rawIntent.shots[1].seed = 999;
+        revokeIntent();
+        revokeTime();
+        f.ship.components.set(FireIntentComponent, rawIntent);
         f.world.resources.set(TimeResource, f.time);
         expect(() => f.tick(500)).not.toThrow();
         const args = fire.calls.mostRecent().args;
@@ -591,29 +592,22 @@ describe('weapon cost authority', () => {
     }
 
     for (const simultaneous of [false, true]) {
-        it(`retains burst payments across draft replacement (simultaneous=${simultaneous})`, () => {
+        it(`retains burst payments across component replacement (simultaneous=${simultaneous})`, () => {
             const test = setup({ simultaneous, count: 2, burst: true, ammo: 2 });
             const tick = (ms: number) => {
                 const previous = test.ship.components.get(WeaponsComponent)!;
                 const cadence = new DefaultMap<string, WeaponLocalState>(getDefaultWeaponLocalState);
-                const weaponState = createDraft(previous.get('test-weapon'));
+                const weaponState = cloneValue(previous.get('test-weapon'));
                 cadence.set('test-weapon', weaponState);
-                const outfits = createDraft(test.ship.components.get(OutfitsStateComponent)!);
-                const payments = createDraft(
+                const outfits = cloneValue(test.ship.components.get(OutfitsStateComponent)!);
+                const payments = cloneValue(
                     test.ship.components.get(WeaponBurstPaymentsComponent) ?? new Map<string, Set<number>>());
                 test.ship.components.set(WeaponsComponent, cadence);
                 test.ship.components.set(OutfitsStateComponent, outfits);
                 test.ship.components.set(WeaponBurstPaymentsComponent, payments);
                 expect(cadence.get('test-weapon'))
                     .not.toBe(previous.get('test-weapon'));
-                try {
-                    test.advance(ms);
-                } finally {
-                    cadence.set('test-weapon', finishDraft(weaponState));
-                    test.ship.components.set(WeaponsComponent, cadence);
-                    test.ship.components.set(OutfitsStateComponent, finishDraft(outfits));
-                    test.ship.components.set(WeaponBurstPaymentsComponent, finishDraft(payments));
-                }
+                test.advance(ms);
             };
             tick(0);
             for (let i = 0; i < 3; i++) tick(250);

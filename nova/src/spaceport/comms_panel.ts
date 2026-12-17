@@ -1,5 +1,4 @@
 import { deepEqual } from 'nova_ecs/deep_equal';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Entity } from 'nova_ecs/entity';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
@@ -303,7 +302,7 @@ export class Comms extends DomModal<Entity> {
             state?.shipId,
             state?.diedAt,
             input.components.get(TargetComponent)?.target,
-            plainSnapshot(input.components.get(PlayerDeathComponent)),
+            input.components.get(PlayerDeathComponent),
         ];
     }
 
@@ -633,7 +632,7 @@ export class Comms extends DomModal<Entity> {
         const input = this.input;
         const lifecycle = this.lifecycle;
         const offer = this.pendingShipboardOffer;
-        const state = structuredClone(plainSnapshot(input?.components.get(PlayerStateComponent)));
+        const state = structuredClone(input?.components.get(PlayerStateComponent));
         if (!state || !offer) return;
         const baseline = structuredClone(state);
         const current = this.contextGuard();
@@ -649,7 +648,7 @@ export class Comms extends DomModal<Entity> {
             }
             await startPendingNcbMissions(this.gameData, state, options);
             if (!current()) return;
-            const fresh = plainSnapshot(input.components.get(PlayerStateComponent));
+            const fresh = input.components.get(PlayerStateComponent);
             if (!deepEqual(fresh, baseline)) {
                 this.message.text = 'Pilot state changed while loading the contract. Please try again.';
                 return;

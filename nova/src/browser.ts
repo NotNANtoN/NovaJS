@@ -69,7 +69,7 @@ import {
     PlayerDestructionCompleteEvent,
     RespawnRelocationEvent,
 } from "./nova_plugin/death_plugin";
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
+import { cloneValue } from 'nova_ecs/patch';
 import { stopHyperjumpSounds } from "./display/sound_plugin";
 import { WeaponEntries } from "./nova_plugin/fire_weapon_plugin";
 import { makeShip } from "./nova_plugin/make_ship";
@@ -86,7 +86,7 @@ import {
     PlayerStateResource,
     createInitialPlayerState,
     setCargoCapacity,
-    decodePlayerState,
+    cloneDecodedPlayerState,
 } from "./nova_plugin/player_state";
 import {
     placeShipAtLanding,
@@ -661,8 +661,8 @@ async function transitionTo(
                 if (death?.outcome !== 'killed') {
                     return;
                 }
-                void returnToMainMenu(plainSnapshot(
-                    ship.components.get(PlayerStateComponent)));
+                void returnToMainMenu(
+                    ship.components.get(PlayerStateComponent));
             });
 
         if (!world) {
@@ -679,7 +679,7 @@ async function transitionTo(
         }
         throwIfCancelled();
         const arrivalJumpSnapshot = cause === 'hyperjump'
-            ? plainSnapshot(transitionEntity.components.get(JumpStateComponent))
+            ? cloneValue(transitionEntity.components.get(JumpStateComponent))
             : undefined;
         const arrivalMovementSnapshot = cause === 'hyperjump'
             && transitionEntity.components.has(MovementStateComponent)
@@ -960,13 +960,13 @@ async function archivePilotSnapshot(request: {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 token: channel.playerToken,
-                state: plainSnapshot(request.state),
+                state: request.state,
                 ...(request.ship === undefined
                     ? {}
                     : { ship: request.ship }),
                 ...(request.replaceCurrent === undefined
                     ? {}
-                    : { replaceCurrent: plainSnapshot(request.replaceCurrent) }),
+                    : { replaceCurrent: request.replaceCurrent }),
                 ...(request.replaceShip === undefined
                     ? {}
                     : { replaceShip: request.replaceShip }),
@@ -1078,16 +1078,10 @@ async function returnToMainMenu(playerState?: PlayerState) {
     gamePaused = true;
     gameRunning = false;
     try {
-        // Leaving the world steps it once more, which revokes any component
-        // draft the caller read this out of. The menu reads it afterwards.
-        // JSON-detach through the persistence codec so nested arrays cannot
-        // remain draft proxies that throw on the death notice.
-        const raw = plainSnapshot(playerState
-            ?? world?.resources.get(PlayerStateResource));
-        const decoded = raw ? decodePlayerState(raw) : undefined;
-        const currentState = decoded && isRight(decoded)
-            ? decoded.right
-            : raw;
+        // Snapshot player state before leaving the world so the menu keeps an
+        // isolated copy after world teardown.
+        const raw = playerState ?? world?.resources.get(PlayerStateResource);
+        const currentState = (raw ? cloneDecodedPlayerState(raw) : undefined) ?? raw;
         const serializer = system?.resources.get(SerializerResource);
         let currentShip;
         try {

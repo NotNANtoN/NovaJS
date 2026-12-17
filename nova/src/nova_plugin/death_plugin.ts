@@ -42,7 +42,6 @@ import { variantIndexForCatalog } from './system_variants';
 import { GameDataResource } from './game_data_resource';
 import { framesToMilliseconds } from 'novaparse/src/parsers/Constants';
 import { DestructionStartedComponent } from './destruction_state';
-import { deImmerify } from '../util/deimmerify';
 import {
     BASIC_ESCAPE_POD_SHIP_ID,
     ESCAPE_POD_RETAIL_MESSAGE,
@@ -866,7 +865,6 @@ function resolvePlayerRespawn(
         );
         if (from && to && from !== to) {
             entities.delete(uuid);
-            deImmerify(entity);
             emit(RespawnRelocationEvent, {
                 cause: 'respawn' as const,
                 entity,

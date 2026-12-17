@@ -1,5 +1,4 @@
 import { deepEqual } from 'nova_ecs/deep_equal';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Entity } from 'nova_ecs/entity';
 import { World } from 'nova_ecs/world';
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
@@ -64,7 +63,7 @@ function detachedCopy(state: PlayerState): PlayerState {
 }
 
 function outfitsCopy(entity: Entity): Map<string, { count: number }> {
-    const live = plainSnapshot(entity.components.get(OutfitsStateComponent));
+    const live = entity.components.get(OutfitsStateComponent);
     return new Map([...(live ?? new Map())].map(([id, value]) => [id, { count: value.count }]));
 }
 

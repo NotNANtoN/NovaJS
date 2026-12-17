@@ -1,5 +1,4 @@
 import 'jasmine';
-import { createDraft, finishDraft } from 'immer';
 import { config } from 'rxjs';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { Position } from 'nova_ecs/datatypes/position';
@@ -300,15 +299,17 @@ describe('external movement impulses', () => {
         });
     }
 
-    it('reads the current clock on reconnect after a tick-local time draft is revoked', async () => {
+    it('reads the current clock on reconnect after a tick-local time proxy is revoked', async () => {
         const owner = await fixture('player');
-        // Rebind a communicator while TimeResource is a tick-local draft.
-        const timeDraft = createDraft({ ...owner.time });
-        owner.world.resources.set(TimeResource, timeDraft);
+        // Rebind a communicator while TimeResource is a tick-local proxy.
+        const snapshot = { ...owner.time };
+        const { proxy: timeProxy, revoke } = Proxy.revocable(snapshot, {});
+        owner.world.resources.set(TimeResource, timeProxy);
         await owner.world.removePlugin(ExternalImpulsePlugin);
         await owner.world.addPlugin(ExternalImpulsePlugin);
         owner.world.step();
-        const replacement = { ...finishDraft(timeDraft), time: 1500 };
+        revoke();
+        const replacement = { ...snapshot, time: 1500 };
         owner.world.resources.set(TimeResource, replacement);
         const errors: unknown[] = [];
         const previousHandler = config.onUnhandledError;

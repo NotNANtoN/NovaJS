@@ -1,6 +1,6 @@
 import { isLeft } from 'nova_ecs/either';
-import { applyPatches, enablePatches, produce, produceWithPatches } from 'immer';
 import 'jasmine';
+import { applyPatches, cloneValue, diffValues } from '../patch';
 import { Vector, VectorType } from './vector';
 
 describe('Vector', () => {
@@ -30,24 +30,23 @@ describe('Vector', () => {
         expect(vector.y).toEqual(vec.y);
     });
 
-    it('is immerable', () => {
+    it('is cloneable via patch engine', () => {
         const vec = new Vector(3, 5);
         const hasVec = {
             vector: vec
         };
-        const next = produce(hasVec, draft => {
-            draft.vector = draft.vector.add({ x: 7, y: -3 });
-        });
+        const next = cloneValue(hasVec);
+        next.vector = next.vector.add({ x: 7, y: -3 });
         expect(next.vector).toEqual(new Vector(10, 2));
         expect(next.vector.add({ x: 10, y: 10 })).toEqual(new Vector(20, 12));
+        expect(hasVec.vector).toEqual(new Vector(3, 5));
     });
 
     it('can be encoded in a patch', () => {
-        enablePatches();
         const hasVec: { [index: string]: Vector } = {};
-        const [, patches] = produceWithPatches(hasVec, draft => {
-            draft.vector = new Vector(1, 2);
-        });
+        const nextDraft = cloneValue(hasVec);
+        nextDraft.vector = new Vector(1, 2);
+        const patches = diffValues(hasVec, nextDraft);
 
         const next = applyPatches(hasVec, patches);
         expect(next.vector).toEqual(new Vector(1, 2));

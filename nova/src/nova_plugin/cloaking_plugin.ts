@@ -1,4 +1,3 @@
-import { isDraft, original } from 'immer';
 import * as t from 'io-ts';
 import { Emit, Entities, GetEntity, UUID } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
@@ -59,7 +58,7 @@ export const CloakDeviceProvider = new System({
     name: 'CloakDeviceProvider',
     args: [OutfitsStateComponent, GameDataResource, GetEntity] as const,
     step(outfits, gameData, entity) {
-        const rawOutfits = isDraft(outfits) ? (original(outfits) ?? outfits) : outfits;
+        const rawOutfits = outfits;
         if (rawOutfits.size === 0) {
             if (entity.components.has(CloakDeviceComponent)) {
                 entity.components.delete(CloakDeviceComponent);

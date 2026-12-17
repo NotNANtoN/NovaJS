@@ -3,7 +3,6 @@ import { GovtData } from 'novadatainterface/GovtData';
 import { MissionData, MissionOfferLocation } from 'novadatainterface/MissionData';
 import { PlanetData } from 'novadatainterface/PlanetData';
 import { SystemData } from 'novadatainterface/SystemData';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Entity } from 'nova_ecs/entity';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
@@ -384,8 +383,7 @@ export class MissionInfo extends DomModal<Entity> {
     }
 
     private async refresh() {
-        const state = plainSnapshot(
-            this.input.components.get(PlayerStateComponent));
+        const state = this.input.components.get(PlayerStateComponent);
         this.entries = [];
         try {
             this.missionWorld = await loadMissionWorld(this.gameData);
@@ -435,7 +433,7 @@ export class MissionInfo extends DomModal<Entity> {
 
     private render() {
         const world = this.missionWorld;
-        const state = plainSnapshot(this.input.components.get(PlayerStateComponent));
+        const state = this.input.components.get(PlayerStateComponent);
         const jumpRoute = this.input.components.get(JumpRouteComponent)?.route;
 
         if (this.entries.length === 0 || this.selectionIndex < 0) {
@@ -830,7 +828,7 @@ export abstract class MissionBoard extends DomModal<Entity> {
         }
         const ship = await this.syncCargoCapacity(shipId);
         this.shipTypeName = ship.name;
-        const state = plainSnapshot(this.input.components.get(PlayerStateComponent));
+        const state = this.input.components.get(PlayerStateComponent);
         if (!state) {
             this.offers = [];
             this.loading = false;
@@ -874,7 +872,7 @@ export abstract class MissionBoard extends DomModal<Entity> {
             return;
         }
 
-        const outfits = plainSnapshot(this.input.components.get(OutfitsStateComponent));
+        const outfits = this.input.components.get(OutfitsStateComponent);
         const playerShipAI = this.input.components.get(ShipDataComponent)?.inherentAI;
         const [fullWorld, missions, contribute] = await Promise.all([
             loadMissionWorld(this.gameData),
@@ -1225,7 +1223,7 @@ export async function getConcourseMissionOffers(
     offers: ConcourseMissionOffer[];
     destinationOptions: (resolved: ResolvedMissionDestinations) => MissionDestinationOptions;
 }> {
-    const state = plainSnapshot(input.components.get(PlayerStateComponent));
+    const state = input.components.get(PlayerStateComponent);
     const ship = input.components.get(ShipDataComponent);
     if (!state || !ship) {
         return {
@@ -1235,7 +1233,7 @@ export async function getConcourseMissionOffers(
     }
     const playerShipGovt = ship.inherentGovt;
     const playerShipAI = ship.inherentAI;
-    const outfits = plainSnapshot(input.components.get(OutfitsStateComponent));
+    const outfits = input.components.get(OutfitsStateComponent);
     const [fullWorld, missions, contribute] = await Promise.all([
         loadMissionWorld(gameData),
         loadMissionCatalog(gameData),
@@ -1324,8 +1322,8 @@ export async function getShipboardMissionOffers(
             destinationOptions: (resolved) => ({ initialPlanetId: '', resolved }),
         };
     }
-    const state = plainSnapshot(rawState);
-    const outfits = plainSnapshot(input.components.get(OutfitsStateComponent));
+    const state = rawState;
+    const outfits = input.components.get(OutfitsStateComponent);
     const [fullWorld, missions, contribute] = await Promise.all([
         loadMissionWorld(gameData),
         loadMissionCatalog(gameData),

@@ -21,7 +21,6 @@ import { Provide } from "nova_ecs/provide";
 import { Resource } from "nova_ecs/resource";
 import { System } from "nova_ecs/system";
 import { assert, assertNever } from "../common/assert";
-import { deImmerify } from "../util/deimmerify";
 import {
     CONQUEST_SYSTEM_POSITIONS, ConquestBotComponent, ConquestBotTransferQueueResource,
     enqueueConquestBotTransfer, conquestLinksFor, isConquestMode,
@@ -640,7 +639,6 @@ export const JumpLifecycleSystem = new System({
                 });
                 entity.components.delete(RemoteMovementPresentationComponent);
                 entities.delete(uuid);
-                deImmerify(entity);
                 emit(FinishJumpEvent, { entity, uuid, from, to });
                 return;
             }

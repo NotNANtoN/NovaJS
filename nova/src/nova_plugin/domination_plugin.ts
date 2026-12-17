@@ -8,7 +8,6 @@ import { Component } from 'nova_ecs/component';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
@@ -524,7 +523,7 @@ export const DominationRequestSystem = new AsyncSystem({
             );
         }
 
-        // Load defense fleet ship definitions asynchronously without holding Immer drafts
+        // Load defense fleet ship definitions asynchronously using detached snapshots
         const count = computeDefenseFleetCount(planetSnap);
         const shipPool = await resolveDefenseShipIds(gameData, planetSnap, systemId);
         const defenderShips: ShipData[] = [];
@@ -544,7 +543,7 @@ export const DominationRequestSystem = new AsyncSystem({
             return;
         }
 
-        const updatedState: PlayerState = structuredClone(plainSnapshot(liveState));
+        const updatedState: PlayerState = structuredClone(liveState);
         if (planetGovt >= 0) {
             const govtKey = resourceId(planetGovt);
             const records = { ...(updatedState.legalRecords ?? {}) };
@@ -648,7 +647,7 @@ function completeDomination(
     siege: ActivePlanetarySiege,
     world: import('nova_ecs/world').World,
 ) {
-    const nextState: PlayerState = structuredClone(plainSnapshot(attackerState));
+    const nextState: PlayerState = structuredClone(attackerState);
     nextState.dominatedStellars = nextState.dominatedStellars ?? [];
     if (!nextState.dominatedStellars.includes(siege.planetId)) {
         nextState.dominatedStellars.push(siege.planetId);

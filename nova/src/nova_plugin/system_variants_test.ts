@@ -4,7 +4,6 @@ import {
     visibleGalaxy, visibleJumpTarget,
 } from './system_variants';
 import { getDefaultSystemData } from 'novadatainterface/SystemData';
-import { createDraft, finishDraft } from 'immer';
 import { SystemGraph } from '../spaceport/starmap';
 import { arePlanetCopies } from './mission_plugin';
 
@@ -100,16 +99,14 @@ describe('storyline clone visibility', () => {
     });
 
     it('treats unreadable bits as hidden rather than visible', () => {
-        const draft = createDraft({ bits: [] as boolean[] });
-        const revoked = draft.bits;
-        finishDraft(draft);
+        const { proxy: revoked, revoke } = Proxy.revocable([] as boolean[], {});
+        revoke();
         expect(isSystemVisible(solClone, revoked)).toBeFalse();
     });
 
     it('routes the starmap to the visible Sol even with a revoked bit list', () => {
-        const draft = createDraft({ bits: [] as boolean[] });
-        const revoked = draft.bits;
-        finishDraft(draft);
+        const { proxy: revoked, revoke } = Proxy.revocable([] as boolean[], {});
+        revoke();
         const graph = new SystemGraph([sol, solClone, kerella], 'nova:134', undefined,
             () => {}, () => true, undefined, revoked);
         (graph as unknown as { onClickSystem(id: string): void }).onClickSystem('nova:531');

@@ -1,5 +1,4 @@
 import 'jasmine';
-import { createDraft, finishDraft } from 'immer';
 import { Entity } from 'nova_ecs/entity';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { getDefaultMissionData, MissionOfferLocation } from 'novadatainterface/MissionData';
@@ -15,8 +14,8 @@ import {
 } from '../nova_plugin/mission_text';
 
 describe('shipboard mission offer loading', () => {
-    it('does not retain a ship draft across asynchronous data loading', async () => {
-        const ship = createDraft(getDefaultShipData());
+    it('does not retain a ship proxy across asynchronous data loading', async () => {
+        const { proxy: ship, revoke } = Proxy.revocable(getDefaultShipData(), {});
         const input = new Entity()
             .addComponent(PlayerStateComponent, createInitialPlayerState())
             .addComponent(ShipDataComponent, ship);
@@ -27,7 +26,7 @@ describe('shipboard mission offer loading', () => {
             data: {},
         } as unknown as GameData;
         const offers = getShipboardMissionOffers(gameData, input);
-        finishDraft(ship);
+        revoke();
         finishLoading({});
         await expectAsync(offers).toBeResolved();
         expect((await offers).offers).toEqual([]);

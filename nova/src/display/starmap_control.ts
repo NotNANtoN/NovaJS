@@ -1,4 +1,3 @@
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import type { ControlEvent } from '../nova_plugin/controls_plugin';
 import type { StarmapPlayerState } from '../spaceport/starmap_state';
 import type { StarmapPlayerMarker } from '../spaceport/starmap';
@@ -59,7 +58,7 @@ export async function handleMapControlEvent(
         return;
     }
     starmap.container.position.set(screenSize.x / 2, screenSize.y / 2);
-    const state = plainSnapshot(playerState);
+    const state = playerState;
     const effectiveSystemId = currentSystemId ?? state?.currentSystem;
     if (effectiveSystemId && starmap.setSystemId) {
         starmap.setSystemId(effectiveSystemId);

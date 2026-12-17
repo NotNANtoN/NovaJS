@@ -1,4 +1,3 @@
-import { isDraft, type Patch } from 'immer';
 import { Either } from 'nova_ecs/either';
 import * as t from 'io-ts';
 import { FUEL_PER_JUMP } from './fuel';
@@ -6,7 +5,8 @@ import { mergeCombatPlayerState } from './combat_resources';
 import { replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Errors } from 'io-ts';
 import { Component } from 'nova_ecs/component';
-import { DeltaResource, immerApplyDelta, immerGetDelta } from 'nova_ecs/plugins/delta_plugin';
+import { DeltaResource, patchApplyDelta, patchDeltaType } from 'nova_ecs/plugins/delta_plugin';
+import { Patch } from 'nova_ecs/patch';
 import { Plugin } from 'nova_ecs/plugin';
 import { Resource } from 'nova_ecs/resource';
 import {
@@ -14,7 +14,6 @@ import {
     sameResourceId,
 } from '../common/resource_id';
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
-import { plainSnapshot, unwrapDraftsDeep } from 'nova_ecs/draft_snapshot';
 
 export const CombatBalance = new t.Type<number, number, unknown>('CombatBalance',
     (v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0,
@@ -179,8 +178,8 @@ export function createMissionGoalProgress(
 }
 
 /**
- * A boolean array is used instead of a Set so Immer can track changes and the
- * ECS serializer can send the component between client and server worlds.
+ * A boolean array is used instead of a Set so the ECS delta tracker and
+ * serializer can diff and send the component between client and server worlds.
  */
 /**
  * A standing escort contract. This lives with the persisted state rather than
@@ -407,17 +406,13 @@ export function decodePlayerState(
 export function toPersistentPlayerState(
     state: PlayerState | PersistentPlayerState,
 ): PersistentPlayerState {
-    const detached = plainSnapshot(state);
-    const decoded = PersistentPlayerStateCodec.decode(detached);
+    const decoded = PersistentPlayerStateCodec.decode(state);
     if (decoded._tag === 'Left') {
         throw new Error('Cannot persist invalid player state');
     }
-    // Runtime state is commonly an Immer draft. Detach and deep-clone the
-    // canonical encoded shape synchronously so async PlayerStore saves never
-    // observe revoked proxies.
-    return structuredClone(unwrapDraftsDeep(
-        encodePersistentPlayerState(decoded.right),
-    ));
+    // Deep-clone the canonical encoded shape synchronously so async
+    // PlayerStore saves never observe subsequent in-flight mutations.
+    return structuredClone(encodePersistentPlayerState(decoded.right));
 }
 
 /**
@@ -427,20 +422,18 @@ export function toPersistentPlayerState(
 export function clonePlayerState(
     state: PersistentPlayerState,
 ): PersistentPlayerState {
-    return structuredClone(unwrapDraftsDeep(
-        PersistentPlayerStateCodec.encode(plainSnapshot(state)),
-    ));
+    return structuredClone(PersistentPlayerStateCodec.encode(state));
 }
 
 /**
- * Detach and deep-clone a live (possibly Immer-drafted) PlayerState into a
- * fresh decoded PlayerState with its computed `freeSpace` getter restored.
+ * Deep-clone a live PlayerState into a fresh decoded PlayerState with its
+ * computed `freeSpace` getter restored.
  */
 export function cloneDecodedPlayerState(
     state: PlayerState,
 ): PlayerState | undefined {
     const decoded = decodePlayerState(structuredClone(
-        unwrapDraftsDeep(encodePersistentPlayerState(plainSnapshot(state))),
+        encodePersistentPlayerState(state),
     ));
     return decoded._tag === 'Right' ? decoded.right : undefined;
 }
@@ -646,7 +639,7 @@ export function createInitialPlayerState(): PlayerState {
     });
 }
 
-function withComputedFreeSpace(state: PlayerStateFields): PlayerState {
+export function withComputedFreeSpace(state: PlayerStateFields): PlayerState {
     Object.defineProperty(state, 'freeSpace', {
         configurable: true,
         enumerable: false,
@@ -958,7 +951,7 @@ export function projectPlayerStateForObserver(
 }
 
 /**
- * Filters an Immer patch delta on PlayerStateComponent before broadcasting it
+ * Filters a patch delta on PlayerStateComponent before broadcasting it
  * to a non-owning peer. Patches touching only private fields are dropped so
  * fuel burn, exploration, cargo trades, and private missions generate 0 bytes
  * for remote observers.
@@ -1028,6 +1021,88 @@ export function filterPlayerStateDeltaForObserver(
     return kept.length > 0 ? kept : undefined;
 }
 
+function playerStateGetDelta(
+    a: PlayerState,
+    b: PlayerState,
+    patches: Patch[],
+): Patch[] | undefined {
+    if (patches.length === 0) {
+        return;
+    }
+    let hasMissionBitsPatch = false;
+    for (let i = 0; i < patches.length; i++) {
+        if (patches[i].path[0] === 'missionBits') {
+            hasMissionBitsPatch = true;
+            break;
+        }
+    }
+    if (!hasMissionBitsPatch) {
+        return patches;
+    }
+    const coalesced: Patch[] = [];
+    for (let i = 0; i < patches.length; i++) {
+        if (patches[i].path[0] !== 'missionBits') {
+            coalesced.push(patches[i]);
+        }
+    }
+    for (const [bit, value] of diffMissionBits(a.missionBits, b.missionBits)) {
+        coalesced.push({ op: 'replace', path: ['missionBits', bit], value });
+    }
+    return coalesced.length > 0 ? coalesced : undefined;
+}
+
+function playerStateApplyDelta(state: PlayerState, delta: Patch[]): PlayerState {
+    const isPlainRecord = (v: unknown): v is PlayerState =>
+        Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+    if (!delta || delta.length === 0) {
+        return isPlainRecord(state) ? withComputedFreeSpace(state) : state;
+    }
+    let hasMissionBitsPatch = false;
+    for (let i = 0; i < delta.length; i++) {
+        if (delta[i].path[0] === 'missionBits') {
+            hasMissionBitsPatch = true;
+            break;
+        }
+    }
+    if (!hasMissionBitsPatch) {
+        const applied = patchApplyDelta(state, delta);
+        const result = isPlainRecord(applied) ? applied : state;
+        return isPlainRecord(result) ? withComputedFreeSpace(result) : result;
+    }
+    const otherPatches: Patch[] = [];
+    const bitPatches: Patch[] = [];
+    for (let i = 0; i < delta.length; i++) {
+        const patch = delta[i];
+        if (patch.path[0] === 'missionBits') {
+            bitPatches.push(patch);
+        } else {
+            otherPatches.push(patch);
+        }
+    }
+    const applied = otherPatches.length > 0 ? patchApplyDelta(state, otherPatches) : state;
+    const next = isPlainRecord(applied) ? applied : state;
+    if (!isPlainRecord(next)) {
+        return next;
+    }
+    let nextBits = Array.isArray(next.missionBits) ? next.missionBits : [];
+    for (let i = 0; i < bitPatches.length; i++) {
+        const patch = bitPatches[i];
+        if (patch.path.length === 1 && Array.isArray(patch.value)) {
+            nextBits = trimTrailingFalseBits(
+                patch.value as Array<boolean | null | undefined>,
+            );
+        } else if (patch.path.length === 2 && typeof patch.path[1] === 'number') {
+            setMissionBit(
+                nextBits,
+                patch.path[1],
+                patch.op === 'remove' ? false : Boolean(patch.value),
+            );
+        }
+    }
+    next.missionBits = nextBits;
+    return withComputedFreeSpace(next);
+}
+
 export const PlayerStatePlugin: Plugin = {
     name: 'PlayerStatePlugin',
     build(world) {
@@ -1036,6 +1111,7 @@ export const PlayerStatePlugin: Plugin = {
             codec: PlayerStateCodec,
             authority: 'entity-owner',
             allowOwnerRemoval: false,
+            preserveOwnerLocalDelta: true,
             merge: mergeCombatPlayerState,
             projectStateForPeer: (encoded, context) =>
                 projectPlayerStateForObserver(encoded, context.recipientEntity),
@@ -1056,93 +1132,9 @@ export const PlayerStatePlugin: Plugin = {
         }
         deltaMaker.addComponent(PlayerStateComponent, {
             componentType: PlayerStateCodec,
-            getDelta(a, b, patches) {
-                const raw = immerGetDelta(a, b, patches);
-                if (!raw) {
-                    return undefined;
-                }
-                let hasMissionBitsPatch = false;
-                for (const patch of raw) {
-                    if (patch.path[0] === 'missionBits') {
-                        hasMissionBitsPatch = true;
-                        break;
-                    }
-                }
-                if (!hasMissionBitsPatch) {
-                    return raw;
-                }
-                const coalesced: Patch[] = [];
-                for (const patch of raw) {
-                    if (patch.path[0] !== 'missionBits') {
-                        coalesced.push(patch);
-                    }
-                }
-                for (const [bit, value] of diffMissionBits(a.missionBits, b.missionBits)) {
-                    coalesced.push({ op: 'replace', path: ['missionBits', bit], value });
-                }
-                return coalesced.length > 0 ? coalesced : undefined;
-            },
-            applyDelta(componentData, delta) {
-                if (!delta || delta.length === 0) {
-                    return componentData;
-                }
-                let hasMissionBitsPatch = false;
-                for (const patch of delta) {
-                    if (patch.path[0] === 'missionBits') {
-                        hasMissionBitsPatch = true;
-                        break;
-                    }
-                }
-                if (!hasMissionBitsPatch) {
-                    return immerApplyDelta(componentData, delta);
-                }
-                const otherPatches: Patch[] = [];
-                const bitPatches: Patch[] = [];
-                for (const patch of delta) {
-                    if (patch.path[0] === 'missionBits') {
-                        bitPatches.push(patch);
-                    } else {
-                        otherPatches.push(patch);
-                    }
-                }
-                const next = otherPatches.length > 0
-                    ? immerApplyDelta(componentData, otherPatches)
-                    : componentData;
-                if (isDraft(next)) {
-                    if (!Array.isArray(next.missionBits)) {
-                        next.missionBits = [];
-                    }
-                    for (const patch of bitPatches) {
-                        if (patch.path.length === 1 && Array.isArray(patch.value)) {
-                            next.missionBits = trimTrailingFalseBits(
-                                patch.value as Array<boolean | null | undefined>,
-                            );
-                        } else if (patch.path.length === 2 && typeof patch.path[1] === 'number') {
-                            setMissionBit(
-                                next.missionBits,
-                                patch.path[1],
-                                patch.op === 'remove' ? false : Boolean(patch.value),
-                            );
-                        }
-                    }
-                    return next;
-                }
-                let nextBits = [...(next.missionBits ?? [])];
-                for (const patch of bitPatches) {
-                    if (patch.path.length === 1 && Array.isArray(patch.value)) {
-                        nextBits = trimTrailingFalseBits(
-                            patch.value as Array<boolean | null | undefined>,
-                        );
-                    } else if (patch.path.length === 2 && typeof patch.path[1] === 'number') {
-                        setMissionBit(
-                            nextBits,
-                            patch.path[1],
-                            patch.op === 'remove' ? false : Boolean(patch.value),
-                        );
-                    }
-                }
-                return withComputedFreeSpace({ ...next, missionBits: nextBits });
-            },
+            deltaType: patchDeltaType,
+            getDelta: playerStateGetDelta,
+            applyDelta: playerStateApplyDelta,
         });
     },
 };

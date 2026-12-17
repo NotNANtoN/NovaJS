@@ -1,5 +1,5 @@
 import 'jasmine';
-import { applyPatches, enablePatches, type Patch, produceWithPatches } from 'immer';
+import { applyPatches, cloneValue, diffValues, type Patch } from 'nova_ecs/patch';
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { getDefaultSystemData } from 'novadatainterface/SystemData';
@@ -113,7 +113,6 @@ import { TargetComponent } from './target_component';
 import { NpcWeaponAmmoComponent } from './weapon_plugin';
 import { WeaponsStateComponent } from './weapons_state';
 
-enablePatches();
 
 describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
     it('isolates BayReplenishStateResource per world and cleans up deleted carriers', () => {
@@ -1075,10 +1074,10 @@ describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
         const observerCopy = projectPlayerStateForObserver(subject, wingmateEntity) as Record<string, any>;
         expect(observerCopy.missionBits).toEqual([false, true]);
 
-        // Set high bit 50 on subject -> Immer produces patches; filter for wingmate & applyPatches.
-        const [afterSet, setPatches] = produceWithPatches(subject, draft => {
-            setMissionBit(draft.missionBits, 50, true);
-        });
+        // Set high bit 50 on subject -> diffValues produces patches; filter for wingmate & applyPatches.
+        const afterSet = cloneValue(subject);
+        setMissionBit(afterSet.missionBits, 50, true);
+        const setPatches = diffValues(subject, afterSet);
         const filteredSet = filterPlayerStateDeltaForObserver(
             setPatches,
             afterSet.wingId,
@@ -1094,9 +1093,9 @@ describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
         expect(observerAfterSet.missionBits[50]).toBeTrue();
 
         // Clear bit 50 -> wingmate cleanly shrinks back to [false, true] without holes or length drift.
-        const [afterClear, clearPatches] = produceWithPatches(afterSet, draft => {
-            setMissionBit(draft.missionBits, 50, false);
-        });
+        const afterClear = cloneValue(afterSet);
+        setMissionBit(afterClear.missionBits, 50, false);
+        const clearPatches = diffValues(afterSet, afterClear);
         const filteredClear = filterPlayerStateDeltaForObserver(
             clearPatches,
             afterClear.wingId,

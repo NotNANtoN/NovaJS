@@ -52,7 +52,6 @@ import { PlanetDataComponent } from '../nova_plugin/planet_plugin';
 import { ensureStartMenuStyles } from '../client/start_menu_styles';
 import { Spaceport } from '../spaceport/spaceport';
 import { domModalManager } from '../ui/dom_modal_manager';
-import { deImmerify } from '../util/deimmerify';
 import { ResizeEvent, ScreenSize } from './screen_size_plugin';
 import { persistDeparture } from './spaceport_departure';
 import { StatusBarResource } from './status_bar';
@@ -215,8 +214,6 @@ export const LandSystem = new System({
         }
         pluginState.spaceports.add(spaceport);
         const sessionState = pluginState;
-
-        deImmerify(playerShip);
         const preservedFireSync = getFireSyncLocalState(
             playerShip,
             playerShip.components.get(FireIntentComponent),

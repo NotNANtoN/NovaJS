@@ -1,4 +1,3 @@
-import { isDraft } from 'immer';
 import * as t from 'io-ts';
 import 'jasmine';
 import { isRight } from 'nova_ecs/either';
@@ -77,7 +76,7 @@ class DeferredSerializeCommunicator implements Communicator {
 
     sendMessage(message: unknown): void {
         // Model a real transport that serializes after the ECS step has
-        // finalized and revoked its Immer drafts.
+        // completed and subsequent mutations may occur.
         this.sent.push(message);
     }
 }
@@ -1330,54 +1329,60 @@ describe('Multiplayer Plugin', () => {
     });
 
 
-    it('drafts components of entities it owns', () => {
+    it('tracks deltas on components of entities it owns without proxies', () => {
         const testUuid = 'test entity uuid';
-        world1.entities.set(testUuid, new Entity()
+        const entity = new Entity()
             .addComponent(MultiplayerData, {
                 owner: 'world1 uuid',
             }).addComponent(BarComponent, {
                 y: 'a test component',
-            }));
+            });
+        world1.entities.set(testUuid, entity);
 
         world1.step();
 
         const bar = world1.entities.get(testUuid)?.components.get(BarComponent);
-        expect(isDraft(bar)).toBeTrue();
+        expect(bar).toEqual({ y: 'a test component' });
+        const deltaMaker = world1.resources.get(DeltaResource)!;
+        expect(deltaMaker.isComponentDirty(entity, BarComponent)).toBeFalse();
+        bar!.y = 'mutated';
+        expect(deltaMaker.isComponentDirty(entity, BarComponent)).toBeTrue();
     });
 
-    it('does not draft components of entities it does not own', () => {
+    it('does not track outbound deltas for entities it does not own', () => {
         const testUuid = 'test entity uuid';
-        world1.entities.set(testUuid, new Entity()
+        const entity = new Entity()
             .addComponent(MultiplayerData, {
                 owner: 'not me',
             }).addComponent(BarComponent, {
                 y: 'a test component',
-            }));
+            });
+        world1.entities.set(testUuid, entity);
 
         world1.step();
 
         const bar = world1.entities.get(testUuid)?.components.get(BarComponent);
-        expect(isDraft(bar)).toBeFalse();
+        expect(bar).toEqual({ y: 'a test component' });
     });
 
-    it('does not draft non-multiplayer components', () => {
+    it('does not track non-multiplayer components', () => {
         const testUuid = 'test entity uuid';
-        world1.entities.set(testUuid, new Entity()
+        const entity = new Entity()
             .addComponent(MultiplayerData, {
                 owner: 'world1 uuid',
             }).addComponent(BarComponent, {
                 y: 'a test component',
             }).addComponent(NonMultiplayer, {
                 z: 'not multiplayer'
-            }));
+            });
+        world1.entities.set(testUuid, entity);
 
         world1.step();
 
-        const bar = world1.entities.get(testUuid)?.components.get(BarComponent);
-        expect(isDraft(bar)).toBeTrue();
-
-        const nonMultiplaer = world1.entities.get(testUuid)?.components.get(NonMultiplayer);
-        expect(isDraft(nonMultiplaer)).toBeFalse();
+        const deltaMaker = world1.resources.get(DeltaResource)!;
+        expect(deltaMaker.isComponentDirty(entity, NonMultiplayer)).toBeFalse();
+        entity.components.get(NonMultiplayer)!.z = 'changed locally';
+        expect(deltaMaker.isComponentDirty(entity, NonMultiplayer)).toBeFalse();
     });
 
     it('sends full state on interest entry and removes state on exit', () => {

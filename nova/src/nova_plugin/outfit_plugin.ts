@@ -1,4 +1,3 @@
-import { produce } from 'immer';
 import * as t from 'io-ts';
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { OutfitData, OutfitPhysics } from 'novadatainterface/OutfitData';
@@ -44,35 +43,35 @@ export function outfitsStateFromRecord(
 
 export function applyOutfitPhysics(basePhysics: ShipPhysics,
     outfits: Iterable<readonly [OutfitData, number /* count */]>) {
-    return produce(basePhysics, (basePhysics) => {
-        for (const [outfit, count] of outfits) {
-            for (const [uncast, val] of Object.entries(outfit.physics)) {
-                const key = uncast as keyof OutfitPhysics;
-                if (typeof val === 'number') {
-                    if (key === 'freeMass') {
-                        basePhysics.freeMass = (basePhysics.freeMass ?? 0) - val * count;
-                        basePhysics.mass = (basePhysics.mass ?? 0) + val * count;
-                    } else if (key === 'freeCargo') {
-                        basePhysics.freeCargo = (basePhysics.freeCargo ?? 0) + val * count;
-                    } else if (basePhysics.hasOwnProperty(key)) {
-                        (basePhysics[key] as number) += val * count;
-                    }
+    const physics: ShipPhysics = { ...basePhysics };
+    for (const [outfit, count] of outfits) {
+        for (const [uncast, val] of Object.entries(outfit.physics)) {
+            const key = uncast as keyof OutfitPhysics;
+            if (typeof val === 'number') {
+                if (key === 'freeMass') {
+                    physics.freeMass = (physics.freeMass ?? 0) - val * count;
+                    physics.mass = (physics.mass ?? 0) + val * count;
+                } else if (key === 'freeCargo') {
+                    physics.freeCargo = (physics.freeCargo ?? 0) + val * count;
+                } else if (Object.prototype.hasOwnProperty.call(physics, key)) {
+                    (physics[key] as number) += val * count;
                 }
             }
         }
-        if (basePhysics.shieldRecharge !== undefined) {
-            basePhysics.shieldRecharge = Math.max(0, basePhysics.shieldRecharge);
-        }
-        if (basePhysics.armorRecharge !== undefined) {
-            basePhysics.armorRecharge = Math.max(0, basePhysics.armorRecharge);
-        }
-        if (basePhysics.energyRecharge !== undefined) {
-            basePhysics.energyRecharge = Math.max(0, basePhysics.energyRecharge);
-        }
-        if (basePhysics.deionize !== undefined) {
-            basePhysics.deionize = Math.max(0, basePhysics.deionize);
-        }
-    });
+    }
+    if (physics.shieldRecharge !== undefined) {
+        physics.shieldRecharge = Math.max(0, physics.shieldRecharge);
+    }
+    if (physics.armorRecharge !== undefined) {
+        physics.armorRecharge = Math.max(0, physics.armorRecharge);
+    }
+    if (physics.energyRecharge !== undefined) {
+        physics.energyRecharge = Math.max(0, physics.energyRecharge);
+    }
+    if (physics.deionize !== undefined) {
+        physics.deionize = Math.max(0, physics.deionize);
+    }
+    return physics;
 }
 
 export async function loadOutfitWeapons(outfits: OutfitsState, gameData: GameDataInterface,
@@ -140,6 +139,7 @@ export const OutfitPlugin: Plugin = {
             codec: OutfitsState,
             authority: 'entity-owner',
             allowOwnerRemoval: false,
+            preserveOwnerLocalDelta: true,
             merge: mergeCombatOutfits,
         });
         world.addComponent(AppliedOutfitsComponent);

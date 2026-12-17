@@ -1,5 +1,4 @@
 import { Entity } from 'nova_ecs/entity';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { GameData } from '../client/gamedata/GameData';
 import {
     acceptMission,
@@ -34,9 +33,9 @@ export interface PersLinkInfo {
     hailQuote?: number;
 }
 
-/** Plain copy of the ship's PersComponent (replicated to clients). */
+/** Read the ship's PersComponent (replicated to clients). */
 export function persLinkInfo(ship: Entity | undefined): PersLinkInfo | undefined {
-    const instance = plainSnapshot(ship?.components.get(PersComponent));
+    const instance = ship?.components.get(PersComponent);
     if (!instance) {
         return undefined;
     }
@@ -71,11 +70,11 @@ export async function findPersLinkOffer(
     if (!info) {
         return undefined;
     }
-    const state = plainSnapshot(player.components.get(PlayerStateComponent));
+    const state = player.components.get(PlayerStateComponent);
     if (!state) {
         return undefined;
     }
-    const outfits = plainSnapshot(player.components.get(OutfitsStateComponent));
+    const outfits = player.components.get(OutfitsStateComponent);
     const missionId = persLinkMissionFor(
         { linkMission: info.linkMission, flags: info.flags, activeOn: info.activeOn },
         {
@@ -130,7 +129,7 @@ export async function acceptPersLinkOffer(
     shipUuid: string,
 ): Promise<boolean> {
     const state = structuredClone(
-        plainSnapshot(player.components.get(PlayerStateComponent)));
+        player.components.get(PlayerStateComponent));
     if (!state) {
         return false;
     }

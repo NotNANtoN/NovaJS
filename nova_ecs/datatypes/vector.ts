@@ -1,5 +1,4 @@
 import { isLeft, right } from 'nova_ecs/either';
-import { immerable, isDraft } from 'immer';
 import * as t from 'io-ts';
 
 const TWO_PI = 2 * Math.PI;
@@ -29,7 +28,6 @@ export const VectorType = new t.Type<Vector, VectorLike>(
 );
 
 export class Vector implements VectorLike {
-    [immerable] = true;
     readonly x: number;
     readonly y: number;
 
@@ -55,23 +53,11 @@ export class Vector implements VectorLike {
     }
 
     addInPlace(other: VectorLike): this {
-        if (!isDraft(this)) {
-            return this.add(other) as this;
-        }
-        const draft = this as unknown as { x: number, y: number };
-        draft.x += other.x;
-        draft.y += other.y;
-        return this;
+        return this.add(other) as this;
     }
 
     addScaledInPlace(other: VectorLike, scale: number): this {
-        if (!isDraft(this)) {
-            return this.add({ x: other.x * scale, y: other.y * scale }) as this;
-        }
-        const draft = this as unknown as { x: number, y: number };
-        draft.x += other.x * scale;
-        draft.y += other.y * scale;
-        return this;
+        return this.add({ x: other.x * scale, y: other.y * scale }) as this;
     }
 
     subtract(other: VectorLike) {
@@ -115,13 +101,7 @@ export class Vector implements VectorLike {
     }
 
     scaleInPlace(scale: number): this {
-        if (!isDraft(this)) {
-            return this.scale(scale) as this;
-        }
-        const draft = this as unknown as { x: number, y: number };
-        draft.x *= scale;
-        draft.y *= scale;
-        return this;
+        return this.scale(scale) as this;
     }
 
     normalizeInPlace(targetLength = 1): this {

@@ -1,5 +1,3 @@
-import { isDraft, original } from "immer";
-import { unwrapDraftsDeep } from "./draft_snapshot";
 import { ArgsToData, ArgTypes, GetEntity, GetWorld, UUID } from "./arg_types";
 import { AsyncSystem, AsyncSystemResource } from "./async_system";
 import { Component } from "./component";
@@ -27,6 +25,8 @@ export type ProvideAsyncArgs<Data, Args extends readonly ArgTypes[]> =
         dispose?: (data: Data) => void,
     };
 
+const RETRY_NEXT_STEP = Symbol('provide-async-retry-next-step');
+
 export function ProvideAsync<Data, Args extends readonly ArgTypes[]>({ name, provided, update, factory, args, before, after, onError, dispose }: ProvideAsyncArgs<Data, Args>) {
     const updateEvents = [...update ?? []].map(component => ChangeEvents.get(component));
 
@@ -34,41 +34,45 @@ export function ProvideAsync<Data, Args extends readonly ArgTypes[]>({ name, pro
         name,
         events: [StepEvent, ...updateEvents],
         before, after,
-        args: [Optional(provided), AsyncProviderResource, GetWorld, UUID,
+        args: [Optional(provided), GetWorld, UUID,
             GetEntity, Optional(StepEvent), ...args] as const,
         skipIfApplyingPatches: true,
         exclusive: true,
-        canSkipStep(providedValue, asyncProviderData, _world, uuid, _entity, step, ..._args) {
+        canSkipStep(providedValue, world, uuid, _entity, step, ..._args) {
             if (!step) {
                 return false;
             }
             if (providedValue !== undefined) {
                 return true;
             }
-            const originalData = originalIfDraft(asyncProviderData);
-            return Boolean(originalData.get(name)?.get(uuid));
+            const asyncProviderData = world.resources.get(AsyncProviderResource);
+            const providerEntries = asyncProviderData?.get(name);
+            const state = providerEntries?.get(uuid);
+            if (state === RETRY_NEXT_STEP) {
+                providerEntries?.delete(uuid);
+                return true;
+            }
+            return Boolean(state);
         },
-        async step(providedValue, asyncProviderData, world, uuid, entity, step, ...args) {
+        async step(providedValue, world, uuid, entity, step, ...args) {
             const originalProvidedValue = entity.components.get(provided);
 
-            const originalData = originalIfDraft(asyncProviderData);
-            const running = originalData.get(name)?.get(uuid);
+            const liveProviderData = world.resources.get(AsyncProviderResource);
+            if (!liveProviderData) {
+                return;
+            }
+            const running = liveProviderData.get(name)?.get(uuid);
             if ((running || providedValue !== undefined) && step) {
                 return;
             }
 
-            // Since all arguments are drafted, this must be set on the original entity.
-            // Otherwise, it will only actually be set once this function completes.
             const runningSymbol = Symbol(); // Unique to this run
 
-            if (!originalData.has(name)) {
-                originalData.set(name, new Map());
+            if (!liveProviderData.has(name)) {
+                liveProviderData.set(name, new Map());
             }
-            // Set this on the original data so no new instances
-            // of this provider will run on `step` events. Otherwise,
-            // it only applies after this instance finishes.
-            const originalDataForProvider = originalData.get(name)!;
-            originalDataForProvider.set(uuid, runningSymbol);
+            const providerEntries = liveProviderData.get(name)!;
+            providerEntries.set(uuid, runningSymbol);
             try {
                 providedValue = await factory(...args);
 
@@ -82,7 +86,7 @@ export function ProvideAsync<Data, Args extends readonly ArgTypes[]>({ name, pro
 
                 // If this instance of the provider is the most recent run,
                 // then apply the provided data.
-                if (originalDataForProvider.get(uuid) === runningSymbol) {
+                if (providerEntries.get(uuid) === runningSymbol) {
 
                     // If the provided value is changed while the provider is running,
                     // don't set the value.
@@ -91,19 +95,18 @@ export function ProvideAsync<Data, Args extends readonly ArgTypes[]>({ name, pro
                         dispose?.(providedValue);
                         return;
                     }
-                    entity.components.set(
-                        provided, unwrapDraftsDeep(originalIfDraft(providedValue)));
+                    entity.components.set(provided, providedValue);
                 } else {
                     dispose?.(providedValue);
                 }
             } catch (e) {
-                if (originalDataForProvider.get(uuid) === runningSymbol) {
-                    asyncProviderData.get(name)?.delete(uuid);
+                if (providerEntries.get(uuid) === runningSymbol) {
+                    providerEntries.set(uuid, RETRY_NEXT_STEP);
                 }
                 (onError ?? console.warn)(e);
             } finally {
-                if (originalDataForProvider.get(uuid) === runningSymbol) {
-                    originalDataForProvider.delete(uuid);
+                if (providerEntries.get(uuid) === runningSymbol) {
+                    providerEntries.delete(uuid);
                 }
             }
         }
@@ -112,13 +115,6 @@ export function ProvideAsync<Data, Args extends readonly ArgTypes[]>({ name, pro
     system.query.stepHasPendingWork = (resources) =>
         resources.get(AsyncSystemResource)?.hasPendingPatches(system.name) ?? false;
     return system;
-}
-
-export function originalIfDraft<T>(val: T): T {
-    if (isDraft(val)) {
-        return original(val as any)!;
-    }
-    return val;
 }
 
 const AsyncProviderCleanup = new System({
@@ -139,4 +135,4 @@ export const ProvideAsyncPlugin: Plugin = {
         world.resources.set(AsyncProviderResource, new Map());
         world.addSystem(AsyncProviderCleanup);
     }
-}
+};

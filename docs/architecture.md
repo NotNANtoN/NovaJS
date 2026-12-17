@@ -7,7 +7,7 @@ NovaJS is a TypeScript browser and Node.js engine for *Escape Velocity: Nova* th
 | Package / Directory | Role |
 | :--- | :--- |
 | `nova/` | Main application: Express + WebSocket server (`nova/server.ts`), browser client (`nova/src/browser.ts`), PixiJS renderer (`nova/src/display/`), spaceport UI (`nova/src/spaceport/`), shared gameplay plugins (`nova/src/nova_plugin/`), and server infrastructure (`nova/src/server/`). |
-| `nova_ecs/` | Custom Entity Component System: `World`, `Entity`, `Component`, `Resource`, `Query`, `System`, `AsyncSystem`, Immer-backed snapshots, and multiplayer delta/replication plugins (`nova_ecs/plugins/`). |
+| `nova_ecs/` | Custom Entity Component System: `World`, `Entity`, `Component`, `Resource`, `Query`, `System`, `AsyncSystem`, zero-dependency plain-object structural diff/patch engine (`nova_ecs/patch.ts`), and multiplayer delta/replication plugins (`nova_ecs/plugins/`). |
 | `novaparse/` | Retail EV Nova binary data parser (`.ndat` / Mac resource forks) turning raw resources (`shïp`, `wëap`, `oütf`, `spöb`, `sÿst`, `mïsn`, `gövt`, `düde`, `përs`, `jünk`, `rlëD`, `PICT`, `snd`, etc.) into typed game objects. |
 | `novadatainterface/` | Pure TypeScript data contracts (`GameDataInterface`, `NovaDataInterface`, `ShipData`, `WeaponData`, `SystemData`, etc.) shared between `novaparse` and `nova`. |
 | `resource_fork/` | Low-level Classic Mac resource fork and `.rez` reader plus the shared pure-JS MacRoman decoder (`decodeMacRoman`). |
@@ -18,8 +18,8 @@ NovaJS is a TypeScript browser and Node.js engine for *Escape Velocity: Nova* th
 
 Each active star system runs an independent `nova_ecs` `World` stepped at a fixed 60 Hz tick rate on the server (with bounded catch-up) and predicted/interpolated on the client:
 
-- **Entities & Components:** Entities map `Component<T>` definitions to data. `World.singletonEntity` holds `SingletonComponent` for global/per-frame systems.
-- **Systems & Ordering:** `System` and `AsyncSystem` run on `StepEvent` (default) or explicit `EcsEvent` triggers, ordered topologically via `before`, `after`, `during`, and `Phase` markers.
+- **Entities & Components:** Entities map `Component<T>` definitions to plain mutable JS objects (zero Immer proxies). `World.singletonEntity` holds `SingletonComponent` for global/per-frame systems.
+- **Systems & Ordering:** `System` and `AsyncSystem` run on `StepEvent` (default) or explicit `EcsEvent` triggers, ordered topologically via `before`, `after`, `during`, and `Phase` markers. `AsyncSystem` clones mutable inputs via `nova_ecs/patch.ts`, diffs mutations via `diffValues`, and applies forward patches on the next world step.
 - **Singleton Rule:** Any `StepEvent` system that only reads Resources, Events, or nested Queries **must** include `SingletonComponent` in `args`; an empty component filter matches every entity in the world and executes $N$ times per tick.
 - **Spatial Indexing & Collisions:** `collisions_plugin.ts` uses zero-allocation flat `Float32Array` broadphase (`nova_ecs/spatial_kernels.ts`) with swept/SAT collision detection.
 - **Server/Client Separation:** `nova/src/server/` must never import browser or rendering modules (`client/`, `display/`, `spaceport/`, `pixi.js`, `@pixi/sound`). Browser-only bundling trims server-only plugins via shims in `scripts/build.mjs`.
@@ -27,7 +27,7 @@ Each active star system runs an independent `nova_ecs` `World` stepped at a fixe
 ## 3. Multiplayer Netcode & Authority
 
 - **Transport:** WebSocket server (`SocketChannelServer` + `CommunicatorServer`) multiplexes per-system rooms through `MultiRoom`.
-- **Replication:** `nova_ecs/plugins/multiplayer_plugin.ts` and `delta_plugin.ts` replicate component states with dirty tracking, interest management, and explicit per-component authority policies.
+- **Replication:** `nova_ecs/plugins/delta_plugin.ts` tracks baseline snapshots and emits wire-compatible structural patches (`nova_ecs/patch.ts`). `nova_ecs/plugins/multiplayer_plugin.ts` coordinates the modular `nova_ecs/plugins/multiplayer/` stack (`types.ts`, `fast_codec.ts`, `interest.ts`, `policy.ts`, `delta_filters.ts`, `session.ts`, `inbound_states.ts`, `inbound_deltas.ts`, `inbound.ts`, `outbound_interest.ts`, `outbound.ts`) for dirty tracking, interest management, and explicit per-component authority policies.
 - **Authority Split:**
   - **Server-authoritative:** Combat ledger (`combat_resources.ts`: shields, armor, ionization, fuel, ammo, credits), hull swaps, NPC simulation, stellar destruction, and persistence (`PlayerStore` with atomic rename writes and revision checks).
   - **Owner-authored:** Pilot flight inputs (`ControlState`), local prediction/reconciliation, and client-initiated state mutations validated against server policy (bits, missions, outfits, date, legal records, jumps).
@@ -38,7 +38,7 @@ Each active star system runs an independent `nova_ecs` `World` stepped at a fixe
 `MultiRoom` partitions star-system worlds by game-mode prefix (`realmRoomId` in `nova/src/nova_plugin/realm.ts`) so pilots in different modes never collide:
 
 - **Story Co-op (`story`):** Online EV Nova campaign using retail missions, NCB expressions/effects, governments, bar/spaceport services, escort wings, and persistent pilots saved in `PlayerStore`.
-- **Galactic Conquest (`conquest`):** Fast-paced territory-control and progression mode built on the same retail ship/weapon/system engine with sector capture, contracts, mining, and conquest upgrades (`nova/objects/Outfit/conquest%3A*.json`).
+- **Galactic Conquest (`conquest`):** Fast-paced territory-control and progression mode built on the same retail ship/weapon/system engine with sector capture, contracts, mining, and conquest upgrades (`nova/objects/Outfit/conquest%3A*.json`). Orchestrated by `nova/src/nova_plugin/conquest_mode.ts` across modular subsystems under `nova/src/nova_plugin/conquest/` (`runtime.ts`, `bot_spawning.ts`, `tactical_assess.ts`, `tactical_ai.ts`, `match_loop.ts`, `salvage.ts`).
 
 ## 5. Retail Data Pipeline
 
@@ -59,7 +59,7 @@ bun run verify
 `bun run verify` executes in sequence:
 1. `bun run typecheck` (`tsc --noEmit` — strict, blocking, zero errors)
 2. `bun run lint` (`oxlint --config .oxlintrc.json`)
-3. `bun run check:invariants` (`scripts/check_invariants.ts` — checks all 5 repo invariants)
+3. `bun run check:invariants` (`scripts/check_invariants.ts` — checks all 6 repo invariants, including `no-immer`)
 4. `bun run build` (`scripts/build.mjs` — esbuild browser bundle, parse worker, server)
 5. `bun run test` (`scripts/test.mjs` — parallel Jasmine test suite across all active `*_test.ts` files)
 

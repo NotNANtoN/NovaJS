@@ -1,5 +1,4 @@
 import 'jasmine';
-import { createDraft, finishDraft } from 'immer';
 import { Entity } from 'nova_ecs/entity';
 import { World } from 'nova_ecs/world';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
@@ -64,22 +63,23 @@ function movement(
 }
 
 describe('queued world sound snapshots', () => {
-    it('snapshots a drafted payload including loop metadata before notifying subscribers', () => {
+    it('snapshots a payload including loop metadata before notifying subscribers', () => {
         const world = new World('sound-snapshot');
-        const draft = createDraft({
+        const payload = {
             id: 'nova:302', loop: true, position: { x: 25, y: -50 },
-        });
-        let received: typeof draft | undefined;
+        };
+        const { proxy: revocablePayload, revoke } = Proxy.revocable(payload, {});
+        let received: typeof payload | undefined;
         world.events.get(SoundEvent).subscribe(data => {
-            expect(data).not.toBe(draft);
-            expect(data.position).not.toBe(draft.position);
-            received = data as typeof draft;
+            expect(data).not.toBe(revocablePayload);
+            expect(data.position).not.toBe(payload.position);
+            received = data as typeof payload;
         });
-        SoundEvent.emit(world.emit.bind(world), draft);
-        draft.id = 'nova:150';
-        draft.loop = false;
-        draft.position.x = 9_000;
-        finishDraft(draft);
+        SoundEvent.emit(world.emit.bind(world), revocablePayload);
+        payload.id = 'nova:150';
+        payload.loop = false;
+        payload.position.x = 9_000;
+        revoke();
         world.step();
         expect(received).toEqual({
             id: 'nova:302', loop: true, position: { x: 25, y: -50 },
@@ -101,7 +101,7 @@ describe('queued world sound snapshots', () => {
         ]);
     });
 
-    it('plays a forwarded asteroid impact after its movement draft is revoked', async () => {
+    it('plays a forwarded asteroid impact after its movement proxy is revoked', async () => {
         const source = new World('sound-source');
         const listener = new World('sound-listener');
         const play = jasmine.createSpy('play');
@@ -116,12 +116,12 @@ describe('queued world sound snapshots', () => {
             .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
         source.events.get(SoundEvent).subscribe(data => listener.emit(SoundEvent, data));
 
-        const draft = createDraft(movement(2_850, 0, 100, 0));
-        SoundEvent.emit(source.emit.bind(source), { id: 'nova:302', position: draft.position });
-        // Both queues still hold the impact when delta tracking finishes.
-        draft.position.x = 5_000;
-        finishDraft(draft);
-        expect(() => draft.position.x).toThrow();
+        const mov = movement(2_850, 0, 100, 0);
+        const { proxy: revocablePos, revoke } = Proxy.revocable(mov.position, {});
+        SoundEvent.emit(source.emit.bind(source), { id: 'nova:302', position: revocablePos });
+        (mov.position as { x: number }).x = 5_000;
+        revoke();
+        expect(() => revocablePos.x).toThrow();
         source.step();
         listener.step();
 

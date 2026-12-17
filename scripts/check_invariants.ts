@@ -456,24 +456,42 @@ function extractModuleImports(sourceFile: ts.SourceFile): ExtractedImport[] {
     }
 
     function visit(node: ts.Node) {
-        if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
+        if (ts.isImportDeclaration(node) && ts.isStringLiteralLike(node.moduleSpecifier)) {
             const isTypeOnly = Boolean(node.importClause?.isTypeOnly);
             pushSpecifier(node.moduleSpecifier, isTypeOnly);
-        } else if (ts.isExportDeclaration(node) && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) {
+        } else if (
+            ts.isExportDeclaration(node)
+            && node.moduleSpecifier
+            && ts.isStringLiteralLike(node.moduleSpecifier)
+        ) {
             pushSpecifier(node.moduleSpecifier, Boolean(node.isTypeOnly));
+        } else if (
+            ts.isImportEqualsDeclaration(node)
+            && ts.isExternalModuleReference(node.moduleReference)
+            && ts.isStringLiteralLike(node.moduleReference.expression)
+        ) {
+            pushSpecifier(node.moduleReference.expression, Boolean(node.isTypeOnly));
+        } else if (
+            ts.isImportTypeNode(node)
+            && ts.isLiteralTypeNode(node.argument)
+            && ts.isStringLiteralLike(node.argument.literal)
+        ) {
+            pushSpecifier(node.argument.literal, true);
         } else if (
             ts.isCallExpression(node)
             && node.expression.kind === ts.SyntaxKind.ImportKeyword
-            && node.arguments.length === 1
-            && ts.isStringLiteral(node.arguments[0])
+            && node.arguments.length >= 1
+            && (ts.isStringLiteral(node.arguments[0])
+                || ts.isNoSubstitutionTemplateLiteral(node.arguments[0]))
         ) {
             pushSpecifier(node.arguments[0], false);
         } else if (
             ts.isCallExpression(node)
             && ts.isIdentifier(node.expression)
             && node.expression.text === 'require'
-            && node.arguments.length === 1
-            && ts.isStringLiteral(node.arguments[0])
+            && node.arguments.length >= 1
+            && (ts.isStringLiteral(node.arguments[0])
+                || ts.isNoSubstitutionTemplateLiteral(node.arguments[0]))
         ) {
             pushSpecifier(node.arguments[0], false);
         }
@@ -760,6 +778,58 @@ export function checkTsSuppressions(
     }
 }
 
+export function checkNoImmer(
+    prodFiles: string[],
+    violations: Violation[],
+    options: { root?: string } = {},
+): void {
+    const root = options.root ?? REPO_ROOT;
+
+    for (const file of prodFiles) {
+        const content = readFileSync(file, 'utf8');
+        if (!content.includes('immer')) {
+            continue;
+        }
+        const relPath = normalizeRel(root, file);
+        const sourceFile = ts.createSourceFile(file, content, ts.ScriptTarget.Latest, true);
+
+        for (const imp of extractModuleImports(sourceFile)) {
+            if (imp.spec === 'immer' || imp.spec.startsWith('immer/')) {
+                violations.push({
+                    rule: 'no-immer',
+                    file: relPath,
+                    line: imp.line,
+                    message: `Do not import "${imp.spec}" in production TypeScript; use plain mutable objects and nova_ecs/patch`,
+                });
+            }
+        }
+
+        function visit(node: ts.Node) {
+            if (
+                ts.isCallExpression(node)
+                && ts.isPropertyAccessExpression(node.expression)
+                && ts.isIdentifier(node.expression.expression)
+                && node.expression.expression.text === 'Symbol'
+                && node.expression.name.text === 'for'
+                && node.arguments.length >= 1
+            ) {
+                const key = extractStaticString(node.arguments[0]);
+                if (key === 'immer-state') {
+                    const { line } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
+                    violations.push({
+                        rule: 'no-immer',
+                        file: relPath,
+                        line: line + 1,
+                        message: `Do not inspect Symbol.for('immer-state') in production TypeScript`,
+                    });
+                }
+            }
+            ts.forEachChild(node, visit);
+        }
+        visit(sourceFile);
+    }
+}
+
 export function runAllInvariants(root: string = REPO_ROOT): { prodFileCount: number; violations: Violation[] } {
     const prodTsFiles: string[] = [];
     for (const dirName of PROD_TS_ROOTS) {
@@ -773,6 +843,7 @@ export function runAllInvariants(root: string = REPO_ROOT): { prodFileCount: num
     checkNumericDebugIds(violations, { root });
     checkMacIntoshTextDecoder(violations, { root });
     checkTsSuppressions(prodTsFiles, violations, { root });
+    checkNoImmer(prodTsFiles, violations, { root });
 
     return { prodFileCount: prodTsFiles.length, violations };
 }
@@ -791,5 +862,5 @@ if (isEntrypoint) {
         }
         process.exit(1);
     }
-    console.log(`All 5 invariant checks passed across ${prodFileCount} production TypeScript files.`);
+    console.log(`All 6 invariant checks passed across ${prodFileCount} production TypeScript files.`);
 }

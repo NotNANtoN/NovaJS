@@ -1,6 +1,5 @@
 import { GovtData } from 'novadatainterface/GovtData';
 import { OutfitData } from 'novadatainterface/OutfitData';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Entity } from 'nova_ecs/entity';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
@@ -102,14 +101,9 @@ export class ShipInfo extends DomModal<Entity> {
     }
 
     private async render(): Promise<void> {
-        // Copied before the first await: loading governments and outfit names
-        // lets the world step, which revokes these component drafts.
-        const state = plainSnapshot(
-            this.input.components.get(PlayerStateComponent));
-        const shipData = plainSnapshot(
-            this.input.components.get(ShipDataComponent));
-        const outfits = plainSnapshot(
-            this.input.components.get(OutfitsStateComponent));
+        const state = this.input.components.get(PlayerStateComponent);
+        const shipData = this.input.components.get(ShipDataComponent);
+        const outfits = this.input.components.get(OutfitsStateComponent);
         await this.loadReferenceData(state?.legalRecords);
 
         const factsText = shipInfoFacts(state, shipData?.name, this.systemName, this.ladders);

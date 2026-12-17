@@ -3,7 +3,6 @@ import { Entities, GetEntity, UUID } from 'nova_ecs/arg_types';
 import { AsyncSystem } from 'nova_ecs/async_system';
 import { Component } from 'nova_ecs/component';
 import { deepEqual } from 'nova_ecs/deep_equal';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Entity } from 'nova_ecs/entity';
 import { DeathEvent } from './death_plugin';
 import { BoardingOutcomeEvent } from './boarding_plugin';
@@ -290,7 +289,7 @@ export function collectMissionSpawnCandidates(
                         shipSyst, systemId, systems));
                 })
                 .map(entry => {
-                    const snap = plainSnapshot(entry);
+                    const snap = { ...entry };
                     if (!snap.shipSystem) {
                         snap.shipSystem = missionShipSystemForEntry(entry);
                     }
@@ -323,7 +322,7 @@ export function applyGoalRecordingDelta(
     before: PlayerState,
     after: PlayerState,
 ): PlayerState {
-    const next = decodePlayerState(plainSnapshot(current));
+    const next = decodePlayerState(current);
     if (next._tag === 'Left') {
         throw new Error('Cannot merge goal progress into invalid player state');
     }
@@ -377,8 +376,8 @@ type GoalRecorder = Pick<MissionRuntime, 'recordShipGoal'>;
 const goalQueues = new WeakMap<object, Map<string, Promise<void>>>();
 
 /**
- * Record a special-ship goal without holding a step's Immer draft across the
- * mission-data await. Recordings for one pilot run in order, each starting
+ * Record a special-ship goal without holding a live component reference across
+ * the mission-data await. Recordings for one pilot run in order, each starting
  * from the entity's then-current state, and the result is written back onto
  * whatever PlayerState the entity carries once the await finishes.
  */
@@ -441,7 +440,7 @@ export function recordShipGoalDetached(
                 if (peerUuid === playerUuid) continue;
                 const peerState = peerEntity.components.get(PlayerStateComponent);
                 if (!peerState || !areWingmates(nextState, peerState)) continue;
-                const peerDecoded = decodePlayerState(plainSnapshot(peerState));
+                const peerDecoded = decodePlayerState(peerState);
                 if (peerDecoded._tag !== 'Right') continue;
                 const updatedPeer = peerDecoded.right;
                 updatedPeer.credits = Math.max(0, updatedPeer.credits + share);
@@ -1064,7 +1063,7 @@ const MissionProgressEchoSystem = new System({
             || !takePlayerStateEcho(multiplayer.owner, reconciliation, authority)) {
             return;
         }
-        const copy = decodePlayerState(plainSnapshot(state));
+        const copy = decodePlayerState(state);
         if (copy._tag === 'Right') {
             entity.components.set(PlayerStateComponent, copy.right);
         }

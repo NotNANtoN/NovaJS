@@ -1,4 +1,3 @@
-import { isDraft } from 'immer';
 import * as t from 'io-ts';
 import { Entities } from '../arg_types';
 import { EntityMap } from '../entity_map';
@@ -1119,38 +1118,18 @@ function wrapAngle(val: number): number {
     return val;
 }
 
-const IMMER_STATE = Symbol.for('immer-state');
-
 function setPositionInPlace(state: MovementState, x: number, y: number): void {
-    const wx = wrapCoordinate(x);
-    const wy = wrapCoordinate(y);
-    if (!(state as unknown as Record<symbol, unknown>)[IMMER_STATE]
-        && !(state.position as unknown as Record<symbol, unknown>)[IMMER_STATE]) {
-        (state.position as { x: number; y: number }).x = wx;
-        (state.position as { x: number; y: number }).y = wy;
-    } else {
-        state.position = new Position(wx, wy);
-    }
+    (state.position as { x: number; y: number }).x = wrapCoordinate(x);
+    (state.position as { x: number; y: number }).y = wrapCoordinate(y);
 }
 
 function setVelocityInPlace(state: MovementState, x: number, y: number): void {
-    if (!(state as unknown as Record<symbol, unknown>)[IMMER_STATE]
-        && !(state.velocity as unknown as Record<symbol, unknown>)[IMMER_STATE]) {
-        (state.velocity as { x: number; y: number }).x = x;
-        (state.velocity as { x: number; y: number }).y = y;
-    } else {
-        state.velocity = new Vector(x, y);
-    }
+    (state.velocity as { x: number; y: number }).x = x;
+    (state.velocity as { x: number; y: number }).y = y;
 }
 
 function setRotationInPlace(state: MovementState, angle: number): void {
-    const wa = wrapAngle(angle);
-    if (!(state as unknown as Record<symbol, unknown>)[IMMER_STATE]
-        && !(state.rotation as unknown as Record<symbol, unknown>)[IMMER_STATE]) {
-        (state.rotation as { angle: number }).angle = wa;
-    } else {
-        state.rotation = new Angle(wa);
-    }
+    (state.rotation as { angle: number }).angle = wrapAngle(angle);
 }
 
 function interpolateMovementStateInto(
@@ -1362,7 +1341,7 @@ export const RemoteMovementPresentationSystem = new System({
         state.turnBack = sampled.turnBack;
         state.accelerating = sampled.accelerating;
         if (sampled.turnTo instanceof Angle) {
-            if (state.turnTo instanceof Angle && !isDraft(state.turnTo)) {
+            if (state.turnTo instanceof Angle) {
                 (state.turnTo as { angle: number }).angle = sampled.turnTo.angle;
             } else {
                 state.turnTo = new Angle(sampled.turnTo.angle);
