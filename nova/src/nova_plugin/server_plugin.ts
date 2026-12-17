@@ -1,5 +1,5 @@
 import * as t from 'io-ts';
-import { isDraft, original } from 'immer';
+import { cloneValue, valuesEqual } from 'nova_ecs/patch';
 import { wallClockNow } from 'nova_ecs/plugins/time_plugin';
 import { Entities, GetEntity, GetWorld, UUID } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
@@ -367,13 +367,13 @@ export const PersistPlayerStateSystem = new System({
                 const now = wallClockNow();
                 if (record.nextSnapshotAt !== undefined && now < record.nextSnapshotAt) continue;
                 record.nextSnapshotAt = now + PLAYER_SNAPSHOT_INTERVAL_MS;
-                // Replication can consume dirty patches between saves. Retain
-                // only the immutable base identity, never the revocable draft,
-                // so an already-replicated mutation still reaches persistence.
-                const base = isDraft(state) ? original(state)! : state;
-                if (record.observedState === base
+                // Replication can consume dirty patches between saves. Compare
+                // against the last persisted snapshot so an already-replicated
+                // in-place mutation still reaches persistence.
+                if (record.observedState !== undefined
+                    && valuesEqual(record.observedState, state)
                     && !deltaMaker.isComponentDirty(entity, PlayerStateComponent as any)) continue;
-                record.observedState = base;
+                record.observedState = cloneValue(state);
                 const persistedState = toPersistentPlayerState(state);
                 void queueFlightSave(playerStore, record, persistedState).catch(error => {
                     record.observedState = undefined;

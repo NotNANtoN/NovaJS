@@ -14,7 +14,6 @@ import {
     sameResourceId,
 } from '../common/resource_id';
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
-import { plainSnapshot, unwrapDraftsDeep } from 'nova_ecs/draft_snapshot';
 
 export const CombatBalance = new t.Type<number, number, unknown>('CombatBalance',
     (v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0,
@@ -407,17 +406,13 @@ export function decodePlayerState(
 export function toPersistentPlayerState(
     state: PlayerState | PersistentPlayerState,
 ): PersistentPlayerState {
-    const detached = plainSnapshot(state);
-    const decoded = PersistentPlayerStateCodec.decode(detached);
+    const decoded = PersistentPlayerStateCodec.decode(state);
     if (decoded._tag === 'Left') {
         throw new Error('Cannot persist invalid player state');
     }
-    // Runtime state is commonly an Immer draft. Detach and deep-clone the
-    // canonical encoded shape synchronously so async PlayerStore saves never
-    // observe revoked proxies.
-    return structuredClone(unwrapDraftsDeep(
-        encodePersistentPlayerState(decoded.right),
-    ));
+    // Deep-clone the canonical encoded shape synchronously so async
+    // PlayerStore saves never observe subsequent in-flight mutations.
+    return structuredClone(encodePersistentPlayerState(decoded.right));
 }
 
 /**
@@ -427,20 +422,18 @@ export function toPersistentPlayerState(
 export function clonePlayerState(
     state: PersistentPlayerState,
 ): PersistentPlayerState {
-    return structuredClone(unwrapDraftsDeep(
-        PersistentPlayerStateCodec.encode(plainSnapshot(state)),
-    ));
+    return structuredClone(PersistentPlayerStateCodec.encode(state));
 }
 
 /**
- * Detach and deep-clone a live (possibly Immer-drafted) PlayerState into a
- * fresh decoded PlayerState with its computed `freeSpace` getter restored.
+ * Deep-clone a live PlayerState into a fresh decoded PlayerState with its
+ * computed `freeSpace` getter restored.
  */
 export function cloneDecodedPlayerState(
     state: PlayerState,
 ): PlayerState | undefined {
     const decoded = decodePlayerState(structuredClone(
-        unwrapDraftsDeep(encodePersistentPlayerState(plainSnapshot(state))),
+        encodePersistentPlayerState(state),
     ));
     return decoded._tag === 'Right' ? decoded.right : undefined;
 }

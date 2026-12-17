@@ -78,7 +78,6 @@ import {
     PlayerStateComponent,
 } from './player_state';
 import { classifyOutfitCategory, formatShopItemDescription, isPurchaseAvailable } from '../spaceport/availability';
-import { isDraft } from 'immer';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import * as SAT from 'sat';
 import { sweptHullTime } from './swept_collision';
@@ -705,14 +704,13 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
         const initialDelta = deltaMaker.getDelta(ship);
         expect(initialDelta?.componentStates?.has(MovementStateComponent.name)).toBeTrue();
         const mov = ship.components.get(MovementStateComponent)!;
-        expect(isDraft(mov)).toBeFalse();
 
         // Mutating turning in-place on the plain object still produces a MovementStateDelta
         mov.turning = 1;
         expect(deltaMaker.isDirty(ship)).toBeTrue();
         const stepDelta = deltaMaker.getDelta(ship);
         expect(stepDelta?.componentDeltas?.has(MovementStateComponent.name)).toBeTrue();
-        expect(isDraft(ship.components.get(MovementStateComponent))).toBeFalse();
+        expect(ship.components.get(MovementStateComponent)).toBe(mov);
     });
 
     it('clears allied Federation hostility, LastAttackerComponent, and TargetComponent when a Conquest player dies and respawns', async () => {

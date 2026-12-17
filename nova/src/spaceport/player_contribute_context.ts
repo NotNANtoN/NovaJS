@@ -6,9 +6,8 @@ import { loadPlayerContribute } from '../nova_plugin/player_contribute';
 import type { PlayerState } from '../nova_plugin/player_state';
 
 /**
- * The player's Contribute from plain (already snapshotted) state. Callers
- * must pass plainSnapshot copies: this awaits game data, which lets the world
- * step and revoke component drafts.
+ * Computes the player's Contribute mask from a snapshot of player state and
+ * outfits (pass cloned copies if live state may mutate while awaiting game data).
  */
 export function contributeForPlayer(
     gameData: GameDataInterface,

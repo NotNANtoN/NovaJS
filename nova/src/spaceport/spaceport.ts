@@ -3,7 +3,7 @@ import { PlanetData } from 'novadatainterface/PlanetData';
 import { AsyncSystemResource } from 'nova_ecs/async_system';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
+import { cloneValue } from 'nova_ecs/patch';
 import { Entity } from 'nova_ecs/entity';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { World } from 'nova_ecs/world';
@@ -46,7 +46,6 @@ import {
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { WeaponsStateComponent } from '../nova_plugin/weapons_state';
 import { DomModal, el, makeArtImage, makeUiButton, setElementVisible } from '../ui/dom_ui';
-import { deImmerify } from '../util/deimmerify';
 import {
     hasSpaceportService,
     resolveSpaceportPlanetData,
@@ -179,14 +178,11 @@ export class Spaceport extends DomModal<Entity> {
             try {
                 await this.presentServiceMissionOffers(MissionOfferLocation.Outfit);
                 if (!this.container.visible) return;
-                const outfits = plainSnapshot(
-                    this.input.components.get(OutfitsStateComponent)) ?? new Map();
-                const playerState = plainSnapshot(
-                    this.input.components.get(PlayerStateComponent));
+                const outfits = this.input.components.get(OutfitsStateComponent) ?? new Map();
+                const playerState = this.input.components.get(PlayerStateComponent);
                 this.outfitter.setPlayerState(playerState);
                 this.outfitter.setShipEntity(this.input);
-                this.outfitter.setShipData(plainSnapshot(
-                    this.input.components.get(ShipDataComponent)));
+                this.outfitter.setShipData(this.input.components.get(ShipDataComponent));
                 this.outfitter.onUpdateOutfits = (newOutfits) => {
                     this.input.components.set(OutfitsStateComponent, newOutfits);
                     if (playerState) {
@@ -224,8 +220,8 @@ export class Spaceport extends DomModal<Entity> {
             try {
                 await this.presentServiceMissionOffers(MissionOfferLocation.Shipyard);
                 if (!this.container.visible) return;
-                this.shipyard.setPlayerState(plainSnapshot(
-                    this.input.components.get(PlayerStateComponent)));
+                this.shipyard.setPlayerState(
+                    this.input.components.get(PlayerStateComponent));
                 const previousInput = this.input;
                 const previousFireSync = getFireSyncLocalState(
                     previousInput,
@@ -238,7 +234,7 @@ export class Spaceport extends DomModal<Entity> {
                     shipBuildWorld.resources.set(GameDataResource, gameData);
                     shipBuildWorld.resources.set(SystemIdResource, 'nova:128');
                     await shipBuildWorld.addPlugin(ClientSystemPlugin);
-                    const preservedOutfits = plainSnapshot(
+                    const preservedOutfits = cloneValue(
                         newInput.components.get(OutfitsStateComponent));
                     shipBuildWorld.entities.set('ship', newInput);
                     shipBuildWorld.step();
@@ -249,7 +245,6 @@ export class Spaceport extends DomModal<Entity> {
                     await shipBuildWorld.resources.get(AsyncSystemResource)?.done;
                     shipBuildWorld.step();
                     shipBuildWorld.entities.delete('ship');
-                    deImmerify(newInput);
                     newInput.components.set(FireSyncLocalStateComponent, previousFireSync);
                     newInput.components.delete(FireIntentComponent);
                     if (preservedOutfits && preservedOutfits.size > 0) {
@@ -267,7 +262,7 @@ export class Spaceport extends DomModal<Entity> {
                 const updatedState = newInput.components.get(PlayerStateComponent);
                 const origState = previousInput?.components.get(PlayerStateComponent);
                 if (updatedState && origState && updatedState !== origState) {
-                    Object.assign(origState, plainSnapshot(updatedState));
+                    Object.assign(origState, updatedState);
                 }
             } catch (error) {
                 reportDialogFailure('shipyard', error);
@@ -592,7 +587,7 @@ export class Spaceport extends DomModal<Entity> {
                 this.gameData, this.input, this.id, location);
             if (!this.container.visible) return;
             const rawState = this.input.components.get(PlayerStateComponent);
-            const state = plainSnapshot(rawState);
+            const state = rawState;
             if (state && offers.length > 0) {
                 this.controls.unbind();
                 for (const offer of offers) {

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
     checkMacIntoshTextDecoder,
+    checkNoImmer,
     checkNumericDebugIds,
     checkServerImportBoundary,
     checkSingletonStepSystems,
@@ -345,6 +346,26 @@ describe('check_invariants', () => {
 
             expect(violations.length).toBe(2);
             expect(violations.map(v => v.line)).toEqual([6, 8]);
+        });
+    });
+
+    describe('no-immer', () => {
+        it('catches immer imports and Symbol.for("immer-state") while ignoring comments and unrelated strings', () => {
+            const fixture = writeFixture(tempDir, 'nova_ecs/sample.ts', `
+                // import { produce } from 'immer';
+                import { createDraft } from 'immer';
+                const s = Symbol.for('immer-state');
+                const ok = 'shimmering light';
+                const okSym = Symbol.for('other-key');
+                void [createDraft, s, ok, okSym];
+            `);
+
+            const violations: Violation[] = [];
+            checkNoImmer([fixture], violations, { root: tempDir });
+
+            expect(violations.length).toBe(2);
+            expect(violations.map(v => v.rule)).toEqual(['no-immer', 'no-immer']);
+            expect(violations.map(v => v.line)).toEqual([3, 4]);
         });
     });
 });

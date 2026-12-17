@@ -13,7 +13,6 @@ import { MissionShipComponent } from './mission_ship_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { createInitialPlayerState, decodePlayerState, PlayerState, PlayerStateComponent } from './player_state';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 
 /**
  * Special-ship goals are observed by the server. recordShipGoal awaits
@@ -144,7 +143,7 @@ describe('networked special-ship goal recording', () => {
         const entity = client.entities.get('me')!;
         // A copy taken before the kill (e.g. a dialog holding its own state)
         // and written back afterwards replaces the whole component.
-        const stale = decodePlayerState(plainSnapshot(
+        const stale = decodePlayerState(structuredClone(
             entity.components.get(PlayerStateComponent)!));
         if (stale._tag === 'Left') throw new Error('invalid state');
         killTarget(server, shuttle, 'target');

@@ -1,0 +1,526 @@
+import { Emit, Entities, GetWorld } from '../../arg_types';
+import { Entity } from '../../entity';
+import { Optional } from '../../optional';
+import { System } from '../../system';
+import { setDifference } from '../../utils';
+import { DeltaResource } from '../delta_plugin';
+import { EncodedEntity, SerializerResource } from '../serializer_plugin';
+import {
+    GuidanceTargetTrackComponent,
+    MovementState,
+    MovementStateComponent,
+    quantizeMovementState,
+    queueGuidanceTargetSnapshot,
+} from '../movement_plugin';
+import { TimeResource, wallClockNow } from '../time_plugin';
+import { encodeMessageFast } from './fast_codec';
+import { computeInterest } from './interest';
+import {
+    findEntityComponentByName,
+    projectEncodedEntityForPeer,
+    replicationPolicies,
+    restoreEntityClientIntents,
+} from './policy';
+import {
+    ChatMessageEvent,
+    Comms,
+    InboundMultiplayerPhase,
+    Message,
+    MultiplayerData,
+    ServerClockOffsetResource,
+} from './types';
+import { MultiplayerSession } from './session';
+import { applyInboundEntityStates, InboundMessageContext } from './inbound_states';
+import { applyInboundEntityDeltas, reconcilePredictionAndStateHashes } from './inbound_deltas';
+
+const INITIAL_STATE_RETRY_MS = 500;
+
+export function createInboundMultiplayerSystem(session: MultiplayerSession) {
+    const {
+        communicator,
+        warn,
+        MultiplayerQuery,
+        lastMovementWireState,
+        latestInboundMovement,
+        networkTiming,
+        lastOwnerMovementTime,
+        lastClockReplyAt,
+        interestedEntitiesByPeer,
+        deferredOwnerClientIntent,
+        relayedDeltas,
+        relayedStates,
+        movementTimestamps,
+        movementSequences,
+        relayedChat,
+        added,
+        removed,
+        localIntentComponentChanges,
+        fullStateRequests,
+        endServerInputMode,
+        nextMovementSequence,
+        encodeEntityForPeers,
+        movementTimestamp,
+    } = session;
+
+    return new System({
+        name: 'InboundMultiplayer',
+        args: [MultiplayerQuery, Entities, Comms,
+               DeltaResource, SerializerResource, Emit,
+               TimeResource, Optional(ServerClockOffsetResource), GetWorld] as const,
+        during: [InboundMultiplayerPhase],
+        step: (query, entities, comms, deltaMaker, serializer, emit, time, serverClockOffset, world) => {
+            relayedDeltas.clear();
+            relayedStates.clear();
+            movementTimestamps.clear();
+            movementSequences.clear();
+            relayedChat.length = 0;
+            added.clear();
+            removed.clear();
+            localIntentComponentChanges.clear();
+            fullStateRequests.clear();
+            if (comms.uuid && communicator.uuid && comms.uuid !== communicator.uuid) {
+                // Change the owner of all entities owned by our previous uuid
+                // to our current uuid.
+                for (const [, , multiplayerData] of query) {
+                    if (multiplayerData.owner === comms.uuid) {
+                        multiplayerData.owner = communicator.uuid;
+                    }
+                }
+            }
+
+            comms.uuid = communicator.uuid;
+            if (!comms.uuid) {
+                // Can't do anything if we don't have a uuid.
+                return;
+            }
+
+            const isAdmin = comms.admins.has(comms.uuid);
+            const localTime = time.fixedDelta_ms === undefined
+                ? Math.max(time.time, wallClockNow())
+                : time.time;
+            if (time.fixedDelta_ms === undefined) {
+                // A lightweight multiplayer-only world (such as the browser
+                // room shell) may not install TimePlugin. Keep its sender
+                // clock advancing instead of reusing its initial fallback.
+                time.time = localTime;
+            }
+
+            function observeSourceClock(source: string, sourceTime: number) {
+                const clock = networkTiming.clock(source);
+                clock.observeArrival(sourceTime, localTime);
+                if (serverClockOffset && comms.admins.has(source)) {
+                    serverClockOffset.offset = clock.offset;
+                }
+            }
+
+            function mapSourceTime(
+                source: string,
+                sourceTime: number | undefined,
+            ): number {
+                if (sourceTime === undefined || !Number.isFinite(sourceTime)) {
+                    return localTime;
+                }
+
+                const clock = networkTiming.clock(source);
+                if (!clock.initialized) clock.observeArrival(sourceTime, localTime);
+                // Ordering is per entity/sequence, not a shared cursor that
+                // accidentally restamps older snapshots of unrelated ships.
+                return sourceTime + clock.offset;
+            }
+
+            function recordRemoteGuidance(entity: Entity, state: MovementState,
+                source: string, sourceTime: number | undefined, sequence?: number): void {
+                let track = entity.components.get(GuidanceTargetTrackComponent);
+                if (!track) {
+                    track = { snapshots: [] };
+                    entity.components.set(GuidanceTargetTrackComponent, track);
+                }
+                track.clock = networkTiming.clock(source);
+                queueGuidanceTargetSnapshot(track, state,
+                    sourceTime ?? localTime - track.clock.offset, sequence);
+            }
+
+            function movementMetadata(
+                messageSource: string,
+                uuid: string,
+                message: Message,
+            ) {
+                const sourceTimeValue = message.movementTimestamps?.get(uuid)
+                    ?? message.sentAt;
+                const sourceTime = sourceTimeValue !== undefined
+                    && Number.isFinite(sourceTimeValue)
+                    ? sourceTimeValue
+                    : undefined;
+                const sequenceValue = message.movementSequences?.get(uuid);
+                const sequence = sequenceValue !== undefined
+                    && Number.isInteger(sequenceValue)
+                    && sequenceValue >= 0
+                    ? sequenceValue
+                    : undefined;
+                return {
+                    sourceTime,
+                    sequence,
+                    presentationTime: mapSourceTime(
+                        messageSource, sourceTime),
+                };
+            }
+
+            function acceptMovement(
+                uuid: string,
+                source: string,
+                peerIsAdmin: boolean,
+                sequence: number | undefined,
+                sourceTime: number | undefined,
+            ): boolean {
+                const previous = latestInboundMovement.get(uuid);
+                if (!previous) {
+                    latestInboundMovement.set(uuid, {
+                        source,
+                        peerIsAdmin,
+                        sequence,
+                        sourceTime,
+                    });
+                    return true;
+                }
+                if (previous.peerIsAdmin && !peerIsAdmin) {
+                    return false;
+                }
+                if (!(peerIsAdmin && !previous.peerIsAdmin) && previous.source === source) {
+                    if (sequence !== undefined && previous.sequence !== undefined) {
+                        if (sequence <= previous.sequence) {
+                            return false;
+                        }
+                    } else if (sequence === undefined && previous.sequence !== undefined) {
+                        return false;
+                    } else if (sourceTime !== undefined && previous.sourceTime !== undefined) {
+                        if (sourceTime <= previous.sourceTime) {
+                            return false;
+                        }
+                    }
+                }
+                previous.source = source;
+                previous.peerIsAdmin = peerIsAdmin;
+                previous.sequence = sequence;
+                previous.sourceTime = sourceTime;
+                return true;
+            }
+
+
+
+            function rememberOwnerMovement(
+                uuid: string,
+                movementState: MovementState,
+                source: string,
+                owner: string,
+                sourceTime: number | undefined,
+            ): void {
+                if (isAdmin && source === owner) {
+                    // An owner pose means it left input mode (for example a
+                    // scripted jump, or a client without prediction).
+                    endServerInputMode(uuid);
+                    const clock = networkTiming.clock(source);
+                    const at = sourceTime ?? localTime - clock.offset;
+                    lastOwnerMovementTime.set(uuid, { source, at });
+                    const quantized = quantizeMovementState(movementState);
+                    lastMovementWireState.set(uuid, quantized);
+                    const entity = entities.get(uuid);
+                    if (!entity) {
+                        return;
+                    }
+                    let track = entity.components.get(
+                        GuidanceTargetTrackComponent);
+                    if (!track) {
+                        track = { snapshots: [] };
+                        entity.components.set(
+                            GuidanceTargetTrackComponent, track);
+                    }
+                    track.clock = clock;
+                    queueGuidanceTargetSnapshot(track, quantized, at);
+                }
+            }
+
+            function encodeReplicatedEntity(
+                entity: Entity,
+                uuid: string,
+                owner: string,
+            ): EncodedEntity {
+                return encodeEntityForPeers(
+                    serializer, entity, uuid, owner, comms.uuid!, isAdmin);
+            }
+
+            function randomAdmin() {
+                const remoteAdmins = [...comms.admins]
+                    .filter(admin => admin !== comms.uuid);
+                return remoteAdmins[
+                    Math.floor(Math.random() * remoteAdmins.length)
+                ];
+            }
+
+            // Request initial state (and retry periodically if the first request
+            // raced with server room initialization or was dropped).
+            if (!comms.initialStateRequested) {
+                if (isAdmin) {
+                    // The authoritative world is already the source of truth.
+                    comms.initialStateRequested = true;
+                } else {
+                    const admin = randomAdmin();
+                    if (admin) {
+                        sendMessage({
+                            requestState: {
+                                uuids: new Set(),
+                                invert: true,
+                            }
+                        }, admin);
+                        comms.initialStateRequested = true;
+                        session.lastInitialStateRequestAt = localTime;
+                    }
+                }
+            } else if (!isAdmin
+                && !comms.initialStateReceived
+                && communicator.connected.value
+                && localTime - session.lastInitialStateRequestAt >= INITIAL_STATE_RETRY_MS) {
+                const admin = randomAdmin();
+                if (admin) {
+                    sendMessage({
+                        requestState: {
+                            uuids: new Set(),
+                            invert: true,
+                        }
+                    }, admin);
+                    session.lastInitialStateRequestAt = localTime;
+                }
+            }
+
+            function sendMessage(message: Message, destination?: string) {
+                // `sentAt` is always in this communicator's clock domain.
+                // In particular, a server must not forward a client-owned
+                // timestamp from an incoming packet.
+                communicator.sendMessage(
+                    encodeMessageFast(message, localTime),
+                    destination,
+                );
+            }
+
+            const entityMap = new Map<string, { entity: Entity; data: { owner: string } }>();
+            for (let i = 0; i < query.length; i++) {
+                const row = query[i];
+                entityMap.set(row[0], { entity: row[1], data: row[2] });
+            }
+            let cachedEntityUuids: Set<string> | undefined;
+            const getEntityUuids = () => cachedEntityUuids ??= new Set(entityMap.keys());
+            function interestedEntityUuids(peer: string): Set<string> {
+                return computeInterest(entityMap, [peer],
+                    interestedEntitiesByPeer).get(peer)!;
+            }
+            // Capture local client-intent edges before applying inbound state. A
+            // merge may make the eventual value equal to its new tracking
+            // baseline; the edge must still be emitted (especially keyup).
+            if (!isAdmin) {
+                for (const [uuid, { entity, data }] of entityMap) {
+                    if (data.owner !== comms.uuid) {
+                        continue;
+                    }
+                    for (const [componentName] of replicationPolicies.entriesWithIntent()) {
+                        const component = findEntityComponentByName(entity, componentName);
+                        if (component && deltaMaker.isComponentDirty(entity, component)) {
+                            let changed = localIntentComponentChanges.get(uuid);
+                            if (!changed) {
+                                changed = new Set();
+                                localIntentComponentChanges.set(uuid, changed);
+                            }
+                            changed.add(componentName);
+                        }
+                    }
+                }
+            }
+            if (isAdmin) {
+                for (const [uuid, intents] of deferredOwnerClientIntent) {
+                    const entry = entityMap.get(uuid);
+                    if (!entry) {
+                        deferredOwnerClientIntent.delete(uuid);
+                        continue;
+                    }
+                    if (restoreEntityClientIntents(entry.entity, intents)) {
+                        deferredOwnerClientIntent.delete(uuid);
+                    }
+                }
+            }
+
+            // Drain incoming messages before processing so an exception on one
+            // message can never re-run and wedge InboundMultiplayer on every
+            // subsequent tick.
+            const incomingMessages = comms.messages;
+            comms.messages = [];
+
+            // Apply changes from messages
+            for (const { source, message } of incomingMessages) {
+                try {
+                const peerIsAdmin = comms.admins.has(source);
+                if (peerIsAdmin && message.state !== undefined) {
+                    comms.initialStateReceived = true;
+                }
+                if (message.clockReply) {
+                    const clock = networkTiming.clock(source);
+                    const previousOffset = clock.offset;
+                    const previousRate = clock.rate;
+                    const accepted = clock.acceptReply(message.clockReply, localTime);
+                    if (accepted && peerIsAdmin && serverClockOffset) {
+                        serverClockOffset.offset = clock.offset;
+                        networkTiming.clockAdjusted(source, previousOffset, previousRate);
+                    }
+                }
+                if (message.sentAt !== undefined
+                    && Number.isFinite(message.sentAt)) {
+                    observeSourceClock(source, message.sentAt);
+                    if (peerIsAdmin) networkTiming.observeServerPacket(source, message.sentAt, localTime);
+                }
+                if (message.clockProbe && Number.isSafeInteger(message.clockProbe.id)
+                    && message.clockProbe.id > 0
+                    && (peerIsAdmin || (isAdmin && communicator.peers.current.value.has(source)))
+                    && localTime - (lastClockReplyAt.get(source) ?? -Infinity) >= 100) {
+                    lastClockReplyAt.set(source, localTime);
+                    sendMessage({ clockReply: {
+                        id: message.clockProbe.id, receivedAt: localTime, sentAt: localTime,
+                    } }, source);
+                }
+
+                // Set admins
+                if (peerIsAdmin && message.admins) {
+                    comms.admins = message.admins;
+                }
+
+                // Handle chat messages
+                if (message.chat && message.chat.length > 0) {
+                    for (const entry of message.chat) {
+                        if (isAdmin) {
+                            relayedChat.push(entry);
+                        } else {
+                            if (entry.to === comms.uuid || entry.to === 'all' || entry.from === comms.uuid) {
+                                emit(ChatMessageEvent, entry);
+                            }
+                        }
+                    }
+                }
+
+                // Send requested states
+                if (message.requestState) {
+                    const entityUuids = getEntityUuids();
+                    let uuidsToSend: string[];
+                    if (message.requestState.invert) {
+                        uuidsToSend = [...setDifference(entityUuids, message.requestState.uuids)];
+                    } else {
+                        uuidsToSend = [...message.requestState.uuids].filter(
+                            uuid => entityUuids.has(uuid));
+                    }
+                    // The filters above use the start-of-step snapshot, which
+                    // can still name an entity a peer removed earlier in this
+                    // same step.
+                    uuidsToSend = uuidsToSend.filter(
+                        uuid => entityMap.has(uuid));
+                    if (isAdmin) {
+                        const interested = interestedEntityUuids(source);
+                        uuidsToSend = uuidsToSend.filter(
+                            uuid => interested.has(uuid));
+                    }
+
+                    const recipientEntity = isAdmin
+                        ? [...entityMap.values()].find(({ data }) => data.owner === source)?.entity
+                        : undefined;
+                    const stateMovementTimestamps = new Map<string, number>();
+                    const stateMovementSequences = new Map<string, number>();
+                    const state = new Map<string, EncodedEntity>();
+                    for (const entityUuid of uuidsToSend) {
+                        const entry = entityMap.get(entityUuid);
+                        if (!entry) continue;
+                        try {
+                            const { entity } = entry;
+                            const owner = entity.components
+                                .get(MultiplayerData)?.owner ?? '';
+                            const encoded = encodeReplicatedEntity(entity, entityUuid, owner);
+                            const projected = isAdmin
+                                ? projectEncodedEntityForPeer(
+                                    encoded, owner, source, entity, recipientEntity)
+                                : encoded;
+                            state.set(entityUuid, projected);
+                            if (entity.components.has(MovementStateComponent)) {
+                                stateMovementTimestamps.set(entityUuid, movementTimestamp(entityUuid, localTime));
+                                stateMovementSequences.set(
+                                    entityUuid, nextMovementSequence(entityUuid));
+                            }
+                        } catch (error) {
+                            warn(`Failed to encode entity '${entityUuid}' for state request: ${error}`);
+                        }
+                    }
+
+                    sendMessage({
+                        state,
+                        movementTimestamps: stateMovementTimestamps,
+                        movementSequences: stateMovementSequences,
+                    }, source);
+                    if (isAdmin) {
+                        const known = interestedEntitiesByPeer.get(source)
+                            ?? new Set<string>();
+                        for (const uuid of state.keys()) {
+                            known.add(uuid);
+                        }
+                        interestedEntitiesByPeer.set(source, known);
+                    }
+                }
+
+
+                const msgCtx: InboundMessageContext = {
+                    session,
+                    world,
+                    source,
+                    peerIsAdmin,
+                    isAdmin,
+                    localTime,
+                    comms: comms as typeof comms & { uuid: string },
+                    entities,
+                    entityMap,
+                    deltaMaker,
+                    serializer,
+                    emit,
+                    movementMetadata,
+                    acceptMovement,
+                    recordRemoteGuidance,
+                    rememberOwnerMovement,
+                    encodeReplicatedEntity,
+                };
+                applyInboundEntityStates(msgCtx, message);
+                applyInboundEntityDeltas(msgCtx, message);
+                } catch (error) {
+                    warn(`Error processing inbound message from '${source}': ${error}`);
+                }
+            }
+            if (!isAdmin) {
+                reconcilePredictionAndStateHashes(
+                    session,
+                    serializer,
+                    comms.uuid,
+                    comms.admins,
+                    entityMap,
+                    incomingMessages,
+                    localTime,
+                );
+            }
+            networkTiming.advance(localTime);
+            for (const peer of communicator.peers.current.value) {
+                if (peer === comms.uuid || (!isAdmin && !comms.admins.has(peer))) continue;
+                const probe = networkTiming.clock(peer).probe(localTime);
+                if (probe) sendMessage({ clockProbe: probe }, peer);
+            }
+
+            if (fullStateRequests.size > 0) {
+                // Request state from a (maybe) trusted source
+                for (const [source, uuids] of fullStateRequests) {
+                    sendMessage({
+                        requestState: {
+                            uuids, invert: false,
+                        }
+                    }, source);
+                }
+            }
+        },
+    });
+}

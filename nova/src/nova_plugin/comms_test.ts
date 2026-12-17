@@ -1,5 +1,4 @@
 import 'jasmine';
-import { createDraft, finishDraft } from 'immer';
 import { Entity } from 'nova_ecs/entity';
 import { Comms } from '../spaceport/comms_panel';
 import { commsButtonSlots } from '../spaceport/comms_panel_layout';
@@ -354,15 +353,15 @@ describe('comms async lifecycle and transactions', () => {
         });
     }
 
-    it('does not retain a revocable player-state draft across chained loading', async () => {
+    it('does not retain a stale player-state reference across chained loading', async () => {
         const comms = panel();
-        const draft = createDraft(createInitialPlayerState());
-        comms.input.components.set(PlayerStateComponent, draft);
+        const initial = createInitialPlayerState();
+        comms.input.components.set(PlayerStateComponent, initial);
         offer(comms, 'S201');
         const load = deferred<any>();
         comms.gameData.data.Mission = { get: () => load.promise };
         const accepting = comms.acceptContract();
-        comms.input.components.set(PlayerStateComponent, finishDraft(draft));
+        comms.input.components.set(PlayerStateComponent, structuredClone(initial));
         load.resolve({ ...getDefaultMissionData(), id: 'nova:201' });
         await accepting;
         expect(comms.input.components.get(PlayerStateComponent).activeMissions.length).toBe(2);

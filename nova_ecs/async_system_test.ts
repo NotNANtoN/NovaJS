@@ -1,4 +1,3 @@
-import { createDraft, finishDraft } from 'immer';
 import 'jasmine';
 import { v4 } from 'uuid';
 import { Entities, UUID } from './arg_types';
@@ -553,7 +552,7 @@ describe('async system', () => {
             .toEqual('changed bar');
     });
 
-    it('can use a draft that is later revoked as an arg', async () => {
+    it('snapshots mutable args before the async step yields', async () => {
         const foos: number[] = [];
         const logSystem = new AsyncSystem({
             name: 'LogSystem',
@@ -567,14 +566,13 @@ describe('async system', () => {
         world.addSystem(logSystem);
 
         const foo = { x: 123 };
-        const draftFoo = createDraft(foo);
         const entity = new Entity()
-            .addComponent(FOO_COMPONENT, draftFoo);
+            .addComponent(FOO_COMPONENT, foo);
 
         world.entities.set('testEntity', entity);
 
         world.step();
-        finishDraft(draftFoo);
+        foo.x = 999;
         entity.components.set(FOO_COMPONENT, { x: 456 });
         clock.tick(11);
         await world.resources.get(AsyncSystemResource)?.done;

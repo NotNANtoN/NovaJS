@@ -1,6 +1,5 @@
 import { createInitialPlayerState } from '../nova_plugin/player_state';
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
-import { createDraft, finishDraft } from 'immer';
 import {
     buildPilotChoices,
     canEnterShip,
@@ -53,15 +52,16 @@ describe('start menu action state', () => {
         expect(shouldArchivePilot(fresh, true, 1_000)).toBeTrue();
     });
 
-    it('does not throw when a revoked death draft reaches the menu', () => {
-        const draft = createDraft(createInitialPlayerState());
-        draft.diedAt = 12_345;
-        finishDraft(draft);
-        expect(() => draft.diedAt).toThrow();
-        expect(() => canEnterShip(draft)).not.toThrow();
-        expect(canEnterShip(draft)).toBeFalse();
-        expect(() => pilotDeathNotice(draft)).not.toThrow();
-        expect(pilotDeathNotice(draft)).toContain('LOAD A SAVED PILOT');
+    it('does not throw when a revoked death proxy reaches the menu', () => {
+        const state = createInitialPlayerState();
+        state.diedAt = 12_345;
+        const { proxy: revoked, revoke } = Proxy.revocable(state, {});
+        revoke();
+        expect(() => revoked.diedAt).toThrow();
+        expect(() => canEnterShip(revoked)).not.toThrow();
+        expect(canEnterShip(revoked)).toBeFalse();
+        expect(() => pilotDeathNotice(revoked)).not.toThrow();
+        expect(pilotDeathNotice(revoked)).toContain('LOAD A SAVED PILOT');
     });
 
     it('describes record and file quarantine distinctly', () => {

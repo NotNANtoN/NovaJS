@@ -41,7 +41,6 @@ import { CreateTime } from './create_time';
 import { DamagedEvent } from './death_plugin';
 import { System } from 'nova_ecs/system';
 import { EmitNow, UUID } from 'nova_ecs/arg_types';
-import { createDraft, finishDraft } from 'immer';
 
 describe('translational swept hull geometry', () => {
     const zero = { x: 0, y: 0 };
@@ -160,12 +159,13 @@ describe('collision broad and narrow phases', () => {
         expect(collisions).toEqual([]);
     });
 
-    it('does not retain a revoked shape-array draft when colliding', () => {
-        const draft = createDraft([triangle().shapes[0], triangle().shapes[0]]);
-        const hull = new CompositeHull(draft as unknown as CompositeHull['shapes']);
+    it('does not retain a revoked shape-array proxy when colliding', () => {
+        const shapes = [triangle().shapes[0], triangle().shapes[0]];
+        const { proxy: revocableShapes, revoke } = Proxy.revocable(shapes, {});
+        const hull = new CompositeHull(revocableShapes);
         const other = new CompositeHull([triangle().shapes[0], triangle().shapes[0]]);
         expect(hull.collides(other)).toBeTrue();
-        const shapes = finishDraft(draft);
+        revoke();
         Object.assign(hull, { shapes: [...shapes] });
         expect(() => hull.collides(other)).not.toThrow();
         expect(hull.collides(other)).toBeTrue();
@@ -215,14 +215,17 @@ describe('collision broad and narrow phases', () => {
         expect(world.resources.get(MovementStartsResource)!.count).toBe(0);
     });
 
-    it('copies pre-movement coordinates rather than retaining revoked drafts', () => {
+    it('copies pre-movement coordinates rather than retaining object references', () => {
         const world = movingWorld();
-        const movement = createDraft(world.entities.get('hitter')!.components.get(MovementStateComponent)!);
+        const { proxy: movement, revoke } = Proxy.revocable(
+            world.entities.get('hitter')!.components.get(MovementStateComponent)!,
+            {},
+        );
         const starts = world.resources.get(MovementStartsResource)!;
         CaptureCollisionMovementSystem.step(starts, world.resources.get(TimeResource)!, [
-            ['hitter', movement as unknown as MovementState, undefined],
+            ['hitter', movement, undefined],
         ], undefined);
-        finishDraft(movement);
+        revoke();
         world.removeSystem(CaptureCollisionMovementSystem);
         expect(() => world.step()).not.toThrow();
         expect(starts.indexById.size).toBe(0);

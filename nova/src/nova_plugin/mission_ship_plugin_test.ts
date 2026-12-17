@@ -1,5 +1,4 @@
 import 'jasmine';
-import { createDraft, finishDraft } from 'immer';
 import { Entity } from 'nova_ecs/entity';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { PersBecomesSpecialShipComponent } from './pers_plugin';
@@ -25,7 +24,7 @@ describe('mission ship spawn candidates', () => {
         state.activeMissions = missions;
         return new Entity()
             .addComponent(MultiplayerData, { owner: 'client-1' })
-            .addComponent(PlayerStateComponent, createDraft(state));
+            .addComponent(PlayerStateComponent, state);
     }
 
     const mission = {
@@ -35,14 +34,13 @@ describe('mission ship spawn candidates', () => {
         acceptedDate: 7,
     };
 
-    it('detaches mission entries from the drafts they came from', () => {
-        // The spawn loop awaits mission and ship data, and each await lets the
-        // world step, which revokes these drafts. Reading one afterwards threw
-        // and took the server process down.
-        const entity = playerEntity([mission]);
+    it('detaches mission entries from live player state', () => {
+        const entry = { ...mission };
+        const entity = playerEntity([entry]);
         const candidates = collectMissionSpawnCandidates(
             [['player', entity]], undefined, 'nova:130');
-        finishDraft(entity.components.get(PlayerStateComponent));
+        entry.missionId = 'nova:mutated';
+        entry.acceptedDate = 999;
 
         expect(candidates.length).toBe(1);
         expect(candidates[0].token).toBe('client-1');
@@ -137,10 +135,10 @@ describe('detached special-ship goal recording', () => {
         expect(merged.freeSpace).toBe(current.freeSpace);
     });
 
-    it('does not touch a draft after it has been revoked', async () => {
+    it('does not touch a proxy after it has been revoked', async () => {
         const state = createInitialPlayerState();
-        const draft = createDraft(state);
-        const entity = new Entity('p').addComponent(PlayerStateComponent, draft);
+        const { proxy: revocableState, revoke } = Proxy.revocable(state, {});
+        const entity = new Entity('p').addComponent(PlayerStateComponent, revocableState);
         const runtime = {
             async recordShipGoal(working: PlayerState) {
                 await Promise.resolve();
@@ -150,8 +148,8 @@ describe('detached special-ship goal recording', () => {
         };
         const pending = recordShipGoalDetached(runtime as never,
             new Map([['p', entity]]), 'p', 'm', 'destroyed');
-        // The step ends: the draft is finished and replaced.
-        entity.components.set(PlayerStateComponent, finishDraft(draft));
+        revoke();
+        entity.components.set(PlayerStateComponent, state);
         await pending;
         expect(entity.components.get(PlayerStateComponent)!.missionBits[3]).toBeTrue();
     });

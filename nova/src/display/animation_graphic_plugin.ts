@@ -13,7 +13,6 @@ import {
 import { Provide } from "nova_ecs/provide";
 import { ProvideAsync } from "nova_ecs/provide_async";
 import { System } from "nova_ecs/system";
-import { currentIfDraft } from "../util/deimmerify";
 import { AnimationComponent, ExplosionDataComponent } from "../nova_plugin/animation_plugin";
 import { GameDataResource } from "../nova_plugin/game_data_resource";
 import { PlanetComponent } from "../nova_plugin/planet_plugin";
@@ -101,15 +100,15 @@ const AnimationGraphicLoader = ProvideAsync({
     update: [AnimationComponent],
     dispose: graphic => graphic.dispose(),
     async factory(animation, gameData, entity, existingGraphic) {
-        const key = animationKey(currentIfDraft(animation)!);
+        const key = animationKey(animation);
         if (existingGraphic && !existingGraphic.managed.disposed
             && (builtFrom.get(existingGraphic) ?? key) === key) {
             builtFrom.set(existingGraphic, key);
             return existingGraphic;
         }
         const graphic = new AnimationGraphic({
-            gameData: currentIfDraft(gameData)!,
-            animation: currentIfDraft(animation)!,
+            gameData,
+            animation,
         });
         builtFrom.set(graphic, key);
         await graphic.buildPromise;
@@ -260,12 +259,12 @@ const SyncAnimationGraphicInsert = new System({
             entity.components.delete(AnimationGraphicLoadedComponent);
         }
 
-        const anim = currentIfDraft(animation)!;
+        const anim = animation;
         const key = animationKey(anim);
         const isExplosion = entity.components.has(ExplosionDataComponent);
         const pooled = isExplosion ? takePooledExplosionGraphic(key) : undefined;
         const graphic = pooled ?? new AnimationGraphic({
-            gameData: currentIfDraft(gameData)!,
+            gameData,
             animation: anim,
         });
 

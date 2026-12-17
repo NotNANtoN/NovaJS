@@ -1,4 +1,3 @@
-import { isDraft, original } from 'immer';
 import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import type { SystemData } from 'novadatainterface/SystemData';
 import { Entity } from 'nova_ecs/entity';
@@ -115,7 +114,7 @@ function unwrapKey(gameData?: object): object | undefined {
     if (!gameData || typeof gameData !== 'object') {
         return undefined;
     }
-    return isDraft(gameData) ? (original(gameData) ?? gameData) : gameData;
+    return gameData;
 }
 
 function getStore(gameData?: object): SystemStateStore {

@@ -1,6 +1,5 @@
 import { TradeCommodity } from 'novadatainterface/CommodityData';
 import { PlanetData } from 'novadatainterface/PlanetData';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { Entity } from 'nova_ecs/entity';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
@@ -195,8 +194,7 @@ export class TradeCenter extends DomModal<Entity> {
         if (shipId !== undefined) {
             await this.syncCargoCapacity(shipId);
         }
-        const state = plainSnapshot(
-            this.input.components.get(PlayerStateComponent));
+        const state = this.input.components.get(PlayerStateComponent);
         if (state) {
             try {
                 this.planet = await this.gameData.data.Planet.get(this.planetId);

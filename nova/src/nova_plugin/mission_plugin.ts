@@ -42,7 +42,6 @@ import {
     PendingMissionSoundComponent,
 } from './ncb_runtime';
 import { SystemVariantIndex, variantIndexForCatalog } from './system_variants';
-import { plainSnapshot } from 'nova_ecs/draft_snapshot';
 import { OutfitsStateComponent } from './outfit_plugin';
 import { dueRegenerations, recordStellarRegenerated } from './stellar_destruction';
 import { FUEL_PER_JUMP } from './fuel';
@@ -1390,7 +1389,7 @@ const MissionExpirationSystem = new AsyncSystem({
         // step, but cröns and regeneration read and change it after awaits.
         // Work on a plain copy and write it back if NCB changed it.
         const before = new Map(
-            [...(plainSnapshot(context.outfits) ?? new Map())].map(
+            [...(context.outfits ?? new Map())].map(
                 ([id, value]) => [id, { count: value.count }] as const));
         const outfits = new Map(
             [...before].map(([id, value]) => [id, { count: value.count }] as const));

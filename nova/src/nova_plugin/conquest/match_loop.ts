@@ -1,0 +1,344 @@
+import { Entities } from 'nova_ecs/arg_types';
+import { Angle } from 'nova_ecs/datatypes/angle';
+import { Position } from 'nova_ecs/datatypes/position';
+import { Vector } from 'nova_ecs/datatypes/vector';
+import { Entity } from 'nova_ecs/entity';
+import { Optional } from 'nova_ecs/optional';
+import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
+import { System } from 'nova_ecs/system';
+import { SingletonComponent } from 'nova_ecs/world';
+import { v4 as uuid } from 'uuid';
+import { BoardingNoticeComponent } from '../boarding_notice';
+import { EntityBudgetResource } from '../entity_budget';
+import { GameDataResource } from '../game_data_resource';
+import { PlatformResource } from '../platform_plugin';
+import { CombatAuthorityComponent } from '../combat_resources';
+import { SystemIdResource } from '../system_id_resource';
+import { RealmModeResource } from '../realm';
+import {
+    AURORAN_GOVT,
+    CONQUEST_AURORA_SYSTEM,
+    CONQUEST_SOL_SYSTEM,
+    CONQUEST_SYSTEM_LABELS,
+    ConquestBotComponent,
+    ConquestFaction,
+    conquestFactionFromGovt,
+    conquestGovtFromFaction,
+    estimateHullCombatTier,
+    FEDERATION_GOVT,
+    isConquestMode,
+    isConquestPocketSystem,
+    pickConquestArchetype,
+    pickUniqueConquestCallsign,
+    playerConquestFaction,
+} from '../conquest_config';
+import {
+    CONQUEST_CAPTURE_TEAM_CREDIT_BONUS,
+    CONQUEST_SECTOR_CAPTURE_RADIUS,
+    CONQUEST_STATE_BROADCAST_INTERVAL_MS,
+    CONQUEST_STATE_ENTITY_UUID,
+    ConquestMatchControllerResource,
+    ConquestWorldStateComponent,
+    resolveConquestMatchController,
+} from '../conquest_match';
+import { advanceConquestContracts } from '../conquest_contracts';
+import {
+    ConquestPlanetsQuery,
+    ConquestPlayersQuery,
+    ConquestRuntimeResource,
+    ConquestShipsQuery,
+    resolveConquestSystemPlanets,
+    wrappedDistSq,
+} from './runtime';
+import { spawnConquestBotEntity } from './bot_spawning';
+
+/**
+ * Server-authoritative Galactic Conquest match coordinator:
+ * - Evaluates orbital sector capture around each corridor sector's primary stellar
+ * - Awards team-wide capture credits, spawns allied defense patrols on flip,
+ *   and advances active Capture War Contracts
+ * - Advances war score tickets, checks Victory conditions & schedules auto-reset
+ * - Replicates `ConquestWorldStateComponent` to connected Conquest clients
+ */
+export const ConquestMatchSystem = new System({
+    name: 'ConquestMatch',
+    args: [
+        SingletonComponent,
+        GameDataResource,
+        SystemIdResource,
+        PlatformResource,
+        TimeResource,
+        Entities,
+        EntityBudgetResource,
+        ConquestPlayersQuery,
+        ConquestShipsQuery,
+        ConquestPlanetsQuery,
+        Optional(RealmModeResource),
+        ConquestRuntimeResource,
+        Optional(ConquestMatchControllerResource),
+    ] as const,
+    step(
+        _singleton,
+        gameData,
+        systemId,
+        platform,
+        time,
+        entities,
+        budget,
+        players,
+        ships,
+        planets,
+        systemGameMode,
+        runtime,
+        matchControllerResource,
+    ) {
+        if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
+            return;
+        }
+        if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
+            return;
+        }
+        const conquestPlayers = players.filter(([, state]) => isConquestMode(state));
+        if (conquestPlayers.length === 0) {
+            return;
+        }
+
+        const controller = resolveConquestMatchController(matchControllerResource);
+        const systemPlanets = resolveConquestSystemPlanets(gameData, systemId, planets);
+        const captureCenter = systemPlanets[0] ?? new Position(0, 0);
+        const captureRadiusSq = CONQUEST_SECTOR_CAPTURE_RADIUS * CONQUEST_SECTOR_CAPTURE_RADIUS;
+
+        // 1. Periodically sync live player & bot roster metadata into match scoreboard
+        const lastSyncAt = runtime.lastPilotSyncAt ?? -Infinity;
+        const shouldSyncPilots = time.time < lastSyncAt || (time.time - lastSyncAt) >= 500;
+        if (shouldSyncPilots) {
+            runtime.lastPilotSyncAt = time.time;
+        }
+
+        let fedInZone = 0;
+        let aurInZone = 0;
+        const capturingPilotIds: { federation: string[]; auroran: string[] } = {
+            federation: [],
+            auroran: [],
+        };
+
+        for (const [
+            shipUuid,
+            mov,
+            shipComp,
+            ,
+            ,
+            playerState,
+            disabled,
+            conquestBot,
+            ,
+            ,
+            destruction,
+            playerDeath,
+            jump,
+            cloak,
+        ] of ships) {
+            if (
+                disabled
+                || destruction
+                || playerDeath
+                || jump?.phase === 'departing'
+                || jump?.phase === 'arriving'
+                || (cloak?.cloaked && (cloak.alpha ?? 1) < 0.5)
+            ) {
+                continue;
+            }
+            let faction: ConquestFaction | undefined;
+            if (playerState && isConquestMode(playerState)) {
+                faction = conquestFactionFromGovt(playerConquestFaction(playerState, shipComp?.id));
+                if (shouldSyncPilots) {
+                    controller.upsertPilot({
+                        id: shipUuid,
+                        name: playerState.pilotName || 'Captain',
+                        faction,
+                        tier: estimateHullCombatTier(shipComp?.id),
+                        systemId,
+                        isBot: false,
+                    });
+                }
+            } else if (conquestBot) {
+                faction = conquestFactionFromGovt(conquestBot.factionGovt);
+                if (shouldSyncPilots) {
+                    controller.upsertPilot({
+                        id: shipUuid,
+                        name: conquestBot.callsign,
+                        faction,
+                        tier: estimateHullCombatTier(shipComp?.id, conquestBot.tier),
+                        systemId,
+                        isBot: true,
+                    });
+                }
+            }
+            if (!faction) {
+                continue;
+            }
+            const dx = mov.position.x - captureCenter.x;
+            const dy = mov.position.y - captureCenter.y;
+            if (dx * dx + dy * dy <= captureRadiusSq) {
+                if (faction === 'federation') {
+                    fedInZone++;
+                    capturingPilotIds.federation.push(shipUuid);
+                } else {
+                    aurInZone++;
+                    capturingPilotIds.auroran.push(shipUuid);
+                }
+            }
+        }
+
+        // 2. Advance Orbital Sector Capture
+        const dtSeconds = time.delta_s > 0 ? time.delta_s : 0.016;
+        const captureResult = controller.stepSectorCapture({
+            systemId,
+            fedShipsInZone: fedInZone,
+            aurShipsInZone: aurInZone,
+            capturingPilotIds,
+            dtSeconds,
+            now: time.time,
+        });
+
+        let forceBroadcast = false;
+
+        if (captureResult.flippedTo) {
+            forceBroadcast = true;
+            const winnerFaction = captureResult.flippedTo;
+            const winnerGovt = conquestGovtFromFaction(winnerFaction);
+            const factionLabel = winnerFaction === 'federation' ? 'Federation' : 'Auroran Empire';
+            const sectorLabel = CONQUEST_SYSTEM_LABELS[systemId] ?? systemId;
+
+            // Pay team-wide credit bonus + advance Capture War Contracts
+            for (const [playerUuid, pState] of conquestPlayers) {
+                const playerEnt = entities.get(playerUuid);
+                if (!playerEnt) continue;
+                const pFaction = conquestFactionFromGovt(playerConquestFaction(pState));
+                if (pFaction === winnerFaction) {
+                    pState.credits = Math.max(0, (pState.credits ?? 0) + CONQUEST_CAPTURE_TEAM_CREDIT_BONUS);
+                    const contractCompletions = advanceConquestContracts(
+                        pState,
+                        { kind: 'capture', systemId, newOwner: winnerFaction },
+                        true,
+                    );
+                    for (const completed of contractCompletions) {
+                        controller.addWarScore(completed.faction, completed.warScoreReward, time.time);
+                    }
+                    const authority = playerEnt.components.get(CombatAuthorityComponent);
+                    if (authority && !authority.retired) {
+                        authority.state.credits = pState.credits;
+                        authority.commit();
+                        authority.project(playerEnt);
+                    }
+                    const extraContract = contractCompletions.length > 0
+                        ? ` + Contract (+${contractCompletions[0]!.creditReward.toLocaleString()} cr)`
+                        : '';
+                    playerEnt.components.set(BoardingNoticeComponent, {
+                        text: `🚩 ${sectorLabel} captured by ${factionLabel}! +${CONQUEST_CAPTURE_TEAM_CREDIT_BONUS.toLocaleString()} cr team bonus${extraContract}`,
+                    });
+                } else {
+                    playerEnt.components.set(BoardingNoticeComponent, {
+                        text: `⚠️ ${factionLabel} seized orbital control of ${sectorLabel}!`,
+                    });
+                }
+            }
+
+            // Spawn 2 allied defense patrol warships at the newly captured sector
+            const usedCallsigns = new Set<string>();
+            for (const ent of entities.values()) {
+                const b = ent.components.get(ConquestBotComponent);
+                if (b) usedCallsigns.add(b.callsign);
+            }
+            for (let i = 0; i < 2; i++) {
+                const callsign = pickUniqueConquestCallsign(winnerGovt, usedCallsigns);
+                usedCallsigns.add(callsign);
+                const archetype = pickConquestArchetype(callsign);
+                const bearing = (i * Math.PI) + Math.random() * 0.6;
+                const spawnPos = new Position(
+                    captureCenter.x + Math.cos(bearing) * 90,
+                    captureCenter.y + Math.sin(bearing) * 90,
+                );
+                try {
+                    const patrol = spawnConquestBotEntity(
+                        gameData,
+                        budget,
+                        {
+                            callsign,
+                            archetype,
+                            mode: 'attack',
+                            factionGovt: winnerGovt,
+                            homeSystem: winnerFaction === 'auroran'
+                                ? CONQUEST_AURORA_SYSTEM
+                                : CONQUEST_SOL_SYSTEM,
+                            tier: 2,
+                            gatheredCredits: 0,
+                            lastModeSwitchAt: time.time,
+                            upgradePending: false,
+                        },
+                        spawnPos,
+                        new Angle(bearing),
+                        new Vector(Math.cos(bearing) * 55, Math.sin(bearing) * 55),
+                    );
+                    if (patrol) {
+                        entities.set(uuid(), patrol);
+                    }
+                } catch {
+                    break;
+                }
+            }
+        }
+
+        // 3. Tick global war tickets, Victory trigger & Auto-Reset loop
+        const matchTick = controller.tickMatch(time.time);
+        if (matchTick.victoryTriggered) {
+            forceBroadcast = true;
+            const winnerLabel = matchTick.victoryTriggered === 'federation'
+                ? 'FEDERATION VICTORY'
+                : 'AURORAN EMPIRE VICTORY';
+            const reason = controller.getState().victoryReason ?? '';
+            for (const [playerUuid] of conquestPlayers) {
+                entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
+                    text: `🏆 ${winnerLabel}! ${reason}`,
+                });
+            }
+        } else if (matchTick.matchReset) {
+            forceBroadcast = true;
+            const matchNum = controller.getState().matchNumber;
+            runtime.matchStartedAt = time.time;
+            runtime.nextRivalRaidWaveAt = undefined;
+            for (const [playerUuid] of conquestPlayers) {
+                entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
+                    text: `⚔️ Galactic Conquest Match #${matchNum} started — contest the Frontier!`,
+                });
+            }
+        }
+
+        // 4. Replicate server-authoritative ConquestWorldStateComponent to clients
+        const version = controller.getVersion();
+        const prevBroadcast = runtime.lastStateBroadcast;
+        const stateEnt = entities.get(CONQUEST_STATE_ENTITY_UUID);
+        const broadcastDue = !stateEnt
+            || forceBroadcast
+            || !prevBroadcast
+            || time.time < prevBroadcast.at
+            || (
+                prevBroadcast.version !== version
+                && (time.time - prevBroadcast.at) >= CONQUEST_STATE_BROADCAST_INTERVAL_MS
+            );
+
+        if (broadcastDue) {
+            const snapshot = controller.toReplicatedSnapshot();
+            if (stateEnt) {
+                stateEnt.components.set(ConquestWorldStateComponent, snapshot);
+            } else {
+                const created = new Entity('ConquestMatchState')
+                    .addComponent(MultiplayerData, { owner: 'server' })
+                    .addComponent(ConquestWorldStateComponent, snapshot);
+                entities.set(CONQUEST_STATE_ENTITY_UUID, created);
+            }
+            runtime.lastStateBroadcast = { at: time.time, version };
+        }
+    },
+});

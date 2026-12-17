@@ -2,7 +2,6 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import * as t from 'io-ts';
-import { unwrapDraftsDeep } from 'nova_ecs/draft_snapshot';
 import {
     clonePlayerState,
     createInitialPlayerState,
@@ -84,7 +83,7 @@ export type StartingStateFactory =
     () => PersistentPlayerState | Promise<PersistentPlayerState>;
 
 function cloneEncodedEntity(ship: EncodedEntity): EncodedEntity {
-    return structuredClone(unwrapDraftsDeep(ship));
+    return structuredClone(ship);
 }
 
 function cloneSnapshot(snapshot: PlayerSnapshot): PlayerSnapshot {

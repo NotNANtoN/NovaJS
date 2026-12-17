@@ -1,6 +1,6 @@
-import { isDraft, Patch } from 'immer';
 import * as t from 'io-ts';
 import 'jasmine';
+import { Patch } from '../patch';
 import { GetEntity } from '../arg_types';
 import { Component } from '../component';
 import { set } from '../datatypes/set';
@@ -362,7 +362,6 @@ describe('Delta Plugin', () => {
 
         expect(delta!.componentStates?.get(BooleanComponent.name)).toBeTrue();
         expect(entity.components.get(BooleanComponent)).toBeTrue();
-        expect(isDraft(entity.components.get(BooleanComponent))).toBeFalse();
         expect(deltaMaker1.getDelta(entity)).toBeUndefined();
     });
 
@@ -507,10 +506,9 @@ describe('Delta Plugin', () => {
         const retry = deltaMaker1.getDelta(entity);
         expect(retry?.componentStates?.get(ThrowingComponent.name))
             .toEqual({ value: 1 });
-        expect(isDraft(entity.components.get(ThrowingComponent))).toBeTrue();
     });
 
-    it('retries after a custom delta throws without leaving a revoked draft', () => {
+    it('retries after a custom delta throws without corrupting baseline', () => {
         const ThrowingComponent =
             new Component<{ value: number }>('ThrowingDelta');
         const ValueType = t.type({ value: t.number });
@@ -533,11 +531,10 @@ describe('Delta Plugin', () => {
         expect(() => deltaMaker1.getDelta(entity))
             .toThrowError('delta failed');
         expect(entity.components.get(ThrowingComponent)!.value).toBe(2);
-        expect(isDraft(entity.components.get(ThrowingComponent))).toBeTrue();
 
         const retry = deltaMaker1.getDelta(entity);
-        expect(retry?.componentStates?.get(ThrowingComponent.name))
-            .toEqual({ value: 2 });
+        expect(retry?.componentDeltas?.get(ThrowingComponent.name))
+            .toEqual([{ op: 'replace', path: ['value'], value: 2 }]);
 
         entity.components.get(ThrowingComponent)!.value = 3;
         const subsequent = deltaMaker1.getDelta(entity);
