@@ -531,7 +531,7 @@ type FenceShopRequest =
     | (CombatShopRequestBase & { action: 'recover'; item?: string; resolveAction?: CombatShopAction })
     | (CombatShopRequestBase & { action: 'sync'; item?: string; resolveAction?: CombatShopAction });
 type TransactShopRequest =
-    | (CombatShopRequestBase & { action: 'open' | 'close' | 'refuel' })
+    | (CombatShopRequestBase & { action: 'open' | 'close' | 'refuel'; outfits?: Array<[string, number]> })
     | (CombatShopRequestBase & { action: 'buy' | 'sell' | 'ship'; item: string; outfits?: Array<[string, number]> })
     | (CombatShopRequestBase & { action: 'grant'; item: string; source: ShipGrantSource; outfits?: Array<[string, number]> });
 

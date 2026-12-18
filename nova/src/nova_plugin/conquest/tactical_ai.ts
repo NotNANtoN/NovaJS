@@ -36,7 +36,6 @@ import {
     ConquestSectorOwner,
     conquestFactionFromGovt,
     conquestNextHopToward,
-    conquestOreCreditValue,
     conquestRaidDestination,
     estimateHullCombatTier,
     evaluateShipCombatPower,
@@ -45,6 +44,7 @@ import {
     pickConquestArchetype,
     shouldBotRetreat,
 } from '../conquest_config';
+import { conquestOreCreditValue } from '../conquest_cargo';
 import { CONQUEST_SECTOR_CAPTURE_RADIUS } from '../conquest_match';
 import {
     CONQUEST_TACTICAL_REASSESS_MS,

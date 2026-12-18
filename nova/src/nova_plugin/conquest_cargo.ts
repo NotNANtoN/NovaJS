@@ -188,10 +188,23 @@ export function rollConquestAsteroidCommodity(
     return { commodity: rolled.name, rarity: rolled.rarity };
 }
 
-const PLANET_SYSTEM_MAP: Readonly<Record<string, string>> = {
-    [CONQUEST_SOL_PLANET]: CONQUEST_SOL_SYSTEM,
-    [CONQUEST_AURORA_PLANET]: CONQUEST_AURORA_SYSTEM,
-};
+/**
+ * Compute the estimated credit value of floating asteroid/salvage ore
+ * in Galactic Conquest mode (used for bot credit gathering and value previews).
+ * Frontier Sector yields a +25% hazard bonus.
+ */
+export function conquestOreCreditValue(
+    commodity: string,
+    tons: number,
+    hasUpgradedScoop = false,
+    isFrontier = false,
+): number {
+    const cleanTons = Number.isFinite(tons) ? Math.max(1, Math.floor(tons)) : 1;
+    const perTon = conquestCargoUnitPrice(commodity);
+    const scoopMultiplier = hasUpgradedScoop ? 1.5 : 1;
+    const frontierMultiplier = isFrontier ? 1.25 : 1;
+    return Math.round(cleanTons * perTon * scoopMultiplier * frontierMultiplier);
+}
 
 /**
  * Best-effort lookup of which Conquest corridor system owns a planet ID.
@@ -200,10 +213,11 @@ export function conquestSystemForPlanet(planetId: string | undefined): string | 
     if (!planetId) {
         return undefined;
     }
-    for (const [knownPlanet, sys] of Object.entries(PLANET_SYSTEM_MAP)) {
-        if (sameResourceId(knownPlanet, planetId)) {
-            return sys;
-        }
+    if (sameResourceId(planetId, CONQUEST_SOL_PLANET)) {
+        return CONQUEST_SOL_SYSTEM;
+    }
+    if (sameResourceId(planetId, CONQUEST_AURORA_PLANET)) {
+        return CONQUEST_AURORA_SYSTEM;
     }
     return undefined;
 }

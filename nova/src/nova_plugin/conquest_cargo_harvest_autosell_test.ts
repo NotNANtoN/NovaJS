@@ -932,7 +932,7 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
                 revision: authority.balance.revision,
                 state: forgedRemote,
                 outfits: [['cargo_exp', 1]],
-            } as any);
+            });
             expect(closeReceipt.holds).toEqual([{ commodity: 'Rare Crystals', tons: 4, isMissionCargo: false }]);
             expect(closeReceipt.cargoCapacity).toBe(15);
         });

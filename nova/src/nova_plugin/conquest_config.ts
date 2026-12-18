@@ -5,7 +5,6 @@ import { Resource } from 'nova_ecs/resource';
 import type { SystemData } from 'novadatainterface/SystemData';
 import type { PlayerState } from './player_state';
 import { fnv1a32 } from '../common/hash';
-import { conquestCargoUnitPrice } from './conquest_cargo';
 
 /** Sol (Earth, Federation Home) */
 export const CONQUEST_SOL_SYSTEM = 'nova:130';
@@ -790,24 +789,6 @@ export function applyConquestPocketSystems(
             visBit: '',
         };
     });
-}
-
-/**
- * Compute the estimated credit value of floating asteroid/salvage ore
- * in Galactic Conquest mode (used for bot credit gathering and value previews).
- * Frontier Sector yields a +25% hazard bonus.
- */
-export function conquestOreCreditValue(
-    commodity: string,
-    tons: number,
-    hasUpgradedScoop = false,
-    isFrontier = false,
-): number {
-    const cleanTons = Number.isFinite(tons) ? Math.max(1, Math.floor(tons)) : 1;
-    const perTon = conquestCargoUnitPrice(commodity);
-    const scoopMultiplier = hasUpgradedScoop ? 1.5 : 1;
-    const frontierMultiplier = isFrontier ? 1.25 : 1;
-    return Math.round(cleanTons * perTon * scoopMultiplier * frontierMultiplier);
 }
 
 /**
