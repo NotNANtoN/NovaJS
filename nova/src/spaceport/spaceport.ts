@@ -97,11 +97,39 @@ function reportDialogFailure(dialog: string, error: unknown) {
     console.error(`Spaceport ${dialog} failed to open`, error);
 }
 
+/**
+ * Determines whether a spaceport service button should appear for the given
+ * planet and pilot state. In Galactic Conquest mode, `missionBBS` stays
+ * available on planets with a mission BBS or inhabited spaceport so War
+ * Contracts remain reachable directly from the spaceport UI.
+ */
+export function isSpaceportServiceAvailable(
+    service: SpaceportService,
+    data: PlanetData,
+    playerState: { gameMode?: 'story' | 'conquest' } | undefined,
+    tradeCenterAvailable: boolean,
+): boolean {
+    if (service === 'tradeCenter') {
+        return tradeCenterAvailable;
+    }
+    if (service === 'recharge') {
+        return refuelsOnLanding(data);
+    }
+    if (service === 'missionBBS' && isConquestMode(playerState)) {
+        return hasSpaceportService(data, SERVICE_FLAG.missionBBS)
+            || Boolean(data.inhabited);
+    }
+    return hasSpaceportService(data, SERVICE_FLAG[service]);
+}
+
 export class Spaceport extends Menu<Entity> {
     onUpdateShip?: (ship: Entity) => void;
     private outfitter: Outfitter;
     private shipyard: Shipyard;
     private missionBbs: MissionBbs;
+    setFrontierOwner(owner?: import('../nova_plugin/conquest_config').ConquestSectorOwner) {
+        this.missionBbs.setFrontierOwner(owner);
+    }
     private bar: Bar;
     private tradeCenter: TradeCenter;
     private tradeCenterAvailable = false;
@@ -460,19 +488,14 @@ export class Spaceport extends Menu<Entity> {
         if (!buttons) {
             return;
         }
-        const available = SPACEPORT_SERVICES.filter(service => {
-            if (service === "missionBBS"
-                && isConquestMode(this.input?.components.get(PlayerStateComponent))) {
-                return false;
-            }
-            if (service === "tradeCenter") {
-                return this.tradeCenterAvailable;
-            }
-            if (service === "recharge") {
-                return refuelsOnLanding(data);
-            }
-            return hasSpaceportService(data, SERVICE_FLAG[service]);
-        });
+        const playerState = this.input?.components.get(PlayerStateComponent);
+        const available = SPACEPORT_SERVICES.filter(service =>
+            isSpaceportServiceAvailable(
+                service,
+                data,
+                playerState,
+                this.tradeCenterAvailable,
+            ));
         const availableSet = new Set(available);
         const columns = {
             left: spaceportButtonColumn<SpaceportService>(

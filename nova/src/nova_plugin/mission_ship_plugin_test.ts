@@ -2,7 +2,12 @@ import 'jasmine';
 import { Entity } from 'nova_ecs/entity';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { PersBecomesSpecialShipComponent } from './pers_plugin';
-import { MissionShipComponent, MissionShipBoardedSystem, applyGoalRecordingDelta, adoptPersSpecialShip,
+import {
+    MissionShipComponent,
+    MissionShipOwnerComponent,
+    MissionShipBoardedSystem,
+    applyGoalRecordingDelta,
+    adoptPersSpecialShip,
     recordShipGoalDetached } from './mission_ship_plugin';
 import {
     collectMissionSpawnCandidates,
@@ -171,6 +176,8 @@ describe('MissionShipBoardedSystem', () => {
         const targetEntity = new Entity('target-ship')
             .addComponent(MissionShipComponent, {
                 missionUuid: 'uuid-mission-1',
+            })
+            .addComponent(MissionShipOwnerComponent, {
                 playerToken: 'client-1',
             });
 
@@ -228,10 +235,31 @@ describe('përs Flags 0x0040 special ship', () => {
         expect(adoptPersSpecialShip(entities, 'm-2', 'tok', 'player-1', mission, 0)).toBeFalse();
         expect(adoptPersSpecialShip(entities, 'm-1', 'tok', 'player-1', mission, 0)).toBeTrue();
         expect(pers.components.get(MissionShipComponent))
-            .toEqual({ missionUuid: 'm-1', playerToken: 'tok' });
+            .toEqual({ missionUuid: 'm-1' });
+        expect(pers.components.get(MissionShipOwnerComponent))
+            .toEqual({ playerToken: 'tok' });
         expect(pers.components.has(PersBecomesSpecialShipComponent)).toBeFalse();
         expect(other.components.has(MissionShipComponent)).toBeFalse();
         // Adopted once: a second spawn pass must not find it again.
         expect(adoptPersSpecialShip(entities, 'm-1', 'tok', 'player-1', mission, 0)).toBeFalse();
+    });
+
+    it('skips synthetic Conquest War Contract IDs in collectMissionSpawnCandidates', () => {
+        const playerState = createInitialPlayerState();
+        playerState.gameMode = 'conquest';
+        playerState.activeMissions = [{
+            missionId: 'conquest:contract:patrol_frontier',
+            state: 'active',
+            shipSystem: 'nova:129',
+        }];
+        const player = new Entity('player-1')
+            .addComponent(MultiplayerData, { owner: 'peer-1' })
+            .addComponent(PlayerStateComponent, playerState);
+        const candidates = collectMissionSpawnCandidates(
+            [['player-1', player]],
+            undefined,
+            'nova:129',
+        );
+        expect(candidates.flatMap(c => c.missions)).toEqual([]);
     });
 });

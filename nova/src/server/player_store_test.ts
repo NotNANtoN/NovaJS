@@ -7,6 +7,7 @@ import {
     PlayerRecordQuarantinedError,
     PlayerRevisionConflictError,
     PlayerStore,
+    publicPilotId,
 } from './player_store';
 import type { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import {
@@ -748,5 +749,43 @@ describe('player data safety', () => {
         } finally {
             await fs.rm(directory, { recursive: true, force: true });
         }
+    });
+
+    it('exposes deterministic public pilotId instead of raw token and flips offline on unbindPeer', async () => {
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'nova-player-store-'));
+        const filePath = path.join(directory, 'players.json');
+        try {
+            const store = new PlayerStore(filePath);
+            await store.ready;
+            const secretToken = 'secret-persistent-token-abc123';
+            await store.save(secretToken, {
+                ...stateFor(1),
+                pilotName: 'Captain Safe',
+                gameMode: 'story',
+            });
+
+            store.bindPeer('peer-a', secretToken);
+            const online = await store.getAllPilotsSummary('story');
+            expect(online.length).toBe(1);
+            expect(online[0].pilotId).toBe(publicPilotId(secretToken));
+            expect(online[0].pilotId).not.toBe(secretToken);
+            expect('token' in (online[0] as unknown as Record<string, unknown>)).toBeFalse();
+            expect(JSON.stringify(online)).not.toContain(secretToken);
+            expect(online[0].isOnline).toBeTrue();
+
+            store.unbindPeer('peer-a');
+            expect(store.getTokenForPeer('peer-a')).toBeUndefined();
+            const offline = await store.getAllPilotsSummary('story');
+            expect(offline[0].isOnline).toBeFalse();
+        } finally {
+            await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
+
+    it('redacts raw secret player tokens from PlayerRecordQuarantinedError messages', () => {
+        const secret = 'super-secret-persistent-token-999';
+        const err = new PlayerRecordQuarantinedError(secret);
+        expect(err.message).toContain(publicPilotId(secret));
+        expect(err.message).not.toContain(secret);
     });
 });

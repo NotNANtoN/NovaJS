@@ -1,7 +1,13 @@
 import 'jasmine';
 import { Entity } from 'nova_ecs/entity';
 import { World } from 'nova_ecs/world';
-import { SmallMap, SmallMapControlSystem, SmallMapResource } from './small_map_plugin';
+import {
+    computeSmallMapPosition,
+    SMALL_MAP_SIZE,
+    SmallMap,
+    SmallMapControlSystem,
+    SmallMapResource,
+} from './small_map_plugin';
 import { EcsControlEvent } from '../nova_plugin/controls_plugin';
 
 describe('SmallMap', () => {
@@ -104,5 +110,27 @@ describe('SmallMap', () => {
                 200,
             );
         }).not.toThrow();
+    });
+
+    it('positions SmallMap strictly inside [0, screenSize.x - statusBarWidth] x [0, screenSize.y]', () => {
+        const cases = [
+            { screen: { x: 1280, y: 720 }, statusBarWidth: 196 },
+            { screen: { x: 1024, y: 768 }, statusBarWidth: 196 },
+            { screen: { x: 800, y: 600 }, statusBarWidth: 196 },
+            { screen: { x: 1920, y: 1080 }, statusBarWidth: 0 },
+        ];
+        for (const { screen, statusBarWidth } of cases) {
+            const pos = computeSmallMapPosition(screen, statusBarWidth);
+            const playableWidth = screen.x - statusBarWidth;
+            expect(pos.x).toBeGreaterThanOrEqual(0);
+            expect(pos.y).toBeGreaterThanOrEqual(0);
+            expect(pos.x + SMALL_MAP_SIZE).toBeLessThanOrEqual(playableWidth);
+            expect(pos.y + SMALL_MAP_SIZE).toBeLessThanOrEqual(screen.y);
+        }
+
+        // Narrow viewport clamps cleanly to >= 0 without going negative off-screen.
+        const tiny = computeSmallMapPosition({ x: 360, y: 300 }, 196);
+        expect(tiny.x).toBe(0);
+        expect(tiny.y).toBeGreaterThanOrEqual(0);
     });
 });

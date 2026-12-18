@@ -12,6 +12,7 @@ import {
 } from './player_state';
 
 export interface StoredPlayerData {
+    pilotId?: string;
     state?: unknown;
     savedAt?: number;
     ship?: unknown;
@@ -61,16 +62,20 @@ export function makePlayerData(
     if (!stored) {
         return { uuid };
     }
+    const pilotId = stored.pilotId === undefined
+        ? {}
+        : { pilotId: stored.pilotId };
     const quarantine = stored.quarantine !== undefined
         && stored.quarantine !== 'none'
         ? { quarantine: stored.quarantine }
         : {};
     if (stored.state === undefined) {
-        return { uuid, ...quarantine };
+        return { uuid, ...pilotId, ...quarantine };
     }
     const playerState = projectPlayerState(stored.state);
     const data: PlayerData = {
         uuid,
+        ...pilotId,
         system: playerState.currentSystem,
         playerState,
         snapshots: summarizeSnapshots(stored.snapshots ?? []),

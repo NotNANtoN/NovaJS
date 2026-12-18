@@ -193,4 +193,26 @@ describe("PersLinkAcceptedSystem", () => {
         expect(jumps).toEqual([]);
         expect(pers.components.get(PersComponent)!.state.alive).toBeTrue();
     });
+
+    it("records a përs grudge when attacked by a server-side human player without PlayerShipSelector", async () => {
+        const { world, pers } = await setup(PersFlags.holdsGrudge);
+        const serverHuman = new Entity("remote-human")
+            .addComponent(ShipComponent, { id: "nova:128" })
+            .addComponent(PlayerStateComponent, createInitialPlayerState())
+            .addComponent(MultiplayerData, { owner: "peer-remote" });
+        const serverNpc = new Entity("npc-bystander")
+            .addComponent(ShipComponent, { id: "nova:128" })
+            .addComponent(MultiplayerData, { owner: "server" });
+        world.entities.set("remote-human", serverHuman);
+        world.entities.set("npc-bystander", serverNpc);
+
+        // NPC damage does NOT trigger a player grudge
+        world.emitNow(AppliedDamageEvent, { shield: 10, armor: 0, damager: "npc-bystander" }, ["pers"]);
+        expect(pers.components.get(PersComponent)!.state.grudge).toBeFalsy();
+
+        // Human player damage (without browser-only PlayerShipSelector) DOES record the grudge
+        world.emitNow(AppliedDamageEvent, { shield: 10, armor: 0, damager: "remote-human" }, ["pers"]);
+        expect(pers.components.get(PersComponent)!.state.grudge).toBeTrue();
+        expect(world.resources.get(PersStateResource)?.get("nova:131")?.grudge).toBeTrue();
+    });
 });

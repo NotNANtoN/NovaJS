@@ -29,8 +29,12 @@ import { Subscription } from 'rxjs';
 import { CommunicatorServer } from '../communication/CommunicatorServer';
 import { GameDataResource } from "./game_data_resource";
 import { createLogger } from '../util/logger';
+import { fnv1a32 } from '../common/hash';
 
 const log = createLogger('ROOMS');
+function redactPilotToken(token: string): string {
+    return `pilot#${fnv1a32(token).toString(16).padStart(8, '0')}`;
+}
 import { makeSystem } from './make_system';
 import { MultiRoomResource, SystemComponent } from "./nova_plugin";
 import {
@@ -135,7 +139,7 @@ async function saveConditionally(
         return typeof saved === 'number' ? saved : undefined;
     } catch (error) {
         if (error instanceof PlayerRevisionConflictError) {
-            console.warn(`Dropped a stale save for ${token}: `
+            console.warn(`Dropped a stale save for ${redactPilotToken(token)}: `
                 + `${error.message}`);
             return error.actual;
         }
@@ -162,7 +166,7 @@ function queueFlightSave(store: PlayerStorePort, record: PlayerStatePersistenceR
                 // Only combat revisions are rebased by the store. Do not adopt
                 // another session's whole-state revision and overwrite it later.
                 record.conflicted = true;
-                console.warn(`Dropped stale flight session for ${record.token}: ${error.message}`);
+                console.warn(`Dropped stale flight session for ${redactPilotToken(record.token)}: ${error.message}`);
             }
         }
     };
@@ -175,14 +179,19 @@ export const PlayerStateSnapshots = new Resource<
 >(
     'PlayerStateSnapshots');
 
+const LeavingPeerTokens = new Resource<Map<string, string>>(
+    'LeavingPeerTokens');
+const RoomPeerTokens = new Resource<Map<string, string>>(
+    'RoomPeerTokens');
+
 export const ManageClientsSystem = new System({
     name: 'ManageClients',
     events: [RemovedPeerEvent],
     args: [RemovedPeerEvent, PlayerEntitiesQuery, Entities, SingletonComponent,
         PlayerStoreResource, SystemIdResource, PlayerStateSnapshots,
-        Optional(GameDataResource), GetWorld] as const,
+        Optional(GameDataResource), GetWorld, Optional(LeavingPeerTokens)] as const,
     step: (removedPeer, multiplayerEntities, entities, _singleton,
-        playerStore, systemId, snapshots, gameData, world) => {
+        playerStore, systemId, snapshots, gameData, world, leavingPeerTokens) => {
         // Remove entities of peers who have disconnected
         for (const [multiplayerData, uuid, state, authority, entity] of multiplayerEntities) {
             if (multiplayerData.owner === removedPeer) {
@@ -200,7 +209,9 @@ export const ManageClientsSystem = new System({
                         playerJumpingTo,
                     );
                 }
-                const token = playerStore.getTokenForPeer(removedPeer);
+                const token = playerStore.getTokenForPeer(removedPeer)
+                    ?? leavingPeerTokens?.get(removedPeer)
+                    ?? snapshots.get(uuid)?.token;
                 if (token && state && (!playerStore.saveCombatResources || authority && !authority.retired)) {
                     // PlayerStore copies the state before retaining it.
                     const persistedState = toPersistentPlayerState(state);
@@ -223,7 +234,7 @@ export const ManageClientsSystem = new System({
                                     PlayerRevisionConflictError) {
                                     console.warn(
                                         `Dropped a stale disconnect save for `
-                                        + `${token}: ${error.message}`);
+                                        + `${redactPilotToken(token)}: ${error.message}`);
                                     return playerStore.flush();
                                 }
                                 throw error;
@@ -238,6 +249,7 @@ export const ManageClientsSystem = new System({
                 entities.delete(uuid);
             }
         }
+        leavingPeerTokens?.delete(removedPeer);
     }
 });
 
@@ -256,6 +268,7 @@ export const InitializeCombatResourcesSystem = new System({
         if (authority) { authority.capture(entity, false); return; }
         const token = store.getTokenForPeer(multiplayerData.owner);
         if (!token || entity.components.has(CombatInitializing)) return;
+        world.resources.get(RoomPeerTokens)?.set(multiplayerData.owner, token);
         entity.components.set(CombatInitializing, true);
         const arrivalState = toPersistentPlayerState(_state) as PlayerState;
         const owner = multiplayerData.owner;
@@ -265,7 +278,7 @@ export const InitializeCombatResourcesSystem = new System({
         if (roomSystem && live && live !== roomSystem) {
             // Storyline copies must never be entered while hidden (see
             // system_variants.ts). This names the pilot so it can be traced.
-            console.warn(`[VARIANT] Pilot ${token.slice(0, 8)} entered hidden copy `
+            console.warn(`[VARIANT] Pilot ${redactPilotToken(token)} entered hidden copy `
                 + `${roomSystem}; the live copy for their bits is ${live}.`);
         }
         const applyAuthority = (auth: CombatAuthority, target: Entity) => {
@@ -415,6 +428,18 @@ const ServerSystemPlugin: Plugin = {
             throw new Error('Expected CommunicatorResource to exist');
         }
         world.resources.set(PlayerStateSnapshots, new Map());
+        const leavingPeerTokens = new Map<string, string>();
+        world.resources.set(LeavingPeerTokens, leavingPeerTokens);
+        const roomPeerTokens = new Map<string, string>();
+        world.resources.set(RoomPeerTokens, roomPeerTokens);
+        const roomPlayerStore = world.resources.get(PlayerStoreResource) as
+            PlayerStorePort | undefined;
+        for (const peer of communicator.peers.current.value) {
+            const token = roomPlayerStore?.getTokenForPeer(peer);
+            if (token) {
+                roomPeerTokens.set(peer, token);
+            }
+        }
         world.addComponent(CombatAuthorityComponent);
         world.addComponent(CombatInitializing);
         world.addSystem(InitializeCombatResourcesSystem);
@@ -426,12 +451,26 @@ const ServerSystemPlugin: Plugin = {
         world.addSystem(PersistPlayerStateSystem);
         const subscription = communicator.peers.leave.subscribe(peer => {
             log.info(`Peer ${peer} left room`);
+            const token = roomPeerTokens.get(peer)
+                ?? roomPlayerStore?.getTokenForPeer(peer);
+            roomPeerTokens.delete(peer);
+            if (token) {
+                leavingPeerTokens.set(peer, token);
+            }
             world.emit(RemovedPeerEvent, peer);
         });
+        subscription.add(communicator.peers.join.subscribe(peer => {
+            const token = roomPlayerStore?.getTokenForPeer(peer);
+            if (token) {
+                roomPeerTokens.set(peer, token);
+            }
+        }));
         world.resources.set(LeaveSubscription, subscription);
     },
     remove(world) {
         world.resources.get(LeaveSubscription)?.unsubscribe();
+        world.resources.get(LeavingPeerTokens)?.clear();
+        world.resources.get(RoomPeerTokens)?.clear();
     }
 }
 
@@ -466,6 +505,7 @@ export const ServerPlugin: Plugin = {
             const token = serverCommunicator.getPlayerToken(peer)
                 ?? `legacy:${peer}`;
             playerStore.bindPeer(peer, token);
+            const pilotId = playerStore.getPublicPilotId?.(token);
             void Promise.all([
                 playerStore.get(token),
                 playerStore.getSnapshots(token),
@@ -474,6 +514,7 @@ export const ServerPlugin: Plugin = {
             ]).then(([state, snapshots, quarantine]) => {
                 const data = state
                     ? makePlayerData(peer, {
+                        pilotId,
                         state,
                         savedAt: state.savedAt,
                         ship: state.ship,
@@ -481,9 +522,10 @@ export const ServerPlugin: Plugin = {
                         quarantine,
                     })
                     : quarantine !== 'none'
-                        ? makePlayerData(peer, { quarantine })
+                        ? makePlayerData(peer, { pilotId, quarantine })
                         : {
                             uuid: peer,
+                            ...(pilotId === undefined ? {} : { pilotId }),
                             snapshots: summarizeSnapshots(snapshots),
                         };
                 communicator.sendMessage(PlayerData.encode(data), peer);
@@ -491,6 +533,7 @@ export const ServerPlugin: Plugin = {
         });
 
         communicator.peers.leave.subscribe(peer => {
+            playerStore.unbindPeer?.(peer);
             const bound = ledger.owners.get(peer);
             if (bound) {
                 unbindCombatOwner(peer, bound);

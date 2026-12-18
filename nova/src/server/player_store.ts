@@ -1,3 +1,4 @@
+import * as crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -13,6 +14,7 @@ import {
 import { PlayerRevisionConflictError } from '../nova_plugin/player_state';
 import type {
     PersistentPlayerState,
+    PilotDirectoryEntry,
     PlayerQuarantine,
     PlayerStorePort,
 } from '../nova_plugin/player_state';
@@ -28,6 +30,18 @@ import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 const PLAYER_DATA_DIRECTORY = 'NovaJS-data';
 const PLAYER_DATA_FILE = 'players.json';
 export const MAX_PLAYER_SNAPSHOTS = 10;
+
+/**
+ * Deterministic, non-secret public pilot identifier derived from a pilot's
+ * secret persistent auth token via SHA-256. Safe to expose in public endpoints
+ * like `/api/galaxy/pilots`.
+ */
+export function publicPilotId(token: string): string {
+    return crypto.createHash('sha256')
+        .update(`novajs-pilot:${token}`)
+        .digest('hex')
+        .slice(0, 16);
+}
 
 export interface StoredPlayer extends PersistentPlayerState {
     schemaVersion: typeof CURRENT_PLAYER_RECORD_SCHEMA_VERSION;
@@ -127,7 +141,7 @@ function normalizePlayer(
 
 export class PlayerRecordQuarantinedError extends Error {
     constructor(readonly token: string) {
-        super(`Player record '${token}' is quarantined`);
+        super(`Player record '${publicPilotId(token)}' is quarantined`);
     }
 }
 
@@ -211,9 +225,10 @@ export class PlayerStore implements PlayerStorePort {
         }
 
         for (const [token, value] of Object.entries(raw)) {
+            const pilotRef = publicPilotId(token);
             const migration = migratePlayerRecord(value);
             if (migration.kind === 'future') {
-                console.error(`Quarantining player record '${token}': `
+                console.error(`Quarantining player record '${pilotRef}': `
                     + `schema version ${migration.version} is newer than `
                     + `${CURRENT_PLAYER_RECORD_SCHEMA_VERSION}`);
                 this.quarantinedPlayers.set(token, value);
@@ -223,7 +238,7 @@ export class PlayerStore implements PlayerStorePort {
                 || !migration.value
                 || typeof migration.value !== 'object'
                 || Array.isArray(migration.value)) {
-                console.warn(`Quarantining invalid player record '${token}'`);
+                console.warn(`Quarantining invalid player record '${pilotRef}'`);
                 this.quarantinedPlayers.set(token, value);
                 continue;
             }
@@ -238,7 +253,7 @@ export class PlayerStore implements PlayerStorePort {
                         snapshots.push(cloneSnapshot(decodedSnapshot.right));
                     } else {
                         console.warn(`Dropping invalid snapshot ${index} `
-                            + `from player record '${token}'`);
+                            + `from player record '${pilotRef}'`);
                     }
                 }
             }
@@ -251,7 +266,7 @@ export class PlayerStore implements PlayerStorePort {
             if (decoded._tag === 'Right') {
                 this.players.set(token, normalizePlayer(decoded.right));
             } else {
-                console.warn(`Quarantining invalid player record '${token}'`);
+                console.warn(`Quarantining invalid player record '${pilotRef}'`);
                 this.quarantinedPlayers.set(token, value);
             }
         }
@@ -400,7 +415,7 @@ export class PlayerStore implements PlayerStorePort {
         await this.save(token, persistedState, ship);
         const player = this.players.get(token);
         if (!player) {
-            throw new Error(`Missing player ${token} after saving snapshot`);
+            throw new Error(`Missing player ${publicPilotId(token)} after saving snapshot`);
         }
         const createdAt = Date.now();
         const snapshot: PlayerSnapshot = {
@@ -436,7 +451,7 @@ export class PlayerStore implements PlayerStorePort {
         const persistedState = toPersistentPlayerState(state);
         const player = this.players.get(token);
         if (!player) {
-            throw new Error(`Missing player ${token} after creating record`);
+            throw new Error(`Missing player ${publicPilotId(token)} after creating record`);
         }
         const createdAt = Date.now();
         const snapshot: PlayerSnapshot = {
@@ -454,6 +469,10 @@ export class PlayerStore implements PlayerStorePort {
         ].slice(-MAX_PLAYER_SNAPSHOTS);
         this.scheduleSave();
         return cloneSnapshot(snapshot);
+    }
+
+    getPublicPilotId(token: string): string {
+        return publicPilotId(token);
     }
 
     async getSnapshots(token: string): Promise<PlayerSnapshot[]> {
@@ -507,20 +526,8 @@ export class PlayerStore implements PlayerStorePort {
         return clonePlayer(this.players.get(token)!);
     }
 
-    async getAllPilotsSummary(gameMode?: string): Promise<Array<{
-        token: string;
-        pilotName: string;
-        shipName: string;
-        shipId: string;
-        currentSystem: string;
-        lastLandedPlanet?: string;
-        lastLandedSystem?: string;
-        kills: number;
-        credits: number;
-        savedAt?: number;
-        isOnline: boolean;
+    async getAllPilotsSummary(gameMode?: string): Promise<Array<PilotDirectoryEntry & {
         gameMode: 'story' | 'conquest';
-        wingId?: string;
     }>> {
         await this.ready;
         const normalizeMode = (value?: string): 'story' | 'conquest' =>
@@ -536,7 +543,7 @@ export class PlayerStore implements PlayerStorePort {
                 continue;
             }
             entries.push({
-                token,
+                pilotId: publicPilotId(token),
                 pilotName: player.pilotName || 'Unknown Pilot',
                 shipName: player.shipName || 'Vessel',
                 shipId: player.shipId || 'nova:128',
@@ -556,6 +563,10 @@ export class PlayerStore implements PlayerStorePort {
 
     bindPeer(peerId: string, token: string) {
         this.peerTokens.set(peerId, token);
+    }
+
+    unbindPeer(peerId: string) {
+        this.peerTokens.delete(peerId);
     }
 
     getTokenForPeer(peerId: string) {

@@ -170,4 +170,37 @@ describe('DebugClient', () => {
         await expectAsync(grounded.switchShip('nova:381')).toBeRejectedWithError(/Not in flight/);
         expect(() => grounded.setBit(1, true)).toThrowError(/Not in flight/);
     });
+
+    it('resolves dynamic playerToken getters so realm switches target the active pilot token', async () => {
+        let activeToken = 'story-pilot-token';
+        const dynamicRequests: Array<Record<string, unknown>> = [];
+        const dynamicClient = new DebugClient(
+            'dbg',
+            () => activeToken,
+            { gameData, player: () => ({ entity, world }) },
+            async (_url: string, init?: RequestInit) => {
+                const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+                dynamicRequests.push(body);
+                return {
+                    ok: true,
+                    status: 200,
+                    text: async () => '',
+                    json: async () => ({
+                        ok: true,
+                        credits: Number(body.amount ?? 500),
+                        balance: { shipId: 'nova:128', fuel: 300, ammo: {}, revision: 5 },
+                    }),
+                };
+            },
+        );
+
+        await dynamicClient.credits('set', 1000);
+        activeToken = 'conquest-pilot-token';
+        await dynamicClient.credits('set', 2000);
+
+        expect(dynamicRequests.map(r => r.playerToken)).toEqual([
+            'story-pilot-token',
+            'conquest-pilot-token',
+        ]);
+    });
 });

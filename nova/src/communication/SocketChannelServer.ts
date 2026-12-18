@@ -10,7 +10,7 @@ import {
     isBinaryPacket,
     tryEncodeFastBinaryPacket,
 } from "./binary_packet";
-import { ChannelServer, MessageWithSourceType } from "./Channel";
+import { ChannelServer, MessageWithSourceType, SUPERSEDED_SESSION_CLOSE_CODE } from "./Channel";
 import { SocketMessage } from "./SocketMessage";
 
 const MAX_PAYLOAD_BYTES = 4 * 1024 * 1024;
@@ -133,9 +133,14 @@ export class SocketChannelServer implements ChannelServer {
             tcpSocket.setNoDelay(true);
         }
 
+        const playerToken = this.getTokenFromRequest(request);
+        if (playerToken) {
+            this.evictDuplicateToken(playerToken);
+        }
+
         const client: Client = {
             socket: webSocket,
-            playerToken: this.getTokenFromRequest(request),
+            playerToken,
             binarySession: new BinaryPacketSession(),
         };
         this.clientMap.set(clientUUID, client);
@@ -155,6 +160,29 @@ export class SocketChannelServer implements ChannelServer {
 
         webSocket.on("message", this.handleMessageFromClient.bind(this, clientUUID));
         webSocket.on("close", this.handleClientClose.bind(this, clientUUID));
+        webSocket.on("error", () => {});
+    }
+
+    private evictDuplicateToken(playerToken: string) {
+        for (const [existingId, existingClient] of [...this.clientMap]) {
+            if (existingClient.playerToken !== playerToken) {
+                continue;
+            }
+            this.warn(`Evicting duplicate session ${existingId} for player token`);
+            // Emit disconnect before admitting the replacement peer so the
+            // server removes the older ship and releases its CombatAuthority first.
+            this.handleClientClose(existingId);
+            try {
+                existingClient.socket.close(
+                    SUPERSEDED_SESSION_CLOSE_CODE,
+                    'Superseded by newer session',
+                );
+            } catch {
+                try {
+                    existingClient.socket.terminate();
+                } catch {}
+            }
+        }
     }
 
     private getTokenFromRequest(request?: http.IncomingMessage) {
@@ -236,6 +264,9 @@ export class SocketChannelServer implements ChannelServer {
         }
 
         client.socket.removeAllListeners();
+        // Retain a no-op error listener so late socket errors emitted during
+        // close()/terminate() teardown never become uncaught exceptions.
+        client.socket.on("error", () => {});
         this.clientMap.delete(clientUUID);
         this.clientDisconnect.next(clientUUID);
     }

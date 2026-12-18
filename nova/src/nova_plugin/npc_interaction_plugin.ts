@@ -6,9 +6,9 @@ import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
-import { SingletonComponent } from 'nova_ecs/world';
+import { SingletonComponent, World } from 'nova_ecs/world';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
-import { ChatMessageEvent, ChatMessageEntry } from 'nova_ecs/plugins/multiplayer_plugin';
+import { broadcastChat, ChatMessageEvent, ChatMessageEntry, Comms, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { PlayerStateComponent } from './player_state';
 import { ShipDataComponent } from './ship_plugin';
@@ -76,10 +76,27 @@ function isShipOperational(
     return true;
 }
 
+/**
+ * Identifies a human-controlled player ship both on the authoritative server
+ * (where browser-only `PlayerShipSelector` is absent and players carry
+ * `PlayerStateComponent` + `MultiplayerData.owner !== 'server'`) and in local
+ * client/test worlds.
+ */
+function isHumanPlayerEntity(entity: Entity): boolean {
+    if (entity.components.has(PlayerShipSelector)) {
+        return true;
+    }
+    if (!entity.components.has(PlayerStateComponent)) {
+        return false;
+    }
+    const mp = entity.components.get(MultiplayerData);
+    return !mp || mp.owner !== 'server';
+}
+
 const PlayerQuery = new Query([
     UUID,
     MovementStateComponent,
-    PlayerShipSelector,
+    Optional(MultiplayerData),
     PlayerStateComponent,
     Optional(ShipDataComponent),
     Optional(DisabledComponent),
@@ -259,6 +276,24 @@ function generateContextualChatter(
     return { text: pickRandom(defaultLines), sender, kind: 'chatter' };
 }
 
+function emitNpcChat(
+    world: World,
+    emit: (event: typeof ChatMessageEvent, entry: ChatMessageEntry) => void,
+    entry: ChatMessageEntry,
+): void {
+    if (world.singletonEntity.components.get(Comms)?.uuid) {
+        broadcastChat(world, {
+            to: entry.to,
+            fromName: entry.fromName,
+            text: entry.text,
+            kind: entry.kind,
+            system: entry.system,
+        });
+        return;
+    }
+    emit(ChatMessageEvent, entry);
+}
+
 export const NpcSecurityScanSystem = new System({
     name: 'NpcSecurityScanSystem',
     args: [
@@ -268,9 +303,10 @@ export const NpcSecurityScanSystem = new System({
         TimeResource,
         Emit,
         Optional(SystemIdResource),
+        GetWorld,
         SingletonComponent,
     ] as const,
-    step(players, patrols, scanState, time, emit, systemId) {
+    step(players, patrols, scanState, time, emit, systemId, world) {
         if (players.length === 0 || patrols.length === 0) {
             return;
         }
@@ -279,7 +315,7 @@ export const NpcSecurityScanSystem = new System({
         for (const [
             playerUuid,
             playerMovement,
-            _selector,
+            multiplayer,
             playerState,
             playerShipData,
             playerDisabled,
@@ -288,6 +324,9 @@ export const NpcSecurityScanSystem = new System({
             playerJump,
             playerDeath,
         ] of players) {
+            if (multiplayer?.owner === 'server') {
+                continue;
+            }
             if (isConquestMode(playerState)) {
                 continue;
             }
@@ -374,13 +413,13 @@ export const NpcSecurityScanSystem = new System({
                         id: v4(),
                         from: patrolUuid,
                         fromName: patrolName,
-                        to: playerUuid,
+                        to: multiplayer?.owner ?? playerUuid,
                         text,
                         time: now,
                         kind: 'security',
                         system: systemId,
                     };
-                    emit(ChatMessageEvent, entry);
+                    emitNpcChat(world, emit, entry);
                 }
             }
         }
@@ -398,10 +437,14 @@ export const NpcAmbientChatterSystem = new System({
         TimeResource,
         Emit,
         Optional(SystemIdResource),
+        GetWorld,
         SingletonComponent,
     ] as const,
-    step(npcs, planets, players, entities, chatterState, time, emit, systemId) {
-        if (players.some(([, , , state]) => isConquestMode(state))) {
+    step(npcs, planets, players, entities, chatterState, time, emit, systemId, world) {
+        if (npcs.length === 0) {
+            return;
+        }
+        if (players.some(([, , mp, state]) => mp?.owner !== 'server' && isConquestMode(state))) {
             return;
         }
         const now = time.time;
@@ -412,15 +455,11 @@ export const NpcAmbientChatterSystem = new System({
         chatterState.nextChatterAt = now + CHATTER_INTERVAL_MIN_MS +
             Math.random() * (CHATTER_INTERVAL_MAX_MS - CHATTER_INTERVAL_MIN_MS);
 
-        if (npcs.length === 0) {
-            return;
-        }
-
         const candidates = npcs.filter(([
             , , , , , , , , , entity,
             disabled, destructionStarted, armor, jump,
         ]) =>
-            !entity.components.has(PlayerShipSelector)
+            !isHumanPlayerEntity(entity)
             && isShipOperational(disabled, destructionStarted, armor, jump));
 
         if (candidates.length === 0) {
@@ -463,7 +502,7 @@ export const NpcAmbientChatterSystem = new System({
             kind: message.kind,
             system: systemId,
         };
-        emit(ChatMessageEvent, entry);
+        emitNpcChat(world, emit, entry);
     },
 });
 
@@ -481,16 +520,28 @@ export const NpcDistressSystem = new System({
         SingletonComponent,
     ] as const,
     step(npcs, entities, chatterState, time, emit, _systemId, players, world) {
-        if (players.some(([, , , state]) => isConquestMode(state))) {
+        if (npcs.length === 0) {
+            return;
+        }
+        const humanPlayers = players.length > 0
+            ? players.filter(([, , mp]) => mp?.owner !== 'server')
+            : [];
+        if (humanPlayers.some(([, , , state]) => isConquestMode(state))) {
             return;
         }
         const governments = world.resources.get(GovernmentRelationResource);
         const now = time.time;
-        const playerEntry = players[0];
-        const playerUuid = playerEntry ? playerEntry[0] : undefined;
-        const playerEntity = playerUuid ? entities.get(playerUuid) : undefined;
-        const playerGovt = playerEntity?.components.get(GovtComponent)?.id ?? 128;
-        const playerGovtData = governments && playerGovt ? governments.getCached(playerGovt) : undefined;
+        const humanPlayerUuids = humanPlayers.length > 0
+            ? new Set(humanPlayers.map(([id]) => id))
+            : undefined;
+        const humanPlayerGovts = governments && humanPlayers.length > 0
+            ? humanPlayers
+                .map(([id]) => {
+                    const pGovtId = entities.get(id)?.components.get(GovtComponent)?.id ?? 128;
+                    return governments.getCached(pGovtId);
+                })
+                .filter((g): g is NonNullable<typeof g> => Boolean(g))
+            : [];
 
         for (const [
             uuid,
@@ -508,7 +559,7 @@ export const NpcDistressSystem = new System({
             armor,
             jump,
         ] of npcs) {
-            if (entity.components.has(PlayerShipSelector)) {
+            if (isHumanPlayerEntity(entity)) {
                 continue;
             }
 
@@ -520,8 +571,8 @@ export const NpcDistressSystem = new System({
                 continue;
             }
 
-            // If this NPC is fighting / targeting the player, do not ask the player for help
-            if (playerUuid && target.target === playerUuid) {
+            // If this NPC is fighting / targeting a human player, do not ask players for help
+            if (humanPlayerUuids?.has(target.target)) {
                 continue;
             }
 
@@ -537,12 +588,11 @@ export const NpcDistressSystem = new System({
                 continue;
             }
 
-            // Enemy military ships do not ask their enemies for help
-            if (govtData && playerGovtData) {
-                const rel = relation(govtData, playerGovtData);
-                if (rel === 'enemy') {
-                    continue;
-                }
+            // Skip distress only if EVERY human player in the system is an enemy
+            // of this ship's government (so allied/neutral players still receive it).
+            if (govtData && humanPlayerGovts.length > 0
+                && humanPlayerGovts.every(pGovt => relation(govtData, pGovt) === 'enemy')) {
+                continue;
             }
 
             const attacker = entities.get(target.target);
@@ -591,7 +641,7 @@ export const NpcDistressSystem = new System({
                 time: now,
                 kind: 'chatter',
             };
-            emit(ChatMessageEvent, entry);
+            emitNpcChat(world, emit, entry);
         }
     },
 });

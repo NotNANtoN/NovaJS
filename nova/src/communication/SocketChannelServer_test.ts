@@ -260,6 +260,41 @@ describe("SocketChannelServer", function() {
 
         expect(client1.lastMessage!.pong).toBe(true);
     });
+
+    it("evicts an older session with the same playerToken before admitting the newer one", () => {
+        const warn = jasmine.createSpy('warn');
+        const server = new SocketChannelServer({
+            wss,
+            timeout: 10,
+            warn,
+        });
+
+        const events: string[] = [];
+        server.clientConnect.subscribe(id => events.push(`connect:${id}`));
+        server.clientDisconnect.subscribe(id => events.push(`disconnect:${id}`));
+
+        const client1 = new ClientHarness(server);
+        const req1 = { url: '/?playerToken=shared-pilot-token', headers: { host: 'localhost' } } as http.IncomingMessage;
+        wssCallbacks["connection"][0](client1.websocket, req1);
+        const id1 = [...server.clients][0];
+        client1.open();
+        expect(server.getPlayerToken(id1)).toBe('shared-pilot-token');
+
+        const client2 = new ClientHarness(server);
+        const req2 = { url: '/?playerToken=shared-pilot-token', headers: { host: 'localhost' } } as http.IncomingMessage;
+        wssCallbacks["connection"][0](client2.websocket, req2);
+        const id2 = [...server.clients][0];
+        client2.open();
+
+        expect(id2).not.toBe(id1);
+        expect([...server.clients]).toEqual([id2]);
+        expect(client1.websocket.close).toHaveBeenCalledWith(4000, 'Superseded by newer session');
+        expect(events).toEqual([
+            `connect:${id1}`,
+            `disconnect:${id1}`,
+            `connect:${id2}`,
+        ]);
+    });
 });
 
 class ClientHarness {
@@ -269,7 +304,10 @@ class ClientHarness {
     lastMessage?: SocketMessage;
 
     constructor(private server: SocketChannelServer) {
-        this.websocket = jasmine.createSpyObj<WsSocket>("WebSocket Spy", ["on", "send", "removeAllListeners"]);
+        this.websocket = jasmine.createSpyObj<WsSocket>(
+            "WebSocket Spy",
+            ["on", "send", "removeAllListeners", "close", "terminate"],
+        );
         const [callbacks, on] = trackOn();
         (this.websocket.on as any).and.callFake(on);
         (this.websocket as any).readyState = WebSocket.CONNECTING ?? 0;

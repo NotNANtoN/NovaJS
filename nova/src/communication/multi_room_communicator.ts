@@ -96,7 +96,12 @@ export class MultiRoom {
         }
 
         communicator.peers.leave.subscribe(peer => {
-            for (const [, peers] of this.roomPeers) {
+            // Notify system rooms before 'main room' so room-level disconnect
+            // handlers can still resolve peer identity before ServerPlugin
+            // unbinds the peer token.
+            const entries = [...this.roomPeers.entries()];
+            entries.sort(([a], [b]) => (a === 'main room' ? 1 : b === 'main room' ? -1 : 0));
+            for (const [, peers] of entries) {
                 if (peers.current.value.has(peer)) {
                     const newPeers = new Set([...peers.current.value]);
                     newPeers.delete(peer);

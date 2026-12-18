@@ -16,7 +16,7 @@ import {
     playerConquestFaction,
     scoreEnemyTargetUtility,
 } from '../conquest_config';
-import { ConquestBotsRows, ConquestShipsRows } from './runtime';
+import { ConquestBotsRows, ConquestShipsRows, wrappedDelta } from './runtime';
 
 export interface BotTacticalCache {
     friendlyPower: number;
@@ -131,7 +131,7 @@ export function assessLocalForceBalanceInto(
     selfEffectiveTier: number,
     selfPower: number,
     squadLeaderTargetUuid: string | undefined,
-    systemId: string,
+    _systemId: string,
     provocations: ProvocationState | undefined,
 ): void {
     out.friendlyPower = selfPower;
@@ -144,7 +144,6 @@ export function assessLocalForceBalanceInto(
     let bestUtility = -Infinity;
     const lastAttacker = botEntity.components.get(LastAttackerComponent);
     const botFaction = botState.factionGovt;
-    const notInHomeSystem = systemId !== botState.homeSystem;
 
     for (let i = 0; i < tacticalShipScratch.length; i++) {
         const cand = tacticalShipScratch[i];
@@ -172,7 +171,7 @@ export function assessLocalForceBalanceInto(
                 )
                 : lastAttacker === candidateUuid;
             isEnemyPlayer = provoked
-                || (cand.isConquestPlayer && (cand.playerFaction !== botFaction || notInHomeSystem));
+                || (cand.isConquestPlayer && cand.playerFaction !== botFaction);
         }
         const isEnemy = isEnemyNpc || isEnemyPlayer;
         const isAlly = !isEnemy && (
@@ -183,8 +182,8 @@ export function assessLocalForceBalanceInto(
             continue;
         }
 
-        const dx = cand.x - posX;
-        const dy = cand.y - posY;
+        const dx = wrappedDelta(posX, cand.x);
+        const dy = wrappedDelta(posY, cand.y);
         const dSq = dx * dx + dy * dy;
 
         if (isAlly) {

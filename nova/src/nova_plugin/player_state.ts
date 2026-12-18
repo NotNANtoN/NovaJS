@@ -449,6 +449,8 @@ export const PlayerStateResource =
  */
 export const PlayerStoreResource =
     new Resource<PlayerStorePort>('PlayerStoreResource');
+export const LocalPilotIdResource =
+    new Resource<string>('LocalPilotIdResource');
 
 export const PlayerSnapshotSummary = t.intersection([
     t.type({
@@ -514,7 +516,7 @@ export type StoredPlayerRecord = PersistentPlayerState & {
 };
 
 export interface PilotDirectoryEntry {
-    token: string;
+    pilotId: string;
     pilotName: string;
     shipName: string;
     shipId: string;
@@ -579,7 +581,9 @@ export interface PlayerStorePort {
         snapshotId: string,
     ): Promise<StoredPlayerRecord | undefined>;
     getAllPilotsSummary?(gameMode?: string): Promise<PilotDirectoryEntry[]>;
+    getPublicPilotId?(token: string): string;
     bindPeer(peerId: string, token: string): void;
+    unbindPeer?(peerId: string): void;
     getTokenForPeer(peerId: string): string | undefined;
     flush(): Promise<void>;
 }
@@ -594,6 +598,7 @@ export const PlayerData = t.intersection([
         uuid: t.string,
     }),
     t.partial({
+        pilotId: t.string,
         system: t.string,
         savedAt: t.number,
         playerState: PlayerStateCodec,

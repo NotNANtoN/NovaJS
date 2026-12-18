@@ -25,7 +25,47 @@ import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerState, PlayerStateComponent } from '../nova_plugin/player_state';
 import { ShipComponent } from '../nova_plugin/ship_plugin';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
+import { domModalManager } from '../ui/dom_modal_manager';
 import { StatusBarResource } from './status_bar';
+
+export const CONQUEST_SCOREBOARD_KEY = 'F2';
+
+export function isEditableElement(element: Element | null): boolean {
+    if (!element) {
+        return false;
+    }
+    const tagName = element.tagName?.toUpperCase();
+    if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
+        return true;
+    }
+    if ((element as HTMLElement).isContentEditable) {
+        return true;
+    }
+    const attr = element.getAttribute?.('contenteditable');
+    return attr === '' || attr === 'true' || attr === 'plaintext-only';
+}
+
+export function shouldToggleConquestScoreboard(
+    event: Pick<KeyboardEvent, 'key' | 'repeat' | 'defaultPrevented' | 'ctrlKey' | 'altKey' | 'metaKey'>,
+    hudVisible: boolean,
+    activeElement: Element | null,
+    hasOpenModal: boolean,
+): boolean {
+    if (
+        event.key !== CONQUEST_SCOREBOARD_KEY
+        || event.repeat
+        || event.defaultPrevented
+        || event.ctrlKey
+        || event.altKey
+        || event.metaKey
+    ) {
+        return false;
+    }
+    if (!hudVisible || hasOpenModal) {
+        return false;
+    }
+    return !isEditableElement(activeElement);
+}
 
 export interface ConquestHudSectorPip {
     systemId: string;
@@ -226,7 +266,7 @@ export function formatConquestHudSnapshot(params: {
     };
 }
 
-class ConquestHudController {
+export class ConquestHudController {
     private root?: HTMLDivElement;
     private warBarEl?: HTMLDivElement;
     private pilotStripEl?: HTMLDivElement;
@@ -329,22 +369,54 @@ class ConquestHudController {
         this.scoreboardEl = scoreboard;
 
         this.keydownHandler = (event: KeyboardEvent) => {
-            if (event.key !== 'Tab' || !this.root || this.root.style.display === 'none') {
-                return;
-            }
-            const active = document.activeElement;
-            if (
-                active instanceof HTMLInputElement
-                || active instanceof HTMLTextAreaElement
-                || active instanceof HTMLSelectElement
-            ) {
+            const hudVisible = Boolean(this.root && this.root.style.display !== 'none');
+            const otherModalOpen = domModalManager.hasOpenModal()
+                && !(this.scoreboardOpen && domModalManager.top()?.id === this.scoreboardModalId);
+            if (!shouldToggleConquestScoreboard(
+                event,
+                hudVisible,
+                document.activeElement,
+                otherModalOpen,
+            )) {
                 return;
             }
             event.preventDefault();
-            this.scoreboardOpen = !this.scoreboardOpen;
-            this.lastRenderKey = '';
+            this.setScoreboardOpen(!this.scoreboardOpen);
         };
         window.addEventListener('keydown', this.keydownHandler);
+    }
+
+    private readonly scoreboardModalId = 'nova-conquest-scoreboard';
+
+    private setScoreboardOpen(open: boolean): void {
+        if (this.scoreboardOpen === open) {
+            return;
+        }
+        this.scoreboardOpen = open;
+        this.lastRenderKey = '';
+        if (open) {
+            domModalManager.open({
+                id: this.scoreboardModalId,
+                element: this.scoreboardEl,
+                blockFlightKeys: false,
+                trapFocus: false,
+                onEscape: () => {
+                    this.setScoreboardOpen(false);
+                },
+            });
+        } else {
+            domModalManager.close(this.scoreboardModalId);
+            if (this.scoreboardEl) {
+                this.scoreboardEl.style.display = 'none';
+            }
+        }
+    }
+
+    hide(): void {
+        if (this.root && this.root.style.display !== 'none') {
+            this.root.style.display = 'none';
+        }
+        this.setScoreboardOpen(false);
     }
 
     update(snapshot: ConquestHudSnapshot, statusBarWidth: number, now: number): void {
@@ -353,10 +425,7 @@ class ConquestHudController {
             return;
         }
         if (!snapshot.visible) {
-            if (this.root.style.display !== 'none') {
-                this.root.style.display = 'none';
-                this.scoreboardOpen = false;
-            }
+            this.hide();
             return;
         }
         if (now >= this.lastRenderAt && now - this.lastRenderAt < HUD_REFRESH_INTERVAL_MS && this.lastRenderKey !== '') {
@@ -460,7 +529,9 @@ class ConquestHudController {
 
         const toggleBtn = document.createElement('button');
         toggleBtn.type = 'button';
-        toggleBtn.textContent = this.scoreboardOpen ? 'Hide Scores [Tab]' : 'Scores [Tab]';
+        toggleBtn.textContent = this.scoreboardOpen
+            ? `Hide Scores [${CONQUEST_SCOREBOARD_KEY}]`
+            : `Scores [${CONQUEST_SCOREBOARD_KEY}]`;
         toggleBtn.style.cssText = `
             pointer-events: auto; cursor: pointer;
             padding: 1px 6px; border-radius: 3px;
@@ -469,8 +540,7 @@ class ConquestHudController {
             font: inherit; font-size: 9px;
         `;
         toggleBtn.addEventListener('click', () => {
-            this.scoreboardOpen = !this.scoreboardOpen;
-            this.lastRenderKey = '';
+            this.setScoreboardOpen(!this.scoreboardOpen);
         });
         el.appendChild(toggleBtn);
     }
@@ -564,8 +634,7 @@ class ConquestHudController {
         closeBtn.textContent = 'Close';
         closeBtn.style.cssText = 'cursor: pointer; padding: 2px 8px; background: #1e293b; color: #f8fafc; border: 1px solid #475569; border-radius: 3px; font-size: 10px;';
         closeBtn.addEventListener('click', () => {
-            this.scoreboardOpen = false;
-            this.lastRenderKey = '';
+            this.setScoreboardOpen(false);
         });
         header.append(title, closeBtn);
 
@@ -611,6 +680,7 @@ class ConquestHudController {
     }
 
     dispose(): void {
+        domModalManager.close(this.scoreboardModalId);
         if (this.keydownHandler) {
             window.removeEventListener('keydown', this.keydownHandler);
             this.keydownHandler = undefined;
@@ -643,7 +713,7 @@ const ConquestHudUpdateSystem = new System({
 
         const worldState = findConquestWorldState(entities);
         if (!worldState) {
-            hud.update({ visible: false, scoreboard: [] } as unknown as ReturnType<typeof formatConquestHudSnapshot>, statusBar?.width ?? 0, time.time);
+            hud.hide();
             return;
         }
 

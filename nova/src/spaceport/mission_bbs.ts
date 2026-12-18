@@ -46,6 +46,7 @@ import {
 } from '../nova_plugin/player_state';
 import {
     conquestFactionFromGovt,
+    ConquestSectorOwner,
     isConquestMode,
     playerConquestFaction,
 } from '../nova_plugin/conquest_config';
@@ -704,6 +705,10 @@ const STATUS_HEIGHT = 16;
 
 export abstract class MissionBoard extends Menu<Entity> {
     onUpdateShip?: (ship: Entity) => void;
+    private frontierOwner?: ConquestSectorOwner;
+    setFrontierOwner(owner?: ConquestSectorOwner) {
+        this.frontierOwner = owner;
+    }
     private readonly title: PIXI.Text;
     private readonly date?: PIXI.Text;
     private readonly flavor: PIXI.Text;
@@ -958,6 +963,7 @@ export abstract class MissionBoard extends Menu<Entity> {
                 currentSystemId: state.currentSystem,
                 currentPlanetId: this.planetId,
                 faction,
+                frontierOwner: this.frontierOwner,
                 activeMissions: state.activeMissions,
             });
             this.offers = warContracts.map(offer => ({

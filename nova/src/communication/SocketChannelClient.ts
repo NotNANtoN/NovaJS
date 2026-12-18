@@ -6,7 +6,7 @@ import {
     isBinaryPacket,
     tryEncodeFastBinaryPacket,
 } from "./binary_packet";
-import { ChannelClient } from "./Channel";
+import { ChannelClient, SUPERSEDED_SESSION_CLOSE_CODE } from "./Channel";
 import { getPersistentPlayerToken } from "./player_identity";
 import { SocketMessage } from "./SocketMessage";
 
@@ -34,7 +34,12 @@ export class SocketChannelClient implements ChannelClient {
         }
         this.flushQueue();
     };
-    private readonly closeListener = () => {
+    private readonly closeListener = (event?: CloseEvent) => {
+        if (event?.code === SUPERSEDED_SESSION_CLOSE_CODE) {
+            this.warn('Disconnected: session superseded by another connection.');
+            this.disconnect();
+            return;
+        }
         this.handleSocketLost();
     };
     private readonly errorListener = () => {
@@ -48,8 +53,27 @@ export class SocketChannelClient implements ChannelClient {
     private messageQueue: { message: SocketMessage, queuedAt: number }[] = [];
     private readonly maxQueuedMessageAgeMs = 1000;
     private maxPings: number
-    readonly playerToken: string;
+    private _playerToken: string;
     private binarySession = new BinaryPacketSession();
+
+    get playerToken(): string {
+        return this._playerToken;
+    }
+
+    setPlayerToken(token: string): boolean {
+        const socketClosed = !this.webSocket
+            || this.webSocket.readyState === this.webSocket.CLOSING
+            || this.webSocket.readyState === this.webSocket.CLOSED;
+        if (this._playerToken === token
+            && !this.isExplicitlyDisconnected
+            && !socketClosed) {
+            return false;
+        }
+        this._playerToken = token;
+        this.isExplicitlyDisconnected = false;
+        this.reconnect();
+        return true;
+    }
 
     constructor({ webSocket, warn, timeout, webSocketFactory, maxPings,
         playerToken }: {
@@ -60,9 +84,9 @@ export class SocketChannelClient implements ChannelClient {
         maxPings?: number,
         playerToken?: string,
     }) {
-        this.playerToken = playerToken ?? getPersistentPlayerToken();
+        this._playerToken = playerToken ?? getPersistentPlayerToken();
         this.webSocketFactory = webSocketFactory ?? (() => {
-            const token = encodeURIComponent(this.playerToken);
+            const token = encodeURIComponent(this._playerToken);
             if (location.protocol === "https:") {
                 return new WebSocket(`wss://${location.host}?playerToken=${token}`);
             }
@@ -155,6 +179,14 @@ export class SocketChannelClient implements ChannelClient {
         if (this.reconnectTimeout !== undefined) {
             clearTimeout(this.reconnectTimeout);
             this.reconnectTimeout = undefined;
+        }
+        // Drop any messages queued for the previous session/token and notify
+        // listeners that the previous transport session ended before opening a
+        // replacement socket.
+        this.messageQueue.length = 0;
+        this.pingsSentSinceMessage = 0;
+        if (this.connected.value) {
+            this.connected.next(false);
         }
         this.unbindSocket();
         if (this.webSocket.readyState === this.webSocket.CONNECTING

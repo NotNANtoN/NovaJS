@@ -22,9 +22,11 @@ import { Resource } from "nova_ecs/resource";
 import { System } from "nova_ecs/system";
 import { assert, assertNever } from "../common/assert";
 import {
-    CONQUEST_SYSTEM_POSITIONS, ConquestBotComponent, ConquestBotTransferQueueResource,
+    AURORAN_GOVT, CONQUEST_AURORA_SYSTEM, CONQUEST_CORRIDOR_LINKS,
+    CONQUEST_FRONTIER_SYSTEM, CONQUEST_SOL_SYSTEM, CONQUEST_SYSTEM_POSITIONS,
+    ConquestBotComponent, ConquestBotTransferQueueResource,
     enqueueConquestBotTransfer, conquestLinksFor, isConquestMode,
-    isConquestPocketSystem, oppositeConquestSystem,
+    isConquestPocketSystem, playerConquestFaction,
 } from "./conquest_config";
 import { ControlStateEvent } from "./control_state_event";
 import { AppliedDamageEvent } from "./damage_events";
@@ -34,7 +36,7 @@ import { ArmorComponent } from "./health_plugin";
 import { NpcAIComponent, NpcDepartureComponent } from "./npc_components";
 import { PlatformResource } from "./platform_plugin";
 import { PlayerShipSelector } from "./player_ship_plugin";
-import { advanceGameDate, PlayerStateComponent } from "./player_state";
+import { advanceGameDate, PlayerState, PlayerStateComponent } from "./player_state";
 import { ControlPlayerShip } from "./ship_controller_plugin";
 import { ShipComponent, ShipDataComponent } from "./ship_plugin";
 import { SoundEvent } from "./sound_event";
@@ -427,6 +429,30 @@ function resolveJumpSystemCoords(
     };
 }
 
+/**
+ * Picks a valid single-hop Conquest corridor destination when a pilot presses
+ * Jump (`J`) without an explicit route plotted:
+ * - From Sol (`nova:130`) or Aurora (`nova:315`) -> Frontier (`nova:129`)
+ * - From Frontier (`nova:129`) -> rival faction's home system
+ * - Fallback: first connected corridor link in `CONQUEST_CORRIDOR_LINKS`
+ */
+export function conquestQuickJumpDestination(
+    systemId: string,
+    playerState?: Pick<PlayerState, 'conquestFaction' | 'shipId' | 'lastLandedPlanet' | 'lastLandedSystem'>,
+    shipId?: string,
+): string | undefined {
+    if (systemId === CONQUEST_SOL_SYSTEM || systemId === CONQUEST_AURORA_SYSTEM) {
+        return CONQUEST_FRONTIER_SYSTEM;
+    }
+    if (systemId === CONQUEST_FRONTIER_SYSTEM) {
+        const factionGovt = playerConquestFaction(playerState, shipId);
+        return factionGovt === AURORAN_GOVT
+            ? CONQUEST_SOL_SYSTEM
+            : CONQUEST_AURORA_SYSTEM;
+    }
+    return CONQUEST_CORRIDOR_LINKS[systemId]?.[0];
+}
+
 const PlayerJumpControl = new System({
     name: 'PlayerJumpControl',
     events: [ControlStateEvent],
@@ -455,10 +481,14 @@ const PlayerJumpControl = new System({
         const conquest = isConquestMode(playerState);
         let nextSystem = jumpRoute.route[0];
         if (!nextSystem && conquest) {
-            const conquestOpposite = oppositeConquestSystem(systemId);
-            if (conquestOpposite) {
-                nextSystem = conquestOpposite;
-                jumpRoute.route = [conquestOpposite];
+            const quickTarget = conquestQuickJumpDestination(
+                systemId,
+                playerState,
+                shipData?.id ?? entity.components.get(ShipComponent)?.id,
+            );
+            if (quickTarget) {
+                nextSystem = quickTarget;
+                jumpRoute.route = [quickTarget];
             }
         }
         if (!nextSystem) { refuse('destination'); return; }

@@ -275,6 +275,7 @@ describe('/player/state', () => {
 
         expect(response.status).toBe(200);
         expect(Object.keys(body).sort()).toEqual([
+            'pilotId',
             'playerState',
             'savedAt',
             'ship',
@@ -282,6 +283,7 @@ describe('/player/state', () => {
             'system',
             'uuid',
         ]);
+        expect(body.pilotId).toBe(playerStore.getPublicPilotId('pilot'));
         expect(body.revision).toBeUndefined();
         expect(body.playerState.ship).toBeUndefined();
         expect(body.playerState.snapshots).toBeUndefined();
@@ -409,6 +411,7 @@ describe('/player/state', () => {
         expect(response.status).toBe(200);
         expect(body).toEqual({
             uuid: 'persisted',
+            pilotId: playerStore.getPublicPilotId('quarantined'),
             quarantine: 'record',
         });
     });
@@ -453,5 +456,32 @@ describe('/player/state', () => {
         expect(allRes.status).toBe(200);
         const allList = await allRes.json() as Array<{ pilotName: string }>;
         expect(allList.length).toBe(2);
+    });
+
+    it('never leaks raw player tokens in /api/galaxy/pilots responses', async () => {
+        const secretToken = 'secret-auth-token-0000-deadbeef';
+        const pilot = createInitialPlayerState();
+        pilot.pilotName = 'Commander Redacted';
+        pilot.gameMode = 'story';
+        await playerStore.save(secretToken, pilot);
+        playerStore.bindPeer('peer-online', secretToken);
+
+        const res = await fetch(`${baseUrl}/api/galaxy/pilots`);
+        expect(res.status).toBe(200);
+        const bodyText = await res.text();
+        expect(bodyText).not.toContain(secretToken);
+
+        const parsed = JSON.parse(bodyText) as Array<Record<string, unknown>>;
+        expect(parsed.length).toBe(1);
+        expect(parsed[0].pilotName).toBe('Commander Redacted');
+        expect(typeof parsed[0].pilotId).toBe('string');
+        expect((parsed[0].pilotId as string).length).toBe(16);
+        expect('token' in parsed[0]).toBeFalse();
+        expect(parsed[0].isOnline).toBeTrue();
+
+        playerStore.unbindPeer('peer-online');
+        const resOffline = await fetch(`${baseUrl}/api/galaxy/pilots`);
+        const parsedOffline = await resOffline.json() as Array<Record<string, unknown>>;
+        expect(parsedOffline[0].isOnline).toBeFalse();
     });
 });

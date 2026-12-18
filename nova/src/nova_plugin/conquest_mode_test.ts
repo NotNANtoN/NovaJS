@@ -1631,4 +1631,201 @@ describe('Galactic Conquest Faction Warfare, Sector Capture, War Contracts, Real
         expect(victoryHud.victoryBanner?.isPlayerVictory).toBeTrue();
         expect(victoryHud.victoryBanner?.resetInSec).toBe(10);
     });
+
+    it('never flags same-faction human players as enemies outside home system unless provoked', async () => {
+        const {
+            assessLocalForceBalanceInto,
+            buildTacticalShipSummaries,
+        } = await import('./conquest/tactical_assess');
+        const { createProvocationState, recordProvocation } = await import('./npc_hostility');
+
+        const botState = {
+            factionGovt: FEDERATION_GOVT,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            callsign: 'Fed-Viper-1',
+            archetype: 'interceptor' as const,
+            tier: 2,
+            gatheredCredits: 0,
+            mode: 'gather' as const,
+            lastModeSwitchAt: 0,
+            upgradePending: false,
+        };
+        const botEntity = new Entity('bot-1');
+        const fedPlayer = createInitialPlayerState();
+        fedPlayer.gameMode = 'conquest';
+        fedPlayer.conquestFaction = 'federation';
+
+        const aurPlayer = createInitialPlayerState();
+        aurPlayer.gameMode = 'conquest';
+        aurPlayer.conquestFaction = 'auroran';
+
+        const movAt = (x: number, y: number) => ({
+            position: new Position(x, y),
+            velocity: new Vector(0, 0),
+            rotation: new Angle(0),
+            turning: 0,
+            turnBack: false,
+            accelerating: 0,
+        });
+
+        const rows = [
+            [
+                'bot-1', movAt(0, 0), { id: 'nova:144' }, undefined,
+                { id: FEDERATION_GOVT }, undefined, undefined, botState,
+                undefined, undefined, undefined, undefined, undefined, undefined,
+                { current: 100, max: 100 }, { current: 100, max: 100 },
+            ],
+            [
+                'human-fed', movAt(200, 0), { id: 'nova:144' }, undefined,
+                undefined, fedPlayer, undefined, undefined,
+                undefined, undefined, undefined, undefined, undefined, undefined,
+                { current: 100, max: 100 }, { current: 100, max: 100 },
+            ],
+        ];
+        buildTacticalShipSummaries(rows as never);
+
+        const cache = {
+            friendlyPower: 0,
+            enemyPower: 0,
+            maxEnemyTier: 0,
+            bestEnemyUuid: undefined as string | undefined,
+            closestEnemyUuid: undefined as string | undefined,
+            closestEnemyDistSq: Infinity,
+            retreatRecommended: false,
+            assessedAt: 0,
+            lastAttacker: undefined,
+            provocationSig: 0,
+            shipCount: 0,
+        };
+
+        // In Frontier AND enemy home (Aurora), an unprovoked Federation human is an ALLY, never an enemy!
+        for (const foreignSystem of [CONQUEST_FRONTIER_SYSTEM, CONQUEST_AURORA_SYSTEM]) {
+            assessLocalForceBalanceInto(
+                cache, 'bot-1', botState, 0, 0, botEntity, 2, 10, undefined,
+                foreignSystem, createProvocationState(),
+            );
+            expect(cache.bestEnemyUuid).toBeUndefined();
+            expect(cache.enemyPower).toBe(0);
+            expect(cache.friendlyPower).toBeGreaterThan(10);
+        }
+
+        // If the allied human explicitly provokes the bot, then it becomes hostile.
+        const provoked = createProvocationState();
+        recordProvocation(provoked, FEDERATION_GOVT, 'human-fed', 100, 'bot-1');
+        assessLocalForceBalanceInto(
+            cache, 'bot-1', botState, 0, 0, botEntity, 2, 10, undefined,
+            CONQUEST_FRONTIER_SYSTEM, provoked,
+        );
+        expect(cache.bestEnemyUuid).toBe('human-fed');
+
+        // Opposite-faction human in Frontier IS an enemy immediately.
+        rows.push([
+            'human-aur', movAt(150, 0), { id: 'nova:155' }, undefined,
+            undefined, aurPlayer, undefined, undefined,
+            undefined, undefined, undefined, undefined, undefined, undefined,
+            { current: 100, max: 100 }, { current: 100, max: 100 },
+        ]);
+        buildTacticalShipSummaries(rows as never);
+        assessLocalForceBalanceInto(
+            cache, 'bot-1', botState, 0, 0, botEntity, 2, 10, undefined,
+            CONQUEST_FRONTIER_SYSTEM, createProvocationState(),
+        );
+        expect(cache.bestEnemyUuid).toBe('human-aur');
+    });
+
+    it('awards zero bounty credits and zero kills for friendly-fire kills in Conquest', async () => {
+        const { BoardingNoticeComponent } = await import('./boarding_notice');
+        const world = new World('conquest-friendly-fire-test');
+        const matchController = new ConquestMatchController({ targetScore: 500 }, 1_000);
+        world.resources.set(GameDataResource, new MockGameData());
+        world.resources.set(SystemIdResource, CONQUEST_FRONTIER_SYSTEM);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'conquest');
+        world.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+        world.resources.set(ConquestMatchControllerResource, matchController);
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(TimePlugin);
+        await world.addPlugin(MovementPlugin);
+        await world.addPlugin(ConquestModePlugin);
+
+        const killerState = createInitialPlayerState();
+        killerState.gameMode = 'conquest';
+        killerState.conquestFaction = 'federation';
+        killerState.credits = 10_000;
+        killerState.kills = 0;
+
+        const killer = new Entity('fed-human')
+            .addComponent(PlayerStateComponent, killerState)
+            .addComponent(ShipComponent, { id: 'nova:144' })
+            .addComponent(MultiplayerData, { owner: 'peer-1' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                turning: 0,
+                turnBack: false,
+                accelerating: 0,
+            });
+
+        const alliedVictim = new Entity('fed-ally-bot')
+            .addComponent(ShipComponent, { id: 'nova:144' })
+            .addComponent(ShipDataComponent, { ...getDefaultShipData(), id: 'nova:144', name: 'Fed Viper', cost: 100_000 })
+            .addComponent(ConquestBotComponent, {
+                factionGovt: FEDERATION_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                callsign: 'Fed-Ally',
+                archetype: 'interceptor',
+                tier: 2,
+                gatheredCredits: 0,
+                mode: 'gather',
+                lastModeSwitchAt: 0,
+                upgradePending: false,
+            })
+            .addComponent(LastAttackerComponent, 'fed-human')
+            .addComponent(MovementStateComponent, {
+                position: new Position(100, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                turning: 0,
+                turnBack: false,
+                accelerating: 0,
+            });
+
+        world.entities.set('fed-human', killer);
+        world.entities.set('fed-ally-bot', alliedVictim);
+
+        world.emit(DeathEvent, world.resources.get(TimeResource)!, ['fed-ally-bot']);
+        world.step();
+
+        expect(killerState.credits).toBe(10_000);
+        expect(killerState.kills).toBe(0);
+        const notice = killer.components.get(BoardingNoticeComponent)?.text ?? '';
+        expect(notice).toContain('Friendly fire');
+    });
+
+    it('plots valid single-hop Conquest quick-jump routes when pressing J without a route', async () => {
+        const { conquestQuickJumpDestination, isValidNextHop } = await import('./jump_plugin');
+        const fedPlayer = createInitialPlayerState();
+        fedPlayer.gameMode = 'conquest';
+        fedPlayer.conquestFaction = 'federation';
+
+        const aurPlayer = createInitialPlayerState();
+        aurPlayer.gameMode = 'conquest';
+        aurPlayer.conquestFaction = 'auroran';
+
+        const solNext = conquestQuickJumpDestination(CONQUEST_SOL_SYSTEM, fedPlayer);
+        const aurNext = conquestQuickJumpDestination(CONQUEST_AURORA_SYSTEM, aurPlayer);
+        const fedFrontierNext = conquestQuickJumpDestination(CONQUEST_FRONTIER_SYSTEM, fedPlayer);
+        const aurFrontierNext = conquestQuickJumpDestination(CONQUEST_FRONTIER_SYSTEM, aurPlayer);
+
+        expect(solNext).toBe(CONQUEST_FRONTIER_SYSTEM);
+        expect(aurNext).toBe(CONQUEST_FRONTIER_SYSTEM);
+        expect(fedFrontierNext).toBe(CONQUEST_AURORA_SYSTEM);
+        expect(aurFrontierNext).toBe(CONQUEST_SOL_SYSTEM);
+
+        expect(isValidNextHop({ id: CONQUEST_SOL_SYSTEM, links: [] }, solNext, undefined, true)).toBeTrue();
+        expect(isValidNextHop({ id: CONQUEST_AURORA_SYSTEM, links: [] }, aurNext, undefined, true)).toBeTrue();
+        expect(isValidNextHop({ id: CONQUEST_FRONTIER_SYSTEM, links: [] }, fedFrontierNext, undefined, true)).toBeTrue();
+        expect(isValidNextHop({ id: CONQUEST_FRONTIER_SYSTEM, links: [] }, aurFrontierNext, undefined, true)).toBeTrue();
+    });
 });

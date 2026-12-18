@@ -1,4 +1,5 @@
 import { fetchNewPilotState } from './new_pilot_state';
+import { setActivePlayerRealm } from '../communication/player_identity';
 import {
     createInitialPlayerState,
     PlayerData,
@@ -75,9 +76,14 @@ export type ArchivePilot = (
     request: ArchivePilotRequest,
 ) => Promise<PlayerSnapshotSummary[] | undefined>;
 
+export type LoadRealmPlayerData = (
+    realm: NovaGameMode,
+) => Promise<PlayerData | undefined>;
+
 export interface StartMenuOptions {
     compatibilityProfile?: CompatibilityProfileName;
     controls?: unknown;
+    loadRealmPlayerData?: LoadRealmPlayerData;
 }
 
 const DESIGN_WIDTH = 1024;
@@ -343,14 +349,26 @@ export class StartMenu {
     private dialogCleanup: (() => void) | undefined;
     private menuRenderVersion = 0;
     private selectedGameMode: NovaGameMode = normalizeGameMode(
-        typeof localStorage !== 'undefined'
-            ? localStorage.getItem('novaGameMode')
-            : undefined,
+        (() => {
+            try {
+                return typeof localStorage !== 'undefined'
+                    ? localStorage.getItem('novaGameMode')
+                    : undefined;
+            } catch {
+                return undefined;
+            }
+        })(),
     );
     private selectedConquestFaction: ConquestFaction = normalizeConquestFaction(
-        typeof localStorage !== 'undefined'
-            ? localStorage.getItem('novaConquestFaction')
-            : undefined,
+        (() => {
+            try {
+                return typeof localStorage !== 'undefined'
+                    ? localStorage.getItem('novaConquestFaction')
+                    : undefined;
+            } catch {
+                return undefined;
+            }
+        })(),
     );
     private readonly targetPictImages =
         new PilotTargetPictureCache<HTMLImageElement>();
@@ -385,22 +403,82 @@ export class StartMenu {
         loadSnapshotSummaries?: LoadSnapshotSummaries,
         archivePilot?: ArchivePilot,
     ): Promise<StartMenuSelection> {
-        let current = playerData?.playerState;
-        let currentShip = playerData?.ship;
-        const quarantine = playerData?.quarantine;
-        let savedAt = playerData?.savedAt;
-        let currentIsNew = false;
-        const snapshots: PlayerSnapshotSummary[] = [
-            ...(playerData?.snapshots ?? []),
-        ];
+        interface RealmPilotSlot {
+            current: PlayerState | undefined;
+            ship: EncodedEntity | undefined;
+            quarantine: PlayerQuarantine | undefined;
+            savedAt: number | undefined;
+            snapshots: PlayerSnapshotSummary[];
+            isNew: boolean;
+            loaded: boolean;
+            loadingPromise?: Promise<void>;
+        }
+        const emptySlot = (): RealmPilotSlot => ({
+            current: undefined,
+            ship: undefined,
+            quarantine: undefined,
+            savedAt: undefined,
+            snapshots: [],
+            isNew: false,
+            loaded: false,
+            loadingPromise: undefined,
+        });
+        const slots: Record<NovaGameMode, RealmPilotSlot> = {
+            story: emptySlot(),
+            conquest: emptySlot(),
+        };
+        let needsInitialRealmSync = false;
+        if (playerData?.playerState) {
+            const pilotRealm = normalizeGameMode(playerData.playerState.gameMode);
+            if (pilotRealm === this.selectedGameMode || !this.options.loadRealmPlayerData) {
+                this.selectedGameMode = pilotRealm;
+                setActivePlayerRealm(pilotRealm);
+                if (pilotRealm === 'conquest' && playerData.playerState.conquestFaction) {
+                    this.selectedConquestFaction = normalizeConquestFaction(
+                        playerData.playerState.conquestFaction,
+                    );
+                }
+                slots[pilotRealm] = {
+                    current: playerData.playerState,
+                    ship: playerData.ship,
+                    quarantine: playerData.quarantine,
+                    savedAt: playerData.savedAt,
+                    snapshots: [...(playerData.snapshots ?? [])],
+                    isNew: false,
+                    loaded: true,
+                };
+            } else {
+                // Loaded pilot belongs to a different realm than the active realm
+                // slot (e.g., a legacy pilot stored on the other token or a
+                // cross-tab realm toggle during boot). Do not cross-contaminate
+                // either slot; re-sync the active realm with the server.
+                needsInitialRealmSync = true;
+            }
+        } else if (playerData) {
+            slots[this.selectedGameMode] = {
+                current: undefined,
+                ship: playerData.ship,
+                quarantine: playerData.quarantine,
+                savedAt: playerData.savedAt,
+                snapshots: [...(playerData.snapshots ?? [])],
+                isNew: false,
+                loaded: true,
+            };
+        } else {
+            slots[this.selectedGameMode].loaded = true;
+        }
+        const activeSlot = (): RealmPilotSlot => slots[this.selectedGameMode];
+        let realmSwitchSeq = 0;
+
         const refreshSnapshots = async () => {
+            const slot = activeSlot();
             if (!loadSnapshotSummaries) {
-                return snapshots;
+                return slot.snapshots;
             }
             const loaded = await loadSnapshotSummaries();
-            snapshots.length = 0;
-            snapshots.push(...loaded);
-            return snapshots;
+            slot.snapshots.length = 0;
+            slot.snapshots.push(...loaded);
+            return slot.snapshots;
         };
         return new Promise(resolvePromise => {
             let resolved = false;
@@ -422,21 +500,25 @@ export class StartMenu {
                 }
                 this.stopLogoAnimation();
                 window.removeEventListener('resize', this.handleViewportResize);
-                const previousFaction = state.conquestFaction;
-                state.gameMode = this.selectedGameMode;
-                if (this.selectedGameMode === 'conquest') {
+                const launchRealm = this.selectedGameMode;
+                setActivePlayerRealm(launchRealm);
+                if (launchRealm === 'conquest') {
+                    const previousFaction = state.conquestFaction;
+                    state.gameMode = 'conquest';
                     state.conquestFaction = this.selectedConquestFaction;
                     ensureConquestPocketState(
                         state,
                         previousFaction !== undefined
                             && previousFaction !== this.selectedConquestFaction,
                     );
+                } else {
+                    state.gameMode = 'story';
                 }
                 const cachedSysName = state.currentSystem
                     ? this.gameData?.data.System?.getCached?.(state.currentSystem)?.name
                     : undefined;
                 showEnteringOverlay(
-                    formatEnteringSystemTitle(cachedSysName, this.selectedGameMode),
+                    formatEnteringSystemTitle(cachedSysName, launchRealm),
                     2,
                     'Preparing launch sequence...',
                 );
@@ -444,55 +526,132 @@ export class StartMenu {
                 resolvePromise({ playerState: state, ship, continued });
             };
             let showMainMenu: (focusLabel?: string) => void;
-            const onNewPilotCreated = (state: PlayerState, isCancelled?: () => boolean) => {
-                const previous = current;
-                const previousShip = currentShip;
-                const archive = shouldArchivePilot(
-                    previous, currentIsNew, savedAt);
-                const launchNewPilot = () => {
-                    if (isCancelled?.()) {
-                        return;
-                    }
-                    state.gameMode = this.selectedGameMode;
-                    if (this.selectedGameMode === 'conquest') {
-                        state.conquestFaction = this.selectedConquestFaction;
-                        ensureConquestPocketState(state, true);
-                    }
-                    current = state;
-                    currentShip = undefined;
-                    savedAt = undefined;
-                    currentIsNew = true;
-                    resolve(state, false, undefined);
-                };
-                if (!archive || !archivePilot || !previous) {
-                    launchNewPilot();
+            const onRealmSelected = (nextRealm: NovaGameMode) => {
+                if (resolved) {
                     return;
                 }
-                void archivePilot({
-                    state: previous,
-                    ship: previousShip,
-                    replaceCurrent: state,
-                }).then(updated => {
-                    if (updated) {
-                        snapshots.length = 0;
-                        snapshots.push(...updated);
+                this.selectedGameMode = nextRealm;
+                setActivePlayerRealm(nextRealm);
+                const slot = slots[nextRealm];
+                if (nextRealm === 'conquest' && slot.current?.conquestFaction) {
+                    this.selectedConquestFaction = normalizeConquestFaction(
+                        slot.current.conquestFaction,
+                    );
+                }
+                const seq = ++realmSwitchSeq;
+                showMainMenu();
+                if (this.options.loadRealmPlayerData) {
+                    const loadPromise = this.options.loadRealmPlayerData(nextRealm).then(loaded => {
+                        if (resolved || seq !== realmSwitchSeq) {
+                            return;
+                        }
+                        const targetSlot = slots[nextRealm];
+                        // Do not overwrite an unsaved pilot just created in this slot.
+                        if (!targetSlot.isNew) {
+                            const matchesRealm = !loaded?.playerState
+                                || normalizeGameMode(loaded.playerState.gameMode) === nextRealm;
+                            if (loaded && matchesRealm) {
+                                targetSlot.current = loaded.playerState;
+                                targetSlot.ship = loaded.ship;
+                                targetSlot.quarantine = loaded.quarantine;
+                                targetSlot.savedAt = loaded.savedAt;
+                                targetSlot.snapshots = [...(loaded.snapshots ?? [])];
+                            } else if (!targetSlot.loaded) {
+                                targetSlot.current = undefined;
+                                targetSlot.ship = undefined;
+                                targetSlot.quarantine = loaded?.quarantine;
+                                targetSlot.savedAt = undefined;
+                                targetSlot.snapshots = [];
+                            }
+                            targetSlot.loaded = true;
+                        }
+                        if (nextRealm === 'conquest' && targetSlot.current?.conquestFaction) {
+                            this.selectedConquestFaction = normalizeConquestFaction(
+                                targetSlot.current.conquestFaction,
+                            );
+                        }
+                        if (this.root.isConnected
+                            && this.content.querySelector('[data-menu-action]')) {
+                            showMainMenu();
+                        }
+                    }).catch(() => {
+                        // Keep the isolated slot state if the server fetch fails.
+                    }).finally(() => {
+                        if (slots[nextRealm].loadingPromise === loadPromise) {
+                            slots[nextRealm].loadingPromise = undefined;
+                        }
+                    });
+                    slot.loadingPromise = loadPromise;
+                }
+            };
+            const onNewPilotCreated = (state: PlayerState, isCancelled?: () => boolean) => {
+                const targetRealm = this.selectedGameMode;
+                const run = async () => {
+                    const slot = slots[targetRealm];
+                    if (slot.loadingPromise) {
+                        await slot.loadingPromise;
+                    }
+                    if (resolved || isCancelled?.() || this.selectedGameMode !== targetRealm) {
+                        return;
+                    }
+                    const previous = slot.current;
+                    const previousShip = slot.ship;
+                    const archive = shouldArchivePilot(
+                        previous, slot.isNew, slot.savedAt);
+                    const launchNewPilot = () => {
+                        if (resolved || isCancelled?.() || this.selectedGameMode !== targetRealm) {
+                            return;
+                        }
+                        state.gameMode = targetRealm;
+                        if (targetRealm === 'conquest') {
+                            state.conquestFaction = this.selectedConquestFaction;
+                            ensureConquestPocketState(state, true);
+                        }
+                        slot.current = state;
+                        slot.ship = undefined;
+                        slot.savedAt = undefined;
+                        slot.isNew = true;
+                        slot.loaded = true;
+                        resolve(state, false, undefined);
+                    };
+                    if (!archive || !archivePilot || !previous) {
+                        launchNewPilot();
+                        return;
+                    }
+                    try {
+                        const updated = await archivePilot({
+                            state: previous,
+                            ship: previousShip,
+                            replaceCurrent: state,
+                        });
+                        if (updated) {
+                            slot.snapshots.length = 0;
+                            slot.snapshots.push(...updated);
+                        }
+                    } catch {
+                        // Proceed launching the new pilot if archive request fails.
                     }
                     launchNewPilot();
-                }).catch(() => launchNewPilot());
+                };
+                void run();
             };
-            showMainMenu = (focusLabel?: string) => this.renderMainMenu(
-                current,
-                currentShip,
-                quarantine,
-                snapshots,
-                savedAt,
-                resolve,
-                !currentIsNew,
-                onNewPilotCreated,
-                showMainMenu,
-                focusLabel,
-                refreshSnapshots,
-            );
+            showMainMenu = (focusLabel?: string) => {
+                const slot = activeSlot();
+                this.renderMainMenu(
+                    slot.current,
+                    slot.ship,
+                    slot.quarantine,
+                    slot.snapshots,
+                    slot.savedAt,
+                    resolve,
+                    !slot.isNew,
+                    onNewPilotCreated,
+                    showMainMenu,
+                    onRealmSelected,
+                    focusLabel,
+                    refreshSnapshots,
+                );
+            };
             this.dialogs = new RetailMenuDialogs({
                 content: this.content,
                 compatibilityProfile:
@@ -509,10 +668,12 @@ export class StartMenu {
                 },
                 onBack: showMainMenu,
                 onPilotSelected: (state, selectedAt, ship) => {
-                    current = state;
-                    currentShip = ship;
-                    savedAt = selectedAt;
-                    currentIsNew = false;
+                    const slot = activeSlot();
+                    slot.current = state;
+                    slot.ship = ship;
+                    slot.savedAt = selectedAt;
+                    slot.isNew = false;
+                    slot.loaded = true;
                     void refreshSnapshots().finally(() =>
                         showMainMenu('Open Pilot'));
                 },
@@ -530,7 +691,11 @@ export class StartMenu {
                 showMainMenu(focusLabel);
             };
             this.onViewportModeChange = upgradeVisibleMenu;
-            showMainMenu();
+            if (needsInitialRealmSync) {
+                onRealmSelected(this.selectedGameMode);
+            } else {
+                showMainMenu();
+            }
             void loadRetailMenuAssets(this.gameData).then(retailLoad => {
                 if (!retailLoad) {
                     this.retailAssetStatus = 'unavailable';
@@ -565,6 +730,7 @@ export class StartMenu {
         continued: boolean,
         onNewPilotCreated: (state: PlayerState, isCancelled?: () => boolean) => void,
         showMainMenu: (focusLabel?: string) => void,
+        onRealmSelected: (realm: NovaGameMode) => void,
         focusLabel?: string,
         refreshSnapshots?: () => Promise<readonly PlayerSnapshotSummary[]>,
     ) {
@@ -734,7 +900,9 @@ export class StartMenu {
                 });
                 this.content.appendChild(button);
             }
-            this.content.appendChild(this.makeGameModeSelectorElement(true, existing));
+            this.content.appendChild(
+                this.makeGameModeSelectorElement(true, existing, onRealmSelected),
+            );
             if (quarantineNotice) {
                 const notice = document.createElement('p');
                 notice.className = 'nova-pilot-quarantine';
@@ -822,7 +990,9 @@ export class StartMenu {
                 actions.appendChild(button);
             }
             fallback.appendChild(actions);
-            fallback.appendChild(this.makeGameModeSelectorElement(false, existing));
+            fallback.appendChild(
+                this.makeGameModeSelectorElement(false, existing, onRealmSelected),
+            );
             this.content.appendChild(fallback);
         }
         if (focusLabel) {
@@ -838,11 +1008,9 @@ export class StartMenu {
     private makeGameModeSelectorElement(
         retailLayout: boolean,
         existing: PlayerState | undefined,
+        onRealmSelected: (realm: NovaGameMode) => void,
     ): HTMLElement {
-        if (existing?.gameMode) {
-            this.selectedGameMode = normalizeGameMode(existing.gameMode);
-        }
-        if (existing?.conquestFaction) {
+        if (this.selectedGameMode === 'conquest' && existing?.conquestFaction) {
             this.selectedConquestFaction = normalizeConquestFaction(
                 existing.conquestFaction,
             );
@@ -913,7 +1081,8 @@ export class StartMenu {
             `;
             btn.addEventListener('click', () => {
                 this.selectedConquestFaction = option.id;
-                if (existing) {
+                if (this.selectedGameMode === 'conquest'
+                    && existing?.gameMode === 'conquest') {
                     existing.conquestFaction = option.id;
                 }
                 try {
@@ -935,23 +1104,8 @@ export class StartMenu {
         syncFactionButtonStyles();
 
         select.addEventListener('change', () => {
-            this.selectedGameMode = normalizeGameMode(select.value);
-            factionRow.style.display = this.selectedGameMode === 'conquest'
-                ? 'inline-flex'
-                : 'none';
-            if (existing) {
-                existing.gameMode = this.selectedGameMode;
-                if (this.selectedGameMode === 'conquest') {
-                    existing.conquestFaction = this.selectedConquestFaction;
-                }
-            }
-            try {
-                if (typeof localStorage !== 'undefined') {
-                    localStorage.setItem('novaGameMode', this.selectedGameMode);
-                }
-            } catch {
-                // Ignore storage quota / privacy mode errors
-            }
+            const nextRealm = normalizeGameMode(select.value);
+            onRealmSelected(nextRealm);
         });
         wrapper.append(modeRow, factionRow);
         return wrapper;

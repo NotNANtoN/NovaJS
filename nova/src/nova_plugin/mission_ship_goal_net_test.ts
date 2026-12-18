@@ -9,7 +9,7 @@ import { World } from 'nova_ecs/world';
 import { DeathEvent } from './death_plugin';
 import { makeShip } from './make_ship';
 import { makeSystem } from './make_system';
-import { MissionShipComponent } from './mission_ship_plugin';
+import { MissionShipComponent, MissionShipOwnerComponent } from './mission_ship_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { createInitialPlayerState, decodePlayerState, PlayerState, PlayerStateComponent } from './player_state';
@@ -22,12 +22,15 @@ import { createInitialPlayerState, decodePlayerState, PlayerState, PlayerStateCo
  * client, and survives the client's next owner write.
  */
 describe('networked special-ship goal recording', () => {
-    const store = {
-        ready: Promise.resolve(), getTokenForPeer: () => 'tok', get: async () => undefined,
-        save: async () => undefined, bindPeer() { }, getSnapshots: async () => [],
-    } as any;
+    function makeStore(token = 'tok') {
+        return {
+            ready: Promise.resolve(), getTokenForPeer: () => token, get: async () => undefined,
+            save: async () => undefined, bindPeer() { }, getSnapshots: async () => [],
+        } as any;
+    }
 
-    async function setup(shipCount = 1) {
+    async function setup(shipCount = 1, token = 'tok') {
+        const store = makeStore(token);
         const gameData = new MockGameData();
         const shuttle = { ...getDefaultShipData(), id: 'nova:128', name: 'Shuttle' };
         gameData.data.Ship.map.set(shuttle.id, shuttle);
@@ -75,7 +78,10 @@ describe('networked special-ship goal recording', () => {
         const target = makeShip(shuttle);
         target.components.set(MultiplayerData, { owner: 'server' });
         target.components.set(MissionShipComponent, {
-            missionUuid: 'mission-uuid', playerToken: 'tok',
+            missionUuid: 'mission-uuid',
+        });
+        target.components.set(MissionShipOwnerComponent, {
+            playerToken: 'tok',
         });
         server.entities.set(uuid, target);
         server.emit(DeathEvent, server.resources.get(TimeResource)!, [uuid]);
@@ -161,5 +167,30 @@ describe('networked special-ship goal recording', () => {
         expect(bit(client, 77)).withContext('client bit').toBeTrue();
         expect(client.entities.get('me')!.components.get(PlayerStateComponent)!.credits)
             .toBe(4242);
+    }, 60_000);
+
+    it('replicates MissionShipComponent without leaking playerToken onto the wire', async () => {
+        const secretToken = 'super-secret-player-token-9999';
+        const { server, client, step, shuttle } = await setup(1, secretToken);
+        const target = makeShip(shuttle);
+        target.components.set(MultiplayerData, { owner: 'server' });
+        target.components.set(MissionShipComponent, {
+            missionUuid: 'mission-uuid',
+        });
+        target.components.set(MissionShipOwnerComponent, {
+            playerToken: secretToken,
+        });
+        server.entities.set('secret-target', target);
+
+        for (let i = 0; i < 60; i++) await step();
+
+        const replicated = client.entities.get('secret-target');
+        expect(replicated).toBeDefined();
+        const replicatedMission = replicated?.components.get(MissionShipComponent);
+        expect(replicatedMission).toEqual({ missionUuid: 'mission-uuid' });
+        expect(replicated?.components.has(MissionShipOwnerComponent)).toBeFalse();
+        const serialized = JSON.stringify(replicatedMission);
+        expect(serialized).not.toContain(secretToken);
+        expect(serialized).not.toContain('playerToken');
     }, 60_000);
 });

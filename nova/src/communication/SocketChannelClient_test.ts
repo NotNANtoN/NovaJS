@@ -224,4 +224,118 @@ describe("SocketChannelClient", function() {
 
         clock.uninstall();
     });
+
+    it("does not reconnect when closed as superseded (code 4000)", () => {
+        const webSocketFactory = jasmine.createSpy(
+            'mockWebSocketFactory', () => webSocket);
+        webSocketFactory.and.callThrough();
+
+        const client = new SocketChannelClient({
+            webSocket,
+            warn,
+            timeout: 10,
+            webSocketFactory,
+            playerToken: 'pilot-a',
+        });
+        expect(client.playerToken).toBe('pilot-a');
+
+        callbacks["close"][0]({ code: 4000 });
+        clock.tick(10_000);
+
+        expect(webSocketFactory).not.toHaveBeenCalled();
+        expect(client.connected.value).toBeFalse();
+    });
+
+    it("updates playerToken and reconnects on setPlayerToken", () => {
+        const webSocketFactory = jasmine.createSpy(
+            'mockWebSocketFactory', () => webSocket);
+        webSocketFactory.and.callThrough();
+
+        const client = new SocketChannelClient({
+            webSocket,
+            warn,
+            timeout: 10,
+            webSocketFactory,
+            playerToken: 'story-token',
+        });
+
+        expect(client.setPlayerToken('story-token')).toBeFalse();
+        expect(webSocketFactory).not.toHaveBeenCalled();
+
+        expect(client.setPlayerToken('conquest-token')).toBeTrue();
+        expect(client.playerToken).toBe('conquest-token');
+        expect(webSocketFactory).toHaveBeenCalledTimes(1);
+    });
+
+    it("revives an evicted (code 4000) session when setPlayerToken is called again with the same token", () => {
+        const nextSocket = jasmine.createSpyObj<WebSocket>("nextWebSocketSpy",
+            ["addEventListener", "send", "close", "removeEventListener"], {
+            CONNECTING: 0,
+            OPEN: 1,
+            CLOSING: 2,
+            CLOSED: 3,
+            readyState: 1,
+        });
+        const webSocketFactory = jasmine.createSpy(
+            'mockWebSocketFactory', () => nextSocket);
+        webSocketFactory.and.callThrough();
+
+        const client = new SocketChannelClient({
+            webSocket,
+            warn,
+            timeout: 10,
+            webSocketFactory,
+            playerToken: 'pilot-a',
+        });
+
+        callbacks["close"][0]({ code: 4000 });
+        expect(client.connected.value).toBeFalse();
+        expect(webSocketFactory).not.toHaveBeenCalled();
+
+        // Explicit retry with the same token must clear isExplicitlyDisconnected and reconnect.
+        expect(client.setPlayerToken('pilot-a')).toBeTrue();
+        expect(webSocketFactory).toHaveBeenCalledTimes(1);
+    });
+
+    it("clears queued messages and emits connected=false when reconnecting with a new token", () => {
+        const state = Object.getOwnPropertyDescriptor(webSocket, 'readyState')!.get as jasmine.Spy;
+        state.and.returnValue(webSocket.CONNECTING);
+
+        let nextCallbacks: Callbacks;
+        let nextOn: On;
+        [nextCallbacks, nextOn] = trackOn();
+        const nextSocket = jasmine.createSpyObj<WebSocket>("nextWebSocketSpy",
+            ["addEventListener", "send", "close", "removeEventListener"], {
+            CONNECTING: 0,
+            OPEN: 1,
+            CLOSING: 2,
+            CLOSED: 3,
+            readyState: 1,
+        });
+        nextSocket.addEventListener.and.callFake(nextOn);
+        const webSocketFactory = jasmine.createSpy(
+            'mockWebSocketFactory', () => nextSocket);
+        webSocketFactory.and.callThrough();
+
+        const client = new SocketChannelClient({
+            webSocket,
+            warn,
+            timeout: 10,
+            webSocketFactory,
+            playerToken: 'story-token',
+        });
+        client.connected.next(true);
+        client.send({ staleRealm: 'story-only' });
+
+        const transitions: boolean[] = [];
+        client.connected.subscribe(value => transitions.push(value));
+
+        expect(client.setPlayerToken('conquest-token')).toBeTrue();
+        expect(client.connected.value).toBeFalse();
+        expect(transitions).toContain(false);
+
+        nextCallbacks.open[0]({} as Event);
+        expect(nextSocket.send).not.toHaveBeenCalledWith(
+            jasmine.stringMatching('staleRealm'));
+    });
 });

@@ -217,7 +217,10 @@ export const RecordPersAttack = new System({
         if (!attacker) {
             return;
         }
-        if (!attacker.components.has(PlayerShipSelector)) {
+        const isPlayerAttacker = attacker.components.has(PlayerShipSelector)
+            || (attacker.components.has(PlayerStateComponent)
+                && attacker.components.get(MultiplayerData)?.owner !== 'server');
+        if (!isPlayerAttacker) {
             return;
         }
         instance.state = recordPersAttack(

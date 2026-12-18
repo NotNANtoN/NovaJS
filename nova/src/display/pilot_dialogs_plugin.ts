@@ -43,7 +43,10 @@ import {
     getGovernmentCommName,
 } from '../nova_plugin/govt_relations';
 import { describeHail } from '../nova_plugin/hail_target';
-import { PlayerStateComponent } from '../nova_plugin/player_state';
+import {
+    LocalPilotIdResource,
+    PlayerStateComponent,
+} from '../nova_plugin/player_state';
 import { PlanetDataComponent } from '../nova_plugin/planet_plugin';
 import { FleetMemberComponent } from '../nova_plugin/fleet_component';
 import { ScreenSize } from './screen_size_plugin';
@@ -361,8 +364,9 @@ export const PlayerDirectorySystem = new AsyncSystem({
         GameDataResource,
         PlayerShipSelector,
         Optional(SystemIdResource),
+        Optional(LocalPilotIdResource),
     ] as const,
-    async step(_event, directoryDialog, screenSize, entity, world, gameData, _player, systemId) {
+    async step(_event, directoryDialog, screenSize, entity, world, gameData, _player, systemId, myPilotId) {
         if (directoryDialog.container.visible) {
             return;
         }
@@ -372,6 +376,7 @@ export const PlayerDirectorySystem = new AsyncSystem({
             gameMode: playerState?.gameMode ?? 'story',
             world,
             playerEntity: entity,
+            myPilotId,
             onPlotCourse: async (destSystemId) => {
                 const route = await plotJumpRouteToSystem(
                     gameData,

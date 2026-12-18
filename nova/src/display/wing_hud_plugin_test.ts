@@ -16,6 +16,7 @@ import { Stat } from '../nova_plugin/stat';
 import {
     buildDirectoryWingInvite,
     formatPilotDirectoryRow,
+    isSelfDirectoryPilot,
     pilotDirectoryUrl,
     resolvePilotDirectoryRows,
 } from '../spaceport/player_directory_dialog';
@@ -71,7 +72,7 @@ describe('Co-op Wing HUD & Pilot Directory', () => {
         const gameData = createMockCatalog();
         const pilots: PilotDirectoryEntry[] = [
             {
-                token: 't-offline',
+                pilotId: 't-offline',
                 pilotName: 'Trader Bob',
                 shipName: 'Shuttle',
                 shipId: 'nova:128',
@@ -85,7 +86,7 @@ describe('Co-op Wing HUD & Pilot Directory', () => {
                 gameMode: 'story',
             },
             {
-                token: 't-online-1',
+                pilotId: 't-online-1',
                 pilotName: 'Ace Vega',
                 shipName: 'Valkyrie',
                 shipId: 'nova:137',
@@ -97,7 +98,7 @@ describe('Co-op Wing HUD & Pilot Directory', () => {
                 wingId: 'wing:shared',
             },
             {
-                token: 't-online-2',
+                pilotId: 't-online-2',
                 pilotName: 'Scout Luna',
                 shipName: 'Starbridge',
                 shipId: 'nova:133',
@@ -130,7 +131,7 @@ describe('Co-op Wing HUD & Pilot Directory', () => {
         myState.pilotName = 'Commander';
 
         const created = buildDirectoryWingInvite(myState, 'peer-a', {
-            token: 'peer-b',
+            pilotId: 'peer-b',
             pilotName: 'Scout Luna',
         });
         expect(created.joinedExisting).toBeFalse();
@@ -138,7 +139,7 @@ describe('Co-op Wing HUD & Pilot Directory', () => {
         expect(created.message).toContain('Scout Luna');
 
         const joined = buildDirectoryWingInvite(myState, 'peer-a', {
-            token: 'peer-c',
+            pilotId: 'peer-c',
             pilotName: 'Ace Vega',
             wingId: 'wing:alpha-squad',
         });
@@ -179,7 +180,7 @@ describe('Co-op Wing HUD & Pilot Directory', () => {
 
         const directoryPilots: PilotDirectoryEntry[] = [
             {
-                token: 'tok-remote',
+                pilotId: 'pid-remote',
                 pilotName: 'Remote Wingman',
                 shipName: 'Starbridge',
                 shipId: 'nova:133',
@@ -221,5 +222,65 @@ describe('Co-op Wing HUD & Pilot Directory', () => {
         const gameData = createMockCatalog();
         const route = await plotJumpRouteToSystem(gameData, 'nova:130', 'nova:132');
         expect(route).toEqual(['nova:131', 'nova:132']);
+    });
+
+    it('identifies self by pilotId in directory and preserves wingmates who share the default name Captain', () => {
+        const gameData = createMockCatalog();
+        const myState = createInitialPlayerState();
+        myState.pilotName = 'Captain';
+        myState.wingId = 'wing:captains';
+        myState.currentSystem = 'nova:130';
+
+        const selfEntry: PilotDirectoryEntry = {
+            pilotId: 'pilot-self-111',
+            pilotName: 'Captain',
+            shipName: 'Nova',
+            shipId: 'nova:128',
+            currentSystem: 'nova:130',
+            kills: 1,
+            credits: 10_000,
+            isOnline: true,
+            gameMode: 'story',
+            wingId: 'wing:captains',
+        };
+        const wingmateEntry: PilotDirectoryEntry = {
+            pilotId: 'pilot-mate-222',
+            pilotName: 'Captain',
+            shipName: 'Starbridge',
+            shipId: 'nova:133',
+            currentSystem: 'nova:132',
+            kills: 8,
+            credits: 40_000,
+            isOnline: true,
+            gameMode: 'story',
+            wingId: 'wing:captains',
+        };
+
+        expect(isSelfDirectoryPilot(selfEntry, 'pilot-self-111')).toBeTrue();
+        expect(isSelfDirectoryPilot(wingmateEntry, 'pilot-self-111')).toBeFalse();
+
+        const selfRow = formatPilotDirectoryRow(
+            { entry: selfEntry, systemName: 'Sol' },
+            true,
+            'wing:captains',
+            'pilot-self-111',
+        );
+        expect(selfRow).toContain('Captain (YOU)');
+
+        const summary = collectWingHudMembers({
+            myUuid: 'me',
+            myPilotId: 'pilot-self-111',
+            myState,
+            currentSystemId: 'nova:130',
+            inSystemEntities: new Map([['me', new Entity('Me')]]).entries(),
+            directoryPilots: [selfEntry, wingmateEntry],
+            gameData,
+        });
+
+        expect(summary.members.length).toBe(1);
+        expect(summary.members[0].id).toBe('pilot-mate-222');
+        expect(summary.members[0].pilotName).toBe('Captain');
+        expect(summary.members[0].systemId).toBe('nova:132');
+        expect(summary.needsJumpToWing).toBeTrue();
     });
 });

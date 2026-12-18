@@ -6,7 +6,7 @@ import { Vector } from 'nova_ecs/datatypes/vector';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { TimePlugin, TimeResource } from 'nova_ecs/plugins/time_plugin';
-import { ChatMessageEvent, ChatMessageEntry } from 'nova_ecs/plugins/multiplayer_plugin';
+import { ChatMessageEvent, ChatMessageEntry, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { PlayerStateComponent, createInitialPlayerState } from './player_state';
 import { GovtComponent } from './npc_plugin';
@@ -210,5 +210,165 @@ describe('NpcInteractionPlugin', () => {
         const pirateDistress = receivedMessages.find(m => m.fromName === 'Pirate Marauder'
             && /mayday|heavy fire|under direct attack|hostile engagement/i.test(m.text));
         expect(pirateDistress).toBeUndefined();
+    });
+
+    it('scans server-side human players (without PlayerShipSelector) and never emits AI chatter or distress from them', () => {
+        const attacker = new Entity('Pirate Raider')
+            .addComponent(ShipDataComponent, { ...getDefaultShipData(), name: 'Pirate Raider' })
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(50, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+
+        // Server-side human player: has PlayerStateComponent + MultiplayerData(owner !== 'server'), NO PlayerShipSelector
+        const humanPlayer = new Entity('Human Captain')
+            .addComponent(PlayerStateComponent, createInitialPlayerState())
+            .addComponent(MultiplayerData, { owner: 'peer-human-1' })
+            .addComponent(ShipDataComponent, { ...getDefaultShipData(), name: 'Human Valkyrie' })
+            .addComponent(TargetComponent, { target: 'attacker-uuid' })
+            .addComponent(ShieldComponent, new Stat({ current: 10, max: 100, recharge: 1 }))
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+
+        const patrol = new Entity('Fed Patrol')
+            .addComponent(GovtComponent, { id: 128 })
+            .addComponent(NpcCombatRoleComponent, 'military')
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(100, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+
+        world.entities.set('attacker-uuid', attacker);
+        world.entities.set('human-uuid', humanPlayer);
+        world.entities.set('patrol-uuid', patrol);
+
+        const chatterState = world.resources.get(AmbientChatterStateResource)!;
+        chatterState.nextChatterAt = 0;
+
+        world.step();
+
+        // Security scan MUST fire for server-side human player without PlayerShipSelector,
+        // addressed to the player's peer UUID so multiplayer chat routing delivers it.
+        const scan = receivedMessages.find(m => m.kind === 'security' && m.to === 'peer-human-1');
+        expect(scan).toBeDefined();
+        expect(scan?.fromName).toBe('Fed Patrol');
+
+        // Human ship must NEVER emit fake AI ambient chatter or distress calls
+        const humanFakeBroadcasts = receivedMessages.filter(m => m.from === 'human-uuid');
+        expect(humanFakeBroadcasts).toEqual([]);
+    });
+
+    it('delivers server-side security scans via multiplayer outboundChat and broadcasts distress if any human is non-enemy', async () => {
+        const { Comms } = await import('nova_ecs/plugins/multiplayer_plugin');
+        const { GovernmentRelationResource, GovernmentRelationStore } = await import('./govt_relations');
+        const { MockGameData } = await import('novadatainterface/MockGameData');
+        const { getDefaultGovtData } = await import('novadatainterface/GovtData');
+
+        const outboundChat: ChatMessageEntry[] = [];
+        world.singletonEntity.components.set(Comms, {
+            uuid: 'server',
+            outboundChat,
+        } as never);
+
+        const gameData = new MockGameData();
+        gameData.data.Govt.map.set('nova:128', { ...getDefaultGovtData(), id: 'nova:128', name: 'Federation', classes: [1], enemies: [2] });
+        gameData.data.Govt.map.set('nova:132', { ...getDefaultGovtData(), id: 'nova:132', name: 'Auroran', classes: [2], enemies: [1] });
+        const govtStore = new GovernmentRelationStore(gameData);
+        govtStore.getCached(128);
+        govtStore.getCached(132);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        world.resources.set(GovernmentRelationResource, govtStore);
+
+        // First human is Auroran (enemy of Fed), second human is Federation (friendly to Fed)
+        const auroranHuman = new Entity('Auroran Pilot')
+            .addComponent(PlayerStateComponent, createInitialPlayerState())
+            .addComponent(MultiplayerData, { owner: 'peer-auroran' })
+            .addComponent(GovtComponent, { id: 132 })
+            .addComponent(MovementStateComponent, {
+                position: new Position(5000, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+        const fedHuman = new Entity('Fed Pilot')
+            .addComponent(PlayerStateComponent, createInitialPlayerState())
+            .addComponent(MultiplayerData, { owner: 'peer-fed' })
+            .addComponent(GovtComponent, { id: 128 })
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+        const patrol = new Entity('Fed Patrol')
+            .addComponent(GovtComponent, { id: 128 })
+            .addComponent(NpcCombatRoleComponent, 'military')
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(80, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+        const attacker = new Entity('Pirate Raider')
+            .addComponent(ShipDataComponent, { ...getDefaultShipData(), name: 'Pirate Raider' })
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(900, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+        const fedFreighter = new Entity('Fed Freighter')
+            .addComponent(ShipDataComponent, { ...getDefaultShipData(), name: 'Fed Freighter' })
+            .addComponent(GovtComponent, { id: 128 })
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(TargetComponent, { target: 'attacker-uuid' })
+            .addComponent(ShieldComponent, new Stat({ current: 15, max: 100, recharge: 0 }))
+            .addComponent(MovementStateComponent, {
+                position: new Position(920, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+
+        world.entities.set('human-auroran', auroranHuman);
+        world.entities.set('human-fed', fedHuman);
+        world.entities.set('patrol-uuid', patrol);
+        world.entities.set('attacker-uuid', attacker);
+        world.entities.set('freighter-uuid', fedFreighter);
+
+        world.step();
+
+        const queuedScan = outboundChat.find(m => m.kind === 'security' && m.to === 'peer-fed');
+        expect(queuedScan).toBeDefined();
+        const queuedDistress = outboundChat.find(m => m.fromName === 'Fed Freighter' && m.to === 'all');
+        expect(queuedDistress).toBeDefined();
     });
 });

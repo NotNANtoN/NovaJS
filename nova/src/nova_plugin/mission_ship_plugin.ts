@@ -79,14 +79,27 @@ import {
 } from './npc_arrival';
 import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import type { SystemData } from 'novadatainterface/SystemData';
+import { isConquestContractId } from './conquest_contracts';
 
 export interface MissionShipData {
     missionUuid: string;
-    playerToken: string;
+    isAux?: boolean;
 }
 
 export const MissionShipComponent = new Component<MissionShipData>(
     'MissionShipComponent');
+
+/**
+ * Server-only ownership metadata for mission ships. Deliberately NOT registered
+ * with DeltaResource so persistent player auth tokens are never replicated to
+ * peers over the wire.
+ */
+export interface MissionShipOwnerData {
+    playerToken: string;
+}
+
+export const MissionShipOwnerComponent = new Component<MissionShipOwnerData>(
+    'MissionShipOwnerComponent');
 
 export interface MissionShipBehavior {
     behavior: number;
@@ -284,6 +297,7 @@ export function collectMissionSpawnCandidates(
             missions: state.activeMissions
                 .filter(entry => {
                     if (entry.state !== 'active') return false;
+                    if (isConquestContractId(entry.missionId)) return false;
                     const shipSyst = missionShipSystemForEntry(entry);
                     return Boolean(shipSyst && missionShipAppearsInSystem(
                         shipSyst, systemId, systems));
@@ -494,7 +508,8 @@ export function adoptPersSpecialShip(
         entity.components.delete(PersBecomesSpecialShipComponent);
         entity.components.delete(PersComponent);
         entity.components
-            .set(MissionShipComponent, { missionUuid, playerToken: token })
+            .set(MissionShipComponent, { missionUuid })
+            .set(MissionShipOwnerComponent, { playerToken: token })
             .set(MissionShipBehaviorComponent, {
                 behavior: mission.shipBehav >= 0 ? mission.shipBehav : -1,
                 playerUuid,
@@ -628,21 +643,27 @@ const MissionShipSpawnSystem = new AsyncSystem({
             return;
         }
         const store = playerStore;
-        const existing = new Set(
-            [...entities].map(([, entity]) =>
-                entity.components.get(MissionShipComponent))
-                .filter((missionShip): missionShip is MissionShipData =>
-                    missionShip !== undefined)
-                .map(missionShip =>
-                    `${missionShip.playerToken}:${missionShip.missionUuid}`));
+        const existing = new Set<string>();
+        for (const [, entity] of entities) {
+            const missionShip = entity.components.get(MissionShipComponent);
+            const owner = entity.components.get(MissionShipOwnerComponent);
+            if (missionShip && owner) {
+                existing.add(
+                    `${owner.playerToken}:${missionShip.missionUuid}${missionShip.isAux ? ':aux' : ''}`,
+                );
+            }
+        }
         const players = collectMissionSpawnCandidates(
             entities, store, systemId, gameData.data.System);
 
         for (const { playerUuid, token, missions } of players) {
             for (const entry of missions) {
+                if (isConquestContractId(entry.missionId)) {
+                    continue;
+                }
                 const mission = await loadMission(gameData, entry);
                 if (!mission || mission.shipCount <= 0
-                    || mission.shipGoal < 0) {
+                    || mission.shipGoal < 0 || mission.shipDude <= 0) {
                     continue;
                 }
                 const missionUuid = missionIdFor(entry);
@@ -699,6 +720,8 @@ const MissionShipSpawnSystem = new AsyncSystem({
                         ship.components
                             .set(MissionShipComponent, {
                                 missionUuid,
+                            })
+                            .set(MissionShipOwnerComponent, {
                                 playerToken: token,
                             })
                             .set(MissionShipBehaviorComponent, {
@@ -760,6 +783,9 @@ const MissionShipSpawnSystem = new AsyncSystem({
                                     aShip.components
                                         .set(MissionShipComponent, {
                                             missionUuid,
+                                            isAux: true,
+                                        })
+                                        .set(MissionShipOwnerComponent, {
                                             playerToken: token,
                                         })
                                         .set(MissionShipBehaviorComponent, {
@@ -860,6 +886,7 @@ const MissionShipDeathSystem = new System({
     events: [DeathEvent],
     args: [
         MissionShipComponent,
+        MissionShipOwnerComponent,
         MissionPlayersQuery,
         Optional(PlayerStoreResource),
         MissionRuntimeResource,
@@ -869,14 +896,14 @@ const MissionShipDeathSystem = new System({
         Optional(GameDataResource),
         Optional(ServerReconciliationResource),
     ] as const,
-    step(missionShip, players, playerStore, runtime, platform, entities,
+    step(missionShip, owner, players, playerStore, runtime, platform, entities,
         systemId, gameData, reconciliation) {
         if (platform !== 'node') {
             return;
         }
         const recipients = findCoopMissionGoalRecipients(
             players,
-            missionShip.playerToken,
+            owner.playerToken,
             missionShip.missionUuid,
             playerStore,
             systemId,
@@ -916,14 +943,15 @@ const MissionShipChaseOffSystem = new System({
             return;
         }
         const missionShip = jump.entity.components.get(MissionShipComponent);
-        if (!missionShip) {
+        const owner = jump.entity.components.get(MissionShipOwnerComponent);
+        if (!missionShip || !owner) {
             return;
         }
         // EV Nova Bible, mïsn/ShipGoal 6: "Chase them off (either kill them
         // or scare the into jumping out of the system)."
         const recipients = findCoopMissionGoalRecipients(
             players,
-            missionShip.playerToken,
+            owner.playerToken,
             missionShip.missionUuid,
             playerStore,
             systemId,
@@ -961,10 +989,11 @@ export const MissionShipBoardedSystem = new System({
         }
         const targetEntity = entities.get(outcome.target);
         const missionShip = targetEntity?.components.get(MissionShipComponent);
-        if (!missionShip) {
+        const owner = targetEntity?.components.get(MissionShipOwnerComponent);
+        if (!missionShip || !owner) {
             return;
         }
-        const player = findPlayer(players, missionShip.playerToken, playerStore);
+        const player = findPlayer(players, owner.playerToken, playerStore);
         if (player) {
             void recordShipGoalDetached(runtime, entities, player[0],
                 missionShip.missionUuid, 'boarded', reconciliation);
@@ -976,6 +1005,7 @@ const MissionShipDisabledSystem = new System({
     name: 'MissionShipGoalDisabled',
     args: [
         MissionShipComponent,
+        MissionShipOwnerComponent,
         DisabledComponent,
         MissionShipStatusComponent,
         MissionPlayersQuery,
@@ -987,7 +1017,7 @@ const MissionShipDisabledSystem = new System({
         Optional(GameDataResource),
         Optional(ServerReconciliationResource),
     ] as const,
-    step(missionShip, _disabled, status, players, playerStore,
+    step(missionShip, owner, _disabled, status, players, playerStore,
         runtime, platform, entities, systemId, gameData, reconciliation) {
         if (platform !== 'node' || status.disabledRecorded) {
             return;
@@ -995,7 +1025,7 @@ const MissionShipDisabledSystem = new System({
         status.disabledRecorded = true;
         const recipients = findCoopMissionGoalRecipients(
             players,
-            missionShip.playerToken,
+            owner.playerToken,
             missionShip.missionUuid,
             playerStore,
             systemId,
@@ -1018,6 +1048,7 @@ const MissionShipObservationSystem = new System({
     name: 'MissionShipGoalObserve',
     args: [
         MissionShipComponent,
+        MissionShipOwnerComponent,
         MissionShipStatusComponent,
         MissionShipBehaviorComponent,
         MissionPlayersQuery,
@@ -1028,7 +1059,7 @@ const MissionShipObservationSystem = new System({
         Entities,
         Optional(ServerReconciliationResource),
     ] as const,
-    step(missionShip, status, behavior, players, playerStore,
+    step(missionShip, owner, status, behavior, players, playerStore,
         runtime, systemId, platform, entities, reconciliation) {
         if (platform !== 'node' || status.observedRecorded
             || behavior.cloaked) {
@@ -1036,7 +1067,7 @@ const MissionShipObservationSystem = new System({
         }
         const store = playerStore;
         const player = findPlayer(
-            players, missionShip.playerToken, store);
+            players, owner.playerToken, store);
         if (!player || !sameId(player[2].currentSystem, systemId)) {
             return;
         }
@@ -1077,19 +1108,20 @@ const MissionShipCleanupSystem = new System({
     name: 'MissionShipCleanup',
     args: [
         MissionShipComponent,
+        MissionShipOwnerComponent,
         UUID,
         MissionPlayersQuery,
         Optional(PlayerStoreResource),
         PlatformResource,
         Entities,
     ] as const,
-    step(missionShip, shipUuid, players, playerStore, platform, entities) {
+    step(missionShip, owner, shipUuid, players, playerStore, platform, entities) {
         if (platform !== 'node') {
             return;
         }
         const store = playerStore;
         const player = findPlayer(
-            players, missionShip.playerToken, store);
+            players, owner.playerToken, store);
         const active = player?.[2].activeMissions.some(entry =>
             entry.state === 'active'
             && (entry.missionUuid === missionShip.missionUuid
@@ -1109,14 +1141,21 @@ export const MissionShipsPlugin: Plugin = {
             throw new Error('Expected delta maker resource to exist');
         }
         world.addComponent(MissionShipComponent);
+        world.addComponent(MissionShipOwnerComponent);
         addNpcAIPhases(world);
         world.addComponent(MissionShipBehaviorComponent);
         world.addComponent(MissionShipStatusComponent);
+        // Deliberately omit MissionShipOwnerComponent from deltaMaker so
+        // persistent player auth tokens are never replicated on the wire.
         deltaMaker.addComponent(MissionShipComponent, {
-            componentType: t.type({
-                missionUuid: t.string,
-                playerToken: t.string,
-            }),
+            componentType: t.intersection([
+                t.type({
+                    missionUuid: t.string,
+                }),
+                t.partial({
+                    isAux: t.boolean,
+                }),
+            ]),
         });
         world.addSystem(MissionShipSpawnSystem);
         world.addSystem(MissionShipBehaviorSystem);

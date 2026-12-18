@@ -340,7 +340,7 @@ describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
         const asMission = makeNpc({ ...getDefaultShipData(), id: 'nova:141' });
         asMission.components.set(MultiplayerData, { owner: 'server' });
         asMission.components.set(MovementStateComponent, npc.components.get(MovementStateComponent)!);
-        asMission.components.set(MissionShipComponent, { missionUuid: 'm1', playerToken: 'p1' });
+        asMission.components.set(MissionShipComponent, { missionUuid: 'm1' });
         expect(extractTrackedNpcShip('mission-like', asMission)).toBeUndefined();
 
         const asEscort = makeNpc({ ...getDefaultShipData(), id: 'nova:141' });

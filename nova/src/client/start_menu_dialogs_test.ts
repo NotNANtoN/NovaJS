@@ -288,4 +288,245 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             dom.cleanup();
         }
     });
+
+    it('preserves Story pilot save 100% intact across Story -> Conquest -> Story realm switches', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu } = await import('./start_menu');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const {
+            getPersistentPlayerTokenForRealm,
+            PLAYER_TOKEN_STORAGE_KEY,
+            CONQUEST_PLAYER_TOKEN_STORAGE_KEY,
+        } = await import('../communication/player_identity');
+
+        // Verify distinct persistent storage keys per realm
+        const mem = new Map<string, string>();
+        const mockStorage = {
+            getItem: (k: string) => mem.get(k) ?? null,
+            setItem: (k: string, v: string) => { mem.set(k, v); },
+        };
+        const storyTok = getPersistentPlayerTokenForRealm('story', mockStorage);
+        const conquestTok = getPersistentPlayerTokenForRealm('conquest', mockStorage);
+        expect(storyTok).not.toBe(conquestTok);
+        expect(mem.get(PLAYER_TOKEN_STORAGE_KEY)).toBe(storyTok);
+        expect(mem.get(CONQUEST_PLAYER_TOKEN_STORAGE_KEY)).toBe(conquestTok);
+
+        const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+        try {
+            const storyPilot = createInitialPlayerState();
+            storyPilot.pilotName = 'Story Captain';
+            storyPilot.gameMode = 'story';
+            storyPilot.currentSystem = 'nova:140';
+            storyPilot.lastLandedSystem = 'nova:140';
+            storyPilot.lastLandedPlanet = 'nova:200';
+            storyPilot.exploredSystems = ['nova:130', 'nova:140'];
+            storyPilot.legalRecords = { 'nova:128': -5 };
+
+            const menu = new StartMenu(undefined, {
+                compatibilityProfile: 'modern',
+                loadRealmPlayerData: async () => undefined,
+            });
+            const selectionPromise = menu.show({
+                uuid: 'story-peer',
+                playerState: storyPilot,
+                savedAt: 5_000,
+            } as any);
+
+            // Switch Realm dropdown from Story -> Conquest
+            const selectToConquest = dom.body.querySelector('.nova-mode-select')!;
+            expect(selectToConquest).toBeTruthy();
+            selectToConquest.value = 'conquest';
+            selectToConquest.dispatchEvent({ type: 'change' });
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            // Conquest slot has no pilot yet -> Enter Ship is disabled, and Story pilot was NOT mutated!
+            const enterInConquest = dom.body.querySelector('[data-menu-action="Enter Ship"]')!;
+            expect(enterInConquest.disabled).toBeTrue();
+            expect(storyPilot.gameMode).toBe('story');
+            expect(storyPilot.currentSystem).toBe('nova:140');
+            expect(storyPilot.lastLandedPlanet).toBe('nova:200');
+            expect(storyPilot.exploredSystems).toEqual(['nova:130', 'nova:140']);
+            expect(storyPilot.legalRecords).toEqual({ 'nova:128': -5 });
+
+            // Switch Realm dropdown back from Conquest -> Story
+            const selectToStory = dom.body.querySelector('.nova-mode-select')!;
+            selectToStory.value = 'story';
+            selectToStory.dispatchEvent({ type: 'change' });
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            const enterInStory = dom.body.querySelector('[data-menu-action="Enter Ship"]')!;
+            expect(enterInStory.disabled).toBeFalse();
+            enterInStory.click();
+
+            const selection = await selectionPromise;
+            expect(selection.playerState.gameMode).toBe('story');
+            expect(selection.playerState.pilotName).toBe('Story Captain');
+            expect(selection.playerState.currentSystem).toBe('nova:140');
+            expect(selection.playerState.lastLandedPlanet).toBe('nova:200');
+            expect(selection.playerState.exploredSystems).toEqual(['nova:130', 'nova:140']);
+            expect(selection.playerState.legalRecords).toEqual({ 'nova:128': -5 });
+        } finally {
+            hideEnteringOverlay();
+            dom.cleanup();
+        }
+    });
+
+    it('re-syncs the active realm without contaminating slots when initial playerData belongs to another realm', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu } = await import('./start_menu');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+        const prevLocalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+        const backing = new Map<string, string>([['novaGameMode', 'story']]);
+        (globalThis as { localStorage?: Storage }).localStorage = {
+            getItem: (k: string) => backing.get(k) ?? null,
+            setItem: (k: string, v: string) => { backing.set(k, v); },
+            removeItem: (k: string) => { backing.delete(k); },
+            clear: () => { backing.clear(); },
+            key: (i: number) => [...backing.keys()][i] ?? null,
+            get length() { return backing.size; },
+        } as Storage;
+
+        try {
+            const staleConquest = createInitialPlayerState();
+            staleConquest.gameMode = 'conquest';
+            staleConquest.pilotName = 'Legacy Conquest Pilot';
+
+            const loadedRealms: string[] = [];
+            const storyPilot = createInitialPlayerState();
+            storyPilot.gameMode = 'story';
+            storyPilot.pilotName = 'True Story Pilot';
+
+            const menu = new StartMenu(undefined, {
+                loadRealmPlayerData: async (realm: 'story' | 'conquest') => {
+                    loadedRealms.push(realm);
+                    if (realm === 'story') {
+                        return { uuid: 'u1', playerState: storyPilot, savedAt: 100, snapshots: [] };
+                    }
+                    return undefined;
+                },
+            });
+
+            const selectionPromise = menu.show({
+                uuid: 'u0',
+                playerState: staleConquest,
+                savedAt: 50,
+                snapshots: [],
+            });
+            await new Promise(resolve => setTimeout(resolve, 10));
+
+            expect(loadedRealms).toEqual(['story']);
+            const enterButton = dom.body.querySelector('[data-menu-action="Enter Ship"]')!;
+            expect(enterButton.disabled).toBeFalse();
+            enterButton.click();
+
+            const selection = await selectionPromise;
+            expect(selection.playerState.gameMode).toBe('story');
+            expect(selection.playerState.pilotName).toBe('True Story Pilot');
+        } finally {
+            (globalThis as { localStorage?: Storage }).localStorage = prevLocalStorage;
+            hideEnteringOverlay();
+            dom.cleanup();
+        }
+    });
+
+    it('awaits in-flight realm load before executing New Pilot archive and reset', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu } = await import('./start_menu');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+        const prevLocalStorage = (globalThis as { localStorage?: Storage }).localStorage;
+        const backing = new Map<string, string>([['novaGameMode', 'story']]);
+        (globalThis as { localStorage?: Storage }).localStorage = {
+            getItem: (k: string) => backing.get(k) ?? null,
+            setItem: (k: string, v: string) => { backing.set(k, v); },
+            removeItem: (k: string) => { backing.delete(k); },
+            clear: () => { backing.clear(); },
+            key: (i: number) => [...backing.keys()][i] ?? null,
+            get length() { return backing.size; },
+        } as Storage;
+
+        const origFetch = globalThis.fetch;
+        (globalThis as { fetch?: typeof fetch }).fetch = (async () => ({
+            ok: true,
+            json: async () => createInitialPlayerState(),
+        })) as unknown as typeof fetch;
+
+        try {
+            const storyPilot = createInitialPlayerState();
+            storyPilot.gameMode = 'story';
+            storyPilot.pilotName = 'Story Pilot';
+
+            const existingConquest = createInitialPlayerState();
+            existingConquest.gameMode = 'conquest';
+            existingConquest.pilotName = 'Existing Conquest Vet';
+            existingConquest.credits = 250_000;
+
+            let resolveConquestFetch!: (value: {
+                uuid: string;
+                playerState: typeof existingConquest;
+                savedAt: number;
+                snapshots: [];
+            }) => void;
+            const conquestFetch = new Promise<{
+                uuid: string;
+                playerState: typeof existingConquest;
+                savedAt: number;
+                snapshots: [];
+            }>(resolve => {
+                resolveConquestFetch = resolve;
+            });
+
+            const archivedRequests: Array<{ state: { pilotName: string }; replaceCurrent?: { pilotName: string } }> = [];
+            const menu = new StartMenu(undefined, {
+                loadRealmPlayerData: (realm: 'story' | 'conquest') => realm === 'conquest'
+                    ? conquestFetch
+                    : Promise.resolve({ uuid: 's', playerState: storyPilot, savedAt: 100, snapshots: [] }),
+            });
+
+            const selectionPromise = menu.show(
+                { uuid: 's', playerState: storyPilot, savedAt: 100, snapshots: [] },
+                undefined,
+                undefined,
+                async (request: { state: { pilotName: string }; replaceCurrent?: { pilotName: string } }) => {
+                    archivedRequests.push(request);
+                    return [];
+                },
+            );
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            // Switch to Conquest (fetch is still pending!)
+            const select = dom.body.querySelector('.nova-mode-select')!;
+            select.value = 'conquest';
+            select.dispatchEvent({ type: 'change' });
+
+            // Immediately click New Pilot and Launch BEFORE conquestFetch resolves
+            dom.body.querySelector('[data-menu-action="New Pilot"]')!.click();
+            const pilotInput = dom.body.querySelector('.nova-name-input')!;
+            pilotInput.value = 'Fresh Conquest Recruit';
+            const launchBtn = dom.body.querySelectorAll('button')
+                .find(b => b.textContent === 'Launch')!;
+            launchBtn.click();
+
+            // Resolve the in-flight Conquest realm load
+            resolveConquestFetch({
+                uuid: 'c',
+                playerState: existingConquest,
+                savedAt: 200,
+                snapshots: [],
+            });
+
+            const selection = await selectionPromise;
+            expect(archivedRequests.length).toBe(1);
+            expect(archivedRequests[0].state.pilotName).toBe('Existing Conquest Vet');
+            expect(archivedRequests[0].replaceCurrent?.pilotName).toBe('Fresh Conquest Recruit');
+            expect(selection.playerState.pilotName).toBe('Fresh Conquest Recruit');
+            expect(selection.playerState.gameMode).toBe('conquest');
+        } finally {
+            globalThis.fetch = origFetch;
+            (globalThis as { localStorage?: Storage }).localStorage = prevLocalStorage;
+            hideEnteringOverlay();
+            dom.cleanup();
+        }
+    });
 });

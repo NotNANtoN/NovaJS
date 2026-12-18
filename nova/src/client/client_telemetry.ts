@@ -1,3 +1,5 @@
+import { getPersistentPlayerToken } from '../communication/player_identity';
+
 /**
  * Client runtime telemetry reporter for NovaJS.
  * Reports uncaught errors and flight anomalies back to the /client-error server endpoint.
@@ -16,9 +18,7 @@ export function reportClientError(
         const stack = error instanceof Error ? error.stack : undefined;
         const currentSys = systemId
             ?? (window as any).system?.resources?.get?.((window as any).SystemIdResource);
-        const playerToken = typeof localStorage !== 'undefined'
-            ? localStorage.getItem('playerToken') ?? undefined
-            : undefined;
+        const playerToken = getPersistentPlayerToken();
 
         const payload = JSON.stringify({
             message,

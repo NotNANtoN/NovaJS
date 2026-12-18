@@ -2,6 +2,7 @@ import { GetWorld, UUID } from 'nova_ecs/arg_types';
 import { AsyncSystem } from 'nova_ecs/async_system';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
+import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
@@ -10,7 +11,6 @@ import { Resource } from 'nova_ecs/resource';
 import { SingletonComponent, World } from 'nova_ecs/world';
 import { v4 as uuid } from 'uuid';
 import {
-    ASTEROID_BELT_RADIUS_UNITS,
     AsteroidComponent,
     asteroidCountForDensity,
     makeAsteroid,
@@ -22,11 +22,13 @@ import { Entities } from 'nova_ecs/arg_types';
 import { EntityBudgetResource, reserveEntity } from './entity_budget';
 import { GameDataResource } from './game_data_resource';
 import { pickWeighted } from './npc_spawn_plugin';
+import { RealmModeResource } from './realm';
 import { SystemIdResource } from './system_id_resource';
 import {
     CONQUEST_ASTEROID_RESPAWN_MS,
     effectiveAsteroidDensity,
     isConquestMode,
+    isConquestPocketSystem,
 } from './conquest_config';
 
 /** How often the belt is topped back up after asteroids are mined out. */
@@ -56,6 +58,7 @@ const AsteroidFieldPlayersQuery = new Query([
 interface AsteroidSpawnState {
     initialized: boolean;
     disabled: boolean;
+    awaitingConquest?: boolean;
     target: number;
     /** Asteroid ids with their relative likelihood of being picked. */
     types: { id: string, weight: number }[];
@@ -65,15 +68,6 @@ interface AsteroidSpawnState {
 
 const AsteroidSpawnStateResource =
     new Resource<AsteroidSpawnState>('AsteroidSpawnState');
-
-function beltPosition(): Position {
-    // Spread through the whole belt rather than around its edge so asteroids
-    // are encountered on the way to a planet, not only far out.
-    const angle = Math.random() * 2 * Math.PI;
-    const radius = ASTEROID_BELT_RADIUS_UNITS * Math.sqrt(Math.random());
-    return new Position(
-        Math.cos(angle) * radius, Math.sin(angle) * radius);
-}
 
 /** A point in the ring well outside the viewport around a given centre. */
 export function ringPosition(
@@ -168,33 +162,48 @@ export function isBeyondCull(
 
 const activeWorlds = new WeakSet<World>();
 
-const AsteroidSpawnSystem = new AsyncSystem({
+export const AsteroidSpawnSystem = new AsyncSystem({
     name: 'AsteroidSpawn',
     args: [SingletonComponent, GameDataResource, SystemIdResource,
         TimeResource, AsteroidSpawnStateResource, AsteroidsQuery, GetWorld,
-        EntityBudgetResource, AsteroidFieldPlayersQuery] as const,
+        EntityBudgetResource, AsteroidFieldPlayersQuery,
+        Optional(RealmModeResource)] as const,
     exclusive: true,
-    canSkipStep(_singleton, _gameData, _systemId, time, state, asteroids, world, _budget, players) {
+    canSkipStep(_singleton, _gameData, systemId, time, state, asteroids, world, _budget, players, realmMode) {
         if (!activeWorlds.has(world) || state.disabled) {
             return true;
         }
+        const hasConquest = realmMode === 'conquest'
+            || players.some(([, pState]) => isConquestMode(pState));
         if (!state.initialized) {
+            if (state.awaitingConquest && !hasConquest) {
+                return true;
+            }
             return false;
         }
-        const hasConquest = players.some(([, pState]) => isConquestMode(pState));
-        if (!hasConquest && asteroids.length >= state.target) {
+        const target = hasConquest
+            ? Math.max(
+                state.target,
+                asteroidCountForDensity(effectiveAsteroidDensity(systemId, 0, true)),
+            )
+            : state.target;
+        if (asteroids.length >= target) {
             return true;
         }
         return time.time < state.nextSpawnAt;
     },
     async step(_singleton, gameData, systemId, time, state, asteroids, world,
-        budget, players) {
+        budget, players, realmMode) {
         if (!activeWorlds.has(world) || state.disabled) {
             return;
         }
 
+        const hasConquest = realmMode === 'conquest'
+            || players.some(([, pState]) => isConquestMode(pState));
+
         if (!state.initialized) {
             state.initialized = true;
+            state.awaitingConquest = false;
             const asteroidData = gameData.data.Asteroid;
             if (!asteroidData) {
                 state.disabled = true;
@@ -208,10 +217,17 @@ const AsteroidSpawnSystem = new AsyncSystem({
                 state.disabled = true;
                 return;
             }
-            const hasConquest = players.some(([, pState]) => isConquestMode(pState));
             density = effectiveAsteroidDensity(systemId, density, hasConquest);
             state.target = asteroidCountForDensity(density);
             if (state.target === 0) {
+                if (isConquestPocketSystem(systemId) && realmMode !== 'story') {
+                    // Conquest pocket room ticked before the first Conquest
+                    // player arrived (or without RealmModeResource); wait for
+                    // Conquest instead of permanently disabling asteroid spawning.
+                    state.initialized = false;
+                    state.awaitingConquest = true;
+                    return;
+                }
                 state.disabled = true;
                 return;
             }
@@ -238,7 +254,6 @@ const AsteroidSpawnSystem = new AsyncSystem({
             return;
         }
 
-        const hasConquest = players.some(([, pState]) => isConquestMode(pState));
         if (hasConquest) {
             const conquestTarget = asteroidCountForDensity(
                 effectiveAsteroidDensity(systemId, 0, true),
