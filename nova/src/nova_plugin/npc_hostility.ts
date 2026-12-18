@@ -15,7 +15,7 @@ import {
     SourceComponent,
 } from "./fire_weapon_plugin";
 import { parseLoggedShotEntityId } from "./fire_sync";
-import { ConquestBotComponent } from "./conquest_config";
+import { ConquestBotComponent, isBotRogue } from "./conquest_config";
 import { WeaponsStateComponent } from "./weapons_state";
 import {
     GovernmentRelation,
@@ -561,8 +561,12 @@ const ProvocationSystem = new System({
         }
 
         const totalHealth = (shield?.max ?? 0) + (armor?.max ?? 0);
-        const propagateToGovernment =
-            combatRole === "civilian" || combatRole === "military";
+        const victimIsRogue = isBotRogue(
+            victim.components.get(ConquestBotComponent),
+            time.time,
+        );
+        const propagateToGovernment = !victimIsRogue
+            && (combatRole === "civilian" || combatRole === "military");
         const deliberate = !fromExplosion
             && attribution?.intendedTarget === victim.uuid;
         if (deliberate) {

@@ -173,13 +173,13 @@ describe('16-Direction Context Steering & Core AI Mechanics', () => {
         expect(Math.abs(normalizeAngleDiff(Math.PI / 2, out.headingRad))).toBeGreaterThan(1.8);
     });
 
-    it('kites tangentially at 0.8x range and backpedals away when rushed inside 0.55x range in skirmish tactic', () => {
+    it('kites tangentially for turreted skirmishers, drifts-and-shoots for fixed-forward skirmishers, and backpedals when rushed inside 0.55x range', () => {
         const interest = new Float32Array(CONTEXT_DIRECTIONS);
         const danger = new Float32Array(CONTEXT_DIRECTIONS);
         const state = getAiManeuverState({}, 'skirmisher-1');
         const out = { headingRad: 0, throttle: 0, score: 0, maxDanger: 0, hasDirection: false };
 
-        // At 0.8 * 800 = 640u, target due East (+PI/2): steers tangentially (~0 or ~PI)
+        // 1. Turreted skirmisher (hasFixedForwardPrimary: false) at 0.8 * 800 = 640u, target East (+PI/2): orbits tangentially
         clearContextRings(interest, danger);
         evaluateCombatTacticSteering({
             tactic: 'skirmish',
@@ -197,6 +197,7 @@ describe('16-Direction Context Steering & Core AI Mechanics', () => {
             effectiveRange: 800,
             baseStandoff: 600,
             shipMass: 450,
+            hasFixedForwardPrimary: false,
             interest,
             danger,
             out,
@@ -205,7 +206,33 @@ describe('16-Direction Context Steering & Core AI Mechanics', () => {
         expect(tangentOffset).toBeGreaterThan(1.1);
         expect(tangentOffset).toBeLessThan(2.0);
 
-        // Enemy rushes inside 0.55 * 800 = 440u (at 300u): skirmisher thrusts AWAY (~-PI/2)
+        // 2. Fixed-forward/beam skirmisher in firing envelope [440, 800]: coasts (throttle = 0) and aims straight at leadAngleRad!
+        clearContextRings(interest, danger);
+        evaluateCombatTacticSteering({
+            tactic: 'skirmish',
+            selfUuid: 'skirmisher-1',
+            state,
+            nowMs: 1_100,
+            toTargetX: 640,
+            toTargetY: 0,
+            distance: 640,
+            toTargetAngleRad: Math.PI / 2,
+            leadAngleRad: Math.PI / 2,
+            currentHeadingRad: 0,
+            closingSpeed: 0,
+            maxVelocity: 260,
+            effectiveRange: 800,
+            baseStandoff: 600,
+            shipMass: 450,
+            hasFixedForwardPrimary: true,
+            interest,
+            danger,
+            out,
+        });
+        expect(Math.abs(normalizeAngleDiff(Math.PI / 2, out.headingRad))).toBeLessThan(0.01);
+        expect(out.throttle).toBe(0);
+
+        // 3. Enemy rushes inside 0.55 * 800 = 440u (at 300u): skirmisher thrusts AWAY (~-PI/2)
         clearContextRings(interest, danger);
         evaluateCombatTacticSteering({
             tactic: 'skirmish',
@@ -223,6 +250,7 @@ describe('16-Direction Context Steering & Core AI Mechanics', () => {
             effectiveRange: 800,
             baseStandoff: 600,
             shipMass: 450,
+            hasFixedForwardPrimary: true,
             interest,
             danger,
             out,
@@ -755,5 +783,78 @@ describe('Smart Weapon Discipline, Anti-Dogpile & Anti-Stunlock', () => {
             isLastAttacker: false,
         });
         expect(vsCruiser).toBeGreaterThan(vsShuttle);
+    });
+
+    it('fires fixed forward beam/gun weapons during skirmish drift-and-shoot kiting in FollowAI + ShootAllWeaponsAI', async () => {
+        const world = new World('skirmish-beam-firing-test');
+        const beamWeapon = {
+            type: 'BeamWeaponData',
+            id: 'nova:beam-1',
+            name: 'Polaris Beam',
+            fireGroup: 'primary',
+            guidance: 'beam',
+            beamAnimation: { length: 800, width: 4, beamColor: 0xff0000, coronaColor: 0xffffff, coronaFalloff: 2 },
+            damage: { shield: 20, armor: 20 },
+            reload: 100,
+        };
+        const gameData = {
+            data: {
+                Weapon: {
+                    getCached: (id: string) => (id === 'nova:beam-1' ? beamWeapon : undefined),
+                },
+            },
+        } as unknown as GameDataInterface;
+        world.resources.set(GameDataResource, gameData);
+        world.resources.set(PlatformResource, 'node');
+        await world.addPlugin(TimePlugin);
+        world.addSystem(FollowAI);
+        world.addSystem(ShootAllWeaponsAI);
+
+        const time = world.resources.get(TimeResource)!;
+        time.time = 5_000;
+
+        // Skirmisher escort with fixed forward beam at 600u (inside [440, 800] firing envelope), facing East (+PI/2)
+        const skirmisherWeapons = new Map([
+            ['nova:beam-1', { count: 1, firing: false, target: undefined as string | undefined }],
+        ]);
+        const skirmisherMov = movAt(0, 0, Math.PI / 2, 0, 0);
+        const skirmisher = new Entity('skirmisher')
+            .addComponent(ShipComponent, { id: 'nova:145' })
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(),
+                id: 'nova:145',
+                name: 'Beam Escort',
+                inherentAI: 3,
+                physics: { ...getDefaultShipData().physics, mass: 450, turnRate: 2.5, speed: 260 },
+            })
+            .addComponent(MovementStateComponent, skirmisherMov)
+            .addComponent(MovementPhysicsComponent, { ...FIGHTER_PHYSICS, maxVelocity: 260, turnRate: 2.5 })
+            .addComponent(FollowComponent, undefined)
+            .addComponent(ShootAllWeaponsComponent, undefined)
+            .addComponent(TargetComponent, { target: 'enemy-1' })
+            .addComponent(WeaponsStateComponent, skirmisherWeapons as never)
+            .addComponent(MultiplayerData, { owner: 'server' });
+
+        const enemy = new Entity('enemy-1')
+            .addComponent(ShipComponent, { id: 'nova:155' })
+            .addComponent(MovementStateComponent, movAt(600, 0, -Math.PI / 2))
+            .addComponent(MultiplayerData, { owner: 'server' });
+
+        world.entities.set('skirmisher', skirmisher);
+        world.entities.set('enemy-1', enemy);
+
+        world.step();
+        // Must aim straight down the East lead angle (+PI/2), coast (accelerating === 0), and FIRE the fixed beam!
+        expect(skirmisherMov.turnTo instanceof Angle).toBeTrue();
+        expect(Math.abs(normalizeAngleDiff(Math.PI / 2, (skirmisherMov.turnTo as Angle).angle))).toBeLessThan(0.05);
+        expect(skirmisherMov.accelerating).toBe(0);
+        expect(skirmisherWeapons.get('nova:beam-1')!.firing).toBeTrue();
+
+        // When enemy rushes inside 0.55 * 800 = 440u (at 300u), skirmisher breaks away West (~-PI/2) to kite!
+        enemy.components.get(MovementStateComponent)!.position = new Position(300, 0);
+        time.time += 100;
+        world.step();
+        expect(skirmisherMov.turnTo instanceof Angle).toBeTrue();
+        expect(Math.abs(normalizeAngleDiff(-Math.PI / 2, (skirmisherMov.turnTo as Angle).angle))).toBeLessThan(0.6);
     });
 });

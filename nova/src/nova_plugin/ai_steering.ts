@@ -383,6 +383,8 @@ export type CombatTacticKind = 'dogfight' | 'skirmish' | 'broadside' | 'defensiv
 export interface AiManeuverState {
     /** Timestamp (ms) until which a dogfighter stays committed to its breakaway arc. */
     breakawayUntil: number;
+    /** Whether the fighter is currently executing a committed breakaway arc. */
+    inBreakaway: boolean;
     /** Bank side (+1 CW, -1 CCW) for dogfight strafe & breakaway passes. */
     breakawaySign: 1 | -1;
     /** Number of completed dogfight passes (varies timing and alternates bank side). */
@@ -409,6 +411,7 @@ export function getAiManeuverState(
         const initialSign: 1 | -1 = (hash & 1) === 0 ? 1 : -1;
         state = {
             breakawayUntil: -Infinity,
+            inBreakaway: false,
             breakawaySign: initialSign,
             passCount: 0,
             orbitSign: initialSign,
@@ -473,6 +476,8 @@ export interface CombatTacticSteeringInput {
     effectiveRange: number;
     baseStandoff: number;
     shipMass: number;
+    /** Whether the ship relies on a fixed forward/beam primary weapon requiring nose alignment. */
+    hasFixedForwardPrimary?: boolean;
     interest?: Float32Array;
     danger?: Float32Array;
     out?: ContextSteeringResult;
@@ -486,9 +491,11 @@ export interface CombatTacticSteeringInput {
  * Distinct tactics:
  * - `dogfight`: Sweeping flank approach (`±25°–42°`), guns-on-target attack run,
  *   and a committed timed breakaway arc (`1.8–2.5s`) when closing inside `140–180u`.
- * - `skirmish`: True Newtonian standoff kiting — orbits tangentially around
- *   `0.8 * effectiveRange` and smoothly thrusts away/backpedals whenever an enemy
- *   rushes inside `0.55 * effectiveRange`.
+ * - `skirmish`: True Newtonian standoff kiting — burns away whenever an enemy
+ *   rushes inside `0.55 * effectiveRange`, coasts on momentum with nose aimed on
+ *   `leadAngleRad` when in the `[rushDist, effectiveRange]` firing envelope with
+ *   fixed forward/beam primary weapons (or orbits tangentially if purely turreted),
+ *   and closes inward when outside `effectiveRange`.
  * - `broadside`: Committed CW/CCW spiral orbit with direction hysteresis keeping
  *   heavy turrets/broadsides bearing under steady power.
  * - `defensive`: Evasive standoff/kiting posture avoiding close brawls.
@@ -513,6 +520,7 @@ export function evaluateCombatTacticSteering(
         effectiveRange,
         baseStandoff,
         shipMass,
+        hasFixedForwardPrimary,
     } = input;
 
     let hasDirectAimOverride = false;
@@ -554,16 +562,28 @@ export function evaluateCombatTacticSteering(
             const awayAngle = toTargetAngleRad + Math.PI;
             const kiteHeading = awayAngle + sign * 0.28;
             addHeadingInterest(interest, kiteHeading, 1.15, 1.5);
-        } else if (distance <= effectiveRange * 1.05) {
-            // Tangential standoff orbit around 0.8 * effectiveRange
-            const rangeError = (distance - idealDist) / Math.max(100, idealDist);
-            // Positive rangeError (too far) -> spiral slightly inward (< pi/2)
-            // Negative rangeError (too close) -> spiral slightly outward (> pi/2)
-            const spiralOffset = Math.max(
-                Math.PI * 0.28,
-                Math.min(Math.PI * 0.72, Math.PI * 0.5 - rangeError * 0.65),
-            );
-            addHeadingInterest(interest, toTargetAngleRad + sign * spiralOffset, 1.0, 1.5);
+        } else if (distance <= effectiveRange) {
+            // In firing envelope [rushDist, effectiveRange]:
+            // True Newtonian drift-and-shoot kiting when carrying fixed forward/beam
+            // primaries (or not rushing inward), so forward weapons actually bear and fire!
+            const driftAndShoot = hasFixedForwardPrimary === true
+                || (hasFixedForwardPrimary !== false && closingSpeed <= maxVelocity * 0.25);
+            if (driftAndShoot) {
+                addHeadingInterest(interest, leadAngleRad, 1.1, 2);
+                hasDirectAimOverride = true;
+                directAimRad = leadAngleRad;
+                directThrottle = 0;
+            } else {
+                // Tangential standoff orbit around 0.8 * effectiveRange (turreted skirmisher or fast closure)
+                const rangeError = (distance - idealDist) / Math.max(100, idealDist);
+                // Positive rangeError (too far) -> spiral slightly inward (< pi/2)
+                // Negative rangeError (too close) -> spiral slightly outward (> pi/2)
+                const spiralOffset = Math.max(
+                    Math.PI * 0.28,
+                    Math.min(Math.PI * 0.72, Math.PI * 0.5 - rangeError * 0.65),
+                );
+                addHeadingInterest(interest, toTargetAngleRad + sign * spiralOffset, 1.0, 1.5);
+            }
         } else {
             // Close toward standoff envelope with a mild flank offset
             addHeadingInterest(interest, leadAngleRad + sign * 0.22, 1.0, 1.5);
@@ -597,6 +617,7 @@ export function evaluateCombatTacticSteering(
             if (distance >= resetBreakawayDist) {
                 // Reached clean re-attack distance early: end breakaway and alternate flank side
                 state.breakawayUntil = -Infinity;
+                state.inBreakaway = false;
                 state.breakawaySign = state.breakawaySign === 1 ? -1 : 1;
                 state.passCount++;
             } else {
@@ -604,6 +625,11 @@ export function evaluateCombatTacticSteering(
                 const breakawayHeading = toTargetAngleRad + state.breakawaySign * (Math.PI * 0.76);
                 addHeadingInterest(interest, breakawayHeading, 1.2, 1.5);
             }
+        } else if (state.inBreakaway) {
+            // Timed breakaway naturally expired: alternate flank side and advance pass counter
+            state.inBreakaway = false;
+            state.breakawaySign = state.breakawaySign === 1 ? -1 : 1;
+            state.passCount++;
         }
 
         if (nowMs >= state.breakawayUntil) {
@@ -611,6 +637,7 @@ export function evaluateCombatTacticSteering(
                 // Commit to a 1.8s–2.5s sweeping breakaway arc so fighters never flicker at 46px
                 const durationMs = 1_800 + ((fnv1a32(selfUuid) + state.passCount * 173) % 700);
                 state.breakawayUntil = nowMs + durationMs;
+                state.inBreakaway = true;
                 const breakawayHeading = toTargetAngleRad + state.breakawaySign * (Math.PI * 0.76);
                 addHeadingInterest(interest, breakawayHeading, 1.2, 1.5);
             } else {
@@ -636,8 +663,8 @@ export function evaluateCombatTacticSteering(
 
     resolveContextSteering(interest, danger, currentHeadingRad, out);
 
-    // When executing a clean dogfight attack pass with no immediate hazard,
-    // preserve exact sub-degree lead aim for fixed forward guns.
+    // When executing a clean attack pass or Newtonian drift-and-shoot skirmish with no
+    // immediate hazard, preserve exact sub-degree lead aim for fixed forward guns/beams.
     if (hasDirectAimOverride && out.maxDanger < 0.25) {
         out.headingRad = directAimRad;
         out.throttle = directThrottle;

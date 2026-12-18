@@ -1,7 +1,7 @@
 import { GameDataInterface } from "novadatainterface/GameDataInterface";
 import { ShipData } from "novadatainterface/ShipData";
 import { WeaponData } from "novadatainterface/WeaponData";
-import { Entities, GetEntity, UUID } from "nova_ecs/arg_types";
+import { ArgsToData, Entities, GetEntity, UUID } from "nova_ecs/arg_types";
 import { Angle } from "nova_ecs/datatypes/angle";
 import { Position } from "nova_ecs/datatypes/position";
 import { Vector } from "nova_ecs/datatypes/vector";
@@ -30,6 +30,7 @@ import {
     SCRATCH_STEERING_RESULT,
     wrappedDelta,
 } from "./ai_steering";
+import { CloakStateComponent } from "./cloaking_plugin";
 import {
     ConquestBotComponent,
     ConquestBotState,
@@ -38,7 +39,7 @@ import {
     isConquestMode,
     playerConquestFaction,
 } from "./conquest_config";
-import { DeathEvent } from "./death_plugin";
+import { DeathEvent, DisabledComponent, PlayerDeathComponent } from "./death_plugin";
 import { DestructionStartedComponent } from "./destruction_state";
 import {
     isAngleInTurretBlindSpot,
@@ -82,6 +83,7 @@ import { TargetComponent } from "./target_component";
 import { WeaponsState, WeaponsStateComponent } from "./weapons_state";
 
 export const DEFAULT_COMBAT_STANDOFF = 250;
+const PROJECTILE_HAZARD_CULL_DIST_SQ = 750 * 750;
 
 const NearbyProjectilesQuery = new Query([
     UUID,
@@ -100,18 +102,28 @@ const NearbyShipsQuery = new Query([
     Optional(ShipDataComponent),
     Optional(ConquestBotComponent),
     Optional(PlayerStateComponent),
+    Optional(PlayerDeathComponent),
+    Optional(DisabledComponent),
+    Optional(JumpStateComponent),
+    Optional(CloakStateComponent),
 ] as const, 'NpcAiNearbyShips');
 
-type NearbyShipRow = readonly [
-    string,
-    MovementState,
-    { id: string },
-    { id: number } | undefined,
-    boolean | undefined,
-    ShipData | undefined,
-    ConquestBotState | undefined,
-    PlayerState | undefined,
-];
+type NearbyShipRow = ArgsToData<[typeof NearbyShipsQuery]>[0][number];
+
+function isNearbyShipUnavailable(row: NearbyShipRow): boolean {
+    if (row[4] || row[8] || row[9] === true) {
+        return true;
+    }
+    const jump = row[10];
+    if (jump && (jump.phase === 'departing' || jump.phase === 'arriving')) {
+        return true;
+    }
+    const cloak = row[11];
+    if (cloak && cloak.cloaked && (cloak.alpha ?? 1) < 0.5) {
+        return true;
+    }
+    return false;
+}
 
 function isFriendlyShipForAi(
     selfUuid: string,
@@ -445,9 +457,15 @@ export const FollowAI = new System({
             clearContextRings(SCRATCH_INTEREST_RING, SCRATCH_DANGER_RING);
 
             // 1. Local hazard avoidance: incoming hostile projectiles (tca < 0.7s)
+            // Hoist wrapped distance pre-cull BEFORE entity/component lookups for 60 Hz perf!
             for (let i = 0; i < nearbyProjectiles.length; i++) {
                 const row = nearbyProjectiles[i];
                 const projMov = row[1];
+                const projDx = wrappedDelta(selfX, projMov.position.x);
+                const projDy = wrappedDelta(selfY, projMov.position.y);
+                if (projDx * projDx + projDy * projDy > PROJECTILE_HAZARD_CULL_DIST_SQ) {
+                    continue;
+                }
                 const projSource = row[3];
                 const projOwner = row[4]?.owner;
                 if (projSource === selfUuid || projOwner === selfUuid) {
@@ -486,7 +504,7 @@ export const FollowAI = new System({
 
             // 2. Local hazard avoidance: exploding ships & allied fleet separation (< 90u)
             for (let i = 0; i < nearbyShips.length; i++) {
-                const row = nearbyShips[i] as NearbyShipRow;
+                const row = nearbyShips[i];
                 const otherUuid = row[0];
                 if (otherUuid === selfUuid) continue;
                 const otherMov = row[1];
@@ -511,6 +529,10 @@ export const FollowAI = new System({
                         otherMov.position.y,
                         blastAvoid,
                     );
+                    continue;
+                }
+
+                if (isNearbyShipUnavailable(row)) {
                     continue;
                 }
 
@@ -552,6 +574,7 @@ export const FollowAI = new System({
                 effectiveRange,
                 baseStandoff,
                 shipMass,
+                hasFixedForwardPrimary: Boolean(primaryWeapon),
                 interest: SCRATCH_INTEREST_RING,
                 danger: SCRATCH_DANGER_RING,
                 out: SCRATCH_STEERING_RESULT,
@@ -895,7 +918,7 @@ export function isFriendlyInLineOfFire(
     for (let i = 0; i < nearbyShips.length; i++) {
         const row = nearbyShips[i];
         const allyUuid = row[0];
-        if (allyUuid === selfUuid || allyUuid === targetUuid || row[4]) {
+        if (allyUuid === selfUuid || allyUuid === targetUuid || isNearbyShipUnavailable(row)) {
             continue;
         }
         if (!isFriendlyShipForAi(
@@ -937,7 +960,7 @@ function findNearestDefensivePursuer(
     for (let i = 0; i < nearbyShips.length; i++) {
         const row = nearbyShips[i];
         const candUuid = row[0];
-        if (candUuid === selfUuid || row[4]) continue;
+        if (candUuid === selfUuid || isNearbyShipUnavailable(row)) continue;
         if (isFriendlyShipForAi(
             selfUuid, selfGovtId, selfBot,
             candUuid, row[3]?.id, row[6], row[7], row[2].id,
@@ -1030,7 +1053,7 @@ export const ShootAllWeaponsAI = new System({
                     movement.position.y,
                     selfGovt?.id,
                     conquestBot,
-                    nearbyShips as NearbyShipRow[],
+                    nearbyShips,
                     relationStore,
                     provocations,
                     maxRange,
@@ -1059,13 +1082,24 @@ export const ShootAllWeaponsAI = new System({
         const targetShield = targetEntity?.components.get(ShieldComponent);
         const targetArmor = targetEntity?.components.get(ArmorComponent);
 
+        // Skip expensive ordnance threat scoring when the ship carries only primary weapons.
+        let hasNonPrimaryWeapon = false;
+        for (const [wId, wState] of weapons) {
+            if (wState.count <= 0) continue;
+            const wData = gameData.data.Weapon.getCached(wId);
+            if (wData && classifyWeaponOrdnanceTier(wData) !== 'primary') {
+                hasNonPrimaryWeapon = true;
+                break;
+            }
+        }
+
         let threatAssessment: TargetOrdnanceThreatAssessment = {
             threatScore: 10,
             allowLightSecondary: true,
             allowHeavySecondary: true,
             allowBayLaunch: true,
         };
-        if (targetEntity && effectiveTargetUuid) {
+        if (hasNonPrimaryWeapon && targetEntity && effectiveTargetUuid) {
             const targetShip = targetEntity.components.get(ShipComponent);
             const targetShipData = targetEntity.components.get(ShipDataComponent);
             const targetPlayerState = targetEntity.components.get(PlayerStateComponent);
@@ -1136,6 +1170,10 @@ export const ShootAllWeaponsAI = new System({
         const noseDirX = movement ? Math.sin(movement.rotation.angle) : 0;
         const noseDirY = movement ? -Math.cos(movement.rotation.angle) : -1;
 
+        // Memoize line-of-fire checks lazily across weapons on the same tick.
+        let noseBlocked: boolean | undefined;
+        let turretBlocked: boolean | undefined;
+
         for (const [id, weapon] of weapons) {
             const weaponData = gameData.data.Weapon.getCached(id);
             if (weaponData == null) continue;
@@ -1173,24 +1211,6 @@ export const ShootAllWeaponsAI = new System({
                 continue;
             }
 
-            const tier = classifyWeaponOrdnanceTier(weaponData);
-            if (shouldHoldSecondaryForDiscipline(
-                selfEntity,
-                id,
-                weaponData,
-                tier,
-                movement,
-                targetMovement,
-                targetShield,
-                targetArmor,
-                toTargetUx,
-                toTargetUy,
-                time?.time,
-            )) {
-                if (weapon.firing) weapon.firing = false;
-                continue;
-            }
-
             const canBear = !movement || !targetMovement
                 || canWeaponBearOnTarget(
                     weaponData,
@@ -1218,26 +1238,70 @@ export const ShootAllWeaponsAI = new System({
                     || guidance === 'beamTurret'
                     || guidance === 'rearQuadrant'
                     || guidance === 'sidesQuadrant';
-                const fireDirX = isTurreted ? toTargetUx : noseDirX;
-                const fireDirY = isTurreted ? toTargetUy : noseDirY;
-                if (isFriendlyInLineOfFire(
-                    selfUuid,
-                    effectiveTargetUuid,
-                    movement.position.x,
-                    movement.position.y,
-                    fireDirX,
-                    fireDirY,
-                    targetDistance,
-                    nearbyShips as NearbyShipRow[],
-                    selfGovt?.id,
-                    conquestBot,
-                    relationStore,
-                    provocations,
-                    nowMs,
-                )) {
+                let blocked: boolean;
+                if (isTurreted) {
+                    if (turretBlocked === undefined) {
+                        turretBlocked = isFriendlyInLineOfFire(
+                            selfUuid,
+                            effectiveTargetUuid,
+                            movement.position.x,
+                            movement.position.y,
+                            toTargetUx,
+                            toTargetUy,
+                            targetDistance,
+                            nearbyShips,
+                            selfGovt?.id,
+                            conquestBot,
+                            relationStore,
+                            provocations,
+                            nowMs,
+                        );
+                    }
+                    blocked = turretBlocked;
+                } else {
+                    if (noseBlocked === undefined) {
+                        noseBlocked = isFriendlyInLineOfFire(
+                            selfUuid,
+                            effectiveTargetUuid,
+                            movement.position.x,
+                            movement.position.y,
+                            noseDirX,
+                            noseDirY,
+                            targetDistance,
+                            nearbyShips,
+                            selfGovt?.id,
+                            conquestBot,
+                            relationStore,
+                            provocations,
+                            nowMs,
+                        );
+                    }
+                    blocked = noseBlocked;
+                }
+                if (blocked) {
                     if (weapon.firing) weapon.firing = false;
                     continue;
                 }
+            }
+
+            // Secondary salvo spacing & target-discipline check runs AFTER canBear and
+            // line-of-fire so cooldowns only start when a shot can actually be fired.
+            const tier = classifyWeaponOrdnanceTier(weaponData);
+            if (shouldHoldSecondaryForDiscipline(
+                selfEntity,
+                id,
+                weaponData,
+                tier,
+                movement,
+                targetMovement,
+                targetShield,
+                targetArmor,
+                toTargetUx,
+                toTargetUy,
+                time?.time,
+            )) {
+                if (weapon.firing) weapon.firing = false;
+                continue;
             }
 
             if (!weapon.firing) {

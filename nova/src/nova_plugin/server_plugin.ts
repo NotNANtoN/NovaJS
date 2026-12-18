@@ -602,6 +602,8 @@ export const ServerPlugin: Plugin = {
                 }
                 conquestUniverseActivated = false;
                 log.info('Conquest idle timeout expired with no active players; shutting down persistent Conquest rooms');
+                serverConquestTransferQueue.clear();
+                serverConquestMatchController.resetMatch(wallClockNow(), false);
                 for (const updater of conquestRoomUpdaters.values()) {
                     updater('teardown');
                 }

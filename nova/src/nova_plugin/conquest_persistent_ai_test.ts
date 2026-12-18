@@ -13,6 +13,7 @@ import { TimePlugin, TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
 import { MultiRoom } from '../communication/multi_room_communicator';
 import {
+    AURORAN_GOVT,
     CONQUEST_AURORA_SYSTEM,
     CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_ROSTER_SIZE_PER_FACTION,
@@ -28,6 +29,7 @@ import {
 } from './conquest_config';
 import {
     CONQUEST_BOT_RESPAWN_MIN_MS,
+    CONQUEST_TICKETS_PER_SEC_PER_SECTOR,
     ConquestMatchController,
     ConquestMatchControllerResource,
 } from './conquest_match';
@@ -39,12 +41,21 @@ import {
     electNewSquadLeader,
 } from './conquest/tactical_assess';
 import { AppliedDamageEvent, DeathEvent, LastAttackerComponent } from './death_plugin';
+import { DestructionStartedComponent } from './destruction_state';
 import { createEntityBudget, EntityBudgetResource } from './entity_budget';
 import { GameDataResource } from './game_data_resource';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { MultiRoomResource, SystemComponent } from './nova_plugin';
+import {
+    GovtComponent,
+    makeNpc,
+    NpcCombatRoleComponent,
+    NpcPlugin,
+} from './npc_plugin';
+import { isProvoked, ProvocationResource } from './npc_hostility';
 import { PlanetComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
+import { PlayerShipSelector } from './player_ship_plugin';
 import { PlayerStoreResource } from './player_state';
 import { RealmModeResource, realmRoomId } from './realm';
 import {
@@ -412,10 +423,14 @@ describe('Persistent Always-Simulated Conquest Universe & Lobby Roster', () => {
             getSnapshots: async () => [],
         };
 
+        const serverController = new ConquestMatchController({ targetScore: 500 }, 1_000);
+        const serverQueue = new ConquestBotTransferQueue();
         const rootWorld = new World('persistent-conquest-server-test');
         rootWorld.resources.set(GameDataResource, gameData);
         rootWorld.resources.set(MultiRoomResource, serverMultiRoom);
         rootWorld.resources.set(PlayerStoreResource, store as any);
+        rootWorld.resources.set(ConquestMatchControllerResource, serverController);
+        rootWorld.resources.set(ConquestBotTransferQueueResource, serverQueue);
         // Short idle shutdown grace period for fast deterministic testing
         rootWorld.resources.set(ConquestIdleShutdownMsResource, 60);
         await rootWorld.addPlugin(multiplayer(server));
@@ -446,7 +461,28 @@ describe('Persistent Always-Simulated Conquest Universe & Lobby Roster', () => {
         expect(rootWorld.entities.get(frontierRoomId)?.components.get(SystemComponent)).toBe(frontierWorldBeforeJump);
         expect(rootWorld.entities.get(auroraRoomId)?.components.get(SystemComponent)).toBe(auroraWorldBeforeJump);
 
-        // 3. Last Conquest player disconnects -> after idle timeout (60ms), all 3 Conquest rooms shut down cleanly!
+        // 3. Last Conquest player disconnects -> mutate score & enqueue stale transfer before idle timeout
+        serverController.addWarScore('federation', 250, 10_000);
+        expect(serverController.getState().federationScore).toBe(250);
+        enqueueConquestBotTransfer({
+            from: CONQUEST_SOL_SYSTEM,
+            to: CONQUEST_FRONTIER_SYSTEM,
+            departurePosition: [1_000, 0],
+            botState: {
+                botId: 'fed-0',
+                callsign: 'Capt. Vance',
+                archetype: 'interceptor',
+                personality: 'raider',
+                mode: 'attack',
+                factionGovt: FEDERATION_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 2,
+                gatheredCredits: 5_000,
+                lastModeSwitchAt: 0,
+                upgradePending: false,
+            },
+        }, serverQueue);
+
         clientMultiRoom.leave(frontierRoomId);
         await new Promise(resolve => setTimeout(resolve, 140));
 
@@ -454,6 +490,325 @@ describe('Persistent Always-Simulated Conquest Universe & Lobby Roster', () => {
         expect(rootWorld.entities.has(frontierRoomId)).toBeFalse();
         expect(rootWorld.entities.has(auroraRoomId)).toBeFalse();
 
+        // 4. Fresh Conquest rejoin after idle shutdown: match resets cleanly to Match #1, 0 score, empty transfer queue!
+        expect(serverController.getState().matchNumber).toBe(1);
+        expect(serverController.getState().federationScore).toBe(0);
+        expect(serverController.getState().auroranScore).toBe(0);
+        expect(serverQueue.drain(CONQUEST_FRONTIER_SYSTEM).length).toBe(0);
+
+        clientMultiRoom.join(solRoomId);
+        await new Promise(resolve => setTimeout(resolve, 40));
+        expect(rootWorld.entities.has(solRoomId)).toBeTrue();
+        expect(rootWorld.entities.has(frontierRoomId)).toBeTrue();
+        expect(rootWorld.entities.has(auroraRoomId)).toBeTrue();
+        expect(rootWorld.entities.get(solRoomId)?.components.get(SystemComponent)).not.toBe(solWorldBeforeJump);
+
+        clientMultiRoom.leave(solRoomId);
+        await new Promise(resolve => setTimeout(resolve, 120));
         await rootWorld.removeAllPlugins();
+    });
+
+    it('keeps ConquestMatchController.tickMatch monotonic across multi-room skewed clocks without ticket explosions', () => {
+        const controller = new ConquestMatchController({ targetScore: 5_000 }, 1_000);
+        // Room A initializes tick clock at t = 5_000
+        expect(controller.tickMatch(5_000).ticketTicked).toBeFalse();
+        const startFed = controller.getState().federationScore;
+        const startAur = controller.getState().auroranScore;
+
+        // Room B ticks with an older skewed clock t = 4_000 -> MUST NOT rewind lastTicketTickAt!
+        expect(controller.tickMatch(4_000).ticketTicked).toBeFalse();
+        expect(controller.getState().federationScore).toBe(startFed);
+
+        // Room A ticks at t = 5_500 (< 1s after 5_000) -> MUST NOT fire extra tickets!
+        expect(controller.tickMatch(5_500).ticketTicked).toBeFalse();
+        expect(controller.getState().federationScore).toBe(startFed);
+
+        // Room B ticks at t = 4_500 -> still ignored without rewinding
+        expect(controller.tickMatch(4_500).ticketTicked).toBeFalse();
+
+        // Room A reaches t = 6_000 (exactly 1s since 5_000) -> advances by exactly 1 second's worth of tickets!
+        const res = controller.tickMatch(6_000);
+        expect(res.ticketTicked).toBeTrue();
+        expect(controller.getState().federationScore).toBe(startFed + CONQUEST_TICKETS_PER_SEC_PER_SECTOR);
+        expect(controller.getState().auroranScore).toBe(startAur + CONQUEST_TICKETS_PER_SEC_PER_SECTOR);
+    });
+
+    it('recovers roster bots after failed transfer spawns (bounded retries) and stuck in-flight transfers (> 15s)', async () => {
+        const matchController = new ConquestMatchController({ targetScore: 500 }, 1_000);
+        const transferQueue = new ConquestBotTransferQueue();
+        const gameData = makeShipCatalog();
+        let allowHullLoad = false;
+        const origGetCached = gameData.data.Ship.getCached.bind(gameData.data.Ship);
+        gameData.data.Ship.getCached = (id: string) => (allowHullLoad ? origGetCached(id) : undefined);
+        gameData.data.Ship.get = async (id: string) => {
+            if (!allowHullLoad) throw new Error(`missing hull ${id}`);
+            return origGetCached(id)!;
+        };
+
+        const frontier = new World('conquest-failed-transfer-recovery');
+        frontier.resources.set(GameDataResource, gameData);
+        frontier.resources.set(SystemIdResource, CONQUEST_FRONTIER_SYSTEM);
+        frontier.resources.set(PlatformResource, 'node');
+        frontier.resources.set(RealmModeResource, 'conquest');
+        frontier.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+        frontier.resources.set(ConquestMatchControllerResource, matchController);
+        frontier.resources.set(ConquestBotTransferQueueResource, transferQueue);
+        await frontier.addPlugin(DeltaPlugin);
+        await frontier.addPlugin(TimePlugin);
+        await frontier.addPlugin(MovementPlugin);
+        await frontier.addPlugin(ConquestModePlugin);
+
+        const time = frontier.resources.get(TimeResource)!;
+        time.fixedDelta_ms = 500;
+        time.time = 2_000;
+
+        // 1. Transfer fails to materialize because hull assets are missing -> retries up to 5 times, then marks dead cleanly!
+        matchController.markBotTransferred('fed-0', CONQUEST_FRONTIER_SYSTEM, 2, 4_000, time.time);
+        const botState: ConquestBotState = {
+            botId: 'fed-0',
+            callsign: 'Capt. Vance',
+            archetype: 'interceptor',
+            personality: 'raider',
+            mode: 'attack',
+            factionGovt: FEDERATION_GOVT,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            tier: 2,
+            gatheredCredits: 4_000,
+            lastModeSwitchAt: 0,
+            upgradePending: false,
+        };
+        enqueueConquestBotTransfer({
+            from: CONQUEST_SOL_SYSTEM,
+            to: CONQUEST_FRONTIER_SYSTEM,
+            departurePosition: [1_200, 0],
+            matchGeneration: matchController.getMatchGeneration(),
+            botState,
+        }, transferQueue);
+
+        // First 5 ticks re-enqueue while waiting for hull assets; bot stays alive in roster (not spawned yet)
+        for (let attempt = 0; attempt < 5; attempt++) {
+            time.time += 100;
+            frontier.step();
+            expect(matchController.getRosterBot('fed-0')!.alive).toBeTrue();
+            expect(matchController.getRosterBot('fed-0')!.spawnedInWorld).toBeFalse();
+        }
+        // 6th failed attempt exhausts retries -> markBotDied recovers roster entry for respawn!
+        time.time += 100;
+        frontier.step();
+        const recovered = matchController.getRosterBot('fed-0')!;
+        expect(recovered.alive).toBeFalse();
+        expect(recovered.spawnedInWorld).toBeFalse();
+        expect(recovered.respawnAt).toBeGreaterThanOrEqual(time.time + CONQUEST_BOT_RESPAWN_MIN_MS);
+
+        // 2. Transfer that warms up on retry #2 spawns cleanly into Frontier!
+        matchController.markBotTransferred('fed-2', CONQUEST_FRONTIER_SYSTEM, 2, 3_000, time.time);
+        enqueueConquestBotTransfer({
+            from: CONQUEST_SOL_SYSTEM,
+            to: CONQUEST_FRONTIER_SYSTEM,
+            departurePosition: [1_200, 0],
+            matchGeneration: matchController.getMatchGeneration(),
+            botState: { ...botState, botId: 'fed-2', callsign: 'Lt. Mercer' },
+        }, transferQueue);
+        time.time += 100;
+        frontier.step();
+        expect(matchController.getRosterBot('fed-2')!.spawnedInWorld).toBeFalse();
+        allowHullLoad = true;
+        time.time += 100;
+        frontier.step();
+        expect(matchController.getRosterBot('fed-2')!.spawnedInWorld).toBeTrue();
+        expect(matchController.getRosterBot('fed-2')!.transferredAt).toBeUndefined();
+
+        // 3. Stuck in-flight transfer (queue dropped, alive && !spawnedInWorld for > 15s) also self-heals!
+        matchController.markBotTransferred('fed-1', CONQUEST_FRONTIER_SYSTEM, 1, 2_000, time.time);
+        expect(matchController.getRosterBot('fed-1')!.alive).toBeTrue();
+        time.time += 16_000;
+        frontier.step();
+        expect(matchController.getRosterBot('fed-1')!.alive).toBeFalse();
+        expect(matchController.getRosterBot('fed-1')!.transferredAt).toBeUndefined();
+    });
+
+    it('prevents opportunists from turning rogue on crippled enemy ships or when shot by an already-rogue traitor, and skips dying/rogue squad leaders', async () => {
+        const opportunistState: ConquestBotState = {
+            botId: 'fed-7',
+            callsign: 'Capt. Hawkes',
+            archetype: 'striker',
+            personality: 'opportunist',
+            mode: 'attack',
+            factionGovt: FEDERATION_GOVT,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            tier: 3,
+            gatheredCredits: 0,
+            lastModeSwitchAt: 0,
+            upgradePending: false,
+        };
+        const crippledEnemyState: ConquestBotState = {
+            botId: 'aur-2',
+            callsign: "Drek'Nar",
+            archetype: 'capital',
+            personality: 'guardian',
+            mode: 'attack',
+            factionGovt: AURORAN_GOVT,
+            homeSystem: CONQUEST_AURORA_SYSTEM,
+            tier: 5,
+            gatheredCredits: 0,
+            lastModeSwitchAt: 0,
+            upgradePending: false,
+        };
+        const oppEntity = new Entity('opp');
+        const rows = [
+            [
+                'opp', movAt(0, 0), { id: 'nova:135' }, undefined,
+                { id: FEDERATION_GOVT }, undefined, undefined, opportunistState,
+                undefined, undefined, undefined, undefined, undefined, undefined,
+                { current: 200, max: 200 }, { current: 200, max: 200 },
+            ],
+            [
+                'crippled-enemy', movAt(200, 0), { id: 'nova:154' }, undefined,
+                { id: AURORAN_GOVT }, undefined, undefined, crippledEnemyState,
+                undefined, undefined, undefined, undefined, undefined, undefined,
+                { current: 0, max: 400 }, { current: 40, max: 400 }, // 5% HP enemy cruiser!
+            ],
+        ];
+        buildTacticalShipSummaries(rows as never, 5_000);
+        const cache = {
+            friendlyPower: 0,
+            enemyPower: 0,
+            maxEnemyTier: 0,
+            bestEnemyUuid: undefined as string | undefined,
+            closestEnemyUuid: undefined as string | undefined,
+            closestEnemyDistSq: Infinity,
+            retreatRecommended: false,
+            assessedAt: 0,
+            lastAttacker: undefined,
+            provocationSig: 0,
+            shipCount: 0,
+        };
+        assessLocalForceBalanceInto(
+            cache, 'opp', opportunistState, 0, 0, oppEntity, 3, 8, undefined,
+            CONQUEST_FRONTIER_SYSTEM, undefined, 5_000,
+        );
+        // Crippled ship is an ENEMY -> opportunist must stay loyal and NOT betray its own team!
+        expect(isBotRogue(opportunistState, 5_000)).toBeFalse();
+        expect(cache.bestEnemyUuid).toBe('crippled-enemy');
+
+        // Also verify electNewSquadLeader skips dying and rogue squadmates
+        const dyingHigh = new Entity('dying-high').addComponent(DestructionStartedComponent, true);
+        const rogueHigh = new Entity('rogue-high');
+        const loyalMid = new Entity('loyal-mid');
+        const mockBots = [
+            ['dying-high', { ...opportunistState, tier: 6, squadId: 'sq-2' }, movAt(0, 0), undefined, { id: 'nova:143' }, { target: undefined }, undefined, undefined, undefined, undefined, dyingHigh],
+            ['rogue-high', { ...opportunistState, tier: 5, squadId: 'sq-2', rogueUntil: 50_000 }, movAt(20, 0), undefined, { id: 'nova:141' }, { target: undefined }, undefined, undefined, undefined, undefined, rogueHigh],
+            ['loyal-mid', { ...opportunistState, tier: 3, squadId: 'sq-2' }, movAt(40, 0), undefined, { id: 'nova:135' }, { target: undefined }, undefined, undefined, undefined, undefined, loyalMid],
+        ];
+        expect(electNewSquadLeader(mockBots as never, 'sq-2', 5_000)).toBe('loyal-mid');
+
+        // Innocent opportunist hit by an ALREADY-ROGUE traitor must NOT flip rogue!
+        const world = new World('rogue-attacker-no-chain-test');
+        world.resources.set(GameDataResource, makeShipCatalog());
+        world.resources.set(SystemIdResource, CONQUEST_FRONTIER_SYSTEM);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'conquest');
+        world.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+        world.resources.set(ConquestMatchControllerResource, new ConquestMatchController({ targetScore: 500 }, 1_000));
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(TimePlugin);
+        await world.addPlugin(MovementPlugin);
+        await world.addPlugin(ConquestModePlugin);
+
+        const time = world.resources.get(TimeResource)!;
+        time.time = 5_000;
+        const rogueTraitorState: ConquestBotState = {
+            ...opportunistState,
+            botId: 'fed-0',
+            callsign: 'Capt. Vance',
+            rogueUntil: 50_000,
+        };
+        const innocentOppState: ConquestBotState = {
+            ...opportunistState,
+            botId: 'fed-7',
+            callsign: 'Capt. Hawkes',
+            rogueUntil: undefined,
+        };
+        const traitor = new Entity('traitor')
+            .addComponent(ShipComponent, { id: 'nova:144' })
+            .addComponent(ConquestBotComponent, rogueTraitorState)
+            .addComponent(TargetComponent, { target: 'innocent-opp' })
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(MovementStateComponent, movAt(80, 0));
+        const innocentOpp = new Entity('innocent-opp')
+            .addComponent(ShipComponent, { id: 'nova:135' })
+            .addComponent(ConquestBotComponent, innocentOppState)
+            .addComponent(TargetComponent, { target: undefined })
+            .addComponent(ShieldComponent, new Stat({ current: 200, max: 200, recharge: 0 }))
+            .addComponent(ArmorComponent, new Stat({ current: 200, max: 200, recharge: 0 }))
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(MovementStateComponent, movAt(0, 0));
+        world.entities.set('traitor', traitor);
+        world.entities.set('innocent-opp', innocentOpp);
+
+        // Heavy damage from already-rogue traitor (100/400 = 25% HP): innocent opportunist stays loyal!
+        world.emitNow(AppliedDamageEvent, { shield: 100, armor: 0, damager: 'traitor' }, ['innocent-opp']);
+        expect(isBotRogue(innocentOppState, time.time)).toBeFalse();
+    });
+
+    it('does not trigger faction-wide ProvocationSystem aggro when a loyal human player shoots a rogue teammate bot', async () => {
+        const world = new World('loyal-human-vs-rogue-bot-test');
+        const gameData = makeShipCatalog();
+        world.resources.set(GameDataResource, gameData);
+        world.resources.set(PlatformResource, 'node');
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(TimePlugin);
+        await world.addPlugin(MovementPlugin);
+        await world.addPlugin(NpcPlugin);
+
+        const time = world.resources.get(TimeResource)!;
+        time.time = 10_000;
+
+        const loyalHuman = new Entity('human-pilot')
+            .addComponent(ShipComponent, { id: 'nova:144' })
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movAt(0, 0))
+            .addComponent(MultiplayerData, { owner: 'pilot-1' });
+
+        const rogueBotState: ConquestBotState = {
+            botId: 'fed-7',
+            callsign: 'Capt. Hawkes',
+            archetype: 'striker',
+            personality: 'opportunist',
+            mode: 'attack',
+            factionGovt: FEDERATION_GOVT,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            tier: 3,
+            gatheredCredits: 0,
+            lastModeSwitchAt: 0,
+            upgradePending: false,
+            rogueUntil: 55_000,
+        };
+        const rogueNpc = makeNpc({ ...getDefaultShipData(), id: 'nova:135', name: 'Rogue Bot', inherentAI: 3 });
+        rogueNpc.components.set(GovtComponent, { id: FEDERATION_GOVT });
+        rogueNpc.components.set(NpcCombatRoleComponent, 'military');
+        rogueNpc.components.set(ConquestBotComponent, rogueBotState);
+        rogueNpc.components.set(ShieldComponent, new Stat({ current: 200, max: 200, recharge: 0 }));
+        rogueNpc.components.set(ArmorComponent, new Stat({ current: 200, max: 200, recharge: 0 }));
+
+        world.entities.set('human-pilot', loyalHuman);
+        world.entities.set('rogue-bot', rogueNpc);
+
+        // Loyal human deliberately damages the rogue Federation bot
+        world.emitNow(
+            AppliedDamageEvent,
+            { shield: 80, armor: 20, damager: 'human-pilot' },
+            ['rogue-bot'],
+        );
+
+        const provocations = world.resources.get(ProvocationResource)!;
+        // Federation faction as a whole must NOT become provoked against the loyal human!
+        expect(isProvoked(
+            provocations,
+            FEDERATION_GOVT,
+            'human-pilot',
+            (a, b) => (a === b ? 'ally' : 'enemy'),
+        )).toBeFalse();
+        expect(provocations.attackersByVictimGovernment.get(FEDERATION_GOVT)?.has('human-pilot') ?? false).toBeFalse();
     });
 });

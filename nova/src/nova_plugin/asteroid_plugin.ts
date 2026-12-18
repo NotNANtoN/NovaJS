@@ -61,6 +61,7 @@ import {
     conquestCargoRarity,
     rollConquestAsteroidCommodity,
 } from './conquest_cargo';
+import { RealmModeResource } from './realm';
 import { ServerReconciliationResource } from './server_reconciliation';
 import { SystemIdResource } from './system_id_resource';
 
@@ -467,9 +468,9 @@ const AsteroidDestroyedSystem = new System({
     args: [AsteroidComponent, AsteroidDataComponent, ArmorComponent,
         MovementStateComponent, UUID, Entities, MultiplayerData,
         PlatformResource, EntityBudgetResource, TimeResource,
-        OreCollectorsQuery, Optional(SystemIdResource)] as const,
+        OreCollectorsQuery, Optional(SystemIdResource), Optional(RealmModeResource)] as const,
     step(asteroid, data, armor, movement, selfUuid, entities, multiplayer,
-        platform, budget, time, collectors, systemId) {
+        platform, budget, time, collectors, systemId, realmMode) {
         if (platform !== 'node' || multiplayer.owner !== 'server') {
             return;
         }
@@ -480,7 +481,8 @@ const AsteroidDestroyedSystem = new System({
             return;
         }
 
-        const conquestActive = collectors.some(([, pState]) => isConquestMode(pState));
+        const conquestActive = realmMode === 'conquest'
+            || collectors.some(([, pState]) => isConquestMode(pState));
 
         // Each new entity needs its own Position instance, because the movement
         // system mutates it in place.

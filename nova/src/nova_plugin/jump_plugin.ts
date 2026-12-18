@@ -731,6 +731,7 @@ export const NpcJumpLifecycleSystem = new System({
                             state.to,
                             conquestBot.tier,
                             conquestBot.gatheredCredits,
+                            time.time,
                         );
                         enqueueConquestBotTransfer({
                             from: state.from,

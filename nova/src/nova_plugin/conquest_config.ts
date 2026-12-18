@@ -438,6 +438,7 @@ export interface ConquestBotTransfer {
     departurePosition: [number, number];
     botState: ConquestBotState;
     matchGeneration?: number;
+    retries?: number;
 }
 
 export class ConquestBotTransferQueue {

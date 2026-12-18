@@ -33,6 +33,7 @@ import {
     CONQUEST_MAGNET_ACCEL,
     CONQUEST_ORE_SCATTER_DELAY_MS,
     CONQUEST_REPAIR_DWELL_MS,
+    ConquestBotComponent,
     ConquestBotState,
     ConquestSectorOwner,
     conquestFactionFromGovt,
@@ -160,21 +161,28 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         }
         if (botState.rogueUntil !== undefined && time.time >= botState.rogueUntil) {
             delete botState.rogueUntil;
+            disengageShip(targetComp, weapons);
+            const expiredCache = botTacticalCache.get(botEntity);
+            if (expiredCache) {
+                expiredCache.assessedAt = -Infinity;
+            }
         }
 
-        // Squad leader succession: if the squad leader died or departed, promote
-        // the highest-tier surviving squadmate immediately.
+        // Squad leader succession: if the squad leader died, departed, or went rogue,
+        // promote the highest-tier surviving loyal squadmate immediately.
         if (
             botState.squadId
             && botState.squadLeaderUuid
             && botState.squadLeaderUuid !== botUuid
         ) {
             const leaderEnt = entities.get(botState.squadLeaderUuid);
-            const leaderDead = !leaderEnt
+            const leaderBot = leaderEnt?.components.get(ConquestBotComponent);
+            const leaderInvalid = !leaderEnt
                 || leaderEnt.components.get(DisabledComponent) === true
-                || leaderEnt.components.has(DestructionStartedComponent);
-            if (leaderDead) {
-                electNewSquadLeader(bots, botState.squadId);
+                || leaderEnt.components.has(DestructionStartedComponent)
+                || isBotRogue(leaderBot, time.time);
+            if (leaderInvalid) {
+                electNewSquadLeader(bots, botState.squadId, time.time);
             }
         }
 
@@ -195,13 +203,14 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 + (provocations.personalAttackersByVictim.get(botUuid)?.size ?? 0) * 32
                 + provocations.lastProvocationAt.size)
             : 0;
-        const cachedEnemyInvalid = tactical?.bestEnemyUuid !== undefined && (() => {
-            const e = entities.get(tactical!.bestEnemyUuid!);
-            return !e
-                || e.components.get(DisabledComponent) === true
-                || e.components.has(DestructionStartedComponent)
-                || e.components.has(PlayerDeathComponent);
-        })();
+        let cachedEnemyInvalid = false;
+        if (tactical?.bestEnemyUuid !== undefined) {
+            const cachedEnemyEnt = entities.get(tactical.bestEnemyUuid);
+            cachedEnemyInvalid = !cachedEnemyEnt
+                || cachedEnemyEnt.components.get(DisabledComponent) === true
+                || cachedEnemyEnt.components.has(DestructionStartedComponent)
+                || cachedEnemyEnt.components.has(PlayerDeathComponent);
+        }
         // Reassess immediately on first sight, provocation/attacker change, or target loss; otherwise stagger at ~8 Hz
         const needsReassess = !tactical
             || cachedEnemyInvalid
@@ -319,8 +328,15 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 }
 
                 // In home system: fall back to Sol/Earth or Aurora for planetary cover and repairs!
-                if (closestPlanetDistSq > 150 * 150) {
-                    delete botState.repairingUntil;
+                // Use entry (150u) vs exit (260u) hysteresis so ships orbiting during repair dwell
+                // do not reset `repairingUntil` when drifting slightly outside 150u.
+                const inRepairOrbit = botState.repairingUntil !== undefined
+                    ? closestPlanetDistSq <= 260 * 260
+                    : closestPlanetDistSq <= 150 * 150;
+                if (!inRepairOrbit) {
+                    if (closestPlanetDistSq > 260 * 260) {
+                        delete botState.repairingUntil;
+                    }
                     steerTowardPoint(movement, closestPlanet, physics, { fullThrust: true });
                     break;
                 }
@@ -364,8 +380,17 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         break;
                     }
                 }
-                // Hold tight defensive orbit around homeworld while repairing or waiting out superior threat
-                setThrustHeading(movement, movement.position.angle.add(Math.PI * 0.5), 0.5);
+                // Hold tight defensive station-keeping / orbit around closestPlanet while repairing
+                if (physics) {
+                    steerTowardPoint(movement, closestPlanet, physics, { standoff: 60 });
+                } else {
+                    const relX = wrappedDelta(closestPlanet.x, posX);
+                    const relY = wrappedDelta(closestPlanet.y, posY);
+                    const orbitAngle = (relX * relX + relY * relY) > 1
+                        ? new Angle(Math.atan2(relX, -relY) + Math.PI * 0.5)
+                        : new Angle(Math.PI * 0.5);
+                    setThrustHeading(movement, orbitAngle, 0.5);
+                }
                 break;
             }
 

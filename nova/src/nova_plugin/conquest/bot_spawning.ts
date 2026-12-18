@@ -39,6 +39,7 @@ import {
     ConquestBotTransferQueue,
     ConquestSectorOwner,
     drainConquestBotTransfers,
+    enqueueConquestBotTransfer,
     FEDERATION_UPGRADE_TIERS,
     hullTiersForBot,
     isConquestMode,
@@ -245,99 +246,126 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         }
     }
 
-    const usedCallsigns = new Set<string>(
-        bots.map(([, b]) => b.callsign),
-    );
     const sectorOwner = matchController.getSectorOwner(systemId);
 
     // 1. Materialize any persistent Conquest bots that physically hyperjumped
     // into this system from an adjacent corridor system!
     const incomingTransfers = drainConquestBotTransfers(systemId, transferQueue);
-    for (const transfer of incomingTransfers) {
-        if (
-            transfer.matchGeneration !== undefined
-            && transfer.matchGeneration !== currentGeneration
-        ) {
-            continue;
+    if (incomingTransfers.length > 0) {
+        const usedCallsigns = new Set<string>();
+        for (let i = 0; i < bots.length; i++) {
+            usedCallsigns.add(bots[i][1].callsign);
         }
-        const sourcePos = CONQUEST_SYSTEM_POSITIONS[transfer.from] ?? [-65, 0];
-        const destPos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [65, 0];
-        const arrival = calculateJumpArrival(
-            sourcePos,
-            destPos,
-            JUMP_ARRIVAL_RADIUS,
-            320 * JUMP_ARRIVAL_SPEED_MULTIPLIER,
-            new Position(
-                transfer.departurePosition[0],
-                transfer.departurePosition[1],
-            ),
-        );
-        try {
-            const callsign = usedCallsigns.has(transfer.botState.callsign)
-                ? pickUniqueConquestCallsign(transfer.botState.factionGovt, usedCallsigns)
-                : transfer.botState.callsign;
-            const returnedHome = transfer.botState.homeSystem === systemId
-                && transfer.botState.mode === 'retreat';
-            const archetype = transfer.botState.archetype ?? pickConquestArchetype(callsign);
-            const personality = transfer.botState.personality
-                ?? pickConquestPersonality(transfer.botState.botId ?? callsign, archetype);
-            const state: ConquestBotState = {
-                ...transfer.botState,
-                callsign,
-                archetype,
-                personality,
-                mode: returnedHome ? 'retreat' : 'attack',
-                lastModeSwitchAt: time.time,
-            };
-            usedCallsigns.add(state.callsign);
-            const bot = spawnConquestBotEntity(
-                gameData,
-                budget,
-                state,
-                arrival.position,
-                arrival.rotation,
-                arrival.velocity,
-                { from: transfer.from, to: systemId, now: time.time },
+        const MAX_TRANSFER_SPAWN_RETRIES = 5;
+        const retryOrKill = (transfer: typeof incomingTransfers[number]): void => {
+            const nextRetries = (transfer.retries ?? 0) + 1;
+            if (nextRetries <= MAX_TRANSFER_SPAWN_RETRIES) {
+                enqueueConquestBotTransfer({
+                    ...transfer,
+                    retries: nextRetries,
+                }, transferQueue);
+            } else {
+                matchController.markBotDied(transfer.botState.botId, time.time);
+            }
+        };
+
+        for (const transfer of incomingTransfers) {
+            if (
+                transfer.matchGeneration !== undefined
+                && transfer.matchGeneration !== currentGeneration
+            ) {
+                continue;
+            }
+            const sourcePos = CONQUEST_SYSTEM_POSITIONS[transfer.from] ?? [-65, 0];
+            const destPos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [65, 0];
+            const arrival = calculateJumpArrival(
+                sourcePos,
+                destPos,
+                JUMP_ARRIVAL_RADIUS,
+                320 * JUMP_ARRIVAL_SPEED_MULTIPLIER,
+                new Position(
+                    transfer.departurePosition[0],
+                    transfer.departurePosition[1],
+                ),
             );
-            if (bot) {
-                const entityId = uuid();
-                entities.set(entityId, bot);
-                matchController.markBotArrived(
-                    state.botId,
-                    systemId,
-                    entityId,
-                    state.tier,
-                    state.gatheredCredits,
+            try {
+                const callsign = usedCallsigns.has(transfer.botState.callsign)
+                    ? pickUniqueConquestCallsign(transfer.botState.factionGovt, usedCallsigns)
+                    : transfer.botState.callsign;
+                const returnedHome = transfer.botState.homeSystem === systemId
+                    && transfer.botState.mode === 'retreat';
+                const archetype = transfer.botState.archetype ?? pickConquestArchetype(callsign);
+                const personality = transfer.botState.personality
+                    ?? pickConquestPersonality(transfer.botState.botId ?? callsign, archetype);
+                const state: ConquestBotState = {
+                    ...transfer.botState,
+                    callsign,
+                    archetype,
+                    personality,
+                    mode: returnedHome ? 'retreat' : 'attack',
+                    lastModeSwitchAt: time.time,
+                };
+                usedCallsigns.add(state.callsign);
+                const bot = spawnConquestBotEntity(
+                    gameData,
+                    budget,
+                    state,
+                    arrival.position,
+                    arrival.rotation,
+                    arrival.velocity,
+                    { from: transfer.from, to: systemId, now: time.time },
                 );
-                // Notify players in the system when a hostile warship jumps in
-                const fromLabel = CONQUEST_SYSTEM_LABELS[transfer.from] ?? 'Frontier';
-                const factionLabel = state.factionGovt === AURORAN_GOVT ? 'Auroran' : 'Federation';
-                for (const [playerUuid, pState] of players) {
-                    if (isConquestMode(pState)) {
-                        const playerIsAuroran = pState.conquestFaction === 'auroran';
-                        const isHostileArrival = playerIsAuroran
-                            ? state.factionGovt !== AURORAN_GOVT
-                            : state.factionGovt === AURORAN_GOVT;
-                        if (isHostileArrival) {
-                            entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
-                                text: `⚠️ Incoming ${factionLabel} pilot ${callsign} jumping in from ${fromLabel}!`,
-                            });
+                if (bot) {
+                    const entityId = uuid();
+                    entities.set(entityId, bot);
+                    matchController.markBotArrived(
+                        state.botId,
+                        systemId,
+                        entityId,
+                        state.tier,
+                        state.gatheredCredits,
+                    );
+                    // Notify players in the system when a hostile warship jumps in
+                    const fromLabel = CONQUEST_SYSTEM_LABELS[transfer.from] ?? 'Frontier';
+                    const factionLabel = state.factionGovt === AURORAN_GOVT ? 'Auroran' : 'Federation';
+                    for (const [playerUuid, pState] of players) {
+                        if (isConquestMode(pState)) {
+                            const playerIsAuroran = pState.conquestFaction === 'auroran';
+                            const isHostileArrival = playerIsAuroran
+                                ? state.factionGovt !== AURORAN_GOVT
+                                : state.factionGovt === AURORAN_GOVT;
+                            if (isHostileArrival) {
+                                entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
+                                    text: `⚠️ Incoming ${factionLabel} pilot ${callsign} jumping in from ${fromLabel}!`,
+                                });
+                            }
                         }
                     }
+                } else {
+                    retryOrKill(transfer);
                 }
+            } catch {
+                retryOrKill(transfer);
             }
-        } catch {
-            // Ignore missing ship resource in minimal test fixtures
         }
     }
 
-    // 2. Self-heal roster entries whose entity vanished from this system without DeathEvent
-    for (const rosterBot of matchController.getRoster()) {
+    // 2. Self-heal roster entries whose entity vanished from this system without DeathEvent,
+    // or whose in-flight transfer stalled for > 15s without materializing.
+    const STUCK_TRANSFER_TIMEOUT_MS = 15_000;
+    for (const rosterBot of matchController.rosterValues()) {
         if (
             rosterBot.spawnedInWorld
             && rosterBot.currentSystem === systemId
             && rosterBot.entityUuid
             && !entities.has(rosterBot.entityUuid)
+        ) {
+            matchController.markBotDied(rosterBot.botId, time.time);
+        } else if (
+            rosterBot.alive
+            && !rosterBot.spawnedInWorld
+            && rosterBot.transferredAt !== undefined
+            && (time.time - rosterBot.transferredAt) > STUCK_TRANSFER_TIMEOUT_MS
         ) {
             matchController.markBotDied(rosterBot.botId, time.time);
         }

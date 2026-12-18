@@ -317,6 +317,7 @@ export interface ConquestRosterBot {
     gatheredCredits: number;
     entityUuid?: string;
     initialLaunchSlot?: number;
+    transferredAt?: number;
 }
 
 const BALANCED_ROSTER_PERSONALITIES: readonly ConquestBotPersonality[] = [
@@ -431,6 +432,11 @@ export class ConquestMatchController {
         return [...this.roster.values()];
     }
 
+    /** Zero-allocation iterator over roster entries for 60 Hz simulation loops. */
+    rosterValues(): IterableIterator<ConquestRosterBot> {
+        return this.roster.values();
+    }
+
     getRosterBot(botId: string): ConquestRosterBot | undefined {
         return this.roster.get(botId);
     }
@@ -467,6 +473,7 @@ export class ConquestMatchController {
                 bot.tier = 0;
                 bot.gatheredCredits = 0;
                 bot.initialLaunchSlot = undefined;
+                bot.transferredAt = undefined;
                 return bot;
             }
         }
@@ -480,6 +487,7 @@ export class ConquestMatchController {
         bot.spawnedInWorld = true;
         bot.currentSystem = systemId;
         bot.entityUuid = entityUuid;
+        bot.transferredAt = undefined;
     }
 
     markBotTransferred(
@@ -487,6 +495,7 @@ export class ConquestMatchController {
         toSystem: string,
         tier: number,
         gatheredCredits: number,
+        now?: number,
     ): void {
         if (!botId) return;
         const bot = this.roster.get(botId);
@@ -497,6 +506,7 @@ export class ConquestMatchController {
         bot.tier = tier;
         bot.gatheredCredits = gatheredCredits;
         bot.entityUuid = undefined;
+        bot.transferredAt = now;
     }
 
     markBotArrived(
@@ -513,6 +523,7 @@ export class ConquestMatchController {
         bot.spawnedInWorld = true;
         bot.currentSystem = systemId;
         bot.entityUuid = entityUuid;
+        bot.transferredAt = undefined;
         if (tier !== undefined) bot.tier = tier;
         if (gatheredCredits !== undefined) bot.gatheredCredits = gatheredCredits;
     }
@@ -532,6 +543,7 @@ export class ConquestMatchController {
         bot.alive = false;
         bot.spawnedInWorld = false;
         bot.entityUuid = undefined;
+        bot.transferredAt = undefined;
         bot.currentSystem = bot.homeSystem;
         bot.tier = 0;
         bot.gatheredCredits = 0;
@@ -751,9 +763,13 @@ export class ConquestMatchController {
             return { ticketTicked: false, matchReset: false };
         }
 
-        // Guard against clock rewinds across independent worlds/tests
-        if (this.lastTicketTickAt === undefined || now < this.lastTicketTickAt) {
+        // Initialize once, and never rewind `lastTicketTickAt` when another room
+        // ticks with a slightly older clock (prevents cross-room ticket explosions).
+        if (this.lastTicketTickAt === undefined) {
             this.lastTicketTickAt = now;
+            return { ticketTicked: false, matchReset: false };
+        }
+        if (now < this.lastTicketTickAt) {
             return { ticketTicked: false, matchReset: false };
         }
 

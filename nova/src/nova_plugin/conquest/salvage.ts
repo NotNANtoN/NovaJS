@@ -124,6 +124,9 @@ export const ConquestFriendlyFireSystem = new System({
         if (!attackerBot || attackerBot.factionGovt !== victimBot.factionGovt) {
             return;
         }
+        if (isBotRogue(attackerBot, now)) {
+            return;
+        }
 
         const key = `${victimUuid}:${attackerUuid}`;
         const prev = runtime.friendlyFireByPair.get(key);

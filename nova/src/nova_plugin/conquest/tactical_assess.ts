@@ -1,5 +1,6 @@
 import { Entity } from 'nova_ecs/entity';
 import { LastAttackerComponent } from '../death_plugin';
+import { DestructionStartedComponent } from '../destruction_state';
 import {
     isPersonallyProvoked,
     isProvoked,
@@ -199,7 +200,7 @@ export function assessLocalForceBalanceInto(
     const botFaction = botState.factionGovt;
     let selfRogue = isBotRogue(botState, nowMs);
 
-    // Opportunist temptation check: if spotting a crippled high-value ship
+    // Opportunist temptation check: if spotting a crippled high-value ALLY
     // nearby with few healthy allies watching, an opportunist may turn rogue!
     if (!selfRogue && botState.personality === 'opportunist') {
         let healthyAlliesNearby = 0;
@@ -211,9 +212,14 @@ export function assessLocalForceBalanceInto(
             const dy = wrappedDelta(posY, cand.y);
             const dSq = dx * dx + dy * dy;
             if (dSq > OPPORTUNIST_TEMPTATION_RADIUS_SQ) continue;
+            const isAllyCand = !cand.isRogue && (
+                cand.govtId === botFaction
+                || (cand.isConquestPlayer && cand.playerFaction === botFaction)
+            );
+            if (!isAllyCand) continue;
             if (cand.tier >= 3 && cand.hpRatio < 0.28) {
                 hasCrippledJackpot = true;
-            } else if (!cand.isRogue && (cand.govtId === botFaction || (cand.isConquestPlayer && cand.playerFaction === botFaction)) && cand.hpRatio >= 0.5) {
+            } else if (cand.hpRatio >= 0.5) {
                 healthyAlliesNearby++;
             }
         }
@@ -331,17 +337,25 @@ export function assessLocalForceBalanceInto(
 
 /**
  * If a strike squad's leader dies or leaves the system, promote the highest-tier
- * surviving squadmate so the squad stays coordinated instead of fracturing.
+ * surviving, loyal squadmate so the squad stays coordinated instead of fracturing.
  */
 export function electNewSquadLeader(
     bots: ConquestBotsRows,
     squadId: string,
+    now = 0,
 ): string | undefined {
     let bestUuid: string | undefined;
     let bestTier = -1;
     for (let i = 0; i < bots.length; i++) {
-        const [allyUuid, allyState, , , , , , allyDisabled] = bots[i];
-        if (allyDisabled || allyState.squadId !== squadId) continue;
+        const [allyUuid, allyState, , , , , , allyDisabled, , , allyEnt] = bots[i];
+        if (
+            allyDisabled
+            || allyState.squadId !== squadId
+            || allyEnt.components.has(DestructionStartedComponent)
+            || isBotRogue(allyState, now)
+        ) {
+            continue;
+        }
         if (allyState.tier > bestTier) {
             bestTier = allyState.tier;
             bestUuid = allyUuid;
@@ -349,8 +363,13 @@ export function electNewSquadLeader(
     }
     if (bestUuid) {
         for (let i = 0; i < bots.length; i++) {
-            const [, allyState, , , , , , allyDisabled] = bots[i];
-            if (!allyDisabled && allyState.squadId === squadId) {
+            const [, allyState, , , , , , allyDisabled, , , allyEnt] = bots[i];
+            if (
+                !allyDisabled
+                && allyState.squadId === squadId
+                && !allyEnt.components.has(DestructionStartedComponent)
+                && !isBotRogue(allyState, now)
+            ) {
                 allyState.squadLeaderUuid = bestUuid;
             }
         }
@@ -365,9 +384,15 @@ export function rallySquadRetreat(
     now: number,
 ): void {
     if (!squadId) return;
-    for (const [allyUuid, allyState, , , , allyTarget, , allyDisabled] of bots) {
-        if (allyUuid !== leaderUuid && !allyDisabled
-            && allyState.squadId === squadId && allyState.mode !== 'retreat') {
+    for (const [allyUuid, allyState, , , , allyTarget, , allyDisabled, , , allyEnt] of bots) {
+        if (
+            allyUuid !== leaderUuid
+            && !allyDisabled
+            && !allyEnt.components.has(DestructionStartedComponent)
+            && !isBotRogue(allyState, now)
+            && allyState.squadId === squadId
+            && allyState.mode !== 'retreat'
+        ) {
             allyState.mode = 'retreat';
             allyState.lastModeSwitchAt = now;
             allyTarget.target = undefined;
