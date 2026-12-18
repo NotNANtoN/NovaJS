@@ -330,9 +330,12 @@ export class PlayerStore implements PlayerStorePort {
         }
         if (rebaseCombat && previous?.combatResources
             && persistedState.combatResources?.revision !== previous.combatResources.revision) {
-            // The pending flight snapshot predates an authoritative spend.
-            // Keep its mission/cargo progress, but not its old credit balance.
+            // The pending flight snapshot predates an authoritative spend or
+            // Conquest cargo mutation. Keep mission progress, not stale balances.
             persistedState.credits = previous.credits;
+            if (previous.gameMode === 'conquest') {
+                persistedState.holds = previous.holds.map(hold => ({ ...hold }));
+            }
         }
         // Whole-state saves are a legacy client projection, not authority to
         // mint ammo/fuel or erase a ledger established by the server.
@@ -375,7 +378,12 @@ export class PlayerStore implements PlayerStorePort {
         this.scheduleSave();
     }
 
-    saveCombatResources(token: string, balance: CombatResources, credits?: number): number {
+    saveCombatResources(
+        token: string,
+        balance: CombatResources,
+        credits?: number,
+        holds?: PersistentPlayerState['holds'],
+    ): number {
         this.assertWritable(token);
         if (!CombatResourcesCodec.is(balance)) throw new Error('Invalid combat balances');
         if (credits !== undefined && (!Number.isFinite(credits) || credits < 0)) {
@@ -387,6 +395,16 @@ export class PlayerStore implements PlayerStorePort {
         }
         player.revision = (player.revision ?? 0) + 1;
         if (credits !== undefined) player.credits = credits;
+        if (holds !== undefined) {
+            player.holds = holds.map(hold => ({
+                commodity: hold.commodity,
+                tons: hold.tons,
+                isMissionCargo: hold.isMissionCargo,
+                ...(hold.originPlanetId !== undefined
+                    ? { originPlanetId: hold.originPlanetId }
+                    : {}),
+            }));
+        }
         player.combatResources = copyCombatResources(balance);
         player.fuel = balance.fuel;
         player.shipId = balance.shipId;

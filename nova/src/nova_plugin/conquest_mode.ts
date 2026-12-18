@@ -48,6 +48,7 @@ import {
 } from './conquest/salvage';
 
 export * from './conquest_config';
+export * from './conquest_cargo';
 export * from './conquest_match';
 export * from './conquest_contracts';
 export {

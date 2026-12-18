@@ -189,7 +189,7 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
         expect(minimalTwo[1].links).toEqual([CONQUEST_SOL_SYSTEM]);
     });
 
-    it('auto-collects asteroid ore directly into credits in Conquest mode without requiring a Cargo Scoop outfit', () => {
+    it('auto-collects asteroid ore into physical cargo holds in Conquest mode without requiring a Cargo Scoop outfit', () => {
         const world = new World();
         world.resources.set(GameDataResource, new MockGameData());
         world.resources.set(PlatformResource, 'node');
@@ -216,20 +216,23 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
             });
         world.entities.set('player', player);
 
-        const ore = makeOre('nova:140', 'Crystal', 3, new Position(20, 0));
+        const ore = makeOre('nova:140', 'Rare Crystals', 3, new Position(20, 0));
         ore.components.set(MultiplayerData, { owner: 'server' });
         world.entities.set('ore-1', ore);
 
         world.step();
 
-        const expectedGain = conquestOreCreditValue('Crystal', 3, false);
-        expect(expectedGain).toBe(10_800);
-        expect(player.components.get(PlayerStateComponent)!.credits).toBe(20_800);
-        expect(player.components.get(PlayerStateComponent)!.holds.length).toBe(0);
+        const expectedEstimate = conquestOreCreditValue('Rare Crystals', 3, false);
+        expect(expectedEstimate).toBe(13_800);
+        // No instant credits: physical cargo must be hauled to a spaceport to sell.
+        expect(player.components.get(PlayerStateComponent)!.credits).toBe(10_000);
+        expect(player.components.get(PlayerStateComponent)!.holds).toEqual([
+            { commodity: 'Rare Crystals', tons: 3, isMissionCargo: false },
+        ]);
         expect(world.entities.has('ore-1')).toBeFalse();
     });
 
-    it('lets freshly shattered asteroid ore scatter for CONQUEST_ORE_SCATTER_DELAY_MS before being scooped', () => {
+    it('lets freshly shattered asteroid ore scatter for CONQUEST_ORE_SCATTER_DELAY_MS before being scooped into cargo', () => {
         const world = new World();
         world.resources.set(GameDataResource, new MockGameData());
         world.resources.set(PlatformResource, 'node');
@@ -262,7 +265,7 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
 
         const ore = makeOre(
             'nova:128',
-            'Metal',
+            'Refined Metal',
             2,
             new Position(15, 0),
             new Vector(0, 0),
@@ -276,12 +279,16 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
         world.step();
         expect(world.entities.has('ore-fresh')).toBeTrue();
         expect(player.components.get(PlayerStateComponent)!.credits).toBe(5_000);
+        expect(player.components.get(PlayerStateComponent)!.holds.length).toBe(0);
 
-        // After scatter delay elapses, flying over the package scoops it
+        // After scatter delay elapses, flying over the package scoops it into cargo holds
         time.time = 1_000 + CONQUEST_ORE_SCATTER_DELAY_MS + 50;
         world.step();
         expect(world.entities.has('ore-fresh')).toBeFalse();
-        expect(player.components.get(PlayerStateComponent)!.credits).toBe(9_800);
+        expect(player.components.get(PlayerStateComponent)!.credits).toBe(5_000);
+        expect(player.components.get(PlayerStateComponent)!.holds).toEqual([
+            { commodity: 'Refined Metal', tons: 2, isMissionCargo: false },
+        ]);
     });
 
     it('unlocks Federation/Vell-os ships on Sol and Auroran ships on Aurora while excluding Polaris gear and classifying outfitter categories', () => {

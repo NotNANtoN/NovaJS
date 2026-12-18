@@ -23,6 +23,8 @@ import { PlayerShipSelector } from './player_ship_plugin';
 import { PlayerStateComponent, releaseCargo } from './player_state';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { makeOre } from './asteroid_plugin';
+import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
+import { ServerReconciliationResource } from './server_reconciliation';
 
 export const JettisonRequest = t.type({
     sequence: t.number,
@@ -77,8 +79,9 @@ export const ServerJettisonSystem = new System({
         EntityBudgetResource,
         UUID,
         GetEntity,
+        Optional(ServerReconciliationResource),
     ] as const,
-    step(request, playerState, movement, multiplayer, platform, entities, budget, playerUuid, entity) {
+    step(request, playerState, movement, multiplayer, platform, entities, budget, playerUuid, entity, reconciliation) {
         if (platform !== 'node' || multiplayer.owner === 'server') {
             return;
         }
@@ -88,10 +91,13 @@ export const ServerJettisonSystem = new System({
             return;
         }
 
-        const removed = releaseCargo(playerState, hold.commodity, 1);
+        const removed = releaseCargo(playerState, hold.commodity, 1, false, hold.originPlanetId);
         if (removed <= 0) {
             return;
         }
+        const authority = entity.components.get(CombatAuthorityComponent);
+        noteServerHolds(multiplayer.owner, playerState.holds, reconciliation, authority);
+        authority?.project(entity);
 
         const backwards = movement.rotation.getUnitVector().scale(-45);
         const dropPos = new Position(

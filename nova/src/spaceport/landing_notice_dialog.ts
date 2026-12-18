@@ -12,9 +12,10 @@ export class LandingNoticeDialog extends ClassicDialog<MissionNotice> {
     ) {
         super(gameData, controlEvents, {
             background: 'nova:8525',
-            title: notice => notice.kind === 'success'
-                ? 'Mission Complete'
-                : (notice.kind === 'failure' ? 'Mission Failed' : 'Mission Notice'),
+            title: notice => notice.title
+                ?? (notice.kind === 'success'
+                    ? 'Mission Complete'
+                    : (notice.kind === 'failure' ? 'Mission Failed' : 'Mission Notice')),
             titlePosition: { x: 0, y: -188 },
             titleStyle: (notice: MissionNotice) => ({
                 ...CLASSIC_MAC_TITLE_FONT,

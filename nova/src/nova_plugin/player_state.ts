@@ -104,11 +104,17 @@ export const MissionCargo = t.intersection([
 ]);
 export type MissionCargo = t.TypeOf<typeof MissionCargo>;
 
-export const CargoHold = t.type({
-    commodity: t.string,
-    tons: t.number,
-    isMissionCargo: t.boolean,
-});
+export const CargoHold = t.intersection([
+    t.type({
+        commodity: t.string,
+        tons: t.number,
+        isMissionCargo: t.boolean,
+    }),
+    t.partial({
+        /** Planet ID where planetary-harvested cargo originated (cannot be sold at same planet). */
+        originPlanetId: t.string,
+    }),
+]);
 export type CargoHold = t.TypeOf<typeof CargoHold>;
 
 const ActiveMission = t.type({
@@ -534,7 +540,12 @@ export interface PilotDirectoryEntry {
 export interface PlayerStorePort {
     readonly ready: Promise<void>;
     /** Server-only balance writes; separate from legacy whole-state saves. */
-    saveCombatResources?(token: string, balance: CombatResources, credits?: number): number | void;
+    saveCombatResources?(
+        token: string,
+        balance: CombatResources,
+        credits?: number,
+        holds?: CargoHold[],
+    ): number | void;
         /** Rebase only over intervening combat writes, preserving their balances. */
         saveFlightState?(token: string, state: PersistentPlayerState, expectedRevision?: number): Promise<number | void>;
     startNewPilot?(token: string, metadata: Pick<PlayerState, 'pilotName' | 'shipName' | 'gender'>): Promise<void>;
@@ -731,8 +742,8 @@ export function exploreSystem(state: PlayerState, id: string | number): void {
 
 /**
  * Add physical cargo without allowing mission cargo to be traded away.
- * Identical ordinary holds are coalesced; mission holds remain keyed by
- * mission id so release is exact.
+ * Identical ordinary holds with the same origin planet are coalesced; mission
+ * holds remain keyed by mission id so release is exact.
  */
 export function allocateCargo(
     state: PlayerState,
@@ -742,9 +753,11 @@ export function allocateCargo(
     if (tons <= 0 || getFreeSpace(state) < tons) {
         return false;
     }
+    const holdOrigin = hold.originPlanetId || undefined;
     const existing = state.holds.find(existing =>
         existing.commodity === hold.commodity
-        && existing.isMissionCargo === hold.isMissionCargo);
+        && existing.isMissionCargo === hold.isMissionCargo
+        && (existing.originPlanetId || undefined) === holdOrigin);
     if (existing) {
         existing.tons += tons;
     } else {
@@ -752,6 +765,7 @@ export function allocateCargo(
             commodity: hold.commodity,
             tons,
             isMissionCargo: hold.isMissionCargo,
+            ...(holdOrigin !== undefined ? { originPlanetId: holdOrigin } : {}),
         });
     }
     return true;
@@ -766,13 +780,15 @@ export function releaseCargo(
     commodity: string,
     tons = Infinity,
     isMissionCargo = false,
+    originPlanetId?: string,
 ): number {
     let remaining = Number.isFinite(tons) ? Math.max(0, tons) : Infinity;
     let released = 0;
     for (let index = state.holds.length - 1; index >= 0 && remaining > 0; index--) {
         const hold = state.holds[index];
         if (hold.commodity !== commodity
-            || hold.isMissionCargo !== isMissionCargo) {
+            || hold.isMissionCargo !== isMissionCargo
+            || (originPlanetId !== undefined && hold.originPlanetId !== originPlanetId)) {
             continue;
         }
         const amount = Math.min(hold.tons, remaining);

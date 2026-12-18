@@ -343,6 +343,10 @@ export const ConquestBotStateCodec = t.intersection([
         squadLeaderUuid: t.string,
         garrison: t.boolean,
         archetype: ConquestBotArchetypeCodec,
+        carriedCargo: t.array(t.type({
+            commodity: t.string,
+            tons: t.number,
+        })),
     }),
 ]);
 
@@ -788,8 +792,9 @@ export function applyConquestPocketSystems(
 }
 
 /**
- * Compute the direct credit payout when scooping floating asteroid/salvage ore
- * in Galactic Conquest mode. Frontier Sector yields a +25% hazard bonus.
+ * Compute the estimated credit value of floating asteroid/salvage ore
+ * in Galactic Conquest mode (used for bot credit gathering and value previews).
+ * Frontier Sector yields a +25% hazard bonus.
  */
 export function conquestOreCreditValue(
     commodity: string,
@@ -798,20 +803,35 @@ export function conquestOreCreditValue(
     isFrontier = false,
 ): number {
     const cleanTons = Math.max(1, Math.floor(tons));
-    const lower = commodity.toLowerCase();
-    let perTon = 1_800;
-    if (lower.includes('salvage') || lower.includes('core')) {
-        perTon = 4_500;
+    const lower = commodity.trim().toLowerCase();
+    let perTon = 1_900;
+    if (lower.includes('relic') || lower.includes('artifact') || lower.includes('ancient')) {
+        perTon = 11_000;
+    } else if (lower.includes('salvage') || lower.includes('core')) {
+        perTon = 8_500;
+    } else if (lower.includes('quantum') || lower.includes('dust') || lower.includes('dark')) {
+        perTon = 6_200;
+    } else if (lower.includes('exotic') || lower.includes('mineral') || lower.includes('platinum')) {
+        perTon = 5_500;
     } else if (
         lower.includes('crystal')
         || lower.includes('gold')
-        || lower.includes('opals')
+        || lower.includes('opal')
+        || lower.includes('gem')
         || lower.includes('luxury')
         || lower.includes('medical')
     ) {
-        perTon = 3_600;
-    } else if (lower.includes('metal') || lower.includes('equipment')) {
+        perTon = 4_600;
+    } else if (lower.includes('alloy') || lower.includes('equipment') || lower.includes('machinery')) {
         perTon = 2_400;
+    } else if (lower.includes('fuel') || lower.includes('isotope') || lower.includes('gas') || lower.includes('plasma')) {
+        perTon = 2_200;
+    } else if (lower.includes('metal') || lower.includes('iron') || lower.includes('steel') || lower.includes('industrial')) {
+        perTon = 1_900;
+    } else if (lower.includes('silicate') || lower.includes('rock') || lower.includes('stone')) {
+        perTon = 900;
+    } else if (lower.includes('water') || lower.includes('ice') || lower.includes('food')) {
+        perTon = 700;
     }
     const scoopMultiplier = hasUpgradedScoop ? 1.5 : 1;
     const frontierMultiplier = isFrontier ? 1.25 : 1;

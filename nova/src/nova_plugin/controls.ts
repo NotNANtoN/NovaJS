@@ -51,6 +51,7 @@ const SavedControlsPartialObject = t.partial({
     'cloak': ControlInputs,
     'resetNav': ControlInputs,
     'land': ControlInputs,
+    'harvest': ControlInputs,
     'tradeCenter': ControlInputs,
     'shipyard': ControlInputs,
     'outfitter': ControlInputs,

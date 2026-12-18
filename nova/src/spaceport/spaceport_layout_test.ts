@@ -158,5 +158,10 @@ describe('spaceportButtonColumn', () => {
         expect(isSpaceportServiceAvailable('missionBBS', inhabitedPlanet, { gameMode: 'conquest' }, false)).toBeTrue();
         expect(isSpaceportServiceAvailable('missionBBS', uninhabitedPlanet, { gameMode: 'conquest' }, false)).toBeFalse();
         expect(isSpaceportServiceAvailable('missionBBS', inhabitedPlanet, { gameMode: 'story' }, false)).toBeFalse();
+
+        // Conquest auto-sells cargo on landing and hides Trade Center; Story keeps Trade Center intact.
+        expect(isSpaceportServiceAvailable('tradeCenter', inhabitedPlanet, { gameMode: 'conquest' }, true)).toBeFalse();
+        expect(isSpaceportServiceAvailable('tradeCenter', inhabitedPlanet, { gameMode: 'story' }, true)).toBeTrue();
+        expect(isSpaceportServiceAvailable('tradeCenter', inhabitedPlanet, { gameMode: 'story' }, false)).toBeFalse();
     });
 });
