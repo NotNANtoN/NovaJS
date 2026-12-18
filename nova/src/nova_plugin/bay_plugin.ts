@@ -16,7 +16,7 @@ import { v4 } from 'uuid';
 import { HitboxHullComponent, HurtboxHullComponent } from './collisions_plugin';
 import { CollisionEvent, CollisionHitterComponent, CollisionVulnerabilityComponent } from './collision_interaction';
 import { ExitPointData } from './exit_point';
-import { OwnerComponent, ShotCreation, ShotSeedComponent, SourceComponent, WeaponConstructors, WeaponEntry } from './fire_weapon_plugin';
+import { OwnerComponent, ShotCreation, ShotSeedComponent, SourceComponent, WeaponEntry, registerWeaponConstructor } from './fire_weapon_plugin';
 import { DeathAIComponent, FollowComponent, GovtComponent, NpcAIComponent, NpcCombatRoleComponent, ShootAllWeaponsComponent } from './npc_components';
 import { reserveEntity } from './entity_budget';
 import { ShipComponent } from './ship_plugin';
@@ -362,11 +362,7 @@ const BayCarrierCleanupSystem = new System({
 export const BayPlugin: Plugin = {
     name: 'BayPlugin',
     build(world) {
-        const weaponConstructors = world.resources.get(WeaponConstructors);
-        if (!weaponConstructors) {
-            throw new Error('Expected WeaponConstructors to exist');
-        }
-        weaponConstructors.set('BayWeaponData', BayWeaponEntry);
+        registerWeaponConstructor(world, 'BayWeaponData', BayWeaponEntry);
         world.resources.set(BayReplenishStateResource, new Map());
         world.addSystem(ReturnAI);
         world.addSystem(ReturnWhenTargetRemovedAI);

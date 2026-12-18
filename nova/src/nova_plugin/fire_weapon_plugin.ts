@@ -1,5 +1,6 @@
 import * as t from 'io-ts';
 import { Animation } from 'novadatainterface/Animation';
+import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { Gettable } from 'novadatainterface/Gettable';
 import { TurretBlindSpots, WeaponData } from 'novadatainterface/WeaponData';
 import { Emit, EmitFunction, Entities, GetEntity, RunQuery, RunQueryFunction, UUID } from 'nova_ecs/arg_types';
@@ -20,7 +21,7 @@ import { Provide } from 'nova_ecs/provide';
 import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { DefaultMap } from 'nova_ecs/utils';
-import { SingletonComponent } from 'nova_ecs/world';
+import { SingletonComponent, World } from 'nova_ecs/world';
 import { assert, assertNever } from '../common/assert';
 import { AnimationComponent } from './animation_plugin';
 import { DestructionStartedComponent } from './destruction_state';
@@ -106,6 +107,13 @@ function getNextExitpoint(sourceMovement: MovementState, sourceAnimation: Animat
         };
     }
     const offset = sourceAnimation.exitPoints[weapon.exitType];
+    if (!offset || offset.length === 0) {
+        return {
+            exitPoint: sourceMovement.position,
+            exitPointData: CENTER_EXIT_POINT,
+            exitIndex: requestedExitIndex ?? localState.exitIndex ?? 0,
+        };
+    }
     let exitIndex: number;
     if (requestedExitIndex === undefined) {
         localState.exitIndex = ((localState.exitIndex ?? 0) + 1) % offset.length;
@@ -521,6 +529,80 @@ export abstract class WeaponEntry {
     }
 }
 
+class WeaponEntryGettable extends Gettable<WeaponEntry | undefined> {
+    constructor(
+        private readonly gameData: GameDataInterface,
+        private readonly constructEntry: (data: WeaponData) => WeaponEntry | undefined,
+    ) {
+        super(async (id, priority) => {
+            const weaponData = this.gameData.data.Weapon.gotten?.[id]
+                ?? await this.gameData.data.Weapon.get(id, priority);
+            return this.gotten[id] ?? this.constructEntry(weaponData);
+        });
+    }
+
+    override async get(id: string, priority = 0): Promise<WeaponEntry | undefined> {
+        const existing = this.gotten[id];
+        if (existing !== undefined) {
+            return existing;
+        }
+        if (!(id in this.data)) {
+            this.data[id] = this.getFunction(id, priority);
+        }
+        const pending = this.data[id];
+        try {
+            const entry = await pending;
+            if (entry !== undefined) {
+                if (this.gotten[id] === undefined) {
+                    this.gotten[id] = entry;
+                }
+                return this.gotten[id];
+            }
+            // Never cache `undefined` when a weapon constructor has not registered yet.
+            if (this.data[id] === pending) {
+                delete this.data[id];
+            }
+            return undefined;
+        } catch (e) {
+            if (this.data[id] === pending) {
+                delete this.data[id];
+            }
+            throw e;
+        }
+    }
+
+    override getCached(id: string): WeaponEntry | undefined {
+        const existing = this.gotten[id];
+        if (existing !== undefined) {
+            return existing;
+        }
+        // Read `Weapon.gotten` directly (side-effect-free) so preloaded weapons
+        // construct lazily on first use without triggering background fetches or
+        // warnings when a weapon ID is missing or its constructor isn't ready yet.
+        const cachedData = this.gameData.data.Weapon.gotten?.[id];
+        if (cachedData !== undefined) {
+            const entry = this.constructEntry(cachedData);
+            if (entry !== undefined) {
+                this.gotten[id] = entry;
+            }
+            return entry;
+        }
+        return super.getCached(id);
+    }
+}
+
+export function registerWeaponConstructor(
+    world: World,
+    type: WeaponData['type'],
+    ctor: WeaponEntryConstructor,
+): void {
+    const weaponConstructors = world.resources.get(WeaponConstructors);
+    if (!weaponConstructors) {
+        throw new Error('Expected WeaponConstructors to exist');
+    }
+    weaponConstructors.set(type, ctor);
+}
+
 export const FireWeaponPlugin: Plugin = {
     name: 'FireWeaponPlugin',
     build(world) {
@@ -550,14 +632,7 @@ export const FireWeaponPlugin: Plugin = {
             const Ctor = weaponConstructors.get(data.type);
             return Ctor ? new Ctor(data, runQuery) : undefined;
         };
-        const weaponEntries = new Gettable<WeaponEntry | undefined>(async id =>
-            constructEntry(gameData.data.Weapon.getCached?.(id) ?? await gameData.data.Weapon.get(id)));
-
-        // Prepopulate weaponEntries for all weapons already loaded in gameData.
-        for (const [id, data] of Object.entries(gameData.data.Weapon.gotten ?? {})) {
-            const entry = constructEntry(data);
-            if (entry) weaponEntries.gotten[id] = entry;
-        }
+        const weaponEntries = new WeaponEntryGettable(gameData, constructEntry);
 
         world.resources.set(WeaponEntries, weaponEntries);
         world.resources.set(FireSubs, (id: string, source: string, sourceExpired?: boolean) =>

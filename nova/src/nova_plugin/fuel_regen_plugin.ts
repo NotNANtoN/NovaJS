@@ -17,6 +17,11 @@ export const VELLOS_FUEL_REGEN_PER_SEC: Readonly<Record<string, number>> = {
     'nova:383': 800,
 };
 
+export function isVellosHullId(shipId: string | undefined): boolean {
+    return shipId !== undefined
+        && Object.prototype.hasOwnProperty.call(VELLOS_FUEL_REGEN_PER_SEC, shipId);
+}
+
 /**
  * Server-authoritatively regenerates jump/weapon energy (`playerState.fuel`)
  * for Vell-os psychic ships and ships with positive `energyRecharge` so

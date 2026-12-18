@@ -58,6 +58,7 @@ import { FireCadence, FireCadenceShotContext } from './fire_cadence';
 import { DisabledComponent, PlayerDeathComponent } from './death_plugin';
 import { JumpStateComponent } from './jump_plugin';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
+import { isVellosHullId } from './fuel_regen_plugin';
 import { canPay, withCost, CombatAuthority, CombatAuthorityComponent } from './combat_resources';
 import { PlayerStateComponent } from './player_state';
 import { SystemIdResource } from './system_id_resource';
@@ -1110,15 +1111,47 @@ const ActiveSecondaryProvider = Provide({
 
 export const ChangeSecondaryEvent = new EcsEvent<ActiveSecondary>('ChangeSecondaryEvent');
 
+/**
+ * Whether a weapon should respond to the primary trigger (`firePrimary` / Spacebar).
+ *
+ * - Primary-grouped weapons always fire on Spacebar.
+ * - Ships with no installed primary weapons fall back to firing non-bay secondary
+ *   weapons on Spacebar.
+ * - Vell-os hulls (Dart, Arrow, Javelin) have their innate psychic beams
+ *   (Flower of Spring, Summer Bloom, Autumn Petal, Winter Tempest) in the
+ *   `secondary` fireGroup with `ammoType: ['energy', cost]` in retail data.
+ *   Installing a primary weapon (e.g. Asteroid Mining Laser `nova:270` or a
+ *   blaster) must NOT disable those psychic energy beams on Spacebar, while
+ *   still avoiding auto-firing finite outfit-ammo missiles or bay launches.
+ */
+export function shouldFireWithPrimaryTrigger(
+    weapon: WeaponData,
+    hasPrimaryWeapon: boolean,
+    isVellosHull: boolean,
+): boolean {
+    if (weapon.fireGroup === 'primary') {
+        return true;
+    }
+    if (weapon.fireGroup !== 'secondary' || weapon.type === 'BayWeaponData') {
+        return false;
+    }
+    if (!hasPrimaryWeapon) {
+        return true;
+    }
+    return isVellosHull
+        && Array.isArray(weapon.ammoType)
+        && weapon.ammoType[0] === 'energy';
+}
+
 const ControlPlayerWeapons = new System({
     name: 'ControlPlayerWeapons',
     events: [ControlStateEvent],
     args: [ControlStateEvent, WeaponsStateComponent, WeaponsComponent,
         ActiveSecondaryWeapon, Emit, GameDataResource,
         Optional(DestructionStartedComponent), Optional(ArmorComponent),
-        PlayerShipSelector] as const,
+        Optional(ShipComponent), PlayerShipSelector] as const,
     step(controlState, weaponsState, weaponsLocalState, activeSecondary, emit,
-        gameData, destructionStarted, armor) {
+        gameData, destructionStarted, armor, ship) {
         if (destructionStarted !== undefined || armor && armor.current <= 0) {
             clearWeaponFiringState(weaponsState, weaponsLocalState);
             return;
@@ -1130,8 +1163,9 @@ const ControlPlayerWeapons = new System({
         // TODO: Store this somewhere?
         const secondaryWeapons = [
             undefined, // for when no weapon is selected
-            ...[...weaponsState].filter(([id]) => {
-                return gameData.data.Weapon.getCached(id)?.fireGroup === 'secondary';
+            ...[...weaponsState].filter(([id, state]) => {
+                return state.count > 0
+                    && gameData.data.Weapon.getCached(id)?.fireGroup === 'secondary';
             }).map(([id]) => id)
         ];
 
@@ -1166,36 +1200,36 @@ const ControlPlayerWeapons = new System({
             secondary = weaponsState.get(activeSecondary.secondary);
         }
 
+        const firingSecondary = Boolean(controlState.get('fireSecondary'));
         if (secondary && activeSecondary.secondary) {
             applyWeaponTrigger(secondary,
                 weaponsLocalState.get(activeSecondary.secondary),
-                Boolean(controlState.get('fireSecondary')));
+                firingSecondary);
         }
 
         const firing = Boolean(controlState.get('firePrimary'));
         let hasPrimaryWeapon = false;
-        for (const [id] of weaponsState) {
-            if (gameData.data.Weapon.getCached(id)?.fireGroup === 'primary') {
+        for (const [id, state] of weaponsState) {
+            if (state.count > 0
+                && gameData.data.Weapon.getCached(id)?.fireGroup === 'primary') {
                 hasPrimaryWeapon = true;
                 break;
             }
         }
+        const isVellosHull = isVellosHullId(ship?.id);
         for (const [id, weaponState] of weaponsState) {
+            if (weaponState.count <= 0) {
+                continue;
+            }
             const weap = gameData.data.Weapon.getCached(id);
             if (!weap) {
                 continue;
             }
-            // Vell-os hulls (Dart, Arrow, Javelin) have no primary-grouped
-            // weapons in retail data; their psychic beams are all secondary.
-            // When a ship has no primary weapons at all, Spacebar fires its
-            // non-bay offensive weapons directly.
-            const isPrimaryOrFallback = weap.fireGroup === 'primary'
-                || (!hasPrimaryWeapon
-                    && weap.fireGroup === 'secondary'
-                    && weap.type !== 'BayWeaponData');
-            if (isPrimaryOrFallback) {
+            if (shouldFireWithPrimaryTrigger(weap, hasPrimaryWeapon, isVellosHull)) {
+                const triggeredBySecondary = firingSecondary
+                    && activeSecondary.secondary === id;
                 applyWeaponTrigger(weaponState,
-                    weaponsLocalState.get(id), firing);
+                    weaponsLocalState.get(id), firing || triggeredBySecondary);
             }
         }
     }

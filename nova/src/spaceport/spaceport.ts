@@ -27,12 +27,11 @@ import {
     refuelsOnLanding,
 } from '../nova_plugin/fuel';
 import {
+    rebuildShipOutfitComponents,
     ShipDataComponent,
-    ShipPhysicsComponent,
 } from '../nova_plugin/ship_plugin';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { ClientSystemPlugin } from '../nova_plugin/client_system_plugin';
-import { WeaponsStateComponent } from '../nova_plugin/weapons_state';
 import {
     FireIntentComponent,
     FireLogComponent,
@@ -253,10 +252,7 @@ export class Spaceport extends Menu<Entity> {
                     this.input.components.set(
                         PlayerStateComponent, playerState);
                 }
-                // Delete these so they are re-created with the new outfits.
-                // TODO: Find a better way to do this.
-                this.input.components.delete(WeaponsStateComponent);
-                this.input.components.delete(ShipPhysicsComponent);
+                await rebuildShipOutfitComponents(this.input, newOutfits, gameData);
             } catch (error) {
                 reportDialogFailure('outfitter', error);
             } finally {

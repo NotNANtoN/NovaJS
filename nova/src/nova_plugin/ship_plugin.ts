@@ -1,10 +1,12 @@
 import * as t from 'io-ts';
+import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { ShipData, ShipPhysics } from "novadatainterface/ShipData";
 import { GetEntity } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
+import { Entity } from 'nova_ecs/entity';
 import { StepEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
@@ -14,12 +16,14 @@ import { ChangeEvents, Provide } from 'nova_ecs/provide';
 import { ProvideAsync } from "nova_ecs/provide_async";
 import { AnimationComponent } from './animation_plugin';
 import { CollisionVulnerabilityComponent } from './collision_interaction';
+import { WeaponsComponent } from './fire_weapon_plugin';
 import { GameDataResource } from './game_data_resource';
 import { ArmorComponent, IonizationColorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
-import { applyOutfitPhysics, OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
+import { applyOutfitPhysics, loadOutfitWeapons, OutfitsState, OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { Stat } from './stat';
 import { TargetComponent } from './target_component';
+import { WeaponsStateComponent } from './weapons_state';
 import { System } from 'nova_ecs/system';
 import { PLANET_BUSTER, shipHitLayer } from './hit_types';
 
@@ -102,6 +106,95 @@ export const ShipPhysicsProvider = ProvideAsync({
     }
 });
 
+function buildShieldStat(physics: ShipPhysics, shield?: Stat): Stat {
+    return new Stat({
+        current: shield ? Math.min(physics.shield, Math.max(0, shield.current)) : physics.shield,
+        max: physics.shield,
+        min: 0,
+        recharge: physics.shieldRecharge,
+    });
+}
+
+function buildArmorStat(physics: ShipPhysics, armor?: Stat): Stat {
+    return new Stat({
+        current: armor ? Math.min(physics.armor, Math.max(0, armor.current)) : physics.armor,
+        max: physics.armor,
+        min: 0,
+        recharge: physics.armorRecharge,
+    });
+}
+
+function buildIonizationStat(physics: ShipPhysics, ionization?: Stat): Stat {
+    return new Stat({
+        current: ionization ? Math.min(physics.ionization, Math.max(0, ionization.current)) : 0,
+        max: physics.ionization,
+        min: 0,
+        recharge: -physics.deionize,
+    });
+}
+
+/**
+ * Rebuilds outfit-derived components (`WeaponsStateComponent`,
+ * `ShipPhysicsComponent`, `MovementPhysicsComponent`, `ShieldComponent`,
+ * `ArmorComponent`, `IonizationComponent`) directly on a docked ship entity
+ * so that taking off immediately has warmed weapon data and up-to-date
+ * weapons, physics, and stat caps on Tick 0 instead of bypassing provider
+ * change events or leaving the ship unarmed while async providers catch up.
+ */
+export async function rebuildShipOutfitComponents(
+    ship: Entity,
+    outfits: OutfitsState,
+    gameData: GameDataInterface,
+): Promise<void> {
+    try {
+        const weaponsState = await loadOutfitWeapons(outfits, gameData);
+        ship.components.set(WeaponsStateComponent, weaponsState);
+        const weaponsLocal = ship.components.get(WeaponsComponent);
+        if (weaponsLocal) {
+            for (const id of [...weaponsLocal.keys()]) {
+                if (!weaponsState.has(id)) {
+                    weaponsLocal.delete(id);
+                }
+            }
+        }
+    } catch {
+        ship.components.delete(WeaponsStateComponent);
+    }
+
+    const shipData = ship.components.get(ShipDataComponent);
+    if (!shipData) {
+        ship.components.delete(ShipPhysicsComponent);
+        return;
+    }
+    try {
+        const loadedOutfits = await Promise.all(
+            [...outfits].map(async ([id, { count }]) =>
+                [await gameData.data.Outfit.get(id), count] as const
+            ),
+        );
+        const nextPhysics = applyOutfitPhysics({ ...shipData.physics }, loadedOutfits);
+        ship.components.set(ShipPhysicsComponent, nextPhysics);
+        ship.components.set(
+            MovementPhysicsComponent,
+            getShipMovementPhysics(nextPhysics, ship.components.has(PlayerShipSelector)),
+        );
+        ship.components.set(
+            ShieldComponent,
+            buildShieldStat(nextPhysics, ship.components.get(ShieldComponent)),
+        );
+        ship.components.set(
+            ArmorComponent,
+            buildArmorStat(nextPhysics, ship.components.get(ArmorComponent)),
+        );
+        ship.components.set(
+            IonizationComponent,
+            buildIonizationStat(nextPhysics, ship.components.get(IonizationComponent)),
+        );
+    } catch {
+        ship.components.delete(ShipPhysicsComponent);
+    }
+}
+
 /**
  * Nova gives the player ship a hidden 25% acceleration and turn-rate bonus
  * outside strict mode. NovaJS currently has no strict-mode setting, so the
@@ -170,14 +263,7 @@ const ShipShieldProvider = Provide({
     provided: ShieldComponent,
     update: [ShipPhysicsComponent],
     args: [ShipPhysicsComponent, Optional(ShieldComponent)] as const,
-    factory(physics, shield) {
-        return new Stat({
-            current: shield ? Math.min(physics.shield, Math.max(0, shield.current)) : physics.shield,
-            max: physics.shield,
-            min: 0,
-            recharge: physics.shieldRecharge,
-        });
-    }
+    factory: buildShieldStat,
 });
 
 const ShipArmorProvider = Provide({
@@ -185,14 +271,7 @@ const ShipArmorProvider = Provide({
     provided: ArmorComponent,
     update: [ShipPhysicsComponent],
     args: [ShipPhysicsComponent, Optional(ArmorComponent)] as const,
-    factory(physics, armor) {
-        return new Stat({
-            current: armor ? Math.min(physics.armor, Math.max(0, armor.current)) : physics.armor,
-            max: physics.armor,
-            min: 0,
-            recharge: physics.armorRecharge,
-        });
-    }
+    factory: buildArmorStat,
 });
 
 const ShipIonizationProvider = Provide({
@@ -200,14 +279,7 @@ const ShipIonizationProvider = Provide({
     provided: IonizationComponent,
     update: [ShipPhysicsComponent],
     args: [ShipPhysicsComponent, Optional(IonizationComponent)] as const,
-    factory(physics, ionization) {
-        return new Stat({
-            current: ionization ? Math.min(physics.ionization, Math.max(0, ionization.current)) : 0,
-            max: physics.ionization,
-            min: 0,
-            recharge: -physics.deionize,
-        });
-    }
+    factory: buildIonizationStat,
 });
 
 const ShipIonizationColorProvider = Provide({
