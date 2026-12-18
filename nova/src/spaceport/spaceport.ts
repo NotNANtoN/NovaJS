@@ -40,7 +40,14 @@ import {
 } from '../nova_plugin/fire_sync';
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
 import { isConquestMode } from '../nova_plugin/conquest_config';
-import { claimCompletedConquestContracts } from '../nova_plugin/conquest_contracts';
+import {
+    ConquestAutoSellReport,
+    formatConquestAutoSellReceipt,
+} from '../nova_plugin/conquest_cargo';
+import {
+    claimCompletedConquestContracts,
+    ConquestContractCompletion,
+} from '../nova_plugin/conquest_contracts';
 import { cloneValue } from 'nova_ecs/patch';
 import { Button } from './button';
 import {
@@ -109,6 +116,9 @@ export function isSpaceportServiceAvailable(
     tradeCenterAvailable: boolean,
 ): boolean {
     if (service === 'tradeCenter') {
+        if (isConquestMode(playerState)) {
+            return false;
+        }
         return tradeCenterAvailable;
     }
     if (service === 'recharge') {
@@ -142,6 +152,8 @@ export class Spaceport extends Menu<Entity> {
     private readonly dialogContainers = new Set<PIXI.Container>();
     private data?: PlanetData;
     private combatBusy = false;
+    private pendingAutoSellReport?: ConquestAutoSellReport;
+    private pendingContractCompletions?: ConquestContractCompletion[];
     private readonly id: string;
     private serviceButtons?: Record<SpaceportService, Button>;
     private missionNotice = new PIXI.Text({
@@ -417,7 +429,8 @@ export class Spaceport extends Menu<Entity> {
         };
         const showTradeCenter = async () => {
             if (this.combatBusy) return;
-            if (!this.data || !this.tradeCenterAvailable) {
+            const playerState = this.input?.components.get(PlayerStateComponent);
+            if (!this.data || !this.tradeCenterAvailable || isConquestMode(playerState)) {
                 return;
             }
             this.controls.unbind();
@@ -790,6 +803,8 @@ export class Spaceport extends Menu<Entity> {
     }
 
     async authorizeLanding(input: Entity): Promise<void> {
+        this.pendingAutoSellReport = undefined;
+        this.pendingContractCompletions = undefined;
         const combatState = input.components.get(PlayerStateComponent);
         if (combatState) {
             const planetData = this.data ?? await this.gameData.data.Planet?.get(this.id);
@@ -817,15 +832,20 @@ export class Spaceport extends Menu<Entity> {
             }
 
             const receipt = await combatShopTransaction(combatState, this.id, 'open');
+            this.pendingAutoSellReport = receipt.autoSellReport;
+            this.pendingContractCompletions = receipt.contractCompletions;
             const outfits = input.components.get(OutfitsStateComponent);
             for (const [id, count] of Object.entries(receipt.balance.ammo)) {
                 if (count === 0) outfits?.delete(id);
                 else outfits?.set(id, { count });
             }
+            this.onUpdateShip?.(input);
         }
     }
 
     cancelLandingPresentation(): void {
+        this.pendingAutoSellReport = undefined;
+        this.pendingContractCompletions = undefined;
         this.container.visible = false;
         this.suspendControls();
         for (const dialog of [this.outfitter, this.shipyard, this.missionBbs, this.bar,
@@ -861,20 +881,42 @@ export class Spaceport extends Menu<Entity> {
             this.controls.bind();
             this.missionNotice.text = '';
 
-            const allLandingNotices = [...landingNotices];
+            const allLandingNotices: MissionNotice[] = [...landingNotices];
+            const autoSellReport = this.pendingAutoSellReport;
+            const serverContracts = this.pendingContractCompletions ?? [];
+            this.pendingAutoSellReport = undefined;
+            this.pendingContractCompletions = undefined;
+
             const landedState = input.components.get(PlayerStateComponent);
             if (landedState && isConquestMode(landedState)) {
-                const { claimed, totalCredits, totalWarScore } = claimCompletedConquestContracts(landedState);
-                if (claimed.length > 0) {
-                    this.onUpdateShip?.(input);
-                    allLandingNotices.push({
-                        missionId: claimed[0]!.missionId,
-                        kind: 'success',
-                        text: claimed.map(c =>
-                            `🏆 ${c.title} complete — +${c.creditReward.toLocaleString()} cr & +${c.warScoreReward} War Score`
-                        ).join('\n') + `\n\nTotal payout: +${totalCredits.toLocaleString()} cr (+${totalWarScore} War Score)`,
+                if (
+                    autoSellReport
+                    && (autoSellReport.soldItems.length > 0 || autoSellReport.heldOriginItems.length > 0)
+                ) {
+                    allLandingNotices.unshift({
+                        missionId: 'conquest:auto-sell',
+                        kind: autoSellReport.totalCredits > 0 ? 'success' : 'failure',
+                        title: autoSellReport.totalCredits > 0 ? 'CARGO SOLD' : 'CARGO HELD',
+                        text: formatConquestAutoSellReceipt(autoSellReport, this.data?.name),
                     });
                 }
+
+                const { claimed, totalCredits, totalWarScore } = claimCompletedConquestContracts(landedState);
+                const allCompletedContracts = [...serverContracts, ...claimed];
+                if (allCompletedContracts.length > 0) {
+                    const combinedCredits = totalCredits + serverContracts.reduce((sum, c) => sum + c.creditReward, 0);
+                    const combinedWarScore = totalWarScore + serverContracts.reduce((sum, c) => sum + c.warScoreReward, 0);
+                    this.onUpdateShip?.(input);
+                    allLandingNotices.push({
+                        missionId: allCompletedContracts[0]!.missionId,
+                        kind: 'success',
+                        title: 'WAR CONTRACT COMPLETE',
+                        text: allCompletedContracts.map(c =>
+                            `🏆 ${c.title} complete — +${c.creditReward.toLocaleString()} cr & +${c.warScoreReward} War Score`
+                        ).join('\n') + `\n\nTotal payout: +${combinedCredits.toLocaleString()} cr (+${combinedWarScore} War Score)`,
+                    });
+                }
+                this.onUpdateShip?.(input);
             }
 
             if (allLandingNotices.length > 0) {
@@ -947,7 +989,13 @@ export class Spaceport extends Menu<Entity> {
         if (state?.combatResources) {
             this.combatBusy = true;
             try {
-                await combatShopTransaction(state, this.id, 'close');
+                await combatShopTransaction(
+                    state,
+                    this.id,
+                    'close',
+                    undefined,
+                    this.input.components.get(OutfitsStateComponent),
+                );
             } catch (error) {
                 console.warn('Departure rejected', error);
                 return;

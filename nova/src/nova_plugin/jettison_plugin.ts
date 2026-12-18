@@ -13,6 +13,7 @@ import {
     MultiplayerData,
     replicationPolicies,
 } from 'nova_ecs/plugins/multiplayer_plugin';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { System } from 'nova_ecs/system';
 import { v4 as uuid } from 'uuid';
 import { ControlStateEvent } from './control_state_event';
@@ -23,6 +24,8 @@ import { PlayerShipSelector } from './player_ship_plugin';
 import { PlayerStateComponent, releaseCargo } from './player_state';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { makeOre } from './asteroid_plugin';
+import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
+import { ServerReconciliationResource } from './server_reconciliation';
 
 export const JettisonRequest = t.type({
     sequence: t.number,
@@ -77,8 +80,10 @@ export const ServerJettisonSystem = new System({
         EntityBudgetResource,
         UUID,
         GetEntity,
+        Optional(ServerReconciliationResource),
+        Optional(TimeResource),
     ] as const,
-    step(request, playerState, movement, multiplayer, platform, entities, budget, playerUuid, entity) {
+    step(request, playerState, movement, multiplayer, platform, entities, budget, playerUuid, entity, reconciliation, time) {
         if (platform !== 'node' || multiplayer.owner === 'server') {
             return;
         }
@@ -87,11 +92,16 @@ export const ServerJettisonSystem = new System({
         if (!hold) {
             return;
         }
+        const originPlanetId = hold.originPlanetId;
+        const originSystemId = hold.originSystemId;
 
-        const removed = releaseCargo(playerState, hold.commodity, 1);
+        const removed = releaseCargo(playerState, hold.commodity, 1, false, originPlanetId ?? null);
         if (removed <= 0) {
             return;
         }
+        const authority = entity.components.get(CombatAuthorityComponent);
+        noteServerHolds(multiplayer.owner, playerState.holds, reconciliation, authority);
+        authority?.project(entity);
 
         const backwards = movement.rotation.getUnitVector().scale(-45);
         const dropPos = new Position(
@@ -99,7 +109,17 @@ export const ServerJettisonSystem = new System({
             movement.position.y + backwards.y,
         );
 
-        const ore = makeOre('nova:128', hold.commodity, removed, dropPos);
+        const ore = makeOre(
+            'nova:128',
+            hold.commodity,
+            removed,
+            dropPos,
+            undefined,
+            time?.time,
+            undefined,
+            originPlanetId,
+            originSystemId,
+        );
         ore.components.set(MultiplayerData, { owner: 'server' });
         if (reserveEntity(budget, ore, 'asteroid')) {
             entities.set(uuid(), ore);

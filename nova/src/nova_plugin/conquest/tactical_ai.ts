@@ -36,7 +36,6 @@ import {
     ConquestSectorOwner,
     conquestFactionFromGovt,
     conquestNextHopToward,
-    conquestOreCreditValue,
     conquestRaidDestination,
     estimateHullCombatTier,
     evaluateShipCombatPower,
@@ -45,6 +44,7 @@ import {
     pickConquestArchetype,
     shouldBotRetreat,
 } from '../conquest_config';
+import { conquestOreCreditValue } from '../conquest_cargo';
 import { CONQUEST_SECTOR_CAPTURE_RADIUS } from '../conquest_match';
 import {
     CONQUEST_TACTICAL_REASSESS_MS,
@@ -400,6 +400,17 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         if (distSq <= 34 * 34) {
                             botState.gatheredCredits += conquestOreCreditValue(
                                 ore.commodity, ore.tons, botState.tier >= 2);
+                            const cargo = botState.carriedCargo ?? [];
+                            const existingCargo = cargo.find(c => c.commodity === ore.commodity);
+                            if (existingCargo) {
+                                existingCargo.tons = Math.min(20, existingCargo.tons + Math.max(1, Math.floor(ore.tons)));
+                            } else if (cargo.length < 4) {
+                                cargo.push({
+                                    commodity: ore.commodity,
+                                    tons: Math.min(20, Math.max(1, Math.floor(ore.tons))),
+                                });
+                            }
+                            botState.carriedCargo = cargo;
                             entities.delete(oreUuid);
                             continue;
                         }

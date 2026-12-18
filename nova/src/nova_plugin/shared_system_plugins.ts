@@ -46,6 +46,7 @@ import { MissionPlugin } from "./mission_plugin";
 import { MissionShipsPlugin } from "./mission_ship_plugin";
 import { OutfitPlugin } from "./outfit_plugin";
 import { PlanetPlugin } from "./planet_plugin";
+import { PlanetaryHarvestPlugin } from "./planetary_harvest_plugin";
 import { PlatformPlugin } from "./platform_plugin";
 import { PlayerStatePlugin } from "./player_state";
 import { ProjectilePlugin } from "./projectile_plugin";
@@ -148,6 +149,7 @@ export const SHARED_INTERACTION_SYSTEM_PLUGINS: readonly Plugin[] = [
     DominationPlugin,
     EscortPlugin,
     AsteroidPlugin,
+    PlanetaryHarvestPlugin,
     LegalRecordPlugin,
     IonizedPlugin,
     BlastPlugin,

@@ -1,0 +1,532 @@
+import * as t from 'io-ts';
+import { Emit, GetEntity, UUID } from 'nova_ecs/arg_types';
+import { Component } from 'nova_ecs/component';
+import { DeleteEvent } from 'nova_ecs/events';
+import { Optional } from 'nova_ecs/optional';
+import { Plugin } from 'nova_ecs/plugin';
+import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
+import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import {
+    excludeFromStateHash,
+    MultiplayerData,
+    replicationPolicies,
+} from 'nova_ecs/plugins/multiplayer_plugin';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
+import { Query } from 'nova_ecs/query';
+import { Resource } from 'nova_ecs/resource';
+import { System } from 'nova_ecs/system';
+import { sameResourceId } from '../common/resource_id';
+import { BoardingNoticeComponent } from './boarding_notice';
+import { CloakStateComponent } from './cloaking_plugin';
+import { HitboxHullComponent, Hull } from './collisions_plugin';
+import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
+import {
+    ConquestCargoRarityCodec,
+    ConquestCommoditySpec,
+    planetaryHarvestYieldForPlanet,
+} from './conquest_cargo';
+import { isConquestMode } from './conquest_config';
+import { wrappedDelta } from './conquest/runtime';
+import { ControlStateEvent } from './control_state_event';
+import { AppliedDamageEvent } from './damage_events';
+import { PlayerDeathComponent } from './death_plugin';
+import { DestructionStartedComponent } from './destruction_state';
+import { ArmorComponent } from './health_plugin';
+import { JumpStateComponent } from './jump_plugin';
+import { OutfitsState, OutfitsStateComponent } from './outfit_plugin';
+import { PlanetComponent, PlanetDataComponent, PlanetType } from './planet_plugin';
+import { PlatformResource } from './platform_plugin';
+import { PlayerShipSelector } from './player_ship_plugin';
+import {
+    allocateCargo,
+    getFreeSpace,
+    PlayerState,
+    PlayerStateComponent,
+} from './player_state';
+import { ServerReconciliationResource } from './server_reconciliation';
+import { SoundEvent } from './sound_event';
+import { isStellarTargetable } from './stellar_visibility';
+import { SystemIdResource } from './system_id_resource';
+
+/** Orbital harvest range margin beyond a planet's radius, in engine units. */
+export const HARVEST_ORBIT_MARGIN = 220;
+/** Default planet radius when no HitboxHullComponent is available. */
+export const DEFAULT_PLANET_RADIUS = 80;
+/** Maximum ship speed (engine units/sec) allowed while harvesting a planet. */
+export const HARVEST_MAX_SPEED = 120;
+/** Base milliseconds required to extract 1 ton of planetary specialty cargo. */
+export const HARVEST_BASE_INTERVAL_MS = 500;
+/** Minimum milliseconds per ton after stacking mining upgrades. */
+export const HARVEST_MIN_INTERVAL_MS = 220;
+/** Damage threshold that interrupts active planetary extraction. */
+export const HARVEST_INTERRUPT_SHIELD_DAMAGE = 15;
+
+export const HarvestRequestCodec = t.type({
+    active: t.boolean,
+    planetId: t.string,
+    sequence: t.number,
+});
+export type HarvestRequest = t.TypeOf<typeof HarvestRequestCodec>;
+export const HarvestRequestComponent =
+    new Component<HarvestRequest>('HarvestRequestComponent');
+
+replicationPolicies.register(HarvestRequestComponent, {
+    codec: HarvestRequestCodec,
+    authority: 'owning-client',
+});
+excludeFromStateHash(HarvestRequestComponent.name);
+
+export const HarvestBeamStateCodec = t.type({
+    active: t.boolean,
+    planetId: t.string,
+    planetUuid: t.string,
+    commodity: t.string,
+    rarity: ConquestCargoRarityCodec,
+    progress: t.number,
+});
+export type HarvestBeamState = t.TypeOf<typeof HarvestBeamStateCodec>;
+export const HarvestBeamStateComponent =
+    new Component<HarvestBeamState>('HarvestBeamStateComponent');
+
+replicationPolicies.register(HarvestBeamStateComponent, {
+    codec: HarvestBeamStateCodec,
+    authority: 'server',
+});
+excludeFromStateHash(HarvestBeamStateComponent.name);
+
+export interface HarvestPlanetCandidate {
+    uuid: string;
+    planet: PlanetType;
+    planetName: string;
+    planetRadius: number;
+    distance: number;
+    spec: ConquestCommoditySpec;
+}
+
+export function estimatePlanetRadius(hull?: Hull): number {
+    if (hull) {
+        const bbox = hull.bbox;
+        const halfW = (bbox.maxX - bbox.minX) * 0.5;
+        const halfH = (bbox.maxY - bbox.minY) * 0.5;
+        if (
+            Number.isFinite(halfW)
+            && Number.isFinite(halfH)
+            && halfW >= 0
+            && halfH >= 0
+            && (halfW > 0 || halfH > 0)
+        ) {
+            return Math.max(40, Math.min(220, Math.round((halfW + halfH) * 0.5)));
+        }
+    }
+    return DEFAULT_PLANET_RADIUS;
+}
+
+export function harvestIntervalMs(outfits?: OutfitsState): number {
+    let interval = HARVEST_BASE_INTERVAL_MS;
+    if (outfits) {
+        if ((outfits.get('conquest:mining_tractor')?.count ?? 0) > 0) {
+            interval *= 0.75;
+        }
+        if ((outfits.get('conquest:seismic_drill')?.count ?? 0) > 0) {
+            interval *= 0.70;
+        }
+    }
+    return Math.max(HARVEST_MIN_INTERVAL_MS, Math.round(interval));
+}
+
+export const HarvestPlanetsQuery = new Query([
+    UUID,
+    PlanetComponent,
+    MovementStateComponent,
+    Optional(PlanetDataComponent),
+    Optional(HitboxHullComponent),
+] as const, 'HarvestPlanets');
+
+type HarvestPlanetRow = readonly [
+    string,
+    PlanetType,
+    { position: { x: number; y: number } },
+    { name?: string } | undefined,
+    Hull | undefined,
+];
+
+export function findHarvestablePlanet(
+    shipPosition: { x: number; y: number },
+    planets: readonly HarvestPlanetRow[],
+    playerState: PlayerState | undefined,
+    systemId: string | undefined,
+    requestedPlanetId?: string,
+): HarvestPlanetCandidate | undefined {
+    let best: HarvestPlanetCandidate | undefined;
+    for (let i = 0; i < planets.length; i++) {
+        const [planetUuid, planet, planetMov, planetData, hull] = planets[i]!;
+        if (playerState && !isStellarTargetable(playerState, planet.id)) {
+            continue;
+        }
+        if (requestedPlanetId && !sameResourceId(planet.id, requestedPlanetId)) {
+            continue;
+        }
+        const planetRadius = estimatePlanetRadius(hull);
+        const maxRange = planetRadius + HARVEST_ORBIT_MARGIN;
+        const dx = wrappedDelta(planetMov.position.x, shipPosition.x);
+        const dy = wrappedDelta(planetMov.position.y, shipPosition.y);
+        const distance = Math.hypot(dx, dy);
+        if (distance > maxRange) {
+            continue;
+        }
+        if (!best || distance < best.distance) {
+            const planetName = planet.name ?? planetData?.name ?? planet.id;
+            best = {
+                uuid: planetUuid,
+                planet,
+                planetName,
+                planetRadius,
+                distance,
+                spec: planetaryHarvestYieldForPlanet(planet.id, systemId, planetName),
+            };
+        }
+    }
+    return best;
+}
+
+interface PlanetaryHarvestRuntimeState {
+    readonly accumMsByShip: Map<string, number>;
+    readonly haltedSequenceByShip: Map<string, number>;
+}
+
+const PlanetaryHarvestRuntimeResource =
+    new Resource<PlanetaryHarvestRuntimeState>('PlanetaryHarvestRuntime');
+
+export const PlayerHarvestInputSystem = new System({
+    name: 'PlayerHarvestInput',
+    events: [ControlStateEvent],
+    args: [
+        ControlStateEvent,
+        PlayerShipSelector,
+        MovementStateComponent,
+        Optional(PlayerStateComponent),
+        Optional(HarvestRequestComponent),
+        Optional(HarvestBeamStateComponent),
+        Optional(CloakStateComponent),
+        Optional(JumpStateComponent),
+        HarvestPlanetsQuery,
+        PlatformResource,
+        GetEntity,
+        Optional(SystemIdResource),
+    ] as const,
+    step(
+        controlState,
+        _player,
+        movement,
+        playerState,
+        request,
+        beamState,
+        cloak,
+        jump,
+        planets,
+        platform,
+        entity,
+        systemId,
+    ) {
+        if (platform !== 'browser' || controlState.get('harvest') !== 'start') {
+            return;
+        }
+        if (!playerState || !isConquestMode(playerState)) {
+            return;
+        }
+        const nextSequence = (request?.sequence ?? 0) + 1;
+        // Toggle off only when an active harvest beam is running so a server-side
+        // halt (damage/speed/range/full-hold) never forces a double-tap of G.
+        if (beamState?.active) {
+            entity.components.set(HarvestRequestComponent, {
+                active: false,
+                planetId: '',
+                sequence: nextSequence,
+            });
+            return;
+        }
+        if (cloak?.cloaked) {
+            entity.components.set(BoardingNoticeComponent, {
+                text: 'Decloak before engaging orbital harvester.',
+            });
+            return;
+        }
+        if (jump) {
+            entity.components.set(BoardingNoticeComponent, {
+                text: 'Cannot harvest while in hyperspace.',
+            });
+            return;
+        }
+
+        const candidate = findHarvestablePlanet(
+            movement.position,
+            planets,
+            playerState,
+            systemId,
+        );
+        if (!candidate) {
+            entity.components.set(BoardingNoticeComponent, {
+                text: 'Move within orbital range of a planet to harvest resources.',
+            });
+            return;
+        }
+        const speed = Math.hypot(movement.velocity.x, movement.velocity.y);
+        if (speed >= HARVEST_MAX_SPEED) {
+            entity.components.set(BoardingNoticeComponent, {
+                text: `Slow down (< ${HARVEST_MAX_SPEED} u/s) to harvest ${candidate.spec.name}.`,
+            });
+            return;
+        }
+        if (getFreeSpace(playerState) <= 0) {
+            entity.components.set(BoardingNoticeComponent, {
+                text: 'Cargo hold full — land at a planet to sell',
+            });
+            return;
+        }
+        entity.components.set(HarvestRequestComponent, {
+            active: true,
+            planetId: candidate.planet.id,
+            sequence: nextSequence,
+        });
+    },
+});
+
+export const PlanetaryHarvestInterruptSystem = new System({
+    name: 'PlanetaryHarvestInterrupt',
+    events: [AppliedDamageEvent],
+    args: [
+        AppliedDamageEvent,
+        HarvestBeamStateComponent,
+        Optional(HarvestRequestComponent),
+        UUID,
+        GetEntity,
+        PlatformResource,
+        PlanetaryHarvestRuntimeResource,
+    ] as const,
+    step(applied, beamState, request, shipUuid, entity, platform, runtime) {
+        if (platform !== 'node' || !beamState.active) {
+            return;
+        }
+        if (applied.armor > 0 || applied.shield >= HARVEST_INTERRUPT_SHIELD_DAMAGE) {
+            runtime.accumMsByShip.delete(shipUuid);
+            if (request) {
+                runtime.haltedSequenceByShip.set(shipUuid, request.sequence);
+            }
+            entity.components.delete(HarvestBeamStateComponent);
+            entity.components.set(BoardingNoticeComponent, {
+                text: 'Orbital extraction interrupted by enemy fire!',
+            });
+        }
+    },
+});
+
+export const ServerPlanetaryHarvestSystem = new System({
+    name: 'ServerPlanetaryHarvest',
+    args: [
+        HarvestRequestComponent,
+        PlayerStateComponent,
+        MovementStateComponent,
+        MultiplayerData,
+        UUID,
+        GetEntity,
+        HarvestPlanetsQuery,
+        PlatformResource,
+        TimeResource,
+        Emit,
+        PlanetaryHarvestRuntimeResource,
+        Optional(SystemIdResource),
+        Optional(OutfitsStateComponent),
+        Optional(ArmorComponent),
+        Optional(DestructionStartedComponent),
+        Optional(PlayerDeathComponent),
+        Optional(CloakStateComponent),
+        Optional(JumpStateComponent),
+        Optional(ServerReconciliationResource),
+    ] as const,
+    step(
+        request,
+        playerState,
+        movement,
+        multiplayer,
+        shipUuid,
+        entity,
+        planets,
+        platform,
+        time,
+        emit,
+        runtime,
+        systemId,
+        outfits,
+        armor,
+        destructionStarted,
+        playerDeath,
+        cloak,
+        jump,
+        reconciliation,
+    ) {
+        if (platform !== 'node' || multiplayer.owner === 'server') {
+            return;
+        }
+
+        const stopHarvest = (haltCurrentSequence: boolean, notice?: string) => {
+            runtime.accumMsByShip.delete(shipUuid);
+            if (haltCurrentSequence) {
+                runtime.haltedSequenceByShip.set(shipUuid, request.sequence);
+            }
+            if (entity.components.has(HarvestBeamStateComponent)) {
+                entity.components.delete(HarvestBeamStateComponent);
+            }
+            if (notice) {
+                entity.components.set(BoardingNoticeComponent, { text: notice });
+            }
+        };
+
+        const authority = entity.components.get(CombatAuthorityComponent);
+        if (
+            !request.active
+            || !isConquestMode(playerState)
+            || destructionStarted
+            || playerDeath
+            || (armor && armor.current <= 0)
+            || cloak?.cloaked
+            || jump
+            || authority?.landed
+        ) {
+            if (!request.active) {
+                runtime.haltedSequenceByShip.delete(shipUuid);
+            }
+            const haltDueToState = Boolean(
+                request.active && (cloak?.cloaked || jump || authority?.landed),
+            );
+            stopHarvest(haltDueToState);
+            return;
+        }
+
+        if (runtime.haltedSequenceByShip.get(shipUuid) === request.sequence) {
+            stopHarvest(false);
+            return;
+        }
+
+        if (getFreeSpace(playerState) <= 0) {
+            stopHarvest(true, 'Cargo hold full — land at a planet to sell');
+            return;
+        }
+
+        const speed = Math.hypot(movement.velocity.x, movement.velocity.y);
+        if (speed >= HARVEST_MAX_SPEED) {
+            const wasActive = entity.components.get(HarvestBeamStateComponent)?.active;
+            stopHarvest(true, wasActive ? 'Orbital extraction stopped — speed too high.' : undefined);
+            return;
+        }
+
+        const candidate = findHarvestablePlanet(
+            movement.position,
+            planets,
+            playerState,
+            systemId,
+            request.planetId || undefined,
+        );
+        if (!candidate) {
+            const wasActive = entity.components.get(HarvestBeamStateComponent)?.active;
+            stopHarvest(true, wasActive ? 'Orbital extraction stopped — left planetary orbit.' : undefined);
+            return;
+        }
+
+        const interval = harvestIntervalMs(outfits);
+        const dtMs = Math.min(100, Math.max(0, time.delta_ms || 16));
+        let accum = (runtime.accumMsByShip.get(shipUuid) ?? 0) + dtMs;
+        let extracted = 0;
+
+        while (accum >= interval && getFreeSpace(playerState) > 0) {
+            accum -= interval;
+            const ok = allocateCargo(playerState, {
+                commodity: candidate.spec.name,
+                tons: 1,
+                isMissionCargo: false,
+                originPlanetId: candidate.planet.id,
+                ...(systemId ? { originSystemId: systemId } : {}),
+            });
+            if (!ok) {
+                break;
+            }
+            extracted++;
+        }
+
+        if (extracted > 0) {
+            noteServerHolds(multiplayer.owner, playerState.holds, reconciliation, authority);
+            authority?.project(entity);
+            SoundEvent.emit(emit, {
+                id: 'nova:150',
+                position: movement.position,
+            });
+            if (getFreeSpace(playerState) <= 0) {
+                stopHarvest(true, 'Cargo hold full — land at a planet to sell');
+                return;
+            }
+        }
+
+        runtime.accumMsByShip.set(shipUuid, accum);
+        const progress = Math.min(1, Math.max(0, Math.round((accum / interval) * 20) / 20));
+        const existing = entity.components.get(HarvestBeamStateComponent);
+        if (
+            !existing
+            || !existing.active
+            || existing.planetId !== candidate.planet.id
+            || existing.planetUuid !== candidate.uuid
+            || existing.commodity !== candidate.spec.name
+            || existing.rarity !== candidate.spec.rarity
+            || existing.progress !== progress
+        ) {
+            entity.components.set(HarvestBeamStateComponent, {
+                active: true,
+                planetId: candidate.planet.id,
+                planetUuid: candidate.uuid,
+                commodity: candidate.spec.name,
+                rarity: candidate.spec.rarity,
+                progress,
+            });
+        }
+    },
+});
+
+const PlanetaryHarvestCleanupSystem = new System({
+    name: 'PlanetaryHarvestCleanup',
+    events: [DeleteEvent],
+    args: [UUID, PlanetaryHarvestRuntimeResource] as const,
+    step(entityUuid, runtime) {
+        runtime.accumMsByShip.delete(entityUuid);
+        runtime.haltedSequenceByShip.delete(entityUuid);
+    },
+});
+
+export const PlanetaryHarvestPlugin: Plugin = {
+    name: 'PlanetaryHarvestPlugin',
+    build(world) {
+        world.resources.set(PlanetaryHarvestRuntimeResource, {
+            accumMsByShip: new Map(),
+            haltedSequenceByShip: new Map(),
+        });
+        world.addComponent(HarvestRequestComponent);
+        world.addComponent(HarvestBeamStateComponent);
+        const deltaMaker = world.resources.get(DeltaResource);
+        if (deltaMaker) {
+            deltaMaker.addComponent(HarvestRequestComponent, {
+                componentType: HarvestRequestCodec,
+            });
+            deltaMaker.addComponent(HarvestBeamStateComponent, {
+                componentType: HarvestBeamStateCodec,
+            });
+        }
+        world.addSystem(PlayerHarvestInputSystem);
+        world.addSystem(PlanetaryHarvestInterruptSystem);
+        world.addSystem(ServerPlanetaryHarvestSystem);
+        world.addSystem(PlanetaryHarvestCleanupSystem);
+    },
+    remove(world) {
+        world.removeSystem(PlayerHarvestInputSystem);
+        world.removeSystem(PlanetaryHarvestInterruptSystem);
+        world.removeSystem(ServerPlanetaryHarvestSystem);
+        world.removeSystem(PlanetaryHarvestCleanupSystem);
+        world.resources.delete(PlanetaryHarvestRuntimeResource);
+    },
+};

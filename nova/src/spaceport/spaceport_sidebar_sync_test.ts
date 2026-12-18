@@ -360,4 +360,71 @@ describe('spaceport sidebar status bar synchronization', () => {
 
         expect(presentedLocations).toContain(MissionOfferLocation.Trading);
     });
+
+    it('pops CARGO SOLD landing receipt in Conquest mode, updates status bar immediately, and blocks Trade Center hotkey', async () => {
+        spyOn(Spaceport.prototype, 'build').and.returnValue(Promise.resolve());
+        const planet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            canLand: true,
+            inhabited: true,
+            flags: 0x0000_0001,
+        };
+        gameData.data.Planet.map.set('nova:128', planet);
+
+        const spaceport = new Spaceport(gameData as any, planet, controlEvents);
+        (spaceport as any).data = planet;
+        (spaceport as any).tradeCenterAvailable = true;
+
+        const conquestState = createInitialPlayerState();
+        conquestState.gameMode = 'conquest';
+        conquestState.credits = 23_800;
+        conquestState.holds = [
+            { commodity: 'Water Ice', tons: 4, isMissionCargo: false, originPlanetId: 'nova:128' },
+        ];
+        const ship = new Entity()
+            .addComponent(PlayerStateComponent, conquestState)
+            .addComponent(ShipDataComponent, getDefaultShipData());
+
+        const onUpdateSpy = jasmine.createSpy('onUpdateShip');
+        spaceport.onUpdateShip = onUpdateSpy;
+
+        // Simulate server auto-sell report attached during authorizeLanding
+        (spaceport as any).pendingAutoSellReport = {
+            landedPlanetId: 'nova:128',
+            soldItems: [
+                { commodity: 'Rare Crystals', tons: 3, credits: 13_800, rarity: 'rare' },
+            ],
+            heldOriginItems: [
+                { commodity: 'Water Ice', tons: 4, originPlanetId: 'nova:128' },
+            ],
+            totalTonsSold: 3,
+            totalCredits: 13_800,
+        };
+
+        const shownNotices: Array<{ title?: string; text: string }> = [];
+        spyOn((spaceport as any).landingNoticeDialog, 'show').and.callFake(
+            async (notice: { title?: string; text: string }) => {
+                shownNotices.push(notice);
+            },
+        );
+
+        const tradeCenterShowSpy = spyOn((spaceport as any).tradeCenter, 'show')
+            .and.returnValue(Promise.resolve(ship));
+
+        setTimeout(() => {
+            void (spaceport as any).controls.controls.tradeCenter();
+            (spaceport as any).done();
+        }, 10);
+
+        await spaceport.show(ship, [], true);
+
+        expect(onUpdateSpy).toHaveBeenCalledWith(ship);
+        expect(shownNotices.length).toBe(1);
+        expect(shownNotices[0]!.title).toBe('CARGO SOLD');
+        expect(shownNotices[0]!.text).toContain('Rare Crystals');
+        expect(shownNotices[0]!.text).toContain('cannot sell at origin planet');
+        expect(tradeCenterShowSpy).not.toHaveBeenCalled();
+    });
 });

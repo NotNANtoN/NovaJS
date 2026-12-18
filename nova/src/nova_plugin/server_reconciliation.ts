@@ -1,6 +1,6 @@
 import { Resource } from 'nova_ecs/resource';
 import { resourceId, sameResourceId } from '../common/resource_id';
-import { hasMissionBit, type PlayerState, setMissionBit, withComputedFreeSpace } from './player_state';
+import { type CargoHold, hasMissionBit, type PlayerState, setMissionBit, withComputedFreeSpace } from './player_state';
 
 export interface RevisionCommitter {
     readonly retired: boolean;
@@ -16,6 +16,42 @@ type PendingBit = { value: boolean; revision?: number };
 type PendingStellar =
     | { destroyed: true; regenAt?: number; revision?: number }
     | { destroyed: false; revision?: number };
+type PendingHolds = { holds: CargoHold[]; revision?: number };
+
+export function cloneCargoHolds(holds: readonly CargoHold[]): CargoHold[] {
+    return holds.map(hold => ({
+        commodity: hold.commodity,
+        tons: hold.tons,
+        isMissionCargo: hold.isMissionCargo,
+        ...(hold.originPlanetId !== undefined ? { originPlanetId: hold.originPlanetId } : {}),
+        ...(hold.originSystemId !== undefined ? { originSystemId: hold.originSystemId } : {}),
+    }));
+}
+
+export function cargoHoldsEqual(
+    a: readonly CargoHold[] | undefined,
+    b: readonly CargoHold[] | undefined,
+): boolean {
+    const left = a ?? [];
+    const right = b ?? [];
+    if (left.length !== right.length) {
+        return false;
+    }
+    for (let i = 0; i < left.length; i++) {
+        const l = left[i]!;
+        const r = right[i]!;
+        if (
+            l.commodity !== r.commodity
+            || l.tons !== r.tons
+            || l.isMissionCargo !== r.isMissionCargo
+            || (l.originPlanetId ?? undefined) !== (r.originPlanetId ?? undefined)
+            || (l.originSystemId ?? undefined) !== (r.originSystemId ?? undefined)
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
 
 function commitRevision(authority: RevisionCommitter | undefined): number | undefined {
     if (!authority || authority.retired) return undefined;
@@ -88,11 +124,17 @@ function mergeShipGoalProgress(owner: ShipGoalProgress | undefined,
 export class ServerReconciliationStore {
     private readonly serverMissionBits = new Map<string, Map<number, PendingBit>>();
     private readonly serverStellars = new Map<string, Map<string, PendingStellar>>();
+    private readonly serverHolds = new Map<string, PendingHolds>();
     private readonly playerStateEchoes = new Set<string>();
 
-    /** True once after an owner write had server mission progress merged in. */
+    /** True once after an owner write had server progress/holds merged in. */
     takePlayerStateEcho(owner: string): boolean {
         return this.playerStateEchoes.delete(owner);
+    }
+
+    /** Request an immediate server echo of PlayerState back to the owner. */
+    requestPlayerStateEcho(owner: string): void {
+        this.playerStateEchoes.add(owner);
     }
 
     /** Clear pending server-authored reconciliation state (for one owner, or all). */
@@ -100,12 +142,28 @@ export class ServerReconciliationStore {
         if (owner === undefined) {
             this.serverMissionBits.clear();
             this.serverStellars.clear();
+            this.serverHolds.clear();
             this.playerStateEchoes.clear();
             return;
         }
         this.serverMissionBits.delete(owner);
         this.serverStellars.delete(owner);
+        this.serverHolds.delete(owner);
         this.playerStateEchoes.delete(owner);
+    }
+
+    /**
+     * Remember server-authored cargo hold mutations (ore scooping, planetary
+     * harvesting, death spills, landing auto-sell) until the owner has seen them.
+     */
+    recordServerHolds(
+        owner: string,
+        authority: RevisionCommitter | undefined,
+        holds: readonly CargoHold[],
+        existingRevision?: number,
+    ): void {
+        const revision = existingRevision ?? commitRevision(authority);
+        this.serverHolds.set(owner, { holds: cloneCargoHolds(holds), revision });
     }
 
     /**
@@ -219,13 +277,33 @@ export class ServerReconciliationStore {
         }
 
         const stellars = this.mergeServerStellars(merged, owner, remoteRevision);
-        if (activeMissions === merged.activeMissions && missionBits === merged.missionBits && !stellars) {
+
+        let holdsOverride: CargoHold[] | undefined;
+        const pendingHolds = this.serverHolds.get(owner);
+        if (pendingHolds) {
+            if (isAcknowledged(pendingHolds.revision, remoteRevision, () =>
+                cargoHoldsEqual(merged.holds, pendingHolds.holds))) {
+                this.serverHolds.delete(owner);
+            } else if (!cargoHoldsEqual(merged.holds, pendingHolds.holds)) {
+                holdsOverride = cloneCargoHolds(pendingHolds.holds);
+            }
+        }
+
+        if (activeMissions === merged.activeMissions
+            && missionBits === merged.missionBits
+            && !stellars
+            && !holdsOverride) {
             return merged;
         }
         // The merged value becomes the replication baseline without being sent,
         // so the owner would keep its stale copy. Ask the server to echo it.
         this.playerStateEchoes.add(owner);
-        return withPlayerStateOverrides(merged, { activeMissions, missionBits, ...stellars });
+        return withPlayerStateOverrides(merged, {
+            activeMissions,
+            missionBits,
+            ...stellars,
+            ...(holdsOverride ? { holds: holdsOverride } : {}),
+        });
     }
 }
 
@@ -266,6 +344,16 @@ export function recordServerStellarChanges(
     store: ServerReconciliationStore = defaultReconciliationStore,
 ): void {
     store.recordServerStellarChanges(owner, authority, changes);
+}
+
+export function recordServerHolds(
+    owner: string,
+    authority: RevisionCommitter | undefined,
+    holds: readonly CargoHold[],
+    store: ServerReconciliationStore = defaultReconciliationStore,
+    existingRevision?: number,
+): void {
+    store.recordServerHolds(owner, authority, holds, existingRevision);
 }
 
 /** A server-recorded destruction the owner has not acknowledged yet. */

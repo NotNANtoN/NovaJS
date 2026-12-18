@@ -343,6 +343,10 @@ export const ConquestBotStateCodec = t.intersection([
         squadLeaderUuid: t.string,
         garrison: t.boolean,
         archetype: ConquestBotArchetypeCodec,
+        carriedCargo: t.array(t.type({
+            commodity: t.string,
+            tons: t.number,
+        })),
     }),
 ]);
 
@@ -785,37 +789,6 @@ export function applyConquestPocketSystems(
             visBit: '',
         };
     });
-}
-
-/**
- * Compute the direct credit payout when scooping floating asteroid/salvage ore
- * in Galactic Conquest mode. Frontier Sector yields a +25% hazard bonus.
- */
-export function conquestOreCreditValue(
-    commodity: string,
-    tons: number,
-    hasUpgradedScoop = false,
-    isFrontier = false,
-): number {
-    const cleanTons = Math.max(1, Math.floor(tons));
-    const lower = commodity.toLowerCase();
-    let perTon = 1_800;
-    if (lower.includes('salvage') || lower.includes('core')) {
-        perTon = 4_500;
-    } else if (
-        lower.includes('crystal')
-        || lower.includes('gold')
-        || lower.includes('opals')
-        || lower.includes('luxury')
-        || lower.includes('medical')
-    ) {
-        perTon = 3_600;
-    } else if (lower.includes('metal') || lower.includes('equipment')) {
-        perTon = 2_400;
-    }
-    const scoopMultiplier = hasUpgradedScoop ? 1.5 : 1;
-    const frontierMultiplier = isFrontier ? 1.25 : 1;
-    return Math.round(cleanTons * perTon * scoopMultiplier * frontierMultiplier);
 }
 
 /**

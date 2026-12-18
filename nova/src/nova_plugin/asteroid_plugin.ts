@@ -1,10 +1,11 @@
 import { AsteroidData } from 'novadatainterface/AsteroidData';
+import type { ShipData } from 'novadatainterface/ShipData';
 import * as t from 'io-ts';
-import { Entities, UUID, GetEntity, Emit, EmitNow } from 'nova_ecs/arg_types';
-import { DamagedEvent, PlayerDeathComponent } from './death_plugin';
-import { DestructionStartedComponent } from './destruction_state';
+import { Entities, UUID, GetEntity, Emit } from 'nova_ecs/arg_types';
 import { SoundEvent } from './sound_event';
-import { CollisionSystem, HitboxHullComponent, UpdateHitboxHullSystem } from './collisions_plugin';
+import { CollisionSystem, HitboxHullComponent, Hull } from './collisions_plugin';
+import { PlayerDeathComponent } from './death_plugin';
+import { DestructionStartedComponent } from './destruction_state';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { OutfitsStateComponent } from './outfit_plugin';
@@ -31,7 +32,6 @@ import { ProvideAsync } from 'nova_ecs/provide_async';
 import { Query } from 'nova_ecs/query';
 import { System } from 'nova_ecs/system';
 import { Resource } from 'nova_ecs/resource';
-import { SingletonComponent } from 'nova_ecs/world';
 import { v4 as uuid } from 'uuid';
 import { AnimationComponent } from './animation_plugin';
 import { CollisionVulnerabilityComponent } from './collision_interaction';
@@ -41,26 +41,27 @@ import { ArmorComponent } from './health_plugin';
 import { PlatformResource } from './platform_plugin';
 import {
     allocateCargo,
+    cargoTons,
     getFreeSpace,
     PlayerStateComponent,
 } from './player_state';
 import { Stat } from './stat';
-import { authorExternalImpulse, ExternalImpulsePlugin } from './external_impulse';
-import { CombatAuthorityComponent } from './combat_resources';
+import { ExternalImpulsePlugin } from './external_impulse';
+import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
 import {
     CONQUEST_BASE_MAGNET_RADIUS,
-    CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_MAGNET_ACCEL,
     CONQUEST_ORE_SCATTER_DELAY_MS,
     CONQUEST_UPGRADED_MAGNET_RADIUS,
-    conquestOreCreditValue,
     isConquestMode,
 } from './conquest_config';
-import { advanceConquestContracts } from './conquest_contracts';
 import {
-    ConquestMatchControllerResource,
-    resolveConquestMatchController,
-} from './conquest_match';
+    ConquestCargoRarity,
+    ConquestCargoRarityCodec,
+    conquestCargoRarity,
+    rollConquestAsteroidCommodity,
+} from './conquest_cargo';
+import { ServerReconciliationResource } from './server_reconciliation';
 import { SystemIdResource } from './system_id_resource';
 
 /** Drift speed of a freshly spawned asteroid, in engine units per second. */
@@ -78,18 +79,77 @@ export const MAX_ASTEROIDS_PER_SYSTEM = 48;
 const ASTEROID_MAX_SPIN = 0.6;
 /** Ore floats slower than the rock it came from. */
 const ORE_DRIFT_SPEED = 18;
-/** How close a ship must be to scoop ore, in engine units. */
-const ORE_PICKUP_RADIUS = 60;
-/** Magnetic scoop tractor attraction radius. */
+/** Minimum hull-contact pickup radius for tiny craft. */
+export const MIN_ORE_PICKUP_RADIUS = 14;
+/** Maximum hull-contact pickup radius for capital carriers. */
+export const MAX_ORE_PICKUP_RADIUS = 80;
+/** Default shuttle-scale pickup radius when hull & shipData are unavailable. */
+export const DEFAULT_ORE_PICKUP_RADIUS = 22;
+/** Magnetic scoop tractor attraction radius (Story mode). */
 const ORE_MAGNET_RADIUS = 180;
-/** Magnetic tractor acceleration rate. */
+/** Magnetic tractor acceleration rate (Story mode). */
 const ORE_MAGNET_ACCEL = 160;
+/** Minimum interval between repeated "Cargo hold full" notices per collector. */
+const FULL_HOLD_NOTICE_COOLDOWN_MS = 2_500;
 /** Ore is spread over at most this many chunks. */
 const MAX_ORE_CHUNKS = 4;
 /** Maximum lifetime of floating ore/salvage chunks before they dissipate. */
 export const ORE_LIFESPAN_MS = 25_000;
 /** Hard cap on simultaneous floating OreComponent entities per star system. */
 export const MAX_ACTIVE_ORE_ENTITIES = 24;
+
+interface OrePickupRuntimeState {
+    readonly lastFullHoldNoticeByOwner: Map<string, number>;
+}
+
+const OrePickupRuntimeResource = new Resource<OrePickupRuntimeState>('OrePickupRuntime');
+
+/**
+ * Computes a ship's hull-contact ore pickup radius from its collision hull
+ * bounding box or ShipData fallback, clamped to `[14, 80]` engine units so a
+ * Shuttle scoops right at its ~18–22u hull edge while a Carrier scoops at its
+ * ~65–80u hull edge.
+ */
+export function computeHullPickupRadius(
+    hull?: Hull,
+    shipData?: Pick<ShipData, 'physics' | 'length'>,
+): number {
+    if (hull) {
+        const bbox = hull.bbox;
+        const halfW = (bbox.maxX - bbox.minX) * 0.5;
+        const halfH = (bbox.maxY - bbox.minY) * 0.5;
+        if (
+            Number.isFinite(halfW)
+            && Number.isFinite(halfH)
+            && halfW >= 0
+            && halfH >= 0
+            && (halfW > 0 || halfH > 0)
+        ) {
+            const hullRadius = (halfW + halfH) * 0.5;
+            return Math.max(
+                MIN_ORE_PICKUP_RADIUS,
+                Math.min(MAX_ORE_PICKUP_RADIUS, Math.round(hullRadius + 6)),
+            );
+        }
+    }
+    if (shipData) {
+        const mass = shipData.physics?.mass;
+        if (typeof mass === 'number' && Number.isFinite(mass) && mass > 0) {
+            const estimated = 12 + Math.sqrt(mass) * 2.3;
+            return Math.max(
+                MIN_ORE_PICKUP_RADIUS,
+                Math.min(MAX_ORE_PICKUP_RADIUS, Math.round(estimated)),
+            );
+        }
+    }
+    return DEFAULT_ORE_PICKUP_RADIUS;
+}
+
+export function computeShipPickupRadius(entity: Entity): number {
+    const hull = entity.components.get(HitboxHullComponent);
+    const shipData = entity.components.get(ShipDataComponent);
+    return computeHullPickupRadius(hull, shipData);
+}
 
 export function enforceOreEntityCap(
     entities: Map<string, Entity>,
@@ -135,6 +195,12 @@ export const OreType = t.intersection([
     t.partial({
         /** Server timestamp when spawned; lets chunks scatter before pickup. */
         spawnedAt: t.number,
+        /** Visual & economic rarity tier for floating cargo pickups. */
+        rarity: ConquestCargoRarityCodec,
+        /** Planet ID preserved across jettison/re-scoop so origin rules cannot be laundered. */
+        originPlanetId: t.string,
+        /** Star system ID preserved across jettison/re-scoop. */
+        originSystemId: t.string,
     }),
 ]);
 export type OreType = t.TypeOf<typeof OreType>;
@@ -211,14 +277,21 @@ export function makeOre(
     position: Position,
     velocity = randomDrift(ORE_DRIFT_SPEED),
     spawnedAt?: number,
+    rarity?: ConquestCargoRarity,
+    originPlanetId?: string,
+    originSystemId?: string,
 ): Entity {
+    const resolvedRarity = rarity ?? conquestCargoRarity(commodity);
     const ore = new Entity(`ore ${commodity}`);
     ore.components.set(OreComponent, {
         asteroidId,
         commodity,
         tons,
         spin: randomSpin(ASTEROID_MAX_SPIN * 2),
+        rarity: resolvedRarity,
         ...(spawnedAt !== undefined ? { spawnedAt } : {}),
+        ...(originPlanetId !== undefined ? { originPlanetId } : {}),
+        ...(originSystemId !== undefined ? { originSystemId } : {}),
     });
     ore.components.set(MovementStateComponent, {
         accelerating: 0,
@@ -381,6 +454,10 @@ const OreCollectorsQuery = new Query([
     Optional(CargoScoopOutfitComponent),
     GetEntity,
     Optional(ShieldComponent),
+    MultiplayerData,
+    Optional(DestructionStartedComponent),
+    Optional(PlayerDeathComponent),
+    Optional(ArmorComponent),
 ] as const, 'OreCollectors');
 
 const AsteroidDestroyedSystem = new System({
@@ -390,9 +467,9 @@ const AsteroidDestroyedSystem = new System({
     args: [AsteroidComponent, AsteroidDataComponent, ArmorComponent,
         MovementStateComponent, UUID, Entities, MultiplayerData,
         PlatformResource, EntityBudgetResource, TimeResource,
-        OreCollectorsQuery] as const,
+        OreCollectorsQuery, Optional(SystemIdResource)] as const,
     step(asteroid, data, armor, movement, selfUuid, entities, multiplayer,
-        platform, budget, time, collectors) {
+        platform, budget, time, collectors, systemId) {
         if (platform !== 'node' || multiplayer.owner !== 'server') {
             return;
         }
@@ -405,11 +482,8 @@ const AsteroidDestroyedSystem = new System({
 
         const conquestActive = collectors.some(([, pState]) => isConquestMode(pState));
 
-        // The dying asteroid's position is an Immer draft that is revoked when
-        // this step ends, so anything handed to a new entity has to be a plain
-        // copy or the draft leaks into that entity and throws when the
-        // multiplayer serializer next touches it. Each new entity also needs
-        // its own instance, because the movement system mutates it in place.
+        // Each new entity needs its own Position instance, because the movement
+        // system mutates it in place.
         const origin = () => new Position(
             movement.position.x, movement.position.y);
 
@@ -448,7 +522,11 @@ const AsteroidDestroyedSystem = new System({
             entities.set(uuid(), fragment);
         }
 
-        const commodity = data.yield.commodity || (conquestActive ? 'Metal' : '');
+        const conquestRoll = conquestActive
+            ? rollConquestAsteroidCommodity(data.yield.commodity, systemId)
+            : undefined;
+        const commodity = conquestRoll?.commodity ?? data.yield.commodity;
+        const rarity = conquestRoll?.rarity;
         const yieldQty = data.yield.quantity > 0
             ? data.yield.quantity
             : (conquestActive ? 3 : 0);
@@ -477,6 +555,7 @@ const AsteroidDestroyedSystem = new System({
                         chunkPos,
                         chunkVel,
                         time.time,
+                        rarity,
                     );
                 } else {
                     ore = makeOre(asteroid.id, commodity, tons, origin());
@@ -498,9 +577,10 @@ const OrePickupSystem = new System({
     name: 'OrePickupSystem',
     args: [OreComponent, MovementStateComponent, UUID, Entities,
         OreCollectorsQuery, MultiplayerData, PlatformResource, Emit,
-        TimeResource, Optional(SystemIdResource),
-        Optional(ConquestMatchControllerResource)] as const,
-    step(ore, movement, selfUuid, entities, collectors, multiplayer, platform, emit, time, systemId, matchControllerResource) {
+        TimeResource, Optional(ServerReconciliationResource),
+        Optional(OrePickupRuntimeResource)] as const,
+    step(ore, movement, selfUuid, entities, collectors, multiplayer, platform, emit,
+        time, reconciliation, runtime) {
         if (platform !== 'node' || multiplayer.owner !== 'server') {
             return;
         }
@@ -513,13 +593,30 @@ const OrePickupSystem = new System({
             && time.time - ore.spawnedAt < CONQUEST_ORE_SCATTER_DELAY_MS) {
             return;
         }
-        const inFrontier = systemId === CONQUEST_FRONTIER_SYSTEM;
-        for (const [collectorMovement, playerState, cargoScoop, collectorEntity, shield] of collectors) {
+        const dt = Math.min(0.05, Math.max(0.008, time.delta_s || 0.016));
+        for (const [
+            collectorMovement,
+            playerState,
+            cargoScoop,
+            collectorEntity,
+            shield,
+            collectorMp,
+            destructionStarted,
+            playerDeath,
+            armor,
+        ] of collectors) {
+            if (destructionStarted || playerDeath || (armor && armor.current <= 0)) {
+                continue;
+            }
             const conquest = isConquestMode(playerState);
             const hasScoopOutfit = Boolean(cargoScoop && cargoScoop.enabled);
-            const magnetRadius = conquest
-                ? (hasScoopOutfit ? CONQUEST_UPGRADED_MAGNET_RADIUS : CONQUEST_BASE_MAGNET_RADIUS)
-                : ORE_MAGNET_RADIUS;
+            const pickupRadius = computeShipPickupRadius(collectorEntity);
+            const magnetRadius = Math.max(
+                pickupRadius + 20,
+                conquest
+                    ? (hasScoopOutfit ? CONQUEST_UPGRADED_MAGNET_RADIUS : CONQUEST_BASE_MAGNET_RADIUS)
+                    : ORE_MAGNET_RADIUS,
+            );
             const magnetAccel = conquest ? CONQUEST_MAGNET_ACCEL : ORE_MAGNET_ACCEL;
 
             const delta = collectorMovement.position.subtract(movement.position);
@@ -528,81 +625,80 @@ const OrePickupSystem = new System({
                 continue;
             }
 
-            // Magnetic scoop tractor field pulls ore toward the ship
-            if (distance > ORE_PICKUP_RADIUS) {
-                const canPull = conquest || (hasScoopOutfit && getFreeSpace(playerState) > 0);
-                if (canPull) {
-                    const pull = delta.normalize().scale(magnetAccel * 0.016);
-                    movement.velocity = movement.velocity.add(pull);
-                    const speed = movement.velocity.length;
-                    const maxPullSpeed = conquest ? 180 : 120;
-                    if (speed > maxPullSpeed) {
-                        movement.velocity = movement.velocity.normalize().scale(maxPullSpeed);
-                    }
+            const freeSpace = getFreeSpace(playerState);
+
+            // Magnetic scoop tractor field pulls ore smoothly into the ship hull,
+            // ramping up radial pull and damping tangential velocity so chunks snap
+            // cleanly onto contact instead of orbiting around a small hull radius.
+            if (distance > pickupRadius) {
+                const canPull = freeSpace > 0 && (conquest || hasScoopOutfit);
+                if (canPull && distance > 0) {
+                    const dir = delta.normalize();
+                    const span = Math.max(1, magnetRadius - pickupRadius);
+                    const closeness = 1 - Math.max(0, Math.min(1, (distance - pickupRadius) / span));
+                    const radialAccel = magnetAccel * (1 + closeness * 2.2);
+                    const relVel = movement.velocity.subtract(collectorMovement.velocity);
+                    const radialSpeed = relVel.x * dir.x + relVel.y * dir.y;
+                    const tangX = relVel.x - dir.x * radialSpeed;
+                    const tangY = relVel.y - dir.y * radialSpeed;
+                    const tangDamp = Math.min(0.45, (0.08 + closeness * 0.28) * (dt / 0.016));
+                    const nextRelX = relVel.x - tangX * tangDamp + dir.x * (radialAccel * dt);
+                    const nextRelY = relVel.y - tangY * tangDamp + dir.y * (radialAccel * dt);
+                    const maxRelSpeed = conquest ? 240 : 140;
+                    const nextRelLen = Math.hypot(nextRelX, nextRelY);
+                    const scale = nextRelLen > maxRelSpeed ? maxRelSpeed / nextRelLen : 1;
+                    movement.velocity = new Vector(
+                        collectorMovement.velocity.x + nextRelX * scale,
+                        collectorMovement.velocity.y + nextRelY * scale,
+                    );
                 }
                 continue;
             }
 
-            if (conquest) {
-                const creditYield = conquestOreCreditValue(
-                    ore.commodity,
-                    ore.tons,
-                    hasScoopOutfit,
-                    inFrontier,
-                );
-                playerState.credits = Math.max(0, (playerState.credits ?? 0) + creditYield);
-                const contractCompletions = advanceConquestContracts(
-                    playerState,
-                    { kind: 'ore', tons: ore.tons },
-                    true,
-                );
-                const matchController = resolveConquestMatchController(matchControllerResource);
-                for (const completed of contractCompletions) {
-                    matchController.addWarScore(completed.faction, completed.warScoreReward, time.time);
-                }
-                const authority = collectorEntity.components.get(CombatAuthorityComponent);
-                if (authority && !authority.retired) {
-                    authority.state.credits = playerState.credits;
-                    authority.commit();
-                    authority.project(collectorEntity);
-                }
-                const noticeText = contractCompletions.length > 0
-                    ? `🏆 ${contractCompletions[0]!.title} complete! +${contractCompletions[0]!.creditReward.toLocaleString()} cr & +${contractCompletions[0]!.warScoreReward} War Score`
-                    : `+${creditYield.toLocaleString()} cr collected (${ore.commodity}${inFrontier ? ' • Frontier +25%' : ''}) — Wallet: ${playerState.credits.toLocaleString()} cr`;
-                collectorEntity.components.set(BoardingNoticeComponent, {
-                    text: noticeText,
-                });
-                SoundEvent.emit(emit, {
-                    id: 'nova:150',
-                    position: collectorMovement.position,
-                });
-                entities.delete(selfUuid);
-                return;
-            }
-
-            // Retail EV Nova rule: collecting floating ore requires a Cargo/Mining Scoop (ModType 31).
+            // Retail EV Nova Story rule: collecting floating ore requires a Cargo/Mining Scoop (ModType 31).
             // Without a scoop, the chunk impacts shields/hull and bounces off.
-            if (cargoScoop && !cargoScoop.enabled) {
+            if (!conquest && cargoScoop && !cargoScoop.enabled) {
                 if (shield && shield.current > 0) {
                     shield.current = Math.max(0, shield.current - 5);
                 }
                 return;
             }
 
-            const room = Math.min(ore.tons, getFreeSpace(playerState));
+            const room = Math.min(ore.tons, freeSpace);
             if (room <= 0) {
-                // A full hold leaves the ore floating so it can be collected
-                // after selling, which is how retail behaves.
+                if (conquest) {
+                    const lastNotified = runtime?.lastFullHoldNoticeByOwner.get(collectorMp.owner) ?? -Infinity;
+                    if (time.time - lastNotified >= FULL_HOLD_NOTICE_COOLDOWN_MS) {
+                        runtime?.lastFullHoldNoticeByOwner.set(collectorMp.owner, time.time);
+                        collectorEntity.components.set(BoardingNoticeComponent, {
+                            text: 'Cargo hold full — land at a planet to sell',
+                        });
+                    }
+                }
+                // A full hold leaves the ore floating so it can be collected after selling.
                 continue;
             }
+
             allocateCargo(playerState, {
                 commodity: ore.commodity,
                 tons: room,
                 isMissionCargo: false,
+                ...(ore.originPlanetId !== undefined ? { originPlanetId: ore.originPlanetId } : {}),
+                ...(ore.originSystemId !== undefined ? { originSystemId: ore.originSystemId } : {}),
             });
+            const authority = collectorEntity.components.get(CombatAuthorityComponent);
+            noteServerHolds(collectorMp.owner, playerState.holds, reconciliation, authority);
+            authority?.project(collectorEntity);
 
+            const usedAfter = cargoTons(playerState);
+            const remainingFree = getFreeSpace(playerState);
+            const noticeText = conquest
+                ? (remainingFree <= 0
+                    ? `Scooped ${room}t ${ore.commodity} — Cargo hold full — land at a planet to sell`
+                    : `Scooped ${room}t ${ore.commodity} (${usedAfter}/${playerState.cargoCapacity}t cargo)`)
+                : `Scooped ${room}t ${ore.commodity}.`;
             collectorEntity.components.set(BoardingNoticeComponent, {
-                text: `Scooped ${room}t ${ore.commodity}.`,
+                text: noticeText,
             });
             SoundEvent.emit(emit, {
                 id: 'nova:150',
@@ -623,6 +719,9 @@ export const AsteroidPlugin: Plugin = {
     name: 'AsteroidPlugin',
     build(world) {
         world.addPlugin(ExternalImpulsePlugin);
+        world.resources.set(OrePickupRuntimeResource, {
+            lastFullHoldNoticeByOwner: new Map(),
+        });
         const deltaMaker = world.resources.get(DeltaResource);
         if (!deltaMaker) {
             throw new Error('Expected delta maker resource to exist');
@@ -673,6 +772,7 @@ export const AsteroidPlugin: Plugin = {
         world.removeSystem(AsteroidDestroyedSystem);
         world.removeSystem(CargoScoopOutfitProvider);
         world.removeSystem(OrePickupSystem);
+        world.resources.delete(OrePickupRuntimeResource);
     },
 };
 

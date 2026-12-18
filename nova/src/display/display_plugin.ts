@@ -52,6 +52,8 @@ import { StellarPresentationPlugin } from "./stellar_presentation_plugin";
 import { WingHudPlugin } from "./wing_hud_plugin";
 import { FlightGuidePlugin } from "./flight_guide_plugin";
 import { ConquestHudPlugin } from "./conquest_hud";
+import { OreDisplayPlugin } from "./ore_display_plugin";
+import { PlanetaryHarvestDisplayPlugin } from "./planetary_harvest_display_plugin";
 
 interface CameraJuiceState {
     lookX: number;
@@ -555,8 +557,12 @@ export const Display: Plugin = {
         await world.addPlugin(WingHudPlugin);
         await world.addPlugin(FlightGuidePlugin);
         await world.addPlugin(ConquestHudPlugin);
+        await world.addPlugin(OreDisplayPlugin);
+        await world.addPlugin(PlanetaryHarvestDisplayPlugin);
     },
     async remove(world) {
+        await world.removePlugin(PlanetaryHarvestDisplayPlugin);
+        await world.removePlugin(OreDisplayPlugin);
         await world.removePlugin(ConquestHudPlugin);
         await world.removePlugin(FlightGuidePlugin);
         await world.removePlugin(WingHudPlugin);

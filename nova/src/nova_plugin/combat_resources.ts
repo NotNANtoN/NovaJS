@@ -18,19 +18,40 @@ import { NcbOperation, parseSetExpression } from './ncb';
 import { OutfitsState, OutfitsStateComponent } from './outfit_plugin';
 import { makePlayerData, StoredPlayerData } from './player_data_projection';
 import {
+    type ActiveMission,
+    type CargoHold,
     CombatBalance as Nonnegative, CombatCount as Count,
     type CombatResources, CombatResourcesCodec, createInitialPlayerState,
     type PlayerState, PlayerStateComponent, type PlayerStorePort,
     PlayerStoreResource, toPersistentPlayerState,
 } from './player_state';
 import {
+    cargoHoldsEqual,
+    cloneCargoHolds,
     hasPendingServerDestruction as hasPendingServerDestructionInStore,
-    mergeServerMissionProgress, recordServerMissionBits,
+    mergeServerMissionProgress, recordServerHolds, recordServerMissionBits,
     recordServerStellarChanges, ServerReconciliationResource,
     ServerReconciliationStore, type StellarChange,
     takePlayerStateEcho as takePlayerStateEchoInStore,
     withPlayerStateOverrides as withState,
 } from './server_reconciliation';
+import {
+    conquestFactionFromGovt,
+    isConquestMode,
+    playerConquestFaction,
+} from './conquest_config';
+import {
+    type ConquestAutoSellReport,
+    evaluateConquestLandingAutoSell,
+} from './conquest_cargo';
+import {
+    advanceConquestContracts,
+    type ConquestContractCompletion,
+} from './conquest_contracts';
+import {
+    type ConquestMatchController,
+    resolveConquestMatchController,
+} from './conquest_match';
 import { ShipComponent, ShipType } from './ship_component';
 import { Stat } from './stat';
 import { isPlanetInSystem } from './system_variants';
@@ -151,6 +172,28 @@ export function hasPendingServerDestruction(
         reconciliationForOwner(store, authority),
     );
 }
+export function noteServerHolds(
+    owner: string,
+    holds: readonly CargoHold[],
+    store?: ServerReconciliationStore,
+    authority?: CombatAuthority,
+): void {
+    const cloned = cloneCargoHolds(holds);
+    let existingRevision: number | undefined;
+    if (authority && !authority.retired) {
+        authority.state.holds = cloned;
+        authority.holdsRevision = authority.balance.revision + 1;
+        authority.commit();
+        existingRevision = authority.balance.revision;
+    }
+    recordServerHolds(
+        owner,
+        authority,
+        cloned,
+        reconciliationForOwner(store, authority),
+        existingRevision,
+    );
+}
 export function takePlayerStateEcho(
     owner: string,
     store?: ServerReconciliationStore,
@@ -160,6 +203,28 @@ export function takePlayerStateEcho(
         owner,
         reconciliationForOwner(store, authority),
     );
+}
+
+function mergeConquestAuthoritativeHolds(
+    serverHolds: readonly CargoHold[],
+    remoteHolds: readonly CargoHold[] | undefined,
+): CargoHold[] {
+    const merged = cloneCargoHolds(serverHolds);
+    for (const hold of remoteHolds ?? []) {
+        if (!hold.isMissionCargo || !Number.isFinite(hold.tons) || hold.tons <= 0) {
+            continue;
+        }
+        const exists = merged.some(existing =>
+            existing.isMissionCargo && existing.commodity === hold.commodity);
+        if (!exists) {
+            merged.push({
+                commodity: hold.commodity,
+                tons: Math.floor(hold.tons),
+                isMissionCargo: true,
+            });
+        }
+    }
+    return merged;
 }
 
 export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
@@ -191,12 +256,38 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     const serverHasNewerRevision = Boolean(
         authority && remoteRevision !== undefined && remoteRevision < authority.balance.revision,
     );
+    const conquestAuthoritative = Boolean(
+        authority && (isConquestMode(authority.state) || isConquestMode(local) || isConquestMode(remote)),
+    );
+    const serverHasNewerHolds = Boolean(
+        authority && authority.holdsRevision >= 0
+        && (remoteRevision === undefined || remoteRevision < authority.holdsRevision),
+    );
     const reconciliation = context.world?.resources.get(ServerReconciliationResource)
         ?? authority?.ledger.reconciliation;
+    let authoritativeHolds: CargoHold[] | undefined;
+    let authoritativeCargoCapacity: number | undefined;
+    if (conquestAuthoritative) {
+        authoritativeHolds = mergeConquestAuthoritativeHolds(authority!.state.holds, remote.holds);
+        authoritativeCargoCapacity = authority!.state.cargoCapacity;
+        if (
+            !cargoHoldsEqual(remote.holds, authoritativeHolds)
+            || remote.cargoCapacity !== authoritativeCargoCapacity
+        ) {
+            reconciliation?.requestPlayerStateEcho(context.owner);
+        }
+    } else if (serverHasNewerHolds) {
+        authoritativeHolds = cloneCargoHolds(authority!.state.holds);
+        if (!cargoHoldsEqual(remote.holds, authoritativeHolds)) {
+            reconciliation?.requestPlayerStateEcho(context.owner);
+        }
+    }
     return mergeServerMissionProgress(local, withState(remote, {
         fuel,
         shipId: authority?.balance.shipId ?? local.shipId,
         ...(serverHasNewerRevision ? { credits: authority!.state.credits } : {}),
+        ...(authoritativeHolds !== undefined ? { holds: authoritativeHolds } : {}),
+        ...(authoritativeCargoCapacity !== undefined ? { cargoCapacity: authoritativeCargoCapacity } : {}),
         combatResources: authority?.state.combatResources ?? local.combatResources,
     }), context.owner, remoteRevision, reconciliation);
 }
@@ -219,6 +310,8 @@ export class CombatAuthority {
         public balance: CombatResources, public state: PlayerState) {}
     retired = false;
     storeRevision?: number;
+    /** Revision of the last server-authoritative cargo holds write, or -1 if none. */
+    holdsRevision = -1;
     readonly receipts = new Map<string, CombatShopResult>();
     landed?: string;
     shield?: number;
@@ -267,6 +360,7 @@ export class CombatAuthority {
             entity.components.set(ShipComponent, { id: this.balance.shipId });
         }
         const projected = state.combatResources;
+        const projectedRev = projected?.revision ?? -1;
         if (!projected || projected.revision !== this.balance.revision
             || projected.shipId !== this.balance.shipId || projected.fuel !== this.balance.fuel
             || Object.keys(projected.ammo).length !== Object.keys(this.balance.ammo).length
@@ -275,6 +369,14 @@ export class CombatAuthority {
             // A newer receipt also owns its credit debit. Do not attach its
             // revision to an old wallet and later persist that wallet as fresh.
             state.credits = this.state.credits;
+            if (this.holdsRevision > projectedRev || isConquestMode(this.state)) {
+                state.holds = cloneCargoHolds(this.state.holds);
+            }
+        } else if (isConquestMode(this.state) && !cargoHoldsEqual(state.holds, this.state.holds)) {
+            state.holds = cloneCargoHolds(this.state.holds);
+        }
+        if (isConquestMode(this.state) && state.cargoCapacity !== this.state.cargoCapacity) {
+            state.cargoCapacity = this.state.cargoCapacity;
         }
         const outfits = entity.components.get(OutfitsStateComponent);
         if (outfits) {
@@ -319,8 +421,29 @@ export class CombatAuthority {
                 }
             }
         }
+        const conquest = isConquestMode(this.state) || isConquestMode(state);
+        const preservedHolds = conquest ? cloneCargoHolds(this.state.holds) : undefined;
+        let preservedCargoCapacity = conquest ? this.state.cargoCapacity : undefined;
+        if (conquest) {
+            const cachedHull = this.ledger.gameData.data.Ship.getCached?.(this.balance.shipId);
+            if (cachedHull) {
+                const outfits = entity.components.get(OutfitsStateComponent);
+                preservedCargoCapacity = this.ledger.computeCargoCapacitySync(
+                    cachedHull,
+                    outfits
+                        ? [...outfits.entries()].map(([id, val]) => [id, val.count] as const)
+                        : Object.entries(cachedHull.outfits),
+                );
+            }
+        }
         if (snapshotPlayer) {
             this.state = toPersistentPlayerState(state) as PlayerState;
+            if (preservedHolds !== undefined) {
+                this.state.holds = preservedHolds;
+            }
+            if (preservedCargoCapacity !== undefined) {
+                this.state.cargoCapacity = preservedCargoCapacity;
+            }
         } else {
             // Hot combat checks only need scalar balances/context. Revalidating
             // and JSON-cloning every mission bit on every shot can stall ticks.
@@ -328,6 +451,9 @@ export class CombatAuthority {
             this.state.fuel = state.fuel;
             this.state.shipId = state.shipId;
             this.state.currentSystem = state.currentSystem;
+            if (preservedCargoCapacity !== undefined) {
+                this.state.cargoCapacity = preservedCargoCapacity;
+            }
         }
         const movement = entity.components.get(MovementStateComponent);
         if (movement) this.position = [movement.position.x, movement.position.y];
@@ -405,7 +531,7 @@ type FenceShopRequest =
     | (CombatShopRequestBase & { action: 'recover'; item?: string; resolveAction?: CombatShopAction })
     | (CombatShopRequestBase & { action: 'sync'; item?: string; resolveAction?: CombatShopAction });
 type TransactShopRequest =
-    | (CombatShopRequestBase & { action: 'open' | 'close' | 'refuel' })
+    | (CombatShopRequestBase & { action: 'open' | 'close' | 'refuel'; outfits?: Array<[string, number]> })
     | (CombatShopRequestBase & { action: 'buy' | 'sell' | 'ship'; item: string; outfits?: Array<[string, number]> })
     | (CombatShopRequestBase & { action: 'grant'; item: string; source: ShipGrantSource; outfits?: Array<[string, number]> });
 
@@ -463,13 +589,24 @@ function applyShipChange(balance: CombatResources,
     }
 }
 
-export type CombatShopResult = { balance: CombatResources; credits: number; landed?: string | null; resolved?: boolean };
+export type CombatShopResult = {
+    balance: CombatResources;
+    credits: number;
+    landed?: string | null;
+    resolved?: boolean;
+    holds?: CargoHold[];
+    cargoCapacity?: number;
+    activeMissions?: ActiveMission[];
+    autoSellReport?: ConquestAutoSellReport;
+    contractCompletions?: ConquestContractCompletion[];
+};
 
 /** One ledger per PlayerStore, shared across rooms and retained while landed. */
 export class CombatLedger {
     readonly records = new Map<string, CombatAuthority>();
     readonly owners = new Map<string, CombatAuthority>();
     readonly reconciliation = new ServerReconciliationStore();
+    conquestMatchController?: ConquestMatchController;
     private readonly loading = new Map<string, Promise<CombatAuthority>>();
     readonly ready: Promise<void>;
     constructor(readonly store: PlayerStorePort, readonly gameData: GameDataInterface) {
@@ -478,6 +615,45 @@ export class CombatLedger {
             const weapons = await Promise.all(ids.Weapon.map(id => gameData.data.Weapon.get(id)));
             registerCombatAmmoIds(weapons.flatMap(weapon => [...ammoOutfitIds(weapon.ammoType)]));
         })();
+    }
+    computeCargoCapacitySync(
+        hull: { cargoCapacity?: number; physics?: { freeCargo?: number } },
+        outfits: Iterable<readonly [string, number]>,
+    ): number {
+        let total = Math.max(0, Math.floor(hull.cargoCapacity ?? hull.physics?.freeCargo ?? 0));
+        for (const [id, count] of outfits) {
+            if (!Number.isFinite(count) || count <= 0) continue;
+            const outfit = this.gameData.data.Outfit.getCached?.(id);
+            const freeCargo = outfit?.physics.freeCargo;
+            if (typeof freeCargo === 'number' && Number.isFinite(freeCargo)) {
+                total += freeCargo * Math.floor(count);
+            }
+        }
+        return Math.max(0, Math.floor(total));
+    }
+    async loadCargoCapacity(
+        hull: { cargoCapacity?: number; physics?: { freeCargo?: number } },
+        outfits: Iterable<readonly [string, number]>,
+    ): Promise<number> {
+        let total = Math.max(0, Math.floor(hull.cargoCapacity ?? hull.physics?.freeCargo ?? 0));
+        const entries = [...outfits].filter(([, count]) => Number.isFinite(count) && count > 0);
+        const loaded = await Promise.all(entries.map(async ([id, count]) => {
+            try {
+                const outfit = await this.gameData.data.Outfit.get(id);
+                return [outfit, Math.floor(count)] as const;
+            } catch {
+                return undefined;
+            }
+        }));
+        for (const entry of loaded) {
+            if (!entry) continue;
+            const [outfit, count] = entry;
+            const freeCargo = outfit.physics.freeCargo;
+            if (typeof freeCargo === 'number' && Number.isFinite(freeCargo)) {
+                total += freeCargo * count;
+            }
+        }
+        return Math.max(0, Math.floor(total));
     }
     bindOwner(owner: string, authority: CombatAuthority): void {
         this.owners.set(owner, authority);
@@ -514,12 +690,26 @@ export class CombatLedger {
         const saved = state.combatResources;
         const stock = new Map(Object.entries(hull.outfits).map(([id, count]) => [id, { count }]));
         const encoded = stored?.ship?.components.find(([name]) => name === 'OutfitsStateComponent')?.[1];
-        if (!saved && Array.isArray(encoded)) {
+        if (Array.isArray(encoded)) {
+            const loadedOutfits = new Map<string, { count: number }>();
             for (const entry of encoded) {
                 if (Array.isArray(entry) && typeof entry[0] === 'string' && Count.is(entry[1]?.count)) {
-                    stock.set(entry[0], { count: entry[1].count });
+                    loadedOutfits.set(entry[0], { count: entry[1].count });
+                    if (!saved) {
+                        stock.set(entry[0], { count: entry[1].count });
+                    }
                 }
             }
+            if (loadedOutfits.size > 0 && isConquestMode(state)) {
+                state.cargoCapacity = await this.loadCargoCapacity(
+                    hull,
+                    [...loadedOutfits.entries()].map(([id, v]) => [id, v.count] as const),
+                );
+            } else if (isConquestMode(state)) {
+                state.cargoCapacity = await this.loadCargoCapacity(hull, Object.entries(hull.outfits));
+            }
+        } else if (isConquestMode(state)) {
+            state.cargoCapacity = await this.loadCargoCapacity(hull, Object.entries(hull.outfits));
         }
         const balance: CombatResources = saved && CombatResourcesCodec.is(saved)
             ? copyCombatResources(saved)
@@ -528,6 +718,9 @@ export class CombatLedger {
             if (balance.ammo[id] === undefined) balance.ammo[id] = saved ? 0 : Math.max(0, Math.floor(stock.get(id)?.count ?? 0));
         }
         const authority = new CombatAuthority(this, token, balance, toPersistentPlayerState(state) as PlayerState);
+        if (isConquestMode(state) || state.holds.length > 0) {
+            authority.holdsRevision = balance.revision + 1;
+        }
         this.records.set(token, authority);
         authority.commit();
         return authority;
@@ -553,8 +746,15 @@ export class CombatLedger {
     }
     persist(authority: CombatAuthority): void {
         if (authority.retired) return;
+        const holdsToSave = authority.holdsRevision >= authority.balance.revision
+            ? cloneCargoHolds(authority.state.holds)
+            : undefined;
         const revision = this.store.saveCombatResources?.(
-            authority.token, copyCombatResources(authority.balance), authority.state.credits);
+            authority.token,
+            copyCombatResources(authority.balance),
+            authority.state.credits,
+            holdsToSave,
+        );
         if (typeof revision === 'number') authority.storeRevision = revision;
     }
     async transact(token: string, request: CombatShopRequest): Promise<CombatShopResult> {
@@ -575,6 +775,12 @@ export class CombatLedger {
             const result: CombatShopResult = {
                 balance: copyCombatResources(authority.balance), credits: authority.state.credits,
                 landed: authority.landed ?? null, resolved,
+                ...(isConquestMode(authority.state) || authority.holdsRevision >= 0
+                    ? { holds: cloneCargoHolds(authority.state.holds) }
+                    : {}),
+                ...(isConquestMode(authority.state)
+                    ? { cargoCapacity: authority.state.cargoCapacity }
+                    : {}),
             };
             authority.receipts.set(fenceKey, result);
             evictOldest(authority.receipts, 128);
@@ -641,6 +847,21 @@ export class CombatLedger {
             activeCrons: activeCronIds({ crons: sanitizedState.crons ?? [] }),
         }) : undefined;
 
+        const conquest = isConquestMode(authority.state) || isConquestMode(sanitizedState);
+        let authCargoCapacity: number | undefined;
+        if (conquest) {
+            if ((request.action === 'ship' || request.action === 'grant') && shipItem) {
+                authCargoCapacity = await this.loadCargoCapacity(
+                    shipItem,
+                    Object.entries(shipItem.outfits),
+                );
+            } else if (sanitizedOutfits !== undefined) {
+                authCargoCapacity = await this.loadCargoCapacity(hull, inventory.entries());
+            } else {
+                authCargoCapacity = authority.state.cargoCapacity;
+            }
+        }
+
         const effectiveSystemId = authority.system ?? authority.state.currentSystem ?? sanitizedState.currentSystem;
         const system = request.action === 'open' ? await this.gameData.data.System.get(effectiveSystemId) : undefined;
         const systemIds = resolveSystemIds(await this.gameData.ids, this.gameData.data.System);
@@ -657,6 +878,10 @@ export class CombatLedger {
         let credits = sanitizedState.credits;
         assert(Nonnegative.is(credits), 'Invalid credits');
         const requireLanded = () => assert(authority.landed === planet.id, 'Not landed');
+        let autoSellReport: ConquestAutoSellReport | undefined;
+        let contractCompletions: ConquestContractCompletion[] | undefined;
+        let updatedActiveMissions: ActiveMission[] | undefined;
+        let authoritativeHoldsChanged = false;
 
         switch (request.action) {
             case 'grant':
@@ -694,6 +919,51 @@ export class CombatLedger {
                 delete authority.shield;
                 delete authority.armor;
                 delete authority.ionization;
+
+                if (conquest) {
+                    // Base Conquest landing payout on the server-authoritative wallet
+                    // so server-awarded kill bounties or capture bonuses are never lost.
+                    credits = authority.state.credits;
+                    const faction = conquestFactionFromGovt(
+                        playerConquestFaction(sanitizedState, authority.balance.shipId),
+                    );
+                    const evalResult = evaluateConquestLandingAutoSell({
+                        holds: authority.state.holds,
+                        landedPlanetId: planet.id,
+                        landedSystemId: effectiveSystemId,
+                        landedSystemPlanets: system?.planets,
+                        faction,
+                    });
+                    credits += evalResult.report.totalCredits;
+                    sanitizedState.holds = evalResult.remainingHolds;
+                    authoritativeHoldsChanged = true;
+                    if (evalResult.report.totalTonsSold > 0) {
+                        sanitizedState.credits = credits;
+                        const completedContracts = advanceConquestContracts(
+                            sanitizedState,
+                            { kind: 'ore', tons: evalResult.report.totalTonsSold },
+                            true,
+                        );
+                        credits = sanitizedState.credits;
+                        updatedActiveMissions = structuredClone(sanitizedState.activeMissions);
+                        if (completedContracts.length > 0) {
+                            contractCompletions = completedContracts;
+                            const matchController = resolveConquestMatchController(
+                                this.conquestMatchController,
+                            );
+                            const now = Date.now();
+                            for (const c of completedContracts) {
+                                matchController.addWarScore(c.faction, c.warScoreReward, now);
+                            }
+                        }
+                    }
+                    if (
+                        evalResult.report.soldItems.length > 0
+                        || evalResult.report.heldOriginItems.length > 0
+                    ) {
+                        autoSellReport = evalResult.report;
+                    }
+                }
                 break;
             }
             case 'close':
@@ -757,10 +1027,45 @@ export class CombatLedger {
                 assertNever(request, 'Unknown combat shop action');
         }
 
+        if (conquest) {
+            // In Galactic Conquest, cargo holds and capacity are strictly server-authoritative
+            // across all HTTP spaceport transactions (open, close, ship, outfitter, refuel).
+            if (!authoritativeHoldsChanged) {
+                sanitizedState.holds = cloneCargoHolds(authority.state.holds);
+            }
+            if (authCargoCapacity !== undefined) {
+                sanitizedState.cargoCapacity = authCargoCapacity;
+            }
+        }
+
         authority.state = sanitizedState;
         authority.state.credits = credits;
+        if (authoritativeHoldsChanged || conquest) {
+            authority.holdsRevision = authority.balance.revision + 1;
+        }
         authority.commit();
-        const result: CombatShopResult = { balance: copyCombatResources(authority.balance), credits, landed: authority.landed ?? null };
+        if (authoritativeHoldsChanged || conquest) {
+            for (const [owner, candidate] of this.owners) {
+                if (candidate === authority) {
+                    this.reconciliation.recordServerHolds(
+                        owner,
+                        authority,
+                        sanitizedState.holds,
+                        authority.balance.revision,
+                    );
+                }
+            }
+        }
+        const result: CombatShopResult = {
+            balance: copyCombatResources(authority.balance),
+            credits,
+            landed: authority.landed ?? null,
+            ...(authoritativeHoldsChanged || conquest ? { holds: cloneCargoHolds(sanitizedState.holds) } : {}),
+            ...(conquest && authCargoCapacity !== undefined ? { cargoCapacity: authCargoCapacity } : {}),
+            ...(updatedActiveMissions !== undefined ? { activeMissions: updatedActiveMissions } : {}),
+            ...(autoSellReport ? { autoSellReport } : {}),
+            ...(contractCompletions ? { contractCompletions } : {}),
+        };
         authority.receipts.set(key, result);
         evictOldest(authority.receipts, 128);
         return { ...result, balance: copyCombatResources(result.balance) };
@@ -807,6 +1112,18 @@ export function applyCombatReceipt(state: PlayerState, result: CombatShopResult)
     state.fuel = result.balance.fuel;
     state.credits = result.credits;
     state.shipId = result.balance.shipId;
+    if (result.holds !== undefined) {
+        state.holds = cloneCargoHolds(result.holds);
+    }
+    if (result.cargoCapacity !== undefined && Number.isFinite(result.cargoCapacity) && result.cargoCapacity >= 0) {
+        state.cargoCapacity = Math.floor(result.cargoCapacity);
+    }
+    if (result.activeMissions !== undefined) {
+        state.activeMissions = structuredClone(result.activeMissions);
+    } else if (result.contractCompletions && result.contractCompletions.length > 0 && state.activeMissions) {
+        const completedIds = new Set(result.contractCompletions.map(c => c.missionId));
+        state.activeMissions = state.activeMissions.filter(entry => !completedIds.has(entry.missionId));
+    }
 }
 
 /**
@@ -872,7 +1189,9 @@ export async function combatShopTransaction(state: PlayerState, planet: string,
             const syncResult = await fetchCombatShop(JSON.stringify({ ...request, action: 'sync' }));
             applyCombatReceipt(state, syncResult);
             const result = await fetchCombatShop(JSON.stringify({
-                ...request, revision: state.combatResources?.revision ?? syncResult.balance.revision,
+                ...request,
+                revision: state.combatResources?.revision ?? syncResult.balance.revision,
+                state: toPersistentPlayerState(state),
             }));
             applyCombatReceipt(state, result);
             return result;

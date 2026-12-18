@@ -49,6 +49,7 @@ export const DEFAULT_CONTROL_SETTINGS: Readonly<Record<string, unknown>> = {
     hyperjump: 'KeyJ',
     resetNav: 'Backquote',
     land: 'KeyL',
+    harvest: 'KeyG',
     tradeCenter: 'KeyT',
     shipyard: 'KeyS',
     outfitter: 'KeyO',

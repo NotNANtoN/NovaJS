@@ -37,6 +37,8 @@ import { PlayerState } from './player_state';
 import {
     PlayerStateComponent,
 } from './player_state';
+import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
+import { ServerReconciliationResource } from './server_reconciliation';
 import { cancelJumpFlight } from './jump_plugin';
 import { variantIndexForCatalog } from './system_variants';
 import { GameDataResource } from './game_data_resource';
@@ -784,6 +786,19 @@ function resolvePlayerRespawn(
                 playerState.fuel = recovery.playerState.fuel;
                 playerState.activeMissions =
                     recovery.playerState.activeMissions;
+                const authority = entity.components.get(CombatAuthorityComponent);
+                if (authority && !authority.retired) {
+                    authority.state.cargoCapacity = playerState.cargoCapacity;
+                }
+                const owner = entity.components.get(MultiplayerData)?.owner;
+                if (owner && owner !== 'server') {
+                    noteServerHolds(
+                        owner,
+                        playerState.holds,
+                        world.resources.get(ServerReconciliationResource),
+                        authority,
+                    );
+                }
 
                 const physics = applyOutfitPhysics(
                     basicHull.physics,

@@ -1,5 +1,6 @@
-import { Entities, UUID } from 'nova_ecs/arg_types';
+import { Entities, GetEntity, UUID } from 'nova_ecs/arg_types';
 import { Position } from 'nova_ecs/datatypes/position';
+import { Vector } from 'nova_ecs/datatypes/vector';
 import { DeleteEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
@@ -7,14 +8,15 @@ import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { System } from 'nova_ecs/system';
 import { v4 as uuid } from 'uuid';
-import { enforceOreEntityCap, makeOre } from '../asteroid_plugin';
+import { enforceOreEntityCap, makeOre, oreChunkTons } from '../asteroid_plugin';
 import { BoardingNoticeComponent } from '../boarding_notice';
 import { DeathEvent, LastAttackerComponent } from '../death_plugin';
 import { EntityBudgetResource, reserveEntity } from '../entity_budget';
 import { PlatformResource } from '../platform_plugin';
-import { PlayerStateComponent } from '../player_state';
+import { PlayerStateComponent, releaseCargo } from '../player_state';
 import { ShipComponent, ShipDataComponent } from '../ship_plugin';
-import { CombatAuthorityComponent } from '../combat_resources';
+import { CombatAuthorityComponent, noteServerHolds } from '../combat_resources';
+import { ServerReconciliationResource } from '../server_reconciliation';
 import { SystemIdResource } from '../system_id_resource';
 import { RealmModeResource } from '../realm';
 import {
@@ -26,12 +28,16 @@ import {
     isConquestPocketSystem,
     playerConquestFaction,
 } from '../conquest_config';
+import { conquestCargoRarity } from '../conquest_cargo';
 import {
     ConquestMatchControllerResource,
     resolveConquestMatchController,
 } from '../conquest_match';
 import { advanceConquestContracts } from '../conquest_contracts';
 import { ConquestPlayersQuery, ConquestRuntimeResource } from './runtime';
+
+/** Fraction of carried non-mission cargo spilled as physical floating ore on death. */
+export const CONQUEST_DEATH_CARGO_SPILL_RATIO = 0.6;
 
 export const ConquestBotRuntimeCleanupSystem = new System({
     name: 'ConquestBotRuntimeCleanup',
@@ -45,9 +51,9 @@ export const ConquestBotRuntimeCleanupSystem = new System({
 
 /**
  * When any ship is destroyed in a Conquest pocket system, drop floating Salvage
- * Ore chunks proportional to the ship's hull cost so kills reward nearby
- * fighters directly via their auto-collector, record war score & scoreboard
- * stats, and advance active Kill War Contracts!
+ * Ore chunks proportional to the ship's hull cost AND spill ~60% of the victim's
+ * carried non-mission cargo holds as a cargo piñata, while recording war score,
+ * scoreboard stats, and advancing active Kill War Contracts.
  */
 export const ConquestSalvageDropSystem = new System({
     name: 'ConquestSalvageDrop',
@@ -67,6 +73,9 @@ export const ConquestSalvageDropSystem = new System({
         Optional(TimeResource),
         Optional(RealmModeResource),
         Optional(ConquestMatchControllerResource),
+        GetEntity,
+        Optional(MultiplayerData),
+        Optional(ServerReconciliationResource),
     ] as const,
     step(
         shipComp,
@@ -83,6 +92,9 @@ export const ConquestSalvageDropSystem = new System({
         time,
         systemGameMode,
         matchControllerResource,
+        victimEntity,
+        victimMp,
+        reconciliation,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
@@ -187,21 +199,122 @@ export const ConquestSalvageDropSystem = new System({
             }
         }
 
+        // Collect all cargo chunks to spill (~60% of victim's carried non-mission cargo)
+        const spillDrops: Array<{
+            commodity: string;
+            tons: number;
+            originPlanetId?: string;
+            originSystemId?: string;
+        }> = [];
+        if (victimPlayer && isConquestMode(victimPlayer) && victimPlayer.holds.length > 0) {
+            let playerCargoSpilled = false;
+            const snapshotHolds = victimPlayer.holds.map(h => ({ ...h }));
+            for (const hold of snapshotHolds) {
+                if (hold.isMissionCargo || hold.tons <= 0) {
+                    continue;
+                }
+                const spillTons = Math.min(
+                    Math.floor(hold.tons),
+                    Math.max(1, Math.round(hold.tons * CONQUEST_DEATH_CARGO_SPILL_RATIO)),
+                );
+                if (spillTons <= 0) {
+                    continue;
+                }
+                const removed = releaseCargo(
+                    victimPlayer,
+                    hold.commodity,
+                    spillTons,
+                    false,
+                    hold.originPlanetId ?? null,
+                );
+                if (removed > 0) {
+                    playerCargoSpilled = true;
+                    for (const chunkTons of oreChunkTons(removed)) {
+                        spillDrops.push({
+                            commodity: hold.commodity,
+                            tons: chunkTons,
+                            originPlanetId: hold.originPlanetId,
+                            originSystemId: hold.originSystemId,
+                        });
+                    }
+                }
+            }
+            if (playerCargoSpilled && victimMp && victimMp.owner !== 'server') {
+                const authority = victimEntity.components.get(CombatAuthorityComponent);
+                noteServerHolds(victimMp.owner, victimPlayer.holds, reconciliation, authority);
+                authority?.project(victimEntity);
+            }
+        } else if (victimBot?.carriedCargo && victimBot.carriedCargo.length > 0) {
+            for (const hold of victimBot.carriedCargo) {
+                if (hold.tons <= 0) continue;
+                const spillTons = Math.min(
+                    Math.floor(hold.tons),
+                    Math.max(1, Math.round(hold.tons * CONQUEST_DEATH_CARGO_SPILL_RATIO)),
+                );
+                if (spillTons > 0) {
+                    for (const chunkTons of oreChunkTons(spillTons)) {
+                        spillDrops.push({ commodity: hold.commodity, tons: chunkTons });
+                    }
+                }
+            }
+            victimBot.carriedCargo = [];
+        }
+
         const totalTons = Math.max(3, Math.min(24, Math.round(cost / 12_000)));
-        const chunks = Math.min(3, totalTons);
-        const tonsPerChunk = Math.max(1, Math.floor(totalTons / chunks));
-        enforceOreEntityCap(entities, chunks);
-        for (let i = 0; i < chunks; i++) {
+        const salvageChunks = Math.min(3, totalTons);
+        const tonsPerChunk = Math.max(1, Math.floor(totalTons / salvageChunks));
+        const totalIncoming = salvageChunks + spillDrops.length;
+        enforceOreEntityCap(entities, totalIncoming);
+
+        for (let i = 0; i < salvageChunks; i++) {
+            const angle = (i / Math.max(1, salvageChunks)) * Math.PI * 2 + (Math.random() - 0.5) * 0.5;
+            const speed = 26 + Math.random() * 24;
             const origin = new Position(
-                movement.position.x + (Math.random() - 0.5) * 30,
-                movement.position.y + (Math.random() - 0.5) * 30,
+                movement.position.x + Math.cos(angle) * 20,
+                movement.position.y + Math.sin(angle) * 20,
             );
-            const salvage = makeOre('nova:140', 'Salvage Core', tonsPerChunk, origin, undefined, time?.time);
+            const velocity = new Vector(Math.cos(angle) * speed, Math.sin(angle) * speed);
+            const salvage = makeOre(
+                'nova:140',
+                'Salvage Core',
+                tonsPerChunk,
+                origin,
+                velocity,
+                time?.time,
+                'jackpot',
+            );
             if (!reserveEntity(budget, salvage, 'asteroid')) {
                 break;
             }
             salvage.components.set(MultiplayerData, { owner: 'server' });
             entities.set(uuid(), salvage);
+        }
+
+        for (let i = 0; i < spillDrops.length; i++) {
+            const drop = spillDrops[i]!;
+            const angle = (i / Math.max(1, spillDrops.length)) * Math.PI * 2 + 0.4 + (Math.random() - 0.5) * 0.4;
+            const speed = 34 + Math.random() * 28;
+            const origin = new Position(
+                movement.position.x + Math.cos(angle) * 26,
+                movement.position.y + Math.sin(angle) * 26,
+            );
+            const velocity = new Vector(Math.cos(angle) * speed, Math.sin(angle) * speed);
+            const spilledOre = makeOre(
+                'nova:140',
+                drop.commodity,
+                drop.tons,
+                origin,
+                velocity,
+                time?.time,
+                conquestCargoRarity(drop.commodity),
+                drop.originPlanetId,
+                drop.originSystemId,
+            );
+            if (!reserveEntity(budget, spilledOre, 'asteroid')) {
+                break;
+            }
+            spilledOre.components.set(MultiplayerData, { owner: 'server' });
+            entities.set(uuid(), spilledOre);
         }
     },
 });

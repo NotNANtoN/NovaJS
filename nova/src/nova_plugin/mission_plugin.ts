@@ -77,6 +77,7 @@ export interface MissionNotice {
     kind: 'success' | 'failure';
     text: string;
     graphic?: number;
+    title?: string;
 }
 
 export interface MissionDestinationOptions {
