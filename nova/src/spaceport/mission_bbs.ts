@@ -48,6 +48,7 @@ import {
     conquestFactionFromGovt,
     ConquestSectorOwner,
     isConquestMode,
+    isFfaMode,
     playerConquestFaction,
 } from '../nova_plugin/conquest_config';
 import {
@@ -940,6 +941,12 @@ export abstract class MissionBoard extends Menu<Entity> {
         this.shipTypeName = ship.name;
         const state = this.input.components.get(PlayerStateComponent);
         if (!state) {
+            this.offers = [];
+            this.loading = false;
+            this.render();
+            return;
+        }
+        if (isFfaMode(state)) {
             this.offers = [];
             this.loading = false;
             this.render();

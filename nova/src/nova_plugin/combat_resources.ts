@@ -268,6 +268,12 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
         authority && authority.roundResetRevision !== undefined
         && (remoteRevision === undefined || remoteRevision < authority.roundResetRevision),
     );
+    if (authority) {
+        const seen = remoteRevision ?? -1;
+        if (authority.lastRemoteRevision === undefined || seen > authority.lastRemoteRevision) {
+            authority.lastRemoteRevision = seen;
+        }
+    }
     const reconciliation = context.world?.resources.get(ServerReconciliationResource)
         ?? authority?.ledger.reconciliation;
     let authoritativeHolds: CargoHold[] | undefined;
@@ -308,6 +314,18 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
 export function mergeCombatOutfits(local: OutfitsState, remote: OutfitsState,
     context: ReplicationMergeContext): OutfitsState {
     if (!ownerWrite(context)) return remote;
+    const authority = context.localEntity?.components.get(CombatAuthorityComponent)
+        ?? authorityFromWorld(context.world, context.owner);
+    if (
+        authority?.roundResetRevision !== undefined
+        && (authority.lastRemoteRevision === undefined
+            || authority.lastRemoteRevision < authority.roundResetRevision)
+    ) {
+        const reconciliation = context.world?.resources.get(ServerReconciliationResource)
+            ?? authority.ledger.reconciliation;
+        reconciliation?.requestPlayerStateEcho(context.owner);
+        return local;
+    }
     const result = new Map(remote);
     for (const id of ammoIds) {
         const held = local.get(id);
@@ -327,6 +345,8 @@ export class CombatAuthority {
     holdsRevision = -1;
     /** Revision of an admin full-round wipe; overrides stale client state until acknowledged. */
     roundResetRevision?: number;
+    /** Highest combatResources.revision seen from the owning client's ECS writes. */
+    lastRemoteRevision?: number;
     readonly receipts = new Map<string, CombatShopResult>();
     landed?: string;
     shield?: number;
@@ -613,6 +633,8 @@ export type CombatShopResult = {
     credits: number;
     landed?: string | null;
     resolved?: boolean;
+    roundReset?: boolean;
+    kills?: number;
     holds?: CargoHold[];
     cargoCapacity?: number;
     activeMissions?: ActiveMission[];
@@ -793,10 +815,17 @@ export class CombatLedger {
             if (request.action === 'recover') authority.landed = undefined;
             const resolved = request.resolveAction !== undefined && authority.receipts.has(
                 JSON.stringify([request.revision, request.resolveAction, request.planet, request.item]));
+            const wasRoundReset = authority.roundResetRevision !== undefined
+                && request.revision < authority.roundResetRevision;
             authority.commit();
             const result: CombatShopResult = {
                 balance: copyCombatResources(authority.balance), credits: authority.state.credits,
                 landed: authority.landed ?? null, resolved,
+                ...(wasRoundReset ? {
+                    roundReset: true,
+                    activeMissions: [],
+                    kills: authority.state.kills ?? 0,
+                } : {}),
                 ...(isArenaMode(authority.state) || authority.holdsRevision >= 0
                     ? { holds: cloneCargoHolds(authority.state.holds) }
                     : {}),
@@ -951,7 +980,7 @@ export class CombatLedger {
                         ? conquestFactionFromGovt(
                             playerConquestFaction(sanitizedState, authority.balance.shipId),
                         )
-                        : 'federation';
+                        : undefined;
                     const evalResult = evaluateConquestLandingAutoSell({
                         holds: authority.state.holds,
                         landedPlanetId: planet.id,
@@ -1142,6 +1171,9 @@ export function applyCombatReceipt(state: PlayerState, result: CombatShopResult)
     }
     if (result.cargoCapacity !== undefined && Number.isFinite(result.cargoCapacity) && result.cargoCapacity >= 0) {
         state.cargoCapacity = Math.floor(result.cargoCapacity);
+    }
+    if (result.kills !== undefined && Number.isFinite(result.kills) && result.kills >= 0) {
+        state.kills = Math.floor(result.kills);
     }
     if (result.activeMissions !== undefined) {
         state.activeMissions = structuredClone(result.activeMissions);

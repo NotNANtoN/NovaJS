@@ -213,4 +213,47 @@ describe('ConquestHud scoreboard keybind', () => {
             dom.cleanup();
         }
     });
+
+    it('matches local pilot bounty by stable localPilotId even when two players share the default name Captain', async () => {
+        const { formatConquestHudSnapshot } = await import('./conquest_hud');
+        const { createInitialPlayerState } = await import('../nova_plugin/player_state');
+        const { ConquestMatchController } = await import('../nova_plugin/conquest_match');
+
+        const controller = new ConquestMatchController({ ruleset: 'ffa' });
+        controller.recordKill({
+            killerId: 'pilot-other',
+            killerName: 'Captain',
+            killerFaction: 'federation',
+            killerTier: 5,
+            systemId: 'nova:129',
+            isBot: false,
+            victimTier: 5,
+            bounty: 250_000,
+            now: 1_000,
+        });
+        controller.recordKill({
+            killerId: 'pilot-self',
+            killerName: 'Captain',
+            killerFaction: 'federation',
+            killerTier: 2,
+            systemId: 'nova:129',
+            isBot: false,
+            victimTier: 1,
+            bounty: 18_000,
+            now: 1_000,
+        });
+
+        const player = createInitialPlayerState();
+        player.pilotName = 'Captain';
+        player.gameMode = 'ffa';
+
+        const snapshot = formatConquestHudSnapshot({
+            worldState: controller.getState(),
+            playerState: player,
+            currentSystemId: 'nova:129',
+            localPilotId: 'pilot-self',
+            now: 1_500,
+        });
+        expect(snapshot.pilotBounty).toBe(18_000);
+    });
 });

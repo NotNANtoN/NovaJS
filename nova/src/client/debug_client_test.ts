@@ -204,8 +204,10 @@ describe('DebugClient', () => {
         ]);
     });
 
-    it('sends resetArenaBots and startNewRound and resets local state when admin is in the wiped realm', async () => {
+    it('sends resetArenaBots and startNewRound and resets local state while preserving active room system', async () => {
+        world.resources.set(SystemIdResource, 'nova:129');
         state().gameMode = 'ffa';
+        state().currentSystem = 'nova:129';
         state().shipId = 'nova:381';
         state().credits = 500_000;
         state().kills = 9;
@@ -234,6 +236,8 @@ describe('DebugClient', () => {
         expect(state().credits).toBe(10_000);
         expect(state().kills).toBe(0);
         expect(state().holds).toEqual([]);
+        expect(state().currentSystem).toBe('nova:129');
+        expect(state().lastLandedSystem).toBe('nova:130');
         expect(entity.components.get(ShipComponent)?.id).toBe('nova:128');
     });
 });

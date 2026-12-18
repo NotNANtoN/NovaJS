@@ -28,8 +28,11 @@ import {
 } from '../nova_plugin/fuel';
 import {
     rebuildShipOutfitComponents,
+    ShipComponent,
     ShipDataComponent,
 } from '../nova_plugin/ship_plugin';
+import { applyShipHullData } from '../nova_plugin/ship_actions';
+import { WeaponsStateComponent } from '../nova_plugin/weapons_state';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { ClientSystemPlugin } from '../nova_plugin/client_system_plugin';
 import {
@@ -402,6 +405,7 @@ export class Spaceport extends Menu<Entity> {
 
         const showMissionBbs = async () => {
             if (this.combatBusy) return;
+            if (isFfaMode(this.input?.components.get(PlayerStateComponent))) return;
             this.controls.unbind();
             this.setActiveDialog(this.missionBbs.container);
             try {
@@ -997,13 +1001,35 @@ export class Spaceport extends Menu<Entity> {
         if (state?.combatResources) {
             this.combatBusy = true;
             try {
-                await combatShopTransaction(
+                const receipt = await combatShopTransaction(
                     state,
                     this.id,
                     'close',
                     undefined,
                     this.input.components.get(OutfitsStateComponent),
                 );
+                const currentShipId = this.input.components.get(ShipComponent)?.id
+                    ?? this.input.components.get(ShipDataComponent)?.id;
+                const hullChanged = Boolean(
+                    receipt.roundReset
+                    || (currentShipId && receipt.balance.shipId !== currentShipId),
+                );
+                if (hullChanged) {
+                    const freshHull = await this.gameData.data.Ship.get(receipt.balance.shipId);
+                    applyShipHullData(this.input, freshHull, {
+                        restoreHealth: true,
+                        setShipComponent: true,
+                    });
+                    this.input.components.delete(WeaponsStateComponent);
+                    const outfits = this.input.components.get(OutfitsStateComponent);
+                    if (outfits) {
+                        for (const [id, count] of Object.entries(receipt.balance.ammo)) {
+                            if (count === 0) outfits.delete(id);
+                            else outfits.set(id, { count });
+                        }
+                    }
+                    this.onUpdateShip?.(this.input);
+                }
             } catch (error) {
                 console.warn('Departure rejected', error);
                 return;

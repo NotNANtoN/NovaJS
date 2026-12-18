@@ -16,6 +16,7 @@ import { TimePlugin, TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
 import { MockGameData } from 'novadatainterface/MockGameData';
 import { getDefaultOutfitData } from 'novadatainterface/OutfitData';
+import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { getDefaultSystemData } from 'novadatainterface/SystemData';
 import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
@@ -28,6 +29,7 @@ import {
     PLAYER_TOKEN_STORAGE_KEY,
 } from '../communication/player_identity';
 import {
+    CONQUEST_AURORA_PLANET,
     CONQUEST_AURORA_SYSTEM,
     CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_SOL_PLANET,
@@ -50,7 +52,12 @@ import {
     ConquestWorldStateComponent,
 } from './conquest_match';
 import { ConquestModePlugin } from './conquest_mode';
-import { combatLedger, CombatAuthorityComponent, mergeCombatPlayerState } from './combat_resources';
+import {
+    combatLedger,
+    CombatAuthorityComponent,
+    mergeCombatOutfits,
+    mergeCombatPlayerState,
+} from './combat_resources';
 import { AppliedDamageEvent, DeathEvent, LastAttackerComponent } from './death_plugin';
 import { createEntityBudget, EntityBudgetResource } from './entity_budget';
 import { GameDataResource } from './game_data_resource';
@@ -63,7 +70,12 @@ import { OutfitsStateComponent } from './outfit_plugin';
 import { OreComponent } from './asteroid_plugin';
 import { PlanetComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
-import { createInitialPlayerState, PlayerStateComponent, PlayerStoreResource } from './player_state';
+import {
+    createInitialPlayerState,
+    PlayerStateComponent,
+    PlayerStorePort,
+    PlayerStoreResource,
+} from './player_state';
 import {
     normalizeRealmMode,
     parseRealmRoomId,
@@ -118,13 +130,27 @@ function makeArenaCatalog(): MockGameData {
         id: 'nova:136',
         ammoType: ['outfit', 'nova:139'],
     });
-    for (const sysId of [CONQUEST_SOL_SYSTEM, CONQUEST_FRONTIER_SYSTEM, CONQUEST_AURORA_SYSTEM]) {
+    const planetsBySystem: Record<string, string[]> = {
+        [CONQUEST_SOL_SYSTEM]: [CONQUEST_SOL_PLANET],
+        [CONQUEST_FRONTIER_SYSTEM]: ['nova:200'],
+        [CONQUEST_AURORA_SYSTEM]: [CONQUEST_AURORA_PLANET],
+    };
+    for (const [sysId, planets] of Object.entries(planetsBySystem)) {
         gameData.data.System.map.set(sysId, {
             ...getDefaultSystemData(),
             id: sysId,
             name: sysId,
-            planets: [],
+            planets,
         });
+        for (const pid of planets) {
+            gameData.data.Planet.map.set(pid, {
+                ...getDefaultPlanetData(),
+                id: pid,
+                name: `Planet ${pid}`,
+                canLand: true,
+                position: [0, 0],
+            });
+        }
     }
     return gameData;
 }
@@ -373,18 +399,35 @@ describe('Three-Realm Isolation & Endless FFA Arena', () => {
                 System: [CONQUEST_SOL_SYSTEM, CONQUEST_FRONTIER_SYSTEM, CONQUEST_AURORA_SYSTEM],
             }),
         });
-        const store = {
+        const store: PlayerStorePort = {
             ready: Promise.resolve(),
             bindPeer: () => {},
             getTokenForPeer: (peer: string) => `token-${peer}`,
+            getPublicPilotId: (token: string) => `pub-${token}`,
             get: async () => undefined,
+            getOrCreate: async () => createInitialPlayerState(),
+            save: async () => 1,
+            snapshot: async (_token, state) => ({
+                id: 'snap-1',
+                createdAt: 0,
+                reason: 'landing',
+                state,
+            }),
+            archiveSnapshot: async (_token, state) => ({
+                id: 'snap-2',
+                createdAt: 0,
+                reason: 'manual',
+                state,
+            }),
             getSnapshots: async () => [],
+            restoreSnapshot: async () => undefined,
+            flush: async () => {},
         };
 
         const rootWorld = new World('server-dual-arena-test');
         rootWorld.resources.set(GameDataResource, gameData);
         rootWorld.resources.set(MultiRoomResource, serverMultiRoom);
-        rootWorld.resources.set(PlayerStoreResource, store as any);
+        rootWorld.resources.set(PlayerStoreResource, store);
         await rootWorld.addPlugin(multiplayer(server));
         await rootWorld.addPlugin(ServerPlugin);
 
@@ -708,17 +751,26 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
         expect(ffaController.getState().lastAlert).toContain('ROUND #2');
         expect(conquestController.getState().matchNumber).toBe(1);
 
-        // 1. Live online FFA pilot reset to starter Shuttle, empty holds, 0 kills, starting credits
+        // 1. Live online FFA pilot reset to starter Shuttle, empty holds, 0 kills, starting credits,
+        //    AND stays anchored in active Frontier room (nova:129) so landing succeeds without HTTP 409!
         expect(ffaEntity.components.get(ShipComponent)?.id).toBe(CONQUEST_STARTING_SHIP_ID);
         const liveFfaState = ffaEntity.components.get(PlayerStateComponent)!;
         expect(liveFfaState.shipId).toBe(CONQUEST_STARTING_SHIP_ID);
         expect(liveFfaState.holds).toEqual([]);
         expect(liveFfaState.kills).toBe(0);
-        expect(liveFfaState.currentSystem).toBe(CONQUEST_SOL_SYSTEM);
+        expect(liveFfaState.currentSystem).toBe(CONQUEST_FRONTIER_SYSTEM);
+        expect(liveFfaState.lastLandedSystem).toBe(CONQUEST_SOL_SYSTEM);
         expect(liveFfaState.lastLandedPlanet).toBe(CONQUEST_SOL_PLANET);
         expect(liveFfaState.credits).toBeLessThan(950_000);
 
-        // 2. Stale in-flight client PlayerState delta cannot overwrite the round reset!
+        // 1b. No double-commit: authority.balance.revision === authority.holdsRevision === authority.roundResetRevision
+        const ffaAuthority = combatLedger(playerStore, gameData).getSync('tok-ffa-online')!;
+        expect(ffaAuthority.holdsRevision).toBe(ffaAuthority.balance.revision);
+        expect(ffaAuthority.roundResetRevision).toBe(ffaAuthority.balance.revision);
+        expect(ffaAuthority.system).toBe(CONQUEST_FRONTIER_SYSTEM);
+        expect(liveFfaState.combatResources?.revision).toBe(ffaAuthority.balance.revision);
+
+        // 2. Stale in-flight client PlayerState AND non-ammo OutfitsState deltas cannot overwrite the round reset!
         const staleClient = createInitialPlayerState();
         staleClient.gameMode = 'ffa';
         staleClient.shipId = 'nova:381';
@@ -726,7 +778,7 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
         staleClient.kills = 14;
         staleClient.holds = [{ commodity: 'Rare Metals', tons: 10, isMissionCargo: false }];
         staleClient.combatResources = { shipId: 'nova:381', fuel: 200, ammo: {}, revision: 0 };
-        const merged = mergeCombatPlayerState(liveFfaState, staleClient, {
+        const mergeCtx = {
             owner: 'peer-ffa',
             source: 'peer-ffa',
             localUuid: 'server',
@@ -734,13 +786,44 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
             peerIsAdmin: false,
             localEntity: ffaEntity,
             world: ffaRoom,
-        });
+        };
+        const merged = mergeCombatPlayerState(liveFfaState, staleClient, mergeCtx);
         expect(merged.shipId).toBe(CONQUEST_STARTING_SHIP_ID);
         expect(merged.credits).toBe(liveFfaState.credits);
         expect(merged.kills).toBe(0);
         expect(merged.holds).toEqual([]);
 
-        // 3. Offline persisted FFA pilot reset cleanly too
+        const serverStarterOutfits = new Map<string, { count: number }>();
+        const staleNonAmmoOutfits = new Map<string, { count: number }>([
+            ['nova:150', { count: 3 }], // non-ammo shield booster / escape pod
+        ]);
+        const mergedStaleOutfits = mergeCombatOutfits(serverStarterOutfits, staleNonAmmoOutfits, mergeCtx);
+        expect(mergedStaleOutfits.has('nova:150')).toBeFalse();
+
+        // Once the client acknowledges roundResetRevision, normal outfit writes succeed again
+        const ackedClient = createInitialPlayerState();
+        ackedClient.gameMode = 'ffa';
+        ackedClient.combatResources = {
+            shipId: CONQUEST_STARTING_SHIP_ID,
+            fuel: 300,
+            ammo: {},
+            revision: ffaAuthority.balance.revision,
+        };
+        mergeCombatPlayerState(liveFfaState, ackedClient, mergeCtx);
+        const mergedAckedOutfits = mergeCombatOutfits(serverStarterOutfits, staleNonAmmoOutfits, mergeCtx);
+        expect(mergedAckedOutfits.get('nova:150')?.count).toBe(3);
+
+        // 2b. Landing in Frontier (ffa:nova:129) right after startNewRound succeeds cleanly (no 409 Not at this spaceport)!
+        const openReceipt = await combatLedger(playerStore, gameData).transact('tok-ffa-online', {
+            action: 'open',
+            planet: 'nova:200',
+            revision: ffaAuthority.balance.revision,
+            state: liveFfaState,
+        });
+        expect(openReceipt.landed).toBe('nova:200');
+        expect(openReceipt.balance.shipId).toBe(CONQUEST_STARTING_SHIP_ID);
+
+        // 3. Offline persisted FFA pilot reset cleanly to Sol homeworld too
         const storedOffline = await playerStore.get('tok-ffa-offline');
         expect(storedOffline?.shipId).toBe(CONQUEST_STARTING_SHIP_ID);
         expect(storedOffline?.holds).toEqual([]);
@@ -769,5 +852,154 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
         expect(freshFfa.currentSystem).toBe(CONQUEST_SOL_SYSTEM);
         expect(freshFfa.lastLandedPlanet).toBe(CONQUEST_SOL_PLANET);
         expect(freshFfa.conquestFaction).toBeUndefined();
+    });
+
+    it('clears authority.landed on docked pilots during startNewRound so sync/departure cleanly hands back starter Shuttle', async () => {
+        const ledger = combatLedger(playerStore, gameData);
+        const ffaAuthority = ledger.getSync('tok-ffa-online')!;
+        ffaAuthority.landed = 'nova:200';
+        const preWipeRev = ffaAuthority.balance.revision;
+
+        const resp = await fetch(`${baseUrl}/debug/action`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token: DEBUG_TOKEN, action: 'startNewRound', realm: 'ffa' }),
+        });
+        expect(resp.status).toBe(200);
+        expect(ffaAuthority.landed).toBeUndefined();
+
+        // Docked pilot clicking Leave gets 409 on stale close, then recovers via sync with roundReset=true & landed=null
+        const staleState = createInitialPlayerState();
+        staleState.gameMode = 'ffa';
+        staleState.shipId = 'nova:381';
+        staleState.combatResources = { shipId: 'nova:381', fuel: 200, ammo: {}, revision: preWipeRev };
+        await expectAsync(ledger.transact('tok-ffa-online', {
+            action: 'close',
+            planet: 'nova:200',
+            revision: preWipeRev,
+            state: staleState,
+        })).toBeRejectedWithError(/Stale combat transaction/);
+
+        const syncReceipt = await ledger.transact('tok-ffa-online', {
+            action: 'sync',
+            resolveAction: 'close',
+            planet: 'nova:200',
+            revision: preWipeRev,
+            state: staleState,
+        });
+        expect(syncReceipt.landed).toBeNull();
+        expect(syncReceipt.roundReset).toBeTrue();
+        expect(syncReceipt.balance.shipId).toBe(CONQUEST_STARTING_SHIP_ID);
+        expect(syncReceipt.holds).toEqual([]);
+        expect(syncReceipt.kills).toBe(0);
+    });
+
+    it('re-anchors tickMatch to simulation clock cleanly after resetMatch(Date.now())', () => {
+        const conq = new ConquestMatchController({ ruleset: 'conquest' });
+        conq.resetMatch(Date.now(), true, 'Admin started Match #2');
+        // Room simulation clock is small (e.g. 1_000ms -> 3_000ms), NOT wall-clock Date.now()
+        const first = conq.tickMatch(1_000);
+        expect(first.ticketTicked).toBeFalse();
+        const second = conq.tickMatch(3_000);
+        expect(second.ticketTicked).toBeTrue();
+        expect(conq.getState().federationScore).toBeGreaterThan(0);
+        expect(conq.getState().auroranScore).toBeGreaterThan(0);
+
+        const ffa = new ConquestMatchController({ ruleset: 'ffa' });
+        ffa.resetMatch(Date.now(), true, 'Admin started Round #2');
+        ffa.upsertPilot({
+            id: 'pub-pilot',
+            name: 'Ace',
+            faction: 'federation',
+            tier: 3,
+            systemId: CONQUEST_FRONTIER_SYSTEM,
+            isBot: false,
+        });
+        ffa.tickMatch(1_000);
+        ffa.tickMatch(2_500);
+        expect(ffa.getState().topPilots.some(p => p.id === 'pub-pilot')).toBeTrue();
+    });
+
+    it('pays symmetric base auto-sell prices at Earth (Sol) and Aurora in FFA, and +25% at Frontier', async () => {
+        const ledger = combatLedger(playerStore, gameData);
+        const makeFfaMiner = async (token: string, systemId: string) => {
+            const st = createInitialPlayerState();
+            st.gameMode = 'ffa';
+            st.credits = 10_000;
+            st.currentSystem = systemId;
+            st.holds = [{ commodity: 'Rare Crystals', tons: 4, isMissionCargo: false }];
+            await playerStore.save(token, st);
+            const auth = await ledger.get(token);
+            auth.state.holds = [{ commodity: 'Rare Crystals', tons: 4, isMissionCargo: false }];
+            auth.system = systemId;
+            return { st, auth };
+        };
+
+        const earthCase = await makeFfaMiner('tok-ffa-earth', CONQUEST_SOL_SYSTEM);
+        const auroraCase = await makeFfaMiner('tok-ffa-aurora', CONQUEST_AURORA_SYSTEM);
+        const frontierCase = await makeFfaMiner('tok-ffa-frontier', CONQUEST_FRONTIER_SYSTEM);
+
+        const earthReceipt = await ledger.transact('tok-ffa-earth', {
+            action: 'open',
+            planet: CONQUEST_SOL_PLANET,
+            revision: earthCase.auth.balance.revision,
+            state: earthCase.st,
+        });
+        const auroraReceipt = await ledger.transact('tok-ffa-aurora', {
+            action: 'open',
+            planet: CONQUEST_AURORA_PLANET,
+            revision: auroraCase.auth.balance.revision,
+            state: auroraCase.st,
+        });
+        const frontierReceipt = await ledger.transact('tok-ffa-frontier', {
+            action: 'open',
+            planet: 'nova:200',
+            revision: frontierCase.auth.balance.revision,
+            state: frontierCase.st,
+        });
+
+        expect(earthReceipt.autoSellReport?.totalCredits).toBeGreaterThan(0);
+        expect(auroraReceipt.autoSellReport?.totalCredits).toBe(earthReceipt.autoSellReport?.totalCredits);
+        expect(frontierReceipt.autoSellReport?.totalCredits).toBeGreaterThan(
+            earthReceipt.autoSellReport!.totalCredits,
+        );
+    });
+
+    it('keeps a single stable FFA leaderboard entry across ship hull swaps (new entity UUIDs)', async () => {
+        ffaRoom.resources.set(PlayerStoreResource, playerStore);
+
+        // First ship entity UUID for peer-ffa
+        ffaRoom.resources.get(TimeResource)!.time = 2_000;
+        ffaRoom.step();
+
+        const stablePublicId = playerStore.getPublicPilotId('tok-ffa-online');
+        const entriesBefore = ffaController.getState().topPilots.filter(p => !p.isBot);
+        expect(entriesBefore.length).toBe(1);
+        expect(entriesBefore[0]!.id).toBe(stablePublicId);
+
+        // Simulate buying a new ship (brand-new entity UUID, same MultiplayerData.owner peer-ffa)
+        ffaRoom.entities.delete('ship-ffa');
+        const newHullState = createInitialPlayerState();
+        newHullState.pilotName = 'FFA Online Whale';
+        newHullState.gameMode = 'ffa';
+        newHullState.shipId = 'nova:143';
+        const swappedShip = makeShip(gameData.data.Ship.map.get('nova:143')!);
+        swappedShip.components.set(MultiplayerData, { owner: 'peer-ffa' });
+        swappedShip.components.set(PlayerStateComponent, newHullState);
+        ffaRoom.entities.set('ship-ffa-swapped-uuid', swappedShip);
+
+        // Record a kill from the swapped ship entity
+        const victim = makeShip(gameData.data.Ship.map.get('nova:144')!);
+        victim.components.set(MultiplayerData, { owner: 'server' });
+        victim.components.set(LastAttackerComponent, 'ship-ffa-swapped-uuid');
+        ffaRoom.entities.set('victim-ship', victim);
+        ffaRoom.emit(DeathEvent, ffaRoom.resources.get(TimeResource)!, ['victim-ship']);
+        ffaRoom.resources.get(TimeResource)!.time = 3_000;
+        ffaRoom.step();
+
+        const entriesAfter = ffaController.getState().topPilots.filter(p => !p.isBot);
+        expect(entriesAfter.length).toBe(1);
+        expect(entriesAfter[0]!.id).toBe(stablePublicId);
+        expect(entriesAfter[0]!.kills).toBe(1);
     });
 });

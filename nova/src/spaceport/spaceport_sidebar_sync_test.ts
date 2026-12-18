@@ -427,4 +427,129 @@ describe('spaceport sidebar status bar synchronization', () => {
         expect(shownNotices[0]!.text).toContain('cannot sell at origin planet');
         expect(tradeCenterShowSpy).not.toHaveBeenCalled();
     });
+
+    it('blocks Mission BBS hotkey (KeyN) and prevents MissionBoard from loading retail Storyline missions in FFA', async () => {
+        spyOn(Spaceport.prototype, 'build').and.returnValue(Promise.resolve());
+        const planet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            services: ['missionBBS', 'bar', 'outfitter', 'shipyard'],
+        };
+        gameData.data.Planet.map.set('nova:128', planet);
+        const storyMission = {
+            ...getDefaultMissionData(),
+            id: 'nova:700',
+            name: 'Retail Story Mission',
+            availLoc: MissionOfferLocation.MissionComputer,
+            availStel: -1,
+            travelStel: -1,
+            returnStel: -1,
+        };
+        gameData.data.Mission.map.set(storyMission.id, storyMission);
+
+        const spaceport = new Spaceport(gameData as any, planet, controlEvents);
+        const ffaState = createInitialPlayerState();
+        ffaState.gameMode = 'ffa';
+        const ship = new Entity()
+            .addComponent(PlayerStateComponent, ffaState)
+            .addComponent(ShipDataComponent, getDefaultShipData());
+        (spaceport as any).input = ship;
+        (spaceport as any).data = planet;
+
+        const bbsShowSpy = spyOn((spaceport as any).missionBbs, 'show')
+            .and.returnValue(Promise.resolve(ship));
+        await (spaceport as any).controls.controls.missionBBS();
+        expect(bbsShowSpy).not.toHaveBeenCalled();
+
+        // Direct MissionBoard refreshOffers in FFA yields zero offers for both MissionComputer and Bar
+        (spaceport as any).missionBbs.input = ship;
+        await (spaceport as any).missionBbs.refreshOffers();
+        expect((spaceport as any).missionBbs.offers).toEqual([]);
+
+        (spaceport as any).bar.input = ship;
+        await (spaceport as any).bar.refreshOffers();
+        expect((spaceport as any).bar.offers).toEqual([]);
+    });
+
+    it('rebuilds a docked ship to starter Shuttle with stock outfits when Spaceport.done() receives a round-reset receipt', async () => {
+        const { OutfitsStateComponent } = await import('../nova_plugin/outfit_plugin');
+        const { ShipComponent } = await import('../nova_plugin/ship_plugin');
+
+        spyOn(Spaceport.prototype, 'build').and.returnValue(Promise.resolve());
+        const shuttle = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            name: 'Shuttle',
+            fuelCapacity: 300,
+            cargoCapacity: 15,
+            outfits: {},
+        };
+        const kestrel = {
+            ...getDefaultShipData(),
+            id: 'nova:381',
+            name: 'Kestrel',
+            fuelCapacity: 200,
+            cargoCapacity: 60,
+            outfits: { 'nova:150': 2 },
+        };
+        gameData.data.Ship.map.set(shuttle.id, shuttle);
+        gameData.data.Ship.map.set(kestrel.id, kestrel);
+        const planet = { ...getDefaultPlanetData(), id: 'nova:128', name: 'Earth' };
+        gameData.data.Planet.map.set(planet.id, planet);
+
+        const spaceport = new Spaceport(gameData as any, planet, controlEvents);
+        const ffaState = createInitialPlayerState();
+        ffaState.gameMode = 'ffa';
+        ffaState.shipId = 'nova:381';
+        ffaState.credits = 900_000;
+        ffaState.kills = 12;
+        ffaState.holds = [{ commodity: 'Metals', tons: 10, isMissionCargo: false }];
+        ffaState.combatResources = { shipId: 'nova:381', fuel: 200, ammo: {}, revision: 4 };
+
+        const ship = new Entity()
+            .addComponent(PlayerStateComponent, ffaState)
+            .addComponent(ShipComponent, { id: 'nova:381' })
+            .addComponent(ShipDataComponent, kestrel)
+            .addComponent(OutfitsStateComponent, new Map([['nova:150', { count: 2 }]]));
+        (spaceport as any).input = ship;
+        (spaceport as any).data = planet;
+
+        const prevFetch = globalThis.fetch;
+        (globalThis as { fetch?: typeof fetch }).fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body)) as { action: string };
+            if (body.action === 'close') {
+                return { ok: false, status: 409, text: async () => 'Stale combat transaction' } as Response;
+            }
+            // 'sync' returns the authoritative post-round-reset Shuttle state
+            return {
+                ok: true,
+                status: 200,
+                text: async () => '',
+                json: async () => ({
+                    balance: { shipId: 'nova:128', fuel: 300, ammo: {}, revision: 6 },
+                    credits: 10_000,
+                    landed: null,
+                    roundReset: true,
+                    kills: 0,
+                    holds: [],
+                    cargoCapacity: 15,
+                    activeMissions: [],
+                }),
+            } as Response;
+        }) as typeof fetch;
+
+        try {
+            await (spaceport as any).done();
+            expect(ship.components.get(ShipComponent)?.id).toBe('nova:128');
+            expect(ship.components.get(ShipDataComponent)?.id).toBe('nova:128');
+            expect(ship.components.get(OutfitsStateComponent)?.has('nova:150')).toBeFalse();
+            expect(ffaState.shipId).toBe('nova:128');
+            expect(ffaState.credits).toBe(10_000);
+            expect(ffaState.kills).toBe(0);
+            expect(ffaState.holds).toEqual([]);
+        } finally {
+            globalThis.fetch = prevFetch;
+        }
+    });
 });

@@ -14,6 +14,7 @@ import { EntityBudgetResource } from '../entity_budget';
 import { GameDataResource } from '../game_data_resource';
 import { PlatformResource } from '../platform_plugin';
 import { CombatAuthorityComponent } from '../combat_resources';
+import { PlayerStoreResource } from '../player_state';
 import { SystemIdResource } from '../system_id_resource';
 import { isArenaRealmMode, RealmModeResource } from '../realm';
 import {
@@ -48,6 +49,7 @@ import {
     ConquestRuntimeResource,
     ConquestShipsQuery,
     resolveConquestSystemPlanets,
+    resolveStableArenaPilotId,
 } from './runtime';
 import { spawnConquestBotEntity } from './bot_spawning';
 
@@ -76,6 +78,7 @@ export const ConquestMatchSystem = new System({
         Optional(RealmModeResource),
         ConquestRuntimeResource,
         Optional(ConquestMatchControllerResource),
+        Optional(PlayerStoreResource),
     ] as const,
     step(
         _singleton,
@@ -91,6 +94,7 @@ export const ConquestMatchSystem = new System({
         systemGameMode,
         runtime,
         matchControllerResource,
+        playerStore,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
@@ -128,7 +132,7 @@ export const ConquestMatchSystem = new System({
             shipUuid,
             mov,
             shipComp,
-            ,
+            mp,
             ,
             playerState,
             disabled,
@@ -151,13 +155,15 @@ export const ConquestMatchSystem = new System({
                 continue;
             }
             let faction: ConquestFaction | undefined;
+            let stableId = shipUuid;
             if (playerState && isArenaMode(playerState)) {
+                stableId = resolveStableArenaPilotId(mp?.owner, shipUuid, playerStore);
                 faction = isConquestMode(playerState)
                     ? conquestFactionFromGovt(playerConquestFaction(playerState, shipComp?.id))
                     : 'federation';
                 if (shouldSyncPilots) {
                     controller.upsertPilot({
-                        id: shipUuid,
+                        id: stableId,
                         name: playerState.pilotName || 'Captain',
                         faction,
                         tier: estimateHullCombatTier(shipComp?.id),
@@ -166,10 +172,11 @@ export const ConquestMatchSystem = new System({
                     });
                 }
             } else if (conquestBot) {
+                stableId = conquestBot.botId ?? shipUuid;
                 faction = conquestFactionFromGovt(conquestBot.factionGovt);
                 if (shouldSyncPilots) {
                     controller.upsertPilot({
-                        id: conquestBot.botId ?? shipUuid,
+                        id: stableId,
                         name: conquestBot.callsign,
                         faction,
                         tier: estimateHullCombatTier(shipComp?.id, conquestBot.tier),
@@ -186,10 +193,10 @@ export const ConquestMatchSystem = new System({
             if (dx * dx + dy * dy <= captureRadiusSq) {
                 if (faction === 'federation') {
                     fedInZone++;
-                    capturingPilotIds.federation.push(shipUuid);
+                    capturingPilotIds.federation.push(stableId);
                 } else {
                     aurInZone++;
-                    capturingPilotIds.auroran.push(shipUuid);
+                    capturingPilotIds.auroran.push(stableId);
                 }
             }
         }

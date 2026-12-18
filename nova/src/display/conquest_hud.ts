@@ -1,6 +1,7 @@
 import { Entities } from 'nova_ecs/arg_types';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
+import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
@@ -27,7 +28,11 @@ import { findEscapePodOutfit } from '../nova_plugin/escape_pod';
 import { GameDataResource } from '../nova_plugin/game_data_resource';
 import { OutfitsState, OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
-import { PlayerState, PlayerStateComponent } from '../nova_plugin/player_state';
+import {
+    LocalPilotIdResource,
+    PlayerState,
+    PlayerStateComponent,
+} from '../nova_plugin/player_state';
 import { ShipComponent } from '../nova_plugin/ship_plugin';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { domModalManager } from '../ui/dom_modal_manager';
@@ -181,10 +186,11 @@ export function formatConquestHudSnapshot(params: {
     playerState: PlayerState | undefined;
     currentSystemId: string | undefined;
     shipId?: string;
+    localPilotId?: string;
     hullInsured?: boolean;
     now: number;
 }): ConquestHudSnapshot {
-    const { worldState, playerState, currentSystemId, shipId, hullInsured, now } = params;
+    const { worldState, playerState, currentSystemId, shipId, localPilotId, hullInsured, now } = params;
     const visible = Boolean(playerState && isArenaMode(playerState));
     const ruleset: ConquestRuleset = worldState?.ruleset === 'ffa' || isFfaMode(playerState)
         ? 'ffa'
@@ -275,9 +281,12 @@ export function formatConquestHudSnapshot(params: {
     const allTopPilots = worldState?.topPilots ?? [];
     const federationRoster = allTopPilots.filter(p => p.faction === 'federation');
     const auroranRoster = allTopPilots.filter(p => p.faction === 'auroran');
-    const selfLeaderboardEntry = playerState?.pilotName
-        ? allTopPilots.find(p => !p.isBot && p.name === playerState.pilotName)
-        : undefined;
+    const selfLeaderboardEntry = (localPilotId
+        ? allTopPilots.find(p => !p.isBot && p.id === localPilotId)
+        : undefined)
+        ?? (!localPilotId && playerState?.pilotName
+            ? allTopPilots.find(p => !p.isBot && p.name === playerState.pilotName)
+            : undefined);
     const pilotCargoUsed = (playerState?.holds ?? []).reduce(
         (sum, hold) => sum + Math.max(0, hold.tons),
         0,
@@ -886,8 +895,9 @@ const ConquestHudUpdateSystem = new System({
         Optional(SystemIdResource),
         Optional(StatusBarResource),
         Optional(GameDataResource),
+        Optional(LocalPilotIdResource),
     ] as const,
-    step(_singleton, hud, entities, time, systemId, statusBar, gameData) {
+    step(_singleton, hud, entities, time, systemId, statusBar, gameData, localPilotId) {
         const lastScan = lastConquestHudScanAt.get(hud) ?? -Infinity;
         if (time.time - lastScan >= 0 && time.time - lastScan < 100) {
             return;
@@ -903,11 +913,13 @@ const ConquestHudUpdateSystem = new System({
         let playerState: PlayerState | undefined;
         let shipId: string | undefined;
         let outfits: OutfitsState | undefined;
+        let playerOwner: string | undefined;
         for (const entity of entities.values()) {
             if (entity.components.has(PlayerShipSelector)) {
                 playerState = entity.components.get(PlayerStateComponent);
                 shipId = entity.components.get(ShipComponent)?.id;
                 outfits = entity.components.get(OutfitsStateComponent);
+                playerOwner = entity.components.get(MultiplayerData)?.owner;
                 break;
             }
         }
@@ -921,6 +933,7 @@ const ConquestHudUpdateSystem = new System({
             playerState,
             currentSystemId: systemId ?? playerState?.currentSystem,
             shipId,
+            localPilotId: localPilotId ?? (playerOwner && playerOwner !== 'server' ? playerOwner : undefined),
             hullInsured,
             now: time.time,
         });

@@ -726,7 +726,7 @@ export class ConquestMatchController {
     ): ConquestWorldState {
         const nextMatch = incrementMatchNumber ? this.state.matchNumber + 1 : 1;
         this.pilotStats.clear();
-        this.lastTicketTickAt = now;
+        this.lastTicketTickAt = undefined;
         this.matchGeneration++;
         this.botResetGeneration++;
         this.anchoredLaunchSystems.clear();
@@ -948,6 +948,7 @@ export class ConquestMatchController {
         if (this.state.status === 'victory') {
             if (this.state.resetAt !== undefined && now >= this.state.resetAt) {
                 this.resetMatch(now, true);
+                this.lastTicketTickAt = now;
                 return { ticketTicked: false, matchReset: true };
             }
             return { ticketTicked: false, matchReset: false };
@@ -957,7 +958,12 @@ export class ConquestMatchController {
         // ticks with a slightly older clock (prevents cross-room ticket explosions).
         if (this.lastTicketTickAt === undefined) {
             this.lastTicketTickAt = now;
-            return { ticketTicked: false, matchReset: false };
+            const victoryTriggered = this.evaluateVictory(now);
+            if (victoryTriggered) {
+                this.state.updatedAt = now;
+                this.version++;
+            }
+            return { ticketTicked: false, victoryTriggered, matchReset: false };
         }
         if (now < this.lastTicketTickAt) {
             return { ticketTicked: false, matchReset: false };

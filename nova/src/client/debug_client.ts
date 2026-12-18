@@ -246,12 +246,17 @@ export class DebugClient {
                 const live = this.host.player();
                 if (live) {
                     const nextState = detachedCopy(live.entity.components.get(PlayerStateComponent)!);
+                    const activeSystemId = live.world.resources.get(SystemIdResource)
+                        ?? nextState.currentSystem;
                     nextState.shipId = starterHull.id;
                     nextState.holds = [];
                     nextState.activeMissions = [];
                     nextState.kills = 0;
                     setCargoCapacity(nextState, starterHull.cargoCapacity);
                     ensureConquestPocketState(nextState, true);
+                    if (activeSystemId) {
+                        nextState.currentSystem = activeSystemId;
+                    }
                     if (result.balance) {
                         applyCombatReceipt(nextState, {
                             balance: result.balance,

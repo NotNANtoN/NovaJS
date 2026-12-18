@@ -42,6 +42,7 @@ import {
 } from '../nova_plugin/realm';
 import { ArenaRealmHandlesResource } from '../nova_plugin/server_plugin';
 import { ShipComponent, ShipDataComponent } from '../nova_plugin/ship_plugin';
+import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import {
     recordPilotStellarDestruction,
     recordPilotStellarRegeneration,
@@ -198,8 +199,9 @@ export function arenaAdminForWorld(
 
             const ledger = combatLedger(store, gameData);
             const realmRooms = roomsForArenaRealm(root, realm);
-            const liveByToken = new Map<string, { entity: Entity; owner: string }>();
+            const liveByToken = new Map<string, { entity: Entity; owner: string; systemId?: string }>();
             for (const room of realmRooms) {
+                const roomSystemId = room.resources.get(SystemIdResource);
                 for (const entity of room.entities.values()) {
                     const owner = entity.components.get(MultiplayerData)?.owner;
                     if (!owner || owner === 'server' || !entity.components.has(PlayerStateComponent)) {
@@ -207,7 +209,7 @@ export function arenaAdminForWorld(
                     }
                     const token = store.getTokenForPeer(owner);
                     if (token) {
-                        liveByToken.set(token, { entity, owner });
+                        liveByToken.set(token, { entity, owner, systemId: roomSystemId });
                     }
                 }
             }
@@ -242,6 +244,7 @@ export function arenaAdminForWorld(
                 if (normalizeRealmMode(existing.gameMode) !== realm) {
                     continue;
                 }
+                const live = liveByToken.get(token);
                 const freshPersistent: PersistentPlayerState = {
                     ...toPersistentPlayerState(baseStarting),
                     pilotName: existing.pilotName || baseStarting.pilotName,
@@ -261,6 +264,12 @@ export function arenaAdminForWorld(
                 delete freshPersistent.diedAt;
                 const fresh = withComputedFreeSpace(freshPersistent);
                 ensureConquestPocketState(fresh, true);
+                // Keep live online pilots anchored in their active room's system so
+                // landing in Frontier/Aurora does not fail with HTTP 409; lastLandedSystem
+                // and lastLandedPlanet remain reset to homeworld for respawn/menu.
+                if (live?.systemId) {
+                    fresh.currentSystem = live.systemId;
+                }
 
                 const authority = ledger.getSync(token);
                 const prevRevision = Math.max(
@@ -290,12 +299,13 @@ export function arenaAdminForWorld(
                     combatResources: copyCombatResources(nextBalance),
                 });
 
-                const live = liveByToken.get(token);
                 if (authority && !authority.retired) {
                     authority.balance = copyCombatResources(nextBalance);
                     authority.state = freshWithBalance;
                     authority.holdsRevision = nextBalance.revision;
                     authority.roundResetRevision = nextBalance.revision;
+                    authority.lastRemoteRevision = undefined;
+                    authority.landed = undefined;
                     authority.receipts.clear();
                     if (storeRevision !== undefined) {
                         authority.storeRevision = storeRevision;
@@ -303,7 +313,7 @@ export function arenaAdminForWorld(
                     authority.shield = starterHull.physics.shield;
                     authority.armor = starterHull.physics.armor;
                     authority.ionization = 0;
-                    authority.system = fresh.currentSystem;
+                    authority.system = live?.systemId ?? fresh.currentSystem;
                 }
 
                 if (live) {
@@ -334,8 +344,14 @@ export function arenaAdminForWorld(
                     );
                     entity.components.set(BoardingNoticeComponent, { text: alert });
                     if (authority && !authority.retired) {
+                        // Pass explicit revision so recordServerHolds does NOT double-commit.
+                        ledger.reconciliation.recordServerHolds(
+                            owner,
+                            authority,
+                            [],
+                            nextBalance.revision,
+                        );
                         authority.project(entity);
-                        ledger.reconciliation.recordServerHolds(owner, authority, []);
                     }
                     ledger.reconciliation.requestPlayerStateEcho(owner);
                 }

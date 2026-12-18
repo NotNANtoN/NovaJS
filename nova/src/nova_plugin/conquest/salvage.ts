@@ -15,7 +15,7 @@ import { EntityBudgetResource, reserveEntity } from '../entity_budget';
 import { ArmorComponent, ShieldComponent } from '../health_plugin';
 import { resolveDamageSource } from '../npc_hostility';
 import { PlatformResource } from '../platform_plugin';
-import { PlayerStateComponent, releaseCargo } from '../player_state';
+import { PlayerStateComponent, PlayerStoreResource, releaseCargo } from '../player_state';
 import { ShipComponent, ShipDataComponent } from '../ship_plugin';
 import { CombatAuthorityComponent, noteServerHolds } from '../combat_resources';
 import { ServerReconciliationResource } from '../server_reconciliation';
@@ -42,7 +42,11 @@ import {
     resolveConquestMatchController,
 } from '../conquest_match';
 import { advanceConquestContracts } from '../conquest_contracts';
-import { ConquestPlayersQuery, ConquestRuntimeResource } from './runtime';
+import {
+    ConquestPlayersQuery,
+    ConquestRuntimeResource,
+    resolveStableArenaPilotId,
+} from './runtime';
 
 /** Fraction of carried non-mission cargo spilled as physical floating ore on death. */
 export const CONQUEST_DEATH_CARGO_SPILL_RATIO = 0.6;
@@ -193,6 +197,7 @@ export const ConquestSalvageDropSystem = new System({
         GetEntity,
         Optional(MultiplayerData),
         Optional(ServerReconciliationResource),
+        Optional(PlayerStoreResource),
     ] as const,
     step(
         shipComp,
@@ -212,6 +217,7 @@ export const ConquestSalvageDropSystem = new System({
         victimEntity,
         victimMp,
         reconciliation,
+        playerStore,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
@@ -268,8 +274,13 @@ export const ConquestSalvageDropSystem = new System({
                     killerPlayer.credits = Math.max(0, (killerPlayer.credits ?? 0) + bounty);
                     killerPlayer.kills = (killerPlayer.kills ?? 0) + 1;
 
+                    const killerPilotId = resolveStableArenaPilotId(
+                        killerEnt.components.get(MultiplayerData)?.owner,
+                        lastAttackerUuid,
+                        playerStore,
+                    );
                     const warPoints = matchController.recordKill({
-                        killerId: lastAttackerUuid,
+                        killerId: killerPilotId,
                         killerName: killerPlayer.pilotName || 'Captain',
                         killerFaction,
                         killerTier: estimateHullCombatTier(killerShipId),

@@ -612,4 +612,84 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             dom.cleanup();
         }
     });
+
+    it('sets gameMode=ffa on replaceCurrent BEFORE calling archivePilot when replacing an existing FFA pilot', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu } = await import('./start_menu');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const {
+            CONQUEST_SOL_PLANET,
+            CONQUEST_SOL_SYSTEM,
+            CONQUEST_STARTING_SHIP_ID,
+        } = await import('../nova_plugin/conquest_config');
+
+        const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+        dom.storage.set('novaGameMode', 'ffa');
+        const origFetch = globalThis.fetch;
+        (globalThis as { fetch?: typeof fetch }).fetch = (async () => ({
+            ok: true,
+            json: async () => createInitialPlayerState(),
+        })) as unknown as typeof fetch;
+
+        try {
+            const existingFfa = createInitialPlayerState();
+            existingFfa.pilotName = 'Old FFA Whale';
+            existingFfa.gameMode = 'ffa';
+            existingFfa.credits = 500_000;
+
+            const capturedReplace: Array<{
+                gameMode?: string;
+                conquestFaction?: string;
+                currentSystem: string;
+                lastLandedPlanet?: string;
+                shipId: string;
+            }> = [];
+
+            const menu = new StartMenu(undefined, {
+                compatibilityProfile: 'modern',
+                loadRealmPlayerData: async realm => realm === 'ffa'
+                    ? { uuid: 'ffa-peer', playerState: existingFfa, savedAt: 9_000, snapshots: [] }
+                    : undefined,
+            });
+            const selectionPromise = menu.show(
+                { uuid: 'ffa-peer', playerState: existingFfa, savedAt: 9_000 } as any,
+                undefined,
+                undefined,
+                async request => {
+                    if (request.replaceCurrent) {
+                        capturedReplace.push({
+                            gameMode: request.replaceCurrent.gameMode,
+                            conquestFaction: request.replaceCurrent.conquestFaction,
+                            currentSystem: request.replaceCurrent.currentSystem,
+                            lastLandedPlanet: request.replaceCurrent.lastLandedPlanet,
+                            shipId: request.replaceCurrent.shipId,
+                        });
+                    }
+                    return [];
+                },
+            );
+
+            dom.body.querySelector('[data-menu-action="New Pilot"]')!.click();
+            const pilotInput = dom.body.querySelector('.nova-name-input')!;
+            pilotInput.value = 'Fresh FFA Pilot';
+            const launchBtn = dom.body.querySelectorAll('button')
+                .find(b => b.textContent === 'Launch')!;
+            launchBtn.click();
+
+            const selection = await selectionPromise;
+            expect(selection.playerState.gameMode).toBe('ffa');
+            expect(capturedReplace.length).toBe(1);
+            expect(capturedReplace[0]).toEqual({
+                gameMode: 'ffa',
+                conquestFaction: undefined,
+                currentSystem: CONQUEST_SOL_SYSTEM,
+                lastLandedPlanet: CONQUEST_SOL_PLANET,
+                shipId: CONQUEST_STARTING_SHIP_ID,
+            });
+        } finally {
+            globalThis.fetch = origFetch;
+            hideEnteringOverlay();
+            dom.cleanup();
+        }
+    });
 });

@@ -609,18 +609,20 @@ export class StartMenu {
                     const previousShip = slot.ship;
                     const archive = shouldArchivePilot(
                         previous, slot.isNew, slot.savedAt);
+                    state.gameMode = targetRealm;
+                    if (targetRealm === 'conquest') {
+                        state.conquestFaction = this.selectedConquestFaction;
+                        ensureConquestPocketState(state, true);
+                    } else if (targetRealm === 'ffa') {
+                        delete state.conquestFaction;
+                        state.shipId = CONQUEST_STARTING_SHIP_ID;
+                        ensureConquestPocketState(state, true);
+                    } else {
+                        delete state.conquestFaction;
+                    }
                     const launchNewPilot = () => {
                         if (resolved || isCancelled?.() || this.selectedGameMode !== targetRealm) {
                             return;
-                        }
-                        state.gameMode = targetRealm;
-                        if (targetRealm === 'conquest') {
-                            state.conquestFaction = this.selectedConquestFaction;
-                            ensureConquestPocketState(state, true);
-                        } else if (targetRealm === 'ffa') {
-                            delete state.conquestFaction;
-                            state.shipId = CONQUEST_STARTING_SHIP_ID;
-                            ensureConquestPocketState(state, true);
                         }
                         slot.current = state;
                         slot.ship = undefined;
