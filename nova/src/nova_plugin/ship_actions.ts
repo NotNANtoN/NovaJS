@@ -10,7 +10,8 @@ import {
 } from 'nova_ecs/plugins/movement_plugin';
 import { PlayerDeathComponent } from './damage_events';
 import { DestructionStartedComponent } from './destruction_state';
-import { approachTarget, FlightCommand } from './flight_controller';
+import { approachTarget, FlightCommand, headingError, stoppingDistance } from './flight_controller';
+import { wrappedDelta } from './ai_steering';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { createBrakingJumpState, JumpStateComponent } from './jump_plugin';
 import { OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
@@ -23,6 +24,7 @@ import {
 import { WeaponsState } from './weapons_state';
 
 const ZERO_VELOCITY = new Vector(0, 0);
+const FULL_THRUST_MAX_ALIGNMENT_ERROR = Math.PI / 3;
 
 /** Stop firing on every weapon (and optionally clear their tracked targets). */
 export function stopAllWeapons(
@@ -52,12 +54,28 @@ export function applyFlightCommand(
     options?: {
         fallbackTurnTo?: Angle | null;
         fullThrust?: boolean;
+        braking?: boolean;
         stopTurnWhenIdle?: boolean;
     },
 ): void {
-    movement.turnTo = command.turnTo ?? options?.fallbackTurnTo ?? null;
-    movement.accelerating = options?.fullThrust ? 1 : command.accelerating;
-    movement.turnBack = options?.fullThrust ? false : command.turnBack;
+    const turnTo = command.turnTo ?? options?.fallbackTurnTo ?? null;
+    movement.turnTo = turnTo;
+    const misaligned = turnTo instanceof Angle
+        && Math.abs(headingError(movement.rotation, turnTo)) > FULL_THRUST_MAX_ALIGNMENT_ERROR;
+    if (options?.fullThrust) {
+        // Never force accelerating = 1 while nose is misaligned (> pi/3) or
+        // while braking / settled near a destination/ore/planet.
+        const isBrakingOrSettled = command.turnBack
+            || command.turnTo === null
+            || options.braking === true;
+        movement.accelerating = misaligned
+            ? 0
+            : (isBrakingOrSettled ? command.accelerating : 1);
+        movement.turnBack = command.turnBack;
+    } else {
+        movement.accelerating = command.accelerating;
+        movement.turnBack = command.turnBack;
+    }
     if (options?.stopTurnWhenIdle && movement.turnTo === null && !movement.turnBack) {
         movement.turning = 0;
     }
@@ -101,23 +119,38 @@ export function steerTowardPoint(
         stopTurnWhenIdle?: boolean;
     },
 ): void {
-    const directHeading = targetPosition.subtract(movement.position).angle;
+    const dx = wrappedDelta(movement.position.x, targetPosition.x);
+    const dy = wrappedDelta(movement.position.y, targetPosition.y);
+    const distance = Math.hypot(dx, dy);
+    const directHeading = new Angle(Math.atan2(dx, -dy));
     if (!physics) {
-        setThrustHeading(movement, directHeading);
+        const misaligned = Math.abs(headingError(movement.rotation, directHeading))
+            > FULL_THRUST_MAX_ALIGNMENT_ERROR;
+        setThrustHeading(movement, directHeading, misaligned ? 0 : 1);
         return;
     }
+    const standoff = options?.standoff ?? 0;
     const cmd = approachTarget(
         movement,
         { position: targetPosition, velocity: options?.velocity ?? ZERO_VELOCITY },
         physics,
-        { standoff: options?.standoff ?? 0, tolerance: options?.tolerance },
+        { standoff, tolerance: options?.tolerance },
     );
+    const isReversingToBrake = cmd.turnTo !== null
+        && Math.abs(headingError(directHeading, cmd.turnTo)) > Math.PI * 0.5;
+    const brakeHorizon = standoff + Math.max(
+        180,
+        stoppingDistance(movement.velocity.length, physics.acceleration) * 1.4,
+    );
+    const isNearDestinationBraking = isReversingToBrake
+        || (cmd.accelerating === 0 && distance <= brakeHorizon);
     const fallbackTurnTo = options?.fallbackHeading !== undefined
         ? options.fallbackHeading
-        : (options?.fullThrust ? directHeading : null);
+        : (options?.fullThrust && !isNearDestinationBraking ? directHeading : null);
     applyFlightCommand(movement, cmd, {
         fallbackTurnTo,
         fullThrust: options?.fullThrust,
+        braking: isNearDestinationBraking,
         stopTurnWhenIdle: options?.stopTurnWhenIdle,
     });
 }

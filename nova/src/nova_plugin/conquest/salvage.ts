@@ -10,8 +10,10 @@ import { System } from 'nova_ecs/system';
 import { v4 as uuid } from 'uuid';
 import { enforceOreEntityCap, makeOre, oreChunkTons } from '../asteroid_plugin';
 import { BoardingNoticeComponent } from '../boarding_notice';
-import { DeathEvent, LastAttackerComponent } from '../death_plugin';
+import { AppliedDamageEvent, DeathEvent, LastAttackerComponent } from '../death_plugin';
 import { EntityBudgetResource, reserveEntity } from '../entity_budget';
+import { ArmorComponent, ShieldComponent } from '../health_plugin';
+import { resolveDamageSource } from '../npc_hostility';
 import { PlatformResource } from '../platform_plugin';
 import { PlayerStateComponent, releaseCargo } from '../player_state';
 import { ShipComponent, ShipDataComponent } from '../ship_plugin';
@@ -20,10 +22,15 @@ import { ServerReconciliationResource } from '../server_reconciliation';
 import { SystemIdResource } from '../system_id_resource';
 import { RealmModeResource } from '../realm';
 import {
+    CONQUEST_FRIENDLY_FIRE_DAMAGE_FRACTION,
+    CONQUEST_FRIENDLY_FIRE_HIT_THRESHOLD,
+    CONQUEST_FRIENDLY_FIRE_WINDOW_MS,
+    CONQUEST_ROGUE_DURATION_MS,
     ConquestBotComponent,
     ConquestFaction,
     conquestFactionFromGovt,
     estimateHullCombatTier,
+    isBotRogue,
     isConquestMode,
     isConquestPocketSystem,
     playerConquestFaction,
@@ -46,6 +53,108 @@ export const ConquestBotRuntimeCleanupSystem = new System({
     step(_bot, botUuid, runtime) {
         runtime.lastEnemySeenByBot.delete(botUuid);
         runtime.miningCreditAccumByBot.delete(botUuid);
+        for (const key of runtime.friendlyFireByPair.keys()) {
+            const sep = key.indexOf(':');
+            if (key.slice(0, sep) === botUuid || key.slice(sep + 1) === botUuid) {
+                runtime.friendlyFireByPair.delete(key);
+            }
+        }
+    },
+});
+
+/**
+ * Tracks friendly-fire damage between Conquest bots of the same faction:
+ * - A single stray graze is tolerated (no instant civil war).
+ * - Repeated hits (`>= 3` within 10s) OR heavy damage (`> 12%` of victim's max
+ *   shield + armor) flags the offending attacker as rogue (`rogueUntil = now + 45s`)
+ *   so nearby allied bots immediately retaliate and punish the offender!
+ * - An `opportunist` victim that takes > 5% friendly fire may also snap and turn rogue.
+ */
+export const ConquestFriendlyFireSystem = new System({
+    name: 'ConquestFriendlyFire',
+    events: [AppliedDamageEvent],
+    args: [
+        AppliedDamageEvent,
+        ConquestBotComponent,
+        UUID,
+        Entities,
+        PlatformResource,
+        SystemIdResource,
+        ConquestRuntimeResource,
+        Optional(ShieldComponent),
+        Optional(ArmorComponent),
+        Optional(TimeResource),
+        Optional(RealmModeResource),
+    ] as const,
+    step(
+        { shield: shieldDamage, armor: armorDamage, damager },
+        victimBot,
+        victimUuid,
+        entities,
+        platform,
+        systemId,
+        runtime,
+        victimShield,
+        victimArmor,
+        time,
+        systemGameMode,
+    ) {
+        if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
+            return;
+        }
+        if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
+            return;
+        }
+        const totalDamage = shieldDamage + armorDamage;
+        if (!(totalDamage > 0)) {
+            return;
+        }
+        const now = time?.time ?? 0;
+        // Shooting an already-rogue traitor is justified retaliation, not friendly fire.
+        if (isBotRogue(victimBot, now)) {
+            return;
+        }
+        const attribution = resolveDamageSource(damager, entities);
+        const attackerUuid = attribution?.attacker;
+        if (!attackerUuid || attackerUuid === victimUuid) {
+            return;
+        }
+        const attackerEnt = entities.get(attackerUuid);
+        const attackerBot = attackerEnt?.components.get(ConquestBotComponent);
+        if (!attackerBot || attackerBot.factionGovt !== victimBot.factionGovt) {
+            return;
+        }
+        if (isBotRogue(attackerBot, now)) {
+            return;
+        }
+
+        const key = `${victimUuid}:${attackerUuid}`;
+        const prev = runtime.friendlyFireByPair.get(key);
+        const acc = prev && now >= prev.lastAt && (now - prev.lastAt) < CONQUEST_FRIENDLY_FIRE_WINDOW_MS
+            ? prev
+            : { damage: 0, hits: 0, lastAt: now };
+        acc.damage += totalDamage;
+        acc.hits += 1;
+        acc.lastAt = now;
+        runtime.friendlyFireByPair.set(key, acc);
+
+        const totalMaxHp = Math.max(1, (victimShield?.max ?? 0) + (victimArmor?.max ?? 0));
+        const heavyDamage = acc.damage > totalMaxHp * CONQUEST_FRIENDLY_FIRE_DAMAGE_FRACTION;
+        const repeatedDeliberate = acc.hits >= CONQUEST_FRIENDLY_FIRE_HIT_THRESHOLD;
+
+        if (heavyDamage || repeatedDeliberate) {
+            attackerBot.rogueUntil = now + CONQUEST_ROGUE_DURATION_MS;
+            runtime.friendlyFireByPair.delete(key);
+            return;
+        }
+
+        if (
+            victimBot.personality === 'opportunist'
+            && acc.damage > totalMaxHp * 0.05
+        ) {
+            victimBot.rogueUntil = now + CONQUEST_ROGUE_DURATION_MS;
+            runtime.friendlyFireByPair.delete(key);
+        }
     },
 });
 
@@ -53,7 +162,8 @@ export const ConquestBotRuntimeCleanupSystem = new System({
  * When any ship is destroyed in a Conquest pocket system, drop floating Salvage
  * Ore chunks proportional to the ship's hull cost AND spill ~60% of the victim's
  * carried non-mission cargo holds as a cargo piñata, while recording war score,
- * scoreboard stats, and advancing active Kill War Contracts.
+ * scoreboard stats, scheduling persistent roster bot respawns, and advancing
+ * active Kill War Contracts.
  */
 export const ConquestSalvageDropSystem = new System({
     name: 'ConquestSalvageDrop',
@@ -102,20 +212,26 @@ export const ConquestSalvageDropSystem = new System({
         if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
             return;
         }
+        const isConquestRealm = systemGameMode === 'conquest';
         const hasConquestPlayer = players.some(([, state]) => isConquestMode(state));
-        if (!hasConquestPlayer) {
+        if (!isConquestRealm && !hasConquestPlayer) {
             return;
         }
         const cost = shipData?.cost ?? 30_000;
         const bounty = Math.max(4_500, Math.round(cost * 0.35));
         const victimTier = estimateHullCombatTier(shipComp?.id, victimBot?.tier);
+        const now = time?.time ?? 0;
+        const victimWasRogue = isBotRogue(victimBot, now);
         const victimFaction: ConquestFaction | undefined = victimBot
             ? conquestFactionFromGovt(victimBot.factionGovt)
             : (victimPlayer && isConquestMode(victimPlayer)
                 ? conquestFactionFromGovt(playerConquestFaction(victimPlayer, shipComp?.id))
                 : undefined);
-        const now = time?.time ?? 0;
         const matchController = resolveConquestMatchController(matchControllerResource);
+
+        if (victimBot?.botId) {
+            matchController.markBotDied(victimBot.botId, now);
+        }
 
         // Award direct Combat Kill Bounty, War Score & Contract progress to the killer
         if (lastAttackerUuid) {
@@ -128,7 +244,9 @@ export const ConquestSalvageDropSystem = new System({
                 const killerFaction = conquestFactionFromGovt(
                     playerConquestFaction(killerPlayer, killerShipId),
                 );
-                const isFriendlyFire = victimFaction !== undefined && victimFaction === killerFaction;
+                const isFriendlyFire = !victimWasRogue
+                    && victimFaction !== undefined
+                    && victimFaction === killerFaction;
 
                 const victimLabel = victimBot?.callsign
                     ? `${victimBot.callsign} (${shipData?.name ?? 'Warship'})`
@@ -182,10 +300,10 @@ export const ConquestSalvageDropSystem = new System({
                 }
             } else if (killerBot) {
                 const killerFaction = conquestFactionFromGovt(killerBot.factionGovt);
-                if (victimFaction === undefined || victimFaction !== killerFaction) {
+                if (victimWasRogue || victimFaction === undefined || victimFaction !== killerFaction) {
                     killerBot.gatheredCredits += bounty;
                     matchController.recordKill({
-                        killerId: lastAttackerUuid,
+                        killerId: killerBot.botId ?? lastAttackerUuid,
                         killerName: killerBot.callsign,
                         killerFaction,
                         killerTier: estimateHullCombatTier(killerShipId, killerBot.tier),

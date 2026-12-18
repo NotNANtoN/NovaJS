@@ -28,6 +28,7 @@ import {
     enqueueConquestBotTransfer, conquestLinksFor, isConquestMode,
     isConquestPocketSystem, playerConquestFaction,
 } from "./conquest_config";
+import { ConquestMatchControllerResource } from "./conquest_match";
 import { ControlStateEvent } from "./control_state_event";
 import { AppliedDamageEvent } from "./damage_events";
 import { canJump, spendJumpFuel } from "./fuel";
@@ -694,8 +695,9 @@ export const NpcJumpLifecycleSystem = new System({
         MultiplayerData, PlatformResource, Entities, UUID, GetEntity, TimeResource, Optional(GameDataResource),
         Optional(StorylineNpcDepartureRecorderResource),
         Optional(ConquestBotTransferQueueResource),
+        Optional(ConquestMatchControllerResource),
     ] as const,
-    step(state, movement, physics, _npc, multiplayer, platform, entities, uuid, entity, time, gameData, recordDeparture, transferQueue) {
+    step(state, movement, physics, _npc, multiplayer, platform, entities, uuid, entity, time, gameData, recordDeparture, transferQueue, matchController) {
         if (entity.components.has(PlayerShipSelector) || platform !== 'node' || multiplayer.owner !== 'server') return;
         const fallbackDirection = movement.position.lengthSquared > 0
             ? movement.position.normalize() : movement.rotation.getUnitVector();
@@ -724,8 +726,18 @@ export const NpcJumpLifecycleSystem = new System({
                     const conquestBot = entity.components.get(ConquestBotComponent);
                     const departurePosition: [number, number] = [movement.position.x, movement.position.y];
                     if (conquestBot) {
+                        matchController?.markBotTransferred(
+                            conquestBot.botId,
+                            state.to,
+                            conquestBot.tier,
+                            conquestBot.gatheredCredits,
+                            time.time,
+                        );
                         enqueueConquestBotTransfer({
-                            from: state.from, to: state.to, departurePosition,
+                            from: state.from,
+                            to: state.to,
+                            departurePosition,
+                            matchGeneration: matchController?.getMatchGeneration(),
                             botState: { ...conquestBot, mode: conquestBot.mode === 'retreat' ? 'retreat' : 'attack' },
                         }, transferQueue);
                     } else {

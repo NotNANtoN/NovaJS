@@ -15,7 +15,8 @@ import { TimeResource } from "nova_ecs/plugins/time_plugin";
 import { Query } from "nova_ecs/query";
 import { System } from "nova_ecs/system";
 import { Angle } from "nova_ecs/datatypes/angle";
-import { PlayerDeathComponent } from "./death_plugin";
+import { DisabledComponent, PlayerDeathComponent } from "./death_plugin";
+import { wrappedDelta } from "./ai_steering";
 import { ArmorComponent, ShieldComponent } from "./health_plugin";
 import { DestructionStartedComponent } from "./destruction_state";
 import {
@@ -128,6 +129,8 @@ const TargetsQuery = new Query([
     Optional(DestructionStartedComponent),
     Optional(JumpStateComponent),
     Optional(CloakStateComponent),
+    Optional(DisabledComponent),
+    Optional(ArmorComponent),
 ] as const);
 
 type TargetCandidate = readonly [
@@ -143,6 +146,8 @@ type TargetCandidate = readonly [
     any | undefined,
     any | undefined,
     any | undefined,
+    boolean | undefined,
+    { current: number, max: number } | undefined,
 ];
 
 /**
@@ -201,11 +206,19 @@ function getValidTargets(
             destructionStarted,
             jumpState,
             cloakState,
+            disabled,
         ]) => {
             if (targetId === selfUuid) {
                 return false;
             }
-            if (playerDeath || destructionStarted || jumpState?.phase === 'departing' || jumpState?.phase === 'arriving' || (cloakState?.cloaked && cloakState.alpha < 0.5)) {
+            if (
+                playerDeath
+                || destructionStarted
+                || disabled === true
+                || jumpState?.phase === 'departing'
+                || jumpState?.phase === 'arriving'
+                || (cloakState?.cloaked && cloakState.alpha < 0.5)
+            ) {
                 return false;
             }
             const personal = isPersonallyProvoked(
@@ -435,6 +448,7 @@ export const ChooseRandomTargetAI = new System({
             || !currentCandidate
             || currentCandidate[4] !== undefined
             || currentCandidate[9] !== undefined
+            || currentCandidate[12] === true
             || currentCandidate[10]?.phase === 'departing'
             || currentCandidate[10]?.phase === 'arriving'
             || (currentCandidate[11]?.cloaked && (currentCandidate[11]?.alpha ?? 1) < 0.5)
@@ -538,18 +552,44 @@ export const ChooseRandomTargetAI = new System({
                 return;
             }
         }
-        const selected = validTargets
-            .map(targetId => candidateByUuid.get(targetId))
-            .filter(candidate => candidate !== undefined)
-            .sort((a, b) => {
-                const distanceA = a[1].position.subtract(movementState.position)
-                    .lengthSquared;
-                const distanceB = b[1].position.subtract(movementState.position)
-                    .lengthSquared;
-                return distanceA - distanceB || a[0].localeCompare(b[0]);
-            })[0];
+        let bestTargetUuid: string | undefined;
+        let bestScore = -Infinity;
+        for (const targetId of validTargets) {
+            const cand = candidateByUuid.get(targetId);
+            if (!cand) continue;
+            const dx = wrappedDelta(movementState.position.x, cand[1].position.x);
+            const dy = wrappedDelta(movementState.position.y, cand[1].position.y);
+            const dist = Math.hypot(dx, dy);
+            const proximityScore = 1_000 / (dist + 180);
+            const provokedBonus = isPersonallyProvoked(provocations, uuid, targetId) ? 3.0 : 0;
+            const hysteresisBonus = targetId === target.target ? 1.2 : 0;
+            const candShipData = cand[6];
+            const threatBonus = candShipData && candShipData.strength > 0
+                ? Math.min(1.6, candShipData.strength / 60)
+                : 0;
+            const candShield = cand[7];
+            const candArmor = cand[13];
+            const maxHp = (candShield?.max ?? 0) + (candArmor?.max ?? 0);
+            const curHp = (candShield?.current ?? 0) + (candArmor?.current ?? 0);
+            const hpRatio = maxHp > 0 ? Math.max(0, Math.min(1, curHp / maxHp)) : 1;
+            const lowHpFinishBonus = (1 - hpRatio) * 2.0;
+            const score = proximityScore
+                + provokedBonus
+                + hysteresisBonus
+                + threatBonus
+                + lowHpFinishBonus;
+            if (
+                score > bestScore + 1e-6
+                || (Math.abs(score - bestScore) <= 1e-6
+                    && bestTargetUuid !== undefined
+                    && targetId.localeCompare(bestTargetUuid) < 0)
+            ) {
+                bestScore = score;
+                bestTargetUuid = targetId;
+            }
+        }
 
-        target.target = selected?.[0];
+        target.target = bestTargetUuid;
     }
 });
 

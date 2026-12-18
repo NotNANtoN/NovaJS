@@ -1165,9 +1165,20 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
         // The damaged Auroran Tier 0 Shuttle miner also switches to 'retreat' toward Aurora
         expect(auroranShuttleMiner.components.get(ConquestBotComponent)?.mode).toBe('retreat');
 
-        // When the retreating Shuttle miner reaches Aurora (0, 0), it repairs its shields & armor!
+        // When the retreating Shuttle miner reaches Aurora (0, 0), it begins a brief repair dwell
+        // and gradually ramps shields & armor (no instant 1-frame heal + bounce!).
         auroranShuttleMiner.components.get(MovementStateComponent)!.position = new Position(0, 0);
+        const time = world.resources.get(TimeResource)!;
+        time.fixedDelta_ms = 500;
         world.step();
+        expect(auroranShuttleMiner.components.get(ShieldComponent)!.current).toBeGreaterThan(40);
+        expect(auroranShuttleMiner.components.get(ShieldComponent)!.current).toBeLessThan(100);
+        expect(auroranShuttleMiner.components.get(ConquestBotComponent)?.mode).toBe('retreat');
+
+        // Stepping through the repair dwell (~3s) restores shields & armor to 100%.
+        for (let i = 0; i < 6; i++) {
+            world.step();
+        }
         expect(auroranShuttleMiner.components.get(ShieldComponent)?.current).toBe(100);
         expect(auroranShuttleMiner.components.get(ArmorComponent)?.current).toBe(80);
     });

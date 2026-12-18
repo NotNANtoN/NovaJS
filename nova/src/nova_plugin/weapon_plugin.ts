@@ -80,7 +80,7 @@ import {
 export const WeaponBurstPaymentsComponent =
     new Component<Map<string, Set<number>>>('WeaponBurstPaymentsComponent');
 
-const NpcWeaponFuelComponent = new Component<{ current: number }>('NpcWeaponFuel');
+export const NpcWeaponFuelComponent = new Component<{ current: number }>('NpcWeaponFuel');
 export const NpcWeaponAmmoComponent = new Component<Map<string, number>>('NpcWeaponAmmo');
 const PlayerBurstPaymentsComponent = new Component<Map<string, { token: number; copies: Set<number> }>>('PlayerBurstPayments');
 
@@ -1235,6 +1235,37 @@ const ControlPlayerWeapons = new System({
     }
 });
 
+/**
+ * Gentle passive energy capacitor recharge for NPC ships so energy-weapon NPCs
+ * do not permanently run dry after ~30 seconds of firing.
+ */
+export const NpcWeaponFuelRechargeSystem = new System({
+    name: 'NpcWeaponFuelRecharge',
+    args: [
+        NpcWeaponFuelComponent,
+        ShipDataComponent,
+        TimeResource,
+        PlatformResource,
+        MultiplayerData,
+        Optional(PlayerStateComponent),
+    ] as const,
+    step(tank, shipData, time, platform, multiplayer, playerState) {
+        if (platform !== 'node' || multiplayer.owner !== 'server' || playerState) {
+            return;
+        }
+        const maxFuel = shipData.fuelCapacity ?? 0;
+        if (!(maxFuel > 0) || tank.current >= maxFuel) {
+            return;
+        }
+        const dt = time.delta_s > 0 ? Math.min(1, time.delta_s) : 0;
+        if (dt <= 0) {
+            return;
+        }
+        const rechargeRatePerSec = Math.max(12, maxFuel * 0.08);
+        tank.current = Math.min(maxFuel, tank.current + rechargeRatePerSec * dt);
+    },
+});
+
 export const WeaponPlugin: Plugin = {
     name: 'WeaponPlugin',
     build(world) {
@@ -1256,6 +1287,7 @@ export const WeaponPlugin: Plugin = {
         world.addComponent(NpcWeaponFuelComponent);
         world.addComponent(NpcWeaponAmmoComponent);
         world.addComponent(ServerFireCadenceComponent);
+        world.addSystem(NpcWeaponFuelRechargeSystem);
         world.addSystem(WeaponsSystem);
         world.addSystem(ServerFireIntentSystem);
         world.addSystem(FireLogSpawnSystem);

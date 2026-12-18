@@ -3,16 +3,26 @@ import { Component } from 'nova_ecs/component';
 import { excludeFromStateHash, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Resource } from 'nova_ecs/resource';
 import type { Entity } from 'nova_ecs/entity';
+import { fnv1a32 } from '../common/hash';
 import {
+    AURORAN_GOVT,
+    AURORAN_PILOT_NAMES,
     CONQUEST_AURORA_SYSTEM,
+    CONQUEST_BOT_ARCHETYPES,
     CONQUEST_CORRIDOR_SYSTEMS,
     CONQUEST_FRONTIER_SYSTEM,
+    CONQUEST_ROSTER_SIZE_PER_FACTION,
     CONQUEST_SOL_SYSTEM,
     CONQUEST_SYSTEM_LABELS,
+    ConquestBotArchetype,
+    ConquestBotPersonality,
     ConquestFaction,
     ConquestFactionCodec,
     ConquestSectorOwner,
     ConquestSectorOwnerCodec,
+    FEDERATION_GOVT,
+    FEDERATION_PILOT_NAMES,
+    pickConquestPersonality,
 } from './conquest_config';
 
 export const CONQUEST_STATE_ENTITY_UUID = 'conquest-match-state';
@@ -286,6 +296,101 @@ export function findConquestWorldState(
     return undefined;
 }
 
+export const CONQUEST_ROSTER_LAUNCH_STAGGER_MS = 2_200;
+export const CONQUEST_BOT_RESPAWN_MIN_MS = 12_000;
+export const CONQUEST_BOT_RESPAWN_RANGE_MS = 8_000;
+
+export interface ConquestRosterBot {
+    readonly botId: string;
+    readonly callsign: string;
+    readonly faction: ConquestFaction;
+    readonly factionGovt: number;
+    readonly archetype: ConquestBotArchetype;
+    readonly personality: ConquestBotPersonality;
+    readonly homeSystem: string;
+    currentSystem: string;
+    alive: boolean;
+    spawnedInWorld: boolean;
+    respawnAt: number;
+    kills: number;
+    tier: number;
+    gatheredCredits: number;
+    entityUuid?: string;
+    initialLaunchSlot?: number;
+    transferredAt?: number;
+}
+
+const BALANCED_ROSTER_PERSONALITIES: readonly ConquestBotPersonality[] = [
+    'raider',
+    'upgrader',
+    'guardian',
+    'curious',
+    'raider',
+    'upgrader',
+    'guardian',
+    'opportunist',
+];
+
+function buildInitialConquestRoster(
+    now: number,
+    matchNumber: number,
+): Map<string, ConquestRosterBot> {
+    const roster = new Map<string, ConquestRosterBot>();
+    const perFaction = CONQUEST_ROSTER_SIZE_PER_FACTION;
+
+    const specs: ReadonlyArray<{
+        prefix: string;
+        faction: ConquestFaction;
+        govt: number;
+        homeSystem: string;
+        names: readonly string[];
+    }> = [
+        {
+            prefix: 'fed',
+            faction: 'federation',
+            govt: FEDERATION_GOVT,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            names: FEDERATION_PILOT_NAMES,
+        },
+        {
+            prefix: 'aur',
+            faction: 'auroran',
+            govt: AURORAN_GOVT,
+            homeSystem: CONQUEST_AURORA_SYSTEM,
+            names: AURORAN_PILOT_NAMES,
+        },
+    ];
+
+    for (const spec of specs) {
+        for (let i = 0; i < perFaction; i++) {
+            const nameIdx = (i + (matchNumber - 1) * 3) % spec.names.length;
+            const callsign = spec.names[nameIdx]!;
+            const botId = `${spec.prefix}-${i}`;
+            const archetype = CONQUEST_BOT_ARCHETYPES[i % CONQUEST_BOT_ARCHETYPES.length]!;
+            const personality = BALANCED_ROSTER_PERSONALITIES[i]
+                ?? pickConquestPersonality(`${botId}:m${matchNumber}`, archetype);
+            roster.set(botId, {
+                botId,
+                callsign,
+                faction: spec.faction,
+                factionGovt: spec.govt,
+                archetype,
+                personality,
+                homeSystem: spec.homeSystem,
+                currentSystem: spec.homeSystem,
+                alive: false,
+                spawnedInWorld: false,
+                respawnAt: now + i * CONQUEST_ROSTER_LAUNCH_STAGGER_MS,
+                kills: 0,
+                tier: 0,
+                gatheredCredits: 0,
+                initialLaunchSlot: i,
+            });
+        }
+    }
+    return roster;
+}
+
 /**
  * Shared server-authoritative Conquest match controller spanning all 3 corridor
  * rooms (`Sol`, `Frontier`, `Aurora`) in the Node process.
@@ -293,10 +398,13 @@ export function findConquestWorldState(
 export class ConquestMatchController {
     private state: ConquestWorldState;
     private readonly pilotStats = new Map<string, ConquestPilotStat>();
+    private roster: Map<string, ConquestRosterBot>;
     private readonly resetDelayMs: number;
     private readonly targetScore: number;
     private lastTicketTickAt?: number;
     private version = 1;
+    private matchGeneration = 1;
+    private readonly anchoredLaunchSystems = new Set<string>();
 
     constructor(options: ConquestMatchOptions = {}, now = 0) {
         this.targetScore = options.targetScore ?? CONQUEST_TARGET_SCORE;
@@ -305,6 +413,7 @@ export class ConquestMatchController {
             targetScore: this.targetScore,
             resetDelayMs: this.resetDelayMs,
         });
+        this.roster = buildInitialConquestRoster(now, 1);
     }
 
     getState(): ConquestWorldState {
@@ -313,6 +422,150 @@ export class ConquestMatchController {
 
     getVersion(): number {
         return this.version;
+    }
+
+    getMatchGeneration(): number {
+        return this.matchGeneration;
+    }
+
+    getRoster(): ConquestRosterBot[] {
+        return [...this.roster.values()];
+    }
+
+    /** Zero-allocation iterator over roster entries for 60 Hz simulation loops. */
+    rosterValues(): IterableIterator<ConquestRosterBot> {
+        return this.roster.values();
+    }
+
+    getRosterBot(botId: string): ConquestRosterBot | undefined {
+        return this.roster.get(botId);
+    }
+
+    /**
+     * Claims the next roster bot ready to launch from its home planet in
+     * `systemId` (either initial match launch or after death respawn cooldown).
+     * Never spawns mid-space or in non-home systems.
+     */
+    claimDueHomeLaunch(systemId: string, now: number): ConquestRosterBot | undefined {
+        if (!this.anchoredLaunchSystems.has(systemId)) {
+            this.anchoredLaunchSystems.add(systemId);
+            for (const bot of this.roster.values()) {
+                if (
+                    bot.homeSystem === systemId
+                    && !bot.alive
+                    && !bot.spawnedInWorld
+                    && bot.initialLaunchSlot !== undefined
+                ) {
+                    bot.respawnAt = now + bot.initialLaunchSlot * CONQUEST_ROSTER_LAUNCH_STAGGER_MS;
+                }
+            }
+        }
+        for (const bot of this.roster.values()) {
+            if (
+                bot.homeSystem === systemId
+                && !bot.alive
+                && !bot.spawnedInWorld
+                && now >= bot.respawnAt
+            ) {
+                bot.alive = true;
+                bot.spawnedInWorld = true;
+                bot.currentSystem = systemId;
+                bot.tier = 0;
+                bot.gatheredCredits = 0;
+                bot.initialLaunchSlot = undefined;
+                bot.transferredAt = undefined;
+                return bot;
+            }
+        }
+        return undefined;
+    }
+
+    markBotSpawned(botId: string, systemId: string, entityUuid: string): void {
+        const bot = this.roster.get(botId);
+        if (!bot) return;
+        bot.alive = true;
+        bot.spawnedInWorld = true;
+        bot.currentSystem = systemId;
+        bot.entityUuid = entityUuid;
+        bot.transferredAt = undefined;
+    }
+
+    markBotTransferred(
+        botId: string | undefined,
+        toSystem: string,
+        tier: number,
+        gatheredCredits: number,
+        now?: number,
+    ): void {
+        if (!botId) return;
+        const bot = this.roster.get(botId);
+        if (!bot) return;
+        bot.alive = true;
+        bot.spawnedInWorld = false;
+        bot.currentSystem = toSystem;
+        bot.tier = tier;
+        bot.gatheredCredits = gatheredCredits;
+        bot.entityUuid = undefined;
+        bot.transferredAt = now;
+    }
+
+    markBotArrived(
+        botId: string | undefined,
+        systemId: string,
+        entityUuid: string,
+        tier?: number,
+        gatheredCredits?: number,
+    ): void {
+        if (!botId) return;
+        const bot = this.roster.get(botId);
+        if (!bot) return;
+        bot.alive = true;
+        bot.spawnedInWorld = true;
+        bot.currentSystem = systemId;
+        bot.entityUuid = entityUuid;
+        bot.transferredAt = undefined;
+        if (tier !== undefined) bot.tier = tier;
+        if (gatheredCredits !== undefined) bot.gatheredCredits = gatheredCredits;
+    }
+
+    markBotDied(
+        botId: string | undefined,
+        now: number,
+        respawnCooldownMs?: number,
+    ): void {
+        if (!botId) return;
+        const bot = this.roster.get(botId);
+        if (!bot) return;
+        const delayMs = respawnCooldownMs ?? (
+            CONQUEST_BOT_RESPAWN_MIN_MS
+            + (fnv1a32(`${botId}:${Math.floor(now)}`) % CONQUEST_BOT_RESPAWN_RANGE_MS)
+        );
+        bot.alive = false;
+        bot.spawnedInWorld = false;
+        bot.entityUuid = undefined;
+        bot.transferredAt = undefined;
+        bot.currentSystem = bot.homeSystem;
+        bot.tier = 0;
+        bot.gatheredCredits = 0;
+        bot.respawnAt = now + delayMs;
+    }
+
+    syncRosterBotProgress(
+        botId: string | undefined,
+        systemId: string,
+        tier: number,
+        gatheredCredits: number,
+        entityUuid: string,
+    ): void {
+        if (!botId) return;
+        const bot = this.roster.get(botId);
+        if (!bot) return;
+        bot.alive = true;
+        bot.spawnedInWorld = true;
+        bot.currentSystem = systemId;
+        bot.tier = tier;
+        bot.gatheredCredits = gatheredCredits;
+        bot.entityUuid = entityUuid;
     }
 
     getSector(systemId: string): ConquestSectorState | undefined {
@@ -327,6 +580,9 @@ export class ConquestMatchController {
         const nextMatch = incrementMatchNumber ? this.state.matchNumber + 1 : 1;
         this.pilotStats.clear();
         this.lastTicketTickAt = now;
+        this.matchGeneration++;
+        this.anchoredLaunchSystems.clear();
+        this.roster = buildInitialConquestRoster(now, nextMatch);
         this.state = createInitialConquestWorldState(
             now,
             { targetScore: this.targetScore, resetDelayMs: this.resetDelayMs },
@@ -421,6 +677,20 @@ export class ConquestMatchController {
         stat.kills += 1;
         stat.bountyEarned += Math.max(0, Math.round(params.bounty));
 
+        if (params.isBot) {
+            const directRoster = this.roster.get(params.killerId);
+            if (directRoster) {
+                directRoster.kills += 1;
+            } else {
+                for (const rb of this.roster.values()) {
+                    if (rb.entityUuid === params.killerId || rb.callsign === params.killerName) {
+                        rb.kills += 1;
+                        break;
+                    }
+                }
+            }
+        }
+
         const warPoints = CONQUEST_KILL_WAR_SCORE
             + (params.victimTier >= 3 ? CONQUEST_HEAVY_KILL_BONUS_SCORE : 0);
         this.addWarScore(params.killerFaction, warPoints, params.now);
@@ -493,9 +763,13 @@ export class ConquestMatchController {
             return { ticketTicked: false, matchReset: false };
         }
 
-        // Guard against clock rewinds across independent worlds/tests
-        if (this.lastTicketTickAt === undefined || now < this.lastTicketTickAt) {
+        // Initialize once, and never rewind `lastTicketTickAt` when another room
+        // ticks with a slightly older clock (prevents cross-room ticket explosions).
+        if (this.lastTicketTickAt === undefined) {
             this.lastTicketTickAt = now;
+            return { ticketTicked: false, matchReset: false };
+        }
+        if (now < this.lastTicketTickAt) {
             return { ticketTicked: false, matchReset: false };
         }
 

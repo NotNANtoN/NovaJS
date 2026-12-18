@@ -315,6 +315,73 @@ export function pickUniqueConquestCallsign(
     return `${base} ${++fallbackCallsignCounter}`;
 }
 
+export const CONQUEST_BOT_PERSONALITIES = [
+    'curious',
+    'upgrader',
+    'raider',
+    'guardian',
+    'opportunist',
+] as const;
+
+export type ConquestBotPersonality = typeof CONQUEST_BOT_PERSONALITIES[number];
+
+export const ConquestBotPersonalityCodec = t.union([
+    t.literal('curious'),
+    t.literal('upgrader'),
+    t.literal('raider'),
+    t.literal('guardian'),
+    t.literal('opportunist'),
+]);
+
+export const CONQUEST_ROSTER_SIZE_PER_FACTION = 8;
+export const CONQUEST_ROGUE_DURATION_MS = 45_000;
+export const CONQUEST_FRIENDLY_FIRE_DAMAGE_FRACTION = 0.12;
+export const CONQUEST_FRIENDLY_FIRE_HIT_THRESHOLD = 3;
+export const CONQUEST_FRIENDLY_FIRE_WINDOW_MS = 10_000;
+export const CONQUEST_REPAIR_DWELL_MS = 2_800;
+
+/**
+ * Deterministic weighted personality assignment (~10% opportunist traitor/mercenary,
+ * with archetype affinity so interceptors skew curious/raider and capitals skew
+ * upgrader/guardian).
+ */
+export function pickConquestPersonality(
+    seedKey: string,
+    archetype?: ConquestBotArchetype,
+): ConquestBotPersonality {
+    const roll = fnv1a32(`${seedKey}:personality`) % 100;
+    if (roll < 10) {
+        return 'opportunist';
+    }
+    switch (archetype) {
+        case 'interceptor':
+            if (roll < 45) return 'curious';
+            if (roll < 75) return 'raider';
+            return roll < 88 ? 'upgrader' : 'guardian';
+        case 'capital':
+            if (roll < 46) return 'upgrader';
+            if (roll < 80) return 'guardian';
+            return roll < 92 ? 'raider' : 'curious';
+        case 'striker':
+            if (roll < 50) return 'raider';
+            if (roll < 72) return 'curious';
+            return roll < 86 ? 'upgrader' : 'guardian';
+        case 'gunship':
+        default:
+            if (roll < 36) return 'guardian';
+            if (roll < 64) return 'raider';
+            if (roll < 86) return 'upgrader';
+            return 'curious';
+    }
+}
+
+export function isBotRogue(
+    bot: Pick<ConquestBotState, 'rogueUntil'> | undefined,
+    now: number,
+): boolean {
+    return Boolean(bot?.rogueUntil !== undefined && now < bot.rogueUntil);
+}
+
 export const ConquestBotArchetypeCodec = t.union([
     t.literal('interceptor'),
     t.literal('gunship'),
@@ -339,6 +406,7 @@ export const ConquestBotStateCodec = t.intersection([
         upgradePending: t.boolean,
     }),
     t.partial({
+        botId: t.string,
         squadId: t.string,
         squadLeaderUuid: t.string,
         garrison: t.boolean,
@@ -347,6 +415,9 @@ export const ConquestBotStateCodec = t.intersection([
             commodity: t.string,
             tons: t.number,
         })),
+        personality: ConquestBotPersonalityCodec,
+        rogueUntil: t.number,
+        repairingUntil: t.number,
     }),
 ]);
 
@@ -366,6 +437,8 @@ export interface ConquestBotTransfer {
     to: string;
     departurePosition: [number, number];
     botState: ConquestBotState;
+    matchGeneration?: number;
+    retries?: number;
 }
 
 export class ConquestBotTransferQueue {
@@ -377,7 +450,7 @@ export class ConquestBotTransferQueue {
             queue = [];
             this.pendingBySystem.set(transfer.to, queue);
         }
-        if (queue.length < 16) {
+        if (queue.length < 32) {
             queue.push({
                 ...transfer,
                 departurePosition: [
@@ -530,6 +603,7 @@ export function shouldBotRetreat(params: {
     enemyPower: number;
     maxEnemyTier: number;
     isGarrison?: boolean;
+    personality?: ConquestBotPersonality;
 }): boolean {
     const {
         selfTier,
@@ -538,6 +612,7 @@ export function shouldBotRetreat(params: {
         enemyPower,
         maxEnemyTier,
         isGarrison,
+        personality,
     } = params;
     if (enemyPower <= 0) {
         return false;
@@ -545,8 +620,26 @@ export function shouldBotRetreat(params: {
     if (isGarrison) {
         return selfHealthRatio < 0.22 && enemyPower > friendlyPower * 1.25;
     }
-    // 1. Critical damage (< 35% HP) while any enemy threat is present
-    if (selfHealthRatio < CONQUEST_RETREAT_CRITICAL_HP_RATIO) {
+    let criticalHp = CONQUEST_RETREAT_CRITICAL_HP_RATIO;
+    let powerRatio = CONQUEST_RETREAT_POWER_RATIO;
+    if (personality === 'upgrader') {
+        criticalHp = 0.45;
+        powerRatio = 1.35;
+    } else if (personality === 'guardian') {
+        criticalHp = 0.25;
+        powerRatio = 2.0;
+    } else if (personality === 'curious') {
+        criticalHp = 0.40;
+        powerRatio = 1.45;
+    } else if (personality === 'raider') {
+        criticalHp = 0.30;
+        powerRatio = 1.75;
+    } else if (personality === 'opportunist') {
+        criticalHp = 0.42;
+        powerRatio = 1.40;
+    }
+    // 1. Critical damage while any enemy threat is present
+    if (selfHealthRatio < criticalHp) {
         return true;
     }
     // 2. Tier 0 Shuttles evade any military warship (Tier 1+) or when damaged (< 55% HP)
@@ -561,8 +654,8 @@ export function shouldBotRetreat(params: {
     ) {
         return true;
     }
-    // 3. Outmatched by superior local enemy force (enemyPower > friendlyPower * 1.65)
-    if (enemyPower > Math.max(0.5, friendlyPower) * CONQUEST_RETREAT_POWER_RATIO) {
+    // 4. Outmatched by superior local enemy force
+    if (enemyPower > Math.max(0.5, friendlyPower) * powerRatio) {
         return true;
     }
     return false;
@@ -570,8 +663,9 @@ export function shouldBotRetreat(params: {
 
 /**
  * Pure utility score for selecting the optimal hostile target:
- * balances proximity, squad focus-fire, finisher bonus on damaged hulls,
- * and winnable tier matchups.
+ * balances proximity, target-switch hysteresis, anti-dogpile attacker
+ * saturation, squad focus-fire, threat/DPS + hull-tier matchup weighting,
+ * finisher bonus on damaged hulls, and bot personality priorities.
  */
 export function scoreEnemyTargetUtility(params: {
     distance: number;
@@ -580,14 +674,71 @@ export function scoreEnemyTargetUtility(params: {
     targetHealthRatio: number;
     isSquadTarget: boolean;
     isLastAttacker: boolean;
+    isCurrentTarget?: boolean;
+    alreadyTargetedByCount?: number;
+    targetPower?: number;
+    isRogueTraitor?: boolean;
+    isThreateningAlly?: boolean;
+    personality?: ConquestBotPersonality;
 }): number {
     const proximityScore = 1_200 / (Math.max(0, params.distance) + 180);
     const focusFireBonus = params.isSquadTarget ? 3.5 : 0;
     const retaliationBonus = params.isLastAttacker ? 1.25 : 0;
-    const finisherBonus = (1 - Math.max(0, Math.min(1, params.targetHealthRatio))) * 2.2;
+    const hysteresisBonus = params.isCurrentTarget ? 1.8 : 0;
+    const rogueBonus = params.isRogueTraitor ? 2.2 : 0;
+    const clampedHp = Math.max(0, Math.min(1, params.targetHealthRatio));
+    const finisherBonus = (1 - clampedHp) * 2.2;
+
+    // Anti-dogpile: penalize piling onto an enemy already engaged by multiple allies.
+    const saturationCount = Math.max(0, Math.min(4, params.alreadyTargetedByCount ?? 0));
+    const saturationPenalty = saturationCount * -1.35;
+
+    // Threat/DPS + hull-tier matchup weighting:
+    // Heavy cruisers/destroyers prioritize peer warships over harmless Shuttles;
+    // light fighters prefer winnable matchups instead of solo-diving dreadnoughts.
     const tierDiff = params.targetTier - params.selfTier;
-    const matchupBonus = tierDiff <= 1 ? 0.8 : (tierDiff >= 3 ? -1.4 : 0);
-    return proximityScore + focusFireBonus + retaliationBonus + finisherBonus + matchupBonus;
+    let matchupBonus = 0;
+    if (params.selfTier >= 4) {
+        if (params.targetTier === 0) {
+            matchupBonus = -2.2;
+        } else if (params.targetTier >= 3) {
+            matchupBonus = 1.6 + Math.min(0.8, (params.targetTier - 3) * 0.25);
+        } else {
+            matchupBonus = 0.2;
+        }
+    } else {
+        matchupBonus = tierDiff <= 1 ? 0.85 : (tierDiff >= 3 ? -1.5 : 0);
+    }
+
+    const threatBonus = params.targetPower !== undefined && params.targetPower > 0
+        ? Math.min(2.2, params.targetPower * 0.14)
+        : 0;
+
+    // Personality-specific target preference
+    let personalityBonus = 0;
+    if (params.personality === 'guardian' && params.isThreateningAlly) {
+        personalityBonus += 1.5;
+    } else if (params.isThreateningAlly) {
+        personalityBonus += 0.35;
+    }
+    if (params.personality === 'raider' && params.targetTier <= 2) {
+        personalityBonus += 1.0;
+    } else if (params.personality === 'opportunist' && params.targetTier >= 3 && clampedHp < 0.35) {
+        personalityBonus += 2.5;
+    } else if (params.personality === 'curious' && saturationCount === 0) {
+        personalityBonus += 0.6;
+    }
+
+    return proximityScore
+        + focusFireBonus
+        + retaliationBonus
+        + hysteresisBonus
+        + rogueBonus
+        + finisherBonus
+        + saturationPenalty
+        + matchupBonus
+        + threatBonus
+        + personalityBonus;
 }
 
 const AURORAN_HULL_SET = new Set<string>([
