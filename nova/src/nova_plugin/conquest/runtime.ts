@@ -109,12 +109,20 @@ export function garrisonTiersForGovt(govt: number): readonly number[] {
         ? AURORAN_GARRISON_TIERS
         : FEDERATION_GARRISON_TIERS;
 }
+export interface FriendlyFireAccumulator {
+    damage: number;
+    hits: number;
+    lastAt: number;
+}
+
 export interface ConquestRuntimeState {
     nextBotSpawnAt?: number;
     nextRivalRaidWaveAt?: number;
     matchStartedAt?: number;
+    lastMatchGeneration?: number;
     lastEnemySeenByBot: Map<string, number>;
     miningCreditAccumByBot: Map<string, number>;
+    friendlyFireByPair: Map<string, FriendlyFireAccumulator>;
     lastStateBroadcast?: { at: number; version: number };
     lastPilotSyncAt?: number;
 }
@@ -126,6 +134,7 @@ export function createConquestRuntimeState(): ConquestRuntimeState {
     return {
         lastEnemySeenByBot: new Map(),
         miningCreditAccumByBot: new Map(),
+        friendlyFireByPair: new Map(),
     };
 }
 
@@ -140,8 +149,10 @@ export function resetConquestRuntimeState(runtime?: ConquestRuntimeState): void 
     runtime.nextBotSpawnAt = undefined;
     runtime.nextRivalRaidWaveAt = undefined;
     runtime.matchStartedAt = undefined;
+    runtime.lastMatchGeneration = undefined;
     runtime.lastEnemySeenByBot.clear();
     runtime.miningCreditAccumByBot.clear();
+    runtime.friendlyFireByPair.clear();
     runtime.lastStateBroadcast = undefined;
     runtime.lastPilotSyncAt = undefined;
 }

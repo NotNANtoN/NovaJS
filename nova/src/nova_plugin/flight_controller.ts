@@ -18,6 +18,7 @@
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
+import { wrappedDelta } from './ai_steering';
 
 export interface FlightSituation {
     position: Position;
@@ -202,15 +203,16 @@ export function approachTarget(
     const tolerance = options.tolerance
         ?? Math.max(1, options.standoff * DEFAULT_TOLERANCE);
 
-    const toTarget = target.position.subtract(self.position);
-    const distance = toTarget.length;
+    const dx = wrappedDelta(self.position.x, target.position.x);
+    const dy = wrappedDelta(self.position.y, target.position.y);
+    const distance = Math.hypot(dx, dy);
     const targetVelocity = target.velocity ?? new Vector(0, 0);
 
     // Aim at a point short of the target rather than the target itself, so
     // arriving and standing off are the same manoeuvre.
     const remaining = distance - options.standoff;
     const direction = distance > 0
-        ? toTarget.normalize(1)
+        ? new Vector(dx / distance, dy / distance)
         : new Vector(1, 0);
 
     const speed = arrivalSpeed(Math.max(0, remaining), limits, caution);
@@ -248,10 +250,11 @@ export function fleeFromTarget(
     const safeDistance = Math.max(0, options.distance);
     const tolerance = options.tolerance
         ?? Math.max(1, safeDistance * DEFAULT_TOLERANCE);
-    const fromThreat = self.position.subtract(threat.position);
-    const distance = fromThreat.length;
+    const dx = wrappedDelta(threat.position.x, self.position.x);
+    const dy = wrappedDelta(threat.position.y, self.position.y);
+    const distance = Math.hypot(dx, dy);
     const direction = distance > 0
-        ? fromThreat.normalize(1)
+        ? new Vector(dx / distance, dy / distance)
         : self.rotation.getUnitVector();
     const remaining = safeDistance - distance;
     const speed = arrivalSpeed(Math.abs(remaining), limits, caution);
@@ -280,7 +283,10 @@ export function hasArrived(
 ): boolean {
     const tolerance = options.tolerance
         ?? Math.max(1, options.standoff * DEFAULT_TOLERANCE);
-    const distance = target.position.subtract(self.position).length;
+    const distance = Math.hypot(
+        wrappedDelta(self.position.x, target.position.x),
+        wrappedDelta(self.position.y, target.position.y),
+    );
     if (distance > options.standoff + tolerance) {
         return false;
     }
@@ -301,5 +307,9 @@ export function inTransferRange(
     target: FlightTarget,
     range: number,
 ): boolean {
-    return target.position.subtract(self.position).length <= range;
+    const distance = Math.hypot(
+        wrappedDelta(self.position.x, target.position.x),
+        wrappedDelta(self.position.y, target.position.y),
+    );
+    return distance <= range;
 }

@@ -96,8 +96,9 @@ export const ConquestMatchSystem = new System({
         if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
             return;
         }
+        const isConquestRealm = systemGameMode === 'conquest';
         const conquestPlayers = players.filter(([, state]) => isConquestMode(state));
-        if (conquestPlayers.length === 0) {
+        if (!isConquestRealm && conquestPlayers.length === 0) {
             return;
         }
 

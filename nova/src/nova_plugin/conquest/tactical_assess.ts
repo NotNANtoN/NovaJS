@@ -7,15 +7,18 @@ import {
 } from '../npc_hostility';
 import {
     AURORAN_GOVT,
+    CONQUEST_ROGUE_DURATION_MS,
     CONQUEST_TACTICAL_AWARENESS_RADIUS,
     ConquestBotState,
     estimateHullCombatTier,
     evaluateShipCombatPower,
     FEDERATION_GOVT,
+    isBotRogue,
     isConquestMode,
     playerConquestFaction,
     scoreEnemyTargetUtility,
 } from '../conquest_config';
+import { TargetComponent } from '../target_component';
 import { ConquestBotsRows, ConquestShipsRows, wrappedDelta } from './runtime';
 
 export interface BotTacticalCache {
@@ -43,12 +46,22 @@ export interface TacticalShipSummary {
     hpRatio: number;
     tier: number;
     power: number;
+    isRogue: boolean;
 }
 
 export const botTacticalCache = new WeakMap<Entity, BotTacticalCache>();
 export const tacticalShipScratch: TacticalShipSummary[] = [];
 
-export function buildTacticalShipSummaries(ships: ConquestShipsRows): void {
+/** Preallocated maps for zero-alloc anti-dogpile and escort threat awareness. */
+const fedAttackerCountsScratch = new Map<string, number>();
+const aurAttackerCountsScratch = new Map<string, number>();
+const fedThreatenedByScratch = new Set<string>();
+const aurThreatenedByScratch = new Set<string>();
+
+export function buildTacticalShipSummaries(
+    ships: ConquestShipsRows,
+    nowMs = 0,
+): void {
     let count = 0;
     for (let i = 0; i < ships.length; i++) {
         const row = ships[i];
@@ -85,6 +98,7 @@ export function buildTacticalShipSummaries(ships: ConquestShipsRows): void {
         const playerFaction = isConqPlayer
             ? playerConquestFaction(candidatePlayer!, candidateShip?.id)
             : undefined;
+        const candRogue = isBotRogue(candidateBot, nowMs);
 
         let entry = tacticalShipScratch[count];
         if (!entry) {
@@ -99,6 +113,7 @@ export function buildTacticalShipSummaries(ships: ConquestShipsRows): void {
                 hpRatio: candHpRatio,
                 tier: candTier,
                 power: candPower,
+                isRogue: candRogue,
             };
             tacticalShipScratch[count] = entry;
         } else {
@@ -112,14 +127,50 @@ export function buildTacticalShipSummaries(ships: ConquestShipsRows): void {
             entry.hpRatio = candHpRatio;
             entry.tier = candTier;
             entry.power = candPower;
+            entry.isRogue = candRogue;
         }
         count++;
     }
     tacticalShipScratch.length = count;
 }
 
+/**
+ * Populate per-faction attacker saturation counts (for anti-dogpile spreading)
+ * and enemy-threatening-ally sets (for guardian escort targeting).
+ */
+export function buildTacticalEngagementMaps(
+    bots: ConquestBotsRows,
+    nowMs = 0,
+): void {
+    fedAttackerCountsScratch.clear();
+    aurAttackerCountsScratch.clear();
+    fedThreatenedByScratch.clear();
+    aurThreatenedByScratch.clear();
+
+    for (let i = 0; i < bots.length; i++) {
+        const [botUuid, botState, , , , targetComp, , disabled, , , botEnt] = bots[i];
+        if (disabled) continue;
+        const lastAttacker = botEnt.components.get(LastAttackerComponent);
+        if (lastAttacker) {
+            if (botState.factionGovt === FEDERATION_GOVT) {
+                fedThreatenedByScratch.add(lastAttacker);
+            } else if (botState.factionGovt === AURORAN_GOVT) {
+                aurThreatenedByScratch.add(lastAttacker);
+            }
+        }
+        if (isBotRogue(botState, nowMs)) continue;
+        const locked = targetComp.target;
+        if (!locked || locked === botUuid) continue;
+        const counts = botState.factionGovt === AURORAN_GOVT
+            ? aurAttackerCountsScratch
+            : fedAttackerCountsScratch;
+        counts.set(locked, (counts.get(locked) ?? 0) + 1);
+    }
+}
+
 const AWARENESS_RADIUS_SQ =
     CONQUEST_TACTICAL_AWARENESS_RADIUS * CONQUEST_TACTICAL_AWARENESS_RADIUS;
+const OPPORTUNIST_TEMPTATION_RADIUS_SQ = 650 * 650;
 
 export function assessLocalForceBalanceInto(
     out: BotTacticalCache,
@@ -133,6 +184,7 @@ export function assessLocalForceBalanceInto(
     squadLeaderTargetUuid: string | undefined,
     _systemId: string,
     provocations: ProvocationState | undefined,
+    nowMs = 0,
 ): void {
     out.friendlyPower = selfPower;
     out.enemyPower = 0;
@@ -143,7 +195,40 @@ export function assessLocalForceBalanceInto(
 
     let bestUtility = -Infinity;
     const lastAttacker = botEntity.components.get(LastAttackerComponent);
+    const currentTargetUuid = botEntity.components.get(TargetComponent)?.target;
     const botFaction = botState.factionGovt;
+    let selfRogue = isBotRogue(botState, nowMs);
+
+    // Opportunist temptation check: if spotting a crippled high-value ship
+    // nearby with few healthy allies watching, an opportunist may turn rogue!
+    if (!selfRogue && botState.personality === 'opportunist') {
+        let healthyAlliesNearby = 0;
+        let hasCrippledJackpot = false;
+        for (let i = 0; i < tacticalShipScratch.length; i++) {
+            const cand = tacticalShipScratch[i];
+            if (cand.uuid === botUuid) continue;
+            const dx = wrappedDelta(posX, cand.x);
+            const dy = wrappedDelta(posY, cand.y);
+            const dSq = dx * dx + dy * dy;
+            if (dSq > OPPORTUNIST_TEMPTATION_RADIUS_SQ) continue;
+            if (cand.tier >= 3 && cand.hpRatio < 0.28) {
+                hasCrippledJackpot = true;
+            } else if (!cand.isRogue && (cand.govtId === botFaction || (cand.isConquestPlayer && cand.playerFaction === botFaction)) && cand.hpRatio >= 0.5) {
+                healthyAlliesNearby++;
+            }
+        }
+        if (hasCrippledJackpot && healthyAlliesNearby <= 1) {
+            botState.rogueUntil = nowMs + CONQUEST_ROGUE_DURATION_MS;
+            selfRogue = true;
+        }
+    }
+
+    const attackerCounts = botFaction === AURORAN_GOVT
+        ? aurAttackerCountsScratch
+        : fedAttackerCountsScratch;
+    const threatenedBy = botFaction === AURORAN_GOVT
+        ? aurThreatenedByScratch
+        : fedThreatenedByScratch;
 
     for (let i = 0; i < tacticalShipScratch.length; i++) {
         const cand = tacticalShipScratch[i];
@@ -152,32 +237,46 @@ export function assessLocalForceBalanceInto(
             continue;
         }
         const candGovtId = cand.govtId;
-        const isEnemyNpc = candGovtId !== undefined
-            && candGovtId !== botFaction
-            && (candGovtId === FEDERATION_GOVT
-                || candGovtId === AURORAN_GOVT
-                || candGovtId === 130);
-        let isEnemyPlayer = false;
-        if (cand.isPlayer) {
-            const provoked = provocations
-                ? (
-                    isPersonallyProvoked(provocations, botUuid, candidateUuid)
-                    || isProvoked(
-                        provocations,
-                        botFaction,
-                        candidateUuid,
-                        (a, b) => (a === b ? 'ally' : 'enemy'),
+        const isRogueTraitor = cand.isRogue;
+
+        let isEnemy = false;
+        let isAlly = false;
+
+        if (selfRogue) {
+            // A rogue opportunist or punished traitor treats all nearby ships as fair game.
+            isEnemy = true;
+        } else if (isRogueTraitor) {
+            // Any rogue/friendly-fire offender is immediately hostile to ALL nearby ships!
+            isEnemy = true;
+        } else {
+            const isEnemyNpc = candGovtId !== undefined
+                && candGovtId !== botFaction
+                && (candGovtId === FEDERATION_GOVT
+                    || candGovtId === AURORAN_GOVT
+                    || candGovtId === 130);
+            let isEnemyPlayer = false;
+            if (cand.isPlayer) {
+                const provoked = provocations
+                    ? (
+                        isPersonallyProvoked(provocations, botUuid, candidateUuid)
+                        || isProvoked(
+                            provocations,
+                            botFaction,
+                            candidateUuid,
+                            (a, b) => (a === b ? 'ally' : 'enemy'),
+                        )
                     )
-                )
-                : lastAttacker === candidateUuid;
-            isEnemyPlayer = provoked
-                || (cand.isConquestPlayer && cand.playerFaction !== botFaction);
+                    : lastAttacker === candidateUuid;
+                isEnemyPlayer = provoked
+                    || (cand.isConquestPlayer && cand.playerFaction !== botFaction);
+            }
+            isEnemy = isEnemyNpc || isEnemyPlayer;
+            isAlly = !isEnemy && (
+                candGovtId === botFaction
+                || (cand.isConquestPlayer && cand.playerFaction === botFaction)
+            );
         }
-        const isEnemy = isEnemyNpc || isEnemyPlayer;
-        const isAlly = !isEnemy && (
-            candGovtId === botFaction
-            || (cand.isConquestPlayer && cand.playerFaction === botFaction)
-        );
+
         if (!isEnemy && !isAlly) {
             continue;
         }
@@ -204,6 +303,11 @@ export function assessLocalForceBalanceInto(
             }
         }
 
+        const rawAttackerCount = attackerCounts.get(candidateUuid) ?? 0;
+        const alreadyTargetedByCount = currentTargetUuid === candidateUuid
+            ? Math.max(0, rawAttackerCount - 1)
+            : rawAttackerCount;
+
         const utility = scoreEnemyTargetUtility({
             distance: Math.sqrt(dSq),
             selfTier: selfEffectiveTier,
@@ -211,12 +315,47 @@ export function assessLocalForceBalanceInto(
             targetHealthRatio: cand.hpRatio,
             isSquadTarget: candidateUuid === squadLeaderTargetUuid,
             isLastAttacker: candidateUuid === lastAttacker,
+            isCurrentTarget: candidateUuid === currentTargetUuid,
+            alreadyTargetedByCount,
+            targetPower: cand.power,
+            isRogueTraitor,
+            isThreateningAlly: threatenedBy.has(candidateUuid),
+            personality: botState.personality,
         });
         if (utility > bestUtility) {
             bestUtility = utility;
             out.bestEnemyUuid = candidateUuid;
         }
     }
+}
+
+/**
+ * If a strike squad's leader dies or leaves the system, promote the highest-tier
+ * surviving squadmate so the squad stays coordinated instead of fracturing.
+ */
+export function electNewSquadLeader(
+    bots: ConquestBotsRows,
+    squadId: string,
+): string | undefined {
+    let bestUuid: string | undefined;
+    let bestTier = -1;
+    for (let i = 0; i < bots.length; i++) {
+        const [allyUuid, allyState, , , , , , allyDisabled] = bots[i];
+        if (allyDisabled || allyState.squadId !== squadId) continue;
+        if (allyState.tier > bestTier) {
+            bestTier = allyState.tier;
+            bestUuid = allyUuid;
+        }
+    }
+    if (bestUuid) {
+        for (let i = 0; i < bots.length; i++) {
+            const [, allyState, , , , , , allyDisabled] = bots[i];
+            if (!allyDisabled && allyState.squadId === squadId) {
+                allyState.squadLeaderUuid = bestUuid;
+            }
+        }
+    }
+    return bestUuid;
 }
 
 export function rallySquadRetreat(
@@ -244,6 +383,9 @@ export function switchBotMode(
 ): void {
     state.mode = mode;
     state.lastModeSwitchAt = now;
+    if (mode !== 'retreat') {
+        delete state.repairingUntil;
+    }
     if (clearSquad) {
         delete state.squadId;
         delete state.squadLeaderUuid;

@@ -7,6 +7,8 @@ import {
     CollisionHitterComponent,
 } from "./collision_interaction";
 import { AppliedDamageEvent, LastAttackerComponent, PlayerDeathComponent } from "./damage_events";
+import { DisabledComponent } from "./death_plugin";
+import { DestructionStartedComponent } from "./destruction_state";
 import {
     AttackIntentComponent,
     OwnerComponent,
@@ -44,6 +46,7 @@ import { TimeResource } from "nova_ecs/plugins/time_plugin";
  */
 export const PROVOCATION_DAMAGE_FRACTION = 0.03;
 export const PROVOCATION_DECAY_MS = 60_000;
+export const RETALIATION_SWITCH_COOLDOWN_MS = 3_500;
 
 interface DamageAccumulator {
     damage: number;
@@ -74,6 +77,7 @@ export interface ProvocationState {
     readonly lastProvocationAt: Map<string, number>;
     readonly personalAttackersByVictim: Map<string, Map<string, number>>;
     readonly governmentProvocationsByVictim: Map<string, Set<string>>;
+    readonly lastRetaliationSwitchAt: Map<string, number>;
 }
 
 export function createProvocationState(): ProvocationState {
@@ -84,6 +88,7 @@ export function createProvocationState(): ProvocationState {
         lastProvocationAt: new Map(),
         personalAttackersByVictim: new Map(),
         governmentProvocationsByVictim: new Map(),
+        lastRetaliationSwitchAt: new Map(),
     };
 }
 
@@ -236,6 +241,7 @@ export function clearProvocation(
     // remain valid until attacker cleanup or expiry.
     state.governmentProvocationsByVictim.delete(entityUuid);
     state.personalAttackersByVictim.delete(entityUuid);
+    state.lastRetaliationSwitchAt.delete(entityUuid);
     for (const [victim, attackers] of state.personalAttackersByVictim) {
         attackers.delete(entityUuid);
         if (attackers.size === 0) {
@@ -271,6 +277,11 @@ export function pruneProvocations(
     activeEntities: ReadonlySet<string>,
     now?: number,
 ): void {
+    for (const victim of state.lastRetaliationSwitchAt.keys()) {
+        if (!activeEntities.has(victim)) {
+            state.lastRetaliationSwitchAt.delete(victim);
+        }
+    }
     for (const [victim, attackers] of state.personalAttackersByVictim) {
         if (!activeEntities.has(victim)) {
             state.personalAttackersByVictim.delete(victim);
@@ -555,6 +566,16 @@ const ProvocationSystem = new System({
         const deliberate = !fromExplosion
             && attribution?.intendedTarget === victim.uuid;
         if (deliberate) {
+            // Also accumulate damage so threat comparison works across multiple deliberate attackers.
+            const key = damageKey(victim.uuid, attacker);
+            const prev = provocations.damageByVictimAttacker.get(key);
+            const acc = prev && time.time - prev.lastDamageAt < PROVOCATION_DECAY_MS
+                ? prev
+                : { damage: 0, lastDamageAt: time.time };
+            acc.damage += shieldDamage + armorDamage;
+            acc.lastDamageAt = time.time;
+            provocations.damageByVictimAttacker.set(key, acc);
+
             recordDeliberateProvocation(
                 provocations,
                 victimGovernment.id,
@@ -563,7 +584,7 @@ const ProvocationSystem = new System({
                 time.time,
                 propagateToGovernment,
             );
-            retaliate(victim, attacker, entities, time.time);
+            retaliate(victim, attacker, entities, time.time, provocations);
             return;
         }
 
@@ -578,7 +599,7 @@ const ProvocationSystem = new System({
             propagateToGovernment,
         );
         if (thresholdCrossed) {
-            retaliate(victim, attacker, entities, time.time);
+            retaliate(victim, attacker, entities, time.time, provocations);
         }
     },
 });
@@ -586,12 +607,15 @@ const ProvocationSystem = new System({
 /**
  * Deliberately targeted fire causes immediate retaliation. Untargeted damage
  * reaches this path only after the bounded cumulative threshold is crossed.
+ * Target-switch hysteresis prevents two attackers from alternating shots to
+ * infinitely stunlock an NPC's aim between them.
  */
 function retaliate(
     victim: Entity,
     attacker: string,
     entities: EntityMap,
     now: number,
+    provocations: ProvocationState,
 ): void {
     if (!victim.components.has(NpcAIComponent)) {
         return;
@@ -603,7 +627,44 @@ function retaliate(
     if (!entities.has(attacker)) {
         return;
     }
-    target.target = attacker;
+
+    const currentTargetUuid = target.target;
+    if (currentTargetUuid && currentTargetUuid !== attacker) {
+        const currentTargetEnt = entities.get(currentTargetUuid);
+        const currentArmor = currentTargetEnt?.components.get(ArmorComponent);
+        const currentTargetLive = Boolean(
+            currentTargetEnt
+            && !currentTargetEnt.components.has(PlayerDeathComponent)
+            && !currentTargetEnt.components.has(DestructionStartedComponent)
+            && currentTargetEnt.components.get(DisabledComponent) !== true
+            && (!currentArmor || currentArmor.current > 0),
+        );
+        if (currentTargetLive) {
+            const currentDamage = provocations.damageByVictimAttacker
+                .get(damageKey(victim.uuid, currentTargetUuid))?.damage ?? 0;
+            const currentProvoked = isPersonallyProvoked(
+                provocations,
+                victim.uuid,
+                currentTargetUuid,
+            );
+            const lastSwitch = provocations.lastRetaliationSwitchAt.get(victim.uuid) ?? -Infinity;
+            if (currentProvoked || currentDamage > 0) {
+                const newDamage = provocations.damageByVictimAttacker
+                    .get(damageKey(victim.uuid, attacker))?.damage ?? 0;
+                const cooldownElapsed = now < lastSwitch
+                    || (now - lastSwitch) >= RETALIATION_SWITCH_COOLDOWN_MS;
+                const clearlyHigherThreat = newDamage >= Math.max(1, currentDamage) * 1.5;
+                if (!cooldownElapsed || !clearlyHigherThreat) {
+                    return;
+                }
+            }
+        }
+    }
+
+    if (target.target !== attacker) {
+        target.target = attacker;
+        provocations.lastRetaliationSwitchAt.set(victim.uuid, now);
+    }
     const chooseTarget = victim.components.get(ChooseRandomTargetComponent);
     if (chooseTarget) {
         // Hold the attacker for one interval instead of reverting to the

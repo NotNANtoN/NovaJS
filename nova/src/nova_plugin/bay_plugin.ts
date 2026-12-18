@@ -7,18 +7,24 @@ import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
 import { DeleteEvent } from 'nova_ecs/events';
 import { Plugin } from 'nova_ecs/plugin';
-import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import {
+    MovementPhysicsComponent,
+    MovementStateComponent,
+} from 'nova_ecs/plugins/movement_plugin';
 import { CommunicatorResource, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { v4 } from 'uuid';
+import { wrappedDelta } from './ai_steering';
 import { HitboxHullComponent, HurtboxHullComponent } from './collisions_plugin';
 import { CollisionEvent, CollisionHitterComponent, CollisionVulnerabilityComponent } from './collision_interaction';
 import { ExitPointData } from './exit_point';
 import { OwnerComponent, ShotCreation, ShotSeedComponent, SourceComponent, WeaponEntry, registerWeaponConstructor } from './fire_weapon_plugin';
+import { approachTarget } from './flight_controller';
 import { DeathAIComponent, FollowComponent, GovtComponent, NpcAIComponent, NpcCombatRoleComponent, ShootAllWeaponsComponent } from './npc_components';
 import { reserveEntity } from './entity_budget';
+import { applyFlightCommand } from './ship_actions';
 import { ShipComponent } from './ship_plugin';
 import { TargetComponent } from './target_component';
 import { TargetRemovedEvent } from './target_plugin';
@@ -32,7 +38,7 @@ import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Optional } from 'nova_ecs/optional';
 
 const CollectableEscortComponent = new Component<undefined>('CollectableEscort');
-const ReturnComponent = new Component<undefined>('ReturnComponent');
+export const ReturnComponent = new Component<undefined>('ReturnComponent');
 const ReturnWhenTargetRemovedComponent = new Component<undefined>('ReturnWhenTargetRemoved');
 export const BayWeaponIdComponent = new Component<string>('BayWeaponId');
 
@@ -189,9 +195,19 @@ const ReturnWhenTargetRemovedAI = new System({
 const ReturnAI = new System({
     name: 'ReturnToBase',
     args: [OwnerComponent, MovementStateComponent, ReturnComponent,
-        Optional(SourceComponent), Entities] as const,
-    step(owner, movementState, _return, source, entities) {
-        movementState.turnTo = (source && entities.has(source)) ? source : owner.owner;
+        Optional(SourceComponent), Entities, Optional(MovementPhysicsComponent)] as const,
+    step(owner, movementState, _return, source, entities, physics) {
+        const carrierUuid = (source && entities.has(source)) ? source : owner.owner;
+        const carrierMov = entities.get(carrierUuid)?.components.get(MovementStateComponent);
+        if (carrierMov && physics) {
+            const command = approachTarget(movementState, carrierMov, physics, {
+                standoff: 0,
+                tolerance: 25,
+            });
+            applyFlightCommand(movementState, command, { stopTurnWhenIdle: true });
+            return;
+        }
+        movementState.turnTo = carrierUuid;
         movementState.accelerating = 1;
     }
 });
@@ -286,8 +302,9 @@ const BayFighterSupervisorSystem = new System({
         if (entity.components.has(ReturnComponent)) {
             const carrierMov = carrier.components.get(MovementStateComponent);
             if (carrierMov) {
-                const distSq = carrierMov.position.subtract(movement.position).lengthSquared;
-                if (distSq <= 60 * 60) {
+                const dx = wrappedDelta(movement.position.x, carrierMov.position.x);
+                const dy = wrappedDelta(movement.position.y, carrierMov.position.y);
+                if (dx * dx + dy * dy <= 60 * 60) {
                     refundBayFighterAmmo(carrier, bayWeaponId);
                     entities.delete(uuid);
                 }

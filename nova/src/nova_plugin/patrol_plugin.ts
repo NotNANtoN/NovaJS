@@ -1,4 +1,5 @@
 import { Entities } from 'nova_ecs/arg_types';
+import { Angle } from 'nova_ecs/datatypes/angle';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Component } from 'nova_ecs/component';
 import { Optional } from 'nova_ecs/optional';
@@ -9,6 +10,7 @@ import {
 } from 'nova_ecs/plugins/movement_plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { System } from 'nova_ecs/system';
+import { headingFromVector, normalizeAngleDiff, wrappedDelta } from './ai_steering';
 import {
     DisabledComponent,
 } from './death_plugin';
@@ -18,7 +20,6 @@ import { FollowAI, NpcFleeComponent } from './npc_plugin';
 import { NpcCombatRoleComponent } from './npc_components';
 import { PlatformResource } from './platform_plugin';
 import { shouldYieldToCombat } from './npc_traffic';
-import { approachTarget } from './flight_controller';
 import { JumpStateComponent } from './jump_plugin';
 import {
     nextPatrolWaypoint,
@@ -43,9 +44,9 @@ export const PatrolComponent =
 
 /** A patrol's ring is a presentation choice, not a documented retail value. */
 export const DEFAULT_PATROL_RADIUS = 900;
-/** Enough slack to keep a circuit from chattering at each waypoint. */
-export const PATROL_WAYPOINT_TOLERANCE = 80;
-const PATROL_WAYPOINT_SPEED_TOLERANCE = 20;
+/** Waypoint pass-through arrival radius so circuits flow smoothly without stop-and-go braking. */
+export const PATROL_WAYPOINT_TOLERANCE = 120;
+const PATROL_CRUISE_SPEED_FRACTION = 0.72;
 
 function setNextWaypoint(
     patrol: PatrolState,
@@ -69,16 +70,14 @@ function hasReachedWaypoint(
     patrol: PatrolState,
     movement: {
         position: Position,
-        velocity: { length: number },
     },
 ): boolean {
     if (!patrol.waypoint) {
         return false;
     }
-    const dx = movement.position.x - patrol.waypoint[0];
-    const dy = movement.position.y - patrol.waypoint[1];
-    return Math.hypot(dx, dy) <= PATROL_WAYPOINT_TOLERANCE
-        && movement.velocity.length <= PATROL_WAYPOINT_SPEED_TOLERANCE;
+    const dx = wrappedDelta(movement.position.x, patrol.waypoint[0]);
+    const dy = wrappedDelta(movement.position.y, patrol.waypoint[1]);
+    return dx * dx + dy * dy <= PATROL_WAYPOINT_TOLERANCE * PATROL_WAYPOINT_TOLERANCE;
 }
 
 /**
@@ -148,23 +147,29 @@ export const PatrolFlightSystem = new System({
             return;
         }
 
-        const command = approachTarget(
-            movement,
-            { position: new Position(
-                patrol.waypoint[0], patrol.waypoint[1]) },
-            physics,
-            {
-                standoff: 0,
-                tolerance: PATROL_WAYPOINT_TOLERANCE,
-                caution: 0.85,
-            },
-        );
-        movement.turnTo = command.turnTo;
-        movement.accelerating = command.accelerating;
-        movement.turnBack = command.turnBack;
-        if (command.turnTo === null && !command.turnBack) {
-            movement.turning = 0;
-        }
+        // Smooth velocity-matched cruise through waypoints without braking to a dead stop.
+        const dx = wrappedDelta(movement.position.x, patrol.waypoint[0]);
+        const dy = wrappedDelta(movement.position.y, patrol.waypoint[1]);
+        const dist = Math.hypot(dx, dy);
+        const cruiseSpeed = physics.maxVelocity * PATROL_CRUISE_SPEED_FRACTION;
+        const desiredVx = dist > 1e-4 ? (dx / dist) * cruiseSpeed : 0;
+        const desiredVy = dist > 1e-4 ? (dy / dist) * cruiseSpeed : 0;
+        const corrX = desiredVx - movement.velocity.x;
+        const corrY = desiredVy - movement.velocity.y;
+        const corrLen = Math.hypot(corrX, corrY);
+        const deadband = Math.max(15, physics.acceleration * 0.25);
+
+        const targetHeadingRad = corrLen <= Math.max(deadband, cruiseSpeed * 0.2)
+            ? headingFromVector(desiredVx, desiredVy)
+            : headingFromVector(corrX, corrY);
+        const angleErr = Math.abs(normalizeAngleDiff(movement.rotation.angle, targetHeadingRad));
+        const cruising = corrLen <= Math.max(deadband, cruiseSpeed * 0.2);
+
+        movement.turnTo = new Angle(targetHeadingRad);
+        movement.turnBack = false;
+        movement.accelerating = angleErr > Math.PI / 3
+            ? 0
+            : (cruising && movement.velocity.length >= cruiseSpeed ? 0 : 1);
     },
 });
 

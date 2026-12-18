@@ -30,9 +30,6 @@ import {
     AURORAN_GOVT,
     AURORAN_UPGRADE_TIERS,
     CONQUEST_AURORA_SYSTEM,
-    CONQUEST_BOT_SPAWN_INTERVAL_MS,
-    CONQUEST_EARLY_PEACE_DURATION_MS,
-    CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_SOL_SYSTEM,
     CONQUEST_SYSTEM_LABELS,
     CONQUEST_SYSTEM_POSITIONS,
@@ -41,15 +38,12 @@ import {
     ConquestBotState,
     ConquestBotTransferQueue,
     ConquestSectorOwner,
-    conquestNextHopToward,
     drainConquestBotTransfers,
-    FEDERATION_GOVT,
     FEDERATION_UPGRADE_TIERS,
     hullTiersForBot,
     isConquestMode,
-    MAX_CONQUEST_BOTS_PER_SYSTEM,
-    oppositeConquestSystem,
     pickConquestArchetype,
+    pickConquestPersonality,
     pickUniqueConquestCallsign,
 } from '../conquest_config';
 import {
@@ -57,8 +51,6 @@ import {
     resolveConquestMatchController,
 } from '../conquest_match';
 import {
-    CONQUEST_FRONTIER_WAVE_INTERVAL_MS,
-    CONQUEST_RIVAL_RAID_WAVE_INTERVAL_MS,
     ConquestBotsRows,
     ConquestPlayersRows,
     ConquestRuntimeState,
@@ -112,6 +104,12 @@ export function spawnConquestBotEntity(
 ): Entity | undefined {
     if (!botState.archetype) {
         botState.archetype = pickConquestArchetype(botState.callsign);
+    }
+    if (!botState.personality) {
+        botState.personality = pickConquestPersonality(
+            botState.botId ?? botState.callsign,
+            botState.archetype,
+        );
     }
     const tiers = hullTiersForBot(botState.factionGovt, botState.archetype);
     const clampedTier = Math.max(0, Math.min(tiers.length - 1, botState.tier));
@@ -194,133 +192,166 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         runtime,
         matchControllerResource,
         transferQueue,
-        matchStartedAt,
-        matchElapsedMs,
         systemPlanets,
     } = params;
 
-        // 0. Purge any retail ambient NPCs (traders, shuttles, cargo drones)
-        // that spawned before the Conquest player's state arrived.
-        for (const [
-            shipUuid,
-            ,
-            ,
-            multiplayer,
-            ,
-            playerState,
-            ,
-            conquestBot,
-            ownerComp,
-            escortComp,
-        ] of ships) {
-            if (
-                multiplayer.owner === 'server'
-                && !playerState
-                && !conquestBot
-                && !ownerComp
-                && !escortComp
-            ) {
-                entities.delete(shipUuid);
+    const matchController = resolveConquestMatchController(matchControllerResource);
+    const currentGeneration = matchController.getMatchGeneration();
+
+    // 0a. Match reset sync: when the match controller advances to a new match
+    // generation, cleanly purge stale bots from the prior match so Match #N+1
+    // starts fair and fresh across all 3 live rooms.
+    if (
+        runtime.lastMatchGeneration !== undefined
+        && runtime.lastMatchGeneration !== currentGeneration
+    ) {
+        for (const [entUuid, ent] of [...entities]) {
+            if (ent.components.has(ConquestBotComponent)) {
+                entities.delete(entUuid);
             }
         }
+        runtime.lastEnemySeenByBot.clear();
+        runtime.miningCreditAccumByBot.clear();
+        runtime.friendlyFireByPair.clear();
+        drainConquestBotTransfers(systemId, transferQueue);
+        runtime.lastMatchGeneration = currentGeneration;
+        runtime.matchStartedAt = time.time;
+        return matchController.getSectorOwner(systemId);
+    }
+    runtime.lastMatchGeneration = currentGeneration;
 
-        const usedCallsigns = new Set<string>(
-            bots.map(([, b]) => b.callsign),
-        );
-        const matchController = resolveConquestMatchController(matchControllerResource);
-        const isFrontier = systemId === CONQUEST_FRONTIER_SYSTEM;
-        const sectorOwner = matchController.getSectorOwner(systemId);
-        const homeGovt: number | undefined = isFrontier
-            ? (sectorOwner === 'federation'
-                ? FEDERATION_GOVT
-                : sectorOwner === 'auroran'
-                    ? AURORAN_GOVT
-                    : undefined)
-            : (systemId === CONQUEST_AURORA_SYSTEM ? AURORAN_GOVT : FEDERATION_GOVT);
-        const rivalGovt = homeGovt === AURORAN_GOVT
-            ? FEDERATION_GOVT
-            : AURORAN_GOVT;
-        const corridorInboundSystem = isFrontier
-            ? undefined
-            : (conquestNextHopToward(
-                systemId,
-                oppositeConquestSystem(systemId) ?? CONQUEST_FRONTIER_SYSTEM,
-            ) ?? oppositeConquestSystem(systemId));
-
-        // 1. Materialize any Conquest bots that hyperjumped into this system
-        // from an adjacent corridor system!
-        const incomingTransfers = drainConquestBotTransfers(systemId, transferQueue);
-        for (const transfer of incomingTransfers) {
-            const sourcePos = CONQUEST_SYSTEM_POSITIONS[transfer.from] ?? [-65, 0];
-            const destPos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [65, 0];
-            const arrival = calculateJumpArrival(
-                sourcePos,
-                destPos,
-                JUMP_ARRIVAL_RADIUS,
-                320 * JUMP_ARRIVAL_SPEED_MULTIPLIER,
-                new Position(
-                    transfer.departurePosition[0],
-                    transfer.departurePosition[1],
-                ),
-            );
-            try {
-                const callsign = usedCallsigns.has(transfer.botState.callsign)
-                    ? pickUniqueConquestCallsign(transfer.botState.factionGovt, usedCallsigns)
-                    : transfer.botState.callsign;
-                const returnedHome = transfer.botState.homeSystem === systemId
-                    && transfer.botState.mode === 'retreat';
-                const state: ConquestBotState = {
-                    ...transfer.botState,
-                    callsign,
-                    archetype: transfer.botState.archetype ?? pickConquestArchetype(callsign),
-                    mode: returnedHome ? 'retreat' : 'attack',
-                    lastModeSwitchAt: time.time,
-                };
-                usedCallsigns.add(state.callsign);
-                const bot = spawnConquestBotEntity(
-                    gameData,
-                    budget,
-                    state,
-                    arrival.position,
-                    arrival.rotation,
-                    arrival.velocity,
-                    { from: transfer.from, to: systemId, now: time.time },
-                );
-                if (bot) {
-                    entities.set(uuid(), bot);
-                }
-            } catch {
-                // Ignore missing ship resource in minimal test fixtures
-            }
-        }
-
-        // 2. Fair Match Start & Progression:
-        // Every home faction pilot launches from Sol/Earth or Aurora at Tier 0
-        // in a Shuttle (`nova:128`) with 0 credits and progresses upward by
-        // mining asteroids, scooping salvage, and upgrading along their archetype branch.
-        // In an owned Frontier sector, allied defense patrols also launch from the outpost.
-        const rawNextSpawnAt = runtime.nextBotSpawnAt ?? 0;
-        const nextSpawnAt = time.time < rawNextSpawnAt - CONQUEST_BOT_SPAWN_INTERVAL_MS * 2
-            ? 0
-            : rawNextSpawnAt;
-        const homeBotsCount = homeGovt !== undefined
-            ? bots.filter(([, b]) => b.factionGovt === homeGovt).length
-            : 0;
-        const maxHomeBots = isFrontier ? 4 : MAX_CONQUEST_BOTS_PER_SYSTEM - 1;
-
+    // 0b. Purge any retail ambient NPCs (traders, shuttles, cargo drones)
+    // that spawned before the Conquest player's state arrived.
+    for (const [
+        shipUuid,
+        ,
+        ,
+        multiplayer,
+        ,
+        playerState,
+        ,
+        conquestBot,
+        ownerComp,
+        escortComp,
+    ] of ships) {
         if (
-            homeGovt !== undefined
-            && bots.length < MAX_CONQUEST_BOTS_PER_SYSTEM
-            && homeBotsCount < maxHomeBots
-            && (homeBotsCount === 0 || time.time >= nextSpawnAt)
+            multiplayer.owner === 'server'
+            && !playerState
+            && !conquestBot
+            && !ownerComp
+            && !escortComp
         ) {
-            runtime.nextBotSpawnAt = time.time + CONQUEST_BOT_SPAWN_INTERVAL_MS;
-            const callsign = pickUniqueConquestCallsign(homeGovt, usedCallsigns);
-            usedCallsigns.add(callsign);
-            const archetype = pickConquestArchetype(callsign);
-            const launchPlanet = systemPlanets[
-                Math.floor(Math.random() * systemPlanets.length)
-            ] ?? new Position(0, 0);
+            entities.delete(shipUuid);
+        }
+    }
+
+    const usedCallsigns = new Set<string>(
+        bots.map(([, b]) => b.callsign),
+    );
+    const sectorOwner = matchController.getSectorOwner(systemId);
+
+    // 1. Materialize any persistent Conquest bots that physically hyperjumped
+    // into this system from an adjacent corridor system!
+    const incomingTransfers = drainConquestBotTransfers(systemId, transferQueue);
+    for (const transfer of incomingTransfers) {
+        if (
+            transfer.matchGeneration !== undefined
+            && transfer.matchGeneration !== currentGeneration
+        ) {
+            continue;
+        }
+        const sourcePos = CONQUEST_SYSTEM_POSITIONS[transfer.from] ?? [-65, 0];
+        const destPos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [65, 0];
+        const arrival = calculateJumpArrival(
+            sourcePos,
+            destPos,
+            JUMP_ARRIVAL_RADIUS,
+            320 * JUMP_ARRIVAL_SPEED_MULTIPLIER,
+            new Position(
+                transfer.departurePosition[0],
+                transfer.departurePosition[1],
+            ),
+        );
+        try {
+            const callsign = usedCallsigns.has(transfer.botState.callsign)
+                ? pickUniqueConquestCallsign(transfer.botState.factionGovt, usedCallsigns)
+                : transfer.botState.callsign;
+            const returnedHome = transfer.botState.homeSystem === systemId
+                && transfer.botState.mode === 'retreat';
+            const archetype = transfer.botState.archetype ?? pickConquestArchetype(callsign);
+            const personality = transfer.botState.personality
+                ?? pickConquestPersonality(transfer.botState.botId ?? callsign, archetype);
+            const state: ConquestBotState = {
+                ...transfer.botState,
+                callsign,
+                archetype,
+                personality,
+                mode: returnedHome ? 'retreat' : 'attack',
+                lastModeSwitchAt: time.time,
+            };
+            usedCallsigns.add(state.callsign);
+            const bot = spawnConquestBotEntity(
+                gameData,
+                budget,
+                state,
+                arrival.position,
+                arrival.rotation,
+                arrival.velocity,
+                { from: transfer.from, to: systemId, now: time.time },
+            );
+            if (bot) {
+                const entityId = uuid();
+                entities.set(entityId, bot);
+                matchController.markBotArrived(
+                    state.botId,
+                    systemId,
+                    entityId,
+                    state.tier,
+                    state.gatheredCredits,
+                );
+                // Notify players in the system when a hostile warship jumps in
+                const fromLabel = CONQUEST_SYSTEM_LABELS[transfer.from] ?? 'Frontier';
+                const factionLabel = state.factionGovt === AURORAN_GOVT ? 'Auroran' : 'Federation';
+                for (const [playerUuid, pState] of players) {
+                    if (isConquestMode(pState)) {
+                        const playerIsAuroran = pState.conquestFaction === 'auroran';
+                        const isHostileArrival = playerIsAuroran
+                            ? state.factionGovt !== AURORAN_GOVT
+                            : state.factionGovt === AURORAN_GOVT;
+                        if (isHostileArrival) {
+                            entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
+                                text: `⚠️ Incoming ${factionLabel} pilot ${callsign} jumping in from ${fromLabel}!`,
+                            });
+                        }
+                    }
+                }
+            }
+        } catch {
+            // Ignore missing ship resource in minimal test fixtures
+        }
+    }
+
+    // 2. Self-heal roster entries whose entity vanished from this system without DeathEvent
+    for (const rosterBot of matchController.getRoster()) {
+        if (
+            rosterBot.spawnedInWorld
+            && rosterBot.currentSystem === systemId
+            && rosterBot.entityUuid
+            && !entities.has(rosterBot.entityUuid)
+        ) {
+            matchController.markBotDied(rosterBot.botId, time.time);
+        }
+    }
+
+    // 3. Persistent Lobby-Roster Home-Planet Launch (Zero random mid-space pop-ups!):
+    // Named roster bots launch cleanly from their homeworld planet (Sol/Earth or
+    // Aurora) at Tier 0 in a Shuttle and stay persistent across the entire match
+    // until destroyed (returning after a 12–20s respawn cooldown).
+    const isHomeSystem = systemId === CONQUEST_SOL_SYSTEM || systemId === CONQUEST_AURORA_SYSTEM;
+    if (isHomeSystem) {
+        const dueBot = matchController.claimDueHomeLaunch(systemId, time.time);
+        if (dueBot) {
+            const launchPlanet = systemPlanets[0] ?? new Position(0, 0);
             const launchBearing = Math.random() * 2 * Math.PI;
             const pos = new Position(launchPlanet.x, launchPlanet.y);
             const launchRotation = new Angle(launchBearing);
@@ -333,14 +364,14 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                     gameData,
                     budget,
                     {
-                        callsign,
-                        archetype,
-                        mode: isFrontier ? 'attack' : 'gather',
-                        factionGovt: homeGovt,
-                        homeSystem: homeGovt === AURORAN_GOVT
-                            ? CONQUEST_AURORA_SYSTEM
-                            : CONQUEST_SOL_SYSTEM,
-                        tier: isFrontier ? 1 : 0,
+                        botId: dueBot.botId,
+                        callsign: dueBot.callsign,
+                        archetype: dueBot.archetype,
+                        personality: dueBot.personality,
+                        mode: 'gather',
+                        factionGovt: dueBot.factionGovt,
+                        homeSystem: dueBot.homeSystem,
+                        tier: 0,
                         gatheredCredits: 0,
                         lastModeSwitchAt: time.time,
                         upgradePending: false,
@@ -350,131 +381,20 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                     launchVelocity,
                 );
                 if (bot) {
-                    entities.set(uuid(), bot);
+                    const entityId = uuid();
+                    entities.set(entityId, bot);
+                    matchController.markBotSpawned(dueBot.botId, systemId, entityId);
+                } else {
+                    // Revert claim so the bot can launch once ship assets finish warming
+                    dueBot.alive = false;
+                    dueBot.spawnedInWorld = false;
                 }
             } catch {
-                // Ignore missing ship resource in minimal test fixtures
+                dueBot.alive = false;
+                dueBot.spawnedInWorld = false;
             }
         }
+    }
 
-        // 3. Progression-Scaled Cross-System Raid / Frontier Contestation Waves
-        const waveIntervalMs = isFrontier
-            ? CONQUEST_FRONTIER_WAVE_INTERVAL_MS
-            : CONQUEST_RIVAL_RAID_WAVE_INTERVAL_MS;
-        const earlyPeaceMs = isFrontier ? 6_000 : CONQUEST_EARLY_PEACE_DURATION_MS;
-        const nextRaidAt = runtime.nextRivalRaidWaveAt
-            ?? (matchStartedAt + earlyPeaceMs);
-        if (runtime.nextRivalRaidWaveAt === undefined) {
-            runtime.nextRivalRaidWaveAt = nextRaidAt;
-        }
-
-        // In Frontier, spawn waves for whichever faction has fewer ships present
-        // so the contested sector stays an active tug-of-war!
-        let raidGovt = rivalGovt;
-        let raidOriginSystem = corridorInboundSystem;
-        let activeRaidersForWave = bots.filter(([, b]) => b.factionGovt === rivalGovt).length;
-        if (isFrontier) {
-            const fedCount = bots.filter(([, b]) => b.factionGovt === FEDERATION_GOVT).length;
-            const aurCount = bots.filter(([, b]) => b.factionGovt === AURORAN_GOVT).length;
-            if (fedCount <= aurCount) {
-                raidGovt = FEDERATION_GOVT;
-                raidOriginSystem = CONQUEST_SOL_SYSTEM;
-                activeRaidersForWave = fedCount;
-            } else {
-                raidGovt = AURORAN_GOVT;
-                raidOriginSystem = CONQUEST_AURORA_SYSTEM;
-                activeRaidersForWave = aurCount;
-            }
-        }
-
-        if (
-            raidOriginSystem
-            && matchElapsedMs >= earlyPeaceMs
-            && activeRaidersForWave < (isFrontier ? 4 : 3)
-            && bots.length < MAX_CONQUEST_BOTS_PER_SYSTEM + 2
-            && time.time >= nextRaidAt
-        ) {
-            runtime.nextRivalRaidWaveAt = time.time + waveIntervalMs;
-            const progressionSteps = Math.floor(
-                Math.max(0, matchElapsedMs - earlyPeaceMs) / 45_000,
-            );
-            const maxEarnedTier = Math.max(1, Math.min(4, 1 + progressionSteps));
-            const groupSize = maxEarnedTier >= 2 && Math.random() < 0.55
-                ? (Math.random() < 0.65 ? 2 : 3)
-                : 1;
-            const squadId = groupSize > 1 ? uuid() : undefined;
-            const sourcePos = CONQUEST_SYSTEM_POSITIONS[raidOriginSystem] ?? [65, 0];
-            const destPos = CONQUEST_SYSTEM_POSITIONS[systemId] ?? [-65, 0];
-            const baseLateralY = (Math.random() - 0.5) * 700;
-            let leaderUuid: string | undefined;
-
-            for (let i = 0; i < groupSize; i++) {
-                const callsign = pickUniqueConquestCallsign(raidGovt, usedCallsigns);
-                usedCallsigns.add(callsign);
-                const archetype = pickConquestArchetype(callsign);
-                const rivalBranch = hullTiersForBot(raidGovt, archetype);
-                const baseTier = Math.min(rivalBranch.length - 1, maxEarnedTier);
-                const tier = i === 0
-                    ? baseTier
-                    : Math.max(1, baseTier - (Math.random() < 0.5 ? 1 : 0));
-                const lateralOffset = baseLateralY + (i - (groupSize - 1) / 2) * 110;
-                const arrival = calculateJumpArrival(
-                    sourcePos,
-                    destPos,
-                    JUMP_ARRIVAL_RADIUS,
-                    320 * JUMP_ARRIVAL_SPEED_MULTIPLIER,
-                    new Position(0, lateralOffset),
-                );
-                const raiderHome = raidGovt === AURORAN_GOVT
-                    ? CONQUEST_AURORA_SYSTEM
-                    : CONQUEST_SOL_SYSTEM;
-                try {
-                    const memberUuid = uuid();
-                    if (i === 0) {
-                        leaderUuid = memberUuid;
-                    }
-                    const bot = spawnConquestBotEntity(
-                        gameData,
-                        budget,
-                        {
-                            callsign,
-                            archetype,
-                            mode: 'attack',
-                            factionGovt: raidGovt,
-                            homeSystem: raiderHome,
-                            tier,
-                            gatheredCredits: 0,
-                            lastModeSwitchAt: time.time,
-                            upgradePending: false,
-                            squadId,
-                            squadLeaderUuid: leaderUuid,
-                        },
-                        arrival.position,
-                        arrival.rotation,
-                        arrival.velocity,
-                        { from: raidOriginSystem, to: systemId, now: time.time },
-                    );
-                    if (bot) {
-                        entities.set(memberUuid, bot);
-                        if (i === 0) {
-                            const factionLabel = raidGovt === AURORAN_GOVT ? 'Auroran' : 'Federation';
-                            const waveDesc = groupSize > 1
-                                ? `${factionLabel} Strike Group (${callsign} + ${groupSize - 1} wing)`
-                                : `${factionLabel} Raider ${callsign}`;
-                            const fromLabel = CONQUEST_SYSTEM_LABELS[raidOriginSystem] ?? 'Frontier';
-                            for (const [playerUuid, pState] of players) {
-                                if (isConquestMode(pState)) {
-                                    entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
-                                        text: `⚠️ Incoming ${waveDesc} jumping in from ${fromLabel}!`,
-                                    });
-                                }
-                            }
-                        }
-                    }
-                } catch {
-                    break;
-                }
-            }
-        }
-        return sectorOwner;
+    return sectorOwner;
 }

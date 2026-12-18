@@ -44,6 +44,7 @@ import { stepConquestTacticalAI } from './conquest/tactical_ai';
 import { ConquestMatchSystem } from './conquest/match_loop';
 import {
     ConquestBotRuntimeCleanupSystem,
+    ConquestFriendlyFireSystem,
     ConquestSalvageDropSystem,
 } from './conquest/salvage';
 
@@ -110,9 +111,12 @@ const ConquestBotLifecycleSystem = new System({
         if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
             return;
         }
+        const isConquestRealm = systemGameMode === 'conquest';
         const hasConquestPlayer = players.some(([, state]) =>
             isConquestMode(state));
-        if (!hasConquestPlayer) {
+        // Always simulate dedicated Conquest-realm pocket rooms even when no
+        // player is currently in this specific system!
+        if (!isConquestRealm && !hasConquestPlayer) {
             runtime.matchStartedAt = undefined;
             runtime.nextBotSpawnAt = undefined;
             runtime.nextRivalRaidWaveAt = undefined;
@@ -157,6 +161,7 @@ const ConquestBotLifecycleSystem = new System({
             runtime,
             systemPlanets,
             sectorOwner,
+            matchController: matchControllerResource,
         });
     },
 });
@@ -191,11 +196,13 @@ export const ConquestModePlugin: Plugin = {
         world.addSystem(ConquestBotLifecycleSystem);
         world.addSystem(ConquestMatchSystem);
         world.addSystem(ConquestBotRuntimeCleanupSystem);
+        world.addSystem(ConquestFriendlyFireSystem);
         world.addSystem(ConquestSalvageDropSystem);
     },
     remove(world) {
         resetConquestRuntimeState(world.resources.get(ConquestRuntimeResource));
         world.removeSystem(ConquestSalvageDropSystem);
+        world.removeSystem(ConquestFriendlyFireSystem);
         world.removeSystem(ConquestBotRuntimeCleanupSystem);
         world.removeSystem(ConquestMatchSystem);
         world.removeSystem(ConquestBotLifecycleSystem);
