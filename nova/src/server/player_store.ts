@@ -403,6 +403,9 @@ export class PlayerStore implements PlayerStorePort {
                 ...(hold.originPlanetId !== undefined
                     ? { originPlanetId: hold.originPlanetId }
                     : {}),
+                ...(hold.originSystemId !== undefined
+                    ? { originSystemId: hold.originSystemId }
+                    : {}),
             }));
         }
         player.combatResources = copyCombatResources(balance);

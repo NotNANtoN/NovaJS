@@ -30,6 +30,10 @@ import { CONQUEST_FRONTIER_SYSTEM, isConquestMode } from '../nova_plugin/conques
 import { findConquestWorldState } from '../nova_plugin/conquest_match';
 import { AnimationGraphicComponent, AnimationGraphicLoadedComponent } from './animation_graphic_plugin';
 import {
+    HarvestBeamStateComponent,
+    HarvestRequestComponent,
+} from '../nova_plugin/planetary_harvest_plugin';
+import {
     LandEvent,
     LandingResultEvent,
     PlanetComponent,
@@ -169,6 +173,8 @@ export const LandSystem = new System({
         );
         playerShip.components.set(FireSyncLocalStateComponent, preservedFireSync);
         playerShip.components.delete(FireIntentComponent);
+        playerShip.components.delete(HarvestRequestComponent);
+        playerShip.components.delete(HarvestBeamStateComponent);
         const landingState = playerShip.components.get(PlayerStateComponent);
         const landingPosition: [number, number] = landedPlanet
             ? [landedPlanet.position[0], landedPlanet.position[1]] : [0, 0];

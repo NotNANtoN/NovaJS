@@ -989,7 +989,13 @@ export class Spaceport extends Menu<Entity> {
         if (state?.combatResources) {
             this.combatBusy = true;
             try {
-                await combatShopTransaction(state, this.id, 'close');
+                await combatShopTransaction(
+                    state,
+                    this.id,
+                    'close',
+                    undefined,
+                    this.input.components.get(OutfitsStateComponent),
+                );
             } catch (error) {
                 console.warn('Departure rejected', error);
                 return;

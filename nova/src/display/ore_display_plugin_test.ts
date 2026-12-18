@@ -1,12 +1,24 @@
 import 'jasmine';
 import * as PIXI from 'pixi.js';
+import { Angle } from 'nova_ecs/datatypes/angle';
+import { Position } from 'nova_ecs/datatypes/position';
+import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
+import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { TimePlugin, TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
 import { OreComponent } from '../nova_plugin/asteroid_plugin';
+import { CONQUEST_SOL_PLANET, CONQUEST_SOL_SYSTEM } from '../nova_plugin/conquest_config';
+import { PlanetComponent } from '../nova_plugin/planet_plugin';
+import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
+import { createInitialPlayerState, PlayerStateComponent } from '../nova_plugin/player_state';
+import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { AnimationGraphic } from './animation_graphic';
 import { AnimationGraphicComponent } from './animation_graphic_plugin';
 import { OreDisplayPlugin, oreVisualSpec } from './ore_display_plugin';
+import { PlanetaryHarvestDisplayPlugin } from './planetary_harvest_display_plugin';
+import { Space } from './space_resource';
+import { Stage } from './stage_resource';
 
 function makeMockGraphic(): AnimationGraphic {
     const container = new PIXI.Container();
@@ -20,7 +32,7 @@ function makeMockGraphic(): AnimationGraphic {
     } as unknown as AnimationGraphic;
 }
 
-describe('OreDisplayPlugin — Tiered Floating Cargo Visuals', () => {
+describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
     it('assigns distinct tints, scales, halos, shimmers, and sparkle rings across all 4 rarity tiers', () => {
         const common = oreVisualSpec('Water Ice', 'common');
         const industrial = oreVisualSpec('Refined Metal', 'industrial');
@@ -50,7 +62,7 @@ describe('OreDisplayPlugin — Tiered Floating Cargo Visuals', () => {
         expect(new Set([common.tint, industrial.tint, rare.tint, jackpot.tint]).size).toBe(4);
     });
 
-    it('attaches visual layers once (zero per-frame allocations), animates them, and disposes cleanly on DeleteEvent', () => {
+    it('attaches visual layers once (zero per-frame allocations), rebuilds on container replacement, and disposes cleanly on DeleteEvent', () => {
         const world = new World('ore-display-test');
         world.addPlugin(TimePlugin);
         world.addPlugin(OreDisplayPlugin);
@@ -84,10 +96,67 @@ describe('OreDisplayPlugin — Tiered Floating Cargo Visuals', () => {
         expect(ring.rotation).not.toBe(initialRingRot);
         expect(halo.destroyed).toBeFalse();
 
+        // Replacing AnimationGraphic with a new container disposes old graphics and rebuilds on the new container
+        const replacementGraphic = makeMockGraphic();
+        oreEntity.components.set(AnimationGraphicComponent, replacementGraphic);
+        world.step();
+        expect(halo.destroyed).toBeTrue();
+        expect(replacementGraphic.container.children.length).toBe(4);
+        const replacementHalo = replacementGraphic.container.children[0] as PIXI.Graphics;
+
         // Deleting entity cleanly disposes attached graphics
         world.entities.delete('ore-jackpot');
         world.step();
-        expect(halo.destroyed).toBeTrue();
-        expect(ring.destroyed).toBeTrue();
+        expect(replacementHalo.destroyed).toBeTrue();
+    });
+
+    it('hides the PlanetaryHarvestDisplayPlugin prompt HUD immediately when the player ship is removed on landing', () => {
+        const world = new World('harvest-hud-test');
+        const stage = new PIXI.Container();
+        const space = new PIXI.Container();
+        stage.addChild(space);
+        world.resources.set(Stage, stage);
+        world.resources.set(Space, space);
+        world.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
+        world.addPlugin(TimePlugin);
+        world.addPlugin(PlanetaryHarvestDisplayPlugin);
+
+        const earth = new Entity('planet-earth')
+            .addComponent(PlanetComponent, { id: CONQUEST_SOL_PLANET, name: 'Earth', canLand: true, inhabited: true })
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+        world.entities.set('planet-earth', earth);
+
+        const state = createInitialPlayerState();
+        state.gameMode = 'conquest';
+        state.cargoCapacity = 10;
+        const player = new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(PlayerStateComponent, state)
+            .addComponent(MovementStateComponent, {
+                position: new Position(120, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+        world.entities.set('player', player);
+
+        world.step();
+        const hudPrompt = stage.children.find(c => c.label === 'PlanetaryHarvestPrompt');
+        expect(hudPrompt).toBeDefined();
+        expect(hudPrompt!.visible).toBeTrue();
+
+        // Landing removes the player ship entity from the world -> HUD prompt MUST hide immediately!
+        world.entities.delete('player');
+        world.step();
+        expect(hudPrompt!.visible).toBeFalse();
     });
 });

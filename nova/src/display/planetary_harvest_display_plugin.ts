@@ -9,9 +9,11 @@ import { System } from 'nova_ecs/system';
 import { SingletonComponent } from 'nova_ecs/world';
 import * as PIXI from 'pixi.js';
 import { sameResourceId } from '../common/resource_id';
+import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
 import { isConquestMode } from '../nova_plugin/conquest_config';
 import { PlayerDeathComponent } from '../nova_plugin/death_plugin';
 import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
+import { JumpStateComponent } from '../nova_plugin/jump_plugin';
 import {
     findHarvestablePlanet,
     HARVEST_MAX_SPEED,
@@ -31,6 +33,17 @@ const ActiveHarvestBeamsQuery = new Query([
     HarvestBeamStateComponent,
     MovementStateComponent,
 ] as const, 'ActiveHarvestBeams');
+
+const LocalHarvestPlayerQuery = new Query([
+    PlayerShipSelector,
+    MovementStateComponent,
+    Optional(PlayerStateComponent),
+    Optional(HarvestBeamStateComponent),
+    Optional(DestructionStartedComponent),
+    Optional(PlayerDeathComponent),
+    Optional(CloakStateComponent),
+    Optional(JumpStateComponent),
+] as const, 'LocalHarvestPlayer');
 
 interface HarvestDisplayState {
     beamLayer: PIXI.Graphics;
@@ -131,12 +144,8 @@ const HarvestBeamRenderSystem = new System({
 const HarvestPromptHudSystem = new System({
     name: 'HarvestPromptHud',
     args: [
-        PlayerShipSelector,
-        MovementStateComponent,
-        Optional(PlayerStateComponent),
-        Optional(HarvestBeamStateComponent),
-        Optional(DestructionStartedComponent),
-        Optional(PlayerDeathComponent),
+        SingletonComponent,
+        LocalHarvestPlayerQuery,
         HarvestPlanetsQuery,
         Stage,
         HarvestDisplayResource,
@@ -145,12 +154,8 @@ const HarvestPromptHudSystem = new System({
         Optional(SystemIdResource),
     ] as const,
     step(
-        _player,
-        movement,
-        playerState,
-        beamState,
-        destructionStarted,
-        playerDeath,
+        _singleton,
+        localPlayers,
         planets,
         stage,
         display,
@@ -162,37 +167,53 @@ const HarvestPromptHudSystem = new System({
         let progress = -1;
         let accentColor = 0x55ddff;
 
-        if (
-            playerState
-            && isConquestMode(playerState)
-            && !destructionStarted
-            && !playerDeath
-        ) {
-            const used = cargoTons(playerState);
-            const cap = playerState.cargoCapacity;
-            const free = getFreeSpace(playerState);
+        const row = localPlayers[0];
+        if (row) {
+            const [
+                _player,
+                movement,
+                playerState,
+                beamState,
+                destructionStarted,
+                playerDeath,
+                cloak,
+                jump,
+            ] = row;
 
-            if (beamState?.active) {
-                promptText = `HARVESTING ${beamState.commodity}: ${used}/${cap}t  [G to stop]`;
-                progress = beamState.progress;
-                accentColor = oreVisualSpec(beamState.commodity, beamState.rarity).glowColor;
-            } else {
-                const candidate = findHarvestablePlanet(
-                    movement.position,
-                    planets,
-                    playerState,
-                    systemId,
-                );
-                if (candidate) {
-                    accentColor = oreVisualSpec(candidate.spec.name, candidate.spec.rarity).glowColor;
-                    const speed = Math.hypot(movement.velocity.x, movement.velocity.y);
-                    if (free <= 0) {
-                        promptText = 'Cargo hold full — land at a planet to sell';
-                        accentColor = 0xffaa44;
-                    } else if (speed >= HARVEST_MAX_SPEED) {
-                        promptText = `Slow down (< ${HARVEST_MAX_SPEED} u/s) to harvest ${candidate.spec.name} (${candidate.planetName})`;
-                    } else {
-                        promptText = `Press G to harvest ${candidate.spec.name} (${candidate.planetName})`;
+            if (
+                playerState
+                && isConquestMode(playerState)
+                && !destructionStarted
+                && !playerDeath
+                && !cloak?.cloaked
+                && !jump
+            ) {
+                const used = cargoTons(playerState);
+                const cap = playerState.cargoCapacity;
+                const free = getFreeSpace(playerState);
+
+                if (beamState?.active) {
+                    promptText = `HARVESTING ${beamState.commodity}: ${used}/${cap}t  [G to stop]`;
+                    progress = beamState.progress;
+                    accentColor = oreVisualSpec(beamState.commodity, beamState.rarity).glowColor;
+                } else {
+                    const candidate = findHarvestablePlanet(
+                        movement.position,
+                        planets,
+                        playerState,
+                        systemId,
+                    );
+                    if (candidate) {
+                        accentColor = oreVisualSpec(candidate.spec.name, candidate.spec.rarity).glowColor;
+                        const speed = Math.hypot(movement.velocity.x, movement.velocity.y);
+                        if (free <= 0) {
+                            promptText = 'Cargo hold full — land at a planet to sell';
+                            accentColor = 0xffaa44;
+                        } else if (speed >= HARVEST_MAX_SPEED) {
+                            promptText = `Slow down (< ${HARVEST_MAX_SPEED} u/s) to harvest ${candidate.spec.name} (${candidate.planetName})`;
+                        } else {
+                            promptText = `Press G to harvest ${candidate.spec.name} (${candidate.planetName})`;
+                        }
                     }
                 }
             }
@@ -237,7 +258,10 @@ const HarvestPromptHudSystem = new System({
             display.hudText!.text = promptText;
         }
 
-        const pillWidth = Math.max(220, Math.round(display.hudText!.width + 24));
+        const measuredTextWidth = typeof document !== 'undefined'
+            ? display.hudText!.width
+            : promptText.length * 7;
+        const pillWidth = Math.max(220, Math.round(measuredTextWidth + 24));
         const pillHeight = progress >= 0 ? 34 : 28;
         if (textChanged || pillWidth !== display.lastWidth || (progress >= 0) !== (display.lastProgress >= 0)) {
             display.lastWidth = pillWidth;

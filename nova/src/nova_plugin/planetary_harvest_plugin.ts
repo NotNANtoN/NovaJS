@@ -17,6 +17,7 @@ import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { sameResourceId } from '../common/resource_id';
 import { BoardingNoticeComponent } from './boarding_notice';
+import { CloakStateComponent } from './cloaking_plugin';
 import { HitboxHullComponent, Hull } from './collisions_plugin';
 import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
 import {
@@ -25,11 +26,13 @@ import {
     planetaryHarvestYieldForPlanet,
 } from './conquest_cargo';
 import { isConquestMode } from './conquest_config';
+import { wrappedDelta } from './conquest/runtime';
 import { ControlStateEvent } from './control_state_event';
 import { AppliedDamageEvent } from './damage_events';
 import { PlayerDeathComponent } from './death_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { ArmorComponent } from './health_plugin';
+import { JumpStateComponent } from './jump_plugin';
 import { OutfitsState, OutfitsStateComponent } from './outfit_plugin';
 import { PlanetComponent, PlanetDataComponent, PlanetType } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
@@ -105,7 +108,13 @@ export function estimatePlanetRadius(hull?: Hull): number {
         const bbox = hull.bbox;
         const halfW = (bbox.maxX - bbox.minX) * 0.5;
         const halfH = (bbox.maxY - bbox.minY) * 0.5;
-        if (Number.isFinite(halfW) && Number.isFinite(halfH) && (halfW > 0 || halfH > 0)) {
+        if (
+            Number.isFinite(halfW)
+            && Number.isFinite(halfH)
+            && halfW >= 0
+            && halfH >= 0
+            && (halfW > 0 || halfH > 0)
+        ) {
             return Math.max(40, Math.min(220, Math.round((halfW + halfH) * 0.5)));
         }
     }
@@ -159,8 +168,8 @@ export function findHarvestablePlanet(
         }
         const planetRadius = estimatePlanetRadius(hull);
         const maxRange = planetRadius + HARVEST_ORBIT_MARGIN;
-        const dx = shipPosition.x - planetMov.position.x;
-        const dy = shipPosition.y - planetMov.position.y;
+        const dx = wrappedDelta(planetMov.position.x, shipPosition.x);
+        const dy = wrappedDelta(planetMov.position.y, shipPosition.y);
         const distance = Math.hypot(dx, dy);
         if (distance > maxRange) {
             continue;
@@ -198,6 +207,8 @@ export const PlayerHarvestInputSystem = new System({
         Optional(PlayerStateComponent),
         Optional(HarvestRequestComponent),
         Optional(HarvestBeamStateComponent),
+        Optional(CloakStateComponent),
+        Optional(JumpStateComponent),
         HarvestPlanetsQuery,
         PlatformResource,
         GetEntity,
@@ -210,6 +221,8 @@ export const PlayerHarvestInputSystem = new System({
         playerState,
         request,
         beamState,
+        cloak,
+        jump,
         planets,
         platform,
         entity,
@@ -222,12 +235,25 @@ export const PlayerHarvestInputSystem = new System({
             return;
         }
         const nextSequence = (request?.sequence ?? 0) + 1;
-        // Toggle off if currently harvesting (or waiting on an active request)
-        if (beamState?.active || request?.active) {
+        // Toggle off only when an active harvest beam is running so a server-side
+        // halt (damage/speed/range/full-hold) never forces a double-tap of G.
+        if (beamState?.active) {
             entity.components.set(HarvestRequestComponent, {
                 active: false,
                 planetId: '',
                 sequence: nextSequence,
+            });
+            return;
+        }
+        if (cloak?.cloaked) {
+            entity.components.set(BoardingNoticeComponent, {
+                text: 'Decloak before engaging orbital harvester.',
+            });
+            return;
+        }
+        if (jump) {
+            entity.components.set(BoardingNoticeComponent, {
+                text: 'Cannot harvest while in hyperspace.',
             });
             return;
         }
@@ -313,6 +339,8 @@ export const ServerPlanetaryHarvestSystem = new System({
         Optional(ArmorComponent),
         Optional(DestructionStartedComponent),
         Optional(PlayerDeathComponent),
+        Optional(CloakStateComponent),
+        Optional(JumpStateComponent),
         Optional(ServerReconciliationResource),
     ] as const,
     step(
@@ -332,6 +360,8 @@ export const ServerPlanetaryHarvestSystem = new System({
         armor,
         destructionStarted,
         playerDeath,
+        cloak,
+        jump,
         reconciliation,
     ) {
         if (platform !== 'node' || multiplayer.owner === 'server') {
@@ -351,17 +381,24 @@ export const ServerPlanetaryHarvestSystem = new System({
             }
         };
 
+        const authority = entity.components.get(CombatAuthorityComponent);
         if (
             !request.active
             || !isConquestMode(playerState)
             || destructionStarted
             || playerDeath
             || (armor && armor.current <= 0)
+            || cloak?.cloaked
+            || jump
+            || authority?.landed
         ) {
             if (!request.active) {
                 runtime.haltedSequenceByShip.delete(shipUuid);
             }
-            stopHarvest(false);
+            const haltDueToState = Boolean(
+                request.active && (cloak?.cloaked || jump || authority?.landed),
+            );
+            stopHarvest(haltDueToState);
             return;
         }
 
@@ -407,6 +444,7 @@ export const ServerPlanetaryHarvestSystem = new System({
                 tons: 1,
                 isMissionCargo: false,
                 originPlanetId: candidate.planet.id,
+                ...(systemId ? { originSystemId: systemId } : {}),
             });
             if (!ok) {
                 break;
@@ -415,7 +453,6 @@ export const ServerPlanetaryHarvestSystem = new System({
         }
 
         if (extracted > 0) {
-            const authority = entity.components.get(CombatAuthorityComponent);
             noteServerHolds(multiplayer.owner, playerState.holds, reconciliation, authority);
             authority?.project(entity);
             SoundEvent.emit(emit, {

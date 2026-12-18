@@ -200,7 +200,12 @@ export const ConquestSalvageDropSystem = new System({
         }
 
         // Collect all cargo chunks to spill (~60% of victim's carried non-mission cargo)
-        const spillDrops: Array<{ commodity: string; tons: number }> = [];
+        const spillDrops: Array<{
+            commodity: string;
+            tons: number;
+            originPlanetId?: string;
+            originSystemId?: string;
+        }> = [];
         if (victimPlayer && isConquestMode(victimPlayer) && victimPlayer.holds.length > 0) {
             let playerCargoSpilled = false;
             const snapshotHolds = victimPlayer.holds.map(h => ({ ...h }));
@@ -220,12 +225,17 @@ export const ConquestSalvageDropSystem = new System({
                     hold.commodity,
                     spillTons,
                     false,
-                    hold.originPlanetId,
+                    hold.originPlanetId ?? null,
                 );
                 if (removed > 0) {
                     playerCargoSpilled = true;
                     for (const chunkTons of oreChunkTons(removed)) {
-                        spillDrops.push({ commodity: hold.commodity, tons: chunkTons });
+                        spillDrops.push({
+                            commodity: hold.commodity,
+                            tons: chunkTons,
+                            originPlanetId: hold.originPlanetId,
+                            originSystemId: hold.originSystemId,
+                        });
                     }
                 }
             }
@@ -297,6 +307,8 @@ export const ConquestSalvageDropSystem = new System({
                 velocity,
                 time?.time,
                 conquestCargoRarity(drop.commodity),
+                drop.originPlanetId,
+                drop.originSystemId,
             );
             if (!reserveEntity(budget, spilledOre, 'asteroid')) {
                 break;

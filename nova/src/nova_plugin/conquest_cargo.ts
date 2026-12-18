@@ -296,9 +296,10 @@ export function evaluateConquestLandingAutoSell(params: {
     holds: readonly CargoHold[];
     landedPlanetId: string;
     landedSystemId?: string;
+    landedSystemPlanets?: readonly string[];
     faction?: ConquestFaction;
 }): ConquestAutoSellEvaluation {
-    const { holds, landedPlanetId, landedSystemId, faction } = params;
+    const { holds, landedPlanetId, landedSystemId, landedSystemPlanets, faction } = params;
     const remainingHolds: CargoHold[] = [];
     const soldByKey = new Map<string, ConquestAutoSellItem>();
     const heldByKey = new Map<string, ConquestHeldOriginItem>();
@@ -311,6 +312,9 @@ export function evaluateConquestLandingAutoSell(params: {
         && sameResourceId(landedPlanetId, homePlanetId);
 
     for (const hold of holds) {
+        if (!Number.isFinite(hold.tons)) {
+            continue;
+        }
         const tons = Math.floor(hold.tons);
         if (hold.isMissionCargo || tons <= 0) {
             if (tons > 0) {
@@ -320,6 +324,9 @@ export function evaluateConquestLandingAutoSell(params: {
                     isMissionCargo: hold.isMissionCargo,
                     ...(hold.originPlanetId !== undefined
                         ? { originPlanetId: hold.originPlanetId }
+                        : {}),
+                    ...(hold.originSystemId !== undefined
+                        ? { originSystemId: hold.originSystemId }
                         : {}),
                 });
             }
@@ -332,6 +339,9 @@ export function evaluateConquestLandingAutoSell(params: {
                 tons,
                 isMissionCargo: false,
                 originPlanetId: hold.originPlanetId,
+                ...(hold.originSystemId !== undefined
+                    ? { originSystemId: hold.originSystemId }
+                    : {}),
             });
             const heldKey = `${hold.commodity}::${hold.originPlanetId}`;
             const existingHeld = heldByKey.get(heldKey);
@@ -352,10 +362,19 @@ export function evaluateConquestLandingAutoSell(params: {
         let bonusLabel: string | undefined;
 
         if (hold.originPlanetId) {
-            const originSystem = conquestSystemForPlanet(hold.originPlanetId);
-            const isCrossSystem = landedInFrontier
-                || (landedSystemId !== undefined && originSystem !== undefined && originSystem !== landedSystemId)
-                || (landedSystemId !== undefined && originSystem === undefined);
+            const originSystem = hold.originSystemId ?? conquestSystemForPlanet(hold.originPlanetId);
+            const isSameSystem = Boolean(
+                (originSystem !== undefined
+                    && landedSystemId !== undefined
+                    && sameResourceId(originSystem, landedSystemId))
+                || landedSystemPlanets?.some(p => sameResourceId(p, hold.originPlanetId!)),
+            );
+            const isCrossSystem = !isSameSystem && (
+                landedInFrontier
+                || (landedSystemId !== undefined
+                    && originSystem !== undefined
+                    && !sameResourceId(originSystem, landedSystemId))
+            );
             if (isCrossSystem) {
                 bonusPercent = CONQUEST_CROSS_SYSTEM_BONUS_PERCENT;
                 bonusLabel = `Cross-System +${bonusPercent}%`;

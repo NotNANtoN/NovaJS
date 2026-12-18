@@ -143,6 +143,7 @@ export function oreVisualSpec(
 }
 
 interface OreVisualEntry {
+    readonly container: PIXI.Container;
     readonly spec: OreVisualSpec;
     readonly phase: number;
     readonly halo?: PIXI.Graphics;
@@ -208,6 +209,7 @@ function createOreVisualEntry(
     }
 
     return {
+        container,
         spec,
         phase: seed,
         halo,
@@ -247,6 +249,11 @@ const OreDisplayUpdateSystem = new System({
             return;
         }
         let entry = store.get(entityUuid);
+        if (entry && entry.container !== graphic.container) {
+            disposeOreVisualEntry(entry);
+            store.delete(entityUuid);
+            entry = undefined;
+        }
         if (!entry) {
             const spec = oreVisualSpec(ore.commodity, ore.rarity);
             const seed = ((entityUuid.charCodeAt(0) || 0) * 0.37) % (Math.PI * 2);

@@ -5,6 +5,7 @@ import { Resource } from 'nova_ecs/resource';
 import type { SystemData } from 'novadatainterface/SystemData';
 import type { PlayerState } from './player_state';
 import { fnv1a32 } from '../common/hash';
+import { conquestCargoUnitPrice } from './conquest_cargo';
 
 /** Sol (Earth, Federation Home) */
 export const CONQUEST_SOL_SYSTEM = 'nova:130';
@@ -802,37 +803,8 @@ export function conquestOreCreditValue(
     hasUpgradedScoop = false,
     isFrontier = false,
 ): number {
-    const cleanTons = Math.max(1, Math.floor(tons));
-    const lower = commodity.trim().toLowerCase();
-    let perTon = 1_900;
-    if (lower.includes('relic') || lower.includes('artifact') || lower.includes('ancient')) {
-        perTon = 11_000;
-    } else if (lower.includes('salvage') || lower.includes('core')) {
-        perTon = 8_500;
-    } else if (lower.includes('quantum') || lower.includes('dust') || lower.includes('dark')) {
-        perTon = 6_200;
-    } else if (lower.includes('exotic') || lower.includes('mineral') || lower.includes('platinum')) {
-        perTon = 5_500;
-    } else if (
-        lower.includes('crystal')
-        || lower.includes('gold')
-        || lower.includes('opal')
-        || lower.includes('gem')
-        || lower.includes('luxury')
-        || lower.includes('medical')
-    ) {
-        perTon = 4_600;
-    } else if (lower.includes('alloy') || lower.includes('equipment') || lower.includes('machinery')) {
-        perTon = 2_400;
-    } else if (lower.includes('fuel') || lower.includes('isotope') || lower.includes('gas') || lower.includes('plasma')) {
-        perTon = 2_200;
-    } else if (lower.includes('metal') || lower.includes('iron') || lower.includes('steel') || lower.includes('industrial')) {
-        perTon = 1_900;
-    } else if (lower.includes('silicate') || lower.includes('rock') || lower.includes('stone')) {
-        perTon = 900;
-    } else if (lower.includes('water') || lower.includes('ice') || lower.includes('food')) {
-        perTon = 700;
-    }
+    const cleanTons = Number.isFinite(tons) ? Math.max(1, Math.floor(tons)) : 1;
+    const perTon = conquestCargoUnitPrice(commodity);
     const scoopMultiplier = hasUpgradedScoop ? 1.5 : 1;
     const frontierMultiplier = isFrontier ? 1.25 : 1;
     return Math.round(cleanTons * perTon * scoopMultiplier * frontierMultiplier);

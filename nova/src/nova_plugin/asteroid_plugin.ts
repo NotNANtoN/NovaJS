@@ -4,6 +4,8 @@ import * as t from 'io-ts';
 import { Entities, UUID, GetEntity, Emit } from 'nova_ecs/arg_types';
 import { SoundEvent } from './sound_event';
 import { CollisionSystem, HitboxHullComponent, Hull } from './collisions_plugin';
+import { PlayerDeathComponent } from './death_plugin';
+import { DestructionStartedComponent } from './destruction_state';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { OutfitsStateComponent } from './outfit_plugin';
@@ -116,7 +118,13 @@ export function computeHullPickupRadius(
         const bbox = hull.bbox;
         const halfW = (bbox.maxX - bbox.minX) * 0.5;
         const halfH = (bbox.maxY - bbox.minY) * 0.5;
-        if (Number.isFinite(halfW) && Number.isFinite(halfH) && (halfW > 0 || halfH > 0)) {
+        if (
+            Number.isFinite(halfW)
+            && Number.isFinite(halfH)
+            && halfW >= 0
+            && halfH >= 0
+            && (halfW > 0 || halfH > 0)
+        ) {
             const hullRadius = (halfW + halfH) * 0.5;
             return Math.max(
                 MIN_ORE_PICKUP_RADIUS,
@@ -189,6 +197,10 @@ export const OreType = t.intersection([
         spawnedAt: t.number,
         /** Visual & economic rarity tier for floating cargo pickups. */
         rarity: ConquestCargoRarityCodec,
+        /** Planet ID preserved across jettison/re-scoop so origin rules cannot be laundered. */
+        originPlanetId: t.string,
+        /** Star system ID preserved across jettison/re-scoop. */
+        originSystemId: t.string,
     }),
 ]);
 export type OreType = t.TypeOf<typeof OreType>;
@@ -266,6 +278,8 @@ export function makeOre(
     velocity = randomDrift(ORE_DRIFT_SPEED),
     spawnedAt?: number,
     rarity?: ConquestCargoRarity,
+    originPlanetId?: string,
+    originSystemId?: string,
 ): Entity {
     const resolvedRarity = rarity ?? conquestCargoRarity(commodity);
     const ore = new Entity(`ore ${commodity}`);
@@ -276,6 +290,8 @@ export function makeOre(
         spin: randomSpin(ASTEROID_MAX_SPIN * 2),
         rarity: resolvedRarity,
         ...(spawnedAt !== undefined ? { spawnedAt } : {}),
+        ...(originPlanetId !== undefined ? { originPlanetId } : {}),
+        ...(originSystemId !== undefined ? { originSystemId } : {}),
     });
     ore.components.set(MovementStateComponent, {
         accelerating: 0,
@@ -439,6 +455,9 @@ const OreCollectorsQuery = new Query([
     GetEntity,
     Optional(ShieldComponent),
     MultiplayerData,
+    Optional(DestructionStartedComponent),
+    Optional(PlayerDeathComponent),
+    Optional(ArmorComponent),
 ] as const, 'OreCollectors');
 
 const AsteroidDestroyedSystem = new System({
@@ -575,7 +594,20 @@ const OrePickupSystem = new System({
             return;
         }
         const dt = Math.min(0.05, Math.max(0.008, time.delta_s || 0.016));
-        for (const [collectorMovement, playerState, cargoScoop, collectorEntity, shield, collectorMp] of collectors) {
+        for (const [
+            collectorMovement,
+            playerState,
+            cargoScoop,
+            collectorEntity,
+            shield,
+            collectorMp,
+            destructionStarted,
+            playerDeath,
+            armor,
+        ] of collectors) {
+            if (destructionStarted || playerDeath || (armor && armor.current <= 0)) {
+                continue;
+            }
             const conquest = isConquestMode(playerState);
             const hasScoopOutfit = Boolean(cargoScoop && cargoScoop.enabled);
             const pickupRadius = computeShipPickupRadius(collectorEntity);
@@ -651,6 +683,8 @@ const OrePickupSystem = new System({
                 commodity: ore.commodity,
                 tons: room,
                 isMissionCargo: false,
+                ...(ore.originPlanetId !== undefined ? { originPlanetId: ore.originPlanetId } : {}),
+                ...(ore.originSystemId !== undefined ? { originSystemId: ore.originSystemId } : {}),
             });
             const authority = collectorEntity.components.get(CombatAuthorityComponent);
             noteServerHolds(collectorMp.owner, playerState.holds, reconciliation, authority);

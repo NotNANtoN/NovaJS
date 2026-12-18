@@ -13,6 +13,7 @@ import {
     MultiplayerData,
     replicationPolicies,
 } from 'nova_ecs/plugins/multiplayer_plugin';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { System } from 'nova_ecs/system';
 import { v4 as uuid } from 'uuid';
 import { ControlStateEvent } from './control_state_event';
@@ -80,8 +81,9 @@ export const ServerJettisonSystem = new System({
         UUID,
         GetEntity,
         Optional(ServerReconciliationResource),
+        Optional(TimeResource),
     ] as const,
-    step(request, playerState, movement, multiplayer, platform, entities, budget, playerUuid, entity, reconciliation) {
+    step(request, playerState, movement, multiplayer, platform, entities, budget, playerUuid, entity, reconciliation, time) {
         if (platform !== 'node' || multiplayer.owner === 'server') {
             return;
         }
@@ -90,8 +92,10 @@ export const ServerJettisonSystem = new System({
         if (!hold) {
             return;
         }
+        const originPlanetId = hold.originPlanetId;
+        const originSystemId = hold.originSystemId;
 
-        const removed = releaseCargo(playerState, hold.commodity, 1, false, hold.originPlanetId);
+        const removed = releaseCargo(playerState, hold.commodity, 1, false, originPlanetId ?? null);
         if (removed <= 0) {
             return;
         }
@@ -105,7 +109,17 @@ export const ServerJettisonSystem = new System({
             movement.position.y + backwards.y,
         );
 
-        const ore = makeOre('nova:128', hold.commodity, removed, dropPos);
+        const ore = makeOre(
+            'nova:128',
+            hold.commodity,
+            removed,
+            dropPos,
+            undefined,
+            time?.time,
+            undefined,
+            originPlanetId,
+            originSystemId,
+        );
         ore.components.set(MultiplayerData, { owner: 'server' });
         if (reserveEntity(budget, ore, 'asteroid')) {
             entities.set(uuid(), ore);

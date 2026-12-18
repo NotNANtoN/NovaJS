@@ -547,6 +547,7 @@ export const ServerPlugin: Plugin = {
         const serverConquestMatchController =
             world.resources.get(ConquestMatchControllerResource)
             ?? new ConquestMatchController();
+        ledger.conquestMatchController = serverConquestMatchController;
         const serverConquestTransferQueue =
             world.resources.get(ConquestBotTransferQueueResource)
             ?? new ConquestBotTransferQueue();

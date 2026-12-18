@@ -113,6 +113,8 @@ export const CargoHold = t.intersection([
     t.partial({
         /** Planet ID where planetary-harvested cargo originated (cannot be sold at same planet). */
         originPlanetId: t.string,
+        /** Star system ID where planetary-harvested cargo originated. */
+        originSystemId: t.string,
     }),
 ]);
 export type CargoHold = t.TypeOf<typeof CargoHold>;
@@ -749,15 +751,20 @@ export function allocateCargo(
     state: PlayerState,
     hold: CargoHold,
 ): boolean {
+    if (!Number.isFinite(hold.tons)) {
+        return false;
+    }
     const tons = Math.floor(hold.tons);
     if (tons <= 0 || getFreeSpace(state) < tons) {
         return false;
     }
     const holdOrigin = hold.originPlanetId || undefined;
+    const holdSystem = hold.originSystemId || undefined;
     const existing = state.holds.find(existing =>
         existing.commodity === hold.commodity
         && existing.isMissionCargo === hold.isMissionCargo
-        && (existing.originPlanetId || undefined) === holdOrigin);
+        && (existing.originPlanetId || undefined) === holdOrigin
+        && (existing.originSystemId || undefined) === holdSystem);
     if (existing) {
         existing.tons += tons;
     } else {
@@ -766,6 +773,7 @@ export function allocateCargo(
             tons,
             isMissionCargo: hold.isMissionCargo,
             ...(holdOrigin !== undefined ? { originPlanetId: holdOrigin } : {}),
+            ...(holdSystem !== undefined ? { originSystemId: holdSystem } : {}),
         });
     }
     return true;
@@ -774,21 +782,30 @@ export function allocateCargo(
 /**
  * Release up to `tons` from matching cargo and return the amount removed.
  * Mission cargo is excluded unless callers explicitly request it.
+ * Pass `originPlanetId`:
+ * - `undefined`: match any hold regardless of origin (Story Trade Center)
+ * - `null`: strictly match holds without an `originPlanetId`
+ * - `string`: strictly match holds whose `originPlanetId` matches via `sameResourceId`
  */
 export function releaseCargo(
     state: PlayerState,
     commodity: string,
     tons = Infinity,
     isMissionCargo = false,
-    originPlanetId?: string,
+    originPlanetId?: string | null,
 ): number {
     let remaining = Number.isFinite(tons) ? Math.max(0, tons) : Infinity;
     let released = 0;
     for (let index = state.holds.length - 1; index >= 0 && remaining > 0; index--) {
         const hold = state.holds[index];
+        const originMatches = originPlanetId === undefined
+            ? true
+            : originPlanetId === null
+                ? !hold.originPlanetId
+                : Boolean(hold.originPlanetId && sameResourceId(hold.originPlanetId, originPlanetId));
         if (hold.commodity !== commodity
             || hold.isMissionCargo !== isMissionCargo
-            || (originPlanetId !== undefined && hold.originPlanetId !== originPlanetId)) {
+            || !originMatches) {
             continue;
         }
         const amount = Math.min(hold.tons, remaining);

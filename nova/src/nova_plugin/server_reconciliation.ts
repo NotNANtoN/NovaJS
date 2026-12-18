@@ -24,6 +24,7 @@ export function cloneCargoHolds(holds: readonly CargoHold[]): CargoHold[] {
         tons: hold.tons,
         isMissionCargo: hold.isMissionCargo,
         ...(hold.originPlanetId !== undefined ? { originPlanetId: hold.originPlanetId } : {}),
+        ...(hold.originSystemId !== undefined ? { originSystemId: hold.originSystemId } : {}),
     }));
 }
 
@@ -44,6 +45,7 @@ export function cargoHoldsEqual(
             || l.tons !== r.tons
             || l.isMissionCargo !== r.isMissionCargo
             || (l.originPlanetId ?? undefined) !== (r.originPlanetId ?? undefined)
+            || (l.originSystemId ?? undefined) !== (r.originSystemId ?? undefined)
         ) {
             return false;
         }
