@@ -614,6 +614,7 @@ export class ServerFireCadenceState {
     boundaryDiedAt: number | undefined;
     boundaryLandingCount: number | undefined;
     boundarySystemId: string | undefined;
+    boundaryRoundResetRevision: number | undefined;
     blocked = false;
     hadIntent = false;
     invalidated = false;
@@ -621,6 +622,8 @@ export class ServerFireCadenceState {
     highestIntentSeq = 0;
     nextLogSeq = 1;
     waitingForWeapon?: { id: string; since: number };
+    lastRejectWarnAt = -Infinity;
+    pendingSeqReset = false;
 }
 
 // The token-scoped authority outlives room entities and reconnects. Recreating
@@ -809,6 +812,7 @@ export const ServerFireIntentSystem = new System({
         const curPlayerSystem = player?.currentSystem;
         const curDiedAt = player?.diedAt;
         const curLandingCount = player?.landingCount;
+        const curRoundResetRevision = authority?.roundResetRevision;
         const blocked = multiplayer.owner === 'server' || !weapons
             || entity.components.has(DestructionStartedComponent)
             || entity.components.has(PlayerDeathComponent)
@@ -823,6 +827,7 @@ export const ServerFireIntentSystem = new System({
             || local.boundaryDiedAt !== curDiedAt
             || local.boundaryLandingCount !== curLandingCount
             || local.boundarySystemId !== systemId
+            || !Object.is(local.boundaryRoundResetRevision, curRoundResetRevision)
         );
         const invalidate = blocked || local.blocked || local.invalidated
             || boundaryChanged;
@@ -835,10 +840,57 @@ export const ServerFireIntentSystem = new System({
         local.boundaryDiedAt = curDiedAt;
         local.boundaryLandingCount = curLandingCount;
         local.boundarySystemId = systemId;
+        local.boundaryRoundResetRevision = curRoundResetRevision;
         local.blocked = blocked;
-        if (boundaryChanged && !intent) {
-            local.highestIntentSeq = 0;
+
+        const intentShots = intent?.shots ?? [];
+        let maxValidIntentSeq = 0;
+        let hasValidIntentShot = false;
+        for (let i = 0; i < intentShots.length; i++) {
+            const shot = intentShots[i];
+            if (validFireIntent(shot)) {
+                hasValidIntentShot = true;
+                if (shot.seq > maxValidIntentSeq) {
+                    maxValidIntentSeq = shot.seq;
+                }
+            }
+        }
+        const resetSequenceWatermark = () => {
+            local!.highestIntentSeq = 0;
             sync.highestIntentSeq = 0;
+            local!.pendingSeqReset = false;
+            if (log && log.rejectedSeqs && log.rejectedSeqs.length > 0) {
+                log = { ...log, rejectedSeqs: [] };
+                entity.components.set(FireLogComponent, log);
+            }
+        };
+        if (boundaryChanged) {
+            if (!intent || !hasValidIntentShot || maxValidIntentSeq < sync.highestIntentSeq) {
+                // A boundary change (new owner/ship/system/round reset) with either no
+                // intent or a fresh lower sequence counter from a new client session
+                // must reset the watermark so new shots are never silently dropped.
+                resetSequenceWatermark();
+            } else {
+                // A non-empty pre-boundary intent is still attached on this tick;
+                // latch reset until the first subsequent empty intent or lower seq.
+                local.pendingSeqReset = true;
+            }
+        } else if (local.pendingSeqReset) {
+            if (!intent || !hasValidIntentShot || maxValidIntentSeq < sync.highestIntentSeq) {
+                resetSequenceWatermark();
+            } else if (maxValidIntentSeq > sync.highestIntentSeq) {
+                // Same client kept advancing its monotonic sequence across the boundary.
+                local.pendingSeqReset = false;
+            }
+        } else if (
+            hasValidIntentShot
+            && sync.highestIntentSeq > 64
+            && maxValidIntentSeq < sync.highestIntentSeq - 64
+        ) {
+            // Clear client sequence reset from a fresh FireSyncLocalState (e.g.
+            // reconnect/respawn/round wipe without an intermediate empty tick).
+            // Cadence debt and authoritative combat costs remain enforced.
+            resetSequenceWatermark();
         }
         if (invalidate || (local.hadIntent && !intent)) {
             local.cadence.clearPending();
@@ -873,7 +925,7 @@ export const ServerFireIntentSystem = new System({
         }
         local.activeWeapons = active;
 
-        for (const shot of newShotsAfter(intent?.shots ?? [], sync.highestIntentSeq)) {
+        for (const shot of newShotsAfter(intentShots, sync.highestIntentSeq)) {
             if (!validFireIntent(shot)) continue;
             if (!invalidate && (weapons?.get(shot.weaponId)?.count ?? 0) > 0
                 && !weaponEntries.getCached(shot.weaponId)) {
@@ -952,7 +1004,17 @@ export const ServerFireIntentSystem = new System({
             });
         }
         if (local.rejectedSeqs.length > 0) {
-            for (const rejectedSeq of local.rejectedSeqs.splice(0)) {
+            const rejectedBatch = local.rejectedSeqs.splice(0);
+            if (time.time - local.lastRejectWarnAt >= 2_000) {
+                local.lastRejectWarnAt = time.time;
+                console.warn(
+                    `[COMBAT] Rejected ${rejectedBatch.length} shot intent(s) `
+                    + `(seq=${rejectedBatch[0]}..${rejectedBatch[rejectedBatch.length - 1]}) `
+                    + `for ship ${uuid} in ${systemId ?? 'unknown'} `
+                    + `(invalidate=${invalidate}, blocked=${blocked}, hasAuth=${entity.components.has(CombatAuthorityComponent)}, activeWeapons=${active.size})`,
+                );
+            }
+            for (const rejectedSeq of rejectedBatch) {
                 log = recordRejectedShot(log, rejectedSeq);
             }
             if (log) {
@@ -963,6 +1025,7 @@ export const ServerFireIntentSystem = new System({
 });
 
 const fireLogWeaponWaits = new WeakMap<Entity, { weaponId: string; since: number }>();
+const clientRejectWarnAt = new WeakMap<Entity, number>();
 
 export const FireLogSpawnSystem = new System({
     name: 'FireLogSpawnSystem',
@@ -983,13 +1046,25 @@ export const FireLogSpawnSystem = new System({
         const sync = getFireSyncLocalState(entity, intent, log);
         if (log.rejectedSeqs && log.rejectedSeqs.length > 0) {
             const prevRejected = sync.highestRejectedSeq ?? 0;
+            const newlyRejected: number[] = [];
             for (const rejectedSeq of log.rejectedSeqs) {
                 if (rejectedSeq <= prevRejected) continue;
                 sync.highestRejectedSeq = Math.max(sync.highestRejectedSeq ?? 0, rejectedSeq);
                 sync.spawnedSeqs.delete(rejectedSeq);
+                newlyRejected.push(rejectedSeq);
                 if (platform === 'browser') {
                     entities.delete(loggedShotEntityId(uuid, rejectedSeq));
                     entities.delete(`beam:${uuid}:${rejectedSeq}`);
+                }
+            }
+            if (platform === 'browser' && newlyRejected.length > 0) {
+                const lastWarn = clientRejectWarnAt.get(entity) ?? -Infinity;
+                if (time.time - lastWarn >= 2_000) {
+                    clientRejectWarnAt.set(entity, time.time);
+                    console.warn(
+                        `[COMBAT] Server rejected ${newlyRejected.length} predicted shot(s) `
+                        + `(seq=${newlyRejected[0]}..${newlyRejected[newlyRejected.length - 1]}) for ship ${uuid}`,
+                    );
                 }
             }
         }

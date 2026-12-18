@@ -153,4 +153,62 @@ describe('debug menu DOM', () => {
             globalThis.fetch = prevFetch;
         }
     });
+
+    it('renders Server Logs section and loads recent entries from GET /debug/logs on refresh', async () => {
+        const fetchedUrls: string[] = [];
+        const prevFetch = globalThis.fetch;
+        (globalThis as { fetch?: typeof fetch }).fetch = (async (url: string) => {
+            fetchedUrls.push(String(url));
+            return {
+                ok: true,
+                status: 200,
+                text: async () => '',
+                json: async () => ({
+                    ok: true,
+                    entries: [
+                        {
+                            ts: '2026-12-18T17:00:00.000Z',
+                            level: 'warn',
+                            source: 'http',
+                            message: 'GET /debug/logs?token=*** 403',
+                        },
+                        {
+                            ts: '2026-12-18T17:01:00.000Z',
+                            level: 'error',
+                            source: 'client-error',
+                            message: '[sys:nova:130] Boom',
+                        },
+                    ],
+                }),
+            } as Response;
+        }) as typeof fetch;
+
+        const menu = await installDebugMenu(host(), 'pilot',
+            (async () => ({ ok: true, status: 200 })) as any);
+        expect(menu).toBeDefined();
+        try {
+            const button = dom.body.find(el => el.tagName === 'BUTTON' && el.textContent === 'DEBUG')!;
+            button.dispatch('click');
+            const panel = dom.body.find(el => el.attributes.get('role') === 'dialog')!;
+            expect(panel.find(el => el.tagName === 'H3' && el.textContent === 'Server Logs')).toBeDefined();
+
+            const refreshBtn = panel.querySelector('[data-server-logs-refresh]')!;
+            const list = panel.querySelector('[data-server-logs-list]')!;
+            expect(refreshBtn).toBeDefined();
+            expect(list).toBeDefined();
+
+            refreshBtn.dispatch('click');
+            await new Promise(resolve => setTimeout(resolve, 10));
+
+            expect(fetchedUrls.length).toBe(1);
+            expect(fetchedUrls[0]).toBe('/debug/logs?token=secret-token&limit=100');
+            expect(list.children.length).toBe(2);
+            expect(list.children[0]!.textContent).toContain('[ERROR] [client-error]');
+            expect(list.children[0]!.textContent).toContain('[sys:nova:130] Boom');
+            expect(list.children[1]!.textContent).toContain('[WARN] [http]');
+        } finally {
+            menu?.dispose();
+            globalThis.fetch = prevFetch;
+        }
+    });
 });

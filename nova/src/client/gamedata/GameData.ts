@@ -26,7 +26,7 @@ import * as sound from '@pixi/sound';
 import { dataPath, idsPath } from '../../common/GameDataPaths';
 import { artworkUrl } from '../artwork_url';
 
-const METADATA_SCHEMA_VERSION = '3';
+const METADATA_SCHEMA_VERSION = '4';
 
 interface QueuedTask<T> {
     priority: number;

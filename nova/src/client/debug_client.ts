@@ -63,6 +63,13 @@ export interface DebugServerResult {
     message?: string;
 }
 
+export interface DebugServerLogEntry {
+    ts: string;
+    level: 'warn' | 'error';
+    source: string;
+    message: string;
+}
+
 type FetchLike = (input: string, init?: RequestInit) => Promise<Pick<Response, 'ok' | 'status' | 'text' | 'json'>>;
 
 function detachedCopy(state: PlayerState): PlayerState {
@@ -129,6 +136,16 @@ export class DebugClient {
         });
         if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
         return await response.json() as DebugServerResult;
+    }
+
+    async fetchServerLogs(limit = 100): Promise<DebugServerLogEntry[]> {
+        const response = await this.fetchImpl(
+            `/debug/logs?token=${encodeURIComponent(this.debugToken)}&limit=${encodeURIComponent(String(limit))}`,
+            { cache: 'no-store' },
+        );
+        if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
+        const payload = await response.json() as { entries?: DebugServerLogEntry[] };
+        return Array.isArray(payload.entries) ? payload.entries : [];
     }
 
     /** Server audit log for changes the client applies itself. */

@@ -399,8 +399,14 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         const dueBot = matchController.claimDueHomeLaunch(systemId, time.time);
         if (dueBot) {
             const launchPlanet = systemPlanets[0] ?? new Position(0, 0);
-            const launchBearing = Math.random() * 2 * Math.PI;
-            const pos = new Position(launchPlanet.x, launchPlanet.y);
+            const launchBearing = isFfa
+                ? ((bots.length * (2 * Math.PI / 6)) + (Math.random() - 0.5) * 0.45 + 2 * Math.PI) % (2 * Math.PI)
+                : Math.random() * 2 * Math.PI;
+            const spawnRadius = isFfa ? (180 + Math.random() * 140) : 0;
+            const pos = new Position(
+                launchPlanet.x + Math.sin(launchBearing) * spawnRadius,
+                launchPlanet.y - Math.cos(launchBearing) * spawnRadius,
+            );
             const launchRotation = new Angle(launchBearing);
             const launchVelocity = new Vector(
                 Math.sin(launchBearing) * 45,

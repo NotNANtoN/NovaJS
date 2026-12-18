@@ -94,8 +94,18 @@ function readRawCustomControls(): string | null {
     return null;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function withDefaultControlSettings(baseControlsJson: unknown): Record<string, unknown> {
+    return isPlainRecord(baseControlsJson)
+        ? { ...DEFAULT_CONTROL_SETTINGS, ...baseControlsJson }
+        : { ...DEFAULT_CONTROL_SETTINGS };
+}
+
 export function setActiveBaseControls(baseControlsJson: unknown): void {
-    activeBaseControlsJson = baseControlsJson ?? DEFAULT_CONTROL_SETTINGS;
+    activeBaseControlsJson = withDefaultControlSettings(baseControlsJson);
     cachedActiveControls = undefined;
     cachedControlsKey = undefined;
 }
@@ -158,12 +168,13 @@ export const ControlEventSystem = new System({
 });
 
 export function decodeMergedControls(baseControlsJson: unknown): Controls {
-    const merged = mergeControlSettings(baseControlsJson, loadCustomControlOverrides());
+    const normalizedBase = withDefaultControlSettings(baseControlsJson);
+    const merged = mergeControlSettings(normalizedBase, loadCustomControlOverrides());
     const mergedDecoded = SavedControls.pipe(Controls).decode(merged);
     if (!isLeft(mergedDecoded)) {
         return mergedDecoded.right;
     }
-    const baseDecoded = SavedControls.pipe(Controls).decode(baseControlsJson);
+    const baseDecoded = SavedControls.pipe(Controls).decode(normalizedBase);
     if (isLeft(baseDecoded)) {
         console.error(baseDecoded.left);
         throw new Error('Failed to parse controls');

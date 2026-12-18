@@ -48,6 +48,7 @@ import {
     recordPilotStellarRegeneration,
 } from '../nova_plugin/stellar_damage_plugin';
 import { SystemComponent } from '../nova_plugin/nova_plugin';
+import { getServerLogs } from './server_log_buffer';
 
 /** Environment variable that enables the debug menu. Unset means disabled. */
 export const DEBUG_TOKEN_ENV = 'NOVA_DEBUG_TOKEN';
@@ -653,7 +654,7 @@ function clientKey(req: express.Request): string {
  */
 export function setupDebugRoutes(app: Express, gameData: GameDataInterface,
     store: PlayerStorePort | undefined, options: DebugRouteOptions): void {
-    const token = options.token;
+    const token = options.token?.trim();
     if (!token || !store) {
         app.use('/debug', (_req, res) => { res.status(404).send('Not found'); });
         return;
@@ -687,6 +688,16 @@ export function setupDebugRoutes(app: Express, gameData: GameDataInterface,
         res.setHeader('Cache-Control', 'no-store');
         if (!authorized(req, res, req.query.token)) return;
         res.json({ ok: true });
+    });
+
+    app.get('/debug/logs', (req, res) => {
+        res.setHeader('Cache-Control', 'no-store');
+        if (!authorized(req, res, req.query.token)) return;
+        const rawLimit = typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined;
+        const limit = rawLimit !== undefined && Number.isFinite(rawLimit)
+            ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+            : 200;
+        res.json({ ok: true, entries: getServerLogs(limit) });
     });
 
     app.post('/debug/action', async (req, res) => {

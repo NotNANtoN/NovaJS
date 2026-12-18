@@ -229,6 +229,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 friendlyPower: selfPower,
                 enemyPower: 0,
                 maxEnemyTier: 0,
+                directThreatPower: 0,
+                maxDirectThreatTier: -1,
                 bestEnemyUuid: undefined,
                 closestEnemyUuid: undefined,
                 closestEnemyDistSq: Infinity,
@@ -237,8 +239,18 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 lastAttacker: curLastAttacker,
                 provocationSig: curProvocationSig,
                 shipCount: ships.length,
+                lastObservedHp: selfCurHp,
             };
             botTacticalCache.set(botEntity, tactical);
+        } else {
+            if (tactical.lastObservedHp !== undefined && selfCurHp < tactical.lastObservedHp - 0.01) {
+                tactical.lastDamagedAt = time.time;
+                // Active incoming fire immediately interrupts planetary repair dwell!
+                if (botState.repairingUntil !== undefined) {
+                    delete botState.repairingUntil;
+                }
+            }
+            tactical.lastObservedHp = selfCurHp;
         }
         if (needsReassess) {
             const squadLeaderTargetUuid = (
@@ -271,6 +283,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 maxEnemyTier: tactical.maxEnemyTier,
                 isGarrison: botState.garrison,
                 personality,
+                isFfa,
+                directThreatPower: tactical.directThreatPower,
+                maxDirectThreatTier: tactical.maxDirectThreatTier,
             });
             tactical.lastAttacker = curLastAttacker;
             tactical.provocationSig = curProvocationSig;
@@ -288,7 +303,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 );
             }
         }
-        const retreatRecommended = tactical.retreatRecommended;
+        const inRetreatCooldown = tactical.retreatCooldownUntil !== undefined
+            && time.time < tactical.retreatCooldownUntil
+            && selfHealthRatio >= 0.25;
+        const retreatRecommended = tactical.retreatRecommended && !inRetreatCooldown;
 
         const adjacentCorridor = conquestLinksFor(systemId);
         const raidDestSystem = isFfa
@@ -353,42 +371,59 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     break;
                 }
 
-                // Docked at home planet: brief repair dwell + gradual shield/armor recharge ramp
-                // to prevent 1-frame instant-heal & re-retreat bouncing!
-                if (botState.repairingUntil === undefined) {
-                    botState.repairingUntil = time.time + CONQUEST_REPAIR_DWELL_MS;
-                }
-                const dtRepair = time.delta_s > 0 ? Math.min(1, time.delta_s) : 0.016;
-                const rampFraction = 0.42 * dtRepair;
-                if (selfShield && selfShield.current < selfShield.max) {
-                    selfShield.current = Math.min(
-                        selfShield.max,
-                        selfShield.current + Math.max(2, selfShield.max * rampFraction),
-                    );
-                }
-                if (selfArmor && selfArmor.current < selfArmor.max) {
-                    selfArmor.current = Math.min(
-                        selfArmor.max,
-                        selfArmor.current + Math.max(2, selfArmor.max * rampFraction),
-                    );
-                }
-
-                const dwellComplete = time.time >= botState.repairingUntil;
-                const nextHealthRatio = selfMaxHp > 0
-                    ? ((selfShield?.current ?? 0) + (selfArmor?.current ?? 0)) / selfMaxHp
-                    : 1;
-                const repairedEnough = dwellComplete && nextHealthRatio >= 0.9;
-                if (repairedEnough) {
-                    if (selfShield) selfShield.current = selfShield.max;
-                    if (selfArmor) selfArmor.current = selfArmor.max;
-                    const currentShipData = botEntity.components.get(ShipDataComponent);
-                    if (currentShipData?.outfits) {
-                        syncOutfitsStateComponent(botEntity, currentShipData.outfits);
+                // Require >= 3.0s out of combat before planetary repair activates so a bot
+                // actively being shot cannot heal in combat.
+                const REPAIR_COMBAT_COOLDOWN_MS = 3_000;
+                const underFire = tactical.lastDamagedAt !== undefined
+                    && (time.time - tactical.lastDamagedAt) < REPAIR_COMBAT_COOLDOWN_MS;
+                if (underFire) {
+                    delete botState.repairingUntil;
+                } else {
+                    if (botState.repairingUntil === undefined) {
+                        botState.repairingUntil = time.time + CONQUEST_REPAIR_DWELL_MS;
                     }
-                    const canAffordUpgrade = botState.gatheredCredits >= upgradeCostForTier(botState.tier);
-                    if (canAffordUpgrade || tactical.closestEnemyDistSq > 950 * 950 || !retreatRecommended) {
+                    const dtRepair = time.delta_s > 0 ? Math.min(1, time.delta_s) : 0.016;
+                    const rampFraction = 0.18 * dtRepair;
+                    if (selfShield && selfShield.current < selfShield.max) {
+                        selfShield.current = Math.min(
+                            selfShield.max,
+                            selfShield.current + selfShield.max * rampFraction,
+                        );
+                    }
+                    if (selfArmor && selfArmor.current < selfArmor.max) {
+                        selfArmor.current = Math.min(
+                            selfArmor.max,
+                            selfArmor.current + selfArmor.max * rampFraction,
+                        );
+                    }
+                    tactical.lastObservedHp = (selfShield?.current ?? 0) + (selfArmor?.current ?? 0);
+
+                    const dwellComplete = time.time >= botState.repairingUntil;
+                    const nextHealthRatio = selfMaxHp > 0
+                        ? ((selfShield?.current ?? 0) + (selfArmor?.current ?? 0)) / selfMaxHp
+                        : 1;
+                    const repairedEnough = dwellComplete && nextHealthRatio >= 0.85;
+                    if (repairedEnough) {
+                        if (selfShield) selfShield.current = selfShield.max;
+                        if (selfArmor) selfArmor.current = selfArmor.max;
+                        tactical.lastObservedHp = (selfShield?.current ?? 0) + (selfArmor?.current ?? 0);
+                        const currentShipData = botEntity.components.get(ShipDataComponent);
+                        if (currentShipData?.outfits) {
+                            syncOutfitsStateComponent(botEntity, currentShipData.outfits);
+                        }
+                        // Always exit 'retreat' once repaired with a 5s post-repair cooldown
+                        // so bots leave the planet to mine, harvest, upgrade, and roam instead
+                        // of camping forever whenever another ship is within 950u.
                         delete botState.repairingUntil;
-                        switchBotMode(botState, 'gather', true);
+                        tactical.retreatCooldownUntil = time.time + 5_000;
+                        const canAffordUpgrade = botState.gatheredCredits >= upgradeCostForTier(botState.tier);
+                        const nextMode = !canAffordUpgrade && isFfa && botState.tier >= 1 && tactical.bestEnemyUuid
+                            ? 'attack'
+                            : 'gather';
+                        switchBotMode(botState, nextMode, true);
+                        if (nextMode === 'attack') {
+                            targetComp.target = tactical.bestEnemyUuid;
+                        }
                         break;
                     }
                 }
@@ -441,6 +476,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                 setShipComponent: true,
                                 restoreHealth: true,
                             });
+                            tactical.lastObservedHp =
+                                (nextShipData.physics.shield ?? 0) + (nextShipData.physics.armor ?? 0);
                         }
                     }
                     if (botState.botId) {
@@ -463,6 +500,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         maxEnemyTier: tactical.maxEnemyTier,
                         isGarrison: botState.garrison,
                         personality,
+                        isFfa,
+                        directThreatPower: tactical.directThreatPower,
+                        maxDirectThreatTier: tactical.maxDirectThreatTier,
                     });
 
                     // Personality-driven post-upgrade decision:
