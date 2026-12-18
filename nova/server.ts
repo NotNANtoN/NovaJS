@@ -25,7 +25,7 @@ import { FilesystemData } from "./src/server/parsing/FilesystemData";
 import { GameDataAggregator } from "./src/server/parsing/GameDataAggregator";
 import { NovaParseWorkerApi } from "./src/server/parsing/nova_parse_worker";
 import { setupRoutes } from "./src/server/setupRoutes";
-import { pilotLocatorForWorld, resolveDebugToken } from './src/server/debug_routes';
+import { arenaAdminForWorld, pilotLocatorForWorld, resolveDebugToken } from './src/server/debug_routes';
 import { PlayerStore } from './src/server/player_store';
 import { createStartingPlayerState } from './src/nova_plugin/new_pilot';
 import {
@@ -161,6 +161,7 @@ async function startGame() {
         clientSettingsPath, novaDataPath, playerStore, {
             token: debugToken,
             locatePilot: pilotLocatorForWorld(() => world, playerStore),
+            arenaAdmin: arenaAdminForWorld(() => world, playerStore, gameData),
         });
     log.info(debugToken
         ? '[DEBUG] Debug menu ENABLED (NOVA_DEBUG_TOKEN is set)'

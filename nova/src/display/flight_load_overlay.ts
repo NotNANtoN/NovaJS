@@ -95,6 +95,9 @@ export function formatEnteringSystemTitle(
     if (realmMode === 'conquest') {
         return 'Entering Conquest Sector';
     }
+    if (realmMode === 'ffa') {
+        return 'Entering FFA Arena';
+    }
     return 'Entering Star System';
 }
 

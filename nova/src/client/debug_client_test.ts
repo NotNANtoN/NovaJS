@@ -203,4 +203,41 @@ describe('DebugClient', () => {
             'conquest-pilot-token',
         ]);
     });
+
+    it('sends resetArenaBots and startNewRound and resets local state while preserving active room system', async () => {
+        world.resources.set(SystemIdResource, 'nova:129');
+        state().gameMode = 'ffa';
+        state().currentSystem = 'nova:129';
+        state().shipId = 'nova:381';
+        state().credits = 500_000;
+        state().kills = 9;
+        state().holds = [{ commodity: 'Metals', tons: 10, isMissionCargo: false }];
+        entity.components.set(ShipComponent, { id: 'nova:381' });
+
+        reply = body => body.action === 'startNewRound'
+            ? {
+                ok: true,
+                realm: 'ffa',
+                matchNumber: 2,
+                pilotsReset: 1,
+                credits: 10_000,
+                balance: { shipId: 'nova:128', fuel: 300, ammo: {}, revision: 12 },
+            }
+            : { ok: true, realm: body.realm, botResetGeneration: 1 };
+
+        const botsRes = await client.resetArenaBots('ffa');
+        expect(botsRes.botResetGeneration).toBe(1);
+        expect(requests[0]).toEqual(jasmine.objectContaining({ action: 'resetArenaBots', realm: 'ffa' }));
+
+        const roundRes = await client.startNewRound('ffa');
+        expect(roundRes.matchNumber).toBe(2);
+        expect(requests[1]).toEqual(jasmine.objectContaining({ action: 'startNewRound', realm: 'ffa' }));
+        expect(state().shipId).toBe('nova:128');
+        expect(state().credits).toBe(10_000);
+        expect(state().kills).toBe(0);
+        expect(state().holds).toEqual([]);
+        expect(state().currentSystem).toBe('nova:129');
+        expect(state().lastLandedSystem).toBe('nova:130');
+        expect(entity.components.get(ShipComponent)?.id).toBe('nova:128');
+    });
 });

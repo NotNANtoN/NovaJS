@@ -47,9 +47,14 @@ export const GAME_MODE_OPTIONS: readonly GameModeOption[] = [
         description: 'Classic EV Nova storylines with multiplayer Wings and shared combat goals.',
     },
     {
+        id: 'ffa',
+        label: 'FFA Arena',
+        description: 'Endless free-for-all across 3 systems — mine, harvest, upgrade endlessly, and hunt whales.',
+    },
+    {
         id: 'conquest',
         label: 'Galactic Conquest',
-        description: '3-system faction war — capture the Frontier Sector and win the war.',
+        description: '3-system Federation vs Auroran faction war — capture sectors and win the war.',
     },
 ] as const;
 

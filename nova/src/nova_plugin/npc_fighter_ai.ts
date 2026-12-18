@@ -39,6 +39,7 @@ import {
     isConquestMode,
     playerConquestFaction,
 } from "./conquest_config";
+import { RealmModeResource } from "./realm";
 import { DeathEvent, DisabledComponent, PlayerDeathComponent } from "./death_plugin";
 import { DestructionStartedComponent } from "./destruction_state";
 import {
@@ -137,8 +138,10 @@ function isFriendlyShipForAi(
     relationStore: GovernmentRelationStore | undefined,
     provocations: ProvocationState | undefined,
     nowMs: number,
+    isFfa = false,
 ): boolean {
     if (otherUuid === selfUuid) return false;
+    if (isFfa) return false;
     if (isBotRogue(selfBot, nowMs) || isBotRogue(otherBot, nowMs)) {
         return false;
     }
@@ -373,11 +376,13 @@ export const FollowAI = new System({
         NearbyShipsQuery,
         Optional(GovtComponent),
         Optional(GovernmentRelationResource),
-        Optional(ProvocationResource)] as const,
+        Optional(ProvocationResource),
+        Optional(RealmModeResource)] as const,
     step(movementState, physics, target, _follow, entities, multiplayer,
         platform, weapons, gameData, shipData, fleeing, destructionStarted,
         armor, jumpState, conquestBot, selfUuid, selfEntity, time,
-        nearbyProjectiles, nearbyShips, selfGovt, relationStore, provocations) {
+        nearbyProjectiles, nearbyShips, selfGovt, relationStore, provocations, realmMode) {
+        const isFfa = realmMode === 'ffa';
         if (platform === "node" && multiplayer.owner !== "server"
             || platform === "browser" && multiplayer.owner === "server") {
             return;
@@ -481,7 +486,7 @@ export const FollowAI = new System({
                         if (isFriendlyShipForAi(
                             selfUuid, selfGovt?.id, conquestBot,
                             projSource, srcGovt?.id, srcBot, srcPlayer, srcShip?.id ?? '',
-                            relationStore, provocations, nowMs,
+                            relationStore, provocations, nowMs, isFfa,
                         )) {
                             continue;
                         }
@@ -539,7 +544,7 @@ export const FollowAI = new System({
                 if (otherUuid !== target.target && isFriendlyShipForAi(
                     selfUuid, selfGovt?.id, conquestBot,
                     otherUuid, otherGovt?.id, otherBot, otherPlayer, otherShip.id,
-                    relationStore, provocations, nowMs,
+                    relationStore, provocations, nowMs, isFfa,
                 )) {
                     addAllySeparationHazard(
                         SCRATCH_INTEREST_RING,
@@ -912,8 +917,9 @@ export function isFriendlyInLineOfFire(
     relationStore: GovernmentRelationStore | undefined,
     provocations: ProvocationState | undefined,
     nowMs: number,
+    isFfa = false,
 ): boolean {
-    if (!(targetDistance > 28)) return false;
+    if (isFfa || !(targetDistance > 28)) return false;
     const maxProj = targetDistance - 16;
     for (let i = 0; i < nearbyShips.length; i++) {
         const row = nearbyShips[i];
@@ -924,7 +930,7 @@ export function isFriendlyInLineOfFire(
         if (!isFriendlyShipForAi(
             selfUuid, selfGovtId, selfBot,
             allyUuid, row[3]?.id, row[6], row[7], row[2].id,
-            relationStore, provocations, nowMs,
+            relationStore, provocations, nowMs, isFfa,
         )) {
             continue;
         }
@@ -954,6 +960,7 @@ function findNearestDefensivePursuer(
     provocations: ProvocationState | undefined,
     maxRange: number,
     nowMs: number,
+    isFfa = false,
 ): string | undefined {
     let bestUuid: string | undefined;
     let bestDistSq = maxRange * maxRange;
@@ -964,12 +971,14 @@ function findNearestDefensivePursuer(
         if (isFriendlyShipForAi(
             selfUuid, selfGovtId, selfBot,
             candUuid, row[3]?.id, row[6], row[7], row[2].id,
-            relationStore, provocations, nowMs,
+            relationStore, provocations, nowMs, isFfa,
         )) {
             continue;
         }
         let hostile = false;
-        if (selfBot) {
+        if (isFfa) {
+            hostile = true;
+        } else if (selfBot) {
             if (isBotRogue(selfBot, nowMs) || isBotRogue(row[6], nowMs)) {
                 hostile = true;
             } else if (row[6]) {
@@ -1011,11 +1020,13 @@ export const ShootAllWeaponsAI = new System({
         Optional(ProvocationResource),
         GetEntity,
         Optional(TimeResource),
-        NearbyShipsQuery] as const,
+        NearbyShipsQuery,
+        Optional(RealmModeResource)] as const,
     step(weapons, gameData, target, movement, _shoot, entities, multiplayer,
         platform, destructionStarted, armor, fleeing, conquestBot, selfUuid,
         selfShield, _selfShip, selfShipData, selfGovt, relationStore, provocations,
-        selfEntity, time, nearbyShips) {
+        selfEntity, time, nearbyShips, realmMode) {
+        const isFfa = realmMode === 'ffa';
         if (platform === "node" && multiplayer.owner !== "server"
             || platform === "browser" && multiplayer.owner === "server") {
             return;
@@ -1058,6 +1069,7 @@ export const ShootAllWeaponsAI = new System({
                     provocations,
                     maxRange,
                     nowMs,
+                    isFfa,
                 );
             }
         }
@@ -1255,6 +1267,7 @@ export const ShootAllWeaponsAI = new System({
                             relationStore,
                             provocations,
                             nowMs,
+                            isFfa,
                         );
                     }
                     blocked = turretBlocked;
@@ -1274,6 +1287,7 @@ export const ShootAllWeaponsAI = new System({
                             relationStore,
                             provocations,
                             nowMs,
+                            isFfa,
                         );
                     }
                     blocked = noseBlocked;

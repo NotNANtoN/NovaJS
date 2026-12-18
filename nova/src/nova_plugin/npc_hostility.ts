@@ -16,6 +16,7 @@ import {
 } from "./fire_weapon_plugin";
 import { parseLoggedShotEntityId } from "./fire_sync";
 import { ConquestBotComponent, isBotRogue } from "./conquest_config";
+import { RealmModeResource } from "./realm";
 import { WeaponsStateComponent } from "./weapons_state";
 import {
     GovernmentRelation,
@@ -491,6 +492,7 @@ function isValidExternalAttacker(
     attackerUuid: string | undefined,
     entities: EntityMap,
     relations: GovernmentRelationStore,
+    isFfa = false,
 ): attackerUuid is string {
     if (!attackerUuid || attackerUuid === victim.uuid) {
         return false;
@@ -500,6 +502,10 @@ function isValidExternalAttacker(
         || !attacker.components.has(ShipComponent)
         || attacker.components.has(PlayerDeathComponent)) {
         return false;
+    }
+
+    if (isFfa) {
+        return true;
     }
 
     const victimGovernment = victim.components.get(GovtComponent);
@@ -533,10 +539,11 @@ const ProvocationSystem = new System({
         TimeResource,
         GovernmentRelationResource,
         Optional(NpcCombatRoleComponent),
+        Optional(RealmModeResource),
     ] as const,
     step({ shield: shieldDamage, armor: armorDamage, damager, fromExplosion },
         victim, entities, provocations,
-        platform, shield, armor, time, relations, combatRole) {
+        platform, shield, armor, time, relations, combatRole, realmMode) {
         if (platform !== "node") {
             return;
         }
@@ -549,6 +556,7 @@ const ProvocationSystem = new System({
             return;
         }
 
+        const isFfa = realmMode === 'ffa';
         const attribution = resolveDamageSource(damager, entities);
         const attacker = attribution?.attacker;
         if (!isValidExternalAttacker(
@@ -556,6 +564,7 @@ const ProvocationSystem = new System({
             attacker,
             entities,
             relations,
+            isFfa,
         )) {
             return;
         }
@@ -565,7 +574,8 @@ const ProvocationSystem = new System({
             victim.components.get(ConquestBotComponent),
             time.time,
         );
-        const propagateToGovernment = !victimIsRogue
+        const propagateToGovernment = !isFfa
+            && !victimIsRogue
             && (combatRole === "civilian" || combatRole === "military");
         const deliberate = !fromExplosion
             && attribution?.intendedTarget === victim.uuid;

@@ -66,6 +66,12 @@ export const ConquestPilotStatCodec = t.type({
 });
 export type ConquestPilotStat = t.TypeOf<typeof ConquestPilotStatCodec>;
 
+export const ConquestRulesetCodec = t.union([
+    t.literal('conquest'),
+    t.literal('ffa'),
+]);
+export type ConquestRuleset = t.TypeOf<typeof ConquestRulesetCodec>;
+
 export const ConquestWorldStateCodec = t.intersection([
     t.type({
         matchNumber: t.number,
@@ -78,6 +84,7 @@ export const ConquestWorldStateCodec = t.intersection([
         updatedAt: t.number,
     }),
     t.partial({
+        ruleset: ConquestRulesetCodec,
         winner: ConquestFactionCodec,
         victoryReason: t.string,
         resetAt: t.number,
@@ -97,6 +104,7 @@ replicationPolicies.register(ConquestWorldStateComponent, {
 excludeFromStateHash(ConquestWorldStateComponent.name);
 
 export interface ConquestMatchOptions {
+    ruleset?: ConquestRuleset;
     targetScore?: number;
     resetDelayMs?: number;
 }
@@ -113,8 +121,22 @@ export interface MatchTickResult {
     matchReset: boolean;
 }
 
-export function createInitialConquestSectors(): ConquestSectorState[] {
+export function createInitialConquestSectors(
+    ruleset: ConquestRuleset = 'conquest',
+): ConquestSectorState[] {
     return CONQUEST_CORRIDOR_SYSTEMS.map(systemId => {
+        if (ruleset === 'ffa') {
+            return {
+                systemId,
+                name: CONQUEST_SYSTEM_LABELS[systemId] ?? systemId,
+                owner: 'neutral',
+                captureProgress: 0,
+                capturingRate: 0,
+                contested: false,
+                fedShipsInZone: 0,
+                aurShipsInZone: 0,
+            };
+        }
         const isSol = systemId === CONQUEST_SOL_SYSTEM;
         const isAurora = systemId === CONQUEST_AURORA_SYSTEM;
         return {
@@ -135,13 +157,15 @@ export function createInitialConquestWorldState(
     options: ConquestMatchOptions = {},
     matchNumber = 1,
 ): ConquestWorldState {
+    const ruleset: ConquestRuleset = options.ruleset ?? 'conquest';
     return {
+        ruleset,
         matchNumber,
         status: 'active',
         targetScore: options.targetScore ?? CONQUEST_TARGET_SCORE,
         federationScore: 0,
         auroranScore: 0,
-        sectors: createInitialConquestSectors(),
+        sectors: createInitialConquestSectors(ruleset),
         topPilots: [],
         updatedAt: now,
     };
@@ -391,29 +415,117 @@ function buildInitialConquestRoster(
     return roster;
 }
 
+function buildInitialFfaRoster(
+    now: number,
+    roundNumber: number,
+): Map<string, ConquestRosterBot> {
+    const roster = new Map<string, ConquestRosterBot>();
+    const totalBots = CONQUEST_ROSTER_SIZE_PER_FACTION * 2;
+    const ffaPersonalities: readonly ConquestBotPersonality[] = [
+        'raider',
+        'upgrader',
+        'curious',
+        'guardian',
+        'opportunist',
+        'upgrader',
+        'raider',
+        'curious',
+        'raider',
+        'upgrader',
+        'opportunist',
+        'guardian',
+        'curious',
+        'upgrader',
+        'raider',
+        'opportunist',
+    ];
+    // Distribute persistent FFA contenders across all 3 systems (6 Sol, 6 Aurora, 4 Frontier)
+    // mixing Federation, Auroran, and Vell-os ('striker') ship archetype trees.
+    const homeSystems: readonly string[] = [
+        CONQUEST_SOL_SYSTEM, CONQUEST_SOL_SYSTEM, CONQUEST_SOL_SYSTEM,
+        CONQUEST_SOL_SYSTEM, CONQUEST_SOL_SYSTEM, CONQUEST_SOL_SYSTEM,
+        CONQUEST_AURORA_SYSTEM, CONQUEST_AURORA_SYSTEM, CONQUEST_AURORA_SYSTEM,
+        CONQUEST_AURORA_SYSTEM, CONQUEST_AURORA_SYSTEM, CONQUEST_AURORA_SYSTEM,
+        CONQUEST_FRONTIER_SYSTEM, CONQUEST_FRONTIER_SYSTEM,
+        CONQUEST_FRONTIER_SYSTEM, CONQUEST_FRONTIER_SYSTEM,
+    ];
+    const slotBySystem = new Map<string, number>();
+
+    for (let i = 0; i < totalBots; i++) {
+        const homeSystem = homeSystems[i] ?? CONQUEST_FRONTIER_SYSTEM;
+        const useAuroran = homeSystem === CONQUEST_AURORA_SYSTEM
+            || (homeSystem === CONQUEST_FRONTIER_SYSTEM && i % 2 === 1);
+        const faction: ConquestFaction = useAuroran ? 'auroran' : 'federation';
+        const factionGovt = useAuroran ? AURORAN_GOVT : FEDERATION_GOVT;
+        const pool = useAuroran ? AURORAN_PILOT_NAMES : FEDERATION_PILOT_NAMES;
+        const poolOffset = useAuroran ? Math.floor(i / 2) : i;
+        const callsign = pool[(poolOffset + (roundNumber - 1) * 3) % pool.length]!;
+        const botId = `ffa-${i}`;
+        const archetype = CONQUEST_BOT_ARCHETYPES[i % CONQUEST_BOT_ARCHETYPES.length]!;
+        const personality = ffaPersonalities[i]
+            ?? pickConquestPersonality(`${botId}:r${roundNumber}`, archetype);
+        const launchSlot = slotBySystem.get(homeSystem) ?? 0;
+        slotBySystem.set(homeSystem, launchSlot + 1);
+        roster.set(botId, {
+            botId,
+            callsign,
+            faction,
+            factionGovt,
+            archetype,
+            personality,
+            homeSystem,
+            currentSystem: homeSystem,
+            alive: false,
+            spawnedInWorld: false,
+            respawnAt: now + launchSlot * CONQUEST_ROSTER_LAUNCH_STAGGER_MS,
+            kills: 0,
+            tier: 0,
+            gatheredCredits: 0,
+            initialLaunchSlot: launchSlot,
+        });
+    }
+    return roster;
+}
+
 /**
- * Shared server-authoritative Conquest match controller spanning all 3 corridor
- * rooms (`Sol`, `Frontier`, `Aurora`) in the Node process.
+ * Shared server-authoritative Arena match controller spanning all 3 corridor
+ * rooms (`Sol`, `Frontier`, `Aurora`) in the Node process. Supports both
+ * Team Galactic Conquest (`ruleset: 'conquest'`) and Endless FFA Arena
+ * (`ruleset: 'ffa'`).
  */
 export class ConquestMatchController {
     private state: ConquestWorldState;
     private readonly pilotStats = new Map<string, ConquestPilotStat>();
     private roster: Map<string, ConquestRosterBot>;
+    private readonly ruleset: ConquestRuleset;
     private readonly resetDelayMs: number;
     private readonly targetScore: number;
     private lastTicketTickAt?: number;
     private version = 1;
     private matchGeneration = 1;
+    private botResetGeneration = 1;
     private readonly anchoredLaunchSystems = new Set<string>();
 
     constructor(options: ConquestMatchOptions = {}, now = 0) {
+        this.ruleset = options.ruleset ?? 'conquest';
         this.targetScore = options.targetScore ?? CONQUEST_TARGET_SCORE;
         this.resetDelayMs = options.resetDelayMs ?? CONQUEST_VICTORY_RESET_DELAY_MS;
         this.state = createInitialConquestWorldState(now, {
+            ruleset: this.ruleset,
             targetScore: this.targetScore,
             resetDelayMs: this.resetDelayMs,
         });
-        this.roster = buildInitialConquestRoster(now, 1);
+        this.roster = this.buildRoster(now, 1);
+    }
+
+    private buildRoster(now: number, matchNumber: number): Map<string, ConquestRosterBot> {
+        return this.ruleset === 'ffa'
+            ? buildInitialFfaRoster(now, matchNumber)
+            : buildInitialConquestRoster(now, matchNumber);
+    }
+
+    getRuleset(): ConquestRuleset {
+        return this.ruleset;
     }
 
     getState(): ConquestWorldState {
@@ -426,6 +538,10 @@ export class ConquestMatchController {
 
     getMatchGeneration(): number {
         return this.matchGeneration;
+    }
+
+    getBotResetGeneration(): number {
+        return this.botResetGeneration;
     }
 
     getRoster(): ConquestRosterBot[] {
@@ -548,6 +664,11 @@ export class ConquestMatchController {
         bot.tier = 0;
         bot.gatheredCredits = 0;
         bot.respawnAt = now + delayMs;
+        const stat = this.pilotStats.get(botId);
+        if (stat) {
+            stat.tier = 0;
+            stat.systemId = bot.homeSystem;
+        }
     }
 
     syncRosterBotProgress(
@@ -576,20 +697,56 @@ export class ConquestMatchController {
         return this.getSector(systemId)?.owner ?? 'neutral';
     }
 
-    resetMatch(now: number, incrementMatchNumber = true): ConquestWorldState {
+    /**
+     * Resets ONLY the persistent AI bot roster (bumping `botResetGeneration` so
+     * all 3 live rooms cleanly despawn old bots and relaunch fresh Tier 0 bots
+     * from planets without resetting human pilots or incrementing `matchNumber`).
+     */
+    resetBots(now: number, alertMessage = '🔄 Admin reset arena bots.'): ConquestWorldState {
+        this.botResetGeneration++;
+        this.anchoredLaunchSystems.clear();
+        this.roster = this.buildRoster(now, this.state.matchNumber);
+        for (const [id, stat] of [...this.pilotStats]) {
+            if (stat.isBot) {
+                this.pilotStats.delete(id);
+            }
+        }
+        this.state.lastAlert = alertMessage;
+        this.state.lastAlertAt = now;
+        this.state.updatedAt = now;
+        this.refreshTopPilots();
+        this.version++;
+        return this.state;
+    }
+
+    resetMatch(
+        now: number,
+        incrementMatchNumber = true,
+        alertMessage?: string,
+    ): ConquestWorldState {
         const nextMatch = incrementMatchNumber ? this.state.matchNumber + 1 : 1;
         this.pilotStats.clear();
-        this.lastTicketTickAt = now;
+        this.lastTicketTickAt = undefined;
         this.matchGeneration++;
+        this.botResetGeneration++;
         this.anchoredLaunchSystems.clear();
-        this.roster = buildInitialConquestRoster(now, nextMatch);
+        this.roster = this.buildRoster(now, nextMatch);
         this.state = createInitialConquestWorldState(
             now,
-            { targetScore: this.targetScore, resetDelayMs: this.resetDelayMs },
+            {
+                ruleset: this.ruleset,
+                targetScore: this.targetScore,
+                resetDelayMs: this.resetDelayMs,
+            },
             nextMatch,
         );
-        if (incrementMatchNumber) {
-            this.state.lastAlert = `⚔️ Match #${nextMatch} begun — contest the Frontier Sector!`;
+        if (alertMessage) {
+            this.state.lastAlert = alertMessage;
+            this.state.lastAlertAt = now;
+        } else if (incrementMatchNumber) {
+            this.state.lastAlert = this.ruleset === 'ffa'
+                ? `⚔️ Round #${nextMatch} begun — hunt whales and upgrade endlessly!`
+                : `⚔️ Match #${nextMatch} begun — contest the Frontier Sector!`;
             this.state.lastAlertAt = now;
         }
         this.version++;
@@ -604,7 +761,7 @@ export class ConquestMatchController {
     }
 
     addWarScore(faction: ConquestFaction, points: number, now: number): void {
-        if (this.state.status !== 'active' || points <= 0) {
+        if (this.ruleset === 'ffa' || this.state.status !== 'active' || points <= 0) {
             return;
         }
         if (faction === 'federation') {
@@ -691,6 +848,17 @@ export class ConquestMatchController {
             }
         }
 
+        if (this.ruleset === 'ffa') {
+            if (params.victimTier >= 4 || params.bounty >= 50_000) {
+                this.state.lastAlert = `🐋 WHALE DOWN! ${params.killerName} destroyed a Tier ${params.victimTier + 1} warship (+${Math.round(params.bounty).toLocaleString()} cr)!`;
+                this.state.lastAlertAt = params.now;
+            }
+            this.state.updatedAt = params.now;
+            this.refreshTopPilots();
+            this.version++;
+            return 0;
+        }
+
         const warPoints = CONQUEST_KILL_WAR_SCORE
             + (params.victimTier >= 3 ? CONQUEST_HEAVY_KILL_BONUS_SCORE : 0);
         this.addWarScore(params.killerFaction, warPoints, params.now);
@@ -707,7 +875,7 @@ export class ConquestMatchController {
         now: number;
     }): SectorCaptureStepResult {
         const sector = this.getSector(params.systemId);
-        if (!sector || this.state.status !== 'active') {
+        if (this.ruleset === 'ffa' || !sector || this.state.status !== 'active') {
             return {
                 previousOwner: sector?.owner ?? 'neutral',
                 neutralized: false,
@@ -755,9 +923,32 @@ export class ConquestMatchController {
     }
 
     tickMatch(now: number): MatchTickResult {
+        if (this.ruleset === 'ffa') {
+            // Endless FFA Arena: NEVER accumulates War Score tickets and NEVER
+            // triggers automatic victory or timed reset. Stays 'active' until an
+            // admin explicitly invokes resetMatch / resetBots.
+            if (this.lastTicketTickAt === undefined) {
+                this.lastTicketTickAt = now;
+                if (this.refreshTopPilots()) {
+                    this.state.updatedAt = now;
+                    this.version++;
+                }
+                return { ticketTicked: false, matchReset: false };
+            }
+            if (now >= this.lastTicketTickAt && (now - this.lastTicketTickAt) >= 1_000) {
+                this.lastTicketTickAt = now;
+                if (this.refreshTopPilots()) {
+                    this.state.updatedAt = now;
+                    this.version++;
+                }
+            }
+            return { ticketTicked: false, matchReset: false };
+        }
+
         if (this.state.status === 'victory') {
             if (this.state.resetAt !== undefined && now >= this.state.resetAt) {
                 this.resetMatch(now, true);
+                this.lastTicketTickAt = now;
                 return { ticketTicked: false, matchReset: true };
             }
             return { ticketTicked: false, matchReset: false };
@@ -767,7 +958,12 @@ export class ConquestMatchController {
         // ticks with a slightly older clock (prevents cross-room ticket explosions).
         if (this.lastTicketTickAt === undefined) {
             this.lastTicketTickAt = now;
-            return { ticketTicked: false, matchReset: false };
+            const victoryTriggered = this.evaluateVictory(now);
+            if (victoryTriggered) {
+                this.state.updatedAt = now;
+                this.version++;
+            }
+            return { ticketTicked: false, victoryTriggered, matchReset: false };
         }
         if (now < this.lastTicketTickAt) {
             return { ticketTicked: false, matchReset: false };
@@ -814,6 +1010,9 @@ export class ConquestMatchController {
     }
 
     private evaluateVictory(now: number): ConquestFaction | undefined {
+        if (this.ruleset === 'ffa') {
+            return undefined;
+        }
         const result = checkConquestVictory(this.state);
         if (!result) {
             return undefined;
@@ -829,20 +1028,49 @@ export class ConquestMatchController {
         return result.winner;
     }
 
-    refreshTopPilots(): void {
+    refreshTopPilots(): boolean {
         const sorted = [...this.pilotStats.values()].sort((a, b) => {
-            const scoreA = a.kills * 100 + a.captures * 250 + Math.floor(a.bountyEarned / 1000);
-            const scoreB = b.kills * 100 + b.captures * 250 + Math.floor(b.bountyEarned / 1000);
+            const scoreA = this.ruleset === 'ffa'
+                ? a.tier * 500 + a.kills * 200 + Math.floor(a.bountyEarned / 500)
+                : a.kills * 100 + a.captures * 250 + Math.floor(a.bountyEarned / 1000);
+            const scoreB = this.ruleset === 'ffa'
+                ? b.tier * 500 + b.kills * 200 + Math.floor(b.bountyEarned / 500)
+                : b.kills * 100 + b.captures * 250 + Math.floor(b.bountyEarned / 1000);
             if (scoreB !== scoreA) return scoreB - scoreA;
+            if (b.kills !== a.kills) return b.kills - a.kills;
+            if (b.bountyEarned !== a.bountyEarned) return b.bountyEarned - a.bountyEarned;
             if (a.isBot !== b.isBot) return a.isBot ? 1 : -1;
             return a.name.localeCompare(b.name);
         });
-        this.state.topPilots = sorted.slice(0, MAX_SCOREBOARD_PILOTS).map(p => ({ ...p }));
+        const nextTop = sorted.slice(0, MAX_SCOREBOARD_PILOTS).map(p => ({ ...p }));
+        const prev = this.state.topPilots;
+        let changed = prev.length !== nextTop.length;
+        if (!changed) {
+            for (let i = 0; i < nextTop.length; i++) {
+                const p = prev[i]!;
+                const n = nextTop[i]!;
+                if (
+                    p.id !== n.id
+                    || p.name !== n.name
+                    || p.tier !== n.tier
+                    || p.kills !== n.kills
+                    || p.captures !== n.captures
+                    || p.bountyEarned !== n.bountyEarned
+                    || p.systemId !== n.systemId
+                ) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        this.state.topPilots = nextTop;
+        return changed;
     }
 
     toReplicatedSnapshot(): ConquestWorldState {
         return {
             ...this.state,
+            ruleset: this.ruleset,
             sectors: this.state.sectors.map(s => ({
                 ...s,
                 captureProgress: Math.round(s.captureProgress),

@@ -1,6 +1,7 @@
 import { PreloadData } from 'novadatainterface/GameDataInterface';
 import { PLANET_BUSTER_OUTFIT_ID } from '../common/debug_content';
 import { isStellarDestroyed } from '../nova_plugin/player_state';
+import { ArenaRealmMode, isArenaRealmMode, normalizeRealmMode } from '../nova_plugin/realm';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { domModalManager } from '../ui/dom_modal_manager';
 import { DebugClient, DebugClientHost, entryKey } from './debug_client';
@@ -85,6 +86,7 @@ export class DebugMenu {
         governments: CatalogEntry[];
     }>;
     private timer?: ReturnType<typeof setInterval>;
+    private disarmArenaWipe?: () => void;
     private disposed = false;
     private readonly handleResize = () => this.layout();
 
@@ -169,12 +171,14 @@ export class DebugMenu {
     }
 
     hide(): void {
+        this.disarmArenaWipe?.();
         this.panel.style.display = 'none';
         domModalManager.close('nova-debug-menu');
         (document.activeElement as HTMLElement | null)?.blur?.();
     }
 
     dispose(): void {
+        this.disarmArenaWipe?.();
         this.disposed = true;
         clearInterval(this.timer);
         window.removeEventListener('resize', this.handleResize);
@@ -449,11 +453,102 @@ export class DebugMenu {
         }));
         const stellars = this.section('Stellars (this system, for you only)', stellarList);
 
+        // g. Arena Admin (FFA Arena & Galactic Conquest round/bot controls)
+        const arenaRealmSelect = el('select');
+        arenaRealmSelect.dataset.arenaAdminRealm = '';
+        arenaRealmSelect.setAttribute('aria-label', 'Target arena realm');
+        arenaRealmSelect.append(
+            el('option', { value: 'ffa', textContent: 'FFA Arena' }),
+            el('option', { value: 'conquest', textContent: 'Galactic Conquest' }),
+        );
+        const arenaCurrentBadge = el('span', { className: 'nd-dim' });
+        let arenaManualSelection = false;
+        let wipeConfirmTimer: ReturnType<typeof setTimeout> | undefined;
+        let wipeArmed = false;
+
+        const wipeButton = el('button', {
+            className: 'nd-big',
+            textContent: 'Start New Round (Full Wipe)',
+            title: 'Resets bots AND all online/persisted pilots strictly in the selected arena realm',
+        });
+        wipeButton.dataset.arenaStartNewRound = '';
+        wipeButton.dataset.confirmArmed = 'false';
+
+        const disarmWipe = () => {
+            wipeArmed = false;
+            wipeButton.dataset.confirmArmed = 'false';
+            wipeButton.textContent = 'Start New Round (Full Wipe)';
+            if (wipeConfirmTimer !== undefined) {
+                clearTimeout(wipeConfirmTimer);
+                wipeConfirmTimer = undefined;
+            }
+        };
+        this.disarmArenaWipe = disarmWipe;
+
+        arenaRealmSelect.addEventListener('change', () => {
+            arenaManualSelection = true;
+            disarmWipe();
+        });
+
+        const selectedArenaRealm = (): ArenaRealmMode =>
+            arenaRealmSelect.value === 'conquest' ? 'conquest' : 'ffa';
+
+        const resetBotsButton = this.makeButton(
+            'Reset Bots',
+            this.act('Reset Arena Bots', async () => {
+                disarmWipe();
+                const realm = selectedArenaRealm();
+                const res = await client.resetArenaBots(realm);
+                return res.message ?? `Reset ${realm.toUpperCase()} bots.`;
+            }),
+            'Respawn all arena bots from Tier 0 without touching human pilots',
+        );
+        resetBotsButton.dataset.arenaResetBots = '';
+
+        wipeButton.addEventListener('click', () => {
+            wipeButton.blur();
+            const realm = selectedArenaRealm();
+            const realmLabel = realm === 'ffa' ? 'FFA Arena' : 'Galactic Conquest';
+            if (!wipeArmed) {
+                wipeArmed = true;
+                wipeButton.dataset.confirmArmed = 'true';
+                wipeButton.textContent = `Click again to confirm full wipe (${realmLabel})`;
+                this.say(`Armed full round wipe for ${realmLabel} — click again within 5s to confirm.`);
+                if (wipeConfirmTimer !== undefined) clearTimeout(wipeConfirmTimer);
+                wipeConfirmTimer = setTimeout(() => disarmWipe(), 5_000);
+                return;
+            }
+            disarmWipe();
+            this.act(`Start New Round (${realmLabel})`, async () => {
+                const res = await client.startNewRound(realm);
+                return res.message ?? `Started Round #${res.matchNumber ?? ''} in ${realmLabel}.`;
+            })();
+        });
+
+        this.refreshers.push(() => {
+            const mode = normalizeRealmMode(client.snapshot()?.gameMode);
+            if (isArenaRealmMode(mode)) {
+                const label = mode === 'ffa' ? 'FFA Arena' : 'Galactic Conquest';
+                arenaCurrentBadge.textContent = `Current: ${label}`;
+                if (!arenaManualSelection) {
+                    arenaRealmSelect.value = mode;
+                }
+            } else {
+                arenaCurrentBadge.textContent = 'Current: Story (select target arena)';
+            }
+        });
+
+        const arenaAdmin = this.section('Arena Admin',
+            el('div', { className: 'nd-row' }, 'Realm', arenaRealmSelect, arenaCurrentBadge),
+            el('div', { className: 'nd-row' }, resetBotsButton),
+            wipeButton);
+        arenaAdmin.dataset.arenaAdminSection = '';
+
         const forget = this.makeButton('Forget debug token', () => {
             try { localStorage.removeItem(DEBUG_TOKEN_STORAGE_KEY); } catch { /* storage unavailable */ }
             this.say('Token forgotten; reload to hide the menu.');
         });
-        this.body.append(ship, outfits, money, missions, world, stellars,
+        this.body.append(arenaAdmin, ship, outfits, money, missions, world, stellars,
             el('div', { className: 'nd-section' }, forget));
     }
 }

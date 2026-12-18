@@ -464,6 +464,8 @@ class GameDataServer {
                                 pilotName: decoded.right.pilotName,
                                 shipName: decoded.right.shipName,
                                 gender: decoded.right.gender,
+                                ...(decoded.right.gameMode ? { gameMode: decoded.right.gameMode } : {}),
+                                ...(decoded.right.conquestFaction ? { conquestFaction: decoded.right.conquestFaction } : {}),
                             });
                         } else {
                             await this.playerStore!.save(

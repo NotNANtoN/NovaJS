@@ -137,7 +137,7 @@ export abstract class ShopMenuBase<
         return formatShopItemDescription(
             item.desc,
             item.id,
-            this.playerState?.gameMode === 'conquest',
+            this.playerState?.gameMode === 'conquest' || this.playerState?.gameMode === 'ffa',
         );
     }
 

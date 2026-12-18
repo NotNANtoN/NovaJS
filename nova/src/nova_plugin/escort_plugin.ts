@@ -41,7 +41,7 @@ import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import { DeathEvent, DisabledComponent, LastAttackerComponent } from './death_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { WeaponsStateComponent } from './weapons_state';
-import { ConquestBotComponent, isConquestMode, playerConquestFaction } from './conquest_config';
+import { ConquestBotComponent, isConquestMode, isFfaMode, playerConquestFaction } from './conquest_config';
 import { ControlStateEvent } from './control_state_event';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
@@ -673,11 +673,12 @@ export const EscortDefenseSystem = new System({
         ) {
             const attackedByOwner = ownerTargetEnt.components.get(LastAttackerComponent) === escort.ownerUuid;
             const conquestHostile = Boolean(
-                isConquestMode(ownerPlayer) && (
+                isFfaMode(ownerPlayer)
+                || (isConquestMode(ownerPlayer) && (
                     (ownerTargetEnt.components.get(ConquestBotComponent)?.factionGovt
                         ?? ownerTargetEnt.components.get(GovtComponent)?.id)
                     !== playerConquestFaction(ownerPlayer)
-                ),
+                )),
             );
             if (attackedByOwner || ownerIsFiring || conquestHostile) {
                 target.target = ownerTargetUuid;

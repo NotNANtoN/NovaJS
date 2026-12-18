@@ -53,10 +53,10 @@ import {
     StorylineNpcDepartureRecorderResource,
 } from './jump_plugin';
 import {
-    isConquestMode,
+    isArenaMode,
     isConquestPocketSystem,
 } from './conquest_config';
-import { RealmModeResource } from './realm';
+import { isArenaRealmMode, RealmModeResource } from './realm';
 import { PlayerStateComponent } from './player_state';
 import {
     advanceCachedSystemState,
@@ -750,13 +750,13 @@ const NpcSpawnSystem = new AsyncSystem({
         if (!activeWorlds.has(world) || state.disabled) {
             return true;
         }
-        if (world.resources.get(RealmModeResource) === 'conquest') {
+        if (isArenaRealmMode(world.resources.get(RealmModeResource))) {
             return true;
         }
         if (isConquestPocketSystem(systemId)) {
             for (const entity of world.entities.values()) {
                 const playerState = entity.components.get(PlayerStateComponent);
-                if (playerState && isConquestMode(playerState)) {
+                if (playerState && isArenaMode(playerState)) {
                     return true;
                 }
             }
@@ -773,15 +773,15 @@ const NpcSpawnSystem = new AsyncSystem({
         if (!activeWorlds.has(world) || state.disabled) {
             return;
         }
-        if (world.resources.get(RealmModeResource) === 'conquest') {
+        if (isArenaRealmMode(world.resources.get(RealmModeResource))) {
             return;
         }
-        // In Galactic Conquest pocket systems, ConquestBotLifecycleSystem owns
-        // all Federation and Auroran AI spawns; do not spawn ambient traders.
+        // In Arena pocket systems (Conquest & FFA), ConquestBotLifecycleSystem owns
+        // all AI spawns; do not spawn ambient traders.
         if (isConquestPocketSystem(systemId)) {
             for (const entity of world.entities.values()) {
                 const playerState = entity.components.get(PlayerStateComponent);
-                if (playerState && isConquestMode(playerState)) {
+                if (playerState && isArenaMode(playerState)) {
                     return;
                 }
             }

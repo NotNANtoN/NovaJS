@@ -14,8 +14,9 @@ import { EntityBudgetResource } from '../entity_budget';
 import { GameDataResource } from '../game_data_resource';
 import { PlatformResource } from '../platform_plugin';
 import { CombatAuthorityComponent } from '../combat_resources';
+import { PlayerStoreResource } from '../player_state';
 import { SystemIdResource } from '../system_id_resource';
-import { RealmModeResource } from '../realm';
+import { isArenaRealmMode, RealmModeResource } from '../realm';
 import {
     CONQUEST_AURORA_SYSTEM,
     CONQUEST_SOL_SYSTEM,
@@ -25,6 +26,7 @@ import {
     conquestFactionFromGovt,
     conquestGovtFromFaction,
     estimateHullCombatTier,
+    isArenaMode,
     isConquestMode,
     isConquestPocketSystem,
     pickConquestArchetype,
@@ -47,16 +49,18 @@ import {
     ConquestRuntimeResource,
     ConquestShipsQuery,
     resolveConquestSystemPlanets,
+    resolveStableArenaPilotId,
 } from './runtime';
 import { spawnConquestBotEntity } from './bot_spawning';
 
 /**
- * Server-authoritative Galactic Conquest match coordinator:
- * - Evaluates orbital sector capture around each corridor sector's primary stellar
- * - Awards team-wide capture credits, spawns allied defense patrols on flip,
- *   and advances active Capture War Contracts
- * - Advances war score tickets, checks Victory conditions & schedules auto-reset
- * - Replicates `ConquestWorldStateComponent` to connected Conquest clients
+ * Server-authoritative Arena match coordinator (Galactic Conquest & FFA Arena):
+ * - Syncs live human pilots and persistent AI bots into the leaderboard
+ * - In Galactic Conquest: evaluates orbital sector capture, awards team bonuses,
+ *   advances War Score tickets, and checks Victory / auto-reset conditions
+ * - In FFA Arena: skips sector capture and War Score/Victory completely so rounds
+ *   run endlessly until an admin triggers reset
+ * - Replicates `ConquestWorldStateComponent` to connected arena clients
  */
 export const ConquestMatchSystem = new System({
     name: 'ConquestMatch',
@@ -74,6 +78,7 @@ export const ConquestMatchSystem = new System({
         Optional(RealmModeResource),
         ConquestRuntimeResource,
         Optional(ConquestMatchControllerResource),
+        Optional(PlayerStoreResource),
     ] as const,
     step(
         _singleton,
@@ -89,20 +94,22 @@ export const ConquestMatchSystem = new System({
         systemGameMode,
         runtime,
         matchControllerResource,
+        playerStore,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
         }
-        if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
+        if (systemGameMode !== undefined && !isArenaRealmMode(systemGameMode)) {
             return;
         }
-        const isConquestRealm = systemGameMode === 'conquest';
-        const conquestPlayers = players.filter(([, state]) => isConquestMode(state));
-        if (!isConquestRealm && conquestPlayers.length === 0) {
+        const isArenaRealm = isArenaRealmMode(systemGameMode);
+        const arenaPlayers = players.filter(([, state]) => isArenaMode(state));
+        if (!isArenaRealm && arenaPlayers.length === 0) {
             return;
         }
 
         const controller = resolveConquestMatchController(matchControllerResource);
+        const isFfa = controller.getRuleset() === 'ffa' || systemGameMode === 'ffa';
         const systemPlanets = resolveConquestSystemPlanets(gameData, systemId, planets);
         const captureCenter = systemPlanets[0] ?? new Position(0, 0);
         const captureRadiusSq = CONQUEST_SECTOR_CAPTURE_RADIUS * CONQUEST_SECTOR_CAPTURE_RADIUS;
@@ -125,7 +132,7 @@ export const ConquestMatchSystem = new System({
             shipUuid,
             mov,
             shipComp,
-            ,
+            mp,
             ,
             playerState,
             disabled,
@@ -148,11 +155,15 @@ export const ConquestMatchSystem = new System({
                 continue;
             }
             let faction: ConquestFaction | undefined;
-            if (playerState && isConquestMode(playerState)) {
-                faction = conquestFactionFromGovt(playerConquestFaction(playerState, shipComp?.id));
+            let stableId = shipUuid;
+            if (playerState && isArenaMode(playerState)) {
+                stableId = resolveStableArenaPilotId(mp?.owner, shipUuid, playerStore);
+                faction = isConquestMode(playerState)
+                    ? conquestFactionFromGovt(playerConquestFaction(playerState, shipComp?.id))
+                    : 'federation';
                 if (shouldSyncPilots) {
                     controller.upsertPilot({
-                        id: shipUuid,
+                        id: stableId,
                         name: playerState.pilotName || 'Captain',
                         faction,
                         tier: estimateHullCombatTier(shipComp?.id),
@@ -161,10 +172,11 @@ export const ConquestMatchSystem = new System({
                     });
                 }
             } else if (conquestBot) {
+                stableId = conquestBot.botId ?? shipUuid;
                 faction = conquestFactionFromGovt(conquestBot.factionGovt);
                 if (shouldSyncPilots) {
                     controller.upsertPilot({
-                        id: shipUuid,
+                        id: stableId,
                         name: conquestBot.callsign,
                         faction,
                         tier: estimateHullCombatTier(shipComp?.id, conquestBot.tier),
@@ -173,7 +185,7 @@ export const ConquestMatchSystem = new System({
                     });
                 }
             }
-            if (!faction) {
+            if (!faction || isFfa) {
                 continue;
             }
             const dx = mov.position.x - captureCenter.x;
@@ -181,28 +193,34 @@ export const ConquestMatchSystem = new System({
             if (dx * dx + dy * dy <= captureRadiusSq) {
                 if (faction === 'federation') {
                     fedInZone++;
-                    capturingPilotIds.federation.push(shipUuid);
+                    capturingPilotIds.federation.push(stableId);
                 } else {
                     aurInZone++;
-                    capturingPilotIds.auroran.push(shipUuid);
+                    capturingPilotIds.auroran.push(stableId);
                 }
             }
         }
 
-        // 2. Advance Orbital Sector Capture
-        const dtSeconds = time.delta_s > 0 ? time.delta_s : 0.016;
-        const captureResult = controller.stepSectorCapture({
-            systemId,
-            fedShipsInZone: fedInZone,
-            aurShipsInZone: aurInZone,
-            capturingPilotIds,
-            dtSeconds,
-            now: time.time,
-        });
-
         let forceBroadcast = false;
 
-        if (captureResult.flippedTo) {
+        // 2. Advance Orbital Sector Capture (Galactic Conquest ONLY — skipped in FFA Arena)
+        const dtSeconds = time.delta_s > 0 ? time.delta_s : 0.016;
+        const captureResult = isFfa
+            ? { previousOwner: 'neutral' as const, neutralized: false }
+            : controller.stepSectorCapture({
+                systemId,
+                fedShipsInZone: fedInZone,
+                aurShipsInZone: aurInZone,
+                capturingPilotIds,
+                dtSeconds,
+                now: time.time,
+            });
+
+        const conquestPlayers = isFfa
+            ? []
+            : arenaPlayers.filter(([, state]) => isConquestMode(state));
+
+        if (!isFfa && captureResult.flippedTo) {
             forceBroadcast = true;
             const winnerFaction = captureResult.flippedTo;
             const winnerGovt = conquestGovtFromFaction(winnerFaction);
@@ -290,6 +308,9 @@ export const ConquestMatchSystem = new System({
 
         // 3. Tick global war tickets, Victory trigger & Auto-Reset loop
         const matchTick = controller.tickMatch(time.time);
+        if (isFfa && shouldSyncPilots && controller.refreshTopPilots()) {
+            forceBroadcast = true;
+        }
         if (matchTick.victoryTriggered) {
             forceBroadcast = true;
             const winnerLabel = matchTick.victoryTriggered === 'federation'

@@ -406,7 +406,7 @@ export class SystemGraph {
     private readonly graphics: PIXI.Graphics;
     private readonly baseSystems: Map<string, SystemData>;
     private systems: Map<string, SystemData>;
-    private gameMode?: 'story' | 'conquest';
+    private gameMode?: 'story' | 'ffa' | 'conquest';
     private links: [SystemData, SystemData][];
     private scale = 1;
     private dragData?: {
@@ -664,7 +664,7 @@ export class SystemGraph {
     }
 
     setGameMode(
-        gameMode: 'story' | 'conquest' | undefined,
+        gameMode: 'story' | 'ffa' | 'conquest' | undefined,
         redraw = true,
     ) {
         if (this.gameMode === gameMode) {
@@ -685,6 +685,11 @@ export class SystemGraph {
         this.routes = this.computeShortestPaths();
         if (gameMode === 'conquest') {
             this.territoryPoints = this.buildConquestTerritoryPoints();
+            this.rebuildTerritory(redraw);
+            return;
+        }
+        if (gameMode === 'ffa') {
+            this.territoryPoints = [];
             this.rebuildTerritory(redraw);
             return;
         }
@@ -1124,6 +1129,10 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
         }
         if (this.playerState?.gameMode === 'conquest') {
             this.systemGraph.setConquestSectors(this.playerState.conquestSectors);
+            return;
+        }
+        if (this.playerState?.gameMode === 'ffa') {
+            this.systemGraph.setTerritory([]);
             return;
         }
         const points: TerritoryPoint[] = [];

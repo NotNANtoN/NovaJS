@@ -93,6 +93,32 @@ export const ConquestShipsQuery = new Query([
     Optional(ArmorComponent),
 ] as const, 'ConquestShips');
 
+/**
+ * Resolve a stable human leaderboard ID from MultiplayerData.owner + PlayerStore
+ * (publicPilotId -> owner peer -> shipUuid fallback) so ship hull swaps or shared
+ * pilot names never duplicate or hide a player's leaderboard entry.
+ */
+export function resolveStableArenaPilotId(
+    owner: string | undefined,
+    fallbackShipUuid: string,
+    playerStore?: {
+        getTokenForPeer(peerId: string): string | undefined;
+        getPublicPilotId?(token: string): string;
+    },
+): string {
+    if (owner && owner !== 'server') {
+        const token = playerStore?.getTokenForPeer(owner);
+        if (token) {
+            const publicId = playerStore?.getPublicPilotId?.(token);
+            if (publicId) {
+                return publicId;
+            }
+        }
+        return owner;
+    }
+    return fallbackShipUuid;
+}
+
 export function upgradeCostForTier(tier: number): number {
     return CONQUEST_BOT_UPGRADE_BASE_COST * (tier + 1);
 }
@@ -120,6 +146,7 @@ export interface ConquestRuntimeState {
     nextRivalRaidWaveAt?: number;
     matchStartedAt?: number;
     lastMatchGeneration?: number;
+    lastBotResetGeneration?: number;
     lastEnemySeenByBot: Map<string, number>;
     miningCreditAccumByBot: Map<string, number>;
     friendlyFireByPair: Map<string, FriendlyFireAccumulator>;
@@ -150,6 +177,7 @@ export function resetConquestRuntimeState(runtime?: ConquestRuntimeState): void 
     runtime.nextRivalRaidWaveAt = undefined;
     runtime.matchStartedAt = undefined;
     runtime.lastMatchGeneration = undefined;
+    runtime.lastBotResetGeneration = undefined;
     runtime.lastEnemySeenByBot.clear();
     runtime.miningCreditAccumByBot.clear();
     runtime.friendlyFireByPair.clear();

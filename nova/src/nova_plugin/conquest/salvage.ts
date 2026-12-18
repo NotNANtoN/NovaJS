@@ -15,12 +15,12 @@ import { EntityBudgetResource, reserveEntity } from '../entity_budget';
 import { ArmorComponent, ShieldComponent } from '../health_plugin';
 import { resolveDamageSource } from '../npc_hostility';
 import { PlatformResource } from '../platform_plugin';
-import { PlayerStateComponent, releaseCargo } from '../player_state';
+import { PlayerStateComponent, PlayerStoreResource, releaseCargo } from '../player_state';
 import { ShipComponent, ShipDataComponent } from '../ship_plugin';
 import { CombatAuthorityComponent, noteServerHolds } from '../combat_resources';
 import { ServerReconciliationResource } from '../server_reconciliation';
 import { SystemIdResource } from '../system_id_resource';
-import { RealmModeResource } from '../realm';
+import { isArenaRealmMode, RealmModeResource } from '../realm';
 import {
     CONQUEST_FRIENDLY_FIRE_DAMAGE_FRACTION,
     CONQUEST_FRIENDLY_FIRE_HIT_THRESHOLD,
@@ -30,6 +30,7 @@ import {
     ConquestFaction,
     conquestFactionFromGovt,
     estimateHullCombatTier,
+    isArenaMode,
     isBotRogue,
     isConquestMode,
     isConquestPocketSystem,
@@ -41,7 +42,11 @@ import {
     resolveConquestMatchController,
 } from '../conquest_match';
 import { advanceConquestContracts } from '../conquest_contracts';
-import { ConquestPlayersQuery, ConquestRuntimeResource } from './runtime';
+import {
+    ConquestPlayersQuery,
+    ConquestRuntimeResource,
+    resolveStableArenaPilotId,
+} from './runtime';
 
 /** Fraction of carried non-mission cargo spilled as physical floating ore on death. */
 export const CONQUEST_DEATH_CARGO_SPILL_RATIO = 0.6;
@@ -69,6 +74,7 @@ export const ConquestBotRuntimeCleanupSystem = new System({
  *   shield + armor) flags the offending attacker as rogue (`rogueUntil = now + 45s`)
  *   so nearby allied bots immediately retaliate and punish the offender!
  * - An `opportunist` victim that takes > 5% friendly fire may also snap and turn rogue.
+ * - Skipped entirely in FFA Arena (every ship is already independent free-for-all).
  */
 export const ConquestFriendlyFireSystem = new System({
     name: 'ConquestFriendlyFire',
@@ -85,6 +91,7 @@ export const ConquestFriendlyFireSystem = new System({
         Optional(ArmorComponent),
         Optional(TimeResource),
         Optional(RealmModeResource),
+        Optional(ConquestMatchControllerResource),
     ] as const,
     step(
         { shield: shieldDamage, armor: armorDamage, damager },
@@ -98,11 +105,15 @@ export const ConquestFriendlyFireSystem = new System({
         victimArmor,
         time,
         systemGameMode,
+        matchControllerResource,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
         }
         if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
+            return;
+        }
+        if (matchControllerResource?.getRuleset() === 'ffa') {
             return;
         }
         const totalDamage = shieldDamage + armorDamage;
@@ -159,11 +170,11 @@ export const ConquestFriendlyFireSystem = new System({
 });
 
 /**
- * When any ship is destroyed in a Conquest pocket system, drop floating Salvage
- * Ore chunks proportional to the ship's hull cost AND spill ~60% of the victim's
- * carried non-mission cargo holds as a cargo piñata, while recording war score,
- * scoreboard stats, scheduling persistent roster bot respawns, and advancing
- * active Kill War Contracts.
+ * When any ship is destroyed in an Arena pocket system (Conquest or FFA), drop
+ * floating Salvage Ore chunks proportional to the ship's hull cost AND spill
+ * ~60% of the victim's carried non-mission cargo holds as a cargo piñata, while
+ * recording kills/bounties (and War Score/Contracts in Conquest), and scheduling
+ * persistent roster bot respawns.
  */
 export const ConquestSalvageDropSystem = new System({
     name: 'ConquestSalvageDrop',
@@ -186,6 +197,7 @@ export const ConquestSalvageDropSystem = new System({
         GetEntity,
         Optional(MultiplayerData),
         Optional(ServerReconciliationResource),
+        Optional(PlayerStoreResource),
     ] as const,
     step(
         shipComp,
@@ -205,48 +217,52 @@ export const ConquestSalvageDropSystem = new System({
         victimEntity,
         victimMp,
         reconciliation,
+        playerStore,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
         }
-        if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
+        if (systemGameMode !== undefined && !isArenaRealmMode(systemGameMode)) {
             return;
         }
-        const isConquestRealm = systemGameMode === 'conquest';
-        const hasConquestPlayer = players.some(([, state]) => isConquestMode(state));
-        if (!isConquestRealm && !hasConquestPlayer) {
+        const isArenaRealm = isArenaRealmMode(systemGameMode);
+        const hasArenaPlayer = players.some(([, state]) => isArenaMode(state));
+        if (!isArenaRealm && !hasArenaPlayer) {
             return;
         }
         const cost = shipData?.cost ?? 30_000;
         const bounty = Math.max(4_500, Math.round(cost * 0.35));
         const victimTier = estimateHullCombatTier(shipComp?.id, victimBot?.tier);
         const now = time?.time ?? 0;
-        const victimWasRogue = isBotRogue(victimBot, now);
+        const matchController = resolveConquestMatchController(matchControllerResource);
+        const isFfa = matchController.getRuleset() === 'ffa' || systemGameMode === 'ffa';
+        const victimWasRogue = !isFfa && isBotRogue(victimBot, now);
         const victimFaction: ConquestFaction | undefined = victimBot
             ? conquestFactionFromGovt(victimBot.factionGovt)
             : (victimPlayer && isConquestMode(victimPlayer)
                 ? conquestFactionFromGovt(playerConquestFaction(victimPlayer, shipComp?.id))
                 : undefined);
-        const matchController = resolveConquestMatchController(matchControllerResource);
 
         if (victimBot?.botId) {
             matchController.markBotDied(victimBot.botId, now);
         }
 
-        // Award direct Combat Kill Bounty, War Score & Contract progress to the killer
+        // Award direct Combat Kill Bounty, leaderboard credit & (in Conquest) War Score / Contracts
         if (lastAttackerUuid) {
             const killerEnt = entities.get(lastAttackerUuid);
             const killerPlayer = killerEnt?.components.get(PlayerStateComponent);
             const killerBot = killerEnt?.components.get(ConquestBotComponent);
             const killerShipId = killerEnt?.components.get(ShipComponent)?.id;
 
-            if (killerEnt && killerPlayer && isConquestMode(killerPlayer)) {
-                const killerFaction = conquestFactionFromGovt(
-                    playerConquestFaction(killerPlayer, killerShipId),
-                );
-                const isFriendlyFire = !victimWasRogue
-                    && victimFaction !== undefined
-                    && victimFaction === killerFaction;
+            if (killerEnt && killerPlayer && isArenaMode(killerPlayer)) {
+                const killerFaction: ConquestFaction = isConquestMode(killerPlayer)
+                    ? conquestFactionFromGovt(playerConquestFaction(killerPlayer, killerShipId))
+                    : 'federation';
+                const isFriendlyFire = isFfa
+                    ? false
+                    : (!victimWasRogue
+                        && victimFaction !== undefined
+                        && victimFaction === killerFaction);
 
                 const victimLabel = victimBot?.callsign
                     ? `${victimBot.callsign} (${shipData?.name ?? 'Warship'})`
@@ -258,8 +274,13 @@ export const ConquestSalvageDropSystem = new System({
                     killerPlayer.credits = Math.max(0, (killerPlayer.credits ?? 0) + bounty);
                     killerPlayer.kills = (killerPlayer.kills ?? 0) + 1;
 
+                    const killerPilotId = resolveStableArenaPilotId(
+                        killerEnt.components.get(MultiplayerData)?.owner,
+                        lastAttackerUuid,
+                        playerStore,
+                    );
                     const warPoints = matchController.recordKill({
-                        killerId: lastAttackerUuid,
+                        killerId: killerPilotId,
                         killerName: killerPlayer.pilotName || 'Captain',
                         killerFaction,
                         killerTier: estimateHullCombatTier(killerShipId),
@@ -269,19 +290,22 @@ export const ConquestSalvageDropSystem = new System({
                         bounty,
                         now,
                     });
-                    const enemyFaction: ConquestFaction = victimFaction
-                        ?? (killerFaction === 'federation' ? 'auroran' : 'federation');
-                    const completed = advanceConquestContracts(
-                        killerPlayer,
-                        { kind: 'kill', victimTier, victimFaction: enemyFaction },
-                        true,
-                    );
-                    for (const c of completed) {
-                        matchController.addWarScore(c.faction, c.warScoreReward, now);
+                    let contractNotice = '';
+                    if (!isFfa && isConquestMode(killerPlayer)) {
+                        const enemyFaction: ConquestFaction = victimFaction
+                            ?? (killerFaction === 'federation' ? 'auroran' : 'federation');
+                        const completed = advanceConquestContracts(
+                            killerPlayer,
+                            { kind: 'kill', victimTier, victimFaction: enemyFaction },
+                            true,
+                        );
+                        for (const c of completed) {
+                            matchController.addWarScore(c.faction, c.warScoreReward, now);
+                        }
+                        if (completed.length > 0) {
+                            contractNotice = ` • 🏆 ${completed[0]!.title} (+${completed[0]!.creditReward.toLocaleString()} cr)`;
+                        }
                     }
-                    const contractNotice = completed.length > 0
-                        ? ` • 🏆 ${completed[0]!.title} (+${completed[0]!.creditReward.toLocaleString()} cr)`
-                        : '';
 
                     const authority = killerEnt.components.get(CombatAuthorityComponent);
                     if (authority && !authority.retired) {
@@ -300,7 +324,7 @@ export const ConquestSalvageDropSystem = new System({
                 }
             } else if (killerBot) {
                 const killerFaction = conquestFactionFromGovt(killerBot.factionGovt);
-                if (victimWasRogue || victimFaction === undefined || victimFaction !== killerFaction) {
+                if (isFfa || victimWasRogue || victimFaction === undefined || victimFaction !== killerFaction) {
                     killerBot.gatheredCredits += bounty;
                     matchController.recordKill({
                         killerId: killerBot.botId ?? lastAttackerUuid,
@@ -324,7 +348,7 @@ export const ConquestSalvageDropSystem = new System({
             originPlanetId?: string;
             originSystemId?: string;
         }> = [];
-        if (victimPlayer && isConquestMode(victimPlayer) && victimPlayer.holds.length > 0) {
+        if (victimPlayer && isArenaMode(victimPlayer) && victimPlayer.holds.length > 0) {
             let playerCargoSpilled = false;
             const snapshotHolds = victimPlayer.holds.map(h => ({ ...h }));
             for (const hold of snapshotHolds) {

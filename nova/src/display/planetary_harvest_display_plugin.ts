@@ -10,7 +10,7 @@ import { SingletonComponent } from 'nova_ecs/world';
 import * as PIXI from 'pixi.js';
 import { sameResourceId } from '../common/resource_id';
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
-import { isConquestMode } from '../nova_plugin/conquest_config';
+import { isArenaMode } from '../nova_plugin/conquest_config';
 import { PlayerDeathComponent } from '../nova_plugin/death_plugin';
 import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
 import { JumpStateComponent } from '../nova_plugin/jump_plugin';
@@ -182,7 +182,7 @@ const HarvestPromptHudSystem = new System({
 
             if (
                 playerState
-                && isConquestMode(playerState)
+                && isArenaMode(playerState)
                 && !destructionStarted
                 && !playerDeath
                 && !cloak?.cloaked

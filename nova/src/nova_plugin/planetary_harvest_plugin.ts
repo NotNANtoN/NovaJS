@@ -25,7 +25,7 @@ import {
     ConquestCommoditySpec,
     planetaryHarvestYieldForPlanet,
 } from './conquest_cargo';
-import { isConquestMode } from './conquest_config';
+import { isArenaMode } from './conquest_config';
 import { wrappedDelta } from './conquest/runtime';
 import { ControlStateEvent } from './control_state_event';
 import { AppliedDamageEvent } from './damage_events';
@@ -231,7 +231,7 @@ export const PlayerHarvestInputSystem = new System({
         if (platform !== 'browser' || controlState.get('harvest') !== 'start') {
             return;
         }
-        if (!playerState || !isConquestMode(playerState)) {
+        if (!playerState || !isArenaMode(playerState)) {
             return;
         }
         const nextSequence = (request?.sequence ?? 0) + 1;
@@ -384,7 +384,7 @@ export const ServerPlanetaryHarvestSystem = new System({
         const authority = entity.components.get(CombatAuthorityComponent);
         if (
             !request.active
-            || !isConquestMode(playerState)
+            || !isArenaMode(playerState)
             || destructionStarted
             || playerDeath
             || (armor && armor.current <= 0)

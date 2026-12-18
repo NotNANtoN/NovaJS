@@ -11,13 +11,13 @@ import { FollowAI, ShootAllWeaponsAI } from './npc_plugin';
 import { ProvocationResource } from './npc_hostility';
 import { PlatformResource } from './platform_plugin';
 import { SystemIdResource } from './system_id_resource';
-import { RealmModeResource } from './realm';
+import { isArenaRealmMode, RealmModeResource } from './realm';
 import {
     ConquestBotComponent,
     ConquestBotStateCodec,
     ConquestBotTransferQueue,
     ConquestBotTransferQueueResource,
-    isConquestMode,
+    isArenaMode,
     isConquestPocketSystem,
 } from './conquest_config';
 import {
@@ -108,15 +108,15 @@ const ConquestBotLifecycleSystem = new System({
             return;
         }
         // Realm isolation: never touch Story rooms.
-        if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
+        if (systemGameMode !== undefined && !isArenaRealmMode(systemGameMode)) {
             return;
         }
-        const isConquestRealm = systemGameMode === 'conquest';
-        const hasConquestPlayer = players.some(([, state]) =>
-            isConquestMode(state));
-        // Always simulate dedicated Conquest-realm pocket rooms even when no
-        // player is currently in this specific system!
-        if (!isConquestRealm && !hasConquestPlayer) {
+        const isArenaRealm = isArenaRealmMode(systemGameMode);
+        const hasArenaPlayer = players.some(([, state]) =>
+            isArenaMode(state));
+        // Always simulate dedicated Arena-realm pocket rooms (Conquest & FFA)
+        // even when no player is currently in this specific system!
+        if (!isArenaRealm && !hasArenaPlayer) {
             runtime.matchStartedAt = undefined;
             runtime.nextBotSpawnAt = undefined;
             runtime.nextRivalRaidWaveAt = undefined;

@@ -42,7 +42,8 @@ import {
     enqueueConquestBotTransfer,
     FEDERATION_UPGRADE_TIERS,
     hullTiersForBot,
-    isConquestMode,
+    isArenaMode,
+    isConquestPocketSystem,
     pickConquestArchetype,
     pickConquestPersonality,
     pickUniqueConquestCallsign,
@@ -198,14 +199,17 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
 
     const matchController = resolveConquestMatchController(matchControllerResource);
     const currentGeneration = matchController.getMatchGeneration();
+    const currentBotResetGeneration = matchController.getBotResetGeneration();
+    const isFfa = matchController.getRuleset() === 'ffa';
 
-    // 0a. Match reset sync: when the match controller advances to a new match
-    // generation, cleanly purge stale bots from the prior match so Match #N+1
-    // starts fair and fresh across all 3 live rooms.
-    if (
-        runtime.lastMatchGeneration !== undefined
-        && runtime.lastMatchGeneration !== currentGeneration
-    ) {
+    // 0a. Match or bot-reset sync: when the match controller advances to a new
+    // match generation or admin bot-reset generation, cleanly purge stale bots
+    // across all 3 live rooms so the fresh roster relaunches cleanly from planets.
+    const matchResetDetected = runtime.lastMatchGeneration !== undefined
+        && runtime.lastMatchGeneration !== currentGeneration;
+    const botResetDetected = runtime.lastBotResetGeneration !== undefined
+        && runtime.lastBotResetGeneration !== currentBotResetGeneration;
+    if (matchResetDetected || botResetDetected) {
         for (const [entUuid, ent] of [...entities]) {
             if (ent.components.has(ConquestBotComponent)) {
                 entities.delete(entUuid);
@@ -216,13 +220,17 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         runtime.friendlyFireByPair.clear();
         drainConquestBotTransfers(systemId, transferQueue);
         runtime.lastMatchGeneration = currentGeneration;
-        runtime.matchStartedAt = time.time;
+        runtime.lastBotResetGeneration = currentBotResetGeneration;
+        if (matchResetDetected) {
+            runtime.matchStartedAt = time.time;
+        }
         return matchController.getSectorOwner(systemId);
     }
     runtime.lastMatchGeneration = currentGeneration;
+    runtime.lastBotResetGeneration = currentBotResetGeneration;
 
     // 0b. Purge any retail ambient NPCs (traders, shuttles, cargo drones)
-    // that spawned before the Conquest player's state arrived.
+    // that spawned before the Arena player's state arrived.
     for (const [
         shipUuid,
         ,
@@ -248,7 +256,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
 
     const sectorOwner = matchController.getSectorOwner(systemId);
 
-    // 1. Materialize any persistent Conquest bots that physically hyperjumped
+    // 1. Materialize any persistent Arena bots that physically hyperjumped
     // into this system from an adjacent corridor system!
     const incomingTransfers = drainConquestBotTransfers(systemId, transferQueue);
     if (incomingTransfers.length > 0) {
@@ -271,8 +279,10 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
 
         for (const transfer of incomingTransfers) {
             if (
-                transfer.matchGeneration !== undefined
-                && transfer.matchGeneration !== currentGeneration
+                (transfer.matchGeneration !== undefined
+                    && transfer.matchGeneration !== currentGeneration)
+                || (transfer.botResetGeneration !== undefined
+                    && transfer.botResetGeneration !== currentBotResetGeneration)
             ) {
                 continue;
             }
@@ -329,16 +339,23 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                     const fromLabel = CONQUEST_SYSTEM_LABELS[transfer.from] ?? 'Frontier';
                     const factionLabel = state.factionGovt === AURORAN_GOVT ? 'Auroran' : 'Federation';
                     for (const [playerUuid, pState] of players) {
-                        if (isConquestMode(pState)) {
-                            const playerIsAuroran = pState.conquestFaction === 'auroran';
-                            const isHostileArrival = playerIsAuroran
-                                ? state.factionGovt !== AURORAN_GOVT
-                                : state.factionGovt === AURORAN_GOVT;
-                            if (isHostileArrival) {
-                                entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
-                                    text: `⚠️ Incoming ${factionLabel} pilot ${callsign} jumping in from ${fromLabel}!`,
-                                });
-                            }
+                        if (!isArenaMode(pState)) {
+                            continue;
+                        }
+                        if (isFfa) {
+                            entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
+                                text: `⚠️ Incoming contender ${callsign} [T${state.tier + 1}] jumping in from ${fromLabel}!`,
+                            });
+                            continue;
+                        }
+                        const playerIsAuroran = pState.conquestFaction === 'auroran';
+                        const isHostileArrival = playerIsAuroran
+                            ? state.factionGovt !== AURORAN_GOVT
+                            : state.factionGovt === AURORAN_GOVT;
+                        if (isHostileArrival) {
+                            entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
+                                text: `⚠️ Incoming ${factionLabel} pilot ${callsign} jumping in from ${fromLabel}!`,
+                            });
                         }
                     }
                 } else {
@@ -372,11 +389,13 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
     }
 
     // 3. Persistent Lobby-Roster Home-Planet Launch (Zero random mid-space pop-ups!):
-    // Named roster bots launch cleanly from their homeworld planet (Sol/Earth or
-    // Aurora) at Tier 0 in a Shuttle and stay persistent across the entire match
-    // until destroyed (returning after a 12–20s respawn cooldown).
-    const isHomeSystem = systemId === CONQUEST_SOL_SYSTEM || systemId === CONQUEST_AURORA_SYSTEM;
-    if (isHomeSystem) {
+    // Named roster bots launch cleanly from their homeworld planet (Sol/Aurora in
+    // Conquest, or Sol/Frontier/Aurora in FFA) at Tier 0 in a Shuttle and stay
+    // persistent across the entire match/round until destroyed.
+    const isLaunchSystem = isFfa
+        ? isConquestPocketSystem(systemId)
+        : (systemId === CONQUEST_SOL_SYSTEM || systemId === CONQUEST_AURORA_SYSTEM);
+    if (isLaunchSystem) {
         const dueBot = matchController.claimDueHomeLaunch(systemId, time.time);
         if (dueBot) {
             const launchPlanet = systemPlanets[0] ?? new Position(0, 0);

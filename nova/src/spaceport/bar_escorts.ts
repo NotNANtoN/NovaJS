@@ -66,7 +66,7 @@ export async function resolveBarEscortCandidates(
         gameData.data.Planet.get(planetId).catch(() => undefined),
         gameData.ids,
     ]);
-    const isConquest = playerState?.gameMode === 'conquest';
+    const isConquest = playerState?.gameMode === 'conquest' || playerState?.gameMode === 'ffa';
     const shipIds = ids.Ship.filter(id => {
         if (id.startsWith('debug:')) return false;
         if (!isConquest && id.startsWith('conquest:')) return false;

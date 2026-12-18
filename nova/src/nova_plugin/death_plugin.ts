@@ -60,7 +60,7 @@ import { computeShipDeathShockwave, makeShipExplosionBlast } from './ship_death_
 import { authorExternalImpulse, ExternalImpulsePlugin } from './external_impulse';
 import { OwnerComponent, SourceComponent } from './fire_weapon_plugin';
 import { parseLoggedShotEntityId } from './fire_sync';
-import { ConquestBotComponent, isConquestMode } from './conquest_config';
+import { ConquestBotComponent, isArenaMode } from './conquest_config';
 import { SystemIdResource } from './system_id_resource';
 import { CombatTelemetryResource, recordServerDamageTelemetry } from './combat_telemetry';
 import { isNovaResourceId } from '../common/resource_id';
@@ -127,7 +127,7 @@ export function applyOptimisticClientHitDamage(
             const shooterOutfits = shooter.components.get(OutfitsStateComponent);
             const shooterPlayer = shooter.components.get(PlayerStateComponent);
             if (
-                isConquestMode(shooterPlayer)
+                isArenaMode(shooterPlayer)
                 || shooter.components.has(ConquestBotComponent)
             ) {
                 asteroidBonus *= 2.5;
@@ -288,7 +288,7 @@ const DamageSystem = new System({
                 const shooterOutfits = shooterEnt?.components.get(OutfitsStateComponent);
                 const shooterPlayer = shooterEnt?.components.get(PlayerStateComponent);
                 if (
-                    isConquestMode(shooterPlayer)
+                    isArenaMode(shooterPlayer)
                     || shooterEnt?.components.has(ConquestBotComponent)
                 ) {
                     // In Galactic Conquest, boost asteroid mining damage so starter
@@ -603,7 +603,7 @@ function resolvePlayerDeath(
                 id => gameData.data.Outfit.getCached(id),
             )
             : undefined;
-        const conquest = isConquestMode(playerState);
+        const conquest = isArenaMode(playerState);
         const outcome = conquest
             ? 'escaped' as const
             : outfits
@@ -737,7 +737,7 @@ function resolvePlayerRespawn(
             return;
         }
         if (death.outcome === 'escaped') {
-            const conquest = isConquestMode(playerState);
+            const conquest = isArenaMode(playerState);
             const currentOutfits = entity.components.get(OutfitsStateComponent);
             if (conquest && death.escapePodOutfitId && currentOutfits) {
                 // In Galactic Conquest, an installed Escape Pod acts as Hull
@@ -866,7 +866,7 @@ function resolvePlayerRespawn(
         entity.components.delete(DisabledComponent);
         entity.components.delete(DestructionStartedComponent);
         entity.components.delete(PlayerDeathComponent);
-        if (isConquestMode(playerState) && playerState?.legalRecords) {
+        if (isArenaMode(playerState) && playerState?.legalRecords) {
             for (const key of ['nova:128', '128', 'nova:129', '129']) {
                 if ((playerState.legalRecords[key] ?? 0) < 0) {
                     playerState.legalRecords[key] = 0;

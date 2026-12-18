@@ -438,6 +438,7 @@ export interface ConquestBotTransfer {
     departurePosition: [number, number];
     botState: ConquestBotState;
     matchGeneration?: number;
+    botResetGeneration?: number;
     retries?: number;
 }
 
@@ -778,10 +779,40 @@ export function playerConquestFaction(
     return FEDERATION_GOVT;
 }
 
+function extractGameMode(
+    stateOrMode: Pick<PlayerState, 'gameMode'> | string | undefined,
+): string | undefined {
+    if (typeof stateOrMode === 'string') {
+        return stateOrMode;
+    }
+    return stateOrMode?.gameMode;
+}
+
+/** Strictly Team Galactic Conquest (`gameMode === 'conquest'`). */
 export function isConquestMode(
-    state: Pick<PlayerState, 'gameMode'> | undefined,
+    stateOrMode: Pick<PlayerState, 'gameMode'> | string | undefined,
 ): boolean {
-    return state?.gameMode === 'conquest';
+    return extractGameMode(stateOrMode) === 'conquest';
+}
+
+/** Strictly Endless FFA Arena (`gameMode === 'ffa'`). */
+export function isFfaMode(
+    stateOrMode: Pick<PlayerState, 'gameMode'> | string | undefined,
+): boolean {
+    return extractGameMode(stateOrMode) === 'ffa';
+}
+
+/**
+ * Shared 3-system arena realm (`conquest` or `ffa`):
+ * corridor links, physical cargo/harvesting/auto-sell, hidden Trade Center,
+ * Escape Pod hull insurance, persistent 3-room simulation, curated shipyards
+ * & outfitters, Frontier asteroid scaling, and salvage piñatas.
+ */
+export function isArenaMode(
+    stateOrMode: Pick<PlayerState, 'gameMode'> | string | undefined,
+): boolean {
+    const mode = extractGameMode(stateOrMode);
+    return mode === 'conquest' || mode === 'ffa';
 }
 
 export function isConquestPocketSystem(systemId: string | undefined): boolean {
@@ -843,23 +874,31 @@ export function oppositeConquestSystem(
 }
 
 /**
- * Normalizes a pilot's starting/current system when entering Galactic Conquest
- * mode so they spawn at their chosen faction's homeworld (`Sol` for Federation,
- * `Aurora` for Auroran Empire) with all 3 corridor sectors charted and clean
- * faction standing.
+ * Normalizes a pilot's starting/current system when entering an Arena realm:
+ * - Galactic Conquest (`'conquest'`): spawn at chosen faction's homeworld
+ *   (`Sol` for Federation, `Aurora` for Auroran Empire).
+ * - FFA Arena (`'ffa'`): spawn at Sol / Earth (`nova:130` / `nova:128`) with
+ *   no team faction lock.
+ * Charts all 3 corridor sectors and clears negative Federation/Auroran records.
  */
 export function ensureConquestPocketState(
     state: PlayerState,
     forceFactionSpawn = false,
 ): void {
-    if (!isConquestMode(state)) {
+    if (!isArenaMode(state)) {
         return;
     }
-    const resolvedGovt = playerConquestFaction(state);
-    const faction = conquestFactionFromGovt(resolvedGovt);
-    state.conquestFaction = faction;
-    const homeSystem = conquestHomeSystemForFaction(faction);
-    const homePlanet = conquestHomePlanetForFaction(faction);
+    let homeSystem = CONQUEST_SOL_SYSTEM;
+    let homePlanet = CONQUEST_SOL_PLANET;
+    if (isConquestMode(state)) {
+        const resolvedGovt = playerConquestFaction(state);
+        const faction = conquestFactionFromGovt(resolvedGovt);
+        state.conquestFaction = faction;
+        homeSystem = conquestHomeSystemForFaction(faction);
+        homePlanet = conquestHomePlanetForFaction(faction);
+    } else {
+        delete state.conquestFaction;
+    }
 
     if (forceFactionSpawn || !isConquestPocketSystem(state.currentSystem)) {
         state.currentSystem = homeSystem;
@@ -872,7 +911,7 @@ export function ensureConquestPocketState(
             state.exploredSystems.push(sysId);
         }
     }
-    // Clear any retail criminal records against Federation/Auroran in Conquest
+    // Clear any retail criminal records against Federation/Auroran in Arena realms
     if (state.legalRecords) {
         for (const key of ['nova:128', '128', 'nova:129', '129']) {
             if ((state.legalRecords[key] ?? 0) < 0) {
@@ -883,10 +922,10 @@ export function ensureConquestPocketState(
 }
 
 /**
- * Returns the 3-system frontline corridor view of SystemData records when in
- * Conquest mode: `Sol (nova:130) <-> Frontier (nova:129) <-> Aurora (nova:315)`.
- * When `sectorOwners` is provided, updates each system's political `government`
- * to reflect live sector control on the starmap.
+ * Returns the 3-system corridor view of SystemData records when in an Arena
+ * realm (`conquest` or `ffa`): `Sol (nova:130) <-> Frontier (nova:129) <-> Aurora (nova:315)`.
+ * When `sectorOwners` is provided in Conquest mode, updates each system's
+ * political `government` to reflect live sector control on the starmap.
  * Gracefully falls back to a 2-system `Sol <-> Aurora` link if a minimal test
  * fixture omits the Frontier system.
  */
@@ -895,7 +934,7 @@ export function applyConquestPocketSystems(
     gameMode?: string,
     sectorOwners?: Readonly<Record<string, ConquestSectorOwner>>,
 ): SystemData[] {
-    if (gameMode !== 'conquest') {
+    if (!isArenaMode(gameMode)) {
         return [...systems];
     }
     const byId = new Map<string, SystemData>();
@@ -917,15 +956,19 @@ export function applyConquestPocketSystems(
         ? CONQUEST_CORRIDOR_SYSTEMS
         : ([CONQUEST_SOL_SYSTEM, CONQUEST_AURORA_SYSTEM] as const);
 
+    const isFfa = isFfaMode(gameMode);
+
     return orderedIds.map(id => {
         const sys = byId.get(id)!;
         const position = CONQUEST_SYSTEM_POSITIONS[id] ?? sys.position;
         const links = useThreeSystemCorridor
             ? [...(CONQUEST_CORRIDOR_LINKS[id] ?? [])]
             : [oppositeConquestSystem(id)!];
-        const liveOwner = sectorOwners?.[id];
+        const liveOwner = isFfa ? undefined : sectorOwners?.[id];
         let government = sys.government;
-        if (liveOwner === 'federation') {
+        if (isFfa) {
+            government = -1;
+        } else if (liveOwner === 'federation') {
             government = FEDERATION_GOVT;
         } else if (liveOwner === 'auroran') {
             government = AURORAN_GOVT;

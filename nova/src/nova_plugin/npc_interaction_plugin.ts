@@ -24,7 +24,7 @@ import { SystemIdResource } from './system_id_resource';
 import { DisabledComponent, PlayerDeathComponent } from './death_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { JumpStateComponent } from './jump_plugin';
-import { isConquestMode } from './conquest_config';
+import { isArenaMode } from './conquest_config';
 import { v4 } from 'uuid';
 import type { ShipData } from 'novadatainterface/ShipData';
 import type { NpcTrafficState } from './npc_traffic';
@@ -327,7 +327,7 @@ export const NpcSecurityScanSystem = new System({
             if (multiplayer?.owner === 'server') {
                 continue;
             }
-            if (isConquestMode(playerState)) {
+            if (isArenaMode(playerState)) {
                 continue;
             }
             if (!isShipOperational(
@@ -444,7 +444,7 @@ export const NpcAmbientChatterSystem = new System({
         if (npcs.length === 0) {
             return;
         }
-        if (players.some(([, , mp, state]) => mp?.owner !== 'server' && isConquestMode(state))) {
+        if (players.some(([, , mp, state]) => mp?.owner !== 'server' && isArenaMode(state))) {
             return;
         }
         const now = time.time;
@@ -526,7 +526,7 @@ export const NpcDistressSystem = new System({
         const humanPlayers = players.length > 0
             ? players.filter(([, , mp]) => mp?.owner !== 'server')
             : [];
-        if (humanPlayers.some(([, , , state]) => isConquestMode(state))) {
+        if (humanPlayers.some(([, , , state]) => isArenaMode(state))) {
             return;
         }
         const governments = world.resources.get(GovernmentRelationResource);
