@@ -654,7 +654,7 @@ function clientKey(req: express.Request): string {
  */
 export function setupDebugRoutes(app: Express, gameData: GameDataInterface,
     store: PlayerStorePort | undefined, options: DebugRouteOptions): void {
-    const token = options.token;
+    const token = options.token?.trim();
     if (!token || !store) {
         app.use('/debug', (_req, res) => { res.status(404).send('Not found'); });
         return;

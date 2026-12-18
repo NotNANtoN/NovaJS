@@ -253,7 +253,7 @@ class GameDataServer {
                 // Log non-200 responses, API endpoints, error posts, or slow requests (> 150ms)
                 if (res.statusCode >= 400 || req.path.startsWith('/player') || req.path.startsWith('/api') || req.path === '/client-error' || duration > 150) {
                     // Never write debug or player tokens to the access log.
-                    const url = (req.originalUrl || req.url).replace(/([?&](?:token|playerToken|debug)=)[^&]*/gi, '$1***');
+                    const url = redactSensitiveTokens(req.originalUrl || req.url);
                     const level = res.statusCode >= 500 ? 'ERROR' : res.statusCode >= 400 ? 'WARN' : 'INFO';
                     console.log(`[${new Date().toISOString()}] [${level}] [HTTP] ${req.method} ${url} ${res.statusCode} (${duration}ms)`);
                     if (res.statusCode >= 400) {

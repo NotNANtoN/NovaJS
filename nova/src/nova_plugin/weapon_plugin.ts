@@ -623,6 +623,7 @@ export class ServerFireCadenceState {
     nextLogSeq = 1;
     waitingForWeapon?: { id: string; since: number };
     lastRejectWarnAt = -Infinity;
+    pendingSeqReset = false;
 }
 
 // The token-scoped authority outlives room entities and reconnects. Recreating
@@ -826,7 +827,7 @@ export const ServerFireIntentSystem = new System({
             || local.boundaryDiedAt !== curDiedAt
             || local.boundaryLandingCount !== curLandingCount
             || local.boundarySystemId !== systemId
-            || local.boundaryRoundResetRevision !== curRoundResetRevision
+            || !Object.is(local.boundaryRoundResetRevision, curRoundResetRevision)
         );
         const invalidate = blocked || local.blocked || local.invalidated
             || boundaryChanged;
@@ -854,12 +855,33 @@ export const ServerFireIntentSystem = new System({
                 }
             }
         }
-        if (boundaryChanged && (!intent || !hasValidIntentShot || maxValidIntentSeq < sync.highestIntentSeq)) {
-            // A boundary change (new owner/ship/system/round reset) with either no
-            // intent or a fresh lower sequence counter from a new client session
-            // must reset the watermark so new shots are never silently dropped.
-            local.highestIntentSeq = 0;
+        const resetSequenceWatermark = () => {
+            local!.highestIntentSeq = 0;
             sync.highestIntentSeq = 0;
+            local!.pendingSeqReset = false;
+            if (log && log.rejectedSeqs && log.rejectedSeqs.length > 0) {
+                log = { ...log, rejectedSeqs: [] };
+                entity.components.set(FireLogComponent, log);
+            }
+        };
+        if (boundaryChanged) {
+            if (!intent || !hasValidIntentShot || maxValidIntentSeq < sync.highestIntentSeq) {
+                // A boundary change (new owner/ship/system/round reset) with either no
+                // intent or a fresh lower sequence counter from a new client session
+                // must reset the watermark so new shots are never silently dropped.
+                resetSequenceWatermark();
+            } else {
+                // A non-empty pre-boundary intent is still attached on this tick;
+                // latch reset until the first subsequent empty intent or lower seq.
+                local.pendingSeqReset = true;
+            }
+        } else if (local.pendingSeqReset) {
+            if (!intent || !hasValidIntentShot || maxValidIntentSeq < sync.highestIntentSeq) {
+                resetSequenceWatermark();
+            } else if (maxValidIntentSeq > sync.highestIntentSeq) {
+                // Same client kept advancing its monotonic sequence across the boundary.
+                local.pendingSeqReset = false;
+            }
         } else if (
             hasValidIntentShot
             && sync.highestIntentSeq > 64
@@ -868,8 +890,7 @@ export const ServerFireIntentSystem = new System({
             // Clear client sequence reset from a fresh FireSyncLocalState (e.g.
             // reconnect/respawn/round wipe without an intermediate empty tick).
             // Cadence debt and authoritative combat costs remain enforced.
-            local.highestIntentSeq = 0;
-            sync.highestIntentSeq = 0;
+            resetSequenceWatermark();
         }
         if (invalidate || (local.hadIntent && !intent)) {
             local.cadence.clearPending();

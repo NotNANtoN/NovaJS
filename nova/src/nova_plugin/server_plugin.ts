@@ -364,9 +364,9 @@ export const InitializeCombatResourcesSystem = new System({
                 if (resolvedAuthority.retired) return;
                 const hull = await gameData.data.Ship.get(resolvedAuthority.balance.shipId);
                 const current = world.entities.get(uuid);
-                if (!current || current.components.get(MultiplayerData)?.owner !== owner
+                if (current !== entity || current.components.get(MultiplayerData)?.owner !== owner
                     || current.components.has(CombatAuthorityComponent)) {
-                    attached = Boolean(current?.components.has(CombatAuthorityComponent));
+                    attached = Boolean(current === entity && current.components.has(CombatAuthorityComponent));
                     return;
                 }
                 const state = current.components.get(PlayerStateComponent);
@@ -398,15 +398,13 @@ export const InitializeCombatResourcesSystem = new System({
             } catch (error) {
                 console.error('Combat initialization failed; scheduling retry', error);
             } finally {
-                const target = world.entities.get(uuid) ?? entity;
-                target.components.delete(CombatInitializing);
-                if (attached) {
-                    target.components.delete(CombatInitRetryAt);
-                } else if (
-                    world.entities.get(uuid) === target
-                    && !target.components.has(CombatAuthorityComponent)
-                ) {
-                    target.components.set(CombatInitRetryAt, wallClockNow() + COMBAT_INIT_RETRY_BACKOFF_MS);
+                entity.components.delete(CombatInitializing);
+                if (world.entities.get(uuid) === entity) {
+                    if (attached) {
+                        entity.components.delete(CombatInitRetryAt);
+                    } else if (!entity.components.has(CombatAuthorityComponent)) {
+                        entity.components.set(CombatInitRetryAt, wallClockNow() + COMBAT_INIT_RETRY_BACKOFF_MS);
+                    }
                 }
             }
         })();

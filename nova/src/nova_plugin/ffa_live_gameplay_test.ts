@@ -25,8 +25,10 @@ import { World } from 'nova_ecs/world';
 import { MultiRoom } from '../communication/multi_room_communicator';
 import {
     clearServerLogs,
+    getServerLogs,
     installConsoleLogCapture,
     recordServerLog,
+    redactSensitiveTokens,
 } from '../server/server_log_buffer';
 import { setupRoutes } from '../server/setupRoutes';
 import {
@@ -870,11 +872,60 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
             expect(controlsRes.status).toBe(200);
             expect(controlsRes.headers.get('cache-control')).toBe('no-cache');
 
-            // 2. Unauthorized GET /debug/logs -> 403
+            // 2. Unauthorized GET /debug/logs -> 403 (missing, blank, or wrong token)
             const noAuthRes = await fetch(`${baseUrl}/debug/logs`);
             expect(noAuthRes.status).toBe(403);
+            const blankTokenRes = await fetch(`${baseUrl}/debug/logs?token=`);
+            expect(blankTokenRes.status).toBe(403);
             const wrongAuthRes = await fetch(`${baseUrl}/debug/logs?token=wrong`);
             expect(wrongAuthRes.status).toBe(403);
+
+            // 2b. Unset / blank NOVA_DEBUG_TOKEN must NOT mount /debug/logs (returns 404)
+            const disabledApp = express();
+            setupRoutes(gameData, disabledApp, htmlPath, bundlePath, mapPath, controlsPath, undefined, store as any, {
+                token: '   ',
+                log: () => {},
+            });
+            let disabledServer: Server | undefined;
+            try {
+                await new Promise<void>(resolve => {
+                    disabledServer = disabledApp.listen(0, '127.0.0.1', () => resolve());
+                });
+                const disabledAddr = disabledServer!.address();
+                if (!disabledAddr || typeof disabledAddr === 'string') throw new Error('Expected TCP port');
+                const disabledRes = await fetch(`http://127.0.0.1:${disabledAddr.port}/debug/logs`);
+                expect(disabledRes.status).toBe(404);
+            } finally {
+                if (disabledServer) {
+                    await new Promise<void>((resolve, reject) =>
+                        disabledServer!.close(err => err ? reject(err) : resolve()));
+                }
+            }
+
+            // 2c. redactSensitiveTokens covers JSON authorization/header/Bearer forms
+            const redactedJson = redactSensitiveTokens(JSON.stringify({
+                authorization: 'Bearer secret-jwt-123',
+                'x-nova-debug-token': 'secret-hdr-456',
+                nested: 'x-nova-debug-token: secret-hdr-789 Authorization: Bearer secret-jwt-999',
+            }));
+            expect(redactedJson).not.toContain('secret-jwt-123');
+            expect(redactedJson).not.toContain('secret-hdr-456');
+            expect(redactedJson).not.toContain('secret-hdr-789');
+            expect(redactedJson).not.toContain('secret-jwt-999');
+            expect(redactedJson).toContain('"authorization":"***"');
+            expect(redactedJson).toContain('"x-nova-debug-token":"***"');
+
+            // 2d. Console capture survives circular Object.create(null) and Symbol('x') without throwing
+            const nullProtoCircular = Object.create(null) as Record<string, unknown>;
+            nullProtoCircular.self = nullProtoCircular;
+            expect(() => console.warn('exotic-log-check', nullProtoCircular, Symbol('x'))).not.toThrow();
+            const logsAfterExotic = getServerLogs(20);
+            expect(logsAfterExotic.some(
+                e => e.source === 'console'
+                    && e.message.includes('exotic-log-check')
+                    && e.message.includes('[Unserializable]')
+                    && e.message.includes('Symbol(x)'),
+            )).toBeTrue();
 
             // 3. Record server log + client-error with sensitive tokens and verify strict redaction
             const secretPilot = 'pilot-secret-raw-token-9999';
@@ -911,5 +962,177 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
             }
             await rm(dir, { recursive: true, force: true });
         }
+    });
+
+    it('enforces FireCadence reload cooldown and ammo debit on malicious seq rewind (100 -> 1) and latches pendingSeqReset cleanly', async () => {
+        const gameData = makeFfaGameData(false);
+        // Configure an ammo-consuming weapon with an explicit 667ms reload cooldown (20 frames)
+        const baseWeapon = getDefaultProjectileWeaponData();
+        const missileWeapon = {
+            ...baseWeapon,
+            id: 'nova:test-missile',
+            name: 'Test Missile',
+            fireGroup: 'primary' as const,
+            reload: 700, // 700ms cooldown
+            speed: 900,
+            duration: 600,
+            shieldDamage: 25,
+            armorDamage: 25,
+            ammoType: ['outfit', 'nova:test-missile-ammo'] as ['outfit', string],
+            exitType: 'center' as const,
+            inaccuracy: 0,
+            sound: undefined,
+        };
+        const launcherOutfit = {
+            ...getDefaultOutfitData(),
+            id: 'nova:test-missile-launcher',
+            name: 'Test Missile Launcher',
+            weapons: { 'nova:test-missile': 1 },
+        };
+        const ammoOutfit = {
+            ...getDefaultOutfitData(),
+            id: 'nova:test-missile-ammo',
+            name: 'Test Missile Ammo',
+            weapons: {},
+        };
+        putMock(gameData.data.Weapon, missileWeapon.id, missileWeapon);
+        putMock(gameData.data.Outfit, launcherOutfit.id, launcherOutfit);
+        putMock(gameData.data.Outfit, ammoOutfit.id, ammoOutfit);
+        const existingIds = await gameData.ids;
+        existingIds.Weapon.push(missileWeapon.id);
+        existingIds.Outfit.push(launcherOutfit.id, ammoOutfit.id);
+
+        const shuttle = await gameData.data.Ship.get('nova:128');
+        const armedShuttle = {
+            ...shuttle,
+            outfits: {
+                'nova:test-missile-launcher': 1,
+                'nova:test-missile-ammo': 2,
+            },
+        };
+        putMock(gameData.data.Ship, armedShuttle.id, armedShuttle);
+
+        const tokenByPeer = new Map<string, string>();
+        const store = makeMemoryPlayerStore(tokenByPeer);
+        const peers = new Map<string, MockCommunicator>();
+        const serverComm = new MockCommunicator('server', peers) as MockCommunicator & {
+            getPlayerToken?: (peer: string) => string | undefined;
+        };
+        serverComm.getPlayerToken = () => 'rewind-abuse-token';
+        const clientComm = new MockCommunicator('client-rewind', peers);
+        peers.set('server', serverComm);
+        peers.set('client-rewind', clientComm);
+
+        const serverMultiRoom = new MultiRoom(serverComm);
+        const clientMultiRoom = new MultiRoom(clientComm);
+
+        const serverRoot = new World('rewind-abuse-server');
+        serverRoot.resources.set(GameDataResource, gameData);
+        serverRoot.resources.set(MultiRoomResource, serverMultiRoom);
+        serverRoot.resources.set(PlayerStoreResource, store);
+        await serverRoot.addPlugin(multiplayer(serverComm));
+        await serverRoot.addPlugin(NovaPlugin);
+        await serverRoot.addPlugin(ServerPlugin);
+        store.bindPeer('client-rewind', 'rewind-abuse-token');
+
+        const roomId = realmRoomId('ffa', CONQUEST_SOL_SYSTEM);
+        clientMultiRoom.join(roomId);
+        await new Promise(resolve => setTimeout(resolve, 25));
+        const serverRoom = serverRoot.entities.get(roomId)?.components.get(SystemComponent);
+        expect(serverRoom).toBeDefined();
+        if (!serverRoom) return;
+
+        // Spawn server-side copy of client-owned ship directly in the room to drive
+        // exact FireIntentComponent packets (simulating a malicious client).
+        const ship = makeShip(armedShuttle);
+        const pState = createInitialPlayerState();
+        pState.gameMode = 'ffa';
+        pState.shipId = armedShuttle.id;
+        ship.components.set(PlayerStateComponent, pState);
+        ship.components.set(MultiplayerData, { owner: 'client-rewind' });
+        ship.components.set(MovementStateComponent, {
+            position: new Position(-1500, -1500),
+            velocity: new Vector(0, 0),
+            rotation: new Angle(0),
+            accelerating: 0,
+            turning: 0,
+            turnBack: false,
+        });
+        serverRoom.entities.set('rewind-ship', ship);
+
+        const stepServer = async (steps: number, dtMs: number) => {
+            const time = serverRoom.resources.get(TimeResource)!;
+            const rootTime = serverRoot.resources.get(TimeResource)!;
+            for (let i = 0; i < steps; i++) {
+                time.time += dtMs;
+                time.delta_ms = dtMs;
+                time.delta_s = dtMs / 1000;
+                rootTime.time = time.time;
+                rootTime.delta_ms = dtMs;
+                rootTime.delta_s = dtMs / 1000;
+                serverRoot.step();
+                await flushAsyncWorlds(serverRoot, serverRoom);
+            }
+        };
+
+        await stepServer(8, 16);
+        const auth = ship.components.get(CombatAuthorityComponent);
+        expect(auth).toBeDefined();
+        expect(auth?.balance.ammo['nova:test-missile-ammo']).toBe(2);
+
+        const mkShot = (seq: number) => ({
+            seq,
+            weaponId: missileWeapon.id,
+            seed: seq + 10,
+            exitIndex: 0,
+        });
+
+        // 1. Fire seq=100 -> succeeds and debits ammo 2 -> 1
+        ship.components.set(FireIntentComponent, { shots: [mkShot(100)] });
+        await stepServer(1, 16);
+        expect(ship.components.get(FireLogComponent)?.shots.length).toBe(1);
+        expect(auth?.balance.ammo['nova:test-missile-ammo']).toBe(1);
+
+        // 2. Malicious client rewinds seq 100 -> 1 immediately (only 16ms later, < 667ms reload!)
+        // FireCadence MUST hold reload cooldown — shot 1 must NOT fire early and ammo must stay 1!
+        ship.components.set(FireIntentComponent, { shots: [mkShot(1)] });
+        await stepServer(5, 16); // +80ms total (< 667ms reload)
+        expect(ship.components.get(FireLogComponent)?.shots.length).toBe(1);
+        expect(auth?.balance.ammo['nova:test-missile-ammo']).toBe(1);
+
+        // 3. Advance past the 667ms reload cooldown -> now seq=1 fires and debits last ammo 1 -> 0!
+        await stepServer(15, 50); // +750ms
+        expect(ship.components.get(FireLogComponent)?.shots.length).toBe(2);
+        expect(auth?.balance.ammo['nova:test-missile-ammo']).toBe(0);
+
+        // 4. Rewind again with 0 ammo remaining -> MUST be rejected (cannot fire for free!)
+        const cadence = ship.components.get(ServerFireCadenceComponent)!;
+        cadence.highestIntentSeq = 100;
+        const sync = ship.components.get(FireSyncLocalStateComponent);
+        if (sync) sync.highestIntentSeq = 100;
+        ship.components.set(FireIntentComponent, { shots: [mkShot(1)] });
+        await stepServer(15, 50);
+        expect(ship.components.get(FireLogComponent)?.shots.length).toBe(2);
+        expect(ship.components.get(FireLogComponent)?.rejectedSeqs).toContain(1);
+        expect(auth?.balance.ammo['nova:test-missile-ammo']).toBe(0);
+
+        // 5. Boundary change while pre-boundary intent is still attached -> latches pendingSeqReset,
+        // then clears rejectedSeqs & resets watermark on the subsequent lower seq / empty intent!
+        auth!.balance.ammo['nova:test-missile-ammo'] = 2;
+        ship.components.get(OutfitsStateComponent)?.set('nova:test-missile-ammo', { count: 2 });
+        cadence.highestIntentSeq = 20;
+        if (sync) sync.highestIntentSeq = 20;
+        ship.components.set(FireIntentComponent, { shots: [mkShot(20)] });
+        auth!.roundResetRevision = (auth!.roundResetRevision ?? 0) + 1; // Triggers boundaryChanged with pre-boundary intent still present
+        await stepServer(1, 50);
+        expect(cadence.pendingSeqReset).toBeTrue();
+
+        // Subsequent fresh client sends seq=1 -> pendingSeqReset triggers, clears rejectedSeqs, and fires!
+        ship.components.set(FireIntentComponent, { shots: [mkShot(1)] });
+        await stepServer(18, 50);
+        expect(cadence.pendingSeqReset).toBeFalse();
+        expect(ship.components.get(FireLogComponent)?.rejectedSeqs ?? []).toEqual([]);
+        expect(cadence.nextLogSeq).toBe(4); // 3 shots fired total (logSeq 1, 2, 3)
+        expect(auth?.balance.ammo['nova:test-missile-ammo']).toBe(1);
     });
 });

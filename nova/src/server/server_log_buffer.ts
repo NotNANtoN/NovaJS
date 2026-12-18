@@ -23,8 +23,9 @@ export function redactPilotToken(token: string): string {
 export function redactSensitiveTokens(text: string): string {
     return text
         .replace(/([?&](?:token|playerToken|debug|debugToken)=)[^&\s"'`]+/gi, '$1***')
-        .replace(/("(?:token|playerToken|debugToken)"\s*:\s*")[^"]*(")/gi, '$1***$2')
-        .replace(/(Authorization:\s*Bearer\s+)[^\s"'`]+/gi, '$1***');
+        .replace(/("(?:token|playerToken|debugToken|x-nova-debug-token|authorization)"\s*:\s*")[^"]*(")/gi, '$1***$2')
+        .replace(/(\b(?:x-nova-debug-token|authorization)\s*:\s*(?:Bearer\s+)?)[^\s"'`,;{}]+/gi, '$1***')
+        .replace(/(\bBearer\s+)[^\s"'`,;{}]+/gi, '$1***');
 }
 
 function formatLogArg(arg: unknown): string {
@@ -34,13 +35,29 @@ function formatLogArg(arg: unknown): string {
     if (arg instanceof Error) {
         return arg.stack ?? `${arg.name}: ${arg.message}`;
     }
-    if (arg === null || arg === undefined || typeof arg === 'number' || typeof arg === 'boolean') {
+    if (
+        arg === null
+        || arg === undefined
+        || typeof arg === 'number'
+        || typeof arg === 'boolean'
+        || typeof arg === 'symbol'
+        || typeof arg === 'bigint'
+        || typeof arg === 'function'
+    ) {
         return String(arg);
     }
     try {
-        return JSON.stringify(arg);
+        const json = JSON.stringify(arg);
+        if (json !== undefined) {
+            return json;
+        }
     } catch {
+        // Fall through to safe String conversion below.
+    }
+    try {
         return String(arg);
+    } catch {
+        return '[Unserializable]';
     }
 }
 
@@ -102,6 +119,8 @@ export function installConsoleLogCapture(): () => void {
                 if (!formatted.startsWith('[CLIENT TELEMETRY]')) {
                     recordServerLog(level, 'console', formatted);
                 }
+            } catch {
+                // Never break console output on exotic arguments.
             } finally {
                 capturingConsole = false;
             }
