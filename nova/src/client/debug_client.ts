@@ -78,10 +78,16 @@ function outfitsCopy(entity: Entity): Map<string, { count: number }> {
 export class DebugClient {
     constructor(
         private readonly debugToken: string,
-        private readonly playerToken: string,
+        private readonly playerToken: string | (() => string),
         private readonly host: DebugClientHost,
         private readonly fetchImpl: FetchLike = (input, init) => fetch(input, init),
     ) { }
+
+    private currentPlayerToken(): string {
+        return typeof this.playerToken === 'function'
+            ? this.playerToken()
+            : this.playerToken;
+    }
 
     requirePlayer(): DebugPlayer {
         const player = this.host.player();
@@ -106,7 +112,11 @@ export class DebugClient {
         const response = await this.fetchImpl('/debug/action', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ...body, token: this.debugToken, playerToken: this.playerToken }),
+            body: JSON.stringify({
+                ...body,
+                token: this.debugToken,
+                playerToken: this.currentPlayerToken(),
+            }),
         });
         if (!response.ok) throw new Error(await response.text() || `HTTP ${response.status}`);
         return await response.json() as DebugServerResult;

@@ -79,6 +79,7 @@ import { OutfitsStateComponent } from "./nova_plugin/outfit_plugin";
 import { PlayerShipSelector } from "./nova_plugin/player_ship_plugin";
 import { CompatibilityProfile } from "./nova_plugin/entity_budget";
 import {
+    LocalPilotIdResource,
     PlayerData,
     PlayerSnapshotSummary,
     PlayerState,
@@ -93,7 +94,11 @@ import {
     restoreStoredShip,
 } from "./nova_plugin/restore_stored_ship";
 import { SystemIdResource } from "./nova_plugin/system_id_resource";
-import { RealmModeResource, realmRoomId } from "./nova_plugin/realm";
+import { normalizeRealmMode, RealmGameMode, RealmModeResource, realmRoomId } from "./nova_plugin/realm";
+import {
+    getPersistentPlayerTokenForRealm,
+    setActivePlayerRealm,
+} from "./communication/player_identity";
 import { ShipComponent } from "./nova_plugin/ship_plugin";
 import { fetchNewPilotState } from "./client/new_pilot_state";
 import type { DebugMenu } from "./client/debug_menu";
@@ -127,6 +132,34 @@ const communicator = new CommunicatorClient(channel);
 (window as any).communicator = communicator;
 const multiRoom = new MultiRoom(communicator);
 (window as any).multiRoom = multiRoom;
+
+let localPilotId: string | undefined;
+
+function rememberLocalPilotId(pilotId: string | undefined): void {
+    if (!pilotId) return;
+    localPilotId = pilotId;
+    system?.resources.set(LocalPilotIdResource, pilotId);
+}
+
+// Keep localPilotId synced whenever the server sends a PlayerData handshake
+// (including after switching realms and reconnecting with another realm token).
+communicator.messages.pipe(
+    filter(({ source }) => source === 'server'),
+    map(({ message }) => {
+        const directData = PlayerData.decode(message);
+        if (isRight(directData)) {
+            return directData;
+        }
+        if (message && typeof message === 'object' && 'message' in message) {
+            return PlayerData.decode(message.message);
+        }
+        return directData;
+    }),
+    filter(isRight),
+    map(decoded => decoded.right),
+).subscribe(data => {
+    rememberLocalPilotId(data.pilotId);
+});
 
 // New servers send this after the normal communicator UUID handshake. The
 // timeout keeps clients compatible with older servers that do not send it.
@@ -175,26 +208,45 @@ async function loadControlSettings(): Promise<unknown> {
 
 const PLAYER_STATE_FETCH_TIMEOUT_MS = 5_000;
 
-async function loadPersistedPlayerData(): Promise<PlayerData | undefined> {
+async function loadPersistedPlayerData(
+    token: string = channel.playerToken,
+): Promise<PlayerData | undefined> {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : undefined;
     const timer = controller
         ? setTimeout(() => controller.abort(), PLAYER_STATE_FETCH_TIMEOUT_MS)
         : undefined;
     try {
         const response = await fetch(
-            `/player/state?token=${encodeURIComponent(channel.playerToken)}`,
+            `/player/state?token=${encodeURIComponent(token)}`,
             controller ? { signal: controller.signal } : undefined,
         );
         if (!response.ok) {
             return undefined;
         }
         const decoded = PlayerData.decode(await response.json() as unknown);
-        return isRight(decoded) ? decoded.right : undefined;
+        if (isRight(decoded)) {
+            rememberLocalPilotId(decoded.right.pilotId);
+            return decoded.right;
+        }
+        return undefined;
     } catch {
         return undefined;
     } finally {
         if (timer !== undefined) clearTimeout(timer);
     }
+}
+
+async function switchRealmSession(
+    realm: RealmGameMode,
+): Promise<PlayerData | undefined> {
+    const normalized = normalizeRealmMode(realm);
+    setActivePlayerRealm(normalized);
+    const token = getPersistentPlayerTokenForRealm(normalized);
+    if (channel.setPlayerToken(token)) {
+        communicator.uuid = undefined;
+        localPilotId = undefined;
+    }
+    return loadPersistedPlayerData(token);
 }
 
 async function waitForCommunicatorUuid() {
@@ -532,6 +584,9 @@ async function transitionTo(
 
         (window as any).system = newSystem;
         newSystem.resources.set(PixiAppResource, app);
+        if (localPilotId) {
+            newSystem.resources.set(LocalPilotIdResource, localPilotId);
+        }
         newSystem.resources.set(JumpRoutePreviewCallbackResource, route => {
             preloadJumpRoute(route, gameData as GameData, app);
         });
@@ -812,6 +867,12 @@ async function startGame(
         onCancel: cancelLoad,
     });
     try {
+        const launchRealm = normalizeRealmMode(selection.playerState.gameMode);
+        setActivePlayerRealm(launchRealm);
+        const realmToken = getPersistentPlayerTokenForRealm(launchRealm);
+        if (channel.setPlayerToken(realmToken)) {
+            communicator.uuid = undefined;
+        }
         await raceCancel(waitForCommunicatorUuid(), signal);
         if (signal.aborted) throw new LoadCancelledError();
         setEnteringProgress(5, 'Loading core universe plugins...');
@@ -1017,7 +1078,11 @@ async function restoreSnapshot(snapshotId: string): Promise<PlayerData | undefin
         return undefined;
     }
     const decoded = PlayerData.decode(await response.json() as unknown);
-    return isRight(decoded) ? decoded.right : undefined;
+    if (isRight(decoded)) {
+        rememberLocalPilotId(decoded.right.pilotId);
+        return decoded.right;
+    }
+    return undefined;
 }
 
 function removeBootShell(): void {
@@ -1031,6 +1096,7 @@ async function showMainMenu(playerData: PlayerData | undefined) {
     const menu = new StartMenu(gameData, {
         compatibilityProfile,
         controls: controlSettings,
+        loadRealmPlayerData: switchRealmSession,
     });
     const selection = await menu.show(
         playerData,
@@ -1052,9 +1118,13 @@ async function showMainMenu(playerData: PlayerData | undefined) {
             console.error('Failed to enter game', error);
             await showFlightLoadError(error);
         }
+        const sameRealm = Boolean(playerData?.playerState)
+            && normalizeRealmMode(playerData?.playerState?.gameMode)
+                === normalizeRealmMode(selection.playerState.gameMode);
         const retryPlayerData: PlayerData = {
-            ...playerData,
+            ...(sameRealm ? playerData : undefined),
             uuid: communicator.uuid ?? 'client',
+            ...(localPilotId ? { pilotId: localPilotId } : {}),
             playerState: selection.playerState,
         };
         if (selection.ship !== undefined) {
@@ -1062,9 +1132,12 @@ async function showMainMenu(playerData: PlayerData | undefined) {
         } else {
             delete retryPlayerData.ship;
         }
-        if (!selection.continued) {
+        if (!sameRealm || !selection.continued) {
             delete retryPlayerData.savedAt;
             delete retryPlayerData.quarantine;
+        }
+        if (!sameRealm) {
+            delete retryPlayerData.snapshots;
         }
         await showMainMenu(retryPlayerData);
     }
@@ -1095,6 +1168,7 @@ async function returnToMainMenu(playerState?: PlayerState) {
         const currentPlayerData = currentState
             ? {
                 uuid: communicator.uuid ?? 'client',
+                ...(localPilotId ? { pilotId: localPilotId } : {}),
                 system: currentState.currentSystem,
                 savedAt: Date.now(),
                 playerState: currentState,
@@ -1103,7 +1177,7 @@ async function returnToMainMenu(playerState?: PlayerState) {
                     ?? await loadSnapshotSummaries(),
                 ...(currentShip === undefined ? {} : { ship: currentShip }),
             }
-            : await playerDataPromise;
+            : await loadPersistedPlayerData(channel.playerToken);
         await leaveGameWorld();
         playerShipUuid = undefined;
         if (mainRoomJoined) {
@@ -1214,6 +1288,7 @@ async function bootstrap() {
     ]);
     const initialPlayerData = await loadPersistedPlayerData()
         ?? await playerDataPromise;
+    rememberLocalPilotId(initialPlayerData?.pilotId);
     // Only load and install the debug menu chunk when this browser actually
     // holds a debug token (`?debug=<token>`, remembered in localStorage).
     if (readDebugToken(window.location.search, window.localStorage)) {
@@ -1229,7 +1304,7 @@ async function bootstrap() {
                 statusBarWidth: () => system?.resources.get(StatusBarResource)?.width ?? 0,
                 missionWorld: async state => liveMissionWorld(
                     await loadMissionWorld(gameData), state.missionBits),
-            }, channel.playerToken))
+            }, () => channel.playerToken))
             .then(menu => { debugMenu = menu; })
             .catch(err => { console.warn('Failed to load debug menu chunk', err); });
     }

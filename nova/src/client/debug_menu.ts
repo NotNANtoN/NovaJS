@@ -88,7 +88,11 @@ export class DebugMenu {
     private disposed = false;
     private readonly handleResize = () => this.layout();
 
-    constructor(private readonly host: DebugMenuHost, debugToken: string, playerToken: string) {
+    constructor(
+        private readonly host: DebugMenuHost,
+        debugToken: string,
+        playerToken: string | (() => string),
+    ) {
         this.client = new DebugClient(debugToken, playerToken, host);
         document.head.append(el('style', { textContent: STYLE }));
 
@@ -458,7 +462,7 @@ export class DebugMenu {
  * Enables the debug menu when this browser holds a debug token the server
  * accepts. Removes the token from the address bar once stored.
  */
-export async function installDebugMenu(host: DebugMenuHost, playerToken: string,
+export async function installDebugMenu(host: DebugMenuHost, playerToken: string | (() => string),
     fetchImpl: typeof fetch = (input, init) => fetch(input, init)): Promise<DebugMenu | undefined> {
     let storage: Storage | undefined;
     try { storage = localStorage; } catch { storage = undefined; }

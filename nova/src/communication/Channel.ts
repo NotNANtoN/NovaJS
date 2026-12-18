@@ -1,5 +1,12 @@
 import { BehaviorSubject, Subject } from "rxjs";
 
+/**
+ * Custom WebSocket close code sent when a newer connection with the same
+ * persistent player token supersedes an older live session. Clients must not
+ * auto-reconnect on this code to avoid ping-ponging between two tabs.
+ */
+export const SUPERSEDED_SESSION_CLOSE_CODE = 4000;
+
 export interface MessageWithSourceType<M> {
     message: M;
     source: string;

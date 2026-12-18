@@ -26,7 +26,8 @@ import {
     FireSyncLocalStateComponent,
     getFireSyncLocalState,
 } from '../nova_plugin/fire_sync';
-import { isConquestMode } from '../nova_plugin/conquest_config';
+import { CONQUEST_FRONTIER_SYSTEM, isConquestMode } from '../nova_plugin/conquest_config';
+import { findConquestWorldState } from '../nova_plugin/conquest_match';
 import { AnimationGraphicComponent, AnimationGraphicLoadedComponent } from './animation_graphic_plugin';
 import {
     LandEvent,
@@ -206,6 +207,9 @@ export const LandSystem = new System({
                 if (statusBar) {
                     statusBar.updateShip(playerShip);
                 }
+                const frontierOwner = findConquestWorldState(world.entities)
+                    ?.sectors.find(s => s.systemId === CONQUEST_FRONTIER_SYSTEM)?.owner;
+                spaceport.setFrontierOwner(frontierOwner);
                 return spaceport.show(playerShip, notices, true);
             },
             recover: async () => {

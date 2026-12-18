@@ -24,11 +24,32 @@ import { MissionShipComponent } from "../nova_plugin/mission_ship_plugin";
 import { createGraphicHandle, ManagedGraphic } from "./managed_graphic";
 import { ScreenSize } from "./screen_size_plugin";
 import { Stage } from "./stage_resource";
+import { StatusBarResource } from "./status_bar";
 import { isRadarTargetBlinkOn } from "./status_bar_content";
 
 const MAP_SIZE = 240;
 const HALF_SIZE = MAP_SIZE / 2;
+export const SMALL_MAP_SIZE = MAP_SIZE;
+export const SMALL_MAP_MARGIN = 14;
 export const RADAR_RANGE_LEVELS = [5_000, 10_000, 25_000] as const;
+
+/**
+ * Computes the top-left Stage coordinates for SmallMap so its entire
+ * `MAP_SIZE × MAP_SIZE` panel stays inside the visible play area to the left
+ * of the right-hand StatusBar.
+ */
+export function computeSmallMapPosition(
+    screenSize: { x: number; y: number },
+    statusBarWidth = 0,
+): { x: number; y: number } {
+    const safeBarWidth = Math.max(0, statusBarWidth);
+    const playableWidth = Math.max(0, screenSize.x - safeBarWidth);
+    const maxX = Math.max(0, playableWidth - MAP_SIZE);
+    const maxY = Math.max(0, screenSize.y - MAP_SIZE);
+    const x = Math.min(maxX, Math.max(0, playableWidth - MAP_SIZE - SMALL_MAP_MARGIN));
+    const y = Math.min(maxY, Math.max(0, SMALL_MAP_MARGIN));
+    return { x, y };
+}
 
 export class SmallMap {
     readonly container = new PIXI.Container();
@@ -335,7 +356,7 @@ export const SmallMapControlSystem = new System({
 const SMALL_MAP_REDRAW_INTERVAL_MS = 66;
 const lastSmallMapDrawAt = new WeakMap<SmallMap, { time: number; target?: string; range: number }>();
 
-export const DrawSmallMapSystem = new System({
+export const DrawSmallMapSystem: System = new System({
     name: "DrawSmallMapSystem",
     args: [
         SmallMapResource,
@@ -353,17 +374,16 @@ export const DrawSmallMapSystem = new System({
         Optional(TimeResource),
         Optional(PlanetTargetComponent),
         Optional(PlayerStateComponent),
+        Optional(StatusBarResource),
     ] as const,
-    step(smallMap, screenSize, playerMovement, _selector, playerUuid, playerTarget, jumpRoute, ships, allPlanets, ores, systemId, gameData, time, planetTarget, localState) {
+    step(smallMap, screenSize, playerMovement, _selector, playerUuid, playerTarget, jumpRoute, ships, allPlanets, ores, systemId, gameData, time, planetTarget, localState, statusBar) {
         if (!smallMap.visible) {
             return;
         }
 
-        // Position in top-right HUD corner
-        smallMap.container.position.set(
-            screenSize.x / 2 - MAP_SIZE - 20,
-            -screenSize.y / 2 + 20,
-        );
+        // Position in top-right of the playable area, to the left of StatusBar.
+        const pos = computeSmallMapPosition(screenSize, statusBar?.width ?? 0);
+        smallMap.container.position.set(pos.x, pos.y);
 
         const now = time?.time ?? 0;
         const activeTarget = playerTarget?.target ?? planetTarget?.target;

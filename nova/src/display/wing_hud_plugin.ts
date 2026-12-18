@@ -15,6 +15,7 @@ import { ArmorComponent, ShieldComponent } from '../nova_plugin/health_plugin';
 import { JumpRouteComponent } from '../nova_plugin/jump_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import {
+    LocalPilotIdResource,
     PilotDirectoryEntry,
     PlayerState,
     PlayerStateComponent,
@@ -73,6 +74,7 @@ function cachedSystemName(
  */
 export function collectWingHudMembers(options: {
     myUuid: string;
+    myPilotId?: string;
     myState: Pick<PlayerState, 'pilotName' | 'wingId' | 'currentSystem'>;
     currentSystemId: string;
     inSystemEntities: Iterable<readonly [string, Entity]>;
@@ -89,7 +91,9 @@ export function collectWingHudMembers(options: {
     }
 
     const members: WingHudMember[] = [];
-    const seenPilotNames = new Set<string>();
+    const seenPilotIds = new Set<string>();
+    const inSystemByNameShip = new Map<string, number>();
+    const inSystemByName = new Map<string, number>();
     const myNameKey = (options.myState.pilotName || '').trim().toLowerCase();
 
     // 1. Live in-system wingmates from ECS entities
@@ -104,7 +108,11 @@ export function collectWingHudMembers(options: {
         const shield = entity.components.get(ShieldComponent);
         const armor = entity.components.get(ArmorComponent);
         const pilotName = peerState.pilotName || 'Wingmate';
-        seenPilotNames.add(pilotName.trim().toLowerCase());
+        const nameKey = pilotName.trim().toLowerCase();
+        const shipKey = (peerState.shipName || '').trim().toLowerCase();
+        const nameShipKey = `${nameKey}\0${shipKey}`;
+        inSystemByNameShip.set(nameShipKey, (inSystemByNameShip.get(nameShipKey) ?? 0) + 1);
+        inSystemByName.set(nameKey, (inSystemByName.get(nameKey) ?? 0) + 1);
         const sysId = options.currentSystemId || peerState.currentSystem || 'nova:130';
 
         members.push({
@@ -125,13 +133,41 @@ export function collectWingHudMembers(options: {
     // 2. Out-of-system wingmates from the realm Pilot Directory
     for (const entry of options.directoryPilots ?? []) {
         if (entry.wingId !== wingId) continue;
-        const nameKey = (entry.pilotName || '').trim().toLowerCase();
-        if (nameKey && (nameKey === myNameKey || seenPilotNames.has(nameKey))) {
+        if (options.myPilotId) {
+            if (entry.pilotId === options.myPilotId) {
+                continue;
+            }
+        } else {
+            const nameKey = (entry.pilotName || '').trim().toLowerCase();
+            if (nameKey && nameKey === myNameKey) {
+                continue;
+            }
+        }
+        if (seenPilotIds.has(entry.pilotId)) {
             continue;
         }
-        seenPilotNames.add(nameKey);
+        seenPilotIds.add(entry.pilotId);
+        // Avoid duplicating an online wingmate already represented by a live
+        // in-system ECS entity, without suppressing distinct wingmates who
+        // happen to share a default name (e.g. "Captain") in other systems.
+        if (entry.isOnline && entry.currentSystem === options.currentSystemId) {
+            const nameKey = (entry.pilotName || '').trim().toLowerCase();
+            const shipKey = (entry.shipName || '').trim().toLowerCase();
+            const nameShipKey = `${nameKey}\0${shipKey}`;
+            const exactRemaining = inSystemByNameShip.get(nameShipKey) ?? 0;
+            if (exactRemaining > 0) {
+                inSystemByNameShip.set(nameShipKey, exactRemaining - 1);
+                inSystemByName.set(nameKey, Math.max(0, (inSystemByName.get(nameKey) ?? 0) - 1));
+                continue;
+            }
+            const nameRemaining = inSystemByName.get(nameKey) ?? 0;
+            if (nameRemaining > 0) {
+                inSystemByName.set(nameKey, nameRemaining - 1);
+                continue;
+            }
+        }
         members.push({
-            id: entry.token,
+            id: entry.pilotId,
             pilotName: entry.pilotName,
             shipName: entry.shipName,
             systemId: entry.currentSystem,
@@ -304,6 +340,7 @@ function createWingHudController(): WingHudController | undefined {
 
             const summary = collectWingHudMembers({
                 myUuid: playerUuid,
+                myPilotId: world.resources.get(LocalPilotIdResource),
                 myState: playerState,
                 currentSystemId: systemId,
                 inSystemEntities: world.entities.entries(),

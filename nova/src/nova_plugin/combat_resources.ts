@@ -8,7 +8,10 @@ import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { ReplicationMergeContext, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { assert, assertNever } from '../common/assert';
 import { resourceId, sameResourceId } from '../common/resource_id';
-import { getPersistentPlayerToken } from '../communication/player_identity';
+import {
+    getPersistentPlayerToken,
+    normalizePlayerIdentityRealm,
+} from '../communication/player_identity';
 import { buyFuel, clampFuel, refuelsOnLanding } from './fuel';
 import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
 import { NcbOperation, parseSetExpression } from './ncb';
@@ -818,8 +821,9 @@ export async function requestShipGrant(state: PlayerState, shipId: string, sourc
     // and the mission entry that justifies the grant may be removed right
     // after its OnSuccess runs.
     const snapshot = toPersistentPlayerState(state);
+    const realm = normalizePlayerIdentityRealm(snapshot.gameMode);
     const send = (revision: number, action: CombatShopAction = 'grant') => fetchCombatShop(JSON.stringify({
-        token: getPersistentPlayerToken(), action, planet: snapshot.lastLandedPlanet,
+        token: getPersistentPlayerToken(undefined, realm), action, planet: snapshot.lastLandedPlanet,
         item: shipId, source, revision, state: snapshot,
         ...(action === 'sync' ? { resolveAction: 'grant' } : {}),
     }));
@@ -850,8 +854,9 @@ export async function combatShopTransaction(state: PlayerState, planet: string,
     outfits?: ReadonlyMap<string, number | { count: number }>): Promise<CombatShopResult> {
     const normalizedOutfits: Array<[string, number]> | undefined = outfits
         ? [...outfits].map(([id, val]) => [id, typeof val === 'number' ? val : val.count]) : undefined;
+    const realm = normalizePlayerIdentityRealm(state.gameMode);
     const request = {
-        token: getPersistentPlayerToken(), action, planet, item, outfits: normalizedOutfits,
+        token: getPersistentPlayerToken(undefined, realm), action, planet, item, outfits: normalizedOutfits,
         revision: state.combatResources?.revision ?? -1, state: toPersistentPlayerState(state),
     };
     const body = JSON.stringify(request);

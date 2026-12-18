@@ -7,7 +7,7 @@ import { brotliCompress, constants as zlibConstants, gzip } from "zlib";
 import { idsPath, dataPath, settingsPrefix } from "../common/GameDataPaths";
 import { GameDataInterface } from "../../../novadatainterface/GameDataInterface";
 import { NovaDataType } from "../../../novadatainterface/NovaDataInterface";
-import { PlayerStore } from "./player_store";
+import { PlayerStore, publicPilotId } from "./player_store";
 import { combatLedger, CombatShopRequest, isShipGrantSource,
     makePlayerDataWithCombatResources as makePlayerData } from '../nova_plugin/combat_resources';
 import { createInitialPlayerState, decodePlayerState, PlayerState, PlayerStateCodec } from '../nova_plugin/player_state';
@@ -377,6 +377,7 @@ class GameDataServer {
                     return;
                 }
                 res.send(makePlayerData('persisted', {
+                    pilotId: publicPilotId(token),
                     ...(player === undefined ? {} : {
                         state: player,
                         savedAt: player.savedAt,
@@ -499,6 +500,7 @@ class GameDataServer {
                         return;
                     }
                     res.send(makePlayerData('persisted', {
+                        pilotId: publicPilotId(token),
                         state: player,
                         savedAt: player.savedAt,
                         ship: player.ship,

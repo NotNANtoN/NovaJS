@@ -118,13 +118,17 @@ export const ConquestSalvageDropSystem = new System({
                 );
                 const isFriendlyFire = victimFaction !== undefined && victimFaction === killerFaction;
 
-                killerPlayer.credits = Math.max(0, (killerPlayer.credits ?? 0) + bounty);
-                killerPlayer.kills = (killerPlayer.kills ?? 0) + 1;
+                const victimLabel = victimBot?.callsign
+                    ? `${victimBot.callsign} (${shipData?.name ?? 'Warship'})`
+                    : (victimPlayer?.pilotName
+                        ? `CMDR ${victimPlayer.pilotName} (${shipData?.name ?? 'Warship'})`
+                        : (shipData?.name ?? 'Enemy Ship'));
 
-                let warPoints = 0;
-                let contractNotice = '';
                 if (!isFriendlyFire) {
-                    warPoints = matchController.recordKill({
+                    killerPlayer.credits = Math.max(0, (killerPlayer.credits ?? 0) + bounty);
+                    killerPlayer.kills = (killerPlayer.kills ?? 0) + 1;
+
+                    const warPoints = matchController.recordKill({
                         killerId: lastAttackerUuid,
                         killerName: killerPlayer.pilotName || 'Captain',
                         killerFaction,
@@ -145,30 +149,29 @@ export const ConquestSalvageDropSystem = new System({
                     for (const c of completed) {
                         matchController.addWarScore(c.faction, c.warScoreReward, now);
                     }
-                    if (completed.length > 0) {
-                        contractNotice = ` • 🏆 ${completed[0]!.title} (+${completed[0]!.creditReward.toLocaleString()} cr)`;
-                    }
-                }
+                    const contractNotice = completed.length > 0
+                        ? ` • 🏆 ${completed[0]!.title} (+${completed[0]!.creditReward.toLocaleString()} cr)`
+                        : '';
 
-                const authority = killerEnt.components.get(CombatAuthorityComponent);
-                if (authority && !authority.retired) {
-                    authority.state.credits = killerPlayer.credits;
-                    authority.commit();
-                    authority.project(killerEnt);
+                    const authority = killerEnt.components.get(CombatAuthorityComponent);
+                    if (authority && !authority.retired) {
+                        authority.state.credits = killerPlayer.credits;
+                        authority.commit();
+                        authority.project(killerEnt);
+                    }
+                    const warScoreTag = warPoints > 0 ? ` • +${warPoints} War Score` : '';
+                    killerEnt.components.set(BoardingNoticeComponent, {
+                        text: `💥 Destroyed ${victimLabel} — +${bounty.toLocaleString()} cr bounty${warScoreTag}${contractNotice}`,
+                    });
+                } else {
+                    killerEnt.components.set(BoardingNoticeComponent, {
+                        text: `⚠️ Friendly fire: destroyed allied ${victimLabel} (no bounty awarded)`,
+                    });
                 }
-                const victimLabel = victimBot?.callsign
-                    ? `${victimBot.callsign} (${shipData?.name ?? 'Warship'})`
-                    : (victimPlayer?.pilotName
-                        ? `CMDR ${victimPlayer.pilotName} (${shipData?.name ?? 'Warship'})`
-                        : (shipData?.name ?? 'Enemy Ship'));
-                const warScoreTag = warPoints > 0 ? ` • +${warPoints} War Score` : '';
-                killerEnt.components.set(BoardingNoticeComponent, {
-                    text: `💥 Destroyed ${victimLabel} — +${bounty.toLocaleString()} cr bounty${warScoreTag}${contractNotice}`,
-                });
             } else if (killerBot) {
-                killerBot.gatheredCredits += bounty;
                 const killerFaction = conquestFactionFromGovt(killerBot.factionGovt);
                 if (victimFaction === undefined || victimFaction !== killerFaction) {
+                    killerBot.gatheredCredits += bounty;
                     matchController.recordKill({
                         killerId: lastAttackerUuid,
                         killerName: killerBot.callsign,

@@ -146,10 +146,13 @@ describe('asteroids', () => {
     it('scales the belt with the system density', () => {
         expect(asteroidCountForDensity(0)).toBe(0);
         expect(asteroidCountForDensity(2)).toBe(6);
-        // A maximum-density field fills the modern per-system budget.
+        // Retail density 10 keeps the standard 32-rock belt.
         expect(asteroidCountForDensity(10)).toBe(32);
-        // Anything larger is clamped.
-        expect(asteroidCountForDensity(100)).toBe(32);
+        // Conquest densities (> 10) scale above retail so Frontier (20) is richer than Sol (15).
+        expect(asteroidCountForDensity(15)).toBeGreaterThan(asteroidCountForDensity(10));
+        expect(asteroidCountForDensity(20)).toBeGreaterThan(asteroidCountForDensity(15));
+        // Anything larger is clamped at MAX_ASTEROIDS_PER_SYSTEM (48).
+        expect(asteroidCountForDensity(100)).toBe(48);
     });
 
     it('keeps a rock in the thinnest field', () => {
@@ -402,5 +405,38 @@ describe('asteroids', () => {
         expect(ship.components.get(ShieldComponent)!.current).toBe(100);
         expect(ship.components.get(ArmorComponent)!.current).toBe(100);
         expect(ship.components.get(MovementStateComponent)!.velocity.x).toBe(120);
+    });
+
+    it('does not permanently disable Conquest pocket asteroid spawning before a Conquest player arrives', async () => {
+        const { CONQUEST_FRONTIER_SYSTEM, CONQUEST_FRONTIER_ASTEROID_DENSITY } =
+            await import('./conquest_config');
+        const world = await makeWorld(0);
+        world.resources.set(SystemIdResource, CONQUEST_FRONTIER_SYSTEM);
+
+        // Step before any Conquest player is present (retail asteroidDensity = 0)
+        await settle(world, 10);
+        expect(asteroidCount(world)).toBe(0);
+
+        // Now a Conquest player enters Frontier
+        const conquestPlayer = playerAt(new Position(0, 0), 20);
+        conquestPlayer.components.get(PlayerStateComponent)!.gameMode = 'conquest';
+        world.entities.set('conquest-pilot', conquestPlayer);
+
+        await settle(world, 25);
+        expect(asteroidCount(world)).toBe(
+            asteroidCountForDensity(CONQUEST_FRONTIER_ASTEROID_DENSITY),
+        );
+
+        // Once full, AsteroidSpawnSystem must skip scheduling async work instead of spinning at 60 Hz.
+        const { AsteroidSpawnSystem } = await import('./asteroid_spawn_plugin');
+        const { AsyncSystemResource } = await import('nova_ecs/async_system');
+        const asyncData = world.resources.get(AsyncSystemResource)!;
+        const singletonKey = world.singletonEntity.name ?? 'singleton';
+        const statusBefore = asyncData.systems.get(AsteroidSpawnSystem.name).get(singletonKey);
+        const promiseBefore = statusBefore?.promise;
+        world.step();
+        await asyncData.done;
+        const statusAfter = asyncData.systems.get(AsteroidSpawnSystem.name).get(singletonKey);
+        expect(statusAfter?.promise).toBe(promiseBefore);
     });
 });

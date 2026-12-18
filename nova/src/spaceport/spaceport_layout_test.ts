@@ -133,4 +133,30 @@ describe('spaceportButtonColumn', () => {
         ]);
         expect([...right.values()]).toEqual([...left.values()]);
     });
+
+    it('keeps Mission BBS available in Conquest spaceports for War Contracts', async () => {
+        const { getDefaultPlanetData } = await import('novadatainterface/PlanetData');
+        const { isSpaceportServiceAvailable } = await import('./spaceport');
+
+        const inhabitedPlanet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            inhabited: true,
+            canLand: true,
+            flags: 0x0000_0001, // has spaceport
+        };
+        const uninhabitedPlanet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:999',
+            name: 'Barren Rock',
+            inhabited: false,
+            canLand: true,
+            flags: 0,
+        };
+
+        expect(isSpaceportServiceAvailable('missionBBS', inhabitedPlanet, { gameMode: 'conquest' }, false)).toBeTrue();
+        expect(isSpaceportServiceAvailable('missionBBS', uninhabitedPlanet, { gameMode: 'conquest' }, false)).toBeFalse();
+        expect(isSpaceportServiceAvailable('missionBBS', inhabitedPlanet, { gameMode: 'story' }, false)).toBeFalse();
+    });
 });

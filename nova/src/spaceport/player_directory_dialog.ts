@@ -70,7 +70,15 @@ export interface PlayerDirectoryContext {
     gameMode?: RealmGameMode;
     world?: World;
     playerEntity?: Entity;
+    myPilotId?: string;
     onPlotCourse?: (systemId: string, pilot: PilotDirectoryEntry) => void | Promise<void>;
+}
+
+export function isSelfDirectoryPilot(
+    entry: Pick<PilotDirectoryEntry, 'pilotId'>,
+    myPilotId?: string,
+): boolean {
+    return Boolean(myPilotId && entry.pilotId === myPilotId);
 }
 
 export function pilotDirectoryUrl(gameMode?: string): string {
@@ -153,30 +161,32 @@ export function formatPilotDirectoryRow(
     row: ResolvedPilotRow,
     isSelected: boolean,
     currentWingId?: string,
+    myPilotId?: string,
 ): string {
     const p = row.entry;
     const prefix = isSelected ? '▶' : ' ';
+    const selfBadge = isSelfDirectoryPilot(p, myPilotId) ? ' (YOU)' : '';
     const inSameWing = Boolean(currentWingId && p.wingId && currentWingId === p.wingId);
     const wingBadge = inSameWing ? ' [WING]' : p.wingId ? ' [IN WING]' : '';
     if (p.isOnline) {
-        return `${prefix} ● ${p.pilotName} [${p.shipName}] — ${row.systemName} (${p.kills} kills)${wingBadge}`;
+        return `${prefix} ● ${p.pilotName}${selfBadge} [${p.shipName}] — ${row.systemName} (${p.kills} kills)${wingBadge}`;
     }
     const docked = row.lastPlanetName
         ? `${row.lastPlanetName} (${row.lastSystemName ?? row.systemName})`
         : row.systemName;
-    return `${prefix} ○ ${p.pilotName} [${p.shipName}] — Last docked: ${docked}${wingBadge}`;
+    return `${prefix} ○ ${p.pilotName}${selfBadge} [${p.shipName}] — Last docked: ${docked}${wingBadge}`;
 }
 
 export function buildDirectoryWingInvite(
     myState: Pick<PlayerState, 'pilotName' | 'wingId'>,
     myIdentifier: string,
-    target: Pick<PilotDirectoryEntry, 'token' | 'pilotName' | 'wingId'>,
+    target: Pick<PilotDirectoryEntry, 'pilotId' | 'pilotName' | 'wingId'>,
 ): { wingId: string; message: string; joinedExisting: boolean } {
     const joinedExisting = Boolean(target.wingId && target.wingId !== myState.wingId);
     const wingId = deriveWingId(
         target.wingId ?? myState.wingId,
         myIdentifier,
-        target.token,
+        target.pilotId,
     );
     const myName = myState.pilotName || 'Captain';
     const message = joinedExisting
@@ -244,6 +254,10 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
                             this.statusText.text = 'Select a pilot first.';
                             return undefined;
                         }
+                        if (isSelfDirectoryPilot(chosen.entry, this.context.myPilotId)) {
+                            this.statusText.text = 'You cannot plot a course to yourself.';
+                            return undefined;
+                        }
                         await this.context.onPlotCourse?.(chosen.entry.currentSystem, chosen.entry);
                         this.statusText.text = `Course plotted to ${chosen.systemName}.`;
                         return chosen.entry.currentSystem;
@@ -308,6 +322,10 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
         const selected = this.getSelectedRow();
         if (!selected) {
             this.statusText.text = 'Select a pilot to invite to your Wing.';
+            return;
+        }
+        if (isSelfDirectoryPilot(selected.entry, this.context.myPilotId)) {
+            this.statusText.text = 'You cannot invite yourself to your own Wing.';
             return;
         }
         const playerState = this.context.playerEntity?.components.get(PlayerStateComponent);
@@ -391,7 +409,7 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
                 bg.stroke({ width: 1, color: 0x44ddff, alpha: 0.95 });
             }
             const label = new PIXI.Text({
-                text: formatPilotDirectoryRow(row, isSelected, myWingId),
+                text: formatPilotDirectoryRow(row, isSelected, myWingId, this.context.myPilotId),
                 style: isSelected
                     ? SELECTED_ENTRY_FONT
                     : {

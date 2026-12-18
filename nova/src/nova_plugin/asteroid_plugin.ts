@@ -159,7 +159,12 @@ export function asteroidCountForDensity(density: number): number {
     if (!Number.isFinite(density) || density <= 0) {
         return 0;
     }
-    const count = Math.round(Math.min(10, density) * ASTEROIDS_PER_DENSITY);
+    // Retail densities (1..10) scale linearly at ASTEROIDS_PER_DENSITY (up to 32).
+    // Conquest pocket densities (> 10, e.g. Sol=15, Frontier=20) scale smoothly
+    // above 32 into the per-system headroom up to MAX_ASTEROIDS_PER_SYSTEM (48).
+    const count = density <= 10
+        ? Math.round(density * ASTEROIDS_PER_DENSITY)
+        : Math.round(10 * ASTEROIDS_PER_DENSITY + (density - 10) * 1.6);
     return Math.min(MAX_ASTEROIDS_PER_SYSTEM, Math.max(1, count));
 }
 

@@ -415,4 +415,108 @@ describe('server player bootstrap', () => {
             quarantine: 'record',
         });
     });
+
+    it('unbinds disconnected peers from PlayerStore so pilots flip offline immediately', async () => {
+        const peers = new Map<string, MockCommunicator>();
+        const server = new MockCommunicator('server', peers) as
+            MockCommunicator & {
+                getPlayerToken(peer: string): string | undefined;
+            };
+        server.getPlayerToken = () => 'pilot-secret-token';
+        const client = new MockCommunicator('client', peers);
+        peers.set('server', server);
+        peers.set('client', client);
+        const store = {
+            ready: Promise.resolve(),
+            bindPeer: jasmine.createSpy('bindPeer'),
+            unbindPeer: jasmine.createSpy('unbindPeer'),
+            getTokenForPeer: () => 'pilot-secret-token',
+            get: async () => undefined,
+            getSnapshots: async () => [],
+        };
+        const world = new World('unbind-peer-test');
+        world.resources.set(GameDataResource, new MockGameData());
+        world.resources.set(MultiRoomResource, new MultiRoom(server));
+        world.resources.set(PlayerStoreResource, store as any);
+        await world.addPlugin(multiplayer(server));
+        await world.addPlugin(ServerPlugin);
+
+        server.peers.current.next(new Set(['client']));
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(store.bindPeer).toHaveBeenCalledOnceWith('client', 'pilot-secret-token');
+
+        server.peers.current.next(new Set());
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(store.unbindPeer).toHaveBeenCalledOnceWith('client');
+    });
+
+    it('preserves system-room disconnect persistence when main room joined MultiRoom first and includes pilotId in handshake', async () => {
+        const peers = new Map<string, MockCommunicator>();
+        const server = new MockCommunicator('server', peers) as
+            MockCommunicator & {
+                getPlayerToken(peer: string): string | undefined;
+            };
+        server.getPlayerToken = () => 'pilot-multiroom-secret';
+        const client = new MockCommunicator('client', peers);
+        peers.set('server', server);
+        peers.set('client', client);
+
+        const peerTokens = new Map<string, string>();
+        const leaveOrder: string[] = [];
+        const store = {
+            ready: Promise.resolve(),
+            bindPeer: (peer: string, token: string) => { peerTokens.set(peer, token); },
+            unbindPeer: (peer: string) => {
+                leaveOrder.push('unbind');
+                peerTokens.delete(peer);
+            },
+            getTokenForPeer: (peer: string) => peerTokens.get(peer),
+            getPublicPilotId: (token: string) => `pub-${token.slice(-6)}`,
+            get: async () => undefined,
+            getSnapshots: async () => [],
+        };
+
+        const multiRoom = new MultiRoom(server);
+        // Main room is joined first (matching real server startup order).
+        const mainRoom = multiRoom.join('main room');
+        const systemRoom = multiRoom.join('nova:130');
+
+        const mainWorld = new World('multiroom-order-test');
+        mainWorld.resources.set(GameDataResource, new MockGameData());
+        mainWorld.resources.set(MultiRoomResource, multiRoom);
+        mainWorld.resources.set(PlayerStoreResource, store as any);
+        await mainWorld.addPlugin(multiplayer(mainRoom));
+        await mainWorld.addPlugin(ServerPlugin);
+
+        let tokenSeenBySystemRoomLeave: string | undefined;
+        systemRoom.peers.leave.subscribe(peer => {
+            if (peer !== 'client') return;
+            leaveOrder.push('system-leave');
+            tokenSeenBySystemRoomLeave = store.getTokenForPeer(peer);
+        });
+
+        // Client connects and joins main room + system room through MultiRoom wire protocol
+        server.peers.current.next(new Set(['server', 'client']));
+        const clientMultiRoom = new MultiRoom(client);
+        clientMultiRoom.join('main room');
+        clientMultiRoom.join('nova:130');
+        await new Promise(resolve => setTimeout(resolve, 10));
+
+        const handshake = client.allMessages
+            .map(value => (value as { message?: { message?: unknown } }).message?.message)
+            .map(value => PlayerData.decode(value))
+            .find(decoded => decoded._tag === 'Right');
+        expect(handshake?._tag).toBe('Right');
+        if (handshake?._tag === 'Right') {
+            expect(handshake.right.pilotId).toBe('pub-secret');
+        }
+
+        // Now disconnect the client at the top-level transport (MultiRoom broadcasts leaves).
+        server.peers.current.next(new Set(['server']));
+        await new Promise(resolve => setTimeout(resolve, 10));
+
+        expect(tokenSeenBySystemRoomLeave).toBe('pilot-multiroom-secret');
+        expect(leaveOrder).toEqual(['system-leave', 'unbind']);
+        expect(store.getTokenForPeer('client')).toBeUndefined();
+    });
 });
