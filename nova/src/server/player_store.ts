@@ -26,6 +26,8 @@ import {
 import { CombatResources, CombatResourcesCodec, copyCombatResources } from '../nova_plugin/combat_resources';
 export { PlayerRevisionConflictError };
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
+import { isArenaMode } from '../nova_plugin/conquest_config';
+import { ALL_REALM_MODES, normalizeRealmMode, type RealmGameMode } from '../nova_plugin/realm';
 
 const PLAYER_DATA_DIRECTORY = 'NovaJS-data';
 const PLAYER_DATA_FILE = 'players.json';
@@ -331,9 +333,9 @@ export class PlayerStore implements PlayerStorePort {
         if (rebaseCombat && previous?.combatResources
             && persistedState.combatResources?.revision !== previous.combatResources.revision) {
             // The pending flight snapshot predates an authoritative spend or
-            // Conquest cargo mutation. Keep mission progress, not stale balances.
+            // Arena cargo mutation. Keep mission progress, not stale balances.
             persistedState.credits = previous.credits;
-            if (previous.gameMode === 'conquest') {
+            if (isArenaMode(previous)) {
                 persistedState.holds = previous.holds.map(hold => ({ ...hold }));
             }
         }
@@ -360,7 +362,10 @@ export class PlayerStore implements PlayerStorePort {
         return next;
     }
 
-    async startNewPilot(token: string, metadata: Pick<PersistentPlayerState, 'pilotName' | 'shipName' | 'gender'>): Promise<void> {
+    async startNewPilot(
+        token: string,
+        metadata: Pick<PersistentPlayerState, 'pilotName' | 'shipName' | 'gender'> & Partial<Pick<PersistentPlayerState, 'gameMode' | 'conquestFaction'>>,
+    ): Promise<void> {
         await this.ready;
         this.assertWritable(token);
         const starting = await this.startingState();
@@ -371,11 +376,52 @@ export class PlayerStore implements PlayerStorePort {
             pilotName: metadata.pilotName,
             shipName: metadata.shipName,
             gender: metadata.gender,
+            ...(metadata.gameMode ? { gameMode: metadata.gameMode } : {}),
+            ...(metadata.conquestFaction ? { conquestFaction: metadata.conquestFaction } : {}),
             snapshots: previous?.snapshots.map(cloneSnapshot) ?? [],
             revision: (previous?.revision ?? 0) + 1,
         });
         this.lastWholeStateRevision.set(token, (previous?.revision ?? 0) + 1);
         this.scheduleSave();
+    }
+
+    async listAllPlayers(): Promise<Array<{ token: string; state: StoredPlayer }>> {
+        await this.ready;
+        const entries: Array<{ token: string; state: StoredPlayer }> = [];
+        for (const [token, player] of this.players) {
+            entries.push({ token, state: clonePlayer(player) });
+        }
+        return entries;
+    }
+
+    /**
+     * Authoritative admin round-reset write for a single pilot. Replaces the
+     * pilot's state, combat resources, and clears any cached ship entity while
+     * bumping the whole-state revision so stale flight snapshots cannot overwrite it.
+     */
+    async resetPilotForRound(
+        token: string,
+        state: PersistentPlayerState,
+        balance: CombatResources,
+    ): Promise<number> {
+        await this.ready;
+        this.assertWritable(token);
+        const persisted = toPersistentPlayerState(state);
+        const previous = this.players.get(token);
+        const nextRevision = (previous?.revision ?? 0) + 1;
+        persisted.combatResources = copyCombatResources(balance);
+        persisted.fuel = balance.fuel;
+        persisted.shipId = balance.shipId;
+        this.players.set(token, {
+            ...persisted,
+            schemaVersion: CURRENT_PLAYER_RECORD_SCHEMA_VERSION,
+            savedAt: Date.now(),
+            snapshots: previous?.snapshots.map(cloneSnapshot) ?? [],
+            revision: nextRevision,
+        });
+        this.lastWholeStateRevision.set(token, nextRevision);
+        this.scheduleSave();
+        return nextRevision;
     }
 
     saveCombatResources(
@@ -548,18 +594,16 @@ export class PlayerStore implements PlayerStorePort {
     }
 
     async getAllPilotsSummary(gameMode?: string): Promise<Array<PilotDirectoryEntry & {
-        gameMode: 'story' | 'conquest';
+        gameMode: RealmGameMode;
     }>> {
         await this.ready;
-        const normalizeMode = (value?: string): 'story' | 'conquest' =>
-            value === 'conquest' ? 'conquest' : 'story';
-        const filterMode = gameMode === 'story' || gameMode === 'conquest'
-            ? gameMode
+        const filterMode = gameMode && (ALL_REALM_MODES as readonly string[]).includes(gameMode)
+            ? normalizeRealmMode(gameMode)
             : undefined;
         const onlineTokens = new Set(this.peerTokens.values());
         const entries = [];
         for (const [token, player] of this.players) {
-            const pilotMode = normalizeMode(player.gameMode);
+            const pilotMode = normalizeRealmMode(player.gameMode);
             if (filterMode && pilotMode !== filterMode) {
                 continue;
             }

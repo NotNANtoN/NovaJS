@@ -37,6 +37,7 @@ import {
     ConquestBotState,
     ConquestSectorOwner,
     conquestFactionFromGovt,
+    conquestLinksFor,
     conquestNextHopToward,
     conquestRaidDestination,
     estimateHullCombatTier,
@@ -111,15 +112,18 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         matchController,
     } = params;
 
+    const isFfa = matchController?.getRuleset() === 'ffa';
+
     let shipSummariesBuilt = false;
     const ensureShipSummaries = () => {
         if (shipSummariesBuilt) return;
         shipSummariesBuilt = true;
         buildTacticalShipSummaries(ships, time.time);
-        buildTacticalEngagementMaps(bots, time.time);
+        buildTacticalEngagementMaps(bots, time.time, isFfa);
     };
 
     const rallySquadRetreat = (leaderUuid: string, squadId: string | undefined) => {
+        if (isFfa) return;
         rallySquadRetreatHelper(bots, leaderUuid, squadId, time.time);
     };
 
@@ -257,6 +261,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 systemId,
                 provocations,
                 time.time,
+                isFfa,
             );
             tactical.retreatRecommended = shouldBotRetreat({
                 selfTier: selfEffectiveTier,
@@ -285,7 +290,14 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         }
         const retreatRecommended = tactical.retreatRecommended;
 
-        const raidDestSystem = conquestRaidDestination(systemId, botState.factionGovt);
+        const adjacentCorridor = conquestLinksFor(systemId);
+        const raidDestSystem = isFfa
+            ? (adjacentCorridor.length > 0
+                ? adjacentCorridor[
+                    Math.abs(botIdx + Math.floor(time.time / 15_000)) % adjacentCorridor.length
+                ]
+                : undefined)
+            : conquestRaidDestination(systemId, botState.factionGovt);
         const retreatHopSystem = conquestNextHopToward(systemId, botState.homeSystem)
             ?? oppositeConquestSystem(systemId);
 
@@ -303,7 +315,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         }
 
         // Rogue opportunist/traitor immediately switches to attack if spotting a target nearby
-        if (selfRogue && botState.mode !== 'retreat' && botState.mode !== 'attack' && tactical.bestEnemyUuid) {
+        if (!isFfa && selfRogue && botState.mode !== 'retreat' && botState.mode !== 'attack' && tactical.bestEnemyUuid) {
             switchBotMode(botState, 'attack', true);
             targetComp.target = tactical.bestEnemyUuid;
         }
@@ -313,8 +325,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 // Keep targetComp.target undefined during retreat; ShootAllWeaponsAI
                 // still fires 360° turrets & rear guns defensively at pursuing enemies.
                 if (targetComp.target !== undefined) targetComp.target = undefined;
-                const inHomeSystem = systemId === botState.homeSystem;
-                if (!inHomeSystem && retreatHopSystem) {
+                const canRepairInCurrentSystem = isFfa || systemId === botState.homeSystem;
+                if (!canRepairInCurrentSystem && retreatHopSystem) {
                     // Outmatched in enemy territory: rally squad to retreat and hyperjump back toward home!
                     if (botState.squadLeaderUuid === botUuid) {
                         rallySquadRetreat(botUuid, botState.squadId);
@@ -494,10 +506,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         && !tactical.bestEnemyUuid
                         && Math.random() < raidChance
                     ) {
-                        // Organize a cross-system strike raid (solo or squad)!
+                        // Organize a cross-system strike raid (solo in FFA, solo or squad in Conquest)!
                         switchBotMode(botState, 'raid', true);
                         const squadChance = personality === 'raider' ? 0.85 : 0.65;
-                        if (Math.random() < squadChance) {
+                        if (!isFfa && Math.random() < squadChance) {
                             const newSquadId = uuid();
                             botState.squadId = newSquadId;
                             botState.squadLeaderUuid = botUuid;
@@ -726,6 +738,18 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     break;
                 }
 
+                // In FFA Arena, bots cash in kill bounties to keep climbing their full
+                // ship archetype tree endlessly whenever they can afford the next tier!
+                if (
+                    isFfa
+                    && botState.tier + 1 < tiers.length
+                    && botState.gatheredCredits >= upgradeCostForTier(botState.tier)
+                ) {
+                    switchBotMode(botState, 'gather', true);
+                    targetComp.target = undefined;
+                    break;
+                }
+
                 const chosenEnemy = tactical.bestEnemyUuid ?? tactical.closestEnemyUuid;
                 if (chosenEnemy) {
                     if (targetComp.target !== chosenEnemy) targetComp.target = chosenEnemy;
@@ -736,16 +760,17 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 // Clear any disabled or dead target immediately so bots never hover around a hulk.
                 disengageShip(targetComp, weapons);
                 const botFaction = conquestFactionFromGovt(botState.factionGovt);
-                const sectorUnclaimedOrEnemy = sectorOwner !== botFaction;
+                const sectorUnclaimedOrEnemy = !isFfa && sectorOwner !== botFaction;
                 const idleElapsed = time.time - (runtime.lastEnemySeenByBot.get(botUuid) ?? botState.lastModeSwitchAt);
                 if (
                     !botState.garrison
                     && !sectorUnclaimedOrEnemy
                     && idleElapsed >= CONQUEST_BOT_RAID_IDLE_MS
                 ) {
-                    // Sector is already secured by our faction: push forward or mine based on personality
+                    // Sector is already secured (or FFA endless roam): push to adjacent
+                    // corridor system or gather/mine to keep climbing tiers based on personality.
                     const inHomeSystem = systemId === botState.homeSystem;
-                    const canRaidForward = Boolean(raidDestSystem) && personality !== 'guardian';
+                    const canRaidForward = Boolean(raidDestSystem) && (isFfa || personality !== 'guardian');
                     const raidProbability = personality === 'raider'
                         ? 0.80
                         : personality === 'curious'
@@ -754,8 +779,11 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                 ? 0.25
                                 : 0.45;
                     const minTierForRaid = personality === 'curious' ? 1 : (personality === 'upgrader' ? 3 : 2);
-                    const shouldRaid = canRaidForward
-                        && (!inHomeSystem || (botState.tier >= minTierForRaid && Math.random() < raidProbability));
+                    const shouldRaid = isFfa
+                        ? (canRaidForward && botState.tier >= minTierForRaid
+                            && (botState.tier + 1 >= tiers.length || Math.random() < raidProbability))
+                        : (canRaidForward
+                            && (!inHomeSystem || (botState.tier >= minTierForRaid && Math.random() < raidProbability)));
                     switchBotMode(botState, shouldRaid ? 'raid' : 'gather', !shouldRaid);
                     runtime.lastEnemySeenByBot.set(botUuid, time.time);
                 } else {

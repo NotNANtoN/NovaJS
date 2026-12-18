@@ -7,6 +7,10 @@ import { ShipData } from 'novadatainterface/ShipData';
 import { PLANET_BUSTER_OUTFIT_ID } from '../common/debug_content';
 import { applyCombatReceipt, CombatResources, isCombatAmmoId } from '../nova_plugin/combat_resources';
 import {
+    CONQUEST_STARTING_SHIP_ID,
+    ensureConquestPocketState,
+} from '../nova_plugin/conquest_config';
+import {
     abortMission,
     acceptMission,
     forceCompleteMission,
@@ -27,6 +31,7 @@ import {
     setCargoCapacity,
     setMissionBit,
 } from '../nova_plugin/player_state';
+import { ArenaRealmMode, normalizeRealmMode } from '../nova_plugin/realm';
 import { ShipComponent, ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { adjustedOutfitCount } from './debug_menu_model';
@@ -51,6 +56,10 @@ export interface DebugServerResult {
     balance?: CombatResources;
     credits?: number;
     destroyed?: boolean;
+    realm?: ArenaRealmMode;
+    matchNumber?: number;
+    botResetGeneration?: number;
+    pilotsReset?: number;
     message?: string;
 }
 
@@ -213,6 +222,55 @@ export class DebugClient {
     async setStellar(planetId: string, destroyed: boolean): Promise<DebugServerResult> {
         this.requirePlayer();
         return this.server({ action: 'stellar', planetId, destroyed });
+    }
+
+    async resetArenaBots(realm?: ArenaRealmMode): Promise<DebugServerResult> {
+        return this.server({
+            action: 'resetArenaBots',
+            ...(realm ? { realm } : {}),
+        });
+    }
+
+    async startNewRound(realm?: ArenaRealmMode): Promise<DebugServerResult> {
+        const result = await this.server({
+            action: 'startNewRound',
+            ...(realm ? { realm } : {}),
+        });
+        const player = this.host.player();
+        const state = player?.entity.components.get(PlayerStateComponent);
+        if (player && state && result.realm && normalizeRealmMode(state.gameMode) === result.realm) {
+            try {
+                const starterHull = await this.host.gameData.data.Ship.get(
+                    result.balance?.shipId ?? CONQUEST_STARTING_SHIP_ID,
+                );
+                const live = this.host.player();
+                if (live) {
+                    const nextState = detachedCopy(live.entity.components.get(PlayerStateComponent)!);
+                    nextState.shipId = starterHull.id;
+                    nextState.holds = [];
+                    nextState.activeMissions = [];
+                    nextState.kills = 0;
+                    setCargoCapacity(nextState, starterHull.cargoCapacity);
+                    ensureConquestPocketState(nextState, true);
+                    if (result.balance) {
+                        applyCombatReceipt(nextState, {
+                            balance: result.balance,
+                            credits: result.credits ?? nextState.credits,
+                        });
+                    }
+                    live.entity.components.set(PlayerStateComponent, nextState);
+                    live.entity.components.set(ShipDataComponent, starterHull);
+                    live.entity.components.set(ShipComponent, { id: starterHull.id });
+                    live.entity.components.set(
+                        OutfitsStateComponent,
+                        outfitsStateFromRecord(starterHull.outfits),
+                    );
+                }
+            } catch {
+                // Server state echo will reconcile if starter hull lookup fails.
+            }
+        }
+        return result;
     }
 
     /**

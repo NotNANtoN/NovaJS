@@ -39,7 +39,7 @@ import {
     getFireSyncLocalState,
 } from '../nova_plugin/fire_sync';
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
-import { isConquestMode } from '../nova_plugin/conquest_config';
+import { isArenaMode, isConquestMode, isFfaMode } from '../nova_plugin/conquest_config';
 import {
     ConquestAutoSellReport,
     formatConquestAutoSellReceipt,
@@ -107,16 +107,17 @@ function reportDialogFailure(dialog: string, error: unknown) {
  * Determines whether a spaceport service button should appear for the given
  * planet and pilot state. In Galactic Conquest mode, `missionBBS` stays
  * available on planets with a mission BBS or inhabited spaceport so War
- * Contracts remain reachable directly from the spaceport UI.
+ * Contracts remain reachable directly from the spaceport UI. In FFA Arena,
+ * `tradeCenter` and `missionBBS` are hidden (cargo auto-sells on landing).
  */
 export function isSpaceportServiceAvailable(
     service: SpaceportService,
     data: PlanetData,
-    playerState: { gameMode?: 'story' | 'conquest' } | undefined,
+    playerState: { gameMode?: 'story' | 'ffa' | 'conquest' } | undefined,
     tradeCenterAvailable: boolean,
 ): boolean {
     if (service === 'tradeCenter') {
-        if (isConquestMode(playerState)) {
+        if (isArenaMode(playerState)) {
             return false;
         }
         return tradeCenterAvailable;
@@ -124,9 +125,14 @@ export function isSpaceportServiceAvailable(
     if (service === 'recharge') {
         return refuelsOnLanding(data);
     }
-    if (service === 'missionBBS' && isConquestMode(playerState)) {
-        return hasSpaceportService(data, SERVICE_FLAG.missionBBS)
-            || Boolean(data.inhabited);
+    if (service === 'missionBBS') {
+        if (isFfaMode(playerState)) {
+            return false;
+        }
+        if (isConquestMode(playerState)) {
+            return hasSpaceportService(data, SERVICE_FLAG.missionBBS)
+                || Boolean(data.inhabited);
+        }
     }
     return hasSpaceportService(data, SERVICE_FLAG[service]);
 }
@@ -430,7 +436,7 @@ export class Spaceport extends Menu<Entity> {
         const showTradeCenter = async () => {
             if (this.combatBusy) return;
             const playerState = this.input?.components.get(PlayerStateComponent);
-            if (!this.data || !this.tradeCenterAvailable || isConquestMode(playerState)) {
+            if (!this.data || !this.tradeCenterAvailable || isArenaMode(playerState)) {
                 return;
             }
             this.controls.unbind();
@@ -616,7 +622,7 @@ export class Spaceport extends Menu<Entity> {
         returnToDialog?: PIXI.Container,
     ): Promise<void> {
         const currentState = this.input?.components.get(PlayerStateComponent);
-        if (isConquestMode(currentState)) {
+        if (isArenaMode(currentState)) {
             return;
         }
         try {
@@ -808,7 +814,7 @@ export class Spaceport extends Menu<Entity> {
         const combatState = input.components.get(PlayerStateComponent);
         if (combatState) {
             const planetData = this.data ?? await this.gameData.data.Planet?.get(this.id);
-            if (planetData && planetData.government !== undefined && !isConquestMode(combatState)) {
+            if (planetData && planetData.government !== undefined && !isArenaMode(combatState)) {
                 const govtKey = String(planetData.government);
                 const standing = combatState.legalRecords?.[govtKey] ?? 0;
                 if (standing < 0) {
@@ -888,7 +894,7 @@ export class Spaceport extends Menu<Entity> {
             this.pendingContractCompletions = undefined;
 
             const landedState = input.components.get(PlayerStateComponent);
-            if (landedState && isConquestMode(landedState)) {
+            if (landedState && isArenaMode(landedState)) {
                 if (
                     autoSellReport
                     && (autoSellReport.soldItems.length > 0 || autoSellReport.heldOriginItems.length > 0)
@@ -901,20 +907,22 @@ export class Spaceport extends Menu<Entity> {
                     });
                 }
 
-                const { claimed, totalCredits, totalWarScore } = claimCompletedConquestContracts(landedState);
-                const allCompletedContracts = [...serverContracts, ...claimed];
-                if (allCompletedContracts.length > 0) {
-                    const combinedCredits = totalCredits + serverContracts.reduce((sum, c) => sum + c.creditReward, 0);
-                    const combinedWarScore = totalWarScore + serverContracts.reduce((sum, c) => sum + c.warScoreReward, 0);
-                    this.onUpdateShip?.(input);
-                    allLandingNotices.push({
-                        missionId: allCompletedContracts[0]!.missionId,
-                        kind: 'success',
-                        title: 'WAR CONTRACT COMPLETE',
-                        text: allCompletedContracts.map(c =>
-                            `🏆 ${c.title} complete — +${c.creditReward.toLocaleString()} cr & +${c.warScoreReward} War Score`
-                        ).join('\n') + `\n\nTotal payout: +${combinedCredits.toLocaleString()} cr (+${combinedWarScore} War Score)`,
-                    });
+                if (isConquestMode(landedState)) {
+                    const { claimed, totalCredits, totalWarScore } = claimCompletedConquestContracts(landedState);
+                    const allCompletedContracts = [...serverContracts, ...claimed];
+                    if (allCompletedContracts.length > 0) {
+                        const combinedCredits = totalCredits + serverContracts.reduce((sum, c) => sum + c.creditReward, 0);
+                        const combinedWarScore = totalWarScore + serverContracts.reduce((sum, c) => sum + c.warScoreReward, 0);
+                        this.onUpdateShip?.(input);
+                        allLandingNotices.push({
+                            missionId: allCompletedContracts[0]!.missionId,
+                            kind: 'success',
+                            title: 'WAR CONTRACT COMPLETE',
+                            text: allCompletedContracts.map(c =>
+                                `🏆 ${c.title} complete — +${c.creditReward.toLocaleString()} cr & +${c.warScoreReward} War Score`
+                            ).join('\n') + `\n\nTotal payout: +${combinedCredits.toLocaleString()} cr (+${combinedWarScore} War Score)`,
+                        });
+                    }
                 }
                 this.onUpdateShip?.(input);
             }

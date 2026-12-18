@@ -11,7 +11,7 @@ import { wallClockNow } from 'nova_ecs/plugins/time_plugin';
 import { DudeSourceComponent } from './boarding_plugin';
 import {
     ConquestBotComponent,
-    isConquestMode,
+    isArenaMode,
     isConquestPocketSystem,
 } from './conquest_config';
 import { DisabledComponent } from './damage_events';
@@ -396,7 +396,7 @@ export function findAlignedNeighbourLink(
 function hasConquestModePlayerInWorld(world: World): boolean {
     for (const entity of world.entities.values()) {
         const playerState = entity.components.get(PlayerStateComponent);
-        if (playerState && isConquestMode(playerState)) {
+        if (playerState && isArenaMode(playerState)) {
             return true;
         }
     }

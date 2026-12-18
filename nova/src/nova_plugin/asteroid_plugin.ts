@@ -53,7 +53,7 @@ import {
     CONQUEST_MAGNET_ACCEL,
     CONQUEST_ORE_SCATTER_DELAY_MS,
     CONQUEST_UPGRADED_MAGNET_RADIUS,
-    isConquestMode,
+    isArenaMode,
 } from './conquest_config';
 import {
     ConquestCargoRarity,
@@ -61,7 +61,7 @@ import {
     conquestCargoRarity,
     rollConquestAsteroidCommodity,
 } from './conquest_cargo';
-import { RealmModeResource } from './realm';
+import { isArenaRealmMode, RealmModeResource } from './realm';
 import { ServerReconciliationResource } from './server_reconciliation';
 import { SystemIdResource } from './system_id_resource';
 
@@ -481,8 +481,8 @@ const AsteroidDestroyedSystem = new System({
             return;
         }
 
-        const conquestActive = realmMode === 'conquest'
-            || collectors.some(([, pState]) => isConquestMode(pState));
+        const conquestActive = isArenaRealmMode(realmMode)
+            || collectors.some(([, pState]) => isArenaMode(pState));
 
         // Each new entity needs its own Position instance, because the movement
         // system mutates it in place.
@@ -610,7 +610,7 @@ const OrePickupSystem = new System({
             if (destructionStarted || playerDeath || (armor && armor.current <= 0)) {
                 continue;
             }
-            const conquest = isConquestMode(playerState);
+            const conquest = isArenaMode(playerState);
             const hasScoopOutfit = Boolean(cargoScoop && cargoScoop.enabled);
             const pickupRadius = computeShipPickupRadius(collectorEntity);
             const magnetRadius = Math.max(

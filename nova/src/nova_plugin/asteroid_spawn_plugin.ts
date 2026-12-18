@@ -22,12 +22,12 @@ import { Entities } from 'nova_ecs/arg_types';
 import { EntityBudgetResource, reserveEntity } from './entity_budget';
 import { GameDataResource } from './game_data_resource';
 import { pickWeighted } from './npc_spawn_plugin';
-import { RealmModeResource } from './realm';
+import { isArenaRealmMode, RealmModeResource } from './realm';
 import { SystemIdResource } from './system_id_resource';
 import {
     CONQUEST_ASTEROID_RESPAWN_MS,
     effectiveAsteroidDensity,
-    isConquestMode,
+    isArenaMode,
     isConquestPocketSystem,
 } from './conquest_config';
 
@@ -173,8 +173,8 @@ export const AsteroidSpawnSystem = new AsyncSystem({
         if (!activeWorlds.has(world) || state.disabled) {
             return true;
         }
-        const hasConquest = realmMode === 'conquest'
-            || players.some(([, pState]) => isConquestMode(pState));
+        const hasConquest = isArenaRealmMode(realmMode)
+            || players.some(([, pState]) => isArenaMode(pState));
         if (!state.initialized) {
             if (state.awaitingConquest && !hasConquest) {
                 return true;
@@ -198,8 +198,8 @@ export const AsteroidSpawnSystem = new AsyncSystem({
             return;
         }
 
-        const hasConquest = realmMode === 'conquest'
-            || players.some(([, pState]) => isConquestMode(pState));
+        const hasConquest = isArenaRealmMode(realmMode)
+            || players.some(([, pState]) => isArenaMode(pState));
 
         if (!state.initialized) {
             state.initialized = true;

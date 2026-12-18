@@ -1,26 +1,38 @@
 import { Resource } from 'nova_ecs/resource';
 
-export type RealmGameMode = 'story' | 'conquest';
+export type RealmGameMode = 'story' | 'ffa' | 'conquest';
+
+export type ArenaRealmMode = 'ffa' | 'conquest';
 
 export const DEFAULT_REALM_MODE: RealmGameMode = 'story';
 
 export const ALL_REALM_MODES: readonly RealmGameMode[] = [
     'story',
+    'ffa',
+    'conquest',
+];
+
+export const ARENA_REALM_MODES: readonly ArenaRealmMode[] = [
+    'ffa',
     'conquest',
 ];
 
 export const RealmModeResource = new Resource<RealmGameMode>('RealmModeResource');
 
 export function normalizeRealmMode(mode?: unknown): RealmGameMode {
-    if (mode === 'story' || mode === 'conquest') {
+    if (mode === 'story' || mode === 'ffa' || mode === 'conquest') {
         return mode;
     }
     return DEFAULT_REALM_MODE;
 }
 
+export function isArenaRealmMode(mode?: unknown): mode is ArenaRealmMode {
+    return mode === 'conquest' || mode === 'ffa';
+}
+
 /**
- * Partition MultiRoom room IDs by game mode realm so Story and Conquest pilots
- * never share the same ECS system world.
+ * Partition MultiRoom room IDs by game mode realm so Story, FFA Arena, and
+ * Conquest pilots never share the same ECS system world.
  *
  * When `gameMode` is omitted or empty, returns the raw `systemId` for backward
  * compatibility with legacy callers and tests.

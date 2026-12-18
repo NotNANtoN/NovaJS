@@ -336,7 +336,7 @@ function evaluatePurchaseAvailability(
     const state = isPlayerStateContext(playerStateOrMissionBits)
         ? playerStateOrMissionBits
         : undefined;
-    if (state?.gameMode === 'conquest') {
+    if (state?.gameMode === 'conquest' || state?.gameMode === 'ffa') {
         return isConquestPurchaseAvailable(item, planet, outfits);
     }
     if ((item.id ?? '').startsWith('conquest:')

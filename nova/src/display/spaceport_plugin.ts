@@ -26,7 +26,7 @@ import {
     FireSyncLocalStateComponent,
     getFireSyncLocalState,
 } from '../nova_plugin/fire_sync';
-import { CONQUEST_FRONTIER_SYSTEM, isConquestMode } from '../nova_plugin/conquest_config';
+import { CONQUEST_FRONTIER_SYSTEM, isArenaMode } from '../nova_plugin/conquest_config';
 import { findConquestWorldState } from '../nova_plugin/conquest_match';
 import { AnimationGraphicComponent, AnimationGraphicLoadedComponent } from './animation_graphic_plugin';
 import {
@@ -200,7 +200,7 @@ export const LandSystem = new System({
                 }
                 const outfits = playerShip.components.get(OutfitsStateComponent);
                 // Mission/date side effects occur only after authorization.
-                const notices = landingState && missionRuntime && !isConquestMode(landingState)
+                const notices = landingState && missionRuntime && !isArenaMode(landingState)
                     ? await missionRuntime.processLanding(
                         landingState, id, ncbRuntime.setContext(playerShip, landingState)) : [];
                 if (landingState) advanceGameDate(landingState);

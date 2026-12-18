@@ -15,11 +15,32 @@ import {
     isCombatAmmoId,
     resetAmmoToHullDefaults,
 } from '../nova_plugin/combat_resources';
+import { BoardingNoticeComponent } from '../nova_plugin/boarding_plugin';
+import {
+    CONQUEST_STARTING_SHIP_ID,
+    ensureConquestPocketState,
+} from '../nova_plugin/conquest_config';
 import { clampFuel } from '../nova_plugin/fuel';
 import { ArmorComponent, IonizationComponent, ShieldComponent } from '../nova_plugin/health_plugin';
 import { NcbRuntime, NcbRuntimeResource } from '../nova_plugin/ncb_runtime';
-import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
-import { isStellarDestroyed, PlayerStateComponent, PlayerStorePort } from '../nova_plugin/player_state';
+import { OutfitsStateComponent, outfitsStateFromRecord } from '../nova_plugin/outfit_plugin';
+import {
+    cloneDecodedPlayerState,
+    createInitialPlayerState,
+    isStellarDestroyed,
+    PersistentPlayerState,
+    PlayerStateComponent,
+    PlayerStorePort,
+    toPersistentPlayerState,
+    withComputedFreeSpace,
+} from '../nova_plugin/player_state';
+import {
+    ArenaRealmMode,
+    isArenaRealmMode,
+    normalizeRealmMode,
+    RealmModeResource,
+} from '../nova_plugin/realm';
+import { ArenaRealmHandlesResource } from '../nova_plugin/server_plugin';
 import { ShipComponent, ShipDataComponent } from '../nova_plugin/ship_plugin';
 import {
     recordPilotStellarDestruction,
@@ -95,6 +116,242 @@ export function pilotLocatorForWorld(
     };
 }
 
+export interface ArenaAdmin {
+    resetBots(realm: ArenaRealmMode, now?: number): Promise<{
+        realm: ArenaRealmMode;
+        botResetGeneration: number;
+        message: string;
+    }>;
+    startNewRound(realm: ArenaRealmMode, now?: number): Promise<{
+        realm: ArenaRealmMode;
+        matchNumber: number;
+        pilotsReset: number;
+        message: string;
+    }>;
+}
+
+function roomsForArenaRealm(root: World | undefined, realm: ArenaRealmMode): World[] {
+    if (!root) return [];
+    const rooms: World[] = [];
+    for (const roomEntity of root.entities.values()) {
+        const room = roomEntity.components.get(SystemComponent);
+        if (!room) continue;
+        if (room.resources.get(RealmModeResource) === realm) {
+            rooms.push(room);
+        }
+    }
+    return rooms;
+}
+
+/**
+ * Server-authoritative Arena admin controller bound to the root server World,
+ * PlayerStore, and CombatLedger. Strictly isolates each realm ('ffa' vs 'conquest')
+ * and never touches Story pilots or the other arcade realm.
+ */
+export function arenaAdminForWorld(
+    getWorld: () => World | undefined,
+    store: PlayerStorePort,
+    gameData: GameDataInterface,
+): ArenaAdmin {
+    return {
+        async resetBots(realm, now = Date.now()) {
+            const root = getWorld();
+            const handle = root?.resources.get(ArenaRealmHandlesResource)?.[realm];
+            if (!handle) {
+                throw new DebugActionError(409, `Arena realm '${realm}' is not active on this server`);
+            }
+            const alert = 'Admin reset arena bots.';
+            const { botResetGeneration } = handle.resetBots(now, alert);
+            for (const room of roomsForArenaRealm(root, realm)) {
+                for (const entity of room.entities.values()) {
+                    if (entity.components.has(PlayerStateComponent)) {
+                        entity.components.set(BoardingNoticeComponent, { text: alert });
+                    }
+                }
+            }
+            return {
+                realm,
+                botResetGeneration,
+                message: `Reset ${realm.toUpperCase()} bots (gen #${botResetGeneration}).`,
+            };
+        },
+
+        async startNewRound(realm, now = Date.now()) {
+            const root = getWorld();
+            const handle = root?.resources.get(ArenaRealmHandlesResource)?.[realm];
+            if (!handle) {
+                throw new DebugActionError(409, `Arena realm '${realm}' is not active on this server`);
+            }
+            const nextRoundNumber = handle.controller.getState().matchNumber + 1;
+            const alert = `ADMIN STARTED ROUND #${nextRoundNumber} — ALL SHIPS RESET!`;
+            const { matchNumber } = handle.resetMatch(now, true, alert);
+
+            const starterHull = await gameData.data.Ship.get(CONQUEST_STARTING_SHIP_ID);
+            const baseStarting = store.startingState
+                ? await store.startingState()
+                : createInitialPlayerState();
+            const starterCargoCapacity = Math.max(
+                0,
+                Math.floor(starterHull.cargoCapacity ?? starterHull.physics.freeCargo ?? 0),
+            );
+            const starterFuel = Math.max(0, Math.floor(starterHull.fuelCapacity));
+
+            const ledger = combatLedger(store, gameData);
+            const realmRooms = roomsForArenaRealm(root, realm);
+            const liveByToken = new Map<string, { entity: Entity; owner: string }>();
+            for (const room of realmRooms) {
+                for (const entity of room.entities.values()) {
+                    const owner = entity.components.get(MultiplayerData)?.owner;
+                    if (!owner || owner === 'server' || !entity.components.has(PlayerStateComponent)) {
+                        continue;
+                    }
+                    const token = store.getTokenForPeer(owner);
+                    if (token) {
+                        liveByToken.set(token, { entity, owner });
+                    }
+                }
+            }
+
+            const existingByToken = new Map<string, PersistentPlayerState>();
+            if (store.listAllPlayers) {
+                const persisted = await store.listAllPlayers();
+                for (const entry of persisted) {
+                    if (normalizeRealmMode(entry.state.gameMode) === realm) {
+                        existingByToken.set(entry.token, toPersistentPlayerState(entry.state));
+                    }
+                }
+            }
+            for (const [token, authority] of ledger.records) {
+                if (authority.retired) continue;
+                if (normalizeRealmMode(authority.state.gameMode) === realm
+                    && !existingByToken.has(token)) {
+                    existingByToken.set(token, toPersistentPlayerState(authority.state));
+                }
+            }
+            for (const [token, { entity }] of liveByToken) {
+                const state = entity.components.get(PlayerStateComponent);
+                if (state && normalizeRealmMode(state.gameMode) === realm
+                    && !existingByToken.has(token)) {
+                    existingByToken.set(token, toPersistentPlayerState(state));
+                }
+            }
+
+            let pilotsReset = 0;
+            for (const [token, existing] of existingByToken) {
+                // Hard realm isolation guard: never mutate Story or the other arena realm.
+                if (normalizeRealmMode(existing.gameMode) !== realm) {
+                    continue;
+                }
+                const freshPersistent: PersistentPlayerState = {
+                    ...toPersistentPlayerState(baseStarting),
+                    pilotName: existing.pilotName || baseStarting.pilotName,
+                    shipName: existing.shipName || baseStarting.shipName,
+                    gender: existing.gender ?? baseStarting.gender,
+                    gameMode: realm,
+                    ...(realm === 'conquest' && existing.conquestFaction
+                        ? { conquestFaction: existing.conquestFaction }
+                        : {}),
+                    shipId: starterHull.id,
+                    cargoCapacity: starterCargoCapacity,
+                    holds: [],
+                    activeMissions: [],
+                    kills: 0,
+                    fuel: starterFuel,
+                };
+                delete freshPersistent.diedAt;
+                const fresh = withComputedFreeSpace(freshPersistent);
+                ensureConquestPocketState(fresh, true);
+
+                const authority = ledger.getSync(token);
+                const prevRevision = Math.max(
+                    authority?.balance.revision ?? 0,
+                    existing.combatResources?.revision ?? 0,
+                );
+                const nextBalance: CombatResources = {
+                    shipId: starterHull.id,
+                    fuel: starterFuel,
+                    ammo: {},
+                    revision: prevRevision + 1,
+                };
+                resetAmmoToHullDefaults(nextBalance, starterHull);
+
+                let storeRevision: number | undefined;
+                if (store.resetPilotForRound) {
+                    storeRevision = await store.resetPilotForRound(token, fresh, nextBalance);
+                } else if (store.saveCombatResources) {
+                    const saved = store.saveCombatResources(token, nextBalance, fresh.credits, []);
+                    if (typeof saved === 'number') {
+                        storeRevision = saved;
+                    }
+                }
+
+                const freshWithBalance = withComputedFreeSpace({
+                    ...toPersistentPlayerState(fresh),
+                    combatResources: copyCombatResources(nextBalance),
+                });
+
+                const live = liveByToken.get(token);
+                if (authority && !authority.retired) {
+                    authority.balance = copyCombatResources(nextBalance);
+                    authority.state = freshWithBalance;
+                    authority.holdsRevision = nextBalance.revision;
+                    authority.roundResetRevision = nextBalance.revision;
+                    authority.receipts.clear();
+                    if (storeRevision !== undefined) {
+                        authority.storeRevision = storeRevision;
+                    }
+                    authority.shield = starterHull.physics.shield;
+                    authority.armor = starterHull.physics.armor;
+                    authority.ionization = 0;
+                    authority.system = fresh.currentSystem;
+                }
+
+                if (live) {
+                    const { entity, owner } = live;
+                    entity.components.set(ShipDataComponent, starterHull);
+                    entity.components.set(ShipComponent, { id: starterHull.id });
+                    entity.components.set(
+                        OutfitsStateComponent,
+                        outfitsStateFromRecord(starterHull.outfits),
+                    );
+                    const shield = entity.components.get(ShieldComponent);
+                    if (shield) {
+                        shield.max = starterHull.physics.shield;
+                        shield.current = starterHull.physics.shield;
+                    }
+                    const armor = entity.components.get(ArmorComponent);
+                    if (armor) {
+                        armor.max = starterHull.physics.armor;
+                        armor.current = starterHull.physics.armor;
+                    }
+                    const ionization = entity.components.get(IonizationComponent);
+                    if (ionization) {
+                        ionization.current = 0;
+                    }
+                    entity.components.set(
+                        PlayerStateComponent,
+                        cloneDecodedPlayerState(freshWithBalance) ?? freshWithBalance,
+                    );
+                    entity.components.set(BoardingNoticeComponent, { text: alert });
+                    if (authority && !authority.retired) {
+                        authority.project(entity);
+                        ledger.reconciliation.recordServerHolds(owner, authority, []);
+                    }
+                    ledger.reconciliation.requestPlayerStateEcho(owner);
+                }
+                pilotsReset++;
+            }
+
+            return {
+                realm,
+                matchNumber,
+                pilotsReset,
+                message: `Started Round #${matchNumber} in ${realm.toUpperCase()} (${pilotsReset} pilot${pilotsReset === 1 ? '' : 's'} reset).`,
+            };
+        },
+    };
+}
+
 export type DebugActionRequest =
     | { action: 'ship'; shipId: string }
     | { action: 'credits'; mode: 'set' | 'add'; amount: number }
@@ -102,6 +359,8 @@ export type DebugActionRequest =
     | { action: 'refuel' }
     | { action: 'repair' }
     | { action: 'stellar'; planetId: string; destroyed: boolean }
+    | { action: 'resetArenaBots'; realm?: ArenaRealmMode }
+    | { action: 'startNewRound'; realm?: ArenaRealmMode }
     /** Client-applied changes (bits, missions, outfits, date, jumps): logged and authorised only. */
     | { action: 'note'; what: string; detail?: string };
 
@@ -110,6 +369,10 @@ export interface DebugActionResult {
     balance?: CombatResources;
     credits?: number;
     destroyed?: boolean;
+    realm?: ArenaRealmMode;
+    matchNumber?: number;
+    botResetGeneration?: number;
+    pilotsReset?: number;
     message?: string;
 }
 
@@ -150,6 +413,14 @@ export function parseDebugAction(body: unknown): DebugActionRequest | undefined 
             return isId(value.planetId) && typeof value.destroyed === 'boolean'
                 ? { action: 'stellar', planetId: value.planetId, destroyed: value.destroyed }
                 : undefined;
+        case 'resetArenaBots':
+        case 'startNewRound':
+            if (value.realm === undefined) {
+                return { action: value.action };
+            }
+            return isArenaRealmMode(value.realm)
+                ? { action: value.action, realm: value.realm }
+                : undefined;
         case 'note':
             return typeof value.what === 'string' && value.what.length > 0 && value.what.length <= 64
                 && (value.detail === undefined
@@ -172,6 +443,7 @@ export class DebugActions {
         private readonly gameData: GameDataInterface,
         private readonly store: PlayerStorePort,
         private readonly locatePilot: PilotLocator = () => undefined,
+        private readonly arenaAdmin?: ArenaAdmin,
     ) { }
 
     private authority(playerToken: string): CombatAuthority {
@@ -192,6 +464,25 @@ export class DebugActions {
     private receipt(authority: CombatAuthority, extra: Partial<DebugActionResult> = {}): DebugActionResult {
         return { ok: true, balance: copyCombatResources(authority.balance),
             credits: authority.state.credits, ...extra };
+    }
+
+    private async resolveArenaRealm(
+        playerToken: string,
+        requested: ArenaRealmMode | undefined,
+    ): Promise<ArenaRealmMode> {
+        if (requested) return requested;
+        if (playerToken) {
+            const liveState = this.locatePilot(playerToken)?.entity.components.get(PlayerStateComponent);
+            const liveMode = normalizeRealmMode(liveState?.gameMode);
+            if (isArenaRealmMode(liveMode)) return liveMode;
+            const auth = combatLedger(this.store, this.gameData).getSync(playerToken);
+            const authMode = normalizeRealmMode(auth?.state.gameMode);
+            if (isArenaRealmMode(authMode)) return authMode;
+            const stored = await this.store.get(playerToken);
+            const storedMode = normalizeRealmMode(stored?.gameMode);
+            if (isArenaRealmMode(storedMode)) return storedMode;
+        }
+        throw new DebugActionError(400, 'Specify target arena realm (ffa or conquest)');
     }
 
     async run(playerToken: string, request: DebugActionRequest): Promise<DebugActionResult> {
@@ -239,6 +530,44 @@ export class DebugActions {
             }
             case 'stellar':
                 return this.setStellar(playerToken, request.planetId, request.destroyed);
+            case 'resetArenaBots': {
+                if (!this.arenaAdmin) {
+                    throw new DebugActionError(501, 'Arena admin controls are unavailable');
+                }
+                const realm = await this.resolveArenaRealm(playerToken, request.realm);
+                const result = await this.arenaAdmin.resetBots(realm);
+                return {
+                    ok: true,
+                    realm: result.realm,
+                    botResetGeneration: result.botResetGeneration,
+                    message: result.message,
+                };
+            }
+            case 'startNewRound': {
+                if (!this.arenaAdmin) {
+                    throw new DebugActionError(501, 'Arena admin controls are unavailable');
+                }
+                const realm = await this.resolveArenaRealm(playerToken, request.realm);
+                const result = await this.arenaAdmin.startNewRound(realm);
+                const callerAuth = playerToken
+                    ? combatLedger(this.store, this.gameData).getSync(playerToken)
+                    : undefined;
+                const callerInWipedRealm = Boolean(
+                    callerAuth && !callerAuth.retired
+                    && normalizeRealmMode(callerAuth.state.gameMode) === result.realm,
+                );
+                return {
+                    ok: true,
+                    realm: result.realm,
+                    matchNumber: result.matchNumber,
+                    pilotsReset: result.pilotsReset,
+                    message: result.message,
+                    ...(callerInWipedRealm && callerAuth ? {
+                        balance: copyCombatResources(callerAuth.balance),
+                        credits: callerAuth.state.credits,
+                    } : {}),
+                };
+            }
         }
     }
 
@@ -291,6 +620,7 @@ export interface DebugRouteOptions {
     /** Undefined disables the debug routes (they answer 404). */
     token?: string;
     locatePilot?: PilotLocator;
+    arenaAdmin?: ArenaAdmin;
     log?: (message: string) => void;
     /** Failed token checks per client before it is throttled. */
     maxFailures?: number;
@@ -313,7 +643,7 @@ export function setupDebugRoutes(app: Express, gameData: GameDataInterface,
         return;
     }
     const log = options.log ?? (message => console.log(message));
-    const actions = new DebugActions(gameData, store, options.locatePilot);
+    const actions = new DebugActions(gameData, store, options.locatePilot, options.arenaAdmin);
     const maxFailures = options.maxFailures ?? 20;
     const windowMs = options.failureWindowMs ?? 10 * 60_000;
     const failures = new Map<string, { count: number; resetAt: number }>();
@@ -346,18 +676,23 @@ export function setupDebugRoutes(app: Express, gameData: GameDataInterface,
     app.post('/debug/action', async (req, res) => {
         res.setHeader('Cache-Control', 'no-store');
         if (!authorized(req, res, req.body?.token)) return;
-        const playerToken = req.body?.playerToken;
-        if (typeof playerToken !== 'string' || playerToken.length === 0 || playerToken.length > 128) {
-            res.status(400).send('Missing player token');
-            return;
-        }
         const request = parseDebugAction(req.body);
         if (!request) {
             res.status(400).send('Invalid debug action');
             return;
         }
+        const rawPlayerToken = req.body?.playerToken;
+        const playerTokenOptional = (request.action === 'resetArenaBots'
+            || request.action === 'startNewRound') && request.realm !== undefined;
+        let playerToken = '';
+        if (typeof rawPlayerToken === 'string' && rawPlayerToken.length > 0 && rawPlayerToken.length <= 128) {
+            playerToken = rawPlayerToken;
+        } else if (!playerTokenOptional) {
+            res.status(400).send('Missing player token');
+            return;
+        }
         const { action, ...details } = request;
-        const pilotTag = `[pilot:${playerToken.slice(0, 8)}]`;
+        const pilotTag = playerToken ? `[pilot:${playerToken.slice(0, 8)}]` : '[admin]';
         try {
             const result = await actions.run(playerToken, request);
             log(`[DEBUG] ${pilotTag} ${action} ${JSON.stringify(details)} ok (from ${clientKey(req)})`);

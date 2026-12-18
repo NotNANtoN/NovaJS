@@ -22,9 +22,8 @@ import { PlatformResource } from './platform_plugin';
 import { ShipDataComponent } from './ship_plugin';
 import { Stat } from './stat';
 import { SystemIdResource } from './system_id_resource';
-import { isConquestPocketSystem } from './conquest_config';
+import { isArenaMode, isConquestPocketSystem } from './conquest_config';
 import { PlayerStateComponent } from './player_state';
-import { isConquestMode } from './conquest_config';
 
 import { DerelictComponent, DerelictData } from './derelict_component';
 export { DerelictComponent, DerelictData };
@@ -112,7 +111,7 @@ export const DerelictSpawnSystem = new AsyncSystem({
         if (isConquestPocketSystem(systemId)) {
             for (const entity of world.entities.values()) {
                 const playerState = entity.components.get(PlayerStateComponent);
-                if (playerState && isConquestMode(playerState)) {
+                if (playerState && isArenaMode(playerState)) {
                     state.spawned = true;
                     return;
                 }

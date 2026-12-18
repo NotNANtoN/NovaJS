@@ -11,16 +11,21 @@ import {
     ConquestSectorOwner,
     conquestFactionFromGovt,
     estimateHullCombatTier,
-    isConquestMode,
+    isArenaMode,
+    isFfaMode,
     playerConquestFaction,
 } from '../nova_plugin/conquest_config';
 import {
     ConquestPilotStat,
+    ConquestRuleset,
     ConquestSectorState,
     ConquestWorldState,
     findConquestWorldState,
 } from '../nova_plugin/conquest_match';
 import { formatConquestContractProgress } from '../nova_plugin/conquest_contracts';
+import { findEscapePodOutfit } from '../nova_plugin/escape_pod';
+import { GameDataResource } from '../nova_plugin/game_data_resource';
+import { OutfitsState, OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerState, PlayerStateComponent } from '../nova_plugin/player_state';
 import { ShipComponent } from '../nova_plugin/ship_plugin';
@@ -102,6 +107,7 @@ export interface ConquestHudVictoryBanner {
 
 export interface ConquestHudSnapshot {
     visible: boolean;
+    ruleset: ConquestRuleset;
     matchNumber: number;
     playerFaction: ConquestFaction;
     federationScore: number;
@@ -114,15 +120,32 @@ export interface ConquestHudSnapshot {
     pilotTier: number;
     pilotKills: number;
     pilotCredits: number;
+    pilotBounty: number;
+    pilotCargoUsed: number;
+    pilotCargoCapacity: number;
+    hullInsured: boolean;
+    currentSystemLabel: string;
     activeContractText?: string;
     alertText?: string;
     victoryBanner?: ConquestHudVictoryBanner;
     federationRoster: readonly ConquestPilotStat[];
     auroranRoster: readonly ConquestPilotStat[];
+    ffaLeaderboard: readonly ConquestPilotStat[];
 }
 
 const ALERT_VISIBLE_MS = 7_500;
 const HUD_REFRESH_INTERVAL_MS = 100;
+
+function formatCompactCredits(amount: number): string {
+    const rounded = Math.max(0, Math.round(amount));
+    if (rounded >= 1_000_000) {
+        return `${(rounded / 1_000_000).toFixed(1)}M`;
+    }
+    if (rounded >= 1_000) {
+        return `${Math.round(rounded / 1_000)}k`;
+    }
+    return String(rounded);
+}
 
 export function conquestOwnerColor(owner: ConquestSectorOwner): string {
     if (owner === 'federation') return '#3b82f6';
@@ -158,18 +181,23 @@ export function formatConquestHudSnapshot(params: {
     playerState: PlayerState | undefined;
     currentSystemId: string | undefined;
     shipId?: string;
+    hullInsured?: boolean;
     now: number;
 }): ConquestHudSnapshot {
-    const { worldState, playerState, currentSystemId, shipId, now } = params;
-    const visible = Boolean(playerState && isConquestMode(playerState));
+    const { worldState, playerState, currentSystemId, shipId, hullInsured, now } = params;
+    const visible = Boolean(playerState && isArenaMode(playerState));
+    const ruleset: ConquestRuleset = worldState?.ruleset === 'ffa' || isFfaMode(playerState)
+        ? 'ffa'
+        : 'conquest';
+    const isFfa = ruleset === 'ffa';
     const playerFaction = conquestFactionFromGovt(
         playerConquestFaction(playerState, shipId),
     );
     const targetScore = Math.max(1, worldState?.targetScore ?? 1_000);
-    const federationScore = Math.max(0, Math.round(worldState?.federationScore ?? 0));
-    const auroranScore = Math.max(0, Math.round(worldState?.auroranScore ?? 0));
-    const federationPercent = Math.min(100, Math.round((federationScore / targetScore) * 100));
-    const auroranPercent = Math.min(100, Math.round((auroranScore / targetScore) * 100));
+    const federationScore = isFfa ? 0 : Math.max(0, Math.round(worldState?.federationScore ?? 0));
+    const auroranScore = isFfa ? 0 : Math.max(0, Math.round(worldState?.auroranScore ?? 0));
+    const federationPercent = isFfa ? 0 : Math.min(100, Math.round((federationScore / targetScore) * 100));
+    const auroranPercent = isFfa ? 0 : Math.min(100, Math.round((auroranScore / targetScore) * 100));
 
     const sectors: ConquestHudSectorPip[] = (worldState?.sectors ?? []).map(sector => ({
         systemId: sector.systemId,
@@ -184,7 +212,8 @@ export function formatConquestHudSnapshot(params: {
     const currentSector = worldState?.sectors.find(s => s.systemId === currentSystemId);
     let activeCapture: ConquestHudCaptureBar | undefined;
     if (
-        currentSector
+        !isFfa
+        && currentSector
         && (
             currentSector.fedShipsInZone > 0
             || currentSector.aurShipsInZone > 0
@@ -206,12 +235,14 @@ export function formatConquestHudSnapshot(params: {
     }
 
     let activeContractText: string | undefined;
-    for (const mission of playerState?.activeMissions ?? []) {
-        if (mission.state !== 'active') continue;
-        const formatted = formatConquestContractProgress(mission);
-        if (formatted) {
-            activeContractText = formatted;
-            break;
+    if (!isFfa) {
+        for (const mission of playerState?.activeMissions ?? []) {
+            if (mission.state !== 'active') continue;
+            const formatted = formatConquestContractProgress(mission);
+            if (formatted) {
+                activeContractText = formatted;
+                break;
+            }
         }
     }
 
@@ -223,7 +254,7 @@ export function formatConquestHudSnapshot(params: {
         : undefined;
 
     let victoryBanner: ConquestHudVictoryBanner | undefined;
-    if (worldState?.status === 'victory' && worldState.winner) {
+    if (!isFfa && worldState?.status === 'victory' && worldState.winner) {
         const isPlayerVictory = worldState.winner === playerFaction;
         const resetInSec = worldState.resetAt !== undefined
             ? Math.max(0, Math.ceil((worldState.resetAt - now) / 1_000))
@@ -241,11 +272,24 @@ export function formatConquestHudSnapshot(params: {
         };
     }
 
-    const federationRoster = (worldState?.topPilots ?? []).filter(p => p.faction === 'federation');
-    const auroranRoster = (worldState?.topPilots ?? []).filter(p => p.faction === 'auroran');
+    const allTopPilots = worldState?.topPilots ?? [];
+    const federationRoster = allTopPilots.filter(p => p.faction === 'federation');
+    const auroranRoster = allTopPilots.filter(p => p.faction === 'auroran');
+    const selfLeaderboardEntry = playerState?.pilotName
+        ? allTopPilots.find(p => !p.isBot && p.name === playerState.pilotName)
+        : undefined;
+    const pilotCargoUsed = (playerState?.holds ?? []).reduce(
+        (sum, hold) => sum + Math.max(0, hold.tons),
+        0,
+    );
+    const pilotCargoCapacity = Math.max(0, Math.round(playerState?.cargoCapacity ?? 0));
+    const currentSystemLabel = (currentSystemId && CONQUEST_SYSTEM_LABELS[currentSystemId])
+        ?? currentSector?.name
+        ?? 'Sol';
 
     return {
         visible,
+        ruleset,
         matchNumber: worldState?.matchNumber ?? 1,
         playerFaction,
         federationScore,
@@ -258,11 +302,17 @@ export function formatConquestHudSnapshot(params: {
         pilotTier: estimateHullCombatTier(shipId ?? playerState?.shipId) + 1,
         pilotKills: playerState?.kills ?? 0,
         pilotCredits: Math.round(playerState?.credits ?? 0),
+        pilotBounty: Math.max(0, Math.round(selfLeaderboardEntry?.bountyEarned ?? 0)),
+        pilotCargoUsed,
+        pilotCargoCapacity,
+        hullInsured: Boolean(hullInsured),
+        currentSystemLabel,
         activeContractText,
         alertText,
         victoryBanner,
         federationRoster,
         auroranRoster,
+        ffaLeaderboard: allTopPilots,
     };
 }
 
@@ -434,6 +484,7 @@ export class ConquestHudController {
         this.lastRenderAt = now;
         this.root.style.right = `${Math.max(0, Math.round(statusBarWidth))}px`;
         this.root.style.display = 'flex';
+        this.root.dataset.arenaRuleset = snapshot.ruleset;
 
         const renderKey = JSON.stringify({
             snapshot,
@@ -455,6 +506,61 @@ export class ConquestHudController {
     private renderWarBar(snapshot: ConquestHudSnapshot): void {
         const el = this.warBarEl!;
         el.replaceChildren();
+
+        if (snapshot.ruleset === 'ffa') {
+            const badge = document.createElement('span');
+            badge.dataset.ffaRoundBadge = '';
+            badge.textContent = `FFA ARENA · ROUND #${snapshot.matchNumber}`;
+            badge.style.cssText = `
+                padding: 2px 8px; border-radius: 999px;
+                background: rgba(245, 158, 11, 0.2);
+                border: 1px solid rgba(245, 158, 11, 0.65);
+                color: #fde68a; font-weight: 700; letter-spacing: 0.05em; font-size: 10px;
+            `;
+            el.appendChild(badge);
+
+            const leadersWrap = document.createElement('div');
+            leadersWrap.dataset.ffaTopLeaders = '';
+            leadersWrap.style.cssText = 'display: flex; align-items: center; gap: 8px; font-size: 10px; color: #e2e8f0;';
+            const topThree = snapshot.ffaLeaderboard.slice(0, 3);
+            if (topThree.length === 0) {
+                const empty = document.createElement('span');
+                empty.textContent = 'Arena warming up…';
+                empty.style.cssText = 'color: #94a3b8;';
+                leadersWrap.appendChild(empty);
+            } else {
+                topThree.forEach((entry, index) => {
+                    const chip = document.createElement('span');
+                    const prefix = entry.isBot ? '' : '★ ';
+                    chip.textContent = `#${index + 1} ${prefix}${entry.name} [T${entry.tier + 1}] · ${entry.kills}K`;
+                    chip.style.cssText = `
+                        color: ${index === 0 ? '#fde047' : entry.isBot ? '#cbd5e1' : '#38bdf8'};
+                        font-weight: ${index === 0 || !entry.isBot ? '700' : '500'};
+                    `;
+                    leadersWrap.appendChild(chip);
+                });
+            }
+            el.appendChild(leadersWrap);
+
+            const toggleBtn = document.createElement('button');
+            toggleBtn.type = 'button';
+            toggleBtn.dataset.ffaLeaderboardToggle = '';
+            toggleBtn.textContent = this.scoreboardOpen
+                ? `Hide Leaderboard [${CONQUEST_SCOREBOARD_KEY}]`
+                : `Leaderboard [${CONQUEST_SCOREBOARD_KEY}]`;
+            toggleBtn.style.cssText = `
+                pointer-events: auto; cursor: pointer;
+                padding: 2px 7px; border-radius: 3px;
+                background: rgba(30, 41, 59, 0.9); color: #f8fafc;
+                border: 1px solid rgba(148, 163, 184, 0.4);
+                font: inherit; font-size: 9px; font-weight: 600;
+            `;
+            toggleBtn.addEventListener('click', () => {
+                this.setScoreboardOpen(!this.scoreboardOpen);
+            });
+            el.appendChild(toggleBtn);
+            return;
+        }
 
         const fedBox = document.createElement('div');
         fedBox.style.cssText = 'display: flex; align-items: center; gap: 6px;';
@@ -509,6 +615,28 @@ export class ConquestHudController {
     private renderPilotStrip(snapshot: ConquestHudSnapshot): void {
         const el = this.pilotStripEl!;
         el.replaceChildren();
+
+        if (snapshot.ruleset === 'ffa') {
+            const systemTag = document.createElement('span');
+            systemTag.textContent = snapshot.currentSystemLabel.toUpperCase();
+            systemTag.style.cssText = 'font-weight: 700; color: #38bdf8;';
+
+            const stats = document.createElement('span');
+            stats.textContent = `T${snapshot.pilotTier} · ${snapshot.pilotKills} Kills · Bounty ${formatCompactCredits(snapshot.pilotBounty)} cr · Cargo ${snapshot.pilotCargoUsed}/${snapshot.pilotCargoCapacity}t`;
+
+            const insurance = document.createElement('span');
+            insurance.dataset.hullInsurance = snapshot.hullInsured ? 'insured' : 'uninsured';
+            insurance.textContent = snapshot.hullInsured ? 'HULL INSURED' : 'UNINSURED';
+            insurance.style.cssText = `
+                padding: 1px 6px; border-radius: 3px; font-weight: 700; font-size: 9px;
+                background: ${snapshot.hullInsured ? 'rgba(34, 197, 94, 0.18)' : 'rgba(239, 68, 68, 0.18)'};
+                border: 1px solid ${snapshot.hullInsured ? 'rgba(74, 222, 128, 0.55)' : 'rgba(248, 113, 113, 0.55)'};
+                color: ${snapshot.hullInsured ? '#4ade80' : '#fca5a5'};
+            `;
+
+            el.append(systemTag, stats, insurance);
+            return;
+        }
 
         const factionBadge = document.createElement('span');
         factionBadge.textContent = snapshot.playerFaction === 'federation' ? 'FEDERATION' : 'AURORAN';
@@ -628,7 +756,9 @@ export class ConquestHudController {
         const header = document.createElement('div');
         header.style.cssText = 'display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700;';
         const title = document.createElement('span');
-        title.textContent = `GALACTIC CONQUEST — MATCH #${snapshot.matchNumber} (TARGET ${snapshot.targetScore})`;
+        title.textContent = snapshot.ruleset === 'ffa'
+            ? `FFA ARENA LEADERBOARD — ROUND #${snapshot.matchNumber}`
+            : `GALACTIC CONQUEST — MATCH #${snapshot.matchNumber} (TARGET ${snapshot.targetScore})`;
         const closeBtn = document.createElement('button');
         closeBtn.type = 'button';
         closeBtn.textContent = 'Close';
@@ -637,6 +767,58 @@ export class ConquestHudController {
             this.setScoreboardOpen(false);
         });
         header.append(title, closeBtn);
+
+        if (snapshot.ruleset === 'ffa') {
+            const table = document.createElement('div');
+            table.style.cssText = 'display: flex; flex-direction: column; gap: 3px; font-size: 10px;';
+
+            const headRow = document.createElement('div');
+            headRow.style.cssText = `
+                display: grid; grid-template-columns: 28px 1.6fr 48px 48px 88px 72px;
+                gap: 6px; padding: 3px 6px; color: #94a3b8; font-weight: 700;
+                border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+            `;
+            for (const col of ['#', 'Pilot / Bot', 'Tier', 'Kills', 'Bounty', 'System']) {
+                const cell = document.createElement('span');
+                cell.textContent = col;
+                headRow.appendChild(cell);
+            }
+            table.appendChild(headRow);
+
+            if (snapshot.ffaLeaderboard.length === 0) {
+                const empty = document.createElement('div');
+                empty.textContent = 'No contenders deployed yet.';
+                empty.style.cssText = 'color: #64748b; padding: 6px;';
+                table.appendChild(empty);
+            } else {
+                snapshot.ffaLeaderboard.slice(0, 12).forEach((entry, idx) => {
+                    const row = document.createElement('div');
+                    row.style.cssText = `
+                        display: grid; grid-template-columns: 28px 1.6fr 48px 48px 88px 72px;
+                        gap: 6px; padding: 3px 6px; border-radius: 3px;
+                        background: ${entry.isBot ? 'rgba(15, 23, 42, 0.7)' : 'rgba(14, 116, 144, 0.25)'};
+                        color: ${entry.isBot ? '#e2e8f0' : '#bae6fd'};
+                    `;
+                    const sysName = CONQUEST_SYSTEM_LABELS[entry.systemId] ?? entry.systemId;
+                    const cells = [
+                        `#${idx + 1}`,
+                        `${entry.isBot ? '' : '★ '}${entry.name}`,
+                        `T${entry.tier + 1}`,
+                        String(entry.kills),
+                        `${formatCompactCredits(entry.bountyEarned)} cr`,
+                        sysName,
+                    ];
+                    for (const text of cells) {
+                        const cell = document.createElement('span');
+                        cell.textContent = text;
+                        row.appendChild(cell);
+                    }
+                    table.appendChild(row);
+                });
+            }
+            el.append(header, table);
+            return;
+        }
 
         const columns = document.createElement('div');
         columns.style.cssText = 'display: grid; grid-template-columns: 1fr 1fr; gap: 12px;';
@@ -703,8 +885,9 @@ const ConquestHudUpdateSystem = new System({
         TimeResource,
         Optional(SystemIdResource),
         Optional(StatusBarResource),
+        Optional(GameDataResource),
     ] as const,
-    step(_singleton, hud, entities, time, systemId, statusBar) {
+    step(_singleton, hud, entities, time, systemId, statusBar, gameData) {
         const lastScan = lastConquestHudScanAt.get(hud) ?? -Infinity;
         if (time.time - lastScan >= 0 && time.time - lastScan < 100) {
             return;
@@ -719,18 +902,26 @@ const ConquestHudUpdateSystem = new System({
 
         let playerState: PlayerState | undefined;
         let shipId: string | undefined;
+        let outfits: OutfitsState | undefined;
         for (const entity of entities.values()) {
             if (entity.components.has(PlayerShipSelector)) {
                 playerState = entity.components.get(PlayerStateComponent);
                 shipId = entity.components.get(ShipComponent)?.id;
+                outfits = entity.components.get(OutfitsStateComponent);
                 break;
             }
         }
+        const hullInsured = Boolean(
+            outfits
+            && gameData
+            && findEscapePodOutfit(outfits, id => gameData.data.Outfit.getCached(id)),
+        );
         const snapshot = formatConquestHudSnapshot({
             worldState,
             playerState,
             currentSystemId: systemId ?? playerState?.currentSystem,
             shipId,
+            hullInsured,
             now: time.time,
         });
         hud.update(snapshot, statusBar?.width ?? 0, time.time);

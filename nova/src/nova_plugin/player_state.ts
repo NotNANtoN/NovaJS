@@ -320,10 +320,11 @@ const PlayerStateFields = t.intersection([
          */
         wingId: t.string,
         /**
-         * Selected server realm / game mode ('story' | 'conquest').
+         * Selected server realm / game mode ('story' | 'ffa' | 'conquest').
          */
         gameMode: t.union([
             t.literal('story'),
+            t.literal('ffa'),
             t.literal('conquest'),
         ]),
         /**
@@ -535,7 +536,7 @@ export interface PilotDirectoryEntry {
     credits: number;
     savedAt?: number;
     isOnline: boolean;
-    gameMode?: 'story' | 'conquest';
+    gameMode?: 'story' | 'ffa' | 'conquest';
     wingId?: string;
 }
 
@@ -550,7 +551,17 @@ export interface PlayerStorePort {
     ): number | void;
         /** Rebase only over intervening combat writes, preserving their balances. */
         saveFlightState?(token: string, state: PersistentPlayerState, expectedRevision?: number): Promise<number | void>;
-    startNewPilot?(token: string, metadata: Pick<PlayerState, 'pilotName' | 'shipName' | 'gender'>): Promise<void>;
+    startNewPilot?(
+        token: string,
+        metadata: Pick<PlayerState, 'pilotName' | 'shipName' | 'gender'> & Partial<Pick<PlayerState, 'gameMode' | 'conquestFaction'>>,
+    ): Promise<void>;
+    startingState?(): Promise<PersistentPlayerState>;
+    listAllPlayers?(): Promise<Array<{ token: string; state: StoredPlayerRecord }>>;
+    resetPilotForRound?(
+        token: string,
+        state: PersistentPlayerState,
+        balance: CombatResources,
+    ): Promise<number>;
     get(token: string): Promise<StoredPlayerRecord | undefined>;
     getOrCreate(token: string): Promise<PersistentPlayerState>;
     /**

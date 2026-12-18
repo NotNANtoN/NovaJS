@@ -227,12 +227,13 @@ describe('start menu rollover state', () => {
 });
 
 describe('start menu game modes', () => {
-    it('offers only Story & Co-op Universe and Galactic Conquest', () => {
-        expect(GAME_MODE_OPTIONS.map(o => o.id)).toEqual(['story', 'conquest']);
+    it('offers Story & Co-op Universe, FFA Arena, and Galactic Conquest', () => {
+        expect(GAME_MODE_OPTIONS.map(o => o.id)).toEqual(['story', 'ffa', 'conquest']);
     });
 
     it('normalizes legacy or unknown game modes to story', () => {
         expect(normalizeGameMode('story')).toBe('story');
+        expect(normalizeGameMode('ffa')).toBe('ffa');
         expect(normalizeGameMode('conquest')).toBe('conquest');
         expect(normalizeGameMode('sandbox')).toBe('story');
         expect(normalizeGameMode(undefined)).toBe('story');

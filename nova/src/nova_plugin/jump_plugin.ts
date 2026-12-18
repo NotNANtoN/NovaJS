@@ -25,7 +25,7 @@ import {
     AURORAN_GOVT, CONQUEST_AURORA_SYSTEM, CONQUEST_CORRIDOR_LINKS,
     CONQUEST_FRONTIER_SYSTEM, CONQUEST_SOL_SYSTEM, CONQUEST_SYSTEM_POSITIONS,
     ConquestBotComponent, ConquestBotTransferQueueResource,
-    enqueueConquestBotTransfer, conquestLinksFor, isConquestMode,
+    enqueueConquestBotTransfer, conquestLinksFor, isArenaMode,
     isConquestPocketSystem, playerConquestFaction,
 } from "./conquest_config";
 import { ConquestMatchControllerResource } from "./conquest_match";
@@ -479,7 +479,7 @@ const PlayerJumpControl = new System({
             emit(SoundEvent, { id: 'nova:153' });
         };
 
-        const conquest = isConquestMode(playerState);
+        const conquest = isArenaMode(playerState);
         let nextSystem = jumpRoute.route[0];
         if (!nextSystem && conquest) {
             const quickTarget = conquestQuickJumpDestination(
@@ -578,7 +578,7 @@ const JumpBrakeControlSystem = new System({
         let direction: Vector | undefined;
         if (gameData) {
             const { coords } = resolveJumpSystemCoords(
-                state.from, state.to, gameData.data.System, isConquestMode(playerState) || Boolean(conquestBot));
+                state.from, state.to, gameData.data.System, isArenaMode(playerState) || Boolean(conquestBot));
             if (coords && coords.delta.lengthSquared > 0) direction = coords.delta.normalize();
         }
         applyJumpBrakingControls(movement, physics.maxVelocity, direction, physics.movementType);
@@ -598,7 +598,7 @@ export const JumpLifecycleSystem = new System({
             cancelJumpFlight(entity, movement, physics);
             return;
         }
-        const conquest = isConquestMode(playerState);
+        const conquest = isArenaMode(playerState);
         const { source, destination, coords } = resolveJumpSystemCoords(
             state.from, state.to, gameData.data.System, conquest);
         if (routeChangeCancelsJump(state, route.route, gameData.data.System)) {
@@ -738,6 +738,7 @@ export const NpcJumpLifecycleSystem = new System({
                             to: state.to,
                             departurePosition,
                             matchGeneration: matchController?.getMatchGeneration(),
+                            botResetGeneration: matchController?.getBotResetGeneration(),
                             botState: { ...conquestBot, mode: conquestBot.mode === 'retreat' ? 'retreat' : 'attack' },
                         }, transferQueue);
                     } else {

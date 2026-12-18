@@ -69,7 +69,8 @@ import {
     BoardingOutcomeComponent,
 } from "../nova_plugin/boarding_plugin";
 import { EscortOrderNoticeComponent, HiredEscortComponent } from "../nova_plugin/escort_plugin";
-import { ConquestBotComponent } from "../nova_plugin/conquest_config";
+import { ConquestBotComponent, isFfaMode } from "../nova_plugin/conquest_config";
+import { RealmModeResource } from "../nova_plugin/realm";
 import { targetLabel, TargetLabelPieces } from "./target_label";
 
 
@@ -907,6 +908,8 @@ const PlanetTargetInfoQuery = new Query([
     Optional(AnimationGraphicComponent),
 ] as const);
 
+const FFA_TARGET_GOVERNMENT = { name: 'FFA', targetName: 'FFA' } as const;
+
 const DrawStatusBarTarget = new System({
     name: 'DrawStatusBarTarget',
     args: [
@@ -916,20 +919,27 @@ const DrawStatusBarTarget = new System({
         GovernmentRelationResource,
         PlayerShipSelector,
         Optional(PlanetTargetComponent),
+        Optional(RealmModeResource),
+        Optional(PlayerStateComponent),
     ] as const,
-    step(statusBar, { target }, runQuery, governments, _playerShip, planetTarget) {
+    step(statusBar, { target }, runQuery, governments, _playerShip, planetTarget, realmMode, localPlayerState) {
         if (target) {
             const result = runQuery(TargetQuery, target)[0];
             if (result) {
                 const [shipData, shield, armor, shipGraphic, government, disabled, playerState, conquestBot] = result;
-                const governmentData = government
-                    ? governments.getCached(government.id)
-                    : undefined;
+                const inFfa = realmMode === 'ffa' || isFfaMode(localPlayerState);
+                const governmentData = inFfa
+                    ? FFA_TARGET_GOVERNMENT
+                    : government
+                        ? governments.getCached(government.id)
+                        : undefined;
                 const isPlayer = Boolean(playerState);
                 const subtitle = playerState?.pilotName
-                    ? playerState.pilotName
+                    ? (inFfa ? `${playerState.pilotName} [FFA]` : playerState.pilotName)
                     : conquestBot?.callsign
-                        ? `${conquestBot.callsign} • Tier ${conquestBot.tier + 1}`
+                        ? (inFfa
+                            ? `${conquestBot.callsign} • T${conquestBot.tier + 1} ${(conquestBot.personality ?? 'raider').toUpperCase()}`
+                            : `${conquestBot.callsign} • Tier ${conquestBot.tier + 1}`)
                         : shipData.subtitle;
                 statusBar.drawTarget(
                     targetLabel(

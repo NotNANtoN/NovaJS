@@ -14,7 +14,7 @@ import { TargetComponent } from "../nova_plugin/target_component";
 import { AsteroidComponent } from "../nova_plugin/asteroid_plugin";
 import { DisabledComponent } from "../nova_plugin/disabled_plugin";
 import { GovtComponent } from "../nova_plugin/npc_components";
-import { ConquestBotComponent, isConquestMode, playerConquestFaction } from "../nova_plugin/conquest_config";
+import { ConquestBotComponent, isConquestMode, isFfaMode, playerConquestFaction } from "../nova_plugin/conquest_config";
 import { PlayerStateComponent } from "../nova_plugin/player_state";
 import { areWingmates } from "../nova_plugin/wing";
 import { HiredEscortComponent } from "../nova_plugin/escort_plugin";
@@ -457,7 +457,8 @@ const DrawTargetCornersSystem = new System({
         const targetComponents = runQuery(TargetEntityQuery, target)[0];
         if (targetComponents) {
             const [disabled, targetGovt, targetLock, targetPlayer, targetEscort, conquestBot, asteroid, shield, armor] = targetComponents;
-            const isWingmate = areWingmates(playerState, targetPlayer);
+            const inFfa = isFfaMode(playerState);
+            const isWingmate = !inFfa && areWingmates(playerState, targetPlayer);
             if (asteroid) {
                 targetCorners.setStyle("neutral");
                 callsign = undefined;
@@ -473,14 +474,19 @@ const DrawTargetCornersSystem = new System({
                     showHealth = true;
                 }
                 if (conquestBot) {
-                    const roleTag = conquestBot.garrison
-                        ? 'FLEET'
-                        : conquestBot.mode === 'gather'
-                            ? 'MINER'
-                            : conquestBot.squadId
-                                ? 'SQUAD'
-                                : 'RAIDER';
-                    callsign = `${conquestBot.callsign} [T${conquestBot.tier + 1} ${roleTag}]`;
+                    if (inFfa) {
+                        const ffaTag = (conquestBot.personality ?? 'raider').toUpperCase();
+                        callsign = `${conquestBot.callsign} [T${conquestBot.tier + 1} ${ffaTag}]`;
+                    } else {
+                        const roleTag = conquestBot.garrison
+                            ? 'FLEET'
+                            : conquestBot.mode === 'gather'
+                                ? 'MINER'
+                                : conquestBot.squadId
+                                    ? 'SQUAD'
+                                    : 'RAIDER';
+                        callsign = `${conquestBot.callsign} [T${conquestBot.tier + 1} ${roleTag}]`;
+                    }
                 }
                 if (disabled) {
                     targetCorners.setStyle("disabled");
@@ -492,13 +498,19 @@ const DrawTargetCornersSystem = new System({
                 } else if (targetLock?.target === playerUuid) {
                     targetCorners.setStyle("hostile");
                     if (targetPlayer?.pilotName) {
-                        callsign = `HOSTILE CMDR ${targetPlayer.pilotName}`;
+                        callsign = inFfa
+                            ? `HOSTILE CMDR ${targetPlayer.pilotName} [FFA]`
+                            : `HOSTILE CMDR ${targetPlayer.pilotName}`;
                     }
                 } else if (targetEscort && targetEscort.ownerUuid === playerUuid) {
                     targetCorners.setStyle("escort");
                     callsign = `ESCORT`;
                 } else if (targetPlayer) {
-                    if (isConquestMode(playerState)) {
+                    if (inFfa) {
+                        const pilotLabel = targetPlayer.pilotName || 'PILOT';
+                        targetCorners.setStyle("player");
+                        callsign = `CMDR ${pilotLabel} [FFA]`;
+                    } else if (isConquestMode(playerState)) {
                         const myFaction = playerConquestFaction(playerState);
                         const targetFaction = playerConquestFaction(targetPlayer);
                         const tag = targetFaction === 129 ? 'AUR' : 'FED';
@@ -512,11 +524,17 @@ const DrawTargetCornersSystem = new System({
                         targetCorners.setStyle("player");
                         callsign = targetPlayer.pilotName ? `CMDR ${targetPlayer.pilotName}` : `TRANSPONDER: ONLINE`;
                     }
+                } else if (conquestBot && inFfa) {
+                    const dx = targetGraphic.container.position.x - playerMovement.position.x;
+                    const dy = targetGraphic.container.position.y - playerMovement.position.y;
+                    targetCorners.setStyle(Math.hypot(dx, dy) <= 1100 ? "hostile" : "neutral");
                 } else if (conquestBot && isConquestMode(playerState)) {
                     const myFaction = playerConquestFaction(playerState);
                     targetCorners.setStyle(
                         conquestBot.factionGovt === myFaction ? "friendly" : "hostile",
                     );
+                } else if (inFfa) {
+                    targetCorners.setStyle("neutral");
                 } else if (targetGovt && playerGovt && govts) {
                     const targetGovtData = govts.getCached(targetGovt.id);
                     const playerGovtData = govts.getCached(playerGovt.id);

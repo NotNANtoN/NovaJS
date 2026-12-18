@@ -37,6 +37,7 @@ import {
 } from './server_reconciliation';
 import {
     conquestFactionFromGovt,
+    isArenaMode,
     isConquestMode,
     playerConquestFaction,
 } from './conquest_config';
@@ -257,17 +258,25 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
         authority && remoteRevision !== undefined && remoteRevision < authority.balance.revision,
     );
     const conquestAuthoritative = Boolean(
-        authority && (isConquestMode(authority.state) || isConquestMode(local) || isConquestMode(remote)),
+        authority && (isArenaMode(authority.state) || isArenaMode(local) || isArenaMode(remote)),
     );
     const serverHasNewerHolds = Boolean(
         authority && authority.holdsRevision >= 0
         && (remoteRevision === undefined || remoteRevision < authority.holdsRevision),
     );
+    const serverHasRoundReset = Boolean(
+        authority && authority.roundResetRevision !== undefined
+        && (remoteRevision === undefined || remoteRevision < authority.roundResetRevision),
+    );
     const reconciliation = context.world?.resources.get(ServerReconciliationResource)
         ?? authority?.ledger.reconciliation;
     let authoritativeHolds: CargoHold[] | undefined;
     let authoritativeCargoCapacity: number | undefined;
-    if (conquestAuthoritative) {
+    if (serverHasRoundReset) {
+        authoritativeHolds = cloneCargoHolds(authority!.state.holds);
+        authoritativeCargoCapacity = authority!.state.cargoCapacity;
+        reconciliation?.requestPlayerStateEcho(context.owner);
+    } else if (conquestAuthoritative) {
         authoritativeHolds = mergeConquestAuthoritativeHolds(authority!.state.holds, remote.holds);
         authoritativeCargoCapacity = authority!.state.cargoCapacity;
         if (
@@ -285,7 +294,11 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     return mergeServerMissionProgress(local, withState(remote, {
         fuel,
         shipId: authority?.balance.shipId ?? local.shipId,
-        ...(serverHasNewerRevision ? { credits: authority!.state.credits } : {}),
+        ...(serverHasNewerRevision || serverHasRoundReset ? { credits: authority!.state.credits } : {}),
+        ...(serverHasRoundReset ? {
+            kills: authority!.state.kills ?? 0,
+            activeMissions: [],
+        } : {}),
         ...(authoritativeHolds !== undefined ? { holds: authoritativeHolds } : {}),
         ...(authoritativeCargoCapacity !== undefined ? { cargoCapacity: authoritativeCargoCapacity } : {}),
         combatResources: authority?.state.combatResources ?? local.combatResources,
@@ -312,6 +325,8 @@ export class CombatAuthority {
     storeRevision?: number;
     /** Revision of the last server-authoritative cargo holds write, or -1 if none. */
     holdsRevision = -1;
+    /** Revision of an admin full-round wipe; overrides stale client state until acknowledged. */
+    roundResetRevision?: number;
     readonly receipts = new Map<string, CombatShopResult>();
     landed?: string;
     shield?: number;
@@ -369,13 +384,17 @@ export class CombatAuthority {
             // A newer receipt also owns its credit debit. Do not attach its
             // revision to an old wallet and later persist that wallet as fresh.
             state.credits = this.state.credits;
-            if (this.holdsRevision > projectedRev || isConquestMode(this.state)) {
+            if (this.roundResetRevision !== undefined && projectedRev < this.roundResetRevision) {
+                state.kills = this.state.kills ?? 0;
+                state.activeMissions = [];
+            }
+            if (this.holdsRevision > projectedRev || isArenaMode(this.state)) {
                 state.holds = cloneCargoHolds(this.state.holds);
             }
-        } else if (isConquestMode(this.state) && !cargoHoldsEqual(state.holds, this.state.holds)) {
+        } else if (isArenaMode(this.state) && !cargoHoldsEqual(state.holds, this.state.holds)) {
             state.holds = cloneCargoHolds(this.state.holds);
         }
-        if (isConquestMode(this.state) && state.cargoCapacity !== this.state.cargoCapacity) {
+        if (isArenaMode(this.state) && state.cargoCapacity !== this.state.cargoCapacity) {
             state.cargoCapacity = this.state.cargoCapacity;
         }
         const outfits = entity.components.get(OutfitsStateComponent);
@@ -421,7 +440,7 @@ export class CombatAuthority {
                 }
             }
         }
-        const conquest = isConquestMode(this.state) || isConquestMode(state);
+        const conquest = isArenaMode(this.state) || isArenaMode(state);
         const preservedHolds = conquest ? cloneCargoHolds(this.state.holds) : undefined;
         let preservedCargoCapacity = conquest ? this.state.cargoCapacity : undefined;
         if (conquest) {
@@ -700,15 +719,15 @@ export class CombatLedger {
                     }
                 }
             }
-            if (loadedOutfits.size > 0 && isConquestMode(state)) {
+            if (loadedOutfits.size > 0 && isArenaMode(state)) {
                 state.cargoCapacity = await this.loadCargoCapacity(
                     hull,
                     [...loadedOutfits.entries()].map(([id, v]) => [id, v.count] as const),
                 );
-            } else if (isConquestMode(state)) {
+            } else if (isArenaMode(state)) {
                 state.cargoCapacity = await this.loadCargoCapacity(hull, Object.entries(hull.outfits));
             }
-        } else if (isConquestMode(state)) {
+        } else if (isArenaMode(state)) {
             state.cargoCapacity = await this.loadCargoCapacity(hull, Object.entries(hull.outfits));
         }
         const balance: CombatResources = saved && CombatResourcesCodec.is(saved)
@@ -718,14 +737,17 @@ export class CombatLedger {
             if (balance.ammo[id] === undefined) balance.ammo[id] = saved ? 0 : Math.max(0, Math.floor(stock.get(id)?.count ?? 0));
         }
         const authority = new CombatAuthority(this, token, balance, toPersistentPlayerState(state) as PlayerState);
-        if (isConquestMode(state) || state.holds.length > 0) {
+        if (isArenaMode(state) || state.holds.length > 0) {
             authority.holdsRevision = balance.revision + 1;
         }
         this.records.set(token, authority);
         authority.commit();
         return authority;
     }
-    async startNewPilot(token: string, metadata: Pick<PlayerState, 'pilotName' | 'shipName' | 'gender'>): Promise<void> {
+    async startNewPilot(
+        token: string,
+        metadata: Pick<PlayerState, 'pilotName' | 'shipName' | 'gender'> & Partial<Pick<PlayerState, 'gameMode' | 'conquestFaction'>>,
+    ): Promise<void> {
         assert(this.store.startNewPilot, 'Pilot replacement unavailable');
         const old = await this.get(token);
         old.retired = true;
@@ -775,10 +797,10 @@ export class CombatLedger {
             const result: CombatShopResult = {
                 balance: copyCombatResources(authority.balance), credits: authority.state.credits,
                 landed: authority.landed ?? null, resolved,
-                ...(isConquestMode(authority.state) || authority.holdsRevision >= 0
+                ...(isArenaMode(authority.state) || authority.holdsRevision >= 0
                     ? { holds: cloneCargoHolds(authority.state.holds) }
                     : {}),
-                ...(isConquestMode(authority.state)
+                ...(isArenaMode(authority.state)
                     ? { cargoCapacity: authority.state.cargoCapacity }
                     : {}),
             };
@@ -847,7 +869,8 @@ export class CombatLedger {
             activeCrons: activeCronIds({ crons: sanitizedState.crons ?? [] }),
         }) : undefined;
 
-        const conquest = isConquestMode(authority.state) || isConquestMode(sanitizedState);
+        const conquest = isArenaMode(authority.state) || isArenaMode(sanitizedState);
+        const teamConquest = isConquestMode(authority.state) || isConquestMode(sanitizedState);
         let authCargoCapacity: number | undefined;
         if (conquest) {
             if ((request.action === 'ship' || request.action === 'grant') && shipItem) {
@@ -921,12 +944,14 @@ export class CombatLedger {
                 delete authority.ionization;
 
                 if (conquest) {
-                    // Base Conquest landing payout on the server-authoritative wallet
+                    // Base Arena landing payout on the server-authoritative wallet
                     // so server-awarded kill bounties or capture bonuses are never lost.
                     credits = authority.state.credits;
-                    const faction = conquestFactionFromGovt(
-                        playerConquestFaction(sanitizedState, authority.balance.shipId),
-                    );
+                    const faction = teamConquest
+                        ? conquestFactionFromGovt(
+                            playerConquestFaction(sanitizedState, authority.balance.shipId),
+                        )
+                        : 'federation';
                     const evalResult = evaluateConquestLandingAutoSell({
                         holds: authority.state.holds,
                         landedPlanetId: planet.id,
@@ -937,7 +962,7 @@ export class CombatLedger {
                     credits += evalResult.report.totalCredits;
                     sanitizedState.holds = evalResult.remainingHolds;
                     authoritativeHoldsChanged = true;
-                    if (evalResult.report.totalTonsSold > 0) {
+                    if (teamConquest && evalResult.report.totalTonsSold > 0) {
                         sanitizedState.credits = credits;
                         const completedContracts = advanceConquestContracts(
                             sanitizedState,
@@ -987,7 +1012,7 @@ export class CombatLedger {
                 assert(credits >= price, 'Insufficient credits');
                 credits -= price;
                 authority.balance.shipId = shipItem.id;
-                const isVellosOrConquest = sanitizedState.gameMode === 'conquest'
+                const isVellosOrConquest = isArenaMode(sanitizedState)
                     || ['nova:173', 'nova:174', 'nova:175'].includes(shipItem.id);
                 authority.balance.fuel = isVellosOrConquest
                     ? Math.max(0, shipItem.fuelCapacity) : clampFuel(authority.balance.fuel, shipItem.fuelCapacity);

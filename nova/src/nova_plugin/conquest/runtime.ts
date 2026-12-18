@@ -120,6 +120,7 @@ export interface ConquestRuntimeState {
     nextRivalRaidWaveAt?: number;
     matchStartedAt?: number;
     lastMatchGeneration?: number;
+    lastBotResetGeneration?: number;
     lastEnemySeenByBot: Map<string, number>;
     miningCreditAccumByBot: Map<string, number>;
     friendlyFireByPair: Map<string, FriendlyFireAccumulator>;
@@ -150,6 +151,7 @@ export function resetConquestRuntimeState(runtime?: ConquestRuntimeState): void 
     runtime.nextRivalRaidWaveAt = undefined;
     runtime.matchStartedAt = undefined;
     runtime.lastMatchGeneration = undefined;
+    runtime.lastBotResetGeneration = undefined;
     runtime.lastEnemySeenByBot.clear();
     runtime.miningCreditAccumByBot.clear();
     runtime.friendlyFireByPair.clear();

@@ -75,4 +75,82 @@ describe('debug menu DOM', () => {
             menu?.dispose();
         }
     });
+
+    it('renders Arena Admin controls with Reset Bots and 2-click inline confirmed Start New Round (Full Wipe)', async () => {
+        const posted: Array<Record<string, unknown>> = [];
+        const prevFetch = globalThis.fetch;
+        (globalThis as { fetch?: typeof fetch }).fetch = (async (_url: string, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+            posted.push(body);
+            return {
+                ok: true,
+                status: 200,
+                text: async () => '',
+                json: async () => ({
+                    ok: true,
+                    realm: body.realm,
+                    matchNumber: 2,
+                    botResetGeneration: 1,
+                    pilotsReset: 3,
+                    message: `ok:${body.action}:${body.realm}`,
+                }),
+            } as Response;
+        }) as typeof fetch;
+
+        const menu = await installDebugMenu(host(), 'pilot',
+            (async () => ({ ok: true, status: 200 })) as any);
+        expect(menu).toBeDefined();
+        try {
+            const button = dom.body.find(el => el.tagName === 'BUTTON' && el.textContent === 'DEBUG')!;
+            button.dispatch('click');
+            const panel = dom.body.find(el => el.attributes.get('role') === 'dialog')!;
+            expect(panel.find(el => el.tagName === 'H3' && el.textContent === 'Arena Admin')).toBeDefined();
+
+            const resetBotsBtn = panel.querySelector('[data-arena-reset-bots]')!;
+            const wipeBtn = panel.querySelector('[data-arena-start-new-round]')!;
+            const realmSelect = panel.querySelector('[data-arena-admin-realm]')!;
+            expect(resetBotsBtn.textContent).toBe('Reset Bots');
+            expect(wipeBtn.textContent).toBe('Start New Round (Full Wipe)');
+
+            // First click on wipe arms confirmation WITHOUT firing a server call
+            wipeBtn.dispatch('click');
+            expect(wipeBtn.dataset.confirmArmed).toBe('true');
+            expect(wipeBtn.textContent).toContain('Click again to confirm full wipe');
+            expect(posted.length).toBe(0);
+
+            // Changing realm disarms the wipe confirmation safely
+            realmSelect.value = 'conquest';
+            realmSelect.dispatch('change');
+            expect(wipeBtn.dataset.confirmArmed).toBe('false');
+            expect(wipeBtn.textContent).toBe('Start New Round (Full Wipe)');
+
+            // Reset Bots sends resetArenaBots for selected realm
+            resetBotsBtn.dispatch('click');
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(posted.length).toBe(1);
+            expect(posted[0]).toEqual(jasmine.objectContaining({
+                action: 'resetArenaBots',
+                realm: 'conquest',
+                token: 'secret-token',
+            }));
+
+            // Two clicks on wipe sends startNewRound for selected realm
+            realmSelect.value = 'ffa';
+            realmSelect.dispatch('change');
+            wipeBtn.dispatch('click');
+            expect(wipeBtn.dataset.confirmArmed).toBe('true');
+            wipeBtn.dispatch('click');
+            await new Promise(resolve => setTimeout(resolve, 10));
+            expect(posted.length).toBe(2);
+            expect(posted[1]).toEqual(jasmine.objectContaining({
+                action: 'startNewRound',
+                realm: 'ffa',
+                token: 'secret-token',
+            }));
+            expect(wipeBtn.dataset.confirmArmed).toBe('false');
+        } finally {
+            menu?.dispose();
+            globalThis.fetch = prevFetch;
+        }
+    });
 });

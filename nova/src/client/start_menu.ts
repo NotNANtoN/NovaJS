@@ -7,7 +7,10 @@ import {
     PlayerState,
     PlayerSnapshotSummary,
 } from '../nova_plugin/player_state';
-import { ensureConquestPocketState } from '../nova_plugin/conquest_config';
+import {
+    CONQUEST_STARTING_SHIP_ID,
+    ensureConquestPocketState,
+} from '../nova_plugin/conquest_config';
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { artworkUrl } from './artwork_url';
@@ -425,6 +428,7 @@ export class StartMenu {
         });
         const slots: Record<NovaGameMode, RealmPilotSlot> = {
             story: emptySlot(),
+            ffa: emptySlot(),
             conquest: emptySlot(),
         };
         let needsInitialRealmSync = false;
@@ -511,6 +515,13 @@ export class StartMenu {
                         previousFaction !== undefined
                             && previousFaction !== this.selectedConquestFaction,
                     );
+                } else if (launchRealm === 'ffa') {
+                    state.gameMode = 'ffa';
+                    delete state.conquestFaction;
+                    if (!continued) {
+                        state.shipId = CONQUEST_STARTING_SHIP_ID;
+                    }
+                    ensureConquestPocketState(state, !continued);
                 } else {
                     state.gameMode = 'story';
                 }
@@ -605,6 +616,10 @@ export class StartMenu {
                         state.gameMode = targetRealm;
                         if (targetRealm === 'conquest') {
                             state.conquestFaction = this.selectedConquestFaction;
+                            ensureConquestPocketState(state, true);
+                        } else if (targetRealm === 'ffa') {
+                            delete state.conquestFaction;
+                            state.shipId = CONQUEST_STARTING_SHIP_ID;
                             ensureConquestPocketState(state, true);
                         }
                         slot.current = state;

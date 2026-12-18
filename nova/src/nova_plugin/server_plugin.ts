@@ -70,19 +70,41 @@ import {
 } from './conquest_match';
 import { ServerReconciliationResource } from './server_reconciliation';
 import {
+    ARENA_REALM_MODES,
+    ArenaRealmMode,
+    isArenaRealmMode,
     parseRealmRoomId,
     RealmGameMode,
     RealmModeResource,
     realmRoomId,
 } from './realm';
 export { parseRealmRoomId, RealmModeResource, realmRoomId } from './realm';
-export type { RealmGameMode } from './realm';
+export type { ArenaRealmMode, RealmGameMode } from './realm';
 
-/** Keep all 3 Conquest pocket rooms alive for 10 minutes after the last Conquest player leaves. */
+/** Keep all 3 Arena pocket rooms alive for 10 minutes after the last player leaves that realm. */
 export const CONQUEST_IDLE_SHUTDOWN_MS = 10 * 60 * 1000;
 export const ConquestIdleShutdownMsResource =
     new Resource<number>('ConquestIdleShutdownMsResource');
 const ServerCleanupResource = new Resource<() => void>('ServerPluginCleanup');
+
+export interface ArenaRealmControllerHandle {
+    readonly realm: ArenaRealmMode;
+    readonly controller: ConquestMatchController;
+    readonly transferQueue: ConquestBotTransferQueue;
+    resetBots(now?: number, alertMessage?: string): {
+        realm: ArenaRealmMode;
+        botResetGeneration: number;
+    };
+    resetMatch(now?: number, incrementMatchNumber?: boolean, alertMessage?: string): {
+        realm: ArenaRealmMode;
+        matchNumber: number;
+        matchGeneration: number;
+    };
+}
+
+export const ArenaRealmHandlesResource = new Resource<
+    Record<ArenaRealmMode, ArenaRealmControllerHandle>
+>('ArenaRealmHandlesResource');
 
 // Kept exported here for compatibility with code that used the original
 // server-plugin stub. The codec itself is browser-safe and lives with state.
@@ -552,27 +574,102 @@ export const ServerPlugin: Plugin = {
         const validSystems = new Set((await gameData.ids).System);
         const attachedRooms = new Set<string>();
         const roomLifecycleChains = new Map<string, Promise<void>>();
-        const conquestRoomCommunicators = new Map<string, ReturnType<typeof multiRoom.join>>();
-        const conquestRoomUpdaters = new Map<string, (forceAction?: 'spawn' | 'teardown') => void>();
-        let conquestIdleTimer: ReturnType<typeof setTimeout> | undefined;
-        let conquestUniverseActivated = false;
-
-        const serverConquestMatchController =
-            world.resources.get(ConquestMatchControllerResource)
-            ?? new ConquestMatchController();
-        ledger.conquestMatchController = serverConquestMatchController;
-        const serverConquestTransferQueue =
-            world.resources.get(ConquestBotTransferQueueResource)
-            ?? new ConquestBotTransferQueue();
         const serverReconciliation = ledger.reconciliation;
 
-        const isPersistentConquestRoom = (
+        interface ArenaRealmRuntime {
+            readonly realm: ArenaRealmMode;
+            readonly controller: ConquestMatchController;
+            readonly transferQueue: ConquestBotTransferQueue;
+            readonly roomCommunicators: Map<string, ReturnType<typeof multiRoom.join>>;
+            readonly roomUpdaters: Map<string, (forceAction?: 'spawn' | 'teardown') => void>;
+            idleTimer: ReturnType<typeof setTimeout> | undefined;
+            activated: boolean;
+        }
+
+        const createArenaRuntime = (realm: ArenaRealmMode): ArenaRealmRuntime => {
+            const controller = realm === 'conquest'
+                ? (world.resources.get(ConquestMatchControllerResource)
+                    ?? new ConquestMatchController({ ruleset: 'conquest' }))
+                : new ConquestMatchController({ ruleset: 'ffa' });
+            const transferQueue = realm === 'conquest'
+                ? (world.resources.get(ConquestBotTransferQueueResource)
+                    ?? new ConquestBotTransferQueue())
+                : new ConquestBotTransferQueue();
+            return {
+                realm,
+                controller,
+                transferQueue,
+                roomCommunicators: new Map(),
+                roomUpdaters: new Map(),
+                idleTimer: undefined,
+                activated: false,
+            };
+        };
+
+        const arenaRuntimes: Record<ArenaRealmMode, ArenaRealmRuntime> = {
+            conquest: createArenaRuntime('conquest'),
+            ffa: createArenaRuntime('ffa'),
+        };
+        ledger.conquestMatchController = arenaRuntimes.conquest.controller;
+
+        const arenaHandles: Record<ArenaRealmMode, ArenaRealmControllerHandle> = {
+            conquest: {
+                realm: 'conquest',
+                controller: arenaRuntimes.conquest.controller,
+                transferQueue: arenaRuntimes.conquest.transferQueue,
+                resetBots: (now = wallClockNow(), alertMessage?: string) => {
+                    arenaRuntimes.conquest.transferQueue.clear();
+                    arenaRuntimes.conquest.controller.resetBots(now, alertMessage);
+                    return {
+                        realm: 'conquest',
+                        botResetGeneration: arenaRuntimes.conquest.controller.getBotResetGeneration(),
+                    };
+                },
+                resetMatch: (now = wallClockNow(), incrementMatchNumber = true, alertMessage?: string) => {
+                    arenaRuntimes.conquest.transferQueue.clear();
+                    arenaRuntimes.conquest.controller.resetMatch(now, incrementMatchNumber, alertMessage);
+                    return {
+                        realm: 'conquest',
+                        matchNumber: arenaRuntimes.conquest.controller.getState().matchNumber,
+                        matchGeneration: arenaRuntimes.conquest.controller.getMatchGeneration(),
+                    };
+                },
+            },
+            ffa: {
+                realm: 'ffa',
+                controller: arenaRuntimes.ffa.controller,
+                transferQueue: arenaRuntimes.ffa.transferQueue,
+                resetBots: (now = wallClockNow(), alertMessage?: string) => {
+                    arenaRuntimes.ffa.transferQueue.clear();
+                    arenaRuntimes.ffa.controller.resetBots(now, alertMessage);
+                    return {
+                        realm: 'ffa',
+                        botResetGeneration: arenaRuntimes.ffa.controller.getBotResetGeneration(),
+                    };
+                },
+                resetMatch: (now = wallClockNow(), incrementMatchNumber = true, alertMessage?: string) => {
+                    arenaRuntimes.ffa.transferQueue.clear();
+                    arenaRuntimes.ffa.controller.resetMatch(now, incrementMatchNumber, alertMessage);
+                    return {
+                        realm: 'ffa',
+                        matchNumber: arenaRuntimes.ffa.controller.getState().matchNumber,
+                        matchGeneration: arenaRuntimes.ffa.controller.getMatchGeneration(),
+                    };
+                },
+            },
+        };
+        world.resources.set(ArenaRealmHandlesResource, arenaHandles);
+
+        const persistentArenaRealmFor = (
             systemId: string,
             realmMode?: RealmGameMode,
-        ): boolean => realmMode === 'conquest' && isConquestPocketSystem(systemId);
+        ): ArenaRealmMode | undefined =>
+            isArenaRealmMode(realmMode) && isConquestPocketSystem(systemId)
+                ? realmMode
+                : undefined;
 
-        const hasAnyConquestPeer = (): boolean => {
-            for (const roomComm of conquestRoomCommunicators.values()) {
+        const hasAnyArenaPeer = (runtime: ArenaRealmRuntime): boolean => {
+            for (const roomComm of runtime.roomCommunicators.values()) {
                 for (const peer of roomComm.peers.current.value) {
                     if (!roomComm.servers.value.has(peer)) {
                         return true;
@@ -582,33 +679,33 @@ export const ServerPlugin: Plugin = {
             return false;
         };
 
-        const cancelConquestIdleShutdown = (): void => {
-            if (conquestIdleTimer !== undefined) {
-                clearTimeout(conquestIdleTimer);
-                conquestIdleTimer = undefined;
+        const cancelArenaIdleShutdown = (runtime: ArenaRealmRuntime): void => {
+            if (runtime.idleTimer !== undefined) {
+                clearTimeout(runtime.idleTimer);
+                runtime.idleTimer = undefined;
             }
         };
 
-        const scheduleConquestIdleShutdown = (): void => {
-            if (conquestIdleTimer !== undefined || !conquestUniverseActivated) {
+        const scheduleArenaIdleShutdown = (runtime: ArenaRealmRuntime): void => {
+            if (runtime.idleTimer !== undefined || !runtime.activated) {
                 return;
             }
             const idleMs = world.resources.get(ConquestIdleShutdownMsResource)
                 ?? CONQUEST_IDLE_SHUTDOWN_MS;
-            conquestIdleTimer = setTimeout(() => {
-                conquestIdleTimer = undefined;
-                if (hasAnyConquestPeer()) {
+            runtime.idleTimer = setTimeout(() => {
+                runtime.idleTimer = undefined;
+                if (hasAnyArenaPeer(runtime)) {
                     return;
                 }
-                conquestUniverseActivated = false;
-                log.info('Conquest idle timeout expired with no active players; shutting down persistent Conquest rooms');
-                serverConquestTransferQueue.clear();
-                serverConquestMatchController.resetMatch(wallClockNow(), false);
-                for (const updater of conquestRoomUpdaters.values()) {
+                runtime.activated = false;
+                log.info(`${runtime.realm} idle timeout expired with no active players; shutting down persistent ${runtime.realm} rooms`);
+                runtime.transferQueue.clear();
+                runtime.controller.resetMatch(wallClockNow(), false);
+                for (const updater of runtime.roomUpdaters.values()) {
                     updater('teardown');
                 }
             }, Math.max(0, idleMs));
-            (conquestIdleTimer as { unref?: () => void }).unref?.();
+            (runtime.idleTimer as { unref?: () => void }).unref?.();
         };
 
         const closeSystemRoom = async (roomId: string): Promise<void> => {
@@ -634,40 +731,41 @@ export const ServerPlugin: Plugin = {
             realmMode?: RealmGameMode,
             initialForceSpawn = false,
         ) => {
-            const persistentConquest = isPersistentConquestRoom(systemId, realmMode);
+            const persistentRealm = persistentArenaRealmFor(systemId, realmMode);
+            const arenaRuntime = persistentRealm ? arenaRuntimes[persistentRealm] : undefined;
             if (attachedRooms.has(roomId)) {
-                if (initialForceSpawn && persistentConquest) {
-                    conquestRoomUpdaters.get(roomId)?.('spawn');
+                if (initialForceSpawn && arenaRuntime) {
+                    arenaRuntime.roomUpdaters.get(roomId)?.('spawn');
                 }
                 return;
             }
             attachedRooms.add(roomId);
             const systemRoom = multiRoom.join(roomId);
-            if (persistentConquest) {
-                conquestRoomCommunicators.set(roomId, systemRoom);
+            if (arenaRuntime) {
+                arenaRuntime.roomCommunicators.set(roomId, systemRoom);
             }
 
             const enqueueRoomUpdate = (forceAction?: 'spawn' | 'teardown') => {
                 const previous = roomLifecycleChains.get(roomId) ?? Promise.resolve();
                 const next = previous.then(async () => {
-                    if (persistentConquest) {
+                    if (arenaRuntime) {
                         if (forceAction === 'teardown') {
-                            if (!hasAnyConquestPeer()) {
+                            if (!hasAnyArenaPeer(arenaRuntime)) {
                                 await closeSystemRoom(roomId);
                             }
                             return;
                         }
-                        const anyConquestPeer = hasAnyConquestPeer();
-                        if (anyConquestPeer) {
-                            conquestUniverseActivated = true;
-                            cancelConquestIdleShutdown();
-                        } else if (conquestUniverseActivated) {
-                            scheduleConquestIdleShutdown();
+                        const anyArenaPeer = hasAnyArenaPeer(arenaRuntime);
+                        if (anyArenaPeer) {
+                            arenaRuntime.activated = true;
+                            cancelArenaIdleShutdown(arenaRuntime);
+                        } else if (arenaRuntime.activated) {
+                            scheduleArenaIdleShutdown(arenaRuntime);
                         }
 
                         const shouldKeepAlive = forceAction === 'spawn'
-                            || anyConquestPeer
-                            || conquestUniverseActivated;
+                            || anyArenaPeer
+                            || arenaRuntime.activated;
                         if (!shouldKeepAlive) {
                             await closeSystemRoom(roomId);
                             return;
@@ -681,23 +779,23 @@ export const ServerPlugin: Plugin = {
                             );
                             system.resources.set(
                                 ConquestMatchControllerResource,
-                                serverConquestMatchController,
+                                arenaRuntime.controller,
                             );
                             system.resources.set(
                                 ConquestBotTransferQueueResource,
-                                serverConquestTransferQueue,
+                                arenaRuntime.transferQueue,
                             );
                             system.resources.set(
                                 ServerReconciliationResource,
                                 serverReconciliation,
                             );
-                            system.resources.set(RealmModeResource, 'conquest');
+                            system.resources.set(RealmModeResource, arenaRuntime.realm);
 
-                            log.info(`Spawned persistent Conquest room: ${roomId}`);
+                            log.info(`Spawned persistent ${arenaRuntime.realm} room: ${roomId}`);
                             await system.addPlugin(multiplayer(systemRoom,
                                 message => `System ${roomId}: ${message}`));
                             await system.addPlugin(ServerSystemPlugin);
-                            if (!conquestUniverseActivated && !hasAnyConquestPeer()) {
+                            if (!arenaRuntime.activated && !hasAnyArenaPeer(arenaRuntime)) {
                                 await system.removeAllPlugins();
                                 return;
                             }
@@ -709,7 +807,7 @@ export const ServerPlugin: Plugin = {
                     }
 
                     const currentPeers = systemRoom.peers.current.value;
-                    // Delete non-Conquest systems that have no (non-server) peers.
+                    // Delete non-Arena systems that have no (non-server) peers.
                     const empty = [...currentPeers].every(v => systemRoom.servers.value.has(v));
                     if (empty) {
                         await closeSystemRoom(roomId);
@@ -724,11 +822,11 @@ export const ServerPlugin: Plugin = {
                             );
                             system.resources.set(
                                 ConquestMatchControllerResource,
-                                serverConquestMatchController,
+                                arenaRuntimes.conquest.controller,
                             );
                             system.resources.set(
                                 ConquestBotTransferQueueResource,
-                                serverConquestTransferQueue,
+                                arenaRuntimes.conquest.transferQueue,
                             );
                             system.resources.set(
                                 ServerReconciliationResource,
@@ -763,32 +861,35 @@ export const ServerPlugin: Plugin = {
                 roomLifecycleChains.set(roomId, next);
             };
 
-            if (persistentConquest) {
-                conquestRoomUpdaters.set(roomId, enqueueRoomUpdate);
+            if (arenaRuntime) {
+                arenaRuntime.roomUpdaters.set(roomId, enqueueRoomUpdate);
             }
 
             systemRoom.peers.current.subscribe(() => {
                 enqueueRoomUpdate();
             });
-            if (initialForceSpawn && persistentConquest) {
+            if (initialForceSpawn && arenaRuntime) {
                 enqueueRoomUpdate('spawn');
             }
         };
 
-        const ensureAllConquestRoomsAlive = () => {
-            conquestUniverseActivated = true;
-            cancelConquestIdleShutdown();
+        const ensureAllArenaRoomsAlive = (realm: ArenaRealmMode) => {
+            const runtime = arenaRuntimes[realm];
+            runtime.activated = true;
+            cancelArenaIdleShutdown(runtime);
             for (const sysId of CONQUEST_CORRIDOR_SYSTEMS) {
                 if (!validSystems.has(sysId)) {
                     continue;
                 }
-                const conquestRoomId = realmRoomId('conquest', sysId);
-                attachSystemRoom(conquestRoomId, sysId, 'conquest', true);
+                const targetRoomId = realmRoomId(realm, sysId);
+                attachSystemRoom(targetRoomId, sysId, realm, true);
             }
         };
 
         world.resources.set(ServerCleanupResource, () => {
-            cancelConquestIdleShutdown();
+            for (const realm of ARENA_REALM_MODES) {
+                cancelArenaIdleShutdown(arenaRuntimes[realm]);
+            }
         });
 
         multiRoom.roomJoined.subscribe(({ room, peer }) => {
@@ -800,8 +901,9 @@ export const ServerPlugin: Plugin = {
                 log.warn(`Ignoring room join from peer ${peer} for unknown system room "${room}" (parsed systemId="${parsed.systemId}")`);
                 return;
             }
-            if (isPersistentConquestRoom(parsed.systemId, parsed.gameMode)) {
-                ensureAllConquestRoomsAlive();
+            const persistentRealm = persistentArenaRealmFor(parsed.systemId, parsed.gameMode);
+            if (persistentRealm) {
+                ensureAllArenaRoomsAlive(persistentRealm);
                 return;
             }
             attachSystemRoom(room, parsed.systemId, parsed.gameMode);
@@ -810,5 +912,6 @@ export const ServerPlugin: Plugin = {
     remove(world) {
         world.resources.get(ServerCleanupResource)?.();
         world.resources.delete(ServerCleanupResource);
+        world.resources.delete(ArenaRealmHandlesResource);
     },
 }
