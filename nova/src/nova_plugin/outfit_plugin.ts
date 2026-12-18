@@ -1,5 +1,6 @@
 import * as t from 'io-ts';
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
+import { Gettable } from 'novadatainterface/Gettable';
 import { OutfitData, OutfitPhysics } from 'novadatainterface/OutfitData';
 import { ShipPhysics } from 'novadatainterface/ShipData';
 import { Component } from 'nova_ecs/component';
@@ -10,6 +11,7 @@ import { MovementPhysics, MovementType } from 'nova_ecs/plugins/movement_plugin'
 import { Optional } from 'nova_ecs/optional';
 import { ProvideAsync } from "nova_ecs/provide_async";
 import { DefaultMap } from '../common/DefaultMap';
+import { WeaponEntries, WeaponEntry } from './fire_weapon_plugin';
 import { GameDataResource } from './game_data_resource';
 import { Stat } from './stat';
 import { WeaponsStateComponent, WeaponState } from './weapons_state';
@@ -74,8 +76,12 @@ export function applyOutfitPhysics(basePhysics: ShipPhysics,
     return physics;
 }
 
-export async function loadOutfitWeapons(outfits: OutfitsState, gameData: GameDataInterface,
-    previous?: Map<string, WeaponState>) {
+export async function loadOutfitWeapons(
+    outfits: OutfitsState,
+    gameData: GameDataInterface,
+    previous?: Map<string, WeaponState>,
+    weaponEntries?: Gettable<WeaponEntry | undefined>,
+) {
         // Counts and firing intent must survive catalog awaits independently of
         // the component drafts, especially when ammunition changes every shot.
         const counts = [...outfits].map(([id, state]) => [id, state.count] as const);
@@ -97,6 +103,24 @@ export async function loadOutfitWeapons(outfits: OutfitsState, gameData: GameDat
                     weaponsState.get(weaponId).count += count * installedCount;
                 }
             }
+        }
+
+        // Pre-warm Weapon metadata and constructed WeaponEntries before
+        // publishing WeaponsStateComponent so ControlPlayerWeapons and
+        // WeaponsSystem can fire newly purchased/equipped weapons on the very
+        // first keypress instead of waiting for a cold async catalog fetch.
+        const weaponIds = [...weaponsState.keys()];
+        if (weaponIds.length > 0) {
+            await Promise.all(weaponIds.map(async (weaponId) => {
+                try {
+                    const weapon = await gameData.data.Weapon?.get(weaponId);
+                    if (weapon && weaponEntries) {
+                        await weaponEntries.get(weaponId);
+                    }
+                } catch {
+                    // Leave individual missing/invalid weapon records to fire-time handling.
+                }
+            }));
         }
 
         // Outfit changes recompute how many copies of a weapon are installed.
@@ -122,7 +146,7 @@ const OutfitWeaponProvider = ProvideAsync({
     provided: WeaponsStateComponent,
     update: [OutfitsStateComponent],
     args: [OutfitsStateComponent, GameDataResource,
-        Optional(WeaponsStateComponent)] as const,
+        Optional(WeaponsStateComponent), Optional(WeaponEntries)] as const,
     factory: loadOutfitWeapons,
 });
 

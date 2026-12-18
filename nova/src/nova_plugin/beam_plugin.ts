@@ -35,7 +35,7 @@ import { CreateTime, CreateTimeArgProvider } from './create_time';
 import { applyOptimisticClientHitDamage, DamagedEvent } from './death_plugin';
 import { reserveEntity } from './entity_budget';
 import { applyExitPoint, ExitPointData } from './exit_point';
-import { FireSubs, OwnerComponent, ShotCreation, ShotSeedComponent, ShotPresentationDelayComponent, SourceComponent, WeaponConstructors, WeaponEntry, setAttackIntent } from './fire_weapon_plugin';
+import { FireSubs, OwnerComponent, ShotCreation, ShotSeedComponent, ShotPresentationDelayComponent, SourceComponent, WeaponEntry, registerWeaponConstructor, setAttackIntent } from './fire_weapon_plugin';
 import { zeroOrderGuidance } from './guidance';
 import { SoundEvent } from './sound_event';
 import { TargetComponent } from './target_component';
@@ -688,11 +688,7 @@ const BeamDeletedSoundCleanupSystem = new System({
 export const BeamPlugin: Plugin = {
     name: 'BeamPlugin',
     build(world) {
-        const weaponConstructors = world.resources.get(WeaponConstructors);
-        if (!weaponConstructors) {
-            throw new Error('Expected WeaponConstructors to exist');
-        }
-        weaponConstructors.set('BeamWeaponData', BeamWeaponEntry);
+        registerWeaponConstructor(world, 'BeamWeaponData', BeamWeaponEntry);
 
         world.addComponent(BeamContactComponent);
         world.addSystem(BeamSystem);

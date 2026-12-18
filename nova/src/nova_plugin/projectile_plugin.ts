@@ -38,7 +38,7 @@ import { CreateTime } from './create_time';
 import { applyOptimisticClientHitDamage, DamagedEvent, ZeroArmorEvent } from './death_plugin';
 import { reserveEntity } from './entity_budget';
 import { ExitPointData } from './exit_point';
-import { AttackIntentComponent, FireSubs, OwnerComponent, ShotCreation, ShotSeedComponent, SourceComponent, SubCounts, VulnerableToPD, WeaponConstructors, WeaponEntry, setAttackIntent } from './fire_weapon_plugin';
+import { AttackIntentComponent, FireSubs, OwnerComponent, ShotCreation, ShotSeedComponent, SourceComponent, SubCounts, VulnerableToPD, WeaponEntry, registerWeaponConstructor, setAttackIntent } from './fire_weapon_plugin';
 import { GameDataResource } from './game_data_resource';
 import { firstOrderWithFallback, Guidance, GuidanceComponent } from './guidance';
 import { PlatformResource } from './platform_plugin';
@@ -826,11 +826,7 @@ const ProjectileDeletedSoundCleanupSystem = new System({
 export const ProjectilePlugin: Plugin = {
     name: 'ProjectilePlugin',
     build(world) {
-        const weaponConstructors = world.resources.get(WeaponConstructors);
-        if (!weaponConstructors) {
-            throw new Error('Expected WeaponConstructors to exist');
-        }
-        weaponConstructors.set('ProjectileWeaponData', ProjectileWeaponEntry);
+        registerWeaponConstructor(world, 'ProjectileWeaponData', ProjectileWeaponEntry);
 
         world.addSystem(RecordGuidanceTrackSystem);
         world.addSystem(ProjectileGuidanceSystem);
