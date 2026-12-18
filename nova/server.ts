@@ -33,6 +33,9 @@ import {
     CompatibilityProfileResource,
 } from './src/nova_plugin/entity_budget';
 import { createLogger } from './src/util/logger';
+import { installConsoleLogCapture } from './src/server/server_log_buffer';
+
+installConsoleLogCapture();
 
 const log = createLogger('SERVER');
 

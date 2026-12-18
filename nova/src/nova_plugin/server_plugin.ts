@@ -286,6 +286,9 @@ export const ManageClientsSystem = new System({
 const LeaveSubscription = new Resource<Subscription>('LeaveSubscription');
 const CombatInitializing = new Component<boolean>('CombatInitializing');
 replicationPolicies.register(CombatInitializing, { codec: t.boolean, authority: 'local-only' });
+const CombatInitRetryAt = new Component<number>('CombatInitRetryAt');
+replicationPolicies.register(CombatInitRetryAt, { codec: t.number, authority: 'local-only' });
+export const COMBAT_INIT_RETRY_BACKOFF_MS = 1_000;
 
 export const InitializeCombatResourcesSystem = new System({
     name: 'InitializeCombatResources',
@@ -298,6 +301,8 @@ export const InitializeCombatResourcesSystem = new System({
         if (authority) { authority.capture(entity, false); return; }
         const token = store.getTokenForPeer(multiplayerData.owner);
         if (!token || entity.components.has(CombatInitializing)) return;
+        const retryAt = entity.components.get(CombatInitRetryAt);
+        if (retryAt !== undefined && wallClockNow() < retryAt) return;
         world.resources.get(RoomPeerTokens)?.set(multiplayerData.owner, token);
         entity.components.set(CombatInitializing, true);
         const arrivalState = toPersistentPlayerState(_state) as PlayerState;
@@ -311,8 +316,8 @@ export const InitializeCombatResourcesSystem = new System({
             console.warn(`[VARIANT] Pilot ${redactPilotToken(token)} entered hidden copy `
                 + `${roomSystem}; the live copy for their bits is ${live}.`);
         }
-        const applyAuthority = (auth: CombatAuthority, target: Entity) => {
-            if (auth.retired) return;
+        const applyAuthority = (auth: CombatAuthority, target: Entity): boolean => {
+            if (auth.retired) return false;
             auth.landed = undefined;
             const currentSysId = world.resources.get(SystemIdResource) ?? arrivalState.currentSystem;
             if (currentSysId) {
@@ -335,44 +340,76 @@ export const InitializeCombatResourcesSystem = new System({
             target.components.set(CombatAuthorityComponent, auth);
             auth.project(target);
             auth.capture(target);
+            return true;
         };
         const syncAuth = combatLedger(store, gameData).getSync(token);
         if (syncAuth) {
-            applyAuthority(syncAuth, entity);
+            let attached = false;
+            try {
+                attached = applyAuthority(syncAuth, entity);
+            } finally {
+                entity.components.delete(CombatInitializing);
+                if (attached) {
+                    entity.components.delete(CombatInitRetryAt);
+                } else {
+                    entity.components.set(CombatInitRetryAt, wallClockNow() + COMBAT_INIT_RETRY_BACKOFF_MS);
+                }
+            }
             return;
         }
-        void combatLedger(store, gameData).get(token).then(async authority => {
-            if (authority.retired) return;
-            const hull = await gameData.data.Ship.get(authority.balance.shipId);
-            const current = world.entities.get(uuid);
-            if (!current || current.components.get(MultiplayerData)?.owner !== owner
-                || current.components.has(CombatAuthorityComponent)) return;
-            const state = current.components.get(PlayerStateComponent);
-            if (!state) return;
-            const roomComm = world.resources.get(CommunicatorResource);
-            if (roomComm && !roomComm.peers.current.value.has(owner)) return;
-            bindCombatOwner(owner, authority);
-            authority.landed = undefined;
-            const currentSysId = world.resources.get(SystemIdResource) ?? arrivalState.currentSystem;
-            if (currentSysId) {
-                authority.system = currentSysId;
-                authority.state.currentSystem = currentSysId;
+        void (async () => {
+            let attached = false;
+            try {
+                const resolvedAuthority = await combatLedger(store, gameData).get(token);
+                if (resolvedAuthority.retired) return;
+                const hull = await gameData.data.Ship.get(resolvedAuthority.balance.shipId);
+                const current = world.entities.get(uuid);
+                if (!current || current.components.get(MultiplayerData)?.owner !== owner
+                    || current.components.has(CombatAuthorityComponent)) {
+                    attached = Boolean(current?.components.has(CombatAuthorityComponent));
+                    return;
+                }
+                const state = current.components.get(PlayerStateComponent);
+                if (!state) return;
+                const roomComm = world.resources.get(CommunicatorResource);
+                if (roomComm && !roomComm.peers.current.value.has(owner)) return;
+                bindCombatOwner(owner, resolvedAuthority);
+                resolvedAuthority.landed = undefined;
+                const currentSysId = world.resources.get(SystemIdResource) ?? arrivalState.currentSystem;
+                if (currentSysId) {
+                    resolvedAuthority.system = currentSysId;
+                    resolvedAuthority.state.currentSystem = currentSysId;
+                }
+                // Room handoffs can carry an unsent final jump debit. Consume that
+                // against a server-issued basis, never against a proposed balance.
+                const debit = resolvedAuthority.acceptOwnerFuel(arrivalState);
+                if (debit > 0) {
+                    resolvedAuthority.balance.fuel = Math.max(0, resolvedAuthority.balance.fuel - debit);
+                    resolvedAuthority.commit();
+                }
+                if (current.components.get(ShipComponent)?.id !== hull.id) {
+                    current.components.set(ShipComponent, { id: hull.id });
+                    current.components.set(OutfitsStateComponent, outfitsStateFromRecord(hull.outfits));
+                }
+                current.components.set(CombatAuthorityComponent, resolvedAuthority);
+                resolvedAuthority.project(current);
+                resolvedAuthority.capture(current);
+                attached = true;
+            } catch (error) {
+                console.error('Combat initialization failed; scheduling retry', error);
+            } finally {
+                const target = world.entities.get(uuid) ?? entity;
+                target.components.delete(CombatInitializing);
+                if (attached) {
+                    target.components.delete(CombatInitRetryAt);
+                } else if (
+                    world.entities.get(uuid) === target
+                    && !target.components.has(CombatAuthorityComponent)
+                ) {
+                    target.components.set(CombatInitRetryAt, wallClockNow() + COMBAT_INIT_RETRY_BACKOFF_MS);
+                }
             }
-            // Room handoffs can carry an unsent final jump debit. Consume that
-            // against a server-issued basis, never against a proposed balance.
-            const debit = authority.acceptOwnerFuel(arrivalState);
-            if (debit > 0) {
-                authority.balance.fuel = Math.max(0, authority.balance.fuel - debit);
-                authority.commit();
-            }
-            if (current.components.get(ShipComponent)?.id !== hull.id) {
-                current.components.set(ShipComponent, { id: hull.id });
-                current.components.set(OutfitsStateComponent, outfitsStateFromRecord(hull.outfits));
-            }
-            current.components.set(CombatAuthorityComponent, authority);
-            authority.project(current);
-            authority.capture(current);
-        }).catch(error => console.error('Combat initialization failed; firing remains disabled', error));
+        })();
     },
 });
 
@@ -472,6 +509,7 @@ const ServerSystemPlugin: Plugin = {
         }
         world.addComponent(CombatAuthorityComponent);
         world.addComponent(CombatInitializing);
+        world.addComponent(CombatInitRetryAt);
         world.addSystem(InitializeCombatResourcesSystem);
         // Cloak currently drains in both worlds. Its browser debit now arrives
         // as a deduplicated fuel intent; running the legacy server drain too

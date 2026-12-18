@@ -18,6 +18,7 @@ import {
     summarizeSnapshot,
 } from '../nova_plugin/player_data_projection';
 import { normalizeRealmMode } from '../nova_plugin/realm';
+import { recordServerLog, redactPilotToken, redactSensitiveTokens } from './server_log_buffer';
 
 export const IMMUTABLE_ASSET_CACHE =
     'public, max-age=31536000, immutable';
@@ -252,9 +253,16 @@ class GameDataServer {
                 // Log non-200 responses, API endpoints, error posts, or slow requests (> 150ms)
                 if (res.statusCode >= 400 || req.path.startsWith('/player') || req.path.startsWith('/api') || req.path === '/client-error' || duration > 150) {
                     // Never write debug or player tokens to the access log.
-                    const url = (req.originalUrl || req.url).replace(/([?&](?:token|playerToken)=)[^&]*/g, '$1***');
+                    const url = (req.originalUrl || req.url).replace(/([?&](?:token|playerToken|debug)=)[^&]*/gi, '$1***');
                     const level = res.statusCode >= 500 ? 'ERROR' : res.statusCode >= 400 ? 'WARN' : 'INFO';
                     console.log(`[${new Date().toISOString()}] [${level}] [HTTP] ${req.method} ${url} ${res.statusCode} (${duration}ms)`);
+                    if (res.statusCode >= 400) {
+                        recordServerLog(
+                            res.statusCode >= 500 ? 'error' : 'warn',
+                            'http',
+                            `${req.method} ${url} ${res.statusCode} (${duration}ms)`,
+                        );
+                    }
                 }
             });
             next();
@@ -316,7 +324,7 @@ class GameDataServer {
         });
 
         this.app.use(settingsPrefix, (_req, res, next) => {
-            res.setHeader('Cache-Control', REVALIDATE_METADATA_CACHE);
+            res.setHeader('Cache-Control', 'no-cache');
             next();
         },
             express.static(path.dirname(this.settingsPath)));
@@ -326,10 +334,14 @@ class GameDataServer {
             if (typeof payload === 'string') {
                 try { payload = JSON.parse(payload); } catch {}
             }
-            const { message, stack, context, systemId, url, userAgent, playerToken } =
+            const { message, stack, context, systemId, url, playerToken } =
                 (payload && typeof payload === 'object') ? payload : { message: String(payload) };
-            const pilotTag = playerToken ? `[pilot:${String(playerToken).slice(0, 8)}] ` : '';
-            console.error(`[CLIENT TELEMETRY] [${new Date().toISOString()}] [sys:${systemId || 'none'}] [ctx:${context || 'general'}] ${pilotTag}${message}${url ? ` (at ${url})` : ''}${stack ? `\nStack: ${stack}` : ''}`);
+            const pilotTag = playerToken ? `[${redactPilotToken(String(playerToken))}] ` : '';
+            const detail = redactSensitiveTokens(
+                `[sys:${systemId || 'none'}] [ctx:${context || 'general'}] ${pilotTag}${message}${url ? ` (at ${url})` : ''}${stack ? `\nStack: ${stack}` : ''}`,
+            );
+            recordServerLog('error', 'client-error', detail);
+            console.error(`[CLIENT TELEMETRY] [${new Date().toISOString()}] ${detail}`);
             res.status(204).end();
         });
 
@@ -531,7 +543,7 @@ class GameDataServer {
         //        const staticPath = path.join(this.appRoot, "build", "static");
         //        this.app.use("/static", express.static(staticPath));
         this.app.use("/settings/controls.json", (_req: express.Request, res: express.Response) => {
-            res.setHeader('Cache-Control', REVALIDATE_METADATA_CACHE);
+            res.setHeader('Cache-Control', 'no-cache');
             res.sendFile(this.settingsPath);
         });
 

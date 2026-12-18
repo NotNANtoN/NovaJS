@@ -605,6 +605,9 @@ export function shouldBotRetreat(params: {
     maxEnemyTier: number;
     isGarrison?: boolean;
     personality?: ConquestBotPersonality;
+    isFfa?: boolean;
+    directThreatPower?: number;
+    maxDirectThreatTier?: number;
 }): boolean {
     const {
         selfTier,
@@ -614,13 +617,11 @@ export function shouldBotRetreat(params: {
         maxEnemyTier,
         isGarrison,
         personality,
+        isFfa,
+        directThreatPower,
+        maxDirectThreatTier,
     } = params;
-    if (enemyPower <= 0) {
-        return false;
-    }
-    if (isGarrison) {
-        return selfHealthRatio < 0.22 && enemyPower > friendlyPower * 1.25;
-    }
+
     let criticalHp = CONQUEST_RETREAT_CRITICAL_HP_RATIO;
     let powerRatio = CONQUEST_RETREAT_POWER_RATIO;
     if (personality === 'upgrader') {
@@ -638,6 +639,33 @@ export function shouldBotRetreat(params: {
     } else if (personality === 'opportunist') {
         criticalHp = 0.42;
         powerRatio = 1.40;
+    }
+
+    if (isFfa) {
+        // In Endless FFA Arena every contender fights everyone else; never sum
+        // third-party ships into a fake coalition enemyPower against solo friendlyPower.
+        if (selfHealthRatio < criticalHp) {
+            return true;
+        }
+        const directTier = maxDirectThreatTier ?? -1;
+        const hasDirectThreat = (directThreatPower ?? 0) > 0 || directTier >= 0;
+        if (!hasDirectThreat) {
+            return false;
+        }
+        if (selfTier === 0 && directTier >= 1) {
+            return true;
+        }
+        if (directTier >= selfTier + 2) {
+            return true;
+        }
+        return false;
+    }
+
+    if (enemyPower <= 0) {
+        return false;
+    }
+    if (isGarrison) {
+        return selfHealthRatio < 0.22 && enemyPower > friendlyPower * 1.25;
     }
     // 1. Critical damage while any enemy threat is present
     if (selfHealthRatio < criticalHp) {

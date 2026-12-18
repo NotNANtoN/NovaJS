@@ -27,6 +27,8 @@ export interface BotTacticalCache {
     friendlyPower: number;
     enemyPower: number;
     maxEnemyTier: number;
+    directThreatPower?: number;
+    maxDirectThreatTier?: number;
     bestEnemyUuid: string | undefined;
     closestEnemyUuid: string | undefined;
     closestEnemyDistSq: number;
@@ -35,6 +37,9 @@ export interface BotTacticalCache {
     lastAttacker: string | undefined;
     provocationSig: number;
     shipCount: number;
+    lastObservedHp?: number;
+    lastDamagedAt?: number;
+    retreatCooldownUntil?: number;
 }
 
 export interface TacticalShipSummary {
@@ -59,6 +64,7 @@ export const tacticalShipScratch: TacticalShipSummary[] = [];
 const fedAttackerCountsScratch = new Map<string, number>();
 const aurAttackerCountsScratch = new Map<string, number>();
 const ffaAttackerCountsScratch = new Map<string, number>();
+const botTargetByUuidScratch = new Map<string, string>();
 const fedThreatenedByScratch = new Set<string>();
 const aurThreatenedByScratch = new Set<string>();
 
@@ -153,6 +159,7 @@ export function buildTacticalEngagementMaps(
     fedAttackerCountsScratch.clear();
     aurAttackerCountsScratch.clear();
     ffaAttackerCountsScratch.clear();
+    botTargetByUuidScratch.clear();
     fedThreatenedByScratch.clear();
     aurThreatenedByScratch.clear();
 
@@ -172,6 +179,7 @@ export function buildTacticalEngagementMaps(
         }
         const locked = targetComp.target;
         if (!locked || locked === botUuid) continue;
+        botTargetByUuidScratch.set(botUuid, locked);
         if (isFfa) {
             ffaAttackerCountsScratch.set(locked, (ffaAttackerCountsScratch.get(locked) ?? 0) + 1);
             continue;
@@ -186,6 +194,8 @@ export function buildTacticalEngagementMaps(
 const AWARENESS_RADIUS_SQ =
     CONQUEST_TACTICAL_AWARENESS_RADIUS * CONQUEST_TACTICAL_AWARENESS_RADIUS;
 const OPPORTUNIST_TEMPTATION_RADIUS_SQ = 650 * 650;
+const FFA_DIRECT_THREAT_RADIUS_SQ = 650 * 650;
+const FFA_DIRECT_ATTACKER_RADIUS_SQ = 1_100 * 1_100;
 
 export function assessLocalForceBalanceInto(
     out: BotTacticalCache,
@@ -205,6 +215,8 @@ export function assessLocalForceBalanceInto(
     out.friendlyPower = selfPower;
     out.enemyPower = 0;
     out.maxEnemyTier = 0;
+    out.directThreatPower = 0;
+    out.maxDirectThreatTier = -1;
     out.bestEnemyUuid = undefined;
     out.closestEnemyUuid = undefined;
     out.closestEnemyDistSq = Infinity;
@@ -329,6 +341,17 @@ export function assessLocalForceBalanceInto(
             out.enemyPower += cand.power;
             if (cand.tier > out.maxEnemyTier) {
                 out.maxEnemyTier = cand.tier;
+            }
+        }
+        const isDirectAttacker = candidateUuid === lastAttacker
+            || botTargetByUuidScratch.get(candidateUuid) === botUuid;
+        if (
+            dSq <= FFA_DIRECT_THREAT_RADIUS_SQ
+            || (isDirectAttacker && dSq <= FFA_DIRECT_ATTACKER_RADIUS_SQ)
+        ) {
+            out.directThreatPower += cand.power;
+            if (cand.tier > out.maxDirectThreatTier) {
+                out.maxDirectThreatTier = cand.tier;
             }
         }
 

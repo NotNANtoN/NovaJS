@@ -544,11 +544,62 @@ export class DebugMenu {
             wipeButton);
         arenaAdmin.dataset.arenaAdminSection = '';
 
+        // h. Server Logs (authenticated /debug/logs ring buffer)
+        const logsCount = el('span', { className: 'nd-dim', textContent: 'Click Refresh Logs' });
+        const logsList = el('div', { className: 'nd-list' });
+        logsList.dataset.serverLogsList = '';
+        Object.assign(logsList.style, {
+            maxHeight: '220px',
+            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+            fontSize: '11px',
+        });
+        logsList.append(el('div', {
+            className: 'nd-item nd-dim',
+            textContent: 'Click "Refresh Logs" to load recent server warnings & errors.',
+        }));
+        const renderServerLogs = async (): Promise<string> => {
+            const entries = await client.fetchServerLogs(100);
+            if (this.disposed) return '';
+            logsCount.textContent = `${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`;
+            if (entries.length === 0) {
+                logsList.replaceChildren(el('div', {
+                    className: 'nd-item nd-dim',
+                    textContent: 'No server warnings or errors recorded.',
+                }));
+                return 'Server logs: 0 entries';
+            }
+            const rows = [...entries].reverse().map(entry => {
+                const timePart = entry.ts.length >= 19 ? entry.ts.slice(11, 19) : entry.ts;
+                const row = el('div', { className: 'nd-item' });
+                Object.assign(row.style, {
+                    display: 'block',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                    color: entry.level === 'error' ? '#ff9898' : '#ffe088',
+                    padding: '3px 5px',
+                });
+                row.textContent = `[${timePart}] [${entry.level.toUpperCase()}] [${entry.source}] ${entry.message}`;
+                return row;
+            });
+            logsList.replaceChildren(...rows);
+            return `Loaded ${entries.length} server log entr${entries.length === 1 ? 'y' : 'ies'}`;
+        };
+        const refreshLogsButton = this.makeButton(
+            'Refresh Logs',
+            this.act('Server Logs', renderServerLogs),
+            'Fetch recent server warnings and errors from GET /debug/logs',
+        );
+        refreshLogsButton.dataset.serverLogsRefresh = '';
+        const serverLogs = this.section('Server Logs',
+            el('div', { className: 'nd-row' }, refreshLogsButton, logsCount),
+            logsList);
+        serverLogs.dataset.serverLogsSection = '';
+
         const forget = this.makeButton('Forget debug token', () => {
             try { localStorage.removeItem(DEBUG_TOKEN_STORAGE_KEY); } catch { /* storage unavailable */ }
             this.say('Token forgotten; reload to hide the menu.');
         });
-        this.body.append(arenaAdmin, ship, outfits, money, missions, world, stellars,
+        this.body.append(arenaAdmin, serverLogs, ship, outfits, money, missions, world, stellars,
             el('div', { className: 'nd-section' }, forget));
     }
 }
