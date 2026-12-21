@@ -1,5 +1,6 @@
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import {
+    formatShopItemDescription,
     hasRequiredTechnology,
     hasSpaceportService,
     hashSample,
@@ -325,10 +326,15 @@ describe('Conquest outfitter stock cleanup', () => {
         hasOutfitter: true,
     };
 
-    it('excludes no-op and unused outfits from Conquest outfitter stock', () => {
+    it('excludes no-op, unused, and arena-irrelevant outfits from Conquest and FFA outfitter stock', () => {
+        const ffaState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa' as const,
+        };
         const removedIds = [
-            184, 185, 187, 189, 191, 197, 201, 202,
-            203, 212, 238, 239, 240, 241, 242, 243,
+            184, 185, 186, 187, 189, 191, 197, 201, 202,
+            203, 212, 227, 238, 239, 240, 241, 242, 243,
+            256, 271,
         ];
         for (const num of removedIds) {
             const outfit = {
@@ -338,17 +344,19 @@ describe('Conquest outfitter stock cleanup', () => {
                 displayWeight: 10,
                 price: 5000,
             };
-            expect(isPurchaseAvailable(outfit, solPlanet, conquestState))
-                .withContext(`Sol should not stock nova:${num}`)
-                .toBe(false);
-            expect(isPurchaseAvailable(outfit, auroraPlanet, conquestState))
-                .withContext(`Aurora should not stock nova:${num}`)
-                .toBe(false);
+            for (const [modeLabel, state] of [['Conquest', conquestState], ['FFA', ffaState]] as const) {
+                expect(isPurchaseAvailable(outfit, solPlanet, state))
+                    .withContext(`Sol (${modeLabel}) should not stock nova:${num}`)
+                    .toBe(false);
+                expect(isPurchaseAvailable(outfit, auroraPlanet, state))
+                    .withContext(`Aurora (${modeLabel}) should not stock nova:${num}`)
+                    .toBe(false);
+            }
         }
     });
 
     it('retains functional Conquest outfits at Sol and Aurora', () => {
-        const sharedWorkingIds = [129, 186, 188, 190, 192, 193, 195, 199, 227, 262, 270, 271, 437];
+        const sharedWorkingIds = [129, 188, 190, 192, 193, 195, 199, 228, 262, 270, 437];
         for (const num of sharedWorkingIds) {
             const outfit = {
                 id: `nova:${num}`,
@@ -364,5 +372,78 @@ describe('Conquest outfitter stock cleanup', () => {
                 .withContext(`Aurora should stock nova:${num}`)
                 .toBe(true);
         }
+    });
+});
+
+describe('formatShopItemDescription registration and license cleanup', () => {
+    it('strips EV Nova registration and shareware nag sentences in both Story and Conquest modes', () => {
+        const cases: ReadonlyArray<readonly [string, string]> = [
+            [
+                'The Starbridge is a nimble escort. You must register EV Nova to purchase this ship.',
+                'The Starbridge is a nimble escort.',
+            ],
+            [
+                'Heavy ion cannon. Note: This item is only available in the registered version of EV Nova.',
+                'Heavy ion cannon.',
+            ],
+            [
+                'Long-range missile pod. Unregistered players may not purchase this outfit.',
+                'Long-range missile pod.',
+            ],
+            [
+                'Experimental shield capacitor. Available only to registered users.',
+                'Experimental shield capacitor.',
+            ],
+            [
+                'Compact reactor core. Please register your copy of the game with Ambrosia Software!',
+                'Compact reactor core.',
+            ],
+            [
+                'Advanced hull plating. This upgrade requires registration before installation.',
+                'Advanced hull plating.',
+            ],
+            [
+                'Fast courier hull. In the shareware version, you need to register the game to fly this.',
+                'Fast courier hull.',
+            ],
+            [
+                'Fast blaster (only available in the registered copy of EV Nova). Reliable against fighters.',
+                'Fast blaster. Reliable against fighters.',
+            ],
+            [
+                'Polaris interceptor. (Note: Requires registering EV Nova to buy.)',
+                'Polaris interceptor.',
+            ],
+            [
+                'Heavy frigate. Registered players receive full shipyard access.',
+                'Heavy frigate.',
+            ],
+        ];
+        for (const [input, expected] of cases) {
+            expect(formatShopItemDescription(input, 'nova:140', false))
+                .withContext(`Story mode failed for: ${input}`)
+                .toBe(expected);
+            expect(formatShopItemDescription(input, 'nova:140', true))
+                .withContext(`Conquest mode failed for: ${input}`)
+                .toBe(expected);
+        }
+    });
+
+    it('preserves legitimate in-universe lore containing registered or registry', () => {
+        const lore = 'The Starbridge is registered with the Federation Navy and listed in the official Starship Registry.';
+        expect(formatShopItemDescription(lore, 'nova:140', false)).toBe(lore);
+        expect(formatShopItemDescription(lore, 'nova:140', true)).toBe(lore);
+    });
+
+    it('strips government license sentences only in Conquest/FFA mode and leaves conquest:* items untouched', () => {
+        const desc = 'Fast interceptor. Requires a valid Federation Heavy Weapons License. You must register EV Nova to fly it.';
+        expect(formatShopItemDescription(desc, 'nova:144', false))
+            .toBe('Fast interceptor. Requires a valid Federation Heavy Weapons License.');
+        expect(formatShopItemDescription(desc, 'nova:144', true))
+            .toBe('Fast interceptor.');
+
+        const conquestDesc = 'Attunes your pilot to Vell-os vessels. Requires a valid Psychic License.';
+        expect(formatShopItemDescription(conquestDesc, 'conquest:vellos_dart_license', true))
+            .toBe(conquestDesc);
     });
 });

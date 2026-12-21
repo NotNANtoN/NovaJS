@@ -240,6 +240,9 @@ export const LandSystem = new System({
                 newShip.components.delete(AnimationGraphicComponent);
                 newShip.components.delete(AnimationGraphicLoadedComponent);
                 world.entities.set(shipUuid, newShip);
+                if (statusBar) {
+                    statusBar.updateShip(newShip);
+                }
                 if (playerStore && owner) void persistDeparture(
                     playerStore, playerStore.getTokenForPeer(owner), newShip, landingState,
                     entity => serializer.encode(entity));

@@ -678,8 +678,12 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
         const time = world.resources.get(TimeResource)!;
         world.emitNow(DeathEvent, time, ['leviathan']);
 
-        expect(nearbyPlayer.components.get(ShieldComponent)!.current).toBeLessThan(100);
-        expect(nearbyNpc.components.get(ShieldComponent)!.current).toBeLessThan(120);
+        // Rebalanced Leviathan shockwave (165 peak, 287 radius): deals ~137 dmg at 90px
+        // and ~128 dmg at 110px without double-dipping a second blast entity.
+        expect(nearbyPlayer.components.get(ShieldComponent)!.current).toBeLessThan(180);
+        expect(nearbyPlayer.components.get(ShieldComponent)!.current).toBeGreaterThan(120);
+        expect(nearbyNpc.components.get(ShieldComponent)!.current).toBeLessThan(190);
+        expect(nearbyNpc.components.get(ShieldComponent)!.current).toBeGreaterThan(130);
     });
 
     it('bypasses Immer Proxy drafts on MovementStateComponent and runs pure-TS swept collision geometry', async () => {

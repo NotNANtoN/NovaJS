@@ -15,12 +15,17 @@ const SPACEPORT_OPEN_SOUND_ID = 'nova:602';
 const SPACEPORT_CLOSE_SOUND_ID = 'nova:603';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { GameDataResource } from '../nova_plugin/game_data_resource';
-import { ArmorComponent, IonizationComponent, ShieldComponent } from '../nova_plugin/health_plugin';
+import {
+    ArmorComponent,
+    computeLandedRepairedHealth,
+    IonizationComponent,
+    ShieldComponent,
+} from '../nova_plugin/health_plugin';
 import { MissionNotice } from '../nova_plugin/mission_plugin';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import type { PlanetType } from '../nova_plugin/planet_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
-import { combatShopTransaction } from '../nova_plugin/combat_resources';
+import { combatShopTransaction, type RepairedHealth } from '../nova_plugin/combat_resources';
 import {
     buyFuel,
     FUEL_PRICE_PER_JUMP,
@@ -182,6 +187,17 @@ export class Spaceport extends Menu<Entity> {
             align: "left", wordWrap: true, wordWrapWidth: 420,
         },
     });
+    private repairNotice = new PIXI.Text({
+        text: "",
+        style: {
+            fontFamily: "Geneva", fontSize: 10, fill: 0x7dd3fc,
+            align: "left", wordWrap: true, wordWrapWidth: 300,
+        },
+    });
+    private repairInterval?: ReturnType<typeof setInterval>;
+    private repairCompleteTimer?: ReturnType<typeof setTimeout>;
+    private lastRepairTickAt = 0;
+    private landedRepairOpenedAt?: number;
 
     private font = {
         title: {
@@ -336,6 +352,7 @@ export class Spaceport extends Menu<Entity> {
                         }
                         newInput.components.set(OutfitsStateComponent, currentOutfits);
                     }
+                    this.stopLandedRepairTicker();
                 }
                 this.input = newInput;
                 const updatedState = newInput.components.get(PlayerStateComponent);
@@ -810,11 +827,165 @@ export class Spaceport extends Menu<Entity> {
         this.container.addChild(this.missionNotice);
         this.rechargeNotice.position.set(-210, 175);
         this.container.addChild(this.rechargeNotice);
+        this.repairNotice.position.set(-150, 235);
+        this.container.addChild(this.repairNotice);
+    }
+
+    private isShipDamaged(ship: Entity | undefined): boolean {
+        if (!ship) return false;
+        const shield = ship.components.get(ShieldComponent);
+        const armor = ship.components.get(ArmorComponent);
+        const ionization = ship.components.get(IonizationComponent);
+        return Boolean(
+            (shield && shield.max > 0 && shield.current < shield.max - 1e-6)
+            || (armor && armor.max > 0 && armor.current < armor.max - 1e-6)
+            || (ionization && ionization.current > 1e-6),
+        );
+    }
+
+    private applyServerRepairedHealth(ship: Entity, health: RepairedHealth): void {
+        const shield = ship.components.get(ShieldComponent);
+        const armor = ship.components.get(ArmorComponent);
+        const ionization = ship.components.get(IonizationComponent);
+        if (health.complete) {
+            if (shield) shield.current = shield.max;
+            if (armor) armor.current = armor.max;
+            if (ionization) ionization.current = 0;
+            return;
+        }
+        if (shield && health.shield !== undefined && Number.isFinite(health.shield)) {
+            shield.current = Math.min(shield.max, Math.max(0, health.shield));
+        }
+        if (armor && health.armor !== undefined && Number.isFinite(health.armor)) {
+            armor.current = Math.min(armor.max, Math.max(0, health.armor));
+        }
+        if (ionization && health.ionization !== undefined && Number.isFinite(health.ionization)) {
+            ionization.current = Math.min(ionization.max, Math.max(0, health.ionization));
+        }
+    }
+
+    private formatRepairStatus(ship: Entity): string {
+        const shield = ship.components.get(ShieldComponent);
+        const armor = ship.components.get(ArmorComponent);
+        const parts: string[] = [];
+        if (shield && shield.max > 0) {
+            const pct = Math.min(100, Math.max(0, Math.round((shield.current / shield.max) * 100)));
+            parts.push(`Shields ${pct}%`);
+        }
+        if (armor && armor.max > 0) {
+            const pct = Math.min(100, Math.max(0, Math.round((armor.current / armor.max) * 100)));
+            parts.push(`Armor ${pct}%`);
+        }
+        return parts.length > 0
+            ? `Repairing ship... (${parts.join(' · ')})`
+            : 'Repairing ship...';
+    }
+
+    private stepLandedRepair(ship: Entity | undefined, now = Date.now()): boolean {
+        if (!ship) return true;
+        const shield = ship.components.get(ShieldComponent);
+        const armor = ship.components.get(ArmorComponent);
+        const ionization = ship.components.get(IonizationComponent);
+        const elapsedSec = this.lastRepairTickAt > 0
+            ? Math.max(0, (now - this.lastRepairTickAt) / 1000)
+            : 0;
+        this.lastRepairTickAt = now;
+        const repaired = computeLandedRepairedHealth({
+            shield: shield ? shield.current : 0,
+            maxShield: shield ? shield.max : 0,
+            armor: armor ? armor.current : 0,
+            maxArmor: armor ? armor.max : 0,
+            ionization: ionization ? ionization.current : 0,
+            maxIonization: ionization ? ionization.max : 0,
+            elapsedSec,
+        });
+        if (shield) {
+            shield.current = repaired.shield;
+        }
+        if (armor) {
+            armor.current = repaired.armor;
+        }
+        if (ionization) {
+            ionization.current = repaired.ionization;
+        }
+        this.onUpdateShip?.(ship);
+        if (this.repairNotice) {
+            if (repaired.complete) {
+                this.repairNotice.style.fill = 0x4ade80;
+                this.repairNotice.text = 'Repairs complete.';
+            } else {
+                this.repairNotice.style.fill = 0x7dd3fc;
+                this.repairNotice.text = this.formatRepairStatus(ship);
+            }
+        }
+        return repaired.complete;
+    }
+
+    private startLandedRepairTicker(ship: Entity, initialTickAt?: number): void {
+        this.stopLandedRepairTicker();
+        if (!this.isShipDamaged(ship)) {
+            this.landedRepairOpenedAt = undefined;
+            return;
+        }
+        this.lastRepairTickAt = initialTickAt ?? this.landedRepairOpenedAt ?? Date.now();
+        this.landedRepairOpenedAt = undefined;
+        const doneImmediately = this.stepLandedRepair(ship);
+        if (doneImmediately) {
+            this.scheduleRepairCompleteClear();
+            return;
+        }
+        this.repairInterval = setInterval(() => {
+            if (!this.container?.visible) {
+                this.stopLandedRepairTicker();
+                return;
+            }
+            const complete = this.stepLandedRepair(this.input);
+            if (complete) {
+                if (this.repairInterval !== undefined) {
+                    clearInterval(this.repairInterval);
+                    this.repairInterval = undefined;
+                }
+                this.scheduleRepairCompleteClear();
+            }
+        }, 50);
+    }
+
+    private scheduleRepairCompleteClear(): void {
+        if (this.repairCompleteTimer !== undefined) {
+            clearTimeout(this.repairCompleteTimer);
+        }
+        this.repairCompleteTimer = setTimeout(() => {
+            if (this.repairNotice) {
+                this.repairNotice.text = '';
+            }
+            this.repairCompleteTimer = undefined;
+        }, 1_500);
+    }
+
+    private stopLandedRepairTicker(clearNotice = true): void {
+        if (this.repairInterval !== undefined) {
+            clearInterval(this.repairInterval);
+            this.repairInterval = undefined;
+        }
+        if (this.repairCompleteTimer !== undefined) {
+            clearTimeout(this.repairCompleteTimer);
+            this.repairCompleteTimer = undefined;
+        }
+        if (clearNotice && this.repairNotice) {
+            this.repairNotice.text = '';
+        }
+    }
+
+    destroy(): void {
+        this.stopLandedRepairTicker();
+        this.landedRepairOpenedAt = undefined;
+        this.stopAmbientSound();
     }
 
     async authorizeLanding(input: Entity): Promise<void> {
         this.pendingAutoSellReport = undefined;
         this.pendingContractCompletions = undefined;
+        this.landedRepairOpenedAt = undefined;
         const combatState = input.components.get(PlayerStateComponent);
         if (combatState) {
             const planetData = this.data ?? await this.gameData.data.Planet?.get(this.id);
@@ -841,19 +1012,31 @@ export class Spaceport extends Menu<Entity> {
                 }
             }
 
-            const receipt = await combatShopTransaction(combatState, this.id, 'open');
+            const outfits = input.components.get(OutfitsStateComponent);
+            const receipt = await combatShopTransaction(
+                combatState,
+                this.id,
+                'open',
+                undefined,
+                outfits,
+            );
+            this.landedRepairOpenedAt = Date.now();
             this.pendingAutoSellReport = receipt.autoSellReport;
             this.pendingContractCompletions = receipt.contractCompletions;
-            const outfits = input.components.get(OutfitsStateComponent);
             for (const [id, count] of Object.entries(receipt.balance.ammo)) {
                 if (count === 0) outfits?.delete(id);
                 else outfits?.set(id, { count });
+            }
+            if (receipt.repairedHealth) {
+                this.applyServerRepairedHealth(input, receipt.repairedHealth);
             }
             this.onUpdateShip?.(input);
         }
     }
 
     cancelLandingPresentation(): void {
+        this.stopLandedRepairTicker();
+        this.landedRepairOpenedAt = undefined;
         this.pendingAutoSellReport = undefined;
         this.pendingContractCompletions = undefined;
         this.container.visible = false;
@@ -890,6 +1073,7 @@ export class Spaceport extends Menu<Entity> {
             this.setActiveDialog();
             this.controls.bind();
             this.missionNotice.text = '';
+            this.startLandedRepairTicker(input);
 
             const allLandingNotices: MissionNotice[] = [...landingNotices];
             const autoSellReport = this.pendingAutoSellReport;
@@ -955,6 +1139,8 @@ export class Spaceport extends Menu<Entity> {
             this.controls.unbind();
             throw error;
         } finally {
+            this.stopLandedRepairTicker();
+            this.landedRepairOpenedAt = undefined;
             this.stopAmbientSound();
         }
     }
@@ -998,6 +1184,10 @@ export class Spaceport extends Menu<Entity> {
     protected override async done() {
         if (this.combatBusy) return;
         const state = this.input.components.get(PlayerStateComponent);
+        if (!state?.combatResources && this.repairInterval !== undefined) {
+            this.stepLandedRepair(this.input);
+        }
+        this.stopLandedRepairTicker();
         if (state?.combatResources) {
             this.combatBusy = true;
             try {
@@ -1029,31 +1219,27 @@ export class Spaceport extends Menu<Entity> {
                         }
                     }
                     this.onUpdateShip?.(this.input);
+                } else if (receipt.repairedHealth) {
+                    this.applyServerRepairedHealth(this.input, receipt.repairedHealth);
+                    this.onUpdateShip?.(this.input);
                 }
             } catch (error) {
                 console.warn('Departure rejected', error);
+                if (this.container?.visible && this.isShipDamaged(this.input)) {
+                    this.startLandedRepairTicker(this.input, Date.now());
+                }
                 return;
             } finally { this.combatBusy = false; }
         }
+        this.landedRepairOpenedAt = undefined;
         if (this.data) {
             const movement = this.input.components.get(MovementStateComponent);
             if (movement) {
                 movement.position = new Position(...this.data.position);
                 movement.velocity = new Vector(0, 0);
             }
-            const shield = this.input.components.get(ShieldComponent);
-            if (shield) {
-                shield.current = shield.max;
-            }
-            const armor = this.input.components.get(ArmorComponent);
-            if (armor) {
-                armor.current = armor.max;
-            }
-            const ionization = this.input.components.get(IonizationComponent);
-            if (ionization) {
-                ionization.current = 0;
-            }
         }
+        this.onUpdateShip?.(this.input);
         super.done();
     }
 }

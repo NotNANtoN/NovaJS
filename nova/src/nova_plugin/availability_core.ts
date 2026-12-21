@@ -59,11 +59,33 @@ const DEFENSE_OUTFIT_NUMS = new Set<number>([
     242, 243, 244, 245, 246, 247, 248, 250, 262, 268, 269, 347, 437,
 ]);
 
+const REGISTRATION_NAG_PATTERN =
+    /\b(?:register(?:ing)?\s+(?:ev\s*nova|your\s+copy|this\s+game|the\s+game)|(?:must|need\s+to|please)\s+register|requires?\s+registration|unregistered|registered\s+(?:version|copy|users?|players?)|shareware|ambrosia\s+software)\b/i;
+
+const REGISTRATION_NAG_SENTENCE_PATTERN =
+    /[^.!?\n]*\b(?:register(?:ing)?\s+(?:ev\s*nova|your\s+copy|this\s+game|the\s+game)|(?:must|need\s+to|please)\s+register|requires?\s+registration|unregistered|registered\s+(?:version|copy|users?|players?)|shareware|ambrosia\s+software)\b[^.!?\n]*[.!?]?/gi;
+
+const CONQUEST_LICENSE_SENTENCE_PATTERN =
+    /[^.!?\n]*\b(?:license|licensed|permit|rank of|military clearance|not available for civilian|not sold to the general public|cannot be purchased without|requires? a valid)[^.!?\n]*[.!?]?/gi;
+
+function normalizeShopDescriptionWhitespace(text: string): string {
+    return text
+        .replace(/[ \t]+\n/g, '\n')
+        .replace(/\n[ \t]+/g, '\n')
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/\s+([,.;:!?])/g, '$1')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
 /**
- * In Galactic Conquest mode, retail ships and outfits are unlocked by faction
- * spaceport rather than Federation/Auroran government licenses or ranks. Strip
- * retail sentences mentioning required licenses/permits/ranks while keeping
- * custom `conquest:vellos_*` psychic attunement descriptions intact.
+ * Formats a shipyard/outfitter item description for display:
+ * - In ALL modes (Story, Conquest, FFA), strips legacy EV Nova shareware /
+ *   registration nag sentences and parentheticals while preserving legitimate
+ *   in-universe lore (e.g. "registered with the Federation Navy").
+ * - In Galactic Conquest / FFA modes, also strips retail sentences mentioning
+ *   required government licenses, permits, or ranks, while keeping custom
+ *   `conquest:*` descriptions untouched.
  */
 export function formatShopItemDescription(
     desc: string | undefined,
@@ -71,18 +93,23 @@ export function formatShopItemDescription(
     conquestMode: boolean,
 ): string {
     const raw = desc ?? '';
-    if (!conquestMode || !raw || (itemId ?? '').startsWith('conquest:')) {
+    if (!raw || (itemId ?? '').startsWith('conquest:')) {
         return raw;
     }
-    const cleaned = raw
-        .replace(
-            /[^.!?\n]*\b(?:license|licensed|permit|rank of|military clearance|not available for civilian|not sold to the general public|cannot be purchased without|requires? a valid)[^.!?\n]*[.!?]?/gi,
-            '',
-        )
-        .replace(/[ \t]{2,}/g, ' ')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
-    return cleaned || raw;
+    const withoutRegParentheticals = raw.replace(
+        /[ \t]*\(([^()]*)\)/g,
+        (match, inner: string) => (REGISTRATION_NAG_PATTERN.test(inner) ? '' : match),
+    );
+    const afterRegistration = normalizeShopDescriptionWhitespace(
+        withoutRegParentheticals.replace(REGISTRATION_NAG_SENTENCE_PATTERN, ''),
+    );
+    if (!conquestMode) {
+        return afterRegistration;
+    }
+    const cleaned = normalizeShopDescriptionWhitespace(
+        afterRegistration.replace(CONQUEST_LICENSE_SENTENCE_PATTERN, ''),
+    );
+    return cleaned || afterRegistration;
 }
 
 export function classifyOutfitCategory(item: PurchaseData): Exclude<OutfitCategory, 'all'> {
@@ -132,20 +159,22 @@ const CONQUEST_AURORA_SHIPS = new Set<number>([
 ]);
 
 /**
- * Shared civilian/mining outfits stocked at both Sol and Aurora in Conquest mode.
+ * Shared civilian/mining outfits stocked at both Sol and Aurora in Conquest/FFA mode.
+ * Excludes arena-irrelevant or redundant retail outfits: Battery Pack (256),
+ * Auto-recharger (186), Marine Platoon (227), and Asteroid Scoop (271, replaced
+ * by `conquest:mining_tractor` since hull contact auto-scoops in Conquest/FFA).
  */
 const CONQUEST_SHARED_OUTFITS = new Set<number>([
     128, 129, 130, 131, 132, 133, // Light/Medium/Heavy/Quad Blasters & Turrets
     134, 135, 136, 137,           // IR & Radar Missile Launchers + Ammo
-    177, 179, 228, 256,           // Fusion/Fission Reactors, Solar Panels, Battery Pack
+    177, 179, 228,                // Fusion/Fission Reactors, Solar Panels
     180, 182,                     // Carbon Fiber, Titanium Lattice
-    186, 188,                     // Auto-recharger, Escape Pod
+    188,                          // Escape Pod
     190, 192,                     // Mass Expansion & Mass Retool
     193, 195,                     // Shield Recharger & Shield Buffer
     199,                          // Overdrive
-    227,                          // Marine Platoon
     262,                          // Ion Dissipator
-    270, 271,                     // Asteroid Mining Laser, Asteroid Scoop
+    270,                          // Asteroid Mining Laser
     437,                          // Repair Droids
 ]);
 

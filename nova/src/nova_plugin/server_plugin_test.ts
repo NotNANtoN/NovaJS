@@ -321,6 +321,55 @@ describe('combat resource bootstrap', () => {
         expect(arriving.components.get(ArmorComponent)!.current).toBe(50);
         expect(arriving.components.get(ShieldComponent)!.current).toBe(80);
     });
+
+    it('enforces server-authoritative partial landed repair even when health components attach on a later tick', async () => {
+        const { world, store } = setup();
+        const data = new MockGameData();
+        data.data.Ship.map.set('nova:128', {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            fuelCapacity: 300,
+            physics: { ...getDefaultShipData().physics, shield: 100, armor: 100 },
+        });
+        Object.assign(store, {
+            get: async () => ({ ...createInitialPlayerState(), fuel: 300 }),
+            saveCombatResources: jasmine.createSpy('saveCombatResources'),
+        });
+        world.resources.set(GameDataResource, data);
+        world.addSystem(InitializeCombatResourcesSystem);
+        world.step();
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+        const first = world.entities.get('player')!;
+        const authority = first.components.get(CombatAuthorityComponent)!;
+
+        // Simulate partial landed repair stored on authority after early undock.
+        authority.shield = 25;
+        authority.armor = 35;
+        authority.pendingHealthProjection = true;
+        world.entities.delete('player');
+
+        // Undocking entity arrives WITHOUT ShieldComponent/ArmorComponent on Tick 1.
+        const undocking = new Entity()
+            .addComponent(MultiplayerData, { owner: 'peer' })
+            .addComponent(PlayerStateComponent, createInitialPlayerState());
+        world.entities.set('undocking', undocking);
+        world.step();
+        expect(authority.pendingHealthProjection).toBeTrue();
+        expect(authority.shield).toBe(25);
+        expect(authority.armor).toBe(35);
+
+        // Tick 2: providers attach full-health ShieldComponent & ArmorComponent.
+        // InitializeCombatResourcesSystem must project partial landed health BEFORE capture.
+        undocking.components.set(ShieldComponent, new Stat({ current: 100, max: 100, recharge: 0 }));
+        undocking.components.set(ArmorComponent, new Stat({ current: 100, max: 100, recharge: 0 }));
+        world.step();
+
+        expect(undocking.components.get(ShieldComponent)!.current).toBe(25);
+        expect(undocking.components.get(ArmorComponent)!.current).toBe(35);
+        expect(authority.pendingHealthProjection).toBeFalse();
+        expect(authority.shield).toBe(25);
+        expect(authority.armor).toBe(35);
+    });
 });
 
 describe('server player bootstrap', () => {

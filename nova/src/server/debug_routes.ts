@@ -306,7 +306,8 @@ export function arenaAdminForWorld(
                     authority.holdsRevision = nextBalance.revision;
                     authority.roundResetRevision = nextBalance.revision;
                     authority.lastRemoteRevision = undefined;
-                    authority.landed = undefined;
+                    authority.clearLandingState();
+                    authority.pendingHealthProjection = false;
                     authority.receipts.clear();
                     if (storeRevision !== undefined) {
                         authority.storeRevision = storeRevision;
@@ -314,6 +315,9 @@ export function arenaAdminForWorld(
                     authority.shield = starterHull.physics.shield;
                     authority.armor = starterHull.physics.armor;
                     authority.ionization = 0;
+                    authority.maxShield = starterHull.physics.shield;
+                    authority.maxArmor = starterHull.physics.armor;
+                    authority.maxIonization = starterHull.physics.ionization;
                     authority.system = live?.systemId ?? fresh.currentSystem;
                 }
 

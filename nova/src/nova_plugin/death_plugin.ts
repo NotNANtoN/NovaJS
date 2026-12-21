@@ -316,9 +316,11 @@ const DamageSystem = new System({
 
         let appliedShield = 0;
         let appliedArmor = 0;
+        let armorScale = scale;
         if (shield && !damage.passThroughShield) {
             const previousShield = Math.max(0, shield.current);
-            shield.current -= damage.shield * scale;
+            const shieldDmg = damage.shield * scale;
+            shield.current -= shieldDmg;
             appliedShield = previousShield - Math.max(0, shield.current);
             if (shield.current > 0) {
                 if (platform === 'node') {
@@ -339,10 +341,17 @@ const DamageSystem = new System({
                 }, [uuid]);
                 return;
             }
+            if (fromExplosion && previousShield > 0 && shieldDmg > 0) {
+                const overflowFraction = Math.min(
+                    1,
+                    Math.max(0, (shieldDmg - previousShield) / shieldDmg),
+                );
+                armorScale = scale * overflowFraction;
+            }
         }
         if (armor) {
             const previousArmor = armor.current;
-            armor.current = Math.max(0, armor.current - damage.armor * scale)
+            armor.current = Math.max(0, armor.current - damage.armor * armorScale);
             appliedArmor = previousArmor - armor.current;
             if (armor.current === 0) {
                 emit(ZeroArmorEvent, time, [uuid]);
@@ -426,54 +435,56 @@ const ShipDeathBlastSystem = new System({
         if (platform !== 'node') {
             return;
         }
+        // Apply radial shockwave damage to nearby Player and NPC ships, scaled
+        // by the exploding ship's mass and armor (e.g. Leviathan/Carrier vs fighter).
+        const shockwave = isNovaResourceId(ship.id) && (ship.physics?.armor ?? 0) > 0
+            ? computeShipDeathShockwave(ship)
+            : undefined;
+        if (shockwave) {
+            for (const [otherUuid, otherEntity] of entities) {
+                if (
+                    otherUuid === uuid
+                    || !otherEntity.components.has(ShipComponent)
+                    || otherEntity.components.has(DestructionStartedComponent)
+                    || otherEntity.components.has(PlayerDeathComponent)
+                ) {
+                    continue;
+                }
+                const otherMov = otherEntity.components.get(MovementStateComponent);
+                if (!otherMov) {
+                    continue;
+                }
+                const dx = otherMov.position.x - movement.position.x;
+                const dy = otherMov.position.y - movement.position.y;
+                const maxRange = shockwave.radius + 24;
+                const distSq = dx * dx + dy * dy;
+                if (distSq > maxRange * maxRange) {
+                    continue;
+                }
+                const effectiveDist = Math.max(0, Math.sqrt(distSq) - 24);
+                const falloff = Math.max(
+                    0.25,
+                    1 - 0.75 * (effectiveDist / shockwave.radius),
+                );
+                emitNow(DamagedEvent, {
+                    damage: {
+                        shield: Math.round(shockwave.shieldDamage * falloff),
+                        armor: Math.round(shockwave.armorDamage * falloff),
+                        ionization: 0,
+                        ionizationColor: 0,
+                        passThroughShield: 0,
+                        knockback: Math.round(shockwave.knockback * falloff),
+                    },
+                    damager: uuid,
+                    fromExplosion: true,
+                }, [otherUuid]);
+            }
+            return;
+        }
+        // Fallback for non-nova / synthetic ships without a calibrated shockwave.
         const blast = makeShipExplosionBlast(ship, movement.position, uuid);
         if (blast) {
             entities.set(v4(), blast);
-        }
-        // Apply radial shockwave damage to nearby Player and NPC ships, scaled
-        // by the exploding ship's mass and armor (e.g. Leviathan/Carrier vs fighter).
-        if (isNovaResourceId(ship.id) && (ship.physics?.armor ?? 0) > 0) {
-            const shockwave = computeShipDeathShockwave(ship);
-            if (shockwave) {
-                for (const [otherUuid, otherEntity] of entities) {
-                    if (
-                        otherUuid === uuid
-                        || !otherEntity.components.has(ShipComponent)
-                        || otherEntity.components.has(DestructionStartedComponent)
-                        || otherEntity.components.has(PlayerDeathComponent)
-                    ) {
-                        continue;
-                    }
-                    const otherMov = otherEntity.components.get(MovementStateComponent);
-                    if (!otherMov) {
-                        continue;
-                    }
-                    const dx = otherMov.position.x - movement.position.x;
-                    const dy = otherMov.position.y - movement.position.y;
-                    const maxRange = shockwave.radius + 24;
-                    const distSq = dx * dx + dy * dy;
-                    if (distSq > maxRange * maxRange) {
-                        continue;
-                    }
-                    const effectiveDist = Math.max(0, Math.sqrt(distSq) - 24);
-                    const falloff = Math.max(
-                        0.25,
-                        1 - 0.75 * (effectiveDist / shockwave.radius),
-                    );
-                    emitNow(DamagedEvent, {
-                        damage: {
-                            shield: Math.round(shockwave.shieldDamage * falloff),
-                            armor: Math.round(shockwave.armorDamage * falloff),
-                            ionization: 0,
-                            ionizationColor: 0,
-                            passThroughShield: 0,
-                            knockback: Math.round(shockwave.knockback * falloff),
-                        },
-                        damager: uuid,
-                        fromExplosion: true,
-                    }, [otherUuid]);
-                }
-            }
         }
     }
 });
@@ -849,6 +860,34 @@ function resolvePlayerRespawn(
         }
         if (ionization) {
             ionization.current = 0;
+        }
+        const respawnAuthority = entity.components.get(CombatAuthorityComponent);
+        if (respawnAuthority && !respawnAuthority.retired) {
+            respawnAuthority.clearLandingState();
+            respawnAuthority.pendingHealthProjection = false;
+            const liveShield = entity.components.get(ShieldComponent);
+            const liveArmor = entity.components.get(ArmorComponent);
+            const liveIon = entity.components.get(IonizationComponent);
+            if (liveShield) {
+                respawnAuthority.shield = liveShield.max;
+                respawnAuthority.maxShield = liveShield.max;
+            } else {
+                delete respawnAuthority.shield;
+                respawnAuthority.maxShield = undefined;
+            }
+            if (liveArmor) {
+                respawnAuthority.armor = liveArmor.max;
+                respawnAuthority.maxArmor = liveArmor.max;
+            } else {
+                delete respawnAuthority.armor;
+                respawnAuthority.maxArmor = undefined;
+            }
+            respawnAuthority.ionization = 0;
+            if (liveIon) {
+                respawnAuthority.maxIonization = liveIon.max;
+            } else {
+                respawnAuthority.maxIonization = undefined;
+            }
         }
         const from = playerState?.currentSystem;
         let to = playerState?.lastLandedSystem;

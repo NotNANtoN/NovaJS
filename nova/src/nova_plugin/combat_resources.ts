@@ -13,7 +13,12 @@ import {
     normalizePlayerIdentityRealm,
 } from '../communication/player_identity';
 import { buyFuel, clampFuel, refuelsOnLanding } from './fuel';
-import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
+import {
+    ArmorComponent,
+    computeLandedRepairedHealth,
+    IonizationComponent,
+    ShieldComponent,
+} from './health_plugin';
 import { NcbOperation, parseSetExpression } from './ncb';
 import { OutfitsState, OutfitsStateComponent } from './outfit_plugin';
 import { makePlayerData, StoredPlayerData } from './player_data_projection';
@@ -349,12 +354,45 @@ export class CombatAuthority {
     lastRemoteRevision?: number;
     readonly receipts = new Map<string, CombatShopResult>();
     landed?: string;
+    landedAt?: number;
+    landedMaxShield?: number;
+    landedMaxArmor?: number;
+    landedMaxIonization?: number;
+    landedHullReplaced?: boolean;
     shield?: number;
     armor?: number;
     ionization?: number;
+    maxShield?: number;
+    maxArmor?: number;
+    maxIonization?: number;
+    /** True when partial landed repair must be projected onto the ship once health components attach. */
+    pendingHealthProjection = false;
     position?: readonly [number, number];
     system?: string;
     private readonly issuedFuel = new Map<number, { fuel: number; spent: number }>();
+
+    clearLandingState(): void {
+        this.landed = undefined;
+        this.landedAt = undefined;
+        this.landedMaxShield = undefined;
+        this.landedMaxArmor = undefined;
+        this.landedMaxIonization = undefined;
+        this.landedHullReplaced = false;
+    }
+    hasUnprojectedHealth(entity: Entity): boolean {
+        return (this.shield !== undefined && !entity.components.has(ShieldComponent))
+            || (this.armor !== undefined && !entity.components.has(ArmorComponent))
+            || (this.ionization !== undefined && !entity.components.has(IonizationComponent));
+    }
+    syncPendingHealth(entity: Entity): void {
+        if (!this.pendingHealthProjection) return;
+        projectStat(entity, ShieldComponent, this.shield);
+        projectStat(entity, ArmorComponent, this.armor);
+        projectStat(entity, IonizationComponent, this.ionization);
+        if (!this.hasUnprojectedHealth(entity)) {
+            this.pendingHealthProjection = false;
+        }
+    }
 
     advancePast(revision: number): void {
         this.issuedFuel.clear();
@@ -497,11 +535,20 @@ export class CombatAuthority {
         const movement = entity.components.get(MovementStateComponent);
         if (movement) this.position = [movement.position.x, movement.position.y];
         const shield = entity.components.get(ShieldComponent);
-        if (shield) this.shield = Math.max(0, shield.current);
+        if (shield) {
+            this.shield = Math.max(0, shield.current);
+            this.maxShield = Math.max(0, shield.max);
+        }
         const armor = entity.components.get(ArmorComponent);
-        if (armor) this.armor = Math.max(0, armor.current);
+        if (armor) {
+            this.armor = Math.max(0, armor.current);
+            this.maxArmor = Math.max(0, armor.max);
+        }
         const ionization = entity.components.get(IonizationComponent);
-        if (ionization) this.ionization = Math.max(0, ionization.current);
+        if (ionization) {
+            this.ionization = Math.max(0, ionization.current);
+            this.maxIonization = Math.max(0, ionization.max);
+        }
         this.system = state.currentSystem;
         if (changed) this.commit();
         this.project(entity);
@@ -628,6 +675,13 @@ function applyShipChange(balance: CombatResources,
     }
 }
 
+export interface RepairedHealth {
+    shield?: number;
+    armor?: number;
+    ionization?: number;
+    complete?: boolean;
+}
+
 export type CombatShopResult = {
     balance: CombatResources;
     credits: number;
@@ -640,6 +694,7 @@ export type CombatShopResult = {
     activeMissions?: ActiveMission[];
     autoSellReport?: ConquestAutoSellReport;
     contractCompletions?: ConquestContractCompletion[];
+    repairedHealth?: RepairedHealth;
 };
 
 /** One ledger per PlayerStore, shared across rooms and retained while landed. */
@@ -695,6 +750,41 @@ export class CombatLedger {
             }
         }
         return Math.max(0, Math.floor(total));
+    }
+    async loadHealthCaps(
+        hull: { physics?: { shield?: number; armor?: number; ionization?: number } },
+        outfits: Iterable<readonly [string, number]>,
+    ): Promise<{ shield: number; armor: number; ionization: number }> {
+        let shield = Math.max(0, hull.physics?.shield ?? 0);
+        let armor = Math.max(0, hull.physics?.armor ?? 0);
+        let ionization = Math.max(0, hull.physics?.ionization ?? 0);
+        const entries = [...outfits].filter(([, count]) => Number.isFinite(count) && count > 0);
+        const loaded = await Promise.all(entries.map(async ([id, count]) => {
+            try {
+                const outfit = await this.gameData.data.Outfit.get(id);
+                return [outfit, Math.floor(count)] as const;
+            } catch {
+                return undefined;
+            }
+        }));
+        for (const entry of loaded) {
+            if (!entry) continue;
+            const [outfit, count] = entry;
+            if (typeof outfit.physics.shield === 'number' && Number.isFinite(outfit.physics.shield)) {
+                shield += outfit.physics.shield * count;
+            }
+            if (typeof outfit.physics.armor === 'number' && Number.isFinite(outfit.physics.armor)) {
+                armor += outfit.physics.armor * count;
+            }
+            if (typeof outfit.physics.ionization === 'number' && Number.isFinite(outfit.physics.ionization)) {
+                ionization += outfit.physics.ionization * count;
+            }
+        }
+        return {
+            shield: Math.max(0, shield),
+            armor: Math.max(0, armor),
+            ionization: Math.max(0, ionization),
+        };
     }
     bindOwner(owner: string, authority: CombatAuthority): void {
         this.owners.set(owner, authority);
@@ -810,9 +900,15 @@ export class CombatLedger {
         if (request.action === 'recover' || request.action === 'sync') {
             const fenceKey = JSON.stringify([request.revision, request.action, request.planet, request.item, request.resolveAction]);
             const receipt = authority.receipts.get(fenceKey);
-            if (receipt) return { ...receipt, balance: copyCombatResources(receipt.balance) };
+            if (receipt) {
+                return {
+                    ...receipt,
+                    balance: copyCombatResources(receipt.balance),
+                    ...(receipt.repairedHealth ? { repairedHealth: { ...receipt.repairedHealth } } : {}),
+                };
+            }
             assert(!authority.landed || authority.landed === request.planet, 'Landed elsewhere');
-            if (request.action === 'recover') authority.landed = undefined;
+            if (request.action === 'recover') authority.clearLandingState();
             const resolved = request.resolveAction !== undefined && authority.receipts.has(
                 JSON.stringify([request.revision, request.resolveAction, request.planet, request.item]));
             const wasRoundReset = authority.roundResetRevision !== undefined
@@ -845,7 +941,13 @@ export class CombatLedger {
         const requestItem = 'item' in request ? request.item : undefined;
         const key = JSON.stringify([request.revision, request.action, request.planet, requestItem]);
         const previous = authority.receipts.get(key);
-        if (previous) return { ...previous, balance: copyCombatResources(previous.balance) };
+        if (previous) {
+            return {
+                ...previous,
+                balance: copyCombatResources(previous.balance),
+                ...(previous.repairedHealth ? { repairedHealth: { ...previous.repairedHealth } } : {}),
+            };
+        }
 
         // Availability imports the mission runtime; load it at transaction
         // time rather than creating an outfit/provider initialization cycle.
@@ -914,6 +1016,11 @@ export class CombatLedger {
             }
         }
 
+        const outfitHealthCaps = (request.action === 'open' || request.action === 'close')
+            && sanitizedOutfits !== undefined
+            ? await this.loadHealthCaps(hull, inventory.entries())
+            : undefined;
+
         const effectiveSystemId = authority.system ?? authority.state.currentSystem ?? sanitizedState.currentSystem;
         const system = request.action === 'open' ? await this.gameData.data.System.get(effectiveSystemId) : undefined;
         const systemIds = resolveSystemIds(await this.gameData.ids, this.gameData.data.System);
@@ -924,7 +1031,13 @@ export class CombatLedger {
         // read, including System.get: a close/recovery may have run meanwhile.
         assert(!authority.retired && this.records.get(token) === authority, 'Pilot session replaced');
         const completed = authority.receipts.get(key);
-        if (completed) return { ...completed, balance: copyCombatResources(completed.balance) };
+        if (completed) {
+            return {
+                ...completed,
+                balance: copyCombatResources(completed.balance),
+                ...(completed.repairedHealth ? { repairedHealth: { ...completed.repairedHealth } } : {}),
+            };
+        }
         assert(authority.balance.revision === originalRevision && request.revision === originalRevision, 'Stale combat transaction');
 
         let credits = sanitizedState.credits;
@@ -933,6 +1046,7 @@ export class CombatLedger {
         let autoSellReport: ConquestAutoSellReport | undefined;
         let contractCompletions: ConquestContractCompletion[] | undefined;
         let updatedActiveMissions: ActiveMission[] | undefined;
+        let repairedHealth: RepairedHealth | undefined;
         let authoritativeHoldsChanged = false;
 
         switch (request.action) {
@@ -940,6 +1054,16 @@ export class CombatLedger {
                 assert(shipItem && grant, 'Invalid ship grant');
                 // No credits change: a control-bit hull change is not a sale.
                 applyShipChange(authority.balance, shipItem, grant);
+                delete authority.shield;
+                delete authority.armor;
+                delete authority.ionization;
+                authority.maxShield = undefined;
+                authority.maxArmor = undefined;
+                authority.maxIonization = undefined;
+                authority.pendingHealthProjection = false;
+                if (authority.landed) {
+                    authority.landedHullReplaced = true;
+                }
                 break;
             case 'open': {
                 // Destruction is per pilot: the owner's own record, plus any
@@ -967,10 +1091,32 @@ export class CombatLedger {
                 const debit = authority.acceptOwnerFuel(sanitizedState);
                 authority.balance.fuel = Math.max(0, authority.balance.fuel - debit);
                 authority.landed = planet.id;
+                authority.landedAt = Date.now();
+                authority.landedHullReplaced = false;
+                authority.landedMaxShield = Math.max(
+                    0,
+                    authority.maxShield ?? outfitHealthCaps?.shield ?? hull.physics?.shield ?? 0,
+                );
+                authority.landedMaxArmor = Math.max(
+                    0,
+                    authority.maxArmor ?? outfitHealthCaps?.armor ?? hull.physics?.armor ?? 0,
+                );
+                authority.landedMaxIonization = Math.max(
+                    0,
+                    authority.maxIonization ?? outfitHealthCaps?.ionization ?? hull.physics?.ionization ?? 0,
+                );
                 authority.system = system?.id;
-                delete authority.shield;
-                delete authority.armor;
-                delete authority.ionization;
+                if (
+                    authority.shield !== undefined
+                    || authority.armor !== undefined
+                    || authority.ionization !== undefined
+                ) {
+                    repairedHealth = {
+                        ...(authority.shield !== undefined ? { shield: authority.shield } : {}),
+                        ...(authority.armor !== undefined ? { armor: authority.armor } : {}),
+                        ...(authority.ionization !== undefined ? { ionization: authority.ionization } : {}),
+                    };
+                }
 
                 if (conquest) {
                     // Base Arena landing payout on the server-authoritative wallet
@@ -1020,10 +1166,67 @@ export class CombatLedger {
                 }
                 break;
             }
-            case 'close':
+            case 'close': {
                 assert(authority.landed === planet.id || !authority.landed, 'Not landed');
-                authority.landed = undefined;
+                const hasTrackedHealth = authority.shield !== undefined
+                    || authority.armor !== undefined
+                    || authority.ionization !== undefined;
+                if (!authority.landedHullReplaced && authority.landedAt !== undefined && hasTrackedHealth) {
+                    const elapsedSec = Math.max(0, (Date.now() - authority.landedAt) / 1000);
+                    const maxShield = Math.max(
+                        0,
+                        authority.landedMaxShield ?? outfitHealthCaps?.shield ?? hull.physics?.shield ?? 0,
+                    );
+                    const maxArmor = Math.max(
+                        0,
+                        authority.landedMaxArmor ?? outfitHealthCaps?.armor ?? hull.physics?.armor ?? 0,
+                    );
+                    const maxIonization = Math.max(
+                        0,
+                        authority.landedMaxIonization ?? outfitHealthCaps?.ionization ?? hull.physics?.ionization ?? 0,
+                    );
+                    const repaired = computeLandedRepairedHealth({
+                        shield: authority.shield ?? maxShield,
+                        maxShield,
+                        armor: authority.armor ?? maxArmor,
+                        maxArmor,
+                        ionization: authority.ionization ?? 0,
+                        maxIonization,
+                        elapsedSec,
+                    });
+                    if (repaired.complete) {
+                        delete authority.shield;
+                        delete authority.armor;
+                        delete authority.ionization;
+                        authority.pendingHealthProjection = false;
+                        repairedHealth = {
+                            shield: repaired.shield,
+                            armor: repaired.armor,
+                            ionization: 0,
+                            complete: true,
+                        };
+                    } else {
+                        if (authority.shield !== undefined) {
+                            authority.shield = repaired.shield;
+                        }
+                        if (authority.armor !== undefined) {
+                            authority.armor = repaired.armor;
+                        }
+                        if (authority.ionization !== undefined) {
+                            authority.ionization = repaired.ionization;
+                        }
+                        authority.pendingHealthProjection = true;
+                        repairedHealth = {
+                            ...(authority.shield !== undefined ? { shield: authority.shield } : {}),
+                            ...(authority.armor !== undefined ? { armor: authority.armor } : {}),
+                            ...(authority.ionization !== undefined ? { ionization: authority.ionization } : {}),
+                            complete: false,
+                        };
+                    }
+                }
+                authority.clearLandingState();
                 break;
+            }
             case 'refuel': {
                 requireLanded();
                 assert(refuelsOnLanding(planet), 'No refuelling here');
@@ -1049,6 +1252,15 @@ export class CombatLedger {
                 if (shipItem.id === 'nova:175') {
                     authority.balance.ammo['nova:226'] = Math.max(authority.balance.ammo['nova:226'] ?? 0, 3);
                 }
+                // Brand-new hull starts at 100% health rather than inheriting old hull damage.
+                delete authority.shield;
+                delete authority.armor;
+                delete authority.ionization;
+                authority.maxShield = undefined;
+                authority.maxArmor = undefined;
+                authority.maxIonization = undefined;
+                authority.pendingHealthProjection = false;
+                authority.landedHullReplaced = true;
                 break;
             }
             case 'buy':
@@ -1119,10 +1331,15 @@ export class CombatLedger {
             ...(updatedActiveMissions !== undefined ? { activeMissions: updatedActiveMissions } : {}),
             ...(autoSellReport ? { autoSellReport } : {}),
             ...(contractCompletions ? { contractCompletions } : {}),
+            ...(repairedHealth ? { repairedHealth } : {}),
         };
         authority.receipts.set(key, result);
         evictOldest(authority.receipts, 128);
-        return { ...result, balance: copyCombatResources(result.balance) };
+        return {
+            ...result,
+            balance: copyCombatResources(result.balance),
+            ...(result.repairedHealth ? { repairedHealth: { ...result.repairedHealth } } : {}),
+        };
     }
 }
 
