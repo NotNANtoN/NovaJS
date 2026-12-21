@@ -2,7 +2,9 @@ import 'jasmine';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
+import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { v4 as uuid } from 'uuid';
 import {
     AURORAN_GOVT,
@@ -12,21 +14,44 @@ import {
     CONQUEST_SOL_SYSTEM,
     ConquestBotComponent,
     ConquestBotState,
+    enqueueConquestBotTransfer,
     evaluateShipCombatProfile,
     FEDERATION_GOVT,
     isBotRogue,
+    shouldBotRetreat,
 } from './conquest_config';
-import { spawnConquestBotEntity } from './conquest/bot_spawning';
+import {
+    applyConquestBotHullAndOutfitsSync,
+    spawnConquestBotEntity,
+} from './conquest/bot_spawning';
+import {
+    botTacticalCache,
+} from './conquest/tactical_assess';
+import { wrappedDistSq } from './conquest/runtime';
 import {
     createHeadlessConquestSim,
     SIM_PLANETS,
 } from './conquest_sim_harness';
 import { AppliedDamageEvent } from './death_plugin';
+import { DestructionStartedComponent } from './destruction_state';
 import { EntityBudgetResource } from './entity_budget';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
+import { JumpStateComponent } from './jump_plugin';
+import { OutfitsStateComponent } from './outfit_plugin';
 import { HarvestBeamStateComponent } from './planetary_harvest_plugin';
+import { initiateShipJump } from './ship_actions';
 import { ShipComponent } from './ship_plugin';
 import { TargetComponent } from './target_component';
+
+function createMulberry32(seed: number): () => number {
+    let a = seed >>> 0;
+    return () => {
+        a = (a + 0x6D2B79F5) >>> 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+    };
+}
 
 function freezeRosterSpawns(
     matchController: import('./conquest_match').ConquestMatchController,
@@ -34,12 +59,24 @@ function freezeRosterSpawns(
 ): void {
     for (const r of matchController.rosterValues()) {
         r.respawnAt = untilMs;
+        r.respawnRemainingMs = untilMs;
         r.initialLaunchSlot = undefined;
     }
 }
 
 describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
-    it('Micro-Sim 1 (David vs Goliath): Tier 0 Shuttle refuses suicide attack against Tier 5 Cruiser, flees when hit, docks at a different safe planet to heal gradually, and jumps out', async () => {
+    let originalRandom: () => number;
+
+    beforeEach(() => {
+        originalRandom = Math.random;
+        Math.random = createMulberry32(0xC040E57);
+    });
+
+    afterEach(() => {
+        Math.random = originalRandom;
+    });
+
+    it('Micro-Sim 1 (David vs Goliath): Tier 0 Shuttle refuses suicide attack against Tier 5 Cruiser, flees when hit, docks at a different safe planet to heal gradually, and relocates/jumps away', async () => {
         const sim = await createHeadlessConquestSim({
             ruleset: 'ffa',
             initialAsteroidsPerSystem: 0,
@@ -96,7 +133,7 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
 
         // Place Goliath camping Earth (0, 0) from (-260, 140) (295u from Earth -> Earth is camped!)
         // and David at (840, -380) (~1,216u from Goliath: inside 1,400u threat awareness,
-        // closer to Mars [1120, -680], so David flees, avoids Earth, docks at Mars, heals gradually, and jumps out!)
+        // closer to Mars [1120, -680], so David flees, avoids Earth, docks at Mars, heals gradually, and relocates/jumps away!)
         const davidEnt = spawnConquestBotEntity(
             sim.gameData,
             budget,
@@ -153,9 +190,10 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         let davidEverAttackedGoliath = false;
         let davidFled = false;
         let davidDockedNonEarth = false;
-        let davidDockedAtMs: number | undefined;
+        let davidDockedPlanetId: string | undefined;
         let davidUndockedDwellMs: number | undefined;
         let davidEscapedToAdjacentSystem = false;
+        let davidRelocatedAwayAfterUndock = false;
 
         for (let tick = 0; tick < 600; tick++) {
             const gMov = goliathEnt.components.get(MovementStateComponent);
@@ -165,21 +203,36 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
             }
             await sim.step(1);
 
-            const liveDavid = solWorld.entities.get(davidUuid);
-            if (liveDavid) {
-                const st = liveDavid.components.get(ConquestBotComponent)!;
-                const tgt = liveDavid.components.get(TargetComponent)?.target;
+            const liveDavidEntry = sim.getLiveBots().find(b =>
+                b.entity.components.get(ConquestBotComponent)?.botId === 'ffa-0');
+            if (liveDavidEntry) {
+                const st = liveDavidEntry.entity.components.get(ConquestBotComponent)!;
+                const tgt = liveDavidEntry.entity.components.get(TargetComponent)?.target;
                 if (st.mode === 'attack' && tgt === goliathUuid) {
                     davidEverAttackedGoliath = true;
                 }
                 if (st.mode === 'retreat') {
                     davidFled = true;
                 }
+                if (davidUndockedDwellMs !== undefined) {
+                    const dMov = liveDavidEntry.entity.components.get(MovementStateComponent);
+                    if (dMov) {
+                        const distFromGoliath = Math.sqrt(
+                            wrappedDistSq(dMov.position.x, dMov.position.y, -260, 140),
+                        );
+                        const distFromDockPlanet = davidDockedPlanetId === SIM_PLANETS.solMars.id
+                            ? Math.sqrt(wrappedDistSq(dMov.position.x, dMov.position.y, SIM_PLANETS.solMars.pos[0], SIM_PLANETS.solMars.pos[1]))
+                            : Math.sqrt(wrappedDistSq(dMov.position.x, dMov.position.y, SIM_PLANETS.solLuna.pos[0], SIM_PLANETS.solLuna.pos[1]));
+                        if (distFromGoliath > 900 && (distFromDockPlanet > 300 || st.mode === 'jump_escape')) {
+                            davidRelocatedAwayAfterUndock = true;
+                        }
+                    }
+                }
             }
 
             const dockedNow = sim.matchController.getRosterBot('ffa-0')?.docked;
-            if (dockedNow && davidDockedAtMs === undefined) {
-                davidDockedAtMs = sim.nowMs;
+            if (dockedNow && davidDockedPlanetId === undefined) {
+                davidDockedPlanetId = dockedNow.planetId;
                 if (dockedNow.planetId !== SIM_PLANETS.solEarth.id) {
                     davidDockedNonEarth = true;
                 }
@@ -200,9 +253,8 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         expect(davidUndockedDwellMs).toBeDefined();
         // Damaged bot heals gradually at 0.25/s -> must take > 1.5s (not instant 0ms reset!)
         expect(davidUndockedDwellMs!).toBeGreaterThan(1_500);
-        // After healing, David escapes via hyperjump or relocates cleanly (never stuck!)
-        const davidHealthyAndActive = davidEscapedToAdjacentSystem || davidRoster.alive;
-        expect(davidHealthyAndActive).toBeTrue();
+        // After healing, David must genuinely escape via hyperjump OR relocate far from Goliath/dock planet
+        expect(davidEscapedToAdjacentSystem || davidRelocatedAwayAfterUndock).toBeTrue();
     });
 
     it('Micro-Sim 2 (Predator vs Prey): Strong Tier 4 Cruiser hunts nearby winnable prey and scores a kill without chasing across the whole map', async () => {
@@ -379,7 +431,7 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         expect(tel.outfitsPurchasedCount).toBeGreaterThan(0);
     });
 
-    it('Full 240s Headless 3-System FFA Arena Sim (16 bots): proves real mining, planetary harvesting, cross-planet trading, outfits & hull upgrades, strength-gated combat, strategic fleeing, gradual healing, and 3-system circulation in < 5s', async () => {
+    it('Full 240s Headless 3-System FFA Arena Sim (16 bots): proves real mining, planetary harvesting, cross-planet trading, outfits & hull upgrades, strength-gated combat, strategic fleeing, gradual healing, and 3-system circulation', async () => {
         const wallStart = performance.now();
         const sim = await createHeadlessConquestSim({
             ruleset: 'ffa',
@@ -406,7 +458,7 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         // Check zero stuck/leaked roster bots
         let stuckDocked = 0;
         for (const r of sim.matchController.rosterValues()) {
-            if (r.docked && (sim.nowMs - r.docked.dockedAt) > 15_000) {
+            if (r.docked && r.docked.dockedElapsedMs > 15_000) {
                 stuckDocked++;
             }
         }
@@ -418,7 +470,7 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
             + `upgrades=${tel.hullUpgradesCount} (maxT=${tel.maxTierReached}) outfits=${tel.outfitsPurchasedCount} | `
             + `docks=${tel.dockCount}/${tel.undockCount} escJumps=${tel.escapeJumpsAfterUndock} jumps=${tel.jumpsCompleted} | `
             + `attacks=${tel.attackInitiations.length} (avgRatio=${avgAttackRatio.toFixed(2)}, suicides=${suicideAttacks.length}) `
-            + `flees=${tel.fleeInitiations.length} kills=${tel.shipKills}`,
+            + `flees=${tel.fleeInitiations.length} kills=${tel.shipKills} damagedDocks=${tel.damagedDockDwellsMs.length}`,
         );
 
         // 1. Real economy (zero fake passive credits!)
@@ -435,13 +487,12 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         expect(tel.maxTierReached).toBeGreaterThanOrEqual(2);
         expect(tel.outfitsPurchasedCount).toBeGreaterThan(2);
 
-        // 3. Real docking & gradual repair (damaged bots take > 1.5s, never instant 0ms reset)
+        // 3. Real docking & gradual repair (damaged non-upgraded docks MUST occur and take > 1.5s!)
         expect(tel.dockCount).toBeGreaterThan(8);
         expect(tel.undockCount).toBeGreaterThan(6);
-        if (tel.damagedDockDwellsMs.length > 0) {
-            const minDamagedDwell = Math.min(...tel.damagedDockDwellsMs);
-            expect(minDamagedDwell).toBeGreaterThan(1_150);
-        }
+        expect(tel.damagedDockDwellsMs.length).toBeGreaterThan(0);
+        const minDamagedDwell = Math.min(...tel.damagedDockDwellsMs);
+        expect(minDamagedDwell).toBeGreaterThan(1_500);
 
         // 4. Strength-gated combat & strategic fleeing (zero suicide dives into vastly stronger ships!)
         expect(suicideAttacks.length).toBe(0);
@@ -478,7 +529,7 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         }
         let stuckDocked = 0;
         for (const r of sim.matchController.rosterValues()) {
-            if (r.docked && (sim.nowMs - r.docked.dockedAt) > 15_000) {
+            if (r.docked && r.docked.dockedElapsedMs > 15_000) {
                 stuckDocked++;
             }
         }
@@ -504,4 +555,509 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         expect(rogueBotsNow).toBeLessThanOrEqual(3); // No mass friendly-fire civil war
         expect(stuckDocked).toBe(0);
     }, 20_000);
+
+    it('Regression (a): Admin resetBots & resetMatch with active and docked high-tier bots causes zero resurrection or roster corruption', async () => {
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'ffa',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        freezeRosterSpawns(sim.matchController);
+
+        const solWorld = sim.getWorld(CONQUEST_SOL_SYSTEM);
+        const budget = solWorld.resources.get(EntityBudgetResource)!;
+        for (const [id, ent] of [...solWorld.entities]) {
+            if (ent.components.has(ConquestBotComponent)) {
+                solWorld.entities.delete(id);
+            }
+        }
+
+        // Spawn an active Tier 4 bot right on Earth ready to dock on the very next tick,
+        // and place a second Tier 5 bot already docked on Mars.
+        const activeState: ConquestBotState = {
+            botId: 'ffa-0',
+            callsign: 'Whale Active',
+            archetype: 'capital',
+            personality: 'upgrader',
+            mode: 'haul',
+            factionGovt: FEDERATION_GOVT,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            tier: 4,
+            gatheredCredits: 80_000,
+            lastModeSwitchAt: sim.nowMs,
+            upgradePending: true,
+        };
+        const activeEnt = spawnConquestBotEntity(
+            sim.gameData,
+            budget,
+            activeState,
+            new Position(0, 0),
+        )!;
+        solWorld.entities.set('whale-active-uuid', activeEnt);
+        sim.matchController.markBotSpawned('ffa-0', CONQUEST_SOL_SYSTEM, 'whale-active-uuid', 'nova:140');
+        sim.matchController.markBotSpawned('ffa-1', CONQUEST_SOL_SYSTEM, 'whale-docked-uuid', 'nova:141');
+        const dockedAccepted = sim.matchController.dockRosterBot('ffa-1', 'whale-docked-uuid', {
+            planetId: SIM_PLANETS.solMars.id,
+            planetName: SIM_PLANETS.solMars.name,
+            planetPos: [...SIM_PLANETS.solMars.pos],
+            planetRadius: 80,
+            systemId: CONQUEST_SOL_SYSTEM,
+            dockedAt: sim.nowMs,
+            dockedElapsedMs: 500,
+            hullUpgraded: false,
+            startHealthRatio: 0.4,
+            shieldRatio: 0.5,
+            armorRatio: 0.5,
+            escapeAfterUndock: false,
+            nextMode: 'gather',
+            botState: { ...activeState, botId: 'ffa-1', tier: 5 },
+        });
+        expect(dockedAccepted).toBeTrue();
+        await sim.step(1);
+
+        // Trigger admin resetBots! On this exact tick, old entity 'whale-active-uuid' must NOT
+        // run tactical AI or dock/sync into the fresh Tier 0 roster, and docked 'ffa-1' is wiped!
+        sim.matchController.resetBots(sim.nowMs);
+        await sim.step(1);
+
+        expect(solWorld.entities.has('whale-active-uuid')).toBeFalse();
+        const fresh0 = sim.matchController.getRosterBot('ffa-0')!;
+        const fresh1 = sim.matchController.getRosterBot('ffa-1')!;
+        expect(fresh0.alive).toBeFalse();
+        expect(fresh0.tier).toBe(0);
+        expect(fresh0.docked).toBeUndefined();
+        expect(fresh1.alive).toBeFalse();
+        expect(fresh1.tier).toBe(0);
+        expect(fresh1.docked).toBeUndefined();
+
+        // Defense-in-depth: stale entityUuid cannot corrupt roster via direct calls either
+        sim.matchController.syncRosterBotProgress('ffa-0', CONQUEST_SOL_SYSTEM, 5, 99_999, 'whale-active-uuid');
+        expect(sim.matchController.getRosterBot('ffa-0')!.tier).toBe(0);
+        expect(sim.matchController.dockRosterBot('ffa-0', 'whale-active-uuid', {
+            planetId: SIM_PLANETS.solEarth.id,
+            planetName: SIM_PLANETS.solEarth.name,
+            planetPos: [0, 0],
+            planetRadius: 80,
+            systemId: CONQUEST_SOL_SYSTEM,
+            dockedAt: sim.nowMs,
+            dockedElapsedMs: 0,
+            hullUpgraded: false,
+            startHealthRatio: 1,
+            shieldRatio: 1,
+            armorRatio: 1,
+            escapeAfterUndock: false,
+            nextMode: 'gather',
+            botState: activeState,
+        })).toBeFalse();
+
+        // Also test startNewRound / resetMatch wiping docked bots cleanly
+        sim.matchController.resetMatch(sim.nowMs, true);
+        await sim.step(1);
+        for (const r of sim.matchController.rosterValues()) {
+            expect(r.docked).toBeUndefined();
+            expect(r.tier).toBe(0);
+        }
+    });
+
+    it('Regression (b): Dying/exploding bots (DestructionStartedComponent or armor <= 0) cannot dock, harvest, or jump', async () => {
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'ffa',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        freezeRosterSpawns(sim.matchController);
+
+        const solWorld = sim.getWorld(CONQUEST_SOL_SYSTEM);
+        const budget = solWorld.resources.get(EntityBudgetResource)!;
+        for (const [id, ent] of [...solWorld.entities]) {
+            if (ent.components.has(ConquestBotComponent)) {
+                solWorld.entities.delete(id);
+            }
+        }
+
+        // 1. Dying bot sitting directly on Earth in 'haul' mode must NOT dock!
+        const dyingHauler = spawnConquestBotEntity(
+            sim.gameData,
+            budget,
+            {
+                botId: 'ffa-0',
+                callsign: 'Dying Hauler',
+                archetype: 'gunship',
+                personality: 'upgrader',
+                mode: 'haul',
+                factionGovt: FEDERATION_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 1,
+                gatheredCredits: 50_000,
+                lastModeSwitchAt: sim.nowMs,
+                upgradePending: true,
+            },
+            new Position(0, 0),
+        )!;
+        dyingHauler.components.set(DestructionStartedComponent, true);
+        dyingHauler.components.set(HarvestBeamStateComponent, {
+            active: true,
+            planetId: SIM_PLANETS.solEarth.id,
+            planetUuid: `planet ${SIM_PLANETS.solEarth.id}`,
+            commodity: 'Luxury Goods',
+            rarity: 'rare',
+            progress: 0.5,
+        });
+        solWorld.entities.set('dying-hauler', dyingHauler);
+        sim.matchController.markBotSpawned('ffa-0', CONQUEST_SOL_SYSTEM, 'dying-hauler', 'nova:129');
+
+        // 2. Dying bot mid-jump in 'departing' phase must have its jump cancelled and NEVER transfer!
+        const dyingJumper = spawnConquestBotEntity(
+            sim.gameData,
+            budget,
+            {
+                botId: 'ffa-1',
+                callsign: 'Dying Jumper',
+                archetype: 'interceptor',
+                personality: 'raider',
+                mode: 'jump_escape',
+                factionGovt: FEDERATION_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 2,
+                gatheredCredits: 0,
+                lastModeSwitchAt: sim.nowMs,
+                upgradePending: false,
+            },
+            new Position(2_000, 0),
+        )!;
+        initiateShipJump(dyingJumper, CONQUEST_SOL_SYSTEM, CONQUEST_FRONTIER_SYSTEM, sim.nowMs);
+        dyingJumper.components.get(ArmorComponent)!.current = 0;
+        dyingJumper.components.set(DestructionStartedComponent, true);
+        solWorld.entities.set('dying-jumper', dyingJumper);
+        sim.matchController.markBotSpawned('ffa-1', CONQUEST_SOL_SYSTEM, 'dying-jumper', 'nova:144');
+
+        await sim.step(3);
+
+        // Dying hauler never docked and its harvest beam was cleared!
+        expect(sim.matchController.getRosterBot('ffa-0')!.docked).toBeUndefined();
+        expect(dyingHauler.components.has(HarvestBeamStateComponent)).toBeFalse();
+        // Dying jumper had its JumpStateComponent cancelled and never transferred to Frontier!
+        expect(dyingJumper.components.has(JumpStateComponent)).toBeFalse();
+        expect(sim.matchController.getRosterBot('ffa-1')!.currentSystem).toBe(CONQUEST_SOL_SYSTEM);
+    });
+
+    it('Regression (c): Cross-room clock skew (+60s offset between Sol and Frontier) does not falsely kill transferring bots or stall docked/respawning bots', async () => {
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'conquest',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        freezeRosterSpawns(sim.matchController);
+
+        const solWorld = sim.getWorld(CONQUEST_SOL_SYSTEM);
+        const frontierWorld = sim.getWorld(CONQUEST_FRONTIER_SYSTEM);
+        const solTime = solWorld.resources.get(TimeResource)!;
+        const frontierTime = frontierWorld.resources.get(TimeResource)!;
+
+        // Apply +60,000ms clock skew: Frontier is 60s ahead of Sol!
+        solTime.time = 10_000;
+        frontierTime.time = 70_000;
+        solTime.delta_ms = 50;
+        solTime.delta_s = 0.05;
+        frontierTime.delta_ms = 50;
+        frontierTime.delta_s = 0.05;
+
+        // 1. Transfer initiated from Sol (t=10_000) to Frontier (t=70_000) must NOT be killed by 60s skew!
+        sim.matchController.markBotTransferred('fed-0', CONQUEST_FRONTIER_SYSTEM, 2, 5_000, solTime.time);
+        for (let i = 0; i < 10; i++) {
+            frontierTime.time += 50;
+            frontierWorld.step();
+        }
+        expect(sim.matchController.getRosterBot('fed-0')!.alive).toBeTrue();
+
+        // Enqueue the transfer packet -> bot arrives cleanly in Frontier!
+        enqueueConquestBotTransfer({
+            from: CONQUEST_SOL_SYSTEM,
+            to: CONQUEST_FRONTIER_SYSTEM,
+            departurePosition: [1_000, 0],
+            matchGeneration: sim.matchController.getMatchGeneration(),
+            botResetGeneration: sim.matchController.getBotResetGeneration(),
+            botState: {
+                botId: 'fed-0',
+                callsign: 'Skew Pilot',
+                archetype: 'interceptor',
+                personality: 'raider',
+                mode: 'attack',
+                factionGovt: FEDERATION_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 2,
+                gatheredCredits: 5_000,
+                lastModeSwitchAt: solTime.time,
+                upgradePending: false,
+            },
+        }, sim.transferQueue);
+        frontierTime.time += 50;
+        frontierWorld.step();
+        expect(sim.matchController.getRosterBot('fed-0')!.spawnedInWorld).toBeTrue();
+
+        // 2. Bot dies in Frontier (t=70_550) with 2s respawn cooldown -> Sol (t=10_000) MUST respawn it in ~2s!
+        sim.matchController.markBotDied('fed-0', frontierTime.time, 2_000);
+        for (let i = 0; i < 45; i++) {
+            solTime.time += 50;
+            solWorld.step();
+        }
+        expect(sim.matchController.getRosterBot('fed-0')!.alive).toBeTrue();
+        expect(sim.matchController.getRosterBot('fed-0')!.spawnedInWorld).toBeTrue();
+
+        // 3. Docked bot with dockedAt recorded at skewed timestamp still undocks in ~1.25s of Sol dt!
+        const spawnedUuid = sim.matchController.getRosterBot('fed-0')!.entityUuid!;
+        const dockedOk = sim.matchController.dockRosterBot('fed-0', spawnedUuid, {
+            planetId: SIM_PLANETS.solEarth.id,
+            planetName: SIM_PLANETS.solEarth.name,
+            planetPos: [0, 0],
+            planetRadius: 80,
+            systemId: CONQUEST_SOL_SYSTEM,
+            dockedAt: 999_999, // Wildly skewed timestamp!
+            dockedElapsedMs: 0,
+            hullUpgraded: true,
+            startHealthRatio: 1,
+            shieldRatio: 1,
+            armorRatio: 1,
+            escapeAfterUndock: false,
+            nextMode: 'gather',
+            botState: {
+                botId: 'fed-0',
+                callsign: 'Skew Pilot',
+                archetype: 'interceptor',
+                personality: 'raider',
+                mode: 'gather',
+                factionGovt: FEDERATION_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 0,
+                gatheredCredits: 0,
+                lastModeSwitchAt: solTime.time,
+                upgradePending: false,
+            },
+        });
+        expect(dockedOk).toBeTrue();
+        solWorld.entities.delete(spawnedUuid);
+        for (let i = 0; i < 30; i++) {
+            solTime.time += 50;
+            solWorld.step();
+        }
+        expect(sim.matchController.getRosterBot('fed-0')!.docked).toBeUndefined();
+        expect(sim.matchController.getRosterBot('fed-0')!.spawnedInWorld).toBeTrue();
+    });
+
+    it('Regression (d): In-place hull upgrade preserves ownedOutfits with ShipOutfitsProvider active AND ConquestBotComponent suppresses server-only WebSocket deltas', async () => {
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'ffa',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        freezeRosterSpawns(sim.matchController);
+
+        const solWorld = sim.getWorld(CONQUEST_SOL_SYSTEM);
+        const budget = solWorld.resources.get(EntityBudgetResource)!;
+        const deltaMaker = solWorld.resources.get(DeltaResource)!;
+
+        const botState: ConquestBotState = {
+            callsign: 'Outfitted Miner',
+            archetype: 'gunship',
+            personality: 'upgrader',
+            mode: 'gather',
+            factionGovt: FEDERATION_GOVT,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            tier: 1,
+            gatheredCredits: 0,
+            lastModeSwitchAt: sim.nowMs,
+            upgradePending: false,
+            ownedOutfits: {
+                'conquest:mining_tractor': 1,
+                'conquest:shield_overcharger': 1,
+            },
+        };
+        const botEnt = spawnConquestBotEntity(sim.gameData, budget, botState, new Position(300, 0))!;
+        solWorld.entities.set('outfitted-bot', botEnt);
+        await sim.step(2);
+
+        // Upgrade hull in-place to Tier 2 while keeping ownedOutfits
+        const tier2Ship = sim.gameData.data.Ship.getCached('nova:145')!;
+        applyConquestBotHullAndOutfitsSync(botEnt, tier2Ship, botState.ownedOutfits, sim.gameData, {
+            setShipComponent: true,
+            restoreHealth: true,
+        });
+        await sim.step(3);
+        await sim.flushAsync();
+
+        // ShipOutfitsProvider MUST NOT have clobbered our Conquest ownedOutfits!
+        const outfits = botEnt.components.get(OutfitsStateComponent)!;
+        expect(outfits.get('conquest:mining_tractor')?.count).toBe(1);
+        expect(outfits.get('conquest:shield_overcharger')?.count).toBe(1);
+
+        // Verify ConquestBotComponent slim delta replication:
+        // Consume initial full state first
+        deltaMaker.getDelta(botEnt);
+        // Mutating server-only fields emits ZERO ConquestBotComponent deltas!
+        botState.gatheredCredits += 25_000;
+        botState.lastModeSwitchAt += 1_000;
+        botState.upgradePending = true;
+        botState.carriedCargo = [{ commodity: 'Rare Crystals', tons: 5 }];
+        const noDelta = deltaMaker.getDelta(botEnt);
+        expect(noDelta?.componentDeltas?.has(ConquestBotComponent.name) ?? false).toBeFalse();
+
+        // Mutating client-visible field (`tier`) DOES emit a slim delta!
+        botState.tier = 2;
+        const tierDelta = deltaMaker.getDelta(botEnt);
+        expect(tierDelta?.componentDeltas?.has(ConquestBotComponent.name)).toBeTrue();
+    });
+
+    it('Regression (e): Team Conquest bot in rival faction homeworld refuses to dock/trade there and routes out toward Frontier/home', async () => {
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'conquest',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        freezeRosterSpawns(sim.matchController);
+
+        const auroraWorld = sim.getWorld(CONQUEST_AURORA_SYSTEM);
+        const budget = auroraWorld.resources.get(EntityBudgetResource)!;
+        for (const [id, ent] of [...auroraWorld.entities]) {
+            if (ent.components.has(ConquestBotComponent)) {
+                auroraWorld.entities.delete(id);
+            }
+        }
+
+        // Place a Federation bot carrying sellable cargo + upgrade credits RIGHT ON Aurora Prime!
+        const fedInvaderState: ConquestBotState = {
+            botId: 'fed-0',
+            callsign: 'Fed Raider',
+            archetype: 'gunship',
+            personality: 'upgrader',
+            mode: 'haul',
+            factionGovt: FEDERATION_GOVT,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            tier: 2,
+            gatheredCredits: 50_000,
+            lastModeSwitchAt: sim.nowMs,
+            upgradePending: true,
+            carriedCargo: [{ commodity: 'Rare Crystals', tons: 8, originSystemId: CONQUEST_FRONTIER_SYSTEM }],
+        };
+        const fedInvader = spawnConquestBotEntity(
+            sim.gameData,
+            budget,
+            fedInvaderState,
+            new Position(0, 0),
+        )!;
+        auroraWorld.entities.set('fed-invader', fedInvader);
+        sim.matchController.markBotSpawned('fed-0', CONQUEST_AURORA_SYSTEM, 'fed-invader', 'nova:145');
+
+        // Step 15 simulated seconds: must NEVER dock on Aurora Prime and must jump out to Frontier!
+        let everDockedInAurora = false;
+        let jumpedBackToFrontier = false;
+        for (let i = 0; i < 300; i++) {
+            await sim.step(1);
+            const r = sim.matchController.getRosterBot('fed-0')!;
+            if (r.docked && r.docked.systemId === CONQUEST_AURORA_SYSTEM) {
+                everDockedInAurora = true;
+            }
+            if (r.currentSystem === CONQUEST_FRONTIER_SYSTEM) {
+                jumpedBackToFrontier = true;
+                break;
+            }
+        }
+
+        expect(everDockedInAurora).toBeFalse();
+        expect(jumpedBackToFrontier).toBeTrue();
+    });
+
+    it('Regression (f): Distant flying-away Tier-5 Cruiser does not mask a close rushing Tier-4 Destroyer in force balance & retreat logic', async () => {
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'ffa',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        freezeRosterSpawns(sim.matchController);
+
+        const solWorld = sim.getWorld(CONQUEST_SOL_SYSTEM);
+        const budget = solWorld.resources.get(EntityBudgetResource)!;
+        for (const [id, ent] of [...solWorld.entities]) {
+            if (ent.components.has(ConquestBotComponent)) {
+                solWorld.entities.delete(id);
+            }
+        }
+
+        // Self: Tier 1 Scout at (0, 0) (guardian keepout = 850u)
+        const scoutState: ConquestBotState = {
+            callsign: 'Scout',
+            archetype: 'interceptor',
+            personality: 'guardian',
+            mode: 'gather',
+            factionGovt: FEDERATION_GOVT,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            tier: 1,
+            gatheredCredits: 0,
+            lastModeSwitchAt: sim.nowMs,
+            upgradePending: false,
+        };
+        const scout = spawnConquestBotEntity(sim.gameData, budget, scoutState, new Position(0, 0))!;
+        // Threat A: Tier 6 Carrier at 1,300u (> 850u keepout) flying AWAY (+200, 0)
+        const distantCarrier = spawnConquestBotEntity(
+            sim.gameData,
+            budget,
+            { ...scoutState, callsign: 'Distant Carrier', archetype: 'capital', tier: 6, factionGovt: AURORAN_GOVT },
+            new Position(1_300, 0),
+            new Angle(0),
+            new Vector(200, 0),
+        )!;
+        // Threat B: Tier 4 Gunboat at 450u (inside 850u keepout!) rushing INWARD (-220, 0)
+        const closeRusher = spawnConquestBotEntity(
+            sim.gameData,
+            budget,
+            { ...scoutState, callsign: 'Close Rusher', archetype: 'gunship', tier: 4, factionGovt: AURORAN_GOVT },
+            new Position(450, 0),
+            new Angle(0),
+            new Vector(-220, 0),
+        )!;
+
+        solWorld.entities.set('scout', scout);
+        solWorld.entities.set('distant-carrier', distantCarrier);
+        solWorld.entities.set('close-rusher', closeRusher);
+        await sim.flushAsync();
+        await sim.step(1);
+
+        const scoutProfile = evaluateShipCombatProfile({
+            shipId: scout.components.get(ShipComponent)?.id,
+            botTier: 1,
+            shield: scout.components.get(ShieldComponent),
+            armor: scout.components.get(ArmorComponent),
+            gameData: sim.gameData,
+        });
+        const out = botTacticalCache.get(scout)!;
+        expect(out).toBeDefined();
+
+        // Distant carrier wins overall strongestThreat*, flying away outside keepout...
+        expect(out.strongestThreatUuid).toBe('distant-carrier');
+        expect(out.strongestThreatClosing).toBeFalse();
+        expect(out.strongestThreatDist!).toBeGreaterThan(1_200);
+        // ...while strongestImmediateThreat* MUST capture the close rushing Gunboat!
+        expect(out.strongestImmediateThreatRating!).toBeGreaterThan(scoutProfile.combatRating * 1.2);
+        expect(out.strongestImmediateThreatDist!).toBeLessThan(600);
+        expect(out.strongestImmediateThreatClosing).toBeTrue();
+
+        // And both shouldBotRetreat AND live tactical AI MUST trigger retreat!
+        expect(out.retreatRecommended).toBeTrue();
+        expect(scoutState.mode).toBe('retreat');
+        expect(shouldBotRetreat({
+            selfTier: 1,
+            selfHealthRatio: 1,
+            friendlyPower: out.friendlyPower,
+            enemyPower: out.enemyPower,
+            maxEnemyTier: out.maxEnemyTier,
+            personality: 'guardian',
+            isFfa: true,
+            selfRating: scoutProfile.combatRating,
+            strongestThreatRating: out.strongestThreatRating,
+            strongestThreatDist: out.strongestThreatDist,
+            strongestThreatClosing: out.strongestThreatClosing,
+            strongestImmediateThreatRating: out.strongestImmediateThreatRating,
+            strongestImmediateThreatDist: out.strongestImmediateThreatDist,
+            strongestImmediateThreatClosing: out.strongestImmediateThreatClosing,
+        })).toBeTrue();
+    });
 });

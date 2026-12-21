@@ -151,6 +151,7 @@ export interface ConquestTelemetryHook {
         endHealthRatio: number,
         escapeJump: boolean,
         now: number,
+        hullUpgraded?: boolean,
     ): void;
     onHullUpgraded?(
         systemId: string,
@@ -250,6 +251,8 @@ export interface ConquestRuntimeState {
     lastEnemySeenByBot: Map<string, number>;
     botHarvestAccumMsByBot: Map<string, number>;
     friendlyFireByPair: Map<string, FriendlyFireAccumulator>;
+    shipCombatRatingByUuid: Map<string, number>;
+    shipRatingsUpdatedAt?: number;
     lastStateBroadcast?: { at: number; version: number };
     lastPilotSyncAt?: number;
 }
@@ -262,6 +265,7 @@ export function createConquestRuntimeState(): ConquestRuntimeState {
         lastEnemySeenByBot: new Map(),
         botHarvestAccumMsByBot: new Map(),
         friendlyFireByPair: new Map(),
+        shipCombatRatingByUuid: new Map(),
     };
 }
 
@@ -281,6 +285,8 @@ export function resetConquestRuntimeState(runtime?: ConquestRuntimeState): void 
     runtime.lastEnemySeenByBot.clear();
     runtime.botHarvestAccumMsByBot.clear();
     runtime.friendlyFireByPair.clear();
+    runtime.shipCombatRatingByUuid.clear();
+    runtime.shipRatingsUpdatedAt = undefined;
     runtime.lastStateBroadcast = undefined;
     runtime.lastPilotSyncAt = undefined;
 }
@@ -309,11 +315,24 @@ export function warmConquestHulls(
         return;
     }
     warmedGameDataSets.add(gameData);
+    const warmOutfitAndWeapons = (outfitId: string) => {
+        void gameData.data.Outfit.get?.(outfitId)?.then(outfit => {
+            if (!outfit?.weapons) return;
+            for (const weaponId of Object.keys(outfit.weapons)) {
+                void gameData.data.Weapon.get?.(weaponId)?.catch(() => {});
+            }
+        })?.catch(() => {});
+    };
     for (const id of ALL_CONQUEST_UPGRADE_HULLS) {
-        void gameData.data.Ship.get(id).catch(() => {});
+        void gameData.data.Ship.get(id).then(ship => {
+            if (!ship?.outfits) return;
+            for (const outfitId of Object.keys(ship.outfits)) {
+                warmOutfitAndWeapons(outfitId);
+            }
+        }).catch(() => {});
     }
     for (const outfitId of CONQUEST_BOT_OUTFIT_IDS) {
-        void gameData.data.Outfit.get?.(outfitId)?.catch(() => {});
+        warmOutfitAndWeapons(outfitId);
     }
 }
 

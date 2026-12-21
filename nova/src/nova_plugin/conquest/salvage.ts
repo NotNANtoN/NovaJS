@@ -39,6 +39,7 @@ import {
     conquestFactionFromGovt,
     estimateHullCombatTier,
     evaluateShipCombatProfile,
+    getOrCreateConquestBotBrain,
     isArenaMode,
     isBotRogue,
     isConquestMode,
@@ -67,6 +68,7 @@ export const ConquestBotRuntimeCleanupSystem = new System({
     step(_bot, botUuid, runtime) {
         runtime.lastEnemySeenByBot.delete(botUuid);
         runtime.botHarvestAccumMsByBot.delete(botUuid);
+        runtime.shipCombatRatingByUuid.delete(botUuid);
         for (const key of runtime.friendlyFireByPair.keys()) {
             const sep = key.indexOf(':');
             if (key.slice(0, sep) === botUuid || key.slice(sep + 1) === botUuid) {
@@ -79,8 +81,9 @@ export const ConquestBotRuntimeCleanupSystem = new System({
 /**
  * Tracks per-bot incoming damage telemetry (`recentDamageAccum`,
  * `recentDamageUpdatedAt`, `lastAttackerUuid`, `lastAttackerRating`,
- * `lastAttackerAt`) on `AppliedDamageEvent` in both Conquest and FFA so
- * bots immediately detect incoming lethal DPS or a stronger attacker and flee!
+ * `lastAttackerAt`) on the non-replicated `ConquestBotBrainComponent` on
+ * `AppliedDamageEvent` in both Conquest and FFA so bots immediately detect
+ * incoming lethal DPS or a stronger attacker and flee with zero WebSocket churn.
  */
 export const ConquestBotDamageTelemetrySystem = new System({
     name: 'ConquestBotDamageTelemetry',
@@ -88,6 +91,7 @@ export const ConquestBotDamageTelemetrySystem = new System({
     args: [
         AppliedDamageEvent,
         ConquestBotComponent,
+        GetEntity,
         UUID,
         Entities,
         PlatformResource,
@@ -97,7 +101,8 @@ export const ConquestBotDamageTelemetrySystem = new System({
     ] as const,
     step(
         { shield: shieldDamage, armor: armorDamage, damager },
-        victimBot,
+        _victimBot,
+        victimEntity,
         victimUuid,
         entities,
         platform,
@@ -112,15 +117,16 @@ export const ConquestBotDamageTelemetrySystem = new System({
         if (!(totalDamage > 0)) {
             return;
         }
+        const brain = getOrCreateConquestBotBrain(victimEntity);
         const now = time?.time ?? 0;
-        const prevUpdatedAt = victimBot.recentDamageUpdatedAt;
+        const prevUpdatedAt = brain.recentDamageUpdatedAt;
         const tauSec = CONQUEST_RECENT_DAMAGE_DECAY_TAU_MS / 1_000;
         const dtSec = prevUpdatedAt !== undefined && now >= prevUpdatedAt
             ? (now - prevUpdatedAt) / 1_000
             : 10;
-        const decayed = (victimBot.recentDamageAccum ?? 0) * Math.exp(-dtSec / tauSec);
-        victimBot.recentDamageAccum = decayed + totalDamage;
-        victimBot.recentDamageUpdatedAt = now;
+        const decayed = (brain.recentDamageAccum ?? 0) * Math.exp(-dtSec / tauSec);
+        brain.recentDamageAccum = decayed + totalDamage;
+        brain.recentDamageUpdatedAt = now;
 
         const attribution = resolveDamageSource(damager, entities);
         const attackerUuid = attribution?.attacker;
@@ -145,9 +151,9 @@ export const ConquestBotDamageTelemetrySystem = new System({
             movementPhysics: attackerEnt.components.get(MovementPhysicsComponent),
             gameData,
         });
-        victimBot.lastAttackerUuid = attackerUuid;
-        victimBot.lastAttackerRating = attackerProfile.combatRating;
-        victimBot.lastAttackerAt = now;
+        brain.lastAttackerUuid = attackerUuid;
+        brain.lastAttackerRating = attackerProfile.combatRating;
+        brain.lastAttackerAt = now;
     },
 });
 

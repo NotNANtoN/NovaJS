@@ -15,6 +15,8 @@ import {
     CONQUEST_ROGUE_DURATION_MS,
     CONQUEST_TACTICAL_AWARENESS_RADIUS,
     CONQUEST_THREAT_AWARENESS_RADIUS,
+    ConquestBotBrain,
+    ConquestBotBrainComponent,
     ConquestBotState,
     estimateHullCombatTier,
     evaluateShipCombatPower,
@@ -24,6 +26,7 @@ import {
     isBotRogue,
     isConquestMode,
     isTargetWinnableForBot,
+    personalityThreatKeepoutDist,
     playerConquestFaction,
     scoreEnemyTargetUtility,
     ShipCombatProfile,
@@ -31,6 +34,7 @@ import {
 import { TargetComponent } from '../target_component';
 import {
     ConquestBotsRows,
+    ConquestRuntimeState,
     ConquestShipsRows,
     ConquestSystemPlanet,
     wrappedDelta,
@@ -53,7 +57,10 @@ export interface BotTacticalCache {
     lastObservedHp?: number;
     lastDamagedAt?: number;
     retreatCooldownUntil?: number;
-    // Physics-grounded surrounding-ship awareness
+    // Physics-grounded surrounding-ship awareness (cached at ~8 Hz)
+    selfProfile?: ShipCombatProfile;
+    selfProfileShipId?: string;
+    selfProfileTier?: number;
     selfRating?: number;
     selfDps?: number;
     selfEffectiveHp?: number;
@@ -63,6 +70,9 @@ export interface BotTacticalCache {
     strongestThreatUuid?: string;
     strongestThreatDist?: number;
     strongestThreatClosing?: boolean;
+    strongestImmediateThreatRating?: number;
+    strongestImmediateThreatDist?: number;
+    strongestImmediateThreatClosing?: boolean;
     bestWinnableTargetUuid?: string;
     bestWinnableTargetRating?: number;
     bestWinnableTargetDist?: number;
@@ -102,19 +112,25 @@ export const botTacticalCache = new WeakMap<Entity, BotTacticalCache>();
 export const tacticalShipScratch: TacticalShipSummary[] = [];
 export const dyingShipHazardsScratch: DyingShipHazard[] = [];
 
-/** Preallocated maps for zero-alloc anti-dogpile and escort threat awareness. */
+/** Preallocated maps for zero-alloc anti-dogpile, escort threat, and planet defense awareness. */
 const fedAttackerCountsScratch = new Map<string, number>();
 const aurAttackerCountsScratch = new Map<string, number>();
 const ffaAttackerCountsScratch = new Map<string, number>();
 const botTargetByUuidScratch = new Map<string, string>();
 const fedThreatenedByScratch = new Set<string>();
 const aurThreatenedByScratch = new Set<string>();
+const planetAllyDefenseScratch = new Map<string, number>();
 
 export function buildTacticalShipSummaries(
     ships: ConquestShipsRows,
     nowMs = 0,
     gameData?: GameDataInterface,
+    runtime?: ConquestRuntimeState,
 ): void {
+    if (runtime) {
+        runtime.shipCombatRatingByUuid.clear();
+        runtime.shipRatingsUpdatedAt = nowMs;
+    }
     let count = 0;
     let dyingCount = 0;
     for (let i = 0; i < ships.length; i++) {
@@ -232,6 +248,9 @@ export function buildTacticalShipSummaries(
             entry.combatRating = profile.combatRating;
             entry.isRogue = candRogue;
         }
+        if (runtime) {
+            runtime.shipCombatRatingByUuid.set(candidateUuid, profile.combatRating);
+        }
         count++;
     }
     tacticalShipScratch.length = count;
@@ -258,7 +277,8 @@ export function buildTacticalEngagementMaps(
         const [botUuid, botState, , , , targetComp, , disabled, , , botEnt] = bots[i]!;
         if (disabled) continue;
         if (!isFfa) {
-            const lastAttacker = botState.lastAttackerUuid ?? botEnt.components.get(LastAttackerComponent);
+            const brain = botEnt.components.get(ConquestBotBrainComponent);
+            const lastAttacker = brain?.lastAttackerUuid ?? botEnt.components.get(LastAttackerComponent);
             if (lastAttacker) {
                 if (botState.factionGovt === FEDERATION_GOVT) {
                     fedThreatenedByScratch.add(lastAttacker);
@@ -335,6 +355,9 @@ export function assessLocalForceBalanceInto(
     out.strongestThreatUuid = undefined;
     out.strongestThreatDist = Infinity;
     out.strongestThreatClosing = false;
+    out.strongestImmediateThreatRating = 0;
+    out.strongestImmediateThreatDist = Infinity;
+    out.strongestImmediateThreatClosing = false;
     out.bestWinnableTargetUuid = undefined;
     out.bestWinnableTargetRating = 0;
     out.bestWinnableTargetDist = Infinity;
@@ -351,7 +374,8 @@ export function assessLocalForceBalanceInto(
         }
     }
 
-    const lastAttacker = botState.lastAttackerUuid ?? botEntity.components.get(LastAttackerComponent);
+    const brain = botEntity.components.get(ConquestBotBrainComponent);
+    const lastAttacker = brain?.lastAttackerUuid ?? botEntity.components.get(LastAttackerComponent);
     const currentTargetUuid = botEntity.components.get(TargetComponent)?.target;
     const botFaction = botState.factionGovt;
     let selfRogue = !isFfa && isBotRogue(botState, nowMs);
@@ -398,9 +422,11 @@ export function assessLocalForceBalanceInto(
 
     // Pass 1: accumulate local ally strength (within 750u ONLY) and allied planet
     // defense coverage so winnability and planet safety checks are accurate!
-    const planetAllyDefense = systemPlanets && !isFfa && !selfRogue
-        ? new Map<string, number>()
-        : undefined;
+    let planetAllyDefense: Map<string, number> | undefined;
+    if (systemPlanets && !isFfa && !selfRogue) {
+        planetAllyDefenseScratch.clear();
+        planetAllyDefense = planetAllyDefenseScratch;
+    }
     for (let i = 0; i < tacticalShipScratch.length; i++) {
         const cand = tacticalShipScratch[i]!;
         if (cand.uuid === botUuid) continue;
@@ -545,6 +571,22 @@ export function assessLocalForceBalanceInto(
                 out.strongestThreatDist = dist;
                 out.strongestThreatClosing = isClosing;
             }
+
+            // Track immediate threats (within keepout range OR actively closing) separately
+            // so a distant stronger ship flying away can NEVER mask a closer rushing threat!
+            const keepoutDist = personalityThreatKeepoutDist(botState.personality);
+            if (dist <= keepoutDist || isClosing) {
+                const prevImmediateRating = out.strongestImmediateThreatRating ?? 0;
+                const prevImmediateDist = out.strongestImmediateThreatDist ?? Infinity;
+                if (
+                    cand.combatRating > prevImmediateRating
+                    || (cand.combatRating === prevImmediateRating && dist < prevImmediateDist)
+                ) {
+                    out.strongestImmediateThreatRating = cand.combatRating;
+                    out.strongestImmediateThreatDist = dist;
+                    out.strongestImmediateThreatClosing = isClosing;
+                }
+            }
         }
 
         if (dSq > MAX_PURSUIT_RANGE_SQ) {
@@ -670,22 +712,29 @@ export function switchBotMode(
     mode: ConquestBotState['mode'],
     now: number,
     clearSquad = false,
+    brain?: ConquestBotBrain,
 ): void {
     state.mode = mode;
     state.lastModeSwitchAt = now;
     if (mode !== 'retreat') {
         delete state.repairingUntil;
-        delete state.retreatPlanetId;
+        if (brain) delete brain.retreatPlanetId;
     }
-    if (mode !== 'harvest') {
-        delete state.harvestPlanetId;
+    if (mode !== 'harvest' && brain) {
+        delete brain.harvestPlanetId;
     }
-    if (mode !== 'haul') {
-        delete state.haulPlanetId;
+    if (mode !== 'haul' && brain) {
+        delete brain.haulPlanetId;
     }
-    if (mode !== 'raid' && mode !== 'jump_escape' && mode !== 'haul' && mode !== 'retreat') {
-        delete state.jumpDestination;
-        delete state.jumpArrivalMode;
+    if (
+        brain
+        && mode !== 'raid'
+        && mode !== 'jump_escape'
+        && mode !== 'haul'
+        && mode !== 'retreat'
+    ) {
+        delete brain.jumpDestination;
+        delete brain.jumpArrivalMode;
     }
     if (clearSquad) {
         delete state.squadId;

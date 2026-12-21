@@ -1,5 +1,6 @@
 import * as t from 'io-ts';
 import { Component } from 'nova_ecs/component';
+import type { Entity } from 'nova_ecs/entity';
 import type { MovementPhysics } from 'nova_ecs/plugins/movement_plugin';
 import { excludeFromStateHash, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Resource } from 'nova_ecs/resource';
@@ -440,19 +441,6 @@ export const ConquestBotStateCodec = t.intersection([
         personality: ConquestBotPersonalityCodec,
         rogueUntil: t.number,
         repairingUntil: t.number,
-        harvestPlanetId: t.string,
-        haulPlanetId: t.string,
-        retreatPlanetId: t.string,
-        avoidPlanetId: t.string,
-        avoidPlanetUntil: t.number,
-        jumpDestination: t.string,
-        jumpArrivalMode: ConquestBotModeCodec,
-        jumpRetryAfter: t.number,
-        recentDamageAccum: t.number,
-        recentDamageUpdatedAt: t.number,
-        lastAttackerUuid: t.string,
-        lastAttackerRating: t.number,
-        lastAttackerAt: t.number,
     }),
 ]);
 
@@ -466,6 +454,41 @@ replicationPolicies.register(ConquestBotComponent, {
     authority: 'server',
 });
 excludeFromStateHash(ConquestBotComponent.name);
+
+/**
+ * Non-replicated server-only AI runtime state for Conquest/FFA bots (recent
+ * incoming damage telemetry, active planet/jump commitments, jump backoff).
+ * Kept off `ConquestBotComponent` so high-frequency server AI mutations never
+ * serialize over WebSockets.
+ */
+export interface ConquestBotBrain {
+    harvestPlanetId?: string;
+    haulPlanetId?: string;
+    retreatPlanetId?: string;
+    avoidPlanetId?: string;
+    avoidPlanetUntil?: number;
+    jumpDestination?: string;
+    jumpArrivalMode?: ConquestBotMode;
+    jumpRetryAfter?: number;
+    recentDamageAccum?: number;
+    recentDamageUpdatedAt?: number;
+    lastAttackerUuid?: string;
+    lastAttackerRating?: number;
+    lastAttackerAt?: number;
+}
+
+export const ConquestBotBrainComponent =
+    new Component<ConquestBotBrain>('ConquestBotBrainComponent');
+excludeFromStateHash(ConquestBotBrainComponent.name);
+
+export function getOrCreateConquestBotBrain(entity: Entity): ConquestBotBrain {
+    let brain = entity.components.get(ConquestBotBrainComponent);
+    if (!brain) {
+        brain = {};
+        entity.components.set(ConquestBotBrainComponent, brain);
+    }
+    return brain;
+}
 
 export interface ConquestBotTransfer {
     from: string;
@@ -818,28 +841,43 @@ export function evaluateShipCombatProfile(
 }
 
 /**
- * Pure exponentially-decayed incoming DPS estimator from `ConquestBotState`
+ * Pure exponentially-decayed incoming DPS estimator from `ConquestBotBrain`
  * damage telemetry (no per-tick mutation needed).
  */
 export function computeRecentIncomingDps(
-    bot: Pick<ConquestBotState, 'recentDamageAccum' | 'recentDamageUpdatedAt'> | undefined,
+    brain: Pick<ConquestBotBrain, 'recentDamageAccum' | 'recentDamageUpdatedAt'> | undefined,
     nowMs: number,
 ): number {
     if (
-        !bot
-        || bot.recentDamageAccum === undefined
-        || bot.recentDamageAccum <= 0
-        || bot.recentDamageUpdatedAt === undefined
+        !brain
+        || brain.recentDamageAccum === undefined
+        || brain.recentDamageAccum <= 0
+        || brain.recentDamageUpdatedAt === undefined
     ) {
         return 0;
     }
-    const elapsedMs = Math.max(0, nowMs - bot.recentDamageUpdatedAt);
+    const elapsedMs = Math.max(0, nowMs - brain.recentDamageUpdatedAt);
     if (elapsedMs > CONQUEST_RECENT_DAMAGE_DECAY_TAU_MS * 5) {
         return 0;
     }
     const tauSec = CONQUEST_RECENT_DAMAGE_DECAY_TAU_MS / 1_000;
-    const decayed = bot.recentDamageAccum * Math.exp(-(elapsedMs / 1_000) / tauSec);
+    const decayed = brain.recentDamageAccum * Math.exp(-(elapsedMs / 1_000) / tauSec);
     return decayed / tauSec;
+}
+
+/**
+ * Keepout distance for stronger hostile ships scaled by bot personality.
+ * Shared between `assessLocalForceBalanceInto` and `shouldBotRetreat`.
+ */
+export function personalityThreatKeepoutDist(personality?: ConquestBotPersonality): number {
+    switch (personality) {
+        case 'upgrader': return 1_200;
+        case 'guardian': return 850;
+        case 'curious': return 1_150;
+        case 'raider': return 900;
+        case 'opportunist': return 1_050;
+        default: return 950;
+    }
 }
 
 /**
@@ -940,6 +978,9 @@ export function shouldBotRetreat(params: {
     strongestThreatRating?: number;
     strongestThreatDist?: number;
     strongestThreatClosing?: boolean;
+    strongestImmediateThreatRating?: number;
+    strongestImmediateThreatDist?: number;
+    strongestImmediateThreatClosing?: boolean;
     recentIncomingDps?: number;
     selfEffectiveHp?: number;
     lastAttackerRating?: number;
@@ -961,6 +1002,9 @@ export function shouldBotRetreat(params: {
         strongestThreatRating,
         strongestThreatDist,
         strongestThreatClosing,
+        strongestImmediateThreatRating,
+        strongestImmediateThreatDist,
+        strongestImmediateThreatClosing,
         recentIncomingDps,
         selfEffectiveHp,
         lastAttackerRating,
@@ -969,27 +1013,22 @@ export function shouldBotRetreat(params: {
 
     let criticalHp = CONQUEST_RETREAT_CRITICAL_HP_RATIO;
     let powerRatio = CONQUEST_RETREAT_POWER_RATIO;
-    let threatKeepoutDist = 950;
+    const threatKeepoutDist = personalityThreatKeepoutDist(personality);
     if (personality === 'upgrader') {
         criticalHp = 0.45;
         powerRatio = 1.35;
-        threatKeepoutDist = 1_200;
     } else if (personality === 'guardian') {
         criticalHp = 0.25;
         powerRatio = 2.0;
-        threatKeepoutDist = 850;
     } else if (personality === 'curious') {
         criticalHp = 0.40;
         powerRatio = 1.45;
-        threatKeepoutDist = 1_150;
     } else if (personality === 'raider') {
         criticalHp = 0.35;
         powerRatio = 1.75;
-        threatKeepoutDist = 900;
     } else if (personality === 'opportunist') {
         criticalHp = 0.42;
         powerRatio = 1.40;
-        threatKeepoutDist = 1_050;
     }
 
     // Physics-grounded damage & threat-aware flee rules (active whenever live ratings are supplied)
@@ -1019,26 +1058,44 @@ export function shouldBotRetreat(params: {
             && selfEffectiveHp > 0
             && (selfEffectiveHp / recentIncomingDps) < 5.0
         ) {
+            const maxThreat = Math.max(
+                strongestImmediateThreatRating ?? 0,
+                strongestThreatRating ?? 0,
+            );
             const clearlyWinning = selfHealthRatio > 0.60
-                && strongestThreatRating !== undefined
-                && strongestThreatRating > 0
-                && strongestThreatRating < effectiveSelf * 0.80;
+                && maxThreat > 0
+                && maxThreat < effectiveSelf * 0.80;
             if (!clearlyWinning) {
                 return true;
             }
         }
-        // 4. Stronger hostile ship (> 1.20x our strength) closing or inside keepout radius
-        if (
-            !isGarrison
-            && strongestThreatRating !== undefined
-            && strongestThreatRating > effectiveSelf * 1.20
-            && strongestThreatDist !== undefined
-            && (
-                strongestThreatDist <= threatKeepoutDist
-                || (strongestThreatClosing && strongestThreatDist <= CONQUEST_THREAT_AWARENESS_RADIUS)
-            )
-        ) {
-            return true;
+        // 4. Stronger hostile ship (> 1.20x our strength) closing or inside keepout radius.
+        // Check `strongestImmediateThreat*` independently so a distant stronger ship flying
+        // away can NEVER mask a closer rushing threat!
+        if (!isGarrison) {
+            const immediateThreatDanger = strongestImmediateThreatRating !== undefined
+                && strongestImmediateThreatRating > effectiveSelf * 1.20
+                && strongestImmediateThreatDist !== undefined
+                && (
+                    strongestImmediateThreatDist <= threatKeepoutDist
+                    || (
+                        strongestImmediateThreatClosing
+                        && strongestImmediateThreatDist <= CONQUEST_THREAT_AWARENESS_RADIUS
+                    )
+                );
+            const overallThreatDanger = strongestThreatRating !== undefined
+                && strongestThreatRating > effectiveSelf * 1.20
+                && strongestThreatDist !== undefined
+                && (
+                    strongestThreatDist <= threatKeepoutDist
+                    || (
+                        strongestThreatClosing
+                        && strongestThreatDist <= CONQUEST_THREAT_AWARENESS_RADIUS
+                    )
+                );
+            if (immediateThreatDanger || overallThreatDanger) {
+                return true;
+            }
         }
     }
 

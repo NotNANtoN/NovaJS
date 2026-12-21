@@ -9,6 +9,7 @@ import {
     AURORAN_PILOT_NAMES,
     CONQUEST_AURORA_SYSTEM,
     CONQUEST_BOT_ARCHETYPES,
+    CONQUEST_BOT_MIN_DOCK_MS,
     CONQUEST_CORRIDOR_SYSTEMS,
     CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_ROSTER_SIZE_PER_FACTION,
@@ -334,7 +335,8 @@ export interface ConquestDockedBotState {
     readonly planetRadius: number;
     readonly systemId: string;
     readonly dockedAt: number;
-    readonly minUndockAt: number;
+    dockedElapsedMs: number;
+    readonly hullUpgraded: boolean;
     readonly startHealthRatio: number;
     shieldRatio: number;
     armorRatio: number;
@@ -356,6 +358,7 @@ export interface ConquestRosterBot {
     alive: boolean;
     spawnedInWorld: boolean;
     respawnAt: number;
+    respawnRemainingMs?: number;
     kills: number;
     tier: number;
     gatheredCredits: number;
@@ -365,6 +368,7 @@ export interface ConquestRosterBot {
     entityUuid?: string;
     initialLaunchSlot?: number;
     transferredAt?: number;
+    transferElapsedMs?: number;
 }
 
 const BALANCED_ROSTER_PERSONALITIES: readonly ConquestBotPersonality[] = [
@@ -416,6 +420,7 @@ function buildInitialConquestRoster(
             const archetype = CONQUEST_BOT_ARCHETYPES[i % CONQUEST_BOT_ARCHETYPES.length]!;
             const personality = BALANCED_ROSTER_PERSONALITIES[i]
                 ?? pickConquestPersonality(`${botId}:m${matchNumber}`, archetype);
+            const staggerMs = i * CONQUEST_ROSTER_LAUNCH_STAGGER_MS;
             roster.set(botId, {
                 botId,
                 callsign,
@@ -427,7 +432,8 @@ function buildInitialConquestRoster(
                 currentSystem: spec.homeSystem,
                 alive: false,
                 spawnedInWorld: false,
-                respawnAt: now + i * CONQUEST_ROSTER_LAUNCH_STAGGER_MS,
+                respawnAt: now + staggerMs,
+                respawnRemainingMs: staggerMs,
                 kills: 0,
                 tier: 0,
                 gatheredCredits: 0,
@@ -489,6 +495,7 @@ function buildInitialFfaRoster(
             ?? pickConquestPersonality(`${botId}:r${roundNumber}`, archetype);
         const launchSlot = slotBySystem.get(homeSystem) ?? 0;
         slotBySystem.set(homeSystem, launchSlot + 1);
+        const staggerMs = launchSlot * CONQUEST_ROSTER_LAUNCH_STAGGER_MS;
         roster.set(botId, {
             botId,
             callsign,
@@ -500,7 +507,8 @@ function buildInitialFfaRoster(
             currentSystem: homeSystem,
             alive: false,
             spawnedInWorld: false,
-            respawnAt: now + launchSlot * CONQUEST_ROSTER_LAUNCH_STAGGER_MS,
+            respawnAt: now + staggerMs,
+            respawnRemainingMs: staggerMs,
             kills: 0,
             tier: 0,
             gatheredCredits: 0,
@@ -581,6 +589,32 @@ export class ConquestMatchController {
     }
 
     /**
+     * Decrements respawn cooldowns (`respawnRemainingMs`) for dead bots whose
+     * `homeSystem === systemId` using local room `dtSeconds` so cross-room clock
+     * skew can never stall or prematurely trigger homeworld respawns.
+     */
+    stepRosterRespawns(systemId: string, dtSeconds: number): void {
+        const cleanDtMs = Number.isFinite(dtSeconds) && dtSeconds > 0
+            ? Math.min(1, dtSeconds) * 1_000
+            : 0;
+        if (cleanDtMs <= 0) {
+            return;
+        }
+        for (const bot of this.roster.values()) {
+            if (
+                bot.homeSystem === systemId
+                && !bot.alive
+                && !bot.spawnedInWorld
+                && !bot.docked
+                && bot.respawnRemainingMs !== undefined
+                && bot.respawnRemainingMs > 0
+            ) {
+                bot.respawnRemainingMs = Math.max(0, bot.respawnRemainingMs - cleanDtMs);
+            }
+        }
+    }
+
+    /**
      * Claims the next roster bot ready to launch from its home planet in
      * `systemId` (either initial match launch or after death respawn cooldown).
      * Never spawns mid-space or in non-home systems.
@@ -595,17 +629,24 @@ export class ConquestMatchController {
                     && !bot.spawnedInWorld
                     && bot.initialLaunchSlot !== undefined
                 ) {
-                    bot.respawnAt = now + bot.initialLaunchSlot * CONQUEST_ROSTER_LAUNCH_STAGGER_MS;
+                    const staggerMs = bot.initialLaunchSlot * CONQUEST_ROSTER_LAUNCH_STAGGER_MS;
+                    bot.respawnAt = now + staggerMs;
+                    if (bot.respawnRemainingMs === undefined) {
+                        bot.respawnRemainingMs = staggerMs;
+                    }
                 }
             }
         }
         for (const bot of this.roster.values()) {
+            const ready = bot.respawnRemainingMs !== undefined
+                ? bot.respawnRemainingMs <= 0
+                : now >= bot.respawnAt;
             if (
                 bot.homeSystem === systemId
                 && !bot.alive
                 && !bot.spawnedInWorld
                 && !bot.docked
-                && now >= bot.respawnAt
+                && ready
             ) {
                 bot.alive = true;
                 bot.spawnedInWorld = true;
@@ -617,6 +658,8 @@ export class ConquestMatchController {
                 bot.docked = undefined;
                 bot.initialLaunchSlot = undefined;
                 bot.transferredAt = undefined;
+                bot.transferElapsedMs = undefined;
+                bot.respawnRemainingMs = undefined;
                 return bot;
             }
         }
@@ -631,17 +674,33 @@ export class ConquestMatchController {
         bot.currentSystem = systemId;
         bot.entityUuid = entityUuid;
         bot.transferredAt = undefined;
+        bot.transferElapsedMs = undefined;
+        bot.respawnRemainingMs = undefined;
         bot.docked = undefined;
         if (shipId !== undefined) bot.shipId = shipId;
     }
 
-    dockRosterBot(botId: string, docked: ConquestDockedBotState, shipId?: string): void {
+    dockRosterBot(
+        botId: string,
+        entityUuid: string,
+        docked: ConquestDockedBotState,
+        shipId?: string,
+    ): boolean {
         const bot = this.roster.get(botId);
-        if (!bot) return;
+        if (
+            !bot
+            || !bot.alive
+            || !bot.spawnedInWorld
+            || (bot.entityUuid && bot.entityUuid !== entityUuid)
+        ) {
+            return false;
+        }
         bot.alive = true;
         bot.spawnedInWorld = false;
         bot.entityUuid = undefined;
         bot.transferredAt = undefined;
+        bot.transferElapsedMs = undefined;
+        bot.respawnRemainingMs = undefined;
         bot.currentSystem = docked.systemId;
         bot.tier = docked.botState.tier;
         bot.gatheredCredits = docked.botState.gatheredCredits;
@@ -650,35 +709,78 @@ export class ConquestMatchController {
             bot.ownedOutfits = { ...docked.botState.ownedOutfits };
         }
         bot.docked = docked;
+        return true;
     }
 
     /**
-     * Advances gradual repair at `LANDED_REPAIR_RATE_PER_SEC` (0.25/s) for all
-     * docked roster bots in `systemId` and returns those ready to undock
-     * (`now >= minUndockAt` AND repaired to >= 98% shield & armor).
+     * Advances gradual repair at `LANDED_REPAIR_RATE_PER_SEC` (0.25/s) and
+     * elapsed dwell (`dockedElapsedMs`) for all docked roster bots in
+     * `systemId` using local room `dtSeconds`, returning those ready to undock
+     * (`dockedElapsedMs >= CONQUEST_BOT_MIN_DOCK_MS` AND >= 98% shield & armor).
      */
     stepDockedBotRepairs(
         systemId: string,
         dtSeconds: number,
-        now: number,
     ): ConquestRosterBot[] {
         const ready: ConquestRosterBot[] = [];
         const cleanDt = Number.isFinite(dtSeconds) && dtSeconds > 0 ? Math.min(1, dtSeconds) : 0;
         const deltaRepair = LANDED_REPAIR_RATE_PER_SEC * cleanDt;
+        const deltaMs = cleanDt * 1_000;
         for (const bot of this.roster.values()) {
             const docked = bot.docked;
             if (!bot.alive || bot.spawnedInWorld || !docked || docked.systemId !== systemId) {
                 continue;
             }
+            if (deltaMs > 0) {
+                docked.dockedElapsedMs += deltaMs;
+            }
             if (deltaRepair > 0) {
                 docked.shieldRatio = Math.min(1, docked.shieldRatio + deltaRepair);
                 docked.armorRatio = Math.min(1, docked.armorRatio + deltaRepair);
             }
-            if (now >= docked.minUndockAt && docked.shieldRatio >= 0.98 && docked.armorRatio >= 0.98) {
+            if (
+                docked.dockedElapsedMs >= CONQUEST_BOT_MIN_DOCK_MS
+                && docked.shieldRatio >= 0.98
+                && docked.armorRatio >= 0.98
+            ) {
                 ready.push(bot);
             }
         }
         return ready;
+    }
+
+    /**
+     * Advances elapsed transfer timers ONLY for bots currently in-flight toward
+     * `systemId` using local room `dtSeconds`, preventing cross-room clock skew
+     * from falsely killing transferring bots while still recovering genuinely
+     * stuck transfers after `timeoutMs` (default 15s).
+     */
+    stepTransferTimeouts(
+        systemId: string,
+        dtSeconds: number,
+        now: number,
+        timeoutMs = 15_000,
+    ): void {
+        const cleanDtMs = Number.isFinite(dtSeconds) && dtSeconds > 0
+            ? Math.min(1, dtSeconds) * 1_000
+            : 0;
+        if (cleanDtMs <= 0) {
+            return;
+        }
+        for (const bot of this.roster.values()) {
+            if (
+                bot.alive
+                && !bot.spawnedInWorld
+                && !bot.docked
+                && bot.currentSystem === systemId
+                && bot.transferElapsedMs !== undefined
+            ) {
+                bot.transferElapsedMs += cleanDtMs;
+                if (bot.transferElapsedMs >= timeoutMs) {
+                    this.markBotDied(bot.botId, now);
+                }
+            }
+        }
     }
 
     markBotTransferred(
@@ -699,6 +801,8 @@ export class ConquestMatchController {
         bot.entityUuid = undefined;
         bot.docked = undefined;
         bot.transferredAt = now;
+        bot.transferElapsedMs = 0;
+        bot.respawnRemainingMs = undefined;
     }
 
     markBotArrived(
@@ -717,6 +821,8 @@ export class ConquestMatchController {
         bot.currentSystem = systemId;
         bot.entityUuid = entityUuid;
         bot.transferredAt = undefined;
+        bot.transferElapsedMs = undefined;
+        bot.respawnRemainingMs = undefined;
         bot.docked = undefined;
         if (tier !== undefined) bot.tier = tier;
         if (gatheredCredits !== undefined) bot.gatheredCredits = gatheredCredits;
@@ -739,6 +845,7 @@ export class ConquestMatchController {
         bot.spawnedInWorld = false;
         bot.entityUuid = undefined;
         bot.transferredAt = undefined;
+        bot.transferElapsedMs = undefined;
         bot.docked = undefined;
         bot.shipId = undefined;
         bot.ownedOutfits = undefined;
@@ -746,6 +853,7 @@ export class ConquestMatchController {
         bot.tier = 0;
         bot.gatheredCredits = 0;
         bot.respawnAt = now + delayMs;
+        bot.respawnRemainingMs = delayMs;
         const stat = this.pilotStats.get(botId);
         if (stat) {
             stat.tier = 0;
@@ -764,9 +872,14 @@ export class ConquestMatchController {
     ): void {
         if (!botId) return;
         const bot = this.roster.get(botId);
-        if (!bot) return;
-        bot.alive = true;
-        bot.spawnedInWorld = true;
+        if (
+            !bot
+            || !bot.alive
+            || !bot.spawnedInWorld
+            || (bot.entityUuid && bot.entityUuid !== entityUuid)
+        ) {
+            return;
+        }
         bot.currentSystem = systemId;
         bot.tier = tier;
         bot.gatheredCredits = gatheredCredits;

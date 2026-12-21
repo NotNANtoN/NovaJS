@@ -637,7 +637,7 @@ export async function createHeadlessConquestSim(
             telemetry.dockCount++;
             recordBotSystem(botId, sysId);
         },
-        onBotUndocked(sysId, botId, planetId, dwellMs, startHealthRatio, endHealthRatio, escapeJump, now) {
+        onBotUndocked(sysId, botId, planetId, dwellMs, startHealthRatio, endHealthRatio, escapeJump, now, hullUpgraded) {
             telemetry.undockCount++;
             telemetry.undockRecords.push({
                 systemId: sysId,
@@ -649,7 +649,7 @@ export async function createHeadlessConquestSim(
                 escapeJump,
                 now,
             });
-            if (startHealthRatio < 0.70) {
+            if (startHealthRatio < 0.70 && !hullUpgraded) {
                 telemetry.damagedDockDwellsMs.push(dwellMs);
             }
             if (escapeJump) {

@@ -33,12 +33,12 @@ import {
 } from '../conquest_cargo';
 import {
     CONQUEST_BASE_MAGNET_RADIUS,
-    CONQUEST_BOT_MIN_DOCK_MS,
     CONQUEST_BOT_RAID_IDLE_MS,
     CONQUEST_MAGNET_ACCEL,
     CONQUEST_ORE_SCATTER_DELAY_MS,
     CONQUEST_REPAIR_DWELL_MS,
     CONQUEST_UPGRADED_MAGNET_RADIUS,
+    ConquestBotBrain,
     ConquestBotCargoEntry,
     ConquestBotComponent,
     ConquestBotMode,
@@ -53,11 +53,14 @@ import {
     estimateHullCombatTier,
     evaluateShipCombatPower,
     evaluateShipCombatProfile,
+    getOrCreateConquestBotBrain,
     hullTiersForBot,
     isBotRogue,
+    isConquestMode,
     oppositeConquestSystem,
     pickConquestArchetype,
     pickConquestPersonality,
+    playerConquestFaction,
     shouldBotRetreat,
 } from '../conquest_config';
 import {
@@ -125,11 +128,9 @@ import {
     botTacticalCache,
     buildTacticalEngagementMaps,
     buildTacticalShipSummaries,
-    dyingShipHazardsScratch,
     electNewSquadLeader,
     rallySquadRetreat as rallySquadRetreatHelper,
     switchBotMode as switchBotModeHelper,
-    tacticalShipScratch,
 } from './tactical_assess';
 
 const PROJECTILE_DODGE_CULL_DIST_SQ = 750 * 750;
@@ -463,15 +464,17 @@ function pickBestSafePlanet(params: {
 function pickCommittedJumpDestination(
     systemId: string,
     botState: ConquestBotState,
+    brain: ConquestBotBrain,
     botIdx: number,
     isFfa: boolean,
     preferHome: boolean,
+    ignoreExisting = false,
 ): string | undefined {
     const links = conquestLinksFor(systemId);
     if (links.length === 0) return undefined;
 
-    if (botState.jumpDestination && links.includes(botState.jumpDestination)) {
-        return botState.jumpDestination;
+    if (!ignoreExisting && brain.jumpDestination && links.includes(brain.jumpDestination)) {
+        return brain.jumpDestination;
     }
 
     let chosen: string | undefined;
@@ -488,12 +491,11 @@ function pickCommittedJumpDestination(
             : botIdx + botState.tier;
         chosen = links[Math.abs(seed) % links.length];
     }
-    if (chosen && links.includes(chosen)) {
-        botState.jumpDestination = chosen;
-        return chosen;
+    const resolved = chosen && links.includes(chosen) ? chosen : links[0];
+    if (!ignoreExisting) {
+        brain.jumpDestination = resolved;
     }
-    botState.jumpDestination = links[0];
-    return links[0];
+    return resolved;
 }
 
 function steerBotWithContextEvasion(params: {
@@ -503,7 +505,10 @@ function steerBotWithContextEvasion(params: {
     physics: MovementPhysics | undefined;
     shipData: ShipData | undefined;
     projectiles: ConquestProjectilesRows;
+    ships: ConquestShipsRows;
+    runtime: ConquestRuntimeState;
     entities: EntityMap;
+    nowMs: number;
     isFfa: boolean;
     selfRating: number;
     desiredHeadingRad: number;
@@ -522,7 +527,10 @@ function steerBotWithContextEvasion(params: {
         physics,
         shipData,
         projectiles,
+        ships,
+        runtime,
         entities,
+        nowMs,
         isFfa,
         selfRating,
         desiredHeadingRad,
@@ -565,7 +573,7 @@ function steerBotWithContextEvasion(params: {
         if (!isFfa && projSource) {
             const srcEnt = entities.get(projSource);
             const srcBot = srcEnt?.components.get(ConquestBotComponent);
-            if (srcBot && srcBot.factionGovt === botState.factionGovt && !srcBot.rogueUntil) {
+            if (srcBot && srcBot.factionGovt === botState.factionGovt && !isBotRogue(srcBot, nowMs)) {
                 continue;
             }
         }
@@ -579,43 +587,73 @@ function steerBotWithContextEvasion(params: {
         }
     }
 
-    // 2. Explosion avoidance around dying ships
-    for (let i = 0; i < dyingShipHazardsScratch.length; i++) {
-        const dying = dyingShipHazardsScratch[i]!;
-        if (addExplosionHazard(
-            interest, danger,
-            selfX, selfY,
-            dying.x, dying.y,
-            dying.avoidRadius,
-        )) {
-            hazardFound = true;
-        }
-    }
-
-    // 3. Ship-to-ship separation (< 95u) & hostile threat repulsion
+    // 2. Live 60 Hz ship separation (< 95u), explosion avoidance, and hostile threat repulsion
+    // directly over `ships` using cached ~8 Hz ratings (ZERO 60 Hz profile/summary rebuilds!)
     const botFaction = botState.factionGovt;
-    for (let i = 0; i < tacticalShipScratch.length; i++) {
-        const other = tacticalShipScratch[i]!;
-        if (other.uuid === botUuid) continue;
-        if (addAllySeparationHazard(interest, danger, selfX, selfY, other.x, other.y, 95)) {
+    const cachedRatings = runtime.shipCombatRatingByUuid;
+    for (let i = 0; i < ships.length; i++) {
+        const row = ships[i]!;
+        const otherUuid = row[0];
+        if (otherUuid === botUuid) continue;
+        const otherMov = row[1];
+        const otherX = otherMov.position.x;
+        const otherY = otherMov.position.y;
+
+        if (row[10]) {
+            // Dying/exploding ship hazard avoidance
+            const otherShipData = row[16];
+            const mass = otherShipData?.physics.mass ?? 200;
+            const avoidRadius = otherShipData?.largeExplosion || mass >= 800 ? 380 : 260;
+            if (addExplosionHazard(interest, danger, selfX, selfY, otherX, otherY, avoidRadius)) {
+                hazardFound = true;
+            }
+            continue;
+        }
+        if (
+            row[6] // disabled
+            || row[11] // player death
+            || row[12]?.phase === 'departing'
+            || row[12]?.phase === 'arriving'
+            || (row[13]?.cloaked && (row[13].alpha ?? 1) < 0.5)
+        ) {
+            continue;
+        }
+
+        if (addAllySeparationHazard(interest, danger, selfX, selfY, otherX, otherY, 95)) {
             hazardFound = true;
         }
         if (!evadeHostiles) continue;
+
+        const otherBot = row[7];
+        const otherPlayer = row[5];
+        const otherShip = row[2];
+        const otherGovt = otherBot?.factionGovt ?? row[4]?.id;
+        const otherRogue = !isFfa && isBotRogue(otherBot, nowMs);
+        const isConqPlayer = Boolean(otherPlayer && isConquestMode(otherPlayer));
+        const otherPlayerFaction = isConqPlayer
+            ? playerConquestFaction(otherPlayer!, otherShip?.id)
+            : undefined;
         const isHostile = isFfa
-            || other.isRogue
-            || (other.govtId !== undefined && other.govtId !== botFaction)
-            || (other.isConquestPlayer && other.playerFaction !== botFaction);
+            || otherRogue
+            || (otherGovt !== undefined && otherGovt !== botFaction)
+            || (isConqPlayer && otherPlayerFaction !== botFaction);
         if (!isHostile) continue;
-        const threatScale = other.combatRating > selfRating * 1.15 ? 1.25 : 0.85;
+
+        let otherRating = cachedRatings.get(otherUuid);
+        if (otherRating === undefined) {
+            const otherTier = estimateHullCombatTier(otherShip?.id, otherBot?.tier);
+            otherRating = evaluateShipCombatPower(otherTier, 1) * 35;
+        }
+        const threatScale = otherRating > selfRating * 1.15 ? 1.25 : 0.85;
         if (
-            other.combatRating > selfRating * 0.85
+            otherRating > selfRating * 0.85
             || botState.mode === 'retreat'
             || botState.mode === 'jump_escape'
         ) {
             if (addHostileThreatHazard(
                 interest, danger,
                 selfX, selfY,
-                other.x, other.y,
+                otherX, otherY,
                 hostileAvoidRadius,
                 threatScale,
             )) {
@@ -693,7 +731,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
     const ensureShipSummaries = () => {
         if (shipSummariesBuilt) return;
         shipSummariesBuilt = true;
-        buildTacticalShipSummaries(ships, time.time, gameData);
+        buildTacticalShipSummaries(ships, time.time, gameData, runtime);
         buildTacticalEngagementMaps(bots, time.time, isFfa);
     };
 
@@ -706,8 +744,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         state: ConquestBotState,
         mode: ConquestBotMode,
         clearSquad = false,
+        brain?: ConquestBotBrain,
     ) => {
-        switchBotModeHelper(state, mode, time.time, clearSquad);
+        switchBotModeHelper(state, mode, time.time, clearSquad, brain);
     };
 
     asteroidClaimsScratch.clear();
@@ -731,10 +770,21 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             selfOutfits,
         ] = bots[botIdx]!;
 
-        if (disabled || botEntity.components.has(JumpStateComponent)) {
-            clearBotHarvestBeam(botEntity, botUuid, runtime);
+        if (!entities.has(botUuid)) {
             continue;
         }
+        const isDying = botEntity.components.has(DestructionStartedComponent)
+            || (selfArmor !== undefined && selfArmor.current <= 0);
+        if (disabled || isDying || botEntity.components.has(JumpStateComponent)) {
+            clearBotHarvestBeam(botEntity, botUuid, runtime);
+            if (disabled || isDying) {
+                disengageShip(targetComp, weapons);
+            }
+            continue;
+        }
+
+        const brain = getOrCreateConquestBotBrain(botEntity);
+
         if (!botState.archetype) {
             botState.archetype = pickConquestArchetype(botState.callsign);
         }
@@ -752,9 +802,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 expiredCache.assessedAt = -Infinity;
             }
         }
-        if (botState.avoidPlanetUntil !== undefined && time.time >= botState.avoidPlanetUntil) {
-            delete botState.avoidPlanetId;
-            delete botState.avoidPlanetUntil;
+        if (brain.avoidPlanetUntil !== undefined && time.time >= brain.avoidPlanetUntil) {
+            delete brain.avoidPlanetId;
+            delete brain.avoidPlanetUntil;
         }
 
         // Squad leader succession: promote highest-tier surviving loyal squadmate
@@ -777,31 +827,17 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         const tiers = hullTiersForBot(botState.factionGovt, botState.archetype);
         const personality = botState.personality;
         const selfRogue = isBotRogue(botState, time.time);
+        const inEnemyHomeSystem = !isFfa && systemId === oppositeConquestSystem(botState.homeSystem);
 
-        const selfProfile = evaluateShipCombatProfile({
-            shipId: shipComp.id,
-            botTier: botState.tier,
-            shipData: selfShipData,
-            shield: selfShield,
-            armor: selfArmor,
-            weapons,
-            outfits: selfOutfits,
-            ownedOutfits: botState.ownedOutfits,
-            movementPhysics: physics,
-            gameData,
-        });
         const selfMaxHp = (selfShield?.max ?? 0) + (selfArmor?.max ?? 0);
         const selfCurHp = (selfShield?.current ?? 0) + (selfArmor?.current ?? 0);
-        const selfHealthRatio = selfMaxHp > 0 ? selfCurHp / selfMaxHp : selfProfile.healthRatio;
-        const selfEffectiveTier = selfProfile.tier;
-        const selfPower = evaluateShipCombatPower(selfEffectiveTier, selfHealthRatio, selfMaxHp);
-        const recentIncomingDps = computeRecentIncomingDps(botState, time.time);
-        const lastAttackerAgeMs = botState.lastAttackerAt !== undefined
-            ? Math.max(0, time.time - botState.lastAttackerAt)
+        const recentIncomingDps = computeRecentIncomingDps(brain, time.time);
+        const lastAttackerAgeMs = brain.lastAttackerAt !== undefined
+            ? Math.max(0, time.time - brain.lastAttackerAt)
             : undefined;
 
         let tactical = botTacticalCache.get(botEntity);
-        const curLastAttacker = botState.lastAttackerUuid ?? botEntity.components.get(LastAttackerComponent);
+        const curLastAttacker = brain.lastAttackerUuid ?? botEntity.components.get(LastAttackerComponent);
         const curProvocationSig = provocations
             ? ((provocations.attackersByVictimGovernment.get(botState.factionGovt)?.size ?? 0) * 1024
                 + (provocations.personalAttackersByVictim.get(botUuid)?.size ?? 0) * 32
@@ -817,7 +853,11 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         }
         const tookDamageSinceAssess = tactical?.lastObservedHp !== undefined
             && selfCurHp < tactical.lastObservedHp - 0.01;
+        const hullChanged = tactical !== undefined
+            && (tactical.selfProfileShipId !== shipComp.id || tactical.selfProfileTier !== botState.tier);
         const needsReassess = !tactical
+            || !tactical.selfProfile
+            || hullChanged
             || cachedEnemyInvalid
             || tookDamageSinceAssess
             || tactical.lastAttacker !== curLastAttacker
@@ -826,6 +866,31 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             || time.time < tactical.assessedAt
             || (time.time - tactical.assessedAt) >= CONQUEST_TACTICAL_REASSESS_MS;
         const firstAssess = !tactical;
+
+        // Recompute full weapon/outfit combat profile only on ~8 Hz reassess (or hull/damage change);
+        // between reassessments cheaply update live HP ratio on the cached profile!
+        let selfProfile = tactical?.selfProfile;
+        if (!selfProfile || needsReassess) {
+            selfProfile = evaluateShipCombatProfile({
+                shipId: shipComp.id,
+                botTier: botState.tier,
+                shipData: selfShipData,
+                shield: selfShield,
+                armor: selfArmor,
+                weapons,
+                outfits: selfOutfits,
+                ownedOutfits: botState.ownedOutfits,
+                movementPhysics: physics,
+                gameData,
+            });
+        } else if (selfMaxHp > 0) {
+            selfProfile.effectiveHp = selfCurHp;
+            selfProfile.maxHp = selfMaxHp;
+            selfProfile.healthRatio = Math.max(0, Math.min(1, selfCurHp / selfMaxHp));
+        }
+        const selfHealthRatio = selfMaxHp > 0 ? selfCurHp / selfMaxHp : selfProfile.healthRatio;
+        const selfEffectiveTier = selfProfile.tier;
+        const selfPower = evaluateShipCombatPower(selfEffectiveTier, selfHealthRatio, selfMaxHp);
 
         if (!tactical) {
             tactical = {
@@ -843,6 +908,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 provocationSig: curProvocationSig,
                 shipCount: ships.length,
                 lastObservedHp: selfCurHp,
+                selfProfile,
+                selfProfileShipId: shipComp.id,
+                selfProfileTier: botState.tier,
                 selfRating: selfProfile.combatRating,
                 selfDps: selfProfile.estimatedDps,
                 selfEffectiveHp: selfProfile.effectiveHp,
@@ -851,6 +919,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 strongestThreatRating: 0,
                 strongestThreatDist: Infinity,
                 strongestThreatClosing: false,
+                strongestImmediateThreatRating: 0,
+                strongestImmediateThreatDist: Infinity,
+                strongestImmediateThreatClosing: false,
                 planetDangerMap: new Map(),
             };
             botTacticalCache.set(botEntity, tactical);
@@ -862,6 +933,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 }
             }
             tactical.lastObservedHp = selfCurHp;
+            tactical.selfProfile = selfProfile;
+            tactical.selfProfileShipId = shipComp.id;
+            tactical.selfProfileTier = botState.tier;
+            tactical.selfHealthRatio = selfHealthRatio;
         }
 
         if (needsReassess) {
@@ -905,9 +980,12 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 strongestThreatRating: tactical.strongestThreatRating,
                 strongestThreatDist: tactical.strongestThreatDist,
                 strongestThreatClosing: tactical.strongestThreatClosing,
+                strongestImmediateThreatRating: tactical.strongestImmediateThreatRating,
+                strongestImmediateThreatDist: tactical.strongestImmediateThreatDist,
+                strongestImmediateThreatClosing: tactical.strongestImmediateThreatClosing,
                 recentIncomingDps,
                 selfEffectiveHp: selfProfile.effectiveHp,
-                lastAttackerRating: botState.lastAttackerRating,
+                lastAttackerRating: brain.lastAttackerRating,
                 lastAttackerAgeMs,
             });
             tactical.lastAttacker = curLastAttacker;
@@ -933,7 +1011,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             && time.time < tactical.retreatCooldownUntil
             && selfHealthRatio >= 0.40
             && !(lastAttackerAgeMs !== undefined && lastAttackerAgeMs < 3_000
-                && (botState.lastAttackerRating ?? 0) > selfProfile.combatRating * 1.15);
+                && (brain.lastAttackerRating ?? 0) > selfProfile.combatRating * 1.15);
         const retreatRecommended = tactical.retreatRecommended && !inRetreatCooldown;
 
         const posX = movement.position.x;
@@ -975,17 +1053,21 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     systemId,
                     botIdForTelemetry,
                     selfProfile.combatRating,
-                    Math.max(tactical!.strongestThreatRating ?? 0, botState.lastAttackerRating ?? 0),
+                    Math.max(
+                        tactical!.strongestImmediateThreatRating ?? 0,
+                        tactical!.strongestThreatRating ?? 0,
+                        brain.lastAttackerRating ?? 0,
+                    ),
                     selfHealthRatio,
                     reason,
                 );
                 // Remember if we were harassed at a hot/camped planet so we route to a DIFFERENT safe one!
                 const closestDanger = tactical!.planetDangerMap?.get(closestPlanet.id) ?? 0;
                 if (closestPlanetDistSq <= 450 * 450 && closestDanger > selfProfile.combatRating * 0.85) {
-                    botState.avoidPlanetId = closestPlanet.id;
-                    botState.avoidPlanetUntil = time.time + 22_000;
+                    brain.avoidPlanetId = closestPlanet.id;
+                    brain.avoidPlanetUntil = time.time + 22_000;
                 }
-                switchBotMode(botState, 'retreat');
+                switchBotMode(botState, 'retreat', false, brain);
             }
             if (botState.squadLeaderUuid === botUuid) {
                 rallySquadRetreat(botUuid, botState.squadId);
@@ -995,6 +1077,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         // Helper: execute real planet docking (auto-sell cargo, buy outfits & hull upgrades,
         // and enter gradual LANDED_REPAIR_RATE_PER_SEC repair state for roster bots).
         const performBotDocking = (planet: ConquestSystemPlanet, reason: string): boolean => {
+            // Never dock on unlandable bodies or the rival faction's homeworld in Team Conquest!
+            if (!planet.canLand || inEnemyHomeSystem) {
+                return false;
+            }
             clearBotHarvestBeam(botEntity, botUuid, runtime);
             disengageShip(targetComp, weapons);
 
@@ -1082,10 +1168,12 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 if (wasEscaping || hasUnsellableOriginCargo) {
                     preferredJumpSystem = pickCommittedJumpDestination(
                         systemId,
-                        { ...botState, jumpDestination: undefined },
+                        botState,
+                        brain,
                         botIdx,
                         isFfa,
                         false,
+                        true,
                     );
                 }
 
@@ -1153,8 +1241,6 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     upgradePending: false,
                 };
                 delete dockedSnapshot.repairingUntil;
-                delete dockedSnapshot.jumpDestination;
-                delete dockedSnapshot.jumpArrivalMode;
 
                 const dockedState: ConquestDockedBotState = {
                     planetId: planet.id,
@@ -1163,26 +1249,36 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     planetRadius: planet.radius,
                     systemId,
                     dockedAt: time.time,
-                    minUndockAt: time.time + CONQUEST_BOT_MIN_DOCK_MS,
+                    dockedElapsedMs: 0,
+                    hullUpgraded,
                     startHealthRatio: selfHealthRatio,
                     shieldRatio: curShieldRatio,
                     armorRatio: curArmorRatio,
-                    escapeAfterUndock: wasEscaping || hasUnsellableOriginCargo,
+                    // Do NOT force an escape jump when `nextMode === 'harvest'` chose another safe planet!
+                    escapeAfterUndock: nextMode === 'jump_escape' || hasUnsellableOriginCargo,
                     nextMode,
                     preferredJumpSystem,
                     botState: dockedSnapshot,
                 };
-                matchController.dockRosterBot(rosterBot.botId, dockedState, nextShipData?.id);
-                telemetry?.onBotDocked?.(
-                    systemId,
+                const dockedOk = matchController.dockRosterBot(
                     rosterBot.botId,
-                    planet.id,
-                    selfHealthRatio,
-                    reason,
-                    time.time,
+                    botUuid,
+                    dockedState,
+                    nextShipData?.id,
                 );
-                entities.delete(botUuid);
-                return true;
+                if (dockedOk) {
+                    telemetry?.onBotDocked?.(
+                        systemId,
+                        rosterBot.botId,
+                        planet.id,
+                        selfHealthRatio,
+                        reason,
+                        time.time,
+                    );
+                    entities.delete(botUuid);
+                    return true;
+                }
+                return false;
             }
 
             // 4. Standalone / non-roster test entity fallback: apply hull/outfits in place!
@@ -1202,6 +1298,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 tactical!.lastObservedHp =
                     (botEntity.components.get(ShieldComponent)?.current ?? 0)
                     + (botEntity.components.get(ArmorComponent)?.current ?? 0);
+                tactical!.selfProfile = undefined;
             }
             movement.position = new Position(planet.position.x, planet.position.y);
             const launchBearing = Math.random() * 2 * Math.PI;
@@ -1210,17 +1307,17 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 Math.sin(launchBearing) * 45,
                 -Math.cos(launchBearing) * 45,
             );
-            botState.avoidPlanetId = planet.id;
-            botState.avoidPlanetUntil = time.time + 15_000;
+            brain.avoidPlanetId = planet.id;
+            brain.avoidPlanetUntil = time.time + 15_000;
             const canUpgradeAgain = botState.tier + 1 < tiers.length
                 && botState.gatheredCredits >= upgradeCostForTier(botState.tier);
             if (canUpgradeAgain) {
-                switchBotMode(botState, 'gather');
+                switchBotMode(botState, 'gather', false, brain);
             } else if (tactical!.bestWinnableTargetUuid && !retreatRecommended) {
-                switchBotMode(botState, 'attack');
+                switchBotMode(botState, 'attack', false, brain);
                 targetComp.target = tactical!.bestWinnableTargetUuid;
             } else {
-                switchBotMode(botState, 'gather');
+                switchBotMode(botState, 'gather', false, brain);
             }
             return false;
         };
@@ -1234,17 +1331,16 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         ) => {
             clearBotHarvestBeam(botEntity, botUuid, runtime);
             if (targetComp.target !== undefined) targetComp.target = undefined;
-            botState.jumpDestination = destSystem;
-            botState.jumpArrivalMode = arrivalMode;
+            brain.jumpDestination = destSystem;
+            brain.jumpArrivalMode = arrivalMode;
 
-            const retryBlocked = botState.jumpRetryAfter !== undefined
-                && time.time < botState.jumpRetryAfter;
+            const retryBlocked = brain.jumpRetryAfter !== undefined
+                && time.time < brain.jumpRetryAfter;
             const distFromOrigin = distanceFromSystemOrigin(movement.position);
             const jumpHeading = conquestJumpAngle(systemId, destSystem);
 
             if (retryBlocked || distFromOrigin < minDist) {
                 // Boost away from threats/origin with Context Steering evasion — NEVER sit still!
-                ensureShipSummaries();
                 steerBotWithContextEvasion({
                     botUuid,
                     botState,
@@ -1252,7 +1348,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     physics,
                     shipData: selfShipData,
                     projectiles,
+                    ships,
+                    runtime,
                     entities,
+                    nowMs: time.time,
                     isFfa,
                     selfRating: selfProfile.combatRating,
                     desiredHeadingRad: jumpHeading.angle,
@@ -1291,7 +1390,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             && tactical.bestWinnableTargetUuid
         ) {
             clearBotHarvestBeam(botEntity, botUuid, runtime);
-            switchBotMode(botState, 'attack', true);
+            switchBotMode(botState, 'attack', true, brain);
             targetComp.target = tactical.bestWinnableTargetUuid;
             telemetry?.onAttackInitiated?.(
                 systemId,
@@ -1305,12 +1404,12 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
 
         switch (botState.mode) {
             case 'jump_escape': {
-                const dest = pickCommittedJumpDestination(systemId, botState, botIdx, isFfa, false);
+                const dest = pickCommittedJumpDestination(systemId, botState, brain, botIdx, isFfa, false);
                 if (!dest) {
-                    switchBotMode(botState, 'gather', true);
+                    switchBotMode(botState, 'gather', true, brain);
                     break;
                 }
-                executeJumpToward(dest, botState.jumpArrivalMode ?? 'gather', BOT_ESCAPE_JUMP_DISTANCE, true);
+                executeJumpToward(dest, brain.jumpArrivalMode ?? 'gather', BOT_ESCAPE_JUMP_DISTANCE, true);
                 break;
             }
 
@@ -1318,7 +1417,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 clearBotHarvestBeam(botEntity, botUuid, runtime);
                 if (targetComp.target !== undefined) targetComp.target = undefined;
 
-                const canDockInCurrentSystem = isFfa || systemId === botState.homeSystem;
+                const canDockInCurrentSystem = !inEnemyHomeSystem && (isFfa || systemId === botState.homeSystem);
                 const safePlanet = canDockInCurrentSystem
                     ? pickBestSafePlanet({
                         systemPlanets,
@@ -1326,24 +1425,26 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         posY,
                         tactical,
                         selfRating: selfProfile.combatRating,
-                        avoidPlanetId: botState.avoidPlanetId,
+                        avoidPlanetId: brain.avoidPlanetId,
                     })
                     : undefined;
 
                 // If in enemy territory (Team Conquest) OR all local planets are hot/camped OR
                 // healthy enough and harassed out of a system dominated by stronger predators -> jump out!
                 const shouldJumpOut = !safePlanet
+                    || inEnemyHomeSystem
                     || (!isFfa && systemId !== botState.homeSystem)
                     || (
                         selfHealthRatio >= 0.70
-                        && botState.avoidPlanetId !== undefined
-                        && sameResourceId(safePlanet.id, botState.avoidPlanetId)
+                        && brain.avoidPlanetId !== undefined
+                        && sameResourceId(safePlanet.id, brain.avoidPlanetId)
                     );
 
                 if (shouldJumpOut) {
                     const escapeDest = pickCommittedJumpDestination(
                         systemId,
                         botState,
+                        brain,
                         botIdx,
                         isFfa,
                         !isFfa,
@@ -1363,8 +1464,30 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 }
 
                 // Route to the safest landable planet in-system to dock & heal gradually!
-                const destPlanet = safePlanet ?? closestPlanet;
-                botState.retreatPlanetId = destPlanet.id;
+                const destPlanet = safePlanet ?? (canDockInCurrentSystem && closestPlanet.canLand ? closestPlanet : undefined);
+                if (!destPlanet) {
+                    // No landable/friendly planet and no jump link: evade defensively away from threats!
+                    steerBotWithContextEvasion({
+                        botUuid,
+                        botState,
+                        movement,
+                        physics,
+                        shipData: selfShipData,
+                        projectiles,
+                        ships,
+                        runtime,
+                        entities,
+                        nowMs: time.time,
+                        isFfa,
+                        selfRating: selfProfile.combatRating,
+                        desiredHeadingRad: movement.rotation.angle,
+                        evadeHostiles: true,
+                        hostileAvoidRadius: 720,
+                        pureHeading: true,
+                    });
+                    break;
+                }
+                brain.retreatPlanetId = destPlanet.id;
                 const destDistSq = wrappedDistSq(posX, posY, destPlanet.position.x, destPlanet.position.y);
                 const dockRadius = destPlanet.radius + 75;
                 const underFire = tactical.lastDamagedAt !== undefined
@@ -1372,7 +1495,6 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
 
                 if (destDistSq > dockRadius * dockRadius) {
                     delete botState.repairingUntil;
-                    ensureShipSummaries();
                     const toPlanetRad = headingFromVector(
                         wrappedDelta(posX, destPlanet.position.x),
                         wrappedDelta(posY, destPlanet.position.y),
@@ -1384,7 +1506,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         physics,
                         shipData: selfShipData,
                         projectiles,
+                        ships,
+                        runtime,
                         entities,
+                        nowMs: time.time,
                         isFfa,
                         selfRating: selfProfile.combatRating,
                         desiredHeadingRad: toPlanetRad,
@@ -1401,11 +1526,19 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 if (underFire) {
                     delete botState.repairingUntil;
                     // If being shot right on top of a planet by a stronger enemy, boost out & escape!
-                    const strongPursuerNearby = (tactical.strongestThreatRating ?? 0) > selfProfile.combatRating * 1.15
-                        && (tactical.strongestThreatDist ?? Infinity) < 600;
+                    const nearestStrongRating = Math.max(
+                        tactical.strongestImmediateThreatRating ?? 0,
+                        tactical.strongestThreatRating ?? 0,
+                    );
+                    const nearestStrongDist = Math.min(
+                        tactical.strongestImmediateThreatDist ?? Infinity,
+                        tactical.strongestThreatDist ?? Infinity,
+                    );
+                    const strongPursuerNearby = nearestStrongRating > selfProfile.combatRating * 1.15
+                        && nearestStrongDist < 600;
                     if (strongPursuerNearby && conquestLinksFor(systemId).length > 0 && isFfa) {
-                        botState.avoidPlanetId = destPlanet.id;
-                        botState.avoidPlanetUntil = time.time + 20_000;
+                        brain.avoidPlanetId = destPlanet.id;
+                        brain.avoidPlanetUntil = time.time + 20_000;
                         const otherSafe = pickBestSafePlanet({
                             systemPlanets,
                             posX,
@@ -1415,11 +1548,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             avoidPlanetId: destPlanet.id,
                         });
                         if (otherSafe && !sameResourceId(otherSafe.id, destPlanet.id)) {
-                            botState.retreatPlanetId = otherSafe.id;
+                            brain.retreatPlanetId = otherSafe.id;
                         }
                     }
                     // Evade defensively around the planet while waiting out hitstun
-                    ensureShipSummaries();
                     const relX = wrappedDelta(destPlanet.position.x, posX);
                     const relY = wrappedDelta(destPlanet.position.y, posY);
                     const orbitRad = (relX * relX + relY * relY) > 1
@@ -1432,7 +1564,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         physics,
                         shipData: selfShipData,
                         projectiles,
+                        ships,
+                        runtime,
                         entities,
+                        nowMs: time.time,
                         isFfa,
                         selfRating: selfProfile.combatRating,
                         desiredHeadingRad: orbitRad,
@@ -1479,7 +1614,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     tactical.lastObservedHp = (selfShield?.current ?? 0) + (selfArmor?.current ?? 0);
                     delete botState.repairingUntil;
                     tactical.retreatCooldownUntil = time.time + 5_000;
-                    switchBotMode(botState, 'gather', true);
+                    switchBotMode(botState, 'gather', true, brain);
                     break;
                 }
                 steerTowardPoint(movement, destPlanet.position, physics, { standoff: 60 });
@@ -1492,53 +1627,61 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
 
                 // If nothing left to sell AND cannot afford an upgrade, resume gathering/harvesting
                 if (carriedTons <= 0 && botState.gatheredCredits < minUpgradeCost) {
-                    switchBotMode(botState, 'gather', true);
+                    switchBotMode(botState, 'gather', true, brain);
                     break;
                 }
 
-                // Pick the best safe planet that accepts our cargo (originPlanetId !== planet.id!)
-                let destPlanet = botState.haulPlanetId
-                    ? systemPlanets.find(p => p.canLand && sameResourceId(p.id, botState.haulPlanetId!))
-                    : undefined;
-                if (
-                    destPlanet
-                    && (
-                        !isPlanetSafeForBot(destPlanet, tactical, selfProfile.combatRating)
-                        || (carriedTons > 0 && sellableCargoTonsAtPlanet(botState, destPlanet.id) <= 0)
-                    )
-                ) {
-                    destPlanet = undefined;
-                }
-                if (!destPlanet) {
-                    destPlanet = pickBestSafePlanet({
-                        systemPlanets,
-                        posX,
-                        posY,
-                        tactical,
-                        selfRating: selfProfile.combatRating,
-                        requireSellableForBot: carriedTons > 0 ? botState : undefined,
-                    });
+                // Never dock/trade on the rival faction's homeworld in Team Conquest — jump out toward home!
+                let destPlanet: ConquestSystemPlanet | undefined;
+                if (!inEnemyHomeSystem) {
+                    destPlanet = brain.haulPlanetId
+                        ? systemPlanets.find(p => p.canLand && sameResourceId(p.id, brain.haulPlanetId!))
+                        : undefined;
+                    if (
+                        destPlanet
+                        && (
+                            !isPlanetSafeForBot(destPlanet, tactical, selfProfile.combatRating)
+                            || (carriedTons > 0 && sellableCargoTonsAtPlanet(botState, destPlanet.id) <= 0)
+                        )
+                    ) {
+                        destPlanet = undefined;
+                    }
+                    if (!destPlanet) {
+                        destPlanet = pickBestSafePlanet({
+                            systemPlanets,
+                            posX,
+                            posY,
+                            tactical,
+                            selfRating: selfProfile.combatRating,
+                            requireSellableForBot: carriedTons > 0 ? botState : undefined,
+                        });
+                    }
                 }
 
                 if (!destPlanet) {
-                    // No safe/valid destination planet in this system (e.g. single-planet system
-                    // holding origin-planet cargo, or all local planets are camped) -> jump cross-system!
+                    // In enemy homeworld, or no safe/valid destination planet in this system
+                    // (e.g. single-planet system holding origin-planet cargo) -> jump cross-system!
                     const tradeJumpDest = pickCommittedJumpDestination(
                         systemId,
                         botState,
+                        brain,
                         botIdx,
                         isFfa,
-                        false,
+                        inEnemyHomeSystem,
                     );
                     if (tradeJumpDest) {
-                        executeJumpToward(tradeJumpDest, 'haul', BOT_ESCAPE_JUMP_DISTANCE, false);
+                        executeJumpToward(tradeJumpDest, 'haul', BOT_ESCAPE_JUMP_DISTANCE, inEnemyHomeSystem);
                         break;
                     }
-                    // No adjacent corridor links available: fall back to closest planet
+                    if (inEnemyHomeSystem || !closestPlanet.canLand) {
+                        switchBotMode(botState, 'gather', true, brain);
+                        break;
+                    }
+                    // No adjacent corridor links available: fall back to closest landable friendly planet
                     destPlanet = closestPlanet;
                 }
 
-                botState.haulPlanetId = destPlanet.id;
+                brain.haulPlanetId = destPlanet.id;
                 const destDistSq = wrappedDistSq(posX, posY, destPlanet.position.x, destPlanet.position.y);
                 const dockRadius = destPlanet.radius + 75;
                 if (destDistSq <= dockRadius * dockRadius) {
@@ -1546,7 +1689,6 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     break;
                 }
 
-                ensureShipSummaries();
                 const toDestRad = headingFromVector(
                     wrappedDelta(posX, destPlanet.position.x),
                     wrappedDelta(posY, destPlanet.position.y),
@@ -1558,7 +1700,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     physics,
                     shipData: selfShipData,
                     projectiles,
+                    ships,
+                    runtime,
                     entities,
+                    nowMs: time.time,
                     isFfa,
                     selfRating: selfProfile.combatRating,
                     desiredHeadingRad: toDestRad,
@@ -1573,6 +1718,13 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             case 'harvest': {
                 disengageShip(targetComp, weapons);
 
+                // Never orbit-harvest rival homeworld planets in Team Conquest!
+                if (inEnemyHomeSystem) {
+                    clearBotHarvestBeam(botEntity, botUuid, runtime);
+                    switchBotMode(botState, carriedTons > 0 ? 'haul' : 'gather', false, brain);
+                    break;
+                }
+
                 // Ready to haul & sell (cargo >= 70% full, rare/jackpot loot, or enough for upgrade)?
                 if (
                     cargoFillRatio >= 0.70
@@ -1582,7 +1734,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 ) {
                     clearBotHarvestBeam(botEntity, botUuid, runtime);
                     botState.upgradePending = botState.gatheredCredits >= upgradeCostForTier(botState.tier);
-                    switchBotMode(botState, 'haul');
+                    switchBotMode(botState, 'haul', false, brain);
                     break;
                 }
 
@@ -1594,7 +1746,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     && (tactical.bestWinnableTargetDist ?? Infinity) <= 700
                 ) {
                     clearBotHarvestBeam(botEntity, botUuid, runtime);
-                    switchBotMode(botState, 'attack');
+                    switchBotMode(botState, 'attack', false, brain);
                     targetComp.target = tactical.bestWinnableTargetUuid;
                     telemetry?.onAttackInitiated?.(
                         systemId,
@@ -1607,9 +1759,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     break;
                 }
 
-                // Choose a safe planet to orbit-harvest (preferring one != avoidPlanetId)
-                let harvestPlanet = botState.harvestPlanetId
-                    ? systemPlanets.find(p => p.canLand && sameResourceId(p.id, botState.harvestPlanetId!))
+                // Choose a safe landable planet to orbit-harvest (preferring one != avoidPlanetId)
+                let harvestPlanet = brain.harvestPlanetId
+                    ? systemPlanets.find(p => p.canLand && sameResourceId(p.id, brain.harvestPlanetId!))
                     : undefined;
                 if (
                     harvestPlanet
@@ -1624,16 +1776,16 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         posY,
                         tactical,
                         selfRating: selfProfile.combatRating,
-                        avoidPlanetId: botState.avoidPlanetId,
+                        avoidPlanetId: brain.avoidPlanetId,
                     });
                 }
                 if (!harvestPlanet) {
                     clearBotHarvestBeam(botEntity, botUuid, runtime);
-                    switchBotMode(botState, 'gather');
+                    switchBotMode(botState, 'gather', false, brain);
                     break;
                 }
 
-                botState.harvestPlanetId = harvestPlanet.id;
+                brain.harvestPlanetId = harvestPlanet.id;
                 const pdx = wrappedDelta(posX, harvestPlanet.position.x);
                 const pdy = wrappedDelta(posY, harvestPlanet.position.y);
                 const dist = Math.hypot(pdx, pdy);
@@ -1644,7 +1796,6 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     && (time.time - tactical.lastDamagedAt) < 1_500;
 
                 // Approach & station-keep smoothly inside orbital harvest range
-                ensureShipSummaries();
                 steerBotWithContextEvasion({
                     botUuid,
                     botState,
@@ -1652,7 +1803,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     physics,
                     shipData: selfShipData,
                     projectiles,
+                    ships,
+                    runtime,
                     entities,
+                    nowMs: time.time,
                     isFfa,
                     selfRating: selfProfile.combatRating,
                     desiredHeadingRad: headingFromVector(pdx, pdy),
@@ -1739,6 +1893,11 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     if (canAffordHull) {
                         botState.upgradePending = true;
                     }
+                    if (inEnemyHomeSystem) {
+                        // Never dock on rival homeworld — route back via 'haul' cross-system jump!
+                        switchBotMode(botState, 'haul', false, brain);
+                        break;
+                    }
                     const dockTarget = pickBestSafePlanet({
                         systemPlanets,
                         posX,
@@ -1758,13 +1917,16 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     }
                     // Route via 'haul' for multi-planet / cross-system delivery!
                     if (carriedTons > 0 || !canAffordHull) {
-                        switchBotMode(botState, 'haul');
+                        switchBotMode(botState, 'haul', false, brain);
                         break;
                     }
-                    // Pure credit hull upgrade flight back to safe planet
-                    const upgradePlanet = dockTarget ?? closestPlanet;
+                    // Pure credit hull upgrade flight back to safe landable planet
+                    const upgradePlanet = dockTarget ?? (closestPlanet.canLand ? closestPlanet : undefined);
+                    if (!upgradePlanet) {
+                        switchBotMode(botState, 'haul', false, brain);
+                        break;
+                    }
                     disengageShip(targetComp, weapons);
-                    ensureShipSummaries();
                     steerBotWithContextEvasion({
                         botUuid,
                         botState,
@@ -1772,7 +1934,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         physics,
                         shipData: selfShipData,
                         projectiles,
+                        ships,
+                        runtime,
                         entities,
+                        nowMs: time.time,
                         isFfa,
                         selfRating: selfProfile.combatRating,
                         desiredHeadingRad: headingFromVector(
@@ -1803,7 +1968,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         || (tactical.bestWinnableTargetDist ?? Infinity) <= 600
                     )
                 ) {
-                    switchBotMode(botState, 'attack');
+                    switchBotMode(botState, 'attack', false, brain);
                     targetComp.target = tactical.bestWinnableTargetUuid;
                     telemetry?.onAttackInitiated?.(
                         systemId,
@@ -1904,7 +2069,6 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
 
                 if (nearestOreMov && physics) {
                     disengageShip(targetComp, weapons);
-                    ensureShipSummaries();
                     steerBotWithContextEvasion({
                         botUuid,
                         botState,
@@ -1912,7 +2076,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         physics,
                         shipData: selfShipData,
                         projectiles,
+                        ships,
+                        runtime,
                         entities,
+                        nowMs: time.time,
                         isFfa,
                         selfRating: selfProfile.combatRating,
                         desiredHeadingRad: headingFromVector(
@@ -1929,15 +2096,17 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 }
 
                 // 4. Switch to planetary orbital harvesting if asteroids are scarce, OR
-                // for upgrader/curious personalities with a safe planet available!
-                const shouldOrbitHarvestInstead = asteroids.length < 3
+                // for upgrader/curious personalities with a safe landable planet available!
+                const shouldOrbitHarvestInstead = !inEnemyHomeSystem && (
+                    asteroids.length < 3
                     || (
                         systemPlanets.length >= 2
                         && carriedTons === 0
                         && (personality === 'upgrader' || personality === 'curious')
                         && (time.time - botState.lastModeSwitchAt) > 1_500
                         && ((botIdx + botState.tier) % 2 === 1)
-                    );
+                    )
+                );
                 if (shouldOrbitHarvestInstead) {
                     const harvestCandidate = pickBestSafePlanet({
                         systemPlanets,
@@ -1945,11 +2114,11 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         posY,
                         tactical,
                         selfRating: selfProfile.combatRating,
-                        avoidPlanetId: botState.avoidPlanetId,
+                        avoidPlanetId: brain.avoidPlanetId,
                     });
                     if (harvestCandidate) {
-                        botState.harvestPlanetId = harvestCandidate.id;
-                        switchBotMode(botState, 'harvest');
+                        brain.harvestPlanetId = harvestCandidate.id;
+                        switchBotMode(botState, 'harvest', false, brain);
                         break;
                     }
                 }
@@ -2003,7 +2172,6 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             || dist > miningStandoff + 65
                             || relSpeed > 85;
                         if (needsApproachOrBrake) {
-                            ensureShipSummaries();
                             const cmd = approachTarget(movement, closestRockMov, physics, {
                                 standoff: miningStandoff,
                             });
@@ -2014,7 +2182,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                 physics,
                                 shipData: selfShipData,
                                 projectiles,
+                                ships,
+                                runtime,
                                 entities,
+                                nowMs: time.time,
                                 isFfa,
                                 selfRating: selfProfile.combatRating,
                                 desiredHeadingRad: cmd.turnTo ? cmd.turnTo.angle : leadAngle.angle,
@@ -2052,8 +2223,44 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         }
                     }
                 } else {
-                    // No asteroids at all -> switch to orbital harvesting!
-                    switchBotMode(botState, 'harvest');
+                    // No asteroids: ONLY switch to 'harvest' when a safe landable planet exists
+                    // (eliminates 0-landable-planet gather <-> harvest thrashing!).
+                    const fallbackHarvest = !inEnemyHomeSystem
+                        ? pickBestSafePlanet({
+                            systemPlanets,
+                            posX,
+                            posY,
+                            tactical,
+                            selfRating: selfProfile.combatRating,
+                            avoidPlanetId: brain.avoidPlanetId,
+                        })
+                        : undefined;
+                    if (fallbackHarvest) {
+                        brain.harvestPlanetId = fallbackHarvest.id;
+                        switchBotMode(botState, 'harvest', false, brain);
+                    } else {
+                        const relocateDest = pickCommittedJumpDestination(
+                            systemId,
+                            botState,
+                            brain,
+                            botIdx,
+                            isFfa,
+                            inEnemyHomeSystem,
+                        );
+                        if (relocateDest && (time.time - botState.lastModeSwitchAt) >= 2_500) {
+                            executeJumpToward(relocateDest, 'gather', BOT_ESCAPE_JUMP_DISTANCE, false);
+                        } else {
+                            // Patrol smoothly around system center until asteroids spawn or jump window opens
+                            const patrolCenter = fallbackPlanet.position;
+                            const relX = wrappedDelta(patrolCenter.x, posX);
+                            const relY = wrappedDelta(patrolCenter.y, posY);
+                            const distSqFromCenter = relX * relX + relY * relY;
+                            const heading = distSqFromCenter > 520 * 520
+                                ? wrappedAngleBetween(posX, posY, patrolCenter.x, patrolCenter.y)
+                                : new Angle(Math.atan2(relX, -relY) + Math.PI * 0.5);
+                            setThrustHeading(movement, heading);
+                        }
+                    }
                 }
                 break;
             }
@@ -2063,12 +2270,13 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 const raidDestSystem = pickCommittedJumpDestination(
                     systemId,
                     botState,
+                    brain,
                     botIdx,
                     isFfa,
                     false,
                 );
                 if (!raidDestSystem) {
-                    switchBotMode(botState, 'gather', true);
+                    switchBotMode(botState, 'gather', true, brain);
                     break;
                 }
                 if (targetComp.target !== undefined) targetComp.target = undefined;
@@ -2076,8 +2284,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 const leaderEnt = (
                     botState.squadId && botState.squadLeaderUuid && botState.squadLeaderUuid !== botUuid
                 ) ? entities.get(botState.squadLeaderUuid) : undefined;
-                const retryBlocked = botState.jumpRetryAfter !== undefined
-                    && time.time < botState.jumpRetryAfter;
+                const retryBlocked = brain.jumpRetryAfter !== undefined
+                    && time.time < brain.jumpRetryAfter;
 
                 if (leaderEnt) {
                     if (
@@ -2087,14 +2295,13 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             || distanceFromSystemOrigin(movement.position) >= BOT_RAID_JUMP_DISTANCE
                         )
                     ) {
-                        botState.jumpDestination = raidDestSystem;
-                        botState.jumpArrivalMode = isFfa ? 'gather' : 'attack';
+                        brain.jumpDestination = raidDestSystem;
+                        brain.jumpArrivalMode = isFfa ? 'gather' : 'attack';
                         initiateShipJump(botEntity, systemId, raidDestSystem, time.time);
                         break;
                     }
                     const leaderMov = leaderEnt.components.get(MovementStateComponent);
                     if (leaderMov && physics) {
-                        ensureShipSummaries();
                         steerBotWithContextEvasion({
                             botUuid,
                             botState,
@@ -2102,7 +2309,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             physics,
                             shipData: selfShipData,
                             projectiles,
+                            ships,
+                            runtime,
                             entities,
+                            nowMs: time.time,
                             isFfa,
                             selfRating: selfProfile.combatRating,
                             desiredHeadingRad: headingFromVector(
@@ -2126,19 +2336,21 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 if (retryBlocked || distanceFromSystemOrigin(movement.position) < BOT_RAID_JUMP_DISTANCE) {
                     executeJumpToward(raidDestSystem, arrivalMode, BOT_RAID_JUMP_DISTANCE, false);
                 } else {
-                    botState.jumpDestination = raidDestSystem;
-                    botState.jumpArrivalMode = arrivalMode;
+                    brain.jumpDestination = raidDestSystem;
+                    brain.jumpArrivalMode = arrivalMode;
                     initiateShipJump(botEntity, systemId, raidDestSystem, time.time);
                     if (botState.squadId) {
                         for (const [allyUuid, allyState, , , , , , allyDisabled, , , allyEnt] of bots) {
                             if (
                                 allyUuid !== botUuid
                                 && !allyDisabled
+                                && !allyEnt.components.has(DestructionStartedComponent)
                                 && allyState.squadId === botState.squadId
                                 && !allyEnt.components.has(JumpStateComponent)
                             ) {
-                                allyState.jumpDestination = raidDestSystem;
-                                allyState.jumpArrivalMode = arrivalMode;
+                                const allyBrain = getOrCreateConquestBotBrain(allyEnt);
+                                allyBrain.jumpDestination = raidDestSystem;
+                                allyBrain.jumpArrivalMode = arrivalMode;
                                 initiateShipJump(allyEnt, systemId, raidDestSystem, time.time);
                             }
                         }
@@ -2158,7 +2370,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 ) {
                     botState.upgradePending = botState.tier + 1 < tiers.length
                         && botState.gatheredCredits >= upgradeCostForTier(botState.tier);
-                    switchBotMode(botState, 'haul', true);
+                    switchBotMode(botState, 'haul', true, brain);
                     disengageShip(targetComp, weapons);
                     break;
                 }
@@ -2210,7 +2422,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             && (!inHomeSystem || (botState.tier >= minTierForRaid && Math.random() < raidProbability)));
 
                     if (shouldRaid) {
-                        switchBotMode(botState, 'raid', false);
+                        switchBotMode(botState, 'raid', false, brain);
                         // In Team Conquest, organize small strike squads when raiding forward
                         if (!isFfa && !botState.squadId && Math.random() < 0.70) {
                             const newSquadId = uuid();
@@ -2220,6 +2432,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             for (const [allyUuid, allyState, , , , allyTarget, , allyDisabled, , , allyEnt] of bots) {
                                 if (
                                     allyUuid === botUuid || allyDisabled || allyState.garrison
+                                    || allyEnt.components.has(DestructionStartedComponent)
                                     || allyState.factionGovt !== botState.factionGovt
                                     || isBotRogue(allyState, time.time)
                                     || allyState.personality === 'guardian'
@@ -2232,7 +2445,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                 ) {
                                     continue;
                                 }
-                                switchBotMode(allyState, 'raid');
+                                switchBotMode(allyState, 'raid', false, getOrCreateConquestBotBrain(allyEnt));
                                 allyState.squadId = newSquadId;
                                 allyState.squadLeaderUuid = botUuid;
                                 allyTarget.target = undefined;
@@ -2240,9 +2453,11 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             }
                         }
                     } else {
-                        const preferHarvest = systemPlanets.length >= 2
+                        const preferHarvest = !inEnemyHomeSystem
+                            && systemPlanets.some(p => p.canLand)
+                            && systemPlanets.length >= 2
                             && (personality === 'upgrader' || personality === 'curious');
-                        switchBotMode(botState, preferHarvest ? 'harvest' : 'gather', true);
+                        switchBotMode(botState, preferHarvest ? 'harvest' : 'gather', true, brain);
                     }
                     runtime.lastEnemySeenByBot.set(botUuid, time.time);
                 } else {

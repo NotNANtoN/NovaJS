@@ -15,6 +15,7 @@ import { ShipData } from 'novadatainterface/ShipData';
 import { v4 as uuid } from 'uuid';
 import { BoardingNoticeComponent } from '../boarding_notice';
 import { DefaultMap } from '../../common/DefaultMap';
+import { DestructionStartedComponent } from '../destruction_state';
 import { EntityBudget, reserveEntity } from '../entity_budget';
 import { ArmorComponent, IonizationComponent, ShieldComponent } from '../health_plugin';
 import {
@@ -37,7 +38,7 @@ import {
 } from '../outfit_plugin';
 import {
     getShipMovementPhysics,
-    rebuildShipOutfitComponents,
+    markShipOutfitsHull,
     ShipComponent,
     ShipDataComponent,
     ShipPhysicsComponent,
@@ -54,6 +55,8 @@ import {
     CONQUEST_SYSTEM_LABELS,
     CONQUEST_SYSTEM_POSITIONS,
     ConquestBotArchetype,
+    ConquestBotBrain,
+    ConquestBotBrainComponent,
     ConquestBotComponent,
     ConquestBotState,
     ConquestBotTransferQueue,
@@ -83,6 +86,9 @@ import {
     ConquestTelemetryHook,
     wrappedDelta,
 } from './runtime';
+
+const pendingOutfitWarmGen = new WeakMap<Entity, number>();
+const pendingOutfitWarmHull = new WeakMap<Entity, string>();
 
 export function resolveBotShipData(
     gameData: GameDataInterface,
@@ -138,11 +144,18 @@ export function applyConquestBotHullAndOutfitsSync(
         shieldRatio?: number;
         armorRatio?: number;
         restoreHealth?: boolean;
+        preserveFiring?: boolean;
     },
 ): void {
+    const gen = (pendingOutfitWarmGen.get(entity) ?? 0) + 1;
+    pendingOutfitWarmGen.set(entity, gen);
+
     if (options?.name !== undefined) {
         entity.name = options.name;
     }
+    // Mark ShipOutfitsHullComponent BEFORE mutating ShipComponent/ShipDataComponent
+    // so ShipOutfitsProvider never clobbers our merged stock + ownedOutfits!
+    markShipOutfitsHull(entity, shipData.id);
     if (options?.setShipComponent) {
         entity.components.set(ShipComponent, { id: shipData.id });
     }
@@ -162,23 +175,34 @@ export function applyConquestBotHullAndOutfitsSync(
         }
     }
 
+    const existingWeapons = options?.preserveFiring
+        ? entity.components.get(WeaponsStateComponent)
+        : undefined;
     const cachedOutfitPairs: Array<readonly [OutfitData, number]> = [];
     const weaponsState = new DefaultMap<string, WeaponState>(() => ({
         count: 0,
         firing: false,
     }));
-    let hasUncachedOutfit = false;
+    const missingOutfitIds: string[] = [];
 
     for (const [id, { count }] of mergedOutfits) {
         const outfitData = gameData.data.Outfit.getCached?.(id);
         if (!outfitData) {
-            hasUncachedOutfit = true;
+            missingOutfitIds.push(id);
             continue;
         }
         cachedOutfitPairs.push([outfitData, count] as const);
         if (outfitData.weapons) {
             for (const [weaponId, wCount] of Object.entries(outfitData.weapons)) {
-                weaponsState.get(weaponId).count += wCount * count;
+                const entry = weaponsState.get(weaponId);
+                entry.count += wCount * count;
+                if (existingWeapons) {
+                    const prev = existingWeapons.get(weaponId);
+                    if (prev) {
+                        entry.firing = prev.firing;
+                        entry.target = prev.target;
+                    }
+                }
                 if (!gameData.data.Weapon.getCached?.(weaponId)) {
                     void gameData.data.Weapon.get?.(weaponId)?.catch(() => {});
                 }
@@ -196,7 +220,7 @@ export function applyConquestBotHullAndOutfitsSync(
         .set(MovementPhysicsComponent, getShipMovementPhysics(effectivePhysics, false))
         .set(OutfitsStateComponent, mergedOutfits);
 
-    if (weaponsState.size > 0 || !hasUncachedOutfit) {
+    if (weaponsState.size > 0 || missingOutfitIds.length === 0) {
         entity.components.set(WeaponsStateComponent, weaponsState);
         const weaponsLocal = entity.components.get(WeaponsComponent);
         if (weaponsLocal) {
@@ -258,8 +282,34 @@ export function applyConquestBotHullAndOutfitsSync(
         existingIon.recharge = -effectivePhysics.deionize;
     }
 
-    if (hasUncachedOutfit) {
-        void rebuildShipOutfitComponents(entity, mergedOutfits, gameData).catch(() => {});
+    // On a cold outfit cache, warm only the missing outfits once per (entity, hull)
+    // and re-apply cleanly only if the entity is still alive on the exact same hull/gen!
+    if (missingOutfitIds.length > 0 && pendingOutfitWarmHull.get(entity) !== shipData.id) {
+        pendingOutfitWarmHull.set(entity, shipData.id);
+        const ownedSnapshot = ownedOutfits ? { ...ownedOutfits } : undefined;
+        void Promise.all(
+            missingOutfitIds.map(id => gameData.data.Outfit.get?.(id)?.catch(() => undefined)),
+        ).then(() => {
+            if (pendingOutfitWarmHull.get(entity) === shipData.id) {
+                pendingOutfitWarmHull.delete(entity);
+            }
+            if (
+                pendingOutfitWarmGen.get(entity) !== gen
+                || entity.components.has(DestructionStartedComponent)
+                || entity.components.get(ShipComponent)?.id !== shipData.id
+            ) {
+                return;
+            }
+            applyConquestBotHullAndOutfitsSync(entity, shipData, ownedSnapshot, gameData, {
+                setShipComponent: false,
+                restoreHealth: false,
+                preserveFiring: true,
+            });
+        }).catch(() => {
+            if (pendingOutfitWarmHull.get(entity) === shipData.id) {
+                pendingOutfitWarmHull.delete(entity);
+            }
+        });
     }
 }
 
@@ -272,6 +322,7 @@ export function spawnConquestBotEntity(
     velocity = new Vector(0, 0),
     arrivingFrom?: { from: string; to: string; now: number },
     healthRatios?: { shieldRatio?: number; armorRatio?: number },
+    initialBrain?: ConquestBotBrain,
 ): Entity | undefined {
     if (!botState.archetype) {
         botState.archetype = pickConquestArchetype(botState.callsign);
@@ -319,6 +370,7 @@ export function spawnConquestBotEntity(
         .set(GovtComponent, { id: botState.factionGovt })
         .set(NpcCombatRoleComponent, 'military')
         .set(ConquestBotComponent, botState)
+        .set(ConquestBotBrainComponent, initialBrain ? { ...initialBrain } : {})
         .set(MultiplayerData, { owner: 'server' });
 
     if (arrivingFrom) {
@@ -414,7 +466,12 @@ export interface ConquestBotSpawningParams {
     telemetry?: ConquestTelemetryHook;
 }
 
-export function stepConquestBotSpawning(params: ConquestBotSpawningParams): ConquestSectorOwner {
+export interface ConquestBotSpawningResult {
+    sectorOwner: ConquestSectorOwner;
+    resetPurged: boolean;
+}
+
+export function stepConquestBotSpawning(params: ConquestBotSpawningParams): ConquestBotSpawningResult {
     const {
         gameData,
         systemId,
@@ -452,13 +509,18 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         runtime.lastEnemySeenByBot.clear();
         runtime.botHarvestAccumMsByBot.clear();
         runtime.friendlyFireByPair.clear();
+        runtime.shipCombatRatingByUuid.clear();
+        runtime.shipRatingsUpdatedAt = undefined;
         drainConquestBotTransfers(systemId, transferQueue);
         runtime.lastMatchGeneration = currentGeneration;
         runtime.lastBotResetGeneration = currentBotResetGeneration;
         if (matchResetDetected) {
             runtime.matchStartedAt = time.time;
         }
-        return matchController.getSectorOwner(systemId);
+        return {
+            sectorOwner: matchController.getSectorOwner(systemId),
+            resetPurged: true,
+        };
     }
     runtime.lastMatchGeneration = currentGeneration;
     runtime.lastBotResetGeneration = currentBotResetGeneration;
@@ -551,9 +613,6 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                     mode: preservedMode,
                     lastModeSwitchAt: time.time,
                 };
-                delete state.jumpDestination;
-                delete state.jumpArrivalMode;
-                delete state.jumpRetryAfter;
                 usedCallsigns.add(state.callsign);
                 const bot = spawnConquestBotEntity(
                     gameData,
@@ -614,9 +673,9 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
     }
 
     // 2. Advance gradual landed repairs (LANDED_REPAIR_RATE_PER_SEC = 0.25/s)
-    // and relaunch docked roster bots once dwell & repair complete!
+    // and relaunch docked roster bots once elapsed dwell & repair complete!
     const dtSeconds = time.delta_s > 0 ? Math.min(1, time.delta_s) : 0.016;
-    const readyToUndock = matchController.stepDockedBotRepairs(systemId, dtSeconds, time.time);
+    const readyToUndock = matchController.stepDockedBotRepairs(systemId, dtSeconds);
     for (let i = 0; i < readyToUndock.length; i++) {
         const rosterBot = readyToUndock[i]!;
         const docked = rosterBot.docked;
@@ -654,7 +713,8 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
             ownedOutfits: docked.botState.ownedOutfits,
             gameData,
         });
-        const planetHot = maxHostileRatingNearPlanet > selfProfile.combatRating * 0.95;
+        // Match the flee threshold (1.20x) so equal-tier peers don't panic-jump on every undock.
+        const planetHot = maxHostileRatingNearPlanet > selfProfile.combatRating * 1.20;
         const links = conquestLinksFor(systemId);
         const hasOtherSafePlanet = systemPlanets.some(p => p.canLand && p.id !== docked.planetId);
         const shouldEscapeJump = Boolean(
@@ -668,23 +728,18 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
             mode: shouldEscapeJump ? 'jump_escape' : docked.nextMode,
             lastModeSwitchAt: time.time,
             upgradePending: false,
+        };
+        delete launchState.repairingUntil;
+
+        const launchBrain: ConquestBotBrain = {
             avoidPlanetId: docked.planetId,
             avoidPlanetUntil: time.time + 22_000,
         };
-        delete launchState.repairingUntil;
-        delete launchState.retreatPlanetId;
-        delete launchState.haulPlanetId;
-        delete launchState.harvestPlanetId;
-        delete launchState.recentDamageAccum;
-        delete launchState.recentDamageUpdatedAt;
-        delete launchState.lastAttackerUuid;
-        delete launchState.lastAttackerRating;
-        delete launchState.lastAttackerAt;
         if (shouldEscapeJump) {
             const dest = docked.preferredJumpSystem
                 ?? links[Math.abs(rosterBot.botId.charCodeAt(rosterBot.botId.length - 1)) % links.length];
-            launchState.jumpDestination = dest;
-            launchState.jumpArrivalMode = (launchState.carriedCargo?.length ?? 0) > 0
+            launchBrain.jumpDestination = dest;
+            launchBrain.jumpArrivalMode = (launchState.carriedCargo?.length ?? 0) > 0
                 ? 'haul'
                 : 'gather';
         }
@@ -699,6 +754,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                 launchVelocity,
                 undefined,
                 { shieldRatio: docked.shieldRatio, armorRatio: docked.armorRatio },
+                launchBrain,
             );
             if (bot) {
                 const entityId = uuid();
@@ -713,11 +769,12 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                     systemId,
                     rosterBot.botId,
                     docked.planetId,
-                    Math.max(0, time.time - docked.dockedAt),
+                    docked.dockedElapsedMs,
                     docked.startHealthRatio,
                     (docked.shieldRatio + docked.armorRatio) * 0.5,
                     launchState.mode === 'jump_escape',
                     time.time,
+                    docked.hullUpgraded,
                 );
             }
         } catch {
@@ -725,26 +782,18 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         }
     }
 
-    // 3. Self-heal roster entries whose entity vanished from this system without DeathEvent,
-    // or whose in-flight transfer stalled for > 15s without materializing.
+    // 3. Self-heal roster entries whose entity vanished from THIS system without DeathEvent,
+    // and advance clock-skew-immune transfer timeout timers strictly for bots heading to `systemId`.
     // Docked bots (`rosterBot.docked`) are legitimately off-map repairing on a planet!
-    const STUCK_TRANSFER_TIMEOUT_MS = 15_000;
+    matchController.stepTransferTimeouts(systemId, dtSeconds, time.time);
     for (const rosterBot of matchController.rosterValues()) {
-        if (rosterBot.docked) {
+        if (rosterBot.docked || rosterBot.currentSystem !== systemId) {
             continue;
         }
         if (
             rosterBot.spawnedInWorld
-            && rosterBot.currentSystem === systemId
             && rosterBot.entityUuid
             && !entities.has(rosterBot.entityUuid)
-        ) {
-            matchController.markBotDied(rosterBot.botId, time.time);
-        } else if (
-            rosterBot.alive
-            && !rosterBot.spawnedInWorld
-            && rosterBot.transferredAt !== undefined
-            && (time.time - rosterBot.transferredAt) > STUCK_TRANSFER_TIMEOUT_MS
         ) {
             matchController.markBotDied(rosterBot.botId, time.time);
         }
@@ -758,6 +807,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         ? isConquestPocketSystem(systemId)
         : (systemId === CONQUEST_SOL_SYSTEM || systemId === CONQUEST_AURORA_SYSTEM);
     if (isLaunchSystem) {
+        matchController.stepRosterRespawns(systemId, dtSeconds);
         const dueBot = matchController.claimDueHomeLaunch(systemId, time.time);
         if (dueBot) {
             // Distribute FFA launches across available planets in the system so bots don't clump
@@ -826,5 +876,5 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         }
     }
 
-    return sectorOwner;
+    return { sectorOwner, resetPurged: false };
 }
