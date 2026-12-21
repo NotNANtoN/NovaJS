@@ -201,4 +201,52 @@ describe('ship death blast scale', () => {
         expect(applied[0]).toEqual({ shield: 165, armor: 0 });
         expect(nearbyShip.components.get(ShieldComponent)!.current).toBe(135);
     });
+
+    it('applies radial falloff at mid-range, zero damage outside range, and skips PLANET_BUSTER-only or departing ships', async () => {
+        const { JumpStateComponent } = await import('./jump_plugin');
+        const world = new World('shockwave-range-and-immunity');
+        world.resources.set(GameDataResource, new MockGameData());
+        world.resources.set(PlatformResource, 'node');
+        await world.addPlugin(TimePlugin);
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(MovementPlugin);
+        await world.addPlugin(CollisionsPlugin);
+        await world.addPlugin(BlastPlugin);
+        await world.addPlugin(DeathPlugin);
+
+        // Shuttle: radius = 100, shieldDamage = 18.
+        // At dist = 74 => effectiveDist = 50 (half radius) => falloff = 1 - 0.75 * 0.5 = 0.625 => round(18 * 0.625) = 11.
+        // At dist = 125 (> radius + 24 = 124) => outside range => 0 dmg.
+        const dyingShuttle = makeShipEntity('Dying Shuttle', 'nova:128', 0, 0, 0, 25, 0, 40, 20, false);
+        const midRange = makeShipEntity('Mid Range', 'nova:128', 74, 0, 25, 25, 40, 40, 20, false);
+        const outOfRange = makeShipEntity('Out Of Range', 'nova:128', 125, 0, 25, 25, 40, 40, 20, false);
+        const planetShip = makeShipEntity('Planet Ship', 'nova:128', 10, 0, 25, 25, 40, 40, 20, false);
+        planetShip.components.set(CollisionVulnerabilityComponent, {
+            vulnerableTo: new Set(['planetBuster']),
+        });
+        const departingShip = makeShipEntity('Departing Ship', 'nova:128', -10, 0, 25, 25, 40, 40, 20, false);
+        departingShip.components.set(JumpStateComponent, {
+            phase: 'departing',
+            from: 'nova:128',
+            to: 'nova:129',
+            phaseStartedAt: 0,
+            transitionAt: 3_200,
+            requiresAdjacency: true,
+        });
+
+        world.entities.set('dying', dyingShuttle);
+        world.entities.set('mid', midRange);
+        world.entities.set('far', outOfRange);
+        world.entities.set('planetShip', planetShip);
+        world.entities.set('departing', departingShip);
+
+        const time = world.resources.get(TimeResource)!;
+        world.emitNow(DeathEvent, time, ['dying']);
+        world.step();
+
+        expect(midRange.components.get(ShieldComponent)!.current).toBe(25 - 11);
+        expect(outOfRange.components.get(ShieldComponent)!.current).toBe(25);
+        expect(planetShip.components.get(ShieldComponent)!.current).toBe(25);
+        expect(departingShip.components.get(ShieldComponent)!.current).toBe(25);
+    });
 });

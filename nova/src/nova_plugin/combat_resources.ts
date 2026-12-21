@@ -365,8 +365,10 @@ export class CombatAuthority {
     maxShield?: number;
     maxArmor?: number;
     maxIonization?: number;
-    /** True when partial landed repair must be projected onto the ship once health components attach. */
-    pendingHealthProjection = false;
+    /** Per-stat latches so each partially-repaired stat projects once on attachment without reverting live combat damage. */
+    pendingShieldProjection = false;
+    pendingArmorProjection = false;
+    pendingIonizationProjection = false;
     position?: readonly [number, number];
     system?: string;
     private readonly issuedFuel = new Map<number, { fuel: number; spent: number }>();
@@ -379,18 +381,31 @@ export class CombatAuthority {
         this.landedMaxIonization = undefined;
         this.landedHullReplaced = false;
     }
-    hasUnprojectedHealth(entity: Entity): boolean {
-        return (this.shield !== undefined && !entity.components.has(ShieldComponent))
-            || (this.armor !== undefined && !entity.components.has(ArmorComponent))
-            || (this.ionization !== undefined && !entity.components.has(IonizationComponent));
+    clearPendingHealthProjection(): void {
+        this.pendingShieldProjection = false;
+        this.pendingArmorProjection = false;
+        this.pendingIonizationProjection = false;
+    }
+    armPendingHealthProjection(entity?: Entity): void {
+        this.pendingShieldProjection = this.shield !== undefined
+            && (!entity || !entity.components.has(ShieldComponent));
+        this.pendingArmorProjection = this.armor !== undefined
+            && (!entity || !entity.components.has(ArmorComponent));
+        this.pendingIonizationProjection = this.ionization !== undefined
+            && (!entity || !entity.components.has(IonizationComponent));
     }
     syncPendingHealth(entity: Entity): void {
-        if (!this.pendingHealthProjection) return;
-        projectStat(entity, ShieldComponent, this.shield);
-        projectStat(entity, ArmorComponent, this.armor);
-        projectStat(entity, IonizationComponent, this.ionization);
-        if (!this.hasUnprojectedHealth(entity)) {
-            this.pendingHealthProjection = false;
+        if (this.pendingShieldProjection && entity.components.has(ShieldComponent)) {
+            projectStat(entity, ShieldComponent, this.shield);
+            this.pendingShieldProjection = false;
+        }
+        if (this.pendingArmorProjection && entity.components.has(ArmorComponent)) {
+            projectStat(entity, ArmorComponent, this.armor);
+            this.pendingArmorProjection = false;
+        }
+        if (this.pendingIonizationProjection && entity.components.has(IonizationComponent)) {
+            projectStat(entity, IonizationComponent, this.ionization);
+            this.pendingIonizationProjection = false;
         }
     }
 
@@ -463,8 +478,11 @@ export class CombatAuthority {
             }
         }
         projectStat(entity, ShieldComponent, this.shield);
+        if (entity.components.has(ShieldComponent)) this.pendingShieldProjection = false;
         projectStat(entity, ArmorComponent, this.armor);
+        if (entity.components.has(ArmorComponent)) this.pendingArmorProjection = false;
         projectStat(entity, IonizationComponent, this.ionization);
+        if (entity.components.has(IonizationComponent)) this.pendingIonizationProjection = false;
     }
     /** Observe only already-filtered gameplay state; also captures server
      * assistance/transfer/respawn mutations without retaining an ECS draft. */
@@ -534,6 +552,7 @@ export class CombatAuthority {
         }
         const movement = entity.components.get(MovementStateComponent);
         if (movement) this.position = [movement.position.x, movement.position.y];
+        this.syncPendingHealth(entity);
         const shield = entity.components.get(ShieldComponent);
         if (shield) {
             this.shield = Math.max(0, shield.current);
@@ -752,7 +771,17 @@ export class CombatLedger {
         return Math.max(0, Math.floor(total));
     }
     async loadHealthCaps(
-        hull: { physics?: { shield?: number; armor?: number; ionization?: number } },
+        hull: {
+            cargoCapacity?: number;
+            outfits?: Record<string, number>;
+            physics?: {
+                shield?: number;
+                armor?: number;
+                ionization?: number;
+                freeMass?: number;
+                freeCargo?: number;
+            };
+        },
         outfits: Iterable<readonly [string, number]>,
     ): Promise<{ shield: number; armor: number; ionization: number }> {
         let shield = Math.max(0, hull.physics?.shield ?? 0);
@@ -762,22 +791,46 @@ export class CombatLedger {
         const loaded = await Promise.all(entries.map(async ([id, count]) => {
             try {
                 const outfit = await this.gameData.data.Outfit.get(id);
-                return [outfit, Math.floor(count)] as const;
+                return [id, outfit, Math.floor(count)] as const;
             } catch {
                 return undefined;
             }
         }));
+        const baseFreeMass = Math.max(0, hull.physics?.freeMass ?? 0);
+        const maxCargoExpansion = Math.max(0, hull.cargoCapacity ?? hull.physics?.freeCargo ?? 0);
+        let expandedMass = 0;
         for (const entry of loaded) {
             if (!entry) continue;
-            const [outfit, count] = entry;
+            const [id, outfit, rawCount] = entry;
+            const freeMass = outfit.physics.freeMass ?? 0;
+            if (!(freeMass < 0)) continue;
+            const builtIn = Math.max(0, Math.floor(hull.outfits?.[id] ?? 0));
+            const maxAllowed = outfit.max > 0 ? Math.max(outfit.max, builtIn) : Math.max(100, builtIn);
+            expandedMass += Math.abs(freeMass) * Math.min(rawCount, maxAllowed);
+        }
+        let remainingFreeMass = baseFreeMass + Math.min(maxCargoExpansion, expandedMass);
+        for (const entry of loaded) {
+            if (!entry) continue;
+            const [id, outfit, rawCount] = entry;
+            const builtIn = Math.max(0, Math.floor(hull.outfits?.[id] ?? 0));
+            const maxAllowed = outfit.max > 0 ? Math.max(outfit.max, builtIn) : Math.max(100, builtIn);
+            let effectiveCount = Math.min(rawCount, maxAllowed);
+            const outfitMass = outfit.physics.freeMass ?? 0;
+            if (outfitMass > 0 && effectiveCount > builtIn) {
+                const extraRequested = effectiveCount - builtIn;
+                const extraAffordable = Math.max(0, Math.floor(remainingFreeMass / outfitMass));
+                const extraGranted = Math.min(extraRequested, extraAffordable);
+                remainingFreeMass -= extraGranted * outfitMass;
+                effectiveCount = builtIn + extraGranted;
+            }
             if (typeof outfit.physics.shield === 'number' && Number.isFinite(outfit.physics.shield)) {
-                shield += outfit.physics.shield * count;
+                shield += outfit.physics.shield * effectiveCount;
             }
             if (typeof outfit.physics.armor === 'number' && Number.isFinite(outfit.physics.armor)) {
-                armor += outfit.physics.armor * count;
+                armor += outfit.physics.armor * effectiveCount;
             }
             if (typeof outfit.physics.ionization === 'number' && Number.isFinite(outfit.physics.ionization)) {
-                ionization += outfit.physics.ionization * count;
+                ionization += outfit.physics.ionization * effectiveCount;
             }
         }
         return {
@@ -1060,7 +1113,7 @@ export class CombatLedger {
                 authority.maxShield = undefined;
                 authority.maxArmor = undefined;
                 authority.maxIonization = undefined;
-                authority.pendingHealthProjection = false;
+                authority.clearPendingHealthProjection();
                 if (authority.landed) {
                     authority.landedHullReplaced = true;
                 }
@@ -1173,18 +1226,18 @@ export class CombatLedger {
                     || authority.ionization !== undefined;
                 if (!authority.landedHullReplaced && authority.landedAt !== undefined && hasTrackedHealth) {
                     const elapsedSec = Math.max(0, (Date.now() - authority.landedAt) / 1000);
-                    const maxShield = Math.max(
-                        0,
-                        authority.landedMaxShield ?? outfitHealthCaps?.shield ?? hull.physics?.shield ?? 0,
-                    );
-                    const maxArmor = Math.max(
-                        0,
-                        authority.landedMaxArmor ?? outfitHealthCaps?.armor ?? hull.physics?.armor ?? 0,
-                    );
-                    const maxIonization = Math.max(
-                        0,
-                        authority.landedMaxIonization ?? outfitHealthCaps?.ionization ?? hull.physics?.ionization ?? 0,
-                    );
+                    const landedMaxShield = Math.max(0, authority.landedMaxShield ?? hull.physics?.shield ?? 0);
+                    const landedMaxArmor = Math.max(0, authority.landedMaxArmor ?? hull.physics?.armor ?? 0);
+                    const landedMaxIonization = Math.max(0, authority.landedMaxIonization ?? hull.physics?.ionization ?? 0);
+                    const maxShield = outfitHealthCaps
+                        ? Math.min(landedMaxShield, outfitHealthCaps.shield)
+                        : landedMaxShield;
+                    const maxArmor = outfitHealthCaps
+                        ? Math.min(landedMaxArmor, outfitHealthCaps.armor)
+                        : landedMaxArmor;
+                    const maxIonization = outfitHealthCaps
+                        ? Math.min(landedMaxIonization, outfitHealthCaps.ionization)
+                        : landedMaxIonization;
                     const repaired = computeLandedRepairedHealth({
                         shield: authority.shield ?? maxShield,
                         maxShield,
@@ -1198,7 +1251,7 @@ export class CombatLedger {
                         delete authority.shield;
                         delete authority.armor;
                         delete authority.ionization;
-                        authority.pendingHealthProjection = false;
+                        authority.clearPendingHealthProjection();
                         repairedHealth = {
                             shield: repaired.shield,
                             armor: repaired.armor,
@@ -1215,7 +1268,7 @@ export class CombatLedger {
                         if (authority.ionization !== undefined) {
                             authority.ionization = repaired.ionization;
                         }
-                        authority.pendingHealthProjection = true;
+                        authority.armPendingHealthProjection();
                         repairedHealth = {
                             ...(authority.shield !== undefined ? { shield: authority.shield } : {}),
                             ...(authority.armor !== undefined ? { armor: authority.armor } : {}),
@@ -1223,6 +1276,11 @@ export class CombatLedger {
                             complete: false,
                         };
                     }
+                }
+                if (outfitHealthCaps) {
+                    authority.maxShield = outfitHealthCaps.shield;
+                    authority.maxArmor = outfitHealthCaps.armor;
+                    authority.maxIonization = outfitHealthCaps.ionization;
                 }
                 authority.clearLandingState();
                 break;
@@ -1259,7 +1317,7 @@ export class CombatLedger {
                 authority.maxShield = undefined;
                 authority.maxArmor = undefined;
                 authority.maxIonization = undefined;
-                authority.pendingHealthProjection = false;
+                authority.clearPendingHealthProjection();
                 authority.landedHullReplaced = true;
                 break;
             }

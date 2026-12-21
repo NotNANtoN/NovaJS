@@ -38,8 +38,9 @@ import {
     PlayerStateComponent,
 } from './player_state';
 import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
+import { CollisionVulnerabilityComponent } from './collision_interaction';
 import { ServerReconciliationResource } from './server_reconciliation';
-import { cancelJumpFlight } from './jump_plugin';
+import { cancelJumpFlight, JumpStateComponent } from './jump_plugin';
 import { variantIndexForCatalog } from './system_variants';
 import { GameDataResource } from './game_data_resource';
 import { framesToMilliseconds } from 'novaparse/src/parsers/Constants';
@@ -448,6 +449,13 @@ const ShipDeathBlastSystem = new System({
                     || otherEntity.components.has(DestructionStartedComponent)
                     || otherEntity.components.has(PlayerDeathComponent)
                 ) {
+                    continue;
+                }
+                const vulnerability = otherEntity.components.get(CollisionVulnerabilityComponent);
+                if (vulnerability && !vulnerability.vulnerableTo.has('normal')) {
+                    continue;
+                }
+                if (otherEntity.components.get(JumpStateComponent)?.phase === 'departing') {
                     continue;
                 }
                 const otherMov = otherEntity.components.get(MovementStateComponent);
@@ -864,7 +872,7 @@ function resolvePlayerRespawn(
         const respawnAuthority = entity.components.get(CombatAuthorityComponent);
         if (respawnAuthority && !respawnAuthority.retired) {
             respawnAuthority.clearLandingState();
-            respawnAuthority.pendingHealthProjection = false;
+            respawnAuthority.clearPendingHealthProjection();
             const liveShield = entity.components.get(ShieldComponent);
             const liveArmor = entity.components.get(ArmorComponent);
             const liveIon = entity.components.get(IonizationComponent);

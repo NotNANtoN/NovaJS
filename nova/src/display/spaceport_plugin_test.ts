@@ -337,6 +337,166 @@ describe('spaceport landing recovery', () => {
 
             jasmine.clock().tick(1_500);
             expect((spaceport as any).repairNotice.text).toBe('');
+            expect((spaceport as any).repairBanner.visible).toBeFalse();
+        } finally {
+            spaceport.destroy();
+            jasmine.clock().uninstall();
+        }
+    });
+
+    it('destroys active Spaceport repair intervals cleanly on SpaceportPlugin.remove(world) and DeleteEvent', async () => {
+        const PIXI = await import('pixi.js');
+        const { Subject } = await import('rxjs');
+        const { GameDataResource } = await import('../nova_plugin/game_data_resource');
+        const { ControlsSubject } = await import('../nova_plugin/controls_plugin');
+        const { Stage } = await import('./stage_resource');
+        const { PlanetComponent } = await import('../nova_plugin/planet_plugin');
+        const { ArmorComponent, ShieldComponent } = await import('../nova_plugin/health_plugin');
+        const { Stat } = await import('../nova_plugin/stat');
+        const { SpaceportComponent, SpaceportPlugin } = await import('./spaceport_plugin');
+
+        const data = new MockGameData();
+        const planet = {
+            ...getDefaultPlanetData(),
+            id: 'port',
+            name: 'Port',
+            canLand: true,
+            inhabited: true,
+            position: [0, 0] as [number, number],
+            hasCustomLandingPict: true,
+        };
+        data.data.Planet.map.set('port', planet);
+        (data as any).spriteFromPict = () => new PIXI.Sprite(PIXI.Texture.EMPTY);
+        (data as any).textureFromPict = () => PIXI.Texture.EMPTY;
+        (data as any).textureFromPictAsync = async () => PIXI.Texture.EMPTY;
+        (data as any).spriteFromPictAsync = async () => new PIXI.Sprite(PIXI.Texture.EMPTY);
+        spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({ width: 50, height: 12 } as any);
+
+        const { ScreenSize } = await import('./screen_size_plugin');
+        const { SerializerResource } = await import('nova_ecs/plugins/serializer_plugin');
+        const { NcbRuntime, NcbRuntimeResource } = await import('../nova_plugin/ncb_runtime');
+        const world = new World('spaceport-teardown');
+        world.resources.set(GameDataResource, data as any);
+        world.resources.set(ControlsSubject, new Subject<any>());
+        world.resources.set(Stage, new PIXI.Container());
+        world.resources.set(ScreenSize, { x: 800, y: 600 } as any);
+        world.resources.set(SerializerResource, {} as any);
+        world.resources.set(NcbRuntimeResource, new NcbRuntime(data as any));
+        await world.addPlugin(SpaceportPlugin);
+
+        const planetEntity = new Entity('port-entity').addComponent(PlanetComponent, planet);
+        world.entities.set('port-entity', planetEntity);
+        world.step();
+
+        const spaceport = planetEntity.components.get(SpaceportComponent)!;
+        expect(spaceport).toBeDefined();
+        await spaceport.buildPromise;
+        (spaceport as any).presentServiceMissionOffers = async () => {};
+
+        const ship = new Entity()
+            .addComponent(PlayerStateComponent, createInitialPlayerState())
+            .addComponent(OutfitsStateComponent, new Map())
+            .addComponent(ShieldComponent, new Stat({ current: 0, max: 100, recharge: 0 }))
+            .addComponent(ArmorComponent, new Stat({ current: 10, max: 100, recharge: 0 }));
+
+        const updateSpy = jasmine.createSpy('onUpdateShip');
+        spaceport.onUpdateShip = updateSpy;
+
+        jasmine.clock().install();
+        try {
+            jasmine.clock().mockDate(new Date(300_000));
+            void spaceport.show(ship, [], true);
+            for (let i = 0; i < 30; i++) await Promise.resolve();
+            expect((spaceport as any).repairInterval).toBeDefined();
+
+            updateSpy.calls.reset();
+            await world.removePlugin(SpaceportPlugin);
+            expect((spaceport as any).repairInterval).toBeUndefined();
+            expect(spaceport.onUpdateShip).toBeUndefined();
+
+            // Advancing clock after plugin removal must invoke zero callbacks and throw zero errors.
+            expect(() => jasmine.clock().tick(2_000)).not.toThrow();
+            expect(updateSpy).not.toHaveBeenCalled();
+
+            // Re-add plugin and verify DeleteEvent on a planet entity destroys its Spaceport cleanly.
+            await world.addPlugin(SpaceportPlugin);
+            const planetEntity2 = new Entity('port-entity-2').addComponent(PlanetComponent, planet);
+            world.entities.set('port-entity-2', planetEntity2);
+            world.step();
+            const spaceport2 = planetEntity2.components.get(SpaceportComponent)!;
+            await spaceport2.buildPromise;
+            (spaceport2 as any).presentServiceMissionOffers = async () => {};
+            void spaceport2.show(ship, [], true);
+            for (let i = 0; i < 30; i++) await Promise.resolve();
+            expect((spaceport2 as any).repairInterval).toBeDefined();
+
+            world.entities.delete('port-entity-2');
+            world.step();
+            expect((spaceport2 as any).repairInterval).toBeUndefined();
+            expect(spaceport2.onUpdateShip).toBeUndefined();
+        } finally {
+            jasmine.clock().uninstall();
+        }
+    });
+
+    it('starts repair ticker when buying a Shield Buffer in Outfitter while landed and stops it on NCB hull swap', async () => {
+        const PIXI = await import('pixi.js');
+        const { Subject } = await import('rxjs');
+        const { ArmorComponent, ShieldComponent } = await import('../nova_plugin/health_plugin');
+        const { Stat } = await import('../nova_plugin/stat');
+        const data = new MockGameData();
+        const planet = {
+            ...getDefaultPlanetData(),
+            id: 'port',
+            name: 'Port',
+            canLand: true,
+            inhabited: true,
+            hasOutfitter: true,
+            position: [0, 0] as [number, number],
+            hasCustomLandingPict: true,
+        };
+        data.data.Planet.map.set('port', planet);
+        (data as any).spriteFromPict = () => new PIXI.Sprite(PIXI.Texture.EMPTY);
+        (data as any).textureFromPict = () => PIXI.Texture.EMPTY;
+        (data as any).textureFromPictAsync = async () => PIXI.Texture.EMPTY;
+        (data as any).spriteFromPictAsync = async () => new PIXI.Sprite(PIXI.Texture.EMPTY);
+        spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({ width: 50, height: 12 } as any);
+
+        const state = createInitialPlayerState();
+        state.shipId = 'nova:128';
+        const ship = new Entity()
+            .addComponent(PlayerStateComponent, state)
+            .addComponent(OutfitsStateComponent, new Map())
+            .addComponent(ShieldComponent, new Stat({ current: 100, max: 100, recharge: 0 }))
+            .addComponent(ArmorComponent, new Stat({ current: 100, max: 100, recharge: 0 }));
+
+        const spaceport = new Spaceport(data as any, planet, new Subject<any>());
+        await spaceport.buildPromise;
+        (spaceport as any).presentServiceMissionOffers = async () => {};
+
+        jasmine.clock().install();
+        try {
+            jasmine.clock().mockDate(new Date(400_000));
+            void spaceport.show(ship, [], true);
+            for (let i = 0; i < 30; i++) await Promise.resolve();
+
+            // Ship landed at 100%: no repair ticker active, banner hidden.
+            expect((spaceport as any).repairInterval).toBeUndefined();
+            expect((spaceport as any).repairBanner.visible).toBeFalse();
+
+            // Buying a Shield Buffer expands shield max from 100 -> 200 while current stays 100.
+            ship.components.set(ShieldComponent, new Stat({ current: 100, max: 200, recharge: 0 }));
+            (spaceport as any).reconcileRepairAfterOutfitter('nova:128');
+            expect((spaceport as any).repairInterval).toBeDefined();
+            expect((spaceport as any).repairBanner.visible).toBeTrue();
+            expect((spaceport as any).repairNotice.text).toContain('Shields 50%');
+
+            // An NCB hull swap in Outfitter stops the ticker and restores full health.
+            state.shipId = 'nova:131';
+            (spaceport as any).reconcileRepairAfterOutfitter('nova:128');
+            expect((spaceport as any).repairInterval).toBeUndefined();
+            expect(ship.components.get(ShieldComponent)!.current).toBe(200);
+            expect((spaceport as any).repairBanner.visible).toBeFalse();
         } finally {
             spaceport.destroy();
             jasmine.clock().uninstall();

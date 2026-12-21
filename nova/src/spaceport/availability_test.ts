@@ -446,4 +446,55 @@ describe('formatShopItemDescription registration and license cleanup', () => {
         expect(formatShopItemDescription(conquestDesc, 'conquest:vellos_dart_license', true))
             .toBe(conquestDesc);
     });
+
+    it('strips Escape Velocity: Nova, demo/trial/full version, and once-you-register nags while preserving abbreviations and verb permit', () => {
+        expect(
+            formatShopItemDescription(
+                'Built by StarWorks Inc. for deep space. Only available once you register Escape Velocity: Nova.',
+                'nova:140',
+                false,
+            ),
+        ).toBe('Built by StarWorks Inc. for deep space.');
+
+        expect(
+            formatShopItemDescription(
+                'Mk. IV blaster rated at 3.5 GW by Dr. Vance of U.S. Space Command. Not available in the demo version.',
+                'nova:128',
+                false,
+            ),
+        ).toBe('Mk. IV blaster rated at 3.5 GW by Dr. Vance of U.S. Space Command.');
+
+        expect(
+            formatShopItemDescription(
+                'Heavy cruiser. Unlocks after you register Nova or upgrade from the trial version to the full version.',
+                'nova:143',
+                true,
+            ),
+        ).toBe('Heavy cruiser.');
+
+        // Verb "permit" is preserved in Conquest mode, while noun permit phrases are stripped.
+        expect(
+            formatShopItemDescription(
+                'Its spacious bays permit heavy weaponry. Requires a government permit to purchase.',
+                'nova:141',
+                true,
+            ),
+        ).toBe('Its spacious bays permit heavy weaponry.');
+        expect(
+            formatShopItemDescription(
+                'Fast scout. You must hold a special permit. Requires a weapons permit.',
+                'nova:141',
+                true,
+            ),
+        ).toBe('Fast scout.');
+    });
+
+    it('runs in linear O(N) time on large adversarial inputs without regex backtracking', () => {
+        const longNoPunct = 'a '.repeat(25_000) + '('.repeat(5_000) + ' reliable hull.';
+        const start = performance.now();
+        const result = formatShopItemDescription(longNoPunct, 'nova:128', true);
+        const elapsedMs = performance.now() - start;
+        expect(result.endsWith('reliable hull.')).toBeTrue();
+        expect(elapsedMs).toBeLessThan(100);
+    });
 });

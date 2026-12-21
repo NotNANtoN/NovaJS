@@ -686,6 +686,76 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
         expect(nearbyNpc.components.get(ShieldComponent)!.current).toBeGreaterThan(130);
     });
 
+    it('ignores ship death explosion splash in ConquestFriendlyFireSystem so dying allies are not flagged rogue', async () => {
+        const { AppliedDamageEvent } = await import('./death_plugin');
+        const { DestructionStartedComponent } = await import('./destruction_state');
+        const world = new World('friendly-fire-explosion-immunity');
+        world.resources.set(GameDataResource, new MockGameData());
+        world.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+        await world.addPlugin(TimePlugin);
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(MovementPlugin);
+        await world.addPlugin(AsteroidPlugin);
+        await world.addPlugin(ConquestModePlugin);
+
+        const dyingAlly = new Entity('Dying Ally')
+            .addComponent(ShipComponent, { id: 'nova:131' })
+            .addComponent(ConquestBotComponent, {
+                callsign: 'Fed-1',
+                mode: 'attack',
+                factionGovt: FEDERATION_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 3,
+                gatheredCredits: 0,
+                lastModeSwitchAt: 0,
+                upgradePending: false,
+            })
+            .addComponent(ShieldComponent, new Stat({ current: 0, max: 500, recharge: 0 }))
+            .addComponent(ArmorComponent, new Stat({ current: 0, max: 500, recharge: 0 }));
+
+        const victimAlly = new Entity('Victim Ally')
+            .addComponent(ShipComponent, { id: 'nova:144' })
+            .addComponent(ConquestBotComponent, {
+                callsign: 'Fed-2',
+                mode: 'attack',
+                factionGovt: FEDERATION_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 1,
+                gatheredCredits: 0,
+                lastModeSwitchAt: 0,
+                upgradePending: false,
+                personality: 'opportunist',
+            })
+            .addComponent(ShieldComponent, new Stat({ current: 100, max: 100, recharge: 0 }))
+            .addComponent(ArmorComponent, new Stat({ current: 100, max: 100, recharge: 0 }));
+
+        world.entities.set('ally-dying', dyingAlly);
+        world.entities.set('ally-victim', victimAlly);
+
+        // 1. Heavy explosion splash from ally -> neither attacker nor opportunist victim goes rogue.
+        world.emitNow(AppliedDamageEvent, {
+            shield: 100,
+            armor: 50,
+            damager: 'ally-dying',
+            fromExplosion: true,
+        }, ['ally-victim']);
+        expect(dyingAlly.components.get(ConquestBotComponent)!.rogueUntil).toBeUndefined();
+        expect(victimAlly.components.get(ConquestBotComponent)!.rogueUntil).toBeUndefined();
+
+        // 2. Non-explosion hit from an ally already in DestructionStartedComponent -> still ignored.
+        dyingAlly.components.set(DestructionStartedComponent, true);
+        world.emitNow(AppliedDamageEvent, {
+            shield: 100,
+            armor: 50,
+            damager: 'ally-dying',
+            fromExplosion: false,
+        }, ['ally-victim']);
+        expect(dyingAlly.components.get(ConquestBotComponent)!.rogueUntil).toBeUndefined();
+        expect(victimAlly.components.get(ConquestBotComponent)!.rogueUntil).toBeUndefined();
+    });
+
     it('bypasses Immer Proxy drafts on MovementStateComponent and runs pure-TS swept collision geometry', async () => {
         const polyA = new SAT.Box(new SAT.Vector(40, -10), 20, 20).toPolygon();
         const polyB = new SAT.Box(new SAT.Vector(-10, -10), 20, 20).toPolygon();

@@ -760,5 +760,95 @@ describe('authoritative combat resources', () => {
             expect(authority.shield).toBeUndefined();
             expect(authority.armor).toBeUndefined();
         });
+
+        it('bounds close repair rate & final health by Math.min(landedMax, currentValidatedCap) and clamps forged outfits', async () => {
+            const { ledger, authority, entity, gameData } = await setup();
+            gameData.data.Ship.map.set('nova:128', {
+                ...getDefaultShipData(),
+                id: 'nova:128',
+                fuelCapacity: 300,
+                cost: 1000,
+                cargoCapacity: 10,
+                outfits: { ammo: 3 },
+                physics: {
+                    ...getDefaultShipData().physics,
+                    shield: 100,
+                    armor: 100,
+                    ionization: 100,
+                    freeMass: 10,
+                    freeCargo: 10,
+                },
+            });
+            gameData.data.Outfit.map.set('shield_buffer', {
+                ...getDefaultOutfitData(),
+                id: 'shield_buffer',
+                max: 4,
+                physics: { freeMass: 5, shield: 100 },
+            });
+            // Forged 99999x Shield Buffer on a hull with 10 freeMass and max=4 can at most fit 2 (10 / 5 = 2 -> +200 shield)
+            const hull = await gameData.data.Ship.get('nova:128');
+            const clampedCaps = await ledger.loadHealthCaps(hull, [['shield_buffer', 99_999]]);
+            expect(clampedCaps.shield).toBe(300);
+
+            // Sell-to-heal prevention: ship landed with Shield Buffer (max 200) at 10/200 shield,
+            // sold Shield Buffer while landed (current validated cap drops to 100), and undocked after 1s.
+            // Repair rate must use Math.min(200, 100) = 100 (+25/s -> 35 shield), NOT 200 (+50/s -> 60 shield).
+            entity.components.set(ShieldComponent, new Stat({ current: 10, max: 200, recharge: 0 }));
+            entity.components.set(ArmorComponent, new Stat({ current: 10, max: 100, recharge: 0 }));
+            authority.capture(entity);
+
+            const state = entity.components.get(PlayerStateComponent)!;
+            let fakeNow = 200_000;
+            spyOn(Date, 'now').and.callFake(() => fakeNow);
+
+            await ledger.transact('pilot', {
+                action: 'open',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+                outfits: [['shield_buffer', 1]],
+            });
+            expect(authority.landedMaxShield).toBe(200);
+
+            fakeNow = 201_000;
+            const sellClose = await ledger.transact('pilot', {
+                action: 'close',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+                outfits: [],
+            });
+            expect(sellClose.repairedHealth?.complete).toBeFalse();
+            expect(sellClose.repairedHealth?.shield).toBeCloseTo(35, 6);
+            expect(sellClose.repairedHealth?.armor).toBeCloseTo(35, 6);
+            expect(authority.shield).toBeCloseTo(35, 6);
+
+            // Buying a Shield Buffer while landed (landed at 10/100 -> buys 1x Shield Buffer -> cap 200):
+            // repair rate stays bounded by Math.min(landedMax=100, currentCap=200) = 100 (+25/s -> 35 shield after 1s).
+            authority.project(entity);
+            entity.components.set(ShieldComponent, new Stat({ current: 10, max: 100, recharge: 0 }));
+            entity.components.set(ArmorComponent, new Stat({ current: 10, max: 100, recharge: 0 }));
+            authority.clearPendingHealthProjection();
+            authority.capture(entity);
+            fakeNow = 210_000;
+            await ledger.transact('pilot', {
+                action: 'open',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+                outfits: [],
+            });
+            fakeNow = 211_000;
+            const buyClose = await ledger.transact('pilot', {
+                action: 'close',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+                outfits: [['shield_buffer', 1]],
+            });
+            expect(buyClose.repairedHealth?.complete).toBeFalse();
+            expect(buyClose.repairedHealth?.shield).toBeCloseTo(35, 6);
+            expect(authority.pendingShieldProjection).toBeTrue();
+        });
     });
 });

@@ -8,11 +8,13 @@ import {
 } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
 import { Entity } from 'nova_ecs/entity';
+import { DeleteEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { CommunicatorResource, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Provide } from 'nova_ecs/provide';
 import { Query } from 'nova_ecs/query';
+import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { GameData } from '../client/gamedata/GameData';
 import { reportClientError } from '../client/client_telemetry';
@@ -62,17 +64,35 @@ import { combatShopTransaction } from '../nova_plugin/combat_resources';
 
 
 export const SpaceportComponent = new Component<Spaceport>("Spaceport");
+const TrackedSpaceportsResource = new Resource<Set<Spaceport>>("TrackedSpaceports");
 
 const SpaceportProvider = Provide({
     name: "SpaceportProvider",
     provided: SpaceportComponent,
-    args: [GameDataResource, ControlsSubject, Stage, PlanetComponent] as const,
-    factory(gameData, controls, stage, planet) {
+    args: [
+        GameDataResource,
+        ControlsSubject,
+        Stage,
+        PlanetComponent,
+        Optional(TrackedSpaceportsResource),
+    ] as const,
+    factory(gameData, controls, stage, planet, tracked) {
         const spaceport = new Spaceport(
             gameData as GameData, planet, controls);
         stage.addChild(spaceport.container);
+        tracked?.add(spaceport);
         return spaceport;
     }
+});
+
+const SpaceportCleanupSystem = new System({
+    name: 'SpaceportCleanup',
+    events: [DeleteEvent],
+    args: [SpaceportComponent, Optional(TrackedSpaceportsResource)] as const,
+    step(spaceport, tracked) {
+        spaceport.destroy();
+        tracked?.delete(spaceport);
+    },
 });
 
 const SpaceportQuery = new Query([SpaceportComponent] as const);
@@ -269,13 +289,24 @@ const SpaceportResizeSystem = new System({
 export const SpaceportPlugin: Plugin = {
     name: 'SpaceportPlugin',
     build(world) {
+        world.resources.set(TrackedSpaceportsResource, new Set());
         world.addSystem(SpaceportProvider);
+        world.addSystem(SpaceportCleanupSystem);
         world.addSystem(LandSystem);
         world.addSystem(SpaceportResizeSystem);
     },
     remove(world) {
+        const tracked = world.resources.get(TrackedSpaceportsResource);
+        if (tracked) {
+            for (const spaceport of tracked) {
+                spaceport.destroy();
+            }
+            tracked.clear();
+        }
         world.removeSystem(SpaceportProvider);
+        world.removeSystem(SpaceportCleanupSystem);
         world.removeSystem(LandSystem);
         world.removeSystem(SpaceportResizeSystem);
+        world.resources.delete(TrackedSpaceportsResource);
     }
 }

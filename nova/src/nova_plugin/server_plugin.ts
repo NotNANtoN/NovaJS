@@ -343,7 +343,7 @@ export const InitializeCombatResourcesSystem = new System({
             }
             target.components.set(CombatAuthorityComponent, auth);
             auth.project(target);
-            auth.pendingHealthProjection = auth.hasUnprojectedHealth(target);
+            auth.armPendingHealthProjection(target);
             auth.capture(target);
             return true;
         };
@@ -398,7 +398,7 @@ export const InitializeCombatResourcesSystem = new System({
                 }
                 current.components.set(CombatAuthorityComponent, resolvedAuthority);
                 resolvedAuthority.project(current);
-                resolvedAuthority.pendingHealthProjection = resolvedAuthority.hasUnprojectedHealth(current);
+                resolvedAuthority.armPendingHealthProjection(current);
                 resolvedAuthority.capture(current);
                 attached = true;
             } catch (error) {

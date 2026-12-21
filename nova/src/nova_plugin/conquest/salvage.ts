@@ -11,6 +11,7 @@ import { v4 as uuid } from 'uuid';
 import { enforceOreEntityCap, makeOre, oreChunkTons } from '../asteroid_plugin';
 import { BoardingNoticeComponent } from '../boarding_notice';
 import { AppliedDamageEvent, DeathEvent, LastAttackerComponent } from '../death_plugin';
+import { DestructionStartedComponent } from '../destruction_state';
 import { EntityBudgetResource, reserveEntity } from '../entity_budget';
 import { ArmorComponent, ShieldComponent } from '../health_plugin';
 import { resolveDamageSource } from '../npc_hostility';
@@ -94,7 +95,7 @@ export const ConquestFriendlyFireSystem = new System({
         Optional(ConquestMatchControllerResource),
     ] as const,
     step(
-        { shield: shieldDamage, armor: armorDamage, damager },
+        { shield: shieldDamage, armor: armorDamage, damager, fromExplosion },
         victimBot,
         victimUuid,
         entities,
@@ -108,6 +109,9 @@ export const ConquestFriendlyFireSystem = new System({
         matchControllerResource,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
+            return;
+        }
+        if (fromExplosion) {
             return;
         }
         if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
@@ -131,7 +135,10 @@ export const ConquestFriendlyFireSystem = new System({
             return;
         }
         const attackerEnt = entities.get(attackerUuid);
-        const attackerBot = attackerEnt?.components.get(ConquestBotComponent);
+        if (!attackerEnt || attackerEnt.components.has(DestructionStartedComponent)) {
+            return;
+        }
+        const attackerBot = attackerEnt.components.get(ConquestBotComponent);
         if (!attackerBot || attackerBot.factionGovt !== victimBot.factionGovt) {
             return;
         }

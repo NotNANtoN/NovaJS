@@ -187,13 +187,18 @@ export class Spaceport extends Menu<Entity> {
             align: "left", wordWrap: true, wordWrapWidth: 420,
         },
     });
+    private repairBanner = new PIXI.Container();
+    private repairBannerBg = new PIXI.Graphics();
     private repairNotice = new PIXI.Text({
         text: "",
         style: {
             fontFamily: "Geneva", fontSize: 10, fill: 0x7dd3fc,
-            align: "left", wordWrap: true, wordWrapWidth: 300,
+            align: "left", wordWrap: true, wordWrapWidth: 288,
         },
     });
+    private lastRepairText = '';
+    private lastRepairFill = 0x7dd3fc;
+    private activeDialogOpen = false;
     private repairInterval?: ReturnType<typeof setInterval>;
     private repairCompleteTimer?: ReturnType<typeof setTimeout>;
     private lastRepairTickAt = 0;
@@ -271,6 +276,9 @@ export class Spaceport extends Menu<Entity> {
             this.setActiveDialog(this.outfitter.container);
             const outfits = this.input.components.get(OutfitsStateComponent) ?? new Map();
             const playerState = this.input.components.get(PlayerStateComponent);
+            const previousShipId = playerState?.shipId
+                ?? this.input.components.get(ShipComponent)?.id
+                ?? this.input.components.get(ShipDataComponent)?.id;
             try {
                 this.outfitter.setPlayerState(playerState);
                 this.outfitter.setShipEntity(this.input);
@@ -290,6 +298,7 @@ export class Spaceport extends Menu<Entity> {
                         PlayerStateComponent, playerState);
                 }
                 await rebuildShipOutfitComponents(this.input, newOutfits, gameData);
+                this.reconcileRepairAfterOutfitter(previousShipId);
             } catch (error) {
                 reportDialogFailure('outfitter', error);
             } finally {
@@ -701,6 +710,7 @@ export class Spaceport extends Menu<Entity> {
     }
 
     private setActiveDialog(active?: PIXI.Container) {
+        this.activeDialogOpen = active !== undefined;
         const isModal = active === this.missionOfferDialog.container
             || active === this.landingNoticeDialog.container;
 
@@ -713,6 +723,10 @@ export class Spaceport extends Menu<Entity> {
 
         for (const child of this.container.children) {
             if (child === this.modalDimmer) {
+                continue;
+            }
+            if (child === this.repairBanner) {
+                child.visible = active === undefined && Boolean(this.lastRepairText);
                 continue;
             }
             if (child === baseFrame || child === landscape) {
@@ -827,8 +841,62 @@ export class Spaceport extends Menu<Entity> {
         this.container.addChild(this.missionNotice);
         this.rechargeNotice.position.set(-210, 175);
         this.container.addChild(this.rechargeNotice);
-        this.repairNotice.position.set(-150, 235);
-        this.container.addChild(this.repairNotice);
+        this.repairBanner.label = 'RepairBanner';
+        this.repairBanner.position.set(-151, 232);
+        this.repairBanner.visible = false;
+        this.repairBannerBg
+            .roundRect(0, 0, 302, 20, 4)
+            .fill({ color: 0x0b1220, alpha: 0.92 })
+            .stroke({ width: 1, color: 0x38bdf8, alpha: 0.65 });
+        this.repairNotice.position.set(8, 4);
+        this.repairBanner.addChild(this.repairBannerBg, this.repairNotice);
+        this.container.addChild(this.repairBanner);
+    }
+
+    private setRepairBannerText(text: string, fill = 0x7dd3fc): void {
+        if (!this.repairNotice || this.repairNotice.destroyed) {
+            this.lastRepairText = '';
+            return;
+        }
+        if (fill !== this.lastRepairFill) {
+            this.lastRepairFill = fill;
+            this.repairNotice.style.fill = fill;
+        }
+        if (text !== this.lastRepairText) {
+            this.lastRepairText = text;
+            this.repairNotice.text = text;
+        }
+        if (this.repairBanner && !this.repairBanner.destroyed) {
+            this.repairBanner.visible = Boolean(text) && !this.activeDialogOpen;
+        }
+    }
+
+    private reconcileRepairAfterOutfitter(previousShipId: string | undefined): void {
+        if (!this.input) return;
+        const playerState = this.input.components.get(PlayerStateComponent);
+        const nextShipId = playerState?.shipId
+            ?? this.input.components.get(ShipComponent)?.id
+            ?? this.input.components.get(ShipDataComponent)?.id;
+        if (previousShipId && nextShipId && nextShipId !== previousShipId) {
+            // An outfit NCB grant swapped the hull; restore full health and stop prior repair ticker.
+            this.stopLandedRepairTicker();
+            const shield = this.input.components.get(ShieldComponent);
+            if (shield) shield.current = shield.max;
+            const armor = this.input.components.get(ArmorComponent);
+            if (armor) armor.current = armor.max;
+            const ionization = this.input.components.get(IonizationComponent);
+            if (ionization) ionization.current = 0;
+            return;
+        }
+        if (this.isShipDamaged(this.input)) {
+            if (this.repairInterval === undefined) {
+                this.startLandedRepairTicker(this.input, Date.now());
+            } else {
+                this.setRepairBannerText(this.formatRepairStatus(this.input), 0x7dd3fc);
+            }
+        } else {
+            this.stopLandedRepairTicker();
+        }
     }
 
     private isShipDamaged(ship: Entity | undefined): boolean {
@@ -909,14 +977,10 @@ export class Spaceport extends Menu<Entity> {
             ionization.current = repaired.ionization;
         }
         this.onUpdateShip?.(ship);
-        if (this.repairNotice) {
-            if (repaired.complete) {
-                this.repairNotice.style.fill = 0x4ade80;
-                this.repairNotice.text = 'Repairs complete.';
-            } else {
-                this.repairNotice.style.fill = 0x7dd3fc;
-                this.repairNotice.text = this.formatRepairStatus(ship);
-            }
+        if (repaired.complete) {
+            this.setRepairBannerText('Repairs complete.', 0x4ade80);
+        } else {
+            this.setRepairBannerText(this.formatRepairStatus(ship), 0x7dd3fc);
         }
         return repaired.complete;
     }
@@ -935,7 +999,7 @@ export class Spaceport extends Menu<Entity> {
             return;
         }
         this.repairInterval = setInterval(() => {
-            if (!this.container?.visible) {
+            if (!this.container?.visible || this.container.destroyed) {
                 this.stopLandedRepairTicker();
                 return;
             }
@@ -955,9 +1019,7 @@ export class Spaceport extends Menu<Entity> {
             clearTimeout(this.repairCompleteTimer);
         }
         this.repairCompleteTimer = setTimeout(() => {
-            if (this.repairNotice) {
-                this.repairNotice.text = '';
-            }
+            this.setRepairBannerText('');
             this.repairCompleteTimer = undefined;
         }, 1_500);
     }
@@ -971,14 +1033,14 @@ export class Spaceport extends Menu<Entity> {
             clearTimeout(this.repairCompleteTimer);
             this.repairCompleteTimer = undefined;
         }
-        if (clearNotice && this.repairNotice) {
-            this.repairNotice.text = '';
+        if (clearNotice) {
+            this.setRepairBannerText('');
         }
     }
 
     destroy(): void {
-        this.stopLandedRepairTicker();
-        this.landedRepairOpenedAt = undefined;
+        this.cancelLandingPresentation();
+        this.onUpdateShip = undefined;
         this.stopAmbientSound();
     }
 
@@ -1039,11 +1101,13 @@ export class Spaceport extends Menu<Entity> {
         this.landedRepairOpenedAt = undefined;
         this.pendingAutoSellReport = undefined;
         this.pendingContractCompletions = undefined;
-        this.container.visible = false;
+        if (this.container && !this.container.destroyed) {
+            this.container.visible = false;
+        }
         this.suspendControls();
         for (const dialog of [this.outfitter, this.shipyard, this.missionBbs, this.bar,
             this.tradeCenter, this.missionInfo, this.shipInfo, this.landingNoticeDialog, this.missionOfferDialog]) {
-            dialog.suspendControls();
+            dialog?.suspendControls();
         }
     }
 

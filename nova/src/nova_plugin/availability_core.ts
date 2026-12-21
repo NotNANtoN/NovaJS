@@ -60,26 +60,153 @@ const DEFENSE_OUTFIT_NUMS = new Set<number>([
 ]);
 
 const REGISTRATION_NAG_PATTERN =
-    /\b(?:register(?:ing)?\s+(?:ev\s*nova|your\s+copy|this\s+game|the\s+game)|(?:must|need\s+to|please)\s+register|requires?\s+registration|unregistered|registered\s+(?:version|copy|users?|players?)|shareware|ambrosia\s+software)\b/i;
+    /\b(?:register(?:ing)?\s+(?:ev\s*nova|escape\s+velocity(?::?\s*nova)?|nova|your\s+copy|this\s+game|the\s+game)|(?:must|need\s+to|please)\s+register|(?:once|after|until|if)\s+you\s+register|requires?\s+registration|unregistered|registered\s+(?:version|copy|users?|players?)|(?:demo|trial|full)\s+version|shareware|ambrosia\s+software)\b/i;
 
-const REGISTRATION_NAG_SENTENCE_PATTERN =
-    /[^.!?\n]*\b(?:register(?:ing)?\s+(?:ev\s*nova|your\s+copy|this\s+game|the\s+game)|(?:must|need\s+to|please)\s+register|requires?\s+registration|unregistered|registered\s+(?:version|copy|users?|players?)|shareware|ambrosia\s+software)\b[^.!?\n]*[.!?]?/gi;
+const CONQUEST_LICENSE_PATTERN =
+    /\b(?:license|licensed|(?:a|the|special|government|military|civilian|weapons?)\s+permit|rank\s+of|military\s+clearance|not\s+available\s+for\s+civilian|not\s+sold\s+to\s+the\s+general\s+public|cannot\s+be\s+purchased\s+without|requires?\s+a\s+valid)\b/i;
 
-const CONQUEST_LICENSE_SENTENCE_PATTERN =
-    /[^.!?\n]*\b(?:license|licensed|permit|rank of|military clearance|not available for civilian|not sold to the general public|cannot be purchased without|requires? a valid)[^.!?\n]*[.!?]?/gi;
+const NON_TERMINAL_ABBREVIATIONS = new Set<string>([
+    'inc', 'mk', 'dr', 'mr', 'mrs', 'ms', 'st', 'co', 'ltd', 'corp',
+    'vs', 'etc', 'no', 'dept', 'gov', 'gen', 'capt', 'cmdr', 'lt', 'sgt',
+    'prof', 'jr', 'sr',
+]);
 
-function normalizeShopDescriptionWhitespace(text: string): string {
-    return text
-        .replace(/[ \t]+\n/g, '\n')
-        .replace(/\n[ \t]+/g, '\n')
-        .replace(/[ \t]{2,}/g, ' ')
-        .replace(/\s+([,.;:!?])/g, '$1')
-        .replace(/\n{3,}/g, '\n\n')
-        .trim();
+function isAsciiLetter(code: number): boolean {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isSentenceBoundaryDot(line: string, dotIdx: number): boolean {
+    // Decimal numbers (e.g. "3.5") or embedded dots without following space (e.g. "U.S.", "v1.2")
+    const nextIdx = dotIdx + 1;
+    if (nextIdx < line.length) {
+        const nextCh = line[nextIdx];
+        if (nextCh !== ' ' && nextCh !== '\t' && nextCh !== '"' && nextCh !== "'" && nextCh !== ')') {
+            return false;
+        }
+    }
+    // Walk backwards at most 6 ASCII letters before the dot (O(1)).
+    let start = dotIdx;
+    while (start > 0 && dotIdx - start < 7 && isAsciiLetter(line.charCodeAt(start - 1))) {
+        start--;
+    }
+    const word = line.slice(start, dotIdx);
+    if (!word) {
+        return true;
+    }
+    // Multi-initial abbreviations like "U.S.", "E.V.", "A.I."
+    if (word.length === 1 && start > 0 && line[start - 1] === '.') {
+        return false;
+    }
+    if (NON_TERMINAL_ABBREVIATIONS.has(word.toLowerCase()) && nextIdx < line.length) {
+        return false;
+    }
+    return true;
 }
 
 /**
- * Formats a shipyard/outfitter item description for display:
+ * Strips single-level `(...)` parentheticals whose inner text matches `pattern`
+ * in a single O(N) pass without polynomial regex backtracking.
+ */
+function stripMatchingParentheticals(text: string, pattern: RegExp): string {
+    let out = '';
+    let cursor = 0;
+    let openIdx = -1;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (ch === '(') {
+            openIdx = i;
+        } else if (ch === ')' && openIdx >= 0) {
+            const inner = text.slice(openIdx + 1, i);
+            if (pattern.test(inner)) {
+                let beforeEnd = openIdx;
+                while (beforeEnd > cursor && (text[beforeEnd - 1] === ' ' || text[beforeEnd - 1] === '\t')) {
+                    beforeEnd--;
+                }
+                out += text.slice(cursor, beforeEnd);
+                cursor = i + 1;
+            }
+            openIdx = -1;
+        }
+    }
+    out += text.slice(cursor);
+    return out;
+}
+
+/**
+ * Splits a single line into sentences in O(N) time, preserving common
+ * abbreviations (`Inc.`, `Mk.`, `Dr.`, `U.S.`) and decimal numbers.
+ */
+function splitSentencesLinear(line: string): string[] {
+    const sentences: string[] = [];
+    let start = 0;
+    let i = 0;
+    while (i < line.length) {
+        const ch = line[i];
+        if (ch === '.' || ch === '!' || ch === '?') {
+            let end = i + 1;
+            while (end < line.length && (line[end] === '.' || line[end] === '!' || line[end] === '?')) {
+                end++;
+            }
+            const isSingleDot = ch === '.' && end === i + 1;
+            if (!isSingleDot || isSentenceBoundaryDot(line, i)) {
+                while (end < line.length && (line[end] === '"' || line[end] === "'" || line[end] === ')')) {
+                    end++;
+                }
+                if (end === line.length || line[end] === ' ' || line[end] === '\t') {
+                    const piece = line.slice(start, end).trim();
+                    if (piece) {
+                        sentences.push(piece);
+                    }
+                    while (end < line.length && (line[end] === ' ' || line[end] === '\t')) {
+                        end++;
+                    }
+                    start = end;
+                    i = end;
+                    continue;
+                }
+            }
+            i = end;
+            continue;
+        }
+        i++;
+    }
+    if (start < line.length) {
+        const tail = line.slice(start).trim();
+        if (tail) {
+            sentences.push(tail);
+        }
+    }
+    return sentences;
+}
+
+function filterMatchingSentencesLinear(text: string, pattern: RegExp): string {
+    const rawLines = text.split('\n');
+    const outLines: string[] = [];
+    let emptyRun = 0;
+    for (const rawLine of rawLines) {
+        const trimmedLine = rawLine.trim();
+        if (!trimmedLine) {
+            if (outLines.length > 0 && emptyRun === 0) {
+                outLines.push('');
+                emptyRun = 1;
+            }
+            continue;
+        }
+        const kept = splitSentencesLinear(trimmedLine)
+            .filter(sentence => !pattern.test(sentence));
+        if (kept.length > 0) {
+            outLines.push(kept.join(' ').replace(/[ \t]+/g, ' '));
+            emptyRun = 0;
+        }
+    }
+    while (outLines.length > 0 && outLines[outLines.length - 1] === '') {
+        outLines.pop();
+    }
+    return outLines.join('\n').trim();
+}
+
+/**
+ * Formats a shipyard/outfitter item description for display in O(N) time:
  * - In ALL modes (Story, Conquest, FFA), strips legacy EV Nova shareware /
  *   registration nag sentences and parentheticals while preserving legitimate
  *   in-universe lore (e.g. "registered with the Federation Navy").
@@ -96,19 +223,15 @@ export function formatShopItemDescription(
     if (!raw || (itemId ?? '').startsWith('conquest:')) {
         return raw;
     }
-    const withoutRegParentheticals = raw.replace(
-        /[ \t]*\(([^()]*)\)/g,
-        (match, inner: string) => (REGISTRATION_NAG_PATTERN.test(inner) ? '' : match),
-    );
-    const afterRegistration = normalizeShopDescriptionWhitespace(
-        withoutRegParentheticals.replace(REGISTRATION_NAG_SENTENCE_PATTERN, ''),
+    const withoutRegParentheticals = stripMatchingParentheticals(raw, REGISTRATION_NAG_PATTERN);
+    const afterRegistration = filterMatchingSentencesLinear(
+        withoutRegParentheticals,
+        REGISTRATION_NAG_PATTERN,
     );
     if (!conquestMode) {
         return afterRegistration;
     }
-    const cleaned = normalizeShopDescriptionWhitespace(
-        afterRegistration.replace(CONQUEST_LICENSE_SENTENCE_PATTERN, ''),
-    );
+    const cleaned = filterMatchingSentencesLinear(afterRegistration, CONQUEST_LICENSE_PATTERN);
     return cleaned || afterRegistration;
 }
 

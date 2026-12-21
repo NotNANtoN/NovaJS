@@ -307,7 +307,7 @@ export function arenaAdminForWorld(
                     authority.roundResetRevision = nextBalance.revision;
                     authority.lastRemoteRevision = undefined;
                     authority.clearLandingState();
-                    authority.pendingHealthProjection = false;
+                    authority.clearPendingHealthProjection();
                     authority.receipts.clear();
                     if (storeRevision !== undefined) {
                         authority.storeRevision = storeRevision;
