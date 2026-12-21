@@ -3,7 +3,10 @@ import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
 import { DeleteEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
-import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import {
+    MovementPhysicsComponent,
+    MovementStateComponent,
+} from 'nova_ecs/plugins/movement_plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { System } from 'nova_ecs/system';
@@ -13,24 +16,29 @@ import { BoardingNoticeComponent } from '../boarding_notice';
 import { AppliedDamageEvent, DeathEvent, LastAttackerComponent } from '../death_plugin';
 import { DestructionStartedComponent } from '../destruction_state';
 import { EntityBudgetResource, reserveEntity } from '../entity_budget';
+import { GameDataResource } from '../game_data_resource';
 import { ArmorComponent, ShieldComponent } from '../health_plugin';
 import { resolveDamageSource } from '../npc_hostility';
+import { OutfitsStateComponent } from '../outfit_plugin';
 import { PlatformResource } from '../platform_plugin';
 import { PlayerStateComponent, PlayerStoreResource, releaseCargo } from '../player_state';
 import { ShipComponent, ShipDataComponent } from '../ship_plugin';
 import { CombatAuthorityComponent, noteServerHolds } from '../combat_resources';
 import { ServerReconciliationResource } from '../server_reconciliation';
 import { SystemIdResource } from '../system_id_resource';
+import { WeaponsStateComponent } from '../weapons_state';
 import { isArenaRealmMode, RealmModeResource } from '../realm';
 import {
     CONQUEST_FRIENDLY_FIRE_DAMAGE_FRACTION,
     CONQUEST_FRIENDLY_FIRE_HIT_THRESHOLD,
     CONQUEST_FRIENDLY_FIRE_WINDOW_MS,
+    CONQUEST_RECENT_DAMAGE_DECAY_TAU_MS,
     CONQUEST_ROGUE_DURATION_MS,
     ConquestBotComponent,
     ConquestFaction,
     conquestFactionFromGovt,
     estimateHullCombatTier,
+    evaluateShipCombatProfile,
     isArenaMode,
     isBotRogue,
     isConquestMode,
@@ -58,13 +66,88 @@ export const ConquestBotRuntimeCleanupSystem = new System({
     args: [ConquestBotComponent, UUID, ConquestRuntimeResource] as const,
     step(_bot, botUuid, runtime) {
         runtime.lastEnemySeenByBot.delete(botUuid);
-        runtime.miningCreditAccumByBot.delete(botUuid);
+        runtime.botHarvestAccumMsByBot.delete(botUuid);
         for (const key of runtime.friendlyFireByPair.keys()) {
             const sep = key.indexOf(':');
             if (key.slice(0, sep) === botUuid || key.slice(sep + 1) === botUuid) {
                 runtime.friendlyFireByPair.delete(key);
             }
         }
+    },
+});
+
+/**
+ * Tracks per-bot incoming damage telemetry (`recentDamageAccum`,
+ * `recentDamageUpdatedAt`, `lastAttackerUuid`, `lastAttackerRating`,
+ * `lastAttackerAt`) on `AppliedDamageEvent` in both Conquest and FFA so
+ * bots immediately detect incoming lethal DPS or a stronger attacker and flee!
+ */
+export const ConquestBotDamageTelemetrySystem = new System({
+    name: 'ConquestBotDamageTelemetry',
+    events: [AppliedDamageEvent],
+    args: [
+        AppliedDamageEvent,
+        ConquestBotComponent,
+        UUID,
+        Entities,
+        PlatformResource,
+        SystemIdResource,
+        Optional(GameDataResource),
+        Optional(TimeResource),
+    ] as const,
+    step(
+        { shield: shieldDamage, armor: armorDamage, damager },
+        victimBot,
+        victimUuid,
+        entities,
+        platform,
+        systemId,
+        gameData,
+        time,
+    ) {
+        if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
+            return;
+        }
+        const totalDamage = Math.max(0, shieldDamage) + Math.max(0, armorDamage);
+        if (!(totalDamage > 0)) {
+            return;
+        }
+        const now = time?.time ?? 0;
+        const prevUpdatedAt = victimBot.recentDamageUpdatedAt;
+        const tauSec = CONQUEST_RECENT_DAMAGE_DECAY_TAU_MS / 1_000;
+        const dtSec = prevUpdatedAt !== undefined && now >= prevUpdatedAt
+            ? (now - prevUpdatedAt) / 1_000
+            : 10;
+        const decayed = (victimBot.recentDamageAccum ?? 0) * Math.exp(-dtSec / tauSec);
+        victimBot.recentDamageAccum = decayed + totalDamage;
+        victimBot.recentDamageUpdatedAt = now;
+
+        const attribution = resolveDamageSource(damager, entities);
+        const attackerUuid = attribution?.attacker;
+        if (!attackerUuid || attackerUuid === victimUuid) {
+            return;
+        }
+        const attackerEnt = entities.get(attackerUuid);
+        if (!attackerEnt || attackerEnt.components.has(DestructionStartedComponent)) {
+            return;
+        }
+        const attackerShip = attackerEnt.components.get(ShipComponent);
+        const attackerBot = attackerEnt.components.get(ConquestBotComponent);
+        const attackerProfile = evaluateShipCombatProfile({
+            shipId: attackerShip?.id,
+            botTier: attackerBot?.tier,
+            shipData: attackerEnt.components.get(ShipDataComponent),
+            shield: attackerEnt.components.get(ShieldComponent),
+            armor: attackerEnt.components.get(ArmorComponent),
+            weapons: attackerEnt.components.get(WeaponsStateComponent),
+            outfits: attackerEnt.components.get(OutfitsStateComponent),
+            ownedOutfits: attackerBot?.ownedOutfits,
+            movementPhysics: attackerEnt.components.get(MovementPhysicsComponent),
+            gameData,
+        });
+        victimBot.lastAttackerUuid = attackerUuid;
+        victimBot.lastAttackerRating = attackerProfile.combatRating;
+        victimBot.lastAttackerAt = now;
     },
 });
 
@@ -402,7 +485,12 @@ export const ConquestSalvageDropSystem = new System({
                 );
                 if (spillTons > 0) {
                     for (const chunkTons of oreChunkTons(spillTons)) {
-                        spillDrops.push({ commodity: hold.commodity, tons: chunkTons });
+                        spillDrops.push({
+                            commodity: hold.commodity,
+                            tons: chunkTons,
+                            originPlanetId: hold.originPlanetId,
+                            originSystemId: hold.originSystemId,
+                        });
                     }
                 }
             }

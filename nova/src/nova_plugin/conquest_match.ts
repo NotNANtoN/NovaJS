@@ -15,7 +15,9 @@ import {
     CONQUEST_SOL_SYSTEM,
     CONQUEST_SYSTEM_LABELS,
     ConquestBotArchetype,
+    ConquestBotMode,
     ConquestBotPersonality,
+    ConquestBotState,
     ConquestFaction,
     ConquestFactionCodec,
     ConquestSectorOwner,
@@ -24,6 +26,7 @@ import {
     FEDERATION_PILOT_NAMES,
     pickConquestPersonality,
 } from './conquest_config';
+import { LANDED_REPAIR_RATE_PER_SEC } from './health_plugin';
 
 export const CONQUEST_STATE_ENTITY_UUID = 'conquest-match-state';
 export const CONQUEST_TARGET_SCORE = 1_000;
@@ -324,6 +327,23 @@ export const CONQUEST_ROSTER_LAUNCH_STAGGER_MS = 2_200;
 export const CONQUEST_BOT_RESPAWN_MIN_MS = 12_000;
 export const CONQUEST_BOT_RESPAWN_RANGE_MS = 8_000;
 
+export interface ConquestDockedBotState {
+    readonly planetId: string;
+    readonly planetName: string;
+    readonly planetPos: [number, number];
+    readonly planetRadius: number;
+    readonly systemId: string;
+    readonly dockedAt: number;
+    readonly minUndockAt: number;
+    readonly startHealthRatio: number;
+    shieldRatio: number;
+    armorRatio: number;
+    escapeAfterUndock: boolean;
+    nextMode: ConquestBotMode;
+    preferredJumpSystem?: string;
+    botState: ConquestBotState;
+}
+
 export interface ConquestRosterBot {
     readonly botId: string;
     readonly callsign: string;
@@ -339,6 +359,9 @@ export interface ConquestRosterBot {
     kills: number;
     tier: number;
     gatheredCredits: number;
+    shipId?: string;
+    ownedOutfits?: Record<string, number>;
+    docked?: ConquestDockedBotState;
     entityUuid?: string;
     initialLaunchSlot?: number;
     transferredAt?: number;
@@ -581,6 +604,7 @@ export class ConquestMatchController {
                 bot.homeSystem === systemId
                 && !bot.alive
                 && !bot.spawnedInWorld
+                && !bot.docked
                 && now >= bot.respawnAt
             ) {
                 bot.alive = true;
@@ -588,6 +612,9 @@ export class ConquestMatchController {
                 bot.currentSystem = systemId;
                 bot.tier = 0;
                 bot.gatheredCredits = 0;
+                bot.shipId = undefined;
+                bot.ownedOutfits = undefined;
+                bot.docked = undefined;
                 bot.initialLaunchSlot = undefined;
                 bot.transferredAt = undefined;
                 return bot;
@@ -596,7 +623,7 @@ export class ConquestMatchController {
         return undefined;
     }
 
-    markBotSpawned(botId: string, systemId: string, entityUuid: string): void {
+    markBotSpawned(botId: string, systemId: string, entityUuid: string, shipId?: string): void {
         const bot = this.roster.get(botId);
         if (!bot) return;
         bot.alive = true;
@@ -604,6 +631,54 @@ export class ConquestMatchController {
         bot.currentSystem = systemId;
         bot.entityUuid = entityUuid;
         bot.transferredAt = undefined;
+        bot.docked = undefined;
+        if (shipId !== undefined) bot.shipId = shipId;
+    }
+
+    dockRosterBot(botId: string, docked: ConquestDockedBotState, shipId?: string): void {
+        const bot = this.roster.get(botId);
+        if (!bot) return;
+        bot.alive = true;
+        bot.spawnedInWorld = false;
+        bot.entityUuid = undefined;
+        bot.transferredAt = undefined;
+        bot.currentSystem = docked.systemId;
+        bot.tier = docked.botState.tier;
+        bot.gatheredCredits = docked.botState.gatheredCredits;
+        if (shipId !== undefined) bot.shipId = shipId;
+        if (docked.botState.ownedOutfits) {
+            bot.ownedOutfits = { ...docked.botState.ownedOutfits };
+        }
+        bot.docked = docked;
+    }
+
+    /**
+     * Advances gradual repair at `LANDED_REPAIR_RATE_PER_SEC` (0.25/s) for all
+     * docked roster bots in `systemId` and returns those ready to undock
+     * (`now >= minUndockAt` AND repaired to >= 98% shield & armor).
+     */
+    stepDockedBotRepairs(
+        systemId: string,
+        dtSeconds: number,
+        now: number,
+    ): ConquestRosterBot[] {
+        const ready: ConquestRosterBot[] = [];
+        const cleanDt = Number.isFinite(dtSeconds) && dtSeconds > 0 ? Math.min(1, dtSeconds) : 0;
+        const deltaRepair = LANDED_REPAIR_RATE_PER_SEC * cleanDt;
+        for (const bot of this.roster.values()) {
+            const docked = bot.docked;
+            if (!bot.alive || bot.spawnedInWorld || !docked || docked.systemId !== systemId) {
+                continue;
+            }
+            if (deltaRepair > 0) {
+                docked.shieldRatio = Math.min(1, docked.shieldRatio + deltaRepair);
+                docked.armorRatio = Math.min(1, docked.armorRatio + deltaRepair);
+            }
+            if (now >= docked.minUndockAt && docked.shieldRatio >= 0.98 && docked.armorRatio >= 0.98) {
+                ready.push(bot);
+            }
+        }
+        return ready;
     }
 
     markBotTransferred(
@@ -622,6 +697,7 @@ export class ConquestMatchController {
         bot.tier = tier;
         bot.gatheredCredits = gatheredCredits;
         bot.entityUuid = undefined;
+        bot.docked = undefined;
         bot.transferredAt = now;
     }
 
@@ -631,6 +707,7 @@ export class ConquestMatchController {
         entityUuid: string,
         tier?: number,
         gatheredCredits?: number,
+        ownedOutfits?: Readonly<Record<string, number>>,
     ): void {
         if (!botId) return;
         const bot = this.roster.get(botId);
@@ -640,8 +717,10 @@ export class ConquestMatchController {
         bot.currentSystem = systemId;
         bot.entityUuid = entityUuid;
         bot.transferredAt = undefined;
+        bot.docked = undefined;
         if (tier !== undefined) bot.tier = tier;
         if (gatheredCredits !== undefined) bot.gatheredCredits = gatheredCredits;
+        if (ownedOutfits) bot.ownedOutfits = { ...ownedOutfits };
     }
 
     markBotDied(
@@ -660,6 +739,9 @@ export class ConquestMatchController {
         bot.spawnedInWorld = false;
         bot.entityUuid = undefined;
         bot.transferredAt = undefined;
+        bot.docked = undefined;
+        bot.shipId = undefined;
+        bot.ownedOutfits = undefined;
         bot.currentSystem = bot.homeSystem;
         bot.tier = 0;
         bot.gatheredCredits = 0;
@@ -677,6 +759,8 @@ export class ConquestMatchController {
         tier: number,
         gatheredCredits: number,
         entityUuid: string,
+        ownedOutfits?: Readonly<Record<string, number>>,
+        shipId?: string,
     ): void {
         if (!botId) return;
         const bot = this.roster.get(botId);
@@ -687,6 +771,8 @@ export class ConquestMatchController {
         bot.tier = tier;
         bot.gatheredCredits = gatheredCredits;
         bot.entityUuid = entityUuid;
+        if (ownedOutfits) bot.ownedOutfits = { ...ownedOutfits };
+        if (shipId !== undefined) bot.shipId = shipId;
     }
 
     getSector(systemId: string): ConquestSectorState | undefined {

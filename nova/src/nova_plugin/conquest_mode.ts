@@ -32,8 +32,10 @@ import {
     ConquestOresQuery,
     ConquestPlanetsQuery,
     ConquestPlayersQuery,
+    ConquestProjectilesQuery,
     ConquestRuntimeResource,
     ConquestShipsQuery,
+    ConquestTelemetryHookResource,
     createConquestRuntimeState,
     resetConquestRuntimeState,
     resolveConquestSystemPlanets,
@@ -43,6 +45,7 @@ import { stepConquestBotSpawning } from './conquest/bot_spawning';
 import { stepConquestTacticalAI } from './conquest/tactical_ai';
 import { ConquestMatchSystem } from './conquest/match_loop';
 import {
+    ConquestBotDamageTelemetrySystem,
     ConquestBotRuntimeCleanupSystem,
     ConquestFriendlyFireSystem,
     ConquestSalvageDropSystem,
@@ -55,15 +58,20 @@ export * from './conquest_contracts';
 export {
     ConquestRuntimeResource,
     ConquestRuntimeState,
+    ConquestSystemPlanet,
+    ConquestTelemetryHook,
+    ConquestTelemetryHookResource,
     createConquestRuntimeState,
     garrisonTiersForGovt,
     hullTiersForGovt,
     resetConquestRuntimeState,
+    resolveConquestSystemPlanetPositions,
+    resolveConquestSystemPlanets,
 } from './conquest/runtime';
 
 const ConquestBotLifecycleSystem = new System({
     name: 'ConquestBotLifecycle',
-    after: [FollowAI, ShootAllWeaponsAI],
+    before: [FollowAI, ShootAllWeaponsAI],
     args: [
         SingletonComponent,
         GameDataResource,
@@ -76,6 +84,7 @@ const ConquestBotLifecycleSystem = new System({
         ConquestBotsQuery,
         ConquestAsteroidsQuery,
         ConquestOresQuery,
+        ConquestProjectilesQuery,
         ConquestShipsQuery,
         ConquestPlanetsQuery,
         Optional(ProvocationResource),
@@ -83,6 +92,7 @@ const ConquestBotLifecycleSystem = new System({
         ConquestRuntimeResource,
         Optional(ConquestMatchControllerResource),
         Optional(ConquestBotTransferQueueResource),
+        Optional(ConquestTelemetryHookResource),
     ] as const,
     step(
         _singleton,
@@ -96,6 +106,7 @@ const ConquestBotLifecycleSystem = new System({
         bots,
         asteroids,
         ores,
+        projectiles,
         ships,
         planets,
         provocations,
@@ -103,6 +114,7 @@ const ConquestBotLifecycleSystem = new System({
         runtime,
         matchControllerResource,
         transferQueue,
+        telemetry,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
@@ -146,6 +158,7 @@ const ConquestBotLifecycleSystem = new System({
             matchStartedAt,
             matchElapsedMs,
             systemPlanets,
+            telemetry,
         });
 
         stepConquestTacticalAI({
@@ -156,12 +169,14 @@ const ConquestBotLifecycleSystem = new System({
             bots,
             asteroids,
             ores,
+            projectiles,
             ships,
             provocations,
             runtime,
             systemPlanets,
             sectorOwner,
             matchController: matchControllerResource,
+            telemetry,
         });
     },
 });
@@ -196,6 +211,7 @@ export const ConquestModePlugin: Plugin = {
         world.addSystem(ConquestBotLifecycleSystem);
         world.addSystem(ConquestMatchSystem);
         world.addSystem(ConquestBotRuntimeCleanupSystem);
+        world.addSystem(ConquestBotDamageTelemetrySystem);
         world.addSystem(ConquestFriendlyFireSystem);
         world.addSystem(ConquestSalvageDropSystem);
     },
@@ -203,6 +219,7 @@ export const ConquestModePlugin: Plugin = {
         resetConquestRuntimeState(world.resources.get(ConquestRuntimeResource));
         world.removeSystem(ConquestSalvageDropSystem);
         world.removeSystem(ConquestFriendlyFireSystem);
+        world.removeSystem(ConquestBotDamageTelemetrySystem);
         world.removeSystem(ConquestBotRuntimeCleanupSystem);
         world.removeSystem(ConquestMatchSystem);
         world.removeSystem(ConquestBotLifecycleSystem);

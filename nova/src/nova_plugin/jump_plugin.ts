@@ -733,13 +733,33 @@ export const NpcJumpLifecycleSystem = new System({
                             conquestBot.gatheredCredits,
                             time.time,
                         );
+                        const arrivalMode = conquestBot.jumpArrivalMode
+                            ?? (conquestBot.mode === 'retreat'
+                                ? 'retreat'
+                                : conquestBot.mode === 'haul'
+                                    ? 'haul'
+                                    : conquestBot.mode === 'jump_escape'
+                                        ? 'gather'
+                                        : 'attack');
+                        const transferredState = {
+                            ...conquestBot,
+                            mode: arrivalMode,
+                        };
+                        delete transferredState.jumpDestination;
+                        delete transferredState.jumpArrivalMode;
+                        delete transferredState.jumpRetryAfter;
+                        delete transferredState.harvestPlanetId;
+                        delete transferredState.haulPlanetId;
+                        delete transferredState.retreatPlanetId;
+                        delete transferredState.avoidPlanetId;
+                        delete transferredState.avoidPlanetUntil;
                         enqueueConquestBotTransfer({
                             from: state.from,
                             to: state.to,
                             departurePosition,
                             matchGeneration: matchController?.getMatchGeneration(),
                             botResetGeneration: matchController?.getBotResetGeneration(),
-                            botState: { ...conquestBot, mode: conquestBot.mode === 'retreat' ? 'retreat' : 'attack' },
+                            botState: transferredState,
                         }, transferQueue);
                     } else {
                         recordDeparture?.(gameData, entity, uuid, state.from, state.to, departurePosition);
@@ -760,14 +780,18 @@ export const CancelJumpOnDamageSystem = new System({
     args: [
         AppliedDamageEvent, JumpStateComponent, MovementStateComponent,
         GetEntity, Emit, Optional(MovementPhysicsComponent),
+        Optional(ConquestBotComponent), Optional(TimeResource),
     ] as const,
-    step(damage, jumpState, movement, entity, emit, physics) {
+    step(damage, jumpState, movement, entity, emit, physics, conquestBot, time) {
         if (damage.shield + damage.armor <= 0) return;
         switch (jumpState.phase) {
             case 'braking':
             case 'spooling':
             case 'departing':
                 cancelJumpFlight(entity, movement, physics);
+                if (conquestBot) {
+                    conquestBot.jumpRetryAfter = (time?.time ?? 0) + 2_500;
+                }
                 emit(JumpRefusedEvent, { reason: 'damage' as const });
                 emit(SoundEvent, { id: 'nova:128', stop: true });
                 emit(SoundEvent, { id: 'nova:130', stop: true });

@@ -290,6 +290,59 @@ export function addAllySeparationHazard(
 }
 
 /**
+ * Write threat-repulsion danger & evasion interest away from a stronger/hostile
+ * ship so non-attack modes (flee, haul, gather, harvest, jump escape) curve
+ * smoothly around threats instead of flying straight through them.
+ */
+export function addHostileThreatHazard(
+    interest: Float32Array,
+    danger: Float32Array,
+    selfX: number,
+    selfY: number,
+    threatX: number,
+    threatY: number,
+    avoidRadius = 650,
+    severityScale = 1.0,
+): boolean {
+    const dx = wrappedDelta(selfX, threatX);
+    const dy = wrappedDelta(selfY, threatY);
+    const distSq = dx * dx + dy * dy;
+    if (distSq <= 1e-4 || distSq >= avoidRadius * avoidRadius) {
+        return false;
+    }
+    const dist = Math.sqrt(distSq);
+    const ux = dx / dist;
+    const uy = dy / dist;
+    const ratio = 1 - dist / avoidRadius;
+    const severity = (0.55 + ratio * 1.25) * severityScale;
+    addHazardDanger(danger, ux, uy, severity, 0.05);
+    addDirectionalInterest(interest, -ux, -uy, (0.35 + ratio * 0.75) * severityScale, 1.3);
+    return true;
+}
+
+export interface ContextSteeringScratch {
+    readonly interest: Float32Array;
+    readonly danger: Float32Array;
+    readonly result: ContextSteeringResult;
+}
+
+export function createContextSteeringScratch(): ContextSteeringScratch {
+    return {
+        interest: new Float32Array(CONTEXT_DIRECTIONS),
+        danger: new Float32Array(CONTEXT_DIRECTIONS),
+        result: {
+            headingRad: 0,
+            throttle: 0,
+            score: 0,
+            maxDanger: 0,
+            hasDirection: false,
+        },
+    };
+}
+
+export const NAV_CONTEXT_STEERING_SCRATCH: ContextSteeringScratch = createContextSteeringScratch();
+
+/**
  * Resolve the 16-direction interest & danger rings into a smooth continuous
  * steering heading with zero heap allocations.
  */

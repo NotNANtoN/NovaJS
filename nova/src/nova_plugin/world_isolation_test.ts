@@ -162,7 +162,7 @@ describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
         expect(runtimeA).not.toBe(runtimeB);
 
         runtimeA.lastEnemySeenByBot.set('bot-1', 5_000);
-        runtimeA.miningCreditAccumByBot.set('bot-1', 1_200);
+        runtimeA.botHarvestAccumMsByBot.set('bot-1', 350);
         expect(runtimeB.lastEnemySeenByBot.has('bot-1')).toBeFalse();
 
         // Deleting a bot cleans its per-bot runtime entries.
@@ -181,7 +181,7 @@ describe('PR 5 world isolation, compact missionBits, and typed tracker', () => {
         worldA.entities.delete('bot-1');
         worldA.step();
         expect(runtimeA.lastEnemySeenByBot.has('bot-1')).toBeFalse();
-        expect(runtimeA.miningCreditAccumByBot.has('bot-1')).toBeFalse();
+        expect(runtimeA.botHarvestAccumMsByBot.has('bot-1')).toBeFalse();
 
         // Injected ConquestMatchController instances stay completely isolated.
         const controllerA = new ConquestMatchController({ targetScore: 200 });

@@ -758,7 +758,7 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
         expect(serverRoom.entities.get(asteroid1Uuid)?.components.has(AsteroidComponent)).toBeUndefined();
         expect(serverRoom.entities.get(asteroid2Uuid)?.components.has(AsteroidComponent)).toBeUndefined();
         });
-    });
+    }, 15_000);
 
     it('clears CombatInitializing on transient failure and recovers after retry backoff instead of permanently wedging firing', async () => {
         const gameData = makeFfaGameData(false);

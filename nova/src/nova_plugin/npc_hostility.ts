@@ -634,6 +634,11 @@ function retaliate(
     if (!victim.components.has(NpcAIComponent)) {
         return;
     }
+    // Conquest/FFA bots run their own strength-gated tactical AI and damage
+    // telemetry; never hijack their TargetComponent into suiciding against a stronger ship.
+    if (victim.components.has(ConquestBotComponent)) {
+        return;
+    }
     const target = victim.components.get(TargetComponent);
     if (!target) {
         return;

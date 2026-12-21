@@ -5,6 +5,7 @@ import { Vector } from 'nova_ecs/datatypes/vector';
 import { Optional } from 'nova_ecs/optional';
 import {
     MovementPhysicsComponent,
+    MovementState,
     MovementStateComponent,
 } from 'nova_ecs/plugins/movement_plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
@@ -12,23 +13,31 @@ import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { AsteroidComponent, OreComponent } from '../asteroid_plugin';
 import { CloakStateComponent } from '../cloaking_plugin';
+import { HitboxHullComponent, Hull } from '../collisions_plugin';
 import { DisabledComponent, PlayerDeathComponent } from '../death_plugin';
 import { DestructionStartedComponent } from '../destruction_state';
 import { HiredEscortComponent } from '../escort_plugin';
-import { OwnerComponent } from '../fire_weapon_plugin';
+import { OwnerComponent, SourceComponent } from '../fire_weapon_plugin';
 import { ArmorComponent, ShieldComponent } from '../health_plugin';
 import { JumpStateComponent } from '../jump_plugin';
 import { GovtComponent } from '../npc_components';
-import { PlanetComponent } from '../planet_plugin';
+import { OutfitsStateComponent } from '../outfit_plugin';
+import { PlanetComponent, PlanetDataComponent, PlanetType } from '../planet_plugin';
 import { PlayerStateComponent } from '../player_state';
-import { ShipComponent } from '../ship_plugin';
+import { ProjectileComponent } from '../projectile_data';
+import { ShipComponent, ShipDataComponent } from '../ship_plugin';
 import { TargetComponent } from '../target_component';
 import { WeaponsStateComponent } from '../weapons_state';
 import {
     ALL_CONQUEST_UPGRADE_HULLS,
     AURORAN_GARRISON_TIERS,
     AURORAN_GOVT,
+    CONQUEST_AURORA_PLANET,
+    CONQUEST_AURORA_SYSTEM,
+    CONQUEST_BOT_OUTFIT_IDS,
     CONQUEST_BOT_UPGRADE_BASE_COST,
+    CONQUEST_SOL_PLANET,
+    CONQUEST_SYSTEM_LABELS,
     CONQUEST_SYSTEM_POSITIONS,
     ConquestBotArchetype,
     ConquestBotComponent,
@@ -54,6 +63,8 @@ export const ConquestBotsQuery = new Query([
     Optional(ShieldComponent),
     Optional(ArmorComponent),
     GetEntity,
+    Optional(ShipDataComponent),
+    Optional(OutfitsStateComponent),
 ] as const, 'ConquestBots');
 
 export const ConquestAsteroidsQuery = new Query([
@@ -72,7 +83,17 @@ export const ConquestPlanetsQuery = new Query([
     UUID,
     MovementStateComponent,
     PlanetComponent,
+    Optional(PlanetDataComponent),
+    Optional(HitboxHullComponent),
 ] as const, 'ConquestPlanets');
+
+export const ConquestProjectilesQuery = new Query([
+    UUID,
+    MovementStateComponent,
+    ProjectileComponent,
+    Optional(SourceComponent),
+    Optional(OwnerComponent),
+] as const, 'ConquestProjectiles');
 
 export const ConquestShipsQuery = new Query([
     UUID,
@@ -91,7 +112,85 @@ export const ConquestShipsQuery = new Query([
     Optional(CloakStateComponent),
     Optional(ShieldComponent),
     Optional(ArmorComponent),
+    Optional(ShipDataComponent),
+    Optional(WeaponsStateComponent),
+    Optional(OutfitsStateComponent),
+    Optional(MovementPhysicsComponent),
 ] as const, 'ConquestShips');
+
+/**
+ * Optional non-invasive telemetry hook used by the headless simulation test
+ * harness (unset in production, zero overhead when absent).
+ */
+export interface ConquestTelemetryHook {
+    onOreScooped?(systemId: string, botId: string, commodity: string, tons: number): void;
+    onPlanetHarvested?(systemId: string, botId: string, planetId: string, commodity: string, tons: number): void;
+    onCargoSold?(
+        systemId: string,
+        botId: string,
+        planetId: string,
+        tons: number,
+        credits: number,
+        crossPlanet: boolean,
+        crossSystem: boolean,
+    ): void;
+    onBotDocked?(
+        systemId: string,
+        botId: string,
+        planetId: string,
+        healthRatio: number,
+        reason: string,
+        now: number,
+    ): void;
+    onBotUndocked?(
+        systemId: string,
+        botId: string,
+        planetId: string,
+        dwellMs: number,
+        startHealthRatio: number,
+        endHealthRatio: number,
+        escapeJump: boolean,
+        now: number,
+    ): void;
+    onHullUpgraded?(
+        systemId: string,
+        botId: string,
+        fromTier: number,
+        toTier: number,
+        shipId: string,
+    ): void;
+    onOutfitPurchased?(
+        systemId: string,
+        botId: string,
+        outfitId: string,
+        price: number,
+    ): void;
+    onAttackInitiated?(
+        systemId: string,
+        botId: string,
+        attackerRating: number,
+        targetRating: number,
+        targetHealthRatio: number,
+        targetDist: number,
+    ): void;
+    onFleeInitiated?(
+        systemId: string,
+        botId: string,
+        selfRating: number,
+        threatRating: number,
+        healthRatio: number,
+        reason: string,
+    ): void;
+    onJumpArrived?(
+        fromSystem: string,
+        toSystem: string,
+        botId: string,
+        arrivalMode: string,
+    ): void;
+}
+
+export const ConquestTelemetryHookResource =
+    new Resource<ConquestTelemetryHook>('ConquestTelemetryHookResource');
 
 /**
  * Resolve a stable human leaderboard ID from MultiplayerData.owner + PlayerStore
@@ -135,6 +234,7 @@ export function garrisonTiersForGovt(govt: number): readonly number[] {
         ? AURORAN_GARRISON_TIERS
         : FEDERATION_GARRISON_TIERS;
 }
+
 export interface FriendlyFireAccumulator {
     damage: number;
     hits: number;
@@ -148,7 +248,7 @@ export interface ConquestRuntimeState {
     lastMatchGeneration?: number;
     lastBotResetGeneration?: number;
     lastEnemySeenByBot: Map<string, number>;
-    miningCreditAccumByBot: Map<string, number>;
+    botHarvestAccumMsByBot: Map<string, number>;
     friendlyFireByPair: Map<string, FriendlyFireAccumulator>;
     lastStateBroadcast?: { at: number; version: number };
     lastPilotSyncAt?: number;
@@ -160,7 +260,7 @@ export const ConquestRuntimeResource =
 export function createConquestRuntimeState(): ConquestRuntimeState {
     return {
         lastEnemySeenByBot: new Map(),
-        miningCreditAccumByBot: new Map(),
+        botHarvestAccumMsByBot: new Map(),
         friendlyFireByPair: new Map(),
     };
 }
@@ -179,7 +279,7 @@ export function resetConquestRuntimeState(runtime?: ConquestRuntimeState): void 
     runtime.lastMatchGeneration = undefined;
     runtime.lastBotResetGeneration = undefined;
     runtime.lastEnemySeenByBot.clear();
-    runtime.miningCreditAccumByBot.clear();
+    runtime.botHarvestAccumMsByBot.clear();
     runtime.friendlyFireByPair.clear();
     runtime.lastStateBroadcast = undefined;
     runtime.lastPilotSyncAt = undefined;
@@ -211,6 +311,9 @@ export function warmConquestHulls(
     warmedGameDataSets.add(gameData);
     for (const id of ALL_CONQUEST_UPGRADE_HULLS) {
         void gameData.data.Ship.get(id).catch(() => {});
+    }
+    for (const outfitId of CONQUEST_BOT_OUTFIT_IDS) {
+        void gameData.data.Outfit.get?.(outfitId)?.catch(() => {});
     }
 }
 
@@ -244,33 +347,88 @@ export function conquestJumpAngle(sourceSystem: string, destSystem: string): Ang
     return new Angle(Math.atan2(destPos[0] - sourcePos[0], -(destPos[1] - sourcePos[1])));
 }
 
+export interface ConquestSystemPlanet {
+    readonly uuid?: string;
+    readonly id: string;
+    readonly name: string;
+    readonly position: Position;
+    readonly radius: number;
+    readonly canLand: boolean;
+}
 
-const planetPositionsScratch: Position[] = [];
-const allPlanetPositionsScratch: Position[] = [];
-const cachedSystemPlanets = new WeakMap<object, Map<string, Position[]>>();
-const fallbackOriginPlanets: Position[] = [ORIGIN_POSITION];
+function planetRadiusFromHull(hull?: Hull): number {
+    if (hull) {
+        const bbox = hull.bbox;
+        const halfW = (bbox.maxX - bbox.minX) * 0.5;
+        const halfH = (bbox.maxY - bbox.minY) * 0.5;
+        if (
+            Number.isFinite(halfW)
+            && Number.isFinite(halfH)
+            && halfW >= 0
+            && halfH >= 0
+            && (halfW > 0 || halfH > 0)
+        ) {
+            return Math.max(40, Math.min(220, Math.round((halfW + halfH) * 0.5)));
+        }
+    }
+    return 80;
+}
+
+const landablePlanetsScratch: ConquestSystemPlanet[] = [];
+const allPlanetsScratch: ConquestSystemPlanet[] = [];
+const cachedSystemPlanets = new WeakMap<object, Map<string, ConquestSystemPlanet[]>>();
+
+function fallbackOriginPlanetForSystem(systemId: string): ConquestSystemPlanet {
+    return {
+        id: systemId === CONQUEST_AURORA_SYSTEM ? CONQUEST_AURORA_PLANET : CONQUEST_SOL_PLANET,
+        name: CONQUEST_SYSTEM_LABELS[systemId] ?? 'Station',
+        position: ORIGIN_POSITION,
+        radius: 80,
+        canLand: true,
+    };
+}
+
+export type ConquestPlanetRowInput = readonly [
+    string,
+    MovementState,
+    PlanetType,
+    { name?: string } | undefined,
+    Hull | undefined,
+] | readonly [string, MovementState, PlanetType];
 
 export function resolveConquestSystemPlanets(
     gameData: import('novadatainterface/GameDataInterface').GameDataInterface,
     systemId: string,
-    livePlanets: ReadonlyArray<readonly [string, import('nova_ecs/plugins/movement_plugin').MovementState, import('../planet_plugin').PlanetType]>,
-): Position[] {
-    planetPositionsScratch.length = 0;
-    allPlanetPositionsScratch.length = 0;
+    livePlanets: ReadonlyArray<ConquestPlanetRowInput>,
+): ConquestSystemPlanet[] {
+    landablePlanetsScratch.length = 0;
+    allPlanetsScratch.length = 0;
     for (let i = 0; i < livePlanets.length; i++) {
-        const entry = livePlanets[i];
+        const entry = livePlanets[i]!;
+        const entityUuid = entry[0];
         const pos = entry[1].position;
-        allPlanetPositionsScratch.push(pos);
         const planet = entry[2];
-        if (planet.inhabited !== false && planet.canLand !== false) {
-            planetPositionsScratch.push(pos);
+        const planetData = entry.length > 3 ? entry[3] : undefined;
+        const hull = entry.length > 4 ? entry[4] : undefined;
+        const canLand = planet.inhabited !== false && planet.canLand !== false;
+        const meta: ConquestSystemPlanet = {
+            uuid: entityUuid,
+            id: planet.id,
+            name: planet.name ?? planetData?.name ?? planet.id,
+            position: pos,
+            radius: planetRadiusFromHull(hull),
+            canLand,
+        };
+        allPlanetsScratch.push(meta);
+        if (canLand) {
+            landablePlanetsScratch.push(meta);
         }
     }
-    if (planetPositionsScratch.length > 0) {
-        return planetPositionsScratch;
+    if (landablePlanetsScratch.length > 0) {
+        return landablePlanetsScratch;
     }
-    if (allPlanetPositionsScratch.length > 0) {
-        return allPlanetPositionsScratch;
+    if (allPlanetsScratch.length > 0) {
+        return allPlanetsScratch;
     }
     let perGameData = cachedSystemPlanets.get(gameData);
     if (!perGameData) {
@@ -282,25 +440,39 @@ export function resolveConquestSystemPlanets(
         return existing;
     }
     const sys = gameData.data.System.getCached?.(systemId);
-    const cachedPositions: Position[] = [];
+    const cachedList: ConquestSystemPlanet[] = [];
     for (const pid of sys?.planets ?? []) {
         const planet = gameData.data.Planet.getCached?.(pid);
         if (planet?.position) {
-            cachedPositions.push(new Position(planet.position[0], planet.position[1]));
+            cachedList.push({
+                id: planet.id,
+                name: planet.name || planet.id,
+                position: new Position(planet.position[0], planet.position[1]),
+                radius: 80,
+                canLand: true,
+            });
         }
     }
-    if (cachedPositions.length > 0) {
-        perGameData.set(systemId, cachedPositions);
-        return cachedPositions;
+    if (cachedList.length > 0) {
+        perGameData.set(systemId, cachedList);
+        return cachedList;
     }
-    // Fallback to homeworld center (Sol / Earth at [0, 0])
-    return fallbackOriginPlanets;
+    return [fallbackOriginPlanetForSystem(systemId)];
 }
 
+/** Backward-compatible helper returning only planet positions. */
+export function resolveConquestSystemPlanetPositions(
+    gameData: import('novadatainterface/GameDataInterface').GameDataInterface,
+    systemId: string,
+    livePlanets: ReadonlyArray<ConquestPlanetRowInput>,
+): Position[] {
+    return resolveConquestSystemPlanets(gameData, systemId, livePlanets).map(p => p.position);
+}
 
 export type ConquestPlayersRows = ArgsToData<[typeof ConquestPlayersQuery]>[0];
 export type ConquestBotsRows = ArgsToData<[typeof ConquestBotsQuery]>[0];
 export type ConquestAsteroidsRows = ArgsToData<[typeof ConquestAsteroidsQuery]>[0];
 export type ConquestOresRows = ArgsToData<[typeof ConquestOresQuery]>[0];
 export type ConquestPlanetsRows = ArgsToData<[typeof ConquestPlanetsQuery]>[0];
+export type ConquestProjectilesRows = ArgsToData<[typeof ConquestProjectilesQuery]>[0];
 export type ConquestShipsRows = ArgsToData<[typeof ConquestShipsQuery]>[0];

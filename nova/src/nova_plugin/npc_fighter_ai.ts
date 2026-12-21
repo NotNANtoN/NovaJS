@@ -541,10 +541,13 @@ export const FollowAI = new System({
                     continue;
                 }
 
-                if (otherUuid !== target.target && isFriendlyShipForAi(
-                    selfUuid, selfGovt?.id, conquestBot,
-                    otherUuid, otherGovt?.id, otherBot, otherPlayer, otherShip.id,
-                    relationStore, provocations, nowMs, isFfa,
+                if (otherUuid !== target.target && (
+                    isFfa
+                    || isFriendlyShipForAi(
+                        selfUuid, selfGovt?.id, conquestBot,
+                        otherUuid, otherGovt?.id, otherBot, otherPlayer, otherShip.id,
+                        relationStore, provocations, nowMs, isFfa,
+                    )
                 )) {
                     addAllySeparationHazard(
                         SCRATCH_INTEREST_RING,
@@ -1031,7 +1034,7 @@ export const ShootAllWeaponsAI = new System({
             || platform === "browser" && multiplayer.owner === "server") {
             return;
         }
-        if (conquestBot && conquestBot.mode === 'gather') {
+        if (conquestBot && (conquestBot.mode === 'gather' || conquestBot.mode === 'harvest')) {
             return;
         }
         if (destructionStarted || armor && armor.current <= 0) {
@@ -1042,7 +1045,9 @@ export const ShootAllWeaponsAI = new System({
         const isDefensivePosture = Boolean(
             fleeing
             || conquestBot?.mode === 'retreat'
-            || conquestBot?.mode === 'raid',
+            || conquestBot?.mode === 'raid'
+            || conquestBot?.mode === 'haul'
+            || conquestBot?.mode === 'jump_escape',
         );
         const nowMs = time?.time ?? 0;
 

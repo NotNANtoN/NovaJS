@@ -1,9 +1,15 @@
 import * as t from 'io-ts';
 import { Component } from 'nova_ecs/component';
+import type { MovementPhysics } from 'nova_ecs/plugins/movement_plugin';
 import { excludeFromStateHash, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Resource } from 'nova_ecs/resource';
+import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
+import type { ShipData } from 'novadatainterface/ShipData';
 import type { SystemData } from 'novadatainterface/SystemData';
+import { ammoOutfitIds } from 'novadatainterface/WeaponData';
+import type { OutfitsState } from './outfit_plugin';
 import type { PlayerState } from './player_state';
+import type { WeaponsState } from './weapons_state';
 import { fnv1a32 } from '../common/hash';
 
 /** Sol (Earth, Federation Home) */
@@ -389,15 +395,33 @@ export const ConquestBotArchetypeCodec = t.union([
     t.literal('striker'),
 ]);
 
+export const ConquestBotModeCodec = t.union([
+    t.literal('gather'),
+    t.literal('harvest'),
+    t.literal('haul'),
+    t.literal('attack'),
+    t.literal('raid'),
+    t.literal('retreat'),
+    t.literal('jump_escape'),
+]);
+export type ConquestBotMode = t.TypeOf<typeof ConquestBotModeCodec>;
+
+export const ConquestBotCargoEntryCodec = t.intersection([
+    t.type({
+        commodity: t.string,
+        tons: t.number,
+    }),
+    t.partial({
+        originPlanetId: t.string,
+        originSystemId: t.string,
+    }),
+]);
+export type ConquestBotCargoEntry = t.TypeOf<typeof ConquestBotCargoEntryCodec>;
+
 export const ConquestBotStateCodec = t.intersection([
     t.type({
         callsign: t.string,
-        mode: t.union([
-            t.literal('gather'),
-            t.literal('attack'),
-            t.literal('raid'),
-            t.literal('retreat'),
-        ]),
+        mode: ConquestBotModeCodec,
         factionGovt: t.number,
         homeSystem: t.string,
         tier: t.number,
@@ -411,13 +435,24 @@ export const ConquestBotStateCodec = t.intersection([
         squadLeaderUuid: t.string,
         garrison: t.boolean,
         archetype: ConquestBotArchetypeCodec,
-        carriedCargo: t.array(t.type({
-            commodity: t.string,
-            tons: t.number,
-        })),
+        carriedCargo: t.array(ConquestBotCargoEntryCodec),
+        ownedOutfits: t.record(t.string, t.number),
         personality: ConquestBotPersonalityCodec,
         rogueUntil: t.number,
         repairingUntil: t.number,
+        harvestPlanetId: t.string,
+        haulPlanetId: t.string,
+        retreatPlanetId: t.string,
+        avoidPlanetId: t.string,
+        avoidPlanetUntil: t.number,
+        jumpDestination: t.string,
+        jumpArrivalMode: ConquestBotModeCodec,
+        jumpRetryAfter: t.number,
+        recentDamageAccum: t.number,
+        recentDamageUpdatedAt: t.number,
+        lastAttackerUuid: t.string,
+        lastAttackerRating: t.number,
+        lastAttackerAt: t.number,
     }),
 ]);
 
@@ -517,14 +552,28 @@ export const CONQUEST_FRONTIER_ASTEROID_DENSITY = 20;
 export const CONQUEST_ASTEROID_RESPAWN_MS = 2_500;
 export const MAX_CONQUEST_BOTS_PER_SYSTEM = 9;
 export const CONQUEST_BOT_SPAWN_INTERVAL_MS = 3_500;
-export const CONQUEST_BOT_GATHER_CREDIT_RATE_PER_SEC = 1_100;
 export const CONQUEST_BOT_UPGRADE_BASE_COST = 10_000;
 export const CONQUEST_BOT_RAID_IDLE_MS = 4_000;
 export const CONQUEST_EARLY_PEACE_DURATION_MS = 45_000;
 export const CONQUEST_RETREAT_POWER_RATIO = 1.65;
 export const CONQUEST_RETREAT_CRITICAL_HP_RATIO = 0.35;
 export const CONQUEST_TACTICAL_AWARENESS_RADIUS = 2_200;
+export const CONQUEST_THREAT_AWARENESS_RADIUS = 1_400;
+export const CONQUEST_LOCAL_ALLY_RADIUS = 750;
+export const CONQUEST_PLANET_DANGER_RADIUS = 700;
+export const CONQUEST_MAX_PURSUIT_RANGE = 1_650;
 export const CONQUEST_TACTICAL_REASSESS_INTERVAL_MS = 200;
+export const CONQUEST_BOT_MIN_DOCK_MS = 1_200;
+export const CONQUEST_JUMP_RETRY_BACKOFF_MS = 2_500;
+export const CONQUEST_RECENT_DAMAGE_DECAY_TAU_MS = 2_500;
+
+export const CONQUEST_BOT_OUTFIT_IDS = [
+    'conquest:mining_tractor',
+    'conquest:seismic_drill',
+    'conquest:hyperthrusters',
+    'conquest:hull_nanites',
+    'conquest:shield_overcharger',
+] as const;
 
 const SHIP_COMBAT_TIER_BY_ID: Readonly<Record<string, number>> = {
     'nova:128': 0, // Shuttle
@@ -592,10 +641,288 @@ export function evaluateShipCombatPower(
     return (tierPower + durabilityBonus) * clampedHealth;
 }
 
+export interface ShipCombatProfile {
+    tier: number;
+    effectiveHp: number;
+    maxHp: number;
+    healthRatio: number;
+    estimatedDps: number;
+    speed: number;
+    speedAgilityFactor: number;
+    combatRating: number;
+}
+
+export interface EvaluateShipCombatProfileInput {
+    shipId?: string;
+    botTier?: number;
+    shipData?: ShipData;
+    shield?: { current: number; max: number };
+    armor?: { current: number; max: number };
+    weapons?: WeaponsState;
+    outfits?: OutfitsState;
+    ownedOutfits?: Readonly<Record<string, number>>;
+    movementPhysics?: Pick<MovementPhysics, 'maxVelocity' | 'turnRate'>;
+    gameData?: GameDataInterface;
+}
+
+function tierBaselineHp(tier: number): number {
+    const clean = Math.max(0, tier);
+    return 70 + clean * 130 + clean * clean * 45;
+}
+
+function tierBaselineDps(tier: number): number {
+    const clean = Math.max(0, tier);
+    return 24 + clean * 32 + clean * clean * 14;
+}
+
+function outfitCountFromSources(
+    outfitId: string,
+    outfits?: OutfitsState,
+    ownedOutfits?: Readonly<Record<string, number>>,
+    stockOutfits?: Readonly<Record<string, number>>,
+): number {
+    const fromState = outfits?.get(outfitId)?.count;
+    if (fromState !== undefined) {
+        return Math.max(0, fromState);
+    }
+    const fromOwned = ownedOutfits?.[outfitId] ?? 0;
+    const fromStock = stockOutfits?.[outfitId] ?? 0;
+    return Math.max(0, fromOwned + fromStock);
+}
+
+/**
+ * Physics-grounded Lanchester combat strength evaluator using live HP,
+ * hydrated weapon DPS (with ammo checks and tier-based fallback), Conquest
+ * combat outfits (`shield_overcharger`, `hull_nanites`, `hyperthrusters`),
+ * and ship speed/agility.
+ */
+export function evaluateShipCombatProfile(
+    input: EvaluateShipCombatProfileInput,
+): ShipCombatProfile {
+    const tier = estimateHullCombatTier(input.shipId ?? input.shipData?.id, input.botTier);
+    const shieldOverchargers = outfitCountFromSources(
+        'conquest:shield_overcharger',
+        input.outfits,
+        input.ownedOutfits,
+        input.shipData?.outfits,
+    );
+    const hullNanites = outfitCountFromSources(
+        'conquest:hull_nanites',
+        input.outfits,
+        input.ownedOutfits,
+        input.shipData?.outfits,
+    );
+    const hyperthrusters = outfitCountFromSources(
+        'conquest:hyperthrusters',
+        input.outfits,
+        input.ownedOutfits,
+        input.shipData?.outfits,
+    );
+
+    const hasLiveHealth = (input.shield?.max ?? 0) + (input.armor?.max ?? 0) > 0;
+    const rawMaxShield = input.shield?.max ?? input.shipData?.physics.shield ?? 0;
+    const rawMaxArmor = input.armor?.max ?? input.shipData?.physics.armor ?? 0;
+    let maxHp = rawMaxShield + rawMaxArmor;
+    let effectiveHp = hasLiveHealth
+        ? Math.max(0, input.shield?.current ?? 0) + Math.max(0, input.armor?.current ?? 0)
+        : maxHp;
+
+    if (maxHp <= 0) {
+        maxHp = tierBaselineHp(tier) + shieldOverchargers * 250 + hullNanites * 220;
+        effectiveHp = maxHp;
+    } else if (!hasLiveHealth) {
+        // ShipData base physics don't yet include ownedOutfits if live stats aren't hydrated
+        maxHp += shieldOverchargers * 250 + hullNanites * 220;
+        effectiveHp = maxHp;
+    }
+    const healthRatio = maxHp > 0 ? Math.max(0, Math.min(1, effectiveHp / maxHp)) : 1;
+
+    // Live weapon DPS from hydrated WeaponsStateComponent (primary + turret + secondary with ammo)
+    let estimatedDps = 0;
+    if (input.weapons && input.weapons.size > 0 && input.gameData) {
+        for (const [weaponId, wState] of input.weapons) {
+            if (wState.count <= 0) continue;
+            const wData = input.gameData.data.Weapon.getCached?.(weaponId);
+            if (!wData) continue;
+            if (wData.type === 'BayWeaponData') {
+                estimatedDps += wState.count * 22;
+                continue;
+            }
+            const ammoIds = ammoOutfitIds(wData.ammoType);
+            if (ammoIds.length > 0) {
+                let hasAmmo = false;
+                for (let i = 0; i < ammoIds.length; i++) {
+                    const ammoId = ammoIds[i]!;
+                    if (
+                        outfitCountFromSources(
+                            ammoId,
+                            input.outfits,
+                            input.ownedOutfits,
+                            input.shipData?.outfits,
+                        ) > 0
+                    ) {
+                        hasAmmo = true;
+                        break;
+                    }
+                }
+                if (!hasAmmo && input.outfits) {
+                    continue;
+                }
+            }
+            const dmg = Math.max(0, (wData.damage?.shield ?? 0) + (wData.damage?.armor ?? 0));
+            if (dmg <= 0) continue;
+            const reloadSec = Math.max(0.08, (wData.reload || 500) / 1_000);
+            let roleWeight = 1.0;
+            if (wData.fireGroup === 'pointDefense') {
+                roleWeight = 0.2;
+            } else if (
+                'guidance' in wData
+                && (wData.guidance === 'turret' || wData.guidance === 'beamTurret')
+            ) {
+                roleWeight = 1.15;
+            }
+            estimatedDps += (dmg / reloadSec) * wState.count * roleWeight;
+        }
+    }
+    if (estimatedDps <= 0) {
+        estimatedDps = tierBaselineDps(tier);
+    }
+
+    const baseSpeed = input.movementPhysics?.maxVelocity
+        ?? ((input.shipData?.physics.speed ?? (280 + Math.max(0, 3 - tier) * 15))
+            + hyperthrusters * 95);
+    const baseTurnRate = input.movementPhysics?.turnRate
+        ?? ((input.shipData?.physics.turnRate ?? 2.6) + hyperthrusters * 0.45);
+    const speed = Math.max(80, baseSpeed);
+    const speedAgilityFactor = 0.85
+        + Math.min(0.45, speed / 1_100)
+        + Math.min(0.15, Math.max(0, baseTurnRate) / 25);
+
+    // Sustain bonus from active Conquest defense outfits (shield/armor regen in combat)
+    const sustainFactor = healthRatio > 0.15 ? 1 : 0.25;
+    const outfitSustainHp = (shieldOverchargers * 120 + hullNanites * 85) * sustainFactor;
+    const combatRating =
+        Math.sqrt(Math.max(15, effectiveHp + outfitSustainHp) * Math.max(5, estimatedDps))
+        * speedAgilityFactor;
+
+    return {
+        tier,
+        effectiveHp,
+        maxHp,
+        healthRatio,
+        estimatedDps,
+        speed,
+        speedAgilityFactor,
+        combatRating,
+    };
+}
+
+/**
+ * Pure exponentially-decayed incoming DPS estimator from `ConquestBotState`
+ * damage telemetry (no per-tick mutation needed).
+ */
+export function computeRecentIncomingDps(
+    bot: Pick<ConquestBotState, 'recentDamageAccum' | 'recentDamageUpdatedAt'> | undefined,
+    nowMs: number,
+): number {
+    if (
+        !bot
+        || bot.recentDamageAccum === undefined
+        || bot.recentDamageAccum <= 0
+        || bot.recentDamageUpdatedAt === undefined
+    ) {
+        return 0;
+    }
+    const elapsedMs = Math.max(0, nowMs - bot.recentDamageUpdatedAt);
+    if (elapsedMs > CONQUEST_RECENT_DAMAGE_DECAY_TAU_MS * 5) {
+        return 0;
+    }
+    const tauSec = CONQUEST_RECENT_DAMAGE_DECAY_TAU_MS / 1_000;
+    const decayed = bot.recentDamageAccum * Math.exp(-(elapsedMs / 1_000) / tauSec);
+    return decayed / tauSec;
+}
+
+/**
+ * Minimum strength advantage (`myEffectiveRating / targetRating`) required for
+ * a bot personality to initiate an offensive engagement.
+ */
+export function engagementMinAdvantage(personality?: ConquestBotPersonality): number {
+    switch (personality) {
+        case 'upgrader': return 1.25;
+        case 'curious': return 1.12;
+        case 'guardian': return 1.10;
+        case 'opportunist': return 1.05;
+        case 'raider': return 0.95;
+        default: return 1.08;
+    }
+}
+
+/**
+ * Strict strength-gated winnability check: prevents bots from suiciding into
+ * stronger ships or engaging in pointless Tier-0 Shuttle spawn slap-fights.
+ */
+export function isTargetWinnableForBot(params: {
+    selfTier: number;
+    myEffectiveRating: number;
+    targetTier: number;
+    targetRating: number;
+    targetHealthRatio: number;
+    distance: number;
+    personality?: ConquestBotPersonality;
+    isRogue?: boolean;
+    isFfa?: boolean;
+    isDefendingAllyOrPunishingRogue?: boolean;
+}): boolean {
+    const {
+        selfTier,
+        myEffectiveRating,
+        targetTier,
+        targetRating,
+        targetHealthRatio,
+        distance,
+        personality,
+        isRogue,
+        isDefendingAllyOrPunishingRogue,
+    } = params;
+
+    if (distance > CONQUEST_MAX_PURSUIT_RANGE) {
+        return false;
+    }
+
+    const safeTargetRating = Math.max(1, targetRating);
+
+    // No Tier-0 Shuttle spawn slap-fight: gather/harvest/upgrade first!
+    // Only engage if a peer Shuttle is critically crippled (< 35% HP) or cornered at close range and clearly outmatched.
+    if (selfTier === 0 && !isRogue) {
+        if (targetTier > 0) {
+            return false;
+        }
+        const crippledPeer = targetHealthRatio < 0.35
+            && myEffectiveRating >= safeTargetRating * 0.95;
+        const corneredWeakerPeer = distance <= 280
+            && myEffectiveRating >= safeTargetRating * 1.20;
+        return crippledPeer || corneredWeakerPeer;
+    }
+
+    const minAdvantage = engagementMinAdvantage(personality);
+    if (myEffectiveRating >= safeTargetRating * minAdvantage) {
+        return true;
+    }
+    // Finisher exception: critically crippled prey (<= 30% HP) when at least 80% of its remaining rating
+    if (targetHealthRatio <= 0.30 && myEffectiveRating >= safeTargetRating * 0.80) {
+        return true;
+    }
+    // Loyal guardians/enforcers defending allies or punishing rogue traitors at near-parity
+    if (isDefendingAllyOrPunishingRogue && myEffectiveRating >= safeTargetRating * 0.90) {
+        return true;
+    }
+    return false;
+}
+
 /**
  * Tactical Utility AI check: determines whether a bot should disengage and
- * retreat (either back to its home planet for repairs/cover, or back across
- * the hyperjump link if raiding a superior enemy system).
+ * flee/retreat (to a safe planet to dock & heal gradually, or hyperjump out
+ * of a system dominated by stronger threats).
  */
 export function shouldBotRetreat(params: {
     selfTier: number;
@@ -608,6 +935,15 @@ export function shouldBotRetreat(params: {
     isFfa?: boolean;
     directThreatPower?: number;
     maxDirectThreatTier?: number;
+    selfRating?: number;
+    localAllyRating?: number;
+    strongestThreatRating?: number;
+    strongestThreatDist?: number;
+    strongestThreatClosing?: boolean;
+    recentIncomingDps?: number;
+    selfEffectiveHp?: number;
+    lastAttackerRating?: number;
+    lastAttackerAgeMs?: number;
 }): boolean {
     const {
         selfTier,
@@ -620,25 +956,90 @@ export function shouldBotRetreat(params: {
         isFfa,
         directThreatPower,
         maxDirectThreatTier,
+        selfRating,
+        localAllyRating,
+        strongestThreatRating,
+        strongestThreatDist,
+        strongestThreatClosing,
+        recentIncomingDps,
+        selfEffectiveHp,
+        lastAttackerRating,
+        lastAttackerAgeMs,
     } = params;
 
     let criticalHp = CONQUEST_RETREAT_CRITICAL_HP_RATIO;
     let powerRatio = CONQUEST_RETREAT_POWER_RATIO;
+    let threatKeepoutDist = 950;
     if (personality === 'upgrader') {
         criticalHp = 0.45;
         powerRatio = 1.35;
+        threatKeepoutDist = 1_200;
     } else if (personality === 'guardian') {
         criticalHp = 0.25;
         powerRatio = 2.0;
+        threatKeepoutDist = 850;
     } else if (personality === 'curious') {
         criticalHp = 0.40;
         powerRatio = 1.45;
+        threatKeepoutDist = 1_150;
     } else if (personality === 'raider') {
-        criticalHp = 0.30;
+        criticalHp = 0.35;
         powerRatio = 1.75;
+        threatKeepoutDist = 900;
     } else if (personality === 'opportunist') {
         criticalHp = 0.42;
         powerRatio = 1.40;
+        threatKeepoutDist = 1_050;
+    }
+
+    // Physics-grounded damage & threat-aware flee rules (active whenever live ratings are supplied)
+    if (selfRating !== undefined && selfRating > 0) {
+        const effectiveSelf = isFfa
+            ? selfRating
+            : selfRating + Math.max(0, (localAllyRating ?? selfRating) - selfRating) * 0.55;
+
+        // 1. Critical HP -> always flee to dock & repair
+        if (selfHealthRatio < (isGarrison ? 0.22 : criticalHp)) {
+            return true;
+        }
+        // 2. Recently hit (< 4s) by a stronger attacker (> 1.10x our strength) -> flee immediately!
+        if (
+            lastAttackerAgeMs !== undefined
+            && lastAttackerAgeMs < 4_000
+            && lastAttackerRating !== undefined
+            && lastAttackerRating > effectiveSelf * 1.10
+        ) {
+            return true;
+        }
+        // 3. Taking lethal DPS (time-to-die < 5.0s)
+        if (
+            recentIncomingDps !== undefined
+            && recentIncomingDps > 0
+            && selfEffectiveHp !== undefined
+            && selfEffectiveHp > 0
+            && (selfEffectiveHp / recentIncomingDps) < 5.0
+        ) {
+            const clearlyWinning = selfHealthRatio > 0.60
+                && strongestThreatRating !== undefined
+                && strongestThreatRating > 0
+                && strongestThreatRating < effectiveSelf * 0.80;
+            if (!clearlyWinning) {
+                return true;
+            }
+        }
+        // 4. Stronger hostile ship (> 1.20x our strength) closing or inside keepout radius
+        if (
+            !isGarrison
+            && strongestThreatRating !== undefined
+            && strongestThreatRating > effectiveSelf * 1.20
+            && strongestThreatDist !== undefined
+            && (
+                strongestThreatDist <= threatKeepoutDist
+                || (strongestThreatClosing && strongestThreatDist <= CONQUEST_THREAT_AWARENESS_RADIUS)
+            )
+        ) {
+            return true;
+        }
     }
 
     if (isFfa) {
@@ -691,10 +1092,10 @@ export function shouldBotRetreat(params: {
 }
 
 /**
- * Pure utility score for selecting the optimal hostile target:
- * balances proximity, target-switch hysteresis, anti-dogpile attacker
- * saturation, squad focus-fire, threat/DPS + hull-tier matchup weighting,
- * finisher bonus on damaged hulls, and bot personality priorities.
+ * Pure utility score for selecting the optimal winnable hostile target:
+ * balances winnability advantage (`selfRating / targetRating`), low-HP
+ * finishability, loot/bounty value, proximity, target-switch hysteresis,
+ * anti-dogpile saturation, squad focus-fire, and personality.
  */
 export function scoreEnemyTargetUtility(params: {
     distance: number;
@@ -706,55 +1107,80 @@ export function scoreEnemyTargetUtility(params: {
     isCurrentTarget?: boolean;
     alreadyTargetedByCount?: number;
     targetPower?: number;
+    selfRating?: number;
+    targetRating?: number;
     isRogueTraitor?: boolean;
     isThreateningAlly?: boolean;
     personality?: ConquestBotPersonality;
 }): number {
     const proximityScore = 1_200 / (Math.max(0, params.distance) + 180);
     const focusFireBonus = params.isSquadTarget ? 3.5 : 0;
-    const retaliationBonus = params.isLastAttacker ? 1.25 : 0;
     const hysteresisBonus = params.isCurrentTarget ? 1.8 : 0;
     const rogueBonus = params.isRogueTraitor ? 2.2 : 0;
     const clampedHp = Math.max(0, Math.min(1, params.targetHealthRatio));
-    const finisherBonus = (1 - clampedHp) * 2.2;
+    const finisherBonus = (1 - clampedHp) * 2.6;
 
     // Anti-dogpile: penalize piling onto an enemy already engaged by multiple allies.
     const saturationCount = Math.max(0, Math.min(4, params.alreadyTargetedByCount ?? 0));
     const saturationPenalty = saturationCount * -1.35;
 
-    // Threat/DPS + hull-tier matchup weighting:
-    // Heavy cruisers/destroyers prioritize peer warships over harmless Shuttles;
-    // light fighters prefer winnable matchups instead of solo-diving dreadnoughts.
-    const tierDiff = params.targetTier - params.selfTier;
-    let matchupBonus = 0;
-    if (params.selfTier >= 4) {
-        if (params.targetTier === 0) {
-            matchupBonus = -2.2;
-        } else if (params.targetTier >= 3) {
-            matchupBonus = 1.6 + Math.min(0.8, (params.targetTier - 3) * 0.25);
+    // Winnability advantage score (replaces inverted threatBonus that rewarded suiciding into dreadnoughts!)
+    let winnabilityBonus = 0;
+    let isStrongerEnemy = false;
+    if (
+        params.selfRating !== undefined
+        && params.selfRating > 0
+        && params.targetRating !== undefined
+        && params.targetRating > 0
+    ) {
+        const advantageRatio = params.selfRating / params.targetRating;
+        if (advantageRatio >= 1.0) {
+            winnabilityBonus = Math.min(3.2, (advantageRatio - 0.85) * 1.9);
         } else {
-            matchupBonus = 0.2;
+            isStrongerEnemy = true;
+            winnabilityBonus = (advantageRatio - 1.0) * 7.5;
         }
-    } else {
-        matchupBonus = tierDiff <= 1 ? 0.85 : (tierDiff >= 3 ? -1.5 : 0);
     }
 
-    const threatBonus = params.targetPower !== undefined && params.targetPower > 0
-        ? Math.min(2.2, params.targetPower * 0.14)
-        : 0;
+    // Only grant retaliation bonus if the attacker isn't overwhelmingly stronger
+    const retaliationBonus = params.isLastAttacker && !isStrongerEnemy ? 1.25 : 0;
+
+    // Hull-tier & bounty weighting:
+    // Heavy cruisers/destroyers prefer worthwhile peer bounties over tiny Shuttles;
+    // lighter ships prefer winnable prey and strongly avoid high-tier warships.
+    const tierDiff = params.targetTier - params.selfTier;
+    let matchupAndBountyBonus = 0;
+    if (params.selfTier >= 4) {
+        if (params.targetTier === 0) {
+            matchupAndBountyBonus = -2.4;
+        } else if (tierDiff <= 0 && params.targetTier >= 2) {
+            // Winnable mid-to-high-tier bounty
+            matchupAndBountyBonus = 1.6 + Math.min(1.4, params.targetTier * 0.28);
+        } else if (tierDiff === 1) {
+            matchupAndBountyBonus = 0.4;
+        } else {
+            matchupAndBountyBonus = -2.2;
+        }
+    } else if (tierDiff <= 0) {
+        matchupAndBountyBonus = 0.9 + Math.min(0.8, params.targetTier * 0.25);
+    } else if (tierDiff === 1) {
+        matchupAndBountyBonus = -0.35;
+    } else {
+        matchupAndBountyBonus = -2.5 * tierDiff;
+    }
 
     // Personality-specific target preference
     let personalityBonus = 0;
-    if (params.personality === 'guardian' && params.isThreateningAlly) {
+    if (params.personality === 'guardian' && params.isThreateningAlly && !isStrongerEnemy) {
         personalityBonus += 1.5;
-    } else if (params.isThreateningAlly) {
+    } else if (params.isThreateningAlly && !isStrongerEnemy) {
         personalityBonus += 0.35;
     }
-    if (params.personality === 'raider' && params.targetTier <= 2) {
+    if (params.personality === 'raider' && params.targetTier <= params.selfTier) {
         personalityBonus += 1.0;
-    } else if (params.personality === 'opportunist' && params.targetTier >= 3 && clampedHp < 0.35) {
+    } else if (params.personality === 'opportunist' && params.targetTier >= 2 && clampedHp < 0.35) {
         personalityBonus += 2.5;
-    } else if (params.personality === 'curious' && saturationCount === 0) {
+    } else if (params.personality === 'curious' && saturationCount === 0 && !isStrongerEnemy) {
         personalityBonus += 0.6;
     }
 
@@ -765,8 +1191,8 @@ export function scoreEnemyTargetUtility(params: {
         + rogueBonus
         + finisherBonus
         + saturationPenalty
-        + matchupBonus
-        + threatBonus
+        + winnabilityBonus
+        + matchupAndBountyBonus
         + personalityBonus;
 }
 
