@@ -618,11 +618,13 @@ describe('Persistent Always-Simulated Conquest Universe & Lobby Roster', () => {
         expect(matchController.getRosterBot('fed-2')!.spawnedInWorld).toBeTrue();
         expect(matchController.getRosterBot('fed-2')!.transferredAt).toBeUndefined();
 
-        // 3. Stuck in-flight transfer (queue dropped, alive && !spawnedInWorld for > 15s) also self-heals!
+        // 3. Stuck in-flight transfer (queue dropped, alive && !spawnedInWorld for > 15s of room dt) also self-heals!
         matchController.markBotTransferred('fed-1', CONQUEST_FRONTIER_SYSTEM, 1, 2_000, time.time);
         expect(matchController.getRosterBot('fed-1')!.alive).toBeTrue();
-        time.time += 16_000;
-        frontier.step();
+        for (let tick = 0; tick < 31; tick++) {
+            time.time += 500;
+            frontier.step();
+        }
         expect(matchController.getRosterBot('fed-1')!.alive).toBeFalse();
         expect(matchController.getRosterBot('fed-1')!.transferredAt).toBeUndefined();
     });

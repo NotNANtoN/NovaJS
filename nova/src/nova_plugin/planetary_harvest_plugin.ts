@@ -26,7 +26,7 @@ import {
     planetaryHarvestYieldForPlanet,
 } from './conquest_cargo';
 import { isArenaMode } from './conquest_config';
-import { wrappedDelta } from './conquest/runtime';
+import { ConquestRuntimeResource, wrappedDelta } from './conquest/runtime';
 import { ControlStateEvent } from './control_state_event';
 import { AppliedDamageEvent } from './damage_events';
 import { PlayerDeathComponent } from './death_plugin';
@@ -302,20 +302,25 @@ export const PlanetaryHarvestInterruptSystem = new System({
         GetEntity,
         PlatformResource,
         PlanetaryHarvestRuntimeResource,
+        Optional(PlayerStateComponent),
+        Optional(ConquestRuntimeResource),
     ] as const,
-    step(applied, beamState, request, shipUuid, entity, platform, runtime) {
+    step(applied, beamState, request, shipUuid, entity, platform, runtime, playerState, conquestRuntime) {
         if (platform !== 'node' || !beamState.active) {
             return;
         }
         if (applied.armor > 0 || applied.shield >= HARVEST_INTERRUPT_SHIELD_DAMAGE) {
             runtime.accumMsByShip.delete(shipUuid);
+            conquestRuntime?.botHarvestAccumMsByBot.delete(shipUuid);
             if (request) {
                 runtime.haltedSequenceByShip.set(shipUuid, request.sequence);
             }
             entity.components.delete(HarvestBeamStateComponent);
-            entity.components.set(BoardingNoticeComponent, {
-                text: 'Orbital extraction interrupted by enemy fire!',
-            });
+            if (playerState) {
+                entity.components.set(BoardingNoticeComponent, {
+                    text: 'Orbital extraction interrupted by enemy fire!',
+                });
+            }
         }
     },
 });

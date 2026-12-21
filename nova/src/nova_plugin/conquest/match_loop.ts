@@ -111,7 +111,7 @@ export const ConquestMatchSystem = new System({
         const controller = resolveConquestMatchController(matchControllerResource);
         const isFfa = controller.getRuleset() === 'ffa' || systemGameMode === 'ffa';
         const systemPlanets = resolveConquestSystemPlanets(gameData, systemId, planets);
-        const captureCenter = systemPlanets[0] ?? new Position(0, 0);
+        const captureCenter = systemPlanets[0]?.position ?? new Position(0, 0);
         const captureRadiusSq = CONQUEST_SECTOR_CAPTURE_RADIUS * CONQUEST_SECTOR_CAPTURE_RADIUS;
 
         // 1. Periodically sync live player & bot roster metadata into match scoreboard

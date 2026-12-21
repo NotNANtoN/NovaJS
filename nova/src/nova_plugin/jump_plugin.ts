@@ -24,13 +24,14 @@ import { assert, assertNever } from "../common/assert";
 import {
     AURORAN_GOVT, CONQUEST_AURORA_SYSTEM, CONQUEST_CORRIDOR_LINKS,
     CONQUEST_FRONTIER_SYSTEM, CONQUEST_SOL_SYSTEM, CONQUEST_SYSTEM_POSITIONS,
-    ConquestBotComponent, ConquestBotTransferQueueResource,
-    enqueueConquestBotTransfer, conquestLinksFor, isArenaMode,
-    isConquestPocketSystem, playerConquestFaction,
+    ConquestBotBrainComponent, ConquestBotComponent, ConquestBotTransferQueueResource,
+    enqueueConquestBotTransfer, conquestLinksFor, getOrCreateConquestBotBrain,
+    isArenaMode, isConquestPocketSystem, playerConquestFaction,
 } from "./conquest_config";
 import { ConquestMatchControllerResource } from "./conquest_match";
 import { ControlStateEvent } from "./control_state_event";
 import { AppliedDamageEvent } from "./damage_events";
+import { DestructionStartedComponent } from "./destruction_state";
 import { canJump, spendJumpFuel } from "./fuel";
 import { GameDataResource } from "./game_data_resource";
 import { ArmorComponent } from "./health_plugin";
@@ -559,7 +560,14 @@ const InitiateJumpSystem = new System({
         Optional(ArmorComponent), SystemIdResource, TimeResource, GetEntity,
     ] as const,
     step({ to }, _ship, jumpState, armor, from, time, entity) {
-        if (jumpState || to === from || (armor && armor.current <= 0)) return;
+        if (
+            jumpState
+            || to === from
+            || entity.components.has(DestructionStartedComponent)
+            || (armor && armor.current <= 0)
+        ) {
+            return;
+        }
         entity.components.set(JumpStateComponent, createBrakingJumpState(from, to, time.time));
         entity.components.delete(RemoteMovementPresentationComponent);
     },
@@ -699,6 +707,13 @@ export const NpcJumpLifecycleSystem = new System({
     ] as const,
     step(state, movement, physics, _npc, multiplayer, platform, entities, uuid, entity, time, gameData, recordDeparture, transferQueue, matchController) {
         if (entity.components.has(PlayerShipSelector) || platform !== 'node' || multiplayer.owner !== 'server') return;
+        if (
+            entity.components.has(DestructionStartedComponent)
+            || (entity.components.get(ArmorComponent)?.current ?? 1) <= 0
+        ) {
+            cancelJumpFlight(entity, movement, physics);
+            return;
+        }
         const fallbackDirection = movement.position.lengthSquared > 0
             ? movement.position.normalize() : movement.rotation.getUnitVector();
         let direction = state.phase === 'arriving' ? movement.rotation.getUnitVector() : fallbackDirection;
@@ -733,13 +748,26 @@ export const NpcJumpLifecycleSystem = new System({
                             conquestBot.gatheredCredits,
                             time.time,
                         );
+                        const brain = entity.components.get(ConquestBotBrainComponent);
+                        const arrivalMode = brain?.jumpArrivalMode
+                            ?? (conquestBot.mode === 'retreat'
+                                ? 'retreat'
+                                : conquestBot.mode === 'haul'
+                                    ? 'haul'
+                                    : conquestBot.mode === 'jump_escape'
+                                        ? 'gather'
+                                        : 'attack');
+                        const transferredState = {
+                            ...conquestBot,
+                            mode: arrivalMode,
+                        };
                         enqueueConquestBotTransfer({
                             from: state.from,
                             to: state.to,
                             departurePosition,
                             matchGeneration: matchController?.getMatchGeneration(),
                             botResetGeneration: matchController?.getBotResetGeneration(),
-                            botState: { ...conquestBot, mode: conquestBot.mode === 'retreat' ? 'retreat' : 'attack' },
+                            botState: transferredState,
                         }, transferQueue);
                     } else {
                         recordDeparture?.(gameData, entity, uuid, state.from, state.to, departurePosition);
@@ -760,14 +788,18 @@ export const CancelJumpOnDamageSystem = new System({
     args: [
         AppliedDamageEvent, JumpStateComponent, MovementStateComponent,
         GetEntity, Emit, Optional(MovementPhysicsComponent),
+        Optional(ConquestBotComponent), Optional(TimeResource),
     ] as const,
-    step(damage, jumpState, movement, entity, emit, physics) {
+    step(damage, jumpState, movement, entity, emit, physics, conquestBot, time) {
         if (damage.shield + damage.armor <= 0) return;
         switch (jumpState.phase) {
             case 'braking':
             case 'spooling':
             case 'departing':
                 cancelJumpFlight(entity, movement, physics);
+                if (conquestBot) {
+                    getOrCreateConquestBotBrain(entity).jumpRetryAfter = (time?.time ?? 0) + 2_500;
+                }
                 emit(JumpRefusedEvent, { reason: 'damage' as const });
                 emit(SoundEvent, { id: 'nova:128', stop: true });
                 emit(SoundEvent, { id: 'nova:130', stop: true });

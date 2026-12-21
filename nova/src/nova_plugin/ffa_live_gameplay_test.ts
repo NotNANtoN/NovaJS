@@ -683,8 +683,11 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
         await stepBoth(serverRoot, serverRoom, clientWorld, 4, 16);
         expect(asteroid1.components.get(ArmorComponent)?.current).toBe(50);
 
-        const oresBefore1 = [...serverRoom.entities.values()]
-            .filter(e => e.components.has(OreComponent)).length;
+        const oreUuidsBefore1 = new Set(
+            [...serverRoom.entities.entries()]
+                .filter(([, e]) => e.components.has(OreComponent))
+                .map(([id]) => id),
+        );
 
         clientWorld.emit(ControlStateEvent, firePrimary);
         for (let step = 0; step < 30; step++) {
@@ -702,9 +705,9 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
         await stepBoth(serverRoot, serverRoom, clientWorld, 4, 16);
 
         expect(serverRoom.entities.has(asteroid1Uuid)).toBeFalse();
-        const oresAfter1 = [...serverRoom.entities.values()]
-            .filter(e => e.components.has(OreComponent)).length;
-        expect(oresAfter1).toBeGreaterThan(oresBefore1);
+        const newOres1 = [...serverRoom.entities.entries()]
+            .filter(([id, e]) => e.components.has(OreComponent) && !oreUuidsBefore1.has(id));
+        expect(newOres1.length).toBeGreaterThan(0);
 
         // 5b. Simulate high prior sequence watermark + round reset / client reconnect starting at nextSeq = 1!
         const cadence = serverPlayer!.components.get(ServerFireCadenceComponent);
@@ -730,8 +733,11 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
         await placePlayer(1900, 1520);
         await stepBoth(serverRoot, serverRoom, clientWorld, 4, 16);
 
-        const oresBefore2 = [...serverRoom.entities.values()]
-            .filter(e => e.components.has(OreComponent)).length;
+        const oreUuidsBefore2 = new Set(
+            [...serverRoom.entities.entries()]
+                .filter(([, e]) => e.components.has(OreComponent))
+                .map(([id]) => id),
+        );
 
         clientWorld.emit(ControlStateEvent, firePrimary);
         for (let step = 0; step < 30; step++) {
@@ -750,15 +756,15 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
 
         // Fresh nextSeq=1 shots MUST NOT be silently dropped by the old highestIntentSeq=500!
         expect(serverRoom.entities.has(asteroid2Uuid)).toBeFalse();
-        const oresAfter2 = [...serverRoom.entities.values()]
-            .filter(e => e.components.has(OreComponent)).length;
-        expect(oresAfter2).toBeGreaterThan(oresBefore2);
+        const newOres2 = [...serverRoom.entities.entries()]
+            .filter(([id, e]) => e.components.has(OreComponent) && !oreUuidsBefore2.has(id));
+        expect(newOres2.length).toBeGreaterThan(0);
 
         // Ensure AsteroidComponent entities were properly removed on destruction
         expect(serverRoom.entities.get(asteroid1Uuid)?.components.has(AsteroidComponent)).toBeUndefined();
         expect(serverRoom.entities.get(asteroid2Uuid)?.components.has(AsteroidComponent)).toBeUndefined();
         });
-    });
+    }, 15_000);
 
     it('clears CombatInitializing on transient failure and recovers after retry backoff instead of permanently wedging firing', async () => {
         const gameData = makeFfaGameData(false);

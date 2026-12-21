@@ -53,6 +53,15 @@ export const ShipDataProvider = ProvideAsync({
 
 const ShipOutfitsHullComponent = new Component<string>('ShipOutfitsHull');
 
+/**
+ * Records the hull ID whose outfits have already been applied to `entity` so
+ * `ShipOutfitsProvider` does not clobber synchronously-applied custom/Conquest
+ * outfits when `ShipComponent` or `ShipDataComponent` updates.
+ */
+export function markShipOutfitsHull(entity: Entity, shipId: string): void {
+    entity.components.set(ShipOutfitsHullComponent, shipId);
+}
+
 export const ShipOutfitsProvider = new System({
     name: "ShipOutfitsProvider",
     events: [StepEvent, ChangeEvents.get(ShipComponent), ChangeEvents.get(ShipDataComponent)],
