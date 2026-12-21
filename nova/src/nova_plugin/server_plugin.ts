@@ -298,7 +298,11 @@ export const InitializeCombatResourcesSystem = new System({
     step: (_state, multiplayerData, entity, uuid, world, store, gameData) => {
         if (multiplayerData.owner === 'server') return;
         const authority = entity.components.get(CombatAuthorityComponent);
-        if (authority) { authority.capture(entity, false); return; }
+        if (authority) {
+            authority.syncPendingHealth(entity);
+            authority.capture(entity, false);
+            return;
+        }
         const token = store.getTokenForPeer(multiplayerData.owner);
         if (!token || entity.components.has(CombatInitializing)) return;
         const retryAt = entity.components.get(CombatInitRetryAt);
@@ -318,7 +322,7 @@ export const InitializeCombatResourcesSystem = new System({
         }
         const applyAuthority = (auth: CombatAuthority, target: Entity): boolean => {
             if (auth.retired) return false;
-            auth.landed = undefined;
+            auth.clearLandingState();
             const currentSysId = world.resources.get(SystemIdResource) ?? arrivalState.currentSystem;
             if (currentSysId) {
                 auth.system = currentSysId;
@@ -339,6 +343,7 @@ export const InitializeCombatResourcesSystem = new System({
             }
             target.components.set(CombatAuthorityComponent, auth);
             auth.project(target);
+            auth.armPendingHealthProjection(target);
             auth.capture(target);
             return true;
         };
@@ -374,7 +379,7 @@ export const InitializeCombatResourcesSystem = new System({
                 const roomComm = world.resources.get(CommunicatorResource);
                 if (roomComm && !roomComm.peers.current.value.has(owner)) return;
                 bindCombatOwner(owner, resolvedAuthority);
-                resolvedAuthority.landed = undefined;
+                resolvedAuthority.clearLandingState();
                 const currentSysId = world.resources.get(SystemIdResource) ?? arrivalState.currentSystem;
                 if (currentSysId) {
                     resolvedAuthority.system = currentSysId;
@@ -393,6 +398,7 @@ export const InitializeCombatResourcesSystem = new System({
                 }
                 current.components.set(CombatAuthorityComponent, resolvedAuthority);
                 resolvedAuthority.project(current);
+                resolvedAuthority.armPendingHealthProjection(current);
                 resolvedAuthority.capture(current);
                 attached = true;
             } catch (error) {

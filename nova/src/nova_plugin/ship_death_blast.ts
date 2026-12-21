@@ -42,10 +42,10 @@ export interface ShipDeathShockwave {
 
 /**
  * Computes the radial explosion shockwave for any real ship (`armor > 0`) when
- * it explodes. Small fighters produce a compact blast (`~110px`, `~45` dmg),
- * while heavy hulls like a Leviathan, Destroyer, or Carrier unleash a massive
- * shockwave (`~280-340px`, `~260-420` dmg) that heavily damages nearby player
- * and NPC ships alike.
+ * it explodes. Small fighters produce a compact blast (`~100px`, `~18` dmg for
+ * a Shuttle) that bruises nearby craft without one-shotting another light ship,
+ * while heavy hulls like a Leviathan, Destroyer, or Carrier unleash a wider
+ * shockwave (`~240-310px`, `~120-180` dmg) that deals meaningful splash damage.
  */
 export function computeShipDeathShockwave(ship: ShipData): ShipDeathShockwave | undefined {
     const rawArmor = ship.physics?.armor ?? 0;
@@ -58,18 +58,18 @@ export function computeShipDeathShockwave(ship: ShipData): ShipDeathShockwave | 
     const isHeavy = Boolean(ship.largeExplosion || mass >= 300 || armor >= 400);
 
     const radius = isHeavy
-        ? Math.min(340, Math.round(160 + Math.sqrt(mass) * 6.5))
-        : Math.min(180, Math.round(85 + Math.sqrt(mass) * 6));
+        ? Math.min(310, Math.round(140 + Math.sqrt(mass) * 6))
+        : Math.min(165, Math.round(75 + Math.sqrt(mass) * 5.5));
 
     const peakDamage = isHeavy
-        ? Math.min(420, Math.round(130 + mass * 0.28 + armor * 0.18))
-        : Math.min(140, Math.round(30 + mass * 0.45 + armor * 0.12));
+        ? Math.min(180, Math.round(45 + mass * 0.12 + armor * 0.08))
+        : Math.min(60, Math.round(12 + mass * 0.20 + armor * 0.05));
 
     return {
         radius,
         shieldDamage: peakDamage,
-        armorDamage: Math.round(peakDamage * 0.85),
-        knockback: Math.round(peakDamage * 1.2),
+        armorDamage: Math.round(peakDamage * 0.75),
+        knockback: Math.round(peakDamage * (isHeavy ? 1.4 : 1.8)),
     };
 }
 

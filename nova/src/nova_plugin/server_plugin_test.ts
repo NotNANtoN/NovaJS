@@ -35,9 +35,10 @@ import { SystemIdResource } from './system_id_resource';
 import { MockGameData } from 'novadatainterface/MockGameData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
+import { AsyncSystemResource } from 'nova_ecs/async_system';
 import { CombatAuthorityComponent, consumeShot } from './combat_resources';
 import { OutfitsStateComponent } from './outfit_plugin';
-import { ShipComponent } from './ship_plugin';
+import { ShipComponent, ShipPlugin } from './ship_plugin';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { Stat } from './stat';
 
@@ -320,6 +321,116 @@ describe('combat resource bootstrap', () => {
         expect(arriving.components.get(PlayerStateComponent)!.fuel).toBe(200);
         expect(arriving.components.get(ArmorComponent)!.current).toBe(50);
         expect(arriving.components.get(ShieldComponent)!.current).toBe(80);
+    });
+
+    it('projects per-stat partial landed repair once per stat without reverting live combat damage while another stat is missing', async () => {
+        const { world, store } = setup();
+        const data = new MockGameData();
+        data.data.Ship.map.set('nova:128', {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            fuelCapacity: 300,
+            physics: { ...getDefaultShipData().physics, shield: 100, armor: 100 },
+        });
+        Object.assign(store, {
+            get: async () => ({ ...createInitialPlayerState(), fuel: 300 }),
+            saveCombatResources: jasmine.createSpy('saveCombatResources'),
+        });
+        world.resources.set(GameDataResource, data);
+        world.addSystem(InitializeCombatResourcesSystem);
+        world.step();
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+        const first = world.entities.get('player')!;
+        const authority = first.components.get(CombatAuthorityComponent)!;
+
+        // Simulate partial landed repair stored on authority after early undock.
+        authority.shield = 25;
+        authority.armor = 35;
+        authority.armPendingHealthProjection();
+        world.entities.delete('player');
+
+        // Tick 1: Undocking entity arrives with ONLY ShieldComponent (ArmorComponent still missing).
+        const undocking = new Entity()
+            .addComponent(MultiplayerData, { owner: 'peer' })
+            .addComponent(PlayerStateComponent, createInitialPlayerState())
+            .addComponent(ShieldComponent, new Stat({ current: 100, max: 100, recharge: 0 }));
+        world.entities.set('undocking', undocking);
+        world.step();
+
+        // Shield projects to 25 and clears its latch immediately; Armor stays armed.
+        expect(undocking.components.get(ShieldComponent)!.current).toBe(25);
+        expect(authority.pendingShieldProjection).toBeFalse();
+        expect(authority.pendingArmorProjection).toBeTrue();
+
+        // Tick 2: Live combat damages shields from 25 -> 12 while ArmorComponent is STILL missing.
+        undocking.components.get(ShieldComponent)!.current = 12;
+        world.step();
+        expect(undocking.components.get(ShieldComponent)!.current).toBe(12);
+        expect(authority.shield).toBe(12);
+        expect(authority.pendingArmorProjection).toBeTrue();
+
+        // Tick 3: Delayed ArmorComponent attaches at 100; capture() projects armor=35 BEFORE reading
+        // and does NOT revert live shield damage (12).
+        undocking.components.set(ArmorComponent, new Stat({ current: 100, max: 100, recharge: 0 }));
+        world.step();
+
+        expect(undocking.components.get(ShieldComponent)!.current).toBe(12);
+        expect(undocking.components.get(ArmorComponent)!.current).toBe(35);
+        expect(authority.pendingShieldProjection).toBeFalse();
+        expect(authority.pendingArmorProjection).toBeFalse();
+        expect(authority.shield).toBe(12);
+        expect(authority.armor).toBe(35);
+    });
+
+    it('preserves partial landed repair through ShipPlugin async providers + InitializeCombatResourcesSystem + PersistPlayerStateSystem', async () => {
+        const { world, store } = setup();
+        const data = new MockGameData();
+        data.data.Ship.map.set('nova:128', {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            fuelCapacity: 300,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, shield: 100, armor: 100, ionization: 100 },
+        });
+        Object.assign(store, {
+            get: async () => ({ ...createInitialPlayerState(), fuel: 300 }),
+            saveCombatResources: jasmine.createSpy('saveCombatResources'),
+        });
+        world.resources.set(GameDataResource, data);
+        await world.addPlugin(ShipPlugin);
+        world.addSystem(InitializeCombatResourcesSystem);
+        world.addSystem(PersistPlayerStateSystem);
+
+        world.step();
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+        const first = world.entities.get('player')!;
+        const authority = first.components.get(CombatAuthorityComponent)!;
+
+        // Early undock leaves partial health 25 shield / 35 armor on authority.
+        authority.shield = 25;
+        authority.armor = 35;
+        authority.armPendingHealthProjection();
+        world.entities.delete('player');
+
+        // Re-enter world with ShipComponent + OutfitsStateComponent only (no Shield/Armor yet);
+        // ShipPlugin async providers will synthesize full-health ShieldComponent & ArmorComponent later.
+        const undocking = new Entity()
+            .addComponent(MultiplayerData, { owner: 'peer' })
+            .addComponent(PlayerStateComponent, createInitialPlayerState())
+            .addComponent(ShipComponent, { id: 'nova:128' })
+            .addComponent(OutfitsStateComponent, new Map());
+        world.entities.set('undocking', undocking);
+
+        for (let step = 0; step < 5; step++) {
+            world.step();
+            await world.resources.get(AsyncSystemResource)?.done;
+        }
+        world.step();
+
+        expect(undocking.components.get(ShieldComponent)?.current).toBe(25);
+        expect(undocking.components.get(ArmorComponent)?.current).toBe(35);
+        expect(authority.shield).toBe(25);
+        expect(authority.armor).toBe(35);
     });
 });
 

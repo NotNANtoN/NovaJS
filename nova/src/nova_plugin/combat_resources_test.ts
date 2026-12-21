@@ -17,6 +17,14 @@ import { CombatAuthority, CombatAuthorityComponent, CombatLedger, bindCombatOwne
     copyCombatResources, mergeCombatPlayerState, mergeCombatOutfits, withCost, fetchCombatShop, combatShopTransaction,
     grantedShipChange, noteServerMissionBits, noteServerStellarChanges, requestShipGrant } from './combat_resources';
 import { getDefaultMissionData } from 'novadatainterface/MissionData';
+import {
+    ArmorComponent,
+    computeLandedRepairedHealth,
+    IonizationComponent,
+    LANDED_REPAIR_RATE_PER_SEC,
+    ShieldComponent,
+} from './health_plugin';
+import { Stat } from './stat';
 
 function deferred<T>() {
     let resolve!: (value: T) => void;
@@ -578,5 +586,269 @@ describe('authoritative combat resources', () => {
         expect(protectedEntity.components.get(PlayerStateComponent)!.fuel).toBe(150);
         expect(protectedEntity.components.get(PlayerStateComponent)!.shipId).toBe('nova:128');
         expect(protectedEntity.components.get(OutfitsStateComponent)!.get('ammo')?.count).toBe(3);
+    });
+
+    describe('gradual landed healing', () => {
+        it('repairs shield and armor at 25%/s and clears ionization at 50%/s via computeLandedRepairedHealth', () => {
+            expect(LANDED_REPAIR_RATE_PER_SEC).toBe(0.25);
+
+            const after1s = computeLandedRepairedHealth({
+                shield: 0,
+                maxShield: 100,
+                armor: 10,
+                maxArmor: 100,
+                ionization: 100,
+                maxIonization: 100,
+                elapsedSec: 1,
+            });
+            expect(after1s.shield).toBeCloseTo(25, 6);
+            expect(after1s.armor).toBeCloseTo(35, 6);
+            expect(after1s.ionization).toBeCloseTo(50, 6);
+            expect(after1s.complete).toBeFalse();
+
+            const after2sFromHalf = computeLandedRepairedHealth({
+                shield: 50,
+                maxShield: 100,
+                armor: 50,
+                maxArmor: 100,
+                ionization: 100,
+                maxIonization: 100,
+                elapsedSec: 2,
+            });
+            expect(after2sFromHalf.shield).toBe(100);
+            expect(after2sFromHalf.armor).toBe(100);
+            expect(after2sFromHalf.ionization).toBe(0);
+            expect(after2sFromHalf.complete).toBeTrue();
+
+            const after4sFromEmpty = computeLandedRepairedHealth({
+                shield: 0,
+                maxShield: 100,
+                armor: 0,
+                maxArmor: 100,
+                ionization: 0,
+                elapsedSec: 4,
+            });
+            expect(after4sFromEmpty.shield).toBe(100);
+            expect(after4sFromEmpty.armor).toBe(100);
+            expect(after4sFromEmpty.complete).toBeTrue();
+        });
+
+        it('enforces partial landed repair on early undock and full repair after 4s server-authoritatively', async () => {
+            const { ledger, authority, entity, gameData } = await setup();
+            gameData.data.Ship.map.set('nova:128', {
+                ...getDefaultShipData(),
+                id: 'nova:128',
+                fuelCapacity: 300,
+                cost: 1000,
+                outfits: { ammo: 3 },
+                physics: { ...getDefaultShipData().physics, shield: 100, armor: 100, ionization: 100 },
+            });
+            entity.components.set(ShieldComponent, new Stat({ current: 0, max: 100, recharge: 0 }));
+            entity.components.set(ArmorComponent, new Stat({ current: 10, max: 100, recharge: 0 }));
+            entity.components.set(IonizationComponent, new Stat({ current: 80, max: 100, recharge: 0 }));
+            authority.capture(entity);
+
+            const state = entity.components.get(PlayerStateComponent)!;
+            let fakeNow = 100_000;
+            spyOn(Date, 'now').and.callFake(() => fakeNow);
+
+            const openReceipt = await ledger.transact('pilot', {
+                action: 'open',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+            });
+            expect(authority.shield).toBe(0);
+            expect(authority.armor).toBe(10);
+            expect(authority.ionization).toBe(80);
+            expect(authority.landedAt).toBe(100_000);
+            expect(openReceipt.repairedHealth).toEqual({ shield: 0, armor: 10, ionization: 80 });
+
+            // Early undock after 1s -> 25 shield, 35 armor, 30 ionization (partial!)
+            fakeNow = 101_000;
+            const earlyClose = await ledger.transact('pilot', {
+                action: 'close',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+            });
+            expect(earlyClose.repairedHealth?.complete).toBeFalse();
+            expect(earlyClose.repairedHealth?.shield).toBeCloseTo(25, 6);
+            expect(earlyClose.repairedHealth?.armor).toBeCloseTo(35, 6);
+            expect(earlyClose.repairedHealth?.ionization).toBeCloseTo(30, 6);
+            expect(authority.landedAt).toBeUndefined();
+            expect(authority.shield).toBeCloseTo(25, 6);
+            expect(authority.armor).toBeCloseTo(35, 6);
+            expect(authority.ionization).toBeCloseTo(30, 6);
+
+            // Spoofed client entity re-entering space at full health is clamped by server projection!
+            const spoofedEntity = new Entity()
+                .addComponent(PlayerStateComponent, createInitialPlayerState())
+                .addComponent(ShieldComponent, new Stat({ current: 100, max: 100, recharge: 0 }))
+                .addComponent(ArmorComponent, new Stat({ current: 100, max: 100, recharge: 0 }))
+                .addComponent(IonizationComponent, new Stat({ current: 0, max: 100, recharge: 0 }));
+            authority.project(spoofedEntity);
+            expect(spoofedEntity.components.get(ShieldComponent)!.current).toBeCloseTo(25, 6);
+            expect(spoofedEntity.components.get(ArmorComponent)!.current).toBeCloseTo(35, 6);
+            expect(spoofedEntity.components.get(IonizationComponent)!.current).toBeCloseTo(30, 6);
+
+            // Land again and wait 4s -> full repair!
+            fakeNow = 110_000;
+            await ledger.transact('pilot', {
+                action: 'open',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+            });
+            fakeNow = 114_000;
+            const fullClose = await ledger.transact('pilot', {
+                action: 'close',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+            });
+            expect(fullClose.repairedHealth).toEqual({
+                shield: 100,
+                armor: 100,
+                ionization: 0,
+                complete: true,
+            });
+            expect(authority.shield).toBeUndefined();
+            expect(authority.armor).toBeUndefined();
+            expect(authority.ionization).toBeUndefined();
+        });
+
+        it('restores full health immediately when purchasing a new hull while landed', async () => {
+            const { ledger, authority, entity, gameData } = await setup();
+            gameData.data.Ship.map.set('nova:128', {
+                ...getDefaultShipData(),
+                id: 'nova:128',
+                fuelCapacity: 300,
+                cost: 1000,
+                outfits: { ammo: 3 },
+                physics: { ...getDefaultShipData().physics, shield: 100, armor: 100, ionization: 100 },
+            });
+            entity.components.set(ShieldComponent, new Stat({ current: 5, max: 100, recharge: 0 }));
+            entity.components.set(ArmorComponent, new Stat({ current: 5, max: 100, recharge: 0 }));
+            authority.capture(entity);
+
+            const state = entity.components.get(PlayerStateComponent)!;
+            await ledger.transact('pilot', {
+                action: 'open',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+            });
+            await ledger.transact('pilot', {
+                action: 'ship',
+                planet: 'port',
+                item: 'upgrade',
+                state,
+                revision: authority.balance.revision,
+            });
+            expect(authority.landedHullReplaced).toBeTrue();
+            expect(authority.shield).toBeUndefined();
+            expect(authority.armor).toBeUndefined();
+
+            const closeReceipt = await ledger.transact('pilot', {
+                action: 'close',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+            });
+            expect(closeReceipt.repairedHealth).toBeUndefined();
+            expect(authority.shield).toBeUndefined();
+            expect(authority.armor).toBeUndefined();
+        });
+
+        it('bounds close repair rate & final health by Math.min(landedMax, currentValidatedCap) and clamps forged outfits', async () => {
+            const { ledger, authority, entity, gameData } = await setup();
+            gameData.data.Ship.map.set('nova:128', {
+                ...getDefaultShipData(),
+                id: 'nova:128',
+                fuelCapacity: 300,
+                cost: 1000,
+                cargoCapacity: 10,
+                outfits: { ammo: 3 },
+                physics: {
+                    ...getDefaultShipData().physics,
+                    shield: 100,
+                    armor: 100,
+                    ionization: 100,
+                    freeMass: 10,
+                    freeCargo: 10,
+                },
+            });
+            gameData.data.Outfit.map.set('shield_buffer', {
+                ...getDefaultOutfitData(),
+                id: 'shield_buffer',
+                max: 4,
+                physics: { freeMass: 5, shield: 100 },
+            });
+            // Forged 99999x Shield Buffer on a hull with 10 freeMass and max=4 can at most fit 2 (10 / 5 = 2 -> +200 shield)
+            const hull = await gameData.data.Ship.get('nova:128');
+            const clampedCaps = await ledger.loadHealthCaps(hull, [['shield_buffer', 99_999]]);
+            expect(clampedCaps.shield).toBe(300);
+
+            // Sell-to-heal prevention: ship landed with Shield Buffer (max 200) at 10/200 shield,
+            // sold Shield Buffer while landed (current validated cap drops to 100), and undocked after 1s.
+            // Repair rate must use Math.min(200, 100) = 100 (+25/s -> 35 shield), NOT 200 (+50/s -> 60 shield).
+            entity.components.set(ShieldComponent, new Stat({ current: 10, max: 200, recharge: 0 }));
+            entity.components.set(ArmorComponent, new Stat({ current: 10, max: 100, recharge: 0 }));
+            authority.capture(entity);
+
+            const state = entity.components.get(PlayerStateComponent)!;
+            let fakeNow = 200_000;
+            spyOn(Date, 'now').and.callFake(() => fakeNow);
+
+            await ledger.transact('pilot', {
+                action: 'open',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+                outfits: [['shield_buffer', 1]],
+            });
+            expect(authority.landedMaxShield).toBe(200);
+
+            fakeNow = 201_000;
+            const sellClose = await ledger.transact('pilot', {
+                action: 'close',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+                outfits: [],
+            });
+            expect(sellClose.repairedHealth?.complete).toBeFalse();
+            expect(sellClose.repairedHealth?.shield).toBeCloseTo(35, 6);
+            expect(sellClose.repairedHealth?.armor).toBeCloseTo(35, 6);
+            expect(authority.shield).toBeCloseTo(35, 6);
+
+            // Buying a Shield Buffer while landed (landed at 10/100 -> buys 1x Shield Buffer -> cap 200):
+            // repair rate stays bounded by Math.min(landedMax=100, currentCap=200) = 100 (+25/s -> 35 shield after 1s).
+            authority.project(entity);
+            entity.components.set(ShieldComponent, new Stat({ current: 10, max: 100, recharge: 0 }));
+            entity.components.set(ArmorComponent, new Stat({ current: 10, max: 100, recharge: 0 }));
+            authority.clearPendingHealthProjection();
+            authority.capture(entity);
+            fakeNow = 210_000;
+            await ledger.transact('pilot', {
+                action: 'open',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+                outfits: [],
+            });
+            fakeNow = 211_000;
+            const buyClose = await ledger.transact('pilot', {
+                action: 'close',
+                planet: 'port',
+                state,
+                revision: authority.balance.revision,
+                outfits: [['shield_buffer', 1]],
+            });
+            expect(buyClose.repairedHealth?.complete).toBeFalse();
+            expect(buyClose.repairedHealth?.shield).toBeCloseTo(35, 6);
+            expect(authority.pendingShieldProjection).toBeTrue();
+        });
     });
 });
