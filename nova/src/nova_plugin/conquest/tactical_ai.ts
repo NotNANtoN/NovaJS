@@ -251,8 +251,9 @@ function countOwnedConquestOutfits(botState: ConquestBotState): number {
     const owned = botState.ownedOutfits;
     if (!owned) return 0;
     let total = 0;
-    for (const count of Object.values(owned)) {
-        if (count > 0) total += count;
+    for (const key in owned) {
+        const count = owned[key];
+        if (count !== undefined && count > 0) total += count;
     }
     return total;
 }

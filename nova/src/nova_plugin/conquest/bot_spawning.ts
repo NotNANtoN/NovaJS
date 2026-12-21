@@ -297,6 +297,7 @@ export function applyConquestBotHullAndOutfitsSync(
                 pendingOutfitWarmGen.get(entity) !== gen
                 || entity.components.has(DestructionStartedComponent)
                 || entity.components.get(ShipComponent)?.id !== shipData.id
+                || !missingOutfitIds.some(id => Boolean(gameData.data.Outfit.getCached?.(id)))
             ) {
                 return;
             }
