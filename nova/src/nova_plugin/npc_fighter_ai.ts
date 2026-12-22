@@ -704,7 +704,7 @@ export const FollowAI = new System({
                 SCRATCH_OBS_INPUT.projCount = pCount;
 
                 buildDogfightObservation(SCRATCH_OBS_INPUT, SCRATCH_DOGFIGHT_OBS);
-                if (evalDogfightPolicy(SCRATCH_DOGFIGHT_OBS, cache.actions)) {
+                if (evalDogfightPolicy(SCRATCH_DOGFIGHT_OBS, cache.actions, undefined, cache.gruHidden)) {
                     cache.disengageSignal = cache.actions[5]!;
                     cache.lastEvalMs = cache.lastEvalMs === -Infinity
                         ? nowMs - staggerOffset

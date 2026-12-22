@@ -630,6 +630,8 @@ def main() -> None:
     ap.add_argument("--league-every", type=int, default=18)
     ap.add_argument("--seed", type=int, default=3036)
     ap.add_argument("--resume", type=str, default="")
+    ap.add_argument("--sym-coef", type=float, default=0.20)
+    ap.add_argument("--retail-only", action="store_true", help="Train 100% on real retail EV Nova ships/weapons/SAT hitboxes")
     ap.add_argument("--out-weights", type=str, default=str(WEIGHTS_OUT))
     args = ap.parse_args()
 
@@ -676,13 +678,20 @@ def main() -> None:
     if args.resume and os.path.exists(args.resume):
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model"])
-        if "optimizer" in ckpt:
-            optimizer.load_state_dict(ckpt["optimizer"])
-        start_update = ckpt.get("update", 0) + 1
-        best_score = ckpt.get("best_score", -1.0)
-        print(f"[Resume] Loaded {args.resume} @ upd={start_update-1} best_score={best_score:.3f}", flush=True)
+        if args.retail_only:
+            # Fine-tune fresh on real retail with healthy exploration & cosine decay!
+            start_update = 1
+            best_score = -1.0
+            with torch.no_grad():
+                model.turn_log_std.fill_(-1.10)  # std = 0.33
+        else:
+            if "optimizer" in ckpt:
+                optimizer.load_state_dict(ckpt["optimizer"])
+            start_update = ckpt.get("update", 0) + 1
+            best_score = ckpt.get("best_score", -1.0)
+        print(f"[Resume] Loaded {args.resume} @ upd={start_update-1} best_score={best_score:.3f} retail_only={args.retail_only}", flush=True)
 
-    pool = VecRealDogfightPool(args.workers, args.envs_per_worker, stage=1, seed=args.seed, flags=0)
+    pool = VecRealDogfightPool(args.workers, args.envs_per_worker, stage=1, seed=args.seed, flags=(1 if args.retail_only else 0))
     obs = pool.get_obs()
 
     obs_buf = np.zeros((T, N, OBS_DIM), dtype=np.float32)
@@ -704,7 +713,19 @@ def main() -> None:
         for upd in range(start_update, total_updates + 1):
             frac = upd / total_updates
 
-            if frac < 0.22 and current_phase != 1:
+            if args.retail_only:
+                if current_phase != 9:
+                    current_phase = 9
+                    pool.push_league_slot(1, model.flat_actor_weights())
+                    specs = []
+                    for wi in range(args.workers):
+                        if wi % 2 == 0:
+                            specs.append((2, 0.25, 0.35, 0.40))  # 1v1 Retail (#33Heur + Kiter/Sniper/Orbit + v3/v3.5 League!)
+                        else:
+                            specs.append((3, 0.25, 0.35, 0.40))  # 4-FFA Retail
+                    pool.set_mixed_stages(specs)
+                    print(f"[Curriculum v3.5 REAL-RETAIL] @ upd {upd}: 50% 1v1 + 50% 4-FFA (25% #33Heur, 35% Kiter/Sniper/Orbit, 40% League w/ v3 Champ in Slot 0) sym={args.sym_coef}", flush=True)
+            elif frac < 0.22 and current_phase != 1:
                 current_phase = 1
                 # Immediately include 20% v2 Champion (slot 0) from Phase 1!
                 pool.set_stage_all(1, 0.45, 0.35, 0.20)
@@ -824,7 +845,7 @@ def main() -> None:
                         + F.mse_loss(torch.sigmoid(logits_mir[:, 1:]), torch.sigmoid(logits_orig[:, 1:]))
                     )
 
-                    loss = pg_loss + 0.5 * vf_loss - ent_coef * ent_loss + 0.30 * dis_loss + 0.20 * sym_loss
+                    loss = pg_loss + 0.5 * vf_loss - ent_coef * ent_loss + 0.30 * dis_loss + args.sym_coef * sym_loss
                     optimizer.zero_grad()
                     loss.backward()
                     nn.utils.clip_grad_norm_(model.parameters(), 0.5)

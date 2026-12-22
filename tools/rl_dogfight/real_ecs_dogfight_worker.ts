@@ -156,7 +156,7 @@ function clamp(v: number, lo: number, hi: number): number {
     return v < lo ? lo : v > hi ? hi : v;
 }
 
-type OpponentKind = 'heuristic' | 'kiter' | 'league';
+type OpponentKind = 'heuristic' | 'kiter' | 'sniper' | 'orbit' | 'league';
 
 interface EnemyController {
     uuid: string;
@@ -227,6 +227,124 @@ function computeKiterAction(
     outAct[2] = 0;
     outAct[3] = (dist <= primRange * 1.02 && (!hasForward || leadAbs < 0.24)) ? 1 : 0;
     outAct[4] = (dist <= 1_100 && Math.abs(Math.atan2(dirX, dirY)) < 0.9) ? 1 : 0;
+    outAct[5] = 0;
+}
+
+/**
+ * Human-style Boom-and-Zoom Sniper: opens distance while reloading or being aimed at,
+ * then whips back onto lead bearing at standoff range to dump high-accuracy bursts!
+ */
+function computeSniperAction(
+    obs: Float32Array,
+    stepCount: number,
+    ctrl: EnemyController,
+    outAct: Float32Array,
+): void {
+    const dirX = obs[16]!;
+    const dirY = obs[17]!;
+    const dist = obs[18]! * 1_200;
+    const leadX = obs[21]!;
+    const leadY = obs[22]!;
+    const primReady = obs[6]! > 0.5;
+    const hasForward = obs[11]! > 0.5;
+    const primRange = Math.max(420, obs[14]! * 1_200);
+    const starDirX = obs[49]!;
+    const starDirY = obs[50]!;
+    const starDanger = obs[51]!;
+    const perimDanger = obs[52]!;
+    const oppAiming = obs[57]!;
+
+    if (stepCount >= ctrl.strafeFlipTick) {
+        ctrl.strafeSign = -ctrl.strafeSign;
+        ctrl.strafeFlipTick = stepCount + 28 + (stepCount % 19);
+    }
+
+    let desiredErr = Math.atan2(leadX, leadY);
+    const leadAbs = Math.abs(desiredErr);
+    let wantThrust = 1;
+    let wantBrake = 0;
+
+    if (starDanger > 0.42) {
+        desiredErr = Math.atan2(-starDirX, -starDirY);
+    } else if (perimDanger > 0.42) {
+        desiredErr = Math.atan2(starDirX, starDirY);
+    } else if (obs[38]! > 0.50 || (oppAiming > 0.72 && dist < primRange * 0.75)) {
+        // Snap perpendicular/away when opponent gets a clean bead or bullet is incoming
+        desiredErr = Math.atan2(-dirX, -dirY) + ctrl.strafeSign * 0.55;
+    } else if (dist < primRange * 0.48 && !primReady) {
+        // Boost out after firing a volley so opponent never trades freely close up
+        desiredErr = Math.atan2(-dirX, -dirY) + ctrl.strafeSign * 0.35;
+    } else if (dist > primRange * 0.90) {
+        // Close rapidly on lead vector
+        desiredErr = Math.atan2(leadX, leadY);
+    } else if (hasForward && leadAbs < 0.25 && oppAiming < 0.4) {
+        // Hold steady bead & retro-brake slightly for tight accuracy
+        wantThrust = 0.25;
+        wantBrake = dist < primRange * 0.55 ? 1 : 0;
+    }
+
+    if (desiredErr > Math.PI) desiredErr -= 2 * Math.PI;
+    if (desiredErr < -Math.PI) desiredErr += 2 * Math.PI;
+
+    outAct[0] = clamp(desiredErr / 0.13, -1, 1);
+    outAct[1] = wantThrust > 0.5 && Math.abs(desiredErr) < 1.2 ? 1 : 0;
+    outAct[2] = wantBrake;
+    outAct[3] = (dist <= primRange * 1.05 && (!hasForward || leadAbs < 0.22)) ? 1 : 0;
+    outAct[4] = (dist <= 1_150 && Math.abs(Math.atan2(dirX, dirY)) < 0.85) ? 1 : 0;
+    outAct[5] = 0;
+}
+
+/**
+ * Human-style Tight Orbital Broadsider: circles aggressively perpendicular to the target
+ * to out-turn forward guns while melting them with turrets/beams/missiles!
+ */
+function computeOrbitAction(
+    obs: Float32Array,
+    stepCount: number,
+    ctrl: EnemyController,
+    outAct: Float32Array,
+): void {
+    const dirX = obs[16]!;
+    const dirY = obs[17]!;
+    const dist = obs[18]! * 1_200;
+    const leadX = obs[21]!;
+    const leadY = obs[22]!;
+    const hasForward = obs[11]! > 0.5;
+    const hasTurret = obs[12]! > 0.5;
+    const primRange = Math.max(300, obs[14]! * 1_200);
+    const starDirX = obs[49]!;
+    const starDirY = obs[50]!;
+    const starDanger = obs[51]!;
+    const perimDanger = obs[52]!;
+
+    if (stepCount >= ctrl.strafeFlipTick) {
+        ctrl.strafeSign = -ctrl.strafeSign;
+        ctrl.strafeFlipTick = stepCount + 36 + (stepCount % 23);
+    }
+
+    const desiredOrbitDist = hasTurret ? Math.min(360, primRange * 0.55) : Math.min(440, primRange * 0.65);
+    const radialBias = clamp((dist - desiredOrbitDist) / 280, -0.55, 0.55);
+    let desiredErr = Math.atan2(dirX, dirY) + ctrl.strafeSign * (Math.PI * 0.48 - radialBias);
+
+    if (starDanger > 0.42) {
+        desiredErr = Math.atan2(-starDirX, -starDirY);
+    } else if (perimDanger > 0.42) {
+        desiredErr = Math.atan2(starDirX, starDirY);
+    } else if (obs[38]! > 0.62) {
+        const px = obs[34]!;
+        const side = px >= 0 ? -1 : 1;
+        desiredErr = Math.atan2(-obs[37]! * side, obs[36]! * side);
+    }
+
+    if (desiredErr > Math.PI) desiredErr -= 2 * Math.PI;
+    if (desiredErr < -Math.PI) desiredErr += 2 * Math.PI;
+
+    const leadAbs = Math.abs(Math.atan2(leadX, leadY));
+    outAct[0] = clamp(desiredErr / 0.14, -1, 1);
+    outAct[1] = 1;
+    outAct[2] = 0;
+    outAct[3] = (dist <= primRange * 1.02 && (hasTurret || !hasForward || leadAbs < 0.28)) ? 1 : 0;
+    outAct[4] = (dist <= 1_050 && Math.abs(Math.atan2(dirX, dirY)) < 1.1) ? 1 : 0;
     outAct[5] = 0;
 }
 
@@ -557,7 +675,8 @@ export class PersistentRealEcsDogfightEnv {
                     kind = 'league';
                     slot = Math.floor(this.rng() * leagueCount);
                 } else if (roll < this.leagueProb + this.kiterProb) {
-                    kind = 'kiter';
+                    const sub = this.rng();
+                    kind = sub < 0.45 ? 'kiter' : (sub < 0.72 ? 'sniper' : 'orbit');
                 } else {
                     kind = 'heuristic';
                 }
@@ -857,6 +976,10 @@ export class PersistentRealEcsDogfightEnv {
                 this.getObservationFor(ctrl.uuid, SCRATCH_ENEMY_OBS);
                 if (ctrl.kind === 'league' && ctrl.leagueSlot >= 0 && leaguePolicies[ctrl.leagueSlot]) {
                     evalDogfightPolicy(SCRATCH_ENEMY_OBS, SCRATCH_ENEMY_ACT, leaguePolicies[ctrl.leagueSlot]);
+                } else if (ctrl.kind === 'sniper') {
+                    computeSniperAction(SCRATCH_ENEMY_OBS, this.stepCount, ctrl, SCRATCH_ENEMY_ACT);
+                } else if (ctrl.kind === 'orbit') {
+                    computeOrbitAction(SCRATCH_ENEMY_OBS, this.stepCount, ctrl, SCRATCH_ENEMY_ACT);
                 } else {
                     computeKiterAction(SCRATCH_ENEMY_OBS, this.stepCount, ctrl, SCRATCH_ENEMY_ACT);
                 }
@@ -933,11 +1056,11 @@ export class PersistentRealEcsDogfightEnv {
             reward -= 0.002 * Math.min(3, this.missedShotsThisStep);
         }
 
-        // Solar corona & outer perimeter hazard discipline (balanced so it never drowns combat!)
+        // Solar corona & outer perimeter hazard discipline (hardened for #32 strict guardian perimeter!)
         if (selfAlive && selfMov) {
             const rOrig = Math.hypot(selfMov.position.x, selfMov.position.y);
             if (rOrig < MEGA_STAR_CORONA_RADIUS || rOrig > MEGA_SAFE_RADIUS) {
-                reward -= 0.055;
+                reward -= 0.14;
             } else {
                 const starD = clamp((950 - rOrig) / (950 - MEGA_STAR_CORONA_RADIUS), 0, 1);
                 const perimD = clamp((rOrig - 3_400) / (MEGA_SAFE_RADIUS - 3_400), 0, 1);
@@ -947,11 +1070,11 @@ export class PersistentRealEcsDogfightEnv {
                     const fwdX = Math.sin(selfMov.rotation.angle);
                     const fwdY = -Math.cos(selfMov.rotation.angle);
                     const dotStar = fwdX * toStarX + fwdY * toStarY;
-                    if (starD > 0.35 && dotStar > 0.15) {
-                        reward -= 0.022 * starD * dotStar;
+                    if (starD > 0.30 && dotStar > 0.10) {
+                        reward -= 0.045 * starD * dotStar;
                     }
-                    if (perimD > 0.35 && -dotStar > 0.15) {
-                        reward -= 0.022 * perimD * (-dotStar);
+                    if (perimD > 0.30 && -dotStar > 0.10) {
+                        reward -= 0.045 * perimD * (-dotStar);
                     }
                 }
             }
@@ -1045,9 +1168,10 @@ function decodeLeagueWeights(buf: Float32Array): DogfightMlpRuntime {
 // so v3 trains directly to beat v2 alongside #33 FollowAI and AceKiter!
 function preloadChampionIntoSlot0(): void {
     try {
+        const v3Snap = path.join(process.cwd(), 'tools/rl_dogfight/checkpoints/v3_champion_dogfight.json');
         const v2Snap = path.join(process.cwd(), 'tools/rl_dogfight/checkpoints/v2_champion_dogfight.json');
         const fallback = path.join(process.cwd(), 'nova/src/nova_plugin/conquest/dogfight_mlp_weights.json');
-        const p = fs.existsSync(v2Snap) ? v2Snap : fallback;
+        const p = fs.existsSync(v3Snap) ? v3Snap : (fs.existsSync(v2Snap) ? v2Snap : fallback);
         if (fs.existsSync(p)) {
             const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as DogfightMlpWeightsJson;
             const loaded = loadDogfightWeights(raw);

@@ -285,24 +285,26 @@ async function runOneMatch(
 
     const deathCounts = new Map<string, number>();
     const killCounts = new Map<string, number>();
-    sim.world.addSystem(new System({
-        name: 'MacroWorkerDeathTracker',
-        events: [DeathEvent],
-        args: [UUID, Optional(ShipComponent), Optional(ConquestBotComponent), Optional(LastAttackerComponent)] as const,
-        step(_uid, ship, bot, lastAttacker) {
-            if (!ship) return;
-            if (bot) {
-                deathCounts.set(bot.botId, (deathCounts.get(bot.botId) ?? 0) + 1);
-            }
-            if (lastAttacker) {
-                const killerEnt = sim.world.entities.get(lastAttacker);
-                const killerBot = killerEnt?.components.get(ConquestBotComponent);
-                if (killerBot) {
-                    killCounts.set(killerBot.botId, (killCounts.get(killerBot.botId) ?? 0) + 1);
+    for (const [sysId, w] of sim.worlds) {
+        w.addSystem(new System({
+            name: `MacroWorkerDeathTracker_${sysId}`,
+            events: [DeathEvent],
+            args: [UUID, Optional(ShipComponent), Optional(ConquestBotComponent), Optional(LastAttackerComponent)] as const,
+            step(_uid, ship, bot, lastAttacker) {
+                if (!ship) return;
+                if (bot) {
+                    deathCounts.set(bot.botId, (deathCounts.get(bot.botId) ?? 0) + 1);
                 }
-            }
-        },
-    }));
+                if (lastAttacker) {
+                    const killerEnt = w.entities.get(lastAttacker);
+                    const killerBot = killerEnt?.components.get(ConquestBotComponent);
+                    if (killerBot) {
+                        killCounts.set(killerBot.botId, (killCounts.get(killerBot.botId) ?? 0) + 1);
+                    }
+                }
+            },
+        }));
+    }
 
     const computeBotWorth = (botId: string): { worth: number; tier: number; outfits: number; deaths: number; kills: number } => {
         const rb = sim.matchController.getRosterBot(botId);

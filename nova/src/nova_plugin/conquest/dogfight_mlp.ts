@@ -40,6 +40,7 @@ export const DOGFIGHT_V2_H2 = 48;
 
 export const DOGFIGHT_OBS_DIM = 68;
 export const DOGFIGHT_RES_H = 64;
+export const DOGFIGHT_GRU_H = 16;
 export const DOGFIGHT_ACT_DIM = 6;
 
 // Legacy alias exports kept for tests & tools
@@ -49,17 +50,21 @@ export const DOGFIGHT_HIDDEN2 = DOGFIGHT_V2_H2;
 export interface DogfightMlpWeightsJson {
     version: number;
     trained: boolean;
-    arch?: 'mlp_tanh' | 'res_silu_rmsnorm';
+    arch?: 'mlp_tanh' | 'res_silu_rmsnorm' | 'res_gru_silu';
     obsDim: number;
     hidden1: number;
     hidden2: number;
     hidden3?: number;
+    gruDim?: number;
     actDim: number;
     scaleW1?: number;
     scaleW2?: number;
     scaleW3?: number;
     scaleW4?: number;
     scaleWskip?: number;
+    scaleWgi?: number;
+    scaleWgh?: number;
+    scaleWg?: number;
     w1: number[] | string;
     b1: number[];
     w2: number[] | string;
@@ -69,16 +74,22 @@ export interface DogfightMlpWeightsJson {
     w4?: number[] | string;
     b4?: number[];
     wSkip?: number[] | string;
+    wGi?: number[] | string;
+    bGi?: number[];
+    wGh?: number[] | string;
+    bGh?: number[];
+    wG?: number[] | string;
     meta?: Record<string, unknown>;
 }
 
 export interface DogfightMlpRuntime {
     readonly version: number;
-    readonly arch: 'mlp_tanh' | 'res_silu_rmsnorm';
+    readonly arch: 'mlp_tanh' | 'res_silu_rmsnorm' | 'res_gru_silu';
     readonly trained: boolean;
     readonly obsDim: number;
     readonly h1: number;
     readonly h2: number;
+    readonly gruDim?: number;
     readonly actDim: number;
     readonly w1: Float32Array;
     readonly b1: Float32Array;
@@ -89,6 +100,11 @@ export interface DogfightMlpRuntime {
     readonly w4?: Float32Array;
     readonly b4?: Float32Array;
     readonly wSkip?: Float32Array;
+    readonly wGi?: Float32Array;
+    readonly bGi?: Float32Array;
+    readonly wGh?: Float32Array;
+    readonly bGh?: Float32Array;
+    readonly wG?: Float32Array;
 }
 
 const B64_LUT = new Int16Array(128).fill(-1);
@@ -146,6 +162,54 @@ export function loadDogfightWeights(
     if (!json || !json.trained || json.actDim !== DOGFIGHT_ACT_DIM) {
         return undefined;
     }
+    // v4 Residual + 16-unit Recurrent GRU + RMSNorm + SiLU + LinearSkip
+    if (
+        json.arch === 'res_gru_silu'
+        && json.obsDim === DOGFIGHT_OBS_DIM
+        && json.hidden1 === DOGFIGHT_RES_H
+        && json.hidden2 === DOGFIGHT_RES_H
+        && (json.gruDim ?? DOGFIGHT_GRU_H) === DOGFIGHT_GRU_H
+        && weightLen(json.w1) === DOGFIGHT_RES_H * DOGFIGHT_OBS_DIM
+        && json.b1.length === DOGFIGHT_RES_H
+        && weightLen(json.w2) === DOGFIGHT_RES_H * DOGFIGHT_RES_H
+        && json.b2.length === DOGFIGHT_RES_H
+        && weightLen(json.w3) === DOGFIGHT_RES_H * DOGFIGHT_RES_H
+        && json.b3.length === DOGFIGHT_RES_H
+        && json.w4 && weightLen(json.w4) === DOGFIGHT_ACT_DIM * DOGFIGHT_RES_H
+        && json.b4 && json.b4.length === DOGFIGHT_ACT_DIM
+        && json.wSkip && weightLen(json.wSkip) === DOGFIGHT_ACT_DIM * DOGFIGHT_OBS_DIM
+        && json.wGi && weightLen(json.wGi) === (3 * DOGFIGHT_GRU_H) * DOGFIGHT_RES_H
+        && json.bGi && json.bGi.length === 3 * DOGFIGHT_GRU_H
+        && json.wGh && weightLen(json.wGh) === (3 * DOGFIGHT_GRU_H) * DOGFIGHT_GRU_H
+        && json.bGh && json.bGh.length === 3 * DOGFIGHT_GRU_H
+        && json.wG && weightLen(json.wG) === DOGFIGHT_RES_H * DOGFIGHT_GRU_H
+    ) {
+        return {
+            version: json.version || 4,
+            arch: 'res_gru_silu',
+            trained: true,
+            obsDim: DOGFIGHT_OBS_DIM,
+            h1: DOGFIGHT_RES_H,
+            h2: DOGFIGHT_RES_H,
+            gruDim: DOGFIGHT_GRU_H,
+            actDim: DOGFIGHT_ACT_DIM,
+            w1: decodeWeightArray(json.w1, json.scaleW1),
+            b1: decodeWeightArray(json.b1),
+            w2: decodeWeightArray(json.w2, json.scaleW2),
+            b2: decodeWeightArray(json.b2),
+            w3: decodeWeightArray(json.w3, json.scaleW3),
+            b3: decodeWeightArray(json.b3),
+            w4: decodeWeightArray(json.w4, json.scaleW4),
+            b4: decodeWeightArray(json.b4),
+            wSkip: decodeWeightArray(json.wSkip, json.scaleWskip),
+            wGi: decodeWeightArray(json.wGi, json.scaleWgi),
+            bGi: decodeWeightArray(json.bGi),
+            wGh: decodeWeightArray(json.wGh, json.scaleWgh),
+            bGh: decodeWeightArray(json.bGh),
+            wG: decodeWeightArray(json.wG, json.scaleWg),
+        };
+    }
+
     // v3 Residual + RMSNorm + SiLU + LinearSkip
     if (
         json.arch === 'res_silu_rmsnorm'
@@ -233,6 +297,9 @@ export function hasTrainedDogfightWeights(): boolean {
 const SCRATCH_H1 = new Float32Array(Math.max(DOGFIGHT_V2_H1, DOGFIGHT_RES_H));
 const SCRATCH_H2 = new Float32Array(Math.max(DOGFIGHT_V2_H2, DOGFIGHT_RES_H));
 const SCRATCH_TMP = new Float32Array(DOGFIGHT_RES_H);
+const SCRATCH_GRU_I = new Float32Array(3 * DOGFIGHT_GRU_H);
+const SCRATCH_GRU_H = new Float32Array(3 * DOGFIGHT_GRU_H);
+const SCRATCH_GRU_ZERO = new Float32Array(DOGFIGHT_GRU_H);
 export const SCRATCH_DOGFIGHT_OBS = new Float32Array(DOGFIGHT_OBS_DIM);
 export const SCRATCH_DOGFIGHT_ACT = new Float32Array(DOGFIGHT_ACT_DIM);
 
@@ -265,15 +332,16 @@ function rmsNormSiLUInPlace(buf: Float32Array, len: number): void {
 }
 
 /**
- * Zero-allocation pure-JS `Float32Array` forward pass (supports v3 ResNet+RMSNorm+SiLU+Skip and v2 MLP).
+ * Zero-allocation pure-JS `Float32Array` forward pass (supports v4 ResNet+GRU, v3 ResNet, and v2 MLP).
  */
 export function evalDogfightPolicy(
     obs: Float32Array,
     outActions: Float32Array,
     weights: DogfightMlpRuntime | undefined = activeWeights,
+    gruHidden?: Float32Array,
 ): boolean {
     if (!weights) return false;
-    if (weights.arch === 'res_silu_rmsnorm') {
+    if (weights.arch === 'res_silu_rmsnorm' || weights.arch === 'res_gru_silu') {
         const { w1, b1, w2, b2, w3, b3, w4, b4, wSkip } = weights;
         const H = DOGFIGHT_RES_H;
         const D = DOGFIGHT_OBS_DIM;
@@ -295,6 +363,49 @@ export function evalDogfightPolicy(
         }
         rmsNormSiLUInPlace(SCRATCH_H1, H);
 
+        // Optional v4 16-unit Recurrent GRU Cell (standard PyTorch GRUCell [r, z, n] layout)
+        const useGru = weights.arch === 'res_gru_silu';
+        let hState: Float32Array = SCRATCH_GRU_ZERO;
+        if (useGru) {
+            hState = gruHidden ?? SCRATCH_GRU_ZERO;
+            const G = DOGFIGHT_GRU_H;
+            const G3 = 3 * G;
+            const wGi = weights.wGi!;
+            const bGi = weights.bGi!;
+            const wGh = weights.wGh!;
+            const bGh = weights.bGh!;
+            for (let i = 0; i < G3; i++) {
+                let s0 = bGi[i]!;
+                let s1 = 0;
+                let s2 = 0;
+                let s3 = 0;
+                const off = i * H;
+                for (let j = 0; j < H; j += 4) {
+                    s0 += wGi[off + j]! * SCRATCH_H1[j]!;
+                    s1 += wGi[off + j + 1]! * SCRATCH_H1[j + 1]!;
+                    s2 += wGi[off + j + 2]! * SCRATCH_H1[j + 2]!;
+                    s3 += wGi[off + j + 3]! * SCRATCH_H1[j + 3]!;
+                }
+                SCRATCH_GRU_I[i] = s0 + s1 + s2 + s3;
+            }
+            for (let i = 0; i < G3; i++) {
+                let s = bGh[i]!;
+                const off = i * G;
+                for (let j = 0; j < G; j++) {
+                    s += wGh[off + j]! * hState[j]!;
+                }
+                SCRATCH_GRU_H[i] = s;
+            }
+            const outState = gruHidden ?? SCRATCH_GRU_ZERO;
+            for (let k = 0; k < G; k++) {
+                const r = fastSigmoid(SCRATCH_GRU_I[k]! + SCRATCH_GRU_H[k]!);
+                const z = fastSigmoid(SCRATCH_GRU_I[G + k]! + SCRATCH_GRU_H[G + k]!);
+                const n = Math.tanh(SCRATCH_GRU_I[2 * G + k]! + r * SCRATCH_GRU_H[2 * G + k]!);
+                outState[k] = (1 - z) * n + z * hState[k]!;
+            }
+            hState = outState;
+        }
+
         // Residual Block 1: h1 = h0 + SiLU(RMSNorm(W2 * h0 + b2))
         for (let i = 0; i < H; i++) {
             let s0 = b2[i]!;
@@ -315,7 +426,8 @@ export function evalDogfightPolicy(
             SCRATCH_H2[i] = SCRATCH_H1[i]! + SCRATCH_TMP[i]!;
         }
 
-        // Residual Block 2: h2 = h1 + SiLU(RMSNorm(W3 * h1 + b3))
+        // Residual Block 2: h2 = h1 + SiLU(RMSNorm(W3 * h1 (+ Wg * h_next) + b3))
+        const wG = useGru ? weights.wG! : undefined;
         for (let i = 0; i < H; i++) {
             let s0 = b3[i]!;
             let s1 = 0;
@@ -328,7 +440,14 @@ export function evalDogfightPolicy(
                 s2 += w3[off + j + 2]! * SCRATCH_H2[j + 2]!;
                 s3 += w3[off + j + 3]! * SCRATCH_H2[j + 3]!;
             }
-            SCRATCH_TMP[i] = s0 + s1 + s2 + s3;
+            let sum = s0 + s1 + s2 + s3;
+            if (wG) {
+                const goff = i * DOGFIGHT_GRU_H;
+                for (let j = 0; j < DOGFIGHT_GRU_H; j++) {
+                    sum += wG[goff + j]! * hState[j]!;
+                }
+            }
+            SCRATCH_TMP[i] = sum;
         }
         rmsNormSiLUInPlace(SCRATCH_TMP, H);
         for (let i = 0; i < H; i++) {
@@ -628,6 +747,9 @@ export function updateDogfightTemporalCache(
         cache.emaTgtAx = 0;
         cache.emaTgtAy = 0;
         cache.emaTgtTurn = 0;
+        if (cache.prevTgtUuid !== targetUuid || dtSec > 0.65) {
+            cache.gruHidden.fill(0);
+        }
     }
     cache.prevTgtUuid = targetUuid;
     cache.prevTgtVx = tgtVx;
@@ -933,6 +1055,7 @@ export interface CachedDogfightActionState {
     emaTgtAx: number;
     emaTgtAy: number;
     emaTgtTurn: number;
+    gruHidden: Float32Array;
 }
 
 const dogfightCacheByEntity = new WeakMap<object, CachedDogfightActionState>();
@@ -952,6 +1075,7 @@ export function getOrCreateDogfightCache(entity: object): CachedDogfightActionSt
             emaTgtAx: 0,
             emaTgtAy: 0,
             emaTgtTurn: 0,
+            gruHidden: new Float32Array(DOGFIGHT_GRU_H),
         };
         dogfightCacheByEntity.set(entity, entry);
     }
