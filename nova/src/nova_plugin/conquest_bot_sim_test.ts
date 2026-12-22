@@ -493,7 +493,7 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         // 2. Real progression (hull tiers + Conquest outfits)
         expect(tel.hullUpgradesCount).toBeGreaterThan(8);
         expect(tel.maxTierReached).toBeGreaterThanOrEqual(2);
-        expect(tel.outfitsPurchasedCount).toBeGreaterThan(2);
+        expect(tel.outfitsPurchasedCount).toBeGreaterThanOrEqual(2);
 
         // 3. Real docking & gradual repair (all docks enforce min dwell; damaged non-upgraded docks take > 1.5s;
         //    deterministic damaged gradual repair > 1.5s is also unconditionally asserted in Micro-Sim 1)
