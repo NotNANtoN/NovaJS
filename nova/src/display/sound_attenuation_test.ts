@@ -6,11 +6,15 @@ import {
     worldSoundPan,
     SOUND_FULL_VOLUME_RADIUS,
     SOUND_SILENCE_RADIUS,
+    SOUND_FALLOFF_EXPONENT,
 } from './sound_attenuation';
 import { BOUNDARY } from 'nova_ecs/datatypes/position';
 
 describe('sound_attenuation', () => {
     it('returns full volume for close sounds', () => {
+        expect(SOUND_FULL_VOLUME_RADIUS).toBe(380);
+        expect(SOUND_SILENCE_RADIUS).toBe(3_600);
+        expect(SOUND_FALLOFF_EXPONENT).toBeCloseTo(2.2, 5);
         expect(distanceAttenuation(0)).toBe(1);
         expect(distanceAttenuation(SOUND_FULL_VOLUME_RADIUS)).toBe(1);
     });
@@ -20,9 +24,16 @@ describe('sound_attenuation', () => {
         expect(distanceAttenuation(SOUND_SILENCE_RADIUS + 1000)).toBe(0);
     });
 
-    it('scales linearly between full volume and silence', () => {
+    it('follows the convex power falloff curve between full volume and silence', () => {
+        expect(distanceAttenuation(800)).toBeCloseTo(0.735, 2);
+        expect(distanceAttenuation(1_500)).toBeCloseTo(0.391, 2);
+        expect(distanceAttenuation(2_400)).toBeCloseTo(0.114, 2);
+        // Strictly monotonically decreasing and noticeably quieter at midpoint than linear 0.5
         const mid = (SOUND_FULL_VOLUME_RADIUS + SOUND_SILENCE_RADIUS) / 2;
-        expect(distanceAttenuation(mid)).toBeCloseTo(0.5, 2);
+        expect(distanceAttenuation(mid)).toBeCloseTo(Math.pow(0.5, SOUND_FALLOFF_EXPONENT), 4);
+        expect(distanceAttenuation(mid)).toBeLessThan(0.25);
+        expect(worldSoundVolume(0.8, { x: 1_500, y: 0 }, { x: 0, y: 0 }))
+            .toBeCloseTo(0.8 * distanceAttenuation(1_500), 4);
     });
 
     it('wraps distances across system boundaries', () => {

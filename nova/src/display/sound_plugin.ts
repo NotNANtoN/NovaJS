@@ -51,7 +51,32 @@ const LoadedSounds = new Resource<Map<string, Sound>>('LoadedSounds');
 const PendingSounds = new Resource<Map<string, Promise<Sound>>>('PendingSounds');
 const FailedSounds = new Resource<Set<string>>('FailedSounds');
 export const VolumeResource = new Resource<{volume: number}>('VolumeResource');
-const IncomingMissileStateResource = new Resource<Set<string>>(
+export interface IncomingMissileState {
+    warned: Set<string>;
+    lastWaveWarnAt: number;
+    lastPingAt: number;
+    wavePingCount: number;
+}
+
+export function createIncomingMissileState(): IncomingMissileState {
+    return {
+        warned: new Set<string>(),
+        lastWaveWarnAt: -Infinity,
+        lastPingAt: -Infinity,
+        wavePingCount: 0,
+    };
+}
+
+/** Suppresses stacked beeps when a multi-missile salvo launches together. */
+export const INCOMING_MISSILE_SALVO_DEBOUNCE_MS = 1_800;
+/** Minimum spacing between gentle proximity follow-up pings. */
+export const INCOMING_MISSILE_MIN_PING_MS = 1_600;
+/** Maximum spacing between gentle proximity follow-up pings when far away. */
+export const INCOMING_MISSILE_MAX_PING_MS = 2_600;
+/** Cap follow-up pings per active missile wave so the alarm never loops endlessly. */
+export const INCOMING_MISSILE_MAX_FOLLOWUP_PINGS = 2;
+
+const IncomingMissileStateResource = new Resource<IncomingMissileState>(
     'IncomingMissileState');
 const StellarSoundStateResource = new Resource<StellarSoundState>(
     'StellarSoundState');
@@ -60,12 +85,16 @@ const TargetedByStateResource = new Resource<TargetedByState>('TargetedByState')
 interface TargetedByState {
     /** Ships currently targeting the player's ship. */
     targeters: Set<string>;
+    /** Ship UUID -> timestamp when it last triggered a target-lock warning. */
+    recentlyWarned: Map<string, number>;
     player?: string;
     lastWarnAt: number;
 }
 
 /** One warning per burst of new lock-ons, however many ships lock at once. */
-export const TARGETED_WARNING_COOLDOWN_MS = 1500;
+export const TARGETED_WARNING_COOLDOWN_MS = 2_500;
+/** Minimum cooldown before the same ship flickering lock can re-trigger the alarm. */
+export const TARGETED_SAME_SHIP_COOLDOWN_MS = 15_000;
 
 const TargetingShipsQuery = new Query([
     UUID,
@@ -305,10 +334,12 @@ export const IncomingMissileWarningSystem = new System({
     name: 'IncomingMissileWarningSystem',
     args: [IncomingProjectileQuery, PlayerMovementQuery,
         IncomingMissileStateResource, Emit, SingletonComponent, Optional(TimeResource)] as const,
-    step(projectiles, players, warned, emit, _singleton, time) {
+    step(projectiles, players, state, emit, _singleton, time) {
+        const warned = state.warned;
         if (projectiles.length === 0) {
             if (warned.size > 0) warned.clear();
-            delete (warned as any)._lastMissilePing;
+            state.wavePingCount = 0;
+            state.lastPingAt = -Infinity;
             return;
         }
         if (warned.size > 0) {
@@ -331,8 +362,10 @@ export const IncomingMissileWarningSystem = new System({
             return;
         }
         const [playerUuid, _player, playerMovement] = player;
+        const now = time?.time ?? 0;
         let closestDistSq = Infinity;
         let hasInbound = false;
+        let hasNewInbound = false;
         for (let i = 0; i < projectiles.length; i++) {
             const [uuid, _projectile, projectileData, target, owner, movement] = projectiles[i];
             reusableInboundCheck.target = target.target;
@@ -350,19 +383,43 @@ export const IncomingMissileWarningSystem = new System({
             if (distSq < closestDistSq) closestDistSq = distSq;
             if (!warned.has(uuid)) {
                 warned.add(uuid);
-                emit(SoundEvent, { id: INCOMING_MISSILE_SOUND_ID });
+                hasNewInbound = true;
             }
         }
 
-        if (hasInbound && time && closestDistSq < Infinity) {
-            const lastPing = (warned as any)._lastMissilePing ?? time.time;
-            const interval = Math.max(300, Math.min(1500, (Math.sqrt(closestDistSq) / 800) * 1200));
-            if (time.time - lastPing >= interval) {
-                (warned as any)._lastMissilePing = time.time;
+        if (!hasInbound) {
+            state.wavePingCount = 0;
+            state.lastPingAt = -Infinity;
+            return;
+        }
+
+        if (hasNewInbound) {
+            const canWarnNewSalvo = state.lastWaveWarnAt === -Infinity
+                || now < state.lastWaveWarnAt
+                || (now - state.lastWaveWarnAt) >= INCOMING_MISSILE_SALVO_DEBOUNCE_MS;
+            if (canWarnNewSalvo) {
+                state.lastWaveWarnAt = now;
+                state.lastPingAt = now;
+                state.wavePingCount = 0;
                 emit(SoundEvent, { id: INCOMING_MISSILE_SOUND_ID });
             }
-        } else if (!hasInbound) {
-            delete (warned as any)._lastMissilePing;
+            return;
+        }
+
+        if (time && closestDistSq < Infinity && state.wavePingCount < INCOMING_MISSILE_MAX_FOLLOWUP_PINGS) {
+            if (state.lastPingAt === -Infinity || now < state.lastPingAt) {
+                state.lastPingAt = now;
+                return;
+            }
+            const dist = Math.sqrt(closestDistSq);
+            const distRatio = Math.max(0, Math.min(1, dist / 1_200));
+            const interval = INCOMING_MISSILE_MIN_PING_MS
+                + distRatio * (INCOMING_MISSILE_MAX_PING_MS - INCOMING_MISSILE_MIN_PING_MS);
+            if (now - state.lastPingAt >= interval) {
+                state.lastPingAt = now;
+                state.wavePingCount += 1;
+                emit(SoundEvent, { id: INCOMING_MISSILE_SOUND_ID });
+            }
         }
     },
 });
@@ -379,12 +436,14 @@ export const TargetedWarningSystem = new System({
         const player = players[0]?.[0];
         if (!player) {
             if (state.targeters.size > 0) state.targeters.clear();
+            if (state.recentlyWarned.size > 0) state.recentlyWarned.clear();
             state.player = undefined;
             return;
         }
         const firstForPlayer = state.player !== player;
         if (firstForPlayer) {
             state.targeters.clear();
+            state.recentlyWarned.clear();
             for (let i = 0; i < ships.length; i++) {
                 const [uuid, target] = ships[i];
                 if (uuid !== player && target.target === player) {
@@ -395,7 +454,16 @@ export const TargetedWarningSystem = new System({
             return;
         }
 
-        let hasNewTargeter = false;
+        const now = time?.time ?? 0;
+        if (state.recentlyWarned.size > 0) {
+            for (const [warnedUuid, warnedAt] of state.recentlyWarned) {
+                if (now < warnedAt || now - warnedAt >= TARGETED_SAME_SHIP_COOLDOWN_MS) {
+                    state.recentlyWarned.delete(warnedUuid);
+                }
+            }
+        }
+
+        let newlyWarnable: string[] | undefined;
         let currentCount = 0;
         for (let i = 0; i < ships.length; i++) {
             const [uuid, target] = ships[i];
@@ -403,7 +471,17 @@ export const TargetedWarningSystem = new System({
                 currentCount++;
                 if (!state.targeters.has(uuid)) {
                     state.targeters.add(uuid);
-                    hasNewTargeter = true;
+                    const lastShipWarn = state.recentlyWarned.get(uuid);
+                    const shipOnCooldown = lastShipWarn !== undefined
+                        && now >= lastShipWarn
+                        && (now - lastShipWarn) < TARGETED_SAME_SHIP_COOLDOWN_MS;
+                    if (!shipOnCooldown) {
+                        if (!newlyWarnable) {
+                            newlyWarnable = [uuid];
+                        } else {
+                            newlyWarnable.push(uuid);
+                        }
+                    }
                 }
             }
         }
@@ -421,10 +499,14 @@ export const TargetedWarningSystem = new System({
                 }
             }
         }
-        const now = time?.time ?? 0;
-        if (hasNewTargeter
-            && now - state.lastWarnAt >= TARGETED_WARNING_COOLDOWN_MS) {
+        const globalReady = state.lastWarnAt === -Infinity
+            || now < state.lastWarnAt
+            || (now - state.lastWarnAt) >= TARGETED_WARNING_COOLDOWN_MS;
+        if (newlyWarnable && newlyWarnable.length > 0 && globalReady) {
             state.lastWarnAt = now;
+            for (let i = 0; i < newlyWarnable.length; i++) {
+                state.recentlyWarned.set(newlyWarnable[i]!, now);
+            }
             emit(SoundEvent, { id: TARGETED_WARNING_SOUND_ID });
         }
     },
@@ -481,16 +563,21 @@ export const CriticalHullWarningSystem = new System({
     args: [PlayerShipSelector, ArmorComponent, Optional(ShieldComponent), Optional(TimeResource), Emit] as const,
     step(_player, armor, shield, time, emit) {
         if (!time) return;
+        // Skip pure-shield / armorless hulls (e.g. Vell-os constructs with armor max <= 1).
+        if (armor.max <= 1) {
+            delete (armor as { _lastLowArmorWarn?: number })._lastLowArmorWarn;
+            return;
+        }
         const shieldsDown = !shield || shield.current <= 0;
-        const isHullCritical = armor.max > 0 && armor.current > 0 && (armor.current / armor.max) <= 0.35;
+        const isHullCritical = armor.current > 0 && (armor.current / armor.max) <= 0.35;
         if (shieldsDown && isHullCritical) {
-            const lastWarn = (armor as any)._lastLowArmorWarn;
+            const lastWarn = (armor as { _lastLowArmorWarn?: number })._lastLowArmorWarn;
             if (lastWarn === undefined || time.time - lastWarn >= 1200) {
-                (armor as any)._lastLowArmorWarn = time.time;
+                (armor as { _lastLowArmorWarn?: number })._lastLowArmorWarn = time.time;
                 emit(SoundEvent, { id: 'nova:152' });
             }
-        } else if (armor.max > 0 && (armor.current / armor.max) > 0.35) {
-            delete (armor as any)._lastLowArmorWarn;
+        } else if ((armor.current / armor.max) > 0.35) {
+            delete (armor as { _lastLowArmorWarn?: number })._lastLowArmorWarn;
         }
     },
 });
@@ -694,9 +781,11 @@ export const SoundPlugin: Plugin = {
         world.resources.set(PendingSounds, new Map());
         world.resources.set(FailedSounds, new Set());
         world.resources.set(VolumeResource, {volume: getMasterVolume()});
-        world.resources.set(IncomingMissileStateResource, new Set());
+        world.resources.set(IncomingMissileStateResource, createIncomingMissileState());
         world.resources.set(TargetedByStateResource, {
-            targeters: new Set<string>(), lastWarnAt: -Infinity,
+            targeters: new Set<string>(),
+            recentlyWarned: new Map<string, number>(),
+            lastWarnAt: -Infinity,
         });
         world.resources.set(StellarSoundStateResource, {
             pendingLanding: false,

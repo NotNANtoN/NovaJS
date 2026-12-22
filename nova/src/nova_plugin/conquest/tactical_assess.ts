@@ -9,6 +9,8 @@ import {
 } from '../npc_hostility';
 import {
     AURORAN_GOVT,
+    CONQUEST_BOT_GRUDGE_ENGAGE_TTL_MS,
+    CONQUEST_BOT_MEMORY_REENGAGE_RADIUS,
     CONQUEST_LOCAL_ALLY_RADIUS,
     CONQUEST_MAX_PURSUIT_RANGE,
     CONQUEST_PLANET_DANGER_RADIUS,
@@ -22,14 +24,18 @@ import {
     evaluateShipCombatPower,
     evaluateShipCombatProfile,
     FEDERATION_GOVT,
+    getOrCreateConquestBotBrain,
     isArenaMode,
     isBotRogue,
     isConquestMode,
     isTargetWinnableForBot,
     personalityThreatKeepoutDist,
     playerConquestFaction,
+    pruneBotPilotMemory,
+    resolvePilotKeyFromParts,
     scoreEnemyTargetUtility,
     ShipCombatProfile,
+    upsertBotPilotMemory,
 } from '../conquest_config';
 import { TargetComponent } from '../target_component';
 import {
@@ -73,15 +79,18 @@ export interface BotTacticalCache {
     strongestImmediateThreatRating?: number;
     strongestImmediateThreatDist?: number;
     strongestImmediateThreatClosing?: boolean;
+    rememberedDangerExtraKeepout?: number;
     bestWinnableTargetUuid?: string;
     bestWinnableTargetRating?: number;
     bestWinnableTargetDist?: number;
     bestWinnableTargetHpRatio?: number;
+    bestWinnableTargetHasGrudge?: boolean;
     planetDangerMap?: Map<string, number>;
 }
 
 export interface TacticalShipSummary {
     uuid: string;
+    pilotKey: string;
     x: number;
     y: number;
     vx: number;
@@ -202,11 +211,13 @@ export function buildTacticalShipSummaries(
             ? playerConquestFaction(candidatePlayer!, candidateShip?.id)
             : undefined;
         const candRogue = isBotRogue(candidateBot, nowMs);
+        const pilotKey = resolvePilotKeyFromParts(candidateBot?.botId, candidatePlayer, candidateUuid);
 
         let entry = tacticalShipScratch[count];
         if (!entry) {
             entry = {
                 uuid: candidateUuid,
+                pilotKey,
                 x: candidateMov.position.x,
                 y: candidateMov.position.y,
                 vx: candidateMov.velocity.x,
@@ -229,6 +240,7 @@ export function buildTacticalShipSummaries(
             tacticalShipScratch[count] = entry;
         } else {
             entry.uuid = candidateUuid;
+            entry.pilotKey = pilotKey;
             entry.x = candidateMov.position.x;
             entry.y = candidateMov.position.y;
             entry.vx = candidateMov.velocity.x;
@@ -304,8 +316,6 @@ export function buildTacticalEngagementMaps(
 
 const AWARENESS_RADIUS_SQ =
     CONQUEST_TACTICAL_AWARENESS_RADIUS * CONQUEST_TACTICAL_AWARENESS_RADIUS;
-const THREAT_AWARENESS_RADIUS_SQ =
-    CONQUEST_THREAT_AWARENESS_RADIUS * CONQUEST_THREAT_AWARENESS_RADIUS;
 const LOCAL_ALLY_RADIUS_SQ =
     CONQUEST_LOCAL_ALLY_RADIUS * CONQUEST_LOCAL_ALLY_RADIUS;
 const PLANET_DANGER_RADIUS_SQ =
@@ -330,6 +340,7 @@ export function assessLocalForceBalanceInto(
     isFfa = false,
     selfProfile?: ShipCombatProfile,
     systemPlanets?: readonly ConquestSystemPlanet[],
+    selfHeadingRad?: number,
 ): void {
     const resolvedSelfProfile = selfProfile ?? evaluateShipCombatProfile({
         botTier: selfEffectiveTier,
@@ -358,10 +369,12 @@ export function assessLocalForceBalanceInto(
     out.strongestImmediateThreatRating = 0;
     out.strongestImmediateThreatDist = Infinity;
     out.strongestImmediateThreatClosing = false;
+    out.rememberedDangerExtraKeepout = 0;
     out.bestWinnableTargetUuid = undefined;
     out.bestWinnableTargetRating = 0;
     out.bestWinnableTargetDist = Infinity;
     out.bestWinnableTargetHpRatio = 1;
+    out.bestWinnableTargetHasGrudge = false;
 
     if (!out.planetDangerMap) {
         out.planetDangerMap = new Map();
@@ -374,8 +387,11 @@ export function assessLocalForceBalanceInto(
         }
     }
 
-    const brain = botEntity.components.get(ConquestBotBrainComponent);
-    const lastAttacker = brain?.lastAttackerUuid ?? botEntity.components.get(LastAttackerComponent);
+    const brain = getOrCreateConquestBotBrain(botEntity);
+    if (brain.memoryByPilotKey) {
+        pruneBotPilotMemory(brain, nowMs);
+    }
+    const lastAttacker = brain.lastAttackerUuid ?? botEntity.components.get(LastAttackerComponent);
     const currentTargetUuid = botEntity.components.get(TargetComponent)?.target;
     const botFaction = botState.factionGovt;
     let selfRogue = !isFfa && isBotRogue(botState, nowMs);
@@ -475,6 +491,12 @@ export function assessLocalForceBalanceInto(
         }
         const candGovtId = cand.govtId;
         const isRogueTraitor = !isFfa && cand.isRogue;
+        const existingMem = brain.memoryByPilotKey?.get(cand.pilotKey);
+        const hasRememberedAttackGrudge = Boolean(
+            existingMem
+            && existingMem.grudgeUntil > nowMs
+            && existingMem.attackedMeAt > 0,
+        );
 
         let isEnemy = false;
         if (isFfa) {
@@ -503,6 +525,7 @@ export function assessLocalForceBalanceInto(
                     )
                     : lastAttacker === candidateUuid;
                 isEnemyPlayer = provoked
+                    || hasRememberedAttackGrudge
                     || (cand.isConquestPlayer && cand.playerFaction !== botFaction);
             }
             isEnemy = isEnemyNpc || isEnemyPlayer;
@@ -548,11 +571,57 @@ export function assessLocalForceBalanceInto(
             out.maxEnemyTier = cand.tier;
         }
 
+        const angleToTarget = Math.atan2(dx, -dy);
+        const cosForwardAngle = selfHeadingRad !== undefined
+            ? Math.cos(angleToTarget - selfHeadingRad)
+            : undefined;
         const isDirectAttacker = candidateUuid === lastAttacker
             || botTargetByUuidScratch.get(candidateUuid) === botUuid;
+        const isActivelyFighting = candidateUuid === currentTargetUuid && botState.mode === 'attack';
 
-        // Evaluate threat awareness across FULL 1_400u radius (eliminates old 650u blindspot!)
-        if (dSq <= THREAT_AWARENESS_RADIUS_SQ || isDirectAttacker) {
+        // Snapshot prior memory timestamps BEFORE refreshing observation so an unseen
+        // peripheral contact behind the bot does not falsely appear "recently remembered".
+        const prevLastSeenAt = existingMem?.lastSeenAt ?? -Infinity;
+        const prevAttackedMeAt = existingMem?.attackedMeAt ?? -Infinity;
+        const recentlyRemembered = (prevAttackedMeAt > 0 && nowMs >= prevAttackedMeAt && (nowMs - prevAttackedMeAt) <= 12_000)
+            || (prevLastSeenAt > 0 && nowMs >= prevLastSeenAt && (nowMs - prevLastSeenAt) <= 12_000);
+
+        const inSensoryArcOrClose = cosForwardAngle === undefined
+            || cosForwardAngle >= -0.25
+            || dist <= 450
+            || isDirectAttacker
+            || isActivelyFighting;
+        let mem = existingMem;
+        if (inSensoryArcOrClose) {
+            mem = upsertBotPilotMemory(
+                brain,
+                cand.pilotKey,
+                {
+                    lastSeenX: cand.x,
+                    lastSeenY: cand.y,
+                    lastSeenAt: nowMs,
+                    cameFromAngle: angleToTarget,
+                    lastCombatRating: cand.combatRating,
+                    ...(isActivelyFighting
+                        ? { grudgeUntil: nowMs + CONQUEST_BOT_GRUDGE_ENGAGE_TTL_MS }
+                        : {}),
+                },
+                nowMs,
+            );
+        }
+
+        const rememberedDangerousAttacker = Boolean(
+            mem
+            && mem.attackedMeAt > 0
+            && nowMs >= mem.attackedMeAt
+            && (nowMs - mem.attackedMeAt) <= 35_000
+            && mem.lastCombatRating > selfRating * 1.15,
+        );
+        const extraKeepout = rememberedDangerousAttacker ? 200 : 0;
+
+        // Evaluate threat awareness across FULL 1_400u radius (plus +200u for remembered stronger attackers!)
+        const effectiveThreatRadius = CONQUEST_THREAT_AWARENESS_RADIUS + extraKeepout;
+        if (dSq <= effectiveThreatRadius * effectiveThreatRadius || isDirectAttacker) {
             out.directThreatPower += cand.power;
             if (cand.tier > out.maxDirectThreatTier) {
                 out.maxDirectThreatTier = cand.tier;
@@ -570,11 +639,14 @@ export function assessLocalForceBalanceInto(
                 out.strongestThreatUuid = candidateUuid;
                 out.strongestThreatDist = dist;
                 out.strongestThreatClosing = isClosing;
+                if (extraKeepout > (out.rememberedDangerExtraKeepout ?? 0)) {
+                    out.rememberedDangerExtraKeepout = extraKeepout;
+                }
             }
 
             // Track immediate threats (within keepout range OR actively closing) separately
             // so a distant stronger ship flying away can NEVER mask a closer rushing threat!
-            const keepoutDist = personalityThreatKeepoutDist(botState.personality);
+            const keepoutDist = personalityThreatKeepoutDist(botState.personality) + extraKeepout;
             if (dist <= keepoutDist || isClosing) {
                 const prevImmediateRating = out.strongestImmediateThreatRating ?? 0;
                 const prevImmediateDist = out.strongestImmediateThreatDist ?? Infinity;
@@ -585,6 +657,9 @@ export function assessLocalForceBalanceInto(
                     out.strongestImmediateThreatRating = cand.combatRating;
                     out.strongestImmediateThreatDist = dist;
                     out.strongestImmediateThreatClosing = isClosing;
+                    if (extraKeepout > (out.rememberedDangerExtraKeepout ?? 0)) {
+                        out.rememberedDangerExtraKeepout = extraKeepout;
+                    }
                 }
             }
         }
@@ -614,6 +689,11 @@ export function assessLocalForceBalanceInto(
         const alreadyTargetedByCount = currentTargetUuid === candidateUuid
             ? Math.max(0, rawAttackerCount - 1)
             : rawAttackerCount;
+        const hasGrudge = Boolean(
+            mem
+            && mem.grudgeUntil > nowMs
+            && dist <= CONQUEST_BOT_MEMORY_REENGAGE_RADIUS,
+        );
 
         const utility = scoreEnemyTargetUtility({
             distance: dist,
@@ -630,6 +710,9 @@ export function assessLocalForceBalanceInto(
             isRogueTraitor,
             isThreateningAlly,
             personality: botState.personality,
+            hasGrudge,
+            cosForwardAngle,
+            recentlyRemembered,
         });
         if (utility > bestWinnableUtility) {
             bestWinnableUtility = utility;
@@ -637,6 +720,7 @@ export function assessLocalForceBalanceInto(
             out.bestWinnableTargetRating = cand.combatRating;
             out.bestWinnableTargetDist = dist;
             out.bestWinnableTargetHpRatio = cand.hpRatio;
+            out.bestWinnableTargetHasGrudge = hasGrudge;
             out.bestEnemyUuid = candidateUuid;
         }
     }

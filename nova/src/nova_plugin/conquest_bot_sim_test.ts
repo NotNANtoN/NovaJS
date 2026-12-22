@@ -1167,4 +1167,287 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         await sim.step(12);
         expect(relaunchedEntity!.components.has(LandingStateComponent)).toBeFalse();
     });
+
+    it('remembers a player grudge across landing & undocking: switches to other tasks while landed, then re-engages when player undocks nearby', async () => {
+        const { makeShip } = await import('./make_ship');
+        const { createInitialPlayerState, PlayerStateComponent } = await import('./player_state');
+        const { MultiplayerData } = await import('nova_ecs/plugins/multiplayer_plugin');
+
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'ffa',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        freezeRosterSpawns(sim.matchController);
+
+        const solWorld = sim.getWorld(CONQUEST_SOL_SYSTEM);
+        const solBudget = solWorld.resources.get(EntityBudgetResource)!;
+        for (const [id, ent] of [...solWorld.entities]) {
+            if (ent.components.has(ConquestBotComponent)) {
+                solWorld.entities.delete(id);
+            }
+        }
+
+        // Tier 2 gunship bot (personality 'upgrader' normally ignores players > 600u unless it holds a grudge!)
+        const botState: ConquestBotState = {
+            botId: 'ffa-2',
+            callsign: 'Grudge Hunter',
+            archetype: 'gunship',
+            personality: 'upgrader',
+            mode: 'gather',
+            factionGovt: FEDERATION_GOVT,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            tier: 2,
+            gatheredCredits: 0,
+            lastModeSwitchAt: sim.nowMs,
+            upgradePending: false,
+        };
+        const bot = spawnConquestBotEntity(
+            sim.gameData,
+            solBudget,
+            botState,
+            new Position(0, 0),
+            new Angle(0),
+            new Vector(0, 0),
+        )!;
+        solWorld.entities.set('grudge-bot', bot);
+
+        // Human player in a weaker Tier 0 Shuttle who shoots the bot, then lands!
+        const shuttleData = sim.gameData.data.Ship.getCached('nova:128')!;
+        const makePlayerEntity = (x: number, y: number) => {
+            const pState = createInitialPlayerState();
+            pState.gameMode = 'ffa';
+            pState.pilotName = 'Cmdr. Nova';
+            pState.shipId = 'nova:128';
+            const ent = makeShip(shuttleData);
+            ent.components.set(PlayerStateComponent, pState);
+            ent.components.set(MultiplayerData, { owner: 'peer-nova' });
+            const mov = ent.components.get(MovementStateComponent)!;
+            mov.position = new Position(x, y);
+            return ent;
+        };
+
+        const playerBeforeLand = makePlayerEntity(0, -400);
+        solWorld.entities.set('player-session-1', playerBeforeLand);
+        await sim.flushAsync();
+
+        // Player lands a shot on the bot -> bot records grudge for 'player:Cmdr. Nova'
+        solWorld.emitNow(
+            AppliedDamageEvent,
+            { shield: 10, armor: 0, damager: 'player-session-1', fromExplosion: false },
+            ['grudge-bot'],
+        );
+        const brain = bot.components.get(ConquestBotBrainComponent)!;
+        expect(brain.memoryByPilotKey?.has('player:Cmdr. Nova')).toBeTrue();
+
+        // Player lands on Earth (entity disappears from world) -> bot switches to other tasks (harvest/gather)
+        solWorld.entities.delete('player-session-1');
+        // Advance ~6s so bot leaves attack mode and resumes economy work
+        for (let i = 0; i < 60; i++) {
+            await sim.step(1);
+        }
+        expect(bot.components.get(ConquestBotComponent)!.mode).not.toBe('attack');
+
+        // Player undocks 8s later with a BRAND-NEW entity UUID at ~850u away (> upgrader's normal 600u sight, <= 1200u grudge radius!)
+        const botPos = bot.components.get(MovementStateComponent)!.position;
+        const playerAfterUndock = makePlayerEntity(botPos.x, botPos.y - 850);
+        solWorld.entities.set('player-session-2-fresh-uuid', playerAfterUndock);
+        await sim.flushAsync();
+
+        let reengagedFreshPlayer = false;
+        for (let i = 0; i < 15; i++) {
+            await sim.step(1);
+            const curState = bot.components.get(ConquestBotComponent)!;
+            const curTarget = bot.components.get(TargetComponent)?.target;
+            if (curState.mode === 'attack' && curTarget === 'player-session-2-fresh-uuid') {
+                reengagedFreshPlayer = true;
+                break;
+            }
+        }
+        expect(reengagedFreshPlayer).toBeTrue();
+    });
+
+    it('focuses on immediate forward-arc contacts over equidistant unseen contacts directly behind the nose', async () => {
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'ffa',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        freezeRosterSpawns(sim.matchController);
+
+        const solWorld = sim.getWorld(CONQUEST_SOL_SYSTEM);
+        const solBudget = solWorld.resources.get(EntityBudgetResource)!;
+        for (const [id, ent] of [...solWorld.entities]) {
+            if (ent.components.has(ConquestBotComponent)) {
+                solWorld.entities.delete(id);
+            }
+        }
+
+        // Observer bot facing North (Angle 0 -> forward vector (0, -1))
+        const hunter = spawnConquestBotEntity(
+            sim.gameData,
+            solBudget,
+            {
+                botId: 'ffa-1',
+                callsign: 'Forward Focus',
+                archetype: 'striker',
+                personality: 'raider',
+                mode: 'gather',
+                factionGovt: FEDERATION_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 3,
+                gatheredCredits: 0,
+                lastModeSwitchAt: sim.nowMs,
+                upgradePending: false,
+            },
+            new Position(0, 0),
+            new Angle(0),
+            new Vector(0, 0),
+        )!;
+        // Two identical winnable Tier 1 targets at exact distance 600u:
+        // one directly ahead (0, -600), one directly behind (0, +600)
+        const preyFront = spawnConquestBotEntity(
+            sim.gameData,
+            solBudget,
+            {
+                botId: 'ffa-3',
+                callsign: 'Prey Ahead',
+                archetype: 'interceptor',
+                personality: 'curious',
+                mode: 'gather',
+                factionGovt: AURORAN_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 1,
+                gatheredCredits: 0,
+                lastModeSwitchAt: sim.nowMs,
+                upgradePending: false,
+            },
+            new Position(0, -600),
+            new Angle(0),
+            new Vector(0, 0),
+        )!;
+        const preyBehind = spawnConquestBotEntity(
+            sim.gameData,
+            solBudget,
+            {
+                botId: 'ffa-4',
+                callsign: 'Prey Behind',
+                archetype: 'interceptor',
+                personality: 'curious',
+                mode: 'gather',
+                factionGovt: AURORAN_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 1,
+                gatheredCredits: 0,
+                lastModeSwitchAt: sim.nowMs,
+                upgradePending: false,
+            },
+            new Position(0, 600),
+            new Angle(0),
+            new Vector(0, 0),
+        )!;
+        solWorld.entities.set('hunter', hunter);
+        solWorld.entities.set('prey-behind', preyBehind);
+        solWorld.entities.set('prey-front', preyFront);
+        await sim.flushAsync();
+
+        await sim.step(1);
+        const cache = botTacticalCache.get(hunter);
+        expect(cache?.bestWinnableTargetUuid).toBe('prey-front');
+        expect(hunter.components.get(TargetComponent)?.target).toBe('prey-front');
+    });
+
+    it('prioritizes high-value rare/jackpot drops over closer common ore in gather mode and opportunistically swoops for valuable loot while harvesting', async () => {
+        const { makeOre, OreComponent } = await import('./asteroid_plugin');
+        const { findBestValuableOre } = await import('./conquest/tactical_ai');
+
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'ffa',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        freezeRosterSpawns(sim.matchController);
+
+        const solWorld = sim.getWorld(CONQUEST_SOL_SYSTEM);
+        const solBudget = solWorld.resources.get(EntityBudgetResource)!;
+        for (const [id, ent] of [...solWorld.entities]) {
+            if (ent.components.has(ConquestBotComponent)) {
+                solWorld.entities.delete(id);
+            }
+        }
+
+        // 1. Direct priority check: jackpot Salvage Core at 420u ahead MUST beat closer common Water Ice at 160u
+        const commonIce = makeOre('nova:140', 'Water Ice', 2, new Position(0, -160), new Vector(0, 0), 0, 'common');
+        const jackpotCore = makeOre('nova:140', 'Salvage Core', 2, new Position(0, -420), new Vector(0, 0), 0, 'jackpot');
+        solWorld.entities.set('ore-common', commonIce);
+        solWorld.entities.set('ore-jackpot', jackpotCore);
+
+        const oreRows = [
+            ['ore-common', commonIce.components.get(OreComponent)!, commonIce.components.get(MovementStateComponent)!] as const,
+            ['ore-jackpot', jackpotCore.components.get(OreComponent)!, jackpotCore.components.get(MovementStateComponent)!] as const,
+        ];
+        const picked = findBestValuableOre({
+            ores: oreRows,
+            entities: solWorld.entities,
+            posX: 0,
+            posY: 0,
+            selfHeadingRad: 0,
+            nowMs: 10_000,
+            maxRadius: 750,
+            highValueOnly: false,
+        });
+        expect(picked?.uuid).toBe('ore-jackpot');
+
+        // 2. End-to-end opportunistic scavenge in harvest mode: bot harvesting near Earth breaks off
+        //    to scoop a nearby Salvage Core (ignoring the common Water Ice in harvest mode!)
+        solWorld.entities.delete('ore-common');
+        solWorld.entities.delete('ore-jackpot');
+
+        const harvester = spawnConquestBotEntity(
+            sim.gameData,
+            solBudget,
+            {
+                botId: 'ffa-5',
+                callsign: 'Loot Scavenger',
+                archetype: 'interceptor',
+                personality: 'upgrader',
+                mode: 'harvest',
+                factionGovt: FEDERATION_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 1,
+                gatheredCredits: 0,
+                lastModeSwitchAt: sim.nowMs,
+                upgradePending: false,
+            },
+            new Position(120, 0),
+            new Angle(0),
+            new Vector(0, 0),
+        )!;
+        solWorld.entities.set('harvester', harvester);
+
+        const nearbyJackpot = makeOre(
+            'nova:140',
+            'Salvage Core',
+            3,
+            new Position(120, -260),
+            new Vector(0, 0),
+            0,
+            'jackpot',
+        );
+        solWorld.entities.set('jackpot-drop', nearbyJackpot);
+        await sim.flushAsync();
+
+        // Advance simulation -> harvester swoops in and scoops the Salvage Core into carriedCargo!
+        let scoopedJackpot = false;
+        for (let tick = 0; tick < 80; tick++) {
+            await sim.step(1);
+            const cargo = harvester.components.get(ConquestBotComponent)?.carriedCargo ?? [];
+            if (cargo.some(c => c.commodity === 'Salvage Core' && c.tons >= 3)) {
+                scoopedJackpot = true;
+                break;
+            }
+        }
+        expect(scoopedJackpot).toBeTrue();
+        expect(solWorld.entities.has('jackpot-drop')).toBeFalse();
+    });
 });

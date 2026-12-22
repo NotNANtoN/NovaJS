@@ -414,13 +414,21 @@ export class CombatAuthority {
         this.balance.revision = Math.max(this.balance.revision, revision + 1);
         this.commit();
     }
-    regenFuel(nextFuel: number): void {
+    regenFuel(nextFuel: number, forceBasis = false): void {
         if (this.retired || !Nonnegative.is(nextFuel) || nextFuel <= this.balance.fuel) return;
         this.balance.fuel = nextFuel;
         this.state.fuel = nextFuel;
-        if (this.state.combatResources) this.state.combatResources.fuel = nextFuel;
-        const basis = this.issuedFuel.get(this.balance.revision);
-        if (basis && nextFuel > basis.fuel) basis.fuel = nextFuel;
+        const currentBasis = this.issuedFuel.get(this.balance.revision);
+        // Never mutate an already-issued revision's fuel basis in place: an in-flight
+        // client snapshot at that older revision would look like a fuel spend and debit
+        // away the regenerated energy. Instead issue a fresh revision basis when fuel
+        // advances by >= 1 unit (or reaches full tank) without triggering disk persistence.
+        if (forceBasis || !currentBasis || (nextFuel - currentBasis.fuel) >= 1) {
+            this.balance.revision++;
+            this.issuedFuel.set(this.balance.revision, { fuel: nextFuel, spent: 0 });
+            evictOldest(this.issuedFuel, 256);
+        }
+        this.state.combatResources = copyCombatResources(this.balance);
     }
     acceptOwnerFuel(state: PlayerState): number {
         if (!Nonnegative.is(state.fuel)) return 0;

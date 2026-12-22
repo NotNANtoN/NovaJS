@@ -112,4 +112,58 @@ describe('Beam looping sound management', () => {
 
         expect(stoppedSoundIds).toContain('nova:352');
     });
+
+    it('throttles rapid point-defense weapon fire sounds per ship while allowing normal cadence after cooldown', async () => {
+        const { FireWeaponPlugin, WeaponEntries, POINT_DEFENSE_SOUND_COOLDOWN_MS } = await import('./fire_weapon_plugin');
+        const { DeltaPlugin } = await import('nova_ecs/plugins/delta_plugin');
+        const { EntityBudgetPlugin } = await import('./entity_budget');
+
+        const gameData = new MockGameData();
+        const pdBeam = {
+            ...getDefaultBeamWeaponData(),
+            id: 'nova:pd-beam',
+            guidance: 'pointDefenseBeam' as const,
+            sound: 'nova:355',
+            loopSound: false,
+            shotDuration: 60,
+        };
+        gameData.data.Weapon.map.set(pdBeam.id, pdBeam);
+
+        const world = new World('pd-sound-throttle-test');
+        world.resources.set(TimeResource, { time: 1_000, delta_ms: 16, delta_s: 0.016, frame: 1 });
+        world.resources.set(PlatformResource, 'browser');
+        world.resources.set(GameDataResource, gameData);
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(EntityBudgetPlugin);
+        await world.addPlugin(FireWeaponPlugin);
+        await world.addPlugin(BeamPlugin);
+
+        const emittedSounds: string[] = [];
+        world.events.get(SoundEvent).subscribe(e => {
+            if (!e.stop && e.id) emittedSounds.push(e.id);
+        });
+
+        const entry = (await world.resources.get(WeaponEntries)!.get(pdBeam.id))!;
+        expect(entry).toBeDefined();
+
+        // Rapid shots from ship-A within 350ms -> only 1 sound emitted
+        entry.fire(new Position(0, 0), new Angle(0), 'ship-a', undefined, 'ship-a', new Vector(0, 0), undefined, {
+            seed: 1, inaccuracy: 0, createdAt: 1_000, fastForwardMs: 0,
+        });
+        entry.fire(new Position(0, 0), new Angle(0), 'ship-a', undefined, 'ship-a', new Vector(0, 0), undefined, {
+            seed: 2, inaccuracy: 0, createdAt: 1_100, fastForwardMs: 0,
+        });
+        entry.fire(new Position(0, 0), new Angle(0), 'ship-a', undefined, 'ship-a', new Vector(0, 0), undefined, {
+            seed: 3, inaccuracy: 0, createdAt: 1_250, fastForwardMs: 0,
+        });
+        world.step();
+        expect(emittedSounds).toEqual(['nova:355']);
+
+        // After POINT_DEFENSE_SOUND_COOLDOWN_MS elapses -> emits next sound cleanly
+        entry.fire(new Position(0, 0), new Angle(0), 'ship-a', undefined, 'ship-a', new Vector(0, 0), undefined, {
+            seed: 4, inaccuracy: 0, createdAt: 1_000 + POINT_DEFENSE_SOUND_COOLDOWN_MS + 10, fastForwardMs: 0,
+        });
+        world.step();
+        expect(emittedSounds).toEqual(['nova:355', 'nova:355']);
+    });
 });

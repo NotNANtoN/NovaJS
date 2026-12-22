@@ -43,6 +43,7 @@ import {
     ConquestBotComponent,
     FEDERATION_GARRISON_TIERS,
     hullTiersForBot,
+    resolvePilotKeyFromParts,
 } from '../conquest_config';
 
 export const ConquestPlayersQuery = new Query([
@@ -217,6 +218,19 @@ export function resolveStableArenaPilotId(
         return owner;
     }
     return fallbackShipUuid;
+}
+
+/**
+ * Stable per-pilot identity across landing/undocking and entity re-insertion:
+ * bots use `botId`, human players use `player:<pilotName || uuid>`, others use `uuid`.
+ */
+export function resolveShipPilotKey(
+    entity: import('nova_ecs/entity').Entity,
+    uuid: string,
+): string {
+    const bot = entity.components.get(ConquestBotComponent);
+    const player = entity.components.get(PlayerStateComponent);
+    return resolvePilotKeyFromParts(bot?.botId, player, uuid);
 }
 
 export function upgradeCostForTier(tier: number): number {

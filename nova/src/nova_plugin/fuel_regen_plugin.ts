@@ -8,18 +8,39 @@ import { PlatformPlugin, PlatformResource } from './platform_plugin';
 import { PlayerStateComponent } from './player_state';
 import { ShipComponent, ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
 
+import { ShipData } from 'novadatainterface/ShipData';
+import { Stat } from './stat';
+
 export const VELLOS_FUEL_REGEN_PER_SEC: Readonly<Record<string, number>> = {
-    'nova:173': 90,
-    'nova:381': 90,
-    'nova:174': 180,
-    'nova:382': 180,
-    'nova:175': 800,
-    'nova:383': 800,
+    'nova:173': 10,
+    'nova:381': 10,
+    'nova:174': 20,
+    'nova:382': 20,
+    'nova:175': 42,
+    'nova:383': 42,
 };
 
 export function isVellosHullId(shipId: string | undefined): boolean {
     return shipId !== undefined
         && Object.prototype.hasOwnProperty.call(VELLOS_FUEL_REGEN_PER_SEC, shipId);
+}
+
+/**
+ * Retail EV Nova Vell-os ships are pure psychic shield constructs with 0 or 1
+ * armor (1 HP only so the engine does not instant-kill on spawn). Hide the HUD
+ * armor bar for armorless / unarmored Vell-os hulls unless armor-adding outfits
+ * raise `armor.max` above 1.
+ */
+export function shouldHideArmorBar(
+    shipData: Pick<ShipData, 'id' | 'physics'> | undefined,
+    armor: Pick<Stat, 'max'> | undefined,
+): boolean {
+    if (armor !== undefined && armor.max <= 1) {
+        return true;
+    }
+    return isVellosHullId(shipData?.id)
+        && (shipData?.physics.armor ?? 0) <= 1
+        && (armor === undefined || armor.max <= 1);
 }
 
 /**
@@ -47,19 +68,31 @@ export const VellosFuelRegenSystem = new System({
         }
         const vellosRegen = VELLOS_FUEL_REGEN_PER_SEC[ship.id];
         const rawEnergyRecharge = shipPhysics?.energyRecharge ?? 0;
-        const finiteEnergyRecharge = Number.isFinite(rawEnergyRecharge) ? rawEnergyRecharge : 0;
+        const finiteEnergyRecharge = Number.isFinite(rawEnergyRecharge)
+            ? Math.max(0, rawEnergyRecharge)
+            : 0;
+        const rawBaseHullRecharge = shipData?.physics.energyRecharge ?? 0;
+        const baseHullRecharge = Number.isFinite(rawBaseHullRecharge)
+            ? Math.max(0, rawBaseHullRecharge)
+            : 0;
+        const outfitRechargeBonus = Math.max(0, finiteEnergyRecharge - baseHullRecharge);
         const regenPerSec = vellosRegen !== undefined
-            ? Math.max(vellosRegen, finiteEnergyRecharge)
+            ? vellosRegen + outfitRechargeBonus
             : finiteEnergyRecharge;
         if (regenPerSec <= 0) {
             return;
         }
-        const maxFuel = Math.max(
+        const capacityFromShip = Math.max(
             shipData?.fuelCapacity ?? 0,
             shipPhysics?.energy ?? 0,
-            vellosRegen !== undefined ? 1_000 : 0,
         );
-        const currentFuel = playerState.fuel ?? 0;
+        const maxFuel = capacityFromShip > 0
+            ? capacityFromShip
+            : (vellosRegen !== undefined ? 500 : 0);
+        const authority = entity.components.get(CombatAuthorityComponent);
+        const currentFuel = (authority && !authority.retired)
+            ? authority.balance.fuel
+            : (playerState.combatResources?.fuel ?? playerState.fuel ?? 0);
         if (currentFuel >= maxFuel) {
             return;
         }
@@ -68,12 +101,14 @@ export const VellosFuelRegenSystem = new System({
             currentFuel + regenPerSec * (time.delta_s || 0.016),
         );
         playerState.fuel = nextFuel;
-        if (playerState.combatResources) {
-            playerState.combatResources.fuel = nextFuel;
-        }
-        const authority = entity.components.get(CombatAuthorityComponent);
         if (authority && !authority.retired) {
-            authority.regenFuel(nextFuel);
+            authority.regenFuel(nextFuel, nextFuel >= maxFuel);
+            if (playerState.combatResources) {
+                playerState.combatResources.revision = authority.balance.revision;
+                playerState.combatResources.fuel = authority.balance.fuel;
+            }
+        } else if (playerState.combatResources) {
+            playerState.combatResources.fuel = nextFuel;
         }
     },
 });

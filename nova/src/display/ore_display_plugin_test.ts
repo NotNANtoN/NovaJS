@@ -15,54 +15,82 @@ import { createInitialPlayerState, PlayerStateComponent } from '../nova_plugin/p
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { AnimationGraphic } from './animation_graphic';
 import { AnimationGraphicComponent } from './animation_graphic_plugin';
-import { OreDisplayPlugin, oreVisualSpec } from './ore_display_plugin';
+import { OreDisplayPlugin, OreShapeKind, oreVisualSpec } from './ore_display_plugin';
 import { PlanetaryHarvestDisplayPlugin } from './planetary_harvest_display_plugin';
 import { Space } from './space_resource';
 import { Stage } from './stage_resource';
 
-function makeMockGraphic(): AnimationGraphic {
+function makeMockGraphic(): { graphic: AnimationGraphic; baseSprite: PIXI.Sprite } {
     const container = new PIXI.Container();
-    const sprite = new PIXI.Sprite();
-    container.addChild(sprite);
-    return {
+    const baseSprite = new PIXI.Sprite();
+    baseSprite.label = 'RetailAsteroidSprite';
+    container.addChild(baseSprite);
+    const graphic = {
         container,
-        sprites: new Map([['baseImage', { pixiSprite: sprite }]]),
+        sprites: new Map([['baseImage', { pixiSprite: baseSprite }]]),
         managed: { disposed: false },
         built: true,
     } as unknown as AnimationGraphic;
+    return { graphic, baseSprite };
 }
 
 describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
-    it('assigns distinct tints, scales, halos, shimmers, and sparkle rings across all 4 rarity tiers', () => {
-        const common = oreVisualSpec('Water Ice', 'common');
-        const industrial = oreVisualSpec('Refined Metal', 'industrial');
-        const rare = oreVisualSpec('Rare Crystals', 'rare');
-        const jackpot = oreVisualSpec('Salvage Core', 'jackpot');
+    it('maps commodities cleanly to all 6 distinct 3D shape archetypes with compact display sizes and understated glints', () => {
+        const waterIce = oreVisualSpec('Water Ice', 'common');
+        const silicates = oreVisualSpec('Silicates', 'common');
+        const refinedMetal = oreVisualSpec('Refined Metal', 'industrial');
+        const fuelIsotopes = oreVisualSpec('Fuel Isotopes', 'industrial');
+        const rareCrystals = oreVisualSpec('Rare Crystals', 'rare');
+        const quantumDust = oreVisualSpec('Quantum Dust', 'rare');
+        const exoticMinerals = oreVisualSpec('Exotic Minerals', 'rare');
+        const salvageCore = oreVisualSpec('Salvage Core', 'jackpot');
 
-        expect(common.hasGlow).toBeFalse();
-        expect(common.hasShimmer).toBeFalse();
-        expect(common.hasSparkleRing).toBeFalse();
-        expect(common.scale).toBeLessThan(industrial.scale);
+        expect(waterIce.shape).toBe('ice_shard');
+        expect(silicates.shape).toBe('ore_nugget');
+        expect(refinedMetal.shape).toBe('alloy_crate');
+        expect(fuelIsotopes.shape).toBe('fuel_cell');
+        expect(rareCrystals.shape).toBe('crystal_cluster');
+        expect(quantumDust.shape).toBe('crystal_cluster');
+        expect(exoticMinerals.shape).toBe('crystal_cluster');
+        expect(salvageCore.shape).toBe('salvage_core');
 
-        expect(industrial.hasGlow).toBeTrue();
-        expect(industrial.hasShimmer).toBeFalse();
-        expect(industrial.hasSparkleRing).toBeFalse();
+        const allShapes = new Set<OreShapeKind>([
+            waterIce.shape,
+            silicates.shape,
+            refinedMetal.shape,
+            fuelIsotopes.shape,
+            rareCrystals.shape,
+            salvageCore.shape,
+        ]);
+        expect(allShapes.size).toBe(6);
 
-        expect(rare.hasGlow).toBeTrue();
-        expect(rare.hasShimmer).toBeTrue();
-        expect(rare.hasSparkleRing).toBeFalse();
-        expect(rare.scale).toBeGreaterThan(industrial.scale);
+        // Compact 13-19px world sizes ascending cleanly by rarity tier
+        expect(waterIce.displaySize).toBe(13);
+        expect(silicates.displaySize).toBe(13);
+        expect(refinedMetal.displaySize).toBe(15);
+        expect(fuelIsotopes.displaySize).toBe(15);
+        expect(rareCrystals.displaySize).toBe(17);
+        expect(salvageCore.displaySize).toBe(19);
 
-        expect(jackpot.hasGlow).toBeTrue();
-        expect(jackpot.hasShimmer).toBeTrue();
-        expect(jackpot.hasSparkleRing).toBeTrue();
-        expect(jackpot.scale).toBeGreaterThan(rare.scale);
+        // Common & industrial have zero glow/halo; rare & jackpot have compact subtle glint only (alpha <= 0.28, no giant ring)
+        for (const plain of [waterIce, silicates, refinedMetal, fuelIsotopes]) {
+            expect(plain.hasGlow).toBeFalse();
+            expect(plain.hasShimmer).toBeFalse();
+            expect(plain.hasSparkleRing).toBeFalse();
+            expect(plain.haloRadius).toBe(0);
+        }
+        for (const special of [rareCrystals, quantumDust, exoticMinerals, salvageCore]) {
+            expect(special.hasGlow).toBeTrue();
+            expect(special.hasSparkleRing).toBeFalse();
+            expect(special.maxGlowAlpha).toBeLessThanOrEqual(0.28);
+            expect(special.haloRadius).toBeLessThanOrEqual(special.displaySize * 0.65);
+        }
 
-        // Distinct tints across tiers
-        expect(new Set([common.tint, industrial.tint, rare.tint, jackpot.tint]).size).toBe(4);
+        // Distinct rare crystal palettes across cyan / emerald / amethyst
+        expect(new Set([rareCrystals.primaryColor, exoticMinerals.primaryColor, quantumDust.primaryColor]).size).toBe(3);
     });
 
-    it('attaches visual layers once (zero per-frame allocations), rebuilds on container replacement, and disposes cleanly on DeleteEvent', () => {
+    it('replaces oversized retail asteroid sprite with a compact 3D collectible sprite, keeps glow subtle, and disposes cleanly on DeleteEvent', () => {
         const world = new World('ore-display-test');
         world.addPlugin(TimePlugin);
         world.addPlugin(OreDisplayPlugin);
@@ -70,7 +98,7 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
         const time = world.resources.get(TimeResource)!;
         time.time = 1_000;
 
-        const graphic = makeMockGraphic();
+        const { graphic, baseSprite } = makeMockGraphic();
         const oreEntity = new Entity('ore-jackpot')
             .addComponent(OreComponent, {
                 asteroidId: 'nova:140',
@@ -83,31 +111,62 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
         world.entities.set('ore-jackpot', oreEntity);
 
         world.step();
-        // Base sprite + halo + shimmer + sparkle ring = 4 children
+        // Original retail asteroid sprite MUST be hidden
+        expect(baseSprite.visible).toBeFalse();
+        // Base (hidden) + subtle glint + 3D body + compact specular shimmer = 4 children
         expect(graphic.container.children.length).toBe(4);
-        const halo = graphic.container.children[0] as PIXI.Graphics;
-        const ring = graphic.container.children[3] as PIXI.Graphics;
-        const initialRingRot = ring.rotation;
+        const glint = graphic.container.children.find(c => c.label === 'OreGlint:jackpot') as PIXI.Graphics;
+        const body = graphic.container.children.find(c => c.label.includes('salvage_core'))!;
+        const shimmer = graphic.container.children.find(c => c.label === 'OreSpecularGlint:jackpot') as PIXI.Graphics;
+        expect(glint).toBeDefined();
+        expect(body).toBeDefined();
+        expect(shimmer).toBeDefined();
+        expect(glint.alpha).toBeLessThanOrEqual(0.28);
+        expect(shimmer.alpha).toBeLessThanOrEqual(0.28);
 
-        // Stepping again does NOT allocate additional children and animates rotation
+        const initialShimmerRot = shimmer.rotation;
+
+        // Stepping again does NOT allocate additional children and animates gently within alpha cap
         time.time = 1_500;
         world.step();
         expect(graphic.container.children.length).toBe(4);
-        expect(ring.rotation).not.toBe(initialRingRot);
-        expect(halo.destroyed).toBeFalse();
+        expect(shimmer.rotation).not.toBe(initialShimmerRot);
+        expect(glint.alpha).toBeLessThanOrEqual(0.28);
+        expect(glint.destroyed).toBeFalse();
+        expect(body.destroyed).toBeFalse();
 
-        // Replacing AnimationGraphic with a new container disposes old graphics and rebuilds on the new container
-        const replacementGraphic = makeMockGraphic();
+        // Common pickup creates ONLY the compact 3D body (zero glow/glint children)
+        const { graphic: commonGraphic, baseSprite: commonBase } = makeMockGraphic();
+        world.entities.set('ore-common', new Entity('ore-common')
+            .addComponent(OreComponent, {
+                asteroidId: 'nova:140',
+                commodity: 'Water Ice',
+                tons: 2,
+                spin: 0.2,
+                rarity: 'common',
+            })
+            .addComponent(AnimationGraphicComponent, commonGraphic));
+        world.step();
+        expect(commonBase.visible).toBeFalse();
+        // Hidden base sprite + 1 compact ice_shard body = 2 children (zero glow!)
+        expect(commonGraphic.container.children.length).toBe(2);
+        expect(commonGraphic.container.children.some(c => c.label.includes('ice_shard'))).toBeTrue();
+
+        // Replacing AnimationGraphic with a new container disposes old graphics and rebuilds cleanly
+        const { graphic: replacementGraphic, baseSprite: replacementBase } = makeMockGraphic();
         oreEntity.components.set(AnimationGraphicComponent, replacementGraphic);
         world.step();
-        expect(halo.destroyed).toBeTrue();
+        expect(glint.destroyed).toBeTrue();
+        expect(body.destroyed).toBeTrue();
+        expect(replacementBase.visible).toBeFalse();
         expect(replacementGraphic.container.children.length).toBe(4);
-        const replacementHalo = replacementGraphic.container.children[0] as PIXI.Graphics;
+        const replacementGlint = replacementGraphic.container.children
+            .find(c => c.label === 'OreGlint:jackpot') as PIXI.Graphics;
 
         // Deleting entity cleanly disposes attached graphics
         world.entities.delete('ore-jackpot');
         world.step();
-        expect(replacementHalo.destroyed).toBeTrue();
+        expect(replacementGlint.destroyed).toBeTrue();
     });
 
     it('hides the PlanetaryHarvestDisplayPlugin prompt HUD immediately when the player ship is removed on landing', () => {
