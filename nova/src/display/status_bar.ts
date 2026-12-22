@@ -131,6 +131,22 @@ export function extractPlanetThumbnailTexture(
     return undefined;
 }
 
+export function computeMapPlanetIconSize(
+    textureMaxDim: number,
+    basePx: number,
+    minPx: number,
+    maxPx: number,
+    isStation = false,
+): number {
+    if (!Number.isFinite(textureMaxDim) || textureMaxDim <= 0) {
+        return Math.round((isStation ? Math.max(minPx, basePx * 0.78) : basePx) * 10) / 10;
+    }
+    const ratio = Math.pow(textureMaxDim / 130, 0.78);
+    const stationFactor = isStation ? 0.78 : 1;
+    const raw = basePx * ratio * stationFactor;
+    return Math.round(Math.max(minPx, Math.min(maxPx, raw)) * 10) / 10;
+}
+
 function shortenRadarPlanetName(name: string): string {
     const trimmed = name.trim();
     if (trimmed.length <= 11) {
@@ -613,20 +629,23 @@ class StatusBar {
             const accentColor = isStation ? 0x38e8ff : (isInhabited ? 0x60c8ff : 0xf59e0b);
             const thumbTex = extractPlanetThumbnailTexture(graphic);
 
+            let iconRadius = isStation ? 4 : 3.6;
             if (thumbTex) {
                 const sprite = this.getRadarPlanetSprite(planetSpriteIdx++);
                 if (sprite.texture !== thumbTex) {
                     sprite.texture = thumbTex;
                 }
                 const maxDim = Math.max(1, thumbTex.width, thumbTex.height);
-                sprite.scale.set(13 / maxDim);
+                const iconSize = computeMapPlanetIconSize(maxDim, 11, 6.5, 15, isStation);
+                iconRadius = iconSize * 0.5;
+                sprite.scale.set(iconSize / maxDim);
                 sprite.position.set(px, py);
                 sprite.visible = true;
 
                 if (isNavTarget && targetBlink) {
-                    this.radar.circle(px, py, 7.5).stroke({ width: 1.4, color: 0xffea00, alpha: 1 });
+                    this.radar.circle(px, py, iconRadius + 2).stroke({ width: 1.4, color: 0xffea00, alpha: 1 });
                 } else {
-                    this.radar.circle(px, py, 7).stroke({ width: 0.9, color: accentColor, alpha: 0.72 });
+                    this.radar.circle(px, py, iconRadius + 1.4).stroke({ width: 0.9, color: accentColor, alpha: 0.72 });
                 }
             } else {
                 if (isStation) {
@@ -659,7 +678,7 @@ class StatusBar {
                 }
                 label.position.set(
                     Math.max(18, Math.min(radarW - 18, px)),
-                    Math.min(radarH - 10, py + 7.5),
+                    Math.min(radarH - 10, py + iconRadius + 2.5),
                 );
                 label.visible = true;
             }

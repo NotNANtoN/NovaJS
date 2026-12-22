@@ -335,8 +335,8 @@ export function buildConquestSimGameData(): MockGameData {
             id: 'conquest:hyperthrusters',
             name: 'Overdrive Thruster Pack',
             price: 35_000,
-            max: 5,
-            physics: { freeMass: 4, speed: 95, acceleration: 140, turnRate: 0.6 },
+            max: 3,
+            physics: { freeMass: 4, speed: 22, acceleration: 35, turnRate: 0.45 },
         },
         {
             ...getDefaultOutfitData(),

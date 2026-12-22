@@ -46,7 +46,16 @@ export function outfitsStateFromRecord(
 export function applyOutfitPhysics(basePhysics: ShipPhysics,
     outfits: Iterable<readonly [OutfitData, number /* count */]>) {
     const physics: ShipPhysics = { ...basePhysics };
+    const baseMass = Math.max(1, basePhysics.mass ?? 1);
+    const heavyThrusterScale = baseMass > 400
+        ? Math.max(0.25, Math.min(1, 400 / baseMass))
+        : 1;
+    let addedSpeed = 0;
+    let addedAccel = 0;
+    let addedTurnRate = 0;
+
     for (const [outfit, count] of outfits) {
+        if (count <= 0) continue;
         for (const [uncast, val] of Object.entries(outfit.physics)) {
             const key = uncast as keyof OutfitPhysics;
             if (typeof val === 'number') {
@@ -55,12 +64,38 @@ export function applyOutfitPhysics(basePhysics: ShipPhysics,
                     physics.mass = (physics.mass ?? 0) + val * count;
                 } else if (key === 'freeCargo') {
                     physics.freeCargo = (physics.freeCargo ?? 0) + val * count;
+                } else if (key === 'speed' && val > 0) {
+                    addedSpeed += val * count * heavyThrusterScale;
+                } else if (key === 'acceleration' && val > 0) {
+                    addedAccel += val * count * heavyThrusterScale;
+                } else if (key === 'turnRate' && val > 0) {
+                    addedTurnRate += val * count * heavyThrusterScale;
                 } else if (Object.prototype.hasOwnProperty.call(physics, key)) {
                     (physics[key] as number) += val * count;
                 }
             }
         }
     }
+
+    if (addedSpeed > 0) {
+        const maxHeavyAddedSpeed = baseMass > 400 && basePhysics.speed > 0
+            ? basePhysics.speed * 0.35
+            : Infinity;
+        physics.speed += Math.min(addedSpeed, maxHeavyAddedSpeed);
+    }
+    if (addedAccel > 0) {
+        const maxHeavyAddedAccel = baseMass > 400 && basePhysics.acceleration > 0
+            ? basePhysics.acceleration * 0.55
+            : Infinity;
+        physics.acceleration += Math.min(addedAccel, maxHeavyAddedAccel);
+    }
+    if (addedTurnRate > 0) {
+        const maxHeavyAddedTurn = baseMass > 400 && basePhysics.turnRate > 0
+            ? basePhysics.turnRate * 0.5
+            : Infinity;
+        physics.turnRate += Math.min(addedTurnRate, maxHeavyAddedTurn);
+    }
+
     if (physics.shieldRecharge !== undefined) {
         physics.shieldRecharge = Math.max(0, physics.shieldRecharge);
     }

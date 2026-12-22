@@ -23,6 +23,7 @@ import {
     MegaSystemMapControlSystem,
     MegaSystemMapResource,
 } from './mega_system_map';
+import { computeMapPlanetIconSize } from './status_bar';
 
 describe('MegaSystemMap & Sensor Upgrade Progression', () => {
     it('grants local 1,800u sensors to entry hulls, full-system telemetry with Deep-Space Scanner or Tier 4+ hulls', () => {
@@ -248,5 +249,18 @@ describe('Rule-based bot dogfighting improvements', () => {
         };
         const picked = getPrimaryForwardWeapon(weapons as never, mockGameData as never);
         expect(picked?.id).toBe('nova:130');
+    });
+
+    it('scales map planet icons proportionally from stations/moons up to gas giants while staying within bounds', () => {
+        const station = computeMapPlanetIconSize(70, 19, 10, 28, true);
+        const smallMoon = computeMapPlanetIconSize(75, 19, 10, 28, false);
+        const earth = computeMapPlanetIconSize(130, 19, 10, 28, false);
+        const gasGiant = computeMapPlanetIconSize(220, 19, 10, 28, false);
+
+        expect(station).toBeGreaterThanOrEqual(10);
+        expect(station).toBeLessThan(smallMoon);
+        expect(smallMoon).toBeLessThan(earth);
+        expect(earth).toBeLessThan(gasGiant);
+        expect(gasGiant).toBeLessThanOrEqual(28);
     });
 });

@@ -141,12 +141,14 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         }
 
         // 60 concurrent ships at 20 Hz staggered = 20 micro evals + 2 macro evals per 60 Hz tick.
-        // Measure median batch time (p50 across 25 batches of 20 ticks) so OS preemption spikes
-        // from 8 parallel test workers do not cause false timing flakes.
+        // Measure process CPU time (user + system) across 25 batches of 20 ticks so OS scheduling
+        // preemption from parallel test workers does not cause false wall-clock timing flakes.
         const batches = 25;
         const ticksPerBatch = 20;
         const perTickSamples: number[] = [];
+        const hasCpuUsage = typeof process !== 'undefined' && typeof process.cpuUsage === 'function';
         for (let b = 0; b < batches; b++) {
+            const cpu0 = hasCpuUsage ? process.cpuUsage() : undefined;
             const t0 = performance.now();
             for (let tick = 0; tick < ticksPerBatch; tick++) {
                 for (let s = 0; s < 14; s++) {
@@ -159,7 +161,13 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
                     evalMacroModePolicy(obsMac, 0x7f);
                 }
             }
-            perTickSamples.push((performance.now() - t0) / ticksPerBatch);
+            const elapsedMs = cpu0
+                ? (() => {
+                    const d = process.cpuUsage(cpu0);
+                    return (d.user + d.system) / 1000;
+                })()
+                : performance.now() - t0;
+            perTickSamples.push(elapsedMs / ticksPerBatch);
         }
         perTickSamples.sort((a, b) => a - b);
         const medianMsPerTick = perTickSamples[Math.floor(perTickSamples.length / 2)]!;

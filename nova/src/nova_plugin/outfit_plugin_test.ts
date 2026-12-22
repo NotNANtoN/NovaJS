@@ -94,4 +94,45 @@ describe('applyOutfitPhysics', () => {
         expect(result.freeCargo).toBe(20 + 20);
         expect(result.shieldRecharge).toBe(5 + 15);
     });
+
+    it('scales thruster speed/accel/turn bonuses down on heavy capital hulls while keeping full boost on light ships', () => {
+        const hyperthrusters: OutfitData = {
+            ...getDefaultOutfitData(),
+            id: 'conquest:hyperthrusters',
+            max: 3,
+            physics: {
+                freeMass: 10,
+                speed: 22,
+                acceleration: 35,
+                turnRate: 0.45,
+            },
+        };
+
+        const lightFighter: ShipPhysics = {
+            ...getDefaultShipPhysics(),
+            mass: 120,
+            freeMass: 60,
+            speed: 195,
+            acceleration: 240,
+            turnRate: 2.1,
+        };
+        const boostedFighter = applyOutfitPhysics(lightFighter, [[hyperthrusters, 3]]);
+        expect(boostedFighter.speed).toBeCloseTo(195 + 66, 5);
+        expect(boostedFighter.acceleration).toBeCloseTo(240 + 105, 5);
+        expect(boostedFighter.turnRate).toBeCloseTo(2.1 + 1.35, 5);
+
+        const fedCarrier: ShipPhysics = {
+            ...getDefaultShipPhysics(),
+            mass: 2500,
+            freeMass: 400,
+            speed: 75,
+            acceleration: 45,
+            turnRate: 0.78,
+        };
+        const boostedCarrier = applyOutfitPhysics(fedCarrier, [[hyperthrusters, 3]]);
+        expect(boostedCarrier.speed).toBeGreaterThan(fedCarrier.speed);
+        expect(boostedCarrier.speed).toBeLessThanOrEqual(fedCarrier.speed * 1.35 + 1e-6);
+        expect(boostedCarrier.acceleration).toBeLessThanOrEqual(fedCarrier.acceleration * 1.55 + 1e-6);
+        expect(boostedCarrier.turnRate).toBeLessThanOrEqual(fedCarrier.turnRate * 1.5 + 1e-6);
+    });
 });
