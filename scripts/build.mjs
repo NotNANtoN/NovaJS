@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { cp, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { execSync } from "node:child_process";
@@ -11,7 +11,12 @@ const distPath = path.join(projectRoot, "dist");
 const buildInfoFile = path.join(projectRoot, "nova/src/client/build_info.json");
 
 await rm(path.join(distPath, "chunks"), { recursive: true, force: true });
+await rm(path.join(distPath, "assets"), { recursive: true, force: true });
 await mkdir(distPath, { recursive: true });
+const sourceAssetsDir = path.join(projectRoot, "nova/assets");
+if (existsSync(sourceAssetsDir)) {
+    await cp(sourceAssetsDir, path.join(distPath, "assets"), { recursive: true });
+}
 
 let commitHash = process.env.BUILD_COMMIT || process.env.GITHUB_SHA?.slice(0, 7) || "";
 let commitMessage = process.env.BUILD_MESSAGE || "";

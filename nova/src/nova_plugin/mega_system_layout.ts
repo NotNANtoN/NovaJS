@@ -22,6 +22,8 @@ export const MEGA_RETREAT_SAFE_RADIUS = 4_300;
 /** Soft inward boundary radius that bots stay inside while roaming (leaves braking margin before MEGA_SAFE_RADIUS). */
 export const MEGA_BOT_ROAM_RADIUS = 3_750;
 
+/** Distinct hostile government ID for Deep-Space Alien Boundary Guardians. */
+export const ALIEN_GUARDIAN_GOVT = 999;
 /** Credit bounty awarded for destroying a Deep-Space Alien Boundary Guardian. */
 export const MEGA_GUARDIAN_BOUNTY_CREDITS = 150_000;
 /** Maximum simultaneous Alien Boundary Guardians active in the mega-system. */

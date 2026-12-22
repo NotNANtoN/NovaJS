@@ -35,6 +35,7 @@ import { EntityBudgetResource, reserveEntity } from './entity_budget';
 import { GameDataResource } from './game_data_resource';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import {
+    ALIEN_GUARDIAN_GOVT,
     MEGA_GUARDIAN_BOUNTY_CREDITS,
     MEGA_GUARDIAN_RADIUS,
     MEGA_MAX_ACTIVE_GUARDIANS,
@@ -49,13 +50,16 @@ import {
 } from './mega_system_layout';
 import { GovtComponent } from './npc_components';
 import { makeNpc } from './npc_plugin';
+import { OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlanetComponent, PlanetDataComponent } from './planet_plugin';
 import { PlayerStateComponent } from './player_state';
 import { isFfaMegaRealmMode, RealmModeResource } from './realm';
-import { ShipComponent } from './ship_plugin';
+import { markShipOutfitsHull, ShipComponent } from './ship_plugin';
 import { Stat } from './stat';
 import { TargetComponent } from './target_component';
+
+export { ALIEN_GUARDIAN_GOVT };
 
 export const AlienGuardianCodec = t.type({
     tier: t.number,
@@ -72,23 +76,42 @@ replicationPolicies.register(AlienGuardianComponent, {
 });
 excludeFromStateHash(AlienGuardianComponent.name);
 
-/** Distinct hostile government ID for Deep-Space Alien Boundary Guardians. */
-export const ALIEN_GUARDIAN_GOVT = 999;
+export interface AlienGuardianHullSpec {
+    readonly id: string;
+    readonly callsign: string;
+}
 
-const ALIEN_GUARDIAN_HULL_CANDIDATES = [
-    'nova:187', // Federation Carrier
-    'nova:157', // Auroran Carrier
-    'nova:145', // Federation Destroyer
-    'nova:156', // Auroran Cruiser
-    'nova:143', // Patrol Boat
-    'nova:128', // Fallback
+/**
+ * Authentic EV Nova deep-space Alien ship resources (Category: Nova-Alien Ships).
+ * Each spawns with its own retail alien sprite, physics, and native alien weapons:
+ * - `nova:168` Wraith Adult  — Wraith Graviton Beam (Adult), Wraith Cloak, inertialess
+ * - `nova:176` Krypt Pod     — Shield-piercing Nanites, extreme regen
+ * - `nova:171` Hyperioid     — Solar Lance, ethereal star-feeding alien
+ * - `nova:169` Wraith Youth  — Wraith Graviton Beam (Youth), Wraith Cloak
+ */
+export const ALIEN_GUARDIAN_PRIMARY_HULLS: readonly AlienGuardianHullSpec[] = [
+    { id: 'nova:168', callsign: 'Void Wraith' },
+    { id: 'nova:176', callsign: 'Krypt Sentinel' },
+    { id: 'nova:171', callsign: 'Abyssal Hyperioid' },
+    { id: 'nova:169', callsign: 'Wraith Stalker' },
 ] as const;
 
-const GUARDIAN_CALLSIGNS = [
-    'Void Leviathan',
-    'Perimeter Archon',
-    'Deep-Space Reaper',
-    'Abyssal Sentinel',
+/**
+ * Secondary biomechanical Polaris warships (Capacitor Pulse Lasers, Polaron Torpedoes,
+ * Manta Bays) used only if a custom dataset omits the core Alien hulls above.
+ */
+export const ALIEN_GUARDIAN_POLARIS_HULLS: readonly AlienGuardianHullSpec[] = [
+    { id: 'nova:164', callsign: "Nil'kemorya Raven" },
+    { id: 'nova:162', callsign: 'Polaris Scarab' },
+    { id: 'nova:158', callsign: 'Polaris Arachnid' },
+] as const;
+
+/** Headless / MockGameData fallback only when no retail alien or Polaris ships exist. */
+const ALIEN_GUARDIAN_MOCK_FALLBACK_HULLS: readonly AlienGuardianHullSpec[] = [
+    { id: 'nova:143', callsign: 'Void Leviathan' },
+    { id: 'nova:153', callsign: 'Perimeter Archon' },
+    { id: 'nova:141', callsign: 'Deep-Space Reaper' },
+    { id: 'nova:128', callsign: 'Abyssal Sentinel' },
 ] as const;
 
 interface MegaSystemRuntimeState {
@@ -98,6 +121,8 @@ interface MegaSystemRuntimeState {
     lastGuardianSpawnAt: number;
     allSafeSince?: number;
     guardianSeq: number;
+    guardianPrewarmStarted: boolean;
+    guardianPrewarmSettled: boolean;
 }
 
 const MegaSystemRuntimeResource =
@@ -111,6 +136,8 @@ function createMegaRuntime(): MegaSystemRuntimeState {
         lastGuardianSpawnAt: -Infinity,
         allSafeSince: undefined,
         guardianSeq: 0,
+        guardianPrewarmStarted: false,
+        guardianPrewarmSettled: false,
     };
 }
 
@@ -265,13 +292,76 @@ export const MegaSystemStarHazardSystem = new System({
     },
 });
 
-function pickGuardianHullId(gameData: import('novadatainterface/GameDataInterface').GameDataInterface): string {
-    for (const id of ALIEN_GUARDIAN_HULL_CANDIDATES) {
-        if (gameData.data.Ship.getCached?.(id)) {
-            return id;
-        }
+function prewarmAlienGuardianAssets(
+    gameData: import('novadatainterface/GameDataInterface').GameDataInterface,
+    runtime: MegaSystemRuntimeState,
+): void {
+    if (runtime.guardianPrewarmStarted) {
+        return;
     }
-    return 'nova:187';
+    runtime.guardianPrewarmStarted = true;
+    const allSpecs = [
+        ...ALIEN_GUARDIAN_PRIMARY_HULLS,
+        ...ALIEN_GUARDIAN_POLARIS_HULLS,
+    ];
+    void Promise.all(allSpecs.map(async spec => {
+        try {
+            const ship = await gameData.data.Ship.get(spec.id);
+            if (!ship) return;
+            const outfitIds = Object.keys(ship.outfits ?? {});
+            await Promise.all(outfitIds.map(async outfitId => {
+                try {
+                    const outfit = await gameData.data.Outfit.get(outfitId);
+                    if (!outfit?.weapons) return;
+                    await Promise.all(Object.keys(outfit.weapons).map(weaponId =>
+                        gameData.data.Weapon.get(weaponId).catch(() => undefined),
+                    ));
+                } catch {
+                    // Ignore missing optional outfit
+                }
+            }));
+        } catch {
+            // Hull absent in non-retail/mock datasets
+        }
+    })).finally(() => {
+        runtime.guardianPrewarmSettled = true;
+    });
+}
+
+export function selectAlienGuardianSpec(
+    gameData: import('novadatainterface/GameDataInterface').GameDataInterface,
+    seq: number,
+    allowMockFallback: boolean,
+): { spec: AlienGuardianHullSpec; ship: import('novadatainterface/ShipData').ShipData } | undefined {
+    const pickFromPool = (pool: readonly AlienGuardianHullSpec[]) => {
+        const available: Array<{ spec: AlienGuardianHullSpec; ship: import('novadatainterface/ShipData').ShipData }> = [];
+        for (const spec of pool) {
+            const ship = gameData.data.Ship.getCached?.(spec.id);
+            if (ship) {
+                available.push({ spec, ship });
+            }
+        }
+        if (available.length === 0) {
+            return undefined;
+        }
+        const armed = available.filter(entry => Object.keys(entry.ship.outfits ?? {}).length > 0);
+        const candidates = armed.length > 0 ? armed : available;
+        const idx = ((seq % candidates.length) + candidates.length) % candidates.length;
+        return candidates[idx];
+    };
+
+    const primary = pickFromPool(ALIEN_GUARDIAN_PRIMARY_HULLS);
+    if (primary) {
+        return primary;
+    }
+    const polaris = pickFromPool(ALIEN_GUARDIAN_POLARIS_HULLS);
+    if (polaris) {
+        return polaris;
+    }
+    if (!allowMockFallback) {
+        return undefined;
+    }
+    return pickFromPool(ALIEN_GUARDIAN_MOCK_FALLBACK_HULLS);
 }
 
 /**
@@ -313,6 +403,11 @@ export const MegaSystemBoundaryGuardianSystem = new System({
         if (platform !== 'node' || !isFfaMegaRealmMode(realmMode)) {
             return;
         }
+
+        // Pre-warm authentic EV Nova alien ships (Wraith, Krypt Pod, Hyperioid) and
+        // their native weapons as soon as FFA Mega boots so the first perimeter breach
+        // spawns real alien assets immediately instead of falling back.
+        prewarmAlienGuardianAssets(gameData, runtime);
 
         const safeSq = MEGA_SAFE_RADIUS * MEGA_SAFE_RADIUS;
         const guardianTriggerSq = MEGA_GUARDIAN_RADIUS * MEGA_GUARDIAN_RADIUS;
@@ -387,12 +482,15 @@ export const MegaSystemBoundaryGuardianSystem = new System({
             && guardians.length < MEGA_MAX_ACTIVE_GUARDIANS
             && time.time - runtime.lastGuardianSpawnAt >= 3_500
         ) {
-            const hullId = pickGuardianHullId(gameData);
-            const cachedShip = gameData.data.Ship.getCached?.(hullId);
-            if (!cachedShip) {
-                void gameData.data.Ship.get(hullId).catch(() => undefined);
+            const chosen = selectAlienGuardianSpec(
+                gameData,
+                runtime.guardianSeq,
+                runtime.guardianPrewarmSettled,
+            );
+            if (!chosen) {
                 return;
             }
+            const { spec, ship: cachedShip } = chosen;
             const angle = Math.atan2(farthestIntruder.y, farthestIntruder.x);
             const spread = (guardians.length === 0 ? 0.14 : -0.14);
             const spawnDist = farthestIntruder.dist + 550;
@@ -401,7 +499,7 @@ export const MegaSystemBoundaryGuardianSystem = new System({
                 Math.sin(angle + spread) * spawnDist,
             );
             const facingInward = new Angle(angle + Math.PI);
-            const callsign = GUARDIAN_CALLSIGNS[runtime.guardianSeq % GUARDIAN_CALLSIGNS.length]!;
+            const callsign = spec.callsign;
             runtime.guardianSeq++;
 
             const guardianEntity = makeNpc(cachedShip);
@@ -425,18 +523,25 @@ export const MegaSystemBoundaryGuardianSystem = new System({
                 bountyCredits: MEGA_GUARDIAN_BOUNTY_CREDITS,
                 callsign,
             });
+            // Preserve the alien ship's authentic retail outfits & weapons (Wraith Graviton Beam,
+            // Krypt Nanites, Hyperioid Solar Lance, Polaris beams/torpedoes) immediately on spawn.
+            markShipOutfitsHull(guardianEntity, cachedShip.id);
+            guardianEntity.components.set(
+                OutfitsStateComponent,
+                outfitsStateFromRecord(cachedShip.outfits),
+            );
             // Boss-tier durability — scary strong, yet genuinely killable by maxed whales or coordinated fire!
             const shieldMax = Math.max(1_800, (cachedShip.physics.shield ?? 0) * 1.4);
             const armorMax = Math.max(1_200, (cachedShip.physics.armor ?? 0) * 1.3);
             guardianEntity.components.set(ShieldComponent, new Stat({
                 current: shieldMax,
                 max: shieldMax,
-                recharge: 18,
+                recharge: Math.max(18, cachedShip.physics.shieldRecharge ?? 0),
             }));
             guardianEntity.components.set(ArmorComponent, new Stat({
                 current: armorMax,
                 max: armorMax,
-                recharge: 4,
+                recharge: Math.max(4, cachedShip.physics.armorRecharge ?? 0),
             }));
 
             entities.set(uuid(), guardianEntity);

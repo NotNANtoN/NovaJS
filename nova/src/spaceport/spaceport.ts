@@ -187,7 +187,11 @@ export class Spaceport extends Menu<Entity> {
     private readonly ncbRuntime: NcbRuntime;
     private readonly dialogContainers = new Set<PIXI.Container>();
     private data?: PlanetData;
+    private departurePosition?: [number, number];
     private combatBusy = false;
+    setDeparturePosition(position: [number, number]): void {
+        this.departurePosition = [position[0], position[1]];
+    }
     private pendingAutoSellReport?: ConquestAutoSellReport;
     private pendingContractCompletions?: ConquestContractCompletion[];
     private readonly id: string;
@@ -1347,10 +1351,11 @@ export class Spaceport extends Menu<Entity> {
             } finally { this.combatBusy = false; }
         }
         this.landedRepairOpenedAt = undefined;
-        if (this.data) {
+        const targetPosition = this.departurePosition ?? this.data?.position;
+        if (targetPosition) {
             const movement = this.input.components.get(MovementStateComponent);
             if (movement) {
-                movement.position = new Position(...this.data.position);
+                movement.position = new Position(targetPosition[0], targetPosition[1]);
                 movement.velocity = new Vector(0, 0);
             }
         }

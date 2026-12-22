@@ -36,10 +36,16 @@ import {
     megaSystemPlanetOrbitPosition,
     megaSystemPlanetOrbitPositionForId,
 } from './mega_system_layout';
-import { AlienGuardianComponent } from './mega_system_plugin';
+import {
+    ALIEN_GUARDIAN_PRIMARY_HULLS,
+    AlienGuardianComponent,
+    selectAlienGuardianSpec,
+} from './mega_system_plugin';
+import { OutfitsStateComponent } from './outfit_plugin';
 import { PlanetComponent } from './planet_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { createInitialPlayerState, PlayerStateComponent } from './player_state';
+import { ShipComponent } from './ship_plugin';
 import { Stat } from './stat';
 import { TargetComponent } from './target_component';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
@@ -280,6 +286,65 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
         const remainingGuardians = [...world.entities.values()]
             .filter(ent => ent.components.has(AlienGuardianComponent));
         expect(remainingGuardians.length).toBe(0);
+    });
+
+    it('spawns authentic EV Nova Alien ships (Wraith Adult, Krypt Pod, Hyperioid) with their own native alien weapons instead of Fed Scout Ship (nova:187)', async () => {
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'ffa_mega',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        const world = sim.getWorld(CONQUEST_SOL_SYSTEM);
+
+        // Register authentic retail alien hulls with their own alien weapon outfits
+        sim.gameData.data.Ship.map.set('nova:168', {
+            ...getDefaultShipData(),
+            id: 'nova:168',
+            name: 'Wraith Adult',
+            outfits: { 'nova:231': 1 }, // Wraith Graviton Beam (Adult)
+        });
+        sim.gameData.data.Ship.map.set('nova:176', {
+            ...getDefaultShipData(),
+            id: 'nova:176',
+            name: 'Krypt Pod',
+            outfits: { 'nova:232': 1 }, // Krypt Nanites
+        });
+        sim.gameData.data.Ship.map.set('nova:171', {
+            ...getDefaultShipData(),
+            id: 'nova:171',
+            name: 'Hyperioid',
+            outfits: { 'nova:233': 1 }, // Solar Lance
+        });
+
+        // Primary roster must never include Fed Scout Ship (nova:187)
+        expect(ALIEN_GUARDIAN_PRIMARY_HULLS.some(h => h.id === 'nova:187')).toBeFalse();
+        expect(selectAlienGuardianSpec(sim.gameData, 0, true)?.spec.id).toBe('nova:168');
+        expect(selectAlienGuardianSpec(sim.gameData, 1, true)?.spec.id).toBe('nova:176');
+        expect(selectAlienGuardianSpec(sim.gameData, 2, true)?.spec.id).toBe('nova:171');
+
+        const playerShip = makeShip(sim.gameData.data.Ship.getCached('nova:128')!);
+        const pState = createInitialPlayerState();
+        pState.gameMode = 'ffa_mega';
+        playerShip.components.set(PlayerStateComponent, pState);
+        playerShip.components.set(MultiplayerData, { owner: 'peer-alien-test' });
+        playerShip.components.set(MovementStateComponent, {
+            position: new Position(MEGA_GUARDIAN_RADIUS + 300, 0),
+            rotation: new Angle(0),
+            velocity: new Vector(0, 0),
+            accelerating: 0,
+            turning: 0,
+            turnBack: false,
+        });
+        world.entities.set('intruder-alien', playerShip);
+
+        await sim.step(3);
+
+        const spawned = [...world.entities.values()]
+            .find(ent => ent.components.has(AlienGuardianComponent));
+        expect(spawned).toBeDefined();
+        expect(spawned!.components.get(ShipComponent)?.id).toBe('nova:168');
+        expect(spawned!.components.get(AlienGuardianComponent)?.callsign).toBe('Void Wraith');
+        expect(spawned!.components.get(OutfitsStateComponent)?.get('nova:231')?.count).toBe(1);
     });
 
     it('runs a 180s deterministic 16-bot FFA Mega-System simulation with mining, cross-planet trade, upgrades, combat, zero hyperjumps, and perimeter containment', async () => {

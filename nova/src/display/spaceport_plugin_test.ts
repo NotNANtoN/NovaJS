@@ -584,4 +584,60 @@ describe('spaceport landing recovery', () => {
         expect(failSetup.world.entities.has('player')).toBeTrue();
         expect(failSetup.ship.components.has(LandingStateComponent)).toBeFalse();
     });
+
+    it('departs from the planet’s live orbital position instead of stale retail coordinates (0, 0) in the sun', async () => {
+        const { MovementStateComponent } = await import('nova_ecs/plugins/movement_plugin');
+        const { Position } = await import('nova_ecs/datatypes/position');
+        const { Vector } = await import('nova_ecs/datatypes/vector');
+        const { Angle } = await import('nova_ecs/datatypes/angle');
+        const { LandingStateComponent } = await import('../nova_plugin/landing_state');
+
+        const setup = await setupLanding();
+        const europaOrbit: [number, number] = [-1_950, 1_100];
+        setup.ship.components.set(MovementStateComponent, {
+            position: new Position(europaOrbit[0] + 15, europaOrbit[1] - 10),
+            velocity: new Vector(0, 0),
+            rotation: new Angle(0),
+            accelerating: 0,
+            turning: 0,
+            turnBack: false,
+        });
+        const planetEntity = setup.world.entities.get('planet')!;
+        // Live planet entity was repositioned by MegaSystemPlanetLayoutSystem to Europa's orbit,
+        // while static retail PlanetData still holds [0, 0] (inside the central sun!).
+        planetEntity.components.set(MovementStateComponent, {
+            position: new Position(europaOrbit[0], europaOrbit[1]),
+            velocity: new Vector(0, 0),
+            rotation: new Angle(0),
+            accelerating: 0,
+            turning: 0,
+            turnBack: false,
+        });
+
+        let receivedDeparturePos: [number, number] | undefined;
+        (setup.spaceport as any).setDeparturePosition = (pos: [number, number]) => {
+            receivedDeparturePos = pos;
+        };
+        // Even if spaceport.show simulates stale Spaceport.done() or buying a new ship at [0, 0]:
+        setup.spaceport.show.and.callFake(async (ship: Entity) => {
+            const mov = ship.components.get(MovementStateComponent);
+            if (mov) {
+                mov.position = new Position(0, 0);
+            }
+            return ship;
+        });
+
+        setup.land();
+        await setup.settle();
+
+        expect(receivedDeparturePos).toEqual(europaOrbit);
+        const departedMov = setup.ship.components.get(MovementStateComponent)!;
+        expect(departedMov.position.x).toBe(europaOrbit[0]);
+        expect(departedMov.position.y).toBe(europaOrbit[1]);
+        expect(setup.state.lastLandedPosition).toEqual(europaOrbit);
+        const ascent = setup.ship.components.get(LandingStateComponent);
+        expect(ascent?.phase).toBe('ascending');
+        expect(ascent?.planetX).toBe(europaOrbit[0]);
+        expect(ascent?.planetY).toBe(europaOrbit[1]);
+    });
 });
