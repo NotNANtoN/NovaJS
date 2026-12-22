@@ -34,7 +34,12 @@ import { DestructionStartedComponent } from './destruction_state';
 import { ArmorComponent } from './health_plugin';
 import { JumpStateComponent } from './jump_plugin';
 import { OutfitsState, OutfitsStateComponent } from './outfit_plugin';
-import { PlanetComponent, PlanetDataComponent, PlanetType } from './planet_plugin';
+import {
+    LandingStateComponent,
+    PlanetComponent,
+    PlanetDataComponent,
+    PlanetType,
+} from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import {
@@ -209,6 +214,7 @@ export const PlayerHarvestInputSystem = new System({
         Optional(HarvestBeamStateComponent),
         Optional(CloakStateComponent),
         Optional(JumpStateComponent),
+        Optional(LandingStateComponent),
         HarvestPlanetsQuery,
         PlatformResource,
         GetEntity,
@@ -223,6 +229,7 @@ export const PlayerHarvestInputSystem = new System({
         beamState,
         cloak,
         jump,
+        landing,
         planets,
         platform,
         entity,
@@ -255,6 +262,9 @@ export const PlayerHarvestInputSystem = new System({
             entity.components.set(BoardingNoticeComponent, {
                 text: 'Cannot harvest while in hyperspace.',
             });
+            return;
+        }
+        if (landing?.phase === 'descending') {
             return;
         }
 
@@ -346,6 +356,7 @@ export const ServerPlanetaryHarvestSystem = new System({
         Optional(PlayerDeathComponent),
         Optional(CloakStateComponent),
         Optional(JumpStateComponent),
+        Optional(LandingStateComponent),
         Optional(ServerReconciliationResource),
     ] as const,
     step(
@@ -367,6 +378,7 @@ export const ServerPlanetaryHarvestSystem = new System({
         playerDeath,
         cloak,
         jump,
+        landing,
         reconciliation,
     ) {
         if (platform !== 'node' || multiplayer.owner === 'server') {
@@ -387,6 +399,7 @@ export const ServerPlanetaryHarvestSystem = new System({
         };
 
         const authority = entity.components.get(CombatAuthorityComponent);
+        const isDescending = landing?.phase === 'descending';
         if (
             !request.active
             || !isArenaMode(playerState)
@@ -395,13 +408,14 @@ export const ServerPlanetaryHarvestSystem = new System({
             || (armor && armor.current <= 0)
             || cloak?.cloaked
             || jump
+            || isDescending
             || authority?.landed
         ) {
             if (!request.active) {
                 runtime.haltedSequenceByShip.delete(shipUuid);
             }
             const haltDueToState = Boolean(
-                request.active && (cloak?.cloaked || jump || authority?.landed),
+                request.active && (cloak?.cloaked || jump || isDescending || authority?.landed),
             );
             stopHarvest(haltDueToState);
             return;
@@ -494,6 +508,27 @@ export const ServerPlanetaryHarvestSystem = new System({
     },
 });
 
+const ClearHarvestOnLandingSystem = new System({
+    name: 'ClearHarvestOnLanding',
+    args: [
+        LandingStateComponent,
+        GetEntity,
+        Optional(HarvestRequestComponent),
+        Optional(HarvestBeamStateComponent),
+    ] as const,
+    step(landing, entity, request, beam) {
+        if (landing.phase !== 'descending') {
+            return;
+        }
+        if (request) {
+            entity.components.delete(HarvestRequestComponent);
+        }
+        if (beam) {
+            entity.components.delete(HarvestBeamStateComponent);
+        }
+    },
+});
+
 const PlanetaryHarvestCleanupSystem = new System({
     name: 'PlanetaryHarvestCleanup',
     events: [DeleteEvent],
@@ -524,12 +559,14 @@ export const PlanetaryHarvestPlugin: Plugin = {
         }
         world.addSystem(PlayerHarvestInputSystem);
         world.addSystem(PlanetaryHarvestInterruptSystem);
+        world.addSystem(ClearHarvestOnLandingSystem);
         world.addSystem(ServerPlanetaryHarvestSystem);
         world.addSystem(PlanetaryHarvestCleanupSystem);
     },
     remove(world) {
         world.removeSystem(PlayerHarvestInputSystem);
         world.removeSystem(PlanetaryHarvestInterruptSystem);
+        world.removeSystem(ClearHarvestOnLandingSystem);
         world.removeSystem(ServerPlanetaryHarvestSystem);
         world.removeSystem(PlanetaryHarvestCleanupSystem);
         world.resources.delete(PlanetaryHarvestRuntimeResource);

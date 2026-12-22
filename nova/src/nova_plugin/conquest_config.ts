@@ -470,6 +470,8 @@ export interface ConquestBotBrain {
     jumpDestination?: string;
     jumpArrivalMode?: ConquestBotMode;
     jumpRetryAfter?: number;
+    landingRetryAfter?: number;
+    pendingDockReason?: string;
     recentDamageAccum?: number;
     recentDamageUpdatedAt?: number;
     lastAttackerUuid?: string;

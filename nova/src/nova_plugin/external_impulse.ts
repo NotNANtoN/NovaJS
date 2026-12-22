@@ -21,15 +21,17 @@ import { PlatformResource } from './platform_plugin';
 import { DisabledComponent, PlayerDeathComponent } from './death_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { JumpStateComponent } from './jump_plugin';
+import { LandingStateComponent } from './landing_state';
 import { PlayerStateComponent } from './player_state';
 import { ShipComponent } from './ship_plugin';
 import { SystemIdResource } from './system_id_resource';
 
 export const EXTERNAL_IMPULSE_LIFETIME_MS = 2_000;
 
-// Scripted client-side flight (jumps end in a client-side system transfer)
-// and disabled drift (client-side decay) keep the owner-authored pose path.
+// Scripted client-side flight (jumps end in a client-side system transfer,
+// landing descents glide into a planet) and disabled drift keep the owner-authored pose path.
 suspendInputPredictionWhen(entity => entity.components.has(JumpStateComponent)
+    || entity.components.get(LandingStateComponent)?.phase === 'descending'
     || entity.components.get(DisabledComponent) === true);
 const Impulse = t.type({
     sequence: t.number,

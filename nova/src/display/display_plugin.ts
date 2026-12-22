@@ -20,6 +20,7 @@ import {
     shouldShowDeathOverlay,
 } from "../nova_plugin/death_plugin";
 import { JumpStateComponent } from "../nova_plugin/jump_plugin";
+import { LandingStateComponent } from "../nova_plugin/planet_plugin";
 import {
     AnimationGraphicComponent,
     AnimationGraphicPlugin,
@@ -30,6 +31,7 @@ import { FullscreenPlugin } from "./fullscreen_plugin";
 import { CloakEffectPlugin } from "./cloak_effect_plugin";
 import { CombatFxPlugin } from "./combat_fx_plugin";
 import { JumpEffectPlugin } from "./jump_effect_plugin";
+import { LandingEffectPlugin } from "./landing_effect_plugin";
 import { ParticlesPlugin } from "./particles_plugin";
 import { PilotDialogsPlugin } from "./pilot_dialogs_plugin";
 import { PlanetCornersPlugin } from "./planet_corners_plugin";
@@ -133,14 +135,16 @@ const CenterShipSystem = new System({
         CameraJuiceResource,
         Optional(ScreenSize),
         Optional(JumpStateComponent),
+        Optional(LandingStateComponent),
     ] as const,
-    step(space, movementState, statusBar, _player, time, camera, screenSize, jump) {
+    step(space, movementState, statusBar, _player, time, camera, screenSize, jump, landing) {
         const dt = Math.min(0.1, Math.max(0, time.delta_s));
-        // Disable look-ahead during hyperspace departure/arrival so warp remains centered.
+        // Disable look-ahead during hyperspace departure/arrival and landing descent so view stays centered.
         const isJumping = Boolean(jump && (jump.phase === 'departing' || jump.phase === 'arriving'));
+        const isLanding = landing?.phase === 'descending';
         let targetLookX = 0;
         let targetLookY = 0;
-        if (!isJumping) {
+        if (!isJumping && !isLanding) {
             const rawX = movementState.velocity.x * CAMERA_LOOKAHEAD_FACTOR;
             const rawY = movementState.velocity.y * CAMERA_LOOKAHEAD_FACTOR;
             const magSq = rawX * rawX + rawY * rawY;
@@ -530,6 +534,7 @@ export const Display: Plugin = {
         await world.addPlugin(AnimationGraphicPlugin);
         await world.addPlugin(JumpEffectPlugin);
         await world.addPlugin(CloakEffectPlugin);
+        await world.addPlugin(LandingEffectPlugin);
         await world.addPlugin(CombatFxPlugin);
         world.addSystem(PlayerCameraShakeSystem);
         world.addSystem(CenterShipSystem);
@@ -592,6 +597,7 @@ export const Display: Plugin = {
         world.removeSystem(PlayerCameraShakeSystem);
 
         await world.removePlugin(CombatFxPlugin);
+        await world.removePlugin(LandingEffectPlugin);
         await world.removePlugin(CloakEffectPlugin);
         await world.removePlugin(JumpEffectPlugin);
         await world.removePlugin(AnimationGraphicPlugin);

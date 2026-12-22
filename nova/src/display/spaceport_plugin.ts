@@ -7,11 +7,14 @@ import {
     UUID,
 } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
+import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
 import { DeleteEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
+import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { CommunicatorResource, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Provide } from 'nova_ecs/provide';
 import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
@@ -36,8 +39,10 @@ import {
     HarvestRequestComponent,
 } from '../nova_plugin/planetary_harvest_plugin';
 import {
+    LANDING_ASCENT_DURATION_MS,
     LandEvent,
     LandingResultEvent,
+    LandingStateComponent,
     PlanetComponent,
 } from '../nova_plugin/planet_plugin';
 import {
@@ -208,10 +213,12 @@ export const LandSystem = new System({
         spaceport.container.position.x = x / 2;
         spaceport.container.position.y = y / 2;
         let recoveryDialog: HTMLElement | undefined;
+        let didLand = false;
 
         void runLandingSession({
             authorize: () => spaceport.authorizeLanding(playerShip),
             land: async () => {
+                didLand = true;
                 if (landingState) {
                     landingState.lastLandedPlanet = id;
                     landingState.landingCount = (landingState.landingCount ?? 0) + 1;
@@ -259,6 +266,29 @@ export const LandSystem = new System({
                 newShip.components.delete(FireIntentComponent);
                 newShip.components.delete(AnimationGraphicComponent);
                 newShip.components.delete(AnimationGraphicLoadedComponent);
+                if (didLand) {
+                    const now = world.resources.get(TimeResource)?.time ?? 0;
+                    const mov = newShip.components.get(MovementStateComponent);
+                    if (mov && mov.velocity.lengthSquared < 1) {
+                        // Gentle initial liftoff drift while retaining full immediate pilot control.
+                        const heading = mov.rotation.getUnitVector();
+                        mov.velocity = new Vector(heading.x * 36, heading.y * 36);
+                    }
+                    newShip.components.set(LandingStateComponent, {
+                        phase: 'ascending' as const,
+                        planetId: id,
+                        planetUuid: uuid,
+                        planetX: landingPosition[0],
+                        planetY: landingPosition[1],
+                        startX: mov?.position.x ?? landingPosition[0],
+                        startY: mov?.position.y ?? landingPosition[1],
+                        startedAt: now,
+                        elapsedMs: 0,
+                        durationMs: LANDING_ASCENT_DURATION_MS,
+                    });
+                } else {
+                    newShip.components.delete(LandingStateComponent);
+                }
                 world.entities.set(shipUuid, newShip);
                 if (statusBar) {
                     statusBar.updateShip(newShip);
