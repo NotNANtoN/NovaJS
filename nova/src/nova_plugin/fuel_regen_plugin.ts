@@ -65,18 +65,22 @@ export const VellosFuelRegenSystem = new System({
             return;
         }
         const vellosRegen = VELLOS_FUEL_REGEN_PER_SEC[ship.id];
-        const rawEnergyRecharge = shipPhysics?.energyRecharge ?? 0;
-        const finiteEnergyRecharge = Number.isFinite(rawEnergyRecharge)
+        const rawEnergyRecharge = shipPhysics?.energyRecharge;
+        const finiteEnergyRecharge = rawEnergyRecharge !== undefined && Number.isFinite(rawEnergyRecharge)
             ? Math.max(0, rawEnergyRecharge)
-            : 0;
+            : undefined;
         const rawBaseHullRecharge = shipData?.physics.energyRecharge ?? 0;
         const baseHullRecharge = Number.isFinite(rawBaseHullRecharge)
             ? Math.max(0, rawBaseHullRecharge)
             : 0;
-        const outfitRechargeBonus = Math.max(0, finiteEnergyRecharge - baseHullRecharge);
+        // Outfits can add (reactors/solar panels) OR subtract (Summer Bloom
+        // Fuel scoop -40, Winter Tempest -20) from hull energyRecharge.
+        const outfitRechargeDelta = finiteEnergyRecharge !== undefined
+            ? finiteEnergyRecharge - baseHullRecharge
+            : 0;
         const regenPerSec = vellosRegen !== undefined
-            ? vellosRegen + outfitRechargeBonus
-            : finiteEnergyRecharge;
+            ? Math.max(0, vellosRegen + outfitRechargeDelta)
+            : (finiteEnergyRecharge ?? baseHullRecharge);
         if (regenPerSec <= 0) {
             return;
         }

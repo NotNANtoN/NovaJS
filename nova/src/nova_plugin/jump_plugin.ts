@@ -32,7 +32,7 @@ import { ConquestMatchControllerResource } from "./conquest_match";
 import { ControlStateEvent } from "./control_state_event";
 import { AppliedDamageEvent } from "./damage_events";
 import { DestructionStartedComponent } from "./destruction_state";
-import { canJump, spendJumpFuel } from "./fuel";
+import { canJump, isVellosHullId, spendJumpFuel } from "./fuel";
 import { GameDataResource } from "./game_data_resource";
 import { ArmorComponent } from "./health_plugin";
 import { NpcAIComponent, NpcDepartureComponent } from "./npc_components";
@@ -40,7 +40,7 @@ import { PlatformResource } from "./platform_plugin";
 import { PlayerShipSelector } from "./player_ship_plugin";
 import { advanceGameDate, PlayerState, PlayerStateComponent } from "./player_state";
 import { isFfaMegaRealmMode, RealmModeResource } from "./realm";
-import { ControlPlayerShip } from "./ship_controller_plugin";
+import { ControlPlayerShip, ControlStateResource } from "./ship_controller_plugin";
 import { ShipComponent, ShipDataComponent } from "./ship_plugin";
 import { SoundEvent } from "./sound_event";
 import { SystemIdResource } from "./system_id_resource";
@@ -61,14 +61,18 @@ export const StorylineNpcDepartureRecorderResource =
     new Resource<StorylineNpcDepartureRecorder>('StorylineNpcDepartureRecorderResource');
 
 export const JUMP_SPOOL_MS = 1_200;
+export const FAST_JUMP_SPOOL_MS = 350;
 export const JUMP_MIN_SPOOL_AFTER_TURN_MS = 450;
 export const JUMP_BRAKE_MS = 800;
 export const PLAYER_JUMP_BRAKE_TIMEOUT_MS = 25_000;
 export const JUMP_BRAKE_SPEED_THRESHOLD = 0.08;
 export const JUMP_DEPARTURE_MS = 3_200;
+export const FAST_JUMP_DEPARTURE_MS = 2_100;
 export const JUMP_MIN_DEPARTURE_MS = 2_200;
+export const FAST_JUMP_MIN_DEPARTURE_MS = 1_450;
 export const JUMP_BAM_MS = JUMP_DEPARTURE_MS;
 export const JUMP_ARRIVAL_MS = 900;
+export const FAST_JUMP_ARRIVAL_MS = 450;
 export const JUMP_ARRIVAL_RADIUS = 1_400;
 export const JUMP_DEPARTURE_SPEED_MULTIPLIER = 3.5;
 export const JUMP_DEPARTURE_PEAK_SPEED_MULTIPLIER = 100;
@@ -89,6 +93,13 @@ export const SYSTEM_DEPARTURE_RADIUS = 7_000;
 export const NPC_JUMP_TIMEOUT_MS = 30_000;
 // Retail snd 130 is "Warp out": the bang as the arrival flash collapses.
 export const JUMP_ARRIVAL_SOUND_ID = 'nova:130';
+
+export function usesFastDriftJump(
+    physics?: Pick<MovementPhysics, 'movementType'>,
+    shipId?: string,
+): boolean {
+    return physics?.movementType === MovementType.INERTIALESS || isVellosHullId(shipId);
+}
 
 export interface InitiateJump { to: string /* system uuid */; }
 export const InitiateJumpEvent = new EcsEvent<InitiateJump>('InitiateJumpEvent');
@@ -114,7 +125,7 @@ const JumpStateBase = t.intersection([
         from: t.string, to: t.string, phaseStartedAt: t.number,
         transitionAt: t.number, requiresAdjacency: t.boolean,
     }),
-    t.partial({ createdAt: t.number }),
+    t.partial({ createdAt: t.number, fastJump: t.boolean }),
 ]);
 
 const BrakingJumpStateCodec = t.intersection([
@@ -242,27 +253,36 @@ export function routeChangeCancelsJump(
 export function restartJumpArrival(entity: Entity, now = wallClockNow()): void {
     const state = entity.components.get(JumpStateComponent);
     if (!state || state.phase !== 'arriving') return;
+    const arrivalDuration = state.fastJump ? FAST_JUMP_ARRIVAL_MS : JUMP_ARRIVAL_MS;
     state.phaseStartedAt = now;
-    state.transitionAt = now + JUMP_ARRIVAL_MS;
+    state.transitionAt = now + arrivalDuration;
     entity.components.delete(RemoteMovementPresentationComponent);
 }
 
-export function jumpFlightSpeed(phase: JumpState['phase'], elapsedMs: number, maxVelocity: number): number {
+export function jumpFlightSpeed(
+    phase: JumpState['phase'],
+    elapsedMs: number,
+    maxVelocity: number,
+    fastJump = false,
+): number {
     const safeMax = Math.max(0, maxVelocity);
     switch (phase) {
         case 'braking': return 0;
         case 'spooling': {
-            const p = Math.max(0, Math.min(1, elapsedMs / JUMP_SPOOL_MS));
+            const spoolMs = fastJump ? FAST_JUMP_SPOOL_MS : JUMP_SPOOL_MS;
+            const p = Math.max(0, Math.min(1, elapsedMs / spoolMs));
             return safeMax * JUMP_DEPARTURE_SPEED_MULTIPLIER * p * p * p;
         }
         case 'departing': {
-            const p = Math.max(0, Math.min(1, elapsedMs / JUMP_DEPARTURE_MS));
+            const depMs = fastJump ? FAST_JUMP_DEPARTURE_MS : JUMP_DEPARTURE_MS;
+            const p = Math.max(0, Math.min(1, elapsedMs / depMs));
             return safeMax * (JUMP_DEPARTURE_SPEED_MULTIPLIER
                 + (JUMP_DEPARTURE_PEAK_SPEED_MULTIPLIER - JUMP_DEPARTURE_SPEED_MULTIPLIER) * Math.pow(p, 1.8));
         }
         case 'arriving': {
             // Smoothly bleed the arrival boost down to an ordinary controllable speed.
-            const p = Math.max(0, Math.min(1, elapsedMs / JUMP_ARRIVAL_MS));
+            const arrivalMs = fastJump ? FAST_JUMP_ARRIVAL_MS : JUMP_ARRIVAL_MS;
+            const p = Math.max(0, Math.min(1, elapsedMs / arrivalMs));
             const eased = p * p * (3 - 2 * p);
             return safeMax * (JUMP_ARRIVAL_SPEED_MULTIPLIER
                 + (JUMP_ARRIVAL_END_SPEED_MULTIPLIER - JUMP_ARRIVAL_SPEED_MULTIPLIER) * eased);
@@ -286,6 +306,32 @@ export function applyJumpFlightMovement(movement: MovementState, direction: Vect
     movement.turnTo = direction.angle;
     movement.accelerating = showThrust ? 1 : 0;
     movement.targetSpeed = appliedSpeed;
+}
+
+/**
+ * Bleeds jump-arrival velocity down cleanly while letting the player immediately
+ * reorient their ship (zero rotation lock on arrival). Inertialess ships carve
+ * directly along their new heading as they turn out of hyperspace.
+ */
+function applyControllableArrivalMovement(
+    movement: MovementState,
+    entryDirection: Vector,
+    arrivalSpeed: number,
+    deltaSeconds: number,
+    movementType?: MovementType,
+): void {
+    const clampedSpeed = Math.max(0, arrivalSpeed);
+    const travelDir = movementType === MovementType.INERTIALESS
+        ? movement.rotation.getUnitVector()
+        : entryDirection;
+    const targetSpeed = movementType === MovementType.INERTIALESS && movement.accelerating < 0
+        ? Math.min(clampedSpeed, movement.velocity.length * 0.85)
+        : clampedSpeed;
+    const velocity = travelDir.scale(targetSpeed);
+    movement.position = movement.position.addScaledInPlace(
+        velocity.subtract(movement.velocity), Math.max(0, deltaSeconds)) as Position;
+    movement.velocity = velocity;
+    movement.targetSpeed = targetSpeed;
 }
 
 function wrappedAxisDistance(a: number, b: number): number {
@@ -340,18 +386,21 @@ function baseJumpFields(state: JumpState, phaseStartedAt: number, transitionAt: 
         from: state.from, to: state.to, phaseStartedAt, transitionAt,
         requiresAdjacency: state.requiresAdjacency,
         ...(state.createdAt !== undefined ? { createdAt: state.createdAt } : {}),
+        ...(state.fastJump !== undefined ? { fastJump: state.fastJump } : {}),
     };
 }
 
 export function advanceJumpFlight(
     state: JumpState,
     movement: MovementState,
-    physics: Pick<MovementPhysics, 'maxVelocity'>,
+    physics: Pick<MovementPhysics, 'maxVelocity'> & Partial<Pick<MovementPhysics, 'movementType'>>,
     time: Pick<Time, 'time' | 'delta_s'>,
     direction: Vector,
     onBeginDeparture?: () => void,
     onBeginSpooling?: () => void,
+    allowArrivalControl = false,
 ): JumpTransition {
+    const fastJump = Boolean(state.fastJump);
     switch (state.phase) {
         case 'braking': {
             const stopped = movement.velocity.length <= Math.max(0, physics.maxVelocity) * JUMP_BRAKE_SPEED_THRESHOLD;
@@ -373,25 +422,49 @@ export function advanceJumpFlight(
         }
         case 'spooling': {
             if (pendingJumpTransition(state, time.time) === 'begin-departure') {
-                setJumpPhase(state, { ...baseJumpFields(state, time.time, time.time + JUMP_BAM_MS), phase: 'departing' });
+                const depMs = fastJump ? FAST_JUMP_DEPARTURE_MS : JUMP_BAM_MS;
+                setJumpPhase(state, { ...baseJumpFields(state, time.time, time.time + depMs), phase: 'departing' });
                 onBeginDeparture?.();
             }
             const activePhase = (state as JumpState).phase;
+            const baseSpeed = jumpFlightSpeed(
+                activePhase,
+                time.time - state.phaseStartedAt,
+                physics.maxVelocity,
+                fastJump,
+            );
+            // Fast-jumping / hyperspace-drifting ships keep their forward speed into the jump
+            // instead of slamming to a halt before accelerating into hyperspace.
+            const appliedSpeed = fastJump && activePhase === 'spooling'
+                ? Math.max(baseSpeed, Math.max(0, movement.velocity.dot(direction)))
+                : baseSpeed;
             applyJumpFlightMovement(
-                movement, direction, jumpFlightSpeed(activePhase, time.time - state.phaseStartedAt, physics.maxVelocity),
-                time.delta_s, activePhase === 'departing', true);
+                movement, direction, appliedSpeed,
+                time.delta_s, activePhase === 'departing' || fastJump, true);
             return 'none';
         }
         case 'departing':
             applyJumpFlightMovement(
-                movement, direction, jumpFlightSpeed('departing', time.time - state.phaseStartedAt, physics.maxVelocity),
+                movement, direction,
+                jumpFlightSpeed('departing', time.time - state.phaseStartedAt, physics.maxVelocity, fastJump),
                 time.delta_s, true, true);
             return pendingJumpTransition(state, time.time);
-        case 'arriving':
-            applyJumpFlightMovement(
-                movement, direction, jumpFlightSpeed('arriving', time.time - state.phaseStartedAt, physics.maxVelocity),
-                time.delta_s, false, true);
+        case 'arriving': {
+            const arrivalSpeed = jumpFlightSpeed(
+                'arriving',
+                time.time - state.phaseStartedAt,
+                physics.maxVelocity,
+                fastJump,
+            );
+            if (allowArrivalControl) {
+                applyControllableArrivalMovement(
+                    movement, direction, arrivalSpeed, time.delta_s, physics.movementType);
+            } else {
+                applyJumpFlightMovement(
+                    movement, direction, arrivalSpeed, time.delta_s, false, true);
+            }
             return pendingJumpTransition(state, time.time);
+        }
         default:
             return assertNever(state, 'Unknown jump phase');
     }
@@ -458,6 +531,94 @@ export function conquestQuickJumpDestination(
     return CONQUEST_CORRIDOR_LINKS[systemId]?.[0];
 }
 
+function tryInitiatePlayerJump(params: {
+    emit: (event: EcsEvent<any>, data: any, targets?: string[]) => void;
+    uuid: string;
+    systemId: string;
+    jumpRoute: JumpRoute;
+    gameData: GameDataInterface;
+    entity: Entity;
+    time: Pick<Time, 'time'>;
+    playerState?: PlayerState;
+    shipData?: { id?: string; fuelCapacity?: number };
+    movement?: MovementState;
+    physics?: Pick<MovementPhysics, 'movementType'>;
+    entities: ReadonlyMap<string, Entity>;
+    realmMode?: import('./realm').RealmGameMode;
+    emitRefusalOnFailure: boolean;
+}): boolean {
+    const {
+        emit, uuid, systemId, jumpRoute, gameData, entity, time,
+        playerState, shipData, movement, physics, entities, realmMode,
+        emitRefusalOnFailure,
+    } = params;
+    const refuse = (reason: JumpRefusalReason) => {
+        if (!emitRefusalOnFailure) return;
+        emit(JumpRefusedEvent, { reason });
+        emit(SoundEvent, { id: 'nova:153' });
+    };
+
+    if (isFfaMegaMode(playerState) || isFfaMegaRealmMode(realmMode)) {
+        jumpRoute.route = [];
+        refuse('mega_disabled');
+        return false;
+    }
+
+    const conquest = isArenaMode(playerState);
+    const shipId = shipData?.id ?? entity.components.get(ShipComponent)?.id;
+    let nextSystem = jumpRoute.route[0];
+    if (!nextSystem && conquest) {
+        const quickTarget = conquestQuickJumpDestination(systemId, playerState, shipId);
+        if (quickTarget) {
+            nextSystem = quickTarget;
+            jumpRoute.route = [quickTarget];
+        }
+    }
+    if (!nextSystem) { refuse('destination'); return false; }
+    // A hull with no tank at all is not fuel limited.
+    if (playerState && (shipData?.fuelCapacity ?? 0) > 0 && !canJump(playerState.fuel ?? 0)) {
+        refuse('fuel'); return false;
+    }
+    const minJumpDist = conquest ? CONQUEST_JUMP_MIN_DISTANCE : JUMP_MIN_DISTANCE;
+    if (movement && distanceFromSystemOrigin(movement.position) < minJumpDist) {
+        refuse('distance'); return false;
+    }
+    const currentSystem = gameData.data.System.getCached(systemId);
+    if (!currentSystem) {
+        void gameData.data.System.get(systemId);
+        refuse('destination');
+        return false;
+    }
+    // Never arrive in a hidden storyline clone; prefer a wingmate's active variant.
+    const visibleTarget = resolveWingJumpTarget(
+        nextSystem, currentSystem.links, playerState, entities, gameData.data.System,
+        peer => peer.components.get(JumpStateComponent)?.to);
+    if (visibleTarget !== nextSystem) {
+        jumpRoute.route = [visibleTarget, ...jumpRoute.route.slice(1)];
+        nextSystem = visibleTarget;
+    }
+    if (!isValidNextHop(currentSystem, nextSystem, gameData.data.System, conquest)) {
+        console.warn(`[JUMP REFUSED] Not a valid next hop. Current system: ${systemId} (${currentSystem.name ?? 'unknown'}), links: [${currentSystem.links.join(', ')}], nextSystem: ${nextSystem}`);
+        jumpRoute.route = [];
+        refuse('invalid-hop');
+        return false;
+    }
+    const fastJump = usesFastDriftJump(physics, shipId);
+    const initialState: JumpState = fastJump
+        ? createFastSpoolingJumpState(systemId, nextSystem, time.time, true)
+        : createBrakingJumpState(systemId, nextSystem, time.time, true, PLAYER_JUMP_BRAKE_TIMEOUT_MS);
+    entity.components.set(JumpStateComponent, initialState);
+    entity.components.delete(RemoteMovementPresentationComponent);
+    const soundTable = (gameData.data as { Sound?: { get?: (id: string) => Promise<unknown> } }).Sound;
+    void soundTable?.get?.('nova:128')?.catch?.(() => {});
+    void soundTable?.get?.('nova:130')?.catch?.(() => {});
+    if (fastJump) {
+        emit(SoundEvent, { id: 'nova:128' });
+    }
+    emit(InitiateJumpEvent, { to: nextSystem }, [uuid]);
+    return true;
+}
+
 const PlayerJumpControl = new System({
     name: 'PlayerJumpControl',
     events: [ControlStateEvent],
@@ -465,81 +626,36 @@ const PlayerJumpControl = new System({
         ControlStateEvent, Emit, UUID, SystemIdResource, JumpRouteComponent,
         Optional(JumpStateComponent), Optional(ArmorComponent), GameDataResource,
         GetEntity, TimeResource, Optional(PlayerStateComponent), Optional(ShipDataComponent),
-        PlayerShipSelector, Optional(MovementStateComponent), Entities, Optional(RealmModeResource),
+        PlayerShipSelector, Optional(MovementStateComponent), Optional(MovementPhysicsComponent),
+        Entities, Optional(RealmModeResource),
     ] as const,
     step(controlState, emit, uuid, systemId, jumpRoute, jumpState, armor,
-        gameData, entity, time, playerState, shipData, _playerShip, movement, entities, realmMode) {
+        gameData, entity, time, playerState, shipData, _playerShip, movement, physics, entities, realmMode) {
         if (controlState.get('hyperjump') !== 'start' || (armor && armor.current <= 0)) return;
         if (jumpState) {
             if (jumpState.phase === 'braking') {
-                if (movement) cancelJumpFlight(entity, movement);
+                if (movement) cancelJumpFlight(entity, movement, physics);
                 else entity.components.delete(JumpStateComponent);
                 emit(SoundEvent, { id: 'nova:128', stop: true });
             }
             return;
         }
-        const refuse = (reason: JumpRefusalReason) => {
-            emit(JumpRefusedEvent, { reason });
-            emit(SoundEvent, { id: 'nova:153' });
-        };
-
-        if (isFfaMegaMode(playerState) || isFfaMegaRealmMode(realmMode)) {
-            jumpRoute.route = [];
-            refuse('mega_disabled');
-            return;
-        }
-
-        const conquest = isArenaMode(playerState);
-        let nextSystem = jumpRoute.route[0];
-        if (!nextSystem && conquest) {
-            const quickTarget = conquestQuickJumpDestination(
-                systemId,
-                playerState,
-                shipData?.id ?? entity.components.get(ShipComponent)?.id,
-            );
-            if (quickTarget) {
-                nextSystem = quickTarget;
-                jumpRoute.route = [quickTarget];
-            }
-        }
-        if (!nextSystem) { refuse('destination'); return; }
-        // A hull with no tank at all is not fuel limited.
-        if (playerState && (shipData?.fuelCapacity ?? 0) > 0 && !canJump(playerState.fuel ?? 0)) {
-            refuse('fuel'); return;
-        }
-        const minJumpDist = conquest ? CONQUEST_JUMP_MIN_DISTANCE : JUMP_MIN_DISTANCE;
-        if (movement && distanceFromSystemOrigin(movement.position) < minJumpDist) {
-            refuse('distance'); return;
-        }
-        const currentSystem = gameData.data.System.getCached(systemId);
-        if (!currentSystem) {
-            void gameData.data.System.get(systemId);
-            refuse('destination');
-            return;
-        }
-        // Never arrive in a hidden storyline clone; prefer a wingmate's active variant.
-        const visibleTarget = resolveWingJumpTarget(
-            nextSystem, currentSystem.links, playerState, entities, gameData.data.System,
-            peer => peer.components.get(JumpStateComponent)?.to);
-        if (visibleTarget !== nextSystem) {
-            jumpRoute.route = [visibleTarget, ...jumpRoute.route.slice(1)];
-            nextSystem = visibleTarget;
-        }
-        if (!isValidNextHop(currentSystem, nextSystem, gameData.data.System, conquest)) {
-            console.warn(`[JUMP REFUSED] Not a valid next hop. Current system: ${systemId} (${currentSystem.name ?? 'unknown'}), links: [${currentSystem.links.join(', ')}], nextSystem: ${nextSystem}`);
-            jumpRoute.route = [];
-            refuse('invalid-hop');
-            return;
-        }
-        entity.components.set(
-            JumpStateComponent,
-            createBrakingJumpState(systemId, nextSystem, time.time, true, PLAYER_JUMP_BRAKE_TIMEOUT_MS),
-        );
-        entity.components.delete(RemoteMovementPresentationComponent);
-        const soundTable = (gameData.data as { Sound?: { get?: (id: string) => Promise<unknown> } }).Sound;
-        void soundTable?.get?.('nova:128')?.catch?.(() => {});
-        void soundTable?.get?.('nova:130')?.catch?.(() => {});
-        emit(InitiateJumpEvent, { to: nextSystem }, [uuid]);
+        tryInitiatePlayerJump({
+            emit,
+            uuid,
+            systemId,
+            jumpRoute,
+            gameData,
+            entity,
+            time,
+            playerState,
+            shipData,
+            movement,
+            physics,
+            entities,
+            realmMode,
+            emitRefusalOnFailure: true,
+        });
     },
 });
 
@@ -558,6 +674,25 @@ export function createBrakingJumpState(
         transitionAt: now + brakeMs,
         requiresAdjacency,
         createdAt: now,
+    };
+}
+
+export function createFastSpoolingJumpState(
+    from: string,
+    to: string,
+    now: number,
+    requiresAdjacency = false,
+    spoolMs = FAST_JUMP_SPOOL_MS,
+): SpoolingJumpState {
+    return {
+        from,
+        to,
+        phase: 'spooling',
+        phaseStartedAt: now,
+        transitionAt: now + spoolMs,
+        requiresAdjacency,
+        createdAt: now,
+        fastJump: true,
     };
 }
 
@@ -612,8 +747,11 @@ export const JumpLifecycleSystem = new System({
         JumpStateComponent, MovementStateComponent, MovementPhysicsComponent, JumpRouteComponent,
         TimeResource, GameDataResource, Entities, GetEntity, UUID, Emit,
         Optional(PlayerStateComponent), Optional(ArmorComponent), PlayerShipSelector,
+        Optional(ControlStateResource), Optional(ShipDataComponent), Optional(RealmModeResource),
+        Optional(SystemIdResource),
     ] as const,
-    step(state, movement, physics, route, time, gameData, entities, entity, uuid, emit, playerState, armor) {
+    step(state, movement, physics, route, time, gameData, entities, entity, uuid, emit,
+        playerState, armor, _playerShip, controlState, shipData, realmMode, currentSystemId) {
         if (armor && armor.current <= 0) {
             cancelJumpFlight(entity, movement, physics);
             return;
@@ -635,21 +773,48 @@ export const JumpLifecycleSystem = new System({
             return;
         }
         const onSpooling = () => emit(SoundEvent, { id: 'nova:128' });
+        const finishArrivalAndMaybeChain = (arrivingState: ArrivingJumpState) => {
+            const arrivalSound = takeArrivalSound(arrivingState);
+            if (arrivalSound) emit(SoundEvent, { id: arrivalSound });
+            movement.turnTo = null;
+            entity.components.delete(JumpStateComponent);
+            // Hold-J chain jump: if the pilot is still holding hyperjump with
+            // remaining plotted hops, launch directly into the next hop cleanly!
+            const activeSystemId = currentSystemId ?? arrivingState.to;
+            if (controlState?.get('hyperjump') && route.route.length > 0 && activeSystemId) {
+                tryInitiatePlayerJump({
+                    emit,
+                    uuid,
+                    systemId: activeSystemId,
+                    jumpRoute: route,
+                    gameData,
+                    entity,
+                    time,
+                    playerState,
+                    shipData,
+                    movement,
+                    physics,
+                    entities,
+                    realmMode,
+                    emitRefusalOnFailure: false,
+                });
+            }
+        };
+
         if (!coords || !source || !destination) {
             if (state.phase === 'departing') return;
             const fallbackTransition = advanceJumpFlight(
-                state, movement, physics, time, movement.rotation.getUnitVector(), undefined, onSpooling);
+                state, movement, physics, time, movement.rotation.getUnitVector(),
+                undefined, onSpooling, true);
             if (fallbackTransition === 'finish-arrival' && state.phase === 'arriving') {
-                const arrivalSound = takeArrivalSound(state);
-                if (arrivalSound) emit(SoundEvent, { id: arrivalSound });
-                movement.turnTo = null;
-                entity.components.delete(JumpStateComponent);
+                finishArrivalAndMaybeChain(state);
             }
             return;
         }
 
         const travelDirection = coords.delta.lengthSquared > 0 ? coords.delta.normalize() : new Vector(0, -1);
-        const transition = advanceJumpFlight(state, movement, physics, time, travelDirection, undefined, onSpooling);
+        const transition = advanceJumpFlight(
+            state, movement, physics, time, travelDirection, undefined, onSpooling, true);
 
         switch (state.phase) {
             case 'braking':
@@ -658,8 +823,10 @@ export const JumpLifecycleSystem = new System({
             case 'departing': {
                 const hasLeftSystem = distanceFromSystemOrigin(movement.position) >= SYSTEM_DEPARTURE_RADIUS;
                 const elapsed = time.time - state.phaseStartedAt;
-                const canTransfer = (hasLeftSystem && elapsed >= JUMP_MIN_DEPARTURE_MS)
-                    || elapsed >= JUMP_DEPARTURE_MS || transition === 'transfer';
+                const minDepMs = state.fastJump ? FAST_JUMP_MIN_DEPARTURE_MS : JUMP_MIN_DEPARTURE_MS;
+                const maxDepMs = state.fastJump ? FAST_JUMP_DEPARTURE_MS : JUMP_DEPARTURE_MS;
+                const canTransfer = (hasLeftSystem && elapsed >= minDepMs)
+                    || elapsed >= maxDepMs || transition === 'transfer';
                 if (!canTransfer) return;
 
                 route.route = consumeCompletedHop(route.route, state.to, gameData.data.System);
@@ -681,11 +848,12 @@ export const JumpLifecycleSystem = new System({
                 movement.position = new Position(arrival.position.x, arrival.position.y);
                 movement.velocity = new Vector(arrival.velocity.x, arrival.velocity.y);
                 movement.rotation = new Angle(arrival.rotation.angle);
-                movement.turnTo = new Angle(arrival.rotation.angle);
+                movement.turnTo = null;
                 movement.accelerating = 0;
                 const { from, to } = state;
+                const arrivalDuration = state.fastJump ? FAST_JUMP_ARRIVAL_MS : JUMP_ARRIVAL_MS;
                 setJumpPhase(state, {
-                    ...baseJumpFields(state, time.time, time.time + JUMP_ARRIVAL_MS),
+                    ...baseJumpFields(state, time.time, time.time + arrivalDuration),
                     phase: 'arriving', arrivalSoundPending: true,
                 });
                 entity.components.delete(RemoteMovementPresentationComponent);
@@ -695,10 +863,7 @@ export const JumpLifecycleSystem = new System({
             }
             case 'arriving': {
                 if (transition !== 'finish-arrival') return;
-                const arrivalSound = takeArrivalSound(state);
-                if (arrivalSound) emit(SoundEvent, { id: arrivalSound });
-                movement.turnTo = null;
-                entity.components.delete(JumpStateComponent);
+                finishArrivalAndMaybeChain(state);
                 return;
             }
             default:

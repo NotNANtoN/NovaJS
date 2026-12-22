@@ -141,13 +141,19 @@ export function buyFuel(
     };
 }
 
+/**
+ * Retail EV Nova innate energy regeneration rates (units/sec = 30 FPS / FuelGen):
+ * - Vell-os Dart (#173/#381): FuelGen 6 -> 5.0/s
+ * - Vell-os Arrow (#174/#382): FuelGen 4 -> 7.5/s
+ * - Vell-os Javelin (#175/#383): FuelGen 2.5 -> 12.0/s
+ */
 export const VELLOS_FUEL_REGEN_PER_SEC: Readonly<Record<string, number>> = {
-    'nova:173': 10,
-    'nova:381': 10,
-    'nova:174': 20,
-    'nova:382': 20,
-    'nova:175': 42,
-    'nova:383': 42,
+    'nova:173': 5,
+    'nova:381': 5,
+    'nova:174': 7.5,
+    'nova:382': 7.5,
+    'nova:175': 12,
+    'nova:383': 12,
 };
 
 export function isVellosHullId(shipId: string | undefined): boolean {

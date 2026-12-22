@@ -36,9 +36,13 @@ import {
     JumpRouteComponent,
     applyJumpBrakingControls,
     advanceJumpFlight,
+    FAST_JUMP_ARRIVAL_MS,
+    FAST_JUMP_SPOOL_MS,
     JumpLifecycleSystem,
+    usesFastDriftJump,
 } from './jump_plugin';
 import { ControlStateEvent } from './control_state_event';
+import { ControlStateResource } from './ship_controller_plugin';
 import { AppliedDamageEvent } from './death_plugin';
 import { CancelJumpOnDamageSystem } from './jump_plugin';
 import { PlayerStateComponent } from './player_state';
@@ -1020,5 +1024,144 @@ describe('CancelJumpOnDamageSystem', () => {
         expect(player.components.get(JumpStateComponent)?.to).toBe('nova:next');
         expect(bystanderNpc.components.has(JumpStateComponent)).toBeFalse();
         expect(nonShip.components.has(JumpStateComponent)).toBeFalse();
+    });
+
+    it('skips braking delay for Vell-os / inertialess ships and preserves forward momentum into spooling', async () => {
+        expect(usesFastDriftJump({ movementType: MovementType.INERTIALESS }, 'nova:128')).toBeTrue();
+        expect(usesFastDriftJump({ movementType: MovementType.INERTIAL }, 'nova:174')).toBeTrue();
+        expect(usesFastDriftJump({ movementType: MovementType.INERTIAL }, 'nova:128')).toBeFalse();
+
+        const world = new World('vellos-fast-jump-test');
+        const sysA = { ...getDefaultSystemData(), id: 'nova:a', position: [0, 0] as [number, number], links: ['nova:b'] };
+        const sysB = { ...getDefaultSystemData(), id: 'nova:b', position: [200, 0] as [number, number], links: ['nova:a'] };
+        world.resources.set(PlatformResource, 'browser');
+        world.resources.set(SystemIdResource, 'nova:a');
+        world.resources.set(TimeResource, { time: 1_000, delta_s: 0.016, delta_ms: 16, frame: 1 });
+        world.resources.set(GameDataResource, {
+            data: {
+                System: {
+                    getCached: (id: string) => id === 'nova:a' ? sysA : id === 'nova:b' ? sysB : undefined,
+                    get: async (id: string) => id === 'nova:a' ? sysA : sysB,
+                },
+            },
+        } as never);
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(JumpPlugin);
+
+        const sounds: string[] = [];
+        world.events.get(SoundEvent).subscribe(e => {
+            if (e.id && !e.stop) sounds.push(e.id);
+        });
+
+        const movement: MovementState = {
+            position: new Position(JUMP_MIN_DISTANCE + 300, 0),
+            velocity: new Vector(180, 0),
+            rotation: new Angle(Math.PI / 2),
+            turning: 0,
+            turnBack: false,
+            accelerating: 1,
+        };
+        const player = new Entity('vellos-arrow')
+            .addComponent(ShipComponent, { id: 'nova:174' })
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(JumpRouteComponent, { route: ['nova:b'] })
+            .addComponent(MovementStateComponent, movement)
+            .addComponent(MovementPhysicsComponent, {
+                acceleration: 195,
+                maxVelocity: 127.5,
+                turnRate: 3,
+                movementType: MovementType.INERTIALESS,
+            });
+        world.entities.set('vellos-arrow', player);
+
+        world.emitNow(
+            ControlStateEvent,
+            new Map<string, 'start'>([['hyperjump', 'start']]) as unknown as Map<never, never>,
+            ['vellos-arrow'],
+        );
+
+        const state = player.components.get(JumpStateComponent);
+        expect(state?.phase).toBe('spooling');
+        expect(state?.fastJump).toBeTrue();
+        expect(state?.transitionAt).toBe(1_000 + FAST_JUMP_SPOOL_MS);
+        expect(sounds).toContain('nova:128');
+
+        // Stepping spooling keeps forward momentum instead of slamming to zero velocity.
+        world.step();
+        expect(movement.velocity.length).toBeGreaterThanOrEqual(120);
+    });
+
+    it('lets players immediately reorient during arrival and chains straight into the next hop while holding J', async () => {
+        const world = new World('hold-j-chain-jump-test');
+        const time = { time: 5_000, delta_s: 0.05, delta_ms: 50, frame: 1 };
+        const controlState = new Map<string, boolean | 'start'>([['hyperjump', true]]);
+        const sysA = { ...getDefaultSystemData(), id: 'nova:a', position: [0, 0] as [number, number], links: ['nova:b'] };
+        const sysB = { ...getDefaultSystemData(), id: 'nova:b', position: [100, 0] as [number, number], links: ['nova:a', 'nova:c'] };
+        const sysC = { ...getDefaultSystemData(), id: 'nova:c', position: [200, 50] as [number, number], links: ['nova:b'] };
+        const map = new Map([['nova:a', sysA], ['nova:b', sysB], ['nova:c', sysC]]);
+        world.resources.set(PlatformResource, 'browser');
+        world.resources.set(SystemIdResource, 'nova:b');
+        world.resources.set(TimeResource, time);
+        world.resources.set(ControlStateResource, controlState as never);
+        world.resources.set(GameDataResource, {
+            data: {
+                System: {
+                    getCached: (id: string) => map.get(id),
+                    get: async (id: string) => map.get(id)!,
+                },
+            },
+        } as never);
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(JumpPlugin);
+
+        const movement: MovementState = {
+            position: new Position(-1_400, 0),
+            velocity: new Vector(300, 0),
+            rotation: new Angle(Math.PI / 2), // East
+            turning: 1,
+            turnBack: false,
+            accelerating: 0,
+        };
+        const physics: MovementPhysics = {
+            acceleration: 200,
+            maxVelocity: 180,
+            turnRate: 4,
+            movementType: MovementType.INERTIALESS,
+        };
+        const player = new Entity('vellos-dart')
+            .addComponent(ShipComponent, { id: 'nova:173' })
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(JumpRouteComponent, { route: ['nova:c'] })
+            .addComponent(MovementStateComponent, movement)
+            .addComponent(MovementPhysicsComponent, physics)
+            .addComponent(JumpStateComponent, {
+                from: 'nova:a',
+                to: 'nova:b',
+                phase: 'arriving',
+                phaseStartedAt: 5_000,
+                transitionAt: 5_000 + FAST_JUMP_ARRIVAL_MS,
+                requiresAdjacency: true,
+                fastJump: true,
+                arrivalSoundPending: true,
+            });
+        world.entities.set('vellos-dart', player);
+
+        // Mid-arrival: player turns South -> JumpLifecycleSystem must NOT lock rotation back to East!
+        movement.rotation = new Angle(Math.PI);
+        time.time = 5_200;
+        world.step();
+        expect(player.components.get(JumpStateComponent)?.phase).toBe('arriving');
+        expect(Math.abs(movement.rotation.angle)).toBeCloseTo(Math.PI, 4);
+        // Inertialess ship carves along its new heading (South -> positive y velocity) immediately!
+        expect(movement.velocity.y).toBeGreaterThan(100);
+
+        // Finish arrival while still holding J -> immediately chain-jumps into nova:c without braking!
+        time.time = 5_000 + FAST_JUMP_ARRIVAL_MS;
+        world.step();
+        const chained = player.components.get(JumpStateComponent);
+        expect(chained?.phase).toBe('spooling');
+        expect(chained?.from).toBe('nova:b');
+        expect(chained?.to).toBe('nova:c');
+        expect(chained?.fastJump).toBeTrue();
     });
 });

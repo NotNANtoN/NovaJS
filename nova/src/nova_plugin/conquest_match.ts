@@ -16,8 +16,12 @@ import {
     CONQUEST_SOL_SYSTEM,
     CONQUEST_SYSTEM_LABELS,
     ConquestBotArchetype,
+    ConquestBotArchetypeCodec,
+    ConquestBotCargoEntry,
+    ConquestBotCargoEntryCodec,
     ConquestBotMode,
     ConquestBotPersonality,
+    ConquestBotPersonalityCodec,
     ConquestBotState,
     ConquestFaction,
     ConquestFactionCodec,
@@ -382,12 +386,65 @@ export interface ConquestRosterBot {
     gatheredCredits: number;
     shipId?: string;
     ownedOutfits?: Record<string, number>;
+    carriedCargo?: ConquestBotCargoEntry[];
     docked?: ConquestDockedBotState;
     entityUuid?: string;
     initialLaunchSlot?: number;
     transferredAt?: number;
     transferElapsedMs?: number;
+    /** True when the bot was alive before idle hibernation or server restart and should resume with its saved tier/outfits/credits. */
+    pendingResume?: boolean;
 }
+
+export const ARENA_STATE_SCHEMA_VERSION = 1 as const;
+export const CONQUEST_BOT_RESUME_STAGGER_MS = 350;
+
+export const PersistedConquestRosterBotCodec = t.intersection([
+    t.type({
+        botId: t.string,
+        callsign: t.string,
+        faction: ConquestFactionCodec,
+        factionGovt: t.number,
+        archetype: ConquestBotArchetypeCodec,
+        personality: ConquestBotPersonalityCodec,
+        homeSystem: t.string,
+        currentSystem: t.string,
+        alive: t.boolean,
+        kills: t.number,
+        tier: t.number,
+        gatheredCredits: t.number,
+    }),
+    t.partial({
+        shipId: t.string,
+        ownedOutfits: t.record(t.string, t.number),
+        carriedCargo: t.array(ConquestBotCargoEntryCodec),
+        respawnRemainingMs: t.number,
+    }),
+]);
+export type PersistedConquestRosterBot = t.TypeOf<typeof PersistedConquestRosterBotCodec>;
+
+export const PersistedArenaRealmStateCodec = t.type({
+    schemaVersion: t.literal(ARENA_STATE_SCHEMA_VERSION),
+    ruleset: ConquestRulesetCodec,
+    savedAt: t.number,
+    matchNumber: t.number,
+    federationScore: t.number,
+    auroranScore: t.number,
+    sectors: t.array(ConquestSectorStateCodec),
+    pilotStats: t.array(ConquestPilotStatCodec),
+    roster: t.array(PersistedConquestRosterBotCodec),
+});
+export type PersistedArenaRealmState = t.TypeOf<typeof PersistedArenaRealmStateCodec>;
+
+export interface ArenaStateStorePort {
+    readonly ready: Promise<void>;
+    getRealm(realm: ConquestRuleset): PersistedArenaRealmState | undefined;
+    saveRealm(realm: ConquestRuleset, state: PersistedArenaRealmState): void;
+    flush(): Promise<void>;
+}
+
+export const ArenaStateStoreResource =
+    new Resource<ArenaStateStorePort>('ArenaStateStoreResource');
 
 const BALANCED_ROSTER_PERSONALITIES: readonly ConquestBotPersonality[] = [
     'raider',
@@ -616,9 +673,9 @@ export class ConquestMatchController {
     }
 
     /**
-     * Decrements respawn cooldowns (`respawnRemainingMs`) for dead bots whose
-     * `homeSystem === systemId` using local room `dtSeconds` so cross-room clock
-     * skew can never stall or prematurely trigger homeworld respawns.
+     * Decrements respawn/resume cooldowns (`respawnRemainingMs`) for dead bots
+     * whose `homeSystem === systemId` AND hibernated/restored bots (`pendingResume`)
+     * whose `currentSystem === systemId` using local room `dtSeconds`.
      */
     stepRosterRespawns(systemId: string, dtSeconds: number): void {
         const cleanDtMs = Number.isFinite(dtSeconds) && dtSeconds > 0
@@ -628,8 +685,9 @@ export class ConquestMatchController {
             return;
         }
         for (const bot of this.roster.values()) {
+            const targetSystem = bot.pendingResume ? bot.currentSystem : bot.homeSystem;
             if (
-                bot.homeSystem === systemId
+                targetSystem === systemId
                 && !bot.alive
                 && !bot.spawnedInWorld
                 && !bot.docked
@@ -642,9 +700,44 @@ export class ConquestMatchController {
     }
 
     /**
+     * Claims the next hibernated or disk-restored roster bot ready to resume in
+     * `systemId`, preserving its exact persisted tier, credits, outfits, cargo,
+     * and kill count instead of resetting it to a Tier 0 Shuttle.
+     */
+    claimDueResumeLaunch(systemId: string, now: number): ConquestRosterBot | undefined {
+        for (const bot of this.roster.values()) {
+            if (
+                !bot.pendingResume
+                || bot.currentSystem !== systemId
+                || bot.alive
+                || bot.spawnedInWorld
+                || bot.docked
+            ) {
+                continue;
+            }
+            const ready = bot.respawnRemainingMs !== undefined
+                ? bot.respawnRemainingMs <= 0
+                : now >= bot.respawnAt;
+            if (!ready) {
+                continue;
+            }
+            bot.alive = true;
+            bot.spawnedInWorld = true;
+            bot.pendingResume = false;
+            bot.initialLaunchSlot = undefined;
+            bot.transferredAt = undefined;
+            bot.transferElapsedMs = undefined;
+            bot.respawnRemainingMs = undefined;
+            return bot;
+        }
+        return undefined;
+    }
+
+    /**
      * Claims the next roster bot ready to launch from its home planet in
      * `systemId` (either initial match launch or after death respawn cooldown).
-     * Never spawns mid-space or in non-home systems.
+     * Never spawns mid-space, never spawns in non-home systems, and never
+     * clobbers hibernated/restored `pendingResume` bots.
      */
     claimDueHomeLaunch(systemId: string, now: number): ConquestRosterBot | undefined {
         if (!this.anchoredLaunchSystems.has(systemId)) {
@@ -654,6 +747,7 @@ export class ConquestMatchController {
                     bot.homeSystem === systemId
                     && !bot.alive
                     && !bot.spawnedInWorld
+                    && !bot.pendingResume
                     && bot.initialLaunchSlot !== undefined
                 ) {
                     const staggerMs = bot.initialLaunchSlot * CONQUEST_ROSTER_LAUNCH_STAGGER_MS;
@@ -673,6 +767,7 @@ export class ConquestMatchController {
                 && !bot.alive
                 && !bot.spawnedInWorld
                 && !bot.docked
+                && !bot.pendingResume
                 && ready
             ) {
                 bot.alive = true;
@@ -682,6 +777,7 @@ export class ConquestMatchController {
                 bot.gatheredCredits = 0;
                 bot.shipId = undefined;
                 bot.ownedOutfits = undefined;
+                bot.carriedCargo = undefined;
                 bot.docked = undefined;
                 bot.initialLaunchSlot = undefined;
                 bot.transferredAt = undefined;
@@ -698,6 +794,7 @@ export class ConquestMatchController {
         if (!bot) return;
         bot.alive = true;
         bot.spawnedInWorld = true;
+        bot.pendingResume = false;
         bot.currentSystem = systemId;
         bot.entityUuid = entityUuid;
         bot.transferredAt = undefined;
@@ -735,6 +832,7 @@ export class ConquestMatchController {
         if (docked.botState.ownedOutfits) {
             bot.ownedOutfits = { ...docked.botState.ownedOutfits };
         }
+        bot.carriedCargo = docked.botState.carriedCargo?.map(c => ({ ...c }));
         bot.docked = docked;
         return true;
     }
@@ -845,6 +943,7 @@ export class ConquestMatchController {
         if (!bot) return;
         bot.alive = true;
         bot.spawnedInWorld = true;
+        bot.pendingResume = false;
         bot.currentSystem = systemId;
         bot.entityUuid = entityUuid;
         bot.transferredAt = undefined;
@@ -870,12 +969,14 @@ export class ConquestMatchController {
         );
         bot.alive = false;
         bot.spawnedInWorld = false;
+        bot.pendingResume = false;
         bot.entityUuid = undefined;
         bot.transferredAt = undefined;
         bot.transferElapsedMs = undefined;
         bot.docked = undefined;
         bot.shipId = undefined;
         bot.ownedOutfits = undefined;
+        bot.carriedCargo = undefined;
         bot.currentSystem = bot.homeSystem;
         bot.tier = 0;
         bot.gatheredCredits = 0;
@@ -896,6 +997,7 @@ export class ConquestMatchController {
         entityUuid: string,
         ownedOutfits?: Readonly<Record<string, number>>,
         shipId?: string,
+        carriedCargo?: readonly ConquestBotCargoEntry[],
     ): void {
         if (!botId) return;
         const bot = this.roster.get(botId);
@@ -913,6 +1015,183 @@ export class ConquestMatchController {
         bot.entityUuid = entityUuid;
         if (ownedOutfits) bot.ownedOutfits = { ...ownedOutfits };
         if (shipId !== undefined) bot.shipId = shipId;
+        if (carriedCargo !== undefined) {
+            bot.carriedCargo = carriedCargo.length > 0
+                ? carriedCargo.map(c => ({ ...c }))
+                : undefined;
+        }
+    }
+
+    /**
+     * Hibernates the realm cleanly when idle (no human players connected):
+     * detaches all live/docked/transferring bot entities without resetting their
+     * tiers, credits, outfits, cargo, kills, or leaderboard so they immediately
+     * resume when the next player joins!
+     */
+    hibernate(now: number): void {
+        this.anchoredLaunchSystems.clear();
+        let resumeSlot = 0;
+        for (const bot of this.roster.values()) {
+            const wasAlive = bot.alive || Boolean(bot.pendingResume);
+            bot.alive = false;
+            bot.spawnedInWorld = false;
+            bot.entityUuid = undefined;
+            bot.transferredAt = undefined;
+            bot.transferElapsedMs = undefined;
+            bot.docked = undefined;
+            if (wasAlive) {
+                bot.pendingResume = true;
+                const staggerMs = resumeSlot * CONQUEST_BOT_RESUME_STAGGER_MS;
+                resumeSlot++;
+                bot.respawnAt = now + staggerMs;
+                bot.respawnRemainingMs = staggerMs;
+                bot.initialLaunchSlot = undefined;
+            }
+        }
+        this.state.updatedAt = now;
+        this.refreshTopPilots();
+        this.version++;
+    }
+
+    /** Serializes the full persistent Arena realm snapshot for disk storage. */
+    exportPersistentState(now: number): PersistedArenaRealmState {
+        const roster: PersistedConquestRosterBot[] = [];
+        for (const bot of this.roster.values()) {
+            const isAliveOrPending = bot.alive || Boolean(bot.pendingResume);
+            const entry: PersistedConquestRosterBot = {
+                botId: bot.botId,
+                callsign: bot.callsign,
+                faction: bot.faction,
+                factionGovt: bot.factionGovt,
+                archetype: bot.archetype,
+                personality: bot.personality,
+                homeSystem: bot.homeSystem,
+                currentSystem: bot.currentSystem,
+                alive: isAliveOrPending,
+                kills: Math.max(0, Math.floor(bot.kills)),
+                tier: Math.max(0, Math.floor(bot.tier)),
+                gatheredCredits: Math.max(0, Math.floor(bot.gatheredCredits)),
+                ...(bot.shipId !== undefined ? { shipId: bot.shipId } : {}),
+                ...(bot.ownedOutfits ? { ownedOutfits: { ...bot.ownedOutfits } } : {}),
+                ...(bot.carriedCargo && bot.carriedCargo.length > 0
+                    ? { carriedCargo: bot.carriedCargo.map(c => ({ ...c })) }
+                    : {}),
+                ...(!isAliveOrPending && bot.respawnRemainingMs !== undefined
+                    ? { respawnRemainingMs: Math.max(0, Math.round(bot.respawnRemainingMs)) }
+                    : {}),
+            };
+            roster.push(entry);
+        }
+        return {
+            schemaVersion: ARENA_STATE_SCHEMA_VERSION,
+            ruleset: this.ruleset,
+            savedAt: now,
+            matchNumber: this.state.matchNumber,
+            federationScore: this.state.federationScore,
+            auroranScore: this.state.auroranScore,
+            sectors: this.state.sectors.map(s => ({ ...s })),
+            pilotStats: [...this.pilotStats.values()].map(p => ({ ...p })),
+            roster,
+        };
+    }
+
+    /**
+     * Restores a previously persisted Arena realm snapshot from disk. Live bots
+     * are marked `pendingResume = true` so they re-enter their saved system with
+     * their exact tier, hull, outfits, credits, and cargo as soon as the room wakes.
+     */
+    restorePersistentState(snapshot: PersistedArenaRealmState, now: number): boolean {
+        if (snapshot.ruleset !== this.ruleset || snapshot.roster.length === 0) {
+            return false;
+        }
+        const restoredRoster = new Map<string, ConquestRosterBot>();
+        let resumeSlot = 0;
+        let freshSlot = 0;
+        for (const saved of snapshot.roster) {
+            const validSystem = this.ruleset === 'ffa_mega'
+                ? CONQUEST_SOL_SYSTEM
+                : saved.currentSystem;
+            const validHome = this.ruleset === 'ffa_mega'
+                ? CONQUEST_SOL_SYSTEM
+                : saved.homeSystem;
+            if (saved.alive) {
+                const staggerMs = resumeSlot * CONQUEST_BOT_RESUME_STAGGER_MS;
+                resumeSlot++;
+                restoredRoster.set(saved.botId, {
+                    botId: saved.botId,
+                    callsign: saved.callsign,
+                    faction: saved.faction,
+                    factionGovt: saved.factionGovt,
+                    archetype: saved.archetype,
+                    personality: saved.personality,
+                    homeSystem: validHome,
+                    currentSystem: validSystem,
+                    alive: false,
+                    spawnedInWorld: false,
+                    pendingResume: true,
+                    respawnAt: now + staggerMs,
+                    respawnRemainingMs: staggerMs,
+                    kills: Math.max(0, Math.floor(saved.kills)),
+                    tier: Math.max(0, Math.floor(saved.tier)),
+                    gatheredCredits: Math.max(0, Math.floor(saved.gatheredCredits)),
+                    ...(saved.shipId !== undefined ? { shipId: saved.shipId } : {}),
+                    ...(saved.ownedOutfits ? { ownedOutfits: { ...saved.ownedOutfits } } : {}),
+                    ...(saved.carriedCargo && saved.carriedCargo.length > 0
+                        ? { carriedCargo: saved.carriedCargo.map(c => ({ ...c })) }
+                        : {}),
+                });
+            } else {
+                const delayMs = saved.respawnRemainingMs
+                    ?? (freshSlot * CONQUEST_ROSTER_LAUNCH_STAGGER_MS);
+                freshSlot++;
+                restoredRoster.set(saved.botId, {
+                    botId: saved.botId,
+                    callsign: saved.callsign,
+                    faction: saved.faction,
+                    factionGovt: saved.factionGovt,
+                    archetype: saved.archetype,
+                    personality: saved.personality,
+                    homeSystem: validHome,
+                    currentSystem: validHome,
+                    alive: false,
+                    spawnedInWorld: false,
+                    pendingResume: false,
+                    respawnAt: now + delayMs,
+                    respawnRemainingMs: delayMs,
+                    kills: Math.max(0, Math.floor(saved.kills)),
+                    tier: 0,
+                    gatheredCredits: 0,
+                    initialLaunchSlot: freshSlot - 1,
+                });
+            }
+        }
+
+        this.roster = restoredRoster;
+        this.anchoredLaunchSystems.clear();
+        this.pilotStats.clear();
+        for (const stat of snapshot.pilotStats) {
+            this.pilotStats.set(stat.id, { ...stat });
+        }
+        const defaultSectors = createInitialConquestSectors(this.ruleset);
+        const restoredSectors = defaultSectors.map(def => {
+            const match = snapshot.sectors.find(s => s.systemId === def.systemId);
+            return match ? { ...match, fedShipsInZone: 0, aurShipsInZone: 0, contested: false, capturingRate: 0 } : def;
+        });
+        this.state = {
+            ruleset: this.ruleset,
+            matchNumber: Math.max(1, Math.floor(snapshot.matchNumber)),
+            status: 'active',
+            targetScore: this.targetScore,
+            federationScore: isFfaRuleset(this.ruleset) ? 0 : Math.max(0, snapshot.federationScore),
+            auroranScore: isFfaRuleset(this.ruleset) ? 0 : Math.max(0, snapshot.auroranScore),
+            sectors: restoredSectors,
+            topPilots: [],
+            updatedAt: now,
+        };
+        this.lastTicketTickAt = undefined;
+        this.refreshTopPilots();
+        this.version++;
+        return true;
     }
 
     getSector(systemId: string): ConquestSectorState | undefined {
