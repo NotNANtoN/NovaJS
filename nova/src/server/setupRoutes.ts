@@ -644,6 +644,24 @@ class GameDataServer {
             );
         });
 
+        const assetsDir = path.join(path.dirname(this.bundlePath), 'assets');
+        this.app.get('/assets/:assetFile', (req: express.Request, res: express.Response) => {
+            const rawName = Array.isArray(req.params.assetFile)
+                ? req.params.assetFile[0]
+                : req.params.assetFile;
+            if (!/^[A-Za-z0-9._-]+\.(?:webp|png|jpg|jpeg)$/.test(rawName)) {
+                res.status(400).send('Invalid asset name');
+                return;
+            }
+            const assetPath = path.join(assetsDir, rawName);
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+            res.sendFile(assetPath, err => {
+                if (err && !res.headersSent) {
+                    res.status(404).send('Asset not found');
+                }
+            });
+        });
+
         this.app.use("/browser_bundle.js", async (req: express.Request, res: express.Response) => {
             await this.serveCompressedAsset(
                 req,

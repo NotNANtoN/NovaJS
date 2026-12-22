@@ -21,9 +21,15 @@ import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { isFfaMegaRealmMode, RealmModeResource } from '../nova_plugin/realm';
 import { Space } from './space_resource';
 
+const MEGA_STAR_ASSET_URL = '/assets/mega_star.webp';
+/** Diameter in world units so the 54%-width solar disc aligns cleanly with MEGA_STAR_RADIUS (175u). */
+const MEGA_STAR_SPRITE_SIZE = Math.round(MEGA_STAR_RADIUS * 3.76);
+
 interface MegaSystemDisplayState {
     starContainer?: PIXI.Container;
     starCorona?: PIXI.Graphics;
+    starSprite?: PIXI.Sprite;
+    starGlowSprite?: PIXI.Sprite;
     perimeterGraphics?: PIXI.Graphics;
     perimeterAlertMode?: 'normal' | 'warning' | 'danger';
     guardianAuras: Map<string, PIXI.Graphics>;
@@ -46,38 +52,79 @@ const MegaDisplayGuardiansQuery = new Query([
     MovementStateComponent,
 ] as const, 'MegaDisplayGuardians');
 
-function buildCentralStarContainer(): { container: PIXI.Container; corona: PIXI.Graphics } {
+function buildCentralStarContainer(): {
+    container: PIXI.Container;
+    corona: PIXI.Graphics;
+    starSprite?: PIXI.Sprite;
+    starGlowSprite?: PIXI.Sprite;
+} {
     const container = new PIXI.Container();
     container.label = 'MegaSystemCentralStar';
     container.zIndex = -10;
     container.position.set(0, 0);
 
-    // Outer corona & subtle heat hazard ring
+    // Subtle outer corona heat hazard boundary ring
     const corona = new PIXI.Graphics();
-    corona.circle(0, 0, MEGA_STAR_CORONA_RADIUS).fill({ color: 0xff6b1a, alpha: 0.08 });
-    corona.circle(0, 0, MEGA_STAR_CORONA_RADIUS).stroke({ width: 2, color: 0xff9b3d, alpha: 0.28 });
-    corona.circle(0, 0, MEGA_STAR_RADIUS * 1.55).fill({ color: 0xff8c24, alpha: 0.16 });
-    corona.circle(0, 0, MEGA_STAR_RADIUS * 1.24).fill({ color: 0xffb338, alpha: 0.28 });
+    corona.circle(0, 0, MEGA_STAR_CORONA_RADIUS).fill({ color: 0xff6b1a, alpha: 0.06 });
+    corona.circle(0, 0, MEGA_STAR_CORONA_RADIUS).stroke({ width: 1.5, color: 0xff9b3d, alpha: 0.24 });
     container.addChild(corona);
 
-    // Core photosphere layers (warm white-gold heart)
-    const core = new PIXI.Graphics();
-    core.circle(0, 0, MEGA_STAR_RADIUS).fill({ color: 0xffc64b, alpha: 0.96 });
-    core.circle(0, 0, MEGA_STAR_RADIUS * 0.84).fill({ color: 0xffe484, alpha: 0.96 });
-    core.circle(0, 0, MEGA_STAR_RADIUS * 0.56).fill({ color: 0xfff8d6, alpha: 0.98 });
-    // Subtle solar prominences
-    for (let i = 0; i < 12; i++) {
-        const a = (i / 12) * Math.PI * 2;
-        const r0 = MEGA_STAR_RADIUS * 0.92;
-        const r1 = MEGA_STAR_RADIUS * (1.16 + (i % 3) * 0.06);
-        core.moveTo(Math.cos(a - 0.08) * r0, Math.sin(a - 0.08) * r0);
-        core.lineTo(Math.cos(a) * r1, Math.sin(a) * r1);
-        core.lineTo(Math.cos(a + 0.08) * r0, Math.sin(a + 0.08) * r0);
-        core.fill({ color: 0xffae38, alpha: 0.42 });
-    }
-    container.addChild(core);
+    // Lightweight procedural fallback shown only until /assets/mega_star.webp loads (or in headless tests)
+    const fallbackCore = new PIXI.Graphics();
+    fallbackCore.label = 'MegaSystemStarFallback';
+    fallbackCore.circle(0, 0, MEGA_STAR_RADIUS * 1.28).fill({ color: 0xff8c24, alpha: 0.22 });
+    fallbackCore.circle(0, 0, MEGA_STAR_RADIUS).fill({ color: 0xffc64b, alpha: 0.96 });
+    fallbackCore.circle(0, 0, MEGA_STAR_RADIUS * 0.80).fill({ color: 0xffe484, alpha: 0.96 });
+    fallbackCore.circle(0, 0, MEGA_STAR_RADIUS * 0.50).fill({ color: 0xfff8d6, alpha: 0.98 });
+    container.addChild(fallbackCore);
 
-    return { container, corona };
+    let starSprite: PIXI.Sprite | undefined;
+    let starGlowSprite: PIXI.Sprite | undefined;
+
+    if (typeof window !== 'undefined' && typeof Image !== 'undefined') {
+        starGlowSprite = new PIXI.Sprite();
+        starGlowSprite.label = 'MegaSystemStarGlow';
+        starGlowSprite.anchor.set(0.5, 0.5);
+        starGlowSprite.width = MEGA_STAR_SPRITE_SIZE * 1.14;
+        starGlowSprite.height = MEGA_STAR_SPRITE_SIZE * 1.14;
+        starGlowSprite.alpha = 0.34;
+        starGlowSprite.blendMode = 'add';
+        starGlowSprite.visible = false;
+        container.addChild(starGlowSprite);
+
+        starSprite = new PIXI.Sprite();
+        starSprite.label = 'MegaSystemStarSprite';
+        starSprite.anchor.set(0.5, 0.5);
+        starSprite.width = MEGA_STAR_SPRITE_SIZE;
+        starSprite.height = MEGA_STAR_SPRITE_SIZE;
+        starSprite.visible = false;
+        container.addChild(starSprite);
+
+        void PIXI.Assets.load<PIXI.Texture>(MEGA_STAR_ASSET_URL).then(tex => {
+            if (!tex || container.destroyed) {
+                return;
+            }
+            if (starSprite && !starSprite.destroyed) {
+                starSprite.texture = tex;
+                starSprite.width = MEGA_STAR_SPRITE_SIZE;
+                starSprite.height = MEGA_STAR_SPRITE_SIZE;
+                starSprite.visible = true;
+            }
+            if (starGlowSprite && !starGlowSprite.destroyed) {
+                starGlowSprite.texture = tex;
+                starGlowSprite.width = MEGA_STAR_SPRITE_SIZE * 1.14;
+                starGlowSprite.height = MEGA_STAR_SPRITE_SIZE * 1.14;
+                starGlowSprite.visible = true;
+            }
+            if (!fallbackCore.destroyed) {
+                fallbackCore.visible = false;
+            }
+        }).catch(() => {
+            // Keep procedural fallback visible if asset fetch fails
+        });
+    }
+
+    return { container, corona, starSprite, starGlowSprite };
 }
 
 function redrawPerimeterRing(
@@ -194,13 +241,27 @@ const MegaSystemDisplaySystem = new System({
             const built = buildCentralStarContainer();
             state.starContainer = built.container;
             state.starCorona = built.corona;
+            state.starSprite = built.starSprite;
+            state.starGlowSprite = built.starGlowSprite;
             space.addChild(built.container);
         }
         state.starContainer.visible = true;
+        const twoPi = Math.PI * 2;
         if (state.starCorona) {
-            const pulse = 1 + 0.035 * Math.sin(time.time / 520);
+            const pulse = 1 + 0.025 * Math.sin(time.time / 580);
             state.starCorona.scale.set(pulse);
-            state.starCorona.rotation = (time.time * 0.00004) % (Math.PI * 2);
+            state.starCorona.rotation = (time.time * 0.00004) % twoPi;
+        }
+        if (state.starSprite && state.starSprite.visible && !state.starSprite.destroyed) {
+            state.starSprite.rotation = (time.time * 0.000018) % twoPi;
+        }
+        if (state.starGlowSprite && state.starGlowSprite.visible && !state.starGlowSprite.destroyed) {
+            const glowPulse = 1.13 + 0.03 * Math.sin(time.time / 640);
+            state.starGlowSprite.width = MEGA_STAR_SPRITE_SIZE * glowPulse;
+            state.starGlowSprite.height = MEGA_STAR_SPRITE_SIZE * glowPulse;
+            state.starGlowSprite.alpha = 0.28 + 0.08 * Math.sin(time.time / 480);
+            const rev = -(time.time * 0.000026);
+            state.starGlowSprite.rotation = ((rev % twoPi) + twoPi) % twoPi;
         }
 
         // 2. Deep-Space Perimeter Ring at r = MEGA_SAFE_RADIUS

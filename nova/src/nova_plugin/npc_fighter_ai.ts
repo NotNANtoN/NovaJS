@@ -39,6 +39,7 @@ import {
     isConquestMode,
     playerConquestFaction,
 } from "./conquest_config";
+import { ALIEN_GUARDIAN_GOVT } from "./mega_system_layout";
 import { RealmModeResource } from "./realm";
 import { DeathEvent, DisabledComponent, PlayerDeathComponent } from "./death_plugin";
 import { DestructionStartedComponent } from "./destruction_state";
