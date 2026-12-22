@@ -8,16 +8,16 @@
   "cargoScoop": false,
   "physics": {
     "freeMass": 4,
-    "speed": 95,
-    "acceleration": 140,
-    "turnRate": 18
+    "speed": 22,
+    "acceleration": 35,
+    "turnRate": 0.45
   },
   "pict": "conquest:hyperthrusters",
   "price": 35000,
-  "desc": "Designed for the Sol-Aurora border conflict, the Overdrive Thruster Pack couples twin plasma injectors directly to your sublight drive. Each unit dramatically boosts top speed, thrust acceleration, and combat turn rate. Up to five packs can be stacked.",
+  "desc": "Designed for the Sol-Aurora border conflict, the Overdrive Thruster Pack couples twin plasma injectors directly to your sublight drive. Each unit boosts top speed, thrust acceleration, and combat turn rate (with diminishing returns on heavy capital hulls). Up to three packs can be stacked.",
   "displayWeight": 90,
   "flags": 0,
-  "max": 5,
+  "max": 3,
   "techLevel": 1,
   "availabilityNCB": "",
   "onPurchase": "",

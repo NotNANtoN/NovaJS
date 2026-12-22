@@ -34,7 +34,11 @@ import { createGraphicHandle, ManagedGraphic } from "./managed_graphic";
 import { MEGA_STAR_ASSET_URL } from "./mega_system_display_plugin";
 import { ScreenSize } from "./screen_size_plugin";
 import { Stage } from "./stage_resource";
-import { extractPlanetThumbnailTexture, StatusBarResource } from "./status_bar";
+import {
+    computeMapPlanetIconSize,
+    extractPlanetThumbnailTexture,
+    StatusBarResource,
+} from "./status_bar";
 import { isRadarTargetBlinkOn } from "./status_bar_content";
 
 const MAP_SIZE = 240;
@@ -326,6 +330,7 @@ export class SmallMap {
                     : 0x38b0ff;
             const tex = planet.texture;
             const hasTex = Boolean(tex && tex !== PIXI.Texture.EMPTY && tex.width > 1 && tex.height > 1);
+            let iconRadius = planet.isStation ? 3.5 : 4;
 
             if (hasTex && tex) {
                 const sprite = this.getPlanetSprite(planetSpriteIdx++);
@@ -333,27 +338,29 @@ export class SmallMap {
                     sprite.texture = tex;
                 }
                 const maxDim = Math.max(1, tex.width, tex.height);
-                sprite.scale.set(15 / maxDim);
+                const iconSize = computeMapPlanetIconSize(maxDim, 13, 7.5, 18, Boolean(planet.isStation));
+                iconRadius = iconSize * 0.5;
+                sprite.scale.set(iconSize / maxDim);
                 sprite.position.set(px, py);
                 sprite.visible = true;
 
                 if (isTarget && isTargetBlinkOn) {
-                    this.blipsGraphics.circle(px, py, 8.5).stroke({ width: 1.6, color: 0xffea00 });
+                    this.blipsGraphics.circle(px, py, iconRadius + 1.8).stroke({ width: 1.6, color: 0xffea00 });
                 } else {
-                    this.blipsGraphics.circle(px, py, 8).stroke({ width: 1, color: accentColor, alpha: 0.72 });
+                    this.blipsGraphics.circle(px, py, iconRadius + 1.2).stroke({ width: 0.9, color: accentColor, alpha: 0.72 });
                 }
             } else {
                 if (planet.isStation) {
                     this.blipsGraphics
-                        .poly([px, py - 4.5, px + 4.5, py, px, py + 4.5, px - 4.5, py])
+                        .poly([px, py - iconRadius, px + iconRadius, py, px, py + iconRadius, px - iconRadius, py])
                         .fill(isTarget && isTargetBlinkOn ? 0xffffff : accentColor);
                 } else {
                     this.blipsGraphics
-                        .circle(px, py, isTarget && isTargetBlinkOn ? 4.8 : (isTarget ? 4.2 : 3.5))
+                        .circle(px, py, isTarget && isTargetBlinkOn ? iconRadius + 0.8 : iconRadius)
                         .fill(isTarget && isTargetBlinkOn ? 0xffffff : accentColor);
                 }
                 if (isTarget && isTargetBlinkOn) {
-                    this.blipsGraphics.circle(px, py, 6.5).stroke({ width: 1.5, color: 0xffea00 });
+                    this.blipsGraphics.circle(px, py, iconRadius + 2.5).stroke({ width: 1.5, color: 0xffea00 });
                 }
             }
 
@@ -371,7 +378,7 @@ export class SmallMap {
             if (label.style.fill !== labelFill) {
                 label.style.fill = labelFill;
             }
-            label.position.set(px, py + (hasTex ? 9 : 5));
+            label.position.set(px, py + iconRadius + 2.5);
             label.visible = true;
         }
 

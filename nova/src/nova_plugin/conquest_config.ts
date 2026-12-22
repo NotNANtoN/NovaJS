@@ -943,9 +943,9 @@ export function evaluateShipCombatProfile(
 
     const baseSpeed = input.movementPhysics?.maxVelocity
         ?? ((input.shipData?.physics.speed ?? (280 + Math.max(0, 3 - tier) * 15))
-            + hyperthrusters * 95);
+            + Math.min(3, hyperthrusters) * 22);
     const baseTurnRate = input.movementPhysics?.turnRate
-        ?? ((input.shipData?.physics.turnRate ?? 2.6) + hyperthrusters * 0.45);
+        ?? ((input.shipData?.physics.turnRate ?? 2.6) + Math.min(3, hyperthrusters) * 0.45);
     const speed = Math.max(80, baseSpeed);
     const speedAgilityFactor = 0.85
         + Math.min(0.45, speed / 1_100)

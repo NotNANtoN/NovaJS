@@ -38,7 +38,11 @@ import { AnimationGraphicComponent } from './animation_graphic_plugin';
 import { createGraphicHandle, ManagedGraphic } from './managed_graphic';
 import { MEGA_STAR_ASSET_URL } from './mega_system_display_plugin';
 import { ScreenSize } from './screen_size_plugin';
-import { extractPlanetThumbnailTexture, StatusBarResource } from './status_bar';
+import {
+    computeMapPlanetIconSize,
+    extractPlanetThumbnailTexture,
+    StatusBarResource,
+} from './status_bar';
 import { isRadarTargetBlinkOn } from './status_bar_content';
 
 /** World radius shown from the central star out to the edge of the Mega-System overview map. */
@@ -511,23 +515,23 @@ export class MegaSystemMap {
         this.hitTargets = [];
 
         // Soft central star glow + miniature blazing Sun sprite (no hard orange border!)
-        this.overlayGraphics.circle(cx, cy, 24).fill({ color: 0xff8c1a, alpha: 0.14 });
-        this.overlayGraphics.circle(cx, cy, 15).fill({ color: 0xffc857, alpha: 0.24 });
+        this.overlayGraphics.circle(cx, cy, 26).fill({ color: 0xff8c1a, alpha: 0.14 });
+        this.overlayGraphics.circle(cx, cy, 16).fill({ color: 0xffc857, alpha: 0.24 });
         if (this.starSprite) {
             this.starSprite.visible = true;
             this.starSprite.position.set(cx, cy);
             const maxDim = Math.max(1, this.starSprite.texture.width, this.starSprite.texture.height);
-            this.starSprite.scale.set(44 / maxDim);
+            this.starSprite.scale.set(46 / maxDim);
         } else {
-            this.overlayGraphics.circle(cx, cy, 12).fill({ color: 0xff981a, alpha: 0.92 });
-            this.overlayGraphics.circle(cx, cy, 6.5).fill({ color: 0xfff5c0, alpha: 1 });
+            this.overlayGraphics.circle(cx, cy, 13).fill({ color: 0xff981a, alpha: 0.92 });
+            this.overlayGraphics.circle(cx, cy, 7).fill({ color: 0xfff5c0, alpha: 1 });
         }
 
         const targetBlink = isRadarTargetBlinkOn(now);
         let spriteIdx = 0;
         let labelIdx = 0;
 
-        // Planets and Space Stations with live miniature sprites
+        // Planets and Space Stations with proportionally scaled live miniature sprites
         for (let i = 0; i < planets.length; i++) {
             const planet = planets[i]!;
             const px = cx + planet.pos.x * scale;
@@ -540,32 +544,35 @@ export class MegaSystemMap {
                     : 0xf59e0b;
             const tex = planet.texture;
             const hasTex = Boolean(tex && tex !== PIXI.Texture.EMPTY && tex.width > 1 && tex.height > 1);
+            let iconRadius = planet.isStation ? 6.5 : 8;
 
             if (hasTex && tex) {
                 const sprite = this.getPlanetSprite(spriteIdx++);
                 if (sprite.texture !== tex) sprite.texture = tex;
                 const maxDim = Math.max(1, tex.width, tex.height);
-                sprite.scale.set(28 / maxDim);
+                const iconSize = computeMapPlanetIconSize(maxDim, 19, 10, 28, planet.isStation);
+                iconRadius = iconSize * 0.5;
+                sprite.scale.set(iconSize / maxDim);
                 sprite.position.set(px, py);
                 sprite.visible = true;
 
                 if (isNav && targetBlink) {
-                    this.overlayGraphics.circle(px, py, 16.5).stroke({ width: 2.2, color: 0xffea00, alpha: 1 });
+                    this.overlayGraphics.circle(px, py, iconRadius + 2.5).stroke({ width: 2.2, color: 0xffea00, alpha: 1 });
                 } else {
-                    this.overlayGraphics.circle(px, py, 15.5).stroke({ width: 1.2, color: accent, alpha: 0.8 });
+                    this.overlayGraphics.circle(px, py, iconRadius + 1.6).stroke({ width: 1.15, color: accent, alpha: 0.8 });
                 }
             } else {
                 if (planet.isStation) {
                     this.overlayGraphics
-                        .poly([px, py - 9, px + 9, py, px, py + 9, px - 9, py])
+                        .poly([px, py - iconRadius, px + iconRadius, py, px, py + iconRadius, px - iconRadius, py])
                         .fill({ color: isNav && targetBlink ? 0xffffff : accent, alpha: 0.95 });
                 } else {
                     this.overlayGraphics
-                        .circle(px, py, 8)
+                        .circle(px, py, iconRadius)
                         .fill({ color: isNav && targetBlink ? 0xffffff : accent, alpha: 0.95 });
                 }
                 if (isNav && targetBlink) {
-                    this.overlayGraphics.circle(px, py, 12.5).stroke({ width: 2, color: 0xffea00, alpha: 1 });
+                    this.overlayGraphics.circle(px, py, iconRadius + 3.5).stroke({ width: 2, color: 0xffea00, alpha: 1 });
                 }
             }
 
@@ -581,7 +588,7 @@ export class MegaSystemMap {
                         ? 0xe0f2fe
                         : 0xfde68a;
             if (label.style.fill !== labelFill) label.style.fill = labelFill;
-            label.position.set(px, py + (hasTex ? 17 : 11));
+            label.position.set(px, py + iconRadius + 3.5);
             label.visible = true;
 
             this.hitTargets.push({
@@ -590,7 +597,7 @@ export class MegaSystemMap {
                 name: planet.name,
                 x: px,
                 y: py,
-                hitRadius: 22,
+                hitRadius: Math.max(18, iconRadius + 8),
             });
         }
         for (let i = spriteIdx; i < this.planetSprites.length; i++) {

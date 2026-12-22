@@ -195,11 +195,17 @@ export function applyConquestBotHullAndOutfitsSync(
     }));
     const missingOutfitIds: string[] = [];
 
-    for (const [id, { count }] of mergedOutfits) {
+    for (const [id, { count: rawCount }] of mergedOutfits) {
         const outfitData = gameData.data.Outfit.getCached?.(id);
         if (!outfitData) {
             missingOutfitIds.push(id);
             continue;
+        }
+        const stockCount = shipData.outfits?.[id] ?? 0;
+        const maxAllowed = outfitData.max > 0 ? Math.max(stockCount, outfitData.max) : rawCount;
+        const count = Math.min(rawCount, maxAllowed);
+        if (count !== rawCount) {
+            mergedOutfits.set(id, { count });
         }
         cachedOutfitPairs.push([outfitData, count] as const);
         if (outfitData.weapons) {
