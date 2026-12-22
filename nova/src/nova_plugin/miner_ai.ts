@@ -15,6 +15,7 @@ import { ProvideAsync } from 'nova_ecs/provide_async';
 import { Query } from 'nova_ecs/query';
 import { System } from 'nova_ecs/system';
 import { AsteroidComponent, OreComponent } from './asteroid_plugin';
+import { ConquestBotComponent } from './conquest_config';
 import { PlanetComponent } from './planet_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { steerTowardPoint, stopShipControls } from './ship_actions';
@@ -108,9 +109,9 @@ export const MiningShipProvider = ProvideAsync({
     name: 'MiningShipProvider',
     provided: MiningShipComponent,
     update: [ShipDataComponent],
-    args: [ShipDataComponent, GameDataResource, NpcAIComponent] as const,
-    factory: async (shipData, gameData) => ({
-        mining: await isMiningShip(shipData, gameData),
+    args: [ShipDataComponent, GameDataResource, NpcAIComponent, Optional(ConquestBotComponent)] as const,
+    factory: async (shipData, gameData, _npcAI, conquestBot) => ({
+        mining: conquestBot ? false : await isMiningShip(shipData, gameData),
     }),
 });
 

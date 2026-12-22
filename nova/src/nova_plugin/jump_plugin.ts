@@ -26,7 +26,7 @@ import {
     CONQUEST_FRONTIER_SYSTEM, CONQUEST_SOL_SYSTEM, CONQUEST_SYSTEM_POSITIONS,
     ConquestBotBrainComponent, ConquestBotComponent, ConquestBotTransferQueueResource,
     enqueueConquestBotTransfer, conquestLinksFor, getOrCreateConquestBotBrain,
-    isArenaMode, isConquestPocketSystem, playerConquestFaction,
+    isArenaMode, isConquestPocketSystem, isFfaMegaMode, playerConquestFaction,
 } from "./conquest_config";
 import { ConquestMatchControllerResource } from "./conquest_match";
 import { ControlStateEvent } from "./control_state_event";
@@ -39,6 +39,7 @@ import { NpcAIComponent, NpcDepartureComponent } from "./npc_components";
 import { PlatformResource } from "./platform_plugin";
 import { PlayerShipSelector } from "./player_ship_plugin";
 import { advanceGameDate, PlayerState, PlayerStateComponent } from "./player_state";
+import { isFfaMegaRealmMode, RealmModeResource } from "./realm";
 import { ControlPlayerShip } from "./ship_controller_plugin";
 import { ShipComponent, ShipDataComponent } from "./ship_plugin";
 import { SoundEvent } from "./sound_event";
@@ -81,6 +82,8 @@ export const TOO_CLOSE_TO_CENTER_MESSAGE =
 /** Retail STR# 2002 string 28: destination refusal */
 export const NO_DESTINATION_MESSAGE =
     "You have to select a destination before you can start a hyperspace jump.";
+export const MEGA_JUMP_DISABLED_MESSAGE =
+    "Hyperdrive locked in FFA Mega-System — explore planets & belts around the star!";
 // Ships leave the radar/system view before vanishing.
 export const SYSTEM_DEPARTURE_RADIUS = 7_000;
 export const NPC_JUMP_TIMEOUT_MS = 30_000;
@@ -90,7 +93,7 @@ export const JUMP_ARRIVAL_SOUND_ID = 'nova:130';
 export interface InitiateJump { to: string /* system uuid */; }
 export const InitiateJumpEvent = new EcsEvent<InitiateJump>('InitiateJumpEvent');
 
-export type JumpRefusalReason = 'fuel' | 'distance' | 'destination' | 'invalid-hop' | 'damage';
+export type JumpRefusalReason = 'fuel' | 'distance' | 'destination' | 'invalid-hop' | 'damage' | 'mega_disabled';
 /** Raised when a jump the pilot asked for cannot happen. */
 export interface JumpRefusal { reason: JumpRefusalReason; }
 export const JumpRefusedEvent = new EcsEvent<JumpRefusal>('JumpRefusedEvent');
@@ -462,10 +465,10 @@ const PlayerJumpControl = new System({
         ControlStateEvent, Emit, UUID, SystemIdResource, JumpRouteComponent,
         Optional(JumpStateComponent), Optional(ArmorComponent), GameDataResource,
         GetEntity, TimeResource, Optional(PlayerStateComponent), Optional(ShipDataComponent),
-        PlayerShipSelector, Optional(MovementStateComponent), Entities,
+        PlayerShipSelector, Optional(MovementStateComponent), Entities, Optional(RealmModeResource),
     ] as const,
     step(controlState, emit, uuid, systemId, jumpRoute, jumpState, armor,
-        gameData, entity, time, playerState, shipData, _playerShip, movement, entities) {
+        gameData, entity, time, playerState, shipData, _playerShip, movement, entities, realmMode) {
         if (controlState.get('hyperjump') !== 'start' || (armor && armor.current <= 0)) return;
         if (jumpState) {
             if (jumpState.phase === 'braking') {
@@ -479,6 +482,12 @@ const PlayerJumpControl = new System({
             emit(JumpRefusedEvent, { reason });
             emit(SoundEvent, { id: 'nova:153' });
         };
+
+        if (isFfaMegaMode(playerState) || isFfaMegaRealmMode(realmMode)) {
+            jumpRoute.route = [];
+            refuse('mega_disabled');
+            return;
+        }
 
         const conquest = isArenaMode(playerState);
         let nextSystem = jumpRoute.route[0];
@@ -558,10 +567,13 @@ const InitiateJumpSystem = new System({
     args: [
         InitiateJumpEvent, ShipComponent, Optional(JumpStateComponent),
         Optional(ArmorComponent), SystemIdResource, TimeResource, GetEntity,
+        Optional(RealmModeResource), Optional(PlayerStateComponent),
     ] as const,
-    step({ to }, _ship, jumpState, armor, from, time, entity) {
+    step({ to }, _ship, jumpState, armor, from, time, entity, realmMode, playerState) {
         if (
-            jumpState
+            isFfaMegaRealmMode(realmMode)
+            || isFfaMegaMode(playerState)
+            || jumpState
             || to === from
             || entity.components.has(DestructionStartedComponent)
             || (armor && armor.current <= 0)

@@ -453,14 +453,21 @@ export class DebugMenu {
         }));
         const stellars = this.section('Stellars (this system, for you only)', stellarList);
 
-        // g. Arena Admin (FFA Arena & Galactic Conquest round/bot controls)
+        // g. Arena Admin (FFA Mega-System, FFA Corridor & Galactic Conquest round/bot controls)
         const arenaRealmSelect = el('select');
         arenaRealmSelect.dataset.arenaAdminRealm = '';
         arenaRealmSelect.setAttribute('aria-label', 'Target arena realm');
         arenaRealmSelect.append(
-            el('option', { value: 'ffa', textContent: 'FFA Arena' }),
+            el('option', { value: 'ffa_mega', textContent: 'FFA Mega-System' }),
+            el('option', { value: 'ffa', textContent: 'FFA Corridor' }),
             el('option', { value: 'conquest', textContent: 'Galactic Conquest' }),
         );
+        const arenaRealmLabel = (realm: ArenaRealmMode): string =>
+            realm === 'ffa_mega'
+                ? 'FFA Mega-System'
+                : realm === 'ffa'
+                    ? 'FFA Corridor'
+                    : 'Galactic Conquest';
         const arenaCurrentBadge = el('span', { className: 'nd-dim' });
         let arenaManualSelection = false;
         let wipeConfirmTimer: ReturnType<typeof setTimeout> | undefined;
@@ -491,7 +498,11 @@ export class DebugMenu {
         });
 
         const selectedArenaRealm = (): ArenaRealmMode =>
-            arenaRealmSelect.value === 'conquest' ? 'conquest' : 'ffa';
+            arenaRealmSelect.value === 'conquest'
+                ? 'conquest'
+                : arenaRealmSelect.value === 'ffa_mega'
+                    ? 'ffa_mega'
+                    : 'ffa';
 
         const resetBotsButton = this.makeButton(
             'Reset Bots',
@@ -508,7 +519,7 @@ export class DebugMenu {
         wipeButton.addEventListener('click', () => {
             wipeButton.blur();
             const realm = selectedArenaRealm();
-            const realmLabel = realm === 'ffa' ? 'FFA Arena' : 'Galactic Conquest';
+            const realmLabel = arenaRealmLabel(realm);
             if (!wipeArmed) {
                 wipeArmed = true;
                 wipeButton.dataset.confirmArmed = 'true';
@@ -528,7 +539,7 @@ export class DebugMenu {
         this.refreshers.push(() => {
             const mode = normalizeRealmMode(client.snapshot()?.gameMode);
             if (isArenaRealmMode(mode)) {
-                const label = mode === 'ffa' ? 'FFA Arena' : 'Galactic Conquest';
+                const label = arenaRealmLabel(mode);
                 arenaCurrentBadge.textContent = `Current: ${label}`;
                 if (!arenaManualSelection) {
                     arenaRealmSelect.value = mode;

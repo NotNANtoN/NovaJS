@@ -1,0 +1,520 @@
+import * as t from 'io-ts';
+import { EmitNow, Entities, UUID } from 'nova_ecs/arg_types';
+import { Component } from 'nova_ecs/component';
+import { Angle } from 'nova_ecs/datatypes/angle';
+import { Position } from 'nova_ecs/datatypes/position';
+import { Vector } from 'nova_ecs/datatypes/vector';
+import { Optional } from 'nova_ecs/optional';
+import { Plugin } from 'nova_ecs/plugin';
+import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
+import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import {
+    excludeFromStateHash,
+    MultiplayerData,
+    replicationPolicies,
+} from 'nova_ecs/plugins/multiplayer_plugin';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
+import { Query } from 'nova_ecs/query';
+import { Resource } from 'nova_ecs/resource';
+import { System } from 'nova_ecs/system';
+import { SingletonComponent } from 'nova_ecs/world';
+import { v4 as uuid } from 'uuid';
+import { enforceOreEntityCap, makeOre } from './asteroid_plugin';
+import { BoardingNoticeComponent } from './boarding_notice';
+import { CombatAuthorityComponent } from './combat_resources';
+import { ConquestMatchControllerResource } from './conquest_match';
+import {
+    DamagedEvent,
+    DeathEvent,
+    DisabledComponent,
+    LastAttackerComponent,
+    PlayerDeathComponent,
+} from './death_plugin';
+import { DestructionStartedComponent } from './destruction_state';
+import { EntityBudgetResource, reserveEntity } from './entity_budget';
+import { GameDataResource } from './game_data_resource';
+import { ArmorComponent, ShieldComponent } from './health_plugin';
+import {
+    MEGA_GUARDIAN_BOUNTY_CREDITS,
+    MEGA_GUARDIAN_RADIUS,
+    MEGA_MAX_ACTIVE_GUARDIANS,
+    MEGA_RETREAT_SAFE_RADIUS,
+    MEGA_SAFE_RADIUS,
+    MEGA_STAR_CORONA_RADIUS,
+    MEGA_STAR_HEAT_DPS,
+    MEGA_STAR_RADIUS,
+    megaSystemPlanetOrbitPosition,
+    sortMegaSystemPlanetIds,
+} from './mega_system_layout';
+import { GovtComponent } from './npc_components';
+import { makeNpc } from './npc_plugin';
+import { PlatformResource } from './platform_plugin';
+import { PlanetComponent, PlanetDataComponent } from './planet_plugin';
+import { PlayerStateComponent } from './player_state';
+import { isFfaMegaRealmMode, RealmModeResource } from './realm';
+import { ShipComponent } from './ship_plugin';
+import { Stat } from './stat';
+import { TargetComponent } from './target_component';
+
+export const AlienGuardianCodec = t.type({
+    tier: t.number,
+    bountyCredits: t.number,
+    callsign: t.string,
+});
+export type AlienGuardianState = t.TypeOf<typeof AlienGuardianCodec>;
+export const AlienGuardianComponent =
+    new Component<AlienGuardianState>('AlienGuardianComponent');
+
+replicationPolicies.register(AlienGuardianComponent, {
+    codec: AlienGuardianCodec,
+    authority: 'server',
+});
+excludeFromStateHash(AlienGuardianComponent.name);
+
+/** Distinct hostile government ID for Deep-Space Alien Boundary Guardians. */
+export const ALIEN_GUARDIAN_GOVT = 999;
+
+const ALIEN_GUARDIAN_HULL_CANDIDATES = [
+    'nova:187', // Federation Carrier
+    'nova:157', // Auroran Carrier
+    'nova:145', // Federation Destroyer
+    'nova:156', // Auroran Cruiser
+    'nova:143', // Patrol Boat
+    'nova:128', // Fallback
+] as const;
+
+const GUARDIAN_CALLSIGNS = [
+    'Void Leviathan',
+    'Perimeter Archon',
+    'Deep-Space Reaper',
+    'Abyssal Sentinel',
+] as const;
+
+interface MegaSystemRuntimeState {
+    laidOutPlanetIds: string;
+    lastCoronaNoticeByShip: Map<string, number>;
+    lastPerimeterNoticeByShip: Map<string, number>;
+    lastGuardianSpawnAt: number;
+    allSafeSince?: number;
+    guardianSeq: number;
+}
+
+const MegaSystemRuntimeResource =
+    new Resource<MegaSystemRuntimeState>('MegaSystemRuntimeResource');
+
+function createMegaRuntime(): MegaSystemRuntimeState {
+    return {
+        laidOutPlanetIds: '',
+        lastCoronaNoticeByShip: new Map(),
+        lastPerimeterNoticeByShip: new Map(),
+        lastGuardianSpawnAt: -Infinity,
+        allSafeSince: undefined,
+        guardianSeq: 0,
+    };
+}
+
+const MegaPlanetsQuery = new Query([
+    UUID,
+    PlanetComponent,
+    MovementStateComponent,
+    Optional(PlanetDataComponent),
+] as const, 'MegaSystemPlanets');
+
+const MegaShipsQuery = new Query([
+    UUID,
+    ShipComponent,
+    MovementStateComponent,
+    Optional(MultiplayerData),
+    Optional(PlayerStateComponent),
+    Optional(AlienGuardianComponent),
+    Optional(DestructionStartedComponent),
+    Optional(PlayerDeathComponent),
+    Optional(DisabledComponent),
+    Optional(ArmorComponent),
+] as const, 'MegaSystemShips');
+
+const MegaGuardiansQuery = new Query([
+    UUID,
+    AlienGuardianComponent,
+    MovementStateComponent,
+    TargetComponent,
+    Optional(DestructionStartedComponent),
+] as const, 'MegaSystemGuardians');
+
+/**
+ * Repositions all planets in the FFA Mega-System onto star-centered orbital
+ * slots outside the solar corona (`>= 1,450u` from `(0, 0)`), keeping Earth
+ * (`nova:128`) at slot 0 (`[1_450, 0]`) so landing checks, Spaceport departures,
+ * bots, and radar agree across server and client.
+ */
+export const MegaSystemPlanetLayoutSystem = new System({
+    name: 'MegaSystemPlanetLayoutSystem',
+    args: [
+        SingletonComponent,
+        MegaPlanetsQuery,
+        Optional(RealmModeResource),
+        MegaSystemRuntimeResource,
+    ] as const,
+    step(_singleton, planets, realmMode, runtime) {
+        if (!isFfaMegaRealmMode(realmMode) || planets.length === 0) {
+            return;
+        }
+        // Sort deterministically via shared layout helper (Earth `nova:128` first, then alphabetical).
+        const orderedIds = sortMegaSystemPlanetIds(planets.map(row => row[1].id));
+        const rankById = new Map(orderedIds.map((id, idx) => [id, idx]));
+        const sorted = [...planets].sort((a, b) => (rankById.get(a[1].id) ?? 0) - (rankById.get(b[1].id) ?? 0));
+        const sig = sorted.map(row => `${row[0]}:${row[1].id}:${row[3] ? 1 : 0}`).join('|');
+        if (runtime.laidOutPlanetIds === sig) {
+            return;
+        }
+        runtime.laidOutPlanetIds = sig;
+        for (let i = 0; i < sorted.length; i++) {
+            const [, , movement, planetData] = sorted[i]!;
+            const [ox, oy] = megaSystemPlanetOrbitPosition(i, sorted.length);
+            movement.position = new Position(ox, oy);
+            if (planetData) {
+                planetData.position = [ox, oy];
+            }
+        }
+    },
+});
+
+/**
+ * Applies smooth proportional solar corona heat damage to any living ship
+ * venturing inside `MEGA_STAR_CORONA_RADIUS` (`340u`) around the central star
+ * `(0, 0)` in FFA Mega-System.
+ */
+export const MegaSystemStarHazardSystem = new System({
+    name: 'MegaSystemStarHazardSystem',
+    args: [
+        SingletonComponent,
+        MegaShipsQuery,
+        TimeResource,
+        PlatformResource,
+        Optional(RealmModeResource),
+        MegaSystemRuntimeResource,
+        Entities,
+        EmitNow,
+    ] as const,
+    step(_singleton, ships, time, platform, realmMode, runtime, entities, emitNow) {
+        if (platform !== 'node' || !isFfaMegaRealmMode(realmMode)) {
+            return;
+        }
+        const dt = Math.min(0.1, Math.max(0.008, time.delta_s || 0.016));
+        const coronaSq = MEGA_STAR_CORONA_RADIUS * MEGA_STAR_CORONA_RADIUS;
+        for (let i = 0; i < ships.length; i++) {
+            const [shipUuid, , mov, mp, playerState, guardian, dying, playerDeath, , armor] = ships[i]!;
+            if (guardian || dying || playerDeath || (armor && armor.current <= 0)) {
+                continue;
+            }
+            const distSq = mov.position.x * mov.position.x + mov.position.y * mov.position.y;
+            if (distSq > coronaSq) {
+                continue;
+            }
+            const dist = Math.sqrt(distSq);
+            // Intensity ramps smoothly from 0.35 at outer corona edge to 1.6 near the star core.
+            const proximity = Math.max(
+                0,
+                Math.min(1, (MEGA_STAR_CORONA_RADIUS - dist) / Math.max(1, MEGA_STAR_CORONA_RADIUS - MEGA_STAR_RADIUS)),
+            );
+            const dps = MEGA_STAR_HEAT_DPS * (0.35 + proximity * 1.25);
+            const dmg = Math.max(0.25, dps * dt);
+            emitNow(DamagedEvent, {
+                damage: {
+                    shield: dmg,
+                    armor: dmg * 0.85,
+                    ionization: 0,
+                    ionizationColor: 0,
+                    passThroughShield: 0,
+                    knockback: 0,
+                },
+                damager: 'solar-corona',
+            }, [shipUuid]);
+
+            if (playerState && mp && mp.owner !== 'server') {
+                const lastNotice = runtime.lastCoronaNoticeByShip.get(shipUuid) ?? -Infinity;
+                if (time.time - lastNotice >= 2_500) {
+                    runtime.lastCoronaNoticeByShip.set(shipUuid, time.time);
+                    entities.get(shipUuid)?.components.set(BoardingNoticeComponent, {
+                        text: 'SOLAR CORONA HEAT — PULL AWAY FROM THE STAR!',
+                    });
+                }
+            }
+        }
+    },
+});
+
+function pickGuardianHullId(gameData: import('novadatainterface/GameDataInterface').GameDataInterface): string {
+    for (const id of ALIEN_GUARDIAN_HULL_CANDIDATES) {
+        if (gameData.data.Ship.getCached?.(id)) {
+            return id;
+        }
+    }
+    return 'nova:187';
+}
+
+/**
+ * Enforces the organic deep-space perimeter in FFA Mega-System:
+ * - Crossing `MEGA_SAFE_RADIUS` (`4,600u`) warns pilots to turn back.
+ * - Pushing past `MEGA_GUARDIAN_RADIUS` (`5,100u`) warps in terrifyingly strong
+ *   (but genuinely killable!) Deep-Space Alien Boundary Guardians that pursue
+ *   intruders back toward safe space and despawn once intruders return inside
+ *   `MEGA_RETREAT_SAFE_RADIUS` (`4,300u`).
+ */
+export const MegaSystemBoundaryGuardianSystem = new System({
+    name: 'MegaSystemBoundaryGuardianSystem',
+    args: [
+        SingletonComponent,
+        MegaShipsQuery,
+        MegaGuardiansQuery,
+        TimeResource,
+        PlatformResource,
+        Optional(RealmModeResource),
+        MegaSystemRuntimeResource,
+        GameDataResource,
+        EntityBudgetResource,
+        Entities,
+        Optional(ConquestMatchControllerResource),
+    ] as const,
+    step(
+        _singleton,
+        ships,
+        guardians,
+        time,
+        platform,
+        realmMode,
+        runtime,
+        gameData,
+        budget,
+        entities,
+        matchController,
+    ) {
+        if (platform !== 'node' || !isFfaMegaRealmMode(realmMode)) {
+            return;
+        }
+
+        const safeSq = MEGA_SAFE_RADIUS * MEGA_SAFE_RADIUS;
+        const guardianTriggerSq = MEGA_GUARDIAN_RADIUS * MEGA_GUARDIAN_RADIUS;
+        const retreatSq = MEGA_RETREAT_SAFE_RADIUS * MEGA_RETREAT_SAFE_RADIUS;
+
+        let farthestIntruder: { uuid: string; x: number; y: number; dist: number } | undefined;
+        let anyOutsideRetreat = false;
+
+        for (let i = 0; i < ships.length; i++) {
+            const [shipUuid, , mov, mp, playerState, guardian, dying, playerDeath, , armor] = ships[i]!;
+            if (guardian || dying || playerDeath || (armor && armor.current <= 0)) {
+                continue;
+            }
+            // Only human players trigger deep-space Alien Boundary Guardians.
+            if (!playerState || !mp || mp.owner === 'server') {
+                continue;
+            }
+            const distSq = mov.position.x * mov.position.x + mov.position.y * mov.position.y;
+            if (distSq > retreatSq) {
+                anyOutsideRetreat = true;
+            }
+            if (distSq > safeSq) {
+                const lastWarn = runtime.lastPerimeterNoticeByShip.get(shipUuid) ?? -Infinity;
+                if (time.time - lastWarn >= 3_500) {
+                    runtime.lastPerimeterNoticeByShip.set(shipUuid, time.time);
+                    entities.get(shipUuid)?.components.set(BoardingNoticeComponent, {
+                        text: distSq >= guardianTriggerSq
+                            ? 'WARNING: ALIEN BOUNDARY GUARDIANS DETECTED — RETURN TO SECTOR!'
+                            : 'DEEP SPACE PERIMETER BREACHED — TURN BACK TOWARD THE STAR!',
+                    });
+                }
+            }
+            if (distSq >= guardianTriggerSq) {
+                const dist = Math.sqrt(distSq);
+                if (!farthestIntruder || dist > farthestIntruder.dist) {
+                    farthestIntruder = { uuid: shipUuid, x: mov.position.x, y: mov.position.y, dist };
+                }
+            }
+        }
+
+        // Retarget active guardians at the intruder or despawn cleanly when all humans are back inside safe space.
+        if (!anyOutsideRetreat) {
+            if (guardians.length > 0) {
+                if (runtime.allSafeSince === undefined) {
+                    runtime.allSafeSince = time.time;
+                } else if (time.time - runtime.allSafeSince >= 4_000) {
+                    for (let i = 0; i < guardians.length; i++) {
+                        entities.delete(guardians[i]![0]);
+                    }
+                    runtime.allSafeSince = undefined;
+                }
+            } else {
+                runtime.allSafeSince = undefined;
+            }
+            return;
+        }
+        runtime.allSafeSince = undefined;
+
+        // Keep guardians focused on the farthest intruder (or nearest ship outside retreat radius).
+        const activeTargetUuid = farthestIntruder?.uuid;
+        for (let i = 0; i < guardians.length; i++) {
+            const [, , , targetComp, dying] = guardians[i]!;
+            if (dying) continue;
+            if (activeTargetUuid) {
+                targetComp.target = activeTargetUuid;
+            }
+        }
+
+        // Spawn a new Alien Boundary Guardian if an intruder is beyond MEGA_GUARDIAN_RADIUS.
+        if (
+            farthestIntruder
+            && guardians.length < MEGA_MAX_ACTIVE_GUARDIANS
+            && time.time - runtime.lastGuardianSpawnAt >= 3_500
+        ) {
+            const hullId = pickGuardianHullId(gameData);
+            const cachedShip = gameData.data.Ship.getCached?.(hullId);
+            if (!cachedShip) {
+                void gameData.data.Ship.get(hullId).catch(() => undefined);
+                return;
+            }
+            const angle = Math.atan2(farthestIntruder.y, farthestIntruder.x);
+            const spread = (guardians.length === 0 ? 0.14 : -0.14);
+            const spawnDist = farthestIntruder.dist + 550;
+            const spawnPos = new Position(
+                Math.cos(angle + spread) * spawnDist,
+                Math.sin(angle + spread) * spawnDist,
+            );
+            const facingInward = new Angle(angle + Math.PI);
+            const callsign = GUARDIAN_CALLSIGNS[runtime.guardianSeq % GUARDIAN_CALLSIGNS.length]!;
+            runtime.guardianSeq++;
+
+            const guardianEntity = makeNpc(cachedShip);
+            if (!reserveEntity(budget, guardianEntity, 'ship')) {
+                return;
+            }
+            guardianEntity.name = callsign;
+            guardianEntity.components.set(MovementStateComponent, {
+                position: spawnPos,
+                rotation: facingInward,
+                velocity: new Vector(0, 0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+            guardianEntity.components.set(MultiplayerData, { owner: 'server' });
+            guardianEntity.components.set(GovtComponent, { id: ALIEN_GUARDIAN_GOVT });
+            guardianEntity.components.set(TargetComponent, { target: farthestIntruder.uuid });
+            guardianEntity.components.set(AlienGuardianComponent, {
+                tier: 8,
+                bountyCredits: MEGA_GUARDIAN_BOUNTY_CREDITS,
+                callsign,
+            });
+            // Boss-tier durability — scary strong, yet genuinely killable by maxed whales or coordinated fire!
+            const shieldMax = Math.max(1_800, (cachedShip.physics.shield ?? 0) * 1.4);
+            const armorMax = Math.max(1_200, (cachedShip.physics.armor ?? 0) * 1.3);
+            guardianEntity.components.set(ShieldComponent, new Stat({
+                current: shieldMax,
+                max: shieldMax,
+                recharge: 18,
+            }));
+            guardianEntity.components.set(ArmorComponent, new Stat({
+                current: armorMax,
+                max: armorMax,
+                recharge: 4,
+            }));
+
+            entities.set(uuid(), guardianEntity);
+            runtime.lastGuardianSpawnAt = time.time;
+            matchController?.setAlert(
+                `⚡ DEEP-SPACE ALERT: ${callsign} warped in beyond the perimeter!`,
+                time.time,
+            );
+        }
+    },
+});
+
+/**
+ * Rewards bold pilots who genuinely kill a Deep-Space Alien Boundary Guardian
+ * with a huge credit bounty, 4 jackpot Relic Alloy salvage cores, and a
+ * server-wide announcement.
+ */
+export const AlienGuardianDeathSystem = new System({
+    name: 'AlienGuardianDeathSystem',
+    events: [DeathEvent],
+    args: [
+        AlienGuardianComponent,
+        MovementStateComponent,
+        Optional(LastAttackerComponent),
+        Entities,
+        PlatformResource,
+        TimeResource,
+        EntityBudgetResource,
+        Optional(ConquestMatchControllerResource),
+    ] as const,
+    step(guardian, movement, lastAttacker, entities, platform, time, budget, matchController) {
+        if (platform !== 'node') {
+            return;
+        }
+        // Spawn 4 jackpot Relic Alloy salvage cores.
+        enforceOreEntityCap(entities, 4, undefined, budget);
+        for (let i = 0; i < 4; i++) {
+            const angle = (i / 4) * Math.PI * 2 + 0.4;
+            const speed = 42 + i * 8;
+            const pos = new Position(
+                movement.position.x + Math.cos(angle) * 28,
+                movement.position.y + Math.sin(angle) * 28,
+            );
+            const vel = new Vector(Math.cos(angle) * speed, Math.sin(angle) * speed);
+            const ore = makeOre('nova:128', 'Relic Alloys', 4, pos, vel, time.time, 'jackpot');
+            if (!reserveEntity(budget, ore, 'asteroid')) {
+                break;
+            }
+            ore.components.set(MultiplayerData, { owner: 'server' });
+            entities.set(uuid(), ore);
+        }
+
+        let killerName = 'An unknown pilot';
+        const attackerUuid = lastAttacker;
+        if (attackerUuid) {
+            const killer = entities.get(attackerUuid);
+            const killerState = killer?.components.get(PlayerStateComponent);
+            const killerAuthority = killer?.components.get(CombatAuthorityComponent);
+            if (killerState) {
+                killerName = killerState.pilotName || 'Pilot';
+                killerState.credits += guardian.bountyCredits;
+                killerState.kills = (killerState.kills ?? 0) + 1;
+                if (killerAuthority && !killerAuthority.retired) {
+                    killerAuthority.state.credits = killerState.credits;
+                    killerAuthority.commit();
+                    killerAuthority.project(killer!);
+                }
+                killer?.components.set(BoardingNoticeComponent, {
+                    text: `ALIEN GUARDIAN SLAIN! +${guardian.bountyCredits.toLocaleString()} cr + Relic Salvage!`,
+                });
+            }
+        }
+
+        matchController?.setAlert(
+            `⚡ [GUARDIAN SLAIN] ${killerName} destroyed ${guardian.callsign}! (+${guardian.bountyCredits.toLocaleString()} cr)`,
+            time.time,
+        );
+    },
+});
+
+export const MegaSystemPlugin: Plugin = {
+    name: 'MegaSystemPlugin',
+    build(world) {
+        const deltaMaker = world.resources.get(DeltaResource);
+        deltaMaker?.addComponent(AlienGuardianComponent, {
+            componentType: AlienGuardianCodec,
+        });
+        world.addComponent(AlienGuardianComponent);
+        world.resources.set(MegaSystemRuntimeResource, createMegaRuntime());
+        world.addSystem(MegaSystemPlanetLayoutSystem);
+        world.addSystem(MegaSystemStarHazardSystem);
+        world.addSystem(MegaSystemBoundaryGuardianSystem);
+        world.addSystem(AlienGuardianDeathSystem);
+    },
+    remove(world) {
+        world.removeSystem(MegaSystemPlanetLayoutSystem);
+        world.removeSystem(MegaSystemStarHazardSystem);
+        world.removeSystem(MegaSystemBoundaryGuardianSystem);
+        world.removeSystem(AlienGuardianDeathSystem);
+        world.resources.delete(MegaSystemRuntimeResource);
+    },
+};

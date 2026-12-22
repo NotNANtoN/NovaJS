@@ -398,7 +398,7 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             storyPilot.pilotName = 'True Story Pilot';
 
             const menu = new StartMenu(undefined, {
-                loadRealmPlayerData: async (realm: 'story' | 'ffa' | 'conquest') => {
+                loadRealmPlayerData: async (realm: 'story' | 'ffa' | 'ffa_mega' | 'conquest') => {
                     loadedRealms.push(realm);
                     if (realm === 'story') {
                         return { uuid: 'u1', playerState: storyPilot, savedAt: 100, snapshots: [] };
@@ -479,7 +479,7 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
 
             const archivedRequests: Array<{ state: { pilotName: string }; replaceCurrent?: { pilotName: string } }> = [];
             const menu = new StartMenu(undefined, {
-                loadRealmPlayerData: (realm: 'story' | 'ffa' | 'conquest') => realm === 'conquest'
+                loadRealmPlayerData: (realm: 'story' | 'ffa' | 'ffa_mega' | 'conquest') => realm === 'conquest'
                     ? conquestFetch
                     : Promise.resolve({ uuid: 's', playerState: storyPilot, savedAt: 100, snapshots: [] }),
             });
@@ -530,7 +530,7 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
         }
     });
 
-    it('supports all 3 realms (story, ffa, conquest), hides Faction selector for story & ffa, and launches new FFA pilots cleanly at Sol/Earth/Shuttle', async () => {
+    it('supports all 4 realms (story, ffa_mega, ffa, conquest), hides Faction selector for story & ffa, and launches new FFA pilots cleanly at Sol/Earth/Shuttle', async () => {
         const { installFakeDom } = await import('../ui/dom_test_harness');
         const { StartMenu } = await import('./start_menu');
         const { GAME_MODE_OPTIONS } = await import('./start_menu_model');
@@ -541,7 +541,7 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             CONQUEST_STARTING_SHIP_ID,
         } = await import('../nova_plugin/conquest_config');
 
-        expect(GAME_MODE_OPTIONS.map(o => o.id)).toEqual(['story', 'ffa', 'conquest']);
+        expect(GAME_MODE_OPTIONS.map(o => o.id)).toEqual(['story', 'ffa_mega', 'ffa', 'conquest']);
 
         const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
         const origFetch = globalThis.fetch;

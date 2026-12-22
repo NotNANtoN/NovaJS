@@ -123,7 +123,7 @@ function reportDialogFailure(dialog: string, error: unknown) {
 export function isSpaceportServiceAvailable(
     service: SpaceportService,
     data: PlanetData,
-    playerState: { gameMode?: 'story' | 'ffa' | 'conquest' } | undefined,
+    playerState: { gameMode?: 'story' | 'ffa_mega' | 'ffa' | 'conquest' } | undefined,
     tradeCenterAvailable: boolean,
 ): boolean {
     if (service === 'tradeCenter') {

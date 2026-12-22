@@ -56,8 +56,10 @@ import {
 import { conquestCargoRarity } from '../conquest_cargo';
 import {
     ConquestMatchControllerResource,
+    isFfaRuleset,
     resolveConquestMatchController,
 } from '../conquest_match';
+import { AlienGuardianComponent } from '../mega_system_plugin';
 import { advanceConquestContracts } from '../conquest_contracts';
 import {
     ConquestPlayersQuery,
@@ -241,7 +243,7 @@ export const ConquestFriendlyFireSystem = new System({
         if (systemGameMode !== undefined && systemGameMode !== 'conquest') {
             return;
         }
-        if (matchControllerResource?.getRuleset() === 'ffa') {
+        if (isFfaRuleset(matchControllerResource?.getRuleset())) {
             return;
         }
         const totalDamage = shieldDamage + armorDamage;
@@ -353,6 +355,9 @@ export const ConquestSalvageDropSystem = new System({
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
         }
+        if (victimEntity.components.has(AlienGuardianComponent)) {
+            return;
+        }
         if (systemGameMode !== undefined && !isArenaRealmMode(systemGameMode)) {
             return;
         }
@@ -366,7 +371,9 @@ export const ConquestSalvageDropSystem = new System({
         const victimTier = estimateHullCombatTier(shipComp?.id, victimBot?.tier);
         const now = time?.time ?? 0;
         const matchController = resolveConquestMatchController(matchControllerResource);
-        const isFfa = matchController.getRuleset() === 'ffa' || systemGameMode === 'ffa';
+        const isFfa = isFfaRuleset(matchController.getRuleset())
+            || systemGameMode === 'ffa'
+            || systemGameMode === 'ffa_mega';
         const victimWasRogue = !isFfa && isBotRogue(victimBot, now);
         const victimFaction: ConquestFaction | undefined = victimBot
             ? conquestFactionFromGovt(victimBot.factionGovt)

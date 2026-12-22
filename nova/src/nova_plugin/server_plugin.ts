@@ -60,6 +60,7 @@ import { variantIndexForCatalog } from './system_variants';
 import { captureSystemNpcState } from './system_state_tracker';
 import {
     CONQUEST_CORRIDOR_SYSTEMS,
+    CONQUEST_SOL_SYSTEM,
     ConquestBotTransferQueue,
     ConquestBotTransferQueueResource,
     isConquestPocketSystem,
@@ -632,7 +633,7 @@ export const ServerPlugin: Plugin = {
             const controller = realm === 'conquest'
                 ? (world.resources.get(ConquestMatchControllerResource)
                     ?? new ConquestMatchController({ ruleset: 'conquest' }))
-                : new ConquestMatchController({ ruleset: 'ffa' });
+                : new ConquestMatchController({ ruleset: realm });
             const transferQueue = realm === 'conquest'
                 ? (world.resources.get(ConquestBotTransferQueueResource)
                     ?? new ConquestBotTransferQueue())
@@ -651,64 +652,52 @@ export const ServerPlugin: Plugin = {
         const arenaRuntimes: Record<ArenaRealmMode, ArenaRealmRuntime> = {
             conquest: createArenaRuntime('conquest'),
             ffa: createArenaRuntime('ffa'),
+            ffa_mega: createArenaRuntime('ffa_mega'),
         };
         ledger.conquestMatchController = arenaRuntimes.conquest.controller;
 
+        const makeArenaHandle = (realm: ArenaRealmMode): ArenaRealmControllerHandle => ({
+            realm,
+            controller: arenaRuntimes[realm].controller,
+            transferQueue: arenaRuntimes[realm].transferQueue,
+            resetBots: (now = wallClockNow(), alertMessage?: string) => {
+                arenaRuntimes[realm].transferQueue.clear();
+                arenaRuntimes[realm].controller.resetBots(now, alertMessage);
+                return {
+                    realm,
+                    botResetGeneration: arenaRuntimes[realm].controller.getBotResetGeneration(),
+                };
+            },
+            resetMatch: (now = wallClockNow(), incrementMatchNumber = true, alertMessage?: string) => {
+                arenaRuntimes[realm].transferQueue.clear();
+                arenaRuntimes[realm].controller.resetMatch(now, incrementMatchNumber, alertMessage);
+                return {
+                    realm,
+                    matchNumber: arenaRuntimes[realm].controller.getState().matchNumber,
+                    matchGeneration: arenaRuntimes[realm].controller.getMatchGeneration(),
+                };
+            },
+        });
+
         const arenaHandles: Record<ArenaRealmMode, ArenaRealmControllerHandle> = {
-            conquest: {
-                realm: 'conquest',
-                controller: arenaRuntimes.conquest.controller,
-                transferQueue: arenaRuntimes.conquest.transferQueue,
-                resetBots: (now = wallClockNow(), alertMessage?: string) => {
-                    arenaRuntimes.conquest.transferQueue.clear();
-                    arenaRuntimes.conquest.controller.resetBots(now, alertMessage);
-                    return {
-                        realm: 'conquest',
-                        botResetGeneration: arenaRuntimes.conquest.controller.getBotResetGeneration(),
-                    };
-                },
-                resetMatch: (now = wallClockNow(), incrementMatchNumber = true, alertMessage?: string) => {
-                    arenaRuntimes.conquest.transferQueue.clear();
-                    arenaRuntimes.conquest.controller.resetMatch(now, incrementMatchNumber, alertMessage);
-                    return {
-                        realm: 'conquest',
-                        matchNumber: arenaRuntimes.conquest.controller.getState().matchNumber,
-                        matchGeneration: arenaRuntimes.conquest.controller.getMatchGeneration(),
-                    };
-                },
-            },
-            ffa: {
-                realm: 'ffa',
-                controller: arenaRuntimes.ffa.controller,
-                transferQueue: arenaRuntimes.ffa.transferQueue,
-                resetBots: (now = wallClockNow(), alertMessage?: string) => {
-                    arenaRuntimes.ffa.transferQueue.clear();
-                    arenaRuntimes.ffa.controller.resetBots(now, alertMessage);
-                    return {
-                        realm: 'ffa',
-                        botResetGeneration: arenaRuntimes.ffa.controller.getBotResetGeneration(),
-                    };
-                },
-                resetMatch: (now = wallClockNow(), incrementMatchNumber = true, alertMessage?: string) => {
-                    arenaRuntimes.ffa.transferQueue.clear();
-                    arenaRuntimes.ffa.controller.resetMatch(now, incrementMatchNumber, alertMessage);
-                    return {
-                        realm: 'ffa',
-                        matchNumber: arenaRuntimes.ffa.controller.getState().matchNumber,
-                        matchGeneration: arenaRuntimes.ffa.controller.getMatchGeneration(),
-                    };
-                },
-            },
+            conquest: makeArenaHandle('conquest'),
+            ffa: makeArenaHandle('ffa'),
+            ffa_mega: makeArenaHandle('ffa_mega'),
         };
         world.resources.set(ArenaRealmHandlesResource, arenaHandles);
 
         const persistentArenaRealmFor = (
             systemId: string,
             realmMode?: RealmGameMode,
-        ): ArenaRealmMode | undefined =>
-            isArenaRealmMode(realmMode) && isConquestPocketSystem(systemId)
-                ? realmMode
-                : undefined;
+        ): ArenaRealmMode | undefined => {
+            if (!isArenaRealmMode(realmMode)) {
+                return undefined;
+            }
+            if (realmMode === 'ffa_mega') {
+                return systemId === CONQUEST_SOL_SYSTEM ? 'ffa_mega' : undefined;
+            }
+            return isConquestPocketSystem(systemId) ? realmMode : undefined;
+        };
 
         const hasAnyArenaPeer = (runtime: ArenaRealmRuntime): boolean => {
             for (const roomComm of runtime.roomCommunicators.values()) {
@@ -919,7 +908,10 @@ export const ServerPlugin: Plugin = {
             const runtime = arenaRuntimes[realm];
             runtime.activated = true;
             cancelArenaIdleShutdown(runtime);
-            for (const sysId of CONQUEST_CORRIDOR_SYSTEMS) {
+            const targetSystems = realm === 'ffa_mega'
+                ? [CONQUEST_SOL_SYSTEM]
+                : CONQUEST_CORRIDOR_SYSTEMS;
+            for (const sysId of targetSystems) {
                 if (!validSystems.has(sysId)) {
                     continue;
                 }

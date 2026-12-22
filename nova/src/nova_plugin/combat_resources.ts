@@ -44,8 +44,10 @@ import {
     conquestFactionFromGovt,
     isArenaMode,
     isConquestMode,
+    isFfaMegaMode,
     playerConquestFaction,
 } from './conquest_config';
+import { megaSystemPlanetOrbitPositionForId } from './mega_system_layout';
 import {
     type ConquestAutoSellReport,
     evaluateConquestLandingAutoSell,
@@ -1194,8 +1196,12 @@ export class CombatLedger {
                 assert(planet.canLand && planetInSystem,
                     `Not at this spaceport (planet: ${planet.id} (${planet.name || 'unknown'}), current system: ${system?.id} (${system?.name || 'unknown'}))`);
                 if (authority.position && planet.position) {
-                    const dx = Math.abs(authority.position[0] - planet.position[0]);
-                    const dy = Math.abs(authority.position[1] - planet.position[1]);
+                    const megaOrbitPos = (isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState)) && system?.planets
+                        ? megaSystemPlanetOrbitPositionForId(system.planets, planet.id)
+                        : undefined;
+                    const effectivePlanetPos = megaOrbitPos ?? planet.position;
+                    const dx = Math.abs(authority.position[0] - effectivePlanetPos[0]);
+                    const dy = Math.abs(authority.position[1] - effectivePlanetPos[1]);
                     assert(Math.hypot(Math.min(dx, BOUNDARY * 2 - dx), Math.min(dy, BOUNDARY * 2 - dy)) <= 750, 'Too far from spaceport');
                 }
                 const debit = authority.acceptOwnerFuel(sanitizedState);

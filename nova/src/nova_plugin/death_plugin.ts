@@ -61,7 +61,8 @@ import { computeShipDeathShockwave, makeShipExplosionBlast } from './ship_death_
 import { authorExternalImpulse, ExternalImpulsePlugin } from './external_impulse';
 import { OwnerComponent, SourceComponent } from './fire_weapon_plugin';
 import { parseLoggedShotEntityId } from './fire_sync';
-import { ConquestBotComponent, isArenaMode } from './conquest_config';
+import { ConquestBotComponent, isArenaMode, isFfaMegaMode } from './conquest_config';
+import { MEGA_STAR_KEEPOUT_RADIUS, megaSystemPlanetOrbitPosition } from './mega_system_layout';
 import { SystemIdResource } from './system_id_resource';
 import { CombatTelemetryResource, recordServerDamageTelemetry } from './combat_telemetry';
 import { isNovaResourceId } from '../common/resource_id';
@@ -852,8 +853,14 @@ function resolvePlayerRespawn(
                 }));
             }
         }
-        const position: [number, number] =
+        let position: [number, number] =
             playerState?.lastLandedPosition ?? [0, 0];
+        if (
+            isFfaMegaMode(playerState)
+            && Math.hypot(position[0], position[1]) < MEGA_STAR_KEEPOUT_RADIUS
+        ) {
+            position = megaSystemPlanetOrbitPosition(0);
+        }
         cancelJumpFlight(entity, movement);
         movement.position = new Position(...position);
         movement.velocity = new Vector(0, 0);

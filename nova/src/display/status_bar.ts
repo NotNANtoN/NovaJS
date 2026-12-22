@@ -44,9 +44,11 @@ export { shouldHideArmorBar };
 import {
     JumpRefusedEvent,
     JumpRouteComponent,
+    MEGA_JUMP_DISABLED_MESSAGE,
     NO_DESTINATION_MESSAGE,
     TOO_CLOSE_TO_CENTER_MESSAGE,
 } from "../nova_plugin/jump_plugin";
+import { MEGA_SAFE_RADIUS } from "../nova_plugin/mega_system_layout";
 import { Stat } from "../nova_plugin/stat";
 import { CloakStateComponent } from "../nova_plugin/cloaking_plugin";
 import { TargetComponent } from "../nova_plugin/target_component";
@@ -355,8 +357,35 @@ class StatusBar {
         now = 0,
         interference = 0,
         targetUuid?: string,
-        navTargetUuid?: string) {
+        navTargetUuid?: string,
+        inMegaSystem = false) {
         this.radar.clear();
+
+        if (inMegaSystem) {
+            const radarW = this.statusBarData.dataAreas.radar.size[0];
+            const radarH = this.statusBarData.dataAreas.radar.size[1];
+            const playerDist = Math.hypot(source.x, source.y);
+            const ringColor = playerDist >= MEGA_SAFE_RADIUS ? 0xff3b3b : 0xd97706;
+            const ringSegments = 56;
+            for (let i = 0; i < ringSegments; i++) {
+                const a = (i / ringSegments) * Math.PI * 2;
+                const wx = Math.cos(a) * MEGA_SAFE_RADIUS;
+                const wy = Math.sin(a) * MEGA_SAFE_RADIUS;
+                const px = ((wx - source.x) * radarW) / this.radarScale.x + radarW * 0.5;
+                const py = ((wy - source.y) * radarH) / this.radarScale.y + radarH * 0.5;
+                if (px >= 1 && px <= radarW - 2 && py >= 1 && py <= radarH - 2) {
+                    this.radar.rect(px, py, 1.5, 1.5).fill({ color: ringColor, alpha: 0.78 });
+                }
+            }
+            // Golden central star marker at (0, 0)
+            const starPx = ((0 - source.x) * radarW) / this.radarScale.x + radarW * 0.5;
+            const starPy = ((0 - source.y) * radarH) / this.radarScale.y + radarH * 0.5;
+            if (starPx >= 2 && starPx <= radarW - 3 && starPy >= 2 && starPy <= radarH - 3) {
+                this.radar.rect(starPx - 2, starPy - 2, 5, 5).fill({ color: 0xffa822, alpha: 0.9 });
+                this.radar.rect(starPx - 1, starPy - 1, 3, 3).fill({ color: 0xfff3b0, alpha: 1 });
+            }
+        }
+
         this.drawDot(source, this.statusBarData.colors.brightRadar, source);
 
         if (interference > 0) {
@@ -943,7 +972,7 @@ const DrawStatusBarTarget = new System({
             const result = runQuery(TargetQuery, target)[0];
             if (result) {
                 const [shipData, shield, armor, shipGraphic, government, disabled, playerState, conquestBot] = result;
-                const inFfa = realmMode === 'ffa' || isFfaMode(localPlayerState);
+                const inFfa = realmMode === 'ffa' || realmMode === 'ffa_mega' || isFfaMode(localPlayerState);
                 const governmentData = inFfa
                     ? FFA_TARGET_GOVERNMENT
                     : government
@@ -1065,6 +1094,8 @@ const ShowJumpRefusal = new System({
             statusBar.showLandingMessage('Hyperjump route disrupted: replot course', time.time);
         } else if (refusal.reason === 'damage') {
             statusBar.showLandingMessage('Hyperjump aborted: damage sustained', time.time);
+        } else if (refusal.reason === 'mega_disabled') {
+            statusBar.showLandingMessage(MEGA_JUMP_DISABLED_MESSAGE, time.time);
         }
     },
 });

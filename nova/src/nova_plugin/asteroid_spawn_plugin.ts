@@ -22,14 +22,19 @@ import { System } from 'nova_ecs/system';
 import { Entities } from 'nova_ecs/arg_types';
 import { EntityBudgetResource, reserveEntity } from './entity_budget';
 import { GameDataResource } from './game_data_resource';
+import {
+    MEGA_ASTEROID_TARGET_COUNT,
+    megaSystemRingAsteroidSpawn,
+} from './mega_system_layout';
 import { pickWeighted } from './npc_spawn_plugin';
-import { isArenaRealmMode, RealmModeResource } from './realm';
+import { isArenaRealmMode, isFfaMegaRealmMode, RealmModeResource } from './realm';
 import { SystemIdResource } from './system_id_resource';
 import {
     CONQUEST_ASTEROID_RESPAWN_MS,
     effectiveAsteroidDensity,
     isArenaMode,
     isConquestPocketSystem,
+    isFfaMegaMode,
 } from './conquest_config';
 
 /** How often the belt is topped back up after asteroids are mined out. */
@@ -202,6 +207,8 @@ export const AsteroidSpawnSystem = new AsyncSystem({
         if (!activeWorlds.has(world) || state.disabled) {
             return true;
         }
+        const isMega = isFfaMegaRealmMode(realmMode)
+            || players.some(([, pState]) => isFfaMegaMode(pState));
         const hasConquest = isArenaRealmMode(realmMode)
             || players.some(([, pState]) => isArenaMode(pState));
         if (!state.initialized) {
@@ -210,12 +217,14 @@ export const AsteroidSpawnSystem = new AsyncSystem({
             }
             return false;
         }
-        const baseTarget = hasConquest
-            ? Math.max(
-                state.target,
-                asteroidCountForDensity(effectiveAsteroidDensity(systemId, 0, true)),
-            )
-            : state.target;
+        const baseTarget = isMega
+            ? Math.max(state.target, MEGA_ASTEROID_TARGET_COUNT)
+            : (hasConquest
+                ? Math.max(
+                    state.target,
+                    asteroidCountForDensity(effectiveAsteroidDensity(systemId, 0, true)),
+                )
+                : state.target);
         const effectiveTarget = effectiveAsteroidTargetForOreCount(baseTarget, ores.length);
         if (asteroids.length >= effectiveTarget) {
             return true;
@@ -228,6 +237,8 @@ export const AsteroidSpawnSystem = new AsyncSystem({
             return;
         }
 
+        const isMega = isFfaMegaRealmMode(realmMode)
+            || players.some(([, pState]) => isFfaMegaMode(pState));
         const hasConquest = isArenaRealmMode(realmMode)
             || players.some(([, pState]) => isArenaMode(pState));
 
@@ -248,7 +259,9 @@ export const AsteroidSpawnSystem = new AsyncSystem({
                 return;
             }
             density = effectiveAsteroidDensity(systemId, density, hasConquest);
-            state.target = asteroidCountForDensity(density);
+            state.target = isMega
+                ? Math.max(MEGA_ASTEROID_TARGET_COUNT, asteroidCountForDensity(density))
+                : asteroidCountForDensity(density);
             if (state.target === 0) {
                 if (isConquestPocketSystem(systemId) && realmMode !== 'story') {
                     // Conquest pocket room ticked before the first Conquest
@@ -284,7 +297,11 @@ export const AsteroidSpawnSystem = new AsyncSystem({
             return;
         }
 
-        if (hasConquest) {
+        if (isMega) {
+            if (state.target < MEGA_ASTEROID_TARGET_COUNT) {
+                state.target = MEGA_ASTEROID_TARGET_COUNT;
+            }
+        } else if (hasConquest) {
             const conquestTarget = asteroidCountForDensity(
                 effectiveAsteroidDensity(systemId, 0, true),
             );
@@ -301,10 +318,11 @@ export const AsteroidSpawnSystem = new AsyncSystem({
         }
 
         // Place new rocks off-screen on the outer perimeter flying inward
-        // toward the middle of the system so rocks never pop up in view.
+        // toward the middle of the system (or into the 3 concentric rings in
+        // FFA Mega-System) so rocks never pop up in view.
         const isRespawn = state.spawnedInitialBelt;
         const missing = isRespawn
-            ? (hasConquest ? Math.min(4, effectiveTarget - asteroids.length) : 1)
+            ? (hasConquest ? Math.min(isMega ? 6 : 4, effectiveTarget - asteroids.length) : 1)
             : effectiveTarget - asteroids.length;
         state.spawnedInitialBelt = true;
         state.nextSpawnAt = time.time + (
@@ -316,8 +334,9 @@ export const AsteroidSpawnSystem = new AsyncSystem({
             if (!type) {
                 break;
             }
-            const { position: spawnPos, velocity: spawnVel } =
-                offscreenAsteroidSpawn(players);
+            const { position: spawnPos, velocity: spawnVel } = isMega
+                ? megaSystemRingAsteroidSpawn(players)
+                : offscreenAsteroidSpawn(players);
             const asteroid = makeAsteroid(type.id, spawnPos, spawnVel);
             if (!reserveEntity(budget, asteroid, 'asteroid')) {
                 break;
@@ -344,11 +363,17 @@ const AsteroidRecycleSystem = new System({
         AsteroidPositionsQuery,
         AsteroidFieldPlayersQuery,
         Entities,
+        Optional(RealmModeResource),
     ] as const,
-    step(_singleton, asteroids, players, entities) {
-        const centre = players[0]?.[0].position ?? new Position(0, 0);
+    step(_singleton, asteroids, players, entities, realmMode) {
+        const isMega = isFfaMegaRealmMode(realmMode)
+            || players.some(([, pState]) => isFfaMegaMode(pState));
+        const centre = isMega
+            ? new Position(0, 0)
+            : (players[0]?.[0].position ?? new Position(0, 0));
+        const cullRadius = isMega ? 5_400 : ASTEROID_CULL_RADIUS;
         for (const [rockUuid, movement] of asteroids) {
-            if (!isBeyondCull(movement.position, centre)) {
+            if (!isBeyondCull(movement.position, centre, cullRadius)) {
                 continue;
             }
             // Do not cull an asteroid while it is still flying inward toward the
@@ -356,7 +381,7 @@ const AsteroidRecycleSystem = new System({
             const movingInwardToOrigin =
                 movement.position.x * movement.velocity.x
                 + movement.position.y * movement.velocity.y < 0;
-            if (movingInwardToOrigin && !isBeyondCull(movement.position, { x: 0, y: 0 }, ASTEROID_CULL_RADIUS * 1.25)) {
+            if (movingInwardToOrigin && !isBeyondCull(movement.position, { x: 0, y: 0 }, cullRadius * 1.25)) {
                 continue;
             }
             const visibleOrApproachingPlayer = players.some(([mov]) => {
@@ -366,7 +391,7 @@ const AsteroidRecycleSystem = new System({
                 const relX = movement.position.x - mov.position.x;
                 const relY = movement.position.y - mov.position.y;
                 return relX * movement.velocity.x + relY * movement.velocity.y < 0
-                    && !isBeyondCull(movement.position, mov.position, ASTEROID_CULL_RADIUS);
+                    && !isBeyondCull(movement.position, mov.position, cullRadius);
             });
             if (visibleOrApproachingPlayer) {
                 continue;
@@ -376,7 +401,9 @@ const AsteroidRecycleSystem = new System({
             if (!state) {
                 continue;
             }
-            const { position, velocity } = offscreenAsteroidSpawn(players);
+            const { position, velocity } = isMega
+                ? megaSystemRingAsteroidSpawn(players)
+                : offscreenAsteroidSpawn(players);
             state.position = position;
             state.velocity = velocity;
             entity?.components.set(MovementStateComponent, state);

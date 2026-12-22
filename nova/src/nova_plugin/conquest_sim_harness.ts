@@ -80,6 +80,7 @@ import { GameDataResource } from './game_data_resource';
 import { ArmorComponent, HealthPlugin } from './health_plugin';
 import { JumpPlugin } from './jump_plugin';
 import { makePlanet } from './make_planet';
+import { MegaSystemPlugin } from './mega_system_plugin';
 import { NpcPlugin } from './npc_plugin';
 import { OutfitPlugin } from './outfit_plugin';
 import { PlanetPlugin } from './planet_plugin';
@@ -721,7 +722,11 @@ export async function createHeadlessConquestSim(
         }
     };
 
-    for (const sysId of CONQUEST_CORRIDOR_SYSTEMS) {
+    const simSystems: readonly string[] = options.ruleset === 'ffa_mega'
+        ? [CONQUEST_SOL_SYSTEM]
+        : CONQUEST_CORRIDOR_SYSTEMS;
+
+    for (const sysId of simSystems) {
         const world = new World(`sim-${options.ruleset}-${sysId}`);
         world.resources.set(GameDataResource, gameData);
         world.resources.set(SystemIdResource, sysId);
@@ -742,6 +747,7 @@ export async function createHeadlessConquestSim(
             ShipPlugin,
             AnimationPlugin,
             PlanetPlugin,
+            MegaSystemPlugin,
             MovementPlugin,
             DeathPlugin,
             FireWeaponPlugin,
@@ -782,7 +788,11 @@ export async function createHeadlessConquestSim(
         }
 
         if (initialAsteroids > 0) {
-            seedBeltAsteroids(world, initialAsteroids);
+            if (options.ruleset === 'ffa_mega') {
+                seedBeltAsteroids(world, initialAsteroids, 780, 3_600);
+            } else {
+                seedBeltAsteroids(world, initialAsteroids);
+            }
         }
 
         worlds.set(sysId, world);
@@ -822,7 +832,7 @@ export async function createHeadlessConquestSim(
 
         getLiveBots(systemId?: string) {
             const out: Array<{ systemId: string; uuid: string; entity: Entity }> = [];
-            const targetSystems = systemId ? [systemId] : [...CONQUEST_CORRIDOR_SYSTEMS];
+            const targetSystems = systemId ? [systemId] : [...simSystems];
             for (const sysId of targetSystems) {
                 const w = worlds.get(sysId);
                 if (!w) continue;
@@ -844,7 +854,7 @@ export async function createHeadlessConquestSim(
                 sim.nowMs += stepMs;
                 pending.length = 0;
                 for (let wIdx = 0; wIdx < worldEntries.length; wIdx++) {
-                    const [sysId, w] = worldEntries[wIdx]!;
+                    const [, w] = worldEntries[wIdx]!;
                     const timeRes = w.resources.get(TimeResource)!;
                     timeRes.time = sim.nowMs;
                     timeRes.delta_ms = stepMs;
@@ -856,9 +866,9 @@ export async function createHeadlessConquestSim(
                         pending.push(asyncData.done);
                     }
                     // Record bots-per-system distribution every 5 simulated seconds
-                    if (sim.nowMs % 5_000 === 0 && sysId === CONQUEST_AURORA_SYSTEM) {
+                    if (sim.nowMs % 5_000 === 0 && wIdx === worldEntries.length - 1) {
                         const sample: Record<string, number> = {};
-                        for (const sId of CONQUEST_CORRIDOR_SYSTEMS) {
+                        for (const sId of simSystems) {
                             let count = 0;
                             for (const ent of worlds.get(sId)!.entities.values()) {
                                 const bot = ent.components.get(ConquestBotComponent);

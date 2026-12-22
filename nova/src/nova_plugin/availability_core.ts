@@ -437,9 +437,10 @@ function isConquestPurchaseAvailable(
     item: PurchaseData,
     planet: PlanetData,
     outfits?: ReadonlyMap<string, unknown>,
+    allFactions = false,
 ): boolean {
     const id = item.id ?? '';
-    const onAurora = isAuroraPlanet(planet);
+    const onAurora = !allFactions && isAuroraPlanet(planet);
     if (id.startsWith('conquest:vellos_')) return !onAurora;
     if (id.startsWith('conquest:')) return true;
     if (id.startsWith('debug:') || (item.displayWeight !== undefined && item.displayWeight <= 0)) {
@@ -454,12 +455,20 @@ function isConquestPurchaseAvailable(
         if (requiredLicenses) {
             return !onAurora && requiredLicenses.some(lic => hasInstalledOutfit(outfits, lic));
         }
+        if (allFactions) {
+            return CONQUEST_SOL_SHIPS.has(bareNum) || CONQUEST_AURORA_SHIPS.has(bareNum);
+        }
         return (onAurora ? CONQUEST_AURORA_SHIPS : CONQUEST_SOL_SHIPS).has(bareNum);
     }
 
     if ((item.price ?? 0) <= 0) return false;
     if (!Number.isFinite(bareNum)) {
         return item.techLevel >= 0 && item.techLevel <= 15;
+    }
+    if (allFactions) {
+        return CONQUEST_SHARED_OUTFITS.has(bareNum)
+            || CONQUEST_SOL_EXCLUSIVE_OUTFITS.has(bareNum)
+            || CONQUEST_AURORA_EXCLUSIVE_OUTFITS.has(bareNum);
     }
     return CONQUEST_SHARED_OUTFITS.has(bareNum)
         || (onAurora ? CONQUEST_AURORA_EXCLUSIVE_OUTFITS : CONQUEST_SOL_EXCLUSIVE_OUTFITS).has(bareNum);
@@ -571,8 +580,8 @@ function evaluatePurchaseAvailability(
     const state = isPlayerStateContext(playerStateOrMissionBits)
         ? playerStateOrMissionBits
         : undefined;
-    if (state?.gameMode === 'conquest' || state?.gameMode === 'ffa') {
-        return isConquestPurchaseAvailable(item, planet, outfits);
+    if (state?.gameMode === 'conquest' || state?.gameMode === 'ffa' || state?.gameMode === 'ffa_mega') {
+        return isConquestPurchaseAvailable(item, planet, outfits, state.gameMode === 'ffa_mega');
     }
     if ((item.id ?? '').startsWith('conquest:')
         || (item.displayWeight !== undefined && item.displayWeight <= 0)

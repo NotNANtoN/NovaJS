@@ -890,6 +890,11 @@ describe('authoritative combat resources', () => {
                 expect(effectiveFuelCapacity({ ...dartShip, fuelCapacity: 0 }, undefined)).toBe(500);
                 expect(effectiveFuelCapacity({ ...dartShip, fuelCapacity: 250 }, { energy: 400 } as never)).toBe(400);
 
+                gameData.data.Weapon.map.set('weapon', {
+                    ...getDefaultProjectileWeaponData(),
+                    id: 'weapon',
+                    ammoType: ['outfit', 'ammo'],
+                });
                 gameData.data.Ship.map.set(dartShip.id, dartShip);
                 gameData.data.Planet.map.set('port', {
                     ...getDefaultPlanetData(),

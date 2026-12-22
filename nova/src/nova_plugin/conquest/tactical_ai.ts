@@ -74,7 +74,14 @@ import {
     CONQUEST_SECTOR_CAPTURE_RADIUS,
     ConquestDockedBotState,
     ConquestMatchController,
+    ConquestRuleset,
+    isFfaRuleset,
 } from '../conquest_match';
+import {
+    MEGA_BOT_ROAM_RADIUS,
+    MEGA_SAFE_RADIUS,
+    MEGA_STAR_KEEPOUT_RADIUS,
+} from '../mega_system_layout';
 import {
     DisabledComponent,
     LastAttackerComponent,
@@ -907,8 +914,9 @@ function pickCommittedJumpDestination(
     isFfa: boolean,
     preferHome: boolean,
     ignoreExisting = false,
+    ruleset?: ConquestRuleset,
 ): string | undefined {
-    const links = conquestLinksFor(systemId);
+    const links = conquestLinksFor(systemId, ruleset);
     if (links.length === 0) return undefined;
 
     if (!ignoreExisting && brain.jumpDestination && links.includes(brain.jumpDestination)) {
@@ -948,6 +956,7 @@ function steerBotWithContextEvasion(params: {
     entities: EntityMap;
     nowMs: number;
     isFfa: boolean;
+    isMega?: boolean;
     selfRating: number;
     desiredHeadingRad: number;
     targetPos?: Position;
@@ -970,6 +979,7 @@ function steerBotWithContextEvasion(params: {
         entities,
         nowMs,
         isFfa,
+        isMega = false,
         selfRating,
         desiredHeadingRad,
         targetPos,
@@ -993,6 +1003,24 @@ function steerBotWithContextEvasion(params: {
     addHeadingInterest(interest, desiredHeadingRad, 1.0, 1.5);
 
     let hazardFound = false;
+
+    if (isMega) {
+        if (addHostileThreatHazard(
+            interest, danger,
+            selfX, selfY,
+            0, 0,
+            MEGA_STAR_KEEPOUT_RADIUS,
+            2.2,
+        )) {
+            hazardFound = true;
+        }
+        const distFromOrigin = Math.hypot(selfX, selfY);
+        if (distFromOrigin > MEGA_BOT_ROAM_RADIUS) {
+            const inwardRad = Math.atan2(-selfX, selfY);
+            addHeadingInterest(interest, inwardRad, 1.8, 1.4);
+            hazardFound = true;
+        }
+    }
 
     // 1. Incoming hostile projectile dodging
     for (let i = 0; i < projectiles.length; i++) {
@@ -1165,7 +1193,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         playerStore,
     } = params;
 
-    const isFfa = matchController?.getRuleset() === 'ffa';
+    const ruleset = matchController?.getRuleset();
+    const isFfa = isFfaRuleset(ruleset);
+    const isMega = ruleset === 'ffa_mega';
 
     let shipSummariesBuilt = false;
     const ensureShipSummaries = () => {
@@ -1909,7 +1939,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
 
         switch (botState.mode) {
             case 'jump_escape': {
-                const dest = pickCommittedJumpDestination(systemId, botState, brain, botIdx, isFfa, false);
+                const dest = pickCommittedJumpDestination(systemId, botState, brain, botIdx, isFfa, false, false, ruleset);
                 if (!dest) {
                     switchBotMode(botState, 'gather', true, brain);
                     break;
@@ -1953,6 +1983,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         botIdx,
                         isFfa,
                         !isFfa,
+                        false,
+                        ruleset,
                     );
                     if (escapeDest) {
                         if (botState.squadLeaderUuid === botUuid) {
@@ -2042,7 +2074,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     );
                     const strongPursuerNearby = nearestStrongRating > selfProfile.combatRating * 1.15
                         && nearestStrongDist < 600;
-                    if (strongPursuerNearby && conquestLinksFor(systemId).length > 0 && isFfa) {
+                    if (strongPursuerNearby && (conquestLinksFor(systemId, ruleset).length > 0 || systemPlanets.length > 1) && isFfa) {
                         brain.avoidPlanetId = destPlanet.id;
                         brain.avoidPlanetUntil = time.time + 20_000;
                         const otherSafe = pickBestSafePlanet({
@@ -2174,6 +2206,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         botIdx,
                         isFfa,
                         inEnemyHomeSystem,
+                        false,
+                        ruleset,
                     );
                     if (tradeJumpDest) {
                         executeJumpToward(tradeJumpDest, 'haul', BOT_ESCAPE_JUMP_DISTANCE, inEnemyHomeSystem);
@@ -2836,6 +2870,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     botIdx,
                     isFfa,
                     false,
+                    false,
+                    ruleset,
                 );
                 if (!raidDestSystem) {
                     switchBotMode(botState, 'gather', true, brain);
@@ -3023,7 +3059,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     && idleElapsed >= CONQUEST_BOT_RAID_IDLE_MS
                 ) {
                     const inHomeSystem = systemId === botState.homeSystem;
-                    const links = conquestLinksFor(systemId);
+                    const links = conquestLinksFor(systemId, ruleset);
                     const canRaidForward = links.length > 0 && (isFfa || personality !== 'guardian');
                     const raidProbability = personality === 'raider'
                         ? 0.75
@@ -3095,6 +3131,43 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     setThrustHeading(movement, heading);
                 }
                 break;
+            }
+        }
+
+        // In FFA Mega-System, smoothly peel away from the central star corona
+        // and curve back inward before approaching Deep-Space Guardian territory.
+        if (isMega && !botEntity.components.has(LandingStateComponent)) {
+            const curX = movement.position.x;
+            const curY = movement.position.y;
+            const distFromOriginSq = curX * curX + curY * curY;
+            if (distFromOriginSq < MEGA_STAR_KEEPOUT_RADIUS * MEGA_STAR_KEEPOUT_RADIUS) {
+                if (botState.mode === 'attack') {
+                    disengageShip(targetComp, weapons);
+                    switchBotMode(botState, 'gather', true, brain);
+                }
+                const outwardRad = distFromOriginSq > 1
+                    ? Math.atan2(curX, -curY)
+                    : Math.PI * 0.5;
+                const desiredHeading = new Angle(outwardRad + 0.35);
+                const nose = movement.rotation.getUnitVector();
+                const want = desiredHeading.getUnitVector();
+                const aligned = (nose.x * want.x + nose.y * want.y) > 0.35;
+                setThrustHeading(movement, desiredHeading, aligned ? 1.0 : 0);
+            } else {
+                const distFromOrigin = Math.sqrt(distFromOriginSq);
+                const outwardSpeed = distFromOrigin > 1
+                    ? (curX * movement.velocity.x + curY * movement.velocity.y) / distFromOrigin
+                    : 0;
+                const projectedDist = distFromOrigin + Math.max(0, outwardSpeed) * 3.5;
+                if (distFromOrigin > MEGA_BOT_ROAM_RADIUS || projectedDist > MEGA_SAFE_RADIUS) {
+                    if (botState.mode === 'attack') {
+                        disengageShip(targetComp, weapons);
+                        switchBotMode(botState, 'gather', true, brain);
+                    }
+                    steerTowardPoint(movement, new Position(0, 0), physics, {
+                        fullThrust: true,
+                    });
+                }
             }
         }
     }

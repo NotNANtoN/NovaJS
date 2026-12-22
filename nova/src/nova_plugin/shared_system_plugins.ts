@@ -42,6 +42,7 @@ import { JettisonPlugin } from "./jettison_plugin";
 import { JumpPlugin } from "./jump_plugin";
 import { LegalRecordPlugin } from "./legal_record_plugin";
 import { makePlanet } from "./make_planet";
+import { MegaSystemPlugin } from "./mega_system_plugin";
 import { MissionPlugin } from "./mission_plugin";
 import { MissionShipsPlugin } from "./mission_ship_plugin";
 import { OutfitPlugin } from "./outfit_plugin";
@@ -118,6 +119,7 @@ export const SHARED_CORE_SYSTEM_PLUGINS: readonly Plugin[] = [
     ControlsPlugin,
     ShipController,
     PlanetPlugin,
+    MegaSystemPlugin,
     MovementPlugin,
     DeathPlugin,
     StellarDamagePlugin,
