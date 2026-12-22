@@ -279,6 +279,8 @@ export function getPrimaryForwardWeapon(
     weapons: WeaponsState | undefined,
     gameData: GameDataInterface,
 ): WeaponData | undefined {
+    let bestWeapon: WeaponData | undefined;
+    let bestScore = -Infinity;
     for (const [id, state] of weapons ?? []) {
         if (state.count <= 0) continue;
         const weapon = gameData.data.Weapon.getCached(id);
@@ -288,9 +290,18 @@ export function getPrimaryForwardWeapon(
             || guidance === "rearQuadrant" || guidance === "pointDefense" || guidance === "pointDefenseBeam") {
             continue;
         }
-        return weapon;
+        const dmg = Math.max(0, (weapon.damage?.shield ?? 0) + (weapon.damage?.armor ?? 0));
+        const reloadSec = Math.max(0.08, (weapon.reload || 500) / 1_000);
+        const dps = (dmg / reloadSec) * state.count;
+        const primaryBonus = weapon.fireGroup === "primary" ? 1_000 : 0;
+        const miningPenalty = (weapon.name ?? '').toLowerCase().includes('mining') ? -500 : 0;
+        const score = primaryBonus + miningPenalty + dps;
+        if (score > bestScore) {
+            bestScore = score;
+            bestWeapon = weapon;
+        }
     }
-    return undefined;
+    return bestWeapon;
 }
 
 export function calculateLeadAimAngle(
@@ -778,7 +789,7 @@ function canWeaponBearOnTarget(
     targetDistance: number | undefined,
     directAimAngle: Angle,
     directAngleDiff: number,
-    generousArc = false,
+    arcMode: 'standard' | 'bot' | 'guardian' = 'standard',
 ): boolean {
     const guidance = 'guidance' in weaponData ? weaponData.guidance : undefined;
     switch (guidance) {
@@ -797,7 +808,13 @@ function canWeaponBearOnTarget(
                     weaponData.turretBlindSpots,
                 );
             }
-            return directAngleDiff <= (generousArc ? Math.PI * 0.52 : Math.PI * 0.36);
+            return directAngleDiff <= (
+                arcMode === 'guardian'
+                    ? Math.PI * 0.52
+                    : arcMode === 'bot'
+                        ? Math.PI * 0.42
+                        : Math.PI * 0.36
+            );
         case 'frontQuadrant':
             return directAngleDiff < Math.PI / 4;
         case 'sidesQuadrant':
@@ -812,10 +829,10 @@ function canWeaponBearOnTarget(
             );
             const angleDiff = Math.abs(movement.rotation.distanceTo(aimAngle).angle);
             const maxArc = weaponData.type === 'BeamWeaponData'
-                ? (generousArc ? 0.22 : 0.12)
+                ? (arcMode === 'guardian' ? 0.22 : arcMode === 'bot' ? 0.16 : 0.12)
                 : guidance === 'rocket'
-                    ? (generousArc ? 0.42 : 0.34)
-                    : (generousArc ? 0.36 : 0.26);
+                    ? (arcMode === 'guardian' ? 0.42 : arcMode === 'bot' ? 0.38 : 0.34)
+                    : (arcMode === 'guardian' ? 0.36 : arcMode === 'bot' ? 0.30 : 0.26);
             const targetAngularRadius = targetDistance && targetDistance > 0
                 ? Math.min(0.32, 28 / targetDistance)
                 : 0;
@@ -1253,11 +1270,20 @@ export const ShootAllWeaponsAI = new System({
                 if (!weapon.firing) weapon.firing = true;
                 continue;
             }
-            if (!shouldNpcFireWeaponAtTarget(weaponData, threatAssessment)) {
+            const ffaActiveDuelLightSecondary = isFfa
+                && conquestBot?.mode === 'attack'
+                && classifyWeaponOrdnanceTier(weaponData) === 'light-secondary'
+                && threatAssessment.threatScore >= 1.1;
+            if (!ffaActiveDuelLightSecondary && !shouldNpcFireWeaponAtTarget(weaponData, threatAssessment)) {
                 if (weapon.firing) weapon.firing = false;
                 continue;
             }
 
+            const arcMode = isAlienGuardian
+                ? 'guardian'
+                : conquestBot?.mode === 'attack'
+                    ? 'bot'
+                    : 'standard';
             const canBear = !movement || !targetMovement
                 || canWeaponBearOnTarget(
                     weaponData,
@@ -1266,7 +1292,7 @@ export const ShootAllWeaponsAI = new System({
                     targetDistance,
                     directAimAngle,
                     directAngleDiff,
-                    isAlienGuardian,
+                    arcMode,
                 );
             if (!canBear) {
                 if (weapon.firing) weapon.firing = false;

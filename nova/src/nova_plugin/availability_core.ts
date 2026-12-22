@@ -442,6 +442,7 @@ function isConquestPurchaseAvailable(
     const id = item.id ?? '';
     const onAurora = !allFactions && isAuroraPlanet(planet);
     if (id.startsWith('conquest:vellos_')) return !onAurora;
+    if (id === 'conquest:deep_space_scanner') return allFactions;
     if (id.startsWith('conquest:')) return true;
     if (id.startsWith('debug:') || (item.displayWeight !== undefined && item.displayWeight <= 0)) {
         return false;

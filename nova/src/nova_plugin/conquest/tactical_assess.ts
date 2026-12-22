@@ -692,6 +692,7 @@ export function assessLocalForceBalanceInto(
             isRogue: selfRogue,
             isFfa,
             isDefendingAllyOrPunishingRogue: !isFfa && (isRogueTraitor || isThreateningAlly),
+            isCurrentTarget: isActivelyFighting,
         });
         if (!winnable) {
             continue;

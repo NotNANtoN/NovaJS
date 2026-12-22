@@ -245,6 +245,7 @@ export const FlightCursorSystem = new System({
         // Check if any fullscreen / modal UI is currently displayed
         const modalOpen = Boolean(
             starmap?.container.visible ||
+            stage.getChildByLabel('MegaSystemMap')?.visible ||
             stage.getChildByLabel('Spaceport')?.visible ||
             stage.getChildByLabel('StarMap')?.visible ||
             stage.getChildByLabel('PlayerDeathOverlay')?.visible ||
