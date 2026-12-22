@@ -23,8 +23,8 @@ export function redactPilotToken(token: string): string {
 export function redactSensitiveTokens(text: string): string {
     return text
         .replace(/([?&](?:token|playerToken|debug|debugToken)=)[^&\s"'`]+/gi, '$1***')
-        .replace(/("(?:token|playerToken|debugToken|x-nova-debug-token|authorization)"\s*:\s*")[^"]*(")/gi, '$1***$2')
-        .replace(/(\b(?:x-nova-debug-token|authorization)\s*:\s*(?:Bearer\s+)?)[^\s"'`,;{}]+/gi, '$1***')
+        .replace(/("(?:token|playerToken|debugToken|x-nova-debug-token|x-nova-player-token|authorization)"\s*:\s*")[^"]*(")/gi, '$1***$2')
+        .replace(/(\b(?:x-nova-debug-token|x-nova-player-token|authorization)\s*:\s*(?:Bearer\s+)?)[^\s"'`,;{}]+/gi, '$1***')
         .replace(/(\bBearer\s+)[^\s"'`,;{}]+/gi, '$1***');
 }
 

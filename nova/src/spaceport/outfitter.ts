@@ -6,7 +6,16 @@ import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
-import { classifyOutfitCategory, isPurchaseAvailable, OutfitCategory } from './availability';
+import {
+    classifyOutfitCategory,
+    classifyUpgradeSubcategory,
+    classifyWeaponSubcategory,
+    isPurchaseAvailable,
+    OutfitCategory,
+    OutfitterShopSection,
+    UpgradeSubcategory,
+    WeaponSubcategory,
+} from './availability';
 import { Button } from './button';
 import { ItemGrid, ItemTile } from './item_grid';
 import { ShopMenuBase } from './shop_menu_base';
@@ -39,6 +48,37 @@ const OUTFIT_FLAG_REMOVE_AFTER_BUY = 0x0010;
 
 type BuyRejection = { readonly feedback: string; readonly warn?: string };
 
+interface FilterTabSpec {
+    readonly key: string;
+    readonly label: string;
+    readonly width: number;
+    readonly x: number;
+}
+
+const FULL_FILTER_TABS: readonly FilterTabSpec[] = [
+    { key: 'all', label: 'All', width: 46, x: -348 },
+    { key: 'weapons', label: 'Weapons', width: 72, x: -284 },
+    { key: 'defenses', label: 'Defenses', width: 74, x: -205 },
+    { key: 'upgrades', label: 'Upgrades', width: 76, x: -124 },
+];
+
+const WEAPON_FILTER_TABS: readonly FilterTabSpec[] = [
+    { key: 'all', label: 'All', width: 32, x: -372 },
+    { key: 'blasters', label: 'Blasters', width: 56, x: -312 },
+    { key: 'missiles', label: 'Missiles', width: 56, x: -228 },
+    { key: 'turrets', label: 'Turrets', width: 52, x: -144 },
+    { key: 'bays', label: 'Bays', width: 38, x: -64 },
+    { key: 'mining', label: 'Mining', width: 48, x: 2 },
+];
+
+const UPGRADE_FILTER_TABS: readonly FilterTabSpec[] = [
+    { key: 'all', label: 'All', width: 34, x: -372 },
+    { key: 'defenses', label: 'Defenses', width: 64, x: -310 },
+    { key: 'systems', label: 'Systems', width: 60, x: -218 },
+    { key: 'mining', label: 'Mining', width: 52, x: -130 },
+    { key: 'licenses', label: 'Licenses', width: 62, x: -50 },
+];
+
 function clickBatchQuantity(event?: { shiftKey?: boolean; altKey?: boolean }): number {
     if (event?.shiftKey && event?.altKey) return 50;
     if (event?.altKey) return 25;
@@ -52,8 +92,13 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
     private outfits = new Map<string, number>();
     private shipData?: ShipData;
     private ncbEntity?: Entity;
+    private shopSection: OutfitterShopSection = 'full';
     private selectedCategory: OutfitCategory = 'all';
+    private selectedWeaponSubcategory: WeaponSubcategory = 'all';
+    private selectedUpgradeSubcategory: UpgradeSubcategory = 'all';
     private readonly outfitDataMap = new Map<string, OutfitData>();
+    private readonly refillButton: Button;
+    private readonly sectionTabButtons: Record<OutfitterShopSection, ReadonlyArray<{ key: string; button: Button }>>;
 
     private readonly text = {
         description: new PIXI.Text({ text: '', style: FONT.normal }),
@@ -70,21 +115,35 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
 
     constructor(gameData: GameData, controlEvents: Observable<ControlEvent>) {
         super(gameData, controlEvents);
-        const buttons = {
-            catAll: new Button(gameData, 'All', 46, { x: -348, y: -176 }),
-            catWeapons: new Button(gameData, 'Weapons', 72, { x: -284, y: -176 }),
-            catDefenses: new Button(gameData, 'Defenses', 74, { x: -205, y: -176 }),
-            catUpgrades: new Button(gameData, 'Upgrades', 76, { x: -124, y: -176 }),
+        const buildTabGroup = (
+            specs: readonly FilterTabSpec[],
+            onSelect: (key: string) => void,
+        ) => specs.map(spec => {
+            const button = new Button(gameData, spec.label, spec.width, { x: spec.x, y: -176 });
+            button.click.subscribe(() => onSelect(spec.key));
+            return { key: spec.key, button };
+        });
+
+        this.sectionTabButtons = {
+            full: buildTabGroup(FULL_FILTER_TABS, key => this.setCategory(key as OutfitCategory)),
+            weapons: buildTabGroup(WEAPON_FILTER_TABS, key => this.setWeaponSubcategory(key as WeaponSubcategory)),
+            upgrades: buildTabGroup(UPGRADE_FILTER_TABS, key => this.setUpgradeSubcategory(key as UpgradeSubcategory)),
+        };
+
+        const buttons: Record<string, Button> = {
             buy: new Button(gameData, 'Buy', 50, { x: -140, y: 126 }),
             sell: new Button(gameData, 'Sell', 50, { x: -50, y: 126 }),
             refill: new Button(gameData, 'Refill Ammo', 80, { x: 50, y: 126 }),
             done: new Button(gameData, 'Done', 50, { x: 145, y: 126 }),
         };
+        this.refillButton = buttons.refill;
 
-        buttons.catAll.click.subscribe(() => this.setCategory('all'));
-        buttons.catWeapons.click.subscribe(() => this.setCategory('weapons'));
-        buttons.catDefenses.click.subscribe(() => this.setCategory('defenses'));
-        buttons.catUpgrades.click.subscribe(() => this.setCategory('upgrades'));
+        for (const section of ['full', 'weapons', 'upgrades'] as const) {
+            for (const tab of this.sectionTabButtons[section]) {
+                buttons[`tab_${section}_${tab.key}`] = tab.button;
+            }
+        }
+
         buttons.buy.click.subscribe((event?: { shiftKey?: boolean; altKey?: boolean }) =>
             void this.buyOutfit(clickBatchQuantity(event)));
         buttons.sell.click.subscribe((event?: { shiftKey?: boolean; altKey?: boolean }) =>
@@ -92,6 +151,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         buttons.refill.click.subscribe(() => void this.refillAmmo());
         buttons.done.click.subscribe(() => this.done());
         this.addButtons(buttons);
+        this.syncSectionTabsVisibility();
 
         this.placeTexts([
             [this.text.description, -27, -150],
@@ -105,6 +165,34 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
             [this.text.freeMass, 300, 106],
             [this.text.feedback, -140, 158],
         ]);
+    }
+
+    private syncSectionTabsVisibility(): void {
+        const activeKey = this.shopSection === 'weapons'
+            ? this.selectedWeaponSubcategory
+            : this.shopSection === 'upgrades'
+                ? this.selectedUpgradeSubcategory
+                : this.selectedCategory;
+        for (const section of ['full', 'weapons', 'upgrades'] as const) {
+            const visible = section === this.shopSection;
+            for (const tab of this.sectionTabButtons[section]) {
+                tab.button.container.visible = visible;
+                tab.button.state = tab.key === activeKey ? 'clicked' : 'normal';
+            }
+        }
+        this.refillButton.container.visible = this.shopSection !== 'upgrades';
+    }
+
+    setShopSection(section: OutfitterShopSection): void {
+        this.shopSection = section;
+        this.selectedCategory = 'all';
+        this.selectedWeaponSubcategory = 'all';
+        this.selectedUpgradeSubcategory = 'all';
+        this.syncSectionTabsVisibility();
+    }
+
+    getShopSection(): OutfitterShopSection {
+        return this.shopSection;
     }
 
     protected override shopControls() {
@@ -167,6 +255,21 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
     setCategory(category: OutfitCategory) {
         if (this.selectedCategory === category) return;
         this.selectedCategory = category;
+        this.syncSectionTabsVisibility();
+        this.refreshPromise = this.refreshGrid();
+    }
+
+    setWeaponSubcategory(subcategory: WeaponSubcategory) {
+        if (this.selectedWeaponSubcategory === subcategory) return;
+        this.selectedWeaponSubcategory = subcategory;
+        this.syncSectionTabsVisibility();
+        this.refreshPromise = this.refreshGrid();
+    }
+
+    setUpgradeSubcategory(subcategory: UpgradeSubcategory) {
+        if (this.selectedUpgradeSubcategory === subcategory) return;
+        this.selectedUpgradeSubcategory = subcategory;
+        this.syncSectionTabsVisibility();
         this.refreshPromise = this.refreshGrid();
     }
 
@@ -175,6 +278,9 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         // immediately and populate outfitDataMap for mass/mount calculations.
         this.loadOutfitsMap(input);
         this.selectedCategory = 'all';
+        this.selectedWeaponSubcategory = 'all';
+        this.selectedUpgradeSubcategory = 'all';
+        this.syncSectionTabsVisibility();
         this.setFeedback('');
         if (!this.shipData && this.playerState?.shipId) {
             this.shipData = await this.gameData.data.Ship.get(this.playerState.shipId)
@@ -204,12 +310,24 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         let outfits = allOutfits.filter(outfit =>
             this.getOutfitCount(outfit.id) > 0
             || isPurchaseAvailable(outfit, this.planetData!, this.playerState, this.outfits, contribute));
-        // Populate outfitDataMap before category filtering so mass & mount totals
-        // always account for every installed outfit regardless of the active tab.
+        // Populate outfitDataMap before section/category filtering so mass & mount totals
+        // always account for every installed outfit regardless of the active shop/tab.
         for (const outfit of outfits) {
             this.outfitDataMap.set(outfit.id, outfit);
         }
-        if (this.selectedCategory !== 'all') {
+        if (this.shopSection === 'weapons') {
+            outfits = outfits.filter(outfit => classifyOutfitCategory(outfit) === 'weapons');
+            if (this.selectedWeaponSubcategory !== 'all') {
+                outfits = outfits.filter(outfit =>
+                    classifyWeaponSubcategory(outfit) === this.selectedWeaponSubcategory);
+            }
+        } else if (this.shopSection === 'upgrades') {
+            outfits = outfits.filter(outfit => classifyOutfitCategory(outfit) !== 'weapons');
+            if (this.selectedUpgradeSubcategory !== 'all') {
+                outfits = outfits.filter(outfit =>
+                    classifyUpgradeSubcategory(outfit) === this.selectedUpgradeSubcategory);
+            }
+        } else if (this.selectedCategory !== 'all') {
             outfits = outfits.filter(outfit => classifyOutfitCategory(outfit) === this.selectedCategory);
         }
         for (const outfit of outfits) {

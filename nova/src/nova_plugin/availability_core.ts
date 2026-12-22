@@ -235,6 +235,29 @@ export function formatShopItemDescription(
     return cleaned || afterRegistration;
 }
 
+export type OutfitterShopSection = 'full' | 'weapons' | 'upgrades';
+
+export type WeaponSubcategory =
+    | 'all' | 'blasters' | 'missiles' | 'turrets' | 'bays' | 'mining';
+
+export type UpgradeSubcategory =
+    | 'all' | 'defenses' | 'systems' | 'mining' | 'licenses';
+
+const MISSILE_OUTFIT_NUMS = new Set<number>([
+    134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146,
+    147, 148, 175, 176, 254, 255, 298, 299, 328, 329, 330, 345, 346,
+]);
+
+const TURRET_OR_HEAVY_OUTFIT_NUMS = new Set<number>([
+    131, 132, 133, 150, 171, 172, 173, 174, 215, 216,
+]);
+
+const FIGHTER_BAY_OUTFIT_NUMS = new Set<number>([
+    157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
+]);
+
+const MINING_WEAPON_OUTFIT_NUMS = new Set<number>([270]);
+
 export function classifyOutfitCategory(item: PurchaseData): Exclude<OutfitCategory, 'all'> {
     const id = item.id ?? '';
     if (id === 'conquest:shield_overcharger' || id === 'conquest:hull_nanites') {
@@ -260,6 +283,66 @@ export function classifyOutfitCategory(item: PurchaseData): Exclude<OutfitCatego
         return 'defenses';
     }
     return 'upgrades';
+}
+
+export function classifyWeaponSubcategory(
+    item: PurchaseData,
+): Exclude<WeaponSubcategory, 'all'> {
+    const bareNum = numericResourceId(item.id ?? '');
+    const lowerName = (item.name ?? '').toLowerCase();
+    if (MINING_WEAPON_OUTFIT_NUMS.has(bareNum) || lowerName.includes('mining')) {
+        return 'mining';
+    }
+    if (FIGHTER_BAY_OUTFIT_NUMS.has(bareNum) || lowerName.includes('bay')) {
+        return 'bays';
+    }
+    if (
+        MISSILE_OUTFIT_NUMS.has(bareNum)
+        || lowerName.includes('missile')
+        || lowerName.includes('rocket')
+        || lowerName.includes('torpedo')
+        || lowerName.includes('grenade')
+    ) {
+        return 'missiles';
+    }
+    if (
+        TURRET_OR_HEAVY_OUTFIT_NUMS.has(bareNum)
+        || lowerName.includes('turret')
+        || lowerName.includes('railgun')
+        || lowerName.includes('battery')
+    ) {
+        return 'turrets';
+    }
+    return 'blasters';
+}
+
+export function classifyUpgradeSubcategory(
+    item: PurchaseData,
+): Exclude<UpgradeSubcategory, 'all'> {
+    const id = item.id ?? '';
+    const lowerName = (item.name ?? '').toLowerCase();
+    if (
+        id.startsWith('conquest:vellos_')
+        || lowerName.includes('license')
+        || lowerName.includes('attunement')
+    ) {
+        return 'licenses';
+    }
+    if (
+        id === 'conquest:mining_tractor'
+        || id === 'conquest:seismic_drill'
+        || item.cargoScoop
+        || lowerName.includes('mining')
+        || lowerName.includes('tractor')
+        || lowerName.includes('drill')
+        || lowerName.includes('scoop')
+    ) {
+        return 'mining';
+    }
+    if (classifyOutfitCategory(item) === 'defenses') {
+        return 'defenses';
+    }
+    return 'systems';
 }
 
 /**
