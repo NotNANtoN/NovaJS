@@ -17,10 +17,44 @@ export const COMMS_LAYOUT = {
     width: 387,
     height: 219,
     /** The dark pane, in coordinates relative to the panel's centre. */
-    message: { x: -180, y: -86, width: 360, height: 130 },
+    message: { x: -170, y: -82, width: 340, height: 120 },
+    hostileMessageHeight: 112,
+    mercyY: 44,
     footerY: 74,
-    buttonHeight: 20,
+    buttonHeight: 25,
 } as const;
+
+export interface CommsMessageRect {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+}
+
+/**
+ * Computes the clipped inner message viewport relative to the panel center,
+ * clamping safely inside whatever background PICT dimensions are loaded and
+ * leaving room above the extra "Beg for Mercy" button in hostile channels.
+ */
+export function commsMessageBounds(opts?: {
+    frameWidth?: number;
+    frameHeight?: number;
+    hostile?: boolean;
+}): CommsMessageRect {
+    const frameW = opts?.frameWidth && opts.frameWidth >= 200 ? opts.frameWidth : COMMS_LAYOUT.width;
+    const frameH = opts?.frameHeight && opts.frameHeight >= 120 ? opts.frameHeight : COMMS_LAYOUT.height;
+    const sideInset = Math.max(20, Math.round(frameW * 0.06));
+    const topInset = Math.max(26, Math.round(frameH * 0.125));
+    const width = Math.max(120, Math.min(COMMS_LAYOUT.message.width, frameW - sideInset * 2));
+    const x = -Math.round(width / 2);
+    const y = Math.max(COMMS_LAYOUT.message.y, -Math.round(frameH / 2) + topInset);
+    const maxBottom = opts?.hostile
+        ? Math.min(COMMS_LAYOUT.mercyY - 10, Math.round(frameH / 2) - 68)
+        : Math.min(COMMS_LAYOUT.footerY - 32, Math.round(frameH / 2) - 44);
+    const targetHeight = opts?.hostile ? COMMS_LAYOUT.hostileMessageHeight : COMMS_LAYOUT.message.height;
+    const height = Math.max(48, Math.min(targetHeight, maxBottom - y));
+    return { x, y, width, height };
+}
 
 export interface CommsButtonSlot {
     x: number;
@@ -49,9 +83,9 @@ export function commsButtonSlots(
     const scale = totalPhysical > available ? available / totalPhysical : 1;
     let x = -totalPhysical * scale / 2;
     return widths.map(width => {
-        const scaled = width * scale;
+        const scaled = Math.max(24, width * scale);
         const slot = { x, y: layout.footerY, width: scaled };
-        x += (scaled + BUTTON_CAPS + gap) * scale;
+        x += (width + BUTTON_CAPS + gap) * scale;
         return slot;
     });
 }

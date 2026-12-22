@@ -23,6 +23,9 @@ import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
 import {
     ConquestCargoRarityCodec,
     ConquestCommoditySpec,
+    isPlanetHarvestable,
+    isSpaceStationStellar,
+    isStellarInhabited,
     planetaryHarvestYieldForPlanet,
 } from './conquest_cargo';
 import { isArenaMode } from './conquest_config';
@@ -151,9 +154,20 @@ type HarvestPlanetRow = readonly [
     string,
     PlanetType,
     { position: { x: number; y: number } },
-    { name?: string } | undefined,
+    { name?: string; flags?: number; inhabited?: boolean } | undefined,
     Hull | undefined,
 ];
+
+function stellarMetaFromRow(
+    planet: PlanetType,
+    planetData: { name?: string; flags?: number; inhabited?: boolean } | undefined,
+): { flags?: number; inhabited?: boolean; name: string } {
+    return {
+        flags: planet.flags ?? planetData?.flags,
+        inhabited: planet.inhabited ?? planetData?.inhabited,
+        name: planet.name ?? planetData?.name ?? planet.id,
+    };
+}
 
 export function findHarvestablePlanet(
     shipPosition: { x: number; y: number },
@@ -171,6 +185,10 @@ export function findHarvestablePlanet(
         if (requestedPlanetId && !sameResourceId(planet.id, requestedPlanetId)) {
             continue;
         }
+        const meta = stellarMetaFromRow(planet, planetData);
+        if (!isPlanetHarvestable(meta)) {
+            continue;
+        }
         const planetRadius = estimatePlanetRadius(hull);
         const maxRange = planetRadius + HARVEST_ORBIT_MARGIN;
         const dx = wrappedDelta(planetMov.position.x, shipPosition.x);
@@ -180,18 +198,51 @@ export function findHarvestablePlanet(
             continue;
         }
         if (!best || distance < best.distance) {
-            const planetName = planet.name ?? planetData?.name ?? planet.id;
             best = {
                 uuid: planetUuid,
                 planet,
-                planetName,
+                planetName: meta.name,
                 planetRadius,
                 distance,
-                spec: planetaryHarvestYieldForPlanet(planet.id, systemId, planetName),
+                spec: planetaryHarvestYieldForPlanet(
+                    planet.id,
+                    systemId,
+                    meta.name,
+                    isStellarInhabited(meta),
+                ),
             };
         }
     }
     return best;
+}
+
+export function findSpaceStationInHarvestRange(
+    shipPosition: { x: number; y: number },
+    planets: readonly HarvestPlanetRow[],
+    playerState: PlayerState | undefined,
+): string | undefined {
+    let bestName: string | undefined;
+    let bestDist = Infinity;
+    for (let i = 0; i < planets.length; i++) {
+        const [, planet, planetMov, planetData, hull] = planets[i]!;
+        if (playerState && !isStellarTargetable(playerState, planet.id)) {
+            continue;
+        }
+        const meta = stellarMetaFromRow(planet, planetData);
+        if (!isSpaceStationStellar(meta)) {
+            continue;
+        }
+        const maxRange = estimatePlanetRadius(hull) + HARVEST_ORBIT_MARGIN;
+        const distance = Math.hypot(
+            wrappedDelta(planetMov.position.x, shipPosition.x),
+            wrappedDelta(planetMov.position.y, shipPosition.y),
+        );
+        if (distance <= maxRange && distance < bestDist) {
+            bestDist = distance;
+            bestName = meta.name;
+        }
+    }
+    return bestName;
 }
 
 interface PlanetaryHarvestRuntimeState {
@@ -275,8 +326,15 @@ export const PlayerHarvestInputSystem = new System({
             systemId,
         );
         if (!candidate) {
+            const nearbyStation = findSpaceStationInHarvestRange(
+                movement.position,
+                planets,
+                playerState,
+            );
             entity.components.set(BoardingNoticeComponent, {
-                text: 'Move within orbital range of a planet to harvest resources.',
+                text: nearbyStation
+                    ? `Cannot harvest from space station (${nearbyStation}) — harvest from planets instead.`
+                    : 'Move within orbital range of a planet to harvest resources.',
             });
             return;
         }

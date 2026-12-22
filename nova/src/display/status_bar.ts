@@ -27,7 +27,8 @@ import {
     landingResultMessage,
 } from "../nova_plugin/planet_plugin";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
-import { AsteroidComponent, AsteroidDataComponent } from "../nova_plugin/asteroid_plugin";
+import { AsteroidComponent, AsteroidDataComponent, OreComponent } from "../nova_plugin/asteroid_plugin";
+import { conquestOreCreditValue } from "../nova_plugin/conquest_cargo";
 import { ShipDataComponent, ShipPhysicsComponent } from "../nova_plugin/ship_plugin";
 import { effectiveFuelCapacity, shouldHideArmorBar } from "../nova_plugin/fuel_regen_plugin";
 import {
@@ -58,6 +59,8 @@ import { ChangeSecondaryEvent } from "../nova_plugin/weapon_plugin";
 import { AnimationGraphic } from "./animation_graphic";
 import { AnimationGraphicComponent } from "./animation_graphic_plugin";
 import { DisabledComponent } from "../nova_plugin/death_plugin";
+import { renderOre3DToCanvas } from "./ore_3d_mesh";
+import { oreVisualSpec, OreVisualSpec } from "./ore_display_plugin";
 import { PixiAppResource } from "./pixi_app_resource";
 import { ResizeEvent } from "./screen_size_plugin";
 import { Stage } from "./stage_resource";
@@ -91,6 +94,8 @@ class StatusBar {
     private cargoContainer = new PIXI.Container();
     private navigationContainer = new PIXI.Container();
     private landingMessageContainer = new PIXI.Container();
+    private landingMessageBg = new PIXI.Graphics();
+    private landingMessageMask = new PIXI.Graphics();
     private landingMessage = new PIXI.Text({ text: '' });
     private landingMessageClearAt = 0;
 
@@ -101,6 +106,11 @@ class StatusBar {
     private targetRenderTextureSize = { width: 0, height: 0 };
     private lastLiveTargetGraphicId = -1;
     private lastLiveTargetRenderAt = -Infinity;
+    private orePreviewCanvas?: HTMLCanvasElement;
+    private orePreviewCtx?: CanvasRenderingContext2D | null;
+    private orePreviewTexture?: PIXI.Texture;
+    private lastOrePreviewRenderAt = -Infinity;
+    private lastOrePreviewKey = '';
     private requestedTargetPict?: string;
     private readyTargetPict?: string;
     private targetPictRequest = 0;
@@ -157,17 +167,28 @@ class StatusBar {
         return lum < 140 ? 0xaab4be : raw;
     }
 
+    private layoutLandingMessageBox() {
+        const boxW = Math.max(80, this.width - 14);
+        const textH = typeof document !== 'undefined'
+            ? this.landingMessage.height
+            : Math.max(16, Math.ceil(this.landingMessage.text.length / 22) * 14);
+        const boxH = Math.max(44, Math.min(180, Math.ceil(textH) + 16));
+        this.landingMessageBg.clear();
+        this.landingMessageBg.roundRect(0, 0, boxW, boxH, 4)
+            .fill({ color: 0x0a0d12, alpha: 0.92 })
+            .stroke({ width: 1, color: 0x55a8d8, alpha: 0.85 });
+        this.landingMessageMask.clear();
+        this.landingMessageMask.rect(4, 4, Math.max(1, boxW - 8), Math.max(1, boxH - 8))
+            .fill(0xffffff);
+    }
+
     private makeLandingMessage() {
         this.landingMessageContainer.label = 'LandingMessage';
         this.landingMessageContainer.visible = false;
         const cargoArea = this.statusBarData.dataAreas.cargo;
         const messageY = Math.max(520, cargoArea.position[1] + cargoArea.size[1] + 10);
         this.landingMessageContainer.position.set(7, messageY);
-        const background = new PIXI.Graphics();
-        background.label = 'LandingMessageBackground';
-        background.roundRect(0, 0, Math.max(80, this.width - 14), 76, 4)
-            .fill({ color: 0x0a0d12, alpha: 0.92 })
-            .stroke({ width: 1, color: 0x55a8d8, alpha: 0.85 });
+        this.landingMessageBg.label = 'LandingMessageBackground';
         this.landingMessage = new PIXI.Text({
             text: '',
             style: {
@@ -175,6 +196,7 @@ class StatusBar {
                 fontSize: 11,
                 fill: this.statusBarData.colors.brightText,
                 wordWrap: true,
+                breakWords: true,
                 wordWrapWidth: Math.max(68, this.width - 26),
                 align: 'center',
             },
@@ -185,7 +207,13 @@ class StatusBar {
             Math.max(40, (this.width - 14) / 2),
             8,
         );
-        this.landingMessageContainer.addChild(background, this.landingMessage);
+        this.landingMessage.mask = this.landingMessageMask;
+        this.layoutLandingMessageBox();
+        this.landingMessageContainer.addChild(
+            this.landingMessageBg,
+            this.landingMessageMask,
+            this.landingMessage,
+        );
         this.container.addChild(this.landingMessageContainer);
     }
 
@@ -765,6 +793,69 @@ class StatusBar {
             area.size[0] / 2, top + availableHeight / 2);
     }
 
+    drawOreTarget(label: TargetLabelPieces, spec: OreVisualSpec, nowMs: number) {
+        this.targetContainer.visible = true;
+        this.noTargetContainer.visible = false;
+        this.setTextIfChanged(this.text.targetName, label.name);
+        this.setTextIfChanged(this.text.targetSubtitle, label.subtitle ?? '');
+        this.text.targetSubtitle.visible = label.subtitle !== undefined;
+        if (this.text.targetSubtitle.style.fill !== spec.ringColor) {
+            this.text.targetSubtitle.style.fill = spec.ringColor;
+        }
+        this.setTextIfChanged(this.text.targetGovernment, label.government ?? '');
+        this.text.targetGovernment.visible = label.government !== undefined;
+
+        this.text.disabled.visible = false;
+        this.text.shield.visible = false;
+        this.text.armor.visible = false;
+        this.text.percent.visible = false;
+
+        if (this.requestedTargetPict) {
+            this.requestedTargetPict = undefined;
+            this.readyTargetPict = undefined;
+            this.targetPictRequest++;
+        }
+
+        if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+            this.targetSprite.visible = false;
+            return;
+        }
+
+        const previewSize = 160;
+        if (!this.orePreviewCanvas) {
+            this.orePreviewCanvas = document.createElement('canvas');
+            this.orePreviewCanvas.width = previewSize;
+            this.orePreviewCanvas.height = previewSize;
+            this.orePreviewCtx = this.orePreviewCanvas.getContext('2d');
+        }
+        const ctx = this.orePreviewCtx;
+        if (!ctx) {
+            this.targetSprite.visible = false;
+            return;
+        }
+
+        const key = `${spec.shape}:${spec.primaryColor}:${spec.secondaryColor}`;
+        const elapsed = nowMs - this.lastOrePreviewRenderAt;
+        if (key !== this.lastOrePreviewKey || elapsed >= 33 || elapsed < 0 || !this.orePreviewTexture) {
+            this.lastOrePreviewKey = key;
+            this.lastOrePreviewRenderAt = nowMs;
+            const tSec = nowMs * 0.001;
+            const yaw = tSec * 1.35;
+            const pitchOffset = Math.sin(tSec * 0.9) * 0.24;
+            const rollOffset = Math.cos(tSec * 0.65) * 0.14;
+            renderOre3DToCanvas(ctx, previewSize, spec, yaw, pitchOffset, rollOffset);
+            if (!this.orePreviewTexture || this.orePreviewTexture.destroyed) {
+                this.orePreviewTexture = PIXI.Texture.from(this.orePreviewCanvas);
+            } else {
+                this.orePreviewTexture.source.update();
+            }
+        }
+
+        this.targetSprite.texture = this.orePreviewTexture;
+        this.layoutTargetSprite(previewSize, previewSize, label.subtitle !== undefined);
+        this.targetSprite.visible = true;
+    }
+
     clearTarget() {
         this.targetContainer.visible = false;
         this.noTargetContainer.visible = true;
@@ -793,7 +884,11 @@ class StatusBar {
         );
     }
     showLandingMessage(message: string, now: number, durationMs = 3_500) {
+        const changed = this.landingMessage.text !== message;
         this.setTextIfChanged(this.landingMessage, message);
+        if (changed && message) {
+            this.layoutLandingMessageBox();
+        }
         this.landingMessageContainer.visible = Boolean(message);
         this.landingMessageClearAt = message ? now + durationMs : 0;
     }
@@ -812,6 +907,13 @@ class StatusBar {
             this.targetRenderTexture = undefined;
             this.targetRenderTextureSize = { width: 0, height: 0 };
         }
+        if (this.orePreviewTexture) {
+            this.targetSprite.texture = PIXI.Texture.EMPTY;
+            this.orePreviewTexture.destroy(true);
+            this.orePreviewTexture = undefined;
+        }
+        this.orePreviewCanvas = undefined;
+        this.orePreviewCtx = undefined;
     }
 }
 
@@ -947,6 +1049,10 @@ const AsteroidTargetInfoQuery = new Query([
     Optional(AnimationGraphicComponent),
 ] as const);
 
+const OreTargetInfoQuery = new Query([
+    OreComponent,
+] as const);
+
 const PlanetTargetInfoQuery = new Query([
     PlanetComponent,
     Optional(PlanetDataComponent),
@@ -962,12 +1068,13 @@ const DrawStatusBarTarget = new System({
         TargetComponent,
         RunQuery,
         GovernmentRelationResource,
+        TimeResource,
         PlayerShipSelector,
         Optional(PlanetTargetComponent),
         Optional(RealmModeResource),
         Optional(PlayerStateComponent),
     ] as const,
-    step(statusBar, { target }, runQuery, governments, _playerShip, planetTarget, realmMode, localPlayerState) {
+    step(statusBar, { target }, runQuery, governments, time, _playerShip, planetTarget, realmMode, localPlayerState) {
         if (target) {
             const result = runQuery(TargetQuery, target)[0];
             if (result) {
@@ -998,6 +1105,22 @@ const DrawStatusBarTarget = new System({
                     shipData.targetPict,
                     shipGraphic,
                     disabled,
+                );
+                return;
+            }
+            const oreResult = runQuery(OreTargetInfoQuery, target)[0];
+            if (oreResult) {
+                const [ore] = oreResult;
+                const spec = oreVisualSpec(ore.commodity, ore.rarity);
+                const estValue = conquestOreCreditValue(ore.commodity, ore.tons, false, false);
+                statusBar.drawOreTarget(
+                    {
+                        name: ore.commodity,
+                        subtitle: `${ore.tons}t • ~${estValue.toLocaleString()} cr`,
+                        government: spec.rarity.toUpperCase(),
+                    },
+                    spec,
+                    time.time,
                 );
                 return;
             }

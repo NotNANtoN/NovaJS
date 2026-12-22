@@ -35,7 +35,7 @@ import { TargetComponent } from '../nova_plugin/target_component';
 import { Button } from './button';
 import {
     COMMS_ESCORT_BACKGROUND, COMMS_LAYOUT, COMMS_PLANET_BACKGROUND,
-    COMMS_SHIP_BACKGROUND, commsButtonSlots,
+    COMMS_SHIP_BACKGROUND, commsButtonSlots, commsMessageBounds,
 } from './comms_panel_layout';
 import { Menu } from './menu';
 import { MenuControls } from './menu_controls';
@@ -46,7 +46,13 @@ import { findPersLinkOffer, notifyPersLinkAccepted, PersLinkInfo } from './pers_
 const PERS_COMM_QUOTES = 'nova:7100';
 
 const COMMS_FONT = {
-    fontFamily: 'Geneva', fontSize: 12, fill: 0xe0e0e0, align: 'left', wordWrap: true,
+    fontFamily: 'Geneva, Arial, sans-serif',
+    fontSize: 11,
+    lineHeight: 15,
+    fill: 0xe0e0e0,
+    align: 'left',
+    wordWrap: true,
+    breakWords: true,
 } as const;
 
 const FORMATION_LABELS: Record<string, string> = {
@@ -115,7 +121,13 @@ function backgroundForMode(mode: CommsChannelMode): string {
  */
 export class Comms extends Menu<Entity> {
     private readonly message: PIXI.Text;
+    private readonly messageViewport = new PIXI.Container();
+    private readonly messageMask = new PIXI.Graphics();
+    private readonly scrollbar = new PIXI.Graphics();
     private readonly buttons: { assistance: Button; greetings: Button; close: Button; mercy: Button };
+    private messageScrollOffset = 0;
+    private currentFrameWidth: number = COMMS_LAYOUT.width;
+    private currentFrameHeight: number = COMMS_LAYOUT.height;
     private target?: HailTarget;
     private lines?: readonly string[];
     private channelLines?: readonly string[];
@@ -155,12 +167,26 @@ export class Comms extends Menu<Entity> {
         super(gameData, COMMS_LAYOUT.background, controlEvents);
         this.initialBackground = this.container.children[0];
 
+        const initialBounds = commsMessageBounds();
         this.message = new PIXI.Text({ text: '', style: COMMS_FONT });
-        this.message.position.set(COMMS_LAYOUT.message.x, COMMS_LAYOUT.message.y);
-        this.message.style.wordWrapWidth = COMMS_LAYOUT.message.width;
-        this.container.addChild(this.message);
+        this.message.position.set(initialBounds.x + 2, initialBounds.y);
+        this.message.style.wordWrapWidth = Math.max(80, initialBounds.width - 10);
 
-        const [closeSlot, greetSlot, assistSlot] = commsButtonSlots([75, 75, 95]);
+        this.messageViewport.label = 'CommsMessageViewport';
+        this.messageViewport.eventMode = 'static';
+        this.messageViewport.addChild(this.message);
+        this.messageViewport.mask = this.messageMask;
+        this.messageViewport.on('wheel', (event: PIXI.FederatedWheelEvent) => {
+            this.scrollMessageBy(event.deltaY > 0 ? 22 : -22);
+        });
+        this.container.addChild(this.messageMask, this.messageViewport, this.scrollbar);
+
+        const [closeSlot, greetSlot, assistSlot] = commsButtonSlots(
+            [82, 78, 110],
+            COMMS_LAYOUT,
+            10,
+            6,
+        );
         const close = new Button(gameData, 'Close Channel', closeSlot.width, closeSlot);
         const greetings = new Button(gameData, 'Greetings', greetSlot.width, greetSlot);
         const assistance = new Button(gameData, 'Request Assistance', assistSlot.width, assistSlot);
@@ -168,11 +194,12 @@ export class Comms extends Menu<Entity> {
             gameData,
             'Beg for Mercy',
             assistSlot.width,
-            { x: assistSlot.x, y: COMMS_LAYOUT.footerY - 28 },
+            { x: assistSlot.x, y: COMMS_LAYOUT.mercyY },
         );
         mercy.container.visible = false;
         this.buttons = { assistance, greetings, close, mercy };
         this.addButtons(this.buttons);
+        this.syncMessageLayout(false);
 
         close.click.subscribe(this.done.bind(this));
         greetings.click.subscribe(this.sayGreetings.bind(this));
@@ -185,6 +212,67 @@ export class Comms extends Menu<Entity> {
         });
     }
 
+    private setMessageText(text: string): void {
+        this.message.text = text;
+        this.syncMessageLayout(true);
+    }
+
+    private appendMessageText(addition: string, separator = '\n'): void {
+        const prefix = this.message.text;
+        this.message.text = prefix ? `${prefix}${separator}${addition}`.trim() : addition.trim();
+        this.syncMessageLayout(true);
+    }
+
+    private scrollMessageBy(deltaY: number): void {
+        this.messageScrollOffset = (this.messageScrollOffset ?? 0) + deltaY;
+        this.syncMessageLayout(false);
+    }
+
+    private syncMessageLayout(scrollToBottom = true): void {
+        if (!this.messageMask || !this.messageViewport || !this.message?.style) {
+            return;
+        }
+        const hostile = Boolean(this.buttons?.mercy?.container?.visible);
+        const bounds = commsMessageBounds({
+            frameWidth: this.currentFrameWidth,
+            frameHeight: this.currentFrameHeight,
+            hostile,
+        });
+        this.message.style.wordWrapWidth = Math.max(80, bounds.width - 10);
+
+        this.messageMask.clear();
+        this.messageMask.rect(bounds.x, bounds.y, bounds.width, bounds.height).fill(0xffffff);
+        this.messageViewport.hitArea = new PIXI.Rectangle(
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+        );
+
+        const textHeight = typeof document !== 'undefined' ? this.message.height : 0;
+        const maxScroll = Math.max(0, Math.ceil(textHeight) - bounds.height);
+        if (scrollToBottom) {
+            this.messageScrollOffset = maxScroll;
+        } else {
+            this.messageScrollOffset = Math.max(0, Math.min(maxScroll, this.messageScrollOffset ?? 0));
+        }
+        this.message.position.set(bounds.x + 2, bounds.y - this.messageScrollOffset);
+
+        if (this.scrollbar) {
+            this.scrollbar.clear();
+            if (maxScroll > 0) {
+                const trackX = bounds.x + bounds.width - 4;
+                const trackY = bounds.y + 2;
+                const trackH = Math.max(12, bounds.height - 4);
+                const thumbH = Math.max(14, Math.round(trackH * (bounds.height / Math.max(bounds.height, textHeight))));
+                const thumbRange = Math.max(0, trackH - thumbH);
+                const thumbY = trackY + Math.round((this.messageScrollOffset / maxScroll) * thumbRange);
+                this.scrollbar.rect(trackX, trackY, 3, trackH).fill({ color: 0xffffff, alpha: 0.14 });
+                this.scrollbar.rect(trackX, thumbY, 3, thumbH).fill({ color: 0x9bd6ff, alpha: 0.72 });
+            }
+        }
+    }
+
     async setBackgroundPict(pictId: string) {
         const generation = this.backgroundGeneration = (this.backgroundGeneration ?? 0) + 1;
         try {
@@ -195,6 +283,10 @@ export class Comms extends Menu<Entity> {
             }
             sprite.eventMode = 'static';
             sprite.anchor.set(0.5);
+            if (sprite.width >= 200 && sprite.height >= 120) {
+                this.currentFrameWidth = sprite.width;
+                this.currentFrameHeight = sprite.height;
+            }
             if (this.container.children.length > 0) {
                 const previous = this.container.removeChildAt(0);
                 if (previous !== this.initialBackground) previous.destroy();
@@ -202,6 +294,7 @@ export class Comms extends Menu<Entity> {
             } else {
                 this.container.addChild(sprite);
             }
+            this.syncMessageLayout(false);
         } catch (error) {
             console.warn(`Failed to load comms background ${pictId}`, error);
         }
@@ -288,7 +381,7 @@ export class Comms extends Menu<Entity> {
         const quote = strings?.[pers.commQuote - 1];
         if (!quote || !current()) return;
         this.persQuotesShown.add(pers.persId);
-        this.message.text = `${this.message.text}\n\n"${quote}"`.trim();
+        this.appendMessageText(`"${quote}"`, '\n\n');
     }
 
     /**
@@ -306,7 +399,7 @@ export class Comms extends Menu<Entity> {
             this.pendingShipboardOffer = link.offer;
             this.pendingDestinationOptions = link.destinationOptions;
             this.isOfferingContract = true;
-            this.message.text = `${this.message.text}\n\n${link.offer.displayText}`.trim();
+            this.appendMessageText(link.offer.displayText, '\n\n');
             this.buttons.assistance.setText(link.offer.mission.acceptButton || 'Accept');
         } catch (error) {
             console.warn('Could not load përs mission offer', error);
@@ -315,7 +408,7 @@ export class Comms extends Menu<Entity> {
 
     private say(block: CommsBlockName, suffix = '') {
         const line = this.lines?.[commsLineIndex(block)] ?? '';
-        this.message.text = `${this.message.text}\n${line}${suffix}`.trim();
+        this.appendMessageText(`${line}${suffix}`, '\n');
     }
 
     private openChannel() {
@@ -323,27 +416,27 @@ export class Comms extends Menu<Entity> {
         this.buttons.mercy.container.visible = false;
         switch (mode.kind) {
             case 'planet':
-                this.message.text = `Communications channel open to ${mode.name}.\n\nTraffic Control: "Approach vector clear. Welcome to ${mode.name}, Captain."`;
                 this.buttons.greetings.setText('Greetings');
                 this.buttons.assistance.setText('Demand Tribute');
+                this.setMessageText(`Communications channel open to ${mode.name}.\n\nTraffic Control: "Approach vector clear. Welcome to ${mode.name}, Captain."`);
                 return;
             case 'escort':
-                this.message.text = `Channel open to escort ${mode.name}.\n\nEscort Pilot: "Awaiting orders, Flagship. All fleet systems green."`;
                 this.buttons.greetings.setText('Form Up');
                 this.buttons.assistance.setText('Attack Target');
+                this.setMessageText(`Channel open to escort ${mode.name}.\n\nEscort Pilot: "Awaiting orders, Flagship. All fleet systems green."`);
                 return;
             case 'hostile':
-                this.message.text = `Channel open to hostile vessel ${mode.name}.\n\nHostile Pilot: "Power down your shields and prepare to be boarded!"`;
                 this.buttons.greetings.setText('Demand Yield');
                 this.buttons.assistance.setText('Offer Bribe');
                 this.buttons.mercy.setText('Beg for Mercy');
                 this.buttons.mercy.container.visible = true;
+                this.setMessageText(`Channel open to hostile vessel ${mode.name}.\n\nHostile Pilot: "Power down your shields and prepare to be boarded!"`);
                 return;
             case 'friendly': {
                 this.buttons.greetings.setText('Greetings');
                 this.buttons.assistance.setText('Request Assistance');
                 const prefix = this.channelLines?.[commsLineIndex('channelOpen')] ?? '';
-                this.message.text = prefix ? `${prefix}${mode.name}.` : `Channel open to ${mode.name}.`;
+                this.setMessageText(prefix ? `${prefix}${mode.name}.` : `Channel open to ${mode.name}.`);
                 this.say(hailPromptBlock({ relation: mode.relation, hostile: false, record: mode.record }));
                 return;
             }
@@ -356,7 +449,7 @@ export class Comms extends Menu<Entity> {
         const mode = classifyChannel(this.target);
         switch (mode.kind) {
             case 'planet':
-                this.message.text = `${mode.name} Traffic Control: "Safe travels, Captain. Transmitting current landing and trade advisories."`;
+                this.setMessageText(`${mode.name} Traffic Control: "Safe travels, Captain. Transmitting current landing and trade advisories."`);
                 return;
             case 'escort':
                 this.orderFormUp();
@@ -385,7 +478,7 @@ export class Comms extends Menu<Entity> {
                 formationShape: currentShape,
             });
         }
-        this.message.text = `${this.message.text}\n\n${name}: "Acknowledged, Flagship. Rejoining ${shapeName} alongside you."`;
+        this.appendMessageText(`${name}: "Acknowledged, Flagship. Rejoining ${shapeName} alongside you."`, '\n\n');
     }
 
     private demandPlanetTribute() {
@@ -401,7 +494,7 @@ export class Comms extends Menu<Entity> {
             return;
         }
         if (state.dominatedStellars?.includes(targetId)) {
-            this.message.text = `${this.message.text}\n\n${name} Traffic Control: "We are already paying your daily tribute! Please do not bombard our orbital installations."`;
+            this.appendMessageText(`${name} Traffic Control: "We are already paying your daily tribute! Please do not bombard our orbital installations."`, '\n\n');
             return;
         }
 
@@ -415,7 +508,7 @@ export class Comms extends Menu<Entity> {
             planetUuid,
             sequence,
         });
-        this.message.text = `${name} Traffic Control: "Evaluating your ultimatum..."`;
+        this.setMessageText(`${name} Traffic Control: "Evaluating your ultimatum..."`);
         this.dominationDeadline = Date.now() + Comms.OUTCOME_TIMEOUT_MS;
         const current = this.contextGuard();
         const poll = setInterval(() => {
@@ -437,20 +530,20 @@ export class Comms extends Menu<Entity> {
             && outcome.sequence === this.dominationSequence) {
             switch (outcome.status) {
                 case 'too-weak':
-                    this.message.text = `${name} Traffic Control: "Ha! You think a ship like yours can intimidate ${name}? Come back when you command a real warship!"`
-                        + (outcome.reason ? `\n\n(${outcome.reason})` : '');
+                    this.setMessageText(`${name} Traffic Control: "Ha! You think a ship like yours can intimidate ${name}? Come back when you command a real warship!"`
+                        + (outcome.reason ? `\n\n(${outcome.reason})` : ''));
                     break;
                 case 'uninhabited':
-                    this.message.text = `${name}: "No inhabited governance detected. Tribute cannot be demanded here."`;
+                    this.setMessageText(`${name}: "No inhabited governance detected. Tribute cannot be demanded here."`);
                     break;
                 case 'already-dominated':
-                    this.message.text = `${name} Traffic Control: "We are already paying your daily tribute! Please hold your fire."`;
+                    this.setMessageText(`${name} Traffic Control: "We are already paying your daily tribute! Please hold your fire."`);
                     break;
                 case 'siege-started':
-                    this.message.text = `${name} Defense Control: "Never! Launching planetary defense fleet (${outcome.totalDefenders ?? 0} vessels)! Prepare to be annihilated!"\n\nClose channel and defeat the defense fleet to force ${name}'s surrender.`;
+                    this.setMessageText(`${name} Defense Control: "Never! Launching planetary defense fleet (${outcome.totalDefenders ?? 0} vessels)! Prepare to be annihilated!"\n\nClose channel and defeat the defense fleet to force ${name}'s surrender.`);
                     break;
                 case 'siege-active':
-                    this.message.text = `${name} Defense Control: "Our orbital defense fleet is still fighting! (${outcome.remainingDefenders ?? 0}/${outcome.totalDefenders ?? 0} vessels remaining). We will not surrender while they stand!"`;
+                    this.setMessageText(`${name} Defense Control: "Our orbital defense fleet is still fighting! (${outcome.remainingDefenders ?? 0}/${outcome.totalDefenders ?? 0} vessels remaining). We will not surrender while they stand!"`);
                     break;
                 case 'dominated': {
                     const initial = outcome.initialTribute ?? 5_000;
@@ -471,15 +564,15 @@ export class Comms extends Menu<Entity> {
                             }
                         }
                     }
-                    this.message.text = `${name} Traffic Control: "We cannot withstand your orbital superiority! We submit to your rule. ${initial.toLocaleString()} credits tribute transferred, and ${daily.toLocaleString()} credits daily tribute will follow."`;
+                    this.setMessageText(`${name} Traffic Control: "We cannot withstand your orbital superiority! We submit to your rule. ${initial.toLocaleString()} credits tribute transferred, and ${daily.toLocaleString()} credits daily tribute will follow."`);
                     break;
                 }
                 default:
-                    this.message.text = `${name} Traffic Control: "${outcome.reason ?? 'Your ultimatum was rejected.'}"`;
+                    this.setMessageText(`${name} Traffic Control: "${outcome.reason ?? 'Your ultimatum was rejected.'}"`);
                     break;
             }
         } else if (Date.now() >= this.dominationDeadline) {
-            this.message.text = 'Tribute demand timed out; orbital defense response unknown.';
+            this.setMessageText('Tribute demand timed out; orbital defense response unknown.');
         } else {
             return;
         }
@@ -508,7 +601,7 @@ export class Comms extends Menu<Entity> {
                 target: this.surrenderTarget, sequence: this.surrenderSequence,
             });
         }
-        this.message.text = 'Surrender demand awaiting server response.';
+        this.setMessageText('Surrender demand awaiting server response.');
         this.surrenderDeadline = Date.now() + Comms.OUTCOME_TIMEOUT_MS;
         const current = this.contextGuard();
         const poll = setInterval(() => {
@@ -526,7 +619,7 @@ export class Comms extends Menu<Entity> {
         const outcome = this.input?.components.get(SurrenderOutcomeComponent);
         if (!outcome || outcome.target !== this.surrenderTarget || outcome.sequence !== this.surrenderSequence) {
             if (Date.now() < this.surrenderDeadline) return;
-            this.message.text = 'Surrender response timed out; result unknown. No new demand was sent.';
+            this.setMessageText('Surrender response timed out; result unknown. No new demand was sent.');
             this.stopSurrenderOutcomePolling();
             return;
         }
@@ -534,7 +627,7 @@ export class Comms extends Menu<Entity> {
         switch (outcome.status) {
             case 'paid':
                 this.say('takeItAndGo');
-                this.message.text += `\n\nSurrender confirmed: ${outcome.amount.toLocaleString()} credits transferred.`;
+                this.appendMessageText(`Surrender confirmed: ${outcome.amount.toLocaleString()} credits transferred.`, '\n\n');
                 break;
             case 'rejected':
                 switch (outcome.reason) {
@@ -542,8 +635,8 @@ export class Comms extends Menu<Entity> {
                     case 'target-unavailable': this.say('mockingRefusal'); break;
                     case 'no-credits':
                     case 'cannot-afford': this.say('cannotAffordDemand'); break;
-                    case 'already-surrendered': this.message.text = `${name} has already surrendered all available credits.`; break;
-                    case 'out-of-range': this.message.text = `${name} is out of communication range. (out-of-range)`; break;
+                    case 'already-surrendered': this.setMessageText(`${name} has already surrendered all available credits.`); break;
+                    case 'out-of-range': this.setMessageText(`${name} is out of communication range. (out-of-range)`); break;
                     default: this.say('inYourDreams'); break;
                 }
                 break;
@@ -576,28 +669,28 @@ export class Comms extends Menu<Entity> {
                 : { initialPlanetId: '', resolved: offer.resolved };
             const accepted = acceptMission(state, offer.mission, options);
             if (!accepted) {
-                this.message.text = 'Contract could not be accepted. Check mission capacity, cargo space and destination.';
+                this.setMessageText('Contract could not be accepted. Check mission capacity, cargo space and destination.');
                 return;
             }
             await startPendingNcbMissions(this.gameData, state, options);
             if (!current()) return;
             const fresh = input.components.get(PlayerStateComponent);
             if (!deepEqual(fresh, baseline)) {
-                this.message.text = 'Pilot state changed while loading the contract. Please try again.';
+                this.setMessageText('Pilot state changed while loading the contract. Please try again.');
                 return;
             }
             input.components.set(PlayerStateComponent, state);
             if (this.target?.pers && this.hailedUuid) {
                 notifyPersLinkAccepted(input, this.hailedUuid, offer.mission.id, accepted.missionUuid);
             }
-            this.message.text = 'Contract confirmed!';
+            this.setMessageText('Contract confirmed!');
             this.buttons.assistance.setText('Request Assistance');
             this.isOfferingContract = false;
             this.pendingShipboardOffer = undefined;
             this.pendingDestinationOptions = undefined;
         } catch (error) {
             if (this.lifecycle === lifecycle) {
-                this.message.text = 'Contract could not be loaded. Please try again.';
+                this.setMessageText('Contract could not be loaded. Please try again.');
                 console.warn('Comms contract acceptance failed', error);
             }
         } finally {
@@ -657,7 +750,7 @@ export class Comms extends Menu<Entity> {
         const name = this.target?.name ?? 'Escort';
         const targetUuid = this.input?.components.get(TargetComponent)?.target;
         if (!targetUuid) {
-            this.message.text = `${this.message.text}\n\n${name}: "No target currently locked on flagship sensors."`;
+            this.appendMessageText(`${name}: "No target currently locked on flagship sensors."`, '\n\n');
             return;
         }
         if (this.input) {
@@ -668,14 +761,14 @@ export class Comms extends Menu<Entity> {
                 targetUuid,
             });
         }
-        this.message.text = `${this.message.text}\n\n${name}: "Target locked! Engaging target with full weapon batteries."`;
+        this.appendMessageText(`${name}: "Target locked! Engaging target with full weapon batteries."`, '\n\n');
     }
 
     private offerBribe() {
         const state = this.input?.components.get(PlayerStateComponent);
         const name = this.target?.name ?? 'Vessel';
         if (!state || state.credits < HOSTILE_BRIBE_COST) {
-            this.message.text = `${this.message.text}\n\n${name}: "You don't even have ${HOSTILE_BRIBE_COST.toLocaleString()} credits to offer! Die!"`;
+            this.appendMessageText(`${name}: "You don't even have ${HOSTILE_BRIBE_COST.toLocaleString()} credits to offer! Die!"`, '\n\n');
             return;
         }
         this.submitMercyRequest('bribe');
@@ -699,9 +792,9 @@ export class Comms extends Menu<Entity> {
             sequence,
             kind,
         });
-        this.message.text = kind === 'bribe'
+        this.setMessageText(kind === 'bribe'
             ? `Transmitting bribe offer (${HOSTILE_BRIBE_COST.toLocaleString()} cr)...`
-            : 'Transmitting plea for mercy...';
+            : 'Transmitting plea for mercy...');
         this.mercyDeadline = Date.now() + Comms.OUTCOME_TIMEOUT_MS;
         const current = this.contextGuard();
         const poll = setInterval(() => {
@@ -722,27 +815,29 @@ export class Comms extends Menu<Entity> {
         if (outcome && outcome.target === this.mercyTarget
             && outcome.sequence === this.mercySequence) {
             if (outcome.accepted) {
-                if (outcome.kind === 'bribe') {
-                    this.say('pleasureDoingBusiness');
-                    const cost = outcome.cost ?? HOSTILE_BRIBE_COST;
-                    this.message.text += `\n\n${name}: "Credits received (${cost.toLocaleString()} cr). We will hold fire. Get out of our sight!"`;
-                } else {
-                    this.say('leaveYouAlone');
-                    this.message.text += `\n\n${name} agrees to spare your ship and breaks off the attack!`;
-                }
                 if (this.target) {
                     this.target.hostile = false;
                 }
-                this.buttons.mercy.container.visible = false;
+                if (this.buttons?.mercy?.container) {
+                    this.buttons.mercy.container.visible = false;
+                }
+                if (outcome.kind === 'bribe') {
+                    this.say('pleasureDoingBusiness');
+                    const cost = outcome.cost ?? HOSTILE_BRIBE_COST;
+                    this.appendMessageText(`${name}: "Credits received (${cost.toLocaleString()} cr). We will hold fire. Get out of our sight!"`, '\n\n');
+                } else {
+                    this.say('leaveYouAlone');
+                    this.appendMessageText(`${name} agrees to spare your ship and breaks off the attack!`, '\n\n');
+                }
             } else if (outcome.reason === 'cannot-afford') {
                 this.say('dieCheapskate');
-                this.message.text += `\n\n${name}: "You cannot afford the ${(outcome.cost ?? HOSTILE_BRIBE_COST).toLocaleString()} cr bribe!"`;
+                this.appendMessageText(`${name}: "You cannot afford the ${(outcome.cost ?? HOSTILE_BRIBE_COST).toLocaleString()} cr bribe!"`, '\n\n');
             } else {
                 this.say('mockingRefusal');
-                this.message.text += `\n\n${name}: "Mercy? Not today, pilot!"`;
+                this.appendMessageText(`${name}: "Mercy? Not today, pilot!"`, '\n\n');
             }
         } else if (Date.now() >= this.mercyDeadline) {
-            this.message.text = 'No response to your transmission.';
+            this.setMessageText('No response to your transmission.');
         } else {
             return;
         }
@@ -839,7 +934,7 @@ export class Comms extends Menu<Entity> {
             || outcome.phase === 'approaching') {
             if (this.assistanceDeadline && Date.now() >= this.assistanceDeadline) {
                 this.stopAssistanceOutcomePolling();
-                this.message.text = 'Assistance response timed out; rescue status unknown. Reopen or request assistance to check again.';
+                this.setMessageText('Assistance response timed out; rescue status unknown. Reopen or request assistance to check again.');
             }
             return;
         }
@@ -854,10 +949,10 @@ export class Comms extends Menu<Entity> {
                     : outcome.reason === 'government-unavailable'
                         ? 'Assistance is unavailable because government information could not be verified.'
                         : '';
-                if (explanation) this.message.text += `\n${explanation}`;
+                if (explanation) this.appendMessageText(explanation, '\n');
                 const refunded = outcome.refundedCredits;
                 if (refunded !== undefined && Number.isFinite(refunded) && refunded > 0) {
-                    this.message.text += `\nServer confirmed a refund of ${refunded.toLocaleString()} credits.`;
+                    this.appendMessageText(`Server confirmed a refund of ${refunded.toLocaleString()} credits.`, '\n');
                 }
                 break;
             }

@@ -225,6 +225,12 @@ export function conquestSystemForPlanet(planetId: string | undefined): string | 
 const SOL_HARVEST_SPECIALTIES = ['Water Ice', 'Silicates', 'Refined Metal'] as const;
 const FRONTIER_HARVEST_SPECIALTIES = ['Rare Crystals', 'Exotic Minerals', 'Quantum Dust'] as const;
 const AURORA_HARVEST_SPECIALTIES = ['Industrial Alloys', 'Fuel Isotopes'] as const;
+const UNINHABITED_HARVEST_SPECIALTIES = [
+    'Rare Crystals',
+    'Exotic Minerals',
+    'Fuel Isotopes',
+    'Industrial Alloys',
+] as const;
 const FALLBACK_HARVEST_SPECIALTIES = [
     'Water Ice',
     'Silicates',
@@ -233,13 +239,71 @@ const FALLBACK_HARVEST_SPECIALTIES = [
     'Fuel Isotopes',
 ] as const;
 
+export interface StellarClassificationInput {
+    readonly flags?: number;
+    readonly inhabited?: boolean;
+    readonly name?: string;
+}
+
+/**
+ * Returns true when a stellar body is a Space Station (`spöb` flag `0x0010`).
+ * Falls back to a conservative name check only when `flags` is absent.
+ */
+export function isSpaceStationStellar(
+    stellar: StellarClassificationInput | undefined,
+): boolean {
+    if (!stellar) {
+        return false;
+    }
+    if (typeof stellar.flags === 'number' && Number.isFinite(stellar.flags)) {
+        return (stellar.flags & 0x0010) !== 0;
+    }
+    const name = stellar.name?.trim();
+    if (!name) {
+        return false;
+    }
+    return /\b(station|depot|orbital|starport)\b/i.test(name);
+}
+
+/**
+ * Returns true when a stellar body is inhabited (`inhabited !== false` and
+ * `spöb` uninhabited bit `0x0020` not set).
+ */
+export function isStellarInhabited(
+    stellar: StellarClassificationInput | undefined,
+): boolean {
+    if (!stellar) {
+        return false;
+    }
+    if (stellar.inhabited === false) {
+        return false;
+    }
+    if (typeof stellar.flags === 'number' && Number.isFinite(stellar.flags)) {
+        return (stellar.flags & 0x0020) === 0;
+    }
+    return true;
+}
+
+/**
+ * Planets (both inhabited and uninhabited) can be orbit-harvested;
+ * artificial Space Stations cannot be harvested.
+ */
+export function isPlanetHarvestable(
+    stellar: StellarClassificationInput | undefined,
+): boolean {
+    return Boolean(stellar) && !isSpaceStationStellar(stellar);
+}
+
 /**
  * Deterministic specialty commodity harvested in orbit around a Conquest planet.
+ * Uninhabited planets yield richer raw minerals & isotopes to reward hauling
+ * them back to inhabited ports or space stations.
  */
 export function planetaryHarvestYieldForPlanet(
     planetId: string,
     systemId?: string,
     planetName?: string,
+    inhabited?: boolean,
 ): ConquestCommoditySpec {
     if (sameResourceId(planetId, CONQUEST_SOL_PLANET) || planetName?.toLowerCase() === 'earth') {
         return CATALOG_BY_LOWER.get('water ice')!;
@@ -248,6 +312,10 @@ export function planetaryHarvestYieldForPlanet(
         return CATALOG_BY_LOWER.get('industrial alloys')!;
     }
     const hash = fnv1a32(planetId);
+    if (inhabited === false) {
+        const name = UNINHABITED_HARVEST_SPECIALTIES[hash % UNINHABITED_HARVEST_SPECIALTIES.length]!;
+        return CATALOG_BY_LOWER.get(name.toLowerCase())!;
+    }
     if (systemId === CONQUEST_FRONTIER_SYSTEM) {
         const name = FRONTIER_HARVEST_SPECIALTIES[hash % FRONTIER_HARVEST_SPECIALTIES.length]!;
         return CATALOG_BY_LOWER.get(name.toLowerCase())!;
@@ -285,6 +353,7 @@ export interface ConquestAutoSellReport {
     heldOriginItems: ConquestHeldOriginItem[];
     totalTonsSold: number;
     totalCredits: number;
+    uninhabited?: boolean;
 }
 
 export interface ConquestAutoSellEvaluation {
@@ -295,16 +364,18 @@ export interface ConquestAutoSellEvaluation {
 export const CONQUEST_CROSS_SYSTEM_BONUS_PERCENT = 25;
 export const CONQUEST_FRONTIER_PORT_BONUS_PERCENT = 25;
 export const CONQUEST_OUTPOST_BONUS_PERCENT = 20;
+export const CONQUEST_STATION_BONUS_PERCENT = 25;
 
 /**
- * Evaluates origin-aware landing auto-sell for Galactic Conquest:
+ * Evaluates origin-aware landing auto-sell for Arena / Conquest modes:
  * - Mission cargo is untouched.
+ * - Uninhabited worlds (`landedInhabited === false`) have no market: 0 cargo sells.
  * - Planetary-harvested cargo (`originPlanetId` set) is NEVER sold at its
- *   origin planet (`sameResourceId(originPlanetId, landedPlanetId)`), and sells
- *   at any other planet (with +25% bonus when hauled across systems or to Frontier).
- * - Asteroid/comet/salvage cargo (`originPlanetId` undefined) sells at any
- *   spaceport (standard value at home depots so pilots never softlock; +25% at
- *   Frontier ports or +20% at non-home outposts).
+ *   origin planet (`sameResourceId(originPlanetId, landedPlanetId)`).
+ * - Selling at an inhabited Space Station (`landedIsStation === true`) grants
+ *   a +25% Space Station trade bonus on all sold cargo!
+ * - Asteroid/comet/salvage cargo sells at any inhabited port (+25% at stations
+ *   or Frontier ports, +20% at non-home outposts).
  */
 export function evaluateConquestLandingAutoSell(params: {
     holds: readonly CargoHold[];
@@ -312,13 +383,53 @@ export function evaluateConquestLandingAutoSell(params: {
     landedSystemId?: string;
     landedSystemPlanets?: readonly string[];
     faction?: ConquestFaction;
+    landedIsStation?: boolean;
+    landedInhabited?: boolean;
 }): ConquestAutoSellEvaluation {
-    const { holds, landedPlanetId, landedSystemId, landedSystemPlanets, faction } = params;
+    const {
+        holds,
+        landedPlanetId,
+        landedSystemId,
+        landedSystemPlanets,
+        faction,
+        landedIsStation = false,
+        landedInhabited = true,
+    } = params;
     const remainingHolds: CargoHold[] = [];
     const soldByKey = new Map<string, ConquestAutoSellItem>();
     const heldByKey = new Map<string, ConquestHeldOriginItem>();
     let totalTonsSold = 0;
     let totalCredits = 0;
+
+    if (!landedInhabited) {
+        for (const hold of holds) {
+            if (!Number.isFinite(hold.tons)) continue;
+            const tons = Math.floor(hold.tons);
+            if (tons <= 0) continue;
+            remainingHolds.push({
+                commodity: hold.commodity,
+                tons,
+                isMissionCargo: hold.isMissionCargo,
+                ...(hold.originPlanetId !== undefined
+                    ? { originPlanetId: hold.originPlanetId }
+                    : {}),
+                ...(hold.originSystemId !== undefined
+                    ? { originSystemId: hold.originSystemId }
+                    : {}),
+            });
+        }
+        return {
+            report: {
+                landedPlanetId,
+                soldItems: [],
+                heldOriginItems: [],
+                totalTonsSold: 0,
+                totalCredits: 0,
+                uninhabited: true,
+            },
+            remainingHolds,
+        };
+    }
 
     const homePlanetId = faction ? conquestHomePlanetForFaction(faction) : undefined;
     const landedInFrontier = landedSystemId === CONQUEST_FRONTIER_SYSTEM;
@@ -375,7 +486,10 @@ export function evaluateConquestLandingAutoSell(params: {
         let bonusPercent = 0;
         let bonusLabel: string | undefined;
 
-        if (hold.originPlanetId) {
+        if (landedIsStation) {
+            bonusPercent = CONQUEST_STATION_BONUS_PERCENT;
+            bonusLabel = `Station +${bonusPercent}%`;
+        } else if (hold.originPlanetId) {
             const originSystem = hold.originSystemId ?? conquestSystemForPlanet(hold.originPlanetId);
             const isSameSystem = Boolean(
                 (originSystem !== undefined
@@ -435,7 +549,7 @@ export function evaluateConquestLandingAutoSell(params: {
 
 /**
  * Formats a concise, readable Spaceport landing receipt for sold and/or
- * origin-held cargo in Galactic Conquest.
+ * origin-held cargo in Arena / Conquest modes.
  */
 export function formatConquestAutoSellReceipt(
     report: ConquestAutoSellReport,
@@ -443,6 +557,11 @@ export function formatConquestAutoSellReceipt(
 ): string {
     const portLabel = planetName || report.landedPlanetId;
     const lines: string[] = [];
+
+    if (report.uninhabited) {
+        lines.push(`${portLabel} is uninhabited — no trading post to sell cargo.`);
+        return lines.join('\n');
+    }
 
     if (report.soldItems.length > 0) {
         lines.push(`Sold ${report.totalTonsSold}t cargo at ${portLabel}:`);
@@ -453,10 +572,6 @@ export function formatConquestAutoSellReceipt(
         }
         lines.push('');
         lines.push(`Total earned: +${report.totalCredits.toLocaleString()} cr`);
-        const hadBonus = report.soldItems.some(item => (item.bonusPercent ?? 0) > 0);
-        if (!hadBonus) {
-            lines.push('Tip: Haul cargo to another planet or Frontier for +20%–25% bonus!');
-        }
     } else {
         lines.push(`No cargo sold at ${portLabel}.`);
     }
@@ -467,7 +582,7 @@ export function formatConquestAutoSellReceipt(
         for (const held of report.heldOriginItems) {
             lines.push(`• ${held.tons}t ${held.commodity}`);
         }
-        lines.push('Haul harvested cargo to another planet or system to sell (+25% cross-system bonus).');
+        lines.push('Deliver harvested cargo to another inhabited port or space station to sell.');
     }
 
     return lines.join('\n');

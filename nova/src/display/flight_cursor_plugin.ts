@@ -7,6 +7,7 @@ import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { SingletonComponent } from 'nova_ecs/world';
 import { System } from 'nova_ecs/system';
+import { OreComponent } from '../nova_plugin/asteroid_plugin';
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
 import { GovernmentRelationResource, relation } from '../nova_plugin/govt_relations';
 import { DisabledComponent } from '../nova_plugin/death_plugin';
@@ -24,6 +25,7 @@ import {
 import { TargetComponent } from '../nova_plugin/target_component';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { targetableStellars } from '../nova_plugin/stellar_visibility';
+import { oreVisualSpec } from './ore_display_plugin';
 import { Space } from './space_resource';
 import { Stage } from './stage_resource';
 import { StarmapResource } from './starmap_plugin';
@@ -186,6 +188,12 @@ const PlanetsQuery = new Query([
     Optional(PlanetDataComponent),
 ] as const);
 
+const OresQuery = new Query([
+    UUID,
+    MovementStateComponent,
+    OreComponent,
+] as const);
+
 const PlayerShipTargetQuery = new Query([
     UUID,
     PlayerShipSelector,
@@ -302,7 +310,23 @@ export const FlightCursorSystem = new System({
             }
         }
 
-        // 2. Check planet under cursor
+        // 2. Check floating collectibles under cursor
+        const allOres = runQuery(OresQuery);
+        let closestOre: (typeof allOres)[number] | undefined;
+        let closestOreDistSq = Infinity;
+        for (const oreRow of allOres) {
+            const [, oreMovement] = oreRow;
+            const dx = oreMovement.position.x - worldPos.x;
+            const dy = oreMovement.position.y - worldPos.y;
+            const distSq = dx * dx + dy * dy;
+            const hitRadius = 22;
+            if (distSq <= hitRadius * hitRadius && distSq < closestOreDistSq) {
+                closestOre = oreRow;
+                closestOreDistSq = distSq;
+            }
+        }
+
+        // 3. Check planet under cursor
         // Stellars this pilot destroyed cannot be hovered or clicked.
         const allPlanets = targetableStellars(runQuery(PlanetsQuery),
             row => row[2].id, localState);
@@ -342,6 +366,9 @@ export const FlightCursorSystem = new System({
             } else {
                 hoveredColor = CURSOR_COLOR_NEUTRAL;
             }
+        } else if (closestOre) {
+            isHovering = true;
+            hoveredColor = oreVisualSpec(closestOre[2].commodity, closestOre[2].rarity).tint;
         } else if (closestPlanet) {
             isHovering = true;
             hoveredColor = CURSOR_COLOR_PLANET;
@@ -382,7 +409,28 @@ export const FlightCursorSystem = new System({
                 return;
             }
 
-            // 2. If no ship was clicked, check planets
+            // 2. If no ship was clicked, check floating collectibles (inspect large 3D preview on right HUD!)
+            let clickOre: (typeof allOres)[number] | undefined;
+            let clickOreDistSq = Infinity;
+            for (const oreRow of allOres) {
+                const [, oreMovement] = oreRow;
+                const dx = oreMovement.position.x - clickWorldPos.x;
+                const dy = oreMovement.position.y - clickWorldPos.y;
+                const distSq = dx * dx + dy * dy;
+                const hitRadius = 24;
+                if (distSq <= hitRadius * hitRadius && distSq < clickOreDistSq) {
+                    clickOre = oreRow;
+                    clickOreDistSq = distSq;
+                }
+            }
+
+            if (clickOre && playerTarget) {
+                playerTarget.target = clickOre[0];
+                emit(SoundEvent, { id: CLICK_TARGET_SHIP_SOUND_ID });
+                return;
+            }
+
+            // 3. If no ship or collectible was clicked, check planets
             let clickPlanet: (typeof allPlanets)[number] | undefined;
             let clickPlanetDistSq = Infinity;
             for (const planetRow of allPlanets) {

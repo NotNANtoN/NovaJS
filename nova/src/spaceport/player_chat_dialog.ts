@@ -13,18 +13,23 @@ import {
     Comms as MultiplayerComms,
 } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Button } from './button';
-import { COMMS_LAYOUT } from './comms_panel_layout';
+import { COMMS_LAYOUT, commsButtonSlots } from './comms_panel_layout';
 import { Menu } from './menu';
 import { MenuControls } from './menu_controls';
 import { ChatHistoryResource } from '../display/chat_feed_plugin';
 
+const CHAT_LOG_BOX = { x: -170, y: -68, width: 340, height: 88 } as const;
+const CHAT_INPUT_BOX = { x: -170, y: 26, width: 256, height: 24 } as const;
+
 const CHAT_LOG_FONT = {
     fontFamily: 'Geneva, Arial, sans-serif',
     fontSize: 11,
+    lineHeight: 14,
     fill: 0xe0e0e0,
     align: 'left',
     wordWrap: true,
-    wordWrapWidth: 350,
+    breakWords: true,
+    wordWrapWidth: CHAT_LOG_BOX.width - 6,
 } as const;
 
 const INPUT_FONT = {
@@ -42,8 +47,11 @@ export interface PlayerChatTarget {
 
 export class PlayerChatDialog extends Menu<Entity> {
     private readonly headerText: PIXI.Text;
+    private readonly logViewport = new PIXI.Container();
+    private readonly logMask = new PIXI.Graphics();
     private readonly logText: PIXI.Text;
     private readonly inputBox = new PIXI.Graphics();
+    private readonly inputMask = new PIXI.Graphics();
     private readonly inputText: PIXI.Text;
     private readonly wingButton: Button;
     private target?: PlayerChatTarget;
@@ -67,29 +75,49 @@ export class PlayerChatDialog extends Menu<Entity> {
                 fontSize: 11,
                 fill: 0xffff88,
                 align: 'left',
+                wordWrap: true,
+                breakWords: true,
+                wordWrapWidth: CHAT_LOG_BOX.width,
             },
         });
-        this.headerText.position.set(-175, -92);
+        this.headerText.position.set(CHAT_LOG_BOX.x, -86);
         this.container.addChild(this.headerText);
 
+        this.logMask.rect(CHAT_LOG_BOX.x, CHAT_LOG_BOX.y, CHAT_LOG_BOX.width, CHAT_LOG_BOX.height)
+            .fill(0xffffff);
         this.logText = new PIXI.Text({ text: '', style: CHAT_LOG_FONT });
-        this.logText.position.set(-175, -72);
-        this.container.addChild(this.logText);
+        this.logText.position.set(CHAT_LOG_BOX.x + 2, CHAT_LOG_BOX.y);
+        this.logViewport.addChild(this.logText);
+        this.logViewport.mask = this.logMask;
+        this.container.addChild(this.logMask, this.logViewport);
 
-        this.inputBox.position.set(-175, 26);
-        this.inputBox.roundRect(0, 0, 270, 26, 3)
+        this.inputBox.position.set(CHAT_INPUT_BOX.x, CHAT_INPUT_BOX.y);
+        this.inputBox.roundRect(0, 0, CHAT_INPUT_BOX.width, CHAT_INPUT_BOX.height, 3)
             .fill({ color: 0x0a0a0a, alpha: 0.9 })
             .stroke({ width: 1, color: 0x555555 });
         this.container.addChild(this.inputBox);
 
+        this.inputMask.rect(
+            CHAT_INPUT_BOX.x + 4,
+            CHAT_INPUT_BOX.y + 2,
+            CHAT_INPUT_BOX.width - 8,
+            CHAT_INPUT_BOX.height - 4,
+        ).fill(0xffffff);
         this.inputText = new PIXI.Text({ text: '', style: INPUT_FONT });
-        this.inputText.position.set(-168, 32);
-        this.container.addChild(this.inputText);
+        this.inputText.position.set(CHAT_INPUT_BOX.x + 6, CHAT_INPUT_BOX.y + 5);
+        this.inputText.mask = this.inputMask;
+        this.container.addChild(this.inputMask, this.inputText);
 
-        const sendButton = new Button(gameData, 'Send', 55, { x: 105, y: 26 });
-        this.wingButton = new Button(gameData, 'Form Wing', 85, { x: -125, y: 74 });
-        const shareCoordsButton = new Button(gameData, 'Share Coords', 85, { x: -25, y: 74 });
-        const closeButton = new Button(gameData, 'Close Channel', 85, { x: 75, y: 74 });
+        const sendButton = new Button(gameData, 'Send', 52, { x: 96, y: 26 });
+        const [wingSlot, coordsSlot, closeSlot] = commsButtonSlots(
+            [78, 86, 94],
+            COMMS_LAYOUT,
+            10,
+            6,
+        );
+        this.wingButton = new Button(gameData, 'Form Wing', wingSlot.width, wingSlot);
+        const shareCoordsButton = new Button(gameData, 'Share Coords', coordsSlot.width, coordsSlot);
+        const closeButton = new Button(gameData, 'Close Channel', closeSlot.width, closeSlot);
         this.addButtons({
             send: sendButton,
             wing: this.wingButton,
@@ -147,9 +175,12 @@ export class PlayerChatDialog extends Menu<Entity> {
         if (history.length === 0) {
             this.logText.text = 'No recent messages. Type below to transmit.';
         } else {
-            const recent = history.slice(-5);
+            const recent = history.slice(-12);
             this.logText.text = recent.map(m => `[${m.fromName}]: ${m.text}`).join('\n');
         }
+        const logHeight = typeof document !== 'undefined' ? this.logText.height : 0;
+        const scrollY = Math.max(0, logHeight - CHAT_LOG_BOX.height);
+        this.logText.position.set(CHAT_LOG_BOX.x + 2, CHAT_LOG_BOX.y - scrollY);
 
         this.updateInputDisplay();
     }
@@ -160,6 +191,10 @@ export class PlayerChatDialog extends Menu<Entity> {
             ? `${this.currentDraft}${cursor}`
             : `Type message here… ${cursor}`;
         this.inputText.style.fill = this.currentDraft.length > 0 ? 0xffffff : 0x888888;
+        const visibleW = CHAT_INPUT_BOX.width - 14;
+        const textW = typeof document !== 'undefined' ? this.inputText.width : 0;
+        const panX = Math.max(0, textW - visibleW);
+        this.inputText.position.set(CHAT_INPUT_BOX.x + 6 - panX, CHAT_INPUT_BOX.y + 5);
     }
 
     private sendMessage() {

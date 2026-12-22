@@ -859,6 +859,7 @@ function pickBestSafePlanet(params: {
     avoidPlanetId?: string;
     requireSellableForBot?: ConquestBotState;
     preferDifferentFromOrigin?: boolean;
+    forHarvest?: boolean;
 }): ConquestSystemPlanet | undefined {
     const {
         systemPlanets,
@@ -868,6 +869,7 @@ function pickBestSafePlanet(params: {
         selfRating,
         avoidPlanetId,
         requireSellableForBot,
+        forHarvest = false,
     } = params;
 
     let best: ConquestSystemPlanet | undefined;
@@ -875,7 +877,12 @@ function pickBestSafePlanet(params: {
 
     for (let i = 0; i < systemPlanets.length; i++) {
         const planet = systemPlanets[i]!;
-        if (!planet.canLand) continue;
+        if (forHarvest) {
+            // Space stations cannot be harvested; planets (both inhabited & uninhabited) can!
+            if (planet.isStation) continue;
+        } else {
+            if (!planet.canLand || !planet.inhabited) continue;
+        }
 
         if (requireSellableForBot && totalCarriedCargoTons(requireSellableForBot) > 0) {
             const sellable = sellableCargoTonsAtPlanet(requireSellableForBot, planet.id);
@@ -894,9 +901,17 @@ function pickBestSafePlanet(params: {
         if (avoidPlanetId && sameResourceId(planet.id, avoidPlanetId)) {
             score -= 6.0;
         }
+        if (forHarvest && !planet.inhabited) {
+            // Uninhabited planets yield richer raw minerals
+            score += 1.2;
+        }
         if (requireSellableForBot) {
             const sellable = sellableCargoTonsAtPlanet(requireSellableForBot, planet.id);
             score += Math.min(4.0, sellable * 0.2);
+            if (planet.isStation && sellable > 0) {
+                // Space stations pay +25% bonus on sold cargo!
+                score += 1.8;
+            }
         }
         if (score > bestScore) {
             bestScore = score;
@@ -1499,20 +1514,28 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
 
         const posX = movement.position.x;
         const posY = movement.position.y;
-        const fallbackPlanet: ConquestSystemPlanet = systemPlanets[0] ?? {
-            id: 'origin',
-            name: 'Station',
-            position: ORIGIN_POSITION,
-            radius: 80,
-            canLand: true,
-        };
+        const fallbackPlanet: ConquestSystemPlanet = systemPlanets.find(p => p.canLand && p.inhabited)
+            ?? systemPlanets[0]
+            ?? {
+                id: 'origin',
+                name: 'Homeworld',
+                position: ORIGIN_POSITION,
+                radius: 80,
+                canLand: true,
+                isStation: false,
+                inhabited: true,
+            };
 
         let closestPlanet = fallbackPlanet;
         let closestPlanetDistSq = wrappedDistSq(
             posX, posY, closestPlanet.position.x, closestPlanet.position.y,
         );
-        for (let pIdx = 1; pIdx < systemPlanets.length; pIdx++) {
+        const preferLandable = closestPlanet.canLand && closestPlanet.inhabited;
+        for (let pIdx = 0; pIdx < systemPlanets.length; pIdx++) {
             const candidatePlanet = systemPlanets[pIdx]!;
+            if (preferLandable && (!candidatePlanet.canLand || !candidatePlanet.inhabited)) {
+                continue;
+            }
             const dSq = wrappedDistSq(posX, posY, candidatePlanet.position.x, candidatePlanet.position.y);
             if (dSq < closestPlanetDistSq) {
                 closestPlanetDistSq = dSq;
@@ -1560,8 +1583,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         // Helper: execute real planet docking (auto-sell cargo, buy outfits & hull upgrades,
         // and enter gradual LANDED_REPAIR_RATE_PER_SEC repair state for roster bots).
         const performBotDocking = (planet: ConquestSystemPlanet, reason: string): boolean => {
-            // Never dock on unlandable bodies or the rival faction's homeworld in Team Conquest!
-            if (!planet.canLand || inEnemyHomeSystem) {
+            // Never dock on unlandable/uninhabited bodies or the rival faction's homeworld in Team Conquest!
+            if (!planet.canLand || !planet.inhabited || inEnemyHomeSystem) {
                 return false;
             }
             clearBotHarvestBeam(botEntity, botUuid, runtime);
@@ -1587,6 +1610,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     landedSystemId: systemId,
                     landedSystemPlanets: systemPlanets.map(p => p.id),
                     faction: isFfa ? undefined : conquestFactionFromGovt(botState.factionGovt),
+                    landedIsStation: planet.isStation,
+                    landedInhabited: planet.inhabited,
                 });
                 if (sold.report.totalCredits > 0) {
                     botState.gatheredCredits += sold.report.totalCredits;
@@ -2358,9 +2383,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     }
                 }
 
-                // Choose a safe landable planet to orbit-harvest (preferring one != avoidPlanetId)
+                // Choose a safe non-station planet to orbit-harvest (inhabited or uninhabited; preferring != avoidPlanetId)
                 let harvestPlanet = brain.harvestPlanetId
-                    ? systemPlanets.find(p => p.canLand && sameResourceId(p.id, brain.harvestPlanetId!))
+                    ? systemPlanets.find(p => !p.isStation && sameResourceId(p.id, brain.harvestPlanetId!))
                     : undefined;
                 if (
                     harvestPlanet
@@ -2376,6 +2401,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         tactical,
                         selfRating: selfProfile.combatRating,
                         avoidPlanetId: brain.avoidPlanetId,
+                        forHarvest: true,
                     });
                 }
                 if (!harvestPlanet) {
@@ -2421,6 +2447,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         harvestPlanet.id,
                         systemId,
                         harvestPlanet.name,
+                        harvestPlanet.inhabited,
                     );
                     const effectiveOutfits: OutfitsState | undefined = selfOutfits;
                     const interval = harvestIntervalMs(effectiveOutfits);
@@ -2661,6 +2688,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         tactical,
                         selfRating: selfProfile.combatRating,
                         avoidPlanetId: brain.avoidPlanetId,
+                        forHarvest: true,
                     });
                     if (harvestCandidate) {
                         brain.harvestPlanetId = harvestCandidate.id;
@@ -2769,8 +2797,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         }
                     }
                 } else {
-                    // No asteroids: ONLY switch to 'harvest' when a safe landable planet exists
-                    // (eliminates 0-landable-planet gather <-> harvest thrashing!).
+                    // No asteroids: ONLY switch to 'harvest' when a safe non-station planet exists
+                    // (eliminates 0-harvestable-planet gather <-> harvest thrashing!).
                     const fallbackHarvest = !inEnemyHomeSystem
                         ? pickBestSafePlanet({
                             systemPlanets,
@@ -2779,6 +2807,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             tactical,
                             selfRating: selfProfile.combatRating,
                             avoidPlanetId: brain.avoidPlanetId,
+                            forHarvest: true,
                         })
                         : undefined;
                     if (fallbackHarvest) {
