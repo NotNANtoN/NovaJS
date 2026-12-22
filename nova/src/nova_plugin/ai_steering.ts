@@ -664,7 +664,7 @@ export function evaluateCombatTacticSteering(
     } else {
         // `dogfight`: Sweeping flank runs -> guns-on-target attack pass -> committed timed breakaway arc!
         const breakawayDist = Math.min(180, Math.max(140, 138 + Math.max(0, shipMass - 10) * 0.16));
-        const resetBreakawayDist = Math.max(effectiveRange * 0.82, breakawayDist * 2.6, 360);
+        const resetBreakawayDist = Math.max(effectiveRange * 0.68, breakawayDist * 2.1, 300);
 
         if (nowMs < state.breakawayUntil) {
             if (distance >= resetBreakawayDist) {
@@ -694,7 +694,7 @@ export function evaluateCombatTacticSteering(
                 const breakawayHeading = toTargetAngleRad + state.breakawaySign * (Math.PI * 0.76);
                 addHeadingInterest(interest, breakawayHeading, 1.2, 1.5);
             } else {
-                const attackWindow = Math.max(300, Math.min(480, effectiveRange * 0.65));
+                const attackWindow = Math.max(380, Math.min(680, effectiveRange * 0.88));
                 if (distance <= attackWindow) {
                     // Guns-on-target strafe pass: align nose accurately on lead angle
                     // unless local danger forces an immediate juke!
@@ -717,11 +717,11 @@ export function evaluateCombatTacticSteering(
     resolveContextSteering(interest, danger, currentHeadingRad, out);
 
     // When executing a clean attack pass or Newtonian drift-and-shoot skirmish with no
-    // immediate hazard, preserve exact sub-degree lead aim for fixed forward guns/beams.
-    if (hasDirectAimOverride && out.maxDanger < 0.25) {
+    // severe hazard, preserve exact sub-degree lead aim for fixed forward guns/beams.
+    if (hasDirectAimOverride && out.maxDanger < 0.55) {
         out.headingRad = directAimRad;
         out.throttle = directThrottle;
-    } else if (forceUnderPower && out.maxDanger < 0.5) {
+    } else if (forceUnderPower && out.maxDanger < 0.65) {
         out.throttle = 1;
     }
 

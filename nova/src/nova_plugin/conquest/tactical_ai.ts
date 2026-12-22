@@ -2990,22 +2990,25 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             case 'attack': {
                 clearBotHarvestBeam(botEntity, botUuid, runtime);
 
-                // Cash in bounties / cargo to climb hull tiers & buy outfits when affordable!
+                // Strict strength-gated targeting: ONLY attack `bestWinnableTargetUuid`!
+                const chosenEnemy = tactical.bestWinnableTargetUuid;
+                const chosenEnemyDist = tactical.bestWinnableTargetDist ?? Infinity;
+                const inCloseDuel = Boolean(chosenEnemy && chosenEnemyDist < 750 && !retreatRecommended);
+
+                // Cash in bounties / cargo to climb hull tiers & buy outfits when affordable,
+                // but finish active close-range dogfights instead of abruptly disengaging mid-duel!
+                const canAffordNextHull = botState.tier + 1 < tiers.length
+                    && botState.gatheredCredits >= upgradeCostForTier(botState.tier);
                 if (
-                    (botState.tier + 1 < tiers.length
-                        && botState.gatheredCredits >= upgradeCostForTier(botState.tier))
-                    || (isFfa && botState.gatheredCredits >= minUpgradeCost)
+                    (!inCloseDuel && (canAffordNextHull || (isFfa && botState.gatheredCredits >= minUpgradeCost)))
+                    || (canAffordNextHull && chosenEnemyDist > 650)
                 ) {
-                    botState.upgradePending = botState.tier + 1 < tiers.length
-                        && botState.gatheredCredits >= upgradeCostForTier(botState.tier);
+                    botState.upgradePending = canAffordNextHull;
                     switchBotMode(botState, 'haul', true, brain);
                     disengageShip(targetComp, weapons);
                     break;
                 }
 
-                // Strict strength-gated targeting: ONLY attack `bestWinnableTargetUuid`!
-                const chosenEnemy = tactical.bestWinnableTargetUuid;
-                const chosenEnemyDist = tactical.bestWinnableTargetDist ?? Infinity;
                 const canScavengeWhileAttacking = !chosenEnemy || chosenEnemyDist > 900;
                 if (
                     canScavengeWhileAttacking

@@ -354,6 +354,14 @@ export function buildConquestSimGameData(): MockGameData {
             max: 4,
             physics: { freeMass: 5, shield: 250, shieldRecharge: 18 },
         },
+        {
+            ...getDefaultOutfitData(),
+            id: 'conquest:deep_space_scanner',
+            name: 'Deep-Space Tactical Scanner',
+            price: 45_000,
+            max: 1,
+            physics: { freeMass: 2 },
+        },
     ];
     for (const o of conquestOutfits) {
         putMock(gameData.data.Outfit, o.id, o);

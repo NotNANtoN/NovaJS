@@ -1021,9 +1021,45 @@ export function engagementMinAdvantage(personality?: ConquestBotPersonality): nu
     }
 }
 
+export const CONQUEST_DEEP_SPACE_SCANNER_OUTFIT = 'conquest:deep_space_scanner';
+export const MEGA_MAP_LOCAL_SENSOR_RANGE = 1_800;
+
+export interface MegaMapSensorCapability {
+    readonly fullSystem: boolean;
+    readonly range: number;
+    readonly source: 'outfit' | 'hull' | 'local';
+}
+
+/**
+ * Resolves live ship-tracking sensor range on the FFA Mega-System overview map (`M`).
+ * Entry hulls (Shuttle through Tier 3 fighters) start with a 1,800u local sensor sweep;
+ * buying the Deep-Space Tactical Scanner (`conquest:deep_space_scanner`) or piloting
+ * a Tier 4+ warship / advanced Vell-os hull unlocks full-system live ship tracking.
+ */
+export function resolveMegaMapSensorCapability(
+    shipId: string | undefined,
+    outfits?: ReadonlyMap<string, { count: number }> | Readonly<Record<string, number>>,
+): MegaMapSensorCapability {
+    let hasScannerOutfit = false;
+    if (outfits instanceof Map) {
+        hasScannerOutfit = (outfits.get(CONQUEST_DEEP_SPACE_SCANNER_OUTFIT)?.count ?? 0) > 0;
+    } else if (outfits) {
+        hasScannerOutfit = ((outfits as Readonly<Record<string, number>>)[CONQUEST_DEEP_SPACE_SCANNER_OUTFIT] ?? 0) > 0;
+    }
+    if (hasScannerOutfit) {
+        return { fullSystem: true, range: Infinity, source: 'outfit' };
+    }
+    if (estimateHullCombatTier(shipId) >= 4) {
+        return { fullSystem: true, range: Infinity, source: 'hull' };
+    }
+    return { fullSystem: false, range: MEGA_MAP_LOCAL_SENSOR_RANGE, source: 'local' };
+}
+
 /**
  * Strict strength-gated winnability check: prevents bots from suiciding into
  * stronger ships or engaging in pointless Tier-0 Shuttle spawn slap-fights.
+ * Includes a 14% duel-commitment hysteresis margin when `isCurrentTarget` is true
+ * so bots finish active engagements instead of flickering on tiny shield ticks.
  */
 export function isTargetWinnableForBot(params: {
     selfTier: number;
@@ -1036,6 +1072,7 @@ export function isTargetWinnableForBot(params: {
     isRogue?: boolean;
     isFfa?: boolean;
     isDefendingAllyOrPunishingRogue?: boolean;
+    isCurrentTarget?: boolean;
 }): boolean {
     const {
         selfTier,
@@ -1047,6 +1084,7 @@ export function isTargetWinnableForBot(params: {
         personality,
         isRogue,
         isDefendingAllyOrPunishingRogue,
+        isCurrentTarget,
     } = params;
 
     if (distance > CONQUEST_MAX_PURSUIT_RANGE) {
@@ -1069,7 +1107,8 @@ export function isTargetWinnableForBot(params: {
     }
 
     const minAdvantage = engagementMinAdvantage(personality);
-    if (myEffectiveRating >= safeTargetRating * minAdvantage) {
+    const effectiveMinAdvantage = isCurrentTarget ? minAdvantage * 0.86 : minAdvantage;
+    if (myEffectiveRating >= safeTargetRating * effectiveMinAdvantage) {
         return true;
     }
     // Finisher exception: critically crippled prey (<= 30% HP) when at least 80% of its remaining rating
@@ -1303,7 +1342,9 @@ export function scoreEnemyTargetUtility(params: {
 }): number {
     const proximityScore = 1_200 / (Math.max(0, params.distance) + 180);
     const focusFireBonus = params.isSquadTarget ? 3.5 : 0;
-    const hysteresisBonus = params.isCurrentTarget ? 1.8 : 0;
+    const hysteresisBonus = params.isCurrentTarget
+        ? (params.distance < 700 ? 3.4 : 2.6)
+        : 0;
     const rogueBonus = params.isRogueTraitor ? 2.2 : 0;
     const clampedHp = Math.max(0, Math.min(1, params.targetHealthRatio));
     const finisherBonus = (1 - clampedHp) * 2.6;

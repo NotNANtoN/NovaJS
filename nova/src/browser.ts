@@ -50,7 +50,7 @@ import {
 import { PixiAppResource } from "./display/pixi_app_resource";
 import { ResizeEvent } from "./display/screen_size_plugin";
 import { Stage } from "./display/stage_resource";
-import { JumpRoutePreviewCallbackResource, StarmapResource } from "./display/starmap_plugin";
+import { JumpRoutePreviewCallbackResource, MegaSystemMapResource, StarmapResource } from "./display/starmap_plugin";
 import { GameDataResource } from "./nova_plugin/game_data_resource";
 import {
     FinishJumpEvent,
@@ -1214,6 +1214,13 @@ let debugMenu: DebugMenu | undefined;
 // open Spaceport, Pilot, Comms, Starmap, EscapeMenu, or DebugMenu modal first.
 window.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || event.repeat || !gameRunning || event.defaultPrevented) {
+        return;
+    }
+    const megaMap = system?.resources.get(MegaSystemMapResource);
+    if (megaMap?.visible) {
+        event.preventDefault();
+        event.stopPropagation();
+        megaMap.hide();
         return;
     }
     const starmap = system?.resources.get(StarmapResource);

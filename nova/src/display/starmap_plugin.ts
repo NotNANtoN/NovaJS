@@ -3,16 +3,26 @@ import { AsyncSystem } from 'nova_ecs/async_system';
 import { Plugin } from 'nova_ecs/plugin';
 import { Resource } from 'nova_ecs/resource';
 import { GameData } from '../client/gamedata/GameData';
+import { isFfaMegaMode } from '../nova_plugin/conquest_config';
 import { ControlsSubject, EcsControlEvent } from '../nova_plugin/controls_plugin';
 import { GameDataResource } from '../nova_plugin/game_data_resource';
 import { JumpRouteComponent } from '../nova_plugin/jump_plugin';
+import { PlanetTargetComponent } from '../nova_plugin/planet_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
+import { isFfaMegaRealmMode, RealmModeResource } from '../nova_plugin/realm';
 import { Optional } from 'nova_ecs/optional';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
+import { TargetComponent } from '../nova_plugin/target_component';
 import { Starmap, StarmapPlayerMarker } from '../spaceport/starmap';
 import { findConquestWorldState } from '../nova_plugin/conquest_match';
 import { ChatHistoryResource } from './chat_feed_plugin';
+import {
+    DrawMegaSystemMapSystem,
+    MegaSystemMap,
+    MegaSystemMapControlSystem,
+    MegaSystemMapResource,
+} from './mega_system_map';
 import { ScreenSize } from './screen_size_plugin';
 import { Stage } from './stage_resource';
 import {
@@ -22,6 +32,7 @@ import {
 } from './starmap_control';
 
 export { handleMapControlEvent, isMapStartEdge } from './starmap_control';
+export { MegaSystemMapResource } from './mega_system_map';
 
 export const StarmapResource = new Resource<Starmap>("Starmap");
 export const JumpRoutePreviewCallbackResource = new Resource<(route: readonly string[]) => void>('JumpRoutePreviewCallbackResource');
@@ -35,12 +46,19 @@ export const MapSystem = new AsyncSystem({
     args: [EcsControlEvent, StarmapResource, JumpRouteComponent,
         ScreenSize, Entities, UUID, PlayerShipSelector,
         Optional(PlayerStateComponent), Optional(ChatHistoryResource),
-        Optional(SystemIdResource)] as const,
-    canSkipStep(controlEvent, starmap) {
+        Optional(SystemIdResource), Optional(RealmModeResource)] as const,
+    canSkipStep(controlEvent, starmap, _jumpRoute, _screenSize, _entities, _uuid,
+        _playerShipSelector, playerState, _chatHistory, _systemId, realmMode) {
+        if (isFfaMegaRealmMode(realmMode) || Boolean(playerState && isFfaMegaMode(playerState))) {
+            return true;
+        }
         return !isMapStartEdge(controlEvent, starmap.container.visible);
     },
     async step(controlEvent, starmap, jumpRoute, screenSize, entities, uuid,
-        _playerShipSelector, playerState, chatHistory, systemId) {
+        _playerShipSelector, playerState, chatHistory, systemId, realmMode) {
+        if (isFfaMegaRealmMode(realmMode) || Boolean(playerState && isFfaMegaMode(playerState))) {
+            return;
+        }
         if (!isMapStartEdge(controlEvent, starmap.container.visible)) {
             return;
         }
@@ -118,10 +136,47 @@ export const StarmapPlugin: Plugin = {
         starmap.attachTo(stage);
         world.resources.set(StarmapResource, starmap);
 
+        const megaMap = new MegaSystemMap();
+        megaMap.onSelectPlanet = (planetUuid) => {
+            for (const entity of world.entities.values()) {
+                if (!entity.components.has(PlayerShipSelector)) continue;
+                const planetTarget = entity.components.get(PlanetTargetComponent);
+                if (planetTarget) {
+                    planetTarget.target = planetUuid;
+                } else {
+                    entity.components.set(PlanetTargetComponent, { target: planetUuid });
+                }
+                break;
+            }
+        };
+        megaMap.onSelectShip = (shipUuid) => {
+            for (const entity of world.entities.values()) {
+                if (!entity.components.has(PlayerShipSelector)) continue;
+                const shipTarget = entity.components.get(TargetComponent);
+                if (shipTarget) {
+                    shipTarget.target = shipUuid;
+                } else {
+                    entity.components.set(TargetComponent, { target: shipUuid });
+                }
+                break;
+            }
+        };
+        megaMap.attachTo(stage);
+        world.resources.set(MegaSystemMapResource, megaMap);
+
         world.addSystem(MapSystem);
+        world.addSystem(MegaSystemMapControlSystem);
+        world.addSystem(DrawMegaSystemMapSystem);
     },
     remove(world) {
+        world.removeSystem(DrawMegaSystemMapSystem);
+        world.removeSystem(MegaSystemMapControlSystem);
         world.removeSystem(MapSystem);
+        const megaMap = world.resources.get(MegaSystemMapResource);
+        if (megaMap) {
+            megaMap.dispose();
+        }
+        world.resources.delete(MegaSystemMapResource);
         const starmap = world.resources.get(StarmapResource);
         if (starmap) {
             starmap.dispose();
