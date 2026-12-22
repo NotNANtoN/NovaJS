@@ -52,6 +52,7 @@ import {
     getOrCreateDogfightCache,
     SCRATCH_DOGFIGHT_OBS,
     SCRATCH_WEAPON_CAPS,
+    updateDogfightTemporalCache,
 } from "./conquest/dogfight_mlp";
 import { shouldUseRlDogfighter } from "./conquest/rl_bot_config";
 import { fnv1a32 } from "../common/hash";
@@ -532,6 +533,16 @@ export const FollowAI = new System({
                     ? Math.max(0, tgtArmor.current / tgtArmor.max) : 0;
                 SCRATCH_PRIMARY_SNAP.hpRatio = tgtProfile.healthRatio;
                 SCRATCH_PRIMARY_SNAP.combatRating = tgtProfile.combatRating;
+                SCRATCH_PRIMARY_SNAP.estWeaponRange = getEffectiveWeaponRange(tgtWeapons, gameData) ?? 700;
+                updateDogfightTemporalCache(
+                    cache,
+                    target.target,
+                    targetMovement.velocity.x,
+                    targetMovement.velocity.y,
+                    targetMovement.rotation.angle,
+                    nowMs,
+                    SCRATCH_PRIMARY_SNAP,
+                );
 
                 // Second nearest living threat in FFA
                 let secondRow: NearbyShipRow | undefined;

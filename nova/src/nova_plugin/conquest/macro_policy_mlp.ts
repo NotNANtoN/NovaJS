@@ -3,16 +3,25 @@ import { OutfitData } from 'novadatainterface/OutfitData';
 import { ShipData } from 'novadatainterface/ShipData';
 import rawMacroWeights from './macro_policy_mlp_weights.json';
 
-export const MACRO_MODE_OBS_DIM = 38;
-export const MACRO_MODE_H1 = 64;
-export const MACRO_MODE_H2 = 32;
+export const MACRO_MODE_V2_OBS_DIM = 38;
+export const MACRO_MODE_V2_H1 = 64;
+export const MACRO_MODE_V2_H2 = 32;
+
+export const MACRO_MODE_OBS_DIM = 44;
+export const MACRO_MODE_RES_H = 64;
+export const MACRO_MODE_H1 = MACRO_MODE_V2_H1;
+export const MACRO_MODE_H2 = MACRO_MODE_V2_H2;
 export const MACRO_MODE_ACT_DIM = 7;
 
-export const DOCK_WAIT_OBS_DIM = 10;
+export const DOCK_WAIT_V2_OBS_DIM = 10;
+export const DOCK_WAIT_OBS_DIM = 12;
 export const DOCK_WAIT_H1 = 32;
 
-export const SHOPPER_FEAT_DIM = 16;
-export const SHOPPER_H1 = 32;
+export const SHOPPER_V2_FEAT_DIM = 16;
+export const SHOPPER_V2_H1 = 32;
+export const SHOPPER_FEAT_DIM = 18;
+export const SHOPPER_V3_H1 = 40;
+export const SHOPPER_H1 = SHOPPER_V2_H1;
 
 export const enum MacroModeAction {
     MINE_SAFE = 0,
@@ -27,57 +36,98 @@ export const enum MacroModeAction {
 export interface MacroPolicyWeightsJson {
     version: number;
     trained: boolean;
+    arch?: 'mlp_tanh' | 'res_silu_rmsnorm';
     mode: {
         obsDim: number;
         h1: number;
         h2: number;
         actDim: number;
-        w1: number[]; b1: number[];
-        w2: number[]; b2: number[];
-        w3: number[]; b3: number[];
-        scaleW1?: number; scaleW2?: number; scaleW3?: number;
+        w1: number[] | string; b1: number[];
+        w2: number[] | string; b2: number[];
+        w3: number[] | string; b3: number[];
+        wSkip?: number[] | string;
+        scaleW1?: number; scaleW2?: number; scaleW3?: number; scaleWskip?: number;
     };
     dock: {
         obsDim: number;
         h1: number;
-        w1: number[]; b1: number[];
-        w2: number[]; b2: number[];
+        w1: number[] | string; b1: number[];
+        w2: number[] | string; b2: number[];
         scaleW1?: number; scaleW2?: number;
     };
     shopper: {
         featDim: number;
         h1: number;
-        w1: number[]; b1: number[];
-        w2: number[]; b2: number[];
+        w1: number[] | string; b1: number[];
+        w2: number[] | string; b2: number[];
         scaleW1?: number; scaleW2?: number;
     };
-    meta?: {
-        steps?: number;
-        rlAvgMaxTier?: number;
-        heurAvgMaxTier?: number;
-        rlAvgNetWorth?: number;
-        heurAvgNetWorth?: number;
-    };
+    meta?: Record<string, unknown>;
 }
 
 export interface MacroPolicyRuntime {
+    readonly version: number;
+    readonly arch: 'mlp_tanh' | 'res_silu_rmsnorm';
     readonly trained: boolean;
+    readonly modeObsDim: number;
+    readonly dockObsDim: number;
+    readonly shopFeatDim: number;
+    readonly shopH1: number;
     readonly modeW1: Float32Array; readonly modeB1: Float32Array;
     readonly modeW2: Float32Array; readonly modeB2: Float32Array;
     readonly modeW3: Float32Array; readonly modeB3: Float32Array;
+    readonly modeWSkip?: Float32Array;
     readonly dockW1: Float32Array; readonly dockB1: Float32Array;
     readonly dockW2: Float32Array; readonly dockB2: Float32Array;
     readonly shopW1: Float32Array; readonly shopB1: Float32Array;
     readonly shopW2: Float32Array; readonly shopB2: Float32Array;
 }
 
-function decodeArr(values: readonly number[], scale?: number): Float32Array {
-    const out = new Float32Array(values.length);
+const P_B64_LUT = new Int16Array(128).fill(-1);
+{
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    for (let i = 0; i < alphabet.length; i++) P_B64_LUT[alphabet.charCodeAt(i)] = i;
+}
+
+function decodeMacroBase64Int8(b64: string, scale: number): Float32Array {
+    let pad = 0;
+    if (b64.endsWith('==')) pad = 2;
+    else if (b64.endsWith('=')) pad = 1;
+    const nBytes = ((b64.length * 3) >>> 2) - pad;
+    const out = new Float32Array(nBytes);
+    let o = 0;
+    for (let i = 0; i < b64.length; i += 4) {
+        const c0 = P_B64_LUT[b64.charCodeAt(i)]!;
+        const c1 = P_B64_LUT[b64.charCodeAt(i + 1)]!;
+        const c2 = i + 2 < b64.length && b64.charCodeAt(i + 2) !== 61 ? P_B64_LUT[b64.charCodeAt(i + 2)]! : 0;
+        const c3 = i + 3 < b64.length && b64.charCodeAt(i + 3) !== 61 ? P_B64_LUT[b64.charCodeAt(i + 3)]! : 0;
+        const triple = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+        if (o < nBytes) { const b = (triple >>> 16) & 0xff; out[o++] = (b > 127 ? b - 256 : b) * scale; }
+        if (o < nBytes) { const b = (triple >>> 8) & 0xff; out[o++] = (b > 127 ? b - 256 : b) * scale; }
+        if (o < nBytes) { const b = triple & 0xff; out[o++] = (b > 127 ? b - 256 : b) * scale; }
+    }
+    return out;
+}
+
+function decodeArr(values: readonly number[] | string, scale?: number): Float32Array {
     const s = scale ?? 1;
+    if (typeof values === 'string') return decodeMacroBase64Int8(values, s);
+    const out = new Float32Array(values.length);
     for (let i = 0; i < values.length; i++) {
         out[i] = values[i]! * s;
     }
     return out;
+}
+
+function macroWeightLen(values: readonly number[] | string | undefined): number {
+    if (!values) return 0;
+    if (typeof values === 'string') {
+        let pad = 0;
+        if (values.endsWith('==')) pad = 2;
+        else if (values.endsWith('=')) pad = 1;
+        return ((values.length * 3) >>> 2) - pad;
+    }
+    return values.length;
 }
 
 export function loadMacroPolicyWeights(
@@ -85,50 +135,111 @@ export function loadMacroPolicyWeights(
 ): MacroPolicyRuntime | undefined {
     if (!json || !json.trained) return undefined;
     const { mode, dock, shopper } = json;
+    if (!mode || !dock || !shopper) return undefined;
+
+    // v3 Residual + RMSNorm + SiLU + LinearSkip
     if (
-        !mode || !dock || !shopper
-        || mode.obsDim !== MACRO_MODE_OBS_DIM
-        || mode.h1 !== MACRO_MODE_H1
-        || mode.h2 !== MACRO_MODE_H2
-        || mode.actDim !== MACRO_MODE_ACT_DIM
-        || mode.w1.length !== MACRO_MODE_H1 * MACRO_MODE_OBS_DIM
-        || mode.b1.length !== MACRO_MODE_H1
-        || mode.w2.length !== MACRO_MODE_H2 * MACRO_MODE_H1
-        || mode.b2.length !== MACRO_MODE_H2
-        || mode.w3.length !== MACRO_MODE_ACT_DIM * MACRO_MODE_H2
-        || mode.b3.length !== MACRO_MODE_ACT_DIM
-        || dock.obsDim !== DOCK_WAIT_OBS_DIM
-        || dock.h1 !== DOCK_WAIT_H1
-        || dock.w1.length !== DOCK_WAIT_H1 * DOCK_WAIT_OBS_DIM
-        || dock.b1.length !== DOCK_WAIT_H1
-        || dock.w2.length !== DOCK_WAIT_H1
-        || dock.b2.length !== 1
-        || shopper.featDim !== SHOPPER_FEAT_DIM
-        || shopper.h1 !== SHOPPER_H1
-        || shopper.w1.length !== SHOPPER_H1 * SHOPPER_FEAT_DIM
-        || shopper.b1.length !== SHOPPER_H1
-        || shopper.w2.length !== SHOPPER_H1
-        || shopper.b2.length !== 1
+        json.arch === 'res_silu_rmsnorm'
+        && mode.obsDim === MACRO_MODE_OBS_DIM
+        && mode.h1 === MACRO_MODE_RES_H
+        && mode.h2 === MACRO_MODE_RES_H
+        && mode.actDim === MACRO_MODE_ACT_DIM
+        && macroWeightLen(mode.w1) === MACRO_MODE_RES_H * MACRO_MODE_OBS_DIM
+        && mode.b1.length === MACRO_MODE_RES_H
+        && macroWeightLen(mode.w2) === MACRO_MODE_RES_H * MACRO_MODE_RES_H
+        && mode.b2.length === MACRO_MODE_RES_H
+        && macroWeightLen(mode.w3) === MACRO_MODE_ACT_DIM * MACRO_MODE_RES_H
+        && mode.b3.length === MACRO_MODE_ACT_DIM
+        && mode.wSkip && macroWeightLen(mode.wSkip) === MACRO_MODE_ACT_DIM * MACRO_MODE_OBS_DIM
+        && dock.obsDim === DOCK_WAIT_OBS_DIM
+        && dock.h1 === DOCK_WAIT_H1
+        && macroWeightLen(dock.w1) === DOCK_WAIT_H1 * DOCK_WAIT_OBS_DIM
+        && dock.b1.length === DOCK_WAIT_H1
+        && macroWeightLen(dock.w2) === DOCK_WAIT_H1
+        && dock.b2.length === 1
+        && shopper.featDim === SHOPPER_FEAT_DIM
+        && shopper.h1 === SHOPPER_V3_H1
+        && macroWeightLen(shopper.w1) === SHOPPER_V3_H1 * SHOPPER_FEAT_DIM
+        && shopper.b1.length === SHOPPER_V3_H1
+        && macroWeightLen(shopper.w2) === SHOPPER_V3_H1
+        && shopper.b2.length === 1
     ) {
-        return undefined;
+        return {
+            version: json.version || 3,
+            arch: 'res_silu_rmsnorm',
+            trained: true,
+            modeObsDim: MACRO_MODE_OBS_DIM,
+            dockObsDim: DOCK_WAIT_OBS_DIM,
+            shopFeatDim: SHOPPER_FEAT_DIM,
+            shopH1: SHOPPER_V3_H1,
+            modeW1: decodeArr(mode.w1, mode.scaleW1),
+            modeB1: decodeArr(mode.b1),
+            modeW2: decodeArr(mode.w2, mode.scaleW2),
+            modeB2: decodeArr(mode.b2),
+            modeW3: decodeArr(mode.w3, mode.scaleW3),
+            modeB3: decodeArr(mode.b3),
+            modeWSkip: decodeArr(mode.wSkip, mode.scaleWskip),
+            dockW1: decodeArr(dock.w1, dock.scaleW1),
+            dockB1: decodeArr(dock.b1),
+            dockW2: decodeArr(dock.w2, dock.scaleW2),
+            dockB2: decodeArr(dock.b2),
+            shopW1: decodeArr(shopper.w1, shopper.scaleW1),
+            shopB1: decodeArr(shopper.b1),
+            shopW2: decodeArr(shopper.w2, shopper.scaleW2),
+            shopB2: decodeArr(shopper.b2),
+        };
     }
-    return {
-        trained: true,
-        modeW1: decodeArr(mode.w1, mode.scaleW1),
-        modeB1: decodeArr(mode.b1),
-        modeW2: decodeArr(mode.w2, mode.scaleW2),
-        modeB2: decodeArr(mode.b2),
-        modeW3: decodeArr(mode.w3, mode.scaleW3),
-        modeB3: decodeArr(mode.b3),
-        dockW1: decodeArr(dock.w1, dock.scaleW1),
-        dockB1: decodeArr(dock.b1),
-        dockW2: decodeArr(dock.w2, dock.scaleW2),
-        dockB2: decodeArr(dock.b2),
-        shopW1: decodeArr(shopper.w1, shopper.scaleW1),
-        shopB1: decodeArr(shopper.b1),
-        shopW2: decodeArr(shopper.w2, shopper.scaleW2),
-        shopB2: decodeArr(shopper.b2),
-    };
+
+    // Legacy v2 tanh MLP
+    if (
+        mode.obsDim === MACRO_MODE_V2_OBS_DIM
+        && mode.h1 === MACRO_MODE_V2_H1
+        && mode.h2 === MACRO_MODE_V2_H2
+        && mode.actDim === MACRO_MODE_ACT_DIM
+        && mode.w1.length === MACRO_MODE_V2_H1 * MACRO_MODE_V2_OBS_DIM
+        && mode.b1.length === MACRO_MODE_V2_H1
+        && mode.w2.length === MACRO_MODE_V2_H2 * MACRO_MODE_V2_H1
+        && mode.b2.length === MACRO_MODE_V2_H2
+        && mode.w3.length === MACRO_MODE_ACT_DIM * MACRO_MODE_V2_H2
+        && mode.b3.length === MACRO_MODE_ACT_DIM
+        && dock.obsDim === DOCK_WAIT_V2_OBS_DIM
+        && dock.h1 === DOCK_WAIT_H1
+        && dock.w1.length === DOCK_WAIT_H1 * DOCK_WAIT_V2_OBS_DIM
+        && dock.b1.length === DOCK_WAIT_H1
+        && dock.w2.length === DOCK_WAIT_H1
+        && dock.b2.length === 1
+        && shopper.featDim === SHOPPER_V2_FEAT_DIM
+        && shopper.h1 === SHOPPER_V2_H1
+        && shopper.w1.length === SHOPPER_V2_H1 * SHOPPER_V2_FEAT_DIM
+        && shopper.b1.length === SHOPPER_V2_H1
+        && shopper.w2.length === SHOPPER_V2_H1
+        && shopper.b2.length === 1
+    ) {
+        return {
+            version: json.version || 2,
+            arch: 'mlp_tanh',
+            trained: true,
+            modeObsDim: MACRO_MODE_V2_OBS_DIM,
+            dockObsDim: DOCK_WAIT_V2_OBS_DIM,
+            shopFeatDim: SHOPPER_V2_FEAT_DIM,
+            shopH1: SHOPPER_V2_H1,
+            modeW1: decodeArr(mode.w1, mode.scaleW1),
+            modeB1: decodeArr(mode.b1),
+            modeW2: decodeArr(mode.w2, mode.scaleW2),
+            modeB2: decodeArr(mode.b2),
+            modeW3: decodeArr(mode.w3, mode.scaleW3),
+            modeB3: decodeArr(mode.b3),
+            dockW1: decodeArr(dock.w1, dock.scaleW1),
+            dockB1: decodeArr(dock.b1),
+            dockW2: decodeArr(dock.w2, dock.scaleW2),
+            dockB2: decodeArr(dock.b2),
+            shopW1: decodeArr(shopper.w1, shopper.scaleW1),
+            shopB1: decodeArr(shopper.b1),
+            shopW2: decodeArr(shopper.w2, shopper.scaleW2),
+            shopB2: decodeArr(shopper.b2),
+        };
+    }
+    return undefined;
 }
 
 export interface MacroTrainingHook {
@@ -168,11 +279,11 @@ export function hasTrainedMacroPolicyWeights(): boolean {
     return Boolean(activeMacroWeights?.trained);
 }
 
-const SCRATCH_MODE_H1 = new Float32Array(MACRO_MODE_H1);
-const SCRATCH_MODE_H2 = new Float32Array(MACRO_MODE_H2);
+const SCRATCH_MODE_H1 = new Float32Array(MACRO_MODE_RES_H);
+const SCRATCH_MODE_H2 = new Float32Array(MACRO_MODE_RES_H);
 const SCRATCH_MODE_LOGITS = new Float32Array(MACRO_MODE_ACT_DIM);
 const SCRATCH_DOCK_H1 = new Float32Array(DOCK_WAIT_H1);
-const SCRATCH_SHOP_H1 = new Float32Array(SHOPPER_H1);
+const SCRATCH_SHOP_H1 = new Float32Array(SHOPPER_V3_H1);
 
 export const SCRATCH_MACRO_OBS = new Float32Array(MACRO_MODE_OBS_DIM);
 export const SCRATCH_DOCK_OBS = new Float32Array(DOCK_WAIT_OBS_DIM);
@@ -188,11 +299,24 @@ function fastSigmoid(x: number): number {
     return 1 / (1 + Math.exp(-x));
 }
 
-/**
- * Evaluates Head A (Strategic Mode Selector): `32 -> 48 (tanh) -> 24 (tanh) -> 7`.
- * Respects `validMask` bitmask (bit `i` set means action `i` is valid).
- * Returns the chosen `MacroModeAction` or `-1` if untrained.
- */
+function fastSiLU(x: number): number {
+    if (x >= 12) return x;
+    if (x <= -12) return 0;
+    return x / (1 + Math.exp(-x));
+}
+
+function rmsNormSiLUInPlace(buf: Float32Array, len: number): void {
+    let sq = 0;
+    for (let i = 0; i < len; i++) {
+        const v = buf[i]!;
+        sq += v * v;
+    }
+    const invRms = 1 / Math.sqrt(sq / len + 1e-5);
+    for (let i = 0; i < len; i++) {
+        buf[i] = fastSiLU(buf[i]! * invRms);
+    }
+}
+
 export function evalMacroModePolicy(
     obs: Float32Array,
     validMask = 0x7f,
@@ -202,52 +326,117 @@ export function evalMacroModePolicy(
     if (!weights) return -1;
     const { modeW1, modeB1, modeW2, modeB2, modeW3, modeB3 } = weights;
 
-    for (let i = 0; i < MACRO_MODE_H1; i++) {
-        let s0 = modeB1[i]!;
-        let s1 = 0;
-        let s2 = 0;
-        let s3 = 0;
-        const off = i * MACRO_MODE_OBS_DIM;
-        let j = 0;
-        for (; j <= MACRO_MODE_OBS_DIM - 4; j += 4) {
-            s0 += modeW1[off + j]! * obs[j]!;
-            s1 += modeW1[off + j + 1]! * obs[j + 1]!;
-            s2 += modeW1[off + j + 2]! * obs[j + 2]!;
-            s3 += modeW1[off + j + 3]! * obs[j + 3]!;
-        }
-        let sum = s0 + s1 + s2 + s3;
-        for (; j < MACRO_MODE_OBS_DIM; j++) {
-            sum += modeW1[off + j]! * obs[j]!;
-        }
-        SCRATCH_MODE_H1[i] = Math.tanh(sum);
-    }
-    for (let i = 0; i < MACRO_MODE_H2; i++) {
-        let s0 = modeB2[i]!;
-        let s1 = 0;
-        let s2 = 0;
-        let s3 = 0;
-        const off = i * MACRO_MODE_H1;
-        for (let j = 0; j < MACRO_MODE_H1; j += 4) {
-            s0 += modeW2[off + j]! * SCRATCH_MODE_H1[j]!;
-            s1 += modeW2[off + j + 1]! * SCRATCH_MODE_H1[j + 1]!;
-            s2 += modeW2[off + j + 2]! * SCRATCH_MODE_H1[j + 2]!;
-            s3 += modeW2[off + j + 3]! * SCRATCH_MODE_H1[j + 3]!;
-        }
-        SCRATCH_MODE_H2[i] = Math.tanh(s0 + s1 + s2 + s3);
-    }
-
     let bestAct = MacroModeAction.MINE_SAFE;
     let bestLogit = -Infinity;
-    for (let i = 0; i < MACRO_MODE_ACT_DIM; i++) {
-        let sum = modeB3[i]!;
-        const off = i * MACRO_MODE_H2;
-        for (let j = 0; j < MACRO_MODE_H2; j++) {
-            sum += modeW3[off + j]! * SCRATCH_MODE_H2[j]!;
+
+    if (weights.arch === 'res_silu_rmsnorm') {
+        const H = MACRO_MODE_RES_H;
+        const D = MACRO_MODE_OBS_DIM;
+        for (let i = 0; i < H; i++) {
+            let s0 = modeB1[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const off = i * D;
+            for (let j = 0; j < D; j += 4) {
+                s0 += modeW1[off + j]! * obs[j]!;
+                s1 += modeW1[off + j + 1]! * obs[j + 1]!;
+                s2 += modeW1[off + j + 2]! * obs[j + 2]!;
+                s3 += modeW1[off + j + 3]! * obs[j + 3]!;
+            }
+            SCRATCH_MODE_H1[i] = s0 + s1 + s2 + s3;
         }
-        SCRATCH_MODE_LOGITS[i] = sum;
-        if (((validMask >>> i) & 1) !== 0 && sum > bestLogit) {
-            bestLogit = sum;
-            bestAct = i as MacroModeAction;
+        rmsNormSiLUInPlace(SCRATCH_MODE_H1, H);
+        for (let i = 0; i < H; i++) {
+            let s0 = modeB2[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const off = i * H;
+            for (let j = 0; j < H; j += 4) {
+                s0 += modeW2[off + j]! * SCRATCH_MODE_H1[j]!;
+                s1 += modeW2[off + j + 1]! * SCRATCH_MODE_H1[j + 1]!;
+                s2 += modeW2[off + j + 2]! * SCRATCH_MODE_H1[j + 2]!;
+                s3 += modeW2[off + j + 3]! * SCRATCH_MODE_H1[j + 3]!;
+            }
+            SCRATCH_MODE_H2[i] = s0 + s1 + s2 + s3;
+        }
+        rmsNormSiLUInPlace(SCRATCH_MODE_H2, H);
+        for (let i = 0; i < H; i++) {
+            SCRATCH_MODE_H2[i] = SCRATCH_MODE_H1[i]! + SCRATCH_MODE_H2[i]!;
+        }
+        const wSk = weights.modeWSkip!;
+        for (let i = 0; i < MACRO_MODE_ACT_DIM; i++) {
+            let s0 = modeB3[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const offH = i * H;
+            for (let j = 0; j < H; j += 4) {
+                s0 += modeW3[offH + j]! * SCRATCH_MODE_H2[j]!;
+                s1 += modeW3[offH + j + 1]! * SCRATCH_MODE_H2[j + 1]!;
+                s2 += modeW3[offH + j + 2]! * SCRATCH_MODE_H2[j + 2]!;
+                s3 += modeW3[offH + j + 3]! * SCRATCH_MODE_H2[j + 3]!;
+            }
+            const offX = i * D;
+            for (let j = 0; j < D; j += 4) {
+                s0 += wSk[offX + j]! * obs[j]!;
+                s1 += wSk[offX + j + 1]! * obs[j + 1]!;
+                s2 += wSk[offX + j + 2]! * obs[j + 2]!;
+                s3 += wSk[offX + j + 3]! * obs[j + 3]!;
+            }
+            const sum = s0 + s1 + s2 + s3;
+            SCRATCH_MODE_LOGITS[i] = sum;
+            if (((validMask >>> i) & 1) !== 0 && sum > bestLogit) {
+                bestLogit = sum;
+                bestAct = i as MacroModeAction;
+            }
+        }
+    } else {
+        for (let i = 0; i < MACRO_MODE_V2_H1; i++) {
+            let s0 = modeB1[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const off = i * MACRO_MODE_V2_OBS_DIM;
+            let j = 0;
+            for (; j <= MACRO_MODE_V2_OBS_DIM - 4; j += 4) {
+                s0 += modeW1[off + j]! * obs[j]!;
+                s1 += modeW1[off + j + 1]! * obs[j + 1]!;
+                s2 += modeW1[off + j + 2]! * obs[j + 2]!;
+                s3 += modeW1[off + j + 3]! * obs[j + 3]!;
+            }
+            let sum = s0 + s1 + s2 + s3;
+            for (; j < MACRO_MODE_V2_OBS_DIM; j++) {
+                sum += modeW1[off + j]! * obs[j]!;
+            }
+            SCRATCH_MODE_H1[i] = Math.tanh(sum);
+        }
+        for (let i = 0; i < MACRO_MODE_V2_H2; i++) {
+            let s0 = modeB2[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const off = i * MACRO_MODE_V2_H1;
+            for (let j = 0; j < MACRO_MODE_V2_H1; j += 4) {
+                s0 += modeW2[off + j]! * SCRATCH_MODE_H1[j]!;
+                s1 += modeW2[off + j + 1]! * SCRATCH_MODE_H1[j + 1]!;
+                s2 += modeW2[off + j + 2]! * SCRATCH_MODE_H1[j + 2]!;
+                s3 += modeW2[off + j + 3]! * SCRATCH_MODE_H1[j + 3]!;
+            }
+            SCRATCH_MODE_H2[i] = Math.tanh(s0 + s1 + s2 + s3);
+        }
+        for (let i = 0; i < MACRO_MODE_ACT_DIM; i++) {
+            let sum = modeB3[i]!;
+            const off = i * MACRO_MODE_V2_H2;
+            for (let j = 0; j < MACRO_MODE_V2_H2; j++) {
+                sum += modeW3[off + j]! * SCRATCH_MODE_H2[j]!;
+            }
+            SCRATCH_MODE_LOGITS[i] = sum;
+            if (((validMask >>> i) & 1) !== 0 && sum > bestLogit) {
+                bestLogit = sum;
+                bestAct = i as MacroModeAction;
+            }
         }
     }
     if (macroTrainingHook?.onModeDecision) {
@@ -256,26 +445,21 @@ export function evalMacroModePolicy(
     return bestAct;
 }
 
-/**
- * Evaluates Head B (Docked Stay-vs-Undock Controller): `10 -> 32 (tanh) -> 1`.
- * Returns `undockProbability` in `[0, 1]` (`>= 0.5` means undock now, `< 0.5` means stay docked).
- * Returns `-1` if untrained.
- */
 export function evalDockUndockPolicy(
     dockObs: Float32Array,
     weights: MacroPolicyRuntime | undefined = activeMacroWeights,
     botId?: string,
 ): number {
     if (!weights) return -1;
-    const { dockW1, dockB1, dockW2, dockB2 } = weights;
-
+    const { dockW1, dockB1, dockW2, dockB2, dockObsDim, arch } = weights;
+    const useSiLU = arch === 'res_silu_rmsnorm';
     for (let i = 0; i < DOCK_WAIT_H1; i++) {
         let sum = dockB1[i]!;
-        const off = i * DOCK_WAIT_OBS_DIM;
-        for (let j = 0; j < DOCK_WAIT_OBS_DIM; j++) {
+        const off = i * dockObsDim;
+        for (let j = 0; j < dockObsDim; j++) {
             sum += dockW1[off + j]! * dockObs[j]!;
         }
-        SCRATCH_DOCK_H1[i] = Math.tanh(sum);
+        SCRATCH_DOCK_H1[i] = useSiLU ? fastSiLU(sum) : Math.tanh(sum);
     }
     let out = dockB2[0]!;
     for (let j = 0; j < DOCK_WAIT_H1; j++) {
@@ -287,26 +471,23 @@ export function evalDockUndockPolicy(
     return fastSigmoid(out);
 }
 
-/**
- * Evaluates Head C (Universal Stat-Delta Purchase Scorer): `14 -> 24 (tanh) -> 1`.
- * Shared across SAVE_CREDITS, HULL_UPGRADE, and ANY outfit/weapon candidate.
- */
 export function scorePurchaseCandidate(
     feat: Float32Array,
     weights: MacroPolicyRuntime | undefined = activeMacroWeights,
 ): number {
     if (!weights) return 0;
-    const { shopW1, shopB1, shopW2, shopB2 } = weights;
-    for (let i = 0; i < SHOPPER_H1; i++) {
+    const { shopW1, shopB1, shopW2, shopB2, shopFeatDim, shopH1, arch } = weights;
+    const useSiLU = arch === 'res_silu_rmsnorm';
+    for (let i = 0; i < shopH1; i++) {
         let sum = shopB1[i]!;
-        const off = i * SHOPPER_FEAT_DIM;
-        for (let j = 0; j < SHOPPER_FEAT_DIM; j++) {
+        const off = i * shopFeatDim;
+        for (let j = 0; j < shopFeatDim; j++) {
             sum += shopW1[off + j]! * feat[j]!;
         }
-        SCRATCH_SHOP_H1[i] = Math.tanh(sum);
+        SCRATCH_SHOP_H1[i] = useSiLU ? fastSiLU(sum) : Math.tanh(sum);
     }
     let score = shopB2[0]!;
-    for (let j = 0; j < SHOPPER_H1; j++) {
+    for (let j = 0; j < shopH1; j++) {
         score += shopW2[j]! * SCRATCH_SHOP_H1[j]!;
     }
     return score;
@@ -337,6 +518,10 @@ export function fillSaveCreditsFeatures(
     out[12] = clamp(ctx.tier / 7, 0, 1);
     out[14] = clamp(ctx.matchTimeRemainingNorm ?? 0.5, 0, 1);
     out[15] = clamp(ctx.creditsPerMinNorm ?? 0.3, 0, 1);
+    if (out.length >= SHOPPER_FEAT_DIM) {
+        out[16] = 0;
+        out[17] = 1; // keeping 100% credit buffer when saving
+    }
     return out;
 }
 
@@ -408,6 +593,10 @@ export function fillHullUpgradeFeatures(
     out[12] = clamp(ctx.tier / 7, 0, 1);
     out[14] = clamp(ctx.matchTimeRemainingNorm ?? 0.5, 0, 1);
     out[15] = clamp(ctx.creditsPerMinNorm ?? 0.3, 0, 1);
+    if (out.length >= SHOPPER_FEAT_DIM) {
+        out[16] = 0;
+        out[17] = clamp((ctx.credits - ctx.nextHullCost) / Math.max(10_000, ctx.credits), 0, 1);
+    }
     return out;
 }
 
@@ -447,6 +636,11 @@ export function fillOutfitPurchaseFeatures(
     out[13] = clamp(ownedCount / maxAllowed, 0, 1);
     out[14] = clamp(ctx.matchTimeRemainingNorm ?? 0.5, 0, 1);
     out[15] = clamp(ctx.creditsPerMinNorm ?? 0.3, 0, 1);
+    if (out.length >= SHOPPER_FEAT_DIM) {
+        const isUtility = Boolean(outfit.id.includes('scanner') || outfit.id.includes('radar'));
+        out[16] = isUtility ? 1 : 0;
+        out[17] = clamp((ctx.credits - price) / Math.max(10_000, ctx.credits), 0, 1);
+    }
     return out;
 }
 

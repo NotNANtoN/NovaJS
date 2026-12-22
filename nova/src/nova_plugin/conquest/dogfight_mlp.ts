@@ -13,59 +13,68 @@ import { classifyWeaponOrdnanceTier, weaponRange } from '../npc_fighter_ai';
 import rawDogfightWeights from './dogfight_mlp_weights.json';
 
 /**
- * Pure-TypeScript, zero-allocation Float32Array MLP for `ffa_mega` Micro-Dogfighting (v2).
+ * Pure-TypeScript, zero-allocation Float32Array Neural Micro-Dogfighter for `ffa_mega`.
  *
- * Network shape: `54 -> 80 (tanh) -> 48 (tanh) -> 6` (8,582 params, ~34 KB JSON).
- * Evaluated at 20 Hz staggered (1/3 of active dogfighting bots per 60 Hz tick):
- * ~0.16 ms/tick for 60 concurrent ships on 1 vCPU.
+ * Supports both:
+ *  - **v3 (Residual + RMSNorm + SiLU + Direct Linear Skip):**
+ *    `68 -> 64 (RMSNorm+SiLU) -> ResBlock(64->64) -> ResBlock(64->64) -> 6` + `LinearSkip(68->6)`
+ *    (~13,336 params, ~35 KB int8 JSON, ~0.16 ms/tick for 14 active dogfighters).
+ *  - **v2 (Legacy 2-layer tanh MLP, backward-compatible):**
+ *    `54 -> 80 (tanh) -> 48 (tanh) -> 6`.
  *
- * Observation layout (54 floats, all ego-centric in ship nose frame: +x right, +y forward):
+ * Observation layout (68 floats, ego-centric nose frame: +x right, +y forward):
  *  0.. 7  Self kinematics & status (egoVx/maxV, egoVy/maxV, speed/maxV, shield, armor, secAmmoRatio, primReady, secReady)
  *  8..15  Self ship & weapon capabilities (maxVel/250, accel/250, turnRate/4.2, hasForwardGun, hasTurret, hasBeam, primRange/1200, primShotSpd/1200)
  * 16..27  Primary opponent (dirX, dirY, dist/1200, relVx/400, relVy/400, leadDirX, leadDirY, sinRelH, cosRelH, oppShield, oppArmor, relCombatRating)
  * 28..33  2nd nearest FFA threat (rel2X/1200, rel2Y/1200, rel2Vx/400, rel2Vy/400, opp2AimingAtMe, opp2HpRatio)
  * 34..48  Top 3 incoming hostile projectiles by TCA (3 x 5: px/500, py/500, pvx/800, pvy/800, urgencyOrGuided)
  * 49..53  Mega-System hazards (starDirX, starDirY, starDanger, perimDanger, headingIntoHazard)
- *
- * Action layout (6 floats):
- *  0: turn [-1, 1]
- *  1: thrust [0, 1] (>= 0.5 accelerates)
- *  2: brake [0, 1] (>= 0.5 && thrust === 0 retro-brakes)
- *  3: fire_primary [0, 1]
- *  4: fire_secondary [0, 1]
- *  5: disengage_signal [0, 1]
+ * 54..56  Temporal opponent kinematics (oppEgoAx/250, oppEgoAy/250, oppTurnRate/4.2)
+ * 57..59  Opponent firing threat & range (oppAimingAtMe, inOppWeaponRange, closingSpeedNorm)
+ * 60..65  Exact signed projectile lateral miss-vector & TTI (3 x 2: missSignK, ttiNormK)
+ * 66..67  Radial hazard velocities (velTowardStarNorm, velTowardPerimNorm)
  */
-export const DOGFIGHT_OBS_DIM = 54;
-export const DOGFIGHT_HIDDEN1 = 80;
-export const DOGFIGHT_HIDDEN2 = 48;
+export const DOGFIGHT_V2_OBS_DIM = 54;
+export const DOGFIGHT_V2_H1 = 80;
+export const DOGFIGHT_V2_H2 = 48;
+
+export const DOGFIGHT_OBS_DIM = 68;
+export const DOGFIGHT_RES_H = 64;
 export const DOGFIGHT_ACT_DIM = 6;
+
+// Legacy alias exports kept for tests & tools
+export const DOGFIGHT_HIDDEN1 = DOGFIGHT_V2_H1;
+export const DOGFIGHT_HIDDEN2 = DOGFIGHT_V2_H2;
 
 export interface DogfightMlpWeightsJson {
     version: number;
     trained: boolean;
+    arch?: 'mlp_tanh' | 'res_silu_rmsnorm';
     obsDim: number;
     hidden1: number;
     hidden2: number;
+    hidden3?: number;
     actDim: number;
     scaleW1?: number;
     scaleW2?: number;
     scaleW3?: number;
-    w1: number[];
+    scaleW4?: number;
+    scaleWskip?: number;
+    w1: number[] | string;
     b1: number[];
-    w2: number[];
+    w2: number[] | string;
     b2: number[];
-    w3: number[];
+    w3: number[] | string;
     b3: number[];
-    meta?: {
-        steps?: number;
-        winRateVsFollowAi?: number;
-        gunWinRateVsFollowAi?: number;
-        ffaWinRate?: number;
-        retailWinRateVsFollowAi?: number;
-    };
+    w4?: number[] | string;
+    b4?: number[];
+    wSkip?: number[] | string;
+    meta?: Record<string, unknown>;
 }
 
 export interface DogfightMlpRuntime {
+    readonly version: number;
+    readonly arch: 'mlp_tanh' | 'res_silu_rmsnorm';
     readonly trained: boolean;
     readonly obsDim: number;
     readonly h1: number;
@@ -77,49 +86,131 @@ export interface DogfightMlpRuntime {
     readonly b2: Float32Array;
     readonly w3: Float32Array;
     readonly b3: Float32Array;
+    readonly w4?: Float32Array;
+    readonly b4?: Float32Array;
+    readonly wSkip?: Float32Array;
 }
 
-function decodeWeightArray(values: readonly number[], scale?: number): Float32Array {
-    const out = new Float32Array(values.length);
+const B64_LUT = new Int16Array(128).fill(-1);
+{
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    for (let i = 0; i < alphabet.length; i++) B64_LUT[alphabet.charCodeAt(i)] = i;
+}
+
+function decodeBase64Int8(b64: string, scale: number): Float32Array {
+    let pad = 0;
+    if (b64.endsWith('==')) pad = 2;
+    else if (b64.endsWith('=')) pad = 1;
+    const nBytes = ((b64.length * 3) >>> 2) - pad;
+    const out = new Float32Array(nBytes);
+    let o = 0;
+    for (let i = 0; i < b64.length; i += 4) {
+        const c0 = B64_LUT[b64.charCodeAt(i)]!;
+        const c1 = B64_LUT[b64.charCodeAt(i + 1)]!;
+        const c2 = i + 2 < b64.length && b64.charCodeAt(i + 2) !== 61 ? B64_LUT[b64.charCodeAt(i + 2)]! : 0;
+        const c3 = i + 3 < b64.length && b64.charCodeAt(i + 3) !== 61 ? B64_LUT[b64.charCodeAt(i + 3)]! : 0;
+        const triple = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+        if (o < nBytes) { const b = (triple >>> 16) & 0xff; out[o++] = (b > 127 ? b - 256 : b) * scale; }
+        if (o < nBytes) { const b = (triple >>> 8) & 0xff; out[o++] = (b > 127 ? b - 256 : b) * scale; }
+        if (o < nBytes) { const b = triple & 0xff; out[o++] = (b > 127 ? b - 256 : b) * scale; }
+    }
+    return out;
+}
+
+function decodeWeightArray(values: readonly number[] | string, scale?: number): Float32Array {
     const s = scale ?? 1;
+    if (typeof values === 'string') {
+        return decodeBase64Int8(values, s);
+    }
+    const out = new Float32Array(values.length);
     for (let i = 0; i < values.length; i++) {
         out[i] = values[i]! * s;
     }
     return out;
 }
 
+function weightLen(values: readonly number[] | string | undefined): number {
+    if (!values) return 0;
+    if (typeof values === 'string') {
+        let pad = 0;
+        if (values.endsWith('==')) pad = 2;
+        else if (values.endsWith('=')) pad = 1;
+        return ((values.length * 3) >>> 2) - pad;
+    }
+    return values.length;
+}
+
 export function loadDogfightWeights(
     json: DogfightMlpWeightsJson,
 ): DogfightMlpRuntime | undefined {
-    if (
-        !json
-        || !json.trained
-        || json.obsDim !== DOGFIGHT_OBS_DIM
-        || json.hidden1 !== DOGFIGHT_HIDDEN1
-        || json.hidden2 !== DOGFIGHT_HIDDEN2
-        || json.actDim !== DOGFIGHT_ACT_DIM
-        || json.w1.length !== DOGFIGHT_HIDDEN1 * DOGFIGHT_OBS_DIM
-        || json.b1.length !== DOGFIGHT_HIDDEN1
-        || json.w2.length !== DOGFIGHT_HIDDEN2 * DOGFIGHT_HIDDEN1
-        || json.b2.length !== DOGFIGHT_HIDDEN2
-        || json.w3.length !== DOGFIGHT_ACT_DIM * DOGFIGHT_HIDDEN2
-        || json.b3.length !== DOGFIGHT_ACT_DIM
-    ) {
+    if (!json || !json.trained || json.actDim !== DOGFIGHT_ACT_DIM) {
         return undefined;
     }
-    return {
-        trained: true,
-        obsDim: json.obsDim,
-        h1: json.hidden1,
-        h2: json.hidden2,
-        actDim: json.actDim,
-        w1: decodeWeightArray(json.w1, json.scaleW1),
-        b1: decodeWeightArray(json.b1),
-        w2: decodeWeightArray(json.w2, json.scaleW2),
-        b2: decodeWeightArray(json.b2),
-        w3: decodeWeightArray(json.w3, json.scaleW3),
-        b3: decodeWeightArray(json.b3),
-    };
+    // v3 Residual + RMSNorm + SiLU + LinearSkip
+    if (
+        json.arch === 'res_silu_rmsnorm'
+        && json.obsDim === DOGFIGHT_OBS_DIM
+        && json.hidden1 === DOGFIGHT_RES_H
+        && json.hidden2 === DOGFIGHT_RES_H
+        && weightLen(json.w1) === DOGFIGHT_RES_H * DOGFIGHT_OBS_DIM
+        && json.b1.length === DOGFIGHT_RES_H
+        && weightLen(json.w2) === DOGFIGHT_RES_H * DOGFIGHT_RES_H
+        && json.b2.length === DOGFIGHT_RES_H
+        && weightLen(json.w3) === DOGFIGHT_RES_H * DOGFIGHT_RES_H
+        && json.b3.length === DOGFIGHT_RES_H
+        && json.w4 && weightLen(json.w4) === DOGFIGHT_ACT_DIM * DOGFIGHT_RES_H
+        && json.b4 && json.b4.length === DOGFIGHT_ACT_DIM
+        && json.wSkip && weightLen(json.wSkip) === DOGFIGHT_ACT_DIM * DOGFIGHT_OBS_DIM
+    ) {
+        return {
+            version: json.version || 3,
+            arch: 'res_silu_rmsnorm',
+            trained: true,
+            obsDim: DOGFIGHT_OBS_DIM,
+            h1: DOGFIGHT_RES_H,
+            h2: DOGFIGHT_RES_H,
+            actDim: DOGFIGHT_ACT_DIM,
+            w1: decodeWeightArray(json.w1, json.scaleW1),
+            b1: decodeWeightArray(json.b1),
+            w2: decodeWeightArray(json.w2, json.scaleW2),
+            b2: decodeWeightArray(json.b2),
+            w3: decodeWeightArray(json.w3, json.scaleW3),
+            b3: decodeWeightArray(json.b3),
+            w4: decodeWeightArray(json.w4, json.scaleW4),
+            b4: decodeWeightArray(json.b4),
+            wSkip: decodeWeightArray(json.wSkip, json.scaleWskip),
+        };
+    }
+
+    // v2 Legacy 2-layer tanh MLP (54 -> 80 -> 48 -> 6)
+    if (
+        json.obsDim === DOGFIGHT_V2_OBS_DIM
+        && json.hidden1 === DOGFIGHT_V2_H1
+        && json.hidden2 === DOGFIGHT_V2_H2
+        && json.w1.length === DOGFIGHT_V2_H1 * DOGFIGHT_V2_OBS_DIM
+        && json.b1.length === DOGFIGHT_V2_H1
+        && json.w2.length === DOGFIGHT_V2_H2 * DOGFIGHT_V2_H1
+        && json.b2.length === DOGFIGHT_V2_H2
+        && json.w3.length === DOGFIGHT_ACT_DIM * DOGFIGHT_V2_H2
+        && json.b3.length === DOGFIGHT_ACT_DIM
+    ) {
+        return {
+            version: json.version || 2,
+            arch: 'mlp_tanh',
+            trained: true,
+            obsDim: DOGFIGHT_V2_OBS_DIM,
+            h1: DOGFIGHT_V2_H1,
+            h2: DOGFIGHT_V2_H2,
+            actDim: DOGFIGHT_ACT_DIM,
+            w1: decodeWeightArray(json.w1, json.scaleW1),
+            b1: decodeWeightArray(json.b1),
+            w2: decodeWeightArray(json.w2, json.scaleW2),
+            b2: decodeWeightArray(json.b2),
+            w3: decodeWeightArray(json.w3, json.scaleW3),
+            b3: decodeWeightArray(json.b3),
+        };
+    }
+    return undefined;
 }
 
 let activeWeights: DogfightMlpRuntime | undefined = loadDogfightWeights(
@@ -139,8 +230,9 @@ export function hasTrainedDogfightWeights(): boolean {
 }
 
 // Pre-allocated zero-GC scratch buffers (single-threaded JS execution)
-const SCRATCH_H1 = new Float32Array(DOGFIGHT_HIDDEN1);
-const SCRATCH_H2 = new Float32Array(DOGFIGHT_HIDDEN2);
+const SCRATCH_H1 = new Float32Array(Math.max(DOGFIGHT_V2_H1, DOGFIGHT_RES_H));
+const SCRATCH_H2 = new Float32Array(Math.max(DOGFIGHT_V2_H2, DOGFIGHT_RES_H));
+const SCRATCH_TMP = new Float32Array(DOGFIGHT_RES_H);
 export const SCRATCH_DOGFIGHT_OBS = new Float32Array(DOGFIGHT_OBS_DIM);
 export const SCRATCH_DOGFIGHT_ACT = new Float32Array(DOGFIGHT_ACT_DIM);
 
@@ -150,13 +242,30 @@ function fastSigmoid(x: number): number {
     return 1 / (1 + Math.exp(-x));
 }
 
+function fastSiLU(x: number): number {
+    if (x >= 12) return x;
+    if (x <= -12) return 0;
+    return x / (1 + Math.exp(-x));
+}
+
 function clamp(v: number, lo: number, hi: number): number {
     return v < lo ? lo : v > hi ? hi : v;
 }
 
+function rmsNormSiLUInPlace(buf: Float32Array, len: number): void {
+    let sq = 0;
+    for (let i = 0; i < len; i++) {
+        const v = buf[i]!;
+        sq += v * v;
+    }
+    const invRms = 1 / Math.sqrt(sq / len + 1e-5);
+    for (let i = 0; i < len; i++) {
+        buf[i] = fastSiLU(buf[i]! * invRms);
+    }
+}
+
 /**
- * Zero-allocation pure-JS `Float32Array` forward pass:
- * `54 -> 80 (tanh) -> 48 (tanh) -> 6`.
+ * Zero-allocation pure-JS `Float32Array` forward pass (supports v3 ResNet+RMSNorm+SiLU+Skip and v2 MLP).
  */
 export function evalDogfightPolicy(
     obs: Float32Array,
@@ -164,35 +273,126 @@ export function evalDogfightPolicy(
     weights: DogfightMlpRuntime | undefined = activeWeights,
 ): boolean {
     if (!weights) return false;
-    const { w1, b1, w2, b2, w3, b3 } = weights;
+    if (weights.arch === 'res_silu_rmsnorm') {
+        const { w1, b1, w2, b2, w3, b3, w4, b4, wSkip } = weights;
+        const H = DOGFIGHT_RES_H;
+        const D = DOGFIGHT_OBS_DIM;
 
-    for (let i = 0; i < DOGFIGHT_HIDDEN1; i++) {
+        // Layer 1: h0 = SiLU(RMSNorm(W1 * obs + b1))
+        for (let i = 0; i < H; i++) {
+            let s0 = b1[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const off = i * D;
+            for (let j = 0; j < D; j += 4) {
+                s0 += w1[off + j]! * obs[j]!;
+                s1 += w1[off + j + 1]! * obs[j + 1]!;
+                s2 += w1[off + j + 2]! * obs[j + 2]!;
+                s3 += w1[off + j + 3]! * obs[j + 3]!;
+            }
+            SCRATCH_H1[i] = s0 + s1 + s2 + s3;
+        }
+        rmsNormSiLUInPlace(SCRATCH_H1, H);
+
+        // Residual Block 1: h1 = h0 + SiLU(RMSNorm(W2 * h0 + b2))
+        for (let i = 0; i < H; i++) {
+            let s0 = b2[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const off = i * H;
+            for (let j = 0; j < H; j += 4) {
+                s0 += w2[off + j]! * SCRATCH_H1[j]!;
+                s1 += w2[off + j + 1]! * SCRATCH_H1[j + 1]!;
+                s2 += w2[off + j + 2]! * SCRATCH_H1[j + 2]!;
+                s3 += w2[off + j + 3]! * SCRATCH_H1[j + 3]!;
+            }
+            SCRATCH_TMP[i] = s0 + s1 + s2 + s3;
+        }
+        rmsNormSiLUInPlace(SCRATCH_TMP, H);
+        for (let i = 0; i < H; i++) {
+            SCRATCH_H2[i] = SCRATCH_H1[i]! + SCRATCH_TMP[i]!;
+        }
+
+        // Residual Block 2: h2 = h1 + SiLU(RMSNorm(W3 * h1 + b3))
+        for (let i = 0; i < H; i++) {
+            let s0 = b3[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const off = i * H;
+            for (let j = 0; j < H; j += 4) {
+                s0 += w3[off + j]! * SCRATCH_H2[j]!;
+                s1 += w3[off + j + 1]! * SCRATCH_H2[j + 1]!;
+                s2 += w3[off + j + 2]! * SCRATCH_H2[j + 2]!;
+                s3 += w3[off + j + 3]! * SCRATCH_H2[j + 3]!;
+            }
+            SCRATCH_TMP[i] = s0 + s1 + s2 + s3;
+        }
+        rmsNormSiLUInPlace(SCRATCH_TMP, H);
+        for (let i = 0; i < H; i++) {
+            SCRATCH_H2[i] = SCRATCH_H2[i]! + SCRATCH_TMP[i]!;
+        }
+
+        // Output head + direct input->logit linear skip: z = W4 * h2 + Wskip * obs + b4
+        const wOut = w4!;
+        const bOut = b4!;
+        const wSk = wSkip!;
+        for (let i = 0; i < DOGFIGHT_ACT_DIM; i++) {
+            let s0 = bOut[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const offH = i * H;
+            for (let j = 0; j < H; j += 4) {
+                s0 += wOut[offH + j]! * SCRATCH_H2[j]!;
+                s1 += wOut[offH + j + 1]! * SCRATCH_H2[j + 1]!;
+                s2 += wOut[offH + j + 2]! * SCRATCH_H2[j + 2]!;
+                s3 += wOut[offH + j + 3]! * SCRATCH_H2[j + 3]!;
+            }
+            const offX = i * D;
+            for (let j = 0; j < D; j += 4) {
+                s0 += wSk[offX + j]! * obs[j]!;
+                s1 += wSk[offX + j + 1]! * obs[j + 1]!;
+                s2 += wSk[offX + j + 2]! * obs[j + 2]!;
+                s3 += wSk[offX + j + 3]! * obs[j + 3]!;
+            }
+            const sum = s0 + s1 + s2 + s3;
+            outActions[i] = i === 0 ? Math.tanh(sum) : fastSigmoid(sum);
+        }
+        return true;
+    }
+
+    // Legacy v2 2-layer tanh MLP (54 -> 80 -> 48 -> 6)
+    const { w1, b1, w2, b2, w3, b3 } = weights;
+    for (let i = 0; i < DOGFIGHT_V2_H1; i++) {
         let s0 = b1[i]!;
         let s1 = 0;
         let s2 = 0;
         let s3 = 0;
-        const off = i * DOGFIGHT_OBS_DIM;
+        const off = i * DOGFIGHT_V2_OBS_DIM;
         let j = 0;
-        for (; j <= DOGFIGHT_OBS_DIM - 4; j += 4) {
+        for (; j <= DOGFIGHT_V2_OBS_DIM - 4; j += 4) {
             s0 += w1[off + j]! * obs[j]!;
             s1 += w1[off + j + 1]! * obs[j + 1]!;
             s2 += w1[off + j + 2]! * obs[j + 2]!;
             s3 += w1[off + j + 3]! * obs[j + 3]!;
         }
         let sum = s0 + s1 + s2 + s3;
-        for (; j < DOGFIGHT_OBS_DIM; j++) {
+        for (; j < DOGFIGHT_V2_OBS_DIM; j++) {
             sum += w1[off + j]! * obs[j]!;
         }
         SCRATCH_H1[i] = Math.tanh(sum);
     }
 
-    for (let i = 0; i < DOGFIGHT_HIDDEN2; i++) {
+    for (let i = 0; i < DOGFIGHT_V2_H2; i++) {
         let s0 = b2[i]!;
         let s1 = 0;
         let s2 = 0;
         let s3 = 0;
-        const off = i * DOGFIGHT_HIDDEN1;
-        for (let j = 0; j < DOGFIGHT_HIDDEN1; j += 4) {
+        const off = i * DOGFIGHT_V2_H1;
+        for (let j = 0; j < DOGFIGHT_V2_H1; j += 4) {
             s0 += w2[off + j]! * SCRATCH_H1[j]!;
             s1 += w2[off + j + 1]! * SCRATCH_H1[j + 1]!;
             s2 += w2[off + j + 2]! * SCRATCH_H1[j + 2]!;
@@ -206,8 +406,8 @@ export function evalDogfightPolicy(
         let s1 = 0;
         let s2 = 0;
         let s3 = 0;
-        const off = i * DOGFIGHT_HIDDEN2;
-        for (let j = 0; j < DOGFIGHT_HIDDEN2; j += 4) {
+        const off = i * DOGFIGHT_V2_H2;
+        for (let j = 0; j < DOGFIGHT_V2_H2; j += 4) {
             s0 += w3[off + j]! * SCRATCH_H2[j]!;
             s1 += w3[off + j + 1]! * SCRATCH_H2[j + 1]!;
             s2 += w3[off + j + 2]! * SCRATCH_H2[j + 2]!;
@@ -229,6 +429,11 @@ export interface DogfightThreatSnapshot {
     armorRatio: number;
     hpRatio: number;
     combatRating: number;
+    /** Optional v3 temporal derivatives (computed zero-GC from previous tick in cache). */
+    ax?: number;
+    ay?: number;
+    turnRateRadPerSec?: number;
+    estWeaponRange?: number;
 }
 
 export interface ShipWeaponCapabilities {
@@ -249,10 +454,6 @@ export const SCRATCH_WEAPON_CAPS: ShipWeaponCapabilities = {
     secAmmoRatio: 0,
 };
 
-/**
- * Extracts normalized weapon capability flags & ballistics directly from a ship's
- * live `WeaponsState` + `GameDataInterface` (zero heap allocations).
- */
 export function extractShipWeaponCapabilities(
     weapons: WeaponsState | undefined,
     gameData: GameDataInterface,
@@ -300,7 +501,7 @@ export function extractShipWeaponCapabilities(
                 else hasForwardGun = 1;
                 if (r > primRange) {
                     primRange = r;
-                    primSpeed = 1_200; // instant-hit beam
+                    primSpeed = 1_200;
                 }
             } else if (wData.type === 'ProjectileWeaponData') {
                 const spd = wData.physics?.speed || wData.shotSpeed || 820;
@@ -358,9 +559,6 @@ export interface DogfightObsInput {
     projX2: number; projY2: number; projVx2: number; projVy2: number; projUrg2: number;
 }
 
-/**
- * First-order intercept lead vector in ego coordinates (`+x` right, `+y` forward).
- */
 function computeLeadEgoDir(
     relX: number,
     relY: number,
@@ -401,7 +599,49 @@ function computeLeadEgoDir(
 }
 
 /**
- * Builds the 54-float ego-centric observation vector in the ship's own nose frame.
+ * Updates per-entity temporal target derivatives (ego-free world ax, ay, turnRate)
+ * cleanly in-place with zero heap allocations.
+ */
+export function updateDogfightTemporalCache(
+    cache: CachedDogfightActionState,
+    targetUuid: string,
+    tgtVx: number,
+    tgtVy: number,
+    tgtRot: number,
+    nowMs: number,
+    outSnap: DogfightThreatSnapshot,
+): void {
+    const dtSec = (nowMs - cache.prevTgtTimeMs) * 0.001;
+    if (cache.prevTgtUuid === targetUuid && dtSec >= 0.025 && dtSec <= 0.35) {
+        const invDt = 1 / dtSec;
+        const rawAx = clamp((tgtVx - cache.prevTgtVx) * invDt, -400, 400);
+        const rawAy = clamp((tgtVy - cache.prevTgtVy) * invDt, -400, 400);
+        let dAng = tgtRot - cache.prevTgtRot;
+        while (dAng > Math.PI) dAng -= Math.PI * 2;
+        while (dAng < -Math.PI) dAng += Math.PI * 2;
+        const rawTurn = clamp(dAng * invDt, -5, 5);
+        // Smooth EMA (alpha = 0.5) filters 20 Hz quantization jitter
+        cache.emaTgtAx = cache.emaTgtAx * 0.5 + rawAx * 0.5;
+        cache.emaTgtAy = cache.emaTgtAy * 0.5 + rawAy * 0.5;
+        cache.emaTgtTurn = cache.emaTgtTurn * 0.5 + rawTurn * 0.5;
+    } else {
+        cache.emaTgtAx = 0;
+        cache.emaTgtAy = 0;
+        cache.emaTgtTurn = 0;
+    }
+    cache.prevTgtUuid = targetUuid;
+    cache.prevTgtVx = tgtVx;
+    cache.prevTgtVy = tgtVy;
+    cache.prevTgtRot = tgtRot;
+    cache.prevTgtTimeMs = nowMs;
+
+    outSnap.ax = cache.emaTgtAx;
+    outSnap.ay = cache.emaTgtAy;
+    outSnap.turnRateRadPerSec = cache.emaTgtTurn;
+}
+
+/**
+ * Builds the 68-float ego-centric + temporal observation vector in the ship's nose frame.
  * NovaJS angle convention: `theta = 0` points North `(0, -1)`.
  *   forward = `(sin(theta), -cos(theta))` -> `+y_ego`
  *   right   = `(cos(theta),  sin(theta))` -> `+x_ego`
@@ -447,6 +687,8 @@ export function buildDogfightObservation(
     const relX = dx * cosT + dy * sinT;
     const relY = dx * sinT - dy * cosT;
     const invDist = dist > 1e-4 ? 1 / dist : 0;
+    const dirX = dist > 1e-4 ? clamp(relX * invDist, -1, 1) : 0;
+    const dirY = dist > 1e-4 ? clamp(relY * invDist, -1, 1) : 1;
     const dvx = tgt.vx - input.selfVx;
     const dvy = tgt.vy - input.selfVy;
     const relVx = dvx * cosT + dvy * sinT;
@@ -464,8 +706,8 @@ export function buildDogfightObservation(
     const oppRating = Math.max(1, tgt.combatRating);
     const relRating = clamp(Math.log2(selfRating / oppRating) * 0.5, -1, 1);
 
-    outObs[16] = dist > 1e-4 ? clamp(relX * invDist, -1, 1) : 0;
-    outObs[17] = dist > 1e-4 ? clamp(relY * invDist, -1, 1) : 1;
+    outObs[16] = dirX;
+    outObs[17] = dirY;
     outObs[18] = clamp(dist / 1_200, 0, 1.5);
     outObs[19] = clamp(relVx / 400, -1, 1);
     outObs[20] = clamp(relVy / 400, -1, 1);
@@ -508,43 +750,61 @@ export function buildDogfightObservation(
         outObs[31] = 0; outObs[32] = 0; outObs[33] = 0;
     }
 
-    // 5. Top 3 closest incoming hostile projectiles by TCA (34..48 = 3 x 5)
+    // 5. Top 3 closest incoming hostile projectiles (34..48) + exact signed lateral miss & TTI (60..65)
     const writeProj = (slot: number, px: number, py: number, pvx: number, pvy: number, urg: number) => {
         const base = 34 + slot * 5;
         const pdx = wrappedDelta(input.selfX, px);
         const pdy = wrappedDelta(input.selfY, py);
         const pdvx = pvx - input.selfVx;
         const pdvy = pvy - input.selfVy;
-        outObs[base] = clamp((pdx * cosT + pdy * sinT) / 500, -1, 1);
-        outObs[base + 1] = clamp((pdx * sinT - pdy * cosT) / 500, -1, 1);
-        outObs[base + 2] = clamp((pdvx * cosT + pdvy * sinT) / 800, -1, 1);
-        outObs[base + 3] = clamp((pdvx * sinT - pdvy * cosT) / 800, -1, 1);
+        const ex = pdx * cosT + pdy * sinT;
+        const ey = pdx * sinT - pdy * cosT;
+        const evx = pdvx * cosT + pdvy * sinT;
+        const evy = pdvx * sinT - pdvy * cosT;
+        outObs[base] = clamp(ex / 500, -1, 1);
+        outObs[base + 1] = clamp(ey / 500, -1, 1);
+        outObs[base + 2] = clamp(evx / 800, -1, 1);
+        outObs[base + 3] = clamp(evy / 800, -1, 1);
         outObs[base + 4] = clamp(urg, 0, 1);
+
+        if (outObs.length >= DOGFIGHT_OBS_DIM) {
+            const vSq = evx * evx + evy * evy;
+            const tca = vSq > 1e-3 ? clamp(-(ex * evx + ey * evy) / vSq, 0, 1.5) : 1.5;
+            const missX = ex + evx * tca;
+            const mBase = 60 + slot * 2;
+            outObs[mBase] = clamp(missX / 120, -1, 1);
+            outObs[mBase + 1] = clamp(1 - tca / 1.5, 0, 1);
+        }
     };
 
     if (input.projCount >= 1) {
         writeProj(0, input.projX0, input.projY0, input.projVx0, input.projVy0, input.projUrg0);
     } else {
         outObs[34] = 0; outObs[35] = 0; outObs[36] = 0; outObs[37] = 0; outObs[38] = 0;
+        if (outObs.length >= DOGFIGHT_OBS_DIM) { outObs[60] = 0; outObs[61] = 0; }
     }
     if (input.projCount >= 2) {
         writeProj(1, input.projX1, input.projY1, input.projVx1, input.projVy1, input.projUrg1);
     } else {
         outObs[39] = 0; outObs[40] = 0; outObs[41] = 0; outObs[42] = 0; outObs[43] = 0;
+        if (outObs.length >= DOGFIGHT_OBS_DIM) { outObs[62] = 0; outObs[63] = 0; }
     }
     if (input.projCount >= 3) {
         writeProj(2, input.projX2, input.projY2, input.projVx2, input.projVy2, input.projUrg2);
     } else {
         outObs[44] = 0; outObs[45] = 0; outObs[46] = 0; outObs[47] = 0; outObs[48] = 0;
+        if (outObs.length >= DOGFIGHT_OBS_DIM) { outObs[64] = 0; outObs[65] = 0; }
     }
 
     // 6. Mega-System environmental hazards (49..53)
     const distFromOrigin = Math.hypot(input.selfX, input.selfY);
     let starDirX = 0;
     let starDirY = 1;
+    let toStarX = 0;
+    let toStarY = -1;
     if (distFromOrigin > 1e-4) {
-        const toStarX = -input.selfX / distFromOrigin;
-        const toStarY = -input.selfY / distFromOrigin;
+        toStarX = -input.selfX / distFromOrigin;
+        toStarY = -input.selfY / distFromOrigin;
         starDirX = clamp(toStarX * cosT + toStarY * sinT, -1, 1);
         starDirY = clamp(toStarX * sinT - toStarY * cosT, -1, 1);
     }
@@ -558,13 +818,35 @@ export function buildDogfightObservation(
     outObs[52] = perimDanger;
     outObs[53] = headingIntoHazard;
 
+    // 7. v3 Temporal kinematics, opponent firing threat & radial hazard velocity (54..59, 66..67)
+    if (outObs.length >= DOGFIGHT_OBS_DIM) {
+        const axW = tgt.ax ?? 0;
+        const ayW = tgt.ay ?? 0;
+        outObs[54] = clamp((axW * cosT + ayW * sinT) / 250, -1, 1);
+        outObs[55] = clamp((axW * sinT - ayW * cosT) / 250, -1, 1);
+        outObs[56] = clamp((tgt.turnRateRadPerSec ?? 0) / 4.2, -1, 1);
+
+        let oppAimMe = 0;
+        if (dist > 1e-4) {
+            const toSelfUx = -dx * invDist;
+            const toSelfUy = -dy * invDist;
+            const oppFwdX = Math.sin(tgt.rotationRad);
+            const oppFwdY = -Math.cos(tgt.rotationRad);
+            oppAimMe = clamp(oppFwdX * toSelfUx + oppFwdY * toSelfUy, -1, 1);
+        }
+        const oppEstR = Math.max(450, tgt.estWeaponRange ?? 700);
+        outObs[57] = oppAimMe;
+        outObs[58] = clamp(1 - dist / oppEstR, 0, 1);
+        outObs[59] = clamp(-(relVx * dirX + relVy * dirY) / 400, -1, 1);
+
+        const velTowardStar = clamp((input.selfVx * toStarX + input.selfVy * toStarY) * invMaxV, -1, 1);
+        outObs[66] = velTowardStar;
+        outObs[67] = clamp(-velTowardStar * perimDanger, -1, 1);
+    }
+
     return outObs;
 }
 
-/**
- * Applies the 6 continuous/probability outputs from `evalDogfightPolicy` onto
- * a NovaJS ship's `MovementState`.
- */
 export function applyDogfightFlightAction(
     movement: MovementState,
     physics: MovementPhysics,
@@ -620,7 +902,6 @@ export function applyDogfightWeaponAction(
             wState.target = targetUuid;
         }
         if (wData.type === 'BayWeaponData') {
-            // Launch bay fighters whenever engaged within 1,800u
             wState.firing = Boolean(targetUuid && targetDistance <= 1_800);
             continue;
         }
@@ -644,6 +925,14 @@ export interface CachedDogfightActionState {
     lastEvalMs: number;
     actions: Float32Array;
     disengageSignal: number;
+    prevTgtUuid: string;
+    prevTgtVx: number;
+    prevTgtVy: number;
+    prevTgtRot: number;
+    prevTgtTimeMs: number;
+    emaTgtAx: number;
+    emaTgtAy: number;
+    emaTgtTurn: number;
 }
 
 const dogfightCacheByEntity = new WeakMap<object, CachedDogfightActionState>();
@@ -655,6 +944,14 @@ export function getOrCreateDogfightCache(entity: object): CachedDogfightActionSt
             lastEvalMs: -Infinity,
             actions: new Float32Array(DOGFIGHT_ACT_DIM),
             disengageSignal: 0,
+            prevTgtUuid: '',
+            prevTgtVx: 0,
+            prevTgtVy: 0,
+            prevTgtRot: 0,
+            prevTgtTimeMs: -Infinity,
+            emaTgtAx: 0,
+            emaTgtAy: 0,
+            emaTgtTurn: 0,
         };
         dogfightCacheByEntity.set(entity, entry);
     }

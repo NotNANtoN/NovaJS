@@ -582,7 +582,7 @@ export class PersistentRealEcsMinerEnv {
 
         // Threat ship snapshot
         let hasThreat = false;
-        let threatX = 0, threatY = 0, threatRelRating = 0;
+        let threatX = 0, threatY = 0, threatVx = 0, threatVy = 0, threatRelRating = 0;
         if (this.threatUuid && this.isAlive(this.threatUuid)) {
             const tEnt = this.world.entities.get(this.threatUuid)!;
             const tm = tEnt.components.get(MovementStateComponent);
@@ -593,6 +593,8 @@ export class PersistentRealEcsMinerEnv {
                     hasThreat = true;
                     threatX = tm.position.x;
                     threatY = tm.position.y;
+                    threatVx = tm.velocity.x;
+                    threatVy = tm.velocity.y;
                     const selfProf = evaluateShipCombatProfile({
                         shipId: agent.components.get(ShipComponent)?.id,
                         shipData: agent.components.get(ShipDataComponent),
@@ -631,6 +633,7 @@ export class PersistentRealEcsMinerEnv {
         SCRATCH_MINER_IN.primaryReady = primReady;
         SCRATCH_MINER_IN.hasTurret = caps.hasTurret;
         SCRATCH_MINER_IN.primaryRange = caps.primaryRange;
+        SCRATCH_MINER_IN.primaryShotSpeed = caps.primaryShotSpeed;
         SCRATCH_MINER_IN.hasAsteroid = Boolean(ast1Uuid && ast1Mov);
         SCRATCH_MINER_IN.astX = ast1Mov?.position.x ?? 0;
         SCRATCH_MINER_IN.astY = ast1Mov?.position.y ?? 0;
@@ -648,6 +651,8 @@ export class PersistentRealEcsMinerEnv {
         SCRATCH_MINER_IN.hasThreat = hasThreat;
         SCRATCH_MINER_IN.threatX = threatX;
         SCRATCH_MINER_IN.threatY = threatY;
+        SCRATCH_MINER_IN.threatVx = threatVx;
+        SCRATCH_MINER_IN.threatVy = threatVy;
         SCRATCH_MINER_IN.threatRelRating = threatRelRating;
 
         return buildMinerObservation(SCRATCH_MINER_IN, res);

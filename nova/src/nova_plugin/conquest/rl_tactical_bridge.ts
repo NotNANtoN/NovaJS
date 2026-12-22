@@ -378,6 +378,7 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
     }
 
     // Safest valid planet distances
+    let safePlanetId: string | undefined;
     let safePlanetDist = 3_000;
     let sellableAtSafe = 0;
     let harvestPlanetDist = 3_000;
@@ -397,6 +398,7 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
         if (carriedTons <= 0 || sellable > 0) {
             if (sc > bestSafeSc) {
                 bestSafeSc = sc;
+                safePlanetId = planet.id;
                 safePlanetDist = d;
                 sellableAtSafe = sellable;
             }
@@ -476,6 +478,19 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
     obs[35] = carriedTons > sellableAtSafe ? clamp(((carriedTons - sellableAtSafe) * 1_500) / nextCost, 0, 1) : 0;
     obs[36] = systemPlanets.length >= 2 ? clamp(1 - harvestPlanetDist / 3_500, 0, 1) : 0;
     obs[37] = recentDps > 0.5 ? 1 : 0;
+
+    // v3 Trade-ROI, Upgrade-Readiness & Proactive-Haul features (38..43)
+    if (obs.length >= 44) {
+        const sellVal = sellableAtSafe * 1_600;
+        const travelSec = Math.max(3, safePlanetDist / 160);
+        const nearestDanger = safePlanetId ? (tactical.planetDangerMap?.get(safePlanetId) ?? 0) : 0;
+        obs[38] = botState.gatheredCredits >= nextCost ? 1 : 0;
+        obs[39] = (botState.gatheredCredits + Math.max(sellVal, estimatedCargoCredits)) >= nextCost ? 1 : 0;
+        obs[40] = clamp((sellVal / travelSec) / 4_000, 0, 1);
+        obs[41] = clamp(1 - obs[11]!, 0, 1); // richRing proximity/bonus
+        obs[42] = clamp(nearestDanger / Math.max(1, selfRating * 1.5), 0, 1);
+        obs[43] = clamp((obs[6]! - 0.60) / 0.40, 0, 1); // smooth cargo-full haul urgency
+    }
 
     let validMask = 0x7f;
     if (!bestOppUuid) validMask &= ~(1 << MacroModeAction.ATTACK_OPPORTUNITY);
@@ -701,7 +716,7 @@ export function stepRlMinerControl(params: {
 
         // Nearest hostile ship within 1,000u
         let hasThreat = false;
-        let threatX = 0, threatY = 0;
+        let threatX = 0, threatY = 0, threatVx = 0, threatVy = 0;
         let threatRelRating = 0;
         let threatDSq = 1_000 * 1_000;
         const selfRating = Math.max(1, selfProfile?.combatRating ?? 40);
@@ -716,6 +731,8 @@ export function stepRlMinerControl(params: {
                 hasThreat = true;
                 threatX = cand.x;
                 threatY = cand.y;
+                threatVx = cand.vx;
+                threatVy = cand.vy;
                 threatRelRating = clamp(Math.log2(Math.max(1, cand.combatRating) / selfRating) * 0.5, -1, 1);
             }
         }
@@ -742,6 +759,7 @@ export function stepRlMinerControl(params: {
         SCRATCH_MINER_INPUT.primaryReady = primReady;
         SCRATCH_MINER_INPUT.hasTurret = caps.hasTurret;
         SCRATCH_MINER_INPUT.primaryRange = caps.primaryRange;
+        SCRATCH_MINER_INPUT.primaryShotSpeed = caps.primaryShotSpeed;
         SCRATCH_MINER_INPUT.hasAsteroid = Boolean(asteroidUuid && asteroidMov);
         SCRATCH_MINER_INPUT.astX = asteroidMov?.position.x ?? 0;
         SCRATCH_MINER_INPUT.astY = asteroidMov?.position.y ?? 0;
@@ -759,6 +777,8 @@ export function stepRlMinerControl(params: {
         SCRATCH_MINER_INPUT.hasThreat = hasThreat;
         SCRATCH_MINER_INPUT.threatX = threatX;
         SCRATCH_MINER_INPUT.threatY = threatY;
+        SCRATCH_MINER_INPUT.threatVx = threatVx;
+        SCRATCH_MINER_INPUT.threatVy = threatVy;
         SCRATCH_MINER_INPUT.threatRelRating = threatRelRating;
 
         buildMinerObservation(SCRATCH_MINER_INPUT, SCRATCH_MINER_OBS);

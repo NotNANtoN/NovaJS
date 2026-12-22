@@ -77,6 +77,7 @@ import {
 import {
     BayFighterAIPlugin,
     FollowAI,
+    getEffectiveWeaponRange,
     ShootAllWeaponsAI,
 } from '../../nova/src/nova_plugin/npc_fighter_ai';
 import { makeNpc, WanderComponent } from '../../nova/src/nova_plugin/npc_plugin';
@@ -98,16 +99,24 @@ import {
     applyDogfightWeaponAction,
     buildDogfightObservation,
     DOGFIGHT_ACT_DIM,
-    DOGFIGHT_HIDDEN1,
-    DOGFIGHT_HIDDEN2,
     DOGFIGHT_OBS_DIM,
+    DOGFIGHT_RES_H,
+    DOGFIGHT_V2_H1,
+    DOGFIGHT_V2_H2,
+    DOGFIGHT_V2_OBS_DIM,
     DogfightMlpRuntime,
+    DogfightMlpWeightsJson,
     DogfightObsInput,
     DogfightThreatSnapshot,
     evalDogfightPolicy,
     extractShipWeaponCapabilities,
+    getOrCreateDogfightCache,
+    loadDogfightWeights,
     SCRATCH_WEAPON_CAPS,
+    updateDogfightTemporalCache,
 } from '../../nova/src/nova_plugin/conquest/dogfight_mlp';
+import fs from 'node:fs';
+import path from 'node:path';
 import { loadRetailGameDataSync } from './retail_game_data';
 
 const STEP_MS = 50; // 20 Hz
@@ -271,6 +280,7 @@ export class PersistentRealEcsDogfightEnv {
     private missedShotsThisStep = 0;
     private forceRetailOnly = false;
     private forceOpponentKind: OpponentKind | null = null;
+    private forceLeagueSlot = -1;
 
     constructor(
         seed: number,
@@ -278,7 +288,7 @@ export class PersistentRealEcsDogfightEnv {
         retailData: GameDataInterface,
         synthData: GameDataInterface,
         hasRetail: boolean,
-        options?: { forceRetailOnly?: boolean; forceOpponentKind?: OpponentKind },
+        options?: { forceRetailOnly?: boolean; forceOpponentKind?: OpponentKind; forceLeagueSlot?: number },
     ) {
         this.rng = mulberry32(seed);
         this.stage = stage;
@@ -288,6 +298,7 @@ export class PersistentRealEcsDogfightEnv {
         this.gameData = hasRetail ? retailData : synthData;
         this.forceRetailOnly = Boolean(options?.forceRetailOnly);
         this.forceOpponentKind = options?.forceOpponentKind ?? null;
+        this.forceLeagueSlot = options?.forceLeagueSlot ?? -1;
 
         this.world = new World('rl-real-ecs-dogfight');
         this.world.resources.set(GameDataResource, this.gameData);
@@ -532,7 +543,11 @@ export class PersistentRealEcsDogfightEnv {
             if (this.forceOpponentKind) {
                 kind = this.forceOpponentKind;
                 if (kind === 'league' && leagueCount > 0) {
-                    slot = Math.floor(this.rng() * leagueCount);
+                    if (this.forceLeagueSlot >= 0 && leaguePolicies[this.forceLeagueSlot]) {
+                        slot = this.forceLeagueSlot;
+                    } else {
+                        slot = Math.floor(this.rng() * leagueCount);
+                    }
                 } else if (kind === 'league') {
                     kind = 'heuristic';
                 }
@@ -608,6 +623,7 @@ export class PersistentRealEcsDogfightEnv {
         out.armorRatio = aRatio;
         out.hpRatio = maxHp > 0 ? curHp / maxHp : 0;
         out.combatRating = prof.combatRating;
+        out.estWeaponRange = getEffectiveWeaponRange(ent.components.get(WeaponsStateComponent), this.gameData) ?? 700;
         return true;
     }
 
@@ -650,6 +666,16 @@ export class PersistentRealEcsDogfightEnv {
             out.fill(0);
             return out;
         }
+        const cache = getOrCreateDogfightCache(selfEnt);
+        updateDogfightTemporalCache(
+            cache,
+            best1,
+            SCRATCH_OBS_IN.primaryTarget.vx,
+            SCRATCH_OBS_IN.primaryTarget.vy,
+            SCRATCH_OBS_IN.primaryTarget.rotationRad,
+            this.nowMs,
+            SCRATCH_OBS_IN.primaryTarget,
+        );
         selfEnt.components.set(TargetComponent, { target: best1 });
 
         if (best2 && this.buildSnapshotInto(best2, SCRATCH_SECOND)) {
@@ -968,24 +994,76 @@ function decodeLeagueWeights(buf: Float32Array): DogfightMlpRuntime {
         off += len;
         return arr;
     };
-    const w1 = take(DOGFIGHT_HIDDEN1 * DOGFIGHT_OBS_DIM);
-    const b1 = take(DOGFIGHT_HIDDEN1);
-    const w2 = take(DOGFIGHT_HIDDEN2 * DOGFIGHT_HIDDEN1);
-    const b2 = take(DOGFIGHT_HIDDEN2);
-    const w3 = take(DOGFIGHT_ACT_DIM * DOGFIGHT_HIDDEN2);
+    const v3Count =
+        DOGFIGHT_RES_H * DOGFIGHT_OBS_DIM + DOGFIGHT_RES_H
+        + DOGFIGHT_RES_H * DOGFIGHT_RES_H + DOGFIGHT_RES_H
+        + DOGFIGHT_RES_H * DOGFIGHT_RES_H + DOGFIGHT_RES_H
+        + DOGFIGHT_ACT_DIM * DOGFIGHT_RES_H + DOGFIGHT_ACT_DIM
+        + DOGFIGHT_ACT_DIM * DOGFIGHT_OBS_DIM;
+
+    if (buf.length === v3Count) {
+        const w1 = take(DOGFIGHT_RES_H * DOGFIGHT_OBS_DIM);
+        const b1 = take(DOGFIGHT_RES_H);
+        const w2 = take(DOGFIGHT_RES_H * DOGFIGHT_RES_H);
+        const b2 = take(DOGFIGHT_RES_H);
+        const w3 = take(DOGFIGHT_RES_H * DOGFIGHT_RES_H);
+        const b3 = take(DOGFIGHT_RES_H);
+        const w4 = take(DOGFIGHT_ACT_DIM * DOGFIGHT_RES_H);
+        const b4 = take(DOGFIGHT_ACT_DIM);
+        const wSkip = take(DOGFIGHT_ACT_DIM * DOGFIGHT_OBS_DIM);
+        return {
+            version: 3,
+            arch: 'res_silu_rmsnorm',
+            trained: true,
+            obsDim: DOGFIGHT_OBS_DIM,
+            h1: DOGFIGHT_RES_H,
+            h2: DOGFIGHT_RES_H,
+            actDim: DOGFIGHT_ACT_DIM,
+            w1, b1, w2, b2, w3, b3, w4, b4, wSkip,
+        };
+    }
+
+    const w1 = take(DOGFIGHT_V2_H1 * DOGFIGHT_V2_OBS_DIM);
+    const b1 = take(DOGFIGHT_V2_H1);
+    const w2 = take(DOGFIGHT_V2_H2 * DOGFIGHT_V2_H1);
+    const b2 = take(DOGFIGHT_V2_H2);
+    const w3 = take(DOGFIGHT_ACT_DIM * DOGFIGHT_V2_H2);
     const b3 = take(DOGFIGHT_ACT_DIM);
     return {
+        version: 2,
+        arch: 'mlp_tanh',
         trained: true,
-        obsDim: DOGFIGHT_OBS_DIM,
-        h1: DOGFIGHT_HIDDEN1,
-        h2: DOGFIGHT_HIDDEN2,
+        obsDim: DOGFIGHT_V2_OBS_DIM,
+        h1: DOGFIGHT_V2_H1,
+        h2: DOGFIGHT_V2_H2,
         actDim: DOGFIGHT_ACT_DIM,
         w1, b1, w2, b2, w3, b3,
     };
 }
 
+// Pre-seed League Slot 0 with the immutable v2 champion weights (or fallback to current committed weights)
+// so v3 trains directly to beat v2 alongside #33 FollowAI and AceKiter!
+function preloadChampionIntoSlot0(): void {
+    try {
+        const v2Snap = path.join(process.cwd(), 'tools/rl_dogfight/checkpoints/v2_champion_dogfight.json');
+        const fallback = path.join(process.cwd(), 'nova/src/nova_plugin/conquest/dogfight_mlp_weights.json');
+        const p = fs.existsSync(v2Snap) ? v2Snap : fallback;
+        if (fs.existsSync(p)) {
+            const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as DogfightMlpWeightsJson;
+            const loaded = loadDogfightWeights(raw);
+            if (loaded) {
+                leaguePolicies[0] = loaded;
+                if (leagueCount < 1) leagueCount = 1;
+            }
+        }
+    } catch {
+        // Ignore
+    }
+}
+
 // Binary stdin/stdout worker loop
 if (process.argv.includes('--worker')) {
+    preloadChampionIntoSlot0();
     const retailLoaded = loadRetailGameDataSync();
     const synthData = buildConquestSimGameData();
     let envs: PersistentRealEcsDogfightEnv[] = [];
@@ -1009,6 +1087,7 @@ if (process.argv.includes('--worker')) {
             const forceRetail = (flags & 1) !== 0;
             const forceHeur = (flags & 2) !== 0;
             const forceKiter = (flags & 4) !== 0;
+            const forceChamp = (flags & 8) !== 0;
             envs = [];
             const obsAll = new Float32Array(numEnvs * DOGFIGHT_OBS_DIM);
             for (let i = 0; i < numEnvs; i++) {
@@ -1020,7 +1099,8 @@ if (process.argv.includes('--worker')) {
                     retailLoaded.isRetail,
                     {
                         forceRetailOnly: forceRetail,
-                        forceOpponentKind: forceHeur ? 'heuristic' : (forceKiter ? 'kiter' : undefined),
+                        forceOpponentKind: forceHeur ? 'heuristic' : (forceKiter ? 'kiter' : (forceChamp ? 'league' : undefined)),
+                        forceLeagueSlot: forceChamp ? 0 : -1,
                     },
                 );
                 envs.push(env);

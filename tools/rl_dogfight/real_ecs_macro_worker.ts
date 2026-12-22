@@ -283,6 +283,27 @@ async function runOneMatch(
         }
     }
 
+    const deathCounts = new Map<string, number>();
+    const killCounts = new Map<string, number>();
+    sim.world.addSystem(new System({
+        name: 'MacroWorkerDeathTracker',
+        events: [DeathEvent],
+        args: [UUID, Optional(ShipComponent), Optional(ConquestBotComponent), Optional(LastAttackerComponent)] as const,
+        step(_uid, ship, bot, lastAttacker) {
+            if (!ship) return;
+            if (bot) {
+                deathCounts.set(bot.botId, (deathCounts.get(bot.botId) ?? 0) + 1);
+            }
+            if (lastAttacker) {
+                const killerEnt = sim.world.entities.get(lastAttacker);
+                const killerBot = killerEnt?.components.get(ConquestBotComponent);
+                if (killerBot) {
+                    killCounts.set(killerBot.botId, (killCounts.get(killerBot.botId) ?? 0) + 1);
+                }
+            }
+        },
+    }));
+
     const computeBotWorth = (botId: string): { worth: number; tier: number; outfits: number; deaths: number; kills: number } => {
         const rb = sim.matchController.getRosterBot(botId);
         if (!rb) return { worth: 0, tier: 0, outfits: 0, deaths: 0, kills: 0 };
@@ -305,8 +326,8 @@ async function runOneMatch(
             worth,
             tier: rb.tier,
             outfits: outfitCount,
-            deaths: rb.deaths ?? 0,
-            kills: rb.kills ?? 0,
+            deaths: deathCounts.get(botId) ?? (rb.deaths ?? 0),
+            kills: killCounts.get(botId) ?? (rb.kills ?? 0),
         };
     };
 
@@ -328,17 +349,23 @@ async function runOneMatch(
                     const dOutfits = Math.max(0, snap.outfits - tr.lastOutfits);
                     const dDeaths = Math.max(0, snap.deaths - tr.lastDeaths);
                     const dKills = Math.max(0, snap.kills - tr.lastKills);
-                    // Bridge the 5-10s flight delay when choosing HAUL_DOCK with ready cargo/upgrade!
+                    // Bridge the 5-10s flight delay when choosing HAUL_DOCK with ready cargo/upgrade,
+                    // and gently discourage mining in place with a completely full hold or unspent upgrade!
                     let haulProgress = 0;
+                    const readyToCashIn = prev.obs[6]! >= 0.72 || prev.obs[8]! >= 0.98 || prev.obs[9]! >= 0.98 || (prev.obs[38]! > 0.5 && prev.obs[14]! < 0.45);
                     if (prev.act === MacroModeAction.HAUL_DOCK) {
                         const prevSafeDist = prev.obs[14]!;
                         const curSafeDist = obs[14]!;
-                        const readyToCashIn = prev.obs[6]! >= 0.65 || prev.obs[8]! >= 0.98 || prev.obs[9]! >= 0.98;
                         if (readyToCashIn && curSafeDist < prevSafeDist) {
-                            haulProgress = Math.min(0.06, (prevSafeDist - curSafeDist) * 0.45);
+                            haulProgress = Math.min(0.08, (prevSafeDist - curSafeDist) * 0.55);
                         }
+                    } else if (
+                        (prev.act === MacroModeAction.MINE_SAFE || prev.act === MacroModeAction.MINE_RICH)
+                        && prev.obs[6]! >= 0.92
+                    ) {
+                        haulProgress = -0.04; // full cargo hold -> go sell!
                     }
-                    prev.rew += dWorth + dTier * 1.5 + dOutfits * 0.25 + dKills * 0.55 - dDeaths * 2.5 + haulProgress;
+                    prev.rew += dWorth + dTier * 1.5 + dOutfits * 0.28 + dKills * 0.65 - dDeaths * 2.5 + haulProgress;
                     if (dDeaths > 0) {
                         prev.done = 1;
                         // If died within 14s of undocking, penalize that Head B undock decision!
@@ -492,10 +519,10 @@ async function runOneMatch(
         const w = rb.gatheredCredits + hullCumulativeCost(rb.tier) + oc * 24_000;
         if (rlSet.has(rb.botId)) {
             rlN++; rlTier += rb.tier; if (rb.tier > rlMaxT) rlMaxT = rb.tier;
-            rlWorth += w; rlOutfits += oc; rlKills += rb.kills ?? 0; rlDeaths += rb.deaths ?? 0;
+            rlWorth += w; rlOutfits += oc; rlKills += killCounts.get(rb.botId) ?? (rb.kills ?? 0); rlDeaths += deathCounts.get(rb.botId) ?? (rb.deaths ?? 0);
         } else {
             hN++; hTier += rb.tier; if (rb.tier > hMaxT) hMaxT = rb.tier;
-            hWorth += w; hOutfits += oc; hKills += rb.kills ?? 0; hDeaths += rb.deaths ?? 0;
+            hWorth += w; hOutfits += oc; hKills += killCounts.get(rb.botId) ?? (rb.kills ?? 0); hDeaths += deathCounts.get(rb.botId) ?? (rb.deaths ?? 0);
         }
     }
 
@@ -526,7 +553,11 @@ async function runOneMatch(
     };
 }
 
-// Needed by computeBotWorth above
+import { DeathEvent, LastAttackerComponent } from '../../nova/src/nova_plugin/death_plugin';
+import { System } from 'nova_ecs/system';
+import { Optional } from 'nova_ecs/optional';
+import { UUID } from 'nova_ecs/arg_types';
+import { ShipComponent } from '../../nova/src/nova_plugin/ship_plugin';
 import { ConquestBotComponent } from '../../nova/src/nova_plugin/conquest_config';
 
 if (process.argv.includes('--worker')) {

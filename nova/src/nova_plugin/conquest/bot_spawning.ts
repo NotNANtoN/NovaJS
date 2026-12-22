@@ -772,6 +772,10 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                 SCRATCH_DOCK_OBS[7] = hostileMovingAway;
                 SCRATCH_DOCK_OBS[8] = Math.min(1, docked.botState.tier / 7);
                 SCRATCH_DOCK_OBS[9] = docked.startHealthRatio < 0.72 ? 1 : 0;
+                if (SCRATCH_DOCK_OBS.length >= 12) {
+                    SCRATCH_DOCK_OBS[10] = hostileMovingAway > 0.5 ? -0.5 : (maxHostileRating > 0 ? 0.5 : 0);
+                    SCRATCH_DOCK_OBS[11] = Math.max(0, Math.min(1, 1 - (time.time % 180_000) / 180_000));
+                }
                 const prob = evalDockUndockPolicy(SCRATCH_DOCK_OBS, undefined, rosterBot.botId);
                 return prob >= 0.5;
             }

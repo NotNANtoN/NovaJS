@@ -1,5 +1,22 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { MockGameData } from 'novadatainterface/MockGameData';
 import { createHeadlessConquestSim } from '../../nova/src/nova_plugin/conquest_sim_harness';
+import {
+    DogfightMlpWeightsJson,
+    loadDogfightWeights,
+    setDogfightWeights,
+} from '../../nova/src/nova_plugin/conquest/dogfight_mlp';
+import {
+    loadMacroPolicyWeights,
+    MacroPolicyWeightsJson,
+    setMacroPolicyWeights,
+} from '../../nova/src/nova_plugin/conquest/macro_policy_mlp';
+import {
+    loadMinerWeights,
+    MinerMlpWeightsJson,
+    setMinerWeights,
+} from '../../nova/src/nova_plugin/conquest/miner_mlp';
 import {
     clearBotIdAiBackendOverrides,
     setBotIdAiBackendOverride,
@@ -44,7 +61,7 @@ function hullCumulativeCost(tier: number): number {
     return total;
 }
 
-async function runHeadToHead(numMatches = 4, durationSec = 180, useRetail = false): Promise<void> {
+async function runHeadToHead(numMatches = 4, durationSec = 180, useRetail = false, allRl = false): Promise<void> {
     const rl = emptyStats();
     const heur = emptyStats();
     const retailLoaded = useRetail ? loadRetailGameDataSync() : undefined;
@@ -63,11 +80,11 @@ async function runHeadToHead(numMatches = 4, durationSec = 180, useRetail = fals
             ...(retailLoaded?.isRetail ? { gameData: retailLoaded.gameData as MockGameData } : {}),
         });
 
-        // Dynamically split the real roster 50/50 (alternating RL vs Heuristic, swapped each match)
+        // Dynamically split the real roster 50/50 (or 100% RL when allRl=true)
         const initialRoster = sim.matchController.getRoster();
         for (let i = 0; i < initialRoster.length; i++) {
             const botId = initialRoster[i]!.botId;
-            const isRl = swap ? (i % 2 === 1) : (i % 2 === 0);
+            const isRl = allRl ? true : (swap ? (i % 2 === 1) : (i % 2 === 0));
             setBotIdAiBackendOverride(botId, isRl ? 'rl' : 'heuristic');
             if (isRl) rlSet.add(botId);
         }
@@ -132,10 +149,29 @@ async function runHeadToHead(numMatches = 4, durationSec = 180, useRetail = fals
     };
 
     const label = retailLoaded?.isRetail ? 'REAL RETAIL EV NOVA' : 'SYNTHETIC ARENA';
-    console.log(`\n=== FULL REAL NOVAJS ECS FFA_MEGA HEAD-TO-HEAD [${label}] (${numMatches} matches x ${durationSec}s, 8 RL vs 8 Heuristic) ===`);
+    const splitLabel = allRl ? '16 RL ALL-RL SELF-PLAY' : '8 RL vs 8 Heuristic';
+    console.log(`\n=== FULL REAL NOVAJS ECS FFA_MEGA HEAD-TO-HEAD [${label}] (${numMatches} matches x ${durationSec}s, ${splitLabel}) ===`);
     fmt('RL AGENT ', rl);
-    fmt('HEURISTIC', heur);
+    if (!allRl) fmt('HEURISTIC', heur);
 }
 
 const useRetailFlag = process.argv.includes('--retail');
-await runHeadToHead(4, 180, useRetailFlag);
+const allRlFlag = process.argv.includes('--all-rl');
+const useV2Baseline = process.argv.includes('--v2-baseline');
+const matchesArgIdx = process.argv.indexOf('--matches');
+const numMatchesArg = matchesArgIdx >= 0 ? Math.max(1, Number(process.argv[matchesArgIdx + 1]) || 4) : 4;
+const durArgIdx = process.argv.indexOf('--duration');
+const durationArg = durArgIdx >= 0 ? Math.max(30, Number(process.argv[durArgIdx + 1]) || 180) : 180;
+
+if (useV2Baseline) {
+    const ckptDir = path.join(process.cwd(), 'tools/rl_dogfight/checkpoints');
+    const dw = loadDogfightWeights(JSON.parse(fs.readFileSync(path.join(ckptDir, 'v2_champion_dogfight.json'), 'utf8')) as DogfightMlpWeightsJson);
+    const mw = loadMinerWeights(JSON.parse(fs.readFileSync(path.join(ckptDir, 'v2_champion_miner.json'), 'utf8')) as MinerMlpWeightsJson);
+    const pw = loadMacroPolicyWeights(JSON.parse(fs.readFileSync(path.join(ckptDir, 'v2_champion_macro.json'), 'utf8')) as MacroPolicyWeightsJson);
+    if (dw) setDogfightWeights(dw);
+    if (mw) setMinerWeights(mw);
+    if (pw) setMacroPolicyWeights(pw);
+    console.log('[eval_full_ffa_mega_ecs] Loaded frozen v2 champion weights for apples-to-apples baseline!');
+}
+
+await runHeadToHead(numMatchesArg, durationArg, useRetailFlag, allRlFlag);
