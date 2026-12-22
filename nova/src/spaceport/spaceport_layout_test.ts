@@ -163,5 +163,31 @@ describe('spaceportButtonColumn', () => {
         expect(isSpaceportServiceAvailable('tradeCenter', inhabitedPlanet, { gameMode: 'conquest' }, true)).toBeFalse();
         expect(isSpaceportServiceAvailable('tradeCenter', inhabitedPlanet, { gameMode: 'story' }, true)).toBeTrue();
         expect(isSpaceportServiceAvailable('tradeCenter', inhabitedPlanet, { gameMode: 'story' }, false)).toBeFalse();
+
+        // FFA & Conquest split Outfitter into dedicated Weapons and Upgrades buttons, keeping Bar open on inhabited ports.
+        expect(isSpaceportServiceAvailable('outfitter', inhabitedPlanet, { gameMode: 'ffa' }, false)).toBeFalse();
+        expect(isSpaceportServiceAvailable('weapons', inhabitedPlanet, { gameMode: 'ffa' }, false)).toBeTrue();
+        expect(isSpaceportServiceAvailable('upgrades', inhabitedPlanet, { gameMode: 'ffa' }, false)).toBeTrue();
+        expect(isSpaceportServiceAvailable('bar', inhabitedPlanet, { gameMode: 'ffa' }, false)).toBeTrue();
+        expect(isSpaceportServiceAvailable('missionBBS', inhabitedPlanet, { gameMode: 'ffa' }, false)).toBeFalse();
+
+        // Story retains monolithic Outfitter and hides split Weapons/Upgrades buttons.
+        expect(isSpaceportServiceAvailable('weapons', inhabitedPlanet, { gameMode: 'story' }, false)).toBeFalse();
+        expect(isSpaceportServiceAvailable('upgrades', inhabitedPlanet, { gameMode: 'story' }, false)).toBeFalse();
+
+        const {
+            classifyWeaponSubcategory,
+            classifyUpgradeSubcategory,
+        } = await import('./availability');
+        expect(classifyWeaponSubcategory({ id: 'nova:128', name: 'Light Blaster', techLevel: 1, availabilityNCB: '' })).toBe('blasters');
+        expect(classifyWeaponSubcategory({ id: 'nova:134', name: 'IR Missile Launcher', techLevel: 1, availabilityNCB: '' })).toBe('missiles');
+        expect(classifyWeaponSubcategory({ id: 'nova:131', name: 'Light Blaster Turret', techLevel: 1, availabilityNCB: '' })).toBe('turrets');
+        expect(classifyWeaponSubcategory({ id: 'nova:157', name: 'Viper Bay', techLevel: 1, availabilityNCB: '' })).toBe('bays');
+        expect(classifyWeaponSubcategory({ id: 'nova:270', name: 'Asteroid Mining Laser', techLevel: 1, availabilityNCB: '' })).toBe('mining');
+
+        expect(classifyUpgradeSubcategory({ id: 'conquest:shield_overcharger', name: 'Aegis Shield Matrix', techLevel: 1, availabilityNCB: '' })).toBe('defenses');
+        expect(classifyUpgradeSubcategory({ id: 'conquest:hyperthrusters', name: 'Overdrive Thruster Pack', techLevel: 1, availabilityNCB: '' })).toBe('systems');
+        expect(classifyUpgradeSubcategory({ id: 'conquest:mining_tractor', name: 'Magnetic Ore Attractor', techLevel: 1, availabilityNCB: '' })).toBe('mining');
+        expect(classifyUpgradeSubcategory({ id: 'conquest:vellos_dart_license', name: 'Vell-os T3 Attunement (Dart)', techLevel: 1, availabilityNCB: '' })).toBe('licenses');
     });
 });

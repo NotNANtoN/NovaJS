@@ -18,6 +18,7 @@ import {
     summarizeSnapshot,
 } from '../nova_plugin/player_data_projection';
 import { normalizeRealmMode } from '../nova_plugin/realm';
+import { PlanetBarChatStore } from './planet_bar_chat';
 import { recordServerLog, redactPilotToken, redactSensitiveTokens } from './server_log_buffer';
 
 export const IMMUTABLE_ASSET_CACHE =
@@ -146,6 +147,7 @@ interface CachedCompressedAsset {
 // This is a helper class used by `setupRoutes`
 class GameDataServer {
     private readonly losslessWebP = new LosslessWebPCache();
+    private readonly barChat = new PlanetBarChatStore();
     private readonly compressedFileCache = new Map<string, Promise<CachedCompressedAsset>>();
     private readonly compressedFileMtime = new Map<string, number>();
     private preloadedBuffers?: Promise<{ json: Buffer; gzip: Buffer; br: Buffer; etag: string }>;
@@ -533,6 +535,79 @@ class GameDataServer {
                     console.error('Failed to get pilot directory', error);
                     res.status(500).send('Failed to get pilot directory');
                 }
+            });
+            this.app.get('/api/bar/chat', async (req, res) => {
+                const rawPlanetId = typeof req.query.planetId === 'string'
+                    ? req.query.planetId.trim()
+                    : '';
+                if (!rawPlanetId || rawPlanetId.length > 64) {
+                    res.status(400).send('Missing or invalid planetId');
+                    return;
+                }
+                const gameMode = normalizeRealmMode(
+                    typeof req.query.gameMode === 'string' ? req.query.gameMode : undefined,
+                );
+                const headerToken = req.header('X-Nova-Player-Token')?.trim();
+                if (headerToken) {
+                    const stored = await this.playerStore!.get(headerToken);
+                    if (stored) {
+                        const snapshot = this.barChat.heartbeat(gameMode, rawPlanetId, {
+                            pilotId: publicPilotId(headerToken),
+                            pilotName: stored.pilotName,
+                            shipId: stored.shipId,
+                        });
+                        res.json(snapshot);
+                        return;
+                    }
+                }
+                res.json(this.barChat.snapshot(gameMode, rawPlanetId));
+            });
+            this.app.post('/api/bar/chat', async (req, res) => {
+                const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+                const planetId = typeof req.body?.planetId === 'string' ? req.body.planetId.trim() : '';
+                if (!token) {
+                    res.status(401).send('Missing player token');
+                    return;
+                }
+                if (!planetId || planetId.length > 64) {
+                    res.status(400).send('Missing or invalid planetId');
+                    return;
+                }
+                const stored = await this.playerStore!.get(token);
+                if (!stored) {
+                    res.status(401).send('Unknown pilot session');
+                    return;
+                }
+                const gameMode = normalizeRealmMode(req.body?.gameMode ?? stored.gameMode);
+                const result = this.barChat.postMessage(
+                    gameMode,
+                    planetId,
+                    {
+                        pilotId: publicPilotId(token),
+                        pilotName: stored.pilotName,
+                        shipId: stored.shipId,
+                    },
+                    req.body?.text,
+                );
+                if (!result.ok) {
+                    res.status(result.status).send(result.error);
+                    return;
+                }
+                res.json({
+                    message: result.message,
+                    snapshot: result.snapshot,
+                });
+            });
+            this.app.post('/api/bar/leave', (req, res) => {
+                const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+                const planetId = typeof req.body?.planetId === 'string' ? req.body.planetId.trim() : '';
+                if (!token || !planetId || planetId.length > 64) {
+                    res.status(204).end();
+                    return;
+                }
+                const gameMode = normalizeRealmMode(req.body?.gameMode);
+                this.barChat.leave(gameMode, planetId, publicPilotId(token));
+                res.status(204).end();
             });
         }
         // Registered before the index.html catch-all so a disabled menu 404s.

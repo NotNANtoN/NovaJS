@@ -59,11 +59,12 @@ import {
 import { cloneValue } from 'nova_ecs/patch';
 import { Button } from './button';
 import {
+    ARENA_SPACEPORT_SERVICE_COLUMNS,
     SERVICE_COLUMN,
     SERVICE_FLAG,
+    SPACEPORT_ALL_SERVICES,
     SPACEPORT_LAYOUT,
     SPACEPORT_SERVICE_COLUMNS,
-    SPACEPORT_SERVICES,
     spaceportButtonColumn,
     SpaceportButtonColumn,
     SpaceportService,
@@ -88,6 +89,7 @@ import {
 import { NcbRuntime } from '../nova_plugin/ncb_runtime';
 import {
     hasSpaceportService,
+    OutfitterShopSection,
     resolveSpaceportPlanetData,
 } from './availability';
 
@@ -129,6 +131,26 @@ export function isSpaceportServiceAvailable(
             return false;
         }
         return tradeCenterAvailable;
+    }
+    if (service === 'outfitter') {
+        if (isArenaMode(playerState)) {
+            return false;
+        }
+        return hasSpaceportService(data, SERVICE_FLAG.outfitter);
+    }
+    if (service === 'weapons' || service === 'upgrades') {
+        if (!isArenaMode(playerState)) {
+            return false;
+        }
+        return hasSpaceportService(data, SERVICE_FLAG[service])
+            || Boolean(data.inhabited);
+    }
+    if (service === 'bar') {
+        if (isArenaMode(playerState)) {
+            return hasSpaceportService(data, SERVICE_FLAG.bar)
+                || Boolean(data.inhabited);
+        }
+        return hasSpaceportService(data, SERVICE_FLAG.bar);
     }
     if (service === 'recharge') {
         return refuelsOnLanding(data);
@@ -229,6 +251,12 @@ export class Spaceport extends Menu<Entity> {
             outfitter: new Button(
                 gameData, "Outfitter", SPACEPORT_LAYOUT.buttons.right.width,
                 buttonSlot('right', 1)),
+            weapons: new Button(
+                gameData, "Weapons", SPACEPORT_LAYOUT.buttons.right.width,
+                buttonSlot('right', 1)),
+            upgrades: new Button(
+                gameData, "Upgrades", SPACEPORT_LAYOUT.buttons.left.width,
+                buttonSlot('left', 1)),
             shipyard: new Button(
                 gameData, "Shipyard", SPACEPORT_LAYOUT.buttons.right.width,
                 buttonSlot('right', 0)),
@@ -255,6 +283,8 @@ export class Spaceport extends Menu<Entity> {
         this.serviceButtons = {
             shipyard: buttons.shipyard,
             outfitter: buttons.outfitter,
+            weapons: buttons.weapons,
+            upgrades: buttons.upgrades,
             tradeCenter: buttons.tradeCenter,
             bar: buttons.bar,
             missionBBS: buttons.missionBBS,
@@ -265,17 +295,22 @@ export class Spaceport extends Menu<Entity> {
         buttons.leave.click.subscribe(this.done.bind(this));
 
         this.outfitter = new Outfitter(gameData, controlEvents);
-        const showOutfitter = async () => {
+        const showOutfitterSection = async (section: OutfitterShopSection) => {
             if (this.combatBusy) return;
-            if (!this.data || !hasSpaceportService(this.data, "outfitter")) {
+            const playerState = this.input.components.get(PlayerStateComponent);
+            const arena = isArenaMode(playerState);
+            const hasAccess = this.data
+                && (hasSpaceportService(this.data, "outfitter")
+                    || (arena && Boolean(this.data.inhabited)));
+            if (!hasAccess) {
                 return;
             }
             this.controls.unbind();
+            this.outfitter.setShopSection(section);
             await this.presentServiceMissionOffers(
                 MissionOfferLocation.Outfit, this.outfitter.container);
             this.setActiveDialog(this.outfitter.container);
             const outfits = this.input.components.get(OutfitsStateComponent) ?? new Map();
-            const playerState = this.input.components.get(PlayerStateComponent);
             const previousShipId = playerState?.shipId
                 ?? this.input.components.get(ShipComponent)?.id
                 ?? this.input.components.get(ShipDataComponent)?.id;
@@ -300,7 +335,7 @@ export class Spaceport extends Menu<Entity> {
                 await rebuildShipOutfitComponents(this.input, newOutfits, gameData);
                 this.reconcileRepairAfterOutfitter(previousShipId);
             } catch (error) {
-                reportDialogFailure('outfitter', error);
+                reportDialogFailure(section === 'full' ? 'outfitter' : section, error);
             } finally {
                 this.outfitter.onUpdateOutfits = undefined;
                 this.setActiveDialog();
@@ -308,7 +343,12 @@ export class Spaceport extends Menu<Entity> {
                 this.onUpdateShip?.(this.input);
             }
         };
-        buttons.outfitter.click.subscribe(showOutfitter);
+        const showOutfitter = () => showOutfitterSection(
+            isArenaMode(this.input?.components.get(PlayerStateComponent)) ? 'weapons' : 'full',
+        );
+        buttons.outfitter.click.subscribe(() => void showOutfitterSection('full'));
+        buttons.weapons.click.subscribe(() => void showOutfitterSection('weapons'));
+        buttons.upgrades.click.subscribe(() => void showOutfitterSection('upgrades'));
 
         this.shipyard = new Shipyard(gameData, controlEvents);
 
@@ -446,7 +486,11 @@ export class Spaceport extends Menu<Entity> {
         };
         const showBar = async () => {
             if (this.combatBusy) return;
-            if (!this.data || !hasSpaceportService(this.data, "bar")) {
+            const playerState = this.input?.components.get(PlayerStateComponent);
+            const barAvailable = this.data
+                && (hasSpaceportService(this.data, "bar")
+                    || (isArenaMode(playerState) && Boolean(this.data.inhabited)));
+            if (!barAvailable) {
                 return;
             }
             this.controls.unbind();
@@ -534,7 +578,7 @@ export class Spaceport extends Menu<Entity> {
             return;
         }
         const playerState = this.input?.components.get(PlayerStateComponent);
-        const available = SPACEPORT_SERVICES.filter(service =>
+        const available = SPACEPORT_ALL_SERVICES.filter(service =>
             isSpaceportServiceAvailable(
                 service,
                 data,
@@ -542,16 +586,19 @@ export class Spaceport extends Menu<Entity> {
                 this.tradeCenterAvailable,
             ));
         const availableSet = new Set(available);
+        const stripOrder = isArenaMode(playerState)
+            ? ARENA_SPACEPORT_SERVICE_COLUMNS
+            : SPACEPORT_SERVICE_COLUMNS;
         const columns = {
             left: spaceportButtonColumn<SpaceportService>(
-                SPACEPORT_SERVICE_COLUMNS.left.filter(
+                stripOrder.left.filter(
                     service => availableSet.has(service))),
             right: spaceportButtonColumn<SpaceportService>(
-                SPACEPORT_SERVICE_COLUMNS.right.filter(
+                stripOrder.right.filter(
                     service => availableSet.has(service))),
         };
         this.updateRechargeState();
-        for (const service of SPACEPORT_SERVICES) {
+        for (const service of SPACEPORT_ALL_SERVICES) {
             const column = SERVICE_COLUMN[service];
             const y = columns[column].get(service);
             buttons[service].container.visible = y !== undefined;
@@ -1098,6 +1145,7 @@ export class Spaceport extends Menu<Entity> {
 
     cancelLandingPresentation(): void {
         this.stopLandedRepairTicker();
+        this.bar.destroy();
         this.landedRepairOpenedAt = undefined;
         this.pendingAutoSellReport = undefined;
         this.pendingContractCompletions = undefined;
@@ -1121,6 +1169,9 @@ export class Spaceport extends Menu<Entity> {
         // Everything below (auto-recharge, concourse offers, service buttons)
         // reads this.input; Menu.show() would only set it at the very end.
         this.setInput(input);
+        if (this.data) {
+            this.updateServiceButtons(this.data);
+        }
         this.container.visible = true;
 
         try {
