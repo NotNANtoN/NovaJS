@@ -840,12 +840,15 @@ export class ConquestMatchController {
     /**
      * Advances gradual repair at `LANDED_REPAIR_RATE_PER_SEC` (0.25/s) and
      * elapsed dwell (`dockedElapsedMs`) for all docked roster bots in
-     * `systemId` using local room `dtSeconds`, returning those ready to undock
-     * (`dockedElapsedMs >= CONQUEST_BOT_MIN_DOCK_MS` AND >= 98% shield & armor).
+     * `systemId` using local room `dtSeconds`, returning those ready to undock.
+     * By default, undocks once `dockedElapsedMs >= CONQUEST_BOT_MIN_DOCK_MS`
+     * AND >= 98% shield & armor; an optional `shouldUndock` predicate lets RL
+     * bots trade off further healing & waiting for campers to leave vs. time.
      */
     stepDockedBotRepairs(
         systemId: string,
         dtSeconds: number,
+        shouldUndock?: (bot: ConquestRosterBot) => boolean,
     ): ConquestRosterBot[] {
         const ready: ConquestRosterBot[] = [];
         const cleanDt = Number.isFinite(dtSeconds) && dtSeconds > 0 ? Math.min(1, dtSeconds) : 0;
@@ -863,11 +866,13 @@ export class ConquestMatchController {
                 docked.shieldRatio = Math.min(1, docked.shieldRatio + deltaRepair);
                 docked.armorRatio = Math.min(1, docked.armorRatio + deltaRepair);
             }
-            if (
-                docked.dockedElapsedMs >= CONQUEST_BOT_MIN_DOCK_MS
-                && docked.shieldRatio >= 0.98
-                && docked.armorRatio >= 0.98
-            ) {
+            if (docked.dockedElapsedMs < CONQUEST_BOT_MIN_DOCK_MS) {
+                continue;
+            }
+            const readyNow = shouldUndock
+                ? shouldUndock(bot)
+                : (docked.shieldRatio >= 0.98 && docked.armorRatio >= 0.98);
+            if (readyNow) {
                 ready.push(bot);
             }
         }

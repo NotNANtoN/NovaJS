@@ -85,6 +85,8 @@ import {
 } from '../conquest_match';
 import { megaSystemPlanetOrbitPosition } from '../mega_system_layout';
 import { AlienGuardianComponent } from '../mega_system_plugin';
+import { evalDockUndockPolicy, SCRATCH_DOCK_OBS } from './macro_policy_mlp';
+import { shouldUseRlMacro } from './rl_bot_config';
 import {
     ConquestBotsRows,
     ConquestPlayersRows,
@@ -685,9 +687,90 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
     }
 
     // 2. Advance gradual landed repairs (LANDED_REPAIR_RATE_PER_SEC = 0.25/s)
-    // and relaunch docked roster bots once elapsed dwell & repair complete!
+    // and relaunch docked roster bots once elapsed dwell & repair complete
+    // (or when the RL Dock-Wait policy chooses to undock in ffa_mega!).
     const dtSeconds = time.delta_s > 0 ? Math.min(1, time.delta_s) : 0.016;
-    const readyToUndock = matchController.stepDockedBotRepairs(systemId, dtSeconds);
+    const readyToUndock = matchController.stepDockedBotRepairs(
+        systemId,
+        dtSeconds,
+        isMega
+            ? (rosterBot) => {
+                const docked = rosterBot.docked;
+                if (!docked) return false;
+                if (!shouldUseRlMacro(undefined, rosterBot.botId, ruleset)) {
+                    return docked.shieldRatio >= 0.98 && docked.armorRatio >= 0.98;
+                }
+                // Hard upper bound so no docked RL bot ever camps indefinitely
+                if (docked.dockedElapsedMs >= 18_000) {
+                    return true;
+                }
+                const nextShip = resolveBotShipData(
+                    gameData,
+                    rosterBot.factionGovt,
+                    docked.botState.tier,
+                    rosterBot.archetype,
+                );
+                const selfProfile = evaluateShipCombatProfile({
+                    shipId: nextShip?.id,
+                    botTier: docked.botState.tier,
+                    shipData: nextShip,
+                    ownedOutfits: docked.botState.ownedOutfits,
+                    gameData,
+                });
+                const px = docked.planetPos[0];
+                const py = docked.planetPos[1];
+                let maxHostileRating = 0;
+                let nearestDist = 1_400;
+                let nearbyCount = 0;
+                let hostileMovingAway = 0;
+                for (let sIdx = 0; sIdx < ships.length; sIdx++) {
+                    const row = ships[sIdx]!;
+                    if (row[6] || row[10] || row[11]) continue;
+                    const mov = row[1];
+                    const dx = wrappedDelta(px, mov.position.x);
+                    const dy = wrappedDelta(py, mov.position.y);
+                    const d = Math.hypot(dx, dy);
+                    if (d > 1_400) continue;
+                    const oBot = row[7];
+                    const oProf = evaluateShipCombatProfile({
+                        shipId: row[2]?.id,
+                        botTier: oBot?.tier,
+                        shipData: row[16],
+                        shield: row[14],
+                        armor: row[15],
+                        weapons: row[17],
+                        outfits: row[18],
+                        ownedOutfits: oBot?.ownedOutfits,
+                        movementPhysics: row[19],
+                        gameData,
+                    });
+                    if (oProf.combatRating > maxHostileRating) maxHostileRating = oProf.combatRating;
+                    if (d <= 850) nearbyCount++;
+                    if (d < nearestDist) {
+                        nearestDist = d;
+                        const radVel = d > 1 ? (mov.velocity.x * dx + mov.velocity.y * dy) / d : 0;
+                        hostileMovingAway = radVel > 20 ? 1 : 0;
+                    }
+                }
+                const shR = Math.max(0, Math.min(1, docked.shieldRatio));
+                const arR = Math.max(0, Math.min(1, docked.armorRatio));
+                SCRATCH_DOCK_OBS[0] = shR;
+                SCRATCH_DOCK_OBS[1] = arR;
+                SCRATCH_DOCK_OBS[2] = Math.min(shR, arR);
+                SCRATCH_DOCK_OBS[3] = Math.min(1, docked.dockedElapsedMs / 15_000);
+                SCRATCH_DOCK_OBS[4] = maxHostileRating > 0
+                    ? Math.max(-1, Math.min(1, Math.log2(maxHostileRating / Math.max(1, selfProfile.combatRating)) * 0.5))
+                    : -1;
+                SCRATCH_DOCK_OBS[5] = Math.min(1, nearestDist / 1_400);
+                SCRATCH_DOCK_OBS[6] = Math.min(1, nearbyCount / 4);
+                SCRATCH_DOCK_OBS[7] = hostileMovingAway;
+                SCRATCH_DOCK_OBS[8] = Math.min(1, docked.botState.tier / 7);
+                SCRATCH_DOCK_OBS[9] = docked.startHealthRatio < 0.72 ? 1 : 0;
+                const prob = evalDockUndockPolicy(SCRATCH_DOCK_OBS, undefined, rosterBot.botId);
+                return prob >= 0.5;
+            }
+            : undefined,
+    );
     for (let i = 0; i < readyToUndock.length; i++) {
         const rosterBot = readyToUndock[i]!;
         const docked = rosterBot.docked;

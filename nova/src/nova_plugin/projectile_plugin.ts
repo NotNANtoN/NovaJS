@@ -225,8 +225,8 @@ class ProjectileWeaponEntry extends WeaponEntry {
             ? movementState.velocity
             : undefined;
         if (!existing || shot.fastForwardMs > 0) {
-            movementState.position = position;
-            movementState.rotation = angle;
+            movementState.position = new Position(position.x, position.y);
+            movementState.rotation = new Angle(angle.angle);
             movementState.velocity = velocity;
             movementState.turning = 0;
             movementState.turnTo = null;

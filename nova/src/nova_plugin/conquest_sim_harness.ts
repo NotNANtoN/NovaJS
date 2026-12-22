@@ -263,6 +263,7 @@ export function buildConquestSimGameData(): MockGameData {
         accuracy: 0,
         guidance: spec.guidance ?? 'unguided',
         exitType: spec.guidance === 'turret' ? 'turret' : 'gun',
+        vulnerableTo: [],
         damage: {
             shield: spec.shieldDmg,
             armor: spec.armorDmg,
@@ -515,6 +516,8 @@ export interface HeadlessConquestSimOptions {
     disableAutoAsteroids?: boolean;
     /** Optional starting timestamp (default 10_000). */
     startTimeMs?: number;
+    /** Optional preloaded GameData (e.g., real retail EV Nova data cache). */
+    gameData?: MockGameData;
 }
 
 export interface HeadlessConquestSim {
@@ -606,7 +609,7 @@ export async function createHeadlessConquestSim(
     const startTimeMs = options.startTimeMs ?? 10_000;
     const initialAsteroids = options.initialAsteroidsPerSystem ?? 12;
 
-    const gameData = buildConquestSimGameData();
+    const gameData = options.gameData ?? buildConquestSimGameData();
     const matchController = new ConquestMatchController(
         { ruleset: options.ruleset, targetScore: 5_000 },
         startTimeMs,

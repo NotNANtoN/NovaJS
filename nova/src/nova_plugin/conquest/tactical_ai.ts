@@ -123,6 +123,12 @@ import {
     applyConquestBotHullAndOutfitsSync,
     resolveBotShipData,
 } from './bot_spawning';
+import { shouldUseRlMacro, shouldUseRlMiner } from './rl_bot_config';
+import {
+    buyBotUpgradesWithNeuralShopper,
+    stepRlMacroDecision,
+    stepRlMinerControl,
+} from './rl_tactical_bridge';
 import {
     CONQUEST_TACTICAL_REASSESS_MS,
     ConquestAsteroidsRows,
@@ -1633,19 +1639,33 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 }));
             }
 
-            // 2. Buy Conquest outfits & hull upgrades
+            // 2. Buy Conquest outfits & hull upgrades (universal neural stat-delta shopper in ffa_mega RL mode)
             const rosterBot = botState.botId
                 ? matchController?.getRosterBot(botState.botId)
                 : undefined;
-            const { hullUpgraded } = buyBotUpgradesAtDock({
-                botState,
-                tiers,
-                gameData,
-                systemId,
-                botId: botIdForTelemetry,
-                maxPurchases: rosterBot ? 4 : 1,
-                telemetry,
-            });
+            const useRlShopper = isMega && shouldUseRlMacro(botEntity, botState.botId, ruleset);
+            const { hullUpgraded } = useRlShopper
+                ? buyBotUpgradesWithNeuralShopper({
+                    botState,
+                    tiers,
+                    gameData,
+                    systemId,
+                    botId: botIdForTelemetry,
+                    selfShipData,
+                    selfProfile,
+                    cargoCap,
+                    maxPurchases: rosterBot ? 4 : 1,
+                    telemetry,
+                })
+                : buyBotUpgradesAtDock({
+                    botState,
+                    tiers,
+                    gameData,
+                    systemId,
+                    botId: botIdForTelemetry,
+                    maxPurchases: rosterBot ? 4 : 1,
+                    telemetry,
+                });
             botState.upgradePending = false;
 
             const nextShipData = resolveBotShipData(
@@ -1917,10 +1937,54 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             initiateShipJump(botEntity, systemId, destSystem, time.time);
         };
 
+        const useRlMacro = isMega && shouldUseRlMacro(botEntity, botState.botId, ruleset);
+        const useRlMiner = isMega && shouldUseRlMiner(botEntity, botState.botId, ruleset);
+
+        // In ffa_mega RL mode, let Head A (Macro-Strategist MLP, 2 Hz staggered) choose
+        // strategic mode (mine safe vs rich inner-ring, scoop loot, orbit-harvest, dock,
+        // attack weak target, or retreat) — keeping a hard critical-HP survival floor!
+        let rlMacroActive = false;
+        if (useRlMacro && botState.mode !== 'jump_escape') {
+            if (selfHealthRatio < 0.25 && botState.mode !== 'retreat') {
+                enterRetreat('low_hp');
+            } else {
+                rlMacroActive = stepRlMacroDecision({
+                    botEntity,
+                    botUuid,
+                    botState,
+                    brain,
+                    movement,
+                    tactical,
+                    selfProfile,
+                    selfShield,
+                    selfArmor,
+                    selfOutfits,
+                    asteroids,
+                    ores,
+                    systemPlanets,
+                    cargoCap,
+                    carriedTons,
+                    estimatedCargoCredits,
+                    minUpgradeCost,
+                    nowMs: time.time,
+                    targetComp,
+                    weapons,
+                    systemId,
+                    botIdForTelemetry,
+                    telemetry,
+                    switchBotMode,
+                    clearHarvestBeam: () => clearBotHarvestBeam(botEntity, botUuid, runtime),
+                    enterRetreat,
+                    ensureShipSummaries,
+                });
+            }
+        }
+
         // Global strategic threat override: if hurt or threatened by a stronger ship
         // while in any non-retreat / non-jump_escape mode, immediately flee!
         if (
-            retreatRecommended
+            !rlMacroActive
+            && retreatRecommended
             && botState.mode !== 'retreat'
             && botState.mode !== 'jump_escape'
         ) {
@@ -2588,7 +2652,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     && (tactical.bestWinnableTargetDist ?? Infinity) <= CONQUEST_BOT_MEMORY_REENGAGE_RADIUS,
                 );
                 if (
-                    tactical.bestWinnableTargetUuid
+                    !rlMacroActive
+                    && tactical.bestWinnableTargetUuid
                     && (
                         gatherGrudgeEngage
                         || (
@@ -2620,10 +2685,12 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
 
                 // 3. Physically pull (damped tractor field) and scoop nearby floating Ore / Salvage
                 // into `carriedCargo`, prioritizing high-value rare/jackpot drops & forward arc!
-                const oreScanRadius = Math.max(
-                    OPPORTUNISTIC_HIGH_VALUE_ORE_RADIUS,
-                    personality === 'curious' ? 950 : 620,
-                );
+                const oreScanRadius = brain.rlGatherPreference === 'scoop'
+                    ? 1_200
+                    : Math.max(
+                        OPPORTUNISTIC_HIGH_VALUE_ORE_RADIUS,
+                        personality === 'curious' ? 950 : 620,
+                    );
                 const bestOre = tractorScoopAndSelectBestOre({
                     botEntity,
                     botUuid,
@@ -2646,7 +2713,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     highValueOnly: false,
                     telemetry,
                 });
-                if (bestOre && physics) {
+                if (bestOre && physics && !useRlMiner) {
                     steerBotTowardOrePickup({
                         botEntity,
                         botUuid,
@@ -2670,7 +2737,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
 
                 // 4. Switch to planetary orbital harvesting if asteroids are scarce, OR
                 // for upgrader/curious personalities with a safe landable planet available!
-                const shouldOrbitHarvestInstead = !inEnemyHomeSystem && (
+                const shouldOrbitHarvestInstead = !rlMacroActive && !inEnemyHomeSystem && (
                     asteroids.length < 3
                     || (
                         systemPlanets.length >= 2
@@ -2697,19 +2764,83 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     }
                 }
 
-                // 5. Find best deconflicted asteroid to mine (spread bots across different rocks!)
+                // 5. Find best deconflicted asteroid to mine (spread bots across different rocks;
+                // when RL Macro selects 'rich', bias toward higher-value inner/mid-ring asteroids!)
                 let closestRockUuid: string | undefined;
                 let closestRockMov: MovementState | undefined;
                 let bestRockScore = Infinity;
+                const preferRichInner = brain.rlGatherPreference === 'rich';
                 for (let aIdx = 0; aIdx < asteroids.length; aIdx++) {
                     const [rockUuid, rockMov] = asteroids[aIdx]!;
                     const d = Math.sqrt(wrappedDistSq(posX, posY, rockMov.position.x, rockMov.position.y));
                     const claimCount = asteroidClaimsScratch.get(rockUuid) ?? 0;
-                    const penalizedDist = d + claimCount * 480;
+                    const ringBias = preferRichInner
+                        ? Math.hypot(rockMov.position.x, rockMov.position.y) * 0.35
+                        : 0;
+                    const penalizedDist = d + claimCount * 480 + ringBias;
                     if (penalizedDist < bestRockScore) {
                         bestRockScore = penalizedDist;
                         closestRockUuid = rockUuid;
                         closestRockMov = rockMov;
+                    }
+                }
+
+                // RL Brain 2 (Micro-Miner & Ore Scooper, 20 Hz staggered): seamlessly mines
+                // drifting asteroids and swoops onto ejected ores with pure-JS Float32Array MLP!
+                if (useRlMiner && physics && (bestOre || (closestRockUuid && closestRockMov))) {
+                    if (closestRockUuid) {
+                        asteroidClaimsScratch.set(
+                            closestRockUuid,
+                            (asteroidClaimsScratch.get(closestRockUuid) ?? 0) + 1,
+                        );
+                        if (targetComp.target !== closestRockUuid) {
+                            targetComp.target = closestRockUuid;
+                        }
+                    }
+                    ensureShipSummaries();
+                    const handledByRlMiner = stepRlMinerControl({
+                        botEntity,
+                        botUuid,
+                        botState,
+                        movement,
+                        physics,
+                        weapons,
+                        selfOutfits,
+                        selfProfile,
+                        gameData,
+                        entities,
+                        asteroidUuid: closestRockUuid,
+                        asteroidMov: closestRockMov,
+                        asteroids,
+                        ores,
+                        cargoCap,
+                        carriedTons,
+                        nowMs: time.time,
+                    });
+                    if (handledByRlMiner) {
+                        break;
+                    }
+                    // Fallback to heuristic ore pickup if miner weights aren't loaded yet
+                    if (bestOre) {
+                        steerBotTowardOrePickup({
+                            botEntity,
+                            botUuid,
+                            botState,
+                            movement,
+                            physics,
+                            shipData: selfShipData,
+                            targetComp,
+                            weapons,
+                            projectiles,
+                            ships,
+                            runtime,
+                            entities,
+                            nowMs: time.time,
+                            isFfa,
+                            selfRating: selfProfile.combatRating,
+                            oreMov: bestOre.movement,
+                        });
+                        break;
                     }
                 }
 

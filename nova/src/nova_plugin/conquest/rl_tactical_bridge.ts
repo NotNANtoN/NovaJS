@@ -1,0 +1,781 @@
+import { Entity } from 'nova_ecs/entity';
+import { EntityMap } from 'nova_ecs/entity_map';
+import {
+    MovementPhysics,
+    MovementState,
+} from 'nova_ecs/plugins/movement_plugin';
+import { GameDataInterface } from 'novadatainterface/GameDataInterface';
+import { OutfitData } from 'novadatainterface/OutfitData';
+import { ShipData } from 'novadatainterface/ShipData';
+import { fnv1a32 } from '../../common/hash';
+import { sameResourceId } from '../../common/resource_id';
+import { computeShipPickupRadius } from '../asteroid_plugin';
+import { conquestCargoRarity, conquestCargoUnitPrice } from '../conquest_cargo';
+import {
+    CONQUEST_BASE_MAGNET_RADIUS,
+    CONQUEST_BOT_OUTFIT_IDS,
+    CONQUEST_ORE_SCATTER_DELAY_MS,
+    CONQUEST_UPGRADED_MAGNET_RADIUS,
+    ConquestBotBrain,
+    ConquestBotMode,
+    ConquestBotState,
+    ShipCombatProfile,
+    computeRecentIncomingDps,
+    evaluateShipCombatProfile,
+} from '../conquest_config';
+import { WeaponsComponent } from '../fire_weapon_plugin';
+import { ArmorComponent } from '../health_plugin';
+import { MEGA_SAFE_RADIUS, megaSystemBeltRingForRadius } from '../mega_system_layout';
+import { OutfitsState } from '../outfit_plugin';
+import { disengageShip } from '../ship_actions';
+import { WeaponsState } from '../weapons_state';
+import { resolveBotShipData } from './bot_spawning';
+import {
+    extractShipWeaponCapabilities,
+    getOrCreateDogfightCache,
+    SCRATCH_WEAPON_CAPS,
+} from './dogfight_mlp';
+import {
+    chooseNeuralDockPurchase,
+    evalMacroModePolicy,
+    getOrCreateMacroCache,
+    MacroModeAction,
+    SCRATCH_MACRO_OBS,
+    ShopCandidateContext,
+} from './macro_policy_mlp';
+import {
+    applyMinerActionToShip,
+    buildMinerObservation,
+    evalMinerPolicy,
+    getOrCreateMinerCache,
+    MinerObsInput,
+    SCRATCH_MINER_OBS,
+} from './miner_mlp';
+import {
+    ConquestAsteroidsRows,
+    ConquestOresRows,
+    ConquestSystemPlanet,
+    ConquestTelemetryHook,
+    upgradeCostForTier,
+    wrappedDelta,
+    wrappedDistSq,
+} from './runtime';
+import { BotTacticalCache, tacticalShipScratch } from './tactical_assess';
+
+const MACRO_EVAL_INTERVAL_MS = 500; // 2 Hz staggered
+const MINER_EVAL_INTERVAL_MS = 50;  // 20 Hz staggered
+
+function clamp(v: number, lo: number, hi: number): number {
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+/**
+ * Discovers ALL available Conquest / Arena shop outfits dynamically from
+ * `gameData` (not hardcoded to 5 IDs!) so any future outfits or weapons added
+ * to the catalog are automatically evaluated by the universal stat-delta shopper.
+ */
+function discoverShopOutfits(
+    gameData: GameDataInterface,
+    ownedOutfits: Readonly<Record<string, number>> | undefined,
+): Array<{ outfit: OutfitData; ownedCount: number }> {
+    const out: Array<{ outfit: OutfitData; ownedCount: number }> = [];
+    const seen = new Set<string>();
+    const owned = ownedOutfits ?? {};
+
+    // 1. Always inspect known Conquest bot outfits first
+    for (let i = 0; i < CONQUEST_BOT_OUTFIT_IDS.length; i++) {
+        const id = CONQUEST_BOT_OUTFIT_IDS[i]!;
+        const data = gameData.data.Outfit.getCached?.(id);
+        if (data && data.id === id) {
+            seen.add(id);
+            out.push({ outfit: data, ownedCount: owned[id] ?? 0 });
+        }
+    }
+
+    // 2. Also inspect any extra cached shop outfits in `gameData` (e.g. newly added
+    //    custom Arena outfits/weapons with `price > 0` and `conquest:` or `arena:` prefix)
+    const gotten = (gameData.data.Outfit as { gotten?: Record<string, OutfitData> }).gotten;
+    if (gotten) {
+        for (const id in gotten) {
+            if (seen.has(id)) continue;
+            if (!id.startsWith('conquest:') && !id.startsWith('arena:')) continue;
+            const data = gotten[id];
+            if (!data || !(data.price > 0)) continue;
+            seen.add(id);
+            out.push({ outfit: data, ownedCount: owned[id] ?? 0 });
+        }
+    }
+    return out;
+}
+
+export function buyBotUpgradesWithNeuralShopper(params: {
+    botState: ConquestBotState;
+    tiers: readonly string[];
+    gameData: GameDataInterface;
+    systemId: string;
+    botId: string;
+    selfShipData: ShipData | undefined;
+    selfProfile: ShipCombatProfile;
+    cargoCap: number;
+    maxPurchases?: number;
+    telemetry?: ConquestTelemetryHook;
+}): { hullUpgraded: boolean; outfitsBought: number } {
+    const {
+        botState,
+        tiers,
+        gameData,
+        systemId,
+        botId,
+        selfProfile,
+        cargoCap,
+        maxPurchases = 4,
+        telemetry,
+    } = params;
+    let hullUpgraded = false;
+    let outfitsBought = 0;
+
+    for (let iter = 0; iter < maxPurchases; iter++) {
+        const canUpgradeHull = botState.tier + 1 < tiers.length;
+        const nextHullCost = canUpgradeHull ? upgradeCostForTier(botState.tier) : Infinity;
+        const nextShip = canUpgradeHull
+            ? resolveBotShipData(gameData, botState.factionGovt, botState.tier + 1, botState.archetype)
+            : undefined;
+        const curShip = resolveBotShipData(gameData, botState.factionGovt, botState.tier, botState.archetype);
+        const curProfile = evaluateShipCombatProfile({
+            shipId: curShip?.id,
+            botTier: botState.tier,
+            shipData: curShip,
+            ownedOutfits: botState.ownedOutfits,
+            gameData,
+        });
+        const availableOutfits = discoverShopOutfits(gameData, botState.ownedOutfits);
+        const ctx: ShopCandidateContext = {
+            tier: botState.tier,
+            credits: botState.gatheredCredits,
+            nextHullCost,
+            curMaxHp: Math.max(50, curProfile.maxHp || selfProfile.maxHp),
+            curDps: Math.max(10, curProfile.estimatedDps || selfProfile.estimatedDps),
+            curSpeed: Math.max(100, curProfile.speed || selfProfile.speed),
+            curTurnRate: curShip?.physics.turnRate ?? 2.6,
+            curCargoCap: Math.max(12, curShip?.cargoCapacity ?? cargoCap),
+        };
+
+        const choice = chooseNeuralDockPurchase({
+            ctx,
+            canUpgradeHull,
+            nextShip,
+            availableOutfits,
+            gameData,
+            botId,
+        });
+
+        if (choice.kind === 'save') {
+            break;
+        }
+        if (choice.kind === 'hull' && canUpgradeHull && botState.gatheredCredits >= nextHullCost) {
+            const fromTier = botState.tier;
+            botState.gatheredCredits -= nextHullCost;
+            botState.tier += 1;
+            hullUpgraded = true;
+            telemetry?.onHullUpgraded?.(
+                systemId,
+                botId,
+                fromTier,
+                botState.tier,
+                nextShip?.id ?? tiers[botState.tier] ?? 'nova:128',
+            );
+            continue;
+        }
+        if (choice.kind === 'outfit') {
+            const price = Math.max(1_000, choice.outfit.price || 25_000);
+            if (botState.gatheredCredits >= price) {
+                botState.gatheredCredits -= price;
+                const nextOwned = { ...(botState.ownedOutfits ?? {}) };
+                nextOwned[choice.outfit.id] = (nextOwned[choice.outfit.id] ?? 0) + 1;
+                botState.ownedOutfits = nextOwned;
+                outfitsBought++;
+                telemetry?.onOutfitPurchased?.(systemId, botId, choice.outfit.id, price);
+                continue;
+            }
+        }
+        break;
+    }
+
+    return { hullUpgraded, outfitsBought };
+}
+
+export interface RlMacroStepParams {
+    botEntity: Entity;
+    botUuid: string;
+    botState: ConquestBotState;
+    brain: ConquestBotBrain;
+    movement: MovementState;
+    tactical: BotTacticalCache;
+    selfProfile: ShipCombatProfile;
+    selfShield: { current: number; max: number } | undefined;
+    selfArmor: { current: number; max: number } | undefined;
+    selfOutfits: OutfitsState | undefined;
+    asteroids: ConquestAsteroidsRows;
+    ores: ConquestOresRows;
+    systemPlanets: readonly ConquestSystemPlanet[];
+    cargoCap: number;
+    carriedTons: number;
+    estimatedCargoCredits: number;
+    minUpgradeCost: number;
+    nowMs: number;
+    targetComp: { target?: string };
+    weapons: WeaponsState | undefined;
+    systemId: string;
+    botIdForTelemetry: string;
+    telemetry?: ConquestTelemetryHook;
+    switchBotMode: (
+        state: ConquestBotState,
+        mode: ConquestBotMode,
+        clearSquad?: boolean,
+        brain?: ConquestBotBrain,
+    ) => void;
+    clearHarvestBeam: () => void;
+    enterRetreat: (reason: string) => void;
+    ensureShipSummaries: () => void;
+}
+
+function sellableTonsAtPlanet(botState: ConquestBotState, planetId: string): number {
+    const cargo = botState.carriedCargo;
+    if (!cargo || cargo.length === 0) return 0;
+    let total = 0;
+    for (let i = 0; i < cargo.length; i++) {
+        const entry = cargo[i]!;
+        if (entry.tons <= 0) continue;
+        if (!entry.originPlanetId || !sameResourceId(entry.originPlanetId, planetId)) {
+            total += entry.tons;
+        }
+    }
+    return total;
+}
+
+/**
+ * Evaluates Head A (Macro-Strategist MLP) at 2 Hz staggered for `ffa_mega` RL bots.
+ * Allows the RL policy to decide when to mine safe vs. rich inner-ring rocks,
+ * scoop floating loot, orbit-harvest, dock/trade/upgrade, attack a weak/defeatable
+ * target, or retreat to a safe planet!
+ */
+export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
+    const {
+        botEntity,
+        botUuid,
+        botState,
+        brain,
+        movement,
+        tactical,
+        selfProfile,
+        selfShield,
+        selfArmor,
+        selfOutfits,
+        asteroids,
+        ores,
+        systemPlanets,
+        cargoCap,
+        carriedTons,
+        estimatedCargoCredits,
+        minUpgradeCost,
+        nowMs,
+        targetComp,
+        weapons,
+        systemId,
+        botIdForTelemetry,
+        telemetry,
+        switchBotMode,
+        clearHarvestBeam,
+        enterRetreat,
+        ensureShipSummaries,
+    } = params;
+
+    const cache = getOrCreateMacroCache(botEntity);
+    const stagger = (fnv1a32(botUuid) % 8) * 60;
+    const due = cache.lastEvalMs === -Infinity
+        || nowMs < cache.lastEvalMs
+        || (nowMs - cache.lastEvalMs) >= MACRO_EVAL_INTERVAL_MS;
+    if (!due) {
+        return true;
+    }
+
+    ensureShipSummaries();
+    const posX = movement.position.x;
+    const posY = movement.position.y;
+    const selfRating = Math.max(1, selfProfile.combatRating);
+    const nextCost = Number.isFinite(minUpgradeCost) ? Math.max(1_000, minUpgradeCost) : 45_000;
+
+    // Scan combat opportunities directly from tacticalShipScratch so RL learns
+    // its own engagement judgment (not restricted to hardcoded thresholds!).
+    let bestOppUuid: string | undefined;
+    let bestOppRating = 0;
+    let bestOppHpRatio = 1;
+    let bestOppDist = 1_800;
+    let bestOppValue = 0;
+    let bestOppUtil = -Infinity;
+
+    for (let i = 0; i < tacticalShipScratch.length; i++) {
+        const cand = tacticalShipScratch[i]!;
+        if (cand.uuid === botUuid) continue;
+        const dx = wrappedDelta(posX, cand.x);
+        const dy = wrappedDelta(posY, cand.y);
+        const dSq = dx * dx + dy * dy;
+        if (dSq > 1_650 * 1_650) continue;
+        const d = Math.sqrt(dSq);
+        const ratio = selfRating / Math.max(1, cand.combatRating);
+        const estCost = 20_000 + cand.tier * 35_000 + cand.tier * cand.tier * 18_000;
+        const bounty = Math.max(4_500, estCost * 0.35);
+        const util = Math.log2(Math.max(0.1, ratio)) * 2.5
+            + (1 - cand.hpRatio) * 2.0
+            - d / 900
+            + bounty / 80_000;
+        if (util > bestOppUtil) {
+            bestOppUtil = util;
+            bestOppUuid = cand.uuid;
+            bestOppRating = cand.combatRating;
+            bestOppHpRatio = cand.hpRatio;
+            bestOppDist = d;
+            bestOppValue = bounty;
+        }
+    }
+
+    // Nearest asteroid vs. richest inner/mid-ring asteroid
+    let nearRockDist = 2_500;
+    let richRockDist = 3_000;
+    let bestRichScore = -Infinity;
+    for (let i = 0; i < asteroids.length; i++) {
+        const [, rockMov] = asteroids[i]!;
+        const d = Math.sqrt(wrappedDistSq(posX, posY, rockMov.position.x, rockMov.position.y));
+        if (d < nearRockDist) nearRockDist = d;
+        const rOrig = Math.hypot(rockMov.position.x, rockMov.position.y);
+        const ring = megaSystemBeltRingForRadius(rOrig);
+        const ringW = ring === 'inner_rare' ? 6 : ring === 'mid_industrial' ? 2.5 : 1;
+        const sc = ringW / (d + 300);
+        if (sc > bestRichScore) {
+            bestRichScore = sc;
+            richRockDist = d;
+        }
+    }
+
+    // Best floating ore
+    let bestOreDist = 1_500;
+    let bestOreWeight = 0;
+    let bestOreSc = -Infinity;
+    for (let i = 0; i < ores.length; i++) {
+        const [, ore, oreMov] = ores[i]!;
+        if (Math.floor(ore.tons) < 1) continue;
+        if (ore.spawnedAt !== undefined && nowMs - ore.spawnedAt < CONQUEST_ORE_SCATTER_DELAY_MS) continue;
+        const d = Math.sqrt(wrappedDistSq(posX, posY, oreMov.position.x, oreMov.position.y));
+        if (d > 1_200) continue;
+        const rarity = ore.rarity ?? conquestCargoRarity(ore.commodity);
+        const w = rarity === 'jackpot' ? 10 : rarity === 'rare' ? 5 : rarity === 'industrial' ? 2 : 1;
+        const sc = w / (d + 100);
+        if (sc > bestOreSc) {
+            bestOreSc = sc;
+            bestOreDist = d;
+            bestOreWeight = w;
+        }
+    }
+
+    // Safest valid planet distances
+    let safePlanetDist = 3_000;
+    let sellableAtSafe = 0;
+    let harvestPlanetDist = 3_000;
+    let bestSafeSc = -Infinity;
+    let bestHarvSc = -Infinity;
+    for (let p = 0; p < systemPlanets.length; p++) {
+        const planet = systemPlanets[p]!;
+        if (!planet.canLand) continue;
+        const d = Math.sqrt(wrappedDistSq(posX, posY, planet.position.x, planet.position.y));
+        const danger = tactical.planetDangerMap?.get(planet.id) ?? 0;
+        const sc = 2_000 / (d + 250) - (danger / selfRating) * 2.5;
+        if (sc > bestHarvSc) {
+            bestHarvSc = sc;
+            harvestPlanetDist = d;
+        }
+        const sellable = sellableTonsAtPlanet(botState, planet.id);
+        if (carriedTons <= 0 || sellable > 0) {
+            if (sc > bestSafeSc) {
+                bestSafeSc = sc;
+                safePlanetDist = d;
+                sellableAtSafe = sellable;
+            }
+        }
+    }
+
+    const recentDps = computeRecentIncomingDps(brain, nowMs);
+    const dogfightCache = getOrCreateDogfightCache(botEntity);
+    const hasTractor = Boolean(
+        (selfOutfits?.get('conquest:mining_tractor')?.count ?? 0) > 0
+        || (botState.ownedOutfits?.['conquest:mining_tractor'] ?? 0) > 0,
+    );
+    let ownedOutfitCount = 0;
+    if (botState.ownedOutfits) {
+        for (const k in botState.ownedOutfits) {
+            ownedOutfitCount += botState.ownedOutfits[k] ?? 0;
+        }
+    }
+
+    const strongRating = Math.max(
+        tactical.strongestImmediateThreatRating ?? 0,
+        tactical.strongestThreatRating ?? 0,
+    );
+    const strongDist = Math.min(
+        tactical.strongestImmediateThreatDist ?? 1_600,
+        tactical.strongestThreatDist ?? 1_600,
+    );
+    const strongClosing = Boolean(
+        tactical.strongestImmediateThreatClosing || tactical.strongestThreatClosing,
+    );
+
+    const obs = SCRATCH_MACRO_OBS;
+    obs[0] = clamp(botState.tier / 7, 0, 1);
+    obs[1] = clamp(Math.log2(selfRating / 30) / 5, 0, 1);
+    obs[2] = clamp(selfShield && selfShield.max > 0 ? selfShield.current / selfShield.max : 1, 0, 1);
+    obs[3] = clamp(selfArmor && selfArmor.max > 0 ? selfArmor.current / selfArmor.max : 1, 0, 1);
+    obs[4] = clamp(cargoCap > 0 ? carriedTons / cargoCap : 0, 0, 1);
+    obs[5] = clamp(estimatedCargoCredits / nextCost, 0, 2) * 0.5;
+    obs[6] = clamp(botState.gatheredCredits / nextCost, 0, 2) * 0.5;
+    obs[7] = clamp((botState.gatheredCredits + estimatedCargoCredits) / nextCost, 0, 2) * 0.5;
+    obs[8] = clamp((recentDps / Math.max(10, selfProfile.effectiveHp)) * 5, 0, 1);
+    obs[9] = botState.mode === 'attack' ? clamp(dogfightCache.disengageSignal, 0, 1) : 0;
+
+    obs[10] = clamp(nearRockDist / 2_500, 0, 1);
+    obs[11] = clamp(richRockDist / 3_000, 0, 1);
+    obs[12] = bestOreWeight > 0 ? clamp(bestOreDist / 1_500, 0, 1) : 1;
+    obs[13] = clamp(bestOreWeight / 10, 0, 1);
+    obs[14] = clamp(safePlanetDist / 3_000, 0, 1);
+    obs[15] = clamp(cargoCap > 0 ? sellableAtSafe / cargoCap : 0, 0, 1);
+    obs[16] = clamp(harvestPlanetDist / 3_000, 0, 1);
+    obs[17] = clamp(Math.hypot(posX, posY) / MEGA_SAFE_RADIUS, 0, 1);
+    obs[18] = hasTractor ? 1 : 0;
+    obs[19] = clamp(ownedOutfitCount / 6, 0, 1);
+
+    obs[20] = bestOppUuid ? 1 : 0;
+    obs[21] = bestOppUuid
+        ? clamp(Math.log2(selfRating / Math.max(1, bestOppRating)) * 0.5, -1, 1)
+        : 0;
+    obs[22] = bestOppUuid ? clamp(bestOppHpRatio, 0, 1) : 1;
+    obs[23] = bestOppUuid ? clamp(bestOppDist / 1_800, 0, 1) : 1;
+    obs[24] = bestOppUuid ? clamp(bestOppValue / nextCost, 0, 1) : 0;
+    obs[25] = strongRating > 0 ? 1 : 0;
+    obs[26] = strongRating > 0
+        ? clamp(Math.log2(strongRating / selfRating) * 0.5, -1, 1)
+        : 0;
+    obs[27] = strongRating > 0 ? clamp(strongDist / 1_600, 0, 1) : 1;
+    obs[28] = strongClosing ? 1 : 0;
+
+    obs[29] = botState.mode === 'attack' ? 1 : 0;
+    obs[30] = botState.mode === 'retreat' ? 1 : 0;
+    obs[31] = clamp(Math.max(0, nowMs - botState.lastModeSwitchAt) / 10_000, 0, 1);
+
+    // Extended real-economy features (32..37)
+    obs[32] = clamp(1 - (nowMs % 180_000) / 180_000, 0, 1); // matchTimeRemainingNorm
+    obs[33] = clamp((botState.gatheredCredits + estimatedCargoCredits) / Math.max(15_000, nextCost * 2), 0, 1);
+    obs[34] = clamp((sellableAtSafe * 1_600) / nextCost, 0, 1); // sellableValueAtNearestPlanetNorm
+    obs[35] = carriedTons > sellableAtSafe ? clamp(((carriedTons - sellableAtSafe) * 1_500) / nextCost, 0, 1) : 0;
+    obs[36] = systemPlanets.length >= 2 ? clamp(1 - harvestPlanetDist / 3_500, 0, 1) : 0;
+    obs[37] = recentDps > 0.5 ? 1 : 0;
+
+    let validMask = 0x7f;
+    if (!bestOppUuid) validMask &= ~(1 << MacroModeAction.ATTACK_OPPORTUNITY);
+    if (bestOreWeight <= 0 || carriedTons >= cargoCap) validMask &= ~(1 << MacroModeAction.SCOOP_LOOT);
+    // When cargo hold is full, masking gather/harvest prevents full-hold stalling
+    // while keeping HAUL_DOCK, ATTACK_OPPORTUNITY, and RETREAT_DOCK selectable!
+    if (cargoCap > 0 && carriedTons >= cargoCap) {
+        validMask &= ~(1 << MacroModeAction.MINE_SAFE);
+        validMask &= ~(1 << MacroModeAction.MINE_RICH);
+        validMask &= ~(1 << MacroModeAction.HARVEST_PLANET);
+    }
+    if (carriedTons <= 0 && botState.gatheredCredits < nextCost && selfProfile.healthRatio > 0.85) {
+        validMask &= ~(1 << MacroModeAction.HAUL_DOCK);
+    }
+    if (validMask === 0) validMask = 1 << MacroModeAction.HAUL_DOCK;
+
+    const chosen = evalMacroModePolicy(obs, validMask, undefined, botIdForTelemetry);
+    if (chosen === -1) return false;
+
+    cache.action = chosen;
+    cache.lastEvalMs = cache.lastEvalMs === -Infinity ? nowMs - stagger : nowMs;
+
+    switch (chosen) {
+        case MacroModeAction.MINE_SAFE:
+            brain.rlGatherPreference = 'safe';
+            if (botState.mode !== 'gather') {
+                clearHarvestBeam();
+                disengageShip(targetComp, weapons);
+                switchBotMode(botState, 'gather', false, brain);
+            }
+            break;
+        case MacroModeAction.MINE_RICH:
+            brain.rlGatherPreference = 'rich';
+            if (botState.mode !== 'gather') {
+                clearHarvestBeam();
+                disengageShip(targetComp, weapons);
+                switchBotMode(botState, 'gather', false, brain);
+            }
+            break;
+        case MacroModeAction.SCOOP_LOOT:
+            brain.rlGatherPreference = 'scoop';
+            if (botState.mode !== 'gather') {
+                clearHarvestBeam();
+                disengageShip(targetComp, weapons);
+                switchBotMode(botState, 'gather', false, brain);
+            }
+            break;
+        case MacroModeAction.HARVEST_PLANET:
+            if (botState.mode !== 'harvest') {
+                disengageShip(targetComp, weapons);
+                switchBotMode(botState, 'harvest', false, brain);
+            }
+            break;
+        case MacroModeAction.HAUL_DOCK:
+            if (botState.mode !== 'haul') {
+                clearHarvestBeam();
+                disengageShip(targetComp, weapons);
+                switchBotMode(botState, 'haul', false, brain);
+            }
+            break;
+        case MacroModeAction.ATTACK_OPPORTUNITY:
+            if (bestOppUuid) {
+                clearHarvestBeam();
+                if (botState.mode !== 'attack' || targetComp.target !== bestOppUuid) {
+                    switchBotMode(botState, 'attack', false, brain);
+                    targetComp.target = bestOppUuid;
+                    telemetry?.onAttackInitiated?.(
+                        systemId,
+                        botIdForTelemetry,
+                        selfRating,
+                        bestOppRating,
+                        bestOppHpRatio,
+                        bestOppDist,
+                    );
+                }
+            }
+            break;
+        case MacroModeAction.RETREAT_DOCK:
+            enterRetreat(selfProfile.healthRatio < 0.45 ? 'rl_low_hp' : 'rl_threat');
+            break;
+    }
+    return true;
+}
+
+const SCRATCH_MINER_INPUT: MinerObsInput = {
+    selfX: 0, selfY: 0, selfVx: 0, selfVy: 0, selfRotationRad: 0,
+    selfMaxVelocity: 300, selfTurnRate: 2.5,
+    cargoFreeRatio: 1, magnetRadius: 100, primaryReady: 1,
+    hasTurret: 0, primaryRange: 650,
+    hasAsteroid: false, astX: 0, astY: 0, astVx: 0, astVy: 0, astHpRatio: 1,
+    hasAsteroid2: false, ast2X: 0, ast2Y: 0,
+    oreCount: 0,
+    oreX0: 0, oreY0: 0, oreVx0: 0, oreVy0: 0, oreVal0: 0,
+    oreX1: 0, oreY1: 0, oreVx1: 0, oreVy1: 0, oreVal1: 0,
+    hasThreat: false, threatX: 0, threatY: 0, threatRelRating: 0,
+};
+
+/**
+ * Evaluates Brain 2 (RL Micro-Miner & Ore Scooper) at 20 Hz staggered for
+ * `ffa_mega` bots in `mode === 'gather'`, flying the ship to shatter drifting
+ * asteroids and scoop scattered ore chunks.
+ */
+export function stepRlMinerControl(params: {
+    botEntity: Entity;
+    botUuid: string;
+    botState: ConquestBotState;
+    movement: MovementState;
+    physics: MovementPhysics | undefined;
+    weapons: WeaponsState | undefined;
+    selfOutfits: OutfitsState | undefined;
+    selfProfile?: ShipCombatProfile;
+    entities: EntityMap;
+    gameData: GameDataInterface;
+    asteroidUuid: string | undefined;
+    asteroidMov: MovementState | undefined;
+    asteroids?: ConquestAsteroidsRows;
+    ores: ConquestOresRows;
+    cargoCap: number;
+    carriedTons: number;
+    nowMs: number;
+}): boolean {
+    const {
+        botEntity,
+        botUuid,
+        botState,
+        movement,
+        physics,
+        weapons,
+        selfOutfits,
+        selfProfile,
+        entities,
+        gameData,
+        asteroidUuid,
+        asteroidMov,
+        asteroids,
+        ores,
+        cargoCap,
+        carriedTons,
+        nowMs,
+    } = params;
+
+    const cache = getOrCreateMinerCache(botEntity);
+    const stagger = (fnv1a32(botUuid) % 3) * 16;
+    const due = cache.lastEvalMs === -Infinity
+        || nowMs < cache.lastEvalMs
+        || (nowMs - cache.lastEvalMs) >= MINER_EVAL_INTERVAL_MS;
+
+    const posX = movement.position.x;
+    const posY = movement.position.y;
+    const astDist = asteroidMov
+        ? Math.sqrt(wrappedDistSq(posX, posY, asteroidMov.position.x, asteroidMov.position.y))
+        : 9_999;
+
+    if (due) {
+        const hasTractor = Boolean(
+            (selfOutfits?.get('conquest:mining_tractor')?.count ?? 0) > 0
+            || (botState.ownedOutfits?.['conquest:mining_tractor'] ?? 0) > 0,
+        );
+        const pickupRadius = computeShipPickupRadius(botEntity);
+        const magnetRadius = Math.max(
+            pickupRadius + 20,
+            hasTractor
+                ? CONQUEST_UPGRADED_MAGNET_RADIUS
+                : CONQUEST_BASE_MAGNET_RADIUS + botState.tier * 12,
+        );
+
+        // Primary weapon ready
+        let primReady = 1;
+        const weaponsLocal = botEntity.components.get(WeaponsComponent);
+        if (weapons && weaponsLocal) {
+            primReady = 0;
+            for (const [wId, wState] of weapons) {
+                if (wState.count <= 0) continue;
+                const owed = weaponsLocal.get(wId)?.shotsOwed ?? 1;
+                if (owed >= 0.99) { primReady = 1; break; }
+            }
+        }
+
+        // Top 2 best nearby floating ores
+        let oreCount = 0;
+        let s0 = -Infinity, s1 = -Infinity;
+        let x0 = 0, y0 = 0, vx0 = 0, vy0 = 0, v0 = 0;
+        let x1 = 0, y1 = 0, vx1 = 0, vy1 = 0, v1 = 0;
+        for (let i = 0; i < ores.length; i++) {
+            const [oUuid, ore, oMov] = ores[i]!;
+            if (!entities.has(oUuid) || Math.floor(ore.tons) < 1) continue;
+            const dx = wrappedDelta(posX, oMov.position.x);
+            const dy = wrappedDelta(posY, oMov.position.y);
+            const dSq = dx * dx + dy * dy;
+            if (dSq > 850 * 850) continue;
+            const ready = ore.spawnedAt === undefined || (nowMs - ore.spawnedAt) >= CONQUEST_ORE_SCATTER_DELAY_MS;
+            const price = conquestCargoUnitPrice(ore.commodity);
+            const valW = price >= 8_000 ? 10 : price >= 4_000 ? 5 : price >= 1_800 ? 2 : 1;
+            const sc = (valW * (ready ? 1 : 0.45)) / (Math.sqrt(dSq) + 90);
+            const valNorm = (valW / 10) * (ready ? 1 : -0.5);
+            if (sc > s0) {
+                s1 = s0; x1 = x0; y1 = y0; vx1 = vx0; vy1 = vy0; v1 = v0;
+                s0 = sc; x0 = oMov.position.x; y0 = oMov.position.y; vx0 = oMov.velocity.x; vy0 = oMov.velocity.y; v0 = valNorm;
+                if (oreCount < 2) oreCount++;
+            } else if (sc > s1) {
+                s1 = sc; x1 = oMov.position.x; y1 = oMov.position.y; vx1 = oMov.velocity.x; vy1 = oMov.velocity.y; v1 = valNorm;
+                if (oreCount < 2) oreCount++;
+            }
+        }
+
+        // 2nd nearest asteroid lookahead
+        let hasAsteroid2 = false;
+        let ast2X = 0, ast2Y = 0;
+        let ast2DSq = 1_400 * 1_400;
+        if (asteroids) {
+            for (let i = 0; i < asteroids.length; i++) {
+                const [aUuid, aMov] = asteroids[i]!;
+                if (aUuid === asteroidUuid) continue;
+                const dSq = wrappedDistSq(posX, posY, aMov.position.x, aMov.position.y);
+                if (dSq < ast2DSq) {
+                    ast2DSq = dSq;
+                    hasAsteroid2 = true;
+                    ast2X = aMov.position.x;
+                    ast2Y = aMov.position.y;
+                }
+            }
+        }
+
+        // Nearest hostile ship within 1,000u
+        let hasThreat = false;
+        let threatX = 0, threatY = 0;
+        let threatRelRating = 0;
+        let threatDSq = 1_000 * 1_000;
+        const selfRating = Math.max(1, selfProfile?.combatRating ?? 40);
+        for (let i = 0; i < tacticalShipScratch.length; i++) {
+            const cand = tacticalShipScratch[i]!;
+            if (cand.uuid === botUuid) continue;
+            const dx = wrappedDelta(posX, cand.x);
+            const dy = wrappedDelta(posY, cand.y);
+            const dSq = dx * dx + dy * dy;
+            if (dSq < threatDSq) {
+                threatDSq = dSq;
+                hasThreat = true;
+                threatX = cand.x;
+                threatY = cand.y;
+                threatRelRating = clamp(Math.log2(Math.max(1, cand.combatRating) / selfRating) * 0.5, -1, 1);
+            }
+        }
+
+        let astHpRatio = 1;
+        if (asteroidUuid) {
+            const aEnt = entities.get(asteroidUuid);
+            const aArmor = aEnt?.components.get(ArmorComponent);
+            if (aArmor && aArmor.max > 0) {
+                astHpRatio = clamp(aArmor.current / aArmor.max, 0, 1);
+            }
+        }
+
+        const caps = extractShipWeaponCapabilities(weapons, gameData, SCRATCH_WEAPON_CAPS);
+        SCRATCH_MINER_INPUT.selfX = posX;
+        SCRATCH_MINER_INPUT.selfY = posY;
+        SCRATCH_MINER_INPUT.selfVx = movement.velocity.x;
+        SCRATCH_MINER_INPUT.selfVy = movement.velocity.y;
+        SCRATCH_MINER_INPUT.selfRotationRad = movement.rotation.angle;
+        SCRATCH_MINER_INPUT.selfMaxVelocity = physics?.maxVelocity ?? 160;
+        SCRATCH_MINER_INPUT.selfTurnRate = physics?.turnRate ?? 2.5;
+        SCRATCH_MINER_INPUT.cargoFreeRatio = cargoCap > 0 ? clamp((cargoCap - carriedTons) / cargoCap, 0, 1) : 0;
+        SCRATCH_MINER_INPUT.magnetRadius = magnetRadius;
+        SCRATCH_MINER_INPUT.primaryReady = primReady;
+        SCRATCH_MINER_INPUT.hasTurret = caps.hasTurret;
+        SCRATCH_MINER_INPUT.primaryRange = caps.primaryRange;
+        SCRATCH_MINER_INPUT.hasAsteroid = Boolean(asteroidUuid && asteroidMov);
+        SCRATCH_MINER_INPUT.astX = asteroidMov?.position.x ?? 0;
+        SCRATCH_MINER_INPUT.astY = asteroidMov?.position.y ?? 0;
+        SCRATCH_MINER_INPUT.astVx = asteroidMov?.velocity.x ?? 0;
+        SCRATCH_MINER_INPUT.astVy = asteroidMov?.velocity.y ?? 0;
+        SCRATCH_MINER_INPUT.astHpRatio = astHpRatio;
+        SCRATCH_MINER_INPUT.hasAsteroid2 = hasAsteroid2;
+        SCRATCH_MINER_INPUT.ast2X = ast2X;
+        SCRATCH_MINER_INPUT.ast2Y = ast2Y;
+        SCRATCH_MINER_INPUT.oreCount = oreCount;
+        SCRATCH_MINER_INPUT.oreX0 = x0; SCRATCH_MINER_INPUT.oreY0 = y0;
+        SCRATCH_MINER_INPUT.oreVx0 = vx0; SCRATCH_MINER_INPUT.oreVy0 = vy0; SCRATCH_MINER_INPUT.oreVal0 = v0;
+        SCRATCH_MINER_INPUT.oreX1 = x1; SCRATCH_MINER_INPUT.oreY1 = y1;
+        SCRATCH_MINER_INPUT.oreVx1 = vx1; SCRATCH_MINER_INPUT.oreVy1 = vy1; SCRATCH_MINER_INPUT.oreVal1 = v1;
+        SCRATCH_MINER_INPUT.hasThreat = hasThreat;
+        SCRATCH_MINER_INPUT.threatX = threatX;
+        SCRATCH_MINER_INPUT.threatY = threatY;
+        SCRATCH_MINER_INPUT.threatRelRating = threatRelRating;
+
+        buildMinerObservation(SCRATCH_MINER_INPUT, SCRATCH_MINER_OBS);
+        if (!evalMinerPolicy(SCRATCH_MINER_OBS, cache.actions)) {
+            return false;
+        }
+        cache.lastEvalMs = cache.lastEvalMs === -Infinity ? nowMs - stagger : nowMs;
+    }
+
+    applyMinerActionToShip(
+        movement,
+        physics,
+        weapons,
+        gameData,
+        asteroidUuid,
+        astDist,
+        cache.actions,
+    );
+    return true;
+}

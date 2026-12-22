@@ -501,6 +501,10 @@ export interface ConquestBotBrain {
     oreChaseStartedAt?: number;
     ignoredOreUuid?: string;
     ignoredOreUntil?: number;
+    /** Optional per-entity AI backend override ('rl' | 'heuristic') for ffa_mega. */
+    aiBackend?: 'rl' | 'heuristic';
+    /** Optional RL macro mode hint for asteroid ring / loot targeting. */
+    rlGatherPreference?: 'safe' | 'rich' | 'scoop';
 }
 
 export const ConquestBotBrainComponent =

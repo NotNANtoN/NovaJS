@@ -35,11 +35,26 @@ import {
     ConquestBotComponent,
     ConquestBotState,
     estimateHullCombatTier,
+    evaluateShipCombatProfile,
     isBotRogue,
     isConquestMode,
     playerConquestFaction,
 } from "./conquest_config";
 import { ALIEN_GUARDIAN_GOVT, MEGA_SAFE_RADIUS } from "./mega_system_layout";
+import {
+    applyDogfightFlightAction,
+    applyDogfightWeaponAction,
+    buildDogfightObservation,
+    DogfightObsInput,
+    DogfightThreatSnapshot,
+    evalDogfightPolicy,
+    extractShipWeaponCapabilities,
+    getOrCreateDogfightCache,
+    SCRATCH_DOGFIGHT_OBS,
+    SCRATCH_WEAPON_CAPS,
+} from "./conquest/dogfight_mlp";
+import { shouldUseRlDogfighter } from "./conquest/rl_bot_config";
+import { fnv1a32 } from "../common/hash";
 import { RealmModeResource } from "./realm";
 import { DeathEvent, DisabledComponent, PlayerDeathComponent } from "./death_plugin";
 import { DestructionStartedComponent } from "./destruction_state";
@@ -47,6 +62,7 @@ import {
     isAngleInTurretBlindSpot,
     OwnerComponent,
     SourceComponent,
+    WeaponsComponent,
 } from "./fire_weapon_plugin";
 import { approachTarget, fleeFromTarget, headingError } from "./flight_controller";
 import { GameDataResource } from "./game_data_resource";
@@ -83,10 +99,35 @@ import {
 import { getShipAIProfile } from "./ship_ai_profile";
 import { ShipComponent, ShipDataComponent } from "./ship_plugin";
 import { TargetComponent } from "./target_component";
+import { OutfitsStateComponent } from "./outfit_plugin";
 import { WeaponsState, WeaponsStateComponent } from "./weapons_state";
 
 export const DEFAULT_COMBAT_STANDOFF = 250;
 const PROJECTILE_HAZARD_CULL_DIST_SQ = 750 * 750;
+const DOGFIGHT_EVAL_INTERVAL_MS = 50; // 20 Hz staggered per ship
+
+/** Zero-allocation scratch objects for 20 Hz staggered RL dogfighter inference. */
+const SCRATCH_PRIMARY_SNAP: DogfightThreatSnapshot = {
+    x: 0, y: 0, vx: 0, vy: 0, rotationRad: 0,
+    shieldRatio: 1, armorRatio: 1, hpRatio: 1, combatRating: 50,
+};
+const SCRATCH_SECOND_SNAP: DogfightThreatSnapshot = {
+    x: 0, y: 0, vx: 0, vy: 0, rotationRad: 0,
+    shieldRatio: 1, armorRatio: 1, hpRatio: 1, combatRating: 50,
+};
+const SCRATCH_OBS_INPUT: DogfightObsInput = {
+    selfX: 0, selfY: 0, selfVx: 0, selfVy: 0, selfRotationRad: 0,
+    selfMaxVelocity: 300, selfAccel: 200, selfTurnRate: 2.5,
+    selfShieldRatio: 1, selfArmorRatio: 1, secAmmoRatio: 0,
+    primaryReady: 1, secondaryReady: 0, selfCombatRating: 50,
+    hasForwardGun: 1, hasTurret: 0, hasBeam: 0, primaryRange: 650, primaryShotSpeed: 850,
+    primaryTarget: SCRATCH_PRIMARY_SNAP,
+    secondThreat: undefined,
+    projCount: 0,
+    projX0: 0, projY0: 0, projVx0: 0, projVy0: 0, projUrg0: 0,
+    projX1: 0, projY1: 0, projVx1: 0, projVy1: 0, projUrg1: 0,
+    projX2: 0, projY2: 0, projVx2: 0, projVy2: 0, projUrg2: 0,
+};
 
 const NearbyProjectilesQuery = new Query([
     UUID,
@@ -424,6 +465,242 @@ export const FollowAI = new System({
         if (!targetMovement) {
             movementState.turnTo = null;
             movementState.accelerating = 0;
+            return;
+        }
+
+        // RL Neural Micro-Dogfighter (20 Hz staggered, zero-allocation Float32Array MLP)
+        // active for ffa_mega bots during close-quarters combat (`mode === 'attack'`).
+        if (
+            conquestBot
+            && conquestBot.mode === 'attack'
+            && !fleeing
+            && shouldUseRlDogfighter(selfEntity, conquestBot.botId, realmMode)
+        ) {
+            const cache = getOrCreateDogfightCache(selfEntity);
+            const nowMs = time ? time.time : 0;
+            // Stagger initial evaluation phase across 3 ticks (0, 17, 33ms) so 1/3 of
+            // active dogfighting bots run MLP inference per 60 Hz server tick!
+            const staggerOffset = (fnv1a32(selfUuid) % 3) * 16;
+            const due = cache.lastEvalMs === -Infinity
+                || nowMs < cache.lastEvalMs
+                || (nowMs - cache.lastEvalMs) >= DOGFIGHT_EVAL_INTERVAL_MS;
+            if (due) {
+                const selfX = movementState.position.x;
+                const selfY = movementState.position.y;
+                const selfVx = movementState.velocity.x;
+                const selfVy = movementState.velocity.y;
+                const selfShield = selfEntity.components.get(ShieldComponent);
+                const tgtShield = targetEntity!.components.get(ShieldComponent);
+                const tgtArmor = targetEntity!.components.get(ArmorComponent);
+                const tgtShip = targetEntity!.components.get(ShipComponent);
+                const tgtBot = targetEntity!.components.get(ConquestBotComponent);
+                const tgtShipData = targetEntity!.components.get(ShipDataComponent);
+                const tgtPhys = targetEntity!.components.get(MovementPhysicsComponent);
+                const tgtWeapons = targetEntity!.components.get(WeaponsStateComponent);
+
+                const selfProfile = evaluateShipCombatProfile({
+                    shipId: shipData?.id,
+                    botTier: conquestBot.tier,
+                    shipData,
+                    shield: selfShield,
+                    armor,
+                    weapons,
+                    ownedOutfits: conquestBot.ownedOutfits,
+                    movementPhysics: physics,
+                    gameData,
+                });
+                const tgtProfile = evaluateShipCombatProfile({
+                    shipId: tgtShip?.id ?? tgtShipData?.id,
+                    botTier: tgtBot?.tier,
+                    shipData: tgtShipData,
+                    shield: tgtShield,
+                    armor: tgtArmor,
+                    weapons: tgtWeapons,
+                    ownedOutfits: tgtBot?.ownedOutfits,
+                    movementPhysics: tgtPhys,
+                    gameData,
+                });
+
+                SCRATCH_PRIMARY_SNAP.x = targetMovement.position.x;
+                SCRATCH_PRIMARY_SNAP.y = targetMovement.position.y;
+                SCRATCH_PRIMARY_SNAP.vx = targetMovement.velocity.x;
+                SCRATCH_PRIMARY_SNAP.vy = targetMovement.velocity.y;
+                SCRATCH_PRIMARY_SNAP.rotationRad = targetMovement.rotation.angle;
+                SCRATCH_PRIMARY_SNAP.shieldRatio = tgtShield && tgtShield.max > 0
+                    ? Math.max(0, tgtShield.current / tgtShield.max) : 0;
+                SCRATCH_PRIMARY_SNAP.armorRatio = tgtArmor && tgtArmor.max > 0
+                    ? Math.max(0, tgtArmor.current / tgtArmor.max) : 0;
+                SCRATCH_PRIMARY_SNAP.hpRatio = tgtProfile.healthRatio;
+                SCRATCH_PRIMARY_SNAP.combatRating = tgtProfile.combatRating;
+
+                // Second nearest living threat in FFA
+                let secondRow: NearbyShipRow | undefined;
+                let secondDistSq = Infinity;
+                for (let i = 0; i < nearbyShips.length; i++) {
+                    const row = nearbyShips[i]!;
+                    const u = row[0];
+                    if (u === selfUuid || u === target.target || isNearbyShipUnavailable(row)) continue;
+                    const dx = wrappedDelta(selfX, row[1].position.x);
+                    const dy = wrappedDelta(selfY, row[1].position.y);
+                    const dSq = dx * dx + dy * dy;
+                    if (dSq < secondDistSq) {
+                        secondDistSq = dSq;
+                        secondRow = row;
+                    }
+                }
+                if (secondRow) {
+                    const s2Ent = entities.get(secondRow[0]);
+                    const s2Sh = s2Ent?.components.get(ShieldComponent);
+                    const s2Ar = s2Ent?.components.get(ArmorComponent);
+                    const s2Max = (s2Sh?.max ?? 0) + (s2Ar?.max ?? 0);
+                    const s2Cur = Math.max(0, s2Sh?.current ?? 0) + Math.max(0, s2Ar?.current ?? 0);
+                    SCRATCH_SECOND_SNAP.x = secondRow[1].position.x;
+                    SCRATCH_SECOND_SNAP.y = secondRow[1].position.y;
+                    SCRATCH_SECOND_SNAP.vx = secondRow[1].velocity.x;
+                    SCRATCH_SECOND_SNAP.vy = secondRow[1].velocity.y;
+                    SCRATCH_SECOND_SNAP.rotationRad = secondRow[1].rotation.angle;
+                    SCRATCH_SECOND_SNAP.shieldRatio = s2Sh && s2Sh.max > 0 ? Math.max(0, s2Sh.current / s2Sh.max) : 0;
+                    SCRATCH_SECOND_SNAP.armorRatio = s2Ar && s2Ar.max > 0 ? Math.max(0, s2Ar.current / s2Ar.max) : 0;
+                    SCRATCH_SECOND_SNAP.hpRatio = s2Max > 0 ? s2Cur / s2Max : 1;
+                    SCRATCH_SECOND_SNAP.combatRating = 50;
+                    SCRATCH_OBS_INPUT.secondThreat = SCRATCH_SECOND_SNAP;
+                } else {
+                    SCRATCH_OBS_INPUT.secondThreat = undefined;
+                }
+
+                // Top 3 closest incoming hostile projectiles sorted by TCA (zero allocations)
+                let tca0 = 2.01, tca1 = 2.01, tca2 = 2.01;
+                let pCount = 0;
+                for (let i = 0; i < nearbyProjectiles.length; i++) {
+                    const row = nearbyProjectiles[i]!;
+                    const pSrc = row[3];
+                    const pOwn = row[4]?.owner;
+                    if (pSrc === selfUuid || pOwn === selfUuid) continue;
+                    const pMov = row[1];
+                    const rx = wrappedDelta(selfX, pMov.position.x);
+                    const ry = wrappedDelta(selfY, pMov.position.y);
+                    if (rx * rx + ry * ry > 900 * 900) continue;
+                    const rvx = pMov.velocity.x - selfVx;
+                    const rvy = pMov.velocity.y - selfVy;
+                    const vSq = rvx * rvx + rvy * rvy;
+                    const pWeap = gameData.data.Weapon.getCached(row[2].id);
+                    const isGuidedProj = Boolean(
+                        pWeap && pWeap.type === 'ProjectileWeaponData'
+                        && (pWeap.guidance === 'guided' || pWeap.guidance === 'rocket'),
+                    );
+                    const closingDot = -(rx * rvx + ry * rvy);
+                    if (!isGuidedProj && closingDot <= 0) continue; // already passed / receding
+                    const tca = vSq > 1e-3 ? Math.max(0, closingDot / vSq) : 2.0;
+                    if (tca > 2.0) continue;
+                    const missX = rx + rvx * tca;
+                    const missY = ry + rvy * tca;
+                    const missDist = Math.hypot(missX, missY);
+                    if (!isGuidedProj && missDist > 220) continue; // wide miss, ignore
+                    const hitProx = Math.max(0, 1 - missDist / 160);
+                    const urg = isGuidedProj
+                        ? 1.0
+                        : Math.max(0, Math.min(1, (1 - tca / 1.5) * (0.35 + 0.65 * hitProx)));
+                    if (tca < tca0) {
+                        tca2 = tca1;
+                        SCRATCH_OBS_INPUT.projX2 = SCRATCH_OBS_INPUT.projX1;
+                        SCRATCH_OBS_INPUT.projY2 = SCRATCH_OBS_INPUT.projY1;
+                        SCRATCH_OBS_INPUT.projVx2 = SCRATCH_OBS_INPUT.projVx1;
+                        SCRATCH_OBS_INPUT.projVy2 = SCRATCH_OBS_INPUT.projVy1;
+                        SCRATCH_OBS_INPUT.projUrg2 = SCRATCH_OBS_INPUT.projUrg1;
+                        tca1 = tca0;
+                        SCRATCH_OBS_INPUT.projX1 = SCRATCH_OBS_INPUT.projX0;
+                        SCRATCH_OBS_INPUT.projY1 = SCRATCH_OBS_INPUT.projY0;
+                        SCRATCH_OBS_INPUT.projVx1 = SCRATCH_OBS_INPUT.projVx0;
+                        SCRATCH_OBS_INPUT.projVy1 = SCRATCH_OBS_INPUT.projVy0;
+                        SCRATCH_OBS_INPUT.projUrg1 = SCRATCH_OBS_INPUT.projUrg0;
+                        tca0 = tca;
+                        SCRATCH_OBS_INPUT.projX0 = pMov.position.x;
+                        SCRATCH_OBS_INPUT.projY0 = pMov.position.y;
+                        SCRATCH_OBS_INPUT.projVx0 = pMov.velocity.x;
+                        SCRATCH_OBS_INPUT.projVy0 = pMov.velocity.y;
+                        SCRATCH_OBS_INPUT.projUrg0 = urg;
+                        if (pCount < 3) pCount++;
+                    } else if (tca < tca1) {
+                        tca2 = tca1;
+                        SCRATCH_OBS_INPUT.projX2 = SCRATCH_OBS_INPUT.projX1;
+                        SCRATCH_OBS_INPUT.projY2 = SCRATCH_OBS_INPUT.projY1;
+                        SCRATCH_OBS_INPUT.projVx2 = SCRATCH_OBS_INPUT.projVx1;
+                        SCRATCH_OBS_INPUT.projVy2 = SCRATCH_OBS_INPUT.projVy1;
+                        SCRATCH_OBS_INPUT.projUrg2 = SCRATCH_OBS_INPUT.projUrg1;
+                        tca1 = tca;
+                        SCRATCH_OBS_INPUT.projX1 = pMov.position.x;
+                        SCRATCH_OBS_INPUT.projY1 = pMov.position.y;
+                        SCRATCH_OBS_INPUT.projVx1 = pMov.velocity.x;
+                        SCRATCH_OBS_INPUT.projVy1 = pMov.velocity.y;
+                        SCRATCH_OBS_INPUT.projUrg1 = urg;
+                        if (pCount < 3) pCount++;
+                    } else if (tca < tca2) {
+                        tca2 = tca;
+                        SCRATCH_OBS_INPUT.projX2 = pMov.position.x;
+                        SCRATCH_OBS_INPUT.projY2 = pMov.position.y;
+                        SCRATCH_OBS_INPUT.projVx2 = pMov.velocity.x;
+                        SCRATCH_OBS_INPUT.projVy2 = pMov.velocity.y;
+                        SCRATCH_OBS_INPUT.projUrg2 = urg;
+                        if (pCount < 3) pCount++;
+                    }
+                }
+
+                let primReady = 0;
+                let secReady = 0;
+                const weaponsLocal = selfEntity.components.get(WeaponsComponent);
+                if (weapons) {
+                    for (const [wId, wState] of weapons) {
+                        if (wState.count <= 0) continue;
+                        const wData = gameData.data.Weapon.getCached(wId);
+                        if (!wData) continue;
+                        const owed = weaponsLocal?.get(wId)?.shotsOwed ?? 1;
+                        const ready = owed >= 0.99 ? 1 : 0;
+                        if (wData.fireGroup === 'secondary') {
+                            if (ready > secReady) secReady = ready;
+                        } else if (ready > primReady) {
+                            primReady = ready;
+                        }
+                    }
+                }
+
+                const caps = extractShipWeaponCapabilities(
+                    weapons,
+                    gameData,
+                    SCRATCH_WEAPON_CAPS,
+                    selfEntity.components.get(OutfitsStateComponent),
+                );
+                SCRATCH_OBS_INPUT.selfX = selfX;
+                SCRATCH_OBS_INPUT.selfY = selfY;
+                SCRATCH_OBS_INPUT.selfVx = selfVx;
+                SCRATCH_OBS_INPUT.selfVy = selfVy;
+                SCRATCH_OBS_INPUT.selfRotationRad = movementState.rotation.angle;
+                SCRATCH_OBS_INPUT.selfMaxVelocity = physics.maxVelocity;
+                SCRATCH_OBS_INPUT.selfAccel = physics.acceleration;
+                SCRATCH_OBS_INPUT.selfTurnRate = physics.turnRate;
+                SCRATCH_OBS_INPUT.selfShieldRatio = selfShield && selfShield.max > 0
+                    ? Math.max(0, selfShield.current / selfShield.max) : 0;
+                SCRATCH_OBS_INPUT.selfArmorRatio = armor && armor.max > 0
+                    ? Math.max(0, armor.current / armor.max) : 0;
+                SCRATCH_OBS_INPUT.secAmmoRatio = caps.secAmmoRatio;
+                SCRATCH_OBS_INPUT.primaryReady = primReady;
+                SCRATCH_OBS_INPUT.secondaryReady = secReady;
+                SCRATCH_OBS_INPUT.selfCombatRating = selfProfile.combatRating;
+                SCRATCH_OBS_INPUT.hasForwardGun = caps.hasForwardGun;
+                SCRATCH_OBS_INPUT.hasTurret = caps.hasTurret;
+                SCRATCH_OBS_INPUT.hasBeam = caps.hasBeam;
+                SCRATCH_OBS_INPUT.primaryRange = caps.primaryRange;
+                SCRATCH_OBS_INPUT.primaryShotSpeed = caps.primaryShotSpeed;
+                SCRATCH_OBS_INPUT.projCount = pCount;
+
+                buildDogfightObservation(SCRATCH_OBS_INPUT, SCRATCH_DOGFIGHT_OBS);
+                if (evalDogfightPolicy(SCRATCH_DOGFIGHT_OBS, cache.actions)) {
+                    cache.disengageSignal = cache.actions[5]!;
+                    cache.lastEvalMs = cache.lastEvalMs === -Infinity
+                        ? nowMs - staggerOffset
+                        : nowMs;
+                }
+            }
+            applyDogfightFlightAction(movementState, physics, cache.actions);
             return;
         }
 
@@ -1127,6 +1404,27 @@ export const ShootAllWeaponsAI = new System({
         const targetDistance = movement && targetMovement
             ? Math.hypot(toTargetX, toTargetY)
             : undefined;
+
+        // If this ffa_mega bot is driven by the RL Micro-Dogfighter in attack mode,
+        // apply its cached weapon-fire outputs directly (evaluated by FollowAI at 20 Hz).
+        if (
+            conquestBot
+            && conquestBot.mode === 'attack'
+            && !fleeing
+            && shouldUseRlDogfighter(selfEntity, conquestBot.botId, realmMode)
+        ) {
+            const cache = getOrCreateDogfightCache(selfEntity);
+            if (cache.lastEvalMs !== -Infinity) {
+                applyDogfightWeaponAction(
+                    weapons,
+                    gameData,
+                    effectiveTargetUuid,
+                    targetDistance ?? 9_999,
+                    cache.actions,
+                );
+                return;
+            }
+        }
         const toTargetUx = targetDistance && targetDistance > 1e-4 ? toTargetX / targetDistance : 0;
         const toTargetUy = targetDistance && targetDistance > 1e-4 ? toTargetY / targetDistance : -1;
 
