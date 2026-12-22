@@ -347,6 +347,59 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
         expect(spawned!.components.get(OutfitsStateComponent)?.get('nova:231')?.count).toBe(1);
     });
 
+    it('immediately drops target and never crosses inside MEGA_SAFE_RADIUS when the intruder retreats inside the perimeter', async () => {
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'ffa_mega',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        const world = sim.getWorld(CONQUEST_SOL_SYSTEM);
+        const shipData = sim.gameData.data.Ship.getCached('nova:128')!;
+        const intruder = makeShip(shipData);
+        const pState = createInitialPlayerState();
+        pState.gameMode = 'ffa_mega';
+        intruder.components.set(PlayerStateComponent, pState);
+        intruder.components.set(MultiplayerData, { owner: 'peer-perimeter-test' });
+        intruder.components.set(MovementStateComponent, {
+            position: new Position(MEGA_GUARDIAN_RADIUS + 250, 0),
+            rotation: new Angle(0),
+            velocity: new Vector(0, 0),
+            accelerating: 0,
+            turning: 0,
+            turnBack: false,
+        });
+        world.entities.set('intruder-perimeter', intruder);
+
+        await sim.step(4);
+        const guardianEnt = [...world.entities.values()]
+            .find(ent => ent.components.has(AlienGuardianComponent));
+        expect(guardianEnt).toBeDefined();
+        expect(guardianEnt!.components.get(TargetComponent)?.target).toBe('intruder-perimeter');
+
+        // Push the guardian right near the perimeter moving inward, while the player ducks just inside MEGA_SAFE_RADIUS
+        const gMov = guardianEnt!.components.get(MovementStateComponent)!;
+        gMov.position = new Position(MEGA_SAFE_RADIUS + 15, 0);
+        gMov.velocity = new Vector(-250, 0);
+        intruder.components.get(MovementStateComponent)!.position = new Position(MEGA_SAFE_RADIUS - 120, 0);
+
+        for (let tick = 0; tick < 20; tick++) {
+            await sim.step(1);
+            if (![...world.entities.values()].includes(guardianEnt!)) {
+                break;
+            }
+            const curMov = guardianEnt!.components.get(MovementStateComponent)!;
+            expect(Math.hypot(curMov.position.x, curMov.position.y))
+                .toBeGreaterThanOrEqual(MEGA_SAFE_RADIUS);
+            expect(guardianEnt!.components.get(TargetComponent)?.target).toBeUndefined();
+        }
+
+        // After 3.5s with everyone inside MEGA_SAFE_RADIUS, all guardians despawn cleanly.
+        await sim.stepSeconds(3.5);
+        const remaining = [...world.entities.values()]
+            .filter(ent => ent.components.has(AlienGuardianComponent));
+        expect(remaining.length).toBe(0);
+    });
+
     it('runs a 180s deterministic 16-bot FFA Mega-System simulation with mining, cross-planet trade, upgrades, combat, zero hyperjumps, and perimeter containment', async () => {
         await withSeededRandom(20261222, async () => {
             const sim = await createHeadlessConquestSim({

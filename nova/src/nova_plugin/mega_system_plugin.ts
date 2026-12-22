@@ -39,7 +39,6 @@ import {
     MEGA_GUARDIAN_BOUNTY_CREDITS,
     MEGA_GUARDIAN_RADIUS,
     MEGA_MAX_ACTIVE_GUARDIANS,
-    MEGA_RETREAT_SAFE_RADIUS,
     MEGA_SAFE_RADIUS,
     MEGA_STAR_CORONA_RADIUS,
     MEGA_STAR_HEAT_DPS,
@@ -48,7 +47,11 @@ import {
     resolveMegaSystemStellarRoles,
     sortMegaSystemPlanetIds,
 } from './mega_system_layout';
-import { GovtComponent } from './npc_components';
+import {
+    ChooseRandomTargetComponent,
+    GovtComponent,
+    WanderComponent,
+} from './npc_components';
 import { makeNpc } from './npc_plugin';
 import { OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
 import { PlatformResource } from './platform_plugin';
@@ -411,10 +414,11 @@ export const MegaSystemBoundaryGuardianSystem = new System({
 
         const safeSq = MEGA_SAFE_RADIUS * MEGA_SAFE_RADIUS;
         const guardianTriggerSq = MEGA_GUARDIAN_RADIUS * MEGA_GUARDIAN_RADIUS;
-        const retreatSq = MEGA_RETREAT_SAFE_RADIUS * MEGA_RETREAT_SAFE_RADIUS;
+        const guardianBorderBufferSq = (MEGA_SAFE_RADIUS + 140) * (MEGA_SAFE_RADIUS + 140);
 
+        let farthestOutsideSafe: { uuid: string; x: number; y: number; dist: number } | undefined;
         let farthestIntruder: { uuid: string; x: number; y: number; dist: number } | undefined;
-        let anyOutsideRetreat = false;
+        const outsideSafeUuids = new Set<string>();
 
         for (let i = 0; i < ships.length; i++) {
             const [shipUuid, , mov, mp, playerState, guardian, dying, playerDeath, , armor] = ships[i]!;
@@ -426,10 +430,12 @@ export const MegaSystemBoundaryGuardianSystem = new System({
                 continue;
             }
             const distSq = mov.position.x * mov.position.x + mov.position.y * mov.position.y;
-            if (distSq > retreatSq) {
-                anyOutsideRetreat = true;
-            }
             if (distSq > safeSq) {
+                const dist = Math.sqrt(distSq);
+                outsideSafeUuids.add(shipUuid);
+                if (!farthestOutsideSafe || dist > farthestOutsideSafe.dist) {
+                    farthestOutsideSafe = { uuid: shipUuid, x: mov.position.x, y: mov.position.y, dist };
+                }
                 const lastWarn = runtime.lastPerimeterNoticeByShip.get(shipUuid) ?? -Infinity;
                 if (time.time - lastWarn >= 3_500) {
                     runtime.lastPerimeterNoticeByShip.set(shipUuid, time.time);
@@ -448,12 +454,41 @@ export const MegaSystemBoundaryGuardianSystem = new System({
             }
         }
 
-        // Retarget active guardians at the intruder or despawn cleanly when all humans are back inside safe space.
-        if (!anyOutsideRetreat) {
+        // Helper: steer a guardian outward away from the safe sector perimeter.
+        const withdrawGuardianOutward = (mov: import('nova_ecs/plugins/movement_plugin').MovementState) => {
+            const outAngle = Math.atan2(mov.position.x, -mov.position.y);
+            mov.turnTo = new Angle(outAngle);
+            mov.turnBack = false;
+            mov.accelerating = 1;
+            const dSq = mov.position.x * mov.position.x + mov.position.y * mov.position.y;
+            // Hard safety clamp so momentum never carries an Alien Guardian inside the safe sector.
+            if (dSq < safeSq && dSq > 1) {
+                const d = Math.sqrt(dSq);
+                const nx = mov.position.x / d;
+                const ny = mov.position.y / d;
+                mov.position = new Position(nx * (MEGA_SAFE_RADIUS + 40), ny * (MEGA_SAFE_RADIUS + 40));
+                const radialVel = mov.velocity.x * nx + mov.velocity.y * ny;
+                if (radialVel < 0) {
+                    mov.velocity = new Vector(
+                        mov.velocity.x - nx * radialVel * 1.4,
+                        mov.velocity.y - ny * radialVel * 1.4,
+                    );
+                }
+            }
+        };
+
+        // Immediately disengage and withdraw guardians once all humans are safely inside MEGA_SAFE_RADIUS.
+        if (outsideSafeUuids.size === 0) {
             if (guardians.length > 0) {
+                for (let i = 0; i < guardians.length; i++) {
+                    const [, , mov, targetComp, dying] = guardians[i]!;
+                    if (dying) continue;
+                    targetComp.target = undefined;
+                    withdrawGuardianOutward(mov);
+                }
                 if (runtime.allSafeSince === undefined) {
                     runtime.allSafeSince = time.time;
-                } else if (time.time - runtime.allSafeSince >= 4_000) {
+                } else if (time.time - runtime.allSafeSince >= 3_000) {
                     for (let i = 0; i < guardians.length; i++) {
                         entities.delete(guardians[i]![0]);
                     }
@@ -466,13 +501,19 @@ export const MegaSystemBoundaryGuardianSystem = new System({
         }
         runtime.allSafeSince = undefined;
 
-        // Keep guardians focused on the farthest intruder (or nearest ship outside retreat radius).
-        const activeTargetUuid = farthestIntruder?.uuid;
+        // Guardians ONLY pursue targets still outside MEGA_SAFE_RADIUS and stay outside the perimeter themselves.
+        const fallbackTargetUuid = farthestIntruder?.uuid ?? farthestOutsideSafe?.uuid;
         for (let i = 0; i < guardians.length; i++) {
-            const [, , , targetComp, dying] = guardians[i]!;
+            const [, , mov, targetComp, dying] = guardians[i]!;
             if (dying) continue;
-            if (activeTargetUuid) {
-                targetComp.target = activeTargetUuid;
+            const gDistSq = mov.position.x * mov.position.x + mov.position.y * mov.position.y;
+            if (gDistSq < guardianBorderBufferSq) {
+                targetComp.target = undefined;
+                withdrawGuardianOutward(mov);
+                continue;
+            }
+            if (!targetComp.target || !outsideSafeUuids.has(targetComp.target)) {
+                targetComp.target = fallbackTargetUuid;
             }
         }
 
@@ -498,11 +539,14 @@ export const MegaSystemBoundaryGuardianSystem = new System({
                 Math.cos(angle + spread) * spawnDist,
                 Math.sin(angle + spread) * spawnDist,
             );
-            const facingInward = new Angle(angle + Math.PI);
+            const facingInward = new Angle(Math.atan2(-spawnPos.x, spawnPos.y));
             const callsign = spec.callsign;
             runtime.guardianSeq++;
 
             const guardianEntity = makeNpc(cachedShip);
+            // Strip generic NPC target-picker & wanderer so guardians ONLY target perimeter intruders.
+            guardianEntity.components.delete(ChooseRandomTargetComponent);
+            guardianEntity.components.delete(WanderComponent);
             if (!reserveEntity(budget, guardianEntity, 'ship')) {
                 return;
             }

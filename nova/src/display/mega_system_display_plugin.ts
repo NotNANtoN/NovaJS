@@ -1,4 +1,3 @@
-import { UUID } from 'nova_ecs/arg_types';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
@@ -15,24 +14,23 @@ import {
     MEGA_STAR_CORONA_RADIUS,
     MEGA_STAR_RADIUS,
 } from '../nova_plugin/mega_system_layout';
-import { AlienGuardianComponent } from '../nova_plugin/mega_system_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { isFfaMegaRealmMode, RealmModeResource } from '../nova_plugin/realm';
 import { Space } from './space_resource';
 
-const MEGA_STAR_ASSET_URL = '/assets/mega_star.webp';
+export const MEGA_STAR_ASSET_URL = '/assets/mega_star.webp';
 /** Diameter in world units so the 54%-width solar disc aligns cleanly with MEGA_STAR_RADIUS (175u). */
 const MEGA_STAR_SPRITE_SIZE = Math.round(MEGA_STAR_RADIUS * 3.76);
 
 interface MegaSystemDisplayState {
     starContainer?: PIXI.Container;
-    starCorona?: PIXI.Graphics;
+    starAtmosphere?: PIXI.Sprite;
     starSprite?: PIXI.Sprite;
-    starGlowSprite?: PIXI.Sprite;
+    starTurbulenceA?: PIXI.Sprite;
+    starTurbulenceB?: PIXI.Sprite;
     perimeterGraphics?: PIXI.Graphics;
     perimeterAlertMode?: 'normal' | 'warning' | 'danger';
-    guardianAuras: Map<string, PIXI.Graphics>;
     warningBannerEl?: HTMLDivElement;
     lastWarningText?: string;
 }
@@ -46,51 +44,85 @@ const MegaDisplayPlayerQuery = new Query([
     Optional(PlayerStateComponent),
 ] as const, 'MegaDisplayPlayer');
 
-const MegaDisplayGuardiansQuery = new Query([
-    UUID,
-    AlienGuardianComponent,
-    MovementStateComponent,
-] as const, 'MegaDisplayGuardians');
+let cachedSoftCoronaTexture: PIXI.Texture | undefined;
+
+function getSoftCoronaTexture(): PIXI.Texture | undefined {
+    if (cachedSoftCoronaTexture) {
+        return cachedSoftCoronaTexture;
+    }
+    if (typeof document === 'undefined') {
+        return undefined;
+    }
+    const size = 256;
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+        return undefined;
+    }
+    const half = size * 0.5;
+    const grad = ctx.createRadialGradient(half, half, half * 0.18, half, half, half);
+    grad.addColorStop(0.0, 'rgba(255, 224, 130, 0.52)');
+    grad.addColorStop(0.32, 'rgba(255, 148, 36, 0.30)');
+    grad.addColorStop(0.62, 'rgba(255, 92, 18, 0.11)');
+    grad.addColorStop(0.84, 'rgba(220, 58, 12, 0.03)');
+    grad.addColorStop(1.0, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+    cachedSoftCoronaTexture = PIXI.Texture.from(canvas);
+    return cachedSoftCoronaTexture;
+}
 
 function buildCentralStarContainer(): {
     container: PIXI.Container;
-    corona: PIXI.Graphics;
+    starAtmosphere?: PIXI.Sprite;
     starSprite?: PIXI.Sprite;
-    starGlowSprite?: PIXI.Sprite;
+    starTurbulenceA?: PIXI.Sprite;
+    starTurbulenceB?: PIXI.Sprite;
 } {
     const container = new PIXI.Container();
     container.label = 'MegaSystemCentralStar';
     container.zIndex = -10;
     container.position.set(0, 0);
 
-    // Subtle outer corona heat hazard boundary ring
-    const corona = new PIXI.Graphics();
-    corona.circle(0, 0, MEGA_STAR_CORONA_RADIUS).fill({ color: 0xff6b1a, alpha: 0.06 });
-    corona.circle(0, 0, MEGA_STAR_CORONA_RADIUS).stroke({ width: 1.5, color: 0xff9b3d, alpha: 0.24 });
-    container.addChild(corona);
+    // Soft, borderless atmospheric corona haze — no hard orange boundary line so pilots judge heat organically
+    let starAtmosphere: PIXI.Sprite | undefined;
+    const coronaTex = getSoftCoronaTexture();
+    if (coronaTex) {
+        starAtmosphere = new PIXI.Sprite(coronaTex);
+        starAtmosphere.label = 'MegaSystemStarAtmosphere';
+        starAtmosphere.anchor.set(0.5, 0.5);
+        starAtmosphere.width = MEGA_STAR_CORONA_RADIUS * 2.45;
+        starAtmosphere.height = MEGA_STAR_CORONA_RADIUS * 2.45;
+        starAtmosphere.blendMode = 'add';
+        starAtmosphere.alpha = 0.72;
+        container.addChild(starAtmosphere);
+    }
 
     // Lightweight procedural fallback shown only until /assets/mega_star.webp loads (or in headless tests)
     const fallbackCore = new PIXI.Graphics();
     fallbackCore.label = 'MegaSystemStarFallback';
-    fallbackCore.circle(0, 0, MEGA_STAR_RADIUS * 1.28).fill({ color: 0xff8c24, alpha: 0.22 });
+    fallbackCore.circle(0, 0, MEGA_STAR_RADIUS * 1.32).fill({ color: 0xff8c24, alpha: 0.16 });
     fallbackCore.circle(0, 0, MEGA_STAR_RADIUS).fill({ color: 0xffc64b, alpha: 0.96 });
     fallbackCore.circle(0, 0, MEGA_STAR_RADIUS * 0.80).fill({ color: 0xffe484, alpha: 0.96 });
     fallbackCore.circle(0, 0, MEGA_STAR_RADIUS * 0.50).fill({ color: 0xfff8d6, alpha: 0.98 });
     container.addChild(fallbackCore);
 
     let starSprite: PIXI.Sprite | undefined;
-    let starGlowSprite: PIXI.Sprite | undefined;
+    let starTurbulenceA: PIXI.Sprite | undefined;
+    let starTurbulenceB: PIXI.Sprite | undefined;
 
     if (typeof window !== 'undefined' && typeof Image !== 'undefined') {
-        starGlowSprite = new PIXI.Sprite();
-        starGlowSprite.label = 'MegaSystemStarGlow';
-        starGlowSprite.anchor.set(0.5, 0.5);
-        starGlowSprite.width = MEGA_STAR_SPRITE_SIZE * 1.14;
-        starGlowSprite.height = MEGA_STAR_SPRITE_SIZE * 1.14;
-        starGlowSprite.alpha = 0.34;
-        starGlowSprite.blendMode = 'add';
-        starGlowSprite.visible = false;
-        container.addChild(starGlowSprite);
+        starTurbulenceA = new PIXI.Sprite();
+        starTurbulenceA.label = 'MegaSystemStarTurbulenceA';
+        starTurbulenceA.anchor.set(0.5, 0.5);
+        starTurbulenceA.width = MEGA_STAR_SPRITE_SIZE * 1.12;
+        starTurbulenceA.height = MEGA_STAR_SPRITE_SIZE * 1.12;
+        starTurbulenceA.alpha = 0.30;
+        starTurbulenceA.blendMode = 'add';
+        starTurbulenceA.visible = false;
+        container.addChild(starTurbulenceA);
 
         starSprite = new PIXI.Sprite();
         starSprite.label = 'MegaSystemStarSprite';
@@ -99,6 +131,17 @@ function buildCentralStarContainer(): {
         starSprite.height = MEGA_STAR_SPRITE_SIZE;
         starSprite.visible = false;
         container.addChild(starSprite);
+
+        // Second counter-rotating plasma/flare veil slightly shifted in phase for organic boiling movement
+        starTurbulenceB = new PIXI.Sprite();
+        starTurbulenceB.label = 'MegaSystemStarTurbulenceB';
+        starTurbulenceB.anchor.set(0.5, 0.5);
+        starTurbulenceB.width = MEGA_STAR_SPRITE_SIZE * 1.04;
+        starTurbulenceB.height = MEGA_STAR_SPRITE_SIZE * 1.04;
+        starTurbulenceB.alpha = 0.22;
+        starTurbulenceB.blendMode = 'add';
+        starTurbulenceB.visible = false;
+        container.addChild(starTurbulenceB);
 
         void PIXI.Assets.load<PIXI.Texture>(MEGA_STAR_ASSET_URL).then(tex => {
             if (!tex || container.destroyed) {
@@ -110,11 +153,17 @@ function buildCentralStarContainer(): {
                 starSprite.height = MEGA_STAR_SPRITE_SIZE;
                 starSprite.visible = true;
             }
-            if (starGlowSprite && !starGlowSprite.destroyed) {
-                starGlowSprite.texture = tex;
-                starGlowSprite.width = MEGA_STAR_SPRITE_SIZE * 1.14;
-                starGlowSprite.height = MEGA_STAR_SPRITE_SIZE * 1.14;
-                starGlowSprite.visible = true;
+            if (starTurbulenceA && !starTurbulenceA.destroyed) {
+                starTurbulenceA.texture = tex;
+                starTurbulenceA.width = MEGA_STAR_SPRITE_SIZE * 1.12;
+                starTurbulenceA.height = MEGA_STAR_SPRITE_SIZE * 1.12;
+                starTurbulenceA.visible = true;
+            }
+            if (starTurbulenceB && !starTurbulenceB.destroyed) {
+                starTurbulenceB.texture = tex;
+                starTurbulenceB.width = MEGA_STAR_SPRITE_SIZE * 1.04;
+                starTurbulenceB.height = MEGA_STAR_SPRITE_SIZE * 1.04;
+                starTurbulenceB.visible = true;
             }
             if (!fallbackCore.destroyed) {
                 fallbackCore.visible = false;
@@ -124,7 +173,7 @@ function buildCentralStarContainer(): {
         });
     }
 
-    return { container, corona, starSprite, starGlowSprite };
+    return { container, starAtmosphere, starSprite, starTurbulenceA, starTurbulenceB };
 }
 
 function redrawPerimeterRing(
@@ -217,11 +266,10 @@ const MegaSystemDisplaySystem = new System({
         Space,
         TimeResource,
         MegaDisplayPlayerQuery,
-        MegaDisplayGuardiansQuery,
         MegaSystemDisplayResource,
         Optional(RealmModeResource),
     ] as const,
-    step(_singleton, space, time, players, guardians, state, realmMode) {
+    step(_singleton, space, time, players, state, realmMode) {
         const playerRow = players[0];
         const inMega = isFfaMegaRealmMode(realmMode)
             || Boolean(playerRow && isFfaMegaMode(playerRow[2]));
@@ -229,39 +277,48 @@ const MegaSystemDisplaySystem = new System({
         if (!inMega) {
             if (state.starContainer) state.starContainer.visible = false;
             if (state.perimeterGraphics) state.perimeterGraphics.visible = false;
-            for (const aura of state.guardianAuras.values()) {
-                aura.visible = false;
-            }
             setBannerState(state, undefined, false);
             return;
         }
 
-        // 1. Central Star at (0, 0)
+        // 1. Central Star at (0, 0) — organically breathing multi-layer solar plasma without hard borders
         if (!state.starContainer) {
             const built = buildCentralStarContainer();
             state.starContainer = built.container;
-            state.starCorona = built.corona;
+            state.starAtmosphere = built.starAtmosphere;
             state.starSprite = built.starSprite;
-            state.starGlowSprite = built.starGlowSprite;
+            state.starTurbulenceA = built.starTurbulenceA;
+            state.starTurbulenceB = built.starTurbulenceB;
             space.addChild(built.container);
         }
         state.starContainer.visible = true;
         const twoPi = Math.PI * 2;
-        if (state.starCorona) {
-            const pulse = 1 + 0.025 * Math.sin(time.time / 580);
-            state.starCorona.scale.set(pulse);
-            state.starCorona.rotation = (time.time * 0.00004) % twoPi;
+        const t = time.time;
+        if (state.starAtmosphere && !state.starAtmosphere.destroyed) {
+            const atmoScale = 1 + 0.045 * Math.sin(t / 1_150) + 0.02 * Math.sin(t / 470);
+            state.starAtmosphere.width = MEGA_STAR_CORONA_RADIUS * 2.45 * atmoScale;
+            state.starAtmosphere.height = MEGA_STAR_CORONA_RADIUS * 2.45 * atmoScale;
+            state.starAtmosphere.alpha = 0.68 + 0.10 * Math.sin(t / 830);
         }
         if (state.starSprite && state.starSprite.visible && !state.starSprite.destroyed) {
-            state.starSprite.rotation = (time.time * 0.000018) % twoPi;
+            state.starSprite.rotation = (t * 0.000016) % twoPi;
         }
-        if (state.starGlowSprite && state.starGlowSprite.visible && !state.starGlowSprite.destroyed) {
-            const glowPulse = 1.13 + 0.03 * Math.sin(time.time / 640);
-            state.starGlowSprite.width = MEGA_STAR_SPRITE_SIZE * glowPulse;
-            state.starGlowSprite.height = MEGA_STAR_SPRITE_SIZE * glowPulse;
-            state.starGlowSprite.alpha = 0.28 + 0.08 * Math.sin(time.time / 480);
-            const rev = -(time.time * 0.000026);
-            state.starGlowSprite.rotation = ((rev % twoPi) + twoPi) % twoPi;
+        if (state.starTurbulenceA && state.starTurbulenceA.visible && !state.starTurbulenceA.destroyed) {
+            const sx = 1.11 + 0.032 * Math.sin(t / 710);
+            const sy = 1.11 + 0.032 * Math.cos(t / 890);
+            state.starTurbulenceA.width = MEGA_STAR_SPRITE_SIZE * sx;
+            state.starTurbulenceA.height = MEGA_STAR_SPRITE_SIZE * sy;
+            state.starTurbulenceA.alpha = 0.26 + 0.09 * Math.sin(t / 530);
+            const revA = -(t * 0.000024);
+            state.starTurbulenceA.rotation = ((revA % twoPi) + twoPi) % twoPi;
+        }
+        if (state.starTurbulenceB && state.starTurbulenceB.visible && !state.starTurbulenceB.destroyed) {
+            const sx = 1.03 + 0.028 * Math.cos(t / 610);
+            const sy = 1.03 + 0.028 * Math.sin(t / 790);
+            state.starTurbulenceB.width = MEGA_STAR_SPRITE_SIZE * sx;
+            state.starTurbulenceB.height = MEGA_STAR_SPRITE_SIZE * sy;
+            state.starTurbulenceB.alpha = 0.18 + 0.08 * Math.sin(t / 430 + 1.4);
+            state.starTurbulenceB.rotation = ((t * 0.000037) + 2.1) % twoPi;
         }
 
         // 2. Deep-Space Perimeter Ring at r = MEGA_SAFE_RADIUS
@@ -304,47 +361,18 @@ const MegaSystemDisplaySystem = new System({
             redrawPerimeterRing(state.perimeterGraphics, ringMode);
         }
         if (ringMode === 'danger') {
-            state.perimeterGraphics.alpha = 0.65 + 0.35 * Math.abs(Math.sin(time.time / 220));
+            state.perimeterGraphics.alpha = 0.65 + 0.35 * Math.abs(Math.sin(t / 220));
         } else {
             state.perimeterGraphics.alpha = 1;
         }
         setBannerState(state, warningText, warningDanger);
-
-        // 3. Pulsing Alien Boundary Guardian auras
-        const activeGuardianIds = new Set<string>();
-        const auraPulse = 1 + 0.12 * Math.sin(time.time / 180);
-        for (let i = 0; i < guardians.length; i++) {
-            const [gUuid, , mov] = guardians[i]!;
-            activeGuardianIds.add(gUuid);
-            let aura = state.guardianAuras.get(gUuid);
-            if (!aura) {
-                aura = new PIXI.Graphics();
-                aura.label = `AlienGuardianAura:${gUuid}`;
-                aura.zIndex = 2;
-                aura.circle(0, 0, 56).stroke({ width: 3, color: 0xe879f9, alpha: 0.72 });
-                aura.circle(0, 0, 68).stroke({ width: 2, color: 0xff2a55, alpha: 0.55 });
-                space.addChild(aura);
-                state.guardianAuras.set(gUuid, aura);
-            }
-            aura.visible = true;
-            aura.position.set(mov.position.x, mov.position.y);
-            aura.scale.set(auraPulse);
-        }
-        for (const [gUuid, aura] of state.guardianAuras) {
-            if (!activeGuardianIds.has(gUuid)) {
-                aura.destroy();
-                state.guardianAuras.delete(gUuid);
-            }
-        }
     },
 });
 
 export const MegaSystemDisplayPlugin: Plugin = {
     name: 'MegaSystemDisplayPlugin',
     build(world) {
-        world.resources.set(MegaSystemDisplayResource, {
-            guardianAuras: new Map(),
-        });
+        world.resources.set(MegaSystemDisplayResource, {});
         world.addSystem(MegaSystemDisplaySystem);
     },
     remove(world) {
@@ -357,12 +385,6 @@ export const MegaSystemDisplayPlugin: Plugin = {
             if (state.perimeterGraphics && !state.perimeterGraphics.destroyed) {
                 state.perimeterGraphics.destroy();
             }
-            for (const aura of state.guardianAuras.values()) {
-                if (!aura.destroyed) {
-                    aura.destroy();
-                }
-            }
-            state.guardianAuras.clear();
             state.warningBannerEl?.remove();
         }
         world.resources.delete(MegaSystemDisplayResource);

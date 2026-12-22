@@ -39,7 +39,7 @@ import {
     isConquestMode,
     playerConquestFaction,
 } from "./conquest_config";
-import { ALIEN_GUARDIAN_GOVT } from "./mega_system_layout";
+import { ALIEN_GUARDIAN_GOVT, MEGA_SAFE_RADIUS } from "./mega_system_layout";
 import { RealmModeResource } from "./realm";
 import { DeathEvent, DisabledComponent, PlayerDeathComponent } from "./death_plugin";
 import { DestructionStartedComponent } from "./destruction_state";
@@ -333,12 +333,13 @@ export function getShipCombatTactic(
     shipData: ShipData | undefined,
     weapons: WeaponsState | undefined,
     gameData: GameDataInterface,
+    forceAggressive = false,
 ): CombatTactic {
     if (!shipData) {
         return "dogfight";
     }
     const inherentAI = shipData.inherentAI;
-    if (inherentAI === 1 || inherentAI === 2 || (shipData.cargoCapacity > 100 && shipData.maxGuns <= 2)) {
+    if (!forceAggressive && (inherentAI === 1 || inherentAI === 2 || (shipData.cargoCapacity > 100 && shipData.maxGuns <= 2))) {
         return "defensive";
     }
     if (shipData.physics.mass >= 3000 || shipData.physics.turnRate < 1.2) {
@@ -428,7 +429,12 @@ export const FollowAI = new System({
             targetMovement.velocity,
             primaryWeapon,
         );
-        const tactic = getShipCombatTactic(shipData, weapons, gameData);
+        const tactic = getShipCombatTactic(
+            shipData,
+            weapons,
+            gameData,
+            selfGovt?.id === ALIEN_GUARDIAN_GOVT,
+        );
         const standoffMultiplier = shipData
             ? getShipAIProfile(shipData).weaponStandoffMultiplier
             : 1;
@@ -772,6 +778,7 @@ function canWeaponBearOnTarget(
     targetDistance: number | undefined,
     directAimAngle: Angle,
     directAngleDiff: number,
+    generousArc = false,
 ): boolean {
     const guidance = 'guidance' in weaponData ? weaponData.guidance : undefined;
     switch (guidance) {
@@ -790,7 +797,7 @@ function canWeaponBearOnTarget(
                     weaponData.turretBlindSpots,
                 );
             }
-            return directAngleDiff <= Math.PI * 0.36;
+            return directAngleDiff <= (generousArc ? Math.PI * 0.52 : Math.PI * 0.36);
         case 'frontQuadrant':
             return directAngleDiff < Math.PI / 4;
         case 'sidesQuadrant':
@@ -805,8 +812,10 @@ function canWeaponBearOnTarget(
             );
             const angleDiff = Math.abs(movement.rotation.distanceTo(aimAngle).angle);
             const maxArc = weaponData.type === 'BeamWeaponData'
-                ? 0.12
-                : guidance === 'rocket' ? 0.34 : 0.26;
+                ? (generousArc ? 0.22 : 0.12)
+                : guidance === 'rocket'
+                    ? (generousArc ? 0.42 : 0.34)
+                    : (generousArc ? 0.36 : 0.26);
             const targetAngularRadius = targetDistance && targetDistance > 0
                 ? Math.min(0.32, 28 / targetDistance)
                 : 0;
@@ -1186,6 +1195,19 @@ export const ShootAllWeaponsAI = new System({
             });
         }
 
+        const isAlienGuardian = selfGovt?.id === ALIEN_GUARDIAN_GOVT;
+        if (isAlienGuardian && movement) {
+            const safeSq = MEGA_SAFE_RADIUS * MEGA_SAFE_RADIUS;
+            const selfDistSq = movement.position.x * movement.position.x + movement.position.y * movement.position.y;
+            const targetDistSq = targetMovement
+                ? targetMovement.position.x * targetMovement.position.x + targetMovement.position.y * targetMovement.position.y
+                : 0;
+            if (selfDistSq <= safeSq || (targetMovement && targetDistSq <= safeSq)) {
+                stopAllWeapons(weapons, true);
+                return;
+            }
+        }
+
         const directAimAngle = movement && targetMovement
             ? new Angle(headingFromVector(toTargetX, toTargetY))
             : new Angle(0);
@@ -1244,6 +1266,7 @@ export const ShootAllWeaponsAI = new System({
                     targetDistance,
                     directAimAngle,
                     directAngleDiff,
+                    isAlienGuardian,
                 );
             if (!canBear) {
                 if (weapon.firing) weapon.firing = false;
@@ -1314,7 +1337,7 @@ export const ShootAllWeaponsAI = new System({
             // Secondary salvo spacing & target-discipline check runs AFTER canBear and
             // line-of-fire so cooldowns only start when a shot can actually be fired.
             const tier = classifyWeaponOrdnanceTier(weaponData);
-            if (shouldHoldSecondaryForDiscipline(
+            if (!isAlienGuardian && shouldHoldSecondaryForDiscipline(
                 selfEntity,
                 id,
                 weaponData,
