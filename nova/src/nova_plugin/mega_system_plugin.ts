@@ -44,6 +44,7 @@ import {
     MEGA_STAR_HEAT_DPS,
     MEGA_STAR_RADIUS,
     megaSystemPlanetOrbitPosition,
+    resolveMegaSystemStellarRoles,
     sortMegaSystemPlanetIds,
 } from './mega_system_layout';
 import { GovtComponent } from './npc_components';
@@ -168,12 +169,32 @@ export const MegaSystemPlanetLayoutSystem = new System({
             return;
         }
         runtime.laidOutPlanetIds = sig;
+        const roles = resolveMegaSystemStellarRoles(
+            sorted.map(([, planet, , planetData]) => ({
+                id: planet.id,
+                flags: planet.flags ?? planetData?.flags,
+                canLand: planet.canLand ?? planetData?.canLand,
+                inhabited: planet.inhabited ?? planetData?.inhabited,
+                name: planet.name ?? planetData?.name,
+            })),
+        );
         for (let i = 0; i < sorted.length; i++) {
-            const [, , movement, planetData] = sorted[i]!;
+            const [, planet, movement, planetData] = sorted[i]!;
             const [ox, oy] = megaSystemPlanetOrbitPosition(i, sorted.length);
             movement.position = new Position(ox, oy);
+            const role = roles.get(planet.id);
+            if (role) {
+                planet.flags = role.flags;
+                planet.canLand = role.canLand;
+                planet.inhabited = role.inhabited;
+            }
             if (planetData) {
                 planetData.position = [ox, oy];
+                if (role) {
+                    planetData.flags = role.flags;
+                    planetData.canLand = role.canLand;
+                    planetData.inhabited = role.inhabited;
+                }
             }
         }
     },

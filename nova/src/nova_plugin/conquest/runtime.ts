@@ -409,6 +409,8 @@ export interface ConquestSystemPlanet {
     readonly position: Position;
     readonly radius: number;
     readonly canLand: boolean;
+    readonly isStation: boolean;
+    readonly inhabited: boolean;
 }
 
 function planetRadiusFromHull(hull?: Hull): number {
@@ -429,17 +431,18 @@ function planetRadiusFromHull(hull?: Hull): number {
     return 80;
 }
 
-const landablePlanetsScratch: ConquestSystemPlanet[] = [];
 const allPlanetsScratch: ConquestSystemPlanet[] = [];
 const cachedSystemPlanets = new WeakMap<object, Map<string, ConquestSystemPlanet[]>>();
 
 function fallbackOriginPlanetForSystem(systemId: string): ConquestSystemPlanet {
     return {
         id: systemId === CONQUEST_AURORA_SYSTEM ? CONQUEST_AURORA_PLANET : CONQUEST_SOL_PLANET,
-        name: CONQUEST_SYSTEM_LABELS[systemId] ?? 'Station',
+        name: CONQUEST_SYSTEM_LABELS[systemId] ?? 'Homeworld',
         position: ORIGIN_POSITION,
         radius: 80,
         canLand: true,
+        isStation: false,
+        inhabited: true,
     };
 }
 
@@ -447,7 +450,7 @@ export type ConquestPlanetRowInput = readonly [
     string,
     MovementState,
     PlanetType,
-    { name?: string } | undefined,
+    { name?: string; flags?: number; inhabited?: boolean } | undefined,
     Hull | undefined,
 ] | readonly [string, MovementState, PlanetType];
 
@@ -456,7 +459,6 @@ export function resolveConquestSystemPlanets(
     systemId: string,
     livePlanets: ReadonlyArray<ConquestPlanetRowInput>,
 ): ConquestSystemPlanet[] {
-    landablePlanetsScratch.length = 0;
     allPlanetsScratch.length = 0;
     for (let i = 0; i < livePlanets.length; i++) {
         const entry = livePlanets[i]!;
@@ -465,22 +467,25 @@ export function resolveConquestSystemPlanets(
         const planet = entry[2];
         const planetData = entry.length > 3 ? entry[3] : undefined;
         const hull = entry.length > 4 ? entry[4] : undefined;
-        const canLand = planet.inhabited !== false && planet.canLand !== false;
-        const meta: ConquestSystemPlanet = {
+        const flags = planet.flags ?? planetData?.flags;
+        const name = planet.name ?? planetData?.name ?? planet.id;
+        const inhabited = planet.inhabited !== false
+            && planetData?.inhabited !== false
+            && (flags === undefined || (flags & 0x0020) === 0);
+        const isStation = flags !== undefined
+            ? (flags & 0x0010) !== 0
+            : /\b(station|depot|orbital|starport)\b/i.test(name);
+        const canLand = inhabited && planet.canLand !== false;
+        allPlanetsScratch.push({
             uuid: entityUuid,
             id: planet.id,
-            name: planet.name ?? planetData?.name ?? planet.id,
+            name,
             position: pos,
             radius: planetRadiusFromHull(hull),
             canLand,
-        };
-        allPlanetsScratch.push(meta);
-        if (canLand) {
-            landablePlanetsScratch.push(meta);
-        }
-    }
-    if (landablePlanetsScratch.length > 0) {
-        return landablePlanetsScratch;
+            isStation,
+            inhabited,
+        });
     }
     if (allPlanetsScratch.length > 0) {
         return allPlanetsScratch;
@@ -499,12 +504,20 @@ export function resolveConquestSystemPlanets(
     for (const pid of sys?.planets ?? []) {
         const planet = gameData.data.Planet.getCached?.(pid);
         if (planet?.position) {
+            const flags = planet.flags;
+            const inhabited = planet.inhabited !== false
+                && (flags === undefined || (flags & 0x0020) === 0);
+            const isStation = flags !== undefined
+                ? (flags & 0x0010) !== 0
+                : /\b(station|depot|orbital|starport)\b/i.test(planet.name || '');
             cachedList.push({
                 id: planet.id,
                 name: planet.name || planet.id,
                 position: new Position(planet.position[0], planet.position[1]),
                 radius: 80,
-                canLand: true,
+                canLand: inhabited && planet.canLand !== false,
+                isStation,
+                inhabited,
             });
         }
     }

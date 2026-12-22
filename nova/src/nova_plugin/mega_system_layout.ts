@@ -93,6 +93,102 @@ export function megaSystemPlanetOrbitPositionForId(
     return megaSystemPlanetOrbitPosition(idx, sorted.length);
 }
 
+export interface MegaStellarRoleInput {
+    readonly id: string;
+    readonly flags?: number;
+    readonly canLand?: boolean;
+    readonly inhabited?: boolean;
+    readonly name?: string;
+}
+
+export interface MegaStellarRoleOverride {
+    readonly flags: number;
+    readonly canLand: boolean;
+    readonly inhabited: boolean;
+    readonly isStation: boolean;
+}
+
+const FLAG_CAN_LAND = 0x0001;
+const FLAG_IS_STATION = 0x0010;
+const FLAG_UNINHABITED = 0x0020;
+
+/**
+ * Guarantees that the star-centered FFA Mega-System (`ffa_mega`) always has a
+ * complete economic mix around the central star:
+ * - Earth (`nova:128`, slot 0) remains an inhabited planet (harvestable + port).
+ * - At least one inhabited Space Station (cannot be harvested; +25% trade bonus).
+ * - At least one Uninhabited Planet (rich orbital harvesting; cannot sell cargo).
+ * Existing retail station / uninhabited flags are preserved verbatim; fallback
+ * designations only apply deterministically when a role is missing.
+ */
+export function resolveMegaSystemStellarRoles(
+    stellars: readonly MegaStellarRoleInput[],
+): Map<string, MegaStellarRoleOverride> {
+    const sortedIds = sortMegaSystemPlanetIds(stellars.map(s => s.id));
+    const byId = new Map<string, MegaStellarRoleInput>();
+    for (const s of stellars) {
+        byId.set(s.id, s);
+    }
+
+    const result = new Map<string, MegaStellarRoleOverride>();
+    let hasInhabitedStation = false;
+    let hasUninhabitedPlanet = false;
+
+    for (const id of sortedIds) {
+        const raw = byId.get(id)!;
+        const baseFlags = typeof raw.flags === 'number' && Number.isFinite(raw.flags)
+            ? raw.flags
+            : ((raw.canLand !== false ? FLAG_CAN_LAND : 0) | (raw.inhabited === false ? FLAG_UNINHABITED : 0));
+        const isStation = (baseFlags & FLAG_IS_STATION) !== 0
+            || (raw.flags === undefined && /\b(station|depot|orbital|starport)\b/i.test(raw.name ?? ''));
+        const inhabited = raw.inhabited !== false && (baseFlags & FLAG_UNINHABITED) === 0;
+        const canLand = raw.canLand !== false && (baseFlags & FLAG_CAN_LAND) !== 0;
+
+        if (isStation && inhabited && canLand) {
+            hasInhabitedStation = true;
+        }
+        if (!isStation && !inhabited) {
+            hasUninhabitedPlanet = true;
+        }
+        result.set(id, { flags: baseFlags, canLand, inhabited, isStation });
+    }
+
+    // Reserve Earth (`nova:128`) at slot 0 as the inhabited starting home planet.
+    const candidates = sortedIds.filter(id => id !== 'nova:128');
+
+    if (!hasInhabitedStation && candidates.length >= 2) {
+        // Pick an inner/mid non-Earth slot (prefer slot index 1 of non-Earth stellars)
+        const stationId = candidates[Math.min(1, candidates.length - 1)]!;
+        const prev = result.get(stationId)!;
+        const nextFlags = (prev.flags | FLAG_CAN_LAND | FLAG_IS_STATION) & ~FLAG_UNINHABITED;
+        result.set(stationId, {
+            flags: nextFlags,
+            canLand: true,
+            inhabited: true,
+            isStation: true,
+        });
+    }
+
+    if (!hasUninhabitedPlanet && candidates.length >= 3) {
+        // Pick the outermost non-Earth, non-station planet (and a 2nd one if >= 6 stellars)
+        const planetCandidates = candidates.filter(id => !result.get(id)?.isStation);
+        const targetCount = sortedIds.length >= 6 && planetCandidates.length >= 3 ? 2 : 1;
+        for (let k = 0; k < targetCount && k < planetCandidates.length; k++) {
+            const uninhId = planetCandidates[planetCandidates.length - 1 - k]!;
+            const prev = result.get(uninhId)!;
+            const nextFlags = (prev.flags | FLAG_UNINHABITED) & ~FLAG_IS_STATION;
+            result.set(uninhId, {
+                flags: nextFlags,
+                canLand: prev.canLand,
+                inhabited: false,
+                isStation: false,
+            });
+        }
+    }
+
+    return result;
+}
+
 export type MegaBeltRing = 'inner_rare' | 'mid_industrial' | 'outer_common';
 
 export function megaSystemBeltRingForRadius(radius: number): MegaBeltRing {

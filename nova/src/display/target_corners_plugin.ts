@@ -11,7 +11,7 @@ import { GameData } from "../client/gamedata/GameData";
 import { GameDataResource } from "../nova_plugin/game_data_resource";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { TargetComponent } from "../nova_plugin/target_component";
-import { AsteroidComponent } from "../nova_plugin/asteroid_plugin";
+import { AsteroidComponent, OreComponent } from "../nova_plugin/asteroid_plugin";
 import { DisabledComponent } from "../nova_plugin/disabled_plugin";
 import { GovtComponent } from "../nova_plugin/npc_components";
 import { ConquestBotComponent, isConquestMode, isFfaMode, playerConquestFaction } from "../nova_plugin/conquest_config";
@@ -413,6 +413,7 @@ const TargetEntityQuery = new Query([
     Optional(HiredEscortComponent),
     Optional(ConquestBotComponent),
     Optional(AsteroidComponent),
+    Optional(OreComponent),
     Optional(ShieldComponent),
     Optional(ArmorComponent),
 ] as const);
@@ -456,10 +457,13 @@ const DrawTargetCornersSystem = new System({
         let showHealth = false;
         const targetComponents = runQuery(TargetEntityQuery, target)[0];
         if (targetComponents) {
-            const [disabled, targetGovt, targetLock, targetPlayer, targetEscort, conquestBot, asteroid, shield, armor] = targetComponents;
+            const [disabled, targetGovt, targetLock, targetPlayer, targetEscort, conquestBot, asteroid, ore, shield, armor] = targetComponents;
             const inFfa = isFfaMode(playerState);
             const isWingmate = !inFfa && areWingmates(playerState, targetPlayer);
-            if (asteroid) {
+            if (ore) {
+                targetCorners.setStyle("neutral");
+                callsign = `${ore.commodity} (${ore.tons}t)`;
+            } else if (asteroid) {
                 targetCorners.setStyle("neutral");
                 callsign = undefined;
                 if (armor && armor.max > 0 && armor.current < armor.max) {

@@ -8,14 +8,10 @@ import * as PIXI from 'pixi.js';
 import { OreComponent } from '../nova_plugin/asteroid_plugin';
 import { ConquestCargoRarity, conquestCargoRarity } from '../nova_plugin/conquest_cargo';
 import { AnimationGraphicComponent, ObjectDrawSystem } from './animation_graphic_plugin';
+import { OreShapeKind, renderOre3DToCanvas } from './ore_3d_mesh';
 
-export type OreShapeKind =
-    | 'ice_shard'
-    | 'ore_nugget'
-    | 'alloy_crate'
-    | 'fuel_cell'
-    | 'crystal_cluster'
-    | 'salvage_core';
+export type { OreShapeKind };
+export { renderOre3DToCanvas };
 
 export interface OreVisualSpec {
     readonly rarity: ConquestCargoRarity;
@@ -217,459 +213,63 @@ export function oreVisualSpec(
     };
 }
 
-function hexCss(color: number, alpha = 1): string {
-    const r = (color >> 16) & 0xff;
-    const g = (color >> 8) & 0xff;
-    const b = color & 0xff;
-    return alpha >= 1 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${alpha})`;
-}
+export const ORE_3D_FRAME_COUNT = 24;
 
-function fillPoly(
-    ctx: CanvasRenderingContext2D,
-    points: readonly (readonly [number, number])[],
-    fill: string | CanvasGradient,
-    stroke?: string,
-    lineWidth = 1.2,
-): void {
-    if (points.length < 3) return;
-    ctx.beginPath();
-    ctx.moveTo(points[0]![0], points[0]![1]);
-    for (let i = 1; i < points.length; i++) {
-        ctx.lineTo(points[i]![0], points[i]![1]);
-    }
-    ctx.closePath();
-    ctx.fillStyle = fill;
-    ctx.fill();
-    if (stroke) {
-        ctx.strokeStyle = stroke;
-        ctx.lineWidth = lineWidth;
-        ctx.lineJoin = 'round';
-        ctx.stroke();
-    }
-}
-
-function drawRoundedRectPath(
-    ctx: CanvasRenderingContext2D,
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-    r: number,
-): void {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y);
-    ctx.lineTo(x + w - r, y);
-    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
-    ctx.lineTo(x + w, y + h - r);
-    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
-    ctx.lineTo(x + r, y + h);
-    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
-    ctx.lineTo(x, y + r);
-    ctx.quadraticCurveTo(x, y, x + r, y);
-    ctx.closePath();
-}
-
-function renderIceShard3D(ctx: CanvasRenderingContext2D, spec: OreVisualSpec): void {
-    // 3D faceted glacial prism tilted gently with crisp directional top-left lighting
-    const topFacet: [number, number][] = [[30, 8], [46, 17], [34, 29], [16, 22]];
-    const leftFacet: [number, number][] = [[16, 22], [34, 29], [28, 54], [14, 42]];
-    const rightFacet: [number, number][] = [[46, 17], [51, 36], [35, 55], [28, 54], [34, 29]];
-    const tipShadow: [number, number][] = [[51, 36], [42, 52], [35, 55]];
-
-    const topGrad = ctx.createLinearGradient(16, 8, 46, 29);
-    topGrad.addColorStop(0, hexCss(spec.highlightColor));
-    topGrad.addColorStop(1, hexCss(spec.primaryColor));
-    fillPoly(ctx, topFacet, topGrad, hexCss(spec.shadowColor, 0.85), 1.4);
-
-    const leftGrad = ctx.createLinearGradient(14, 22, 34, 54);
-    leftGrad.addColorStop(0, hexCss(spec.primaryColor));
-    leftGrad.addColorStop(1, hexCss(spec.secondaryColor));
-    fillPoly(ctx, leftFacet, leftGrad, hexCss(spec.shadowColor, 0.9), 1.4);
-
-    const rightGrad = ctx.createLinearGradient(34, 24, 51, 55);
-    rightGrad.addColorStop(0, hexCss(spec.secondaryColor));
-    rightGrad.addColorStop(1, hexCss(spec.shadowColor));
-    fillPoly(ctx, rightFacet, rightGrad, hexCss(spec.shadowColor, 0.95), 1.4);
-
-    fillPoly(ctx, tipShadow, hexCss(spec.shadowColor, 0.92));
-
-    // Crisp specular ridge lines
-    ctx.strokeStyle = hexCss(0xffffff, 0.85);
-    ctx.lineWidth = 1.6;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(30, 9);
-    ctx.lineTo(17, 22);
-    ctx.lineTo(34, 29);
-    ctx.stroke();
-
-    ctx.strokeStyle = hexCss(spec.highlightColor, 0.65);
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    ctx.moveTo(34, 29);
-    ctx.lineTo(29, 51);
-    ctx.stroke();
-}
-
-function renderOreNugget3D(ctx: CanvasRenderingContext2D, spec: OreVisualSpec): void {
-    // Chunky beveled angular mineral chunk with top plateau and directional side facets
-    const outer: [number, number][] = [
-        [22, 11], [41, 13], [53, 25], [49, 44], [34, 53], [16, 48], [11, 30],
-    ];
-    const plateau: [number, number][] = [
-        [24, 19], [39, 20], [43, 30], [34, 39], [21, 35], [19, 26],
-    ];
-
-    // Base shadow silhouette
-    fillPoly(ctx, outer, hexCss(spec.shadowColor), hexCss(0x14181f), 1.8);
-
-    // Upper-left lit bevels
-    fillPoly(ctx, [[22, 11], [41, 13], [39, 20], [24, 19]], hexCss(spec.highlightColor, 0.92));
-    fillPoly(ctx, [[11, 30], [22, 11], [24, 19], [19, 26]], hexCss(spec.primaryColor));
-    fillPoly(ctx, [[11, 30], [19, 26], [21, 35], [16, 48]], hexCss(spec.secondaryColor));
-
-    // Mid-right and lower-right shaded bevels
-    fillPoly(ctx, [[41, 13], [53, 25], [43, 30], [39, 20]], hexCss(spec.secondaryColor));
-    fillPoly(ctx, [[53, 25], [49, 44], [34, 39], [43, 30]], hexCss(spec.shadowColor, 0.92));
-    fillPoly(ctx, [[16, 48], [21, 35], [34, 39], [49, 44], [34, 53]], hexCss(spec.shadowColor));
-
-    // Lit top mineral plateau
-    const topGrad = ctx.createLinearGradient(19, 19, 43, 39);
-    topGrad.addColorStop(0, hexCss(spec.highlightColor));
-    topGrad.addColorStop(0.55, hexCss(spec.primaryColor));
-    topGrad.addColorStop(1, hexCss(spec.secondaryColor));
-    fillPoly(ctx, plateau, topGrad, hexCss(spec.shadowColor, 0.7), 1.1);
-
-    // Metallic ore vein glints
-    ctx.strokeStyle = hexCss(0xffffff, 0.78);
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(24, 19);
-    ctx.lineTo(38, 20);
-    ctx.stroke();
-
-    ctx.fillStyle = hexCss(0xffffff, 0.75);
-    ctx.beginPath();
-    ctx.arc(28, 26, 1.8, 0, Math.PI * 2);
-    ctx.arc(36, 32, 1.3, 0, Math.PI * 2);
-    ctx.fill();
-}
-
-function renderAlloyCrate3D(ctx: CanvasRenderingContext2D, spec: OreVisualSpec): void {
-    // 3D beveled metallic cargo ingot crate with structural strapping bands & dark seam
-    ctx.save();
-    ctx.translate(32, 32);
-    ctx.rotate(-0.22);
-
-    // Drop shadow / underside bevel
-    drawRoundedRectPath(ctx, -21, -17, 42, 34, 6);
-    ctx.fillStyle = hexCss(spec.shadowColor);
-    ctx.fill();
-    ctx.strokeStyle = hexCss(0x11151c);
-    ctx.lineWidth = 1.8;
-    ctx.stroke();
-
-    // Main 3D metallic top-lit face
-    const bodyGrad = ctx.createLinearGradient(-20, -16, 20, 16);
-    bodyGrad.addColorStop(0, hexCss(spec.highlightColor));
-    bodyGrad.addColorStop(0.32, hexCss(spec.primaryColor));
-    bodyGrad.addColorStop(0.78, hexCss(spec.secondaryColor));
-    bodyGrad.addColorStop(1, hexCss(spec.shadowColor));
-    drawRoundedRectPath(ctx, -19, -15, 38, 30, 5);
-    ctx.fillStyle = bodyGrad;
-    ctx.fill();
-
-    // Recessed inner metallic panel
-    drawRoundedRectPath(ctx, -15, -10, 30, 20, 3);
-    const panelGrad = ctx.createLinearGradient(-15, -10, 15, 10);
-    panelGrad.addColorStop(0, hexCss(spec.shadowColor, 0.78));
-    panelGrad.addColorStop(0.5, hexCss(spec.primaryColor, 0.9));
-    panelGrad.addColorStop(1, hexCss(spec.highlightColor, 0.65));
-    ctx.fillStyle = panelGrad;
-    ctx.fill();
-    ctx.strokeStyle = hexCss(spec.shadowColor, 0.9);
-    ctx.lineWidth = 1.2;
-    ctx.stroke();
-
-    // Two forged metallic strapping bands wrapping across the crate
-    for (const bx of [-10, 5]) {
-        const bandGrad = ctx.createLinearGradient(bx, -16, bx + 5, 16);
-        bandGrad.addColorStop(0, hexCss(spec.highlightColor));
-        bandGrad.addColorStop(0.45, hexCss(spec.secondaryColor));
-        bandGrad.addColorStop(1, hexCss(spec.shadowColor));
-        ctx.fillStyle = bandGrad;
-        ctx.fillRect(bx, -15.5, 5, 31);
-        ctx.strokeStyle = hexCss(spec.shadowColor, 0.85);
-        ctx.lineWidth = 1;
-        ctx.strokeRect(bx, -15.5, 5, 31);
-    }
-
-    // Center recessed seam & corner rivets
-    ctx.strokeStyle = hexCss(spec.shadowColor, 0.85);
-    ctx.lineWidth = 1.3;
-    ctx.beginPath();
-    ctx.moveTo(-15, 0);
-    ctx.lineTo(15, 0);
-    ctx.stroke();
-
-    // Crisp top-left specular bevel edge
-    ctx.strokeStyle = hexCss(0xffffff, 0.8);
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(-16, -14.5);
-    ctx.lineTo(14, -14.5);
-    ctx.moveTo(-18.5, -11);
-    ctx.lineTo(-18.5, 9);
-    ctx.stroke();
-
-    ctx.restore();
-}
-
-function renderFuelCell3D(ctx: CanvasRenderingContext2D, spec: OreVisualSpec): void {
-    // 3D cylindrical pressurized fuel canister with metallic dome end-caps & teal sight-glass core
-    ctx.save();
-    ctx.translate(32, 32);
-    ctx.rotate(-0.48);
-
-    // Outer dark metallic contour
-    drawRoundedRectPath(ctx, -23, -12, 46, 24, 11);
-    ctx.fillStyle = hexCss(spec.shadowColor);
-    ctx.fill();
-    ctx.strokeStyle = hexCss(0x101820);
-    ctx.lineWidth = 1.8;
-    ctx.stroke();
-
-    // Metallic silver end-caps (cylindrical shading top-to-bottom)
-    const capGrad = ctx.createLinearGradient(0, -11, 0, 11);
-    capGrad.addColorStop(0, hexCss(0xf2f7fc));
-    capGrad.addColorStop(0.32, hexCss(spec.secondaryColor));
-    capGrad.addColorStop(0.72, hexCss(0x616f7d));
-    capGrad.addColorStop(1, hexCss(0x28323c));
-    drawRoundedRectPath(ctx, -21, -10.5, 42, 21, 9.5);
-    ctx.fillStyle = capGrad;
-    ctx.fill();
-
-    // Recessed pressurized teal core chamber in center
-    const coreGrad = ctx.createLinearGradient(0, -9, 0, 9);
-    coreGrad.addColorStop(0, hexCss(spec.highlightColor));
-    coreGrad.addColorStop(0.28, hexCss(spec.primaryColor));
-    coreGrad.addColorStop(0.75, hexCss(0x1d8c7d));
-    coreGrad.addColorStop(1, hexCss(spec.shadowColor));
-    ctx.fillStyle = coreGrad;
-    ctx.fillRect(-11, -9.5, 22, 19);
-
-    // Brushed steel collar rings flanking the fuel core
-    for (const rx of [-12.5, 9.5]) {
-        const ringGrad = ctx.createLinearGradient(0, -11, 0, 11);
-        ringGrad.addColorStop(0, hexCss(0xffffff));
-        ringGrad.addColorStop(0.4, hexCss(0x9aa8b6));
-        ringGrad.addColorStop(1, hexCss(0x2d3742));
-        ctx.fillStyle = ringGrad;
-        ctx.fillRect(rx, -10.5, 3.2, 21);
-        ctx.strokeStyle = hexCss(0x182028, 0.8);
-        ctx.lineWidth = 0.9;
-        ctx.strokeRect(rx, -10.5, 3.2, 21);
-    }
-
-    // Specular glass highlight strip along top cylinder ridge
-    ctx.strokeStyle = hexCss(0xffffff, 0.85);
-    ctx.lineWidth = 2.0;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(-16, -6.2);
-    ctx.lineTo(15, -6.2);
-    ctx.stroke();
-
-    ctx.restore();
-}
-
-function renderCrystalCluster3D(ctx: CanvasRenderingContext2D, spec: OreVisualSpec): void {
-    // 3D multi-faceted twin crystal cluster emerging from a dark rocky mineral base
-    // 1. Secondary angled side spire (behind right)
-    const sideLeft: [number, number][] = [[34, 42], [44, 16], [50, 21], [42, 46]];
-    const sideRight: [number, number][] = [[50, 21], [54, 29], [46, 48], [42, 46]];
-    fillPoly(ctx, sideLeft, hexCss(spec.primaryColor), hexCss(spec.shadowColor, 0.9), 1.3);
-    fillPoly(ctx, sideRight, hexCss(spec.shadowColor, 0.92), hexCss(spec.shadowColor), 1.2);
-
-    // 2. Small left accent shard
-    const smallLeft: [number, number][] = [[13, 27], [20, 23], [24, 46], [16, 45]];
-    const smallRight: [number, number][] = [[20, 23], [27, 29], [27, 47], [24, 46]];
-    fillPoly(ctx, smallLeft, hexCss(spec.highlightColor, 0.95), hexCss(spec.shadowColor, 0.85), 1.2);
-    fillPoly(ctx, smallRight, hexCss(spec.secondaryColor), hexCss(spec.shadowColor, 0.85), 1.2);
-
-    // 3. Main central tall hexagonal crystal spire with pyramidal tip
-    const tipLeft: [number, number][] = [[30, 6], [21, 18], [30, 22]];
-    const tipRight: [number, number][] = [[30, 6], [30, 22], [40, 17]];
-    const shaftLeft: [number, number][] = [[21, 18], [30, 22], [30, 48], [21, 46]];
-    const shaftRight: [number, number][] = [[30, 22], [40, 17], [39, 46], [30, 48]];
-
-    fillPoly(ctx, tipLeft, hexCss(spec.highlightColor), hexCss(spec.shadowColor, 0.8), 1.2);
-    fillPoly(ctx, tipRight, hexCss(spec.primaryColor), hexCss(spec.shadowColor, 0.85), 1.2);
-
-    const leftGrad = ctx.createLinearGradient(21, 18, 30, 48);
-    leftGrad.addColorStop(0, hexCss(spec.highlightColor));
-    leftGrad.addColorStop(0.45, hexCss(spec.primaryColor));
-    leftGrad.addColorStop(1, hexCss(spec.secondaryColor));
-    fillPoly(ctx, shaftLeft, leftGrad, hexCss(spec.shadowColor, 0.85), 1.3);
-
-    const rightGrad = ctx.createLinearGradient(30, 17, 40, 48);
-    rightGrad.addColorStop(0, hexCss(spec.secondaryColor));
-    rightGrad.addColorStop(1, hexCss(spec.shadowColor));
-    fillPoly(ctx, shaftRight, rightGrad, hexCss(spec.shadowColor, 0.95), 1.3);
-
-    // 4. Dark faceted mineral matrix base grounding the cluster
-    const baseRock: [number, number][] = [
-        [15, 44], [25, 41], [41, 42], [49, 46], [43, 55], [22, 55],
-    ];
-    const baseGrad = ctx.createLinearGradient(15, 42, 49, 55);
-    baseGrad.addColorStop(0, hexCss(0x4e5866));
-    baseGrad.addColorStop(1, hexCss(0x1b2028));
-    fillPoly(ctx, baseRock, baseGrad, hexCss(0x0f1218), 1.4);
-
-    // 5. Crisp white specular ridge highlights
-    ctx.strokeStyle = hexCss(0xffffff, 0.9);
-    ctx.lineWidth = 1.6;
-    ctx.lineCap = 'round';
-    ctx.beginPath();
-    ctx.moveTo(30, 7);
-    ctx.lineTo(30, 42);
-    ctx.moveTo(44, 17);
-    ctx.lineTo(42, 36);
-    ctx.stroke();
-}
-
-function renderSalvageCore3D(ctx: CanvasRenderingContext2D, spec: OreVisualSpec): void {
-    // 3D beveled octagonal metallic reactor core / gilded relic housing
-    const cx = 32;
-    const cy = 32;
-    const oct = (radius: number): [number, number][] => {
-        const pts: [number, number][] = [];
-        for (let i = 0; i < 8; i++) {
-            const a = (i * Math.PI) / 4 + Math.PI / 8;
-            pts.push([cx + Math.cos(a) * radius, cy + Math.sin(a) * radius]);
-        }
-        return pts;
-    };
-
-    const outerPts = oct(24);
-    const bevelPts = oct(19);
-    const goldPts = oct(15.5);
-
-    // Outer gunmetal beveled armor housing (8 individually lit bevel segments)
-    fillPoly(ctx, outerPts, hexCss(spec.shadowColor), hexCss(0x0d1016), 2.0);
-    for (let i = 0; i < 8; i++) {
-        const next = (i + 1) % 8;
-        const midAngle = ((i + 0.5) * Math.PI) / 4 + Math.PI / 8;
-        // Directional top-left key light dot product
-        const light = -(Math.cos(midAngle) * 0.72 + Math.sin(midAngle) * 0.72);
-        const facetColor = light > 0.35
-            ? hexCss(0x9aa6b5)
-            : light > -0.15
-                ? hexCss(spec.secondaryColor)
-                : hexCss(spec.shadowColor);
-        fillPoly(
-            ctx,
-            [outerPts[i]!, outerPts[next]!, bevelPts[next]!, bevelPts[i]!],
-            facetColor,
-            hexCss(0x141922, 0.8),
-            1.0,
-        );
-    }
-
-    // Gilded gold beveled trim frame
-    const goldGrad = ctx.createLinearGradient(14, 14, 50, 50);
-    goldGrad.addColorStop(0, hexCss(spec.highlightColor));
-    goldGrad.addColorStop(0.45, hexCss(spec.primaryColor));
-    goldGrad.addColorStop(1, hexCss(0x8c6216));
-    fillPoly(ctx, bevelPts, goldGrad, hexCss(0x2b1e08), 1.3);
-
-    // Recessed dark inner reactor chamber
-    fillPoly(ctx, goldPts, hexCss(0x171d26), hexCss(0x0b0e14), 1.2);
-
-    // 4 bolted metallic corner lugs
-    for (let i = 0; i < 4; i++) {
-        const a = (i * Math.PI) / 2 + Math.PI / 4;
-        const lx = cx + Math.cos(a) * 18.5;
-        const ly = cy + Math.sin(a) * 18.5;
-        ctx.beginPath();
-        ctx.arc(lx, ly, 2.2, 0, Math.PI * 2);
-        ctx.fillStyle = hexCss(spec.highlightColor, 0.9);
-        ctx.fill();
-        ctx.strokeStyle = hexCss(0x1f252e);
-        ctx.lineWidth = 0.9;
-        ctx.stroke();
-    }
-
-    // 3D spherical glowing reactor core eye
-    const coreGrad = ctx.createRadialGradient(cx - 3.5, cy - 3.5, 1.5, cx, cy, 10.5);
-    coreGrad.addColorStop(0, hexCss(0xffffff));
-    coreGrad.addColorStop(0.32, hexCss(spec.highlightColor));
-    coreGrad.addColorStop(0.72, hexCss(spec.primaryColor));
-    coreGrad.addColorStop(1, hexCss(0x6e4208));
-    ctx.beginPath();
-    ctx.arc(cx, cy, 10, 0, Math.PI * 2);
-    ctx.fillStyle = coreGrad;
-    ctx.fill();
-    ctx.strokeStyle = hexCss(spec.highlightColor, 0.75);
-    ctx.lineWidth = 1.1;
-    ctx.stroke();
-
-    // Crisp off-center specular lens glint
-    ctx.beginPath();
-    ctx.arc(cx - 3.5, cy - 3.8, 2.4, 0, Math.PI * 2);
-    ctx.fillStyle = hexCss(0xffffff, 0.95);
-    ctx.fill();
-}
-
-const cachedOreTextures = new Map<string, PIXI.Texture>();
+const cachedOre3DFrames = new Map<string, readonly PIXI.Texture[]>();
 
 function oreTextureCacheKey(spec: OreVisualSpec): string {
     return `${spec.shape}:${spec.primaryColor.toString(16)}:${spec.secondaryColor.toString(16)}:${spec.highlightColor.toString(16)}:${spec.shadowColor.toString(16)}`;
 }
 
-function getOrCreateOre3DTexture(spec: OreVisualSpec): PIXI.Texture | undefined {
+/**
+ * Lazily renders and caches a 24-frame seamless 3D tumble loop for a given
+ * collectible shape & palette (`64x64` supersampled frames, zero per-frame
+ * canvas drawing or allocation during flight).
+ */
+function getOrCreateOre3DFrames(spec: OreVisualSpec): readonly PIXI.Texture[] | undefined {
     if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
         return undefined;
     }
     const key = oreTextureCacheKey(spec);
-    const existing = cachedOreTextures.get(key);
-    if (existing && !existing.destroyed) {
+    const existing = cachedOre3DFrames.get(key);
+    if (existing && existing.length === ORE_3D_FRAME_COUNT && !existing[0]!.destroyed) {
         return existing;
     }
 
-    const canvas = document.createElement('canvas');
-    canvas.width = SUPERSAMPLED_TEXTURE_SIZE;
-    canvas.height = SUPERSAMPLED_TEXTURE_SIZE;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-        return undefined;
-    }
-    ctx.clearRect(0, 0, SUPERSAMPLED_TEXTURE_SIZE, SUPERSAMPLED_TEXTURE_SIZE);
-
-    switch (spec.shape) {
-        case 'ice_shard':
-            renderIceShard3D(ctx, spec);
-            break;
-        case 'ore_nugget':
-            renderOreNugget3D(ctx, spec);
-            break;
-        case 'alloy_crate':
-            renderAlloyCrate3D(ctx, spec);
-            break;
-        case 'fuel_cell':
-            renderFuelCell3D(ctx, spec);
-            break;
-        case 'crystal_cluster':
-            renderCrystalCluster3D(ctx, spec);
-            break;
-        case 'salvage_core':
-            renderSalvageCore3D(ctx, spec);
-            break;
+    const frames: PIXI.Texture[] = [];
+    for (let i = 0; i < ORE_3D_FRAME_COUNT; i++) {
+        const canvas = document.createElement('canvas');
+        canvas.width = SUPERSAMPLED_TEXTURE_SIZE;
+        canvas.height = SUPERSAMPLED_TEXTURE_SIZE;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+            for (const tex of frames) {
+                tex.destroy(true);
+            }
+            return undefined;
+        }
+        const phase = (i / ORE_3D_FRAME_COUNT) * Math.PI * 2;
+        const yaw = phase;
+        const pitchOffset = Math.sin(phase) * 0.24;
+        const rollOffset = Math.cos(phase) * 0.14;
+        renderOre3DToCanvas(ctx, SUPERSAMPLED_TEXTURE_SIZE, spec, yaw, pitchOffset, rollOffset);
+        frames.push(PIXI.Texture.from(canvas));
     }
 
-    const texture = PIXI.Texture.from(canvas);
-    cachedOreTextures.set(key, texture);
-    return texture;
+    cachedOre3DFrames.set(key, frames);
+    return frames;
+}
+
+export function ore3DFrameIndex(
+    timeSec: number,
+    phase: number,
+    spinRate: number,
+    frameCount = ORE_3D_FRAME_COUNT,
+): number {
+    const rate = Number.isFinite(spinRate) && Math.abs(spinRate) > 0.05 ? spinRate : 1.15;
+    const raw = ((timeSec * rate + phase) / (Math.PI * 2)) % 1;
+    const norm = raw < 0 ? raw + 1 : raw;
+    return Math.floor(norm * frameCount) % frameCount;
 }
 
 /**
@@ -729,10 +329,13 @@ interface OreVisualEntry {
     readonly container: PIXI.Container;
     readonly spec: OreVisualSpec;
     readonly phase: number;
+    readonly spinRate: number;
     readonly body: PIXI.Sprite | PIXI.Graphics;
+    readonly frames?: readonly PIXI.Texture[];
     readonly managedObjects: ReadonlySet<PIXI.ContainerChild>;
     readonly glint?: PIXI.Graphics;
     readonly shimmer?: PIXI.Graphics;
+    lastFrameIndex: number;
     hiddenChildCount: number;
 }
 
@@ -743,6 +346,7 @@ function createOreVisualEntry(
     spec: OreVisualSpec,
     container: PIXI.Container,
     seed: number,
+    spinRate: number,
 ): OreVisualEntry {
     let glint: PIXI.Graphics | undefined;
     let shimmer: PIXI.Graphics | undefined;
@@ -760,10 +364,10 @@ function createOreVisualEntry(
         managedObjects.add(glint);
     }
 
-    const texture = getOrCreateOre3DTexture(spec);
+    const frames = getOrCreateOre3DFrames(spec);
     let body: PIXI.Sprite | PIXI.Graphics;
-    if (texture) {
-        const sprite = new PIXI.Sprite(texture);
+    if (frames && frames.length > 0) {
+        const sprite = new PIXI.Sprite(frames[0]!);
         sprite.label = `Ore3DSprite:${spec.shape}`;
         sprite.anchor.set(0.5, 0.5);
         sprite.width = spec.displaySize;
@@ -800,10 +404,13 @@ function createOreVisualEntry(
         container,
         spec,
         phase: seed,
+        spinRate,
         body,
+        frames,
         managedObjects,
         glint,
         shimmer,
+        lastFrameIndex: -1,
         hiddenChildCount: -1,
     };
 }
@@ -870,8 +477,11 @@ const OreDisplayUpdateSystem = new System({
         }
         if (!entry) {
             const spec = oreVisualSpec(ore.commodity, ore.rarity);
-            const seed = ((entityUuid.charCodeAt(0) || 0) * 0.37) % (Math.PI * 2);
-            entry = createOreVisualEntry(spec, graphic.container, seed);
+            const hashSeed = ((entityUuid.charCodeAt(0) || 0) * 0.37 + (entityUuid.charCodeAt(entityUuid.length - 1) || 0) * 0.19) % (Math.PI * 2);
+            const rawSpin = Number.isFinite(ore.spin) && Math.abs(ore.spin) > 0.05 ? ore.spin : 0.65;
+            const sign = rawSpin < 0 ? -1 : 1;
+            const spinRate = sign * Math.max(1.05, Math.min(2.2, Math.abs(rawSpin) * 2.4));
+            entry = createOreVisualEntry(spec, graphic.container, hashSeed, spinRate);
             graphic.container.scale.set(1);
             graphic.container.zIndex = 6;
             store.set(entityUuid, entry);
@@ -882,6 +492,19 @@ const OreDisplayUpdateSystem = new System({
 
         const tSec = time.time * 0.001;
         const spec = entry.spec;
+
+        // Continuously tumble the 3D collectible through its 24 pre-rendered 3D angles
+        if (!entry.body.destroyed) {
+            if (entry.frames && entry.body instanceof PIXI.Sprite) {
+                const frameIdx = ore3DFrameIndex(tSec, entry.phase, entry.spinRate, entry.frames.length);
+                if (frameIdx !== entry.lastFrameIndex) {
+                    entry.lastFrameIndex = frameIdx;
+                    entry.body.texture = entry.frames[frameIdx]!;
+                }
+            } else {
+                entry.body.rotation = tSec * entry.spinRate + entry.phase;
+            }
+        }
 
         if (entry.glint && !entry.glint.destroyed) {
             const maxAlpha = Math.min(0.28, spec.maxGlowAlpha);

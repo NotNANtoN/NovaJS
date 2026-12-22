@@ -1,7 +1,7 @@
 import 'jasmine';
 import { Entity } from 'nova_ecs/entity';
 import { Comms } from '../spaceport/comms_panel';
-import { commsButtonSlots } from '../spaceport/comms_panel_layout';
+import { COMMS_LAYOUT, commsButtonSlots, commsMessageBounds } from '../spaceport/comms_panel_layout';
 import { AssistanceOutcomeComponent, AssistanceRequestComponent } from './assistance_plugin';
 import { SurrenderRequestComponent, SurrenderOutcomeComponent } from './surrender_plugin';
 import { DemandTributeRequestComponent, DominationOutcomeComponent } from './domination_plugin';
@@ -874,5 +874,47 @@ describe('comms përs LinkMission offer', () => {
         await comms.offerPersLinkMission(comms.input, () => true);
         expect(comms.isOfferingContract).toBeFalsy();
         expect(comms.pendingShipboardOffer).toBeUndefined();
+    });
+});
+
+describe('comms window bounds and button layout anti-clipping', () => {
+    it('keeps the message viewport strictly inside the panel borders and above footer/mercy buttons', () => {
+        const normal = commsMessageBounds({ hostile: false });
+        const hostile = commsMessageBounds({ hostile: true });
+
+        // Strictly inset from left/right/top borders of the 387x219 frame
+        expect(normal.x).toBeGreaterThan(-COMMS_LAYOUT.width / 2 + 12);
+        expect(normal.x + normal.width).toBeLessThan(COMMS_LAYOUT.width / 2 - 12);
+        expect(normal.y).toBeGreaterThan(-COMMS_LAYOUT.height / 2 + 20);
+        expect(normal.y + normal.height).toBeLessThan(COMMS_LAYOUT.footerY - 20);
+
+        // Hostile channels shrink cleanly above the "Beg for Mercy" button so text never overlaps it
+        expect(hostile.height).toBeLessThanOrEqual(normal.height);
+        expect(hostile.y + hostile.height).toBeLessThanOrEqual(COMMS_LAYOUT.mercyY - 10);
+
+        // Smaller PICT dimensions clamp the message pane inside the smaller frame
+        const compact = commsMessageBounds({ frameWidth: 320, frameHeight: 190, hostile: true });
+        expect(compact.x).toBeGreaterThan(-160);
+        expect(compact.x + compact.width).toBeLessThan(160);
+        expect(compact.y + compact.height).toBeLessThan(95);
+    });
+
+    it('spaces footer buttons without overlap even when squeezed inside a narrow frame', () => {
+        const slots = commsButtonSlots([82, 78, 110], COMMS_LAYOUT, 10, 6);
+        const buttonCaps = 26;
+        for (let i = 0; i < slots.length; i++) {
+            const slot = slots[i]!;
+            expect(slot.x).toBeGreaterThanOrEqual(-COMMS_LAYOUT.width / 2 + 9);
+            expect(slot.x + slot.width + buttonCaps).toBeLessThanOrEqual(COMMS_LAYOUT.width / 2 - 9);
+            if (i + 1 < slots.length) {
+                expect(slot.x + slot.width + buttonCaps).toBeLessThanOrEqual(slots[i + 1]!.x + 0.01);
+            }
+        }
+
+        // Also verify squeezed slots never collapse or overlap
+        const narrow = commsButtonSlots([100, 100, 100], { width: 320, footerY: 74 }, 10, 6);
+        for (let i = 0; i + 1 < narrow.length; i++) {
+            expect(narrow[i]!.x + narrow[i]!.width).toBeLessThan(narrow[i + 1]!.x);
+        }
     });
 });

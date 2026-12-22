@@ -15,7 +15,8 @@ import { createInitialPlayerState, PlayerStateComponent } from '../nova_plugin/p
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { AnimationGraphic } from './animation_graphic';
 import { AnimationGraphicComponent } from './animation_graphic_plugin';
-import { OreDisplayPlugin, OreShapeKind, oreVisualSpec } from './ore_display_plugin';
+import { getOre3DMesh } from './ore_3d_mesh';
+import { ORE_3D_FRAME_COUNT, ore3DFrameIndex, OreDisplayPlugin, OreShapeKind, oreVisualSpec } from './ore_display_plugin';
 import { PlanetaryHarvestDisplayPlugin } from './planetary_harvest_display_plugin';
 import { Space } from './space_resource';
 import { Stage } from './stage_resource';
@@ -265,5 +266,108 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
         world.entities.delete('player');
         world.step();
         expect(hudPrompt!.visible).toBeFalse();
+    });
+
+    it('builds valid 3D meshes for all 6 collectible shapes and continuously advances 3D rotation over time', () => {
+        const shapes: readonly OreShapeKind[] = [
+            'ice_shard',
+            'ore_nugget',
+            'alloy_crate',
+            'fuel_cell',
+            'crystal_cluster',
+            'salvage_core',
+        ];
+        for (const shape of shapes) {
+            const mesh = getOre3DMesh(shape);
+            expect(mesh.vertices.length).toBeGreaterThanOrEqual(8);
+            expect(mesh.faces.length).toBeGreaterThanOrEqual(12);
+            for (const face of mesh.faces) {
+                expect(face.indices.length).toBeGreaterThanOrEqual(3);
+                for (const idx of face.indices) {
+                    expect(idx).toBeGreaterThanOrEqual(0);
+                    expect(idx).toBeLessThan(mesh.vertices.length);
+                }
+            }
+        }
+
+        // 24-frame 3D tumble index covers the full loop cleanly as time advances
+        const seenFrames = new Set<number>();
+        for (let ms = 0; ms < 6_000; ms += 100) {
+            seenFrames.add(ore3DFrameIndex(ms * 0.001, 0, 1.5, ORE_3D_FRAME_COUNT));
+        }
+        expect(seenFrames.size).toBe(ORE_3D_FRAME_COUNT);
+
+        // Headless fallback graphic also continuously rotates on tick updates
+        const world = new World('ore-3d-rotation-test');
+        world.addPlugin(TimePlugin);
+        world.addPlugin(OreDisplayPlugin);
+        const time = world.resources.get(TimeResource)!;
+        time.time = 100;
+        const { graphic } = makeMockGraphic();
+        world.entities.set('ore-spin', new Entity('ore-spin')
+            .addComponent(OreComponent, {
+                asteroidId: 'nova:140',
+                commodity: 'Rare Crystals',
+                tons: 2,
+                spin: 0.5,
+                rarity: 'rare',
+            })
+            .addComponent(AnimationGraphicComponent, graphic));
+
+        world.step();
+        const body = graphic.container.children.find(c => c.label.includes('crystal_cluster'))!;
+        const rot1 = body.rotation;
+        time.time = 600;
+        world.step();
+        expect(body.rotation).not.toBeCloseTo(rot1, 3);
+    });
+
+    it('does not show the orbital harvest HUD prompt when orbiting a Space Station', () => {
+        const world = new World('harvest-hud-station-test');
+        const stage = new PIXI.Container();
+        const space = new PIXI.Container();
+        stage.addChild(space);
+        world.resources.set(Stage, stage);
+        world.resources.set(Space, space);
+        world.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
+        world.addPlugin(TimePlugin);
+        world.addPlugin(PlanetaryHarvestDisplayPlugin);
+
+        const station = new Entity('station-sol')
+            .addComponent(PlanetComponent, {
+                id: 'nova:250',
+                name: 'Sol Orbital Station',
+                flags: 0x0011, // canLand + isStation
+                canLand: true,
+                inhabited: true,
+            })
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+        world.entities.set('station-sol', station);
+
+        const state = createInitialPlayerState();
+        state.gameMode = 'ffa_mega';
+        state.cargoCapacity = 10;
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(PlayerStateComponent, state)
+            .addComponent(MovementStateComponent, {
+                position: new Position(100, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            }));
+
+        world.step();
+        const hudPrompt = stage.children.find(c => c.label === 'PlanetaryHarvestPrompt');
+        expect(hudPrompt?.visible ?? false).toBeFalse();
     });
 });

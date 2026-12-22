@@ -35,14 +35,19 @@ import {
 } from './combat_resources';
 import {
     CONQUEST_COMMODITY_CATALOG,
+    CONQUEST_STATION_BONUS_PERCENT,
     conquestCargoRarity,
     conquestCargoUnitPrice,
     conquestCommodityInfo,
     evaluateConquestLandingAutoSell,
     formatConquestAutoSellReceipt,
+    isPlanetHarvestable,
+    isSpaceStationStellar,
+    isStellarInhabited,
     planetaryHarvestYieldForPlanet,
     rollConquestAsteroidCommodity,
 } from './conquest_cargo';
+import { resolveMegaSystemStellarRoles } from './mega_system_layout';
 import {
     CONQUEST_AURORA_PLANET,
     CONQUEST_AURORA_SYSTEM,
@@ -69,6 +74,8 @@ import { JettisonPlugin, JettisonRequestComponent } from './jettison_plugin';
 import { JumpStateComponent } from './jump_plugin';
 import { PlanetComponent } from './planet_plugin';
 import {
+    findHarvestablePlanet,
+    findSpaceStationInHarvestRange,
     HARVEST_BASE_INTERVAL_MS,
     HARVEST_MAX_SPEED,
     HarvestBeamStateComponent,
@@ -89,6 +96,9 @@ import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { Stat } from './stat';
 import { SystemIdResource } from './system_id_resource';
 import controlsJson from '../../settings/controls.json';
+import vellosDartLicenseJson from '../../objects/Outfit/conquest%3Avellos_dart_license.json';
+import vellosArrowLicenseJson from '../../objects/Outfit/conquest%3Avellos_arrow_license.json';
+import vellosJavelinLicenseJson from '../../objects/Outfit/conquest%3Avellos_javelin_license.json';
 
 function makeRectHull(width: number, height: number): CompositeHull {
     const hw = width / 2;
@@ -1293,6 +1303,126 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             expect(homeSale.report.totalCredits).toBe(17_000);
             expect(outpostSale.report.totalCredits).toBe(20_400); // +20%
             expect(frontierSale.report.totalCredits).toBe(21_250); // +25%
+        });
+    });
+
+    describe('Space stations, uninhabited planets, receipt cleanup, and Vell-os license pricing', () => {
+        it('classifies space stations vs inhabited/uninhabited planets and blocks harvesting from space stations', () => {
+            expect(isSpaceStationStellar({ flags: 0x0011, name: 'Titan Station' })).toBeTrue();
+            expect(isSpaceStationStellar({ flags: 0x0001, name: 'Earth' })).toBeFalse();
+            expect(isSpaceStationStellar({ name: 'Luna Orbital Station' })).toBeTrue();
+
+            expect(isStellarInhabited({ flags: 0x0001, inhabited: true })).toBeTrue();
+            expect(isStellarInhabited({ flags: 0x0021, inhabited: true })).toBeFalse();
+            expect(isStellarInhabited({ flags: 0x0001, inhabited: false })).toBeFalse();
+
+            // Planets (inhabited and uninhabited) are harvestable; space stations are NOT
+            expect(isPlanetHarvestable({ flags: 0x0001, inhabited: true, name: 'Earth' })).toBeTrue();
+            expect(isPlanetHarvestable({ flags: 0x0021, inhabited: false, name: 'Barren Moon' })).toBeTrue();
+            expect(isPlanetHarvestable({ flags: 0x0011, inhabited: true, name: 'Orbital Depot' })).toBeFalse();
+
+            const stationRow = [
+                'station-uuid',
+                { id: 'nova:140', name: 'Orbital Depot', canLand: true, inhabited: true, flags: 0x0011 },
+                { position: { x: 40, y: 0 } },
+                undefined,
+                undefined,
+            ] as const;
+            const barrenRow = [
+                'barren-uuid',
+                { id: 'nova:141', name: 'Barren Rock', canLand: true, inhabited: false, flags: 0x0021 },
+                { position: { x: 110, y: 0 } },
+                undefined,
+                undefined,
+            ] as const;
+
+            // Only station nearby -> cannot harvest, detected as space station in range
+            expect(findHarvestablePlanet({ x: 0, y: 0 }, [stationRow], undefined, CONQUEST_SOL_SYSTEM)).toBeUndefined();
+            const nearStation = findSpaceStationInHarvestRange({ x: 0, y: 0 }, [stationRow], undefined);
+            expect(nearStation).toBe('Orbital Depot');
+
+            // Station + uninhabited planet nearby -> skips station and harvests the uninhabited planet
+            const candidate = findHarvestablePlanet(
+                { x: 0, y: 0 },
+                [stationRow, barrenRow],
+                undefined,
+                CONQUEST_SOL_SYSTEM,
+            );
+            expect(candidate?.planet.id).toBe('nova:141');
+            expect(candidate?.planetName).toBe('Barren Rock');
+
+            // Uninhabited planet yields richer raw minerals (not Water Ice / Silicates)
+            const barrenYield = planetaryHarvestYieldForPlanet('nova:141', CONQUEST_SOL_SYSTEM, 'Barren Rock', false);
+            expect(['Rare Crystals', 'Exotic Minerals', 'Fuel Isotopes', 'Industrial Alloys']).toContain(barrenYield.name);
+        });
+
+        it('awards +25% bonus when selling at a space station, refuses selling at uninhabited planets, and omits the old bonus tip', () => {
+            const holds = [
+                { commodity: 'Refined Metal', tons: 4, isMissionCargo: false },
+                { commodity: 'Water Ice', tons: 2, isMissionCargo: false, originPlanetId: CONQUEST_SOL_PLANET, originSystemId: CONQUEST_SOL_SYSTEM },
+            ];
+
+            // Space station sale at home system: +25% Station bonus on all sellable cargo
+            const stationSale = evaluateConquestLandingAutoSell({
+                holds,
+                landedPlanetId: 'nova:140',
+                landedSystemId: CONQUEST_SOL_SYSTEM,
+                landedSystemPlanets: [CONQUEST_SOL_PLANET, 'nova:140'],
+                landedIsStation: true,
+                landedInhabited: true,
+                faction: 'federation',
+            });
+            expect(CONQUEST_STATION_BONUS_PERCENT).toBe(25);
+            expect(stationSale.report.totalTonsSold).toBe(6);
+            expect(stationSale.report.totalCredits).toBe(
+                Math.round(4 * 1_900 * 1.25) + Math.round(2 * 700 * 1.25),
+            );
+            expect(stationSale.report.soldItems[0]!.bonusPercent).toBe(25);
+            expect(stationSale.report.soldItems[0]!.bonusLabel).toBe('Station +25%');
+
+            const stationReceipt = formatConquestAutoSellReceipt(stationSale.report, 'Titan Station');
+            expect(stationReceipt).toContain('Station +25%');
+            expect(stationReceipt).not.toContain('Tip: Haul cargo');
+
+            // Uninhabited planet: cannot sell anything, holds preserved intact
+            const uninhabitedSale = evaluateConquestLandingAutoSell({
+                holds,
+                landedPlanetId: 'nova:141',
+                landedSystemId: CONQUEST_SOL_SYSTEM,
+                landedIsStation: false,
+                landedInhabited: false,
+                faction: 'federation',
+            });
+            expect(uninhabitedSale.report.uninhabited).toBeTrue();
+            expect(uninhabitedSale.report.totalTonsSold).toBe(0);
+            expect(uninhabitedSale.report.totalCredits).toBe(0);
+            expect(uninhabitedSale.remainingHolds.length).toBe(2);
+
+            const uninhabitedReceipt = formatConquestAutoSellReceipt(uninhabitedSale.report, 'Barren Rock');
+            expect(uninhabitedReceipt).toContain('uninhabited');
+            expect(uninhabitedReceipt).not.toContain('Tip: Haul cargo');
+        });
+
+        it('guarantees Earth (inhabited planet), at least one Space Station, and at least one Uninhabited Planet in ffa_mega', () => {
+            const roles = resolveMegaSystemStellarRoles([
+                { id: 'nova:128', flags: 0x0001, canLand: true, inhabited: true, name: 'Earth' },
+                { id: 'nova:129', flags: 0x0001, canLand: true, inhabited: true, name: 'Mars' },
+                { id: 'nova:130', flags: 0x0001, canLand: true, inhabited: true, name: 'Luna' },
+                { id: 'nova:131', flags: 0x0001, canLand: true, inhabited: true, name: 'Titan' },
+            ]);
+            const earth = roles.get('nova:128')!;
+            expect(earth.inhabited).toBeTrue();
+            expect(earth.isStation).toBeFalse();
+
+            const all = [...roles.values()];
+            expect(all.some(r => r.isStation && r.inhabited)).toBeTrue();
+            expect(all.some(r => !r.inhabited && !r.isStation)).toBeTrue();
+        });
+
+        it('prices Vell-os Dart and Arrow licenses at ~2x their original costs', () => {
+            expect(vellosDartLicenseJson.price).toBe(950_000);
+            expect(vellosArrowLicenseJson.price).toBe(3_600_000);
+            expect(vellosJavelinLicenseJson.price).toBe(7_500_000);
         });
     });
 });

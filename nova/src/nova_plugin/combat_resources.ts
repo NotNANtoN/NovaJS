@@ -47,10 +47,15 @@ import {
     isFfaMegaMode,
     playerConquestFaction,
 } from './conquest_config';
-import { megaSystemPlanetOrbitPositionForId } from './mega_system_layout';
+import {
+    megaSystemPlanetOrbitPositionForId,
+    resolveMegaSystemStellarRoles,
+} from './mega_system_layout';
 import {
     type ConquestAutoSellReport,
     evaluateConquestLandingAutoSell,
+    isSpaceStationStellar,
+    isStellarInhabited,
 } from './conquest_cargo';
 import {
     advanceConquestContracts,
@@ -1243,12 +1248,37 @@ export class CombatLedger {
                             playerConquestFaction(sanitizedState, authority.balance.shipId),
                         )
                         : undefined;
+                    let landedIsStation = isSpaceStationStellar(planet);
+                    let landedInhabited = isStellarInhabited(planet);
+                    if ((isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState)) && system?.planets) {
+                        const megaInputs = await Promise.all(
+                            system.planets.map(async pid => {
+                                const pd = sameResourceId(pid, planet.id)
+                                    ? planet
+                                    : await this.gameData.data.Planet.get(pid).catch(() => undefined);
+                                return {
+                                    id: pid,
+                                    flags: pd?.flags,
+                                    canLand: pd?.canLand,
+                                    inhabited: pd?.inhabited,
+                                    name: pd?.name,
+                                };
+                            }),
+                        );
+                        const role = resolveMegaSystemStellarRoles(megaInputs).get(planet.id);
+                        if (role) {
+                            landedIsStation = role.isStation;
+                            landedInhabited = role.inhabited;
+                        }
+                    }
                     const evalResult = evaluateConquestLandingAutoSell({
                         holds: authority.state.holds,
                         landedPlanetId: planet.id,
                         landedSystemId: effectiveSystemId,
                         landedSystemPlanets: system?.planets,
                         faction,
+                        landedIsStation,
+                        landedInhabited,
                     });
                     credits += evalResult.report.totalCredits;
                     sanitizedState.holds = evalResult.remainingHolds;
@@ -1276,6 +1306,7 @@ export class CombatLedger {
                     if (
                         evalResult.report.soldItems.length > 0
                         || evalResult.report.heldOriginItems.length > 0
+                        || (evalResult.report.uninhabited && authority.state.holds.some(h => !h.isMissionCargo && h.tons > 0))
                     ) {
                         autoSellReport = evalResult.report;
                     }
