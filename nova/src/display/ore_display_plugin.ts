@@ -494,6 +494,7 @@ const OreDisplayUpdateSystem = new System({
         const spec = entry.spec;
 
         // Continuously tumble the 3D collectible through its 24 pre-rendered 3D angles
+        const twoPi = Math.PI * 2;
         if (!entry.body.destroyed) {
             if (entry.frames && entry.body instanceof PIXI.Sprite) {
                 const frameIdx = ore3DFrameIndex(tSec, entry.phase, entry.spinRate, entry.frames.length);
@@ -502,7 +503,8 @@ const OreDisplayUpdateSystem = new System({
                     entry.body.texture = entry.frames[frameIdx]!;
                 }
             } else {
-                entry.body.rotation = tSec * entry.spinRate + entry.phase;
+                const rawRot = tSec * entry.spinRate + entry.phase;
+                entry.body.rotation = ((rawRot % twoPi) + twoPi) % twoPi;
             }
         }
 
@@ -516,7 +518,8 @@ const OreDisplayUpdateSystem = new System({
         }
 
         if (entry.shimmer && !entry.shimmer.destroyed) {
-            entry.shimmer.rotation = tSec * -1.4 + entry.phase;
+            const rawShimmerRot = tSec * -1.4 + entry.phase;
+            entry.shimmer.rotation = ((rawShimmerRot % twoPi) + twoPi) % twoPi;
             const wave = 0.5 + 0.5 * Math.sin(tSec * 4.0 + entry.phase);
             entry.shimmer.alpha = 0.12 + 0.16 * wave;
             entry.shimmer.scale.set(0.85 + 0.18 * wave);

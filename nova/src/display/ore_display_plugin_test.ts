@@ -97,6 +97,7 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
         world.addPlugin(OreDisplayPlugin);
 
         const time = world.resources.get(TimeResource)!;
+        time.fixedDelta_ms = 500;
         time.time = 1_000;
 
         const { graphic, baseSprite } = makeMockGraphic();
@@ -302,6 +303,7 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
         world.addPlugin(TimePlugin);
         world.addPlugin(OreDisplayPlugin);
         const time = world.resources.get(TimeResource)!;
+        time.fixedDelta_ms = 500;
         time.time = 100;
         const { graphic } = makeMockGraphic();
         world.entities.set('ore-spin', new Entity('ore-spin')
@@ -317,7 +319,6 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
         world.step();
         const body = graphic.container.children.find(c => c.label.includes('crystal_cluster'))!;
         const rot1 = body.rotation;
-        time.time = 600;
         world.step();
         expect(body.rotation).not.toBeCloseTo(rot1, 3);
     });
