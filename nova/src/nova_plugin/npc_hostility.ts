@@ -556,7 +556,7 @@ const ProvocationSystem = new System({
             return;
         }
 
-        const isFfa = realmMode === 'ffa';
+        const isFfa = realmMode === 'ffa' || realmMode === 'ffa_mega';
         const attribution = resolveDamageSource(damager, entities);
         const attacker = attribution?.attacker;
         if (!isValidExternalAttacker(

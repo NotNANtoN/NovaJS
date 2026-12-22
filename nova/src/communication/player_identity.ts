@@ -1,8 +1,9 @@
 import { v4 as uuid } from 'uuid';
 
-export type PlayerIdentityRealm = 'story' | 'ffa' | 'conquest';
+export type PlayerIdentityRealm = 'story' | 'ffa_mega' | 'ffa' | 'conquest';
 
 export const PLAYER_TOKEN_STORAGE_KEY = 'nova.playerToken';
+export const FFA_MEGA_PLAYER_TOKEN_STORAGE_KEY = 'nova.ffaMegaPlayerToken';
 export const FFA_PLAYER_TOKEN_STORAGE_KEY = 'nova.ffaPlayerToken';
 export const CONQUEST_PLAYER_TOKEN_STORAGE_KEY = 'nova.conquestPlayerToken';
 export const GAME_MODE_STORAGE_KEY = 'novaGameMode';
@@ -10,7 +11,7 @@ export const GAME_MODE_STORAGE_KEY = 'novaGameMode';
 export function normalizePlayerIdentityRealm(
     value: unknown,
 ): PlayerIdentityRealm {
-    if (value === 'conquest' || value === 'ffa') {
+    if (value === 'conquest' || value === 'ffa' || value === 'ffa_mega') {
         return value;
     }
     return 'story';
@@ -21,6 +22,9 @@ export function playerTokenStorageKeyForRealm(
 ): string {
     if (realm === 'conquest') {
         return CONQUEST_PLAYER_TOKEN_STORAGE_KEY;
+    }
+    if (realm === 'ffa_mega') {
+        return FFA_MEGA_PLAYER_TOKEN_STORAGE_KEY;
     }
     if (realm === 'ffa') {
         return FFA_PLAYER_TOKEN_STORAGE_KEY;

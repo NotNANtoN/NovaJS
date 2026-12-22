@@ -13,6 +13,7 @@ import {
     conquestFactionFromGovt,
     estimateHullCombatTier,
     isArenaMode,
+    isFfaMegaMode,
     isFfaMode,
     playerConquestFaction,
 } from '../nova_plugin/conquest_config';
@@ -22,6 +23,7 @@ import {
     ConquestSectorState,
     ConquestWorldState,
     findConquestWorldState,
+    isFfaRuleset,
 } from '../nova_plugin/conquest_match';
 import { formatConquestContractProgress } from '../nova_plugin/conquest_contracts';
 import { findEscapePodOutfit } from '../nova_plugin/escape_pod';
@@ -192,10 +194,12 @@ export function formatConquestHudSnapshot(params: {
 }): ConquestHudSnapshot {
     const { worldState, playerState, currentSystemId, shipId, localPilotId, hullInsured, now } = params;
     const visible = Boolean(playerState && isArenaMode(playerState));
-    const ruleset: ConquestRuleset = worldState?.ruleset === 'ffa' || isFfaMode(playerState)
-        ? 'ffa'
-        : 'conquest';
-    const isFfa = ruleset === 'ffa';
+    const ruleset: ConquestRuleset = worldState?.ruleset === 'ffa_mega' || isFfaMegaMode(playerState)
+        ? 'ffa_mega'
+        : worldState?.ruleset === 'ffa' || isFfaMode(playerState)
+            ? 'ffa'
+            : 'conquest';
+    const isFfa = isFfaRuleset(ruleset);
     const playerFaction = conquestFactionFromGovt(
         playerConquestFaction(playerState, shipId),
     );
@@ -516,10 +520,12 @@ export class ConquestHudController {
         const el = this.warBarEl!;
         el.replaceChildren();
 
-        if (snapshot.ruleset === 'ffa') {
+        if (isFfaRuleset(snapshot.ruleset)) {
             const badge = document.createElement('span');
             badge.dataset.ffaRoundBadge = '';
-            badge.textContent = `FFA ARENA · ROUND #${snapshot.matchNumber}`;
+            badge.textContent = snapshot.ruleset === 'ffa_mega'
+                ? `FFA MEGA-SYSTEM · ROUND #${snapshot.matchNumber}`
+                : `FFA ARENA · ROUND #${snapshot.matchNumber}`;
             badge.style.cssText = `
                 padding: 2px 8px; border-radius: 999px;
                 background: rgba(245, 158, 11, 0.2);
@@ -625,9 +631,11 @@ export class ConquestHudController {
         const el = this.pilotStripEl!;
         el.replaceChildren();
 
-        if (snapshot.ruleset === 'ffa') {
+        if (isFfaRuleset(snapshot.ruleset)) {
             const systemTag = document.createElement('span');
-            systemTag.textContent = snapshot.currentSystemLabel.toUpperCase();
+            systemTag.textContent = snapshot.ruleset === 'ffa_mega'
+                ? 'SOL MEGA-SYSTEM'
+                : snapshot.currentSystemLabel.toUpperCase();
             systemTag.style.cssText = 'font-weight: 700; color: #38bdf8;';
 
             const stats = document.createElement('span');
@@ -765,9 +773,11 @@ export class ConquestHudController {
         const header = document.createElement('div');
         header.style.cssText = 'display: flex; justify-content: space-between; align-items: center; font-size: 12px; font-weight: 700;';
         const title = document.createElement('span');
-        title.textContent = snapshot.ruleset === 'ffa'
-            ? `FFA ARENA LEADERBOARD — ROUND #${snapshot.matchNumber}`
-            : `GALACTIC CONQUEST — MATCH #${snapshot.matchNumber} (TARGET ${snapshot.targetScore})`;
+        title.textContent = snapshot.ruleset === 'ffa_mega'
+            ? `FFA MEGA-SYSTEM LEADERBOARD — ROUND #${snapshot.matchNumber}`
+            : snapshot.ruleset === 'ffa'
+                ? `FFA ARENA LEADERBOARD — ROUND #${snapshot.matchNumber}`
+                : `GALACTIC CONQUEST — MATCH #${snapshot.matchNumber} (TARGET ${snapshot.targetScore})`;
         const closeBtn = document.createElement('button');
         closeBtn.type = 'button';
         closeBtn.textContent = 'Close';
@@ -777,7 +787,7 @@ export class ConquestHudController {
         });
         header.append(title, closeBtn);
 
-        if (snapshot.ruleset === 'ffa') {
+        if (isFfaRuleset(snapshot.ruleset)) {
             const table = document.createElement('div');
             table.style.cssText = 'display: flex; flex-direction: column; gap: 3px; font-size: 10px;';
 

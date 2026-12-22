@@ -47,9 +47,14 @@ export const GAME_MODE_OPTIONS: readonly GameModeOption[] = [
         description: 'Classic EV Nova storylines with multiplayer Wings and shared combat goals.',
     },
     {
+        id: 'ffa_mega',
+        label: 'FFA Mega-System',
+        description: 'Single seamless star-centered arena (no hyperjumps) — central star, ringed asteroid belts, orbital ports, and killable Alien Boundary Guardians.',
+    },
+    {
         id: 'ffa',
-        label: 'FFA Arena',
-        description: 'Endless free-for-all across 3 systems — mine, harvest, upgrade endlessly, and hunt whales.',
+        label: 'FFA Corridor (Legacy)',
+        description: 'Endless free-for-all across 3 hyperjump-linked systems (Sol, Frontier, Aurora).',
     },
     {
         id: 'conquest',

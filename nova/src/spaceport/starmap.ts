@@ -406,7 +406,7 @@ export class SystemGraph {
     private readonly graphics: PIXI.Graphics;
     private readonly baseSystems: Map<string, SystemData>;
     private systems: Map<string, SystemData>;
-    private gameMode?: 'story' | 'ffa' | 'conquest';
+    private gameMode?: 'story' | 'ffa' | 'ffa_mega' | 'conquest';
     private links: [SystemData, SystemData][];
     private scale = 1;
     private dragData?: {
@@ -664,7 +664,7 @@ export class SystemGraph {
     }
 
     setGameMode(
-        gameMode: 'story' | 'ffa' | 'conquest' | undefined,
+        gameMode: 'story' | 'ffa' | 'ffa_mega' | 'conquest' | undefined,
         redraw = true,
     ) {
         if (this.gameMode === gameMode) {
@@ -688,7 +688,7 @@ export class SystemGraph {
             this.rebuildTerritory(redraw);
             return;
         }
-        if (gameMode === 'ffa') {
+        if (gameMode === 'ffa' || gameMode === 'ffa_mega') {
             this.territoryPoints = [];
             this.rebuildTerritory(redraw);
             return;
@@ -1131,7 +1131,7 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
             this.systemGraph.setConquestSectors(this.playerState.conquestSectors);
             return;
         }
-        if (this.playerState?.gameMode === 'ffa') {
+        if (this.playerState?.gameMode === 'ffa' || this.playerState?.gameMode === 'ffa_mega') {
             this.systemGraph.setTerritory([]);
             return;
         }

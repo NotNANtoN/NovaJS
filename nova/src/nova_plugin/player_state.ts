@@ -328,10 +328,11 @@ const PlayerStateFields = t.intersection([
          */
         wingId: t.string,
         /**
-         * Selected server realm / game mode ('story' | 'ffa' | 'conquest').
+         * Selected server realm / game mode ('story' | 'ffa_mega' | 'ffa' | 'conquest').
          */
         gameMode: t.union([
             t.literal('story'),
+            t.literal('ffa_mega'),
             t.literal('ffa'),
             t.literal('conquest'),
         ]),
@@ -544,7 +545,7 @@ export interface PilotDirectoryEntry {
     credits: number;
     savedAt?: number;
     isOnline: boolean;
-    gameMode?: 'story' | 'ffa' | 'conquest';
+    gameMode?: 'story' | 'ffa_mega' | 'ffa' | 'conquest';
     wingId?: string;
 }
 

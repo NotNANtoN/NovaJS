@@ -428,6 +428,7 @@ export class StartMenu {
         });
         const slots: Record<NovaGameMode, RealmPilotSlot> = {
             story: emptySlot(),
+            ffa_mega: emptySlot(),
             ffa: emptySlot(),
             conquest: emptySlot(),
         };
@@ -515,8 +516,8 @@ export class StartMenu {
                         previousFaction !== undefined
                             && previousFaction !== this.selectedConquestFaction,
                     );
-                } else if (launchRealm === 'ffa') {
-                    state.gameMode = 'ffa';
+                } else if (launchRealm === 'ffa' || launchRealm === 'ffa_mega') {
+                    state.gameMode = launchRealm;
                     delete state.conquestFaction;
                     if (!continued) {
                         state.shipId = CONQUEST_STARTING_SHIP_ID;
@@ -613,7 +614,7 @@ export class StartMenu {
                     if (targetRealm === 'conquest') {
                         state.conquestFaction = this.selectedConquestFaction;
                         ensureConquestPocketState(state, true);
-                    } else if (targetRealm === 'ffa') {
+                    } else if (targetRealm === 'ffa' || targetRealm === 'ffa_mega') {
                         delete state.conquestFaction;
                         state.shipId = CONQUEST_STARTING_SHIP_ID;
                         ensureConquestPocketState(state, true);

@@ -80,8 +80,11 @@ import {
 } from '../conquest_config';
 import {
     ConquestMatchController,
+    isFfaRuleset,
     resolveConquestMatchController,
 } from '../conquest_match';
+import { megaSystemPlanetOrbitPosition } from '../mega_system_layout';
+import { AlienGuardianComponent } from '../mega_system_plugin';
 import {
     ConquestBotsRows,
     ConquestPlayersRows,
@@ -495,9 +498,11 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
     } = params;
 
     const matchController = resolveConquestMatchController(matchControllerResource);
+    const ruleset = matchController.getRuleset();
     const currentGeneration = matchController.getMatchGeneration();
     const currentBotResetGeneration = matchController.getBotResetGeneration();
-    const isFfa = matchController.getRuleset() === 'ffa';
+    const isFfa = isFfaRuleset(ruleset);
+    const isMega = ruleset === 'ffa_mega';
 
     // 0a. Match or bot-reset sync: when the match controller advances to a new
     // match generation or admin bot-reset generation, cleanly purge stale bots
@@ -532,7 +537,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
     runtime.lastBotResetGeneration = currentBotResetGeneration;
 
     // 0b. Purge any retail ambient NPCs (traders, shuttles, cargo drones)
-    // that spawned before the Arena player's state arrived.
+    // that spawned before the Arena player's state arrived (preserve Alien Guardians).
     for (const [
         shipUuid,
         ,
@@ -551,6 +556,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
             && !conquestBot
             && !ownerComp
             && !escortComp
+            && !entities.get(shipUuid)?.components.has(AlienGuardianComponent)
         ) {
             entities.delete(shipUuid);
         }
@@ -721,7 +727,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         });
         // Match the flee threshold (1.20x) so equal-tier peers don't panic-jump on every undock.
         const planetHot = maxHostileRatingNearPlanet > selfProfile.combatRating * 1.20;
-        const links = conquestLinksFor(systemId);
+        const links = conquestLinksFor(systemId, ruleset);
         const hasOtherSafePlanet = systemPlanets.some(p => p.canLand && p.id !== docked.planetId);
         const shouldEscapeJump = Boolean(
             (docked.escapeAfterUndock || planetHot)
@@ -836,7 +842,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                 : (systemPlanets[0] ?? {
                     id: 'origin',
                     name: 'Origin',
-                    position: new Position(0, 0),
+                    position: isMega ? new Position(...megaSystemPlanetOrbitPosition(0)) : new Position(0, 0),
                     radius: 80,
                     canLand: true,
                 });

@@ -40,6 +40,7 @@ import {
     CONQUEST_STATE_ENTITY_UUID,
     ConquestMatchControllerResource,
     ConquestWorldStateComponent,
+    isFfaRuleset,
     resolveConquestMatchController,
 } from '../conquest_match';
 import { advanceConquestContracts } from '../conquest_contracts';
@@ -109,7 +110,9 @@ export const ConquestMatchSystem = new System({
         }
 
         const controller = resolveConquestMatchController(matchControllerResource);
-        const isFfa = controller.getRuleset() === 'ffa' || systemGameMode === 'ffa';
+        const isFfa = isFfaRuleset(controller.getRuleset())
+            || systemGameMode === 'ffa'
+            || systemGameMode === 'ffa_mega';
         const systemPlanets = resolveConquestSystemPlanets(gameData, systemId, planets);
         const captureCenter = systemPlanets[0]?.position ?? new Position(0, 0);
         const captureRadiusSq = CONQUEST_SECTOR_CAPTURE_RADIUS * CONQUEST_SECTOR_CAPTURE_RADIUS;

@@ -73,8 +73,13 @@ export type ConquestPilotStat = t.TypeOf<typeof ConquestPilotStatCodec>;
 export const ConquestRulesetCodec = t.union([
     t.literal('conquest'),
     t.literal('ffa'),
+    t.literal('ffa_mega'),
 ]);
 export type ConquestRuleset = t.TypeOf<typeof ConquestRulesetCodec>;
+
+export function isFfaRuleset(ruleset: ConquestRuleset | undefined): boolean {
+    return ruleset === 'ffa' || ruleset === 'ffa_mega';
+}
 
 export const ConquestWorldStateCodec = t.intersection([
     t.type({
@@ -128,8 +133,20 @@ export interface MatchTickResult {
 export function createInitialConquestSectors(
     ruleset: ConquestRuleset = 'conquest',
 ): ConquestSectorState[] {
+    if (ruleset === 'ffa_mega') {
+        return [{
+            systemId: CONQUEST_SOL_SYSTEM,
+            name: 'Sol Mega-System',
+            owner: 'neutral',
+            captureProgress: 0,
+            capturingRate: 0,
+            contested: false,
+            fedShipsInZone: 0,
+            aurShipsInZone: 0,
+        }];
+    }
     return CONQUEST_CORRIDOR_SYSTEMS.map(systemId => {
-        if (ruleset === 'ffa') {
+        if (isFfaRuleset(ruleset)) {
             return {
                 systemId,
                 name: CONQUEST_SYSTEM_LABELS[systemId] ?? systemId,
@@ -448,6 +465,7 @@ function buildInitialConquestRoster(
 function buildInitialFfaRoster(
     now: number,
     roundNumber: number,
+    singleSystem = false,
 ): Map<string, ConquestRosterBot> {
     const roster = new Map<string, ConquestRosterBot>();
     const totalBots = CONQUEST_ROSTER_SIZE_PER_FACTION * 2;
@@ -470,6 +488,7 @@ function buildInitialFfaRoster(
         'opportunist',
     ];
     // Distribute persistent FFA contenders across all 3 systems (6 Sol, 6 Aurora, 4 Frontier)
+    // in corridor FFA, or all 16 inside Sol Mega-System when `singleSystem` is true,
     // mixing Federation, Auroran, and Vell-os ('striker') ship archetype trees.
     const homeSystems: readonly string[] = [
         CONQUEST_SOL_SYSTEM, CONQUEST_SOL_SYSTEM, CONQUEST_SOL_SYSTEM,
@@ -482,9 +501,13 @@ function buildInitialFfaRoster(
     const slotBySystem = new Map<string, number>();
 
     for (let i = 0; i < totalBots; i++) {
-        const homeSystem = homeSystems[i] ?? CONQUEST_FRONTIER_SYSTEM;
-        const useAuroran = homeSystem === CONQUEST_AURORA_SYSTEM
-            || (homeSystem === CONQUEST_FRONTIER_SYSTEM && i % 2 === 1);
+        const homeSystem = singleSystem
+            ? CONQUEST_SOL_SYSTEM
+            : (homeSystems[i] ?? CONQUEST_FRONTIER_SYSTEM);
+        const useAuroran = singleSystem
+            ? i % 2 === 1
+            : (homeSystem === CONQUEST_AURORA_SYSTEM
+                || (homeSystem === CONQUEST_FRONTIER_SYSTEM && i % 2 === 1));
         const faction: ConquestFaction = useAuroran ? 'auroran' : 'federation';
         const factionGovt = useAuroran ? AURORAN_GOVT : FEDERATION_GOVT;
         const pool = useAuroran ? AURORAN_PILOT_NAMES : FEDERATION_PILOT_NAMES;
@@ -496,7 +519,9 @@ function buildInitialFfaRoster(
             ?? pickConquestPersonality(`${botId}:r${roundNumber}`, archetype);
         const launchSlot = slotBySystem.get(homeSystem) ?? 0;
         slotBySystem.set(homeSystem, launchSlot + 1);
-        const staggerMs = launchSlot * CONQUEST_ROSTER_LAUNCH_STAGGER_MS;
+        const staggerMs = singleSystem
+            ? Math.floor(launchSlot / 2) * CONQUEST_ROSTER_LAUNCH_STAGGER_MS
+            : launchSlot * CONQUEST_ROSTER_LAUNCH_STAGGER_MS;
         roster.set(botId, {
             botId,
             callsign,
@@ -520,10 +545,11 @@ function buildInitialFfaRoster(
 }
 
 /**
- * Shared server-authoritative Arena match controller spanning all 3 corridor
- * rooms (`Sol`, `Frontier`, `Aurora`) in the Node process. Supports both
- * Team Galactic Conquest (`ruleset: 'conquest'`) and Endless FFA Arena
- * (`ruleset: 'ffa'`).
+ * Shared server-authoritative Arena match controller spanning corridor rooms
+ * (`Sol`, `Frontier`, `Aurora`) or the single star-centered `Sol Mega-System`
+ * in the Node process. Supports Team Galactic Conquest (`ruleset: 'conquest'`),
+ * Endless FFA Corridor (`ruleset: 'ffa'`), and Star-Centered FFA Mega-System
+ * (`ruleset: 'ffa_mega'`).
  */
 export class ConquestMatchController {
     private state: ConquestWorldState;
@@ -551,8 +577,8 @@ export class ConquestMatchController {
     }
 
     private buildRoster(now: number, matchNumber: number): Map<string, ConquestRosterBot> {
-        return this.ruleset === 'ffa'
-            ? buildInitialFfaRoster(now, matchNumber)
+        return isFfaRuleset(this.ruleset)
+            ? buildInitialFfaRoster(now, matchNumber, this.ruleset === 'ffa_mega')
             : buildInitialConquestRoster(now, matchNumber);
     }
 
@@ -944,7 +970,7 @@ export class ConquestMatchController {
             this.state.lastAlert = alertMessage;
             this.state.lastAlertAt = now;
         } else if (incrementMatchNumber) {
-            this.state.lastAlert = this.ruleset === 'ffa'
+            this.state.lastAlert = isFfaRuleset(this.ruleset)
                 ? `⚔️ Round #${nextMatch} begun — hunt whales and upgrade endlessly!`
                 : `⚔️ Match #${nextMatch} begun — contest the Frontier Sector!`;
             this.state.lastAlertAt = now;
@@ -961,7 +987,7 @@ export class ConquestMatchController {
     }
 
     addWarScore(faction: ConquestFaction, points: number, now: number): void {
-        if (this.ruleset === 'ffa' || this.state.status !== 'active' || points <= 0) {
+        if (isFfaRuleset(this.ruleset) || this.state.status !== 'active' || points <= 0) {
             return;
         }
         if (faction === 'federation') {
@@ -1048,7 +1074,7 @@ export class ConquestMatchController {
             }
         }
 
-        if (this.ruleset === 'ffa') {
+        if (isFfaRuleset(this.ruleset)) {
             if (params.victimTier >= 4 || params.bounty >= 50_000) {
                 this.state.lastAlert = `🐋 WHALE DOWN! ${params.killerName} destroyed a Tier ${params.victimTier + 1} warship (+${Math.round(params.bounty).toLocaleString()} cr)!`;
                 this.state.lastAlertAt = params.now;
@@ -1075,7 +1101,7 @@ export class ConquestMatchController {
         now: number;
     }): SectorCaptureStepResult {
         const sector = this.getSector(params.systemId);
-        if (this.ruleset === 'ffa' || !sector || this.state.status !== 'active') {
+        if (isFfaRuleset(this.ruleset) || !sector || this.state.status !== 'active') {
             return {
                 previousOwner: sector?.owner ?? 'neutral',
                 neutralized: false,
@@ -1123,7 +1149,7 @@ export class ConquestMatchController {
     }
 
     tickMatch(now: number): MatchTickResult {
-        if (this.ruleset === 'ffa') {
+        if (isFfaRuleset(this.ruleset)) {
             // Endless FFA Arena: NEVER accumulates War Score tickets and NEVER
             // triggers automatic victory or timed reset. Stays 'active' until an
             // admin explicitly invokes resetMatch / resetBots.
@@ -1210,7 +1236,7 @@ export class ConquestMatchController {
     }
 
     private evaluateVictory(now: number): ConquestFaction | undefined {
-        if (this.ruleset === 'ffa') {
+        if (isFfaRuleset(this.ruleset)) {
             return undefined;
         }
         const result = checkConquestVictory(this.state);
@@ -1230,10 +1256,10 @@ export class ConquestMatchController {
 
     refreshTopPilots(): boolean {
         const sorted = [...this.pilotStats.values()].sort((a, b) => {
-            const scoreA = this.ruleset === 'ffa'
+            const scoreA = isFfaRuleset(this.ruleset)
                 ? a.tier * 500 + a.kills * 200 + Math.floor(a.bountyEarned / 500)
                 : a.kills * 100 + a.captures * 250 + Math.floor(a.bountyEarned / 1000);
-            const scoreB = this.ruleset === 'ffa'
+            const scoreB = isFfaRuleset(this.ruleset)
                 ? b.tier * 500 + b.kills * 200 + Math.floor(b.bountyEarned / 500)
                 : b.kills * 100 + b.captures * 250 + Math.floor(b.bountyEarned / 1000);
             if (scoreB !== scoreA) return scoreB - scoreA;

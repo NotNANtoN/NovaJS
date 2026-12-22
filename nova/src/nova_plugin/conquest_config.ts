@@ -1459,31 +1459,45 @@ export function isConquestMode(
     return extractGameMode(stateOrMode) === 'conquest';
 }
 
-/** Strictly Endless FFA Arena (`gameMode === 'ffa'`). */
+/** Strictly Single Star-Centered FFA Mega-System (`gameMode === 'ffa_mega'`). */
+export function isFfaMegaMode(
+    stateOrMode: Pick<PlayerState, 'gameMode'> | string | undefined,
+): boolean {
+    return extractGameMode(stateOrMode) === 'ffa_mega';
+}
+
+/** Any Endless FFA Arena (`gameMode === 'ffa'` or `'ffa_mega'`). */
 export function isFfaMode(
     stateOrMode: Pick<PlayerState, 'gameMode'> | string | undefined,
 ): boolean {
-    return extractGameMode(stateOrMode) === 'ffa';
+    const mode = extractGameMode(stateOrMode);
+    return mode === 'ffa' || mode === 'ffa_mega';
 }
 
 /**
- * Shared 3-system arena realm (`conquest` or `ffa`):
- * corridor links, physical cargo/harvesting/auto-sell, hidden Trade Center,
- * Escape Pod hull insurance, persistent 3-room simulation, curated shipyards
- * & outfitters, Frontier asteroid scaling, and salvage piñatas.
+ * Shared Arena realm (`conquest`, `ffa`, or `ffa_mega`):
+ * physical cargo/harvesting/auto-sell, split Weapons/Upgrades spaceports,
+ * Escape Pod hull insurance, persistent simulation, curated shipyards
+ * & outfitters, asteroid scaling, and salvage piñatas.
  */
 export function isArenaMode(
     stateOrMode: Pick<PlayerState, 'gameMode'> | string | undefined,
 ): boolean {
     const mode = extractGameMode(stateOrMode);
-    return mode === 'conquest' || mode === 'ffa';
+    return mode === 'conquest' || mode === 'ffa' || mode === 'ffa_mega';
 }
 
 export function isConquestPocketSystem(systemId: string | undefined): boolean {
     return Boolean(systemId && CONQUEST_POCKET_SYSTEMS.has(systemId));
 }
 
-export function conquestLinksFor(systemId: string): readonly string[] {
+export function conquestLinksFor(
+    systemId: string,
+    gameMode?: string,
+): readonly string[] {
+    if (gameMode === 'ffa_mega') {
+        return [];
+    }
     return CONQUEST_CORRIDOR_LINKS[systemId] ?? [];
 }
 
@@ -1541,9 +1555,10 @@ export function oppositeConquestSystem(
  * Normalizes a pilot's starting/current system when entering an Arena realm:
  * - Galactic Conquest (`'conquest'`): spawn at chosen faction's homeworld
  *   (`Sol` for Federation, `Aurora` for Auroran Empire).
- * - FFA Arena (`'ffa'`): spawn at Sol / Earth (`nova:130` / `nova:128`) with
- *   no team faction lock.
- * Charts all 3 corridor sectors and clears negative Federation/Auroran records.
+ * - FFA Corridor (`'ffa'`): spawn at Sol / Earth (`nova:130` / `nova:128`).
+ * - FFA Mega-System (`'ffa_mega'`): always keep pilot in the single Sol
+ *   star-centered mega-system, spawning cleanly at Earth's orbital ring slot
+ *   (outside the central star corona).
  */
 export function ensureConquestPocketState(
     state: PlayerState,
@@ -1552,6 +1567,7 @@ export function ensureConquestPocketState(
     if (!isArenaMode(state)) {
         return;
     }
+    const mega = isFfaMegaMode(state);
     let homeSystem = CONQUEST_SOL_SYSTEM;
     let homePlanet = CONQUEST_SOL_PLANET;
     if (isConquestMode(state)) {
@@ -1564,13 +1580,25 @@ export function ensureConquestPocketState(
         delete state.conquestFaction;
     }
 
-    if (forceFactionSpawn || !isConquestPocketSystem(state.currentSystem)) {
+    const outOfRealmSystem = mega
+        ? state.currentSystem !== CONQUEST_SOL_SYSTEM
+        : !isConquestPocketSystem(state.currentSystem);
+    if (forceFactionSpawn || outOfRealmSystem) {
         state.currentSystem = homeSystem;
         state.lastLandedSystem = homeSystem;
         state.lastLandedPlanet = homePlanet;
-        state.lastLandedPosition = [0, 0];
+        state.lastLandedPosition = mega ? [1_450, 0] : [0, 0];
+    } else if (
+        mega
+        && state.lastLandedPosition
+        && Math.hypot(state.lastLandedPosition[0], state.lastLandedPosition[1]) < 450
+    ) {
+        // Never spawn/restore inside the central star corona at (0, 0).
+        state.lastLandedPosition = [1_450, 0];
     }
-    for (const sysId of CONQUEST_CORRIDOR_SYSTEMS) {
+
+    const chartedSystems = mega ? [CONQUEST_SOL_SYSTEM] : CONQUEST_CORRIDOR_SYSTEMS;
+    for (const sysId of chartedSystems) {
         if (!state.exploredSystems.includes(sysId)) {
             state.exploredSystems.push(sysId);
         }
@@ -1586,12 +1614,10 @@ export function ensureConquestPocketState(
 }
 
 /**
- * Returns the 3-system corridor view of SystemData records when in an Arena
- * realm (`conquest` or `ffa`): `Sol (nova:130) <-> Frontier (nova:129) <-> Aurora (nova:315)`.
- * When `sectorOwners` is provided in Conquest mode, updates each system's
- * political `government` to reflect live sector control on the starmap.
- * Gracefully falls back to a 2-system `Sol <-> Aurora` link if a minimal test
- * fixture omits the Frontier system.
+ * Returns the active system graph for Arena realms:
+ * - `ffa_mega`: single seamless star-centered Sol mega-system with `links: []`
+ *   (no hyperjumping).
+ * - `conquest` / `ffa`: 3-system corridor `Sol <-> Frontier <-> Aurora`.
  */
 export function applyConquestPocketSystems(
     systems: readonly SystemData[],
@@ -1608,6 +1634,20 @@ export function applyConquestPocketSystems(
         }
     }
     const hasSol = byId.has(CONQUEST_SOL_SYSTEM);
+    if (isFfaMegaMode(gameMode)) {
+        if (!hasSol) {
+            return [...systems];
+        }
+        const sol = byId.get(CONQUEST_SOL_SYSTEM)!;
+        const pos = CONQUEST_SYSTEM_POSITIONS[CONQUEST_SOL_SYSTEM] ?? sol.position;
+        return [{
+            ...sol,
+            name: 'Sol Mega-System',
+            position: [pos[0], pos[1]] as [number, number],
+            links: [],
+            government: -1,
+        }];
+    }
     const hasFrontier = byId.has(CONQUEST_FRONTIER_SYSTEM);
     const hasAurora = byId.has(CONQUEST_AURORA_SYSTEM);
 

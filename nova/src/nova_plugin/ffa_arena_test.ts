@@ -536,6 +536,9 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
         const ffaQueue = new ConquestBotTransferQueue();
         const conquestQueue = new ConquestBotTransferQueue();
 
+        const ffaMegaController = new ConquestMatchController({ ruleset: 'ffa_mega' });
+        const ffaMegaQueue = new ConquestBotTransferQueue();
+
         rootWorld.resources.set(ArenaRealmHandlesResource, {
             ffa: {
                 realm: 'ffa',
@@ -553,6 +556,25 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
                         realm: 'ffa',
                         matchNumber: ffaController.getState().matchNumber,
                         matchGeneration: ffaController.getMatchGeneration(),
+                    };
+                },
+            },
+            ffa_mega: {
+                realm: 'ffa_mega',
+                controller: ffaMegaController,
+                transferQueue: ffaMegaQueue,
+                resetBots(now = Date.now(), alertMessage?: string) {
+                    ffaMegaQueue.clear();
+                    ffaMegaController.resetBots(now, alertMessage);
+                    return { realm: 'ffa_mega', botResetGeneration: ffaMegaController.getBotResetGeneration() };
+                },
+                resetMatch(now = Date.now(), incrementMatchNumber = true, alertMessage?: string) {
+                    ffaMegaQueue.clear();
+                    ffaMegaController.resetMatch(now, incrementMatchNumber, alertMessage);
+                    return {
+                        realm: 'ffa_mega',
+                        matchNumber: ffaMegaController.getState().matchNumber,
+                        matchGeneration: ffaMegaController.getMatchGeneration(),
                     };
                 },
             },

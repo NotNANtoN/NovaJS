@@ -1,33 +1,39 @@
 import { Resource } from 'nova_ecs/resource';
 
-export type RealmGameMode = 'story' | 'ffa' | 'conquest';
+export type RealmGameMode = 'story' | 'ffa_mega' | 'ffa' | 'conquest';
 
-export type ArenaRealmMode = 'ffa' | 'conquest';
+export type ArenaRealmMode = 'ffa' | 'ffa_mega' | 'conquest';
 
 export const DEFAULT_REALM_MODE: RealmGameMode = 'story';
 
 export const ALL_REALM_MODES: readonly RealmGameMode[] = [
     'story',
+    'ffa_mega',
     'ffa',
     'conquest',
 ];
 
 export const ARENA_REALM_MODES: readonly ArenaRealmMode[] = [
     'ffa',
+    'ffa_mega',
     'conquest',
 ];
 
 export const RealmModeResource = new Resource<RealmGameMode>('RealmModeResource');
 
 export function normalizeRealmMode(mode?: unknown): RealmGameMode {
-    if (mode === 'story' || mode === 'ffa' || mode === 'conquest') {
+    if (mode === 'story' || mode === 'ffa_mega' || mode === 'ffa' || mode === 'conquest') {
         return mode;
     }
     return DEFAULT_REALM_MODE;
 }
 
 export function isArenaRealmMode(mode?: unknown): mode is ArenaRealmMode {
-    return mode === 'conquest' || mode === 'ffa';
+    return mode === 'conquest' || mode === 'ffa' || mode === 'ffa_mega';
+}
+
+export function isFfaMegaRealmMode(mode?: unknown): mode is 'ffa_mega' {
+    return mode === 'ffa_mega';
 }
 
 /**

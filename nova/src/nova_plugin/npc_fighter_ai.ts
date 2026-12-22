@@ -384,7 +384,7 @@ export const FollowAI = new System({
         platform, weapons, gameData, shipData, fleeing, destructionStarted,
         armor, jumpState, landingState, conquestBot, selfUuid, selfEntity, time,
         nearbyProjectiles, nearbyShips, selfGovt, relationStore, provocations, realmMode) {
-        const isFfa = realmMode === 'ffa';
+        const isFfa = realmMode === 'ffa' || realmMode === 'ffa_mega';
         if (platform === "node" && multiplayer.owner !== "server"
             || platform === "browser" && multiplayer.owner === "server") {
             return;
@@ -1032,7 +1032,7 @@ export const ShootAllWeaponsAI = new System({
         platform, destructionStarted, armor, fleeing, landingState, conquestBot, selfUuid,
         selfShield, _selfShip, selfShipData, selfGovt, relationStore, provocations,
         selfEntity, time, nearbyShips, realmMode) {
-        const isFfa = realmMode === 'ffa';
+        const isFfa = realmMode === 'ffa' || realmMode === 'ffa_mega';
         if (platform === "node" && multiplayer.owner !== "server"
             || platform === "browser" && multiplayer.owner === "server") {
             return;

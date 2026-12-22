@@ -55,6 +55,7 @@ import { ExternalImpulsePlugin } from './external_impulse';
 import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
 import {
     CONQUEST_BASE_MAGNET_RADIUS,
+    CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_MAGNET_ACCEL,
     CONQUEST_ORE_SCATTER_DELAY_MS,
     CONQUEST_UPGRADED_MAGNET_RADIUS,
@@ -66,7 +67,8 @@ import {
     conquestCargoRarity,
     rollConquestAsteroidCommodity,
 } from './conquest_cargo';
-import { isArenaRealmMode, RealmModeResource } from './realm';
+import { megaSystemBeltRingForRadius } from './mega_system_layout';
+import { isArenaRealmMode, isFfaMegaRealmMode, RealmModeResource } from './realm';
 import { ServerReconciliationResource } from './server_reconciliation';
 import { SystemIdResource } from './system_id_resource';
 
@@ -636,7 +638,8 @@ const AsteroidDestroyedSystem = new System({
                 activeAsteroids++;
             }
         }
-        const maxFragments = activeAsteroids >= 24 ? 0 : data.fragmentCount;
+        const isMega = isFfaMegaRealmMode(realmMode);
+        const maxFragments = activeAsteroids >= (isMega ? 44 : 24) ? 0 : data.fragmentCount;
         for (let index = 0; index < maxFragments; index++) {
             const fragmentId = data.fragments[index % data.fragments.length];
             if (!fragmentId) {
@@ -665,8 +668,19 @@ const AsteroidDestroyedSystem = new System({
             entities.set(uuid(), fragment);
         }
 
+        const effectiveDropSystemId = isMega
+            ? (() => {
+                const ring = megaSystemBeltRingForRadius(
+                    Math.hypot(movement.position.x, movement.position.y),
+                );
+                if (ring === 'inner_rare' || (ring === 'mid_industrial' && Math.random() < 0.35)) {
+                    return CONQUEST_FRONTIER_SYSTEM;
+                }
+                return systemId;
+            })()
+            : systemId;
         const conquestRoll = conquestActive
-            ? rollConquestAsteroidCommodity(data.yield.commodity, systemId)
+            ? rollConquestAsteroidCommodity(data.yield.commodity, effectiveDropSystemId)
             : undefined;
         const commodity = conquestRoll?.commodity ?? data.yield.commodity;
         const rarity = conquestRoll?.rarity;

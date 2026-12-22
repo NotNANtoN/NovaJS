@@ -21,7 +21,7 @@ export interface StarmapPlayerState {
     exploredSystems?: readonly string[];
     activeMissions?: readonly ActiveMission[];
     missionBits?: readonly boolean[];
-    gameMode?: 'story' | 'ffa' | 'conquest';
+    gameMode?: 'story' | 'ffa' | 'ffa_mega' | 'conquest';
     conquestSectors?: readonly StarmapConquestSector[];
 }
 
