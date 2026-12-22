@@ -28,7 +28,11 @@ import {
 } from "../nova_plugin/planet_plugin";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { AsteroidComponent, AsteroidDataComponent, OreComponent } from "../nova_plugin/asteroid_plugin";
-import { conquestOreCreditValue } from "../nova_plugin/conquest_cargo";
+import {
+    conquestOreCreditValue,
+    isSpaceStationStellar,
+    isStellarInhabited,
+} from "../nova_plugin/conquest_cargo";
 import { ShipDataComponent, ShipPhysicsComponent } from "../nova_plugin/ship_plugin";
 import { effectiveFuelCapacity, shouldHideArmorBar } from "../nova_plugin/fuel_regen_plugin";
 import {
@@ -53,12 +57,13 @@ import { MEGA_SAFE_RADIUS } from "../nova_plugin/mega_system_layout";
 import { Stat } from "../nova_plugin/stat";
 import { CloakStateComponent } from "../nova_plugin/cloaking_plugin";
 import { TargetComponent } from "../nova_plugin/target_component";
-import { PlanetComponent, PlanetTargetComponent } from "../nova_plugin/planet_plugin";
+import { PlanetComponent, PlanetTargetComponent, PlanetType } from "../nova_plugin/planet_plugin";
 import { targetableStellars } from "../nova_plugin/stellar_visibility";
 import { ChangeSecondaryEvent } from "../nova_plugin/weapon_plugin";
 import { AnimationGraphic } from "./animation_graphic";
 import { AnimationGraphicComponent } from "./animation_graphic_plugin";
 import { DisabledComponent } from "../nova_plugin/death_plugin";
+import { MEGA_STAR_ASSET_URL } from "./mega_system_display_plugin";
 import { renderOre3DToCanvas } from "./ore_3d_mesh";
 import { oreVisualSpec, OreVisualSpec } from "./ore_display_plugin";
 import { PixiAppResource } from "./pixi_app_resource";
@@ -77,9 +82,62 @@ import {
     BoardingOutcomeComponent,
 } from "../nova_plugin/boarding_plugin";
 import { EscortOrderNoticeComponent, HiredEscortComponent } from "../nova_plugin/escort_plugin";
-import { ConquestBotComponent, isFfaMode } from "../nova_plugin/conquest_config";
-import { RealmModeResource } from "../nova_plugin/realm";
+import { ConquestBotComponent, isFfaMegaMode, isFfaMode } from "../nova_plugin/conquest_config";
+import { isFfaMegaRealmMode, RealmModeResource } from "../nova_plugin/realm";
 import { targetLabel, TargetLabelPieces } from "./target_label";
+
+const STATUS_BAR_CONTENT_HEIGHT = 620;
+const STATUS_BAR_MIN_SCALE = 1.0;
+const STATUS_BAR_MAX_SCALE = 1.42;
+const STATUS_BAR_MAX_WIDTH_FRACTION = 0.27;
+
+/**
+ * Computes a crisp responsive scale factor for the right-hand HUD StatusBar so
+ * the classic 192px EV Nova sidebar scales up cleanly on modern desktop displays
+ * without clipping active HUD panels or crowding narrower viewports.
+ */
+export function computeStatusBarScale(
+    viewportWidth: number,
+    viewportHeight: number,
+    baseWidth: number,
+    baseHeight: number,
+): number {
+    if (baseWidth <= 0 || baseHeight <= 0 || viewportWidth <= 0 || viewportHeight <= 0) {
+        return 1;
+    }
+    const effectiveHeight = Math.min(baseHeight, STATUS_BAR_CONTENT_HEIGHT);
+    const byHeight = (viewportHeight * 0.98) / Math.max(1, effectiveHeight);
+    const byWidth = (viewportWidth * STATUS_BAR_MAX_WIDTH_FRACTION) / Math.max(1, baseWidth);
+    const raw = Math.min(byHeight, byWidth, STATUS_BAR_MAX_SCALE);
+    return Math.round(Math.max(STATUS_BAR_MIN_SCALE, raw) * 100) / 100;
+}
+
+export function extractPlanetThumbnailTexture(
+    graphic: AnimationGraphic | undefined,
+): PIXI.Texture | undefined {
+    if (!graphic || graphic.managed.disposed) {
+        return undefined;
+    }
+    const base = graphic.sprites.get('baseImage')?.pixiSprite.texture;
+    if (base && base !== PIXI.Texture.EMPTY && base.width > 1 && base.height > 1) {
+        return base;
+    }
+    for (const entry of graphic.sprites.values()) {
+        const tex = entry.pixiSprite.texture;
+        if (tex && tex !== PIXI.Texture.EMPTY && tex.width > 1 && tex.height > 1) {
+            return tex;
+        }
+    }
+    return undefined;
+}
+
+function shortenRadarPlanetName(name: string): string {
+    const trimmed = name.trim();
+    if (trimmed.length <= 11) {
+        return trimmed;
+    }
+    return `${trimmed.slice(0, 10)}…`;
+}
 
 
 class StatusBar {
@@ -87,7 +145,19 @@ class StatusBar {
     readonly buildPromise: Promise<void>;
     built = false;
     width = 0;
+    baseWidth = 0;
+    baseHeight = 0;
+    scale = 1;
+    private destroyed = false;
     private radarScale = new Vector(6000, 6000);
+    private readonly megaRadarSpan = 10_200;
+    private bottomFill = new PIXI.Graphics();
+    private radarOverlayContainer = new PIXI.Container();
+    private radarOverlayMask = new PIXI.Graphics();
+    private radarStarSprite?: PIXI.Sprite;
+    private radarStarLoadStarted = false;
+    private radarPlanetSprites: PIXI.Sprite[] = [];
+    private radarPlanetLabels: PIXI.Text[] = [];
     private radar = new PIXI.Graphics();
     radarPeriod = 200;
     private statsGraphics = new PIXI.Graphics();
@@ -128,9 +198,24 @@ class StatusBar {
 
     private async build() {
         const background = await this.gameData.spriteFromPictAsync(this.statusBarData.image);
-        this.container.addChild(background);
+        this.baseWidth = background.width;
+        this.baseHeight = background.height;
         this.width = background.width;
+        this.container.addChild(this.bottomFill);
+        this.container.addChild(background);
+
         const dataAreas = this.statusBarData.dataAreas;
+        const [radarX, radarY] = dataAreas.radar.position;
+        const [radarW, radarH] = dataAreas.radar.size;
+
+        this.radarOverlayContainer.label = 'RadarOverlay';
+        this.radarOverlayContainer.position.set(radarX, radarY);
+        this.radarOverlayMask.clear();
+        this.radarOverlayMask.rect(0, 0, radarW, radarH).fill(0xffffff);
+        this.radarOverlayContainer.addChild(this.radarOverlayMask);
+        this.radarOverlayContainer.mask = this.radarOverlayMask;
+        this.container.addChild(this.radarOverlayContainer);
+
         [this.radar.position.x, this.radar.position.y] = dataAreas.radar.position;
         this.container.addChild(this.radar);
         this.container.addChild(this.statsGraphics);
@@ -145,6 +230,83 @@ class StatusBar {
         void this.loadCargoNames();
         this.makeLandingMessage();
         this.built = true;
+    }
+
+    applyViewportLayout(viewportWidth: number, viewportHeight: number) {
+        this.scale = computeStatusBarScale(
+            viewportWidth,
+            viewportHeight,
+            this.baseWidth,
+            this.baseHeight,
+        );
+        this.container.scale.set(this.scale);
+        this.width = Math.round(this.baseWidth * this.scale);
+        this.container.position.x = Math.round(viewportWidth - this.width);
+        this.container.position.y = 0;
+
+        this.bottomFill.clear();
+        const scaledHeight = this.baseHeight * this.scale;
+        if (viewportHeight > scaledHeight && this.baseWidth > 0 && this.scale > 0) {
+            const extraLocalHeight = Math.ceil((viewportHeight - scaledHeight) / this.scale) + 2;
+            this.bottomFill
+                .rect(0, this.baseHeight - 1, this.baseWidth, extraLocalHeight)
+                .fill(0x0b0f16);
+        }
+    }
+
+    private ensureRadarStarSprite(): void {
+        if (this.radarStarLoadStarted || this.destroyed || typeof document === 'undefined') {
+            return;
+        }
+        this.radarStarLoadStarted = true;
+        void PIXI.Assets.load<PIXI.Texture>(MEGA_STAR_ASSET_URL)
+            .then((texture) => {
+                if (this.destroyed || !texture || texture === PIXI.Texture.EMPTY) {
+                    return;
+                }
+                const sprite = new PIXI.Sprite(texture);
+                sprite.anchor.set(0.5, 0.5);
+                sprite.visible = false;
+                sprite.label = 'RadarMegaStar';
+                this.radarOverlayContainer.addChildAt(sprite, 1);
+                this.radarStarSprite = sprite;
+            })
+            .catch(() => {
+                // Keep golden vector star fallback if the texture cannot be loaded.
+            });
+    }
+
+    private getRadarPlanetSprite(index: number): PIXI.Sprite {
+        if (index < this.radarPlanetSprites.length) {
+            return this.radarPlanetSprites[index];
+        }
+        const sprite = new PIXI.Sprite();
+        sprite.anchor.set(0.5, 0.5);
+        sprite.visible = false;
+        this.radarOverlayContainer.addChild(sprite);
+        this.radarPlanetSprites.push(sprite);
+        return sprite;
+    }
+
+    private getRadarPlanetLabel(index: number): PIXI.Text {
+        if (index < this.radarPlanetLabels.length) {
+            return this.radarPlanetLabels[index];
+        }
+        const label = new PIXI.Text({
+            text: '',
+            style: {
+                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                fontSize: 7.5,
+                fill: 0xdbeeff,
+                stroke: { color: 0x050912, width: 2 },
+                align: 'center',
+            },
+        });
+        label.anchor.set(0.5, 0);
+        label.visible = false;
+        this.radarOverlayContainer.addChild(label);
+        this.radarPlanetLabels.push(label);
+        return label;
     }
 
     private async loadCargoNames() {
@@ -168,7 +330,8 @@ class StatusBar {
     }
 
     private layoutLandingMessageBox() {
-        const boxW = Math.max(80, this.width - 14);
+        const localWidth = this.baseWidth || this.width;
+        const boxW = Math.max(80, localWidth - 14);
         const textH = typeof document !== 'undefined'
             ? this.landingMessage.height
             : Math.max(16, Math.ceil(this.landingMessage.text.length / 22) * 14);
@@ -185,6 +348,7 @@ class StatusBar {
     private makeLandingMessage() {
         this.landingMessageContainer.label = 'LandingMessage';
         this.landingMessageContainer.visible = false;
+        const localWidth = this.baseWidth || this.width;
         const cargoArea = this.statusBarData.dataAreas.cargo;
         const messageY = Math.max(520, cargoArea.position[1] + cargoArea.size[1] + 10);
         this.landingMessageContainer.position.set(7, messageY);
@@ -197,14 +361,14 @@ class StatusBar {
                 fill: this.statusBarData.colors.brightText,
                 wordWrap: true,
                 breakWords: true,
-                wordWrapWidth: Math.max(68, this.width - 26),
+                wordWrapWidth: Math.max(68, localWidth - 26),
                 align: 'center',
             },
         });
         this.landingMessage.label = 'LandingMessageText';
         this.landingMessage.anchor.x = 0.5;
         this.landingMessage.position.set(
-            Math.max(40, (this.width - 14) / 2),
+            Math.max(40, (localWidth - 14) / 2),
             8,
         );
         this.landingMessage.mask = this.landingMessageMask;
@@ -381,56 +545,142 @@ class StatusBar {
 
     drawRadar(source: Position, playerUuid: string,
         ships: Iterable<readonly [string, MovementState, ShipData, string | undefined, boolean?, boolean?]>,
-        planets: Iterable<readonly [string, MovementState, PlanetData]>,
+        planets: Iterable<readonly [string, MovementState, PlanetData, PlanetType?, AnimationGraphic?]>,
         now = 0,
         interference = 0,
         targetUuid?: string,
         navTargetUuid?: string,
         inMegaSystem = false) {
         this.radar.clear();
+        const radarW = this.statusBarData.dataAreas.radar.size[0];
+        const radarH = this.statusBarData.dataAreas.radar.size[1];
+        const spanX = inMegaSystem ? this.megaRadarSpan : this.radarScale.x;
+        const spanY = inMegaSystem ? this.megaRadarSpan : this.radarScale.y;
 
         if (inMegaSystem) {
-            const radarW = this.statusBarData.dataAreas.radar.size[0];
-            const radarH = this.statusBarData.dataAreas.radar.size[1];
+            this.ensureRadarStarSprite();
             const playerDist = Math.hypot(source.x, source.y);
             const ringColor = playerDist >= MEGA_SAFE_RADIUS ? 0xff3b3b : 0xd97706;
-            const ringSegments = 56;
+            const ringSegments = 64;
             for (let i = 0; i < ringSegments; i++) {
                 const a = (i / ringSegments) * Math.PI * 2;
                 const wx = Math.cos(a) * MEGA_SAFE_RADIUS;
                 const wy = Math.sin(a) * MEGA_SAFE_RADIUS;
-                const px = ((wx - source.x) * radarW) / this.radarScale.x + radarW * 0.5;
-                const py = ((wy - source.y) * radarH) / this.radarScale.y + radarH * 0.5;
+                const px = ((wx - source.x) * radarW) / spanX + radarW * 0.5;
+                const py = ((wy - source.y) * radarH) / spanY + radarH * 0.5;
                 if (px >= 1 && px <= radarW - 2 && py >= 1 && py <= radarH - 2) {
                     this.radar.rect(px, py, 1.5, 1.5).fill({ color: ringColor, alpha: 0.78 });
                 }
             }
-            // Golden central star marker at (0, 0)
-            const starPx = ((0 - source.x) * radarW) / this.radarScale.x + radarW * 0.5;
-            const starPy = ((0 - source.y) * radarH) / this.radarScale.y + radarH * 0.5;
-            if (starPx >= 2 && starPx <= radarW - 3 && starPy >= 2 && starPy <= radarH - 3) {
-                this.radar.rect(starPx - 2, starPy - 2, 5, 5).fill({ color: 0xffa822, alpha: 0.9 });
-                this.radar.rect(starPx - 1, starPy - 1, 3, 3).fill({ color: 0xfff3b0, alpha: 1 });
-            }
-        }
 
-        this.drawDot(source, this.statusBarData.colors.brightRadar, source);
-
-        if (interference > 0) {
-            const staticCount = Math.floor((interference / 100) * 20);
-            const radarSize = new Vector(...this.statusBarData.dataAreas.radar.size);
-            for (let i = 0; i < staticCount; i++) {
-                const sx = Math.random() * radarSize.x;
-                const sy = Math.random() * radarSize.y;
-                const staticAlpha = 0.25 + 0.5 * Math.random();
-                const staticColor = Math.random() > 0.5 ? 0x909090 : 0x404040;
-                this.radar.rect(sx, sy, 1, 1).fill({ color: staticColor, alpha: staticAlpha });
+            // Central blazing sun icon at (0, 0)
+            const starPx = ((0 - source.x) * radarW) / spanX + radarW * 0.5;
+            const starPy = ((0 - source.y) * radarH) / spanY + radarH * 0.5;
+            const starVisible = starPx >= -10 && starPx <= radarW + 10
+                && starPy >= -10 && starPy <= radarH + 10;
+            if (this.radarStarSprite) {
+                this.radarStarSprite.visible = starVisible;
+                if (starVisible) {
+                    this.radarStarSprite.position.set(starPx, starPy);
+                    const starTex = this.radarStarSprite.texture;
+                    const maxDim = Math.max(1, starTex.width, starTex.height);
+                    this.radarStarSprite.scale.set(16 / maxDim);
+                }
+            } else if (starVisible) {
+                this.radar.circle(starPx, starPy, 4.5).fill({ color: 0xff981a, alpha: 0.9 });
+                this.radar.circle(starPx, starPy, 2.5).fill({ color: 0xfff3b0, alpha: 1 });
             }
+        } else if (this.radarStarSprite) {
+            this.radarStarSprite.visible = false;
         }
 
         const alert = 0.45 + 0.55 * Math.abs(Math.sin(now / 160));
         const pulse = 0.5 + 0.5 * Math.abs(Math.sin(now / 220));
         const targetBlink = isRadarTargetBlinkOn(now);
+
+        let planetSpriteIdx = 0;
+        let planetLabelIdx = 0;
+        for (const [uuid, { position }, planetData, planet, graphic] of planets) {
+            const px = ((position.x - source.x) * radarW) / spanX + radarW * 0.5;
+            const py = ((position.y - source.y) * radarH) / spanY + radarH * 0.5;
+            if (px < -8 || px > radarW + 8 || py < -8 || py > radarH + 8) {
+                continue;
+            }
+            const isNavTarget = (navTargetUuid !== undefined && uuid === navTargetUuid)
+                || (targetUuid !== undefined && uuid === targetUuid);
+            const isStation = isSpaceStationStellar(planet ?? planetData);
+            const isInhabited = isStellarInhabited(planet ?? planetData);
+            const accentColor = isStation ? 0x38e8ff : (isInhabited ? 0x60c8ff : 0xf59e0b);
+            const thumbTex = extractPlanetThumbnailTexture(graphic);
+
+            if (thumbTex) {
+                const sprite = this.getRadarPlanetSprite(planetSpriteIdx++);
+                if (sprite.texture !== thumbTex) {
+                    sprite.texture = thumbTex;
+                }
+                const maxDim = Math.max(1, thumbTex.width, thumbTex.height);
+                sprite.scale.set(13 / maxDim);
+                sprite.position.set(px, py);
+                sprite.visible = true;
+
+                if (isNavTarget && targetBlink) {
+                    this.radar.circle(px, py, 7.5).stroke({ width: 1.4, color: 0xffea00, alpha: 1 });
+                } else {
+                    this.radar.circle(px, py, 7).stroke({ width: 0.9, color: accentColor, alpha: 0.72 });
+                }
+            } else {
+                if (isStation) {
+                    this.radar.poly([px, py - 4, px + 4, py, px, py + 4, px - 4, py])
+                        .fill({ color: isNavTarget && targetBlink ? 0xffffff : accentColor, alpha: 0.95 });
+                } else {
+                    this.radar.circle(px, py, 3.6)
+                        .fill({ color: isNavTarget && targetBlink ? 0xffffff : accentColor, alpha: 0.95 });
+                }
+                if (isNavTarget && targetBlink) {
+                    this.radar.circle(px, py, 6.2).stroke({ width: 1.4, color: 0xffea00, alpha: 1 });
+                }
+            }
+
+            const shortName = shortenRadarPlanetName(planetData.name || planet?.name || '');
+            if (shortName) {
+                const label = this.getRadarPlanetLabel(planetLabelIdx++);
+                if (label.text !== shortName) {
+                    label.text = shortName;
+                }
+                const labelFill = isNavTarget
+                    ? 0xfff3a0
+                    : isStation
+                        ? 0x99f6ff
+                        : isInhabited
+                            ? 0xdbeeff
+                            : 0xfde68a;
+                if (label.style.fill !== labelFill) {
+                    label.style.fill = labelFill;
+                }
+                label.position.set(
+                    Math.max(18, Math.min(radarW - 18, px)),
+                    Math.min(radarH - 10, py + 7.5),
+                );
+                label.visible = true;
+            }
+        }
+        for (let i = planetSpriteIdx; i < this.radarPlanetSprites.length; i++) {
+            this.radarPlanetSprites[i].visible = false;
+        }
+        for (let i = planetLabelIdx; i < this.radarPlanetLabels.length; i++) {
+            this.radarPlanetLabels[i].visible = false;
+        }
+
+        if (interference > 0) {
+            const staticCount = Math.floor((interference / 100) * 20);
+            for (let i = 0; i < staticCount; i++) {
+                const sx = Math.random() * radarW;
+                const sy = Math.random() * radarH;
+                const staticAlpha = 0.25 + 0.5 * Math.random();
+                const staticColor = Math.random() > 0.5 ? 0x909090 : 0x404040;
+                this.radar.rect(sx, sy, 1, 1).fill({ color: staticColor, alpha: staticAlpha });
+            }
+        }
 
         for (const [uuid, { position }, , locking, isPlayer, isEscort] of ships) {
             if (uuid === playerUuid) {
@@ -465,7 +715,7 @@ class StatusBar {
                 } else {
                     targetColor = this.statusBarData.colors.brightRadar;
                 }
-                this.drawDot(contactPos, targetColor, source, 3);
+                this.drawDot(contactPos, targetColor, source, 3, spanX, spanY);
                 continue;
             }
 
@@ -483,34 +733,31 @@ class StatusBar {
                 dotSize = pulse > 0.65 ? 3 : 2;
             } else {
                 color = this.statusBarData.colors.dimRadar;
-                dotSize = 1;
+                dotSize = 1.5;
             }
-            this.drawDot(contactPos, color, source, dotSize);
+            this.drawDot(contactPos, color, source, dotSize, spanX, spanY);
         }
 
-        for (const [uuid, { position }] of planets) {
-            const isNavTarget = (navTargetUuid !== undefined && uuid === navTargetUuid)
-                || (targetUuid !== undefined && uuid === targetUuid);
-            if (isNavTarget) {
-                if (!targetBlink) {
-                    continue;
-                }
-                this.drawDot(position, 0xffffff, source, 3);
-                continue;
-            }
-            this.drawDot(position, 0xFFFF00, source, 2);
-        }
+        // Draw player's own blip on top at the radar center.
+        this.drawDot(source, this.statusBarData.colors.brightRadar, source, 2, spanX, spanY);
     }
 
-    private drawDot(dotPos: Position, color: number, source: Position, size = 1) {
+    private drawDot(
+        dotPos: Position,
+        color: number,
+        source: Position,
+        size = 1,
+        spanX = this.radarScale.x,
+        spanY = this.radarScale.y,
+    ) {
         // Pure scalar math avoids 7 Vector allocations per radar contact per redraw.
         const radarW = this.statusBarData.dataAreas.radar.size[0];
         const radarH = this.statusBarData.dataAreas.radar.size[1];
-        const px = ((dotPos.x - source.x) * radarW) / this.radarScale.x + radarW * 0.5;
-        const py = ((dotPos.y - source.y) * radarH) / this.radarScale.y + radarH * 0.5;
+        const px = ((dotPos.x - source.x) * radarW) / spanX + radarW * 0.5;
+        const py = ((dotPos.y - source.y) * radarH) / spanY + radarH * 0.5;
 
         if (px <= radarW && px >= 0 && py <= radarH && py >= 0) {
-            const offset = size >> 1;
+            const offset = size * 0.5;
             const rx = Math.max(0, Math.min(radarW - size, px - offset));
             const ry = Math.max(0, Math.min(radarH - size, py - offset));
             this.radar.rect(rx, ry, size, size).fill(color);
@@ -899,8 +1146,24 @@ class StatusBar {
         }
     }
     destroy() {
+        this.destroyed = true;
         this.clearTarget();
         this.showLandingMessage('', 0);
+        this.bottomFill.clear();
+        if (this.radarStarSprite) {
+            this.radarStarSprite.visible = false;
+            this.radarStarSprite.destroy();
+            this.radarStarSprite = undefined;
+        }
+        for (const sprite of this.radarPlanetSprites) {
+            sprite.texture = PIXI.Texture.EMPTY;
+            sprite.destroy();
+        }
+        this.radarPlanetSprites = [];
+        for (const label of this.radarPlanetLabels) {
+            label.destroy();
+        }
+        this.radarPlanetLabels = [];
         if (this.targetRenderTexture) {
             this.targetSprite.texture = PIXI.Texture.EMPTY;
             this.targetRenderTexture.destroy(false);
@@ -923,9 +1186,8 @@ const StatusBarResize = new System({
     name: 'StatusBarResize',
     events: [ResizeEvent],
     args: [StatusBarResource, ResizeEvent, SingletonComponent] as const,
-    step({ container }, { x }) {
-        container.position.x = x - container.width + 1;
-        container.position.y = 0;
+    step(statusBar, { x, y }) {
+        statusBar.applyViewportLayout(x, y);
     }
 });
 
@@ -940,17 +1202,20 @@ const DrawRadar = new System({
     new Query([UUID, MovementStateComponent, ShipDataComponent,
         Optional(TargetComponent), Optional(CloakStateComponent),
         Optional(PlayerStateComponent), Optional(HiredEscortComponent)] as const),
-    new Query([UUID, MovementStateComponent, PlanetDataComponent] as const),
+    new Query([UUID, MovementStateComponent, PlanetDataComponent,
+        Optional(PlanetComponent), Optional(AnimationGraphicComponent)] as const),
         GetEntity, UUID, PlayerShipSelector,
         SystemIdResource, GameDataResource,
         Optional(TargetComponent), Optional(PlanetTargetComponent),
-        Optional(PlayerStateComponent)] as const,
+        Optional(PlayerStateComponent), Optional(RealmModeResource)] as const,
     step(radarTime, { time }, statusBar, { position }, ships, allPlanets, entity,
         playerUuid, _selector, systemId, gameData, playerTarget, planetTarget,
-        localState) {
+        localState, realmMode) {
         // Stellars this pilot destroyed are gone from their radar only.
         const planets = targetableStellars(allPlanets, row => row[2].id, localState);
         const interference = gameData.data.System.getCached(systemId)?.interference ?? 0;
+        const inMegaSystem = isFfaMegaRealmMode(realmMode)
+            || Boolean(localState && isFfaMegaMode(localState));
         if (!radarTime) {
             radarTime = { lastTime: 0 };
             entity.components.set(RadarTime, radarTime);
@@ -994,6 +1259,7 @@ const DrawRadar = new System({
                 interference,
                 targetUuid,
                 navTargetUuid,
+                inMegaSystem,
             );
             radarTime.lastTime = time;
             radarTime.lastTargetUuid = targetUuid;
@@ -1311,8 +1577,7 @@ export const StatusBarPlugin: Plugin = {
             gameData as GameData, app.renderer);
         await statusBar.buildPromise;
         stage.addChild(statusBar.container);
-        statusBar.container.position.x = window.innerWidth - statusBar.container.width;
-        statusBar.container.position.y = 0;
+        statusBar.applyViewportLayout(window.innerWidth, window.innerHeight);
 
         world.resources.set(StatusBarResource, statusBar);
 

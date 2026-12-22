@@ -9,6 +9,18 @@ import {
     SmallMapResource,
 } from './small_map_plugin';
 import { EcsControlEvent } from '../nova_plugin/controls_plugin';
+import { computeStatusBarScale } from './status_bar';
+
+describe('computeStatusBarScale', () => {
+    it('scales up cleanly on desktop screens without exceeding max scale or crowding narrow viewports', () => {
+        expect(computeStatusBarScale(1920, 1080, 192, 768)).toBe(1.42);
+        const laptop = computeStatusBarScale(1280, 800, 192, 768);
+        expect(laptop).toBeGreaterThanOrEqual(1.2);
+        expect(laptop).toBeLessThanOrEqual(1.42);
+        expect(computeStatusBarScale(800, 600, 192, 768)).toBe(1);
+        expect(computeStatusBarScale(390, 844, 192, 768)).toBe(1);
+    });
+});
 
 describe('SmallMap', () => {
     it('initializes hidden and toggles visibility', () => {
@@ -132,5 +144,28 @@ describe('SmallMap', () => {
         const tiny = computeSmallMapPosition({ x: 360, y: 300 }, 196);
         expect(tiny.x).toBe(0);
         expect(tiny.y).toBeGreaterThanOrEqual(0);
+    });
+
+    it('renders Mega-System sun, perimeter ring, and typed planet/station icons without throwing', () => {
+        const smallMap = new SmallMap();
+        expect(() => {
+            smallMap.renderTacticalState(
+                { x: 1800, y: -900 },
+                1.2,
+                'station-1',
+                undefined,
+                [],
+                [
+                    { uuid: 'earth', name: 'Earth', pos: { x: 1600, y: 0 }, isStation: false, isInhabited: true },
+                    { uuid: 'station-1', name: 'Solar Relay', pos: { x: -1600, y: 1200 }, isStation: true, isInhabited: true },
+                    { uuid: 'europa', name: 'Europa', pos: { x: 0, y: -2600 }, isStation: false, isInhabited: false },
+                ],
+                0,
+                [],
+                100,
+                true,
+            );
+        }).not.toThrow();
+        smallMap.dispose();
     });
 });
