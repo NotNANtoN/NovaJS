@@ -19,13 +19,19 @@ import { GameDataResource } from './src/nova_plugin/game_data_resource';
 import { makeShip } from "./src/nova_plugin/make_ship";
 import { MultiRoomResource, NovaPlugin, SystemComponent } from './src/nova_plugin/nova_plugin';
 import { PlayerStoreResource } from './src/nova_plugin/player_state';
-import { ServerPlugin } from "./src/nova_plugin/server_plugin";
+import {
+    ArenaAutoWarmRealmsResource,
+    ArenaRealmHandlesResource,
+    ServerPlugin,
+} from "./src/nova_plugin/server_plugin";
+import { ArenaStateStoreResource } from './src/nova_plugin/conquest_match';
 import { NovaRepl } from "./src/server/nova_repl";
 import { FilesystemData } from "./src/server/parsing/FilesystemData";
 import { GameDataAggregator } from "./src/server/parsing/GameDataAggregator";
 import { NovaParseWorkerApi } from "./src/server/parsing/nova_parse_worker";
 import { setupRoutes } from "./src/server/setupRoutes";
 import { arenaAdminForWorld, pilotLocatorForWorld, resolveDebugToken } from './src/server/debug_routes';
+import { ArenaStateStore, defaultArenaStatePath } from './src/server/arena_state_store';
 import { PlayerStore } from './src/server/player_store';
 import { createStartingPlayerState } from './src/nova_plugin/new_pilot';
 import {
@@ -100,6 +106,7 @@ const novaParseWorkerPath = resolveAsset("dist/nova_parse_worker.js");
 let world: World;
 const repl = new NovaRepl();
 const playerStore = new PlayerStore();
+const arenaStateStore = new ArenaStateStore(defaultArenaStatePath(playerStore.filePath));
 
 const SHUTDOWN_TIMEOUT_MS = 5_000;
 let shuttingDown = false;
@@ -112,16 +119,22 @@ async function shutdown(signal: 'SIGINT' | 'SIGTERM') {
     const exitCode = signal === 'SIGINT' ? 130 : 143;
     let timeout: NodeJS.Timeout | undefined;
     try {
+        const arenaHandles = world?.resources.get(ArenaRealmHandlesResource);
+        if (arenaHandles) {
+            const now = Date.now();
+            arenaHandles.ffa.persistState?.(now);
+            arenaHandles.ffa_mega.persistState?.(now);
+        }
         await Promise.race([
-            playerStore.flush(),
+            Promise.all([playerStore.flush(), arenaStateStore.flush()]),
             new Promise<never>((_, reject) => {
                 timeout = setTimeout(() => {
-                    reject(new Error('Timed out flushing player data'));
+                    reject(new Error('Timed out flushing player/arena data'));
                 }, SHUTDOWN_TIMEOUT_MS);
             }),
         ]);
     } catch (error) {
-        console.error(`Failed to flush player data during ${signal}`, error);
+        console.error(`Failed to flush player/arena data during ${signal}`, error);
     } finally {
         if (timeout !== undefined) {
             clearTimeout(timeout);
@@ -139,8 +152,8 @@ process.on('SIGINT', () => {
 
 let communicator: CommunicatorServer;
 async function startGame() {
-    // This also creates the default data file before asset parsing starts.
-    await playerStore.ready;
+    // Load persistent pilot & FFA arena snapshots before asset parsing starts.
+    await Promise.all([playerStore.ready, arenaStateStore.ready]);
     // Set up the novaparse webworker
     const novaParseWorker = new Worker(novaParseWorkerPath);
     const novaParseWorkerApi = Comlink.wrap<NovaParseWorkerApi>(
@@ -181,6 +194,8 @@ async function startGame() {
     world = new World();
     world.resources.set(GameDataResource, gameData);
     world.resources.set(PlayerStoreResource, playerStore);
+    world.resources.set(ArenaStateStoreResource, arenaStateStore);
+    world.resources.set(ArenaAutoWarmRealmsResource, ['ffa_mega']);
     world.resources.set(CompatibilityProfileResource, compatibilityProfile);
     await world.addPlugin(multiplayer(multiRoom.join('main room')));
     world.resources.set(MultiRoomResource, multiRoom);

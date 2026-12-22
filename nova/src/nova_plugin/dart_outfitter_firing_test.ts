@@ -831,7 +831,7 @@ describe('Vell-os Dart & Outfitter weapon firing regression', () => {
         expect(after.clientBeams.get('nova:266')).toBeGreaterThan(0);
     });
 
-    it('keeps firing Flower of Spring and Summer Bloom on Vell-os Arrow after buying nova:270', async () => {
+    it('fires Flower of Spring and Mining Laser on Spacebar while auto-selecting Summer Bloom on Secondary (Shift) for Vell-os Arrow', async () => {
         const h = await createClientServerHarness(
             'nova:174',
             path.join(tmpDir, 'arrow-mining-laser.json'),
@@ -842,16 +842,31 @@ describe('Vell-os Dart & Outfitter weapon firing regression', () => {
 
         await h.landAndBuyOutfits(['nova:270']);
 
-        const after = await h.fireSpacebar(8);
-        expect(after.clientBeams.get('nova:203')).toBeGreaterThan(0);
-        expect(after.serverBeams.get('nova:203')).toBeGreaterThan(0);
-        expect(after.clientBeams.get('nova:204')).toBeGreaterThan(0);
-        expect(after.serverBeams.get('nova:204')).toBeGreaterThan(0);
-        expect(after.clientBeams.get('nova:266')).toBeGreaterThan(0);
-        expect(after.serverBeams.get('nova:266')).toBeGreaterThan(0);
+        const afterPrimary = await h.fireSpacebar(8);
+        expect(afterPrimary.clientBeams.get('nova:203')).toBeGreaterThan(0);
+        expect(afterPrimary.serverBeams.get('nova:203')).toBeGreaterThan(0);
+        expect(afterPrimary.clientBeams.get('nova:266')).toBeGreaterThan(0);
+        expect(afterPrimary.serverBeams.get('nova:266')).toBeGreaterThan(0);
+        // Summer Bloom (magenta turret beam) stays cleanly on Secondary (Shift), not Spacebar!
+        expect(afterPrimary.clientBeams.get('nova:204') ?? 0).toBe(0);
+        expect(afterPrimary.serverBeams.get('nova:204') ?? 0).toBe(0);
+
+        // Pressing fireSecondary (Shift) immediately fires auto-selected Summer Bloom without needing W first!
+        h.client.emit(EcsControlEvent, [{ action: 'fireSecondary', state: 'start' }]);
+        let clientBloom = 0;
+        let serverBloom = 0;
+        for (let i = 0; i < 8; i++) {
+            await h.step(1);
+            clientBloom += h.countBeamsByWeapon(h.client, 'nova:204');
+            serverBloom += h.countBeamsByWeapon(h.server, 'nova:204');
+        }
+        h.client.emit(EcsControlEvent, [{ action: 'fireSecondary', state: false }]);
+        await h.step(4);
+        expect(clientBloom).toBeGreaterThan(0);
+        expect(serverBloom).toBeGreaterThan(0);
     });
 
-    it('fires psychic energy beams and mining laser on Vell-os Javelin without auto-firing consumable IR Missiles on Spacebar', async () => {
+    it('fires fixed psychic beams and mining laser on Vell-os Javelin without auto-firing Summer Bloom or consumable IR Missiles on Spacebar', async () => {
         const h = await createClientServerHarness(
             'nova:175',
             path.join(tmpDir, 'javelin-missiles.json'),
@@ -870,11 +885,11 @@ describe('Vell-os Dart & Outfitter weapon firing regression', () => {
         const after = await h.fireSpacebar(8);
         expect(after.clientBeams.get('nova:203')).toBeGreaterThan(0);
         expect(after.serverBeams.get('nova:203')).toBeGreaterThan(0);
-        expect(after.clientBeams.get('nova:204')).toBeGreaterThan(0);
-        expect(after.serverBeams.get('nova:204')).toBeGreaterThan(0);
         expect(after.clientBeams.get('nova:266')).toBeGreaterThan(0);
         expect(after.serverBeams.get('nova:266')).toBeGreaterThan(0);
-        // Consumable secondary missiles must NOT be wasted by Spacebar when a primary exists.
+        // Special turret weaves & consumable secondary missiles must NOT auto-fire on Spacebar.
+        expect(after.clientBeams.get('nova:204') ?? 0).toBe(0);
+        expect(after.serverBeams.get('nova:204') ?? 0).toBe(0);
         expect(after.clientProjs.get('nova:134')).toBe(0);
         expect(after.serverProjs.get('nova:134')).toBe(0);
     });
@@ -1030,10 +1045,24 @@ describe('Vell-os Dart & Outfitter weapon firing regression', () => {
             fireGroup: 'primary' as const,
             ammoType: 'unlimited' as const,
         };
-        const psychicBeam = {
+        const fixedPsychicBeam = {
             ...getDefaultBeamWeaponData(),
             fireGroup: 'secondary' as const,
+            guidance: 'beam' as const,
             ammoType: ['energy', 0.5] as ['energy', number],
+        };
+        const summerBloomTurret = {
+            ...getDefaultBeamWeaponData(),
+            fireGroup: 'secondary' as const,
+            guidance: 'beamTurret' as const,
+            ammoType: ['energy', 2] as ['energy', number],
+        };
+        const winterTempestBeam = {
+            ...getDefaultBeamWeaponData(),
+            fireGroup: 'secondary' as const,
+            guidance: 'beam' as const,
+            ammoType: ['energy', 15] as ['energy', number],
+            damage: { ...getDefaultBeamWeaponData().damage, passThroughShield: 1 },
         };
         const irMissile = {
             ...getDefaultProjectileWeaponData(),
@@ -1049,16 +1078,24 @@ describe('Vell-os Dart & Outfitter weapon firing regression', () => {
         expect(shouldFireWithPrimaryTrigger(primaryBeam, true, false)).toBeTrue();
         expect(shouldFireWithPrimaryTrigger(primaryBeam, true, true)).toBeTrue();
 
-        // Vell-os energy beams stay active on Spacebar even when a primary weapon is installed.
-        expect(shouldFireWithPrimaryTrigger(psychicBeam, false, true)).toBeTrue();
-        expect(shouldFireWithPrimaryTrigger(psychicBeam, true, true)).toBeTrue();
+        // Fixed Vell-os weaves (Flower of Spring / Autumn Petal) stay active on Spacebar even with primary weapons.
+        expect(shouldFireWithPrimaryTrigger(fixedPsychicBeam, false, true, true)).toBeTrue();
+        expect(shouldFireWithPrimaryTrigger(fixedPsychicBeam, true, true, true)).toBeTrue();
+
+        // Summer Bloom & Winter Tempest stay on Secondary (Shift) when a primary or fixed weave is present,
+        // and fall back to Spacebar only if the hull has no primary/fixed beam at all.
+        expect(shouldFireWithPrimaryTrigger(summerBloomTurret, false, true, true)).toBeFalse();
+        expect(shouldFireWithPrimaryTrigger(summerBloomTurret, true, true, false)).toBeFalse();
+        expect(shouldFireWithPrimaryTrigger(summerBloomTurret, false, true, false)).toBeTrue();
+        expect(shouldFireWithPrimaryTrigger(winterTempestBeam, false, true, true)).toBeFalse();
+        expect(shouldFireWithPrimaryTrigger(winterTempestBeam, false, true, false)).toBeTrue();
 
         // Non-Vell-os hulls keep standard EV Nova behavior when a primary weapon is installed.
-        expect(shouldFireWithPrimaryTrigger(psychicBeam, false, false)).toBeTrue();
-        expect(shouldFireWithPrimaryTrigger(psychicBeam, true, false)).toBeFalse();
+        expect(shouldFireWithPrimaryTrigger(fixedPsychicBeam, false, false)).toBeTrue();
+        expect(shouldFireWithPrimaryTrigger(fixedPsychicBeam, true, false)).toBeFalse();
 
         // Finite consumable missiles never auto-fire on Spacebar once a primary weapon exists.
-        expect(shouldFireWithPrimaryTrigger(irMissile, true, true)).toBeFalse();
+        expect(shouldFireWithPrimaryTrigger(irMissile, true, true, true)).toBeFalse();
         expect(shouldFireWithPrimaryTrigger(irMissile, true, false)).toBeFalse();
         expect(shouldFireWithPrimaryTrigger(irMissile, false, false)).toBeTrue();
 
@@ -1096,7 +1133,7 @@ describe('Vell-os Dart & Outfitter weapon firing regression', () => {
         expect(shouldHideArmorBar(shuttle, new Stat({ current: 40, max: 40, recharge: 0 }))).toBeFalse();
     });
 
-    it('visibly drains Vell-os Dart energy during sustained firing, pauses when empty, and recharges smoothly up to fuelCapacity on release', async () => {
+    it('visibly drains Vell-os Dart energy during sustained firing at retail regen (5/s), pauses when empty, and recharges smoothly on release', async () => {
         const h = await createClientServerHarness(
             'nova:173',
             path.join(tmpDir, 'vellos-energy-drain.json'),
@@ -1112,37 +1149,37 @@ describe('Vell-os Dart & Outfitter weapon firing regression', () => {
             return st.combatResources?.fuel ?? st.fuel ?? 0;
         };
 
-        // Start near 12 energy so sustained Flower of Spring firing (15/s vs 10/s regen = -5/s net)
-        // visibly drains to empty within ~3s, then recharges cleanly when trigger is released.
-        h.authority.balance.fuel = 12;
+        // Start near 20 energy so sustained Flower of Spring firing (15/s vs retail 5/s regen = -10/s net)
+        // drains rapidly to empty within ~2s, then recharges cleanly at 5/s when trigger is released.
+        h.authority.balance.fuel = 20;
         h.authority.commit();
         h.authority.project(serverShip);
         await h.step(6);
 
         const initialServerFuel = readFuel(serverShip);
-        expect(initialServerFuel).toBeLessThan(20);
+        expect(initialServerFuel).toBeLessThan(26);
 
-        // Hold Spacebar for 45 ticks (1.5s): fuel MUST visibly drop on server AND replicate to client!
+        // Hold Spacebar for 45 ticks (1.5s): fuel MUST visibly drop by ~15 units on server & client!
         h.client.emit(EcsControlEvent, [{ action: 'firePrimary', state: 'start' }]);
         await h.step(45);
 
         const midServerFuel = readFuel(serverShip);
         const midClientFuel = readFuel(clientShip);
-        expect(midServerFuel).toBeLessThan(initialServerFuel - 3);
-        expect(midClientFuel).toBeLessThan(initialServerFuel - 2);
+        expect(midServerFuel).toBeLessThan(initialServerFuel - 10);
+        expect(midClientFuel).toBeLessThan(initialServerFuel - 8);
 
-        // Keep holding until depleted -> firing pauses when fuel < 0.5 cost and oscillates near empty (~0–2.5)
-        await h.step(90);
+        // Keep holding until depleted -> firing pauses when fuel < 0.5 cost and stays near empty
+        await h.step(45);
         const depletedServerFuel = readFuel(serverShip);
         expect(depletedServerFuel).toBeLessThan(3);
 
-        // Release Spacebar -> fuel visibly recharges smoothly on server & client and never exceeds fuelCapacity (500)
+        // Release Spacebar -> fuel visibly recharges smoothly at 5/s on server & client and never exceeds fuelCapacity (500)
         h.client.emit(EcsControlEvent, [{ action: 'firePrimary', state: false }]);
-        await h.step(45); // 1.5s * 10/s = ~15 energy recharged
+        await h.step(60); // 2.0s * 5/s = ~10 energy recharged
         const rechargedServerFuel = readFuel(serverShip);
         const rechargedClientFuel = readFuel(clientShip);
-        expect(rechargedServerFuel).toBeGreaterThan(depletedServerFuel + 8);
-        expect(rechargedClientFuel).toBeGreaterThan(depletedServerFuel + 6);
+        expect(rechargedServerFuel).toBeGreaterThan(depletedServerFuel + 7);
+        expect(rechargedClientFuel).toBeGreaterThan(depletedServerFuel + 5);
         expect(rechargedServerFuel).toBeLessThanOrEqual(500);
     });
 });

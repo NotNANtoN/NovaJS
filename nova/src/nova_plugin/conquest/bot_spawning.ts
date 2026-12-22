@@ -825,41 +825,117 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         }
     }
 
-    // 4. Persistent Lobby-Roster Home-Planet Launch (Zero random mid-space pop-ups!):
-    // Named roster bots launch cleanly from their homeworld planet (Sol/Aurora in
-    // Conquest, or Sol/Frontier/Aurora in FFA) at Tier 0 in a Shuttle and stay
-    // persistent across the entire match/round until destroyed.
+    // 4. Persistent Lobby-Roster Resume & Home-Planet Launch (Zero random mid-space pop-ups!):
+    // Step timers for both hibernated/restored bots (`pendingResume`) in ANY Arena
+    // system and freshly respawning dead bots in their home system.
+    matchController.stepRosterRespawns(systemId, dtSeconds);
+
+    const launchPlanetMetaFor = (indexSeed: number): ConquestSystemPlanet => (
+        isFfa && systemPlanets.length > 1
+            ? systemPlanets[indexSeed % systemPlanets.length]!
+            : (systemPlanets[0] ?? {
+                id: 'origin',
+                name: 'Origin',
+                position: isMega ? new Position(...megaSystemPlanetOrbitPosition(0)) : new Position(0, 0),
+                radius: 80,
+                canLand: true,
+            })
+    );
+
+    const computePlanetLaunchPose = (planetMeta: ConquestSystemPlanet, indexSeed: number) => {
+        const launchPlanet = planetMeta.position;
+        const launchBearing = isFfa
+            ? ((indexSeed * (2 * Math.PI / 6)) + (Math.random() - 0.5) * 0.45 + 2 * Math.PI) % (2 * Math.PI)
+            : Math.random() * 2 * Math.PI;
+        const spawnRadius = isFfa ? (180 + Math.random() * 140) : 0;
+        const pos = new Position(
+            launchPlanet.x + Math.sin(launchBearing) * spawnRadius,
+            launchPlanet.y - Math.cos(launchBearing) * spawnRadius,
+        );
+        const launchRotation = new Angle(launchBearing);
+        const launchVelocity = new Vector(
+            Math.sin(launchBearing) * 45,
+            -Math.cos(launchBearing) * 45,
+        );
+        return { launchPlanet, pos, launchRotation, launchVelocity };
+    };
+
+    // 4a. Resume hibernated / disk-restored bots with their persisted tier,
+    // hull, credits, outfits, and carried cargo!
+    const resumedBot = matchController.claimDueResumeLaunch(systemId, time.time);
+    if (resumedBot) {
+        const launchPlanetMeta = launchPlanetMetaFor(bots.length);
+        const { launchPlanet, pos, launchRotation, launchVelocity } =
+            computePlanetLaunchPose(launchPlanetMeta, bots.length);
+        try {
+            const carriedCargo = resumedBot.carriedCargo?.map(c => ({ ...c }));
+            const bot = spawnConquestBotEntity(
+                gameData,
+                budget,
+                {
+                    botId: resumedBot.botId,
+                    callsign: resumedBot.callsign,
+                    archetype: resumedBot.archetype,
+                    personality: resumedBot.personality,
+                    mode: (carriedCargo && carriedCargo.length > 0) ? 'haul' : 'gather',
+                    factionGovt: resumedBot.factionGovt,
+                    homeSystem: resumedBot.homeSystem,
+                    tier: resumedBot.tier,
+                    gatheredCredits: resumedBot.gatheredCredits,
+                    ...(resumedBot.ownedOutfits
+                        ? { ownedOutfits: { ...resumedBot.ownedOutfits } }
+                        : {}),
+                    ...(carriedCargo && carriedCargo.length > 0 ? { carriedCargo } : {}),
+                    lastModeSwitchAt: time.time,
+                    upgradePending: false,
+                },
+                pos,
+                launchRotation,
+                launchVelocity,
+            );
+            if (bot) {
+                bot.components.set(LandingStateComponent, {
+                    phase: 'ascending' as const,
+                    planetId: launchPlanetMeta.id,
+                    planetUuid: launchPlanetMeta.uuid ?? `planet ${launchPlanetMeta.id}`,
+                    planetX: launchPlanet.x,
+                    planetY: launchPlanet.y,
+                    startX: pos.x,
+                    startY: pos.y,
+                    startedAt: time.time,
+                    elapsedMs: 0,
+                    durationMs: LANDING_ASCENT_DURATION_MS,
+                });
+                const entityId = uuid();
+                entities.set(entityId, bot);
+                matchController.markBotSpawned(
+                    resumedBot.botId,
+                    systemId,
+                    entityId,
+                    bot.components.get(ShipComponent)?.id,
+                );
+            } else {
+                resumedBot.alive = false;
+                resumedBot.spawnedInWorld = false;
+                resumedBot.pendingResume = true;
+            }
+        } catch {
+            resumedBot.alive = false;
+            resumedBot.spawnedInWorld = false;
+            resumedBot.pendingResume = true;
+        }
+    }
+
+    // 4b. Fresh Tier-0 launch from home planet for dead/new bots.
     const isLaunchSystem = isFfa
         ? isConquestPocketSystem(systemId)
         : (systemId === CONQUEST_SOL_SYSTEM || systemId === CONQUEST_AURORA_SYSTEM);
-    if (isLaunchSystem) {
-        matchController.stepRosterRespawns(systemId, dtSeconds);
+    if (isLaunchSystem && !resumedBot) {
         const dueBot = matchController.claimDueHomeLaunch(systemId, time.time);
         if (dueBot) {
-            // Distribute FFA launches across available planets in the system so bots don't clump
-            const launchPlanetMeta = isFfa && systemPlanets.length > 1
-                ? systemPlanets[bots.length % systemPlanets.length]!
-                : (systemPlanets[0] ?? {
-                    id: 'origin',
-                    name: 'Origin',
-                    position: isMega ? new Position(...megaSystemPlanetOrbitPosition(0)) : new Position(0, 0),
-                    radius: 80,
-                    canLand: true,
-                });
-            const launchPlanet = launchPlanetMeta.position;
-            const launchBearing = isFfa
-                ? ((bots.length * (2 * Math.PI / 6)) + (Math.random() - 0.5) * 0.45 + 2 * Math.PI) % (2 * Math.PI)
-                : Math.random() * 2 * Math.PI;
-            const spawnRadius = isFfa ? (180 + Math.random() * 140) : 0;
-            const pos = new Position(
-                launchPlanet.x + Math.sin(launchBearing) * spawnRadius,
-                launchPlanet.y - Math.cos(launchBearing) * spawnRadius,
-            );
-            const launchRotation = new Angle(launchBearing);
-            const launchVelocity = new Vector(
-                Math.sin(launchBearing) * 45,
-                -Math.cos(launchBearing) * 45,
-            );
+            const launchPlanetMeta = launchPlanetMetaFor(bots.length);
+            const { launchPlanet, pos, launchRotation, launchVelocity } =
+                computePlanetLaunchPose(launchPlanetMeta, bots.length);
             try {
                 const bot = spawnConquestBotEntity(
                     gameData,

@@ -66,8 +66,10 @@ import {
     isConquestPocketSystem,
 } from './conquest_config';
 import {
+    ArenaStateStoreResource,
     ConquestMatchController,
     ConquestMatchControllerResource,
+    isFfaRuleset,
 } from './conquest_match';
 import { ServerReconciliationResource } from './server_reconciliation';
 import {
@@ -82,10 +84,14 @@ import {
 export { parseRealmRoomId, RealmModeResource, realmRoomId } from './realm';
 export type { ArenaRealmMode, RealmGameMode } from './realm';
 
-/** Keep all 3 Arena pocket rooms alive for 10 minutes after the last player leaves that realm. */
+/** Keep Arena rooms alive for 10 minutes after the last player leaves that realm. */
 export const CONQUEST_IDLE_SHUTDOWN_MS = 10 * 60 * 1000;
+export const ARENA_PERSIST_INTERVAL_MS = 30 * 1000;
 export const ConquestIdleShutdownMsResource =
     new Resource<number>('ConquestIdleShutdownMsResource');
+/** Optional list of Arena realms to boot & warm on server startup before players join. */
+export const ArenaAutoWarmRealmsResource =
+    new Resource<readonly ArenaRealmMode[]>('ArenaAutoWarmRealmsResource');
 const ServerCleanupResource = new Resource<() => void>('ServerPluginCleanup');
 
 export interface ArenaRealmControllerHandle {
@@ -101,6 +107,7 @@ export interface ArenaRealmControllerHandle {
         matchNumber: number;
         matchGeneration: number;
     };
+    persistState?(now?: number): void;
 }
 
 export const ArenaRealmHandlesResource = new Resource<
@@ -629,11 +636,28 @@ export const ServerPlugin: Plugin = {
             activated: boolean;
         }
 
+        const arenaStateStore = world.resources.get(ArenaStateStoreResource);
+        if (arenaStateStore) {
+            await arenaStateStore.ready;
+        }
+
         const createArenaRuntime = (realm: ArenaRealmMode): ArenaRealmRuntime => {
             const controller = realm === 'conquest'
                 ? (world.resources.get(ConquestMatchControllerResource)
                     ?? new ConquestMatchController({ ruleset: 'conquest' }))
                 : new ConquestMatchController({ ruleset: realm });
+            if (arenaStateStore && isFfaRuleset(realm)) {
+                const saved = arenaStateStore.getRealm(realm);
+                if (saved && controller.restorePersistentState(saved, wallClockNow())) {
+                    const maxTier = controller.getRoster().reduce((m, b) => Math.max(m, b.tier), 0);
+                    const liveBots = controller.getRoster().filter(b => b.pendingResume || b.alive).length;
+                    log.info(
+                        `Restored persistent ${realm} world from disk `
+                        + `(Round #${controller.getState().matchNumber}, `
+                        + `${liveBots}/${controller.getRoster().length} active bots, max Tier ${maxTier + 1})`,
+                    );
+                }
+            }
             const transferQueue = realm === 'conquest'
                 ? (world.resources.get(ConquestBotTransferQueueResource)
                     ?? new ConquestBotTransferQueue())
@@ -656,6 +680,16 @@ export const ServerPlugin: Plugin = {
         };
         ledger.conquestMatchController = arenaRuntimes.conquest.controller;
 
+        const persistArenaRuntime = (runtime: ArenaRealmRuntime, now = wallClockNow()): void => {
+            if (!arenaStateStore || !isFfaRuleset(runtime.realm)) {
+                return;
+            }
+            arenaStateStore.saveRealm(
+                runtime.realm,
+                runtime.controller.exportPersistentState(now),
+            );
+        };
+
         const makeArenaHandle = (realm: ArenaRealmMode): ArenaRealmControllerHandle => ({
             realm,
             controller: arenaRuntimes[realm].controller,
@@ -663,6 +697,7 @@ export const ServerPlugin: Plugin = {
             resetBots: (now = wallClockNow(), alertMessage?: string) => {
                 arenaRuntimes[realm].transferQueue.clear();
                 arenaRuntimes[realm].controller.resetBots(now, alertMessage);
+                persistArenaRuntime(arenaRuntimes[realm], now);
                 return {
                     realm,
                     botResetGeneration: arenaRuntimes[realm].controller.getBotResetGeneration(),
@@ -671,11 +706,15 @@ export const ServerPlugin: Plugin = {
             resetMatch: (now = wallClockNow(), incrementMatchNumber = true, alertMessage?: string) => {
                 arenaRuntimes[realm].transferQueue.clear();
                 arenaRuntimes[realm].controller.resetMatch(now, incrementMatchNumber, alertMessage);
+                persistArenaRuntime(arenaRuntimes[realm], now);
                 return {
                     realm,
                     matchNumber: arenaRuntimes[realm].controller.getState().matchNumber,
                     matchGeneration: arenaRuntimes[realm].controller.getMatchGeneration(),
                 };
+            },
+            persistState: (now = wallClockNow()) => {
+                persistArenaRuntime(arenaRuntimes[realm], now);
             },
         });
 
@@ -729,9 +768,23 @@ export const ServerPlugin: Plugin = {
                     return;
                 }
                 runtime.activated = false;
-                log.info(`${runtime.realm} idle timeout expired with no active players; shutting down persistent ${runtime.realm} rooms`);
+                const now = wallClockNow();
                 runtime.transferQueue.clear();
-                runtime.controller.resetMatch(wallClockNow(), false);
+                if (isFfaRuleset(runtime.realm)) {
+                    // Endless FFA worlds hibernate cleanly without wiping bot tiers,
+                    // outfits, credits, cargo, or leaderboard — only explicit admin
+                    // actions reset an FFA round.
+                    runtime.controller.hibernate(now);
+                    persistArenaRuntime(runtime, now);
+                    void arenaStateStore?.flush();
+                    log.info(
+                        `${runtime.realm} idle timeout expired with no active players; `
+                        + `hibernated persistent ${runtime.realm} rooms (bot progress preserved)`,
+                    );
+                } else {
+                    log.info(`${runtime.realm} idle timeout expired with no active players; shutting down persistent ${runtime.realm} rooms`);
+                    runtime.controller.resetMatch(now, false);
+                }
                 for (const updater of runtime.roomUpdaters.values()) {
                     updater('teardown');
                 }
@@ -920,9 +973,29 @@ export const ServerPlugin: Plugin = {
             }
         };
 
+        const persistTimer = arenaStateStore
+            ? setInterval(() => {
+                const now = wallClockNow();
+                for (const realm of ARENA_REALM_MODES) {
+                    const runtime = arenaRuntimes[realm];
+                    if (isFfaRuleset(realm) && runtime.activated) {
+                        persistArenaRuntime(runtime, now);
+                    }
+                }
+            }, ARENA_PERSIST_INTERVAL_MS)
+            : undefined;
+        (persistTimer as { unref?: () => void } | undefined)?.unref?.();
+
         world.resources.set(ServerCleanupResource, () => {
+            if (persistTimer !== undefined) {
+                clearInterval(persistTimer);
+            }
+            const now = wallClockNow();
             for (const realm of ARENA_REALM_MODES) {
                 cancelArenaIdleShutdown(arenaRuntimes[realm]);
+                if (isFfaRuleset(realm) && arenaRuntimes[realm].activated) {
+                    persistArenaRuntime(arenaRuntimes[realm], now);
+                }
             }
         });
 
@@ -942,6 +1015,21 @@ export const ServerPlugin: Plugin = {
             }
             attachSystemRoom(room, parsed.systemId, parsed.gameMode);
         });
+
+        // Auto-warm configured Arena realms (e.g. ffa_mega on production boot) so
+        // bots populate and upgrade immediately, then hibernate cleanly with all
+        // progress saved on disk if no human connects during the warm-up window.
+        const autoWarmRealms = world.resources.get(ArenaAutoWarmRealmsResource) ?? [];
+        for (const realm of autoWarmRealms) {
+            if (!isArenaRealmMode(realm)) {
+                continue;
+            }
+            ensureAllArenaRoomsAlive(realm);
+            if (!hasAnyArenaPeer(arenaRuntimes[realm])) {
+                scheduleArenaIdleShutdown(arenaRuntimes[realm]);
+            }
+            log.info(`Auto-warming persistent ${realm} world on server startup`);
+        }
     },
     remove(world) {
         world.resources.get(ServerCleanupResource)?.();

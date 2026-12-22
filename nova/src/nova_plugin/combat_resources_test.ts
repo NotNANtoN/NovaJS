@@ -955,7 +955,7 @@ describe('authoritative combat resources', () => {
                 bindCombatOwner('pilot-peer', authority);
                 world.entities.set('pilot-entity', playerEntity);
 
-                // Step 5 ticks at 60 Hz (80ms total -> +0.8 fuel at 10/s) while calling
+                // Step 5 ticks at 60 Hz (80ms total -> +0.4 fuel at retail 5/s) while calling
                 // capture(entity, false) + canPay on EVERY tick (mirroring InitializeCombatResourcesSystem
                 // + PersistPlayerStateSystem). Continuous regen must NOT be erased by capture(),
                 // balance.revision must NOT change, and PlayerState writes must stay throttled!
@@ -973,7 +973,7 @@ describe('authoritative combat resources', () => {
                         lastObservedStateFuel = curStateFuel;
                     }
                 }
-                expect(authority.balance.fuel).toBeCloseTo(startFuel + 0.8, 5);
+                expect(authority.balance.fuel).toBeCloseTo(startFuel + 0.4, 5);
                 expect(authority.publishedFuel).toBe(startFuel);
                 expect(stateFuelWrites).toBe(0);
                 expect(authority.balance.revision).toBe(revisionBeforeRegen);

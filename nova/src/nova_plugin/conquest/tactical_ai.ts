@@ -1485,6 +1485,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     botUuid,
                     botState.ownedOutfits,
                     shipComp.id,
+                    botState.carriedCargo,
                 );
             }
         }

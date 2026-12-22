@@ -1186,6 +1186,7 @@ export const ReleaseWeaponTriggerSystem = new System({
 
 type ActiveSecondary = {
     secondary: string | null /* id */,
+    autoSelected?: boolean,
 };
 
 export const ActiveSecondaryWeapon =
@@ -1195,28 +1196,68 @@ const ActiveSecondaryProvider = Provide({
     name: "ActiveSecondaryProvider",
     provided: ActiveSecondaryWeapon,
     args: [PlayerShipSelector] as const,
-    factory: () => ({ secondary: null }),
+    factory: () => ({ secondary: null, autoSelected: false }),
 });
 
 export const ChangeSecondaryEvent = new EcsEvent<ActiveSecondary>('ChangeSecondaryEvent');
+
+/**
+ * Identifies Vell-os secondary energy weaves that are meant to be controlled
+ * independently on the Secondary trigger (`Shift`, cycled with `W`) rather than
+ * firing automatically alongside Spacebar:
+ * - Turreted tracking beams (`Summer Bloom`, `guidance: 'beamTurret'`)
+ * - High-drain / shield-piercing weaves (`Winter Tempest`, `passThroughShield > 0` or `cost >= 5`)
+ */
+export function isVellosSecondarySpecialWeave(weapon: WeaponData): boolean {
+    if (
+        weapon.type !== 'BeamWeaponData'
+        || weapon.fireGroup !== 'secondary'
+        || !Array.isArray(weapon.ammoType)
+        || weapon.ammoType[0] !== 'energy'
+    ) {
+        return false;
+    }
+    return weapon.guidance === 'beamTurret'
+        || (weapon.damage?.passThroughShield ?? 0) > 0
+        || weapon.ammoType[1] >= 5;
+}
+
+/**
+ * Whether a weapon is a standard fixed forward Vell-os psychic weave
+ * (e.g. `Flower of Spring`, `Autumn Petal`) that should fire on Spacebar even
+ * when primary weapons (like the Asteroid Mining Laser) are installed.
+ */
+export function isVellosFixedPrimaryWeave(weapon: WeaponData): boolean {
+    return weapon.type === 'BeamWeaponData'
+        && weapon.fireGroup === 'secondary'
+        && Array.isArray(weapon.ammoType)
+        && weapon.ammoType[0] === 'energy'
+        && !isVellosSecondarySpecialWeave(weapon);
+}
 
 /**
  * Whether a weapon should respond to the primary trigger (`firePrimary` / Spacebar).
  *
  * - Primary-grouped weapons always fire on Spacebar.
  * - Ships with no installed primary weapons fall back to firing non-bay secondary
- *   weapons on Spacebar.
- * - Vell-os hulls (Dart, Arrow, Javelin) have their innate psychic beams
- *   (Flower of Spring, Summer Bloom, Autumn Petal, Winter Tempest) in the
- *   `secondary` fireGroup with `ammoType: ['energy', cost]` in retail data.
- *   Installing a primary weapon (e.g. Asteroid Mining Laser `nova:270` or a
- *   blaster) must NOT disable those psychic energy beams on Spacebar, while
- *   still avoiding auto-firing finite outfit-ammo missiles or bay launches.
+ *   weapons on Spacebar (except special Vell-os weaves when a fixed forward weave
+ *   such as `Flower of Spring` is already present).
+ * - On Vell-os hulls (Dart, Arrow, Javelin):
+ *   - Fixed forward psychic beams (`Flower of Spring`, `Autumn Petal`) always fire
+ *     on Spacebar even when primary upgrades (e.g. Asteroid Mining Laser `nova:270`)
+ *     are installed.
+ *   - Turreted tracking beams (`Summer Bloom`) and shield-piercing / heavy beams
+ *     (`Winter Tempest`) stay on the Secondary trigger (`Shift`) when another
+ *     primary/fixed weave is mounted, matching retail EV Nova's selective weave
+ *     control and energy management.
+ *   - Finite outfit-ammo missiles and bay launches never auto-fire on Spacebar
+ *     once a primary weapon is installed.
  */
 export function shouldFireWithPrimaryTrigger(
     weapon: WeaponData,
     hasPrimaryWeapon: boolean,
     isVellosHull: boolean,
+    hasFixedVellosBeam = false,
 ): boolean {
     if (weapon.fireGroup === 'primary') {
         return true;
@@ -1224,12 +1265,13 @@ export function shouldFireWithPrimaryTrigger(
     if (weapon.fireGroup !== 'secondary' || weapon.type === 'BayWeaponData') {
         return false;
     }
-    if (!hasPrimaryWeapon) {
+    if (isVellosHull && Array.isArray(weapon.ammoType) && weapon.ammoType[0] === 'energy') {
+        if (isVellosSecondarySpecialWeave(weapon)) {
+            return !hasPrimaryWeapon && !hasFixedVellosBeam;
+        }
         return true;
     }
-    return isVellosHull
-        && Array.isArray(weapon.ammoType)
-        && weapon.ammoType[0] === 'energy';
+    return !hasPrimaryWeapon;
 }
 
 const ControlPlayerWeapons = new System({
@@ -1263,23 +1305,47 @@ const ControlPlayerWeapons = new System({
             }).map(([id]) => id)
         ];
 
+        const isVellosHull = isVellosHullId(ship?.id);
+        let changedSecondary = false;
+
+        // Auto-select the first dedicated Vell-os secondary weave (Summer Bloom on
+        // Arrow, Winter Tempest on Javelin) once on spawn/ship-switch so Shift
+        // immediately fires it and the HUD shows it ready, without overriding
+        // explicit manual secondary cycling/deselection.
+        if (isVellosHull && !activeSecondary.autoSelected && activeSecondary.secondary === null) {
+            const preferredSecondary = secondaryWeapons.find(id => {
+                if (!id) return false;
+                const weap = gameData.data.Weapon.getCached(id);
+                return weap !== undefined && isVellosSecondarySpecialWeave(weap);
+            });
+            if (preferredSecondary) {
+                activeSecondary.secondary = preferredSecondary;
+                activeSecondary.autoSelected = true;
+                changedSecondary = true;
+            }
+        }
+
         let secondary: WeaponState | undefined;
         let secondaryIndex = 0;
         if (activeSecondary.secondary) {
             secondary = weaponsState.get(activeSecondary.secondary);
             secondaryIndex = secondaryWeapons.indexOf(activeSecondary.secondary);
+            if (secondaryIndex < 0) {
+                secondaryIndex = 0;
+            }
         }
-
-        let changedSecondary = false;
 
         if (controlState.get('resetSecondary') === 'start') {
             secondaryIndex = 0;
+            activeSecondary.autoSelected = true;
             changedSecondary = true;
         } else if (controlState.get('previousSecondary') === 'start') {
             secondaryIndex--;
+            activeSecondary.autoSelected = true;
             changedSecondary = true;
         } else if (controlState.get('nextSecondary') === 'start') {
             secondaryIndex++;
+            activeSecondary.autoSelected = true;
             changedSecondary = true;
         }
 
@@ -1303,14 +1369,21 @@ const ControlPlayerWeapons = new System({
 
         const firing = Boolean(controlState.get('firePrimary'));
         let hasPrimaryWeapon = false;
+        let hasFixedVellosBeam = false;
         for (const [id, state] of weaponsState) {
-            if (state.count > 0
-                && gameData.data.Weapon.getCached(id)?.fireGroup === 'primary') {
+            if (state.count <= 0) {
+                continue;
+            }
+            const weap = gameData.data.Weapon.getCached(id);
+            if (!weap) {
+                continue;
+            }
+            if (weap.fireGroup === 'primary') {
                 hasPrimaryWeapon = true;
-                break;
+            } else if (isVellosHull && isVellosFixedPrimaryWeave(weap)) {
+                hasFixedVellosBeam = true;
             }
         }
-        const isVellosHull = isVellosHullId(ship?.id);
         for (const [id, weaponState] of weaponsState) {
             if (weaponState.count <= 0) {
                 continue;
@@ -1319,7 +1392,7 @@ const ControlPlayerWeapons = new System({
             if (!weap) {
                 continue;
             }
-            if (shouldFireWithPrimaryTrigger(weap, hasPrimaryWeapon, isVellosHull)) {
+            if (shouldFireWithPrimaryTrigger(weap, hasPrimaryWeapon, isVellosHull, hasFixedVellosBeam)) {
                 const triggeredBySecondary = firingSecondary
                     && activeSecondary.secondary === id;
                 applyWeaponTrigger(weaponState,
