@@ -7,11 +7,14 @@ import {
     UUID,
 } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
+import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
 import { DeleteEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
+import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { CommunicatorResource, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Provide } from 'nova_ecs/provide';
 import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
@@ -36,8 +39,10 @@ import {
     HarvestRequestComponent,
 } from '../nova_plugin/planetary_harvest_plugin';
 import {
+    LANDING_ASCENT_DURATION_MS,
     LandEvent,
     LandingResultEvent,
+    LandingStateComponent,
     PlanetComponent,
 } from '../nova_plugin/planet_plugin';
 import {
@@ -169,6 +174,7 @@ export const LandSystem = new System({
         const landedPlanet = entities.get(uuid)?.components.get(
             PlanetDataComponent);
         if (!spaceport) {
+            playerShip.components.delete(LandingStateComponent);
             emit(LandingResultEvent, {
                 outcome: 'rejected',
                 reason: 'spaceport-unavailable',
@@ -179,6 +185,7 @@ export const LandSystem = new System({
 
         if (playerState && isStellarDestroyed(playerState, id)) {
             console.warn(`Cannot land at destroyed stellar ${id}`);
+            playerShip.components.delete(LandingStateComponent);
             emit(LandingResultEvent, {
                 outcome: 'rejected',
                 reason: 'destroyed',
@@ -195,6 +202,7 @@ export const LandSystem = new System({
         playerShip.components.delete(FireIntentComponent);
         playerShip.components.delete(HarvestRequestComponent);
         playerShip.components.delete(HarvestBeamStateComponent);
+        playerShip.components.delete(LandingStateComponent);
         const landingState = playerShip.components.get(PlayerStateComponent);
         const landingPosition: [number, number] = landedPlanet
             ? [landedPlanet.position[0], landedPlanet.position[1]] : [0, 0];
@@ -208,6 +216,7 @@ export const LandSystem = new System({
         spaceport.container.position.x = x / 2;
         spaceport.container.position.y = y / 2;
         let recoveryDialog: HTMLElement | undefined;
+        let didLand = false;
 
         void runLandingSession({
             authorize: () => spaceport.authorizeLanding(playerShip),
@@ -236,7 +245,9 @@ export const LandSystem = new System({
                 const frontierOwner = findConquestWorldState(world.entities)
                     ?.sectors.find(s => s.systemId === CONQUEST_FRONTIER_SYSTEM)?.owner;
                 spaceport.setFrontierOwner(frontierOwner);
-                return spaceport.show(playerShip, notices, true);
+                const departedShip = await spaceport.show(playerShip, notices, true);
+                didLand = true;
+                return departedShip;
             },
             recover: async () => {
                 if (landingState) {
@@ -259,13 +270,36 @@ export const LandSystem = new System({
                 newShip.components.delete(FireIntentComponent);
                 newShip.components.delete(AnimationGraphicComponent);
                 newShip.components.delete(AnimationGraphicLoadedComponent);
+                newShip.components.delete(LandingStateComponent);
+                // Persist clean durable ship state BEFORE attaching transient ascending takeoff state.
+                if (playerStore && owner) void persistDeparture(
+                    playerStore, playerStore.getTokenForPeer(owner), newShip, landingState,
+                    entity => serializer.encode(entity));
+                if (didLand) {
+                    const now = world.resources.get(TimeResource)?.time ?? 0;
+                    const mov = newShip.components.get(MovementStateComponent);
+                    if (mov && mov.velocity.lengthSquared < 1) {
+                        // Gentle initial liftoff drift while retaining full immediate pilot control.
+                        const heading = mov.rotation.getUnitVector();
+                        mov.velocity = new Vector(heading.x * 36, heading.y * 36);
+                    }
+                    newShip.components.set(LandingStateComponent, {
+                        phase: 'ascending' as const,
+                        planetId: id,
+                        planetUuid: uuid,
+                        planetX: landingPosition[0],
+                        planetY: landingPosition[1],
+                        startX: mov?.position.x ?? landingPosition[0],
+                        startY: mov?.position.y ?? landingPosition[1],
+                        startedAt: now,
+                        elapsedMs: 0,
+                        durationMs: LANDING_ASCENT_DURATION_MS,
+                    });
+                }
                 world.entities.set(shipUuid, newShip);
                 if (statusBar) {
                     statusBar.updateShip(newShip);
                 }
-                if (playerStore && owner) void persistDeparture(
-                    playerStore, playerStore.getTokenForPeer(owner), newShip, landingState,
-                    entity => serializer.encode(entity));
             },
             abort: () => spaceport.cancelLandingPresentation(),
             failed: (error, retry) => {

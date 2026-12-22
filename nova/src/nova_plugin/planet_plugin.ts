@@ -1,30 +1,82 @@
 import * as t from 'io-ts';
 import { PlanetData } from "novadatainterface/PlanetData";
-import { Emit, UUID } from 'nova_ecs/arg_types';
+import { Emit, EmitNow, Entities, GetEntity, UUID } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
+import { Angle } from 'nova_ecs/datatypes/angle';
+import { BOUNDARY, Position } from 'nova_ecs/datatypes/position';
+import { Vector } from 'nova_ecs/datatypes/vector';
 import { EcsEvent } from 'nova_ecs/events';
 import { Plugin } from 'nova_ecs/plugin';
 import { Optional } from 'nova_ecs/optional';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
-import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
-import { replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
+import { MovementState, MovementStateComponent, MovementSystem } from 'nova_ecs/plugins/movement_plugin';
+import {
+    MultiplayerData,
+    replicationPolicies,
+} from 'nova_ecs/plugins/multiplayer_plugin';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Provide } from 'nova_ecs/provide';
 import { ProvideAsync } from "nova_ecs/provide_async";
 import { Query } from 'nova_ecs/query';
 import { System } from 'nova_ecs/system';
 import { AnimationComponent } from './animation_plugin';
+import { BoardingNoticeComponent } from './boarding_notice';
+import { ConquestBotComponent, getOrCreateConquestBotBrain } from './conquest_config';
 import { ControlStateEvent } from './control_state_event';
+import { AppliedDamageEvent } from './damage_events';
+import { DisabledComponent } from './disabled_plugin';
 import { GameDataResource } from './game_data_resource';
+import { JumpStateComponent } from './jump_plugin';
+import {
+    BOT_LANDING_DAMAGE_BACKOFF_MS,
+    BOT_LANDING_DESCENT_DURATION_MS,
+    computeLandingVisuals,
+    easeInOutCubic,
+    easeInOutQuad,
+    easeOutCubic,
+    LANDING_ASCENT_DURATION_MS,
+    LANDING_DESCENT_DURATION_MS,
+    LANDING_MIN_ALPHA,
+    LANDING_MIN_SCALE,
+    LandingPhase,
+    LandingPhaseCodec,
+    LandingState,
+    LandingStateCodec,
+    LandingStateComponent,
+    TAKEOFF_START_ALPHA,
+    TAKEOFF_START_SCALE,
+} from './landing_state';
+import { PlatformResource } from './platform_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { ShipComponent } from './ship_plugin';
 import { SELECT_STELLAR_SOUND_ID, SoundEvent } from './sound_event';
 import { Target } from './target_component';
-import { ArmorComponent } from './health_plugin';
+import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { ControlAction } from './controls';
 import { SystemIdResource } from './system_id_resource';
 import { PlayerStateComponent } from './player_state';
 import { isStellarTargetable, targetableStellars } from './stellar_visibility';
+import { WeaponsStateComponent } from './weapons_state';
+
+export {
+    BOT_LANDING_DAMAGE_BACKOFF_MS,
+    BOT_LANDING_DESCENT_DURATION_MS,
+    computeLandingVisuals,
+    easeInOutCubic,
+    easeInOutQuad,
+    easeOutCubic,
+    LANDING_ASCENT_DURATION_MS,
+    LANDING_DESCENT_DURATION_MS,
+    LANDING_MIN_ALPHA,
+    LANDING_MIN_SCALE,
+    LandingPhaseCodec,
+    LandingStateCodec,
+    LandingStateComponent,
+    TAKEOFF_START_ALPHA,
+    TAKEOFF_START_SCALE,
+};
+export type { LandingPhase, LandingState };
 
 export const PlanetType = t.intersection([
     t.type({
@@ -66,14 +118,20 @@ export const PlanetDataProvider = ProvideAsync({
 
 export const PlanetTargetComponent = new Component<Target>('PlanetTargetComponent');
 
-const LandingInputComponent = new Component<{ held: boolean }>(
-    'LandingInputComponent');
+const LandingInputComponent = new Component<{
+    held: boolean;
+    watchStartedAt?: number;
+    lastObservedHp?: number;
+}>('LandingInputComponent');
 replicationPolicies.register(PlanetTargetComponent, {
     codec: Target,
     authority: 'local-only',
 });
 replicationPolicies.register(LandingInputComponent, {
-    codec: t.type({ held: t.boolean }),
+    codec: t.intersection([
+        t.type({ held: t.boolean }),
+        t.partial({ watchStartedAt: t.number, lastObservedHp: t.number }),
+    ]),
     authority: 'local-only',
 });
 
@@ -101,10 +159,13 @@ export type LandingRejectionReason =
     | 'uninhabited'
     | 'metadata-unavailable'
     | 'destroyed'
-    | 'spaceport-unavailable';
+    | 'spaceport-unavailable'
+    | 'aborted'
+    | 'damaged';
 
 export type LandingResult =
     | { outcome: 'selected', planetName: string }
+    | { outcome: 'descending', planetName: string }
     | { outcome: 'landed', planetName: string }
     | {
         outcome: 'rejected',
@@ -127,6 +188,7 @@ export interface LandingCandidate {
     distanceSquared: number;
     canLand: boolean | undefined;
     inhabited: boolean | undefined;
+    position?: { x: number; y: number };
 }
 
 export interface LandingMetadata {
@@ -233,6 +295,9 @@ export function landingResultMessage(result: LandingResult): string {
     if (result.outcome === 'selected') {
         return `${result.planetName} targeted — press L again to land.`;
     }
+    if (result.outcome === 'descending') {
+        return `Landing on ${result.planetName}...`;
+    }
     if (result.outcome === 'landed') {
         return '';
     }
@@ -254,6 +319,10 @@ export function landingResultMessage(result: LandingResult): string {
             return `${name} has been destroyed.`;
         case 'spaceport-unavailable':
             return `${name}'s spaceport is unavailable.`;
+        case 'aborted':
+            return 'Landing aborted.';
+        case 'damaged':
+            return 'Landing aborted — under fire!';
     }
 }
 
@@ -270,6 +339,53 @@ export function updateLandingInput(
     };
 }
 
+const LANDING_WORLD_PERIOD = BOUNDARY * 2;
+function wrappedCoordDelta(from: number, to: number): number {
+    let d = to - from;
+    if (d >= BOUNDARY) d -= LANDING_WORLD_PERIOD;
+    else if (d < -BOUNDARY) d += LANDING_WORLD_PERIOD;
+    return d;
+}
+
+function applyLandingDescentMotion(
+    landing: LandingState,
+    movement: MovementState,
+    dtSec: number,
+): number {
+    const progress = Math.max(0, Math.min(1, landing.elapsedMs / Math.max(1, landing.durationMs)));
+    const posEase = easeInOutCubic(progress);
+    const dx = wrappedCoordDelta(landing.startX, landing.planetX);
+    const dy = wrappedCoordDelta(landing.startY, landing.planetY);
+    movement.position = new Position(
+        landing.startX + dx * posEase,
+        landing.startY + dy * posEase,
+    );
+    const damp = dtSec > 0 ? Math.pow(0.04, Math.min(0.2, dtSec)) : 1;
+    movement.velocity = movement.velocity.scale(damp);
+    movement.accelerating = 0;
+    movement.turning = 0;
+    movement.turnBack = false;
+    movement.turnTo = null;
+    if (dx * dx + dy * dy > 400 && dtSec > 0) {
+        const targetAngle = Math.atan2(dx, -dy);
+        let diff = targetAngle - movement.rotation.angle;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        const stepRate = Math.min(1, dtSec * 6);
+        movement.rotation = new Angle(movement.rotation.angle + diff * stepRate);
+    }
+    return progress;
+}
+
+const LANDING_ABORT_CONTROLS: readonly ControlAction[] = [
+    'accelerate',
+    'turnLeft',
+    'turnRight',
+    'reverse',
+    'firePrimary',
+    'fireSecondary',
+];
+
 const AttemptLandingSystem = new System({
     name: 'AttemptLandingSystem',
     events: [ControlStateEvent] as const,
@@ -280,11 +396,15 @@ const AttemptLandingSystem = new System({
         Optional(PlanetDataComponent),
     ] as const),
         MovementStateComponent, PlanetTargetComponent, LandingInputComponent,
-        ControlStateEvent, Emit,
+        ControlStateEvent, Emit, GetEntity,
         Optional(DestructionStartedComponent), Optional(ArmorComponent),
+        Optional(ShieldComponent), Optional(DisabledComponent),
+        Optional(JumpStateComponent), Optional(LandingStateComponent),
+        Optional(WeaponsStateComponent), Optional(TimeResource),
         PlayerShipSelector, Optional(PlayerStateComponent)] as const,
     step(allPlanets, { position, velocity }, planetTarget, landingInput,
-        controls, emit, destructionStarted, armor, _player, playerState) {
+        controls, emit, entity, destructionStarted, armor, shield, disabled,
+        jumpState, landingState, weaponsState, time, _player, playerState) {
         // Stellars this pilot destroyed are gone for them (not for others).
         const planets = targetableStellars(allPlanets, row => row[2].id, playerState);
         const input = updateLandingInput(
@@ -292,7 +412,17 @@ const AttemptLandingSystem = new System({
             controls.get('land'),
         );
         landingInput.held = input.held;
-        if (!input.begin || destructionStarted || armor && armor.current <= 0) {
+        if (
+            !input.begin
+            || destructionStarted
+            || disabled
+            || (armor && armor.current <= 0)
+            || jumpState
+        ) {
+            return;
+        }
+        // Ignore accidental repeated L taps while already descending.
+        if (landingState?.phase === 'descending') {
             return;
         }
 
@@ -310,6 +440,7 @@ const AttemptLandingSystem = new System({
                 name: planet.name ?? planetData?.name ?? planet.id,
                 distanceSquared:
                     planetPosition.subtract(position).lengthSquared,
+                position: { x: planetPosition.x, y: planetPosition.y },
                 ...capabilities,
             };
         }));
@@ -329,9 +460,35 @@ const AttemptLandingSystem = new System({
             velocity.lengthSquared,
         );
         if (decision.action === 'land') {
-            emit(LandEvent, { id: candidate.id, uuid: candidate.uuid });
+            if (weaponsState) {
+                for (const weapon of weaponsState.values()) {
+                    weapon.firing = false;
+                }
+            }
+            const startedAt = time?.time ?? 0;
+            if (shield || armor) {
+                landingInput.watchStartedAt = startedAt;
+                landingInput.lastObservedHp = (shield?.current ?? 0) + (armor?.current ?? 0);
+            } else {
+                landingInput.watchStartedAt = undefined;
+                landingInput.lastObservedHp = undefined;
+            }
+            const px = candidate.position?.x ?? position.x;
+            const py = candidate.position?.y ?? position.y;
+            entity.components.set(LandingStateComponent, {
+                phase: 'descending' as const,
+                planetId: candidate.id,
+                planetUuid: candidate.uuid,
+                planetX: px,
+                planetY: py,
+                startX: position.x,
+                startY: position.y,
+                startedAt,
+                elapsedMs: 0,
+                durationMs: LANDING_DESCENT_DURATION_MS,
+            });
             emit(LandingResultEvent, {
-                outcome: 'landed',
+                outcome: 'descending',
                 planetName: candidate.name,
             });
         } else if (decision.action === 'refuse') {
@@ -349,6 +506,256 @@ const AttemptLandingSystem = new System({
         }
         planetTarget.target = candidate.uuid;
     }
+});
+
+export const LandingControlAbortSystem = new System({
+    name: 'LandingControlAbortSystem',
+    events: [ControlStateEvent] as const,
+    before: [AttemptLandingSystem],
+    args: [
+        ControlStateEvent,
+        LandingStateComponent,
+        GetEntity,
+        Emit,
+        PlayerShipSelector,
+        Optional(LandingInputComponent),
+    ] as const,
+    step(controls, landingState, entity, emit, _player, landingInput) {
+        if (landingState.phase !== 'descending') {
+            return;
+        }
+        const pilotAborted = LANDING_ABORT_CONTROLS.some(action => {
+            const state = controls.get(action);
+            return state === 'start' || state === 'repeat';
+        });
+        if (!pilotAborted) {
+            return;
+        }
+        entity.components.delete(LandingStateComponent);
+        if (landingInput) {
+            landingInput.watchStartedAt = undefined;
+            landingInput.lastObservedHp = undefined;
+        }
+        emit(LandingResultEvent, {
+            outcome: 'rejected',
+            reason: 'aborted',
+        });
+    },
+});
+
+export const LandingLifecycleSystem = new System({
+    name: 'LandingLifecycleSystem',
+    after: [MovementSystem],
+    args: [
+        LandingStateComponent,
+        MovementStateComponent,
+        UUID,
+        GetEntity,
+        Emit,
+        EmitNow,
+        Entities,
+        Optional(TimeResource),
+        Optional(PlatformResource),
+        Optional(MultiplayerData),
+        Optional(LandingInputComponent),
+        Optional(ShieldComponent),
+        Optional(ArmorComponent),
+        Optional(DestructionStartedComponent),
+        Optional(DisabledComponent),
+        Optional(JumpStateComponent),
+        Optional(ConquestBotComponent),
+    ] as const,
+    step(
+        landing,
+        movement,
+        selfUuid,
+        entity,
+        emit,
+        emitNow,
+        entities,
+        time,
+        platform,
+        multiplayer,
+        landingInput,
+        shield,
+        armor,
+        destructionStarted,
+        disabled,
+        jumpState,
+        conquestBot,
+    ) {
+        const dtMs = time ? Math.max(0, time.delta_ms) : 1000 / 60;
+        const dtSec = dtMs / 1_000;
+        const isLocalPlayer = entity.components.has(PlayerShipSelector);
+        const isServerOwned = platform === 'node'
+            ? (!multiplayer || multiplayer.owner === 'server')
+            : (!isLocalPlayer && platform === undefined && multiplayer?.owner === 'server');
+        const isServerObservingPlayer = platform === 'node'
+            && !isLocalPlayer
+            && Boolean(multiplayer && multiplayer.owner !== 'server');
+        const isRemoteObserver = !isLocalPlayer && !isServerOwned && !isServerObservingPlayer;
+
+        // Remote client observing another player or a server bot: advance local elapsedMs
+        // for smooth clock-skew-safe visual interpolation without touching MovementState.
+        if (isRemoteObserver) {
+            landing.elapsedMs = Math.min(landing.durationMs, landing.elapsedMs + dtMs);
+            return;
+        }
+
+        // Server observing a client-owned player ship: only clean up on fatal/invalid state
+        // (authoritative combat damage interruption is handled by CancelLandingOnDamageSystem).
+        if (isServerObservingPlayer) {
+            if (
+                landing.phase === 'descending'
+                && (destructionStarted || disabled || (armor && armor.current <= 0) || jumpState)
+            ) {
+                entity.components.delete(LandingStateComponent);
+            }
+            return;
+        }
+
+        // Ascending (takeoff): preserve full immediate flight control; clear component once done.
+        if (landing.phase === 'ascending') {
+            landing.elapsedMs += dtMs;
+            if (landing.elapsedMs >= landing.durationMs) {
+                entity.components.delete(LandingStateComponent);
+            }
+            return;
+        }
+
+        // Descending (local player or server-owned bot/NPC):
+        if (destructionStarted || disabled || (armor && armor.current <= 0) || jumpState) {
+            entity.components.delete(LandingStateComponent);
+            if (landingInput) {
+                landingInput.watchStartedAt = undefined;
+                landingInput.lastObservedHp = undefined;
+            }
+            return;
+        }
+
+        // Client-side damage detection from server-replicated health deltas.
+        if (isLocalPlayer && landingInput && (shield || armor)) {
+            const currentHp = (shield?.current ?? 0) + (armor?.current ?? 0);
+            if (
+                landingInput.watchStartedAt === landing.startedAt
+                && landingInput.lastObservedHp !== undefined
+                && currentHp < landingInput.lastObservedHp - 0.01
+            ) {
+                entity.components.delete(LandingStateComponent);
+                landingInput.watchStartedAt = undefined;
+                landingInput.lastObservedHp = undefined;
+                emit(LandingResultEvent, {
+                    outcome: 'rejected',
+                    reason: 'damaged',
+                });
+                emit(SoundEvent, { id: 'nova:153' });
+                return;
+            }
+            landingInput.watchStartedAt = landing.startedAt;
+            landingInput.lastObservedHp = currentHp;
+        }
+
+        landing.elapsedMs += dtMs;
+        const progress = applyLandingDescentMotion(landing, movement, dtSec);
+        if (progress < 1) {
+            return;
+        }
+
+        movement.position = new Position(landing.planetX, landing.planetY);
+        movement.velocity = new Vector(0, 0);
+
+        if (isLocalPlayer) {
+            const planetEntity = entities.get(landing.planetUuid);
+            const planetName = planetEntity?.components.get(PlanetComponent)?.name
+                ?? planetEntity?.components.get(PlanetDataComponent)?.name
+                ?? landing.planetId;
+            if (landingInput) {
+                landingInput.watchStartedAt = undefined;
+                landingInput.lastObservedHp = undefined;
+            }
+            landing.elapsedMs = landing.durationMs;
+            const landPayload = { id: landing.planetId, uuid: landing.planetUuid };
+            // Emit synchronously so LandSystem detaches the ship in the exact same tick
+            // before LandingEffectSystem and OutboundMultiplayer run (zero 1-frame pop-back flash).
+            emitNow(LandEvent, landPayload);
+            const detached = !entities.has(selfUuid);
+            if (entity.components.has(LandingStateComponent)) {
+                // No LandSystem installed (e.g. headless test) — clean up locally.
+                entity.components.delete(LandingStateComponent);
+                emit(LandingResultEvent, {
+                    outcome: 'landed',
+                    planetName,
+                });
+            } else if (detached) {
+                emit(LandingResultEvent, {
+                    outcome: 'landed',
+                    planetName,
+                });
+            }
+            return;
+        }
+
+        // Conquest bots finalize docking in tactical_ai.ts once elapsedMs >= durationMs;
+        // any other server-owned ship simply clears LandingStateComponent.
+        if (!conquestBot) {
+            entity.components.delete(LandingStateComponent);
+        }
+    },
+});
+
+export const CancelLandingOnDamageSystem = new System({
+    name: 'CancelLandingOnDamageSystem',
+    events: [AppliedDamageEvent] as const,
+    args: [
+        AppliedDamageEvent,
+        LandingStateComponent,
+        GetEntity,
+        Emit,
+        Optional(PlatformResource),
+        Optional(PlayerStateComponent),
+        Optional(ConquestBotComponent),
+        Optional(TimeResource),
+        Optional(LandingInputComponent),
+    ] as const,
+    step(
+        damage,
+        landingState,
+        entity,
+        emit,
+        platform,
+        playerState,
+        conquestBot,
+        time,
+        landingInput,
+    ) {
+        if (damage.shield + damage.armor <= 0) {
+            return;
+        }
+        if (landingState.phase !== 'descending') {
+            return;
+        }
+        entity.components.delete(LandingStateComponent);
+        if (landingInput) {
+            landingInput.watchStartedAt = undefined;
+            landingInput.lastObservedHp = undefined;
+        }
+        if (conquestBot) {
+            const brain = getOrCreateConquestBotBrain(entity);
+            brain.landingRetryAfter = (time?.time ?? 0) + BOT_LANDING_DAMAGE_BACKOFF_MS;
+            delete brain.pendingDockReason;
+        }
+        if (entity.components.has(PlayerShipSelector)) {
+            emit(LandingResultEvent, {
+                outcome: 'rejected',
+                reason: 'damaged',
+            });
+            emit(SoundEvent, { id: 'nova:153' });
+        } else if (platform === 'node' && playerState) {
+            entity.components.set(BoardingNoticeComponent, {
+                text: 'Landing aborted — under fire!',
+            });
+        }
+    },
 });
 
 const StellarSelectionSystem = new System({
@@ -442,8 +849,24 @@ export const PlanetPlugin: Plugin = {
 
         world.addComponent(PlanetComponent);
         world.addComponent(PlanetDataComponent);
+        world.addComponent(LandingStateComponent);
         deltaMaker.addComponent(PlanetComponent, {
             componentType: PlanetType,
+        });
+        deltaMaker.addComponent(LandingStateComponent, {
+            componentType: LandingStateCodec,
+            // Ignore per-tick elapsedMs advances so LandingStateComponent replicates
+            // only on attach / phase transition / removal (zero 60 Hz delta spam).
+            isSnapshotDirty: (a, b) =>
+                a.phase !== b.phase
+                || a.planetId !== b.planetId
+                || a.planetUuid !== b.planetUuid
+                || a.planetX !== b.planetX
+                || a.planetY !== b.planetY
+                || a.startX !== b.startX
+                || a.startY !== b.startY
+                || a.startedAt !== b.startedAt
+                || a.durationMs !== b.durationMs,
         });
         // Planet navigation is local UI state. Replicating it lets the
         // authoritative server's always-undefined copy overwrite the browser
@@ -452,7 +875,10 @@ export const PlanetPlugin: Plugin = {
         world.addSystem(LandingInputProvider);
         world.addSystem(PlanetAnimationProvider);
         world.addSystem(PlanetDataProvider);
+        world.addSystem(LandingControlAbortSystem);
         world.addSystem(AttemptLandingSystem);
+        world.addSystem(LandingLifecycleSystem);
+        world.addSystem(CancelLandingOnDamageSystem);
         world.addSystem(StellarSelectionSystem);
         world.addSystem(DestroyedStellarTargetSystem);
     }

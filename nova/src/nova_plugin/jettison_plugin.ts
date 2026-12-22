@@ -23,7 +23,11 @@ import { consumeRequest } from 'nova_ecs/transient_request';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { PlayerStateComponent, releaseCargo } from './player_state';
 import { BoardingNoticeComponent } from './boarding_notice';
-import { makeOre } from './asteroid_plugin';
+import {
+    enforceOreEntityCap,
+    makeOre,
+    MAX_ACTIVE_ORE_ENTITIES,
+} from './asteroid_plugin';
 import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
 import { ServerReconciliationResource } from './server_reconciliation';
 
@@ -109,6 +113,7 @@ export const ServerJettisonSystem = new System({
             movement.position.y + backwards.y,
         );
 
+        enforceOreEntityCap(entities, 1, MAX_ACTIVE_ORE_ENTITIES, budget);
         const ore = makeOre(
             'nova:128',
             hold.commodity,

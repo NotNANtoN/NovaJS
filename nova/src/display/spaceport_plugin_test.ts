@@ -39,6 +39,7 @@ async function setupLanding() {
         container: { position: { x: 0, y: 0 } },
         authorizeLanding: () => combatShopTransaction(state, 'port', 'open'),
         show: jasmine.createSpy('show').and.resolveTo(ship),
+        setFrontierOwner: jasmine.createSpy('setFrontierOwner'),
         cancelLandingPresentation: jasmine.createSpy('cancelLandingPresentation'),
     };
     const land = () => (LandSystem.step as (...args: any[]) => void)(
@@ -501,5 +502,86 @@ describe('spaceport landing recovery', () => {
             spaceport.destroy();
             jasmine.clock().uninstall();
         }
+    });
+
+    it('clears stale LandingStateComponent on rejected landing so ship restores full scale', async () => {
+        const { LANDING_DESCENT_DURATION_MS, LandingStateComponent } =
+            await import('../nova_plugin/landing_state');
+
+        const rejectedSetup = await setupLanding();
+        rejectedSetup.ship.components.set(LandingStateComponent, {
+            phase: 'descending' as const,
+            planetId: 'port',
+            planetUuid: 'planet',
+            planetX: 0,
+            planetY: 0,
+            startX: 100,
+            startY: 0,
+            startedAt: 0,
+            elapsedMs: LANDING_DESCENT_DURATION_MS,
+            durationMs: LANDING_DESCENT_DURATION_MS,
+        });
+        (LandSystem.step as (...args: any[]) => void)(
+            { id: 'port', uuid: 'planet' }, 'player', rejectedSetup.world.entities, () => [],
+            { x: 800, y: 600 }, rejectedSetup.ship, jasmine.createSpy('emit'), {}, undefined, undefined,
+            undefined, rejectedSetup.world, rejectedSetup.state, undefined, {},
+        );
+        expect(rejectedSetup.ship.components.has(LandingStateComponent)).toBeFalse();
+        expect(rejectedSetup.world.entities.has('player')).toBeTrue();
+    });
+
+    it('persists clean departure state without LandingStateComponent before attaching ascending takeoff', async () => {
+        const { LANDING_ASCENT_DURATION_MS, LANDING_DESCENT_DURATION_MS, LandingStateComponent } =
+            await import('../nova_plugin/landing_state');
+        const { PlayerStoreResource } = await import('../nova_plugin/player_state');
+
+        const okSetup = await setupLanding();
+        let sawLandingStateDuringEncode: boolean | undefined;
+        const mockSerializer = {
+            encode: (entity: Entity) => {
+                sawLandingStateDuringEncode = entity.components.has(LandingStateComponent);
+                return { name: entity.name, components: [] };
+            },
+        };
+        const mockStore = {
+            getTokenForPeer: () => 'pilot-token',
+            snapshot: jasmine.createSpy('snapshot').and.resolveTo(undefined),
+            save: jasmine.createSpy('save').and.resolveTo(undefined),
+        };
+        okSetup.world.resources.set(PlayerStoreResource, mockStore as any);
+        okSetup.ship.components.set(LandingStateComponent, {
+            phase: 'descending' as const,
+            planetId: 'port',
+            planetUuid: 'planet',
+            planetX: 0,
+            planetY: 0,
+            startX: 100,
+            startY: 0,
+            startedAt: 0,
+            elapsedMs: LANDING_DESCENT_DURATION_MS,
+            durationMs: LANDING_DESCENT_DURATION_MS,
+        });
+        (LandSystem.step as (...args: any[]) => void)(
+            { id: 'port', uuid: 'planet' }, 'player', okSetup.world.entities, () => [[okSetup.spaceport]],
+            { x: 800, y: 600 }, okSetup.ship, jasmine.createSpy('emit'), mockSerializer, { uuid: 'peer-1' }, undefined,
+            { owner: 'peer-1' }, okSetup.world, okSetup.state, undefined, {},
+        );
+        await okSetup.settle();
+        expect(mockStore.save).toHaveBeenCalled();
+        expect(sawLandingStateDuringEncode).toBeFalse();
+        const postDepart = okSetup.ship.components.get(LandingStateComponent);
+        expect(postDepart?.phase).toBe('ascending');
+        expect(postDepart?.durationMs).toBe(LANDING_ASCENT_DURATION_MS);
+    });
+
+    it('recovers without attaching a bogus ascending animation when spaceport.show rejects', async () => {
+        const { LandingStateComponent } = await import('../nova_plugin/landing_state');
+        const failSetup = await setupLanding();
+        failSetup.spaceport.show.and.rejectWith(new Error('UI crash'));
+        spyOn(console, 'error');
+        failSetup.land();
+        await failSetup.settle();
+        expect(failSetup.world.entities.has('player')).toBeTrue();
+        expect(failSetup.ship.components.has(LandingStateComponent)).toBeFalse();
     });
 });

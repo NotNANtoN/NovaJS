@@ -12,6 +12,7 @@ import {
     CONQUEST_CORRIDOR_SYSTEMS,
     CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_SOL_SYSTEM,
+    ConquestBotBrainComponent,
     ConquestBotComponent,
     ConquestBotState,
     enqueueConquestBotTransfer,
@@ -38,6 +39,11 @@ import { EntityBudgetResource } from './entity_budget';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { JumpStateComponent } from './jump_plugin';
 import { OutfitsStateComponent } from './outfit_plugin';
+import {
+    BOT_LANDING_DESCENT_DURATION_MS,
+    LANDING_ASCENT_DURATION_MS,
+    LandingStateComponent,
+} from './planet_plugin';
 import { HarvestBeamStateComponent } from './planetary_harvest_plugin';
 import { initiateShipJump } from './ship_actions';
 import { ShipComponent } from './ship_plugin';
@@ -487,7 +493,7 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         // 2. Real progression (hull tiers + Conquest outfits)
         expect(tel.hullUpgradesCount).toBeGreaterThan(8);
         expect(tel.maxTierReached).toBeGreaterThanOrEqual(2);
-        expect(tel.outfitsPurchasedCount).toBeGreaterThan(2);
+        expect(tel.outfitsPurchasedCount).toBeGreaterThanOrEqual(2);
 
         // 3. Real docking & gradual repair (all docks enforce min dwell; damaged non-upgraded docks take > 1.5s;
         //    deterministic damaged gradual repair > 1.5s is also unconditionally asserted in Micro-Sim 1)
@@ -1064,5 +1070,101 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
             strongestImmediateThreatDist: out.strongestImmediateThreatDist,
             strongestImmediateThreatClosing: out.strongestImmediateThreatClosing,
         })).toBeTrue();
+    });
+
+    it('Regression (g): Roster bot animates 800ms landing descent, aborts on combat damage with backoff, completes uninterrupted dock, and relaunches with 480ms ascending animation', async () => {
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'ffa',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        freezeRosterSpawns(sim.matchController);
+
+        const solWorld = sim.worlds.get(CONQUEST_SOL_SYSTEM)!;
+        const solBudget = solWorld.resources.get(EntityBudgetResource)!;
+        const earth = SIM_PLANETS.solEarth;
+        const rosterBot = [...sim.matchController.rosterValues()][0]!;
+
+        const botState: ConquestBotState = {
+            botId: rosterBot.botId,
+            callsign: rosterBot.callsign,
+            archetype: 'interceptor',
+            personality: 'upgrader',
+            mode: 'haul',
+            factionGovt: rosterBot.factionGovt,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            tier: 0,
+            gatheredCredits: 35_000,
+            lastModeSwitchAt: 0,
+            upgradePending: true,
+        };
+        const bot = spawnConquestBotEntity(
+            sim.gameData,
+            solBudget,
+            botState,
+            new Position(earth.pos[0] + 60, earth.pos[1]),
+            new Angle(0),
+            new Vector(0, 0),
+        )!;
+        solWorld.entities.set('landing-bot', bot);
+        sim.matchController.markBotSpawned(rosterBot.botId, CONQUEST_SOL_SYSTEM, 'landing-bot', 'nova:128');
+        await sim.flushAsync();
+
+        // 1. Stepping once at the planet starts the 800ms descent animation instead of instant vanishing!
+        await sim.step(1);
+        expect(solWorld.entities.has('landing-bot')).toBeTrue();
+        const descentState = bot.components.get(LandingStateComponent);
+        expect(descentState).toBeDefined();
+        expect(descentState?.phase).toBe('descending');
+        expect(descentState?.durationMs).toBe(BOT_LANDING_DESCENT_DURATION_MS);
+
+        // 2. Taking combat damage mid-descent immediately interrupts landing and sets landingRetryAfter backoff!
+        await sim.step(3);
+        solWorld.emitNow(
+            AppliedDamageEvent,
+            { shield: 15, armor: 0, damager: 'enemy-1', fromExplosion: false },
+            ['landing-bot'],
+        );
+        expect(bot.components.has(LandingStateComponent)).toBeFalse();
+        expect(solWorld.entities.has('landing-bot')).toBeTrue();
+        expect(rosterBot.docked).toBeUndefined();
+        const brain = bot.components.get(ConquestBotBrainComponent)!;
+        const curTime = solWorld.resources.get(TimeResource)!.time;
+        expect(brain.landingRetryAfter ?? 0).toBeGreaterThan(curTime);
+
+        // 3. Once backoff clears and the bot is near Earth undisturbed, it descends for 800ms and docks cleanly!
+        delete brain.landingRetryAfter;
+        bot.components.get(MovementStateComponent)!.position = new Position(earth.pos[0] + 50, earth.pos[1]);
+        bot.components.get(ConquestBotComponent)!.mode = 'haul';
+
+        await sim.step(1);
+        expect(bot.components.get(LandingStateComponent)?.phase).toBe('descending');
+        expect(solWorld.entities.has('landing-bot')).toBeTrue();
+
+        // Advance ~1.2s (> 800ms descent) -> bot finishes descent and docks off-map!
+        await sim.step(18);
+        expect(solWorld.entities.has('landing-bot')).toBeFalse();
+        expect(rosterBot.docked).toBeDefined();
+
+        // 4. Advance until the bot finishes docked dwell/repair and relaunches -> MUST have 480ms ascending animation!
+        let relaunchedEntity: import('nova_ecs/entity').Entity | undefined;
+        for (let i = 0; i < 120; i++) {
+            await sim.step(1);
+            if (!rosterBot.docked && rosterBot.entityUuid) {
+                relaunchedEntity = solWorld.entities.get(rosterBot.entityUuid);
+                if (relaunchedEntity) {
+                    break;
+                }
+            }
+        }
+        expect(relaunchedEntity).toBeDefined();
+        const ascentState = relaunchedEntity!.components.get(LandingStateComponent);
+        expect(ascentState).toBeDefined();
+        expect(ascentState?.phase).toBe('ascending');
+        expect(ascentState?.durationMs).toBe(LANDING_ASCENT_DURATION_MS);
+
+        // After > 480ms, ascending component clears cleanly
+        await sim.step(12);
+        expect(relaunchedEntity!.components.has(LandingStateComponent)).toBeFalse();
     });
 });

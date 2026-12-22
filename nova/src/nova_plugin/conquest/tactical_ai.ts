@@ -39,6 +39,7 @@ import {
     CONQUEST_REPAIR_DWELL_MS,
     CONQUEST_UPGRADED_MAGNET_RADIUS,
     ConquestBotBrain,
+    ConquestBotBrainComponent,
     ConquestBotCargoEntry,
     ConquestBotComponent,
     ConquestBotMode,
@@ -94,6 +95,10 @@ import {
     HarvestBeamStateComponent,
     harvestIntervalMs,
 } from '../planetary_harvest_plugin';
+import {
+    BOT_LANDING_DESCENT_DURATION_MS,
+    LandingStateComponent,
+} from '../planet_plugin';
 import {
     disengageShip,
     initiateShipJump,
@@ -778,9 +783,19 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             || (selfArmor !== undefined && selfArmor.current <= 0);
         if (disabled || isDying || botEntity.components.has(JumpStateComponent)) {
             clearBotHarvestBeam(botEntity, botUuid, runtime);
+            if (botEntity.components.has(LandingStateComponent)) {
+                botEntity.components.delete(LandingStateComponent);
+                delete botEntity.components.get(ConquestBotBrainComponent)?.pendingDockReason;
+            }
             if (disabled || isDying) {
                 disengageShip(targetComp, weapons);
             }
+            continue;
+        }
+        const activeLanding = botEntity.components.get(LandingStateComponent);
+        if (activeLanding?.phase === 'descending' && activeLanding.elapsedMs < activeLanding.durationMs) {
+            clearBotHarvestBeam(botEntity, botUuid, runtime);
+            disengageShip(targetComp, weapons);
             continue;
         }
 
@@ -1323,6 +1338,50 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             return false;
         };
 
+        const landingOnCooldown = brain.landingRetryAfter !== undefined
+            && time.time < brain.landingRetryAfter;
+
+        // Initiate an organic 800ms landing descent animation for roster bots
+        // (interruptible by combat damage via CancelLandingOnDamageSystem).
+        const beginBotDocking = (planet: ConquestSystemPlanet, reason: string): boolean => {
+            if (!planet.canLand || inEnemyHomeSystem || landingOnCooldown) {
+                return false;
+            }
+            const rosterBot = botState.botId
+                ? matchController?.getRosterBot(botState.botId)
+                : undefined;
+            if (rosterBot && matchController) {
+                clearBotHarvestBeam(botEntity, botUuid, runtime);
+                disengageShip(targetComp, weapons);
+                brain.pendingDockReason = reason;
+                botEntity.components.set(LandingStateComponent, {
+                    phase: 'descending' as const,
+                    planetId: planet.id,
+                    planetUuid: planet.uuid ?? `planet ${planet.id}`,
+                    planetX: planet.position.x,
+                    planetY: planet.position.y,
+                    startX: movement.position.x,
+                    startY: movement.position.y,
+                    startedAt: time.time,
+                    elapsedMs: 0,
+                    durationMs: BOT_LANDING_DESCENT_DURATION_MS,
+                });
+                return true;
+            }
+            return performBotDocking(planet, reason);
+        };
+
+        // Finalize docking once an uninterrupted bot landing descent finishes.
+        if (activeLanding?.phase === 'descending' && activeLanding.elapsedMs >= activeLanding.durationMs) {
+            const dockPlanet = systemPlanets.find(p => sameResourceId(p.id, activeLanding.planetId))
+                ?? closestPlanet;
+            const dockReason = brain.pendingDockReason ?? 'trade_dock';
+            delete brain.pendingDockReason;
+            botEntity.components.delete(LandingStateComponent);
+            performBotDocking(dockPlanet, dockReason);
+            continue;
+        }
+
         // Helper: attempt hyperjump with jump-cancel anti-loop evasion backoff!
         const executeJumpToward = (
             destSystem: string,
@@ -1523,8 +1582,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 }
 
                 // Inside planet perimeter:
-                // Never heal or vanish into dock while actively taking fire (< 3.0s cooldown)!
-                if (underFire) {
+                // Never heal or vanish into dock while actively taking fire (< 3.0s cooldown)
+                // or recovering from a damage-interrupted landing descent!
+                if (underFire || landingOnCooldown) {
                     delete botState.repairingUntil;
                     // If being shot right on top of a planet by a stronger enemy, boost out & escape!
                     const nearestStrongRating = Math.max(
@@ -1579,9 +1639,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     break;
                 }
 
-                // Out of combat at a safe planet -> physically dock for gradual LANDED_REPAIR_RATE_PER_SEC repair!
+                // Out of combat at a safe planet -> initiate interruptible landing descent for gradual repair!
                 if (botState.botId && matchController?.getRosterBot(botState.botId)) {
-                    performBotDocking(destPlanet, 'retreat');
+                    beginBotDocking(destPlanet, 'retreat');
                     break;
                 }
 
@@ -1685,8 +1745,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 brain.haulPlanetId = destPlanet.id;
                 const destDistSq = wrappedDistSq(posX, posY, destPlanet.position.x, destPlanet.position.y);
                 const dockRadius = destPlanet.radius + 75;
-                if (destDistSq <= dockRadius * dockRadius) {
-                    performBotDocking(destPlanet, carriedTons > 0 ? 'trade_dock' : 'upgrade_dock');
+                if (destDistSq <= dockRadius * dockRadius && !landingOnCooldown) {
+                    beginBotDocking(destPlanet, carriedTons > 0 ? 'trade_dock' : 'upgrade_dock');
                     break;
                 }
 
@@ -1910,10 +1970,11 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     // Direct dock check if already right on the planet (keeps single-step upgrade test crisp!)
                     if (
                         dockTarget
+                        && !landingOnCooldown
                         && wrappedDistSq(posX, posY, dockTarget.position.x, dockTarget.position.y)
                             <= (dockTarget.radius + 75) * (dockTarget.radius + 75)
                     ) {
-                        performBotDocking(dockTarget, canAffordHull ? 'upgrade_dock' : 'trade_dock');
+                        beginBotDocking(dockTarget, canAffordHull ? 'upgrade_dock' : 'trade_dock');
                         break;
                     }
                     // Route via 'haul' for multi-planet / cross-system delivery!

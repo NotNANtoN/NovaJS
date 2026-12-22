@@ -11,7 +11,6 @@ import { Provide } from "nova_ecs/provide";
 import { Query } from "nova_ecs/query";
 import { System } from "nova_ecs/system";
 import { assert, assertNever } from "../common/assert";
-import { AsteroidComponent } from "./asteroid_plugin";
 import { CloakStateComponent } from "./cloaking_plugin";
 import { ControlStateEvent } from "./control_state_event";
 import { OwnerComponent } from "./fire_weapon_plugin";
@@ -32,7 +31,6 @@ export const CycleTargetEvent = new EcsEvent<Target>('CycleTargetEvent');
 const TargetsQuery = new Query([
     UUID, MovementStateComponent, Optional(OwnerComponent), ShipComponent, Optional(CloakStateComponent),
 ] as const);
-const AsteroidTargetsQuery = new Query([UUID, MovementStateComponent, AsteroidComponent] as const);
 
 type TargetAction = 'nearest' | 'next';
 
@@ -58,9 +56,9 @@ export const ChooseTargetSystem = new System({
     events: [ControlStateEvent],
     args: [
         ControlStateEvent, TargetComponent, TargetIndexComponent, UUID,
-        TargetsQuery, AsteroidTargetsQuery, Emit, MovementStateComponent, PlayerShipSelector,
+        TargetsQuery, Emit, MovementStateComponent, PlayerShipSelector,
     ] as const,
-    step(controlState, target, index, uuid, ships, asteroids, emit, movementState) {
+    step(controlState, target, index, uuid, ships, emit, movementState) {
         const action: TargetAction | undefined =
             controlState.get('nearestTarget') === 'start' ? 'nearest'
                 : controlState.get('nextTarget') === 'start' ? 'next' : undefined;
@@ -72,19 +70,13 @@ export const ChooseTargetSystem = new System({
         switch (action) {
             case 'nearest': {
                 const nearestShip = findNearestIndex(movementState.position, validShips);
-                // Fall back to the nearest asteroid when no targetable ship is in system.
-                const nearestAsteroid = nearestShip ? undefined : findNearestIndex(movementState.position, asteroids);
-                index.index = nearestShip ? nearestShip.index
-                    : nearestAsteroid ? validShips.length + nearestAsteroid.index : -1;
-                target.target = nearestShip?.uuid ?? nearestAsteroid?.uuid;
+                index.index = nearestShip ? nearestShip.index : -1;
+                target.target = nearestShip?.uuid;
                 emit(CycleTargetEvent, target);
                 return;
             }
             case 'next': {
-                const candidates = [
-                    ...validShips.map(([otherUuid]) => otherUuid),
-                    ...asteroids.map(([asteroidUuid]) => asteroidUuid),
-                ];
+                const candidates = validShips.map(([otherUuid]) => otherUuid);
                 const nextPos = (target.target ? candidates.indexOf(target.target) : -1) + 1;
                 index.index = nextPos < candidates.length ? nextPos : -1;
                 target.target = candidates[nextPos];

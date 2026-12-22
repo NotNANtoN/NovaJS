@@ -14,6 +14,7 @@ import {
     AsteroidComponent,
     asteroidCountForDensity,
     makeAsteroid,
+    OreComponent,
 } from './asteroid_plugin';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { PlayerStateComponent } from './player_state';
@@ -35,6 +36,33 @@ import {
 export const ASTEROID_RESPAWN_INTERVAL_MS = 20_000;
 
 /**
+ * Floating ore count above which ambient asteroid respawning gently scales back
+ * so the system avoids crowding out players' persistent floating loot.
+ */
+export const ASTEROID_ORE_THROTTLE_THRESHOLD = 16;
+/** Minimum ambient asteroid target kept even under heavy floating ore pressure. */
+export const ASTEROID_ORE_THROTTLE_MIN_TARGET = 4;
+
+/**
+ * Reduces the ambient asteroid belt target smoothly when many floating ore
+ * chunks already occupy the star system.
+ */
+export function effectiveAsteroidTargetForOreCount(
+    baseTarget: number,
+    oreCount: number,
+): number {
+    if (baseTarget <= 0) {
+        return 0;
+    }
+    if (oreCount <= ASTEROID_ORE_THROTTLE_THRESHOLD) {
+        return baseTarget;
+    }
+    const reduction = Math.floor((oreCount - ASTEROID_ORE_THROTTLE_THRESHOLD) * 0.5);
+    const floor = Math.min(baseTarget, ASTEROID_ORE_THROTTLE_MIN_TARGET);
+    return Math.max(floor, baseTarget - reduction);
+}
+
+/**
  * A field is only a field if you meet it. Retail keeps its sixteen rocks
  * around the ship rather than sprinkling them over the whole system, so they
  * drift into view constantly instead of hiding in empty space. New rocks
@@ -48,6 +76,7 @@ const ASTEROID_INBOUND_MIN_SPEED = 48;
 const ASTEROID_INBOUND_MAX_SPEED = 88;
 
 const AsteroidsQuery = new Query([AsteroidComponent] as const, 'Asteroids');
+const OresQuery = new Query([OreComponent] as const, 'ActiveOres');
 const AsteroidPositionsQuery = new Query([
     UUID, MovementStateComponent, AsteroidComponent,
 ] as const, 'AsteroidPositions');
@@ -165,11 +194,11 @@ const activeWorlds = new WeakSet<World>();
 export const AsteroidSpawnSystem = new AsyncSystem({
     name: 'AsteroidSpawn',
     args: [SingletonComponent, GameDataResource, SystemIdResource,
-        TimeResource, AsteroidSpawnStateResource, AsteroidsQuery, GetWorld,
+        TimeResource, AsteroidSpawnStateResource, AsteroidsQuery, OresQuery, GetWorld,
         EntityBudgetResource, AsteroidFieldPlayersQuery,
         Optional(RealmModeResource)] as const,
     exclusive: true,
-    canSkipStep(_singleton, _gameData, systemId, time, state, asteroids, world, _budget, players, realmMode) {
+    canSkipStep(_singleton, _gameData, systemId, time, state, asteroids, ores, world, _budget, players, realmMode) {
         if (!activeWorlds.has(world) || state.disabled) {
             return true;
         }
@@ -181,18 +210,19 @@ export const AsteroidSpawnSystem = new AsyncSystem({
             }
             return false;
         }
-        const target = hasConquest
+        const baseTarget = hasConquest
             ? Math.max(
                 state.target,
                 asteroidCountForDensity(effectiveAsteroidDensity(systemId, 0, true)),
             )
             : state.target;
-        if (asteroids.length >= target) {
+        const effectiveTarget = effectiveAsteroidTargetForOreCount(baseTarget, ores.length);
+        if (asteroids.length >= effectiveTarget) {
             return true;
         }
         return time.time < state.nextSpawnAt;
     },
-    async step(_singleton, gameData, systemId, time, state, asteroids, world,
+    async step(_singleton, gameData, systemId, time, state, asteroids, ores, world,
         budget, players, realmMode) {
         if (!activeWorlds.has(world) || state.disabled) {
             return;
@@ -262,7 +292,8 @@ export const AsteroidSpawnSystem = new AsyncSystem({
                 state.target = conquestTarget;
             }
         }
-        if (asteroids.length >= state.target) {
+        const effectiveTarget = effectiveAsteroidTargetForOreCount(state.target, ores.length);
+        if (asteroids.length >= effectiveTarget) {
             return;
         }
         if (time.time < state.nextSpawnAt) {
@@ -273,8 +304,8 @@ export const AsteroidSpawnSystem = new AsyncSystem({
         // toward the middle of the system so rocks never pop up in view.
         const isRespawn = state.spawnedInitialBelt;
         const missing = isRespawn
-            ? (hasConquest ? Math.min(4, state.target - asteroids.length) : 1)
-            : state.target - asteroids.length;
+            ? (hasConquest ? Math.min(4, effectiveTarget - asteroids.length) : 1)
+            : effectiveTarget - asteroids.length;
         state.spawnedInitialBelt = true;
         state.nextSpawnAt = time.time + (
             hasConquest ? CONQUEST_ASTEROID_RESPAWN_MS : ASTEROID_RESPAWN_INTERVAL_MS

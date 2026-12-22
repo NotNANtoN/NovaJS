@@ -57,6 +57,7 @@ import { OutfitsStateComponent } from './outfit_plugin';
 import { FireCadence, FireCadenceShotContext } from './fire_cadence';
 import { DisabledComponent, PlayerDeathComponent } from './death_plugin';
 import { JumpStateComponent } from './jump_plugin';
+import { LandingStateComponent } from './landing_state';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { isVellosHullId } from './fuel_regen_plugin';
 import { canPay, withCost, CombatAuthority, CombatAuthorityComponent } from './combat_resources';
@@ -817,6 +818,7 @@ export const ServerFireIntentSystem = new System({
             || entity.components.has(DestructionStartedComponent)
             || entity.components.has(PlayerDeathComponent)
             || entity.components.has(JumpStateComponent)
+            || entity.components.get(LandingStateComponent)?.phase === 'descending'
             || entity.components.get(DisabledComponent) === true
             || (entity.components.get(ArmorComponent)?.current ?? 1) <= 0;
         const boundaryChanged = local.hasBoundary && (
@@ -1224,10 +1226,15 @@ const ControlPlayerWeapons = new System({
     args: [ControlStateEvent, WeaponsStateComponent, WeaponsComponent,
         ActiveSecondaryWeapon, Emit, GameDataResource,
         Optional(DestructionStartedComponent), Optional(ArmorComponent),
+        Optional(LandingStateComponent),
         Optional(ShipComponent), PlayerShipSelector] as const,
     step(controlState, weaponsState, weaponsLocalState, activeSecondary, emit,
-        gameData, destructionStarted, armor, ship) {
-        if (destructionStarted !== undefined || armor && armor.current <= 0) {
+        gameData, destructionStarted, armor, landingState, ship) {
+        if (
+            destructionStarted !== undefined
+            || (armor && armor.current <= 0)
+            || landingState?.phase === 'descending'
+        ) {
             clearWeaponFiringState(weaponsState, weaponsLocalState);
             return;
         }

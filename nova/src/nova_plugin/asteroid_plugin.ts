@@ -12,7 +12,7 @@ import { OutfitsStateComponent } from './outfit_plugin';
 import { ShieldComponent } from './health_plugin';
 import { Component } from 'nova_ecs/component';
 import { Angle } from 'nova_ecs/datatypes/angle';
-import { Position } from 'nova_ecs/datatypes/position';
+import { BOUNDARY, Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
 import { Optional } from 'nova_ecs/optional';
@@ -35,7 +35,12 @@ import { Resource } from 'nova_ecs/resource';
 import { v4 as uuid } from 'uuid';
 import { AnimationComponent } from './animation_plugin';
 import { CollisionVulnerabilityComponent } from './collision_interaction';
-import { EntityBudgetResource, reserveEntity } from './entity_budget';
+import {
+    EntityBudget,
+    EntityBudgetResource,
+    EntityBudgetTag,
+    reserveEntity,
+} from './entity_budget';
 import { GameDataResource } from './game_data_resource';
 import { ArmorComponent } from './health_plugin';
 import { PlatformResource } from './platform_plugin';
@@ -94,10 +99,19 @@ const ORE_MAGNET_ACCEL = 160;
 const FULL_HOLD_NOTICE_COOLDOWN_MS = 2_500;
 /** Ore is spread over at most this many chunks. */
 const MAX_ORE_CHUNKS = 4;
-/** Maximum lifetime of floating ore/salvage chunks before they dissipate. */
-export const ORE_LIFESPAN_MS = 25_000;
-/** Hard cap on simultaneous floating OreComponent entities per star system. */
-export const MAX_ACTIVE_ORE_ENTITIES = 24;
+/** Soft cap on simultaneous floating OreComponent entities per star system. */
+export const MAX_ACTIVE_ORE_ENTITIES = 56;
+/** Distance around any living human player within which floating ore is protected from soft-cap eviction. */
+export const ORE_PLAYER_PROTECTION_RADIUS = 1_650;
+/** Extreme hard ceiling on floating ore entities to keep memory bounded even if all loot clusters near players. */
+export const MAX_HARD_ORE_ENTITIES = 96;
+
+const ORE_RARITY_EVICTION_RANK: Readonly<Record<ConquestCargoRarity, number>> = {
+    common: 0,
+    industrial: 1,
+    rare: 2,
+    jackpot: 3,
+};
 
 interface OrePickupRuntimeState {
     readonly lastFullHoldNoticeByOwner: Map<string, number>;
@@ -152,25 +166,152 @@ export function computeShipPickupRadius(entity: Entity): number {
     return computeHullPickupRadius(hull, shipData);
 }
 
+interface EvictableOreEntry {
+    uuid: string;
+    spawnedAt: number;
+    rarityRank: number;
+    minDistSq: number;
+}
+
+const ORE_WORLD_PERIOD = BOUNDARY * 2;
+
 export function enforceOreEntityCap(
     entities: Map<string, Entity>,
     incomingCount = 1,
     maxActive = MAX_ACTIVE_ORE_ENTITIES,
+    budget?: EntityBudget,
+    hardMaxActive = Math.max(maxActive, MAX_HARD_ORE_ENTITIES),
 ): void {
-    const activeOres: Array<{ uuid: string; spawnedAt: number }> = [];
+    const playerPositions: Array<{ x: number; y: number }> = [];
+    const oreEntities: Array<{ uuid: string; ore: OreType; pos?: { x: number; y: number } }> = [];
+
     for (const [id, ent] of entities) {
         const ore = ent.components.get(OreComponent);
         if (ore) {
-            activeOres.push({ uuid: id, spawnedAt: ore.spawnedAt ?? 0 });
+            const mov = ent.components.get(MovementStateComponent);
+            oreEntities.push({ uuid: id, ore, pos: mov?.position });
+            continue;
+        }
+        if (!ent.components.has(PlayerStateComponent)) {
+            continue;
+        }
+        const mp = ent.components.get(MultiplayerData);
+        if (mp && mp.owner === 'server') {
+            continue;
+        }
+        if (
+            ent.components.has(DestructionStartedComponent)
+            || ent.components.has(PlayerDeathComponent)
+            || (ent.components.get(ArmorComponent)?.current ?? 1) <= 0
+        ) {
+            continue;
+        }
+        const mov = ent.components.get(MovementStateComponent);
+        if (mov) {
+            playerPositions.push({ x: mov.position.x, y: mov.position.y });
         }
     }
-    const excess = activeOres.length + incomingCount - maxActive;
-    if (excess <= 0) {
+
+    let effectiveMaxActive = maxActive;
+    let effectiveHardMaxActive = hardMaxActive;
+    if (budget) {
+        const budgetLimit = budget.limit('asteroid');
+        if (Number.isFinite(budgetLimit)) {
+            let budgetedOreCount = 0;
+            for (let i = 0; i < oreEntities.length; i++) {
+                const ent = entities.get(oreEntities[i]!.uuid);
+                if (ent?.components.get(EntityBudgetTag)?.kind === 'asteroid') {
+                    budgetedOreCount++;
+                }
+            }
+            const nonOreBudgetUsed = Math.max(0, budget.active('asteroid') - budgetedOreCount);
+            const oreBudgetHeadroom = Math.max(0, budgetLimit - nonOreBudgetUsed);
+            effectiveMaxActive = Math.min(effectiveMaxActive, oreBudgetHeadroom);
+            effectiveHardMaxActive = Math.min(effectiveHardMaxActive, oreBudgetHeadroom);
+        }
+    }
+
+    const softExcess = oreEntities.length + incomingCount - effectiveMaxActive;
+    if (softExcess <= 0) {
         return;
     }
-    activeOres.sort((a, b) => a.spawnedAt - b.spawnedAt);
-    for (let i = 0; i < excess && i < activeOres.length; i++) {
-        entities.delete(activeOres[i].uuid);
+
+    const protectionRadiusSq = ORE_PLAYER_PROTECTION_RADIUS * ORE_PLAYER_PROTECTION_RADIUS;
+    const offscreenOres: EvictableOreEntry[] = [];
+    const nearOres: EvictableOreEntry[] = [];
+
+    for (let i = 0; i < oreEntities.length; i++) {
+        const item = oreEntities[i]!;
+        let minDistSq = Infinity;
+        if (item.pos && playerPositions.length > 0) {
+            for (let p = 0; p < playerPositions.length; p++) {
+                const pp = playerPositions[p]!;
+                let dx = item.pos.x - pp.x;
+                let dy = item.pos.y - pp.y;
+                if (dx >= BOUNDARY) dx -= ORE_WORLD_PERIOD;
+                else if (dx < -BOUNDARY) dx += ORE_WORLD_PERIOD;
+                if (dy >= BOUNDARY) dy -= ORE_WORLD_PERIOD;
+                else if (dy < -BOUNDARY) dy += ORE_WORLD_PERIOD;
+                const dSq = dx * dx + dy * dy;
+                if (dSq < minDistSq) {
+                    minDistSq = dSq;
+                }
+            }
+        }
+        const rarity = item.ore.rarity ?? conquestCargoRarity(item.ore.commodity);
+        const entry: EvictableOreEntry = {
+            uuid: item.uuid,
+            spawnedAt: item.ore.spawnedAt ?? 0,
+            rarityRank: ORE_RARITY_EVICTION_RANK[rarity] ?? 0,
+            minDistSq,
+        };
+        if (minDistSq > protectionRadiusSq) {
+            offscreenOres.push(entry);
+        } else {
+            nearOres.push(entry);
+        }
+    }
+
+    const evictOre = (oreUuid: string) => {
+        const ent = entities.get(oreUuid);
+        if (budget && ent) {
+            const tag = ent.components.get(EntityBudgetTag);
+            if (tag) {
+                budget.release(tag.kind);
+                ent.components.delete(EntityBudgetTag);
+            }
+        }
+        entities.delete(oreUuid);
+    };
+
+    // Evict off-screen / far-from-players chunks first:
+    // 1. Lowest rarity first (common -> industrial -> rare -> jackpot)
+    // 2. Oldest spawnedAt first
+    // 3. Farthest from any player first
+    offscreenOres.sort((a, b) =>
+        (a.rarityRank - b.rarityRank)
+        || (a.spawnedAt - b.spawnedAt)
+        || (b.minDistSq - a.minDistSq),
+    );
+    const evictedOffscreen = Math.min(softExcess, offscreenOres.length);
+    for (let i = 0; i < evictedOffscreen; i++) {
+        evictOre(offscreenOres[i]!.uuid);
+    }
+
+    // Never evict near-player loot unless the extreme hard emergency ceiling
+    // (or classic entity budget ceiling) is exceeded.
+    const remainingAfterSoft = oreEntities.length - evictedOffscreen;
+    const hardExcess = remainingAfterSoft + incomingCount - effectiveHardMaxActive;
+    if (hardExcess > 0 && nearOres.length > 0) {
+        nearOres.sort((a, b) =>
+            (b.minDistSq - a.minDistSq)
+            || (a.rarityRank - b.rarityRank)
+            || (a.spawnedAt - b.spawnedAt),
+        );
+        const evictedNear = Math.min(hardExcess, nearOres.length);
+        for (let i = 0; i < evictedNear; i++) {
+            evictOre(nearOres[i]!.uuid);
+        }
     }
 }
 
@@ -534,7 +675,7 @@ const AsteroidDestroyedSystem = new System({
             : (conquestActive ? 3 : 0);
         if (commodity && yieldQty > 0) {
             const chunks = oreChunkTons(yieldQty);
-            enforceOreEntityCap(entities, chunks.length);
+            enforceOreEntityCap(entities, chunks.length, MAX_ACTIVE_ORE_ENTITIES, budget);
             for (let idx = 0; idx < chunks.length; idx++) {
                 const tons = chunks[idx];
                 let ore: Entity;
@@ -584,10 +725,6 @@ const OrePickupSystem = new System({
     step(ore, movement, selfUuid, entities, collectors, multiplayer, platform, emit,
         time, reconciliation, runtime) {
         if (platform !== 'node' || multiplayer.owner !== 'server') {
-            return;
-        }
-        if (ore.spawnedAt !== undefined && time.time - ore.spawnedAt >= ORE_LIFESPAN_MS) {
-            entities.delete(selfUuid);
             return;
         }
         // Let newly shattered ore chunks burst outward before being scooped

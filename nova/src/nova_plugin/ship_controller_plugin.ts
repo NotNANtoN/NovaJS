@@ -13,6 +13,7 @@ import { PlayerShipPlugin, PlayerShipSelector } from './player_ship_plugin';
 import { TargetComponent } from './target_component';
 import { ArmorComponent } from './health_plugin';
 import { DestructionStartedComponent } from './destruction_state';
+import { LandingStateComponent } from './landing_state';
 
 
 // A resource because the ship may change.
@@ -49,13 +50,19 @@ export const ControlPlayerShip = new System({
     args: [ControlStateResource, MovementStateComponent,
         MovementPhysicsComponent, TargetComponent,
         Optional(DestructionStartedComponent), Optional(ArmorComponent),
+        Optional(LandingStateComponent),
         PlayerShipSelector] as const,
     step(controlState, movementState, movementPhysics, { target },
-        destructionStarted, armor) {
-        if (destructionStarted || armor && armor.current <= 0) {
+        destructionStarted, armor, landingState) {
+        if (
+            destructionStarted
+            || (armor && armor.current <= 0)
+            || landingState?.phase === 'descending'
+        ) {
             movementState.accelerating = 0;
             movementState.turning = 0;
             movementState.turnTo = null;
+            movementState.turnBack = false;
             return;
         }
         movementState.accelerating = controlState.get('accelerate') ? 1 : 0;

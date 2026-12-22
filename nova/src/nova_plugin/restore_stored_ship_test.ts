@@ -18,6 +18,7 @@ import {
     SerializerResource,
 } from 'nova_ecs/plugins/serializer_plugin';
 import { JumpStateComponent } from './jump_plugin';
+import { LANDING_ASCENT_DURATION_MS, LandingStateComponent } from './landing_state';
 import { makeShip } from './make_ship';
 import { makeSystem } from './make_system';
 import { OutfitsStateComponent } from './outfit_plugin';
@@ -131,6 +132,18 @@ describe('stored ship restoration', () => {
                 phaseStartedAt: 1,
                 transitionAt: 2,
                 requiresAdjacency: true,
+            })
+            .addComponent(LandingStateComponent, {
+                phase: 'ascending' as const,
+                planetId: 'nova:128',
+                planetUuid: 'planet nova:128',
+                planetX: 0,
+                planetY: 0,
+                startX: 0,
+                startY: 0,
+                startedAt: 100,
+                elapsedMs: 50,
+                durationMs: LANDING_ASCENT_DURATION_MS,
             });
 
         const result = restoreStoredShip(
@@ -143,6 +156,7 @@ describe('stored ship restoration', () => {
         expect(result.restored).toBeTrue();
         expect(result.entity.components.has(MultiplayerData)).toBeFalse();
         expect(result.entity.components.has(JumpStateComponent)).toBeFalse();
+        expect(result.entity.components.has(LandingStateComponent)).toBeFalse();
     });
 
     it('uses the fresh ship when no stored ship exists', () => {

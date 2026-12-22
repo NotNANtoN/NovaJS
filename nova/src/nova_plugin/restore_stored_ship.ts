@@ -26,6 +26,7 @@ import {
 } from './death_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { JumpStateComponent } from './jump_plugin';
+import { LandingStateComponent } from './landing_state';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { ShipComponent } from './ship_plugin';
 import { TargetComponent } from './target_component';
@@ -43,6 +44,7 @@ export const STORED_SHIP_EXCLUDED_COMPONENTS = new Set([
     PlayerShipSelector.name,
     RemoteMovementPresentationComponent.name,
     JumpStateComponent.name,
+    LandingStateComponent.name,
     PlayerDeathComponent.name,
     DestructionStartedComponent.name,
     ExplodingComponent.name,

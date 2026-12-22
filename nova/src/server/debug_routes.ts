@@ -22,8 +22,13 @@ import {
 } from '../nova_plugin/conquest_config';
 import { clampFuel } from '../nova_plugin/fuel';
 import { ArmorComponent, IonizationComponent, ShieldComponent } from '../nova_plugin/health_plugin';
+import { LandingStateComponent } from '../nova_plugin/landing_state';
 import { NcbRuntime, NcbRuntimeResource } from '../nova_plugin/ncb_runtime';
 import { OutfitsStateComponent, outfitsStateFromRecord } from '../nova_plugin/outfit_plugin';
+import {
+    HarvestBeamStateComponent,
+    HarvestRequestComponent,
+} from '../nova_plugin/planetary_harvest_plugin';
 import {
     cloneDecodedPlayerState,
     createInitialPlayerState,
@@ -323,6 +328,9 @@ export function arenaAdminForWorld(
 
                 if (live) {
                     const { entity, owner } = live;
+                    entity.components.delete(LandingStateComponent);
+                    entity.components.delete(HarvestRequestComponent);
+                    entity.components.delete(HarvestBeamStateComponent);
                     entity.components.set(ShipDataComponent, starterHull);
                     entity.components.set(ShipComponent, { id: starterHull.id });
                     entity.components.set(

@@ -37,6 +37,10 @@ import {
     OutfitsStateComponent,
 } from '../outfit_plugin';
 import {
+    LANDING_ASCENT_DURATION_MS,
+    LandingStateComponent,
+} from '../planet_plugin';
+import {
     getShipMovementPhysics,
     markShipOutfitsHull,
     ShipComponent,
@@ -758,6 +762,18 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                 launchBrain,
             );
             if (bot) {
+                bot.components.set(LandingStateComponent, {
+                    phase: 'ascending' as const,
+                    planetId: docked.planetId,
+                    planetUuid: `planet ${docked.planetId}`,
+                    planetX: docked.planetPos[0],
+                    planetY: docked.planetPos[1],
+                    startX: docked.planetPos[0],
+                    startY: docked.planetPos[1],
+                    startedAt: time.time,
+                    elapsedMs: 0,
+                    durationMs: LANDING_ASCENT_DURATION_MS,
+                });
                 const entityId = uuid();
                 entities.set(entityId, bot);
                 matchController.markBotSpawned(
@@ -857,6 +873,18 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                     launchVelocity,
                 );
                 if (bot) {
+                    bot.components.set(LandingStateComponent, {
+                        phase: 'ascending' as const,
+                        planetId: launchPlanetMeta.id,
+                        planetUuid: launchPlanetMeta.uuid ?? `planet ${launchPlanetMeta.id}`,
+                        planetX: launchPlanet.x,
+                        planetY: launchPlanet.y,
+                        startX: pos.x,
+                        startY: pos.y,
+                        startedAt: time.time,
+                        elapsedMs: 0,
+                        durationMs: LANDING_ASCENT_DURATION_MS,
+                    });
                     const entityId = uuid();
                     entities.set(entityId, bot);
                     matchController.markBotSpawned(
