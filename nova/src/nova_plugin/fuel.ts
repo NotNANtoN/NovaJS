@@ -140,3 +140,57 @@ export function buyFuel(
         purchased: affordable,
     };
 }
+
+export const VELLOS_FUEL_REGEN_PER_SEC: Readonly<Record<string, number>> = {
+    'nova:173': 10,
+    'nova:381': 10,
+    'nova:174': 20,
+    'nova:382': 20,
+    'nova:175': 42,
+    'nova:383': 42,
+};
+
+export function isVellosHullId(shipId: string | undefined): boolean {
+    return shipId !== undefined
+        && Object.prototype.hasOwnProperty.call(VELLOS_FUEL_REGEN_PER_SEC, shipId);
+}
+
+/**
+ * Shared effective fuel/energy capacity across server regen and client HUD:
+ * uses the larger of `shipData.fuelCapacity` and outfit-modified `shipPhysics.energy`,
+ * falling back to 500 for Vell-os psychic hulls when neither capacity is set.
+ */
+export function effectiveFuelCapacity(
+    shipData: { readonly id?: string; readonly fuelCapacity?: number } | undefined,
+    shipPhysics: { readonly energy?: number } | undefined,
+    fallbackShipId?: string,
+): number {
+    const rawShipCap = shipData?.fuelCapacity ?? 0;
+    const rawPhysCap = shipPhysics?.energy ?? 0;
+    const capacityFromShip = Math.max(
+        Number.isFinite(rawShipCap) ? rawShipCap : 0,
+        Number.isFinite(rawPhysCap) ? rawPhysCap : 0,
+    );
+    if (capacityFromShip > 0) {
+        return capacityFromShip;
+    }
+    return isVellosHullId(shipData?.id ?? fallbackShipId) ? 500 : 0;
+}
+
+/**
+ * Retail EV Nova Vell-os ships are pure psychic shield constructs with 0 or 1
+ * armor (1 HP only so the engine does not instant-kill on spawn). Hide the HUD
+ * armor bar for armorless / unarmored Vell-os hulls unless armor-adding outfits
+ * raise `armor.max` above 1.
+ */
+export function shouldHideArmorBar(
+    shipData: { readonly id?: string; readonly physics?: { readonly armor?: number } } | undefined,
+    armor: { readonly max: number } | undefined,
+): boolean {
+    if (armor !== undefined && armor.max <= 1) {
+        return true;
+    }
+    return isVellosHullId(shipData?.id)
+        && (shipData?.physics?.armor ?? 0) <= 1
+        && (armor === undefined || armor.max <= 1);
+}

@@ -13,11 +13,14 @@ import {
     SoundPlugin,
     VolumeResource,
     IncomingMissileWarningSystem,
+    createIncomingMissileState,
     LowShieldWarningSystem,
     CriticalHullWarningSystem,
     LandingSoundRequestSystem,
     StellarSoundSystem,
     TargetSelectionSoundSystem,
+    TARGETED_SAME_SHIP_COOLDOWN_MS,
+    TARGETED_WARNING_COOLDOWN_MS,
     newTargeters,
 } from './sound_plugin';
 import {
@@ -116,7 +119,7 @@ describe('queued world sound snapshots', () => {
             .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
         source.events.get(SoundEvent).subscribe(data => listener.emit(SoundEvent, data));
 
-        const mov = movement(2_850, 0, 100, 0);
+        const mov = movement(1_500, 0, 100, 0);
         const { proxy: revocablePos, revoke } = Proxy.revocable(mov.position, {});
         SoundEvent.emit(source.emit.bind(source), { id: 'nova:302', position: revocablePos });
         (mov.position as { x: number }).x = 5_000;
@@ -126,7 +129,7 @@ describe('queued world sound snapshots', () => {
         listener.step();
 
         expect(play).toHaveBeenCalledTimes(1);
-        expect(sound.volume).toBeCloseTo(0.4);
+        expect(sound.volume).toBeCloseTo(0.8 * distanceAttenuation(1_500), 4);
     });
 });
 
@@ -154,14 +157,71 @@ describe('browser sound effects', () => {
             undefined,
         ]];
         const players = [['player', undefined, movement(0, 0, 0, 0)]];
-        const warned = new Set<string>();
+        const state = createIncomingMissileState();
 
         IncomingMissileWarningSystem.step(
-            projectiles as never, players as never, warned, emit, undefined, undefined);
+            projectiles as never, players as never, state, emit, undefined, undefined);
         IncomingMissileWarningSystem.step(
-            projectiles as never, players as never, warned, emit, undefined, undefined);
+            projectiles as never, players as never, state, emit, undefined, undefined);
 
         expect(sounds).toEqual([INCOMING_MISSILE_SOUND_ID]);
+    });
+
+    it('debounces a multi-missile salvo, caps follow-up pings at 2 spaced >= 1600ms, and resets after salvo clears', () => {
+        const { sounds, emit } = soundCollector();
+        const projectileData = getDefaultProjectileWeaponData();
+        projectileData.guidance = 'guided';
+        const makeMissile = (id: string, x: number) => [
+            id,
+            { id: projectileData.id },
+            projectileData,
+            { target: 'player' },
+            { owner: 'hostile' },
+            movement(x, 0, -120, 0),
+            undefined,
+        ];
+        const players = [['player', undefined, movement(0, 0, 0, 0)]];
+        const state = createIncomingMissileState();
+
+        // 4 missiles launch within 300ms -> MUST produce only 1 salvo alert (no stacked beeps!)
+        const m1 = makeMissile('m1', 500);
+        const m2 = makeMissile('m2', 520);
+        const m3 = makeMissile('m3', 540);
+        const m4 = makeMissile('m4', 560);
+        IncomingMissileWarningSystem.step([m1] as never, players as never, state, emit, undefined, { time: 1_000, delta_ms: 16, delta_s: 0.016, frame: 1 });
+        IncomingMissileWarningSystem.step([m1, m2] as never, players as never, state, emit, undefined, { time: 1_100, delta_ms: 16, delta_s: 0.016, frame: 2 });
+        IncomingMissileWarningSystem.step([m1, m2, m3, m4] as never, players as never, state, emit, undefined, { time: 1_300, delta_ms: 16, delta_s: 0.016, frame: 3 });
+        expect(sounds.length).toBe(1);
+
+        // 500ms later (too soon for >= 1600ms follow-up) -> still 1
+        IncomingMissileWarningSystem.step([m1, m2, m3, m4] as never, players as never, state, emit, undefined, { time: 1_800, delta_ms: 16, delta_s: 0.016, frame: 4 });
+        expect(sounds.length).toBe(1);
+
+        // Follow-up ping #1 after >= 2.2s
+        IncomingMissileWarningSystem.step([m1, m2, m3, m4] as never, players as never, state, emit, undefined, { time: 3_300, delta_ms: 16, delta_s: 0.016, frame: 5 });
+        expect(sounds.length).toBe(2);
+
+        // Follow-up ping #2 after another >= 2.2s
+        IncomingMissileWarningSystem.step([m1, m2, m3, m4] as never, players as never, state, emit, undefined, { time: 5_600, delta_ms: 16, delta_s: 0.016, frame: 6 });
+        expect(sounds.length).toBe(3);
+
+        // Further steps while same salvo persists -> quiet (capped at 2 follow-ups!)
+        IncomingMissileWarningSystem.step([m1, m2, m3, m4] as never, players as never, state, emit, undefined, { time: 9_000, delta_ms: 16, delta_s: 0.016, frame: 7 });
+        IncomingMissileWarningSystem.step([m1, m2, m3, m4] as never, players as never, state, emit, undefined, { time: 13_000, delta_ms: 16, delta_s: 0.016, frame: 8 });
+        expect(sounds.length).toBe(3);
+
+        // Salvo clears, then a genuinely new missile wave arrives within 1.8s -> emits 1 fresh warning immediately
+        IncomingMissileWarningSystem.step([] as never, players as never, state, emit, undefined, { time: 13_500, delta_ms: 16, delta_s: 0.016, frame: 9 });
+        const m5 = makeMissile('m5', 600);
+        IncomingMissileWarningSystem.step([m5] as never, players as never, state, emit, undefined, { time: 14_000, delta_ms: 16, delta_s: 0.016, frame: 10 });
+        expect(sounds.length).toBe(4);
+
+        // Even if the second salvo clears right away and a third salvo fires 400ms later (< 1800ms),
+        // resetting lastWaveWarnAt on clear guarantees the new salvo is never suppressed!
+        IncomingMissileWarningSystem.step([] as never, players as never, state, emit, undefined, { time: 14_200, delta_ms: 16, delta_s: 0.016, frame: 11 });
+        const m6 = makeMissile('m6', 580);
+        IncomingMissileWarningSystem.step([m6] as never, players as never, state, emit, undefined, { time: 14_400, delta_ms: 16, delta_s: 0.016, frame: 12 });
+        expect(sounds.length).toBe(5);
     });
 
     it('does not warn for a guided projectile moving away from the player', () => {
@@ -180,7 +240,7 @@ describe('browser sound effects', () => {
         const players = [['player', undefined, movement(0, 0, 0, 0)]];
 
         IncomingMissileWarningSystem.step(
-            projectiles as never, players as never, new Set(), emit, undefined, undefined);
+            projectiles as never, players as never, createIncomingMissileState(), emit, undefined, undefined);
 
         expect(sounds).toEqual([]);
     });
@@ -213,9 +273,15 @@ describe('browser sound effects', () => {
         expect(sounds).toEqual(['nova:153', 'nova:153']);
     });
 
-    it('emits critical hull breach alarm nova:152 when shields are depleted and armor is at 35% or below', () => {
+    it('emits critical hull breach alarm nova:152 when shields are depleted and armor is at 35% or below, but skips armorless hulls', () => {
         const { sounds, emit } = soundCollector();
         const time = { time: 1000, delta_ms: 16, delta_s: 0.016, frame: 1 };
+
+        // Armorless pure-shield Vell-os hull (armor.max <= 1) -> NEVER triggers hull alarm
+        const shieldDown = { current: 0, max: 100 };
+        const vellosArmor = { current: 0.2, max: 1 };
+        CriticalHullWarningSystem.step(undefined, vellosArmor as never, shieldDown as never, time, emit);
+        expect(sounds).toEqual([]);
 
         // Shields up (50) and low armor (20) -> no alarm (shield bubble still intact)
         const shieldUp = { current: 50, max: 100 };
@@ -224,7 +290,6 @@ describe('browser sound effects', () => {
         expect(sounds).toEqual([]);
 
         // Shields down (0) but armor healthy (50) -> no alarm
-        const shieldDown = { current: 0, max: 100 };
         const armorHealthy = { current: 50, max: 100 };
         CriticalHullWarningSystem.step(undefined, armorHealthy as never, shieldDown as never, time, emit);
         expect(sounds).toEqual([]);
@@ -264,27 +329,27 @@ describe('browser sound effects', () => {
 });
 
 describe('world sound attenuation', () => {
-    it('keeps your own ship and the visible area at full volume', () => {
+    it('keeps your own ship and immediate vicinity at full volume', () => {
         const here = new Position(1_000, -2_000);
         expect(worldSoundVolume(1, here, here)).toBe(1);
-        expect(worldSoundVolume(1, new Position(1_400, -2_000), here)).toBe(1);
+        expect(worldSoundVolume(1, new Position(1_380, -2_000), here)).toBe(1);
     });
 
-    it('silences a ship breaking up on the far side of the system', () => {
-        // The complaint this fixes: a distant hull coming apart sounded
-        // exactly like the player's own destruction.
+    it('softens distant combat smoothly with curved rolloff and silences past 3600u', () => {
         const player = new Position(0, 0);
+        expect(worldSoundVolume(1, new Position(3_600, 0), player)).toBe(0);
         expect(worldSoundVolume(1, new Position(5_000, 0), player)).toBe(0);
-        const halfway = worldSoundVolume(1, new Position(2_850, 0), player);
-        expect(halfway).toBeGreaterThan(0.4);
-        expect(halfway).toBeLessThan(0.6);
+        const midRange = worldSoundVolume(1, new Position(1_500, 0), player);
+        expect(midRange).toBeCloseTo(0.391, 2);
+        const farRange = worldSoundVolume(1, new Position(2_400, 0), player);
+        expect(farRange).toBeCloseTo(0.114, 2);
+        expect(farRange).toBeLessThan(midRange);
     });
 
     it('scales the master volume rather than replacing it', () => {
-        const quiet = worldSoundVolume(0.5, new Position(2_850, 0),
+        const quiet = worldSoundVolume(0.5, new Position(1_500, 0),
             new Position(0, 0));
-        expect(quiet).toBeGreaterThan(0.2);
-        expect(quiet).toBeLessThan(0.3);
+        expect(quiet).toBeCloseTo(0.5 * distanceAttenuation(1_500), 4);
     });
 
     it('leaves a placeless sound alone', () => {
@@ -317,12 +382,13 @@ describe('targeted warning', () => {
         expect(relock.added).toEqual(['pirate']);
     });
 
-    it('plays the warning when a replicated ship targets the player', async () => {
+    it('throttles flickering re-locks from the same ship for 15s while alerting immediately on genuinely new targeters', async () => {
         const { ShipComponent } = await import('../nova_plugin/ship_plugin');
         const { TargetComponent } = await import('../nova_plugin/target_component');
         const { TimeResource } = await import('nova_ecs/plugins/time_plugin');
         const world = new World('targeted-warning');
-        world.resources.set(TimeResource, { time: 10_000, delta_ms: 16, delta_s: 0.016, frame: 0 });
+        const time = { time: 10_000, delta_ms: 16, delta_s: 0.016, frame: 0 };
+        world.resources.set(TimeResource, time);
         world.resources.set(GameDataResource, {
             data: { Sound: { getCached: () => undefined, get: () => new Promise(() => undefined) } },
         } as never);
@@ -334,16 +400,46 @@ describe('targeted warning', () => {
             .addComponent(PlayerShipSelector, undefined)
             .addComponent(ShipComponent, { id: 'nova:128' })
             .addComponent(TargetComponent, { target: undefined }));
-        const pirate = new Entity()
+        const pirateA = new Entity()
             .addComponent(ShipComponent, { id: 'nova:132' })
             .addComponent(TargetComponent, { target: undefined });
-        world.entities.set('pirate', pirate);
+        const pirateB = new Entity()
+            .addComponent(ShipComponent, { id: 'nova:132' })
+            .addComponent(TargetComponent, { target: undefined });
+        world.entities.set('pirate-a', pirateA);
+        world.entities.set('pirate-b', pirateB);
         world.step();
         expect(sounds.filter(id => id === TARGETED_WARNING_SOUND_ID)).toEqual([]);
-        pirate.components.get(TargetComponent)!.target = 'me';
+
+        // Pirate A locks on -> plays alarm once
+        pirateA.components.get(TargetComponent)!.target = 'me';
         world.step();
         expect(sounds.filter(id => id === TARGETED_WARNING_SOUND_ID).length).toBe(1);
         world.step();
         expect(sounds.filter(id => id === TARGETED_WARNING_SOUND_ID).length).toBe(1);
+
+        // Pirate A flickers lock off & back on after 3s (> 2.5s burst debounce, < 15s same-ship cooldown) -> NO loop!
+        time.time = 10_500;
+        pirateA.components.get(TargetComponent)!.target = undefined;
+        world.step();
+        time.time = 10_000 + TARGETED_WARNING_COOLDOWN_MS + 500;
+        pirateA.components.get(TargetComponent)!.target = 'me';
+        world.step();
+        expect(sounds.filter(id => id === TARGETED_WARNING_SOUND_ID).length).toBe(1);
+
+        // Brand-new Pirate B locks on after global burst debounce -> MUST alert immediately!
+        time.time += 100;
+        pirateB.components.get(TargetComponent)!.target = 'me';
+        world.step();
+        expect(sounds.filter(id => id === TARGETED_WARNING_SOUND_ID).length).toBe(2);
+
+        // After 15s same-ship cooldown expires, Pirate A re-locking CAN alert again
+        time.time = 10_000 + TARGETED_SAME_SHIP_COOLDOWN_MS + 500;
+        pirateA.components.get(TargetComponent)!.target = undefined;
+        world.step();
+        time.time += 100;
+        pirateA.components.get(TargetComponent)!.target = 'me';
+        world.step();
+        expect(sounds.filter(id => id === TARGETED_WARNING_SOUND_ID).length).toBe(3);
     });
 });

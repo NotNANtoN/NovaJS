@@ -1067,4 +1067,82 @@ describe('Vell-os Dart & Outfitter weapon firing regression', () => {
         expect(shouldFireWithPrimaryTrigger(fighterBay, true, true)).toBeFalse();
         expect(shouldFireWithPrimaryTrigger(fighterBay, false, false)).toBeFalse();
     });
+
+    it('hides HUD armor bar on armorless / pure-shield Vell-os hulls unless armor outfits raise max > 1', async () => {
+        const { shouldHideArmorBar } = await import('./fuel_regen_plugin');
+        const vellosZeroArmor = {
+            ...getDefaultShipData(),
+            id: 'nova:173',
+            physics: { ...getDefaultShipData().physics, armor: 0 },
+        };
+        const vellosOneArmor = {
+            ...getDefaultShipData(),
+            id: 'nova:174',
+            physics: { ...getDefaultShipData().physics, armor: 1 },
+        };
+        const shuttle = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            physics: { ...getDefaultShipData().physics, armor: 40 },
+        };
+
+        expect(shouldHideArmorBar(vellosZeroArmor, new Stat({ current: 0, max: 0, recharge: 0 }))).toBeTrue();
+        expect(shouldHideArmorBar(vellosOneArmor, new Stat({ current: 1, max: 1, recharge: 0 }))).toBeTrue();
+        expect(shouldHideArmorBar(vellosOneArmor, undefined)).toBeTrue();
+        expect(shouldHideArmorBar(shuttle, new Stat({ current: 1, max: 1, recharge: 0 }))).toBeTrue();
+
+        // Installing armor plating/nanites on a Vell-os ship makes armor.max > 1 -> armor bar appears!
+        expect(shouldHideArmorBar(vellosOneArmor, new Stat({ current: 120, max: 120, recharge: 0 }))).toBeFalse();
+        expect(shouldHideArmorBar(shuttle, new Stat({ current: 40, max: 40, recharge: 0 }))).toBeFalse();
+    });
+
+    it('visibly drains Vell-os Dart energy during sustained firing, pauses when empty, and recharges smoothly up to fuelCapacity on release', async () => {
+        const h = await createClientServerHarness(
+            'nova:173',
+            path.join(tmpDir, 'vellos-energy-drain.json'),
+            { 'conquest:vellos_dart_license': 1 },
+            ['nova:203'],
+        );
+        storesToFlush.push(h.store);
+
+        const serverShip = h.server.entities.get('player')!;
+        const clientShip = h.client.entities.get('player')!;
+        const readFuel = (ship: typeof serverShip) => {
+            const st = ship.components.get(PlayerStateComponent)!;
+            return st.combatResources?.fuel ?? st.fuel ?? 0;
+        };
+
+        // Start near 12 energy so sustained Flower of Spring firing (15/s vs 10/s regen = -5/s net)
+        // visibly drains to empty within ~3s, then recharges cleanly when trigger is released.
+        h.authority.balance.fuel = 12;
+        h.authority.commit();
+        h.authority.project(serverShip);
+        await h.step(6);
+
+        const initialServerFuel = readFuel(serverShip);
+        expect(initialServerFuel).toBeLessThan(20);
+
+        // Hold Spacebar for 45 ticks (1.5s): fuel MUST visibly drop on server AND replicate to client!
+        h.client.emit(EcsControlEvent, [{ action: 'firePrimary', state: 'start' }]);
+        await h.step(45);
+
+        const midServerFuel = readFuel(serverShip);
+        const midClientFuel = readFuel(clientShip);
+        expect(midServerFuel).toBeLessThan(initialServerFuel - 3);
+        expect(midClientFuel).toBeLessThan(initialServerFuel - 2);
+
+        // Keep holding until depleted -> firing pauses when fuel < 0.5 cost and oscillates near empty (~0–2.5)
+        await h.step(90);
+        const depletedServerFuel = readFuel(serverShip);
+        expect(depletedServerFuel).toBeLessThan(3);
+
+        // Release Spacebar -> fuel visibly recharges smoothly on server & client and never exceeds fuelCapacity (500)
+        h.client.emit(EcsControlEvent, [{ action: 'firePrimary', state: false }]);
+        await h.step(45); // 1.5s * 10/s = ~15 energy recharged
+        const rechargedServerFuel = readFuel(serverShip);
+        const rechargedClientFuel = readFuel(clientShip);
+        expect(rechargedServerFuel).toBeGreaterThan(depletedServerFuel + 8);
+        expect(rechargedClientFuel).toBeGreaterThan(depletedServerFuel + 6);
+        expect(rechargedServerFuel).toBeLessThanOrEqual(500);
+    });
 });

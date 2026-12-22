@@ -34,6 +34,7 @@ import { SystemIdResource } from '../system_id_resource';
 import { WeaponsStateComponent } from '../weapons_state';
 import { isArenaRealmMode, RealmModeResource } from '../realm';
 import {
+    CONQUEST_BOT_GRUDGE_ATTACK_TTL_MS,
     CONQUEST_FRIENDLY_FIRE_DAMAGE_FRACTION,
     CONQUEST_FRIENDLY_FIRE_HIT_THRESHOLD,
     CONQUEST_FRIENDLY_FIRE_WINDOW_MS,
@@ -50,6 +51,7 @@ import {
     isConquestMode,
     isConquestPocketSystem,
     playerConquestFaction,
+    upsertBotPilotMemory,
 } from '../conquest_config';
 import { conquestCargoRarity } from '../conquest_cargo';
 import {
@@ -60,7 +62,9 @@ import { advanceConquestContracts } from '../conquest_contracts';
 import {
     ConquestPlayersQuery,
     ConquestRuntimeResource,
+    resolveShipPilotKey,
     resolveStableArenaPilotId,
+    wrappedDelta,
 } from './runtime';
 
 /** Fraction of carried non-mission cargo spilled as physical floating ore on death. */
@@ -103,6 +107,7 @@ export const ConquestBotDamageTelemetrySystem = new System({
         SystemIdResource,
         Optional(GameDataResource),
         Optional(TimeResource),
+        Optional(PlayerStoreResource),
     ] as const,
     step(
         { shield: shieldDamage, armor: armorDamage, damager },
@@ -114,6 +119,7 @@ export const ConquestBotDamageTelemetrySystem = new System({
         systemId,
         gameData,
         time,
+        playerStore,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
@@ -159,6 +165,30 @@ export const ConquestBotDamageTelemetrySystem = new System({
         brain.lastAttackerUuid = attackerUuid;
         brain.lastAttackerRating = attackerProfile.combatRating;
         brain.lastAttackerAt = now;
+
+        const attackerMov = attackerEnt.components.get(MovementStateComponent);
+        const victimMov = victimEntity.components.get(MovementStateComponent);
+        const pilotKey = resolveShipPilotKey(attackerEnt, attackerUuid, playerStore);
+        const cameFromAngle = (attackerMov && victimMov)
+            ? Math.atan2(
+                wrappedDelta(victimMov.position.x, attackerMov.position.x),
+                -wrappedDelta(victimMov.position.y, attackerMov.position.y),
+            )
+            : 0;
+        upsertBotPilotMemory(
+            brain,
+            pilotKey,
+            {
+                lastSeenX: attackerMov?.position.x ?? 0,
+                lastSeenY: attackerMov?.position.y ?? 0,
+                lastSeenAt: now,
+                cameFromAngle,
+                lastCombatRating: attackerProfile.combatRating,
+                grudgeUntil: now + CONQUEST_BOT_GRUDGE_ATTACK_TTL_MS,
+                attackedMeAt: now,
+            },
+            now,
+        );
     },
 });
 

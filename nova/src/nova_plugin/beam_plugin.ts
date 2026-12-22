@@ -320,7 +320,9 @@ class BeamWeaponEntry extends WeaponEntry {
             return undefined;
         }
         this.entities.set(shot.entityId ?? v4(), beam);
-        if (this.data.sound && (!shot || shot.fastForwardMs <= 250)) {
+        if (this.data.sound
+            && (!shot || shot.fastForwardMs <= 250)
+            && this.shouldEmitWeaponSound(source ?? owner, shot.createdAt)) {
             SoundEvent.emit(this.emit, {
                 id: this.data.sound,
                 loop: this.data.loopSound,

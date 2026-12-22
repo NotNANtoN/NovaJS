@@ -851,4 +851,226 @@ describe('authoritative combat resources', () => {
             expect(authority.pendingShieldProjection).toBeTrue();
         });
     });
+
+    describe('VellosFuelRegenSystem transactional isolation & throttling', () => {
+        it('regenerates fuel continuously without bumping balance.revision, throttles PlayerState writes, skips while landed, and preserves Spaceport/Story/PlayerStore credits', async () => {
+            const fs = await import('fs/promises');
+            const os = await import('os');
+            const path = await import('path');
+            const { TimePlugin, TimeResource } = await import('nova_ecs/plugins/time_plugin');
+            const { ShipComponent, ShipDataComponent, ShipPhysicsComponent } = await import('./ship_plugin');
+            const { PlatformResource } = await import('./platform_plugin');
+            const { PlayerStore } = await import('../server/player_store');
+            const { toPersistentPlayerState } = await import('./player_state');
+            const {
+                FuelRegenPlugin,
+                effectiveFuelCapacity,
+            } = await import('./fuel_regen_plugin');
+
+            const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'novajs-fuel-regen-isolation-'));
+            const store = new PlayerStore(path.join(tmpDir, 'players.json'));
+            try {
+                const gameData = new MockGameData();
+                const dartShip = {
+                    ...getDefaultShipData(),
+                    id: 'nova:173',
+                    name: 'Vell-os Dart',
+                    fuelCapacity: 500,
+                    cost: 1000,
+                    outfits: {},
+                    physics: {
+                        ...getDefaultShipData().physics,
+                        armor: 1,
+                        shield: 200,
+                        energy: 0,
+                        energyRecharge: 0,
+                    },
+                };
+                // Shared effectiveFuelCapacity falls back to 500 for armorless/0-capacity Vell-os hulls
+                expect(effectiveFuelCapacity({ ...dartShip, fuelCapacity: 0 }, undefined)).toBe(500);
+                expect(effectiveFuelCapacity({ ...dartShip, fuelCapacity: 250 }, { energy: 400 } as never)).toBe(400);
+
+                gameData.data.Ship.map.set(dartShip.id, dartShip);
+                gameData.data.Planet.map.set('port', {
+                    ...getDefaultPlanetData(),
+                    id: 'port',
+                    canLand: true,
+                    inhabited: true,
+                    hasOutfitter: true,
+                    hasShipyard: true,
+                    techLevel: 100,
+                    position: [0, 0],
+                });
+                gameData.data.Outfit.map.set('ammo', {
+                    ...getDefaultOutfitData(),
+                    id: 'ammo',
+                    price: 20,
+                    max: 10,
+                    techLevel: 0,
+                    displayWeight: 1,
+                    availabilityNCB: '',
+                });
+                gameData.data.System.map.set('nova:130', {
+                    ...getDefaultSystemData(),
+                    id: 'nova:130',
+                    planets: ['port'],
+                });
+
+                const initial = createInitialPlayerState();
+                initial.gameMode = 'story';
+                initial.shipId = dartShip.id;
+                initial.credits = 10_000;
+                initial.fuel = 100;
+                initial.currentSystem = 'nova:130';
+                await store.save('pilot-vellos', toPersistentPlayerState(initial));
+
+                const ledger = new CombatLedger(store, gameData);
+                await ledger.ready;
+                const authority = await ledger.get('pilot-vellos');
+                authority.position = [0, 0];
+                authority.system = 'nova:130';
+                const revisionBeforeRegen = authority.balance.revision;
+
+                const world = new World('fuel-regen-isolation');
+                world.resources.set(PlatformResource, 'node');
+                world.resources.set(GameDataResource, gameData);
+                world.addPlugin(TimePlugin);
+                world.addPlugin(FuelRegenPlugin);
+
+                const time = world.resources.get(TimeResource)!;
+                time.fixedDelta_ms = 16;
+                const playerEntity = new Entity('pilot-entity')
+                    .addComponent(ShipComponent, { id: dartShip.id })
+                    .addComponent(ShipDataComponent, dartShip)
+                    .addComponent(ShipPhysicsComponent, dartShip.physics)
+                    .addComponent(PlayerStateComponent, createInitialPlayerState())
+                    .addComponent(OutfitsStateComponent, new Map())
+                    .addComponent(CombatAuthorityComponent, authority);
+                authority.project(playerEntity);
+                bindCombatOwner('pilot-peer', authority);
+                world.entities.set('pilot-entity', playerEntity);
+
+                // Step 5 ticks at 60 Hz (80ms total -> +0.8 fuel at 10/s) while calling
+                // capture(entity, false) + canPay on EVERY tick (mirroring InitializeCombatResourcesSystem
+                // + PersistPlayerStateSystem). Continuous regen must NOT be erased by capture(),
+                // balance.revision must NOT change, and PlayerState writes must stay throttled!
+                const stateBeforeTicks = playerEntity.components.get(PlayerStateComponent)!;
+                const startFuel = stateBeforeTicks.fuel ?? 0;
+                let stateFuelWrites = 0;
+                let lastObservedStateFuel = startFuel;
+                for (let i = 1; i <= 5; i++) {
+                    world.step();
+                    authority.capture(playerEntity, false);
+                    expect(canPay(playerEntity, ['energy', 1])).toBeTrue();
+                    const curStateFuel = playerEntity.components.get(PlayerStateComponent)!.fuel ?? 0;
+                    if (curStateFuel !== lastObservedStateFuel) {
+                        stateFuelWrites++;
+                        lastObservedStateFuel = curStateFuel;
+                    }
+                }
+                expect(authority.balance.fuel).toBeCloseTo(startFuel + 0.8, 5);
+                expect(authority.publishedFuel).toBe(startFuel);
+                expect(stateFuelWrites).toBe(0);
+                expect(authority.balance.revision).toBe(revisionBeforeRegen);
+
+                // Advance until the 200ms throttle window triggers its first publish without bumping balance.revision!
+                let publishTicks = 0;
+                for (let i = 0; i < 15; i++) {
+                    world.step();
+                    authority.capture(playerEntity, false);
+                    expect(canPay(playerEntity, ['energy', 1])).toBeTrue();
+                    publishTicks++;
+                    if ((authority.balance.fuelRevision ?? 0) > 0) {
+                        break;
+                    }
+                }
+                expect(publishTicks).toBeLessThanOrEqual(15);
+                const syncedState = playerEntity.components.get(PlayerStateComponent)!;
+                expect(syncedState.fuel).toBeCloseTo(authority.balance.fuel, 5);
+                expect(syncedState.combatResources?.fuel).toBeCloseTo(authority.balance.fuel, 5);
+                expect(authority.publishedFuel).toBeCloseTo(authority.balance.fuel, 5);
+                expect(authority.balance.revision).toBe(revisionBeforeRegen);
+                expect(authority.balance.fuelRevision ?? 0).toBe(1);
+
+                // 1. Story Co-op mergeCombatPlayerState MUST keep client-earned Story credits (no rollback!)
+                const storyRemote = {
+                    ...createInitialPlayerState(),
+                    gameMode: 'story' as const,
+                    shipId: dartShip.id,
+                    credits: 15_000,
+                    fuel: startFuel,
+                    combatResources: {
+                        ...copyCombatResources(authority.balance),
+                        revision: revisionBeforeRegen,
+                        fuelRevision: 0,
+                        fuel: startFuel,
+                    },
+                };
+                const merged = mergeCombatPlayerState(syncedState, storyRemote, {
+                    ...ownerContext,
+                    source: 'pilot-peer',
+                    owner: 'pilot-peer',
+                });
+                expect(merged.credits).toBe(15_000);
+                expect(merged.combatResources?.revision).toBe(revisionBeforeRegen);
+
+                // 2. PlayerStore.saveFlightState MUST NOT drop Story credits during active fuel regen!
+                await store.saveFlightState('pilot-vellos', toPersistentPlayerState(storyRemote));
+                const persistedAfterFlight = await store.get('pilot-vellos');
+                expect(persistedAfterFlight?.credits).toBe(15_000);
+
+                // 3. Spaceport CombatLedger.transact('open' | 'buy' | 'close') using pre-regen revision
+                //    MUST succeed without HTTP 409!
+                const openReceipt = await ledger.transact('pilot-vellos', {
+                    action: 'open',
+                    planet: 'port',
+                    state: syncedState,
+                    revision: revisionBeforeRegen,
+                });
+                expect(authority.landed).toBe('port');
+
+                // While landed, VellosFuelRegenSystem MUST NOT regenerate fuel!
+                const fuelWhileLanded = authority.balance.fuel;
+                time.time = 1_500;
+                time.delta_ms = 500;
+                time.delta_s = 0.5;
+                world.step();
+                expect(authority.balance.fuel).toBe(fuelWhileLanded);
+
+                const buyReceipt = await ledger.transact('pilot-vellos', {
+                    action: 'buy',
+                    planet: 'port',
+                    item: 'ammo',
+                    state: syncedState,
+                    revision: openReceipt.balance.revision,
+                });
+                expect(buyReceipt.balance.ammo.ammo).toBe(1);
+
+                const closeReceipt = await ledger.transact('pilot-vellos', {
+                    action: 'close',
+                    planet: 'port',
+                    state: syncedState,
+                    revision: buyReceipt.balance.revision,
+                });
+                expect(authority.landed).toBeUndefined();
+                expect(closeReceipt.balance.revision).toBeGreaterThan(revisionBeforeRegen);
+
+                // 4. Genuine external server fuel transfer (e.g. refuel/energy transfer mutating state.fuel)
+                //    MUST still be captured and committed cleanly by authority.capture(entity)!
+                authority.project(playerEntity);
+                const liveState = playerEntity.components.get(PlayerStateComponent)!;
+                const revBeforeTransfer = authority.balance.revision;
+                liveState.fuel = 250;
+                authority.capture(playerEntity);
+                expect(authority.balance.fuel).toBe(250);
+                expect(authority.publishedFuel).toBe(250);
+                expect(authority.balance.revision).toBe(revBeforeTransfer + 1);
+                expect(liveState.fuel).toBe(250);
+                expect(liveState.combatResources?.fuel).toBe(250);
+            } finally {
+                await store.flush();
+                await fs.rm(tmpDir, { recursive: true, force: true });
+            }
+        });
+    });
 });

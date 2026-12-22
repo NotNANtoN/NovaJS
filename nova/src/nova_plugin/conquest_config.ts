@@ -455,11 +455,30 @@ replicationPolicies.register(ConquestBotComponent, {
 });
 excludeFromStateHash(ConquestBotComponent.name);
 
+export const CONQUEST_BOT_MEMORY_MAX_ENTRIES = 8;
+export const CONQUEST_BOT_MEMORY_TTL_MS = 45_000;
+export const CONQUEST_BOT_GRUDGE_ATTACK_TTL_MS = 45_000;
+export const CONQUEST_BOT_GRUDGE_ENGAGE_TTL_MS = 35_000;
+export const CONQUEST_BOT_MEMORY_REENGAGE_RADIUS = 1_200;
+export const CONQUEST_ORE_HOSTILE_GUARD_RADIUS = 420;
+export const CONQUEST_ORE_CHASE_TIMEOUT_MS = 4_000;
+export const CONQUEST_ORE_ABANDON_COOLDOWN_MS = 6_000;
+
+export interface BotPilotMemory {
+    lastSeenX: number;
+    lastSeenY: number;
+    lastSeenAt: number;
+    cameFromAngle: number;
+    lastCombatRating: number;
+    grudgeUntil: number;
+    attackedMeAt: number;
+}
+
 /**
  * Non-replicated server-only AI runtime state for Conquest/FFA bots (recent
- * incoming damage telemetry, active planet/jump commitments, jump backoff).
- * Kept off `ConquestBotComponent` so high-frequency server AI mutations never
- * serialize over WebSockets.
+ * incoming damage telemetry, compact pilot memory, active planet/jump
+ * commitments, ore chase timeout, jump backoff). Kept off `ConquestBotComponent`
+ * so high-frequency server AI mutations never serialize over WebSockets.
  */
 export interface ConquestBotBrain {
     harvestPlanetId?: string;
@@ -477,6 +496,11 @@ export interface ConquestBotBrain {
     lastAttackerUuid?: string;
     lastAttackerRating?: number;
     lastAttackerAt?: number;
+    memoryByPilotKey?: Map<string, BotPilotMemory>;
+    oreChaseUuid?: string;
+    oreChaseStartedAt?: number;
+    ignoredOreUuid?: string;
+    ignoredOreUntil?: number;
 }
 
 export const ConquestBotBrainComponent =
@@ -490,6 +514,106 @@ export function getOrCreateConquestBotBrain(entity: Entity): ConquestBotBrain {
         entity.components.set(ConquestBotBrainComponent, brain);
     }
     return brain;
+}
+
+export function pruneBotPilotMemory(brain: ConquestBotBrain, nowMs: number): void {
+    const map = brain.memoryByPilotKey;
+    if (!map || map.size === 0) {
+        return;
+    }
+    for (const [key, entry] of map) {
+        const clockRewound = nowMs < entry.lastSeenAt;
+        const staleSeen = (nowMs - entry.lastSeenAt) > CONQUEST_BOT_MEMORY_TTL_MS;
+        const grudgeExpired = nowMs >= entry.grudgeUntil;
+        if (clockRewound || (staleSeen && grudgeExpired)) {
+            map.delete(key);
+        }
+    }
+}
+
+export function cloneActiveBotPilotMemory(
+    memory: ReadonlyMap<string, BotPilotMemory> | undefined,
+    nowMs: number,
+): Map<string, BotPilotMemory> | undefined {
+    if (!memory || memory.size === 0) {
+        return undefined;
+    }
+    let cloned: Map<string, BotPilotMemory> | undefined;
+    for (const [key, entry] of memory) {
+        const clockRewound = nowMs < entry.lastSeenAt;
+        const staleSeen = (nowMs - entry.lastSeenAt) > CONQUEST_BOT_MEMORY_TTL_MS;
+        const grudgeExpired = nowMs >= entry.grudgeUntil;
+        if (clockRewound || (staleSeen && grudgeExpired)) {
+            continue;
+        }
+        if (!cloned) {
+            cloned = new Map();
+        }
+        cloned.set(key, { ...entry });
+    }
+    return cloned;
+}
+
+export function upsertBotPilotMemory(
+    brain: ConquestBotBrain,
+    pilotKey: string,
+    update: {
+        lastSeenX: number;
+        lastSeenY: number;
+        lastSeenAt: number;
+        cameFromAngle: number;
+        lastCombatRating: number;
+        grudgeUntil?: number;
+        attackedMeAt?: number;
+    },
+    nowMs: number,
+): BotPilotMemory {
+    let map = brain.memoryByPilotKey;
+    if (!map) {
+        map = new Map();
+        brain.memoryByPilotKey = map;
+    }
+    let entry = map.get(pilotKey);
+    if (entry) {
+        entry.lastSeenX = update.lastSeenX;
+        entry.lastSeenY = update.lastSeenY;
+        entry.lastSeenAt = update.lastSeenAt;
+        entry.cameFromAngle = update.cameFromAngle;
+        entry.lastCombatRating = update.lastCombatRating;
+        if (update.grudgeUntil !== undefined && update.grudgeUntil > entry.grudgeUntil) {
+            entry.grudgeUntil = update.grudgeUntil;
+        }
+        if (update.attackedMeAt !== undefined && update.attackedMeAt > entry.attackedMeAt) {
+            entry.attackedMeAt = update.attackedMeAt;
+        }
+        return entry;
+    }
+    if (map.size >= CONQUEST_BOT_MEMORY_MAX_ENTRIES) {
+        pruneBotPilotMemory(brain, nowMs);
+        while (map.size >= CONQUEST_BOT_MEMORY_MAX_ENTRIES) {
+            let oldestKey: string | undefined;
+            let oldestSeen = Infinity;
+            for (const [k, v] of map) {
+                if (v.lastSeenAt < oldestSeen) {
+                    oldestSeen = v.lastSeenAt;
+                    oldestKey = k;
+                }
+            }
+            if (oldestKey === undefined) break;
+            map.delete(oldestKey);
+        }
+    }
+    entry = {
+        lastSeenX: update.lastSeenX,
+        lastSeenY: update.lastSeenY,
+        lastSeenAt: update.lastSeenAt,
+        cameFromAngle: update.cameFromAngle,
+        lastCombatRating: update.lastCombatRating,
+        grudgeUntil: update.grudgeUntil ?? -Infinity,
+        attackedMeAt: update.attackedMeAt ?? -Infinity,
+    };
+    map.set(pilotKey, entry);
+    return entry;
 }
 
 export interface ConquestBotTransfer {
@@ -987,6 +1111,7 @@ export function shouldBotRetreat(params: {
     selfEffectiveHp?: number;
     lastAttackerRating?: number;
     lastAttackerAgeMs?: number;
+    extraThreatKeepoutDist?: number;
 }): boolean {
     const {
         selfTier,
@@ -1011,11 +1136,12 @@ export function shouldBotRetreat(params: {
         selfEffectiveHp,
         lastAttackerRating,
         lastAttackerAgeMs,
+        extraThreatKeepoutDist = 0,
     } = params;
 
     let criticalHp = CONQUEST_RETREAT_CRITICAL_HP_RATIO;
     let powerRatio = CONQUEST_RETREAT_POWER_RATIO;
-    const threatKeepoutDist = personalityThreatKeepoutDist(personality);
+    const threatKeepoutDist = personalityThreatKeepoutDist(personality) + Math.max(0, extraThreatKeepoutDist);
     if (personality === 'upgrader') {
         criticalHp = 0.45;
         powerRatio = 1.35;
@@ -1171,6 +1297,9 @@ export function scoreEnemyTargetUtility(params: {
     isRogueTraitor?: boolean;
     isThreateningAlly?: boolean;
     personality?: ConquestBotPersonality;
+    hasGrudge?: boolean;
+    cosForwardAngle?: number;
+    recentlyRemembered?: boolean;
 }): number {
     const proximityScore = 1_200 / (Math.max(0, params.distance) + 180);
     const focusFireBonus = params.isSquadTarget ? 3.5 : 0;
@@ -1201,8 +1330,28 @@ export function scoreEnemyTargetUtility(params: {
         }
     }
 
-    // Only grant retaliation bonus if the attacker isn't overwhelmingly stronger
+    // Only grant retaliation / grudge bonus if the attacker isn't overwhelmingly stronger
     const retaliationBonus = params.isLastAttacker && !isStrongerEnemy ? 1.25 : 0;
+    const grudgeBonus = params.hasGrudge && !isStrongerEnemy ? 1.6 : 0;
+
+    // Forward-arc vision focus: bots prioritize what is immediately ahead (±65°),
+    // and mildly attenuate unseen distant peripheral contacts behind them unless
+    // recently remembered from a fight/sighting.
+    let visionFocusBonus = 0;
+    if (params.cosForwardAngle !== undefined && Number.isFinite(params.cosForwardAngle)) {
+        if (params.cosForwardAngle >= 0.42) {
+            const proximityWeight = 0.45
+                + 0.55 * Math.max(0, 1 - Math.max(0, params.distance) / CONQUEST_MAX_PURSUIT_RANGE);
+            visionFocusBonus = 0.85 * proximityWeight;
+        } else if (
+            params.cosForwardAngle < -0.25
+            && params.distance > 450
+            && !params.recentlyRemembered
+            && !params.isLastAttacker
+        ) {
+            visionFocusBonus = -0.45;
+        }
+    }
 
     // Hull-tier & bounty weighting:
     // Heavy cruisers/destroyers prefer worthwhile peer bounties over tiny Shuttles;
@@ -1246,6 +1395,8 @@ export function scoreEnemyTargetUtility(params: {
     return proximityScore
         + focusFireBonus
         + retaliationBonus
+        + grudgeBonus
+        + visionFocusBonus
         + hysteresisBonus
         + rogueBonus
         + finisherBonus

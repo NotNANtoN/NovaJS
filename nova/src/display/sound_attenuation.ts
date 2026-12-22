@@ -9,14 +9,20 @@ import { VectorLike } from 'nova_ecs/datatypes/vector';
  * Anything this close counts as "right here", which covers the player's own
  * ship and the space actually on screen.
  */
-export const SOUND_FULL_VOLUME_RADIUS = 700;
+export const SOUND_FULL_VOLUME_RADIUS = 380;
 
 /**
  * Past this a world sound is silent. It is inside the multiplayer interest
  * radius of 6000, so ships are already inaudible before they stop being
  * replicated.
  */
-export const SOUND_SILENCE_RADIUS = 5_000;
+export const SOUND_SILENCE_RADIUS = 3_600;
+
+/**
+ * Non-linear rolloff exponent: keeps close combat punchy while rapidly
+ * softening distant off-screen gunfire and explosions into quiet ambience.
+ */
+export const SOUND_FALLOFF_EXPONENT = 2.2;
 
 function wrappedAxisDistance(a: number, b: number): number {
     const direct = Math.abs(a - b);
@@ -33,18 +39,19 @@ export function soundDistance(a: VectorLike, b: VectorLike): number {
 
 /**
  * The share of the master volume a sound at this distance should play at.
- * Falls off linearly, which keeps nearby combat loud while making the far
- * side of the system a background rumble.
+ * Uses a smooth convex rolloff curve so nearby action feels crisp and loud
+ * while far-away combat stays gently audible without overpowering local audio.
  */
 export function distanceAttenuation(distance: number): number {
-    if (!Number.isFinite(distance) || distance <= SOUND_FULL_VOLUME_RADIUS) {
+    if (Number.isNaN(distance) || distance <= SOUND_FULL_VOLUME_RADIUS) {
         return 1;
     }
     if (distance >= SOUND_SILENCE_RADIUS) {
         return 0;
     }
-    return (SOUND_SILENCE_RADIUS - distance)
+    const t = (distance - SOUND_FULL_VOLUME_RADIUS)
         / (SOUND_SILENCE_RADIUS - SOUND_FULL_VOLUME_RADIUS);
+    return Math.max(0, Math.min(1, Math.pow(1 - t, SOUND_FALLOFF_EXPONENT)));
 }
 
 /**

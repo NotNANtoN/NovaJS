@@ -28,7 +28,8 @@ import {
 } from "../nova_plugin/planet_plugin";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { AsteroidComponent, AsteroidDataComponent } from "../nova_plugin/asteroid_plugin";
-import { ShipDataComponent } from "../nova_plugin/ship_plugin";
+import { ShipDataComponent, ShipPhysicsComponent } from "../nova_plugin/ship_plugin";
+import { effectiveFuelCapacity, shouldHideArmorBar } from "../nova_plugin/fuel_regen_plugin";
 import {
     PlayerState,
     PlayerStateComponent,
@@ -38,6 +39,8 @@ import {
     fuelJumpBlocks,
     INSUFFICIENT_FUEL_MESSAGE,
 } from "../nova_plugin/fuel";
+
+export { shouldHideArmorBar };
 import {
     JumpRefusedEvent,
     JumpRouteComponent,
@@ -476,11 +479,11 @@ class StatusBar {
     }
 
     drawStats(shield: Stat, armor: Stat, fuel?: FuelGauge,
-        playerState?: PlayerState) {
+        playerState?: PlayerState, hideArmor = false) {
         const shieldFullness = shield.max > 0 ? Math.max(0, shield.current / shield.max) : 0;
-        const armorFullness = armor.max > 0 ? Math.max(0, armor.current / armor.max) : 0;
+        const armorFullness = !hideArmor && armor.max > 0 ? Math.max(0, armor.current / armor.max) : 0;
         const statsKey = Math.round(shieldFullness * 1000) + ":"
-            + Math.round(armorFullness * 1000) + ":"
+            + (hideArmor ? "hidden" : Math.round(armorFullness * 1000)) + ":"
             + (fuel ? Math.round(fuel.fuel * 10) + "/" + fuel.capacity : "none");
         if (statsKey !== this.lastStatsKey) {
             this.lastStatsKey = statsKey;
@@ -489,8 +492,10 @@ class StatusBar {
             this.drawLine(this.statusBarData.dataAreas.shield,
                 this.statusBarData.colors.shield, shieldFullness);
 
-            this.drawLine(this.statusBarData.dataAreas.armor,
-                this.statusBarData.colors.armor, armorFullness);
+            if (!hideArmor) {
+                this.drawLine(this.statusBarData.dataAreas.armor,
+                    this.statusBarData.colors.armor, armorFullness);
+            }
 
             if (fuel) {
                 this.drawFuel(fuel);
@@ -745,12 +750,17 @@ class StatusBar {
         const armor = ship.components.get(ArmorComponent);
         const playerState = ship.components.get(PlayerStateComponent);
         const shipData = ship.components.get(ShipDataComponent);
-        const capacity = shipData?.fuelCapacity ?? 0;
+        const shipPhysics = ship.components.get(ShipPhysicsComponent);
+        const capacity = effectiveFuelCapacity(shipData, shipPhysics);
+        const currentFuel = playerState ? (playerState.combatResources?.fuel ?? playerState.fuel ?? 0) : 0;
+        const resolvedArmor = armor ?? new Stat({ current: 1, max: 1, recharge: 0 });
+        const hideArmor = shouldHideArmorBar(shipData, armor);
         this.drawStats(
             shield ?? new Stat({ current: 1, max: 1, recharge: 0 }),
-            armor ?? new Stat({ current: 1, max: 1, recharge: 0 }),
-            capacity > 0 && playerState ? { fuel: playerState.fuel ?? 0, capacity } : undefined,
+            resolvedArmor,
+            capacity > 0 && playerState ? { fuel: currentFuel, capacity } : undefined,
             playerState,
+            hideArmor,
         );
     }
     showLandingMessage(message: string, now: number, durationMs = 3_500) {
@@ -865,12 +875,18 @@ const DrawStatusBarStats = new System({
     name: 'DrawStatusBarStats',
     args: [StatusBarResource, ShieldComponent, ArmorComponent,
         Optional(PlayerStateComponent), Optional(ShipDataComponent),
-        PlayerShipSelector] as const,
-    step(statusBar, shield, armor, playerState, shipData) {
-        const capacity = shipData?.fuelCapacity ?? 0;
-        statusBar.drawStats(shield, armor, capacity > 0 && playerState
-            ? { fuel: playerState.fuel ?? 0, capacity }
-            : undefined, playerState);
+        Optional(ShipPhysicsComponent), PlayerShipSelector] as const,
+    step(statusBar, shield, armor, playerState, shipData, shipPhysics) {
+        const capacity = effectiveFuelCapacity(shipData, shipPhysics);
+        const currentFuel = playerState ? (playerState.combatResources?.fuel ?? playerState.fuel ?? 0) : 0;
+        const hideArmor = shouldHideArmorBar(shipData, armor);
+        statusBar.drawStats(
+            shield,
+            armor,
+            capacity > 0 && playerState ? { fuel: currentFuel, capacity } : undefined,
+            playerState,
+            hideArmor,
+        );
     }
 })
 
@@ -941,11 +957,15 @@ const DrawStatusBarTarget = new System({
                             ? `${conquestBot.callsign} • T${conquestBot.tier + 1} ${(conquestBot.personality ?? 'raider').toUpperCase()}`
                             : `${conquestBot.callsign} • Tier ${conquestBot.tier + 1}`)
                         : shipData.subtitle;
+                const targetShieldPercent = shield && shield.max > 0 ? shield.percent : undefined;
+                const targetArmorPercent = (!armor || armor.max <= 0 || shouldHideArmorBar(shipData, armor))
+                    ? undefined
+                    : armor.percent;
                 statusBar.drawTarget(
                     targetLabel(
                         shipData.name, subtitle, governmentData, isPlayer),
-                    shield?.percent,
-                    armor?.percent,
+                    targetShieldPercent,
+                    targetArmorPercent,
                     shipData.targetPict,
                     shipGraphic,
                     disabled,

@@ -156,7 +156,8 @@ function fireWithCost(
         if (weapon.ammoType[0] === 'energy') {
             const cost = weapon.ammoType[1];
             const state = entity.components.get(PlayerStateComponent);
-            if (state && Number.isFinite(cost) && cost > 0 && (state.fuel ?? 0) < cost) {
+            const availableFuel = state ? (state.combatResources?.fuel ?? state.fuel ?? 0) : 0;
+            if (state && Number.isFinite(cost) && cost > 0 && availableFuel < cost) {
                 return undefined;
             }
         }
@@ -972,12 +973,20 @@ export const ServerFireIntentSystem = new System({
         // Drain every tick, independent of network arrivals and trigger state.
         for (const id of active) {
             const weapon = weaponEntries.getCached(id)!;
+            let unableToPay = false;
             local.cadence.drain(id, (shot, at, context) => {
                 const fired = fireScheduledIntent(entity, weapon, uuid, shot, context, time.time, systemId, telemetry);
                 if (!fired) {
+                    const payment = entity.components.get(PlayerBurstPaymentsComponent)?.get(weapon.data.id);
+                    const prepaidBurstCopy = Boolean(
+                        payment
+                        && payment.token === context.burstToken
+                        && payment.copies.has(context.copy),
+                    );
                     if (entity.components.has(CombatAuthorityComponent)
-                        && !canPay(entity, weapon.data.ammoType)) {
-                        local!.rejectedSeqs.push(shot.seq);
+                        && (!canPay(entity, 'unlimited')
+                            || (!prepaidBurstCopy && !canPay(entity, weapon.data.ammoType)))) {
+                        unableToPay = true;
                     }
                     return false;
                 }
@@ -1004,6 +1013,9 @@ export const ServerFireIntentSystem = new System({
                 local!.nextLogSeq = sync.nextLogSeq;
                 return true;
             });
+            if (unableToPay) {
+                local.cadence.clearPending(id);
+            }
         }
         if (local.rejectedSeqs.length > 0) {
             const rejectedBatch = local.rejectedSeqs.splice(0);

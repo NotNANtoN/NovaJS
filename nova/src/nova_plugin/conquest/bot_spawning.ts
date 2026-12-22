@@ -65,6 +65,7 @@ import {
     ConquestBotState,
     ConquestBotTransferQueue,
     ConquestSectorOwner,
+    cloneActiveBotPilotMemory,
     conquestLinksFor,
     drainConquestBotTransfers,
     enqueueConquestBotTransfer,
@@ -736,9 +737,11 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         };
         delete launchState.repairingUntil;
 
+        const preservedMemory = cloneActiveBotPilotMemory(docked.memoryByPilotKey, time.time);
         const launchBrain: ConquestBotBrain = {
             avoidPlanetId: docked.planetId,
             avoidPlanetUntil: time.time + 22_000,
+            ...(preservedMemory ? { memoryByPilotKey: preservedMemory } : {}),
         };
         if (shouldEscapeJump) {
             const dest = docked.preferredJumpSystem

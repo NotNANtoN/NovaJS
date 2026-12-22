@@ -12,7 +12,7 @@ import {
     getPersistentPlayerToken,
     normalizePlayerIdentityRealm,
 } from '../communication/player_identity';
-import { buyFuel, clampFuel, refuelsOnLanding } from './fuel';
+import { buyFuel, clampFuel, isVellosHullId, refuelsOnLanding } from './fuel';
 import {
     ArmorComponent,
     computeLandedRepairedHealth,
@@ -258,7 +258,7 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
         authority.balance.fuel = Math.max(0, authority.balance.fuel - debit);
         authority.commit();
     }
-    const fuel = authority ? authority.balance.fuel : Math.max(0, (local.fuel ?? 0) - debit);
+    const fuel = authority ? authority.publishedFuel : Math.max(0, (local.fuel ?? 0) - debit);
     const serverHasNewerRevision = Boolean(
         authority && remoteRevision !== undefined && remoteRevision < authority.balance.revision,
     );
@@ -343,7 +343,17 @@ export function mergeCombatOutfits(local: OutfitsState, remote: OutfitsState,
 /** Not serialized: opaque class instances are kept out of ECS patch cloning. */
 export class CombatAuthority {
     constructor(readonly ledger: CombatLedger, readonly token: string,
-        public balance: CombatResources, public state: PlayerState) {}
+        public balance: CombatResources, public state: PlayerState) {
+        this._publishedFuel = balance.fuel;
+        this.issuedFuel.set(
+            this.fuelBasisKey(balance.revision, balance.fuelRevision ?? 0),
+            { fuel: balance.fuel, spent: 0 },
+        );
+    }
+    private _publishedFuel: number;
+    get publishedFuel(): number {
+        return this._publishedFuel;
+    }
     retired = false;
     storeRevision?: number;
     /** Revision of the last server-authoritative cargo holds write, or -1 if none. */
@@ -371,7 +381,11 @@ export class CombatAuthority {
     pendingIonizationProjection = false;
     position?: readonly [number, number];
     system?: string;
-    private readonly issuedFuel = new Map<number, { fuel: number; spent: number }>();
+    private readonly issuedFuel = new Map<string, { fuel: number; spent: number }>();
+
+    private fuelBasisKey(revision: number, fuelRevision = 0): string {
+        return `${revision}:${fuelRevision}`;
+    }
 
     clearLandingState(): void {
         this.landed = undefined;
@@ -412,35 +426,71 @@ export class CombatAuthority {
     advancePast(revision: number): void {
         this.issuedFuel.clear();
         this.balance.revision = Math.max(this.balance.revision, revision + 1);
+        delete this.balance.fuelRevision;
         this.commit();
     }
-    regenFuel(nextFuel: number): void {
-        if (this.retired || !Nonnegative.is(nextFuel) || nextFuel <= this.balance.fuel) return;
+    /**
+     * Advance continuous in-memory fuel for server `canPay` checks. Never bumps
+     * transactional `balance.revision` (so Spaceport transactions, Story Co-op
+     * credit merges, and flight saves never see spurious revision mismatches).
+     * When `publishBasis` is true (throttled), advances `_publishedFuel`,
+     * increments `balance.fuelRevision`, and records a matching `issuedFuel`
+     * basis without mutating older bases.
+     */
+    regenFuel(nextFuel: number, publishBasis = false): boolean {
+        if (this.retired || this.landed || !Nonnegative.is(nextFuel) || nextFuel <= this.balance.fuel) {
+            return false;
+        }
+        const prevKey = this.fuelBasisKey(this.balance.revision, this.balance.fuelRevision ?? 0);
+        if (!this.issuedFuel.has(prevKey)) {
+            this.issuedFuel.set(prevKey, { fuel: this._publishedFuel, spent: 0 });
+        }
         this.balance.fuel = nextFuel;
+        if (!publishBasis) {
+            return false;
+        }
+        this._publishedFuel = nextFuel;
         this.state.fuel = nextFuel;
-        if (this.state.combatResources) this.state.combatResources.fuel = nextFuel;
-        const basis = this.issuedFuel.get(this.balance.revision);
-        if (basis && nextFuel > basis.fuel) basis.fuel = nextFuel;
+        const nextFuelRev = (this.balance.fuelRevision ?? 0) + 1;
+        this.balance.fuelRevision = nextFuelRev;
+        this.issuedFuel.set(
+            this.fuelBasisKey(this.balance.revision, nextFuelRev),
+            { fuel: nextFuel, spent: 0 },
+        );
+        evictOldest(this.issuedFuel, 256);
+        this.state.combatResources = copyCombatResources(this.balance);
+        return true;
     }
     acceptOwnerFuel(state: PlayerState): number {
         if (!Nonnegative.is(state.fuel)) return 0;
         const rev = state.combatResources?.revision;
-        if (typeof rev === 'number' && rev < this.balance.revision && !this.issuedFuel.has(rev)) return 0;
+        const fuelRev = state.combatResources?.fuelRevision ?? 0;
         const targetRev = rev ?? this.balance.revision;
-        const basis = this.issuedFuel.get(targetRev);
-        const baseFuel = basis?.fuel ?? this.balance.fuel;
+        const key = this.fuelBasisKey(targetRev, fuelRev);
+        if (typeof rev === 'number' && rev < this.balance.revision && !this.issuedFuel.has(key)) return 0;
+        if (targetRev === this.balance.revision
+            && fuelRev < (this.balance.fuelRevision ?? 0)
+            && !this.issuedFuel.has(key)) {
+            return 0;
+        }
+        const basis = this.issuedFuel.get(key);
+        const baseFuel = basis?.fuel ?? this._publishedFuel;
         const spent = Math.max(0, baseFuel - state.fuel);
         const debit = Math.max(0, spent - (basis?.spent ?? 0));
         if (basis) basis.spent = Math.max(basis.spent, spent);
-        else this.issuedFuel.set(targetRev, { fuel: baseFuel, spent });
+        else this.issuedFuel.set(key, { fuel: baseFuel, spent });
         return debit;
     }
     project(entity: Entity): void {
         if (this.retired) return;
         const state = entity.components.get(PlayerStateComponent);
         if (!state) return;
-        state.fuel = this.balance.fuel;
-        state.shipId = this.balance.shipId;
+        if (state.fuel !== this._publishedFuel) {
+            state.fuel = this._publishedFuel;
+        }
+        if (state.shipId !== this.balance.shipId) {
+            state.shipId = this.balance.shipId;
+        }
         // A very short landing can be coalesced into an entity replacement
         // rather than a remove/add. Apply the approved hull even in that case.
         if (entity.components.has(ShipComponent)
@@ -450,10 +500,14 @@ export class CombatAuthority {
         const projected = state.combatResources;
         const projectedRev = projected?.revision ?? -1;
         if (!projected || projected.revision !== this.balance.revision
-            || projected.shipId !== this.balance.shipId || projected.fuel !== this.balance.fuel
+            || (projected.fuelRevision ?? 0) !== (this.balance.fuelRevision ?? 0)
+            || projected.shipId !== this.balance.shipId || projected.fuel !== this._publishedFuel
             || Object.keys(projected.ammo).length !== Object.keys(this.balance.ammo).length
             || Object.entries(this.balance.ammo).some(([id, count]) => projected.ammo[id] !== count)) {
-            state.combatResources = copyCombatResources(this.balance);
+            state.combatResources = {
+                ...copyCombatResources(this.balance),
+                fuel: this._publishedFuel,
+            };
             // A newer receipt also owns its credit debit. Do not attach its
             // revision to an old wallet and later persist that wallet as fresh.
             state.credits = this.state.credits;
@@ -499,7 +553,7 @@ export class CombatAuthority {
             return;
         }
         let changed = false;
-        if (Nonnegative.is(state.fuel) && state.fuel !== this.balance.fuel) {
+        if (Nonnegative.is(state.fuel) && state.fuel !== this._publishedFuel) {
             this.balance.fuel = state.fuel;
             changed = true;
         }
@@ -533,6 +587,7 @@ export class CombatAuthority {
         }
         if (snapshotPlayer) {
             this.state = toPersistentPlayerState(state) as PlayerState;
+            this.state.fuel = this._publishedFuel;
             if (preservedHolds !== undefined) {
                 this.state.holds = preservedHolds;
             }
@@ -543,7 +598,7 @@ export class CombatAuthority {
             // Hot combat checks only need scalar balances/context. Revalidating
             // and JSON-cloning every mission bit on every shot can stall ticks.
             this.state.credits = state.credits;
-            this.state.fuel = state.fuel;
+            this.state.fuel = this._publishedFuel;
             this.state.shipId = state.shipId;
             this.state.currentSystem = state.currentSystem;
             if (preservedCargoCapacity !== undefined) {
@@ -573,11 +628,13 @@ export class CombatAuthority {
         this.project(entity);
     }
     commit(): void {
+        this._publishedFuel = this.balance.fuel;
         this.balance.revision++;
+        delete this.balance.fuelRevision;
         this.state.fuel = this.balance.fuel;
         this.state.shipId = this.balance.shipId;
         this.state.combatResources = copyCombatResources(this.balance);
-        this.issuedFuel.set(this.balance.revision, { fuel: this.balance.fuel, spent: 0 });
+        this.issuedFuel.set(this.fuelBasisKey(this.balance.revision, 0), { fuel: this.balance.fuel, spent: 0 });
         evictOldest(this.issuedFuel, 256);
         this.ledger.persist(this);
     }
@@ -1303,7 +1360,7 @@ export class CombatLedger {
                 credits -= price;
                 authority.balance.shipId = shipItem.id;
                 const isVellosOrConquest = isArenaMode(sanitizedState)
-                    || ['nova:173', 'nova:174', 'nova:175'].includes(shipItem.id);
+                    || isVellosHullId(shipItem.id);
                 authority.balance.fuel = isVellosOrConquest
                     ? Math.max(0, shipItem.fuelCapacity) : clampFuel(authority.balance.fuel, shipItem.fuelCapacity);
                 for (const id of ammoIds) authority.balance.ammo[id] = shipItem.outfits[id] ?? 0;

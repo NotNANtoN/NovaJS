@@ -269,12 +269,15 @@ function isPointDefenseGuidance(guidance: WeaponData['guidance']): boolean {
     return guidance === 'pointDefense' || guidance === 'pointDefenseBeam';
 }
 
+export const POINT_DEFENSE_SOUND_COOLDOWN_MS = 350;
+
 export abstract class WeaponEntry {
     protected entities: EntityMap;
     protected emit: EmitFunction;
     protected budget: EntityBudget;
     protected abstract pointDefenseRangeSquared: number;
     readonly syncAsFireEvent: boolean = true;
+    private lastPdSoundAt = new Map<string, number>();
 
     constructor(public data: WeaponData, protected runQuery: RunQueryFunction) {
         let weaponEntries: Gettable<WeaponEntry | undefined>;
@@ -282,6 +285,29 @@ export abstract class WeaponEntry {
         if ('submunitions' in this.data) {
             for (const sub of this.data.submunitions) weaponEntries.get(sub.id);
         }
+    }
+
+    protected shouldEmitWeaponSound(source: string | undefined, nowMs: number): boolean {
+        if (!this.data.sound) {
+            return false;
+        }
+        if (!isPointDefenseGuidance(this.data.guidance)) {
+            return true;
+        }
+        const key = source ?? '';
+        const last = this.lastPdSoundAt.get(key);
+        if (last !== undefined && nowMs >= last && nowMs - last < POINT_DEFENSE_SOUND_COOLDOWN_MS) {
+            return false;
+        }
+        if (this.lastPdSoundAt.size > 64) {
+            for (const [k, t] of this.lastPdSoundAt) {
+                if (nowMs < t || nowMs - t >= POINT_DEFENSE_SOUND_COOLDOWN_MS) {
+                    this.lastPdSoundAt.delete(k);
+                }
+            }
+        }
+        this.lastPdSoundAt.set(key, nowMs);
+        return true;
     }
 
     protected guidance(exitPoint: Position, source: MovementState, target: MovementState) {

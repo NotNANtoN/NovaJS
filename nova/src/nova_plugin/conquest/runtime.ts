@@ -193,6 +193,11 @@ export interface ConquestTelemetryHook {
 export const ConquestTelemetryHookResource =
     new Resource<ConquestTelemetryHook>('ConquestTelemetryHookResource');
 
+export type StablePilotStoreLookup = {
+    getTokenForPeer(peerId: string): string | undefined;
+    getPublicPilotId?(token: string): string;
+};
+
 /**
  * Resolve a stable human leaderboard ID from MultiplayerData.owner + PlayerStore
  * (publicPilotId -> owner peer -> shipUuid fallback) so ship hull swaps or shared
@@ -201,10 +206,7 @@ export const ConquestTelemetryHookResource =
 export function resolveStableArenaPilotId(
     owner: string | undefined,
     fallbackShipUuid: string,
-    playerStore?: {
-        getTokenForPeer(peerId: string): string | undefined;
-        getPublicPilotId?(token: string): string;
-    },
+    playerStore?: StablePilotStoreLookup,
 ): string {
     if (owner && owner !== 'server') {
         const token = playerStore?.getTokenForPeer(owner);
@@ -217,6 +219,40 @@ export function resolveStableArenaPilotId(
         return owner;
     }
     return fallbackShipUuid;
+}
+
+/**
+ * Stable, unique per-pilot identity across landing/undocking and entity re-insertion:
+ * - Bots use `botId`.
+ * - Human players use `player:${resolveStableArenaPilotId(owner, uuid, playerStore)}`
+ *   (never non-unique `pilotName`, preventing cross-player collisions on `"Captain"`).
+ * - Other NPCs fall back to `uuid`.
+ */
+export function resolvePilotKeyFromParts(
+    botId: string | undefined,
+    isPlayer: boolean,
+    owner: string | undefined,
+    uuid: string,
+    playerStore?: StablePilotStoreLookup,
+): string {
+    if (botId) {
+        return botId;
+    }
+    if (isPlayer) {
+        return `player:${resolveStableArenaPilotId(owner, uuid, playerStore)}`;
+    }
+    return uuid;
+}
+
+export function resolveShipPilotKey(
+    entity: import('nova_ecs/entity').Entity,
+    uuid: string,
+    playerStore?: StablePilotStoreLookup,
+): string {
+    const bot = entity.components.get(ConquestBotComponent);
+    const isPlayer = entity.components.has(PlayerStateComponent);
+    const owner = entity.components.get(MultiplayerData)?.owner;
+    return resolvePilotKeyFromParts(bot?.botId, isPlayer, owner, uuid, playerStore);
 }
 
 export function upgradeCostForTier(tier: number): number {
