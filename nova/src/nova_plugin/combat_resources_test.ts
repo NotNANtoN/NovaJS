@@ -875,7 +875,7 @@ describe('authoritative combat resources', () => {
                     ...getDefaultShipData(),
                     id: 'nova:173',
                     name: 'Vell-os Dart',
-                    fuelCapacity: 0,
+                    fuelCapacity: 500,
                     cost: 1000,
                     outfits: {},
                     physics: {
@@ -887,7 +887,7 @@ describe('authoritative combat resources', () => {
                     },
                 };
                 // Shared effectiveFuelCapacity falls back to 500 for armorless/0-capacity Vell-os hulls
-                expect(effectiveFuelCapacity(dartShip, undefined)).toBe(500);
+                expect(effectiveFuelCapacity({ ...dartShip, fuelCapacity: 0 }, undefined)).toBe(500);
                 expect(effectiveFuelCapacity({ ...dartShip, fuelCapacity: 250 }, { energy: 400 } as never)).toBe(400);
 
                 gameData.data.Ship.map.set(dartShip.id, dartShip);
@@ -950,21 +950,26 @@ describe('authoritative combat resources', () => {
                 bindCombatOwner('pilot-peer', authority);
                 world.entities.set('pilot-entity', playerEntity);
 
-                // Step 5 ticks at 60 Hz (80ms total -> +0.8 fuel at 10/s):
-                // Authority fuel updates continuously in memory, while PlayerState writes are throttled!
+                // Step 5 ticks at 60 Hz (80ms total -> +0.8 fuel at 10/s) while calling
+                // capture(entity, false) + canPay on EVERY tick (mirroring InitializeCombatResourcesSystem
+                // + PersistPlayerStateSystem). Continuous regen must NOT be erased by capture(),
+                // balance.revision must NOT change, and PlayerState writes must stay throttled!
                 const stateBeforeTicks = playerEntity.components.get(PlayerStateComponent)!;
                 const startFuel = stateBeforeTicks.fuel ?? 0;
                 let stateFuelWrites = 0;
                 let lastObservedStateFuel = startFuel;
                 for (let i = 1; i <= 5; i++) {
                     world.step();
+                    authority.capture(playerEntity, false);
+                    expect(canPay(playerEntity, ['energy', 1])).toBeTrue();
                     const curStateFuel = playerEntity.components.get(PlayerStateComponent)!.fuel ?? 0;
                     if (curStateFuel !== lastObservedStateFuel) {
                         stateFuelWrites++;
                         lastObservedStateFuel = curStateFuel;
                     }
                 }
-                expect(authority.balance.fuel).toBeGreaterThan(startFuel + 0.7);
+                expect(authority.balance.fuel).toBeCloseTo(startFuel + 0.8, 5);
+                expect(authority.publishedFuel).toBe(startFuel);
                 expect(stateFuelWrites).toBe(0);
                 expect(authority.balance.revision).toBe(revisionBeforeRegen);
 
@@ -972,6 +977,8 @@ describe('authoritative combat resources', () => {
                 let publishTicks = 0;
                 for (let i = 0; i < 15; i++) {
                     world.step();
+                    authority.capture(playerEntity, false);
+                    expect(canPay(playerEntity, ['energy', 1])).toBeTrue();
                     publishTicks++;
                     if ((authority.balance.fuelRevision ?? 0) > 0) {
                         break;
@@ -981,6 +988,7 @@ describe('authoritative combat resources', () => {
                 const syncedState = playerEntity.components.get(PlayerStateComponent)!;
                 expect(syncedState.fuel).toBeCloseTo(authority.balance.fuel, 5);
                 expect(syncedState.combatResources?.fuel).toBeCloseTo(authority.balance.fuel, 5);
+                expect(authority.publishedFuel).toBeCloseTo(authority.balance.fuel, 5);
                 expect(authority.balance.revision).toBe(revisionBeforeRegen);
                 expect(authority.balance.fuelRevision ?? 0).toBe(1);
 
@@ -1046,6 +1054,19 @@ describe('authoritative combat resources', () => {
                 });
                 expect(authority.landed).toBeUndefined();
                 expect(closeReceipt.balance.revision).toBeGreaterThan(revisionBeforeRegen);
+
+                // 4. Genuine external server fuel transfer (e.g. refuel/energy transfer mutating state.fuel)
+                //    MUST still be captured and committed cleanly by authority.capture(entity)!
+                authority.project(playerEntity);
+                const liveState = playerEntity.components.get(PlayerStateComponent)!;
+                const revBeforeTransfer = authority.balance.revision;
+                liveState.fuel = 250;
+                authority.capture(playerEntity);
+                expect(authority.balance.fuel).toBe(250);
+                expect(authority.publishedFuel).toBe(250);
+                expect(authority.balance.revision).toBe(revBeforeTransfer + 1);
+                expect(liveState.fuel).toBe(250);
+                expect(liveState.combatResources?.fuel).toBe(250);
             } finally {
                 await store.flush();
                 await fs.rm(tmpDir, { recursive: true, force: true });

@@ -107,7 +107,7 @@ export const VellosFuelRegenSystem = new System({
         let prevSync = fuelRegenSyncByEntity.get(entity);
         if (!prevSync) {
             prevSync = {
-                lastSyncFuel: playerState.combatResources?.fuel ?? playerState.fuel ?? currentFuel,
+                lastSyncFuel: activeAuthority.publishedFuel,
                 lastSyncAt: time.time,
             };
             fuelRegenSyncByEntity.set(entity, prevSync);
@@ -122,14 +122,14 @@ export const VellosFuelRegenSystem = new System({
 
         const published = activeAuthority.regenFuel(nextFuel, shouldPublish);
         if (published) {
-            playerState.fuel = activeAuthority.balance.fuel;
+            playerState.fuel = activeAuthority.publishedFuel;
             if (playerState.combatResources) {
-                playerState.combatResources.fuel = activeAuthority.balance.fuel;
+                playerState.combatResources.fuel = activeAuthority.publishedFuel;
                 if (activeAuthority.balance.fuelRevision !== undefined) {
                     playerState.combatResources.fuelRevision = activeAuthority.balance.fuelRevision;
                 }
             }
-            prevSync.lastSyncFuel = activeAuthority.balance.fuel;
+            prevSync.lastSyncFuel = activeAuthority.publishedFuel;
             prevSync.lastSyncAt = time.time;
         }
     },

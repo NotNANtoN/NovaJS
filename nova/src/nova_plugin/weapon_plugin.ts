@@ -984,8 +984,8 @@ export const ServerFireIntentSystem = new System({
                         && payment.copies.has(context.copy),
                     );
                     if (entity.components.has(CombatAuthorityComponent)
-                        && !prepaidBurstCopy
-                        && !canPay(entity, weapon.data.ammoType)) {
+                        && (!canPay(entity, 'unlimited')
+                            || (!prepaidBurstCopy && !canPay(entity, weapon.data.ammoType)))) {
                         unableToPay = true;
                     }
                     return false;

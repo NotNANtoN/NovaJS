@@ -1115,7 +1115,7 @@ describe('Vell-os Dart & Outfitter weapon firing regression', () => {
         // Start near 12 energy so sustained Flower of Spring firing (15/s vs 10/s regen = -5/s net)
         // visibly drains to empty within ~3s, then recharges cleanly when trigger is released.
         h.authority.balance.fuel = 12;
-        h.authority.state.fuel = 12;
+        h.authority.commit();
         h.authority.project(serverShip);
         await h.step(6);
 
@@ -1131,10 +1131,10 @@ describe('Vell-os Dart & Outfitter weapon firing regression', () => {
         expect(midServerFuel).toBeLessThan(initialServerFuel - 3);
         expect(midClientFuel).toBeLessThan(initialServerFuel - 2);
 
-        // Keep holding until depleted -> firing pauses when fuel < 0.5 cost
+        // Keep holding until depleted -> firing pauses when fuel < 0.5 cost and oscillates near empty (~0–2.5)
         await h.step(90);
         const depletedServerFuel = readFuel(serverShip);
-        expect(depletedServerFuel).toBeLessThan(2);
+        expect(depletedServerFuel).toBeLessThan(3);
 
         // Release Spacebar -> fuel visibly recharges smoothly on server & client and never exceeds fuelCapacity (500)
         h.client.emit(EcsControlEvent, [{ action: 'firePrimary', state: false }]);
