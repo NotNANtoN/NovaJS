@@ -744,6 +744,27 @@ describe('weapon cost authority', () => {
             });
         }
 
+        it(`preserves prepaid oneAmmoPerBurst shots across a transient failure at zero remaining balance (energy=${energy})`, () => {
+            const test = setup({ owner: 'client', ammo: 1, fuel: 5, energy, burst: true });
+            // Enqueue both shots of the 2-shot burst up front
+            test.send(1, 2);
+            // Shot 1 fires and pays for the full burst, dropping remaining ammo/fuel to 0
+            test.world.step();
+            expect(test.shots.length).toBe(1);
+            expect(energy ? test.fuel() : test.ammo()).toBe(0);
+
+            // Transient failure (e.g. blind spot / failed creation) on prepaid shot 2 at 0 remaining balance
+            test.block(true);
+            test.advance(500);
+            expect(test.shots.length).toBe(1);
+
+            // Once the transient condition clears, prepaid shot 2 MUST still fire cleanly without extra debit!
+            test.block(false);
+            test.advance(50);
+            expect(test.shots.length).toBe(2);
+            expect(test.combat!.persist).toHaveBeenCalledTimes(1);
+        });
+
         for (const simultaneous of [false, true]) {
             it(`reserves one cost per copy up front, not per projectile (energy=${energy}, simultaneous=${simultaneous})`, () => {
                 const test = setup({ owner: 'client', ammo: 2, fuel: 10,

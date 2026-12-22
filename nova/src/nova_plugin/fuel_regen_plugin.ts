@@ -1,55 +1,49 @@
 import { GetEntity } from 'nova_ecs/arg_types';
+import { Entity } from 'nova_ecs/entity';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { System } from 'nova_ecs/system';
 import { CombatAuthorityComponent } from './combat_resources';
+import {
+    effectiveFuelCapacity,
+    isVellosHullId,
+    shouldHideArmorBar,
+    VELLOS_FUEL_REGEN_PER_SEC,
+} from './fuel';
 import { PlatformPlugin, PlatformResource } from './platform_plugin';
 import { PlayerStateComponent } from './player_state';
 import { ShipComponent, ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
 
-import { ShipData } from 'novadatainterface/ShipData';
-import { Stat } from './stat';
-
-export const VELLOS_FUEL_REGEN_PER_SEC: Readonly<Record<string, number>> = {
-    'nova:173': 10,
-    'nova:381': 10,
-    'nova:174': 20,
-    'nova:382': 20,
-    'nova:175': 42,
-    'nova:383': 42,
+export {
+    effectiveFuelCapacity,
+    isVellosHullId,
+    shouldHideArmorBar,
+    VELLOS_FUEL_REGEN_PER_SEC,
 };
 
-export function isVellosHullId(shipId: string | undefined): boolean {
-    return shipId !== undefined
-        && Object.prototype.hasOwnProperty.call(VELLOS_FUEL_REGEN_PER_SEC, shipId);
+/** Minimum regenerated fuel delta before publishing an ECS PlayerState update. */
+export const FUEL_REGEN_SYNC_MIN_DELTA = 4;
+/** Maximum interval between replicated fuel regen updates while recharging. */
+export const FUEL_REGEN_SYNC_INTERVAL_MS = 200;
+
+interface FuelRegenSyncState {
+    lastSyncFuel: number;
+    lastSyncAt: number;
 }
 
-/**
- * Retail EV Nova Vell-os ships are pure psychic shield constructs with 0 or 1
- * armor (1 HP only so the engine does not instant-kill on spawn). Hide the HUD
- * armor bar for armorless / unarmored Vell-os hulls unless armor-adding outfits
- * raise `armor.max` above 1.
- */
-export function shouldHideArmorBar(
-    shipData: Pick<ShipData, 'id' | 'physics'> | undefined,
-    armor: Pick<Stat, 'max'> | undefined,
-): boolean {
-    if (armor !== undefined && armor.max <= 1) {
-        return true;
-    }
-    return isVellosHullId(shipData?.id)
-        && (shipData?.physics.armor ?? 0) <= 1
-        && (armor === undefined || armor.max <= 1);
-}
+const fuelRegenSyncByEntity = new WeakMap<Entity, FuelRegenSyncState>();
 
 /**
  * Server-authoritatively regenerates jump/weapon energy (`playerState.fuel`)
  * for Vell-os psychic ships and ships with positive `energyRecharge` so
  * fuel-powered psychic beams and hyperspace jumps work continuously in flight
- * across both Story Co-op and Galactic Conquest. Server-authored
- * `PlayerStateComponent` deltas replicate the updated fuel back to the owning
- * client.
+ * across both Story Co-op and Galactic Conquest.
+ *
+ * `CombatAuthority.balance.fuel` updates continuously every tick for exact
+ * `canPay` checks, while `PlayerStateComponent` writes are throttled
+ * (`>= 4` fuel units, `>= 200ms`, or reaching full tank) and tracked via
+ * `fuelRevision` without ever incrementing transactional `balance.revision`.
  */
 export const VellosFuelRegenSystem = new System({
     name: 'VellosFuelRegen',
@@ -64,6 +58,10 @@ export const VellosFuelRegenSystem = new System({
     ] as const,
     step(playerState, ship, shipData, shipPhysics, time, platform, entity) {
         if (platform !== 'node') {
+            return;
+        }
+        const authority = entity.components.get(CombatAuthorityComponent);
+        if (authority?.landed) {
             return;
         }
         const vellosRegen = VELLOS_FUEL_REGEN_PER_SEC[ship.id];
@@ -82,16 +80,13 @@ export const VellosFuelRegenSystem = new System({
         if (regenPerSec <= 0) {
             return;
         }
-        const capacityFromShip = Math.max(
-            shipData?.fuelCapacity ?? 0,
-            shipPhysics?.energy ?? 0,
-        );
-        const maxFuel = capacityFromShip > 0
-            ? capacityFromShip
-            : (vellosRegen !== undefined ? 500 : 0);
-        const authority = entity.components.get(CombatAuthorityComponent);
-        const currentFuel = (authority && !authority.retired)
-            ? authority.balance.fuel
+        const maxFuel = effectiveFuelCapacity(shipData, shipPhysics, ship.id);
+        if (maxFuel <= 0) {
+            return;
+        }
+        const activeAuthority = authority && !authority.retired ? authority : undefined;
+        const currentFuel = activeAuthority
+            ? activeAuthority.balance.fuel
             : (playerState.combatResources?.fuel ?? playerState.fuel ?? 0);
         if (currentFuel >= maxFuel) {
             return;
@@ -100,15 +95,42 @@ export const VellosFuelRegenSystem = new System({
             maxFuel,
             currentFuel + regenPerSec * (time.delta_s || 0.016),
         );
-        playerState.fuel = nextFuel;
-        if (authority && !authority.retired) {
-            authority.regenFuel(nextFuel, nextFuel >= maxFuel);
+
+        if (!activeAuthority) {
+            playerState.fuel = nextFuel;
             if (playerState.combatResources) {
-                playerState.combatResources.revision = authority.balance.revision;
-                playerState.combatResources.fuel = authority.balance.fuel;
+                playerState.combatResources.fuel = nextFuel;
             }
-        } else if (playerState.combatResources) {
-            playerState.combatResources.fuel = nextFuel;
+            return;
+        }
+
+        let prevSync = fuelRegenSyncByEntity.get(entity);
+        if (!prevSync) {
+            prevSync = {
+                lastSyncFuel: playerState.combatResources?.fuel ?? playerState.fuel ?? currentFuel,
+                lastSyncAt: time.time,
+            };
+            fuelRegenSyncByEntity.set(entity, prevSync);
+        } else if (currentFuel < prevSync.lastSyncFuel) {
+            prevSync.lastSyncFuel = currentFuel;
+        }
+        const hitMax = nextFuel >= maxFuel;
+        const gainedEnough = (nextFuel - prevSync.lastSyncFuel) >= FUEL_REGEN_SYNC_MIN_DELTA;
+        const intervalElapsed = time.time < prevSync.lastSyncAt
+            || (time.time - prevSync.lastSyncAt) >= FUEL_REGEN_SYNC_INTERVAL_MS;
+        const shouldPublish = hitMax || gainedEnough || intervalElapsed;
+
+        const published = activeAuthority.regenFuel(nextFuel, shouldPublish);
+        if (published) {
+            playerState.fuel = activeAuthority.balance.fuel;
+            if (playerState.combatResources) {
+                playerState.combatResources.fuel = activeAuthority.balance.fuel;
+                if (activeAuthority.balance.fuelRevision !== undefined) {
+                    playerState.combatResources.fuelRevision = activeAuthority.balance.fuelRevision;
+                }
+            }
+            prevSync.lastSyncFuel = activeAuthority.balance.fuel;
+            prevSync.lastSyncAt = time.time;
         }
     },
 });

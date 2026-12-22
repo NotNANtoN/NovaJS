@@ -108,6 +108,16 @@ describe('target health row', () => {
             percent: '80%',
         });
     });
+
+    it('guards non-finite or hidden armor values on pure-shield targets like Vell-os hulls', () => {
+        expect(statusBarTargetHealth(false, 0, NaN)).toEqual({});
+        expect(statusBarTargetHealth(false, NaN, undefined)).toEqual({});
+        expect(statusBarTargetHealth(false, 0, undefined)).toEqual({});
+        expect(statusBarTargetHealth(false, 62, undefined)).toEqual({
+            label: 'Shield:',
+            percent: '62%',
+        });
+    });
 });
 
 describe('boardingOutcomeText', () => {

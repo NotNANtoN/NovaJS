@@ -169,6 +169,54 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
         expect(replacementGlint.destroyed).toBeTrue();
     });
 
+    it('hides late async retail sprites attached to graphic.container after tick 1 while keeping the 3D sprite visible', () => {
+        const world = new World('ore-display-late-sprite-test');
+        world.addPlugin(TimePlugin);
+        world.addPlugin(OreDisplayPlugin);
+
+        const time = world.resources.get(TimeResource)!;
+        time.time = 500;
+
+        // Tick 1: AnimationGraphic exists before async retail sprites finish loading
+        const container = new PIXI.Container();
+        const sprites = new Map<string, { pixiSprite: PIXI.Sprite }>();
+        const graphic = {
+            container,
+            sprites,
+            managed: { disposed: false },
+            built: false,
+        } as unknown as AnimationGraphic;
+
+        const oreEntity = new Entity('ore-late')
+            .addComponent(OreComponent, {
+                asteroidId: 'nova:140',
+                commodity: 'Rare Crystals',
+                tons: 2,
+                spin: 0.3,
+                rarity: 'rare',
+            })
+            .addComponent(AnimationGraphicComponent, graphic);
+        world.entities.set('ore-late', oreEntity);
+
+        world.step();
+        const body = container.children.find(c => c.label.includes('crystal_cluster'))!;
+        expect(body).toBeDefined();
+        expect(body.visible).toBeTrue();
+
+        // Tick 2: async retail asteroid sprite arrives late into container & sprites map
+        const lateRetailSprite = new PIXI.Sprite();
+        lateRetailSprite.label = 'LateAsyncRetailAsteroid';
+        lateRetailSprite.visible = true;
+        container.addChild(lateRetailSprite);
+        sprites.set('baseImage', { pixiSprite: lateRetailSprite });
+
+        time.time = 600;
+        world.step();
+
+        expect(lateRetailSprite.visible).toBeFalse();
+        expect(body.visible).toBeTrue();
+    });
+
     it('hides the PlanetaryHarvestDisplayPlugin prompt HUD immediately when the player ship is removed on landing', () => {
         const world = new World('harvest-hud-test');
         const stage = new PIXI.Container();

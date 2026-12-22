@@ -344,6 +344,7 @@ export interface ConquestDockedBotState {
     nextMode: ConquestBotMode;
     preferredJumpSystem?: string;
     botState: ConquestBotState;
+    memoryByPilotKey?: Map<string, import('./conquest_config').BotPilotMemory>;
 }
 
 export interface ConquestRosterBot {

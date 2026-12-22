@@ -338,6 +338,7 @@ export const IncomingMissileWarningSystem = new System({
         const warned = state.warned;
         if (projectiles.length === 0) {
             if (warned.size > 0) warned.clear();
+            state.lastWaveWarnAt = -Infinity;
             state.wavePingCount = 0;
             state.lastPingAt = -Infinity;
             return;
@@ -359,6 +360,9 @@ export const IncomingMissileWarningSystem = new System({
 
         const player = players[0];
         if (!player) {
+            state.lastWaveWarnAt = -Infinity;
+            state.wavePingCount = 0;
+            state.lastPingAt = -Infinity;
             return;
         }
         const [playerUuid, _player, playerMovement] = player;
@@ -388,6 +392,7 @@ export const IncomingMissileWarningSystem = new System({
         }
 
         if (!hasInbound) {
+            state.lastWaveWarnAt = -Infinity;
             state.wavePingCount = 0;
             state.lastPingAt = -Infinity;
             return;

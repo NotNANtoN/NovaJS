@@ -29,7 +29,7 @@ import {
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { AsteroidComponent, AsteroidDataComponent } from "../nova_plugin/asteroid_plugin";
 import { ShipDataComponent, ShipPhysicsComponent } from "../nova_plugin/ship_plugin";
-import { shouldHideArmorBar } from "../nova_plugin/fuel_regen_plugin";
+import { effectiveFuelCapacity, shouldHideArmorBar } from "../nova_plugin/fuel_regen_plugin";
 import {
     PlayerState,
     PlayerStateComponent,
@@ -751,7 +751,7 @@ class StatusBar {
         const playerState = ship.components.get(PlayerStateComponent);
         const shipData = ship.components.get(ShipDataComponent);
         const shipPhysics = ship.components.get(ShipPhysicsComponent);
-        const capacity = Math.max(shipData?.fuelCapacity ?? 0, shipPhysics?.energy ?? 0);
+        const capacity = effectiveFuelCapacity(shipData, shipPhysics);
         const currentFuel = playerState ? (playerState.combatResources?.fuel ?? playerState.fuel ?? 0) : 0;
         const resolvedArmor = armor ?? new Stat({ current: 1, max: 1, recharge: 0 });
         const hideArmor = shouldHideArmorBar(shipData, armor);
@@ -877,7 +877,7 @@ const DrawStatusBarStats = new System({
         Optional(PlayerStateComponent), Optional(ShipDataComponent),
         Optional(ShipPhysicsComponent), PlayerShipSelector] as const,
     step(statusBar, shield, armor, playerState, shipData, shipPhysics) {
-        const capacity = Math.max(shipData?.fuelCapacity ?? 0, shipPhysics?.energy ?? 0);
+        const capacity = effectiveFuelCapacity(shipData, shipPhysics);
         const currentFuel = playerState ? (playerState.combatResources?.fuel ?? playerState.fuel ?? 0) : 0;
         const hideArmor = shouldHideArmorBar(shipData, armor);
         statusBar.drawStats(
@@ -957,11 +957,15 @@ const DrawStatusBarTarget = new System({
                             ? `${conquestBot.callsign} • T${conquestBot.tier + 1} ${(conquestBot.personality ?? 'raider').toUpperCase()}`
                             : `${conquestBot.callsign} • Tier ${conquestBot.tier + 1}`)
                         : shipData.subtitle;
+                const targetShieldPercent = shield && shield.max > 0 ? shield.percent : undefined;
+                const targetArmorPercent = (!armor || armor.max <= 0 || shouldHideArmorBar(shipData, armor))
+                    ? undefined
+                    : armor.percent;
                 statusBar.drawTarget(
                     targetLabel(
                         shipData.name, subtitle, governmentData, isPlayer),
-                    shield?.percent,
-                    armor?.percent,
+                    targetShieldPercent,
+                    targetArmorPercent,
                     shipData.targetPict,
                     shipGraphic,
                     disabled,

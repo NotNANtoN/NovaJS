@@ -460,6 +460,9 @@ export const CONQUEST_BOT_MEMORY_TTL_MS = 45_000;
 export const CONQUEST_BOT_GRUDGE_ATTACK_TTL_MS = 45_000;
 export const CONQUEST_BOT_GRUDGE_ENGAGE_TTL_MS = 35_000;
 export const CONQUEST_BOT_MEMORY_REENGAGE_RADIUS = 1_200;
+export const CONQUEST_ORE_HOSTILE_GUARD_RADIUS = 420;
+export const CONQUEST_ORE_CHASE_TIMEOUT_MS = 4_000;
+export const CONQUEST_ORE_ABANDON_COOLDOWN_MS = 6_000;
 
 export interface BotPilotMemory {
     lastSeenX: number;
@@ -474,8 +477,8 @@ export interface BotPilotMemory {
 /**
  * Non-replicated server-only AI runtime state for Conquest/FFA bots (recent
  * incoming damage telemetry, compact pilot memory, active planet/jump
- * commitments, jump backoff). Kept off `ConquestBotComponent` so high-frequency
- * server AI mutations never serialize over WebSockets.
+ * commitments, ore chase timeout, jump backoff). Kept off `ConquestBotComponent`
+ * so high-frequency server AI mutations never serialize over WebSockets.
  */
 export interface ConquestBotBrain {
     harvestPlanetId?: string;
@@ -494,6 +497,10 @@ export interface ConquestBotBrain {
     lastAttackerRating?: number;
     lastAttackerAt?: number;
     memoryByPilotKey?: Map<string, BotPilotMemory>;
+    oreChaseUuid?: string;
+    oreChaseStartedAt?: number;
+    ignoredOreUuid?: string;
+    ignoredOreUntil?: number;
 }
 
 export const ConquestBotBrainComponent =
@@ -509,21 +516,6 @@ export function getOrCreateConquestBotBrain(entity: Entity): ConquestBotBrain {
     return brain;
 }
 
-export function resolvePilotKeyFromParts(
-    botId: string | undefined,
-    playerState: Pick<PlayerState, 'pilotName'> | undefined,
-    uuid: string,
-): string {
-    if (botId) {
-        return botId;
-    }
-    if (playerState) {
-        const trimmed = playerState.pilotName?.trim();
-        return `player:${trimmed || uuid}`;
-    }
-    return uuid;
-}
-
 export function pruneBotPilotMemory(brain: ConquestBotBrain, nowMs: number): void {
     const map = brain.memoryByPilotKey;
     if (!map || map.size === 0) {
@@ -537,6 +529,29 @@ export function pruneBotPilotMemory(brain: ConquestBotBrain, nowMs: number): voi
             map.delete(key);
         }
     }
+}
+
+export function cloneActiveBotPilotMemory(
+    memory: ReadonlyMap<string, BotPilotMemory> | undefined,
+    nowMs: number,
+): Map<string, BotPilotMemory> | undefined {
+    if (!memory || memory.size === 0) {
+        return undefined;
+    }
+    let cloned: Map<string, BotPilotMemory> | undefined;
+    for (const [key, entry] of memory) {
+        const clockRewound = nowMs < entry.lastSeenAt;
+        const staleSeen = (nowMs - entry.lastSeenAt) > CONQUEST_BOT_MEMORY_TTL_MS;
+        const grudgeExpired = nowMs >= entry.grudgeUntil;
+        if (clockRewound || (staleSeen && grudgeExpired)) {
+            continue;
+        }
+        if (!cloned) {
+            cloned = new Map();
+        }
+        cloned.set(key, { ...entry });
+    }
+    return cloned;
 }
 
 export function upsertBotPilotMemory(

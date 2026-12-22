@@ -32,7 +32,6 @@ import {
     personalityThreatKeepoutDist,
     playerConquestFaction,
     pruneBotPilotMemory,
-    resolvePilotKeyFromParts,
     scoreEnemyTargetUtility,
     ShipCombatProfile,
     upsertBotPilotMemory,
@@ -43,6 +42,8 @@ import {
     ConquestRuntimeState,
     ConquestShipsRows,
     ConquestSystemPlanet,
+    resolvePilotKeyFromParts,
+    StablePilotStoreLookup,
     wrappedDelta,
 } from './runtime';
 
@@ -135,6 +136,7 @@ export function buildTacticalShipSummaries(
     nowMs = 0,
     gameData?: GameDataInterface,
     runtime?: ConquestRuntimeState,
+    playerStore?: StablePilotStoreLookup,
 ): void {
     if (runtime) {
         runtime.shipCombatRatingByUuid.clear();
@@ -211,7 +213,14 @@ export function buildTacticalShipSummaries(
             ? playerConquestFaction(candidatePlayer!, candidateShip?.id)
             : undefined;
         const candRogue = isBotRogue(candidateBot, nowMs);
-        const pilotKey = resolvePilotKeyFromParts(candidateBot?.botId, candidatePlayer, candidateUuid);
+        const candidateOwner = row[3]?.owner;
+        const pilotKey = resolvePilotKeyFromParts(
+            candidateBot?.botId,
+            Boolean(candidatePlayer),
+            candidateOwner,
+            candidateUuid,
+            playerStore,
+        );
 
         let entry = tacticalShipScratch[count];
         if (!entry) {
@@ -495,7 +504,7 @@ export function assessLocalForceBalanceInto(
         const hasRememberedAttackGrudge = Boolean(
             existingMem
             && existingMem.grudgeUntil > nowMs
-            && existingMem.attackedMeAt > 0,
+            && Number.isFinite(existingMem.attackedMeAt),
         );
 
         let isEnemy = false;
@@ -583,8 +592,11 @@ export function assessLocalForceBalanceInto(
         // peripheral contact behind the bot does not falsely appear "recently remembered".
         const prevLastSeenAt = existingMem?.lastSeenAt ?? -Infinity;
         const prevAttackedMeAt = existingMem?.attackedMeAt ?? -Infinity;
-        const recentlyRemembered = (prevAttackedMeAt > 0 && nowMs >= prevAttackedMeAt && (nowMs - prevAttackedMeAt) <= 12_000)
-            || (prevLastSeenAt > 0 && nowMs >= prevLastSeenAt && (nowMs - prevLastSeenAt) <= 12_000);
+        const recentlyRemembered = (
+            Number.isFinite(prevAttackedMeAt) && nowMs >= prevAttackedMeAt && (nowMs - prevAttackedMeAt) <= 12_000
+        ) || (
+            Number.isFinite(prevLastSeenAt) && nowMs >= prevLastSeenAt && (nowMs - prevLastSeenAt) <= 12_000
+        );
 
         const inSensoryArcOrClose = cosForwardAngle === undefined
             || cosForwardAngle >= -0.25
@@ -612,7 +624,7 @@ export function assessLocalForceBalanceInto(
 
         const rememberedDangerousAttacker = Boolean(
             mem
-            && mem.attackedMeAt > 0
+            && Number.isFinite(mem.attackedMeAt)
             && nowMs >= mem.attackedMeAt
             && (nowMs - mem.attackedMeAt) <= 35_000
             && mem.lastCombatRating > selfRating * 1.15,

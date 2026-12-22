@@ -210,11 +210,18 @@ describe('browser sound effects', () => {
         IncomingMissileWarningSystem.step([m1, m2, m3, m4] as never, players as never, state, emit, undefined, { time: 13_000, delta_ms: 16, delta_s: 0.016, frame: 8 });
         expect(sounds.length).toBe(3);
 
-        // Salvo clears, then a genuinely new missile wave arrives -> emits 1 fresh warning
+        // Salvo clears, then a genuinely new missile wave arrives within 1.8s -> emits 1 fresh warning immediately
         IncomingMissileWarningSystem.step([] as never, players as never, state, emit, undefined, { time: 13_500, delta_ms: 16, delta_s: 0.016, frame: 9 });
         const m5 = makeMissile('m5', 600);
         IncomingMissileWarningSystem.step([m5] as never, players as never, state, emit, undefined, { time: 14_000, delta_ms: 16, delta_s: 0.016, frame: 10 });
         expect(sounds.length).toBe(4);
+
+        // Even if the second salvo clears right away and a third salvo fires 400ms later (< 1800ms),
+        // resetting lastWaveWarnAt on clear guarantees the new salvo is never suppressed!
+        IncomingMissileWarningSystem.step([] as never, players as never, state, emit, undefined, { time: 14_200, delta_ms: 16, delta_s: 0.016, frame: 11 });
+        const m6 = makeMissile('m6', 580);
+        IncomingMissileWarningSystem.step([m6] as never, players as never, state, emit, undefined, { time: 14_400, delta_ms: 16, delta_s: 0.016, frame: 12 });
+        expect(sounds.length).toBe(5);
     });
 
     it('does not warn for a guided projectile moving away from the player', () => {

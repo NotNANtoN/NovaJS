@@ -1214,31 +1214,32 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
 
         // Human player in a weaker Tier 0 Shuttle who shoots the bot, then lands!
         const shuttleData = sim.gameData.data.Ship.getCached('nova:128')!;
-        const makePlayerEntity = (x: number, y: number) => {
+        const makePlayerEntity = (x: number, y: number, owner: string, pilotName = 'Captain') => {
             const pState = createInitialPlayerState();
             pState.gameMode = 'ffa';
-            pState.pilotName = 'Cmdr. Nova';
+            pState.pilotName = pilotName;
             pState.shipId = 'nova:128';
             const ent = makeShip(shuttleData);
             ent.components.set(PlayerStateComponent, pState);
-            ent.components.set(MultiplayerData, { owner: 'peer-nova' });
+            ent.components.set(MultiplayerData, { owner });
             const mov = ent.components.get(MovementStateComponent)!;
             mov.position = new Position(x, y);
             return ent;
         };
 
-        const playerBeforeLand = makePlayerEntity(0, -400);
+        const playerBeforeLand = makePlayerEntity(0, -400, 'peer-nova', 'Captain');
         solWorld.entities.set('player-session-1', playerBeforeLand);
         await sim.flushAsync();
 
-        // Player lands a shot on the bot -> bot records grudge for 'player:Cmdr. Nova'
+        // Player lands a shot on the bot -> bot records grudge keyed by stable unique ID, NOT pilotName!
         solWorld.emitNow(
             AppliedDamageEvent,
             { shield: 10, armor: 0, damager: 'player-session-1', fromExplosion: false },
             ['grudge-bot'],
         );
         const brain = bot.components.get(ConquestBotBrainComponent)!;
-        expect(brain.memoryByPilotKey?.has('player:Cmdr. Nova')).toBeTrue();
+        expect(brain.memoryByPilotKey?.has('player:peer-nova')).toBeTrue();
+        expect(brain.memoryByPilotKey?.has('player:Captain')).toBeFalse();
 
         // Player lands on Earth (entity disappears from world) -> bot switches to other tasks (harvest/gather)
         solWorld.entities.delete('player-session-1');
@@ -1248,9 +1249,19 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         }
         expect(bot.components.get(ConquestBotComponent)!.mode).not.toBe('attack');
 
-        // Player undocks 8s later with a BRAND-NEW entity UUID at ~850u away (> upgrader's normal 600u sight, <= 1200u grudge radius!)
+        // A DIFFERENT innocent player ALSO named "Captain" at 850u (> upgrader's 600u normal sight)
+        // MUST NOT inherit the grudge recorded against 'peer-nova'!
         const botPos = bot.components.get(MovementStateComponent)!.position;
-        const playerAfterUndock = makePlayerEntity(botPos.x, botPos.y - 850);
+        const innocentSameName = makePlayerEntity(botPos.x, botPos.y - 850, 'peer-innocent', 'Captain');
+        solWorld.entities.set('player-innocent', innocentSameName);
+        await sim.flushAsync();
+        await sim.step(6);
+        expect(bot.components.get(TargetComponent)?.target).not.toBe('player-innocent');
+        solWorld.entities.delete('player-innocent');
+
+        // Original offender undocks with a BRAND-NEW entity UUID at ~850u away -> bot recognizes 'peer-nova' and re-engages!
+        const botPosAfter = bot.components.get(MovementStateComponent)!.position;
+        const playerAfterUndock = makePlayerEntity(botPosAfter.x, botPosAfter.y - 850, 'peer-nova', 'Captain');
         solWorld.entities.set('player-session-2-fresh-uuid', playerAfterUndock);
         await sim.flushAsync();
 
@@ -1265,6 +1276,92 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
             }
         }
         expect(reengagedFreshPlayer).toBeTrue();
+    });
+
+    it('preserves active pilot memory across bot docking and undocking', async () => {
+        const sim = await createHeadlessConquestSim({
+            ruleset: 'ffa',
+            initialAsteroidsPerSystem: 0,
+            disableAutoAsteroids: true,
+        });
+        freezeRosterSpawns(sim.matchController);
+
+        const solWorld = sim.getWorld(CONQUEST_SOL_SYSTEM);
+        const solBudget = solWorld.resources.get(EntityBudgetResource)!;
+        for (const [id, ent] of [...solWorld.entities]) {
+            if (ent.components.has(ConquestBotComponent)) {
+                solWorld.entities.delete(id);
+            }
+        }
+
+        const earth = SIM_PLANETS.solEarth;
+        const rosterBot = [...sim.matchController.rosterValues()][0]!;
+        const botState: ConquestBotState = {
+            botId: rosterBot.botId,
+            callsign: rosterBot.callsign,
+            archetype: 'gunship',
+            personality: 'upgrader',
+            mode: 'haul',
+            factionGovt: rosterBot.factionGovt,
+            homeSystem: CONQUEST_SOL_SYSTEM,
+            tier: 1,
+            gatheredCredits: 60_000,
+            lastModeSwitchAt: sim.nowMs,
+            upgradePending: true,
+        };
+        const bot = spawnConquestBotEntity(
+            sim.gameData,
+            solBudget,
+            botState,
+            new Position(earth.pos[0] + 40, earth.pos[1]),
+            new Angle(0),
+            new Vector(0, 0),
+        )!;
+        const brain = bot.components.get(ConquestBotBrainComponent)!;
+        brain.memoryByPilotKey = new Map([
+            ['player:remembered-rival', {
+                lastSeenX: 100,
+                lastSeenY: -200,
+                lastSeenAt: sim.nowMs,
+                cameFromAngle: 0,
+                lastCombatRating: 120,
+                grudgeUntil: sim.nowMs + 45_000,
+                attackedMeAt: sim.nowMs,
+            }],
+            ['player:expired-rival', {
+                lastSeenX: 0,
+                lastSeenY: 0,
+                lastSeenAt: sim.nowMs - 90_000,
+                cameFromAngle: 0,
+                lastCombatRating: 80,
+                grudgeUntil: sim.nowMs - 45_000,
+                attackedMeAt: sim.nowMs - 90_000,
+            }],
+        ]);
+        solWorld.entities.set('dock-mem-bot', bot);
+        sim.matchController.markBotSpawned(rosterBot.botId, CONQUEST_SOL_SYSTEM, 'dock-mem-bot', 'nova:128');
+        await sim.flushAsync();
+
+        // Advance through 800ms landing descent so bot docks off-map
+        for (let i = 0; i < 20 && solWorld.entities.has('dock-mem-bot'); i++) {
+            await sim.step(1);
+        }
+        expect(rosterBot.docked).toBeDefined();
+        expect(rosterBot.docked?.memoryByPilotKey?.has('player:remembered-rival')).toBeTrue();
+        expect(rosterBot.docked?.memoryByPilotKey?.has('player:expired-rival')).toBeFalse();
+
+        // Advance until bot undocks -> relaunched entity MUST still remember the active rival!
+        let relaunched: import('nova_ecs/entity').Entity | undefined;
+        for (let i = 0; i < 120; i++) {
+            await sim.step(1);
+            if (!rosterBot.docked && rosterBot.entityUuid) {
+                relaunched = solWorld.entities.get(rosterBot.entityUuid);
+                if (relaunched) break;
+            }
+        }
+        expect(relaunched).toBeDefined();
+        const relaunchedBrain = relaunched!.components.get(ConquestBotBrainComponent)!;
+        expect(relaunchedBrain.memoryByPilotKey?.has('player:remembered-rival')).toBeTrue();
     });
 
     it('focuses on immediate forward-arc contacts over equidistant unseen contacts directly behind the nose', async () => {
@@ -1357,7 +1454,7 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         expect(hunter.components.get(TargetComponent)?.target).toBe('prey-front');
     });
 
-    it('prioritizes high-value rare/jackpot drops over closer common ore in gather mode and opportunistically swoops for valuable loot while harvesting', async () => {
+    it('prioritizes high-value rare/jackpot drops over closer common ore, filters sub-ton/guarded ore, abandons stuck chases, and never drops active combat lock within 900u', async () => {
         const { makeOre, OreComponent } = await import('./asteroid_plugin');
         const { findBestValuableOre } = await import('./conquest/tactical_ai');
 
@@ -1376,14 +1473,18 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
             }
         }
 
-        // 1. Direct priority check: jackpot Salvage Core at 420u ahead MUST beat closer common Water Ice at 160u
-        const commonIce = makeOre('nova:140', 'Water Ice', 2, new Position(0, -160), new Vector(0, 0), 0, 'common');
+        // 1. Direct priority check: jackpot Salvage Core at 420u ahead beats closer common Water Ice at 160u;
+        //    sub-ton (< 1 ton) ore is rejected cleanly!
+        const commonIce = makeOre('nova:140', 'Water Ice', 2, new Position(0, 160), new Vector(0, 0), 0, 'common');
+        const subTonJackpot = makeOre('nova:140', 'Salvage Core', 0.4, new Position(0, -120), new Vector(0, 0), 0, 'jackpot');
         const jackpotCore = makeOre('nova:140', 'Salvage Core', 2, new Position(0, -420), new Vector(0, 0), 0, 'jackpot');
         solWorld.entities.set('ore-common', commonIce);
+        solWorld.entities.set('ore-subton', subTonJackpot);
         solWorld.entities.set('ore-jackpot', jackpotCore);
 
         const oreRows = [
             ['ore-common', commonIce.components.get(OreComponent)!, commonIce.components.get(MovementStateComponent)!] as const,
+            ['ore-subton', subTonJackpot.components.get(OreComponent)!, subTonJackpot.components.get(MovementStateComponent)!] as const,
             ['ore-jackpot', jackpotCore.components.get(OreComponent)!, jackpotCore.components.get(MovementStateComponent)!] as const,
         ];
         const picked = findBestValuableOre({
@@ -1398,9 +1499,70 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         });
         expect(picked?.uuid).toBe('ore-jackpot');
 
-        // 2. End-to-end opportunistic scavenge in harvest mode: bot harvesting near Earth breaks off
-        //    to scoop a nearby Salvage Core (ignoring the common Water Ice in harvest mode!)
+        // 2. Hostile-guarded ore within 420u is skipped in favor of safe unguarded ore
+        const guardBot = spawnConquestBotEntity(
+            sim.gameData,
+            solBudget,
+            {
+                botId: 'ffa-guard',
+                callsign: 'Ore Guard',
+                archetype: 'gunship',
+                personality: 'guardian',
+                mode: 'gather',
+                factionGovt: AURORAN_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 2,
+                gatheredCredits: 0,
+                lastModeSwitchAt: sim.nowMs,
+                upgradePending: false,
+            },
+            new Position(0, -450),
+            new Angle(0),
+            new Vector(0, 0),
+        )!;
+        const guardRow = [
+            'guard-ship',
+            guardBot.components.get(MovementStateComponent)!,
+            { id: 'nova:128' },
+            undefined,
+            { id: AURORAN_GOVT },
+            undefined,
+            undefined,
+            guardBot.components.get(ConquestBotComponent),
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+        ] as unknown as import('./conquest/runtime').ConquestShipsRows[number];
+
+        const pickedWithGuard = findBestValuableOre({
+            ores: oreRows,
+            entities: solWorld.entities,
+            posX: 0,
+            posY: 0,
+            selfHeadingRad: 0,
+            nowMs: 10_000,
+            maxRadius: 750,
+            highValueOnly: false,
+            ships: [guardRow],
+            botUuid: 'self-bot',
+            botFaction: FEDERATION_GOVT,
+            isFfa: true,
+        });
+        // 'ore-jackpot' at (0,-420) is 30u from hostile 'guard-ship' at (0,-450) -> skipped;
+        // 'ore-common' at (0,+160) is 610u (> 420u) from 'guard-ship' -> safely selected!
+        expect(pickedWithGuard?.uuid).toBe('ore-common');
+
+        // 3. End-to-end opportunistic scavenge in harvest mode: bot harvesting near Earth breaks off
+        //    to scoop a nearby Salvage Core!
         solWorld.entities.delete('ore-common');
+        solWorld.entities.delete('ore-subton');
         solWorld.entities.delete('ore-jackpot');
 
         const harvester = spawnConquestBotEntity(
@@ -1449,5 +1611,120 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         }
         expect(scoopedJackpot).toBeTrue();
         expect(solWorld.entities.has('jackpot-drop')).toBeFalse();
+
+        // 4. Per-ore chase timeout (4s): an unreachable drifting ore is abandoned with a cooldown!
+        solWorld.entities.delete('harvester');
+        const chaser = spawnConquestBotEntity(
+            sim.gameData,
+            solBudget,
+            {
+                botId: 'ffa-6',
+                callsign: 'Timeout Tester',
+                archetype: 'interceptor',
+                personality: 'curious',
+                mode: 'gather',
+                factionGovt: FEDERATION_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 1,
+                gatheredCredits: 0,
+                lastModeSwitchAt: sim.nowMs,
+                upgradePending: false,
+            },
+            new Position(0, 0),
+            new Angle(0),
+            new Vector(0, 0),
+        )!;
+        const unreachableOre = makeOre(
+            'nova:140',
+            'Rare Crystals',
+            2,
+            new Position(0, -500),
+            new Vector(0, 0),
+            0,
+            'rare',
+        );
+        solWorld.entities.set('chaser', chaser);
+        solWorld.entities.set('unreachable-ore', unreachableOre);
+        await sim.flushAsync();
+
+        const chaserBrain = chaser.components.get(ConquestBotBrainComponent)!;
+        let abandoned = false;
+        // stepMs = 50ms -> 100 ticks = 5,000ms (> 4,000ms CONQUEST_ORE_CHASE_TIMEOUT_MS)
+        for (let tick = 0; tick < 100; tick++) {
+            // Keep pinning the ore 500u ahead of the bot so it can never be scooped
+            const chaserPos = chaser.components.get(MovementStateComponent)!.position;
+            unreachableOre.components.get(MovementStateComponent)!.position = new Position(
+                chaserPos.x,
+                chaserPos.y - 500,
+            );
+            await sim.step(1);
+            if (chaserBrain.ignoredOreUuid === 'unreachable-ore') {
+                abandoned = true;
+                break;
+            }
+        }
+        expect(abandoned).toBeTrue();
+
+        // 5. Attack-mode guard: a bot fighting a winnable enemy at 700u (<= 900u) MUST NOT drop
+        //    target lock to chase a nearby jackpot drop!
+        solWorld.entities.delete('chaser');
+        solWorld.entities.delete('unreachable-ore');
+        const fighter = spawnConquestBotEntity(
+            sim.gameData,
+            solBudget,
+            {
+                botId: 'ffa-7',
+                callsign: 'Focused Fighter',
+                archetype: 'striker',
+                personality: 'raider',
+                mode: 'attack',
+                factionGovt: FEDERATION_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 3,
+                gatheredCredits: 0,
+                lastModeSwitchAt: sim.nowMs,
+                upgradePending: false,
+            },
+            new Position(0, 0),
+            new Angle(0),
+            new Vector(0, 0),
+        )!;
+        const preyAt700 = spawnConquestBotEntity(
+            sim.gameData,
+            solBudget,
+            {
+                botId: 'ffa-8',
+                callsign: 'Active Prey',
+                archetype: 'interceptor',
+                personality: 'curious',
+                mode: 'gather',
+                factionGovt: AURORAN_GOVT,
+                homeSystem: CONQUEST_SOL_SYSTEM,
+                tier: 1,
+                gatheredCredits: 0,
+                lastModeSwitchAt: sim.nowMs,
+                upgradePending: false,
+            },
+            new Position(0, -700),
+            new Angle(0),
+            new Vector(0, 0),
+        )!;
+        const distractingJackpot = makeOre(
+            'nova:140',
+            'Salvage Core',
+            3,
+            new Position(250, 0),
+            new Vector(0, 0),
+            0,
+            'jackpot',
+        );
+        solWorld.entities.set('fighter', fighter);
+        solWorld.entities.set('prey-700', preyAt700);
+        solWorld.entities.set('distracting-jackpot', distractingJackpot);
+        await sim.flushAsync();
+
+        await sim.step(2);
+        expect(fighter.components.get(ConquestBotComponent)!.mode).toBe('attack');
+        expect(fighter.components.get(TargetComponent)?.target).toBe('prey-700');
     });
 });

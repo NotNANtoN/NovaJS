@@ -107,6 +107,7 @@ export const ConquestBotDamageTelemetrySystem = new System({
         SystemIdResource,
         Optional(GameDataResource),
         Optional(TimeResource),
+        Optional(PlayerStoreResource),
     ] as const,
     step(
         { shield: shieldDamage, armor: armorDamage, damager },
@@ -118,6 +119,7 @@ export const ConquestBotDamageTelemetrySystem = new System({
         systemId,
         gameData,
         time,
+        playerStore,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
@@ -166,7 +168,7 @@ export const ConquestBotDamageTelemetrySystem = new System({
 
         const attackerMov = attackerEnt.components.get(MovementStateComponent);
         const victimMov = victimEntity.components.get(MovementStateComponent);
-        const pilotKey = resolveShipPilotKey(attackerEnt, attackerUuid);
+        const pilotKey = resolveShipPilotKey(attackerEnt, attackerUuid, playerStore);
         const cameFromAngle = (attackerMov && victimMov)
             ? Math.atan2(
                 wrappedDelta(victimMov.position.x, attackerMov.position.x),

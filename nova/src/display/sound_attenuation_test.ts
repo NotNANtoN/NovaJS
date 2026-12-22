@@ -19,9 +19,11 @@ describe('sound_attenuation', () => {
         expect(distanceAttenuation(SOUND_FULL_VOLUME_RADIUS)).toBe(1);
     });
 
-    it('returns zero volume for distant sounds', () => {
+    it('returns zero volume for distant sounds and handles non-finite inputs cleanly', () => {
         expect(distanceAttenuation(SOUND_SILENCE_RADIUS)).toBe(0);
         expect(distanceAttenuation(SOUND_SILENCE_RADIUS + 1000)).toBe(0);
+        expect(distanceAttenuation(Infinity)).toBe(0);
+        expect(distanceAttenuation(NaN)).toBe(1);
     });
 
     it('follows the convex power falloff curve between full volume and silence', () => {

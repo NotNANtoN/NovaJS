@@ -37,6 +37,9 @@ import {
     CONQUEST_BOT_MEMORY_REENGAGE_RADIUS,
     CONQUEST_BOT_RAID_IDLE_MS,
     CONQUEST_MAGNET_ACCEL,
+    CONQUEST_ORE_ABANDON_COOLDOWN_MS,
+    CONQUEST_ORE_CHASE_TIMEOUT_MS,
+    CONQUEST_ORE_HOSTILE_GUARD_RADIUS,
     CONQUEST_ORE_SCATTER_DELAY_MS,
     CONQUEST_REPAIR_DWELL_MS,
     CONQUEST_UPGRADED_MAGNET_RADIUS,
@@ -48,6 +51,7 @@ import {
     ConquestBotPersonality,
     ConquestBotState,
     ConquestSectorOwner,
+    cloneActiveBotPilotMemory,
     computeRecentIncomingDps,
     conquestFactionFromGovt,
     conquestLinksFor,
@@ -124,6 +128,7 @@ import {
     ConquestTelemetryHook,
     conquestJumpAngle,
     ORIGIN_POSITION,
+    StablePilotStoreLookup,
     upgradeCostForTier,
     wrappedAngleBetween,
     wrappedDelta,
@@ -225,6 +230,8 @@ function hasHighValueCargo(botState: ConquestBotState): boolean {
 
 const OPPORTUNISTIC_HIGH_VALUE_ORE_RADIUS = 750;
 const ORE_FORWARD_CONE_COS = 0.34; // ~±70° off nose
+const ORE_HOSTILE_GUARD_RADIUS_SQ =
+    CONQUEST_ORE_HOSTILE_GUARD_RADIUS * CONQUEST_ORE_HOSTILE_GUARD_RADIUS;
 
 export function oreRarityPriorityWeight(
     commodity: string,
@@ -239,6 +246,61 @@ export function oreRarityPriorityWeight(
     }
 }
 
+function isOreGuardedByHostile(
+    oreX: number,
+    oreY: number,
+    ships: ConquestShipsRows | undefined,
+    botUuid: string | undefined,
+    botFaction: number | undefined,
+    isFfa: boolean,
+    selfRogue: boolean,
+    nowMs: number,
+): boolean {
+    if (!ships || ships.length === 0) {
+        return false;
+    }
+    for (let i = 0; i < ships.length; i++) {
+        const row = ships[i]!;
+        const otherUuid = row[0];
+        if (otherUuid === botUuid) continue;
+        if (
+            row[6] // disabled
+            || row[10] // destruction started
+            || row[11] // player death
+            || row[12]?.phase === 'departing'
+            || row[12]?.phase === 'arriving'
+            || (row[13]?.cloaked && (row[13].alpha ?? 1) < 0.5)
+        ) {
+            continue;
+        }
+        const otherMov = row[1];
+        const dx = wrappedDelta(oreX, otherMov.position.x);
+        const dy = wrappedDelta(oreY, otherMov.position.y);
+        if (dx * dx + dy * dy > ORE_HOSTILE_GUARD_RADIUS_SQ) {
+            continue;
+        }
+        if (isFfa || selfRogue) {
+            return true;
+        }
+        const otherBot = row[7];
+        const otherPlayer = row[5];
+        const otherShip = row[2];
+        const otherGovt = otherBot?.factionGovt ?? row[4]?.id;
+        const otherRogue = isBotRogue(otherBot, nowMs);
+        const isConqPlayer = Boolean(otherPlayer && isConquestMode(otherPlayer));
+        const otherPlayerFaction = isConqPlayer
+            ? playerConquestFaction(otherPlayer!, otherShip?.id)
+            : undefined;
+        const isHostile = otherRogue
+            || (botFaction !== undefined && otherGovt !== undefined && otherGovt !== botFaction)
+            || (botFaction !== undefined && isConqPlayer && otherPlayerFaction !== botFaction);
+        if (isHostile) {
+            return true;
+        }
+    }
+    return false;
+}
+
 export function findBestValuableOre(params: {
     ores: ConquestOresRows;
     entities: EntityMap;
@@ -248,7 +310,13 @@ export function findBestValuableOre(params: {
     nowMs: number;
     maxRadius: number;
     highValueOnly?: boolean;
-}): { uuid: string; movement: MovementState; rarity: ConquestCargoRarity; score: number } | undefined {
+    ignoredOreUuid?: string;
+    ships?: ConquestShipsRows;
+    botUuid?: string;
+    botFaction?: number;
+    isFfa?: boolean;
+    selfRogue?: boolean;
+}): { uuid: string; movement: MovementState; rarity: ConquestCargoRarity; score: number; distSq: number } | undefined {
     const {
         ores,
         entities,
@@ -258,16 +326,26 @@ export function findBestValuableOre(params: {
         nowMs,
         maxRadius,
         highValueOnly = false,
+        ignoredOreUuid,
+        ships,
+        botUuid,
+        botFaction,
+        isFfa = false,
+        selfRogue = false,
     } = params;
     const maxRadiusSq = maxRadius * maxRadius;
+    const fwdX = Math.sin(selfHeadingRad);
+    const fwdY = -Math.cos(selfHeadingRad);
     let bestUuid: string | undefined;
     let bestMov: MovementState | undefined;
     let bestRarity: ConquestCargoRarity = 'common';
     let bestScore = -Infinity;
+    let bestDistSq = Infinity;
 
     for (let oIdx = 0; oIdx < ores.length; oIdx++) {
         const [oreUuid, ore, oreMov] = ores[oIdx]!;
-        if (!entities.has(oreUuid)) continue;
+        if (oreUuid === ignoredOreUuid || !entities.has(oreUuid)) continue;
+        if (Math.floor(ore.tons) < 1) continue;
         if (ore.spawnedAt !== undefined && nowMs - ore.spawnedAt < CONQUEST_ORE_SCATTER_DELAY_MS) {
             continue;
         }
@@ -279,12 +357,22 @@ export function findBestValuableOre(params: {
         const dy = wrappedDelta(posY, oreMov.position.y);
         const distSq = dx * dx + dy * dy;
         if (distSq > maxRadiusSq) continue;
+        if (isOreGuardedByHostile(
+            oreMov.position.x,
+            oreMov.position.y,
+            ships,
+            botUuid,
+            botFaction,
+            isFfa,
+            selfRogue,
+            nowMs,
+        )) {
+            continue;
+        }
 
         const dist = Math.sqrt(distSq);
         const weight = oreRarityPriorityWeight(ore.commodity, rarity);
-        const cosFwd = dist > 1e-4
-            ? Math.cos(Math.atan2(dx, -dy) - selfHeadingRad)
-            : 1;
+        const cosFwd = dist > 1e-4 ? (dx * fwdX + dy * fwdY) / dist : 1;
         const forwardMult = cosFwd >= ORE_FORWARD_CONE_COS ? 1.35 : 1.0;
         const score = (weight * forwardMult) / (dist + 90);
         if (score > bestScore) {
@@ -292,13 +380,277 @@ export function findBestValuableOre(params: {
             bestUuid = oreUuid;
             bestMov = oreMov;
             bestRarity = rarity;
+            bestDistSq = distSq;
         }
     }
 
     if (!bestUuid || !bestMov) {
         return undefined;
     }
-    return { uuid: bestUuid, movement: bestMov, rarity: bestRarity, score: bestScore };
+    return { uuid: bestUuid, movement: bestMov, rarity: bestRarity, score: bestScore, distSq: bestDistSq };
+}
+
+interface TractorScoopAndSelectOreParams {
+    botEntity: Entity;
+    botUuid: string;
+    botState: ConquestBotState;
+    brain: ConquestBotBrain;
+    movement: MovementState;
+    selfOutfits: OutfitsState | undefined;
+    ores: ConquestOresRows;
+    ships: ConquestShipsRows;
+    entities: EntityMap;
+    cargoCap: number;
+    carriedTons: number;
+    systemId: string;
+    botIdForTelemetry: string;
+    nowMs: number;
+    deltaSec: number;
+    isFfa: boolean;
+    selfRogue: boolean;
+    scanRadius: number;
+    highValueOnly: boolean;
+    telemetry?: ConquestTelemetryHook;
+}
+
+/**
+ * Single-pass ore scoop, damped radial tractor pull, and priority-ranked ore
+ * selection with precomputed nose forward vector, hostile-guard filtering,
+ * and per-ore chase timeout so bots never loop on contested or unreachable chunks.
+ */
+function tractorScoopAndSelectBestOre(
+    params: TractorScoopAndSelectOreParams,
+): { uuid: string; movement: MovementState; distSq: number } | undefined {
+    const {
+        botEntity,
+        botUuid,
+        botState,
+        brain,
+        movement,
+        selfOutfits,
+        ores,
+        ships,
+        entities,
+        cargoCap,
+        carriedTons,
+        systemId,
+        botIdForTelemetry,
+        nowMs,
+        deltaSec,
+        isFfa,
+        selfRogue,
+        scanRadius,
+        highValueOnly,
+        telemetry,
+    } = params;
+
+    if (carriedTons >= cargoCap || ores.length === 0) {
+        delete brain.oreChaseUuid;
+        delete brain.oreChaseStartedAt;
+        return undefined;
+    }
+
+    if (brain.ignoredOreUntil !== undefined && nowMs >= brain.ignoredOreUntil) {
+        delete brain.ignoredOreUuid;
+        delete brain.ignoredOreUntil;
+    }
+    const ignoredOreUuid = brain.ignoredOreUuid;
+
+    const posX = movement.position.x;
+    const posY = movement.position.y;
+    const fwdX = Math.sin(movement.rotation.angle);
+    const fwdY = -Math.cos(movement.rotation.angle);
+    const hasMiningTractor = Boolean(
+        (selfOutfits?.get('conquest:mining_tractor')?.count ?? 0) > 0
+        || (botState.ownedOutfits?.['conquest:mining_tractor'] ?? 0) > 0,
+    );
+    const pickupRadius = computeShipPickupRadius(botEntity);
+    const pickupRadiusSq = pickupRadius * pickupRadius;
+    const magnetRadius = Math.max(
+        pickupRadius + 20,
+        hasMiningTractor
+            ? CONQUEST_UPGRADED_MAGNET_RADIUS
+            : CONQUEST_BASE_MAGNET_RADIUS + botState.tier * 12,
+    );
+    const magnetRadiusSq = magnetRadius * magnetRadius;
+    const maxRadiusSq = scanRadius * scanRadius;
+    const dtOre = Math.min(0.05, Math.max(0.008, deltaSec || 0.016));
+
+    let currentCarried = carriedTons;
+    let scoopedAny = false;
+    let bestUuid: string | undefined;
+    let bestMov: MovementState | undefined;
+    let bestScore = -Infinity;
+    let bestDistSq = Infinity;
+
+    for (let oIdx = 0; oIdx < ores.length; oIdx++) {
+        const [oreUuid, ore, oreMov] = ores[oIdx]!;
+        if (!entities.has(oreUuid)) continue;
+        if (Math.floor(ore.tons) < 1) continue;
+        if (ore.spawnedAt !== undefined && nowMs - ore.spawnedAt < CONQUEST_ORE_SCATTER_DELAY_MS) {
+            continue;
+        }
+        const toShipX = wrappedDelta(oreMov.position.x, posX);
+        const toShipY = wrappedDelta(oreMov.position.y, posY);
+        const distSq = toShipX * toShipX + toShipY * toShipY;
+
+        if (distSq <= pickupRadiusSq && currentCarried < cargoCap) {
+            const scooped = addBotCargo(
+                botState,
+                ore.commodity,
+                ore.tons,
+                cargoCap,
+                ore.originPlanetId,
+                ore.originSystemId ?? systemId,
+            );
+            if (scooped > 0) {
+                currentCarried += scooped;
+                scoopedAny = true;
+                telemetry?.onOreScooped?.(
+                    systemId,
+                    botIdForTelemetry,
+                    ore.commodity,
+                    scooped,
+                );
+                if (scooped >= ore.tons) {
+                    entities.delete(oreUuid);
+                } else {
+                    ore.tons -= scooped;
+                }
+            }
+            continue;
+        }
+
+        const rarity = ore.rarity ?? conquestCargoRarity(ore.commodity);
+        const passesValueFilter = !highValueOnly || rarity === 'rare' || rarity === 'jackpot';
+
+        if (distSq <= magnetRadiusSq && distSq > 1e-4 && passesValueFilter && currentCarried < cargoCap) {
+            const dist = Math.sqrt(distSq);
+            const dirX = toShipX / dist;
+            const dirY = toShipY / dist;
+            const span = Math.max(1, magnetRadius - pickupRadius);
+            const closeness = 1 - Math.max(0, Math.min(1, (dist - pickupRadius) / span));
+            const radialAccel = CONQUEST_MAGNET_ACCEL * (1 + closeness * 2.2);
+            const relVx = oreMov.velocity.x - movement.velocity.x;
+            const relVy = oreMov.velocity.y - movement.velocity.y;
+            const radialSpeed = relVx * dirX + relVy * dirY;
+            const tangX = relVx - dirX * radialSpeed;
+            const tangY = relVy - dirY * radialSpeed;
+            const tangDamp = Math.min(0.45, (0.08 + closeness * 0.28) * (dtOre / 0.016));
+            const nextRelX = relVx - tangX * tangDamp + dirX * (radialAccel * dtOre);
+            const nextRelY = relVy - tangY * tangDamp + dirY * (radialAccel * dtOre);
+            const maxRelSpeed = 240;
+            const nextRelLen = Math.hypot(nextRelX, nextRelY);
+            const scale = nextRelLen > maxRelSpeed ? maxRelSpeed / nextRelLen : 1;
+            oreMov.velocity = new Vector(
+                movement.velocity.x + nextRelX * scale,
+                movement.velocity.y + nextRelY * scale,
+            );
+        }
+
+        if (
+            !passesValueFilter
+            || currentCarried >= cargoCap
+            || oreUuid === ignoredOreUuid
+            || distSq > maxRadiusSq
+        ) {
+            continue;
+        }
+        if (isOreGuardedByHostile(
+            oreMov.position.x,
+            oreMov.position.y,
+            ships,
+            botUuid,
+            botState.factionGovt,
+            isFfa,
+            selfRogue,
+            nowMs,
+        )) {
+            continue;
+        }
+
+        const dist = Math.sqrt(distSq);
+        const weight = oreRarityPriorityWeight(ore.commodity, rarity);
+        // Vector from ship to ore is (-toShipX, -toShipY)
+        const cosFwd = dist > 1e-4 ? ((-toShipX) * fwdX + (-toShipY) * fwdY) / dist : 1;
+        const forwardMult = cosFwd >= ORE_FORWARD_CONE_COS ? 1.35 : 1.0;
+        const score = (weight * forwardMult) / (dist + 90);
+        if (score > bestScore) {
+            bestScore = score;
+            bestUuid = oreUuid;
+            bestMov = oreMov;
+            bestDistSq = distSq;
+        }
+    }
+
+    if (scoopedAny || !bestUuid || !bestMov || currentCarried >= cargoCap) {
+        delete brain.oreChaseUuid;
+        delete brain.oreChaseStartedAt;
+        if (!bestUuid || !bestMov || currentCarried >= cargoCap) {
+            return undefined;
+        }
+    }
+
+    if (brain.oreChaseUuid === bestUuid) {
+        const startedAt = brain.oreChaseStartedAt ?? nowMs;
+        if (nowMs >= startedAt && (nowMs - startedAt) >= CONQUEST_ORE_CHASE_TIMEOUT_MS) {
+            brain.ignoredOreUuid = bestUuid;
+            brain.ignoredOreUntil = nowMs + CONQUEST_ORE_ABANDON_COOLDOWN_MS;
+            delete brain.oreChaseUuid;
+            delete brain.oreChaseStartedAt;
+            return undefined;
+        }
+    } else {
+        brain.oreChaseUuid = bestUuid;
+        brain.oreChaseStartedAt = nowMs;
+    }
+
+    return { uuid: bestUuid, movement: bestMov, distSq: bestDistSq };
+}
+
+function steerBotTowardOrePickup(params: {
+    botEntity: Entity;
+    botUuid: string;
+    botState: ConquestBotState;
+    movement: MovementState;
+    physics: MovementPhysics;
+    shipData: ShipData | undefined;
+    targetComp: { target?: string };
+    weapons: import('../weapons_state').WeaponsState | undefined;
+    projectiles: ConquestProjectilesRows;
+    ships: ConquestShipsRows;
+    runtime: ConquestRuntimeState;
+    entities: EntityMap;
+    nowMs: number;
+    isFfa: boolean;
+    selfRating: number;
+    oreMov: MovementState;
+}): void {
+    clearBotHarvestBeam(params.botEntity, params.botUuid, params.runtime);
+    disengageShip(params.targetComp, params.weapons);
+    steerBotWithContextEvasion({
+        botUuid: params.botUuid,
+        botState: params.botState,
+        movement: params.movement,
+        physics: params.physics,
+        shipData: params.shipData,
+        projectiles: params.projectiles,
+        ships: params.ships,
+        runtime: params.runtime,
+        entities: params.entities,
+        nowMs: params.nowMs,
+        isFfa: params.isFfa,
+        selfRating: params.selfRating,
+        desiredHeadingRad: headingFromVector(
+            wrappedDelta(params.movement.position.x, params.oreMov.position.x),
+            wrappedDelta(params.movement.position.y, params.oreMov.position.y),
+        ),
+        targetPos: params.oreMov.position,
+        targetVel: params.oreMov.velocity,
+        fullThrust: true,
+        evadeHostiles: true,
+        hostileAvoidRadius: 500,
+    });
 }
 
 function addBotCargo(
@@ -790,6 +1142,7 @@ export interface ConquestTacticalAIParams {
     sectorOwner: ConquestSectorOwner;
     matchController?: ConquestMatchController;
     telemetry?: ConquestTelemetryHook;
+    playerStore?: StablePilotStoreLookup;
 }
 
 export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
@@ -809,6 +1162,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         sectorOwner,
         matchController,
         telemetry,
+        playerStore,
     } = params;
 
     const isFfa = matchController?.getRuleset() === 'ffa';
@@ -817,7 +1171,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
     const ensureShipSummaries = () => {
         if (shipSummariesBuilt) return;
         shipSummariesBuilt = true;
-        buildTacticalShipSummaries(ships, time.time, gameData, runtime);
+        buildTacticalShipSummaries(ships, time.time, gameData, runtime, playerStore);
         buildTacticalEngagementMaps(bots, time.time, isFfa);
     };
 
@@ -1357,6 +1711,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     nextMode,
                     preferredJumpSystem,
                     botState: dockedSnapshot,
+                    memoryByPilotKey: cloneActiveBotPilotMemory(brain.memoryByPilotKey, time.time),
                 };
                 const dockedOk = matchController.dockRosterBot(
                     rosterBot.botId,
@@ -1551,134 +1906,6 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 (tactical.strongestThreatRating ?? 0) > selfProfile.combatRating * 1.1
                 && (tactical.strongestThreatDist ?? Infinity) <= 1_100
             );
-
-        const tractorScoopAndFindOre = (
-            scanRadius: number,
-            highValueOnly: boolean,
-        ): MovementState | undefined => {
-            if (freeCargoSpace <= 0 || ores.length === 0) {
-                return undefined;
-            }
-            const hasMiningTractor = Boolean(
-                (selfOutfits?.get('conquest:mining_tractor')?.count ?? 0) > 0
-                || (botState.ownedOutfits?.['conquest:mining_tractor'] ?? 0) > 0,
-            );
-            const pickupRadius = computeShipPickupRadius(botEntity);
-            const pickupRadiusSq = pickupRadius * pickupRadius;
-            const magnetRadius = Math.max(
-                pickupRadius + 20,
-                hasMiningTractor
-                    ? CONQUEST_UPGRADED_MAGNET_RADIUS
-                    : CONQUEST_BASE_MAGNET_RADIUS + botState.tier * 12,
-            );
-            const magnetRadiusSq = magnetRadius * magnetRadius;
-            const dtOre = Math.min(0.05, Math.max(0.008, time.delta_s || 0.016));
-
-            for (let oIdx = 0; oIdx < ores.length; oIdx++) {
-                const [oreUuid, ore, oreMov] = ores[oIdx]!;
-                if (!entities.has(oreUuid)) continue;
-                if (ore.spawnedAt !== undefined && time.time - ore.spawnedAt < CONQUEST_ORE_SCATTER_DELAY_MS) {
-                    continue;
-                }
-                const dx = wrappedDelta(oreMov.position.x, posX);
-                const dy = wrappedDelta(oreMov.position.y, posY);
-                const distSq = dx * dx + dy * dy;
-                if (distSq <= pickupRadiusSq) {
-                    const scooped = addBotCargo(
-                        botState,
-                        ore.commodity,
-                        ore.tons,
-                        cargoCap,
-                        ore.originPlanetId,
-                        ore.originSystemId ?? systemId,
-                    );
-                    if (scooped > 0) {
-                        telemetry?.onOreScooped?.(
-                            systemId,
-                            botIdForTelemetry,
-                            ore.commodity,
-                            scooped,
-                        );
-                        if (scooped >= ore.tons) {
-                            entities.delete(oreUuid);
-                        } else {
-                            ore.tons -= scooped;
-                        }
-                    }
-                    continue;
-                }
-                if (distSq <= magnetRadiusSq && distSq > 1e-4) {
-                    const rarity = ore.rarity ?? conquestCargoRarity(ore.commodity);
-                    if (highValueOnly && rarity !== 'rare' && rarity !== 'jackpot') {
-                        continue;
-                    }
-                    const dist = Math.sqrt(distSq);
-                    const dirX = dx / dist;
-                    const dirY = dy / dist;
-                    const span = Math.max(1, magnetRadius - pickupRadius);
-                    const closeness = 1 - Math.max(0, Math.min(1, (dist - pickupRadius) / span));
-                    const radialAccel = CONQUEST_MAGNET_ACCEL * (1 + closeness * 2.2);
-                    const relVx = oreMov.velocity.x - movement.velocity.x;
-                    const relVy = oreMov.velocity.y - movement.velocity.y;
-                    const radialSpeed = relVx * dirX + relVy * dirY;
-                    const tangX = relVx - dirX * radialSpeed;
-                    const tangY = relVy - dirY * radialSpeed;
-                    const tangDamp = Math.min(0.45, (0.08 + closeness * 0.28) * (dtOre / 0.016));
-                    const nextRelX = relVx - tangX * tangDamp + dirX * (radialAccel * dtOre);
-                    const nextRelY = relVy - tangY * tangDamp + dirY * (radialAccel * dtOre);
-                    const maxRelSpeed = 240;
-                    const nextRelLen = Math.hypot(nextRelX, nextRelY);
-                    const scale = nextRelLen > maxRelSpeed ? maxRelSpeed / nextRelLen : 1;
-                    oreMov.velocity = new Vector(
-                        movement.velocity.x + nextRelX * scale,
-                        movement.velocity.y + nextRelY * scale,
-                    );
-                }
-            }
-
-            if (totalCarriedCargoTons(botState) >= cargoCap) {
-                return undefined;
-            }
-            const best = findBestValuableOre({
-                ores,
-                entities,
-                posX,
-                posY,
-                selfHeadingRad: movement.rotation.angle,
-                nowMs: time.time,
-                maxRadius: scanRadius,
-                highValueOnly,
-            });
-            return best?.movement;
-        };
-
-        const steerTowardOrePickup = (oreMov: MovementState) => {
-            clearBotHarvestBeam(botEntity, botUuid, runtime);
-            disengageShip(targetComp, weapons);
-            steerBotWithContextEvasion({
-                botUuid,
-                botState,
-                movement,
-                physics,
-                shipData: selfShipData,
-                projectiles,
-                ships,
-                runtime,
-                entities,
-                nowMs: time.time,
-                isFfa,
-                selfRating: selfProfile.combatRating,
-                desiredHeadingRad: headingFromVector(
-                    wrappedDelta(posX, oreMov.position.x),
-                    wrappedDelta(posY, oreMov.position.y),
-                ),
-                targetPos: oreMov.position,
-                targetVel: oreMov.velocity,
-                fullThrust: true,
-                evadeHostiles: true,
-                hostileAvoidRadius: 500,
-            });
-        };
 
         switch (botState.mode) {
             case 'jump_escape': {
@@ -2051,9 +2278,47 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
 
                 // Opportunistically swoop in for nearby rare/jackpot loot drops when safe
                 if (freeCargoSpace > 0 && !retreatRecommended && !hasStrongerThreatNearby && physics) {
-                    const valuableOre = tractorScoopAndFindOre(OPPORTUNISTIC_HIGH_VALUE_ORE_RADIUS, true);
+                    const valuableOre = tractorScoopAndSelectBestOre({
+                        botEntity,
+                        botUuid,
+                        botState,
+                        brain,
+                        movement,
+                        selfOutfits,
+                        ores,
+                        ships,
+                        entities,
+                        cargoCap,
+                        carriedTons,
+                        systemId,
+                        botIdForTelemetry,
+                        nowMs: time.time,
+                        deltaSec: time.delta_s,
+                        isFfa,
+                        selfRogue,
+                        scanRadius: OPPORTUNISTIC_HIGH_VALUE_ORE_RADIUS,
+                        highValueOnly: true,
+                        telemetry,
+                    });
                     if (valuableOre) {
-                        steerTowardOrePickup(valuableOre);
+                        steerBotTowardOrePickup({
+                            botEntity,
+                            botUuid,
+                            botState,
+                            movement,
+                            physics,
+                            shipData: selfShipData,
+                            targetComp,
+                            weapons,
+                            projectiles,
+                            ships,
+                            runtime,
+                            entities,
+                            nowMs: time.time,
+                            isFfa,
+                            selfRating: selfProfile.combatRating,
+                            oreMov: valuableOre.movement,
+                        });
                         break;
                     }
                 }
@@ -2297,9 +2562,47 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     OPPORTUNISTIC_HIGH_VALUE_ORE_RADIUS,
                     personality === 'curious' ? 950 : 620,
                 );
-                const bestOreMov = tractorScoopAndFindOre(oreScanRadius, false);
-                if (bestOreMov && physics) {
-                    steerTowardOrePickup(bestOreMov);
+                const bestOre = tractorScoopAndSelectBestOre({
+                    botEntity,
+                    botUuid,
+                    botState,
+                    brain,
+                    movement,
+                    selfOutfits,
+                    ores,
+                    ships,
+                    entities,
+                    cargoCap,
+                    carriedTons,
+                    systemId,
+                    botIdForTelemetry,
+                    nowMs: time.time,
+                    deltaSec: time.delta_s,
+                    isFfa,
+                    selfRogue,
+                    scanRadius: oreScanRadius,
+                    highValueOnly: false,
+                    telemetry,
+                });
+                if (bestOre && physics) {
+                    steerBotTowardOrePickup({
+                        botEntity,
+                        botUuid,
+                        botState,
+                        movement,
+                        physics,
+                        shipData: selfShipData,
+                        targetComp,
+                        weapons,
+                        projectiles,
+                        ships,
+                        runtime,
+                        entities,
+                        nowMs: time.time,
+                        isFfa,
+                        selfRating: selfProfile.combatRating,
+                        oreMov: bestOre.movement,
+                    });
                     break;
                 }
 
@@ -2482,9 +2785,47 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     && !botState.squadId
                     && physics
                 ) {
-                    const valuableOre = tractorScoopAndFindOre(OPPORTUNISTIC_HIGH_VALUE_ORE_RADIUS, true);
+                    const valuableOre = tractorScoopAndSelectBestOre({
+                        botEntity,
+                        botUuid,
+                        botState,
+                        brain,
+                        movement,
+                        selfOutfits,
+                        ores,
+                        ships,
+                        entities,
+                        cargoCap,
+                        carriedTons,
+                        systemId,
+                        botIdForTelemetry,
+                        nowMs: time.time,
+                        deltaSec: time.delta_s,
+                        isFfa,
+                        selfRogue,
+                        scanRadius: OPPORTUNISTIC_HIGH_VALUE_ORE_RADIUS,
+                        highValueOnly: true,
+                        telemetry,
+                    });
                     if (valuableOre) {
-                        steerTowardOrePickup(valuableOre);
+                        steerBotTowardOrePickup({
+                            botEntity,
+                            botUuid,
+                            botState,
+                            movement,
+                            physics,
+                            shipData: selfShipData,
+                            targetComp,
+                            weapons,
+                            projectiles,
+                            ships,
+                            runtime,
+                            entities,
+                            nowMs: time.time,
+                            isFfa,
+                            selfRating: selfProfile.combatRating,
+                            oreMov: valuableOre.movement,
+                        });
                         break;
                     }
                 }
@@ -2598,19 +2939,59 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
 
                 // Strict strength-gated targeting: ONLY attack `bestWinnableTargetUuid`!
                 const chosenEnemy = tactical.bestWinnableTargetUuid;
-                const enemyInCloseRange = Boolean(
-                    chosenEnemy && (tactical.bestWinnableTargetDist ?? Infinity) <= 550,
-                );
+                const chosenEnemyDist = tactical.bestWinnableTargetDist ?? Infinity;
+                const canScavengeWhileAttacking = !chosenEnemy || chosenEnemyDist > 900;
                 if (
-                    !enemyInCloseRange
+                    canScavengeWhileAttacking
                     && freeCargoSpace > 0
                     && !retreatRecommended
                     && !hasStrongerThreatNearby
                     && physics
                 ) {
-                    const valuableOre = tractorScoopAndFindOre(OPPORTUNISTIC_HIGH_VALUE_ORE_RADIUS, true);
-                    if (valuableOre) {
-                        steerTowardOrePickup(valuableOre);
+                    const attackOreScanRadius = chosenEnemy
+                        ? Math.min(OPPORTUNISTIC_HIGH_VALUE_ORE_RADIUS, Math.max(0, chosenEnemyDist - 1))
+                        : OPPORTUNISTIC_HIGH_VALUE_ORE_RADIUS;
+                    const valuableOre = tractorScoopAndSelectBestOre({
+                        botEntity,
+                        botUuid,
+                        botState,
+                        brain,
+                        movement,
+                        selfOutfits,
+                        ores,
+                        ships,
+                        entities,
+                        cargoCap,
+                        carriedTons,
+                        systemId,
+                        botIdForTelemetry,
+                        nowMs: time.time,
+                        deltaSec: time.delta_s,
+                        isFfa,
+                        selfRogue,
+                        scanRadius: attackOreScanRadius,
+                        highValueOnly: true,
+                        telemetry,
+                    });
+                    if (valuableOre && (!chosenEnemy || valuableOre.distSq < chosenEnemyDist * chosenEnemyDist)) {
+                        steerBotTowardOrePickup({
+                            botEntity,
+                            botUuid,
+                            botState,
+                            movement,
+                            physics,
+                            shipData: selfShipData,
+                            targetComp,
+                            weapons,
+                            projectiles,
+                            ships,
+                            runtime,
+                            entities,
+                            nowMs: time.time,
+                            isFfa,
+                            selfRating: selfProfile.combatRating,
+                            oreMov: valuableOre.movement,
+                        });
                         break;
                     }
                 }

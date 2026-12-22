@@ -11,6 +11,7 @@ import { GameDataResource } from './game_data_resource';
 import { FollowAI, ShootAllWeaponsAI } from './npc_plugin';
 import { ProvocationResource } from './npc_hostility';
 import { PlatformResource } from './platform_plugin';
+import { PlayerStoreResource } from './player_state';
 import { SystemIdResource } from './system_id_resource';
 import { isArenaRealmMode, RealmModeResource } from './realm';
 import {
@@ -152,6 +153,7 @@ const ConquestBotLifecycleSystem = new System({
         Optional(ConquestMatchControllerResource),
         Optional(ConquestBotTransferQueueResource),
         Optional(ConquestTelemetryHookResource),
+        Optional(PlayerStoreResource),
     ] as const,
     step(
         _singleton,
@@ -174,6 +176,7 @@ const ConquestBotLifecycleSystem = new System({
         matchControllerResource,
         transferQueue,
         telemetry,
+        playerStore,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
@@ -240,6 +243,7 @@ const ConquestBotLifecycleSystem = new System({
             sectorOwner,
             matchController: matchControllerResource,
             telemetry,
+            playerStore,
         });
     },
 });

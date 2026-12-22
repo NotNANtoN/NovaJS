@@ -23,9 +23,17 @@ export const CombatCount = new t.Type<number, number, unknown>('CombatCount',
     (v): v is number => CombatBalance.is(v) && Number.isSafeInteger(v),
     (v, c) => CombatBalance.is(v) && Number.isSafeInteger(v)
         ? t.success(v) : t.failure(v, c), v => v);
-export const CombatResourcesCodec = t.type({
-    shipId: t.string, fuel: CombatBalance, ammo: t.record(t.string, CombatCount), revision: CombatCount,
-});
+export const CombatResourcesCodec = t.intersection([
+    t.type({
+        shipId: t.string,
+        fuel: CombatBalance,
+        ammo: t.record(t.string, CombatCount),
+        revision: CombatCount,
+    }),
+    t.partial({
+        fuelRevision: CombatCount,
+    }),
+]);
 export type CombatResources = t.TypeOf<typeof CombatResourcesCodec>;
 
 export const MAX_MISSION_BITS = 10_000;

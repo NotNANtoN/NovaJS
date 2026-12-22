@@ -977,7 +977,14 @@ export const ServerFireIntentSystem = new System({
             local.cadence.drain(id, (shot, at, context) => {
                 const fired = fireScheduledIntent(entity, weapon, uuid, shot, context, time.time, systemId, telemetry);
                 if (!fired) {
+                    const payment = entity.components.get(PlayerBurstPaymentsComponent)?.get(weapon.data.id);
+                    const prepaidBurstCopy = Boolean(
+                        payment
+                        && payment.token === context.burstToken
+                        && payment.copies.has(context.copy),
+                    );
                     if (entity.components.has(CombatAuthorityComponent)
+                        && !prepaidBurstCopy
                         && !canPay(entity, weapon.data.ammoType)) {
                         unableToPay = true;
                     }

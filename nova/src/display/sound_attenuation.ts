@@ -43,7 +43,7 @@ export function soundDistance(a: VectorLike, b: VectorLike): number {
  * while far-away combat stays gently audible without overpowering local audio.
  */
 export function distanceAttenuation(distance: number): number {
-    if (!Number.isFinite(distance) || distance <= SOUND_FULL_VOLUME_RADIUS) {
+    if (Number.isNaN(distance) || distance <= SOUND_FULL_VOLUME_RADIUS) {
         return 1;
     }
     if (distance >= SOUND_SILENCE_RADIUS) {

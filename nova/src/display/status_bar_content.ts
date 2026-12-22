@@ -82,10 +82,10 @@ export function statusBarTargetHealth(
     if (status) {
         return { status };
     }
-    if (typeof shield === 'number' && shield > 0) {
+    if (typeof shield === 'number' && Number.isFinite(shield) && shield > 0) {
         return { label: 'Shield:', percent: `${shield}%` };
     }
-    if (typeof armor === 'number') {
+    if (typeof armor === 'number' && Number.isFinite(armor)) {
         return { label: 'Armor:', percent: `${armor}%` };
     }
     return {};
