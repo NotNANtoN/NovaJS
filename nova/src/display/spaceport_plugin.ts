@@ -174,6 +174,7 @@ export const LandSystem = new System({
         const landedPlanet = entities.get(uuid)?.components.get(
             PlanetDataComponent);
         if (!spaceport) {
+            playerShip.components.delete(LandingStateComponent);
             emit(LandingResultEvent, {
                 outcome: 'rejected',
                 reason: 'spaceport-unavailable',
@@ -184,6 +185,7 @@ export const LandSystem = new System({
 
         if (playerState && isStellarDestroyed(playerState, id)) {
             console.warn(`Cannot land at destroyed stellar ${id}`);
+            playerShip.components.delete(LandingStateComponent);
             emit(LandingResultEvent, {
                 outcome: 'rejected',
                 reason: 'destroyed',
@@ -200,6 +202,7 @@ export const LandSystem = new System({
         playerShip.components.delete(FireIntentComponent);
         playerShip.components.delete(HarvestRequestComponent);
         playerShip.components.delete(HarvestBeamStateComponent);
+        playerShip.components.delete(LandingStateComponent);
         const landingState = playerShip.components.get(PlayerStateComponent);
         const landingPosition: [number, number] = landedPlanet
             ? [landedPlanet.position[0], landedPlanet.position[1]] : [0, 0];
@@ -218,7 +221,6 @@ export const LandSystem = new System({
         void runLandingSession({
             authorize: () => spaceport.authorizeLanding(playerShip),
             land: async () => {
-                didLand = true;
                 if (landingState) {
                     landingState.lastLandedPlanet = id;
                     landingState.landingCount = (landingState.landingCount ?? 0) + 1;
@@ -243,7 +245,9 @@ export const LandSystem = new System({
                 const frontierOwner = findConquestWorldState(world.entities)
                     ?.sectors.find(s => s.systemId === CONQUEST_FRONTIER_SYSTEM)?.owner;
                 spaceport.setFrontierOwner(frontierOwner);
-                return spaceport.show(playerShip, notices, true);
+                const departedShip = await spaceport.show(playerShip, notices, true);
+                didLand = true;
+                return departedShip;
             },
             recover: async () => {
                 if (landingState) {
@@ -266,6 +270,11 @@ export const LandSystem = new System({
                 newShip.components.delete(FireIntentComponent);
                 newShip.components.delete(AnimationGraphicComponent);
                 newShip.components.delete(AnimationGraphicLoadedComponent);
+                newShip.components.delete(LandingStateComponent);
+                // Persist clean durable ship state BEFORE attaching transient ascending takeoff state.
+                if (playerStore && owner) void persistDeparture(
+                    playerStore, playerStore.getTokenForPeer(owner), newShip, landingState,
+                    entity => serializer.encode(entity));
                 if (didLand) {
                     const now = world.resources.get(TimeResource)?.time ?? 0;
                     const mov = newShip.components.get(MovementStateComponent);
@@ -286,16 +295,11 @@ export const LandSystem = new System({
                         elapsedMs: 0,
                         durationMs: LANDING_ASCENT_DURATION_MS,
                     });
-                } else {
-                    newShip.components.delete(LandingStateComponent);
                 }
                 world.entities.set(shipUuid, newShip);
                 if (statusBar) {
                     statusBar.updateShip(newShip);
                 }
-                if (playerStore && owner) void persistDeparture(
-                    playerStore, playerStore.getTokenForPeer(owner), newShip, landingState,
-                    entity => serializer.encode(entity));
             },
             abort: () => spaceport.cancelLandingPresentation(),
             failed: (error, retry) => {

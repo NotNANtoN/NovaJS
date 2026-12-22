@@ -512,14 +512,17 @@ const ClearHarvestOnLandingSystem = new System({
     name: 'ClearHarvestOnLanding',
     args: [
         LandingStateComponent,
+        UUID,
         GetEntity,
+        PlanetaryHarvestRuntimeResource,
         Optional(HarvestRequestComponent),
         Optional(HarvestBeamStateComponent),
     ] as const,
-    step(landing, entity, request, beam) {
+    step(landing, shipUuid, entity, runtime, request, beam) {
         if (landing.phase !== 'descending') {
             return;
         }
+        runtime.accumMsByShip.delete(shipUuid);
         if (request) {
             entity.components.delete(HarvestRequestComponent);
         }

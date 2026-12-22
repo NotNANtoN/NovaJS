@@ -11,7 +11,12 @@ import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { System } from 'nova_ecs/system';
 import { v4 as uuid } from 'uuid';
-import { enforceOreEntityCap, makeOre, oreChunkTons } from '../asteroid_plugin';
+import {
+    enforceOreEntityCap,
+    makeOre,
+    MAX_ACTIVE_ORE_ENTITIES,
+    oreChunkTons,
+} from '../asteroid_plugin';
 import { BoardingNoticeComponent } from '../boarding_notice';
 import { AppliedDamageEvent, DeathEvent, LastAttackerComponent } from '../death_plugin';
 import { DestructionStartedComponent } from '../destruction_state';
@@ -507,7 +512,7 @@ export const ConquestSalvageDropSystem = new System({
         const salvageChunks = Math.min(3, totalTons);
         const tonsPerChunk = Math.max(1, Math.floor(totalTons / salvageChunks));
         const totalIncoming = salvageChunks + spillDrops.length;
-        enforceOreEntityCap(entities, totalIncoming);
+        enforceOreEntityCap(entities, totalIncoming, MAX_ACTIVE_ORE_ENTITIES, budget);
 
         for (let i = 0; i < salvageChunks; i++) {
             const angle = (i / Math.max(1, salvageChunks)) * Math.PI * 2 + (Math.random() - 0.5) * 0.5;

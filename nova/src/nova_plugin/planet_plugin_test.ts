@@ -331,13 +331,18 @@ describe('planet landing selection', () => {
         await world.addPlugin(DeltaPlugin);
         await world.addPlugin(PlanetPlugin);
 
-        const landedEvents: Array<{ id: string; uuid: string }> = [];
+        const landedEvents: Array<{ id: string; uuid: string; elapsedAtEvent?: number }> = [];
         const results: LandingResult[] = [];
         world.addSystem(new System({
             name: 'CaptureLandEvents',
             events: [LandEvent],
             args: [LandEvent, SingletonComponent] as const,
-            step(ev) { landedEvents.push(ev); },
+            step(ev) {
+                landedEvents.push({
+                    ...ev,
+                    elapsedAtEvent: player.components.get(LandingStateComponent)?.elapsedMs,
+                });
+            },
         }));
         world.addSystem(new System({
             name: 'CaptureLandingResults',
@@ -407,14 +412,18 @@ describe('planet landing selection', () => {
         expect(midPos.x).toBeLessThan(350);
         expect(landedEvents.length).toBe(0);
 
-        // Complete the remaining 450ms -> snaps to planet, clears component, emits LandEvent!
+        // Complete the remaining 450ms -> snaps to planet and fires LandEvent SYNCHRONOUSLY
+        // while LandingStateComponent is still at durationMs (preventing a 1-frame pop-back flash)!
         world.step(); // 600ms
         world.step(); // 750ms
-        world.step(); // 900ms (queues LandEvent)
-        world.step(); // flushes LandEvent
+        world.step(); // 900ms (fires LandEvent synchronously!)
         expect(player.components.has(LandingStateComponent)).toBeFalse();
         expect(player.components.get(MovementStateComponent)!.position.x).toBeCloseTo(400, 3);
-        expect(landedEvents).toEqual([{ id: 'nova:128', uuid: 'earth' }]);
+        expect(landedEvents).toEqual([{
+            id: 'nova:128',
+            uuid: 'earth',
+            elapsedAtEvent: LANDING_DESCENT_DURATION_MS,
+        }]);
     });
 
     it('aborts landing descent immediately on manual pilot input or combat damage (AppliedDamageEvent & replicated HP drop)', async () => {

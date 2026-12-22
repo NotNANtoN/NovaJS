@@ -56,6 +56,7 @@ import {
 import { firstOrderWithFallback } from "./guidance";
 import { ArmorComponent, ShieldComponent } from "./health_plugin";
 import { JumpStateComponent } from "./jump_plugin";
+import { LandingStateComponent } from "./landing_state";
 import { legalStatusIndex, recordFor } from "./legal_record";
 import {
     addNpcAIPhases,
@@ -368,6 +369,7 @@ export const FollowAI = new System({
         Optional(DestructionStartedComponent),
         Optional(ArmorComponent),
         Optional(JumpStateComponent),
+        Optional(LandingStateComponent),
         Optional(ConquestBotComponent),
         UUID,
         GetEntity,
@@ -380,7 +382,7 @@ export const FollowAI = new System({
         Optional(RealmModeResource)] as const,
     step(movementState, physics, target, _follow, entities, multiplayer,
         platform, weapons, gameData, shipData, fleeing, destructionStarted,
-        armor, jumpState, conquestBot, selfUuid, selfEntity, time,
+        armor, jumpState, landingState, conquestBot, selfUuid, selfEntity, time,
         nearbyProjectiles, nearbyShips, selfGovt, relationStore, provocations, realmMode) {
         const isFfa = realmMode === 'ffa';
         if (platform === "node" && multiplayer.owner !== "server"
@@ -395,7 +397,7 @@ export const FollowAI = new System({
             movementState.accelerating = 0;
             return;
         }
-        if (jumpState || !target.target) {
+        if (jumpState || landingState?.phase === 'descending' || !target.target) {
             return;
         }
         const targetEntity = entities.get(target.target);
@@ -1017,6 +1019,7 @@ export const ShootAllWeaponsAI = new System({
         Entities, MultiplayerData,
         PlatformResource, Optional(DestructionStartedComponent),
         Optional(ArmorComponent), Optional(NpcFleeComponent),
+        Optional(LandingStateComponent),
         Optional(ConquestBotComponent), UUID, Optional(ShieldComponent),
         Optional(ShipComponent), Optional(ShipDataComponent),
         Optional(GovtComponent), Optional(GovernmentRelationResource),
@@ -1026,7 +1029,7 @@ export const ShootAllWeaponsAI = new System({
         NearbyShipsQuery,
         Optional(RealmModeResource)] as const,
     step(weapons, gameData, target, movement, _shoot, entities, multiplayer,
-        platform, destructionStarted, armor, fleeing, conquestBot, selfUuid,
+        platform, destructionStarted, armor, fleeing, landingState, conquestBot, selfUuid,
         selfShield, _selfShip, selfShipData, selfGovt, relationStore, provocations,
         selfEntity, time, nearbyShips, realmMode) {
         const isFfa = realmMode === 'ffa';
@@ -1037,7 +1040,11 @@ export const ShootAllWeaponsAI = new System({
         if (conquestBot && (conquestBot.mode === 'gather' || conquestBot.mode === 'harvest')) {
             return;
         }
-        if (destructionStarted || armor && armor.current <= 0) {
+        if (
+            destructionStarted
+            || (armor && armor.current <= 0)
+            || landingState?.phase === 'descending'
+        ) {
             stopAllWeapons(weapons, true);
             return;
         }

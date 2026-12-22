@@ -515,7 +515,7 @@ describe('asteroids', () => {
 
         // With 8 active ores + 2 incoming and soft cap = 8: excess = 2.
         // Must evict far-common-old and far-common-new (lowest rarity first), keeping rare/jackpot & all near-player ores!
-        enforceOreEntityCap(entities, 2, 8, 96);
+        enforceOreEntityCap(entities, 2, 8, undefined, 96);
         expect(entities.has('far-common-old')).toBeFalse();
         expect(entities.has('far-common-new')).toBeFalse();
         expect(entities.has('far-rare')).toBeTrue();
@@ -526,12 +526,55 @@ describe('asteroids', () => {
 
         // Even if soft excess exceeds remaining off-screen chunks (6 remaining + 4 incoming vs cap 6 -> excess 4),
         // only the 2 remaining off-screen chunks are evicted; all 4 near-player chunks remain untouched!
-        enforceOreEntityCap(entities, 4, 6, 96);
+        enforceOreEntityCap(entities, 4, 6, undefined, 96);
         expect(entities.has('far-rare')).toBeFalse();
         expect(entities.has('far-jackpot')).toBeFalse();
         for (let i = 0; i < 4; i++) {
             expect(entities.has(`near-${i}`)).toBeTrue();
         }
+    });
+
+    it('wraps player-to-ore proximity across ±BOUNDARY so seam-adjacent loot is protected', () => {
+        const entities = new Map<string, Entity>();
+        // Player near +BOUNDARY (+9_900), protected ore across the wrap seam at -9_950 (wrapped dist = 150u!)
+        entities.set('seam-player', playerAt(new Position(9_900, 0), 40));
+        entities.set(
+            'seam-near-ore',
+            makeOre('nova:130', 'Metal', 1, new Position(-9_950, 0), new Vector(0, 0), 1, 'common'),
+        );
+        entities.set(
+            'truly-far-ore',
+            makeOre('nova:130', 'Metal', 1, new Position(0, 0), new Vector(0, 0), 2, 'common'),
+        );
+
+        enforceOreEntityCap(entities, 1, 2, undefined, 96);
+        expect(entities.has('seam-near-ore')).toBeTrue();
+        expect(entities.has('truly-far-ore')).toBeFalse();
+    });
+
+    it('clamps cap to classic asteroid budget headroom and frees slots immediately so new ore drops never starve', async () => {
+        const { reserveEntity } = await import('./entity_budget');
+        const budget = createEntityBudget('classic'); // asteroid limit = 64
+        const entities = new Map<string, Entity>();
+
+        // Fill 60 slots with asteroids and 4 slots with ores (total 64/64 used).
+        for (let i = 0; i < 60; i++) {
+            const rock = makeAsteroid('nova:130', new Position(4_000 + i, 0), new Vector(0, 0));
+            expect(reserveEntity(budget, rock, 'asteroid')).toBeTrue();
+            entities.set(`rock-${i}`, rock);
+        }
+        for (let i = 0; i < 4; i++) {
+            const ore = makeOre('nova:130', 'Metal', 1, new Position(5_000 + i, 0), new Vector(0, 0), 10 + i, 'common');
+            expect(reserveEntity(budget, ore, 'asteroid')).toBeTrue();
+            entities.set(`ore-${i}`, ore);
+        }
+        expect(budget.active('asteroid')).toBe(64);
+
+        // Incoming 2 ore chunks: headroom = 64 - 60 = 4, so 2 oldest ores are evicted & budget freed immediately!
+        enforceOreEntityCap(entities, 2, MAX_ACTIVE_ORE_ENTITIES, budget);
+        expect(budget.active('asteroid')).toBe(62);
+        const freshOre = makeOre('nova:130', 'Salvage Core', 2, new Position(0, 0), new Vector(0, 0), 500, 'jackpot');
+        expect(reserveEntity(budget, freshOre, 'asteroid')).toBeTrue();
     });
 
     it('enforces the emergency hard ceiling only when total near-player ore exceeds MAX_HARD_ORE_ENTITIES, evicting farthest first', () => {
@@ -546,7 +589,7 @@ describe('asteroids', () => {
         entities.set('near-edge', makeOre('nova:130', 'Metal', 1, new Position(1_500, 0), new Vector(0, 0), 3, 'common'));
 
         // Soft cap = 2, hard cap = 3, incoming = 1 -> 3 + 1 - 3 = 1 hard eviction (evicts farthest near-edge).
-        enforceOreEntityCap(entities, 1, 2, 3);
+        enforceOreEntityCap(entities, 1, 2, undefined, 3);
         expect(entities.has('near-edge')).toBeFalse();
         expect(entities.has('near-close')).toBeTrue();
         expect(entities.has('near-mid')).toBeTrue();

@@ -75,11 +75,11 @@ export const LandingEffectSystem = new System({
         if (graphic.managed.disposed) {
             return;
         }
-        const isCloaked = Boolean(cloak?.cloaked);
+        const isCloakActive = Boolean(cloak && (cloak.cloaked || cloak.alpha < 1));
         if (!landing) {
             if (activeLandingGraphics.has(graphic)) {
                 activeLandingGraphics.delete(graphic);
-                restoreLandingGraphic(graphic, Boolean(jump), isCloaked);
+                restoreLandingGraphic(graphic, Boolean(jump), isCloakActive);
             }
             return;
         }
@@ -98,7 +98,7 @@ export const LandingEffectSystem = new System({
             landing.durationMs,
         );
         graphic.container.scale.set(visuals.scale, visuals.scale);
-        if (isCloaked) {
+        if (isCloakActive) {
             graphic.container.alpha = Math.min(graphic.container.alpha, visuals.alpha);
         } else {
             graphic.container.alpha = visuals.alpha;

@@ -12,7 +12,7 @@ import { OutfitsStateComponent } from './outfit_plugin';
 import { ShieldComponent } from './health_plugin';
 import { Component } from 'nova_ecs/component';
 import { Angle } from 'nova_ecs/datatypes/angle';
-import { Position } from 'nova_ecs/datatypes/position';
+import { BOUNDARY, Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
 import { Optional } from 'nova_ecs/optional';
@@ -35,7 +35,12 @@ import { Resource } from 'nova_ecs/resource';
 import { v4 as uuid } from 'uuid';
 import { AnimationComponent } from './animation_plugin';
 import { CollisionVulnerabilityComponent } from './collision_interaction';
-import { EntityBudgetResource, reserveEntity } from './entity_budget';
+import {
+    EntityBudget,
+    EntityBudgetResource,
+    EntityBudgetTag,
+    reserveEntity,
+} from './entity_budget';
 import { GameDataResource } from './game_data_resource';
 import { ArmorComponent } from './health_plugin';
 import { PlatformResource } from './platform_plugin';
@@ -168,10 +173,13 @@ interface EvictableOreEntry {
     minDistSq: number;
 }
 
+const ORE_WORLD_PERIOD = BOUNDARY * 2;
+
 export function enforceOreEntityCap(
     entities: Map<string, Entity>,
     incomingCount = 1,
     maxActive = MAX_ACTIVE_ORE_ENTITIES,
+    budget?: EntityBudget,
     hardMaxActive = Math.max(maxActive, MAX_HARD_ORE_ENTITIES),
 ): void {
     const playerPositions: Array<{ x: number; y: number }> = [];
@@ -204,7 +212,26 @@ export function enforceOreEntityCap(
         }
     }
 
-    const softExcess = oreEntities.length + incomingCount - maxActive;
+    let effectiveMaxActive = maxActive;
+    let effectiveHardMaxActive = hardMaxActive;
+    if (budget) {
+        const budgetLimit = budget.limit('asteroid');
+        if (Number.isFinite(budgetLimit)) {
+            let budgetedOreCount = 0;
+            for (let i = 0; i < oreEntities.length; i++) {
+                const ent = entities.get(oreEntities[i]!.uuid);
+                if (ent?.components.get(EntityBudgetTag)?.kind === 'asteroid') {
+                    budgetedOreCount++;
+                }
+            }
+            const nonOreBudgetUsed = Math.max(0, budget.active('asteroid') - budgetedOreCount);
+            const oreBudgetHeadroom = Math.max(0, budgetLimit - nonOreBudgetUsed);
+            effectiveMaxActive = Math.min(effectiveMaxActive, oreBudgetHeadroom);
+            effectiveHardMaxActive = Math.min(effectiveHardMaxActive, oreBudgetHeadroom);
+        }
+    }
+
+    const softExcess = oreEntities.length + incomingCount - effectiveMaxActive;
     if (softExcess <= 0) {
         return;
     }
@@ -219,8 +246,12 @@ export function enforceOreEntityCap(
         if (item.pos && playerPositions.length > 0) {
             for (let p = 0; p < playerPositions.length; p++) {
                 const pp = playerPositions[p]!;
-                const dx = item.pos.x - pp.x;
-                const dy = item.pos.y - pp.y;
+                let dx = item.pos.x - pp.x;
+                let dy = item.pos.y - pp.y;
+                if (dx >= BOUNDARY) dx -= ORE_WORLD_PERIOD;
+                else if (dx < -BOUNDARY) dx += ORE_WORLD_PERIOD;
+                if (dy >= BOUNDARY) dy -= ORE_WORLD_PERIOD;
+                else if (dy < -BOUNDARY) dy += ORE_WORLD_PERIOD;
                 const dSq = dx * dx + dy * dy;
                 if (dSq < minDistSq) {
                     minDistSq = dSq;
@@ -241,6 +272,18 @@ export function enforceOreEntityCap(
         }
     }
 
+    const evictOre = (oreUuid: string) => {
+        const ent = entities.get(oreUuid);
+        if (budget && ent) {
+            const tag = ent.components.get(EntityBudgetTag);
+            if (tag) {
+                budget.release(tag.kind);
+                ent.components.delete(EntityBudgetTag);
+            }
+        }
+        entities.delete(oreUuid);
+    };
+
     // Evict off-screen / far-from-players chunks first:
     // 1. Lowest rarity first (common -> industrial -> rare -> jackpot)
     // 2. Oldest spawnedAt first
@@ -252,12 +295,13 @@ export function enforceOreEntityCap(
     );
     const evictedOffscreen = Math.min(softExcess, offscreenOres.length);
     for (let i = 0; i < evictedOffscreen; i++) {
-        entities.delete(offscreenOres[i]!.uuid);
+        evictOre(offscreenOres[i]!.uuid);
     }
 
-    // Never evict near-player loot unless the extreme hard emergency ceiling is exceeded.
+    // Never evict near-player loot unless the extreme hard emergency ceiling
+    // (or classic entity budget ceiling) is exceeded.
     const remainingAfterSoft = oreEntities.length - evictedOffscreen;
-    const hardExcess = remainingAfterSoft + incomingCount - hardMaxActive;
+    const hardExcess = remainingAfterSoft + incomingCount - effectiveHardMaxActive;
     if (hardExcess > 0 && nearOres.length > 0) {
         nearOres.sort((a, b) =>
             (b.minDistSq - a.minDistSq)
@@ -266,7 +310,7 @@ export function enforceOreEntityCap(
         );
         const evictedNear = Math.min(hardExcess, nearOres.length);
         for (let i = 0; i < evictedNear; i++) {
-            entities.delete(nearOres[i]!.uuid);
+            evictOre(nearOres[i]!.uuid);
         }
     }
 }
@@ -631,7 +675,7 @@ const AsteroidDestroyedSystem = new System({
             : (conquestActive ? 3 : 0);
         if (commodity && yieldQty > 0) {
             const chunks = oreChunkTons(yieldQty);
-            enforceOreEntityCap(entities, chunks.length);
+            enforceOreEntityCap(entities, chunks.length, MAX_ACTIVE_ORE_ENTITIES, budget);
             for (let idx = 0; idx < chunks.length; idx++) {
                 const tons = chunks[idx];
                 let ore: Entity;

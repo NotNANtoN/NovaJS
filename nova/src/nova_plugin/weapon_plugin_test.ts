@@ -38,6 +38,7 @@ import {
 import { DestructionStartedComponent } from './destruction_state';
 import { DisabledComponent } from './death_plugin';
 import { JumpStateComponent } from './jump_plugin';
+import { LANDING_DESCENT_DURATION_MS, LandingStateComponent } from './landing_state';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import {
     CombatAuthority, CombatAuthorityComponent, CombatLedger,
@@ -384,19 +385,33 @@ describe('authoritative server intent scheduling', () => {
         phaseStartedAt: 1, transitionAt: 1000, requiresAdjacency: true,
         arrivalSoundPending: false,
     };
-    for (const reason of ['death', 'jump', 'disabled', 'zero armor'] as const) {
+    const landingDescent = {
+        phase: 'descending' as const,
+        planetId: 'nova:128',
+        planetUuid: 'planet nova:128',
+        planetX: 0,
+        planetY: 0,
+        startX: 100,
+        startY: 0,
+        startedAt: 1,
+        elapsedMs: 100,
+        durationMs: LANDING_DESCENT_DURATION_MS,
+    };
+    for (const reason of ['death', 'jump', 'landing', 'disabled', 'zero armor'] as const) {
         it(`cancels pending and blocked intents on ${reason}, including recovery`, () => {
             const f = setup();
             f.send(1, 2);
             f.tick(0);
             if (reason === 'death') f.ship.components.set(DestructionStartedComponent, true);
             if (reason === 'jump') f.ship.components.set(JumpStateComponent, jump);
+            if (reason === 'landing') f.ship.components.set(LandingStateComponent, landingDescent);
             if (reason === 'disabled') f.ship.components.set(DisabledComponent, true);
             if (reason === 'zero armor') f.ship.components.set(ArmorComponent, new Stat({ current: 0, max: 100, recharge: 0 }));
             f.send(2, 3);
             f.tick(500);
             f.ship.components.delete(DestructionStartedComponent);
             f.ship.components.delete(JumpStateComponent);
+            f.ship.components.delete(LandingStateComponent);
             f.ship.components.delete(DisabledComponent);
             f.ship.components.delete(ArmorComponent);
             f.send(2, 3, 4);

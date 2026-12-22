@@ -1,6 +1,6 @@
 import * as t from 'io-ts';
 import { PlanetData } from "novadatainterface/PlanetData";
-import { Emit, Entities, GetEntity, UUID } from 'nova_ecs/arg_types';
+import { Emit, EmitNow, Entities, GetEntity, UUID } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { BOUNDARY, Position } from 'nova_ecs/datatypes/position';
@@ -549,8 +549,10 @@ export const LandingLifecycleSystem = new System({
     args: [
         LandingStateComponent,
         MovementStateComponent,
+        UUID,
         GetEntity,
         Emit,
+        EmitNow,
         Entities,
         Optional(TimeResource),
         Optional(PlatformResource),
@@ -566,8 +568,10 @@ export const LandingLifecycleSystem = new System({
     step(
         landing,
         movement,
+        selfUuid,
         entity,
         emit,
+        emitNow,
         entities,
         time,
         platform,
@@ -669,12 +673,25 @@ export const LandingLifecycleSystem = new System({
                 landingInput.watchStartedAt = undefined;
                 landingInput.lastObservedHp = undefined;
             }
-            entity.components.delete(LandingStateComponent);
-            emit(LandEvent, { id: landing.planetId, uuid: landing.planetUuid });
-            emit(LandingResultEvent, {
-                outcome: 'landed',
-                planetName,
-            });
+            landing.elapsedMs = landing.durationMs;
+            const landPayload = { id: landing.planetId, uuid: landing.planetUuid };
+            // Emit synchronously so LandSystem detaches the ship in the exact same tick
+            // before LandingEffectSystem and OutboundMultiplayer run (zero 1-frame pop-back flash).
+            emitNow(LandEvent, landPayload);
+            const detached = !entities.has(selfUuid);
+            if (entity.components.has(LandingStateComponent)) {
+                // No LandSystem installed (e.g. headless test) — clean up locally.
+                entity.components.delete(LandingStateComponent);
+                emit(LandingResultEvent, {
+                    outcome: 'landed',
+                    planetName,
+                });
+            } else if (detached) {
+                emit(LandingResultEvent, {
+                    outcome: 'landed',
+                    planetName,
+                });
+            }
             return;
         }
 

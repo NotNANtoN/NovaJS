@@ -39,6 +39,7 @@ import {
     CONQUEST_REPAIR_DWELL_MS,
     CONQUEST_UPGRADED_MAGNET_RADIUS,
     ConquestBotBrain,
+    ConquestBotBrainComponent,
     ConquestBotCargoEntry,
     ConquestBotComponent,
     ConquestBotMode,
@@ -784,6 +785,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             clearBotHarvestBeam(botEntity, botUuid, runtime);
             if (botEntity.components.has(LandingStateComponent)) {
                 botEntity.components.delete(LandingStateComponent);
+                delete botEntity.components.get(ConquestBotBrainComponent)?.pendingDockReason;
             }
             if (disabled || isDying) {
                 disengageShip(targetComp, weapons);

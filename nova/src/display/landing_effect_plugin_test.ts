@@ -187,6 +187,30 @@ describe('LandingEffectPlugin', () => {
         expect(gfx.container.scale.x).toBe(1);
         expect(gfx.container.alpha).toBeLessThanOrEqual(0.2);
 
+        // During decloak fade-in (cloaked: false, alpha < 1), LandingEffectSystem also preserves fade-in alpha
+        gfx.container.alpha = 0.45;
+        LandingEffectSystem.step(
+            { id: 'nova:128' } as never,
+            mov,
+            gfx as never,
+            landingState('ascending', LANDING_ASCENT_DURATION_MS * 0.9),
+            undefined,
+            { cloaked: false, transitionStartedAt: 0, alpha: 0.45 },
+            undefined,
+        );
+        expect(gfx.container.alpha).toBeLessThanOrEqual(0.45);
+        LandingEffectSystem.step(
+            { id: 'nova:128' } as never,
+            mov,
+            gfx as never,
+            undefined,
+            undefined,
+            { cloaked: false, transitionStartedAt: 0, alpha: 0.45 },
+            undefined,
+        );
+        expect(gfx.container.scale.x).toBe(1);
+        expect(gfx.container.alpha).toBeCloseTo(0.45, 5);
+
         // When JumpStateComponent is present, LandingEffectSystem yields completely
         gfx.container.scale.set(1, 1);
         gfx.container.alpha = 0.4;

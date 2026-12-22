@@ -722,6 +722,30 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
     });
 
     it('startNewRound increments Round #, resets all online + offline FFA pilots, blocks stale client rollback, and leaves Story & Conquest 100% untouched', async () => {
+        const { LANDING_DESCENT_DURATION_MS, LandingStateComponent } = await import('./landing_state');
+        const { HarvestBeamStateComponent, HarvestRequestComponent } = await import('./planetary_harvest_plugin');
+        ffaEntity.components.set(LandingStateComponent, {
+            phase: 'descending' as const,
+            planetId: 'nova:128',
+            planetUuid: 'planet nova:128',
+            planetX: 0,
+            planetY: 0,
+            startX: 100,
+            startY: 0,
+            startedAt: 100,
+            elapsedMs: 300,
+            durationMs: LANDING_DESCENT_DURATION_MS,
+        });
+        ffaEntity.components.set(HarvestRequestComponent, { active: true, planetId: 'nova:128', sequence: 1 });
+        ffaEntity.components.set(HarvestBeamStateComponent, {
+            active: true,
+            planetId: 'nova:128',
+            planetUuid: 'planet nova:128',
+            commodity: 'Metal',
+            rarity: 'common' as const,
+            progress: 0.4,
+        });
+
         const resp = await fetch(`${baseUrl}/debug/action`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -753,6 +777,9 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
 
         // 1. Live online FFA pilot reset to starter Shuttle, empty holds, 0 kills, starting credits,
         //    AND stays anchored in active Frontier room (nova:129) so landing succeeds without HTTP 409!
+        expect(ffaEntity.components.has(LandingStateComponent)).toBeFalse();
+        expect(ffaEntity.components.has(HarvestRequestComponent)).toBeFalse();
+        expect(ffaEntity.components.has(HarvestBeamStateComponent)).toBeFalse();
         expect(ffaEntity.components.get(ShipComponent)?.id).toBe(CONQUEST_STARTING_SHIP_ID);
         const liveFfaState = ffaEntity.components.get(PlayerStateComponent)!;
         expect(liveFfaState.shipId).toBe(CONQUEST_STARTING_SHIP_ID);
