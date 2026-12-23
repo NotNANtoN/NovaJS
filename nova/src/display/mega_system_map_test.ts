@@ -252,17 +252,31 @@ describe('Rule-based bot dogfighting improvements', () => {
         expect(picked?.id).toBe('nova:130');
     });
 
-    it('scales map planet icons proportionally from stations/moons up to gas giants while staying within bounds', () => {
-        const station = computeMapPlanetIconSize(70, 19, 10, 28, true);
-        const smallMoon = computeMapPlanetIconSize(75, 19, 10, 28, false);
-        const earth = computeMapPlanetIconSize(130, 19, 10, 28, false);
-        const gasGiant = computeMapPlanetIconSize(220, 19, 10, 28, false);
+    it('scales map planet icons proportionally from stations/dwarfs/moons up to gas giants while staying within bounds', () => {
+        const station = computeMapPlanetIconSize(70, 19, 7.5, 28, true);
+        const smallMoon = computeMapPlanetIconSize(75, 19, 7.5, 28, false);
+        const ceres = computeMapPlanetIconSize(104, 19, 7.5, 28, false, true);
+        const haumea = computeMapPlanetIconSize(136, 19, 7.5, 28, false, true);
+        const earth = computeMapPlanetIconSize(130, 19, 7.5, 28, false);
+        const gasGiant = computeMapPlanetIconSize(220, 19, 7.5, 28, false);
 
-        expect(station).toBeGreaterThanOrEqual(10);
+        expect(station).toBeGreaterThanOrEqual(7.5);
+        expect(ceres).toBeGreaterThanOrEqual(7.5);
+        expect(ceres).toBeLessThan(earth * 0.6);
+        expect(haumea).toBeLessThan(earth * 0.6);
         expect(station).toBeLessThan(smallMoon);
         expect(smallMoon).toBeLessThan(earth);
         expect(earth).toBeLessThan(gasGiant);
         expect(gasGiant).toBeLessThanOrEqual(28);
+
+        // Radar minimap: dwarfs (100-136px sprites) stay noticeably smaller than Earth (11px)
+        const radarPluto = computeMapPlanetIconSize(118, 11, 4.5, 15, false, true);
+        const radarHaumea = computeMapPlanetIconSize(136, 11, 4.5, 15, false, true);
+        const radarEarth = computeMapPlanetIconSize(130, 11, 4.5, 15, false, false);
+        expect(radarPluto).toBeGreaterThanOrEqual(4.5);
+        expect(radarPluto).toBeLessThan(6.5);
+        expect(radarHaumea).toBeLessThan(6.5);
+        expect(radarEarth).toBeCloseTo(11, 1);
     });
 
     it('builds role-specific Inspector Card summaries with live market demand and clears selection on empty click', () => {

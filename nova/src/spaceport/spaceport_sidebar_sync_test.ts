@@ -552,4 +552,44 @@ describe('spaceport sidebar status bar synchronization', () => {
             globalThis.fetch = prevFetch;
         }
     });
+
+    it('mounts every dialog container including Hangar inside Spaceport.container after build()', async () => {
+        const planet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            flags: 0x0001 | 0x0002 | 0x0004 | 0x0008,
+            inhabited: true,
+            canLand: true,
+        };
+        gameData.data.Planet.map.set(planet.id, planet);
+
+        const spaceport = new Spaceport(gameData as any, planet, controlEvents);
+        await spaceport.buildPromise;
+
+        const dialogContainers = (spaceport as any).dialogContainers as Set<unknown>;
+        const hangar = (spaceport as any).hangar;
+        expect(dialogContainers.has(hangar.container)).toBeTrue();
+        for (const container of dialogContainers) {
+            expect(spaceport.container.children).toContain(container as any);
+        }
+
+        const ffaState = createInitialPlayerState();
+        ffaState.gameMode = 'ffa_mega';
+        ffaState.planetHangar = { [planet.id]: { 'Exotic Matter': 2 } };
+        const ship = new Entity()
+            .addComponent(PlayerStateComponent, ffaState)
+            .addComponent(ShipDataComponent, getDefaultShipData());
+        (spaceport as any).input = ship;
+        (spaceport as any).data = planet;
+
+        const hangarDonePromise = hangar.show(ship);
+        await Promise.resolve();
+        expect(hangar.container.visible).toBeTrue();
+        expect((hangar as any).entries.length).toBe(1);
+        expect((hangar as any).entries[0].commodity).toBe('Exotic Matter');
+        (hangar as any).done();
+        await hangarDonePromise;
+        expect(hangar.container.visible).toBeFalse();
+    });
 });
