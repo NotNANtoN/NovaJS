@@ -65,7 +65,12 @@ export const V5_OBS_DIM = V5_THR_DATA_OFF + V5_MAX_THREATS * V5_THR_DIM; // 169
 export const DOGFIGHT_HIDDEN1 = DOGFIGHT_V2_H1;
 export const DOGFIGHT_HIDDEN2 = DOGFIGHT_V2_H2;
 
-export type DogfightArch = 'mlp_tanh' | 'res_silu_rmsnorm' | 'res_gru_silu' | 'deepsets_gru_v5';
+export type DogfightArch =
+    | 'mlp_tanh'
+    | 'res_silu_rmsnorm'
+    | 'res_gru_silu'
+    | 'deepsets_gru_v5'
+    | 'attn_gru_v6';
 
 export interface DogfightMlpWeightsJson {
     version: number;
@@ -116,10 +121,14 @@ export interface DogfightMlpWeightsJson {
     pb1?: number[];
     p2?: number[] | string;
     pb2?: number[];
+    pa?: number[];
+    pab?: number;
     t1?: number[] | string;
     tb1?: number[];
     t2?: number[] | string;
     tb2?: number[];
+    ta?: number[];
+    tab?: number;
     meta?: Record<string, unknown>;
 }
 
@@ -150,10 +159,14 @@ export interface DogfightMlpRuntime {
     readonly pb1?: Float32Array;
     readonly p2?: Float32Array;
     readonly pb2?: Float32Array;
+    readonly pa?: Float32Array;
+    readonly pab?: number;
     readonly t1?: Float32Array;
     readonly tb1?: Float32Array;
     readonly t2?: Float32Array;
     readonly tb2?: Float32Array;
+    readonly ta?: Float32Array;
+    readonly tab?: number;
 }
 
 const B64_LUT = new Int16Array(128).fill(-1);
@@ -211,9 +224,9 @@ export function loadDogfightWeights(
     if (!json || !json.trained || json.actDim !== DOGFIGHT_ACT_DIM) {
         return undefined;
     }
-    // v5 DeepSets permutation-invariant multi-entity pooling + 16-unit Recurrent GRU + LinearSkip
+    // v5 DeepSets / v6 Urgency-Attention DeepSets + 16-unit Recurrent GRU + LinearSkip
     if (
-        json.arch === 'deepsets_gru_v5'
+        (json.arch === 'deepsets_gru_v5' || json.arch === 'attn_gru_v6')
         && json.obsDim === V5_OBS_DIM
         && json.hidden1 === DOGFIGHT_RES_H
         && json.hidden2 === DOGFIGHT_RES_H
@@ -226,6 +239,10 @@ export function loadDogfightWeights(
         && json.tb1 && json.tb1.length === V5_THR_H
         && json.t2 && weightLen(json.t2) === V5_THR_OUT * V5_THR_H
         && json.tb2 && json.tb2.length === V5_THR_OUT
+        && (json.arch !== 'attn_gru_v6' || (
+            json.pa && json.pa.length === V5_PROJ_OUT
+            && json.ta && json.ta.length === V5_THR_OUT
+        ))
         && weightLen(json.w1) === DOGFIGHT_RES_H * V5_TRUNK_IN
         && json.b1.length === DOGFIGHT_RES_H
         && weightLen(json.w2) === DOGFIGHT_RES_H * DOGFIGHT_RES_H
@@ -241,9 +258,10 @@ export function loadDogfightWeights(
         && json.bGh && json.bGh.length === 3 * DOGFIGHT_GRU_H
         && json.wG && weightLen(json.wG) === DOGFIGHT_RES_H * DOGFIGHT_GRU_H
     ) {
+        const isV6 = json.arch === 'attn_gru_v6';
         return {
-            version: json.version || 5,
-            arch: 'deepsets_gru_v5',
+            version: json.version || (isV6 ? 6 : 5),
+            arch: json.arch,
             trained: true,
             obsDim: V5_OBS_DIM,
             h1: DOGFIGHT_RES_H,
@@ -254,10 +272,14 @@ export function loadDogfightWeights(
             pb1: decodeWeightArray(json.pb1),
             p2: decodeWeightArray(json.p2, json.scaleP2),
             pb2: decodeWeightArray(json.pb2),
+            pa: isV6 && json.pa ? decodeWeightArray(json.pa) : undefined,
+            pab: isV6 ? (json.pab ?? 0) : undefined,
             t1: decodeWeightArray(json.t1, json.scaleT1),
             tb1: decodeWeightArray(json.tb1),
             t2: decodeWeightArray(json.t2, json.scaleT2),
             tb2: decodeWeightArray(json.tb2),
+            ta: isV6 && json.ta ? decodeWeightArray(json.ta) : undefined,
+            tab: isV6 ? (json.tab ?? 0) : undefined,
             w1: decodeWeightArray(json.w1, json.scaleW1),
             b1: decodeWeightArray(json.b1),
             w2: decodeWeightArray(json.w2, json.scaleW2),
@@ -426,8 +448,12 @@ const SCRATCH_GRU_H = new Float32Array(3 * DOGFIGHT_GRU_H);
 const SCRATCH_GRU_ZERO = new Float32Array(DOGFIGHT_GRU_H);
 const SCRATCH_V5_PROJ_H = new Float32Array(V5_PROJ_H);
 const SCRATCH_V5_PROJ_OUT = new Float32Array(V5_PROJ_OUT);
+const SCRATCH_V6_PROJ_EMB = new Float32Array(V5_MAX_PROJS * V5_PROJ_OUT);
+const SCRATCH_V6_PROJ_LOGIT = new Float32Array(V5_MAX_PROJS);
 const SCRATCH_V5_THR_H = new Float32Array(V5_THR_H);
 const SCRATCH_V5_THR_OUT = new Float32Array(V5_THR_OUT);
+const SCRATCH_V6_THR_EMB = new Float32Array(V5_MAX_THREATS * V5_THR_OUT);
+const SCRATCH_V6_THR_LOGIT = new Float32Array(V5_MAX_THREATS);
 const SCRATCH_V5_TRUNK_IN = new Float32Array(V5_TRUNK_IN);
 export const SCRATCH_DOGFIGHT_OBS = new Float32Array(DOGFIGHT_OBS_DIM);
 export const SCRATCH_DOGFIGHT_V5_OBS = new Float32Array(V5_OBS_DIM);
@@ -495,7 +521,11 @@ export function evalDogfightV5Policy(
         SCRATCH_V5_TRUNK_IN[i] = obs[i]!;
     }
 
-    // 2. Projectile DeepSets: 7 -> 20 (SiLU) -> 12 (SiLU), maxPool + sumPool/3
+    // 2. Projectile DeepSets: 7 -> 20 (SiLU) -> 12 (SiLU)
+    //    v5: maxPool + sumPool/3   |   v6: maxPool + urgency-attention softmax pool
+    const useAttn = weights.arch === 'attn_gru_v6';
+    const pa = useAttn ? weights.pa! : undefined;
+    const pab = useAttn ? (weights.pab ?? 0) : 0;
     const pMaxOff = V5_CORE_DIM;
     const pSumOff = V5_CORE_DIM + V5_PROJ_OUT;
     const pCountRaw = obs[V5_PROJ_COUNT_OFF]!;
@@ -510,6 +540,7 @@ export function evalDogfightV5Policy(
             SCRATCH_V5_TRUNK_IN[pMaxOff + k] = -Infinity;
             SCRATCH_V5_TRUNK_IN[pSumOff + k] = 0;
         }
+        let maxAL = -Infinity;
         for (let n = 0; n < pCount; n++) {
             const xOff = V5_PROJ_DATA_OFF + n * V5_PROJ_DIM;
             for (let i = 0; i < V5_PROJ_H; i++) {
@@ -524,6 +555,8 @@ export function evalDogfightV5Policy(
                     + p1[wOff + 6]! * obs[xOff + 6]!;
                 SCRATCH_V5_PROJ_H[i] = fastSiLU(s);
             }
+            const eBase = n * V5_PROJ_OUT;
+            let aScore = pab;
             for (let i = 0; i < V5_PROJ_OUT; i++) {
                 let s = pb2[i]!;
                 const wOff = i * V5_PROJ_H;
@@ -538,16 +571,45 @@ export function evalDogfightV5Policy(
                 if (v > SCRATCH_V5_TRUNK_IN[pMaxOff + i]!) {
                     SCRATCH_V5_TRUNK_IN[pMaxOff + i] = v;
                 }
-                SCRATCH_V5_TRUNK_IN[pSumOff + i] = SCRATCH_V5_TRUNK_IN[pSumOff + i]! + v;
+                if (pa) {
+                    SCRATCH_V6_PROJ_EMB[eBase + i] = v;
+                    aScore += pa[i]! * v;
+                } else {
+                    SCRATCH_V5_TRUNK_IN[pSumOff + i] = SCRATCH_V5_TRUNK_IN[pSumOff + i]! + v;
+                }
+            }
+            if (pa) {
+                SCRATCH_V6_PROJ_LOGIT[n] = aScore;
+                if (aScore > maxAL) maxAL = aScore;
             }
         }
-        const inv3 = 1 / 3;
-        for (let k = 0; k < V5_PROJ_OUT; k++) {
-            SCRATCH_V5_TRUNK_IN[pSumOff + k] = SCRATCH_V5_TRUNK_IN[pSumOff + k]! * inv3;
+        if (pa) {
+            let wSum = 0;
+            for (let n = 0; n < pCount; n++) {
+                const ew = Math.exp(SCRATCH_V6_PROJ_LOGIT[n]! - maxAL);
+                SCRATCH_V6_PROJ_LOGIT[n] = ew;
+                wSum += ew;
+            }
+            const invW = wSum > 1e-12 ? 1 / wSum : 1 / pCount;
+            for (let n = 0; n < pCount; n++) {
+                const wn = SCRATCH_V6_PROJ_LOGIT[n]! * invW;
+                const eBase = n * V5_PROJ_OUT;
+                for (let k = 0; k < V5_PROJ_OUT; k++) {
+                    SCRATCH_V5_TRUNK_IN[pSumOff + k] = SCRATCH_V5_TRUNK_IN[pSumOff + k]! + wn * SCRATCH_V6_PROJ_EMB[eBase + k]!;
+                }
+            }
+        } else {
+            const inv3 = 1 / 3;
+            for (let k = 0; k < V5_PROJ_OUT; k++) {
+                SCRATCH_V5_TRUNK_IN[pSumOff + k] = SCRATCH_V5_TRUNK_IN[pSumOff + k]! * inv3;
+            }
         }
     }
 
-    // 3. Threat Ship DeepSets: 7 -> 16 (SiLU) -> 12 (SiLU), maxPool + sumPool/2
+    // 3. Threat Ship DeepSets: 7 -> 16 (SiLU) -> 12 (SiLU)
+    //    v5: maxPool + sumPool/2   |   v6: maxPool + attention softmax pool
+    const ta = useAttn ? weights.ta! : undefined;
+    const tab = useAttn ? (weights.tab ?? 0) : 0;
     const tMaxOff = pSumOff + V5_PROJ_OUT;
     const tSumOff = tMaxOff + V5_THR_OUT;
     const tCountRaw = obs[V5_THR_COUNT_OFF]!;
@@ -562,6 +624,7 @@ export function evalDogfightV5Policy(
             SCRATCH_V5_TRUNK_IN[tMaxOff + k] = -Infinity;
             SCRATCH_V5_TRUNK_IN[tSumOff + k] = 0;
         }
+        let maxAL = -Infinity;
         for (let n = 0; n < tCount; n++) {
             const xOff = V5_THR_DATA_OFF + n * V5_THR_DIM;
             for (let i = 0; i < V5_THR_H; i++) {
@@ -576,6 +639,8 @@ export function evalDogfightV5Policy(
                     + t1[wOff + 6]! * obs[xOff + 6]!;
                 SCRATCH_V5_THR_H[i] = fastSiLU(s);
             }
+            const eBase = n * V5_THR_OUT;
+            let aScore = tab;
             for (let i = 0; i < V5_THR_OUT; i++) {
                 let s = tb2[i]!;
                 const wOff = i * V5_THR_H;
@@ -590,11 +655,37 @@ export function evalDogfightV5Policy(
                 if (v > SCRATCH_V5_TRUNK_IN[tMaxOff + i]!) {
                     SCRATCH_V5_TRUNK_IN[tMaxOff + i] = v;
                 }
-                SCRATCH_V5_TRUNK_IN[tSumOff + i] = SCRATCH_V5_TRUNK_IN[tSumOff + i]! + v;
+                if (ta) {
+                    SCRATCH_V6_THR_EMB[eBase + i] = v;
+                    aScore += ta[i]! * v;
+                } else {
+                    SCRATCH_V5_TRUNK_IN[tSumOff + i] = SCRATCH_V5_TRUNK_IN[tSumOff + i]! + v;
+                }
+            }
+            if (ta) {
+                SCRATCH_V6_THR_LOGIT[n] = aScore;
+                if (aScore > maxAL) maxAL = aScore;
             }
         }
-        for (let k = 0; k < V5_THR_OUT; k++) {
-            SCRATCH_V5_TRUNK_IN[tSumOff + k] = SCRATCH_V5_TRUNK_IN[tSumOff + k]! * 0.5;
+        if (ta) {
+            let wSum = 0;
+            for (let n = 0; n < tCount; n++) {
+                const ew = Math.exp(SCRATCH_V6_THR_LOGIT[n]! - maxAL);
+                SCRATCH_V6_THR_LOGIT[n] = ew;
+                wSum += ew;
+            }
+            const invW = wSum > 1e-12 ? 1 / wSum : 1 / tCount;
+            for (let n = 0; n < tCount; n++) {
+                const wn = SCRATCH_V6_THR_LOGIT[n]! * invW;
+                const eBase = n * V5_THR_OUT;
+                for (let k = 0; k < V5_THR_OUT; k++) {
+                    SCRATCH_V5_TRUNK_IN[tSumOff + k] = SCRATCH_V5_TRUNK_IN[tSumOff + k]! + wn * SCRATCH_V6_THR_EMB[eBase + k]!;
+                }
+            }
+        } else {
+            for (let k = 0; k < V5_THR_OUT; k++) {
+                SCRATCH_V5_TRUNK_IN[tSumOff + k] = SCRATCH_V5_TRUNK_IN[tSumOff + k]! * 0.5;
+            }
         }
     }
 
@@ -740,7 +831,7 @@ export function evalDogfightPolicy(
     gruHidden?: Float32Array,
 ): boolean {
     if (!weights) return false;
-    if (weights.arch === 'deepsets_gru_v5') {
+    if (weights.arch === 'deepsets_gru_v5' || weights.arch === 'attn_gru_v6') {
         return evalDogfightV5Policy(obs, outActions, weights, gruHidden);
     }
     if (weights.arch === 'res_silu_rmsnorm' || weights.arch === 'res_gru_silu') {
@@ -1406,6 +1497,7 @@ export function packDogfightV5Proj(
     pvx: number,
     pvy: number,
     isGuided: number,
+    usePerpMiss = false,
 ): void {
     const off = V5_PROJ_DATA_OFF + slot * V5_PROJ_DIM;
     const pdx = wrappedDelta(selfX, px);
@@ -1418,12 +1510,15 @@ export function packDogfightV5Proj(
     const evy = pdvx * sinT - pdvy * cosT;
     const vSq = evx * evx + evy * evy;
     const tca = vSq > 1e-3 ? clamp(-(ex * evx + ey * evy) / vSq, 0, 1.5) : 1.5;
-    const missX = ex + evx * tca;
+    // v5 kept legacy ego-X missX for exact backward compatibility; v6 uses exact 360-degree signed 2D miss distance!
+    const missVal = usePerpMiss
+        ? (vSq > 1e-3 ? (ex * evy - ey * evx) / Math.sqrt(vSq) : ex)
+        : (ex + evx * tca);
     outV5[off] = clamp(ex / 600, -1, 1);
     outV5[off + 1] = clamp(ey / 600, -1, 1);
     outV5[off + 2] = clamp(evx / 900, -1, 1);
     outV5[off + 3] = clamp(evy / 900, -1, 1);
-    outV5[off + 4] = clamp(missX / 120, -1, 1);
+    outV5[off + 4] = clamp(missVal / 120, -1, 1);
     outV5[off + 5] = clamp(1 - tca / 1.5, 0, 1);
     outV5[off + 6] = isGuided > 0.5 ? 1 : 0;
 }

@@ -119,6 +119,8 @@ export function buyBotUpgradesWithNeuralShopper(params: {
     selfProfile: ShipCombatProfile;
     cargoCap: number;
     maxPurchases?: number;
+    matchTimeRemainingNorm?: number;
+    creditsPerMinNorm?: number;
     weights?: MacroPolicyRuntime;
     telemetry?: ConquestTelemetryHook;
 }): { hullUpgraded: boolean; outfitsBought: number } {
@@ -131,6 +133,8 @@ export function buyBotUpgradesWithNeuralShopper(params: {
         selfProfile,
         cargoCap,
         maxPurchases = 4,
+        matchTimeRemainingNorm,
+        creditsPerMinNorm,
         weights,
         telemetry,
     } = params;
@@ -161,6 +165,8 @@ export function buyBotUpgradesWithNeuralShopper(params: {
             curSpeed: Math.max(100, curProfile.speed || selfProfile.speed),
             curTurnRate: curShip?.physics.turnRate ?? 2.6,
             curCargoCap: Math.max(12, curShip?.cargoCapacity ?? cargoCap),
+            matchTimeRemainingNorm,
+            creditsPerMinNorm,
         };
 
         const choice = chooseNeuralDockPurchase({
@@ -244,18 +250,24 @@ export interface RlMacroStepParams {
     ensureShipSummaries: () => void;
 }
 
-function sellableTonsAtPlanet(botState: ConquestBotState, planetId: string): number {
+function sellableCargoAtPlanet(
+    botState: ConquestBotState,
+    planetId: string,
+): { tons: number; value: number } {
     const cargo = botState.carriedCargo;
-    if (!cargo || cargo.length === 0) return 0;
-    let total = 0;
+    if (!cargo || cargo.length === 0) return { tons: 0, value: 0 };
+    let tons = 0;
+    let value = 0;
     for (let i = 0; i < cargo.length; i++) {
         const entry = cargo[i]!;
-        if (entry.tons <= 0) continue;
+        const t = Math.max(0, Math.floor(entry.tons));
+        if (t <= 0) continue;
         if (!entry.originPlanetId || !sameResourceId(entry.originPlanetId, planetId)) {
-            total += entry.tons;
+            tons += t;
+            value += t * conquestCargoUnitPrice(entry.commodity);
         }
     }
-    return total;
+    return { tons, value };
 }
 
 /**
@@ -330,8 +342,10 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
         const ratio = selfRating / Math.max(1, cand.combatRating);
         const estCost = 20_000 + cand.tier * 35_000 + cand.tier * cand.tier * 18_000;
         const bounty = Math.max(4_500, estCost * 0.35);
+        const missingHp = 1 - cand.hpRatio;
         const util = Math.log2(Math.max(0.1, ratio)) * 2.5
-            + (1 - cand.hpRatio) * 2.0
+            + missingHp * 2.0
+            + missingHp * missingHp * 2.5
             - d / 900
             + bounty / 80_000;
         if (util > bestOppUtil) {
@@ -386,6 +400,7 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
     let safePlanetId: string | undefined;
     let safePlanetDist = 3_000;
     let sellableAtSafe = 0;
+    let sellableValueAtSafe = 0;
     let harvestPlanetDist = 3_000;
     let bestSafeSc = -Infinity;
     let bestHarvSc = -Infinity;
@@ -399,13 +414,14 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
             bestHarvSc = sc;
             harvestPlanetDist = d;
         }
-        const sellable = sellableTonsAtPlanet(botState, planet.id);
-        if (carriedTons <= 0 || sellable > 0) {
+        const sell = sellableCargoAtPlanet(botState, planet.id);
+        if (carriedTons <= 0 || sell.tons > 0) {
             if (sc > bestSafeSc) {
                 bestSafeSc = sc;
                 safePlanetId = planet.id;
                 safePlanetDist = d;
-                sellableAtSafe = sellable;
+                sellableAtSafe = sell.tons;
+                sellableValueAtSafe = sell.value;
             }
         }
     }
@@ -479,14 +495,16 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
     // Extended real-economy features (32..37)
     obs[32] = clamp(1 - (nowMs % 180_000) / 180_000, 0, 1); // matchTimeRemainingNorm
     obs[33] = clamp((botState.gatheredCredits + estimatedCargoCredits) / Math.max(15_000, nextCost * 2), 0, 1);
-    obs[34] = clamp((sellableAtSafe * 1_600) / nextCost, 0, 1); // sellableValueAtNearestPlanetNorm
-    obs[35] = carriedTons > sellableAtSafe ? clamp(((carriedTons - sellableAtSafe) * 1_500) / nextCost, 0, 1) : 0;
+    obs[34] = clamp(sellableValueAtSafe / nextCost, 0, 1); // true commodity-priced sellable value!
+    obs[35] = estimatedCargoCredits > sellableValueAtSafe
+        ? clamp((estimatedCargoCredits - sellableValueAtSafe) / nextCost, 0, 1)
+        : 0;
     obs[36] = systemPlanets.length >= 2 ? clamp(1 - harvestPlanetDist / 3_500, 0, 1) : 0;
     obs[37] = recentDps > 0.5 ? 1 : 0;
 
     // v3 Trade-ROI, Upgrade-Readiness & Proactive-Haul features (38..43)
     if (obs.length >= 44) {
-        const sellVal = sellableAtSafe * 1_600;
+        const sellVal = sellableValueAtSafe;
         const travelSec = Math.max(3, safePlanetDist / 160);
         const nearestDanger = safePlanetId ? (tactical.planetDangerMap?.get(safePlanetId) ?? 0) : 0;
         obs[38] = botState.gatheredCredits >= nextCost ? 1 : 0;

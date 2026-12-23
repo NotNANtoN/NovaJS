@@ -456,11 +456,12 @@ def evaluate_suite_v5(model: DeepSetsGruDogfightV5, device: torch.device, episod
     model.eval()
     results: Dict[str, float] = {}
     matchups = [
-        ("retail_heur", 1, 1 | 2, 1.0, 0.0, 0.0),    # #33 FollowAI
-        ("retail_kiter", 1, 1 | 4, 0.0, 1.0, 0.0),   # AceKiter
-        ("retail_v4", 1, 1 | 8, 0.0, 0.0, 1.0),      # FULL-STRENGTH recurrent v4-GRU champion!
-        ("retail_v3", 1, 1 | 16, 0.0, 0.0, 1.0),     # v3 ResNet champion!
-        ("retail_4ffa", 3, 1, 0.30, 0.30, 0.40),     # Retail 4-FFA!
+        ("retail_heur", 1, 1 | 2, 1.0, 0.0, 0.0),         # #33 FollowAI
+        ("retail_kiter", 1, 1 | 4, 0.0, 1.0, 0.0),        # AceKiter
+        ("retail_v4", 1, 1 | 8, 0.0, 0.0, 1.0),           # FULL-STRENGTH recurrent v4-GRU champion!
+        ("retail_v4_ff", 1, 1 | 8 | 32, 0.0, 0.0, 1.0),   # Forward-gun agile fighters vs v4-GRU!
+        ("retail_v3", 1, 1 | 16, 0.0, 0.0, 1.0),          # v3 ResNet champion!
+        ("retail_4ffa", 3, 1, 0.30, 0.30, 0.40),          # Retail 4-FFA!
     ]
     for name, stage, flags, hp, kp, lp in matchups:
         pool = VecRealDogfightV5Pool(4, 8, stage, seed=950_000 + stage * 1000 + flags * 17, flags=flags)
@@ -724,6 +725,9 @@ def main() -> None:
     ap.add_argument("--ent-start", type=float, default=0.0028)
     ap.add_argument("--ent-end", type=float, default=0.0004)
     ap.add_argument("--league-heavy", action="store_true")
+    ap.add_argument("--fast-fighter-boost", action="store_true")
+    ap.add_argument("--hard-dodge", action="store_true")
+    ap.add_argument("--reset-best", action="store_true")
     ap.add_argument("--out-weights", type=str, default=str(DEFAULT_OUT))
     args = ap.parse_args()
 
@@ -753,7 +757,7 @@ def main() -> None:
         model.load_state_dict(ckpt["model"])
         meta0 = ckpt.get("meta", {})
         env_steps = int(meta0.get("steps", 0))
-        best_score = float(meta0.get("score", -1.0))
+        best_score = -1.0 if args.reset_best else float(meta0.get("score", -1.0))
         with torch.no_grad():
             model.turn_log_std.fill_(args.resume_log_std)
         pr0 = run_mech_probes_v5(model, device)
@@ -776,7 +780,8 @@ def main() -> None:
         )
 
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-4)
-    pool = VecRealDogfightV5Pool(args.workers, args.envs_per_worker, stage=1, seed=args.seed, flags=1)
+    init_flags = 1 | (64 if args.fast_fighter_boost else 0) | (128 if args.hard_dodge else 0)
+    pool = VecRealDogfightV5Pool(args.workers, args.envs_per_worker, stage=1, seed=args.seed, flags=init_flags)
     obs = pool.get_obs()
     h_cur = torch.zeros(N, GRU_H, device=device)
 
@@ -935,19 +940,20 @@ def main() -> None:
                 )
 
             if upd % args.eval_every == 0 or upd == total_updates:
-                ev = evaluate_suite_v5(model, device, episodes_target=64)
+                ev = evaluate_suite_v5(model, device, episodes_target=96)
                 pr = run_mech_probes_v5(model, device)
                 score = (
-                    0.22 * ev["retail_heur"]
-                    + 0.18 * ev["retail_kiter"]
+                    0.18 * ev["retail_heur"]
+                    + 0.12 * ev["retail_kiter"]
                     + 0.25 * ev["retail_v4"]
-                    + 0.15 * ev["retail_v3"]
-                    + 0.20 * min(1.0, ev["retail_4ffa"] * 2.0)
+                    + 0.17 * ev["retail_v4_ff"]
+                    + 0.13 * ev["retail_v3"]
+                    + 0.15 * min(1.0, ev["retail_4ffa"] * 2.0)
                 )
                 print(
-                    f"  [EVAL v5-DS-GRU upd {upd:4d}] #33Heur={ev['retail_heur']:5.1%} | Kiter={ev['retail_kiter']:5.1%} | "
-                    f"vsV4={ev['retail_v4']:5.1%} ({ev['retail_v4_ratio']:.2f}x) | vsV3={ev['retail_v3']:5.1%} | "
-                    f"4FFA={ev['retail_4ffa']:5.1%} | SCORE={score:.3f}",
+                    f"  [EVAL v5-DS-GRU upd {upd:4d}] #33={ev['retail_heur']:5.1%} | Kiter={ev['retail_kiter']:5.1%} | "
+                    f"vsV4={ev['retail_v4']:5.1%} ({ev['retail_v4_ratio']:.2f}x) | vsV4_FF={ev['retail_v4_ff']:5.1%} ({ev['retail_v4_ff_ratio']:.2f}x) | "
+                    f"vsV3={ev['retail_v3']:5.1%} | 4FFA={ev['retail_4ffa']:5.1%} | SCORE={score:.3f}",
                     flush=True,
                 )
                 print(
@@ -971,7 +977,7 @@ def main() -> None:
                 torch.save({"model": model.state_dict(), "meta": meta}, CKPT_DIR / "latest.pt")
                 if score > best_score:
                     best_score = score
-                    torch.save({"model": model.state_dict(), "meta": meta}, CKPT_DIR / "best.pt")
+                    torch.save({"model": model.state_dict(), "meta": meta}, CKPT_DIR / "best_v55.pt" if args.reset_best else CKPT_DIR / "best.pt")
                     nb = model.export_json(Path(args.out_weights), meta)
                     print(f"  *** NEW BEST v5-DS-GRU {best_score:.3f}! Exported {args.out_weights} ({nb/1024:.1f} KB) ***", flush=True)
                 # Push checkpoint into rolling v5 self-play league (slots 2..11)

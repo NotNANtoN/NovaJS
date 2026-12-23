@@ -726,7 +726,8 @@ export const FollowAI = new System({
                 buildDogfightObservation(SCRATCH_OBS_INPUT, SCRATCH_DOGFIGHT_OBS);
                 const dogfightWeights = getDogfightWeightsForBot(selfEntity, conquestBot.botId, realmMode);
                 let evalOk = false;
-                if (dogfightWeights?.arch === 'deepsets_gru_v5') {
+                if (dogfightWeights?.arch === 'deepsets_gru_v5' || dogfightWeights?.arch === 'attn_gru_v6') {
+                    const usePerpMiss = dogfightWeights.arch === 'attn_gru_v6';
                     copyDogfightCoreToV5(SCRATCH_DOGFIGHT_OBS, SCRATCH_DOGFIGHT_V5_OBS);
                     const theta = movementState.rotation.angle;
                     const sinT = Math.sin(theta);
@@ -783,6 +784,7 @@ export const FollowAI = new System({
                             SCRATCH_V5_PROJ_PX[k]!, SCRATCH_V5_PROJ_PY[k]!,
                             SCRATCH_V5_PROJ_VX[k]!, SCRATCH_V5_PROJ_VY[k]!,
                             SCRATCH_V5_PROJ_GD[k]!,
+                            usePerpMiss,
                         );
                     }
                     // Pack up to 6 nearest non-primary living hostile ships
