@@ -10,6 +10,7 @@ import { AsteroidComponent } from '../nova_plugin/asteroid_plugin';
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
 import {
     classifyStellarRole,
+    getPlanetHangarInventory,
     isSpaceStationStellar,
     isStellarInhabited,
     planetaryHarvestYieldForPlanet,
@@ -42,7 +43,7 @@ import {
     PlanetTargetComponent,
 } from '../nova_plugin/planet_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
-import { PlayerStateComponent } from '../nova_plugin/player_state';
+import { PlanetHangar, PlayerStateComponent } from '../nova_plugin/player_state';
 import { isFfaMegaRealmMode, RealmModeResource } from '../nova_plugin/realm';
 import { ShipComponent, ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { targetableStellars } from '../nova_plugin/stellar_visibility';
@@ -95,8 +96,9 @@ export function buildPlanetInspectorSummary(params: {
     planet: MegaMapPlanetEntry;
     playerPos: { x: number; y: number };
     marketPorts?: readonly MarketPortSnapshot[];
+    playerHangar?: PlanetHangar;
 }): PlanetInspectorSummary {
-    const { planet, playerPos, marketPorts } = params;
+    const { planet, playerPos, marketPorts, playerHangar } = params;
     const role = classifyStellarRole({
         name: planet.name,
         flags: planet.isStation ? 0x0011 : (planet.isInhabited ? 0x0001 : 0x0021),
@@ -148,6 +150,12 @@ export function buildPlanetInspectorSummary(params: {
     }
     if (lines.length === 0) {
         lines.push({ text: 'Market balanced (standard rates)', color: 0xcbd5e1 });
+    }
+    const stored = getPlanetHangarInventory(playerHangar, planet.planetId ?? planet.uuid);
+    if (stored.length > 0) {
+        const summary = stored.slice(0, 2).map(s => `${s.tons}t ${s.commodity}`).join(', ')
+            + (stored.length > 2 ? ` +${stored.length - 2}` : '');
+        lines.push({ text: `Hangar: ${summary}`, color: 0xfde047 });
     }
     lines.push({ text: 'Mining disabled — mine moons, belts, or comets', color: 0x94a3b8 });
     return {
@@ -606,6 +614,7 @@ export class MegaSystemMap {
         ships: readonly MegaMapShipEntry[];
         comets?: readonly MegaMapCometEntry[];
         marketPorts?: readonly MarketPortSnapshot[];
+        playerHangar?: PlanetHangar;
         now: number;
     }): void {
         const {
@@ -620,6 +629,7 @@ export class MegaSystemMap {
             ships,
             comets = [],
             marketPorts,
+            playerHangar,
             now,
         } = params;
 
@@ -923,6 +933,7 @@ export class MegaSystemMap {
                 planet: selectedPlanet,
                 playerPos,
                 marketPorts,
+                playerHangar,
             });
             const cardW = Math.min(250, Math.max(200, Math.floor(layout.width * 0.36)));
             const cardH = 54 + summary.lines.length * 14;
@@ -1193,6 +1204,7 @@ export const DrawMegaSystemMapSystem: System = new System({
             ships: shipEntries,
             comets: cometEntries,
             marketPorts,
+            playerHangar: localState?.planetHangar,
             now,
         });
     },

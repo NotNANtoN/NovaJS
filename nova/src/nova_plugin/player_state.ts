@@ -343,8 +343,58 @@ const PlayerStateFields = t.intersection([
             t.literal('federation'),
             t.literal('auroran'),
         ]),
+        /**
+         * Physical per-planet Hangar Storage for rare/jackpot collectibles
+         * (`planetId -> { [commodityName]: tons }`). Server-authoritative in
+         * Arena/Conquest modes; used for local Shipyard/Outfitter fabrication
+         * discounts or manual sale inside Spaceport Hangar.
+         */
+        planetHangar: t.record(t.string, t.record(t.string, CombatCount)),
     }),
 ]);
+export type PlanetHangar = Record<string, Record<string, number>>;
+
+export function clonePlanetHangar(hangar: PlanetHangar | undefined): PlanetHangar {
+    const out: PlanetHangar = {};
+    if (!hangar) return out;
+    for (const [planetId, stock] of Object.entries(hangar)) {
+        if (!stock || typeof stock !== 'object') continue;
+        const cleanStock: Record<string, number> = {};
+        let hasAny = false;
+        for (const [commodity, tons] of Object.entries(stock)) {
+            const cleanTons = typeof tons === 'number' && Number.isFinite(tons) ? Math.floor(tons) : 0;
+            if (cleanTons > 0) {
+                cleanStock[commodity] = cleanTons;
+                hasAny = true;
+            }
+        }
+        if (hasAny) {
+            out[planetId] = cleanStock;
+        }
+    }
+    return out;
+}
+
+export function planetHangarEqual(a: PlanetHangar | undefined, b: PlanetHangar | undefined): boolean {
+    const ca = clonePlanetHangar(a);
+    const cb = clonePlanetHangar(b);
+    const planetsA = Object.keys(ca);
+    const planetsB = Object.keys(cb);
+    if (planetsA.length !== planetsB.length) return false;
+    for (const pid of planetsA) {
+        const sa = ca[pid]!;
+        const sb = cb[pid];
+        if (!sb) return false;
+        const keysA = Object.keys(sa);
+        const keysB = Object.keys(sb);
+        if (keysA.length !== keysB.length) return false;
+        for (const k of keysA) {
+            if (sa[k] !== sb[k]) return false;
+        }
+    }
+    return true;
+}
+
 type PlayerStateFields = t.TypeOf<typeof PlayerStateFields>;
 export type PersistentPlayerState = PlayerStateFields;
 export type PlayerState = PlayerStateFields & {
@@ -557,6 +607,7 @@ export interface PlayerStorePort {
         balance: CombatResources,
         credits?: number,
         holds?: CargoHold[],
+        planetHangar?: PlanetHangar,
     ): number | void;
         /** Rebase only over intervening combat writes, preserving their balances. */
         saveFlightState?(token: string, state: PersistentPlayerState, expectedRevision?: number): Promise<number | void>;

@@ -34,13 +34,14 @@ export const CONQUEST_COMMODITY_CATALOG: readonly ConquestCommoditySpec[] = [
     { name: 'Refined Metal', rarity: 'industrial', basePrice: 1_900 },
     { name: 'Fuel Isotopes', rarity: 'industrial', basePrice: 2_200 },
     { name: 'Industrial Alloys', rarity: 'industrial', basePrice: 2_400 },
-    // Rare
-    { name: 'Rare Crystals', rarity: 'rare', basePrice: 4_600 },
-    { name: 'Exotic Minerals', rarity: 'rare', basePrice: 5_500 },
-    { name: 'Quantum Dust', rarity: 'rare', basePrice: 6_200 },
-    // Jackpot
+    // Rare (grounded Hard-SF collectibles)
+    { name: 'Helium-3 Isotope', rarity: 'rare', basePrice: 4_800 },
+    { name: 'Platinum-Group Metals', rarity: 'rare', basePrice: 5_600 },
+    { name: 'Metallic Hydrogen', rarity: 'rare', basePrice: 6_600 },
+    // Jackpot (high-value salvage & outer-system anomalies)
     { name: 'Salvage Core', rarity: 'jackpot', basePrice: 8_500 },
-    { name: 'Relic Alloys', rarity: 'jackpot', basePrice: 11_000 },
+    { name: 'Superconducting Lattice', rarity: 'jackpot', basePrice: 9_500 },
+    { name: 'Exotic Matter', rarity: 'jackpot', basePrice: 12_000 },
 ] as const;
 
 const CATALOG_BY_LOWER = new Map<string, ConquestCommoditySpec>(
@@ -51,8 +52,9 @@ const DEFAULT_FALLBACK_COMMODITY: ConquestCommoditySpec =
     CATALOG_BY_LOWER.get('refined metal')!;
 
 /**
- * Resolves any Conquest or retail EV Nova asteroid/cargo commodity name into
- * the canonical Conquest rarity & pricing tier.
+ * Resolves any Conquest or retail EV Nova asteroid/cargo commodity name
+ * (including legacy save aliases like "Quantum Dust" or "Rare Crystals") into
+ * the canonical grounded Hard-SF rarity & pricing tier.
  */
 export function conquestCommodityInfo(commodity: string): ConquestCommoditySpec {
     const trimmed = commodity.trim();
@@ -61,27 +63,45 @@ export function conquestCommodityInfo(commodity: string): ConquestCommoditySpec 
         return exact;
     }
     const lower = trimmed.toLowerCase();
-    if (lower.includes('relic') || lower.includes('artifact') || lower.includes('ancient')) {
-        return CATALOG_BY_LOWER.get('relic alloys')!;
+    if (
+        lower.includes('exotic matter')
+        || lower.includes('relic')
+        || lower.includes('artifact')
+        || lower.includes('ancient')
+        || lower.includes('quantum')
+        || lower.includes('dark')
+    ) {
+        return CATALOG_BY_LOWER.get('exotic matter')!;
+    }
+    if (lower.includes('lattice') || lower.includes('superconduct')) {
+        return CATALOG_BY_LOWER.get('superconducting lattice')!;
     }
     if (lower.includes('salvage') || lower.includes('core')) {
         return CATALOG_BY_LOWER.get('salvage core')!;
     }
-    if (lower.includes('quantum') || lower.includes('dust') || lower.includes('dark')) {
-        return CATALOG_BY_LOWER.get('quantum dust')!;
-    }
-    if (lower.includes('exotic') || lower.includes('mineral') || lower.includes('platinum')) {
-        return CATALOG_BY_LOWER.get('exotic minerals')!;
+    if (lower.includes('metallic hydrogen') || lower.includes('hydrogen')) {
+        return CATALOG_BY_LOWER.get('metallic hydrogen')!;
     }
     if (
-        lower.includes('crystal')
+        lower.includes('platinum')
+        || lower.includes('iridium')
+        || lower.includes('osmium')
+        || lower.includes('exotic')
+        || lower.includes('mineral')
+    ) {
+        return CATALOG_BY_LOWER.get('platinum-group metals')!;
+    }
+    if (
+        lower.includes('helium')
+        || lower.includes('he-3')
+        || lower.includes('crystal')
         || lower.includes('opal')
         || lower.includes('gold')
         || lower.includes('gem')
         || lower.includes('luxury')
         || lower.includes('medical')
     ) {
-        return CATALOG_BY_LOWER.get('rare crystals')!;
+        return CATALOG_BY_LOWER.get('helium-3 isotope')!;
     }
     if (lower.includes('alloy') || lower.includes('machinery') || lower.includes('equipment')) {
         return CATALOG_BY_LOWER.get('industrial alloys')!;
@@ -109,6 +129,11 @@ export function conquestCargoUnitPrice(commodity: string): number {
     return conquestCommodityInfo(commodity).basePrice;
 }
 
+export function isRareHangarCommodity(commodity: string): boolean {
+    const rarity = conquestCargoRarity(commodity);
+    return rarity === 'rare' || rarity === 'jackpot';
+}
+
 interface WeightedCommodityPoolEntry {
     readonly spec: ConquestCommoditySpec;
     readonly weight: number;
@@ -120,10 +145,11 @@ const HOME_SYSTEM_ORE_POOL: readonly WeightedCommodityPoolEntry[] = [
     { spec: CATALOG_BY_LOWER.get('refined metal')!, weight: 20 },
     { spec: CATALOG_BY_LOWER.get('fuel isotopes')!, weight: 12 },
     { spec: CATALOG_BY_LOWER.get('industrial alloys')!, weight: 12 },
-    { spec: CATALOG_BY_LOWER.get('rare crystals')!, weight: 7 },
-    { spec: CATALOG_BY_LOWER.get('exotic minerals')!, weight: 4 },
-    { spec: CATALOG_BY_LOWER.get('quantum dust')!, weight: 1.5 },
-    { spec: CATALOG_BY_LOWER.get('relic alloys')!, weight: 1.5 },
+    { spec: CATALOG_BY_LOWER.get('helium-3 isotope')!, weight: 6 },
+    { spec: CATALOG_BY_LOWER.get('platinum-group metals')!, weight: 4.5 },
+    { spec: CATALOG_BY_LOWER.get('metallic hydrogen')!, weight: 2 },
+    { spec: CATALOG_BY_LOWER.get('superconducting lattice')!, weight: 1 },
+    { spec: CATALOG_BY_LOWER.get('exotic matter')!, weight: 0.5 },
 ];
 
 const FRONTIER_SYSTEM_ORE_POOL: readonly WeightedCommodityPoolEntry[] = [
@@ -132,10 +158,11 @@ const FRONTIER_SYSTEM_ORE_POOL: readonly WeightedCommodityPoolEntry[] = [
     { spec: CATALOG_BY_LOWER.get('refined metal')!, weight: 14 },
     { spec: CATALOG_BY_LOWER.get('fuel isotopes')!, weight: 12 },
     { spec: CATALOG_BY_LOWER.get('industrial alloys')!, weight: 12 },
-    { spec: CATALOG_BY_LOWER.get('rare crystals')!, weight: 18 },
-    { spec: CATALOG_BY_LOWER.get('exotic minerals')!, weight: 14 },
-    { spec: CATALOG_BY_LOWER.get('quantum dust')!, weight: 10 },
-    { spec: CATALOG_BY_LOWER.get('relic alloys')!, weight: 6 },
+    { spec: CATALOG_BY_LOWER.get('helium-3 isotope')!, weight: 15 },
+    { spec: CATALOG_BY_LOWER.get('platinum-group metals')!, weight: 13 },
+    { spec: CATALOG_BY_LOWER.get('metallic hydrogen')!, weight: 10 },
+    { spec: CATALOG_BY_LOWER.get('superconducting lattice')!, weight: 6 },
+    { spec: CATALOG_BY_LOWER.get('exotic matter')!, weight: 4 },
 ];
 
 function pickWeightedCommodity(
@@ -174,10 +201,10 @@ export function rollConquestAsteroidCommodity(
     // If the retail asteroid already yields a rare/jackpot resource (e.g. Gold,
     // Opals, Crystals), honor its high tier and occasionally upgrade in Frontier.
     if (mapped && (mapped.rarity === 'rare' || mapped.rarity === 'jackpot')) {
-        if (inFrontier && mapped.rarity === 'rare' && rng() < 0.18) {
+        if (inFrontier && mapped.rarity === 'rare' && rng() < 0.20) {
             const upgraded = rng() < 0.35
-                ? CATALOG_BY_LOWER.get('relic alloys')!
-                : CATALOG_BY_LOWER.get('quantum dust')!;
+                ? CATALOG_BY_LOWER.get('exotic matter')!
+                : CATALOG_BY_LOWER.get('superconducting lattice')!;
             return { commodity: upgraded.name, rarity: upgraded.rarity };
         }
         return { commodity: mapped.name, rarity: mapped.rarity };
@@ -223,11 +250,11 @@ export function conquestSystemForPlanet(planetId: string | undefined): string | 
 }
 
 const SOL_HARVEST_SPECIALTIES = ['Water Ice', 'Silicates', 'Refined Metal'] as const;
-const FRONTIER_HARVEST_SPECIALTIES = ['Rare Crystals', 'Exotic Minerals', 'Quantum Dust'] as const;
+const FRONTIER_HARVEST_SPECIALTIES = ['Helium-3 Isotope', 'Platinum-Group Metals', 'Metallic Hydrogen'] as const;
 const AURORA_HARVEST_SPECIALTIES = ['Industrial Alloys', 'Fuel Isotopes'] as const;
 const UNINHABITED_HARVEST_SPECIALTIES = [
-    'Rare Crystals',
-    'Exotic Minerals',
+    'Helium-3 Isotope',
+    'Platinum-Group Metals',
     'Fuel Isotopes',
     'Industrial Alloys',
 ] as const;
@@ -339,13 +366,391 @@ export function isPlanetHarvestable(
 }
 
 const DWARF_PLANET_SPECIALTY_BY_ID: Readonly<Record<string, string>> = {
-    'conquest:dwarf_ceres': 'exotic minerals',
-    'conquest:dwarf_pluto': 'fuel isotopes',
-    'conquest:dwarf_haumea': 'rare crystals',
-    'conquest:dwarf_makemake': 'fuel isotopes',
-    'conquest:dwarf_eris': 'rare crystals',
-    'conquest:dwarf_2026_ed138': 'quantum dust',
+    'conquest:dwarf_ceres': 'platinum-group metals',
+    'conquest:dwarf_pluto': 'helium-3 isotope',
+    'conquest:dwarf_haumea': 'superconducting lattice',
+    'conquest:dwarf_makemake': 'metallic hydrogen',
+    'conquest:dwarf_eris': 'superconducting lattice',
+    'conquest:dwarf_2026_ed138': 'exotic matter',
 };
+
+export interface RareMaterialProfile {
+    readonly name: string;
+    readonly rarity: ConquestCargoRarity;
+    readonly basePrice: number;
+    readonly origin: string;
+    readonly lore: string;
+    readonly discountLabel: string;
+    readonly discountPercent: number;
+    readonly requiredTons: number;
+}
+
+/**
+ * Grounded Hard-SF rare & jackpot collectible catalog with origin notes,
+ * backstory lore (for the Spaceport Hangar Info modal), and local Shipyard /
+ * Outfitter fabrication discount rules.
+ */
+export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
+    {
+        name: 'Helium-3 Isotope',
+        rarity: 'rare',
+        basePrice: 4_800,
+        origin: 'Pluto, icy moons, and solar-wind-exposed inner belt rock',
+        lore: 'Aneutronic fusion fuel prized by high-thrust drive engineers. Solar wind implants trace He-3 into airless regolith over billions of years; concentrating pure canisters cuts reactor and drive-core fabrication costs sharply.',
+        discountLabel: '-25% on Thrusters, Reactors & Ship Systems (uses 2t)',
+        discountPercent: 25,
+        requiredTons: 2,
+    },
+    {
+        name: 'Platinum-Group Metals',
+        rarity: 'rare',
+        basePrice: 5_600,
+        origin: 'Ceres, M-type metallic asteroids, and slingshot clusters',
+        lore: 'Dense iridium, osmium, and platinum alloys excavated from shattered proto-planetary cores. Essential for high-energy weapon barrel liners, emitter coils, and ablative composite hull plating.',
+        discountLabel: '-25% on Weapons & Hull/Shield Defenses (uses 2t)',
+        discountPercent: 25,
+        requiredTons: 2,
+    },
+    {
+        name: 'Metallic Hydrogen',
+        rarity: 'rare',
+        basePrice: 6_600,
+        origin: 'Makemake, outer belts, and deep-space comets',
+        lore: 'Metastable room-temperature metallic hydrogen stabilized under megabar pressures. Packs several times the specific impulse of standard fusion slush, making it coveted by heavy warship yards.',
+        discountLabel: '-25% on Medium & Heavy Warships (uses 3t)',
+        discountPercent: 25,
+        requiredTons: 3,
+    },
+    {
+        name: 'Salvage Core',
+        rarity: 'jackpot',
+        basePrice: 8_500,
+        origin: 'Intact reactor & avionics cores recovered from destroyed warships',
+        lore: 'Military-grade power conduits, targeting gyroscopes, and intact alloy bulkheads cut from combat wreckage. Local drydocks can strip and certify these cores to slash refit bills on almost any hull or weapon.',
+        discountLabel: '-20% on Any Ship Hull or Weapon Upgrade (uses 2t)',
+        discountPercent: 20,
+        requiredTons: 2,
+    },
+    {
+        name: 'Superconducting Lattice',
+        rarity: 'jackpot',
+        basePrice: 9_500,
+        origin: 'Haumea, Eris, and streaking icy comets',
+        lore: 'Flawless zero-gravity crystalline lattices grown in deep-cryogenic Kuiper environments. Carry immense magnetic flux without quench loss — the backbone of capital-class shield grids and deep-space scanners.',
+        discountLabel: '-30% on Capital Warships & High-Tech Systems (uses 3t)',
+        discountPercent: 30,
+        requiredTons: 3,
+    },
+    {
+        name: 'Exotic Matter',
+        rarity: 'jackpot',
+        basePrice: 12_000,
+        origin: '2026 ED138 frontier anomalies, outer comets, and slain Alien Guardians',
+        lore: 'Negative-energy-density metric-stabilizing matter recovered from extreme trans-Neptunian anomalies and deep-space alien hulls. Indispensable for inertialess drives, telepathic Vell-os weaves, and flagship reactors.',
+        discountLabel: '-35% on Vell-os / Flagship Hulls & Licenses (uses 2t)',
+        discountPercent: 35,
+        requiredTons: 2,
+    },
+] as const;
+
+const RARE_PROFILE_BY_LOWER = new Map<string, RareMaterialProfile>(
+    RARE_MATERIAL_PROFILES.map(p => [p.name.toLowerCase(), p]),
+);
+
+export function getRareMaterialProfile(commodity: string): RareMaterialProfile | undefined {
+    const canonical = conquestCommodityInfo(commodity).name.toLowerCase();
+    return RARE_PROFILE_BY_LOWER.get(canonical);
+}
+
+export interface PlanetHangarEntry {
+    readonly commodity: string;
+    readonly tons: number;
+    readonly rarity: ConquestCargoRarity;
+    readonly basePrice: number;
+    readonly profile?: RareMaterialProfile;
+}
+
+export function getPlanetHangarStock(
+    hangar: Record<string, Record<string, number>> | undefined,
+    planetId: string | undefined,
+): Record<string, number> {
+    if (!hangar || !planetId) {
+        return {};
+    }
+    const direct = hangar[planetId];
+    if (direct) {
+        return direct;
+    }
+    for (const [key, value] of Object.entries(hangar)) {
+        if (sameResourceId(key, planetId)) {
+            return value;
+        }
+    }
+    return {};
+}
+
+export function getPlanetHangarInventory(
+    hangar: Record<string, Record<string, number>> | undefined,
+    planetId: string | undefined,
+): PlanetHangarEntry[] {
+    const stock = getPlanetHangarStock(hangar, planetId);
+    const entries: PlanetHangarEntry[] = [];
+    for (const [commodity, rawTons] of Object.entries(stock)) {
+        const tons = Number.isFinite(rawTons) ? Math.floor(rawTons) : 0;
+        if (tons <= 0) continue;
+        const spec = conquestCommodityInfo(commodity);
+        entries.push({
+            commodity: spec.name,
+            tons,
+            rarity: spec.rarity,
+            basePrice: spec.basePrice,
+            profile: getRareMaterialProfile(spec.name),
+        });
+    }
+    entries.sort((a, b) => (b.basePrice - a.basePrice) || a.commodity.localeCompare(b.commodity));
+    return entries;
+}
+
+export function totalPlanetHangarTons(
+    hangar: Record<string, Record<string, number>> | undefined,
+    planetId: string | undefined,
+): number {
+    const stock = getPlanetHangarStock(hangar, planetId);
+    let total = 0;
+    for (const rawTons of Object.values(stock)) {
+        if (Number.isFinite(rawTons) && rawTons > 0) {
+            total += Math.floor(rawTons);
+        }
+    }
+    return total;
+}
+
+export function addPlanetHangarTons(
+    hangar: Record<string, Record<string, number>>,
+    planetId: string,
+    commodity: string,
+    tons: number,
+): void {
+    const add = Number.isFinite(tons) ? Math.floor(tons) : 0;
+    if (add <= 0) return;
+    const canonical = conquestCommodityInfo(commodity).name;
+    let targetKey = planetId;
+    for (const existingKey of Object.keys(hangar)) {
+        if (sameResourceId(existingKey, planetId)) {
+            targetKey = existingKey;
+            break;
+        }
+    }
+    const stock = hangar[targetKey] ?? (hangar[targetKey] = {});
+    stock[canonical] = (stock[canonical] ?? 0) + add;
+}
+
+export function removePlanetHangarTons(
+    hangar: Record<string, Record<string, number>>,
+    planetId: string,
+    commodity: string,
+    tons: number,
+): number {
+    const want = Number.isFinite(tons) ? Math.floor(tons) : 0;
+    if (want <= 0) return 0;
+    const canonical = conquestCommodityInfo(commodity).name;
+    let targetKey: string | undefined;
+    for (const existingKey of Object.keys(hangar)) {
+        if (sameResourceId(existingKey, planetId)) {
+            targetKey = existingKey;
+            break;
+        }
+    }
+    if (!targetKey) return 0;
+    const stock = hangar[targetKey];
+    if (!stock) return 0;
+    let foundKey: string | undefined = stock[canonical] !== undefined ? canonical : undefined;
+    if (!foundKey) {
+        for (const k of Object.keys(stock)) {
+            if (conquestCommodityInfo(k).name === canonical) {
+                foundKey = k;
+                break;
+            }
+        }
+    }
+    if (!foundKey) return 0;
+    const held = Math.max(0, Math.floor(stock[foundKey] ?? 0));
+    const removed = Math.min(held, want);
+    if (removed <= 0) return 0;
+    const remaining = held - removed;
+    if (remaining > 0) {
+        stock[foundKey] = remaining;
+    } else {
+        delete stock[foundKey];
+    }
+    if (Object.keys(stock).length === 0) {
+        delete hangar[targetKey];
+    }
+    return removed;
+}
+
+export interface HangarFabricationDiscount {
+    readonly material: string;
+    readonly tonsRequired: number;
+    readonly discountPercent: number;
+    readonly originalPrice: number;
+    readonly discountedPrice: number;
+    readonly savedCredits: number;
+    readonly label: string;
+}
+
+function getStockTonsForMaterial(
+    stock: Record<string, number>,
+    canonicalMaterial: string,
+): number {
+    let total = 0;
+    for (const [k, v] of Object.entries(stock)) {
+        if (conquestCommodityInfo(k).name === canonicalMaterial && Number.isFinite(v) && v > 0) {
+            total += Math.floor(v);
+        }
+    }
+    return total;
+}
+
+export function computeShipHangarDiscount(
+    ship: { readonly id: string; readonly name?: string; readonly cost: number },
+    hangar: Record<string, Record<string, number>> | undefined,
+    planetId: string | undefined,
+): HangarFabricationDiscount | undefined {
+    const baseCost = Math.max(0, Math.floor(ship.cost));
+    if (baseCost <= 0 || !hangar || !planetId) {
+        return undefined;
+    }
+    const stock = getPlanetHangarStock(hangar, planetId);
+    if (Object.keys(stock).length === 0) {
+        return undefined;
+    }
+
+    const lowerName = (ship.name ?? '').toLowerCase();
+    const isVellos = lowerName.includes('vell-os')
+        || lowerName.includes('dart')
+        || lowerName.includes('arrow')
+        || lowerName.includes('javelin')
+        || ship.id === 'nova:173'
+        || ship.id === 'nova:174'
+        || ship.id === 'nova:175';
+    const isCapital = baseCost >= 2_500_000;
+    const isMediumOrHeavy = baseCost >= 250_000;
+
+    const candidates: RareMaterialProfile[] = [];
+    if (isVellos || isCapital) {
+        const exotic = RARE_PROFILE_BY_LOWER.get('exotic matter');
+        if (exotic) candidates.push(exotic);
+    }
+    if (isCapital) {
+        const lattice = RARE_PROFILE_BY_LOWER.get('superconducting lattice');
+        if (lattice) candidates.push(lattice);
+    }
+    if (isMediumOrHeavy) {
+        const mh = RARE_PROFILE_BY_LOWER.get('metallic hydrogen');
+        if (mh) candidates.push(mh);
+    }
+    const salvage = RARE_PROFILE_BY_LOWER.get('salvage core');
+    if (salvage) candidates.push(salvage);
+
+    for (const profile of candidates) {
+        if (getStockTonsForMaterial(stock, profile.name) >= profile.requiredTons) {
+            const discountedPrice = Math.max(0, Math.round(baseCost * (1 - profile.discountPercent / 100)));
+            const savedCredits = Math.max(0, baseCost - discountedPrice);
+            return {
+                material: profile.name,
+                tonsRequired: profile.requiredTons,
+                discountPercent: profile.discountPercent,
+                originalPrice: baseCost,
+                discountedPrice,
+                savedCredits,
+                label: `-${profile.discountPercent}% (${profile.requiredTons}t ${profile.name})`,
+            };
+        }
+    }
+    return undefined;
+}
+
+export function computeOutfitHangarDiscount(
+    outfit: {
+        readonly id: string;
+        readonly name?: string;
+        readonly price: number;
+        readonly weapons?: Record<string, number>;
+        readonly physics?: {
+            readonly shield?: number;
+            readonly armor?: number;
+            readonly shieldRecharge?: number;
+            readonly armorRecharge?: number;
+            readonly acceleration?: number;
+            readonly speed?: number;
+            readonly turnRate?: number;
+            readonly energy?: number;
+            readonly energyRecharge?: number;
+        };
+    },
+    hangar: Record<string, Record<string, number>> | undefined,
+    planetId: string | undefined,
+): HangarFabricationDiscount | undefined {
+    const basePrice = Math.max(0, Math.floor(outfit.price));
+    if (basePrice <= 0 || !hangar || !planetId) {
+        return undefined;
+    }
+    const stock = getPlanetHangarStock(hangar, planetId);
+    if (Object.keys(stock).length === 0) {
+        return undefined;
+    }
+
+    const lowerName = (outfit.name ?? '').toLowerCase();
+    const isLicense = outfit.id.startsWith('conquest:vellos_') || lowerName.includes('license');
+    const isWeapon = Boolean(outfit.weapons && Object.keys(outfit.weapons).length > 0);
+    const p = outfit.physics ?? {};
+    const isDefense = (p.shield ?? 0) > 0 || (p.armor ?? 0) > 0 || (p.shieldRecharge ?? 0) > 0 || (p.armorRecharge ?? 0) > 0;
+    const isPropulsionOrReactor = (p.acceleration ?? 0) > 0 || (p.speed ?? 0) > 0 || (p.turnRate ?? 0) > 0
+        || (p.energy ?? 0) > 0 || (p.energyRecharge ?? 0) > 0
+        || lowerName.includes('thruster') || lowerName.includes('reactor') || lowerName.includes('drive');
+    const isHighTech = outfit.id === 'conquest:deep_space_scanner'
+        || lowerName.includes('scanner') || lowerName.includes('cloak') || basePrice >= 150_000;
+
+    const candidates: RareMaterialProfile[] = [];
+    if (isLicense) {
+        const exotic = RARE_PROFILE_BY_LOWER.get('exotic matter');
+        if (exotic) candidates.push(exotic);
+    }
+    if (isHighTech) {
+        const lattice = RARE_PROFILE_BY_LOWER.get('superconducting lattice');
+        if (lattice) candidates.push(lattice);
+    }
+    if (isWeapon || isDefense) {
+        const pgm = RARE_PROFILE_BY_LOWER.get('platinum-group metals');
+        if (pgm) candidates.push(pgm);
+    }
+    if (isPropulsionOrReactor || (!isWeapon && !isDefense && !isLicense)) {
+        const he3 = RARE_PROFILE_BY_LOWER.get('helium-3 isotope');
+        if (he3) candidates.push(he3);
+    }
+    if (isWeapon) {
+        const salvage = RARE_PROFILE_BY_LOWER.get('salvage core');
+        if (salvage) candidates.push(salvage);
+    }
+
+    for (const profile of candidates) {
+        if (getStockTonsForMaterial(stock, profile.name) >= profile.requiredTons) {
+            const discountedPrice = Math.max(0, Math.round(basePrice * (1 - profile.discountPercent / 100)));
+            const savedCredits = Math.max(0, basePrice - discountedPrice);
+            return {
+                material: profile.name,
+                tonsRequired: profile.requiredTons,
+                discountPercent: profile.discountPercent,
+                originalPrice: basePrice,
+                discountedPrice,
+                savedCredits,
+                label: `-${profile.discountPercent}% (${profile.requiredTons}t ${profile.name})`,
+            };
+        }
+    }
+    return undefined;
+}
 
 /**
  * Deterministic specialty commodity harvested in orbit around a Conquest planet.
@@ -402,6 +807,13 @@ export interface ConquestAutoSellItem {
     marketMultiplier?: number;
 }
 
+export interface ConquestStoredHangarItem {
+    commodity: string;
+    tons: number;
+    rarity: ConquestCargoRarity;
+    estimatedCredits: number;
+}
+
 export interface ConquestHeldOriginItem {
     commodity: string;
     tons: number;
@@ -411,8 +823,10 @@ export interface ConquestHeldOriginItem {
 export interface ConquestAutoSellReport {
     landedPlanetId: string;
     soldItems: ConquestAutoSellItem[];
+    storedHangarItems?: ConquestStoredHangarItem[];
     heldOriginItems: ConquestHeldOriginItem[];
     totalTonsSold: number;
+    totalTonsStored?: number;
     totalCredits: number;
     uninhabited?: boolean;
 }
@@ -428,15 +842,17 @@ export const CONQUEST_OUTPOST_BONUS_PERCENT = 20;
 export const CONQUEST_STATION_BONUS_PERCENT = 25;
 
 /**
- * Evaluates origin-aware landing auto-sell for Arena / Conquest modes:
+ * Evaluates origin-aware landing auto-sell (and optional rare-collectible
+ * Hangar storage) for Arena / Conquest modes:
  * - Mission cargo is untouched.
  * - Uninhabited worlds (`landedInhabited === false`) have no market: 0 cargo sells.
  * - Planetary-harvested cargo (`originPlanetId` set) is NEVER sold at its
  *   origin planet (`sameResourceId(originPlanetId, landedPlanetId)`).
+ * - When `storeRaresInHangar` is true, `rare` and `jackpot` collectibles transfer
+ *   automatically into the landed planet's local Hangar Storage instead of
+ *   auto-liquidating, while bulk/industrial cargo auto-sells!
  * - Selling at an inhabited Space Station (`landedIsStation === true`) grants
  *   a +25% Space Station trade bonus on all sold cargo!
- * - Asteroid/comet/salvage cargo sells at any inhabited port (+25% at stations
- *   or Frontier ports, +20% at non-home outposts).
  * - Optional `marketMultiplierForCommodity` applies live Supply & Demand scaling
  *   (`[0.65, 1.35]`) on top of base/bonus pricing.
  */
@@ -448,6 +864,7 @@ export function evaluateConquestLandingAutoSell(params: {
     faction?: ConquestFaction;
     landedIsStation?: boolean;
     landedInhabited?: boolean;
+    storeRaresInHangar?: boolean;
     marketMultiplierForCommodity?: (commodity: string) => number;
 }): ConquestAutoSellEvaluation {
     const {
@@ -458,12 +875,15 @@ export function evaluateConquestLandingAutoSell(params: {
         faction,
         landedIsStation = false,
         landedInhabited = true,
+        storeRaresInHangar = false,
         marketMultiplierForCommodity,
     } = params;
     const remainingHolds: CargoHold[] = [];
     const soldByKey = new Map<string, ConquestAutoSellItem>();
+    const storedByKey = new Map<string, ConquestStoredHangarItem>();
     const heldByKey = new Map<string, ConquestHeldOriginItem>();
     let totalTonsSold = 0;
+    let totalTonsStored = 0;
     let totalCredits = 0;
 
     if (!landedInhabited) {
@@ -548,6 +968,27 @@ export function evaluateConquestLandingAutoSell(params: {
         }
 
         const spec = conquestCommodityInfo(hold.commodity);
+
+        if (storeRaresInHangar && (spec.rarity === 'rare' || spec.rarity === 'jackpot')) {
+            const estBonus = landedIsStation ? (1 + CONQUEST_STATION_BONUS_PERCENT / 100) : 1;
+            const estMult = marketMultiplierForCommodity?.(spec.name) ?? 1;
+            const estCredits = Math.round(tons * spec.basePrice * estBonus * estMult);
+            totalTonsStored += tons;
+            const existingStored = storedByKey.get(spec.name);
+            if (existingStored) {
+                existingStored.tons += tons;
+                existingStored.estimatedCredits += estCredits;
+            } else {
+                storedByKey.set(spec.name, {
+                    commodity: spec.name,
+                    tons,
+                    rarity: spec.rarity,
+                    estimatedCredits: estCredits,
+                });
+            }
+            continue;
+        }
+
         let bonusPercent = 0;
         let bonusLabel: string | undefined;
 
@@ -614,10 +1055,12 @@ export function evaluateConquestLandingAutoSell(params: {
         }
     }
 
+    const storedHangarItems = [...storedByKey.values()];
     return {
         report: {
             landedPlanetId,
             soldItems: [...soldByKey.values()],
+            ...(storedHangarItems.length > 0 ? { storedHangarItems, totalTonsStored } : {}),
             heldOriginItems: [...heldByKey.values()],
             totalTonsSold,
             totalCredits,
@@ -627,8 +1070,8 @@ export function evaluateConquestLandingAutoSell(params: {
 }
 
 /**
- * Formats a concise, readable Spaceport landing receipt for sold and/or
- * origin-held cargo in Arena / Conquest modes.
+ * Formats a concise, readable Spaceport landing receipt for sold, hangar-stored,
+ * and/or origin-held cargo in Arena / Conquest modes.
  */
 export function formatConquestAutoSellReceipt(
     report: ConquestAutoSellReport,
@@ -651,7 +1094,19 @@ export function formatConquestAutoSellReceipt(
         }
         lines.push('');
         lines.push(`Total earned: +${report.totalCredits.toLocaleString()} cr`);
-    } else {
+    }
+
+    if (report.storedHangarItems && report.storedHangarItems.length > 0) {
+        if (lines.length > 0) {
+            lines.push('');
+        }
+        lines.push(`Stored in ${portLabel} Hangar (local Ship/Upgrade discounts or manual sale):`);
+        for (const item of report.storedHangarItems) {
+            lines.push(`• ${item.tons}t ${item.commodity} (~${item.estimatedCredits.toLocaleString()} cr value)`);
+        }
+    }
+
+    if (lines.length === 0) {
         lines.push(`No cargo sold at ${portLabel}.`);
     }
 

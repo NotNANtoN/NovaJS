@@ -4,6 +4,8 @@ import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
+import { computeShipHangarDiscount, removePlanetHangarTons } from '../nova_plugin/conquest_cargo';
+import { isArenaMode } from '../nova_plugin/conquest_config';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import {
     FireIntentComponent,
@@ -151,6 +153,13 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
         }
     }
 
+    private getActiveShipDiscount(ship: ShipData) {
+        if (!this.playerState || !this.planetData || !isArenaMode(this.playerState)) {
+            return undefined;
+        }
+        return computeShipHangarDiscount(ship, this.playerState.planetHangar, this.planetData.id);
+    }
+
     protected override onItemSelected(shipTile: ItemTile<ShipData> | undefined) {
         this.setTilePicture(shipTile);
         if (!shipTile) {
@@ -160,8 +169,16 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
         if (infoPictId) {
             void this.gameData.textureFromPictAsync(infoPictId, 20).catch(() => {});
         }
-        this.text.description.text = this.formatItemDescription(shipTile.item);
-        this.text.price.text = formatPrice(Math.max(0, Math.floor(shipTile.item.cost)));
+        const discount = this.getActiveShipDiscount(shipTile.item);
+        const baseDesc = this.formatItemDescription(shipTile.item);
+        this.text.description.text = discount
+            ? `[Hangar Discount: ${discount.label} — saves ${formatPrice(discount.savedCredits)}]\n\n${baseDesc}`
+            : baseDesc;
+        const displayPrice = discount ? discount.discountedPrice : Math.max(0, Math.floor(shipTile.item.cost));
+        this.text.price.style.fill = discount ? 0x4ade80 : 0xffffff;
+        this.text.price.text = discount
+            ? `${formatPrice(displayPrice)} (-${discount.discountPercent}%)`
+            : formatPrice(displayPrice);
         this.updateCreditsText();
     }
 
@@ -191,7 +208,9 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
             return;
         }
 
-        const netCost = Math.max(0, Math.max(0, Math.floor(selection.cost)) - this.getCurrentTradeInValue());
+        const discount = this.getActiveShipDiscount(selection);
+        const effectiveCost = discount ? discount.discountedPrice : Math.max(0, Math.floor(selection.cost));
+        const netCost = Math.max(0, effectiveCost - this.getCurrentTradeInValue());
         if (this.playerState.credits < netCost) {
             console.warn(`Not enough credits to buy ship ${selection.id} (requires ${netCost} after trade-in)`);
             return;
@@ -202,6 +221,14 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
             if (!tx.ok) return;
         } else {
             this.playerState.credits -= netCost;
+            if (discount && this.playerState.planetHangar && this.planetData) {
+                removePlanetHangarTons(
+                    this.playerState.planetHangar,
+                    this.planetData.id,
+                    discount.material,
+                    discount.tonsRequired,
+                );
+            }
             this.playerState.fuel = Math.max(this.playerState.fuel ?? 0, selection.fuelCapacity ?? 0);
         }
         await this.withCombatLock(async () => {

@@ -47,18 +47,39 @@ export function oreVisualSpec(
     const lower = commodity.trim().toLowerCase();
 
     if (rarity === 'jackpot') {
-        const isRelic = lower.includes('relic') || lower.includes('artifact');
+        const isExotic = lower.includes('exotic matter') || lower.includes('relic') || lower.includes('artifact');
+        const isLattice = lower.includes('lattice') || lower.includes('superconduct');
+        if (isLattice) {
+            return {
+                rarity,
+                shape: 'crystal_cluster',
+                displaySize: 19,
+                tint: 0x7df9ff,
+                primaryColor: 0x67e8f9,
+                secondaryColor: 0xfbbf24,
+                highlightColor: 0xf0fdfa,
+                shadowColor: 0x164e63,
+                glowColor: 0x38bdf8,
+                ringColor: 0xfef08a,
+                scale: 1,
+                haloRadius: 12,
+                maxGlowAlpha: 0.28,
+                hasGlow: true,
+                hasShimmer: true,
+                hasSparkleRing: false,
+            };
+        }
         return {
             rarity,
             shape: 'salvage_core',
             displaySize: 19,
-            tint: isRelic ? 0xf5d469 : 0xffcc42,
-            primaryColor: isRelic ? 0xf5cb5c : 0xffc838,
-            secondaryColor: isRelic ? 0x626b78 : 0x4f5a69,
-            highlightColor: 0xfff6cf,
-            shadowColor: 0x1e242d,
-            glowColor: isRelic ? 0xf5bd36 : 0xffc62e,
-            ringColor: 0xfff2ba,
+            tint: isExotic ? 0xd946ef : 0xffcc42,
+            primaryColor: isExotic ? 0xc026d3 : 0xffc838,
+            secondaryColor: isExotic ? 0xf59e0b : 0x4f5a69,
+            highlightColor: isExotic ? 0xfae8ff : 0xfff6cf,
+            shadowColor: isExotic ? 0x3b0764 : 0x1e242d,
+            glowColor: isExotic ? 0xd946ef : 0xffc62e,
+            ringColor: isExotic ? 0xfde68a : 0xfff2ba,
             scale: 1,
             haloRadius: 12,
             maxGlowAlpha: 0.28,
@@ -69,18 +90,18 @@ export function oreVisualSpec(
     }
 
     if (rarity === 'rare') {
-        if (lower.includes('quantum') || lower.includes('dust')) {
+        if (lower.includes('hydrogen') || lower.includes('quantum') || lower.includes('dust')) {
             return {
                 rarity,
                 shape: 'crystal_cluster',
                 displaySize: 17,
-                tint: 0xde66ff,
-                primaryColor: 0xd45cff,
-                secondaryColor: 0x8d2bc7,
-                highlightColor: 0xfad6ff,
-                shadowColor: 0x3f105e,
-                glowColor: 0xd948ff,
-                ringColor: 0xf6c2ff,
+                tint: 0x818cf8,
+                primaryColor: 0x6366f1,
+                secondaryColor: 0x3730a3,
+                highlightColor: 0xe0e7ff,
+                shadowColor: 0x1e1b4b,
+                glowColor: 0x818cf8,
+                ringColor: 0xc7d2fe,
                 scale: 1,
                 haloRadius: 10,
                 maxGlowAlpha: 0.24,
@@ -89,7 +110,7 @@ export function oreVisualSpec(
                 hasSparkleRing: false,
             };
         }
-        if (lower.includes('exotic') || lower.includes('mineral')) {
+        if (lower.includes('platinum') || lower.includes('exotic') || lower.includes('mineral')) {
             return {
                 rarity,
                 shape: 'crystal_cluster',

@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import * as t from 'io-ts';
 import {
+    clonePlanetHangar,
     clonePlayerState,
     createInitialPlayerState,
     PersistentPlayerStateCodec,
@@ -345,6 +346,11 @@ export class PlayerStore implements PlayerStorePort {
             persistedState.combatResources = copyCombatResources(previous.combatResources);
             persistedState.fuel = previous.combatResources.fuel;
             persistedState.shipId = previous.combatResources.shipId;
+            if (previous.planetHangar !== undefined) {
+                persistedState.planetHangar = clonePlanetHangar(previous.planetHangar);
+            } else {
+                delete persistedState.planetHangar;
+            }
         } else {
             delete persistedState.combatResources;
         }
@@ -412,6 +418,7 @@ export class PlayerStore implements PlayerStorePort {
         persisted.combatResources = copyCombatResources(balance);
         persisted.fuel = balance.fuel;
         persisted.shipId = balance.shipId;
+        delete persisted.planetHangar;
         this.players.set(token, {
             ...persisted,
             schemaVersion: CURRENT_PLAYER_RECORD_SCHEMA_VERSION,
@@ -429,6 +436,7 @@ export class PlayerStore implements PlayerStorePort {
         balance: CombatResources,
         credits?: number,
         holds?: PersistentPlayerState['holds'],
+        planetHangar?: PersistentPlayerState['planetHangar'],
     ): number {
         this.assertWritable(token);
         if (!CombatResourcesCodec.is(balance)) throw new Error('Invalid combat balances');
@@ -453,6 +461,14 @@ export class PlayerStore implements PlayerStorePort {
                     ? { originSystemId: hold.originSystemId }
                     : {}),
             }));
+        }
+        if (planetHangar !== undefined) {
+            const cleanHangar = clonePlanetHangar(planetHangar);
+            if (Object.keys(cleanHangar).length > 0) {
+                player.planetHangar = cleanHangar;
+            } else {
+                delete player.planetHangar;
+            }
         }
         player.combatResources = copyCombatResources(balance);
         player.fuel = balance.fuel;
@@ -569,6 +585,11 @@ export class PlayerStore implements PlayerStorePort {
             restored.combatResources = copyCombatResources(player.combatResources);
             restored.fuel = player.combatResources.fuel;
             restored.shipId = player.combatResources.shipId;
+            if (player.planetHangar !== undefined) {
+                restored.planetHangar = clonePlanetHangar(player.planetHangar);
+            } else {
+                delete restored.planetHangar;
+            }
         } else {
             delete restored.combatResources;
         }
