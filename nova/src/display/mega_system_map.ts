@@ -31,6 +31,7 @@ import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
 import { HiredEscortComponent } from '../nova_plugin/escort_plugin';
 import {
     ALIEN_GUARDIAN_GOVT,
+    isMegaDwarfPlanetId,
     MEGA_DWARF_ASTRONOMY_NOTES,
     MEGA_SAFE_RADIUS,
 } from '../nova_plugin/mega_system_layout';
@@ -757,7 +758,8 @@ export class MegaSystemMap {
                 const sprite = this.getPlanetSprite(spriteIdx++);
                 if (sprite.texture !== tex) sprite.texture = tex;
                 const maxDim = Math.max(1, tex.width, tex.height);
-                const iconSize = computeMapPlanetIconSize(maxDim, 19, 10, 28, planet.isStation);
+                const isDwarf = isMegaDwarfPlanetId(planet.planetId);
+                const iconSize = computeMapPlanetIconSize(maxDim, 19, 7.5, 28, planet.isStation, isDwarf);
                 iconRadius = iconSize * 0.5;
                 sprite.scale.set(iconSize / maxDim);
                 sprite.position.set(px, py);

@@ -53,7 +53,7 @@ import {
     NO_DESTINATION_MESSAGE,
     TOO_CLOSE_TO_CENTER_MESSAGE,
 } from "../nova_plugin/jump_plugin";
-import { MEGA_SAFE_RADIUS } from "../nova_plugin/mega_system_layout";
+import { isMegaDwarfPlanetId, MEGA_SAFE_RADIUS } from "../nova_plugin/mega_system_layout";
 import { Stat } from "../nova_plugin/stat";
 import { CloakStateComponent } from "../nova_plugin/cloaking_plugin";
 import { TargetComponent } from "../nova_plugin/target_component";
@@ -137,13 +137,15 @@ export function computeMapPlanetIconSize(
     minPx: number,
     maxPx: number,
     isStation = false,
+    isDwarfPlanet = false,
 ): number {
     if (!Number.isFinite(textureMaxDim) || textureMaxDim <= 0) {
-        return Math.round((isStation ? Math.max(minPx, basePx * 0.78) : basePx) * 10) / 10;
+        const factor = isDwarfPlanet ? 0.5 : (isStation ? 0.78 : 1);
+        return Math.round(Math.max(minPx, basePx * factor) * 10) / 10;
     }
-    const ratio = Math.pow(textureMaxDim / 130, 0.78);
-    const stationFactor = isStation ? 0.78 : 1;
-    const raw = basePx * ratio * stationFactor;
+    const ratio = Math.pow(textureMaxDim / 130, 0.9);
+    const scaleFactor = isDwarfPlanet ? 0.5 : (isStation ? 0.78 : 1);
+    const raw = basePx * ratio * scaleFactor;
     return Math.round(Math.max(minPx, Math.min(maxPx, raw)) * 10) / 10;
 }
 
@@ -629,34 +631,36 @@ class StatusBar {
             const accentColor = isStation ? 0x38e8ff : (isInhabited ? 0x60c8ff : 0xf59e0b);
             const thumbTex = extractPlanetThumbnailTexture(graphic);
 
-            let iconRadius = isStation ? 4 : 3.6;
+            const isDwarf = isMegaDwarfPlanetId(planetData.id || planet?.id);
+            let iconRadius = isDwarf ? 2.4 : (isStation ? 4 : 3.6);
             if (thumbTex) {
                 const sprite = this.getRadarPlanetSprite(planetSpriteIdx++);
                 if (sprite.texture !== thumbTex) {
                     sprite.texture = thumbTex;
                 }
                 const maxDim = Math.max(1, thumbTex.width, thumbTex.height);
-                const iconSize = computeMapPlanetIconSize(maxDim, 11, 6.5, 15, isStation);
+                const iconSize = computeMapPlanetIconSize(maxDim, 11, 4.5, 15, isStation, isDwarf);
                 iconRadius = iconSize * 0.5;
                 sprite.scale.set(iconSize / maxDim);
                 sprite.position.set(px, py);
                 sprite.visible = true;
 
+                const ringGap = iconSize < 7 ? 0.8 : 1.3;
                 if (isNavTarget && targetBlink) {
-                    this.radar.circle(px, py, iconRadius + 2).stroke({ width: 1.4, color: 0xffea00, alpha: 1 });
+                    this.radar.circle(px, py, iconRadius + ringGap + 0.6).stroke({ width: 1.4, color: 0xffea00, alpha: 1 });
                 } else {
-                    this.radar.circle(px, py, iconRadius + 1.4).stroke({ width: 0.9, color: accentColor, alpha: 0.72 });
+                    this.radar.circle(px, py, iconRadius + ringGap).stroke({ width: 0.9, color: accentColor, alpha: 0.72 });
                 }
             } else {
                 if (isStation) {
                     this.radar.poly([px, py - 4, px + 4, py, px, py + 4, px - 4, py])
                         .fill({ color: isNavTarget && targetBlink ? 0xffffff : accentColor, alpha: 0.95 });
                 } else {
-                    this.radar.circle(px, py, 3.6)
+                    this.radar.circle(px, py, iconRadius)
                         .fill({ color: isNavTarget && targetBlink ? 0xffffff : accentColor, alpha: 0.95 });
                 }
                 if (isNavTarget && targetBlink) {
-                    this.radar.circle(px, py, 6.2).stroke({ width: 1.4, color: 0xffea00, alpha: 1 });
+                    this.radar.circle(px, py, iconRadius + 2.4).stroke({ width: 1.4, color: 0xffea00, alpha: 1 });
                 }
             }
 

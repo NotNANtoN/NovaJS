@@ -305,7 +305,9 @@ export class HangarDialog extends Menu<Entity> {
     }
 
     private renderInventory(): void {
-        this.listContainer.removeChildren();
+        for (const child of this.listContainer.removeChildren()) {
+            child.destroy({ children: true });
+        }
         const playerState = this.input?.components.get(PlayerStateComponent);
         const planetId = this.planetData?.id ?? playerState?.lastLandedPlanet ?? '';
         const planetName = this.planetData?.name ?? planetId;

@@ -834,6 +834,7 @@ export class Spaceport extends Menu<Entity> {
         await Promise.all([
             this.missionBbs.buildPromise,
             this.bar.buildPromise,
+            this.hangar.buildPromise,
             this.tradeCenter.buildPromise,
             this.missionInfo.buildPromise,
             this.shipInfo.buildPromise,
@@ -904,6 +905,7 @@ export class Spaceport extends Menu<Entity> {
         this.container.addChild(this.shipyard.container);
         this.container.addChild(this.missionBbs.container);
         this.container.addChild(this.bar.container);
+        this.container.addChild(this.hangar.container);
         this.container.addChild(this.tradeCenter.container);
         this.container.addChild(this.missionInfo.container);
         this.container.addChild(this.shipInfo.container);
