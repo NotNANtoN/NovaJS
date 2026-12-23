@@ -1,0 +1,58 @@
+{
+  "id": "conquest:dwarf_2026_ed138",
+  "name": "2026 ED138",
+  "prefix": "conquest",
+  "animation": {
+    "id": "conquest:dwarf_2026_ed138",
+    "name": "2026 ED138",
+    "prefix": "conquest",
+    "images": {
+      "baseImage": {
+        "id": "conquest:dwarf_2026_ed138",
+        "dataType": "SpriteSheetImage",
+        "blendMode": 0,
+        "frames": {
+          "normal": {
+            "start": 0,
+            "length": 1
+          }
+        }
+      }
+    },
+    "exitPoints": {
+      "gun": [],
+      "turret": [],
+      "guided": [],
+      "beam": [],
+      "upCompress": [
+        0,
+        0
+      ],
+      "downCompress": [
+        0,
+        0
+      ]
+    }
+  },
+  "vulnerableTo": [
+    "planetBuster"
+  ],
+  "landingPict": "default",
+  "hasCustomLandingPict": false,
+  "landingDesc": "Newly discovered dwarf planet candidate spotted by the Vera C. Rubin Observatory in late 2026 beyond Pluto. Ancient burgundy-amber tholin crust fractured by pale cyan cryovolcanic fissures.",
+  "position": [
+    0,
+    0
+  ],
+  "flags": 32,
+  "techLevel": 0,
+  "specialTech": [],
+  "canLand": false,
+  "government": -1,
+  "inhabited": false,
+  "hasCommodityExchange": false,
+  "hasOutfitter": false,
+  "hasShipyard": false,
+  "hasBar": false,
+  "tradeCommodities": []
+}

@@ -416,15 +416,15 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
     let bestHarvSc = -Infinity;
     for (let p = 0; p < systemPlanets.length; p++) {
         const planet = systemPlanets[p]!;
-        if (!planet.canLand) continue;
         const d = Math.sqrt(wrappedDistSq(posX, posY, planet.position.x, planet.position.y));
         const danger = tactical.planetDangerMap?.get(planet.id) ?? 0;
         const sc = 2_000 / (d + 250) - (danger / selfRating) * 2.5;
-        if (sc > bestHarvSc) {
+        if (!planet.isStation && !planet.inhabited && sc > bestHarvSc) {
             bestHarvSc = sc;
             harvestPlanetDist = d;
         }
-        const sell = sellableCargoAtPlanet(botState, planet.id);
+        if (!planet.canLand) continue;
+        const sell = planet.inhabited ? sellableCargoAtPlanet(botState, planet.id) : { tons: 0, value: 0 };
         if (carriedTons <= 0 || sell.tons > 0) {
             if (sc > bestSafeSc) {
                 bestSafeSc = sc;

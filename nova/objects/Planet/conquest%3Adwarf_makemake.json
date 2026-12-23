@@ -1,0 +1,58 @@
+{
+  "id": "conquest:dwarf_makemake",
+  "name": "Makemake",
+  "prefix": "conquest",
+  "animation": {
+    "id": "conquest:dwarf_makemake",
+    "name": "Makemake",
+    "prefix": "conquest",
+    "images": {
+      "baseImage": {
+        "id": "conquest:dwarf_makemake",
+        "dataType": "SpriteSheetImage",
+        "blendMode": 0,
+        "frames": {
+          "normal": {
+            "start": 0,
+            "length": 1
+          }
+        }
+      }
+    },
+    "exitPoints": {
+      "gun": [],
+      "turret": [],
+      "guided": [],
+      "beam": [],
+      "upCompress": [
+        0,
+        0
+      ],
+      "downCompress": [
+        0,
+        0
+      ]
+    }
+  },
+  "vulnerableTo": [
+    "planetBuster"
+  ],
+  "landingPict": "default",
+  "hasCustomLandingPict": false,
+  "landingDesc": "A frigid, reddish-ochre Kuiper world coated in irradiated tholins and frosted methane-ice impact rays. Sparse atmosphere, rich in deep-space cryogenic volatiles.",
+  "position": [
+    0,
+    0
+  ],
+  "flags": 32,
+  "techLevel": 0,
+  "specialTech": [],
+  "canLand": false,
+  "government": -1,
+  "inhabited": false,
+  "hasCommodityExchange": false,
+  "hasOutfitter": false,
+  "hasShipyard": false,
+  "hasBar": false,
+  "tradeCommodities": []
+}

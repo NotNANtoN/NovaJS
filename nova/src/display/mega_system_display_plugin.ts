@@ -7,6 +7,7 @@ import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { SingletonComponent } from 'nova_ecs/world';
 import * as PIXI from 'pixi.js';
+import { AsteroidComponent } from '../nova_plugin/asteroid_plugin';
 import { isFfaMegaMode } from '../nova_plugin/conquest_config';
 import {
     MEGA_GUARDIAN_RADIUS,
@@ -30,6 +31,7 @@ interface MegaSystemDisplayState {
     starTurbulenceA?: PIXI.Sprite;
     starTurbulenceB?: PIXI.Sprite;
     perimeterGraphics?: PIXI.Graphics;
+    cometTailGraphics?: PIXI.Graphics;
     perimeterAlertMode?: 'normal' | 'warning' | 'danger';
     warningBannerEl?: HTMLDivElement;
     lastWarningText?: string;
@@ -37,6 +39,11 @@ interface MegaSystemDisplayState {
 
 const MegaSystemDisplayResource =
     new Resource<MegaSystemDisplayState>('MegaSystemDisplayResource');
+
+const MegaDisplayCometsQuery = new Query([
+    AsteroidComponent,
+    MovementStateComponent,
+] as const, 'MegaDisplayComets');
 
 const MegaDisplayPlayerQuery = new Query([
     PlayerShipSelector,
@@ -266,10 +273,11 @@ const MegaSystemDisplaySystem = new System({
         Space,
         TimeResource,
         MegaDisplayPlayerQuery,
+        MegaDisplayCometsQuery,
         MegaSystemDisplayResource,
         Optional(RealmModeResource),
     ] as const,
-    step(_singleton, space, time, players, state, realmMode) {
+    step(_singleton, space, time, players, comets, state, realmMode) {
         const playerRow = players[0];
         const inMega = isFfaMegaRealmMode(realmMode)
             || Boolean(playerRow && isFfaMegaMode(playerRow[2]));
@@ -277,6 +285,7 @@ const MegaSystemDisplaySystem = new System({
         if (!inMega) {
             if (state.starContainer) state.starContainer.visible = false;
             if (state.perimeterGraphics) state.perimeterGraphics.visible = false;
+            if (state.cometTailGraphics) state.cometTailGraphics.visible = false;
             setBannerState(state, undefined, false);
             return;
         }
@@ -366,6 +375,53 @@ const MegaSystemDisplaySystem = new System({
             state.perimeterGraphics.alpha = 1;
         }
         setBannerState(state, warningText, warningDanger);
+
+        // 3. Streaking icy comet coma & dust tails (oriented opposite velocity vector)
+        if (!state.cometTailGraphics) {
+            const tails = new PIXI.Graphics();
+            tails.label = 'MegaSystemCometTails';
+            tails.zIndex = -2;
+            space.addChild(tails);
+            state.cometTailGraphics = tails;
+        }
+        const tails = state.cometTailGraphics;
+        tails.visible = true;
+        tails.clear();
+        for (let i = 0; i < comets.length; i++) {
+            const [ast, mov] = comets[i]!;
+            if (!ast.isComet) continue;
+            const speed = Math.hypot(mov.velocity.x, mov.velocity.y);
+            const backX = speed > 1 ? -mov.velocity.x / speed : -1;
+            const backY = speed > 1 ? -mov.velocity.y / speed : 0;
+            const px = -backY;
+            const py = backX;
+            const cx = mov.position.x;
+            const cy = mov.position.y;
+            const tailLen = 90 + Math.min(80, speed * 0.45);
+            // Soft outer tail cone
+            tails.poly([
+                cx + px * 11,
+                cy + py * 11,
+                cx + backX * tailLen + px * 2,
+                cy + backY * tailLen + py * 2,
+                cx + backX * tailLen - px * 2,
+                cy + backY * tailLen - py * 2,
+                cx - px * 11,
+                cy - py * 11,
+            ]).fill({ color: 0x38bdf8, alpha: 0.22 });
+            // Bright inner ionized streak
+            tails.poly([
+                cx + px * 5,
+                cy + py * 5,
+                cx + backX * tailLen * 0.68,
+                cy + backY * tailLen * 0.68,
+                cx - px * 5,
+                cy - py * 5,
+            ]).fill({ color: 0xbae6fd, alpha: 0.42 });
+            // Luminous icy coma around rock nucleus
+            tails.circle(cx, cy, 22).fill({ color: 0x7dd3fc, alpha: 0.24 });
+            tails.circle(cx, cy, 12).fill({ color: 0xe0f2fe, alpha: 0.48 });
+        }
     },
 });
 
@@ -384,6 +440,9 @@ export const MegaSystemDisplayPlugin: Plugin = {
             }
             if (state.perimeterGraphics && !state.perimeterGraphics.destroyed) {
                 state.perimeterGraphics.destroy();
+            }
+            if (state.cometTailGraphics && !state.cometTailGraphics.destroyed) {
+                state.cometTailGraphics.destroy();
             }
             state.warningBannerEl?.remove();
         }

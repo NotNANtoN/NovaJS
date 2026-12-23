@@ -56,6 +56,7 @@ import {
     evaluateConquestLandingAutoSell,
     isSpaceStationStellar,
     isStellarInhabited,
+    isWormholeOrHypergateStellar,
 } from './conquest_cargo';
 import {
     advanceConquestContracts,
@@ -1200,9 +1201,31 @@ export class CombatLedger {
                 assert(!destroyed, `${planet.name || planet.id} has been destroyed`);
                 assert(planet.canLand && planetInSystem,
                     `Not at this spaceport (planet: ${planet.id} (${planet.name || 'unknown'}), current system: ${system?.id} (${system?.name || 'unknown'}))`);
+                const isMegaLand = (isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState)) && Boolean(system?.planets);
+                let megaActivePlanetIds: string[] | undefined;
+                let megaResolvedRoles: ReturnType<typeof resolveMegaSystemStellarRoles> | undefined;
+                if (isMegaLand && system?.planets) {
+                    const loadedStellars = await Promise.all(
+                        system.planets.map(async pid => {
+                            const pd = sameResourceId(pid, planet.id)
+                                ? planet
+                                : await this.gameData.data.Planet.get(pid).catch(() => undefined);
+                            return {
+                                id: pid,
+                                flags: pd?.flags,
+                                canLand: pd?.canLand,
+                                inhabited: pd?.inhabited,
+                                name: pd?.name,
+                            };
+                        }),
+                    );
+                    const filteredStellars = loadedStellars.filter(s => !isWormholeOrHypergateStellar(s));
+                    megaActivePlanetIds = filteredStellars.map(s => s.id);
+                    megaResolvedRoles = resolveMegaSystemStellarRoles(filteredStellars);
+                }
                 if (authority.position && planet.position) {
-                    const megaOrbitPos = (isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState)) && system?.planets
-                        ? megaSystemPlanetOrbitPositionForId(system.planets, planet.id)
+                    const megaOrbitPos = megaActivePlanetIds
+                        ? megaSystemPlanetOrbitPositionForId(megaActivePlanetIds, planet.id)
                         : undefined;
                     const effectivePlanetPos = megaOrbitPos ?? planet.position;
                     const dx = Math.abs(authority.position[0] - effectivePlanetPos[0]);
@@ -1250,36 +1273,52 @@ export class CombatLedger {
                         : undefined;
                     let landedIsStation = isSpaceStationStellar(planet);
                     let landedInhabited = isStellarInhabited(planet);
-                    if ((isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState)) && system?.planets) {
-                        const megaInputs = await Promise.all(
-                            system.planets.map(async pid => {
-                                const pd = sameResourceId(pid, planet.id)
-                                    ? planet
-                                    : await this.gameData.data.Planet.get(pid).catch(() => undefined);
-                                return {
-                                    id: pid,
-                                    flags: pd?.flags,
-                                    canLand: pd?.canLand,
-                                    inhabited: pd?.inhabited,
-                                    name: pd?.name,
-                                };
-                            }),
-                        );
-                        const role = resolveMegaSystemStellarRoles(megaInputs).get(planet.id);
+                    if (megaResolvedRoles) {
+                        const role = megaResolvedRoles.get(planet.id);
                         if (role) {
                             landedIsStation = role.isStation;
                             landedInhabited = role.inhabited;
                         }
                     }
+                    const matchController = resolveConquestMatchController(
+                        this.conquestMatchController,
+                    );
+                    const inhabitedMegaPorts: string[] = [];
+                    if (megaResolvedRoles && megaActivePlanetIds) {
+                        for (const pid of megaActivePlanetIds) {
+                            const role = megaResolvedRoles.get(pid);
+                            if (role && role.inhabited && role.canLand) {
+                                inhabitedMegaPorts.push(pid);
+                                matchController.registerMarketPort(pid);
+                            }
+                        }
+                    }
+                    const nowMs = Date.now();
                     const evalResult = evaluateConquestLandingAutoSell({
                         holds: authority.state.holds,
                         landedPlanetId: planet.id,
                         landedSystemId: effectiveSystemId,
-                        landedSystemPlanets: system?.planets,
+                        landedSystemPlanets: megaActivePlanetIds ?? system?.planets,
                         faction,
                         landedIsStation,
                         landedInhabited,
+                        marketMultiplierForCommodity: (commodity) =>
+                            matchController.getMarketMultiplier(planet.id, commodity, nowMs),
                     });
+                    if (evalResult.report.totalTonsSold > 0) {
+                        const competingPorts = (inhabitedMegaPorts.length > 0 ? inhabitedMegaPorts : system?.planets)?.filter(
+                            pid => !sameResourceId(pid, planet.id),
+                        );
+                        for (const soldItem of evalResult.report.soldItems) {
+                            matchController.recordMarketDelivery(
+                                planet.id,
+                                soldItem.commodity,
+                                soldItem.tons,
+                                nowMs,
+                                competingPorts,
+                            );
+                        }
+                    }
                     credits += evalResult.report.totalCredits;
                     sanitizedState.holds = evalResult.remainingHolds;
                     authoritativeHoldsChanged = true;
@@ -1294,12 +1333,8 @@ export class CombatLedger {
                         updatedActiveMissions = structuredClone(sanitizedState.activeMissions);
                         if (completedContracts.length > 0) {
                             contractCompletions = completedContracts;
-                            const matchController = resolveConquestMatchController(
-                                this.conquestMatchController,
-                            );
-                            const now = Date.now();
                             for (const c of completedContracts) {
-                                matchController.addWarScore(c.faction, c.warScoreReward, now);
+                                matchController.addWarScore(c.faction, c.warScoreReward, nowMs);
                             }
                         }
                     }

@@ -30,6 +30,95 @@ export const MEGA_GUARDIAN_BOUNTY_CREDITS = 150_000;
 export const MEGA_MAX_ACTIVE_GUARDIANS = 2;
 /** Target ambient asteroid count across the 3 concentric rings in FFA Mega-System. */
 export const MEGA_ASTEROID_TARGET_COUNT = 40;
+/** Simultaneous streaking comets patrolling the Sol Mega-System. */
+export const MEGA_COMET_TARGET_COUNT = 2;
+/** Comet drift speed range in engine units per second. */
+export const MEGA_COMET_MIN_SPEED = 155;
+export const MEGA_COMET_MAX_SPEED = 195;
+
+/**
+ * Custom Sol dwarf planets injected into FFA Mega-System (`ffa_mega`) in their
+ * authentic astronomical zones (Main Belt & outer Kuiper Rim).
+ */
+export const MEGA_DWARF_PLANET_IDS = [
+    'conquest:dwarf_ceres',
+    'conquest:dwarf_pluto',
+    'conquest:dwarf_haumea',
+    'conquest:dwarf_makemake',
+    'conquest:dwarf_eris',
+    'conquest:dwarf_2026_ed138',
+] as const;
+
+export const MEGA_DWARF_ORBIT_POSITIONS: Readonly<Record<string, readonly [number, number]>> = {
+    // Ceres: Main Asteroid Belt (~2.77 AU -> ~2,300u mid-belt)
+    'conquest:dwarf_ceres': [1_850, 1_360],
+    // Kuiper Belt & Scattered Disc Rim (~3,650u - 4,360u, safely inside MEGA_SAFE_RADIUS)
+    'conquest:dwarf_pluto': [-2_950, 2_180],
+    'conquest:dwarf_haumea': [450, -3_850],
+    'conquest:dwarf_makemake': [3_650, -1_750],
+    'conquest:dwarf_eris': [-2_450, -3_420],
+    'conquest:dwarf_2026_ed138': [2_650, 3_460],
+};
+
+export const MEGA_DWARF_ASTRONOMY_NOTES: Readonly<Record<string, string>> = {
+    'conquest:dwarf_ceres': 'Main Belt · 2.77 AU · Occator salt flats & metallic core',
+    'conquest:dwarf_pluto': 'Kuiper Belt · 39.5 AU · Sputnik Planitia nitrogen-ice heart',
+    'conquest:dwarf_haumea': 'Kuiper Belt · 43.1 AU · Fast-spinning ringed crystalline world',
+    'conquest:dwarf_makemake': 'Kuiper Belt · 45.8 AU · Reddish tholin & methane frost crust',
+    'conquest:dwarf_eris': 'Scattered Disc · 67.8 AU · Blinding methane-ice shell',
+    'conquest:dwarf_2026_ed138': 'Outer Kuiper · ~46 AU · Rubin Observatory Oct 2026 discovery',
+};
+
+export function isMegaDwarfPlanetId(planetId: string | undefined): boolean {
+    return Boolean(planetId && Object.prototype.hasOwnProperty.call(MEGA_DWARF_ORBIT_POSITIONS, planetId));
+}
+
+/** Radius inside which ships feel subtle atmospheric solar gravity toward `(0, 0)` (zero pull outside!). */
+export const MEGA_SUN_GRAVITY_SHIP_RADIUS = 850;
+/** Peak inward solar gravity acceleration (u/s²) felt by ships at the corona edge (`340u`). */
+export const MEGA_SUN_GRAVITY_SHIP_MAX_ACCEL = 28;
+/** Gravitational parameter `G*M` (u³/s²) for comets & slingshot asteroid clusters curving around the Sun. */
+export const MEGA_SUN_GRAVITY_BODY_GM = 68_000_000;
+/** Maximum solar gravity acceleration clamp (u/s²) for comets & slingshot rocks near perihelion. */
+export const MEGA_SUN_GRAVITY_BODY_MAX_ACCEL = 95;
+/** Interval between periodic "Slingshot Asteroid Cluster" solar-gravity events in FFA Mega-System (ms). */
+export const MEGA_SLINGSHOT_SWARM_INTERVAL_MS = 135_000;
+/** Number of rich asteroids spawned together with 1 icy comet in each Slingshot Asteroid Cluster. */
+export const MEGA_SLINGSHOT_SWARM_ROCK_COUNT = 6;
+
+/**
+ * Subtle near-Sun gravity acceleration `(ax, ay)` on ships ONLY inside
+ * `MEGA_SUN_GRAVITY_SHIP_RADIUS` (`850u`). Returns `[0, 0]` everywhere outside
+ * `850u` so planets, docking, normal dogfights, and RL bots are unaffected.
+ */
+export function computeSolarGravityAccelForShip(x: number, y: number): [number, number] {
+    const distSq = x * x + y * y;
+    if (distSq <= 1 || distSq >= MEGA_SUN_GRAVITY_SHIP_RADIUS * MEGA_SUN_GRAVITY_SHIP_RADIUS) {
+        return [0, 0];
+    }
+    const dist = Math.sqrt(distSq);
+    const span = Math.max(1, MEGA_SUN_GRAVITY_SHIP_RADIUS - MEGA_STAR_CORONA_RADIUS);
+    const t = Math.max(0, Math.min(1, (MEGA_SUN_GRAVITY_SHIP_RADIUS - dist) / span));
+    // Smooth quadratic ramp: barely felt at 750u, noticeable ~28 u/s² right at the corona edge.
+    const mag = MEGA_SUN_GRAVITY_SHIP_MAX_ACCEL * t * t;
+    return [(-x / dist) * mag, (-y / dist) * mag];
+}
+
+/**
+ * Inverse-square central solar gravity acceleration `(ax, ay)` applied to
+ * streaking comets and slingshot asteroid clusters so their orbits visibly
+ * bend around the Sun.
+ */
+export function computeSolarGravityAccelForBody(x: number, y: number): [number, number] {
+    const distSq = x * x + y * y;
+    if (distSq <= 1) {
+        return [0, 0];
+    }
+    const dist = Math.sqrt(distSq);
+    const effectiveDistSq = Math.max(distSq, MEGA_STAR_CORONA_RADIUS * MEGA_STAR_CORONA_RADIUS);
+    const mag = Math.min(MEGA_SUN_GRAVITY_BODY_MAX_ACCEL, MEGA_SUN_GRAVITY_BODY_GM / effectiveDistSq);
+    return [(-x / dist) * mag, (-y / dist) * mag];
+}
 
 /**
  * Concentric star-centered orbital slots for planets/outposts in FFA Mega-System.
@@ -83,13 +172,20 @@ export function megaSystemPlanetOrbitPosition(
 
 /**
  * Resolves the exact star-centered orbital `[x, y]` for `targetPlanetId` given
- * the system's planet ID list. Returns `undefined` if `targetPlanetId` is absent.
+ * the system's planet ID list. Dwarf planets always use their dedicated
+ * astronomical belt/Kuiper coordinates so major planet slots stay invariant.
+ * Returns `undefined` if `targetPlanetId` is absent.
  */
 export function megaSystemPlanetOrbitPositionForId(
     planetIds: readonly string[],
     targetPlanetId: string,
 ): [number, number] | undefined {
-    const sorted = sortMegaSystemPlanetIds(planetIds);
+    const dwarfPos = MEGA_DWARF_ORBIT_POSITIONS[targetPlanetId];
+    if (dwarfPos) {
+        return [dwarfPos[0], dwarfPos[1]];
+    }
+    const regularIds = planetIds.filter(id => !isMegaDwarfPlanetId(id));
+    const sorted = sortMegaSystemPlanetIds(regularIds);
     const idx = sorted.indexOf(targetPlanetId);
     if (idx < 0) return undefined;
     return megaSystemPlanetOrbitPosition(idx, sorted.length);
@@ -155,8 +251,9 @@ export function resolveMegaSystemStellarRoles(
         result.set(id, { flags: baseFlags, canLand, inhabited, isStation });
     }
 
-    // Reserve Earth (`nova:128`) at slot 0 as the inhabited starting home planet.
-    const candidates = sortedIds.filter(id => id !== 'nova:128');
+    // Reserve Earth (`nova:128`) at slot 0 as the inhabited starting home planet,
+    // and never promote Sol dwarf planets into inhabited stations.
+    const candidates = sortedIds.filter(id => id !== 'nova:128' && !isMegaDwarfPlanetId(id));
 
     if (!hasInhabitedStation && candidates.length >= 2) {
         // Pick an inner/mid non-Earth slot (prefer slot index 1 of non-Earth stellars)
@@ -250,4 +347,88 @@ export function megaSystemRingAsteroidSpawn(
         velocity: new Vector(Math.cos(tangentDir) * speed, Math.sin(tangentDir) * speed),
         ring,
     };
+}
+
+/**
+ * Spawns a fast-moving icy comet on a grazing chord around the central star
+ * (`1,100u–3,400u` from `(0, 0)`) well inside `MEGA_SAFE_RADIUS`.
+ */
+export function megaSystemCometSpawn(
+    players: ReadonlyArray<readonly [{ position: Position }, unknown]>,
+    rng: () => number = Math.random,
+): { position: Position; velocity: Vector } {
+    const minPlayerDistSq = 1_100 * 1_100;
+    let spawnAngle = rng() * Math.PI * 2;
+    let spawnRadius = 3_400 + rng() * 650;
+
+    for (let attempt = 0; attempt < 16; attempt++) {
+        const candAngle = rng() * Math.PI * 2;
+        const candRadius = 3_400 + rng() * 650;
+        const cx = Math.cos(candAngle) * candRadius;
+        const cy = Math.sin(candAngle) * candRadius;
+        const clear = players.every(([mov]) => {
+            const dx = cx - mov.position.x;
+            const dy = cy - mov.position.y;
+            return dx * dx + dy * dy >= minPlayerDistSq;
+        });
+        if (clear) {
+            spawnAngle = candAngle;
+            spawnRadius = candRadius;
+            break;
+        }
+    }
+
+    const x = Math.cos(spawnAngle) * spawnRadius;
+    const y = Math.sin(spawnAngle) * spawnRadius;
+    // Aim along a chord grazing 1,100–2,300u past the central star so the comet sweeps across Sol.
+    const grazeSide = rng() < 0.5 ? 1 : -1;
+    const inwardAngle = spawnAngle + Math.PI;
+    const chordDeflection = grazeSide * (0.34 + rng() * 0.28);
+    const travelAngle = inwardAngle + chordDeflection;
+    const speed = MEGA_COMET_MIN_SPEED + rng() * (MEGA_COMET_MAX_SPEED - MEGA_COMET_MIN_SPEED);
+    return {
+        position: new Position(x, y),
+        velocity: new Vector(Math.cos(travelAngle) * speed, Math.sin(travelAngle) * speed),
+    };
+}
+
+/**
+ * Generates a tight "Slingshot Asteroid Cluster" (1 leading icy comet + `rockCount`
+ * companion rich asteroids) entering on a curved solar-gravity grazing trajectory
+ * around the central star.
+ */
+export function megaSystemSlingshotSwarmSpawn(
+    players: ReadonlyArray<readonly [{ position: Position }, unknown]>,
+    rockCount = MEGA_SLINGSHOT_SWARM_ROCK_COUNT,
+    rng: () => number = Math.random,
+): Array<{ position: Position; velocity: Vector; isComet: boolean }> {
+    const lead = megaSystemCometSpawn(players, rng);
+    const results: Array<{ position: Position; velocity: Vector; isComet: boolean }> = [
+        { position: lead.position, velocity: lead.velocity, isComet: true },
+    ];
+    const baseAngle = Math.atan2(lead.velocity.y, lead.velocity.x);
+    const baseSpeed = Math.max(125, Math.min(165, Math.hypot(lead.velocity.x, lead.velocity.y) * 0.85));
+    const perpX = -Math.sin(baseAngle);
+    const perpY = Math.cos(baseAngle);
+    const dirX = Math.cos(baseAngle);
+    const dirY = Math.sin(baseAngle);
+
+    for (let i = 0; i < rockCount; i++) {
+        const trail = -70 - i * 48 - rng() * 45;
+        const lateral = (rng() - 0.5) * 240;
+        const jitterAngle = baseAngle + (rng() - 0.5) * 0.08;
+        const speed = baseSpeed * (0.92 + rng() * 0.16);
+        results.push({
+            position: new Position(
+                lead.position.x + dirX * trail + perpX * lateral,
+                lead.position.y + dirY * trail + perpY * lateral,
+            ),
+            velocity: new Vector(
+                Math.cos(jitterAngle) * speed,
+                Math.sin(jitterAngle) * speed,
+            ),
+            isComet: false,
+        });
+    }
+    return results;
 }

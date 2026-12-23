@@ -1,0 +1,58 @@
+{
+  "id": "conquest:dwarf_haumea",
+  "name": "Haumea",
+  "prefix": "conquest",
+  "animation": {
+    "id": "conquest:dwarf_haumea",
+    "name": "Haumea",
+    "prefix": "conquest",
+    "images": {
+      "baseImage": {
+        "id": "conquest:dwarf_haumea",
+        "dataType": "SpriteSheetImage",
+        "blendMode": 0,
+        "frames": {
+          "normal": {
+            "start": 0,
+            "length": 1
+          }
+        }
+      }
+    },
+    "exitPoints": {
+      "gun": [],
+      "turret": [],
+      "guided": [],
+      "beam": [],
+      "upCompress": [
+        0,
+        0
+      ],
+      "downCompress": [
+        0,
+        0
+      ]
+    }
+  },
+  "vulnerableTo": [
+    "planetBuster"
+  ],
+  "landingPict": "default",
+  "hasCustomLandingPict": false,
+  "landingDesc": "A rapidly spinning, egg-shaped crystalline water-ice dwarf planet circled by a razor-thin dusty ring. A dark mineral-rich impact scar gleams across its sheared icy crust.",
+  "position": [
+    0,
+    0
+  ],
+  "flags": 32,
+  "techLevel": 0,
+  "specialTech": [],
+  "canLand": false,
+  "government": -1,
+  "inhabited": false,
+  "hasCommodityExchange": false,
+  "hasOutfitter": false,
+  "hasShipyard": false,
+  "hasBar": false,
+  "tradeCommodities": []
+}

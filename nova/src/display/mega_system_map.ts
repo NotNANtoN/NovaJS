@@ -6,8 +6,15 @@ import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import * as PIXI from 'pixi.js';
+import { AsteroidComponent } from '../nova_plugin/asteroid_plugin';
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
-import { isSpaceStationStellar, isStellarInhabited } from '../nova_plugin/conquest_cargo';
+import {
+    classifyStellarRole,
+    isSpaceStationStellar,
+    isStellarInhabited,
+    planetaryHarvestYieldForPlanet,
+    StellarRole,
+} from '../nova_plugin/conquest_cargo';
 import {
     ConquestBotComponent,
     estimateHullCombatTier,
@@ -15,11 +22,17 @@ import {
     MegaMapSensorCapability,
     resolveMegaMapSensorCapability,
 } from '../nova_plugin/conquest_config';
+import { ConquestWorldStateComponent } from '../nova_plugin/conquest_match';
+import { getTopMarketTrendsForPort, MarketPortSnapshot } from '../nova_plugin/conquest_market';
 import { EcsControlEvent } from '../nova_plugin/controls_plugin';
 import { DisabledComponent, PlayerDeathComponent } from '../nova_plugin/death_plugin';
 import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
 import { HiredEscortComponent } from '../nova_plugin/escort_plugin';
-import { ALIEN_GUARDIAN_GOVT, MEGA_SAFE_RADIUS } from '../nova_plugin/mega_system_layout';
+import {
+    ALIEN_GUARDIAN_GOVT,
+    MEGA_DWARF_ASTRONOMY_NOTES,
+    MEGA_SAFE_RADIUS,
+} from '../nova_plugin/mega_system_layout';
 import { AlienGuardianComponent } from '../nova_plugin/mega_system_plugin';
 import { GovtComponent } from '../nova_plugin/npc_components';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
@@ -33,6 +46,7 @@ import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { isFfaMegaRealmMode, RealmModeResource } from '../nova_plugin/realm';
 import { ShipComponent, ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { targetableStellars } from '../nova_plugin/stellar_visibility';
+import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { TargetComponent } from '../nova_plugin/target_component';
 import { AnimationGraphicComponent } from './animation_graphic_plugin';
 import { createGraphicHandle, ManagedGraphic } from './managed_graphic';
@@ -53,11 +67,97 @@ const REDRAW_INTERVAL_MS = 66;
 
 export interface MegaMapPlanetEntry {
     readonly uuid: string;
+    readonly planetId?: string;
     readonly name: string;
     readonly pos: { x: number; y: number };
     readonly texture?: PIXI.Texture;
     readonly isStation: boolean;
     readonly isInhabited: boolean;
+    readonly systemId?: string;
+}
+
+export interface MegaMapCometEntry {
+    readonly uuid: string;
+    readonly pos: { x: number; y: number };
+    readonly vel: { x: number; y: number };
+}
+
+export interface PlanetInspectorSummary {
+    readonly title: string;
+    readonly role: StellarRole;
+    readonly roleLabel: string;
+    readonly roleColor: number;
+    readonly distanceText: string;
+    readonly lines: ReadonlyArray<{ text: string; color: number }>;
+}
+
+export function buildPlanetInspectorSummary(params: {
+    planet: MegaMapPlanetEntry;
+    playerPos: { x: number; y: number };
+    marketPorts?: readonly MarketPortSnapshot[];
+}): PlanetInspectorSummary {
+    const { planet, playerPos, marketPorts } = params;
+    const role = classifyStellarRole({
+        name: planet.name,
+        flags: planet.isStation ? 0x0011 : (planet.isInhabited ? 0x0001 : 0x0021),
+        inhabited: planet.isInhabited,
+    });
+    const dist = Math.round(Math.hypot(planet.pos.x - playerPos.x, planet.pos.y - playerPos.y));
+    const distanceText = `${dist.toLocaleString()}u away`;
+
+    if (role === 'extraction_site') {
+        const yieldSpec = planetaryHarvestYieldForPlanet(
+            planet.planetId ?? planet.uuid,
+            planet.systemId,
+            planet.name,
+            false,
+        );
+        const rarityLabel = yieldSpec.rarity.charAt(0).toUpperCase() + yieldSpec.rarity.slice(1);
+        const astroNote = planet.planetId ? MEGA_DWARF_ASTRONOMY_NOTES[planet.planetId] : undefined;
+        const lines: Array<{ text: string; color: number }> = [];
+        if (astroNote) {
+            lines.push({ text: astroNote, color: 0xbae6fd });
+        }
+        lines.push({ text: `Yield: ${yieldSpec.name} (${rarityLabel})`, color: 0xfde68a });
+        lines.push({ text: 'No market — haul cargo to an inhabited port', color: 0x94a3b8 });
+        return {
+            title: planet.name,
+            role,
+            roleLabel: astroNote
+                ? 'DWARF PLANET • PRESS G IN ORBIT'
+                : 'EXTRACTION SITE • PRESS G IN ORBIT',
+            roleColor: 0xf59e0b,
+            distanceText,
+            lines,
+        };
+    }
+
+    const roleLabel = role === 'trade_station'
+        ? 'TRADE STATION • +25% SALE BONUS'
+        : 'INHABITED PORT • MARKET ONLY';
+    const roleColor = role === 'trade_station' ? 0x38e8ff : 0x60c8ff;
+    const lines: Array<{ text: string; color: number }> = [];
+    const trends = getTopMarketTrendsForPort(marketPorts, planet.planetId ?? planet.uuid, 3);
+    for (const up of trends.highDemand) {
+        const pct = Math.round((up.multiplier - 1) * 100);
+        lines.push({ text: `▲ ${up.commodity}: +${pct}% demand`, color: 0x4ade80 });
+    }
+    for (const down of trends.oversupplied) {
+        const pct = Math.round((down.multiplier - 1) * 100);
+        lines.push({ text: `▼ ${down.commodity}: ${pct}% oversupply`, color: 0xfb923c });
+    }
+    if (lines.length === 0) {
+        lines.push({ text: 'Market balanced (standard rates)', color: 0xcbd5e1 });
+    }
+    lines.push({ text: 'Mining disabled — mine moons, belts, or comets', color: 0x94a3b8 });
+    return {
+        title: planet.name,
+        role,
+        roleLabel,
+        roleColor,
+        distanceText,
+        lines,
+    };
 }
 
 export interface MegaMapShipEntry {
@@ -139,12 +239,20 @@ export class MegaSystemMap {
     private readonly footerLeftText: PIXI.Text;
     private readonly footerRightText: PIXI.Text;
     private readonly perimeterLabel: PIXI.Text;
+    private readonly inspectorContainer = new PIXI.Container();
+    private readonly inspectorBg = new PIXI.Graphics();
+    private readonly inspectorTitleText: PIXI.Text;
+    private readonly inspectorCloseText: PIXI.Text;
+    private readonly inspectorRoleText: PIXI.Text;
+    private readonly inspectorDistText: PIXI.Text;
+    private readonly inspectorLines: PIXI.Text[] = [];
 
     private starSprite?: PIXI.Sprite;
     private starLoadStarted = false;
     private planetSprites: PIXI.Sprite[] = [];
     private labelsPool: PIXI.Text[] = [];
     private hitTargets: MegaMapHitTarget[] = [];
+    private selectedPlanetUuid?: string;
     private layout = { x: 0, y: 0, width: 640, height: 600 };
     private lastStatusNotice = '';
     private lastStatusNoticeUntil = 0;
@@ -238,6 +346,75 @@ export class MegaSystemMap {
         });
         this.perimeterLabel.anchor.set(0.5, 1);
 
+        // Compact corner Inspector Card (hidden until a planet/station is clicked)
+        this.inspectorContainer.visible = false;
+        this.inspectorContainer.eventMode = 'static';
+        this.inspectorContainer.on('pointerdown', (event: PIXI.FederatedPointerEvent) => {
+            event.stopPropagation();
+        });
+        this.inspectorTitleText = new PIXI.Text({
+            text: '',
+            style: {
+                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                fontSize: 11.5,
+                fontWeight: 'bold',
+                fill: 0xf8fafc,
+            },
+        });
+        this.inspectorCloseText = new PIXI.Text({
+            text: '✕',
+            style: {
+                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                fontSize: 10.5,
+                fontWeight: 'bold',
+                fill: 0x94a3b8,
+            },
+        });
+        this.inspectorCloseText.anchor.set(1, 0);
+        this.inspectorCloseText.eventMode = 'static';
+        this.inspectorCloseText.cursor = 'pointer';
+        this.inspectorCloseText.on('pointerdown', (event: PIXI.FederatedPointerEvent) => {
+            event.stopPropagation();
+            this.clearSelection();
+        });
+        this.inspectorRoleText = new PIXI.Text({
+            text: '',
+            style: {
+                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                fontSize: 8.5,
+                fontWeight: 'bold',
+                fill: 0x60c8ff,
+            },
+        });
+        this.inspectorDistText = new PIXI.Text({
+            text: '',
+            style: {
+                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                fontSize: 8.5,
+                fill: 0x94a3b8,
+            },
+        });
+        this.inspectorContainer.addChild(
+            this.inspectorBg,
+            this.inspectorTitleText,
+            this.inspectorCloseText,
+            this.inspectorRoleText,
+            this.inspectorDistText,
+        );
+        for (let i = 0; i < 6; i++) {
+            const line = new PIXI.Text({
+                text: '',
+                style: {
+                    fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                    fontSize: 9,
+                    fill: 0xe2e8f0,
+                },
+            });
+            line.visible = false;
+            this.inspectorLines.push(line);
+            this.inspectorContainer.addChild(line);
+        }
+
         this.viewportContainer.addChild(
             this.viewportMask,
             this.gridGraphics,
@@ -252,6 +429,7 @@ export class MegaSystemMap {
             this.backdrop,
             this.frameGraphics,
             this.viewportContainer,
+            this.inspectorContainer,
             this.titleText,
             this.sensorBadgeText,
             this.closeText,
@@ -299,13 +477,26 @@ export class MegaSystemMap {
         this.managed.dispose();
     }
 
+    clearSelection(): void {
+        this.selectedPlanetUuid = undefined;
+        this.inspectorContainer.visible = false;
+    }
+
+    getSelectedPlanetUuid(): string | undefined {
+        return this.selectedPlanetUuid;
+    }
+
     private attachEscapeListener(): void {
         if (this.keydownHandler || typeof window === 'undefined') return;
         this.keydownHandler = (event: KeyboardEvent) => {
             if (event.key === 'Escape' && this.visible) {
                 event.preventDefault();
                 event.stopPropagation();
-                this.hide();
+                if (this.selectedPlanetUuid) {
+                    this.clearSelection();
+                } else {
+                    this.hide();
+                }
             }
         };
         window.addEventListener('keydown', this.keydownHandler, true);
@@ -387,9 +578,11 @@ export class MegaSystemMap {
             }
         }
         if (!best) {
+            this.clearSelection();
             return undefined;
         }
         if (best.kind === 'planet') {
+            this.selectedPlanetUuid = best.uuid;
             this.onSelectPlanet?.(best.uuid, best.name);
             this.lastStatusNotice = `Nav locked: ${best.name}`;
             this.lastStatusNoticeUntil = now + 3_000;
@@ -411,6 +604,8 @@ export class MegaSystemMap {
         navTargetUuid?: string;
         planets: readonly MegaMapPlanetEntry[];
         ships: readonly MegaMapShipEntry[];
+        comets?: readonly MegaMapCometEntry[];
+        marketPorts?: readonly MarketPortSnapshot[];
         now: number;
     }): void {
         const {
@@ -423,6 +618,8 @@ export class MegaSystemMap {
             navTargetUuid,
             planets,
             ships,
+            comets = [],
+            marketPorts,
             now,
         } = params;
 
@@ -698,8 +895,85 @@ export class MegaSystemMap {
         if (this.footerLeftText.text !== leftText) this.footerLeftText.text = leftText;
         this.footerLeftText.position.set(layout.x + 14, layout.y + layout.height - FOOTER_HEIGHT * 0.5);
 
+        // Active icy comets (filtered by sensor suite) with crisp streaking cyan tail ticks
+        const visibleComets = filterMegaMapShipsBySensors(playerPos, comets, sensor);
+        for (let i = 0; i < visibleComets.length; i++) {
+            const comet = visibleComets[i]!;
+            const kx = cx + comet.pos.x * scale;
+            const ky = cy + comet.pos.y * scale;
+            if (kx < 6 || kx > mapW - 6 || ky < 6 || ky > mapH - 6) continue;
+            const spd = Math.hypot(comet.vel.x, comet.vel.y);
+            const bx = spd > 1 ? -comet.vel.x / spd : -1;
+            const by = spd > 1 ? -comet.vel.y / spd : 0;
+            this.overlayGraphics
+                .moveTo(kx, ky)
+                .lineTo(kx + bx * 14, ky + by * 14)
+                .stroke({ width: 2, color: 0x38bdf8, alpha: 0.72 });
+            this.overlayGraphics
+                .circle(kx, ky, 3)
+                .fill({ color: 0xe0f2fe, alpha: 0.96 });
+        }
+
+        // Compact Corner Inspector Card when a planet/station is selected
+        const selectedPlanet = this.selectedPlanetUuid
+            ? planets.find(p => p.uuid === this.selectedPlanetUuid)
+            : undefined;
+        if (selectedPlanet) {
+            const summary = buildPlanetInspectorSummary({
+                planet: selectedPlanet,
+                playerPos,
+                marketPorts,
+            });
+            const cardW = Math.min(250, Math.max(200, Math.floor(layout.width * 0.36)));
+            const cardH = 54 + summary.lines.length * 14;
+            const cardX = layout.x + 14;
+            const cardY = layout.y + HEADER_HEIGHT + 12;
+
+            this.inspectorContainer.position.set(cardX, cardY);
+            this.inspectorBg.clear();
+            this.inspectorBg
+                .roundRect(0, 0, cardW, cardH, 7)
+                .fill({ color: 0x071224, alpha: 0.95 })
+                .stroke({ width: 1.25, color: summary.roleColor, alpha: 0.9 });
+
+            if (this.inspectorTitleText.text !== summary.title) {
+                this.inspectorTitleText.text = summary.title;
+            }
+            this.inspectorTitleText.position.set(10, 8);
+            this.inspectorCloseText.position.set(cardW - 8, 8);
+
+            if (this.inspectorRoleText.text !== summary.roleLabel) {
+                this.inspectorRoleText.text = summary.roleLabel;
+            }
+            if (this.inspectorRoleText.style.fill !== summary.roleColor) {
+                this.inspectorRoleText.style.fill = summary.roleColor;
+            }
+            this.inspectorRoleText.position.set(10, 24);
+
+            if (this.inspectorDistText.text !== summary.distanceText) {
+                this.inspectorDistText.text = summary.distanceText;
+            }
+            this.inspectorDistText.position.set(10, 36);
+
+            for (let i = 0; i < this.inspectorLines.length; i++) {
+                const lineEl = this.inspectorLines[i]!;
+                const entry = summary.lines[i];
+                if (!entry) {
+                    lineEl.visible = false;
+                    continue;
+                }
+                if (lineEl.text !== entry.text) lineEl.text = entry.text;
+                if (lineEl.style.fill !== entry.color) lineEl.style.fill = entry.color;
+                lineEl.position.set(10, 50 + i * 14);
+                lineEl.visible = true;
+            }
+            this.inspectorContainer.visible = true;
+        } else {
+            this.inspectorContainer.visible = false;
+        }
+
         const rightText = sensor.fullSystem
-            ? 'Click planet to lock Nav • Click ship to target'
+            ? 'Click world to inspect & lock Nav • Click ship to target'
             : 'Buy Deep-Space Scanner (Upgrades → Systems) or T4+ ship for full map tracking';
         if (this.footerRightText.text !== rightText) this.footerRightText.text = rightText;
         this.footerRightText.position.set(
@@ -738,6 +1012,16 @@ const MegaMapPlanetsQuery = new Query([
     PlanetDataComponent,
     Optional(PlanetComponent),
     Optional(AnimationGraphicComponent),
+] as const);
+
+const MegaMapCometsQuery = new Query([
+    UUID,
+    AsteroidComponent,
+    MovementStateComponent,
+] as const);
+
+const MegaMapWorldStateQuery = new Query([
+    ConquestWorldStateComponent,
 ] as const);
 
 export const MegaSystemMapControlSystem = new System({
@@ -782,10 +1066,13 @@ export const DrawMegaSystemMapSystem: System = new System({
         Optional(PlanetTargetComponent),
         Optional(PlayerStateComponent),
         Optional(RealmModeResource),
+        Optional(SystemIdResource),
         Optional(StatusBarResource),
         Optional(TimeResource),
         MegaMapShipsQuery,
         MegaMapPlanetsQuery,
+        MegaMapCometsQuery,
+        MegaMapWorldStateQuery,
     ] as const,
     step(
         megaMap,
@@ -799,10 +1086,13 @@ export const DrawMegaSystemMapSystem: System = new System({
         planetTarget,
         localState,
         realmMode,
+        systemId,
         statusBar,
         time,
         ships,
         allPlanets,
+        allAsteroids,
+        worldStates,
     ) {
         if (!megaMap.visible) {
             return;
@@ -829,13 +1119,27 @@ export const DrawMegaSystemMapSystem: System = new System({
         for (const [uuid, movement, planetData, planet, graphic] of planets) {
             planetEntries.push({
                 uuid,
+                planetId: planet?.id ?? planetData.id,
                 name: planetData.name || planet?.name || uuid,
                 pos: { x: movement.position.x, y: movement.position.y },
                 texture: extractPlanetThumbnailTexture(graphic),
                 isStation: isSpaceStationStellar(planet ?? planetData),
                 isInhabited: isStellarInhabited(planet ?? planetData),
+                systemId,
             });
         }
+
+        const cometEntries: MegaMapCometEntry[] = [];
+        for (const [uuid, ast, movement] of allAsteroids) {
+            if (!ast.isComet) continue;
+            cometEntries.push({
+                uuid,
+                pos: { x: movement.position.x, y: movement.position.y },
+                vel: { x: movement.velocity.x, y: movement.velocity.y },
+            });
+        }
+
+        const marketPorts = worldStates[0]?.[0].marketPorts;
 
         const shipEntries: MegaMapShipEntry[] = [];
         for (const [
@@ -887,6 +1191,8 @@ export const DrawMegaSystemMapSystem: System = new System({
             navTargetUuid: planetTarget?.target,
             planets: planetEntries,
             ships: shipEntries,
+            comets: cometEntries,
+            marketPorts,
             now,
         });
     },

@@ -213,6 +213,7 @@ function makeFfaGameData(staleControlsWithoutHarvest = true): MockGameData & {
         position: [0, 0] as [number, number],
         canLand: true,
         inhabited: true,
+        flags: 0x0001,
         animation: {
             ...getDefaultPlanetData().animation,
             images: {
@@ -224,6 +225,26 @@ function makeFfaGameData(staleControlsWithoutHarvest = true): MockGameData & {
         },
     };
     putMock(gameData.data.Planet, earth.id, earth);
+
+    const luna = {
+        ...getDefaultPlanetData(),
+        id: 'nova:1282',
+        name: 'Luna',
+        position: [120, 0] as [number, number],
+        canLand: true,
+        inhabited: false,
+        flags: 0x0021,
+        animation: {
+            ...getDefaultPlanetData().animation,
+            images: {
+                baseImage: {
+                    ...getDefaultPlanetData().animation.images.baseImage,
+                    id: planetSprite.id,
+                },
+            },
+        },
+    };
+    putMock(gameData.data.Planet, luna.id, luna);
 
     const rock = {
         ...getDefaultAsteroidData(),
@@ -261,7 +282,7 @@ function makeFfaGameData(staleControlsWithoutHarvest = true): MockGameData & {
         ...getDefaultSystemData(),
         id: CONQUEST_SOL_SYSTEM,
         name: 'Sol',
-        planets: [earth.id],
+        planets: [earth.id, luna.id],
         asteroidDensity: 8,
         links: [],
     };
@@ -272,7 +293,7 @@ function makeFfaGameData(staleControlsWithoutHarvest = true): MockGameData & {
         Ship: [shuttleShip.id],
         Outfit: [blasterOutfit.id],
         Weapon: [blasterWeapon.id],
-        Planet: [earth.id],
+        Planet: [earth.id, luna.id],
         System: [sol.id],
         TargetCorners: [],
         SpriteSheet: [shipSprite.id, rockSprite.id, shotSprite.id, planetSprite.id],

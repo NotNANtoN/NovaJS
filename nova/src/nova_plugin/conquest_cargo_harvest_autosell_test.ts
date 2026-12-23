@@ -561,7 +561,7 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             browserWorld.addPlugin(PlanetaryHarvestPlugin);
 
             const earth = new Entity('planet-earth')
-                .addComponent(PlanetComponent, { id: CONQUEST_SOL_PLANET, name: 'Earth', canLand: true, inhabited: true })
+                .addComponent(PlanetComponent, { id: CONQUEST_SOL_PLANET, name: 'Luna', canLand: true, inhabited: false, flags: 0x0021 })
                 .addComponent(MovementStateComponent, {
                     position: new Position(0, 0),
                     velocity: new Vector(0, 0),
@@ -624,7 +624,7 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             time.fixedDelta_ms = 100;
 
             serverWorld.entities.set('planet-earth', new Entity('planet-earth')
-                .addComponent(PlanetComponent, { id: CONQUEST_SOL_PLANET, name: 'Earth', canLand: true, inhabited: true })
+                .addComponent(PlanetComponent, { id: CONQUEST_SOL_PLANET, name: 'Luna', canLand: true, inhabited: false, flags: 0x0021 })
                 .addComponent(MovementStateComponent, {
                     position: new Position(0, 0),
                     velocity: new Vector(0, 0),
@@ -716,7 +716,7 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             serverWorld.addPlugin(PlanetaryHarvestPlugin);
 
             serverWorld.entities.set('planet-earth', new Entity('planet-earth')
-                .addComponent(PlanetComponent, { id: CONQUEST_SOL_PLANET, name: 'Earth', canLand: true, inhabited: true })
+                .addComponent(PlanetComponent, { id: CONQUEST_SOL_PLANET, name: 'Luna', canLand: true, inhabited: false, flags: 0x0021 })
                 .addComponent(MovementStateComponent, {
                     position: new Position(0, 0),
                     velocity: new Vector(0, 0),
@@ -1208,7 +1208,12 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             expect(matchController.getState().federationScore).toBe(30);
             applyCombatReceipt(clientState, trip2Open);
             expect(clientState.activeMissions.length).toBe(0);
-            expect(clientState.credits).toBe(1_000 + 6 * 1_900 + 6 * 1_900 + 35_000);
+            // Trip 2 delivers the same ore to Earth, triggering live Supply & Demand oversupply (0.92x).
+            const trip2Mult = trip2Open.autoSellReport?.soldItems[0]?.marketMultiplier ?? 1;
+            expect(trip2Mult).toBeLessThan(1);
+            expect(clientState.credits).toBe(
+                1_000 + 6 * 1_900 + Math.round(6 * 1_900 * trip2Mult) + 35_000,
+            );
         });
 
         it('does NOT grant Cross-System +25% bonus for same-system planetary hauls (e.g. Mars -> Earth in Sol)', () => {
@@ -1316,8 +1321,8 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             expect(isStellarInhabited({ flags: 0x0021, inhabited: true })).toBeFalse();
             expect(isStellarInhabited({ flags: 0x0001, inhabited: false })).toBeFalse();
 
-            // Planets (inhabited and uninhabited) are harvestable; space stations are NOT
-            expect(isPlanetHarvestable({ flags: 0x0001, inhabited: true, name: 'Earth' })).toBeTrue();
+            // Only uninhabited extraction sites are harvestable; inhabited ports & stations are NOT
+            expect(isPlanetHarvestable({ flags: 0x0001, inhabited: true, name: 'Earth' })).toBeFalse();
             expect(isPlanetHarvestable({ flags: 0x0021, inhabited: false, name: 'Barren Moon' })).toBeTrue();
             expect(isPlanetHarvestable({ flags: 0x0011, inhabited: true, name: 'Orbital Depot' })).toBeFalse();
 

@@ -871,6 +871,7 @@ function pickBestSafePlanet(params: {
     requireSellableForBot?: ConquestBotState;
     preferDifferentFromOrigin?: boolean;
     forHarvest?: boolean;
+    marketMultiplierForPlanet?: (planetId: string, commodity: string) => number;
 }): ConquestSystemPlanet | undefined {
     const {
         systemPlanets,
@@ -889,8 +890,8 @@ function pickBestSafePlanet(params: {
     for (let i = 0; i < systemPlanets.length; i++) {
         const planet = systemPlanets[i]!;
         if (forHarvest) {
-            // Space stations cannot be harvested; planets (both inhabited & uninhabited) can!
-            if (planet.isStation) continue;
+            // Only uninhabited non-station extraction sites can be orbit-harvested.
+            if (planet.isStation || planet.inhabited) continue;
         } else {
             if (!planet.canLand || !planet.inhabited) continue;
         }
@@ -912,16 +913,26 @@ function pickBestSafePlanet(params: {
         if (avoidPlanetId && sameResourceId(planet.id, avoidPlanetId)) {
             score -= 6.0;
         }
-        if (forHarvest && !planet.inhabited) {
-            // Uninhabited planets yield richer raw minerals
-            score += 1.2;
-        }
         if (requireSellableForBot) {
             const sellable = sellableCargoTonsAtPlanet(requireSellableForBot, planet.id);
             score += Math.min(4.0, sellable * 0.2);
             if (planet.isStation && sellable > 0) {
                 // Space stations pay +25% bonus on sold cargo!
                 score += 1.8;
+            }
+            if (sellable > 0 && params.marketMultiplierForPlanet && requireSellableForBot.carriedCargo) {
+                let weightedSum = 0;
+                let totalTons = 0;
+                for (const entry of requireSellableForBot.carriedCargo) {
+                    if (entry.tons <= 0) continue;
+                    if (entry.originPlanetId && sameResourceId(entry.originPlanetId, planet.id)) continue;
+                    weightedSum += entry.tons * params.marketMultiplierForPlanet(planet.id, entry.commodity);
+                    totalTons += entry.tons;
+                }
+                if (totalTons > 0) {
+                    const avgMult = weightedSum / totalTons;
+                    score += (avgMult - 1) * 8.0;
+                }
             }
         }
         if (score > bestScore) {
@@ -1615,6 +1626,11 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     h.originPlanetId !== undefined && !sameResourceId(h.originPlanetId, planet.id));
                 const hadCrossSystem = holds.some(h =>
                     h.originSystemId !== undefined && !sameResourceId(h.originSystemId, systemId));
+                if (matchController) {
+                    for (const sp of systemPlanets) {
+                        if (sp.inhabited) matchController.registerMarketPort(sp.id);
+                    }
+                }
                 const sold = evaluateConquestLandingAutoSell({
                     holds,
                     landedPlanetId: planet.id,
@@ -1623,9 +1639,26 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     faction: isFfa ? undefined : conquestFactionFromGovt(botState.factionGovt),
                     landedIsStation: planet.isStation,
                     landedInhabited: planet.inhabited,
+                    marketMultiplierForCommodity: matchController
+                        ? (commodity) => matchController.getMarketMultiplier(planet.id, commodity, time.time)
+                        : undefined,
                 });
                 if (sold.report.totalCredits > 0) {
                     botState.gatheredCredits += sold.report.totalCredits;
+                    if (matchController) {
+                        const competing = systemPlanets
+                            .filter(p => p.inhabited && !sameResourceId(p.id, planet.id))
+                            .map(p => p.id);
+                        for (const item of sold.report.soldItems) {
+                            matchController.recordMarketDelivery(
+                                planet.id,
+                                item.commodity,
+                                item.tons,
+                                time.time,
+                                competing,
+                            );
+                        }
+                    }
                     telemetry?.onCargoSold?.(
                         systemId,
                         botIdForTelemetry,
@@ -2299,6 +2332,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             tactical,
                             selfRating: selfProfile.combatRating,
                             requireSellableForBot: carriedTons > 0 ? botState : undefined,
+                            marketMultiplierForPlanet: matchController
+                                ? (planetId, commodity) =>
+                                    matchController.getMarketMultiplier(planetId, commodity, time.time)
+                                : undefined,
                         });
                     }
                 }
@@ -2464,9 +2501,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     }
                 }
 
-                // Choose a safe non-station planet to orbit-harvest (inhabited or uninhabited; preferring != avoidPlanetId)
+                // Choose a safe uninhabited non-station extraction site to orbit-harvest
                 let harvestPlanet = brain.harvestPlanetId
-                    ? systemPlanets.find(p => !p.isStation && sameResourceId(p.id, brain.harvestPlanetId!))
+                    ? systemPlanets.find(p => !p.isStation && !p.inhabited && sameResourceId(p.id, brain.harvestPlanetId!))
                     : undefined;
                 if (
                     harvestPlanet
@@ -3289,7 +3326,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         }
                     } else {
                         const preferHarvest = !inEnemyHomeSystem
-                            && systemPlanets.some(p => p.canLand)
+                            && systemPlanets.some(p => !p.isStation && !p.inhabited)
                             && systemPlanets.length >= 2
                             && (personality === 'upgrader' || personality === 'curious');
                         switchBotMode(botState, preferHarvest ? 'harvest' : 'gather', true, brain);

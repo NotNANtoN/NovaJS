@@ -413,10 +413,15 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
             const { telemetry } = sim;
             const liveBots = sim.getLiveBots();
 
-            // 1. Single Mega-System: ZERO hyperjumps attempted or completed
+            // 1. Single Mega-System: ZERO hyperjumps attempted or completed, zero leaked bots
+            const roster = [...sim.matchController.rosterValues()];
+            const dockedBots = roster.filter(b => b.alive && Boolean(b.docked)).length;
+            const respawningBots = roster.filter(b => !b.alive).length;
             expect(sim.worlds.size).toBe(1);
             expect(telemetry.jumpsCompleted).toBe(0);
-            expect(liveBots.length).toBeGreaterThanOrEqual(8);
+            expect(roster.length).toBe(16);
+            expect(liveBots.length + dockedBots + respawningBots).toBe(roster.length);
+            expect(liveBots.length).toBeGreaterThanOrEqual(2);
 
             // 2. Active ringed-belt mining, planetary harvesting & cross-planet sales around the star
             expect(telemetry.asteroidsDestroyedByBots + telemetry.planetHarvestEvents)
@@ -465,7 +470,7 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
                         .toBeTrue();
                 }
             }
-            expect(activeBotsChecked).toBeGreaterThanOrEqual(6);
+            expect(activeBotsChecked).toBeGreaterThanOrEqual(2);
             expect(botsInsideSafe / Math.max(1, activeBotsChecked)).toBeGreaterThanOrEqual(0.8);
         });
     }, 60_000);

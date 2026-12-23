@@ -60,24 +60,50 @@ import { SystemIdResource } from "./system_id_resource";
 import { TargetPlugin } from "./target_plugin";
 import { WeaponPlugin } from "./weapon_plugin";
 
+import { Optional } from "nova_ecs/optional";
+import { isWormholeOrHypergateStellar } from "./conquest_cargo";
+import { MEGA_DWARF_PLANET_IDS } from "./mega_system_layout";
+import { isFfaMegaRealmMode, RealmModeResource } from "./realm";
+
 export const AddedPlanetsResource = new Resource<{ val: boolean }>('AddedPlanetsResource');
 
 export const MakePlanetsSystem = new AsyncSystem({
     name: 'MakePlanetsSystem',
     args: [GameDataResource, SystemIdResource, Entities, GetWorld,
-        AddedPlanetsResource, SingletonComponent] as const,
+        AddedPlanetsResource, SingletonComponent, Optional(RealmModeResource)] as const,
     exclusive: true,
-    async step(gameData, systemId, entities, world, addedPlanets) {
+    async step(gameData, systemId, entities, world, addedPlanets, _singleton, realmMode) {
         if (addedPlanets.val) {
             world.removeSystem(MakePlanetsSystem);
             return;
         }
+        const isMega = isFfaMegaRealmMode(realmMode);
         const systemData = await gameData.data.System.get(systemId);
+        const spawnedIds = new Set<string>();
         for (const planetId of systemData.planets) {
             const planetData = await gameData.data.Planet.get(planetId);
+            if (isMega && isWormholeOrHypergateStellar(planetData)) {
+                continue;
+            }
             const planet = makePlanet(planetData);
             planet.components.set(MultiplayerData, { owner: 'server' });
             entities.set(`planet ${planetId}`, planet);
+            spawnedIds.add(planetId);
+        }
+        if (isMega) {
+            for (const dwarfId of MEGA_DWARF_PLANET_IDS) {
+                if (spawnedIds.has(dwarfId)) {
+                    continue;
+                }
+                try {
+                    const dwarfData = await gameData.data.Planet.get(dwarfId);
+                    const dwarf = makePlanet(dwarfData);
+                    dwarf.components.set(MultiplayerData, { owner: 'server' });
+                    entities.set(`planet ${dwarfId}`, dwarf);
+                } catch {
+                    // Mock / custom datasets without dwarf planet assets skip gracefully.
+                }
+            }
         }
         addedPlanets.val = true;
     },

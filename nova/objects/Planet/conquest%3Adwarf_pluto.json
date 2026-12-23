@@ -1,0 +1,58 @@
+{
+  "id": "conquest:dwarf_pluto",
+  "name": "Pluto",
+  "prefix": "conquest",
+  "animation": {
+    "id": "conquest:dwarf_pluto",
+    "name": "Pluto",
+    "prefix": "conquest",
+    "images": {
+      "baseImage": {
+        "id": "conquest:dwarf_pluto",
+        "dataType": "SpriteSheetImage",
+        "blendMode": 0,
+        "frames": {
+          "normal": {
+            "start": 0,
+            "length": 1
+          }
+        }
+      }
+    },
+    "exitPoints": {
+      "gun": [],
+      "turret": [],
+      "guided": [],
+      "beam": [],
+      "upCompress": [
+        0,
+        0
+      ],
+      "downCompress": [
+        0,
+        0
+      ]
+    }
+  },
+  "vulnerableTo": [
+    "planetBuster"
+  ],
+  "landingPict": "default",
+  "hasCustomLandingPict": false,
+  "landingDesc": "The classic Kuiper Belt dwarf planet. Vast nitrogen-ice glaciers of Sputnik Planitia contrast against dark reddish tholin highlands of Cthulhu Macula beneath a tenuous blue methane haze.",
+  "position": [
+    0,
+    0
+  ],
+  "flags": 32,
+  "techLevel": 0,
+  "specialTech": [],
+  "canLand": false,
+  "government": -1,
+  "inhabited": false,
+  "hasCommodityExchange": false,
+  "hasOutfitter": false,
+  "hasShipyard": false,
+  "hasBar": false,
+  "tradeCommodities": []
+}
