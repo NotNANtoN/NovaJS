@@ -24,7 +24,7 @@ import { System } from 'nova_ecs/system';
 import { BlastDamageComponent } from './blast_plugin';
 import { ArmorComponent, IonizationColorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
 import { ProjectileComponent } from './projectile_data';
-import { ShipComponent, ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
+import { markShipOutfitsHull, ShipComponent, ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Component } from 'nova_ecs/component';
@@ -808,7 +808,7 @@ function resolvePlayerRespawn(
                     recovery.playerState.activeMissions;
                 const authority = entity.components.get(CombatAuthorityComponent);
                 if (authority && !authority.retired) {
-                    authority.state.cargoCapacity = playerState.cargoCapacity;
+                    authority.replaceHull(basicHull, recovery.playerState);
                 }
                 const owner = entity.components.get(MultiplayerData)?.owner;
                 if (owner && owner !== 'server') {
@@ -826,6 +826,7 @@ function resolvePlayerRespawn(
                         (typeof defaultOutfits)[number]
                     >>,
                 );
+                markShipOutfitsHull(entity, recovery.playerState.shipId);
                 entity.components.set(ShipComponent, {
                     id: recovery.playerState.shipId,
                 });

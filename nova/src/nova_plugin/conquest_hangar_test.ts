@@ -6,6 +6,8 @@ import {
     conquestCommodityInfo,
     evaluateConquestLandingAutoSell,
     formatConquestAutoSellReceipt,
+    getHangarDiscountHintForOutfit,
+    getHangarDiscountHintForShip,
     getPlanetHangarInventory,
     getRareMaterialProfile,
     RARE_MATERIAL_PROFILES,
@@ -19,6 +21,9 @@ import {
     mergeCombatPlayerState,
     noteServerHolds,
 } from './combat_resources';
+import { Entity } from 'nova_ecs/entity';
+import { ShipComponent } from './ship_component';
+import { PlayerStateComponent } from './player_state';
 import { CONQUEST_SOL_PLANET, CONQUEST_SOL_SYSTEM } from './conquest_config';
 import { ConquestMatchController } from './conquest_match';
 import {
@@ -322,5 +327,53 @@ describe('Grounded Hard-SF Rare Materials, Per-Planet Hangar Storage & Fabricati
         expect(st.credits).toBe(295_000 - (300_000 - 8_000));
         expect(st.planetHangar?.[CONQUEST_SOL_PLANET]?.['Metallic Hydrogen']).toBeUndefined();
         expect(savedHangarSnapshots.length).toBeGreaterThanOrEqual(4);
+
+        // 6) Escape-pod / Arena death replaceHull keeps authoritative hull, ShipComponent, and state synced
+        //    so project() never reverts a respawned Shuttle sprite back to the destroyed warship!
+        const respawnEntity = new Entity('respawn-test')
+            .addComponent(PlayerStateComponent, st)
+            .addComponent(ShipComponent, { id: shuttle.id });
+        const preRev = authority.balance.revision;
+        authority.replaceHull(shuttle, {
+            cargoCapacity: shuttle.cargoCapacity,
+            holds: [],
+            fuel: shuttle.fuelCapacity,
+            activeMissions: [],
+        });
+        expect(authority.balance.shipId).toBe(shuttle.id);
+        expect(authority.balance.revision).toBeGreaterThan(preRev);
+        authority.project(respawnEntity);
+        expect(respawnEntity.components.get(ShipComponent)?.id).toBe(shuttle.id);
+        expect(respawnEntity.components.get(PlayerStateComponent)?.shipId).toBe(shuttle.id);
+    });
+
+    it('provides custom sprite iconIds, intuitive role tags, and capped discount hints for Shipyard & Outfitter', () => {
+        for (const prof of RARE_MATERIAL_PROFILES) {
+            expect(prof.iconId.startsWith('conquest:ore_')).toBeTrue();
+            expect(prof.symbol.length).toBeGreaterThan(0);
+            expect(prof.roleTag.length).toBeGreaterThan(4);
+        }
+
+        const dart = { id: 'nova:173', name: 'Vell-os Dart', cost: 200_000 };
+        const tip = getHangarDiscountHintForShip(dart, {}, 'nova:earth');
+        expect(tip?.active).toBeFalse();
+        expect(tip?.material).toBe('Exotic Matter');
+        expect(tip?.summary).toContain('0/2t');
+
+        const active = getHangarDiscountHintForShip(dart, { 'nova:earth': { 'Exotic Matter': 3 } }, 'nova:earth');
+        expect(active?.active).toBeTrue();
+        expect(active?.summary).toContain('max 2t used');
+        expect(active?.savedCredits).toBe(70_000);
+
+        const thruster = {
+            id: 'conquest:hyperthrusters',
+            name: 'Hyperthrusters',
+            price: 60_000,
+            physics: { acceleration: 50 },
+        };
+        const outTip = getHangarDiscountHintForOutfit(thruster, {}, 'nova:earth');
+        expect(outTip?.active).toBeFalse();
+        expect(outTip?.material).toBe('Helium-3 Isotope');
+        expect(outTip?.symbol).toBe('⚡');
     });
 });

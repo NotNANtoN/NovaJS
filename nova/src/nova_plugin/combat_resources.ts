@@ -651,6 +651,26 @@ export class CombatAuthority {
         if (changed) this.commit();
         this.project(entity);
     }
+    /**
+     * Atomically replace the authoritative pilot hull (e.g. escape-pod recovery
+     * back to the starting Shuttle on death) so subsequent `project()` ticks
+     * and client reconciliations never revert `ShipComponent` to the dead hull.
+     */
+    replaceHull(
+        hull: { id: string; fuelCapacity: number; outfits: Record<string, number> },
+        nextState: Pick<PlayerState, 'cargoCapacity' | 'holds' | 'fuel' | 'activeMissions'>,
+    ): void {
+        if (this.retired) return;
+        this.balance.shipId = hull.id;
+        this.balance.fuel = Math.max(0, nextState.fuel ?? hull.fuelCapacity);
+        resetAmmoToHullDefaults(this.balance, hull);
+        this.state.shipId = hull.id;
+        this.state.cargoCapacity = nextState.cargoCapacity;
+        this.state.holds = cloneCargoHolds(nextState.holds);
+        this.state.activeMissions = structuredClone(nextState.activeMissions);
+        this.holdsRevision = this.balance.revision + 1;
+        this.commit();
+    }
     commit(): void {
         this._publishedFuel = this.balance.fuel;
         this.balance.revision++;

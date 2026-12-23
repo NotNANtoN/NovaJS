@@ -1,17 +1,94 @@
-import { UUID } from 'nova_ecs/arg_types';
+import { Emit, GetEntity, UUID } from 'nova_ecs/arg_types';
 import { DeleteEvent } from 'nova_ecs/events';
+import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
+import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
+import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import * as PIXI from 'pixi.js';
-import { OreComponent } from '../nova_plugin/asteroid_plugin';
-import { ConquestCargoRarity, conquestCargoRarity } from '../nova_plugin/conquest_cargo';
+import { artworkUrl } from '../client/artwork_url';
+import {
+    CargoScoopOutfitComponent,
+    computeShipPickupRadius,
+    OreComponent,
+} from '../nova_plugin/asteroid_plugin';
+import {
+    ConquestCargoRarity,
+    conquestCargoRarity,
+    getRareMaterialProfile,
+} from '../nova_plugin/conquest_cargo';
+import { CONQUEST_ORE_SCATTER_DELAY_MS, isArenaMode } from '../nova_plugin/conquest_config';
+import { PlayerDeathComponent } from '../nova_plugin/death_plugin';
+import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
+import { ArmorComponent } from '../nova_plugin/health_plugin';
+import { PlatformResource } from '../nova_plugin/platform_plugin';
+import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
+import { getFreeSpace, PlayerStateComponent } from '../nova_plugin/player_state';
+import { SoundEvent } from '../nova_plugin/sound_event';
 import { AnimationGraphicComponent, ObjectDrawSystem } from './animation_graphic_plugin';
 import { OreShapeKind, renderOre3DToCanvas } from './ore_3d_mesh';
 
 export type { OreShapeKind };
 export { renderOre3DToCanvas };
+
+const collectibleTextureCache = new Map<string, PIXI.Texture>();
+const collectibleTexturePending = new Set<string>();
+
+/**
+ * Resolves the custom generated RGBA sprite texture for a rare/jackpot Hard-SF
+ * collectible (`conquest:ore_*`). Starts loading asynchronously on first request
+ * and returns `undefined` in headless environments or until the asset arrives.
+ */
+export function getCollectibleSpriteTexture(commodity: string): PIXI.Texture | undefined {
+    const profile = getRareMaterialProfile(commodity);
+    if (!profile) {
+        return undefined;
+    }
+    const cached = collectibleTextureCache.get(profile.iconId);
+    if (cached) {
+        return cached;
+    }
+    if (typeof document !== 'undefined' && !collectibleTexturePending.has(profile.iconId)) {
+        collectibleTexturePending.add(profile.iconId);
+        const url = artworkUrl('PictImage', profile.iconId);
+        void PIXI.Assets.load<PIXI.Texture>(url).then(tex => {
+            if (tex && tex !== PIXI.Texture.EMPTY && tex.width > 1 && tex.height > 1) {
+                collectibleTextureCache.set(profile.iconId, tex);
+            }
+        }).catch(() => {
+            collectibleTexturePending.delete(profile.iconId);
+        });
+    }
+    return undefined;
+}
+
+/**
+ * Evaluates whether the local player ship should optimistically start a client-side
+ * pickup pop animation for a floating ore chunk (without mutating server-owned cargo).
+ */
+export function shouldOptimisticallyCollectOre(params: {
+    readonly distance: number;
+    readonly pickupRadius: number;
+    readonly freeSpace: number;
+    readonly isArena: boolean;
+    readonly hasEnabledScoop: boolean;
+    readonly spawnedAt?: number;
+    readonly nowMs: number;
+}): boolean {
+    const { distance, pickupRadius, freeSpace, isArena, hasEnabledScoop, spawnedAt, nowMs } = params;
+    if (spawnedAt !== undefined && nowMs - spawnedAt < CONQUEST_ORE_SCATTER_DELAY_MS) {
+        return false;
+    }
+    if (freeSpace <= 0) {
+        return false;
+    }
+    if (!isArena && !hasEnabledScoop) {
+        return false;
+    }
+    return distance <= pickupRadius + 6;
+}
 
 export interface OreVisualSpec {
     readonly rarity: ConquestCargoRarity;
@@ -346,6 +423,9 @@ function createHeadlessOreGraphic(spec: OreVisualSpec): PIXI.Graphics {
     return g;
 }
 
+const OPTIMISTIC_PICKUP_POP_MS = 140;
+const OPTIMISTIC_PICKUP_ROLLBACK_MS = 1_200;
+
 interface OreVisualEntry {
     readonly container: PIXI.Container;
     readonly spec: OreVisualSpec;
@@ -356,6 +436,10 @@ interface OreVisualEntry {
     readonly managedObjects: ReadonlySet<PIXI.ContainerChild>;
     readonly glint?: PIXI.Graphics;
     readonly shimmer?: PIXI.Graphics;
+    usingCustomSprite: boolean;
+    optimisticPickedAt?: number;
+    optimisticTargetX?: number;
+    optimisticTargetY?: number;
     lastFrameIndex: number;
     hiddenChildCount: number;
 }
@@ -363,11 +447,25 @@ interface OreVisualEntry {
 const OreVisualStoreResource =
     new Resource<Map<string, OreVisualEntry>>('OreVisualStore');
 
+const LocalOreCollectorQuery = new Query([
+    PlayerShipSelector,
+    MovementStateComponent,
+    PlayerStateComponent,
+    GetEntity,
+    Optional(CargoScoopOutfitComponent),
+    Optional(DestructionStartedComponent),
+    Optional(PlayerDeathComponent),
+    Optional(ArmorComponent),
+] as const, 'LocalOreCollector');
+
+let lastOptimisticChimeAt = -Infinity;
+
 function createOreVisualEntry(
     spec: OreVisualSpec,
     container: PIXI.Container,
     seed: number,
     spinRate: number,
+    commodity: string,
 ): OreVisualEntry {
     let glint: PIXI.Graphics | undefined;
     let shimmer: PIXI.Graphics | undefined;
@@ -377,17 +475,28 @@ function createOreVisualEntry(
     if (spec.hasGlow && spec.haloRadius > 0) {
         glint = new PIXI.Graphics();
         glint.label = `OreGlint:${spec.rarity}`;
-        const r = Math.min(spec.haloRadius, spec.displaySize * 0.65);
+        const r = Math.min(spec.haloRadius, spec.displaySize * 0.68);
         glint.circle(0, 0, r).fill({ color: spec.glowColor, alpha: 0.16 });
-        glint.circle(0, 0, r * 0.74).stroke({ width: 1, color: spec.ringColor, alpha: 0.24 });
+        glint.circle(0, 0, r * 0.78).stroke({ width: 1, color: spec.ringColor, alpha: 0.24 });
         glint.alpha = spec.maxGlowAlpha;
         container.addChild(glint);
         managedObjects.add(glint);
     }
 
+    const customTex = getCollectibleSpriteTexture(commodity);
     const frames = getOrCreateOre3DFrames(spec);
     let body: PIXI.Sprite | PIXI.Graphics;
-    if (frames && frames.length > 0) {
+    let usingCustomSprite = false;
+    if (customTex) {
+        const sprite = new PIXI.Sprite(customTex);
+        sprite.label = `OreCustomSprite:${spec.rarity}`;
+        sprite.anchor.set(0.5, 0.5);
+        const size = spec.displaySize * 1.38;
+        sprite.width = size;
+        sprite.height = size;
+        body = sprite;
+        usingCustomSprite = true;
+    } else if (frames && frames.length > 0) {
         const sprite = new PIXI.Sprite(frames[0]!);
         sprite.label = `Ore3DSprite:${spec.shape}`;
         sprite.anchor.set(0.5, 0.5);
@@ -404,7 +513,7 @@ function createOreVisualEntry(
     if (spec.hasShimmer) {
         shimmer = new PIXI.Graphics();
         shimmer.label = `OreSpecularGlint:${spec.rarity}`;
-        const arm = Math.min(spec.displaySize * 0.45, 8.5);
+        const arm = Math.min(spec.displaySize * 0.52, 9.5);
         const inner = 1.6;
         shimmer.poly([
             0, -arm,
@@ -431,6 +540,7 @@ function createOreVisualEntry(
         managedObjects,
         glint,
         shimmer,
+        usingCustomSprite,
         lastFrameIndex: -1,
         hiddenChildCount: -1,
     };
@@ -460,7 +570,7 @@ function disposeOreVisualEntry(entry: OreVisualEntry): void {
     if (!entry.body.destroyed) {
         entry.body.removeFromParent();
         if (entry.body instanceof PIXI.Sprite) {
-            // Never destroy shared cached 3D textures on per-entity disposal
+            // Never destroy shared cached 3D/custom textures on per-entity disposal
             entry.body.destroy({ texture: false });
         } else {
             entry.body.destroy();
@@ -485,8 +595,12 @@ const OreDisplayUpdateSystem = new System({
         TimeResource,
         UUID,
         OreVisualStoreResource,
+        LocalOreCollectorQuery,
+        Optional(MovementStateComponent),
+        Optional(PlatformResource),
+        Emit,
     ] as const,
-    step(ore, graphic, time, entityUuid, store) {
+    step(ore, graphic, time, entityUuid, store, localCollectors, oreMovement, platform, emit) {
         if (graphic.managed.disposed) {
             return;
         }
@@ -502,22 +616,108 @@ const OreDisplayUpdateSystem = new System({
             const rawSpin = Number.isFinite(ore.spin) && Math.abs(ore.spin) > 0.05 ? ore.spin : 0.65;
             const sign = rawSpin < 0 ? -1 : 1;
             const spinRate = sign * Math.max(1.05, Math.min(2.2, Math.abs(rawSpin) * 2.4));
-            entry = createOreVisualEntry(spec, graphic.container, hashSeed, spinRate);
+            entry = createOreVisualEntry(spec, graphic.container, hashSeed, spinRate, ore.commodity);
             graphic.container.scale.set(1);
             graphic.container.zIndex = 6;
             store.set(entityUuid, entry);
         }
 
+        // Upgrade procedural mesh to high-detail generated RGBA sprite once async load finishes
+        if (!entry.usingCustomSprite && entry.body instanceof PIXI.Sprite) {
+            const customTex = getCollectibleSpriteTexture(ore.commodity);
+            if (customTex) {
+                entry.body.texture = customTex;
+                const size = entry.spec.displaySize * 1.38;
+                entry.body.width = size;
+                entry.body.height = size;
+                entry.usingCustomSprite = true;
+            }
+        }
+
         // Keep oversized retail asteroid sprites hidden even if async sprites attach later
         hideRetailAsteroidChildren(entry, graphic);
 
-        const tSec = time.time * 0.001;
-        const spec = entry.spec;
+        const nowMs = time.time;
+        // Optimistic local pickup prediction on browser clients: immediately pop & hide
+        // floating ore on hull contact instead of waiting a full network round-trip.
+        if (platform !== 'node' && oreMovement) {
+            if (entry.optimisticPickedAt !== undefined) {
+                const elapsed = nowMs - entry.optimisticPickedAt;
+                if (elapsed >= OPTIMISTIC_PICKUP_ROLLBACK_MS) {
+                    // Server did not confirm deletion (e.g. race/full hold): restore cleanly.
+                    entry.optimisticPickedAt = undefined;
+                    entry.optimisticTargetX = undefined;
+                    entry.optimisticTargetY = undefined;
+                    graphic.container.visible = true;
+                    graphic.container.scale.set(1);
+                    graphic.container.alpha = 1;
+                } else if (elapsed >= OPTIMISTIC_PICKUP_POP_MS) {
+                    graphic.container.visible = false;
+                    return;
+                } else {
+                    const p = Math.max(0, Math.min(1, elapsed / OPTIMISTIC_PICKUP_POP_MS));
+                    graphic.container.visible = true;
+                    graphic.container.scale.set(1 - p * 0.85);
+                    graphic.container.alpha = 1 - p;
+                    if (entry.optimisticTargetX !== undefined && entry.optimisticTargetY !== undefined) {
+                        graphic.container.position.x = oreMovement.position.x + (entry.optimisticTargetX - oreMovement.position.x) * p;
+                        graphic.container.position.y = oreMovement.position.y + (entry.optimisticTargetY - oreMovement.position.y) * p;
+                    }
+                    return;
+                }
+            } else {
+                const collector = localCollectors[0];
+                if (collector) {
+                    const [, colMove, colState, colEnt, scoop, destructionStarted, playerDeath, armor] = collector;
+                    if (!destructionStarted && !playerDeath && (!armor || armor.current > 0)) {
+                        const dx = colMove.position.x - oreMovement.position.x;
+                        const dy = colMove.position.y - oreMovement.position.y;
+                        const dist = Math.hypot(dx, dy);
+                        const pickupRadius = computeShipPickupRadius(colEnt);
+                        if (shouldOptimisticallyCollectOre({
+                            distance: dist,
+                            pickupRadius,
+                            freeSpace: getFreeSpace(colState),
+                            isArena: isArenaMode(colState),
+                            hasEnabledScoop: Boolean(scoop?.enabled),
+                            spawnedAt: ore.spawnedAt,
+                            nowMs,
+                        })) {
+                            entry.optimisticPickedAt = nowMs;
+                            entry.optimisticTargetX = colMove.position.x;
+                            entry.optimisticTargetY = colMove.position.y;
+                            if (nowMs - lastOptimisticChimeAt >= 65) {
+                                lastOptimisticChimeAt = nowMs;
+                                SoundEvent.emit(emit, {
+                                    id: 'nova:150',
+                                    position: colMove.position,
+                                });
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
 
-        // Continuously tumble the 3D collectible through its 24 pre-rendered 3D angles
+        graphic.container.visible = true;
+        graphic.container.scale.set(1);
+        graphic.container.alpha = 1;
+
+        const tSec = nowMs * 0.001;
+        const spec = entry.spec;
         const twoPi = Math.PI * 2;
         if (!entry.body.destroyed) {
-            if (entry.frames && entry.body instanceof PIXI.Sprite) {
+            if (entry.usingCustomSprite && entry.body instanceof PIXI.Sprite) {
+                // Smooth pseudo-3D tumble & slight wobble for the high-detail generated RGBA sprite
+                const baseSize = spec.displaySize * 1.38;
+                const yawWave = Math.cos(tSec * 1.45 + entry.phase);
+                entry.body.scale.set(
+                    (baseSize / Math.max(1, entry.body.texture.width)) * (0.86 + 0.14 * Math.abs(yawWave)),
+                    baseSize / Math.max(1, entry.body.texture.height),
+                );
+                entry.body.rotation = Math.sin(tSec * 0.95 + entry.phase) * 0.28 + (tSec * entry.spinRate * 0.22 + entry.phase);
+            } else if (entry.frames && entry.body instanceof PIXI.Sprite) {
                 const frameIdx = ore3DFrameIndex(tSec, entry.phase, entry.spinRate, entry.frames.length);
                 if (frameIdx !== entry.lastFrameIndex) {
                     entry.lastFrameIndex = frameIdx;

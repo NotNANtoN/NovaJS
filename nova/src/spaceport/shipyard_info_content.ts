@@ -130,8 +130,8 @@ export async function shipyardInfoWeaponsColumn(
 export function pictDisplayScale(
     width: number,
     height: number,
-    maxWidth = SHIPYARD_INFO_PICT_MAX.width,
-    maxHeight = SHIPYARD_INFO_PICT_MAX.height,
+    maxWidth: number = SHIPYARD_INFO_PICT_MAX.width,
+    maxHeight: number = SHIPYARD_INFO_PICT_MAX.height,
 ): number {
     if (width <= 0 || height <= 0) {
         return 1;

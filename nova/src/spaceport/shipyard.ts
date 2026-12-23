@@ -4,7 +4,11 @@ import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
-import { computeShipHangarDiscount, removePlanetHangarTons } from '../nova_plugin/conquest_cargo';
+import {
+    computeShipHangarDiscount,
+    getHangarDiscountHintForShip,
+    removePlanetHangarTons,
+} from '../nova_plugin/conquest_cargo';
 import { isArenaMode } from '../nova_plugin/conquest_config';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import {
@@ -144,7 +148,10 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
         this.suspendControls();
         this.container.addChild(this.infoDialog.container);
         try {
-            await this.infoDialog.show(selection);
+            await this.infoDialog.show(selection, {
+                playerState: this.playerState,
+                planetId: this.planetData?.id,
+            });
         } catch (error) {
             console.warn('Failed to display shipyard info dialog', error);
         } finally {
@@ -170,15 +177,18 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
             void this.gameData.textureFromPictAsync(infoPictId, 20).catch(() => {});
         }
         const discount = this.getActiveShipDiscount(shipTile.item);
+        const hint = isArenaMode(this.playerState)
+            ? getHangarDiscountHintForShip(shipTile.item, this.playerState?.planetHangar, this.planetData?.id)
+            : undefined;
         const baseDesc = this.formatItemDescription(shipTile.item);
-        this.text.description.text = discount
-            ? `[Hangar Discount: ${discount.label} — saves ${formatPrice(discount.savedCredits)}]\n\n${baseDesc}`
+        this.text.description.text = hint
+            ? `${hint.summary}\n${hint.active ? `Saves ${formatPrice(hint.savedCredits)}\n` : ''}\n${baseDesc}`
             : baseDesc;
         const displayPrice = discount ? discount.discountedPrice : Math.max(0, Math.floor(shipTile.item.cost));
         this.text.price.style.fill = discount ? 0x4ade80 : 0xffffff;
-        this.text.price.text = discount
-            ? `${formatPrice(displayPrice)} (-${discount.discountPercent}%)`
-            : formatPrice(displayPrice);
+        this.text.price.text = formatPrice(displayPrice);
+        this.text.itemPrice.text = discount ? `-${discount.discountPercent}%:` : 'Price:';
+        this.text.itemPrice.style.fill = discount ? 0x4ade80 : 0xffffff;
         this.updateCreditsText();
     }
 

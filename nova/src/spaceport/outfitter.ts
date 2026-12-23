@@ -4,7 +4,11 @@ import { Entity } from 'nova_ecs/entity';
 import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
-import { computeOutfitHangarDiscount, removePlanetHangarTons } from '../nova_plugin/conquest_cargo';
+import {
+    computeOutfitHangarDiscount,
+    getHangarDiscountHintForOutfit,
+    removePlanetHangarTons,
+} from '../nova_plugin/conquest_cargo';
 import { isArenaMode } from '../nova_plugin/conquest_config';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
@@ -630,15 +634,18 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         if (!outfitTile) return;
 
         const discount = this.getActiveOutfitDiscount(outfitTile.item);
+        const hint = isArenaMode(this.playerState)
+            ? getHangarDiscountHintForOutfit(outfitTile.item, this.playerState?.planetHangar, this.planetData?.id)
+            : undefined;
         const baseDesc = this.formatItemDescription(outfitTile.item);
-        this.text.description.text = discount
-            ? `[Hangar Discount: ${discount.label} — saves ${formatPrice(discount.savedCredits)}]\n\n${baseDesc}`
+        this.text.description.text = hint
+            ? `${hint.summary}\n${hint.active ? `Saves ${formatPrice(hint.savedCredits)}\n` : ''}\n${baseDesc}`
             : baseDesc;
         const displayPrice = discount ? discount.discountedPrice : outfitTile.item.price;
         this.text.price.style.fill = discount ? 0x4ade80 : 0xffffff;
-        this.text.price.text = discount
-            ? `${formatPrice(displayPrice)} (-${discount.discountPercent}%)`
-            : formatPrice(displayPrice);
+        this.text.price.text = formatPrice(displayPrice);
+        this.text.itemPrice.text = discount ? `-${discount.discountPercent}%:` : 'Item Price:';
+        this.text.itemPrice.style.fill = discount ? 0x4ade80 : 0xffffff;
         this.updateCreditsText();
 
         const itemMass = outfitTile.item.physics.freeMass ?? 0;
