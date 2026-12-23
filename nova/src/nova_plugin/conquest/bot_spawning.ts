@@ -86,7 +86,11 @@ import {
 import { megaSystemPlanetOrbitPosition } from '../mega_system_layout';
 import { AlienGuardianComponent } from '../mega_system_plugin';
 import { evalDockUndockPolicy, SCRATCH_DOCK_OBS } from './macro_policy_mlp';
-import { shouldUseRlMacro } from './rl_bot_config';
+import {
+    getMacroWeightsForBot,
+    resolveBotAiModel,
+    shouldUseRlMacro,
+} from './rl_bot_config';
 import {
     ConquestBotsRows,
     ConquestPlayersRows,
@@ -634,6 +638,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                     lastModeSwitchAt: time.time,
                 };
                 usedCallsigns.add(state.callsign);
+                state.aiModel = resolveBotAiModel(undefined, state.botId, ruleset);
                 const bot = spawnConquestBotEntity(
                     gameData,
                     budget,
@@ -776,7 +781,11 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                     SCRATCH_DOCK_OBS[10] = hostileMovingAway > 0.5 ? -0.5 : (maxHostileRating > 0 ? 0.5 : 0);
                     SCRATCH_DOCK_OBS[11] = Math.max(0, Math.min(1, 1 - (time.time % 180_000) / 180_000));
                 }
-                const prob = evalDockUndockPolicy(SCRATCH_DOCK_OBS, undefined, rosterBot.botId);
+                const prob = evalDockUndockPolicy(
+                    SCRATCH_DOCK_OBS,
+                    getMacroWeightsForBot(undefined, rosterBot.botId, ruleset),
+                    rosterBot.botId,
+                );
                 return prob >= 0.5;
             }
             : undefined,
@@ -962,6 +971,8 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
             computePlanetLaunchPose(launchPlanetMeta, bots.length);
         try {
             const carriedCargo = resumedBot.carriedCargo?.map(c => ({ ...c }));
+            const resumedAiModel = resolveBotAiModel(undefined, resumedBot.botId, ruleset);
+            resumedBot.aiModel = resumedAiModel;
             const bot = spawnConquestBotEntity(
                 gameData,
                 budget,
@@ -970,6 +981,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                     callsign: resumedBot.callsign,
                     archetype: resumedBot.archetype,
                     personality: resumedBot.personality,
+                    aiModel: resumedAiModel,
                     mode: (carriedCargo && carriedCargo.length > 0) ? 'haul' : 'gather',
                     factionGovt: resumedBot.factionGovt,
                     homeSystem: resumedBot.homeSystem,
@@ -1030,6 +1042,8 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
             const { launchPlanet, pos, launchRotation, launchVelocity } =
                 computePlanetLaunchPose(launchPlanetMeta, bots.length);
             try {
+                const dueAiModel = resolveBotAiModel(undefined, dueBot.botId, ruleset);
+                dueBot.aiModel = dueAiModel;
                 const bot = spawnConquestBotEntity(
                     gameData,
                     budget,
@@ -1038,6 +1052,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                         callsign: dueBot.callsign,
                         archetype: dueBot.archetype,
                         personality: dueBot.personality,
+                        aiModel: dueAiModel,
                         mode: 'gather',
                         factionGovt: dueBot.factionGovt,
                         homeSystem: dueBot.homeSystem,

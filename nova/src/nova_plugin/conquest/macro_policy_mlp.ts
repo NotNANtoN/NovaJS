@@ -2,6 +2,7 @@ import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { OutfitData } from 'novadatainterface/OutfitData';
 import { ShipData } from 'novadatainterface/ShipData';
 import rawMacroWeights from './macro_policy_mlp_weights.json';
+import rawMacroV3Weights from './macro_policy_v3_weights.json';
 
 export const MACRO_MODE_V2_OBS_DIM = 38;
 export const MACRO_MODE_V2_H1 = 64;
@@ -270,13 +271,28 @@ export function setMacroTrainingHook(hook: MacroTrainingHook | undefined): void 
 let activeMacroWeights: MacroPolicyRuntime | undefined = loadMacroPolicyWeights(
     rawMacroWeights as unknown as MacroPolicyWeightsJson,
 );
+const v3MacroWeights: MacroPolicyRuntime | undefined = loadMacroPolicyWeights(
+    rawMacroV3Weights as unknown as MacroPolicyWeightsJson,
+);
 
 export function setMacroPolicyWeights(weights: MacroPolicyRuntime | undefined): void {
     activeMacroWeights = weights;
 }
 
+export function getMacroPolicyWeights(): MacroPolicyRuntime | undefined {
+    return activeMacroWeights;
+}
+
+export function getMacroV3Weights(): MacroPolicyRuntime | undefined {
+    return v3MacroWeights;
+}
+
 export function hasTrainedMacroPolicyWeights(): boolean {
     return Boolean(activeMacroWeights?.trained);
+}
+
+export function hasTrainedMacroV3Weights(): boolean {
+    return Boolean(v3MacroWeights?.trained);
 }
 
 const SCRATCH_MODE_H1 = new Float32Array(MACRO_MODE_RES_H);

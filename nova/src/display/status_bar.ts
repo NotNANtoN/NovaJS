@@ -1375,7 +1375,7 @@ const DrawStatusBarTarget = new System({
                     ? (inFfa ? `${playerState.pilotName} [FFA]` : playerState.pilotName)
                     : conquestBot?.callsign
                         ? (inFfa
-                            ? `${conquestBot.callsign} • T${conquestBot.tier + 1} ${(conquestBot.personality ?? 'raider').toUpperCase()}`
+                            ? `${conquestBot.callsign} • T${conquestBot.tier + 1} ${(conquestBot.personality ?? 'raider').toUpperCase()}${conquestBot.aiModel === 'v4' ? ' • RL-v4' : conquestBot.aiModel === 'v3' ? ' • RL-v3' : ''}`
                             : `${conquestBot.callsign} • Tier ${conquestBot.tier + 1}`)
                         : shipData.subtitle;
                 const targetShieldPercent = shield && shield.max > 0 ? shield.percent : undefined;

@@ -53,19 +53,23 @@ import {
     DOGFIGHT_ACT_DIM,
     DOGFIGHT_OBS_DIM,
     evalDogfightPolicy,
+    hasTrainedDogfightV3Weights,
     hasTrainedDogfightWeights,
 } from './dogfight_mlp';
 import rawDogfightWeights from './dogfight_mlp_weights.json';
+import rawDogfightV3Weights from './dogfight_v3_weights.json';
 import {
     chooseNeuralDockPurchase,
     DOCK_WAIT_OBS_DIM,
     evalDockUndockPolicy,
     evalMacroModePolicy,
     hasTrainedMacroPolicyWeights,
+    hasTrainedMacroV3Weights,
     MACRO_MODE_OBS_DIM,
     ShopCandidateContext,
 } from './macro_policy_mlp';
 import rawMacroWeights from './macro_policy_mlp_weights.json';
+import rawMacroV3Weights from './macro_policy_v3_weights.json';
 import {
     evalMinerPolicy,
     hasTrainedMinerWeights,
@@ -76,7 +80,11 @@ import rawMinerWeights from './miner_mlp_weights.json';
 import {
     clearBotIdAiBackendOverrides,
     DEFAULT_FFA_MEGA_RL_FRACTION,
+    getDogfightWeightsForBot,
+    getMacroWeightsForBot,
+    resetFfaMegaRlFractionToDefault,
     resolveBotAiBackend,
+    resolveBotAiModel,
     setBotIdAiBackendOverride,
     setFfaMegaRlFraction,
     setFfaMegaRlMode,
@@ -86,7 +94,37 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
     afterEach(() => {
         clearBotIdAiBackendOverrides();
         setFfaMegaRlMode('auto');
-        setFfaMegaRlFraction(DEFAULT_FFA_MEGA_RL_FRACTION);
+        resetFfaMegaRlFractionToDefault();
+    });
+
+    it('uses exact 3-way v4/v3/heuristic split (6/5/5) by default in ffa_mega and loads both stacks', () => {
+        setFfaMegaRlMode('auto');
+        resetFfaMegaRlFractionToDefault();
+        let v4Count = 0;
+        let v3Count = 0;
+        let heurCount = 0;
+        for (let i = 0; i < 16; i++) {
+            const id = `ffa-${i}`;
+            const m = resolveBotAiModel(undefined, id, 'ffa_mega');
+            if (m === 'v4') {
+                v4Count++;
+                expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('res_gru_silu');
+                expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
+            } else if (m === 'v3') {
+                v3Count++;
+                expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
+                expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
+            } else {
+                heurCount++;
+                expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
+                expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
+            }
+        }
+        expect(v4Count).toBe(6);
+        expect(v3Count).toBe(5);
+        expect(heurCount).toBe(5);
+        // Non-ffa_mega realms stay heuristic
+        expect(resolveBotAiModel(undefined, 'ffa-0', 'corridor')).toBe('heuristic');
     });
 
     it('supports deterministic fractional RL bot rollout in ffa_mega auto mode', () => {
@@ -106,20 +144,27 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         // Fraction 0 disables RL cleanly
         setFfaMegaRlFraction(0);
         expect(resolveBotAiBackend(undefined, 'ffa-bot-0', 'ffa_mega')).toBe('heuristic');
+        expect(DEFAULT_FFA_MEGA_RL_FRACTION).toBeCloseTo(2 / 3, 5);
     });
 
-    it('ships compact (<30 KB) zero-dependency pure-JS Float32Array weights for all 3 brains', () => {
+    it('ships compact (<30 KB) zero-dependency pure-JS Float32Array weights for all 3 brains (v4 + v3)', () => {
         expect(hasTrainedDogfightWeights()).toBeTrue();
+        expect(hasTrainedDogfightV3Weights()).toBeTrue();
         expect(hasTrainedMinerWeights()).toBeTrue();
         expect(hasTrainedMacroPolicyWeights()).toBeTrue();
+        expect(hasTrainedMacroV3Weights()).toBeTrue();
 
         const dogfightBytes = JSON.stringify(rawDogfightWeights).length;
+        const dogfightV3Bytes = JSON.stringify(rawDogfightV3Weights).length;
         const minerBytes = JSON.stringify(rawMinerWeights).length;
         const macroBytes = JSON.stringify(rawMacroWeights).length;
+        const macroV3Bytes = JSON.stringify(rawMacroV3Weights).length;
 
         expect(dogfightBytes).toBeLessThan(30_000);
+        expect(dogfightV3Bytes).toBeLessThan(25_000);
         expect(minerBytes).toBeLessThan(20_000);
         expect(macroBytes).toBeLessThan(25_000);
+        expect(macroV3Bytes).toBeLessThan(25_000);
     });
 
     it('meets <0.5 ms/tick CPU budget for 60 concurrent ships evaluated at 20 Hz staggered', () => {

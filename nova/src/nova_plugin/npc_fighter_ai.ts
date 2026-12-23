@@ -54,7 +54,10 @@ import {
     SCRATCH_WEAPON_CAPS,
     updateDogfightTemporalCache,
 } from "./conquest/dogfight_mlp";
-import { shouldUseRlDogfighter } from "./conquest/rl_bot_config";
+import {
+    getDogfightWeightsForBot,
+    shouldUseRlDogfighter,
+} from "./conquest/rl_bot_config";
 import { fnv1a32 } from "../common/hash";
 import { RealmModeResource } from "./realm";
 import { DeathEvent, DisabledComponent, PlayerDeathComponent } from "./death_plugin";
@@ -704,7 +707,8 @@ export const FollowAI = new System({
                 SCRATCH_OBS_INPUT.projCount = pCount;
 
                 buildDogfightObservation(SCRATCH_OBS_INPUT, SCRATCH_DOGFIGHT_OBS);
-                if (evalDogfightPolicy(SCRATCH_DOGFIGHT_OBS, cache.actions, undefined, cache.gruHidden)) {
+                const dogfightWeights = getDogfightWeightsForBot(selfEntity, conquestBot.botId, realmMode);
+                if (evalDogfightPolicy(SCRATCH_DOGFIGHT_OBS, cache.actions, dogfightWeights, cache.gruHidden)) {
                     cache.disengageSignal = cache.actions[5]!;
                     cache.lastEvalMs = cache.lastEvalMs === -Infinity
                         ? nowMs - staggerOffset

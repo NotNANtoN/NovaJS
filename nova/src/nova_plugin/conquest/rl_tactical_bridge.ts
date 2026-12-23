@@ -40,6 +40,7 @@ import {
     evalMacroModePolicy,
     getOrCreateMacroCache,
     MacroModeAction,
+    MacroPolicyRuntime,
     SCRATCH_MACRO_OBS,
     ShopCandidateContext,
 } from './macro_policy_mlp';
@@ -118,6 +119,7 @@ export function buyBotUpgradesWithNeuralShopper(params: {
     selfProfile: ShipCombatProfile;
     cargoCap: number;
     maxPurchases?: number;
+    weights?: MacroPolicyRuntime;
     telemetry?: ConquestTelemetryHook;
 }): { hullUpgraded: boolean; outfitsBought: number } {
     const {
@@ -129,6 +131,7 @@ export function buyBotUpgradesWithNeuralShopper(params: {
         selfProfile,
         cargoCap,
         maxPurchases = 4,
+        weights,
         telemetry,
     } = params;
     let hullUpgraded = false;
@@ -166,6 +169,7 @@ export function buyBotUpgradesWithNeuralShopper(params: {
             nextShip,
             availableOutfits,
             gameData,
+            weights,
             botId,
         });
 
@@ -227,6 +231,7 @@ export interface RlMacroStepParams {
     weapons: WeaponsState | undefined;
     systemId: string;
     botIdForTelemetry: string;
+    macroWeights?: MacroPolicyRuntime;
     telemetry?: ConquestTelemetryHook;
     switchBotMode: (
         state: ConquestBotState,
@@ -507,7 +512,7 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
     }
     if (validMask === 0) validMask = 1 << MacroModeAction.HAUL_DOCK;
 
-    const chosen = evalMacroModePolicy(obs, validMask, undefined, botIdForTelemetry);
+    const chosen = evalMacroModePolicy(obs, validMask, params.macroWeights, botIdForTelemetry);
     if (chosen === -1) return false;
 
     cache.action = chosen;

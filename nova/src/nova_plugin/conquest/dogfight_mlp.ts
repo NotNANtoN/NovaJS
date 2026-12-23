@@ -11,6 +11,7 @@ import { OutfitsState } from '../outfit_plugin';
 import { WeaponsState } from '../weapons_state';
 import { classifyWeaponOrdnanceTier, weaponRange } from '../npc_fighter_ai';
 import rawDogfightWeights from './dogfight_mlp_weights.json';
+import rawDogfightV3Weights from './dogfight_v3_weights.json';
 
 /**
  * Pure-TypeScript, zero-allocation Float32Array Neural Micro-Dogfighter for `ffa_mega`.
@@ -280,6 +281,9 @@ export function loadDogfightWeights(
 let activeWeights: DogfightMlpRuntime | undefined = loadDogfightWeights(
     rawDogfightWeights as unknown as DogfightMlpWeightsJson,
 );
+const v3DogfightWeights: DogfightMlpRuntime | undefined = loadDogfightWeights(
+    rawDogfightV3Weights as unknown as DogfightMlpWeightsJson,
+);
 
 export function setDogfightWeights(weights: DogfightMlpRuntime | undefined): void {
     activeWeights = weights;
@@ -289,8 +293,16 @@ export function getDogfightWeights(): DogfightMlpRuntime | undefined {
     return activeWeights;
 }
 
+export function getDogfightV3Weights(): DogfightMlpRuntime | undefined {
+    return v3DogfightWeights;
+}
+
 export function hasTrainedDogfightWeights(): boolean {
     return Boolean(activeWeights?.trained);
+}
+
+export function hasTrainedDogfightV3Weights(): boolean {
+    return Boolean(v3DogfightWeights?.trained);
 }
 
 // Pre-allocated zero-GC scratch buffers (single-threaded JS execution)
