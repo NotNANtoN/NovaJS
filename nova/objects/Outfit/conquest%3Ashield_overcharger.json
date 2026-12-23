@@ -9,14 +9,14 @@
   "physics": {
     "freeMass": 5,
     "shield": 250,
-    "shieldRecharge": 80
+    "shieldRecharge": 16
   },
   "pict": "conquest:shield_overcharger",
   "price": 45000,
-  "desc": "A heavy military-grade shield emitter matrix developed by Federation and Auroran fleet engineers. Adds +250 maximum shield capacity and +80 shield regeneration per unit.",
+  "desc": "A heavy military-grade shield emitter matrix developed by Federation and Auroran fleet engineers. Adds +250 maximum shield capacity and +16 shield regeneration per unit (max 2).",
   "displayWeight": 90,
   "flags": 0,
-  "max": 4,
+  "max": 2,
   "techLevel": 1,
   "availabilityNCB": "",
   "onPurchase": "",

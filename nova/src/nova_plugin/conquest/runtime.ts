@@ -3,6 +3,7 @@ import { Angle } from 'nova_ecs/datatypes/angle';
 import { BOUNDARY, Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
 import { Optional } from 'nova_ecs/optional';
+import { ArenaProtectionComponent } from '../arena_protection';
 import {
     MovementPhysicsComponent,
     MovementState,
@@ -116,6 +117,7 @@ export const ConquestShipsQuery = new Query([
     Optional(WeaponsStateComponent),
     Optional(OutfitsStateComponent),
     Optional(MovementPhysicsComponent),
+    Optional(ArenaProtectionComponent),
 ] as const, 'ConquestShips');
 
 /**

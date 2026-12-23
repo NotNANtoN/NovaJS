@@ -82,6 +82,7 @@ import {
     BoardingOutcomeComponent,
 } from "../nova_plugin/boarding_plugin";
 import { EscortOrderNoticeComponent, HiredEscortComponent } from "../nova_plugin/escort_plugin";
+import { ArenaProtectionComponent } from "../nova_plugin/arena_protection";
 import { ConquestBotComponent, isFfaMegaMode, isFfaMode } from "../nova_plugin/conquest_config";
 import { isFfaMegaRealmMode, RealmModeResource } from "../nova_plugin/realm";
 import { targetLabel, TargetLabelPieces } from "./target_label";
@@ -877,9 +878,60 @@ class StatusBar {
     }
 
     private navigationFinalHop?: string;
-    drawNavigation(route: readonly string[]) {
+    private lastSectorStatusKey?: string;
+    drawNavigation(
+        route: readonly string[],
+        sectorStatus?: { safeOrbit: boolean; spawnProtected: boolean; portAggroSec?: number },
+    ) {
         const firstHop = route[0];
         const lastHop = route[route.length - 1];
+        if (!firstHop) {
+            this.navigationHop = undefined;
+            this.navigationFinalHop = undefined;
+            this.navigationRequest++;
+            let heading: string | undefined;
+            let value: string | undefined;
+            let headingColor = this.readableDimColor();
+            let valueColor = this.statusBarData.colors.brightText;
+            if (sectorStatus?.portAggroSec && sectorStatus.portAggroSec > 0) {
+                heading = 'PORT DEFENSE';
+                value = `HOSTILE ${sectorStatus.portAggroSec}s`;
+                headingColor = 0xf87171;
+                valueColor = 0xfecaca;
+            } else if (sectorStatus?.safeOrbit && sectorStatus.spawnProtected) {
+                heading = 'SECTOR STATUS';
+                value = 'SAFE • PROTECTED';
+                headingColor = 0x7dd3fc;
+                valueColor = 0xe0f2fe;
+            } else if (sectorStatus?.safeOrbit) {
+                heading = 'SECTOR STATUS';
+                value = 'SAFE ORBIT';
+                headingColor = 0x7dd3fc;
+                valueColor = 0xe0f2fe;
+            } else if (sectorStatus?.spawnProtected) {
+                heading = 'SECTOR STATUS';
+                value = 'PROTECTED';
+                headingColor = 0x86efac;
+                valueColor = 0xdcfce7;
+            }
+            const statusKey = heading ? `${heading}:${value}` : '';
+            if (statusKey !== this.lastSectorStatusKey) {
+                this.lastSectorStatusKey = statusKey;
+                if (heading && value) {
+                    this.setTextIfChanged(this.text.navigationHeading, heading);
+                    this.setTextIfChanged(this.text.navigationDestination, value);
+                    this.text.navigationHeading.style.fill = headingColor;
+                    this.text.navigationDestination.style.fill = valueColor;
+                    this.navigationContainer.visible = true;
+                } else {
+                    this.navigationContainer.visible = false;
+                }
+            }
+            return;
+        }
+        this.lastSectorStatusKey = undefined;
+        this.text.navigationHeading.style.fill = this.readableDimColor();
+        this.text.navigationDestination.style.fill = this.statusBarData.colors.brightText;
         if (firstHop === this.navigationHop && lastHop === this.navigationFinalHop) {
             return;
         }
@@ -888,9 +940,6 @@ class StatusBar {
         this.navigationFinalHop = lastHop;
         const request = ++this.navigationRequest;
         this.navigationContainer.visible = false;
-        if (!firstHop) {
-            return;
-        }
 
         Promise.all([
             this.gameData.data.System.get(firstHop).catch(() => undefined),
@@ -1343,7 +1392,8 @@ const DrawStatusBarSecondaryWeapon = new System({
 const TargetQuery = new Query([ShipDataComponent, Optional(ShieldComponent),
     Optional(ArmorComponent), Optional(AnimationGraphicComponent),
     Optional(GovtComponent), Optional(DisabledComponent),
-    Optional(PlayerStateComponent), Optional(ConquestBotComponent)] as const);
+    Optional(PlayerStateComponent), Optional(ConquestBotComponent),
+    Optional(ArenaProtectionComponent)] as const);
 
 const AsteroidTargetInfoQuery = new Query([
     AsteroidComponent,
@@ -1381,7 +1431,7 @@ const DrawStatusBarTarget = new System({
         if (target) {
             const result = runQuery(TargetQuery, target)[0];
             if (result) {
-                const [shipData, shield, armor, shipGraphic, government, disabled, playerState, conquestBot] = result;
+                const [shipData, shield, armor, shipGraphic, government, disabled, playerState, conquestBot, protection] = result;
                 const inFfa = realmMode === 'ffa' || realmMode === 'ffa_mega' || isFfaMode(localPlayerState);
                 const governmentData = inFfa
                     ? FFA_TARGET_GOVERNMENT
@@ -1389,13 +1439,16 @@ const DrawStatusBarTarget = new System({
                         ? governments.getCached(government.id)
                         : undefined;
                 const isPlayer = Boolean(playerState);
-                const subtitle = playerState?.pilotName
+                const baseSubtitle = playerState?.pilotName
                     ? (inFfa ? `${playerState.pilotName} [FFA]` : playerState.pilotName)
                     : conquestBot?.callsign
                         ? (inFfa
                             ? `${conquestBot.callsign} • T${conquestBot.tier + 1} ${(conquestBot.personality ?? 'raider').toUpperCase()}${conquestBot.aiModel === 'v4' ? ' • RL-v4' : conquestBot.aiModel === 'v3' ? ' • RL-v3' : ''}`
                             : `${conquestBot.callsign} • Tier ${conquestBot.tier + 1}`)
                         : shipData.subtitle;
+                const subtitle = protection?.spawnProtected
+                    ? (baseSubtitle ? `${baseSubtitle} • PROTECTED` : 'PROTECTED')
+                    : baseSubtitle;
                 const targetShieldPercent = shield && shield.max > 0 ? shield.percent : undefined;
                 const targetArmorPercent = (!armor || armor.max <= 0 || shouldHideArmorBar(shipData, armor))
                     ? undefined
@@ -1489,9 +1542,9 @@ const DrawStatusBarTarget = new System({
 const DrawStatusBarNavigation = new System({
     name: 'DrawStatusBarNavigation',
     args: [StatusBarResource, JumpRouteComponent,
-        PlayerShipSelector] as const,
-    step(statusBar, jumpRoute) {
-        statusBar.drawNavigation(jumpRoute.route);
+        PlayerShipSelector, Optional(ArenaProtectionComponent)] as const,
+    step(statusBar, jumpRoute, _playerShip, protection) {
+        statusBar.drawNavigation(jumpRoute.route, protection);
     },
 });
 

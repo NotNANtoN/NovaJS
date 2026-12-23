@@ -54,6 +54,7 @@ import { StellarPresentationPlugin } from "./stellar_presentation_plugin";
 import { WingHudPlugin } from "./wing_hud_plugin";
 import { FlightGuidePlugin } from "./flight_guide_plugin";
 import { ConquestHudPlugin } from "./conquest_hud";
+import { ArenaProtectionDisplayPlugin } from "./arena_protection_display_plugin";
 import { MegaSystemDisplayPlugin } from "./mega_system_display_plugin";
 import { OreDisplayPlugin } from "./ore_display_plugin";
 import { PlanetaryHarvestDisplayPlugin } from "./planetary_harvest_display_plugin";
@@ -564,12 +565,14 @@ export const Display: Plugin = {
         await world.addPlugin(FlightGuidePlugin);
         await world.addPlugin(ConquestHudPlugin);
         await world.addPlugin(MegaSystemDisplayPlugin);
+        await world.addPlugin(ArenaProtectionDisplayPlugin);
         await world.addPlugin(OreDisplayPlugin);
         await world.addPlugin(PlanetaryHarvestDisplayPlugin);
     },
     async remove(world) {
         await world.removePlugin(PlanetaryHarvestDisplayPlugin);
         await world.removePlugin(OreDisplayPlugin);
+        await world.removePlugin(ArenaProtectionDisplayPlugin);
         await world.removePlugin(MegaSystemDisplayPlugin);
         await world.removePlugin(ConquestHudPlugin);
         await world.removePlugin(FlightGuidePlugin);

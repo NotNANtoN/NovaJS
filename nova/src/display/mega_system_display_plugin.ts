@@ -24,13 +24,34 @@ export const MEGA_STAR_ASSET_URL = '/assets/mega_star.webp';
 /** Diameter in world units so the 54%-width solar disc aligns cleanly with MEGA_STAR_RADIUS (175u). */
 const MEGA_STAR_SPRITE_SIZE = Math.round(MEGA_STAR_RADIUS * 3.76);
 
+interface PerimeterBuoy {
+    container: PIXI.Container;
+    beacon: PIXI.Graphics;
+    halo: PIXI.Graphics;
+    phase: number;
+}
+
+interface KuiperMote {
+    angle: number;
+    radiusOffset: number;
+    driftAngularSpeed: number;
+    radialOscSpeed: number;
+    radialOscAmp: number;
+    size: number;
+    phase: number;
+    tint: number;
+}
+
 interface MegaSystemDisplayState {
     starContainer?: PIXI.Container;
     starAtmosphere?: PIXI.Sprite;
     starSprite?: PIXI.Sprite;
     starTurbulenceA?: PIXI.Sprite;
     starTurbulenceB?: PIXI.Sprite;
-    perimeterGraphics?: PIXI.Graphics;
+    perimeterBuoysContainer?: PIXI.Container;
+    perimeterBuoys?: PerimeterBuoy[];
+    kuiperDustGraphics?: PIXI.Graphics;
+    kuiperMotes?: KuiperMote[];
     cometTailGraphics?: PIXI.Graphics;
     perimeterAlertMode?: 'normal' | 'warning' | 'danger';
     warningBannerEl?: HTMLDivElement;
@@ -183,33 +204,87 @@ function buildCentralStarContainer(): {
     return { container, starAtmosphere, starSprite, starTurbulenceA, starTurbulenceB };
 }
 
-function redrawPerimeterRing(
-    graphics: PIXI.Graphics,
-    mode: 'normal' | 'warning' | 'danger',
-): void {
-    graphics.clear();
-    const color = mode === 'danger'
-        ? 0xff3040
-        : mode === 'warning'
-            ? 0xf59e0b
-            : 0xd97706;
-    const alpha = mode === 'danger'
-        ? 0.72
-        : mode === 'warning'
-            ? 0.52
-            : 0.30;
-    const width = mode === 'danger' ? 7 : 5;
-    const segments = 96;
-    const arcStep = (Math.PI * 2) / segments;
-    const dashSpan = arcStep * 0.58;
+export const PERIMETER_BUOY_COUNT = 32;
+export const KUIPER_FROST_INNER_RADIUS = MEGA_SAFE_RADIUS - 420;
+export const KUIPER_FROST_OUTER_RADIUS = MEGA_SAFE_RADIUS + 680;
+export const KUIPER_MOTE_COUNT = 220;
 
-    for (let i = 0; i < segments; i++) {
-        const start = i * arcStep;
-        const end = start + dashSpan;
-        graphics.moveTo(Math.cos(start) * MEGA_SAFE_RADIUS, Math.sin(start) * MEGA_SAFE_RADIUS);
-        graphics.lineTo(Math.cos(end) * MEGA_SAFE_RADIUS, Math.sin(end) * MEGA_SAFE_RADIUS);
+function seededUnit(seed: number): number {
+    const x = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
+    return x - Math.floor(x);
+}
+
+function buildPerimeterBuoys(): {
+    container: PIXI.Container;
+    buoys: PerimeterBuoy[];
+} {
+    const container = new PIXI.Container();
+    container.label = 'MegaSystemPerimeterBuoys';
+    container.zIndex = -8;
+    const buoys: PerimeterBuoy[] = [];
+
+    for (let i = 0; i < PERIMETER_BUOY_COUNT; i++) {
+        const angle = (i / PERIMETER_BUOY_COUNT) * Math.PI * 2;
+        const bx = Math.cos(angle) * MEGA_SAFE_RADIUS;
+        const by = Math.sin(angle) * MEGA_SAFE_RADIUS;
+
+        const buoy = new PIXI.Container();
+        buoy.label = `PerimeterBuoy_${i}`;
+        buoy.position.set(bx, by);
+        buoy.rotation = angle;
+
+        // Compact metallic transponder hull (orienting arms tangent/radial)
+        const hull = new PIXI.Graphics();
+        hull.rect(-1.5, -9, 3, 18).fill({ color: 0x64748b, alpha: 0.92 });
+        hull.rect(-6, -1.5, 12, 3).fill({ color: 0x94a3b8, alpha: 0.92 });
+        hull.circle(0, 0, 3.2).fill({ color: 0x1e293b, alpha: 1 });
+        buoy.addChild(hull);
+
+        // Soft blinking beacon halo
+        const halo = new PIXI.Graphics();
+        const isAmber = i % 2 === 0;
+        halo.circle(0, 0, 14).fill({ color: isAmber ? 0xf59e0b : 0xef4444, alpha: 0.24 });
+        halo.circle(0, 0, 8).fill({ color: isAmber ? 0xfbbf24 : 0xf87171, alpha: 0.42 });
+        buoy.addChild(halo);
+
+        // Crisp transponder pip
+        const beacon = new PIXI.Graphics();
+        beacon.circle(0, 0, 2.2).fill({ color: isAmber ? 0xfef08a : 0xfecaca, alpha: 1 });
+        buoy.addChild(beacon);
+
+        container.addChild(buoy);
+        buoys.push({
+            container: buoy,
+            beacon,
+            halo,
+            phase: i * 0.57,
+        });
     }
-    graphics.stroke({ width, color, alpha });
+
+    return { container, buoys };
+}
+
+function buildKuiperMotes(): KuiperMote[] {
+    const motes: KuiperMote[] = [];
+    const palette = [0x93c5fd, 0xbae6fd, 0xe0f2fe, 0xcbd5e1, 0x7dd3fc];
+    for (let i = 0; i < KUIPER_MOTE_COUNT; i++) {
+        const u1 = seededUnit(i * 3 + 1);
+        const u2 = seededUnit(i * 3 + 2);
+        const u3 = seededUnit(i * 3 + 3);
+        const u4 = seededUnit(i * 3 + 4);
+        motes.push({
+            angle: u1 * Math.PI * 2,
+            // Slightly denser past MEGA_SAFE_RADIUS so the heliopause rim feels organic
+            radiusOffset: -400 + Math.pow(u2, 0.78) * 1_050,
+            driftAngularSpeed: (u3 - 0.5) * 0.000018,
+            radialOscSpeed: 0.00018 + u4 * 0.00024,
+            radialOscAmp: 18 + u1 * 36,
+            size: 1.4 + u2 * 3.2,
+            phase: u3 * Math.PI * 2,
+            tint: palette[i % palette.length]!,
+        });
+    }
+    return motes;
 }
 
 function setBannerState(
@@ -284,7 +359,8 @@ const MegaSystemDisplaySystem = new System({
 
         if (!inMega) {
             if (state.starContainer) state.starContainer.visible = false;
-            if (state.perimeterGraphics) state.perimeterGraphics.visible = false;
+            if (state.perimeterBuoysContainer) state.perimeterBuoysContainer.visible = false;
+            if (state.kuiperDustGraphics) state.kuiperDustGraphics.visible = false;
             if (state.cometTailGraphics) state.cometTailGraphics.visible = false;
             setBannerState(state, undefined, false);
             return;
@@ -330,49 +406,90 @@ const MegaSystemDisplaySystem = new System({
             state.starTurbulenceB.rotation = ((t * 0.000037) + 2.1) % twoPi;
         }
 
-        // 2. Deep-Space Perimeter Ring at r = MEGA_SAFE_RADIUS
-        if (!state.perimeterGraphics) {
-            const ring = new PIXI.Graphics();
-            ring.label = 'MegaSystemPerimeterRing';
-            ring.zIndex = -9;
-            space.addChild(ring);
-            state.perimeterGraphics = ring;
+        // 2. Diegetic Deep-Space Transponder Buoys & Drifting Kuiper Frost/Dust Motes (no dashed lines!)
+        if (!state.perimeterBuoysContainer) {
+            const built = buildPerimeterBuoys();
+            state.perimeterBuoysContainer = built.container;
+            state.perimeterBuoys = built.buoys;
+            space.addChild(built.container);
         }
-        state.perimeterGraphics.visible = true;
+        state.perimeterBuoysContainer.visible = true;
+
+        if (!state.kuiperDustGraphics) {
+            const dust = new PIXI.Graphics();
+            dust.label = 'MegaSystemKuiperFrost';
+            dust.zIndex = -9;
+            space.addChild(dust);
+            state.kuiperDustGraphics = dust;
+            state.kuiperMotes = buildKuiperMotes();
+        }
+        const dust = state.kuiperDustGraphics;
+        dust.visible = true;
 
         let warningText: string | undefined;
         let warningDanger = false;
         let ringMode: 'normal' | 'warning' | 'danger' = 'normal';
+        let playerDist = 0;
 
         if (playerRow) {
             const pos = playerRow[1].position;
-            const dist = Math.hypot(pos.x, pos.y);
-            if (dist <= MEGA_STAR_CORONA_RADIUS) {
+            playerDist = Math.hypot(pos.x, pos.y);
+            if (playerDist <= MEGA_STAR_CORONA_RADIUS) {
                 warningText = 'SOLAR CORONA HEAT — PULL AWAY FROM THE STAR!';
                 warningDanger = true;
-            } else if (dist >= MEGA_GUARDIAN_RADIUS) {
+            } else if (playerDist >= MEGA_GUARDIAN_RADIUS) {
                 ringMode = 'danger';
                 warningText = 'DEEP-SPACE ALIEN GUARDIAN TERRITORY — RETURN INSIDE PERIMETER!';
                 warningDanger = true;
-            } else if (dist >= MEGA_SAFE_RADIUS) {
+            } else if (playerDist >= MEGA_SAFE_RADIUS) {
                 ringMode = 'danger';
                 warningText = 'SECTOR PERIMETER BREACHED — ALIEN GUARDIANS BEYOND 5,100u!';
                 warningDanger = true;
-            } else if (dist >= MEGA_SAFE_RADIUS - 450) {
+            } else if (playerDist >= MEGA_SAFE_RADIUS - 450) {
                 ringMode = 'warning';
                 warningText = 'APPROACHING DEEP-SPACE PERIMETER';
                 warningDanger = false;
             }
         }
+        state.perimeterAlertMode = ringMode;
 
-        if (state.perimeterAlertMode !== ringMode) {
-            state.perimeterAlertMode = ringMode;
-            redrawPerimeterRing(state.perimeterGraphics, ringMode);
+        // Subtle asynchronous blinking transponder beacons on every navigation buoy
+        const buoys = state.perimeterBuoys ?? [];
+        const blinkSpeed = ringMode === 'danger' ? 190 : ringMode === 'warning' ? 420 : 880;
+        const haloBoost = ringMode === 'danger' ? 0.95 : ringMode === 'warning' ? 0.72 : 0.48;
+        for (let i = 0; i < buoys.length; i++) {
+            const buoy = buoys[i]!;
+            const pulse = 0.5 + 0.5 * Math.sin(t / blinkSpeed + buoy.phase);
+            buoy.beacon.alpha = 0.25 + 0.75 * pulse;
+            buoy.halo.alpha = (0.12 + 0.68 * pulse) * haloBoost;
+            const haloScale = 0.85 + 0.35 * pulse;
+            buoy.halo.scale.set(haloScale);
         }
-        if (ringMode === 'danger') {
-            state.perimeterGraphics.alpha = 0.65 + 0.35 * Math.abs(Math.sin(t / 220));
-        } else {
-            state.perimeterGraphics.alpha = 1;
+
+        // Render drifting Kuiper frost motes softly — thickens organically near the outer rim
+        dust.clear();
+        const proximity = Math.max(
+            0,
+            Math.min(1, (playerDist - (KUIPER_FROST_INNER_RADIUS - 650)) / 1_100),
+        );
+        const moteAlphaBase = 0.14 + 0.46 * proximity;
+        const motes = state.kuiperMotes ?? [];
+        for (let i = 0; i < motes.length; i++) {
+            const mote = motes[i]!;
+            const ang = mote.angle + t * mote.driftAngularSpeed;
+            const rad = MEGA_SAFE_RADIUS + mote.radiusOffset + Math.sin(t * mote.radialOscSpeed + mote.phase) * mote.radialOscAmp;
+            const mx = Math.cos(ang) * rad;
+            const my = Math.sin(ang) * rad;
+            if (playerRow) {
+                const px = playerRow[1].position.x;
+                const py = playerRow[1].position.y;
+                if (Math.abs(mx - px) > 1_100 || Math.abs(my - py) > 850) {
+                    continue;
+                }
+            }
+            const twinkle = 0.6 + 0.4 * Math.sin(t / 700 + mote.phase);
+            dust.circle(mx, my, mote.size * 2.2).fill({ color: mote.tint, alpha: moteAlphaBase * 0.22 * twinkle });
+            dust.circle(mx, my, mote.size).fill({ color: mote.tint, alpha: moteAlphaBase * twinkle });
         }
         setBannerState(state, warningText, warningDanger);
 
@@ -438,8 +555,11 @@ export const MegaSystemDisplayPlugin: Plugin = {
             if (state.starContainer && !state.starContainer.destroyed) {
                 state.starContainer.destroy({ children: true });
             }
-            if (state.perimeterGraphics && !state.perimeterGraphics.destroyed) {
-                state.perimeterGraphics.destroy();
+            if (state.perimeterBuoysContainer && !state.perimeterBuoysContainer.destroyed) {
+                state.perimeterBuoysContainer.destroy({ children: true });
+            }
+            if (state.kuiperDustGraphics && !state.kuiperDustGraphics.destroyed) {
+                state.kuiperDustGraphics.destroy();
             }
             if (state.cometTailGraphics && !state.cometTailGraphics.destroyed) {
                 state.cometTailGraphics.destroy();

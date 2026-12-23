@@ -34,6 +34,9 @@ import { ArmorComponent } from './health_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { PlayerStateComponent } from './player_state';
 import { createShotRng, ShotRng } from './shot_rng';
+import { ArenaProtectionComponent, isBlockedByArenaProtection } from './arena_protection_component';
+import { ConquestBotComponent, estimateHullCombatTier } from './conquest_config';
+import { ShipComponent } from './ship_component';
 import { TargetComponent } from './target_component';
 import { WeaponsStateComponent } from './weapons_state';
 
@@ -340,6 +343,18 @@ export abstract class WeaponEntry {
         if (target && !entities.has(target)) {
             target = undefined;
             if (targetVal) targetVal.target = undefined;
+        }
+        if (target && !isPointDefenseGuidance(this.data.guidance)) {
+            const targetEnt = entities.get(target);
+            if (targetEnt?.components.get(ArenaProtectionComponent)?.spawnProtected) {
+                const shooterTier = estimateHullCombatTier(
+                    entity.components.get(ShipComponent)?.id,
+                    entity.components.get(ConquestBotComponent)?.tier,
+                );
+                if (isBlockedByArenaProtection(shooterTier, true)) {
+                    target = undefined;
+                }
+            }
         }
         let weapon: WeaponLocalState;
         if (exitIndex !== undefined) {

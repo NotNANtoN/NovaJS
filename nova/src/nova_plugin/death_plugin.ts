@@ -61,7 +61,21 @@ import { computeShipDeathShockwave, makeShipExplosionBlast } from './ship_death_
 import { authorExternalImpulse, ExternalImpulsePlugin } from './external_impulse';
 import { OwnerComponent, SourceComponent } from './fire_weapon_plugin';
 import { parseLoggedShotEntityId } from './fire_sync';
-import { ConquestBotComponent, isArenaMode, isFfaMegaMode } from './conquest_config';
+import {
+    applyPortDefenseResponseToWorld,
+    ArenaProtectionStateResource,
+    breakArenaProtection,
+    evaluatePortDefenseOnShipAttack,
+    isBlockedByArenaProtection,
+    isShipProtectedByEntity,
+    markArenaShipSpawned,
+} from './arena_protection_component';
+import {
+    ConquestBotComponent,
+    estimateHullCombatTier,
+    isArenaMode,
+    isFfaMegaMode,
+} from './conquest_config';
 import { MEGA_STAR_KEEPOUT_RADIUS, megaSystemPlanetOrbitPosition } from './mega_system_layout';
 import { SystemIdResource } from './system_id_resource';
 import { CombatTelemetryResource, recordServerDamageTelemetry } from './combat_telemetry';
@@ -243,10 +257,12 @@ const DamageSystem = new System({
         Optional(ProjectileComponent), Optional(PlayerDeathComponent),
         TimeResource, UUID, PlatformResource,
         Optional(MultiplayerData), GetEntity, Entities,
-        Optional(SystemIdResource), Optional(CombatTelemetryResource)] as const,
+        Optional(SystemIdResource), Optional(CombatTelemetryResource),
+        Optional(ArenaProtectionStateResource)] as const,
     step(emit, emitNow, { damage, scale = 1, damager, fromExplosion },
         shield, armor, ionization, ionizationColor, isProjectile, playerDeath,
-        time, uuid, platform, multiplayer, entity, entities, systemId, telemetry) {
+        time, uuid, platform, multiplayer, entity, entities, systemId, telemetry,
+        protectionState) {
         // A shot is not replicated: every world derives it from the same fire
         // event and flies its own copy, so the world holding one is the only
         // one that can resolve what happens to it. That is what lets point
@@ -265,12 +281,65 @@ const DamageSystem = new System({
                 ?? parseLoggedShotEntityId(damager)?.source
                 ?? damager;
             const shooterEnt = shooterId ? entities.get(shooterId) : undefined;
+            const shooterIsShip = Boolean(shooterEnt && shooterEnt.components.has(ShipComponent));
             const shooterDead = Boolean(
                 shooterEnt && (
                     shooterEnt.components.has(PlayerDeathComponent)
                     || shooterEnt.components.has(DestructionStartedComponent)
                 ),
             );
+            if (
+                platform === 'node'
+                && protectionState
+                && shooterId
+                && shooterId !== uuid
+                && shooterIsShip
+                && !(fromExplosion && shooterDead)
+            ) {
+                const victimPlayer = entity.components.get(PlayerStateComponent);
+                const victimBot = entity.components.get(ConquestBotComponent);
+                const shooterPlayer = shooterEnt?.components.get(PlayerStateComponent);
+                const shooterBot = shooterEnt?.components.get(ConquestBotComponent);
+                const arenaCombat = isArenaMode(victimPlayer)
+                    || isArenaMode(shooterPlayer)
+                    || Boolean(victimBot)
+                    || Boolean(shooterBot);
+                if (arenaCombat) {
+                    const shooterShipId = shooterEnt?.components.get(ShipComponent)?.id;
+                    const shooterTier = estimateHullCombatTier(shooterShipId, shooterBot?.tier);
+                    const victimWasProtected = isShipProtectedByEntity(
+                        protectionState,
+                        entity,
+                        uuid,
+                        time.time,
+                    );
+                    // First-Shot Rule: attacking another ship drops attacker's own protection.
+                    breakArenaProtection(protectionState, shooterId);
+                    // Tier 2+ cannot harm spawn-protected ships until they shoot first.
+                    if (isBlockedByArenaProtection(shooterTier, victimWasProtected)) {
+                        return;
+                    }
+                    const victimMov = entity.components.get(MovementStateComponent);
+                    if (victimMov && !fromExplosion) {
+                        const outcome = evaluatePortDefenseOnShipAttack(
+                            protectionState,
+                            shooterId,
+                            uuid,
+                            victimMov.position.x,
+                            victimMov.position.y,
+                            victimWasProtected,
+                            time.time,
+                            protectionState.inhabitedPorts,
+                        );
+                        applyPortDefenseResponseToWorld(
+                            protectionState,
+                            outcome,
+                            shooterId,
+                            shooterEnt,
+                        );
+                    }
+                }
+            }
             if (shooterId && shooterId !== uuid && !(fromExplosion && shooterDead)) {
                 entity.components.set(LastAttackerComponent, shooterId);
             }
@@ -921,10 +990,17 @@ function resolvePlayerRespawn(
         entity.components.delete(DisabledComponent);
         entity.components.delete(DestructionStartedComponent);
         entity.components.delete(PlayerDeathComponent);
-        if (isArenaMode(playerState) && playerState?.legalRecords) {
-            for (const key of ['nova:128', '128', 'nova:129', '129']) {
-                if ((playerState.legalRecords[key] ?? 0) < 0) {
-                    playerState.legalRecords[key] = 0;
+        if (isArenaMode(playerState)) {
+            markArenaShipSpawned(
+                world.resources.get(ArenaProtectionStateResource),
+                uuid,
+                time.time,
+            );
+            if (playerState?.legalRecords) {
+                for (const key of ['nova:128', '128', 'nova:129', '129']) {
+                    if ((playerState.legalRecords[key] ?? 0) < 0) {
+                        playerState.legalRecords[key] = 0;
+                    }
                 }
             }
         }

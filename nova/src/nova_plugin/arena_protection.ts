@@ -1,0 +1,286 @@
+import { Emit, Entities, UUID } from 'nova_ecs/arg_types';
+import { EntityMap } from 'nova_ecs/entity_map';
+import { Optional } from 'nova_ecs/optional';
+import { Plugin } from 'nova_ecs/plugin';
+import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
+import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
+import { Query } from 'nova_ecs/query';
+import { System } from 'nova_ecs/system';
+import { SingletonComponent, World } from 'nova_ecs/world';
+import {
+    activePortAggroRemainingMs,
+    ARENA_PORT_DEFENSE_DAMAGE_ARMOR,
+    ARENA_PORT_DEFENSE_DAMAGE_SHIELD,
+    ARENA_PORT_DEFENSE_DISENGAGE_RADIUS,
+    ARENA_PORT_DEFENSE_FIRE_INTERVAL_MS,
+    ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+    ARENA_PORT_DEFENSE_RANGE,
+    ARENA_PORT_WARNING_WINDOW_MS,
+    ArenaProtectionCodec,
+    ArenaProtectionComponent,
+    ArenaProtectionState,
+    ArenaProtectionStateResource,
+    ArenaProtectionStatus,
+    clearArenaShipProtectionTracking,
+    clearPortAggroOnDock,
+    countNonMissionCargoTons,
+    createArenaProtectionState,
+    findInhabitedPortWithinRadius,
+    InhabitedPortRef,
+    isArenaShipProtected,
+} from './arena_protection_component';
+import { BoardingNoticeComponent } from './boarding_notice';
+import { isStellarInhabited } from './conquest_cargo';
+import { ConquestBotComponent, isArenaMode } from './conquest_config';
+import { LastAttackerComponent, PlayerDeathComponent, ZeroArmorEvent } from './damage_events';
+import { DestructionStartedComponent } from './destruction_state';
+import { ArmorComponent, ShieldComponent } from './health_plugin';
+import { LandingStateComponent } from './landing_state';
+import { PlanetComponent } from './planet_plugin';
+import { PlatformResource } from './platform_plugin';
+import { PlayerStateComponent } from './player_state';
+import { isArenaRealmMode, RealmModeResource } from './realm';
+import { ShipComponent } from './ship_component';
+
+export * from './arena_protection_component';
+
+export function collectInhabitedPorts(
+    entities: EntityMap,
+): InhabitedPortRef[] {
+    const ports: InhabitedPortRef[] = [];
+    for (const [, entity] of entities) {
+        const planet = entity.components.get(PlanetComponent);
+        if (!planet || planet.canLand === false || !isStellarInhabited(planet)) {
+            continue;
+        }
+        const mov = entity.components.get(MovementStateComponent);
+        if (!mov) continue;
+        ports.push({
+            id: planet.id,
+            name: planet.name || planet.id,
+            x: mov.position.x,
+            y: mov.position.y,
+        });
+    }
+    return ports;
+}
+
+const ArenaShipsQuery = new Query([
+    UUID,
+    ShipComponent,
+    MovementStateComponent,
+    Optional(PlayerStateComponent),
+    Optional(ConquestBotComponent),
+    Optional(LandingStateComponent),
+    Optional(DestructionStartedComponent),
+    Optional(PlayerDeathComponent),
+] as const, 'ArenaProtectionShips');
+
+const ArenaPlanetsQuery = new Query([
+    PlanetComponent,
+    MovementStateComponent,
+] as const, 'ArenaProtectionPlanets');
+
+const ArenaProtectionTickSystem = new System({
+    name: 'ArenaProtectionTickSystem',
+    args: [
+        SingletonComponent,
+        ArenaShipsQuery,
+        ArenaPlanetsQuery,
+        TimeResource,
+        PlatformResource,
+        Optional(RealmModeResource),
+        ArenaProtectionStateResource,
+        Entities,
+        Emit,
+    ] as const,
+    step(_singleton, ships, planets, time, platform, realmMode, state, entities, emit) {
+        if (platform !== 'node') {
+            return;
+        }
+        const now = time.time;
+        const realmIsArena = isArenaRealmMode(realmMode);
+
+        // Cache inhabited ports once per step so DamageSystem never needs to import PlanetComponent
+        const ports: InhabitedPortRef[] = [];
+        for (let i = 0; i < planets.length; i++) {
+            const [planet, mov] = planets[i]!;
+            if (planet.canLand === false || !isStellarInhabited(planet)) {
+                continue;
+            }
+            ports.push({
+                id: planet.id,
+                name: planet.name || planet.id,
+                x: mov.position.x,
+                y: mov.position.y,
+            });
+        }
+        state.inhabitedPorts = ports;
+
+        // Prune expired warnings and aggro entries for vanished or out-of-range offenders
+        for (const [k, warnedAt] of state.portWarningsByKey) {
+            if (now - warnedAt > ARENA_PORT_WARNING_WINDOW_MS) {
+                state.portWarningsByKey.delete(k);
+            }
+        }
+        for (const [k, entry] of state.portAggroByKey) {
+            if (entry.expiresAt <= now) {
+                state.portAggroByKey.delete(k);
+                continue;
+            }
+            const offender = entities.get(entry.offenderUuid);
+            const mov = offender?.components.get(MovementStateComponent);
+            const dead = !offender
+                || offender.components.has(DestructionStartedComponent)
+                || offender.components.has(PlayerDeathComponent);
+            if (dead || !mov) {
+                state.portAggroByKey.delete(k);
+                continue;
+            }
+            const dist = Math.hypot(mov.position.x - entry.planetX, mov.position.y - entry.planetY);
+            if (dist > ARENA_PORT_DEFENSE_DISENGAGE_RADIUS) {
+                state.portAggroByKey.delete(k);
+                offender.components.set(BoardingNoticeComponent, {
+                    text: `${entry.planetName.toUpperCase()} DEFENSE: Target out of range — standing down.`,
+                });
+                continue;
+            }
+
+            if (
+                dist <= ARENA_PORT_DEFENSE_RANGE
+                && now - entry.lastFiredAt >= ARENA_PORT_DEFENSE_FIRE_INTERVAL_MS
+            ) {
+                entry.lastFiredAt = now;
+                const nextSeq = (state.portBeamSeqByUuid.get(entry.offenderUuid) ?? 0) + 1;
+                state.portBeamSeqByUuid.set(entry.offenderUuid, nextSeq);
+
+                const shield = offender.components.get(ShieldComponent);
+                const armor = offender.components.get(ArmorComponent);
+                let remaining = 0;
+                if (shield && shield.current > 0) {
+                    const prev = shield.current;
+                    shield.current = Math.max(0, shield.current - ARENA_PORT_DEFENSE_DAMAGE_SHIELD);
+                    const overflow = Math.max(0, ARENA_PORT_DEFENSE_DAMAGE_SHIELD - prev);
+                    remaining = overflow > 0 ? overflow / ARENA_PORT_DEFENSE_DAMAGE_SHIELD : 0;
+                } else {
+                    remaining = 1;
+                }
+                if (armor && remaining > 0) {
+                    armor.current = Math.max(0, armor.current - ARENA_PORT_DEFENSE_DAMAGE_ARMOR * remaining);
+                    if (armor.current === 0) {
+                        offender.components.set(LastAttackerComponent, `port:${entry.planetId}`);
+                        emit(ZeroArmorEvent, time, [entry.offenderUuid]);
+                    }
+                }
+                const prevStatus = offender.components.get(ArenaProtectionComponent);
+                offender.components.set(ArenaProtectionComponent, {
+                    spawnProtected: prevStatus?.spawnProtected ?? false,
+                    safeOrbit: prevStatus?.safeOrbit ?? false,
+                    portAggroSec: Math.ceil((entry.expiresAt - now) / 1_000),
+                    portBeamPx: entry.planetX,
+                    portBeamPy: entry.planetY,
+                    portBeamEmp: false,
+                    portBeamSeq: nextSeq,
+                });
+            }
+        }
+
+        // Track active ship protection & safe-orbit status (dirty-checked!)
+        const activeUuids = new Set<string>();
+        for (let i = 0; i < ships.length; i++) {
+            const [uuid, ship, mov, playerState, bot, landing] = ships[i]!;
+            const isArenaShip = realmIsArena || isArenaMode(playerState) || Boolean(bot);
+            if (!isArenaShip) {
+                continue;
+            }
+            activeUuids.add(uuid);
+            if (!state.spawnedAtByUuid.has(uuid)) {
+                state.spawnedAtByUuid.set(uuid, now);
+            }
+
+            if (landing && landing.phase === 'descending') {
+                const prevDocked = state.lastDockedPlanetByUuid.get(uuid);
+                if (prevDocked !== landing.planetId) {
+                    state.lastDockedPlanetByUuid.set(uuid, landing.planetId);
+                    clearPortAggroOnDock(state, uuid, landing.planetId);
+                }
+            }
+
+            const kills = playerState ? (playerState.kills ?? 0) : 0;
+            const cargoTons = playerState
+                ? countNonMissionCargoTons(playerState)
+                : (bot?.carriedCargo?.reduce((sum: number, c: { tons: number }) => sum + Math.max(0, c.tons), 0) ?? 0);
+            const spawnProtected = isArenaShipProtected(
+                state,
+                uuid,
+                ship.id,
+                kills,
+                cargoTons,
+                now,
+                bot?.tier,
+            );
+            const safeOrbit = Boolean(
+                findInhabitedPortWithinRadius(
+                    ports,
+                    mov.position.x,
+                    mov.position.y,
+                    ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+                ),
+            );
+            const aggroMs = activePortAggroRemainingMs(state, uuid, now);
+            const portAggroSec = aggroMs > 0 ? Math.ceil(aggroMs / 1_000) : undefined;
+
+            const ent = entities.get(uuid);
+            if (!ent) continue;
+            const prev = ent.components.get(ArenaProtectionComponent);
+            const unchanged = prev
+                && prev.spawnProtected === spawnProtected
+                && prev.safeOrbit === safeOrbit
+                && prev.portAggroSec === portAggroSec;
+            if (!unchanged) {
+                const next: ArenaProtectionStatus = {
+                    spawnProtected,
+                    safeOrbit,
+                    ...(portAggroSec !== undefined ? { portAggroSec } : {}),
+                    ...(prev?.portBeamSeq !== undefined ? {
+                        portBeamPx: prev.portBeamPx,
+                        portBeamPy: prev.portBeamPy,
+                        portBeamEmp: prev.portBeamEmp,
+                        portBeamSeq: prev.portBeamSeq,
+                    } : {}),
+                };
+                ent.components.set(ArenaProtectionComponent, next);
+            }
+        }
+
+        for (const uuid of state.spawnedAtByUuid.keys()) {
+            if (!activeUuids.has(uuid)) {
+                clearArenaShipProtectionTracking(state, uuid);
+            }
+        }
+    },
+});
+
+export function maybeGetArenaProtectionState(
+    world: World | undefined,
+): ArenaProtectionState | undefined {
+    return world?.resources.get(ArenaProtectionStateResource);
+}
+
+export const ArenaProtectionPlugin: Plugin = {
+    name: 'ArenaProtectionPlugin',
+    build(world) {
+        const deltaMaker = world.resources.get(DeltaResource);
+        deltaMaker?.addComponent(ArenaProtectionComponent, {
+            componentType: ArenaProtectionCodec,
+        });
+        world.addComponent(ArenaProtectionComponent);
+        world.resources.set(ArenaProtectionStateResource, createArenaProtectionState());
+        world.addSystem(ArenaProtectionTickSystem);
+    },
+    remove(world) {
+        world.removeSystem(ArenaProtectionTickSystem);
+        world.resources.delete(ArenaProtectionStateResource);
+    },
+};
