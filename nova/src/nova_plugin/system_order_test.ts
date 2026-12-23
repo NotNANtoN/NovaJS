@@ -1,51 +1,7 @@
 import 'jasmine';
-import { MockGameData } from 'novadatainterface/MockGameData';
-import { getDefaultSystemData } from 'novadatainterface/SystemData';
 import { findOrderCycles, predecessors } from 'nova_ecs/ambiguities';
-import { makeBrowserSystem } from './make_browser_system';
-import { makeSystem } from './make_system';
-import { PlatformResource } from './platform_plugin';
-import { createInitialPlayerState, PlayerStorePort } from './player_state';
-
-function makeTestGameData(): MockGameData {
-    const gameData = new MockGameData();
-    gameData.data.System.map.set('nova:130', {
-        ...getDefaultSystemData(),
-        id: 'nova:130',
-        planets: [],
-        links: [],
-    });
-    return gameData;
-}
-
-function makeStubPlayerStore(): PlayerStorePort {
-    return {
-        ready: Promise.resolve(),
-        getTokenForPeer: () => 'test-token',
-        get: async () => undefined,
-        getOrCreate: async () => createInitialPlayerState(),
-        save: async () => undefined,
-        bindPeer: () => {},
-        flush: async () => undefined,
-        getSnapshots: async () => [],
-        snapshot: async () => {
-            throw new Error('not used in ordering test');
-        },
-        archiveSnapshot: async () => {
-            throw new Error('not used in ordering test');
-        },
-        restoreSnapshot: async () => undefined,
-    };
-}
-
-function buildWorld(platform: 'node' | 'browser') {
-    const gameData = makeTestGameData();
-    const world = platform === 'node'
-        ? makeSystem('nova:130', gameData, makeStubPlayerStore())
-        : makeBrowserSystem('nova:130', gameData);
-    world.resources.set(PlatformResource, platform);
-    return world;
-}
+import { System } from 'nova_ecs/system';
+import { buildTestSystemWorld } from './system_test_utils';
 
 /**
  * Load-bearing system orderings must be enforced by declared constraint-graph
@@ -101,7 +57,7 @@ const SERVER_REQUIRED_ORDERINGS: ReadonlyArray<readonly [before: string, after: 
 describe('gameplay plugin system ordering', () => {
     for (const platform of ['node', 'browser'] as const) {
         it(`is acyclic on the ${platform} platform`, () => {
-            const world = buildWorld(platform);
+            const world = buildTestSystemWorld(platform);
             const cycles = findOrderCycles(world.registeredSortables);
             expect(cycles.map(c => c.map(s => s.name).join(' -> ')))
                 .withContext(`${platform} ordering graph contains cycle(s)`)
@@ -110,17 +66,27 @@ describe('gameplay plugin system ordering', () => {
         });
 
         it(`registers only named sortables on the ${platform} platform`, () => {
-            const world = buildWorld(platform);
+            const world = buildTestSystemWorld(platform);
             const registered = world.registeredSortables;
             expect(registered.length).toBeGreaterThan(100);
             expect(registered.filter(s => s.name === undefined)).toEqual([]);
         });
 
         it(`enforces load-bearing orderings by declared edges on the ${platform} platform`, () => {
-            const world = buildWorld(platform);
+            const world = buildTestSystemWorld(platform);
             const registered = world.registeredSortables;
+            const systems = registered.filter((s): s is System => s instanceof System);
             const names = world.systemNames;
-            const byName = new Map(registered.map(s => [s.name, s]));
+            const byName = new Map<string, System>();
+            const duplicates: string[] = [];
+            for (const sys of systems) {
+                if (byName.has(sys.name)) {
+                    duplicates.push(sys.name);
+                } else {
+                    byName.set(sys.name, sys);
+                }
+            }
+            expect(duplicates).withContext(`${platform} duplicate system names`).toEqual([]);
             const preds = predecessors(registered);
             const required = platform === 'node'
                 ? [...SHARED_REQUIRED_ORDERINGS, ...SERVER_REQUIRED_ORDERINGS]

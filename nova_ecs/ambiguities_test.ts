@@ -105,6 +105,40 @@ describe('accessSetOf', () => {
         expect([...first.components].map(c => c.name).sort()).toEqual(['A', 'B']);
     });
 
+    it('preserves GetEntity and world-reaching reach inside FirstAvailable', () => {
+        const direct = accessSetOf([FirstAvailable([GetEntity, A])]);
+        expect(direct.allComponents).toBeTrue();
+        expect(direct.components.has(A)).toBeTrue();
+        expect(direct.everything).toBeFalse();
+
+        const nested = accessSetOf([FirstAvailable([Optional(GetEntity), A])]);
+        expect(nested.allComponents).toBeTrue();
+        expect(nested.components.has(A)).toBeTrue();
+        expect(nested.everything).toBeFalse();
+
+        const worldReach = accessSetOf([FirstAvailable([Entities, A])]);
+        expect(worldReach.everything).toBeTrue();
+        expect(worldReach.components.has(A)).toBeTrue();
+    });
+
+    it('treats EmitNow as world-reaching and never marks Emit or EmitNow read-only', () => {
+        const emitOnly = accessSetOf([Emit], {
+            readOnlyResources: new Set([Emit]),
+        });
+        expect(emitOnly.everything).toBeFalse();
+        expect(emitOnly.resources.has(Emit)).toBeTrue();
+        expect(emitOnly.readResources.size).toBe(0);
+
+        const emitNow = accessSetOf([EmitNow], {
+            readOnlyResources: new Set([EmitNow]),
+        });
+        expect(emitNow.everything).toBeTrue();
+        expect(emitNow.resources.has(EmitNow)).toBeTrue();
+        expect(emitNow.readResources.size).toBe(0);
+
+        expect(sharedAccess(accessSetOf([EmitNow]), accessSetOf([A]))).toEqual(['*']);
+    });
+
     it('treats ProvideArg conservatively because it holds GetEntity', () => {
         const provided = ProvideArg({
             provided: A,
@@ -187,6 +221,26 @@ describe('order graph helpers', () => {
         expect(cycles[0]!.map(s => s.name)).toEqual(['m1', 'm2', 'm3', 'm1']);
     });
 
+    it('keeps distinct unnamed and same-named marker cycles separate', () => {
+        const u1 = new Marker();
+        const u2 = new Marker({ after: [u1] });
+        const u3 = new Marker({ after: [u2], before: [u1] });
+        const u4 = new Marker();
+        const u5 = new Marker({ after: [u4] });
+        const u6 = new Marker({ after: [u5], before: [u4] });
+        const unnamedCycles = findOrderCycles([u1, u2, u3, u4, u5, u6]);
+        expect(unnamedCycles.length).toBe(2);
+
+        const s1 = new Marker({ name: 'dup' });
+        const s2 = new Marker({ name: 'dup', after: [s1] });
+        const s3 = new Marker({ name: 'dup', after: [s2], before: [s1] });
+        const s4 = new Marker({ name: 'dup' });
+        const s5 = new Marker({ name: 'dup', after: [s4] });
+        const s6 = new Marker({ name: 'dup', after: [s5], before: [s4] });
+        const sameNameCycles = findOrderCycles([s1, s2, s3, s4, s5, s6]);
+        expect(sameNameCycles.length).toBe(2);
+    });
+
     it('detects a self-contained cycle in systems registered on a World', () => {
         const a = system('a', [A]);
         const b = system('b', [A], { after: [a] });
@@ -207,6 +261,8 @@ describe('findAmbiguities', () => {
         const b = system('b', [A, B]);
         const c = system('c', [C]);
         expect(pairNames([c, b, a])).toEqual(['a<->b']);
+        // Duplicate sortable entries must not produce duplicate or self pairs.
+        expect(pairNames([a, a, b, b, c])).toEqual(['a<->b']);
     });
 
     it('does not report SingletonComponent-only overlap', () => {

@@ -36,8 +36,9 @@ import { SingletonComponent, World } from "./world";
  * - `GetEntity` reaches all components on the entity (`allComponents = true`),
  *   and `Entities` / `RunQuery` / `GetWorld` / raw `GetArg` reach arbitrary
  *   world state (`everything = true`). None of these can be marked read-only.
- * - `Emit` and `EmitNow` mutate the FIFO event queue, so they are never
- *   treated as read-only.
+ * - `Emit` mutates the FIFO event queue, and `EmitNow` synchronously invokes
+ *   `world.runEvent` on arbitrary handlers/entities, so `Emit` is never
+ *   treated as read-only and `EmitNow` is treated as `everything = true`.
  */
 
 export interface AccessSet {
@@ -96,8 +97,6 @@ export function accessSetOf(
     const resources = new Set<Resource<any>>();
     const readComponents = new Set<Component<any>>();
     const readResources = new Set<Resource<any>>();
-    const writableComponents = new Set<Component<any>>();
-    const writableResources = new Set<Resource<any>>();
     const declaredReadComponents = options?.readOnlyComponents;
     const declaredReadResources = options?.readOnlyResources;
 
@@ -111,26 +110,25 @@ export function accessSetOf(
         components.add(component);
         if (declaredReadComponents?.has(component)) {
             readComponents.add(component);
-        } else {
-            writableComponents.add(component);
         }
     };
 
     const recordResource = (resource: Resource<any>) => {
         resources.add(resource);
-        if (resource === Entities || resource === RunQuery || resource === GetWorld) {
+        if (
+            resource === Entities
+            || resource === RunQuery
+            || resource === GetWorld
+            || resource === EmitNow
+        ) {
             everything = true;
-            writableResources.add(resource);
             return;
         }
-        if (resource === Emit || resource === EmitNow) {
-            writableResources.add(resource);
+        if (resource === Emit) {
             return;
         }
         if (declaredReadResources?.has(resource)) {
             readResources.add(resource);
-        } else {
-            writableResources.add(resource);
         }
     };
 
@@ -147,17 +145,10 @@ export function accessSetOf(
             const modifier = arg as UnknownArgModifier;
             if (modifier.optionalValue !== undefined) {
                 visit(modifier.optionalValue);
-            } else if (
-                modifier.modifierComponents != null
-                && modifier.modifierResources != null
-            ) {
-                for (const component of modifier.modifierComponents) {
-                    recordComponent(component);
-                }
-                for (const resource of modifier.modifierResources) {
-                    recordResource(resource);
-                }
             } else {
+                // Always recurse into query.args so modifiers that compose
+                // Optional(GetEntity) / Optional(Entities) (e.g. FirstAvailable)
+                // cannot mask world- or entity-wide reach behind merged sets.
                 for (const nested of modifier.query.args) {
                     visit(nested);
                 }
@@ -172,13 +163,6 @@ export function accessSetOf(
 
     for (const arg of args) {
         visit(arg);
-    }
-
-    for (const component of writableComponents) {
-        readComponents.delete(component);
-    }
-    for (const resource of writableResources) {
-        readResources.delete(resource);
     }
 
     return {
@@ -319,16 +303,37 @@ export function predecessors(
 }
 
 /**
- * Detects directed cycles among `sortables` using DFS coloring.
- * Returns each discovered cycle as a closed list `[a, b, ..., a]`.
+ * Detects directed cycles among `sortables` using 3-color DFS.
+ * Finds back-edge cycles (guaranteed to return at least one cycle whenever
+ * the graph is cyclic, though not necessarily every elementary cycle).
+ * Returns each discovered cycle as a closed list `[a, b, ..., a]`,
+ * deduplicated by object identity and canonical rotation.
  */
 export function findOrderCycles(sortables: readonly Sortable[]): Sortable[][] {
-    const { outgoing } = buildOrderGraph(sortables);
+    const uniqueSortables = [...new Set(sortables)];
+    const { outgoing } = buildOrderGraph(uniqueSortables);
+    const ids = new Map<Sortable, number>();
+    uniqueSortables.forEach((sortable, index) => ids.set(sortable, index));
     // 0 = unvisited, 1 = visiting (on stack), 2 = done
     const state = new Map<Sortable, number>();
     const stack: Sortable[] = [];
     const cycles: Sortable[][] = [];
     const seenKeys = new Set<string>();
+
+    const canonicalCycleKey = (loop: readonly Sortable[]): string => {
+        const loopIds = loop.map(s => ids.get(s)!);
+        let minPos = 0;
+        for (let i = 1; i < loopIds.length; i++) {
+            if (loopIds[i]! < loopIds[minPos]!) {
+                minPos = i;
+            }
+        }
+        const rotated = [
+            ...loopIds.slice(minPos),
+            ...loopIds.slice(0, minPos),
+        ];
+        return rotated.join('->');
+    };
 
     const dfs = (node: Sortable) => {
         state.set(node, 1);
@@ -338,11 +343,11 @@ export function findOrderCycles(sortables: readonly Sortable[]): Sortable[][] {
             if (nextState === 1) {
                 const startIndex = stack.indexOf(next);
                 if (startIndex >= 0) {
-                    const cycle = [...stack.slice(startIndex), next];
-                    const key = cycle.map(s => s.name ?? '<unnamed>').join('->');
+                    const loop = stack.slice(startIndex);
+                    const key = canonicalCycleKey(loop);
                     if (!seenKeys.has(key)) {
                         seenKeys.add(key);
-                        cycles.push(cycle);
+                        cycles.push([...loop, next]);
                     }
                 }
             } else if (nextState === 0) {
@@ -353,7 +358,7 @@ export function findOrderCycles(sortables: readonly Sortable[]): Sortable[][] {
         state.set(node, 2);
     };
 
-    for (const node of sortables) {
+    for (const node of uniqueSortables) {
         if ((state.get(node) ?? 0) === 0) {
             dfs(node);
         }
@@ -384,8 +389,9 @@ export function findAmbiguities(
     sortables: readonly Sortable[],
     options?: FindAmbiguitiesOptions,
 ): Ambiguity[] {
-    const systems = sortables.filter((s): s is System => s instanceof System);
-    const reach = successors(sortables);
+    const uniqueSortables = [...new Set(sortables)];
+    const systems = uniqueSortables.filter((s): s is System => s instanceof System);
+    const reach = successors(uniqueSortables);
     const access = new Map(
         systems.map(s => {
             const sysOptions = options?.readOnly?.get(s) ?? options?.readOnly?.get(s.name);
