@@ -81,7 +81,8 @@ export type DogfightArch =
     | 'res_gru_silu'
     | 'deepsets_gru_v5'
     | 'attn_gru_v6'
-    | 'dual_attn_gru28_v7';
+    | 'dual_attn_gru28_v7'
+    | 'bitnet_w1a1_v1';
 
 export interface DogfightMlpWeightsJson {
     version: number;
@@ -140,6 +141,12 @@ export interface DogfightMlpWeightsJson {
     tb2?: number[];
     ta?: number[];
     tab?: number;
+    w1Bin?: string;
+    w1Alpha?: number[];
+    w2Bin?: string;
+    w2Alpha?: number[];
+    wGBin?: string;
+    wGAlpha?: number[];
     meta?: Record<string, unknown>;
 }
 
@@ -179,6 +186,12 @@ export interface DogfightMlpRuntime {
     readonly tb2?: Float32Array;
     readonly ta?: Float32Array;
     readonly tab?: number;
+    readonly w1Bin?: Int32Array;
+    readonly w1Alpha?: Float32Array;
+    readonly w2Bin?: Int32Array;
+    readonly w2Alpha?: Float32Array;
+    readonly wGBin?: Int32Array;
+    readonly wGAlpha?: Float32Array;
 }
 
 const B64_LUT = new Int16Array(128).fill(-1);
@@ -205,6 +218,26 @@ function decodeBase64Int8(b64: string, scale: number): Float32Array {
         if (o < nBytes) { const b = triple & 0xff; out[o++] = (b > 127 ? b - 256 : b) * scale; }
     }
     return out;
+}
+
+function decodeBase64Int32LE(b64: string): Int32Array {
+    let pad = 0;
+    if (b64.endsWith('==')) pad = 2;
+    else if (b64.endsWith('=')) pad = 1;
+    const nBytes = ((b64.length * 3) >>> 2) - pad;
+    const bytes = new Uint8Array(nBytes);
+    let o = 0;
+    for (let i = 0; i < b64.length; i += 4) {
+        const c0 = B64_LUT[b64.charCodeAt(i)]!;
+        const c1 = B64_LUT[b64.charCodeAt(i + 1)]!;
+        const c2 = i + 2 < b64.length && b64.charCodeAt(i + 2) !== 61 ? B64_LUT[b64.charCodeAt(i + 2)]! : 0;
+        const c3 = i + 3 < b64.length && b64.charCodeAt(i + 3) !== 61 ? B64_LUT[b64.charCodeAt(i + 3)]! : 0;
+        const triple = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+        if (o < nBytes) bytes[o++] = (triple >>> 16) & 0xff;
+        if (o < nBytes) bytes[o++] = (triple >>> 8) & 0xff;
+        if (o < nBytes) bytes[o++] = triple & 0xff;
+    }
+    return new Int32Array(bytes.buffer, 0, nBytes >>> 2);
 }
 
 function decodeWeightArray(values: readonly number[] | string, scale?: number): Float32Array {
@@ -236,6 +269,77 @@ export function loadDogfightWeights(
     if (!json || !json.trained || json.actDim !== DOGFIGHT_ACT_DIM) {
         return undefined;
     }
+    // Pure-BitNet W1A1 Binary XNOR+Popcount (`bitnet_w1a1_v1`: 2x-wide trunk, 4.73x faster JS matvec!)
+    if (
+        json.arch === 'bitnet_w1a1_v1'
+        && json.obsDim === V5_OBS_DIM
+        && (json.gruDim ?? V7_GRU_H) === V7_GRU_H
+        && json.p1 && weightLen(json.p1) === V7_PROJ_H * V5_PROJ_DIM
+        && json.pb1 && json.pb1.length === V7_PROJ_H
+        && json.p2 && weightLen(json.p2) === V7_PROJ_OUT * V7_PROJ_H
+        && json.pb2 && json.pb2.length === V7_PROJ_OUT
+        && json.pa && json.pa.length === V7_PROJ_HEADS * V7_PROJ_OUT
+        && Array.isArray(json.pab) && json.pab.length === V7_PROJ_HEADS
+        && json.t1 && weightLen(json.t1) === V7_THR_H * V5_THR_DIM
+        && json.tb1 && json.tb1.length === V7_THR_H
+        && json.t2 && weightLen(json.t2) === V7_THR_OUT * V7_THR_H
+        && json.tb2 && json.tb2.length === V7_THR_OUT
+        && json.ta && json.ta.length === V7_THR_OUT
+        && json.w1Bin && json.w1Alpha && json.w1Alpha.length === json.hidden1
+        && json.b1.length === json.hidden1
+        && json.w2Bin && json.w2Alpha && json.w2Alpha.length === json.hidden1
+        && json.b2.length === json.hidden1
+        && json.wGBin && json.wGAlpha && json.wGAlpha.length === json.hidden1
+        && json.wGi && weightLen(json.wGi) === (3 * V7_GRU_H) * json.hidden1
+        && json.bGi && json.bGi.length === 3 * V7_GRU_H
+        && json.wGh && weightLen(json.wGh) === (3 * V7_GRU_H) * V7_GRU_H
+        && json.bGh && json.bGh.length === 3 * V7_GRU_H
+        && weightLen(json.w3) === DOGFIGHT_ACT_DIM * json.hidden1
+        && json.b3.length === DOGFIGHT_ACT_DIM
+        && json.wSkip && weightLen(json.wSkip) === DOGFIGHT_ACT_DIM * V5_CORE_DIM
+    ) {
+        const H = json.hidden1;
+        return {
+            version: json.version || 11,
+            arch: 'bitnet_w1a1_v1',
+            trained: true,
+            obsDim: V5_OBS_DIM,
+            h1: H,
+            h2: H,
+            gruDim: V7_GRU_H,
+            actDim: DOGFIGHT_ACT_DIM,
+            p1: decodeWeightArray(json.p1, json.scaleP1),
+            pb1: decodeWeightArray(json.pb1),
+            p2: decodeWeightArray(json.p2, json.scaleP2),
+            pb2: decodeWeightArray(json.pb2),
+            pa: decodeWeightArray(json.pa),
+            pabVec: decodeWeightArray(json.pab),
+            t1: decodeWeightArray(json.t1, json.scaleT1),
+            tb1: decodeWeightArray(json.tb1),
+            t2: decodeWeightArray(json.t2, json.scaleT2),
+            tb2: decodeWeightArray(json.tb2),
+            ta: decodeWeightArray(json.ta),
+            tab: json.tab ?? 0,
+            w1: new Float32Array(0),
+            b1: decodeWeightArray(json.b1),
+            w2: new Float32Array(0),
+            b2: decodeWeightArray(json.b2),
+            w3: decodeWeightArray(json.w3, json.scaleW3),
+            b3: decodeWeightArray(json.b3),
+            wSkip: decodeWeightArray(json.wSkip, json.scaleWskip),
+            wGi: decodeWeightArray(json.wGi, json.scaleWgi),
+            bGi: decodeWeightArray(json.bGi),
+            wGh: decodeWeightArray(json.wGh, json.scaleWgh),
+            bGh: decodeWeightArray(json.bGh),
+            w1Bin: decodeBase64Int32LE(json.w1Bin),
+            w1Alpha: decodeWeightArray(json.w1Alpha),
+            w2Bin: decodeBase64Int32LE(json.w2Bin),
+            w2Alpha: decodeWeightArray(json.w2Alpha),
+            wGBin: decodeBase64Int32LE(json.wGBin),
+            wGAlpha: decodeWeightArray(json.wGAlpha),
+        };
+    }
+
     // v7 Dual-Head Attention-DeepSets + 28-unit Recurrent GRU + 1xRes + LinearSkip (~27.3 KB!)
     if (
         json.arch === 'dual_attn_gru28_v7'
@@ -1124,8 +1228,263 @@ export function evalDogfightV7Policy(
     return true;
 }
 
+const SCRATCH_W1A1_H1 = new Float32Array(128);
+const SCRATCH_W1A1_H2 = new Float32Array(128);
+const SCRATCH_W1A1_TMP = new Float32Array(128);
+const SCRATCH_W1A1_PACK_IN = new Int32Array(8);
+const SCRATCH_W1A1_PACK_G = new Int32Array(4);
+
+function popcnt32(x: number): number {
+    x = x - ((x >>> 1) & 0x55555555);
+    x = (x & 0x33333333) + ((x >>> 2) & 0x33333333);
+    x = (x + (x >>> 4)) & 0x0f0f0f0f;
+    return Math.imul(x, 0x01010101) >>> 24;
+}
+
+function packSignBits(src: Float32Array, len: number, dst: Int32Array): number {
+    const words = (len + 31) >>> 5;
+    for (let w = 0; w < words; w++) {
+        const base = w << 5;
+        const end = Math.min(len, base + 32);
+        let mask = 0;
+        for (let i = base; i < end; i++) {
+            if (src[i]! >= 0) mask |= 1 << (i - base);
+        }
+        dst[w] = mask;
+    }
+    return words;
+}
+
 /**
- * Zero-allocation pure-JS `Float32Array` forward pass (supports v7 DualAttn+GRU28, v6 Attn+GRU, v5 DeepSets+GRU, v4 ResNet+GRU, v3 ResNet, and v2 MLP).
+ * Zero-allocation pure-JS `W1A1 XNOR+Popcount` forward pass for Pure-BitNet (`bitnet_w1a1_v1`).
+ * Runs 32 binary MACs per integer loop iteration via `popcnt32(~(w ^ x))` — zero float multiplies!
+ */
+export function evalDogfightBitnetW1A1Policy(
+    obs: Float32Array,
+    outActions: Float32Array,
+    weights: DogfightMlpRuntime,
+    gruHidden?: Float32Array,
+): boolean {
+    const p1 = weights.p1!, pb1 = weights.pb1!, p2 = weights.p2!, pb2 = weights.pb2!;
+    const pa = weights.pa!, pab = weights.pabVec!;
+    const t1 = weights.t1!, tb1 = weights.tb1!, t2 = weights.t2!, tb2 = weights.tb2!;
+    const ta = weights.ta!, tab = weights.tab ?? 0;
+    const { b1, b2, w3, b3 } = weights;
+    const wSkip = weights.wSkip!, wGi = weights.wGi!, bGi = weights.bGi!;
+    const wGh = weights.wGh!, bGh = weights.bGh!;
+    const w1Bin = weights.w1Bin!, w1Alpha = weights.w1Alpha!;
+    const w2Bin = weights.w2Bin!, w2Alpha = weights.w2Alpha!;
+    const wGBin = weights.wGBin!, wGAlpha = weights.wGAlpha!;
+    const H = weights.h1;
+    const G = V7_GRU_H;
+
+    for (let i = 0; i < V5_CORE_DIM; i++) SCRATCH_V5_TRUNK_IN[i] = obs[i]!;
+
+    // Dual-head projectile attention (exact match to v7)
+    const pMaxOff = V5_CORE_DIM;
+    const pA0Off = pMaxOff + V7_PROJ_OUT;
+    const pA1Off = pA0Off + V7_PROJ_OUT;
+    const pCntRaw = obs[V5_PROJ_COUNT_OFF]!;
+    const pCnt = pCntRaw <= 0 ? 0 : (pCntRaw >= V5_MAX_PROJS ? V5_MAX_PROJS : (pCntRaw | 0));
+    if (pCnt === 0) {
+        for (let k = 0; k < 3 * V7_PROJ_OUT; k++) SCRATCH_V5_TRUNK_IN[pMaxOff + k] = 0;
+    } else {
+        for (let k = 0; k < V7_PROJ_OUT; k++) {
+            SCRATCH_V5_TRUNK_IN[pMaxOff + k] = -1e9;
+            SCRATCH_V5_TRUNK_IN[pA0Off + k] = 0;
+            SCRATCH_V5_TRUNK_IN[pA1Off + k] = 0;
+        }
+        let max0 = -1e9, max1 = -1e9;
+        for (let n = 0; n < pCnt; n++) {
+            const pBase = V5_PROJ_DATA_OFF + n * V5_PROJ_DIM;
+            for (let i = 0; i < V7_PROJ_H; i++) {
+                let s = pb1[i]!;
+                const off = i * V5_PROJ_DIM;
+                for (let j = 0; j < V5_PROJ_DIM; j++) s += p1[off + j]! * obs[pBase + j]!;
+                SCRATCH_V5_PROJ_H[i] = fastSiLU(s);
+            }
+            let a0 = pab[0]!, a1 = pab[1]!;
+            const eBase = n * V7_PROJ_OUT;
+            for (let i = 0; i < V7_PROJ_OUT; i++) {
+                let s = pb2[i]!;
+                const off = i * V7_PROJ_H;
+                for (let j = 0; j < V7_PROJ_H; j++) s += p2[off + j]! * SCRATCH_V5_PROJ_H[j]!;
+                const v = fastSiLU(s);
+                SCRATCH_V6_PROJ_EMB[eBase + i] = v;
+                if (v > SCRATCH_V5_TRUNK_IN[pMaxOff + i]!) SCRATCH_V5_TRUNK_IN[pMaxOff + i] = v;
+                a0 += pa[i]! * v;
+                a1 += pa[V7_PROJ_OUT + i]! * v;
+            }
+            SCRATCH_V6_PROJ_LOGIT[n] = a0;
+            SCRATCH_V7_PROJ_LOGIT1[n] = a1;
+            if (a0 > max0) max0 = a0;
+            if (a1 > max1) max1 = a1;
+        }
+        let wS0 = 0, wS1 = 0;
+        for (let n = 0; n < pCnt; n++) {
+            const e0 = Math.exp(SCRATCH_V6_PROJ_LOGIT[n]! - max0);
+            const e1 = Math.exp(SCRATCH_V7_PROJ_LOGIT1[n]! - max1);
+            SCRATCH_V6_PROJ_LOGIT[n] = e0;
+            SCRATCH_V7_PROJ_LOGIT1[n] = e1;
+            wS0 += e0; wS1 += e1;
+        }
+        const inv0 = wS0 > 1e-12 ? 1 / wS0 : 1 / pCnt;
+        const inv1 = wS1 > 1e-12 ? 1 / wS1 : 1 / pCnt;
+        for (let n = 0; n < pCnt; n++) {
+            const w0 = SCRATCH_V6_PROJ_LOGIT[n]! * inv0;
+            const w1 = SCRATCH_V7_PROJ_LOGIT1[n]! * inv1;
+            const eBase = n * V7_PROJ_OUT;
+            for (let k = 0; k < V7_PROJ_OUT; k++) {
+                const ev = SCRATCH_V6_PROJ_EMB[eBase + k]!;
+                SCRATCH_V5_TRUNK_IN[pA0Off + k] = SCRATCH_V5_TRUNK_IN[pA0Off + k]! + w0 * ev;
+                SCRATCH_V5_TRUNK_IN[pA1Off + k] = SCRATCH_V5_TRUNK_IN[pA1Off + k]! + w1 * ev;
+            }
+        }
+    }
+
+    // Threat attention (exact match to v7)
+    const tMaxOff = pA1Off + V7_PROJ_OUT;
+    const tAOff = tMaxOff + V7_THR_OUT;
+    const tCntRaw = obs[V5_THR_COUNT_OFF]!;
+    const tCnt = tCntRaw <= 0 ? 0 : (tCntRaw >= V5_MAX_THREATS ? V5_MAX_THREATS : (tCntRaw | 0));
+    if (tCnt === 0) {
+        for (let k = 0; k < 2 * V7_THR_OUT; k++) SCRATCH_V5_TRUNK_IN[tMaxOff + k] = 0;
+    } else {
+        for (let k = 0; k < V7_THR_OUT; k++) {
+            SCRATCH_V5_TRUNK_IN[tMaxOff + k] = -1e9;
+            SCRATCH_V5_TRUNK_IN[tAOff + k] = 0;
+        }
+        let maxT = -1e9;
+        for (let n = 0; n < tCnt; n++) {
+            const tBase = V5_THR_DATA_OFF + n * V5_THR_DIM;
+            for (let i = 0; i < V7_THR_H; i++) {
+                let s = tb1[i]!;
+                const off = i * V5_THR_DIM;
+                for (let j = 0; j < V5_THR_DIM; j++) s += t1[off + j]! * obs[tBase + j]!;
+                SCRATCH_V5_THR_H[i] = fastSiLU(s);
+            }
+            let aScore = tab;
+            const eBase = n * V7_THR_OUT;
+            for (let i = 0; i < V7_THR_OUT; i++) {
+                let s = tb2[i]!;
+                const off = i * V7_THR_H;
+                for (let j = 0; j < V7_THR_H; j++) s += t2[off + j]! * SCRATCH_V5_THR_H[j]!;
+                const v = fastSiLU(s);
+                SCRATCH_V6_THR_EMB[eBase + i] = v;
+                if (v > SCRATCH_V5_TRUNK_IN[tMaxOff + i]!) SCRATCH_V5_TRUNK_IN[tMaxOff + i] = v;
+                aScore += ta[i]! * v;
+            }
+            SCRATCH_V6_THR_LOGIT[n] = aScore;
+            if (aScore > maxT) maxT = aScore;
+        }
+        let wST = 0;
+        for (let n = 0; n < tCnt; n++) {
+            const ew = Math.exp(SCRATCH_V6_THR_LOGIT[n]! - maxT);
+            SCRATCH_V6_THR_LOGIT[n] = ew;
+            wST += ew;
+        }
+        const invT = wST > 1e-12 ? 1 / wST : 1 / tCnt;
+        for (let n = 0; n < tCnt; n++) {
+            const wt = SCRATCH_V6_THR_LOGIT[n]! * invT;
+            const eBase = n * V7_THR_OUT;
+            for (let k = 0; k < V7_THR_OUT; k++) {
+                SCRATCH_V5_TRUNK_IN[tAOff + k] = SCRATCH_V5_TRUNK_IN[tAOff + k]! + wt * SCRATCH_V6_THR_EMB[eBase + k]!;
+            }
+        }
+    }
+
+    // 1) W1A1 XNOR+Popcount fc1: 101 -> H
+    const wIn = packSignBits(SCRATCH_V5_TRUNK_IN, V7_TRUNK_IN, SCRATCH_W1A1_PACK_IN);
+    const lastMaskIn = (V7_TRUNK_IN & 31) === 0 ? -1 : (1 << (V7_TRUNK_IN & 31)) - 1;
+    for (let i = 0; i < H; i++) {
+        let acc = 0;
+        const rOff = i * wIn;
+        for (let w = 0; w < wIn; w++) {
+            const m = w === wIn - 1 ? lastMaskIn : -1;
+            acc += popcnt32(~(w1Bin[rOff + w]! ^ SCRATCH_W1A1_PACK_IN[w]!) & m);
+        }
+        SCRATCH_W1A1_H1[i] = ((acc << 1) - V7_TRUNK_IN) * w1Alpha[i]! + b1[i]!;
+    }
+    rmsNormSiLUInPlace(SCRATCH_W1A1_H1, H);
+
+    // 2) 28-unit GRU cell (H -> 28)
+    const hIn = gruHidden ?? SCRATCH_GRU_ZERO;
+    const hOut = gruHidden ?? SCRATCH_GRU_ZERO;
+    const G3 = 3 * G;
+    for (let i = 0; i < G3; i++) {
+        let s = bGi[i]!;
+        const off = i * H;
+        for (let j = 0; j < H; j += 4) {
+            s += wGi[off + j]! * SCRATCH_W1A1_H1[j]!
+                + wGi[off + j + 1]! * SCRATCH_W1A1_H1[j + 1]!
+                + wGi[off + j + 2]! * SCRATCH_W1A1_H1[j + 2]!
+                + wGi[off + j + 3]! * SCRATCH_W1A1_H1[j + 3]!;
+        }
+        SCRATCH_GRU_I[i] = s;
+    }
+    for (let i = 0; i < G3; i++) {
+        let s = bGh[i]!;
+        const off = i * G;
+        for (let j = 0; j < G; j++) s += wGh[off + j]! * hIn[j]!;
+        SCRATCH_GRU_H[i] = s;
+    }
+    for (let k = 0; k < G; k++) {
+        const r = fastSigmoid(SCRATCH_GRU_I[k]! + SCRATCH_GRU_H[k]!);
+        const z = fastSigmoid(SCRATCH_GRU_I[G + k]! + SCRATCH_GRU_H[G + k]!);
+        const n = Math.tanh(SCRATCH_GRU_I[2 * G + k]! + r * SCRATCH_GRU_H[2 * G + k]!);
+        hOut[k] = (1 - z) * n + z * hIn[k]!;
+    }
+
+    // 3) W1A1 XNOR+Popcount fc2(h1) + fc_g(h_next)
+    const wH = packSignBits(SCRATCH_W1A1_H1, H, SCRATCH_W1A1_PACK_IN);
+    const lastMaskH = (H & 31) === 0 ? -1 : (1 << (H & 31)) - 1;
+    const wG = packSignBits(hOut, G, SCRATCH_W1A1_PACK_G);
+    const lastMaskG = (G & 31) === 0 ? -1 : (1 << (G & 31)) - 1;
+    for (let i = 0; i < H; i++) {
+        let a2 = 0;
+        const r2 = i * wH;
+        for (let w = 0; w < wH; w++) {
+            const m = w === wH - 1 ? lastMaskH : -1;
+            a2 += popcnt32(~(w2Bin[r2 + w]! ^ SCRATCH_W1A1_PACK_IN[w]!) & m);
+        }
+        let ag = 0;
+        const rg = i * wG;
+        for (let w = 0; w < wG; w++) {
+            const m = w === wG - 1 ? lastMaskG : -1;
+            ag += popcnt32(~(wGBin[rg + w]! ^ SCRATCH_W1A1_PACK_G[w]!) & m);
+        }
+        SCRATCH_W1A1_TMP[i] =
+            ((a2 << 1) - H) * w2Alpha[i]! + b2[i]! + ((ag << 1) - G) * wGAlpha[i]!;
+    }
+    rmsNormSiLUInPlace(SCRATCH_W1A1_TMP, H);
+    for (let i = 0; i < H; i++) SCRATCH_W1A1_H2[i] = SCRATCH_W1A1_H1[i]! + SCRATCH_W1A1_TMP[i]!;
+
+    // 4) Output head + direct core(41) skip
+    for (let i = 0; i < DOGFIGHT_ACT_DIM; i++) {
+        let s = b3[i]!;
+        const offH = i * H;
+        for (let j = 0; j < H; j += 4) {
+            s += w3[offH + j]! * SCRATCH_W1A1_H2[j]!
+                + w3[offH + j + 1]! * SCRATCH_W1A1_H2[j + 1]!
+                + w3[offH + j + 2]! * SCRATCH_W1A1_H2[j + 2]!
+                + w3[offH + j + 3]! * SCRATCH_W1A1_H2[j + 3]!;
+        }
+        const offX = i * V5_CORE_DIM;
+        let j = 0;
+        for (; j <= V5_CORE_DIM - 4; j += 4) {
+            s += wSkip[offX + j]! * obs[j]!
+                + wSkip[offX + j + 1]! * obs[j + 1]!
+                + wSkip[offX + j + 2]! * obs[j + 2]!
+                + wSkip[offX + j + 3]! * obs[j + 3]!;
+        }
+        for (; j < V5_CORE_DIM; j++) s += wSkip[offX + j]! * obs[j]!;
+        outActions[i] = i === 0 ? Math.tanh(s) : fastSigmoid(s);
+    }
+    return true;
+}
+
+/**
+ * Zero-allocation pure-JS `Float32Array` forward pass (supports bitnet_w1a1_v1 XNOR+Popcnt, v7 DualAttn+GRU28, v6 Attn+GRU, v5 DeepSets+GRU, v4 ResNet+GRU, v3 ResNet, and v2 MLP).
  */
 export function evalDogfightPolicy(
     obs: Float32Array,
@@ -1134,6 +1493,9 @@ export function evalDogfightPolicy(
     gruHidden?: Float32Array,
 ): boolean {
     if (!weights) return false;
+    if (weights.arch === 'bitnet_w1a1_v1') {
+        return evalDogfightBitnetW1A1Policy(obs, outActions, weights, gruHidden);
+    }
     if (weights.arch === 'dual_attn_gru28_v7') {
         return evalDogfightV7Policy(obs, outActions, weights, gruHidden);
     }

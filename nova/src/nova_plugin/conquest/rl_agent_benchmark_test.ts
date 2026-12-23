@@ -108,7 +108,7 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
             const m = resolveBotAiModel(undefined, id, 'ffa_mega');
             if (m === 'v4') {
                 v4Count++;
-                expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('dual_attn_gru28_v7');
+                expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('bitnet_w1a1_v1');
                 expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
             } else if (m === 'v3') {
                 v3Count++;
