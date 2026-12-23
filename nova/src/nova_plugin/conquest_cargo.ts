@@ -366,6 +366,13 @@ export function isPlanetHarvestable(
 }
 
 const DWARF_PLANET_SPECIALTY_BY_ID: Readonly<Record<string, string>> = {
+    'conquest:sol_mercury': 'platinum-group metals',
+    'conquest:sol_venus': 'superconducting lattice',
+    'conquest:sol_mars': 'industrial alloys',
+    'conquest:sol_jupiter': 'metallic hydrogen',
+    'conquest:sol_saturn': 'helium-3 isotope',
+    'conquest:sol_uranus': 'helium-3 isotope',
+    'conquest:sol_neptune': 'exotic matter',
     'conquest:dwarf_ceres': 'platinum-group metals',
     'conquest:dwarf_pluto': 'helium-3 isotope',
     'conquest:dwarf_haumea': 'superconducting lattice',

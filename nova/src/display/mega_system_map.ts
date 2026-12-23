@@ -33,6 +33,8 @@ import {
     ALIEN_GUARDIAN_GOVT,
     isMegaDwarfPlanetId,
     MEGA_DWARF_ASTRONOMY_NOTES,
+    MEGA_SOL_ASTRONOMY_NOTES,
+    megaCustomPlanetSubtitle,
     MEGA_SAFE_RADIUS,
 } from '../nova_plugin/mega_system_layout';
 import { AlienGuardianComponent } from '../nova_plugin/mega_system_plugin';
@@ -116,7 +118,10 @@ export function buildPlanetInspectorSummary(params: {
             false,
         );
         const rarityLabel = yieldSpec.rarity.charAt(0).toUpperCase() + yieldSpec.rarity.slice(1);
-        const astroNote = planet.planetId ? MEGA_DWARF_ASTRONOMY_NOTES[planet.planetId] : undefined;
+        const astroNote = planet.planetId
+            ? (MEGA_DWARF_ASTRONOMY_NOTES[planet.planetId] ?? MEGA_SOL_ASTRONOMY_NOTES[planet.planetId])
+            : undefined;
+        const customKind = megaCustomPlanetSubtitle(planet.planetId);
         const lines: Array<{ text: string; color: number }> = [];
         if (astroNote) {
             lines.push({ text: astroNote, color: 0xbae6fd });
@@ -126,8 +131,8 @@ export function buildPlanetInspectorSummary(params: {
         return {
             title: planet.name,
             role,
-            roleLabel: astroNote
-                ? 'DWARF PLANET • PRESS G IN ORBIT'
+            roleLabel: customKind
+                ? `${customKind.toUpperCase()} • PRESS G IN ORBIT`
                 : 'EXTRACTION SITE • PRESS G IN ORBIT',
             roleColor: 0xf59e0b,
             distanceText,

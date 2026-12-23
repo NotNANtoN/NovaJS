@@ -166,6 +166,61 @@ describe('Sol Economy — Planet Roles, Live Supply & Demand & Comets', () => {
         }
     });
 
+    it('loads all 7 missing Sol major planets (Mercury..Neptune) from nova/objects with valid sprites, orbits, and extraction roles', async () => {
+        const objectsRoot = path.resolve(process.cwd(), 'nova/objects');
+        const fsData = new FilesystemData(objectsRoot);
+        const {
+            MEGA_SOL_PLANET_IDS,
+            MEGA_SOL_ORBIT_POSITIONS,
+            megaCustomPlanetSubtitle,
+        } = await import('./mega_system_layout');
+
+        const basePlanets = ['nova:128', 'nova:129', 'nova:130'];
+        const withSol = [...basePlanets, ...MEGA_SOL_PLANET_IDS];
+
+        // Regular retail planet slots remain invariant when custom Sol worlds are injected
+        for (const pid of basePlanets) {
+            expect(megaSystemPlanetOrbitPositionForId(withSol, pid))
+                .toEqual(megaSystemPlanetOrbitPositionForId(basePlanets, pid));
+        }
+
+        const roles = resolveMegaSystemStellarRoles([
+            { id: 'nova:128', flags: 0x0001, canLand: true, inhabited: true, name: 'Earth' },
+            { id: 'nova:129', flags: 0x0011, canLand: true, inhabited: true, name: 'Luna Station' },
+            ...MEGA_SOL_PLANET_IDS.map(id => ({ id, flags: 0x0020, canLand: false, inhabited: false })),
+        ]);
+
+        for (const solId of MEGA_SOL_PLANET_IDS) {
+            const planet = await fsData.data.Planet.get(solId);
+            expect(planet.id).toBe(solId);
+            expect(planet.inhabited).toBeFalse();
+            expect(planet.canLand).toBeFalse();
+
+            const sheet = await fsData.data.SpriteSheet.get(solId);
+            expect(sheet.hulls.length).toBeGreaterThan(0);
+
+            const frames = await fsData.data.SpriteSheetFrames.get(solId);
+            expect(Object.keys(frames.frames).length).toBe(1);
+
+            const img = await fsData.data.SpriteSheetImage.get(solId);
+            expect(img.byteLength).toBeGreaterThan(1_000);
+
+            const orbit = megaSystemPlanetOrbitPositionForId(withSol, solId)!;
+            expect(orbit).toEqual([...MEGA_SOL_ORBIT_POSITIONS[solId]!]);
+            const radius = Math.hypot(orbit[0], orbit[1]);
+            expect(radius).toBeGreaterThan(600);
+            expect(radius).toBeLessThan(MEGA_SAFE_RADIUS);
+
+            expect(roles.get(solId)?.inhabited).toBeFalse();
+            expect(roles.get(solId)?.isStation).toBeFalse();
+            expect(megaCustomPlanetSubtitle(solId)).toBeDefined();
+            expect(planetaryHarvestYieldForPlanet(solId, 'nova:130', planet.name, false).basePrice)
+                .toBeGreaterThan(0);
+        }
+        expect(megaCustomPlanetSubtitle('conquest:dwarf_ceres')).toBe('Dwarf Planet');
+        expect(megaCustomPlanetSubtitle('conquest:sol_saturn')).toBe('Gas Giant');
+    });
+
     it('applies subtle near-Sun gravity ONLY inside 850u for ships and inverse-square pull for comets/swarms', () => {
         // Strictly zero gravity at or outside 850u (RL bots, planets, normal dogfights unaffected)
         expect(computeSolarGravityAccelForShip(MEGA_SUN_GRAVITY_SHIP_RADIUS, 0)).toEqual([0, 0]);

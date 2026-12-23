@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:sol_neptune 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 164,
+        "h": 164
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 164,
+        "h": 164
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 164,
+      "h": 164
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Asol_neptune.png"
+  }
+}

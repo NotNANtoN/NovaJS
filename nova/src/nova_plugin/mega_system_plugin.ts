@@ -39,8 +39,8 @@ import {
     ALIEN_GUARDIAN_GOVT,
     computeSolarGravityAccelForBody,
     computeSolarGravityAccelForShip,
-    isMegaDwarfPlanetId,
-    MEGA_DWARF_ORBIT_POSITIONS,
+    isMegaCustomPlanetId,
+    megaCustomPlanetOrbitPosition,
     MEGA_GUARDIAN_BOUNTY_CREDITS,
     MEGA_GUARDIAN_RADIUS,
     MEGA_MAX_ACTIVE_GUARDIANS,
@@ -232,8 +232,8 @@ export const MegaSystemPlanetLayoutSystem = new System({
             return;
         }
 
-        const regularPlanets = activePlanets.filter(row => !isMegaDwarfPlanetId(row[1].id));
-        const dwarfPlanets = activePlanets.filter(row => isMegaDwarfPlanetId(row[1].id));
+        const regularPlanets = activePlanets.filter(row => !isMegaCustomPlanetId(row[1].id));
+        const dwarfPlanets = activePlanets.filter(row => isMegaCustomPlanetId(row[1].id));
 
         // Sort regular planets deterministically (Earth `nova:128` first, then alphabetical).
         const orderedRegularIds = sortMegaSystemPlanetIds(regularPlanets.map(row => row[1].id));
@@ -279,9 +279,9 @@ export const MegaSystemPlanetLayoutSystem = new System({
         }
         for (let i = 0; i < sortedDwarfs.length; i++) {
             const [, planet, movement, planetData] = sortedDwarfs[i]!;
-            const dwarfPos = MEGA_DWARF_ORBIT_POSITIONS[planet.id];
-            if (!dwarfPos) continue;
-            const [ox, oy] = dwarfPos;
+            const customPos = megaCustomPlanetOrbitPosition(planet.id);
+            if (!customPos) continue;
+            const [ox, oy] = customPos;
             movement.position = new Position(ox, oy);
             planet.flags = 0x0020;
             planet.canLand = false;

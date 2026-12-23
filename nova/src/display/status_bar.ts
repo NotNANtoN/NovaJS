@@ -53,7 +53,7 @@ import {
     NO_DESTINATION_MESSAGE,
     TOO_CLOSE_TO_CENTER_MESSAGE,
 } from "../nova_plugin/jump_plugin";
-import { isMegaDwarfPlanetId, MEGA_SAFE_RADIUS } from "../nova_plugin/mega_system_layout";
+import { isMegaDwarfPlanetId, MEGA_SAFE_RADIUS, megaCustomPlanetSubtitle } from "../nova_plugin/mega_system_layout";
 import { Stat } from "../nova_plugin/stat";
 import { CloakStateComponent } from "../nova_plugin/cloaking_plugin";
 import { TargetComponent } from "../nova_plugin/target_component";
@@ -238,12 +238,15 @@ class StatusBar {
         [this.radar.position.x, this.radar.position.y] = dataAreas.radar.position;
         this.container.addChild(this.radar);
         this.container.addChild(this.statsGraphics);
+        const [targetW, targetH] = dataAreas.targeting.size;
+        const targetMask = new PIXI.Graphics();
+        targetMask.rect(0, 0, targetW, targetH).fill(0xffffff);
+        this.targetContainer.addChild(targetMask);
+        this.targetContainer.mask = targetMask;
         this.targetContainer.addChild(this.targetSprite);
         this.targetSprite.anchor.set(0.5, 0.5);
-        this.targetSprite.position.x =
-            this.statusBarData.dataAreas.targeting.size[0] / 2;
-        this.targetSprite.position.y =
-            this.statusBarData.dataAreas.targeting.size[1] / 2;
+        this.targetSprite.position.x = targetW / 2;
+        this.targetSprite.position.y = targetH / 2;
 
         this.makeText();
         void this.loadCargoNames();
@@ -1065,30 +1068,60 @@ class StatusBar {
 
         const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
         const sameTarget = shipGraphic.id === this.lastLiveTargetGraphicId;
-        if (sameTarget && this.targetRenderTexture && now - this.lastLiveTargetRenderAt < 66) {
+        const { x: rawW, y: rawH } = shipGraphic.size;
+        const width = Math.max(1, Math.round(rawW));
+        const height = Math.max(1, Math.round(rawH));
+        if (
+            sameTarget
+            && this.targetRenderTexture
+            && this.targetRenderTextureSize.width === width
+            && this.targetRenderTextureSize.height === height
+            && now - this.lastLiveTargetRenderAt < 66
+        ) {
+            this.targetSprite.texture = this.targetRenderTexture;
+            this.layoutTargetSprite(width, height, hasSubtitle);
             this.targetSprite.visible = true;
             return;
         }
         this.lastLiveTargetGraphicId = shipGraphic.id;
         this.lastLiveTargetRenderAt = now;
 
-        const shipContainer = shipGraphic.container;
-        const { x: width, y: height } = shipGraphic.size;
-        if (!this.targetRenderTexture) {
-            this.targetRenderTexture = PIXI.RenderTexture.create({ width, height });
-            this.targetRenderTextureSize = { width, height };
-        } else if (this.targetRenderTextureSize.width !== width
-            || this.targetRenderTextureSize.height !== height) {
-            this.targetRenderTexture.resize(width, height);
+        // Destroy and recreate instead of .resize() so PixiJS 8 never keeps a stale
+        // texture.frame from a previously larger target (which stretched Ceres ~3x out of the HUD box).
+        if (
+            !this.targetRenderTexture
+            || this.targetRenderTexture.destroyed
+            || this.targetRenderTextureSize.width !== width
+            || this.targetRenderTextureSize.height !== height
+        ) {
+            if (this.targetRenderTexture && !this.targetRenderTexture.destroyed) {
+                this.targetSprite.texture = PIXI.Texture.EMPTY;
+                this.targetRenderTexture.destroy(true);
+            }
+            this.targetRenderTexture = PIXI.RenderTexture.create({
+                width,
+                height,
+                dynamic: true,
+                resolution: 1,
+            });
             this.targetRenderTextureSize = { width, height };
         }
 
+        const shipContainer = shipGraphic.container;
         const prevX = shipContainer.position.x;
         const prevY = shipContainer.position.y;
+        const prevScaleX = shipContainer.scale.x;
+        const prevScaleY = shipContainer.scale.y;
+        const prevAlpha = shipContainer.alpha;
         shipContainer.position.set(width / 2, height / 2);
+        shipContainer.scale.set(1, 1);
+        shipContainer.alpha = 1;
         const renderTexture = this.targetRenderTexture;
-        this.renderer.render({ container: shipContainer, target: renderTexture });
+        this.renderer.render({ container: shipContainer, target: renderTexture, clear: true });
         shipContainer.position.set(prevX, prevY);
+        shipContainer.scale.set(prevScaleX, prevScaleY);
+        shipContainer.alpha = prevAlpha;
+        this.targetSprite.rotation = 0;
         this.targetSprite.texture = renderTexture;
         this.layoutTargetSprite(width, height, hasSubtitle);
         this.targetSprite.visible = true;
@@ -1100,10 +1133,10 @@ class StatusBar {
         hasSubtitle: boolean,
     ) {
         const area = this.statusBarData.dataAreas.targeting;
-        const top = hasSubtitle ? 29 : 18;
+        const top = hasSubtitle ? 30 : 18;
         const bottom = area.size[1] - 18;
         const availableHeight = Math.max(1, bottom - top);
-        const availableWidth = Math.max(1, area.size[0] - 12);
+        const availableWidth = Math.max(1, area.size[0] - 16);
         const scale = width > 0 && height > 0
             ? Math.min(1, availableWidth / width, availableHeight / height)
             : 1;
@@ -1510,9 +1543,12 @@ const DrawStatusBarTarget = new System({
                 const [planet, planetData, planetGraphic] = planetResult;
                 const name = planet.name || planetData?.name || planet.id;
                 const isStation = Boolean(planet.flags && (planet.flags & 0x0010));
+                const customSubtitle = megaCustomPlanetSubtitle(planet.id);
                 let subtitle: string;
-                if (planet.canLand === false) {
-                    subtitle = 'Hazardous Stellar';
+                if (customSubtitle) {
+                    subtitle = customSubtitle;
+                } else if (planet.canLand === false) {
+                    subtitle = 'Unlandable World';
                 } else if (isStation) {
                     subtitle = planet.inhabited ? 'Space Station' : 'Derelict Station';
                 } else {

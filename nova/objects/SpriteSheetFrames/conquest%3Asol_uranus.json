@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:sol_uranus 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 172,
+        "h": 172
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 172,
+        "h": 172
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 172,
+      "h": 172
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Asol_uranus.png"
+  }
+}

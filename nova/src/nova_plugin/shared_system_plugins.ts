@@ -63,7 +63,7 @@ import { WeaponPlugin } from "./weapon_plugin";
 
 import { Optional } from "nova_ecs/optional";
 import { isWormholeOrHypergateStellar } from "./conquest_cargo";
-import { MEGA_DWARF_PLANET_IDS } from "./mega_system_layout";
+import { MEGA_DWARF_PLANET_IDS, MEGA_SOL_PLANET_IDS } from "./mega_system_layout";
 import { isFfaMegaRealmMode, RealmModeResource } from "./realm";
 
 export const AddedPlanetsResource = new Resource<{ val: boolean }>('AddedPlanetsResource');
@@ -81,6 +81,7 @@ export const MakePlanetsSystem = new AsyncSystem({
         const isMega = isFfaMegaRealmMode(realmMode);
         const systemData = await gameData.data.System.get(systemId);
         const spawnedIds = new Set<string>();
+        const spawnedNames = new Set<string>();
         for (const planetId of systemData.planets) {
             const planetData = await gameData.data.Planet.get(planetId);
             if (isMega && isWormholeOrHypergateStellar(planetData)) {
@@ -90,19 +91,31 @@ export const MakePlanetsSystem = new AsyncSystem({
             planet.components.set(MultiplayerData, { owner: 'server' });
             entities.set(`planet ${planetId}`, planet);
             spawnedIds.add(planetId);
+            if (planetData.name) {
+                spawnedNames.add(planetData.name.trim().toLowerCase());
+            }
         }
         if (isMega) {
-            for (const dwarfId of MEGA_DWARF_PLANET_IDS) {
-                if (spawnedIds.has(dwarfId)) {
+            for (const customId of [...MEGA_SOL_PLANET_IDS, ...MEGA_DWARF_PLANET_IDS]) {
+                if (spawnedIds.has(customId)) {
                     continue;
                 }
                 try {
-                    const dwarfData = await gameData.data.Planet.get(dwarfId);
-                    const dwarf = makePlanet(dwarfData);
-                    dwarf.components.set(MultiplayerData, { owner: 'server' });
-                    entities.set(`planet ${dwarfId}`, dwarf);
+                    const customData = await gameData.data.Planet.get(customId);
+                    const normalizedName = customData.name?.trim().toLowerCase();
+                    if (normalizedName && spawnedNames.has(normalizedName)) {
+                        // Retail Sol already includes a planet with this name (e.g. Mars) — avoid duplicates!
+                        continue;
+                    }
+                    const customPlanet = makePlanet(customData);
+                    customPlanet.components.set(MultiplayerData, { owner: 'server' });
+                    entities.set(`planet ${customId}`, customPlanet);
+                    spawnedIds.add(customId);
+                    if (normalizedName) {
+                        spawnedNames.add(normalizedName);
+                    }
                 } catch {
-                    // Mock / custom datasets without dwarf planet assets skip gracefully.
+                    // Mock / custom datasets without custom Sol planet assets skip gracefully.
                 }
             }
         }

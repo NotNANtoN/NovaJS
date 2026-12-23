@@ -69,8 +69,77 @@ export const MEGA_DWARF_ASTRONOMY_NOTES: Readonly<Record<string, string>> = {
     'conquest:dwarf_2026_ed138': 'Outer Kuiper · ~46 AU · Rubin Observatory Oct 2026 discovery',
 };
 
+/**
+ * Missing major Sol planets injected into FFA Mega-System (`ffa_mega`) at
+ * authentic concentric radial orbits (deduped by name against retail Sol).
+ */
+export const MEGA_SOL_PLANET_IDS = [
+    'conquest:sol_mercury',
+    'conquest:sol_venus',
+    'conquest:sol_mars',
+    'conquest:sol_jupiter',
+    'conquest:sol_saturn',
+    'conquest:sol_uranus',
+    'conquest:sol_neptune',
+] as const;
+
+export const MEGA_SOL_ORBIT_POSITIONS: Readonly<Record<string, readonly [number, number]>> = {
+    // Innermost scorched orbit outside MEGA_STAR_KEEPOUT_RADIUS (480u)
+    'conquest:sol_mercury': [680, -360],
+    // Thick sulfuric cloud world between Mercury and Earth
+    'conquest:sol_venus': [-580, 920],
+    // Red frontier just outside Earth (1,450u)
+    'conquest:sol_mars': [900, -1_450],
+    // Outer gas giant past Main Belt (Ceres ~2,296u)
+    'conquest:sol_jupiter': [-1_280, -2_280],
+    // Ringed gas giant clear of regular slots
+    'conquest:sol_saturn': [2_920, -220],
+    // Tilted cyan ice giant
+    'conquest:sol_uranus': [-3_320, 420],
+    // Deep cobalt outer ice giant inside Kuiper Rim
+    'conquest:sol_neptune': [-420, 3_720],
+};
+
+export const MEGA_SOL_ASTRONOMY_NOTES: Readonly<Record<string, string>> = {
+    'conquest:sol_mercury': 'Inner Planet · 0.39 AU · Cratered silicate crust & iron core',
+    'conquest:sol_venus': 'Terrestrial · 0.72 AU · Sulfuric cloud bands & greenhouse heat',
+    'conquest:sol_mars': 'Terrestrial · 1.52 AU · Valles Marineris & polar ice caps',
+    'conquest:sol_jupiter': 'Gas Giant · 5.20 AU · Great Red Spot & metallic hydrogen',
+    'conquest:sol_saturn': 'Gas Giant · 9.58 AU · Cassini ice rings & helium-3 clouds',
+    'conquest:sol_uranus': 'Ice Giant · 19.2 AU · Tilted cyan atmosphere & vertical ring',
+    'conquest:sol_neptune': 'Ice Giant · 30.1 AU · Supersonic cobalt storms & exotic ice',
+};
+
+export const MEGA_SOL_PLANET_SUBTITLES: Readonly<Record<string, string>> = {
+    'conquest:sol_mercury': 'Inner Planet',
+    'conquest:sol_venus': 'Terrestrial Planet',
+    'conquest:sol_mars': 'Terrestrial Planet',
+    'conquest:sol_jupiter': 'Gas Giant',
+    'conquest:sol_saturn': 'Gas Giant',
+    'conquest:sol_uranus': 'Ice Giant',
+    'conquest:sol_neptune': 'Ice Giant',
+};
+
 export function isMegaDwarfPlanetId(planetId: string | undefined): boolean {
     return Boolean(planetId && Object.prototype.hasOwnProperty.call(MEGA_DWARF_ORBIT_POSITIONS, planetId));
+}
+
+export function isMegaSolPlanetId(planetId: string | undefined): boolean {
+    return Boolean(planetId && Object.prototype.hasOwnProperty.call(MEGA_SOL_ORBIT_POSITIONS, planetId));
+}
+
+export function isMegaCustomPlanetId(planetId: string | undefined): boolean {
+    return isMegaDwarfPlanetId(planetId) || isMegaSolPlanetId(planetId);
+}
+
+export function megaCustomPlanetOrbitPosition(planetId: string): readonly [number, number] | undefined {
+    return MEGA_DWARF_ORBIT_POSITIONS[planetId] ?? MEGA_SOL_ORBIT_POSITIONS[planetId];
+}
+
+export function megaCustomPlanetSubtitle(planetId: string | undefined): string | undefined {
+    if (!planetId) return undefined;
+    if (isMegaDwarfPlanetId(planetId)) return 'Dwarf Planet';
+    return MEGA_SOL_PLANET_SUBTITLES[planetId];
 }
 
 /** Radius inside which ships feel subtle atmospheric solar gravity toward `(0, 0)` (zero pull outside!). */
@@ -180,11 +249,11 @@ export function megaSystemPlanetOrbitPositionForId(
     planetIds: readonly string[],
     targetPlanetId: string,
 ): [number, number] | undefined {
-    const dwarfPos = MEGA_DWARF_ORBIT_POSITIONS[targetPlanetId];
-    if (dwarfPos) {
-        return [dwarfPos[0], dwarfPos[1]];
+    const customPos = megaCustomPlanetOrbitPosition(targetPlanetId);
+    if (customPos) {
+        return [customPos[0], customPos[1]];
     }
-    const regularIds = planetIds.filter(id => !isMegaDwarfPlanetId(id));
+    const regularIds = planetIds.filter(id => !isMegaCustomPlanetId(id));
     const sorted = sortMegaSystemPlanetIds(regularIds);
     const idx = sorted.indexOf(targetPlanetId);
     if (idx < 0) return undefined;
@@ -252,8 +321,8 @@ export function resolveMegaSystemStellarRoles(
     }
 
     // Reserve Earth (`nova:128`) at slot 0 as the inhabited starting home planet,
-    // and never promote Sol dwarf planets into inhabited stations.
-    const candidates = sortedIds.filter(id => id !== 'nova:128' && !isMegaDwarfPlanetId(id));
+    // and never promote custom Sol worlds or dwarf planets into inhabited stations.
+    const candidates = sortedIds.filter(id => id !== 'nova:128' && !isMegaCustomPlanetId(id));
 
     if (!hasInhabitedStation && candidates.length >= 2) {
         // Pick an inner/mid non-Earth slot (prefer slot index 1 of non-Earth stellars)
