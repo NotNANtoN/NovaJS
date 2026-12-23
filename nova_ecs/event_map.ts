@@ -4,30 +4,59 @@ export interface SyncSubscription {
 
 type Callback<V> = (val: V) => void;
 export class SyncSubject<V> {
-    private subscriptions = new Map<SyncSubscription, Callback<V>>();
+    private callbacks: Callback<V>[] = [];
+    private dispatching = 0;
+
     get hasSubscribers(): boolean {
-        return this.subscriptions.size > 0;
+        return this.callbacks.length > 0;
     }
     get subscriberCount(): number {
-        return this.subscriptions.size;
+        return this.callbacks.length;
     }
     subscribe(callback: Callback<V>) {
+        if (this.dispatching > 0) {
+            this.callbacks = this.callbacks.slice();
+        }
+        this.callbacks.push(callback);
+        let active = true;
         const subscription: SyncSubscription = {
             unsubscribe: () => {
-                this.subscriptions.delete(subscription);
+                if (!active) return;
+                active = false;
+                if (this.dispatching > 0) {
+                    this.callbacks = this.callbacks.slice();
+                }
+                const idx = this.callbacks.indexOf(callback);
+                if (idx >= 0) {
+                    this.callbacks.splice(idx, 1);
+                }
             }
         };
-
-        this.subscriptions.set(subscription, callback);
         return subscription;
     }
 
     next(val: V) {
-        if (this.subscriptions.size === 0) {
+        const cbs = this.callbacks;
+        const len = cbs.length;
+        if (len === 0) {
             return;
         }
-        for (const callback of this.subscriptions.values()) {
-            callback(val);
+        if (len === 1) {
+            this.dispatching++;
+            try {
+                cbs[0](val);
+            } finally {
+                this.dispatching--;
+            }
+            return;
+        }
+        this.dispatching++;
+        try {
+            for (let i = 0; i < len; i++) {
+                cbs[i](val);
+            }
+        } finally {
+            this.dispatching--;
         }
     }
 }

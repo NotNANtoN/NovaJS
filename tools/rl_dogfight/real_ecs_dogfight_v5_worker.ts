@@ -957,8 +957,15 @@ export class PersistentRealEcsDogfightV5Env {
                 }
             } else if (ctrl.kind === 'league' && ctrl.leagueSlot >= 0 && leaguePolicies[ctrl.leagueSlot]) {
                 const pol = leaguePolicies[ctrl.leagueSlot]!;
-                if (pol.arch === 'deepsets_gru_v5' || pol.arch === 'attn_gru_v6' || pol.arch === 'dual_attn_gru28_v7') {
-                    this.getObservationsFor(ctrl.uuid, SCRATCH_OBS68, SCRATCH_ENEMY_V5_OBS, pol.arch === 'attn_gru_v6' || pol.arch === 'dual_attn_gru28_v7');
+                if (
+                    pol.arch === 'deepsets_gru_v5'
+                    || pol.arch === 'attn_gru_v6'
+                    || pol.arch === 'dual_attn_gru28_v7'
+                    || pol.arch === 'bitnet_w1a1_v1'
+                    || pol.arch === 'bitnet_w158_v1'
+                ) {
+                    const usePerp = pol.arch !== 'deepsets_gru_v5';
+                    this.getObservationsFor(ctrl.uuid, SCRATCH_OBS68, SCRATCH_ENEMY_V5_OBS, usePerp);
                     evalDogfightPolicy(SCRATCH_ENEMY_V5_OBS, SCRATCH_ENEMY_ACT, pol, ctrl.gruHidden);
                 } else {
                     this.getObservationsFor(ctrl.uuid, SCRATCH_OBS68);
@@ -1215,11 +1222,15 @@ if (process.argv.includes('--worker')) {
     let envs: PersistentRealEcsDogfightV5Env[] = [];
     let buf = Buffer.alloc(0);
 
+    let stepOutBuf = Buffer.allocUnsafe(4);
+    let stepOutFloats = new Float32Array(0);
+    const actSlice = new Float32Array(DOGFIGHT_ACT_DIM);
+
     const writeFrame = (payload: Uint8Array) => {
-        const hdr = Buffer.allocUnsafe(4);
-        hdr.writeUInt32LE(payload.byteLength, 0);
-        process.stdout.write(hdr);
-        process.stdout.write(payload);
+        const frame = Buffer.allocUnsafe(4 + payload.byteLength);
+        frame.writeUInt32LE(payload.byteLength, 0);
+        frame.set(payload, 4);
+        process.stdout.write(frame);
     };
 
     const handleMsg = (msg: Buffer) => {
@@ -1275,23 +1286,28 @@ if (process.argv.includes('--worker')) {
             writeFrame(new Uint8Array([1]));
         } else if (cmd === 3) {
             const n = envs.length;
-            const outFloats = new Float32Array(n * (V5_OBS_DIM + 5));
-            const actSlice = new Float32Array(DOGFIGHT_ACT_DIM);
+            const totalFloats = n * (V5_OBS_DIM + 5);
+            if (stepOutFloats.length !== totalFloats) {
+                stepOutBuf = Buffer.allocUnsafe(4 + totalFloats * 4);
+                stepOutBuf.writeUInt32LE(totalFloats * 4, 0);
+                stepOutFloats = new Float32Array(stepOutBuf.buffer, stepOutBuf.byteOffset + 4, totalFloats);
+            }
+            const dv = new DataView(msg.buffer, msg.byteOffset, msg.byteLength);
             for (let i = 0; i < n; i++) {
                 const byteBase = 1 + i * DOGFIGHT_ACT_DIM * 4;
                 for (let k = 0; k < DOGFIGHT_ACT_DIM; k++) {
-                    actSlice[k] = msg.readFloatLE(byteBase + k * 4);
+                    actSlice[k] = dv.getFloat32(byteBase + k * 4, true);
                 }
                 const res = envs[i]!.step(actSlice);
-                outFloats.set(res.obs, i * V5_OBS_DIM);
+                stepOutFloats.set(res.obs, i * V5_OBS_DIM);
                 const metaBase = n * V5_OBS_DIM + i * 5;
-                outFloats[metaBase] = res.reward;
-                outFloats[metaBase + 1] = res.done ? 1 : 0;
-                outFloats[metaBase + 2] = res.won;
-                outFloats[metaBase + 3] = res.dmgDealt;
-                outFloats[metaBase + 4] = res.dmgTaken;
+                stepOutFloats[metaBase] = res.reward;
+                stepOutFloats[metaBase + 1] = res.done ? 1 : 0;
+                stepOutFloats[metaBase + 2] = res.won;
+                stepOutFloats[metaBase + 3] = res.dmgDealt;
+                stepOutFloats[metaBase + 4] = res.dmgTaken;
             }
-            writeFrame(new Uint8Array(outFloats.buffer));
+            process.stdout.write(stepOutBuf);
         } else if (cmd === 4) {
             process.exit(0);
         } else if (cmd === 5) {

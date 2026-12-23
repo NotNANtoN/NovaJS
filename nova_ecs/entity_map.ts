@@ -42,19 +42,27 @@ export class EntityMapWithEvents extends EventMap<string, Entity> implements Ent
         const componentEvents = entity.components.events;
 
         const s1 = componentEvents.add.subscribe(([component]) => {
-            this.events.addComponent.next([uuid, entity, component]);
+            if (this.events.addComponent.hasSubscribers) {
+                this.events.addComponent.next([uuid, entity, component]);
+            }
         });
         const s2 = componentEvents.delete.subscribe((components) => {
-            for (const [component] of components) {
-                this.events.deleteComponent.next([uuid, entity, component]);
+            if (this.events.deleteComponent.hasSubscribers) {
+                for (const [component] of components) {
+                    this.events.deleteComponent.next([uuid, entity, component]);
+                }
             }
         });
         const s3 = componentEvents.set.subscribe(([component]) => {
-            this.events.changeComponent.next([uuid, entity, component]);
+            if (this.events.changeComponent.hasSubscribers) {
+                this.events.changeComponent.next([uuid, entity, component]);
+            }
         });
 
         const s4 = componentEvents.setAlways.subscribe(([component]) => {
-            this.events.changeComponentAlways.next([uuid, entity, component]);
+            if (this.events.changeComponentAlways.hasSubscribers) {
+                this.events.changeComponentAlways.next([uuid, entity, component]);
+            }
         });
 
         this.entityChangeUnsubscribe.set(uuid, {

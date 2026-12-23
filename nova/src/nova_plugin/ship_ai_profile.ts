@@ -95,12 +95,6 @@ const INTERCEPTOR = profile('interceptor', 0.55, true, 5, {
 // The 288 retail shïp resources use 1 through 4, not the zero-based values
 // implied by their order in the Bible: Shuttles are 1, Federation warships
 // are 3, and the dedicated Viper variants are 4.
-const RETAIL_PROFILES = new Map<number, ShipAIProfile>([
-    [1, WIMPY_TRADER],
-    [2, BRAVE_TRADER],
-    [3, WARSHIP],
-    [4, INTERCEPTOR],
-]);
 
 /**
  * Resolve the retail behaviour encoded by a ship hull.
@@ -112,5 +106,11 @@ const RETAIL_PROFILES = new Map<number, ShipAIProfile>([
 export function getShipAIProfile(
     shipData: Pick<ShipData, 'inherentAI'>,
 ): ShipAIProfile {
-    return RETAIL_PROFILES.get(shipData.inherentAI) ?? WIMPY_TRADER;
+    switch (shipData.inherentAI) {
+        case 1: return WIMPY_TRADER;
+        case 2: return BRAVE_TRADER;
+        case 3: return WARSHIP;
+        case 4: return INTERCEPTOR;
+        default: return WIMPY_TRADER;
+    }
 }

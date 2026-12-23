@@ -132,25 +132,31 @@ describe('query cache', () => {
 
         expect(entities.events.setAlways.subscriberCount).toBe(0);
         expect(resources.events.setAlways.subscriberCount).toBe(0);
+        expect(queryCache.size).toBe(0);
 
         queryCache.get(q1);
         queryCache.get(q2);
-        expect(entities.events.setAlways.subscriberCount).toBe(2);
-        expect(resources.events.setAlways.subscriberCount).toBe(2);
+        // Inverted-index QueryCache keeps O(1) root listeners regardless of query count.
+        expect(entities.events.setAlways.subscriberCount).toBe(1);
+        expect(resources.events.setAlways.subscriberCount).toBe(1);
+        expect(queryCache.size).toBe(2);
 
         queryCache.delete(q1);
         expect(entities.events.setAlways.subscriberCount).toBe(1);
         expect(resources.events.setAlways.subscriberCount).toBe(1);
+        expect(queryCache.size).toBe(1);
 
         // Deleting a query not in the cache must not create an entry or leak listeners.
         const neverCached = new Query([BarComponent]);
         expect(queryCache.delete(neverCached)).toBeFalse();
         expect(entities.events.setAlways.subscriberCount).toBe(1);
         expect(resources.events.setAlways.subscriberCount).toBe(1);
+        expect(queryCache.size).toBe(1);
 
         queryCache.clear();
         expect(entities.events.setAlways.subscriberCount).toBe(0);
         expect(resources.events.setAlways.subscriberCount).toBe(0);
+        expect(queryCache.size).toBe(0);
     });
 
     it('invalidates the cache when a resource changes', () => {

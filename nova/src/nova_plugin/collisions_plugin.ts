@@ -72,11 +72,13 @@ export class CompositeHull extends Hull {
     private rawShapes: Shape[];
     private shapesAngleDirty = false;
     private bboxShape: BBox;
-    private rotatedBbox?: BBox;
-    private cachedBbox?: BBox;
-    private cachedBboxAngle?: number;
-    private cachedBboxX?: number;
-    private cachedBboxY?: number;
+    private rotatedBbox: BBox = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+    private rotatedBboxValid = false;
+    private cachedBbox: BBox = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+    private cachedBboxValid = false;
+    private cachedBboxAngle = NaN;
+    private cachedBboxX = NaN;
+    private cachedBboxY = NaN;
     private wrappedAngle = 0;
     private wrappedPos = new SAT.Vector(0, 0);
     constructor(shapes: Shape[]) {
@@ -105,8 +107,8 @@ export class CompositeHull extends Hull {
         this.rawShapes = shapes;
         this.shapesAngleDirty = this.wrappedAngle !== 0;
         this.bboxShape = getBoundingBox(shapes);
-        this.rotatedBbox = undefined;
-        this.cachedBbox = undefined;
+        this.rotatedBboxValid = false;
+        this.cachedBboxValid = false;
     }
 
     set pos(position: SAT.Vector) {
@@ -118,7 +120,7 @@ export class CompositeHull extends Hull {
             raw[i].pos = position;
         }
         this.wrappedPos = position;
-        this.cachedBbox = undefined;
+        this.cachedBboxValid = false;
     }
 
     get pos() {
@@ -131,8 +133,8 @@ export class CompositeHull extends Hull {
         }
         this.wrappedAngle = angle;
         this.shapesAngleDirty = true;
-        this.rotatedBbox = undefined;
-        this.cachedBbox = undefined;
+        this.rotatedBboxValid = false;
+        this.cachedBboxValid = false;
     }
     get angle() {
         return this.wrappedAngle;
@@ -140,15 +142,23 @@ export class CompositeHull extends Hull {
 
     get bbox() {
         const angle = this.wrappedAngle;
-        if (!this.rotatedBbox || this.cachedBboxAngle !== angle) {
-            this.rotatedBbox = rotateAabb(this.bboxShape, angle);
+        if (!this.rotatedBboxValid || this.cachedBboxAngle !== angle) {
+            rotateAabbInto(this.bboxShape, angle, this.rotatedBbox);
+            this.rotatedBboxValid = true;
             this.cachedBboxAngle = angle;
-            this.cachedBbox = undefined;
+            this.cachedBboxValid = false;
         }
 
-        const { x, y } = this.wrappedPos;
-        if (!this.cachedBbox || this.cachedBboxX !== x || this.cachedBboxY !== y) {
-            this.cachedBbox = translateAabb(this.rotatedBbox, this.wrappedPos);
+        const x = this.wrappedPos.x;
+        const y = this.wrappedPos.y;
+        if (!this.cachedBboxValid || this.cachedBboxX !== x || this.cachedBboxY !== y) {
+            const r = this.rotatedBbox;
+            const c = this.cachedBbox;
+            c.minX = r.minX + x;
+            c.minY = r.minY + y;
+            c.maxX = r.maxX + x;
+            c.maxY = r.maxY + y;
+            this.cachedBboxValid = true;
             this.cachedBboxX = x;
             this.cachedBboxY = y;
         }
@@ -289,6 +299,8 @@ export function createMovementStartStore(): MovementStartStore {
 export const MovementStartsResource = new Resource<MovementStartStore>("MovementStartsResource");
 const spawnedMovementStarts = new WeakMap<object, { x: number; y: number }>();
 const aabbBroadphase = new AabbBroadphase(256, 256, 4096);
+let hitDispScratch = new Float64Array(512);
+let hurtDispScratch = new Float64Array(512);
 const ZERO_VEC = { x: 0, y: 0 };
 
 /**
@@ -362,19 +374,14 @@ function aHitsB(a: CollisionHitter, b: CollisionVulnerability) {
     return false;
 }
 
-function translateAabb(bbox: BBox, { x, y }: { x: number, y: number }): BBox {
-    return {
-        minX: bbox.minX + x,
-        minY: bbox.minY + y,
-        maxX: bbox.maxX + x,
-        maxY: bbox.maxY + y,
-    };
-}
-
-function rotateAabb(bbox: BBox, angle: number | Angle): BBox {
+function rotateAabbInto(bbox: BBox, angle: number | Angle, out: BBox): void {
     const rad = typeof angle === 'number' ? angle : angle.angle;
     if (rad === 0) {
-        return { minX: bbox.minX, minY: bbox.minY, maxX: bbox.maxX, maxY: bbox.maxY };
+        out.minX = bbox.minX;
+        out.minY = bbox.minY;
+        out.maxX = bbox.maxX;
+        out.maxY = bbox.maxY;
+        return;
     }
     const c = Math.cos(rad);
     const s = Math.sin(rad);
@@ -391,12 +398,10 @@ function rotateAabb(bbox: BBox, angle: number | Angle): BBox {
     const ry2 = x1 * s + y0 * c;
     const rx3 = x1 * c - y1 * s;
     const ry3 = x1 * s + y1 * c;
-    return {
-        minX: Math.min(rx0, rx1, rx2, rx3),
-        minY: Math.min(ry0, ry1, ry2, ry3),
-        maxX: Math.max(rx0, rx1, rx2, rx3),
-        maxY: Math.max(ry0, ry1, ry2, ry3),
-    };
+    out.minX = Math.min(rx0, rx1, rx2, rx3);
+    out.minY = Math.min(ry0, ry1, ry2, ry3);
+    out.maxX = Math.max(rx0, rx1, rx2, rx3);
+    out.maxY = Math.max(ry0, ry1, ry2, ry3);
 }
 
 export const UpdateHitboxHullSystem = new System({
@@ -456,15 +461,24 @@ export const CollisionSystem = new System({
         aabbBroadphase.ensureCapacity(hitCount, hurtCount, maxPairs);
         const hitAabbs = aabbBroadphase.hitAabbs;
         const hurtAabbs = aabbBroadphase.hurtAabbs;
+        if (hitDispScratch.length < hitCount * 2) {
+            hitDispScratch = new Float64Array(Math.max(hitCount * 2, hitDispScratch.length * 2));
+        }
+        if (hurtDispScratch.length < hurtCount * 2) {
+            hurtDispScratch = new Float64Array(Math.max(hurtCount * 2, hurtDispScratch.length * 2));
+        }
 
-        const hitboxEntries: HitboxEntry[] = new Array(hitCount);
-        const hurtboxEntries: HurtboxEntry[] = new Array(hurtCount);
-
-        function resolveDisplacement(
+        const fillDisplacement = (
             uuid: string,
             movement: MovementState | undefined,
-        ): { x: number; y: number } {
-            if (!movement) return ZERO_VEC;
+            arr: Float64Array,
+            idx2: number,
+        ): void => {
+            if (!movement) {
+                arr[idx2] = 0;
+                arr[idx2 + 1] = 0;
+                return;
+            }
             let sx: number;
             let sy: number;
             const startIdx = starts.indexById.get(uuid);
@@ -474,7 +488,11 @@ export const CollisionSystem = new System({
             } else {
                 const entity = entities.get(uuid);
                 const spawned = entity ? spawnedMovementStarts.get(entity) : undefined;
-                if (!spawned) return ZERO_VEC;
+                if (!spawned) {
+                    arr[idx2] = 0;
+                    arr[idx2 + 1] = 0;
+                    return;
+                }
                 spawnedMovementStarts.delete(entity!);
                 sx = spawned.x;
                 sy = spawned.y;
@@ -485,47 +503,46 @@ export const CollisionSystem = new System({
                 || Math.abs(dx) >= BOUNDARY
                 || Math.abs(dy) >= BOUNDARY
                 || (dx === 0 && dy === 0)) {
-                return ZERO_VEC;
+                arr[idx2] = 0;
+                arr[idx2 + 1] = 0;
+                return;
             }
-            return { x: dx, y: dy };
-        }
+            arr[idx2] = dx;
+            arr[idx2 + 1] = dy;
+        };
 
         for (let i = 0; i < hitCount; i++) {
-            const [hull, uuid, vulnerability, movement] = hitboxColliders[i];
-            const displacement = resolveDisplacement(uuid, movement);
+            const [hull, uuid, , movement] = hitboxColliders[i];
+            const idx2 = i << 1;
+            fillDisplacement(uuid, movement, hitDispScratch, idx2);
+            const dx = hitDispScratch[idx2];
+            const dy = hitDispScratch[idx2 + 1];
             const bbox = hull.bbox;
-            const minX = displacement.x > 0 ? bbox.minX - displacement.x : bbox.minX;
-            const minY = displacement.y > 0 ? bbox.minY - displacement.y : bbox.minY;
-            const maxX = displacement.x < 0 ? bbox.maxX - displacement.x : bbox.maxX;
-            const maxY = displacement.y < 0 ? bbox.maxY - displacement.y : bbox.maxY;
+            const minX = dx > 0 ? bbox.minX - dx : bbox.minX;
+            const minY = dy > 0 ? bbox.minY - dy : bbox.minY;
+            const maxX = dx < 0 ? bbox.maxX - dx : bbox.maxX;
+            const maxY = dy < 0 ? bbox.maxY - dy : bbox.maxY;
             const off = i << 2;
             // Conservative 0.5px pad guarantees zero false negatives under f32 rounding.
             hitAabbs[off] = minX - 0.5;
             hitAabbs[off + 1] = minY - 0.5;
             hitAabbs[off + 2] = maxX + 0.5;
             hitAabbs[off + 3] = maxY + 0.5;
-            hitboxEntries[i] = {
-                minX, minY, maxX, maxY,
-                uuid, hull, type: ColliderEntryType.hitbox,
-                displacement,
-                projectile: false,
-                position: movement ? movement.position : hull.pos,
-                vulnerability,
-            };
         }
 
         for (let i = 0; i < hurtCount; i++) {
-            const [hull, uuid, hitter, projectile, movement, lag] = hurtboxColliders[i];
+            const [hull, uuid, , projectile, movement, lag] = hurtboxColliders[i];
             const isProj = projectile !== undefined;
-            const displacement = resolveDisplacement(uuid, movement);
+            const idx2 = i << 1;
+            fillDisplacement(uuid, movement, hurtDispScratch, idx2);
+            const dx = hurtDispScratch[idx2];
+            const dy = hurtDispScratch[idx2 + 1];
             const bbox = hull.bbox;
-            let minX = isProj && displacement.x > 0 ? bbox.minX - displacement.x : bbox.minX;
-            let minY = isProj && displacement.y > 0 ? bbox.minY - displacement.y : bbox.minY;
-            let maxX = isProj && displacement.x < 0 ? bbox.maxX - displacement.x : bbox.maxX;
-            let maxY = isProj && displacement.y < 0 ? bbox.maxY - displacement.y : bbox.maxY;
-            let viewDelayMs: number | undefined;
+            let minX = isProj && dx > 0 ? bbox.minX - dx : bbox.minX;
+            let minY = isProj && dy > 0 ? bbox.minY - dy : bbox.minY;
+            let maxX = isProj && dx < 0 ? bbox.maxX - dx : bbox.maxX;
+            let maxY = isProj && dy < 0 ? bbox.maxY - dy : bbox.maxY;
             if (lag && lag.viewDelayMs > 0) {
-                viewDelayMs = lag.viewDelayMs;
                 minX -= LAG_COMPENSATION_SEARCH_MARGIN;
                 minY -= LAG_COMPENSATION_SEARCH_MARGIN;
                 maxX += LAG_COMPENSATION_SEARCH_MARGIN;
@@ -536,15 +553,6 @@ export const CollisionSystem = new System({
             hurtAabbs[off + 1] = minY - 0.5;
             hurtAabbs[off + 2] = maxX + 0.5;
             hurtAabbs[off + 3] = maxY + 0.5;
-            hurtboxEntries[i] = {
-                minX, minY, maxX, maxY,
-                uuid, hull, type: ColliderEntryType.hurtbox,
-                displacement,
-                projectile: isProj,
-                position: movement ? movement.position : hull.pos,
-                hitter,
-                viewDelayMs,
-            };
         }
 
         starts.indexById.clear();
@@ -556,6 +564,8 @@ export const CollisionSystem = new System({
         }
 
         const outPairs = aabbBroadphase.outPairs;
+        const hitboxEntries: (HitboxEntry | undefined)[] = new Array(hitCount);
+        const hurtboxEntries: (HurtboxEntry | undefined)[] = new Array(hurtCount);
         const contacts: { entry: HurtboxEntry, other: HitboxEntry, time: number }[] = [];
 
         // Cache per-hurtbox projectile metadata across multiple overlapping hitboxes.
@@ -566,8 +576,58 @@ export const CollisionSystem = new System({
         for (let p = 0; p < pairCount; p++) {
             const hurtIdx = outPairs[p << 1];
             const hitIdx = outPairs[(p << 1) + 1];
-            const entry = hurtboxEntries[hurtIdx];
-            const other = hitboxEntries[hitIdx];
+            let entry = hurtboxEntries[hurtIdx];
+            if (!entry) {
+                const [hull, uuid, hitter, projectile, movement, lag] = hurtboxColliders[hurtIdx];
+                const isProj = projectile !== undefined;
+                const dx = hurtDispScratch[hurtIdx << 1];
+                const dy = hurtDispScratch[(hurtIdx << 1) + 1];
+                const displacement = (dx === 0 && dy === 0) ? ZERO_VEC : { x: dx, y: dy };
+                const bbox = hull.bbox;
+                let minX = isProj && dx > 0 ? bbox.minX - dx : bbox.minX;
+                let minY = isProj && dy > 0 ? bbox.minY - dy : bbox.minY;
+                let maxX = isProj && dx < 0 ? bbox.maxX - dx : bbox.maxX;
+                let maxY = isProj && dy < 0 ? bbox.maxY - dy : bbox.maxY;
+                let viewDelayMs: number | undefined;
+                if (lag && lag.viewDelayMs > 0) {
+                    viewDelayMs = lag.viewDelayMs;
+                    minX -= LAG_COMPENSATION_SEARCH_MARGIN;
+                    minY -= LAG_COMPENSATION_SEARCH_MARGIN;
+                    maxX += LAG_COMPENSATION_SEARCH_MARGIN;
+                    maxY += LAG_COMPENSATION_SEARCH_MARGIN;
+                }
+                entry = {
+                    minX, minY, maxX, maxY,
+                    uuid, hull, type: ColliderEntryType.hurtbox,
+                    displacement,
+                    projectile: isProj,
+                    position: movement ? movement.position : hull.pos,
+                    hitter,
+                    viewDelayMs,
+                };
+                hurtboxEntries[hurtIdx] = entry;
+            }
+            let other = hitboxEntries[hitIdx];
+            if (!other) {
+                const [hull, uuid, vulnerability, movement] = hitboxColliders[hitIdx];
+                const dx = hitDispScratch[hitIdx << 1];
+                const dy = hitDispScratch[(hitIdx << 1) + 1];
+                const displacement = (dx === 0 && dy === 0) ? ZERO_VEC : { x: dx, y: dy };
+                const bbox = hull.bbox;
+                const minX = dx > 0 ? bbox.minX - dx : bbox.minX;
+                const minY = dy > 0 ? bbox.minY - dy : bbox.minY;
+                const maxX = dx < 0 ? bbox.maxX - dx : bbox.maxX;
+                const maxY = dy < 0 ? bbox.maxY - dy : bbox.maxY;
+                other = {
+                    minX, minY, maxX, maxY,
+                    uuid, hull, type: ColliderEntryType.hitbox,
+                    displacement,
+                    projectile: false,
+                    position: movement ? movement.position : hull.pos,
+                    vulnerability,
+                };
+                hitboxEntries[hitIdx] = other;
+            }
             if (other.uuid === entry.uuid) {
                 continue;
             }

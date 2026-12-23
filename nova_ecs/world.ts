@@ -25,6 +25,10 @@ import { DefaultMap, isPromise, topologicalSortList } from './utils';
 
 export const SingletonComponent = new Component<undefined>('SingletonComponent');
 const STEP_EVENT_TUPLE = [StepEvent, true] as const;
+const STEP_EVENT_ITEM: EcsEventWithEntities<unknown> = {
+    event: StepEvent as UnknownEvent,
+    data: true,
+};
 
 interface EcsEventWithEntities<Data> {
     event: EcsEvent<Data, any>;
@@ -70,6 +74,7 @@ export class World {
     private systems: Array<System> = []; // Not a map because order matters.
     private sortDirty = false;
     private systemsByEvent = new Map<UnknownEvent, BoundSystem[]>();
+    private systemsVersion = 0;
     singletonEntity: Entity;
 
     private eventQueue: EcsEventWithEntities<unknown>[] = [];
@@ -77,8 +82,8 @@ export class World {
     private queries = new QueryCache(
         this.entities,
         this.resources,
-        this.getArg.bind(this),
-        this.resolveArg.bind(this),
+        (arg, entity, event) => this.getArg(arg, entity, event),
+        (arg, entity, event) => this.resolveArg(arg, entity, event),
     );
     readonly events = new DefaultMap<UnknownEvent, SyncSubject<unknown>>(
         () => new SyncSubject()) as WorldEventsMap;
@@ -296,6 +301,7 @@ export class World {
             this.systems.push(system);
             this.sortDirty = true;
             this.systemsByEvent.clear();
+            this.systemsVersion++;
             this.nameSystemMap.set(system.name, system);
         }
 
@@ -312,6 +318,7 @@ export class World {
         this.sortables.push(marker);
         this.sortDirty = true;
         this.systemsByEvent.clear();
+        this.systemsVersion++;
         return this;
     }
 
@@ -384,6 +391,7 @@ export class World {
         }
         this.sortDirty = true;
         this.systemsByEvent.clear();
+        this.systemsVersion++;
 
         const removedQueries = new Set<Query>();
         this.collectQueries(system.query, removedQueries);
@@ -471,10 +479,11 @@ export class World {
             ? (STEP_EVENT_TUPLE as unknown as readonly [UnknownEvent, unknown])
             : [eventWithEntities.event as UnknownEvent, eventWithEntities.data];
         const useFastStep = isStep && entities === undefined;
+        const version = this.systemsVersion;
         for (let s = 0; s < sysCount; s++) {
             const bound = boundSystems[s];
             let queryEntry = bound.queryEntry;
-            if (this.systemsByEvent.get(eventWithEntities.event) !== boundSystems) {
+            if (this.systemsVersion !== version) {
                 if (this.nameSystemMap.get(bound.system.name) !== bound.system) {
                     continue;
                 }
@@ -526,10 +535,7 @@ export class World {
      * flush the queue by calling Systems on the entities they support.
      */
     step() {
-        this.eventQueue.push({
-            event: StepEvent as UnknownEvent,
-            data: true,
-        });
+        this.eventQueue.push(STEP_EVENT_ITEM);
 
         this.flush();
     }
@@ -649,6 +655,10 @@ export class World {
             }
             return queryCached.getResult();
         }
+
+    get cachedQueryCount(): number {
+        return this.queries.size;
+    }
 
     toString() {
         return `World(${this.name ?? 'unnamed'})`;
