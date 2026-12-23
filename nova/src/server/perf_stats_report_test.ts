@@ -124,4 +124,33 @@ describe('perf_stats_report', () => {
         expect(text).toContain('build-a');
         expect(text).toContain('Worst stalls (>100ms)');
     });
+
+    it('caps jsonPayload unwrapping depth and strips ANSI/control characters', () => {
+        const s = makeSample({
+            build: 'safe\x1b[31mRED\x1b[0m\x1b]0;title\x07\nline2',
+            env: {
+                ...makeSample().env,
+                renderer: 'gpu\x1b[2J\rclear',
+            },
+        });
+        let nested: unknown = { logType: PERF_STATS_LOG_TYPE, sample: s };
+        for (let i = 0; i < 8; i++) {
+            nested = { jsonPayload: nested };
+        }
+        const deepParsed = parsePerfStats(JSON.stringify(nested));
+        expect(deepParsed.samples.length).toBe(0);
+        expect(deepParsed.skipped).toBe(1);
+
+        const parsed = parsePerfStats(JSON.stringify({
+            logType: PERF_STATS_LOG_TYPE,
+            receivedAt: '2026-12-23T12:00:00.000Z',
+            sample: s,
+        }));
+        const formatted = formatPerfReport(buildPerfReport(parsed.samples, 0, 5));
+        expect(formatted).not.toContain('\x1b');
+        expect(formatted).not.toContain('\x07');
+        expect(formatted).not.toContain('\r');
+        expect(formatted).toContain('safeRED line2');
+        expect(formatted).toContain('gpu clear');
+    });
 });

@@ -164,7 +164,10 @@ export class PerfWindow {
         this.reset(now);
     }
 
-    reset(now: number): void {
+    reset(
+        now: number,
+        carryFrame?: { lastFrameAt: number; lastFrameHidden: boolean },
+    ): void {
         this.startedAt = now;
         this.kept = 0;
         this.frames = 0;
@@ -177,8 +180,8 @@ export class PerfWindow {
         this.phaseMs.landed = 0;
         this.phaseMs.transit = 0;
         this.hiddenMs = 0;
-        this.lastFrameAt = -1;
-        this.lastFrameHidden = false;
+        this.lastFrameAt = carryFrame ? carryFrame.lastFrameAt : -1;
+        this.lastFrameHidden = carryFrame ? carryFrame.lastFrameHidden : false;
         this.splitFrames = 0;
         this.tickerSum = 0;
         this.tickerMax = 0;

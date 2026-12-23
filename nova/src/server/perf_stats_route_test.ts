@@ -1,10 +1,11 @@
 import 'jasmine';
 import express from 'express';
 import { Server } from 'node:http';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MockGameData } from 'novadatainterface/MockGameData';
+import { PlayerStore } from './player_store';
 import { FRAME_HISTOGRAM_BUCKETS, PERF_STATS_LOG_TYPE, PERF_STATS_PATH, PERF_STATS_VERSION, PerfSample } from '../common/perf_stats';
 
 function makeSample(overrides: Partial<PerfSample> = {}): PerfSample {
@@ -109,27 +110,36 @@ describe('perf_stats_route', () => {
         });
     });
 
-    it('rate-limits per session and globally', () => {
+    it('rate-limits per IP and per session, and evicts oldest session instead of locking out', () => {
         const limiter = new PerfStatsRateLimiter({
-            globalBurst: 2,
+            globalBurst: 10,
             globalRefillMs: 1_000,
+            ipBurst: 2,
+            ipRefillMs: 2_000,
             sessionBurst: 2,
             sessionRefillMs: 4_000,
-            maxSessions: 10,
+            maxSessions: 2,
+            maxIps: 2,
             sessionIdleMs: 10_000,
+            pruneCooldownMs: 30_000,
         });
-        expect(limiter.allowAny(0)).toBeTrue();
-        expect(limiter.allowAny(0)).toBeTrue();
-        expect(limiter.allowAny(0)).toBeFalse();
-        expect(limiter.allowAny(1_000)).toBeTrue();
+        expect(limiter.allowIp('10.0.0.1', 0)).toBeTrue();
+        expect(limiter.allowIp('10.0.0.1', 0)).toBeTrue();
+        expect(limiter.allowIp('10.0.0.1', 0)).toBeFalse();
+        expect(limiter.allowIp('10.0.0.1', 2_000)).toBeTrue();
 
         expect(limiter.allowSession('session-0001', 0)).toBeTrue();
         expect(limiter.allowSession('session-0001', 0)).toBeTrue();
         expect(limiter.allowSession('session-0001', 0)).toBeFalse();
         expect(limiter.allowSession('session-0001', 4_000)).toBeTrue();
+
+        // Fill capacity and verify oldest session is evicted rather than rejecting new sessions
+        expect(limiter.allowSession('session-0002', 4_100)).toBeTrue();
+        expect(limiter.allowSession('session-0003', 4_200)).toBeTrue();
+        expect(limiter.sessionCount).toBe(2);
     });
 
-    it('writes JSONL files lazily and enforces byte caps', async () => {
+    it('writes JSONL files lazily, enforces byte caps, rejects symlinks, and bounds queue depth', async () => {
         const dir = await mkdtemp(join(tmpdir(), 'novajs-perf-sink-'));
         try {
             const warnings: string[] = [];
@@ -153,9 +163,46 @@ describe('perf_stats_route', () => {
             expect(lines.length).toBeGreaterThanOrEqual(1);
             expect(lines.length).toBeLessThan(4);
             expect(warnings.length).toBe(1);
+
+            // Invalid date stamp dropped
+            const invalidWarnings: string[] = [];
+            const invalidSink = new FilePerfStatsSink(dir, 100_000, 100_000, m => invalidWarnings.push(m));
+            invalidSink.write({ ...record, receivedAt: '../escape!' });
+            await invalidSink.flushed();
+            expect(invalidWarnings.some(w => w.includes('invalid date stamp'))).toBeTrue();
+
+            // Pending queue backpressure
+            const bpWarnings: string[] = [];
+            const bpSink = new FilePerfStatsSink(dir, 100_000, 100_000, m => bpWarnings.push(m), 1);
+            bpSink.write({ ...record, receivedAt: '2026-12-24T00:00:00.000Z' });
+            bpSink.write({ ...record, receivedAt: '2026-12-24T00:00:00.000Z' });
+            bpSink.write({ ...record, receivedAt: '2026-12-24T00:00:00.000Z' });
+            await bpSink.flushed();
+            expect(bpWarnings.some(w => w.includes('pending write queue full'))).toBeTrue();
+
+            // Symlink rejection via O_NOFOLLOW
+            const victim = join(dir, 'victim.txt');
+            await writeFile(victim, 'original');
+            await symlink(victim, join(dir, '2026-12-25.jsonl'));
+            const symWarnings: string[] = [];
+            const symSink = new FilePerfStatsSink(dir, 100_000, 100_000, m => symWarnings.push(m));
+            symSink.write({ ...record, receivedAt: '2026-12-25T00:00:00.000Z' });
+            await symSink.flushed();
+            expect(await readFile(victim, 'utf8')).toBe('original');
+            expect(symWarnings.length).toBeGreaterThanOrEqual(1);
         } finally {
             await rm(dir, { recursive: true, force: true });
         }
+    });
+
+    it('reports accurate disabled status when turned off by caller', () => {
+        const app = express();
+        const status = installPerfStats(app, {
+            enabled: false,
+            env: { NODE_ENV: 'development' },
+            defaultDir: '/unused',
+        });
+        expect(status).toBe('off (disabled by caller)');
     });
 
     it('emits JSONL lines to stdout sink', () => {
@@ -173,7 +220,7 @@ describe('perf_stats_route', () => {
         expect(JSON.parse(lines[0]).logType).toBe(PERF_STATS_LOG_TYPE);
     });
 
-    it('hard-disables /perf_stats (404, meta=off, no dir created) in NODE_ENV=production', async () => {
+    it('hard-disables /perf_stats (404, meta=off, no dir created) in NODE_ENV=production even with playerStore', async () => {
         const dir = await mkdtemp(join(tmpdir(), 'novajs-perf-prod-'));
         const perfDir = join(dir, 'perf_stats');
         const htmlPath = join(dir, 'index.html');
@@ -184,20 +231,24 @@ describe('perf_stats_route', () => {
         await writeFile(mapPath, '{}');
 
         try {
-            const app = express();
+            const store = new PlayerStore(join(dir, 'players.json'));
+            await store.ready;
+
+            // Production mode with playerStore: must return 404 (not 413/400 from global 10mb parser)
+            const prodApp = express();
             setupRoutes(
                 new MockGameData(),
-                app,
+                prodApp,
                 htmlPath,
                 bundlePath,
                 mapPath,
                 '/dev/null',
                 undefined,
-                undefined,
+                store,
                 {},
                 { env: { NODE_ENV: 'production', NOVA_PERF_STATS: 'stdout' }, defaultDir: perfDir },
             );
-            await withServer(app, async baseUrl => {
+            await withServer(prodApp, async baseUrl => {
                 const page = await fetch(`${baseUrl}/`);
                 const html = await page.text();
                 expect(html).toContain('<meta name="nova-perf-stats" content="off">');
@@ -208,9 +259,40 @@ describe('perf_stats_route', () => {
                     body: JSON.stringify(makeSample()),
                 });
                 expect(post.status).toBe(404);
+
+                // Malformed JSON must still 404 immediately rather than triggering global express.json error
+                const malformed = await fetch(`${baseUrl}${PERF_STATS_PATH}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{bad json',
+                });
+                expect(malformed.status).toBe(404);
             });
             const entries = await readdir(dir);
             expect(entries).not.toContain('perf_stats');
+
+            // Dev mode with playerStore: must enforce 16 KB limit (413), not global 10 MB parser
+            const devApp = express();
+            setupRoutes(
+                new MockGameData(),
+                devApp,
+                htmlPath,
+                bundlePath,
+                mapPath,
+                '/dev/null',
+                undefined,
+                store,
+                {},
+                { env: { NODE_ENV: 'development', NOVA_PERF_STATS: 'file' }, defaultDir: perfDir },
+            );
+            await withServer(devApp, async baseUrl => {
+                const oversized = await fetch(`${baseUrl}${PERF_STATS_PATH}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ padding: 'x'.repeat(20_000) }),
+                });
+                expect(oversized.status).toBe(413);
+            });
         } finally {
             await rm(dir, { recursive: true, force: true });
         }

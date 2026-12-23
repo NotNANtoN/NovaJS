@@ -3,6 +3,7 @@ import { isLeft, isRight } from 'nova_ecs/either';
 import {
     FRAME_HISTOGRAM_BUCKETS,
     injectPerfStatsMeta,
+    isProductionEnv,
     parsePerfStatsMode,
     PERF_STATS_VERSION,
     PerfSample,
@@ -67,20 +68,27 @@ function makeSample(overrides: Partial<PerfSample> = {}): PerfSample {
 
 describe('perf_stats schema and gating', () => {
     it('hard-disables telemetry in production regardless of NOVA_PERF_STATS', () => {
+        expect(isProductionEnv({ NODE_ENV: 'production' })).toBeTrue();
+        expect(isProductionEnv({ NODE_ENV: ' Production ' })).toBeTrue();
+        expect(isProductionEnv({ NODE_ENV: 'development' })).toBeFalse();
         expect(perfStatsEnabledFromEnv({ NODE_ENV: 'production' })).toBeFalse();
+        expect(perfStatsEnabledFromEnv({ NODE_ENV: ' Production ', NOVA_PERF_STATS: 'stdout' })).toBeFalse();
         expect(perfStatsEnabledFromEnv({ NODE_ENV: 'production', NOVA_PERF_STATS: 'stdout' })).toBeFalse();
         expect(perfStatsEnabledFromEnv({ NODE_ENV: 'production', NOVA_PERF_STATS: 'file' })).toBeFalse();
         expect(perfStatsEnabledFromEnv({ NODE_ENV: 'production', NOVA_PERF_STATS: 'both' })).toBeFalse();
     });
 
-    it('supports dev sink modes and explicit opt-out', () => {
+    it('supports dev sink modes and explicit opt-out including empty string', () => {
         expect(parsePerfStatsMode(undefined)).toBe('file');
+        expect(parsePerfStatsMode('')).toBe('off');
+        expect(parsePerfStatsMode('   ')).toBe('off');
         expect(parsePerfStatsMode('stdout')).toBe('stdout');
         expect(parsePerfStatsMode('both')).toBe('both');
         expect(parsePerfStatsMode('0')).toBe('off');
         expect(parsePerfStatsMode('off')).toBe('off');
         expect(parsePerfStatsMode('false')).toBe('off');
         expect(perfStatsEnabledFromEnv({ NODE_ENV: 'development' })).toBeTrue();
+        expect(perfStatsEnabledFromEnv({ NODE_ENV: 'development', NOVA_PERF_STATS: '' })).toBeFalse();
         expect(perfStatsEnabledFromEnv({ NODE_ENV: 'development', NOVA_PERF_STATS: 'stdout' })).toBeTrue();
         expect(perfStatsEnabledFromEnv({ NODE_ENV: 'development', NOVA_PERF_STATS: '0' })).toBeFalse();
         expect(perfStatsEnabledFromEnv({ NODE_ENV: 'development', NOVA_PERF_STATS: 'off' })).toBeFalse();
@@ -93,6 +101,12 @@ describe('perf_stats schema and gating', () => {
         const offHtml = injectPerfStatsMeta(onHtml, false);
         expect(offHtml).toContain('<meta name="nova-perf-stats" content="off">');
         expect(offHtml).not.toContain('content="on"');
+
+        // Unquoted meta attribute is also replaced cleanly
+        const unquoted = '<html><head><meta name=nova-perf-stats content=on></head></html>';
+        const replacedUnquoted = injectPerfStatsMeta(unquoted, false);
+        expect(replacedUnquoted).toContain('<meta name="nova-perf-stats" content="off">');
+        expect(replacedUnquoted).not.toContain('content=on');
 
         // Minimal fixture without <head> is untouched
         expect(injectPerfStatsMeta('<script src="browser_bundle.js"></script>', true))

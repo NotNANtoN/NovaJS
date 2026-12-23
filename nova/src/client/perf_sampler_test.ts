@@ -1,7 +1,17 @@
 import 'jasmine';
+import { Entity } from 'nova_ecs/entity';
+import { World } from 'nova_ecs/world';
+import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { ENTITY_COUNT_KEYS, FRAME_HISTOGRAM_BUCKETS, MAX_STALLS_PER_SAMPLE } from '../common/perf_stats';
+import { ProjectileComponent, ProjectileDataComponent } from '../nova_plugin/projectile_data';
 import { histogramBucket, nearestRank, PerfWindow } from './perf_sampler';
-import { loadPerfStatsEnabled, setPerfStatsEnabled, StorageLike } from './perf_telemetry';
+import {
+    countSystemEntities,
+    isMissileGuidance,
+    loadPerfStatsEnabled,
+    setPerfStatsEnabled,
+    StorageLike,
+} from './perf_telemetry';
 
 function makeStorage(): StorageLike {
     const map = new Map<string, string>();
@@ -123,5 +133,54 @@ describe('PerfWindow sampler', () => {
         expect(loadPerfStatsEnabled(storage)).toBeFalse();
         setPerfStatsEnabled(true, storage);
         expect(loadPerfStatsEnabled(storage)).toBeTrue();
+    });
+
+    it('carries lastFrameAt across periodic reset without dropping the boundary interval', () => {
+        const win = new PerfWindow(0);
+        win.beginFrame(100, 'space', false);
+        win.endFrame(5, false);
+        win.beginFrame(120, 'space', false);
+        win.endFrame(5, false);
+
+        const first = win.summarize(125, false);
+        expect(first.frames.count).toBe(1);
+
+        win.reset(125, { lastFrameAt: 120, lastFrameHidden: false });
+        win.beginFrame(140, 'space', false); // 20ms interval from carried 120ms frame
+        win.endFrame(5, false);
+        const second = win.summarize(145, false);
+        expect(second.frames.count).toBe(1);
+        expect(second.frames.meanMs).toBe(20);
+    });
+
+    it('classifies only guided/rocket projectiles as missiles (not proxRadius=1 guns)', () => {
+        expect(isMissileGuidance('guided')).toBeTrue();
+        expect(isMissileGuidance('rocket')).toBeTrue();
+        expect(isMissileGuidance('unguided')).toBeFalse();
+        expect(isMissileGuidance('turret')).toBeFalse();
+        expect(isMissileGuidance(undefined)).toBeFalse();
+
+        const world = new World();
+        const gunProj = new Entity();
+        gunProj.components.set(ProjectileComponent, { id: 'gun' });
+        gunProj.components.set(ProjectileDataComponent, {
+            ...getDefaultProjectileWeaponData(),
+            guidance: 'unguided' as const,
+            proxRadius: 1,
+        });
+        const missile = new Entity();
+        missile.components.set(ProjectileComponent, { id: 'missile' });
+        missile.components.set(ProjectileDataComponent, {
+            ...getDefaultProjectileWeaponData(),
+            guidance: 'guided' as const,
+            proxRadius: 20,
+        });
+        world.entities.set('p1', gunProj);
+        world.entities.set('p2', missile);
+
+        const counts = new Float64Array(ENTITY_COUNT_KEYS.length);
+        countSystemEntities(world, counts);
+        expect(counts[ENTITY_COUNT_KEYS.indexOf('projectiles')]).toBe(2);
+        expect(counts[ENTITY_COUNT_KEYS.indexOf('missiles')]).toBe(1);
     });
 });

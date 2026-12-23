@@ -1,4 +1,5 @@
 import type * as PIXI from 'pixi.js';
+import type { Entity } from 'nova_ecs/entity';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import type { World } from 'nova_ecs/world';
 import { v4 } from 'uuid';
@@ -95,6 +96,23 @@ function isHidden(): boolean {
     return typeof document !== 'undefined' && document.hidden === true;
 }
 
+function clamp(value: number, min: number, max: number): number {
+    if (!Number.isFinite(value)) {
+        return min;
+    }
+    if (value < min) return min;
+    if (value > max) return max;
+    return value;
+}
+
+/**
+ * Classifies a projectile weapon guidance type as a missile/rocket rather than
+ * relying on `proxRadius > 0` (which defaults to 1 on ordinary guns/turrets).
+ */
+export function isMissileGuidance(guidance: string | undefined): boolean {
+    return guidance === 'guided' || guidance === 'rocket';
+}
+
 function sendPerfSample(body: string, final: boolean): void {
     try {
         if (final && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
@@ -145,20 +163,62 @@ function readRendererString(renderer: unknown): string | null {
     return typeof r.name === 'string' && r.name.trim() ? r.name.trim().slice(0, 200) : null;
 }
 
-function countSystemEntities(world: World, out: Float64Array): void {
+class PlayerEntityCache {
+    private world: World | undefined;
+    private entityId: string | undefined;
+
+    clear(): void {
+        this.world = undefined;
+        this.entityId = undefined;
+    }
+
+    get(world: World): Entity | undefined {
+        if (this.world === world && this.entityId !== undefined) {
+            const cached = world.entities.get(this.entityId);
+            if (cached?.components.has(PlayerShipSelector)) {
+                return cached;
+            }
+            this.entityId = undefined;
+        }
+        this.world = world;
+        for (const [id, entity] of world.entities) {
+            if (entity.components.has(PlayerShipSelector)) {
+                this.entityId = id;
+                return entity;
+            }
+        }
+        return undefined;
+    }
+}
+
+export function countSystemEntities(
+    world: World,
+    out: Float64Array,
+    playerEntity?: Entity,
+): void {
     out.fill(0);
     const screen = world.resources.get(ScreenSize);
     let focusX = 0;
     let focusY = 0;
     let hasFocus = false;
-    for (const entity of world.entities.values()) {
-        if (entity.components.has(PlayerShipSelector)) {
-            const move = entity.components.get(MovementStateComponent);
-            if (move) {
-                focusX = move.position.x;
-                focusY = move.position.y;
-                hasFocus = true;
-                break;
+    const focusEntity = playerEntity;
+    if (focusEntity) {
+        const move = focusEntity.components.get(MovementStateComponent);
+        if (move) {
+            focusX = move.position.x;
+            focusY = move.position.y;
+            hasFocus = true;
+        }
+    } else {
+        for (const entity of world.entities.values()) {
+            if (entity.components.has(PlayerShipSelector)) {
+                const move = entity.components.get(MovementStateComponent);
+                if (move) {
+                    focusX = move.position.x;
+                    focusY = move.position.y;
+                    hasFocus = true;
+                    break;
+                }
             }
         }
     }
@@ -179,7 +239,7 @@ function countSystemEntities(world: World, out: Float64Array): void {
         } else if (components.has(ProjectileComponent)) {
             kind = COUNT_INDEX.projectiles;
             onScreenKind = COUNT_INDEX.onScreenProjectiles;
-            if ((components.get(ProjectileDataComponent)?.proxRadius ?? 0) > 0) {
+            if (isMissileGuidance(components.get(ProjectileDataComponent)?.guidance)) {
                 out[COUNT_INDEX.missiles]++;
             }
         } else if (components.has(ExplosionDataComponent)) {
@@ -214,25 +274,24 @@ function countSystemEntities(world: World, out: Float64Array): void {
     }
 }
 
-function detectPhase(world: World | undefined): PerfPhase {
+function detectPhase(world: World | undefined, playerCache: PlayerEntityCache): PerfPhase {
     if (!world) {
         return 'transit';
     }
     if (isSpaceportOpen(world)) {
         return 'landed';
     }
-    for (const entity of world.entities.values()) {
-        if (entity.components.has(PlayerShipSelector)) {
-            if (entity.components.has(JumpStateComponent)) {
-                return 'transit';
-            }
-            if (entity.components.has(LandingStateComponent)) {
-                return 'landed';
-            }
-            return 'space';
-        }
+    const player = playerCache.get(world);
+    if (!player) {
+        return 'transit';
     }
-    return 'transit';
+    if (player.components.has(JumpStateComponent)) {
+        return 'transit';
+    }
+    if (player.components.has(LandingStateComponent)) {
+        return 'landed';
+    }
+    return 'space';
 }
 
 export interface PerfTelemetryHost {
@@ -258,13 +317,17 @@ class PerfTelemetry implements PerfTelemetryHandle {
     private seq = 0;
     private readonly window: PerfWindow;
     private readonly countsBuf = new Float64Array(ENTITY_COUNT_KEYS.length);
+    private readonly playerCache = new PlayerEntityCache();
     private readonly renderer: string | null;
     private readonly enabledFn: () => boolean;
+    private readonly usesDefaultEnabled: boolean;
+    private enabled: boolean;
     private readonly sendFn: (body: string, final: boolean) => void;
     private windowSystem: string | null = null;
     private systemChanges = 0;
     private lastSampleValue: PerfSample | undefined;
     private frameStartAt = 0;
+    private frameStartHidden = false;
     private renderStartAt = 0;
     private longTasksSupported = false;
     private observer: PerformanceObserver | undefined;
@@ -277,38 +340,46 @@ class PerfTelemetry implements PerfTelemetryHandle {
     private readonly onFrameEnd: () => void;
     private readonly onVisibilityChange: () => void;
     private readonly onPageHide: () => void;
+    private readonly onStorage: (event: StorageEvent) => void;
 
     constructor(private readonly host: PerfTelemetryHost) {
         const now = performance.now();
         this.window = new PerfWindow(now);
         this.renderer = readRendererString(host.app.renderer);
+        this.usesDefaultEnabled = host.enabled === undefined;
         this.enabledFn = host.enabled ?? loadPerfStatsEnabled;
+        this.enabled = this.enabledFn();
         this.sendFn = host.send ?? sendPerfSample;
 
         this.onFrameStart = () => {
-            if (!this.enabledFn()) {
+            if (!this.enabled) {
                 return;
             }
             const t = performance.now();
-            this.frameStartAt = t;
-            const sys = this.host.getSystem();
             const hidden = isHidden();
-            const phase = detectPhase(sys);
+            this.frameStartAt = t;
+            this.frameStartHidden = hidden;
+            const sys = this.host.getSystem();
+            const phase = detectPhase(sys, this.playerCache);
             if (!this.windowSystem && sys) {
                 this.windowSystem = sys.resources.get(SystemIdResource) ?? null;
             }
             this.window.beginFrame(t, phase, hidden);
-            const interval = this.window.hasSpaceTime ? SPACE_SAMPLE_MS : LANDED_SAMPLE_MS;
-            if (t - this.window.windowStart >= interval) {
-                this.flush('periodic');
-            }
         };
 
         this.onPreRender = () => {
+            if (!this.enabled) {
+                this.renderStartAt = 0;
+                return;
+            }
             this.renderStartAt = performance.now();
         };
 
         this.onPostRender = () => {
+            if (!this.enabled) {
+                this.renderStartAt = 0;
+                return;
+            }
             if (this.renderStartAt > 0) {
                 this.window.noteRender(performance.now() - this.renderStartAt);
                 this.renderStartAt = 0;
@@ -316,11 +387,23 @@ class PerfTelemetry implements PerfTelemetryHandle {
         };
 
         this.onFrameEnd = () => {
-            if (!this.enabledFn() || this.frameStartAt <= 0) {
+            if (!this.enabled || this.frameStartAt <= 0) {
+                this.frameStartAt = 0;
                 return;
             }
-            this.window.endFrame(performance.now() - this.frameStartAt, isHidden());
+            const nowEnd = performance.now();
+            const hidden = isHidden();
+            this.window.endFrame(nowEnd - this.frameStartAt, hidden);
+            const carry = {
+                lastFrameAt: this.frameStartAt,
+                lastFrameHidden: this.frameStartHidden,
+            };
             this.frameStartAt = 0;
+
+            const interval = this.window.hasSpaceTime ? SPACE_SAMPLE_MS : LANDED_SAMPLE_MS;
+            if (nowEnd - this.window.windowStart >= interval) {
+                this.flushWithCarry('periodic', carry);
+            }
         };
 
         this.onVisibilityChange = () => {
@@ -331,6 +414,15 @@ class PerfTelemetry implements PerfTelemetryHandle {
 
         this.onPageHide = () => {
             this.flush('final');
+        };
+
+        this.onStorage = (event: StorageEvent) => {
+            if (!this.usesDefaultEnabled) {
+                return;
+            }
+            if (event.key === PERF_STATS_STORAGE_KEY || event.key === null) {
+                this.syncEnabled();
+            }
         };
 
         const ticker = host.app.ticker;
@@ -345,6 +437,9 @@ class PerfTelemetry implements PerfTelemetryHandle {
                 if (Array.isArray(supported) && supported.includes('longtask')) {
                     this.longTasksSupported = true;
                     this.observer = new PerformanceObserver(list => {
+                        if (!this.enabled) {
+                            return;
+                        }
                         for (const entry of list.getEntries()) {
                             this.window.noteLongTask(entry.startTime, entry.duration);
                         }
@@ -357,12 +452,15 @@ class PerfTelemetry implements PerfTelemetryHandle {
         }
 
         this.countTimer = setInterval(() => {
-            if (!this.enabledFn() || isHidden()) {
+            if (this.usesDefaultEnabled) {
+                this.syncEnabled();
+            }
+            if (!this.enabled || isHidden()) {
                 return;
             }
             const sys = this.host.getSystem();
             if (sys) {
-                countSystemEntities(sys, this.countsBuf);
+                countSystemEntities(sys, this.countsBuf, this.playerCache.get(sys));
                 this.window.noteCounts(this.countsBuf);
             }
             const perf = performance as Performance & { memory?: { usedJSHeapSize?: number } };
@@ -377,6 +475,20 @@ class PerfTelemetry implements PerfTelemetryHandle {
         }
         if (typeof window !== 'undefined') {
             window.addEventListener('pagehide', this.onPageHide);
+            window.addEventListener('storage', this.onStorage);
+        }
+    }
+
+    private syncEnabled(): void {
+        const next = this.enabledFn();
+        if (next === this.enabled) {
+            return;
+        }
+        this.enabled = next;
+        if (!next) {
+            this.renderStartAt = 0;
+            this.frameStartAt = 0;
+            this.window.reset(performance.now());
         }
     }
 
@@ -385,13 +497,15 @@ class PerfTelemetry implements PerfTelemetryHandle {
     }
 
     noteStep(ms: number): void {
-        if (this.enabledFn()) {
+        if (this.enabled) {
             this.window.noteStep(ms);
         }
     }
 
     onSystemChange(systemId: string | null): void {
-        if (!this.enabledFn()) {
+        this.playerCache.clear();
+        if (!this.enabled) {
+            this.windowSystem = systemId;
             return;
         }
         if (this.windowSystem && systemId && systemId !== this.windowSystem) {
@@ -407,26 +521,51 @@ class PerfTelemetry implements PerfTelemetryHandle {
 
     setEnabled(enabled: boolean): void {
         setPerfStatsEnabled(enabled);
+        this.enabled = enabled;
         if (!enabled) {
+            this.renderStartAt = 0;
+            this.frameStartAt = 0;
             this.window.reset(performance.now());
         }
     }
 
     isEnabled(): boolean {
-        return this.enabledFn();
+        return this.enabled;
     }
 
     flush(mode: 'periodic' | 'systemChange' | 'final' = 'periodic'): PerfSample | undefined {
+        return this.flushWithCarry(mode, undefined);
+    }
+
+    private flushWithCarry(
+        mode: 'periodic' | 'systemChange' | 'final',
+        carryFrame: { lastFrameAt: number; lastFrameHidden: boolean } | undefined,
+    ): PerfSample | undefined {
         const now = performance.now();
+        if (!this.enabled || this.window.frameCount === 0) {
+            this.window.reset(now, mode === 'periodic' ? carryFrame : undefined);
+            this.systemChanges = 0;
+            return undefined;
+        }
+
+        // Drain any queued longtask entries before summarizing so stalls near
+        // the end of the window receive accurate longTaskMs attribution.
+        if (this.observer) {
+            try {
+                const pending = this.observer.takeRecords();
+                for (const entry of pending) {
+                    this.window.noteLongTask(entry.startTime, entry.duration);
+                }
+            } catch {
+                // Ignore observers that do not support takeRecords.
+            }
+        }
+
         const measured = this.window.summarize(now, this.longTasksSupported);
         const system = this.windowSystem;
         const systemChanges = this.systemChanges;
-        this.window.reset(now);
+        this.window.reset(now, mode === 'periodic' ? carryFrame : undefined);
         this.systemChanges = 0;
-
-        if (!this.enabledFn() || measured.frames.count === 0) {
-            return undefined;
-        }
 
         const nav = typeof navigator !== 'undefined'
             ? (navigator as Navigator & { deviceMemory?: number })
@@ -444,11 +583,21 @@ class PerfTelemetry implements PerfTelemetryHandle {
             env: {
                 userAgent: (nav?.userAgent ?? '').slice(0, 400),
                 renderer: this.renderer,
-                devicePixelRatio: typeof devicePixelRatio === 'number' ? devicePixelRatio : 1,
-                canvasWidth: Math.round(canvas?.width ?? 0),
-                canvasHeight: Math.round(canvas?.height ?? 0),
-                hardwareConcurrency: nav?.hardwareConcurrency ?? null,
-                deviceMemoryGB: nav?.deviceMemory ?? null,
+                devicePixelRatio: clamp(
+                    typeof devicePixelRatio === 'number' ? devicePixelRatio : 1,
+                    0,
+                    16,
+                ),
+                canvasWidth: Math.round(clamp(canvas?.width ?? 0, 0, 32_768)),
+                canvasHeight: Math.round(clamp(canvas?.height ?? 0, 0, 32_768)),
+                hardwareConcurrency: typeof nav?.hardwareConcurrency === 'number'
+                    && Number.isFinite(nav.hardwareConcurrency)
+                    ? Math.round(clamp(nav.hardwareConcurrency, 0, 4_096))
+                    : null,
+                deviceMemoryGB: typeof nav?.deviceMemory === 'number'
+                    && Number.isFinite(nav.deviceMemory)
+                    ? clamp(nav.deviceMemory, 0, 10_000)
+                    : null,
             },
         };
         this.lastSampleValue = sample;
@@ -476,6 +625,7 @@ class PerfTelemetry implements PerfTelemetryHandle {
         }
         if (typeof window !== 'undefined') {
             window.removeEventListener('pagehide', this.onPageHide);
+            window.removeEventListener('storage', this.onStorage);
         }
     }
 }

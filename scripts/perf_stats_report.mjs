@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 
@@ -36,47 +37,80 @@ try {
     let stallLimit = 15;
     const inputs = [];
     for (let i = 0; i < args.length; i++) {
-        if (args[i] === '--json') {
+        const arg = args[i];
+        if (arg === '--json') {
             continue;
         }
-        if (args[i] === '--stalls') {
-            const parsed = Number(args[++i]);
-            if (Number.isFinite(parsed) && parsed >= 0) {
-                stallLimit = Math.floor(parsed);
+        if (arg === '--stalls') {
+            const raw = args[++i];
+            const parsed = Number(raw);
+            if (raw === undefined || !Number.isInteger(parsed) || parsed < 0) {
+                console.error(`invalid --stalls value: ${raw ?? '(missing)'}`);
+                process.exitCode = 2;
+                break;
             }
+            stallLimit = parsed;
             continue;
         }
-        inputs.push(args[i]);
+        if (arg.startsWith('--')) {
+            console.error(`unknown option: ${arg}`);
+            process.exitCode = 2;
+            break;
+        }
+        inputs.push(arg);
     }
-    if (inputs.length === 0) {
+
+    if (!process.exitCode && inputs.length === 0) {
         inputs.push(path.join(root, 'perf_stats'));
     }
 
     const files = [];
-    for (const input of inputs) {
-        if (!fs.existsSync(input)) {
-            console.error(`no such file or directory: ${input}`);
-            process.exitCode = 2;
-            break;
-        }
-        if (fs.statSync(input).isDirectory()) {
-            for (const name of fs.readdirSync(input).sort()) {
-                if (name.endsWith('.jsonl') || name.endsWith('.json')) {
-                    files.push(path.join(input, name));
-                }
+    if (!process.exitCode) {
+        for (const input of inputs) {
+            if (!fs.existsSync(input)) {
+                console.error(`no such file or directory: ${input}`);
+                process.exitCode = 2;
+                break;
             }
-        } else {
-            files.push(input);
+            if (fs.statSync(input).isDirectory()) {
+                for (const name of fs.readdirSync(input).sort()) {
+                    if (!name.endsWith('.jsonl') && !name.endsWith('.json')) {
+                        continue;
+                    }
+                    const full = path.join(input, name);
+                    if (fs.statSync(full).isFile()) {
+                        files.push(full);
+                    }
+                }
+            } else {
+                files.push(input);
+            }
         }
     }
 
     if (!process.exitCode) {
         const samples = [];
         let skipped = 0;
-        for (const file of files) {
-            const parsed = parsePerfStats(fs.readFileSync(file, 'utf8'));
-            samples.push(...parsed.samples);
+        const append = parsed => {
+            for (const entry of parsed.samples) {
+                samples.push(entry);
+            }
             skipped += parsed.skipped;
+        };
+
+        for (const file of files) {
+            if (file.endsWith('.jsonl')) {
+                const stream = fs.createReadStream(file, { encoding: 'utf8' });
+                const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+                for await (const line of rl) {
+                    if (!line.trim()) {
+                        continue;
+                    }
+                    append(parsePerfStats(line));
+                }
+            } else {
+                append(parsePerfStats(fs.readFileSync(file, 'utf8')));
+            }
         }
         const report = buildPerfReport(samples, skipped, stallLimit);
         console.log(asJson ? JSON.stringify(report, null, 2) : formatPerfReport(report));

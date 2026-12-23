@@ -20,7 +20,7 @@ import {
 import { normalizeRealmMode } from '../nova_plugin/realm';
 import { PlanetBarChatStore } from './planet_bar_chat';
 import { recordServerLog, redactPilotToken, redactSensitiveTokens } from './server_log_buffer';
-import { injectPerfStatsMeta, perfStatsEnabledFromEnv } from '../common/perf_stats';
+import { injectPerfStatsMeta, isProductionEnv, perfStatsEnabledFromEnv } from '../common/perf_stats';
 import { installPerfStats } from './perf_stats_route';
 
 export interface SetupPerfStatsOptions {
@@ -251,7 +251,7 @@ class GameDataServer {
         private readonly debug: DebugRouteOptions = {},
         private readonly perfStatsOptions: SetupPerfStatsOptions = {}) {
         const env = perfStatsOptions.env ?? process.env;
-        this.perfStatsEnabled = env.NODE_ENV === 'production'
+        this.perfStatsEnabled = isProductionEnv(env)
             ? false
             : (perfStatsOptions.enabled ?? perfStatsEnabledFromEnv(env));
         this.perfStatsStatus = this.setupRoutes(env);
@@ -361,6 +361,17 @@ class GameDataServer {
             recordServerLog('error', 'client-error', detail);
             console.error(`[CLIENT TELEMETRY] [${new Date().toISOString()}] ${detail}`);
             res.status(204).end();
+        });
+
+        // Mount /perf_stats BEFORE any global express.json() body parser (and
+        // before the '/' catch-all) so production 404s without reading the body
+        // and dev enforces its own 16 KB limit and pre-parse rate limiter.
+        const perfStatsDefaultDir = this.perfStatsOptions.defaultDir
+            ?? path.resolve(path.dirname(this.bundlePath), '..', 'perf_stats');
+        const perfStatsStatus = installPerfStats(this.app, {
+            enabled: this.perfStatsEnabled,
+            env,
+            defaultDir: perfStatsDefaultDir,
         });
 
         if (this.playerStore) {
@@ -628,14 +639,6 @@ class GameDataServer {
                 res.status(204).end();
             });
         }
-        // Registered before the index.html catch-all so disabled routes 404.
-        const perfStatsDefaultDir = this.perfStatsOptions.defaultDir
-            ?? path.resolve(path.dirname(this.bundlePath), '..', 'perf_stats');
-        const perfStatsStatus = installPerfStats(this.app, {
-            enabled: this.perfStatsEnabled,
-            env,
-            defaultDir: perfStatsDefaultDir,
-        });
         if (!this.playerStore) this.app.use(express.json({ limit: '64kb' }));
         setupDebugRoutes(this.app, this.gameData, this.playerStore, this.debug);
 

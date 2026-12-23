@@ -41,13 +41,16 @@ auth tokens are stored.
 | Variable | Values | Default |
 | :--- | :--- | :--- |
 | `NODE_ENV` | `production` hard-disables everything | unset (dev) |
-| `NOVA_PERF_STATS` | `file`, `stdout`, `both`, `off` (`0`/`false`) | `file` |
+| `NOVA_PERF_STATS` | `file`, `stdout`, `both`, `off` (`""`/`0`/`false`) | `file` when unset |
 | `NOVA_PERF_STATS_DIR` | Directory for `<YYYY-MM-DD>.jsonl` | `<repo>/perf_stats` |
 
-File output is gitignored (`perf_stats/`) and capped at 256 MB/day and
-1 GB/process. The route enforces a 16 KB body limit, strict `io-ts` exact-type
-validation (stripping unknown keys), and token-bucket rate limits (global burst
-100 / 20 req/s; per-session burst 6 / 1 req per 4 s).
+File output is gitignored (`perf_stats/`), rejects symlinks (`O_NOFOLLOW`),
+bounds pending queued writes (256 entries / 2 MB), and enforces **per-process**
+byte caps of 256 MB/day and 1 GB lifetime. The route is mounted before any
+global JSON body parser and enforces a 16 KB body limit, strict `io-ts`
+exact-type validation (stripping unknown keys), and token-bucket rate limits
+(global burst 100 / 20 req/s; per-IP burst 12 / 1 req per 2 s; per-session
+burst 6 / 1 req per 4 s).
 
 ## Client Cadence & Opt-Out
 

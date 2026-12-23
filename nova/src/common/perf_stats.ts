@@ -36,12 +36,19 @@ export const STALL_MS = 100;
 export type PerfStatsSinkMode = 'file' | 'stdout' | 'both' | 'off';
 
 /**
+ * Returns true when `env.NODE_ENV` is `'production'` (trimmed, case-insensitive).
+ */
+export function isProductionEnv(env: Record<string, string | undefined>): boolean {
+    return env.NODE_ENV?.trim().toLowerCase() === 'production';
+}
+
+/**
  * Determines whether performance stats collection is enabled for a server
  * environment. Production (`NODE_ENV === 'production'`) is always hard-off,
  * ignoring `NOVA_PERF_STATS`.
  */
 export function perfStatsEnabledFromEnv(env: Record<string, string | undefined>): boolean {
-    if (env.NODE_ENV === 'production') {
+    if (isProductionEnv(env)) {
         return false;
     }
     const mode = parsePerfStatsMode(env.NOVA_PERF_STATS);
@@ -50,11 +57,18 @@ export function perfStatsEnabledFromEnv(env: Record<string, string | undefined>)
 
 /**
  * Parses `NOVA_PERF_STATS` (`file`, `stdout`, `both`, `off`, or `0`/`false`).
- * Defaults to `'file'` when unset.
+ * Defaults to `'file'` when unset (`undefined`). An explicit empty string
+ * (`NOVA_PERF_STATS=""`) is treated as `'off'`.
  */
 export function parsePerfStatsMode(raw: string | undefined): PerfStatsSinkMode {
-    const value = raw?.trim().toLowerCase();
-    if (!value || value === 'file' || value === '1' || value === 'true' || value === 'on') {
+    if (raw === undefined) {
+        return 'file';
+    }
+    const value = raw.trim().toLowerCase();
+    if (!value || value === 'off' || value === '0' || value === 'false' || value === 'no') {
+        return 'off';
+    }
+    if (value === 'file' || value === '1' || value === 'true' || value === 'on') {
         return 'file';
     }
     if (value === 'stdout') {
@@ -63,14 +77,11 @@ export function parsePerfStatsMode(raw: string | undefined): PerfStatsSinkMode {
     if (value === 'both') {
         return 'both';
     }
-    if (value === 'off' || value === '0' || value === 'false' || value === 'no') {
-        return 'off';
-    }
     return 'off';
 }
 
 const HEAD_OPEN = /<head(\s[^>]*)?>/i;
-const EXISTING_PERF_META = /<meta\s+[^>]*name=["']nova-perf-stats["'][^>]*>\s*/gi;
+const EXISTING_PERF_META = /<meta\s+[^>]*name=(?:"nova-perf-stats"|'nova-perf-stats'|nova-perf-stats(?=[\s/>]))[^>]*>\s*/gi;
 
 /**
  * Injects `<meta name="nova-perf-stats" content="on|off">` at the top of

@@ -18,13 +18,27 @@ export interface ReceivedSample {
     sample: PerfSample;
 }
 
-function sampleFrom(value: unknown): ReceivedSample | undefined {
-    if (typeof value !== 'object' || value === null) {
+const MAX_UNWRAP_DEPTH = 4;
+
+// Strips ANSI CSI/OSC escape sequences and ASCII control chars so untrusted
+// sample fields (build, userAgent, renderer, system) cannot spoof terminal output.
+function sanitizeText(value: string): string {
+    return value
+        // eslint-disable-next-line no-control-regex
+        .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+        // eslint-disable-next-line no-control-regex
+        .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, '')
+        // eslint-disable-next-line no-control-regex
+        .replace(/[\x00-\x1f\x7f]/g, ' ');
+}
+
+function sampleFrom(value: unknown, depth = 0): ReceivedSample | undefined {
+    if (depth > MAX_UNWRAP_DEPTH || typeof value !== 'object' || value === null) {
         return undefined;
     }
     const obj = value as Record<string, unknown>;
     if (typeof obj.jsonPayload === 'object' && obj.jsonPayload !== null) {
-        const inner = sampleFrom(obj.jsonPayload);
+        const inner = sampleFrom(obj.jsonPayload, depth + 1);
         if (inner && !inner.receivedAt && typeof obj.timestamp === 'string') {
             inner.receivedAt = obj.timestamp;
         }
@@ -323,12 +337,20 @@ function boundLabel(ms: number): string {
 }
 
 function table(headers: string[], rows: string[][]): string {
-    const widths = headers.map((h, i) =>
-        Math.max(h.length, ...rows.map(r => (r[i] ?? '').length)),
-    );
-    const pad = (row: string[]) => row.map((cell, i) => cell.padEnd(widths[i])).join('  ');
+    const cleanRows = rows.map(row => row.map(cell => sanitizeText(cell)));
+    const widths = headers.map((h, i) => {
+        let max = sanitizeText(h).length;
+        for (const row of cleanRows) {
+            const len = (row[i] ?? '').length;
+            if (len > max) {
+                max = len;
+            }
+        }
+        return max;
+    });
+    const pad = (row: string[]) => row.map((cell, i) => sanitizeText(cell).padEnd(widths[i])).join('  ');
     const sep = widths.map(w => '-'.repeat(w)).join('  ');
-    return [pad(headers), sep, ...rows.map(pad)].join('\n');
+    return [pad(headers), sep, ...cleanRows.map(pad)].join('\n');
 }
 
 function histogramLine(summary: FrameSummary): string {
@@ -352,7 +374,7 @@ export function formatPerfReport(report: PerfReport): string {
             + (report.skipped > 0 ? ` (${report.skipped} skipped)` : ''),
     ];
     if (report.from && report.to) {
-        out.push(`${report.from} .. ${report.to}`);
+        out.push(`${sanitizeText(report.from)} .. ${sanitizeText(report.to)}`);
     }
     if (report.totalSamples === 0) {
         return out.join('\n');
@@ -379,7 +401,7 @@ export function formatPerfReport(report: PerfReport): string {
         ]),
     ));
     for (const b of report.builds) {
-        out.push(`  ${b.build} frame times: ${histogramLine(b.frames)}`);
+        out.push(`  ${sanitizeText(b.build)} frame times: ${histogramLine(b.frames)}`);
     }
 
     out.push('', '== Per session');

@@ -987,8 +987,11 @@ async function startGame(
             if (!gamePaused) {
                 if (perfTelemetry) {
                     const stepStart = performance.now();
-                    world?.step();
-                    perfTelemetry.noteStep(performance.now() - stepStart);
+                    try {
+                        world?.step();
+                    } finally {
+                        perfTelemetry.noteStep(performance.now() - stepStart);
+                    }
                 } else {
                     world?.step();
                 }
