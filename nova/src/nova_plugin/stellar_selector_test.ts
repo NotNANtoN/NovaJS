@@ -186,5 +186,31 @@ describe('stellar selector', () => {
         };
         expect(getStellarSelectorCandidates(10000, gateOnlyContext)).toEqual([]);
         expect(resolveStellarSelector(10000, gateOnlyContext).selected).toBeUndefined();
+
+        // Availability domain still matches gate stellars.
+        expect(getStellarSelectorCandidates(10000, gateOnlyContext, 'availability'))
+            .toEqual(['nova:160']);
+    });
+
+    it('loadMissionWorld maps spöb flags2 0x1000/0x2000 to gate: true', async () => {
+        const { loadMissionWorld } = await import('../spaceport/mission_bbs');
+        const mockGameData = {
+            preloadData: Promise.resolve({
+                System: {
+                    'nova:128': { id: 'nova:128', name: 'Sys', planets: ['nova:200', 'nova:201', 'nova:202'], links: [] },
+                },
+                Planet: {
+                    'nova:200': { id: 'nova:200', name: 'Port', inhabited: true, government: 128, flags2: 0 },
+                    'nova:201': { id: 'nova:201', name: 'Gate', inhabited: true, government: 128, flags2: 0x1000 },
+                    'nova:202': { id: 'nova:202', name: 'Worm', inhabited: false, government: -1, flags2: 0x2000 },
+                },
+                Govt: {},
+            }),
+        } as any;
+        const world = await loadMissionWorld(mockGameData);
+        const byId = new Map(world.planets.map(p => [p.id, p]));
+        expect(byId.get('nova:200')?.gate).toBeUndefined();
+        expect(byId.get('nova:201')?.gate).toBeTrue();
+        expect(byId.get('nova:202')?.gate).toBeTrue();
     });
 });

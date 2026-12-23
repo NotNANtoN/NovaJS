@@ -19,6 +19,7 @@ import { consumeRequest } from 'nova_ecs/transient_request';
 import { assert, assertNever } from '../common/assert';
 import type { BoardingDialog } from '../spaceport/boarding_dialog';
 import { BoardingNoticeComponent } from './boarding_notice';
+import { ConquestBotComponent } from './conquest_config';
 import { ControlStateEvent } from './control_state_event';
 import { DisabledComponent, DisableOnZeroArmorComponent, ExplodingComponent, ZeroArmorEvent } from './death_plugin';
 import { disableArmorFraction, DisabledLifecycleComponent } from './disabled_plugin';
@@ -27,7 +28,7 @@ import { DestructionStartedComponent } from './destruction_state';
 import { AdoptServerHullSystem, RefreshChangedHullSystem, transferFlagship } from './flagship_swap';
 import { approachTarget, hasArrived, inTransferRange } from './flight_controller';
 import { GameDataResource } from './game_data_resource';
-import { GovernmentData, GovernmentFlags, GovernmentRelationResource } from './govt_relations';
+import { GovernmentData, GovernmentFlags, GovernmentRelationResource, GovernmentRelationStore, relation } from './govt_relations';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { JumpStateComponent } from './jump_plugin';
 import { executeSetOperations, parseSetExpression } from './ncb';
@@ -41,11 +42,13 @@ import {
     NpcAIComponent,
     ShootAllWeaponsAIPhase,
 } from './npc_components';
+import { ProvocationResource, ProvocationState } from './npc_hostility';
 import { OutfitsStateComponent } from './outfit_plugin';
+import { PersComponent } from './pers_components';
 import { PlatformResource } from './platform_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { CargoHold, PlayerState, PlayerStateComponent, releaseCargo } from './player_state';
-import { ShipComponent, ShipDataComponent } from './ship_plugin';
+import { getShipMovementPhysics, ShipComponent, ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
 import { CAPTURE_SOUND_ID, SoundEvent } from './sound_event';
 import { TargetComponent } from './target_component';
 import { WeaponsStateComponent } from './weapons_state';
@@ -498,7 +501,8 @@ function departFrom(
 /**
  * Whether an `0x1000` warship may attempt to capture a disabled NPC hulk
  * (upstream 95a6269 / npcboard2). Only natural (non-mission, non-derelict,
- * non-escort) trader-type (`inherentAI` 1 or 2) NPCs are eligible.
+ * non-escort, non-pers, non-Conquest-bot) trader-type (`inherentAI` 1 or 2)
+ * NPCs of another government are eligible.
  */
 export function isNpcCaptureTarget(
     victimEntity: Entity | undefined,
@@ -513,19 +517,69 @@ export function isNpcCaptureTarget(
     if (!victimEntity.components.has(NpcAIComponent)) return false;
     if (victimEntity.components.has(CommandedEscortComponent)) return false;
     if (victimEntity.components.has(MissionShipComponent)) return false;
+    if (victimEntity.components.has(ConquestBotComponent)) return false;
+    if (victimEntity.components.has(PersComponent)) return false;
+    if (victimEntity.components.get(GovtComponent)?.id === boarderGovtId) return false;
     const ai = victimShipData?.inherentAI;
     return ai === 1 || ai === 2;
 }
 
-function clearHostilityTowardPrize(prizeUuid: string, entities: Map<string, Entity>): void {
+function clearHostilityTowardPrize(
+    prizeUuid: string,
+    captorUuid: string,
+    captorGovtId: number,
+    entities: Map<string, Entity>,
+    provocations: ProvocationState | undefined,
+    governments: GovernmentRelationStore | undefined,
+): void {
+    const captorGovtData = governments?.getCached(captorGovtId);
+    const captorSideIds = new Set<string>([captorUuid]);
     const ids = [...entities.keys()].sort();
     for (const id of ids) {
         const other = entities.get(id);
         if (!other) continue;
+        // Never mutate player-owned entities, commanded escorts, or Conquest bots.
+        if (!other.components.has(NpcAIComponent)) continue;
+        if (other.components.get(MultiplayerData)?.owner !== 'server') continue;
+        if (other.components.has(CommandedEscortComponent)) continue;
+        if (other.components.has(ConquestBotComponent)) continue;
+        const otherGovtId = other.components.get(GovtComponent)?.id;
+        const isSameGovt = otherGovtId === captorGovtId;
+        const isCaptorSide = id === captorUuid || isSameGovt;
+        if (isCaptorSide) {
+            captorSideIds.add(id);
+        }
+        let isAlly = false;
+        if (!isCaptorSide && captorGovtData && otherGovtId !== undefined && governments) {
+            const otherGovtData = governments.getCached(otherGovtId);
+            isAlly = otherGovtData !== undefined
+                && relation(captorGovtData, otherGovtData) === 'ally';
+        }
+        if (!isCaptorSide && !isAlly) continue;
         const otherTarget = other.components.get(TargetComponent);
         if (otherTarget?.target === prizeUuid) {
             otherTarget.target = undefined;
             ceaseFire(other.components.get(WeaponsStateComponent));
+        }
+    }
+    if (provocations) {
+        const prizeAttackers = provocations.personalAttackersByVictim.get(prizeUuid);
+        if (prizeAttackers) {
+            for (const attackerId of captorSideIds) {
+                prizeAttackers.delete(attackerId);
+            }
+            if (prizeAttackers.size === 0) {
+                provocations.personalAttackersByVictim.delete(prizeUuid);
+            }
+        }
+        for (const sideId of captorSideIds) {
+            const sideAttackers = provocations.personalAttackersByVictim.get(sideId);
+            if (sideAttackers) {
+                sideAttackers.delete(prizeUuid);
+                if (sideAttackers.size === 0) {
+                    provocations.personalAttackersByVictim.delete(sideId);
+                }
+            }
         }
     }
 }
@@ -539,11 +593,12 @@ export const PirateBoardingSystem = new System({
         DisabledBoardingTargets, Entities, MultiplayerData, PlatformResource, NpcAIComponent,
         Optional(GovtComponent), Optional(ShipDataComponent),
         Optional(DisabledComponent), Optional(DestructionStartedComponent), Optional(ArmorComponent),
-        Optional(JumpStateComponent), UUID, EmitNow,
+        Optional(JumpStateComponent), Optional(ProvocationResource), Optional(GovernmentRelationResource),
+        UUID, EmitNow,
     ] as const,
     step(pirate, boarding, inventory, target, movement, physics, weapons, disabledTargets, entities,
         multiplayer, platform, _npc, boarderGovt, boarderShipData, disabled, destructionStarted,
-        armor, jumpState, uuid, emitNow) {
+        armor, jumpState, provocations, governments, uuid, emitNow) {
         if (!pirate.enabled || platform !== 'node' || multiplayer.owner !== 'server'
             || disabled || destructionStarted || (armor && armor.current <= 0) || jumpState) return;
         const targetUuid = target.target;
@@ -584,6 +639,15 @@ export const PirateBoardingSystem = new System({
                     victimEntity.components.set(GovtComponent, { id: boarderGovt!.id });
                     victimEntity.components.delete(DisabledComponent);
                     victimEntity.components.delete(DisabledLifecycleComponent);
+                    // Restore MovementPhysicsComponent zeroed by DisabledSuppressionSystem.
+                    const restorePhysics = victimEntity.components.get(ShipPhysicsComponent)
+                        ?? victimShipData?.physics;
+                    if (restorePhysics) {
+                        victimEntity.components.set(
+                            MovementPhysicsComponent,
+                            getShipMovementPhysics(restorePhysics, false),
+                        );
+                    }
                     if (victimArmor) {
                         victimArmor.current = Math.min(
                             victimArmor.max,
@@ -599,7 +663,9 @@ export const PirateBoardingSystem = new System({
                         victimTarget.target = undefined;
                     }
                     ceaseFire(victimEntity.components.get(WeaponsStateComponent));
-                    clearHostilityTowardPrize(targetUuid, entities);
+                    clearHostilityTowardPrize(
+                        targetUuid, uuid, boarderGovt!.id, entities, provocations, governments,
+                    );
                     target.target = undefined;
                     departFrom(movement, victimMovement);
                     emitNow(NpcHulkCapturedEvent, { captor: uuid, govtId: boarderGovt!.id }, [targetUuid]);

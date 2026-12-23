@@ -72,6 +72,22 @@ export function clampFuel(fuel: number, capacity: number): number {
 }
 
 /**
+ * Whether a stellar is inhabited (`inhabited !== false` and `spöb` Flags
+ * 0x0020 unset). Shared across spaceport services, refuelling, and repairs.
+ */
+export function isInhabitedStellar(
+    planet: { readonly inhabited?: boolean; readonly flags?: number },
+): boolean {
+    if (planet.inhabited === false) {
+        return false;
+    }
+    if (planet.flags !== undefined && (planet.flags & 0x20) !== 0) {
+        return false;
+    }
+    return true;
+}
+
+/**
  * Where a pilot can buy fuel.
  *
  * The Bible describes spöb flag 0x00000020 as "Stellar is uninhabited (no
@@ -79,9 +95,9 @@ export function clampFuel(fuel: number, capacity: number): number {
  * bare rock does not.
  */
 export function refuelsOnLanding(
-    planet: { readonly inhabited?: boolean },
+    planet: { readonly inhabited?: boolean; readonly flags?: number },
 ): boolean {
-    return planet.inhabited !== false;
+    return isInhabitedStellar(planet);
 }
 
 /**

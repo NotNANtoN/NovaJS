@@ -232,7 +232,7 @@ function missionCargoTons(mission: MissionData): number {
  * mïsn AvailShipType 2128+/3128+ treats all three forms identically.
  */
 export function normalizeInherentGovt(govt: number | undefined): number | undefined {
-    if (govt === undefined || !Number.isFinite(govt)) {
+    if (govt === undefined || !Number.isInteger(govt)) {
         return undefined;
     }
     if (govt >= 128 && govt <= 383) {

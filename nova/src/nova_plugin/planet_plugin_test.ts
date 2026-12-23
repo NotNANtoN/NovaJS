@@ -214,6 +214,19 @@ describe('planet landing selection', () => {
             { ...earth, inhabited: false, canLand: false },
             0,
         )).toEqual({ action: 'refuse', reason: 'cannot-land' });
+        // Arena/Conquest modes keep uninhabited stellars non-landable with clearance press.
+        expect(landingDecision(
+            undefined,
+            { ...earth, inhabited: false },
+            0,
+            { allowUninhabited: false },
+        )).toEqual({ action: 'select' });
+        expect(landingDecision(
+            earth.uuid,
+            { ...earth, inhabited: false },
+            0,
+            { allowUninhabited: false },
+        )).toEqual({ action: 'refuse', reason: 'uninhabited' });
         expect(landingDecision(
             earth.uuid,
             { ...earth, distanceSquared: LANDING_RANGE_SQUARED + 1 },

@@ -25,6 +25,7 @@ import {
     BoardingStateComponent,
     bootyCommodities,
     initialNpcInventory,
+    isNpcCaptureTarget,
     NpcHulkCapturedEvent,
     PlayerBoardingInputSystem,
     PlayerBoardingSystem,
@@ -33,11 +34,14 @@ import {
     plundersDisabledShips,
     plunderShip,
 } from './boarding_plugin';
+import { ConquestBotComponent } from './conquest_config';
 import { ControlStateEvent } from './control_state_event';
 import { DisabledComponent } from './death_plugin';
-import { DisabledLifecycleComponent } from './disabled_plugin';
+import { DisabledLifecycleComponent, DisabledSuppressionSystem } from './disabled_plugin';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { GovtComponent, MissionShipComponent, NpcAIComponent } from './npc_components';
+import { createProvocationState, ProvocationResource, recordPersonalProvocation } from './npc_hostility';
+import { PersComponent } from './pers_components';
 import {
     allocateCargo,
     createInitialPlayerState,
@@ -47,7 +51,7 @@ import { PlatformResource } from './platform_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { Stat } from './stat';
 import { TargetComponent } from './target_component';
-import { ShipComponent, ShipDataComponent } from './ship_plugin';
+import { ShipComponent, ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { WeaponsStateComponent } from './weapons_state';
 import { DerelictComponent } from './derelict_plugin';
@@ -756,6 +760,9 @@ describe('pirate boarding', () => {
             .addComponent(ShieldComponent, traderShield)
             .addComponent(TargetComponent, { target: 'boarder' });
         const bystander = new Entity('bystander')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(GovtComponent, { id: 176 })
             .addComponent(TargetComponent, { target: 'trader' })
             .addComponent(WeaponsStateComponent, new Map([
                 ['laser', { count: 1, firing: true, target: 'trader' }],
@@ -852,5 +859,164 @@ describe('pirate boarding', () => {
         expect(missionTrader.components.has(DisabledComponent)).toBeTrue();
         expect(missionTrader.components.get(GovtComponent)).toEqual({ id: 128 });
         expect(traderInventory.credits).toBe(150);
+    });
+
+    it('restores MovementPhysicsComponent after DisabledSuppressionSystem on NPC capture', async () => {
+        const world = await makeWorld();
+        world.addSystem(DisabledSuppressionSystem);
+        const shipPhysics = {
+            ...getDefaultShipData().physics,
+            acceleration: 300,
+            speed: 250,
+            turnRate: 4,
+            inertialess: true,
+        };
+        const boarder = pirateAt(new Position(0, 0), 'trader')
+            .addComponent(GovtComponent, { id: 176 })
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:140', crew: 20,
+            });
+        const trader = new Entity('trader')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(GovtComponent, { id: 128 })
+            .addComponent(DisabledComponent, true)
+            .addComponent(DisabledLifecycleComponent, { armorFraction: 0.33, armorCeiling: 20 })
+            .addComponent(MovementStateComponent, movementAt(new Position(BOARDING_STANDOFF, 0)))
+            .addComponent(ShipPhysicsComponent, shipPhysics)
+            .addComponent(MovementPhysicsComponent, {
+                acceleration: 300,
+                maxVelocity: 250,
+                movementType: MovementType.INERTIALESS,
+                turnRate: 4,
+            })
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:128', inherentAI: 1, crew: 1, flags: 0,
+                physics: shipPhysics,
+            })
+            .addComponent(BoardingInventoryComponent, { cargoCapacity: 20, credits: 100, holds: [] })
+            .addComponent(ArmorComponent, new Stat({ current: 20, max: 100, recharge: 0 }));
+        world.entities.set('pirate', boarder);
+        world.entities.set('trader', trader);
+
+        // First tick with trader still disabled: DisabledSuppressionSystem zeros physics.
+        // Force capture to fail? Easier: start far away so suppression runs while approaching.
+        boarder.components.get(MovementStateComponent)!.position = new Position(500, 0);
+        world.step();
+        expect(trader.components.get(MovementPhysicsComponent)!.acceleration).toBe(0);
+        expect(trader.components.get(MovementPhysicsComponent)!.turnRate).toBe(0);
+        expect(trader.components.get(MovementPhysicsComponent)!.movementType).toBe(MovementType.INERTIAL);
+
+        // Move boarder into boarding range and capture.
+        boarder.components.get(MovementStateComponent)!.position = new Position(0, 0);
+        boarder.components.get(MovementStateComponent)!.velocity = new Vector(0, 0);
+        spyOn(Math, 'random').and.returnValue(0.01);
+        world.step();
+
+        expect(trader.components.has(DisabledComponent)).toBeFalse();
+        const restored = trader.components.get(MovementPhysicsComponent)!;
+        expect(restored.acceleration).toBe(300);
+        expect(restored.turnRate).toBe(4);
+        expect(restored.maxVelocity).toBe(250);
+        expect(restored.movementType).toBe(MovementType.INERTIALESS);
+    });
+
+    it('excludes Conquest bots, named përs characters, and same-govt NPCs from capture', () => {
+        const boarderData = { crew: 20 };
+        const traderData = { inherentAI: 1, crew: 1 };
+        const base = () => new Entity('e')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(GovtComponent, { id: 128 });
+
+        expect(isNpcCaptureTarget(base(), undefined, traderData, undefined, 176, boarderData)).toBeTrue();
+
+        const conquestBot = base().addComponent(ConquestBotComponent, {
+            botId: 'b1', faction: 'fed', callsign: 'Bot', homeSystemId: 'nova:128',
+            role: 'miner', loadoutTier: 0,
+        } as any);
+        expect(isNpcCaptureTarget(conquestBot, undefined, traderData, undefined, 176, boarderData)).toBeFalse();
+
+        const pers = base().addComponent(PersComponent, {
+            id: 'nova:128', name: 'Captain', flags: 0,
+        } as any);
+        expect(isNpcCaptureTarget(pers, undefined, traderData, undefined, 176, boarderData)).toBeFalse();
+
+        expect(isNpcCaptureTarget(base(), undefined, traderData, undefined, 128, boarderData)).toBeFalse();
+    });
+
+    it('does not mutate player-owned or unrelated hostile entities on NPC capture and cleans provocations', async () => {
+        const world = await makeWorld();
+        const provocations = createProvocationState();
+        world.resources.set(ProvocationResource, provocations);
+
+        const boarder = pirateAt(new Position(0, 0), 'trader')
+            .addComponent(GovtComponent, { id: 176 })
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:140', crew: 20,
+            });
+        const trader = new Entity('trader')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(GovtComponent, { id: 128 })
+            .addComponent(DisabledComponent, true)
+            .addComponent(MovementStateComponent, movementAt(new Position(BOARDING_STANDOFF, 0)))
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:128', inherentAI: 1, crew: 1, flags: 0,
+            })
+            .addComponent(BoardingInventoryComponent, { cargoCapacity: 20, credits: 100, holds: [] })
+            .addComponent(ArmorComponent, new Stat({ current: 20, max: 100, recharge: 0 }));
+
+        const sameGovtNpc = new Entity('ally-npc')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(GovtComponent, { id: 176 })
+            .addComponent(TargetComponent, { target: 'trader' })
+            .addComponent(WeaponsStateComponent, new Map([
+                ['laser', { count: 1, firing: true, target: 'trader' }],
+            ]));
+        const player = new Entity('human-player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MultiplayerData, { owner: 'player-token' })
+            .addComponent(TargetComponent, { target: 'trader' })
+            .addComponent(WeaponsStateComponent, new Map([
+                ['laser', { count: 1, firing: true, target: 'trader' }],
+            ]));
+        const thirdPartyHostile = new Entity('third-party')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(GovtComponent, { id: 200 })
+            .addComponent(TargetComponent, { target: 'trader' })
+            .addComponent(WeaponsStateComponent, new Map([
+                ['laser', { count: 1, firing: true, target: 'trader' }],
+            ]));
+
+        recordPersonalProvocation(provocations, 'trader', 'pirate', 1000);
+        recordPersonalProvocation(provocations, 'trader', 'ally-npc', 1000);
+        recordPersonalProvocation(provocations, 'trader', 'third-party', 1000);
+        recordPersonalProvocation(provocations, 'pirate', 'trader', 1000);
+
+        world.entities.set('pirate', boarder);
+        world.entities.set('trader', trader);
+        world.entities.set('ally-npc', sameGovtNpc);
+        world.entities.set('human-player', player);
+        world.entities.set('third-party', thirdPartyHostile);
+
+        spyOn(Math, 'random').and.returnValue(0.01);
+        world.step();
+
+        // Captor & same-govt NPC cleared; player-owned & unrelated third-party untouched.
+        expect(boarder.components.get(TargetComponent)?.target).toBeUndefined();
+        expect(sameGovtNpc.components.get(TargetComponent)?.target).toBeUndefined();
+        expect(sameGovtNpc.components.get(WeaponsStateComponent)?.get('laser')?.firing).toBeFalse();
+        expect(player.components.get(TargetComponent)?.target).toBe('trader');
+        expect(player.components.get(WeaponsStateComponent)?.get('laser')?.firing).toBeTrue();
+        expect(thirdPartyHostile.components.get(TargetComponent)?.target).toBe('trader');
+        expect(thirdPartyHostile.components.get(WeaponsStateComponent)?.get('laser')?.firing).toBeTrue();
+
+        // Stale provocation entries between prize and captor side are removed, third-party kept.
+        expect(provocations.personalAttackersByVictim.get('trader')?.has('pirate')).toBeFalse();
+        expect(provocations.personalAttackersByVictim.get('trader')?.has('ally-npc')).toBeFalse();
+        expect(provocations.personalAttackersByVictim.get('trader')?.has('third-party')).toBeTrue();
+        expect(provocations.personalAttackersByVictim.get('pirate')?.has('trader')).toBeFalsy();
     });
 });

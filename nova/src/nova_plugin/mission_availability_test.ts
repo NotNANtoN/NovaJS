@@ -3,6 +3,7 @@ import {
     getOfferableMissions,
     matchesRequire,
     MissionAvailabilityInput,
+    normalizeInherentGovt,
 } from './mission_availability';
 import { createInitialPlayerState } from './player_state';
 
@@ -365,5 +366,10 @@ describe('mission availability', () => {
         }
         input.playerShipGovt = -1;
         expect(getOfferableMissions(input)).toEqual([mission]);
+
+        // Reject non-integer values.
+        expect(normalizeInherentGovt(128.5)).toBeUndefined();
+        expect(normalizeInherentGovt(1128.2)).toBeUndefined();
+        expect(normalizeInherentGovt(NaN)).toBeUndefined();
     });
 });

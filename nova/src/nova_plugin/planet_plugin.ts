@@ -21,7 +21,7 @@ import { Query } from 'nova_ecs/query';
 import { System } from 'nova_ecs/system';
 import { AnimationComponent } from './animation_plugin';
 import { BoardingNoticeComponent } from './boarding_notice';
-import { ConquestBotComponent, getOrCreateConquestBotBrain } from './conquest_config';
+import { ConquestBotComponent, getOrCreateConquestBotBrain, isArenaMode } from './conquest_config';
 import { ControlStateEvent } from './control_state_event';
 import { AppliedDamageEvent } from './damage_events';
 import { DisabledComponent } from './disabled_plugin';
@@ -260,12 +260,18 @@ export function landingDecision(
     currentTarget: string | undefined,
     candidate: LandingCandidate,
     velocitySquared: number,
+    options?: { allowUninhabited?: boolean },
 ): LandingDecision {
-    if (stellarUsesClearance(candidate) && currentTarget !== candidate.uuid) {
+    const allowUninhabited = options?.allowUninhabited ?? true;
+    const needsClearance = !allowUninhabited || stellarUsesClearance(candidate);
+    if (needsClearance && currentTarget !== candidate.uuid) {
         return { action: 'select' };
     }
     if (candidate.canLand === false) {
         return { action: 'refuse', reason: 'cannot-land' };
+    }
+    if (!allowUninhabited && candidate.inhabited === false) {
+        return { action: 'refuse', reason: 'uninhabited' };
     }
     if (candidate.canLand === undefined
         || candidate.inhabited === undefined) {
@@ -467,6 +473,7 @@ const AttemptLandingSystem = new System({
             planetTarget.target,
             candidate,
             velocity.lengthSquared,
+            { allowUninhabited: !isArenaMode(playerState) },
         );
         if (decision.action === 'land') {
             if (weaponsState) {

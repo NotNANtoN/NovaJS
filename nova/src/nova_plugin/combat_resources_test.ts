@@ -1078,4 +1078,45 @@ describe('authoritative combat resources', () => {
             }
         });
     });
+
+    it('rejects opening uninhabited planets in Conquest/FFA mode and skips free repair on uninhabited close in Story mode', async () => {
+        const { ledger, authority, gameData } = await setup();
+        gameData.data.Planet.map.set('rock', {
+            ...getDefaultPlanetData(),
+            id: 'rock',
+            name: 'Barren Rock',
+            canLand: true,
+            inhabited: false,
+            flags: 0x0021,
+            position: [0, 0],
+        });
+        gameData.data.System.map.set('sol', {
+            id: 'sol', name: 'Sol', planets: ['port', 'rock'], links: [], position: [0, 0],
+            government: 128, interference: 0, asteroids: [], message: '',
+        } as any);
+        authority.system = 'sol';
+
+        // Story mode: open succeeds, but close does NOT repair damage on an uninhabited rock.
+        const storyState = createInitialPlayerState();
+        authority.shield = 10;
+        authority.armor = 20;
+        authority.ionization = 5;
+        const openStory = await ledger.transact('pilot', {
+            action: 'open', planet: 'rock', state: storyState, revision: authority.balance.revision,
+        });
+        authority.landedAt = Date.now() - 60_000;
+        const closeStory = await ledger.transact('pilot', {
+            action: 'close', planet: 'rock', state: storyState, revision: openStory.balance.revision,
+        });
+        expect(closeStory.repairedHealth).toBeUndefined();
+        expect(authority.shield).toBe(10);
+        expect(authority.armor).toBe(20);
+        expect(authority.ionization).toBe(5);
+
+        // Conquest mode: server rejects opening an uninhabited planet.
+        const conquestState = { ...createInitialPlayerState(), gameMode: 'conquest' as const };
+        await expectAsync(ledger.transact('pilot', {
+            action: 'open', planet: 'rock', state: conquestState, revision: closeStory.balance.revision,
+        })).toBeRejectedWithError(/no usable spaceport/);
+    });
 });

@@ -12,7 +12,7 @@ import {
     getPersistentPlayerToken,
     normalizePlayerIdentityRealm,
 } from '../communication/player_identity';
-import { buyFuel, clampFuel, isVellosHullId, refuelsOnLanding } from './fuel';
+import { buyFuel, clampFuel, isInhabitedStellar, isVellosHullId, refuelsOnLanding } from './fuel';
 import {
     ArmorComponent,
     computeLandedRepairedHealth,
@@ -1279,6 +1279,11 @@ export class CombatLedger {
                 assert(!destroyed, `${planet.name || planet.id} has been destroyed`);
                 assert(planet.canLand && planetInSystem,
                     `Not at this spaceport (planet: ${planet.id} (${planet.name || 'unknown'}), current system: ${system?.id} (${system?.name || 'unknown'}))`);
+                if (conquest) {
+                    const megaInhabited = megaResolvedRoles?.get(planet.id)?.inhabited;
+                    const inhabitedForArena = megaInhabited ?? isStellarInhabited(planet);
+                    assert(inhabitedForArena, `${planet.name || planet.id} has no usable spaceport`);
+                }
                 if (authority.position && planet.position) {
                     const megaOrbitPos = megaActivePlanetIds
                         ? megaSystemPlanetOrbitPositionForId(megaActivePlanetIds, planet.id)
@@ -1418,7 +1423,7 @@ export class CombatLedger {
                 const hasTrackedHealth = authority.shield !== undefined
                     || authority.armor !== undefined
                     || authority.ionization !== undefined;
-                if (!authority.landedHullReplaced && authority.landedAt !== undefined && hasTrackedHealth) {
+                if (isInhabitedStellar(planet) && !authority.landedHullReplaced && authority.landedAt !== undefined && hasTrackedHealth) {
                     const elapsedSec = Math.max(0, (Date.now() - authority.landedAt) / 1000);
                     const landedMaxShield = Math.max(0, authority.landedMaxShield ?? hull.physics?.shield ?? 0);
                     const landedMaxArmor = Math.max(0, authority.landedMaxArmor ?? hull.physics?.armor ?? 0);

@@ -29,6 +29,7 @@ import { combatShopTransaction, type RepairedHealth } from '../nova_plugin/comba
 import {
     buyFuel,
     FUEL_PRICE_PER_JUMP,
+    isInhabitedStellar,
     refuelsOnLanding,
 } from '../nova_plugin/fuel';
 import {
@@ -122,13 +123,7 @@ function reportDialogFailure(dialog: string, error: unknown) {
 export function stellarHasMissionBBS(
     planet: Pick<PlanetData, 'inhabited' | 'flags'>,
 ): boolean {
-    if (planet.inhabited === false) {
-        return false;
-    }
-    if (planet.flags !== undefined && (planet.flags & 0x20) !== 0) {
-        return false;
-    }
-    return true;
+    return isInhabitedStellar(planet);
 }
 
 /**
@@ -993,6 +988,11 @@ export class Spaceport extends Menu<Entity> {
             if (ionization) ionization.current = 0;
             return;
         }
+        if (!this.data || !isInhabitedStellar(this.data)) {
+            this.stopLandedRepairTicker();
+            this.landedRepairOpenedAt = undefined;
+            return;
+        }
         if (this.isShipDamaged(this.input)) {
             if (this.repairInterval === undefined) {
                 this.startLandedRepairTicker(this.input, Date.now());
@@ -1092,7 +1092,7 @@ export class Spaceport extends Menu<Entity> {
 
     private startLandedRepairTicker(ship: Entity, initialTickAt?: number): void {
         this.stopLandedRepairTicker();
-        if (!this.isShipDamaged(ship)) {
+        if (!this.data || !isInhabitedStellar(this.data) || !this.isShipDamaged(ship)) {
             this.landedRepairOpenedAt = undefined;
             return;
         }
