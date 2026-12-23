@@ -53,13 +53,19 @@ export const MINER_V5_ORE_DATA_OFF = MINER_V5_ORE_CNT_OFF + 1; // 82..117
 export const MINER_V5_OBS_DIM = MINER_V5_ORE_DATA_OFF + MINER_V5_MAX_ORES * MINER_V5_ORE_DIM; // 118
 export const MINER_V5_TRUNK_IN = MINER_OBS_DIM + 4 * MINER_V5_SET_OUT; // 92
 
+// v7 Comet-Hunter Attention-DeepSets: adds isComet + isSwarm to each of the top-6 asteroids (6->8, +24 B!)
+export const MINER_V7_AST_DIM = 8;
+export const MINER_V7_ORE_CNT_OFF = MINER_V5_AST_DATA_OFF + MINER_V5_MAX_ASTS * MINER_V7_AST_DIM; // 93
+export const MINER_V7_ORE_DATA_OFF = MINER_V7_ORE_CNT_OFF + 1; // 94..129
+export const MINER_V7_OBS_DIM = MINER_V7_ORE_DATA_OFF + MINER_V5_MAX_ORES * MINER_V5_ORE_DIM; // 130
+
 export const MINER_HIDDEN1 = MINER_V2_H1;
 export const MINER_HIDDEN2 = MINER_V2_H2;
 
 export interface MinerMlpWeightsJson {
     version: number;
     trained: boolean;
-    arch?: 'mlp_tanh' | 'res_silu_rmsnorm' | 'attn_deepsets_miner_v5';
+    arch?: 'mlp_tanh' | 'res_silu_rmsnorm' | 'attn_deepsets_miner_v5' | 'attn_deepsets_miner_v7';
     obsDim: number;
     coreDim?: number;
     hidden1: number;
@@ -99,7 +105,7 @@ export interface MinerMlpWeightsJson {
 
 export interface MinerMlpRuntime {
     readonly version: number;
-    readonly arch: 'mlp_tanh' | 'res_silu_rmsnorm' | 'attn_deepsets_miner_v5';
+    readonly arch: 'mlp_tanh' | 'res_silu_rmsnorm' | 'attn_deepsets_miner_v5' | 'attn_deepsets_miner_v7';
     readonly trained: boolean;
     readonly obsDim: number;
     readonly w1: Float32Array;
@@ -172,12 +178,14 @@ function minerWeightLen(values: readonly number[] | string | undefined): number 
 
 export function loadMinerWeights(json: MinerMlpWeightsJson): MinerMlpRuntime | undefined {
     if (!json || !json.trained || json.actDim !== MINER_ACT_DIM) return undefined;
+    const isV5 = json.arch === 'attn_deepsets_miner_v5' && json.obsDim === MINER_V5_OBS_DIM;
+    const isV7 = json.arch === 'attn_deepsets_miner_v7' && json.obsDim === MINER_V7_OBS_DIM;
+    const expAstDim = isV7 ? MINER_V7_AST_DIM : MINER_V5_AST_DIM;
     if (
-        json.arch === 'attn_deepsets_miner_v5'
-        && json.obsDim === MINER_V5_OBS_DIM
+        (isV5 || isV7)
         && json.hidden1 === MINER_RES_H
         && json.hidden2 === MINER_RES_H
-        && json.a1 && minerWeightLen(json.a1) === MINER_V5_SET_H * MINER_V5_AST_DIM
+        && json.a1 && minerWeightLen(json.a1) === MINER_V5_SET_H * expAstDim
         && json.ab1 && json.ab1.length === MINER_V5_SET_H
         && json.a2 && minerWeightLen(json.a2) === MINER_V5_SET_OUT * MINER_V5_SET_H
         && json.ab2 && json.ab2.length === MINER_V5_SET_OUT
@@ -196,10 +204,10 @@ export function loadMinerWeights(json: MinerMlpWeightsJson): MinerMlpRuntime | u
         && json.wSkip && minerWeightLen(json.wSkip) === MINER_ACT_DIM * MINER_OBS_DIM
     ) {
         return {
-            version: json.version || 5,
-            arch: 'attn_deepsets_miner_v5',
+            version: json.version || (isV7 ? 7 : 5),
+            arch: isV7 ? 'attn_deepsets_miner_v7' : 'attn_deepsets_miner_v5',
             trained: true,
-            obsDim: MINER_V5_OBS_DIM,
+            obsDim: isV7 ? MINER_V7_OBS_DIM : MINER_V5_OBS_DIM,
             a1: decodeArr(json.a1, json.scaleA1),
             ab1: decodeArr(json.ab1),
             a2: decodeArr(json.a2, json.scaleA2),
@@ -301,6 +309,7 @@ const SCRATCH_MV5_LOGIT = new Float32Array(Math.max(MINER_V5_MAX_ASTS, MINER_V5_
 const SCRATCH_MV5_TRUNK = new Float32Array(MINER_V5_TRUNK_IN);
 export const SCRATCH_MINER_OBS = new Float32Array(MINER_OBS_DIM);
 export const SCRATCH_MINER_V5_OBS = new Float32Array(MINER_V5_OBS_DIM);
+export const SCRATCH_MINER_V7_OBS = new Float32Array(MINER_V7_OBS_DIM);
 export const SCRATCH_MINER_ACT = new Float32Array(MINER_ACT_DIM);
 
 function fastSigmoid(x: number): number {
@@ -402,16 +411,20 @@ export function evalMinerPolicy(
     weights: MinerMlpRuntime | undefined = activeMinerWeights,
 ): boolean {
     if (!weights) return false;
-    if (weights.arch === 'attn_deepsets_miner_v5') {
+    if (weights.arch === 'attn_deepsets_miner_v5' || weights.arch === 'attn_deepsets_miner_v7') {
+        const isV7 = weights.arch === 'attn_deepsets_miner_v7';
+        const astDim = isV7 ? MINER_V7_AST_DIM : MINER_V5_AST_DIM;
+        const oreCntOff = isV7 ? MINER_V7_ORE_CNT_OFF : MINER_V5_ORE_CNT_OFF;
+        const oreDataOff = isV7 ? MINER_V7_ORE_DATA_OFF : MINER_V5_ORE_DATA_OFF;
         const { w1, b1, w2, b2, w3, b3, wSkip } = weights;
         for (let i = 0; i < MINER_OBS_DIM; i++) SCRATCH_MV5_TRUNK[i] = obs[i]!;
         poolMinerV5Set(
-            obs, MINER_V5_AST_CNT_OFF, MINER_V5_AST_DATA_OFF, MINER_V5_MAX_ASTS, MINER_V5_AST_DIM,
+            obs, MINER_V5_AST_CNT_OFF, MINER_V5_AST_DATA_OFF, MINER_V5_MAX_ASTS, astDim,
             weights.a1!, weights.ab1!, weights.a2!, weights.ab2!, weights.aa!, weights.aab ?? 0,
             MINER_OBS_DIM,
         );
         poolMinerV5Set(
-            obs, MINER_V5_ORE_CNT_OFF, MINER_V5_ORE_DATA_OFF, MINER_V5_MAX_ORES, MINER_V5_ORE_DIM,
+            obs, oreCntOff, oreDataOff, MINER_V5_MAX_ORES, MINER_V5_ORE_DIM,
             weights.o1!, weights.ob1!, weights.o2!, weights.ob2!, weights.oa!, weights.oab ?? 0,
             MINER_OBS_DIM + 2 * MINER_V5_SET_OUT,
         );

@@ -38,10 +38,13 @@ import {
 import {
     chooseNeuralDockPurchase,
     evalMacroModePolicy,
+    getMacroPolicyWeights,
     getOrCreateMacroCache,
+    MACRO_MODE_V9_OBS_DIM,
     MacroModeAction,
     MacroPolicyRuntime,
     SCRATCH_MACRO_OBS,
+    SCRATCH_MACRO_V9_OBS,
     ShopCandidateContext,
 } from './macro_policy_mlp';
 import {
@@ -58,9 +61,13 @@ import {
     MINER_V5_ORE_CNT_OFF,
     MINER_V5_ORE_DATA_OFF,
     MINER_V5_ORE_DIM,
+    MINER_V7_AST_DIM,
+    MINER_V7_ORE_CNT_OFF,
+    MINER_V7_ORE_DATA_OFF,
     MinerObsInput,
     SCRATCH_MINER_OBS,
     SCRATCH_MINER_V5_OBS,
+    SCRATCH_MINER_V7_OBS,
 } from './miner_mlp';
 import {
     ConquestAsteroidsRows,
@@ -377,17 +384,19 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
         }
     }
 
-    // Nearest asteroid vs. richest inner/mid-ring asteroid
+    // Nearest asteroid vs. richest inner/mid-ring asteroid vs. streaking comet
     let nearRockDist = 2_500;
     let richRockDist = 3_000;
+    let nearestCometDist = 5_000;
     let bestRichScore = -Infinity;
     for (let i = 0; i < asteroids.length; i++) {
-        const [, rockMov] = asteroids[i]!;
+        const [, rockMov, rockAst] = asteroids[i]!;
         const d = Math.sqrt(wrappedDistSq(posX, posY, rockMov.position.x, rockMov.position.y));
         if (d < nearRockDist) nearRockDist = d;
+        if (rockAst.isComet && d < nearestCometDist) nearestCometDist = d;
         const rOrig = Math.hypot(rockMov.position.x, rockMov.position.y);
         const ring = megaSystemBeltRingForRadius(rOrig);
-        const ringW = ring === 'inner_rare' ? 6 : ring === 'mid_industrial' ? 2.5 : 1;
+        const ringW = rockAst.isComet ? 12 : rockAst.isSwarm ? 6 : ring === 'inner_rare' ? 6 : ring === 'mid_industrial' ? 2.5 : 1;
         const sc = ringW / (d + 300);
         if (sc > bestRichScore) {
             bestRichScore = sc;
@@ -415,11 +424,14 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
         }
     }
 
-    // Safest valid planet distances
+    // Safest valid planet distances & live market stats
     let safePlanetId: string | undefined;
     let safePlanetDist = 3_000;
     let sellableAtSafe = 0;
     let sellableValueAtSafe = 0;
+    let bestSafeAvgMult = 1;
+    let worstPortAvgMult = Infinity;
+    let bestSafeIsStation = false;
     let harvestPlanetDist = 3_000;
     let bestSafeSc = -Infinity;
     let bestHarvSc = -Infinity;
@@ -436,6 +448,7 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
         const sell = planet.inhabited
             ? sellableCargoAtPlanet(botState, planet.id, Boolean(planet.isStation), params.marketMultiplierForPlanet)
             : { tons: 0, value: 0, avgMult: 1 };
+        if (sell.tons > 0 && sell.avgMult < worstPortAvgMult) worstPortAvgMult = sell.avgMult;
         if (carriedTons <= 0 || sell.tons > 0) {
             let landSc = sc;
             if (sell.tons > 0) {
@@ -449,9 +462,12 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
                 safePlanetDist = d;
                 sellableAtSafe = sell.tons;
                 sellableValueAtSafe = sell.value;
+                bestSafeAvgMult = sell.avgMult;
+                bestSafeIsStation = Boolean(planet.isStation);
             }
         }
     }
+    if (!Number.isFinite(worstPortAvgMult)) worstPortAvgMult = bestSafeAvgMult;
     const hasUninhabitedHarvestSite = bestHarvSc !== -Infinity;
 
     const recentDps = computeRecentIncomingDps(brain, nowMs);
@@ -479,7 +495,9 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
         tactical.strongestImmediateThreatClosing || tactical.strongestThreatClosing,
     );
 
-    const obs = SCRATCH_MACRO_OBS;
+    const effMacro = params.macroWeights ?? getMacroPolicyWeights();
+    const isMacroV9 = effMacro?.modeObsDim === MACRO_MODE_V9_OBS_DIM;
+    const obs = isMacroV9 ? SCRATCH_MACRO_V9_OBS : SCRATCH_MACRO_OBS;
     obs[0] = clamp(botState.tier / 7, 0, 1);
     obs[1] = clamp(Math.log2(selfRating / 30) / 5, 0, 1);
     obs[2] = clamp(selfShield && selfShield.max > 0 ? selfShield.current / selfShield.max : 1, 0, 1);
@@ -540,7 +558,16 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
         obs[40] = clamp((sellVal / travelSec) / 4_000, 0, 1);
         obs[41] = clamp(1 - obs[11]!, 0, 1); // richRing proximity/bonus
         obs[42] = clamp(nearestDanger / Math.max(1, selfRating * 1.5), 0, 1);
-        obs[43] = clamp((obs[6]! - 0.60) / 0.40, 0, 1); // smooth cargo-full haul urgency
+        obs[43] = isMacroV9
+            ? clamp((obs[4]! - 0.55) / 0.45, 0, 1)   // v9 fix: true cargo-full haul urgency
+            : clamp((obs[6]! - 0.60) / 0.40, 0, 1);  // legacy v3-v8 compat
+    }
+    // v9 Live-Market Arbitrage & Comet Proximity features (44..47)
+    if (isMacroV9) {
+        obs[44] = clamp((bestSafeAvgMult - 0.65) / 0.70, 0, 1);
+        obs[45] = clamp((bestSafeAvgMult - worstPortAvgMult) / 0.70, 0, 1);
+        obs[46] = bestSafeIsStation ? 1 : 0;
+        obs[47] = clamp(1 - nearestCometDist / 2_400, 0, 1);
     }
 
     let validMask = 0x7f;
@@ -840,50 +867,64 @@ export function stepRlMinerControl(params: {
         SCRATCH_MINER_INPUT.threatVy = threatVy;
         SCRATCH_MINER_INPUT.threatRelRating = threatRelRating;
 
-        const isMinerV5 = getActiveMinerArch() === 'attn_deepsets_miner_v5';
-        if (isMinerV5) {
-            SCRATCH_MINER_V5_OBS.fill(0);
-            buildMinerObservation(SCRATCH_MINER_INPUT, SCRATCH_MINER_V5_OBS);
+        const minerArch = getActiveMinerArch();
+        const isMinerV5 = minerArch === 'attn_deepsets_miner_v5';
+        const isMinerV7 = minerArch === 'attn_deepsets_miner_v7';
+        if (isMinerV5 || isMinerV7) {
+            const mObs = isMinerV7 ? SCRATCH_MINER_V7_OBS : SCRATCH_MINER_V5_OBS;
+            const astDim = isMinerV7 ? MINER_V7_AST_DIM : MINER_V5_AST_DIM;
+            const oreCntOff = isMinerV7 ? MINER_V7_ORE_CNT_OFF : MINER_V5_ORE_CNT_OFF;
+            const oreDataOff = isMinerV7 ? MINER_V7_ORE_DATA_OFF : MINER_V5_ORE_DATA_OFF;
+            mObs.fill(0);
+            buildMinerObservation(SCRATCH_MINER_INPUT, mObs);
             const theta = movement.rotation.angle;
             const cosT = Math.cos(theta), sinT = Math.sin(theta);
             const svx = movement.velocity.x, svy = movement.velocity.y;
             const primRange = Math.max(250, caps.primaryRange);
-            // Zero-GC insertion sort for top-6 asteroids (nearest)
+            // Zero-GC insertion sort for top-6 asteroids (v7 prioritizes $9.5k/t comets & swarm rocks!)
             if (asteroids) {
                 let aCnt = 0;
+                const maxRange = isMinerV7 ? 1_650 : 1_400;
                 for (let i = 0; i < asteroids.length; i++) {
-                    const [aUuid, aMov] = asteroids[i]!;
+                    const [, aMov, aAst] = asteroids[i]!;
                     const dx = wrappedDelta(posX, aMov.position.x);
                     const dy = wrappedDelta(posY, aMov.position.y);
                     const dSq = dx * dx + dy * dy;
-                    if (dSq > 1_400 * 1_400) continue;
-                    if (aCnt < MINER_V5_MAX_ASTS || dSq < SCRATCH_MV5_ADSQ[MINER_V5_MAX_ASTS - 1]!) {
+                    if (dSq > maxRange * maxRange) continue;
+                    const prioSq = isMinerV7
+                        ? (aAst.isComet ? dSq * 0.20 : aAst.isSwarm ? dSq * 0.50 : dSq)
+                        : dSq;
+                    if (aCnt < MINER_V5_MAX_ASTS || prioSq < SCRATCH_MV5_ADSQ[MINER_V5_MAX_ASTS - 1]!) {
                         let p = aCnt < MINER_V5_MAX_ASTS ? aCnt : MINER_V5_MAX_ASTS - 1;
                         if (aCnt < MINER_V5_MAX_ASTS) aCnt++;
-                        while (p > 0 && dSq < SCRATCH_MV5_ADSQ[p - 1]!) {
+                        while (p > 0 && prioSq < SCRATCH_MV5_ADSQ[p - 1]!) {
                             SCRATCH_MV5_ADSQ[p] = SCRATCH_MV5_ADSQ[p - 1]!;
                             SCRATCH_MV5_AIDX[p] = SCRATCH_MV5_AIDX[p - 1]!;
                             p--;
                         }
-                        SCRATCH_MV5_ADSQ[p] = dSq;
+                        SCRATCH_MV5_ADSQ[p] = prioSq;
                         SCRATCH_MV5_AIDX[p] = i;
                     }
                 }
-                SCRATCH_MINER_V5_OBS[MINER_V5_AST_CNT_OFF] = aCnt;
+                mObs[MINER_V5_AST_CNT_OFF] = aCnt;
                 for (let k = 0; k < aCnt; k++) {
-                    const [aUuid, aMov] = asteroids[SCRATCH_MV5_AIDX[k]!]!;
+                    const [aUuid, aMov, aAst] = asteroids[SCRATCH_MV5_AIDX[k]!]!;
                     const dx = wrappedDelta(posX, aMov.position.x);
                     const dy = wrappedDelta(posY, aMov.position.y);
                     const dvx = aMov.velocity.x - svx, dvy = aMov.velocity.y - svy;
                     const aArm = entities.get(aUuid)?.components.get(ArmorComponent);
                     const hp = aArm && aArm.max > 0 ? clamp(aArm.current / aArm.max, 0, 1) : 1;
-                    const off = MINER_V5_AST_DATA_OFF + k * MINER_V5_AST_DIM;
-                    SCRATCH_MINER_V5_OBS[off] = clamp((dx * cosT + dy * sinT) / 900, -1.5, 1.5);
-                    SCRATCH_MINER_V5_OBS[off + 1] = clamp((dx * sinT - dy * cosT) / 900, -1.5, 1.5);
-                    SCRATCH_MINER_V5_OBS[off + 2] = clamp((dvx * cosT + dvy * sinT) / 250, -1.5, 1.5);
-                    SCRATCH_MINER_V5_OBS[off + 3] = clamp((dvx * sinT - dvy * cosT) / 250, -1.5, 1.5);
-                    SCRATCH_MINER_V5_OBS[off + 4] = hp;
-                    SCRATCH_MINER_V5_OBS[off + 5] = Math.sqrt(SCRATCH_MV5_ADSQ[k]!) <= primRange * 0.95 ? 1 : 0;
+                    const off = MINER_V5_AST_DATA_OFF + k * astDim;
+                    mObs[off] = clamp((dx * cosT + dy * sinT) / 900, -1.5, 1.5);
+                    mObs[off + 1] = clamp((dx * sinT - dy * cosT) / 900, -1.5, 1.5);
+                    mObs[off + 2] = clamp((dvx * cosT + dvy * sinT) / 250, -1.5, 1.5);
+                    mObs[off + 3] = clamp((dvx * sinT - dvy * cosT) / 250, -1.5, 1.5);
+                    mObs[off + 4] = hp;
+                    mObs[off + 5] = Math.hypot(dx, dy) <= primRange * 0.95 ? 1 : 0;
+                    if (isMinerV7) {
+                        mObs[off + 6] = aAst.isComet ? 1 : 0;
+                        mObs[off + 7] = aAst.isSwarm ? 1 : 0;
+                    }
                 }
             }
             // Zero-GC insertion sort for top-6 floating ore chunks within 1,200u
@@ -916,21 +957,21 @@ export function stepRlMinerControl(params: {
                     SCRATCH_MV5_ODIST[p] = clamp(d / 1_200, 0, 1);
                 }
             }
-            SCRATCH_MINER_V5_OBS[MINER_V5_ORE_CNT_OFF] = oCnt;
+            mObs[oreCntOff] = oCnt;
             for (let k = 0; k < oCnt; k++) {
                 const [, , oMov] = ores[SCRATCH_MV5_OIDX[k]!]!;
                 const dx = wrappedDelta(posX, oMov.position.x);
                 const dy = wrappedDelta(posY, oMov.position.y);
                 const dvx = oMov.velocity.x - svx, dvy = oMov.velocity.y - svy;
-                const off = MINER_V5_ORE_DATA_OFF + k * MINER_V5_ORE_DIM;
-                SCRATCH_MINER_V5_OBS[off] = clamp((dx * cosT + dy * sinT) / 650, -1.5, 1.5);
-                SCRATCH_MINER_V5_OBS[off + 1] = clamp((dx * sinT - dy * cosT) / 650, -1.5, 1.5);
-                SCRATCH_MINER_V5_OBS[off + 2] = clamp((dvx * cosT + dvy * sinT) / 250, -1.5, 1.5);
-                SCRATCH_MINER_V5_OBS[off + 3] = clamp((dvx * sinT - dvy * cosT) / 250, -1.5, 1.5);
-                SCRATCH_MINER_V5_OBS[off + 4] = SCRATCH_MV5_OVAL[k]!;
-                SCRATCH_MINER_V5_OBS[off + 5] = SCRATCH_MV5_ODIST[k]!;
+                const off = oreDataOff + k * MINER_V5_ORE_DIM;
+                mObs[off] = clamp((dx * cosT + dy * sinT) / 650, -1.5, 1.5);
+                mObs[off + 1] = clamp((dx * sinT - dy * cosT) / 650, -1.5, 1.5);
+                mObs[off + 2] = clamp((dvx * cosT + dvy * sinT) / 250, -1.5, 1.5);
+                mObs[off + 3] = clamp((dvx * sinT - dvy * cosT) / 250, -1.5, 1.5);
+                mObs[off + 4] = SCRATCH_MV5_OVAL[k]!;
+                mObs[off + 5] = SCRATCH_MV5_ODIST[k]!;
             }
-            if (!evalMinerPolicy(SCRATCH_MINER_V5_OBS, cache.actions)) {
+            if (!evalMinerPolicy(mObs, cache.actions)) {
                 return false;
             }
         } else {

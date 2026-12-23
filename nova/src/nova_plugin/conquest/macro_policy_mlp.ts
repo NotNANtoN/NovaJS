@@ -9,6 +9,7 @@ export const MACRO_MODE_V2_H1 = 64;
 export const MACRO_MODE_V2_H2 = 32;
 
 export const MACRO_MODE_OBS_DIM = 44;
+export const MACRO_MODE_V9_OBS_DIM = 48;
 export const MACRO_MODE_RES_H = 64;
 export const MACRO_MODE_H1 = MACRO_MODE_V2_H1;
 export const MACRO_MODE_H2 = MACRO_MODE_V2_H2;
@@ -138,20 +139,21 @@ export function loadMacroPolicyWeights(
     const { mode, dock, shopper } = json;
     if (!mode || !dock || !shopper) return undefined;
 
-    // v3 Residual + RMSNorm + SiLU + LinearSkip
+    // v3/v9 Residual + RMSNorm + SiLU + LinearSkip (supports 44-float v3-v8 and 48-float v9 Market-Arbitrage!)
+    const modeObsDim = mode.obsDim;
     if (
         json.arch === 'res_silu_rmsnorm'
-        && mode.obsDim === MACRO_MODE_OBS_DIM
+        && (modeObsDim === MACRO_MODE_OBS_DIM || modeObsDim === MACRO_MODE_V9_OBS_DIM)
         && mode.h1 === MACRO_MODE_RES_H
         && mode.h2 === MACRO_MODE_RES_H
         && mode.actDim === MACRO_MODE_ACT_DIM
-        && macroWeightLen(mode.w1) === MACRO_MODE_RES_H * MACRO_MODE_OBS_DIM
+        && macroWeightLen(mode.w1) === MACRO_MODE_RES_H * modeObsDim
         && mode.b1.length === MACRO_MODE_RES_H
         && macroWeightLen(mode.w2) === MACRO_MODE_RES_H * MACRO_MODE_RES_H
         && mode.b2.length === MACRO_MODE_RES_H
         && macroWeightLen(mode.w3) === MACRO_MODE_ACT_DIM * MACRO_MODE_RES_H
         && mode.b3.length === MACRO_MODE_ACT_DIM
-        && mode.wSkip && macroWeightLen(mode.wSkip) === MACRO_MODE_ACT_DIM * MACRO_MODE_OBS_DIM
+        && mode.wSkip && macroWeightLen(mode.wSkip) === MACRO_MODE_ACT_DIM * modeObsDim
         && dock.obsDim === DOCK_WAIT_OBS_DIM
         && dock.h1 === DOCK_WAIT_H1
         && macroWeightLen(dock.w1) === DOCK_WAIT_H1 * DOCK_WAIT_OBS_DIM
@@ -166,10 +168,10 @@ export function loadMacroPolicyWeights(
         && shopper.b2.length === 1
     ) {
         return {
-            version: json.version || 3,
+            version: json.version || (modeObsDim === MACRO_MODE_V9_OBS_DIM ? 9 : 3),
             arch: 'res_silu_rmsnorm',
             trained: true,
-            modeObsDim: MACRO_MODE_OBS_DIM,
+            modeObsDim,
             dockObsDim: DOCK_WAIT_OBS_DIM,
             shopFeatDim: SHOPPER_FEAT_DIM,
             shopH1: SHOPPER_V3_H1,
@@ -306,6 +308,7 @@ const SCRATCH_DOCK_H1 = new Float32Array(DOCK_WAIT_H1);
 const SCRATCH_SHOP_H1 = new Float32Array(SHOPPER_V3_H1);
 
 export const SCRATCH_MACRO_OBS = new Float32Array(MACRO_MODE_OBS_DIM);
+export const SCRATCH_MACRO_V9_OBS = new Float32Array(MACRO_MODE_V9_OBS_DIM);
 export const SCRATCH_DOCK_OBS = new Float32Array(DOCK_WAIT_OBS_DIM);
 export const SCRATCH_SHOP_FEAT = new Float32Array(SHOPPER_FEAT_DIM);
 
@@ -351,7 +354,8 @@ export function evalMacroModePolicy(
 
     if (weights.arch === 'res_silu_rmsnorm') {
         const H = MACRO_MODE_RES_H;
-        const D = MACRO_MODE_OBS_DIM;
+        const D = weights.modeObsDim;
+        if (obs.length < D) return -1;
         for (let i = 0; i < H; i++) {
             let s0 = modeB1[i]!;
             let s1 = 0;
