@@ -87,6 +87,7 @@ import {
     startPendingNcbMissions,
 } from '../nova_plugin/mission_plugin';
 import { NcbRuntime } from '../nova_plugin/ncb_runtime';
+import { HangarDialog } from './hangar_dialog';
 import {
     hasSpaceportService,
     OutfitterShopSection,
@@ -118,7 +119,8 @@ function reportDialogFailure(dialog: string, error: unknown) {
  * planet and pilot state. In Galactic Conquest mode, `missionBBS` stays
  * available on planets with a mission BBS or inhabited spaceport so War
  * Contracts remain reachable directly from the spaceport UI. In FFA Arena,
- * `tradeCenter` and `missionBBS` are hidden (cargo auto-sells on landing).
+ * `tradeCenter` and `missionBBS` are hidden (bulk cargo auto-sells on landing,
+ * while rare collectibles store into the local planet's Hangar).
  */
 export function isSpaceportServiceAvailable(
     service: SpaceportService,
@@ -131,6 +133,9 @@ export function isSpaceportServiceAvailable(
             return false;
         }
         return tradeCenterAvailable;
+    }
+    if (service === 'hangar') {
+        return isArenaMode(playerState) && Boolean(data.inhabited);
     }
     if (service === 'outfitter') {
         if (isArenaMode(playerState)) {
@@ -176,6 +181,7 @@ export class Spaceport extends Menu<Entity> {
         this.missionBbs.setFrontierOwner(owner);
     }
     private bar: Bar;
+    private hangar: HangarDialog;
     private tradeCenter: TradeCenter;
     private tradeCenterAvailable = false;
     private missionInfo: MissionInfo;
@@ -261,6 +267,9 @@ export class Spaceport extends Menu<Entity> {
             upgrades: new Button(
                 gameData, "Upgrades", SPACEPORT_LAYOUT.buttons.left.width,
                 buttonSlot('left', 1)),
+            hangar: new Button(
+                gameData, "Hangar", SPACEPORT_LAYOUT.buttons.left.width,
+                buttonSlot('left', 2)),
             shipyard: new Button(
                 gameData, "Shipyard", SPACEPORT_LAYOUT.buttons.right.width,
                 buttonSlot('right', 0)),
@@ -289,6 +298,7 @@ export class Spaceport extends Menu<Entity> {
             outfitter: buttons.outfitter,
             weapons: buttons.weapons,
             upgrades: buttons.upgrades,
+            hangar: buttons.hangar,
             tradeCenter: buttons.tradeCenter,
             bar: buttons.bar,
             missionBBS: buttons.missionBBS,
@@ -467,11 +477,33 @@ export class Spaceport extends Menu<Entity> {
         this.dialogContainers.add(this.outfitter.container);
         this.dialogContainers.add(this.shipyard.container);
         this.dialogContainers.add(this.missionBbs.container);
+        this.hangar = new HangarDialog(gameData, controlEvents);
         this.dialogContainers.add(this.bar.container);
+        this.dialogContainers.add(this.hangar.container);
         this.dialogContainers.add(this.tradeCenter.container);
         this.dialogContainers.add(this.missionInfo.container);
         this.dialogContainers.add(this.landingNoticeDialog.container);
         this.dialogContainers.add(this.missionOfferDialog.container);
+
+        const showHangar = async () => {
+            if (this.combatBusy) return;
+            const playerState = this.input?.components.get(PlayerStateComponent);
+            if (!this.data || !isArenaMode(playerState) || !this.data.inhabited) {
+                return;
+            }
+            this.controls.unbind();
+            this.hangar.setPlanetData(this.data);
+            this.setActiveDialog(this.hangar.container);
+            try {
+                await this.hangar.show(this.input);
+            } catch (error) {
+                reportDialogFailure('hangar', error);
+            } finally {
+                this.setActiveDialog();
+                this.controls.bind();
+                this.onUpdateShip?.(this.input);
+            }
+        };
 
         const showMissionBbs = async () => {
             if (this.combatBusy) return;
@@ -533,6 +565,7 @@ export class Spaceport extends Menu<Entity> {
         };
         buttons.missionBBS.click.subscribe(showMissionBbs);
         buttons.bar.click.subscribe(showBar);
+        buttons.hangar.click.subscribe(showHangar);
         buttons.tradeCenter.click.subscribe(showTradeCenter);
         this.addButtons(buttons);
 
@@ -812,6 +845,7 @@ export class Spaceport extends Menu<Entity> {
         this.data = data;
         this.outfitter.setPlanetData(data);
         this.shipyard.setPlanetData(data);
+        this.hangar.setPlanetData(data);
         // Eleven retail jünk routes run through stellars that never set the
         // commodity flag, so the exchange has to open for them too.
         this.tradeCenterAvailable =
@@ -1157,7 +1191,7 @@ export class Spaceport extends Menu<Entity> {
             this.container.visible = false;
         }
         this.suspendControls();
-        for (const dialog of [this.outfitter, this.shipyard, this.missionBbs, this.bar,
+        for (const dialog of [this.outfitter, this.shipyard, this.missionBbs, this.bar, this.hangar,
             this.tradeCenter, this.missionInfo, this.shipInfo, this.landingNoticeDialog, this.missionOfferDialog]) {
             dialog?.suspendControls();
         }
@@ -1175,6 +1209,7 @@ export class Spaceport extends Menu<Entity> {
         this.setInput(input);
         if (this.data) {
             this.updateServiceButtons(this.data);
+            this.hangar.setPlanetData(this.data);
         }
         this.container.visible = true;
 
@@ -1202,14 +1237,24 @@ export class Spaceport extends Menu<Entity> {
 
             const landedState = input.components.get(PlayerStateComponent);
             if (landedState && isArenaMode(landedState)) {
+                const hasStoredHangar = (autoSellReport?.storedHangarItems?.length ?? 0) > 0;
                 if (
                     autoSellReport
-                    && (autoSellReport.soldItems.length > 0 || autoSellReport.heldOriginItems.length > 0)
+                    && (autoSellReport.soldItems.length > 0
+                        || hasStoredHangar
+                        || autoSellReport.heldOriginItems.length > 0)
                 ) {
+                    const noticeTitle = autoSellReport.totalCredits > 0 && hasStoredHangar
+                        ? 'CARGO SOLD & STORED'
+                        : autoSellReport.totalCredits > 0
+                            ? 'CARGO SOLD'
+                            : hasStoredHangar
+                                ? 'RARE CARGO STORED'
+                                : 'CARGO HELD';
                     allLandingNotices.unshift({
                         missionId: 'conquest:auto-sell',
-                        kind: autoSellReport.totalCredits > 0 ? 'success' : 'failure',
-                        title: autoSellReport.totalCredits > 0 ? 'CARGO SOLD' : 'CARGO HELD',
+                        kind: (autoSellReport.totalCredits > 0 || hasStoredHangar) ? 'success' : 'failure',
+                        title: noticeTitle,
                         text: formatConquestAutoSellReceipt(autoSellReport, this.data?.name),
                     });
                 }

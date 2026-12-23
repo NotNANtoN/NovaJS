@@ -269,7 +269,7 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
         expect(intruderState.kills).toBe(1);
         const relicOres = [...world.entities.values()]
             .map(e => e.components.get(OreComponent))
-            .filter(o => o && o.commodity === 'Relic Alloys' && o.rarity === 'jackpot');
+            .filter(o => o && o.commodity === 'Exotic Matter' && o.rarity === 'jackpot');
         expect(relicOres.length).toBeGreaterThanOrEqual(4);
         expect(sim.matchController.getState().lastAlert).toContain('GUARDIAN SLAIN');
 

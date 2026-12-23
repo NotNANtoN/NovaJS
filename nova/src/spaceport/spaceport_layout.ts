@@ -62,7 +62,7 @@ export const SPACEPORT_SERVICES = [
  * on the existing PICT 8500 metal strips (where Trade Center is hidden).
  */
 export const SPACEPORT_ALL_SERVICES = [
-    'shipyard', 'outfitter', 'weapons', 'upgrades', 'tradeCenter', 'bar', 'missionBBS', 'recharge',
+    'shipyard', 'outfitter', 'weapons', 'upgrades', 'hangar', 'tradeCenter', 'bar', 'missionBBS', 'recharge',
 ] as const;
 
 export type SpaceportService = typeof SPACEPORT_ALL_SERVICES[number];
@@ -75,7 +75,7 @@ export const SPACEPORT_SERVICE_COLUMNS = {
 
 /** Arena (FFA / Conquest) service-to-strip assignment using PICT 8500 strips. */
 export const ARENA_SPACEPORT_SERVICE_COLUMNS = {
-    left: ['bar', 'missionBBS', 'upgrades'],
+    left: ['bar', 'missionBBS', 'hangar', 'upgrades'],
     right: ['shipyard', 'weapons', 'recharge'],
 } as const;
 
@@ -88,6 +88,7 @@ export const SERVICE_COLUMN: Record<
     outfitter: 'right',
     weapons: 'right',
     upgrades: 'left',
+    hangar: 'left',
     tradeCenter: 'left',
     bar: 'left',
     missionBBS: 'left',
@@ -100,6 +101,7 @@ export const SERVICE_FLAG = {
     outfitter: 'outfitter',
     weapons: 'outfitter',
     upgrades: 'outfitter',
+    hangar: 'commodity',
     tradeCenter: 'commodity',
     bar: 'bar',
     missionBBS: 'bar',
