@@ -159,7 +159,7 @@ function makeShipEntity(
 describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Harvesting & Auto-Sell', () => {
     describe('Tiered commodity table & Frontier drop weights', () => {
         it('maps canonical & retail EV Nova commodities onto the tiered rarity & pricing ladder', () => {
-            expect(CONQUEST_COMMODITY_CATALOG.length).toBe(10);
+            expect(CONQUEST_COMMODITY_CATALOG.length).toBe(11);
             expect(conquestCargoUnitPrice('Water Ice')).toBe(700);
             expect(conquestCargoRarity('Water Ice')).toBe('common');
             expect(conquestCargoUnitPrice('Silicates')).toBe(900);
@@ -170,14 +170,22 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             expect(conquestCargoUnitPrice('Fuel Isotopes')).toBe(2_200);
             expect(conquestCargoUnitPrice('Industrial Alloys')).toBe(2_400);
 
-            expect(conquestCargoUnitPrice('Rare Crystals')).toBe(4_600);
+            expect(conquestCargoUnitPrice('Helium-3 Isotope')).toBe(4_800);
+            expect(conquestCargoRarity('Helium-3 Isotope')).toBe('rare');
+            expect(conquestCargoUnitPrice('Platinum-Group Metals')).toBe(5_600);
+            expect(conquestCargoUnitPrice('Metallic Hydrogen')).toBe(6_600);
+            // Legacy aliases remain cleanly mapped onto the Hard-SF ladder
+            expect(conquestCargoUnitPrice('Rare Crystals')).toBe(4_800);
             expect(conquestCargoRarity('Rare Crystals')).toBe('rare');
-            expect(conquestCargoUnitPrice('Exotic Minerals')).toBe(5_500);
-            expect(conquestCargoUnitPrice('Quantum Dust')).toBe(6_200);
+            expect(conquestCargoUnitPrice('Exotic Minerals')).toBe(5_600);
+            expect(conquestCargoUnitPrice('Quantum Dust')).toBe(12_000);
 
             expect(conquestCargoUnitPrice('Salvage Core')).toBe(8_500);
             expect(conquestCargoRarity('Salvage Core')).toBe('jackpot');
-            expect(conquestCargoUnitPrice('Relic Alloys')).toBe(11_000);
+            expect(conquestCargoUnitPrice('Superconducting Lattice')).toBe(9_500);
+            expect(conquestCargoUnitPrice('Exotic Matter')).toBe(12_000);
+            expect(conquestCargoRarity('Exotic Matter')).toBe('jackpot');
+            expect(conquestCargoUnitPrice('Relic Alloys')).toBe(12_000);
             expect(conquestCargoRarity('Relic Alloys')).toBe('jackpot');
 
             // Retail EV Nova mappings
@@ -186,7 +194,7 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             expect(conquestCommodityInfo('Metal').name).toBe('Refined Metal');
             expect(conquestCommodityInfo('Gold').rarity).toBe('rare');
             expect(conquestCommodityInfo('Opals').rarity).toBe('rare');
-            expect(conquestCommodityInfo('Crystals').name).toBe('Rare Crystals');
+            expect(conquestCommodityInfo('Crystals').name).toBe('Helium-3 Isotope');
         });
 
         it('gives Frontier higher spawn weights for rare/jackpot drops than home systems', () => {
@@ -378,7 +386,7 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             expect(salvageCores.length).toBeGreaterThan(0);
             expect(salvageCores[0]!.rarity).toBe('jackpot');
             expect(spilledTons).toBe(6); // 60% of 10t
-            expect(spilledQuantum[0]!.rarity).toBe('rare');
+            expect(spilledQuantum[0]!.rarity).toBe('jackpot');
 
             // Victim keeps remaining 4t Quantum Dust and untouched 4t mission cargo
             expect(vState.holds).toEqual([
@@ -1045,21 +1053,23 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
                 state: clientState,
             });
 
-            // Expected sales at Earth (Sol, Federation home):
-            // - 10t Rare Crystals (asteroid, home depot): 10 * 4,600 = 46,000 cr
+            // Expected landing results at Earth (Sol, Federation home):
+            // - 10t Rare Crystals (maps to Helium-3 Isotope, rare) -> stored automatically in Earth Hangar!
             // - 3t Industrial Alloys (harvested at Aurora -> cross-system +25%): 3 * 2,400 * 1.25 = 9,000 cr
             // - 4t Water Ice (harvested at Earth -> REFUSED, held in cargo!)
-            // - Total sold = 13t -> completes the 12t Ore War Contract (+35,000 cr, +30 War Score)!
+            // - Total delivered (3t sold + 10t stored = 13t) -> completes the 12t Ore War Contract (+35,000 cr, +30 War Score)!
             expect(receipt.autoSellReport).toBeDefined();
-            expect(receipt.autoSellReport!.totalTonsSold).toBe(13);
-            expect(receipt.autoSellReport!.totalCredits).toBe(55_000);
+            expect(receipt.autoSellReport!.totalTonsSold).toBe(3);
+            expect(receipt.autoSellReport!.totalTonsStored).toBe(10);
+            expect(receipt.autoSellReport!.totalCredits).toBe(9_000);
+            expect(receipt.planetHangar?.[CONQUEST_SOL_PLANET]?.['Helium-3 Isotope']).toBe(10);
             expect(receipt.autoSellReport!.heldOriginItems).toEqual([
                 { commodity: 'Water Ice', tons: 4, originPlanetId: CONQUEST_SOL_PLANET },
             ]);
             expect(receipt.contractCompletions?.length).toBe(1);
             expect(receipt.contractCompletions![0]!.creditReward).toBe(35_000);
             expect(matchController.getState().federationScore).toBe(30);
-            expect(receipt.credits).toBe(5_000 + 55_000 + 35_000);
+            expect(receipt.credits).toBe(5_000 + 9_000 + 35_000);
             expect(receipt.holds).toEqual([
                 {
                     commodity: 'Water Ice',
@@ -1071,9 +1081,10 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             ]);
             expect(persistedHolds.length).toBeGreaterThan(0);
 
-            // Applying receipt on client updates wallet, holds, and clears completed contract
+            // Applying receipt on client updates wallet, hangar, holds, and clears completed contract
             applyCombatReceipt(clientState, receipt);
-            expect(clientState.credits).toBe(95_000);
+            expect(clientState.credits).toBe(49_000);
+            expect(clientState.planetHangar?.[CONQUEST_SOL_PLANET]?.['Helium-3 Isotope']).toBe(10);
             expect(clientState.holds).toEqual([
                 {
                     commodity: 'Water Ice',
@@ -1085,10 +1096,11 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             ]);
             expect(clientState.activeMissions.length).toBe(0);
 
-            // Receipt formatter clearly lists sold cargo + held origin cargo
+            // Receipt formatter clearly lists sold cargo + hangar-stored rare cargo + held origin cargo
             const formatted = formatConquestAutoSellReceipt(receipt.autoSellReport!, 'Earth');
-            expect(formatted).toContain('Sold 13t cargo at Earth');
-            expect(formatted).toContain('Rare Crystals');
+            expect(formatted).toContain('Sold 3t cargo at Earth');
+            expect(formatted).toContain('Stored in Earth Hangar');
+            expect(formatted).toContain('Helium-3 Isotope');
             expect(formatted).toContain('Cross-System +25%');
             expect(formatted).toContain('cannot sell at origin planet');
             expect(formatted).toContain('4t Water Ice');
@@ -1358,7 +1370,7 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
 
             // Uninhabited planet yields richer raw minerals (not Water Ice / Silicates)
             const barrenYield = planetaryHarvestYieldForPlanet('nova:141', CONQUEST_SOL_SYSTEM, 'Barren Rock', false);
-            expect(['Rare Crystals', 'Exotic Minerals', 'Fuel Isotopes', 'Industrial Alloys']).toContain(barrenYield.name);
+            expect(['Helium-3 Isotope', 'Platinum-Group Metals', 'Fuel Isotopes', 'Industrial Alloys']).toContain(barrenYield.name);
         });
 
         it('awards +25% bonus when selling at a space station, refuses selling at uninhabited planets, and omits the old bonus tip', () => {

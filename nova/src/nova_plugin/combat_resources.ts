@@ -25,8 +25,10 @@ import { makePlayerData, StoredPlayerData } from './player_data_projection';
 import {
     type ActiveMission,
     type CargoHold,
+    clonePlanetHangar,
     CombatBalance as Nonnegative, CombatCount as Count,
     type CombatResources, CombatResourcesCodec, createInitialPlayerState,
+    type PlanetHangar, planetHangarEqual,
     type PlayerState, PlayerStateComponent, type PlayerStorePort,
     PlayerStoreResource, toPersistentPlayerState,
 } from './player_state';
@@ -52,11 +54,18 @@ import {
     resolveMegaSystemStellarRoles,
 } from './mega_system_layout';
 import {
+    addPlanetHangarTons,
+    computeOutfitHangarDiscount,
+    computeShipHangarDiscount,
+    CONQUEST_STATION_BONUS_PERCENT,
     type ConquestAutoSellReport,
+    conquestCommodityInfo,
     evaluateConquestLandingAutoSell,
+    type HangarFabricationDiscount,
     isSpaceStationStellar,
     isStellarInhabited,
     isWormholeOrHypergateStellar,
+    removePlanetHangarTons,
 } from './conquest_cargo';
 import {
     advanceConquestContracts,
@@ -310,6 +319,12 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
             reconciliation?.requestPlayerStateEcho(context.owner);
         }
     }
+    const authoritativePlanetHangar = authority
+        ? clonePlanetHangar(authority.state.planetHangar)
+        : clonePlanetHangar(local.planetHangar);
+    if (!planetHangarEqual(remote.planetHangar, authoritativePlanetHangar)) {
+        reconciliation?.requestPlayerStateEcho(context.owner);
+    }
     return mergeServerMissionProgress(local, withState(remote, {
         fuel,
         shipId: authority?.balance.shipId ?? local.shipId,
@@ -320,6 +335,7 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
         } : {}),
         ...(authoritativeHolds !== undefined ? { holds: authoritativeHolds } : {}),
         ...(authoritativeCargoCapacity !== undefined ? { cargoCapacity: authoritativeCargoCapacity } : {}),
+        planetHangar: authoritativePlanetHangar,
         combatResources: authority?.state.combatResources ?? local.combatResources,
     }), context.owner, remoteRevision, reconciliation);
 }
@@ -694,7 +710,7 @@ export function withCost<T>(entity: Entity, ammoType: AmmoType, fire: () => T | 
 export type ShipGrantSource = { kind: 'mission' | 'outfit'; id: string };
 
 export type CombatShopAction =
-    | 'open' | 'close' | 'refuel' | 'buy' | 'sell' | 'ship' | 'recover' | 'sync' | 'grant';
+    | 'open' | 'close' | 'refuel' | 'buy' | 'sell' | 'ship' | 'recover' | 'sync' | 'grant' | 'sell_hangar';
 
 type CombatShopRequestBase = { planet: string; revision: number; state: PlayerState };
 type FenceShopRequest =
@@ -703,6 +719,7 @@ type FenceShopRequest =
 type TransactShopRequest =
     | (CombatShopRequestBase & { action: 'open' | 'close' | 'refuel'; outfits?: Array<[string, number]> })
     | (CombatShopRequestBase & { action: 'buy' | 'sell' | 'ship'; item: string; outfits?: Array<[string, number]> })
+    | (CombatShopRequestBase & { action: 'sell_hangar'; item: string; quantity?: number })
     | (CombatShopRequestBase & { action: 'grant'; item: string; source: ShipGrantSource; outfits?: Array<[string, number]> });
 
 export type CombatShopRequest = FenceShopRequest | TransactShopRequest;
@@ -775,6 +792,9 @@ export type CombatShopResult = {
     kills?: number;
     holds?: CargoHold[];
     cargoCapacity?: number;
+    planetHangar?: PlanetHangar;
+    soldHangarCredits?: number;
+    appliedDiscount?: HangarFabricationDiscount;
     activeMissions?: ActiveMission[];
     autoSellReport?: ConquestAutoSellReport;
     contractCompletions?: ConquestContractCompletion[];
@@ -1001,11 +1021,15 @@ export class CombatLedger {
         const holdsToSave = authority.holdsRevision >= authority.balance.revision
             ? cloneCargoHolds(authority.state.holds)
             : undefined;
+        const hangarToSave = isArenaMode(authority.state) || authority.state.planetHangar !== undefined
+            ? clonePlanetHangar(authority.state.planetHangar)
+            : undefined;
         const revision = this.store.saveCombatResources?.(
             authority.token,
             copyCombatResources(authority.balance),
             authority.state.credits,
             holdsToSave,
+            hangarToSave,
         );
         if (typeof revision === 'number') authority.storeRevision = revision;
     }
@@ -1045,6 +1069,9 @@ export class CombatLedger {
                     : {}),
                 ...(isArenaMode(authority.state)
                     ? { cargoCapacity: authority.state.cargoCapacity }
+                    : {}),
+                ...(isArenaMode(authority.state) || authority.state.planetHangar !== undefined
+                    ? { planetHangar: clonePlanetHangar(authority.state.planetHangar) }
                     : {}),
             };
             authority.receipts.set(fenceKey, result);
@@ -1140,10 +1167,37 @@ export class CombatLedger {
             : undefined;
 
         const effectiveSystemId = authority.system ?? authority.state.currentSystem ?? sanitizedState.currentSystem;
-        const system = request.action === 'open' ? await this.gameData.data.System.get(effectiveSystemId) : undefined;
+        const system = (request.action === 'open' || request.action === 'sell_hangar')
+            ? await this.gameData.data.System.get(effectiveSystemId).catch(() => undefined)
+            : undefined;
         const systemIds = resolveSystemIds(await this.gameData.ids, this.gameData.data.System);
         const planetInSystem = request.action === 'open'
             ? await isPlanetInSystem(planet.id, system, this.gameData.data.System, systemIds) : false;
+
+        const isMegaPortAction = (request.action === 'open' || request.action === 'sell_hangar')
+            && (isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState))
+            && Boolean(system?.planets);
+        let megaActivePlanetIds: string[] | undefined;
+        let megaResolvedRoles: ReturnType<typeof resolveMegaSystemStellarRoles> | undefined;
+        if (isMegaPortAction && system?.planets) {
+            const loadedStellars = await Promise.all(
+                system.planets.map(async pid => {
+                    const pd = sameResourceId(pid, planet.id)
+                        ? planet
+                        : await this.gameData.data.Planet.get(pid).catch(() => undefined);
+                    return {
+                        id: pid,
+                        flags: pd?.flags,
+                        canLand: pd?.canLand,
+                        inhabited: pd?.inhabited,
+                        name: pd?.name,
+                    };
+                }),
+            );
+            const filteredStellars = loadedStellars.filter(s => !isWormholeOrHypergateStellar(s));
+            megaActivePlanetIds = filteredStellars.map(s => s.id);
+            megaResolvedRoles = resolveMegaSystemStellarRoles(filteredStellars);
+        }
 
         // No await is allowed below this point. Recheck after the FINAL catalog
         // read, including System.get: a close/recovery may have run meanwhile.
@@ -1161,11 +1215,15 @@ export class CombatLedger {
         let credits = sanitizedState.credits;
         assert(Nonnegative.is(credits), 'Invalid credits');
         const requireLanded = () => assert(authority.landed === planet.id, 'Not landed');
+        const authoritativeHangar = clonePlanetHangar(authority.state.planetHangar);
         let autoSellReport: ConquestAutoSellReport | undefined;
         let contractCompletions: ConquestContractCompletion[] | undefined;
         let updatedActiveMissions: ActiveMission[] | undefined;
         let repairedHealth: RepairedHealth | undefined;
+        let soldHangarCredits: number | undefined;
+        let appliedDiscount: HangarFabricationDiscount | undefined;
         let authoritativeHoldsChanged = false;
+        let hangarChanged = false;
 
         switch (request.action) {
             case 'grant':
@@ -1201,28 +1259,6 @@ export class CombatLedger {
                 assert(!destroyed, `${planet.name || planet.id} has been destroyed`);
                 assert(planet.canLand && planetInSystem,
                     `Not at this spaceport (planet: ${planet.id} (${planet.name || 'unknown'}), current system: ${system?.id} (${system?.name || 'unknown'}))`);
-                const isMegaLand = (isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState)) && Boolean(system?.planets);
-                let megaActivePlanetIds: string[] | undefined;
-                let megaResolvedRoles: ReturnType<typeof resolveMegaSystemStellarRoles> | undefined;
-                if (isMegaLand && system?.planets) {
-                    const loadedStellars = await Promise.all(
-                        system.planets.map(async pid => {
-                            const pd = sameResourceId(pid, planet.id)
-                                ? planet
-                                : await this.gameData.data.Planet.get(pid).catch(() => undefined);
-                            return {
-                                id: pid,
-                                flags: pd?.flags,
-                                canLand: pd?.canLand,
-                                inhabited: pd?.inhabited,
-                                name: pd?.name,
-                            };
-                        }),
-                    );
-                    const filteredStellars = loadedStellars.filter(s => !isWormholeOrHypergateStellar(s));
-                    megaActivePlanetIds = filteredStellars.map(s => s.id);
-                    megaResolvedRoles = resolveMegaSystemStellarRoles(filteredStellars);
-                }
                 if (authority.position && planet.position) {
                     const megaOrbitPos = megaActivePlanetIds
                         ? megaSystemPlanetOrbitPositionForId(megaActivePlanetIds, planet.id)
@@ -1302,9 +1338,16 @@ export class CombatLedger {
                         faction,
                         landedIsStation,
                         landedInhabited,
+                        storeRaresInHangar: true,
                         marketMultiplierForCommodity: (commodity) =>
                             matchController.getMarketMultiplier(planet.id, commodity, nowMs),
                     });
+                    if (evalResult.report.storedHangarItems && evalResult.report.storedHangarItems.length > 0) {
+                        for (const stored of evalResult.report.storedHangarItems) {
+                            addPlanetHangarTons(authoritativeHangar, planet.id, stored.commodity, stored.tons);
+                        }
+                        hangarChanged = true;
+                    }
                     if (evalResult.report.totalTonsSold > 0) {
                         const competingPorts = (inhabitedMegaPorts.length > 0 ? inhabitedMegaPorts : system?.planets)?.filter(
                             pid => !sameResourceId(pid, planet.id),
@@ -1322,11 +1365,12 @@ export class CombatLedger {
                     credits += evalResult.report.totalCredits;
                     sanitizedState.holds = evalResult.remainingHolds;
                     authoritativeHoldsChanged = true;
-                    if (teamConquest && evalResult.report.totalTonsSold > 0) {
+                    const deliveredTons = evalResult.report.totalTonsSold + (evalResult.report.totalTonsStored ?? 0);
+                    if (teamConquest && deliveredTons > 0) {
                         sanitizedState.credits = credits;
                         const completedContracts = advanceConquestContracts(
                             sanitizedState,
-                            { kind: 'ore', tons: evalResult.report.totalTonsSold },
+                            { kind: 'ore', tons: deliveredTons },
                             true,
                         );
                         credits = sanitizedState.credits;
@@ -1340,6 +1384,7 @@ export class CombatLedger {
                     }
                     if (
                         evalResult.report.soldItems.length > 0
+                        || (evalResult.report.storedHangarItems?.length ?? 0) > 0
                         || evalResult.report.heldOriginItems.length > 0
                         || (evalResult.report.uninhabited && authority.state.holds.some(h => !h.isMissionCargo && h.tons > 0))
                     ) {
@@ -1427,9 +1472,24 @@ export class CombatLedger {
                 assert(shipItem, 'Invalid combat transaction');
                 assert(hasSpaceportService(planet, 'shipyard')
                     && isPurchaseAvailable(shipItem, planet, sanitizedState, inventory, contribute), 'Ship unavailable');
-                const price = Math.max(0, Math.floor(shipItem.cost) - Math.floor(hull.cost * 0.8));
+                const shipDiscount = conquest
+                    ? computeShipHangarDiscount(shipItem, authoritativeHangar, planet.id)
+                    : undefined;
+                const effectiveShipCost = shipDiscount ? shipDiscount.discountedPrice : Math.floor(shipItem.cost);
+                const price = Math.max(0, effectiveShipCost - Math.floor(hull.cost * 0.8));
                 assert(credits >= price, 'Insufficient credits');
                 credits -= price;
+                if (shipDiscount) {
+                    const consumed = removePlanetHangarTons(
+                        authoritativeHangar,
+                        planet.id,
+                        shipDiscount.material,
+                        shipDiscount.tonsRequired,
+                    );
+                    assert(consumed === shipDiscount.tonsRequired, 'Insufficient hangar materials');
+                    appliedDiscount = shipDiscount;
+                    hangarChanged = true;
+                }
                 authority.balance.shipId = shipItem.id;
                 const isVellosOrConquest = isArenaMode(sanitizedState)
                     || isVellosHullId(shipItem.id);
@@ -1453,27 +1513,79 @@ export class CombatLedger {
             case 'buy':
             case 'sell': {
                 requireLanded();
-                assert(outfit && ammoIds.has(outfit.id), 'Invalid combat transaction');
-                assert(hasSpaceportService(planet, 'outfitter'), 'No outfitter');
-                const held = authority.balance.ammo[outfit.id] ?? 0;
+                const isAmmoOutfit = Boolean(outfit && ammoIds.has(outfit.id));
+                const outfitDiscount = (request.action === 'buy' && conquest && outfit)
+                    ? computeOutfitHangarDiscount(outfit, authoritativeHangar, planet.id)
+                    : undefined;
+                assert(outfit && (isAmmoOutfit || (request.action === 'buy' && Boolean(outfitDiscount))), 'Invalid combat transaction');
+                assert(hasSpaceportService(planet, 'outfitter') || (conquest && Boolean(planet.inhabited)), 'No outfitter');
+                const held = isAmmoOutfit ? (authority.balance.ammo[outfit.id] ?? 0) : (inventory.get(outfit.id) ?? 0);
                 if (request.action === 'buy') {
                     assert(isPurchaseAvailable(outfit, planet, sanitizedState, inventory, contribute)
-                        && !(outfit.max > 0 && held >= outfit.max), 'Ammo unavailable');
+                        && !(outfit.max > 0 && held >= outfit.max), isAmmoOutfit ? 'Ammo unavailable' : 'Outfit unavailable');
                     const usedMass = installed.reduce((sum, [data, count]) => sum + (data.physics.freeMass ?? 0) * count, 0);
                     const flags = outfit.flags ?? 0;
                     const mounts = (mask: number) => installed.reduce((sum, [data, count]) => sum + (((data.flags ?? 0) & mask) !== 0 ? count : 0), 0);
                     assert((outfit.physics.freeMass ?? 0) <= Math.max(0, hull.physics.freeMass - usedMass)
                         && !((flags & 1) !== 0 && mounts(1) >= hull.maxGuns)
                         && !((flags & 2) !== 0 && mounts(2) >= hull.maxTurrets), 'No outfit capacity');
-                    const price = Math.max(0, Math.floor(outfit.price));
+                    const price = outfitDiscount
+                        ? outfitDiscount.discountedPrice
+                        : Math.max(0, Math.floor(outfit.price));
                     assert(credits >= price, 'Insufficient credits');
                     credits -= price;
-                    authority.balance.ammo[outfit.id] = (flags & 0x0010) === 0 ? held + 1 : held;
+                    if (outfitDiscount) {
+                        const consumed = removePlanetHangarTons(
+                            authoritativeHangar,
+                            planet.id,
+                            outfitDiscount.material,
+                            outfitDiscount.tonsRequired,
+                        );
+                        assert(consumed === outfitDiscount.tonsRequired, 'Insufficient hangar materials');
+                        appliedDiscount = outfitDiscount;
+                        hangarChanged = true;
+                    }
+                    if (isAmmoOutfit) {
+                        authority.balance.ammo[outfit.id] = (flags & 0x0010) === 0 ? held + 1 : held;
+                    }
                 } else {
-                    assert(held >= 1 && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell ammo');
+                    assert(isAmmoOutfit && held >= 1 && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell ammo');
                     authority.balance.ammo[outfit.id] = held - 1;
                     credits += Math.floor(Math.max(0, outfit.price) * 0.25);
                 }
+                break;
+            }
+            case 'sell_hangar': {
+                requireLanded();
+                assert(conquest, 'Hangar sales are only available in Arena / Conquest modes');
+                const spec = conquestCommodityInfo(request.item);
+                const wantTons = request.quantity !== undefined ? Math.max(1, Math.floor(request.quantity)) : 999_999;
+                const removed = removePlanetHangarTons(authoritativeHangar, planet.id, spec.name, wantTons);
+                assert(removed > 0, 'No stored material available in this planet hangar');
+                let landedIsStation = isSpaceStationStellar(planet);
+                if (megaResolvedRoles) {
+                    const role = megaResolvedRoles.get(planet.id);
+                    if (role) landedIsStation = role.isStation;
+                }
+                const matchController = resolveConquestMatchController(this.conquestMatchController);
+                const nowMs = Date.now();
+                const stationMult = landedIsStation ? (1 + CONQUEST_STATION_BONUS_PERCENT / 100) : 1;
+                const rawMult = matchController.getMarketMultiplier(planet.id, spec.name, nowMs);
+                const marketMult = Number.isFinite(rawMult)
+                    ? Math.max(0.65, Math.min(1.35, Math.round(rawMult * 100) / 100))
+                    : 1;
+                const payout = Math.round(removed * spec.basePrice * stationMult * marketMult);
+                credits = authority.state.credits + payout;
+                soldHangarCredits = payout;
+                hangarChanged = true;
+                const competingPorts = megaActivePlanetIds && megaResolvedRoles
+                    ? megaActivePlanetIds.filter(pid => {
+                        if (sameResourceId(pid, planet.id)) return false;
+                        const r = megaResolvedRoles.get(pid);
+                        return Boolean(r && r.inhabited && r.canLand);
+                    })
+                    : system?.planets?.filter(pid => !sameResourceId(pid, planet.id));
+                matchController.recordMarketDelivery(planet.id, spec.name, removed, nowMs, competingPorts);
                 break;
             }
             default:
@@ -1488,6 +1600,13 @@ export class CombatLedger {
             }
             if (authCargoCapacity !== undefined) {
                 sanitizedState.cargoCapacity = authCargoCapacity;
+            }
+        }
+        if (conquest || hangarChanged || authority.state.planetHangar !== undefined) {
+            if (Object.keys(authoritativeHangar).length > 0) {
+                sanitizedState.planetHangar = clonePlanetHangar(authoritativeHangar);
+            } else {
+                delete sanitizedState.planetHangar;
             }
         }
 
@@ -1515,6 +1634,11 @@ export class CombatLedger {
             landed: authority.landed ?? null,
             ...(authoritativeHoldsChanged || conquest ? { holds: cloneCargoHolds(sanitizedState.holds) } : {}),
             ...(conquest && authCargoCapacity !== undefined ? { cargoCapacity: authCargoCapacity } : {}),
+            ...(conquest || hangarChanged || authority.state.planetHangar !== undefined
+                ? { planetHangar: clonePlanetHangar(authoritativeHangar) }
+                : {}),
+            ...(soldHangarCredits !== undefined ? { soldHangarCredits } : {}),
+            ...(appliedDiscount ? { appliedDiscount } : {}),
             ...(updatedActiveMissions !== undefined ? { activeMissions: updatedActiveMissions } : {}),
             ...(autoSellReport ? { autoSellReport } : {}),
             ...(contractCompletions ? { contractCompletions } : {}),
@@ -1576,6 +1700,14 @@ export function applyCombatReceipt(state: PlayerState, result: CombatShopResult)
     if (result.cargoCapacity !== undefined && Number.isFinite(result.cargoCapacity) && result.cargoCapacity >= 0) {
         state.cargoCapacity = Math.floor(result.cargoCapacity);
     }
+    if (result.planetHangar !== undefined) {
+        const clean = clonePlanetHangar(result.planetHangar);
+        if (Object.keys(clean).length > 0) {
+            state.planetHangar = clean;
+        } else {
+            delete state.planetHangar;
+        }
+    }
     if (result.kills !== undefined && Number.isFinite(result.kills) && result.kills >= 0) {
         state.kills = Math.floor(result.kills);
     }
@@ -1629,12 +1761,15 @@ export async function requestShipGrant(state: PlayerState, shipId: string, sourc
  * requests and reconcile its receipt before allowing the dialog to continue. */
 export async function combatShopTransaction(state: PlayerState, planet: string,
     action: CombatShopAction, item?: string,
-    outfits?: ReadonlyMap<string, number | { count: number }>): Promise<CombatShopResult> {
+    outfits?: ReadonlyMap<string, number | { count: number }>,
+    quantity?: number): Promise<CombatShopResult> {
     const normalizedOutfits: Array<[string, number]> | undefined = outfits
         ? [...outfits].map(([id, val]) => [id, typeof val === 'number' ? val : val.count]) : undefined;
     const realm = normalizePlayerIdentityRealm(state.gameMode);
     const request = {
-        token: getPersistentPlayerToken(undefined, realm), action, planet, item, outfits: normalizedOutfits,
+        token: getPersistentPlayerToken(undefined, realm), action, planet, item,
+        ...(quantity !== undefined ? { quantity } : {}),
+        outfits: normalizedOutfits,
         revision: state.combatResources?.revision ?? -1, state: toPersistentPlayerState(state),
     };
     const body = JSON.stringify(request);
@@ -1664,4 +1799,14 @@ export async function combatShopTransaction(state: PlayerState, planet: string,
         }
         throw error;
     }
+}
+
+/** Manually sell `quantity` tons (or all when omitted) of a rare material from the docked planet's Hangar. */
+export function combatSellHangarItem(
+    state: PlayerState,
+    planetId: string,
+    commodity: string,
+    quantity?: number,
+): Promise<CombatShopResult> {
+    return combatShopTransaction(state, planetId, 'sell_hangar', commodity, undefined, quantity);
 }

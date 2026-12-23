@@ -698,11 +698,11 @@ const AsteroidDestroyedSystem = new System({
                 : systemId;
         const conquestRoll = conquestActive
             ? rollConquestAsteroidCommodity(
-                isComet ? 'Rare Crystals' : data.yield.commodity,
+                isComet ? 'Superconducting Lattice' : data.yield.commodity,
                 effectiveDropSystemId,
             )
             : undefined;
-        const commodity = conquestRoll?.commodity ?? (isComet ? 'Rare Crystals' : data.yield.commodity);
+        const commodity = conquestRoll?.commodity ?? (isComet ? 'Superconducting Lattice' : data.yield.commodity);
         const rarity = conquestRoll?.rarity;
         const baseYield = data.yield.quantity > 0
             ? data.yield.quantity

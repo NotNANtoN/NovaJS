@@ -223,7 +223,7 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
         world.step();
 
         const expectedEstimate = conquestOreCreditValue('Rare Crystals', 3, false);
-        expect(expectedEstimate).toBe(13_800);
+        expect(expectedEstimate).toBe(14_400);
         // No instant credits: physical cargo must be hauled to a spaceport to sell.
         expect(player.components.get(PlayerStateComponent)!.credits).toBe(10_000);
         expect(player.components.get(PlayerStateComponent)!.holds).toEqual([

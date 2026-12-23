@@ -828,7 +828,7 @@ export const AlienGuardianDeathSystem = new System({
         if (platform !== 'node') {
             return;
         }
-        // Spawn 4 jackpot Relic Alloy salvage cores.
+        // Spawn 4 jackpot Exotic Matter salvage cores.
         enforceOreEntityCap(entities, 4, undefined, budget);
         for (let i = 0; i < 4; i++) {
             const angle = (i / 4) * Math.PI * 2 + 0.4;
@@ -838,7 +838,7 @@ export const AlienGuardianDeathSystem = new System({
                 movement.position.y + Math.sin(angle) * 28,
             );
             const vel = new Vector(Math.cos(angle) * speed, Math.sin(angle) * speed);
-            const ore = makeOre('nova:128', 'Relic Alloys', 4, pos, vel, time.time, 'jackpot');
+            const ore = makeOre('nova:128', 'Exotic Matter', 4, pos, vel, time.time, 'jackpot');
             if (!reserveEntity(budget, ore, 'asteroid')) {
                 break;
             }

@@ -4,6 +4,8 @@ import { Entity } from 'nova_ecs/entity';
 import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
+import { computeOutfitHangarDiscount, removePlanetHangarTons } from '../nova_plugin/conquest_cargo';
+import { isArenaMode } from '../nova_plugin/conquest_config';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
 import {
@@ -378,6 +380,13 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         return count;
     }
 
+    private getActiveOutfitDiscount(outfit: OutfitData) {
+        if (!this.playerState || !this.planetData || !isArenaMode(this.playerState)) {
+            return undefined;
+        }
+        return computeOutfitHangarDiscount(outfit, this.playerState.planetHangar, this.planetData.id);
+    }
+
     private async checkCanBuyOne(outfit: OutfitData, currentCount: number): Promise<BuyRejection | undefined> {
         if (outfit.max > 0 && currentCount >= outfit.max) {
             return {
@@ -421,7 +430,8 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         )) {
             return { feedback: 'Not sold at this spaceport.', warn: `Outfit ${outfit.id} is not available here.` };
         }
-        const price = Math.max(0, Math.floor(outfit.price));
+        const discount = this.getActiveOutfitDiscount(outfit);
+        const price = discount ? discount.discountedPrice : Math.max(0, Math.floor(outfit.price));
         if (this.playerState.credits < price) {
             return {
                 feedback: `Not enough credits (needs ${formatPrice(price)}).`,
@@ -437,6 +447,9 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         this.itemGrid?.setCounts(this.outfits);
         this.updateCreditsText();
         this.setFreeMassText();
+        if (this.itemGrid?.selection) {
+            this.onItemSelected(this.itemGrid.activeTile.value);
+        }
         this.onUpdateOutfits?.(this.currentOutfitsState());
         if (selectedId) {
             await this.refreshStockIfChanged(selectedId);
@@ -460,16 +473,27 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                     break;
                 }
                 const player = this.playerState!;
-                if (player.combatResources?.ammo[outfit.id] !== undefined) {
+                const discount = this.getActiveOutfitDiscount(outfit);
+                const isCombatTrackedAmmo = player.combatResources?.ammo[outfit.id] !== undefined;
+                if (player.combatResources && (isCombatTrackedAmmo || Boolean(discount))) {
                     const tx = await this.executeCombatShopTransaction(
-                        'buy', outfit.id, this.outfits, 'Ammo purchase rejected');
+                        'buy', outfit.id, this.outfits, 'Outfit purchase rejected');
                     if (!tx.ok) {
                         this.syncCombatAmmo();
-                        this.setFeedback('Ammo purchase rejected.');
+                        this.setFeedback('Purchase rejected.');
                         break;
                     }
                 } else {
-                    player.credits -= Math.max(0, Math.floor(outfit.price));
+                    const price = discount ? discount.discountedPrice : Math.max(0, Math.floor(outfit.price));
+                    player.credits -= price;
+                    if (discount && player.planetHangar && this.planetData) {
+                        removePlanetHangarTons(
+                            player.planetHangar,
+                            this.planetData.id,
+                            discount.material,
+                            discount.tonsRequired,
+                        );
+                    }
                 }
                 // EV Nova Bible: flag 0x0010 removes items of this type after purchase (permits/licenses).
                 const removeAfterBuy = Boolean(outfit.flags && (outfit.flags & OUTFIT_FLAG_REMOVE_AFTER_BUY) !== 0);
@@ -605,8 +629,16 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         this.text.freeMass.visible = showMass;
         if (!outfitTile) return;
 
-        this.text.description.text = this.formatItemDescription(outfitTile.item);
-        this.text.price.text = formatPrice(outfitTile.item.price);
+        const discount = this.getActiveOutfitDiscount(outfitTile.item);
+        const baseDesc = this.formatItemDescription(outfitTile.item);
+        this.text.description.text = discount
+            ? `[Hangar Discount: ${discount.label} — saves ${formatPrice(discount.savedCredits)}]\n\n${baseDesc}`
+            : baseDesc;
+        const displayPrice = discount ? discount.discountedPrice : outfitTile.item.price;
+        this.text.price.style.fill = discount ? 0x4ade80 : 0xffffff;
+        this.text.price.text = discount
+            ? `${formatPrice(displayPrice)} (-${discount.discountPercent}%)`
+            : formatPrice(displayPrice);
         this.updateCreditsText();
 
         const itemMass = outfitTile.item.physics.freeMass ?? 0;

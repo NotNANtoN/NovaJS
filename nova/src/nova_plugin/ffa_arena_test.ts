@@ -976,10 +976,10 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
             st.gameMode = 'ffa';
             st.credits = 10_000;
             st.currentSystem = systemId;
-            st.holds = [{ commodity: 'Rare Crystals', tons: 4, isMissionCargo: false }];
+            st.holds = [{ commodity: 'Industrial Alloys', tons: 4, isMissionCargo: false }];
             await playerStore.save(token, st);
             const auth = await ledger.get(token);
-            auth.state.holds = [{ commodity: 'Rare Crystals', tons: 4, isMissionCargo: false }];
+            auth.state.holds = [{ commodity: 'Industrial Alloys', tons: 4, isMissionCargo: false }];
             auth.system = systemId;
             return { st, auth };
         };
