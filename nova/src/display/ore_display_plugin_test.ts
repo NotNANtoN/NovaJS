@@ -16,7 +16,14 @@ import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { AnimationGraphic } from './animation_graphic';
 import { AnimationGraphicComponent } from './animation_graphic_plugin';
 import { getOre3DMesh } from './ore_3d_mesh';
-import { ORE_3D_FRAME_COUNT, ore3DFrameIndex, OreDisplayPlugin, OreShapeKind, oreVisualSpec } from './ore_display_plugin';
+import {
+    ORE_3D_FRAME_COUNT,
+    ore3DFrameIndex,
+    OreDisplayPlugin,
+    OreShapeKind,
+    oreVisualSpec,
+    shouldOptimisticallyCollectOre,
+} from './ore_display_plugin';
 import { PlanetaryHarvestDisplayPlugin } from './planetary_harvest_display_plugin';
 import { Space } from './space_resource';
 import { Stage } from './stage_resource';
@@ -89,6 +96,58 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
 
         // Distinct rare crystal palettes across cyan / emerald / amethyst
         expect(new Set([rareCrystals.primaryColor, exoticMinerals.primaryColor, quantumDust.primaryColor]).size).toBe(3);
+    });
+
+    it('triggers optimistic local ore pickup only on valid hull contact past scatter delay with free cargo space', () => {
+        // Past scatter delay, Arena mode, free space, touching hull (+6u cushion)
+        expect(shouldOptimisticallyCollectOre({
+            distance: 26,
+            pickupRadius: 22,
+            freeSpace: 5,
+            isArena: true,
+            hasEnabledScoop: false,
+            spawnedAt: 1_000,
+            nowMs: 2_500,
+        })).toBeTrue();
+
+        // Too early (still in scatter burst)
+        expect(shouldOptimisticallyCollectOre({
+            distance: 10,
+            pickupRadius: 22,
+            freeSpace: 5,
+            isArena: true,
+            hasEnabledScoop: false,
+            spawnedAt: 1_000,
+            nowMs: 1_050,
+        })).toBeFalse();
+
+        // Hold full -> never hide optimistically
+        expect(shouldOptimisticallyCollectOre({
+            distance: 10,
+            pickupRadius: 22,
+            freeSpace: 0,
+            isArena: true,
+            hasEnabledScoop: false,
+            nowMs: 2_500,
+        })).toBeFalse();
+
+        // Story mode requires enabled Cargo Scoop
+        expect(shouldOptimisticallyCollectOre({
+            distance: 10,
+            pickupRadius: 22,
+            freeSpace: 5,
+            isArena: false,
+            hasEnabledScoop: false,
+            nowMs: 2_500,
+        })).toBeFalse();
+        expect(shouldOptimisticallyCollectOre({
+            distance: 10,
+            pickupRadius: 22,
+            freeSpace: 5,
+            isArena: false,
+            hasEnabledScoop: true,
+            nowMs: 2_500,
+        })).toBeTrue();
     });
 
     it('replaces oversized retail asteroid sprite with a compact 3D collectible sprite, keeps glow subtle, and disposes cleanly on DeleteEvent', () => {

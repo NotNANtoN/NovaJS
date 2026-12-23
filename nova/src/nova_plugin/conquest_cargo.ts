@@ -378,6 +378,9 @@ export interface RareMaterialProfile {
     readonly name: string;
     readonly rarity: ConquestCargoRarity;
     readonly basePrice: number;
+    readonly iconId: string;
+    readonly symbol: string;
+    readonly roleTag: string;
     readonly origin: string;
     readonly lore: string;
     readonly discountLabel: string;
@@ -386,18 +389,21 @@ export interface RareMaterialProfile {
 }
 
 /**
- * Grounded Hard-SF rare & jackpot collectible catalog with origin notes,
- * backstory lore (for the Spaceport Hangar Info modal), and local Shipyard /
- * Outfitter fabrication discount rules.
+ * Grounded Hard-SF rare & jackpot collectible catalog with custom 3D artwork IDs,
+ * intuitive role tags, origin notes, backstory lore (for the Spaceport Hangar),
+ * and local Shipyard / Outfitter fabrication discount rules.
  */
 export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
     {
         name: 'Helium-3 Isotope',
         rarity: 'rare',
         basePrice: 4_800,
+        iconId: 'conquest:ore_helium3',
+        symbol: '⚡',
+        roleTag: 'Speed & Energy',
         origin: 'Pluto, icy moons, and solar-wind-exposed inner belt rock',
         lore: 'Aneutronic fusion fuel prized by high-thrust drive engineers. Solar wind implants trace He-3 into airless regolith over billions of years; concentrating pure canisters cuts reactor and drive-core fabrication costs sharply.',
-        discountLabel: '-25% on Thrusters, Reactors & Ship Systems (uses 2t)',
+        discountLabel: '⚡ -25% Speed, Thrusters & Reactors (uses 2t)',
         discountPercent: 25,
         requiredTons: 2,
     },
@@ -405,9 +411,12 @@ export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
         name: 'Platinum-Group Metals',
         rarity: 'rare',
         basePrice: 5_600,
+        iconId: 'conquest:ore_platinum_metals',
+        symbol: '⚔',
+        roleTag: 'Attack & Hull Defense',
         origin: 'Ceres, M-type metallic asteroids, and slingshot clusters',
         lore: 'Dense iridium, osmium, and platinum alloys excavated from shattered proto-planetary cores. Essential for high-energy weapon barrel liners, emitter coils, and ablative composite hull plating.',
-        discountLabel: '-25% on Weapons & Hull/Shield Defenses (uses 2t)',
+        discountLabel: '⚔ -25% Weapons & Hull/Shield Defense (uses 2t)',
         discountPercent: 25,
         requiredTons: 2,
     },
@@ -415,9 +424,12 @@ export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
         name: 'Metallic Hydrogen',
         rarity: 'rare',
         basePrice: 6_600,
+        iconId: 'conquest:ore_metallic_hydrogen',
+        symbol: '🛡',
+        roleTag: 'Heavy Warships',
         origin: 'Makemake, outer belts, and deep-space comets',
         lore: 'Metastable room-temperature metallic hydrogen stabilized under megabar pressures. Packs several times the specific impulse of standard fusion slush, making it coveted by heavy warship yards.',
-        discountLabel: '-25% on Medium & Heavy Warships (uses 3t)',
+        discountLabel: '🛡 -25% Medium & Heavy Warships (uses 3t)',
         discountPercent: 25,
         requiredTons: 3,
     },
@@ -425,9 +437,12 @@ export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
         name: 'Salvage Core',
         rarity: 'jackpot',
         basePrice: 8_500,
+        iconId: 'conquest:ore_salvage_core',
+        symbol: '◈',
+        roleTag: 'Any Hull or Weapon',
         origin: 'Intact reactor & avionics cores recovered from destroyed warships',
         lore: 'Military-grade power conduits, targeting gyroscopes, and intact alloy bulkheads cut from combat wreckage. Local drydocks can strip and certify these cores to slash refit bills on almost any hull or weapon.',
-        discountLabel: '-20% on Any Ship Hull or Weapon Upgrade (uses 2t)',
+        discountLabel: '◈ -20% Any Ship Hull or Weapon (uses 2t)',
         discountPercent: 20,
         requiredTons: 2,
     },
@@ -435,9 +450,12 @@ export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
         name: 'Superconducting Lattice',
         rarity: 'jackpot',
         basePrice: 9_500,
+        iconId: 'conquest:ore_superconducting_lattice',
+        symbol: '✦',
+        roleTag: 'Capital & High-Tech',
         origin: 'Haumea, Eris, and streaking icy comets',
         lore: 'Flawless zero-gravity crystalline lattices grown in deep-cryogenic Kuiper environments. Carry immense magnetic flux without quench loss — the backbone of capital-class shield grids and deep-space scanners.',
-        discountLabel: '-30% on Capital Warships & High-Tech Systems (uses 3t)',
+        discountLabel: '✦ -30% Capital Ships & Scanners (uses 3t)',
         discountPercent: 30,
         requiredTons: 3,
     },
@@ -445,9 +463,12 @@ export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
         name: 'Exotic Matter',
         rarity: 'jackpot',
         basePrice: 12_000,
+        iconId: 'conquest:ore_exotic_matter',
+        symbol: '★',
+        roleTag: 'Apex & Vell-os Hulls',
         origin: '2026 ED138 frontier anomalies, outer comets, and slain Alien Guardians',
         lore: 'Negative-energy-density metric-stabilizing matter recovered from extreme trans-Neptunian anomalies and deep-space alien hulls. Indispensable for inertialess drives, telepathic Vell-os weaves, and flagship reactors.',
-        discountLabel: '-35% on Vell-os / Flagship Hulls & Licenses (uses 2t)',
+        discountLabel: '★ -35% Vell-os & Flagships (uses 2t)',
         discountPercent: 35,
         requiredTons: 2,
     },
@@ -750,6 +771,167 @@ export function computeOutfitHangarDiscount(
         }
     }
     return undefined;
+}
+
+export interface HangarDiscountHint {
+    readonly active: boolean;
+    readonly material: string;
+    readonly symbol: string;
+    readonly roleTag: string;
+    readonly discountPercent: number;
+    readonly requiredTons: number;
+    readonly haveTons: number;
+    readonly savedCredits: number;
+    readonly summary: string;
+}
+
+function resolveShipDiscountCandidates(ship: { readonly id: string; readonly name?: string; readonly cost: number }): RareMaterialProfile[] {
+    const baseCost = Math.max(0, Math.floor(ship.cost));
+    const lowerName = (ship.name ?? '').toLowerCase();
+    const isVellos = lowerName.includes('vell-os')
+        || lowerName.includes('dart')
+        || lowerName.includes('arrow')
+        || lowerName.includes('javelin')
+        || ship.id === 'nova:173'
+        || ship.id === 'nova:174'
+        || ship.id === 'nova:175';
+    const isCapital = baseCost >= 2_500_000;
+    const isMediumOrHeavy = baseCost >= 250_000;
+    const candidates: RareMaterialProfile[] = [];
+    if (isVellos || isCapital) {
+        const exotic = RARE_PROFILE_BY_LOWER.get('exotic matter');
+        if (exotic) candidates.push(exotic);
+    }
+    if (isCapital) {
+        const lattice = RARE_PROFILE_BY_LOWER.get('superconducting lattice');
+        if (lattice) candidates.push(lattice);
+    }
+    if (isMediumOrHeavy) {
+        const mh = RARE_PROFILE_BY_LOWER.get('metallic hydrogen');
+        if (mh) candidates.push(mh);
+    }
+    const salvage = RARE_PROFILE_BY_LOWER.get('salvage core');
+    if (salvage) candidates.push(salvage);
+    return candidates;
+}
+
+export function getHangarDiscountHintForShip(
+    ship: { readonly id: string; readonly name?: string; readonly cost: number },
+    hangar: Record<string, Record<string, number>> | undefined,
+    planetId: string | undefined,
+): HangarDiscountHint | undefined {
+    const baseCost = Math.max(0, Math.floor(ship.cost));
+    if (baseCost <= 0) return undefined;
+    const candidates = resolveShipDiscountCandidates(ship);
+    if (candidates.length === 0) return undefined;
+    const stock = getPlanetHangarStock(hangar, planetId);
+    for (const profile of candidates) {
+        const have = getStockTonsForMaterial(stock, profile.name);
+        if (have >= profile.requiredTons) {
+            const savedCredits = Math.max(0, baseCost - Math.round(baseCost * (1 - profile.discountPercent / 100)));
+            const capNote = have > profile.requiredTons ? `, max ${profile.requiredTons}t used` : '';
+            return {
+                active: true,
+                material: profile.name,
+                symbol: profile.symbol,
+                roleTag: profile.roleTag,
+                discountPercent: profile.discountPercent,
+                requiredTons: profile.requiredTons,
+                haveTons: have,
+                savedCredits,
+                summary: `${profile.symbol} Hangar -${profile.discountPercent}%: uses ${profile.requiredTons}t ${profile.name} (${have}t stored${capNote})`,
+            };
+        }
+    }
+    const best = candidates[0]!;
+    const have = getStockTonsForMaterial(stock, best.name);
+    const savedCredits = Math.max(0, baseCost - Math.round(baseCost * (1 - best.discountPercent / 100)));
+    return {
+        active: false,
+        material: best.name,
+        symbol: best.symbol,
+        roleTag: best.roleTag,
+        discountPercent: best.discountPercent,
+        requiredTons: best.requiredTons,
+        haveTons: have,
+        savedCredits,
+        summary: `${best.symbol} Optional: store ${best.requiredTons}t ${best.name} here (${have}/${best.requiredTons}t) for -${best.discountPercent}%`,
+    };
+}
+
+export function getHangarDiscountHintForOutfit(
+    outfit: Parameters<typeof computeOutfitHangarDiscount>[0],
+    hangar: Record<string, Record<string, number>> | undefined,
+    planetId: string | undefined,
+): HangarDiscountHint | undefined {
+    const basePrice = Math.max(0, Math.floor(outfit.price));
+    if (basePrice <= 0) return undefined;
+    const lowerName = (outfit.name ?? '').toLowerCase();
+    const isLicense = outfit.id.startsWith('conquest:vellos_') || lowerName.includes('license');
+    const isWeapon = Boolean(outfit.weapons && Object.keys(outfit.weapons).length > 0);
+    const p = outfit.physics ?? {};
+    const isDefense = (p.shield ?? 0) > 0 || (p.armor ?? 0) > 0 || (p.shieldRecharge ?? 0) > 0 || (p.armorRecharge ?? 0) > 0;
+    const isPropulsionOrReactor = (p.acceleration ?? 0) > 0 || (p.speed ?? 0) > 0 || (p.turnRate ?? 0) > 0
+        || (p.energy ?? 0) > 0 || (p.energyRecharge ?? 0) > 0
+        || lowerName.includes('thruster') || lowerName.includes('reactor') || lowerName.includes('drive');
+    const isHighTech = outfit.id === 'conquest:deep_space_scanner'
+        || lowerName.includes('scanner') || lowerName.includes('cloak') || basePrice >= 150_000;
+
+    const candidates: RareMaterialProfile[] = [];
+    if (isLicense) {
+        const exotic = RARE_PROFILE_BY_LOWER.get('exotic matter');
+        if (exotic) candidates.push(exotic);
+    }
+    if (isHighTech) {
+        const lattice = RARE_PROFILE_BY_LOWER.get('superconducting lattice');
+        if (lattice) candidates.push(lattice);
+    }
+    if (isWeapon || isDefense) {
+        const pgm = RARE_PROFILE_BY_LOWER.get('platinum-group metals');
+        if (pgm) candidates.push(pgm);
+    }
+    if (isPropulsionOrReactor || (!isWeapon && !isDefense && !isLicense)) {
+        const he3 = RARE_PROFILE_BY_LOWER.get('helium-3 isotope');
+        if (he3) candidates.push(he3);
+    }
+    if (isWeapon) {
+        const salvage = RARE_PROFILE_BY_LOWER.get('salvage core');
+        if (salvage) candidates.push(salvage);
+    }
+    if (candidates.length === 0) return undefined;
+    const stock = getPlanetHangarStock(hangar, planetId);
+    for (const profile of candidates) {
+        const have = getStockTonsForMaterial(stock, profile.name);
+        if (have >= profile.requiredTons) {
+            const savedCredits = Math.max(0, basePrice - Math.round(basePrice * (1 - profile.discountPercent / 100)));
+            const capNote = have > profile.requiredTons ? `, max ${profile.requiredTons}t used` : '';
+            return {
+                active: true,
+                material: profile.name,
+                symbol: profile.symbol,
+                roleTag: profile.roleTag,
+                discountPercent: profile.discountPercent,
+                requiredTons: profile.requiredTons,
+                haveTons: have,
+                savedCredits,
+                summary: `${profile.symbol} Hangar -${profile.discountPercent}%: uses ${profile.requiredTons}t ${profile.name} (${have}t stored${capNote})`,
+            };
+        }
+    }
+    const best = candidates[0]!;
+    const have = getStockTonsForMaterial(stock, best.name);
+    const savedCredits = Math.max(0, basePrice - Math.round(basePrice * (1 - best.discountPercent / 100)));
+    return {
+        active: false,
+        material: best.name,
+        symbol: best.symbol,
+        roleTag: best.roleTag,
+        discountPercent: best.discountPercent,
+        requiredTons: best.requiredTons,
+        haveTons: have,
+        savedCredits,
+        summary: `${best.symbol} Optional: store ${best.requiredTons}t ${best.name} here (${have}/${best.requiredTons}t) for -${best.discountPercent}%`,
+    };
 }
 
 /**

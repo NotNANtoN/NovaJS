@@ -65,7 +65,7 @@ import { AnimationGraphicComponent } from "./animation_graphic_plugin";
 import { DisabledComponent } from "../nova_plugin/death_plugin";
 import { MEGA_STAR_ASSET_URL } from "./mega_system_display_plugin";
 import { renderOre3DToCanvas } from "./ore_3d_mesh";
-import { oreVisualSpec, OreVisualSpec } from "./ore_display_plugin";
+import { getCollectibleSpriteTexture, oreVisualSpec, OreVisualSpec } from "./ore_display_plugin";
 import { PixiAppResource } from "./pixi_app_resource";
 import { ResizeEvent } from "./screen_size_plugin";
 import { Stage } from "./stage_resource";
@@ -1086,6 +1086,19 @@ class StatusBar {
             this.targetPictRequest++;
         }
 
+        const customTex = getCollectibleSpriteTexture(label.name);
+        if (customTex) {
+            this.targetSprite.texture = customTex;
+            this.layoutTargetSprite(customTex.width, customTex.height, label.subtitle !== undefined);
+            const tSec = nowMs * 0.001;
+            const sway = 0.92 + 0.08 * Math.abs(Math.cos(tSec * 1.15));
+            this.targetSprite.scale.x *= sway;
+            this.targetSprite.rotation = Math.sin(tSec * 0.8) * 0.08;
+            this.targetSprite.visible = true;
+            return;
+        }
+        this.targetSprite.rotation = 0;
+
         if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
             this.targetSprite.visible = false;
             return;
@@ -1130,6 +1143,7 @@ class StatusBar {
         this.targetContainer.visible = false;
         this.noTargetContainer.visible = true;
         this.targetSprite.visible = false;
+        this.targetSprite.rotation = 0;
         this.targetSprite.texture = PIXI.Texture.EMPTY;
         this.requestedTargetPict = undefined;
         this.readyTargetPict = undefined;
