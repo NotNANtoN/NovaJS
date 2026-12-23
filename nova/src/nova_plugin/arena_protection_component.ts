@@ -20,11 +20,11 @@ export const ARENA_SPAWN_PROTECTION_MS = 45_000;
 /** How long after an outside-orbit ship-to-ship hit the exact pair stays exempt if fleeing into orbit. */
 export const ARENA_IN_COMBAT_TTL_MS = 10_000;
 /** Safe-orbit radius around inhabited planets/stations where attacking peaceful ships triggers port security. */
-export const ARENA_PORT_DEFENSE_ORBIT_RADIUS = 650;
+export const ARENA_PORT_DEFENSE_ORBIT_RADIUS = 220;
 /** Heavy long-range EV Nova-style defense battery engagement range. */
-export const ARENA_PORT_DEFENSE_RANGE = 750;
+export const ARENA_PORT_DEFENSE_RANGE = 300;
 /** Distance beyond which active port defense aggro disengages and clears. */
-export const ARENA_PORT_DEFENSE_DISENGAGE_RADIUS = 900;
+export const ARENA_PORT_DEFENSE_DISENGAGE_RADIUS = 380;
 /** Repeat offense window for escalating a warning + EMP pulse into live defense fire. */
 export const ARENA_PORT_WARNING_WINDOW_MS = 20_000;
 /** Fixed, non-stacking duration for active port defense battery fire. */
@@ -499,7 +499,7 @@ export function applyPortDefenseResponseToWorld(
 
     if (outcome.newlyTriggered) {
         attackerEntity.components.set(BoardingNoticeComponent, {
-            text: `${outcome.port.name.toUpperCase()} DEFENSE BATTERY LOCKED — Leave orbit past 900u!`,
+            text: `${outcome.port.name.toUpperCase()} DEFENSE BATTERY LOCKED — Leave orbit past ${ARENA_PORT_DEFENSE_DISENGAGE_RADIUS}u!`,
         });
     }
 }

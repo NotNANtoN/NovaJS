@@ -341,5 +341,12 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
             'utf8',
         );
         expect(beamSrc).toContain('state.lastSeqByUuid.set(uuid, 0)');
+        expect(beamSrc).toContain('PortSecurityPerimeters');
+        expect(beamSrc).toContain('PORT_PLANET_RIM_OFFSET');
+        expect(ARENA_PORT_DEFENSE_ORBIT_RADIUS).toBe(220);
+        expect(ARENA_PORT_DEFENSE_DISENGAGE_RADIUS).toBe(380);
+        expect(statusSrc).toContain('this.targetContainer.mask = targetMask');
+        expect(statusSrc).not.toContain('this.targetRenderTexture.resize(');
+        expect(statusSrc).toContain('megaCustomPlanetSubtitle');
     });
 });

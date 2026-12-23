@@ -1,0 +1,58 @@
+{
+  "id": "conquest:sol_neptune",
+  "name": "Neptune",
+  "prefix": "conquest",
+  "animation": {
+    "id": "conquest:sol_neptune",
+    "name": "Neptune",
+    "prefix": "conquest",
+    "images": {
+      "baseImage": {
+        "id": "conquest:sol_neptune",
+        "dataType": "SpriteSheetImage",
+        "blendMode": 0,
+        "frames": {
+          "normal": {
+            "start": 0,
+            "length": 1
+          }
+        }
+      }
+    },
+    "exitPoints": {
+      "gun": [],
+      "turret": [],
+      "guided": [],
+      "beam": [],
+      "upCompress": [
+        0,
+        0
+      ],
+      "downCompress": [
+        0,
+        0
+      ]
+    }
+  },
+  "vulnerableTo": [
+    "planetBuster"
+  ],
+  "landingPict": "default",
+  "hasCustomLandingPict": false,
+  "landingDesc": "Outermost major planet of Sol. Vivid cobalt storm bands swept by supersonic methane cirrus streaks conceal deep high-pressure ice mantles and trace exotic matter.",
+  "position": [
+    0,
+    0
+  ],
+  "flags": 32,
+  "techLevel": 0,
+  "specialTech": [],
+  "canLand": false,
+  "government": -1,
+  "inhabited": false,
+  "hasCommodityExchange": false,
+  "hasOutfitter": false,
+  "hasShipyard": false,
+  "hasBar": false,
+  "tradeCommodities": []
+}

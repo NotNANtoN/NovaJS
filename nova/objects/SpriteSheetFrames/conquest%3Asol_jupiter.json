@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:sol_jupiter 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 220,
+        "h": 220
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 220,
+        "h": 220
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 220,
+      "h": 220
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Asol_jupiter.png"
+  }
+}

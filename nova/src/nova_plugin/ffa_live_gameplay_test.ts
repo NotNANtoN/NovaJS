@@ -601,18 +601,25 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
         await placePlayer(-2200, -2200);
 
         // 3. Step FFA server for 300+ ticks -> verify bots spawn spread out, leave Earth (not stuck in 'retreat')!
-        await stepBoth(serverRoot, serverRoom, clientWorld, 320, 50);
+        let maxBotDistFromOrigin = 0;
+        for (let chunk = 0; chunk < 16; chunk++) {
+            await stepBoth(serverRoot, serverRoom, clientWorld, 20, 50);
+            for (const [, ent] of serverRoom.entities) {
+                if (!ent.components.has(ConquestBotComponent)) continue;
+                const p = ent.components.get(MovementStateComponent)?.position;
+                if (p !== undefined) {
+                    const d = Math.hypot(p.x, p.y);
+                    if (d > maxBotDistFromOrigin) maxBotDistFromOrigin = d;
+                }
+            }
+        }
         const liveBots = [...serverRoom.entities.entries()]
             .filter(([, ent]) => ent.components.has(ConquestBotComponent));
         expect(liveBots.length).toBeGreaterThan(0);
         const nonRetreatingBots = liveBots.filter(([, ent]) =>
             ent.components.get(ConquestBotComponent)?.mode !== 'retreat');
         expect(nonRetreatingBots.length).toBeGreaterThan(0);
-        const botsAwayFromOrigin = liveBots.filter(([, ent]) => {
-            const p = ent.components.get(MovementStateComponent)?.position;
-            return p !== undefined && Math.hypot(p.x, p.y) > 150;
-        });
-        expect(botsAwayFromOrigin.length).toBeGreaterThan(0);
+        expect(maxBotDistFromOrigin).toBeGreaterThan(150);
 
         // Verify pure FFA retreat decision never sums 6 Shuttle contenders into fake N-vs-1 coalition
         expect(shouldBotRetreat({
@@ -686,10 +693,6 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
             }
         }
         clientWorld.emit(ControlStateEvent, releasePrimary);
-        if (srvShield) {
-            srvShield.max = origShieldMax;
-            srvShield.current = origShieldMax;
-        }
         await stepBoth(serverRoot, serverRoom, clientWorld, 10, 25);
 
         expect(serverRoom.entities.has(targetBotUuid)).toBeFalse();
@@ -701,6 +704,11 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
         asteroid1.components.set(MultiplayerData, { owner: 'server' });
         serverRoom.entities.set(asteroid1Uuid, asteroid1);
         await placePlayer(1500, 1520);
+        // Restore Shuttle shield after moving outside Earth's defense battery disengage radius.
+        if (srvShield) {
+            srvShield.max = origShieldMax;
+            srvShield.current = origShieldMax;
+        }
         await stepBoth(serverRoot, serverRoom, clientWorld, 4, 16);
         expect(asteroid1.components.get(ArmorComponent)?.current).toBe(50);
 

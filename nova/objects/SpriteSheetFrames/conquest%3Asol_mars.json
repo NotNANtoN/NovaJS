@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:sol_mars 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 114,
+        "h": 114
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 114,
+        "h": 114
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 114,
+      "h": 114
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Asol_mars.png"
+  }
+}

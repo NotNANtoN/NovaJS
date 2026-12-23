@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:sol_mercury 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 92,
+        "h": 92
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 92,
+        "h": 92
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 92,
+      "h": 92
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Asol_mercury.png"
+  }
+}
