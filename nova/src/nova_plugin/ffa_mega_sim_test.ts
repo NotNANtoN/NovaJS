@@ -414,9 +414,11 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
             const liveBots = sim.getLiveBots();
 
             // 1. Single Mega-System: ZERO hyperjumps attempted or completed
+            const dockedBots = [...sim.matchController.rosterValues()]
+                .filter(b => b.alive && Boolean(b.docked)).length;
             expect(sim.worlds.size).toBe(1);
             expect(telemetry.jumpsCompleted).toBe(0);
-            expect(liveBots.length).toBeGreaterThanOrEqual(8);
+            expect(liveBots.length + dockedBots).toBeGreaterThanOrEqual(10);
 
             // 2. Active ringed-belt mining, planetary harvesting & cross-planet sales around the star
             expect(telemetry.asteroidsDestroyedByBots + telemetry.planetHarvestEvents)

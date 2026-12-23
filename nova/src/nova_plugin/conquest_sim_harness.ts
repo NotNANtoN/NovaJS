@@ -208,13 +208,13 @@ export function createConquestSimTelemetry(): ConquestSimTelemetry {
 }
 
 export const SIM_PLANETS = {
-    solEarth: { id: CONQUEST_SOL_PLANET, name: 'Earth', pos: [0, 0] as [number, number] },
-    solMars: { id: 'nova:1281', name: 'Mars', pos: [1_120, -680] as [number, number] },
-    solLuna: { id: 'nova:1282', name: 'Luna', pos: [-1_050, 640] as [number, number] },
-    frontierAlpha: { id: 'nova:1291', name: 'Frontier Alpha', pos: [-780, -520] as [number, number] },
-    frontierBeta: { id: 'nova:1292', name: 'Frontier Beta', pos: [820, 560] as [number, number] },
-    auroraPrime: { id: CONQUEST_AURORA_PLANET, name: 'Aurora Prime', pos: [0, 0] as [number, number] },
-    auroraStation: { id: 'nova:3821', name: 'Outer Station', pos: [1_080, 660] as [number, number] },
+    solEarth: { id: CONQUEST_SOL_PLANET, name: 'Earth', pos: [0, 0] as [number, number], inhabited: true, flags: 0x0001 },
+    solMars: { id: 'nova:1281', name: 'Mars', pos: [1_120, -680] as [number, number], inhabited: true, flags: 0x0001 },
+    solLuna: { id: 'nova:1282', name: 'Luna', pos: [-1_050, 640] as [number, number], inhabited: false, flags: 0x0021 },
+    frontierAlpha: { id: 'nova:1291', name: 'Frontier Alpha', pos: [-780, -520] as [number, number], inhabited: false, flags: 0x0021 },
+    frontierBeta: { id: 'nova:1292', name: 'Frontier Beta', pos: [820, 560] as [number, number], inhabited: true, flags: 0x0001 },
+    auroraPrime: { id: CONQUEST_AURORA_PLANET, name: 'Aurora Prime', pos: [0, 0] as [number, number], inhabited: true, flags: 0x0001 },
+    auroraStation: { id: 'nova:3821', name: 'Outer Station', pos: [1_080, 660] as [number, number], inhabited: true, flags: 0x0011 },
 } as const;
 
 /**
@@ -469,6 +469,8 @@ export function buildConquestSimGameData(): MockGameData {
             ...getDefaultPlanetData(),
             id: p.id,
             name: p.name,
+            inhabited: p.inhabited,
+            flags: p.flags,
             position: p.pos,
             landingDesc: `Welcome to ${p.name}.`,
             animation: {

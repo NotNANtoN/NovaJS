@@ -32,6 +32,11 @@ import {
     pickConquestPersonality,
 } from './conquest_config';
 import { LANDED_REPAIR_RATE_PER_SEC } from './health_plugin';
+import {
+    ConquestMarketLedger,
+    MarketPortSnapshot,
+    MarketPortSnapshotCodec,
+} from './conquest_market';
 
 export const CONQUEST_STATE_ENTITY_UUID = 'conquest-match-state';
 export const CONQUEST_TARGET_SCORE = 1_000;
@@ -103,6 +108,7 @@ export const ConquestWorldStateCodec = t.intersection([
         resetAt: t.number,
         lastAlert: t.string,
         lastAlertAt: t.number,
+        marketPorts: t.array(MarketPortSnapshotCodec),
     }),
 ]);
 export type ConquestWorldState = t.TypeOf<typeof ConquestWorldStateCodec>;
@@ -620,6 +626,7 @@ export class ConquestMatchController {
     private matchGeneration = 1;
     private botResetGeneration = 1;
     private readonly anchoredLaunchSystems = new Set<string>();
+    private readonly market = new ConquestMarketLedger();
 
     constructor(options: ConquestMatchOptions = {}, now = 0) {
         this.ruleset = options.ruleset ?? 'conquest';
@@ -637,6 +644,31 @@ export class ConquestMatchController {
         return isFfaRuleset(this.ruleset)
             ? buildInitialFfaRoster(now, matchNumber, this.ruleset === 'ffa_mega')
             : buildInitialConquestRoster(now, matchNumber);
+    }
+
+    registerMarketPort(planetId: string): void {
+        this.market.registerPort(planetId);
+    }
+
+    getMarketMultiplier(planetId: string, commodity: string, now?: number): number {
+        return this.market.getMultiplier(planetId, commodity, now);
+    }
+
+    recordMarketDelivery(
+        planetId: string,
+        commodity: string,
+        tons: number,
+        now: number,
+        competingPortIds?: readonly string[],
+    ): void {
+        if (this.market.recordDelivery(planetId, commodity, tons, now, competingPortIds)) {
+            this.state.updatedAt = now;
+            this.version++;
+        }
+    }
+
+    getMarketSnapshot(): MarketPortSnapshot[] {
+        return this.market.toSnapshot();
     }
 
     getRuleset(): ConquestRuleset {
@@ -1240,6 +1272,7 @@ export class ConquestMatchController {
         this.matchGeneration++;
         this.botResetGeneration++;
         this.anchoredLaunchSystems.clear();
+        this.market.reset();
         this.roster = this.buildRoster(now, nextMatch);
         this.state = createInitialConquestWorldState(
             now,
@@ -1578,6 +1611,7 @@ export class ConquestMatchController {
     }
 
     toReplicatedSnapshot(): ConquestWorldState {
+        const marketPorts = this.market.toSnapshot();
         return {
             ...this.state,
             ruleset: this.ruleset,
@@ -1587,6 +1621,7 @@ export class ConquestMatchController {
                 capturingRate: Math.round(s.capturingRate * 10) / 10,
             })),
             topPilots: this.state.topPilots.map(p => ({ ...p })),
+            ...(marketPorts.length > 0 ? { marketPorts } : {}),
         };
     }
 }

@@ -24,6 +24,8 @@ import { EntityBudgetResource, reserveEntity } from './entity_budget';
 import { GameDataResource } from './game_data_resource';
 import {
     MEGA_ASTEROID_TARGET_COUNT,
+    MEGA_COMET_TARGET_COUNT,
+    megaSystemCometSpawn,
     megaSystemRingAsteroidSpawn,
 } from './mega_system_layout';
 import { pickWeighted } from './npc_spawn_plugin';
@@ -329,15 +331,26 @@ export const AsteroidSpawnSystem = new AsyncSystem({
             hasConquest ? CONQUEST_ASTEROID_RESPAWN_MS : ASTEROID_RESPAWN_INTERVAL_MS
         );
 
+        let activeComets = 0;
+        if (isMega) {
+            for (const [ast] of asteroids) {
+                if (ast.isComet) activeComets++;
+            }
+        }
+        const cometsNeeded = isMega ? Math.max(0, MEGA_COMET_TARGET_COUNT - activeComets) : 0;
+
         for (let index = 0; index < missing; index++) {
             const type = pickWeighted(state.types);
             if (!type) {
                 break;
             }
-            const { position: spawnPos, velocity: spawnVel } = isMega
-                ? megaSystemRingAsteroidSpawn(players)
-                : offscreenAsteroidSpawn(players);
-            const asteroid = makeAsteroid(type.id, spawnPos, spawnVel);
+            const spawnAsComet = isMega && index < cometsNeeded;
+            const { position: spawnPos, velocity: spawnVel } = spawnAsComet
+                ? megaSystemCometSpawn(players)
+                : isMega
+                    ? megaSystemRingAsteroidSpawn(players)
+                    : offscreenAsteroidSpawn(players);
+            const asteroid = makeAsteroid(type.id, spawnPos, spawnVel, spawnAsComet);
             if (!reserveEntity(budget, asteroid, 'asteroid')) {
                 break;
             }

@@ -317,11 +317,17 @@ export function enforceOreEntityCap(
     }
 }
 
-export const AsteroidType = t.type({
-    id: t.string,
-    /** Signed tumble rate in radians per second. */
-    spin: t.number,
-});
+export const AsteroidType = t.intersection([
+    t.type({
+        id: t.string,
+        /** Signed tumble rate in radians per second. */
+        spin: t.number,
+    }),
+    t.partial({
+        /** True for fast-moving icy comets that drop rich rare cargo without fragmenting. */
+        isComet: t.boolean,
+    }),
+]);
 export type AsteroidType = t.TypeOf<typeof AsteroidType>;
 export const AsteroidComponent = new Component<AsteroidType>('Asteroid');
 
@@ -395,13 +401,16 @@ export function oreChunkTons(quantity: number): number[] {
 }
 
 export function makeAsteroid(
-    asteroidId: string, position: Position,
+    asteroidId: string,
+    position: Position,
     velocity = randomDrift(ASTEROID_DRIFT_SPEED),
+    isComet = false,
 ): Entity {
-    const asteroid = new Entity(`asteroid ${asteroidId}`);
+    const asteroid = new Entity(isComet ? `comet ${asteroidId}` : `asteroid ${asteroidId}`);
     asteroid.components.set(AsteroidComponent, {
         id: asteroidId,
-        spin: randomSpin(ASTEROID_MAX_SPIN),
+        spin: randomSpin(isComet ? ASTEROID_MAX_SPIN * 1.8 : ASTEROID_MAX_SPIN),
+        ...(isComet ? { isComet: true } : {}),
     });
     asteroid.components.set(MovementStateComponent, {
         accelerating: 0,
@@ -497,7 +506,7 @@ const AsteroidMovementPhysicsProvider = Provide({
     args: [AsteroidComponent] as const,
     factory: (asteroid) => ({
         acceleration: 0,
-        maxVelocity: ASTEROID_DRIFT_SPEED,
+        maxVelocity: asteroid.isComet ? 220 : ASTEROID_DRIFT_SPEED,
         movementType: MovementType.INERTIAL,
         turnRate: Math.abs(asteroid.spin),
     }),
@@ -638,8 +647,9 @@ const AsteroidDestroyedSystem = new System({
                 activeAsteroids++;
             }
         }
+        const isComet = Boolean(asteroid.isComet);
         const isMega = isFfaMegaRealmMode(realmMode);
-        const maxFragments = activeAsteroids >= (isMega ? 44 : 24) ? 0 : data.fragmentCount;
+        const maxFragments = isComet || activeAsteroids >= (isMega ? 44 : 24) ? 0 : data.fragmentCount;
         for (let index = 0; index < maxFragments; index++) {
             const fragmentId = data.fragments[index % data.fragments.length];
             if (!fragmentId) {
@@ -668,25 +678,31 @@ const AsteroidDestroyedSystem = new System({
             entities.set(uuid(), fragment);
         }
 
-        const effectiveDropSystemId = isMega
-            ? (() => {
-                const ring = megaSystemBeltRingForRadius(
-                    Math.hypot(movement.position.x, movement.position.y),
-                );
-                if (ring === 'inner_rare' || (ring === 'mid_industrial' && Math.random() < 0.35)) {
-                    return CONQUEST_FRONTIER_SYSTEM;
-                }
-                return systemId;
-            })()
-            : systemId;
+        const effectiveDropSystemId = isComet
+            ? CONQUEST_FRONTIER_SYSTEM
+            : isMega
+                ? (() => {
+                    const ring = megaSystemBeltRingForRadius(
+                        Math.hypot(movement.position.x, movement.position.y),
+                    );
+                    if (ring === 'inner_rare' || (ring === 'mid_industrial' && Math.random() < 0.35)) {
+                        return CONQUEST_FRONTIER_SYSTEM;
+                    }
+                    return systemId;
+                })()
+                : systemId;
         const conquestRoll = conquestActive
-            ? rollConquestAsteroidCommodity(data.yield.commodity, effectiveDropSystemId)
+            ? rollConquestAsteroidCommodity(
+                isComet ? 'Rare Crystals' : data.yield.commodity,
+                effectiveDropSystemId,
+            )
             : undefined;
-        const commodity = conquestRoll?.commodity ?? data.yield.commodity;
+        const commodity = conquestRoll?.commodity ?? (isComet ? 'Rare Crystals' : data.yield.commodity);
         const rarity = conquestRoll?.rarity;
-        const yieldQty = data.yield.quantity > 0
+        const baseYield = data.yield.quantity > 0
             ? data.yield.quantity
             : (conquestActive ? 3 : 0);
+        const yieldQty = isComet ? Math.max(5, Math.round(baseYield * 1.6)) : baseYield;
         if (commodity && yieldQty > 0) {
             const chunks = oreChunkTons(yieldQty);
             enforceOreEntityCap(entities, chunks.length, MAX_ACTIVE_ORE_ENTITIES, budget);

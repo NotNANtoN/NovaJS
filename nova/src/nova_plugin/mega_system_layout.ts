@@ -30,6 +30,11 @@ export const MEGA_GUARDIAN_BOUNTY_CREDITS = 150_000;
 export const MEGA_MAX_ACTIVE_GUARDIANS = 2;
 /** Target ambient asteroid count across the 3 concentric rings in FFA Mega-System. */
 export const MEGA_ASTEROID_TARGET_COUNT = 40;
+/** Simultaneous streaking comets patrolling the Sol Mega-System. */
+export const MEGA_COMET_TARGET_COUNT = 2;
+/** Comet drift speed range in engine units per second. */
+export const MEGA_COMET_MIN_SPEED = 155;
+export const MEGA_COMET_MAX_SPEED = 195;
 
 /**
  * Concentric star-centered orbital slots for planets/outposts in FFA Mega-System.
@@ -249,5 +254,48 @@ export function megaSystemRingAsteroidSpawn(
         position: new Position(x, y),
         velocity: new Vector(Math.cos(tangentDir) * speed, Math.sin(tangentDir) * speed),
         ring,
+    };
+}
+
+/**
+ * Spawns a fast-moving icy comet on a grazing chord around the central star
+ * (`1,100u–3,400u` from `(0, 0)`) well inside `MEGA_SAFE_RADIUS`.
+ */
+export function megaSystemCometSpawn(
+    players: ReadonlyArray<readonly [{ position: Position }, unknown]>,
+    rng: () => number = Math.random,
+): { position: Position; velocity: Vector } {
+    const minPlayerDistSq = 1_100 * 1_100;
+    let spawnAngle = rng() * Math.PI * 2;
+    let spawnRadius = 3_400 + rng() * 650;
+
+    for (let attempt = 0; attempt < 16; attempt++) {
+        const candAngle = rng() * Math.PI * 2;
+        const candRadius = 3_400 + rng() * 650;
+        const cx = Math.cos(candAngle) * candRadius;
+        const cy = Math.sin(candAngle) * candRadius;
+        const clear = players.every(([mov]) => {
+            const dx = cx - mov.position.x;
+            const dy = cy - mov.position.y;
+            return dx * dx + dy * dy >= minPlayerDistSq;
+        });
+        if (clear) {
+            spawnAngle = candAngle;
+            spawnRadius = candRadius;
+            break;
+        }
+    }
+
+    const x = Math.cos(spawnAngle) * spawnRadius;
+    const y = Math.sin(spawnAngle) * spawnRadius;
+    // Aim along a chord grazing 1,100–2,300u past the central star so the comet sweeps across Sol.
+    const grazeSide = rng() < 0.5 ? 1 : -1;
+    const inwardAngle = spawnAngle + Math.PI;
+    const chordDeflection = grazeSide * (0.34 + rng() * 0.28);
+    const travelAngle = inwardAngle + chordDeflection;
+    const speed = MEGA_COMET_MIN_SPEED + rng() * (MEGA_COMET_MAX_SPEED - MEGA_COMET_MIN_SPEED);
+    return {
+        position: new Position(x, y),
+        velocity: new Vector(Math.cos(travelAngle) * speed, Math.sin(travelAngle) * speed),
     };
 }

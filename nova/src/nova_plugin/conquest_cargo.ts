@@ -284,14 +284,34 @@ export function isStellarInhabited(
     return true;
 }
 
+export type StellarRole = 'market_planet' | 'trade_station' | 'extraction_site';
+
 /**
- * Planets (both inhabited and uninhabited) can be orbit-harvested;
- * artificial Space Stations cannot be harvested.
+ * Classifies a stellar body into its crisp physical economic role:
+ * - `'trade_station'`: Space Station (Market/Port, +25% trade bonus, not harvestable)
+ * - `'market_planet'`: Inhabited planet (Market/Port, not harvestable)
+ * - `'extraction_site'`: Uninhabited moon/world (Orbital harvesting site, no market)
+ */
+export function classifyStellarRole(
+    stellar: StellarClassificationInput | undefined,
+): StellarRole {
+    if (isSpaceStationStellar(stellar)) {
+        return 'trade_station';
+    }
+    if (isStellarInhabited(stellar)) {
+        return 'market_planet';
+    }
+    return 'extraction_site';
+}
+
+/**
+ * Only uninhabited non-station worlds (`extraction_site`) can be orbit-harvested;
+ * inhabited planets and Space Stations are Markets / Ports only.
  */
 export function isPlanetHarvestable(
     stellar: StellarClassificationInput | undefined,
 ): boolean {
-    return Boolean(stellar) && !isSpaceStationStellar(stellar);
+    return Boolean(stellar) && classifyStellarRole(stellar) === 'extraction_site';
 }
 
 /**
@@ -339,6 +359,7 @@ export interface ConquestAutoSellItem {
     rarity: ConquestCargoRarity;
     bonusPercent?: number;
     bonusLabel?: string;
+    marketMultiplier?: number;
 }
 
 export interface ConquestHeldOriginItem {
@@ -376,6 +397,8 @@ export const CONQUEST_STATION_BONUS_PERCENT = 25;
  *   a +25% Space Station trade bonus on all sold cargo!
  * - Asteroid/comet/salvage cargo sells at any inhabited port (+25% at stations
  *   or Frontier ports, +20% at non-home outposts).
+ * - Optional `marketMultiplierForCommodity` applies live Supply & Demand scaling
+ *   (`[0.65, 1.35]`) on top of base/bonus pricing.
  */
 export function evaluateConquestLandingAutoSell(params: {
     holds: readonly CargoHold[];
@@ -385,6 +408,7 @@ export function evaluateConquestLandingAutoSell(params: {
     faction?: ConquestFaction;
     landedIsStation?: boolean;
     landedInhabited?: boolean;
+    marketMultiplierForCommodity?: (commodity: string) => number;
 }): ConquestAutoSellEvaluation {
     const {
         holds,
@@ -394,6 +418,7 @@ export function evaluateConquestLandingAutoSell(params: {
         faction,
         landedIsStation = false,
         landedInhabited = true,
+        marketMultiplierForCommodity,
     } = params;
     const remainingHolds: CargoHold[] = [];
     const soldByKey = new Map<string, ConquestAutoSellItem>();
@@ -515,11 +540,23 @@ export function evaluateConquestLandingAutoSell(params: {
             bonusLabel = `Outpost +${bonusPercent}%`;
         }
 
-        const credits = Math.round(tons * spec.basePrice * (1 + bonusPercent / 100));
+        const rawMult = marketMultiplierForCommodity?.(spec.name) ?? 1;
+        const marketMultiplier = Number.isFinite(rawMult)
+            ? Math.max(0.65, Math.min(1.35, Math.round(rawMult * 100) / 100))
+            : 1;
+        const credits = Math.round(
+            tons * spec.basePrice * (1 + bonusPercent / 100) * marketMultiplier,
+        );
         totalTonsSold += tons;
         totalCredits += credits;
 
-        const soldKey = `${hold.commodity}::${bonusLabel ?? ''}`;
+        const demandDiffPct = Math.round((marketMultiplier - 1) * 100);
+        const demandLabel = Math.abs(demandDiffPct) >= 3
+            ? (demandDiffPct > 0 ? `Demand +${demandDiffPct}%` : `Oversupply ${demandDiffPct}%`)
+            : undefined;
+        const combinedLabel = [bonusLabel, demandLabel].filter(Boolean).join(', ') || undefined;
+
+        const soldKey = `${hold.commodity}::${combinedLabel ?? ''}`;
         const existingSold = soldByKey.get(soldKey);
         if (existingSold) {
             existingSold.tons += tons;
@@ -530,7 +567,9 @@ export function evaluateConquestLandingAutoSell(params: {
                 tons,
                 credits,
                 rarity: spec.rarity,
-                ...(bonusPercent > 0 ? { bonusPercent, bonusLabel } : {}),
+                ...(bonusPercent > 0 ? { bonusPercent } : {}),
+                ...(combinedLabel ? { bonusLabel: combinedLabel } : {}),
+                ...(Math.abs(demandDiffPct) >= 3 ? { marketMultiplier } : {}),
             });
         }
     }

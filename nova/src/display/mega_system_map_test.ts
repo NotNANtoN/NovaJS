@@ -17,6 +17,7 @@ import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { createInitialPlayerState, PlayerStateComponent } from '../nova_plugin/player_state';
 import { RealmModeResource } from '../nova_plugin/realm';
 import {
+    buildPlanetInspectorSummary,
     computeMegaMapLayout,
     filterMegaMapShipsBySensors,
     MegaSystemMap,
@@ -262,5 +263,69 @@ describe('Rule-based bot dogfighting improvements', () => {
         expect(smallMoon).toBeLessThan(earth);
         expect(earth).toBeLessThan(gasGiant);
         expect(gasGiant).toBeLessThanOrEqual(28);
+    });
+
+    it('builds role-specific Inspector Card summaries with live market demand and clears selection on empty click', () => {
+        const stationSummary = buildPlanetInspectorSummary({
+            planet: {
+                uuid: 'station-uuid',
+                planetId: 'nova:140',
+                name: 'Solar Relay',
+                pos: { x: 1_800, y: 0 },
+                isStation: true,
+                isInhabited: true,
+            },
+            playerPos: { x: 800, y: 0 },
+            marketPorts: [
+                {
+                    planetId: 'nova:140',
+                    multipliers: { Silicates: 1.24, 'Water Ice': 0.78 },
+                },
+            ],
+        });
+        expect(stationSummary.role).toBe('trade_station');
+        expect(stationSummary.distanceText).toBe('1,000u away');
+        expect(stationSummary.lines.some(l => l.text.includes('Silicates: +24% demand'))).toBeTrue();
+        expect(stationSummary.lines.some(l => l.text.includes('Water Ice: -22% oversupply'))).toBeTrue();
+
+        const moonSummary = buildPlanetInspectorSummary({
+            planet: {
+                uuid: 'europa-uuid',
+                planetId: 'nova:141',
+                name: 'Europa',
+                pos: { x: 0, y: -2_000 },
+                isStation: false,
+                isInhabited: false,
+            },
+            playerPos: { x: 0, y: -1_000 },
+        });
+        expect(moonSummary.role).toBe('extraction_site');
+        expect(moonSummary.lines.some(l => l.text.startsWith('Yield:'))).toBeTrue();
+        expect(moonSummary.lines.some(l => l.text.includes('No market'))).toBeTrue();
+
+        const megaMap = new MegaSystemMap();
+        megaMap.show();
+        megaMap.renderState({
+            screenSize: { x: 1280, y: 800 },
+            statusBarWidth: 242,
+            playerPos: { x: 1_600, y: 0 },
+            playerRotation: 0,
+            sensor: { fullSystem: true, range: Infinity, source: 'outfit' },
+            planets: [
+                { uuid: 'earth', planetId: 'nova:128', name: 'Earth', pos: { x: 1_800, y: 0 }, isStation: false, isInhabited: true },
+            ],
+            ships: [],
+            now: 1_000,
+        });
+        const layout = computeMegaMapLayout({ x: 1280, y: 800 }, 242);
+        const mapW = layout.width - 12;
+        const mapH = layout.height - 38 - 34 - 8;
+        const scale = (Math.min(mapW, mapH) * 0.46) / 5_850;
+        megaMap.handleMapClick(mapW * 0.5 + 1_800 * scale, mapH * 0.5, 1_000);
+        expect(megaMap.getSelectedPlanetUuid()).toBe('earth');
+        // Clicking empty space dismisses Inspector Card cleanly
+        megaMap.handleMapClick(10, 10, 1_050);
+        expect(megaMap.getSelectedPlanetUuid()).toBeUndefined();
+        megaMap.dispose();
     });
 });

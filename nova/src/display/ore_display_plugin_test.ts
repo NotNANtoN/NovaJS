@@ -231,7 +231,7 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
         world.addPlugin(PlanetaryHarvestDisplayPlugin);
 
         const earth = new Entity('planet-earth')
-            .addComponent(PlanetComponent, { id: CONQUEST_SOL_PLANET, name: 'Earth', canLand: true, inhabited: true })
+            .addComponent(PlanetComponent, { id: CONQUEST_SOL_PLANET, name: 'Luna', canLand: true, inhabited: false, flags: 0x0021 })
             .addComponent(MovementStateComponent, {
                 position: new Position(0, 0),
                 velocity: new Vector(0, 0),

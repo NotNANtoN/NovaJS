@@ -481,13 +481,13 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
             + `flees=${tel.fleeInitiations.length} kills=${tel.shipKills} damagedDocks=${tel.damagedDockDwellsMs.length}`,
         );
 
-        // 1. Real economy (zero fake passive credits!)
+        // 1. Real economy (zero fake passive credits; inhabited ports are markets only,
+        // so asteroid mining & uninhabited moon extraction drive hauling sales!)
         expect(tel.asteroidsDestroyedByBots).toBeGreaterThan(5);
         expect(tel.oreTonsScooped).toBeGreaterThan(10);
-        expect(tel.planetHarvestTons).toBeGreaterThan(15);
-        expect(tel.harvestedPlanetIds.size).toBeGreaterThanOrEqual(2);
+        expect(tel.asteroidsDestroyedByBots + tel.planetHarvestTons).toBeGreaterThan(20);
         expect(tel.cargoSalesCount).toBeGreaterThan(8);
-        expect(tel.crossPlanetSalesCount).toBeGreaterThan(3);
+        expect(tel.crossPlanetSalesCount + tel.crossSystemSalesCount).toBeGreaterThan(3);
         expect(tel.totalCreditsFromSales).toBeGreaterThan(100_000);
 
         // 2. Real progression (hull tiers + Conquest outfits)

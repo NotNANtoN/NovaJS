@@ -216,12 +216,17 @@ export function findHarvestablePlanet(
     return best;
 }
 
-export function findSpaceStationInHarvestRange(
+export interface NearbyPortBlockInfo {
+    name: string;
+    isStation: boolean;
+}
+
+export function findInhabitedPortInHarvestRange(
     shipPosition: { x: number; y: number },
     planets: readonly HarvestPlanetRow[],
     playerState: PlayerState | undefined,
-): string | undefined {
-    let bestName: string | undefined;
+): NearbyPortBlockInfo | undefined {
+    let best: NearbyPortBlockInfo | undefined;
     let bestDist = Infinity;
     for (let i = 0; i < planets.length; i++) {
         const [, planet, planetMov, planetData, hull] = planets[i]!;
@@ -229,7 +234,8 @@ export function findSpaceStationInHarvestRange(
             continue;
         }
         const meta = stellarMetaFromRow(planet, planetData);
-        if (!isSpaceStationStellar(meta)) {
+        const isStation = isSpaceStationStellar(meta);
+        if (!isStation && !isStellarInhabited(meta)) {
             continue;
         }
         const maxRange = estimatePlanetRadius(hull) + HARVEST_ORBIT_MARGIN;
@@ -239,10 +245,19 @@ export function findSpaceStationInHarvestRange(
         );
         if (distance <= maxRange && distance < bestDist) {
             bestDist = distance;
-            bestName = meta.name;
+            best = { name: meta.name, isStation };
         }
     }
-    return bestName;
+    return best;
+}
+
+export function findSpaceStationInHarvestRange(
+    shipPosition: { x: number; y: number },
+    planets: readonly HarvestPlanetRow[],
+    playerState: PlayerState | undefined,
+): string | undefined {
+    const nearby = findInhabitedPortInHarvestRange(shipPosition, planets, playerState);
+    return nearby?.isStation ? nearby.name : undefined;
 }
 
 interface PlanetaryHarvestRuntimeState {
@@ -326,15 +341,17 @@ export const PlayerHarvestInputSystem = new System({
             systemId,
         );
         if (!candidate) {
-            const nearbyStation = findSpaceStationInHarvestRange(
+            const nearbyPort = findInhabitedPortInHarvestRange(
                 movement.position,
                 planets,
                 playerState,
             );
             entity.components.set(BoardingNoticeComponent, {
-                text: nearbyStation
-                    ? `Cannot harvest from space station (${nearbyStation}) — harvest from planets instead.`
-                    : 'Move within orbital range of a planet to harvest resources.',
+                text: nearbyPort?.isStation
+                    ? `Cannot harvest from ${nearbyPort.name} (Trade Station) — mine uninhabited moons, asteroids, or comets.`
+                    : nearbyPort
+                        ? `${nearbyPort.name} is an inhabited Port — harvest uninhabited moons, asteroids, or comets.`
+                        : 'Move within orbital range of an uninhabited moon to harvest resources.',
             });
             return;
         }

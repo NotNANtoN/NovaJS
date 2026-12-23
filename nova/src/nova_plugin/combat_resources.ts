@@ -1271,6 +1271,15 @@ export class CombatLedger {
                             landedInhabited = role.inhabited;
                         }
                     }
+                    const matchController = resolveConquestMatchController(
+                        this.conquestMatchController,
+                    );
+                    if (system?.planets && (isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState))) {
+                        for (const pid of system.planets) {
+                            matchController.registerMarketPort(pid);
+                        }
+                    }
+                    const nowMs = Date.now();
                     const evalResult = evaluateConquestLandingAutoSell({
                         holds: authority.state.holds,
                         landedPlanetId: planet.id,
@@ -1279,7 +1288,23 @@ export class CombatLedger {
                         faction,
                         landedIsStation,
                         landedInhabited,
+                        marketMultiplierForCommodity: (commodity) =>
+                            matchController.getMarketMultiplier(planet.id, commodity, nowMs),
                     });
+                    if (evalResult.report.totalTonsSold > 0) {
+                        const competingPorts = system?.planets?.filter(
+                            pid => !sameResourceId(pid, planet.id),
+                        );
+                        for (const soldItem of evalResult.report.soldItems) {
+                            matchController.recordMarketDelivery(
+                                planet.id,
+                                soldItem.commodity,
+                                soldItem.tons,
+                                nowMs,
+                                competingPorts,
+                            );
+                        }
+                    }
                     credits += evalResult.report.totalCredits;
                     sanitizedState.holds = evalResult.remainingHolds;
                     authoritativeHoldsChanged = true;
@@ -1294,12 +1319,8 @@ export class CombatLedger {
                         updatedActiveMissions = structuredClone(sanitizedState.activeMissions);
                         if (completedContracts.length > 0) {
                             contractCompletions = completedContracts;
-                            const matchController = resolveConquestMatchController(
-                                this.conquestMatchController,
-                            );
-                            const now = Date.now();
                             for (const c of completedContracts) {
-                                matchController.addWarScore(c.faction, c.warScoreReward, now);
+                                matchController.addWarScore(c.faction, c.warScoreReward, nowMs);
                             }
                         }
                     }
