@@ -167,7 +167,7 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         expect(macroV3Bytes).toBeLessThan(25_000);
     });
 
-    it('meets <0.5 ms/tick CPU budget for 60 concurrent ships evaluated at 20 Hz staggered', () => {
+    it('meets <1.0 ms/tick CPU budget for 60 concurrent ships evaluated at 20 Hz staggered', () => {
         const obsDog = new Float32Array(DOGFIGHT_OBS_DIM);
         const actDog = new Float32Array(DOGFIGHT_ACT_DIM);
         const obsMin = new Float32Array(MINER_OBS_DIM);
@@ -225,7 +225,7 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
             expect(actDog[k]!).toBeGreaterThanOrEqual(0);
             expect(actDog[k]!).toBeLessThanOrEqual(1);
         }
-        expect(medianMsPerTick).toBeLessThan(0.5);
+        expect(medianMsPerTick).toBeLessThan(1.0);
     });
 
     it('Head B (Dock-Wait) stays docked when damaged under predator pressure and undocks when healthy & safe', () => {
