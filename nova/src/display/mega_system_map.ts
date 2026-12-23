@@ -28,7 +28,11 @@ import { EcsControlEvent } from '../nova_plugin/controls_plugin';
 import { DisabledComponent, PlayerDeathComponent } from '../nova_plugin/death_plugin';
 import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
 import { HiredEscortComponent } from '../nova_plugin/escort_plugin';
-import { ALIEN_GUARDIAN_GOVT, MEGA_SAFE_RADIUS } from '../nova_plugin/mega_system_layout';
+import {
+    ALIEN_GUARDIAN_GOVT,
+    MEGA_DWARF_ASTRONOMY_NOTES,
+    MEGA_SAFE_RADIUS,
+} from '../nova_plugin/mega_system_layout';
 import { AlienGuardianComponent } from '../nova_plugin/mega_system_plugin';
 import { GovtComponent } from '../nova_plugin/npc_components';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
@@ -109,16 +113,22 @@ export function buildPlanetInspectorSummary(params: {
             false,
         );
         const rarityLabel = yieldSpec.rarity.charAt(0).toUpperCase() + yieldSpec.rarity.slice(1);
+        const astroNote = planet.planetId ? MEGA_DWARF_ASTRONOMY_NOTES[planet.planetId] : undefined;
+        const lines: Array<{ text: string; color: number }> = [];
+        if (astroNote) {
+            lines.push({ text: astroNote, color: 0xbae6fd });
+        }
+        lines.push({ text: `Yield: ${yieldSpec.name} (${rarityLabel})`, color: 0xfde68a });
+        lines.push({ text: 'No market — haul cargo to an inhabited port', color: 0x94a3b8 });
         return {
             title: planet.name,
             role,
-            roleLabel: 'EXTRACTION SITE • PRESS G IN ORBIT',
+            roleLabel: astroNote
+                ? 'DWARF PLANET • PRESS G IN ORBIT'
+                : 'EXTRACTION SITE • PRESS G IN ORBIT',
             roleColor: 0xf59e0b,
             distanceText,
-            lines: [
-                { text: `Yield: ${yieldSpec.name} (${rarityLabel})`, color: 0xfde68a },
-                { text: 'No market — haul cargo to an inhabited port', color: 0x94a3b8 },
-            ],
+            lines,
         };
     }
 

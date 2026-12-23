@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:dwarf_pluto 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 118,
+        "h": 118
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 118,
+        "h": 118
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 118,
+      "h": 118
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Adwarf_pluto.png"
+  }
+}

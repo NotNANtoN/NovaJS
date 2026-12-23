@@ -19,9 +19,10 @@ import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { SingletonComponent } from 'nova_ecs/world';
 import { v4 as uuid } from 'uuid';
-import { enforceOreEntityCap, makeOre } from './asteroid_plugin';
+import { AsteroidComponent, enforceOreEntityCap, makeAsteroid, makeOre } from './asteroid_plugin';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { CombatAuthorityComponent } from './combat_resources';
+import { isWormholeOrHypergateStellar } from './conquest_cargo';
 import { ConquestMatchControllerResource } from './conquest_match';
 import {
     DamagedEvent,
@@ -36,14 +37,21 @@ import { GameDataResource } from './game_data_resource';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import {
     ALIEN_GUARDIAN_GOVT,
+    computeSolarGravityAccelForBody,
+    computeSolarGravityAccelForShip,
+    isMegaDwarfPlanetId,
+    MEGA_DWARF_ORBIT_POSITIONS,
     MEGA_GUARDIAN_BOUNTY_CREDITS,
     MEGA_GUARDIAN_RADIUS,
     MEGA_MAX_ACTIVE_GUARDIANS,
     MEGA_SAFE_RADIUS,
+    MEGA_SLINGSHOT_SWARM_INTERVAL_MS,
+    MEGA_SLINGSHOT_SWARM_ROCK_COUNT,
     MEGA_STAR_CORONA_RADIUS,
     MEGA_STAR_HEAT_DPS,
     MEGA_STAR_RADIUS,
     megaSystemPlanetOrbitPosition,
+    megaSystemSlingshotSwarmSpawn,
     resolveMegaSystemStellarRoles,
     sortMegaSystemPlanetIds,
 } from './mega_system_layout';
@@ -126,6 +134,9 @@ interface MegaSystemRuntimeState {
     guardianSeq: number;
     guardianPrewarmStarted: boolean;
     guardianPrewarmSettled: boolean;
+    nextSlingshotSwarmAt?: number;
+    cachedAsteroidIds?: string[];
+    asteroidIdsLoading?: boolean;
 }
 
 const MegaSystemRuntimeResource =
@@ -141,6 +152,9 @@ function createMegaRuntime(): MegaSystemRuntimeState {
         guardianSeq: 0,
         guardianPrewarmStarted: false,
         guardianPrewarmSettled: false,
+        nextSlingshotSwarmAt: undefined,
+        cachedAsteroidIds: undefined,
+        asteroidIdsLoading: false,
     };
 }
 
@@ -172,11 +186,19 @@ const MegaGuardiansQuery = new Query([
     Optional(DestructionStartedComponent),
 ] as const, 'MegaSystemGuardians');
 
+const MegaAsteroidsQuery = new Query([
+    UUID,
+    AsteroidComponent,
+    MovementStateComponent,
+] as const, 'MegaSystemAsteroids');
+
 /**
  * Repositions all planets in the FFA Mega-System onto star-centered orbital
  * slots outside the solar corona (`>= 1,450u` from `(0, 0)`), keeping Earth
- * (`nova:128`) at slot 0 (`[1_450, 0]`) so landing checks, Spaceport departures,
- * bots, and radar agree across server and client.
+ * (`nova:128`) at slot 0 (`[1_450, 0]`), placing the 6 Sol dwarf planets at
+ * their authentic Main Belt / Kuiper Rim coordinates, and stripping any
+ * wormholes/hypergates so landing checks, Spaceport departures, bots, and radar
+ * agree across server and client.
  */
 export const MegaSystemPlanetLayoutSystem = new System({
     name: 'MegaSystemPlanetLayoutSystem',
@@ -185,22 +207,50 @@ export const MegaSystemPlanetLayoutSystem = new System({
         MegaPlanetsQuery,
         Optional(RealmModeResource),
         MegaSystemRuntimeResource,
+        Entities,
     ] as const,
-    step(_singleton, planets, realmMode, runtime) {
+    step(_singleton, planets, realmMode, runtime, entities) {
         if (!isFfaMegaRealmMode(realmMode) || planets.length === 0) {
             return;
         }
-        // Sort deterministically via shared layout helper (Earth `nova:128` first, then alphabetical).
-        const orderedIds = sortMegaSystemPlanetIds(planets.map(row => row[1].id));
-        const rankById = new Map(orderedIds.map((id, idx) => [id, idx]));
-        const sorted = [...planets].sort((a, b) => (rankById.get(a[1].id) ?? 0) - (rankById.get(b[1].id) ?? 0));
-        const sig = sorted.map(row => `${row[0]}:${row[1].id}:${row[3] ? 1 : 0}`).join('|');
+        // Strip any wormholes or hypergates that may exist in retail Sol.
+        const activePlanets: typeof planets = [];
+        for (let i = 0; i < planets.length; i++) {
+            const row = planets[i]!;
+            const [entUuid, planet, , planetData] = row;
+            if (isWormholeOrHypergateStellar({
+                flags: planet.flags ?? planetData?.flags,
+                inhabited: planet.inhabited ?? planetData?.inhabited,
+                name: planet.name ?? planetData?.name,
+            })) {
+                entities.delete(entUuid);
+                continue;
+            }
+            activePlanets.push(row);
+        }
+        if (activePlanets.length === 0) {
+            return;
+        }
+
+        const regularPlanets = activePlanets.filter(row => !isMegaDwarfPlanetId(row[1].id));
+        const dwarfPlanets = activePlanets.filter(row => isMegaDwarfPlanetId(row[1].id));
+
+        // Sort regular planets deterministically (Earth `nova:128` first, then alphabetical).
+        const orderedRegularIds = sortMegaSystemPlanetIds(regularPlanets.map(row => row[1].id));
+        const rankById = new Map(orderedRegularIds.map((id, idx) => [id, idx]));
+        const sortedRegular = [...regularPlanets].sort(
+            (a, b) => (rankById.get(a[1].id) ?? 0) - (rankById.get(b[1].id) ?? 0),
+        );
+        const sortedDwarfs = [...dwarfPlanets].sort((a, b) => a[1].id.localeCompare(b[1].id));
+        const allSorted = [...sortedRegular, ...sortedDwarfs];
+
+        const sig = allSorted.map(row => `${row[0]}:${row[1].id}:${row[3] ? 1 : 0}`).join('|');
         if (runtime.laidOutPlanetIds === sig) {
             return;
         }
         runtime.laidOutPlanetIds = sig;
         const roles = resolveMegaSystemStellarRoles(
-            sorted.map(([, planet, , planetData]) => ({
+            allSorted.map(([, planet, , planetData]) => ({
                 id: planet.id,
                 flags: planet.flags ?? planetData?.flags,
                 canLand: planet.canLand ?? planetData?.canLand,
@@ -208,9 +258,9 @@ export const MegaSystemPlanetLayoutSystem = new System({
                 name: planet.name ?? planetData?.name,
             })),
         );
-        for (let i = 0; i < sorted.length; i++) {
-            const [, planet, movement, planetData] = sorted[i]!;
-            const [ox, oy] = megaSystemPlanetOrbitPosition(i, sorted.length);
+        for (let i = 0; i < sortedRegular.length; i++) {
+            const [, planet, movement, planetData] = sortedRegular[i]!;
+            const [ox, oy] = megaSystemPlanetOrbitPosition(i, sortedRegular.length);
             movement.position = new Position(ox, oy);
             const role = roles.get(planet.id);
             if (role) {
@@ -226,6 +276,164 @@ export const MegaSystemPlanetLayoutSystem = new System({
                     planetData.inhabited = role.inhabited;
                 }
             }
+        }
+        for (let i = 0; i < sortedDwarfs.length; i++) {
+            const [, planet, movement, planetData] = sortedDwarfs[i]!;
+            const dwarfPos = MEGA_DWARF_ORBIT_POSITIONS[planet.id];
+            if (!dwarfPos) continue;
+            const [ox, oy] = dwarfPos;
+            movement.position = new Position(ox, oy);
+            planet.flags = 0x0020;
+            planet.canLand = false;
+            planet.inhabited = false;
+            if (planetData) {
+                planetData.position = [ox, oy];
+                planetData.flags = 0x0020;
+                planetData.canLand = false;
+                planetData.inhabited = false;
+            }
+        }
+    },
+});
+
+/**
+ * Central solar gravity & periodic "Slingshot Asteroid Cluster" event system
+ * for FFA Mega-System:
+ * - Comets (`isComet`) and Slingshot Cluster rocks (`isSwarm`) experience true
+ *   inverse-square solar gravity toward `(0, 0)` so their paths visibly bend
+ *   and slingshot around the Sun.
+ * - Living ships feel a subtle atmospheric solar gravity pull ONLY inside
+ *   `850u` of `(0, 0)` (strictly `0` at `>= 850u`, so planets, docking, normal
+ *   dogfights, and trained RL bots are completely unaffected).
+ * - Every `~135s`, triggers a "Slingshot Asteroid Cluster" (1 icy comet + 6
+ *   rich metallic/rare asteroids) curving past the Sun with a server alert.
+ */
+export const MegaSystemGravityAndSwarmSystem = new System({
+    name: 'MegaSystemGravityAndSwarmSystem',
+    args: [
+        SingletonComponent,
+        MegaAsteroidsQuery,
+        MegaShipsQuery,
+        TimeResource,
+        PlatformResource,
+        Optional(RealmModeResource),
+        MegaSystemRuntimeResource,
+        GameDataResource,
+        EntityBudgetResource,
+        Entities,
+        Optional(ConquestMatchControllerResource),
+    ] as const,
+    step(
+        _singleton,
+        asteroids,
+        ships,
+        time,
+        platform,
+        realmMode,
+        runtime,
+        gameData,
+        budget,
+        entities,
+        matchController,
+    ) {
+        if (platform !== 'node' || !isFfaMegaRealmMode(realmMode)) {
+            return;
+        }
+        const dt = Math.min(0.1, Math.max(0.008, time.delta_s || 0.016));
+
+        // 1) Curve comets & slingshot cluster rocks around the central star.
+        for (let i = 0; i < asteroids.length; i++) {
+            const [, ast, mov] = asteroids[i]!;
+            if (!ast.isComet && !ast.isSwarm) {
+                continue;
+            }
+            const [ax, ay] = computeSolarGravityAccelForBody(mov.position.x, mov.position.y);
+            if (ax !== 0 || ay !== 0) {
+                const vx = mov.velocity.x + ax * dt;
+                const vy = mov.velocity.y + ay * dt;
+                const maxSpeed = ast.isComet ? 240 : 200;
+                const speed = Math.hypot(vx, vy);
+                mov.velocity = speed > maxSpeed
+                    ? new Vector((vx / speed) * maxSpeed, (vy / speed) * maxSpeed)
+                    : new Vector(vx, vy);
+            }
+        }
+
+        // 2) Subtle near-Sun gravity pull on living non-guardian ships ONLY inside 850u.
+        const humanPlayers: Array<readonly [{ position: Position }, unknown]> = [];
+        for (let i = 0; i < ships.length; i++) {
+            const [, , mov, mp, playerState, guardian, dying, playerDeath, , armor] = ships[i]!;
+            if (dying || playerDeath || (armor && armor.current <= 0)) {
+                continue;
+            }
+            if (playerState && mp && mp.owner !== 'server') {
+                humanPlayers.push([mov, playerState]);
+            }
+            if (guardian) {
+                continue;
+            }
+            const [ax, ay] = computeSolarGravityAccelForShip(mov.position.x, mov.position.y);
+            if (ax !== 0 || ay !== 0) {
+                mov.velocity = new Vector(mov.velocity.x + ax * dt, mov.velocity.y + ay * dt);
+            }
+        }
+
+        // 3) Periodic "Slingshot Asteroid Cluster" event curving around the Sun.
+        if (!runtime.cachedAsteroidIds && !runtime.asteroidIdsLoading) {
+            runtime.asteroidIdsLoading = true;
+            void gameData.ids.then(ids => {
+                runtime.cachedAsteroidIds = ids.Asteroid ?? [];
+            }).catch(() => {
+                runtime.cachedAsteroidIds = [];
+            });
+        }
+        if (runtime.nextSlingshotSwarmAt === undefined) {
+            // Schedule the first slingshot cluster ~50s after server boot so players experience it naturally.
+            runtime.nextSlingshotSwarmAt = time.time + 50_000;
+            return;
+        }
+        if (time.time < runtime.nextSlingshotSwarmAt) {
+            return;
+        }
+        const asteroidIds = runtime.cachedAsteroidIds;
+        if (!asteroidIds || asteroidIds.length === 0) {
+            runtime.nextSlingshotSwarmAt = time.time + 15_000;
+            return;
+        }
+        runtime.nextSlingshotSwarmAt = time.time + MEGA_SLINGSHOT_SWARM_INTERVAL_MS;
+
+        // Avoid oversaturating the system if too many swarm rocks are already active.
+        let activeSwarmCount = 0;
+        for (let i = 0; i < asteroids.length; i++) {
+            if (asteroids[i]![1].isSwarm) {
+                activeSwarmCount++;
+            }
+        }
+        if (activeSwarmCount >= MEGA_SLINGSHOT_SWARM_ROCK_COUNT) {
+            return;
+        }
+
+        const cluster = megaSystemSlingshotSwarmSpawn(
+            humanPlayers,
+            MEGA_SLINGSHOT_SWARM_ROCK_COUNT,
+        );
+        let spawned = 0;
+        for (let i = 0; i < cluster.length; i++) {
+            const member = cluster[i]!;
+            const astId = asteroidIds[i % asteroidIds.length]!;
+            const ent = makeAsteroid(astId, member.position, member.velocity, member.isComet, !member.isComet);
+            if (!reserveEntity(budget, ent, 'asteroid')) {
+                break;
+            }
+            ent.components.set(MultiplayerData, { owner: 'server' });
+            entities.set(uuid(), ent);
+            spawned++;
+        }
+        if (spawned > 0) {
+            matchController?.setAlert(
+                '☄ SOLAR SLINGSHOT: A rich comet & asteroid cluster is swinging around the Sun!',
+                time.time,
+            );
         }
     },
 });
@@ -676,12 +884,14 @@ export const MegaSystemPlugin: Plugin = {
         world.addComponent(AlienGuardianComponent);
         world.resources.set(MegaSystemRuntimeResource, createMegaRuntime());
         world.addSystem(MegaSystemPlanetLayoutSystem);
+        world.addSystem(MegaSystemGravityAndSwarmSystem);
         world.addSystem(MegaSystemStarHazardSystem);
         world.addSystem(MegaSystemBoundaryGuardianSystem);
         world.addSystem(AlienGuardianDeathSystem);
     },
     remove(world) {
         world.removeSystem(MegaSystemPlanetLayoutSystem);
+        world.removeSystem(MegaSystemGravityAndSwarmSystem);
         world.removeSystem(MegaSystemStarHazardSystem);
         world.removeSystem(MegaSystemBoundaryGuardianSystem);
         world.removeSystem(AlienGuardianDeathSystem);

@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:dwarf_haumea 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 136,
+        "h": 136
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 136,
+        "h": 136
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 136,
+      "h": 136
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Adwarf_haumea.png"
+  }
+}

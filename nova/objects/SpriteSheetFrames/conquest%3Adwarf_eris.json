@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:dwarf_eris 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 116,
+        "h": 116
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 116,
+        "h": 116
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 116,
+      "h": 116
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Adwarf_eris.png"
+  }
+}

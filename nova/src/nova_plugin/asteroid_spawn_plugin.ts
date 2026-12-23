@@ -385,7 +385,7 @@ const AsteroidRecycleSystem = new System({
             ? new Position(0, 0)
             : (players[0]?.[0].position ?? new Position(0, 0));
         const cullRadius = isMega ? 5_400 : ASTEROID_CULL_RADIUS;
-        for (const [rockUuid, movement] of asteroids) {
+        for (const [rockUuid, movement, asteroid] of asteroids) {
             if (!isBeyondCull(movement.position, centre, cullRadius)) {
                 continue;
             }
@@ -409,13 +409,17 @@ const AsteroidRecycleSystem = new System({
             if (visibleOrApproachingPlayer) {
                 continue;
             }
+            if (asteroid.isSwarm) {
+                entities.delete(rockUuid);
+                continue;
+            }
             const entity = entities.get(rockUuid);
             const state = entity?.components.get(MovementStateComponent);
             if (!state) {
                 continue;
             }
             const { position, velocity } = isMega
-                ? megaSystemRingAsteroidSpawn(players)
+                ? (asteroid.isComet ? megaSystemCometSpawn(players) : megaSystemRingAsteroidSpawn(players))
                 : offscreenAsteroidSpawn(players);
             state.position = position;
             state.velocity = velocity;

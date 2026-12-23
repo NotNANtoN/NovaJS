@@ -246,13 +246,35 @@ export interface StellarClassificationInput {
 }
 
 /**
+ * Returns true when a stellar body is a Wormhole (`0x0800`) or Hypergate
+ * (`0x0400`), or carries an explicit wormhole/hypergate name.
+ */
+export function isWormholeOrHypergateStellar(
+    stellar: StellarClassificationInput | undefined,
+): boolean {
+    if (!stellar) {
+        return false;
+    }
+    if (typeof stellar.flags === 'number' && Number.isFinite(stellar.flags)) {
+        if ((stellar.flags & 0x0c00) !== 0) {
+            return true;
+        }
+    }
+    const name = stellar.name?.trim();
+    if (!name) {
+        return false;
+    }
+    return /\b(wormhole|hypergate)\b/i.test(name);
+}
+
+/**
  * Returns true when a stellar body is a Space Station (`spöb` flag `0x0010`).
  * Falls back to a conservative name check only when `flags` is absent.
  */
 export function isSpaceStationStellar(
     stellar: StellarClassificationInput | undefined,
 ): boolean {
-    if (!stellar) {
+    if (!stellar || isWormholeOrHypergateStellar(stellar)) {
         return false;
     }
     if (typeof stellar.flags === 'number' && Number.isFinite(stellar.flags)) {
@@ -272,7 +294,7 @@ export function isSpaceStationStellar(
 export function isStellarInhabited(
     stellar: StellarClassificationInput | undefined,
 ): boolean {
-    if (!stellar) {
+    if (!stellar || isWormholeOrHypergateStellar(stellar)) {
         return false;
     }
     if (stellar.inhabited === false) {
@@ -306,18 +328,29 @@ export function classifyStellarRole(
 
 /**
  * Only uninhabited non-station worlds (`extraction_site`) can be orbit-harvested;
- * inhabited planets and Space Stations are Markets / Ports only.
+ * inhabited planets, Space Stations, and wormholes/hypergates cannot be harvested.
  */
 export function isPlanetHarvestable(
     stellar: StellarClassificationInput | undefined,
 ): boolean {
-    return Boolean(stellar) && classifyStellarRole(stellar) === 'extraction_site';
+    return Boolean(stellar)
+        && !isWormholeOrHypergateStellar(stellar)
+        && classifyStellarRole(stellar) === 'extraction_site';
 }
+
+const DWARF_PLANET_SPECIALTY_BY_ID: Readonly<Record<string, string>> = {
+    'conquest:dwarf_ceres': 'exotic minerals',
+    'conquest:dwarf_pluto': 'fuel isotopes',
+    'conquest:dwarf_haumea': 'rare crystals',
+    'conquest:dwarf_makemake': 'fuel isotopes',
+    'conquest:dwarf_eris': 'rare crystals',
+    'conquest:dwarf_2026_ed138': 'quantum dust',
+};
 
 /**
  * Deterministic specialty commodity harvested in orbit around a Conquest planet.
- * Uninhabited planets yield richer raw minerals & isotopes to reward hauling
- * them back to inhabited ports or space stations.
+ * Uninhabited planets and Sol dwarf planets yield richer raw minerals & isotopes
+ * to reward hauling them back to inhabited ports or space stations.
  */
 export function planetaryHarvestYieldForPlanet(
     planetId: string,
@@ -325,6 +358,13 @@ export function planetaryHarvestYieldForPlanet(
     planetName?: string,
     inhabited?: boolean,
 ): ConquestCommoditySpec {
+    const dwarfYieldKey = DWARF_PLANET_SPECIALTY_BY_ID[planetId.toLowerCase()];
+    if (dwarfYieldKey) {
+        const dwarfSpec = CATALOG_BY_LOWER.get(dwarfYieldKey);
+        if (dwarfSpec) {
+            return dwarfSpec;
+        }
+    }
     if (sameResourceId(planetId, CONQUEST_SOL_PLANET) || planetName?.toLowerCase() === 'earth') {
         return CATALOG_BY_LOWER.get('water ice')!;
     }

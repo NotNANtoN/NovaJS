@@ -326,6 +326,8 @@ export const AsteroidType = t.intersection([
     t.partial({
         /** True for fast-moving icy comets that drop rich rare cargo without fragmenting. */
         isComet: t.boolean,
+        /** True for solar-slingshot cluster asteroids curved by central star gravity. */
+        isSwarm: t.boolean,
     }),
 ]);
 export type AsteroidType = t.TypeOf<typeof AsteroidType>;
@@ -405,12 +407,14 @@ export function makeAsteroid(
     position: Position,
     velocity = randomDrift(ASTEROID_DRIFT_SPEED),
     isComet = false,
+    isSwarm = false,
 ): Entity {
     const asteroid = new Entity(isComet ? `comet ${asteroidId}` : `asteroid ${asteroidId}`);
     asteroid.components.set(AsteroidComponent, {
         id: asteroidId,
         spin: randomSpin(isComet ? ASTEROID_MAX_SPIN * 1.8 : ASTEROID_MAX_SPIN),
         ...(isComet ? { isComet: true } : {}),
+        ...(isSwarm ? { isSwarm: true } : {}),
     });
     asteroid.components.set(MovementStateComponent, {
         accelerating: 0,
@@ -506,7 +510,7 @@ const AsteroidMovementPhysicsProvider = Provide({
     args: [AsteroidComponent] as const,
     factory: (asteroid) => ({
         acceleration: 0,
-        maxVelocity: asteroid.isComet ? 220 : ASTEROID_DRIFT_SPEED,
+        maxVelocity: asteroid.isComet ? 240 : asteroid.isSwarm ? 200 : ASTEROID_DRIFT_SPEED,
         movementType: MovementType.INERTIAL,
         turnRate: Math.abs(asteroid.spin),
     }),
@@ -648,8 +652,9 @@ const AsteroidDestroyedSystem = new System({
             }
         }
         const isComet = Boolean(asteroid.isComet);
+        const isSwarm = Boolean(asteroid.isSwarm);
         const isMega = isFfaMegaRealmMode(realmMode);
-        const maxFragments = isComet || activeAsteroids >= (isMega ? 44 : 24) ? 0 : data.fragmentCount;
+        const maxFragments = isComet || isSwarm || activeAsteroids >= (isMega ? 44 : 24) ? 0 : data.fragmentCount;
         for (let index = 0; index < maxFragments; index++) {
             const fragmentId = data.fragments[index % data.fragments.length];
             if (!fragmentId) {
@@ -678,7 +683,7 @@ const AsteroidDestroyedSystem = new System({
             entities.set(uuid(), fragment);
         }
 
-        const effectiveDropSystemId = isComet
+        const effectiveDropSystemId = (isComet || isSwarm)
             ? CONQUEST_FRONTIER_SYSTEM
             : isMega
                 ? (() => {

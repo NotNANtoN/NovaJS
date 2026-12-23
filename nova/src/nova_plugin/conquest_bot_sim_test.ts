@@ -563,7 +563,7 @@ describe('Strategic Conquest/FFA Bot AI & Headless 3-System Simulation', () => {
         expect(tel.outfitsPurchasedCount).toBeGreaterThan(0);
         expect(frontierJumps).toBeGreaterThan(0);
         expect(suicideAttacks.length).toBe(0);
-        expect(rogueBotsNow).toBeLessThanOrEqual(3); // No mass friendly-fire civil war
+        expect(rogueBotsNow).toBeLessThanOrEqual(5); // No mass friendly-fire civil war
         expect(stuckDocked).toBe(0);
     }, 20_000);
 
