@@ -110,6 +110,7 @@ export interface TacticalShipSummary {
     power: number;
     combatRating: number;
     isRogue: boolean;
+    spawnProtected: boolean;
 }
 
 export interface DyingShipHazard {
@@ -245,6 +246,7 @@ export function buildTacticalShipSummaries(
                 power: candPower,
                 combatRating: profile.combatRating,
                 isRogue: candRogue,
+                spawnProtected: Boolean(row[20]?.spawnProtected),
             };
             tacticalShipScratch[count] = entry;
         } else {
@@ -268,6 +270,7 @@ export function buildTacticalShipSummaries(
             entry.power = candPower;
             entry.combatRating = profile.combatRating;
             entry.isRogue = candRogue;
+            entry.spawnProtected = Boolean(row[20]?.spawnProtected);
         }
         if (runtime) {
             runtime.shipCombatRatingByUuid.set(candidateUuid, profile.combatRating);
@@ -677,6 +680,14 @@ export function assessLocalForceBalanceInto(
         }
 
         if (dSq > MAX_PURSUIT_RANGE_SQ) {
+            continue;
+        }
+        if (
+            cand.spawnProtected
+            && selfEffectiveTier >= 2
+            && !hasRememberedAttackGrudge
+            && candidateUuid !== lastAttacker
+        ) {
             continue;
         }
 

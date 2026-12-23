@@ -34,6 +34,7 @@ import { ArmorComponent } from './health_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { PlayerStateComponent } from './player_state';
 import { createShotRng, ShotRng } from './shot_rng';
+import { stripProtectedTargetForAttacker } from './arena_protection_component';
 import { TargetComponent } from './target_component';
 import { WeaponsStateComponent } from './weapons_state';
 
@@ -341,6 +342,12 @@ export abstract class WeaponEntry {
             target = undefined;
             if (targetVal) targetVal.target = undefined;
         }
+        target = stripProtectedTargetForAttacker(
+            target,
+            entities,
+            entity,
+            isPointDefenseGuidance(this.data.guidance),
+        );
         let weapon: WeaponLocalState;
         if (exitIndex !== undefined) {
             weapon = { ...getDefaultWeaponLocalState(), exitIndex };
@@ -443,7 +450,7 @@ export abstract class WeaponEntry {
         const result = this.runQuery(FireFromEntityQuery, source)[0];
         if (!result) return undefined;
 
-        const [, entities, movement, animation, , owner, targetVal, destructionStarted, armor] = result;
+        const [, entities, movement, animation, , owner, targetVal, destructionStarted, armor, shooterEntity] = result;
         if (attackOriginLocked(destructionStarted, armor?.current)) return undefined;
         const offset = shot.position.subtract(movement.position);
         const dx = Math.abs(offset.x) > BOUNDARY ? BOUNDARY * 2 - Math.abs(offset.x) : offset.x;
@@ -452,6 +459,7 @@ export abstract class WeaponEntry {
 
         let target = shot.target ?? targetVal?.target;
         if (target && !entities.has(target)) target = undefined;
+        target = stripProtectedTargetForAttacker(target, entities, shooterEntity, false);
         const { exitPointData } = getNextExitpoint(movement, animation, this.data,
             { ...getDefaultWeaponLocalState(), exitIndex: shot.exitIndex }, shot.exitIndex);
         const fastForwardMs = Math.max(0, age);

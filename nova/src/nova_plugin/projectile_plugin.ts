@@ -58,6 +58,14 @@ import { ServerClockOffsetResource } from 'nova_ecs/plugins/multiplayer_plugin';
 
 // Gameplay guidance history must not change with a client's jitter buffer.
 export const GUIDANCE_HISTORY_DELAY_MS = 200;
+import {
+    ArenaProtectionComponent,
+    isBlockedByArenaProtection,
+    resolveAttackerShipEntity,
+    resolveEffectiveShipCombatTier,
+} from './arena_protection_component';
+import { ConquestBotComponent } from './conquest_config';
+import { ShipComponent } from './ship_component';
 import { TargetComponent } from './target_component';
 import { weaponHitTypes } from './hit_types';
 
@@ -437,15 +445,37 @@ const ProjectileGuidanceSystem = new System({
     after: [NetworkReceivePhase, AdvanceNetworkPlaybackSystem],
     args: [MovementStateComponent, TargetComponent,
         Entities, ProjectileDataComponent, TimeResource, GuidanceComponent,
-        Optional(ShotPresentationDelayComponent), Optional(MovementPlaybackComponent)] as const,
+        Optional(ShotPresentationDelayComponent), Optional(MovementPlaybackComponent),
+        Optional(SourceComponent), Optional(OwnerComponent)] as const,
     before: [MovementSystem],
-    step(movementState, { target }, entities, projectileData, time, _guidance, presentationDelayMs, playback) {
+    step(movementState, { target }, entities, projectileData, time, _guidance,
+        presentationDelayMs, playback, source, owner) {
         if (!target) {
             return;
         }
         const targetEntity = entities.get(target);
         if (!targetEntity) {
             return;
+        }
+        if (targetEntity.components.get(ArenaProtectionComponent)?.spawnProtected) {
+            const resolvedShooter = resolveAttackerShipEntity(
+                source ?? owner?.owner,
+                entities,
+                SourceComponent,
+                OwnerComponent,
+            );
+            const shooterEntity = resolvedShooter?.entity;
+            if (shooterEntity) {
+                const shooterTier = resolveEffectiveShipCombatTier(
+                    shooterEntity,
+                    shooterEntity.components.get(ShipComponent)?.id,
+                    shooterEntity.components.get(ConquestBotComponent)?.tier,
+                );
+                if (isBlockedByArenaProtection(shooterTier, true)) {
+                    movementState.turnTo = null;
+                    return;
+                }
+            }
         }
         const targetMovement = sampleGuidanceTarget(
             targetEntity,
