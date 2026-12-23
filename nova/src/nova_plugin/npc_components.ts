@@ -75,9 +75,11 @@ export const NpcPurposeAIPhase = new Phase({
 });
 export const FollowAIPhase = new Phase({
     name: 'FollowAIPhase',
+    after: [NpcPurposeAIPhase],
 });
 export const ShootAllWeaponsAIPhase = new Phase({
     name: 'ShootAllWeaponsAIPhase',
+    after: [FollowAIPhase],
 });
 export const DeathAIPhase = new Phase({
     name: 'DeathAIPhase',

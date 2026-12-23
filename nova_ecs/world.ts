@@ -660,6 +660,20 @@ export class World {
         return this.queries.size;
     }
 
+    /**
+     * All registered systems and markers in this world (without sorting, so
+     * ordering inspectors and cycle checks can examine even invalid graphs).
+     */
+    get registeredSortables(): readonly Sortable[] {
+        return [...this.sortables];
+    }
+
+    /** Names of all registered systems in topologically sorted execution order. */
+    get systemNames(): string[] {
+        this.ensureSorted();
+        return this.systems.map(s => s.name);
+    }
+
     toString() {
         return `World(${this.name ?? 'unnamed'})`;
     }
