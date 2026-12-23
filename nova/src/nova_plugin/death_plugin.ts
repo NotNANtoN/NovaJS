@@ -69,12 +69,15 @@ import {
     isBlockedByArenaProtection,
     isShipProtectedByEntity,
     markArenaShipSpawned,
+    resolveAttackerShipEntity,
+    resolveEffectiveShipCombatTier,
 } from './arena_protection_component';
 import {
     ConquestBotComponent,
-    estimateHullCombatTier,
     isArenaMode,
+    isConquestMode,
     isFfaMegaMode,
+    playerConquestFaction,
 } from './conquest_config';
 import { MEGA_STAR_KEEPOUT_RADIUS, megaSystemPlanetOrbitPosition } from './mega_system_layout';
 import { SystemIdResource } from './system_id_resource';
@@ -275,12 +278,19 @@ const DamageSystem = new System({
         const hasShield = shield && shield.max > 0;
         const isShip = entity.components.has(ShipComponent);
         if (isShip && damager) {
+            const resolvedAttacker = resolveAttackerShipEntity(
+                damager,
+                entities,
+                SourceComponent,
+                OwnerComponent,
+            );
             const damagerEnt = entities.get(damager);
-            const shooterId = damagerEnt?.components.get(SourceComponent)
+            const shooterId = resolvedAttacker?.uuid
+                ?? damagerEnt?.components.get(SourceComponent)
                 ?? damagerEnt?.components.get(OwnerComponent)?.owner
                 ?? parseLoggedShotEntityId(damager)?.source
                 ?? damager;
-            const shooterEnt = shooterId ? entities.get(shooterId) : undefined;
+            const shooterEnt = resolvedAttacker?.entity ?? (shooterId ? entities.get(shooterId) : undefined);
             const shooterIsShip = Boolean(shooterEnt && shooterEnt.components.has(ShipComponent));
             const shooterDead = Boolean(
                 shooterEnt && (
@@ -306,7 +316,11 @@ const DamageSystem = new System({
                     || Boolean(shooterBot);
                 if (arenaCombat) {
                     const shooterShipId = shooterEnt?.components.get(ShipComponent)?.id;
-                    const shooterTier = estimateHullCombatTier(shooterShipId, shooterBot?.tier);
+                    const shooterTier = resolveEffectiveShipCombatTier(
+                        shooterEnt,
+                        shooterShipId,
+                        shooterBot?.tier,
+                    );
                     const victimWasProtected = isShipProtectedByEntity(
                         protectionState,
                         entity,
@@ -320,7 +334,15 @@ const DamageSystem = new System({
                         return;
                     }
                     const victimMov = entity.components.get(MovementStateComponent);
-                    if (victimMov && !fromExplosion) {
+                    if (victimMov) {
+                        const isConquestFactionWar = Boolean(
+                            (victimPlayer && isConquestMode(victimPlayer))
+                            || (shooterPlayer && isConquestMode(shooterPlayer)),
+                        );
+                        const attackerGovt = shooterBot?.factionGovt
+                            ?? (shooterPlayer ? playerConquestFaction(shooterPlayer, shooterShipId) : undefined);
+                        const victimGovt = victimBot?.factionGovt
+                            ?? (victimPlayer ? playerConquestFaction(victimPlayer, entity.components.get(ShipComponent)?.id) : undefined);
                         const outcome = evaluatePortDefenseOnShipAttack(
                             protectionState,
                             shooterId,
@@ -330,6 +352,7 @@ const DamageSystem = new System({
                             victimWasProtected,
                             time.time,
                             protectionState.inhabitedPorts,
+                            { isConquestFactionWar, attackerGovt, victimGovt },
                         );
                         applyPortDefenseResponseToWorld(
                             protectionState,

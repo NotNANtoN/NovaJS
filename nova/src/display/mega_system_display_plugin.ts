@@ -272,10 +272,11 @@ function buildKuiperMotes(): KuiperMote[] {
         const u2 = seededUnit(i * 3 + 2);
         const u3 = seededUnit(i * 3 + 3);
         const u4 = seededUnit(i * 3 + 4);
+        const span = KUIPER_FROST_OUTER_RADIUS - KUIPER_FROST_INNER_RADIUS;
         motes.push({
             angle: u1 * Math.PI * 2,
             // Slightly denser past MEGA_SAFE_RADIUS so the heliopause rim feels organic
-            radiusOffset: -400 + Math.pow(u2, 0.78) * 1_050,
+            radiusOffset: (KUIPER_FROST_INNER_RADIUS - MEGA_SAFE_RADIUS) + Math.pow(u2, 0.78) * span,
             driftAngularSpeed: (u3 - 0.5) * 0.000018,
             radialOscSpeed: 0.00018 + u4 * 0.00024,
             radialOscAmp: 18 + u1 * 36,
@@ -466,30 +467,37 @@ const MegaSystemDisplaySystem = new System({
             buoy.halo.scale.set(haloScale);
         }
 
-        // Render drifting Kuiper frost motes softly — thickens organically near the outer rim
-        dust.clear();
-        const proximity = Math.max(
-            0,
-            Math.min(1, (playerDist - (KUIPER_FROST_INNER_RADIUS - 650)) / 1_100),
-        );
-        const moteAlphaBase = 0.14 + 0.46 * proximity;
+        // Render drifting Kuiper frost motes softly — skip entirely far from the rim (0 clear/rebuild cost!)
         const motes = state.kuiperMotes ?? [];
-        for (let i = 0; i < motes.length; i++) {
-            const mote = motes[i]!;
-            const ang = mote.angle + t * mote.driftAngularSpeed;
-            const rad = MEGA_SAFE_RADIUS + mote.radiusOffset + Math.sin(t * mote.radialOscSpeed + mote.phase) * mote.radialOscAmp;
-            const mx = Math.cos(ang) * rad;
-            const my = Math.sin(ang) * rad;
-            if (playerRow) {
-                const px = playerRow[1].position.x;
-                const py = playerRow[1].position.y;
+        const nearKuiperRim = Boolean(playerRow && playerDist >= KUIPER_FROST_INNER_RADIUS - 1_200);
+        if (!nearKuiperRim) {
+            if (dust.visible) {
+                dust.clear();
+                dust.visible = false;
+            }
+        } else {
+            dust.visible = true;
+            dust.clear();
+            const proximity = Math.max(
+                0,
+                Math.min(1, (playerDist - (KUIPER_FROST_INNER_RADIUS - 650)) / 1_100),
+            );
+            const moteAlphaBase = 0.14 + 0.46 * proximity;
+            const px = playerRow![1].position.x;
+            const py = playerRow![1].position.y;
+            for (let i = 0; i < motes.length; i++) {
+                const mote = motes[i]!;
+                const ang = mote.angle + t * mote.driftAngularSpeed;
+                const rad = MEGA_SAFE_RADIUS + mote.radiusOffset + Math.sin(t * mote.radialOscSpeed + mote.phase) * mote.radialOscAmp;
+                const mx = Math.cos(ang) * rad;
+                const my = Math.sin(ang) * rad;
                 if (Math.abs(mx - px) > 1_100 || Math.abs(my - py) > 850) {
                     continue;
                 }
+                const twinkle = 0.6 + 0.4 * Math.sin(t / 700 + mote.phase);
+                dust.circle(mx, my, mote.size * 2.2).fill({ color: mote.tint, alpha: moteAlphaBase * 0.22 * twinkle });
+                dust.circle(mx, my, mote.size).fill({ color: mote.tint, alpha: moteAlphaBase * twinkle });
             }
-            const twinkle = 0.6 + 0.4 * Math.sin(t / 700 + mote.phase);
-            dust.circle(mx, my, mote.size * 2.2).fill({ color: mote.tint, alpha: moteAlphaBase * 0.22 * twinkle });
-            dust.circle(mx, my, mote.size).fill({ color: mote.tint, alpha: moteAlphaBase * twinkle });
         }
         setBannerState(state, warningText, warningDanger);
 

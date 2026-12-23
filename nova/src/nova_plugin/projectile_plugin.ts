@@ -58,8 +58,13 @@ import { ServerClockOffsetResource } from 'nova_ecs/plugins/multiplayer_plugin';
 
 // Gameplay guidance history must not change with a client's jitter buffer.
 export const GUIDANCE_HISTORY_DELAY_MS = 200;
-import { ArenaProtectionComponent, isBlockedByArenaProtection } from './arena_protection_component';
-import { ConquestBotComponent, estimateHullCombatTier } from './conquest_config';
+import {
+    ArenaProtectionComponent,
+    isBlockedByArenaProtection,
+    resolveAttackerShipEntity,
+    resolveEffectiveShipCombatTier,
+} from './arena_protection_component';
+import { ConquestBotComponent } from './conquest_config';
 import { ShipComponent } from './ship_component';
 import { TargetComponent } from './target_component';
 import { weaponHitTypes } from './hit_types';
@@ -453,10 +458,16 @@ const ProjectileGuidanceSystem = new System({
             return;
         }
         if (targetEntity.components.get(ArenaProtectionComponent)?.spawnProtected) {
-            const shooterUuid = source ?? owner?.owner;
-            const shooterEntity = shooterUuid ? entities.get(shooterUuid) : undefined;
+            const resolvedShooter = resolveAttackerShipEntity(
+                source ?? owner?.owner,
+                entities,
+                SourceComponent,
+                OwnerComponent,
+            );
+            const shooterEntity = resolvedShooter?.entity;
             if (shooterEntity) {
-                const shooterTier = estimateHullCombatTier(
+                const shooterTier = resolveEffectiveShipCombatTier(
+                    shooterEntity,
                     shooterEntity.components.get(ShipComponent)?.id,
                     shooterEntity.components.get(ConquestBotComponent)?.tier,
                 );

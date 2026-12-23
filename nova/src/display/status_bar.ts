@@ -420,13 +420,13 @@ class StatusBar {
         this.navigationContainer.visible = false;
         this.container.addChild(this.navigationContainer);
 
-        this.text.navigationHeading = new PIXI.Text({ text: 'Hyperspace', style: dimFont });
+        this.text.navigationHeading = new PIXI.Text({ text: 'Hyperspace', style: dimFont.clone() });
         this.text.navigationHeading.anchor.set(0.5, 0.5);
         this.text.navigationHeading.position.set(
             navigationArea.size[0] / 2, 8);
         this.navigationContainer.addChild(this.text.navigationHeading);
 
-        this.text.navigationDestination = new PIXI.Text({ text: '', style: font });
+        this.text.navigationDestination = new PIXI.Text({ text: '', style: font.clone() });
         this.text.navigationDestination.anchor.set(0.5, 0.5);
         this.text.navigationDestination.position.set(
             navigationArea.size[0] / 2, 23);
@@ -900,7 +900,7 @@ class StatusBar {
                 valueColor = 0xfecaca;
             } else if (sectorStatus?.safeOrbit && sectorStatus.spawnProtected) {
                 heading = 'SECTOR STATUS';
-                value = 'SAFE • PROTECTED';
+                value = 'SAFE / PROT';
                 headingColor = 0x7dd3fc;
                 valueColor = 0xe0f2fe;
             } else if (sectorStatus?.safeOrbit) {
@@ -1447,7 +1447,9 @@ const DrawStatusBarTarget = new System({
                             : `${conquestBot.callsign} • Tier ${conquestBot.tier + 1}`)
                         : shipData.subtitle;
                 const subtitle = protection?.spawnProtected
-                    ? (baseSubtitle ? `${baseSubtitle} • PROTECTED` : 'PROTECTED')
+                    ? (baseSubtitle
+                        ? `${baseSubtitle.length > 26 ? baseSubtitle.slice(0, 24).trimEnd() + '…' : baseSubtitle} • PROT`
+                        : 'PROTECTED')
                     : baseSubtitle;
                 const targetShieldPercent = shield && shield.max > 0 ? shield.percent : undefined;
                 const targetArmorPercent = (!armor || armor.max <= 0 || shouldHideArmorBar(shipData, armor))

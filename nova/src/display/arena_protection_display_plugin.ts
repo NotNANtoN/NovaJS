@@ -26,6 +26,7 @@ interface ActivePortBeam {
 interface PortDefenseDisplayState {
     graphics?: PIXI.Graphics;
     lastSeqByUuid: Map<string, number>;
+    seenUuids: Set<string>;
     beams: ActivePortBeam[];
 }
 
@@ -50,17 +51,18 @@ const PortDefenseBeamDisplaySystem = new System({
     step(_singleton, space, time, ships, state) {
         if (!state) return;
         const now = time.time;
-        const seen = new Set<string>();
+        const seen = state.seenUuids;
+        seen.clear();
         for (let i = 0; i < ships.length; i++) {
             const [uuid, prot, mov] = ships[i]!;
             seen.add(uuid);
             const seq = prot.portBeamSeq;
+            const prevSeq = state.lastSeqByUuid.get(uuid);
             if (
                 seq !== undefined
                 && prot.portBeamPx !== undefined
                 && prot.portBeamPy !== undefined
             ) {
-                const prevSeq = state.lastSeqByUuid.get(uuid);
                 if (prevSeq !== undefined && seq > prevSeq) {
                     state.beams.push({
                         fromX: prot.portBeamPx,
@@ -73,6 +75,10 @@ const PortDefenseBeamDisplaySystem = new System({
                     });
                 }
                 state.lastSeqByUuid.set(uuid, seq);
+            } else if (prevSeq === undefined) {
+                // Seed visible ships with 0 so their very first EMP/defense beam (seq=1) renders,
+                // while ships entering view with an already-fired seq won't replay a stale beam.
+                state.lastSeqByUuid.set(uuid, 0);
             }
         }
         for (const uuid of state.lastSeqByUuid.keys()) {
@@ -82,7 +88,7 @@ const PortDefenseBeamDisplaySystem = new System({
         }
 
         if (state.beams.length === 0) {
-            if (state.graphics) {
+            if (state.graphics?.visible) {
                 state.graphics.clear();
                 state.graphics.visible = false;
             }
@@ -108,15 +114,12 @@ const PortDefenseBeamDisplaySystem = new System({
             const life = 1 - Math.max(0, Math.min(1, (now - beam.startedAt) / PORT_BEAM_LIFETIME_MS));
             const outerColor = beam.emp ? 0x38bdf8 : 0xef4444;
             const coreColor = beam.emp ? 0xe0f2fe : 0xfef08a;
-            // Heavy outer bloom
             g.moveTo(beam.fromX, beam.fromY);
             g.lineTo(beam.toX, beam.toY);
             g.stroke({ width: (beam.emp ? 7 : 11) * (0.5 + 0.5 * life), color: outerColor, alpha: 0.45 * life });
-            // Crisp EV Nova core beam
             g.moveTo(beam.fromX, beam.fromY);
             g.lineTo(beam.toX, beam.toY);
             g.stroke({ width: (beam.emp ? 2.5 : 4) * (0.6 + 0.4 * life), color: coreColor, alpha: 0.95 * life });
-            // Impact flare
             g.circle(beam.toX, beam.toY, (beam.emp ? 14 : 18) * life).fill({ color: outerColor, alpha: 0.45 * life });
             g.circle(beam.toX, beam.toY, (beam.emp ? 6 : 8) * life).fill({ color: coreColor, alpha: 0.85 * life });
         }
@@ -129,6 +132,7 @@ export const ArenaProtectionDisplayPlugin: Plugin = {
     build(world) {
         world.resources.set(PortDefenseDisplayResource, {
             lastSeqByUuid: new Map(),
+            seenUuids: new Set<string>(),
             beams: [],
         });
         world.addSystem(PortDefenseBeamDisplaySystem);

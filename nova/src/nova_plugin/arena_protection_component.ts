@@ -1,6 +1,7 @@
 import * as t from 'io-ts';
 import { Component } from 'nova_ecs/component';
 import { Entity } from 'nova_ecs/entity';
+import { EntityMap } from 'nova_ecs/entity_map';
 import { replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Resource } from 'nova_ecs/resource';
 import { BoardingNoticeComponent } from './boarding_notice';
@@ -9,13 +10,14 @@ import {
     estimateHullCombatTier,
     isArenaMode,
 } from './conquest_config';
+import { parseLoggedShotEntityId } from './fire_sync';
 import { IonizationComponent } from './health_plugin';
 import { PlayerState, PlayerStateComponent } from './player_state';
 import { ShipComponent } from './ship_component';
 
 /** Fresh spawn / respawn protection grace period in Arena realms. */
 export const ARENA_SPAWN_PROTECTION_MS = 45_000;
-/** How long after dealing or taking ship-to-ship damage a ship stays flagged in-combat. */
+/** How long after an outside-orbit ship-to-ship hit the exact pair stays exempt if fleeing into orbit. */
 export const ARENA_IN_COMBAT_TTL_MS = 10_000;
 /** Safe-orbit radius around inhabited planets/stations where attacking peaceful ships triggers port security. */
 export const ARENA_PORT_DEFENSE_ORBIT_RADIUS = 650;
@@ -73,16 +75,18 @@ export interface InhabitedPortRef {
     name: string;
     x: number;
     y: number;
+    govt?: number;
 }
 
 export interface ArenaProtectionState {
+    /** Explicit spawn/respawn timestamps set ONLY by markArenaShipSpawned (never auto-granted on undock/jump). */
     readonly spawnedAtByUuid: Map<string, number>;
     readonly protectionBrokenByUuid: Set<string>;
-    readonly lastShipCombatAtByUuid: Map<string, number>;
+    /** Pairwise outside-orbit combat tags (`a|b` sorted -> timestamp) to prevent third-party ganking exploits. */
+    readonly outsideCombatPairAt: Map<string, number>;
     readonly portWarningsByKey: Map<string, number>;
     readonly portAggroByKey: Map<string, PortAggroEntry>;
     readonly portBeamSeqByUuid: Map<string, number>;
-    readonly lastDockedPlanetByUuid: Map<string, string>;
     /** Cached inhabited port positions populated each tick by ArenaProtectionTickSystem. */
     inhabitedPorts: InhabitedPortRef[];
 }
@@ -94,17 +98,97 @@ export function createArenaProtectionState(): ArenaProtectionState {
     return {
         spawnedAtByUuid: new Map(),
         protectionBrokenByUuid: new Set(),
-        lastShipCombatAtByUuid: new Map(),
+        outsideCombatPairAt: new Map(),
         portWarningsByKey: new Map(),
         portAggroByKey: new Map(),
         portBeamSeqByUuid: new Map(),
-        lastDockedPlanetByUuid: new Map(),
         inhabitedPorts: [],
     };
 }
 
 function aggroKey(planetId: string, offenderUuid: string): string {
     return `${planetId}:${offenderUuid}`;
+}
+
+function pairKey(a: string, b: string): string {
+    return a < b ? `${a}|${b}` : `${b}|${a}`;
+}
+
+/**
+ * Resolves the authoritative ship UUID/Entity behind a damager ID:
+ * - Unwraps projectile `SourceComponent` and falls back to `OwnerComponent.owner`
+ *   when the parent projectile expired (submunitions!).
+ * - Attributes bay-launched fighter shots to their living owning Carrier so
+ *   fighters cannot bypass Tier 2+ protection or deflect port defense fire.
+ */
+export function resolveAttackerShipEntity(
+    damagerId: string | undefined,
+    entities: EntityMap,
+    sourceComp: Component<string>,
+    ownerComp: Component<{ owner: string }>,
+): { uuid: string; entity: Entity } | undefined {
+    if (!damagerId) {
+        return undefined;
+    }
+    const damagerEnt = entities.get(damagerId);
+    const sourceId = damagerEnt?.components.get(sourceComp);
+    const ownerId = damagerEnt?.components.get(ownerComp)?.owner;
+    const parsedSource = parseLoggedShotEntityId(damagerId)?.source;
+
+    let shipUuid: string | undefined;
+    let shipEnt: Entity | undefined;
+
+    for (const candidate of [sourceId, ownerId, parsedSource, damagerId]) {
+        if (!candidate) continue;
+        const ent = entities.get(candidate);
+        if (ent && ent.components.has(ShipComponent)) {
+            shipUuid = candidate;
+            shipEnt = ent;
+            break;
+        }
+    }
+    if (!shipUuid || !shipEnt) {
+        return undefined;
+    }
+    // Bay-launched fighter -> attribute to owning parent Carrier if alive in world.
+    const parentOwner = shipEnt.components.get(ownerComp)?.owner;
+    if (parentOwner && parentOwner !== shipUuid) {
+        const parentEnt = entities.get(parentOwner);
+        if (parentEnt && parentEnt.components.has(ShipComponent)) {
+            return { uuid: parentOwner, entity: parentEnt };
+        }
+    }
+    return { uuid: shipUuid, entity: shipEnt };
+}
+
+/**
+ * Resolves combat tier for protection checks, failing closed (Tier 2+) for
+ * unmapped retail hulls that aren't cheap Shuttle-class ships so unknown ships
+ * can never bypass newbie protection or gain permanent Shuttle immunity.
+ */
+export function resolveEffectiveShipCombatTier(
+    shipEntity: Entity | undefined,
+    shipId: string | undefined,
+    botTier?: number,
+): number {
+    const mapped = estimateHullCombatTier(shipId, botTier);
+    if (mapped > 0 || !shipId || shipId === 'nova:128') {
+        return mapped;
+    }
+    if (shipEntity) {
+        // Check durable ship stats via components without importing ShipDataComponent cycles.
+        const shieldMax = (shipEntity.components as unknown as Map<{ name: string }, { max?: number }>);
+        let maxHp = 0;
+        for (const [comp, val] of shieldMax) {
+            if (comp.name === 'Shield' || comp.name === 'Armor') {
+                maxHp += Math.max(0, val?.max ?? 0);
+            }
+        }
+        if (maxHp >= 300) {
+            return 2;
+        }
+    }
+    return 0;
 }
 
 export function countNonMissionCargoTons(
@@ -131,7 +215,11 @@ export function markArenaShipSpawned(
     if (!state) return;
     state.spawnedAtByUuid.set(uuid, nowMs);
     state.protectionBrokenByUuid.delete(uuid);
-    state.lastShipCombatAtByUuid.delete(uuid);
+    for (const k of state.outsideCombatPairAt.keys()) {
+        if (k.startsWith(`${uuid}|`) || k.endsWith(`|${uuid}`)) {
+            state.outsideCombatPairAt.delete(k);
+        }
+    }
 }
 
 export function clearArenaShipProtectionTracking(
@@ -141,19 +229,14 @@ export function clearArenaShipProtectionTracking(
     if (!state) return;
     state.spawnedAtByUuid.delete(uuid);
     state.protectionBrokenByUuid.delete(uuid);
-    state.lastShipCombatAtByUuid.delete(uuid);
     state.portBeamSeqByUuid.delete(uuid);
-    state.lastDockedPlanetByUuid.delete(uuid);
-    for (const [k, entry] of state.portAggroByKey) {
-        if (entry.offenderUuid === uuid) {
-            state.portAggroByKey.delete(k);
+    for (const k of state.outsideCombatPairAt.keys()) {
+        if (k.startsWith(`${uuid}|`) || k.endsWith(`|${uuid}`)) {
+            state.outsideCombatPairAt.delete(k);
         }
     }
-    for (const k of state.portWarningsByKey.keys()) {
-        if (k.endsWith(`:${uuid}`)) {
-            state.portWarningsByKey.delete(k);
-        }
-    }
+    // Intentionally keep active portAggroByKey / portWarningsByKey until expiresAt
+    // so disconnecting or docking at the same planet cannot dodge active port defense.
 }
 
 export function breakArenaProtection(
@@ -164,13 +247,14 @@ export function breakArenaProtection(
     state.protectionBrokenByUuid.add(uuid);
 }
 
-export function isArenaShipInCombat(
+export function isArenaShipPairInOutsideCombat(
     state: ArenaProtectionState | undefined,
-    uuid: string,
+    a: string,
+    b: string,
     nowMs: number,
 ): boolean {
     if (!state) return false;
-    const last = state.lastShipCombatAtByUuid.get(uuid);
+    const last = state.outsideCombatPairAt.get(pairKey(a, b));
     return last !== undefined && nowMs >= last && (nowMs - last) < ARENA_IN_COMBAT_TTL_MS;
 }
 
@@ -182,6 +266,7 @@ export function isArenaShipProtected(
     nonMissionCargoTons: number,
     nowMs: number,
     botTier?: number,
+    shipEntity?: Entity,
 ): boolean {
     if (!state || state.protectionBrokenByUuid.has(uuid)) {
         return false;
@@ -190,7 +275,7 @@ export function isArenaShipProtected(
     if (spawnedAt !== undefined && nowMs >= spawnedAt && (nowMs - spawnedAt) < ARENA_SPAWN_PROTECTION_MS) {
         return true;
     }
-    const tier = estimateHullCombatTier(shipId, botTier);
+    const tier = resolveEffectiveShipCombatTier(shipEntity, shipId, botTier);
     return tier === 0 && kills <= 0 && nonMissionCargoTons <= 0;
 }
 
@@ -199,6 +284,31 @@ export function isBlockedByArenaProtection(
     targetProtected: boolean,
 ): boolean {
     return targetProtected && attackerTier >= 2;
+}
+
+/**
+ * Shared launch-time lock guard used by both `fireFromEntityDetailed` (AI/local)
+ * and `fireFromPose` (human player server-authoritative fire).
+ */
+export function stripProtectedTargetForAttacker(
+    target: string | undefined,
+    entities: EntityMap,
+    attackerEntity: Entity,
+    isPointDefense: boolean,
+): string | undefined {
+    if (!target || isPointDefense) {
+        return target;
+    }
+    const targetEnt = entities.get(target);
+    if (!targetEnt?.components.get(ArenaProtectionComponent)?.spawnProtected) {
+        return target;
+    }
+    const shooterTier = resolveEffectiveShipCombatTier(
+        attackerEntity,
+        attackerEntity.components.get(ShipComponent)?.id,
+        attackerEntity.components.get(ConquestBotComponent)?.tier,
+    );
+    return isBlockedByArenaProtection(shooterTier, true) ? undefined : target;
 }
 
 export function isShipProtectedByEntity(
@@ -220,7 +330,7 @@ export function isShipProtectedByEntity(
     const cargoTons = playerState
         ? countNonMissionCargoTons(playerState)
         : (bot?.carriedCargo?.reduce((sum: number, c: { tons: number }) => sum + Math.max(0, c.tons), 0) ?? 0);
-    return isArenaShipProtected(state, uuid, shipId, kills, cargoTons, nowMs, bot?.tier);
+    return isArenaShipProtected(state, uuid, shipId, kills, cargoTons, nowMs, bot?.tier, entity);
 }
 
 export function clearPortAggroOnDock(
@@ -290,6 +400,7 @@ export function evaluatePortDefenseOnShipAttack(
     victimWasProtected: boolean,
     nowMs: number,
     ports: readonly InhabitedPortRef[] = state.inhabitedPorts,
+    opts?: { isConquestFactionWar?: boolean; attackerGovt?: number; victimGovt?: number },
 ): PortDefenseOutcome {
     const port = findInhabitedPortWithinRadius(
         ports,
@@ -298,24 +409,35 @@ export function evaluatePortDefenseOnShipAttack(
         ARENA_PORT_DEFENSE_ORBIT_RADIUS,
     );
     if (!port) {
-        // Fight happened outside safe orbit: tag both ships so fleeing inside 650u
-        // never turns a pursuing opponent into a stray-missile trap.
-        state.lastShipCombatAtByUuid.set(attackerUuid, nowMs);
-        state.lastShipCombatAtByUuid.set(victimUuid, nowMs);
+        // Fight started outside safe orbit: tag THIS exact pair only so fleeing into orbit
+        // never creates a stray-missile trap — while third-party gankers remain punishable!
+        state.outsideCombatPairAt.set(pairKey(attackerUuid, victimUuid), nowMs);
         return { kind: 'none' };
     }
 
-    const victimAlreadyInOutsideCombat = isArenaShipInCombat(state, victimUuid, nowMs);
-    if (victimAlreadyInOutsideCombat) {
-        // Keep the existing outside-combat chase exempt while active.
-        state.lastShipCombatAtByUuid.set(attackerUuid, nowMs);
-        state.lastShipCombatAtByUuid.set(victimUuid, nowMs);
+    // In team Conquest mode, faction allies defending their own port against an enemy
+    // faction invader are never punished by their own port battery.
+    if (
+        opts?.isConquestFactionWar
+        && port.govt !== undefined
+        && opts.attackerGovt !== undefined
+        && opts.victimGovt !== undefined
+        && opts.attackerGovt === port.govt
+        && opts.victimGovt !== port.govt
+    ) {
+        return { kind: 'none' };
+    }
+
+    // Never allow outside-combat tags to exempt attacks against spawn-protected Shuttles.
+    if (!victimWasProtected && isArenaShipPairInOutsideCombat(state, attackerUuid, victimUuid, nowMs)) {
+        state.outsideCombatPairAt.set(pairKey(attackerUuid, victimUuid), nowMs);
         return { kind: 'none' };
     }
 
     const key = aggroKey(port.id, attackerUuid);
     const existing = state.portAggroByKey.get(key);
     if (existing && existing.expiresAt > nowMs) {
+        // Non-stacking rule: never extend an active 15s timer.
         return { kind: 'aggro', port, newlyTriggered: false };
     }
 

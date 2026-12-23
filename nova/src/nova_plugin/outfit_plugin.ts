@@ -54,7 +54,10 @@ export function applyOutfitPhysics(basePhysics: ShipPhysics,
     let addedAccel = 0;
     let addedTurnRate = 0;
 
-    for (const [outfit, count] of outfits) {
+    for (const [outfit, rawCount] of outfits) {
+        const count = (outfit.id?.startsWith('conquest:') && outfit.max > 0)
+            ? Math.min(rawCount, outfit.max)
+            : rawCount;
         if (count <= 0) continue;
         for (const [uncast, val] of Object.entries(outfit.physics)) {
             const key = uncast as keyof OutfitPhysics;

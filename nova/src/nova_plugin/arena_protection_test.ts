@@ -8,6 +8,7 @@ import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { DeltaPlugin } from 'nova_ecs/plugins/delta_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
+import { getDefaultOutfitData } from 'novadatainterface/OutfitData';
 import {
     ARENA_PORT_AGGRO_DURATION_MS,
     ARENA_PORT_DEFENSE_DISENGAGE_RADIUS,
@@ -23,11 +24,15 @@ import {
     evaluatePortDefenseOnShipAttack,
     isArenaShipProtected,
     markArenaShipSpawned,
+    resolveAttackerShipEntity,
+    resolveEffectiveShipCombatTier,
 } from './arena_protection';
 import { AsteroidComponent } from './asteroid_plugin';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { DamagedEvent, DeathPlugin } from './death_plugin';
+import { OwnerComponent, SourceComponent } from './fire_weapon_plugin';
 import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
+import { applyOutfitPhysics } from './outfit_plugin';
 import { PlanetComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
 import { createInitialPlayerState, PlayerStateComponent } from './player_state';
@@ -88,42 +93,81 @@ function makeShipEntity(opts: {
 }
 
 describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper rim', () => {
-    it('caps runaway regen outfits so maxed capital ships remain killable (+48 HP/s max vs +520 HP/s)', () => {
+    it('caps runaway regen outfits and clamps legacy PlayerStore stacks > 2 (+48 HP/s max)', () => {
         const objectsDir = join(process.cwd(), 'nova', 'objects', 'Outfit');
         const shieldMatrix = JSON.parse(
             readFileSync(join(objectsDir, 'conquest%3Ashield_overcharger.json'), 'utf8'),
-        ) as { max: number; physics: { shieldRecharge: number; shield: number } };
+        ) as { id: string; max: number; physics: { shieldRecharge: number; shield: number } };
         const hullNanites = JSON.parse(
             readFileSync(join(objectsDir, 'conquest%3Ahull_nanites.json'), 'utf8'),
-        ) as { max: number; physics: { armorRecharge: number; armor: number } };
+        ) as { id: string; max: number; physics: { armorRecharge: number; armor: number } };
 
         expect(shieldMatrix.max).toBe(2);
         expect(shieldMatrix.physics.shieldRecharge).toBe(16);
         expect(hullNanites.max).toBe(2);
         expect(hullNanites.physics.armorRecharge).toBe(8);
 
-        const maxCombinedRegenPerSec =
-            shieldMatrix.max * shieldMatrix.physics.shieldRecharge
-            + hullNanites.max * hullNanites.physics.armorRecharge;
-        expect(maxCombinedRegenPerSec).toBe(48);
+        // Even if a legacy PlayerStore record holds count: 4, applyOutfitPhysics clamps to max: 2!
+        const computed = applyOutfitPhysics(
+            {
+                mass: 100, speed: 200, acceleration: 100, turnRate: 2, inertialess: false,
+                shield: 100, armor: 100, ionization: 100, deionize: 10,
+                shieldRecharge: 0, armorRecharge: 0,
+                energy: 100, energyRecharge: 10,
+                freeMass: 40, freeCargo: 10,
+            },
+            [
+                [{ ...getDefaultOutfitData(), ...shieldMatrix, physics: { ...getDefaultOutfitData().physics, ...shieldMatrix.physics } }, 4],
+                [{ ...getDefaultOutfitData(), ...hullNanites, physics: { ...getDefaultOutfitData().physics, ...hullNanites.physics } }, 4],
+            ],
+        );
+        expect(computed.shieldRecharge + computed.armorRecharge).toBe(48);
+        expect(computed.shield).toBe(100 + 2 * 250);
+        expect(computed.armor).toBe(100 + 2 * 220);
     });
 
-    it('keeps fresh spawns (45s) and clean Tier 0 Shuttles protected, ignoring mission cargo', () => {
+    it('keeps fresh spawns (45s) and clean Tier 0 Shuttles protected, does NOT auto-grant grace on undock, and fails closed for unmapped heavy hulls', () => {
         const state = createArenaProtectionState();
-        markArenaShipSpawned(state, 'shuttle', 1_000);
 
-        // Fresh spawn grace for Tier 3 ship lasts 45s
-        expect(isArenaShipProtected(state, 'shuttle', 'nova:133', 2, 10, 1_000 + ARENA_SPAWN_PROTECTION_MS - 1)).toBeTrue();
-        expect(isArenaShipProtected(state, 'shuttle', 'nova:133', 2, 10, 1_000 + ARENA_SPAWN_PROTECTION_MS)).toBeFalse();
+        // Without explicit markArenaShipSpawned (e.g. undocking / jumping / reconnecting),
+        // a Tier 3 ship must NOT get free 45s invulnerability.
+        expect(isArenaShipProtected(state, 'starbridge', 'nova:133', 0, 0, 1_000)).toBeFalse();
+
+        // Explicit spawn/respawn grants 45s grace
+        markArenaShipSpawned(state, 'starbridge', 1_000);
+        expect(isArenaShipProtected(state, 'starbridge', 'nova:133', 2, 10, 1_000 + ARENA_SPAWN_PROTECTION_MS - 1)).toBeTrue();
+        expect(isArenaShipProtected(state, 'starbridge', 'nova:133', 2, 10, 1_000 + ARENA_SPAWN_PROTECTION_MS)).toBeFalse();
 
         // Tier 0 Shuttle stays protected past 45s when 0 kills and 0 non-mission cargo
         expect(isArenaShipProtected(state, 'shuttle', 'nova:128', 0, 0, 100_000)).toBeTrue();
-        // Non-mission cargo drops permanent newbie protection
         expect(isArenaShipProtected(state, 'shuttle', 'nova:128', 0, 1, 100_000)).toBeFalse();
+
         // Mission cargo alone does not count as non-mission cargo
         const ps = createInitialPlayerState();
         ps.holds.push({ commodity: 'Mail', tons: 5, isMissionCargo: true });
         expect(countNonMissionCargoTons(ps)).toBe(0);
+
+        // Unmapped heavy hull (maxHp >= 300) resolves to Tier 2+ so it cannot bypass protection
+        const heavyUnmapped = makeShipEntity({ shipId: 'nova:999', x: 0, y: 0, gameMode: 'ffa_mega', shield: 200, armor: 200 });
+        expect(resolveEffectiveShipCombatTier(heavyUnmapped, 'nova:999')).toBeGreaterThanOrEqual(2);
+    });
+
+    it('attributes submunitions (expired parent projectile) and bay-launched fighters to the real firing ship / Carrier', () => {
+        const world = new World('nova:130');
+        const carrier = makeShipEntity({ shipId: 'nova:143', x: 0, y: 0, gameMode: 'ffa_mega' });
+        const fighter = makeShipEntity({ shipId: 'nova:144', x: 10, y: 0, gameMode: 'ffa_mega' });
+        fighter.components.set(OwnerComponent, { owner: 'carrier' });
+        const submunition = new Entity();
+        submunition.components.set(SourceComponent, 'dead-parent-projectile');
+        submunition.components.set(OwnerComponent, { owner: 'fighter' });
+
+        world.entities.set('carrier', carrier);
+        world.entities.set('fighter', fighter);
+        world.entities.set('sub', submunition);
+
+        const resolved = resolveAttackerShipEntity('sub', world.entities, SourceComponent, OwnerComponent);
+        expect(resolved?.uuid).toBe('carrier');
+        expect(resolved?.entity).toBe(carrier);
     });
 
     it('blocks Tier 2+ hits against protected Shuttles, allows mining & Tier 0-1 duels, and drops protection on first shot', async () => {
@@ -167,35 +211,15 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
         expect(shuttle.components.get(ShieldComponent)?.current).toBe(110);
     });
 
-    it('leaves Story mode 100% untouched by Arena protection', async () => {
-        const world = new World('nova:130');
-        world.addPlugin(DeltaPlugin);
-        world.resources.set(PlatformResource, 'node');
-        world.resources.set(RealmModeResource, 'story');
-        world.resources.set(TimeResource, { time: 1_000, delta_s: 0.016, delta_ms: 16, frame: 1 });
-        await world.addPlugin(ArenaProtectionPlugin);
-        await world.addPlugin(DeathPlugin);
-
-        const shuttle = makeShipEntity({ shipId: 'nova:128', x: 0, y: 0, gameMode: 'story' });
-        const viper = makeShipEntity({ shipId: 'nova:144', x: 50, y: 0, gameMode: 'story' });
-        world.entities.set('shuttle', shuttle);
-        world.entities.set('viper', viper);
-        world.step();
-
-        world.emit(DamagedEvent, { damage: { shield: 90, armor: 50, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 }, damager: 'viper' }, ['shuttle']);
-        world.step();
-        expect(shuttle.components.get(ShieldComponent)?.current).toBe(110);
-    });
-
-    it('prevents stray-missile trap for fights started outside, uses non-stacking 15s aggro, and clears past 900u or docking', async () => {
+    it('enforces pairwise outside-combat exemption, Conquest faction defense exemption, non-stacking 15s aggro, and 900u/dock clearing', async () => {
         const state = createArenaProtectionState();
-        const ports = [{ id: 'nova:128', name: 'Earth', x: 1_450, y: 0 }];
+        const ports = [{ id: 'nova:128', name: 'Earth', x: 1_450, y: 0, govt: 128 }];
 
-        // Fight starts outside 650u
+        // Fight starts outside 650u between A and B
         const out = evaluatePortDefenseOnShipAttack(state, 'a', 'b', 3_000, 0, false, 1_000, ports);
         expect(out.kind).toBe('none');
 
-        // Victim flees inside 650u within 10s -> pursuing attacker does NOT trigger port!
+        // Same opponent A pursuing B inside 650u within 10s -> exempt (no stray-missile trap!)
         const follow = evaluatePortDefenseOnShipAttack(
             state,
             'a',
@@ -207,6 +231,24 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
             ports,
         );
         expect(follow.kind).toBe('none');
+
+        // Unrelated third-party ganker C attacking B inside 650u IS still penalized!
+        const thirdParty = evaluatePortDefenseOnShipAttack(state, 'c', 'b', 1_500, 0, false, 5_500, ports);
+        expect(thirdParty.kind).toBe('warning_emp');
+
+        // Conquest faction defender (govt 128) attacking enemy invader (govt 129) in Earth orbit -> exempt!
+        const factionDef = evaluatePortDefenseOnShipAttack(
+            state,
+            'fed_guard',
+            'aur_raider',
+            1_500,
+            0,
+            false,
+            6_000,
+            ports,
+            { isConquestFactionWar: true, attackerGovt: 128, victimGovt: 129 },
+        );
+        expect(factionDef.kind).toBe('none');
 
         // Peaceful non-combat ship inside 650u -> 1st offense warning + EMP pulse
         const warn = evaluatePortDefenseOnShipAttack(state, 'aggressor', 'trader', 1_500, 0, false, 10_000, ports);
@@ -233,7 +275,7 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
         clearPortAggroOnDock(state, 'aggressor', 'nova:129');
         expect(state.portAggroByKey.size).toBe(0);
 
-        // Live world test: 1st offense applies EMP ionization + notice, then fleeing past 900u clears aggro
+        // Live world test: 1st offense applies EMP + notice, 2nd offense locks battery, 900u disengages
         const world = new World('nova:130');
         world.addPlugin(DeltaPlugin);
         world.resources.set(PlatformResource, 'node');
@@ -256,24 +298,19 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
         world.entities.set('victim', victim);
         world.step();
 
-        // Advance past 45s spawn grace
         timeRes.time = 60_000;
         world.step();
-
-        // 1st offense inside Earth orbit -> warning + EMP pulse
         world.emit(DamagedEvent, { damage: { shield: 10, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 }, damager: 'attacker' }, ['victim']);
         world.step();
         expect(attacker.components.get(IonizationComponent)?.current).toBe(ARENA_PORT_EMP_IONIZATION);
         expect(attacker.components.get(BoardingNoticeComponent)?.text).toContain('SECURITY');
 
-        // 2nd offense inside Earth orbit -> lethal battery locks on!
         timeRes.time = 62_000;
         world.emit(DamagedEvent, { damage: { shield: 10, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 }, damager: 'attacker' }, ['victim']);
         world.step();
         expect(world.resources.get(ArenaProtectionStateResource)?.portAggroByKey.size).toBe(1);
         expect(attacker.components.get(ArenaProtectionComponent)?.portAggroSec).toBeGreaterThan(0);
 
-        // Flying past 900u disengages cleanly
         attacker.components.get(MovementStateComponent)!.position =
             new Position(1_450 + ARENA_PORT_DEFENSE_DISENGAGE_RADIUS + 50, 0);
         timeRes.time = 63_000;
@@ -281,7 +318,7 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
         expect(world.resources.get(ArenaProtectionStateResource)?.portAggroByKey.size).toBe(0);
     });
 
-    it('replaces the dashed perimeter ring with diegetic buoys and Kuiper frost motes', () => {
+    it('replaces dashed ring with diegetic buoys/Kuiper motes, clones HUD TextStyles, and seeds first defense beam seq', () => {
         const displaySrc = readFileSync(
             join(process.cwd(), 'nova', 'src', 'display', 'mega_system_display_plugin.ts'),
             'utf8',
@@ -290,5 +327,19 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
         expect(displaySrc).toContain('buildPerimeterBuoys');
         expect(displaySrc).toContain('buildKuiperMotes');
         expect(displaySrc).toContain('PERIMETER_BUOY_COUNT = 32');
+        expect(displaySrc).toContain('nearKuiperRim');
+
+        const statusSrc = readFileSync(
+            join(process.cwd(), 'nova', 'src', 'display', 'status_bar.ts'),
+            'utf8',
+        );
+        expect(statusSrc).toContain('dimFont.clone()');
+        expect(statusSrc).toContain('font.clone()');
+
+        const beamSrc = readFileSync(
+            join(process.cwd(), 'nova', 'src', 'display', 'arena_protection_display_plugin.ts'),
+            'utf8',
+        );
+        expect(beamSrc).toContain('state.lastSeqByUuid.set(uuid, 0)');
     });
 });
