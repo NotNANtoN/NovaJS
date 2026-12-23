@@ -15,6 +15,8 @@ import {
     CONQUEST_ROSTER_SIZE_PER_FACTION,
     CONQUEST_SOL_SYSTEM,
     CONQUEST_SYSTEM_LABELS,
+    ConquestBotAiModel,
+    ConquestBotAiModelCodec,
     ConquestBotArchetype,
     ConquestBotArchetypeCodec,
     ConquestBotCargoEntry,
@@ -66,17 +68,22 @@ export const ConquestSectorStateCodec = t.type({
 });
 export type ConquestSectorState = t.TypeOf<typeof ConquestSectorStateCodec>;
 
-export const ConquestPilotStatCodec = t.type({
-    id: t.string,
-    name: t.string,
-    faction: ConquestFactionCodec,
-    kills: t.number,
-    captures: t.number,
-    bountyEarned: t.number,
-    tier: t.number,
-    systemId: t.string,
-    isBot: t.boolean,
-});
+export const ConquestPilotStatCodec = t.intersection([
+    t.type({
+        id: t.string,
+        name: t.string,
+        faction: ConquestFactionCodec,
+        kills: t.number,
+        captures: t.number,
+        bountyEarned: t.number,
+        tier: t.number,
+        systemId: t.string,
+        isBot: t.boolean,
+    }),
+    t.partial({
+        aiModel: ConquestBotAiModelCodec,
+    }),
+]);
 export type ConquestPilotStat = t.TypeOf<typeof ConquestPilotStatCodec>;
 
 export const ConquestRulesetCodec = t.union([
@@ -381,6 +388,7 @@ export interface ConquestRosterBot {
     readonly factionGovt: number;
     readonly archetype: ConquestBotArchetype;
     readonly personality: ConquestBotPersonality;
+    aiModel?: ConquestBotAiModel;
     readonly homeSystem: string;
     currentSystem: string;
     alive: boolean;
@@ -1330,7 +1338,9 @@ export class ConquestMatchController {
         tier: number;
         systemId: string;
         isBot: boolean;
+        aiModel?: ConquestBotAiModel;
     }): ConquestPilotStat {
+        const aiModel = pilot.aiModel ?? (pilot.isBot ? this.roster.get(pilot.id)?.aiModel : undefined);
         let entry = this.pilotStats.get(pilot.id);
         if (!entry) {
             entry = {
@@ -1343,6 +1353,7 @@ export class ConquestMatchController {
                 tier: pilot.tier,
                 systemId: pilot.systemId,
                 isBot: pilot.isBot,
+                ...(aiModel !== undefined ? { aiModel } : {}),
             };
             this.pilotStats.set(pilot.id, entry);
         } else {
@@ -1351,6 +1362,9 @@ export class ConquestMatchController {
             entry.tier = pilot.tier;
             entry.systemId = pilot.systemId;
             entry.isBot = pilot.isBot;
+            if (aiModel !== undefined) {
+                entry.aiModel = aiModel;
+            }
         }
         return entry;
     }
@@ -1585,7 +1599,11 @@ export class ConquestMatchController {
             if (a.isBot !== b.isBot) return a.isBot ? 1 : -1;
             return a.name.localeCompare(b.name);
         });
-        const nextTop = sorted.slice(0, MAX_SCOREBOARD_PILOTS).map(p => ({ ...p }));
+        const nextTop = sorted.slice(0, MAX_SCOREBOARD_PILOTS).map(p => {
+            const rosterModel = p.isBot ? this.roster.get(p.id)?.aiModel : undefined;
+            const aiModel = rosterModel ?? p.aiModel;
+            return aiModel !== undefined ? { ...p, aiModel } : { ...p };
+        });
         const prev = this.state.topPilots;
         let changed = prev.length !== nextTop.length;
         if (!changed) {
@@ -1600,6 +1618,7 @@ export class ConquestMatchController {
                     || p.captures !== n.captures
                     || p.bountyEarned !== n.bountyEarned
                     || p.systemId !== n.systemId
+                    || p.aiModel !== n.aiModel
                 ) {
                     changed = true;
                     break;

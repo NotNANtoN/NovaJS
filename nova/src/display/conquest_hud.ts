@@ -154,6 +154,19 @@ function formatCompactCredits(amount: number): string {
     return String(rounded);
 }
 
+function createAiModelBadge(entry: ConquestPilotStat): HTMLSpanElement | undefined {
+    if (!entry.isBot) return undefined;
+    if (entry.aiModel !== 'v4' && entry.aiModel !== 'v3') return undefined;
+    const badge = document.createElement('span');
+    const isV4 = entry.aiModel === 'v4';
+    badge.dataset.aiBadge = entry.aiModel;
+    badge.textContent = isV4 ? 'RL-v4' : 'RL-v3';
+    badge.style.cssText = isV4
+        ? 'display:inline-block;margin-left:4px;padding:0 4px;border-radius:3px;font-size:8px;font-weight:800;letter-spacing:0.03em;color:#083344;background:#22d3ee;vertical-align:middle;'
+        : 'display:inline-block;margin-left:4px;padding:0 4px;border-radius:3px;font-size:8px;font-weight:800;letter-spacing:0.03em;color:#451a03;background:#fbbf24;vertical-align:middle;';
+    return badge;
+}
+
 export function conquestOwnerColor(owner: ConquestSectorOwner): string {
     if (owner === 'federation') return '#3b82f6';
     if (owner === 'auroran') return '#ef4444';
@@ -552,6 +565,8 @@ export class ConquestHudController {
                         color: ${index === 0 ? '#fde047' : entry.isBot ? '#cbd5e1' : '#38bdf8'};
                         font-weight: ${index === 0 || !entry.isBot ? '700' : '500'};
                     `;
+                    const aiBadge = createAiModelBadge(entry);
+                    if (aiBadge) chip.appendChild(aiBadge);
                     leadersWrap.appendChild(chip);
                 });
             }
@@ -819,15 +834,20 @@ export class ConquestHudController {
                         color: ${entry.isBot ? '#e2e8f0' : '#bae6fd'};
                     `;
                     const sysName = CONQUEST_SYSTEM_LABELS[entry.systemId] ?? entry.systemId;
-                    const cells = [
-                        `#${idx + 1}`,
-                        `${entry.isBot ? '' : '★ '}${entry.name}`,
+                    const nameCell = document.createElement('span');
+                    nameCell.textContent = `${entry.isBot ? '' : '★ '}${entry.name}`;
+                    const aiBadge = createAiModelBadge(entry);
+                    if (aiBadge) nameCell.appendChild(aiBadge);
+
+                    const rankCell = document.createElement('span');
+                    rankCell.textContent = `#${idx + 1}`;
+                    row.append(rankCell, nameCell);
+                    for (const text of [
                         `T${entry.tier + 1}`,
                         String(entry.kills),
                         `${formatCompactCredits(entry.bountyEarned)} cr`,
                         sysName,
-                    ];
-                    for (const text of cells) {
+                    ]) {
                         const cell = document.createElement('span');
                         cell.textContent = text;
                         row.appendChild(cell);

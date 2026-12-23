@@ -11,65 +11,146 @@ import { OutfitsState } from '../outfit_plugin';
 import { WeaponsState } from '../weapons_state';
 import { classifyWeaponOrdnanceTier, weaponRange } from '../npc_fighter_ai';
 import rawDogfightWeights from './dogfight_mlp_weights.json';
+import rawDogfightV3Weights from './dogfight_v3_weights.json';
 
 /**
- * Pure-TypeScript, zero-allocation Float32Array MLP for `ffa_mega` Micro-Dogfighting (v2).
+ * Pure-TypeScript, zero-allocation Float32Array Neural Micro-Dogfighter for `ffa_mega`.
  *
- * Network shape: `54 -> 80 (tanh) -> 48 (tanh) -> 6` (8,582 params, ~34 KB JSON).
- * Evaluated at 20 Hz staggered (1/3 of active dogfighting bots per 60 Hz tick):
- * ~0.16 ms/tick for 60 concurrent ships on 1 vCPU.
+ * Supports both:
+ *  - **v3 (Residual + RMSNorm + SiLU + Direct Linear Skip):**
+ *    `68 -> 64 (RMSNorm+SiLU) -> ResBlock(64->64) -> ResBlock(64->64) -> 6` + `LinearSkip(68->6)`
+ *    (~13,336 params, ~35 KB int8 JSON, ~0.16 ms/tick for 14 active dogfighters).
+ *  - **v2 (Legacy 2-layer tanh MLP, backward-compatible):**
+ *    `54 -> 80 (tanh) -> 48 (tanh) -> 6`.
  *
- * Observation layout (54 floats, all ego-centric in ship nose frame: +x right, +y forward):
+ * Observation layout (68 floats, ego-centric nose frame: +x right, +y forward):
  *  0.. 7  Self kinematics & status (egoVx/maxV, egoVy/maxV, speed/maxV, shield, armor, secAmmoRatio, primReady, secReady)
  *  8..15  Self ship & weapon capabilities (maxVel/250, accel/250, turnRate/4.2, hasForwardGun, hasTurret, hasBeam, primRange/1200, primShotSpd/1200)
  * 16..27  Primary opponent (dirX, dirY, dist/1200, relVx/400, relVy/400, leadDirX, leadDirY, sinRelH, cosRelH, oppShield, oppArmor, relCombatRating)
  * 28..33  2nd nearest FFA threat (rel2X/1200, rel2Y/1200, rel2Vx/400, rel2Vy/400, opp2AimingAtMe, opp2HpRatio)
  * 34..48  Top 3 incoming hostile projectiles by TCA (3 x 5: px/500, py/500, pvx/800, pvy/800, urgencyOrGuided)
  * 49..53  Mega-System hazards (starDirX, starDirY, starDanger, perimDanger, headingIntoHazard)
- *
- * Action layout (6 floats):
- *  0: turn [-1, 1]
- *  1: thrust [0, 1] (>= 0.5 accelerates)
- *  2: brake [0, 1] (>= 0.5 && thrust === 0 retro-brakes)
- *  3: fire_primary [0, 1]
- *  4: fire_secondary [0, 1]
- *  5: disengage_signal [0, 1]
+ * 54..56  Temporal opponent kinematics (oppEgoAx/250, oppEgoAy/250, oppTurnRate/4.2)
+ * 57..59  Opponent firing threat & range (oppAimingAtMe, inOppWeaponRange, closingSpeedNorm)
+ * 60..65  Exact signed projectile lateral miss-vector & TTI (3 x 2: missSignK, ttiNormK)
+ * 66..67  Radial hazard velocities (velTowardStarNorm, velTowardPerimNorm)
  */
-export const DOGFIGHT_OBS_DIM = 54;
-export const DOGFIGHT_HIDDEN1 = 80;
-export const DOGFIGHT_HIDDEN2 = 48;
+export const DOGFIGHT_V2_OBS_DIM = 54;
+export const DOGFIGHT_V2_H1 = 80;
+export const DOGFIGHT_V2_H2 = 48;
+
+export const DOGFIGHT_OBS_DIM = 68;
+export const DOGFIGHT_RES_H = 64;
+export const DOGFIGHT_GRU_H = 16;
 export const DOGFIGHT_ACT_DIM = 6;
+
+// v5 DeepSets + Active-Memory GRU constants (169-float flat observation packet)
+export const V5_CORE_DIM = 41;
+export const V5_MAX_PROJS = 12;
+export const V5_PROJ_DIM = 7;
+export const V5_PROJ_H = 20;
+export const V5_PROJ_OUT = 12;
+export const V5_MAX_THREATS = 6;
+export const V5_THR_DIM = 7;
+export const V5_THR_H = 16;
+export const V5_THR_OUT = 12;
+export const V5_TRUNK_IN = V5_CORE_DIM + 2 * V5_PROJ_OUT + 2 * V5_THR_OUT; // 89
+export const V5_PROJ_COUNT_OFF = V5_CORE_DIM; // 41
+export const V5_PROJ_DATA_OFF = V5_PROJ_COUNT_OFF + 1; // 42
+export const V5_THR_COUNT_OFF = V5_PROJ_DATA_OFF + V5_MAX_PROJS * V5_PROJ_DIM; // 126
+export const V5_THR_DATA_OFF = V5_THR_COUNT_OFF + 1; // 127
+export const V5_OBS_DIM = V5_THR_DATA_OFF + V5_MAX_THREATS * V5_THR_DIM; // 169
+
+// v7 Dual-Head Attention-DeepSets + 28-unit GRU (1.75x memory, ~27.3 KB < 30 KB!)
+export const V7_PROJ_H = 16;
+export const V7_PROJ_OUT = 12;
+export const V7_PROJ_HEADS = 2;
+export const V7_THR_H = 14;
+export const V7_THR_OUT = 12;
+export const V7_RES_H = 56;
+export const V7_GRU_H = 28;
+export const V7_TRUNK_IN = V5_CORE_DIM + (1 + V7_PROJ_HEADS) * V7_PROJ_OUT + 2 * V7_THR_OUT; // 101
+
+// Legacy alias exports kept for tests & tools
+export const DOGFIGHT_HIDDEN1 = DOGFIGHT_V2_H1;
+export const DOGFIGHT_HIDDEN2 = DOGFIGHT_V2_H2;
+
+export type DogfightArch =
+    | 'mlp_tanh'
+    | 'res_silu_rmsnorm'
+    | 'res_gru_silu'
+    | 'deepsets_gru_v5'
+    | 'attn_gru_v6'
+    | 'dual_attn_gru28_v7';
 
 export interface DogfightMlpWeightsJson {
     version: number;
     trained: boolean;
+    arch?: DogfightArch;
     obsDim: number;
+    coreDim?: number;
+    maxProjs?: number;
+    projDim?: number;
+    projH?: number;
+    projOut?: number;
+    maxThreats?: number;
+    thrDim?: number;
+    thrH?: number;
+    thrOut?: number;
     hidden1: number;
     hidden2: number;
+    hidden3?: number;
+    gruDim?: number;
     actDim: number;
     scaleW1?: number;
     scaleW2?: number;
     scaleW3?: number;
-    w1: number[];
+    scaleW4?: number;
+    scaleWskip?: number;
+    scaleWgi?: number;
+    scaleWgh?: number;
+    scaleWg?: number;
+    scaleP1?: number;
+    scaleP2?: number;
+    scaleT1?: number;
+    scaleT2?: number;
+    w1: number[] | string;
     b1: number[];
-    w2: number[];
+    w2: number[] | string;
     b2: number[];
-    w3: number[];
+    w3: number[] | string;
     b3: number[];
-    meta?: {
-        steps?: number;
-        winRateVsFollowAi?: number;
-        gunWinRateVsFollowAi?: number;
-        ffaWinRate?: number;
-        retailWinRateVsFollowAi?: number;
-    };
+    w4?: number[] | string;
+    b4?: number[];
+    wSkip?: number[] | string;
+    wGi?: number[] | string;
+    bGi?: number[];
+    wGh?: number[] | string;
+    bGh?: number[];
+    wG?: number[] | string;
+    p1?: number[] | string;
+    pb1?: number[];
+    p2?: number[] | string;
+    pb2?: number[];
+    pa?: number[];
+    pab?: number | number[];
+    t1?: number[] | string;
+    tb1?: number[];
+    t2?: number[] | string;
+    tb2?: number[];
+    ta?: number[];
+    tab?: number;
+    meta?: Record<string, unknown>;
 }
 
 export interface DogfightMlpRuntime {
+    readonly version: number;
+    readonly arch: DogfightArch;
     readonly trained: boolean;
     readonly obsDim: number;
     readonly h1: number;
     readonly h2: number;
+    readonly gruDim?: number;
     readonly actDim: number;
     readonly w1: Float32Array;
     readonly b1: Float32Array;
@@ -77,53 +158,343 @@ export interface DogfightMlpRuntime {
     readonly b2: Float32Array;
     readonly w3: Float32Array;
     readonly b3: Float32Array;
+    readonly w4?: Float32Array;
+    readonly b4?: Float32Array;
+    readonly wSkip?: Float32Array;
+    readonly wGi?: Float32Array;
+    readonly bGi?: Float32Array;
+    readonly wGh?: Float32Array;
+    readonly bGh?: Float32Array;
+    readonly wG?: Float32Array;
+    readonly p1?: Float32Array;
+    readonly pb1?: Float32Array;
+    readonly p2?: Float32Array;
+    readonly pb2?: Float32Array;
+    readonly pa?: Float32Array;
+    readonly pab?: number;
+    readonly pabVec?: Float32Array;
+    readonly t1?: Float32Array;
+    readonly tb1?: Float32Array;
+    readonly t2?: Float32Array;
+    readonly tb2?: Float32Array;
+    readonly ta?: Float32Array;
+    readonly tab?: number;
 }
 
-function decodeWeightArray(values: readonly number[], scale?: number): Float32Array {
-    const out = new Float32Array(values.length);
+const B64_LUT = new Int16Array(128).fill(-1);
+{
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    for (let i = 0; i < alphabet.length; i++) B64_LUT[alphabet.charCodeAt(i)] = i;
+}
+
+function decodeBase64Int8(b64: string, scale: number): Float32Array {
+    let pad = 0;
+    if (b64.endsWith('==')) pad = 2;
+    else if (b64.endsWith('=')) pad = 1;
+    const nBytes = ((b64.length * 3) >>> 2) - pad;
+    const out = new Float32Array(nBytes);
+    let o = 0;
+    for (let i = 0; i < b64.length; i += 4) {
+        const c0 = B64_LUT[b64.charCodeAt(i)]!;
+        const c1 = B64_LUT[b64.charCodeAt(i + 1)]!;
+        const c2 = i + 2 < b64.length && b64.charCodeAt(i + 2) !== 61 ? B64_LUT[b64.charCodeAt(i + 2)]! : 0;
+        const c3 = i + 3 < b64.length && b64.charCodeAt(i + 3) !== 61 ? B64_LUT[b64.charCodeAt(i + 3)]! : 0;
+        const triple = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+        if (o < nBytes) { const b = (triple >>> 16) & 0xff; out[o++] = (b > 127 ? b - 256 : b) * scale; }
+        if (o < nBytes) { const b = (triple >>> 8) & 0xff; out[o++] = (b > 127 ? b - 256 : b) * scale; }
+        if (o < nBytes) { const b = triple & 0xff; out[o++] = (b > 127 ? b - 256 : b) * scale; }
+    }
+    return out;
+}
+
+function decodeWeightArray(values: readonly number[] | string, scale?: number): Float32Array {
     const s = scale ?? 1;
+    if (typeof values === 'string') {
+        return decodeBase64Int8(values, s);
+    }
+    const out = new Float32Array(values.length);
     for (let i = 0; i < values.length; i++) {
         out[i] = values[i]! * s;
     }
     return out;
 }
 
+function weightLen(values: readonly number[] | string | undefined): number {
+    if (!values) return 0;
+    if (typeof values === 'string') {
+        let pad = 0;
+        if (values.endsWith('==')) pad = 2;
+        else if (values.endsWith('=')) pad = 1;
+        return ((values.length * 3) >>> 2) - pad;
+    }
+    return values.length;
+}
+
 export function loadDogfightWeights(
     json: DogfightMlpWeightsJson,
 ): DogfightMlpRuntime | undefined {
-    if (
-        !json
-        || !json.trained
-        || json.obsDim !== DOGFIGHT_OBS_DIM
-        || json.hidden1 !== DOGFIGHT_HIDDEN1
-        || json.hidden2 !== DOGFIGHT_HIDDEN2
-        || json.actDim !== DOGFIGHT_ACT_DIM
-        || json.w1.length !== DOGFIGHT_HIDDEN1 * DOGFIGHT_OBS_DIM
-        || json.b1.length !== DOGFIGHT_HIDDEN1
-        || json.w2.length !== DOGFIGHT_HIDDEN2 * DOGFIGHT_HIDDEN1
-        || json.b2.length !== DOGFIGHT_HIDDEN2
-        || json.w3.length !== DOGFIGHT_ACT_DIM * DOGFIGHT_HIDDEN2
-        || json.b3.length !== DOGFIGHT_ACT_DIM
-    ) {
+    if (!json || !json.trained || json.actDim !== DOGFIGHT_ACT_DIM) {
         return undefined;
     }
-    return {
-        trained: true,
-        obsDim: json.obsDim,
-        h1: json.hidden1,
-        h2: json.hidden2,
-        actDim: json.actDim,
-        w1: decodeWeightArray(json.w1, json.scaleW1),
-        b1: decodeWeightArray(json.b1),
-        w2: decodeWeightArray(json.w2, json.scaleW2),
-        b2: decodeWeightArray(json.b2),
-        w3: decodeWeightArray(json.w3, json.scaleW3),
-        b3: decodeWeightArray(json.b3),
-    };
+    // v7 Dual-Head Attention-DeepSets + 28-unit Recurrent GRU + 1xRes + LinearSkip (~27.3 KB!)
+    if (
+        json.arch === 'dual_attn_gru28_v7'
+        && json.obsDim === V5_OBS_DIM
+        && json.hidden1 === V7_RES_H
+        && (json.gruDim ?? V7_GRU_H) === V7_GRU_H
+        && json.p1 && weightLen(json.p1) === V7_PROJ_H * V5_PROJ_DIM
+        && json.pb1 && json.pb1.length === V7_PROJ_H
+        && json.p2 && weightLen(json.p2) === V7_PROJ_OUT * V7_PROJ_H
+        && json.pb2 && json.pb2.length === V7_PROJ_OUT
+        && json.pa && json.pa.length === V7_PROJ_HEADS * V7_PROJ_OUT
+        && Array.isArray(json.pab) && json.pab.length === V7_PROJ_HEADS
+        && json.t1 && weightLen(json.t1) === V7_THR_H * V5_THR_DIM
+        && json.tb1 && json.tb1.length === V7_THR_H
+        && json.t2 && weightLen(json.t2) === V7_THR_OUT * V7_THR_H
+        && json.tb2 && json.tb2.length === V7_THR_OUT
+        && json.ta && json.ta.length === V7_THR_OUT
+        && weightLen(json.w1) === V7_RES_H * V7_TRUNK_IN
+        && json.b1.length === V7_RES_H
+        && weightLen(json.w2) === V7_RES_H * V7_RES_H
+        && json.b2.length === V7_RES_H
+        && weightLen(json.w3) === DOGFIGHT_ACT_DIM * V7_RES_H
+        && json.b3.length === DOGFIGHT_ACT_DIM
+        && json.wSkip && weightLen(json.wSkip) === DOGFIGHT_ACT_DIM * V5_CORE_DIM
+        && json.wGi && weightLen(json.wGi) === (3 * V7_GRU_H) * V7_RES_H
+        && json.bGi && json.bGi.length === 3 * V7_GRU_H
+        && json.wGh && weightLen(json.wGh) === (3 * V7_GRU_H) * V7_GRU_H
+        && json.bGh && json.bGh.length === 3 * V7_GRU_H
+        && json.wG && weightLen(json.wG) === V7_RES_H * V7_GRU_H
+    ) {
+        return {
+            version: json.version || 7,
+            arch: 'dual_attn_gru28_v7',
+            trained: true,
+            obsDim: V5_OBS_DIM,
+            h1: V7_RES_H,
+            h2: V7_RES_H,
+            gruDim: V7_GRU_H,
+            actDim: DOGFIGHT_ACT_DIM,
+            p1: decodeWeightArray(json.p1, json.scaleP1),
+            pb1: decodeWeightArray(json.pb1),
+            p2: decodeWeightArray(json.p2, json.scaleP2),
+            pb2: decodeWeightArray(json.pb2),
+            pa: decodeWeightArray(json.pa),
+            pabVec: decodeWeightArray(json.pab),
+            t1: decodeWeightArray(json.t1, json.scaleT1),
+            tb1: decodeWeightArray(json.tb1),
+            t2: decodeWeightArray(json.t2, json.scaleT2),
+            tb2: decodeWeightArray(json.tb2),
+            ta: decodeWeightArray(json.ta),
+            tab: json.tab ?? 0,
+            w1: decodeWeightArray(json.w1, json.scaleW1),
+            b1: decodeWeightArray(json.b1),
+            w2: decodeWeightArray(json.w2, json.scaleW2),
+            b2: decodeWeightArray(json.b2),
+            w3: decodeWeightArray(json.w3, json.scaleW3),
+            b3: decodeWeightArray(json.b3),
+            wSkip: decodeWeightArray(json.wSkip, json.scaleWskip),
+            wGi: decodeWeightArray(json.wGi, json.scaleWgi),
+            bGi: decodeWeightArray(json.bGi),
+            wGh: decodeWeightArray(json.wGh, json.scaleWgh),
+            bGh: decodeWeightArray(json.bGh),
+            wG: decodeWeightArray(json.wG, json.scaleWg),
+        };
+    }
+
+    // v5 DeepSets / v6 Urgency-Attention DeepSets + 16-unit Recurrent GRU + LinearSkip
+    if (
+        (json.arch === 'deepsets_gru_v5' || json.arch === 'attn_gru_v6')
+        && json.obsDim === V5_OBS_DIM
+        && json.hidden1 === DOGFIGHT_RES_H
+        && json.hidden2 === DOGFIGHT_RES_H
+        && (json.gruDim ?? DOGFIGHT_GRU_H) === DOGFIGHT_GRU_H
+        && json.p1 && weightLen(json.p1) === V5_PROJ_H * V5_PROJ_DIM
+        && json.pb1 && json.pb1.length === V5_PROJ_H
+        && json.p2 && weightLen(json.p2) === V5_PROJ_OUT * V5_PROJ_H
+        && json.pb2 && json.pb2.length === V5_PROJ_OUT
+        && json.t1 && weightLen(json.t1) === V5_THR_H * V5_THR_DIM
+        && json.tb1 && json.tb1.length === V5_THR_H
+        && json.t2 && weightLen(json.t2) === V5_THR_OUT * V5_THR_H
+        && json.tb2 && json.tb2.length === V5_THR_OUT
+        && (json.arch !== 'attn_gru_v6' || (
+            json.pa && json.pa.length === V5_PROJ_OUT
+            && json.ta && json.ta.length === V5_THR_OUT
+        ))
+        && weightLen(json.w1) === DOGFIGHT_RES_H * V5_TRUNK_IN
+        && json.b1.length === DOGFIGHT_RES_H
+        && weightLen(json.w2) === DOGFIGHT_RES_H * DOGFIGHT_RES_H
+        && json.b2.length === DOGFIGHT_RES_H
+        && weightLen(json.w3) === DOGFIGHT_RES_H * DOGFIGHT_RES_H
+        && json.b3.length === DOGFIGHT_RES_H
+        && json.w4 && weightLen(json.w4) === DOGFIGHT_ACT_DIM * DOGFIGHT_RES_H
+        && json.b4 && json.b4.length === DOGFIGHT_ACT_DIM
+        && json.wSkip && weightLen(json.wSkip) === DOGFIGHT_ACT_DIM * V5_CORE_DIM
+        && json.wGi && weightLen(json.wGi) === (3 * DOGFIGHT_GRU_H) * DOGFIGHT_RES_H
+        && json.bGi && json.bGi.length === 3 * DOGFIGHT_GRU_H
+        && json.wGh && weightLen(json.wGh) === (3 * DOGFIGHT_GRU_H) * DOGFIGHT_GRU_H
+        && json.bGh && json.bGh.length === 3 * DOGFIGHT_GRU_H
+        && json.wG && weightLen(json.wG) === DOGFIGHT_RES_H * DOGFIGHT_GRU_H
+    ) {
+        const isV6 = json.arch === 'attn_gru_v6';
+        return {
+            version: json.version || (isV6 ? 6 : 5),
+            arch: json.arch,
+            trained: true,
+            obsDim: V5_OBS_DIM,
+            h1: DOGFIGHT_RES_H,
+            h2: DOGFIGHT_RES_H,
+            gruDim: DOGFIGHT_GRU_H,
+            actDim: DOGFIGHT_ACT_DIM,
+            p1: decodeWeightArray(json.p1, json.scaleP1),
+            pb1: decodeWeightArray(json.pb1),
+            p2: decodeWeightArray(json.p2, json.scaleP2),
+            pb2: decodeWeightArray(json.pb2),
+            pa: isV6 && json.pa ? decodeWeightArray(json.pa) : undefined,
+            pab: isV6 && typeof json.pab === 'number' ? json.pab : undefined,
+            t1: decodeWeightArray(json.t1, json.scaleT1),
+            tb1: decodeWeightArray(json.tb1),
+            t2: decodeWeightArray(json.t2, json.scaleT2),
+            tb2: decodeWeightArray(json.tb2),
+            ta: isV6 && json.ta ? decodeWeightArray(json.ta) : undefined,
+            tab: isV6 ? (json.tab ?? 0) : undefined,
+            w1: decodeWeightArray(json.w1, json.scaleW1),
+            b1: decodeWeightArray(json.b1),
+            w2: decodeWeightArray(json.w2, json.scaleW2),
+            b2: decodeWeightArray(json.b2),
+            w3: decodeWeightArray(json.w3, json.scaleW3),
+            b3: decodeWeightArray(json.b3),
+            w4: decodeWeightArray(json.w4, json.scaleW4),
+            b4: decodeWeightArray(json.b4),
+            wSkip: decodeWeightArray(json.wSkip, json.scaleWskip),
+            wGi: decodeWeightArray(json.wGi, json.scaleWgi),
+            bGi: decodeWeightArray(json.bGi),
+            wGh: decodeWeightArray(json.wGh, json.scaleWgh),
+            bGh: decodeWeightArray(json.bGh),
+            wG: decodeWeightArray(json.wG, json.scaleWg),
+        };
+    }
+
+    // v4 Residual + 16-unit Recurrent GRU + RMSNorm + SiLU + LinearSkip
+    if (
+        json.arch === 'res_gru_silu'
+        && json.obsDim === DOGFIGHT_OBS_DIM
+        && json.hidden1 === DOGFIGHT_RES_H
+        && json.hidden2 === DOGFIGHT_RES_H
+        && (json.gruDim ?? DOGFIGHT_GRU_H) === DOGFIGHT_GRU_H
+        && weightLen(json.w1) === DOGFIGHT_RES_H * DOGFIGHT_OBS_DIM
+        && json.b1.length === DOGFIGHT_RES_H
+        && weightLen(json.w2) === DOGFIGHT_RES_H * DOGFIGHT_RES_H
+        && json.b2.length === DOGFIGHT_RES_H
+        && weightLen(json.w3) === DOGFIGHT_RES_H * DOGFIGHT_RES_H
+        && json.b3.length === DOGFIGHT_RES_H
+        && json.w4 && weightLen(json.w4) === DOGFIGHT_ACT_DIM * DOGFIGHT_RES_H
+        && json.b4 && json.b4.length === DOGFIGHT_ACT_DIM
+        && json.wSkip && weightLen(json.wSkip) === DOGFIGHT_ACT_DIM * DOGFIGHT_OBS_DIM
+        && json.wGi && weightLen(json.wGi) === (3 * DOGFIGHT_GRU_H) * DOGFIGHT_RES_H
+        && json.bGi && json.bGi.length === 3 * DOGFIGHT_GRU_H
+        && json.wGh && weightLen(json.wGh) === (3 * DOGFIGHT_GRU_H) * DOGFIGHT_GRU_H
+        && json.bGh && json.bGh.length === 3 * DOGFIGHT_GRU_H
+        && json.wG && weightLen(json.wG) === DOGFIGHT_RES_H * DOGFIGHT_GRU_H
+    ) {
+        return {
+            version: json.version || 4,
+            arch: 'res_gru_silu',
+            trained: true,
+            obsDim: DOGFIGHT_OBS_DIM,
+            h1: DOGFIGHT_RES_H,
+            h2: DOGFIGHT_RES_H,
+            gruDim: DOGFIGHT_GRU_H,
+            actDim: DOGFIGHT_ACT_DIM,
+            w1: decodeWeightArray(json.w1, json.scaleW1),
+            b1: decodeWeightArray(json.b1),
+            w2: decodeWeightArray(json.w2, json.scaleW2),
+            b2: decodeWeightArray(json.b2),
+            w3: decodeWeightArray(json.w3, json.scaleW3),
+            b3: decodeWeightArray(json.b3),
+            w4: decodeWeightArray(json.w4, json.scaleW4),
+            b4: decodeWeightArray(json.b4),
+            wSkip: decodeWeightArray(json.wSkip, json.scaleWskip),
+            wGi: decodeWeightArray(json.wGi, json.scaleWgi),
+            bGi: decodeWeightArray(json.bGi),
+            wGh: decodeWeightArray(json.wGh, json.scaleWgh),
+            bGh: decodeWeightArray(json.bGh),
+            wG: decodeWeightArray(json.wG, json.scaleWg),
+        };
+    }
+
+    // v3 Residual + RMSNorm + SiLU + LinearSkip
+    if (
+        json.arch === 'res_silu_rmsnorm'
+        && json.obsDim === DOGFIGHT_OBS_DIM
+        && json.hidden1 === DOGFIGHT_RES_H
+        && json.hidden2 === DOGFIGHT_RES_H
+        && weightLen(json.w1) === DOGFIGHT_RES_H * DOGFIGHT_OBS_DIM
+        && json.b1.length === DOGFIGHT_RES_H
+        && weightLen(json.w2) === DOGFIGHT_RES_H * DOGFIGHT_RES_H
+        && json.b2.length === DOGFIGHT_RES_H
+        && weightLen(json.w3) === DOGFIGHT_RES_H * DOGFIGHT_RES_H
+        && json.b3.length === DOGFIGHT_RES_H
+        && json.w4 && weightLen(json.w4) === DOGFIGHT_ACT_DIM * DOGFIGHT_RES_H
+        && json.b4 && json.b4.length === DOGFIGHT_ACT_DIM
+        && json.wSkip && weightLen(json.wSkip) === DOGFIGHT_ACT_DIM * DOGFIGHT_OBS_DIM
+    ) {
+        return {
+            version: json.version || 3,
+            arch: 'res_silu_rmsnorm',
+            trained: true,
+            obsDim: DOGFIGHT_OBS_DIM,
+            h1: DOGFIGHT_RES_H,
+            h2: DOGFIGHT_RES_H,
+            actDim: DOGFIGHT_ACT_DIM,
+            w1: decodeWeightArray(json.w1, json.scaleW1),
+            b1: decodeWeightArray(json.b1),
+            w2: decodeWeightArray(json.w2, json.scaleW2),
+            b2: decodeWeightArray(json.b2),
+            w3: decodeWeightArray(json.w3, json.scaleW3),
+            b3: decodeWeightArray(json.b3),
+            w4: decodeWeightArray(json.w4, json.scaleW4),
+            b4: decodeWeightArray(json.b4),
+            wSkip: decodeWeightArray(json.wSkip, json.scaleWskip),
+        };
+    }
+
+    // v2 Legacy 2-layer tanh MLP (54 -> 80 -> 48 -> 6)
+    if (
+        json.obsDim === DOGFIGHT_V2_OBS_DIM
+        && json.hidden1 === DOGFIGHT_V2_H1
+        && json.hidden2 === DOGFIGHT_V2_H2
+        && json.w1.length === DOGFIGHT_V2_H1 * DOGFIGHT_V2_OBS_DIM
+        && json.b1.length === DOGFIGHT_V2_H1
+        && json.w2.length === DOGFIGHT_V2_H2 * DOGFIGHT_V2_H1
+        && json.b2.length === DOGFIGHT_V2_H2
+        && json.w3.length === DOGFIGHT_ACT_DIM * DOGFIGHT_V2_H2
+        && json.b3.length === DOGFIGHT_ACT_DIM
+    ) {
+        return {
+            version: json.version || 2,
+            arch: 'mlp_tanh',
+            trained: true,
+            obsDim: DOGFIGHT_V2_OBS_DIM,
+            h1: DOGFIGHT_V2_H1,
+            h2: DOGFIGHT_V2_H2,
+            actDim: DOGFIGHT_ACT_DIM,
+            w1: decodeWeightArray(json.w1, json.scaleW1),
+            b1: decodeWeightArray(json.b1),
+            w2: decodeWeightArray(json.w2, json.scaleW2),
+            b2: decodeWeightArray(json.b2),
+            w3: decodeWeightArray(json.w3, json.scaleW3),
+            b3: decodeWeightArray(json.b3),
+        };
+    }
+    return undefined;
 }
 
 let activeWeights: DogfightMlpRuntime | undefined = loadDogfightWeights(
     rawDogfightWeights as unknown as DogfightMlpWeightsJson,
+);
+const v3DogfightWeights: DogfightMlpRuntime | undefined = loadDogfightWeights(
+    rawDogfightV3Weights as unknown as DogfightMlpWeightsJson,
 );
 
 export function setDogfightWeights(weights: DogfightMlpRuntime | undefined): void {
@@ -134,14 +505,37 @@ export function getDogfightWeights(): DogfightMlpRuntime | undefined {
     return activeWeights;
 }
 
+export function getDogfightV3Weights(): DogfightMlpRuntime | undefined {
+    return v3DogfightWeights;
+}
+
 export function hasTrainedDogfightWeights(): boolean {
     return Boolean(activeWeights?.trained);
 }
 
+export function hasTrainedDogfightV3Weights(): boolean {
+    return Boolean(v3DogfightWeights?.trained);
+}
+
 // Pre-allocated zero-GC scratch buffers (single-threaded JS execution)
-const SCRATCH_H1 = new Float32Array(DOGFIGHT_HIDDEN1);
-const SCRATCH_H2 = new Float32Array(DOGFIGHT_HIDDEN2);
+const SCRATCH_H1 = new Float32Array(Math.max(DOGFIGHT_V2_H1, DOGFIGHT_RES_H));
+const SCRATCH_H2 = new Float32Array(Math.max(DOGFIGHT_V2_H2, DOGFIGHT_RES_H));
+const SCRATCH_TMP = new Float32Array(DOGFIGHT_RES_H);
+const SCRATCH_GRU_I = new Float32Array(3 * V7_GRU_H);
+const SCRATCH_GRU_H = new Float32Array(3 * V7_GRU_H);
+const SCRATCH_GRU_ZERO = new Float32Array(V7_GRU_H);
+const SCRATCH_V5_PROJ_H = new Float32Array(Math.max(V5_PROJ_H, V7_PROJ_H));
+const SCRATCH_V5_PROJ_OUT = new Float32Array(V5_PROJ_OUT);
+const SCRATCH_V6_PROJ_EMB = new Float32Array(V5_MAX_PROJS * V5_PROJ_OUT);
+const SCRATCH_V6_PROJ_LOGIT = new Float32Array(V5_MAX_PROJS);
+const SCRATCH_V7_PROJ_LOGIT1 = new Float32Array(V5_MAX_PROJS);
+const SCRATCH_V5_THR_H = new Float32Array(Math.max(V5_THR_H, V7_THR_H));
+const SCRATCH_V5_THR_OUT = new Float32Array(V5_THR_OUT);
+const SCRATCH_V6_THR_EMB = new Float32Array(V5_MAX_THREATS * V5_THR_OUT);
+const SCRATCH_V6_THR_LOGIT = new Float32Array(V5_MAX_THREATS);
+const SCRATCH_V5_TRUNK_IN = new Float32Array(V7_TRUNK_IN);
 export const SCRATCH_DOGFIGHT_OBS = new Float32Array(DOGFIGHT_OBS_DIM);
+export const SCRATCH_DOGFIGHT_V5_OBS = new Float32Array(V5_OBS_DIM);
 export const SCRATCH_DOGFIGHT_ACT = new Float32Array(DOGFIGHT_ACT_DIM);
 
 function fastSigmoid(x: number): number {
@@ -150,49 +544,773 @@ function fastSigmoid(x: number): number {
     return 1 / (1 + Math.exp(-x));
 }
 
+function fastSiLU(x: number): number {
+    if (x >= 12) return x;
+    if (x <= -12) return 0;
+    return x / (1 + Math.exp(-x));
+}
+
 function clamp(v: number, lo: number, hi: number): number {
     return v < lo ? lo : v > hi ? hi : v;
 }
 
+function rmsNormSiLUInPlace(buf: Float32Array, len: number): void {
+    let sq = 0;
+    for (let i = 0; i < len; i++) {
+        const v = buf[i]!;
+        sq += v * v;
+    }
+    const invRms = 1 / Math.sqrt(sq / len + 1e-5);
+    for (let i = 0; i < len; i++) {
+        buf[i] = fastSiLU(buf[i]! * invRms);
+    }
+}
+
 /**
- * Zero-allocation pure-JS `Float32Array` forward pass:
- * `54 -> 80 (tanh) -> 48 (tanh) -> 6`.
+ * Zero-allocation pure-JS `Float32Array` forward pass for Brain 1 v5 (`deepsets_gru_v5`).
+ * Flat obs packet (`V5_OBS_DIM = 169`):
+ *   `[core(41), projCount(1), projs(12*7=84), thrCount(1), thrs(6*7=42)]`
+ */
+export function evalDogfightV5Policy(
+    obs: Float32Array,
+    outActions: Float32Array,
+    weights: DogfightMlpRuntime,
+    gruHidden?: Float32Array,
+): boolean {
+    const p1 = weights.p1!;
+    const pb1 = weights.pb1!;
+    const p2 = weights.p2!;
+    const pb2 = weights.pb2!;
+    const t1 = weights.t1!;
+    const tb1 = weights.tb1!;
+    const t2 = weights.t2!;
+    const tb2 = weights.tb2!;
+    const { w1, b1, w2, b2, w3, b3 } = weights;
+    const w4 = weights.w4!;
+    const b4 = weights.b4!;
+    const wSkip = weights.wSkip!;
+    const wGi = weights.wGi!;
+    const bGi = weights.bGi!;
+    const wGh = weights.wGh!;
+    const bGh = weights.bGh!;
+    const wG = weights.wG!;
+
+    // 1. Copy core(41) into trunk input[0..40]
+    for (let i = 0; i < V5_CORE_DIM; i++) {
+        SCRATCH_V5_TRUNK_IN[i] = obs[i]!;
+    }
+
+    // 2. Projectile DeepSets: 7 -> 20 (SiLU) -> 12 (SiLU)
+    //    v5: maxPool + sumPool/3   |   v6: maxPool + urgency-attention softmax pool
+    const useAttn = weights.arch === 'attn_gru_v6';
+    const pa = useAttn ? weights.pa! : undefined;
+    const pab = useAttn ? (weights.pab ?? 0) : 0;
+    const pMaxOff = V5_CORE_DIM;
+    const pSumOff = V5_CORE_DIM + V5_PROJ_OUT;
+    const pCountRaw = obs[V5_PROJ_COUNT_OFF]!;
+    const pCount = pCountRaw <= 0 ? 0 : (pCountRaw >= V5_MAX_PROJS ? V5_MAX_PROJS : (pCountRaw | 0));
+    if (pCount === 0) {
+        for (let k = 0; k < V5_PROJ_OUT; k++) {
+            SCRATCH_V5_TRUNK_IN[pMaxOff + k] = 0;
+            SCRATCH_V5_TRUNK_IN[pSumOff + k] = 0;
+        }
+    } else {
+        for (let k = 0; k < V5_PROJ_OUT; k++) {
+            SCRATCH_V5_TRUNK_IN[pMaxOff + k] = -Infinity;
+            SCRATCH_V5_TRUNK_IN[pSumOff + k] = 0;
+        }
+        let maxAL = -Infinity;
+        for (let n = 0; n < pCount; n++) {
+            const xOff = V5_PROJ_DATA_OFF + n * V5_PROJ_DIM;
+            for (let i = 0; i < V5_PROJ_H; i++) {
+                const wOff = i * V5_PROJ_DIM;
+                const s = pb1[i]!
+                    + p1[wOff]! * obs[xOff]!
+                    + p1[wOff + 1]! * obs[xOff + 1]!
+                    + p1[wOff + 2]! * obs[xOff + 2]!
+                    + p1[wOff + 3]! * obs[xOff + 3]!
+                    + p1[wOff + 4]! * obs[xOff + 4]!
+                    + p1[wOff + 5]! * obs[xOff + 5]!
+                    + p1[wOff + 6]! * obs[xOff + 6]!;
+                SCRATCH_V5_PROJ_H[i] = fastSiLU(s);
+            }
+            const eBase = n * V5_PROJ_OUT;
+            let aScore = pab;
+            for (let i = 0; i < V5_PROJ_OUT; i++) {
+                let s = pb2[i]!;
+                const wOff = i * V5_PROJ_H;
+                for (let j = 0; j < V5_PROJ_H; j += 4) {
+                    s += p2[wOff + j]! * SCRATCH_V5_PROJ_H[j]!
+                        + p2[wOff + j + 1]! * SCRATCH_V5_PROJ_H[j + 1]!
+                        + p2[wOff + j + 2]! * SCRATCH_V5_PROJ_H[j + 2]!
+                        + p2[wOff + j + 3]! * SCRATCH_V5_PROJ_H[j + 3]!;
+                }
+                const v = fastSiLU(s);
+                SCRATCH_V5_PROJ_OUT[i] = v;
+                if (v > SCRATCH_V5_TRUNK_IN[pMaxOff + i]!) {
+                    SCRATCH_V5_TRUNK_IN[pMaxOff + i] = v;
+                }
+                if (pa) {
+                    SCRATCH_V6_PROJ_EMB[eBase + i] = v;
+                    aScore += pa[i]! * v;
+                } else {
+                    SCRATCH_V5_TRUNK_IN[pSumOff + i] = SCRATCH_V5_TRUNK_IN[pSumOff + i]! + v;
+                }
+            }
+            if (pa) {
+                SCRATCH_V6_PROJ_LOGIT[n] = aScore;
+                if (aScore > maxAL) maxAL = aScore;
+            }
+        }
+        if (pa) {
+            let wSum = 0;
+            for (let n = 0; n < pCount; n++) {
+                const ew = Math.exp(SCRATCH_V6_PROJ_LOGIT[n]! - maxAL);
+                SCRATCH_V6_PROJ_LOGIT[n] = ew;
+                wSum += ew;
+            }
+            const invW = wSum > 1e-12 ? 1 / wSum : 1 / pCount;
+            for (let n = 0; n < pCount; n++) {
+                const wn = SCRATCH_V6_PROJ_LOGIT[n]! * invW;
+                const eBase = n * V5_PROJ_OUT;
+                for (let k = 0; k < V5_PROJ_OUT; k++) {
+                    SCRATCH_V5_TRUNK_IN[pSumOff + k] = SCRATCH_V5_TRUNK_IN[pSumOff + k]! + wn * SCRATCH_V6_PROJ_EMB[eBase + k]!;
+                }
+            }
+        } else {
+            const inv3 = 1 / 3;
+            for (let k = 0; k < V5_PROJ_OUT; k++) {
+                SCRATCH_V5_TRUNK_IN[pSumOff + k] = SCRATCH_V5_TRUNK_IN[pSumOff + k]! * inv3;
+            }
+        }
+    }
+
+    // 3. Threat Ship DeepSets: 7 -> 16 (SiLU) -> 12 (SiLU)
+    //    v5: maxPool + sumPool/2   |   v6: maxPool + attention softmax pool
+    const ta = useAttn ? weights.ta! : undefined;
+    const tab = useAttn ? (weights.tab ?? 0) : 0;
+    const tMaxOff = pSumOff + V5_PROJ_OUT;
+    const tSumOff = tMaxOff + V5_THR_OUT;
+    const tCountRaw = obs[V5_THR_COUNT_OFF]!;
+    const tCount = tCountRaw <= 0 ? 0 : (tCountRaw >= V5_MAX_THREATS ? V5_MAX_THREATS : (tCountRaw | 0));
+    if (tCount === 0) {
+        for (let k = 0; k < V5_THR_OUT; k++) {
+            SCRATCH_V5_TRUNK_IN[tMaxOff + k] = 0;
+            SCRATCH_V5_TRUNK_IN[tSumOff + k] = 0;
+        }
+    } else {
+        for (let k = 0; k < V5_THR_OUT; k++) {
+            SCRATCH_V5_TRUNK_IN[tMaxOff + k] = -Infinity;
+            SCRATCH_V5_TRUNK_IN[tSumOff + k] = 0;
+        }
+        let maxAL = -Infinity;
+        for (let n = 0; n < tCount; n++) {
+            const xOff = V5_THR_DATA_OFF + n * V5_THR_DIM;
+            for (let i = 0; i < V5_THR_H; i++) {
+                const wOff = i * V5_THR_DIM;
+                const s = tb1[i]!
+                    + t1[wOff]! * obs[xOff]!
+                    + t1[wOff + 1]! * obs[xOff + 1]!
+                    + t1[wOff + 2]! * obs[xOff + 2]!
+                    + t1[wOff + 3]! * obs[xOff + 3]!
+                    + t1[wOff + 4]! * obs[xOff + 4]!
+                    + t1[wOff + 5]! * obs[xOff + 5]!
+                    + t1[wOff + 6]! * obs[xOff + 6]!;
+                SCRATCH_V5_THR_H[i] = fastSiLU(s);
+            }
+            const eBase = n * V5_THR_OUT;
+            let aScore = tab;
+            for (let i = 0; i < V5_THR_OUT; i++) {
+                let s = tb2[i]!;
+                const wOff = i * V5_THR_H;
+                for (let j = 0; j < V5_THR_H; j += 4) {
+                    s += t2[wOff + j]! * SCRATCH_V5_THR_H[j]!
+                        + t2[wOff + j + 1]! * SCRATCH_V5_THR_H[j + 1]!
+                        + t2[wOff + j + 2]! * SCRATCH_V5_THR_H[j + 2]!
+                        + t2[wOff + j + 3]! * SCRATCH_V5_THR_H[j + 3]!;
+                }
+                const v = fastSiLU(s);
+                SCRATCH_V5_THR_OUT[i] = v;
+                if (v > SCRATCH_V5_TRUNK_IN[tMaxOff + i]!) {
+                    SCRATCH_V5_TRUNK_IN[tMaxOff + i] = v;
+                }
+                if (ta) {
+                    SCRATCH_V6_THR_EMB[eBase + i] = v;
+                    aScore += ta[i]! * v;
+                } else {
+                    SCRATCH_V5_TRUNK_IN[tSumOff + i] = SCRATCH_V5_TRUNK_IN[tSumOff + i]! + v;
+                }
+            }
+            if (ta) {
+                SCRATCH_V6_THR_LOGIT[n] = aScore;
+                if (aScore > maxAL) maxAL = aScore;
+            }
+        }
+        if (ta) {
+            let wSum = 0;
+            for (let n = 0; n < tCount; n++) {
+                const ew = Math.exp(SCRATCH_V6_THR_LOGIT[n]! - maxAL);
+                SCRATCH_V6_THR_LOGIT[n] = ew;
+                wSum += ew;
+            }
+            const invW = wSum > 1e-12 ? 1 / wSum : 1 / tCount;
+            for (let n = 0; n < tCount; n++) {
+                const wn = SCRATCH_V6_THR_LOGIT[n]! * invW;
+                const eBase = n * V5_THR_OUT;
+                for (let k = 0; k < V5_THR_OUT; k++) {
+                    SCRATCH_V5_TRUNK_IN[tSumOff + k] = SCRATCH_V5_TRUNK_IN[tSumOff + k]! + wn * SCRATCH_V6_THR_EMB[eBase + k]!;
+                }
+            }
+        } else {
+            for (let k = 0; k < V5_THR_OUT; k++) {
+                SCRATCH_V5_TRUNK_IN[tSumOff + k] = SCRATCH_V5_TRUNK_IN[tSumOff + k]! * 0.5;
+            }
+        }
+    }
+
+    // 4. Trunk Layer 1: h0 = SiLU(RMSNorm(W1 * z89 + b1))
+    const H = DOGFIGHT_RES_H;
+    for (let i = 0; i < H; i++) {
+        let s0 = b1[i]!;
+        let s1 = 0;
+        let s2 = 0;
+        let s3 = 0;
+        const off = i * V5_TRUNK_IN;
+        let j = 0;
+        for (; j <= V5_TRUNK_IN - 4; j += 4) {
+            s0 += w1[off + j]! * SCRATCH_V5_TRUNK_IN[j]!;
+            s1 += w1[off + j + 1]! * SCRATCH_V5_TRUNK_IN[j + 1]!;
+            s2 += w1[off + j + 2]! * SCRATCH_V5_TRUNK_IN[j + 2]!;
+            s3 += w1[off + j + 3]! * SCRATCH_V5_TRUNK_IN[j + 3]!;
+        }
+        let sum = s0 + s1 + s2 + s3;
+        for (; j < V5_TRUNK_IN; j++) {
+            sum += w1[off + j]! * SCRATCH_V5_TRUNK_IN[j]!;
+        }
+        SCRATCH_H1[i] = sum;
+    }
+    rmsNormSiLUInPlace(SCRATCH_H1, H);
+
+    // 5. 16-unit Recurrent GRU Cell (standard PyTorch GRUCell [r, z, n] layout)
+    const hIn = gruHidden ?? SCRATCH_GRU_ZERO;
+    const hOut = gruHidden ?? SCRATCH_GRU_ZERO;
+    const G = DOGFIGHT_GRU_H;
+    const G3 = 3 * G;
+    for (let i = 0; i < G3; i++) {
+        let s0 = bGi[i]!;
+        let s1 = 0;
+        let s2 = 0;
+        let s3 = 0;
+        const off = i * H;
+        for (let j = 0; j < H; j += 4) {
+            s0 += wGi[off + j]! * SCRATCH_H1[j]!;
+            s1 += wGi[off + j + 1]! * SCRATCH_H1[j + 1]!;
+            s2 += wGi[off + j + 2]! * SCRATCH_H1[j + 2]!;
+            s3 += wGi[off + j + 3]! * SCRATCH_H1[j + 3]!;
+        }
+        SCRATCH_GRU_I[i] = s0 + s1 + s2 + s3;
+    }
+    for (let i = 0; i < G3; i++) {
+        let s = bGh[i]!;
+        const off = i * G;
+        for (let j = 0; j < G; j++) {
+            s += wGh[off + j]! * hIn[j]!;
+        }
+        SCRATCH_GRU_H[i] = s;
+    }
+    for (let k = 0; k < G; k++) {
+        const r = fastSigmoid(SCRATCH_GRU_I[k]! + SCRATCH_GRU_H[k]!);
+        const z = fastSigmoid(SCRATCH_GRU_I[G + k]! + SCRATCH_GRU_H[G + k]!);
+        const n = Math.tanh(SCRATCH_GRU_I[2 * G + k]! + r * SCRATCH_GRU_H[2 * G + k]!);
+        hOut[k] = (1 - z) * n + z * hIn[k]!;
+    }
+
+    // 6. Residual Block 1: h1 = h0 + SiLU(RMSNorm(W2 * h0 + b2))
+    for (let i = 0; i < H; i++) {
+        let s0 = b2[i]!;
+        let s1 = 0;
+        let s2 = 0;
+        let s3 = 0;
+        const off = i * H;
+        for (let j = 0; j < H; j += 4) {
+            s0 += w2[off + j]! * SCRATCH_H1[j]!;
+            s1 += w2[off + j + 1]! * SCRATCH_H1[j + 1]!;
+            s2 += w2[off + j + 2]! * SCRATCH_H1[j + 2]!;
+            s3 += w2[off + j + 3]! * SCRATCH_H1[j + 3]!;
+        }
+        SCRATCH_TMP[i] = s0 + s1 + s2 + s3;
+    }
+    rmsNormSiLUInPlace(SCRATCH_TMP, H);
+    for (let i = 0; i < H; i++) {
+        SCRATCH_H2[i] = SCRATCH_H1[i]! + SCRATCH_TMP[i]!;
+    }
+
+    // 7. Residual Block 2: h2 = h1 + SiLU(RMSNorm(W3 * h1 + Wg * h_next + b3))
+    for (let i = 0; i < H; i++) {
+        let s0 = b3[i]!;
+        let s1 = 0;
+        let s2 = 0;
+        let s3 = 0;
+        const off = i * H;
+        for (let j = 0; j < H; j += 4) {
+            s0 += w3[off + j]! * SCRATCH_H2[j]!;
+            s1 += w3[off + j + 1]! * SCRATCH_H2[j + 1]!;
+            s2 += w3[off + j + 2]! * SCRATCH_H2[j + 2]!;
+            s3 += w3[off + j + 3]! * SCRATCH_H2[j + 3]!;
+        }
+        let sum = s0 + s1 + s2 + s3;
+        const goff = i * G;
+        for (let j = 0; j < G; j++) {
+            sum += wG[goff + j]! * hOut[j]!;
+        }
+        SCRATCH_TMP[i] = sum;
+    }
+    rmsNormSiLUInPlace(SCRATCH_TMP, H);
+    for (let i = 0; i < H; i++) {
+        SCRATCH_H2[i] = SCRATCH_H2[i]! + SCRATCH_TMP[i]!;
+    }
+
+    // 8. Output head + direct core(41)->logit linear skip
+    for (let i = 0; i < DOGFIGHT_ACT_DIM; i++) {
+        let s0 = b4[i]!;
+        let s1 = 0;
+        let s2 = 0;
+        let s3 = 0;
+        const offH = i * H;
+        for (let j = 0; j < H; j += 4) {
+            s0 += w4[offH + j]! * SCRATCH_H2[j]!;
+            s1 += w4[offH + j + 1]! * SCRATCH_H2[j + 1]!;
+            s2 += w4[offH + j + 2]! * SCRATCH_H2[j + 2]!;
+            s3 += w4[offH + j + 3]! * SCRATCH_H2[j + 3]!;
+        }
+        let sum = s0 + s1 + s2 + s3;
+        const offX = i * V5_CORE_DIM;
+        let j = 0;
+        for (; j <= V5_CORE_DIM - 4; j += 4) {
+            sum += wSkip[offX + j]! * obs[j]!
+                + wSkip[offX + j + 1]! * obs[j + 1]!
+                + wSkip[offX + j + 2]! * obs[j + 2]!
+                + wSkip[offX + j + 3]! * obs[j + 3]!;
+        }
+        for (; j < V5_CORE_DIM; j++) {
+            sum += wSkip[offX + j]! * obs[j]!;
+        }
+        outActions[i] = i === 0 ? Math.tanh(sum) : fastSigmoid(sum);
+    }
+    return true;
+}
+
+/**
+ * Zero-allocation pure-JS `Float32Array` forward pass for Brain 1 v7 (`dual_attn_gru28_v7`).
+ * Dual-head sharpened projectile attention + threat attention + 28-unit GRU + 1xRes + LinearSkip.
+ */
+export function evalDogfightV7Policy(
+    obs: Float32Array,
+    outActions: Float32Array,
+    weights: DogfightMlpRuntime,
+    gruHidden?: Float32Array,
+): boolean {
+    const p1 = weights.p1!, pb1 = weights.pb1!, p2 = weights.p2!, pb2 = weights.pb2!;
+    const pa = weights.pa!, pab = weights.pabVec!;
+    const t1 = weights.t1!, tb1 = weights.tb1!, t2 = weights.t2!, tb2 = weights.tb2!;
+    const ta = weights.ta!, tab = weights.tab ?? 0;
+    const { w1, b1, w2, b2, w3, b3 } = weights;
+    const wSkip = weights.wSkip!, wGi = weights.wGi!, bGi = weights.bGi!;
+    const wGh = weights.wGh!, bGh = weights.bGh!, wG = weights.wG!;
+
+    for (let i = 0; i < V5_CORE_DIM; i++) SCRATCH_V5_TRUNK_IN[i] = obs[i]!;
+
+    // Projectile Dual-Head Attention-DeepSets: p_max(12) + p_attn0(12) + p_attn1(12)
+    const pMaxOff = V5_CORE_DIM;
+    const pA0Off = pMaxOff + V7_PROJ_OUT;
+    const pA1Off = pA0Off + V7_PROJ_OUT;
+    const pCntRaw = obs[V5_PROJ_COUNT_OFF]!;
+    const pCnt = pCntRaw <= 0 ? 0 : (pCntRaw >= V5_MAX_PROJS ? V5_MAX_PROJS : (pCntRaw | 0));
+    if (pCnt === 0) {
+        for (let k = 0; k < 3 * V7_PROJ_OUT; k++) SCRATCH_V5_TRUNK_IN[pMaxOff + k] = 0;
+    } else {
+        for (let k = 0; k < V7_PROJ_OUT; k++) {
+            SCRATCH_V5_TRUNK_IN[pMaxOff + k] = -1e9;
+            SCRATCH_V5_TRUNK_IN[pA0Off + k] = 0;
+            SCRATCH_V5_TRUNK_IN[pA1Off + k] = 0;
+        }
+        let max0 = -1e9, max1 = -1e9;
+        for (let n = 0; n < pCnt; n++) {
+            const pBase = V5_PROJ_DATA_OFF + n * V5_PROJ_DIM;
+            for (let i = 0; i < V7_PROJ_H; i++) {
+                let s = pb1[i]!;
+                const off = i * V5_PROJ_DIM;
+                for (let j = 0; j < V5_PROJ_DIM; j++) s += p1[off + j]! * obs[pBase + j]!;
+                SCRATCH_V5_PROJ_H[i] = fastSiLU(s);
+            }
+            let a0 = pab[0]!, a1 = pab[1]!;
+            const eBase = n * V7_PROJ_OUT;
+            for (let i = 0; i < V7_PROJ_OUT; i++) {
+                let s = pb2[i]!;
+                const off = i * V7_PROJ_H;
+                for (let j = 0; j < V7_PROJ_H; j++) s += p2[off + j]! * SCRATCH_V5_PROJ_H[j]!;
+                const v = fastSiLU(s);
+                SCRATCH_V6_PROJ_EMB[eBase + i] = v;
+                if (v > SCRATCH_V5_TRUNK_IN[pMaxOff + i]!) SCRATCH_V5_TRUNK_IN[pMaxOff + i] = v;
+                a0 += pa[i]! * v;
+                a1 += pa[V7_PROJ_OUT + i]! * v;
+            }
+            SCRATCH_V6_PROJ_LOGIT[n] = a0;
+            SCRATCH_V7_PROJ_LOGIT1[n] = a1;
+            if (a0 > max0) max0 = a0;
+            if (a1 > max1) max1 = a1;
+        }
+        let wS0 = 0, wS1 = 0;
+        for (let n = 0; n < pCnt; n++) {
+            const e0 = Math.exp(SCRATCH_V6_PROJ_LOGIT[n]! - max0);
+            const e1 = Math.exp(SCRATCH_V7_PROJ_LOGIT1[n]! - max1);
+            SCRATCH_V6_PROJ_LOGIT[n] = e0;
+            SCRATCH_V7_PROJ_LOGIT1[n] = e1;
+            wS0 += e0;
+            wS1 += e1;
+        }
+        const inv0 = wS0 > 1e-12 ? 1 / wS0 : 1 / pCnt;
+        const inv1 = wS1 > 1e-12 ? 1 / wS1 : 1 / pCnt;
+        for (let n = 0; n < pCnt; n++) {
+            const w0 = SCRATCH_V6_PROJ_LOGIT[n]! * inv0;
+            const w1 = SCRATCH_V7_PROJ_LOGIT1[n]! * inv1;
+            const eBase = n * V7_PROJ_OUT;
+            for (let k = 0; k < V7_PROJ_OUT; k++) {
+                const ev = SCRATCH_V6_PROJ_EMB[eBase + k]!;
+                SCRATCH_V5_TRUNK_IN[pA0Off + k] = SCRATCH_V5_TRUNK_IN[pA0Off + k]! + w0 * ev;
+                SCRATCH_V5_TRUNK_IN[pA1Off + k] = SCRATCH_V5_TRUNK_IN[pA1Off + k]! + w1 * ev;
+            }
+        }
+    }
+
+    // Threat Attention-DeepSets: t_max(12) + t_attn(12)
+    const tMaxOff = pA1Off + V7_PROJ_OUT;
+    const tAOff = tMaxOff + V7_THR_OUT;
+    const tCntRaw = obs[V5_THR_COUNT_OFF]!;
+    const tCnt = tCntRaw <= 0 ? 0 : (tCntRaw >= V5_MAX_THREATS ? V5_MAX_THREATS : (tCntRaw | 0));
+    if (tCnt === 0) {
+        for (let k = 0; k < 2 * V7_THR_OUT; k++) SCRATCH_V5_TRUNK_IN[tMaxOff + k] = 0;
+    } else {
+        for (let k = 0; k < V7_THR_OUT; k++) {
+            SCRATCH_V5_TRUNK_IN[tMaxOff + k] = -1e9;
+            SCRATCH_V5_TRUNK_IN[tAOff + k] = 0;
+        }
+        let maxT = -1e9;
+        for (let n = 0; n < tCnt; n++) {
+            const tBase = V5_THR_DATA_OFF + n * V5_THR_DIM;
+            for (let i = 0; i < V7_THR_H; i++) {
+                let s = tb1[i]!;
+                const off = i * V5_THR_DIM;
+                for (let j = 0; j < V5_THR_DIM; j++) s += t1[off + j]! * obs[tBase + j]!;
+                SCRATCH_V5_THR_H[i] = fastSiLU(s);
+            }
+            let aScore = tab;
+            const eBase = n * V7_THR_OUT;
+            for (let i = 0; i < V7_THR_OUT; i++) {
+                let s = tb2[i]!;
+                const off = i * V7_THR_H;
+                for (let j = 0; j < V7_THR_H; j++) s += t2[off + j]! * SCRATCH_V5_THR_H[j]!;
+                const v = fastSiLU(s);
+                SCRATCH_V6_THR_EMB[eBase + i] = v;
+                if (v > SCRATCH_V5_TRUNK_IN[tMaxOff + i]!) SCRATCH_V5_TRUNK_IN[tMaxOff + i] = v;
+                aScore += ta[i]! * v;
+            }
+            SCRATCH_V6_THR_LOGIT[n] = aScore;
+            if (aScore > maxT) maxT = aScore;
+        }
+        let wST = 0;
+        for (let n = 0; n < tCnt; n++) {
+            const ew = Math.exp(SCRATCH_V6_THR_LOGIT[n]! - maxT);
+            SCRATCH_V6_THR_LOGIT[n] = ew;
+            wST += ew;
+        }
+        const invT = wST > 1e-12 ? 1 / wST : 1 / tCnt;
+        for (let n = 0; n < tCnt; n++) {
+            const wt = SCRATCH_V6_THR_LOGIT[n]! * invT;
+            const eBase = n * V7_THR_OUT;
+            for (let k = 0; k < V7_THR_OUT; k++) {
+                SCRATCH_V5_TRUNK_IN[tAOff + k] = SCRATCH_V5_TRUNK_IN[tAOff + k]! + wt * SCRATCH_V6_THR_EMB[eBase + k]!;
+            }
+        }
+    }
+
+    // Trunk layer 1 (101 -> 56, RMSNorm + SiLU)
+    const H = V7_RES_H;
+    for (let i = 0; i < H; i++) {
+        let s0 = b1[i]!, s1 = 0, s2 = 0, s3 = 0;
+        const off = i * V7_TRUNK_IN;
+        let j = 0;
+        for (; j <= V7_TRUNK_IN - 4; j += 4) {
+            s0 += w1[off + j]! * SCRATCH_V5_TRUNK_IN[j]!;
+            s1 += w1[off + j + 1]! * SCRATCH_V5_TRUNK_IN[j + 1]!;
+            s2 += w1[off + j + 2]! * SCRATCH_V5_TRUNK_IN[j + 2]!;
+            s3 += w1[off + j + 3]! * SCRATCH_V5_TRUNK_IN[j + 3]!;
+        }
+        let sum = s0 + s1 + s2 + s3;
+        for (; j < V7_TRUNK_IN; j++) sum += w1[off + j]! * SCRATCH_V5_TRUNK_IN[j]!;
+        SCRATCH_H1[i] = sum;
+    }
+    rmsNormSiLUInPlace(SCRATCH_H1, H);
+
+    // 28-unit GRU Cell
+    const hIn = gruHidden ?? SCRATCH_GRU_ZERO;
+    const hOut = gruHidden ?? SCRATCH_GRU_ZERO;
+    const G = V7_GRU_H;
+    const G3 = 3 * G;
+    for (let i = 0; i < G3; i++) {
+        let s0 = bGi[i]!, s1 = 0, s2 = 0, s3 = 0;
+        const off = i * H;
+        for (let j = 0; j < H; j += 4) {
+            s0 += wGi[off + j]! * SCRATCH_H1[j]!;
+            s1 += wGi[off + j + 1]! * SCRATCH_H1[j + 1]!;
+            s2 += wGi[off + j + 2]! * SCRATCH_H1[j + 2]!;
+            s3 += wGi[off + j + 3]! * SCRATCH_H1[j + 3]!;
+        }
+        SCRATCH_GRU_I[i] = s0 + s1 + s2 + s3;
+    }
+    for (let i = 0; i < G3; i++) {
+        let s = bGh[i]!;
+        const off = i * G;
+        for (let j = 0; j < G; j++) s += wGh[off + j]! * hIn[j]!;
+        SCRATCH_GRU_H[i] = s;
+    }
+    for (let k = 0; k < G; k++) {
+        const r = fastSigmoid(SCRATCH_GRU_I[k]! + SCRATCH_GRU_H[k]!);
+        const z = fastSigmoid(SCRATCH_GRU_I[G + k]! + SCRATCH_GRU_H[G + k]!);
+        const n = Math.tanh(SCRATCH_GRU_I[2 * G + k]! + r * SCRATCH_GRU_H[2 * G + k]!);
+        hOut[k] = (1 - z) * n + z * hIn[k]!;
+    }
+
+    // Unified post-GRU Residual Block: h1 = h0 + SiLU(RMSNorm(W2*h0 + Wg*h_next + b2))
+    for (let i = 0; i < H; i++) {
+        let s0 = b2[i]!, s1 = 0, s2 = 0, s3 = 0;
+        const off = i * H;
+        for (let j = 0; j < H; j += 4) {
+            s0 += w2[off + j]! * SCRATCH_H1[j]!;
+            s1 += w2[off + j + 1]! * SCRATCH_H1[j + 1]!;
+            s2 += w2[off + j + 2]! * SCRATCH_H1[j + 2]!;
+            s3 += w2[off + j + 3]! * SCRATCH_H1[j + 3]!;
+        }
+        let sum = s0 + s1 + s2 + s3;
+        const goff = i * G;
+        for (let j = 0; j < G; j++) sum += wG[goff + j]! * hOut[j]!;
+        SCRATCH_TMP[i] = sum;
+    }
+    rmsNormSiLUInPlace(SCRATCH_TMP, H);
+    for (let i = 0; i < H; i++) SCRATCH_H2[i] = SCRATCH_H1[i]! + SCRATCH_TMP[i]!;
+
+    // Output head + direct core(41)->logit linear skip
+    for (let i = 0; i < DOGFIGHT_ACT_DIM; i++) {
+        let s0 = b3[i]!, s1 = 0, s2 = 0, s3 = 0;
+        const offH = i * H;
+        for (let j = 0; j < H; j += 4) {
+            s0 += w3[offH + j]! * SCRATCH_H2[j]!;
+            s1 += w3[offH + j + 1]! * SCRATCH_H2[j + 1]!;
+            s2 += w3[offH + j + 2]! * SCRATCH_H2[j + 2]!;
+            s3 += w3[offH + j + 3]! * SCRATCH_H2[j + 3]!;
+        }
+        let sum = s0 + s1 + s2 + s3;
+        const offX = i * V5_CORE_DIM;
+        let j = 0;
+        for (; j <= V5_CORE_DIM - 4; j += 4) {
+            sum += wSkip[offX + j]! * obs[j]!
+                + wSkip[offX + j + 1]! * obs[j + 1]!
+                + wSkip[offX + j + 2]! * obs[j + 2]!
+                + wSkip[offX + j + 3]! * obs[j + 3]!;
+        }
+        for (; j < V5_CORE_DIM; j++) sum += wSkip[offX + j]! * obs[j]!;
+        outActions[i] = i === 0 ? Math.tanh(sum) : fastSigmoid(sum);
+    }
+    return true;
+}
+
+/**
+ * Zero-allocation pure-JS `Float32Array` forward pass (supports v7 DualAttn+GRU28, v6 Attn+GRU, v5 DeepSets+GRU, v4 ResNet+GRU, v3 ResNet, and v2 MLP).
  */
 export function evalDogfightPolicy(
     obs: Float32Array,
     outActions: Float32Array,
     weights: DogfightMlpRuntime | undefined = activeWeights,
+    gruHidden?: Float32Array,
 ): boolean {
     if (!weights) return false;
-    const { w1, b1, w2, b2, w3, b3 } = weights;
+    if (weights.arch === 'dual_attn_gru28_v7') {
+        return evalDogfightV7Policy(obs, outActions, weights, gruHidden);
+    }
+    if (weights.arch === 'deepsets_gru_v5' || weights.arch === 'attn_gru_v6') {
+        return evalDogfightV5Policy(obs, outActions, weights, gruHidden);
+    }
+    if (weights.arch === 'res_silu_rmsnorm' || weights.arch === 'res_gru_silu') {
+        const { w1, b1, w2, b2, w3, b3, w4, b4, wSkip } = weights;
+        const H = DOGFIGHT_RES_H;
+        const D = DOGFIGHT_OBS_DIM;
 
-    for (let i = 0; i < DOGFIGHT_HIDDEN1; i++) {
+        // Layer 1: h0 = SiLU(RMSNorm(W1 * obs + b1))
+        for (let i = 0; i < H; i++) {
+            let s0 = b1[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const off = i * D;
+            for (let j = 0; j < D; j += 4) {
+                s0 += w1[off + j]! * obs[j]!;
+                s1 += w1[off + j + 1]! * obs[j + 1]!;
+                s2 += w1[off + j + 2]! * obs[j + 2]!;
+                s3 += w1[off + j + 3]! * obs[j + 3]!;
+            }
+            SCRATCH_H1[i] = s0 + s1 + s2 + s3;
+        }
+        rmsNormSiLUInPlace(SCRATCH_H1, H);
+
+        // Optional v4 16-unit Recurrent GRU Cell (standard PyTorch GRUCell [r, z, n] layout)
+        const useGru = weights.arch === 'res_gru_silu';
+        let hState: Float32Array = SCRATCH_GRU_ZERO;
+        if (useGru) {
+            hState = gruHidden ?? SCRATCH_GRU_ZERO;
+            const G = DOGFIGHT_GRU_H;
+            const G3 = 3 * G;
+            const wGi = weights.wGi!;
+            const bGi = weights.bGi!;
+            const wGh = weights.wGh!;
+            const bGh = weights.bGh!;
+            for (let i = 0; i < G3; i++) {
+                let s0 = bGi[i]!;
+                let s1 = 0;
+                let s2 = 0;
+                let s3 = 0;
+                const off = i * H;
+                for (let j = 0; j < H; j += 4) {
+                    s0 += wGi[off + j]! * SCRATCH_H1[j]!;
+                    s1 += wGi[off + j + 1]! * SCRATCH_H1[j + 1]!;
+                    s2 += wGi[off + j + 2]! * SCRATCH_H1[j + 2]!;
+                    s3 += wGi[off + j + 3]! * SCRATCH_H1[j + 3]!;
+                }
+                SCRATCH_GRU_I[i] = s0 + s1 + s2 + s3;
+            }
+            for (let i = 0; i < G3; i++) {
+                let s = bGh[i]!;
+                const off = i * G;
+                for (let j = 0; j < G; j++) {
+                    s += wGh[off + j]! * hState[j]!;
+                }
+                SCRATCH_GRU_H[i] = s;
+            }
+            const outState = gruHidden ?? SCRATCH_GRU_ZERO;
+            for (let k = 0; k < G; k++) {
+                const r = fastSigmoid(SCRATCH_GRU_I[k]! + SCRATCH_GRU_H[k]!);
+                const z = fastSigmoid(SCRATCH_GRU_I[G + k]! + SCRATCH_GRU_H[G + k]!);
+                const n = Math.tanh(SCRATCH_GRU_I[2 * G + k]! + r * SCRATCH_GRU_H[2 * G + k]!);
+                outState[k] = (1 - z) * n + z * hState[k]!;
+            }
+            hState = outState;
+        }
+
+        // Residual Block 1: h1 = h0 + SiLU(RMSNorm(W2 * h0 + b2))
+        for (let i = 0; i < H; i++) {
+            let s0 = b2[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const off = i * H;
+            for (let j = 0; j < H; j += 4) {
+                s0 += w2[off + j]! * SCRATCH_H1[j]!;
+                s1 += w2[off + j + 1]! * SCRATCH_H1[j + 1]!;
+                s2 += w2[off + j + 2]! * SCRATCH_H1[j + 2]!;
+                s3 += w2[off + j + 3]! * SCRATCH_H1[j + 3]!;
+            }
+            SCRATCH_TMP[i] = s0 + s1 + s2 + s3;
+        }
+        rmsNormSiLUInPlace(SCRATCH_TMP, H);
+        for (let i = 0; i < H; i++) {
+            SCRATCH_H2[i] = SCRATCH_H1[i]! + SCRATCH_TMP[i]!;
+        }
+
+        // Residual Block 2: h2 = h1 + SiLU(RMSNorm(W3 * h1 (+ Wg * h_next) + b3))
+        const wG = useGru ? weights.wG! : undefined;
+        for (let i = 0; i < H; i++) {
+            let s0 = b3[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const off = i * H;
+            for (let j = 0; j < H; j += 4) {
+                s0 += w3[off + j]! * SCRATCH_H2[j]!;
+                s1 += w3[off + j + 1]! * SCRATCH_H2[j + 1]!;
+                s2 += w3[off + j + 2]! * SCRATCH_H2[j + 2]!;
+                s3 += w3[off + j + 3]! * SCRATCH_H2[j + 3]!;
+            }
+            let sum = s0 + s1 + s2 + s3;
+            if (wG) {
+                const goff = i * DOGFIGHT_GRU_H;
+                for (let j = 0; j < DOGFIGHT_GRU_H; j++) {
+                    sum += wG[goff + j]! * hState[j]!;
+                }
+            }
+            SCRATCH_TMP[i] = sum;
+        }
+        rmsNormSiLUInPlace(SCRATCH_TMP, H);
+        for (let i = 0; i < H; i++) {
+            SCRATCH_H2[i] = SCRATCH_H2[i]! + SCRATCH_TMP[i]!;
+        }
+
+        // Output head + direct input->logit linear skip: z = W4 * h2 + Wskip * obs + b4
+        const wOut = w4!;
+        const bOut = b4!;
+        const wSk = wSkip!;
+        for (let i = 0; i < DOGFIGHT_ACT_DIM; i++) {
+            let s0 = bOut[i]!;
+            let s1 = 0;
+            let s2 = 0;
+            let s3 = 0;
+            const offH = i * H;
+            for (let j = 0; j < H; j += 4) {
+                s0 += wOut[offH + j]! * SCRATCH_H2[j]!;
+                s1 += wOut[offH + j + 1]! * SCRATCH_H2[j + 1]!;
+                s2 += wOut[offH + j + 2]! * SCRATCH_H2[j + 2]!;
+                s3 += wOut[offH + j + 3]! * SCRATCH_H2[j + 3]!;
+            }
+            const offX = i * D;
+            for (let j = 0; j < D; j += 4) {
+                s0 += wSk[offX + j]! * obs[j]!;
+                s1 += wSk[offX + j + 1]! * obs[j + 1]!;
+                s2 += wSk[offX + j + 2]! * obs[j + 2]!;
+                s3 += wSk[offX + j + 3]! * obs[j + 3]!;
+            }
+            const sum = s0 + s1 + s2 + s3;
+            outActions[i] = i === 0 ? Math.tanh(sum) : fastSigmoid(sum);
+        }
+        return true;
+    }
+
+    // Legacy v2 2-layer tanh MLP (54 -> 80 -> 48 -> 6)
+    const { w1, b1, w2, b2, w3, b3 } = weights;
+    for (let i = 0; i < DOGFIGHT_V2_H1; i++) {
         let s0 = b1[i]!;
         let s1 = 0;
         let s2 = 0;
         let s3 = 0;
-        const off = i * DOGFIGHT_OBS_DIM;
+        const off = i * DOGFIGHT_V2_OBS_DIM;
         let j = 0;
-        for (; j <= DOGFIGHT_OBS_DIM - 4; j += 4) {
+        for (; j <= DOGFIGHT_V2_OBS_DIM - 4; j += 4) {
             s0 += w1[off + j]! * obs[j]!;
             s1 += w1[off + j + 1]! * obs[j + 1]!;
             s2 += w1[off + j + 2]! * obs[j + 2]!;
             s3 += w1[off + j + 3]! * obs[j + 3]!;
         }
         let sum = s0 + s1 + s2 + s3;
-        for (; j < DOGFIGHT_OBS_DIM; j++) {
+        for (; j < DOGFIGHT_V2_OBS_DIM; j++) {
             sum += w1[off + j]! * obs[j]!;
         }
         SCRATCH_H1[i] = Math.tanh(sum);
     }
 
-    for (let i = 0; i < DOGFIGHT_HIDDEN2; i++) {
+    for (let i = 0; i < DOGFIGHT_V2_H2; i++) {
         let s0 = b2[i]!;
         let s1 = 0;
         let s2 = 0;
         let s3 = 0;
-        const off = i * DOGFIGHT_HIDDEN1;
-        for (let j = 0; j < DOGFIGHT_HIDDEN1; j += 4) {
+        const off = i * DOGFIGHT_V2_H1;
+        for (let j = 0; j < DOGFIGHT_V2_H1; j += 4) {
             s0 += w2[off + j]! * SCRATCH_H1[j]!;
             s1 += w2[off + j + 1]! * SCRATCH_H1[j + 1]!;
             s2 += w2[off + j + 2]! * SCRATCH_H1[j + 2]!;
@@ -206,8 +1324,8 @@ export function evalDogfightPolicy(
         let s1 = 0;
         let s2 = 0;
         let s3 = 0;
-        const off = i * DOGFIGHT_HIDDEN2;
-        for (let j = 0; j < DOGFIGHT_HIDDEN2; j += 4) {
+        const off = i * DOGFIGHT_V2_H2;
+        for (let j = 0; j < DOGFIGHT_V2_H2; j += 4) {
             s0 += w3[off + j]! * SCRATCH_H2[j]!;
             s1 += w3[off + j + 1]! * SCRATCH_H2[j + 1]!;
             s2 += w3[off + j + 2]! * SCRATCH_H2[j + 2]!;
@@ -229,6 +1347,11 @@ export interface DogfightThreatSnapshot {
     armorRatio: number;
     hpRatio: number;
     combatRating: number;
+    /** Optional v3 temporal derivatives (computed zero-GC from previous tick in cache). */
+    ax?: number;
+    ay?: number;
+    turnRateRadPerSec?: number;
+    estWeaponRange?: number;
 }
 
 export interface ShipWeaponCapabilities {
@@ -249,10 +1372,6 @@ export const SCRATCH_WEAPON_CAPS: ShipWeaponCapabilities = {
     secAmmoRatio: 0,
 };
 
-/**
- * Extracts normalized weapon capability flags & ballistics directly from a ship's
- * live `WeaponsState` + `GameDataInterface` (zero heap allocations).
- */
 export function extractShipWeaponCapabilities(
     weapons: WeaponsState | undefined,
     gameData: GameDataInterface,
@@ -300,7 +1419,7 @@ export function extractShipWeaponCapabilities(
                 else hasForwardGun = 1;
                 if (r > primRange) {
                     primRange = r;
-                    primSpeed = 1_200; // instant-hit beam
+                    primSpeed = 1_200;
                 }
             } else if (wData.type === 'ProjectileWeaponData') {
                 const spd = wData.physics?.speed || wData.shotSpeed || 820;
@@ -358,9 +1477,6 @@ export interface DogfightObsInput {
     projX2: number; projY2: number; projVx2: number; projVy2: number; projUrg2: number;
 }
 
-/**
- * First-order intercept lead vector in ego coordinates (`+x` right, `+y` forward).
- */
 function computeLeadEgoDir(
     relX: number,
     relY: number,
@@ -401,7 +1517,52 @@ function computeLeadEgoDir(
 }
 
 /**
- * Builds the 54-float ego-centric observation vector in the ship's own nose frame.
+ * Updates per-entity temporal target derivatives (ego-free world ax, ay, turnRate)
+ * cleanly in-place with zero heap allocations.
+ */
+export function updateDogfightTemporalCache(
+    cache: CachedDogfightActionState,
+    targetUuid: string,
+    tgtVx: number,
+    tgtVy: number,
+    tgtRot: number,
+    nowMs: number,
+    outSnap: DogfightThreatSnapshot,
+): void {
+    const dtSec = (nowMs - cache.prevTgtTimeMs) * 0.001;
+    if (cache.prevTgtUuid === targetUuid && dtSec >= 0.025 && dtSec <= 0.35) {
+        const invDt = 1 / dtSec;
+        const rawAx = clamp((tgtVx - cache.prevTgtVx) * invDt, -400, 400);
+        const rawAy = clamp((tgtVy - cache.prevTgtVy) * invDt, -400, 400);
+        let dAng = tgtRot - cache.prevTgtRot;
+        while (dAng > Math.PI) dAng -= Math.PI * 2;
+        while (dAng < -Math.PI) dAng += Math.PI * 2;
+        const rawTurn = clamp(dAng * invDt, -5, 5);
+        // Smooth EMA (alpha = 0.5) filters 20 Hz quantization jitter
+        cache.emaTgtAx = cache.emaTgtAx * 0.5 + rawAx * 0.5;
+        cache.emaTgtAy = cache.emaTgtAy * 0.5 + rawAy * 0.5;
+        cache.emaTgtTurn = cache.emaTgtTurn * 0.5 + rawTurn * 0.5;
+    } else {
+        cache.emaTgtAx = 0;
+        cache.emaTgtAy = 0;
+        cache.emaTgtTurn = 0;
+        if (cache.prevTgtUuid !== targetUuid || dtSec > 0.65) {
+            cache.gruHidden.fill(0);
+        }
+    }
+    cache.prevTgtUuid = targetUuid;
+    cache.prevTgtVx = tgtVx;
+    cache.prevTgtVy = tgtVy;
+    cache.prevTgtRot = tgtRot;
+    cache.prevTgtTimeMs = nowMs;
+
+    outSnap.ax = cache.emaTgtAx;
+    outSnap.ay = cache.emaTgtAy;
+    outSnap.turnRateRadPerSec = cache.emaTgtTurn;
+}
+
+/**
+ * Builds the 68-float ego-centric + temporal observation vector in the ship's nose frame.
  * NovaJS angle convention: `theta = 0` points North `(0, -1)`.
  *   forward = `(sin(theta), -cos(theta))` -> `+y_ego`
  *   right   = `(cos(theta),  sin(theta))` -> `+x_ego`
@@ -447,6 +1608,8 @@ export function buildDogfightObservation(
     const relX = dx * cosT + dy * sinT;
     const relY = dx * sinT - dy * cosT;
     const invDist = dist > 1e-4 ? 1 / dist : 0;
+    const dirX = dist > 1e-4 ? clamp(relX * invDist, -1, 1) : 0;
+    const dirY = dist > 1e-4 ? clamp(relY * invDist, -1, 1) : 1;
     const dvx = tgt.vx - input.selfVx;
     const dvy = tgt.vy - input.selfVy;
     const relVx = dvx * cosT + dvy * sinT;
@@ -464,8 +1627,8 @@ export function buildDogfightObservation(
     const oppRating = Math.max(1, tgt.combatRating);
     const relRating = clamp(Math.log2(selfRating / oppRating) * 0.5, -1, 1);
 
-    outObs[16] = dist > 1e-4 ? clamp(relX * invDist, -1, 1) : 0;
-    outObs[17] = dist > 1e-4 ? clamp(relY * invDist, -1, 1) : 1;
+    outObs[16] = dirX;
+    outObs[17] = dirY;
     outObs[18] = clamp(dist / 1_200, 0, 1.5);
     outObs[19] = clamp(relVx / 400, -1, 1);
     outObs[20] = clamp(relVy / 400, -1, 1);
@@ -508,43 +1671,61 @@ export function buildDogfightObservation(
         outObs[31] = 0; outObs[32] = 0; outObs[33] = 0;
     }
 
-    // 5. Top 3 closest incoming hostile projectiles by TCA (34..48 = 3 x 5)
+    // 5. Top 3 closest incoming hostile projectiles (34..48) + exact signed lateral miss & TTI (60..65)
     const writeProj = (slot: number, px: number, py: number, pvx: number, pvy: number, urg: number) => {
         const base = 34 + slot * 5;
         const pdx = wrappedDelta(input.selfX, px);
         const pdy = wrappedDelta(input.selfY, py);
         const pdvx = pvx - input.selfVx;
         const pdvy = pvy - input.selfVy;
-        outObs[base] = clamp((pdx * cosT + pdy * sinT) / 500, -1, 1);
-        outObs[base + 1] = clamp((pdx * sinT - pdy * cosT) / 500, -1, 1);
-        outObs[base + 2] = clamp((pdvx * cosT + pdvy * sinT) / 800, -1, 1);
-        outObs[base + 3] = clamp((pdvx * sinT - pdvy * cosT) / 800, -1, 1);
+        const ex = pdx * cosT + pdy * sinT;
+        const ey = pdx * sinT - pdy * cosT;
+        const evx = pdvx * cosT + pdvy * sinT;
+        const evy = pdvx * sinT - pdvy * cosT;
+        outObs[base] = clamp(ex / 500, -1, 1);
+        outObs[base + 1] = clamp(ey / 500, -1, 1);
+        outObs[base + 2] = clamp(evx / 800, -1, 1);
+        outObs[base + 3] = clamp(evy / 800, -1, 1);
         outObs[base + 4] = clamp(urg, 0, 1);
+
+        if (outObs.length >= DOGFIGHT_OBS_DIM) {
+            const vSq = evx * evx + evy * evy;
+            const tca = vSq > 1e-3 ? clamp(-(ex * evx + ey * evy) / vSq, 0, 1.5) : 1.5;
+            const missX = ex + evx * tca;
+            const mBase = 60 + slot * 2;
+            outObs[mBase] = clamp(missX / 120, -1, 1);
+            outObs[mBase + 1] = clamp(1 - tca / 1.5, 0, 1);
+        }
     };
 
     if (input.projCount >= 1) {
         writeProj(0, input.projX0, input.projY0, input.projVx0, input.projVy0, input.projUrg0);
     } else {
         outObs[34] = 0; outObs[35] = 0; outObs[36] = 0; outObs[37] = 0; outObs[38] = 0;
+        if (outObs.length >= DOGFIGHT_OBS_DIM) { outObs[60] = 0; outObs[61] = 0; }
     }
     if (input.projCount >= 2) {
         writeProj(1, input.projX1, input.projY1, input.projVx1, input.projVy1, input.projUrg1);
     } else {
         outObs[39] = 0; outObs[40] = 0; outObs[41] = 0; outObs[42] = 0; outObs[43] = 0;
+        if (outObs.length >= DOGFIGHT_OBS_DIM) { outObs[62] = 0; outObs[63] = 0; }
     }
     if (input.projCount >= 3) {
         writeProj(2, input.projX2, input.projY2, input.projVx2, input.projVy2, input.projUrg2);
     } else {
         outObs[44] = 0; outObs[45] = 0; outObs[46] = 0; outObs[47] = 0; outObs[48] = 0;
+        if (outObs.length >= DOGFIGHT_OBS_DIM) { outObs[64] = 0; outObs[65] = 0; }
     }
 
     // 6. Mega-System environmental hazards (49..53)
     const distFromOrigin = Math.hypot(input.selfX, input.selfY);
     let starDirX = 0;
     let starDirY = 1;
+    let toStarX = 0;
+    let toStarY = -1;
     if (distFromOrigin > 1e-4) {
-        const toStarX = -input.selfX / distFromOrigin;
-        const toStarY = -input.selfY / distFromOrigin;
+        toStarX = -input.selfX / distFromOrigin;
+        toStarY = -input.selfY / distFromOrigin;
         starDirX = clamp(toStarX * cosT + toStarY * sinT, -1, 1);
         starDirY = clamp(toStarX * sinT - toStarY * cosT, -1, 1);
     }
@@ -558,13 +1739,145 @@ export function buildDogfightObservation(
     outObs[52] = perimDanger;
     outObs[53] = headingIntoHazard;
 
+    // 7. v3 Temporal kinematics, opponent firing threat & radial hazard velocity (54..59, 66..67)
+    if (outObs.length >= DOGFIGHT_OBS_DIM) {
+        const axW = tgt.ax ?? 0;
+        const ayW = tgt.ay ?? 0;
+        outObs[54] = clamp((axW * cosT + ayW * sinT) / 250, -1, 1);
+        outObs[55] = clamp((axW * sinT - ayW * cosT) / 250, -1, 1);
+        outObs[56] = clamp((tgt.turnRateRadPerSec ?? 0) / 4.2, -1, 1);
+
+        let oppAimMe = 0;
+        if (dist > 1e-4) {
+            const toSelfUx = -dx * invDist;
+            const toSelfUy = -dy * invDist;
+            const oppFwdX = Math.sin(tgt.rotationRad);
+            const oppFwdY = -Math.cos(tgt.rotationRad);
+            oppAimMe = clamp(oppFwdX * toSelfUx + oppFwdY * toSelfUy, -1, 1);
+        }
+        const oppEstR = Math.max(450, tgt.estWeaponRange ?? 700);
+        outObs[57] = oppAimMe;
+        outObs[58] = clamp(1 - dist / oppEstR, 0, 1);
+        outObs[59] = clamp(-(relVx * dirX + relVy * dirY) / 400, -1, 1);
+
+        const velTowardStar = clamp((input.selfVx * toStarX + input.selfVy * toStarY) * invMaxV, -1, 1);
+        outObs[66] = velTowardStar;
+        outObs[67] = clamp(-velTowardStar * perimDanger, -1, 1);
+    }
+
     return outObs;
 }
 
 /**
- * Applies the 6 continuous/probability outputs from `evalDogfightPolicy` onto
- * a NovaJS ship's `MovementState`.
+ * Copies the 41-float v5 core vector (`[0..27, 49..59, 66..67]`) out of a 68-float
+ * v3/v4 dogfight observation into `outV5[0..40]` and zeros the set counters/slots.
  */
+export function copyDogfightCoreToV5(
+    obs68: Float32Array,
+    outV5: Float32Array = SCRATCH_DOGFIGHT_V5_OBS,
+): Float32Array {
+    for (let i = 0; i < 28; i++) outV5[i] = obs68[i]!;
+    for (let i = 0; i < 11; i++) outV5[28 + i] = obs68[49 + i]!;
+    outV5[39] = obs68[66]!;
+    outV5[40] = obs68[67]!;
+    outV5[V5_PROJ_COUNT_OFF] = 0;
+    outV5[V5_THR_COUNT_OFF] = 0;
+    return outV5;
+}
+
+/**
+ * Writes one incoming hostile projectile into the v5 DeepSets slot `[0..11]` in ego frame:
+ * `[px/600, py/600, pvx/900, pvy/900, missSign, ttiNorm, isGuided]`.
+ */
+export function packDogfightV5Proj(
+    outV5: Float32Array,
+    slot: number,
+    selfX: number,
+    selfY: number,
+    selfVx: number,
+    selfVy: number,
+    cosT: number,
+    sinT: number,
+    px: number,
+    py: number,
+    pvx: number,
+    pvy: number,
+    isGuided: number,
+    usePerpMiss = false,
+): void {
+    const off = V5_PROJ_DATA_OFF + slot * V5_PROJ_DIM;
+    const pdx = wrappedDelta(selfX, px);
+    const pdy = wrappedDelta(selfY, py);
+    const pdvx = pvx - selfVx;
+    const pdvy = pvy - selfVy;
+    const ex = pdx * cosT + pdy * sinT;
+    const ey = pdx * sinT - pdy * cosT;
+    const evx = pdvx * cosT + pdvy * sinT;
+    const evy = pdvx * sinT - pdvy * cosT;
+    const vSq = evx * evx + evy * evy;
+    const tca = vSq > 1e-3 ? clamp(-(ex * evx + ey * evy) / vSq, 0, 1.5) : 1.5;
+    // v5 kept legacy ego-X missX for exact backward compatibility; v6 uses exact 360-degree signed 2D miss distance!
+    const missVal = usePerpMiss
+        ? (vSq > 1e-3 ? (ex * evy - ey * evx) / Math.sqrt(vSq) : ex)
+        : (ex + evx * tca);
+    outV5[off] = clamp(ex / 600, -1, 1);
+    outV5[off + 1] = clamp(ey / 600, -1, 1);
+    outV5[off + 2] = clamp(evx / 900, -1, 1);
+    outV5[off + 3] = clamp(evy / 900, -1, 1);
+    outV5[off + 4] = clamp(missVal / 120, -1, 1);
+    outV5[off + 5] = clamp(1 - tca / 1.5, 0, 1);
+    outV5[off + 6] = isGuided > 0.5 ? 1 : 0;
+}
+
+/**
+ * Writes one non-primary hostile ship into the v5 DeepSets slot `[0..5]` in ego frame:
+ * `[tx/1200, ty/1200, tvx/450, tvy/450, aimingAtMe, hpRatio, relRating]`.
+ */
+export function packDogfightV5Threat(
+    outV5: Float32Array,
+    slot: number,
+    selfX: number,
+    selfY: number,
+    selfVx: number,
+    selfVy: number,
+    cosT: number,
+    sinT: number,
+    tx: number,
+    ty: number,
+    tvx: number,
+    tvy: number,
+    tRot: number,
+    hpRatio: number,
+    selfRating: number,
+    tRating: number,
+): void {
+    const off = V5_THR_DATA_OFF + slot * V5_THR_DIM;
+    const dx = wrappedDelta(selfX, tx);
+    const dy = wrappedDelta(selfY, ty);
+    const dist = Math.hypot(dx, dy);
+    const rx = dx * cosT + dy * sinT;
+    const ry = dx * sinT - dy * cosT;
+    const dvx = tvx - selfVx;
+    const dvy = tvy - selfVy;
+    const rvx = dvx * cosT + dvy * sinT;
+    const rvy = dvx * sinT - dvy * cosT;
+    let aimingAtMe = 0;
+    if (dist > 1e-4) {
+        const toSelfUx = -dx / dist;
+        const toSelfUy = -dy / dist;
+        aimingAtMe = clamp(Math.sin(tRot) * toSelfUx - Math.cos(tRot) * toSelfUy, -1, 1);
+    }
+    const sr = Math.max(1, selfRating);
+    const tr = Math.max(1, tRating);
+    outV5[off] = clamp(rx / 1_200, -1, 1);
+    outV5[off + 1] = clamp(ry / 1_200, -1, 1);
+    outV5[off + 2] = clamp(rvx / 450, -1, 1);
+    outV5[off + 3] = clamp(rvy / 450, -1, 1);
+    outV5[off + 4] = aimingAtMe;
+    outV5[off + 5] = clamp(hpRatio, 0, 1);
+    outV5[off + 6] = clamp(Math.log2(sr / tr) * 0.5, -1, 1);
+}
+
 export function applyDogfightFlightAction(
     movement: MovementState,
     physics: MovementPhysics,
@@ -620,7 +1933,6 @@ export function applyDogfightWeaponAction(
             wState.target = targetUuid;
         }
         if (wData.type === 'BayWeaponData') {
-            // Launch bay fighters whenever engaged within 1,800u
             wState.firing = Boolean(targetUuid && targetDistance <= 1_800);
             continue;
         }
@@ -644,6 +1956,15 @@ export interface CachedDogfightActionState {
     lastEvalMs: number;
     actions: Float32Array;
     disengageSignal: number;
+    prevTgtUuid: string;
+    prevTgtVx: number;
+    prevTgtVy: number;
+    prevTgtRot: number;
+    prevTgtTimeMs: number;
+    emaTgtAx: number;
+    emaTgtAy: number;
+    emaTgtTurn: number;
+    gruHidden: Float32Array;
 }
 
 const dogfightCacheByEntity = new WeakMap<object, CachedDogfightActionState>();
@@ -655,6 +1976,15 @@ export function getOrCreateDogfightCache(entity: object): CachedDogfightActionSt
             lastEvalMs: -Infinity,
             actions: new Float32Array(DOGFIGHT_ACT_DIM),
             disengageSignal: 0,
+            prevTgtUuid: '',
+            prevTgtVx: 0,
+            prevTgtVy: 0,
+            prevTgtRot: 0,
+            prevTgtTimeMs: -Infinity,
+            emaTgtAx: 0,
+            emaTgtAy: 0,
+            emaTgtTurn: 0,
+            gruHidden: new Float32Array(V7_GRU_H),
         };
         dogfightCacheByEntity.set(entity, entry);
     }

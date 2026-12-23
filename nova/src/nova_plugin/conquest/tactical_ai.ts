@@ -123,7 +123,12 @@ import {
     applyConquestBotHullAndOutfitsSync,
     resolveBotShipData,
 } from './bot_spawning';
-import { shouldUseRlMacro, shouldUseRlMiner } from './rl_bot_config';
+import {
+    getMacroWeightsForBot,
+    resolveBotAiModel,
+    shouldUseRlMacro,
+    shouldUseRlMiner,
+} from './rl_bot_config';
 import {
     buyBotUpgradesWithNeuralShopper,
     stepRlMacroDecision,
@@ -1688,6 +1693,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     selfProfile,
                     cargoCap,
                     maxPurchases: rosterBot ? 4 : 1,
+                    weights: getMacroWeightsForBot(botEntity, botState.botId, ruleset),
                     telemetry,
                 })
                 : buyBotUpgradesAtDock({
@@ -1970,6 +1976,16 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             initiateShipJump(botEntity, systemId, destSystem, time.time);
         };
 
+        if (isMega) {
+            const resolvedModel = resolveBotAiModel(botEntity, botState.botId, ruleset);
+            if (botState.aiModel !== resolvedModel) {
+                botState.aiModel = resolvedModel;
+            }
+            const rb = botState.botId ? matchController?.getRosterBot(botState.botId) : undefined;
+            if (rb && rb.aiModel !== resolvedModel) {
+                rb.aiModel = resolvedModel;
+            }
+        }
         const useRlMacro = isMega && shouldUseRlMacro(botEntity, botState.botId, ruleset);
         const useRlMiner = isMega && shouldUseRlMiner(botEntity, botState.botId, ruleset);
 
@@ -2004,6 +2020,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     weapons,
                     systemId,
                     botIdForTelemetry,
+                    macroWeights: getMacroWeightsForBot(botEntity, botState.botId, ruleset),
                     telemetry,
                     switchBotMode,
                     clearHarvestBeam: () => clearBotHarvestBeam(botEntity, botUuid, runtime),

@@ -122,6 +122,16 @@ import { loadRetailGameDataSync } from './retail_game_data';
 const STEP_MS = 50; // 20 Hz
 const MAX_EPISODE_STEPS = 800; // 40s intense mining bout
 
+export const MINER_V5_MAX_ASTS = 6;
+export const MINER_V5_AST_DIM = 6;
+export const MINER_V5_MAX_ORES = 6;
+export const MINER_V5_ORE_DIM = 6;
+export const MINER_V5_AST_CNT_OFF = MINER_OBS_DIM; // 44
+export const MINER_V5_AST_DATA_OFF = MINER_OBS_DIM + 1; // 45..80
+export const MINER_V5_ORE_CNT_OFF = MINER_V5_AST_DATA_OFF + MINER_V5_MAX_ASTS * MINER_V5_AST_DIM; // 81
+export const MINER_V5_ORE_DATA_OFF = MINER_V5_ORE_CNT_OFF + 1; // 82..117
+export const MINER_V5_OBS_DIM = MINER_V5_ORE_DATA_OFF + MINER_V5_MAX_ORES * MINER_V5_ORE_DIM; // 118
+
 // Retail mining-capable hulls from light shuttles to heavy gunships & cruisers
 const RETAIL_MINER_HULLS = [
     'nova:128', 'nova:129', 'nova:144', 'nova:135', 'nova:145',
@@ -582,7 +592,7 @@ export class PersistentRealEcsMinerEnv {
 
         // Threat ship snapshot
         let hasThreat = false;
-        let threatX = 0, threatY = 0, threatRelRating = 0;
+        let threatX = 0, threatY = 0, threatVx = 0, threatVy = 0, threatRelRating = 0;
         if (this.threatUuid && this.isAlive(this.threatUuid)) {
             const tEnt = this.world.entities.get(this.threatUuid)!;
             const tm = tEnt.components.get(MovementStateComponent);
@@ -593,6 +603,8 @@ export class PersistentRealEcsMinerEnv {
                     hasThreat = true;
                     threatX = tm.position.x;
                     threatY = tm.position.y;
+                    threatVx = tm.velocity.x;
+                    threatVy = tm.velocity.y;
                     const selfProf = evaluateShipCombatProfile({
                         shipId: agent.components.get(ShipComponent)?.id,
                         shipData: agent.components.get(ShipDataComponent),
@@ -631,6 +643,7 @@ export class PersistentRealEcsMinerEnv {
         SCRATCH_MINER_IN.primaryReady = primReady;
         SCRATCH_MINER_IN.hasTurret = caps.hasTurret;
         SCRATCH_MINER_IN.primaryRange = caps.primaryRange;
+        SCRATCH_MINER_IN.primaryShotSpeed = caps.primaryShotSpeed;
         SCRATCH_MINER_IN.hasAsteroid = Boolean(ast1Uuid && ast1Mov);
         SCRATCH_MINER_IN.astX = ast1Mov?.position.x ?? 0;
         SCRATCH_MINER_IN.astY = ast1Mov?.position.y ?? 0;
@@ -648,9 +661,87 @@ export class PersistentRealEcsMinerEnv {
         SCRATCH_MINER_IN.hasThreat = hasThreat;
         SCRATCH_MINER_IN.threatX = threatX;
         SCRATCH_MINER_IN.threatY = threatY;
+        SCRATCH_MINER_IN.threatVx = threatVx;
+        SCRATCH_MINER_IN.threatVy = threatVy;
         SCRATCH_MINER_IN.threatRelRating = threatRelRating;
 
         return buildMinerObservation(SCRATCH_MINER_IN, res);
+    }
+
+    public getV5Observation(out?: Float32Array): Float32Array {
+        const res = out ?? new Float32Array(MINER_V5_OBS_DIM);
+        res.fill(0);
+        this.getObservation(res.subarray(0, MINER_OBS_DIM));
+        const agent = this.world.entities.get(this.agentUuid);
+        if (!agent || !this.isAlive(this.agentUuid)) return res;
+        const mov = agent.components.get(MovementStateComponent)!;
+        const weapons = agent.components.get(WeaponsStateComponent);
+        const outfits = agent.components.get(OutfitsStateComponent);
+        const caps = extractShipWeaponCapabilities(weapons, this.gameData, SCRATCH_WEAPON_CAPS, outfits);
+        const primRange = Math.max(250, caps.primaryRange);
+        const posX = mov.position.x, posY = mov.position.y;
+        const svx = mov.velocity.x, svy = mov.velocity.y;
+        const cosT = Math.cos(mov.rotation.angle), sinT = Math.sin(mov.rotation.angle);
+
+        const asts: Array<{ dSq: number; dx: number; dy: number; vx: number; vy: number; hp: number }> = [];
+        const ores: Array<{ sc: number; d: number; dx: number; dy: number; vx: number; vy: number; valNorm: number }> = [];
+        for (const [, ent] of this.world.entities) {
+            if (ent.components.has(AsteroidComponent)) {
+                const am = ent.components.get(MovementStateComponent);
+                if (!am) continue;
+                const dx = wrappedDelta(posX, am.position.x);
+                const dy = wrappedDelta(posY, am.position.y);
+                const dSq = dx * dx + dy * dy;
+                if (dSq > 1_400 * 1_400) continue;
+                const aa = ent.components.get(ArmorComponent);
+                const hp = aa && aa.max > 0 ? clamp(aa.current / aa.max, 0, 1) : 1;
+                asts.push({ dSq, dx, dy, vx: am.velocity.x, vy: am.velocity.y, hp });
+            } else if (ent.components.has(OreComponent)) {
+                const ore = ent.components.get(OreComponent)!;
+                const om = ent.components.get(MovementStateComponent);
+                if (!om || Math.floor(ore.tons) < 1) continue;
+                const dx = wrappedDelta(posX, om.position.x);
+                const dy = wrappedDelta(posY, om.position.y);
+                const dSq = dx * dx + dy * dy;
+                if (dSq > 1_200 * 1_200) continue;
+                const d = Math.sqrt(dSq);
+                const ready = ore.spawnedAt === undefined || (this.nowMs - ore.spawnedAt) >= CONQUEST_ORE_SCATTER_DELAY_MS;
+                const price = conquestCargoUnitPrice(ore.commodity);
+                const valW = price >= 8_000 ? 10 : price >= 4_000 ? 5 : price >= 1_800 ? 2 : 1;
+                const sc = (valW * (ready ? 1 : 0.45)) / (d + 90);
+                const valNorm = (valW / 10) * (ready ? 1 : -0.5);
+                ores.push({ sc, d, dx, dy, vx: om.velocity.x, vy: om.velocity.y, valNorm });
+            }
+        }
+        asts.sort((a, b) => a.dSq - b.dSq);
+        ores.sort((a, b) => b.sc - a.sc);
+        const aCnt = Math.min(MINER_V5_MAX_ASTS, asts.length);
+        res[MINER_V5_AST_CNT_OFF] = aCnt;
+        for (let k = 0; k < aCnt; k++) {
+            const a = asts[k]!;
+            const off = MINER_V5_AST_DATA_OFF + k * MINER_V5_AST_DIM;
+            const dvx = a.vx - svx, dvy = a.vy - svy;
+            res[off] = clamp((a.dx * cosT + a.dy * sinT) / 900, -1.5, 1.5);
+            res[off + 1] = clamp((a.dx * sinT - a.dy * cosT) / 900, -1.5, 1.5);
+            res[off + 2] = clamp((dvx * cosT + dvy * sinT) / 250, -1.5, 1.5);
+            res[off + 3] = clamp((dvx * sinT - dvy * cosT) / 250, -1.5, 1.5);
+            res[off + 4] = a.hp;
+            res[off + 5] = Math.sqrt(a.dSq) <= primRange * 0.95 ? 1 : 0;
+        }
+        const oCnt = Math.min(MINER_V5_MAX_ORES, ores.length);
+        res[MINER_V5_ORE_CNT_OFF] = oCnt;
+        for (let k = 0; k < oCnt; k++) {
+            const o = ores[k]!;
+            const off = MINER_V5_ORE_DATA_OFF + k * MINER_V5_ORE_DIM;
+            const dvx = o.vx - svx, dvy = o.vy - svy;
+            res[off] = clamp((o.dx * cosT + o.dy * sinT) / 650, -1.5, 1.5);
+            res[off + 1] = clamp((o.dx * sinT - o.dy * cosT) / 650, -1.5, 1.5);
+            res[off + 2] = clamp((dvx * cosT + dvy * sinT) / 250, -1.5, 1.5);
+            res[off + 3] = clamp((dvx * sinT - dvy * cosT) / 250, -1.5, 1.5);
+            res[off + 4] = o.valNorm;
+            res[off + 5] = clamp(o.d / 1_200, 0, 1);
+        }
+        return res;
     }
 
     /** Heuristic NovaJS miner baseline for direct side-by-side comparison. */
@@ -851,6 +942,7 @@ if (process.argv.includes('--worker')) {
     const retailLoaded = loadRetailGameDataSync();
     const synthData = buildConquestSimGameData();
     let envs: PersistentRealEcsMinerEnv[] = [];
+    let emitV5Obs = false;
     let buf = Buffer.alloc(0);
 
     const writeFrame = (payload: Uint8Array) => {
@@ -868,8 +960,10 @@ if (process.argv.includes('--worker')) {
             const seed = msg.readUInt32LE(5);
             const flags = msg.length >= 13 ? msg.readUInt32LE(9) : 0;
             const forceRetail = (flags & 1) !== 0;
+            emitV5Obs = (flags & 2) !== 0;
+            const dim = emitV5Obs ? MINER_V5_OBS_DIM : MINER_OBS_DIM;
             envs = [];
-            const obsAll = new Float32Array(numEnvs * MINER_OBS_DIM);
+            const obsAll = new Float32Array(numEnvs * dim);
             for (let i = 0; i < numEnvs; i++) {
                 const env = new PersistentRealEcsMinerEnv(
                     seed + i * 7919,
@@ -879,13 +973,14 @@ if (process.argv.includes('--worker')) {
                     forceRetail,
                 );
                 envs.push(env);
-                obsAll.set(env.getObservation(), i * MINER_OBS_DIM);
+                obsAll.set(emitV5Obs ? env.getV5Observation() : env.getObservation(), i * dim);
             }
             writeFrame(new Uint8Array(obsAll.buffer));
         } else if (cmd === 3) {
             // STEP(actions[N * 4]) or heuristic baseline if flags==1 in cmd 7
             const n = envs.length;
-            const outFloats = new Float32Array(n * (MINER_OBS_DIM + 5));
+            const dim = emitV5Obs ? MINER_V5_OBS_DIM : MINER_OBS_DIM;
+            const outFloats = new Float32Array(n * (dim + 5));
             const actSlice = new Float32Array(MINER_ACT_DIM);
             for (let i = 0; i < n; i++) {
                 const base = 1 + i * MINER_ACT_DIM * 4;
@@ -893,8 +988,8 @@ if (process.argv.includes('--worker')) {
                     actSlice[k] = msg.readFloatLE(base + k * 4);
                 }
                 const res = envs[i]!.step(actSlice);
-                outFloats.set(res.obs, i * MINER_OBS_DIM);
-                const mBase = n * MINER_OBS_DIM + i * 5;
+                outFloats.set(emitV5Obs ? envs[i]!.getV5Observation() : res.obs, i * dim);
+                const mBase = n * dim + i * 5;
                 outFloats[mBase] = res.reward;
                 outFloats[mBase + 1] = res.done ? 1 : 0;
                 outFloats[mBase + 2] = res.tonsGain;
@@ -905,15 +1000,16 @@ if (process.argv.includes('--worker')) {
         } else if (cmd === 7) {
             // STEP_HEURISTIC() — steps all envs with the built-in heuristic miner for exact apples-to-apples benchmark!
             const n = envs.length;
-            const outFloats = new Float32Array(n * (MINER_OBS_DIM + 5));
+            const dim = emitV5Obs ? MINER_V5_OBS_DIM : MINER_OBS_DIM;
+            const outFloats = new Float32Array(n * (dim + 5));
             const obsSlice = new Float32Array(MINER_OBS_DIM);
             const actSlice = new Float32Array(MINER_ACT_DIM);
             for (let i = 0; i < n; i++) {
                 envs[i]!.getObservation(obsSlice);
                 envs[i]!.computeHeuristicAction(obsSlice, actSlice);
                 const res = envs[i]!.step(actSlice);
-                outFloats.set(res.obs, i * MINER_OBS_DIM);
-                const mBase = n * MINER_OBS_DIM + i * 5;
+                outFloats.set(emitV5Obs ? envs[i]!.getV5Observation() : res.obs, i * dim);
+                const mBase = n * dim + i * 5;
                 outFloats[mBase] = res.reward;
                 outFloats[mBase + 1] = res.done ? 1 : 0;
                 outFloats[mBase + 2] = res.tonsGain;
@@ -923,9 +1019,11 @@ if (process.argv.includes('--worker')) {
             writeFrame(new Uint8Array(outFloats.buffer));
         } else if (cmd === 6) {
             // RESET_ALL()
-            const obsAll = new Float32Array(envs.length * MINER_OBS_DIM);
+            const dim = emitV5Obs ? MINER_V5_OBS_DIM : MINER_OBS_DIM;
+            const obsAll = new Float32Array(envs.length * dim);
             for (let i = 0; i < envs.length; i++) {
-                obsAll.set(envs[i]!.reset(), i * MINER_OBS_DIM);
+                envs[i]!.reset();
+                obsAll.set(emitV5Obs ? envs[i]!.getV5Observation() : envs[i]!.getObservation(), i * dim);
             }
             writeFrame(new Uint8Array(obsAll.buffer));
         } else if (cmd === 4) {

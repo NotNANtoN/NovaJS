@@ -419,6 +419,31 @@ export const ConquestBotCargoEntryCodec = t.intersection([
 ]);
 export type ConquestBotCargoEntry = t.TypeOf<typeof ConquestBotCargoEntryCodec>;
 
+export const ConquestBotAiModelCodec = t.union([
+    t.literal('v4'),
+    t.literal('v3'),
+    t.literal('heuristic'),
+]);
+export type ConquestBotAiModel = t.TypeOf<typeof ConquestBotAiModelCodec>;
+
+/**
+ * Default deterministic 3-way `ffa_mega` bot split (~1/3 each):
+ *   - `i % 3 === 0` -> `'v4'` (6 bots: ffa-0, 3, 6, 9, 12, 15; 3 Fed / 3 Auroran)
+ *   - `i % 3 === 1` -> `'v3'` (5 bots: ffa-1, 4, 7, 10, 13; 2 Fed / 3 Auroran)
+ *   - `i % 3 === 2` -> `'heuristic'` (5 bots: ffa-2, 5, 8, 11, 14; 3 Fed / 2 Auroran)
+ */
+export function defaultFfaMegaBotAiModel(botId: string | undefined): ConquestBotAiModel {
+    if (!botId) return 'heuristic';
+    const match = /^ffa-(\d+)$/.exec(botId);
+    if (!match) return 'heuristic';
+    const idx = Number(match[1]);
+    if (!Number.isInteger(idx) || idx < 0) return 'heuristic';
+    const slot = idx % 3;
+    if (slot === 0) return 'v4';
+    if (slot === 1) return 'v3';
+    return 'heuristic';
+}
+
 export const ConquestBotStateCodec = t.intersection([
     t.type({
         callsign: t.string,
@@ -439,6 +464,7 @@ export const ConquestBotStateCodec = t.intersection([
         carriedCargo: t.array(ConquestBotCargoEntryCodec),
         ownedOutfits: t.record(t.string, t.number),
         personality: ConquestBotPersonalityCodec,
+        aiModel: ConquestBotAiModelCodec,
         rogueUntil: t.number,
         repairingUntil: t.number,
     }),

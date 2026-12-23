@@ -222,6 +222,10 @@ export function loadRetailGameDataSync(cachePath = DEFAULT_CACHE_PATH): {
 } {
     const gameData = buildConquestSimGameData();
     if (!fs.existsSync(cachePath)) {
+        console.error(`[RetailCache] WARNING: Missing ${cachePath} — falling back to SYNTHETIC game data!`);
+        if (process.env.NOVA_REQUIRE_RETAIL === '1') {
+            throw new Error(`Missing required retail cache: ${cachePath}`);
+        }
         return {
             gameData,
             isRetail: false,
