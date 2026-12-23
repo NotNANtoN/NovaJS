@@ -1187,15 +1187,17 @@ export class CombatLedger {
             : undefined;
 
         const effectiveSystemId = authority.system ?? authority.state.currentSystem ?? sanitizedState.currentSystem;
-        const system = (request.action === 'open' || request.action === 'sell_hangar')
+        const isMegaMode = isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState);
+        const system = (request.action === 'open' || request.action === 'sell_hangar'
+            || (request.action === 'close' && isMegaMode))
             ? await this.gameData.data.System.get(effectiveSystemId).catch(() => undefined)
             : undefined;
         const systemIds = resolveSystemIds(await this.gameData.ids, this.gameData.data.System);
         const planetInSystem = request.action === 'open'
             ? await isPlanetInSystem(planet.id, system, this.gameData.data.System, systemIds) : false;
 
-        const isMegaPortAction = (request.action === 'open' || request.action === 'sell_hangar')
-            && (isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState))
+        const isMegaPortAction = (request.action === 'open' || request.action === 'sell_hangar' || request.action === 'close')
+            && isMegaMode
             && Boolean(system?.planets);
         let megaActivePlanetIds: string[] | undefined;
         let megaResolvedRoles: ReturnType<typeof resolveMegaSystemStellarRoles> | undefined;
@@ -1281,7 +1283,7 @@ export class CombatLedger {
                     `Not at this spaceport (planet: ${planet.id} (${planet.name || 'unknown'}), current system: ${system?.id} (${system?.name || 'unknown'}))`);
                 if (conquest) {
                     const megaInhabited = megaResolvedRoles?.get(planet.id)?.inhabited;
-                    const inhabitedForArena = megaInhabited ?? isStellarInhabited(planet);
+                    const inhabitedForArena = megaInhabited ?? isInhabitedStellar(planet);
                     assert(inhabitedForArena, `${planet.name || planet.id} has no usable spaceport`);
                 }
                 if (authority.position && planet.position) {
@@ -1423,7 +1425,8 @@ export class CombatLedger {
                 const hasTrackedHealth = authority.shield !== undefined
                     || authority.armor !== undefined
                     || authority.ionization !== undefined;
-                if (isInhabitedStellar(planet) && !authority.landedHullReplaced && authority.landedAt !== undefined && hasTrackedHealth) {
+                const canRepairOnClose = megaResolvedRoles?.get(planet.id)?.inhabited ?? isInhabitedStellar(planet);
+                if (canRepairOnClose && !authority.landedHullReplaced && authority.landedAt !== undefined && hasTrackedHealth) {
                     const elapsedSec = Math.max(0, (Date.now() - authority.landedAt) / 1000);
                     const landedMaxShield = Math.max(0, authority.landedMaxShield ?? hull.physics?.shield ?? 0);
                     const landedMaxArmor = Math.max(0, authority.landedMaxArmor ?? hull.physics?.armor ?? 0);

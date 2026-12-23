@@ -1118,5 +1118,64 @@ describe('authoritative combat resources', () => {
         await expectAsync(ledger.transact('pilot', {
             action: 'open', planet: 'rock', state: conquestState, revision: closeStory.balance.revision,
         })).toBeRejectedWithError(/no usable spaceport/);
+
+        // High-equipment-price inhabited port (spöb flags 0x0401) MUST still be landable in Conquest mode.
+        gameData.data.Planet.map.set('expensive-port', {
+            ...getDefaultPlanetData(),
+            id: 'expensive-port',
+            name: 'High-Cost Port',
+            canLand: true,
+            inhabited: true,
+            flags: 0x0401,
+            position: [0, 0],
+        });
+        gameData.data.System.map.set('sol', {
+            id: 'sol', name: 'Sol', planets: ['port', 'rock', 'expensive-port'], links: [], position: [0, 0],
+            government: 128, interference: 0, asteroids: [], message: '',
+        } as any);
+        const openExpensive = await ledger.transact('pilot', {
+            action: 'open', planet: 'expensive-port', state: conquestState, revision: closeStory.balance.revision,
+        });
+        expect(authority.landed).toBe('expensive-port');
+        await ledger.transact('pilot', {
+            action: 'close', planet: 'expensive-port', state: conquestState, revision: openExpensive.balance.revision,
+        });
+    });
+
+    it('repairs on close for an ffa_mega promoted station even when raw inhabited is false', async () => {
+        const { ledger, authority, gameData } = await setup();
+        // resolveMegaSystemStellarRoles promotes candidates[1] (mega-rock-b) into
+        // an inhabited station when >= 2 non-Earth candidates exist without one.
+        for (const [id, name] of [['mega-rock-a', 'Outer Rock'], ['mega-rock-b', 'Promoted Station']] as const) {
+            gameData.data.Planet.map.set(id, {
+                ...getDefaultPlanetData(),
+                id,
+                name,
+                canLand: true,
+                inhabited: false,
+                flags: 0x0021,
+                position: [0, 0],
+            });
+        }
+        gameData.data.System.map.set('nova:128', {
+            id: 'nova:128', name: 'Sol', planets: ['mega-rock-a', 'mega-rock-b'], links: [], position: [0, 0],
+            government: 128, interference: 0, asteroids: [], message: '',
+        } as any);
+        authority.system = 'nova:128';
+        authority.position = undefined;
+        authority.shield = 10;
+        authority.armor = 20;
+        authority.ionization = 0;
+        const megaState = { ...createInitialPlayerState(), gameMode: 'ffa_mega' as const, currentSystem: 'nova:128' };
+        const openMega = await ledger.transact('pilot', {
+            action: 'open', planet: 'mega-rock-b', state: megaState, revision: authority.balance.revision,
+        });
+        authority.landedAt = Date.now() - 60_000;
+        const closeMega = await ledger.transact('pilot', {
+            action: 'close', planet: 'mega-rock-b', state: megaState, revision: openMega.balance.revision,
+        });
+        expect(closeMega.repairedHealth?.complete).toBeTrue();
+        expect(authority.shield).toBeUndefined();
+        expect(authority.armor).toBeUndefined();
     });
 });

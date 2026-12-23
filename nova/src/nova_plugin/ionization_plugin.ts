@@ -9,7 +9,7 @@ import { IonizationComponent } from "./health_plugin";
 import { PlayerShipSelector } from "./player_ship_plugin";
 import { getShipMovementPhysics, ShipPhysicsComponent } from "./ship_plugin";
 
-const ION_FACTOR = 0.6;
+export const ION_FACTOR = 0.6;
 
 export const IonizedEvent = new EcsEvent<boolean>("IonizedEvent");
 export const IsIonizedComponent = new Component<boolean>("IsIonizedComponent");

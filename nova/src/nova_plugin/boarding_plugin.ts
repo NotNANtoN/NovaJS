@@ -30,6 +30,7 @@ import { approachTarget, hasArrived, inTransferRange } from './flight_controller
 import { GameDataResource } from './game_data_resource';
 import { GovernmentData, GovernmentFlags, GovernmentRelationResource, GovernmentRelationStore, relation } from './govt_relations';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
+import { ION_FACTOR, IsIonizedComponent } from './ionization_plugin';
 import { JumpStateComponent } from './jump_plugin';
 import { executeSetOperations, parseSetExpression } from './ncb';
 import {
@@ -553,7 +554,10 @@ function clearHostilityTowardPrize(
         if (!isCaptorSide && captorGovtData && otherGovtId !== undefined && governments) {
             const otherGovtData = governments.getCached(otherGovtId);
             isAlly = otherGovtData !== undefined
-                && relation(captorGovtData, otherGovtData) === 'ally';
+                && relation(otherGovtData, captorGovtData) === 'ally';
+        }
+        if (isAlly) {
+            captorSideIds.add(id);
         }
         if (!isCaptorSide && !isAlly) continue;
         const otherTarget = other.components.get(TargetComponent);
@@ -643,10 +647,13 @@ export const PirateBoardingSystem = new System({
                     const restorePhysics = victimEntity.components.get(ShipPhysicsComponent)
                         ?? victimShipData?.physics;
                     if (restorePhysics) {
-                        victimEntity.components.set(
-                            MovementPhysicsComponent,
-                            getShipMovementPhysics(restorePhysics, false),
-                        );
+                        const restoredMovement = getShipMovementPhysics(restorePhysics, false);
+                        if (victimEntity.components.get(IsIonizedComponent)) {
+                            restoredMovement.maxVelocity *= ION_FACTOR;
+                            restoredMovement.acceleration *= ION_FACTOR;
+                            restoredMovement.turnRate *= ION_FACTOR;
+                        }
+                        victimEntity.components.set(MovementPhysicsComponent, restoredMovement);
                     }
                     if (victimArmor) {
                         victimArmor.current = Math.min(

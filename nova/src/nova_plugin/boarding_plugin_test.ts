@@ -40,6 +40,8 @@ import { DisabledComponent } from './death_plugin';
 import { DisabledLifecycleComponent, DisabledSuppressionSystem } from './disabled_plugin';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { GovtComponent, MissionShipComponent, NpcAIComponent } from './npc_components';
+import { GovernmentData, GovernmentRelationResource, GovernmentRelationStore } from './govt_relations';
+import { ION_FACTOR, IsIonizedComponent } from './ionization_plugin';
 import { createProvocationState, ProvocationResource, recordPersonalProvocation } from './npc_hostility';
 import { PersComponent } from './pers_components';
 import {
@@ -52,6 +54,7 @@ import { PlayerShipSelector } from './player_ship_plugin';
 import { Stat } from './stat';
 import { TargetComponent } from './target_component';
 import { ShipComponent, ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
+import { getDefaultGovtData } from 'novadatainterface/GovtData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { WeaponsStateComponent } from './weapons_state';
 import { DerelictComponent } from './derelict_plugin';
@@ -1018,5 +1021,131 @@ describe('pirate boarding', () => {
         expect(provocations.personalAttackersByVictim.get('trader')?.has('ally-npc')).toBeFalse();
         expect(provocations.personalAttackersByVictim.get('trader')?.has('third-party')).toBeTrue();
         expect(provocations.personalAttackersByVictim.get('pirate')?.has('trader')).toBeFalsy();
+    });
+
+    it('uses asymmetric ally relation direction and cleans ally provocations on NPC capture', async () => {
+        const world = await makeWorld();
+        const provocations = createProvocationState();
+        world.resources.set(ProvocationResource, provocations);
+
+        // Class 1: captor (176). Class 2: trueAlly (180). Class 3: oneWay (190).
+        // trueAlly allies with captor (176), so trueAlly MUST be cleared.
+        // captor allies with oneWay (190), while oneWay does NOT ally with captor,
+        // so oneWay MUST NOT be cleared.
+        const captorGovt: GovernmentData = {
+            ...getDefaultGovtData(),
+            id: 'nova:176', name: 'Captor', classes: [1], allies: [3], enemies: [],
+            flags: 0x1000,
+        };
+        const trueAllyGovt: GovernmentData = {
+            ...captorGovt, id: 'nova:180', name: 'TrueAlly', classes: [2], allies: [1],
+        };
+        const oneWayGovt: GovernmentData = {
+            ...captorGovt, id: 'nova:190', name: 'OneWay', classes: [3], allies: [],
+        };
+        const govts = {
+            getCached: (id: number) => id === 176 ? captorGovt : id === 180 ? trueAllyGovt : id === 190 ? oneWayGovt : undefined,
+        } as unknown as GovernmentRelationStore;
+        world.resources.set(GovernmentRelationResource, govts);
+
+        const boarder = pirateAt(new Position(0, 0), 'trader')
+            .addComponent(GovtComponent, { id: 176 })
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:140', crew: 20,
+            });
+        const trader = new Entity('trader')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(GovtComponent, { id: 128 })
+            .addComponent(DisabledComponent, true)
+            .addComponent(MovementStateComponent, movementAt(new Position(BOARDING_STANDOFF, 0)))
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:128', inherentAI: 1, crew: 1, flags: 0,
+            })
+            .addComponent(BoardingInventoryComponent, { cargoCapacity: 20, credits: 100, holds: [] })
+            .addComponent(ArmorComponent, new Stat({ current: 20, max: 100, recharge: 0 }));
+
+        const trueAllyNpc = new Entity('true-ally')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(GovtComponent, { id: 180 })
+            .addComponent(TargetComponent, { target: 'trader' })
+            .addComponent(WeaponsStateComponent, new Map([
+                ['laser', { count: 1, firing: true, target: 'trader' }],
+            ]));
+        const oneWayNpc = new Entity('one-way')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(GovtComponent, { id: 190 })
+            .addComponent(TargetComponent, { target: 'trader' })
+            .addComponent(WeaponsStateComponent, new Map([
+                ['laser', { count: 1, firing: true, target: 'trader' }],
+            ]));
+
+        recordPersonalProvocation(provocations, 'trader', 'true-ally', 1000);
+        recordPersonalProvocation(provocations, 'true-ally', 'trader', 1000);
+        recordPersonalProvocation(provocations, 'trader', 'one-way', 1000);
+        recordPersonalProvocation(provocations, 'one-way', 'trader', 1000);
+
+        world.entities.set('pirate', boarder);
+        world.entities.set('trader', trader);
+        world.entities.set('true-ally', trueAllyNpc);
+        world.entities.set('one-way', oneWayNpc);
+
+        spyOn(Math, 'random').and.returnValue(0.01);
+        world.step();
+
+        expect(trueAllyNpc.components.get(TargetComponent)?.target).toBeUndefined();
+        expect(trueAllyNpc.components.get(WeaponsStateComponent)?.get('laser')?.firing).toBeFalse();
+        expect(provocations.personalAttackersByVictim.get('trader')?.has('true-ally')).toBeFalse();
+        expect(provocations.personalAttackersByVictim.get('true-ally')?.has('trader')).toBeFalsy();
+
+        expect(oneWayNpc.components.get(TargetComponent)?.target).toBe('trader');
+        expect(oneWayNpc.components.get(WeaponsStateComponent)?.get('laser')?.firing).toBeTrue();
+        expect(provocations.personalAttackersByVictim.get('trader')?.has('one-way')).toBeTrue();
+        expect(provocations.personalAttackersByVictim.get('one-way')?.has('trader')).toBeTrue();
+    });
+
+    it('preserves ion slowness scaling when restoring MovementPhysicsComponent on an ionized prize', async () => {
+        const world = await makeWorld();
+        const shipPhysics = {
+            ...getDefaultShipData().physics,
+            acceleration: 300,
+            speed: 250,
+            turnRate: 4,
+            inertialess: false,
+        };
+        const boarder = pirateAt(new Position(0, 0), 'trader')
+            .addComponent(GovtComponent, { id: 176 })
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:140', crew: 20,
+            });
+        const trader = new Entity('trader')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(GovtComponent, { id: 128 })
+            .addComponent(DisabledComponent, true)
+            .addComponent(IsIonizedComponent, true)
+            .addComponent(MovementStateComponent, movementAt(new Position(BOARDING_STANDOFF, 0)))
+            .addComponent(ShipPhysicsComponent, shipPhysics)
+            .addComponent(MovementPhysicsComponent, {
+                acceleration: 0, maxVelocity: 250, movementType: MovementType.INERTIAL, turnRate: 0,
+            })
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:128', inherentAI: 1, crew: 1, flags: 0,
+                physics: shipPhysics,
+            })
+            .addComponent(BoardingInventoryComponent, { cargoCapacity: 20, credits: 100, holds: [] })
+            .addComponent(ArmorComponent, new Stat({ current: 20, max: 100, recharge: 0 }));
+        world.entities.set('pirate', boarder);
+        world.entities.set('trader', trader);
+
+        spyOn(Math, 'random').and.returnValue(0.01);
+        world.step();
+
+        const restored = trader.components.get(MovementPhysicsComponent)!;
+        expect(restored.acceleration).toBeCloseTo(300 * ION_FACTOR, 5);
+        expect(restored.maxVelocity).toBeCloseTo(250 * ION_FACTOR, 5);
+        expect(restored.turnRate).toBeCloseTo(4 * ION_FACTOR, 5);
     });
 });
