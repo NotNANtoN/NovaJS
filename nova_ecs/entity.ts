@@ -5,6 +5,55 @@ import { EventMap } from "./event_map";
 
 export type ComponentTypes = Set<UnknownComponent>;
 
+export interface EntityWorldHook {
+    _onEntityComponentSet(entity: Entity, component: UnknownComponent, isNew: boolean, silent: boolean): void;
+    _onEntityComponentDelete(entity: Entity, component: UnknownComponent): void;
+}
+
+class EntityComponentMap extends EventMap<UnknownComponent, unknown> {
+    worldOwner?: EntityWorldHook;
+
+    constructor(
+        private readonly ownerEntity: Entity,
+        entries?: Iterable<readonly [UnknownComponent, unknown]>,
+    ) {
+        super(entries ?? []);
+    }
+
+    protected override onAfterSet(
+        component: UnknownComponent,
+        _value: unknown,
+        isNew: boolean,
+        silent: boolean,
+    ): void {
+        if (isNew && this.ownerEntity) {
+            this.ownerEntity.componentsBinSet.add(component);
+        }
+        if (this.worldOwner) {
+            this.worldOwner._onEntityComponentSet(this.ownerEntity, component, isNew, silent);
+        }
+    }
+
+    protected override onAfterDelete(component: UnknownComponent): void {
+        if (this.ownerEntity) {
+            this.ownerEntity.componentsBinSet.delete(component);
+        }
+        if (this.worldOwner) {
+            this.worldOwner._onEntityComponentDelete(this.ownerEntity, component);
+        }
+    }
+
+    protected override onBeforeClear(): void {
+        if (!this.ownerEntity) return;
+        for (const comp of this.keys()) {
+            this.ownerEntity.componentsBinSet.delete(comp);
+            if (this.worldOwner) {
+                this.worldOwner._onEntityComponentDelete(this.ownerEntity, comp);
+            }
+        }
+    }
+}
+
 /**
  * An `Entity` has a unique `uuid` and a map of `Components`. A `System` runs on
  * the `Entity` if the entity has every component that the system requires.
@@ -12,6 +61,7 @@ export type ComponentTypes = Set<UnknownComponent>;
 export class Entity {
     readonly components: ComponentMap;
     readonly componentsBinSet: BinSet<UnknownComponent>;
+    private readonly componentMap: EntityComponentMap;
 
     /**
      * Construct a new Entity. A common pattern is to use the chaining api
@@ -27,19 +77,31 @@ export class Entity {
      */
     constructor(public name?: string, components?: ComponentMap,
                 public readonly uuid: string = '') {
-        this.components = new EventMap(components ?? []) as ComponentMap;
-
-        this.componentsBinSet = BinSetC.of(new Set(this.components.keys()));
-
-        this.components.events.add.subscribe(([component]) => {
-            this.componentsBinSet.add(component);
-        });
-
-        this.components.events.delete.subscribe((deleted) => {
-            for (const [component] of deleted) {
-                this.componentsBinSet.delete(component);
+        this.componentsBinSet = new BinSet(BinSetC);
+        const map = new EntityComponentMap(this, components);
+        if (components) {
+            for (const comp of map.keys()) {
+                this.componentsBinSet.add(comp);
             }
-        });
+        }
+        this.componentMap = map;
+        this.components = map as unknown as ComponentMap;
+    }
+
+    /** @internal Attach fast zero-closure world hook (returns false if another world already owns it). */
+    _attachWorldOwner(owner: EntityWorldHook): boolean {
+        if (this.componentMap.worldOwner === undefined || this.componentMap.worldOwner === owner) {
+            this.componentMap.worldOwner = owner;
+            return true;
+        }
+        return false;
+    }
+
+    /** @internal Detach fast world hook. */
+    _detachWorldOwner(owner: EntityWorldHook): void {
+        if (this.componentMap.worldOwner === owner) {
+            this.componentMap.worldOwner = undefined;
+        }
     }
 
     /**

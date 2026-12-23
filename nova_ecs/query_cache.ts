@@ -65,6 +65,8 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
     private readonly argKinds: Uint8Array;
     private readonly argTargets: unknown[];
     private argQueryEntries: (QueryCacheEntry | undefined)[] | undefined;
+    private readonly isSimpleStepQuery: boolean;
+    private readonly useEntityCacheForStep: boolean;
     anchorComp: UnknownComponent | null = null;
     indexedComps: UnknownComponent[] | null = null;
     indexedResources: UnknownResource[] | null = null;
@@ -117,6 +119,10 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
         }
         this.argKinds = kinds;
         this.argTargets = targets;
+        this.isSimpleStepQuery = query.queries.length === 0
+            && query.stepExcludeComponent === undefined
+            && query.stepHasPendingWork === undefined;
+        this.useEntityCacheForStep = !query.hasModifierQueries && query.queries.length === 0;
         this.entities = new Map();
         for (const [uuid, entity] of entities) {
             if (query.supportsEntity(entity)) {
@@ -437,6 +443,9 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
     }
 
     getStepResult(stepEventTuple: readonly [EcsEvent<unknown>, unknown]): QueryResults<Query<Args>> {
+        if (this.resultValid && this.isSimpleStepQuery) {
+            return this.wrappedResult;
+        }
         if (this.resultValid
             && this.query.stepHasPendingWork?.(this.worldResources) !== true
             && this.query.queries.length === 0) {
@@ -448,11 +457,20 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
         const out = this.wrappedResult;
         const hasPending = this.query.stepHasPendingWork?.(this.worldResources) === true;
         const excludeComp = !hasPending ? this.query.stepExcludeComponent : undefined;
+        const fastRowCache = this.useEntityCacheForStep;
+        const entityResults = this.entityResults;
         let outIdx = 0;
         for (const entity of this.entities.values()) {
             if (excludeComp !== undefined
                 && entity.components.get(excludeComp) !== undefined) {
                 continue;
+            }
+            if (fastRowCache) {
+                const cached = entityResults.get(entity);
+                if (cached !== undefined) {
+                    out[outIdx++] = cached;
+                    continue;
+                }
             }
             const row = this.buildArgsForEntity(entity, stepEventTuple, true);
             if (row !== MISSING_ARG) {

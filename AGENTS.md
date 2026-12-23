@@ -8,6 +8,7 @@ NovaJS is a TypeScript browser + Node.js engine for *Escape Velocity: Nova* that
 - **No retail assets or secrets:** Never commit EV Nova files (`Nova Files`, `Plug-ins`, `Nova_Data/`, extracted resources) or tokens (`NOVA_DEBUG_TOKEN`, Linode keys).
 - **Authoritative boundaries:** Server-owned combat/economy/world state (`combat_resources`, hull, credits, stellar destruction, `PlayerStore`) must stay server-authoritative; client-authored state is validated on sync.
 - **Documentation:** Architecture lives in `docs/architecture.md`; Linode deployment in `docs/DEPLOY.md`. Scoped rules live in `nova_ecs/AGENTS.md`, `nova/src/server/AGENTS.md`, and `novaparse/AGENTS.md`. Workflows live in `.agents/skills/`.
+- **RL & Perf Research Diary:** After every RL training run, ablation, or engine-performance benchmark, append a concise bullet-point entry (config, key numbers, takeaway) to `tools/rl_dogfight/RESEARCH_DIARY.md`.
 
 ## Package Map
 

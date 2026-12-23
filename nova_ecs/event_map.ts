@@ -61,59 +61,98 @@ export class SyncSubject<V> {
     }
 }
 
+export interface EventMapEvents<K, V> {
+    delete: SyncSubject<Set<[K, V]>>;
+    set: SyncSubject<[K, V]>;
+    setAlways: SyncSubject<[K, V]>; // Used for query cache
+    // Add only triggers when it's a key not in the map
+    add: SyncSubject<[K, V]>;
+}
+
 /**
  * A map that emits events when its contents are changed.
  */
 export class EventMap<K, V> extends Map<K, V> {
-    // TODO(mattsoulanille): Add more events.
-    readonly events = {
-        delete: new SyncSubject<Set<[K, V]>>(),
-        set: new SyncSubject<[K, V]>(),
-        setAlways: new SyncSubject<[K, V]>(), // Used for query cache
-        // Add only triggers when it's a key not in the map
-        add: new SyncSubject<[K, V]>(),
+    private _events?: EventMapEvents<K, V>;
+
+    get events(): EventMapEvents<K, V> {
+        let ev = this._events;
+        if (!ev) {
+            ev = {
+                delete: new SyncSubject<Set<[K, V]>>(),
+                set: new SyncSubject<[K, V]>(),
+                setAlways: new SyncSubject<[K, V]>(),
+                add: new SyncSubject<[K, V]>(),
+            };
+            this._events = ev;
+        }
+        return ev;
+    }
+
+    protected onAfterSet(_key: K, _value: V, _isNew: boolean, _silent: boolean): void {
+        // Optional subclass hook (zero-closure fast path for Entity components)
+    }
+
+    protected onAfterDelete(_key: K, _value: V): void {
+        // Optional subclass hook
+    }
+
+    protected onBeforeClear(): void {
+        // Optional subclass hook
     }
 
     override clear(): void {
-        if (this.events.delete.hasSubscribers) {
+        this.onBeforeClear();
+        const events = this._events;
+        if (events?.delete.hasSubscribers) {
             const toDelete = new Set<[K, V]>(this.entries());
             super.clear();
-            this.events.delete.next(toDelete);
+            events.delete.next(toDelete);
         } else {
             super.clear();
         }
     }
     override set(key: K, value: V, silent = false): this {
-        const events = this.events;
-        if (!events) {
+        const events = this._events;
+        if (!events && this.onAfterSet === EventMap.prototype.onAfterSet) {
             super.set(key, value);
             return this;
         }
-        const hadKeyAlready = !silent && events.add.hasSubscribers ? this.has(key) : true;
+        const needNewCheck = (!silent && Boolean(events?.add.hasSubscribers))
+            || this.onAfterSet !== EventMap.prototype.onAfterSet;
+        const isNew = needNewCheck ? !this.has(key) : false;
         super.set(key, value);
-        const emitAlways = events.setAlways.hasSubscribers;
-        const emitSet = !silent && events.set.hasSubscribers;
-        const emitAdd = !silent && !hadKeyAlready && events.add.hasSubscribers;
-        if (emitAlways || emitSet || emitAdd) {
-            const pair: [K, V] = [key, value];
-            if (emitAlways) events.setAlways.next(pair);
-            if (emitSet) events.set.next(pair);
-            if (emitAdd) events.add.next(pair);
+        if (events) {
+            const emitAlways = events.setAlways.hasSubscribers;
+            const emitSet = !silent && events.set.hasSubscribers;
+            const emitAdd = !silent && isNew && events.add.hasSubscribers;
+            if (emitAlways || emitSet || emitAdd) {
+                const pair: [K, V] = [key, value];
+                if (emitAlways) events.setAlways.next(pair);
+                if (emitSet) events.set.next(pair);
+                if (emitAdd) events.add.next(pair);
+            }
         }
+        this.onAfterSet(key, value, isNew, silent);
         return this;
     }
     override delete(key: K) {
-        if (!this.events.delete.hasSubscribers) {
+        const events = this._events;
+        const hasHook = this.onAfterDelete !== EventMap.prototype.onAfterDelete;
+        const hasSub = Boolean(events?.delete.hasSubscribers);
+        if (!hasSub && !hasHook) {
             return super.delete(key);
         }
-        let toDelete: Set<[K, V]> | undefined;
-        if (this.has(key)) {
-            const val = this.get(key)!;
-            toDelete = new Set([[key, val]]);
+        if (!this.has(key)) {
+            return false;
         }
+        const val = this.get(key)!;
         const result = super.delete(key);
-        if (toDelete) {
-            this.events.delete.next(toDelete);
+        if (hasSub) {
+            events!.delete.next(new Set([[key, val]]));
+        }
+        if (hasHook) {
+            this.onAfterDelete(key, val);
         }
         return result;
     }

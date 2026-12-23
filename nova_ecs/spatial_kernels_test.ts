@@ -2,6 +2,7 @@ import 'jasmine';
 import {
     AabbBroadphase,
     InterestKernel,
+    UniformSpatialGrid,
 } from './spatial_kernels';
 
 describe('spatial_kernels', () => {
@@ -85,5 +86,72 @@ describe('spatial_kernels', () => {
         // Peer 0: ent 0 (100 <= 6000 -> 1), ent 1 (prev=1, 6500 <= 7000 -> 1), ent 2 (9900 > 6000 -> 0)
         // Peer 1: ent 0 (9800 > 6000 -> 0), ent 1 (3400 <= 6000 -> 1), ent 2 (wrap dist 200 <= 6000 -> 1)
         expect([...kernel.outFlags.subarray(0, 6)]).toEqual([1, 1, 0, 0, 1, 1]);
+    });
+
+    it('Sweep-and-Prune AabbBroadphase matches brute-force exactly on large 200x200 scenes', () => {
+        const H = 200;
+        const U = 200;
+        const bp = new AabbBroadphase(H, U, 8192);
+        let seed = 1337;
+        const rand = () => {
+            seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+            return seed / 4294967296;
+        };
+        for (let i = 0; i < H; i++) {
+            const x = (rand() - 0.5) * 9000;
+            const y = (rand() - 0.5) * 9000;
+            const w = 15 + rand() * 90;
+            const h = 15 + rand() * 90;
+            bp.hitAabbs[i * 4] = x - w;
+            bp.hitAabbs[i * 4 + 1] = y - h;
+            bp.hitAabbs[i * 4 + 2] = x + w;
+            bp.hitAabbs[i * 4 + 3] = y + h;
+        }
+        for (let i = 0; i < U; i++) {
+            const x = (rand() - 0.5) * 9000;
+            const y = (rand() - 0.5) * 9000;
+            const w = 8 + rand() * 60;
+            const h = 8 + rand() * 60;
+            bp.hurtAabbs[i * 4] = x - w;
+            bp.hurtAabbs[i * 4 + 1] = y - h;
+            bp.hurtAabbs[i * 4 + 2] = x + w;
+            bp.hurtAabbs[i * 4 + 3] = y + h;
+        }
+        const expected = new Set<string>();
+        for (let u = 0; u < U; u++) {
+            const u0 = bp.hurtAabbs[u * 4], u1 = bp.hurtAabbs[u * 4 + 1];
+            const u2 = bp.hurtAabbs[u * 4 + 2], u3 = bp.hurtAabbs[u * 4 + 3];
+            for (let h = 0; h < H; h++) {
+                if (u2 < bp.hitAabbs[h * 4] || u0 > bp.hitAabbs[h * 4 + 2]
+                    || u3 < bp.hitAabbs[h * 4 + 1] || u1 > bp.hitAabbs[h * 4 + 3]) continue;
+                expected.add(`${u}:${h}`);
+            }
+        }
+        const gotCount = bp.run(H, U);
+        const got = new Set<string>();
+        for (let k = 0; k < gotCount; k++) {
+            got.add(`${bp.outPairs[k * 2]}:${bp.outPairs[k * 2 + 1]}`);
+        }
+        expect(gotCount).toBe(expected.size);
+        expect(got).toEqual(expected);
+    });
+
+    it('UniformSpatialGrid matches brute-force radius queries including torus wrap-around', () => {
+        const grid = new UniformSpatialGrid(256, 10, 128);
+        const pts: Array<[number, number]> = [
+            [0, 0], [100, 100], [9900, 50], [-9920, -40], [4000, -4000], [-3900, 4100],
+        ];
+        for (const [x, y] of pts) grid.insert(x, y);
+        const out = new Int32Array(32);
+
+        // Query near +9950 with wrap boundary 10000: must find both [9900, 50] and [-9920, -40]
+        const n = grid.queryRadius(9950, 0, 250, out, 10000);
+        const found = [...out.subarray(0, n)].sort((a, b) => a - b);
+        expect(found).toEqual([2, 3]);
+
+        // Clearing resets O(1) without losing capacity
+        grid.clear();
+        expect(grid.size).toBe(0);
+        expect(grid.queryRadius(0, 0, 500, out, 10000)).toBe(0);
     });
 });
