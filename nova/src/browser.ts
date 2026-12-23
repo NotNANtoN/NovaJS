@@ -101,6 +101,8 @@ import {
 } from "./communication/player_identity";
 import { ShipComponent } from "./nova_plugin/ship_plugin";
 import { fetchNewPilotState } from "./client/new_pilot_state";
+import { getBuildInfo } from "./client/build_info";
+import { installPerfTelemetry, PerfTelemetryHandle } from "./client/perf_telemetry";
 import type { DebugMenu } from "./client/debug_menu";
 import { readDebugToken } from "./client/debug_menu_model";
 import { liveMissionWorld, loadMissionWorld } from "./spaceport/mission_bbs";
@@ -299,6 +301,7 @@ if (typeof window !== 'undefined') {
 
 let world: World | undefined;
 let system: World | undefined;
+let perfTelemetry: PerfTelemetryHandle | undefined;
 (window as any).novaNetworkStats = () => system?.resources.get(NetworkTimingResource)?.stats;
 let compatibilityProfile: CompatibilityProfile = 'modern';
 let controlSettings: unknown;
@@ -578,6 +581,7 @@ async function transitionTo(
 
         const newSystem = makeBrowserSystem(to, gameData, compatibilityProfile);
         system = newSystem;
+        perfTelemetry?.onSystemChange(to);
         const transitionEntity = typeof entity === 'function'
             ? entity(newSystem) : entity;
         (window as any).novaDebug = new DebugSettings(newSystem, (window as any).novaDebug);
@@ -981,7 +985,13 @@ async function startGame(
         app.ticker.add(() => {
             stats?.begin();
             if (!gamePaused) {
-                world?.step();
+                if (perfTelemetry) {
+                    const stepStart = performance.now();
+                    world?.step();
+                    perfTelemetry.noteStep(performance.now() - stepStart);
+                } else {
+                    world?.step();
+                }
             }
             stats?.end();
         });
@@ -1286,6 +1296,20 @@ async function bootstrap() {
         gpu: gpuConfig,
     });
     document.body.appendChild(app.canvas);
+    perfTelemetry = installPerfTelemetry({
+        app,
+        getSystem: () => system,
+        buildVersion: getBuildInfo().commit,
+    });
+    if (perfTelemetry) {
+        const telemetry = perfTelemetry;
+        (window as any).novaPerfStats = {
+            isEnabled: () => telemetry.isEnabled(),
+            setEnabled: (enabled: boolean) => telemetry.setEnabled(enabled),
+            lastSample: () => telemetry.lastSample,
+            flush: () => telemetry.flush('periodic'),
+        };
+    }
     startTitleMusicOnGesture();
 
     [compatibilityProfile, controlSettings, INITIAL_PLAYER_STATE] = await Promise.all([

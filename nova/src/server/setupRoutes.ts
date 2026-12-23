@@ -20,6 +20,14 @@ import {
 import { normalizeRealmMode } from '../nova_plugin/realm';
 import { PlanetBarChatStore } from './planet_bar_chat';
 import { recordServerLog, redactPilotToken, redactSensitiveTokens } from './server_log_buffer';
+import { injectPerfStatsMeta, perfStatsEnabledFromEnv } from '../common/perf_stats';
+import { installPerfStats } from './perf_stats_route';
+
+export interface SetupPerfStatsOptions {
+    enabled?: boolean;
+    env?: Record<string, string | undefined>;
+    defaultDir?: string;
+}
 
 export const IMMUTABLE_ASSET_CACHE =
     'public, max-age=31536000, immutable';
@@ -70,8 +78,8 @@ function compressBuffer(
  * Serves GameData to the client
  * Maybe consider https://github.com/RioloGiuseppe/byte-serializer in the future?
  */
-export function setupRoutes(gameData: GameDataInterface, app: Express, htmlPath: string, bundlePath: string, bundleMapPath: string, settingsPath: string, novaDataPath?: string, playerStore?: PlayerStore, debug: DebugRouteOptions = {}) {
-    return new GameDataServer(gameData, app, htmlPath, bundlePath, bundleMapPath, settingsPath, novaDataPath, playerStore, debug);
+export function setupRoutes(gameData: GameDataInterface, app: Express, htmlPath: string, bundlePath: string, bundleMapPath: string, settingsPath: string, novaDataPath?: string, playerStore?: PlayerStore, debug: DebugRouteOptions = {}, perfStats?: SetupPerfStatsOptions) {
+    return new GameDataServer(gameData, app, htmlPath, bundlePath, bundleMapPath, settingsPath, novaDataPath, playerStore, debug, perfStats);
 }
 
 function compressionMiddleware(req: express.Request, res: express.Response,
@@ -228,6 +236,9 @@ class GameDataServer {
         return this.preloadedBuffers;
     }
 
+    private readonly perfStatsEnabled: boolean;
+    readonly perfStatsStatus: string;
+
     constructor(
         private readonly gameData: GameDataInterface,
         private readonly app: Express,
@@ -237,11 +248,16 @@ class GameDataServer {
         private readonly settingsPath: string,
         private readonly novaDataPath?: string,
         private readonly playerStore?: PlayerStore,
-        private readonly debug: DebugRouteOptions = {}) {
-        this.setupRoutes();
+        private readonly debug: DebugRouteOptions = {},
+        private readonly perfStatsOptions: SetupPerfStatsOptions = {}) {
+        const env = perfStatsOptions.env ?? process.env;
+        this.perfStatsEnabled = env.NODE_ENV === 'production'
+            ? false
+            : (perfStatsOptions.enabled ?? perfStatsEnabledFromEnv(env));
+        this.perfStatsStatus = this.setupRoutes(env);
     }
 
-    private setupRoutes() {
+    private setupRoutes(env: Record<string, string | undefined>): string {
         // The order in which these routes are set up matters.
         // Earlier routes take precedence over later ones.
         // NOTE: This can not be converted to RPCs because PIXI.js
@@ -612,7 +628,14 @@ class GameDataServer {
                 res.status(204).end();
             });
         }
-        // Registered before the index.html catch-all so a disabled menu 404s.
+        // Registered before the index.html catch-all so disabled routes 404.
+        const perfStatsDefaultDir = this.perfStatsOptions.defaultDir
+            ?? path.resolve(path.dirname(this.bundlePath), '..', 'perf_stats');
+        const perfStatsStatus = installPerfStats(this.app, {
+            enabled: this.perfStatsEnabled,
+            env,
+            defaultDir: perfStatsDefaultDir,
+        });
         if (!this.playerStore) this.app.use(express.json({ limit: '64kb' }));
         setupDebugRoutes(this.app, this.gameData, this.playerStore, this.debug);
 
@@ -694,8 +717,10 @@ class GameDataServer {
             html = html.replace(
                 'browser_bundle.js',
                 `browser_bundle.js?v=${bundleVersion}`);
+            html = injectPerfStatsMeta(html, this.perfStatsEnabled);
             res.type('html').send(html);
         });
+        return perfStatsStatus;
     }
 
     private async requestFulfiller(req: express.Request, res: express.Response): Promise<void> {

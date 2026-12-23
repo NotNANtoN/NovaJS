@@ -20,6 +20,7 @@ import { Provide } from 'nova_ecs/provide';
 import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
+import type { World } from 'nova_ecs/world';
 import { GameData } from '../client/gamedata/GameData';
 import { reportClientError } from '../client/client_telemetry';
 import { ControlsSubject } from '../nova_plugin/controls_plugin';
@@ -71,6 +72,19 @@ import { combatShopTransaction } from '../nova_plugin/combat_resources';
 
 export const SpaceportComponent = new Component<Spaceport>("Spaceport");
 const TrackedSpaceportsResource = new Resource<Set<Spaceport>>("TrackedSpaceports");
+
+export function isSpaceportOpen(world: World): boolean {
+    const tracked = world.resources.get(TrackedSpaceportsResource);
+    if (!tracked) {
+        return false;
+    }
+    for (const spaceport of tracked) {
+        if (spaceport.container.visible) {
+            return true;
+        }
+    }
+    return false;
+}
 
 const SpaceportProvider = Provide({
     name: "SpaceportProvider",

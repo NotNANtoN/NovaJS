@@ -173,12 +173,16 @@ async function startGame() {
         repl.repl.context.makeShip = makeShip;
     }
 
-    setupRoutes(gameData, app, htmlPath, bundlePath, bundleMapPath,
+    const routes = setupRoutes(gameData, app, htmlPath, bundlePath, bundleMapPath,
         clientSettingsPath, novaDataPath, playerStore, {
             token: debugToken,
             locatePilot: pilotLocatorForWorld(() => world, playerStore),
             arenaAdmin: arenaAdminForWorld(() => world, playerStore, gameData),
+        }, {
+            env: process.env,
+            defaultDir: path.join(projectRoot, 'perf_stats'),
         });
+    log.info(`Performance stats: ${routes.perfStatsStatus}`);
     log.info(debugToken
         ? '[DEBUG] Debug menu ENABLED (NOVA_DEBUG_TOKEN is set)'
         : 'Debug menu disabled (NOVA_DEBUG_TOKEN unset)');
