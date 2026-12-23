@@ -500,8 +500,8 @@ export class PersistentRealEcsDogfightV5Env {
         const cAng = this.rng() * Math.PI * 2;
         const hazRoll = this.rng();
         let cRad: number;
-        if (hazRoll < 0.14) cRad = 460 + this.rng() * 380;
-        else if (hazRoll < 0.28) cRad = 3_850 + this.rng() * 600;
+        if (hazRoll < 0.22) cRad = 420 + this.rng() * 430;
+        else if (hazRoll < 0.34) cRad = 3_850 + this.rng() * 600;
         else cRad = 1_050 + this.rng() * 2_350;
         const cx = Math.cos(cAng) * cRad;
         const cy = Math.sin(cAng) * cRad;
@@ -1198,10 +1198,12 @@ function preloadChampions(): void {
         : 'nova/src/nova_plugin/conquest/dogfight_mlp_weights.json';
     load(v4Path, 0);                                                      // v4-GRU champion
     load('nova/src/nova_plugin/conquest/dogfight_v3_weights.json', 1);    // v3 ResNet champion
-    const v6Path = fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/v6_champion.json'))
-        ? 'tools/rl_dogfight/runs/v6_champion.json'
-        : 'tools/rl_dogfight/runs/v55_deepsets_gru_weights.json';
-    load(v6Path, 2);                                                      // v6 Attn-DeepSets+GRU champion
+    const slot2Path = fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/v78_champion.json'))
+        ? 'tools/rl_dogfight/runs/v78_champion.json'
+        : (fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/v6_champion.json'))
+            ? 'tools/rl_dogfight/runs/v6_champion.json'
+            : 'tools/rl_dogfight/runs/v55_deepsets_gru_weights.json');
+    load(slot2Path, 2);                                                   // Current champion (v7.8 or v6)
 }
 
 if (process.argv.includes('--worker')) {

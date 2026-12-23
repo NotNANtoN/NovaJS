@@ -249,6 +249,7 @@ export interface RlMacroStepParams {
     botIdForTelemetry: string;
     macroWeights?: MacroPolicyRuntime;
     telemetry?: ConquestTelemetryHook;
+    marketMultiplierForPlanet?: (planetId: string, commodity: string) => number;
     switchBotMode: (
         state: ConquestBotState,
         mode: ConquestBotMode,
@@ -263,21 +264,29 @@ export interface RlMacroStepParams {
 function sellableCargoAtPlanet(
     botState: ConquestBotState,
     planetId: string,
-): { tons: number; value: number } {
+    isStation: boolean,
+    marketMultiplierForPlanet?: (planetId: string, commodity: string) => number,
+): { tons: number; value: number; avgMult: number } {
     const cargo = botState.carriedCargo;
-    if (!cargo || cargo.length === 0) return { tons: 0, value: 0 };
+    if (!cargo || cargo.length === 0) return { tons: 0, value: 0, avgMult: 1 };
     let tons = 0;
     let value = 0;
+    let weightedMult = 0;
+    const stationBonus = isStation ? 1.25 : 1;
     for (let i = 0; i < cargo.length; i++) {
         const entry = cargo[i]!;
         const t = Math.max(0, Math.floor(entry.tons));
         if (t <= 0) continue;
         if (!entry.originPlanetId || !sameResourceId(entry.originPlanetId, planetId)) {
+            const mult = marketMultiplierForPlanet
+                ? marketMultiplierForPlanet(planetId, entry.commodity)
+                : 1;
             tons += t;
-            value += t * conquestCargoUnitPrice(entry.commodity);
+            weightedMult += t * mult;
+            value += t * conquestCargoUnitPrice(entry.commodity) * mult * stationBonus;
         }
     }
-    return { tons, value };
+    return { tons, value, avgMult: tons > 0 ? weightedMult / tons : 1 };
 }
 
 /**
@@ -424,10 +433,18 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
             harvestPlanetDist = d;
         }
         if (!planet.canLand) continue;
-        const sell = planet.inhabited ? sellableCargoAtPlanet(botState, planet.id) : { tons: 0, value: 0 };
+        const sell = planet.inhabited
+            ? sellableCargoAtPlanet(botState, planet.id, Boolean(planet.isStation), params.marketMultiplierForPlanet)
+            : { tons: 0, value: 0, avgMult: 1 };
         if (carriedTons <= 0 || sell.tons > 0) {
-            if (sc > bestSafeSc) {
-                bestSafeSc = sc;
+            let landSc = sc;
+            if (sell.tons > 0) {
+                landSc += Math.min(4.0, sell.tons * 0.2);
+                if (planet.isStation) landSc += 1.8;
+                landSc += (sell.avgMult - 1) * 8.0;
+            }
+            if (landSc > bestSafeSc) {
+                bestSafeSc = landSc;
                 safePlanetId = planet.id;
                 safePlanetDist = d;
                 sellableAtSafe = sell.tons;
@@ -435,6 +452,7 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
             }
         }
     }
+    const hasUninhabitedHarvestSite = bestHarvSc !== -Infinity;
 
     const recentDps = computeRecentIncomingDps(brain, nowMs);
     const dogfightCache = getOrCreateDogfightCache(botEntity);
@@ -509,7 +527,7 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
     obs[35] = estimatedCargoCredits > sellableValueAtSafe
         ? clamp((estimatedCargoCredits - sellableValueAtSafe) / nextCost, 0, 1)
         : 0;
-    obs[36] = systemPlanets.length >= 2 ? clamp(1 - harvestPlanetDist / 3_500, 0, 1) : 0;
+    obs[36] = hasUninhabitedHarvestSite ? clamp(1 - harvestPlanetDist / 3_500, 0, 1) : 0;
     obs[37] = recentDps > 0.5 ? 1 : 0;
 
     // v3 Trade-ROI, Upgrade-Readiness & Proactive-Haul features (38..43)
@@ -527,6 +545,7 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
 
     let validMask = 0x7f;
     if (!bestOppUuid) validMask &= ~(1 << MacroModeAction.ATTACK_OPPORTUNITY);
+    if (!hasUninhabitedHarvestSite) validMask &= ~(1 << MacroModeAction.HARVEST_PLANET);
     if (bestOreWeight <= 0 || carriedTons >= cargoCap) validMask &= ~(1 << MacroModeAction.SCOOP_LOOT);
     // When cargo hold is full, masking gather/harvest prevents full-hold stalling
     // while keeping HAUL_DOCK, ATTACK_OPPORTUNITY, and RETREAT_DOCK selectable!

@@ -2022,6 +2022,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     botIdForTelemetry,
                     macroWeights: getMacroWeightsForBot(botEntity, botState.botId, ruleset),
                     telemetry,
+                    marketMultiplierForPlanet: matchController
+                        ? (planetId, commodity) => matchController.getMarketMultiplier(planetId, commodity, time.time)
+                        : undefined,
                     switchBotMode,
                     clearHarvestBeam: () => clearBotHarvestBeam(botEntity, botUuid, runtime),
                     enterRetreat,

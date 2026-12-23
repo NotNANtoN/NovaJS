@@ -76,6 +76,8 @@ import {
 import { GameDataResource } from '../../nova/src/nova_plugin/game_data_resource';
 import { ArmorComponent, HealthPlugin, ShieldComponent } from '../../nova/src/nova_plugin/health_plugin';
 import {
+    MEGA_COMET_MAX_SPEED,
+    MEGA_COMET_MIN_SPEED,
     MEGA_SAFE_RADIUS,
     MEGA_STAR_CORONA_RADIUS,
 } from '../../nova/src/nova_plugin/mega_system_layout';
@@ -184,6 +186,7 @@ export class PersistentRealEcsMinerEnv {
     private synthGameData: GameDataInterface;
     private hasRetail: boolean;
     private forceRetailOnly: boolean;
+    private enableCometsAndSwarms: boolean;
     private retailAsteroidIds: string[];
     private synthAsteroidIds: string[];
 
@@ -209,12 +212,14 @@ export class PersistentRealEcsMinerEnv {
         synthGameData: GameDataInterface,
         hasRetail: boolean,
         forceRetailOnly = false,
+        enableCometsAndSwarms = false,
     ) {
         this.rng = mulberry32(seed);
         this.retailGameData = retailGameData;
         this.synthGameData = synthGameData;
         this.hasRetail = hasRetail;
         this.forceRetailOnly = forceRetailOnly;
+        this.enableCometsAndSwarms = enableCometsAndSwarms;
         this.gameData = hasRetail ? retailGameData : synthGameData;
 
         const rAst = Object.keys((retailGameData.data.Asteroid as { gotten?: Record<string, unknown> }).gotten ?? {});
@@ -310,7 +315,13 @@ export class PersistentRealEcsMinerEnv {
         return !ar || ar.current > 0;
     }
 
-    private spawnBeltAsteroid(nearX: number, nearY: number, minDist = 180, maxDist = 780): void {
+    private spawnBeltAsteroid(
+        nearX: number,
+        nearY: number,
+        minDist = 180,
+        maxDist = 780,
+        kind: 'belt' | 'comet' | 'swarm' = 'belt',
+    ): void {
         const ids = this.gameData === this.retailGameData ? this.retailAsteroidIds : this.synthAsteroidIds;
         const astId = ids[Math.floor(this.rng() * ids.length)]!;
         const data = this.gameData.data.Asteroid.getCached(astId);
@@ -330,13 +341,35 @@ export class PersistentRealEcsMinerEnv {
                 break;
             }
         }
-        const driftAng = this.rng() * Math.PI * 2;
-        const driftSpd = 15 + this.rng() * 55;
-        const ast = makeAsteroid(
-            astId,
-            new Position(x, y),
-            new Vector(Math.cos(driftAng) * driftSpd, Math.sin(driftAng) * driftSpd),
-        );
+        const isComet = kind === 'comet';
+        const isSwarm = kind === 'swarm';
+        let vx: number;
+        let vy: number;
+        if (isComet) {
+            const r = Math.max(1, Math.hypot(x, y));
+            const tangSign = this.rng() < 0.5 ? 1 : -1;
+            const tx = (-y / r) * tangSign;
+            const ty = (x / r) * tangSign;
+            const rx = -x / r;
+            const ry = -y / r;
+            const radialBias = (this.rng() - 0.5) * 0.45;
+            const norm = Math.hypot(tx + rx * radialBias, ty + ry * radialBias);
+            const spd = MEGA_COMET_MIN_SPEED + this.rng() * (MEGA_COMET_MAX_SPEED - MEGA_COMET_MIN_SPEED);
+            vx = ((tx + rx * radialBias) / norm) * spd;
+            vy = ((ty + ry * radialBias) / norm) * spd;
+        } else if (isSwarm) {
+            const r = Math.max(1, Math.hypot(x, y));
+            const tangSign = this.rng() < 0.5 ? 1 : -1;
+            const spd = 110 + this.rng() * 55;
+            vx = (-y / r) * tangSign * spd;
+            vy = (x / r) * tangSign * spd;
+        } else {
+            const driftAng = this.rng() * Math.PI * 2;
+            const driftSpd = 15 + this.rng() * 55;
+            vx = Math.cos(driftAng) * driftSpd;
+            vy = Math.sin(driftAng) * driftSpd;
+        }
+        const ast = makeAsteroid(astId, new Position(x, y), new Vector(vx, vy), isComet, isSwarm);
         // Populate sync components immediately so the rock is shootable on tick 1!
         const strength = Math.max(18, Math.min(130, data.strength || 40));
         ast.components.set(AsteroidDataComponent, data);
@@ -344,7 +377,7 @@ export class PersistentRealEcsMinerEnv {
         ast.components.set(ArmorComponent, new Stat({ current: strength, max: strength, min: 0, recharge: 0 }));
         ast.components.set(MovementPhysicsComponent, {
             acceleration: 0,
-            maxVelocity: 90,
+            maxVelocity: isComet ? 240 : isSwarm ? 200 : 90,
             movementType: MovementType.INERTIAL,
             turnRate: 0.4,
         });
@@ -354,7 +387,7 @@ export class PersistentRealEcsMinerEnv {
         const budget = this.world.resources.get(EntityBudgetResource);
         if (budget) reserveEntity(budget, ast, 'asteroid');
 
-        const uid = `ast-${++this.asteroidCounter}`;
+        const uid = `${isComet ? 'comet' : isSwarm ? 'swarm' : 'ast'}-${++this.asteroidCounter}`;
         this.world.entities.set(uid, ast);
         this.prevRockHp.set(uid, strength);
         this.prevRockMaxHp.set(uid, strength);
@@ -460,10 +493,15 @@ export class PersistentRealEcsMinerEnv {
         this.prevCargoTons = 0;
         this.prevCargoValue = 0;
 
-        // Spawn belt asteroids
+        // Spawn belt asteroids (plus comets & solar-slingshot rocks when enabled via flags & 4)
         this.targetRocks = 7 + Math.floor(this.rng() * 4);
         for (let i = 0; i < this.targetRocks; i++) {
-            this.spawnBeltAsteroid(this.centerX, this.centerY, 150, 720);
+            let kind: 'belt' | 'comet' | 'swarm' = 'belt';
+            if (this.enableCometsAndSwarms) {
+                if (i === 0) kind = 'comet';
+                else if (i <= 2 && this.rng() < 0.65) kind = 'swarm';
+            }
+            this.spawnBeltAsteroid(this.centerX, this.centerY, 150, 720, kind);
         }
 
         // 50% of episodes: spawn a roaming rival/predator ship nearby so Brain 2 learns
@@ -783,6 +821,7 @@ export class PersistentRealEcsMinerEnv {
         tonsGain: number;
         rocksShattered: number;
         hazardTick: number;
+        creditsGain: number;
     } {
         this.missedShotsThisStep = 0;
         const agent = this.world.entities.get(this.agentUuid);
@@ -827,6 +866,7 @@ export class PersistentRealEcsMinerEnv {
 
         let reward = 0;
         let tonsGain = 0;
+        let creditsGain = 0;
         let rocksShattered = 0;
         let hazardTick = 0;
 
@@ -869,6 +909,7 @@ export class PersistentRealEcsMinerEnv {
             }
             tonsGain = Math.max(0, nowTons - this.prevCargoTons);
             const valGain = Math.max(0, nowVal - this.prevCargoValue);
+            creditsGain = valGain;
             if (tonsGain > 0) {
                 const avgPrice = valGain / Math.max(1, tonsGain);
                 const rarityMult = avgPrice >= 8_000 ? 2.5 : avgPrice >= 4_000 ? 1.8 : avgPrice >= 1_800 ? 1.3 : 1.0;
@@ -915,8 +956,20 @@ export class PersistentRealEcsMinerEnv {
             }
 
             // Replenish belt around agent so there are always fresh rocks to chain!
+            let activeComets = 0;
+            if (this.enableCometsAndSwarms) {
+                for (const [, ent] of this.world.entities) {
+                    const a = ent.components.get(AsteroidComponent);
+                    if (a?.isComet) activeComets++;
+                }
+            }
             while (activeRocks < this.targetRocks) {
-                this.spawnBeltAsteroid(am.position.x, am.position.y, 240, 720);
+                let kind: 'belt' | 'comet' | 'swarm' = 'belt';
+                if (this.enableCometsAndSwarms) {
+                    if (activeComets < 1) { kind = 'comet'; activeComets++; }
+                    else if (this.rng() < 0.22) kind = 'swarm';
+                }
+                this.spawnBeltAsteroid(am.position.x, am.position.y, 240, 720, kind);
                 activeRocks++;
             }
         }
@@ -934,7 +987,7 @@ export class PersistentRealEcsMinerEnv {
         }
 
         const obs = done ? this.reset() : this.getObservation();
-        return { obs, reward, done, tonsGain, rocksShattered, hazardTick };
+        return { obs, reward, done, tonsGain, rocksShattered, hazardTick, creditsGain };
     }
 }
 
@@ -943,6 +996,7 @@ if (process.argv.includes('--worker')) {
     const synthData = buildConquestSimGameData();
     let envs: PersistentRealEcsMinerEnv[] = [];
     let emitV5Obs = false;
+    let emitCreditsMetric = false;
     let buf = Buffer.alloc(0);
 
     const writeFrame = (payload: Uint8Array) => {
@@ -961,6 +1015,8 @@ if (process.argv.includes('--worker')) {
             const flags = msg.length >= 13 ? msg.readUInt32LE(9) : 0;
             const forceRetail = (flags & 1) !== 0;
             emitV5Obs = (flags & 2) !== 0;
+            const enableComets = (flags & 4) !== 0;
+            emitCreditsMetric = enableComets;
             const dim = emitV5Obs ? MINER_V5_OBS_DIM : MINER_OBS_DIM;
             envs = [];
             const obsAll = new Float32Array(numEnvs * dim);
@@ -971,6 +1027,7 @@ if (process.argv.includes('--worker')) {
                     synthData,
                     retailLoaded.isRetail,
                     forceRetail,
+                    enableComets,
                 );
                 envs.push(env);
                 obsAll.set(emitV5Obs ? env.getV5Observation() : env.getObservation(), i * dim);
@@ -980,7 +1037,8 @@ if (process.argv.includes('--worker')) {
             // STEP(actions[N * 4]) or heuristic baseline if flags==1 in cmd 7
             const n = envs.length;
             const dim = emitV5Obs ? MINER_V5_OBS_DIM : MINER_OBS_DIM;
-            const outFloats = new Float32Array(n * (dim + 5));
+            const mStride = emitCreditsMetric ? 6 : 5;
+            const outFloats = new Float32Array(n * (dim + mStride));
             const actSlice = new Float32Array(MINER_ACT_DIM);
             for (let i = 0; i < n; i++) {
                 const base = 1 + i * MINER_ACT_DIM * 4;
@@ -989,19 +1047,21 @@ if (process.argv.includes('--worker')) {
                 }
                 const res = envs[i]!.step(actSlice);
                 outFloats.set(emitV5Obs ? envs[i]!.getV5Observation() : res.obs, i * dim);
-                const mBase = n * dim + i * 5;
+                const mBase = n * dim + i * mStride;
                 outFloats[mBase] = res.reward;
                 outFloats[mBase + 1] = res.done ? 1 : 0;
                 outFloats[mBase + 2] = res.tonsGain;
                 outFloats[mBase + 3] = res.rocksShattered;
                 outFloats[mBase + 4] = res.hazardTick;
+                if (emitCreditsMetric) outFloats[mBase + 5] = res.creditsGain;
             }
             writeFrame(new Uint8Array(outFloats.buffer));
         } else if (cmd === 7) {
             // STEP_HEURISTIC() — steps all envs with the built-in heuristic miner for exact apples-to-apples benchmark!
             const n = envs.length;
             const dim = emitV5Obs ? MINER_V5_OBS_DIM : MINER_OBS_DIM;
-            const outFloats = new Float32Array(n * (dim + 5));
+            const mStride = emitCreditsMetric ? 6 : 5;
+            const outFloats = new Float32Array(n * (dim + mStride));
             const obsSlice = new Float32Array(MINER_OBS_DIM);
             const actSlice = new Float32Array(MINER_ACT_DIM);
             for (let i = 0; i < n; i++) {
@@ -1009,12 +1069,13 @@ if (process.argv.includes('--worker')) {
                 envs[i]!.computeHeuristicAction(obsSlice, actSlice);
                 const res = envs[i]!.step(actSlice);
                 outFloats.set(emitV5Obs ? envs[i]!.getV5Observation() : res.obs, i * dim);
-                const mBase = n * dim + i * 5;
+                const mBase = n * dim + i * mStride;
                 outFloats[mBase] = res.reward;
                 outFloats[mBase + 1] = res.done ? 1 : 0;
                 outFloats[mBase + 2] = res.tonsGain;
                 outFloats[mBase + 3] = res.rocksShattered;
                 outFloats[mBase + 4] = res.hazardTick;
+                if (emitCreditsMetric) outFloats[mBase + 5] = res.creditsGain;
             }
             writeFrame(new Uint8Array(outFloats.buffer));
         } else if (cmd === 6) {
