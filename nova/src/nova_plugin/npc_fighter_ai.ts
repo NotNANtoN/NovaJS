@@ -45,14 +45,22 @@ import {
     applyDogfightFlightAction,
     applyDogfightWeaponAction,
     buildDogfightObservation,
+    copyDogfightCoreToV5,
     DogfightObsInput,
     DogfightThreatSnapshot,
     evalDogfightPolicy,
     extractShipWeaponCapabilities,
     getOrCreateDogfightCache,
+    packDogfightV5Proj,
+    packDogfightV5Threat,
     SCRATCH_DOGFIGHT_OBS,
+    SCRATCH_DOGFIGHT_V5_OBS,
     SCRATCH_WEAPON_CAPS,
     updateDogfightTemporalCache,
+    V5_MAX_PROJS,
+    V5_MAX_THREATS,
+    V5_PROJ_COUNT_OFF,
+    V5_THR_COUNT_OFF,
 } from "./conquest/dogfight_mlp";
 import {
     getDogfightWeightsForBot,
@@ -132,6 +140,15 @@ const SCRATCH_OBS_INPUT: DogfightObsInput = {
     projX1: 0, projY1: 0, projVx1: 0, projVy1: 0, projUrg1: 0,
     projX2: 0, projY2: 0, projVx2: 0, projVy2: 0, projUrg2: 0,
 };
+// Zero-allocation insertion buffers for v5 DeepSets multi-entity observation packing
+const SCRATCH_V5_PROJ_KEY = new Float64Array(V5_MAX_PROJS);
+const SCRATCH_V5_PROJ_PX = new Float64Array(V5_MAX_PROJS);
+const SCRATCH_V5_PROJ_PY = new Float64Array(V5_MAX_PROJS);
+const SCRATCH_V5_PROJ_VX = new Float64Array(V5_MAX_PROJS);
+const SCRATCH_V5_PROJ_VY = new Float64Array(V5_MAX_PROJS);
+const SCRATCH_V5_PROJ_GD = new Uint8Array(V5_MAX_PROJS);
+const SCRATCH_V5_THR_DSQ = new Float64Array(V5_MAX_THREATS);
+const SCRATCH_V5_THR_IDX: number[] = new Array(V5_MAX_THREATS).fill(0);
 
 const NearbyProjectilesQuery = new Query([
     UUID,
@@ -708,7 +725,122 @@ export const FollowAI = new System({
 
                 buildDogfightObservation(SCRATCH_OBS_INPUT, SCRATCH_DOGFIGHT_OBS);
                 const dogfightWeights = getDogfightWeightsForBot(selfEntity, conquestBot.botId, realmMode);
-                if (evalDogfightPolicy(SCRATCH_DOGFIGHT_OBS, cache.actions, dogfightWeights, cache.gruHidden)) {
+                let evalOk = false;
+                if (dogfightWeights?.arch === 'deepsets_gru_v5') {
+                    copyDogfightCoreToV5(SCRATCH_DOGFIGHT_OBS, SCRATCH_DOGFIGHT_V5_OBS);
+                    const theta = movementState.rotation.angle;
+                    const sinT = Math.sin(theta);
+                    const cosT = Math.cos(theta);
+                    // Pack up to 12 most urgent incoming hostile projectiles (guided prioritized)
+                    let vpCount = 0;
+                    for (let i = 0; i < nearbyProjectiles.length; i++) {
+                        const row = nearbyProjectiles[i]!;
+                        const pSrc = row[3];
+                        const pOwn = row[4]?.owner;
+                        if (pSrc === selfUuid || pOwn === selfUuid) continue;
+                        const pMov = row[1];
+                        const rx = wrappedDelta(selfX, pMov.position.x);
+                        const ry = wrappedDelta(selfY, pMov.position.y);
+                        if (rx * rx + ry * ry > 950 * 950) continue;
+                        const rvx = pMov.velocity.x - selfVx;
+                        const rvy = pMov.velocity.y - selfVy;
+                        const vSq = rvx * rvx + rvy * rvy;
+                        const pWeap = gameData.data.Weapon.getCached(row[2].id);
+                        const isGuided = pWeap && pWeap.type === 'ProjectileWeaponData'
+                            && (pWeap.guidance === 'guided' || pWeap.guidance === 'rocket') ? 1 : 0;
+                        const closingDot = -(rx * rvx + ry * rvy);
+                        if (!isGuided && closingDot <= 0) continue;
+                        const tca = vSq > 1e-3 ? Math.max(0, closingDot / vSq) : 2.2;
+                        if (tca > 2.2) continue;
+                        const missDist = Math.hypot(rx + rvx * tca, ry + rvy * tca);
+                        if (!isGuided && missDist > 280) continue;
+                        const key = isGuided ? tca * 0.55 : tca;
+                        if (vpCount < V5_MAX_PROJS || key < SCRATCH_V5_PROJ_KEY[V5_MAX_PROJS - 1]!) {
+                            let pos = vpCount < V5_MAX_PROJS ? vpCount : V5_MAX_PROJS - 1;
+                            if (vpCount < V5_MAX_PROJS) vpCount++;
+                            while (pos > 0 && key < SCRATCH_V5_PROJ_KEY[pos - 1]!) {
+                                SCRATCH_V5_PROJ_KEY[pos] = SCRATCH_V5_PROJ_KEY[pos - 1]!;
+                                SCRATCH_V5_PROJ_PX[pos] = SCRATCH_V5_PROJ_PX[pos - 1]!;
+                                SCRATCH_V5_PROJ_PY[pos] = SCRATCH_V5_PROJ_PY[pos - 1]!;
+                                SCRATCH_V5_PROJ_VX[pos] = SCRATCH_V5_PROJ_VX[pos - 1]!;
+                                SCRATCH_V5_PROJ_VY[pos] = SCRATCH_V5_PROJ_VY[pos - 1]!;
+                                SCRATCH_V5_PROJ_GD[pos] = SCRATCH_V5_PROJ_GD[pos - 1]!;
+                                pos--;
+                            }
+                            SCRATCH_V5_PROJ_KEY[pos] = key;
+                            SCRATCH_V5_PROJ_PX[pos] = pMov.position.x;
+                            SCRATCH_V5_PROJ_PY[pos] = pMov.position.y;
+                            SCRATCH_V5_PROJ_VX[pos] = pMov.velocity.x;
+                            SCRATCH_V5_PROJ_VY[pos] = pMov.velocity.y;
+                            SCRATCH_V5_PROJ_GD[pos] = isGuided;
+                        }
+                    }
+                    SCRATCH_DOGFIGHT_V5_OBS[V5_PROJ_COUNT_OFF] = vpCount;
+                    for (let k = 0; k < vpCount; k++) {
+                        packDogfightV5Proj(
+                            SCRATCH_DOGFIGHT_V5_OBS, k,
+                            selfX, selfY, selfVx, selfVy, cosT, sinT,
+                            SCRATCH_V5_PROJ_PX[k]!, SCRATCH_V5_PROJ_PY[k]!,
+                            SCRATCH_V5_PROJ_VX[k]!, SCRATCH_V5_PROJ_VY[k]!,
+                            SCRATCH_V5_PROJ_GD[k]!,
+                        );
+                    }
+                    // Pack up to 6 nearest non-primary living hostile ships
+                    let vtCount = 0;
+                    for (let i = 0; i < nearbyShips.length; i++) {
+                        const row = nearbyShips[i]!;
+                        const u = row[0];
+                        if (u === selfUuid || u === target.target || isNearbyShipUnavailable(row)) continue;
+                        const dx = wrappedDelta(selfX, row[1].position.x);
+                        const dy = wrappedDelta(selfY, row[1].position.y);
+                        const dSq = dx * dx + dy * dy;
+                        if (vtCount < V5_MAX_THREATS || dSq < SCRATCH_V5_THR_DSQ[V5_MAX_THREATS - 1]!) {
+                            let pos = vtCount < V5_MAX_THREATS ? vtCount : V5_MAX_THREATS - 1;
+                            if (vtCount < V5_MAX_THREATS) vtCount++;
+                            while (pos > 0 && dSq < SCRATCH_V5_THR_DSQ[pos - 1]!) {
+                                SCRATCH_V5_THR_DSQ[pos] = SCRATCH_V5_THR_DSQ[pos - 1]!;
+                                SCRATCH_V5_THR_IDX[pos] = SCRATCH_V5_THR_IDX[pos - 1]!;
+                                pos--;
+                            }
+                            SCRATCH_V5_THR_DSQ[pos] = dSq;
+                            SCRATCH_V5_THR_IDX[pos] = i;
+                        }
+                    }
+                    SCRATCH_DOGFIGHT_V5_OBS[V5_THR_COUNT_OFF] = vtCount;
+                    for (let k = 0; k < vtCount; k++) {
+                        const row = nearbyShips[SCRATCH_V5_THR_IDX[k]!]!;
+                        const tEnt = entities.get(row[0]);
+                        const tSh = tEnt?.components.get(ShieldComponent);
+                        const tAr = tEnt?.components.get(ArmorComponent);
+                        const tMax = (tSh?.max ?? 0) + (tAr?.max ?? 0);
+                        const tCur = Math.max(0, tSh?.current ?? 0) + Math.max(0, tAr?.current ?? 0);
+                        const tProf = evaluateShipCombatProfile({
+                            shipId: row[2].id,
+                            botTier: row[6]?.tier,
+                            shipData: row[5],
+                            shield: tSh,
+                            armor: tAr,
+                            weapons: tEnt?.components.get(WeaponsStateComponent),
+                            ownedOutfits: row[6]?.ownedOutfits,
+                            movementPhysics: tEnt?.components.get(MovementPhysicsComponent),
+                            gameData,
+                        });
+                        packDogfightV5Threat(
+                            SCRATCH_DOGFIGHT_V5_OBS, k,
+                            selfX, selfY, selfVx, selfVy, cosT, sinT,
+                            row[1].position.x, row[1].position.y,
+                            row[1].velocity.x, row[1].velocity.y,
+                            row[1].rotation.angle,
+                            tMax > 0 ? tCur / tMax : 1,
+                            selfProfile.combatRating,
+                            tProf.combatRating,
+                        );
+                    }
+                    evalOk = evalDogfightPolicy(SCRATCH_DOGFIGHT_V5_OBS, cache.actions, dogfightWeights, cache.gruHidden);
+                } else {
+                    evalOk = evalDogfightPolicy(SCRATCH_DOGFIGHT_OBS, cache.actions, dogfightWeights, cache.gruHidden);
+                }
+                if (evalOk) {
                     cache.disengageSignal = cache.actions[5]!;
                     cache.lastEvalMs = cache.lastEvalMs === -Infinity
                         ? nowMs - staggerOffset

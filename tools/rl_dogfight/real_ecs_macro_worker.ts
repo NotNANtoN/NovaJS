@@ -50,6 +50,7 @@ import {
 import {
     clearBotIdAiBackendOverrides,
     setBotIdAiBackendOverride,
+    setBotIdAiModelOverride,
     setFfaMegaRlMode,
 } from '../../nova/src/nova_plugin/conquest/rl_bot_config';
 import { upgradeCostForTier } from '../../nova/src/nova_plugin/conquest/runtime';
@@ -218,9 +219,11 @@ interface RunRequest {
     seed?: number;
     durationSec?: number;
     rlFraction?: number;
+    opponentMode?: 'heuristic' | 'v3' | 'mixed';
     temp?: number;
     deterministic?: boolean;
     forceRetail?: boolean;
+    dogfightWeightsPath?: string;
 }
 
 async function runOneMatch(
@@ -229,8 +232,9 @@ async function runOneMatch(
     hasRetail: boolean,
 ): Promise<Record<string, unknown>> {
     const seed = req.seed ?? 42;
-    const durationSec = req.durationSec ?? 150;
+    const durationSec = req.durationSec ?? 180;
     const rlFraction = req.rlFraction ?? 0.5;
+    const opponentMode = req.opponentMode ?? 'heuristic';
     const temp = req.temp ?? 1.0;
     const deterministic = Boolean(req.deterministic);
     const rng = mulberry32(seed);
@@ -240,7 +244,7 @@ async function runOneMatch(
         if (loaded) setMacroPolicyWeights(loaded);
     }
 
-    const useRetail = hasRetail && (req.forceRetail || rng() < 0.85);
+    const useRetail = hasRetail && (req.forceRetail || rng() < 0.90);
     const gameData = useRetail ? retailGameData : buildConquestSimGameData();
 
     setFfaMegaRlMode('always');
@@ -263,8 +267,8 @@ async function runOneMatch(
         const botId = initialRoster[i]!.botId;
         const idx = swap ? (initialRoster.length - 1 - i) : i;
         const isRl = idx < numRl;
-        setBotIdAiBackendOverride(botId, isRl ? 'rl' : 'heuristic');
         if (isRl) {
+            setBotIdAiModelOverride(botId, 'v4');
             rlSet.add(botId);
             tracks.set(botId, {
                 lastWorth: 0,
@@ -280,6 +284,12 @@ async function runOneMatch(
                 dockRecs: [],
                 shopRecs: [],
             });
+        } else if (opponentMode === 'v3') {
+            setBotIdAiModelOverride(botId, 'v3');
+        } else if (opponentMode === 'mixed') {
+            setBotIdAiModelOverride(botId, (idx % 2 === 0) ? 'v3' : 'heuristic');
+        } else {
+            setBotIdAiBackendOverride(botId, 'heuristic');
         }
     }
 
@@ -489,18 +499,18 @@ async function runOneMatch(
             last.rew += dWorth + dTier * 1.5 + dOutfits * 0.25 + dKills * 0.55 - dDeaths * 2.5;
             last.done = 1;
         }
-        // Assign Head C (Shopper) exact empirical 60-second forward match return from Head A rewards!
+        // Assign Head C (Shopper) exact empirical 90-second forward match return from Head A rewards!
         for (const sRec of tr.shopRecs) {
             let fwdRet = 0;
             let gammaPow = 1.0;
             for (const mRec of tr.modeRecs) {
-                if (mRec.timeMs > sRec.timeMs && mRec.timeMs <= sRec.timeMs + 60_000) {
+                if (mRec.timeMs > sRec.timeMs && mRec.timeMs <= sRec.timeMs + 90_000) {
                     fwdRet += gammaPow * mRec.rew;
                     gammaPow *= 0.99;
                 }
             }
             // Add final match standing bonus so long-horizon compounding outfits/hulls win!
-            sRec.rew = fwdRet + (snap.worth / 120_000) * 0.35 + snap.tier * 0.25;
+            sRec.rew = fwdRet + (snap.worth / 120_000) * 0.50 + snap.tier * 0.35;
         }
 
         // If bot survived >= 12s after its last undock, reward that Head B undock!
@@ -586,7 +596,17 @@ if (process.argv.includes('--worker')) {
             if (req.cmd === 'quit') {
                 process.exit(0);
             } else if (req.cmd === 'reload_micro') {
-                reloadMicroBrains();
+                if (req.dogfightWeightsPath && fs.existsSync(req.dogfightWeightsPath)) {
+                    try {
+                        const raw = JSON.parse(fs.readFileSync(req.dogfightWeightsPath, 'utf8')) as DogfightMlpWeightsJson;
+                        const loaded = loadDogfightWeights(raw);
+                        if (loaded) setDogfightWeights(loaded);
+                    } catch {
+                        // keep existing
+                    }
+                } else {
+                    reloadMicroBrains();
+                }
                 writeFrame({ ok: true });
             } else if (req.cmd === 'run') {
                 const res = await runOneMatch(req, retailLoaded.gameData as MockGameData, retailLoaded.isRetail);

@@ -158,6 +158,8 @@ async function runHeadToHead(numMatches = 4, durationSec = 180, useRetail = fals
 const useRetailFlag = process.argv.includes('--retail');
 const allRlFlag = process.argv.includes('--all-rl');
 const useV2Baseline = process.argv.includes('--v2-baseline');
+const dogfightPathIdx = process.argv.indexOf('--dogfight-weights');
+const minerPathIdx = process.argv.indexOf('--miner-weights');
 const matchesArgIdx = process.argv.indexOf('--matches');
 const numMatchesArg = matchesArgIdx >= 0 ? Math.max(1, Number(process.argv[matchesArgIdx + 1]) || 4) : 4;
 const durArgIdx = process.argv.indexOf('--duration');
@@ -172,6 +174,20 @@ if (useV2Baseline) {
     if (mw) setMinerWeights(mw);
     if (pw) setMacroPolicyWeights(pw);
     console.log('[eval_full_ffa_mega_ecs] Loaded frozen v2 champion weights for apples-to-apples baseline!');
+}
+if (dogfightPathIdx >= 0 && process.argv[dogfightPathIdx + 1]) {
+    const dp = path.resolve(process.argv[dogfightPathIdx + 1]!);
+    const dw = loadDogfightWeights(JSON.parse(fs.readFileSync(dp, 'utf8')) as DogfightMlpWeightsJson);
+    if (!dw) throw new Error(`Failed to load dogfight weights from ${dp}`);
+    setDogfightWeights(dw);
+    console.log(`[eval_full_ffa_mega_ecs] Loaded dogfight weights (${dw.arch}) from ${dp}`);
+}
+if (minerPathIdx >= 0 && process.argv[minerPathIdx + 1]) {
+    const mp = path.resolve(process.argv[minerPathIdx + 1]!);
+    const mw = loadMinerWeights(JSON.parse(fs.readFileSync(mp, 'utf8')) as MinerMlpWeightsJson);
+    if (!mw) throw new Error(`Failed to load miner weights from ${mp}`);
+    setMinerWeights(mw);
+    console.log(`[eval_full_ffa_mega_ecs] Loaded miner weights (${mw.arch}) from ${mp}`);
 }
 
 await runHeadToHead(numMatchesArg, durationArg, useRetailFlag, allRlFlag);
