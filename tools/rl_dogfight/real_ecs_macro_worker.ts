@@ -44,6 +44,7 @@ import {
     MacroPolicyWeightsJson,
     setMacroPolicyWeights,
     setMacroTrainingHook,
+    setMacroV3Weights,
     SHOPPER_FEAT_DIM,
     SHOPPER_H1,
 } from '../../nova/src/nova_plugin/conquest/macro_policy_mlp';
@@ -216,6 +217,7 @@ function sampleSoftmax(scores: number[], temp: number, deterministic: boolean, r
 interface RunRequest {
     cmd: 'run' | 'reload_micro' | 'quit';
     weights?: MacroPolicyWeightsJson;
+    oppWeights?: MacroPolicyWeightsJson;
     seed?: number;
     durationSec?: number;
     rlFraction?: number;
@@ -242,6 +244,10 @@ async function runOneMatch(
     if (req.weights) {
         const loaded = loadMacroPolicyWeights(req.weights);
         if (loaded) setMacroPolicyWeights(loaded);
+    }
+    if (req.oppWeights) {
+        const loadedOpp = loadMacroPolicyWeights(req.oppWeights);
+        if (loadedOpp) setMacroV3Weights(loadedOpp);
     }
 
     const useRetail = hasRetail && (req.forceRetail || rng() < 0.90);

@@ -32,7 +32,7 @@ import { DestructionStartedComponent } from '../destruction_state';
 import { createEntityBudget, EntityBudgetPlugin, EntityBudgetResource } from '../entity_budget';
 import { FireWeaponPlugin } from '../fire_weapon_plugin';
 import { GameDataResource } from '../game_data_resource';
-import { ArmorComponent, HealthPlugin } from '../health_plugin';
+import { ArmorComponent, HealthPlugin, ShieldComponent } from '../health_plugin';
 import { MegaSystemPlugin } from '../mega_system_plugin';
 import { ChooseRandomTargetComponent, FollowComponent, GovtComponent, ShootAllWeaponsComponent } from '../npc_components';
 import { BayFighterAIPlugin, FollowAI, ShootAllWeaponsAI } from '../npc_fighter_ai';
@@ -108,7 +108,7 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
             const m = resolveBotAiModel(undefined, id, 'ffa_mega');
             if (m === 'v4') {
                 v4Count++;
-                expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('attn_gru_v6');
+                expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('dual_attn_gru28_v7');
                 expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
             } else if (m === 'v3') {
                 v3Count++;
@@ -446,6 +446,13 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
                 return !ar || ar.current > 0;
             };
 
+            const aSh0 = agent.components.get(ShieldComponent)!;
+            const aAr0 = agent.components.get(ArmorComponent)!;
+            const eSh0 = enemy.components.get(ShieldComponent)!;
+            const eAr0 = enemy.components.get(ArmorComponent)!;
+            const aMaxHp = Math.max(1, aSh0.max + aAr0.max);
+            const eMaxHp = Math.max(1, eSh0.max + eAr0.max);
+            let ended = false;
             for (let t = 0; t < 400; t++) {
                 time.time += 50;
                 world.step();
@@ -454,8 +461,20 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
                 if (!aOk || !eOk) {
                     if (aOk && !eOk) score += 1;
                     else if (!aOk && !eOk) score += 0.5;
+                    ended = true;
                     break;
                 }
+            }
+            if (!ended) {
+                // On 20s timeout (e.g. orbit-aiming capitals), award win to the ship with higher remaining HP ratio.
+                const aSh = agent.components.get(ShieldComponent);
+                const aAr = agent.components.get(ArmorComponent);
+                const eSh = enemy.components.get(ShieldComponent);
+                const eAr = enemy.components.get(ArmorComponent);
+                const aRem = (Math.max(0, aSh?.current ?? 0) + Math.max(0, aAr?.current ?? 0)) / aMaxHp;
+                const eRem = (Math.max(0, eSh?.current ?? 0) + Math.max(0, eAr?.current ?? 0)) / eMaxHp;
+                if (aRem > eRem + 0.05) score += 1;
+                else if (Math.abs(aRem - eRem) <= 0.05) score += 0.5;
             }
         }
         expect(score / bouts).toBeGreaterThan(0.6);

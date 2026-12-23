@@ -126,6 +126,14 @@ import {
     V5_THR_H,
     V5_THR_OUT,
     V5_TRUNK_IN,
+    V7_GRU_H,
+    V7_PROJ_H,
+    V7_PROJ_HEADS,
+    V7_PROJ_OUT,
+    V7_RES_H,
+    V7_THR_H,
+    V7_THR_OUT,
+    V7_TRUNK_IN,
 } from '../../nova/src/nova_plugin/conquest/dogfight_mlp';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -346,6 +354,9 @@ export class PersistentRealEcsDogfightV5Env {
     private forceFastFighter = false;
     private fastFighterMix = false;
     private usePerpMiss = false;
+    private v65LeagueMix = false;
+    private v78LeagueMix = false;
+    private highMobilityFinisher = false;
     private hardDodgePenalty = 1.45;
     private forceOpponentKind: OpponentKind | null = null;
     private forceLeagueSlot = -1;
@@ -362,6 +373,10 @@ export class PersistentRealEcsDogfightV5Env {
             fastFighterMix?: boolean;
             usePerpMiss?: boolean;
             hardDodge?: boolean;
+            extraHardDodge?: boolean;
+            v65LeagueMix?: boolean;
+            v78LeagueMix?: boolean;
+            highMobilityFinisher?: boolean;
             forceOpponentKind?: OpponentKind;
             forceLeagueSlot?: number;
         },
@@ -376,7 +391,10 @@ export class PersistentRealEcsDogfightV5Env {
         this.forceFastFighter = Boolean(options?.forceFastFighter);
         this.fastFighterMix = Boolean(options?.fastFighterMix);
         this.usePerpMiss = Boolean(options?.usePerpMiss);
-        this.hardDodgePenalty = options?.hardDodge ? 1.85 : 1.45;
+        this.v65LeagueMix = Boolean(options?.v65LeagueMix);
+        this.v78LeagueMix = Boolean(options?.v78LeagueMix);
+        this.highMobilityFinisher = Boolean(options?.highMobilityFinisher);
+        this.hardDodgePenalty = options?.extraHardDodge ? 2.05 : (options?.hardDodge ? 1.85 : 1.45);
         this.forceOpponentKind = options?.forceOpponentKind ?? null;
         this.forceLeagueSlot = options?.forceLeagueSlot ?? -1;
 
@@ -572,8 +590,22 @@ export class PersistentRealEcsDogfightV5Env {
                 const roll = this.rng();
                 if (leagueCount > 0 && roll < this.leagueProb) {
                     kind = 'league';
-                    // Bias 60% toward Slot 0 (full-strength v4-GRU!) so v5.5 directly solves its jousting gap!
-                    if (leagueCount <= 2) {
+                    // Bias toward top champions so policy climbs monotonically without forgetting!
+                    if (this.v78LeagueMix && leagueCount >= 3) {
+                        const lr = this.rng();
+                        if (lr < 0.32 && leaguePolicies[1]) slot = 1;      // Heavy v3 ResNet pressure (fixes 44.9% hole!)
+                        else if (lr < 0.57 && leaguePolicies[2]) slot = 2; // v6 champion
+                        else if (lr < 0.77 && leaguePolicies[0]) slot = 0; // v4-GRU champion
+                        else if (leagueCount > 3) slot = 3 + Math.floor(this.rng() * (leagueCount - 3));
+                        else slot = 2;
+                    } else if (this.v65LeagueMix && leagueCount >= 3) {
+                        const lr = this.rng();
+                        if (lr < 0.40 && leaguePolicies[2]) slot = 2;      // v6 champion
+                        else if (lr < 0.65 && leaguePolicies[0]) slot = 0; // v4-GRU champion
+                        else if (lr < 0.77 && leaguePolicies[1]) slot = 1; // v3 ResNet champion
+                        else if (leagueCount > 3) slot = 3 + Math.floor(this.rng() * (leagueCount - 3));
+                        else slot = 2;
+                    } else if (leagueCount <= 2) {
                         slot = this.rng() < 0.72 ? 0 : 1;
                     } else if (this.rng() < 0.60 && leaguePolicies[0]) {
                         slot = 0; // Heavy pressure vs v4-GRU!
@@ -597,7 +629,7 @@ export class PersistentRealEcsDogfightV5Env {
                 uuid: eUuid, kind, leagueSlot: slot,
                 strafeSign: this.rng() < 0.5 ? 1 : -1,
                 strafeFlipTick: 15 + Math.floor(this.rng() * 20),
-                gruHidden: new Float32Array(DOGFIGHT_GRU_H),
+                gruHidden: new Float32Array(V7_GRU_H),
             });
         }
 
@@ -925,8 +957,8 @@ export class PersistentRealEcsDogfightV5Env {
                 }
             } else if (ctrl.kind === 'league' && ctrl.leagueSlot >= 0 && leaguePolicies[ctrl.leagueSlot]) {
                 const pol = leaguePolicies[ctrl.leagueSlot]!;
-                if (pol.arch === 'deepsets_gru_v5' || pol.arch === 'attn_gru_v6') {
-                    this.getObservationsFor(ctrl.uuid, SCRATCH_OBS68, SCRATCH_ENEMY_V5_OBS, pol.arch === 'attn_gru_v6');
+                if (pol.arch === 'deepsets_gru_v5' || pol.arch === 'attn_gru_v6' || pol.arch === 'dual_attn_gru28_v7') {
+                    this.getObservationsFor(ctrl.uuid, SCRATCH_OBS68, SCRATCH_ENEMY_V5_OBS, pol.arch === 'attn_gru_v6' || pol.arch === 'dual_attn_gru28_v7');
                     evalDogfightPolicy(SCRATCH_ENEMY_V5_OBS, SCRATCH_ENEMY_ACT, pol, ctrl.gruHidden);
                 } else {
                     this.getObservationsFor(ctrl.uuid, SCRATCH_OBS68);
@@ -1013,6 +1045,14 @@ export class PersistentRealEcsDogfightV5Env {
                     if (perimD > 0.30 && -dotStar > 0.10) reward -= 0.045 * perimD * (-dotStar);
                 }
             }
+            if (this.highMobilityFinisher && aliveEnemies > 0) {
+                const spd = Math.hypot(selfMov.velocity.x, selfMov.velocity.y);
+                const maxV = Math.max(40, agentAfter?.components.get(MovementPhysicsComponent)?.maxVelocity ?? 200);
+                // Small penalty for turtling/stalling at low throttle/speed so agent finishes kills cleanly!
+                if (minEnemyDist > 260 && (spd / maxV) < 0.55) {
+                    reward -= 0.004 * (0.55 - spd / maxV);
+                }
+            }
             if (dmgDealtNorm > 0 || minEnemyDist <= 1_100) this.stallTicks = 0;
             else {
                 this.stallTicks++;
@@ -1026,7 +1066,10 @@ export class PersistentRealEcsDogfightV5Env {
         else if (aliveEnemies === 0) { done = true; won = 1; }
         else if (this.stepCount >= MAX_EPISODE_STEPS) {
             done = true;
-            won = this.totalDmgDealtNorm > this.totalDmgTakenNorm + 0.05 ? 1 : 0;
+            // In highMobilityFinisher mode, timeouts give NO free win — must actually finish the kill!
+            won = this.highMobilityFinisher
+                ? 0
+                : (this.totalDmgDealtNorm > this.totalDmgTakenNorm + 0.05 ? 1 : 0);
         }
 
         const obs = done ? this.reset(this.stage) : this.getV5ObservationFor(this.agentUuid);
@@ -1053,6 +1096,45 @@ function decodeV5LeagueWeights(buf: Float32Array): DogfightMlpRuntime {
         + DOGFIGHT_RES_H * DOGFIGHT_GRU_H
         + DOGFIGHT_ACT_DIM * DOGFIGHT_RES_H + DOGFIGHT_ACT_DIM
         + DOGFIGHT_ACT_DIM * V5_CORE_DIM;
+    const v7Count =
+        V7_PROJ_H * V5_PROJ_DIM + V7_PROJ_H + V7_PROJ_OUT * V7_PROJ_H + V7_PROJ_OUT
+        + V7_PROJ_HEADS * V7_PROJ_OUT + V7_PROJ_HEADS
+        + V7_THR_H * V5_THR_DIM + V7_THR_H + V7_THR_OUT * V7_THR_H + V7_THR_OUT
+        + V7_THR_OUT + 1
+        + V7_RES_H * V7_TRUNK_IN + V7_RES_H
+        + 3 * V7_GRU_H * V7_RES_H + 3 * V7_GRU_H
+        + 3 * V7_GRU_H * V7_GRU_H + 3 * V7_GRU_H
+        + V7_RES_H * V7_RES_H + V7_RES_H
+        + V7_RES_H * V7_GRU_H
+        + DOGFIGHT_ACT_DIM * V7_RES_H + DOGFIGHT_ACT_DIM
+        + DOGFIGHT_ACT_DIM * V5_CORE_DIM;
+    if (buf.length === v7Count) {
+        const p1 = take(V7_PROJ_H * V5_PROJ_DIM), pb1 = take(V7_PROJ_H);
+        const p2 = take(V7_PROJ_OUT * V7_PROJ_H), pb2 = take(V7_PROJ_OUT);
+        const pa = take(V7_PROJ_HEADS * V7_PROJ_OUT), pabVec = take(V7_PROJ_HEADS);
+        const t1 = take(V7_THR_H * V5_THR_DIM), tb1 = take(V7_THR_H);
+        const t2 = take(V7_THR_OUT * V7_THR_H), tb2 = take(V7_THR_OUT);
+        const ta = take(V7_THR_OUT), tab = take(1)[0]!;
+        const w1 = take(V7_RES_H * V7_TRUNK_IN), b1 = take(V7_RES_H);
+        const wGi = take(3 * V7_GRU_H * V7_RES_H), bGi = take(3 * V7_GRU_H);
+        const wGh = take(3 * V7_GRU_H * V7_GRU_H), bGh = take(3 * V7_GRU_H);
+        const w2 = take(V7_RES_H * V7_RES_H), b2 = take(V7_RES_H);
+        const wG = take(V7_RES_H * V7_GRU_H);
+        const w3 = take(DOGFIGHT_ACT_DIM * V7_RES_H), b3 = take(DOGFIGHT_ACT_DIM);
+        const wSkip = take(DOGFIGHT_ACT_DIM * V5_CORE_DIM);
+        return {
+            version: 7,
+            arch: 'dual_attn_gru28_v7',
+            trained: true,
+            obsDim: V5_OBS_DIM,
+            h1: V7_RES_H,
+            h2: V7_RES_H,
+            gruDim: V7_GRU_H,
+            actDim: DOGFIGHT_ACT_DIM,
+            p1, pb1, p2, pb2, pa, pabVec, t1, tb1, t2, tb2, ta, tab,
+            w1, b1, wGi, bGi, wGh, bGh, w2, b2, wG, w3, b3, wSkip,
+        };
+    }
     const isV6 = buf.length === v5Count + V5_PROJ_OUT + 1 + V5_THR_OUT + 1;
     const p1 = take(V5_PROJ_H * V5_PROJ_DIM);
     const pb1 = take(V5_PROJ_H);
@@ -1109,9 +1191,17 @@ function preloadChampions(): void {
             // ignore
         }
     };
-    load('nova/src/nova_plugin/conquest/dogfight_mlp_weights.json', 0); // v4-GRU champion
-    load('nova/src/nova_plugin/conquest/dogfight_v3_weights.json', 1);  // v3 ResNet champion
-    load('tools/rl_dogfight/runs/v55_deepsets_gru_weights.json', 2);    // v5.5 DeepSets+GRU challenger
+    // Prefer explicit local snapshots so promoting a new champion into dogfight_mlp_weights.json
+    // never silently overwrites Slot 0 (v4-GRU) or Slot 2 (v6)!
+    const v4Path = fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/v4_gru_champion.json'))
+        ? 'tools/rl_dogfight/runs/v4_gru_champion.json'
+        : 'nova/src/nova_plugin/conquest/dogfight_mlp_weights.json';
+    load(v4Path, 0);                                                      // v4-GRU champion
+    load('nova/src/nova_plugin/conquest/dogfight_v3_weights.json', 1);    // v3 ResNet champion
+    const v6Path = fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/v6_champion.json'))
+        ? 'tools/rl_dogfight/runs/v6_champion.json'
+        : 'tools/rl_dogfight/runs/v55_deepsets_gru_weights.json';
+    load(v6Path, 2);                                                      // v6 Attn-DeepSets+GRU champion
 }
 
 if (process.argv.includes('--worker')) {
@@ -1145,6 +1235,11 @@ if (process.argv.includes('--worker')) {
             const hardDodge = (flags & 128) !== 0;
             const usePerpMiss = (flags & 256) !== 0;
             const forceV55 = (flags & 512) !== 0;
+            const forceV6 = (flags & 1024) !== 0;
+            const v65LeagueMix = (flags & 2048) !== 0;
+            const extraHardDodge = (flags & 4096) !== 0;
+            const v78LeagueMix = (flags & 8192) !== 0;
+            const highMobilityFinisher = (flags & 16384) !== 0;
             envs = [];
             const obsAll = new Float32Array(numEnvs * V5_OBS_DIM);
             for (let i = 0; i < numEnvs; i++) {
@@ -1157,8 +1252,12 @@ if (process.argv.includes('--worker')) {
                         fastFighterMix,
                         usePerpMiss,
                         hardDodge,
-                        forceOpponentKind: forceHeur ? 'heuristic' : (forceKiter ? 'kiter' : ((forceV4 || forceV3 || forceV55) ? 'league' : undefined)),
-                        forceLeagueSlot: forceV4 ? 0 : (forceV3 ? 1 : (forceV55 ? 2 : -1)),
+                        extraHardDodge,
+                        v65LeagueMix,
+                        v78LeagueMix,
+                        highMobilityFinisher,
+                        forceOpponentKind: forceHeur ? 'heuristic' : (forceKiter ? 'kiter' : ((forceV4 || forceV3 || forceV55 || forceV6) ? 'league' : undefined)),
+                        forceLeagueSlot: forceV4 ? 0 : (forceV3 ? 1 : ((forceV55 || forceV6) ? 2 : -1)),
                     },
                 );
                 envs.push(env);

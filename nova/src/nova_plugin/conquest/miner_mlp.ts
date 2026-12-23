@@ -39,21 +39,54 @@ export const MINER_OBS_DIM = 44;
 export const MINER_RES_H = 64;
 export const MINER_ACT_DIM = 4;
 
+// v5 Attention-DeepSets over top-6 asteroids + top-6 floating ore chunks (~16 KB int8 JSON)
+export const MINER_V5_MAX_ASTS = 6;
+export const MINER_V5_AST_DIM = 6;
+export const MINER_V5_MAX_ORES = 6;
+export const MINER_V5_ORE_DIM = 6;
+export const MINER_V5_SET_H = 12;
+export const MINER_V5_SET_OUT = 12;
+export const MINER_V5_AST_CNT_OFF = MINER_OBS_DIM; // 44
+export const MINER_V5_AST_DATA_OFF = MINER_OBS_DIM + 1; // 45..80
+export const MINER_V5_ORE_CNT_OFF = MINER_V5_AST_DATA_OFF + MINER_V5_MAX_ASTS * MINER_V5_AST_DIM; // 81
+export const MINER_V5_ORE_DATA_OFF = MINER_V5_ORE_CNT_OFF + 1; // 82..117
+export const MINER_V5_OBS_DIM = MINER_V5_ORE_DATA_OFF + MINER_V5_MAX_ORES * MINER_V5_ORE_DIM; // 118
+export const MINER_V5_TRUNK_IN = MINER_OBS_DIM + 4 * MINER_V5_SET_OUT; // 92
+
 export const MINER_HIDDEN1 = MINER_V2_H1;
 export const MINER_HIDDEN2 = MINER_V2_H2;
 
 export interface MinerMlpWeightsJson {
     version: number;
     trained: boolean;
-    arch?: 'mlp_tanh' | 'res_silu_rmsnorm';
+    arch?: 'mlp_tanh' | 'res_silu_rmsnorm' | 'attn_deepsets_miner_v5';
     obsDim: number;
+    coreDim?: number;
     hidden1: number;
     hidden2: number;
+    setH?: number;
+    setOut?: number;
     actDim: number;
+    scaleA1?: number;
+    scaleA2?: number;
+    scaleO1?: number;
+    scaleO2?: number;
     scaleW1?: number;
     scaleW2?: number;
     scaleW3?: number;
     scaleWskip?: number;
+    a1?: number[] | string;
+    ab1?: number[];
+    a2?: number[] | string;
+    ab2?: number[];
+    aa?: number[];
+    aab?: number;
+    o1?: number[] | string;
+    ob1?: number[];
+    o2?: number[] | string;
+    ob2?: number[];
+    oa?: number[];
+    oab?: number;
     w1: number[] | string;
     b1: number[];
     w2: number[] | string;
@@ -66,7 +99,7 @@ export interface MinerMlpWeightsJson {
 
 export interface MinerMlpRuntime {
     readonly version: number;
-    readonly arch: 'mlp_tanh' | 'res_silu_rmsnorm';
+    readonly arch: 'mlp_tanh' | 'res_silu_rmsnorm' | 'attn_deepsets_miner_v5';
     readonly trained: boolean;
     readonly obsDim: number;
     readonly w1: Float32Array;
@@ -76,6 +109,18 @@ export interface MinerMlpRuntime {
     readonly w3: Float32Array;
     readonly b3: Float32Array;
     readonly wSkip?: Float32Array;
+    readonly a1?: Float32Array;
+    readonly ab1?: Float32Array;
+    readonly a2?: Float32Array;
+    readonly ab2?: Float32Array;
+    readonly aa?: Float32Array;
+    readonly aab?: number;
+    readonly o1?: Float32Array;
+    readonly ob1?: Float32Array;
+    readonly o2?: Float32Array;
+    readonly ob2?: Float32Array;
+    readonly oa?: Float32Array;
+    readonly oab?: number;
 }
 
 const M_B64_LUT = new Int16Array(128).fill(-1);
@@ -127,6 +172,56 @@ function minerWeightLen(values: readonly number[] | string | undefined): number 
 
 export function loadMinerWeights(json: MinerMlpWeightsJson): MinerMlpRuntime | undefined {
     if (!json || !json.trained || json.actDim !== MINER_ACT_DIM) return undefined;
+    if (
+        json.arch === 'attn_deepsets_miner_v5'
+        && json.obsDim === MINER_V5_OBS_DIM
+        && json.hidden1 === MINER_RES_H
+        && json.hidden2 === MINER_RES_H
+        && json.a1 && minerWeightLen(json.a1) === MINER_V5_SET_H * MINER_V5_AST_DIM
+        && json.ab1 && json.ab1.length === MINER_V5_SET_H
+        && json.a2 && minerWeightLen(json.a2) === MINER_V5_SET_OUT * MINER_V5_SET_H
+        && json.ab2 && json.ab2.length === MINER_V5_SET_OUT
+        && json.aa && json.aa.length === MINER_V5_SET_OUT
+        && json.o1 && minerWeightLen(json.o1) === MINER_V5_SET_H * MINER_V5_ORE_DIM
+        && json.ob1 && json.ob1.length === MINER_V5_SET_H
+        && json.o2 && minerWeightLen(json.o2) === MINER_V5_SET_OUT * MINER_V5_SET_H
+        && json.ob2 && json.ob2.length === MINER_V5_SET_OUT
+        && json.oa && json.oa.length === MINER_V5_SET_OUT
+        && minerWeightLen(json.w1) === MINER_RES_H * MINER_V5_TRUNK_IN
+        && json.b1.length === MINER_RES_H
+        && minerWeightLen(json.w2) === MINER_RES_H * MINER_RES_H
+        && json.b2.length === MINER_RES_H
+        && minerWeightLen(json.w3) === MINER_ACT_DIM * MINER_RES_H
+        && json.b3.length === MINER_ACT_DIM
+        && json.wSkip && minerWeightLen(json.wSkip) === MINER_ACT_DIM * MINER_OBS_DIM
+    ) {
+        return {
+            version: json.version || 5,
+            arch: 'attn_deepsets_miner_v5',
+            trained: true,
+            obsDim: MINER_V5_OBS_DIM,
+            a1: decodeArr(json.a1, json.scaleA1),
+            ab1: decodeArr(json.ab1),
+            a2: decodeArr(json.a2, json.scaleA2),
+            ab2: decodeArr(json.ab2),
+            aa: decodeArr(json.aa),
+            aab: json.aab ?? 0,
+            o1: decodeArr(json.o1, json.scaleO1),
+            ob1: decodeArr(json.ob1),
+            o2: decodeArr(json.o2, json.scaleO2),
+            ob2: decodeArr(json.ob2),
+            oa: decodeArr(json.oa),
+            oab: json.oab ?? 0,
+            w1: decodeArr(json.w1, json.scaleW1),
+            b1: decodeArr(json.b1),
+            w2: decodeArr(json.w2, json.scaleW2),
+            b2: decodeArr(json.b2),
+            w3: decodeArr(json.w3, json.scaleW3),
+            b3: decodeArr(json.b3),
+            wSkip: decodeArr(json.wSkip, json.scaleWskip),
+        };
+    }
+
     if (
         json.arch === 'res_silu_rmsnorm'
         && json.obsDim === MINER_OBS_DIM
@@ -194,9 +289,18 @@ export function hasTrainedMinerWeights(): boolean {
     return Boolean(activeMinerWeights?.trained);
 }
 
+export function getActiveMinerArch(): MinerMlpRuntime['arch'] | undefined {
+    return activeMinerWeights?.arch;
+}
+
 const SCRATCH_M_H1 = new Float32Array(MINER_RES_H);
 const SCRATCH_M_H2 = new Float32Array(MINER_RES_H);
+const SCRATCH_MV5_SET_H = new Float32Array(MINER_V5_SET_H);
+const SCRATCH_MV5_EMB = new Float32Array(Math.max(MINER_V5_MAX_ASTS, MINER_V5_MAX_ORES) * MINER_V5_SET_OUT);
+const SCRATCH_MV5_LOGIT = new Float32Array(Math.max(MINER_V5_MAX_ASTS, MINER_V5_MAX_ORES));
+const SCRATCH_MV5_TRUNK = new Float32Array(MINER_V5_TRUNK_IN);
 export const SCRATCH_MINER_OBS = new Float32Array(MINER_OBS_DIM);
+export const SCRATCH_MINER_V5_OBS = new Float32Array(MINER_V5_OBS_DIM);
 export const SCRATCH_MINER_ACT = new Float32Array(MINER_ACT_DIM);
 
 function fastSigmoid(x: number): number {
@@ -227,12 +331,139 @@ function rmsNormSiLUInPlace(buf: Float32Array, len: number): void {
     }
 }
 
+function poolMinerV5Set(
+    obs: Float32Array,
+    cntOff: number,
+    dataOff: number,
+    maxN: number,
+    featDim: number,
+    w1: Float32Array,
+    b1: Float32Array,
+    w2: Float32Array,
+    b2: Float32Array,
+    wa: Float32Array,
+    ba: number,
+    outOff: number,
+): void {
+    const raw = obs[cntOff]!;
+    const cnt = raw <= 0 ? 0 : (raw >= maxN ? maxN : (raw | 0));
+    const maxOut = outOff;
+    const attnOut = outOff + MINER_V5_SET_OUT;
+    if (cnt === 0) {
+        for (let k = 0; k < 2 * MINER_V5_SET_OUT; k++) SCRATCH_MV5_TRUNK[maxOut + k] = 0;
+        return;
+    }
+    for (let k = 0; k < MINER_V5_SET_OUT; k++) {
+        SCRATCH_MV5_TRUNK[maxOut + k] = -1e9;
+        SCRATCH_MV5_TRUNK[attnOut + k] = 0;
+    }
+    let maxL = -1e9;
+    for (let n = 0; n < cnt; n++) {
+        const base = dataOff + n * featDim;
+        for (let i = 0; i < MINER_V5_SET_H; i++) {
+            let s = b1[i]!;
+            const off = i * featDim;
+            for (let j = 0; j < featDim; j++) s += w1[off + j]! * obs[base + j]!;
+            SCRATCH_MV5_SET_H[i] = fastSiLU(s);
+        }
+        let aScore = ba;
+        const eBase = n * MINER_V5_SET_OUT;
+        for (let i = 0; i < MINER_V5_SET_OUT; i++) {
+            let s = b2[i]!;
+            const off = i * MINER_V5_SET_H;
+            for (let j = 0; j < MINER_V5_SET_H; j++) s += w2[off + j]! * SCRATCH_MV5_SET_H[j]!;
+            const v = fastSiLU(s);
+            SCRATCH_MV5_EMB[eBase + i] = v;
+            if (v > SCRATCH_MV5_TRUNK[maxOut + i]!) SCRATCH_MV5_TRUNK[maxOut + i] = v;
+            aScore += wa[i]! * v;
+        }
+        SCRATCH_MV5_LOGIT[n] = aScore;
+        if (aScore > maxL) maxL = aScore;
+    }
+    let wSum = 0;
+    for (let n = 0; n < cnt; n++) {
+        const ew = Math.exp(SCRATCH_MV5_LOGIT[n]! - maxL);
+        SCRATCH_MV5_LOGIT[n] = ew;
+        wSum += ew;
+    }
+    const inv = wSum > 1e-12 ? 1 / wSum : 1 / cnt;
+    for (let n = 0; n < cnt; n++) {
+        const wn = SCRATCH_MV5_LOGIT[n]! * inv;
+        const eBase = n * MINER_V5_SET_OUT;
+        for (let k = 0; k < MINER_V5_SET_OUT; k++) {
+            SCRATCH_MV5_TRUNK[attnOut + k] = SCRATCH_MV5_TRUNK[attnOut + k]! + wn * SCRATCH_MV5_EMB[eBase + k]!;
+        }
+    }
+}
+
 export function evalMinerPolicy(
     obs: Float32Array,
     outActions: Float32Array,
     weights: MinerMlpRuntime | undefined = activeMinerWeights,
 ): boolean {
     if (!weights) return false;
+    if (weights.arch === 'attn_deepsets_miner_v5') {
+        const { w1, b1, w2, b2, w3, b3, wSkip } = weights;
+        for (let i = 0; i < MINER_OBS_DIM; i++) SCRATCH_MV5_TRUNK[i] = obs[i]!;
+        poolMinerV5Set(
+            obs, MINER_V5_AST_CNT_OFF, MINER_V5_AST_DATA_OFF, MINER_V5_MAX_ASTS, MINER_V5_AST_DIM,
+            weights.a1!, weights.ab1!, weights.a2!, weights.ab2!, weights.aa!, weights.aab ?? 0,
+            MINER_OBS_DIM,
+        );
+        poolMinerV5Set(
+            obs, MINER_V5_ORE_CNT_OFF, MINER_V5_ORE_DATA_OFF, MINER_V5_MAX_ORES, MINER_V5_ORE_DIM,
+            weights.o1!, weights.ob1!, weights.o2!, weights.ob2!, weights.oa!, weights.oab ?? 0,
+            MINER_OBS_DIM + 2 * MINER_V5_SET_OUT,
+        );
+        const H = MINER_RES_H;
+        const T = MINER_V5_TRUNK_IN;
+        for (let i = 0; i < H; i++) {
+            let s0 = b1[i]!, s1 = 0, s2 = 0, s3 = 0;
+            const off = i * T;
+            for (let j = 0; j < T; j += 4) {
+                s0 += w1[off + j]! * SCRATCH_MV5_TRUNK[j]!;
+                s1 += w1[off + j + 1]! * SCRATCH_MV5_TRUNK[j + 1]!;
+                s2 += w1[off + j + 2]! * SCRATCH_MV5_TRUNK[j + 2]!;
+                s3 += w1[off + j + 3]! * SCRATCH_MV5_TRUNK[j + 3]!;
+            }
+            SCRATCH_M_H1[i] = s0 + s1 + s2 + s3;
+        }
+        rmsNormSiLUInPlace(SCRATCH_M_H1, H);
+        for (let i = 0; i < H; i++) {
+            let s0 = b2[i]!, s1 = 0, s2 = 0, s3 = 0;
+            const off = i * H;
+            for (let j = 0; j < H; j += 4) {
+                s0 += w2[off + j]! * SCRATCH_M_H1[j]!;
+                s1 += w2[off + j + 1]! * SCRATCH_M_H1[j + 1]!;
+                s2 += w2[off + j + 2]! * SCRATCH_M_H1[j + 2]!;
+                s3 += w2[off + j + 3]! * SCRATCH_M_H1[j + 3]!;
+            }
+            SCRATCH_M_H2[i] = s0 + s1 + s2 + s3;
+        }
+        rmsNormSiLUInPlace(SCRATCH_M_H2, H);
+        for (let i = 0; i < H; i++) SCRATCH_M_H2[i] = SCRATCH_M_H1[i]! + SCRATCH_M_H2[i]!;
+        const wSk = wSkip!;
+        for (let i = 0; i < MINER_ACT_DIM; i++) {
+            let s0 = b3[i]!, s1 = 0, s2 = 0, s3 = 0;
+            const offH = i * H;
+            for (let j = 0; j < H; j += 4) {
+                s0 += w3[offH + j]! * SCRATCH_M_H2[j]!;
+                s1 += w3[offH + j + 1]! * SCRATCH_M_H2[j + 1]!;
+                s2 += w3[offH + j + 2]! * SCRATCH_M_H2[j + 2]!;
+                s3 += w3[offH + j + 3]! * SCRATCH_M_H2[j + 3]!;
+            }
+            const offX = i * MINER_OBS_DIM;
+            for (let j = 0; j < MINER_OBS_DIM; j += 4) {
+                s0 += wSk[offX + j]! * obs[j]!;
+                s1 += wSk[offX + j + 1]! * obs[j + 1]!;
+                s2 += wSk[offX + j + 2]! * obs[j + 2]!;
+                s3 += wSk[offX + j + 3]! * obs[j + 3]!;
+            }
+            const sum = s0 + s1 + s2 + s3;
+            outActions[i] = i === 0 ? Math.tanh(sum) : fastSigmoid(sum);
+        }
+        return true;
+    }
     if (weights.arch === 'res_silu_rmsnorm') {
         const { w1, b1, w2, b2, w3, b3, wSkip } = weights;
         const H = MINER_RES_H;

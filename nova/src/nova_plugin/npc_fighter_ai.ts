@@ -726,8 +726,8 @@ export const FollowAI = new System({
                 buildDogfightObservation(SCRATCH_OBS_INPUT, SCRATCH_DOGFIGHT_OBS);
                 const dogfightWeights = getDogfightWeightsForBot(selfEntity, conquestBot.botId, realmMode);
                 let evalOk = false;
-                if (dogfightWeights?.arch === 'deepsets_gru_v5' || dogfightWeights?.arch === 'attn_gru_v6') {
-                    const usePerpMiss = dogfightWeights.arch === 'attn_gru_v6';
+                if (dogfightWeights?.arch === 'deepsets_gru_v5' || dogfightWeights?.arch === 'attn_gru_v6' || dogfightWeights?.arch === 'dual_attn_gru28_v7') {
+                    const usePerpMiss = dogfightWeights.arch === 'attn_gru_v6' || dogfightWeights.arch === 'dual_attn_gru28_v7';
                     copyDogfightCoreToV5(SCRATCH_DOGFIGHT_OBS, SCRATCH_DOGFIGHT_V5_OBS);
                     const theta = movementState.rotation.angle;
                     const sinT = Math.sin(theta);

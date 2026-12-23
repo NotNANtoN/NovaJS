@@ -271,12 +271,16 @@ export function setMacroTrainingHook(hook: MacroTrainingHook | undefined): void 
 let activeMacroWeights: MacroPolicyRuntime | undefined = loadMacroPolicyWeights(
     rawMacroWeights as unknown as MacroPolicyWeightsJson,
 );
-const v3MacroWeights: MacroPolicyRuntime | undefined = loadMacroPolicyWeights(
+let v3MacroWeights: MacroPolicyRuntime | undefined = loadMacroPolicyWeights(
     rawMacroV3Weights as unknown as MacroPolicyWeightsJson,
 );
 
 export function setMacroPolicyWeights(weights: MacroPolicyRuntime | undefined): void {
     activeMacroWeights = weights;
+}
+
+export function setMacroV3Weights(weights: MacroPolicyRuntime | undefined): void {
+    v3MacroWeights = weights;
 }
 
 export function getMacroPolicyWeights(): MacroPolicyRuntime | undefined {

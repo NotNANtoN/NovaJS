@@ -596,7 +596,7 @@ def run_mech_probes_v5(model: DeepSetsGruDogfightV5, device: torch.device) -> Di
     }
 
 
-def warm_start_bc(model: DeepSetsGruDogfightV5, device: torch.device, steps: int = 320) -> None:
+def warm_start_bc(model, device: torch.device, steps: int = 320, gru_h: int = GRU_H, perp_miss: bool = False) -> None:
     """Symmetric BC warm-start covering exact lead, missile salvos, flanking crowds, and hazard peel."""
     opt = torch.optim.AdamW(model.parameters(), lr=2.5e-3)
     rng = np.random.default_rng(5050)
@@ -680,8 +680,15 @@ def warm_start_bc(model: DeepSetsGruDogfightV5, device: torch.device, steps: int
                         best_k = k
                 if best_s > 0.85:
                     off = V5_PROJ_DATA_OFF + best_k * V5_PROJ_DIM
-                    side = -1.0 if obs[i, off] >= 0 else 1.0
-                    err[i] = side * 1.1
+                    if perp_miss:
+                        # Exact 2D perp miss: turn perpendicular away from lethal shot!
+                        pvx, pvy = obs[i, off + 2], obs[i, off + 3]
+                        miss_s = obs[i, off + 4]
+                        side = -1.0 if miss_s >= 0 else 1.0
+                        err[i] = math.atan2(-pvy * side, pvx * side)
+                    else:
+                        side = -1.0 if obs[i, off] >= 0 else 1.0
+                        err[i] = side * 1.1
 
         err = (err + math.pi) % (2 * math.pi) - math.pi
         tgt_turn = np.clip(err / 0.25, -1.0, 1.0).astype(np.float32)
@@ -700,7 +707,7 @@ def warm_start_bc(model: DeepSetsGruDogfightV5, device: torch.device, steps: int
         x = torch.cat([obs_t, obs_m], dim=0)
         tt = torch.from_numpy(np.concatenate([tgt_turn, -tgt_turn]).astype(np.float32)).to(device)
         tb = torch.from_numpy(np.tile(np.stack([tgt_thr, tgt_brk, tgt_fire, tgt_sec, tgt_dis], axis=1).astype(np.float32), (2, 1))).to(device)
-        hz = torch.zeros(x.shape[0], GRU_H, device=device)
+        hz = torch.zeros(x.shape[0], gru_h, device=device)
         lg, _, _ = model.step_actor(x, hz)
         loss = F.mse_loss(torch.tanh(lg[:, 0]), tt) + F.binary_cross_entropy_with_logits(lg[:, 1:], tb)
         opt.zero_grad()

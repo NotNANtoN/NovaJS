@@ -48,9 +48,19 @@ import {
     applyMinerActionToShip,
     buildMinerObservation,
     evalMinerPolicy,
+    getActiveMinerArch,
     getOrCreateMinerCache,
+    MINER_V5_AST_CNT_OFF,
+    MINER_V5_AST_DATA_OFF,
+    MINER_V5_AST_DIM,
+    MINER_V5_MAX_ASTS,
+    MINER_V5_MAX_ORES,
+    MINER_V5_ORE_CNT_OFF,
+    MINER_V5_ORE_DATA_OFF,
+    MINER_V5_ORE_DIM,
     MinerObsInput,
     SCRATCH_MINER_OBS,
+    SCRATCH_MINER_V5_OBS,
 } from './miner_mlp';
 import {
     ConquestAsteroidsRows,
@@ -598,6 +608,13 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
     return true;
 }
 
+const SCRATCH_MV5_ADSQ = new Float64Array(MINER_V5_MAX_ASTS);
+const SCRATCH_MV5_AIDX = new Int32Array(MINER_V5_MAX_ASTS);
+const SCRATCH_MV5_OSC = new Float64Array(MINER_V5_MAX_ORES);
+const SCRATCH_MV5_OIDX = new Int32Array(MINER_V5_MAX_ORES);
+const SCRATCH_MV5_OVAL = new Float32Array(MINER_V5_MAX_ORES);
+const SCRATCH_MV5_ODIST = new Float32Array(MINER_V5_MAX_ORES);
+
 const SCRATCH_MINER_INPUT: MinerObsInput = {
     selfX: 0, selfY: 0, selfVx: 0, selfVy: 0, selfRotationRad: 0,
     selfMaxVelocity: 300, selfTurnRate: 2.5,
@@ -769,7 +786,7 @@ export function stepRlMinerControl(params: {
             }
         }
 
-        const caps = extractShipWeaponCapabilities(weapons, gameData, SCRATCH_WEAPON_CAPS);
+        const caps = extractShipWeaponCapabilities(weapons, gameData, SCRATCH_WEAPON_CAPS, selfOutfits);
         SCRATCH_MINER_INPUT.selfX = posX;
         SCRATCH_MINER_INPUT.selfY = posY;
         SCRATCH_MINER_INPUT.selfVx = movement.velocity.x;
@@ -804,9 +821,104 @@ export function stepRlMinerControl(params: {
         SCRATCH_MINER_INPUT.threatVy = threatVy;
         SCRATCH_MINER_INPUT.threatRelRating = threatRelRating;
 
-        buildMinerObservation(SCRATCH_MINER_INPUT, SCRATCH_MINER_OBS);
-        if (!evalMinerPolicy(SCRATCH_MINER_OBS, cache.actions)) {
-            return false;
+        const isMinerV5 = getActiveMinerArch() === 'attn_deepsets_miner_v5';
+        if (isMinerV5) {
+            SCRATCH_MINER_V5_OBS.fill(0);
+            buildMinerObservation(SCRATCH_MINER_INPUT, SCRATCH_MINER_V5_OBS);
+            const theta = movement.rotation.angle;
+            const cosT = Math.cos(theta), sinT = Math.sin(theta);
+            const svx = movement.velocity.x, svy = movement.velocity.y;
+            const primRange = Math.max(250, caps.primaryRange);
+            // Zero-GC insertion sort for top-6 asteroids (nearest)
+            if (asteroids) {
+                let aCnt = 0;
+                for (let i = 0; i < asteroids.length; i++) {
+                    const [aUuid, aMov] = asteroids[i]!;
+                    const dx = wrappedDelta(posX, aMov.position.x);
+                    const dy = wrappedDelta(posY, aMov.position.y);
+                    const dSq = dx * dx + dy * dy;
+                    if (dSq > 1_400 * 1_400) continue;
+                    if (aCnt < MINER_V5_MAX_ASTS || dSq < SCRATCH_MV5_ADSQ[MINER_V5_MAX_ASTS - 1]!) {
+                        let p = aCnt < MINER_V5_MAX_ASTS ? aCnt : MINER_V5_MAX_ASTS - 1;
+                        if (aCnt < MINER_V5_MAX_ASTS) aCnt++;
+                        while (p > 0 && dSq < SCRATCH_MV5_ADSQ[p - 1]!) {
+                            SCRATCH_MV5_ADSQ[p] = SCRATCH_MV5_ADSQ[p - 1]!;
+                            SCRATCH_MV5_AIDX[p] = SCRATCH_MV5_AIDX[p - 1]!;
+                            p--;
+                        }
+                        SCRATCH_MV5_ADSQ[p] = dSq;
+                        SCRATCH_MV5_AIDX[p] = i;
+                    }
+                }
+                SCRATCH_MINER_V5_OBS[MINER_V5_AST_CNT_OFF] = aCnt;
+                for (let k = 0; k < aCnt; k++) {
+                    const [aUuid, aMov] = asteroids[SCRATCH_MV5_AIDX[k]!]!;
+                    const dx = wrappedDelta(posX, aMov.position.x);
+                    const dy = wrappedDelta(posY, aMov.position.y);
+                    const dvx = aMov.velocity.x - svx, dvy = aMov.velocity.y - svy;
+                    const aArm = entities.get(aUuid)?.components.get(ArmorComponent);
+                    const hp = aArm && aArm.max > 0 ? clamp(aArm.current / aArm.max, 0, 1) : 1;
+                    const off = MINER_V5_AST_DATA_OFF + k * MINER_V5_AST_DIM;
+                    SCRATCH_MINER_V5_OBS[off] = clamp((dx * cosT + dy * sinT) / 900, -1.5, 1.5);
+                    SCRATCH_MINER_V5_OBS[off + 1] = clamp((dx * sinT - dy * cosT) / 900, -1.5, 1.5);
+                    SCRATCH_MINER_V5_OBS[off + 2] = clamp((dvx * cosT + dvy * sinT) / 250, -1.5, 1.5);
+                    SCRATCH_MINER_V5_OBS[off + 3] = clamp((dvx * sinT - dvy * cosT) / 250, -1.5, 1.5);
+                    SCRATCH_MINER_V5_OBS[off + 4] = hp;
+                    SCRATCH_MINER_V5_OBS[off + 5] = Math.sqrt(SCRATCH_MV5_ADSQ[k]!) <= primRange * 0.95 ? 1 : 0;
+                }
+            }
+            // Zero-GC insertion sort for top-6 floating ore chunks within 1,200u
+            let oCnt = 0;
+            for (let i = 0; i < ores.length; i++) {
+                const [oUuid, ore, oMov] = ores[i]!;
+                if (!entities.has(oUuid) || Math.floor(ore.tons) < 1) continue;
+                const dx = wrappedDelta(posX, oMov.position.x);
+                const dy = wrappedDelta(posY, oMov.position.y);
+                const dSq = dx * dx + dy * dy;
+                if (dSq > 1_200 * 1_200) continue;
+                const ready = ore.spawnedAt === undefined || (nowMs - ore.spawnedAt) >= CONQUEST_ORE_SCATTER_DELAY_MS;
+                const price = conquestCargoUnitPrice(ore.commodity);
+                const valW = price >= 8_000 ? 10 : price >= 4_000 ? 5 : price >= 1_800 ? 2 : 1;
+                const d = Math.sqrt(dSq);
+                const sc = (valW * (ready ? 1 : 0.45)) / (d + 90);
+                if (oCnt < MINER_V5_MAX_ORES || sc > SCRATCH_MV5_OSC[MINER_V5_MAX_ORES - 1]!) {
+                    let p = oCnt < MINER_V5_MAX_ORES ? oCnt : MINER_V5_MAX_ORES - 1;
+                    if (oCnt < MINER_V5_MAX_ORES) oCnt++;
+                    while (p > 0 && sc > SCRATCH_MV5_OSC[p - 1]!) {
+                        SCRATCH_MV5_OSC[p] = SCRATCH_MV5_OSC[p - 1]!;
+                        SCRATCH_MV5_OIDX[p] = SCRATCH_MV5_OIDX[p - 1]!;
+                        SCRATCH_MV5_OVAL[p] = SCRATCH_MV5_OVAL[p - 1]!;
+                        SCRATCH_MV5_ODIST[p] = SCRATCH_MV5_ODIST[p - 1]!;
+                        p--;
+                    }
+                    SCRATCH_MV5_OSC[p] = sc;
+                    SCRATCH_MV5_OIDX[p] = i;
+                    SCRATCH_MV5_OVAL[p] = (valW / 10) * (ready ? 1 : -0.5);
+                    SCRATCH_MV5_ODIST[p] = clamp(d / 1_200, 0, 1);
+                }
+            }
+            SCRATCH_MINER_V5_OBS[MINER_V5_ORE_CNT_OFF] = oCnt;
+            for (let k = 0; k < oCnt; k++) {
+                const [, , oMov] = ores[SCRATCH_MV5_OIDX[k]!]!;
+                const dx = wrappedDelta(posX, oMov.position.x);
+                const dy = wrappedDelta(posY, oMov.position.y);
+                const dvx = oMov.velocity.x - svx, dvy = oMov.velocity.y - svy;
+                const off = MINER_V5_ORE_DATA_OFF + k * MINER_V5_ORE_DIM;
+                SCRATCH_MINER_V5_OBS[off] = clamp((dx * cosT + dy * sinT) / 650, -1.5, 1.5);
+                SCRATCH_MINER_V5_OBS[off + 1] = clamp((dx * sinT - dy * cosT) / 650, -1.5, 1.5);
+                SCRATCH_MINER_V5_OBS[off + 2] = clamp((dvx * cosT + dvy * sinT) / 250, -1.5, 1.5);
+                SCRATCH_MINER_V5_OBS[off + 3] = clamp((dvx * sinT - dvy * cosT) / 250, -1.5, 1.5);
+                SCRATCH_MINER_V5_OBS[off + 4] = SCRATCH_MV5_OVAL[k]!;
+                SCRATCH_MINER_V5_OBS[off + 5] = SCRATCH_MV5_ODIST[k]!;
+            }
+            if (!evalMinerPolicy(SCRATCH_MINER_V5_OBS, cache.actions)) {
+                return false;
+            }
+        } else {
+            buildMinerObservation(SCRATCH_MINER_INPUT, SCRATCH_MINER_OBS);
+            if (!evalMinerPolicy(SCRATCH_MINER_OBS, cache.actions)) {
+                return false;
+            }
         }
         cache.lastEvalMs = cache.lastEvalMs === -Infinity ? nowMs - stagger : nowMs;
     }
