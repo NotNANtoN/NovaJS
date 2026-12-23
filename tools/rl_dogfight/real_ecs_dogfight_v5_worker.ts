@@ -1198,12 +1198,14 @@ function preloadChampions(): void {
         : 'nova/src/nova_plugin/conquest/dogfight_mlp_weights.json';
     load(v4Path, 0);                                                      // v4-GRU champion
     load('nova/src/nova_plugin/conquest/dogfight_v3_weights.json', 1);    // v3 ResNet champion
-    const slot2Path = fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/v78_champion.json'))
-        ? 'tools/rl_dogfight/runs/v78_champion.json'
-        : (fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/v6_champion.json'))
-            ? 'tools/rl_dogfight/runs/v6_champion.json'
-            : 'tools/rl_dogfight/runs/v55_deepsets_gru_weights.json');
-    load(slot2Path, 2);                                                   // Current champion (v7.8 or v6)
+    const slot2Path = fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/bitnet_ppo/w1a1_bin_112_v2.json'))
+        ? 'tools/rl_dogfight/runs/bitnet_ppo/w1a1_bin_112_v2.json'
+        : (fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/v78_champion.json'))
+            ? 'tools/rl_dogfight/runs/v78_champion.json'
+            : (fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/v6_champion.json'))
+                ? 'tools/rl_dogfight/runs/v6_champion.json'
+                : 'tools/rl_dogfight/runs/v55_deepsets_gru_weights.json'));
+    load(slot2Path, 2);                                                   // Current champion (W1A1-v2 or v7.8 or v6)
 }
 
 if (process.argv.includes('--worker')) {

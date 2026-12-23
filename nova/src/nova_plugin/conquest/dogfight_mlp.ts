@@ -82,7 +82,8 @@ export type DogfightArch =
     | 'deepsets_gru_v5'
     | 'attn_gru_v6'
     | 'dual_attn_gru28_v7'
-    | 'bitnet_w1a1_v1';
+    | 'bitnet_w1a1_v1'
+    | 'bitnet_w158_v1';
 
 export interface DogfightMlpWeightsJson {
     version: number;
@@ -147,7 +148,18 @@ export interface DogfightMlpWeightsJson {
     w2Alpha?: number[];
     wGBin?: string;
     wGAlpha?: number[];
+    w1Tern?: string;
+    w2Tern?: string;
+    wGTern?: string;
     meta?: Record<string, unknown>;
+}
+
+export interface TernarySparseMatrix {
+    readonly rows: number;
+    readonly posOff: Int32Array;
+    readonly posIdx: Int16Array;
+    readonly negOff: Int32Array;
+    readonly negIdx: Int16Array;
 }
 
 export interface DogfightMlpRuntime {
@@ -192,6 +204,9 @@ export interface DogfightMlpRuntime {
     readonly w2Alpha?: Float32Array;
     readonly wGBin?: Int32Array;
     readonly wGAlpha?: Float32Array;
+    readonly w1Tern?: TernarySparseMatrix;
+    readonly w2Tern?: TernarySparseMatrix;
+    readonly wGTern?: TernarySparseMatrix;
 }
 
 const B64_LUT = new Int16Array(128).fill(-1);
@@ -238,6 +253,52 @@ function decodeBase64Int32LE(b64: string): Int32Array {
         if (o < nBytes) bytes[o++] = triple & 0xff;
     }
     return new Int32Array(bytes.buffer, 0, nBytes >>> 2);
+}
+
+function decodeBase64TernarySparse(b64: string, rows: number, cols: number): TernarySparseMatrix {
+    let pad = 0;
+    if (b64.endsWith('==')) pad = 2;
+    else if (b64.endsWith('=')) pad = 1;
+    const nBytes = ((b64.length * 3) >>> 2) - pad;
+    const bytes = new Uint8Array(nBytes);
+    let o = 0;
+    for (let i = 0; i < b64.length; i += 4) {
+        const c0 = B64_LUT[b64.charCodeAt(i)]!;
+        const c1 = B64_LUT[b64.charCodeAt(i + 1)]!;
+        const c2 = i + 2 < b64.length && b64.charCodeAt(i + 2) !== 61 ? B64_LUT[b64.charCodeAt(i + 2)]! : 0;
+        const c3 = i + 3 < b64.length && b64.charCodeAt(i + 3) !== 61 ? B64_LUT[b64.charCodeAt(i + 3)]! : 0;
+        const triple = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+        if (o < nBytes) bytes[o++] = (triple >>> 16) & 0xff;
+        if (o < nBytes) bytes[o++] = (triple >>> 8) & 0xff;
+        if (o < nBytes) bytes[o++] = triple & 0xff;
+    }
+    const total = rows * cols;
+    let posTotal = 0;
+    let negTotal = 0;
+    for (let k = 0; k < total; k++) {
+        const code = (bytes[k >>> 2]! >>> ((k & 3) << 1)) & 3;
+        if (code === 1) posTotal++;
+        else if (code === 2) negTotal++;
+    }
+    const posOff = new Int32Array(rows + 1);
+    const negOff = new Int32Array(rows + 1);
+    const posIdx = new Int16Array(posTotal);
+    const negIdx = new Int16Array(negTotal);
+    let pCur = 0;
+    let nCur = 0;
+    let idx = 0;
+    for (let r = 0; r < rows; r++) {
+        posOff[r] = pCur;
+        negOff[r] = nCur;
+        for (let c = 0; c < cols; c++, idx++) {
+            const code = (bytes[idx >>> 2]! >>> ((idx & 3) << 1)) & 3;
+            if (code === 1) posIdx[pCur++] = c;
+            else if (code === 2) negIdx[nCur++] = c;
+        }
+    }
+    posOff[rows] = pCur;
+    negOff[rows] = nCur;
+    return { rows, posOff, posIdx, negOff, negIdx };
 }
 
 function decodeWeightArray(values: readonly number[] | string, scale?: number): Float32Array {
@@ -336,6 +397,77 @@ export function loadDogfightWeights(
             w2Bin: decodeBase64Int32LE(json.w2Bin),
             w2Alpha: decodeWeightArray(json.w2Alpha),
             wGBin: decodeBase64Int32LE(json.wGBin),
+            wGAlpha: decodeWeightArray(json.wGAlpha),
+        };
+    }
+
+    // Pure-BitNet 1.58-bit Ternary SparseAddSub (`bitnet_w158_v1`: {-1, 0, +1}, zero multiplies!)
+    if (
+        json.arch === 'bitnet_w158_v1'
+        && json.obsDim === V5_OBS_DIM
+        && (json.gruDim ?? V7_GRU_H) === V7_GRU_H
+        && json.p1 && weightLen(json.p1) === V7_PROJ_H * V5_PROJ_DIM
+        && json.pb1 && json.pb1.length === V7_PROJ_H
+        && json.p2 && weightLen(json.p2) === V7_PROJ_OUT * V7_PROJ_H
+        && json.pb2 && json.pb2.length === V7_PROJ_OUT
+        && json.pa && json.pa.length === V7_PROJ_HEADS * V7_PROJ_OUT
+        && Array.isArray(json.pab) && json.pab.length === V7_PROJ_HEADS
+        && json.t1 && weightLen(json.t1) === V7_THR_H * V5_THR_DIM
+        && json.tb1 && json.tb1.length === V7_THR_H
+        && json.t2 && weightLen(json.t2) === V7_THR_OUT * V7_THR_H
+        && json.tb2 && json.tb2.length === V7_THR_OUT
+        && json.ta && json.ta.length === V7_THR_OUT
+        && json.w1Tern && json.w1Alpha && json.w1Alpha.length === json.hidden1
+        && json.b1.length === json.hidden1
+        && json.w2Tern && json.w2Alpha && json.w2Alpha.length === json.hidden1
+        && json.b2.length === json.hidden1
+        && json.wGTern && json.wGAlpha && json.wGAlpha.length === json.hidden1
+        && json.wGi && weightLen(json.wGi) === (3 * V7_GRU_H) * json.hidden1
+        && json.bGi && json.bGi.length === 3 * V7_GRU_H
+        && json.wGh && weightLen(json.wGh) === (3 * V7_GRU_H) * V7_GRU_H
+        && json.bGh && json.bGh.length === 3 * V7_GRU_H
+        && weightLen(json.w3) === DOGFIGHT_ACT_DIM * json.hidden1
+        && json.b3.length === DOGFIGHT_ACT_DIM
+        && json.wSkip && weightLen(json.wSkip) === DOGFIGHT_ACT_DIM * V5_CORE_DIM
+    ) {
+        const H = json.hidden1;
+        return {
+            version: json.version || 13,
+            arch: 'bitnet_w158_v1',
+            trained: true,
+            obsDim: V5_OBS_DIM,
+            h1: H,
+            h2: H,
+            gruDim: V7_GRU_H,
+            actDim: DOGFIGHT_ACT_DIM,
+            p1: decodeWeightArray(json.p1, json.scaleP1),
+            pb1: decodeWeightArray(json.pb1),
+            p2: decodeWeightArray(json.p2, json.scaleP2),
+            pb2: decodeWeightArray(json.pb2),
+            pa: decodeWeightArray(json.pa),
+            pabVec: decodeWeightArray(json.pab),
+            t1: decodeWeightArray(json.t1, json.scaleT1),
+            tb1: decodeWeightArray(json.tb1),
+            t2: decodeWeightArray(json.t2, json.scaleT2),
+            tb2: decodeWeightArray(json.tb2),
+            ta: decodeWeightArray(json.ta),
+            tab: json.tab ?? 0,
+            w1: new Float32Array(0),
+            b1: decodeWeightArray(json.b1),
+            w2: new Float32Array(0),
+            b2: decodeWeightArray(json.b2),
+            w3: decodeWeightArray(json.w3, json.scaleW3),
+            b3: decodeWeightArray(json.b3),
+            wSkip: decodeWeightArray(json.wSkip, json.scaleWskip),
+            wGi: decodeWeightArray(json.wGi, json.scaleWgi),
+            bGi: decodeWeightArray(json.bGi),
+            wGh: decodeWeightArray(json.wGh, json.scaleWgh),
+            bGh: decodeWeightArray(json.bGh),
+            w1Tern: decodeBase64TernarySparse(json.w1Tern, H, V7_TRUNK_IN),
+            w1Alpha: decodeWeightArray(json.w1Alpha),
+            w2Tern: decodeBase64TernarySparse(json.w2Tern, H, H),
+            w2Alpha: decodeWeightArray(json.w2Alpha),
+            wGTern: decodeBase64TernarySparse(json.wGTern, H, V7_GRU_H),
             wGAlpha: decodeWeightArray(json.wGAlpha),
         };
     }
@@ -1272,9 +1404,7 @@ export function evalDogfightBitnetW1A1Policy(
     const { b1, b2, w3, b3 } = weights;
     const wSkip = weights.wSkip!, wGi = weights.wGi!, bGi = weights.bGi!;
     const wGh = weights.wGh!, bGh = weights.bGh!;
-    const w1Bin = weights.w1Bin!, w1Alpha = weights.w1Alpha!;
-    const w2Bin = weights.w2Bin!, w2Alpha = weights.w2Alpha!;
-    const wGBin = weights.wGBin!, wGAlpha = weights.wGAlpha!;
+    const w1Alpha = weights.w1Alpha!, w2Alpha = weights.w2Alpha!, wGAlpha = weights.wGAlpha!;
     const H = weights.h1;
     const G = V7_GRU_H;
 
@@ -1393,17 +1523,30 @@ export function evalDogfightBitnetW1A1Policy(
         }
     }
 
-    // 1) W1A1 XNOR+Popcount fc1: 101 -> H
-    const wIn = packSignBits(SCRATCH_V5_TRUNK_IN, V7_TRUNK_IN, SCRATCH_W1A1_PACK_IN);
-    const lastMaskIn = (V7_TRUNK_IN & 31) === 0 ? -1 : (1 << (V7_TRUNK_IN & 31)) - 1;
-    for (let i = 0; i < H; i++) {
-        let acc = 0;
-        const rOff = i * wIn;
-        for (let w = 0; w < wIn; w++) {
-            const m = w === wIn - 1 ? lastMaskIn : -1;
-            acc += popcnt32(~(w1Bin[rOff + w]! ^ SCRATCH_W1A1_PACK_IN[w]!) & m);
+    // 1) Pure-BitNet trunk layer 1 (W1A1 XNOR+Popcount OR W1.58 Ternary SparseAddSub)
+    const isTernary = weights.arch === 'bitnet_w158_v1';
+    if (isTernary) {
+        const t1M = weights.w1Tern!;
+        const pOff = t1M.posOff, pIdx = t1M.posIdx, nOff = t1M.negOff, nIdx = t1M.negIdx;
+        for (let i = 0; i < H; i++) {
+            let s = 0;
+            for (let k = pOff[i]!, pe = pOff[i + 1]!; k < pe; k++) s += SCRATCH_V5_TRUNK_IN[pIdx[k]!]!;
+            for (let k = nOff[i]!, ne = nOff[i + 1]!; k < ne; k++) s -= SCRATCH_V5_TRUNK_IN[nIdx[k]!]!;
+            SCRATCH_W1A1_H1[i] = s * w1Alpha[i]! + b1[i]!;
         }
-        SCRATCH_W1A1_H1[i] = ((acc << 1) - V7_TRUNK_IN) * w1Alpha[i]! + b1[i]!;
+    } else {
+        const w1Bin = weights.w1Bin!;
+        const wIn = packSignBits(SCRATCH_V5_TRUNK_IN, V7_TRUNK_IN, SCRATCH_W1A1_PACK_IN);
+        const lastMaskIn = (V7_TRUNK_IN & 31) === 0 ? -1 : (1 << (V7_TRUNK_IN & 31)) - 1;
+        for (let i = 0; i < H; i++) {
+            let acc = 0;
+            const rOff = i * wIn;
+            for (let w = 0; w < wIn; w++) {
+                const m = w === wIn - 1 ? lastMaskIn : -1;
+                acc += popcnt32(~(w1Bin[rOff + w]! ^ SCRATCH_W1A1_PACK_IN[w]!) & m);
+            }
+            SCRATCH_W1A1_H1[i] = ((acc << 1) - V7_TRUNK_IN) * w1Alpha[i]! + b1[i]!;
+        }
     }
     rmsNormSiLUInPlace(SCRATCH_W1A1_H1, H);
 
@@ -1435,26 +1578,42 @@ export function evalDogfightBitnetW1A1Policy(
         hOut[k] = (1 - z) * n + z * hIn[k]!;
     }
 
-    // 3) W1A1 XNOR+Popcount fc2(h1) + fc_g(h_next)
-    const wH = packSignBits(SCRATCH_W1A1_H1, H, SCRATCH_W1A1_PACK_IN);
-    const lastMaskH = (H & 31) === 0 ? -1 : (1 << (H & 31)) - 1;
-    const wG = packSignBits(hOut, G, SCRATCH_W1A1_PACK_G);
-    const lastMaskG = (G & 31) === 0 ? -1 : (1 << (G & 31)) - 1;
-    for (let i = 0; i < H; i++) {
-        let a2 = 0;
-        const r2 = i * wH;
-        for (let w = 0; w < wH; w++) {
-            const m = w === wH - 1 ? lastMaskH : -1;
-            a2 += popcnt32(~(w2Bin[r2 + w]! ^ SCRATCH_W1A1_PACK_IN[w]!) & m);
+    // 3) Pure-BitNet fc2(h1) + fc_g(h_next)
+    if (isTernary) {
+        const t2M = weights.w2Tern!, tgM = weights.wGTern!;
+        const p2O = t2M.posOff, p2I = t2M.posIdx, n2O = t2M.negOff, n2I = t2M.negIdx;
+        const pgO = tgM.posOff, pgI = tgM.posIdx, ngO = tgM.negOff, ngI = tgM.negIdx;
+        for (let i = 0; i < H; i++) {
+            let s2 = 0;
+            for (let k = p2O[i]!, pe = p2O[i + 1]!; k < pe; k++) s2 += SCRATCH_W1A1_H1[p2I[k]!]!;
+            for (let k = n2O[i]!, ne = n2O[i + 1]!; k < ne; k++) s2 -= SCRATCH_W1A1_H1[n2I[k]!]!;
+            let sg = 0;
+            for (let k = pgO[i]!, pe = pgO[i + 1]!; k < pe; k++) sg += hOut[pgI[k]!]!;
+            for (let k = ngO[i]!, ne = ngO[i + 1]!; k < ne; k++) sg -= hOut[ngI[k]!]!;
+            SCRATCH_W1A1_TMP[i] = s2 * w2Alpha[i]! + b2[i]! + sg * wGAlpha[i]!;
         }
-        let ag = 0;
-        const rg = i * wG;
-        for (let w = 0; w < wG; w++) {
-            const m = w === wG - 1 ? lastMaskG : -1;
-            ag += popcnt32(~(wGBin[rg + w]! ^ SCRATCH_W1A1_PACK_G[w]!) & m);
+    } else {
+        const w2Bin = weights.w2Bin!, wGBin = weights.wGBin!;
+        const wH = packSignBits(SCRATCH_W1A1_H1, H, SCRATCH_W1A1_PACK_IN);
+        const lastMaskH = (H & 31) === 0 ? -1 : (1 << (H & 31)) - 1;
+        const wG = packSignBits(hOut, G, SCRATCH_W1A1_PACK_G);
+        const lastMaskG = (G & 31) === 0 ? -1 : (1 << (G & 31)) - 1;
+        for (let i = 0; i < H; i++) {
+            let a2 = 0;
+            const r2 = i * wH;
+            for (let w = 0; w < wH; w++) {
+                const m = w === wH - 1 ? lastMaskH : -1;
+                a2 += popcnt32(~(w2Bin[r2 + w]! ^ SCRATCH_W1A1_PACK_IN[w]!) & m);
+            }
+            let ag = 0;
+            const rg = i * wG;
+            for (let w = 0; w < wG; w++) {
+                const m = w === wG - 1 ? lastMaskG : -1;
+                ag += popcnt32(~(wGBin[rg + w]! ^ SCRATCH_W1A1_PACK_G[w]!) & m);
+            }
+            SCRATCH_W1A1_TMP[i] =
+                ((a2 << 1) - H) * w2Alpha[i]! + b2[i]! + ((ag << 1) - G) * wGAlpha[i]!;
         }
-        SCRATCH_W1A1_TMP[i] =
-            ((a2 << 1) - H) * w2Alpha[i]! + b2[i]! + ((ag << 1) - G) * wGAlpha[i]!;
     }
     rmsNormSiLUInPlace(SCRATCH_W1A1_TMP, H);
     for (let i = 0; i < H; i++) SCRATCH_W1A1_H2[i] = SCRATCH_W1A1_H1[i]! + SCRATCH_W1A1_TMP[i]!;
@@ -1493,7 +1652,7 @@ export function evalDogfightPolicy(
     gruHidden?: Float32Array,
 ): boolean {
     if (!weights) return false;
-    if (weights.arch === 'bitnet_w1a1_v1') {
+    if (weights.arch === 'bitnet_w1a1_v1' || weights.arch === 'bitnet_w158_v1') {
         return evalDogfightBitnetW1A1Policy(obs, outActions, weights, gruHidden);
     }
     if (weights.arch === 'dual_attn_gru28_v7') {
