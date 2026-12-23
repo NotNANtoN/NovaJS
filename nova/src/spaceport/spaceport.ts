@@ -115,12 +115,29 @@ function reportDialogFailure(dialog: string, error: unknown) {
 }
 
 /**
+ * Whether a stellar's spaceport has a Mission BBS. Per retail EV Nova
+ * (upstream bbb49a5 / uninhab), an uninhabited stellar (`spöb` Flags 0x0020)
+ * never has a Mission BBS or Recharge, regardless of its other service flags.
+ */
+export function stellarHasMissionBBS(
+    planet: Pick<PlanetData, 'inhabited' | 'flags'>,
+): boolean {
+    if (planet.inhabited === false) {
+        return false;
+    }
+    if (planet.flags !== undefined && (planet.flags & 0x20) !== 0) {
+        return false;
+    }
+    return true;
+}
+
+/**
  * Determines whether a spaceport service button should appear for the given
  * planet and pilot state. In Galactic Conquest mode, `missionBBS` stays
- * available on planets with a mission BBS or inhabited spaceport so War
- * Contracts remain reachable directly from the spaceport UI. In FFA Arena,
- * `tradeCenter` and `missionBBS` are hidden (bulk cargo auto-sells on landing,
- * while rare collectibles store into the local planet's Hangar).
+ * available on inhabited planets so War Contracts remain reachable directly
+ * from the spaceport UI. In FFA Arena, `tradeCenter` and `missionBBS` are
+ * hidden (bulk cargo auto-sells on landing, while rare collectibles store
+ * into the local planet's Hangar).
  */
 export function isSpaceportServiceAvailable(
     service: SpaceportService,
@@ -161,7 +178,7 @@ export function isSpaceportServiceAvailable(
         return refuelsOnLanding(data);
     }
     if (service === 'missionBBS') {
-        if (isFfaMode(playerState)) {
+        if (isFfaMode(playerState) || !stellarHasMissionBBS(data)) {
             return false;
         }
         if (isConquestMode(playerState)) {
@@ -507,6 +524,7 @@ export class Spaceport extends Menu<Entity> {
 
         const showMissionBbs = async () => {
             if (this.combatBusy) return;
+            if (!this.data || !stellarHasMissionBBS(this.data)) return;
             if (isFfaMode(this.input?.components.get(PlayerStateComponent))) return;
             this.controls.unbind();
             this.setActiveDialog(this.missionBbs.container);

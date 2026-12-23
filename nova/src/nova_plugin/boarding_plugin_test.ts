@@ -25,6 +25,7 @@ import {
     BoardingStateComponent,
     bootyCommodities,
     initialNpcInventory,
+    NpcHulkCapturedEvent,
     PlayerBoardingInputSystem,
     PlayerBoardingSystem,
     PirateBoarderComponent,
@@ -34,8 +35,9 @@ import {
 } from './boarding_plugin';
 import { ControlStateEvent } from './control_state_event';
 import { DisabledComponent } from './death_plugin';
-import { ArmorComponent } from './health_plugin';
-import { NpcAIComponent } from './npc_components';
+import { DisabledLifecycleComponent } from './disabled_plugin';
+import { ArmorComponent, ShieldComponent } from './health_plugin';
+import { GovtComponent, MissionShipComponent, NpcAIComponent } from './npc_components';
 import {
     allocateCargo,
     createInitialPlayerState,
@@ -729,5 +731,126 @@ describe('pirate boarding', () => {
         expect(playerState.escorts?.length).toBe(1);
         expect(playerState.escorts?.[0].shipId).toBe('nova:128');
         expect(world.entities.has('victim')).toBeFalse();
+    });
+
+    it('lets 0x1000 warships capture natural disabled traders and clears locks (npcboard2)', async () => {
+        const world = await makeWorld();
+        const boarder = pirateAt(new Position(0, 0), 'trader')
+            .addComponent(GovtComponent, { id: 176 })
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:140', crew: 20,
+            });
+        const traderArmor = new Stat({ current: 20, max: 100, recharge: 0 });
+        const traderShield = new Stat({ current: 45, max: 100, recharge: 5 });
+        const trader = new Entity('trader')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(GovtComponent, { id: 128 })
+            .addComponent(DisabledComponent, true)
+            .addComponent(DisabledLifecycleComponent, { armorFraction: 0.33, armorCeiling: 20 })
+            .addComponent(MovementStateComponent, movementAt(new Position(BOARDING_STANDOFF, 0)))
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:128', inherentAI: 1, crew: 1, flags: 0,
+            })
+            .addComponent(BoardingInventoryComponent, { cargoCapacity: 20, credits: 100, holds: [] })
+            .addComponent(ArmorComponent, traderArmor)
+            .addComponent(ShieldComponent, traderShield)
+            .addComponent(TargetComponent, { target: 'boarder' });
+        const bystander = new Entity('bystander')
+            .addComponent(TargetComponent, { target: 'trader' })
+            .addComponent(WeaponsStateComponent, new Map([
+                ['laser', { count: 1, firing: true, target: 'trader' }],
+            ]));
+        world.entities.set('pirate', boarder);
+        world.entities.set('trader', trader);
+        world.entities.set('bystander', bystander);
+
+        let capturedEvent: { captor: string; govtId: number } | undefined;
+        world.events.get(NpcHulkCapturedEvent).subscribe(evt => {
+            capturedEvent = evt;
+        });
+
+        spyOn(Math, 'random').and.returnValue(0.01);
+        world.step();
+
+        expect(capturedEvent).toEqual({ captor: 'pirate', govtId: 176 });
+        expect(trader.components.get(GovtComponent)).toEqual({ id: 176 });
+        expect(trader.components.has(DisabledComponent)).toBeFalse();
+        expect(trader.components.has(DisabledLifecycleComponent)).toBeFalse();
+        expect(traderArmor.current).toBe(34);
+        expect(traderShield.current).toBe(0);
+        expect(trader.components.get(TargetComponent)?.target).toBeUndefined();
+        expect(bystander.components.get(TargetComponent)?.target).toBeUndefined();
+        expect(bystander.components.get(WeaponsStateComponent)?.get('laser')?.firing).toBeFalse();
+        expect(boarder.components.get(TargetComponent)?.target).toBeUndefined();
+    });
+
+    it('leaves a natural trader disabled without plundering when NPC capture fails (npcboard2)', async () => {
+        const world = await makeWorld();
+        const boarder = pirateAt(new Position(0, 0), 'trader')
+            .addComponent(GovtComponent, { id: 176 })
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:140', crew: 2,
+            });
+        const traderInventory: BoardingInventory = {
+            cargoCapacity: 20,
+            credits: 200,
+            holds: [{ commodity: 'Food', tons: 5, isMissionCargo: false }],
+        };
+        const trader = new Entity('trader')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(GovtComponent, { id: 128 })
+            .addComponent(DisabledComponent, true)
+            .addComponent(MovementStateComponent, movementAt(new Position(BOARDING_STANDOFF, 0)))
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:128', inherentAI: 2, crew: 10, flags: 0,
+            })
+            .addComponent(BoardingInventoryComponent, traderInventory)
+            .addComponent(ArmorComponent, new Stat({ current: 20, max: 100, recharge: 0 }));
+        world.entities.set('pirate', boarder);
+        world.entities.set('trader', trader);
+
+        spyOn(Math, 'random').and.returnValue(0.99);
+        world.step();
+
+        expect(trader.components.has(DisabledComponent)).toBeTrue();
+        expect(trader.components.get(GovtComponent)).toEqual({ id: 128 });
+        expect(boarder.components.get(BoardingStateComponent)?.boarded).toEqual(['trader']);
+        // No plunder taken on failed capture (matches upstream npcboard2).
+        expect(traderInventory.credits).toBe(200);
+        expect(traderInventory.holds[0].tons).toBe(5);
+    });
+
+    it('plunders rather than captures mission ships disabled by 0x1000 warships (npcboard2)', async () => {
+        const world = await makeWorld();
+        const boarder = pirateAt(new Position(0, 0), 'mission-trader')
+            .addComponent(GovtComponent, { id: 176 })
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:140', crew: 20,
+            });
+        const traderInventory: BoardingInventory = {
+            cargoCapacity: 20,
+            credits: 200,
+            holds: [],
+        };
+        const missionTrader = new Entity('mission-trader')
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(MissionShipComponent, { missionUuid: 'm-1' })
+            .addComponent(GovtComponent, { id: 128 })
+            .addComponent(DisabledComponent, true)
+            .addComponent(MovementStateComponent, movementAt(new Position(BOARDING_STANDOFF, 0)))
+            .addComponent(ShipDataComponent, {
+                ...getDefaultShipData(), id: 'nova:128', inherentAI: 1, crew: 1, flags: 0,
+            })
+            .addComponent(BoardingInventoryComponent, traderInventory)
+            .addComponent(ArmorComponent, new Stat({ current: 20, max: 100, recharge: 0 }));
+        world.entities.set('pirate', boarder);
+        world.entities.set('mission-trader', missionTrader);
+
+        spyOn(Math, 'random').and.returnValue(0.01);
+        world.step();
+
+        expect(missionTrader.components.has(DisabledComponent)).toBeTrue();
+        expect(missionTrader.components.get(GovtComponent)).toEqual({ id: 128 });
+        expect(traderInventory.credits).toBe(150);
     });
 });

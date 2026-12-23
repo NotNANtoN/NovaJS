@@ -58,6 +58,14 @@ export const WanderComponent =
 export const CommandedEscortComponent =
     new Component<undefined>('CommandedEscortComponent');
 
+export interface MissionShipData {
+    missionUuid: string;
+    isAux?: boolean;
+}
+
+export const MissionShipComponent = new Component<MissionShipData>(
+    'MissionShipComponent');
+
 export const NpcDepartureComponent =
     new Component<undefined>("NpcDepartureComponent");
 

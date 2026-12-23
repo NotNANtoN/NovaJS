@@ -244,19 +244,28 @@ export function chooseLandingCandidate(
                 : closest, undefined);
 }
 
+/**
+ * Whether approaching this stellar requires a traffic-control clearance press
+ * before landing. Per retail EV Nova (upstream bbb49a5 / uninhab), uninhabited
+ * stellars (`spöb` Flags 0x0020) have no traffic control: the first press of
+ * `L` answers immediately (too far / too fast / lands).
+ */
+export function stellarUsesClearance(
+    candidate: Pick<LandingCandidate, 'inhabited'>,
+): boolean {
+    return candidate.inhabited !== false;
+}
+
 export function landingDecision(
     currentTarget: string | undefined,
     candidate: LandingCandidate,
     velocitySquared: number,
 ): LandingDecision {
-    if (currentTarget !== candidate.uuid) {
+    if (stellarUsesClearance(candidate) && currentTarget !== candidate.uuid) {
         return { action: 'select' };
     }
     if (candidate.canLand === false) {
         return { action: 'refuse', reason: 'cannot-land' };
-    }
-    if (candidate.inhabited === false) {
-        return { action: 'refuse', reason: 'uninhabited' };
     }
     if (candidate.canLand === undefined
         || candidate.inhabited === undefined) {

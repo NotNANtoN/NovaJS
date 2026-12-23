@@ -31,6 +31,8 @@ import {
     DeathAIPhase,
     FollowAIPhase,
     GovtComponent,
+    MissionShipComponent,
+    MissionShipData,
     ShootAllWeaponsAIPhase,
 } from './npc_components';
 import { makeNpc } from './make_npc';
@@ -81,13 +83,8 @@ import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import type { SystemData } from 'novadatainterface/SystemData';
 import { isConquestContractId } from './conquest_contracts';
 
-export interface MissionShipData {
-    missionUuid: string;
-    isAux?: boolean;
-}
-
-export const MissionShipComponent = new Component<MissionShipData>(
-    'MissionShipComponent');
+export { MissionShipComponent };
+export type { MissionShipData };
 
 /**
  * Server-only ownership metadata for mission ships. Deliberately NOT registered

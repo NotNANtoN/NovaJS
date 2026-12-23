@@ -185,17 +185,35 @@ describe('planet landing selection', () => {
         )).toBeFalse();
     });
 
-    it('returns a typed reason for every legitimate rejection', () => {
+    it('returns a typed reason for every legitimate rejection and lands immediately on uninhabited stellars', () => {
         expect(landingDecision(
             earth.uuid,
             { ...earth, canLand: false },
             0,
         )).toEqual({ action: 'refuse', reason: 'cannot-land' });
+        // Retail EV Nova (upstream bbb49a5 / uninhab): uninhabited landable
+        // stellars (spöb Flags 0x21) have no traffic control, so the first
+        // press answers immediately instead of asking for clearance.
         expect(landingDecision(
-            earth.uuid,
+            undefined,
             { ...earth, inhabited: false },
             0,
-        )).toEqual({ action: 'refuse', reason: 'uninhabited' });
+        )).toEqual({ action: 'land' });
+        expect(landingDecision(
+            undefined,
+            { ...earth, inhabited: false, distanceSquared: LANDING_RANGE_SQUARED + 1 },
+            0,
+        )).toEqual({ action: 'refuse', reason: 'too-far' });
+        expect(landingDecision(
+            undefined,
+            { ...earth, inhabited: false },
+            LANDING_MAX_SPEED_SQUARED + 1,
+        )).toEqual({ action: 'refuse', reason: 'too-fast' });
+        expect(landingDecision(
+            undefined,
+            { ...earth, inhabited: false, canLand: false },
+            0,
+        )).toEqual({ action: 'refuse', reason: 'cannot-land' });
         expect(landingDecision(
             earth.uuid,
             { ...earth, distanceSquared: LANDING_RANGE_SQUARED + 1 },

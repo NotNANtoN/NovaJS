@@ -225,6 +225,28 @@ function missionCargoTons(mission: MissionData): number {
     return Math.abs(mission.cargoQty);
 }
 
+/**
+ * Decode all three EV Nova `shïp InherentGovt` encodings to a government
+ * resource ID (128..383): direct (128..383), attributes-only (1128..1383),
+ * and combat-only (2128..2383). Per retail EV Nova (upstream c9b7eaf / #448),
+ * mïsn AvailShipType 2128+/3128+ treats all three forms identically.
+ */
+export function normalizeInherentGovt(govt: number | undefined): number | undefined {
+    if (govt === undefined || !Number.isFinite(govt)) {
+        return undefined;
+    }
+    if (govt >= 128 && govt <= 383) {
+        return govt;
+    }
+    if (govt >= 1128 && govt <= 1383) {
+        return govt - 1000;
+    }
+    if (govt >= 2128 && govt <= 2383) {
+        return govt - 2000;
+    }
+    return undefined;
+}
+
 function matchesAvailableShip(
     mission: MissionData,
     shipId: string | undefined,
@@ -242,19 +264,21 @@ function matchesAvailableShip(
         return !sameResourceId(shipId, novaResourceId(selector - 1000));
     }
     if (selector >= 2128 && selector <= 2383) {
-        if (playerShipGovt === undefined || playerShipGovt < 128) {
+        const normalized = normalizeInherentGovt(playerShipGovt);
+        if (normalized === undefined) {
             return true;
         }
         return sameResourceId(
-            novaResourceId(playerShipGovt),
+            novaResourceId(normalized),
             novaResourceId(selector - 2000));
     }
     if (selector >= 3128 && selector <= 3383) {
-        if (playerShipGovt === undefined || playerShipGovt < 128) {
+        const normalized = normalizeInherentGovt(playerShipGovt);
+        if (normalized === undefined) {
             return true;
         }
         return !sameResourceId(
-            novaResourceId(playerShipGovt),
+            novaResourceId(normalized),
             novaResourceId(selector - 3000));
     }
     return true;

@@ -12,11 +12,33 @@ import {
 } from '../common/resource_id';
 import { clampRandom } from '../common/random';
 
+/** EV Nova Bible p. 61: spöb Flags2 hypergate (0x1000) and wormhole (0x2000). */
+export const SPOB_FLAGS2_HYPERGATE = 0x1000;
+export const SPOB_FLAGS2_WORMHOLE = 0x2000;
+
 export interface StellarPlanet {
     id: string;
     inhabited?: boolean;
     government?: number;
     systemId?: string;
+    /**
+     * True when the stellar is a working hypergate or wormhole (spöb Flags2
+     * 0x1000 / 0x2000). Never chosen as a random or government-ranged mission
+     * destination (upstream 10c7818 / gatedest).
+     */
+    gate?: boolean;
+    /** Optional raw spöb Flags2; 0x1000/0x2000 marks a gate stellar. */
+    flags2?: number;
+}
+
+export function isGateStellar(
+    planet: Pick<StellarPlanet, 'gate' | 'flags2'>,
+): boolean {
+    if (planet.gate) {
+        return true;
+    }
+    return planet.flags2 !== undefined
+        && (planet.flags2 & (SPOB_FLAGS2_HYPERGATE | SPOB_FLAGS2_WORMHOLE)) !== 0;
 }
 
 export interface StellarSystem {
@@ -351,9 +373,10 @@ function destinationPlanetCandidates(
     }
     if (selectorValue === -2 || selectorValue === -3) {
         return planets
-            .filter(planet => selectorValue === -2
-                ? planet.inhabited !== false
-                : planet.inhabited === false)
+            .filter(planet => !isGateStellar(planet)
+                && (selectorValue === -2
+                    ? planet.inhabited !== false
+                    : planet.inhabited === false))
             .map(planet => planet.id);
     }
     if (selectorValue === -4) {
@@ -363,7 +386,7 @@ function destinationPlanetCandidates(
     }
     if (selectorValue === GOVERNMENT_RANDOM) {
         return planets
-            .filter(planet => planet.inhabited !== false)
+            .filter(planet => !isGateStellar(planet) && planet.inhabited !== false)
             .map(planet => planet.id);
     }
     if (selectorValue >= STELLAR_MIN && selectorValue <= STELLAR_MAX) {
@@ -377,8 +400,8 @@ function destinationPlanetCandidates(
         return [];
     }
     return planets
-        .filter(planet => governmentMatches(
-            planet.government, governmentSelector, context))
+        .filter(planet => !isGateStellar(planet)
+            && governmentMatches(planet.government, governmentSelector, context))
         .map(planet => planet.id);
 }
 

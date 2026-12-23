@@ -21,20 +21,23 @@ import type { BoardingDialog } from '../spaceport/boarding_dialog';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { ControlStateEvent } from './control_state_event';
 import { DisabledComponent, DisableOnZeroArmorComponent, ExplodingComponent, ZeroArmorEvent } from './death_plugin';
+import { disableArmorFraction, DisabledLifecycleComponent } from './disabled_plugin';
 import { DerelictComponent } from './derelict_component';
 import { DestructionStartedComponent } from './destruction_state';
 import { AdoptServerHullSystem, RefreshChangedHullSystem, transferFlagship } from './flagship_swap';
 import { approachTarget, hasArrived, inTransferRange } from './flight_controller';
 import { GameDataResource } from './game_data_resource';
 import { GovernmentData, GovernmentFlags, GovernmentRelationResource } from './govt_relations';
-import { ArmorComponent } from './health_plugin';
+import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { JumpStateComponent } from './jump_plugin';
 import { executeSetOperations, parseSetExpression } from './ncb';
 import {
     addNpcAIPhases,
     ChooseRandomTargetAIPhase,
+    CommandedEscortComponent,
     FollowAIPhase,
     GovtComponent,
+    MissionShipComponent,
     NpcAIComponent,
     ShootAllWeaponsAIPhase,
 } from './npc_components';
@@ -58,6 +61,7 @@ export const DUDE_BOOTY_MONEY = 0x0040;
 const MAX_BOARDING_ESCORTS = 6;
 
 export const PlunderEvent = new EcsEvent<{ boarder: string }>('PlunderEvent');
+export const NpcHulkCapturedEvent = new EcsEvent<{ captor: string; govtId: number }>('NpcHulkCapturedEvent');
 
 const BoardingActionCodec = t.union([
     t.literal('plunder'), t.literal('capture'), t.literal('commandeer'), t.literal('leave'),
@@ -491,6 +495,41 @@ function departFrom(
     movement.turnBack = false;
 }
 
+/**
+ * Whether an `0x1000` warship may attempt to capture a disabled NPC hulk
+ * (upstream 95a6269 / npcboard2). Only natural (non-mission, non-derelict,
+ * non-escort) trader-type (`inherentAI` 1 or 2) NPCs are eligible.
+ */
+export function isNpcCaptureTarget(
+    victimEntity: Entity | undefined,
+    victimPlayer: PlayerState | undefined,
+    victimShipData: { inherentAI?: number; crew?: number } | undefined,
+    victimDerelict: unknown,
+    boarderGovtId: number | undefined,
+    boarderShipData: { crew?: number } | undefined,
+): boolean {
+    if (!victimEntity || victimPlayer || victimDerelict) return false;
+    if (boarderGovtId === undefined || (boarderShipData?.crew ?? 0) <= 0) return false;
+    if (!victimEntity.components.has(NpcAIComponent)) return false;
+    if (victimEntity.components.has(CommandedEscortComponent)) return false;
+    if (victimEntity.components.has(MissionShipComponent)) return false;
+    const ai = victimShipData?.inherentAI;
+    return ai === 1 || ai === 2;
+}
+
+function clearHostilityTowardPrize(prizeUuid: string, entities: Map<string, Entity>): void {
+    const ids = [...entities.keys()].sort();
+    for (const id of ids) {
+        const other = entities.get(id);
+        if (!other) continue;
+        const otherTarget = other.components.get(TargetComponent);
+        if (otherTarget?.target === prizeUuid) {
+            otherTarget.target = undefined;
+            ceaseFire(other.components.get(WeaponsStateComponent));
+        }
+    }
+}
+
 export const PirateBoardingSystem = new System({
     name: 'PirateBoardingSystem',
     after: [ChooseRandomTargetAIPhase, FollowAIPhase, ShootAllWeaponsAIPhase],
@@ -498,11 +537,13 @@ export const PirateBoardingSystem = new System({
         PirateBoarderComponent, BoardingStateComponent, BoardingInventoryComponent, TargetComponent,
         MovementStateComponent, MovementPhysicsComponent, Optional(WeaponsStateComponent),
         DisabledBoardingTargets, Entities, MultiplayerData, PlatformResource, NpcAIComponent,
+        Optional(GovtComponent), Optional(ShipDataComponent),
         Optional(DisabledComponent), Optional(DestructionStartedComponent), Optional(ArmorComponent),
         Optional(JumpStateComponent), UUID, EmitNow,
     ] as const,
     step(pirate, boarding, inventory, target, movement, physics, weapons, disabledTargets, entities,
-        multiplayer, platform, _npc, disabled, destructionStarted, armor, jumpState, uuid, emitNow) {
+        multiplayer, platform, _npc, boarderGovt, boarderShipData, disabled, destructionStarted,
+        armor, jumpState, uuid, emitNow) {
         if (!pirate.enabled || platform !== 'node' || multiplayer.owner !== 'server'
             || disabled || destructionStarted || (armor && armor.current <= 0) || jumpState) return;
         const targetUuid = target.target;
@@ -524,8 +565,47 @@ export const PirateBoardingSystem = new System({
         if (!victim || !entities.has(targetUuid)) return;
 
         ceaseFire(weapons);
-        const [, , victimMovement, victimPlayer, victimNpc] = victim;
+        const [, , victimMovement, victimPlayer, victimNpc, , victimArmor, victimShipData, , victimDerelict] = victim;
         if (isBoardingTransferReady(movement, victimMovement)) {
+            const victimEntity = entities.get(targetUuid);
+            if (isNpcCaptureTarget(
+                victimEntity, victimPlayer, victimShipData, victimDerelict,
+                boarderGovt?.id, boarderShipData,
+            )) {
+                boarding.boarded.push(targetUuid);
+                const captureChance = computeBoardingCaptureChance({
+                    playerCrew: boarderShipData!.crew ?? 0,
+                    marinePlatoons: 0,
+                    playerKills: 0,
+                    victimCrew: victimShipData?.crew ?? 0,
+                    isDerelict: false,
+                });
+                if (Math.random() < captureChance && victimEntity) {
+                    victimEntity.components.set(GovtComponent, { id: boarderGovt!.id });
+                    victimEntity.components.delete(DisabledComponent);
+                    victimEntity.components.delete(DisabledLifecycleComponent);
+                    if (victimArmor) {
+                        victimArmor.current = Math.min(
+                            victimArmor.max,
+                            Math.ceil(victimArmor.max * disableArmorFraction(victimShipData)) + 1,
+                        );
+                    }
+                    const victimShield = victimEntity.components.get(ShieldComponent);
+                    if (victimShield) {
+                        victimShield.current = 0;
+                    }
+                    const victimTarget = victimEntity.components.get(TargetComponent);
+                    if (victimTarget) {
+                        victimTarget.target = undefined;
+                    }
+                    ceaseFire(victimEntity.components.get(WeaponsStateComponent));
+                    clearHostilityTowardPrize(targetUuid, entities);
+                    target.target = undefined;
+                    departFrom(movement, victimMovement);
+                    emitNow(NpcHulkCapturedEvent, { captor: uuid, govtId: boarderGovt!.id }, [targetUuid]);
+                }
+                return;
+            }
             const result = plunderShip(inventory, victimPlayer, victimNpc);
             boarding.boarded.push(targetUuid);
             if (result.cargo > 0 || result.credits > 0) emitNow(PlunderEvent, { boarder: uuid }, [targetUuid]);

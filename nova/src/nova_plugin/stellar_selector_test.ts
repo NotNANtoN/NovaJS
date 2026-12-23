@@ -156,4 +156,35 @@ describe('stellar selector', () => {
         expect(sorted(getSystemSelectorCandidates(31000, context)))
             .toEqual(['nova:130', 'nova:131', 'nova:132']);
     });
+
+    it('never picks a hypergate or wormhole as a random or ranged destination (gatedest)', () => {
+        const gateContext: StellarSelectorContext = {
+            ...context,
+            planets: [
+                { id: 'nova:150', inhabited: true, government: 128, systemId: 'nova:128' },
+                { id: 'nova:151', inhabited: true, government: 128, systemId: 'nova:128', gate: true },
+                { id: 'nova:152', inhabited: true, government: 128, systemId: 'nova:128', flags2: 0x1000 },
+                { id: 'nova:153', inhabited: false, government: -1, systemId: 'nova:128' },
+                { id: 'nova:154', inhabited: false, government: -1, systemId: 'nova:128', flags2: 0x2000 },
+            ],
+        };
+        expect(getStellarSelectorCandidates(-2, gateContext)).toEqual(['nova:150']);
+        expect(getStellarSelectorCandidates(-3, gateContext)).toEqual(['nova:153']);
+        expect(getStellarSelectorCandidates(9999, gateContext)).toEqual(['nova:150']);
+        expect(getStellarSelectorCandidates(10000, gateContext)).toEqual(['nova:150']);
+        // 20001 matches every non-gate stellar whose government is not index 1
+        // (including non-gate uninhabited nova:153, per existing selector contract).
+        expect(sorted(getStellarSelectorCandidates(20001, gateContext)))
+            .toEqual(['nova:150', 'nova:153']);
+
+        // A mission whose government owns only a gate has no random candidates.
+        const gateOnlyContext: StellarSelectorContext = {
+            ...context,
+            planets: [
+                { id: 'nova:160', inhabited: true, government: 128, systemId: 'nova:128', flags2: 0x1000 },
+            ],
+        };
+        expect(getStellarSelectorCandidates(10000, gateOnlyContext)).toEqual([]);
+        expect(resolveStellarSelector(10000, gateOnlyContext).selected).toBeUndefined();
+    });
 });

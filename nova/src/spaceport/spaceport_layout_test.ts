@@ -159,6 +159,26 @@ describe('spaceportButtonColumn', () => {
         expect(isSpaceportServiceAvailable('missionBBS', uninhabitedPlanet, { gameMode: 'conquest' }, false)).toBeFalse();
         expect(isSpaceportServiceAvailable('missionBBS', inhabitedPlanet, { gameMode: 'story' }, false)).toBeFalse();
 
+        // Retail EV Nova (upstream bbb49a5 / uninhab): uninhabited stellars
+        // (Flags 0x20) hide Mission BBS and Recharge even with bar/outfitter/shipyard flags.
+        const flaggedUninhabited = {
+            ...getDefaultPlanetData(),
+            id: 'nova:187',
+            name: 'Hourglass',
+            inhabited: false,
+            canLand: true,
+            hasBar: true,
+            hasOutfitter: true,
+            hasShipyard: true,
+            flags: 0x0000_006f,
+        };
+        expect(isSpaceportServiceAvailable('missionBBS', flaggedUninhabited, { gameMode: 'story' }, true)).toBeFalse();
+        expect(isSpaceportServiceAvailable('missionBBS', flaggedUninhabited, { gameMode: 'conquest' }, true)).toBeFalse();
+        expect(isSpaceportServiceAvailable('recharge', flaggedUninhabited, { gameMode: 'story' }, true)).toBeFalse();
+        expect(isSpaceportServiceAvailable('bar', flaggedUninhabited, { gameMode: 'story' }, true)).toBeTrue();
+        expect(isSpaceportServiceAvailable('outfitter', flaggedUninhabited, { gameMode: 'story' }, true)).toBeTrue();
+        expect(isSpaceportServiceAvailable('shipyard', flaggedUninhabited, { gameMode: 'story' }, true)).toBeTrue();
+
         // Conquest auto-sells cargo on landing and hides Trade Center; Story keeps Trade Center intact.
         expect(isSpaceportServiceAvailable('tradeCenter', inhabitedPlanet, { gameMode: 'conquest' }, true)).toBeFalse();
         expect(isSpaceportServiceAvailable('tradeCenter', inhabitedPlanet, { gameMode: 'story' }, true)).toBeTrue();

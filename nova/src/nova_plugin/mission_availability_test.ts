@@ -336,4 +336,34 @@ describe('mission availability', () => {
         input.playerShipGovt = 129;
         expect(getOfferableMissions(input)).toEqual([mission]);
     });
+
+    it('matches AvailShipType govt ranges for all three InherentGovt forms (#448)', () => {
+        const mission = {
+            ...getDefaultMissionData(),
+            id: 'nova:224',
+            availShipType: 2275, // govt 275
+            travelStel: -1,
+            returnStel: -1,
+        };
+        const input = makeInput(mission);
+        input.playerState.shipId = 'nova:128';
+
+        for (const form of [275, 1275, 2275]) {
+            input.playerShipGovt = form;
+            expect(getOfferableMissions(input)).withContext(`form ${form}`).toEqual([mission]);
+        }
+        for (const other of [276, 1276, 2276]) {
+            input.playerShipGovt = other;
+            expect(getOfferableMissions(input)).withContext(`other ${other}`).toEqual([]);
+        }
+
+        // Negated range 3275 excludes all three forms of govt 275.
+        mission.availShipType = 3275;
+        for (const form of [275, 1275, 2275]) {
+            input.playerShipGovt = form;
+            expect(getOfferableMissions(input)).withContext(`negated ${form}`).toEqual([]);
+        }
+        input.playerShipGovt = -1;
+        expect(getOfferableMissions(input)).toEqual([mission]);
+    });
 });

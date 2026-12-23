@@ -34,6 +34,7 @@ import {
     getOfferableMissions,
     MissionPlanetSelector,
 } from '../nova_plugin/mission_availability';
+import { isGateStellar } from '../nova_plugin/stellar_selector';
 import { visibleGalaxy } from '../nova_plugin/system_variants';
 import {
     ActiveMission,
@@ -210,6 +211,7 @@ export async function loadMissionWorld(gameData: GameData): Promise<MissionBoard
             government: planet.government,
             systemId: systems.find(system => system.planets.some(
                 planetId => sameId(planetId, id)))?.id,
+            ...(isGateStellar({ flags2: planet.flags2 }) ? { gate: true } : {}),
         }));
 
         const preloadGovts = preload.Govt ? Object.values(preload.Govt) : [];
