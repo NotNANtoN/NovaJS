@@ -1212,7 +1212,11 @@ function preloadChampions(): void {
             : (fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/v6_champion.json'))
                 ? 'tools/rl_dogfight/runs/v6_champion.json'
                 : 'tools/rl_dogfight/runs/v55_deepsets_gru_weights.json'));
-    load(slot2Path, 2);                                                   // Current champion (W1A1-v2 or v7.8 or v6)
+    load(slot2Path, 2);                                                   // Frozen STE W1A1-v2 champion
+    const slot3Path = fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/pure_morris_v23/morris16_lin_binary_w1a1_224_bgru.json'))
+        ? 'tools/rl_dogfight/runs/pure_morris_v23/morris16_lin_binary_w1a1_224_bgru.json'
+        : 'nova/src/nova_plugin/conquest/dogfight_mlp_weights.json';
+    load(slot3Path, 3);                                                   // Zero-STE Pure-BitNet R=224 v1 champion
 }
 
 if (process.argv.includes('--worker')) {
@@ -1255,6 +1259,7 @@ if (process.argv.includes('--worker')) {
             const extraHardDodge = (flags & 4096) !== 0;
             const v78LeagueMix = (flags & 8192) !== 0;
             const highMobilityFinisher = (flags & 16384) !== 0;
+            const forceSlot3 = (flags & 32768) !== 0;
             envs = [];
             const obsAll = new Float32Array(numEnvs * V5_OBS_DIM);
             for (let i = 0; i < numEnvs; i++) {
@@ -1271,8 +1276,8 @@ if (process.argv.includes('--worker')) {
                         v65LeagueMix,
                         v78LeagueMix,
                         highMobilityFinisher,
-                        forceOpponentKind: forceHeur ? 'heuristic' : (forceKiter ? 'kiter' : ((forceV4 || forceV3 || forceV55 || forceV6) ? 'league' : undefined)),
-                        forceLeagueSlot: forceV4 ? 0 : (forceV3 ? 1 : ((forceV55 || forceV6) ? 2 : -1)),
+                        forceOpponentKind: forceHeur ? 'heuristic' : (forceKiter ? 'kiter' : ((forceV4 || forceV3 || forceV55 || forceV6 || forceSlot3) ? 'league' : undefined)),
+                        forceLeagueSlot: forceV4 ? 0 : (forceV3 ? 1 : ((forceV55 || forceV6) ? 2 : (forceSlot3 ? 3 : -1))),
                     },
                 );
                 envs.push(env);

@@ -361,6 +361,10 @@ def main() -> None:
     ap.add_argument("--warm-epochs", type=int, default=70)
     ap.add_argument("--device", type=str, default="cpu", choices=["cpu", "mps"])
     ap.add_argument("--resume-pt", type=str, default="")
+    ap.add_argument("--no-opt-resume", action="store_true")
+    ap.add_argument("--tag-suffix", type=str, default="")
+    ap.add_argument("--ent-start", type=float, default=0.0018)
+    ap.add_argument("--ent-end", type=float, default=0.0003)
     ap.add_argument("--seed", type=int, default=23160)
     args = ap.parse_args()
 
@@ -384,20 +388,36 @@ def main() -> None:
         bin_gru_ih=args.bin_gru_ih,
     ).to(device)
     print(f"[PURE-BITNET v23.1 16b-MORRIS+PE3 PPO (ZERO STE!)] mode={args.mode} binAct={args.binary_act} binGru={args.bin_gru_ih} R={args.res_h} alpha={args.morris_alpha} sr={args.morris_sr} device={device}", flush=True)
+    resumed_ck = None
+    prev_updates = 0
     if args.resume_pt:
-        ck = torch.load(args.resume_pt, map_location=device)
-        model.load_state_dict(ck["model"])
-        print(f"  Resumed 16b-Morris state from {args.resume_pt} (prev sc={ck.get('sc', 0):.3f})", flush=True)
+        resumed_ck = torch.load(args.resume_pt, map_location=device)
+        model.load_state_dict(resumed_ck["model"])
+        prev_updates = int(resumed_ck.get("total_updates", resumed_ck.get("upd", 224)))
+        print(f"  Resumed 16b-Morris state from {args.resume_pt} (prev_updates={prev_updates}, prev_sc={resumed_ck.get('sc', 0):.3f})", flush=True)
     elif args.warm_epochs > 0:
         warm_distill_morris(model, teacher, device, epochs=args.warm_epochs, warm_sr=args.warm_sr)
 
     ev0 = evaluate_suite_v7(model, device, episodes_target=args.eval_n)
     pr0 = run_mech_probes_v7(model, device)
-    print(f"  [WARM EVAL] #33={ev0['retail_heur']:5.1%} | vsV4={ev0['retail_v4']:5.1%} | vsV2={ev0['retail_v6']:5.1%} | vsV3={ev0['retail_v3']:5.1%} | 4FFA={ev0['retail_4ffa']:5.1%} | corona={pr0['corona_peel']:+.3f} bias={pr0['aim_bias']:.3f}", flush=True)
+    sc0 = (
+        0.14 * ev0["retail_heur"] + 0.06 * ev0["retail_kiter"]
+        + 0.12 * ev0["retail_v4"] + 0.06 * ev0["retail_v4_ff"]
+        + 0.18 * ev0["retail_v3"] + 0.18 * ev0["retail_v6"]
+        + 0.08 * ev0["retail_v6_ff"] + 0.18 * min(1.0, ev0["retail_4ffa"] * 2.5)
+    )
+    init_label = "RESUME EVAL" if resumed_ck is not None else "WARM EVAL"
+    print(f"  [{init_label}] #33={ev0['retail_heur']:5.1%} | vsV4={ev0['retail_v4']:5.1%} | vsV2={ev0['retail_v6']:5.1%} | vsV2_FF={ev0['retail_v6_ff']:5.1%} | vsV3={ev0['retail_v3']:5.1%} | 4FFA={ev0['retail_4ffa']:5.1%} | SC={sc0:.3f} | corona={pr0['corona_peel']:+.3f} bias={pr0['aim_bias']:.3f}", flush=True)
 
     N = args.workers * args.epw; T = 128; seq_len = 32; K = T // seq_len
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=args.lr, eps=1e-5, weight_decay=1e-4)
+    if resumed_ck is not None and not args.no_opt_resume and "opt" in resumed_ck:
+        try:
+            opt.load_state_dict(resumed_ck["opt"])
+            print("  Restored AdamW optimizer state from checkpoint.", flush=True)
+        except Exception as e:
+            print(f"  Skipping optimizer state restore ({e}); using fresh AdamW.", flush=True)
     pool = VecRealDogfightV5Pool(args.workers, args.epw, stage=2, seed=args.seed, flags=1 | 64 | 128 | 256 | 8192)
     pool.set_mixed_stages([(3 if wi * 2 < args.workers else 2, 0.22, 0.12, 0.66) for wi in range(args.workers)])
     obs = pool.get_obs(); h_cur = torch.zeros(N, V7_GRU_H, device=device)
@@ -415,8 +435,8 @@ def main() -> None:
     done_buf = np.zeros((T, N), dtype=np.float32)
     win_buf = np.zeros((T, N), dtype=np.float32)
     val_buf = np.zeros((T, N), dtype=np.float32)
-    best_sc = 0.0
-    tag_name = f"morris16_lin_{args.mode}_{'w1a1' if args.binary_act else 'fpact'}_{args.res_h}{'_bgru' if args.bin_gru_ih else ''}"
+    best_sc = sc0 if resumed_ck is not None else 0.0
+    tag_name = f"morris16_lin_{args.mode}_{'w1a1' if args.binary_act else 'fpact'}_{args.res_h}{'_bgru' if args.bin_gru_ih else ''}{args.tag_suffix}"
 
     try:
         for upd in range(1, args.updates + 1):
@@ -424,7 +444,7 @@ def main() -> None:
             lr_now = args.lr * (0.12 + 0.88 * 0.5 * (1.0 + math.cos(math.pi * frac)))
             sr_now = args.morris_sr * (0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * frac)))
             for pg in opt.param_groups: pg["lr"] = lr_now
-            ent_coef = 0.0018 * (1.0 - frac) + 0.0003 * frac
+            ent_coef = args.ent_start * (1.0 - frac) + args.ent_end * frac
 
             t0 = time.perf_counter()
             ep_wins = 0.0; ep_cnt = 0; dd_s = 0.0; dt_s = 0.0
@@ -513,20 +533,37 @@ def main() -> None:
                     + 0.18 * ev["retail_v3"] + 0.18 * ev["retail_v6"]
                     + 0.08 * ev["retail_v6_ff"] + 0.18 * min(1.0, ev["retail_4ffa"] * 2.5)
                 )
+                tot_u = prev_updates + upd
+                ckpt_payload = {
+                    "model": model.state_dict(),
+                    "opt": opt.state_dict(),
+                    "mode": args.mode,
+                    "binary_act": args.binary_act,
+                    "bin_gru_ih": args.bin_gru_ih,
+                    "morris_alpha": args.morris_alpha,
+                    "res_h": args.res_h,
+                    "upd": upd,
+                    "total_updates": tot_u,
+                    "ev": ev,
+                    "pr": pr,
+                    "sc": sc,
+                    "best_sc": max(best_sc, sc),
+                }
+                torch.save(ckpt_payload, OUT_DIR / f"last_{tag_name}.pt")
                 tag = ""
                 if sc > best_sc:
                     best_sc = sc
-                    torch.save({"model": model.state_dict(), "mode": args.mode, "binary_act": args.binary_act, "bin_gru_ih": args.bin_gru_ih, "morris_alpha": args.morris_alpha, "res_h": args.res_h, "ev": ev, "pr": pr, "sc": sc}, OUT_DIR / f"best_{tag_name}.pt")
+                    torch.save(ckpt_payload, OUT_DIR / f"best_{tag_name}.pt")
                     if args.mode == "binary" and args.binary_act:
-                        sz = model.export_w1a1_json(OUT_DIR / f"{tag_name}.json", {"arch": "bitnet_w1a1_v1", "trainer": "pure_morris_v23_16b_pe3", "sc": round(sc, 4)})
+                        sz = model.export_w1a1_json(OUT_DIR / f"{tag_name}.json", {"arch": "bitnet_w1a1_v1", "trainer": "pure_morris_v23_16b_pe3", "total_updates": tot_u, "sc": round(sc, 4)})
                         tag = f" *** NEW BEST ({sz/1024:.2f} KB) ***"
                     elif args.mode == "ternary" and not args.binary_act:
-                        sz = model.export_ternary_json(OUT_DIR / f"{tag_name}.json", {"arch": "bitnet_w158_v1", "trainer": "pure_morris_v23_16b_pe3", "sc": round(sc, 4)})
+                        sz = model.export_ternary_json(OUT_DIR / f"{tag_name}.json", {"arch": "bitnet_w158_v1", "trainer": "pure_morris_v23_16b_pe3", "total_updates": tot_u, "sc": round(sc, 4)})
                         tag = f" *** NEW BEST ({sz/1024:.2f} KB) ***"
                     else:
                         tag = " *** NEW BEST ***"
-                print(f"  [EVAL {tag_name} upd {upd:3d}] #33={ev['retail_heur']:5.1%} | vsV4={ev['retail_v4']:5.1%} | vsV2={ev['retail_v6']:5.1%} | vsV2_FF={ev['retail_v6_ff']:5.1%} | vsV3={ev['retail_v3']:5.1%} ({ev['retail_v3_ratio']:.2f}x) | 4FFA={ev['retail_4ffa']:5.1%} | SC={sc:.3f}{tag}", flush=True)
-                print(f"  [MECH {tag_name} upd {upd:3d}] bias={pr['aim_bias']:.3f} permErr={pr['perm_err']:.1e} salvoΔ={pr['salvo_delta']:.3f} corona={pr['corona_peel']:+.3f} perim={pr['perim_peel']:+.3f} memΔ={pr['mem_delta']:.3f}", flush=True)
+                print(f"  [EVAL {tag_name} upd {upd:3d} (tot {tot_u:3d})] #33={ev['retail_heur']:5.1%} | vsV4={ev['retail_v4']:5.1%} | vsV2={ev['retail_v6']:5.1%} | vsV2_FF={ev['retail_v6_ff']:5.1%} | vsV3={ev['retail_v3']:5.1%} ({ev['retail_v3_ratio']:.2f}x) | 4FFA={ev['retail_4ffa']:5.1%} | SC={sc:.3f}{tag}", flush=True)
+                print(f"  [MECH {tag_name} upd {upd:3d} (tot {tot_u:3d})] bias={pr['aim_bias']:.3f} permErr={pr['perm_err']:.1e} salvoΔ={pr['salvo_delta']:.3f} corona={pr['corona_peel']:+.3f} perim={pr['perim_peel']:+.3f} memΔ={pr['mem_delta']:.3f}", flush=True)
     finally:
         pool.close()
 
