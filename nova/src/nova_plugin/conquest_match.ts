@@ -377,6 +377,7 @@ export interface ConquestDockedBotState {
     escapeAfterUndock: boolean;
     nextMode: ConquestBotMode;
     preferredJumpSystem?: string;
+    postUndockCooldownMs?: number;
     botState: ConquestBotState;
     memoryByPilotKey?: Map<string, import('./conquest_config').BotPilotMemory>;
 }
@@ -1252,7 +1253,7 @@ export class ConquestMatchController {
      * all 3 live rooms cleanly despawn old bots and relaunch fresh Tier 0 bots
      * from planets without resetting human pilots or incrementing `matchNumber`).
      */
-    resetBots(now: number, alertMessage = '🔄 Admin reset arena bots.'): ConquestWorldState {
+    resetBots(now: number, alertMessage = 'Admin reset arena bots.'): ConquestWorldState {
         this.botResetGeneration++;
         this.anchoredLaunchSystems.clear();
         this.roster = this.buildRoster(now, this.state.matchNumber);
@@ -1296,8 +1297,8 @@ export class ConquestMatchController {
             this.state.lastAlertAt = now;
         } else if (incrementMatchNumber) {
             this.state.lastAlert = isFfaRuleset(this.ruleset)
-                ? `⚔️ Round #${nextMatch} begun — hunt whales and upgrade endlessly!`
-                : `⚔️ Match #${nextMatch} begun — contest the Frontier Sector!`;
+                ? `Round #${nextMatch} begun — hunt whales and upgrade endlessly!`
+                : `Match #${nextMatch} begun — contest the Frontier Sector!`;
             this.state.lastAlertAt = now;
         }
         this.version++;
@@ -1407,7 +1408,7 @@ export class ConquestMatchController {
 
         if (isFfaRuleset(this.ruleset)) {
             if (params.victimTier >= 4 || params.bounty >= 50_000) {
-                this.state.lastAlert = `🐋 WHALE DOWN! ${params.killerName} destroyed a Tier ${params.victimTier + 1} warship (+${Math.round(params.bounty).toLocaleString()} cr)!`;
+                this.state.lastAlert = `WHALE DOWN! ${params.killerName} destroyed a Tier ${params.victimTier + 1} warship (+${Math.round(params.bounty).toLocaleString()} cr)!`;
                 this.state.lastAlertAt = params.now;
             }
             this.state.updatedAt = params.now;
@@ -1458,12 +1459,12 @@ export class ConquestMatchController {
                     stat.captures += 1;
                 }
             }
-            this.state.lastAlert = `🚩 ${label} captured ${sectorLabel}! (+${CONQUEST_CAPTURE_WAR_SCORE} War Score)`;
+            this.state.lastAlert = `${label} captured ${sectorLabel}! (+${CONQUEST_CAPTURE_WAR_SCORE} War Score)`;
             this.state.lastAlertAt = params.now;
             this.addWarScore(result.flippedTo, CONQUEST_CAPTURE_WAR_SCORE, params.now);
             this.refreshTopPilots();
         } else if (result.neutralized) {
-            this.state.lastAlert = `⚠️ ${sector.name} Sector neutralized — now contested!`;
+            this.state.lastAlert = `${sector.name} Sector neutralized — now contested!`;
             this.state.lastAlertAt = params.now;
             this.state.updatedAt = params.now;
             this.version++;
@@ -1578,7 +1579,7 @@ export class ConquestMatchController {
         this.state.winner = result.winner;
         this.state.victoryReason = result.reason;
         this.state.resetAt = now + this.resetDelayMs;
-        this.state.lastAlert = `🏆 VICTORY: ${result.reason}`;
+        this.state.lastAlert = `VICTORY: ${result.reason}`;
         this.state.lastAlertAt = now;
         this.state.updatedAt = now;
         this.refreshTopPilots();

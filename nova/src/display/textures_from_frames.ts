@@ -1,7 +1,7 @@
 import { SpriteSheetFramesData } from "novadatainterface/SpriteSheetData";
 import * as PIXI from "pixi.js";
 import { dataPath } from "../common/GameDataPaths";
-import { preferredArtworkPath } from "../client/artwork_url";
+import { CONQUEST_ARTWORK_VERSION, preferredArtworkPath } from "../client/artwork_url";
 
 const atlasTextures = new Map<string, Promise<PIXI.Texture>>();
 const framesCache = new WeakMap<SpriteSheetFramesData, Promise<PIXI.Texture[]>>();
@@ -11,7 +11,7 @@ export function getTexturesFromFramesCached(framesData: SpriteSheetFramesData): 
     return resolvedFramesCache.get(framesData);
 }
 
-function resolveAtlasUrl(image: string) {
+export function resolveAtlasUrl(image: string) {
     if (image.startsWith('/') || /^[a-z][a-z\d+.-]*:\/\//i.test(image)) {
         return image;
     }
@@ -20,7 +20,10 @@ function resolveAtlasUrl(image: string) {
     // dataPath/SpriteSheetImage/<id>.png, so resolve by basename.
     const basename = preferredArtworkPath(image.split('/').pop()!);
     const cleanBase = dataPath.endsWith("/") ? dataPath.slice(0, -1) : dataPath;
-    return `${cleanBase}/SpriteSheetImage/${basename}`;
+    const url = `${cleanBase}/SpriteSheetImage/${basename}`;
+    return /^conquest(?:%3a|:)/i.test(basename)
+        ? `${url}?v=${CONQUEST_ARTWORK_VERSION}`
+        : url;
 }
 
 function getGpuMaxTextureDimension(): number {
@@ -97,16 +100,28 @@ export async function texturesFromFrames(framesData: SpriteSheetFramesData): Pro
             const atlas = scale < 1
                 ? await loadDownscaledAtlas(url, scale)
                 : await loadAtlasTexture(url);
+            const singleFrame = frameNames.length === 1;
+            const srcW = atlas.source.width;
+            const srcH = atlas.source.height;
             const textures = frameNames.map(frameName => {
-                const { x, y, w, h } = framesData.frames[frameName].frame;
+                const frameEntry = framesData.frames[frameName];
+                const { x, y, w, h } = frameEntry.frame;
+                const fx = scale === 1 ? x : Math.floor(x * scale);
+                const fy = scale === 1 ? y : Math.floor(y * scale);
+                let fw = scale === 1 ? w : Math.floor(w * scale);
+                let fh = scale === 1 ? h : Math.floor(h * scale);
+                const isUntrimmedFullSheet = singleFrame
+                    && fx === 0
+                    && fy === 0
+                    && !frameEntry.trimmed
+                    && (rawW <= 0 || (w === rawW && h === rawH));
+                if (isUntrimmedFullSheet && srcW > 0 && srcH > 0) {
+                    fw = srcW;
+                    fh = srcH;
+                }
                 return new PIXI.Texture({
                     source: atlas.source,
-                    frame: new PIXI.Rectangle(
-                        scale === 1 ? x : Math.floor(x * scale),
-                        scale === 1 ? y : Math.floor(y * scale),
-                        scale === 1 ? w : Math.floor(w * scale),
-                        scale === 1 ? h : Math.floor(h * scale),
-                    ),
+                    frame: new PIXI.Rectangle(fx, fy, fw, fh),
                 });
             });
             resolvedFramesCache.set(framesData, textures);

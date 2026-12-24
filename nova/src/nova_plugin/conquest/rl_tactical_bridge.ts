@@ -602,10 +602,16 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
         validMask &= ~(1 << MacroModeAction.MINE_RICH);
         validMask &= ~(1 << MacroModeAction.HARVEST_PLANET);
     }
-    if (carriedTons <= 0 && botState.gatheredCredits < nextCost && selfProfile.healthRatio > 0.85) {
+    const postUndockCooldown = brain.landingRetryAfter !== undefined && nowMs < brain.landingRetryAfter;
+    const canBuyUpgrade = Number.isFinite(minUpgradeCost) && botState.gatheredCredits >= minUpgradeCost;
+    if (carriedTons <= 0 && (postUndockCooldown || (!canBuyUpgrade && selfProfile.healthRatio > 0.85))) {
         validMask &= ~(1 << MacroModeAction.HAUL_DOCK);
     }
-    if (validMask === 0) validMask = 1 << MacroModeAction.HAUL_DOCK;
+    // Just undocked healthy: fly out instead of immediately re-landing on the same pad.
+    if (postUndockCooldown && selfProfile.healthRatio > 0.70) {
+        validMask &= ~(1 << MacroModeAction.RETREAT_DOCK);
+    }
+    if (validMask === 0) validMask = 1 << MacroModeAction.MINE_SAFE;
 
     const chosen = evalMacroModePolicy(obs, validMask, params.macroWeights, botIdForTelemetry);
     if (chosen === -1) return false;

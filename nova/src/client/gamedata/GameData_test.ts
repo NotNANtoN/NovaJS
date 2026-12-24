@@ -237,12 +237,12 @@ describe('GameData metadata preload and retries', () => {
             timestamp: 1,
         });
 
-        const calls: Array<{ url: string; method: string }> = [];
+        const calls: Array<{ url: string; method: string; cache: RequestCache | undefined }> = [];
         Object.defineProperty(globalThis, 'fetch', {
             configurable: true,
             value: async (input: string, init?: RequestInit) => {
                 const method = init?.method ?? 'GET';
-                calls.push({ url: input, method });
+                calls.push({ url: input, method, cache: init?.cache });
                 if (method === 'HEAD') {
                     return new Response(null, { status: 200, headers: { ETag: '"v2"' } });
                 }
@@ -262,8 +262,8 @@ describe('GameData metadata preload and retries', () => {
         expect(result).toEqual({ Ship: { fresh: true } });
         expect(shipGettable.gotten).toEqual({ fresh: true });
         expect(calls).toEqual([
-            { url: '/preloadData.json', method: 'HEAD' },
-            { url: '/preloadData.json', method: 'GET' },
+            { url: '/preloadData.json', method: 'HEAD', cache: 'no-cache' },
+            { url: '/preloadData.json', method: 'GET', cache: 'no-cache' },
         ]);
     });
 

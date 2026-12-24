@@ -49,6 +49,7 @@ export type ClassicDialogColumnsSection<TData> = {
 export type ClassicDialogCustomSection<TData> = {
     type: "custom";
     id?: string;
+    preserveChildren?: boolean;
     render: (
         container: PIXI.Container,
         data: TData,
@@ -118,6 +119,8 @@ export class ClassicDialog<TData> extends Menu<TData> {
     private readonly defaultBtn?: ClassicDialogButton<TData>;
     private readonly cancelBtn?: ClassicDialogButton<TData>;
     private customOutput?: TData;
+    private waitingForResult = false;
+    private actionInFlight = false;
 
     constructor(
         gameData: GameData,
@@ -189,14 +192,8 @@ export class ClassicDialog<TData> extends Menu<TData> {
             this.buttonsMap.set(btnConfig.id, btn);
             buttonInstances[btnConfig.id] = btn;
 
-            btn.click.subscribe(async () => {
-                if (btnConfig.action) {
-                    const result = await btnConfig.action(this, this.input);
-                    if (result !== undefined) {
-                        this.customOutput = result;
-                    }
-                }
-                this.closeWithResult();
+            btn.click.subscribe(() => {
+                void this.triggerButton(btnConfig);
             });
         }
         this.addButtons(buttonInstances);
@@ -206,12 +203,8 @@ export class ClassicDialog<TData> extends Menu<TData> {
 
         const defaultBtn = this.defaultBtn;
         if (defaultBtn) {
-            const defaultAction = async () => {
-                if (defaultBtn.action) {
-                    const res = await defaultBtn.action(this, this.input);
-                    if (res !== undefined) this.customOutput = res;
-                }
-                this.closeWithResult();
+            const defaultAction = () => {
+                void this.triggerButton(defaultBtn);
             };
             controlsMap.buy = defaultAction;
             controlsMap.properties = defaultAction;
@@ -219,16 +212,16 @@ export class ClassicDialog<TData> extends Menu<TData> {
 
         const cancelBtn = this.cancelBtn;
         if (cancelBtn) {
-            const cancelAction = async () => {
-                if (cancelBtn.action) {
-                    const res = await cancelBtn.action(this, this.input);
-                    if (res !== undefined) this.customOutput = res;
-                }
-                this.closeWithResult();
+            const cancelAction = () => {
+                void this.triggerButton(cancelBtn);
             };
             controlsMap.depart = cancelAction;
         } else {
-            controlsMap.depart = () => this.closeWithResult();
+            controlsMap.depart = () => {
+                if (this.waitingForResult && !this.actionInFlight) {
+                    this.closeWithResult();
+                }
+            };
         }
 
         if (config.customControls) {
@@ -248,7 +241,32 @@ export class ClassicDialog<TData> extends Menu<TData> {
         return this.buttonsMap.get(id);
     }
 
+    private async triggerButton(btnConfig: ClassicDialogButton<TData>): Promise<void> {
+        if (!this.waitingForResult || this.actionInFlight) {
+            return;
+        }
+        const btn = this.buttonsMap.get(btnConfig.id);
+        if (btn && (!btn.container.visible || btn.container.eventMode === 'none')) {
+            return;
+        }
+        this.actionInFlight = true;
+        try {
+            if (btnConfig.action) {
+                const result = await btnConfig.action(this, this.input);
+                if (result !== undefined) {
+                    this.customOutput = result;
+                }
+            }
+            if (this.waitingForResult) {
+                this.closeWithResult();
+            }
+        } finally {
+            this.actionInFlight = false;
+        }
+    }
+
     private closeWithResult() {
+        this.waitingForResult = false;
         if (this.customOutput !== undefined) {
             this.input = this.customOutput;
         }
@@ -259,6 +277,8 @@ export class ClassicDialog<TData> extends Menu<TData> {
         await this.buildPromise;
         this.setInput(input);
         this.customOutput = undefined;
+        this.waitingForResult = false;
+        this.actionInFlight = false;
 
         // Render title
         if (typeof this.config.title === "function") {
@@ -277,6 +297,11 @@ export class ClassicDialog<TData> extends Menu<TData> {
             this.subtitleText.text = this.config.subtitle;
         }
 
+        // Sync button visibility & initial state BEFORE awaiting async custom section renders
+        if (this.config.onShow) {
+            await this.config.onShow(this, input);
+        }
+
         // Render sections
         for (let i = 0; i < (this.config.sections || []).length; i++) {
             const sec = this.config.sections![i];
@@ -293,7 +318,9 @@ export class ClassicDialog<TData> extends Menu<TData> {
             } else if (sec.type === "columns") {
                 const container = this.sectionContainers.get(sectionId);
                 if (container) {
-                    container.removeChildren();
+                    for (const child of container.removeChildren()) {
+                        child.destroy({ children: true });
+                    }
                     let currentY = 0;
                     for (const item of sec.items) {
                         const valStr =
@@ -326,42 +353,35 @@ export class ClassicDialog<TData> extends Menu<TData> {
             } else if (sec.type === "custom") {
                 const container = this.sectionContainers.get(sectionId);
                 if (container) {
-                    container.removeChildren();
+                    const removed = container.removeChildren();
+                    if (!sec.preserveChildren) {
+                        for (const child of removed) {
+                            child.destroy({ children: true });
+                        }
+                    }
                     await sec.render(container, input, this.gameData);
                 }
             }
         }
 
-        if (this.config.onShow) {
-            await this.config.onShow(this, input);
-        }
-
-        const keyHandler = async (e: KeyboardEvent) => {
-            if (!this.container.visible) return;
+        const keyHandler = (e: KeyboardEvent) => {
+            if (!this.container.visible || !this.waitingForResult || this.actionInFlight) return;
             if (e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter' || e.key === ' ' || e.code === 'Space') {
                 e.preventDefault();
                 e.stopPropagation();
                 if (this.defaultBtn) {
-                    if (this.defaultBtn.action) {
-                        const res = await this.defaultBtn.action(this, this.input);
-                        if (res !== undefined) this.customOutput = res;
-                    }
-                    this.closeWithResult();
+                    void this.triggerButton(this.defaultBtn);
                 } else if (this.cancelBtn) {
-                    if (this.cancelBtn.action) {
-                        const res = await this.cancelBtn.action(this, this.input);
-                        if (res !== undefined) this.customOutput = res;
-                    }
-                    this.closeWithResult();
+                    void this.triggerButton(this.cancelBtn);
                 }
             } else if (e.key === 'Escape' || e.code === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
-                if (this.cancelBtn?.action) {
-                    const res = await this.cancelBtn.action(this, this.input);
-                    if (res !== undefined) this.customOutput = res;
+                if (this.cancelBtn) {
+                    void this.triggerButton(this.cancelBtn);
+                } else {
+                    this.closeWithResult();
                 }
-                this.closeWithResult();
             }
         };
 
@@ -369,9 +389,11 @@ export class ClassicDialog<TData> extends Menu<TData> {
             window.addEventListener('keydown', keyHandler, true);
         }
 
+        this.waitingForResult = true;
         try {
             return await super.show(input);
         } finally {
+            this.waitingForResult = false;
             if (typeof window !== 'undefined') {
                 window.removeEventListener('keydown', keyHandler, true);
             }

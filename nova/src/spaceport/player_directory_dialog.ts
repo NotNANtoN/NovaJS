@@ -217,6 +217,7 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
                 {
                     type: 'custom',
                     id: 'directoryContent',
+                    preserveChildren: true,
                     render: (container) => {
                         this.headerText.position.set(-205, -148);
                         this.emptyMessageText.position.set(-195, -120);

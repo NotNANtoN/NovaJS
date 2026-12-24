@@ -71,7 +71,7 @@ import {
 import { GameDataResource } from './game_data_resource';
 import { SystemIdResource } from './system_id_resource';
 import { applyJumpBrakingControls, calculateJumpArrival, isValidNextHop } from './jump_plugin';
-import { artworkUrl } from '../client/artwork_url';
+import { artworkUrl, CONQUEST_ARTWORK_VERSION } from '../client/artwork_url';
 import { PlatformResource } from './platform_plugin';
 import {
     createInitialPlayerState,
@@ -408,7 +408,7 @@ describe('Galactic Conquest Two-System Pocket & Lateral Jump Arrival', () => {
 
     it('appends cache-busting version query string to conquest:* artwork URLs', () => {
         expect(artworkUrl('PictImage', 'conquest:hyperthrusters'))
-            .toContain('?v=4');
+            .toContain(`?v=${CONQUEST_ARTWORK_VERSION}`);
         expect(artworkUrl('PictImage', 'nova:6000'))
             .not.toContain('?v=');
     });

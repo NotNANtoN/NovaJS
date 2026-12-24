@@ -255,11 +255,11 @@ export const ConquestMatchSystem = new System({
                         ? ` + Contract (+${contractCompletions[0]!.creditReward.toLocaleString()} cr)`
                         : '';
                     playerEnt.components.set(BoardingNoticeComponent, {
-                        text: `🚩 ${sectorLabel} captured by ${factionLabel}! +${CONQUEST_CAPTURE_TEAM_CREDIT_BONUS.toLocaleString()} cr team bonus${extraContract}`,
+                        text: `${sectorLabel} captured by ${factionLabel}! +${CONQUEST_CAPTURE_TEAM_CREDIT_BONUS.toLocaleString()} cr team bonus${extraContract}`,
                     });
                 } else {
                     playerEnt.components.set(BoardingNoticeComponent, {
-                        text: `⚠️ ${factionLabel} seized orbital control of ${sectorLabel}!`,
+                        text: `${factionLabel} seized orbital control of ${sectorLabel}!`,
                     });
                 }
             }
@@ -322,7 +322,7 @@ export const ConquestMatchSystem = new System({
             const reason = controller.getState().victoryReason ?? '';
             for (const [playerUuid] of conquestPlayers) {
                 entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
-                    text: `🏆 ${winnerLabel}! ${reason}`,
+                    text: `${winnerLabel}! ${reason}`,
                 });
             }
         } else if (matchTick.matchReset) {
@@ -332,7 +332,7 @@ export const ConquestMatchSystem = new System({
             runtime.nextRivalRaidWaveAt = undefined;
             for (const [playerUuid] of conquestPlayers) {
                 entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
-                    text: `⚔️ Galactic Conquest Match #${matchNum} started — contest the Frontier!`,
+                    text: `Galactic Conquest Match #${matchNum} started — contest the Frontier!`,
                 });
             }
         }

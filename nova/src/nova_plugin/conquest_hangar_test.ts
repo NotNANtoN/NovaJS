@@ -374,6 +374,141 @@ describe('Grounded Hard-SF Rare Materials, Per-Planet Hangar Storage & Fabricati
         const outTip = getHangarDiscountHintForOutfit(thruster, {}, 'nova:earth');
         expect(outTip?.active).toBeFalse();
         expect(outTip?.material).toBe('Helium-3 Isotope');
-        expect(outTip?.symbol).toBe('⚡');
+        expect(outTip?.symbol).toBe('[He3]');
+    });
+
+    it('contains zero emoji characters across all production TypeScript/HTML files in nova/src', async () => {
+        const fs = await import('fs');
+        const path = await import('path');
+        const emojiRe = /(?:[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{2300}-\u{23FF}\u{2B00}-\u{2BFF}]|\u{FE0F})/u;
+        const srcRoot = path.resolve(process.cwd(), 'nova/src');
+        const offending: string[] = [];
+        const walk = (dir: string) => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                    walk(full);
+                } else if (
+                    (entry.name.endsWith('.ts') || entry.name.endsWith('.html'))
+                    && !entry.name.endsWith('_test.ts')
+                ) {
+                    const content = fs.readFileSync(full, 'utf8');
+                    if (emojiRe.test(content)) {
+                        offending.push(path.relative(srcRoot, full));
+                    }
+                }
+            }
+        };
+        walk(srcRoot);
+        expect(offending).toEqual([]);
+    });
+
+    it('exposes a Sell All Collected button next to OK on LandingNoticeDialog when rare items are stored, and hides it otherwise', async () => {
+        const { Subject } = await import('rxjs');
+        const { LandingNoticeDialog } = await import('../spaceport/landing_notice_dialog');
+        const PIXI = await import('pixi.js');
+        const fakeGameData = {
+            spriteFromPict: () => new PIXI.Sprite(PIXI.Texture.EMPTY),
+            textureFromPict: () => PIXI.Texture.EMPTY,
+            textureFromPictAsync: async () => PIXI.Texture.EMPTY,
+            data: { Sound: { get: async () => ({ play: () => undefined }) } },
+        } as unknown as import('../client/gamedata/GameData').GameData;
+        const controls = new Subject<import('./controls_plugin').ControlEvent>();
+        const dialog = new LandingNoticeDialog(fakeGameData, controls);
+        await dialog.buildPromise;
+
+        // 1. Plain notice without secondaryAction hides the Sell All Collected button
+        const p1 = dialog.show({
+            missionId: 'test:plain',
+            kind: 'success',
+            title: 'CARGO SOLD',
+            text: 'Sold 5t Water Ice.',
+        });
+        await new Promise(r => setTimeout(r, 10));
+        expect(dialog.getButton('secondary')?.container.visible).toBeFalse();
+        dialog.getButton('ok')!.click.next(undefined);
+        await p1;
+
+        // 2. Stored-rares notice shows Sell All Collected, blocks Enter/Escape/OK/double-click while in-flight, and closes cleanly once settled
+        let sellCalls = 0;
+        let resolveSale!: () => void;
+        let settled = false;
+        const p2 = dialog.show({
+            missionId: 'conquest:auto-sell',
+            kind: 'success',
+            title: 'RARE CARGO STORED',
+            text: 'Stored 2t Helium-3 Isotope in Earth Hangar.',
+            collectibleIcons: [{ commodity: 'Helium-3 Isotope', iconId: 'conquest:ore_helium3', tons: 2 }],
+            secondaryAction: {
+                label: 'Sell All Collected',
+                onAction: () => new Promise<void>(resolve => {
+                    sellCalls++;
+                    resolveSale = resolve;
+                }),
+            },
+        }).then(res => {
+            settled = true;
+            return res;
+        });
+        await new Promise(r => setTimeout(r, 10));
+        const secondaryBtn = dialog.getButton('secondary')!;
+        expect(secondaryBtn.container.visible).toBeTrue();
+        secondaryBtn.click.next(undefined);
+        // Attempt duplicate secondary click, OK click, and MenuControls cancel while async sale is in-flight
+        secondaryBtn.click.next(undefined);
+        dialog.getButton('ok')!.click.next(undefined);
+        controls.next({ action: 'depart', state: 'start' });
+        await new Promise(r => setTimeout(r, 10));
+        expect(sellCalls).toBe(1);
+        expect(settled).toBeFalse();
+        resolveSale();
+        await p2;
+        expect(settled).toBeTrue();
+        expect(sellCalls).toBe(1);
+    });
+
+    it('reopens PlayerDirectoryDialog and MissionOfferDialog cleanly twice in a row without destroying reused nodes or stacking wheel listeners', async () => {
+        const { Subject } = await import('rxjs');
+        const { PlayerDirectoryDialog } = await import('../spaceport/player_directory_dialog');
+        const { MissionOfferDialog } = await import('../spaceport/mission_offer_dialog');
+        const PIXI = await import('pixi.js');
+
+        const fakeGameData = {
+            spriteFromPict: () => new PIXI.Sprite(PIXI.Texture.EMPTY),
+            textureFromPict: () => PIXI.Texture.EMPTY,
+            textureFromPictAsync: async () => PIXI.Texture.EMPTY,
+            data: { Sound: { get: async () => ({ play: () => undefined }) } },
+        } as unknown as import('../client/gamedata/GameData').GameData;
+        const controls = new Subject<import('./controls_plugin').ControlEvent>();
+
+        // 1. PlayerDirectoryDialog reuses persistent instance Pixi nodes across show() calls
+        const dirDialog = new PlayerDirectoryDialog(fakeGameData, controls);
+        await dirDialog.buildPromise;
+        for (let pass = 0; pass < 2; pass++) {
+            const p = dirDialog.show(undefined);
+            await new Promise(r => setTimeout(r, 10));
+            dirDialog.getButton('done')!.click.next(undefined);
+            await p;
+        }
+
+        // 2. MissionOfferDialog removes prior wheel listeners and survives wheel events on 2nd+ open
+        const missionDialog = new MissionOfferDialog(fakeGameData, controls);
+        await missionDialog.buildPromise;
+        const samplePrompt = {
+            mission: { id: 'nova:128', name: 'Test Mission', briefGraphic: 0 } as unknown as import('novadatainterface/MissionData').MissionData,
+            title: 'Test Offer',
+            text: 'Deliver supplies to Mars.',
+        };
+        for (let pass = 0; pass < 2; pass++) {
+            const p = missionDialog.show(samplePrompt);
+            await new Promise(r => setTimeout(r, 10));
+            const briefContainer = (missionDialog as unknown as {
+                sectionContainers: Map<string, import('pixi.js').Container>;
+            }).sectionContainers.get('briefContent')!;
+            expect(briefContainer.listenerCount('wheel')).toBe(1);
+            briefContainer.emit('wheel', { deltaY: 25 } as unknown as import('pixi.js').FederatedWheelEvent);
+            missionDialog.getButton('accept')!.click.next(undefined);
+            await p;
+        }
     });
 });

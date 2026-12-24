@@ -145,7 +145,7 @@ function createFlightGuideController(): FlightGuideController | undefined {
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
-    closeBtn.textContent = '✕';
+    closeBtn.textContent = 'X';
     closeBtn.title = 'Hide quick-guide (F1)';
     closeBtn.style.cssText = `
         background: transparent;

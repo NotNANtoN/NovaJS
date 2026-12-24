@@ -552,7 +552,7 @@ export class ConquestHudController {
             } else {
                 topThree.forEach((entry, index) => {
                     const chip = document.createElement('span');
-                    const prefix = entry.isBot ? '' : '★ ';
+                    const prefix = entry.isBot ? '' : '[P] ';
                     chip.textContent = `#${index + 1} ${prefix}${entry.name} [T${entry.tier + 1}] · ${entry.kills}K`;
                     chip.style.cssText = `
                         color: ${index === 0 ? '#e8df7a' : entry.isBot ? '#b8b8b8' : '#ffffff'};
@@ -826,7 +826,7 @@ export class ConquestHudController {
                     `;
                     const sysName = CONQUEST_SYSTEM_LABELS[entry.systemId] ?? entry.systemId;
                     const nameCell = document.createElement('span');
-                    nameCell.textContent = `${entry.isBot ? '' : '★ '}${entry.name}`;
+                    nameCell.textContent = `${entry.isBot ? '' : '[P] '}${entry.name}`;
                     const aiBadge = createAiModelBadge(entry);
                     if (aiBadge) nameCell.appendChild(aiBadge);
 
@@ -872,7 +872,7 @@ export class ConquestHudController {
                     const row = document.createElement('div');
                     row.style.cssText = 'display: flex; justify-content: space-between; padding: 2px 6px; border-radius: 3px; background: rgba(15,23,42,0.7);';
                     const name = document.createElement('span');
-                    name.textContent = `${p.isBot ? '' : '★ '}${p.name} [T${p.tier + 1}]`;
+                    name.textContent = `${p.isBot ? '' : '[P] '}${p.name} [T${p.tier + 1}]`;
                     const stats = document.createElement('span');
                     stats.textContent = `${p.kills}K · ${p.captures}C`;
                     stats.style.cssText = 'color: #cbd5e1;';

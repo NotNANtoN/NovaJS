@@ -322,7 +322,7 @@ export class MegaSystemMap {
         this.sensorBadgeText.anchor.set(1, 0.5);
 
         this.closeText = new PIXI.Text({
-            text: '✕ CLOSE (M)',
+            text: 'CLOSE (M)',
             style: {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 10,
@@ -386,7 +386,7 @@ export class MegaSystemMap {
             },
         });
         this.inspectorCloseText = new PIXI.Text({
-            text: '✕',
+            text: 'X',
             style: {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 10.5,

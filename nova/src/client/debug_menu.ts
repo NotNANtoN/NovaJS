@@ -113,7 +113,7 @@ export class DebugMenu {
         this.status = el('div', { className: 'nd-dim' });
         this.message = el('div');
         Object.assign(this.message.style, { minHeight: '16px', color: '#ffe080', whiteSpace: 'pre-wrap' });
-        const close = el('button', { textContent: '✕', title: 'Close' });
+        const close = el('button', { textContent: 'X', title: 'Close' });
         close.addEventListener('click', () => this.hide());
         const header = el('div', {},
             el('div', { className: 'nd-row' },

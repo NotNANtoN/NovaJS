@@ -26,7 +26,7 @@ import * as sound from '@pixi/sound';
 import { dataPath, idsPath } from '../../common/GameDataPaths';
 import { artworkUrl } from '../artwork_url';
 
-const METADATA_SCHEMA_VERSION = '4';
+const METADATA_SCHEMA_VERSION = '5';
 
 interface QueuedTask<T> {
     priority: number;
@@ -193,7 +193,7 @@ export class GameData implements GameDataInterface {
             const cached = await getCachedPayload<unknown>(url);
             if (cached) {
                 try {
-                    const headRes = await fetch(url, { method: 'HEAD' });
+                    const headRes = await fetch(url, { method: 'HEAD', cache: 'no-cache' });
                     const serverEtag = headRes.headers.get('ETag');
                     if ((headRes.ok || headRes.status === 304) && serverEtag && serverEtag === cached.etag) {
                         return { data: cached.data, etag: cached.etag };
@@ -209,7 +209,7 @@ export class GameData implements GameDataInterface {
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
             let response: Response;
             try {
-                response = await fetch(url);
+                response = await fetch(url, { cache: 'no-cache' });
                 if (response.ok) {
                     const etag = response.headers.get('ETag');
                     const data = await response.json();

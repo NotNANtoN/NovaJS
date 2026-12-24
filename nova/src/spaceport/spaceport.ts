@@ -25,7 +25,11 @@ import { MissionNotice } from '../nova_plugin/mission_plugin';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import type { PlanetType } from '../nova_plugin/planet_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
-import { combatShopTransaction, type RepairedHealth } from '../nova_plugin/combat_resources';
+import {
+    combatSellHangarItem,
+    combatShopTransaction,
+    type RepairedHealth,
+} from '../nova_plugin/combat_resources';
 import {
     buyFuel,
     FUEL_PRICE_PER_JUMP,
@@ -50,8 +54,13 @@ import {
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
 import { isArenaMode, isConquestMode, isFfaMode } from '../nova_plugin/conquest_config';
 import {
+    CONQUEST_STATION_BONUS_PERCENT,
     ConquestAutoSellReport,
+    conquestCargoUnitPrice,
     formatConquestAutoSellReceipt,
+    getRareMaterialProfile,
+    isSpaceStationStellar,
+    removePlanetHangarTons,
 } from '../nova_plugin/conquest_cargo';
 import {
     claimCompletedConquestContracts,
@@ -78,7 +87,11 @@ import { Outfitter } from './outfitter';
 import { ShipInfo } from './ship_info';
 import { Shipyard } from './shipyard';
 import { TradeCenter } from './trade_center';
-import { LandingNoticeDialog } from './landing_notice_dialog';
+import {
+    LandingNoticeCollectibleIcon,
+    LandingNoticeDialog,
+    LandingNoticeInput,
+} from './landing_notice_dialog';
 import { MissionOfferDialog } from './mission_offer_dialog';
 import { getConcourseMissionOffers } from './mission_bbs';
 import { MissionOfferLocation } from 'novadatainterface/MissionData';
@@ -1249,7 +1262,7 @@ export class Spaceport extends Menu<Entity> {
             this.missionNotice.text = '';
             this.startLandedRepairTicker(input);
 
-            const allLandingNotices: MissionNotice[] = [...landingNotices];
+            const allLandingNotices: LandingNoticeInput[] = [...landingNotices];
             const autoSellReport = this.pendingAutoSellReport;
             const serverContracts = this.pendingContractCompletions ?? [];
             this.pendingAutoSellReport = undefined;
@@ -1257,7 +1270,8 @@ export class Spaceport extends Menu<Entity> {
 
             const landedState = input.components.get(PlayerStateComponent);
             if (landedState && isArenaMode(landedState)) {
-                const hasStoredHangar = (autoSellReport?.storedHangarItems?.length ?? 0) > 0;
+                const storedItems = autoSellReport?.storedHangarItems ?? [];
+                const hasStoredHangar = storedItems.length > 0;
                 if (
                     autoSellReport
                     && (autoSellReport.soldItems.length > 0
@@ -1271,11 +1285,88 @@ export class Spaceport extends Menu<Entity> {
                             : hasStoredHangar
                                 ? 'RARE CARGO STORED'
                                 : 'CARGO HELD';
+                    const collectibleIcons: LandingNoticeCollectibleIcon[] = [];
+                    for (const item of storedItems) {
+                        const profile = getRareMaterialProfile(item.commodity);
+                        if (profile) {
+                            collectibleIcons.push({
+                                commodity: item.commodity,
+                                iconId: profile.iconId,
+                                tons: item.tons,
+                            });
+                        }
+                    }
+                    let sellAllCompleted = false;
+                    const planetIdForSale = this.data?.id ?? this.id;
                     allLandingNotices.unshift({
                         missionId: 'conquest:auto-sell',
                         kind: (autoSellReport.totalCredits > 0 || hasStoredHangar) ? 'success' : 'failure',
                         title: noticeTitle,
                         text: formatConquestAutoSellReceipt(autoSellReport, this.data?.name),
+                        ...(collectibleIcons.length > 0 ? { collectibleIcons } : {}),
+                        ...(hasStoredHangar ? {
+                            secondaryAction: {
+                                label: 'Sell All Collected',
+                                onAction: async () => {
+                                    if (sellAllCompleted) return;
+                                    sellAllCompleted = true;
+                                    let totalEarned = 0;
+                                    let totalTons = 0;
+                                    let soldItemCount = 0;
+                                    const stationMult = isSpaceStationStellar(this.data)
+                                        ? (1 + CONQUEST_STATION_BONUS_PERCENT / 100)
+                                        : 1;
+                                    for (const item of storedItems) {
+                                        try {
+                                            if (landedState.combatResources) {
+                                                const receipt = await combatSellHangarItem(
+                                                    landedState,
+                                                    planetIdForSale,
+                                                    item.commodity,
+                                                    item.tons,
+                                                );
+                                                totalEarned += receipt.soldHangarCredits ?? 0;
+                                                totalTons += item.tons;
+                                                soldItemCount++;
+                                            } else if (landedState.planetHangar) {
+                                                const removed = removePlanetHangarTons(
+                                                    landedState.planetHangar,
+                                                    planetIdForSale,
+                                                    item.commodity,
+                                                    item.tons,
+                                                );
+                                                if (removed > 0) {
+                                                    const unit = conquestCargoUnitPrice(item.commodity);
+                                                    const credits = Math.round(removed * unit * stationMult);
+                                                    landedState.credits += credits;
+                                                    totalEarned += credits;
+                                                    totalTons += removed;
+                                                    soldItemCount++;
+                                                }
+                                            }
+                                        } catch (error) {
+                                            reportDialogFailure('sell all collected hangar items', error);
+                                            break;
+                                        }
+                                    }
+                                    if (this.container.destroyed || this.rechargeNotice.destroyed || !this.container.visible) {
+                                        return;
+                                    }
+                                    const failedCount = storedItems.length - soldItemCount;
+                                    if (totalEarned > 0 && failedCount === 0) {
+                                        this.rechargeNotice.text = `Sold ${totalTons}t collected rare cargo (+${totalEarned.toLocaleString()} cr).`;
+                                        this.playOnce('nova:151');
+                                        this.onUpdateShip?.(input);
+                                    } else if (totalEarned > 0 && failedCount > 0) {
+                                        this.rechargeNotice.text = `Sold ${totalTons}t (+${totalEarned.toLocaleString()} cr); ${failedCount} item(s) could not be sold — open Hangar to retry.`;
+                                        this.playOnce('nova:151');
+                                        this.onUpdateShip?.(input);
+                                    } else {
+                                        this.rechargeNotice.text = 'Could not sell collected cargo — open Hangar to retry.';
+                                    }
+                                },
+                            },
+                        } : {}),
                     });
                 }
 
@@ -1291,7 +1382,7 @@ export class Spaceport extends Menu<Entity> {
                             kind: 'success',
                             title: 'WAR CONTRACT COMPLETE',
                             text: allCompletedContracts.map(c =>
-                                `🏆 ${c.title} complete — +${c.creditReward.toLocaleString()} cr & +${c.warScoreReward} War Score`
+                                `${c.title} complete — +${c.creditReward.toLocaleString()} cr & +${c.warScoreReward} War Score`
                             ).join('\n') + `\n\nTotal payout: +${combinedCredits.toLocaleString()} cr (+${combinedWarScore} War Score)`,
                         });
                     }

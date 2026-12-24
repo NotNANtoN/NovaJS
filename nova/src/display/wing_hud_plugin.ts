@@ -464,7 +464,7 @@ function renderWingHud(
         margin-bottom: ${controller.collapsed ? '0' : '6px'};
     `;
     const title = document.createElement('span');
-    title.textContent = `★ WING (${summary.members.length + 1})`;
+    title.textContent = `WING (${summary.members.length + 1})`;
     title.style.cssText = 'font-size: 11px; font-weight: bold; color: #5ce1ff; letter-spacing: 0.06em;';
 
     const controls = document.createElement('div');
@@ -508,7 +508,7 @@ function renderWingHud(
         const top = document.createElement('div');
         top.style.cssText = 'display: flex; justify-content: space-between; align-items: center; gap: 6px;';
         const name = document.createElement('span');
-        name.textContent = `${member.isLeader ? '★ ' : ''}${member.pilotName}`;
+        name.textContent = `${member.isLeader ? '[LDR] ' : ''}${member.pilotName}`;
         name.style.cssText = `font-size: 11px; font-weight: bold; color: ${member.inSystem ? '#ffffff' : '#b7c7d6'};`;
 
         const btn = member.inSystem && member.entityUuid

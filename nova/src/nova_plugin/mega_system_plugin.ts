@@ -434,7 +434,7 @@ export const MegaSystemGravityAndSwarmSystem = new System({
         }
         if (spawned > 0) {
             matchController?.setAlert(
-                '☄ SOLAR SLINGSHOT: A rich comet & asteroid cluster is swinging around the Sun!',
+                'SOLAR SLINGSHOT: A rich comet & asteroid cluster is swinging around the Sun!',
                 time.time,
             );
         }
@@ -802,7 +802,7 @@ export const MegaSystemBoundaryGuardianSystem = new System({
             entities.set(uuid(), guardianEntity);
             runtime.lastGuardianSpawnAt = time.time;
             matchController?.setAlert(
-                `⚡ DEEP-SPACE ALERT: ${callsign} warped in beyond the perimeter!`,
+                `DEEP-SPACE ALERT: ${callsign} warped in beyond the perimeter!`,
                 time.time,
             );
         }
@@ -871,7 +871,7 @@ export const AlienGuardianDeathSystem = new System({
         }
 
         matchController?.setAlert(
-            `⚡ [GUARDIAN SLAIN] ${killerName} destroyed ${guardian.callsign}! (+${guardian.bountyCredits.toLocaleString()} cr)`,
+            `[GUARDIAN SLAIN] ${killerName} destroyed ${guardian.callsign}! (+${guardian.bountyCredits.toLocaleString()} cr)`,
             time.time,
         );
     },

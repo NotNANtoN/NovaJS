@@ -28,7 +28,7 @@ export function artworkExtension(): ArtworkExtension {
     return detectedExtension;
 }
 
-export const CONQUEST_ARTWORK_VERSION = '4';
+export const CONQUEST_ARTWORK_VERSION = '5';
 
 export function artworkUrl(type: string, id: string): string {
     const base = `${dataPath}/${type}/${encodeURIComponent(id)}${

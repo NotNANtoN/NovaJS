@@ -1683,7 +1683,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 ? matchController?.getRosterBot(botState.botId)
                 : undefined;
             const useRlShopper = isMega && shouldUseRlMacro(botEntity, botState.botId, ruleset);
-            const { hullUpgraded } = useRlShopper
+            const { hullUpgraded, outfitsBought } = useRlShopper
                 ? buyBotUpgradesWithNeuralShopper({
                     botState,
                     tiers,
@@ -1707,6 +1707,11 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     telemetry,
                 });
             botState.upgradePending = false;
+            const postDockMinCost = nextPurchaseCost(botState, tiers, gameData);
+            const shopperDeferredUpgrade = !hullUpgraded
+                && outfitsBought === 0
+                && Number.isFinite(postDockMinCost)
+                && botState.gatheredCredits >= postDockMinCost;
 
             const nextShipData = resolveBotShipData(
                 gameData,
@@ -1826,6 +1831,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     escapeAfterUndock: nextMode === 'jump_escape' || hasUnsellableOriginCargo,
                     nextMode,
                     preferredJumpSystem,
+                    postUndockCooldownMs: shopperDeferredUpgrade ? 25_000 : 10_000,
                     botState: dockedSnapshot,
                     memoryByPilotKey: cloneActiveBotPilotMemory(brain.memoryByPilotKey, time.time),
                 };
@@ -1897,7 +1903,12 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         // Initiate an organic 800ms landing descent animation for roster bots
         // (interruptible by combat damage via CancelLandingOnDamageSystem).
         const beginBotDocking = (planet: ConquestSystemPlanet, reason: string): boolean => {
-            if (!planet.canLand || inEnemyHomeSystem || landingOnCooldown) {
+            if (
+                !planet.canLand
+                || inEnemyHomeSystem
+                || landingOnCooldown
+                || activeLanding?.phase === 'ascending'
+            ) {
                 return false;
             }
             const rosterBot = botState.botId
@@ -2307,8 +2318,13 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 clearBotHarvestBeam(botEntity, botUuid, runtime);
                 disengageShip(targetComp, weapons);
 
-                // If nothing left to sell AND cannot afford an upgrade, resume gathering/harvesting
-                if (carriedTons <= 0 && botState.gatheredCredits < minUpgradeCost) {
+                // If nothing left to sell AND cannot afford any remaining hull/outfit upgrade (or on post-undock cooldown), resume gathering
+                if (
+                    carriedTons <= 0
+                    && (!Number.isFinite(minUpgradeCost)
+                        || botState.gatheredCredits < minUpgradeCost
+                        || landingOnCooldown)
+                ) {
                     switchBotMode(botState, 'gather', true, brain);
                     break;
                 }
@@ -2335,6 +2351,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             posY,
                             tactical,
                             selfRating: selfProfile.combatRating,
+                            avoidPlanetId: carriedTons <= 0 ? brain.avoidPlanetId : undefined,
                             requireSellableForBot: carriedTons > 0 ? botState : undefined,
                             marketMultiplierForPlanet: matchController
                                 ? (planetId, commodity) =>
@@ -2414,10 +2431,13 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 }
 
                 // Ready to haul & sell (cargo >= 70% full, rare/jackpot loot, or enough for upgrade)?
+                const harvestCanCreditUpgrade = !landingOnCooldown
+                    && Number.isFinite(minUpgradeCost)
+                    && botState.gatheredCredits >= minUpgradeCost;
                 if (
                     cargoFillRatio >= 0.70
                     || hasHighValueCargo(botState)
-                    || botState.gatheredCredits >= minUpgradeCost
+                    || harvestCanCreditUpgrade
                     || (carriedTons > 0 && botState.gatheredCredits + estimatedCargoCredits >= minUpgradeCost)
                 ) {
                     clearBotHarvestBeam(botEntity, botUuid, runtime);
@@ -2634,9 +2654,12 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 clearBotHarvestBeam(botEntity, botUuid, runtime);
 
                 // 1. Check if ready to upgrade hull or sell cargo at a planet!
-                const canAffordHull = botState.tier + 1 < tiers.length
+                const canAffordHull = !landingOnCooldown
+                    && botState.tier + 1 < tiers.length
                     && botState.gatheredCredits >= upgradeCostForTier(botState.tier);
-                const canAffordPurchase = botState.gatheredCredits >= minUpgradeCost;
+                const canAffordPurchase = !landingOnCooldown
+                    && Number.isFinite(minUpgradeCost)
+                    && botState.gatheredCredits >= minUpgradeCost;
                 const shouldDockAndTrade = canAffordHull
                     || canAffordPurchase
                     || cargoFillRatio >= 0.70
@@ -2658,6 +2681,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         posY,
                         tactical,
                         selfRating: selfProfile.combatRating,
+                        avoidPlanetId: carriedTons <= 0 ? brain.avoidPlanetId : undefined,
                         requireSellableForBot: carriedTons > 0 ? botState : undefined,
                     });
                     // Direct dock check if already right on the planet (keeps single-step upgrade test crisp!)
@@ -3199,10 +3223,14 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
 
                 // Cash in bounties / cargo to climb hull tiers & buy outfits when affordable,
                 // but finish active close-range dogfights instead of abruptly disengaging mid-duel!
-                const canAffordNextHull = botState.tier + 1 < tiers.length
+                const canAffordNextHull = !landingOnCooldown
+                    && botState.tier + 1 < tiers.length
                     && botState.gatheredCredits >= upgradeCostForTier(botState.tier);
+                const canAffordAnyPurchase = !landingOnCooldown
+                    && Number.isFinite(minUpgradeCost)
+                    && botState.gatheredCredits >= minUpgradeCost;
                 if (
-                    (!inCloseDuel && (canAffordNextHull || (isFfa && botState.gatheredCredits >= minUpgradeCost)))
+                    (!inCloseDuel && (canAffordNextHull || (isFfa && canAffordAnyPurchase)))
                     || (canAffordNextHull && chosenEnemyDist > 650)
                 ) {
                     botState.upgradePending = canAffordNextHull;

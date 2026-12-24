@@ -313,4 +313,298 @@ describe('Conquest bot disabled bounty finishing & safe-orbit respect', () => {
         );
         expect(hunterOut.bestWinnableTargetUuid).toBeUndefined();
     });
+
+    it('masks HAUL_DOCK and healthy RETREAT_DOCK right after undocking and at max tier so bots never yo-yo land/undock', async () => {
+        const { stepRlMacroDecision } = await import('./rl_tactical_bridge');
+        const { Stat } = await import('../stat');
+        const botState = makeBotState({
+            botId: 'rich-max-bot',
+            factionGovt: FEDERATION_GOVT,
+            tier: 7,
+            mode: 'gather',
+        });
+        botState.gatheredCredits = 500_000;
+        const botEnt = new Entity();
+        botEnt.components.set(ConquestBotComponent, botState);
+        const brain: import('../conquest_config').ConquestBotBrain = {
+            avoidPlanetId: 'nova:128',
+            avoidPlanetUntil: 32_000,
+            landingRetryAfter: 20_000,
+        };
+        const targetComp: { target?: string } = {};
+        let enteredRetreat = false;
+        let switchedTo: string | undefined;
+        const handled = stepRlMacroDecision({
+            botEntity: botEnt,
+            botUuid: 'rich-max-bot',
+            botState,
+            brain,
+            movement: {
+                position: new Position(1_480, 0),
+                velocity: new Vector(45, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            },
+            tactical: makeEmptyCache(),
+            selfProfile: evaluateShipCombatProfile({ shipId: 'nova:140', botTier: 7 }),
+            selfShield: new Stat({ current: 1000, max: 1000, min: 0, recharge: 0 }),
+            selfArmor: new Stat({ current: 1000, max: 1000, min: 0, recharge: 0 }),
+            selfOutfits: undefined,
+            asteroids: [],
+            ores: [],
+            systemPlanets: [{
+                id: 'nova:128',
+                name: 'Earth',
+                position: new Position(1_450, 0),
+                radius: 80,
+                canLand: true,
+                inhabited: true,
+                isStation: false,
+            }],
+            cargoCap: 50,
+            carriedTons: 0,
+            estimatedCargoCredits: 0,
+            // Max tier -> no more upgrades available
+            minUpgradeCost: Infinity,
+            nowMs: 11_000,
+            targetComp,
+            weapons: undefined,
+            systemId: 'nova:130',
+            botIdForTelemetry: 'rich-max-bot',
+            switchBotMode: (_st, mode) => {
+                switchedTo = mode;
+                botState.mode = mode;
+            },
+            clearHarvestBeam: () => undefined,
+            enterRetreat: () => {
+                enteredRetreat = true;
+            },
+            ensureShipSummaries: () => undefined,
+        });
+        expect(handled).toBeTrue();
+        expect(enteredRetreat).toBeFalse();
+        expect(switchedTo).not.toBe('haul');
+        expect(botState.mode).not.toBe('haul');
+        expect(botState.mode).not.toBe('retreat');
+    });
+
+    it('prevents gather<->haul oscillation across multiple ticks on post-undock cooldown and at max tier', async () => {
+        const { stepConquestTacticalAI } = await import('./tactical_ai');
+        const { createConquestRuntimeState } = await import('./runtime');
+        const { ConquestBotBrainComponent, hullTiersForBot } = await import('../conquest_config');
+        const { LandingStateComponent } = await import('../planet_plugin');
+        const { MovementType } = await import('nova_ecs/plugins/movement_plugin');
+
+        const mockGameData = {
+            data: {
+                Outfit: {
+                    getCached: (id: string) => ({
+                        id,
+                        name: id,
+                        price: 20_000,
+                        max: 1,
+                        mass: 1,
+                        functions: {},
+                    }),
+                },
+                Ship: {
+                    getCached: () => undefined,
+                },
+                System: {
+                    getCached: () => undefined,
+                },
+            },
+        } as unknown as import('novadatainterface/GameDataInterface').GameDataInterface;
+
+        const earthPlanet = {
+            id: 'nova:128',
+            name: 'Earth',
+            position: new Position(0, 0),
+            radius: 80,
+            canLand: true,
+            inhabited: true,
+            isStation: false,
+        };
+        const physics = {
+            acceleration: 200,
+            maxVelocity: 300,
+            turnRate: 3,
+            movementType: MovementType.INERTIAL,
+        };
+
+        const runScenario = (opts: {
+            tier: number;
+            initialMode: 'gather' | 'haul';
+            posX: number;
+            credits: number;
+            ownedOutfits: Record<string, number>;
+            landingRetryAfter?: number;
+            ascending?: boolean;
+            ticks: number;
+        }) => {
+            const botUuid = 'bot-loop-test';
+            const botState = makeBotState({
+                botId: botUuid,
+                factionGovt: FEDERATION_GOVT,
+                tier: opts.tier,
+                mode: opts.initialMode,
+                gatheredCredits: opts.credits,
+                ownedOutfits: { ...opts.ownedOutfits },
+                carriedCargo: [],
+            });
+            const movement = {
+                position: new Position(opts.posX, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            };
+            const targetComp: { target: string | undefined } = { target: undefined };
+            const shield = new Stat({ current: 400, max: 400, min: 0, recharge: 0 });
+            const armor = new Stat({ current: 400, max: 400, min: 0, recharge: 0 });
+            const botEnt = new Entity();
+            botEnt.components.set(ConquestBotComponent, botState);
+            botEnt.components.set(MovementStateComponent, movement);
+            botEnt.components.set(ShipComponent, { id: 'nova:133' });
+            botEnt.components.set(GovtComponent, { id: FEDERATION_GOVT });
+            botEnt.components.set(MultiplayerData, { owner: 'server' });
+            botEnt.components.set(TargetComponent, targetComp);
+            botEnt.components.set(ShieldComponent, shield);
+            botEnt.components.set(ArmorComponent, armor);
+            botEnt.components.set(ConquestBotBrainComponent, {
+                avoidPlanetId: 'nova:128',
+                avoidPlanetUntil: 30_000,
+                landingRetryAfter: opts.landingRetryAfter,
+            });
+            if (opts.ascending) {
+                botEnt.components.set(LandingStateComponent, {
+                    phase: 'ascending' as const,
+                    planetId: 'nova:128',
+                    planetUuid: 'planet nova:128',
+                    planetX: 0,
+                    planetY: 0,
+                    startX: opts.posX,
+                    startY: 0,
+                    startedAt: 10_900,
+                    elapsedMs: 100,
+                    durationMs: 900,
+                });
+            }
+
+            const entities = new Map<string, Entity>();
+            entities.set(botUuid, botEnt);
+            const runtime = createConquestRuntimeState();
+            const modes: string[] = [];
+            let startedDescending = false;
+
+            for (let tick = 0; tick < opts.ticks; tick++) {
+                const nowMs = 11_000 + tick * 200;
+                stepConquestTacticalAI({
+                    gameData: mockGameData,
+                    systemId: 'nova:130',
+                    time: { time: nowMs, delta_ms: 200, delta_s: 0.2, frame: tick },
+                    entities,
+                    bots: [[
+                        botUuid,
+                        botState,
+                        movement,
+                        physics,
+                        { id: 'nova:133' },
+                        targetComp,
+                        undefined,
+                        undefined,
+                        shield,
+                        armor,
+                        botEnt,
+                        undefined,
+                        undefined,
+                    ]],
+                    asteroids: [],
+                    ores: [],
+                    projectiles: [],
+                    ships: [makeShipRow({
+                        uuid: botUuid,
+                        x: movement.position.x,
+                        y: movement.position.y,
+                        govt: FEDERATION_GOVT,
+                        tier: opts.tier,
+                    })],
+                    provocations: undefined,
+                    runtime,
+                    systemPlanets: [earthPlanet],
+                    sectorOwner: 'federation',
+                });
+                modes.push(botState.mode);
+                if (botEnt.components.get(LandingStateComponent)?.phase === 'descending') {
+                    startedDescending = true;
+                }
+            }
+            return { modes, startedDescending, movement };
+        };
+
+        // 1. Freshly undocked bot on landingRetryAfter cooldown with credits >= minUpgradeCost:
+        //    must immediately exit 'haul' to 'gather', never oscillate back to 'haul', and never descend!
+        const cooldownRun = runScenario({
+            tier: 1,
+            initialMode: 'haul',
+            posX: 40,
+            credits: 100_000,
+            ownedOutfits: {},
+            landingRetryAfter: 20_000,
+            ticks: 8,
+        });
+        expect(cooldownRun.modes).toEqual(['gather', 'gather', 'gather', 'gather', 'gather', 'gather', 'gather', 'gather']);
+        expect(cooldownRun.startedDescending).toBeFalse();
+
+        // 2. Ascending bot right on top of Earth (even with no landingRetryAfter) must not begin descending!
+        const ascendingRun = runScenario({
+            tier: 1,
+            initialMode: 'gather',
+            posX: 20,
+            credits: 100_000,
+            ownedOutfits: {},
+            landingRetryAfter: undefined,
+            ascending: true,
+            ticks: 3,
+        });
+        expect(ascendingRun.startedDescending).toBeFalse();
+
+        // 3. Max-tier bot with unbought outfits and expired cooldown:
+        //    enters 'haul' on tick 1 and stays in 'haul' without gather<->haul oscillation!
+        const maxTier = hullTiersForBot(FEDERATION_GOVT, 'interceptor').length - 1;
+        const maxTierUnboughtRun = runScenario({
+            tier: maxTier,
+            initialMode: 'gather',
+            posX: 600,
+            credits: 100_000,
+            ownedOutfits: {},
+            landingRetryAfter: undefined,
+            ticks: 6,
+        });
+        expect(maxTierUnboughtRun.modes).toEqual(['haul', 'haul', 'haul', 'haul', 'haul', 'haul']);
+
+        // 4. Max-tier bot with ALL outfits already maxed and 0 cargo:
+        //    stays in 'gather' and never enters 'haul' or docks!
+        const allOutfitsMaxed: Record<string, number> = {
+            'conquest:mining_tractor': 1,
+            'conquest:seismic_drill': 1,
+            'conquest:shield_overcharger': 1,
+            'conquest:hull_nanites': 1,
+            'conquest:hyperthrusters': 1,
+        };
+        const fullyMaxedRun = runScenario({
+            tier: maxTier,
+            initialMode: 'gather',
+            posX: 40,
+            credits: 500_000,
+            ownedOutfits: allOutfitsMaxed,
+            landingRetryAfter: undefined,
+            ticks: 6,
+        });
+        expect(fullyMaxedRun.modes).toEqual(['gather', 'gather', 'gather', 'gather', 'gather', 'gather']);
+        expect(fullyMaxedRun.startedDescending).toBeFalse();
+    });
 });

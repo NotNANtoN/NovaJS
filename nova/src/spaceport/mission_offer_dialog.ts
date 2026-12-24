@@ -46,7 +46,7 @@ export class MissionOfferDialog extends ClassicDialog<MissionOfferPrompt> {
                     type: 'custom',
                     id: 'briefContent',
                     render: async (container, prompt, gData) => {
-                        container.removeChildren();
+                        container.removeAllListeners('wheel');
 
                         const hasGraphic = Boolean(prompt.mission.briefGraphic && prompt.mission.briefGraphic > 0);
                         if (hasGraphic) {
@@ -102,10 +102,11 @@ export class MissionOfferDialog extends ClassicDialog<MissionOfferPrompt> {
                         container.addChild(scrollContainer);
 
                         // Mouse wheel & keyboard scroll handling
-                        const maxScroll = Math.max(0, textSprite.height - viewHeight + 10);
+                        const textHeight = typeof document !== 'undefined' ? textSprite.height : 0;
+                        const maxScroll = Math.max(0, textHeight - viewHeight + 10);
                         let scrollOffset = 0;
                         const applyScroll = (delta: number) => {
-                            if (maxScroll <= 0) return;
+                            if (maxScroll <= 0 || scrollContainer.destroyed) return;
                             scrollOffset = Math.max(0, Math.min(maxScroll, scrollOffset + delta));
                             scrollContainer.position.y = viewY - scrollOffset;
                         };

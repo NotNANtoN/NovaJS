@@ -441,7 +441,7 @@ export const ConquestSalvageDropSystem = new System({
                             matchController.addWarScore(c.faction, c.warScoreReward, now);
                         }
                         if (completed.length > 0) {
-                            contractNotice = ` • 🏆 ${completed[0]!.title} (+${completed[0]!.creditReward.toLocaleString()} cr)`;
+                            contractNotice = ` • ${completed[0]!.title} (+${completed[0]!.creditReward.toLocaleString()} cr)`;
                         }
                     }
 
@@ -453,11 +453,11 @@ export const ConquestSalvageDropSystem = new System({
                     }
                     const warScoreTag = warPoints > 0 ? ` • +${warPoints} War Score` : '';
                     killerEnt.components.set(BoardingNoticeComponent, {
-                        text: `💥 Destroyed ${victimLabel} — +${bounty.toLocaleString()} cr bounty${warScoreTag}${contractNotice}`,
+                        text: `Destroyed ${victimLabel} — +${bounty.toLocaleString()} cr bounty${warScoreTag}${contractNotice}`,
                     });
                 } else {
                     killerEnt.components.set(BoardingNoticeComponent, {
-                        text: `⚠️ Friendly fire: destroyed allied ${victimLabel} (no bounty awarded)`,
+                        text: `Friendly fire: destroyed allied ${victimLabel} (no bounty awarded)`,
                     });
                 }
             } else if (killerBot) {

@@ -674,7 +674,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                         }
                         if (isFfa) {
                             entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
-                                text: `⚠️ Incoming contender ${callsign} [T${state.tier + 1}] jumping in from ${fromLabel}!`,
+                                text: `ALERT: Incoming contender ${callsign} [T${state.tier + 1}] jumping in from ${fromLabel}!`,
                             });
                             continue;
                         }
@@ -684,7 +684,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                             : state.factionGovt === AURORAN_GOVT;
                         if (isHostileArrival) {
                             entities.get(playerUuid)?.components.set(BoardingNoticeComponent, {
-                                text: `⚠️ Incoming ${factionLabel} pilot ${callsign} jumping in from ${fromLabel}!`,
+                                text: `ALERT: Incoming ${factionLabel} pilot ${callsign} jumping in from ${fromLabel}!`,
                             });
                         }
                     }
@@ -849,6 +849,9 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         const launchBrain: ConquestBotBrain = {
             avoidPlanetId: docked.planetId,
             avoidPlanetUntil: time.time + 22_000,
+            // Post-undock cooldown so a freshly launched bot flies out
+            // instead of immediately sinking back into the same landing pad.
+            landingRetryAfter: time.time + (docked.postUndockCooldownMs ?? 10_000),
             ...(preservedMemory ? { memoryByPilotKey: preservedMemory } : {}),
         };
         if (shouldEscapeJump) {
