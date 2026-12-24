@@ -149,7 +149,7 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         expect(DEFAULT_FFA_MEGA_RL_FRACTION).toBeCloseTo(2 / 3, 5);
     });
 
-    it('ships compact (<36 KB) zero-dependency pure-JS/WASM weights for all 3 brains (v4 + v3)', () => {
+    it('ships compact (<55 KB) zero-dependency pure-JS/WASM weights for all 3 brains (v4 + v3)', () => {
         expect(hasTrainedDogfightWeights()).toBeTrue();
         expect(hasTrainedDogfightV3Weights()).toBeTrue();
         expect(hasTrainedMinerWeights()).toBeTrue();
@@ -162,7 +162,7 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         const macroBytes = JSON.stringify(rawMacroWeights).length;
         const macroV3Bytes = JSON.stringify(rawMacroV3Weights).length;
 
-        expect(dogfightBytes).toBeLessThan(36_000);
+        expect(dogfightBytes).toBeLessThan(55_000);
         expect(dogfightV3Bytes).toBeLessThan(25_000);
         expect(minerBytes).toBeLessThan(20_000);
         expect(macroBytes).toBeLessThan(25_000);

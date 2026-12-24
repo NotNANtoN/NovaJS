@@ -1213,10 +1213,7 @@ function preloadChampions(): void {
                 ? 'tools/rl_dogfight/runs/v6_champion.json'
                 : 'tools/rl_dogfight/runs/v55_deepsets_gru_weights.json'));
     load(slot2Path, 2);                                                   // Frozen STE W1A1-v2 champion
-    const slot3Path = fs.existsSync(path.join(process.cwd(), 'tools/rl_dogfight/runs/pure_morris_v23/morris16_lin_binary_w1a1_224_bgru.json'))
-        ? 'tools/rl_dogfight/runs/pure_morris_v23/morris16_lin_binary_w1a1_224_bgru.json'
-        : 'nova/src/nova_plugin/conquest/dogfight_mlp_weights.json';
-    load(slot3Path, 3);                                                   // Zero-STE Pure-BitNet R=224 v1 champion
+    load('nova/src/nova_plugin/conquest/dogfight_mlp_weights.json', 3);   // Current live Zero-STE Pure-BitNet champion
 }
 
 if (process.argv.includes('--worker')) {
