@@ -71,8 +71,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 OUT_DIR = REPO_ROOT / "tools" / "rl_dogfight" / "runs" / "pure_morris_v23"
 
 
+def centered_rms_norm_silu(x: torch.Tensor) -> torch.Tensor:
+    y = x - x.mean(dim=-1, keepdim=True)
+    y = y * torch.rsqrt(y.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+    return F.silu(y)
+
+
 class PureMorrisDogfightV23(nn.Module):
-    """Dual-Attn + GRU-28 + Wide Pure-BitNet v23.1 Morris Trunk (ZERO STE!)."""
+    """Dual-Attn + GRU-28 + Wide/Deep Pure-BitNet v23.1 Morris Trunk (ZERO STE!)."""
 
     def __init__(
         self,
@@ -82,6 +88,7 @@ class PureMorrisDogfightV23(nn.Module):
         res_h: int = 112,
         morris_alpha: float = 0.0,
         bin_gru_ih: bool = False,
+        arch_v2: bool = False,
     ):
         super().__init__()
         self.mode = mode
@@ -89,6 +96,7 @@ class PureMorrisDogfightV23(nn.Module):
         self.res_h = res_h
         self.morris_alpha = morris_alpha
         self.bin_gru_ih = bin_gru_ih
+        self.arch_v2 = arch_v2
 
         # Attention encoders (tiny, kept exact)
         self.p1 = nn.Linear(V5_PROJ_DIM, V7_PROJ_H)
@@ -113,6 +121,10 @@ class PureMorrisDogfightV23(nn.Module):
             self.gru = nn.GRUCell(res_h, V7_GRU_H)
         self.fc2 = PureBitLinear(res_h, res_h, bias=True, **kw)
         self.fc_g = PureBitLinear(V7_GRU_H, res_h, bias=False, **kw)
+        self.fc2b = PureBitLinear(res_h, res_h, bias=True, **kw) if arch_v2 else None
+        self.fc_g_out = nn.Linear(V7_GRU_H, ACT_DIM, bias=False) if arch_v2 else None
+        if self.fc_g_out is not None:
+            nn.init.normal_(self.fc_g_out.weight, mean=0.0, std=0.05)
         self.fc3 = nn.Linear(res_h, ACT_DIM)
         self.fc_skip = nn.Linear(V5_CORE_DIM, ACT_DIM, bias=False)
         self.fc_skip.load_state_dict(teacher.fc_skip.state_dict())
@@ -128,6 +140,8 @@ class PureMorrisDogfightV23(nn.Module):
         layers = [self.fc1, self.fc2, self.fc_g]
         if self.gru_ih is not None:
             layers.append(self.gru_ih)
+        if self.fc2b is not None:
+            layers.append(self.fc2b)
         return layers
 
     def encode_trunk(self, obs: torch.Tensor) -> torch.Tensor:
@@ -155,7 +169,8 @@ class PureMorrisDogfightV23(nn.Module):
 
     def step_actor(self, obs: torch.Tensor, h_prev: torch.Tensor):
         z = self.encode_trunk(obs)
-        h1 = rms_norm_silu(self.fc1(z))
+        norm_fn = centered_rms_norm_silu if self.arch_v2 else rms_norm_silu
+        h1 = norm_fn(self.fc1(z))
         if self.gru_ih is not None and self.gru_hh is not None:
             gi = self.gru_ih(h1)
             gh = self.gru_hh(h_prev)
@@ -166,8 +181,12 @@ class PureMorrisDogfightV23(nn.Module):
             h_next = (1.0 - zg) * n + zg * h_prev
         else:
             h_next = self.gru(h1, h_prev)
-        h2 = h1 + rms_norm_silu(self.fc2(h1) + self.fc_g(h_next))
+        h2 = h1 + norm_fn(self.fc2(h1) + self.fc_g(h_next))
+        if self.fc2b is not None:
+            h2 = h2 + norm_fn(self.fc2b(h2))
         lg = self.fc3(h2) + self.fc_skip(obs[:, :V5_CORE_DIM])
+        if self.fc_g_out is not None:
+            lg = lg + self.fc_g_out(h_next)
         return lg, h_next, z
 
     def value(self, z: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
@@ -252,6 +271,17 @@ class PureMorrisDogfightV23(nn.Module):
             payload["bGi"] = r4(self.gru.bias_ih)
             payload["wGh"] = wgh
             payload["bGh"] = r4(self.gru.bias_hh)
+        if self.arch_v2:
+            payload["centeredNorm"] = True
+        if self.fc2b is not None:
+            w2bb, w2ba = pack_morris_bin(self.fc2b)
+            payload["w2bBin"] = w2bb
+            payload["w2bAlpha"] = w2ba
+            payload["b2b"] = r4(self.fc2b.bias)
+        if self.fc_g_out is not None:
+            wgout, sgout = q8(self.fc_g_out.weight)
+            payload["wGOut"] = wgout
+            payload["scaleWGOut"] = sgout
         path.parent.mkdir(parents=True, exist_ok=True)
         txt = json.dumps(payload, separators=(",", ":"))
         path.write_text(txt)
@@ -347,8 +377,14 @@ def main() -> None:
     ap.add_argument("--mode", type=str, default="binary", choices=["binary", "ternary"])
     ap.add_argument("--binary-act", action="store_true")
     ap.add_argument("--bin-gru-ih", action="store_true")
+    ap.add_argument("--arch-v2", action="store_true")
+    ap.add_argument("--champ-mix", action="store_true")
+    ap.add_argument("--teacher-morris-pt", type=str, default="")
+    ap.add_argument("--teacher-res-h", type=int, default=320)
     ap.add_argument("--res-h", type=int, default=112)
     ap.add_argument("--morris-alpha", type=float, default=0.0)
+    ap.add_argument("--sr-min-frac", type=float, default=0.15)
+    ap.add_argument("--scale-floor", type=float, default=0.0)
     ap.add_argument("--updates", type=int, default=224)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--epw", type=int, default=16)
@@ -378,16 +414,33 @@ def main() -> None:
     teacher = DualAttnGru28DogfightV7().to(device)
     teacher.load_state_dict(torch.load(TEACHER_CKPT, map_location=device)["model"])
     teacher.eval()
+    distill_teacher = teacher
+    if args.teacher_morris_pt:
+        t_ck = torch.load(args.teacher_morris_pt, map_location=device)
+        t_m = PureMorrisDogfightV23(
+            teacher,
+            mode=t_ck.get("mode", "binary"),
+            binary_act=t_ck.get("binary_act", True),
+            res_h=int(t_ck.get("res_h", args.teacher_res_h)),
+            morris_alpha=float(t_ck.get("morris_alpha", 0.0)),
+            bin_gru_ih=bool(t_ck.get("bin_gru_ih", True)),
+            arch_v2=bool(t_ck.get("arch_v2", False)),
+        ).to(device)
+        t_m.load_state_dict(t_ck["model"])
+        t_m.eval()
+        distill_teacher = t_m
+        print(f"  Using Pure-BitNet teacher {args.teacher_morris_pt} (R={t_m.res_h}, sc={t_ck.get('sc', 0):.3f})", flush=True)
 
     model = PureMorrisDogfightV23(
-        teacher,
+        distill_teacher,
         mode=args.mode,
         binary_act=args.binary_act,
         res_h=args.res_h,
         morris_alpha=args.morris_alpha,
         bin_gru_ih=args.bin_gru_ih,
+        arch_v2=args.arch_v2,
     ).to(device)
-    print(f"[PURE-BITNET v23.1 16b-MORRIS+PE3 PPO (ZERO STE!)] mode={args.mode} binAct={args.binary_act} binGru={args.bin_gru_ih} R={args.res_h} alpha={args.morris_alpha} sr={args.morris_sr} device={device}", flush=True)
+    print(f"[PURE-BITNET v23.1 16b-MORRIS+PE3 PPO (ZERO STE!)] mode={args.mode} binAct={args.binary_act} binGru={args.bin_gru_ih} v2={args.arch_v2} R={args.res_h} alpha={args.morris_alpha} sr={args.morris_sr} champMix={args.champ_mix} device={device}", flush=True)
     resumed_ck = None
     prev_updates = 0
     if args.resume_pt:
@@ -396,7 +449,7 @@ def main() -> None:
         prev_updates = int(resumed_ck.get("total_updates", resumed_ck.get("upd", 224)))
         print(f"  Resumed 16b-Morris state from {args.resume_pt} (prev_updates={prev_updates}, prev_sc={resumed_ck.get('sc', 0):.3f})", flush=True)
     elif args.warm_epochs > 0:
-        warm_distill_morris(model, teacher, device, epochs=args.warm_epochs, warm_sr=args.warm_sr)
+        warm_distill_morris(model, distill_teacher, device, epochs=args.warm_epochs, warm_sr=args.warm_sr)
 
     ev0 = evaluate_suite_v7(model, device, episodes_target=args.eval_n)
     pr0 = run_mech_probes_v7(model, device)
@@ -418,7 +471,8 @@ def main() -> None:
             print("  Restored AdamW optimizer state from checkpoint.", flush=True)
         except Exception as e:
             print(f"  Skipping optimizer state restore ({e}); using fresh AdamW.", flush=True)
-    pool = VecRealDogfightV5Pool(args.workers, args.epw, stage=2, seed=args.seed, flags=1 | 64 | 128 | 256 | 8192)
+    train_flags = 1 | 64 | 128 | 256 | 8192 | (65536 if args.champ_mix else 0)
+    pool = VecRealDogfightV5Pool(args.workers, args.epw, stage=2, seed=args.seed, flags=train_flags)
     pool.set_mixed_stages([(3 if wi * 2 < args.workers else 2, 0.22, 0.12, 0.66) for wi in range(args.workers)])
     obs = pool.get_obs(); h_cur = torch.zeros(N, V7_GRU_H, device=device)
 
@@ -436,13 +490,13 @@ def main() -> None:
     win_buf = np.zeros((T, N), dtype=np.float32)
     val_buf = np.zeros((T, N), dtype=np.float32)
     best_sc = sc0 if resumed_ck is not None else 0.0
-    tag_name = f"morris16_lin_{args.mode}_{'w1a1' if args.binary_act else 'fpact'}_{args.res_h}{'_bgru' if args.bin_gru_ih else ''}{args.tag_suffix}"
+    tag_name = f"morris16_lin_{args.mode}_{'w1a1' if args.binary_act else 'fpact'}_{args.res_h}{'_bgru' if args.bin_gru_ih else ''}{'_v2' if args.arch_v2 else ''}{args.tag_suffix}"
 
     try:
         for upd in range(1, args.updates + 1):
             frac = upd / args.updates
             lr_now = args.lr * (0.12 + 0.88 * 0.5 * (1.0 + math.cos(math.pi * frac)))
-            sr_now = args.morris_sr * (0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * frac)))
+            sr_now = args.morris_sr * (args.sr_min_frac + (1.0 - args.sr_min_frac) * 0.5 * (1.0 + math.cos(math.pi * frac)))
             for pg in opt.param_groups: pg["lr"] = lr_now
             ent_coef = args.ent_start * (1.0 - frac) + args.ent_end * frac
 
@@ -517,6 +571,9 @@ def main() -> None:
             tot_flips = 0; rates = []
             for bl in model.morris_layers():
                 fl, fr = bl.commit_morris_step(step_rate=sr_now)
+                if args.scale_floor > 0.0:
+                    with torch.no_grad():
+                        bl.scale.clamp_(min=args.scale_floor)
                 tot_flips += fl; rates.append(fr)
 
             if upd % 16 == 0 or upd == 1:
@@ -540,6 +597,7 @@ def main() -> None:
                     "mode": args.mode,
                     "binary_act": args.binary_act,
                     "bin_gru_ih": args.bin_gru_ih,
+                    "arch_v2": args.arch_v2,
                     "morris_alpha": args.morris_alpha,
                     "res_h": args.res_h,
                     "upd": upd,

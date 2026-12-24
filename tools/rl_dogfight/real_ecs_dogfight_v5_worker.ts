@@ -356,6 +356,7 @@ export class PersistentRealEcsDogfightV5Env {
     private usePerpMiss = false;
     private v65LeagueMix = false;
     private v78LeagueMix = false;
+    private champSelfPlayMix = false;
     private highMobilityFinisher = false;
     private hardDodgePenalty = 1.45;
     private forceOpponentKind: OpponentKind | null = null;
@@ -376,6 +377,7 @@ export class PersistentRealEcsDogfightV5Env {
             extraHardDodge?: boolean;
             v65LeagueMix?: boolean;
             v78LeagueMix?: boolean;
+            champSelfPlayMix?: boolean;
             highMobilityFinisher?: boolean;
             forceOpponentKind?: OpponentKind;
             forceLeagueSlot?: number;
@@ -393,6 +395,7 @@ export class PersistentRealEcsDogfightV5Env {
         this.usePerpMiss = Boolean(options?.usePerpMiss);
         this.v65LeagueMix = Boolean(options?.v65LeagueMix);
         this.v78LeagueMix = Boolean(options?.v78LeagueMix);
+        this.champSelfPlayMix = Boolean(options?.champSelfPlayMix);
         this.highMobilityFinisher = Boolean(options?.highMobilityFinisher);
         this.hardDodgePenalty = options?.extraHardDodge ? 2.05 : (options?.hardDodge ? 1.85 : 1.45);
         this.forceOpponentKind = options?.forceOpponentKind ?? null;
@@ -591,7 +594,13 @@ export class PersistentRealEcsDogfightV5Env {
                 if (leagueCount > 0 && roll < this.leagueProb) {
                     kind = 'league';
                     // Bias toward top champions so policy climbs monotonically without forgetting!
-                    if (this.v78LeagueMix && leagueCount >= 3) {
+                    if (this.champSelfPlayMix && leagueCount >= 4) {
+                        const lr = this.rng();
+                        if (lr < 0.50 && leaguePolicies[3]) slot = 3;      // 50% live champion self-play!
+                        else if (lr < 0.70 && leaguePolicies[2]) slot = 2; // 20% STE W1A1-112
+                        else if (lr < 0.85 && leaguePolicies[1]) slot = 1; // 15% v3 ResNet
+                        else slot = 0;                                     // 15% v4-GRU
+                    } else if (this.v78LeagueMix && leagueCount >= 3) {
                         const lr = this.rng();
                         if (lr < 0.32 && leaguePolicies[1]) slot = 1;      // Heavy v3 ResNet pressure (fixes 44.9% hole!)
                         else if (lr < 0.57 && leaguePolicies[2]) slot = 2; // v6 champion
@@ -1257,6 +1266,7 @@ if (process.argv.includes('--worker')) {
             const v78LeagueMix = (flags & 8192) !== 0;
             const highMobilityFinisher = (flags & 16384) !== 0;
             const forceSlot3 = (flags & 32768) !== 0;
+            const champSelfPlayMix = (flags & 65536) !== 0;
             envs = [];
             const obsAll = new Float32Array(numEnvs * V5_OBS_DIM);
             for (let i = 0; i < numEnvs; i++) {
@@ -1272,6 +1282,7 @@ if (process.argv.includes('--worker')) {
                         extraHardDodge,
                         v65LeagueMix,
                         v78LeagueMix,
+                        champSelfPlayMix,
                         highMobilityFinisher,
                         forceOpponentKind: forceHeur ? 'heuristic' : (forceKiter ? 'kiter' : ((forceV4 || forceV3 || forceV55 || forceV6 || forceSlot3) ? 'league' : undefined)),
                         forceLeagueSlot: forceV4 ? 0 : (forceV3 ? 1 : ((forceV55 || forceV6) ? 2 : (forceSlot3 ? 3 : -1))),
