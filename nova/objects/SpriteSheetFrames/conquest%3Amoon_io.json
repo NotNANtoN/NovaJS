@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:moon_io 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 52,
+        "h": 52
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 52,
+        "h": 52
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 52,
+      "h": 52
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Amoon_io.png"
+  }
+}

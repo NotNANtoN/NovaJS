@@ -16,6 +16,7 @@ import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { sameResourceId } from '../common/resource_id';
+import { ARENA_PORT_DEFENSE_ORBIT_RADIUS } from './arena_protection_component';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { CloakStateComponent } from './cloaking_plugin';
 import { HitboxHullComponent, Hull } from './collisions_plugin';
@@ -176,6 +177,24 @@ export function findHarvestablePlanet(
     systemId: string | undefined,
     requestedPlanetId?: string,
 ): HarvestPlanetCandidate | undefined {
+    // Track inhabited ports whose safe-orbit defense perimeter currently shelters the ship.
+    const shelteringPorts: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i < planets.length; i++) {
+        const [, planet, planetMov, planetData] = planets[i]!;
+        if (playerState && !isStellarTargetable(playerState, planet.id)) {
+            continue;
+        }
+        const meta = stellarMetaFromRow(planet, planetData);
+        if (!isSpaceStationStellar(meta) && !isStellarInhabited(meta)) {
+            continue;
+        }
+        const dx = wrappedDelta(planetMov.position.x, shipPosition.x);
+        const dy = wrappedDelta(planetMov.position.y, shipPosition.y);
+        if (Math.hypot(dx, dy) <= ARENA_PORT_DEFENSE_ORBIT_RADIUS) {
+            shelteringPorts.push(planetMov.position);
+        }
+    }
+
     let best: HarvestPlanetCandidate | undefined;
     for (let i = 0; i < planets.length; i++) {
         const [planetUuid, planet, planetMov, planetData, hull] = planets[i]!;
@@ -187,6 +206,26 @@ export function findHarvestablePlanet(
         }
         const meta = stellarMetaFromRow(planet, planetData);
         if (!isPlanetHarvestable(meta)) {
+            continue;
+        }
+        // Never permit harvesting an extraction world that sits outside a port's
+        // safe-orbit defense bubble while the ship remains sheltered inside it
+        // (closes safe-zone cheese mining of Luna/Phobos/Io from parent orbit
+        // without locking out legacy retail systems where an uninhabited body
+        // physically lies inside a station's 220u radius).
+        let shelteredFromOutsideBody = false;
+        for (let p = 0; p < shelteringPorts.length; p++) {
+            const port = shelteringPorts[p]!;
+            const bodyToPort = Math.hypot(
+                wrappedDelta(port.x, planetMov.position.x),
+                wrappedDelta(port.y, planetMov.position.y),
+            );
+            if (bodyToPort > ARENA_PORT_DEFENSE_ORBIT_RADIUS) {
+                shelteredFromOutsideBody = true;
+                break;
+            }
+        }
+        if (shelteredFromOutsideBody) {
             continue;
         }
         const planetRadius = estimatePlanetRadius(hull);

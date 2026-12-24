@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:moon_phobos 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 30,
+        "h": 30
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 30,
+        "h": 30
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 30,
+      "h": 30
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Amoon_phobos.png"
+  }
+}

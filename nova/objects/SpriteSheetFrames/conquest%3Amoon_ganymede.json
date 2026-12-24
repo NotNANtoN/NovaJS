@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:moon_ganymede 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 64,
+        "h": 64
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 64,
+        "h": 64
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 64,
+      "h": 64
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Amoon_ganymede.png"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:moon_titania 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 40,
+        "h": 40
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 40,
+        "h": 40
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 40,
+      "h": 40
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Amoon_titania.png"
+  }
+}

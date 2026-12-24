@@ -4,22 +4,22 @@
       "frame": {
         "x": 0,
         "y": 0,
-        "w": 256,
-        "h": 256
+        "w": 320,
+        "h": 320
       },
       "rotated": false,
       "trimmed": false,
       "sourceSize": {
-        "w": 256,
-        "h": 256
+        "w": 320,
+        "h": 320
       }
     }
   },
   "meta": {
     "format": "RGBA8888",
     "size": {
-      "w": 256,
-      "h": 256
+      "w": 320,
+      "h": 320
     },
     "scale": "1",
     "image": "../SpriteSheetImage/conquest%3Asol_saturn.png"

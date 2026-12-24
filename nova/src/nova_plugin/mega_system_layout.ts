@@ -128,6 +128,43 @@ export interface MegaMoonSpec {
 }
 
 /**
+ * Custom NASA-referenced Sol moons injected into FFA Mega-System (`ffa_mega`)
+ * around their astronomical parent planets (deduped by lowercase name against
+ * retail Sol so retail `Europa` is preserved without duplication).
+ */
+export const MEGA_SOL_MOON_IDS = [
+    'conquest:moon_luna',
+    'conquest:moon_phobos',
+    'conquest:moon_deimos',
+    'conquest:moon_io',
+    'conquest:moon_ganymede',
+    'conquest:moon_callisto',
+    'conquest:moon_titan',
+    'conquest:moon_enceladus',
+    'conquest:moon_rhea',
+    'conquest:moon_titania',
+    'conquest:moon_miranda',
+    'conquest:moon_triton',
+    'conquest:moon_charon',
+] as const;
+
+const MEGA_SOL_MOON_ID_TO_KEY: Readonly<Record<string, string>> = {
+    'conquest:moon_luna': 'luna',
+    'conquest:moon_phobos': 'phobos',
+    'conquest:moon_deimos': 'deimos',
+    'conquest:moon_io': 'io',
+    'conquest:moon_ganymede': 'ganymede',
+    'conquest:moon_callisto': 'callisto',
+    'conquest:moon_titan': 'titan',
+    'conquest:moon_enceladus': 'enceladus',
+    'conquest:moon_rhea': 'rhea',
+    'conquest:moon_titania': 'titania',
+    'conquest:moon_miranda': 'miranda',
+    'conquest:moon_triton': 'triton',
+    'conquest:moon_charon': 'charon',
+};
+
+/**
  * Iconic Sol moons mapped to local orbits around their astronomical parent
  * planets in `ffa_mega`. Keys are normalized exact lowercase names so space
  * stations like "Titan Station" or "Luna Orbital" keep independent port slots.
@@ -148,19 +185,19 @@ export const MEGA_SOL_MOON_SPECS: Readonly<Record<string, MegaMoonSpec>> = {
     phobos: {
         parentName: 'Mars',
         parentIdHint: 'conquest:sol_mars',
-        offset: [185, -115],
+        offset: [235, -155],
         note: 'Moon of Mars · Captured low-orbit carbonaceous body',
     },
     deimos: {
         parentName: 'Mars',
         parentIdHint: 'conquest:sol_mars',
-        offset: [-215, 145],
+        offset: [-275, 180],
         note: 'Moon of Mars · Outer regolith-blanketed satellite',
     },
     io: {
         parentName: 'Jupiter',
         parentIdHint: 'conquest:sol_jupiter',
-        offset: [215, -110],
+        offset: [235, -125],
         note: 'Moon of Jupiter · Tidally heated volcanic sulfur world',
     },
     europa: {
@@ -184,25 +221,25 @@ export const MEGA_SOL_MOON_SPECS: Readonly<Record<string, MegaMoonSpec>> = {
     titan: {
         parentName: 'Saturn',
         parentIdHint: 'conquest:sol_saturn',
-        offset: [-255, -165],
+        offset: [-265, -165],
         note: 'Moon of Saturn · Dense nitrogen haze & liquid methane seas',
     },
     enceladus: {
         parentName: 'Saturn',
         parentIdHint: 'conquest:sol_saturn',
-        offset: [220, -135],
+        offset: [225, -135],
         note: 'Moon of Saturn · Cryovolcanic water-ice plumes feeding the E ring',
     },
     rhea: {
         parentName: 'Saturn',
         parentIdHint: 'conquest:sol_saturn',
-        offset: [265, 175],
+        offset: [275, 175],
         note: 'Moon of Saturn · Heavily cratered icy satellite',
     },
     titania: {
         parentName: 'Uranus',
         parentIdHint: 'conquest:sol_uranus',
-        offset: [215, -145],
+        offset: [205, -140],
         note: 'Moon of Uranus · Largest Uranian moon with fault canyons',
     },
     oberon: {
@@ -214,22 +251,34 @@ export const MEGA_SOL_MOON_SPECS: Readonly<Record<string, MegaMoonSpec>> = {
     miranda: {
         parentName: 'Uranus',
         parentIdHint: 'conquest:sol_uranus',
-        offset: [165, 140],
+        offset: [145, 115],
         note: 'Moon of Uranus · Verona Rupes cliffs & fractured coronae',
     },
     triton: {
         parentName: 'Neptune',
         parentIdHint: 'conquest:sol_neptune',
-        offset: [235, -155],
+        offset: [215, -145],
         note: 'Moon of Neptune · Retrograde captured Kuiper world with nitrogen geysers',
     },
     charon: {
         parentName: 'Pluto',
         parentIdHint: 'conquest:dwarf_pluto',
-        offset: [185, -120],
+        offset: [105, -68],
         note: 'Moon of Pluto · Tidally locked binary companion',
     },
 };
+
+export function isMegaSolMoonId(planetId: string | undefined): boolean {
+    return Boolean(planetId && Object.prototype.hasOwnProperty.call(MEGA_SOL_MOON_ID_TO_KEY, planetId));
+}
+
+export function getMegaMoonSpecById(planetId: string | undefined): MegaMoonSpec | undefined {
+    if (!planetId || !Object.prototype.hasOwnProperty.call(MEGA_SOL_MOON_ID_TO_KEY, planetId)) {
+        return undefined;
+    }
+    const key = MEGA_SOL_MOON_ID_TO_KEY[planetId]!;
+    return MEGA_SOL_MOON_SPECS[key];
+}
 
 export function getMegaMoonSpec(name: string | undefined): MegaMoonSpec | undefined {
     if (!name) return undefined;
@@ -238,6 +287,30 @@ export function getMegaMoonSpec(name: string | undefined): MegaMoonSpec | undefi
         return undefined;
     }
     return MEGA_SOL_MOON_SPECS[key];
+}
+
+export function getMegaMoonSpecForStellar(
+    planetId: string | undefined,
+    name: string | undefined,
+): MegaMoonSpec | undefined {
+    return getMegaMoonSpecById(planetId) ?? getMegaMoonSpec(name);
+}
+
+/**
+ * Canonical deduplication key for Sol planets/moons so name aliases like
+ * `"Moon"` and `"Luna"` collide to the same body during `MakePlanetsSystem`
+ * injection instead of stacking two moons on top of one another.
+ */
+export function canonicalMegaStellarKey(
+    planetId: string | undefined,
+    name: string | undefined,
+): string | undefined {
+    const moonSpec = getMegaMoonSpecForStellar(planetId, name);
+    if (moonSpec) {
+        return `moon:${moonSpec.parentName.toLowerCase()}:${moonSpec.offset[0]},${moonSpec.offset[1]}`;
+    }
+    const normalized = name?.trim().toLowerCase();
+    return normalized ? `name:${normalized}` : undefined;
 }
 
 export function isMegaMoonName(name: string | undefined): boolean {
@@ -253,7 +326,7 @@ export function isMegaSolPlanetId(planetId: string | undefined): boolean {
 }
 
 export function isMegaCustomPlanetId(planetId: string | undefined): boolean {
-    return isMegaDwarfPlanetId(planetId) || isMegaSolPlanetId(planetId);
+    return isMegaDwarfPlanetId(planetId) || isMegaSolPlanetId(planetId) || isMegaSolMoonId(planetId);
 }
 
 export function megaCustomPlanetOrbitPosition(planetId: string): readonly [number, number] | undefined {
@@ -263,6 +336,8 @@ export function megaCustomPlanetOrbitPosition(planetId: string): readonly [numbe
 export function megaCustomPlanetSubtitle(planetId: string | undefined): string | undefined {
     if (!planetId) return undefined;
     if (isMegaDwarfPlanetId(planetId)) return 'Dwarf Planet';
+    const moonSpec = getMegaMoonSpecById(planetId);
+    if (moonSpec) return `Moon of ${moonSpec.parentName}`;
     return MEGA_SOL_PLANET_SUBTITLES[planetId];
 }
 
@@ -377,6 +452,12 @@ export function megaSystemPlanetOrbitPositionForId(
     if (customPos) {
         return [customPos[0], customPos[1]];
     }
+    if (isMegaSolMoonId(targetPlanetId)) {
+        if (!planetIds.includes(targetPlanetId)) {
+            return undefined;
+        }
+        return resolveMegaSystemOrbitPositions(planetIds.map(id => ({ id }))).get(targetPlanetId);
+    }
     const regularIds = planetIds.filter(id => !isMegaCustomPlanetId(id));
     const sorted = sortMegaSystemPlanetIds(regularIds);
     const idx = sorted.indexOf(targetPlanetId);
@@ -403,13 +484,13 @@ export function resolveMegaSystemOrbitPositions(
 
     for (let i = 0; i < stellars.length; i++) {
         const s = stellars[i]!;
-        if (isMegaCustomPlanetId(s.id)) {
-            customStellars.push(s);
-            continue;
-        }
-        const moonSpec = getMegaMoonSpec(s.name);
+        const moonSpec = getMegaMoonSpecForStellar(s.id, s.name);
         if (moonSpec) {
             moonStellars.push({ ...s, spec: moonSpec });
+            continue;
+        }
+        if (isMegaDwarfPlanetId(s.id) || isMegaSolPlanetId(s.id)) {
+            customStellars.push(s);
             continue;
         }
         primaryRegular.push(s);
@@ -444,8 +525,8 @@ export function resolveMegaSystemOrbitPositions(
     const orphanMoons: Array<{ readonly id: string; readonly name?: string }> = [];
     for (let i = 0; i < moonStellars.length; i++) {
         const moon = moonStellars[i]!;
-        const parentPos = positions.get(moon.spec.parentIdHint)
-            ?? posByLowerName.get(moon.spec.parentName.toLowerCase())
+        const parentPos = posByLowerName.get(moon.spec.parentName.toLowerCase())
+            ?? positions.get(moon.spec.parentIdHint)
             ?? megaCustomPlanetOrbitPosition(moon.spec.parentIdHint);
         if (parentPos) {
             positions.set(moon.id, [

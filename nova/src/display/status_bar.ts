@@ -56,6 +56,7 @@ import {
 import {
     isMegaDwarfPlanetId,
     isMegaMoonName,
+    isMegaSolMoonId,
     MEGA_SAFE_RADIUS,
     megaCustomPlanetSubtitle,
 } from "../nova_plugin/mega_system_layout";
@@ -720,8 +721,9 @@ class StatusBar {
             const isStation = isSpaceStationStellar(planet ?? planetData);
             const isInhabited = isStellarInhabited(planet ?? planetData);
             const rawName = planetData.name || planet?.name || '';
-            const isDwarf = isMegaDwarfPlanetId(planetData.id || planet?.id);
-            const isMoon = isMegaMoonName(rawName);
+            const planetId = planetData.id || planet?.id;
+            const isDwarf = isMegaDwarfPlanetId(planetId);
+            const isMoon = isMegaSolMoonId(planetId) || isMegaMoonName(rawName);
             const isMinorBody = isDwarf || isMoon;
             const accentColor = isStation ? 0xd4d4d8 : (isInhabited ? 0xa8b4c2 : 0x808088);
             const thumbTex = extractPlanetThumbnailTexture(graphic);

@@ -1,0 +1,58 @@
+{
+  "id": "conquest:moon_ganymede",
+  "name": "Ganymede",
+  "prefix": "conquest",
+  "animation": {
+    "id": "conquest:moon_ganymede",
+    "name": "Ganymede",
+    "prefix": "conquest",
+    "images": {
+      "baseImage": {
+        "id": "conquest:moon_ganymede",
+        "dataType": "SpriteSheetImage",
+        "blendMode": 0,
+        "frames": {
+          "normal": {
+            "start": 0,
+            "length": 1
+          }
+        }
+      }
+    },
+    "exitPoints": {
+      "gun": [],
+      "turret": [],
+      "guided": [],
+      "beam": [],
+      "upCompress": [
+        0,
+        0
+      ],
+      "downCompress": [
+        0,
+        0
+      ]
+    }
+  },
+  "vulnerableTo": [
+    "planetBuster"
+  ],
+  "landingPict": "default",
+  "hasCustomLandingPict": false,
+  "landingDesc": "The largest moon in the Sol system—larger than Mercury—with ancient dark cratered plains, bright grooved ice belts, and its own magnetosphere.",
+  "position": [
+    0,
+    0
+  ],
+  "flags": 32,
+  "techLevel": 0,
+  "specialTech": [],
+  "canLand": false,
+  "government": -1,
+  "inhabited": false,
+  "hasCommodityExchange": false,
+  "hasOutfitter": false,
+  "hasShipyard": false,
+  "hasBar": false,
+  "tradeCommodities": []
+}

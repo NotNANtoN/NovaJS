@@ -221,6 +221,141 @@ describe('Sol Economy — Planet Roles, Live Supply & Demand & Comets', () => {
         expect(megaCustomPlanetSubtitle('conquest:sol_saturn')).toBe('Gas Giant');
     });
 
+    it('loads all 13 custom Sol moon assets with valid hulls, parent-centered orbits, yields, and proportional Sol sizing', async () => {
+        const objectsRoot = path.resolve(process.cwd(), 'nova/objects');
+        const fsData = new FilesystemData(objectsRoot);
+        const {
+            MEGA_DWARF_PLANET_IDS,
+            MEGA_SOL_MOON_IDS,
+            MEGA_SOL_PLANET_IDS,
+            megaCustomPlanetSubtitle,
+            resolveMegaSystemOrbitPositions,
+        } = await import('./mega_system_layout');
+
+        const stellars: Array<{ id: string; name?: string; flags?: number; canLand?: boolean; inhabited?: boolean }> = [
+            { id: 'nova:128', name: 'Earth', flags: 0x0001, canLand: true, inhabited: true },
+            { id: 'nova:158', name: 'Mars', flags: 0x0001, canLand: true, inhabited: true },
+            { id: 'nova:159', name: 'Jupiter', flags: 0x0001, canLand: true, inhabited: true },
+            { id: 'nova:160', name: 'Europa', flags: 0x0001, canLand: true, inhabited: true },
+        ];
+        for (const id of [...MEGA_SOL_PLANET_IDS, ...MEGA_DWARF_PLANET_IDS, ...MEGA_SOL_MOON_IDS]) {
+            if (id === 'conquest:sol_mars' || id === 'conquest:sol_jupiter') continue;
+            const planet = await fsData.data.Planet.get(id);
+            stellars.push({
+                id: planet.id,
+                name: planet.name,
+                flags: planet.flags,
+                canLand: planet.canLand,
+                inhabited: planet.inhabited,
+            });
+        }
+
+        const orbits = resolveMegaSystemOrbitPositions(stellars);
+        const roles = resolveMegaSystemStellarRoles(stellars);
+
+        for (const moonId of MEGA_SOL_MOON_IDS) {
+            const planet = await fsData.data.Planet.get(moonId);
+            expect(planet.id).toBe(moonId);
+            expect(planet.inhabited).toBeFalse();
+            expect(planet.canLand).toBeFalse();
+
+            const sheet = await fsData.data.SpriteSheet.get(moonId);
+            expect(sheet.hulls.length).toBeGreaterThan(0);
+
+            const frames = await fsData.data.SpriteSheetFrames.get(moonId);
+            const size = frames.meta.size.w;
+            expect(size).toBeGreaterThanOrEqual(26);
+            expect(size).toBeLessThanOrEqual(64);
+
+            const img = await fsData.data.SpriteSheetImage.get(moonId);
+            expect(img.byteLength).toBeGreaterThan(500);
+
+            const orbit = orbits.get(moonId);
+            expect(orbit).toBeDefined();
+            const r = Math.hypot(orbit![0], orbit![1]);
+            expect(r).toBeGreaterThan(400);
+            expect(r).toBeLessThan(MEGA_SAFE_RADIUS);
+
+            expect(roles.get(moonId)?.inhabited).toBeFalse();
+            expect(roles.get(moonId)?.isStation).toBeFalse();
+            expect(megaCustomPlanetSubtitle(moonId)).toContain('Moon of ');
+            expect(planetaryHarvestYieldForPlanet(moonId, 'nova:130', planet.name, false).basePrice)
+                .toBeGreaterThan(0);
+        }
+
+        // Verify Luna orbits retail Earth, Phobos orbits retail Mars, Io orbits retail Jupiter, Charon orbits Pluto
+        // and all extraction moons around inhabited ports sit strictly outside safe-orbit defense (220u) & center harvest overlap (260u)
+        const { ARENA_PORT_DEFENSE_ORBIT_RADIUS } = await import('./arena_protection_component');
+        const { findHarvestablePlanet } = await import('./planetary_harvest_plugin');
+        const { canonicalMegaStellarKey } = await import('./mega_system_layout');
+
+        const earthPos = orbits.get('nova:128')!;
+        const lunaPos = orbits.get('conquest:moon_luna')!;
+        const earthLunaDist = Math.hypot(lunaPos[0] - earthPos[0], lunaPos[1] - earthPos[1]);
+        expect(earthLunaDist).toBeCloseTo(Math.hypot(255, -145), 1);
+        expect(earthLunaDist).toBeGreaterThan(260);
+
+        const marsPos = orbits.get('nova:158')!;
+        const phobosPos = orbits.get('conquest:moon_phobos')!;
+        const deimosPos = orbits.get('conquest:moon_deimos')!;
+        expect(Math.hypot(phobosPos[0] - marsPos[0], phobosPos[1] - marsPos[1])).toBeCloseTo(Math.hypot(235, -155), 1);
+        expect(Math.hypot(phobosPos[0] - marsPos[0], phobosPos[1] - marsPos[1])).toBeGreaterThan(260);
+        expect(Math.hypot(deimosPos[0] - marsPos[0], deimosPos[1] - marsPos[1])).toBeCloseTo(Math.hypot(-275, 180), 1);
+        expect(Math.hypot(deimosPos[0] - marsPos[0], deimosPos[1] - marsPos[1])).toBeGreaterThan(260);
+
+        const jupiterPos = orbits.get('nova:159')!;
+        const ioPos = orbits.get('conquest:moon_io')!;
+        expect(Math.hypot(ioPos[0] - jupiterPos[0], ioPos[1] - jupiterPos[1])).toBeCloseTo(Math.hypot(235, -125), 1);
+        expect(Math.hypot(ioPos[0] - jupiterPos[0], ioPos[1] - jupiterPos[1])).toBeGreaterThan(260);
+
+        // Safe-orbit anti-exploit: findHarvestablePlanet rejects harvesting at Earth/Mars centers AND anywhere inside 220u port defense
+        const harvestRows = [
+            ['earth', { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true, flags: 0x0001 }, { position: { x: earthPos[0], y: earthPos[1] } }, undefined, undefined],
+            ['luna', { id: 'conquest:moon_luna', name: 'Luna', canLand: false, inhabited: false, flags: 0x0020 }, { position: { x: lunaPos[0], y: lunaPos[1] } }, undefined, undefined],
+            ['mars', { id: 'nova:158', name: 'Mars', canLand: true, inhabited: true, flags: 0x0001 }, { position: { x: marsPos[0], y: marsPos[1] } }, undefined, undefined],
+            ['phobos', { id: 'conquest:moon_phobos', name: 'Phobos', canLand: false, inhabited: false, flags: 0x0020 }, { position: { x: phobosPos[0], y: phobosPos[1] } }, undefined, undefined],
+        ] as const;
+        expect(findHarvestablePlanet({ x: earthPos[0], y: earthPos[1] }, harvestRows, undefined, 'nova:130')).toBeUndefined();
+        expect(findHarvestablePlanet({ x: marsPos[0], y: marsPos[1] }, harvestRows, undefined, 'nova:130')).toBeUndefined();
+        // Inside Earth's 220u safe orbit toward Luna (within Luna's 260u harvest ring!) must STILL be blocked!
+        const towardLunaUnitX = (lunaPos[0] - earthPos[0]) / earthLunaDist;
+        const towardLunaUnitY = (lunaPos[1] - earthPos[1]) / earthLunaDist;
+        expect(findHarvestablePlanet(
+            {
+                x: earthPos[0] + towardLunaUnitX * (ARENA_PORT_DEFENSE_ORBIT_RADIUS - 10),
+                y: earthPos[1] + towardLunaUnitY * (ARENA_PORT_DEFENSE_ORBIT_RADIUS - 10),
+            },
+            harvestRows,
+            undefined,
+            'nova:130',
+        )).toBeUndefined();
+        // Outside Earth's 220u safe orbit at Luna itself: harvesting succeeds cleanly!
+        expect(findHarvestablePlanet({ x: lunaPos[0], y: lunaPos[1] }, harvestRows, undefined, 'nova:130')?.planet.id)
+            .toBe('conquest:moon_luna');
+
+        // Canonical deduplication collides "Moon" <-> "Luna", "Europa", "Mars", "Jupiter"
+        expect(canonicalMegaStellarKey('nova:999', 'Moon')).toBe(canonicalMegaStellarKey('conquest:moon_luna', 'Luna'));
+        expect(canonicalMegaStellarKey('nova:160', 'Europa')).toBe(canonicalMegaStellarKey(undefined, 'europa'));
+        expect(canonicalMegaStellarKey('nova:158', 'Mars')).toBe(canonicalMegaStellarKey('conquest:sol_mars', 'Mars'));
+        expect(canonicalMegaStellarKey('nova:159', 'Jupiter')).toBe(canonicalMegaStellarKey('conquest:sol_jupiter', 'Jupiter'));
+
+        // megaSystemPlanetOrbitPositionForId resolves every present moon ID and returns undefined when absent
+        const idList = ['nova:128', ...MEGA_SOL_PLANET_IDS, ...MEGA_DWARF_PLANET_IDS, ...MEGA_SOL_MOON_IDS];
+        for (const moonId of MEGA_SOL_MOON_IDS) {
+            expect(megaSystemPlanetOrbitPositionForId(idList, moonId)).toBeDefined();
+            expect(megaSystemPlanetOrbitPositionForId(['nova:128'], moonId)).toBeUndefined();
+        }
+
+        // Verify compressed Sol visual size hierarchy: Saturn > Venus > Mercury > Pluto > Ceres >= Phobos >= Deimos
+        const sizeOf = async (id: string) => (await fsData.data.SpriteSheetFrames.get(id)).meta.size.w;
+        expect(await sizeOf('conquest:sol_saturn')).toBeGreaterThan(await sizeOf('conquest:sol_venus'));
+        expect(await sizeOf('conquest:sol_venus')).toBeGreaterThan(await sizeOf('conquest:sol_mercury'));
+        expect(await sizeOf('conquest:sol_mercury')).toBeGreaterThan(await sizeOf('conquest:dwarf_pluto'));
+        expect(await sizeOf('conquest:dwarf_pluto')).toBeGreaterThan(await sizeOf('conquest:dwarf_ceres'));
+        expect(await sizeOf('conquest:dwarf_ceres')).toBeGreaterThan(await sizeOf('conquest:moon_phobos'));
+        expect(await sizeOf('conquest:moon_phobos')).toBeGreaterThan(await sizeOf('conquest:moon_deimos'));
+    });
+
     it('applies subtle near-Sun gravity ONLY inside 850u for ships and inverse-square pull for comets/swarms', () => {
         // Strictly zero gravity at or outside 850u (RL bots, planets, normal dogfights unaffected)
         expect(computeSolarGravityAccelForShip(MEGA_SUN_GRAVITY_SHIP_RADIUS, 0)).toEqual([0, 0]);

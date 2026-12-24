@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:moon_titan 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 62,
+        "h": 62
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 62,
+        "h": 62
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 62,
+      "h": 62
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Amoon_titan.png"
+  }
+}

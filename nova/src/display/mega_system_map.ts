@@ -31,9 +31,10 @@ import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
 import { HiredEscortComponent } from '../nova_plugin/escort_plugin';
 import {
     ALIEN_GUARDIAN_GOVT,
-    getMegaMoonSpec,
+    getMegaMoonSpecForStellar,
     isMegaDwarfPlanetId,
     isMegaMoonName,
+    isMegaSolMoonId,
     MEGA_DWARF_ASTRONOMY_NOTES,
     MEGA_SOL_ASTRONOMY_NOTES,
     megaCustomPlanetSubtitle,
@@ -112,7 +113,7 @@ export function buildPlanetInspectorSummary(params: {
     const dist = Math.round(Math.hypot(planet.pos.x - playerPos.x, planet.pos.y - playerPos.y));
     const distanceText = `${dist.toLocaleString()}u away`;
 
-    const moonSpec = getMegaMoonSpec(planet.name);
+    const moonSpec = getMegaMoonSpecForStellar(planet.planetId, planet.name);
     if (role === 'extraction_site') {
         const yieldSpec = planetaryHarvestYieldForPlanet(
             planet.planetId ?? planet.uuid,
@@ -762,10 +763,10 @@ export class MegaSystemMap {
         }
         for (let i = 0; i < planets.length; i++) {
             const moon = planets[i]!;
-            const moonSpec = getMegaMoonSpec(moon.name);
+            const moonSpec = getMegaMoonSpecForStellar(moon.planetId, moon.name);
             if (!moonSpec) continue;
-            const parent = planetById.get(moonSpec.parentIdHint)
-                ?? planetByLowerName.get(moonSpec.parentName.toLowerCase());
+            const parent = planetByLowerName.get(moonSpec.parentName.toLowerCase())
+                ?? planetById.get(moonSpec.parentIdHint);
             if (!parent) continue;
             const parentX = cx + parent.pos.x * scale;
             const parentY = cy + parent.pos.y * scale;
@@ -780,14 +781,20 @@ export class MegaSystemMap {
         // Track placed label boxes so closely orbiting planet+moon labels avoid overlapping.
         const placedLabelBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
 
+        // Render major planets/stations before moons so parent planet labels always claim priority.
+        const orderedPlanets = [
+            ...planets.filter(p => !(isMegaSolMoonId(p.planetId) || isMegaMoonName(p.name))),
+            ...planets.filter(p => isMegaSolMoonId(p.planetId) || isMegaMoonName(p.name)),
+        ];
+
         // Planets, Moons, and Space Stations with proportionally scaled live miniature sprites
-        for (let i = 0; i < planets.length; i++) {
-            const planet = planets[i]!;
+        for (let i = 0; i < orderedPlanets.length; i++) {
+            const planet = orderedPlanets[i]!;
             const px = cx + planet.pos.x * scale;
             const py = cy + planet.pos.y * scale;
             const isNav = planet.uuid === navTargetUuid || planet.uuid === targetUuid;
             const isDwarf = isMegaDwarfPlanetId(planet.planetId);
-            const isMoon = isMegaMoonName(planet.name);
+            const isMoon = isMegaSolMoonId(planet.planetId) || isMegaMoonName(planet.name);
             const isMinorBody = isDwarf || isMoon;
             const accent = planet.isStation
                 ? 0xd4d4d8
@@ -802,7 +809,14 @@ export class MegaSystemMap {
                 const sprite = this.getPlanetSprite(spriteIdx++);
                 if (sprite.texture !== tex) sprite.texture = tex;
                 const maxDim = Math.max(1, tex.width, tex.height);
-                const iconSize = computeMapPlanetIconSize(maxDim, 19, 7.5, 28, planet.isStation, isMinorBody);
+                const iconSize = computeMapPlanetIconSize(
+                    maxDim,
+                    19,
+                    isMoon ? 5.5 : 7.5,
+                    28,
+                    planet.isStation,
+                    isMinorBody,
+                );
                 iconRadius = iconSize * 0.5;
                 sprite.scale.set(iconSize / maxDim);
                 sprite.position.set(px, py);
@@ -833,17 +847,7 @@ export class MegaSystemMap {
             const tag = planet.isStation
                 ? ' (+25%)'
                 : (!planet.isInhabited && !isMinorBody ? ' [MINE]' : '');
-            const label = this.getLabel(labelIdx++);
             const labelText = `${planet.name}${tag}`;
-            if (label.text !== labelText) label.text = labelText;
-            const labelFill = isNav
-                ? 0xffff00
-                : planet.isStation || planet.isInhabited
-                    ? 0xffffff
-                    : isMinorBody
-                        ? 0x9a9a9a
-                        : 0xc8ccd2;
-            if (label.style.fill !== labelFill) label.style.fill = labelFill;
             const estW = Math.max(26, labelText.length * 5.6);
             const estH = 11;
             const belowY = py + iconRadius + 3.5;
@@ -861,15 +865,30 @@ export class MegaSystemMap {
                 }
                 return false;
             };
-            const labelY = overlaps(px, belowY) && !overlaps(px, aboveY) ? aboveY : belowY;
-            placedLabelBoxes.push({
-                x1: px - estW * 0.5,
-                y1: labelY,
-                x2: px + estW * 0.5,
-                y2: labelY + estH,
-            });
-            label.position.set(px, labelY);
-            label.visible = true;
+            const belowBlocked = overlaps(px, belowY);
+            const aboveBlocked = overlaps(px, aboveY);
+            const suppressMoonLabel = isMoon && !isNav && !planet.isInhabited && belowBlocked && aboveBlocked;
+            if (!suppressMoonLabel) {
+                const label = this.getLabel(labelIdx++);
+                if (label.text !== labelText) label.text = labelText;
+                const labelFill = isNav
+                    ? 0xffff00
+                    : planet.isStation || planet.isInhabited
+                        ? 0xffffff
+                        : isMinorBody
+                            ? 0x9a9a9a
+                            : 0xc8ccd2;
+                if (label.style.fill !== labelFill) label.style.fill = labelFill;
+                const labelY = belowBlocked && !aboveBlocked ? aboveY : belowY;
+                placedLabelBoxes.push({
+                    x1: px - estW * 0.5,
+                    y1: labelY,
+                    x2: px + estW * 0.5,
+                    y2: labelY + estH,
+                });
+                label.position.set(px, labelY);
+                label.visible = true;
+            }
 
             this.hitTargets.push({
                 kind: 'planet',

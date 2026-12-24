@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:moon_deimos 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 26,
+        "h": 26
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 26,
+        "h": 26
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 26,
+      "h": 26
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Amoon_deimos.png"
+  }
+}

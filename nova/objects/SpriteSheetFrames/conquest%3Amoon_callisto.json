@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:moon_callisto 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 58,
+        "h": 58
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 58,
+        "h": 58
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 58,
+      "h": 58
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Amoon_callisto.png"
+  }
+}

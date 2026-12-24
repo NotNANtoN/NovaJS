@@ -379,6 +379,19 @@ const DWARF_PLANET_SPECIALTY_BY_ID: Readonly<Record<string, string>> = {
     'conquest:dwarf_makemake': 'metallic hydrogen',
     'conquest:dwarf_eris': 'superconducting lattice',
     'conquest:dwarf_2026_ed138': 'exotic matter',
+    'conquest:moon_luna': 'helium-3 isotope',
+    'conquest:moon_phobos': 'refined metal',
+    'conquest:moon_deimos': 'silicates',
+    'conquest:moon_io': 'industrial alloys',
+    'conquest:moon_ganymede': 'water ice',
+    'conquest:moon_callisto': 'water ice',
+    'conquest:moon_titan': 'fuel isotopes',
+    'conquest:moon_enceladus': 'water ice',
+    'conquest:moon_rhea': 'water ice',
+    'conquest:moon_titania': 'water ice',
+    'conquest:moon_miranda': 'silicates',
+    'conquest:moon_triton': 'helium-3 isotope',
+    'conquest:moon_charon': 'platinum-group metals',
 };
 
 export interface RareMaterialProfile {

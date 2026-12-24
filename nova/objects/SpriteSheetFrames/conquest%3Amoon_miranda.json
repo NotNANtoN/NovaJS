@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:moon_miranda 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 32,
+        "h": 32
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 32,
+        "h": 32
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 32,
+      "h": 32
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Amoon_miranda.png"
+  }
+}

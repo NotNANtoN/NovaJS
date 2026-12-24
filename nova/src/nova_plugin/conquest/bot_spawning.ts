@@ -932,10 +932,12 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
     // system and freshly respawning dead bots in their home system.
     matchController.stepRosterRespawns(systemId, dtSeconds);
 
+    const ffaLaunchPlanets = systemPlanets.filter(p => p.canLand);
+    const launchPool = ffaLaunchPlanets.length > 0 ? ffaLaunchPlanets : systemPlanets;
     const launchPlanetMetaFor = (indexSeed: number): ConquestSystemPlanet => (
-        isFfa && systemPlanets.length > 1
-            ? systemPlanets[indexSeed % systemPlanets.length]!
-            : (systemPlanets[0] ?? {
+        isFfa && launchPool.length > 1
+            ? launchPool[indexSeed % launchPool.length]!
+            : (launchPool[0] ?? {
                 id: 'origin',
                 name: 'Origin',
                 position: isMega ? new Position(...megaSystemPlanetOrbitPosition(0)) : new Position(0, 0),
