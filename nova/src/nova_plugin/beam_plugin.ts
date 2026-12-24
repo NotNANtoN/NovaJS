@@ -378,11 +378,15 @@ export const BeamSystem = new System({
             }
             entities.delete(uuid);
             if (beamData.sound && beamData.loopSound) {
-                const otherActiveBeams = [...entities.values()].some(e => {
-                    if (e === entities.get(uuid)) return false;
+                let otherActiveBeams = false;
+                for (const [id, e] of entities) {
+                    if (id === uuid) continue;
                     const bData = e.components.get(BeamDataComponent);
-                    return bData && bData.sound === beamData.sound;
-                });
+                    if (bData && bData.loopSound && bData.sound === beamData.sound) {
+                        otherActiveBeams = true;
+                        break;
+                    }
+                }
                 if (!otherActiveBeams) {
                     SoundEvent.emit(emit, {
                         id: beamData.sound,
@@ -683,11 +687,15 @@ const BeamDeletedSoundCleanupSystem = new System({
         if (!beamData.sound || !beamData.loopSound) {
             return;
         }
-        const otherActiveBeams = [...entities.entries()].some(([id, e]) => {
-            if (id === uuid) return false;
+        let otherActiveBeams = false;
+        for (const [id, e] of entities) {
+            if (id === uuid) continue;
             const bData = e.components.get(BeamDataComponent);
-            return bData && bData.loopSound && bData.sound === beamData.sound;
-        });
+            if (bData && bData.loopSound && bData.sound === beamData.sound) {
+                otherActiveBeams = true;
+                break;
+            }
+        }
         if (!otherActiveBeams) {
             SoundEvent.emit(emit, {
                 id: beamData.sound,

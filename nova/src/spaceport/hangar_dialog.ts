@@ -9,6 +9,7 @@ import {
     renderOre3DToCanvas,
 } from '../display/ore_display_plugin';
 import { combatSellHangarItem } from '../nova_plugin/combat_resources';
+import { getMasterVolume } from '../display/music';
 import {
     CONQUEST_STATION_BONUS_PERCENT,
     getPlanetHangarInventory,
@@ -686,7 +687,7 @@ export class HangarDialog extends Menu<Entity> {
                 playerState.credits += earned;
             }
             this.statusMessage = `Sold ${sellTons}t ${entry.commodity} for +${formatPrice(earned)}!`;
-            void this.gameData.data.Sound?.get('nova:151').then(s => s.play({ volume: 0.8 })).catch(() => {});
+            void this.gameData.data.Sound?.get('nova:151').then(s => s.play({ volume: getMasterVolume() })).catch(() => {});
         } catch (error) {
             this.statusMessage = error instanceof Error ? error.message : 'Sale failed.';
         } finally {

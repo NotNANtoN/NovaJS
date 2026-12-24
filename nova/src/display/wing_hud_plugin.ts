@@ -286,6 +286,28 @@ function createWingHudController(): WingHudController | undefined {
     let activeGameData: GameDataInterface | undefined;
     let activeSystemId = '';
     let lastHudSyncAt = 0;
+    let pointerPressedInside = false;
+
+    const onRootPointerDown = (e: Event) => {
+        if ((e as PointerEvent).button !== 0) {
+            return;
+        }
+        const target = e.target as HTMLElement | null;
+        if (target?.closest?.('button')) {
+            pointerPressedInside = true;
+        }
+    };
+    const resetPointerPressed = () => {
+        pointerPressedInside = false;
+    };
+    root.addEventListener('pointerdown', onRootPointerDown);
+    root.addEventListener('click', resetPointerPressed, true);
+    if (typeof window !== 'undefined') {
+        window.addEventListener('pointerup', resetPointerPressed, true);
+        window.addEventListener('pointercancel', resetPointerPressed, true);
+        window.addEventListener('contextmenu', resetPointerPressed, true);
+        window.addEventListener('blur', resetPointerPressed);
+    }
 
     const controller: WingHudController = {
         root,
@@ -294,6 +316,15 @@ function createWingHudController(): WingHudController | undefined {
         lastRenderKey: '',
         collapsed: false,
         cleanup() {
+            pointerPressedInside = false;
+            root.removeEventListener('pointerdown', onRootPointerDown);
+            root.removeEventListener('click', resetPointerPressed, true);
+            if (typeof window !== 'undefined') {
+                window.removeEventListener('pointerup', resetPointerPressed, true);
+                window.removeEventListener('pointercancel', resetPointerPressed, true);
+                window.removeEventListener('contextmenu', resetPointerPressed, true);
+                window.removeEventListener('blur', resetPointerPressed);
+            }
             root.remove();
         },
         update(world, playerEntity, playerUuid, playerState, systemId, gameData) {
@@ -301,6 +332,10 @@ function createWingHudController(): WingHudController | undefined {
             activePlayer = playerEntity;
             activeGameData = gameData;
             activeSystemId = systemId;
+
+            if (pointerPressedInside) {
+                return;
+            }
 
             const now = Date.now();
             if (!playerState.wingId && controller.lastRenderKey === 'solo') {
@@ -409,6 +444,7 @@ function makeHudChipButton(label: string, onClick: () => void, accent = false): 
     `;
     btn.addEventListener('click', (e) => {
         e.stopPropagation();
+        btn.blur();
         onClick();
     });
     return btn;

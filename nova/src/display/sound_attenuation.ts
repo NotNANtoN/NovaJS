@@ -24,6 +24,23 @@ export const SOUND_SILENCE_RADIUS = 3_600;
  */
 export const SOUND_FALLOFF_EXPONENT = 2.2;
 
+/**
+ * Below this attenuation (~-34 dB), skip voice allocation and network fetches
+ * for distant sounds so big battles do not waste voices on inaudible tails.
+ */
+export const SOUND_MIN_AUDIBLE_ATTENUATION = 0.02;
+
+/**
+ * Maximum stereo pan magnitude for off-screen world combat sounds so directional
+ * cues feel clear without harsh hard-left/right headphone fatigue.
+ */
+export const SOUND_MAX_STEREO_PAN = 0.75;
+
+/** Distance beyond which air-absorption low-pass filtering begins rolling off highs. */
+export const SOUND_LOWPASS_START_RADIUS = 420;
+export const SOUND_LOWPASS_MAX_HZ = 18_000;
+export const SOUND_LOWPASS_MIN_HZ = 2_800;
+
 function wrappedAxisDistance(a: number, b: number): number {
     const direct = Math.abs(a - b);
     return Math.min(direct, BOUNDARY * 2 - direct);
@@ -55,6 +72,23 @@ export function distanceAttenuation(distance: number): number {
 }
 
 /**
+ * Gentle distance low-pass cutoff frequency (Hz) for air-absorption warmth.
+ * Close sounds stay full-bandwidth (18 kHz); far-away fights soften down to ~2.8 kHz.
+ */
+export function worldSoundLowpassHz(distance: number): number {
+    if (Number.isNaN(distance) || distance <= SOUND_LOWPASS_START_RADIUS) {
+        return SOUND_LOWPASS_MAX_HZ;
+    }
+    if (distance >= SOUND_SILENCE_RADIUS) {
+        return SOUND_LOWPASS_MIN_HZ;
+    }
+    const t = (distance - SOUND_LOWPASS_START_RADIUS)
+        / (SOUND_SILENCE_RADIUS - SOUND_LOWPASS_START_RADIUS);
+    // Exponential frequency interpolation feels perceptually linear in octaves.
+    return SOUND_LOWPASS_MAX_HZ * Math.pow(SOUND_LOWPASS_MIN_HZ / SOUND_LOWPASS_MAX_HZ, t);
+}
+
+/**
  * Volume for a sound emitted at `source`, heard by a listener at `listener`.
  * A sound with no place in the world, such as a UI beep or the player's own
  * cockpit alerts, is not attenuated.
@@ -79,6 +113,7 @@ export function worldSoundPan(
     source: VectorLike | undefined,
     listener: VectorLike | undefined,
     panWidth = 1400,
+    maxPan = 1,
 ): number {
     if (!source || !listener) {
         return 0;
@@ -88,5 +123,6 @@ export function worldSoundPan(
     if (dx < -BOUNDARY) dx += BOUNDARY * 2;
 
     const pan = dx / panWidth;
-    return Math.max(-1, Math.min(1, pan));
+    const limit = Math.max(0, Math.min(1, maxPan));
+    return Math.max(-limit, Math.min(limit, pan));
 }

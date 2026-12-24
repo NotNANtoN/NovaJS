@@ -1215,6 +1215,7 @@ export class Spaceport extends Menu<Entity> {
     }
 
     cancelLandingPresentation(): void {
+        this.clearPendingDone();
         this.stopLandedRepairTicker();
         this.bar.destroy();
         this.landedRepairOpenedAt = undefined;
@@ -1244,6 +1245,7 @@ export class Spaceport extends Menu<Entity> {
             this.updateServiceButtons(this.data);
             this.hangar.setPlanetData(this.data);
         }
+        this.clearPendingDone();
         this.container.visible = true;
 
         try {
@@ -1410,6 +1412,7 @@ export class Spaceport extends Menu<Entity> {
             this.startAmbientSound();
             return await super.show(input);
         } catch (error) {
+            this.clearPendingDone();
             this.container.visible = false;
             this.controls.unbind();
             throw error;

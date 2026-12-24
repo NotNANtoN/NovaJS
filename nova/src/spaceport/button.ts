@@ -33,6 +33,7 @@ export class Button {
     readonly click = new Subject<PIXI.FederatedPointerEvent | undefined>();
     private text: PIXI.Text;
     private wrappedState = 'normal';
+    private pointerPressed = false;
     private width: number;
 
     // See colr resource                                                              
@@ -88,18 +89,33 @@ export class Button {
         this.container.cursor = 'pointer';
         this.container.hitArea = new PIXI.Rectangle(0, 0, LEFT_POS + this.width + 13, height);
         this.container.on('pointerdown', () => {
+            if (this.wrappedState === 'grey') {
+                return;
+            }
+            this.pointerPressed = true;
             this.state = 'clicked';
             this.playSound(BUTTON_DOWN_SOUND_ID);
         });
 
         this.container.on('pointerup', (event: PIXI.FederatedPointerEvent) => {
+            if (!this.pointerPressed || this.wrappedState === 'grey') {
+                this.pointerPressed = false;
+                return;
+            }
+            this.pointerPressed = false;
             this.state = 'normal';
             this.playSound(BUTTON_UP_SOUND_ID);
             this.click.next(event);
         });
 
         this.container.on('pointerupoutside', () => {
-            this.state = 'normal';
+            if (!this.pointerPressed) {
+                return;
+            }
+            this.pointerPressed = false;
+            if (this.wrappedState !== 'grey') {
+                this.state = 'normal';
+            }
         });
 
         for (const [name, { left, middle, right }] of this.buttonIds) {
@@ -156,6 +172,10 @@ export class Button {
         }
 
         this.wrappedState = state;
+        this.container.cursor = state === 'grey' ? 'default' : 'pointer';
+        if (state === 'grey') {
+            this.pointerPressed = false;
+        }
     }
 
     get state() {

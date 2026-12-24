@@ -18,6 +18,9 @@ export const EcsKeyboardEvent = new EcsEvent<KeyboardEvent>('KeyboardEvent');
 const KeyReportResource = new Resource<(event: KeyboardEvent) => void>('KeyReportResource');
 const KeyboardCleanupResource = new Resource<() => void>(
     'KeyboardCleanupResource');
+const HeldKeysMapResource = new Resource<Map<string, HeldKey>>('HeldKeysMapResource');
+export const InitialHeldKeysResource = new Resource<ReadonlyArray<KeyboardEvent>>(
+    'InitialHeldKeysResource');
 
 const modifierNames = [
     'Alt',
@@ -34,6 +37,14 @@ const modifierNames = [
     'Symbol',
     'SymbolLock',
 ];
+
+/**
+ * Only Meta/Super (macOS Command / Windows key) swallows non-modifier `keyup`
+ * events at the OS level while held. Regular modifiers like Shift and Control
+ * are standalone gameplay keys (`fireSecondary`), so releasing them must NEVER
+ * synthetically kill concurrently held movement or weapon keys.
+ */
+const OS_SWALLOW_MODIFIERS = ['Meta', 'Super'] as const;
 
 interface HeldKey {
     readonly id: string;
@@ -75,16 +86,31 @@ function snapshotModifiers(event: KeyboardEvent): ReadonlyMap<string, boolean> {
         [modifier, modifierPressed(event, modifier)] as const));
 }
 
-function modifierWasReleased(
+function metaModifierWasReleased(
     held: HeldKey,
     event: KeyboardEvent,
 ): boolean {
-    for (const [modifier, wasPressed] of held.modifiers) {
-        if (wasPressed && !modifierPressed(event, modifier)) {
+    for (const modifier of OS_SWALLOW_MODIFIERS) {
+        if (held.modifiers.get(modifier) && !modifierPressed(event, modifier)) {
             return true;
         }
     }
     return false;
+}
+
+/**
+ * Captures the currently held physical keys from an ECS World so a replacement
+ * World (e.g. after a hyperjump system transition) can seed `InitialHeldKeysResource`
+ * and keep held flight/jump keys responsive without requiring release & re-press.
+ */
+export function snapshotHeldKeyboardEvents(
+    world: { resources: { get<T>(r: Resource<T>): T | undefined } } | undefined,
+): KeyboardEvent[] {
+    const heldMap = world?.resources.get(HeldKeysMapResource);
+    if (!heldMap || heldMap.size === 0) {
+        return [];
+    }
+    return [...heldMap.values()].map(entry => entry.event);
 }
 
 function syntheticKeyup(held: HeldKey): KeyboardEvent {
@@ -131,6 +157,25 @@ export const KeyboardPlugin: Plugin = {
         world.resources.set(KeyboardResource, undefined);
 
         const heldKeys = new Map<string, HeldKey>();
+        world.resources.set(HeldKeysMapResource, heldKeys);
+
+        // Seed keys that were already physically held across a system transition
+        // so browser key-repeat suppression does not leave them dead until re-pressed.
+        const initialHeld = world.resources.get(InitialHeldKeysResource);
+        if (initialHeld && initialHeld.length > 0) {
+            world.resources.delete(InitialHeldKeysResource);
+            for (const event of initialHeld) {
+                const id = keyId(event);
+                if (!heldKeys.has(id)) {
+                    heldKeys.set(id, {
+                        id,
+                        event,
+                        modifiers: snapshotModifiers(event),
+                    });
+                    world.emit(EcsKeyboardEvent, event);
+                }
+            }
+        }
 
         function releaseHeldKeys() {
             const held = [...heldKeys.values()];
@@ -175,12 +220,12 @@ export const KeyboardPlugin: Plugin = {
                 return;
             }
 
-            // If a modifier is released before the gameplay key it modified,
-            // the browser's eventual keyup no longer matches the configured
-            // chord. Release that gameplay key using its original modifier
-            // snapshot, then ignore its later physical keyup.
+            // Only OS-swallowing modifiers (macOS Cmd / Meta) can drop keyup
+            // events for keys pressed while held. Releasing Shift/Control/Alt
+            // must NEVER kill concurrently held flight/weapon keys; each key's
+            // own keyup replays its original modifier snapshot below.
             for (const [heldId, held] of [...heldKeys]) {
-                if (heldId !== id && modifierWasReleased(held, event)) {
+                if (heldId !== id && metaModifierWasReleased(held, event)) {
                     heldKeys.delete(heldId);
                     world.emit(EcsKeyboardEvent, syntheticKeyup(held));
                 }
@@ -232,6 +277,7 @@ export const KeyboardPlugin: Plugin = {
             document.removeEventListener('keydown', report);
             document.removeEventListener('keyup', report);
         }
+        world.resources.delete(HeldKeysMapResource);
         world.resources.delete(KeyboardCleanupResource);
         world.resources.delete(KeyReportResource);
         world.resources.delete(KeyboardResource);

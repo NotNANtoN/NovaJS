@@ -1,5 +1,5 @@
 import { isLeft } from 'nova_ecs/either';
-import { Emit } from 'nova_ecs/arg_types';
+import { EmitNow } from 'nova_ecs/arg_types';
 import { EcsEvent } from 'nova_ecs/events';
 import { Plugin } from 'nova_ecs/plugin';
 import { EcsKeyboardEvent } from 'nova_ecs/plugins/keyboard_plugin';
@@ -24,7 +24,7 @@ export const DEFAULT_CONTROL_SETTINGS: Readonly<Record<string, unknown>> = {
     reverse: 'ArrowDown',
     pointTo: 'KeyA',
     firePrimary: 'Space',
-    fireSecondary: ['ControlLeft', 'ShiftLeft'],
+    fireSecondary: ['ShiftLeft', 'ControlLeft', 'ShiftRight', 'ControlRight'],
     resetSecondary: 'KeyS',
     nextTarget: { key: 'Tab' },
     friendlyTarget: { key: 'Tab', modifiers: ['Alt'] },
@@ -135,6 +135,8 @@ function hasGetSettings(gameData: unknown): gameData is SettingsCapableGameData 
 export interface ControlEvent {
     action: ControlAction,
     state: false | 'start' | 'repeat',
+    /** Physical key code (`event.code || event.key`) for dual-bound action refcounting. */
+    code?: string,
 }
 
 export const ControlsResource = new Resource<Controls>('ControlsResource');
@@ -146,23 +148,27 @@ export const ControlEventSystem = new System({
     name: 'ControlEventSystem',
     events: [EcsKeyboardEvent],
     args: [EcsKeyboardEvent, ControlsSubject, ControlsResource,
-        Emit, SingletonComponent] as const,
-    step(keyboardEvent, controlsSubject, controls, emit) {
+        EmitNow, SingletonComponent] as const,
+    step(keyboardEvent, controlsSubject, controls, emitNow) {
         const actions = getActions(controls, keyboardEvent);
 
+        const code = keyboardEvent.code || keyboardEvent.key;
         const controlEvents: ControlEvent[] = [];
         for (const action of actions) {
             const controlEvent: ControlEvent = {
                 action,
                 state: keyboardEvent.type === 'keyup' ? false
                     : keyboardEvent.repeat ? 'repeat' : 'start',
+                ...(code ? { code } : {}),
             }
 
             controlEvents.push(controlEvent);
         }
-        emit(EcsControlEvent, controlEvents);
-        for (const event of controlEvents) {
-            controlsSubject.next(event);
+        if (controlEvents.length > 0) {
+            emitNow(EcsControlEvent, controlEvents);
+            for (const event of controlEvents) {
+                controlsSubject.next(event);
+            }
         }
     }
 });

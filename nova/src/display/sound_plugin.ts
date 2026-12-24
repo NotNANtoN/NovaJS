@@ -2,7 +2,7 @@ import { Optional } from 'nova_ecs/optional';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { ArmorComponent, ShieldComponent } from '../nova_plugin/health_plugin';
 import { Sound } from '@pixi/sound';
-import { Emit, Entities, GetEntity, UUID } from 'nova_ecs/arg_types';
+import { Emit, Entities, GetEntity, GetWorld, UUID } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
 import { DisabledComponent, PlayerDeathComponent } from '../nova_plugin/death_plugin';
 import { Plugin } from 'nova_ecs/plugin';
@@ -10,7 +10,7 @@ import { Resource } from 'nova_ecs/resource';
 import { MovementState, MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { Query } from 'nova_ecs/query';
 import { System } from 'nova_ecs/system';
-import { SingletonComponent } from 'nova_ecs/world';
+import { SingletonComponent, World } from 'nova_ecs/world';
 import { GameData } from '../client/gamedata/GameData';
 import { EcsControlEvent } from '../nova_plugin/controls_plugin';
 import { GameDataResource } from '../nova_plugin/game_data_resource';
@@ -35,21 +35,136 @@ import {
     TARGET_SELECTION_SOUND_ID,
     TARGETED_WARNING_SOUND_ID,
 } from '../nova_plugin/sound_event';
-import { worldSoundVolume } from './sound_attenuation';
+import {
+    distanceAttenuation,
+    SOUND_LOWPASS_MAX_HZ,
+    SOUND_MAX_STEREO_PAN,
+    SOUND_MIN_AUDIBLE_ATTENUATION,
+    soundDistance,
+    worldSoundLowpassHz,
+    worldSoundPan,
+} from './sound_attenuation';
 import {
     MASTER_VOLUME_STEP,
     getMasterVolume,
+    onMasterVolumeChange,
     setMasterVolume,
 } from './music';
+import { isSpaceportOpen } from './spaceport_plugin';
+
+export const SOUND_DEDUPE_WINDOW_MS = 45;
+export const SOUND_COLD_LOAD_MAX_AGE_MS = 80;
+export const MAX_CONCURRENT_VOICES = 28;
+export const MAX_VOICES_PER_SOUND_ID = 4;
+const LOOP_SMOOTH_TIME_CONSTANT_S = 0.03;
+const VOICE_FADE_OUT_S = 0.016;
+
+interface WebAudioSoundLike {
+    media?: {
+        buffer?: AudioBuffer;
+        context?: {
+            audioContext?: AudioContext;
+        };
+    };
+}
+
+interface SfxBus {
+    input: GainNode;
+    masterGain: GainNode;
+    lastVolume: number;
+}
+
+const sfxBusByContext = new WeakMap<AudioContext, SfxBus>();
+
+function getOrCreateSfxBus(ctx: AudioContext, initialMasterVolume: number): SfxBus {
+    const safeVolume = Math.max(0, Math.min(1, initialMasterVolume));
+    let bus = sfxBusByContext.get(ctx);
+    if (bus) {
+        if (Math.abs(bus.lastVolume - safeVolume) > 1e-4) {
+            bus.lastVolume = safeVolume;
+            try {
+                bus.masterGain.gain.setTargetAtTime(safeVolume, ctx.currentTime, 0.015);
+            } catch {
+                // Ignore closed context
+            }
+        }
+        return bus;
+    }
+    const input = ctx.createGain();
+    const masterGain = ctx.createGain();
+    masterGain.gain.setValueAtTime(safeVolume, ctx.currentTime);
+    if (typeof ctx.createDynamicsCompressor === 'function') {
+        const compressor = ctx.createDynamicsCompressor();
+        compressor.threshold.setValueAtTime(-14, ctx.currentTime);
+        compressor.knee.setValueAtTime(18, ctx.currentTime);
+        compressor.ratio.setValueAtTime(4, ctx.currentTime);
+        compressor.attack.setValueAtTime(0.004, ctx.currentTime);
+        compressor.release.setValueAtTime(0.12, ctx.currentTime);
+        input.connect(compressor);
+        compressor.connect(masterGain);
+    } else {
+        input.connect(masterGain);
+    }
+    masterGain.connect(ctx.destination);
+    bus = { input, masterGain, lastVolume: safeVolume };
+    sfxBusByContext.set(ctx, bus);
+    return bus;
+}
+
+function syncSfxBusMasterVolume(activeContexts: ReadonlySet<AudioContext>, volume: number): void {
+    const safeVolume = Math.max(0, Math.min(1, volume));
+    for (const ctx of activeContexts) {
+        const bus = sfxBusByContext.get(ctx);
+        if (bus) {
+            bus.lastVolume = safeVolume;
+            try {
+                bus.masterGain.gain.setTargetAtTime(safeVolume, ctx.currentTime, 0.015);
+            } catch {
+                // Ignore closed context
+            }
+        }
+    }
+}
+
+interface ActiveVoice {
+    readonly id: string;
+    readonly loop: boolean;
+    readonly hasPosition: boolean;
+    readonly priority: number;
+    readonly startedAt: number;
+    currentAttenuation: number;
+    stop(fadeSec?: number): void;
+    updateSpatial?(attenuation: number, pan: number, lowpassHz: number): void;
+}
+
+interface PendingPlaySpec {
+    readonly request: Promise<Sound>;
+    loop: boolean;
+    attenuation: number;
+    pan: number;
+    lowpassHz: number;
+    hasPosition: boolean;
+    requestedAt: number;
+}
+
+interface SoundMixerState {
+    readonly activeVoices: Set<ActiveVoice>;
+    readonly loopingVoices: Map<string, ActiveVoice>;
+    readonly lastPlayedWorldById: Map<string, { at: number; attenuation: number }>;
+    readonly pendingSpecs: Map<string, PendingPlaySpec>;
+    readonly activeContexts: Set<AudioContext>;
+    readonly weaponLoopLastSeen: Map<string, number>;
+    lastListenerPos?: { x: number; y: number };
+    unsubscribeMasterVolume?: () => void;
+}
 
 const CrisisSoundState = new Component<{ disabled: boolean, ejected: boolean }>(
     'CrisisSoundState');
 const LoopingSounds = new Resource<Map<string, Sound>>('LoopingSounds');
-const LoopingSoundRefs = new Resource<Map<string, number>>('LoopingSoundRefs');
-const LoopingSoundLastActive = new Resource<Map<string, number>>('LoopingSoundLastActive');
 const LoadedSounds = new Resource<Map<string, Sound>>('LoadedSounds');
 const PendingSounds = new Resource<Map<string, Promise<Sound>>>('PendingSounds');
 const FailedSounds = new Resource<Set<string>>('FailedSounds');
+const SoundMixerResource = new Resource<SoundMixerState>('SoundMixerResource');
 export const VolumeResource = new Resource<{volume: number}>('VolumeResource');
 export interface IncomingMissileState {
     warned: Set<string>;
@@ -186,30 +301,353 @@ const IncomingProjectileQuery = new Query([
     MovementStateComponent,
     VulnerableToPD,
 ] as const);
+const LoopingBeamsQuery = new Query([
+    BeamDataComponent,
+    MovementStateComponent,
+] as const, 'LoopingBeamsAudio');
+const LoopingProjectilesQuery = new Query([
+    ProjectileDataComponent,
+    MovementStateComponent,
+] as const, 'LoopingProjectilesAudio');
 
-function playLoadedSound(sound: Sound, id: string, loop: boolean,
-    loopingSounds: Map<string, Sound>, volume: number, loopingRefs?: Map<string, number>) {
-    if (loop && loopingSounds.has(id)) {
+function extractWebAudioParts(sound: Sound): { ctx: AudioContext; buffer: AudioBuffer } | undefined {
+    const media = (sound as unknown as WebAudioSoundLike).media;
+    const buffer = media?.buffer;
+    const ctx = media?.context?.audioContext;
+    if (
+        ctx
+        && buffer
+        && typeof ctx.createBufferSource === 'function'
+        && typeof ctx.createGain === 'function'
+    ) {
+        return { ctx, buffer };
+    }
+    return undefined;
+}
+
+function enforceVoiceBudget(
+    mixer: SoundMixerState,
+    id: string,
+    incomingPriority: number,
+    loop: boolean,
+): boolean {
+    if (loop) {
+        return true;
+    }
+    let perIdCount = 0;
+    let perIdVictim: ActiveVoice | undefined;
+    let globalVictim: ActiveVoice | undefined;
+    for (const voice of mixer.activeVoices) {
+        if (voice.loop) continue;
+        if (voice.id === id) {
+            perIdCount++;
+            if (
+                !perIdVictim
+                || voice.priority < perIdVictim.priority
+                || (voice.priority === perIdVictim.priority && voice.startedAt < perIdVictim.startedAt)
+            ) {
+                perIdVictim = voice;
+            }
+        }
+        if (
+            !globalVictim
+            || voice.priority < globalVictim.priority
+            || (voice.priority === globalVictim.priority && voice.startedAt < globalVictim.startedAt)
+        ) {
+            globalVictim = voice;
+        }
+    }
+
+    if (perIdCount >= MAX_VOICES_PER_SOUND_ID) {
+        if (!perIdVictim || incomingPriority < perIdVictim.priority) {
+            return false;
+        }
+        perIdVictim.stop(0.01);
+    }
+
+    if (mixer.activeVoices.size >= MAX_CONCURRENT_VOICES) {
+        if (globalVictim === perIdVictim) {
+            globalVictim = undefined;
+            for (const voice of mixer.activeVoices) {
+                if (voice.loop) continue;
+                if (
+                    !globalVictim
+                    || voice.priority < globalVictim.priority
+                    || (voice.priority === globalVictim.priority && voice.startedAt < globalVictim.startedAt)
+                ) {
+                    globalVictim = voice;
+                }
+            }
+        }
+        if (!globalVictim || incomingPriority < globalVictim.priority) {
+            return false;
+        }
+        globalVictim.stop(0.01);
+    }
+    return true;
+}
+
+function playLoadedSound(params: {
+    sound: Sound;
+    id: string;
+    loop: boolean;
+    attenuation: number;
+    pan: number;
+    lowpassHz: number;
+    hasPosition: boolean;
+    masterVolume: number;
+    loopingSounds: Map<string, Sound>;
+    mixer: SoundMixerState;
+}): void {
+    const {
+        sound,
+        id,
+        loop,
+        attenuation,
+        pan,
+        lowpassHz,
+        hasPosition,
+        masterVolume,
+        loopingSounds,
+        mixer,
+    } = params;
+
+    if (loop) {
+        const existingLoop = mixer.loopingVoices.get(id);
+        if (existingLoop) {
+            // Only let an event-driven loop update raise (or override via placeless UI) spatial
+            // loudness so a distant NPC firing the same beam cannot momentarily duck the player's
+            // closer beam before LoopingSoundTrackerSystem steps.
+            if (!hasPosition || attenuation >= existingLoop.currentAttenuation) {
+                existingLoop.updateSpatial?.(attenuation, pan, lowpassHz);
+            }
+            return;
+        }
+        if (loopingSounds.has(id)) {
+            return;
+        }
+    }
+
+    const nowMs = Date.now();
+    if (!loop && hasPosition) {
+        const prev = mixer.lastPlayedWorldById.get(id);
+        if (
+            prev
+            && nowMs >= prev.at
+            && (nowMs - prev.at) < SOUND_DEDUPE_WINDOW_MS
+            && attenuation < prev.attenuation * 1.35
+        ) {
+            return;
+        }
+    }
+
+    const webAudio = extractWebAudioParts(sound);
+    if (webAudio) {
+        const { ctx } = webAudio;
+        if (ctx.state === 'closed') {
+            return;
+        }
+        if (ctx.state !== 'running') {
+            // Never allocate/start Web Audio nodes on a suspended context: their clock is frozen,
+            // so onended never fires and every queued voice would blast simultaneously on resume.
+            void ctx.resume().catch(() => undefined);
+            return;
+        }
+    }
+
+    const priority = hasPosition ? attenuation : 2.0;
+    if (!enforceVoiceBudget(mixer, id, priority, loop)) {
         return;
     }
 
-    sound.volume = volume;
+    const markWorldPlayed = () => {
+        if (!loop && hasPosition) {
+            mixer.lastPlayedWorldById.set(id, { at: nowMs, attenuation });
+        }
+    };
+
+    if (webAudio) {
+        const { ctx, buffer } = webAudio;
+        let source: AudioBufferSourceNode | undefined;
+        let filterNode: BiquadFilterNode | undefined;
+        let pannerNode: StereoPannerNode | undefined;
+        let gainNode: GainNode | undefined;
+        let voice: ActiveVoice | undefined;
+
+        const cleanup = () => {
+            if (voice) {
+                mixer.activeVoices.delete(voice);
+                if (mixer.loopingVoices.get(id) === voice) {
+                    mixer.loopingVoices.delete(id);
+                }
+            }
+            if (loopingSounds.get(id) === sound) {
+                loopingSounds.delete(id);
+            }
+            try {
+                source?.disconnect();
+                filterNode?.disconnect();
+                pannerNode?.disconnect();
+                gainNode?.disconnect();
+            } catch {
+                // Already disconnected
+            }
+        };
+
+        try {
+            mixer.activeContexts.add(ctx);
+            const bus = getOrCreateSfxBus(ctx, masterVolume);
+            source = ctx.createBufferSource();
+            source.buffer = buffer;
+            source.loop = loop;
+            if (!loop && hasPosition) {
+                source.playbackRate.value = 0.96 + Math.random() * 0.08;
+            }
+
+            gainNode = ctx.createGain();
+            const nowAudio = ctx.currentTime;
+            const safeAtten = Math.max(0, Math.min(1, attenuation));
+            if (loop) {
+                gainNode.gain.setValueAtTime(0.0001, nowAudio);
+                gainNode.gain.linearRampToValueAtTime(safeAtten, nowAudio + 0.008);
+            } else {
+                gainNode.gain.setValueAtTime(safeAtten, nowAudio);
+            }
+
+            let head: AudioNode = source;
+            if ((loop || lowpassHz < SOUND_LOWPASS_MAX_HZ - 100) && typeof ctx.createBiquadFilter === 'function') {
+                filterNode = ctx.createBiquadFilter();
+                filterNode.type = 'lowpass';
+                filterNode.frequency.setValueAtTime(lowpassHz, nowAudio);
+                filterNode.Q.setValueAtTime(0.7, nowAudio);
+                head.connect(filterNode);
+                head = filterNode;
+            }
+
+            if ((loop || Math.abs(pan) > 0.01) && typeof ctx.createStereoPanner === 'function') {
+                pannerNode = ctx.createStereoPanner();
+                pannerNode.pan.setValueAtTime(pan, nowAudio);
+                head.connect(pannerNode);
+                head = pannerNode;
+            }
+
+            head.connect(gainNode);
+            gainNode.connect(bus.input);
+
+            const activeSource = source;
+            const activeGain = gainNode;
+            const activePanner = pannerNode;
+            const activeFilter = filterNode;
+            let stopped = false;
+
+            const createdVoice: ActiveVoice = {
+                id,
+                loop,
+                hasPosition,
+                priority,
+                startedAt: nowMs,
+                currentAttenuation: safeAtten,
+                stop(fadeSec = VOICE_FADE_OUT_S) {
+                    if (stopped) return;
+                    stopped = true;
+                    mixer.activeVoices.delete(createdVoice);
+                    if (mixer.loopingVoices.get(id) === createdVoice) {
+                        mixer.loopingVoices.delete(id);
+                    }
+                    if (loopingSounds.get(id) === sound) {
+                        loopingSounds.delete(id);
+                    }
+                    try {
+                        const t = ctx.currentTime;
+                        activeGain.gain.cancelScheduledValues(t);
+                        activeGain.gain.setTargetAtTime(0, t, Math.max(0.002, fadeSec / 3));
+                        activeSource.stop(t + Math.max(0.005, fadeSec));
+                    } catch {
+                        cleanup();
+                    }
+                },
+                updateSpatial(nextAtten: number, nextPan: number, nextLowpassHz: number) {
+                    if (stopped) return;
+                    const clampedAtten = Math.max(0, Math.min(1, nextAtten));
+                    createdVoice.currentAttenuation = clampedAtten;
+                    try {
+                        const t = ctx.currentTime;
+                        activeGain.gain.setTargetAtTime(
+                            clampedAtten,
+                            t,
+                            LOOP_SMOOTH_TIME_CONSTANT_S,
+                        );
+                        activePanner?.pan.setTargetAtTime(nextPan, t, LOOP_SMOOTH_TIME_CONSTANT_S);
+                        activeFilter?.frequency.setTargetAtTime(nextLowpassHz, t, LOOP_SMOOTH_TIME_CONSTANT_S);
+                    } catch {
+                        // Ignore closed context
+                    }
+                },
+            };
+            voice = createdVoice;
+            activeSource.onended = cleanup;
+            mixer.activeVoices.add(createdVoice);
+            if (loop) {
+                mixer.loopingVoices.set(id, createdVoice);
+                loopingSounds.set(id, sound);
+            }
+            activeSource.start(nowAudio);
+            markWorldPlayed();
+        } catch (error) {
+            cleanup();
+            console.warn(`Unable to play sound ${id}`, error);
+        }
+        return;
+    }
+
+    const volume = masterVolume * attenuation;
+    if (!(sound as unknown as WebAudioSoundLike).media) {
+        sound.volume = volume;
+    }
     if (loop) {
         loopingSounds.set(id, sound);
     }
 
+    let completed = false;
+    const fallbackVoice: ActiveVoice = {
+        id,
+        loop,
+        hasPosition,
+        priority,
+        startedAt: nowMs,
+        currentAttenuation: attenuation,
+        stop() {
+            try {
+                sound.stop?.();
+            } catch {
+                // Mock sound may omit stop
+            }
+            complete();
+        },
+    };
     const complete = () => {
-        loopingRefs?.delete(id);
+        if (completed) return;
+        completed = true;
+        mixer.activeVoices.delete(fallbackVoice);
+        if (mixer.loopingVoices.get(id) === fallbackVoice) {
+            mixer.loopingVoices.delete(id);
+        }
         if (loopingSounds.get(id) === sound) {
             loopingSounds.delete(id);
         }
     };
 
     try {
+        mixer.activeVoices.add(fallbackVoice);
+        if (loop) {
+            mixer.loopingVoices.set(id, fallbackVoice);
+        }
         const playback = sound.play({
             loop,
+            volume,
             complete,
         });
+        markWorldPlayed();
         if (playback instanceof Promise) {
             void playback.catch(error => {
                 complete();
@@ -222,89 +660,171 @@ function playLoadedSound(sound: Sound, id: string, loop: boolean,
     }
 }
 
+function stopSoundById(
+    id: string | undefined,
+    loopingSounds: Map<string, Sound>,
+    loadedSounds: Map<string, Sound>,
+    pendingSounds: Map<string, Promise<Sound>>,
+    mixer: SoundMixerState,
+): void {
+    if (id) {
+        pendingSounds.delete(id);
+        mixer.pendingSpecs.delete(id);
+        mixer.weaponLoopLastSeen.delete(id);
+        const loopVoice = mixer.loopingVoices.get(id);
+        if (loopVoice) {
+            loopVoice.stop();
+        }
+        for (const voice of [...mixer.activeVoices]) {
+            if (voice.id === id) {
+                voice.stop();
+            }
+        }
+        if (!loopVoice) {
+            loadedSounds.get(id)?.stop?.();
+            loopingSounds.get(id)?.stop?.();
+        }
+        loopingSounds.delete(id);
+    } else {
+        pendingSounds.clear();
+        mixer.pendingSpecs.clear();
+        mixer.weaponLoopLastSeen.clear();
+        for (const voice of [...mixer.activeVoices]) {
+            voice.stop();
+        }
+        for (const sound of loopingSounds.values()) {
+            sound.stop?.();
+        }
+        loopingSounds.clear();
+        mixer.loopingVoices.clear();
+    }
+}
+
 const SoundSystem = new System({
     name: 'SoundSystem',
     events: [SoundEvent],
     args: [SoundEvent, GameDataResource, LoopingSounds, LoadedSounds,
         PendingSounds, FailedSounds, VolumeResource, PlayerMovementQuery,
-        SingletonComponent, LoopingSoundRefs, LoopingSoundLastActive] as const,
+        SingletonComponent, SoundMixerResource, GetWorld] as const,
     step({ id, loop = false, stop = false, position }, gameData, loopingSounds, loadedSounds,
-        pendingSounds, failedSounds, {volume: masterVolume}, players, _singleton, loopingRefs, loopingLastActive) {
+        pendingSounds, failedSounds, volumeResource, players, _singleton, mixer, world) {
         if (stop) {
-            // A stop that lands while the sound is still downloading must
-            // also cancel that pending playback.
-            if (id) {
-                pendingSounds.delete(id);
-                loopingLastActive.delete(id);
-            } else {
-                pendingSounds.clear();
-                loopingLastActive.clear();
-            }
-            if (id) {
-                loopingRefs.delete(id);
-                loadedSounds.get(id)?.stop();
-                loopingSounds.get(id)?.stop();
-                loopingSounds.delete(id);
-            } else {
-                for (const sound of loopingSounds.values()) {
-                    sound.stop();
-                }
-                loopingSounds.clear();
-                loopingRefs.clear();
-            }
+            stopSoundById(id, loopingSounds, loadedSounds, pendingSounds, mixer);
             return;
         }
         if (failedSounds.has(id)) {
             return;
         }
-        if (loop) {
-            loopingLastActive.set(id, Date.now());
-            loopingRefs.set(id, (loopingRefs.get(id) ?? 0) + 1);
-            if (loopingSounds.has(id)) {
+
+        const liveListener = players[0]?.[2].position;
+        if (liveListener) {
+            mixer.lastListenerPos = { x: liveListener.x, y: liveListener.y };
+        }
+        const listener = liveListener ?? mixer.lastListenerPos;
+        const hasPosition = position !== undefined;
+
+        if (hasPosition && isSpaceportOpen(world)) {
+            return;
+        }
+
+        let attenuation = 1;
+        let pan = 0;
+        let lowpassHz = SOUND_LOWPASS_MAX_HZ;
+        if (hasPosition && listener) {
+            const dist = soundDistance(position, listener);
+            attenuation = distanceAttenuation(dist);
+            if (attenuation < SOUND_MIN_AUDIBLE_ATTENUATION) {
                 return;
             }
+            pan = worldSoundPan(position, listener, 1400, SOUND_MAX_STEREO_PAN);
+            lowpassHz = worldSoundLowpassHz(dist);
         }
 
-        const attenuation = worldSoundVolume(
-            1, position, players[0]?.[2].position);
-        const volume = masterVolume * attenuation;
-        if (volume <= 0) {
-            // Too far away to hear, so do not even fetch the sound.
+        const masterVolume = volumeResource.volume;
+        if (masterVolume <= 0) {
             return;
         }
 
-        const maybeSound = (gameData as GameData).data.Sound.getCached(id);
-        if (maybeSound) {
-            loadedSounds.set(id, maybeSound);
-            playLoadedSound(maybeSound, id, loop, loopingSounds, volume, loopingRefs);
+        const cachedSound = loadedSounds.get(id) ?? (gameData as GameData).data.Sound.getCached(id);
+        if (cachedSound) {
+            loadedSounds.set(id, cachedSound);
+            playLoadedSound({
+                sound: cachedSound,
+                id,
+                loop,
+                attenuation,
+                pan,
+                lowpassHz,
+                hasPosition,
+                masterVolume,
+                loopingSounds,
+                mixer,
+            });
             return;
         }
 
-        let pending = pendingSounds.get(id);
-        if (!pending) {
-            pending = (gameData as GameData).data.Sound.get(id);
-            pendingSounds.set(id, pending);
+        const existingSpec = mixer.pendingSpecs.get(id);
+        if (existingSpec) {
+            existingSpec.loop = existingSpec.loop || loop;
+            if (attenuation >= existingSpec.attenuation || !hasPosition) {
+                existingSpec.attenuation = attenuation;
+                existingSpec.pan = pan;
+                existingSpec.lowpassHz = lowpassHz;
+                existingSpec.hasPosition = existingSpec.hasPosition && hasPosition;
+            }
+            existingSpec.requestedAt = Date.now();
+            return;
         }
 
-        const request = pending;
-        void pending.then(sound => {
+        const request = (gameData as GameData).data.Sound.get(id);
+        pendingSounds.set(id, request);
+        const spec: PendingPlaySpec = {
+            request,
+            loop,
+            attenuation,
+            pan,
+            lowpassHz,
+            hasPosition,
+            requestedAt: Date.now(),
+        };
+        mixer.pendingSpecs.set(id, spec);
+
+        void request.then(sound => {
             if (!sound) {
                 failedSounds.add(id);
                 return;
             }
-            if (pendingSounds.get(id) !== request) {
-                // Stopped (or superseded) before it finished loading.
+            loadedSounds.set(id, sound);
+            if (pendingSounds.get(id) !== request || mixer.pendingSpecs.get(id) !== spec) {
                 return;
             }
-            loadedSounds.set(id, sound);
-            playLoadedSound(sound, id, loop, loopingSounds,
-                getMasterVolume() * attenuation, loopingRefs);
-        }).catch(error => {
+            if (!spec.loop && Date.now() - spec.requestedAt > SOUND_COLD_LOAD_MAX_AGE_MS) {
+                return;
+            }
+            const currentMasterVolume = world.resources.get(VolumeResource)?.volume ?? volumeResource.volume;
+            if (currentMasterVolume <= 0 || (spec.hasPosition && isSpaceportOpen(world))) {
+                return;
+            }
+            playLoadedSound({
+                sound,
+                id,
+                loop: spec.loop,
+                attenuation: spec.attenuation,
+                pan: spec.pan,
+                lowpassHz: spec.lowpassHz,
+                hasPosition: spec.hasPosition,
+                masterVolume: currentMasterVolume,
+                loopingSounds,
+                mixer,
+            });
+        }).catch(() => {
             failedSounds.add(id);
-            // Missing or empty sound files fail silently without polluting console
         }).finally(() => {
             if (pendingSounds.get(id) === request) {
                 pendingSounds.delete(id);
+            }
+            if (mixer.pendingSpecs.get(id) === spec) {
+                mixer.pendingSpecs.delete(id);
             }
         });
     }
@@ -685,9 +1205,9 @@ export const StellarSoundSystem = new System({
 const VolumeControlSystem = new System({
     name: 'VolumeControlSystem',
     events: [EcsControlEvent],
-    args: [EcsControlEvent, LoadedSounds, VolumeResource,
+    args: [EcsControlEvent, VolumeResource, SoundMixerResource,
         SingletonComponent] as const,
-    step(events, loadedSounds, volume) {
+    step(events, volume, mixer) {
         let delta = 0;
         for (const event of events) {
             if (event.state === false) {
@@ -705,72 +1225,163 @@ const VolumeControlSystem = new System({
         }
 
         volume.volume = setMasterVolume(volume.volume + delta);
-        for (const sound of loadedSounds.values()) {
-            sound.volume = volume.volume;
-        }
+        syncSfxBusMasterVolume(mixer.activeContexts, volume.volume);
     }
 });
 
 export function stopHyperjumpSounds(world?: { resources: { get: (res: any) => any } }): void {
     const loaded = world?.resources?.get(LoadedSounds);
     const looping = world?.resources?.get(LoopingSounds);
+    const pending = world?.resources?.get(PendingSounds);
+    const mixer = world?.resources?.get(SoundMixerResource) as SoundMixerState | undefined;
     for (const id of ['nova:128', 'nova:130']) {
-        loaded?.get(id)?.stop();
-        looping?.get(id)?.stop();
-        looping?.delete(id);
+        if (mixer && loaded && looping && pending) {
+            stopSoundById(id, looping, loaded, pending, mixer);
+        } else {
+            loaded?.get(id)?.stop?.();
+            looping?.get(id)?.stop?.();
+            looping?.delete(id);
+        }
     }
 }
 
-/**
- * Per-frame safety audit for looping weapon sounds: if a sound in `LoopingSounds`
- * has no live beam or projectile entity in `Entities` using it for > 160ms,
- * automatically stop it so no point-defense turret, beam, or chaingun sound
- * can ever get stuck looping.
- */
-const LoopingSoundAuditSystem = new System({
-    name: 'LoopingSoundAuditSystem',
+const nearestLoopPosScratch = new Map<string, { dist: number; x: number; y: number }>();
+
+const LoopingSoundTrackerSystem = new System({
+    name: 'LoopingSoundTrackerSystem',
     args: [
         SingletonComponent,
-        Entities,
+        LoopingBeamsQuery,
+        LoopingProjectilesQuery,
+        PlayerMovementQuery,
+        GameDataResource,
         LoopingSounds,
         LoadedSounds,
-        LoopingSoundRefs,
-        LoopingSoundLastActive,
         PendingSounds,
+        FailedSounds,
+        VolumeResource,
+        SoundMixerResource,
+        GetWorld,
     ] as const,
-    step(_singleton, entities, loopingSounds, loadedSounds, loopingRefs, loopingLastActive, pendingSounds) {
-        if (loopingSounds.size === 0 && loopingRefs.size === 0) {
+    step(
+        _singleton,
+        beams,
+        projectiles,
+        players,
+        gameData,
+        loopingSounds,
+        loadedSounds,
+        pendingSounds,
+        failedSounds,
+        volumeResource,
+        mixer,
+        world,
+    ) {
+        const liveListener = players[0]?.[2].position;
+        if (liveListener) {
+            mixer.lastListenerPos = { x: liveListener.x, y: liveListener.y };
+        }
+        const listener = liveListener ?? mixer.lastListenerPos;
+        if (
+            beams.length === 0
+            && projectiles.length === 0
+            && mixer.weaponLoopLastSeen.size === 0
+            && mixer.loopingVoices.size === 0
+        ) {
             return;
         }
-        const now = Date.now();
-        const activeLoopIds = new Set<string>();
-        for (const entity of entities.values()) {
-            const beamData = entity.components.get(BeamDataComponent);
-            if (beamData?.loopSound && beamData.sound) {
-                activeLoopIds.add(beamData.sound);
-            }
-            const projData = entity.components.get(ProjectileDataComponent);
-            if (projData?.loopSound && projData.sound) {
-                activeLoopIds.add(projData.sound);
+
+        const spaceportOpen = isSpaceportOpen(world);
+        if (spaceportOpen) {
+            for (const voice of [...mixer.loopingVoices.values()]) {
+                if (voice.hasPosition) {
+                    voice.stop();
+                }
             }
         }
-        const trackedIds = new Set<string>([
-            ...loopingSounds.keys(),
-            ...loopingRefs.keys(),
-        ]);
-        for (const id of trackedIds) {
-            if (activeLoopIds.has(id)) {
-                loopingLastActive.set(id, now);
+        const now = Date.now();
+        nearestLoopPosScratch.clear();
+
+        const considerEmitter = (soundId: string | undefined, loopSound: boolean | undefined, pos: { x: number; y: number }) => {
+            if (!soundId || !loopSound) return;
+            const dist = listener ? soundDistance(pos, listener) : 0;
+            const prev = nearestLoopPosScratch.get(soundId);
+            if (!prev || dist < prev.dist) {
+                nearestLoopPosScratch.set(soundId, { dist, x: pos.x, y: pos.y });
+            }
+        };
+
+        for (let i = 0; i < beams.length; i++) {
+            const [bData, mov] = beams[i]!;
+            considerEmitter(bData.sound, bData.loopSound, mov.position);
+        }
+        for (let i = 0; i < projectiles.length; i++) {
+            const [pData, mov] = projectiles[i]!;
+            considerEmitter(pData.sound, pData.loopSound, mov.position);
+        }
+
+        for (const [soundId, nearest] of nearestLoopPosScratch) {
+            mixer.weaponLoopLastSeen.set(soundId, now);
+            const attenuation = spaceportOpen ? 0 : distanceAttenuation(nearest.dist);
+            const existing = mixer.loopingVoices.get(soundId);
+            if (attenuation < SOUND_MIN_AUDIBLE_ATTENUATION || volumeResource.volume <= 0) {
+                if (existing) {
+                    existing.stop();
+                }
                 continue;
             }
-            const lastActive = loopingLastActive.get(id) ?? 0;
-            if (now - lastActive > 160) {
-                loopingRefs.delete(id);
-                loopingLastActive.delete(id);
-                pendingSounds.delete(id);
-                loadedSounds.get(id)?.stop();
-                loopingSounds.get(id)?.stop();
-                loopingSounds.delete(id);
+            const pan = listener
+                ? worldSoundPan(nearest, listener, 1400, SOUND_MAX_STEREO_PAN)
+                : 0;
+            const lowpassHz = worldSoundLowpassHz(nearest.dist);
+            if (existing) {
+                existing.updateSpatial?.(attenuation, pan, lowpassHz);
+            } else if (!failedSounds.has(soundId)) {
+                const cached = loadedSounds.get(soundId) ?? (gameData as GameData).data.Sound.getCached(soundId);
+                if (cached) {
+                    loadedSounds.set(soundId, cached);
+                    playLoadedSound({
+                        sound: cached,
+                        id: soundId,
+                        loop: true,
+                        attenuation,
+                        pan,
+                        lowpassHz,
+                        hasPosition: true,
+                        masterVolume: volumeResource.volume,
+                        loopingSounds,
+                        mixer,
+                    });
+                } else if (
+                    !pendingSounds.has(soundId)
+                    && typeof (gameData as GameData).data.Sound.get === 'function'
+                ) {
+                    // Weapon spawned outside audible range and moved closer before its loop asset was cached.
+                    const request = (gameData as GameData).data.Sound.get(soundId);
+                    pendingSounds.set(soundId, request);
+                    void request.then(sound => {
+                        if (!sound) {
+                            failedSounds.add(soundId);
+                            return;
+                        }
+                        loadedSounds.set(soundId, sound);
+                    }).catch(() => {
+                        failedSounds.add(soundId);
+                    }).finally(() => {
+                        if (pendingSounds.get(soundId) === request) {
+                            pendingSounds.delete(soundId);
+                        }
+                    });
+                }
+            }
+        }
+
+        for (const [soundId, lastSeen] of [...mixer.weaponLoopLastSeen]) {
+            if (nearestLoopPosScratch.has(soundId)) {
+                continue;
+            }
+            if (now - lastSeen > 120) {
+                stopSoundById(soundId, loopingSounds, loadedSounds, pendingSounds, mixer);
             }
         }
     },
@@ -778,14 +1389,36 @@ const LoopingSoundAuditSystem = new System({
 
 export const SoundPlugin: Plugin = {
     name: 'SoundPlugin',
-    build(world) {
+    build(world: World) {
+        const volumeResource = { volume: getMasterVolume() };
+        const mixer: SoundMixerState = {
+            activeVoices: new Set(),
+            loopingVoices: new Map(),
+            lastPlayedWorldById: new Map(),
+            pendingSpecs: new Map(),
+            activeContexts: new Set(),
+            weaponLoopLastSeen: new Map(),
+        };
+        const loadedSounds = new Map<string, Sound>();
+        mixer.unsubscribeMasterVolume = onMasterVolumeChange(nextVol => {
+            const currentVol = world.resources.get(VolumeResource);
+            if (currentVol) {
+                currentVol.volume = nextVol;
+            }
+            syncSfxBusMasterVolume(mixer.activeContexts, nextVol);
+            for (const sound of loadedSounds.values()) {
+                if (!(sound as unknown as WebAudioSoundLike).media) {
+                    sound.volume = nextVol;
+                }
+            }
+        });
+
         world.resources.set(LoopingSounds, new Map());
-        world.resources.set(LoopingSoundRefs, new Map());
-        world.resources.set(LoopingSoundLastActive, new Map());
-        world.resources.set(LoadedSounds, new Map());
+        world.resources.set(LoadedSounds, loadedSounds);
         world.resources.set(PendingSounds, new Map());
         world.resources.set(FailedSounds, new Set());
-        world.resources.set(VolumeResource, {volume: getMasterVolume()});
+        world.resources.set(VolumeResource, volumeResource);
+        world.resources.set(SoundMixerResource, mixer);
         world.resources.set(IncomingMissileStateResource, createIncomingMissileState());
         world.resources.set(TargetedByStateResource, {
             targeters: new Set<string>(),
@@ -798,7 +1431,7 @@ export const SoundPlugin: Plugin = {
             playerWasPresent: false,
         });
         world.addSystem(SoundSystem);
-        world.addSystem(LoopingSoundAuditSystem);
+        world.addSystem(LoopingSoundTrackerSystem);
         world.addSystem(VolumeControlSystem);
         world.addSystem(TargetSelectionSoundSystem);
         world.addSystem(IncomingMissileWarningSystem);
@@ -811,15 +1444,21 @@ export const SoundPlugin: Plugin = {
         world.addSystem(LandingSoundResultSystem);
         world.addSystem(StellarSoundSystem);
     },
-    remove(world) {
+    remove(world: World) {
+        const mixer = world.resources.get(SoundMixerResource);
         const loopingSounds = world.resources.get(LoopingSounds);
-        if (loopingSounds) {
+        const loadedSounds = world.resources.get(LoadedSounds);
+        const pendingSounds = world.resources.get(PendingSounds);
+        if (mixer && loopingSounds && loadedSounds && pendingSounds) {
+            stopSoundById(undefined, loopingSounds, loadedSounds, pendingSounds, mixer);
+            mixer.unsubscribeMasterVolume?.();
+        } else if (loopingSounds) {
             for (const sound of loopingSounds.values()) {
-                sound.stop();
+                sound.stop?.();
             }
         }
         world.removeSystem(SoundSystem);
-        world.removeSystem(LoopingSoundAuditSystem);
+        world.removeSystem(LoopingSoundTrackerSystem);
         world.removeSystem(VolumeControlSystem);
         world.removeSystem(TargetSelectionSoundSystem);
         world.removeSystem(IncomingMissileWarningSystem);
@@ -831,6 +1470,7 @@ export const SoundPlugin: Plugin = {
         world.removeSystem(LandingSoundRequestSystem);
         world.removeSystem(LandingSoundResultSystem);
         world.removeSystem(StellarSoundSystem);
+        world.resources.delete(SoundMixerResource);
         world.resources.delete(VolumeResource);
         world.resources.delete(StellarSoundStateResource);
         world.resources.delete(IncomingMissileStateResource);
@@ -839,7 +1479,5 @@ export const SoundPlugin: Plugin = {
         world.resources.delete(PendingSounds);
         world.resources.delete(LoadedSounds);
         world.resources.delete(LoopingSounds);
-        world.resources.delete(LoopingSoundRefs);
-        world.resources.delete(LoopingSoundLastActive);
     }
 }

@@ -2,6 +2,7 @@ import { PlanetData } from 'novadatainterface/PlanetData';
 import * as PIXI from 'pixi.js';
 import { Observable, Subscription } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
+import { getMasterVolume } from '../display/music';
 import { combatShopTransaction } from '../nova_plugin/combat_resources';
 import { Bits64 } from '../nova_plugin/contribute';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
@@ -145,7 +146,7 @@ export abstract class ShopMenuBase<
 
     protected playUiSound(id: string): void {
         void this.gameData.data.Sound?.get(id).then(sound => {
-            sound.play({ volume: 0.8 });
+            sound.play({ volume: getMasterVolume() });
         }).catch(() => {});
     }
 

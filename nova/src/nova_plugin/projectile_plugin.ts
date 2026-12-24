@@ -841,11 +841,15 @@ const ProjectileDeletedSoundCleanupSystem = new System({
         if (!projectileData.sound || !projectileData.loopSound) {
             return;
         }
-        const otherActive = [...entities.entries()].some(([id, e]) => {
-            if (id === uuid) return false;
+        let otherActive = false;
+        for (const [id, e] of entities) {
+            if (id === uuid) continue;
             const pData = e.components.get(ProjectileDataComponent);
-            return pData && pData.loopSound && pData.sound === projectileData.sound;
-        });
+            if (pData && pData.loopSound && pData.sound === projectileData.sound) {
+                otherActive = true;
+                break;
+            }
+        }
         if (!otherActive) {
             SoundEvent.emit(emit, {
                 id: projectileData.sound,

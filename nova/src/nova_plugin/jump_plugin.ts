@@ -978,8 +978,10 @@ export const CancelJumpOnDamageSystem = new System({
                     getOrCreateConquestBotBrain(entity).jumpRetryAfter = (time?.time ?? 0) + 2_500;
                 }
                 emit(JumpRefusedEvent, { reason: 'damage' as const });
-                emit(SoundEvent, { id: 'nova:128', stop: true });
-                emit(SoundEvent, { id: 'nova:130', stop: true });
+                if (entity.components.has(PlayerShipSelector)) {
+                    emit(SoundEvent, { id: 'nova:128', stop: true });
+                    emit(SoundEvent, { id: 'nova:130', stop: true });
+                }
                 return;
             case 'arriving':
                 return;

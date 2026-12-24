@@ -893,8 +893,30 @@ describe('CancelJumpOnDamageSystem', () => {
         expect(movement.accelerating).toBe(0);
         expect(movement.turnTo).toBeNull();
 
-        // Sound stops emitted
+        // NPC jump cancellation must NOT silence the player's hyperjump audio
+        expect(stoppedSounds).toEqual([]);
+
+        // Player ship cancelling its own departing jump DOES stop hyperjump audio
+        const playerShip = new Entity('player-ship')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, {
+                ...movement,
+                velocity: new Vector(700, 0),
+                targetSpeed: 700,
+            })
+            .addComponent(MovementPhysicsComponent, physics)
+            .addComponent(JumpStateComponent, {
+                from: 'nova:1',
+                to: 'nova:2',
+                phase: 'departing',
+                phaseStartedAt: 1900,
+                transitionAt: 2500,
+                requiresAdjacency: true,
+            });
+        world.entities.set('player-ship', playerShip);
+        world.emitNow(AppliedDamageEvent, { shield: 15, armor: 0, damager: 'attacker' }, ['player-ship']);
         expect(stoppedSounds).toContain('nova:128');
+        expect(stoppedSounds).toContain('nova:130');
     });
 
     it('holds player departure until reaching system departure boundary or minimum departure duration', async () => {

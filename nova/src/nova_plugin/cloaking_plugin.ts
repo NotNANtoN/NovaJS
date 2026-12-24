@@ -6,6 +6,7 @@ import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import { replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
+import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { System } from 'nova_ecs/system';
 import { ControlStateEvent } from './control_state_event';
@@ -145,7 +146,8 @@ export const CloakEnergyDrainSystem = new System({
             cloakState.cloaked = false;
             cloakState.transitionStartedAt = time.time;
             entity.components.set(CloakStateComponent, cloakState);
-            emit(SoundEvent, { id: 'nova:380' }); // Cloak Off
+            const pos = entity.components.get(MovementStateComponent)?.position;
+            SoundEvent.emit(emit, { id: 'nova:380', ...(pos ? { position: pos } : {}) }); // Cloak Off
             return;
         }
 
@@ -157,7 +159,8 @@ export const CloakEnergyDrainSystem = new System({
             cloakState.cloaked = false;
             cloakState.transitionStartedAt = time.time;
             entity.components.set(CloakStateComponent, cloakState);
-            emit(SoundEvent, { id: 'nova:380' }); // Cloak Off
+            const pos = entity.components.get(MovementStateComponent)?.position;
+            SoundEvent.emit(emit, { id: 'nova:380', ...(pos ? { position: pos } : {}) }); // Cloak Off
         }
     },
 });
@@ -189,7 +192,8 @@ export const DecloakOnFireSystem = new System({
             cloakState.cloaked = false;
             cloakState.transitionStartedAt = time.time;
             entity.components.set(CloakStateComponent, cloakState);
-            emit(SoundEvent, { id: 'nova:380' }); // Cloak Off
+            const pos = entity.components.get(MovementStateComponent)?.position;
+            SoundEvent.emit(emit, { id: 'nova:380', ...(pos ? { position: pos } : {}) }); // Cloak Off
         }
     },
 });

@@ -21,8 +21,14 @@ import {
     TargetSelectionSoundSystem,
     TARGETED_SAME_SHIP_COOLDOWN_MS,
     TARGETED_WARNING_COOLDOWN_MS,
+    MAX_CONCURRENT_VOICES,
+    MAX_VOICES_PER_SOUND_ID,
+    SOUND_COLD_LOAD_MAX_AGE_MS,
+    SOUND_DEDUPE_WINDOW_MS,
     newTargeters,
 } from './sound_plugin';
+import { BeamDataComponent } from '../nova_plugin/beam_plugin';
+import { getMasterVolume, setMasterVolume } from './music';
 import {
     INCOMING_MISSILE_SOUND_ID,
     SoundEvent,
@@ -33,11 +39,18 @@ import {
 } from '../nova_plugin/sound_event';
 import {
     distanceAttenuation,
+    SOUND_LOWPASS_MAX_HZ,
+    SOUND_LOWPASS_MIN_HZ,
+    SOUND_MAX_STEREO_PAN,
     soundDistance,
+    worldSoundLowpassHz,
+    worldSoundPan,
     worldSoundVolume,
 } from './sound_attenuation';
-import { getDefaultProjectileWeaponData } from
-    'novadatainterface/WeaponData';
+import {
+    getDefaultBeamWeaponData,
+    getDefaultProjectileWeaponData,
+} from 'novadatainterface/WeaponData';
 
 function soundCollector() {
     const sounds: string[] = [];
@@ -441,5 +454,537 @@ describe('targeted warning', () => {
         pirateA.components.get(TargetComponent)!.target = 'me';
         world.step();
         expect(sounds.filter(id => id === TARGETED_WARNING_SOUND_ID).length).toBe(3);
+    });
+});
+
+interface MockParam {
+    value: number;
+    setValueAtTime: jasmine.Spy;
+    linearRampToValueAtTime: jasmine.Spy;
+    setTargetAtTime: jasmine.Spy;
+    cancelScheduledValues: jasmine.Spy;
+}
+
+function makeMockParam(initial = 0): MockParam {
+    const param: MockParam = {
+        value: initial,
+        setValueAtTime: jasmine.createSpy('setValueAtTime').and.callFake((v: number) => {
+            param.value = v;
+        }),
+        linearRampToValueAtTime: jasmine.createSpy('linearRampToValueAtTime').and.callFake((v: number) => {
+            param.value = v;
+        }),
+        setTargetAtTime: jasmine.createSpy('setTargetAtTime').and.callFake((v: number) => {
+            param.value = v;
+        }),
+        cancelScheduledValues: jasmine.createSpy('cancelScheduledValues'),
+    };
+    return param;
+}
+
+function createMockAudioContext() {
+    const sources: Array<{
+        buffer: unknown;
+        loop: boolean;
+        playbackRate: { value: number };
+        onended: (() => void) | null;
+        start: jasmine.Spy;
+        stop: jasmine.Spy;
+        connect: jasmine.Spy;
+        disconnect: jasmine.Spy;
+    }> = [];
+    const gains: Array<{ gain: MockParam; connect: jasmine.Spy; disconnect: jasmine.Spy }> = [];
+    const panners: Array<{ pan: MockParam; connect: jasmine.Spy; disconnect: jasmine.Spy }> = [];
+    const filters: Array<{ type: string; frequency: MockParam; Q: MockParam; connect: jasmine.Spy; disconnect: jasmine.Spy }> = [];
+    const compressors: Array<{
+        threshold: MockParam;
+        knee: MockParam;
+        ratio: MockParam;
+        attack: MockParam;
+        release: MockParam;
+        connect: jasmine.Spy;
+    }> = [];
+
+    const ctx = {
+        state: 'running' as 'running' | 'suspended' | 'closed',
+        currentTime: 10,
+        destination: { kind: 'destination' },
+        resume: jasmine.createSpy('resume').and.resolveTo(),
+        createBufferSource() {
+            const node = {
+                buffer: null as unknown,
+                loop: false,
+                playbackRate: { value: 1 },
+                onended: null as (() => void) | null,
+                start: jasmine.createSpy('start'),
+                stop: jasmine.createSpy('stop').and.callFake(() => {
+                    node.onended?.();
+                }),
+                connect: jasmine.createSpy('connect'),
+                disconnect: jasmine.createSpy('disconnect'),
+            };
+            sources.push(node);
+            return node;
+        },
+        createGain() {
+            const node = {
+                gain: makeMockParam(1),
+                connect: jasmine.createSpy('connect'),
+                disconnect: jasmine.createSpy('disconnect'),
+            };
+            gains.push(node);
+            return node;
+        },
+        createStereoPanner() {
+            const node = {
+                pan: makeMockParam(0),
+                connect: jasmine.createSpy('connect'),
+                disconnect: jasmine.createSpy('disconnect'),
+            };
+            panners.push(node);
+            return node;
+        },
+        createBiquadFilter() {
+            const node = {
+                type: 'lowpass',
+                frequency: makeMockParam(SOUND_LOWPASS_MAX_HZ),
+                Q: makeMockParam(1),
+                connect: jasmine.createSpy('connect'),
+                disconnect: jasmine.createSpy('disconnect'),
+            };
+            filters.push(node);
+            return node;
+        },
+        createDynamicsCompressor() {
+            const node = {
+                threshold: makeMockParam(0),
+                knee: makeMockParam(0),
+                ratio: makeMockParam(1),
+                attack: makeMockParam(0),
+                release: makeMockParam(0),
+                connect: jasmine.createSpy('connect'),
+            };
+            compressors.push(node);
+            return node;
+        },
+    };
+    return { ctx, sources, gains, panners, filters, compressors };
+}
+
+function makeMockWebAudioSound(ctx: unknown, id: string) {
+    return {
+        volume: 1,
+        play: jasmine.createSpy(`fallback-play-${id}`),
+        stop: jasmine.createSpy(`fallback-stop-${id}`),
+        media: {
+            buffer: { id },
+            context: { audioContext: ctx },
+        },
+    };
+}
+
+describe('Web Audio spatial mixer and looping tracker', () => {
+    it('computes distance low-pass cutoff and clamped stereo pan', () => {
+        expect(worldSoundLowpassHz(0)).toBe(SOUND_LOWPASS_MAX_HZ);
+        expect(worldSoundLowpassHz(420)).toBe(SOUND_LOWPASS_MAX_HZ);
+        const mid = worldSoundLowpassHz(1_600);
+        expect(mid).toBeLessThan(SOUND_LOWPASS_MAX_HZ);
+        expect(mid).toBeGreaterThan(SOUND_LOWPASS_MIN_HZ);
+        expect(worldSoundLowpassHz(4_000)).toBe(SOUND_LOWPASS_MIN_HZ);
+
+        expect(worldSoundPan({ x: 5_000, y: 0 }, { x: 0, y: 0 }, 1400, SOUND_MAX_STEREO_PAN))
+            .toBeCloseTo(SOUND_MAX_STEREO_PAN, 4);
+        expect(worldSoundPan({ x: -5_000, y: 0 }, { x: 0, y: 0 }, 1400, SOUND_MAX_STEREO_PAN))
+            .toBeCloseTo(-SOUND_MAX_STEREO_PAN, 4);
+    });
+
+    it('isolates per-voice gain/pan/lowpass without mutating shared sound.volume', async () => {
+        const mock = createMockAudioContext();
+        const laser = makeMockWebAudioSound(mock.ctx, 'laser');
+        const world = new World('spatial-mixer-isolation');
+        world.resources.set(GameDataResource, {
+            data: { Sound: { getCached: () => laser } },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.7 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+
+        // Close shot on the player (distance 0)
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:200', position: { x: 0, y: 0 } });
+        world.step();
+
+        // Advance time past dedupe window and fire a distant shot to the right
+        const nowSpy = spyOn(Date, 'now').and.returnValue(Date.now() + SOUND_DEDUPE_WINDOW_MS + 20);
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:200', position: { x: 1_500, y: 0 } });
+        world.step();
+        nowSpy.and.callThrough();
+
+        // Native Web Audio path never mutates shared sound.volume or calls @pixi/sound play()
+        expect(laser.volume).toBe(1);
+        expect(laser.play).not.toHaveBeenCalled();
+        expect(mock.compressors.length).toBe(1);
+        expect(mock.sources.length).toBe(2);
+
+        // Bus creates 2 gains (input + masterGain); voice 1 is gains[2], voice 2 is gains[3]
+        expect(mock.gains[2]!.gain.value).toBeCloseTo(1, 4);
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(distanceAttenuation(1_500), 4);
+        // Distant shot got both panner (>0 right) and lowpass filter (< max Hz)
+        expect(mock.panners.length).toBe(1);
+        expect(mock.panners[0]!.pan.value).toBeGreaterThan(0.5);
+        expect(mock.filters.length).toBe(1);
+        expect(mock.filters[0]!.frequency.value).toBeCloseTo(worldSoundLowpassHz(1_500), 1);
+
+        world.removePlugin(SoundPlugin);
+    });
+
+    it('deduplicates rapid identical world shots within 45ms unless a much closer shot breaks through', async () => {
+        const mock = createMockAudioContext();
+        const blast = makeMockWebAudioSound(mock.ctx, 'blast');
+        const world = new World('spatial-mixer-dedupe');
+        world.resources.set(GameDataResource, {
+            data: { Sound: { getCached: () => blast } },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.8 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+
+        let fakeNow = 10_000;
+        spyOn(Date, 'now').and.callFake(() => fakeNow);
+
+        // Distant shot #1 plays
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:201', position: { x: 1_800, y: 0 } });
+        // Distant shot #2 10ms later at same distance is deduplicated
+        fakeNow += 10;
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:201', position: { x: 1_800, y: 0 } });
+        world.step();
+        expect(mock.sources.length).toBe(1);
+
+        // Player's own close shot 10ms later is >= 1.35x louder and breaks through!
+        fakeNow += 10;
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:201', position: { x: 0, y: 0 } });
+        world.step();
+        expect(mock.sources.length).toBe(2);
+
+        world.removePlugin(SoundPlugin);
+    });
+
+    it('enforces per-ID and global voice budgets while letting equal/higher priority steal the oldest voice', async () => {
+        const mock = createMockAudioContext();
+        const sounds = new Map<string, ReturnType<typeof makeMockWebAudioSound>>();
+        const world = new World('spatial-mixer-budget');
+        world.resources.set(GameDataResource, {
+            data: {
+                Sound: {
+                    getCached: (id: string) => {
+                        let s = sounds.get(id);
+                        if (!s) {
+                            s = makeMockWebAudioSound(mock.ctx, id);
+                            sounds.set(id, s);
+                        }
+                        return s;
+                    },
+                },
+            },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.8 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+
+        let fakeNow = 20_000;
+        spyOn(Date, 'now').and.callFake(() => fakeNow);
+
+        // Fill per-ID cap with close player shots
+        for (let i = 0; i < MAX_VOICES_PER_SOUND_ID; i++) {
+            fakeNow += SOUND_DEDUPE_WINDOW_MS + 5;
+            SoundEvent.emit(world.emit.bind(world), { id: 'nova:202', position: { x: 0, y: 0 } });
+            world.step();
+        }
+        expect(mock.sources.length).toBe(MAX_VOICES_PER_SOUND_ID);
+
+        // A distant low-priority shot of the same ID must be dropped (cannot steal close shots)
+        fakeNow += SOUND_DEDUPE_WINDOW_MS + 5;
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:202', position: { x: 2_000, y: 0 } });
+        world.step();
+        expect(mock.sources.length).toBe(MAX_VOICES_PER_SOUND_ID);
+        expect(mock.sources[0]!.stop).not.toHaveBeenCalled();
+
+        // Another close shot (equal priority 1.0) steals the oldest voice instead of dropping player audio
+        fakeNow += SOUND_DEDUPE_WINDOW_MS + 5;
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:202', position: { x: 0, y: 0 } });
+        world.step();
+        expect(mock.sources.length).toBe(MAX_VOICES_PER_SOUND_ID + 1);
+        expect(mock.sources[0]!.stop).toHaveBeenCalledTimes(1);
+
+        // Fill up to global cap with distinct distant sounds, then ensure a UI sound steals the quietest one
+        const remaining = MAX_CONCURRENT_VOICES - MAX_VOICES_PER_SOUND_ID;
+        for (let i = 0; i < remaining; i++) {
+            fakeNow += 5;
+            SoundEvent.emit(world.emit.bind(world), { id: `nova:distant-${i}`, position: { x: 2_200, y: 0 } });
+            world.step();
+        }
+        const beforeUiCount = mock.sources.length;
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:ui-beep' });
+        world.step();
+        expect(mock.sources.length).toBe(beforeUiCount + 1);
+
+        world.removePlugin(SoundPlugin);
+    });
+
+    it('drops stale cold-load one-shots that resolve after 80ms and preserves lastListenerPos after player despawn', async () => {
+        const mock = createMockAudioContext();
+        const delayed = makeMockWebAudioSound(mock.ctx, 'delayed');
+        const cached = makeMockWebAudioSound(mock.ctx, 'cached');
+        let resolveLoad!: (sound: unknown) => void;
+        const loadPromise = new Promise(resolve => { resolveLoad = resolve; });
+
+        const world = new World('spatial-mixer-cold-and-listener');
+        world.resources.set(GameDataResource, {
+            data: {
+                Sound: {
+                    getCached: (id: string) => (id === 'nova:cached' ? cached : undefined),
+                    get: () => loadPromise,
+                },
+            },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.8 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+
+        let fakeNow = 30_000;
+        spyOn(Date, 'now').and.callFake(() => fakeNow);
+
+        // Request an uncached one-shot; resolve it after SOUND_COLD_LOAD_MAX_AGE_MS -> skipped (warmed only)
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:cold', position: { x: 0, y: 0 } });
+        world.step();
+        fakeNow += SOUND_COLD_LOAD_MAX_AGE_MS + 50;
+        resolveLoad(delayed);
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(mock.sources.length).toBe(0);
+
+        // Remove player entity (death aftermath / landing transition) and fire a distant cached sound:
+        // must still attenuate using lastListenerPos instead of blasting at 100%!
+        world.entities.delete('player');
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:cached', position: { x: 2_000, y: 0 } });
+        world.step();
+        expect(mock.sources.length).toBe(1);
+        expect(mock.gains[2]!.gain.value).toBeCloseTo(distanceAttenuation(2_000), 4);
+
+        // setMasterVolume() updates active bus masterGain immediately
+        const prevVol = getMasterVolume();
+        try {
+            setMasterVolume(0.25);
+            expect(world.resources.get(VolumeResource)!.volume).toBeCloseTo(0.25, 4);
+            expect(mock.gains[1]!.gain.value).toBeCloseTo(0.25, 4);
+        } finally {
+            setMasterVolume(prevVol);
+        }
+
+        world.removePlugin(SoundPlugin);
+    });
+
+    it('dynamically updates looping beam spatial mix to the nearest emitter and fades out when beams end', async () => {
+        const mock = createMockAudioContext();
+        const beamSound = makeMockWebAudioSound(mock.ctx, 'beam');
+        const world = new World('spatial-mixer-looping-beam');
+        world.resources.set(GameDataResource, {
+            data: { Sound: { getCached: () => beamSound } },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.8 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+
+        let fakeNow = 40_000;
+        spyOn(Date, 'now').and.callFake(() => fakeNow);
+
+        const beamData = {
+            ...getDefaultBeamWeaponData(),
+            sound: 'nova:beam-loop',
+            loopSound: true,
+        };
+        world.entities.set('far-beam', new Entity('far-beam')
+            .addComponent(BeamDataComponent, beamData)
+            .addComponent(MovementStateComponent, movement(2_000, 0, 0, 0)));
+        world.step();
+
+        expect(mock.sources.length).toBe(1);
+        expect(mock.sources[0]!.loop).toBeTrue();
+        expect(mock.gains[2]!.gain.value).toBeCloseTo(distanceAttenuation(2_000), 4);
+
+        // Player fires the same beam right at distance 0 -> existing loop ramps up to 1.0 instead of staying stuck quiet!
+        fakeNow += 16;
+        world.entities.set('near-beam', new Entity('near-beam')
+            .addComponent(BeamDataComponent, beamData)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+        world.step();
+        expect(mock.sources.length).toBe(1);
+        expect(mock.gains[2]!.gain.value).toBeCloseTo(1, 4);
+        expect(mock.panners[0]!.pan.value).toBeCloseTo(0, 4);
+
+        // Remove both beams and advance past 120ms grace -> loop stops cleanly
+        world.entities.delete('far-beam');
+        world.entities.delete('near-beam');
+        fakeNow += 150;
+        world.step();
+        expect(mock.sources[0]!.stop).toHaveBeenCalledTimes(1);
+
+        world.removePlugin(SoundPlugin);
+    });
+
+    it('skips node allocation on suspended/closed AudioContext without poisoning dedupe and resumes cleanly', async () => {
+        const mock = createMockAudioContext();
+        mock.ctx.state = 'suspended';
+        const laser = makeMockWebAudioSound(mock.ctx, 'laser');
+        const world = new World('spatial-mixer-suspended');
+        world.resources.set(GameDataResource, {
+            data: { Sound: { getCached: () => laser } },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.8 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+
+        let fakeNow = 50_000;
+        spyOn(Date, 'now').and.callFake(() => fakeNow);
+
+        // Suspended: requests resume, allocates 0 BufferSources, does not poison dedupe
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:205', position: { x: 0, y: 0 } });
+        world.step();
+        expect(mock.ctx.resume).toHaveBeenCalledTimes(1);
+        expect(mock.sources.length).toBe(0);
+
+        // Closed: safely no-ops without throwing
+        mock.ctx.state = 'closed';
+        expect(() => {
+            SoundEvent.emit(world.emit.bind(world), { id: 'nova:205', position: { x: 0, y: 0 } });
+            world.step();
+        }).not.toThrow();
+        expect(mock.sources.length).toBe(0);
+
+        // Once running (even 5ms later inside dedupe window), shot plays cleanly!
+        mock.ctx.state = 'running';
+        fakeNow += 5;
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:205', position: { x: 0, y: 0 } });
+        world.step();
+        expect(mock.sources.length).toBe(1);
+
+        world.removePlugin(SoundPlugin);
+    });
+
+    it('prevents distant looping SoundEvent from ducking a closer player loop and loads uncached loops moving into range', async () => {
+        const mock = createMockAudioContext();
+        const beamSound = makeMockWebAudioSound(mock.ctx, 'beam');
+        const lateBeamSound = makeMockWebAudioSound(mock.ctx, 'late-beam');
+        let resolveLate!: (sound: unknown) => void;
+        const latePromise = new Promise(resolve => { resolveLate = resolve; });
+        const getSpy = jasmine.createSpy('Sound.get').and.returnValue(latePromise);
+
+        const world = new World('spatial-mixer-loop-isolation-and-load');
+        world.resources.set(GameDataResource, {
+            data: {
+                Sound: {
+                    getCached: (id: string) => (id === 'nova:beam-close' ? beamSound : undefined),
+                    get: getSpy,
+                },
+            },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.8 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+
+        // 1. Player starts close looping beam at distance 0 -> gain = 1.0, pan = 0
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:beam-close', loop: true, position: { x: 0, y: 0 } });
+        world.step();
+        expect(mock.sources.length).toBe(1);
+        expect(mock.gains[2]!.gain.value).toBeCloseTo(1, 4);
+
+        // Distant NPC fires the same beam at x = 2000 -> must NOT duck or pan the close player loop!
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:beam-close', loop: true, position: { x: 2_000, y: 0 } });
+        world.step();
+        expect(mock.gains[2]!.gain.value).toBeCloseTo(1, 4);
+        expect(mock.panners[0]!.pan.value).toBeCloseTo(0, 4);
+
+        // 2. Uncached looping beam spawns far outside silence radius (5000u), then moves to 500u:
+        // LoopingSoundTrackerSystem must trigger Sound.get() and start playing once resolved.
+        const lateBeamData = {
+            ...getDefaultBeamWeaponData(),
+            sound: 'nova:beam-late',
+            loopSound: true,
+        };
+        const movingBeam = new Entity('moving-beam')
+            .addComponent(BeamDataComponent, lateBeamData)
+            .addComponent(MovementStateComponent, movement(5_000, 0, 0, 0));
+        world.entities.set('moving-beam', movingBeam);
+        world.step();
+        expect(getSpy).not.toHaveBeenCalled();
+
+        movingBeam.components.get(MovementStateComponent)!.position = new Position(500, 0);
+        world.step();
+        expect(getSpy).toHaveBeenCalledWith('nova:beam-late');
+
+        resolveLate(lateBeamSound);
+        await Promise.resolve();
+        await Promise.resolve();
+        world.step();
+        expect(mock.sources.length).toBe(2);
+        expect(mock.sources[1]!.loop).toBeTrue();
+
+        world.removePlugin(SoundPlugin);
+    });
+
+    it('does not poison the 45ms dedupe window when a sound is dropped by the voice budget', async () => {
+        const mock = createMockAudioContext();
+        const blaster = makeMockWebAudioSound(mock.ctx, 'blaster');
+        const world = new World('spatial-mixer-budget-dedupe');
+        world.resources.set(GameDataResource, {
+            data: { Sound: { getCached: () => blaster } },
+        } as never);
+        await world.addPlugin(SoundPlugin);
+        world.resources.set(VolumeResource, { volume: 0.8 });
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
+
+        let fakeNow = 60_000;
+        spyOn(Date, 'now').and.callFake(() => fakeNow);
+
+        // Fill all 4 per-ID voices with close player shots
+        for (let i = 0; i < MAX_VOICES_PER_SOUND_ID; i++) {
+            fakeNow += SOUND_DEDUPE_WINDOW_MS + 10;
+            SoundEvent.emit(world.emit.bind(world), { id: 'nova:206', position: { x: 0, y: 0 } });
+            world.step();
+        }
+        expect(mock.sources.length).toBe(MAX_VOICES_PER_SOUND_ID);
+
+        // Advance past dedupe window, then fire a distant shot -> dropped by per-ID voice budget
+        fakeNow += SOUND_DEDUPE_WINDOW_MS + 10;
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:206', position: { x: 2_000, y: 0 } });
+        world.step();
+        expect(mock.sources.length).toBe(MAX_VOICES_PER_SOUND_ID);
+
+        // Free all 4 close voices, then fire another distant shot 5ms later:
+        // must play because the dropped shot did NOT poison dedupe!
+        for (const s of mock.sources) {
+            s.onended?.();
+        }
+        fakeNow += 5;
+        SoundEvent.emit(world.emit.bind(world), { id: 'nova:206', position: { x: 2_000, y: 0 } });
+        world.step();
+        expect(mock.sources.length).toBe(MAX_VOICES_PER_SOUND_ID + 1);
+
+        world.removePlugin(SoundPlugin);
     });
 });

@@ -73,7 +73,7 @@ export function buildFlightGuideEntries(baseControls?: unknown, storage?: Storag
     return [
         { key: `${accel} ${left} ${right} ${rev}`, label: 'Fly & Steer Ship' },
         { key: ref.get('Fire primary') ?? 'Space', label: 'Fire Primary Weapons' },
-        { key: ref.get('Fire secondary') ?? 'Left Control', label: 'Fire Secondary' },
+        { key: ref.get('Fire secondary') ?? 'Left Shift', label: 'Fire Secondary' },
         { key: ref.get('Next target') ?? 'Tab', label: 'Cycle Target' },
         { key: ref.get('Land') ?? 'L', label: 'Land on Targeted Planet' },
         { key: ref.get('Map') ?? 'M', label: 'Galaxy Starmap' },

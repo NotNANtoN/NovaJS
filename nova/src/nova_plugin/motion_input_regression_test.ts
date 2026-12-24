@@ -26,12 +26,16 @@ import {
     ControlEventSystem,
     ControlsResource,
     ControlsSubject,
+    DEFAULT_CONTROL_SETTINGS,
 } from './controls_plugin';
 import {
+    ClearLatchedFlightTapsSystem,
     ControlPlayerShip,
     ControlStateResource,
     UpdateControlState,
 } from './ship_controller_plugin';
+import { makeBrowserSystem } from './make_browser_system';
+import { MockGameData } from 'novadatainterface/MockGameData';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { TargetComponent } from './target_component';
 
@@ -205,5 +209,157 @@ describe('movement key transition regression', () => {
         expect(maxBackwardFrame).toBeLessThan(0.001);
         expect(positions.at(-1)!).toBeGreaterThan(positions[0]);
         expect(maxSystemMs.has(MovementSystem.name)).toBeTrue();
+    });
+
+    it('latches fast same-frame flight taps and refcounts dual-bound keys without dropping held input', () => {
+        const world = new World('input-responsiveness');
+        world.addPlugin(TimePlugin);
+        world.resources.set(ControlsResource, new Map([
+            ['ArrowUp', [{ action: 'accelerate', modifiers: [] }]],
+            ['ShiftLeft', [{ action: 'fireSecondary', modifiers: [] }]],
+            ['ControlLeft', [{ action: 'fireSecondary', modifiers: [] }]],
+        ]));
+        world.resources.set(ControlsSubject, new Subject());
+        world.resources.set(ControlStateResource, new Map());
+        world.addSystem(ControlEventSystem);
+        world.addSystem(UpdateControlState);
+        world.addSystem(ControlPlayerShip);
+
+        const movement = {
+            position: new Position(0, 0),
+            velocity: new Vector(0, 0),
+            rotation: new Angle(0),
+            turning: 0,
+            turnBack: false,
+            accelerating: 0,
+        };
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(TargetComponent, { target: undefined })
+            .addComponent(MovementPhysicsComponent, {
+                maxVelocity: 200,
+                turnRate: 0.8,
+                acceleration: 40,
+                movementType: MovementType.INERTIAL,
+            })
+            .addComponent(MovementStateComponent, movement));
+
+        // 1. Fast tap (keydown + keyup before a single step) still accelerates for 1 tick!
+        world.emit(EcsKeyboardEvent, keyboardEvent('ArrowUp', 'keydown'));
+        world.emit(EcsKeyboardEvent, keyboardEvent('ArrowUp', 'keyup'));
+        world.step();
+        expect(movement.accelerating).toBe(1);
+
+        // Next tick clears the latched tap cleanly.
+        world.step();
+        expect(movement.accelerating).toBe(0);
+
+        // 2. Dual-bound refcounting: press ShiftLeft + ControlLeft, release ShiftLeft -> still active!
+        const controlState = world.resources.get(ControlStateResource)!;
+        world.emit(EcsKeyboardEvent, keyboardEvent('ShiftLeft', 'keydown'));
+        world.emit(EcsKeyboardEvent, keyboardEvent('ControlLeft', 'keydown'));
+        world.emit(EcsKeyboardEvent, keyboardEvent('ShiftLeft', 'keyup'));
+        world.step();
+        expect(controlState.get('fireSecondary')).toBeTrue();
+
+        // Releasing the last held key clears the action.
+        world.emit(EcsKeyboardEvent, keyboardEvent('ControlLeft', 'keyup'));
+        world.step();
+        expect(controlState.get('fireSecondary')).toBeFalse();
+    });
+
+    it('clears latchedFlightTaps while no player entity exists so Spaceport arrow presses do not jerk ship on departure', () => {
+        const world = new World('spaceport-tap-clear');
+        world.addPlugin(TimePlugin);
+        world.resources.set(ControlsResource, new Map([
+            ['ArrowUp', [{ action: 'accelerate', modifiers: [] }]],
+            ['ArrowLeft', [{ action: 'turnLeft', modifiers: [] }]],
+        ]));
+        world.resources.set(ControlsSubject, new Subject());
+        world.resources.set(ControlStateResource, new Map());
+        world.addSystem(ControlEventSystem);
+        world.addSystem(UpdateControlState);
+        world.addSystem(ControlPlayerShip);
+        world.addSystem(ClearLatchedFlightTapsSystem);
+
+        // Simulate landing (no player entity present) and tapping ArrowUp + ArrowLeft in Spaceport menus.
+        world.emit(EcsKeyboardEvent, keyboardEvent('ArrowUp', 'keydown'));
+        world.emit(EcsKeyboardEvent, keyboardEvent('ArrowUp', 'keyup'));
+        world.emit(EcsKeyboardEvent, keyboardEvent('ArrowLeft', 'keydown'));
+        world.emit(EcsKeyboardEvent, keyboardEvent('ArrowLeft', 'keyup'));
+        world.step();
+
+        // Player departs Spaceport on a later tick: stale menu taps must NOT fire!
+        const movement = {
+            position: new Position(0, 0),
+            velocity: new Vector(0, 0),
+            rotation: new Angle(0),
+            turning: 0,
+            turnBack: false,
+            accelerating: 0,
+        };
+        world.entities.set('player', new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(TargetComponent, { target: undefined })
+            .addComponent(MovementPhysicsComponent, {
+                maxVelocity: 200,
+                turnRate: 0.8,
+                acceleration: 40,
+                movementType: MovementType.INERTIAL,
+            })
+            .addComponent(MovementStateComponent, movement));
+        world.step();
+
+        expect(movement.accelerating).toBe(0);
+        expect(movement.turning).toBe(0);
+    });
+
+    it('seeds InitialHeldKeysResource before KeyboardPlugin builds inside makeBrowserSystem', async () => {
+        const listeners = new Map<string, Set<(e: unknown) => void>>();
+        const fakeTarget = {
+            hidden: false,
+            visibilityState: 'visible',
+            addEventListener(type: string, fn: (e: unknown) => void) {
+                let set = listeners.get(type);
+                if (!set) {
+                    set = new Set();
+                    listeners.set(type, set);
+                }
+                set.add(fn);
+            },
+            removeEventListener(type: string, fn: (e: unknown) => void) {
+                listeners.get(type)?.delete(fn);
+            },
+        };
+        const prevWindow = (globalThis as Record<string, unknown>).window;
+        const prevDocument = (globalThis as Record<string, unknown>).document;
+        (globalThis as Record<string, unknown>).window = fakeTarget;
+        (globalThis as Record<string, unknown>).document = fakeTarget;
+
+        try {
+            const gameData = new MockGameData() as MockGameData & {
+                getSettings: (name: string) => Promise<unknown>;
+            };
+            gameData.getSettings = async () => DEFAULT_CONTROL_SETTINGS;
+            const world = makeBrowserSystem('nova:128', gameData, 'modern', [
+                keyboardEvent('ArrowUp', 'keydown'),
+            ]);
+            // Wait for async plugin builds (ControlsPlugin.getSettings, ShipController) to settle
+            await Promise.resolve();
+            await Promise.resolve();
+            world.step();
+            expect(world.resources.get(ControlStateResource)?.get('accelerate')).toBe('start');
+
+            // Physical keyup in the destination world releases the carried-over key cleanly
+            for (const fn of listeners.get('keyup') ?? []) {
+                fn(keyboardEvent('ArrowUp', 'keyup'));
+            }
+            world.step();
+            expect(world.resources.get(ControlStateResource)?.get('accelerate')).toBeFalse();
+            await world.removeAllPlugins();
+        } finally {
+            (globalThis as Record<string, unknown>).window = prevWindow;
+            (globalThis as Record<string, unknown>).document = prevDocument;
+        }
     });
 });

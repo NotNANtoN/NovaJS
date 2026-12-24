@@ -4,6 +4,7 @@ export const MASTER_VOLUME_STEP = 0.005;
 export const TITLE_MUSIC_URL = '/music/Nova%20Music.mp3';
 
 let masterVolume = readStoredVolume();
+const masterVolumeListeners = new Set<(volume: number) => void>();
 let titleMusic: HTMLAudioElement | undefined;
 let titleMusicPlay: Promise<void> | undefined;
 let gestureHandlersInstalled = false;
@@ -41,10 +42,24 @@ export function getMasterVolume(): number {
     return masterVolume;
 }
 
+export function onMasterVolumeChange(listener: (volume: number) => void): () => void {
+    masterVolumeListeners.add(listener);
+    return () => {
+        masterVolumeListeners.delete(listener);
+    };
+}
+
 export function setMasterVolume(volume: number): number {
     masterVolume = clampVolume(volume);
     if (titleMusic) {
         titleMusic.volume = masterVolume;
+    }
+    for (const listener of masterVolumeListeners) {
+        try {
+            listener(masterVolume);
+        } catch {
+            // Keep volume notifications isolated.
+        }
     }
 
     if (typeof localStorage !== 'undefined') {

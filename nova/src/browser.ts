@@ -1,4 +1,5 @@
 import { MovementStateComponent } from "nova_ecs/plugins/movement_plugin";
+import { snapshotHeldKeyboardEvents } from "nova_ecs/plugins/keyboard_plugin";
 import { ShipDataComponent } from "./nova_plugin/ship_plugin";
 import { AsyncSystemResource } from "nova_ecs/async_system";
 import { Entity } from "nova_ecs/entity";
@@ -51,6 +52,7 @@ import { PixiAppResource } from "./display/pixi_app_resource";
 import { ResizeEvent } from "./display/screen_size_plugin";
 import { Stage } from "./display/stage_resource";
 import { JumpRoutePreviewCallbackResource, MegaSystemMapResource, StarmapResource } from "./display/starmap_plugin";
+import { isSpaceportOpen } from "./display/spaceport_plugin";
 import { GameDataResource } from "./nova_plugin/game_data_resource";
 import {
     FinishJumpEvent,
@@ -575,11 +577,40 @@ async function transitionTo(
     };
     try {
         throwIfCancelled();
+        const heldKeyboardEvents = snapshotHeldKeyboardEvents(system);
         if (system) {
-            await leaveGameWorld();
+            // Track any keyup or focus loss while the old world's KeyboardPlugin tears down
+            // asynchronously so a key released mid-transition never gets stuck in the new system.
+            const onTransitionKeyup = (event: KeyboardEvent) => {
+                const releasedKey = event.code || event.key;
+                for (let i = heldKeyboardEvents.length - 1; i >= 0; i--) {
+                    const held = heldKeyboardEvents[i]!;
+                    if ((held.code || held.key) === releasedKey) {
+                        heldKeyboardEvents.splice(i, 1);
+                    }
+                }
+            };
+            const onTransitionBlur = () => {
+                heldKeyboardEvents.length = 0;
+            };
+            const onTransitionVisibility = () => {
+                if (document.hidden) {
+                    heldKeyboardEvents.length = 0;
+                }
+            };
+            document.addEventListener('keyup', onTransitionKeyup, true);
+            window.addEventListener('blur', onTransitionBlur);
+            document.addEventListener('visibilitychange', onTransitionVisibility);
+            try {
+                await leaveGameWorld();
+            } finally {
+                document.removeEventListener('keyup', onTransitionKeyup, true);
+                window.removeEventListener('blur', onTransitionBlur);
+                document.removeEventListener('visibilitychange', onTransitionVisibility);
+            }
         }
 
-        const newSystem = makeBrowserSystem(to, gameData, compatibilityProfile);
+        const newSystem = makeBrowserSystem(to, gameData, compatibilityProfile, heldKeyboardEvents);
         system = newSystem;
         perfTelemetry?.onSystemChange(to);
         const transitionEntity = typeof entity === 'function'
@@ -1205,6 +1236,7 @@ async function returnToMainMenu(playerState?: PlayerState) {
 
 const unlockAudio = () => {
     try {
+        sound.disableAutoPause = true;
         const audioContext = (sound.context as any)?.audioContext;
         if (audioContext && typeof audioContext.resume === 'function') {
             void audioContext.resume();
@@ -1241,6 +1273,9 @@ window.addEventListener('keydown', event => {
         event.preventDefault();
         event.stopPropagation();
         starmap.done();
+        return;
+    }
+    if (system && isSpaceportOpen(system)) {
         return;
     }
     if (domModalManager.hasOpenModal() || debugMenu?.visible || escapeMenu.visible) {

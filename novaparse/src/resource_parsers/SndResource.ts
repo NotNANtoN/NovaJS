@@ -293,7 +293,7 @@ export class SndResource extends BaseResource {
             rate: sample.rate,
             samples,
             mp3Rate: mp3rate,
-            mp3Samples: [...new SampleRateConvertAndScale(sample.rate / mp3rate, 32768).convert(samples)]
+            mp3Samples: [...new SampleRateConvertAndScale(sample.rate / mp3rate, 32767).convert(samples)]
         };
     }
 }
@@ -304,7 +304,8 @@ export class SampleRateConvertAndScale {
         let t = 0;
         let i = 1;
         while (i < a.length) {
-            yield (a[i - 1] * (1 - t) + a[i] * t) * this.scale;
+            const sample = (a[i - 1] * (1 - t) + a[i] * t) * this.scale;
+            yield Math.max(-32768, Math.min(32767, Math.round(sample)));
             t += this.ratio;
             i += Math.floor(t);
             t -= Math.floor(t);

@@ -1,9 +1,11 @@
 import 'jasmine';
 import {
     EcsKeyboardEvent,
+    InitialHeldKeysResource,
     KeyboardPlugin,
     shouldPreventKeyboardDefault,
     shouldReportKeyboardEvent,
+    snapshotHeldKeyboardEvents,
 } from './keyboard_plugin';
 import { World } from '../world';
 
@@ -155,23 +157,55 @@ describe('KeyboardPlugin', () => {
         expect(events.map(event => event.type)).toEqual(['keydown', 'keyup']);
     });
 
-    it('releases a chord when its modifier is released first', () => {
+    it('keeps concurrently held gameplay keys active when Shift or Control is released', () => {
         documentTarget.dispatch('keydown',
-            keyboardEvent('ControlLeft', 'keydown', { Control: true }));
+            keyboardEvent('ShiftLeft', 'keydown', { Shift: true }));
         documentTarget.dispatch('keydown',
-            keyboardEvent('KeyA', 'keydown', { Control: true }));
+            keyboardEvent('ArrowUp', 'keydown', { Shift: true }));
+        documentTarget.dispatch('keydown',
+            keyboardEvent('Space', 'keydown', { Shift: true }));
         documentTarget.dispatch('keyup',
-            keyboardEvent('ControlLeft', 'keyup'));
+            keyboardEvent('ShiftLeft', 'keyup'));
+
+        // Releasing ShiftLeft (fireSecondary) must NOT kill ArrowUp or Space!
+        expect(events.map(event => `${event.code}:${event.type}`)).toEqual([
+            'ShiftLeft:keydown',
+            'ArrowUp:keydown',
+            'Space:keydown',
+            'ShiftLeft:keyup',
+        ]);
+
+        // Physical keyups later still arrive and replay the keydown modifier snapshot.
+        documentTarget.dispatch('keyup', keyboardEvent('ArrowUp', 'keyup'));
+        documentTarget.dispatch('keyup', keyboardEvent('Space', 'keyup'));
+        expect(events.map(event => `${event.code}:${event.type}`)).toEqual([
+            'ShiftLeft:keydown',
+            'ArrowUp:keydown',
+            'Space:keydown',
+            'ShiftLeft:keyup',
+            'ArrowUp:keyup',
+            'Space:keyup',
+        ]);
+        expect(events[4].getModifierState('Shift')).toBeTrue();
+    });
+
+    it('releases keys pressed during Meta (Cmd) when Meta is released first', () => {
+        documentTarget.dispatch('keydown',
+            keyboardEvent('MetaLeft', 'keydown', { Meta: true }));
+        documentTarget.dispatch('keydown',
+            keyboardEvent('KeyA', 'keydown', { Meta: true }));
+        documentTarget.dispatch('keyup',
+            keyboardEvent('MetaLeft', 'keyup'));
 
         expect(events.map(event => `${event.code}:${event.type}`)).toEqual([
-            'ControlLeft:keydown',
+            'MetaLeft:keydown',
             'KeyA:keydown',
             'KeyA:keyup',
-            'ControlLeft:keyup',
+            'MetaLeft:keyup',
         ]);
-        expect(events[2].getModifierState('Control')).toBeTrue();
+        expect(events[2].getModifierState('Meta')).toBeTrue();
 
-        // The physical keyup arrives after the synthetic chord release.
+        // Any subsequent physical keyup after the synthetic Meta release is ignored.
         documentTarget.dispatch('keyup', keyboardEvent('KeyA', 'keyup'));
         expect(events).toHaveSize(4);
     });
@@ -212,6 +246,35 @@ describe('KeyboardPlugin', () => {
         expect(events[1].code).toBe('ArrowUp');
         expect(events[1].key).toBe('ArrowUp');
         expect(events[1].location).toBe(0);
+    });
+
+    it('carries held keys across world transitions via snapshotHeldKeyboardEvents and InitialHeldKeysResource', async () => {
+        documentTarget.dispatch('keydown', keyboardEvent('ArrowUp', 'keydown'));
+        documentTarget.dispatch('keydown', keyboardEvent('Space', 'keydown'));
+
+        const snapshot = snapshotHeldKeyboardEvents(world);
+        expect(snapshot.map(e => e.code)).toEqual(['ArrowUp', 'Space']);
+
+        await world.removePlugin(KeyboardPlugin);
+        const destWorld = new World('keyboard-dest');
+        const destEvents: KeyboardEvent[] = [];
+        destWorld.events.get(EcsKeyboardEvent).subscribe(event => destEvents.push(event));
+        destWorld.resources.set(InitialHeldKeysResource, snapshot);
+        await destWorld.addPlugin(KeyboardPlugin);
+        destWorld.step();
+
+        expect(destEvents.map(e => `${e.code}:${e.type}`)).toEqual([
+            'ArrowUp:keydown',
+            'Space:keydown',
+        ]);
+
+        // Releasing ArrowUp in the destination world emits keyup cleanly.
+        documentTarget.dispatch('keyup', keyboardEvent('ArrowUp', 'keyup'));
+        destWorld.step();
+        expect(destEvents.at(-1)?.code).toBe('ArrowUp');
+        expect(destEvents.at(-1)?.type).toBe('keyup');
+
+        await destWorld.removePlugin(KeyboardPlugin);
     });
 
     it('removes all listeners when the plugin is removed', async () => {

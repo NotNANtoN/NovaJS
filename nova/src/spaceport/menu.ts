@@ -15,6 +15,8 @@ export abstract class Menu<T> {
     built = false;
     protected controls: MenuControls;
     private results = new Subject<T>();
+    private awaitingResult = false;
+    private pendingDone = false;
     protected input!: T;
 
     constructor(protected gameData: GameData,
@@ -59,16 +61,36 @@ export abstract class Menu<T> {
     }
 
     async show(input: T): Promise<T> {
+        this.setInput(input);
+        if (this.pendingDone) {
+            this.pendingDone = false;
+            this.container.visible = false;
+            this.controls.unbind();
+            return this.input;
+        }
         this.container.visible = true;
         this.controls.bind();
-        this.setInput(input);
-        const result = await firstValueFrom(this.results);
-        this.container.visible = false;
-        this.controls.unbind();
-        return result;
+        this.awaitingResult = true;
+        try {
+            return await firstValueFrom(this.results);
+        } finally {
+            this.awaitingResult = false;
+            this.pendingDone = false;
+            this.container.visible = false;
+            this.controls.unbind();
+        }
+    }
+
+    protected clearPendingDone() {
+        this.pendingDone = false;
     }
 
     protected done() {
-        this.results.next(this.input);
+        if (this.awaitingResult) {
+            this.results.next(this.input);
+        } else if (this.container.visible) {
+            // Clicked during a subclass's async pre-show setup before super.show() subscribed.
+            this.pendingDone = true;
+        }
     }
 }

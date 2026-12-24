@@ -351,9 +351,11 @@ export class ConquestHudController {
     private victoryEl?: HTMLDivElement;
     private scoreboardEl?: HTMLDivElement;
     private scoreboardOpen = false;
+    private pointerPressedInside = false;
     private lastRenderKey = '';
     private lastRenderAt = -Infinity;
     private keydownHandler?: (event: KeyboardEvent) => void;
+    private pointerResetHandler?: () => void;
 
     constructor() {
         if (typeof document === 'undefined') {
@@ -456,6 +458,23 @@ export class ConquestHudController {
             this.setScoreboardOpen(!this.scoreboardOpen);
         };
         window.addEventListener('keydown', this.keydownHandler);
+
+        root.addEventListener('pointerdown', (e) => {
+            if ((e as PointerEvent).button !== 0) {
+                return;
+            }
+            const target = e.target as HTMLElement | null;
+            if (target?.closest?.('button')) {
+                this.pointerPressedInside = true;
+            }
+        });
+        this.pointerResetHandler = () => {
+            this.pointerPressedInside = false;
+        };
+        window.addEventListener('pointerup', this.pointerResetHandler, true);
+        window.addEventListener('pointercancel', this.pointerResetHandler, true);
+        window.addEventListener('contextmenu', this.pointerResetHandler, true);
+        window.addEventListener('blur', this.pointerResetHandler);
     }
 
     private readonly scoreboardModalId = 'nova-conquest-scoreboard';
@@ -485,6 +504,7 @@ export class ConquestHudController {
     }
 
     hide(): void {
+        this.pointerPressedInside = false;
         if (this.root && this.root.style.display !== 'none') {
             this.root.style.display = 'none';
         }
@@ -498,6 +518,9 @@ export class ConquestHudController {
         }
         if (!snapshot.visible) {
             this.hide();
+            return;
+        }
+        if (this.pointerPressedInside) {
             return;
         }
         if (now >= this.lastRenderAt && now - this.lastRenderAt < HUD_REFRESH_INTERVAL_MS && this.lastRenderKey !== '') {
@@ -579,6 +602,8 @@ export class ConquestHudController {
                 font: inherit; font-size: 9px; font-weight: 600;
             `;
             toggleBtn.addEventListener('click', () => {
+                this.pointerPressedInside = false;
+                toggleBtn.blur();
                 this.setScoreboardOpen(!this.scoreboardOpen);
             });
             el.appendChild(toggleBtn);
@@ -691,6 +716,8 @@ export class ConquestHudController {
             font: inherit; font-size: 9px;
         `;
         toggleBtn.addEventListener('click', () => {
+            this.pointerPressedInside = false;
+            toggleBtn.blur();
             this.setScoreboardOpen(!this.scoreboardOpen);
         });
         el.appendChild(toggleBtn);
@@ -789,6 +816,8 @@ export class ConquestHudController {
         closeBtn.textContent = 'Close';
         closeBtn.style.cssText = 'cursor: pointer; padding: 2px 8px; background: #14161a; color: #e2e4e8; border: 1px solid #4b525c; border-radius: 2px; font-size: 10px;';
         closeBtn.addEventListener('click', () => {
+            this.pointerPressedInside = false;
+            closeBtn.blur();
             this.setScoreboardOpen(false);
         });
         header.append(title, closeBtn);
@@ -897,6 +926,14 @@ export class ConquestHudController {
             window.removeEventListener('keydown', this.keydownHandler);
             this.keydownHandler = undefined;
         }
+        if (this.pointerResetHandler) {
+            window.removeEventListener('pointerup', this.pointerResetHandler, true);
+            window.removeEventListener('pointercancel', this.pointerResetHandler, true);
+            window.removeEventListener('contextmenu', this.pointerResetHandler, true);
+            window.removeEventListener('blur', this.pointerResetHandler);
+            this.pointerResetHandler = undefined;
+        }
+        this.pointerPressedInside = false;
         this.root?.remove();
         this.root = undefined;
     }

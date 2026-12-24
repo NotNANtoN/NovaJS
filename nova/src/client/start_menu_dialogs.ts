@@ -58,7 +58,7 @@ const DEFAULT_CONTROL_CODES: Readonly<Record<string, unknown>> = {
     turnLeft: 'ArrowLeft',
     turnRight: 'ArrowRight',
     firePrimary: 'Space',
-    fireSecondary: ['ControlLeft', 'ShiftLeft'],
+    fireSecondary: ['ShiftLeft', 'ControlLeft', 'ShiftRight', 'ControlRight'],
     nextTarget: 'Tab',
     nearestTarget: 'KeyR',
     nextSecondary: 'KeyW',
