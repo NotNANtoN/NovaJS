@@ -31,7 +31,9 @@ import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
 import { HiredEscortComponent } from '../nova_plugin/escort_plugin';
 import {
     ALIEN_GUARDIAN_GOVT,
+    getMegaMoonSpec,
     isMegaDwarfPlanetId,
+    isMegaMoonName,
     MEGA_DWARF_ASTRONOMY_NOTES,
     MEGA_SOL_ASTRONOMY_NOTES,
     megaCustomPlanetSubtitle,
@@ -110,6 +112,7 @@ export function buildPlanetInspectorSummary(params: {
     const dist = Math.round(Math.hypot(planet.pos.x - playerPos.x, planet.pos.y - playerPos.y));
     const distanceText = `${dist.toLocaleString()}u away`;
 
+    const moonSpec = getMegaMoonSpec(planet.name);
     if (role === 'extraction_site') {
         const yieldSpec = planetaryHarvestYieldForPlanet(
             planet.planetId ?? planet.uuid,
@@ -118,23 +121,24 @@ export function buildPlanetInspectorSummary(params: {
             false,
         );
         const rarityLabel = yieldSpec.rarity.charAt(0).toUpperCase() + yieldSpec.rarity.slice(1);
-        const astroNote = planet.planetId
+        const astroNote = (planet.planetId
             ? (MEGA_DWARF_ASTRONOMY_NOTES[planet.planetId] ?? MEGA_SOL_ASTRONOMY_NOTES[planet.planetId])
-            : undefined;
-        const customKind = megaCustomPlanetSubtitle(planet.planetId);
+            : undefined) ?? moonSpec?.note;
+        const customKind = megaCustomPlanetSubtitle(planet.planetId)
+            ?? (moonSpec ? `Moon of ${moonSpec.parentName}` : undefined);
         const lines: Array<{ text: string; color: number }> = [];
         if (astroNote) {
-            lines.push({ text: astroNote, color: 0xbae6fd });
+            lines.push({ text: astroNote, color: 0xb8b8b8 });
         }
-        lines.push({ text: `Yield: ${yieldSpec.name} (${rarityLabel})`, color: 0xfde68a });
-        lines.push({ text: 'No market — haul cargo to an inhabited port', color: 0x94a3b8 });
+        lines.push({ text: `Yield: ${yieldSpec.name} (${rarityLabel})`, color: 0xe8e2cc });
+        lines.push({ text: 'No market — haul cargo to an inhabited port', color: 0x9a9a9a });
         return {
             title: planet.name,
             role,
             roleLabel: customKind
                 ? `${customKind.toUpperCase()} • PRESS G IN ORBIT`
                 : 'EXTRACTION SITE • PRESS G IN ORBIT',
-            roleColor: 0xf59e0b,
+            roleColor: 0xb8b8b8,
             distanceText,
             lines,
         };
@@ -142,28 +146,33 @@ export function buildPlanetInspectorSummary(params: {
 
     const roleLabel = role === 'trade_station'
         ? 'TRADE STATION • +25% SALE BONUS'
-        : 'INHABITED PORT • MARKET ONLY';
-    const roleColor = role === 'trade_station' ? 0x38e8ff : 0x60c8ff;
+        : moonSpec
+            ? `MOON OF ${moonSpec.parentName.toUpperCase()} • INHABITED PORT`
+            : 'INHABITED PORT • MARKET ONLY';
+    const roleColor = 0xd4d4d8;
     const lines: Array<{ text: string; color: number }> = [];
+    if (moonSpec) {
+        lines.push({ text: moonSpec.note, color: 0xb8b8b8 });
+    }
     const trends = getTopMarketTrendsForPort(marketPorts, planet.planetId ?? planet.uuid, 3);
     for (const up of trends.highDemand) {
         const pct = Math.round((up.multiplier - 1) * 100);
-        lines.push({ text: `▲ ${up.commodity}: +${pct}% demand`, color: 0x4ade80 });
+        lines.push({ text: `▲ ${up.commodity}: +${pct}% demand`, color: 0xe8df7a });
     }
     for (const down of trends.oversupplied) {
         const pct = Math.round((down.multiplier - 1) * 100);
-        lines.push({ text: `▼ ${down.commodity}: ${pct}% oversupply`, color: 0xfb923c });
+        lines.push({ text: `▼ ${down.commodity}: ${pct}% oversupply`, color: 0xb8b8b8 });
     }
-    if (lines.length === 0) {
-        lines.push({ text: 'Market balanced (standard rates)', color: 0xcbd5e1 });
+    if (trends.highDemand.length === 0 && trends.oversupplied.length === 0) {
+        lines.push({ text: 'Market balanced (standard rates)', color: 0xb8b8b8 });
     }
     const stored = getPlanetHangarInventory(playerHangar, planet.planetId ?? planet.uuid);
     if (stored.length > 0) {
         const summary = stored.slice(0, 2).map(s => `${s.tons}t ${s.commodity}`).join(', ')
             + (stored.length > 2 ? ` +${stored.length - 2}` : '');
-        lines.push({ text: `Hangar: ${summary}`, color: 0xfde047 });
+        lines.push({ text: `Hangar: ${summary}`, color: 0xffffff });
     }
-    lines.push({ text: 'Mining disabled — mine moons, belts, or comets', color: 0x94a3b8 });
+    lines.push({ text: 'Mining disabled — mine moons, belts, or comets', color: 0x8c8c94 });
     return {
         title: planet.name,
         role,
@@ -295,7 +304,7 @@ export class MegaSystemMap {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 12,
                 fontWeight: 'bold',
-                fill: 0x7dd3fc,
+                fill: 0xffffff,
             },
         });
         this.titleText.anchor.set(0, 0.5);
@@ -306,7 +315,7 @@ export class MegaSystemMap {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 10,
                 fontWeight: 'bold',
-                fill: 0xfbbf24,
+                fill: 0xb8b8b8,
             },
         });
         this.sensorBadgeText.anchor.set(1, 0.5);
@@ -317,7 +326,7 @@ export class MegaSystemMap {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 10,
                 fontWeight: 'bold',
-                fill: 0xe2e8f0,
+                fill: 0xc8ccd2,
             },
         });
         this.closeText.anchor.set(1, 0.5);
@@ -333,7 +342,7 @@ export class MegaSystemMap {
             style: {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 9.5,
-                fill: 0xcbd5e1,
+                fill: 0xb8b8b8,
             },
         });
         this.footerLeftText.anchor.set(0, 0.5);
@@ -343,7 +352,7 @@ export class MegaSystemMap {
             style: {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 9.5,
-                fill: 0x93c5fd,
+                fill: 0x9a9a9a,
             },
         });
         this.footerRightText.anchor.set(1, 0.5);
@@ -354,8 +363,8 @@ export class MegaSystemMap {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 8.5,
                 fontWeight: 'bold',
-                fill: 0xf59e0b,
-                stroke: { color: 0x030712, width: 2 },
+                fill: 0xb8a678,
+                stroke: { color: 0x050507, width: 2 },
             },
         });
         this.perimeterLabel.anchor.set(0.5, 1);
@@ -372,7 +381,7 @@ export class MegaSystemMap {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 11.5,
                 fontWeight: 'bold',
-                fill: 0xf8fafc,
+                fill: 0xffffff,
             },
         });
         this.inspectorCloseText = new PIXI.Text({
@@ -381,7 +390,7 @@ export class MegaSystemMap {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 10.5,
                 fontWeight: 'bold',
-                fill: 0x94a3b8,
+                fill: 0x9a9a9a,
             },
         });
         this.inspectorCloseText.anchor.set(1, 0);
@@ -397,7 +406,7 @@ export class MegaSystemMap {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 8.5,
                 fontWeight: 'bold',
-                fill: 0x60c8ff,
+                fill: 0xc8ccd2,
             },
         });
         this.inspectorDistText = new PIXI.Text({
@@ -405,7 +414,7 @@ export class MegaSystemMap {
             style: {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 8.5,
-                fill: 0x94a3b8,
+                fill: 0x9a9a9a,
             },
         });
         this.inspectorContainer.addChild(
@@ -657,23 +666,22 @@ export class MegaSystemMap {
 
         this.frameGraphics.clear();
         this.frameGraphics
-            .roundRect(layout.x, layout.y, layout.width, layout.height, 10)
-            .fill({ color: 0x050b16, alpha: 0.94 })
-            .stroke({ width: 1.5, color: 0x2a6999, alpha: 0.92 });
+            .rect(layout.x, layout.y, layout.width, layout.height)
+            .fill({ color: 0x060608, alpha: 0.95 })
+            .stroke({ width: 1, color: 0x4b525c, alpha: 0.95 });
         // Header strip
         this.frameGraphics
-            .roundRect(layout.x + 2, layout.y + 2, layout.width - 4, HEADER_HEIGHT - 2, 8)
-            .fill({ color: 0x0d2138, alpha: 0.96 });
+            .rect(layout.x + 1, layout.y + 1, layout.width - 2, HEADER_HEIGHT - 1)
+            .fill({ color: 0x111317, alpha: 0.98 });
         // Footer strip
         this.frameGraphics
-            .roundRect(
-                layout.x + 2,
+            .rect(
+                layout.x + 1,
                 layout.y + layout.height - FOOTER_HEIGHT,
-                layout.width - 4,
-                FOOTER_HEIGHT - 2,
-                8,
+                layout.width - 2,
+                FOOTER_HEIGHT - 1,
             )
-            .fill({ color: 0x0a192b, alpha: 0.96 });
+            .fill({ color: 0x0d0f12, alpha: 0.98 });
 
         this.viewportContainer.position.set(mapOriginX, mapOriginY);
         this.viewportMask.clear();
@@ -685,14 +693,14 @@ export class MegaSystemMap {
 
         if (sensor.fullSystem) {
             const badge = sensor.source === 'outfit'
-                ? 'DEEP-SPACE SCANNER ONLINE'
-                : 'CAPITAL SENSOR SUITE ONLINE';
+                ? 'DEEP-SPACE SCANNER'
+                : 'CAPITAL SENSORS';
             if (this.sensorBadgeText.text !== badge) this.sensorBadgeText.text = badge;
-            if (this.sensorBadgeText.style.fill !== 0x38f2ff) this.sensorBadgeText.style.fill = 0x38f2ff;
+            if (this.sensorBadgeText.style.fill !== 0xe2e4e8) this.sensorBadgeText.style.fill = 0xe2e4e8;
         } else {
             const badge = `LOCAL SENSORS (${Math.round(sensor.range)}u)`;
             if (this.sensorBadgeText.text !== badge) this.sensorBadgeText.text = badge;
-            if (this.sensorBadgeText.style.fill !== 0xfbbf24) this.sensorBadgeText.style.fill = 0xfbbf24;
+            if (this.sensorBadgeText.style.fill !== 0x9a9a9a) this.sensorBadgeText.style.fill = 0x9a9a9a;
         }
 
         // Draw orbital reference rings, crosshairs, and outer perimeter ring
@@ -700,24 +708,24 @@ export class MegaSystemMap {
         for (const ringWorld of [1_500, 3_000]) {
             this.gridGraphics
                 .circle(cx, cy, ringWorld * scale)
-                .stroke({ width: 1, color: 0x17395c, alpha: 0.55 });
+                .stroke({ width: 1, color: 0x252930, alpha: 0.6 });
         }
         const safePx = MEGA_SAFE_RADIUS * scale;
         const playerDist = Math.hypot(playerPos.x, playerPos.y);
         const outsideSafe = playerDist >= MEGA_SAFE_RADIUS;
-        const perimeterColor = outsideSafe ? 0xff453a : 0xd97706;
+        const perimeterColor = outsideSafe ? 0xd94848 : 0x7c6a4a;
         this.gridGraphics
             .circle(cx, cy, safePx)
-            .stroke({ width: 1.8, color: perimeterColor, alpha: outsideSafe ? 0.92 : 0.72 });
+            .stroke({ width: 1.3, color: perimeterColor, alpha: outsideSafe ? 0.92 : 0.72 });
 
         this.gridGraphics
             .moveTo(cx - mapRadiusPx, cy)
             .lineTo(cx + mapRadiusPx, cy)
-            .stroke({ width: 1, color: 0x13304f, alpha: 0.4 });
+            .stroke({ width: 1, color: 0x1d2026, alpha: 0.55 });
         this.gridGraphics
             .moveTo(cx, cy - mapRadiusPx)
             .lineTo(cx, cy + mapRadiusPx)
-            .stroke({ width: 1, color: 0x13304f, alpha: 0.4 });
+            .stroke({ width: 1, color: 0x1d2026, alpha: 0.55 });
 
         this.perimeterLabel.position.set(cx, Math.max(14, cy - safePx - 4));
         if (this.perimeterLabel.style.fill !== perimeterColor) {
@@ -744,27 +752,57 @@ export class MegaSystemMap {
         let spriteIdx = 0;
         let labelIdx = 0;
 
-        // Planets and Space Stations with proportionally scaled live miniature sprites
+        // Index parent planet positions so Sol moons draw subtle local orbit rings around their parent.
+        const planetById = new Map<string, MegaMapPlanetEntry>();
+        const planetByLowerName = new Map<string, MegaMapPlanetEntry>();
+        for (let i = 0; i < planets.length; i++) {
+            const p = planets[i]!;
+            if (p.planetId) planetById.set(p.planetId, p);
+            if (p.name) planetByLowerName.set(p.name.trim().toLowerCase(), p);
+        }
+        for (let i = 0; i < planets.length; i++) {
+            const moon = planets[i]!;
+            const moonSpec = getMegaMoonSpec(moon.name);
+            if (!moonSpec) continue;
+            const parent = planetById.get(moonSpec.parentIdHint)
+                ?? planetByLowerName.get(moonSpec.parentName.toLowerCase());
+            if (!parent) continue;
+            const parentX = cx + parent.pos.x * scale;
+            const parentY = cy + parent.pos.y * scale;
+            const orbitR = Math.hypot(moon.pos.x - parent.pos.x, moon.pos.y - parent.pos.y) * scale;
+            if (orbitR >= 4 && orbitR <= 120) {
+                this.gridGraphics
+                    .circle(parentX, parentY, orbitR)
+                    .stroke({ width: 0.8, color: 0x3a4048, alpha: 0.5 });
+            }
+        }
+
+        // Track placed label boxes so closely orbiting planet+moon labels avoid overlapping.
+        const placedLabelBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+
+        // Planets, Moons, and Space Stations with proportionally scaled live miniature sprites
         for (let i = 0; i < planets.length; i++) {
             const planet = planets[i]!;
             const px = cx + planet.pos.x * scale;
             const py = cy + planet.pos.y * scale;
             const isNav = planet.uuid === navTargetUuid || planet.uuid === targetUuid;
+            const isDwarf = isMegaDwarfPlanetId(planet.planetId);
+            const isMoon = isMegaMoonName(planet.name);
+            const isMinorBody = isDwarf || isMoon;
             const accent = planet.isStation
-                ? 0x38e8ff
+                ? 0xd4d4d8
                 : planet.isInhabited
-                    ? 0x60c8ff
-                    : 0xf59e0b;
+                    ? 0xa8b4c2
+                    : 0x808088;
             const tex = planet.texture;
             const hasTex = Boolean(tex && tex !== PIXI.Texture.EMPTY && tex.width > 1 && tex.height > 1);
-            let iconRadius = planet.isStation ? 6.5 : 8;
+            let iconRadius = isMinorBody ? 4.5 : (planet.isStation ? 6.5 : 8);
 
             if (hasTex && tex) {
                 const sprite = this.getPlanetSprite(spriteIdx++);
                 if (sprite.texture !== tex) sprite.texture = tex;
                 const maxDim = Math.max(1, tex.width, tex.height);
-                const isDwarf = isMegaDwarfPlanetId(planet.planetId);
-                const iconSize = computeMapPlanetIconSize(maxDim, 19, 7.5, 28, planet.isStation, isDwarf);
+                const iconSize = computeMapPlanetIconSize(maxDim, 19, 7.5, 28, planet.isStation, isMinorBody);
                 iconRadius = iconSize * 0.5;
                 sprite.scale.set(iconSize / maxDim);
                 sprite.position.set(px, py);
@@ -772,8 +810,10 @@ export class MegaSystemMap {
 
                 if (isNav && targetBlink) {
                     this.overlayGraphics.circle(px, py, iconRadius + 2.5).stroke({ width: 2.2, color: 0xffea00, alpha: 1 });
-                } else {
+                } else if (!isMinorBody || planet.isInhabited) {
                     this.overlayGraphics.circle(px, py, iconRadius + 1.6).stroke({ width: 1.15, color: accent, alpha: 0.8 });
+                } else {
+                    this.overlayGraphics.circle(px, py, iconRadius + 1.1).stroke({ width: 0.8, color: accent, alpha: 0.45 });
                 }
             } else {
                 if (planet.isStation) {
@@ -790,19 +830,45 @@ export class MegaSystemMap {
                 }
             }
 
-            const tag = planet.isStation ? ' (+25%)' : (!planet.isInhabited ? ' [MINE]' : '');
+            const tag = planet.isStation
+                ? ' (+25%)'
+                : (!planet.isInhabited && !isMinorBody ? ' [MINE]' : '');
             const label = this.getLabel(labelIdx++);
             const labelText = `${planet.name}${tag}`;
             if (label.text !== labelText) label.text = labelText;
             const labelFill = isNav
-                ? 0xfff3a0
-                : planet.isStation
-                    ? 0x99f6ff
-                    : planet.isInhabited
-                        ? 0xe0f2fe
-                        : 0xfde68a;
+                ? 0xffff00
+                : planet.isStation || planet.isInhabited
+                    ? 0xffffff
+                    : isMinorBody
+                        ? 0x9a9a9a
+                        : 0xc8ccd2;
             if (label.style.fill !== labelFill) label.style.fill = labelFill;
-            label.position.set(px, py + iconRadius + 3.5);
+            const estW = Math.max(26, labelText.length * 5.6);
+            const estH = 11;
+            const belowY = py + iconRadius + 3.5;
+            const aboveY = py - iconRadius - estH - 2.5;
+            const overlaps = (lx: number, ly: number) => {
+                const x1 = lx - estW * 0.5;
+                const x2 = lx + estW * 0.5;
+                const y1 = ly;
+                const y2 = ly + estH;
+                for (let b = 0; b < placedLabelBoxes.length; b++) {
+                    const box = placedLabelBoxes[b]!;
+                    if (x1 < box.x2 && x2 > box.x1 && y1 < box.y2 && y2 > box.y1) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            const labelY = overlaps(px, belowY) && !overlaps(px, aboveY) ? aboveY : belowY;
+            placedLabelBoxes.push({
+                x1: px - estW * 0.5,
+                y1: labelY,
+                x2: px + estW * 0.5,
+                y2: labelY + estH,
+            });
+            label.position.set(px, labelY);
             label.visible = true;
 
             this.hitTargets.push({
@@ -811,7 +877,7 @@ export class MegaSystemMap {
                 name: planet.name,
                 x: px,
                 y: py,
-                hitRadius: Math.max(18, iconRadius + 8),
+                hitRadius: Math.max(isMinorBody ? 14 : 18, iconRadius + 8),
             });
         }
         for (let i = spriteIdx; i < this.planetSprites.length; i++) {
@@ -825,8 +891,8 @@ export class MegaSystemMap {
             const sensorPx = sensor.range * scale;
             this.overlayGraphics
                 .circle(pScreenX, pScreenY, sensorPx)
-                .fill({ color: 0x38bdf8, alpha: 0.05 })
-                .stroke({ width: 1.2, color: 0x38bdf8, alpha: 0.48 });
+                .fill({ color: 0xffffff, alpha: 0.03 })
+                .stroke({ width: 1, color: 0x525864, alpha: 0.55 });
         }
 
         // Live ships (filtered by sensor suite)
@@ -845,23 +911,23 @@ export class MegaSystemMap {
             } else if (ship.isPlayer) {
                 this.overlayGraphics
                     .poly([sx, sy - 5.5, sx + 5.5, sy, sx, sy + 5.5, sx - 5.5, sy])
-                    .fill({ color: isTarget && targetBlink ? 0xffffff : 0x00f5ff, alpha: 1 });
+                    .fill({ color: 0xffffff, alpha: 1 });
                 if (ship.label) {
                     const pLabel = this.getLabel(labelIdx++);
                     if (pLabel.text !== ship.label) pLabel.text = ship.label;
-                    if (pLabel.style.fill !== 0x67e8f9) pLabel.style.fill = 0x67e8f9;
+                    if (pLabel.style.fill !== 0xe2e4e8) pLabel.style.fill = 0xe2e4e8;
                     pLabel.position.set(sx, sy + 7);
                     pLabel.visible = true;
                 }
             } else {
                 const radius = ship.tier >= 5 ? 4.4 : ship.tier >= 3 ? 3.4 : 2.5;
                 const fill = ship.isHostile
-                    ? 0xff453a
+                    ? 0xe05252
                     : ship.isEscort
-                        ? 0x4ade80
+                        ? 0xa8d8a8
                         : ship.tier >= 4
-                            ? 0xfb923c
-                            : 0x94a3b8;
+                            ? 0xd4c4a0
+                            : 0x9096a0;
                 this.overlayGraphics
                     .circle(sx, sy, isTarget && targetBlink ? radius + 1.5 : radius)
                     .fill({ color: isTarget && targetBlink ? 0xffffff : fill, alpha: 0.92 });
@@ -925,10 +991,10 @@ export class MegaSystemMap {
             this.overlayGraphics
                 .moveTo(kx, ky)
                 .lineTo(kx + bx * 14, ky + by * 14)
-                .stroke({ width: 2, color: 0x38bdf8, alpha: 0.72 });
+                .stroke({ width: 1.5, color: 0xb8c4d0, alpha: 0.65 });
             this.overlayGraphics
-                .circle(kx, ky, 3)
-                .fill({ color: 0xe0f2fe, alpha: 0.96 });
+                .circle(kx, ky, 2.6)
+                .fill({ color: 0xffffff, alpha: 0.95 });
         }
 
         // Compact Corner Inspector Card when a planet/station is selected
@@ -950,9 +1016,9 @@ export class MegaSystemMap {
             this.inspectorContainer.position.set(cardX, cardY);
             this.inspectorBg.clear();
             this.inspectorBg
-                .roundRect(0, 0, cardW, cardH, 7)
-                .fill({ color: 0x071224, alpha: 0.95 })
-                .stroke({ width: 1.25, color: summary.roleColor, alpha: 0.9 });
+                .rect(0, 0, cardW, cardH)
+                .fill({ color: 0x08080a, alpha: 0.96 })
+                .stroke({ width: 1, color: 0x525864, alpha: 0.95 });
 
             if (this.inspectorTitleText.text !== summary.title) {
                 this.inspectorTitleText.text = summary.title;
@@ -973,6 +1039,19 @@ export class MegaSystemMap {
             }
             this.inspectorDistText.position.set(10, 36);
 
+            while (this.inspectorLines.length < summary.lines.length) {
+                const extraLine = new PIXI.Text({
+                    text: '',
+                    style: {
+                        fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                        fontSize: 9,
+                        fill: 0xe2e8f0,
+                    },
+                });
+                extraLine.visible = false;
+                this.inspectorLines.push(extraLine);
+                this.inspectorContainer.addChild(extraLine);
+            }
             for (let i = 0; i < this.inspectorLines.length; i++) {
                 const lineEl = this.inspectorLines[i]!;
                 const entry = summary.lines[i];

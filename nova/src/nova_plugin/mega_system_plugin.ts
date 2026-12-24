@@ -40,7 +40,6 @@ import {
     computeSolarGravityAccelForBody,
     computeSolarGravityAccelForShip,
     isMegaCustomPlanetId,
-    megaCustomPlanetOrbitPosition,
     MEGA_GUARDIAN_BOUNTY_CREDITS,
     MEGA_GUARDIAN_RADIUS,
     MEGA_MAX_ACTIVE_GUARDIANS,
@@ -50,8 +49,8 @@ import {
     MEGA_STAR_CORONA_RADIUS,
     MEGA_STAR_HEAT_DPS,
     MEGA_STAR_RADIUS,
-    megaSystemPlanetOrbitPosition,
     megaSystemSlingshotSwarmSpawn,
+    resolveMegaSystemOrbitPositions,
     resolveMegaSystemStellarRoles,
     sortMegaSystemPlanetIds,
 } from './mega_system_layout';
@@ -244,23 +243,27 @@ export const MegaSystemPlanetLayoutSystem = new System({
         const sortedDwarfs = [...dwarfPlanets].sort((a, b) => a[1].id.localeCompare(b[1].id));
         const allSorted = [...sortedRegular, ...sortedDwarfs];
 
-        const sig = allSorted.map(row => `${row[0]}:${row[1].id}:${row[3] ? 1 : 0}`).join('|');
+        const sig = allSorted
+            .map(row => `${row[0]}:${row[1].id}:${row[3] ? 1 : 0}:${row[1].name || row[3]?.name || ''}`)
+            .join('|');
         if (runtime.laidOutPlanetIds === sig) {
             return;
         }
         runtime.laidOutPlanetIds = sig;
-        const roles = resolveMegaSystemStellarRoles(
-            allSorted.map(([, planet, , planetData]) => ({
-                id: planet.id,
-                flags: planet.flags ?? planetData?.flags,
-                canLand: planet.canLand ?? planetData?.canLand,
-                inhabited: planet.inhabited ?? planetData?.inhabited,
-                name: planet.name ?? planetData?.name,
-            })),
-        );
+        const stellarDescriptors = allSorted.map(([, planet, , planetData]) => ({
+            id: planet.id,
+            flags: planet.flags ?? planetData?.flags,
+            canLand: planet.canLand ?? planetData?.canLand,
+            inhabited: planet.inhabited ?? planetData?.inhabited,
+            name: planet.name || planetData?.name,
+        }));
+        const roles = resolveMegaSystemStellarRoles(stellarDescriptors);
+        const orbitPositions = resolveMegaSystemOrbitPositions(stellarDescriptors);
         for (let i = 0; i < sortedRegular.length; i++) {
             const [, planet, movement, planetData] = sortedRegular[i]!;
-            const [ox, oy] = megaSystemPlanetOrbitPosition(i, sortedRegular.length);
+            const resolvedPos = orbitPositions.get(planet.id);
+            if (!resolvedPos) continue;
+            const [ox, oy] = resolvedPos;
             movement.position = new Position(ox, oy);
             const role = roles.get(planet.id);
             if (role) {
@@ -279,7 +282,7 @@ export const MegaSystemPlanetLayoutSystem = new System({
         }
         for (let i = 0; i < sortedDwarfs.length; i++) {
             const [, planet, movement, planetData] = sortedDwarfs[i]!;
-            const customPos = megaCustomPlanetOrbitPosition(planet.id);
+            const customPos = orbitPositions.get(planet.id);
             if (!customPos) continue;
             const [ox, oy] = customPos;
             movement.position = new Position(ox, oy);

@@ -50,7 +50,7 @@ import {
     playerConquestFaction,
 } from './conquest_config';
 import {
-    megaSystemPlanetOrbitPositionForId,
+    resolveMegaSystemOrbitPositions,
     resolveMegaSystemStellarRoles,
 } from './mega_system_layout';
 import {
@@ -1200,6 +1200,7 @@ export class CombatLedger {
             && isMegaMode
             && Boolean(system?.planets);
         let megaActivePlanetIds: string[] | undefined;
+        let megaResolvedOrbits: Map<string, [number, number]> | undefined;
         let megaResolvedRoles: ReturnType<typeof resolveMegaSystemStellarRoles> | undefined;
         if (isMegaPortAction && system?.planets) {
             const loadedStellars = await Promise.all(
@@ -1218,6 +1219,7 @@ export class CombatLedger {
             );
             const filteredStellars = loadedStellars.filter(s => !isWormholeOrHypergateStellar(s));
             megaActivePlanetIds = filteredStellars.map(s => s.id);
+            megaResolvedOrbits = resolveMegaSystemOrbitPositions(filteredStellars);
             megaResolvedRoles = resolveMegaSystemStellarRoles(filteredStellars);
         }
 
@@ -1287,9 +1289,7 @@ export class CombatLedger {
                     assert(inhabitedForArena, `${planet.name || planet.id} has no usable spaceport`);
                 }
                 if (authority.position && planet.position) {
-                    const megaOrbitPos = megaActivePlanetIds
-                        ? megaSystemPlanetOrbitPositionForId(megaActivePlanetIds, planet.id)
-                        : undefined;
+                    const megaOrbitPos = megaResolvedOrbits?.get(planet.id);
                     const effectivePlanetPos = megaOrbitPos ?? planet.position;
                     const dx = Math.abs(authority.position[0] - effectivePlanetPos[0]);
                     const dy = Math.abs(authority.position[1] - effectivePlanetPos[1]);

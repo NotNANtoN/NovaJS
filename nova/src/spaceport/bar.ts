@@ -397,7 +397,7 @@ export class Bar extends MissionBoard {
         sendBtn.textContent = 'Send';
         sendBtn.style.background = '#1e3a5f';
         sendBtn.style.color = '#e0f2fe';
-        sendBtn.style.border = '1px solid #38bdf8';
+        sendBtn.style.border = '1px solid #525864';
         sendBtn.style.borderRadius = '3px';
         sendBtn.style.padding = '4px 10px';
         sendBtn.style.fontFamily = 'Geneva, Arial, sans-serif';

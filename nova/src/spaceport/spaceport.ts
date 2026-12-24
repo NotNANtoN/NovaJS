@@ -236,12 +236,12 @@ export class Spaceport extends Menu<Entity> {
     private repairNotice = new PIXI.Text({
         text: "",
         style: {
-            fontFamily: "Geneva", fontSize: 10, fill: 0x7dd3fc,
+            fontFamily: "Geneva", fontSize: 10, fill: 0xd4d4d8,
             align: "left", wordWrap: true, wordWrapWidth: 288,
         },
     });
     private lastRepairText = '';
-    private lastRepairFill = 0x7dd3fc;
+    private lastRepairFill = 0xd4d4d8;
     private activeDialogOpen = false;
     private repairInterval?: ReturnType<typeof setInterval>;
     private repairCompleteTimer?: ReturnType<typeof setTimeout>;
@@ -945,15 +945,15 @@ export class Spaceport extends Menu<Entity> {
         this.repairBanner.position.set(-151, 232);
         this.repairBanner.visible = false;
         this.repairBannerBg
-            .roundRect(0, 0, 302, 20, 4)
-            .fill({ color: 0x0b1220, alpha: 0.92 })
-            .stroke({ width: 1, color: 0x38bdf8, alpha: 0.65 });
+            .rect(0, 0, 302, 20)
+            .fill({ color: 0x08080a, alpha: 0.92 })
+            .stroke({ width: 1, color: 0x4b525c, alpha: 0.9 });
         this.repairNotice.position.set(8, 4);
         this.repairBanner.addChild(this.repairBannerBg, this.repairNotice);
         this.container.addChild(this.repairBanner);
     }
 
-    private setRepairBannerText(text: string, fill = 0x7dd3fc): void {
+    private setRepairBannerText(text: string, fill = 0xd4d4d8): void {
         if (!this.repairNotice || this.repairNotice.destroyed) {
             this.lastRepairText = '';
             return;
@@ -997,7 +997,7 @@ export class Spaceport extends Menu<Entity> {
             if (this.repairInterval === undefined) {
                 this.startLandedRepairTicker(this.input, Date.now());
             } else {
-                this.setRepairBannerText(this.formatRepairStatus(this.input), 0x7dd3fc);
+                this.setRepairBannerText(this.formatRepairStatus(this.input), 0xd4d4d8);
             }
         } else {
             this.stopLandedRepairTicker();
@@ -1083,9 +1083,9 @@ export class Spaceport extends Menu<Entity> {
         }
         this.onUpdateShip?.(ship);
         if (repaired.complete) {
-            this.setRepairBannerText('Repairs complete.', 0x4ade80);
+            this.setRepairBannerText('Repairs complete.', 0xffffff);
         } else {
-            this.setRepairBannerText(this.formatRepairStatus(ship), 0x7dd3fc);
+            this.setRepairBannerText(this.formatRepairStatus(ship), 0xd4d4d8);
         }
         return repaired.complete;
     }

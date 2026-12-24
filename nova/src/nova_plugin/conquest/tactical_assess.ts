@@ -86,6 +86,7 @@ export interface BotTacticalCache {
     bestWinnableTargetDist?: number;
     bestWinnableTargetHpRatio?: number;
     bestWinnableTargetHasGrudge?: boolean;
+    bestWinnableTargetIsDisabled?: boolean;
     planetDangerMap?: Map<string, number>;
 }
 
@@ -111,6 +112,8 @@ export interface TacticalShipSummary {
     combatRating: number;
     isRogue: boolean;
     spawnProtected: boolean;
+    safeOrbit: boolean;
+    isDisabled: boolean;
 }
 
 export interface DyingShipHazard {
@@ -172,8 +175,7 @@ export function buildTacticalShipSummaries(
         }
 
         if (
-            candidateDisabled
-            || candidatePlayerDeath
+            candidatePlayerDeath
             || candidateJump?.phase === 'departing'
             || candidateJump?.phase === 'arriving'
             || (candidateCloak?.cloaked && (candidateCloak.alpha ?? 1) < 0.5)
@@ -247,6 +249,8 @@ export function buildTacticalShipSummaries(
                 combatRating: profile.combatRating,
                 isRogue: candRogue,
                 spawnProtected: Boolean(row[20]?.spawnProtected),
+                safeOrbit: Boolean(row[20]?.safeOrbit),
+                isDisabled: Boolean(candidateDisabled),
             };
             tacticalShipScratch[count] = entry;
         } else {
@@ -271,6 +275,8 @@ export function buildTacticalShipSummaries(
             entry.combatRating = profile.combatRating;
             entry.isRogue = candRogue;
             entry.spawnProtected = Boolean(row[20]?.spawnProtected);
+            entry.safeOrbit = Boolean(row[20]?.safeOrbit);
+            entry.isDisabled = Boolean(candidateDisabled);
         }
         if (runtime) {
             runtime.shipCombatRatingByUuid.set(candidateUuid, profile.combatRating);
@@ -427,7 +433,7 @@ export function assessLocalForceBalanceInto(
             if (!isAllyCand) continue;
             if (cand.tier >= 3 && cand.hpRatio < 0.28) {
                 hasCrippledJackpot = true;
-            } else if (cand.hpRatio >= 0.5) {
+            } else if (!cand.isDisabled && cand.hpRatio >= 0.5) {
                 healthyAlliesNearby++;
             }
         }
@@ -457,7 +463,7 @@ export function assessLocalForceBalanceInto(
     }
     for (let i = 0; i < tacticalShipScratch.length; i++) {
         const cand = tacticalShipScratch[i]!;
-        if (cand.uuid === botUuid) continue;
+        if (cand.uuid === botUuid || cand.isDisabled) continue;
         const isRogueTraitor = !isFfa && cand.isRogue;
         const isAlly = !isFfa && !selfRogue && !isRogueTraitor && (
             cand.govtId === botFaction
@@ -492,7 +498,21 @@ export function assessLocalForceBalanceInto(
         ? selfRating
         : selfRating + Math.max(0, out.localAllyRating - selfRating) * 0.65;
 
-    let bestWinnableUtility = -Infinity;
+    let bestLiveUtility = -Infinity;
+    let bestLiveUuid: string | undefined;
+    let bestLiveRating = 0;
+    let bestLiveDist = Infinity;
+    let bestLiveHpRatio = 1;
+    let bestLiveHasGrudge = false;
+
+    let bestDisabledUtility = -Infinity;
+    let bestDisabledUuid: string | undefined;
+    let bestDisabledDist = Infinity;
+    let bestDisabledHpRatio = 1;
+    let bestDisabledHasGrudge = false;
+
+    let liveLastAttackerPresent = false;
+    out.bestWinnableTargetIsDisabled = false;
 
     // Pass 2: evaluate hostile threats, planet danger pressure, and strength-gated winnable targets
     for (let i = 0; i < tacticalShipScratch.length; i++) {
@@ -547,7 +567,62 @@ export function assessLocalForceBalanceInto(
             continue;
         }
 
-        // Record net planet danger pressure for every landable planet within 700u of this hostile
+        const dx = wrappedDelta(posX, cand.x);
+        const dy = wrappedDelta(posY, cand.y);
+        const dSq = dx * dx + dy * dy;
+
+        // Disabled hulks pose ZERO combat threat, never pressure planets, and never trigger retreat,
+        // but remain eligible low-priority bounty kills when the bot isn't busy fighting live threats!
+        if (cand.isDisabled) {
+            if (dSq > MAX_PURSUIT_RANGE_SQ) {
+                continue;
+            }
+            // Tier 0 Shuttles stay focused on gathering/upgrading (don't drop spawn protection),
+            // and light fighters avoid stalling on heavy capitals whose shields still regenerate.
+            if (selfEffectiveTier < 1 || cand.tier > selfEffectiveTier + 2) {
+                continue;
+            }
+            if (
+                (cand.spawnProtected && selfEffectiveTier >= 2)
+                || (cand.safeOrbit && (cand.spawnProtected || cand.tier === 0))
+            ) {
+                if (!hasRememberedAttackGrudge && candidateUuid !== lastAttacker) {
+                    continue;
+                }
+            }
+            // Don't fly into a port's safe-orbit aura to poach an unengaged disabled ship (triggers port defense!)
+            if (
+                cand.safeOrbit
+                && candidateUuid !== currentTargetUuid
+                && candidateUuid !== lastAttacker
+            ) {
+                continue;
+            }
+            const dist = Math.sqrt(dSq);
+            const rawAttackerCount = attackerCounts.get(candidateUuid) ?? 0;
+            const alreadyTargetedByCount = currentTargetUuid === candidateUuid
+                ? Math.max(0, rawAttackerCount - 1)
+                : rawAttackerCount;
+            const hasGrudge = Boolean(
+                memFromExisting(existingMem, nowMs, dist),
+            );
+            const proximityScore = 1_200 / (dist + 180);
+            const bountyScore = 1.4 + Math.min(3.5, cand.tier * 0.75);
+            const continuityBonus = candidateUuid === currentTargetUuid ? 3.8 : 0;
+            const saturationPenalty = Math.min(4, alreadyTargetedByCount) * -1.4;
+            const grudgeBonus = hasGrudge ? 1.2 : 0;
+            const disabledUtility = proximityScore + bountyScore + continuityBonus + saturationPenalty + grudgeBonus;
+            if (disabledUtility > bestDisabledUtility) {
+                bestDisabledUtility = disabledUtility;
+                bestDisabledUuid = candidateUuid;
+                bestDisabledDist = dist;
+                bestDisabledHpRatio = cand.hpRatio;
+                bestDisabledHasGrudge = hasGrudge;
+            }
+            continue;
+        }
+
+        // Record net planet danger pressure for every landable planet within 700u of this live hostile
         if (systemPlanets && systemPlanets.length > 0) {
             for (let pIdx = 0; pIdx < systemPlanets.length; pIdx++) {
                 const planet = systemPlanets[pIdx]!;
@@ -563,10 +638,6 @@ export function assessLocalForceBalanceInto(
                 }
             }
         }
-
-        const dx = wrappedDelta(posX, cand.x);
-        const dy = wrappedDelta(posY, cand.y);
-        const dSq = dx * dx + dy * dy;
 
         if (dSq < out.closestEnemyDistSq) {
             out.closestEnemyDistSq = dSq;
@@ -589,6 +660,9 @@ export function assessLocalForceBalanceInto(
             : undefined;
         const isDirectAttacker = candidateUuid === lastAttacker
             || botTargetByUuidScratch.get(candidateUuid) === botUuid;
+        if (candidateUuid === lastAttacker) {
+            liveLastAttackerPresent = true;
+        }
         const isActivelyFighting = candidateUuid === currentTargetUuid && botState.mode === 'attack';
 
         // Snapshot prior memory timestamps BEFORE refreshing observation so an unseen
@@ -683,8 +757,10 @@ export function assessLocalForceBalanceInto(
             continue;
         }
         if (
-            cand.spawnProtected
-            && selfEffectiveTier >= 2
+            (
+                (cand.spawnProtected && selfEffectiveTier >= 2)
+                || (cand.safeOrbit && (cand.spawnProtected || cand.tier === 0))
+            )
             && !hasRememberedAttackGrudge
             && candidateUuid !== lastAttacker
         ) {
@@ -738,16 +814,65 @@ export function assessLocalForceBalanceInto(
             cosForwardAngle,
             recentlyRemembered,
         });
-        if (utility > bestWinnableUtility) {
-            bestWinnableUtility = utility;
-            out.bestWinnableTargetUuid = candidateUuid;
-            out.bestWinnableTargetRating = cand.combatRating;
-            out.bestWinnableTargetDist = dist;
-            out.bestWinnableTargetHpRatio = cand.hpRatio;
-            out.bestWinnableTargetHasGrudge = hasGrudge;
-            out.bestEnemyUuid = candidateUuid;
+        if (utility > bestLiveUtility) {
+            bestLiveUtility = utility;
+            bestLiveUuid = candidateUuid;
+            bestLiveRating = cand.combatRating;
+            bestLiveDist = dist;
+            bestLiveHpRatio = cand.hpRatio;
+            bestLiveHasGrudge = hasGrudge;
         }
     }
+
+    // Choose between live winnable targets and disabled bounty hulks:
+    // - When actively engaged/threatened by live ships, prioritize live combatants.
+    // - When uncontested (or just disabled its own duel target with no immediate threat),
+    //   finish off the stranded ship to collect the bounty!
+    const immediateThreatPresent = (out.strongestImmediateThreatRating ?? 0) > 0;
+    const underActiveLiveCombat = liveLastAttackerPresent
+        || immediateThreatPresent
+        || (bestLiveUuid !== undefined && bestLiveDist <= 750);
+
+    const preferDisabledKill = bestDisabledUuid !== undefined && (
+        bestLiveUuid === undefined
+        || (
+            !underActiveLiveCombat
+            && (bestDisabledUuid === currentTargetUuid || bestDisabledDist <= 950)
+        )
+        || (
+            bestDisabledUuid === currentTargetUuid
+            && bestDisabledDist <= 320
+            && !liveLastAttackerPresent
+            && (out.strongestImmediateThreatDist ?? Infinity) > 450
+            && (bestLiveDist > 450)
+        )
+    );
+
+    if (preferDisabledKill && bestDisabledUuid !== undefined) {
+        out.bestWinnableTargetUuid = bestDisabledUuid;
+        out.bestWinnableTargetRating = 0;
+        out.bestWinnableTargetDist = bestDisabledDist;
+        out.bestWinnableTargetHpRatio = bestDisabledHpRatio;
+        out.bestWinnableTargetHasGrudge = bestDisabledHasGrudge;
+        out.bestWinnableTargetIsDisabled = true;
+        out.bestEnemyUuid = bestDisabledUuid;
+    } else if (bestLiveUuid !== undefined) {
+        out.bestWinnableTargetUuid = bestLiveUuid;
+        out.bestWinnableTargetRating = bestLiveRating;
+        out.bestWinnableTargetDist = bestLiveDist;
+        out.bestWinnableTargetHpRatio = bestLiveHpRatio;
+        out.bestWinnableTargetHasGrudge = bestLiveHasGrudge;
+        out.bestWinnableTargetIsDisabled = false;
+        out.bestEnemyUuid = bestLiveUuid;
+    }
+}
+
+function memFromExisting(
+    mem: { grudgeUntil: number } | undefined,
+    nowMs: number,
+    dist: number,
+): boolean {
+    return Boolean(mem && mem.grudgeUntil > nowMs && dist <= CONQUEST_BOT_MEMORY_REENGAGE_RADIUS);
 }
 
 /**

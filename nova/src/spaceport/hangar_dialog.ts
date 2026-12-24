@@ -116,9 +116,9 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
             titlePosition: { x: 0, y: -252 },
             titleStyle: input => ({
                 ...CLASSIC_MAC_TITLE_FONT,
-                fontSize: 14,
+                fontSize: 13,
                 fontWeight: 'bold',
-                fill: input.entry.rarity === 'jackpot' ? 0xfcd34d : 0x67e8f9,
+                fill: input.entry.rarity === 'jackpot' ? 0xe8e2cc : 0xffffff,
                 align: 'center',
             }),
             sections: [
@@ -137,14 +137,14 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
                             entry.basePrice * (isStation ? (1 + CONQUEST_STATION_BONUS_PERCENT / 100) : 1),
                         );
 
-                        // Big hero showcase box inside upper pane
+                        // Hero showcase well inside upper pane (classic EV Nova monochrome steel framing)
                         const box = new PIXI.Graphics()
-                            .roundRect(-288, -220, 224, 224, 8)
-                            .fill({ color: 0x060c18, alpha: 0.96 })
+                            .rect(-288, -220, 224, 224)
+                            .fill({ color: 0x050507, alpha: 0.96 })
                             .stroke({
-                                color: entry.rarity === 'jackpot' ? 0xf59e0b : 0x38bdf8,
-                                width: 1.6,
-                                alpha: 0.8,
+                                color: 0x4b525c,
+                                width: 1,
+                                alpha: 0.9,
                             });
                         container.addChild(box);
 
@@ -167,9 +167,9 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
                             : '';
                         addMaskedText(container, -44, -214, 330, 88, {
                             ...CLASSIC_MAC_FONT,
-                            fontSize: 11,
-                            fill: entry.rarity === 'jackpot' ? 0xfde68a : 0x7dd3fc,
-                            lineHeight: 18,
+                            fontSize: 10,
+                            fill: 0xd4d4d8,
+                            lineHeight: 17,
                         }, [
                             `${rarityTag}  •  ${roleLine}`,
                             `Stored at ${planetName}: ${entry.tons}t`,
@@ -188,15 +188,15 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
                         addMaskedText(container, -44, -120, 330, 236, {
                             ...CLASSIC_MAC_FONT,
                             fontSize: 10,
-                            fill: 0xf1f5f9,
-                            lineHeight: 15,
+                            fill: 0xffffff,
+                            lineHeight: 14.5,
                         }, loreParts.join('\n\n'));
 
                         // Divider strip text
                         addMaskedText(container, -290, 146, 580, 20, {
                             ...CLASSIC_MAC_FONT,
                             fontSize: 10,
-                            fill: 0x86efac,
+                            fill: 0xd4d4d8,
                             align: 'center',
                         }, profile
                             ? `Automatic discount applies at ${planetName}'s Shipyard / Outfitter while stored here.`
@@ -206,7 +206,7 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
                         addMaskedText(container, -290, 180, 240, 74, {
                             ...CLASSIC_MAC_FONT,
                             fontSize: 9,
-                            fill: 0x94a3b8,
+                            fill: 0x9ca3af,
                             lineHeight: 14,
                         }, 'Tip: Keep 2–3t here for big build discounts, or sell manually when you want credits fast. Space Stations pay +25% bonus.');
                     },
@@ -286,9 +286,9 @@ export class HangarDialog extends Menu<Entity> {
         text: 'Planetary Hangar Storage',
         style: {
             ...CLASSIC_MAC_TITLE_FONT,
-            fontSize: 13,
+            fontSize: 12,
             fontWeight: 'bold',
-            fill: 0x7dd3fc,
+            fill: 0xffffff,
             align: 'center',
         },
     });
@@ -311,7 +311,7 @@ export class HangarDialog extends Menu<Entity> {
         this.headerText = addMaskedText(this.container, -290, -231, 580, 20, {
             ...CLASSIC_MAC_FONT,
             fontSize: 10,
-            fill: 0xcbd5e1,
+            fill: 0xb8b8b8,
             align: 'center',
         });
 
@@ -323,7 +323,7 @@ export class HangarDialog extends Menu<Entity> {
         this.statusText = addMaskedText(this.container, -290, 147, 580, 18, {
             ...CLASSIC_MAC_FONT,
             fontSize: 10,
-            fill: 0x86efac,
+            fill: 0xd4d4d8,
             align: 'center',
         });
 
@@ -334,7 +334,7 @@ export class HangarDialog extends Menu<Entity> {
         addMaskedText(this.container, -290, 182, 240, 74, {
             ...CLASSIC_MAC_FONT,
             fontSize: 9,
-            fill: 0x94a3b8,
+            fill: 0x9a9a9a,
             lineHeight: 15,
         }, `COLLECTIBLE ROLES\n${legendText}`);
 
@@ -448,21 +448,22 @@ export class HangarDialog extends Menu<Entity> {
         this.headerText.text = `Credits: ${formatPrice(Math.floor(playerState?.credits ?? 0))}   •   Stored at ${planetName}: ${totalTons}t`
             + (isStation ? '   •   Station +25% Bonus' : '');
         this.statusText.text = this.statusMessage || 'Select a collectible to inspect its 3D model, discount role, or sell manually.';
+        this.statusText.style.fill = this.statusMessage ? 0xffff00 : 0xd4d4d8;
 
         if (this.entries.length === 0) {
             const emptyBox = new PIXI.Graphics()
-                .roundRect(0, 0, 580, 326, 8)
-                .fill({ color: 0x070e1c, alpha: 0.9 })
-                .stroke({ color: 0x334155, width: 1.2 });
+                .rect(0, 0, 580, 326)
+                .fill({ color: 0x060608, alpha: 0.92 })
+                .stroke({ color: 0x3b4048, width: 1 });
             this.listContainer.addChild(emptyBox);
 
             const emptyText = new PIXI.Text({
                 text: `No rare collectibles stored at ${planetName} yet.\n\nMine comets, Sol dwarf planets (Ceres, Pluto, Haumea, Makemake, Eris, 2026 ED138),\nor combat salvage — rare drops auto-store here when you land!`,
                 style: {
                     ...CLASSIC_MAC_FONT,
-                    fontSize: 11,
-                    fill: 0x94a3b8,
-                    lineHeight: 18,
+                    fontSize: 10,
+                    fill: 0xb8b8b8,
+                    lineHeight: 17,
                     align: 'center',
                     wordWrap: true,
                     wordWrapWidth: 500,
@@ -497,24 +498,23 @@ export class HangarDialog extends Menu<Entity> {
             row.eventMode = 'static';
             row.cursor = 'pointer';
 
-            const accent = entry.rarity === 'jackpot' ? 0xfbbf24 : 0x38bdf8;
             const bg = new PIXI.Graphics()
-                .roundRect(0, 0, 286, rowHeight, 5)
+                .rect(0, 0, 286, rowHeight)
                 .fill({
-                    color: isSelected ? 0x16314c : 0x0a1322,
-                    alpha: isSelected ? 0.96 : 0.85,
+                    color: isSelected ? 0x1e2228 : 0x090a0c,
+                    alpha: isSelected ? 0.96 : 0.88,
                 })
                 .stroke({
-                    color: isSelected ? accent : 0x334155,
-                    width: isSelected ? 1.5 : 0.9,
+                    color: isSelected ? 0x9ca3af : 0x2f333a,
+                    width: 1,
                 });
             row.addChild(bg);
 
             // Row thumbnail well (40x40)
             const thumbBg = new PIXI.Graphics()
-                .roundRect(6, 5, 40, 40, 4)
-                .fill({ color: 0x050a14, alpha: 0.95 })
-                .stroke({ color: accent, width: 0.8, alpha: 0.45 });
+                .rect(6, 5, 40, 40)
+                .fill({ color: 0x040406, alpha: 0.98 })
+                .stroke({ color: 0x3a3f47, width: 0.8, alpha: 0.85 });
             row.addChild(thumbBg);
 
             const rowIndex = i;
@@ -533,8 +533,8 @@ export class HangarDialog extends Menu<Entity> {
                 style: {
                     ...CLASSIC_MAC_FONT,
                     fontSize: 10,
-                    fontWeight: 'bold',
-                    fill: entry.rarity === 'jackpot' ? 0xfcd34d : 0x7dd3fc,
+                    fontWeight: isSelected ? 'bold' : 'normal',
+                    fill: entry.rarity === 'jackpot' ? 0xe8e2cc : 0xffffff,
                 },
             });
             label.position.set(54, 8);
@@ -546,7 +546,7 @@ export class HangarDialog extends Menu<Entity> {
                 style: {
                     ...CLASSIC_MAC_FONT,
                     fontSize: 9,
-                    fill: 0x86efac,
+                    fill: 0xc8ccd2,
                 },
             });
             valueLabel.position.set(54, 32);
@@ -557,7 +557,7 @@ export class HangarDialog extends Menu<Entity> {
                 style: {
                     ...CLASSIC_MAC_FONT,
                     fontSize: 9,
-                    fill: 0xcbd5e1,
+                    fill: 0x9a9fa8,
                 },
             });
             roleTag.anchor.set(1, 0);
@@ -572,23 +572,14 @@ export class HangarDialog extends Menu<Entity> {
             this.listContainer.addChild(row);
         }
 
-        // Right column: HUGE live-animated collectible hero showcase!
+        // Right column: classic EV Nova monochrome display frame for the 3D collectible artwork
         if (selected) {
             const prof = selected.profile ?? getRareMaterialProfile(selected.commodity);
-            const accent = selected.rarity === 'jackpot' ? 0xfbbf24 : 0x38bdf8;
             const stageBg = new PIXI.Graphics()
-                .roundRect(0, 0, 280, 198, 8)
-                .fill({ color: 0x050b16, alpha: 0.96 })
-                .stroke({ color: accent, width: 1.5, alpha: 0.8 });
+                .rect(0, 0, 280, 198)
+                .fill({ color: 0x050507, alpha: 0.96 })
+                .stroke({ color: 0x4b525c, width: 1, alpha: 0.9 });
             this.heroContainer.addChild(stageBg);
-
-            // Subtle radial spotlight behind the floating hero item
-            const glow = new PIXI.Graphics()
-                .circle(140, 98, 66)
-                .fill({ color: accent, alpha: 0.09 })
-                .circle(140, 98, 42)
-                .fill({ color: accent, alpha: 0.08 });
-            this.heroContainer.addChild(glow);
 
             const roleBadge = new PIXI.Text({
                 text: prof ? `${prof.symbol} ${prof.roleTag.toUpperCase()}` : selected.rarity.toUpperCase(),
@@ -596,7 +587,7 @@ export class HangarDialog extends Menu<Entity> {
                     ...CLASSIC_MAC_FONT,
                     fontSize: 9,
                     fontWeight: 'bold',
-                    fill: accent,
+                    fill: selected.rarity === 'jackpot' ? 0xe8e2cc : 0xb8b8b8,
                 },
             });
             roleBadge.anchor.set(0.5, 0);
@@ -620,8 +611,8 @@ export class HangarDialog extends Menu<Entity> {
             addMaskedText(this.heroContainer, 4, 208, 272, 118, {
                 ...CLASSIC_MAC_FONT,
                 fontSize: 10,
-                fill: 0xe2e8f0,
-                lineHeight: 16,
+                fill: 0xffffff,
+                lineHeight: 15.5,
             }, infoLines);
 
             void resolveCollectiblePreviewTexture(this.gameData, selected).then(tex => {

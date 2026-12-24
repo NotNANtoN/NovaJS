@@ -34,7 +34,7 @@ import {
     MEGA_SAFE_RADIUS,
     MEGA_STAR_CORONA_RADIUS,
     megaSystemPlanetOrbitPosition,
-    megaSystemPlanetOrbitPositionForId,
+    resolveMegaSystemOrbitPositions,
 } from './mega_system_layout';
 import {
     ALIEN_GUARDIAN_PRIMARY_HULLS,
@@ -99,7 +99,7 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
         expect(isPurchaseAvailable(fedCarrier, earthPlanet, pState)).toBeTrue();
     });
 
-    it('repositions all planets onto star-centered orbital slots matching megaSystemPlanetOrbitPositionForId', async () => {
+    it('repositions all planets and moons onto star-centered orbital slots matching resolveMegaSystemOrbitPositions', async () => {
         const sim = await createHeadlessConquestSim({
             ruleset: 'ffa_mega',
             initialAsteroidsPerSystem: 8,
@@ -110,23 +110,33 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
         const sysData = sim.gameData.data.System.getCached(CONQUEST_SOL_SYSTEM)!;
 
         const planetPositions = new Map<string, [number, number]>();
+        const stellars: Array<{ id: string; name?: string }> = [];
         for (const ent of world.entities.values()) {
             const planet = ent.components.get(PlanetComponent);
             const mov = ent.components.get(MovementStateComponent);
             if (planet && mov) {
                 planetPositions.set(planet.id, [mov.position.x, mov.position.y]);
+                stellars.push({ id: planet.id, name: planet.name });
             }
         }
         expect(planetPositions.size).toBe(sysData.planets.length);
 
+        const expectedOrbits = resolveMegaSystemOrbitPositions(stellars);
         for (const planetId of sysData.planets) {
             const actual = planetPositions.get(planetId)!;
-            const expected = megaSystemPlanetOrbitPositionForId(sysData.planets, planetId)!;
+            const expected = expectedOrbits.get(planetId)!;
             expect(actual[0]).toBeCloseTo(expected[0], 1);
             expect(actual[1]).toBeCloseTo(expected[1], 1);
             expect(Math.hypot(actual[0], actual[1])).toBeGreaterThanOrEqual(1_400);
             expect(Math.hypot(actual[0], actual[1])).toBeLessThan(MEGA_SAFE_RADIUS);
         }
+
+        // Luna orbits locally around Earth (outside Earth's 220u safe-orbit aura)
+        const earthPos = planetPositions.get('nova:128')!;
+        const lunaPos = planetPositions.get('nova:1282')!;
+        const lunaDistFromEarth = Math.hypot(lunaPos[0] - earthPos[0], lunaPos[1] - earthPos[1]);
+        expect(lunaDistFromEarth).toBeGreaterThan(240);
+        expect(lunaDistFromEarth).toBeLessThan(360);
     });
 
     it('refuses hyperjumps with mega_disabled in ffa_mega', async () => {

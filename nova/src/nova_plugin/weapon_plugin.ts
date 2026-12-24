@@ -21,6 +21,7 @@ import { mod } from '../util/mod';
 import { ControlStateEvent } from './control_state_event';
 import {
     FiredShot,
+    isPointDefenseGuidance,
     SourceComponent,
     WeaponEntries,
     WeaponEntry,
@@ -28,6 +29,10 @@ import {
     WeaponsComponent,
     WeaponsLocalState,
 } from './fire_weapon_plugin';
+import {
+    ArenaProtectionStateResource,
+    isShipWeaponsJammed,
+} from './arena_protection_component';
 import {
     FireIntent,
     FireIntentComponent,
@@ -777,9 +782,10 @@ export const ServerFireIntentSystem = new System({
         Optional(FireLogComponent),
         Optional(SystemIdResource),
         Optional(CombatTelemetryResource),
+        Optional(ArenaProtectionStateResource),
     ] as const,
     step(intent, weapons, multiplayer, platform, weaponEntries, time, uuid,
-        entity, log, systemId, telemetry) {
+        entity, log, systemId, telemetry, protectionState) {
         if (platform !== 'node') return;
         let local = entity.components.get(ServerFireCadenceComponent);
         if (multiplayer.owner === 'server' && !local) return;
@@ -901,11 +907,13 @@ export const ServerFireIntentSystem = new System({
         }
         local.hadIntent = intent !== undefined;
 
+        const weaponsJammed = isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform);
         const active = new Set<string>();
         if (!invalidate) {
             for (const [id, installed] of weapons ?? []) {
                 const weapon = weaponEntries.getCached(id);
                 if (!weapon || weapon.syncAsFireEvent === false) continue;
+                if (weaponsJammed && !isPointDefenseGuidance(weapon.data.guidance)) continue;
                 try {
                     local.cadence.setWeapon(id, {
                         reload: weapon.data.reload,

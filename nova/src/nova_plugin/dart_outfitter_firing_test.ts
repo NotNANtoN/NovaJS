@@ -18,7 +18,8 @@ import { getDefaultGovtData } from 'novadatainterface/GovtData';
 import { AsyncSystemResource } from 'nova_ecs/async_system';
 import { DeltaPlugin } from 'nova_ecs/plugins/delta_plugin';
 import { DeterministicDelayedNetwork } from 'nova_ecs/plugins/delayed_network';
-import { MovementPhysicsComponent } from 'nova_ecs/plugins/movement_plugin';
+import { MovementPhysicsComponent, MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import { Position } from 'nova_ecs/datatypes/position';
 import { Comms, multiplayer, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { KeyboardPlugin } from 'nova_ecs/plugins/keyboard_plugin';
 import { TimePlugin, TimeResource } from 'nova_ecs/plugins/time_plugin';
@@ -26,6 +27,7 @@ import { DefaultMap } from 'nova_ecs/utils';
 import { World } from 'nova_ecs/world';
 import { PlayerStore } from '../server/player_store';
 import { BeamDataComponent } from './beam_plugin';
+import { ArenaProtectionComponent } from './arena_protection_component';
 import { ClientSystemPlugin } from './client_system_plugin';
 import {
     CombatAuthorityComponent,
@@ -588,6 +590,7 @@ async function createClientServerHarness(
             playerShip.components.set(FireSyncLocalStateComponent, preservedFireSync);
         }
         playerShip.components.delete(FireIntentComponent);
+        playerShip.components.delete(ArenaProtectionComponent);
         client.entities.set('player', playerShip);
 
         const settle = options.settleTicksAfterTakeoff ?? 10;
@@ -841,6 +844,11 @@ describe('Vell-os Dart & Outfitter weapon firing regression', () => {
         storesToFlush.push(h.store);
 
         await h.landAndBuyOutfits(['nova:270']);
+
+        // Move outside Earth's safe-orbit port defense zone so firing at stray bots cannot trigger EMP weapon jam
+        h.client.entities.get('player')!.components.get(MovementStateComponent)!.position = new Position(1_500, 0);
+        h.server.entities.get('player')!.components.get(MovementStateComponent)!.position = new Position(1_500, 0);
+        await h.step(2);
 
         const afterPrimary = await h.fireSpacebar(8);
         expect(afterPrimary.clientBeams.get('nova:203')).toBeGreaterThan(0);
@@ -1144,6 +1152,9 @@ describe('Vell-os Dart & Outfitter weapon firing regression', () => {
 
         const serverShip = h.server.entities.get('player')!;
         const clientShip = h.client.entities.get('player')!;
+        // Move outside Earth's safe-orbit port defense zone so sustained firing cannot trigger EMP weapon jam
+        clientShip.components.get(MovementStateComponent)!.position = new Position(1_500, 0);
+        serverShip.components.get(MovementStateComponent)!.position = new Position(1_500, 0);
         const readFuel = (ship: typeof serverShip) => {
             const st = ship.components.get(PlayerStateComponent)!;
             return st.combatResources?.fuel ?? st.fuel ?? 0;

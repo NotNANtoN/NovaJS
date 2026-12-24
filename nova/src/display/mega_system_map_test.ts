@@ -24,7 +24,11 @@ import {
     MegaSystemMapControlSystem,
     MegaSystemMapResource,
 } from './mega_system_map';
-import { computeMapPlanetIconSize } from './status_bar';
+import { computeMapPlanetIconSize, selectRadarPlanetLabels } from './status_bar';
+import {
+    MEGA_SOL_ORBIT_POSITIONS,
+    resolveMegaSystemOrbitPositions,
+} from '../nova_plugin/mega_system_layout';
 
 describe('MegaSystemMap & Sensor Upgrade Progression', () => {
     it('grants local 1,800u sensors to entry hulls, full-system telemetry with Deep-Space Scanner or Tier 4+ hulls', () => {
@@ -341,5 +345,70 @@ describe('Rule-based bot dogfighting improvements', () => {
         megaMap.handleMapClick(10, 10, 1_050);
         expect(megaMap.getSelectedPlanetUuid()).toBeUndefined();
         megaMap.dispose();
+    });
+
+    it('maps Sol moons around their parent planets while keeping stations independent, and declutters minimap labels', () => {
+        const orbits = resolveMegaSystemOrbitPositions([
+            { id: 'nova:128', name: 'Earth' },
+            { id: 'nova:129', name: 'Luna' },
+            { id: 'nova:130', name: 'Titan Station' },
+            { id: 'nova:131', name: 'Europa' },
+            { id: 'nova:132', name: 'Titan' },
+            { id: 'conquest:sol_jupiter', name: 'Jupiter' },
+            { id: 'conquest:sol_saturn', name: 'Saturn' },
+        ]);
+
+        const earth = orbits.get('nova:128')!;
+        const luna = orbits.get('nova:129')!;
+        const europa = orbits.get('nova:131')!;
+        const titan = orbits.get('nova:132')!;
+        const titanStation = orbits.get('nova:130')!;
+        const jupiter = MEGA_SOL_ORBIT_POSITIONS['conquest:sol_jupiter']!;
+        const saturn = MEGA_SOL_ORBIT_POSITIONS['conquest:sol_saturn']!;
+
+        expect(Math.hypot(luna[0] - earth[0], luna[1] - earth[1])).toBeCloseTo(Math.hypot(255, -145), 1);
+        expect(Math.hypot(europa[0] - jupiter[0], europa[1] - jupiter[1])).toBeCloseTo(Math.hypot(-260, -145), 1);
+        expect(Math.hypot(titan[0] - saturn[0], titan[1] - saturn[1])).toBeCloseTo(Math.hypot(-255, -165), 1);
+        // "Titan Station" is NOT treated as Saturn's moon; it gets an independent regular slot
+        expect(Math.hypot(titanStation[0] - saturn[0], titanStation[1] - saturn[1])).toBeGreaterThan(600);
+
+        const europaSummary = buildPlanetInspectorSummary({
+            planet: {
+                uuid: 'europa-uuid',
+                planetId: 'nova:131',
+                name: 'Europa',
+                pos: { x: europa[0], y: europa[1] },
+                isStation: false,
+                isInhabited: false,
+            },
+            playerPos: { x: 0, y: 0 },
+        });
+        expect(europaSummary.roleLabel).toContain('MOON OF JUPITER');
+        expect(europaSummary.lines.some(l => l.text.includes('Moon of Jupiter'))).toBeTrue();
+
+        // Inhabited moon with balanced market keeps both moon note AND market-balanced line
+        const lunaSummary = buildPlanetInspectorSummary({
+            planet: {
+                uuid: 'luna-uuid',
+                planetId: 'nova:129',
+                name: 'Luna',
+                pos: { x: luna[0], y: luna[1] },
+                isStation: false,
+                isInhabited: true,
+            },
+            playerPos: { x: 0, y: 0 },
+        });
+        expect(lunaSummary.lines.some(l => l.text.includes('Moon of Earth'))).toBeTrue();
+        expect(lunaSummary.lines.some(l => l.text.includes('Market balanced (standard rates)'))).toBeTrue();
+
+        // Radar label decluttering: keeps nav target + highest priority non-overlapping labels
+        const placed = selectRadarPlanetLabels([
+            { text: 'Pluto', px: 90, py: 90, iconRadius: 2.5, fill: 0xd6c79c, priority: 25, distWorldSq: 400_000 },
+            { text: 'Earth', px: 92, py: 91, iconRadius: 5, fill: 0xdbeeff, priority: 70, distWorldSq: 100_000 },
+            { text: 'Luna', px: 94, py: 92, iconRadius: 2.5, fill: 0xfff3a0, priority: 100, distWorldSq: 120_000 },
+        ], 180, 180);
+        // Active nav target (Luna) is always kept; Earth can flip above if non-overlapping, Pluto dropped
+        expect(placed.some(p => p.text === 'Luna')).toBeTrue();
+        expect(placed.length).toBeLessThanOrEqual(2);
     });
 });

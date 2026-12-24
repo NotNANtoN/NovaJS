@@ -313,18 +313,17 @@ function setBannerState(
             transform: translateX(-50%);
             z-index: 120;
             pointer-events: none;
-            padding: 6px 14px;
-            border-radius: 5px;
+            padding: 5px 12px;
+            border-radius: 2px;
             font-family: Geneva, Monaco, Arial, sans-serif;
             font-size: 11px;
             font-weight: 700;
-            letter-spacing: 0.08em;
+            letter-spacing: 0.06em;
             text-transform: uppercase;
             text-align: center;
-            background: rgba(18, 8, 12, 0.9);
-            border: 1px solid #f59e0b;
-            color: #fde68a;
-            box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+            background: rgba(8, 8, 10, 0.92);
+            border: 1px solid #525864;
+            color: #e8df7a;
         `;
         document.body.appendChild(el);
         state.warningBannerEl = el;
@@ -333,11 +332,9 @@ function setBannerState(
     if (state.lastWarningText !== key) {
         state.lastWarningText = key;
         state.warningBannerEl.textContent = text;
-        state.warningBannerEl.style.borderColor = danger ? '#ef4444' : '#f59e0b';
-        state.warningBannerEl.style.color = danger ? '#fecaca' : '#fde68a';
-        state.warningBannerEl.style.background = danger
-            ? 'rgba(42, 8, 14, 0.94)'
-            : 'rgba(26, 16, 6, 0.90)';
+        state.warningBannerEl.style.borderColor = danger ? '#c84848' : '#525864';
+        state.warningBannerEl.style.color = danger ? '#f08080' : '#e8df7a';
+        state.warningBannerEl.style.background = 'rgba(8, 8, 10, 0.92)';
     }
     state.warningBannerEl.style.display = 'block';
 }

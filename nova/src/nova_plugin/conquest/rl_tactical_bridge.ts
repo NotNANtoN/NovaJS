@@ -360,12 +360,33 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
     for (let i = 0; i < tacticalShipScratch.length; i++) {
         const cand = tacticalShipScratch[i]!;
         if (cand.uuid === botUuid) continue;
+        // Never pick spawn-protected or safe-orbit sheltered Shuttles (avoids mode thrashing with tactical_ai).
+        if (
+            (cand.spawnProtected && botState.tier >= 2)
+            || (cand.safeOrbit && (cand.spawnProtected || cand.tier === 0))
+        ) {
+            continue;
+        }
         const dx = wrappedDelta(posX, cand.x);
         const dy = wrappedDelta(posY, cand.y);
         const dSq = dx * dx + dy * dy;
         if (dSq > 1_650 * 1_650) continue;
         const d = Math.sqrt(dSq);
-        const ratio = selfRating / Math.max(1, cand.combatRating);
+        if (cand.isDisabled) {
+            // Only finish disabled hulks if Tier 1+, within finish range, reachable tier, and not poaching safe orbit.
+            if (
+                botState.tier < 1
+                || cand.tier > botState.tier + 2
+                || (cand.safeOrbit && cand.uuid !== targetComp.target)
+                || d > 750
+            ) {
+                continue;
+            }
+        }
+        const effectiveRating = cand.isDisabled
+            ? Math.max(1, selfRating * 0.2)
+            : cand.combatRating;
+        const ratio = selfRating / Math.max(1, effectiveRating);
         const estCost = 20_000 + cand.tier * 35_000 + cand.tier * cand.tier * 18_000;
         const bounty = Math.max(4_500, estCost * 0.35);
         const missingHp = 1 - cand.hpRatio;
@@ -377,7 +398,7 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
         if (util > bestOppUtil) {
             bestOppUtil = util;
             bestOppUuid = cand.uuid;
-            bestOppRating = cand.combatRating;
+            bestOppRating = cand.isDisabled ? 0 : cand.combatRating;
             bestOppHpRatio = cand.hpRatio;
             bestOppDist = d;
             bestOppValue = bounty;
@@ -808,7 +829,7 @@ export function stepRlMinerControl(params: {
         const selfRating = Math.max(1, selfProfile?.combatRating ?? 40);
         for (let i = 0; i < tacticalShipScratch.length; i++) {
             const cand = tacticalShipScratch[i]!;
-            if (cand.uuid === botUuid) continue;
+            if (cand.uuid === botUuid || cand.isDisabled) continue;
             const dx = wrappedDelta(posX, cand.x);
             const dy = wrappedDelta(posY, cand.y);
             const dSq = dx * dx + dy * dy;

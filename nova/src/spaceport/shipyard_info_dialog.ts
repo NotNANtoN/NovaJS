@@ -165,7 +165,7 @@ export class ShipyardInfoDialog extends ClassicDialog<ShipData> {
                         addMaskedText(container, -290, DIVIDER_STRIP_Y, 580, 18, stripText, {
                             fontFamily: 'Geneva',
                             fontSize: 10,
-                            fill: hint?.active ? 0x4ade80 : 0xfde68a,
+                            fill: hint?.active ? 0xe8df7a : 0xb8b8b8,
                             align: 'center',
                         });
 

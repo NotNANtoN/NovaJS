@@ -34,6 +34,7 @@ import {
     getFireSyncLocalState,
 } from '../nova_plugin/fire_sync';
 import { CONQUEST_FRONTIER_SYSTEM, isArenaMode } from '../nova_plugin/conquest_config';
+import { ArenaProtectionComponent } from '../nova_plugin/arena_protection_component';
 import { findConquestWorldState } from '../nova_plugin/conquest_match';
 import { AnimationGraphicComponent, AnimationGraphicLoadedComponent } from './animation_graphic_plugin';
 import {
@@ -292,6 +293,7 @@ export const LandSystem = new System({
                 newShip.components.delete(AnimationGraphicLoadedComponent);
                 newShip.components.delete(LandingStateComponent);
                 if (didLand) {
+                    newShip.components.delete(ArenaProtectionComponent);
                     // Always anchor departure to the live orbital position of the planet we landed on,
                     // even if the Spaceport cached stale retail coordinates or the pilot bought a new ship.
                     const mov = newShip.components.get(MovementStateComponent);

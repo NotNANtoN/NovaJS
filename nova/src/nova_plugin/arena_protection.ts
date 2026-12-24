@@ -10,11 +10,9 @@ import { System } from 'nova_ecs/system';
 import { SingletonComponent, World } from 'nova_ecs/world';
 import {
     activePortAggroRemainingMs,
+    activeWeaponsJammedRemainingMs,
     ARENA_IN_COMBAT_TTL_MS,
-    ARENA_PORT_DEFENSE_DAMAGE_ARMOR,
-    ARENA_PORT_DEFENSE_DAMAGE_SHIELD,
     ARENA_PORT_DEFENSE_DISENGAGE_RADIUS,
-    ARENA_PORT_DEFENSE_FIRE_INTERVAL_MS,
     ARENA_PORT_DEFENSE_ORBIT_RADIUS,
     ARENA_PORT_DEFENSE_RANGE,
     ARENA_PORT_WARNING_WINDOW_MS,
@@ -28,6 +26,7 @@ import {
     countNonMissionCargoTons,
     createArenaProtectionState,
     findInhabitedPortWithinRadius,
+    firePortDefenseBatteryShot,
     InhabitedPortRef,
     isArenaShipProtected,
 } from './arena_protection_component';
@@ -42,7 +41,6 @@ import {
     ZeroArmorEvent,
 } from './damage_events';
 import { DestructionStartedComponent } from './destruction_state';
-import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { PlanetComponent, PlanetDataComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlayerStateComponent } from './player_state';
@@ -140,6 +138,11 @@ const ArenaProtectionTickSystem = new System({
                 state.portWarningsByKey.delete(k);
             }
         }
+        for (const [u, jammedUntil] of state.weaponsJammedUntilByUuid) {
+            if (jammedUntil <= now) {
+                state.weaponsJammedUntilByUuid.delete(u);
+            }
+        }
 
         // Advance active non-stacking port defense batteries
         for (const [k, entry] of state.portAggroByKey) {
@@ -168,55 +171,21 @@ const ArenaProtectionTickSystem = new System({
                 continue;
             }
 
-            if (
-                dist <= ARENA_PORT_DEFENSE_RANGE
-                && now - entry.lastFiredAt >= ARENA_PORT_DEFENSE_FIRE_INTERVAL_MS
-            ) {
-                entry.lastFiredAt = now;
-                const nextSeq = (state.portBeamSeqByUuid.get(entry.offenderUuid) ?? 0) + 1;
-                state.portBeamSeqByUuid.set(entry.offenderUuid, nextSeq);
-
-                const shield = offender.components.get(ShieldComponent);
-                const armor = offender.components.get(ArmorComponent);
-                let appliedShield = 0;
-                let appliedArmor = 0;
-                let remaining = 0;
-                if (shield && shield.current > 0) {
-                    const prev = shield.current;
-                    shield.current = Math.max(0, shield.current - ARENA_PORT_DEFENSE_DAMAGE_SHIELD);
-                    appliedShield = prev - shield.current;
-                    const overflow = Math.max(0, ARENA_PORT_DEFENSE_DAMAGE_SHIELD - prev);
-                    remaining = overflow > 0 ? overflow / ARENA_PORT_DEFENSE_DAMAGE_SHIELD : 0;
-                } else {
-                    remaining = 1;
-                }
-                if (armor && remaining > 0) {
-                    const prev = armor.current;
-                    armor.current = Math.max(0, armor.current - ARENA_PORT_DEFENSE_DAMAGE_ARMOR * remaining);
-                    appliedArmor = prev - armor.current;
-                    if (armor.current === 0) {
-                        offender.components.set(LastAttackerComponent, `port:${entry.planetId}`);
-                        emit(ZeroArmorEvent, time, [entry.offenderUuid]);
-                    }
-                }
-                if (appliedShield > 0 || appliedArmor > 0) {
-                    // Emit AppliedDamageEvent so bots flee, landing cancels, and telemetry tracks port hits
-                    emitNow(AppliedDamageEvent, {
-                        shield: appliedShield,
-                        armor: appliedArmor,
-                        damager: `port:${entry.planetId}`,
-                        fromExplosion: false,
-                    }, [entry.offenderUuid]);
-                }
-                const prevStatus = offender.components.get(ArenaProtectionComponent);
-                offender.components.set(ArenaProtectionComponent, {
-                    spawnProtected: prevStatus?.spawnProtected ?? false,
-                    safeOrbit: prevStatus?.safeOrbit ?? false,
-                    portAggroSec: Math.ceil((entry.expiresAt - now) / 1_000),
-                    portBeamPx: entry.planetX,
-                    portBeamPy: entry.planetY,
-                    portBeamEmp: false,
-                    portBeamSeq: nextSeq,
+            if (dist <= ARENA_PORT_DEFENSE_RANGE) {
+                firePortDefenseBatteryShot(state, entry, offender, now, {
+                    onZeroArmor: ({ offenderUuid, planetId }) => {
+                        offender.components.set(LastAttackerComponent, `port:${planetId}`);
+                        emit(ZeroArmorEvent, time, [offenderUuid]);
+                    },
+                    onAppliedDamage: ({ offenderUuid, planetId, shield, armor }) => {
+                        // Emit AppliedDamageEvent so bots flee, landing cancels, and telemetry tracks port hits
+                        emitNow(AppliedDamageEvent, {
+                            shield,
+                            armor,
+                            damager: `port:${planetId}`,
+                            fromExplosion: false,
+                        }, [offenderUuid]);
+                    },
                 });
             }
         }
@@ -263,17 +232,21 @@ const ArenaProtectionTickSystem = new System({
             );
             const aggroMs = activePortAggroRemainingMs(state, uuid, now);
             const portAggroSec = aggroMs > 0 ? Math.ceil(aggroMs / 1_000) : undefined;
+            const jamMs = activeWeaponsJammedRemainingMs(state, uuid, now);
+            const weaponsJammedSec = jamMs > 0 ? Math.ceil(jamMs / 1_000) : undefined;
 
             const prev = ent.components.get(ArenaProtectionComponent);
             const unchanged = prev
                 && prev.spawnProtected === spawnProtected
                 && prev.safeOrbit === safeOrbit
-                && prev.portAggroSec === portAggroSec;
+                && prev.portAggroSec === portAggroSec
+                && prev.weaponsJammedSec === weaponsJammedSec;
             if (!unchanged) {
                 const next: ArenaProtectionStatus = {
                     spawnProtected,
                     safeOrbit,
                     ...(portAggroSec !== undefined ? { portAggroSec } : {}),
+                    ...(weaponsJammedSec !== undefined ? { weaponsJammedSec } : {}),
                     ...(prev?.portBeamSeq !== undefined ? {
                         portBeamPx: prev.portBeamPx,
                         portBeamPy: prev.portBeamPy,
@@ -288,6 +261,16 @@ const ArenaProtectionTickSystem = new System({
         for (const uuid of state.spawnedAtByUuid.keys()) {
             if (!activeUuids.has(uuid)) {
                 clearArenaShipProtectionTracking(state, uuid);
+            }
+        }
+        for (const uuid of state.weaponsJammedUntilByUuid.keys()) {
+            if (!activeUuids.has(uuid)) {
+                state.weaponsJammedUntilByUuid.delete(uuid);
+            }
+        }
+        for (const uuid of state.portBeamSeqByUuid.keys()) {
+            if (!activeUuids.has(uuid)) {
+                state.portBeamSeqByUuid.delete(uuid);
             }
         }
     },

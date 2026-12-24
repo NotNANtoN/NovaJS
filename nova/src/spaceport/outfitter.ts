@@ -642,10 +642,10 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
             ? `${hint.summary}\n${hint.active ? `Saves ${formatPrice(hint.savedCredits)}\n` : ''}\n${baseDesc}`
             : baseDesc;
         const displayPrice = discount ? discount.discountedPrice : outfitTile.item.price;
-        this.text.price.style.fill = discount ? 0x4ade80 : 0xffffff;
+        this.text.price.style.fill = discount ? 0xe8df7a : 0xffffff;
         this.text.price.text = formatPrice(displayPrice);
         this.text.itemPrice.text = discount ? `-${discount.discountPercent}%:` : 'Item Price:';
-        this.text.itemPrice.style.fill = discount ? 0x4ade80 : 0xffffff;
+        this.text.itemPrice.style.fill = discount ? 0xe8df7a : 0xffffff;
         this.updateCreditsText();
 
         const itemMass = outfitTile.item.physics.freeMass ?? 0;

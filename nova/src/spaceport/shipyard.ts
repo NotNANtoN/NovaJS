@@ -185,10 +185,10 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
             ? `${hint.summary}\n${hint.active ? `Saves ${formatPrice(hint.savedCredits)}\n` : ''}\n${baseDesc}`
             : baseDesc;
         const displayPrice = discount ? discount.discountedPrice : Math.max(0, Math.floor(shipTile.item.cost));
-        this.text.price.style.fill = discount ? 0x4ade80 : 0xffffff;
+        this.text.price.style.fill = discount ? 0xe8df7a : 0xffffff;
         this.text.price.text = formatPrice(displayPrice);
         this.text.itemPrice.text = discount ? `-${discount.discountPercent}%:` : 'Price:';
-        this.text.itemPrice.style.fill = discount ? 0x4ade80 : 0xffffff;
+        this.text.itemPrice.style.fill = discount ? 0xe8df7a : 0xffffff;
         this.updateCreditsText();
     }
 

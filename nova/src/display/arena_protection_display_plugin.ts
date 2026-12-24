@@ -22,7 +22,6 @@ import { Space } from './space_resource';
 
 const PORT_BEAM_LIFETIME_MS = 320;
 const PORT_PLANET_RIM_OFFSET = 54;
-const PORT_BEACON_COUNT = 8;
 
 interface ActivePortBeam {
     fromX: number;
@@ -37,7 +36,6 @@ interface ActivePortBeam {
 interface PortPerimeterEntry {
     container: PIXI.Container;
     shimmer: PIXI.Sprite;
-    beacons: Array<{ halo: PIXI.Graphics; pip: PIXI.Graphics; angle: number; phase: number }>;
     alertMode?: 'calm' | 'hostile';
 }
 
@@ -126,32 +124,7 @@ function buildPortPerimeterEntry(x: number, y: number): PortPerimeterEntry {
     shimmer.alpha = 0.72;
     container.addChild(shimmer);
 
-    const beacons: PortPerimeterEntry['beacons'] = [];
-    for (let i = 0; i < PORT_BEACON_COUNT; i++) {
-        const angle = (i / PORT_BEACON_COUNT) * Math.PI * 2;
-        const bx = Math.cos(angle) * ARENA_PORT_DEFENSE_ORBIT_RADIUS;
-        const by = Math.sin(angle) * ARENA_PORT_DEFENSE_ORBIT_RADIUS;
-
-        const unit = new PIXI.Container();
-        unit.position.set(bx, by);
-
-        // Soft glowing micro-halo
-        const halo = new PIXI.Graphics();
-        const isAmber = i % 2 === 1;
-        halo.circle(0, 0, 7.5).fill({ color: isAmber ? 0xfbbf24 : 0x38bdf8, alpha: 0.28 });
-        halo.circle(0, 0, 4).fill({ color: isAmber ? 0xfde68a : 0x7dd3fc, alpha: 0.45 });
-        unit.addChild(halo);
-
-        // Tiny crisp transponder pip
-        const pip = new PIXI.Graphics();
-        pip.circle(0, 0, 1.5).fill({ color: isAmber ? 0xfef08a : 0xe0f2fe, alpha: 1 });
-        unit.addChild(pip);
-
-        container.addChild(unit);
-        beacons.push({ halo, pip, angle, phase: i * 0.85 });
-    }
-
-    return { container, shimmer, beacons, alertMode: 'calm' };
+    return { container, shimmer, alertMode: 'calm' };
 }
 
 const PortDefenseBeamDisplaySystem = new System({
@@ -174,7 +147,7 @@ const PortDefenseBeamDisplaySystem = new System({
             || Boolean(playerRow && isArenaMode(playerRow[2]));
         const playerHostile = Boolean((playerRow?.[3]?.portAggroSec ?? 0) > 0);
 
-        // 1. Subtle diegetic safe-orbit shimmer & micro beacon lights around inhabited ports (Arena only)
+        // 1. Subtle diegetic safe-orbit shimmer aura around inhabited ports (Arena only, zero dots/beacons)
         if (!inArena) {
             if (state.perimetersLayer) {
                 state.perimetersLayer.visible = false;
@@ -209,7 +182,7 @@ const PortDefenseBeamDisplaySystem = new System({
                     entry.container.position.set(mov.position.x, mov.position.y);
                 }
 
-                // Cull shimmer/beacon animations when far offscreen
+                // Cull shimmer animation when far offscreen
                 const nearPlayer = px === undefined || py === undefined
                     || (Math.abs(mov.position.x - px) < 1_300 && Math.abs(mov.position.y - py) < 1_000);
                 entry.container.visible = nearPlayer;
@@ -225,22 +198,6 @@ const PortDefenseBeamDisplaySystem = new System({
                 }
                 const breath = 0.5 + 0.5 * Math.sin(now / (playerHostile ? 320 : 1_100));
                 entry.shimmer.alpha = playerHostile ? (0.62 + 0.30 * breath) : (0.58 + 0.24 * breath);
-
-                // Gently orbit micro security beacon lights along the 220u rim
-                const drift = now * 0.00014;
-                const blinkSpeed = playerHostile ? 220 : 950;
-                for (let b = 0; b < entry.beacons.length; b++) {
-                    const beacon = entry.beacons[b]!;
-                    const ang = beacon.angle + drift;
-                    beacon.pip.parent!.position.set(
-                        Math.cos(ang) * ARENA_PORT_DEFENSE_ORBIT_RADIUS,
-                        Math.sin(ang) * ARENA_PORT_DEFENSE_ORBIT_RADIUS,
-                    );
-                    const pulse = 0.45 + 0.55 * Math.sin(now / blinkSpeed + beacon.phase);
-                    beacon.pip.alpha = 0.35 + 0.65 * pulse;
-                    beacon.halo.alpha = 0.16 + 0.64 * pulse;
-                    beacon.halo.scale.set(0.85 + 0.30 * pulse);
-                }
             }
 
             for (const [uuid, entry] of state.perimetersByPlanet) {

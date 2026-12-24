@@ -2,7 +2,7 @@ import * as t from 'io-ts';
 import { Component } from 'nova_ecs/component';
 import { Entity } from 'nova_ecs/entity';
 import { EntityMap } from 'nova_ecs/entity_map';
-import { replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
+import { MultiplayerData, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { Resource } from 'nova_ecs/resource';
 import { BoardingNoticeComponent } from './boarding_notice';
 import {
@@ -10,10 +10,13 @@ import {
     estimateHullCombatTier,
     isArenaMode,
 } from './conquest_config';
+import { PlayerDeathComponent } from './damage_events';
+import { DestructionStartedComponent } from './destruction_state';
 import { parseLoggedShotEntityId } from './fire_sync';
-import { IonizationComponent } from './health_plugin';
+import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
 import { PlayerState, PlayerStateComponent } from './player_state';
 import { ShipComponent } from './ship_component';
+import { WeaponsStateComponent } from './weapons_state';
 
 /** Fresh spawn / respawn protection grace period in Arena realms. */
 export const ARENA_SPAWN_PROTECTION_MS = 45_000;
@@ -21,22 +24,26 @@ export const ARENA_SPAWN_PROTECTION_MS = 45_000;
 export const ARENA_IN_COMBAT_TTL_MS = 10_000;
 /** Safe-orbit radius around inhabited planets/stations where attacking peaceful ships triggers port security. */
 export const ARENA_PORT_DEFENSE_ORBIT_RADIUS = 220;
-/** Heavy long-range EV Nova-style defense battery engagement range. */
-export const ARENA_PORT_DEFENSE_RANGE = 300;
+/** Heavy long-range EV Nova-style defense battery engagement range (reaches snipers firing into orbit). */
+export const ARENA_PORT_DEFENSE_RANGE = 650;
 /** Distance beyond which active port defense aggro disengages and clears. */
-export const ARENA_PORT_DEFENSE_DISENGAGE_RADIUS = 380;
+export const ARENA_PORT_DEFENSE_DISENGAGE_RADIUS = 850;
 /** Repeat offense window for escalating a warning + EMP pulse into live defense fire. */
 export const ARENA_PORT_WARNING_WINDOW_MS = 20_000;
 /** Fixed, non-stacking duration for active port defense battery fire. */
 export const ARENA_PORT_AGGRO_DURATION_MS = 15_000;
-/** Cadence between heavy port defense battery shots. */
-export const ARENA_PORT_DEFENSE_FIRE_INTERVAL_MS = 1_200;
+/** Cadence between heavy port defense battery shots (fast, reactive defense). */
+export const ARENA_PORT_DEFENSE_FIRE_INTERVAL_MS = 500;
 /** Damage per live port defense shot against shields. */
-export const ARENA_PORT_DEFENSE_DAMAGE_SHIELD = 140;
+export const ARENA_PORT_DEFENSE_DAMAGE_SHIELD = 180;
 /** Damage per live port defense shot against armor. */
-export const ARENA_PORT_DEFENSE_DAMAGE_ARMOR = 110;
-/** Non-lethal ionization pulse fired as a first-offense warning. */
-export const ARENA_PORT_EMP_IONIZATION = 65;
+export const ARENA_PORT_DEFENSE_DAMAGE_ARMOR = 140;
+/** Strong non-lethal ionization pulse fired as the opening EMP disruptor. */
+export const ARENA_PORT_EMP_IONIZATION = 90;
+/** Short weapon-disruptor jam duration applied by the port's opening EMP pulse. */
+export const ARENA_PORT_EMP_WEAPON_JAM_MS = 2_500;
+/** Brief beat between the opening EMP disruptor and the first live defense beam. */
+export const ARENA_PORT_LIVE_FIRE_DELAY_AFTER_EMP_MS = 650;
 
 export const ArenaProtectionCodec = t.intersection([
     t.type({
@@ -45,6 +52,7 @@ export const ArenaProtectionCodec = t.intersection([
     }),
     t.partial({
         portAggroSec: t.number,
+        weaponsJammedSec: t.number,
         portBeamPx: t.number,
         portBeamPy: t.number,
         portBeamEmp: t.boolean,
@@ -87,6 +95,8 @@ export interface ArenaProtectionState {
     readonly portWarningsByKey: Map<string, number>;
     readonly portAggroByKey: Map<string, PortAggroEntry>;
     readonly portBeamSeqByUuid: Map<string, number>;
+    /** Authoritative EMP weapon-jam expiry timestamps (ms) enforced on weapon fire. */
+    readonly weaponsJammedUntilByUuid: Map<string, number>;
     /** Cached inhabited port positions populated each tick by ArenaProtectionTickSystem. */
     inhabitedPorts: InhabitedPortRef[];
 }
@@ -102,6 +112,7 @@ export function createArenaProtectionState(): ArenaProtectionState {
         portWarningsByKey: new Map(),
         portAggroByKey: new Map(),
         portBeamSeqByUuid: new Map(),
+        weaponsJammedUntilByUuid: new Map(),
         inhabitedPorts: [],
     };
 }
@@ -215,6 +226,7 @@ export function markArenaShipSpawned(
     if (!state) return;
     state.spawnedAtByUuid.set(uuid, nowMs);
     state.protectionBrokenByUuid.delete(uuid);
+    state.weaponsJammedUntilByUuid.delete(uuid);
     for (const k of state.outsideCombatPairAt.keys()) {
         if (k.startsWith(`${uuid}|`) || k.endsWith(`|${uuid}`)) {
             state.outsideCombatPairAt.delete(k);
@@ -230,6 +242,7 @@ export function clearArenaShipProtectionTracking(
     state.spawnedAtByUuid.delete(uuid);
     state.protectionBrokenByUuid.delete(uuid);
     state.portBeamSeqByUuid.delete(uuid);
+    state.weaponsJammedUntilByUuid.delete(uuid);
     for (const k of state.outsideCombatPairAt.keys()) {
         if (k.startsWith(`${uuid}|`) || k.endsWith(`|${uuid}`)) {
             state.outsideCombatPairAt.delete(k);
@@ -286,6 +299,64 @@ export function isBlockedByArenaProtection(
     return targetProtected && attackerTier >= 2;
 }
 
+export function isHomePortDefenseExemption(
+    port: InhabitedPortRef | undefined,
+    opts?: { isConquestFactionWar?: boolean; attackerGovt?: number; victimGovt?: number },
+): boolean {
+    return Boolean(
+        port
+        && opts?.isConquestFactionWar
+        && port.govt !== undefined
+        && opts.attackerGovt !== undefined
+        && opts.victimGovt !== undefined
+        && opts.attackerGovt === port.govt
+        && opts.victimGovt !== port.govt,
+    );
+}
+
+/**
+ * Inside an inhabited port's safe-orbit aura (`ARENA_PORT_DEFENSE_ORBIT_RADIUS`),
+ * spawn-protected ships and peaceful Tier 0 Shuttles (even if carrying starter ore)
+ * cannot take ship-to-ship damage from ANY tier — unless they broke protection by
+ * shooting first, were already fighting this attacker outside orbit, or are enemy
+ * faction invaders attacked by the port's own faction defenders in Team Conquest.
+ */
+export function isBlockedBySafeOrbitProtection(params: {
+    state: ArenaProtectionState;
+    attackerUuid: string;
+    victimUuid: string;
+    victimPort: InhabitedPortRef | undefined;
+    victimWasProtected: boolean;
+    victimTier: number;
+    nowMs: number;
+    opts?: { isConquestFactionWar?: boolean; attackerGovt?: number; victimGovt?: number };
+}): boolean {
+    const {
+        state,
+        attackerUuid,
+        victimUuid,
+        victimPort,
+        victimWasProtected,
+        victimTier,
+        nowMs,
+        opts,
+    } = params;
+    if (!victimPort) {
+        return false;
+    }
+    if (state.protectionBrokenByUuid.has(victimUuid)) {
+        return false;
+    }
+    if (isHomePortDefenseExemption(victimPort, opts)) {
+        return false;
+    }
+    if (victimWasProtected) {
+        return true;
+    }
+    return victimTier === 0
+        && !isArenaShipPairInOutsideCombat(state, attackerUuid, victimUuid, nowMs);
+}
+
 /**
  * Shared launch-time lock guard used by both `fireFromEntityDetailed` (AI/local)
  * and `fireFromPose` (human player server-authoritative fire).
@@ -339,11 +410,50 @@ export function clearPortAggroOnDock(
     dockedPlanetId: string,
 ): void {
     if (!state) return;
+    state.weaponsJammedUntilByUuid.delete(uuid);
     for (const [key, entry] of state.portAggroByKey) {
         if (entry.offenderUuid === uuid && entry.planetId !== dockedPlanetId) {
             state.portAggroByKey.delete(key);
         }
     }
+}
+
+export function activeWeaponsJammedRemainingMs(
+    state: ArenaProtectionState | undefined,
+    uuid: string,
+    nowMs: number,
+): number {
+    if (!state) return 0;
+    const until = state.weaponsJammedUntilByUuid.get(uuid);
+    if (until === undefined || until <= nowMs) {
+        return 0;
+    }
+    return until - nowMs;
+}
+
+/**
+ * True when an attacker's weapons are temporarily disrupted by a port defense
+ * EMP pulse. On `'node'`, enforces authoritative `state.weaponsJammedUntilByUuid`;
+ * on `'browser'`, reads replicated `ArenaProtectionComponent.weaponsJammedSec`
+ * (ignoring the browser's empty `ArenaProtectionStateResource`).
+ */
+export function isShipWeaponsJammed(
+    state: ArenaProtectionState | undefined,
+    entity: Entity | undefined,
+    uuid: string,
+    nowMs: number,
+    platform?: 'node' | 'browser',
+): boolean {
+    if (platform === 'browser') {
+        return (entity?.components.get(ArenaProtectionComponent)?.weaponsJammedSec ?? 0) > 0;
+    }
+    if (platform === 'node') {
+        return activeWeaponsJammedRemainingMs(state, uuid, nowMs) > 0;
+    }
+    if (state) {
+        return activeWeaponsJammedRemainingMs(state, uuid, nowMs) > 0;
+    }
+    return (entity?.components.get(ArenaProtectionComponent)?.weaponsJammedSec ?? 0) > 0;
 }
 
 export function activePortAggroRemainingMs(
@@ -389,7 +499,7 @@ export function findInhabitedPortWithinRadius(
 export type PortDefenseOutcome =
     | { kind: 'none' }
     | { kind: 'warning_emp'; port: InhabitedPortRef }
-    | { kind: 'aggro'; port: InhabitedPortRef; newlyTriggered: boolean };
+    | { kind: 'aggro'; port: InhabitedPortRef; newlyTriggered: boolean; interruptWithEmp: boolean };
 
 export function evaluatePortDefenseOnShipAttack(
     state: ArenaProtectionState,
@@ -417,14 +527,7 @@ export function evaluatePortDefenseOnShipAttack(
 
     // In team Conquest mode, faction allies defending their own port against an enemy
     // faction invader are never punished by their own port battery.
-    if (
-        opts?.isConquestFactionWar
-        && port.govt !== undefined
-        && opts.attackerGovt !== undefined
-        && opts.victimGovt !== undefined
-        && opts.attackerGovt === port.govt
-        && opts.victimGovt !== port.govt
-    ) {
+    if (isHomePortDefenseExemption(port, opts)) {
         return { kind: 'none' };
     }
 
@@ -438,7 +541,7 @@ export function evaluatePortDefenseOnShipAttack(
     const existing = state.portAggroByKey.get(key);
     if (existing && existing.expiresAt > nowMs) {
         // Non-stacking rule: never extend an active 15s timer.
-        return { kind: 'aggro', port, newlyTriggered: false };
+        return { kind: 'aggro', port, newlyTriggered: false, interruptWithEmp: false };
     }
 
     const warnedAt = state.portWarningsByKey.get(key);
@@ -447,6 +550,13 @@ export function evaluatePortDefenseOnShipAttack(
         && (nowMs - warnedAt) <= ARENA_PORT_WARNING_WINDOW_MS;
 
     if (victimWasProtected || repeatOffense) {
+        // First offense against a protected/Shuttle victim opens with an EMP weapon jam
+        // to interrupt their burst immediately, followed shortly by live defense fire.
+        // Repeat offenders who were already EMP-warned get live defense fire immediately.
+        const interruptWithEmp = victimWasProtected && !repeatOffense;
+        const firstShotLastFiredAt = interruptWithEmp
+            ? nowMs - ARENA_PORT_DEFENSE_FIRE_INTERVAL_MS + ARENA_PORT_LIVE_FIRE_DELAY_AFTER_EMP_MS
+            : nowMs - ARENA_PORT_DEFENSE_FIRE_INTERVAL_MS;
         state.portAggroByKey.set(key, {
             planetId: port.id,
             planetName: port.name,
@@ -454,14 +564,152 @@ export function evaluatePortDefenseOnShipAttack(
             planetY: port.y,
             offenderUuid: attackerUuid,
             expiresAt: nowMs + ARENA_PORT_AGGRO_DURATION_MS,
-            lastFiredAt: nowMs - ARENA_PORT_DEFENSE_FIRE_INTERVAL_MS,
+            lastFiredAt: firstShotLastFiredAt,
         });
         state.portWarningsByKey.delete(key);
-        return { kind: 'aggro', port, newlyTriggered: true };
+        return { kind: 'aggro', port, newlyTriggered: true, interruptWithEmp };
     }
 
     state.portWarningsByKey.set(key, nowMs);
     return { kind: 'warning_emp', port };
+}
+
+export interface PortDefenseShotCallbacks {
+    onAppliedDamage?(info: {
+        offenderUuid: string;
+        planetId: string;
+        shield: number;
+        armor: number;
+    }): void;
+    onZeroArmor?(info: {
+        offenderUuid: string;
+        planetId: string;
+    }): void;
+}
+
+/**
+ * Fires a single authoritative heavy port defense battery beam at `offender`,
+ * updating shield/armor, `ArenaProtectionComponent` beam fields, and `entry.lastFiredAt`.
+ * Shared by both instant on-hit reaction and periodic `ArenaProtectionTickSystem` cadence.
+ */
+export function firePortDefenseBatteryShot(
+    state: ArenaProtectionState,
+    entry: PortAggroEntry,
+    offender: Entity,
+    nowMs: number,
+    callbacks?: PortDefenseShotCallbacks,
+): boolean {
+    if (
+        offender.components.has(DestructionStartedComponent)
+        || offender.components.has(PlayerDeathComponent)
+    ) {
+        return false;
+    }
+    if (nowMs - entry.lastFiredAt < ARENA_PORT_DEFENSE_FIRE_INTERVAL_MS) {
+        return false;
+    }
+    entry.lastFiredAt = nowMs;
+    const nextSeq = (state.portBeamSeqByUuid.get(entry.offenderUuid) ?? 0) + 1;
+    state.portBeamSeqByUuid.set(entry.offenderUuid, nextSeq);
+
+    const shield = offender.components.get(ShieldComponent);
+    const armor = offender.components.get(ArmorComponent);
+    let appliedShield = 0;
+    let appliedArmor = 0;
+    let remaining = 0;
+    if (shield && shield.current > 0) {
+        const prev = shield.current;
+        shield.current = Math.max(0, shield.current - ARENA_PORT_DEFENSE_DAMAGE_SHIELD);
+        appliedShield = prev - shield.current;
+        const overflow = Math.max(0, ARENA_PORT_DEFENSE_DAMAGE_SHIELD - prev);
+        remaining = overflow > 0 ? overflow / ARENA_PORT_DEFENSE_DAMAGE_SHIELD : 0;
+    } else {
+        remaining = 1;
+    }
+    if (armor && remaining > 0) {
+        const prev = armor.current;
+        armor.current = Math.max(0, armor.current - ARENA_PORT_DEFENSE_DAMAGE_ARMOR * remaining);
+        appliedArmor = prev - armor.current;
+        if (prev > 0 && armor.current === 0) {
+            callbacks?.onZeroArmor?.({
+                offenderUuid: entry.offenderUuid,
+                planetId: entry.planetId,
+            });
+        }
+    }
+    if (appliedShield > 0 || appliedArmor > 0) {
+        callbacks?.onAppliedDamage?.({
+            offenderUuid: entry.offenderUuid,
+            planetId: entry.planetId,
+            shield: appliedShield,
+            armor: appliedArmor,
+        });
+    }
+    const prevStatus = offender.components.get(ArenaProtectionComponent);
+    const jamMs = activeWeaponsJammedRemainingMs(state, entry.offenderUuid, nowMs);
+    const weaponsJammedSec = jamMs > 0 ? Math.ceil(jamMs / 1_000) : undefined;
+    offender.components.set(ArenaProtectionComponent, {
+        spawnProtected: prevStatus?.spawnProtected ?? false,
+        safeOrbit: prevStatus?.safeOrbit ?? false,
+        portAggroSec: Math.max(1, Math.ceil((entry.expiresAt - nowMs) / 1_000)),
+        ...(weaponsJammedSec !== undefined ? { weaponsJammedSec } : {}),
+        portBeamPx: entry.planetX,
+        portBeamPy: entry.planetY,
+        portBeamEmp: false,
+        portBeamSeq: nextSeq,
+    });
+    return true;
+}
+
+function applyPortEmpDisruptor(
+    state: ArenaProtectionState,
+    port: InhabitedPortRef,
+    attackerUuid: string,
+    attackerEntity: Entity,
+    nowMs: number | undefined,
+    portAggroSec?: number,
+): void {
+    const nextSeq = (state.portBeamSeqByUuid.get(attackerUuid) ?? 0) + 1;
+    state.portBeamSeqByUuid.set(attackerUuid, nextSeq);
+
+    const ion = attackerEntity.components.get(IonizationComponent);
+    if (ion && ion.max > 0) {
+        ion.current = Math.min(ion.max, ion.current + ARENA_PORT_EMP_IONIZATION);
+    }
+    if (nowMs !== undefined) {
+        const nextJamUntil = nowMs + ARENA_PORT_EMP_WEAPON_JAM_MS;
+        const prevJamUntil = state.weaponsJammedUntilByUuid.get(attackerUuid) ?? 0;
+        if (nextJamUntil > prevJamUntil) {
+            state.weaponsJammedUntilByUuid.set(attackerUuid, nextJamUntil);
+        }
+    }
+    // Cut server-owned NPC/bot active weapon bursts immediately without mutating client-owned WeaponsStateComponent.
+    const owner = attackerEntity.components.get(MultiplayerData)?.owner;
+    if (owner === undefined || owner === 'server') {
+        const weapons = attackerEntity.components.get(WeaponsStateComponent);
+        if (weapons) {
+            for (const w of weapons.values()) {
+                if (w.firing) {
+                    w.firing = false;
+                }
+            }
+        }
+    }
+    const prevStatus = attackerEntity.components.get(ArenaProtectionComponent);
+    const effectiveAggroSec = portAggroSec ?? prevStatus?.portAggroSec;
+    const weaponsJammedSec = nowMs !== undefined
+        ? Math.max(1, Math.ceil(ARENA_PORT_EMP_WEAPON_JAM_MS / 1_000))
+        : prevStatus?.weaponsJammedSec;
+    attackerEntity.components.set(ArenaProtectionComponent, {
+        spawnProtected: false,
+        safeOrbit: prevStatus?.safeOrbit ?? false,
+        ...(effectiveAggroSec !== undefined ? { portAggroSec: effectiveAggroSec } : {}),
+        ...(weaponsJammedSec !== undefined ? { weaponsJammedSec } : {}),
+        portBeamPx: port.x,
+        portBeamPy: port.y,
+        portBeamEmp: true,
+        portBeamSeq: nextSeq,
+    });
 }
 
 export function applyPortDefenseResponseToWorld(
@@ -469,30 +717,37 @@ export function applyPortDefenseResponseToWorld(
     outcome: PortDefenseOutcome,
     attackerUuid: string,
     attackerEntity: Entity | undefined,
+    nowMs?: number,
+    attackerPos?: { x: number; y: number },
+    callbacks?: PortDefenseShotCallbacks,
 ): void {
-    if (outcome.kind === 'none' || !attackerEntity) {
+    if (
+        outcome.kind === 'none'
+        || !attackerEntity
+        || attackerEntity.components.has(DestructionStartedComponent)
+        || attackerEntity.components.has(PlayerDeathComponent)
+    ) {
         return;
     }
-    const nextSeq = (state.portBeamSeqByUuid.get(attackerUuid) ?? 0) + 1;
-    state.portBeamSeqByUuid.set(attackerUuid, nextSeq);
-
-    const prevStatus = attackerEntity.components.get(ArenaProtectionComponent);
     if (outcome.kind === 'warning_emp') {
-        const ion = attackerEntity.components.get(IonizationComponent);
-        if (ion) {
-            ion.current = Math.min(ion.max > 0 ? ion.max : 100, ion.current + ARENA_PORT_EMP_IONIZATION);
-        }
+        applyPortEmpDisruptor(state, outcome.port, attackerUuid, attackerEntity, nowMs);
         attackerEntity.components.set(BoardingNoticeComponent, {
-            text: `${outcome.port.name.toUpperCase()} SECURITY: Hold fire in safe orbit! Repeat offense authorizes heavy defense.`,
+            text: `${outcome.port.name.toUpperCase()} SECURITY: EMP disruptor — weapons offline! Repeat offense authorizes heavy defense.`,
         });
-        attackerEntity.components.set(ArenaProtectionComponent, {
-            spawnProtected: false,
-            safeOrbit: prevStatus?.safeOrbit ?? false,
-            ...(prevStatus?.portAggroSec !== undefined ? { portAggroSec: prevStatus.portAggroSec } : {}),
-            portBeamPx: outcome.port.x,
-            portBeamPy: outcome.port.y,
-            portBeamEmp: true,
-            portBeamSeq: nextSeq,
+        return;
+    }
+
+    if (outcome.newlyTriggered && outcome.interruptWithEmp) {
+        applyPortEmpDisruptor(
+            state,
+            outcome.port,
+            attackerUuid,
+            attackerEntity,
+            nowMs,
+            Math.max(1, Math.ceil(ARENA_PORT_AGGRO_DURATION_MS / 1_000)),
+        );
+        attackerEntity.components.set(BoardingNoticeComponent, {
+            text: `${outcome.port.name.toUpperCase()} DEFENSE: EMP weapons jam active — battery locking on! Leave past ${ARENA_PORT_DEFENSE_DISENGAGE_RADIUS}u!`,
         });
         return;
     }
@@ -501,5 +756,18 @@ export function applyPortDefenseResponseToWorld(
         attackerEntity.components.set(BoardingNoticeComponent, {
             text: `${outcome.port.name.toUpperCase()} DEFENSE BATTERY LOCKED — Leave orbit past ${ARENA_PORT_DEFENSE_DISENGAGE_RADIUS}u!`,
         });
+    }
+    // Fire immediately on the exact tick aggro triggers (when not preceded by opening EMP)
+    // or whenever battery cooldown is ready.
+    if (nowMs !== undefined) {
+        const entry = state.portAggroByKey.get(aggroKey(outcome.port.id, attackerUuid));
+        if (entry && entry.expiresAt > nowMs) {
+            const dist = attackerPos
+                ? Math.hypot(attackerPos.x - entry.planetX, attackerPos.y - entry.planetY)
+                : 0;
+            if (dist <= ARENA_PORT_DEFENSE_RANGE) {
+                firePortDefenseBatteryShot(state, entry, attackerEntity, nowMs, callbacks);
+            }
+        }
     }
 }

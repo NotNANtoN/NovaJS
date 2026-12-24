@@ -662,10 +662,10 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
         expect(botShield.current + botArmor.current).toBeLessThanOrEqual(30);
         expect(botState.repairingUntil).toBeUndefined();
 
-        // Position player directly facing the FFA bot (which is inside Earth's repair orbit)
-        // and fire via real ControlStateEvent -> FireIntentComponent!
-        await placePlayer(30, 220);
-        botMov.position = new Position(30, 0);
+        // Position player & FFA bot just outside Earth's 220u safe-orbit aura
+        // (peaceful Tier 0 Shuttles are shielded inside safe orbit) and fire via real ControlStateEvent -> FireIntentComponent!
+        await placePlayer(420, 220);
+        botMov.position = new Position(420, 0);
         botMov.velocity = new Vector(0, 0);
 
         const srvShield = serverPlayer?.components.get(ShieldComponent);
@@ -679,11 +679,11 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
         const releasePrimary = new Map<ControlAction, false | 'start' | 'repeat'>([['firePrimary', false]]);
         clientWorld.emit(ControlStateEvent, firePrimary);
         for (let burst = 0; burst < 35; burst++) {
-            // Keep target bot pinned in Earth's repair orbit in line of fire so blaster rounds impact cleanly
+            // Keep target bot pinned in line of fire outside safe orbit so blaster rounds impact cleanly
             if (serverRoom.entities.has(targetBotUuid)) {
                 const liveBotMov = serverRoom.entities.get(targetBotUuid)?.components.get(MovementStateComponent);
                 if (liveBotMov) {
-                    liveBotMov.position = new Position(30, 0);
+                    liveBotMov.position = new Position(420, 0);
                     liveBotMov.velocity = new Vector(0, 0);
                 }
             }

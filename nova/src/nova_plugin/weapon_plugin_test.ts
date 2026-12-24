@@ -61,6 +61,10 @@ import {
 } from './fire_sync';
 
 import { OutfitsStateComponent } from './outfit_plugin';
+import {
+    ArenaProtectionStateResource,
+    createArenaProtectionState,
+} from './arena_protection_component';
 
 const STEP_MS = 1000 / 60;
 
@@ -333,6 +337,39 @@ describe('authoritative server intent scheduling', () => {
         expect(f.shots).toEqual([0]);
         expect(f.local().cadence.pendingCount('test-weapon')).toBe(0);
         expect(getFireSyncLocalState(f.ship).highestIntentSeq).toBe(3);
+    });
+
+    it('rejects queued and arriving non-PD fire intents during EMP weapon jam without firing them after jam expiry', () => {
+        const f = setup();
+        const protState = createArenaProtectionState();
+        f.world.resources.set(ArenaProtectionStateResource, protState);
+
+        // Queue 3 shots at t=0: shot 1 fires immediately, shots 2 and 3 remain pending in cadence
+        f.send(1, 2, 3);
+        f.tick(0);
+        expect(f.shots).toEqual([0]);
+        expect(f.local().cadence.pendingCount('test-weapon')).toBe(2);
+
+        // Port EMP hits at t=100 (jam until t=2600): pending shots 2 & 3 are flushed into rejectedSeqs
+        protState.weaponsJammedUntilByUuid.set('ship', 2_600);
+        f.tick(100);
+        expect(f.local().cadence.pendingCount('test-weapon')).toBe(0);
+        expect(f.ship.components.get(FireLogComponent)?.rejectedSeqs).toEqual([2, 3]);
+
+        // New intent seq=4 arriving mid-jam is rejected immediately and never queued
+        f.send(4);
+        f.tick(500);
+        expect(f.shots).toEqual([0]);
+        expect(f.ship.components.get(FireLogComponent)?.rejectedSeqs).toEqual([2, 3, 4]);
+
+        // Once jam expires at t=2600, previously rejected shots must NOT auto-fire
+        f.tick(2_600);
+        expect(f.shots).toEqual([0]);
+
+        // Fresh intent seq=5 after jam expiry fires normally
+        f.send(5);
+        f.tick(2_700);
+        expect(f.shots).toEqual([0, 2_700]);
     });
 
     it('bounds backlog, advances dropped sequences and does not refill on FireIntent removal', () => {

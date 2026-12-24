@@ -35,7 +35,8 @@ import { CreateTime, CreateTimeArgProvider } from './create_time';
 import { applyOptimisticClientHitDamage, DamagedEvent } from './death_plugin';
 import { reserveEntity } from './entity_budget';
 import { applyExitPoint, ExitPointData } from './exit_point';
-import { FireSubs, OwnerComponent, ShotCreation, ShotSeedComponent, ShotPresentationDelayComponent, SourceComponent, WeaponEntry, registerWeaponConstructor, setAttackIntent } from './fire_weapon_plugin';
+import { FireSubs, isPointDefenseGuidance, OwnerComponent, ShotCreation, ShotSeedComponent, ShotPresentationDelayComponent, SourceComponent, WeaponEntry, registerWeaponConstructor, setAttackIntent } from './fire_weapon_plugin';
+import { ArenaProtectionStateResource, isShipWeaponsJammed } from './arena_protection_component';
 import { zeroOrderGuidance } from './guidance';
 import { SoundEvent } from './sound_event';
 import { TargetComponent } from './target_component';
@@ -352,9 +353,10 @@ export const BeamSystem = new System({
     ],
     args: [BeamDataComponent, BeamStateComponent, MovementStateComponent, FireSubs,
         CreateTimeArgProvider, TimeResource, UUID, Entities, Optional(SourceComponent),
-        Optional(TargetComponent), Optional(MovementPlaybackComponent), Emit] as const,
+        Optional(TargetComponent), Optional(MovementPlaybackComponent), Emit,
+        Optional(ArenaProtectionStateResource), Optional(PlatformResource)] as const,
     step(beamData, beamState, movement, fireSubs, fireTime, { time }, uuid,
-        entities, source, target, playback, emit) {
+        entities, source, target, playback, emit, protectionState, platform) {
         // Recompute clipping every frame so a target that moves out of the
         // beam no longer leaves it permanently shortened.
         beamState.length = beamData.beamAnimation.length;
@@ -363,9 +365,17 @@ export const BeamSystem = new System({
         const sourceDead = source
             && (!sourceEntity || sourceEntity.components.has(DestructionStartedComponent)
                 || (sourceEntity.components.get(ArmorComponent)?.current ?? 1) <= 0);
+        const sourceJammed = Boolean(
+            source
+            && sourceEntity
+            && !isPointDefenseGuidance(beamData.guidance)
+            && isShipWeaponsJammed(protectionState, sourceEntity, source, time, platform),
+        );
 
-        if (timeSinceFire > beamData.shotDuration || sourceDead) {
-            fireSubs(beamData.id, uuid, true);
+        if (timeSinceFire > beamData.shotDuration || sourceDead || sourceJammed) {
+            if (!sourceJammed) {
+                fireSubs(beamData.id, uuid, true);
+            }
             entities.delete(uuid);
             if (beamData.sound && beamData.loopSound) {
                 const otherActiveBeams = [...entities.values()].some(e => {

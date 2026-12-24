@@ -53,7 +53,12 @@ import {
     NO_DESTINATION_MESSAGE,
     TOO_CLOSE_TO_CENTER_MESSAGE,
 } from "../nova_plugin/jump_plugin";
-import { isMegaDwarfPlanetId, MEGA_SAFE_RADIUS, megaCustomPlanetSubtitle } from "../nova_plugin/mega_system_layout";
+import {
+    isMegaDwarfPlanetId,
+    isMegaMoonName,
+    MEGA_SAFE_RADIUS,
+    megaCustomPlanetSubtitle,
+} from "../nova_plugin/mega_system_layout";
 import { Stat } from "../nova_plugin/stat";
 import { CloakStateComponent } from "../nova_plugin/cloaking_plugin";
 import { TargetComponent } from "../nova_plugin/target_component";
@@ -158,6 +163,88 @@ function shortenRadarPlanetName(name: string): string {
     return `${trimmed.slice(0, 10)}…`;
 }
 
+export interface RadarPlanetLabelCandidate {
+    readonly text: string;
+    readonly px: number;
+    readonly py: number;
+    readonly iconRadius: number;
+    readonly fill: number;
+    readonly priority: number;
+    readonly distWorldSq: number;
+}
+
+export interface PlacedRadarPlanetLabel {
+    readonly text: string;
+    readonly x: number;
+    readonly y: number;
+    readonly fill: number;
+}
+
+/**
+ * Selects non-overlapping planet/moon labels for the compact radar minimap,
+ * strictly prioritizing nav-targeted stellars -> inhabited ports/stations ->
+ * major planets -> nearby moons/dwarfs so dense Sol layouts stay clean.
+ */
+export function selectRadarPlanetLabels(
+    candidates: readonly RadarPlanetLabelCandidate[],
+    radarW: number,
+    radarH: number,
+): PlacedRadarPlanetLabel[] {
+    if (candidates.length === 0) return [];
+    const sorted = [...candidates].sort((a, b) => {
+        if (b.priority !== a.priority) return b.priority - a.priority;
+        return a.distWorldSq - b.distWorldSq;
+    });
+    const placed: PlacedRadarPlanetLabel[] = [];
+    const boxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    const labelH = 10;
+    const padX = 2;
+    const padY = 1;
+
+    for (let i = 0; i < sorted.length; i++) {
+        const cand = sorted[i]!;
+        const halfW = Math.max(14, cand.text.length * 2.75);
+        const x = Math.max(halfW + 1, Math.min(radarW - halfW - 1, cand.px));
+        const yBelow = Math.min(radarH - labelH, cand.py + cand.iconRadius + 2.2);
+        const yAbove = Math.max(1, cand.py - cand.iconRadius - labelH - 1.5);
+
+        const fitsAt = (ly: number): boolean => {
+            const x1 = x - halfW - padX;
+            const x2 = x + halfW + padX;
+            const y1 = ly - padY;
+            const y2 = ly + labelH + padY;
+            for (let b = 0; b < boxes.length; b++) {
+                const box = boxes[b]!;
+                if (x1 < box.x2 && x2 > box.x1 && y1 < box.y2 && y2 > box.y1) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        let chosenY: number | undefined;
+        if (fitsAt(yBelow)) {
+            chosenY = yBelow;
+        } else if (fitsAt(yAbove)) {
+            chosenY = yAbove;
+        } else if (cand.priority >= 100) {
+            // Always show the active nav target label even in extreme crowding.
+            chosenY = yBelow;
+        }
+
+        if (chosenY !== undefined) {
+            boxes.push({
+                x1: x - halfW - padX,
+                y1: chosenY - padY,
+                x2: x + halfW + padX,
+                y2: chosenY + labelH + padY,
+            });
+            placed.push({ text: cand.text, x, y: chosenY, fill: cand.fill });
+        }
+    }
+    return placed;
+}
+
 
 class StatusBar {
     readonly container = new PIXI.Container();
@@ -169,7 +256,7 @@ class StatusBar {
     scale = 1;
     private destroyed = false;
     private radarScale = new Vector(6000, 6000);
-    private readonly megaRadarSpan = 10_200;
+    private readonly megaRadarSpan = 6_800;
     private bottomFill = new PIXI.Graphics();
     private radarOverlayContainer = new PIXI.Container();
     private radarOverlayMask = new PIXI.Graphics();
@@ -621,7 +708,7 @@ class StatusBar {
         const targetBlink = isRadarTargetBlinkOn(now);
 
         let planetSpriteIdx = 0;
-        let planetLabelIdx = 0;
+        const labelCandidates: RadarPlanetLabelCandidate[] = [];
         for (const [uuid, { position }, planetData, planet, graphic] of planets) {
             const px = ((position.x - source.x) * radarW) / spanX + radarW * 0.5;
             const py = ((position.y - source.y) * radarH) / spanY + radarH * 0.5;
@@ -632,64 +719,99 @@ class StatusBar {
                 || (targetUuid !== undefined && uuid === targetUuid);
             const isStation = isSpaceStationStellar(planet ?? planetData);
             const isInhabited = isStellarInhabited(planet ?? planetData);
-            const accentColor = isStation ? 0x38e8ff : (isInhabited ? 0x60c8ff : 0xf59e0b);
+            const rawName = planetData.name || planet?.name || '';
+            const isDwarf = isMegaDwarfPlanetId(planetData.id || planet?.id);
+            const isMoon = isMegaMoonName(rawName);
+            const isMinorBody = isDwarf || isMoon;
+            const accentColor = isStation ? 0xd4d4d8 : (isInhabited ? 0xa8b4c2 : 0x808088);
             const thumbTex = extractPlanetThumbnailTexture(graphic);
 
-            const isDwarf = isMegaDwarfPlanetId(planetData.id || planet?.id);
-            let iconRadius = isDwarf ? 2.4 : (isStation ? 4 : 3.6);
+            let iconRadius = isMinorBody ? 2.2 : (isStation ? 3.8 : 3.4);
             if (thumbTex) {
                 const sprite = this.getRadarPlanetSprite(planetSpriteIdx++);
                 if (sprite.texture !== thumbTex) {
                     sprite.texture = thumbTex;
                 }
                 const maxDim = Math.max(1, thumbTex.width, thumbTex.height);
-                const iconSize = computeMapPlanetIconSize(maxDim, 11, 4.5, 15, isStation, isDwarf);
+                const iconSize = computeMapPlanetIconSize(maxDim, 10.5, 4.2, 14.5, isStation, isMinorBody);
                 iconRadius = iconSize * 0.5;
                 sprite.scale.set(iconSize / maxDim);
                 sprite.position.set(px, py);
                 sprite.visible = true;
 
-                const ringGap = iconSize < 7 ? 0.8 : 1.3;
+                const ringGap = iconSize < 7 ? 0.8 : 1.2;
                 if (isNavTarget && targetBlink) {
                     this.radar.circle(px, py, iconRadius + ringGap + 0.6).stroke({ width: 1.4, color: 0xffea00, alpha: 1 });
-                } else {
-                    this.radar.circle(px, py, iconRadius + ringGap).stroke({ width: 0.9, color: accentColor, alpha: 0.72 });
+                } else if (!isMinorBody || isInhabited) {
+                    this.radar.circle(px, py, iconRadius + ringGap).stroke({ width: 0.85, color: accentColor, alpha: 0.62 });
                 }
             } else {
                 if (isStation) {
-                    this.radar.poly([px, py - 4, px + 4, py, px, py + 4, px - 4, py])
+                    this.radar.poly([px, py - 3.8, px + 3.8, py, px, py + 3.8, px - 3.8, py])
                         .fill({ color: isNavTarget && targetBlink ? 0xffffff : accentColor, alpha: 0.95 });
                 } else {
                     this.radar.circle(px, py, iconRadius)
-                        .fill({ color: isNavTarget && targetBlink ? 0xffffff : accentColor, alpha: 0.95 });
+                        .fill({ color: isNavTarget && targetBlink ? 0xffffff : accentColor, alpha: isMinorBody && !isInhabited ? 0.78 : 0.95 });
                 }
                 if (isNavTarget && targetBlink) {
                     this.radar.circle(px, py, iconRadius + 2.4).stroke({ width: 1.4, color: 0xffea00, alpha: 1 });
                 }
             }
 
-            const shortName = shortenRadarPlanetName(planetData.name || planet?.name || '');
-            if (shortName) {
-                const label = this.getRadarPlanetLabel(planetLabelIdx++);
-                if (label.text !== shortName) {
-                    label.text = shortName;
-                }
+            const shortName = shortenRadarPlanetName(rawName);
+            const dxWorld = position.x - source.x;
+            const dyWorld = position.y - source.y;
+            const distWorldSq = dxWorld * dxWorld + dyWorld * dyWorld;
+            // On dense Mega-System radar, only show minor body (moon/dwarf) text labels
+            // when nav-targeted or nearby (<= 1,350u); their icons remain visible everywhere.
+            const showLabel = Boolean(shortName) && (
+                !inMegaSystem
+                || isNavTarget
+                || isInhabited
+                || !isMinorBody
+                || distWorldSq <= 1_350 * 1_350
+            );
+            if (showLabel) {
                 const labelFill = isNavTarget
-                    ? 0xfff3a0
+                    ? 0xffff00
+                    : isStation || isInhabited
+                        ? 0xe2e4e8
+                        : isMinorBody
+                            ? 0x9a9a9a
+                            : 0xb8b8b8;
+                const priority = isNavTarget
+                    ? 100
                     : isStation
-                        ? 0x99f6ff
+                        ? 80
                         : isInhabited
-                            ? 0xdbeeff
-                            : 0xfde68a;
-                if (label.style.fill !== labelFill) {
-                    label.style.fill = labelFill;
-                }
-                label.position.set(
-                    Math.max(18, Math.min(radarW - 18, px)),
-                    Math.min(radarH - 10, py + iconRadius + 2.5),
-                );
-                label.visible = true;
+                            ? 70
+                            : !isMinorBody
+                                ? 50
+                                : 25;
+                labelCandidates.push({
+                    text: shortName,
+                    px,
+                    py,
+                    iconRadius,
+                    fill: labelFill,
+                    priority,
+                    distWorldSq,
+                });
             }
+        }
+        const placedLabels = selectRadarPlanetLabels(labelCandidates, radarW, radarH);
+        let planetLabelIdx = 0;
+        for (let i = 0; i < placedLabels.length; i++) {
+            const placed = placedLabels[i]!;
+            const label = this.getRadarPlanetLabel(planetLabelIdx++);
+            if (label.text !== placed.text) {
+                label.text = placed.text;
+            }
+            if (label.style.fill !== placed.fill) {
+                label.style.fill = placed.fill;
+            }
+            label.position.set(placed.x, placed.y);
+            label.visible = true;
         }
         for (let i = planetSpriteIdx; i < this.radarPlanetSprites.length; i++) {
             this.radarPlanetSprites[i].visible = false;
@@ -884,7 +1006,12 @@ class StatusBar {
     private lastSectorStatusKey?: string;
     drawNavigation(
         route: readonly string[],
-        sectorStatus?: { safeOrbit: boolean; spawnProtected: boolean; portAggroSec?: number },
+        sectorStatus?: {
+            safeOrbit: boolean;
+            spawnProtected: boolean;
+            portAggroSec?: number;
+            weaponsJammedSec?: number;
+        },
     ) {
         const firstHop = route[0];
         const lastHop = route[route.length - 1];
@@ -896,26 +1023,31 @@ class StatusBar {
             let value: string | undefined;
             let headingColor = this.readableDimColor();
             let valueColor = this.statusBarData.colors.brightText;
-            if (sectorStatus?.portAggroSec && sectorStatus.portAggroSec > 0) {
+            if (sectorStatus?.weaponsJammedSec && sectorStatus.weaponsJammedSec > 0) {
+                heading = 'EMP DISRUPTED';
+                value = `WEAPONS OFF ${sectorStatus.weaponsJammedSec}s`;
+                headingColor = 0xffff00;
+                valueColor = 0xffffff;
+            } else if (sectorStatus?.portAggroSec && sectorStatus.portAggroSec > 0) {
                 heading = 'PORT DEFENSE';
                 value = `HOSTILE ${sectorStatus.portAggroSec}s`;
-                headingColor = 0xf87171;
-                valueColor = 0xfecaca;
+                headingColor = 0xe05252;
+                valueColor = 0xf4b4b4;
             } else if (sectorStatus?.safeOrbit && sectorStatus.spawnProtected) {
                 heading = 'SECTOR STATUS';
                 value = 'SAFE / PROT';
-                headingColor = 0x7dd3fc;
-                valueColor = 0xe0f2fe;
+                headingColor = this.readableDimColor();
+                valueColor = this.statusBarData.colors.brightText;
             } else if (sectorStatus?.safeOrbit) {
                 heading = 'SECTOR STATUS';
                 value = 'SAFE ORBIT';
-                headingColor = 0x7dd3fc;
-                valueColor = 0xe0f2fe;
+                headingColor = this.readableDimColor();
+                valueColor = this.statusBarData.colors.brightText;
             } else if (sectorStatus?.spawnProtected) {
                 heading = 'SECTOR STATUS';
                 value = 'PROTECTED';
-                headingColor = 0x86efac;
-                valueColor = 0xdcfce7;
+                headingColor = this.readableDimColor();
+                valueColor = this.statusBarData.colors.brightText;
             }
             const statusKey = heading ? `${heading}:${value}` : '';
             if (statusKey !== this.lastSectorStatusKey) {

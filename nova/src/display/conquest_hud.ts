@@ -377,47 +377,44 @@ export class ConquestHudController {
         warBar.style.cssText = `
             display: flex; align-items: center; gap: 10px;
             padding: 5px 12px; border-radius: 6px;
-            background: rgba(8, 12, 24, 0.88);
-            border: 1px solid rgba(148, 163, 184, 0.28);
-            box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+            background: rgba(8, 8, 10, 0.88);
+            border: 1px solid #444a54;
             font-size: 11px;
         `;
 
         const pilotStrip = document.createElement('div');
         pilotStrip.style.cssText = `
             display: flex; align-items: center; gap: 10px;
-            padding: 3px 10px; border-radius: 5px;
-            background: rgba(8, 12, 24, 0.68);
-            border: 1px solid rgba(148, 163, 184, 0.2);
-            font-size: 10px; color: #cbd5e1;
+            padding: 3px 10px; border-radius: 2px;
+            background: rgba(8, 8, 10, 0.78);
+            border: 1px solid #333840;
+            font-size: 10px; color: #b8b8b8;
         `;
 
         const captureBar = document.createElement('div');
         captureBar.style.cssText = `
             display: none; flex-direction: column; align-items: center; gap: 3px;
-            min-width: 240px; padding: 4px 10px; border-radius: 5px;
-            background: rgba(8, 12, 24, 0.78);
-            border: 1px solid rgba(251, 191, 36, 0.35);
+            min-width: 240px; padding: 4px 10px; border-radius: 2px;
+            background: rgba(8, 8, 10, 0.86);
+            border: 1px solid #525864;
             font-size: 10px;
         `;
 
         const alertBanner = document.createElement('div');
         alertBanner.style.cssText = `
-            display: none; padding: 4px 12px; border-radius: 5px;
-            background: rgba(15, 23, 42, 0.86);
-            border: 1px solid rgba(250, 204, 21, 0.55);
-            color: #fef08a; font-size: 11px; font-weight: 600;
-            text-shadow: 0 1px 2px #000;
+            display: none; padding: 4px 12px; border-radius: 2px;
+            background: rgba(8, 8, 10, 0.90);
+            border: 1px solid #525864;
+            color: #e8df7a; font-size: 11px; font-weight: 600;
         `;
 
         const victoryOverlay = document.createElement('div');
         victoryOverlay.style.cssText = `
             position: fixed; top: 96px; left: 50%; transform: translateX(-50%);
             display: none; flex-direction: column; align-items: center; gap: 8px;
-            min-width: 340px; max-width: 480px; padding: 16px 22px; border-radius: 8px;
-            background: rgba(6, 10, 22, 0.92);
-            border: 2px solid #f59e0b;
-            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.7);
+            min-width: 340px; max-width: 480px; padding: 14px 20px; border-radius: 2px;
+            background: rgba(8, 8, 10, 0.94);
+            border: 1px solid #6b7280;
             pointer-events: none; text-align: center;
         `;
 
@@ -426,10 +423,9 @@ export class ConquestHudController {
         scoreboard.style.cssText = `
             position: fixed; top: 106px; left: 50%; transform: translateX(-50%);
             display: none; flex-direction: column; gap: 10px;
-            width: 560px; max-width: 90vw; padding: 14px 16px; border-radius: 8px;
-            background: rgba(6, 10, 22, 0.92);
-            border: 1px solid rgba(148, 163, 184, 0.4);
-            box-shadow: 0 14px 36px rgba(0, 0, 0, 0.75);
+            width: 560px; max-width: 90vw; padding: 12px 14px; border-radius: 2px;
+            background: rgba(8, 8, 10, 0.94);
+            border: 1px solid #525864;
             pointer-events: auto;
         `;
 
@@ -540,21 +536,18 @@ export class ConquestHudController {
                 ? `FFA MEGA-SYSTEM · ROUND #${snapshot.matchNumber}`
                 : `FFA ARENA · ROUND #${snapshot.matchNumber}`;
             badge.style.cssText = `
-                padding: 2px 8px; border-radius: 999px;
-                background: rgba(245, 158, 11, 0.2);
-                border: 1px solid rgba(245, 158, 11, 0.65);
-                color: #fde68a; font-weight: 700; letter-spacing: 0.05em; font-size: 10px;
+                color: #ffffff; font-weight: 700; letter-spacing: 0.04em; font-size: 10px;
             `;
             el.appendChild(badge);
 
             const leadersWrap = document.createElement('div');
             leadersWrap.dataset.ffaTopLeaders = '';
-            leadersWrap.style.cssText = 'display: flex; align-items: center; gap: 8px; font-size: 10px; color: #e2e8f0;';
+            leadersWrap.style.cssText = 'display: flex; align-items: center; gap: 8px; font-size: 10px; color: #b8b8b8;';
             const topThree = snapshot.ffaLeaderboard.slice(0, 3);
             if (topThree.length === 0) {
                 const empty = document.createElement('span');
                 empty.textContent = 'Arena warming up…';
-                empty.style.cssText = 'color: #94a3b8;';
+                empty.style.cssText = 'color: #8c8c94;';
                 leadersWrap.appendChild(empty);
             } else {
                 topThree.forEach((entry, index) => {
@@ -562,7 +555,7 @@ export class ConquestHudController {
                     const prefix = entry.isBot ? '' : '★ ';
                     chip.textContent = `#${index + 1} ${prefix}${entry.name} [T${entry.tier + 1}] · ${entry.kills}K`;
                     chip.style.cssText = `
-                        color: ${index === 0 ? '#fde047' : entry.isBot ? '#cbd5e1' : '#38bdf8'};
+                        color: ${index === 0 ? '#e8df7a' : entry.isBot ? '#b8b8b8' : '#ffffff'};
                         font-weight: ${index === 0 || !entry.isBot ? '700' : '500'};
                     `;
                     const aiBadge = createAiModelBadge(entry);
@@ -580,9 +573,9 @@ export class ConquestHudController {
                 : `Leaderboard [${CONQUEST_SCOREBOARD_KEY}]`;
             toggleBtn.style.cssText = `
                 pointer-events: auto; cursor: pointer;
-                padding: 2px 7px; border-radius: 3px;
-                background: rgba(30, 41, 59, 0.9); color: #f8fafc;
-                border: 1px solid rgba(148, 163, 184, 0.4);
+                padding: 2px 7px; border-radius: 2px;
+                background: #14161a; color: #e2e4e8;
+                border: 1px solid #4b525c;
                 font: inherit; font-size: 9px; font-weight: 600;
             `;
             toggleBtn.addEventListener('click', () => {
@@ -651,7 +644,7 @@ export class ConquestHudController {
             systemTag.textContent = snapshot.ruleset === 'ffa_mega'
                 ? 'SOL MEGA-SYSTEM'
                 : snapshot.currentSystemLabel.toUpperCase();
-            systemTag.style.cssText = 'font-weight: 700; color: #38bdf8;';
+            systemTag.style.cssText = 'font-weight: 700; color: #ffffff;';
 
             const stats = document.createElement('span');
             stats.textContent = `T${snapshot.pilotTier} · ${snapshot.pilotKills} Kills · Bounty ${formatCompactCredits(snapshot.pilotBounty)} cr · Cargo ${snapshot.pilotCargoUsed}/${snapshot.pilotCargoCapacity}t`;
@@ -660,10 +653,8 @@ export class ConquestHudController {
             insurance.dataset.hullInsurance = snapshot.hullInsured ? 'insured' : 'uninsured';
             insurance.textContent = snapshot.hullInsured ? 'HULL INSURED' : 'UNINSURED';
             insurance.style.cssText = `
-                padding: 1px 6px; border-radius: 3px; font-weight: 700; font-size: 9px;
-                background: ${snapshot.hullInsured ? 'rgba(34, 197, 94, 0.18)' : 'rgba(239, 68, 68, 0.18)'};
-                border: 1px solid ${snapshot.hullInsured ? 'rgba(74, 222, 128, 0.55)' : 'rgba(248, 113, 113, 0.55)'};
-                color: ${snapshot.hullInsured ? '#4ade80' : '#fca5a5'};
+                font-weight: 700; font-size: 9px;
+                color: ${snapshot.hullInsured ? '#b8b8b8' : '#e06060'};
             `;
 
             el.append(systemTag, stats, insurance);
@@ -752,26 +743,26 @@ export class ConquestHudController {
             return;
         }
         el.style.display = 'flex';
-        el.style.borderColor = banner.isPlayerVictory ? '#22c55e' : '#ef4444';
+        el.style.borderColor = banner.isPlayerVictory ? '#9ca3af' : '#c84848';
         el.replaceChildren();
 
         const title = document.createElement('div');
         title.textContent = banner.title;
         title.style.cssText = `
-            font-size: 24px; font-weight: 800; letter-spacing: 0.14em;
-            color: ${banner.isPlayerVictory ? '#4ade80' : '#f87171'};
+            font-size: 22px; font-weight: 700; letter-spacing: 0.12em;
+            color: ${banner.isPlayerVictory ? '#ffffff' : '#e06060'};
         `;
         const reason = document.createElement('div');
         reason.textContent = banner.reason;
-        reason.style.cssText = 'font-size: 12px; color: #f8fafc;';
+        reason.style.cssText = 'font-size: 12px; color: #d4d4d8;';
 
         const scoreLine = document.createElement('div');
         scoreLine.textContent = `Federation ${banner.federationScore} — ${banner.auroranScore} Auroran Empire`;
-        scoreLine.style.cssText = 'font-size: 11px; color: #cbd5e1;';
+        scoreLine.style.cssText = 'font-size: 11px; color: #b8b8b8;';
 
         const countdown = document.createElement('div');
         countdown.textContent = `Next match launching in ${banner.resetInSec}s…`;
-        countdown.style.cssText = 'font-size: 11px; color: #fde047; font-weight: 600;';
+        countdown.style.cssText = 'font-size: 11px; color: #e8df7a; font-weight: 600;';
 
         el.append(title, reason, scoreLine, countdown);
     }
@@ -796,7 +787,7 @@ export class ConquestHudController {
         const closeBtn = document.createElement('button');
         closeBtn.type = 'button';
         closeBtn.textContent = 'Close';
-        closeBtn.style.cssText = 'cursor: pointer; padding: 2px 8px; background: #1e293b; color: #f8fafc; border: 1px solid #475569; border-radius: 3px; font-size: 10px;';
+        closeBtn.style.cssText = 'cursor: pointer; padding: 2px 8px; background: #14161a; color: #e2e4e8; border: 1px solid #4b525c; border-radius: 2px; font-size: 10px;';
         closeBtn.addEventListener('click', () => {
             this.setScoreboardOpen(false);
         });
@@ -829,9 +820,9 @@ export class ConquestHudController {
                     const row = document.createElement('div');
                     row.style.cssText = `
                         display: grid; grid-template-columns: 28px 1.6fr 48px 48px 88px 72px;
-                        gap: 6px; padding: 3px 6px; border-radius: 3px;
-                        background: ${entry.isBot ? 'rgba(15, 23, 42, 0.7)' : 'rgba(14, 116, 144, 0.25)'};
-                        color: ${entry.isBot ? '#e2e8f0' : '#bae6fd'};
+                        gap: 6px; padding: 3px 6px; border-radius: 2px;
+                        background: ${entry.isBot ? 'rgba(18, 20, 24, 0.7)' : 'rgba(38, 42, 50, 0.85)'};
+                        color: ${entry.isBot ? '#c8ccd2' : '#ffffff'};
                     `;
                     const sysName = CONQUEST_SYSTEM_LABELS[entry.systemId] ?? entry.systemId;
                     const nameCell = document.createElement('span');

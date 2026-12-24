@@ -31,10 +31,15 @@ import { FireLogShot, fireLogReplayTiming, loggedShotEntityId } from './fire_syn
 import { GameDataResource } from './game_data_resource';
 import { firstOrderWithFallback } from './guidance';
 import { ArmorComponent } from './health_plugin';
+import { PlatformResource } from './platform_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { PlayerStateComponent } from './player_state';
 import { createShotRng, ShotRng } from './shot_rng';
-import { stripProtectedTargetForAttacker } from './arena_protection_component';
+import {
+    ArenaProtectionStateResource,
+    isShipWeaponsJammed,
+    stripProtectedTargetForAttacker,
+} from './arena_protection_component';
 import { TargetComponent } from './target_component';
 import { WeaponsStateComponent } from './weapons_state';
 
@@ -222,7 +227,8 @@ export const OwnerComponent = new Component<OwnerComponentType>('Owner');
 const FireFromEntityQuery = new Query([
     Optional(WeaponsComponent), Entities, MovementStateComponent, AnimationComponent, UUID,
     Optional(OwnerComponent), Optional(TargetComponent), Optional(DestructionStartedComponent),
-    Optional(ArmorComponent), GetEntity, TimeResource,
+    Optional(ArmorComponent), GetEntity, TimeResource, Optional(ArenaProtectionStateResource),
+    Optional(PlatformResource),
 ] as const, 'FireFromEntityQuery');
 
 const SubsQuery = new Query([
@@ -266,7 +272,7 @@ export interface FiredShot {
     inaccuracy: number;
 }
 
-function isPointDefenseGuidance(guidance: WeaponData['guidance']): boolean {
+export function isPointDefenseGuidance(guidance: WeaponData['guidance']): boolean {
     return guidance === 'pointDefense' || guidance === 'pointDefenseBeam';
 }
 
@@ -333,8 +339,12 @@ export abstract class WeaponEntry {
         if (!results[0]) return undefined;
 
         let [weapons, entities, movement, animation, uuid, owner, targetVal,
-            destructionStarted, armor, entity, time] = results[0];
+            destructionStarted, armor, entity, time, protectionState, platform] = results[0];
         if (attackOriginLocked(destructionStarted, armor?.current)) return undefined;
+        if (!isPointDefenseGuidance(this.data.guidance)
+            && isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
+            return undefined;
+        }
         owner = owner ?? { owner: uuid };
 
         let target = extras?.target ?? targetVal?.target;
@@ -450,8 +460,10 @@ export abstract class WeaponEntry {
         const result = this.runQuery(FireFromEntityQuery, source)[0];
         if (!result) return undefined;
 
-        const [, entities, movement, animation, , owner, targetVal, destructionStarted, armor, shooterEntity] = result;
+        const [, entities, movement, animation, uuid, owner, targetVal,
+            destructionStarted, armor, shooterEntity, , protectionState, platform] = result;
         if (attackOriginLocked(destructionStarted, armor?.current)) return undefined;
+        if (isShipWeaponsJammed(protectionState, shooterEntity, uuid, now, platform)) return undefined;
         const offset = shot.position.subtract(movement.position);
         const dx = Math.abs(offset.x) > BOUNDARY ? BOUNDARY * 2 - Math.abs(offset.x) : offset.x;
         const dy = Math.abs(offset.y) > BOUNDARY ? BOUNDARY * 2 - Math.abs(offset.y) : offset.y;

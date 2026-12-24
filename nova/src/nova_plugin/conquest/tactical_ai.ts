@@ -1363,8 +1363,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         let cachedEnemyInvalid = false;
         if (tactical?.bestWinnableTargetUuid !== undefined) {
             const cachedEnemyEnt = entities.get(tactical.bestWinnableTargetUuid);
+            // Disabled ships stay valid targets so bots can finish them off for the bounty
+            // (reassessment at 5 Hz smoothly switches to a live threat if one arrives).
             cachedEnemyInvalid = !cachedEnemyEnt
-                || cachedEnemyEnt.components.get(DisabledComponent) === true
                 || cachedEnemyEnt.components.has(DestructionStartedComponent)
                 || cachedEnemyEnt.components.has(PlayerDeathComponent);
         }
@@ -2432,10 +2433,16 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     && selfEffectiveTier >= 1
                     && (tactical.bestWinnableTargetDist ?? Infinity) <= CONQUEST_BOT_MEMORY_REENGAGE_RADIUS,
                 );
+                const harvestDisabledBounty = Boolean(
+                    tactical.bestWinnableTargetIsDisabled
+                    && selfEffectiveTier >= 1
+                    && (tactical.bestWinnableTargetDist ?? Infinity) <= 700,
+                );
                 if (
                     tactical.bestWinnableTargetUuid
                     && (
                         harvestGrudgeEngage
+                        || harvestDisabledBounty
                         || (
                             selfEffectiveTier >= 2
                             && personality !== 'upgrader'
@@ -2708,13 +2715,20 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     && selfEffectiveTier >= 1
                     && (tactical.bestWinnableTargetDist ?? Infinity) <= CONQUEST_BOT_MEMORY_REENGAGE_RADIUS,
                 );
+                const gatherDisabledBounty = Boolean(
+                    tactical.bestWinnableTargetIsDisabled
+                    && selfEffectiveTier >= 1
+                    && (tactical.bestWinnableTargetDist ?? Infinity) <= 750,
+                );
                 if (
                     !rlMacroActive
                     && tactical.bestWinnableTargetUuid
                     && (
                         gatherGrudgeEngage
+                        || gatherDisabledBounty
                         || (
-                            (tactical.bestWinnableTargetDist ?? Infinity) <= sightRadius
+                            !tactical.bestWinnableTargetIsDisabled
+                            && (tactical.bestWinnableTargetDist ?? Infinity) <= sightRadius
                             && (
                                 selfEffectiveTier >= 1
                                 || (tactical.bestWinnableTargetHpRatio ?? 1) < 0.35

@@ -63,10 +63,13 @@ import { OwnerComponent, SourceComponent } from './fire_weapon_plugin';
 import { parseLoggedShotEntityId } from './fire_sync';
 import {
     applyPortDefenseResponseToWorld,
+    ARENA_PORT_DEFENSE_ORBIT_RADIUS,
     ArenaProtectionStateResource,
     breakArenaProtection,
     evaluatePortDefenseOnShipAttack,
+    findInhabitedPortWithinRadius,
     isBlockedByArenaProtection,
+    isBlockedBySafeOrbitProtection,
     isShipProtectedByEntity,
     markArenaShipSpawned,
     resolveAttackerShipEntity,
@@ -321,6 +324,12 @@ const DamageSystem = new System({
                         shooterShipId,
                         shooterBot?.tier,
                     );
+                    const victimShipId = entity.components.get(ShipComponent)?.id;
+                    const victimTier = resolveEffectiveShipCombatTier(
+                        entity,
+                        victimShipId,
+                        victimBot?.tier,
+                    );
                     const victimWasProtected = isShipProtectedByEntity(
                         protectionState,
                         entity,
@@ -329,37 +338,79 @@ const DamageSystem = new System({
                     );
                     // First-Shot Rule: attacking another ship drops attacker's own protection.
                     breakArenaProtection(protectionState, shooterId);
-                    // Tier 2+ cannot harm spawn-protected ships until they shoot first.
-                    if (isBlockedByArenaProtection(shooterTier, victimWasProtected)) {
-                        return;
-                    }
+
                     const victimMov = entity.components.get(MovementStateComponent);
-                    if (victimMov) {
-                        const isConquestFactionWar = Boolean(
-                            (victimPlayer && isConquestMode(victimPlayer))
-                            || (shooterPlayer && isConquestMode(shooterPlayer)),
-                        );
-                        const attackerGovt = shooterBot?.factionGovt
-                            ?? (shooterPlayer ? playerConquestFaction(shooterPlayer, shooterShipId) : undefined);
-                        const victimGovt = victimBot?.factionGovt
-                            ?? (victimPlayer ? playerConquestFaction(victimPlayer, entity.components.get(ShipComponent)?.id) : undefined);
+                    const isConquestFactionWar = Boolean(
+                        (victimPlayer && isConquestMode(victimPlayer))
+                        || (shooterPlayer && isConquestMode(shooterPlayer)),
+                    );
+                    const attackerGovt = shooterBot?.factionGovt
+                        ?? (shooterPlayer ? playerConquestFaction(shooterPlayer, shooterShipId) : undefined);
+                    const victimGovt = victimBot?.factionGovt
+                        ?? (victimPlayer ? playerConquestFaction(victimPlayer, victimShipId) : undefined);
+                    const factionOpts = { isConquestFactionWar, attackerGovt, victimGovt };
+
+                    const victimPort = victimMov
+                        ? findInhabitedPortWithinRadius(
+                            protectionState.inhabitedPorts,
+                            victimMov.position.x,
+                            victimMov.position.y,
+                            ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+                        )
+                        : undefined;
+                    const safeOrbitShielded = isBlockedBySafeOrbitProtection({
+                        state: protectionState,
+                        attackerUuid: shooterId,
+                        victimUuid: uuid,
+                        victimPort,
+                        victimWasProtected,
+                        victimTier,
+                        nowMs: time.time,
+                        opts: factionOpts,
+                    });
+                    const damageBlocked = safeOrbitShielded
+                        || isBlockedByArenaProtection(shooterTier, victimWasProtected);
+
+                    // Always evaluate & fire port defense BEFORE blocking damage (unless attacker
+                    // is already dying, so we never shoot corpses or overwrite kill attribution!).
+                    if (victimMov && !shooterDead) {
                         const outcome = evaluatePortDefenseOnShipAttack(
                             protectionState,
                             shooterId,
                             uuid,
                             victimMov.position.x,
                             victimMov.position.y,
-                            victimWasProtected,
+                            victimWasProtected || safeOrbitShielded,
                             time.time,
                             protectionState.inhabitedPorts,
-                            { isConquestFactionWar, attackerGovt, victimGovt },
+                            factionOpts,
                         );
+                        const shooterMov = shooterEnt?.components.get(MovementStateComponent);
                         applyPortDefenseResponseToWorld(
                             protectionState,
                             outcome,
                             shooterId,
                             shooterEnt,
+                            time.time,
+                            shooterMov?.position,
+                            {
+                                onZeroArmor: ({ offenderUuid, planetId }) => {
+                                    shooterEnt?.components.set(LastAttackerComponent, `port:${planetId}`);
+                                    emit(ZeroArmorEvent, time, [offenderUuid]);
+                                },
+                                onAppliedDamage: ({ offenderUuid, planetId, shield: sDmg, armor: aDmg }) => {
+                                    emitNow(AppliedDamageEvent, {
+                                        shield: sDmg,
+                                        armor: aDmg,
+                                        damager: `port:${planetId}`,
+                                        fromExplosion: false,
+                                    }, [offenderUuid]);
+                                },
+                            },
                         );
+                    }
+                    if (damageBlocked) {
+                        return;
                     }
                 }
             }

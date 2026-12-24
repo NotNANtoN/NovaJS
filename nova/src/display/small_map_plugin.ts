@@ -324,10 +324,10 @@ export class SmallMap {
 
             const isTarget = planet.uuid === targetUuid;
             const accentColor = planet.isStation
-                ? 0x38e8ff
+                ? 0xd4d4d8
                 : planet.isInhabited === false
-                    ? 0xf59e0b
-                    : 0x38b0ff;
+                    ? 0x808088
+                    : 0xa8b4c2;
             const tex = planet.texture;
             const hasTex = Boolean(tex && tex !== PIXI.Texture.EMPTY && tex.width > 1 && tex.height > 1);
             let iconRadius = planet.isStation ? 3.5 : 4;
@@ -369,12 +369,10 @@ export class SmallMap {
                 label.text = planet.name;
             }
             const labelFill = isTarget
-                ? 0xfff3a0
-                : planet.isStation
-                    ? 0x99f6ff
-                    : planet.isInhabited === false
-                        ? 0xfde68a
-                        : 0xa0c8e0;
+                ? 0xffff00
+                : planet.isStation || planet.isInhabited !== false
+                    ? 0xe2e4e8
+                    : 0x9a9a9a;
             if (label.style.fill !== labelFill) {
                 label.style.fill = labelFill;
             }
