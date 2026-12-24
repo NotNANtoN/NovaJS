@@ -39,7 +39,14 @@ import { PlatformResource } from './platform_plugin';
 import { TargetComponent } from './target_component';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import { DeathEvent, DisabledComponent, LastAttackerComponent } from './death_plugin';
+import {
+    ArenaProtectionComponent,
+    isBlockedByArenaProtection,
+    resolveEffectiveAttackerTier,
+    resolveEffectiveShipCombatTier,
+} from './arena_protection_component';
 import { DestructionStartedComponent } from './destruction_state';
+import { OwnerComponent, SourceComponent } from './fire_weapon_plugin';
 import { WeaponsStateComponent } from './weapons_state';
 import { ConquestBotComponent, isConquestMode, isFfaMode, playerConquestFaction } from './conquest_config';
 import { ControlStateEvent } from './control_state_event';
@@ -611,9 +618,55 @@ export const EscortDefenseSystem = new System({
             return;
         }
 
-        const isOwnFleet = (uuid: string) => uuid === escort.ownerUuid
-            || entities.get(uuid)?.components.get(HiredEscortComponent)
-                ?.ownerUuid === escort.ownerUuid;
+        const escortEntity = entities.get(escortUuid);
+        const effectiveFleetTier = Math.max(
+            resolveEffectiveAttackerTier(entities, escortEntity),
+            resolveEffectiveAttackerTier(entities, owner),
+        );
+        const isOwnFleet = (uuid: string): boolean => {
+            if (uuid === escort.ownerUuid) {
+                return true;
+            }
+            const ent = entities.get(uuid);
+            if (!ent) {
+                return false;
+            }
+            if (ent.components.get(HiredEscortComponent)?.ownerUuid === escort.ownerUuid) {
+                return true;
+            }
+            const directOwner = ent.components.get(OwnerComponent)?.owner
+                ?? ent.components.get(SourceComponent);
+            if (directOwner === escort.ownerUuid) {
+                return true;
+            }
+            if (directOwner) {
+                const parent = entities.get(directOwner);
+                if (parent?.components.get(HiredEscortComponent)?.ownerUuid === escort.ownerUuid) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const isArenaProtectedTarget = (ent: Entity | undefined): boolean => {
+            const prot = ent?.components.get(ArenaProtectionComponent);
+            if (!prot) {
+                return false;
+            }
+            if (prot.spawnProtected && (prot.safeOrbit || isBlockedByArenaProtection(effectiveFleetTier, true))) {
+                return true;
+            }
+            if (prot.safeOrbit) {
+                const tgtTier = resolveEffectiveShipCombatTier(
+                    ent,
+                    ent?.components.get(ShipComponent)?.id,
+                    ent?.components.get(ConquestBotComponent)?.tier,
+                );
+                if (tgtTier === 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
         const isDisabledOrDying = (ent: Entity | undefined) =>
             !ent
             || ent.components.get(DisabledComponent) === true
@@ -624,7 +677,13 @@ export const EscortDefenseSystem = new System({
             // it is gone or disabled, the escort falls back to defending the flagship.
             const attackTarget = order?.targetUuid;
             const attackEnt = attackTarget ? entities.get(attackTarget) : undefined;
-            if (attackTarget && attackEnt && !isOwnFleet(attackTarget) && !isDisabledOrDying(attackEnt)) {
+            if (
+                attackTarget
+                && attackEnt
+                && !isOwnFleet(attackTarget)
+                && !isDisabledOrDying(attackEnt)
+                && !isArenaProtectedTarget(attackEnt)
+            ) {
                 target.target = attackTarget;
                 return;
             }
@@ -633,7 +692,7 @@ export const EscortDefenseSystem = new System({
         // Defend: stay close to the flagship! If this escort itself is too far
         // from the flagship, drop combat target so FollowEscortOwner flies it
         // straight back to the player.
-        const selfDist = distanceBetween(entities.get(escortUuid), owner);
+        const selfDist = distanceBetween(escortEntity, owner);
         if (Number.isFinite(selfDist) && selfDist > ESCORT_MAX_SELF_DISTANCE_FROM_OWNER) {
             target.target = undefined;
             return;
@@ -646,6 +705,7 @@ export const EscortDefenseSystem = new System({
                 !currentEnt
                 || isOwnFleet(current)
                 || isDisabledOrDying(currentEnt)
+                || isArenaProtectedTarget(currentEnt)
                 || distanceBetween(currentEnt, owner) > ESCORT_DEFEND_LEASH
             )
         ) {
@@ -669,6 +729,7 @@ export const EscortDefenseSystem = new System({
             && ownerTargetEnt.components.has(ShipComponent)
             && !isOwnFleet(ownerTargetUuid)
             && !isDisabledOrDying(ownerTargetEnt)
+            && !isArenaProtectedTarget(ownerTargetEnt)
             && distanceBetween(ownerTargetEnt, owner) <= ESCORT_DEFEND_LEASH
         ) {
             const attackedByOwner = ownerTargetEnt.components.get(LastAttackerComponent) === escort.ownerUuid;
@@ -693,6 +754,7 @@ export const EscortDefenseSystem = new System({
                 isOwnFleet(entityUuid)
                 || !entity.components.has(NpcAIComponent)
                 || isDisabledOrDying(entity)
+                || isArenaProtectedTarget(entity)
             ) {
                 continue;
             }

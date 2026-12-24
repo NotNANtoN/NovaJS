@@ -114,6 +114,7 @@ export interface TacticalShipSummary {
     spawnProtected: boolean;
     safeOrbit: boolean;
     isDisabled: boolean;
+    ownerUuid: string | undefined;
 }
 
 export interface DyingShipHazard {
@@ -187,6 +188,7 @@ export function buildTacticalShipSummaries(
         const candidateGovt = row[4];
         const candidatePlayer = row[5];
         const candidateBot = row[7];
+        const candidateOwnerUuid = row[8]?.owner ?? row[9]?.ownerUuid;
         const candidateShield = row[14];
         const candidateArmor = row[15];
         const candidateShipData = row[16];
@@ -251,6 +253,7 @@ export function buildTacticalShipSummaries(
                 spawnProtected: Boolean(row[20]?.spawnProtected),
                 safeOrbit: Boolean(row[20]?.safeOrbit),
                 isDisabled: Boolean(candidateDisabled),
+                ownerUuid: candidateOwnerUuid,
             };
             tacticalShipScratch[count] = entry;
         } else {
@@ -277,6 +280,7 @@ export function buildTacticalShipSummaries(
             entry.spawnProtected = Boolean(row[20]?.spawnProtected);
             entry.safeOrbit = Boolean(row[20]?.safeOrbit);
             entry.isDisabled = Boolean(candidateDisabled);
+            entry.ownerUuid = candidateOwnerUuid;
         }
         if (runtime) {
             runtime.shipCombatRatingByUuid.set(candidateUuid, profile.combatRating);
@@ -421,7 +425,7 @@ export function assessLocalForceBalanceInto(
         let hasCrippledJackpot = false;
         for (let i = 0; i < tacticalShipScratch.length; i++) {
             const cand = tacticalShipScratch[i]!;
-            if (cand.uuid === botUuid) continue;
+            if (cand.uuid === botUuid || cand.ownerUuid === botUuid) continue;
             const dx = wrappedDelta(posX, cand.x);
             const dy = wrappedDelta(posY, cand.y);
             const dSq = dx * dx + dy * dy;
@@ -464,11 +468,12 @@ export function assessLocalForceBalanceInto(
     for (let i = 0; i < tacticalShipScratch.length; i++) {
         const cand = tacticalShipScratch[i]!;
         if (cand.uuid === botUuid || cand.isDisabled) continue;
+        const isOwnSubordinate = cand.ownerUuid === botUuid;
         const isRogueTraitor = !isFfa && cand.isRogue;
-        const isAlly = !isFfa && !selfRogue && !isRogueTraitor && (
+        const isAlly = isOwnSubordinate || (!isFfa && !selfRogue && !isRogueTraitor && (
             cand.govtId === botFaction
             || (cand.isConquestPlayer && cand.playerFaction === botFaction)
-        );
+        ));
         if (!isAlly) continue;
 
         if (planetAllyDefense && systemPlanets) {
@@ -518,7 +523,7 @@ export function assessLocalForceBalanceInto(
     for (let i = 0; i < tacticalShipScratch.length; i++) {
         const cand = tacticalShipScratch[i]!;
         const candidateUuid = cand.uuid;
-        if (candidateUuid === botUuid) {
+        if (candidateUuid === botUuid || cand.ownerUuid === botUuid) {
             continue;
         }
         const candGovtId = cand.govtId;
@@ -583,12 +588,10 @@ export function assessLocalForceBalanceInto(
                 continue;
             }
             if (
-                (cand.spawnProtected && selfEffectiveTier >= 2)
-                || (cand.safeOrbit && (cand.spawnProtected || cand.tier === 0))
+                (cand.spawnProtected && (selfEffectiveTier >= 2 || cand.safeOrbit))
+                || (cand.safeOrbit && cand.tier === 0)
             ) {
-                if (!hasRememberedAttackGrudge && candidateUuid !== lastAttacker) {
-                    continue;
-                }
+                continue;
             }
             // Don't fly into a port's safe-orbit aura to poach an unengaged disabled ship (triggers port defense!)
             if (
@@ -757,12 +760,8 @@ export function assessLocalForceBalanceInto(
             continue;
         }
         if (
-            (
-                (cand.spawnProtected && selfEffectiveTier >= 2)
-                || (cand.safeOrbit && (cand.spawnProtected || cand.tier === 0))
-            )
-            && !hasRememberedAttackGrudge
-            && candidateUuid !== lastAttacker
+            (cand.spawnProtected && (selfEffectiveTier >= 2 || cand.safeOrbit))
+            || (cand.safeOrbit && cand.tier === 0)
         ) {
             continue;
         }

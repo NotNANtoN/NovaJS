@@ -607,4 +607,504 @@ describe('Conquest bot disabled bounty finishing & safe-orbit respect', () => {
         expect(fullyMaxedRun.modes).toEqual(['gather', 'gather', 'gather', 'gather', 'gather', 'gather']);
         expect(fullyMaxedRun.startedDescending).toBeFalse();
     });
+
+    it('prevents FFA Carriers, bay fighters, and hired escorts from targeting own fleet or arena-protected ships', async () => {
+        const { OwnerComponent, SourceComponent } = await import('../fire_weapon_plugin');
+        const { isLiveCombatTarget } = await import('../bay_plugin');
+        const {
+            FollowAI,
+            isSameFleetOwner,
+            ShootAllWeaponsAI,
+        } = await import('../npc_fighter_ai');
+        const {
+            FollowComponent,
+            NpcAIComponent,
+            NpcFleeComponent,
+            ShootAllWeaponsComponent,
+        } = await import('../npc_components');
+        const {
+            EscortDefenseSystem,
+            EscortOrderComponent,
+            HiredEscortComponent,
+        } = await import('../escort_plugin');
+        const { stripProtectedTargetForAttacker } = await import('../arena_protection_component');
+        const { stepRlMacroDecision } = await import('./rl_tactical_bridge');
+        const {
+            MACRO_MODE_ACT_DIM,
+            MACRO_MODE_H1,
+            MACRO_MODE_H2,
+            MACRO_MODE_V9_OBS_DIM,
+            DOCK_WAIT_OBS_DIM,
+            DOCK_WAIT_H1,
+            SHOPPER_FEAT_DIM,
+            SHOPPER_H1,
+            MacroModeAction,
+        } = await import('./macro_policy_mlp');
+        const { ConquestBotBrainComponent } = await import('../conquest_config');
+        const { World } = await import('nova_ecs/world');
+        const { MovementPhysicsComponent, MovementType } = await import('nova_ecs/plugins/movement_plugin');
+        const { TimeResource } = await import('nova_ecs/plugins/time_plugin');
+        const { PlatformResource } = await import('../platform_plugin');
+        const { RealmModeResource } = await import('../realm');
+        const { GameDataResource } = await import('../game_data_resource');
+        const { WeaponsStateComponent } = await import('../weapons_state');
+        const { PlayerStateComponent } = await import('../player_state');
+
+        const carrierUuid = 'fed-carrier-1';
+        const ownFighter1Uuid = 'own-viper-1';
+        const ownFighter2Uuid = 'own-viper-2';
+        const ownEscortUuid = 'own-escort-1';
+        const rivalCarrierUuid = 'rival-carrier-2';
+        const rivalFighterUuid = 'rival-viper-1';
+
+        const carrierBot = makeBotState({
+            botId: carrierUuid,
+            factionGovt: FEDERATION_GOVT,
+            tier: 7,
+            mode: 'attack',
+        });
+        const carrierEnt = new Entity();
+        carrierEnt.components.set(ConquestBotComponent, carrierBot);
+        carrierEnt.components.set(ShipComponent, { id: 'nova:143' }); // Fed Carrier
+        carrierEnt.components.set(TargetComponent, { target: undefined });
+        carrierEnt.components.set(ConquestBotBrainComponent, {
+            memoryByPilotKey: new Map([
+                ['shuttle-grudge', {
+                    lastSeenX: 250,
+                    lastSeenY: 0,
+                    lastSeenAt: 10_000,
+                    cameFromAngle: 0,
+                    lastCombatRating: 10,
+                    attackedMeAt: 9_000,
+                    grudgeUntil: 180_000,
+                }],
+                ['shuttle-safe-orbit-cargo', {
+                    lastSeenX: 260,
+                    lastSeenY: 0,
+                    lastSeenAt: 10_000,
+                    cameFromAngle: 0,
+                    lastCombatRating: 10,
+                    attackedMeAt: 9_000,
+                    grudgeUntil: 180_000,
+                }],
+            ]),
+        });
+
+        const ownFighterRow = makeShipRow({
+            uuid: ownFighter1Uuid,
+            x: 120,
+            y: 0,
+            shipId: 'nova:144',
+            govt: FEDERATION_GOVT,
+            tier: 2,
+        });
+        const ownFighterRowOwned: ConquestShipsRows[number] = [
+            ownFighterRow[0], ownFighterRow[1], ownFighterRow[2], ownFighterRow[3], ownFighterRow[4],
+            ownFighterRow[5], ownFighterRow[6], undefined, { owner: carrierUuid }, ownFighterRow[9],
+            ownFighterRow[10], ownFighterRow[11], ownFighterRow[12], ownFighterRow[13], ownFighterRow[14],
+            ownFighterRow[15], ownFighterRow[16], ownFighterRow[17], ownFighterRow[18], ownFighterRow[19],
+            ownFighterRow[20],
+        ];
+        const ownEscortRowBase = makeShipRow({
+            uuid: ownEscortUuid,
+            x: 140,
+            y: 20,
+            shipId: 'nova:133',
+            govt: FEDERATION_GOVT,
+            tier: 3,
+        });
+        const ownEscortRowOwned: ConquestShipsRows[number] = [
+            ownEscortRowBase[0], ownEscortRowBase[1], ownEscortRowBase[2], ownEscortRowBase[3], ownEscortRowBase[4],
+            ownEscortRowBase[5], ownEscortRowBase[6], undefined, undefined, { ownerUuid: carrierUuid, contractId: 'c1', slot: 0 },
+            ownEscortRowBase[10], ownEscortRowBase[11], ownEscortRowBase[12], ownEscortRowBase[13], ownEscortRowBase[14],
+            ownEscortRowBase[15], ownEscortRowBase[16], ownEscortRowBase[17], ownEscortRowBase[18], ownEscortRowBase[19],
+            ownEscortRowBase[20],
+        ];
+        const rivalFighterRowBase = makeShipRow({
+            uuid: rivalFighterUuid,
+            x: 200,
+            y: 0,
+            shipId: 'nova:144',
+            govt: AURORAN_GOVT,
+            tier: 2,
+        });
+        const rivalFighterRowOwned: ConquestShipsRows[number] = [
+            rivalFighterRowBase[0], rivalFighterRowBase[1], rivalFighterRowBase[2], rivalFighterRowBase[3], rivalFighterRowBase[4],
+            rivalFighterRowBase[5], rivalFighterRowBase[6], undefined, { owner: rivalCarrierUuid }, rivalFighterRowBase[9],
+            rivalFighterRowBase[10], rivalFighterRowBase[11], rivalFighterRowBase[12], rivalFighterRowBase[13], rivalFighterRowBase[14],
+            rivalFighterRowBase[15], rivalFighterRowBase[16], rivalFighterRowBase[17], rivalFighterRowBase[18], rivalFighterRowBase[19],
+            rivalFighterRowBase[20],
+        ];
+        const protectedShuttleRow = makeShipRow({
+            uuid: 'shuttle-grudge',
+            x: 250,
+            y: 0,
+            shipId: 'nova:128',
+            govt: AURORAN_GOVT,
+            tier: 0,
+            spawnProtected: true,
+        });
+        const safeOrbitCargoShuttleRow = makeShipRow({
+            uuid: 'shuttle-safe-orbit-cargo',
+            x: 260,
+            y: 0,
+            shipId: 'nova:128',
+            govt: AURORAN_GOVT,
+            tier: 0,
+            spawnProtected: false,
+            safeOrbit: true,
+        });
+
+        // 1a. In FFA (isFfa = true), Carrier with only its own bay fighter + hired escort sees ZERO enemies,
+        //     adds both to friendlyPower (> selfPower 300) and localAllyRating (> selfRating), and never targets them.
+        buildTacticalShipSummaries([
+            makeShipRow({ uuid: carrierUuid, x: 0, y: 0, shipId: 'nova:143', govt: FEDERATION_GOVT, tier: 7 }),
+            ownFighterRowOwned,
+            ownEscortRowOwned,
+        ], 10_000);
+
+        const outOwnOnly = makeEmptyCache();
+        const carrierProfile = evaluateShipCombatProfile({ shipId: 'nova:143', botTier: 7 });
+        assessLocalForceBalanceInto(
+            outOwnOnly,
+            carrierUuid,
+            carrierBot,
+            0,
+            0,
+            carrierEnt,
+            7,
+            300,
+            undefined,
+            'nova:130',
+            undefined,
+            10_000,
+            true,
+            carrierProfile,
+        );
+        expect(outOwnOnly.bestWinnableTargetUuid).toBeUndefined();
+        expect(outOwnOnly.enemyPower).toBe(0);
+        expect(outOwnOnly.directThreatPower).toBe(0);
+        expect(outOwnOnly.friendlyPower).toBeGreaterThan(300);
+        expect(outOwnOnly.localAllyRating).toBeGreaterThan(carrierProfile.combatRating);
+
+        // 1b. Stale grudges against BOTH spawnProtected Shuttle AND safeOrbit Tier 0 Shuttle (carrying cargo)
+        //     must yield NO winnable target for Tier 7 Carrier or Tier 1 attacker in safeOrbit!
+        buildTacticalShipSummaries([
+            makeShipRow({ uuid: carrierUuid, x: 0, y: 0, shipId: 'nova:143', govt: FEDERATION_GOVT, tier: 7 }),
+            ownFighterRowOwned,
+            protectedShuttleRow,
+            safeOrbitCargoShuttleRow,
+        ], 10_000);
+        const outProtected = makeEmptyCache();
+        assessLocalForceBalanceInto(
+            outProtected, carrierUuid, carrierBot, 0, 0, carrierEnt, 7, 300,
+            undefined, 'nova:130', undefined, 10_000, true, carrierProfile,
+        );
+        expect(outProtected.bestWinnableTargetUuid).toBeUndefined();
+
+        const tier1Bot = makeBotState({ botId: 'tier1-grudge', factionGovt: FEDERATION_GOVT, tier: 1, mode: 'attack' });
+        const tier1Ent = new Entity();
+        tier1Ent.components.set(ConquestBotComponent, tier1Bot);
+        tier1Ent.components.set(ShipComponent, { id: 'nova:129' });
+        tier1Ent.components.set(TargetComponent, { target: undefined });
+        tier1Ent.components.set(ConquestBotBrainComponent, {
+            memoryByPilotKey: new Map([['shuttle-safe-prot', {
+                lastSeenX: 250, lastSeenY: 0, lastSeenAt: 10_000, cameFromAngle: 0,
+                lastCombatRating: 10, attackedMeAt: 9_000, grudgeUntil: 180_000,
+            }]]),
+        });
+        buildTacticalShipSummaries([
+            makeShipRow({ uuid: 'tier1-grudge', x: 0, y: 0, shipId: 'nova:129', govt: FEDERATION_GOVT, tier: 1 }),
+            makeShipRow({ uuid: 'shuttle-safe-prot', x: 250, y: 0, shipId: 'nova:128', govt: AURORAN_GOVT, tier: 0, spawnProtected: true, safeOrbit: true }),
+        ], 10_000);
+        const outTier1 = makeEmptyCache();
+        assessLocalForceBalanceInto(
+            outTier1, 'tier1-grudge', tier1Bot, 0, 0, tier1Ent, 1, 40,
+            undefined, 'nova:130', undefined, 10_000, true, evaluateShipCombatProfile({ shipId: 'nova:129', botTier: 1 }),
+        );
+        expect(outTier1.bestWinnableTargetUuid).toBeUndefined();
+
+        // 2. Deterministic macroWeights strongly favoring ATTACK_OPPORTUNITY:
+        //    stepRlMacroDecision MUST NOT target own bay fighter/escort/protected shuttle,
+        //    and MUST target rival Carrier's bay fighter when present!
+        const attackB3 = new Float32Array(MACRO_MODE_ACT_DIM);
+        attackB3[MacroModeAction.ATTACK_OPPORTUNITY] = 10;
+        const syntheticAttackWeights: import('./macro_policy_mlp').MacroPolicyRuntime = {
+            version: 9,
+            arch: 'mlp_tanh',
+            trained: true,
+            modeObsDim: MACRO_MODE_V9_OBS_DIM,
+            dockObsDim: DOCK_WAIT_OBS_DIM,
+            shopFeatDim: SHOPPER_FEAT_DIM,
+            shopH1: SHOPPER_H1,
+            modeW1: new Float32Array(MACRO_MODE_H1 * MACRO_MODE_V9_OBS_DIM),
+            modeB1: new Float32Array(MACRO_MODE_H1),
+            modeW2: new Float32Array(MACRO_MODE_H2 * MACRO_MODE_H1),
+            modeB2: new Float32Array(MACRO_MODE_H2),
+            modeW3: new Float32Array(MACRO_MODE_ACT_DIM * MACRO_MODE_H2),
+            modeB3: attackB3,
+            dockW1: new Float32Array(DOCK_WAIT_H1 * DOCK_WAIT_OBS_DIM),
+            dockB1: new Float32Array(DOCK_WAIT_H1),
+            dockW2: new Float32Array(2 * DOCK_WAIT_H1),
+            dockB2: new Float32Array(2),
+            shopW1: new Float32Array(SHOPPER_H1 * SHOPPER_FEAT_DIM),
+            shopB1: new Float32Array(SHOPPER_H1),
+            shopW2: new Float32Array(SHOPPER_H1),
+            shopB2: new Float32Array(1),
+        };
+
+        const runMacroWithRows = (rows: ConquestShipsRows, nowMs: number) => {
+            carrierBot.mode = 'gather';
+            buildTacticalShipSummaries(rows, nowMs);
+            const targetComp: { target?: string } = {};
+            const handled = stepRlMacroDecision({
+                botEntity: carrierEnt,
+                botUuid: carrierUuid,
+                botState: carrierBot,
+                brain: carrierEnt.components.get(ConquestBotBrainComponent)!,
+                movement: {
+                    position: new Position(0, 0),
+                    velocity: new Vector(0, 0),
+                    rotation: new Angle(0),
+                    accelerating: 0,
+                    turning: 0,
+                    turnBack: false,
+                },
+                tactical: outOwnOnly,
+                selfProfile: carrierProfile,
+                selfShield: new Stat({ current: 1500, max: 1500, min: 0, recharge: 0 }),
+                selfArmor: new Stat({ current: 1500, max: 1500, min: 0, recharge: 0 }),
+                selfOutfits: undefined,
+                asteroids: [],
+                ores: [],
+                systemPlanets: [{
+                    id: 'nova:128',
+                    name: 'Earth',
+                    position: new Position(1000, 0),
+                    radius: 80,
+                    canLand: true,
+                    inhabited: true,
+                    isStation: false,
+                }],
+                cargoCap: 80,
+                carriedTons: 0,
+                estimatedCargoCredits: 0,
+                minUpgradeCost: Infinity,
+                nowMs,
+                targetComp,
+                weapons: undefined,
+                systemId: 'nova:130',
+                botIdForTelemetry: carrierUuid,
+                macroWeights: syntheticAttackWeights,
+                switchBotMode: (_st, mode) => {
+                    carrierBot.mode = mode;
+                },
+                clearHarvestBeam: () => undefined,
+                enterRetreat: () => undefined,
+                ensureShipSummaries: () => undefined,
+            });
+            return { handled, target: targetComp.target };
+        };
+
+        const macroOwnOnly = runMacroWithRows([
+            makeShipRow({ uuid: carrierUuid, x: 0, y: 0, shipId: 'nova:143', govt: FEDERATION_GOVT, tier: 7 }),
+            ownFighterRowOwned,
+            ownEscortRowOwned,
+            protectedShuttleRow,
+        ], 10_000);
+        expect(macroOwnOnly.handled).toBeTrue();
+        expect(macroOwnOnly.target).toBeUndefined();
+
+        const macroWithRival = runMacroWithRows([
+            makeShipRow({ uuid: carrierUuid, x: 0, y: 0, shipId: 'nova:143', govt: FEDERATION_GOVT, tier: 7 }),
+            ownFighterRowOwned,
+            rivalFighterRowOwned,
+        ], 20_000);
+        expect(macroWithRival.handled).toBeTrue();
+        expect(macroWithRival.target).toBe(rivalFighterUuid);
+
+        // 3. BayFighterSupervisor's isLiveCombatTarget & stripProtectedTargetForAttacker:
+        //    - Rejects sibling fighters, hired escorts, orphaned Tier 2+ fighters vs spawnProtected,
+        //      and safeOrbit+spawnProtected even for Tier 1 Carrier;
+        //    - Unwraps Tier 1 Firebird bay fighter -> Tier 7 Aurora Carrier in stripProtectedTargetForAttacker!
+        const ownFighter1Ent = new Entity();
+        ownFighter1Ent.components.set(ShipComponent, { id: 'nova:144' }); // Fed Viper (Tier 2)
+        ownFighter1Ent.components.set(OwnerComponent, { owner: carrierUuid });
+        ownFighter1Ent.components.set(SourceComponent, carrierUuid);
+        const ownFighter2Ent = new Entity();
+        ownFighter2Ent.components.set(ShipComponent, { id: 'nova:144' });
+        ownFighter2Ent.components.set(OwnerComponent, { owner: carrierUuid });
+        ownFighter2Ent.components.set(SourceComponent, carrierUuid);
+        const ownEscortEnt = new Entity();
+        ownEscortEnt.components.set(ShipComponent, { id: 'nova:133' });
+        ownEscortEnt.components.set(HiredEscortComponent, { ownerUuid: carrierUuid, contractId: 'c1', slot: 0 });
+        const rivalFighterEnt = new Entity();
+        rivalFighterEnt.components.set(ShipComponent, { id: 'nova:144' });
+        rivalFighterEnt.components.set(OwnerComponent, { owner: rivalCarrierUuid });
+        rivalFighterEnt.components.set(SourceComponent, rivalCarrierUuid);
+        const protectedShuttleEnt = new Entity();
+        protectedShuttleEnt.components.set(ShipComponent, { id: 'nova:128' });
+        protectedShuttleEnt.components.set(ArenaProtectionComponent, { spawnProtected: true, safeOrbit: false });
+        const safeOrbitProtShuttleEnt = new Entity();
+        safeOrbitProtShuttleEnt.components.set(ShipComponent, { id: 'nova:128' });
+        safeOrbitProtShuttleEnt.components.set(ArenaProtectionComponent, { spawnProtected: true, safeOrbit: true });
+        const auroraCarrierEnt = new Entity();
+        auroraCarrierEnt.components.set(ShipComponent, { id: 'nova:153' }); // Aurora Carrier (Tier 7)
+        const firebirdFighterEnt = new Entity();
+        firebirdFighterEnt.components.set(ShipComponent, { id: 'nova:155' }); // Firebird (Tier 1!)
+        firebirdFighterEnt.components.set(OwnerComponent, { owner: 'aurora-carrier' });
+        firebirdFighterEnt.components.set(SourceComponent, 'aurora-carrier');
+
+        const worldEntities = new Map<string, Entity>([
+            [carrierUuid, carrierEnt],
+            [ownFighter1Uuid, ownFighter1Ent],
+            [ownFighter2Uuid, ownFighter2Ent],
+            [ownEscortUuid, ownEscortEnt],
+            [rivalFighterUuid, rivalFighterEnt],
+            ['shuttle-grudge', protectedShuttleEnt],
+            ['shuttle-safe-prot', safeOrbitProtShuttleEnt],
+            ['aurora-carrier', auroraCarrierEnt],
+            ['firebird-1', firebirdFighterEnt],
+        ]);
+        expect(isLiveCombatTarget(worldEntities, ownFighter1Uuid, ownFighter2Uuid, carrierUuid)).toBeFalse();
+        expect(isLiveCombatTarget(worldEntities, ownEscortUuid, ownFighter2Uuid, carrierUuid)).toBeFalse();
+        expect(isLiveCombatTarget(worldEntities, 'shuttle-grudge', ownFighter2Uuid, carrierUuid)).toBeFalse();
+        expect(isLiveCombatTarget(worldEntities, rivalFighterUuid, ownFighter2Uuid, carrierUuid)).toBeTrue();
+        // Orphaned Tier 2 fighter (carrier deleted) must still reject spawnProtected target!
+        worldEntities.delete(carrierUuid);
+        expect(isLiveCombatTarget(worldEntities, 'shuttle-grudge', ownFighter2Uuid, carrierUuid)).toBeFalse();
+        // Tier 1 Firebird of Tier 7 Aurora Carrier must have spawnProtected target stripped at launch!
+        expect(stripProtectedTargetForAttacker('shuttle-grudge', worldEntities, firebirdFighterEnt, false)).toBeUndefined();
+        // Safe-orbit + spawnProtected rejected even for a Tier 1 ship
+        expect(isLiveCombatTarget(worldEntities, 'shuttle-safe-prot', 'firebird-1', 'tier1-host')).toBeFalse();
+
+        expect(isSameFleetOwner(carrierUuid, undefined, ownFighter1Uuid, carrierUuid)).toBeTrue();
+        expect(isSameFleetOwner(ownFighter2Uuid, carrierUuid, ownFighter1Uuid, carrierUuid)).toBeTrue();
+        expect(isSameFleetOwner(ownFighter2Uuid, carrierUuid, carrierUuid, undefined)).toBeTrue();
+        expect(isSameFleetOwner(carrierUuid, undefined, rivalFighterUuid, rivalCarrierUuid)).toBeFalse();
+
+        // 4. Real ECS World execution: FollowAI, ShootAllWeaponsAI (Tier 1 Firebird of Tier 7 Carrier in FFA),
+        //    and EscortDefenseSystem in FFA!
+        const world = new World();
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        world.resources.set(TimeResource, { time: 10_000, delta_ms: 16, delta_s: 0.016, frame: 1 });
+        world.resources.set(GameDataResource, {
+            data: {
+                Weapon: {
+                    getCached: (id: string) => ({
+                        id,
+                        name: id,
+                        type: 'ProjectileWeaponData',
+                        guidance: 'turret',
+                        shotSpeed: 600,
+                        shotDuration: 1_500,
+                        physics: { speed: 600 },
+                        reload: 5,
+                        damage: { shield: 10, armor: 10, ionization: 0, passThroughShield: 0 },
+                    }),
+                },
+            },
+        } as unknown as import('novadatainterface/GameDataInterface').GameDataInterface);
+        world.addSystem(EscortDefenseSystem);
+        world.addSystem(FollowAI);
+        world.addSystem(ShootAllWeaponsAI);
+
+        const mkMov = (x: number, y: number) => ({
+            position: new Position(x, y),
+            velocity: new Vector(0, 0),
+            rotation: new Angle(0),
+            accelerating: 0,
+            turning: 0,
+            turnBack: false,
+        });
+        const mkPhys = () => ({
+            acceleration: 200,
+            maxVelocity: 300,
+            turnRate: 3,
+            movementType: MovementType.INERTIAL,
+        });
+
+        const playerFlagship = new Entity('player-flagship')
+            .addComponent(ShipComponent, { id: 'nova:143' })
+            .addComponent(MovementStateComponent, mkMov(0, 0))
+            .addComponent(MultiplayerData, { owner: 'peer-1' })
+            .addComponent(PlayerStateComponent, {
+                mode: 'ffa',
+                pilotName: 'Tester',
+                shipId: 'nova:143',
+                credits: 0,
+                kills: 0,
+                holds: [],
+                fuel: 100,
+                outfits: {},
+                escorts: [{ id: 'c1', shipId: 'nova:133', dailyPay: 0 }],
+                activeMissions: [],
+                completedMissions: [],
+                legalRecords: {},
+                systemId: 'nova:130',
+            } as unknown as import('../player_state').PlayerState)
+            .addComponent(TargetComponent, { target: 'ecs-shuttle-prot' })
+            .addComponent(EscortOrderComponent, { mode: 'attack', targetUuid: 'ecs-shuttle-prot', sequence: 1 });
+
+        const playerBayFighter = new Entity('player-bay-fighter')
+            .addComponent(ShipComponent, { id: 'nova:155' }) // Tier 1 Firebird!
+            .addComponent(MovementStateComponent, mkMov(100, 0))
+            .addComponent(MovementPhysicsComponent, mkPhys())
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(OwnerComponent, { owner: 'player-flagship' })
+            .addComponent(SourceComponent, 'player-flagship')
+            .addComponent(FollowComponent, undefined)
+            .addComponent(ShootAllWeaponsComponent, undefined)
+            .addComponent(NpcFleeComponent, { threat: 'ecs-shuttle-prot', distance: 60, reason: 'retreat' as const })
+            .addComponent(TargetComponent, { target: 'player-flagship' })
+            .addComponent(WeaponsStateComponent, new Map([['nova:128', { count: 1, firing: true, ammo: 100 }]]));
+
+        const playerHiredEscort = new Entity('player-hired-escort')
+            .addComponent(ShipComponent, { id: 'nova:133' })
+            .addComponent(MovementStateComponent, mkMov(80, 40))
+            .addComponent(MovementPhysicsComponent, mkPhys())
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(HiredEscortComponent, { ownerUuid: 'player-flagship', contractId: 'c1', slot: 0 })
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(ShootAllWeaponsComponent, undefined)
+            .addComponent(TargetComponent, { target: 'player-bay-fighter' })
+            .addComponent(WeaponsStateComponent, new Map([['nova:128', { count: 1, firing: true, ammo: 100 }]]));
+
+        const ecsProtShuttle = new Entity('ecs-shuttle-prot')
+            .addComponent(ShipComponent, { id: 'nova:128' })
+            .addComponent(MovementStateComponent, mkMov(160, 0))
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(ArenaProtectionComponent, { spawnProtected: true, safeOrbit: false });
+
+        world.entities.set('player-flagship', playerFlagship);
+        world.entities.set('player-bay-fighter', playerBayFighter);
+        world.entities.set('player-hired-escort', playerHiredEscort);
+        world.entities.set('ecs-shuttle-prot', ecsProtShuttle);
+        world.step();
+
+        // Bay fighter clears self-fleet lock on flagship AND refuses to defensive-fire at flagship, escort, or spawnProtected Shuttle!
+        expect(playerBayFighter.components.get(TargetComponent)?.target).toBeUndefined();
+        expect(playerBayFighter.components.get(WeaponsStateComponent)?.get('nova:128')?.firing).toBeFalse();
+        // Hired escort clears lock on flagship's bay fighter AND refuses attack order on spawnProtected Shuttle!
+        expect(playerHiredEscort.components.get(TargetComponent)?.target).toBeUndefined();
+        expect(playerHiredEscort.components.get(WeaponsStateComponent)?.get('nova:128')?.firing).toBeFalse();
+
+        // Positive control: adding an unprotected rival proves BOTH findNearestDefensivePursuer and EscortDefenseSystem actually execute!
+        const ecsRival = new Entity('ecs-rival')
+            .addComponent(ShipComponent, { id: 'nova:133' })
+            .addComponent(MovementStateComponent, mkMov(220, 0))
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(NpcAIComponent, undefined);
+        world.entities.set('ecs-rival', ecsRival);
+        playerFlagship.components.set(EscortOrderComponent, { mode: 'attack', targetUuid: 'ecs-rival', sequence: 2 });
+        world.step();
+
+        const bayWeapon = playerBayFighter.components.get(WeaponsStateComponent)?.get('nova:128');
+        expect(bayWeapon?.firing).toBeTrue();
+        expect(bayWeapon?.target).toBe('ecs-rival');
+        expect(playerHiredEscort.components.get(TargetComponent)?.target).toBe('ecs-rival');
+        expect(playerHiredEscort.components.get(WeaponsStateComponent)?.get('nova:128')?.firing).toBeTrue();
+    });
 });

@@ -357,6 +357,64 @@ export function isBlockedBySafeOrbitProtection(params: {
         && !isArenaShipPairInOutsideCombat(state, attackerUuid, victimUuid, nowMs);
 }
 
+function readEntityFleetParentUuid(entity: Entity | undefined): string | undefined {
+    if (!entity) {
+        return undefined;
+    }
+    const comps = entity.components as unknown as Map<{ name: string }, { owner?: string; ownerUuid?: string }>;
+    let escortOwner: string | undefined;
+    for (const [comp, val] of comps) {
+        if (comp.name === 'Owner' && typeof val?.owner === 'string' && val.owner) {
+            return val.owner;
+        }
+        if (comp.name === 'HiredEscortComponent' && typeof val?.ownerUuid === 'string' && val.ownerUuid) {
+            escortOwner = val.ownerUuid;
+        }
+    }
+    return escortOwner;
+}
+
+/**
+ * Resolves the effective combat tier for an attacker, taking the max of the
+ * attacker's own tier and any living parent Carrier / flagship tier (up to 2 hops,
+ * e.g. bay fighter -> hired Carrier escort -> player flagship) so Tier 1 bay
+ * fighters of a Tier 7 Carrier match `DamageSystem`'s parent-attributed tier check.
+ */
+export function resolveEffectiveAttackerTier(
+    entities: EntityMap,
+    attackerEntity: Entity | undefined,
+): number {
+    if (!attackerEntity) {
+        return 0;
+    }
+    let bestTier = resolveEffectiveShipCombatTier(
+        attackerEntity,
+        attackerEntity.components.get(ShipComponent)?.id,
+        attackerEntity.components.get(ConquestBotComponent)?.tier,
+    );
+    let cursor: Entity | undefined = attackerEntity;
+    for (let hop = 0; hop < 2; hop++) {
+        const parentUuid = readEntityFleetParentUuid(cursor);
+        if (!parentUuid) {
+            break;
+        }
+        const parentEnt = entities.get(parentUuid);
+        if (!parentEnt || parentEnt === cursor || !parentEnt.components.has(ShipComponent)) {
+            break;
+        }
+        const parentTier = resolveEffectiveShipCombatTier(
+            parentEnt,
+            parentEnt.components.get(ShipComponent)?.id,
+            parentEnt.components.get(ConquestBotComponent)?.tier,
+        );
+        if (parentTier > bestTier) {
+            bestTier = parentTier;
+        }
+        cursor = parentEnt;
+    }
+    return bestTier;
+}
+
 /**
  * Shared launch-time lock guard used by both `fireFromEntityDetailed` (AI/local)
  * and `fireFromPose` (human player server-authoritative fire).
@@ -371,14 +429,14 @@ export function stripProtectedTargetForAttacker(
         return target;
     }
     const targetEnt = entities.get(target);
-    if (!targetEnt?.components.get(ArenaProtectionComponent)?.spawnProtected) {
+    const prot = targetEnt?.components.get(ArenaProtectionComponent);
+    if (!prot?.spawnProtected) {
         return target;
     }
-    const shooterTier = resolveEffectiveShipCombatTier(
-        attackerEntity,
-        attackerEntity.components.get(ShipComponent)?.id,
-        attackerEntity.components.get(ConquestBotComponent)?.tier,
-    );
+    if (prot.safeOrbit) {
+        return undefined;
+    }
+    const shooterTier = resolveEffectiveAttackerTier(entities, attackerEntity);
     return isBlockedByArenaProtection(shooterTier, true) ? undefined : target;
 }
 

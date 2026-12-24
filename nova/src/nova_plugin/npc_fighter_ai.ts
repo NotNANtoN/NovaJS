@@ -30,7 +30,13 @@ import {
     SCRATCH_STEERING_RESULT,
     wrappedDelta,
 } from "./ai_steering";
+import {
+    ArenaProtectionComponent,
+    isBlockedByArenaProtection,
+    resolveEffectiveAttackerTier,
+} from "./arena_protection_component";
 import { CloakStateComponent } from "./cloaking_plugin";
+import { HiredEscortComponent } from "./escort_plugin";
 import {
     ConquestBotComponent,
     ConquestBotState,
@@ -171,9 +177,74 @@ const NearbyShipsQuery = new Query([
     Optional(DisabledComponent),
     Optional(JumpStateComponent),
     Optional(CloakStateComponent),
+    Optional(OwnerComponent),
+    Optional(ArenaProtectionComponent),
+    Optional(HiredEscortComponent),
 ] as const, 'NpcAiNearbyShips');
 
 type NearbyShipRow = ArgsToData<[typeof NearbyShipsQuery]>[0][number];
+
+function resolveRowFleetOwner(
+    entities: import("nova_ecs/entity_map").EntityMap | undefined,
+    row: NearbyShipRow,
+): string | undefined {
+    const direct = row[12]?.owner ?? row[14]?.ownerUuid;
+    if (!direct || !entities) {
+        return direct;
+    }
+    const parent = entities.get(direct);
+    return parent?.components.get(OwnerComponent)?.owner
+        ?? parent?.components.get(HiredEscortComponent)?.ownerUuid
+        ?? direct;
+}
+
+function resolveEntityFleetOwner(
+    entities: import("nova_ecs/entity_map").EntityMap,
+    entity: import("nova_ecs/entity").Entity | undefined,
+): string | undefined {
+    if (!entity) {
+        return undefined;
+    }
+    const direct = entity.components.get(OwnerComponent)?.owner
+        ?? entity.components.get(HiredEscortComponent)?.ownerUuid;
+    if (!direct) {
+        return undefined;
+    }
+    const parent = entities.get(direct);
+    return parent?.components.get(OwnerComponent)?.owner
+        ?? parent?.components.get(HiredEscortComponent)?.ownerUuid
+        ?? direct;
+}
+
+function isTargetBlockedByArenaProtectionForAttacker(
+    entities: import("nova_ecs/entity_map").EntityMap,
+    attackerEntity: import("nova_ecs/entity").Entity,
+    targetEntity: import("nova_ecs/entity").Entity | undefined,
+): boolean {
+    const prot = targetEntity?.components.get(ArenaProtectionComponent);
+    if (!prot?.spawnProtected) {
+        return false;
+    }
+    if (prot.safeOrbit) {
+        return true;
+    }
+    return isBlockedByArenaProtection(resolveEffectiveAttackerTier(entities, attackerEntity), true);
+}
+
+export function isSameFleetOwner(
+    selfUuid: string,
+    selfOwnerUuid: string | undefined,
+    otherUuid: string,
+    otherOwnerUuid: string | undefined,
+): boolean {
+    if (otherOwnerUuid === selfUuid) {
+        return true;
+    }
+    if (selfOwnerUuid !== undefined && (otherUuid === selfOwnerUuid || otherOwnerUuid === selfOwnerUuid)) {
+        return true;
+    }
+    return false;
+}
 
 function isNearbyShipUnavailable(row: NearbyShipRow): boolean {
     if (row[4] || row[8] || row[9] === true) {
@@ -203,8 +274,13 @@ function isFriendlyShipForAi(
     provocations: ProvocationState | undefined,
     nowMs: number,
     isFfa = false,
+    selfOwnerUuid?: string,
+    otherOwnerUuid?: string,
 ): boolean {
     if (otherUuid === selfUuid) return false;
+    if (isSameFleetOwner(selfUuid, selfOwnerUuid, otherUuid, otherOwnerUuid)) {
+        return true;
+    }
     if (isFfa) return false;
     if (isBotRogue(selfBot, nowMs) || isBotRogue(otherBot, nowMs)) {
         return false;
@@ -475,8 +551,14 @@ export const FollowAI = new System({
         if (jumpState || landingState?.phase === 'descending' || !target.target) {
             return;
         }
+        const selfOwnerUuid = resolveEntityFleetOwner(entities, selfEntity);
         const targetEntity = entities.get(target.target);
-        if (isTargetInactive(targetEntity)) {
+        const targetOwnerUuid = resolveEntityFleetOwner(entities, targetEntity);
+        if (
+            isTargetInactive(targetEntity)
+            || isSameFleetOwner(selfUuid, selfOwnerUuid, target.target, targetOwnerUuid)
+            || isTargetBlockedByArenaProtectionForAttacker(entities, selfEntity, targetEntity)
+        ) {
             target.target = undefined;
             movementState.turnTo = null;
             movementState.accelerating = 0;
@@ -570,7 +652,12 @@ export const FollowAI = new System({
                 for (let i = 0; i < nearbyShips.length; i++) {
                     const row = nearbyShips[i]!;
                     const u = row[0];
-                    if (u === selfUuid || u === target.target || isNearbyShipUnavailable(row)) continue;
+                    if (
+                        u === selfUuid
+                        || u === target.target
+                        || isNearbyShipUnavailable(row)
+                        || isSameFleetOwner(selfUuid, selfOwnerUuid, u, resolveRowFleetOwner(entities, row))
+                    ) continue;
                     const dx = wrappedDelta(selfX, row[1].position.x);
                     const dy = wrappedDelta(selfY, row[1].position.y);
                     const dSq = dx * dx + dy * dy;
@@ -801,7 +888,12 @@ export const FollowAI = new System({
                     for (let i = 0; i < nearbyShips.length; i++) {
                         const row = nearbyShips[i]!;
                         const u = row[0];
-                        if (u === selfUuid || u === target.target || isNearbyShipUnavailable(row)) continue;
+                        if (
+                            u === selfUuid
+                            || u === target.target
+                            || isNearbyShipUnavailable(row)
+                            || isSameFleetOwner(selfUuid, selfOwnerUuid, u, resolveRowFleetOwner(entities, row))
+                        ) continue;
                         const dx = wrappedDelta(selfX, row[1].position.x);
                         const dy = wrappedDelta(selfY, row[1].position.y);
                         const dSq = dx * dx + dy * dy;
@@ -928,7 +1020,11 @@ export const FollowAI = new System({
                 }
                 const projSource = row[3];
                 const projOwner = row[4]?.owner;
-                if (projSource === selfUuid || projOwner === selfUuid) {
+                if (
+                    projSource === selfUuid
+                    || projOwner === selfUuid
+                    || (selfOwnerUuid !== undefined && (projSource === selfOwnerUuid || projOwner === selfOwnerUuid))
+                ) {
                     continue;
                 }
                 if (projSource) {
@@ -938,10 +1034,12 @@ export const FollowAI = new System({
                         const srcGovt = srcEnt.components.get(GovtComponent);
                         const srcPlayer = srcEnt.components.get(PlayerStateComponent);
                         const srcShip = srcEnt.components.get(ShipComponent);
+                        const srcOwner = resolveEntityFleetOwner(entities, srcEnt);
                         if (isFriendlyShipForAi(
                             selfUuid, selfGovt?.id, conquestBot,
                             projSource, srcGovt?.id, srcBot, srcPlayer, srcShip?.id ?? '',
                             relationStore, provocations, nowMs, isFfa,
+                            selfOwnerUuid, srcOwner,
                         )) {
                             continue;
                         }
@@ -1002,6 +1100,7 @@ export const FollowAI = new System({
                         selfUuid, selfGovt?.id, conquestBot,
                         otherUuid, otherGovt?.id, otherBot, otherPlayer, otherShip.id,
                         relationStore, provocations, nowMs, isFfa,
+                        selfOwnerUuid, resolveRowFleetOwner(entities, row),
                     )
                 )) {
                     addAllySeparationHazard(
@@ -1385,6 +1484,8 @@ export function isFriendlyInLineOfFire(
     provocations: ProvocationState | undefined,
     nowMs: number,
     isFfa = false,
+    selfOwnerUuid?: string,
+    entities?: import("nova_ecs/entity_map").EntityMap,
 ): boolean {
     if (isFfa || !(targetDistance > 28)) return false;
     const maxProj = targetDistance - 16;
@@ -1398,6 +1499,7 @@ export function isFriendlyInLineOfFire(
             selfUuid, selfGovtId, selfBot,
             allyUuid, row[3]?.id, row[6], row[7], row[2].id,
             relationStore, provocations, nowMs, isFfa,
+            selfOwnerUuid, resolveRowFleetOwner(entities, row),
         )) {
             continue;
         }
@@ -1428,6 +1530,9 @@ function findNearestDefensivePursuer(
     maxRange: number,
     nowMs: number,
     isFfa = false,
+    selfOwnerUuid?: string,
+    selfTier = 0,
+    entities?: import("nova_ecs/entity_map").EntityMap,
 ): string | undefined {
     let bestUuid: string | undefined;
     let bestDistSq = maxRange * maxRange;
@@ -1439,8 +1544,19 @@ function findNearestDefensivePursuer(
             selfUuid, selfGovtId, selfBot,
             candUuid, row[3]?.id, row[6], row[7], row[2].id,
             relationStore, provocations, nowMs, isFfa,
+            selfOwnerUuid, resolveRowFleetOwner(entities, row),
         )) {
             continue;
+        }
+        const candProt = row[13];
+        if (candProt) {
+            const candTier = estimateHullCombatTier(row[2].id, row[6]?.tier);
+            if (
+                isBlockedByArenaProtection(selfTier, candProt.spawnProtected)
+                || (candProt.safeOrbit && (candProt.spawnProtected || candTier === 0))
+            ) {
+                continue;
+            }
         }
         let hostile = false;
         if (isFfa) {
@@ -1520,8 +1636,19 @@ export const ShootAllWeaponsAI = new System({
         );
         const nowMs = time?.time ?? 0;
 
+        const selfOwnerUuid = resolveEntityFleetOwner(entities, selfEntity);
+        const selfTier = resolveEffectiveAttackerTier(entities, selfEntity);
         const targetUuid = target.target;
-        if (targetUuid && isTargetInactive(entities.get(targetUuid))) {
+        const existingTargetEnt = targetUuid ? entities.get(targetUuid) : undefined;
+        const existingTargetOwner = resolveEntityFleetOwner(entities, existingTargetEnt);
+        if (
+            targetUuid
+            && (
+                isTargetInactive(existingTargetEnt)
+                || isSameFleetOwner(selfUuid, selfOwnerUuid, targetUuid, existingTargetOwner)
+                || isTargetBlockedByArenaProtectionForAttacker(entities, selfEntity, existingTargetEnt)
+            )
+        ) {
             target.target = undefined;
         }
 
@@ -1544,6 +1671,9 @@ export const ShootAllWeaponsAI = new System({
                     maxRange,
                     nowMs,
                     isFfa,
+                    selfOwnerUuid,
+                    selfTier,
+                    entities,
                 );
             }
         }
@@ -1786,6 +1916,8 @@ export const ShootAllWeaponsAI = new System({
                             provocations,
                             nowMs,
                             isFfa,
+                            selfOwnerUuid,
+                            entities,
                         );
                     }
                     blocked = turretBlocked;
@@ -1806,6 +1938,8 @@ export const ShootAllWeaponsAI = new System({
                             provocations,
                             nowMs,
                             isFfa,
+                            selfOwnerUuid,
+                            entities,
                         );
                     }
                     blocked = noseBlocked;

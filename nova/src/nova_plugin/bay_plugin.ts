@@ -31,7 +31,13 @@ import { TargetRemovedEvent } from './target_plugin';
 import { WeaponsStateComponent } from './weapons_state';
 import { DestructionStartedComponent } from './destruction_state';
 import { DisabledComponent, LastAttackerComponent, PlayerDeathComponent } from './death_plugin';
+import {
+    ArenaProtectionComponent,
+    isBlockedByArenaProtection,
+    resolveEffectiveAttackerTier,
+} from './arena_protection_component';
 import { ConquestBotComponent } from './conquest_config';
+import { HiredEscortComponent } from './escort_plugin';
 import { getNpcBayMaxCapacity, NpcWeaponAmmoComponent } from './weapon_plugin';
 import { PlatformResource } from './platform_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
@@ -112,7 +118,19 @@ class BayWeaponEntry extends WeaponEntry {
         if (!multiplayerOwner) {
             return;
         }
-        if (target === undefined) {
+        if (target === undefined || target === source || target === owner) {
+            return undefined;
+        }
+        const sourceEnt = this.entities.get(source);
+        const sourceRootOwner = resolveBayFleetRootUuid(this.entities, source, sourceEnt) ?? owner;
+        const targetEnt = this.entities.get(target);
+        const targetRootOwner = resolveBayFleetRootUuid(this.entities, target, targetEnt);
+        if (
+            target === sourceRootOwner
+            || targetRootOwner === owner
+            || targetRootOwner === source
+            || targetRootOwner === sourceRootOwner
+        ) {
             return undefined;
         }
 
@@ -212,12 +230,48 @@ const ReturnAI = new System({
     }
 });
 
-function isLiveCombatTarget(entities: Map<string, Entity>, targetUuid: string | undefined, selfUuid: string, carrierUuid: string): boolean {
+function resolveBayFleetRootUuid(
+    entities: Map<string, Entity>,
+    entityUuid: string,
+    entity?: Entity,
+): string {
+    let curUuid = entityUuid;
+    let curEnt = entity ?? entities.get(entityUuid);
+    for (let hop = 0; hop < 2; hop++) {
+        if (!curEnt) {
+            break;
+        }
+        const parentUuid = curEnt.components.get(OwnerComponent)?.owner
+            ?? curEnt.components.get(HiredEscortComponent)?.ownerUuid
+            ?? curEnt.components.get(SourceComponent);
+        if (!parentUuid || parentUuid === curUuid) {
+            break;
+        }
+        curUuid = parentUuid;
+        curEnt = entities.get(parentUuid);
+    }
+    return curUuid;
+}
+
+export function isLiveCombatTarget(
+    entities: Map<string, Entity>,
+    targetUuid: string | undefined,
+    selfUuid: string,
+    carrierUuid: string,
+    carrierEntity?: Entity,
+): boolean {
     if (!targetUuid || targetUuid === selfUuid || targetUuid === carrierUuid) {
         return false;
     }
     const ent = entities.get(targetUuid);
     if (!ent) {
+        return false;
+    }
+    const carrierEnt = carrierEntity ?? entities.get(carrierUuid);
+    const fleetRoot = resolveBayFleetRootUuid(entities, carrierUuid, carrierEnt);
+    const targetRoot = resolveBayFleetRootUuid(entities, targetUuid, ent);
+    // Never target sibling bay fighters, hired escorts, or the flagship of the same fleet!
+    if (targetRoot === carrierUuid || targetRoot === fleetRoot) {
         return false;
     }
     if (
@@ -226,6 +280,20 @@ function isLiveCombatTarget(entities: Map<string, Entity>, targetUuid: string | 
         || ent.components.get(DisabledComponent) === true
     ) {
         return false;
+    }
+    const prot = ent.components.get(ArenaProtectionComponent);
+    if (prot?.spawnProtected) {
+        if (prot.safeOrbit) {
+            return false;
+        }
+        const selfEnt = entities.get(selfUuid);
+        const effectiveTier = Math.max(
+            carrierEnt ? resolveEffectiveAttackerTier(entities, carrierEnt) : 0,
+            selfEnt ? resolveEffectiveAttackerTier(entities, selfEnt) : 0,
+        );
+        if (isBlockedByArenaProtection(effectiveTier, true)) {
+            return false;
+        }
     }
     return true;
 }
@@ -248,8 +316,8 @@ const BayFighterSupervisorSystem = new System({
         if (platform && platform !== 'node') {
             return;
         }
-        const ownTargetValid = isLiveCombatTarget(entities, target.target, uuid, source);
         const carrier = entities.get(source);
+        const ownTargetValid = isLiveCombatTarget(entities, target.target, uuid, source, carrier);
         if (!carrier || carrier.components.has(DestructionStartedComponent)) {
             if (!ownTargetValid) {
                 entities.delete(uuid);
@@ -263,7 +331,7 @@ const BayFighterSupervisorSystem = new System({
             ? carrier.components.get(TargetComponent)?.target
             : (carrier.components.get(TargetComponent)?.target
                 ?? carrier.components.get(LastAttackerComponent));
-        const carrierTargetValid = isLiveCombatTarget(entities, carrierTarget, uuid, source);
+        const carrierTargetValid = isLiveCombatTarget(entities, carrierTarget, uuid, source, carrier);
 
         if (!ownTargetValid && carrierTargetValid) {
             // Re-engage the parent Carrier's active target!

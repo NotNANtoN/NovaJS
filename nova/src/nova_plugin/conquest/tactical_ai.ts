@@ -280,7 +280,8 @@ function isOreGuardedByHostile(
     for (let i = 0; i < ships.length; i++) {
         const row = ships[i]!;
         const otherUuid = row[0];
-        if (otherUuid === botUuid) continue;
+        const otherFleetOwner = row[8]?.owner ?? row[9]?.ownerUuid;
+        if (otherUuid === botUuid || otherFleetOwner === botUuid) continue;
         if (
             row[6] // disabled
             || row[10] // destruction started
@@ -1126,6 +1127,8 @@ function steerBotWithContextEvasion(params: {
             hazardFound = true;
         }
         if (!evadeHostiles) continue;
+        // Own bay fighters / hired escorts are never hostile threats in FFA or Conquest!
+        if ((row[8]?.owner ?? row[9]?.ownerUuid) === botUuid) continue;
 
         const otherBot = row[7];
         const otherPlayer = row[5];

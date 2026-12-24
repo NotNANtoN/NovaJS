@@ -16,6 +16,7 @@ import {
 } from "./fire_weapon_plugin";
 import { parseLoggedShotEntityId } from "./fire_sync";
 import { ConquestBotComponent, isBotRogue } from "./conquest_config";
+import { HiredEscortComponent } from "./escort_plugin";
 import { RealmModeResource } from "./realm";
 import { WeaponsStateComponent } from "./weapons_state";
 import {
@@ -487,6 +488,25 @@ export function resolveDamageSource(
     } : undefined;
 }
 
+function resolveFleetRootUuid(entities: EntityMap, shipUuid: string, ship: Entity): string {
+    let curUuid = shipUuid;
+    let curEnt: Entity | undefined = ship;
+    for (let hop = 0; hop < 2; hop++) {
+        if (!curEnt) {
+            break;
+        }
+        const parentUuid = curEnt.components.get(OwnerComponent)?.owner
+            ?? curEnt.components.get(HiredEscortComponent)?.ownerUuid
+            ?? curEnt.components.get(SourceComponent);
+        if (!parentUuid || parentUuid === curUuid) {
+            break;
+        }
+        curUuid = parentUuid;
+        curEnt = entities.get(parentUuid);
+    }
+    return curUuid;
+}
+
 function isValidExternalAttacker(
     victim: Entity,
     attackerUuid: string | undefined,
@@ -501,6 +521,14 @@ function isValidExternalAttacker(
     if (!attacker
         || !attacker.components.has(ShipComponent)
         || attacker.components.has(PlayerDeathComponent)) {
+        return false;
+    }
+
+    // Same-fleet splash/blast damage (own Carrier, sibling bay fighters, hired escorts)
+    // must never trigger retaliation or provocation even in FFA.
+    const victimRoot = resolveFleetRootUuid(entities, victim.uuid, victim);
+    const attackerRoot = resolveFleetRootUuid(entities, attackerUuid, attacker);
+    if (victimRoot === attackerRoot) {
         return false;
     }
 

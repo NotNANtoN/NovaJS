@@ -359,10 +359,10 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
 
     for (let i = 0; i < tacticalShipScratch.length; i++) {
         const cand = tacticalShipScratch[i]!;
-        if (cand.uuid === botUuid) continue;
+        if (cand.uuid === botUuid || cand.ownerUuid === botUuid) continue;
         // Never pick spawn-protected or safe-orbit sheltered Shuttles (avoids mode thrashing with tactical_ai).
         if (
-            (cand.spawnProtected && botState.tier >= 2)
+            (cand.spawnProtected && selfProfile.tier >= 2)
             || (cand.safeOrbit && (cand.spawnProtected || cand.tier === 0))
         ) {
             continue;
@@ -375,8 +375,8 @@ export function stepRlMacroDecision(params: RlMacroStepParams): boolean {
         if (cand.isDisabled) {
             // Only finish disabled hulks if Tier 1+, within finish range, reachable tier, and not poaching safe orbit.
             if (
-                botState.tier < 1
-                || cand.tier > botState.tier + 2
+                selfProfile.tier < 1
+                || cand.tier > selfProfile.tier + 2
                 || (cand.safeOrbit && cand.uuid !== targetComp.target)
                 || d > 750
             ) {
@@ -835,7 +835,7 @@ export function stepRlMinerControl(params: {
         const selfRating = Math.max(1, selfProfile?.combatRating ?? 40);
         for (let i = 0; i < tacticalShipScratch.length; i++) {
             const cand = tacticalShipScratch[i]!;
-            if (cand.uuid === botUuid || cand.isDisabled) continue;
+            if (cand.uuid === botUuid || cand.ownerUuid === botUuid || cand.isDisabled) continue;
             const dx = wrappedDelta(posX, cand.x);
             const dy = wrappedDelta(posY, cand.y);
             const dSq = dx * dx + dy * dy;

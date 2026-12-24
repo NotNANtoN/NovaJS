@@ -21,6 +21,8 @@ import { BoardingNoticeComponent } from '../boarding_notice';
 import { AppliedDamageEvent, DeathEvent, LastAttackerComponent } from '../death_plugin';
 import { DestructionStartedComponent } from '../destruction_state';
 import { EntityBudgetResource, reserveEntity } from '../entity_budget';
+import { HiredEscortComponent } from '../escort_plugin';
+import { OwnerComponent, SourceComponent } from '../fire_weapon_plugin';
 import { GameDataResource } from '../game_data_resource';
 import { ArmorComponent, ShieldComponent } from '../health_plugin';
 import { resolveDamageSource } from '../npc_hostility';
@@ -150,6 +152,20 @@ export const ConquestBotDamageTelemetrySystem = new System({
         if (!attackerEnt || attackerEnt.components.has(DestructionStartedComponent)) {
             return;
         }
+        // Ignore own-fleet blast/friendly splashes (own bay fighters, hired escorts, parent carrier)
+        const victimOwner = victimEntity.components.get(OwnerComponent)?.owner
+            ?? victimEntity.components.get(HiredEscortComponent)?.ownerUuid
+            ?? victimEntity.components.get(SourceComponent);
+        const attackerOwner = attackerEnt.components.get(OwnerComponent)?.owner
+            ?? attackerEnt.components.get(HiredEscortComponent)?.ownerUuid
+            ?? attackerEnt.components.get(SourceComponent);
+        if (
+            attackerOwner === victimUuid
+            || victimOwner === attackerUuid
+            || (victimOwner !== undefined && attackerOwner === victimOwner)
+        ) {
+            return;
+        }
         const attackerShip = attackerEnt.components.get(ShipComponent);
         const attackerBot = attackerEnt.components.get(ConquestBotComponent);
         const attackerProfile = evaluateShipCombatProfile({
@@ -262,6 +278,21 @@ export const ConquestFriendlyFireSystem = new System({
         }
         const attackerEnt = entities.get(attackerUuid);
         if (!attackerEnt || attackerEnt.components.has(DestructionStartedComponent)) {
+            return;
+        }
+        // Ignore own-fleet blast/friendly splashes (own bay fighters, hired escorts, parent carrier)
+        const ffVictimEnt = entities.get(victimUuid);
+        const victimOwner = ffVictimEnt?.components.get(OwnerComponent)?.owner
+            ?? ffVictimEnt?.components.get(HiredEscortComponent)?.ownerUuid
+            ?? ffVictimEnt?.components.get(SourceComponent);
+        const attackerOwner = attackerEnt.components.get(OwnerComponent)?.owner
+            ?? attackerEnt.components.get(HiredEscortComponent)?.ownerUuid
+            ?? attackerEnt.components.get(SourceComponent);
+        if (
+            attackerOwner === victimUuid
+            || victimOwner === attackerUuid
+            || (victimOwner !== undefined && attackerOwner === victimOwner)
+        ) {
             return;
         }
         const attackerBot = attackerEnt.components.get(ConquestBotComponent);
