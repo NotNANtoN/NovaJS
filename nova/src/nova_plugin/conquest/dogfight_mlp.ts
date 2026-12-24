@@ -10,6 +10,7 @@ import {
 import { OutfitsState } from '../outfit_plugin';
 import { WeaponsState } from '../weapons_state';
 import { classifyWeaponOrdnanceTier, weaponRange } from '../npc_fighter_ai';
+import { W1A1SimdArena, W1A1SimdLayerHandle } from './bitnet_simd_wasm';
 import rawDogfightWeights from './dogfight_mlp_weights.json';
 import rawDogfightV3Weights from './dogfight_v3_weights.json';
 
@@ -148,6 +149,8 @@ export interface DogfightMlpWeightsJson {
     w2Alpha?: number[];
     wGBin?: string;
     wGAlpha?: number[];
+    wGiBin?: string;
+    wGiAlpha?: number[];
     w1Tern?: string;
     w2Tern?: string;
     wGTern?: string;
@@ -204,6 +207,13 @@ export interface DogfightMlpRuntime {
     readonly w2Alpha?: Float32Array;
     readonly wGBin?: Int32Array;
     readonly wGAlpha?: Float32Array;
+    readonly wGiBin?: Int32Array;
+    readonly wGiAlpha?: Float32Array;
+    readonly simdArena?: W1A1SimdArena;
+    readonly simdW1?: W1A1SimdLayerHandle;
+    readonly simdW2?: W1A1SimdLayerHandle;
+    readonly simdWG?: W1A1SimdLayerHandle;
+    readonly simdWGi?: W1A1SimdLayerHandle;
     readonly w1Tern?: TernarySparseMatrix;
     readonly w2Tern?: TernarySparseMatrix;
     readonly wGTern?: TernarySparseMatrix;
@@ -351,7 +361,10 @@ export function loadDogfightWeights(
         && json.w2Bin && json.w2Alpha && json.w2Alpha.length === json.hidden1
         && json.b2.length === json.hidden1
         && json.wGBin && json.wGAlpha && json.wGAlpha.length === json.hidden1
-        && json.wGi && weightLen(json.wGi) === (3 * V7_GRU_H) * json.hidden1
+        && (
+            (json.wGi && weightLen(json.wGi) === (3 * V7_GRU_H) * json.hidden1)
+            || (json.wGiBin && json.wGiAlpha && json.wGiAlpha.length === 3 * V7_GRU_H)
+        )
         && json.bGi && json.bGi.length === 3 * V7_GRU_H
         && json.wGh && weightLen(json.wGh) === (3 * V7_GRU_H) * V7_GRU_H
         && json.bGh && json.bGh.length === 3 * V7_GRU_H
@@ -360,6 +373,26 @@ export function loadDogfightWeights(
         && json.wSkip && weightLen(json.wSkip) === DOGFIGHT_ACT_DIM * V5_CORE_DIM
     ) {
         const H = json.hidden1;
+        const b1 = decodeWeightArray(json.b1);
+        const b2 = decodeWeightArray(json.b2);
+        const bGi = decodeWeightArray(json.bGi);
+        const w1Bin = decodeBase64Int32LE(json.w1Bin);
+        const w1Alpha = decodeWeightArray(json.w1Alpha);
+        const w2Bin = decodeBase64Int32LE(json.w2Bin);
+        const w2Alpha = decodeWeightArray(json.w2Alpha);
+        const wGBin = decodeBase64Int32LE(json.wGBin);
+        const wGAlpha = decodeWeightArray(json.wGAlpha);
+        const wGiBin = json.wGiBin ? decodeBase64Int32LE(json.wGiBin) : undefined;
+        const wGiAlpha = json.wGiAlpha ? decodeWeightArray(json.wGiAlpha) : undefined;
+
+        const simdArena = H <= 512 ? W1A1SimdArena.create(Math.max(128 * 1024, H * H)) : undefined;
+        const simdW1 = simdArena?.registerLayer(w1Bin, H, V7_TRUNK_IN, w1Alpha, b1);
+        const simdW2 = simdArena?.registerLayer(w2Bin, H, H, w2Alpha, b2);
+        const simdWG = simdArena?.registerLayer(wGBin, H, V7_GRU_H, wGAlpha);
+        const simdWGi = (simdArena && wGiBin && wGiAlpha)
+            ? simdArena.registerLayer(wGiBin, 3 * V7_GRU_H, H, wGiAlpha, bGi)
+            : undefined;
+
         return {
             version: json.version || 11,
             arch: 'bitnet_w1a1_v1',
@@ -382,22 +415,29 @@ export function loadDogfightWeights(
             ta: decodeWeightArray(json.ta),
             tab: json.tab ?? 0,
             w1: new Float32Array(0),
-            b1: decodeWeightArray(json.b1),
+            b1,
             w2: new Float32Array(0),
-            b2: decodeWeightArray(json.b2),
+            b2,
             w3: decodeWeightArray(json.w3, json.scaleW3),
             b3: decodeWeightArray(json.b3),
             wSkip: decodeWeightArray(json.wSkip, json.scaleWskip),
-            wGi: decodeWeightArray(json.wGi, json.scaleWgi),
-            bGi: decodeWeightArray(json.bGi),
+            wGi: json.wGi ? decodeWeightArray(json.wGi, json.scaleWgi) : new Float32Array(0),
+            bGi,
             wGh: decodeWeightArray(json.wGh, json.scaleWgh),
             bGh: decodeWeightArray(json.bGh),
-            w1Bin: decodeBase64Int32LE(json.w1Bin),
-            w1Alpha: decodeWeightArray(json.w1Alpha),
-            w2Bin: decodeBase64Int32LE(json.w2Bin),
-            w2Alpha: decodeWeightArray(json.w2Alpha),
-            wGBin: decodeBase64Int32LE(json.wGBin),
-            wGAlpha: decodeWeightArray(json.wGAlpha),
+            w1Bin,
+            w1Alpha,
+            w2Bin,
+            w2Alpha,
+            wGBin,
+            wGAlpha,
+            wGiBin,
+            wGiAlpha,
+            simdArena,
+            simdW1,
+            simdW2,
+            simdWG,
+            simdWGi,
         };
     }
 
@@ -1360,10 +1400,10 @@ export function evalDogfightV7Policy(
     return true;
 }
 
-const SCRATCH_W1A1_H1 = new Float32Array(128);
-const SCRATCH_W1A1_H2 = new Float32Array(128);
-const SCRATCH_W1A1_TMP = new Float32Array(128);
-const SCRATCH_W1A1_PACK_IN = new Int32Array(8);
+const SCRATCH_W1A1_H1 = new Float32Array(512);
+const SCRATCH_W1A1_H2 = new Float32Array(512);
+const SCRATCH_W1A1_TMP = new Float32Array(512);
+const SCRATCH_W1A1_PACK_IN = new Int32Array(16);
 const SCRATCH_W1A1_PACK_G = new Int32Array(4);
 
 function popcnt32(x: number): number {
@@ -1523,8 +1563,9 @@ export function evalDogfightBitnetW1A1Policy(
         }
     }
 
-    // 1) Pure-BitNet trunk layer 1 (W1A1 XNOR+Popcount OR W1.58 Ternary SparseAddSub)
+    // 1) Pure-BitNet trunk layer 1 (WASM SIMD128 W1A1 / Pure-JS W1A1 / W1.58 Ternary SparseAddSub)
     const isTernary = weights.arch === 'bitnet_w158_v1';
+    const arena = weights.simdArena;
     if (isTernary) {
         const t1M = weights.w1Tern!;
         const pOff = t1M.posOff, pIdx = t1M.posIdx, nOff = t1M.negOff, nIdx = t1M.negIdx;
@@ -1534,6 +1575,9 @@ export function evalDogfightBitnetW1A1Policy(
             for (let k = nOff[i]!, ne = nOff[i + 1]!; k < ne; k++) s -= SCRATCH_V5_TRUNK_IN[nIdx[k]!]!;
             SCRATCH_W1A1_H1[i] = s * w1Alpha[i]! + b1[i]!;
         }
+    } else if (arena && weights.simdW1) {
+        arena.packInputSigns(SCRATCH_V5_TRUNK_IN, V7_TRUNK_IN);
+        arena.runLayer(weights.simdW1, SCRATCH_W1A1_H1, false);
     } else {
         const w1Bin = weights.w1Bin!;
         const wIn = packSignBits(SCRATCH_V5_TRUNK_IN, V7_TRUNK_IN, SCRATCH_W1A1_PACK_IN);
@@ -1550,20 +1594,39 @@ export function evalDogfightBitnetW1A1Policy(
     }
     rmsNormSiLUInPlace(SCRATCH_W1A1_H1, H);
 
-    // 2) 28-unit GRU cell (H -> 28)
+    // 2) 28-unit GRU cell (H -> 28, supports both INT8 wGi and 1-bit W1A1 wGiBin!)
     const hIn = gruHidden ?? SCRATCH_GRU_ZERO;
     const hOut = gruHidden ?? SCRATCH_GRU_ZERO;
     const G3 = 3 * G;
-    for (let i = 0; i < G3; i++) {
-        let s = bGi[i]!;
-        const off = i * H;
-        for (let j = 0; j < H; j += 4) {
-            s += wGi[off + j]! * SCRATCH_W1A1_H1[j]!
-                + wGi[off + j + 1]! * SCRATCH_W1A1_H1[j + 1]!
-                + wGi[off + j + 2]! * SCRATCH_W1A1_H1[j + 2]!
-                + wGi[off + j + 3]! * SCRATCH_W1A1_H1[j + 3]!;
+    if (arena && weights.simdWGi) {
+        arena.packInputSigns(SCRATCH_W1A1_H1, H);
+        arena.runLayer(weights.simdWGi, SCRATCH_GRU_I, false);
+    } else if (weights.wGiBin && weights.wGiAlpha) {
+        const wGiBin = weights.wGiBin;
+        const wGiAlpha = weights.wGiAlpha;
+        const wH = packSignBits(SCRATCH_W1A1_H1, H, SCRATCH_W1A1_PACK_IN);
+        const lastMaskH = (H & 31) === 0 ? -1 : (1 << (H & 31)) - 1;
+        for (let i = 0; i < G3; i++) {
+            let acc = 0;
+            const rOff = i * wH;
+            for (let w = 0; w < wH; w++) {
+                const m = w === wH - 1 ? lastMaskH : -1;
+                acc += popcnt32(~(wGiBin[rOff + w]! ^ SCRATCH_W1A1_PACK_IN[w]!) & m);
+            }
+            SCRATCH_GRU_I[i] = ((acc << 1) - H) * wGiAlpha[i]! + bGi[i]!;
         }
-        SCRATCH_GRU_I[i] = s;
+    } else {
+        for (let i = 0; i < G3; i++) {
+            let s = bGi[i]!;
+            const off = i * H;
+            for (let j = 0; j < H; j += 4) {
+                s += wGi[off + j]! * SCRATCH_W1A1_H1[j]!
+                    + wGi[off + j + 1]! * SCRATCH_W1A1_H1[j + 1]!
+                    + wGi[off + j + 2]! * SCRATCH_W1A1_H1[j + 2]!
+                    + wGi[off + j + 3]! * SCRATCH_W1A1_H1[j + 3]!;
+            }
+            SCRATCH_GRU_I[i] = s;
+        }
     }
     for (let i = 0; i < G3; i++) {
         let s = bGh[i]!;
@@ -1592,6 +1655,12 @@ export function evalDogfightBitnetW1A1Policy(
             for (let k = ngO[i]!, ne = ngO[i + 1]!; k < ne; k++) sg -= hOut[ngI[k]!]!;
             SCRATCH_W1A1_TMP[i] = s2 * w2Alpha[i]! + b2[i]! + sg * wGAlpha[i]!;
         }
+    } else if (arena && weights.simdW2 && weights.simdWG) {
+        // If simdWGi already packed SCRATCH_W1A1_H1 into xView, packing again is tiny (~0.2 us) and keeps paths independent
+        arena.packInputSigns(SCRATCH_W1A1_H1, H);
+        arena.runLayer(weights.simdW2, SCRATCH_W1A1_TMP, false);
+        arena.packInputSigns(hOut, G);
+        arena.runLayer(weights.simdWG, SCRATCH_W1A1_TMP, true);
     } else {
         const w2Bin = weights.w2Bin!, wGBin = weights.wGBin!;
         const wH = packSignBits(SCRATCH_W1A1_H1, H, SCRATCH_W1A1_PACK_IN);

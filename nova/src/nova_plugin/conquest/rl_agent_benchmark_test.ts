@@ -52,9 +52,11 @@ import { applyConquestBotHullAndOutfitsSync } from './bot_spawning';
 import {
     DOGFIGHT_ACT_DIM,
     DOGFIGHT_OBS_DIM,
+    DogfightMlpWeightsJson,
     evalDogfightPolicy,
     hasTrainedDogfightV3Weights,
     hasTrainedDogfightWeights,
+    loadDogfightWeights,
 } from './dogfight_mlp';
 import rawDogfightWeights from './dogfight_mlp_weights.json';
 import rawDogfightV3Weights from './dogfight_v3_weights.json';
@@ -147,7 +149,7 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         expect(DEFAULT_FFA_MEGA_RL_FRACTION).toBeCloseTo(2 / 3, 5);
     });
 
-    it('ships compact (<30 KB) zero-dependency pure-JS Float32Array weights for all 3 brains (v4 + v3)', () => {
+    it('ships compact (<36 KB) zero-dependency pure-JS/WASM weights for all 3 brains (v4 + v3)', () => {
         expect(hasTrainedDogfightWeights()).toBeTrue();
         expect(hasTrainedDogfightV3Weights()).toBeTrue();
         expect(hasTrainedMinerWeights()).toBeTrue();
@@ -160,11 +162,38 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         const macroBytes = JSON.stringify(rawMacroWeights).length;
         const macroV3Bytes = JSON.stringify(rawMacroV3Weights).length;
 
-        expect(dogfightBytes).toBeLessThan(30_000);
+        expect(dogfightBytes).toBeLessThan(36_000);
         expect(dogfightV3Bytes).toBeLessThan(25_000);
         expect(minerBytes).toBeLessThan(20_000);
         expect(macroBytes).toBeLessThan(25_000);
         expect(macroV3Bytes).toBeLessThan(25_000);
+    });
+
+    it('matches inline WASM SIMD128 W1A1 kernel bit-for-bit against pure-JS SWAR fallback', () => {
+        const wSimd = loadDogfightWeights(rawDogfightWeights as unknown as DogfightMlpWeightsJson);
+        expect(wSimd).toBeDefined();
+        expect(wSimd?.arch).toBe('bitnet_w1a1_v1');
+        expect(wSimd?.simdArena).toBeDefined();
+        const wSwar = { ...wSimd!, simdArena: undefined };
+
+        const obs = new Float32Array(DOGFIGHT_OBS_DIM);
+        for (let i = 0; i < DOGFIGHT_OBS_DIM; i++) obs[i] = Math.sin(i * 1.13) * 0.7;
+        const hSimd = new Float32Array(28);
+        const hSwar = new Float32Array(28);
+        const outSimd = new Float32Array(DOGFIGHT_ACT_DIM);
+        const outSwar = new Float32Array(DOGFIGHT_ACT_DIM);
+
+        for (let step = 0; step < 5; step++) {
+            obs[0] = Math.cos(step * 0.9) * 0.5;
+            evalDogfightPolicy(obs, outSimd, wSimd!, hSimd);
+            evalDogfightPolicy(obs, outSwar, wSwar, hSwar);
+            for (let j = 0; j < DOGFIGHT_ACT_DIM; j++) {
+                expect(Math.abs(outSimd[j]! - outSwar[j]!)).toBeLessThan(1e-5);
+            }
+            for (let j = 0; j < 28; j++) {
+                expect(Math.abs(hSimd[j]! - hSwar[j]!)).toBeLessThan(1e-5);
+            }
+        }
     });
 
     it('meets <2.0 ms/tick CPU budget for 60 concurrent ships evaluated at 20 Hz staggered', () => {

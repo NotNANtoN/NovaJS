@@ -72,13 +72,23 @@ OUT_DIR = REPO_ROOT / "tools" / "rl_dogfight" / "runs" / "pure_morris_v23"
 
 
 class PureMorrisDogfightV23(nn.Module):
-    """Dual-Attn + GRU-28 + 2x-Wide Pure-BitNet v23.1 Morris Trunk (ZERO STE!)."""
+    """Dual-Attn + GRU-28 + Wide Pure-BitNet v23.1 Morris Trunk (ZERO STE!)."""
 
-    def __init__(self, teacher: DualAttnGru28DogfightV7, mode: str = "binary", binary_act: bool = True, res_h: int = 112):
+    def __init__(
+        self,
+        teacher: DualAttnGru28DogfightV7,
+        mode: str = "binary",
+        binary_act: bool = True,
+        res_h: int = 112,
+        morris_alpha: float = 0.0,
+        bin_gru_ih: bool = False,
+    ):
         super().__init__()
         self.mode = mode
         self.binary_act = binary_act
         self.res_h = res_h
+        self.morris_alpha = morris_alpha
+        self.bin_gru_ih = bin_gru_ih
 
         # Attention encoders (tiny, kept exact)
         self.p1 = nn.Linear(V5_PROJ_DIM, V7_PROJ_H)
@@ -91,9 +101,16 @@ class PureMorrisDogfightV23(nn.Module):
             getattr(self, name).load_state_dict(getattr(teacher, name).state_dict())
 
         # TRUE Pure-BitNet v23.1 16-bit Morris layers (ZERO float 2D weights, ZERO STE!)
-        kw = dict(mode=mode, binary_act=binary_act, fsm_bits=16, morris_alpha=-0.0002, deadband_ratio=-0.50, multi_step_max=128, use_pe3=True)
+        kw = dict(mode=mode, binary_act=binary_act, fsm_bits=16, morris_alpha=morris_alpha, deadband_ratio=-0.50, multi_step_max=128, use_pe3=True)
         self.fc1 = PureBitLinear(V7_TRUNK_IN, res_h, bias=True, **kw)
-        self.gru = nn.GRUCell(res_h, V7_GRU_H)
+        if bin_gru_ih:
+            self.gru_ih = PureBitLinear(res_h, 3 * V7_GRU_H, bias=True, **kw)
+            self.gru_hh = nn.Linear(V7_GRU_H, 3 * V7_GRU_H, bias=True)
+            self.gru = None
+        else:
+            self.gru_ih = None
+            self.gru_hh = None
+            self.gru = nn.GRUCell(res_h, V7_GRU_H)
         self.fc2 = PureBitLinear(res_h, res_h, bias=True, **kw)
         self.fc_g = PureBitLinear(V7_GRU_H, res_h, bias=False, **kw)
         self.fc3 = nn.Linear(res_h, ACT_DIM)
@@ -108,7 +125,10 @@ class PureMorrisDogfightV23(nn.Module):
         self.v_out = nn.Linear(128, 1)
 
     def morris_layers(self):
-        return [self.fc1, self.fc2, self.fc_g]
+        layers = [self.fc1, self.fc2, self.fc_g]
+        if self.gru_ih is not None:
+            layers.append(self.gru_ih)
+        return layers
 
     def encode_trunk(self, obs: torch.Tensor) -> torch.Tensor:
         core = obs[:, :V5_CORE_DIM]
@@ -136,7 +156,16 @@ class PureMorrisDogfightV23(nn.Module):
     def step_actor(self, obs: torch.Tensor, h_prev: torch.Tensor):
         z = self.encode_trunk(obs)
         h1 = rms_norm_silu(self.fc1(z))
-        h_next = self.gru(h1, h_prev)
+        if self.gru_ih is not None and self.gru_hh is not None:
+            gi = self.gru_ih(h1)
+            gh = self.gru_hh(h_prev)
+            G = V7_GRU_H
+            r = torch.sigmoid(gi[:, :G] + gh[:, :G])
+            zg = torch.sigmoid(gi[:, G : 2 * G] + gh[:, G : 2 * G])
+            n = torch.tanh(gi[:, 2 * G :] + r * gh[:, 2 * G :])
+            h_next = (1.0 - zg) * n + zg * h_prev
+        else:
+            h_next = self.gru(h1, h_prev)
         h2 = h1 + rms_norm_silu(self.fc2(h1) + self.fc_g(h_next))
         lg = self.fc3(h2) + self.fc_skip(obs[:, :V5_CORE_DIM])
         return lg, h_next, z
@@ -191,7 +220,6 @@ class PureMorrisDogfightV23(nn.Module):
         p1, sp1 = q8(self.p1.weight); p2, sp2 = q8(self.p2.weight)
         t1, st1 = q8(self.t1.weight); t2, st2 = q8(self.t2.weight)
         w3, s3 = q8(self.fc3.weight); wsk, ssk = q8(self.fc_skip.weight)
-        wgi, sgi = q8(self.gru.weight_ih); wgh, sgh = q8(self.gru.weight_hh)
         w1b, w1a = pack_morris_bin(self.fc1)
         w2b, w2a = pack_morris_bin(self.fc2)
         wgb, wga = pack_morris_bin(self.fc_g)
@@ -199,15 +227,31 @@ class PureMorrisDogfightV23(nn.Module):
             "version": 12, "trained": True, "arch": "bitnet_w1a1_v1",
             "obsDim": 169, "hidden1": self.res_h, "hidden2": self.res_h, "gruDim": V7_GRU_H, "actDim": ACT_DIM,
             "scaleP1": sp1, "scaleP2": sp2, "scaleT1": st1, "scaleT2": st2,
-            "scaleW3": s3, "scaleWskip": ssk, "scaleWgi": sgi, "scaleWgh": sgh,
+            "scaleW3": s3, "scaleWskip": ssk,
             "p1": p1, "pb1": r4(self.p1.bias), "p2": p2, "pb2": r4(self.p2.bias), "pa": r4(self.pa.weight), "pab": r4(self.pa.bias),
             "t1": t1, "tb1": r4(self.t1.bias), "t2": t2, "tb2": r4(self.t2.bias), "ta": r4(self.ta.weight), "tab": round(float(self.ta.bias.item()), 4),
             "w1Bin": w1b, "w1Alpha": w1a, "b1": r4(self.fc1.bias),
             "w2Bin": w2b, "w2Alpha": w2a, "b2": r4(self.fc2.bias),
             "wGBin": wgb, "wGAlpha": wga,
-            "wGi": wgi, "bGi": r4(self.gru.bias_ih), "wGh": wgh, "bGh": r4(self.gru.bias_hh),
             "w3": w3, "b3": r4(self.fc3.bias), "wSkip": wsk, "meta": meta,
         }
+        if self.gru_ih is not None and self.gru_hh is not None:
+            wgib, wgia = pack_morris_bin(self.gru_ih)
+            wgh, sgh = q8(self.gru_hh.weight)
+            payload["scaleWgh"] = sgh
+            payload["wGiBin"] = wgib
+            payload["wGiAlpha"] = wgia
+            payload["bGi"] = r4(self.gru_ih.bias)
+            payload["wGh"] = wgh
+            payload["bGh"] = r4(self.gru_hh.bias)
+        else:
+            wgi, sgi = q8(self.gru.weight_ih); wgh, sgh = q8(self.gru.weight_hh)
+            payload["scaleWgi"] = sgi
+            payload["scaleWgh"] = sgh
+            payload["wGi"] = wgi
+            payload["bGi"] = r4(self.gru.bias_ih)
+            payload["wGh"] = wgh
+            payload["bGh"] = r4(self.gru.bias_hh)
         path.parent.mkdir(parents=True, exist_ok=True)
         txt = json.dumps(payload, separators=(",", ":"))
         path.write_text(txt)
@@ -258,7 +302,7 @@ class PureMorrisDogfightV23(nn.Module):
         return len(txt)
 
 
-def warm_distill_morris(model: PureMorrisDogfightV23, teacher: DualAttnGru28DogfightV7, device: torch.device, epochs: int = 80) -> None:
+def warm_distill_morris(model: PureMorrisDogfightV23, teacher: DualAttnGru28DogfightV7, device: torch.device, epochs: int = 80, warm_sr: float = 110.0) -> None:
     obs_np, lg_np, done_np = collect_teacher_dataset(teacher, device, workers=4, epw=8, steps=320)
     T, N, _ = obs_np.shape; seq_len = 16; K = T // seq_len
     to_seq = lambda a: a[: K * seq_len].reshape(K, seq_len, N, *a.shape[2:]).transpose(1, 0, 2, *range(3, a.ndim + 1)).reshape(seq_len, K * N, *a.shape[2:])
@@ -271,7 +315,7 @@ def warm_distill_morris(model: PureMorrisDogfightV23, teacher: DualAttnGru28Dogf
     for ep in range(1, epochs + 1):
         frac = ep / epochs
         lr_now = 1.5e-3 * (0.10 + 0.90 * 0.5 * (1.0 + math.cos(math.pi * frac)))
-        sr_now = 160.0 * (0.20 + 0.80 * 0.5 * (1.0 + math.cos(math.pi * frac)))
+        sr_now = warm_sr * (0.20 + 0.80 * 0.5 * (1.0 + math.cos(math.pi * frac)))
         for pg in opt.param_groups: pg["lr"] = lr_now
         perm = torch.randperm(total_seqs, device=device)
         ep_l = 0.0; ep_n = 0; ep_flips = 0
@@ -302,35 +346,50 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", type=str, default="binary", choices=["binary", "ternary"])
     ap.add_argument("--binary-act", action="store_true")
+    ap.add_argument("--bin-gru-ih", action="store_true")
     ap.add_argument("--res-h", type=int, default=112)
-    ap.add_argument("--updates", type=int, default=160)
-    ap.add_argument("--workers", type=int, default=8)
-    ap.add_argument("--epw", type=int, default=8)
-    ap.add_argument("--lr", type=float, default=1.4e-4)
+    ap.add_argument("--morris-alpha", type=float, default=0.0)
+    ap.add_argument("--updates", type=int, default=224)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--epw", type=int, default=16)
+    ap.add_argument("--lr", type=float, default=1.5e-4)
     ap.add_argument("--morris-sr", type=float, default=55.0)
+    ap.add_argument("--warm-sr", type=float, default=110.0)
     ap.add_argument("--sym-coef", type=float, default=0.35)
     ap.add_argument("--eval-every", type=int, default=32)
     ap.add_argument("--eval-n", type=int, default=256)
-    ap.add_argument("--warm-epochs", type=int, default=80)
+    ap.add_argument("--warm-epochs", type=int, default=70)
+    ap.add_argument("--device", type=str, default="cpu", choices=["cpu", "mps"])
     ap.add_argument("--resume-pt", type=str, default="")
     ap.add_argument("--seed", type=int, default=23160)
     args = ap.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed); np.random.seed(args.seed)
-    device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+    if args.device == "cpu":
+        torch.set_num_threads(1)
+        device = torch.device("cpu")
+    else:
+        device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
     teacher = DualAttnGru28DogfightV7().to(device)
     teacher.load_state_dict(torch.load(TEACHER_CKPT, map_location=device)["model"])
     teacher.eval()
 
-    model = PureMorrisDogfightV23(teacher, mode=args.mode, binary_act=args.binary_act, res_h=args.res_h).to(device)
-    print(f"[PURE-BITNET v23.1 16b-MORRIS+PE3 PPO (ZERO STE!)] mode={args.mode} binAct={args.binary_act} R={args.res_h} sr={args.morris_sr} device={device}", flush=True)
+    model = PureMorrisDogfightV23(
+        teacher,
+        mode=args.mode,
+        binary_act=args.binary_act,
+        res_h=args.res_h,
+        morris_alpha=args.morris_alpha,
+        bin_gru_ih=args.bin_gru_ih,
+    ).to(device)
+    print(f"[PURE-BITNET v23.1 16b-MORRIS+PE3 PPO (ZERO STE!)] mode={args.mode} binAct={args.binary_act} binGru={args.bin_gru_ih} R={args.res_h} alpha={args.morris_alpha} sr={args.morris_sr} device={device}", flush=True)
     if args.resume_pt:
         ck = torch.load(args.resume_pt, map_location=device)
         model.load_state_dict(ck["model"])
         print(f"  Resumed 16b-Morris state from {args.resume_pt} (prev sc={ck.get('sc', 0):.3f})", flush=True)
     elif args.warm_epochs > 0:
-        warm_distill_morris(model, teacher, device, epochs=args.warm_epochs)
+        warm_distill_morris(model, teacher, device, epochs=args.warm_epochs, warm_sr=args.warm_sr)
 
     ev0 = evaluate_suite_v7(model, device, episodes_target=args.eval_n)
     pr0 = run_mech_probes_v7(model, device)
@@ -340,7 +399,7 @@ def main() -> None:
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=args.lr, eps=1e-5, weight_decay=1e-4)
     pool = VecRealDogfightV5Pool(args.workers, args.epw, stage=2, seed=args.seed, flags=1 | 64 | 128 | 256 | 8192)
-    pool.set_mixed_stages([(3 if wi % 8 < 5 else 2, 0.22, 0.12, 0.66) for wi in range(args.workers)])
+    pool.set_mixed_stages([(3 if wi * 2 < args.workers else 2, 0.22, 0.12, 0.66) for wi in range(args.workers)])
     obs = pool.get_obs(); h_cur = torch.zeros(N, V7_GRU_H, device=device)
 
     mc_t = torch.tensor(MIRROR_CORE_IDX, dtype=torch.long, device=device)
@@ -357,7 +416,7 @@ def main() -> None:
     win_buf = np.zeros((T, N), dtype=np.float32)
     val_buf = np.zeros((T, N), dtype=np.float32)
     best_sc = 0.0
-    tag_name = f"morris16_{args.mode}_{'w1a1' if args.binary_act else 'fpact'}_{args.res_h}"
+    tag_name = f"morris16_lin_{args.mode}_{'w1a1' if args.binary_act else 'fpact'}_{args.res_h}{'_bgru' if args.bin_gru_ih else ''}"
 
     try:
         for upd in range(1, args.updates + 1):
@@ -457,7 +516,7 @@ def main() -> None:
                 tag = ""
                 if sc > best_sc:
                     best_sc = sc
-                    torch.save({"model": model.state_dict(), "mode": args.mode, "binary_act": args.binary_act, "res_h": args.res_h, "ev": ev, "pr": pr, "sc": sc}, OUT_DIR / f"best_{tag_name}.pt")
+                    torch.save({"model": model.state_dict(), "mode": args.mode, "binary_act": args.binary_act, "bin_gru_ih": args.bin_gru_ih, "morris_alpha": args.morris_alpha, "res_h": args.res_h, "ev": ev, "pr": pr, "sc": sc}, OUT_DIR / f"best_{tag_name}.pt")
                     if args.mode == "binary" and args.binary_act:
                         sz = model.export_w1a1_json(OUT_DIR / f"{tag_name}.json", {"arch": "bitnet_w1a1_v1", "trainer": "pure_morris_v23_16b_pe3", "sc": round(sc, 4)})
                         tag = f" *** NEW BEST ({sz/1024:.2f} KB) ***"
