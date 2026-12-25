@@ -1,15 +1,20 @@
 import 'jasmine';
+import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { MockGameData } from 'novadatainterface/MockGameData';
 import { getDefaultOutfitData } from 'novadatainterface/OutfitData';
 import { getDefaultPlanetData, type PlanetData } from 'novadatainterface/PlanetData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { getDefaultSystemData } from 'novadatainterface/SystemData';
 import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
+import { Entity } from 'nova_ecs/entity';
 import { MovementPlugin } from 'nova_ecs/plugins/movement_plugin';
 import { DeltaPlugin } from 'nova_ecs/plugins/delta_plugin';
 import { TimePlugin } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
 import { buildPlanetInspectorSummary } from '../display/mega_system_map';
+import { PlayerStore } from '../server/player_store';
 import { isSpaceportServiceAvailable } from '../spaceport/spaceport';
 import { ARENA_PORT_DEFENSE_ORBIT_RADIUS } from './arena_protection_component';
 import {
@@ -18,7 +23,13 @@ import {
     hasSpaceportService,
     isPurchaseAvailable,
 } from './availability_core';
-import { CombatLedger, copyCombatResources, noteServerHolds } from './combat_resources';
+import {
+    CombatAuthorityComponent,
+    CombatLedger,
+    copyCombatResources,
+    mergeCombatPlayerState,
+    noteServerHolds,
+} from './combat_resources';
 import {
     isPlanetHarvestable,
     isWormholeOrHypergateStellar,
@@ -45,7 +56,12 @@ import { MegaSystemPlugin } from './mega_system_plugin';
 import { PlanetComponent, PlanetDataComponent, PlanetPlugin, type PlanetType } from './planet_plugin';
 import { findHarvestablePlanet } from './planetary_harvest_plugin';
 import { PlatformResource } from './platform_plugin';
-import { createInitialPlayerState, type PlayerStorePort } from './player_state';
+import {
+    createInitialPlayerState,
+    PlayerStateComponent,
+    type PlayerStorePort,
+    toPersistentPlayerState,
+} from './player_state';
 import { RealmModeResource } from './realm';
 import { AddedPlanetsResource, MakePlanetsSystem } from './shared_system_plugins';
 import { SystemIdResource } from './system_id_resource';
@@ -1060,5 +1076,231 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
             revision: megaAuth.balance.revision,
             state: nextMegaState(),
         })).toBeRejectedWithError(/No outfitter/);
+    });
+
+    it('pins gameMode across legacy undefined Story saves, mergeCombatPlayerState, capture, project, PlayerStore.saveFlightState, and brand-new ffa_mega joins', async () => {
+        const makeGameData = () => {
+            const gd = new MockGameData();
+            gd.data.Planet.map.set('nova:128', {
+                ...getDefaultPlanetData(),
+                id: 'nova:128',
+                name: 'Earth',
+                flags: 0x004f,
+                flags2: 0,
+                canLand: true,
+                inhabited: true,
+                techLevel: 5,
+                position: [0, 0],
+            });
+            gd.data.Planet.map.set('nova:160', {
+                ...getDefaultPlanetData(),
+                id: 'nova:160',
+                name: 'Europa',
+                flags: 0x0002240f,
+                flags2: 0,
+                canLand: true,
+                inhabited: true,
+                techLevel: 5,
+                position: [0, 0],
+            });
+            gd.data.Planet.map.set('conquest:dwarf_ceres', {
+                ...getDefaultPlanetData(),
+                id: 'conquest:dwarf_ceres',
+                name: 'Ceres',
+                flags: 0x0020,
+                flags2: 0,
+                canLand: false,
+                inhabited: false,
+                techLevel: 100,
+                position: [0, 0],
+            });
+            gd.data.System.map.set('nova:130', {
+                ...getDefaultSystemData(),
+                id: 'nova:130',
+                name: 'Sol',
+                planets: ['nova:128', 'nova:160'],
+            });
+            gd.data.Ship.map.set('nova:128', {
+                ...getDefaultShipData(),
+                id: 'nova:128',
+                name: 'Shuttle',
+                cost: 10_000,
+                fuelCapacity: 300,
+                cargoCapacity: 20,
+                techLevel: 1,
+            });
+            gd.data.Ship.map.set('nova:164', {
+                ...getDefaultShipData(),
+                id: 'nova:164',
+                name: 'Polaris Raven',
+                cost: 500_000,
+                fuelCapacity: 500,
+                cargoCapacity: 40,
+                techLevel: 50,
+            });
+            return gd;
+        };
+
+        const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'novajs-sol-realm-pin-'));
+        const filePath = path.join(tmpDir, 'players.json');
+        const store = new PlayerStore(filePath);
+        try {
+            await store.ready;
+            const gd = makeGameData();
+            const ledger = new CombatLedger(store, gd);
+            ledger.setArenaMatchController('conquest', new ConquestMatchController({ ruleset: 'conquest' }));
+            ledger.setArenaMatchController('ffa_mega', new ConquestMatchController({ ruleset: 'ffa_mega' }));
+
+            // --- Case 1: Legacy/default Story pilot with stored.gameMode === undefined ---
+            const legacyInitial = createInitialPlayerState();
+            legacyInitial.credits = 2_000_000;
+            expect(legacyInitial.gameMode).toBeUndefined();
+            await store.save('legacy-story', toPersistentPlayerState(legacyInitial));
+
+            // Even if initialRealm='ffa_mega' is passed, existing stored pilot locks to 'story'!
+            const legacyAuth = await ledger.get('legacy-story', 'ffa_mega');
+            legacyAuth.system = 'nova:130';
+            legacyAuth.position = undefined;
+            expect(legacyAuth.state.gameMode).toBe('story');
+
+            const forgedLegacyState = () => {
+                const s = structuredClone(legacyAuth.state);
+                s.gameMode = 'ffa_mega';
+                s.combatResources = copyCombatResources(legacyAuth.balance);
+                return s;
+            };
+            await expectAsync(ledger.transact('legacy-story', {
+                action: 'open',
+                planet: 'conquest:dwarf_ceres',
+                revision: legacyAuth.balance.revision,
+                state: forgedLegacyState(),
+            })).toBeRejectedWithError(/Not at this spaceport/);
+            expect(legacyAuth.state.gameMode).toBe('story');
+
+            await ledger.transact('legacy-story', {
+                action: 'open',
+                planet: 'nova:160',
+                revision: legacyAuth.balance.revision,
+                state: forgedLegacyState(),
+            });
+            await expectAsync(ledger.transact('legacy-story', {
+                action: 'ship',
+                planet: 'nova:160',
+                item: 'nova:164',
+                revision: legacyAuth.balance.revision,
+                state: forgedLegacyState(),
+            })).toBeRejectedWithError(/Ship unavailable/);
+            expect(legacyAuth.state.gameMode).toBe('story');
+
+            // --- Case 2: Story & Team Conquest pilots forging gameMode='ffa_mega' through
+            //     mergeCombatPlayerState + authority.capture + authority.project + PlayerStore.saveFlightState ---
+            for (const realMode of ['story', 'conquest'] as const) {
+                const token = `pinned-${realMode}`;
+                const init = createInitialPlayerState();
+                init.gameMode = realMode;
+                init.credits = 2_000_000;
+                await store.save(token, toPersistentPlayerState(init));
+
+                const auth = await ledger.get(token);
+                auth.system = 'nova:130';
+                auth.position = undefined;
+                expect(auth.state.gameMode).toBe(realMode);
+
+                const localState = structuredClone(auth.state);
+                localState.combatResources = copyCombatResources(auth.balance);
+                const entity = new Entity(`ship-${realMode}`)
+                    .addComponent(CombatAuthorityComponent, auth)
+                    .addComponent(PlayerStateComponent, localState);
+
+                const forgedRemote = structuredClone(localState);
+                forgedRemote.gameMode = 'ffa_mega';
+
+                const merged = mergeCombatPlayerState(localState, forgedRemote, {
+                    source: `peer-${realMode}`,
+                    peerIsAdmin: false,
+                    localUuid: 'server',
+                    localIsAdmin: true,
+                    owner: `peer-${realMode}`,
+                    localEntity: entity,
+                });
+                expect(merged.gameMode).toBe(realMode);
+                expect(ledger.reconciliation.takePlayerStateEcho(`peer-${realMode}`)).toBeTrue();
+
+                // Direct ECS mutation followed by capture + project must never poison authority or entity!
+                entity.components.set(PlayerStateComponent, { ...merged, gameMode: 'ffa_mega' });
+                auth.capture(entity);
+                expect(auth.state.gameMode).toBe(realMode);
+                auth.project(entity);
+                expect(entity.components.get(PlayerStateComponent)?.gameMode).toBe(realMode);
+
+                // Flight save with forged gameMode='ffa_mega' must remain pinned on disk!
+                await store.saveFlightState(token, toPersistentPlayerState({
+                    ...merged,
+                    gameMode: 'ffa_mega',
+                }));
+                expect((await store.get(token))?.gameMode).toBe(realMode);
+
+                // Subsequent transactions still enforce realMode
+                await expectAsync(ledger.transact(token, {
+                    action: 'open',
+                    planet: 'conquest:dwarf_ceres',
+                    revision: auth.balance.revision,
+                    state: { ...merged, gameMode: 'ffa_mega', combatResources: copyCombatResources(auth.balance) },
+                })).toBeRejectedWithError(/Not at this spaceport/);
+                await ledger.transact(token, {
+                    action: 'open',
+                    planet: 'nova:160',
+                    revision: auth.balance.revision,
+                    state: { ...merged, gameMode: 'ffa_mega', combatResources: copyCombatResources(auth.balance) },
+                });
+                await expectAsync(ledger.transact(token, {
+                    action: 'ship',
+                    planet: 'nova:160',
+                    item: 'nova:164',
+                    revision: auth.balance.revision,
+                    state: { ...merged, gameMode: 'ffa_mega', combatResources: copyCombatResources(auth.balance) },
+                })).toBeRejectedWithError(/Ship unavailable/);
+                expect(auth.state.gameMode).toBe(realMode);
+            }
+
+            // --- Case 3: Brand-new never-persisted pilot joining an ffa_mega room ---
+            expect(await store.get('brand-new-mega')).toBeUndefined();
+            const newMegaAuth = await ledger.get('brand-new-mega', 'ffa_mega');
+            expect(newMegaAuth.state.gameMode).toBe('ffa_mega');
+            expect((await store.get('brand-new-mega'))?.gameMode).toBe('ffa_mega');
+
+            // Flush to disk and reload in a fresh PlayerStore + CombatLedger: must stay 'ffa_mega'!
+            await store.flush();
+            const reloadedStore = new PlayerStore(filePath);
+            try {
+                await reloadedStore.ready;
+                expect((await reloadedStore.get('brand-new-mega'))?.gameMode).toBe('ffa_mega');
+                expect((await reloadedStore.get('pinned-story'))?.gameMode).toBe('story');
+                expect((await reloadedStore.get('pinned-conquest'))?.gameMode).toBe('conquest');
+
+                const reloadedLedger = new CombatLedger(reloadedStore, gd);
+                reloadedLedger.setArenaMatchController('ffa_mega', new ConquestMatchController({ ruleset: 'ffa_mega' }));
+                const reloadedMegaAuth = await reloadedLedger.get('brand-new-mega');
+                expect(reloadedMegaAuth.state.gameMode).toBe('ffa_mega');
+                reloadedMegaAuth.system = 'nova:130';
+                const ceresPos = MEGA_DWARF_ORBIT_POSITIONS['conquest:dwarf_ceres']!;
+                reloadedMegaAuth.position = [ceresPos[0], ceresPos[1]];
+                const openedCeres = await reloadedLedger.transact('brand-new-mega', {
+                    action: 'open',
+                    planet: 'conquest:dwarf_ceres',
+                    revision: reloadedMegaAuth.balance.revision,
+                    state: {
+                        ...structuredClone(reloadedMegaAuth.state),
+                        combatResources: copyCombatResources(reloadedMegaAuth.balance),
+                    },
+                });
+                expect(openedCeres.landed).toBe('conquest:dwarf_ceres');
+            } finally {
+                await reloadedStore.flush();
+            }
+        } finally {
+            await store.flush();
+            await fs.rm(tmpDir, { recursive: true, force: true });
+        }
     });
 });

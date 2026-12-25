@@ -421,7 +421,10 @@ export const InitializeCombatResourcesSystem = new System({
         void (async () => {
             let attached = false;
             try {
-                const resolvedAuthority = await combatLedger(store, gameData).get(token);
+                const resolvedAuthority = await combatLedger(store, gameData).get(
+                    token,
+                    world.resources.get(RealmModeResource),
+                );
                 if (resolvedAuthority.retired) return;
                 const hull = await gameData.data.Ship.get(resolvedAuthority.balance.shipId);
                 const current = world.entities.get(uuid);

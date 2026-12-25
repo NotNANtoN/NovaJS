@@ -1116,6 +1116,7 @@ describe('authoritative combat resources', () => {
         expect(authority.ionization).toBe(5);
 
         // Conquest mode: server rejects opening an uninhabited planet.
+        authority.state.gameMode = 'conquest';
         const conquestState = { ...createInitialPlayerState(), gameMode: 'conquest' as const };
         await expectAsync(ledger.transact('pilot', {
             action: 'open', planet: 'rock', state: conquestState, revision: closeStory.balance.revision,
@@ -1176,6 +1177,7 @@ describe('authoritative combat resources', () => {
         authority.shield = 10;
         authority.armor = 20;
         authority.ionization = 0;
+        authority.state.gameMode = 'ffa_mega';
         const megaState = { ...createInitialPlayerState(), gameMode: 'ffa_mega' as const, currentSystem: 'nova:128' };
         // Opening uninhabited gas giant is rejected cleanly.
         await expectAsync(ledger.transact('pilot', {

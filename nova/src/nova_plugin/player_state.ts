@@ -608,6 +608,7 @@ export interface PlayerStorePort {
         credits?: number,
         holds?: CargoHold[],
         planetHangar?: PlanetHangar,
+        gameMode?: PersistentPlayerState['gameMode'],
     ): number | void;
         /** Rebase only over intervening combat writes, preserving their balances. */
         saveFlightState?(token: string, state: PersistentPlayerState, expectedRevision?: number): Promise<number | void>;

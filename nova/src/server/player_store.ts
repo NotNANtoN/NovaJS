@@ -353,7 +353,10 @@ export class PlayerStore implements PlayerStorePort {
             }
         }
         // Whole-state saves are a legacy client projection, not authority to
-        // mint ammo/fuel or erase a ledger established by the server.
+        // mint ammo/fuel, switch realms, or erase a ledger established by the server.
+        if (previous !== undefined) {
+            persistedState.gameMode = normalizeRealmMode(previous.gameMode);
+        }
         if (previous?.combatResources) {
             persistedState.combatResources = copyCombatResources(previous.combatResources);
             persistedState.fuel = previous.combatResources.fuel;
@@ -449,13 +452,18 @@ export class PlayerStore implements PlayerStorePort {
         credits?: number,
         holds?: PersistentPlayerState['holds'],
         planetHangar?: PersistentPlayerState['planetHangar'],
+        gameMode?: PersistentPlayerState['gameMode'],
     ): number {
         this.assertWritable(token);
         if (!CombatResourcesCodec.is(balance)) throw new Error('Invalid combat balances');
         if (credits !== undefined && (!Number.isFinite(credits) || credits < 0)) {
             throw new Error('Invalid combat transaction credits');
         }
-        const player = this.players.get(token) ?? initialPlayerState();
+        const existing = this.players.get(token);
+        const player = existing ?? initialPlayerState();
+        if (!existing && gameMode !== undefined) {
+            player.gameMode = normalizeRealmMode(gameMode);
+        }
         if (!this.lastWholeStateRevision.has(token)) {
             this.lastWholeStateRevision.set(token, player.revision ?? 0);
         }

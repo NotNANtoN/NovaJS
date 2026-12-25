@@ -87,6 +87,7 @@ import {
     type ArenaRealmMode,
     isArenaRealmMode,
     normalizeRealmMode,
+    type RealmGameMode,
 } from './realm';
 import { ShipComponent, ShipType } from './ship_component';
 import { Stat } from './stat';
@@ -329,8 +330,11 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     const serverHasNewerRevision = Boolean(
         authority && remoteRevision !== undefined && remoteRevision < authority.balance.revision,
     );
+    const authoritativeGameMode: RealmGameMode | undefined = authority
+        ? normalizeRealmMode(authority.state.gameMode)
+        : (local.gameMode !== undefined ? normalizeRealmMode(local.gameMode) : undefined);
     const conquestAuthoritative = Boolean(
-        authority && (isArenaMode(authority.state) || isArenaMode(local) || isArenaMode(remote)),
+        authority && isArenaMode(authoritativeGameMode),
     );
     const serverHasNewerHolds = Boolean(
         authority && authority.holdsRevision >= 0
@@ -348,6 +352,9 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     }
     const reconciliation = context.world?.resources.get(ServerReconciliationResource)
         ?? authority?.ledger.reconciliation;
+    if (authoritativeGameMode !== undefined && normalizeRealmMode(remote.gameMode) !== authoritativeGameMode) {
+        reconciliation?.requestPlayerStateEcho(context.owner);
+    }
     let authoritativeHolds: CargoHold[] | undefined;
     let authoritativeCargoCapacity: number | undefined;
     if (serverHasRoundReset) {
@@ -390,7 +397,7 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
         } else if (conquestAuthoritative || serverHasNewerRevision || serverHasRoundReset) {
             authoritativeCredits = resolvedCredits.credits;
         }
-    } else if (isArenaMode(local) || isArenaMode(remote)) {
+    } else if (isArenaMode(authoritativeGameMode)) {
         authoritativeCredits = local.credits;
     }
     const authoritativeLegalRecords = authority && (serverHasNewerRevision || serverHasRoundReset)
@@ -399,6 +406,7 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     return mergeServerMissionProgress(local, withState(remote, {
         fuel,
         shipId: authority?.balance.shipId ?? local.shipId,
+        ...(authoritativeGameMode !== undefined ? { gameMode: authoritativeGameMode } : {}),
         ...(authoritativeCredits !== undefined ? { credits: authoritativeCredits } : {}),
         ...(authoritativeLegalRecords !== undefined ? { legalRecords: authoritativeLegalRecords } : {}),
         ...(serverHasRoundReset ? {
@@ -581,6 +589,10 @@ export class CombatAuthority {
         if (this.retired) return;
         const state = entity.components.get(PlayerStateComponent);
         if (!state) return;
+        const authMode = normalizeRealmMode(this.state.gameMode);
+        if (state.gameMode !== authMode) {
+            state.gameMode = authMode;
+        }
         if (state.fuel !== this._publishedFuel) {
             state.fuel = this._publishedFuel;
         }
@@ -666,7 +678,8 @@ export class CombatAuthority {
                 }
             }
         }
-        const conquest = isArenaMode(this.state) || isArenaMode(state);
+        const preservedGameMode = normalizeRealmMode(this.state.gameMode);
+        const conquest = isArenaMode(preservedGameMode);
         const preservedHolds = conquest ? cloneCargoHolds(this.state.holds) : undefined;
         let preservedCargoCapacity = conquest ? this.state.cargoCapacity : undefined;
         if (conquest) {
@@ -683,6 +696,7 @@ export class CombatAuthority {
         }
         if (snapshotPlayer) {
             this.state = toPersistentPlayerState(state) as PlayerState;
+            this.state.gameMode = preservedGameMode;
             this.state.fuel = this._publishedFuel;
             if (preservedHolds !== undefined) {
                 this.state.holds = preservedHolds;
@@ -693,6 +707,7 @@ export class CombatAuthority {
         } else {
             // Hot combat checks only need scalar balances/context. Revalidating
             // and JSON-cloning every mission bit on every shot can stall ticks.
+            this.state.gameMode = preservedGameMode;
             this.state.credits = state.credits;
             this.state.fuel = this._publishedFuel;
             this.state.shipId = state.shipId;
@@ -1046,24 +1061,30 @@ export class CombatLedger {
         return this.owners.has(owner);
     }
     getSync(token: string): CombatAuthority | undefined { return this.records.get(token); }
-    get(token: string): Promise<CombatAuthority> {
+    get(token: string, initialRealm?: RealmGameMode): Promise<CombatAuthority> {
         const existing = this.records.get(token);
         if (existing) return Promise.resolve(existing);
         let loading = this.loading.get(token);
         if (!loading) {
-            loading = this.initialize(token);
+            loading = this.initialize(token, initialRealm);
             this.loading.set(token, loading);
             void loading.catch(() => this.loading.delete(token));
         }
         return loading;
     }
-    private async initialize(token: string): Promise<CombatAuthority> {
+    private async initialize(token: string, initialRealm?: RealmGameMode): Promise<CombatAuthority> {
         await this.ready;
         const stored = await this.store.get(token);
         // A pilot with no record yet starts from the server's new-pilot
         // template (the default chär) when the store provides one.
         const starting = (this.store as { startingState?: () => Promise<PlayerState> }).startingState;
         const state = (stored ?? (starting ? await starting.call(this.store) : createInitialPlayerState())) as PlayerState;
+        // Server-authoritative realm pinning: any existing pilot record (including
+        // legacy Story records with omitted gameMode) locks to normalizeRealmMode(stored.gameMode).
+        // Only a brand-new never-persisted token adopts the server room's initialRealm.
+        state.gameMode = stored !== undefined
+            ? normalizeRealmMode(stored.gameMode)
+            : normalizeRealmMode(initialRealm ?? state.gameMode);
         const hull = await this.gameData.data.Ship.get(state.shipId);
         const saved = state.combatResources;
         const stock = new Map(Object.entries(hull.outfits).map(([id, count]) => [id, { count }]));
@@ -1139,6 +1160,7 @@ export class CombatLedger {
             authority.state.credits,
             holdsToSave,
             hangarToSave,
+            normalizeRealmMode(authority.state.gameMode),
         );
         if (typeof revision === 'number') authority.storeRevision = revision;
     }
@@ -1190,10 +1212,8 @@ export class CombatLedger {
 
         const originalRevision = authority.balance.revision;
         const sanitizedState = toPersistentPlayerState(request.state) as PlayerState;
-        const authoritativeGameMode = authority.state.gameMode ?? sanitizedState.gameMode;
-        if (authoritativeGameMode !== undefined) {
-            sanitizedState.gameMode = authoritativeGameMode;
-        }
+        const authoritativeGameMode = normalizeRealmMode(authority.state.gameMode);
+        sanitizedState.gameMode = authoritativeGameMode;
         const sanitizedOutfits = 'outfits' in request
             ? request.outfits?.map(([id, count]): [string, number] => [id, count]) : undefined;
         const requestItem = 'item' in request ? request.item : undefined;
