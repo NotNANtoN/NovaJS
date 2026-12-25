@@ -102,7 +102,8 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         name: 'Earth',
         faction: 'federation',
         mapBadge: 'FEDERATION CORE',
-        subtitle: 'FEDERATION CORE & VELL-OS SANCTUARY',
+        subtitle: 'FEDERATION CORE — KANE BAND & VELL-OS CONCLAVE',
+        landingDesc: "Homeworld of humanity and seat of the post-Bureau Sol Free-Trade Charter. Encircled by the Kane Band — Omata Kane's immense orbital shipyard ring dominated by Sigma Shipyards — Earth fields Federation naval hulls while the liberated Vell-os Conclave attunes third- through first-order telepaths free of Bureau collars.",
         isMajorHub: true,
         isStation: false,
         hasShipyard: true,
@@ -122,7 +123,6 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
             142, 143, 144,      // Raven Rocket Pod, Rocket, Rocket Turret
             145, 146,           // Stellar Grenade Launcher & Grenade
             157, 158, 159, 160, // Viper Bay & Anaconda Bay
-            165, 166,           // Thunderhead Bay
             175, 176,           // EMP Torpedo Tube & Torpedo
             211,                // Federation Cloaking Device
             235,                // Matter/Antimatter Reactor
@@ -138,6 +138,7 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         faction: 'auroran',
         mapBadge: 'AURORAN FOUNDRY',
         subtitle: 'AURORAN IMPERIAL FOUNDRY',
+        landingDesc: "Eight and a half centuries after humanity's failed terraforming attempt left Mars blanketed in mutated toxic algae, the Five Auroran Houses lease orbital Matrix Steel foundries and warship gantries overhead under the Sol Free-Trade Charter. Surface domes stay sealed while Imperial yards forge railguns, Fusion Pulse batteries, and heavy battle hulls in low orbit.",
         isMajorHub: true,
         isStation: false,
         hasShipyard: true,
@@ -154,6 +155,7 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         outfitNums: new Set<number>([
             149, 150, 216,      // Fusion Pulse Cannon, Turret & Battery
             161, 162, 163, 164, // Firebird Bay & Phoenix Bay
+            165, 166,           // Thunderhead Bay
             169, 170, 215,      // Hail Chaingun, Ammo, Storm Chaingun
             171, 172, 173, 174, // 100mm / 150mm / 200mm Railguns
             181,                // Matrix Steel
@@ -171,6 +173,7 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         faction: 'polaris',
         mapBadge: 'POLARIS ENCLAVE',
         subtitle: 'POLARIS BIO-ENCLAVE',
+        landingDesc: "A Polaris Mu'hari and Nil'kemorya bio-enclave grown within the repurposed Colonial Council early-warning garrison above Europa's fractured ice crust and subsurface ocean. Arriving via the outer Sol Wormhole under the Sol Free-Trade Charter, its amniotic yards maintain a +15% orbital trade station exchange while quietly supplying BioRelay tech and Dragon designs toward Titan.",
         isMajorHub: true,
         isStation: true,
         hasShipyard: true,
@@ -207,7 +210,7 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         faction: 'pirate',
         mapBadge: 'PIRATE FREEPORT',
         subtitle: 'PIRATE FREEPORT — CERES DRYDOCK',
-        landingDesc: 'Main Asteroid Belt freeport carved beneath the bright salt flats of Occator Crater. Smuggler drydocks, black-market ordnance bays, and outlaw shipwrights refit raiders and mercenaries across Sol.',
+        landingDesc: 'Unpoliced Main Asteroid Belt freeport carved beneath the bright salt flats of Occator Crater beyond the Sol Free-Trade Charter patrol lanes. Smuggler drydocks, black-market ordnance bays, and outlaw shipwrights refit raiders and mercenaries across Sol.',
         isMajorHub: true,
         isStation: false,
         hasShipyard: true,
@@ -245,7 +248,7 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         faction: 'rebel',
         mapBadge: 'REBEL HAVEN',
         subtitle: 'REBEL & WILD GEESE HAVEN',
-        landingDesc: "Hidden beneath Titan's dense amber nitrogen haze above liquid methane seas, this fortified Rebellion and Wild Geese sanctuary refits stolen Federation frames alongside experimental stealth and beam systems.",
+        landingDesc: "Hidden beneath Titan's dense amber nitrogen haze above liquid methane seas, this fortified Rebellion and Wild Geese sanctuary refits stolen Federation frames alongside experimental stealth systems and covert Nil'kemorya bio-tech supplied from Europa.",
         isMajorHub: true,
         isStation: false,
         hasShipyard: true,
@@ -283,7 +286,7 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         faction: 'frontier_outpost',
         mapBadge: 'FRONTIER OUTPOST',
         subtitle: 'VENUS CLOUD AEROSTAT',
-        landingDesc: "Buoyant upper-atmosphere cloud aerostat suspended 55 km above Venus's crushing surface. Offers hull repair, fuel, Hangar storage, a local trade desk, utility mining gear, and light civilian hulls.",
+        landingDesc: "Buoyant Sol Charter cloud aerostat suspended 55 km above Venus's crushing surface. Offers hull repair, fuel, Hangar storage, a local trade desk, utility mining gear, and light civilian hulls.",
         isMajorHub: false,
         isStation: false,
         hasShipyard: true,
@@ -306,7 +309,7 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         faction: 'frontier_outpost',
         mapBadge: 'FRONTIER OUTPOST',
         subtitle: 'TRITON RIM RESEARCH STATION',
-        landingDesc: "Cryogenic outer-Sol research and refit outpost anchored on Triton's nitrogen-geyser plains. No shipyard facilities, but offers emergency hull repair, fuel, Hangar storage, Bar comms, and frontier utility resupply.",
+        landingDesc: "Cryogenic outer-Sol Charter research and refit outpost anchored on Triton's nitrogen-geyser plains. No shipyard facilities, but offers emergency hull repair, fuel, Hangar storage, Bar comms, and frontier utility resupply.",
         isMajorHub: false,
         isStation: false,
         hasShipyard: false,

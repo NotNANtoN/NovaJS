@@ -1846,6 +1846,10 @@ export class CombatLedger {
                         : (inventory.get(outfit.id) ?? 0));
                 if (request.action === 'buy') {
                     assert(
+                        !(conquest && isVellosHullId(hull.id) && !outfit.id.startsWith('conquest:vellos_')),
+                        'Vell-os psychic projections cannot mount physical ship hardware',
+                    );
+                    assert(
                         isPurchaseAvailable(
                             outfit,
                             planet,

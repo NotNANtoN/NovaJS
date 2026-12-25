@@ -50,6 +50,13 @@ describe('Grounded Hard-SF Rare Materials, Per-Planet Hangar Storage & Fabricati
             expect(getRareMaterialProfile(profile.name)?.name).toBe(profile.name);
         }
 
+        // Exotic Matter canon framing: Flagships & Vell-os research tributes (not physical ore weaving)
+        const exoticProfile = getRareMaterialProfile('Exotic Matter')!;
+        expect(exoticProfile.roleTag).toBe('Flagships & Attunement');
+        expect(exoticProfile.discountLabel).toBe('-35% Flagships & Vell-os Tributes (uses 2t)');
+        expect(exoticProfile.lore).toContain('Vell-os Conclave');
+        expect(exoticProfile.lore).not.toContain('telepathic Vell-os weaves');
+
         // Legacy save aliases resolve cleanly to grounded Hard-SF materials
         expect(conquestCommodityInfo('Quantum Dust').name).toBe('Exotic Matter');
         expect(conquestCommodityInfo('Relic Alloys').name).toBe('Exotic Matter');
@@ -100,13 +107,32 @@ describe('Grounded Hard-SF Rare Materials, Per-Planet Hangar Storage & Fabricati
             'Platinum-Group Metals',
         ]);
 
-        // Vell-os Dart on Earth gets -35% from 2t Exotic Matter; on Mars gets none!
-        const dart = { id: 'nova:173', name: 'Vell-os Dart', cost: 200_000 };
-        const dartEarth = computeShipHangarDiscount(dart, hangar, 'nova:earth');
-        expect(dartEarth?.material).toBe('Exotic Matter');
-        expect(dartEarth?.discountPercent).toBe(35);
-        expect(dartEarth?.discountedPrice).toBe(130_000);
-        expect(computeShipHangarDiscount(dart, hangar, 'nova:mars')).toBeUndefined();
+        // Zero-cost Vell-os psychic manifestation has no physical shipyard fabrication discount,
+        // and even a synthetic non-zero-cost Vell-os ship does NOT get Exotic Matter ship discounts
+        // (Exotic Matter applies only to capital flagships >= 2.5M cr and Vell-os attunement licenses).
+        const dart = { id: 'nova:173', name: 'Vell-os Dart', cost: 0 };
+        expect(computeShipHangarDiscount(dart, hangar, 'nova:earth')).toBeUndefined();
+        const syntheticPricedDart = { id: 'nova:173', name: 'Vell-os Dart', cost: 200_000 };
+        expect(computeShipHangarDiscount(syntheticPricedDart, { 'nova:earth': { 'Exotic Matter': 4 } }, 'nova:earth'))
+            .toBeUndefined();
+        expect(getHangarDiscountHintForShip(syntheticPricedDart, { 'nova:earth': { 'Exotic Matter': 4 } }, 'nova:earth')?.material)
+            .toBe('Salvage Core');
+
+        // Capital Flagship on Earth gets -35% from 2t Exotic Matter; on Mars gets none!
+        const carrier = { id: 'nova:143', name: 'Fed Carrier', cost: 3_000_000 };
+        const carrierEarth = computeShipHangarDiscount(carrier, hangar, 'nova:earth');
+        expect(carrierEarth?.material).toBe('Exotic Matter');
+        expect(carrierEarth?.discountPercent).toBe(35);
+        expect(carrierEarth?.discountedPrice).toBe(1_950_000);
+        expect(computeShipHangarDiscount(carrier, hangar, 'nova:mars')?.material).toBe('Metallic Hydrogen');
+
+        // Vell-os attunement license on Earth gets -35% from 2t Exotic Matter tribute!
+        const dartLicense = { id: 'conquest:vellos_dart_license', name: 'Vell-os T3 Attunement (Dart)', price: 450_000 };
+        const licenseEarth = computeOutfitHangarDiscount(dartLicense, hangar, 'nova:earth');
+        expect(licenseEarth?.material).toBe('Exotic Matter');
+        expect(licenseEarth?.discountPercent).toBe(35);
+        expect(licenseEarth?.discountedPrice).toBe(292_500);
+        expect(computeOutfitHangarDiscount(dartLicense, hangar, 'nova:mars')).toBeUndefined();
 
         // Heavy Warship on Mars gets -25% from 3t Metallic Hydrogen
         const cruiser = { id: 'nova:141', name: 'Starbridge', cost: 1_000_000 };
@@ -354,16 +380,22 @@ describe('Grounded Hard-SF Rare Materials, Per-Planet Hangar Storage & Fabricati
             expect(prof.roleTag.length).toBeGreaterThan(4);
         }
 
-        const dart = { id: 'nova:173', name: 'Vell-os Dart', cost: 200_000 };
-        const tip = getHangarDiscountHintForShip(dart, {}, 'nova:earth');
+        const carrier = { id: 'nova:143', name: 'Fed Carrier', cost: 3_000_000 };
+        const tip = getHangarDiscountHintForShip(carrier, {}, 'nova:earth');
         expect(tip?.active).toBeFalse();
         expect(tip?.material).toBe('Exotic Matter');
         expect(tip?.summary).toContain('0/2t');
 
-        const active = getHangarDiscountHintForShip(dart, { 'nova:earth': { 'Exotic Matter': 3 } }, 'nova:earth');
+        const active = getHangarDiscountHintForShip(carrier, { 'nova:earth': { 'Exotic Matter': 3 } }, 'nova:earth');
         expect(active?.active).toBeTrue();
         expect(active?.summary).toContain('max 2t used');
-        expect(active?.savedCredits).toBe(70_000);
+        expect(active?.savedCredits).toBe(1_050_000);
+
+        const dartLicense = { id: 'conquest:vellos_dart_license', name: 'Vell-os T3 Attunement (Dart)', price: 450_000 };
+        const licenseTip = getHangarDiscountHintForOutfit(dartLicense, { 'nova:earth': { 'Exotic Matter': 2 } }, 'nova:earth');
+        expect(licenseTip?.active).toBeTrue();
+        expect(licenseTip?.material).toBe('Exotic Matter');
+        expect(licenseTip?.discountPercent).toBe(35);
 
         const thruster = {
             id: 'conquest:hyperthrusters',

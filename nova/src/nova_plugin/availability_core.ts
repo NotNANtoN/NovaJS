@@ -391,7 +391,6 @@ const CONQUEST_SOL_EXCLUSIVE_OUTFITS = new Set<number>([
     142, 143, 144,                // Raven Rocket Pod, Rocket, Rocket Turret
     145, 146,                     // Stellar Grenade Launcher & Grenade
     157, 158, 159, 160,           // Viper Bay & Anaconda Bay
-    165, 166,                     // Thunderhead Bay
     175, 176,                     // EMP Torpedo Tube & Torpedo
     235,                          // Matter/Antimatter Reactor
 ]);
@@ -399,6 +398,7 @@ const CONQUEST_SOL_EXCLUSIVE_OUTFITS = new Set<number>([
 const CONQUEST_AURORA_EXCLUSIVE_OUTFITS = new Set<number>([
     149, 150, 216,                // Fusion Pulse Cannon, Turret & Battery
     161, 162, 163, 164,           // Firebird Bay & Phoenix Bay
+    165, 166,                     // Thunderhead Bay
     169, 170, 215,                // Hail Chaingun, Ammo, Storm Chaingun
     171, 172, 173, 174,           // 100mm / 150mm / 200mm Railguns
     181,                          // Matrix Steel

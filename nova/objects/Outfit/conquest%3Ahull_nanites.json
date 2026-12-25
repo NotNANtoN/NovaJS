@@ -13,7 +13,7 @@
   },
   "pict": "conquest:hull_nanites",
   "price": 40000,
-  "desc": "Bonds self-healing ablative tritanium plates and active repair nanites to your hull. Adds +220 armor integrity and +8 continuous in-flight armor regeneration per unit (max 2).",
+  "desc": "Bolts laminated Titanium-Matrix composite plating onto your hull paired with autonomous hull-welding repair micro-droids. Adds +220 armor integrity and +8 continuous in-flight armor regeneration per unit (max 2).",
   "displayWeight": 90,
   "flags": 0,
   "max": 2,
