@@ -1,3 +1,4 @@
+import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { UUID } from 'nova_ecs/arg_types';
 import { Optional } from 'nova_ecs/optional';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
@@ -6,6 +7,7 @@ import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import * as PIXI from 'pixi.js';
+import type { GameData } from '../client/gamedata/GameData';
 import { AsteroidComponent } from '../nova_plugin/asteroid_plugin';
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
 import {
@@ -30,6 +32,7 @@ import { EcsControlEvent } from '../nova_plugin/controls_plugin';
 import { DisabledComponent, PlayerDeathComponent } from '../nova_plugin/death_plugin';
 import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
 import { HiredEscortComponent } from '../nova_plugin/escort_plugin';
+import { GameDataResource } from '../nova_plugin/game_data_resource';
 import { getMegaHubSpec } from '../nova_plugin/mega_system_hubs';
 import {
     ALIEN_GUARDIAN_GOVT,
@@ -58,6 +61,9 @@ import { ShipComponent, ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { targetableStellars } from '../nova_plugin/stellar_visibility';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { TargetComponent } from '../nova_plugin/target_component';
+import { Button } from '../spaceport/button';
+import { MAP_WELL, mapWellOrigin, STARMAP_LAYOUT } from '../spaceport/starmap_layout';
+import { domModalManager } from '../ui/dom_modal_manager';
 import { AnimationGraphicComponent } from './animation_graphic_plugin';
 import { createGraphicHandle, ManagedGraphic } from './managed_graphic';
 import { MEGA_STAR_ASSET_URL } from './mega_system_display_plugin';
@@ -72,9 +78,84 @@ import { isRadarTargetBlinkOn } from './status_bar_content';
 
 /** World radius shown from the central star out to the edge of the Mega-System overview map. */
 export const MEGA_MAP_WORLD_RADIUS = 5_850;
-const HEADER_HEIGHT = 38;
-const FOOTER_HEIGHT = 34;
+/** Retail EV Nova PICT 8509 (601x513) map frame. */
+export const MEGA_MAP_BACKGROUND = 'nova:8509';
+/** Maximum display scale factor for PICT 8509 on large screens. */
+export const MEGA_MAP_MAX_SCALE = 1.35;
+/** Native map well dimensions inside PICT 8509 (462x425). */
+export const MEGA_MAP_WELL_SIZE = MAP_WELL.size;
+
 const REDRAW_INTERVAL_MS = 66;
+const WELL_WIDTH = MAP_WELL.size.x;
+const WELL_HEIGHT = MAP_WELL.size.y;
+const WELL_CENTER_X = WELL_WIDTH * 0.5;
+const WELL_CENTER_Y = WELL_HEIGHT * 0.5;
+const WELL_RADIUS_PX = Math.min(WELL_WIDTH, WELL_HEIGHT) * 0.46;
+const WELL_WORLD_SCALE = WELL_RADIUS_PX / MEGA_MAP_WORLD_RADIUS;
+
+const RIGHT_COLUMN_REGION = {
+    x: STARMAP_LAYOUT.rightColumn.x,
+    y: STARMAP_LAYOUT.rightColumn.y,
+    width: STARMAP_LAYOUT.rightColumn.width,
+    height: STARMAP_LAYOUT.doneButton.y - 8 - STARMAP_LAYOUT.rightColumn.y,
+} as const;
+
+const BOTTOM_LEFT_REGION = {
+    x: STARMAP_LAYOUT.bottomFacts.x,
+    y: STARMAP_LAYOUT.bottomFacts.y,
+    width: STARMAP_LAYOUT.bottomFacts.width,
+    height: STARMAP_LAYOUT.bottomFacts.height,
+} as const;
+
+const BOTTOM_RIGHT_REGION = {
+    x: STARMAP_LAYOUT.bottomFacts.x + STARMAP_LAYOUT.bottomFacts.width + 12,
+    y: STARMAP_LAYOUT.bottomFacts.y,
+    width: MAP_WELL.frame.x / 2 - (STARMAP_LAYOUT.bottomFacts.x + STARMAP_LAYOUT.bottomFacts.width + 12) - 12,
+    height: STARMAP_LAYOUT.bottomFacts.height,
+} as const;
+
+let nextMegaMapModalId = 1;
+
+function hasPixiPictSupport(gameData: GameDataInterface | GameData | undefined): gameData is GameData {
+    return Boolean(
+        gameData
+        && typeof (gameData as Partial<GameData>).spriteFromPict === 'function'
+        && typeof (gameData as Partial<GameData>).textureFromPict === 'function'
+        && typeof (gameData as Partial<GameData>).textureFromPictAsync === 'function',
+    );
+}
+
+function measureTextHeight(node: PIXI.Text, wrapWidth: number, lineHeight: number): number {
+    if (typeof document !== 'undefined') {
+        const measured = node.height;
+        if (Number.isFinite(measured) && measured > 0) {
+            return measured;
+        }
+    }
+    const charsPerLine = Math.max(8, Math.floor(wrapWidth / 5.6));
+    const paragraphs = (node.text || '').split('\n');
+    let lines = 0;
+    for (const para of paragraphs) {
+        lines += Math.max(1, Math.ceil(para.length / charsPerLine));
+    }
+    return Math.max(1, lines) * lineHeight;
+}
+
+/** Projects a Sol world position into PICT 8509's 462x425 map-well local pixel space. */
+export function projectWorldToMegaMapWell(pos: { x: number; y: number }): { x: number; y: number } {
+    return {
+        x: WELL_CENTER_X + pos.x * WELL_WORLD_SCALE,
+        y: WELL_CENTER_Y + pos.y * WELL_WORLD_SCALE,
+    };
+}
+
+/** Converts a PICT 8509 map-well local pixel coordinate back into Sol world coordinates. */
+export function unprojectMegaMapWellToWorld(localPos: { x: number; y: number }): { x: number; y: number } {
+    return {
+        x: Math.round((localPos.x - WELL_CENTER_X) / WELL_WORLD_SCALE),
+        y: Math.round((localPos.y - WELL_CENTER_Y) / WELL_WORLD_SCALE),
+    };
+}
 
 export interface MegaMapPlanetEntry {
     readonly uuid: string;
@@ -234,16 +315,65 @@ export interface MegaMapHitTarget {
     readonly hitRadius: number;
 }
 
+export interface MegaMapLayout {
+    readonly x: number;
+    readonly y: number;
+    readonly width: number;
+    readonly height: number;
+    readonly scale: number;
+    readonly centerX: number;
+    readonly centerY: number;
+    readonly wellOrigin: { readonly x: number; readonly y: number };
+    readonly wellSize: { readonly x: number; readonly y: number };
+}
+
+export interface MegaMapRenderParams {
+    screenSize: { x: number; y: number };
+    statusBarWidth: number;
+    playerPos: { x: number; y: number };
+    playerRotation: number;
+    sensor: MegaMapSensorCapability;
+    targetUuid?: string;
+    navTargetUuid?: string;
+    planets: readonly MegaMapPlanetEntry[];
+    ships: readonly MegaMapShipEntry[];
+    comets?: readonly MegaMapCometEntry[];
+    marketPorts?: readonly MarketPortSnapshot[];
+    playerHangar?: PlanetHangar;
+    now: number;
+}
+
 export function computeMegaMapLayout(
     screenSize: { x: number; y: number },
     statusBarWidth = 0,
-): { x: number; y: number; width: number; height: number } {
+): MegaMapLayout {
     const playableW = Math.max(320, screenSize.x - Math.max(0, statusBarWidth));
-    const width = Math.max(360, Math.min(760, Math.floor(playableW - 36)));
-    const height = Math.max(360, Math.min(680, Math.floor(screenSize.y - 36)));
+    const availW = Math.max(300, playableW - 24);
+    const availH = Math.max(260, screenSize.y - 24);
+    const scale = Math.max(
+        0.5,
+        Math.min(
+            MEGA_MAP_MAX_SCALE,
+            availW / MAP_WELL.frame.x,
+            availH / MAP_WELL.frame.y,
+        ),
+    );
+    const width = Math.round(MAP_WELL.frame.x * scale);
+    const height = Math.round(MAP_WELL.frame.y * scale);
     const x = Math.max(8, Math.floor((playableW - width) / 2));
     const y = Math.max(8, Math.floor((screenSize.y - height) / 2));
-    return { x, y, width, height };
+    const wellOrigin = mapWellOrigin(MAP_WELL);
+    return {
+        x,
+        y,
+        width,
+        height,
+        scale,
+        centerX: x + width / 2,
+        centerY: y + height / 2,
+        wellOrigin,
+        wellSize: MAP_WELL.size,
+    };
 }
 
 /**
@@ -273,33 +403,42 @@ export function filterMegaMapShipsBySensors<T extends { pos: { x: number; y: num
 }
 
 export class MegaSystemMap {
+    readonly modalId = `nova-mega-map-${nextMegaMapModalId++}`;
     readonly container = new PIXI.Container();
     readonly managed: ManagedGraphic = createGraphicHandle(this.container);
     onSelectPlanet?: (uuid: string, name: string) => void;
     onSelectShip?: (uuid: string, name: string) => void;
 
     private readonly backdrop = new PIXI.Graphics();
-    private readonly frameGraphics = new PIXI.Graphics();
+    private readonly frameContainer = new PIXI.Container();
+    private readonly fallbackFrame = new PIXI.Graphics();
+    private readonly frameSprite = new PIXI.Sprite(PIXI.Texture.EMPTY);
     private readonly viewportContainer = new PIXI.Container();
+    private readonly wellBg = new PIXI.Graphics();
     private readonly viewportMask = new PIXI.Graphics();
     private readonly gridGraphics = new PIXI.Graphics();
     private readonly iconLayer = new PIXI.Container();
     private readonly overlayGraphics = new PIXI.Graphics();
     private readonly labelLayer = new PIXI.Container();
-
-    private readonly titleText: PIXI.Text;
-    private readonly sensorBadgeText: PIXI.Text;
-    private readonly closeText: PIXI.Text;
-    private readonly footerLeftText: PIXI.Text;
-    private readonly footerRightText: PIXI.Text;
     private readonly perimeterLabel: PIXI.Text;
-    private readonly inspectorContainer = new PIXI.Container();
-    private readonly inspectorBg = new PIXI.Graphics();
-    private readonly inspectorTitleText: PIXI.Text;
-    private readonly inspectorCloseText: PIXI.Text;
-    private readonly inspectorRoleText: PIXI.Text;
-    private readonly inspectorDistText: PIXI.Text;
-    private readonly inspectorLines: PIXI.Text[] = [];
+
+    private readonly rightColumnContainer = new PIXI.Container();
+    private readonly rightColumnMask = new PIXI.Graphics();
+    private readonly rightHeadingText: PIXI.Text;
+    private readonly rightRoleText: PIXI.Text;
+    private readonly rightDistText: PIXI.Text;
+    private readonly rightDivider = new PIXI.Graphics();
+    private readonly rightLines: PIXI.Text[] = [];
+
+    private readonly bottomLeftMask = new PIXI.Graphics();
+    private readonly bottomLeftText: PIXI.Text;
+    private readonly bottomRightMask = new PIXI.Graphics();
+    private readonly bottomRightText: PIXI.Text;
+
+    private readonly fallbackDoneContainer = new PIXI.Container();
+    private doneButton?: Button;
+    private boundGameData?: GameData;
+    private frameLoadSeq = 0;
 
     private starSprite?: PIXI.Sprite;
     private starLoadStarted = false;
@@ -307,12 +446,13 @@ export class MegaSystemMap {
     private labelsPool: PIXI.Text[] = [];
     private hitTargets: MegaMapHitTarget[] = [];
     private selectedPlanetUuid?: string;
-    private layout = { x: 0, y: 0, width: 640, height: 600 };
+    private hoverWorldPos?: { x: number; y: number };
+    private lastRenderParams?: MegaMapRenderParams;
+    private layout: MegaMapLayout = computeMegaMapLayout({ x: 1024, y: 768 }, 0);
     private lastStatusNotice = '';
     private lastStatusNoticeUntil = 0;
-    private keydownHandler?: (event: KeyboardEvent) => void;
 
-    constructor() {
+    constructor(gameData?: GameDataInterface | GameData) {
         this.container.zIndex = STAGE_Z.MODALS;
         this.container.visible = false;
         this.container.label = 'MegaSystemMap';
@@ -322,154 +462,66 @@ export class MegaSystemMap {
             this.hide();
         });
 
-        this.frameGraphics.eventMode = 'static';
-        this.frameGraphics.on('pointerdown', (event: PIXI.FederatedPointerEvent) => {
+        // Retail PICT 8509 (601x513) centered container, scaled cleanly per viewport
+        this.frameContainer.label = 'MegaMapFrame';
+        this.drawFallbackFrame();
+        this.fallbackFrame.eventMode = 'static';
+        this.fallbackFrame.on('pointerdown', (event: PIXI.FederatedPointerEvent) => {
+            event.stopPropagation();
+        });
+
+        this.frameSprite.anchor.set(0.5);
+        this.frameSprite.visible = false;
+        this.frameSprite.eventMode = 'static';
+        this.frameSprite.on('pointerdown', (event: PIXI.FederatedPointerEvent) => {
+            event.stopPropagation();
+        });
+
+        // Masked orbital map strictly inside PICT 8509's 462x425 pure #000000 MAP_WELL
+        const wellOrigin = mapWellOrigin(MAP_WELL);
+        this.viewportContainer.label = 'MegaMapWell';
+        this.viewportContainer.position.set(wellOrigin.x, wellOrigin.y);
+        this.viewportContainer.eventMode = 'static';
+        this.viewportContainer.hitArea = new PIXI.Rectangle(0, 0, WELL_WIDTH, WELL_HEIGHT);
+        this.viewportContainer.on('pointerdown', (event: PIXI.FederatedPointerEvent) => {
             event.stopPropagation();
             const local = event.getLocalPosition(this.viewportContainer);
             this.handleMapClick(local.x, local.y);
         });
-
-        this.titleText = new PIXI.Text({
-            text: 'SOL MEGA-SYSTEM — TACTICAL OVERVIEW',
-            style: {
-                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                fontSize: 12,
-                fontWeight: 'bold',
-                fill: 0xffffff,
-            },
+        this.viewportContainer.on('pointermove', (event: PIXI.FederatedPointerEvent) => {
+            const local = event.getLocalPosition(this.viewportContainer);
+            if (local.x >= 0 && local.x <= WELL_WIDTH && local.y >= 0 && local.y <= WELL_HEIGHT) {
+                this.hoverWorldPos = unprojectMegaMapWellToWorld({ x: local.x, y: local.y });
+                this.updateBottomRightReadout();
+            } else if (this.hoverWorldPos) {
+                this.hoverWorldPos = undefined;
+                this.updateBottomRightReadout();
+            }
         });
-        this.titleText.anchor.set(0, 0.5);
-
-        this.sensorBadgeText = new PIXI.Text({
-            text: '',
-            style: {
-                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                fontSize: 10,
-                fontWeight: 'bold',
-                fill: 0xb8b8b8,
-            },
-        });
-        this.sensorBadgeText.anchor.set(1, 0.5);
-
-        this.closeText = new PIXI.Text({
-            text: 'CLOSE (M)',
-            style: {
-                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                fontSize: 10,
-                fontWeight: 'bold',
-                fill: 0xc8ccd2,
-            },
-        });
-        this.closeText.anchor.set(1, 0.5);
-        this.closeText.eventMode = 'static';
-        this.closeText.cursor = 'pointer';
-        this.closeText.on('pointerdown', (event: PIXI.FederatedPointerEvent) => {
-            event.stopPropagation();
-            this.hide();
+        this.viewportContainer.on('pointerout', () => {
+            if (this.hoverWorldPos) {
+                this.hoverWorldPos = undefined;
+                this.updateBottomRightReadout();
+            }
         });
 
-        this.footerLeftText = new PIXI.Text({
-            text: '',
-            style: {
-                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                fontSize: 9.5,
-                fill: 0xb8b8b8,
-            },
-        });
-        this.footerLeftText.anchor.set(0, 0.5);
-
-        this.footerRightText = new PIXI.Text({
-            text: '',
-            style: {
-                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                fontSize: 9.5,
-                fill: 0x9a9a9a,
-            },
-        });
-        this.footerRightText.anchor.set(1, 0.5);
+        this.wellBg.rect(0, 0, WELL_WIDTH, WELL_HEIGHT).fill(0x000000);
+        this.viewportMask.rect(0, 0, WELL_WIDTH, WELL_HEIGHT).fill(0xffffff);
 
         this.perimeterLabel = new PIXI.Text({
             text: 'OUTER PERIMETER (4,600u) — ALIEN SPACE',
             style: {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                fontSize: 8.5,
+                fontSize: 8,
                 fontWeight: 'bold',
                 fill: 0xb8a678,
-                stroke: { color: 0x050507, width: 2 },
+                stroke: { color: 0x000000, width: 2 },
             },
         });
         this.perimeterLabel.anchor.set(0.5, 1);
 
-        // Compact corner Inspector Card (hidden until a planet/station is clicked)
-        this.inspectorContainer.visible = false;
-        this.inspectorContainer.eventMode = 'static';
-        this.inspectorContainer.on('pointerdown', (event: PIXI.FederatedPointerEvent) => {
-            event.stopPropagation();
-        });
-        this.inspectorTitleText = new PIXI.Text({
-            text: '',
-            style: {
-                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                fontSize: 11.5,
-                fontWeight: 'bold',
-                fill: 0xffffff,
-            },
-        });
-        this.inspectorCloseText = new PIXI.Text({
-            text: 'X',
-            style: {
-                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                fontSize: 10.5,
-                fontWeight: 'bold',
-                fill: 0x9a9a9a,
-            },
-        });
-        this.inspectorCloseText.anchor.set(1, 0);
-        this.inspectorCloseText.eventMode = 'static';
-        this.inspectorCloseText.cursor = 'pointer';
-        this.inspectorCloseText.on('pointerdown', (event: PIXI.FederatedPointerEvent) => {
-            event.stopPropagation();
-            this.clearSelection();
-        });
-        this.inspectorRoleText = new PIXI.Text({
-            text: '',
-            style: {
-                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                fontSize: 8.5,
-                fontWeight: 'bold',
-                fill: 0xc8ccd2,
-            },
-        });
-        this.inspectorDistText = new PIXI.Text({
-            text: '',
-            style: {
-                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                fontSize: 8.5,
-                fill: 0x9a9a9a,
-            },
-        });
-        this.inspectorContainer.addChild(
-            this.inspectorBg,
-            this.inspectorTitleText,
-            this.inspectorCloseText,
-            this.inspectorRoleText,
-            this.inspectorDistText,
-        );
-        for (let i = 0; i < 6; i++) {
-            const line = new PIXI.Text({
-                text: '',
-                style: {
-                    fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                    fontSize: 9,
-                    fill: 0xe2e8f0,
-                },
-            });
-            line.visible = false;
-            this.inspectorLines.push(line);
-            this.inspectorContainer.addChild(line);
-        }
-
         this.viewportContainer.addChild(
+            this.wellBg,
             this.viewportMask,
             this.gridGraphics,
             this.iconLayer,
@@ -479,17 +531,289 @@ export class MegaSystemMap {
         );
         this.viewportContainer.mask = this.viewportMask;
 
-        this.container.addChild(
-            this.backdrop,
-            this.frameGraphics,
-            this.viewportContainer,
-            this.inspectorContainer,
-            this.titleText,
-            this.sensorBadgeText,
-            this.closeText,
-            this.footerLeftText,
-            this.footerRightText,
+        // Native right-hand CRT column inside PICT 8509 (above Done button)
+        this.rightColumnContainer.label = 'MegaMapRightColumn';
+        this.rightColumnMask
+            .rect(
+                RIGHT_COLUMN_REGION.x,
+                RIGHT_COLUMN_REGION.y,
+                RIGHT_COLUMN_REGION.width,
+                RIGHT_COLUMN_REGION.height,
+            )
+            .fill(0xffffff);
+        this.rightColumnContainer.mask = this.rightColumnMask;
+
+        this.rightHeadingText = new PIXI.Text({
+            text: 'SOL SYSTEM',
+            style: {
+                fontFamily: 'Geneva, Chicago, Arial, sans-serif',
+                fontSize: 11,
+                fontWeight: 'bold',
+                fill: 0xffffff,
+                align: 'left',
+                wordWrap: true,
+                wordWrapWidth: RIGHT_COLUMN_REGION.width,
+                lineHeight: 13,
+            },
+        });
+        this.rightRoleText = new PIXI.Text({
+            text: '',
+            style: {
+                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                fontSize: 8.5,
+                fontWeight: 'bold',
+                fill: 0xe8df7a,
+                align: 'left',
+                wordWrap: true,
+                wordWrapWidth: RIGHT_COLUMN_REGION.width,
+                lineHeight: 11,
+            },
+        });
+        this.rightDistText = new PIXI.Text({
+            text: '',
+            style: {
+                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                fontSize: 8.5,
+                fill: 0x9a9a9a,
+                align: 'left',
+                wordWrap: true,
+                wordWrapWidth: RIGHT_COLUMN_REGION.width,
+                lineHeight: 11,
+            },
+        });
+        this.rightColumnContainer.addChild(
+            this.rightHeadingText,
+            this.rightRoleText,
+            this.rightDistText,
+            this.rightDivider,
         );
+        for (let i = 0; i < 7; i++) {
+            const line = new PIXI.Text({
+                text: '',
+                style: {
+                    fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                    fontSize: 8.5,
+                    fill: 0xc8ccd2,
+                    align: 'left',
+                    wordWrap: true,
+                    wordWrapWidth: RIGHT_COLUMN_REGION.width,
+                    lineHeight: 11.5,
+                },
+            });
+            line.visible = false;
+            this.rightLines.push(line);
+            this.rightColumnContainer.addChild(line);
+        }
+
+        // Bottom strip inside PICT 8509 (system summary left, coordinates right)
+        this.bottomLeftMask
+            .rect(
+                BOTTOM_LEFT_REGION.x,
+                BOTTOM_LEFT_REGION.y,
+                BOTTOM_LEFT_REGION.width,
+                BOTTOM_LEFT_REGION.height,
+            )
+            .fill(0xffffff);
+        this.bottomLeftText = new PIXI.Text({
+            text: '',
+            style: {
+                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                fontSize: 9.5,
+                fill: 0xc8ccd2,
+                align: 'left',
+                wordWrap: true,
+                wordWrapWidth: BOTTOM_LEFT_REGION.width,
+                lineHeight: 14,
+            },
+        });
+        this.bottomLeftText.position.set(BOTTOM_LEFT_REGION.x, BOTTOM_LEFT_REGION.y);
+        this.bottomLeftText.mask = this.bottomLeftMask;
+
+        this.bottomRightMask
+            .rect(
+                BOTTOM_RIGHT_REGION.x,
+                BOTTOM_RIGHT_REGION.y,
+                BOTTOM_RIGHT_REGION.width,
+                BOTTOM_RIGHT_REGION.height,
+            )
+            .fill(0xffffff);
+        this.bottomRightText = new PIXI.Text({
+            text: '',
+            style: {
+                fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                fontSize: 9.5,
+                fill: 0x9a9a9a,
+                align: 'right',
+                wordWrap: true,
+                wordWrapWidth: BOTTOM_RIGHT_REGION.width,
+                lineHeight: 14,
+            },
+        });
+        this.bottomRightText.anchor.set(1, 0);
+        this.bottomRightText.position.set(
+            BOTTOM_RIGHT_REGION.x + BOTTOM_RIGHT_REGION.width,
+            BOTTOM_RIGHT_REGION.y,
+        );
+        this.bottomRightText.mask = this.bottomRightMask;
+
+        // Weathered-steel fallback Done button (replaced by retail PICT 7500-7508 Button when GameData binds)
+        this.buildFallbackDoneButton();
+
+        this.frameContainer.addChild(
+            this.fallbackFrame,
+            this.frameSprite,
+            this.viewportContainer,
+            this.rightColumnMask,
+            this.rightColumnContainer,
+            this.bottomLeftMask,
+            this.bottomLeftText,
+            this.bottomRightMask,
+            this.bottomRightText,
+            this.fallbackDoneContainer,
+        );
+
+        this.container.addChild(this.backdrop, this.frameContainer);
+
+        if (gameData) {
+            this.setGameData(gameData);
+        }
+    }
+
+    private drawFallbackFrame(): void {
+        const left = -MAP_WELL.frame.x / 2;
+        const top = -MAP_WELL.frame.y / 2;
+        const w = MAP_WELL.frame.x;
+        const h = MAP_WELL.frame.y;
+        const well = mapWellOrigin(MAP_WELL);
+
+        this.fallbackFrame.clear();
+        // Outer weathered-steel chassis matching PICT 8509 proportions
+        this.fallbackFrame
+            .rect(left, top, w, h)
+            .fill(0x282725)
+            .stroke({ width: 1, color: 0x5a5753 });
+        // Recessed bevel lines
+        this.fallbackFrame
+            .moveTo(left + 1, top + h - 1)
+            .lineTo(left + w - 1, top + h - 1)
+            .lineTo(left + w - 1, top + 1)
+            .stroke({ width: 1, color: 0x1a1918 });
+        // Pure #000000 map well
+        this.fallbackFrame
+            .rect(well.x - 1, well.y - 1, WELL_WIDTH + 2, WELL_HEIGHT + 2)
+            .fill(0x000000)
+            .stroke({ width: 1, color: 0x444850 });
+        // Pure #000000 right-hand CRT details well
+        this.fallbackFrame
+            .rect(
+                RIGHT_COLUMN_REGION.x - 5,
+                RIGHT_COLUMN_REGION.y - 5,
+                RIGHT_COLUMN_REGION.width + 10,
+                RIGHT_COLUMN_REGION.height + 10,
+            )
+            .fill(0x000000)
+            .stroke({ width: 1, color: 0x444850 });
+        // Pure #000000 bottom status strip
+        this.fallbackFrame
+            .rect(
+                BOTTOM_LEFT_REGION.x - 5,
+                BOTTOM_LEFT_REGION.y - 4,
+                w - 18,
+                BOTTOM_LEFT_REGION.height + 6,
+            )
+            .fill(0x000000)
+            .stroke({ width: 1, color: 0x444850 });
+    }
+
+    private buildFallbackDoneButton(): void {
+        const physicalWidth = STARMAP_LAYOUT.doneButton.width + 26;
+        const height = STARMAP_LAYOUT.doneButton.height;
+        this.fallbackDoneContainer.label = 'MegaMapDoneFallback';
+        this.fallbackDoneContainer.position.set(
+            STARMAP_LAYOUT.doneButton.x,
+            STARMAP_LAYOUT.doneButton.y,
+        );
+        this.fallbackDoneContainer.eventMode = 'static';
+        this.fallbackDoneContainer.cursor = 'pointer';
+        this.fallbackDoneContainer.hitArea = new PIXI.Rectangle(0, 0, physicalWidth, height);
+        this.fallbackDoneContainer.on('pointerdown', (event: PIXI.FederatedPointerEvent) => {
+            event.stopPropagation();
+            this.hide();
+        });
+
+        const bg = new PIXI.Graphics()
+            .rect(0, 0, physicalWidth, height)
+            .fill(0x571515)
+            .stroke({ width: 1, color: 0x8a3434 });
+        const label = new PIXI.Text({
+            text: 'Done',
+            style: {
+                fontFamily: 'Charcoal, Geneva, Arial, sans-serif',
+                fontSize: 12,
+                fill: 0xffffff,
+                align: 'center',
+            },
+        });
+        label.anchor.set(0.5);
+        label.position.set(physicalWidth / 2, height / 2);
+        this.fallbackDoneContainer.addChild(bg, label);
+    }
+
+    /**
+     * Binds retail GameData so the Sol Map renders inside authentic PICT 8509
+     * with a real retail Done Button (PICT 7500-7508). Safe to call repeatedly.
+     */
+    setGameData(gameData: GameDataInterface | GameData | undefined): void {
+        if (this.managed.disposed || !hasPixiPictSupport(gameData)) {
+            return;
+        }
+        if (this.boundGameData === gameData) {
+            return;
+        }
+        this.boundGameData = gameData;
+        const seq = ++this.frameLoadSeq;
+
+        // Apply cached PICT 8509 synchronously if available, otherwise load asynchronously.
+        const applyFrameTexture = (tex: PIXI.Texture | undefined) => {
+            if (this.managed.disposed || seq !== this.frameLoadSeq) return;
+            if (tex && tex !== PIXI.Texture.EMPTY && tex.width > 1 && tex.height > 1) {
+                this.frameSprite.texture = tex;
+                this.frameSprite.visible = true;
+                this.fallbackFrame.visible = false;
+            }
+        };
+        const cached = gameData.textureFromPict(MEGA_MAP_BACKGROUND);
+        if (cached && cached !== PIXI.Texture.EMPTY && cached.width > 1 && cached.height > 1) {
+            applyFrameTexture(cached);
+        } else {
+            void gameData.textureFromPictAsync(MEGA_MAP_BACKGROUND)
+                .then(applyFrameTexture)
+                .catch(() => {
+                    // Keep weathered-steel fallback frame if PICT 8509 is unavailable.
+                });
+        }
+
+        // Mount real retail EV Nova Done Button (PICT 7500-7508) at STARMAP_LAYOUT.doneButton.
+        if (!this.doneButton) {
+            const done = new Button(
+                gameData,
+                'Done',
+                STARMAP_LAYOUT.doneButton.width,
+                {
+                    x: STARMAP_LAYOUT.doneButton.x,
+                    y: STARMAP_LAYOUT.doneButton.y,
+                },
+            );
+            done.container.label = 'MegaMapDoneButton';
+            done.click.subscribe(() => this.hide());
+            this.doneButton = done;
+            this.frameContainer.addChild(done.container);
+            this.fallbackDoneContainer.visible = false;
+        }
+    }
+
+    getDoneButton(): Button | undefined {
+        return this.doneButton;
     }
 
     get visible(): boolean {
@@ -500,13 +824,19 @@ export class MegaSystemMap {
         if (this.container.visible) return;
         this.container.visible = true;
         this.ensureStarSprite();
-        this.attachEscapeListener();
+        domModalManager.open({
+            id: this.modalId,
+            blockFlightKeys: false,
+            trapFocus: false,
+            onEscape: () => this.hide(),
+        });
     }
 
     hide(): void {
         if (!this.container.visible) return;
         this.container.visible = false;
-        this.detachEscapeListener();
+        this.hoverWorldPos = undefined;
+        domModalManager.close(this.modalId);
     }
 
     toggle(): void {
@@ -521,46 +851,29 @@ export class MegaSystemMap {
     }
 
     dispose(): void {
-        this.detachEscapeListener();
+        domModalManager.close(this.modalId);
+        this.frameLoadSeq++;
         for (const sprite of this.planetSprites) {
             sprite.texture = PIXI.Texture.EMPTY;
         }
         this.planetSprites = [];
         this.starSprite = undefined;
+        this.doneButton = undefined;
+        this.boundGameData = undefined;
         this.hitTargets = [];
+        this.lastRenderParams = undefined;
         this.managed.dispose();
     }
 
     clearSelection(): void {
         this.selectedPlanetUuid = undefined;
-        this.inspectorContainer.visible = false;
+        if (this.lastRenderParams) {
+            this.renderRightColumn(this.lastRenderParams);
+        }
     }
 
     getSelectedPlanetUuid(): string | undefined {
         return this.selectedPlanetUuid;
-    }
-
-    private attachEscapeListener(): void {
-        if (this.keydownHandler || typeof window === 'undefined') return;
-        this.keydownHandler = (event: KeyboardEvent) => {
-            if (event.key === 'Escape' && this.visible) {
-                event.preventDefault();
-                event.stopPropagation();
-                if (this.selectedPlanetUuid) {
-                    this.clearSelection();
-                } else {
-                    this.hide();
-                }
-            }
-        };
-        window.addEventListener('keydown', this.keydownHandler, true);
-    }
-
-    private detachEscapeListener(): void {
-        if (this.keydownHandler && typeof window !== 'undefined') {
-            window.removeEventListener('keydown', this.keydownHandler, true);
-            this.keydownHandler = undefined;
-        }
     }
 
     private ensureStarSprite(): void {
@@ -605,9 +918,9 @@ export class MegaSystemMap {
             text: '',
             style: {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                fontSize: 9.5,
-                fill: 0xe2e8f0,
-                stroke: { color: 0x030712, width: 2.5 },
+                fontSize: 9,
+                fill: 0xffffff,
+                stroke: { color: 0x000000, width: 2.5 },
                 align: 'center',
             },
         });
@@ -616,6 +929,27 @@ export class MegaSystemMap {
         this.labelLayer.addChild(label);
         this.labelsPool.push(label);
         return label;
+    }
+
+    private getRightLine(index: number): PIXI.Text {
+        while (this.rightLines.length <= index) {
+            const extraLine = new PIXI.Text({
+                text: '',
+                style: {
+                    fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                    fontSize: 8.5,
+                    fill: 0xc8ccd2,
+                    align: 'left',
+                    wordWrap: true,
+                    wordWrapWidth: RIGHT_COLUMN_REGION.width,
+                    lineHeight: 11.5,
+                },
+            });
+            extraLine.visible = false;
+            this.rightLines.push(extraLine);
+            this.rightColumnContainer.addChild(extraLine);
+        }
+        return this.rightLines[index]!;
     }
 
     handleMapClick(localX: number, localY: number, now = Date.now()): MegaMapHitTarget | undefined {
@@ -640,6 +974,9 @@ export class MegaSystemMap {
             this.onSelectPlanet?.(best.uuid, best.name);
             this.lastStatusNotice = `Nav locked: ${best.name}`;
             this.lastStatusNoticeUntil = now + 3_000;
+            if (this.lastRenderParams) {
+                this.renderRightColumn(this.lastRenderParams);
+            }
         } else {
             this.onSelectShip?.(best.uuid, best.name);
             this.lastStatusNotice = `Target locked: ${best.name}`;
@@ -648,21 +985,170 @@ export class MegaSystemMap {
         return best;
     }
 
-    renderState(params: {
-        screenSize: { x: number; y: number };
-        statusBarWidth: number;
-        playerPos: { x: number; y: number };
-        playerRotation: number;
-        sensor: MegaMapSensorCapability;
-        targetUuid?: string;
-        navTargetUuid?: string;
-        planets: readonly MegaMapPlanetEntry[];
-        ships: readonly MegaMapShipEntry[];
-        comets?: readonly MegaMapCometEntry[];
-        marketPorts?: readonly MarketPortSnapshot[];
-        playerHangar?: PlanetHangar;
-        now: number;
-    }): void {
+    private renderRightColumn(params: MegaMapRenderParams): void {
+        const {
+            playerPos,
+            sensor,
+            navTargetUuid,
+            planets,
+            marketPorts,
+            playerHangar,
+        } = params;
+        const x = RIGHT_COLUMN_REGION.x;
+        let y = RIGHT_COLUMN_REGION.y;
+        const wrapW = RIGHT_COLUMN_REGION.width;
+
+        const selectedPlanet = this.selectedPlanetUuid
+            ? planets.find(p => p.uuid === this.selectedPlanetUuid)
+            : undefined;
+
+        this.rightDivider.clear();
+        if (selectedPlanet) {
+            const summary = buildPlanetInspectorSummary({
+                planet: selectedPlanet,
+                playerPos,
+                marketPorts,
+                playerHangar,
+            });
+            const isNavLocked = selectedPlanet.uuid === navTargetUuid
+                || selectedPlanet.uuid === this.selectedPlanetUuid;
+            if (this.rightHeadingText.text !== summary.title) {
+                this.rightHeadingText.text = summary.title;
+            }
+            this.rightHeadingText.position.set(x, y);
+            y += measureTextHeight(this.rightHeadingText, wrapW, 13) + 3;
+
+            if (this.rightRoleText.text !== summary.roleLabel) {
+                this.rightRoleText.text = summary.roleLabel;
+            }
+            if (this.rightRoleText.style.fill !== summary.roleColor) {
+                this.rightRoleText.style.fill = summary.roleColor;
+            }
+            this.rightRoleText.position.set(x, y);
+            this.rightRoleText.visible = true;
+            y += measureTextHeight(this.rightRoleText, wrapW, 11) + 3;
+
+            const distLine = isNavLocked
+                ? `${summary.distanceText} • NAV LOCKED`
+                : summary.distanceText;
+            if (this.rightDistText.text !== distLine) {
+                this.rightDistText.text = distLine;
+            }
+            this.rightDistText.style.fill = isNavLocked ? 0xe8df7a : 0x9a9a9a;
+            this.rightDistText.position.set(x, y);
+            this.rightDistText.visible = true;
+            y += measureTextHeight(this.rightDistText, wrapW, 11) + 5;
+
+            this.rightDivider
+                .moveTo(x, y)
+                .lineTo(x + wrapW, y)
+                .stroke({ width: 1, color: 0x444850, alpha: 0.9 });
+            y += 6;
+
+            for (let i = 0; i < summary.lines.length; i++) {
+                const entry = summary.lines[i]!;
+                const lineEl = this.getRightLine(i);
+                if (lineEl.text !== entry.text) lineEl.text = entry.text;
+                if (lineEl.style.fill !== entry.color) lineEl.style.fill = entry.color;
+                lineEl.position.set(x, y);
+                lineEl.visible = true;
+                y += measureTextHeight(lineEl, wrapW, 11.5) + 4;
+            }
+            for (let i = summary.lines.length; i < this.rightLines.length; i++) {
+                this.rightLines[i]!.visible = false;
+            }
+            return;
+        }
+
+        // Default Sol tactical overview inside PICT 8509's right-hand CRT column
+        if (this.rightHeadingText.text !== 'SOL SYSTEM') {
+            this.rightHeadingText.text = 'SOL SYSTEM';
+        }
+        this.rightHeadingText.position.set(x, y);
+        y += measureTextHeight(this.rightHeadingText, wrapW, 13) + 3;
+
+        const sensorLabel = sensor.fullSystem
+            ? (sensor.source === 'outfit' ? 'DEEP-SPACE SCANNER' : 'CAPITAL SENSORS')
+            : `LOCAL SENSORS (${Math.round(sensor.range)}u)`;
+        const sensorColor = sensor.fullSystem ? 0xe8df7a : 0x9a9a9a;
+        if (this.rightRoleText.text !== sensorLabel) {
+            this.rightRoleText.text = sensorLabel;
+        }
+        if (this.rightRoleText.style.fill !== sensorColor) {
+            this.rightRoleText.style.fill = sensorColor;
+        }
+        this.rightRoleText.position.set(x, y);
+        this.rightRoleText.visible = true;
+        y += measureTextHeight(this.rightRoleText, wrapW, 11) + 4;
+
+        const overviewSub = 'Click world to inspect & lock Nav. Click contact to target.';
+        if (this.rightDistText.text !== overviewSub) {
+            this.rightDistText.text = overviewSub;
+        }
+        this.rightDistText.style.fill = 0xb8b8b8;
+        this.rightDistText.position.set(x, y);
+        this.rightDistText.visible = true;
+        y += measureTextHeight(this.rightDistText, wrapW, 11) + 5;
+
+        this.rightDivider
+            .moveTo(x, y)
+            .lineTo(x + wrapW, y)
+            .stroke({ width: 1, color: 0x444850, alpha: 0.9 });
+        y += 6;
+
+        const overviewLines: Array<{ text: string; color: number }> = [
+            { text: 'MAP KEY', color: 0xffffff },
+            { text: '◆ Trade Station (+bonus)', color: 0xe8df7a },
+            { text: '○ Inhabited Port', color: 0xd4d4d8 },
+            { text: '□ Extraction Site', color: 0x9a9a9a },
+            { text: '▲ Alien Guardian', color: 0xd94848 },
+        ];
+        if (!sensor.fullSystem) {
+            overviewLines.push({
+                text: 'Install Deep-Space Scanner or T4+ hull for full tracking.',
+                color: 0x8c8c94,
+            });
+        }
+        for (let i = 0; i < overviewLines.length; i++) {
+            const entry = overviewLines[i]!;
+            const lineEl = this.getRightLine(i);
+            if (lineEl.text !== entry.text) lineEl.text = entry.text;
+            if (lineEl.style.fill !== entry.color) lineEl.style.fill = entry.color;
+            lineEl.position.set(x, y);
+            lineEl.visible = true;
+            y += measureTextHeight(lineEl, wrapW, 11.5) + 4;
+        }
+        for (let i = overviewLines.length; i < this.rightLines.length; i++) {
+            this.rightLines[i]!.visible = false;
+        }
+    }
+
+    private updateBottomRightReadout(): void {
+        if (this.hoverWorldPos) {
+            const { x, y } = this.hoverWorldPos;
+            const range = Math.round(Math.hypot(x, y));
+            const sx = x >= 0 ? `+${x.toLocaleString()}` : x.toLocaleString();
+            const sy = y >= 0 ? `+${y.toLocaleString()}` : y.toLocaleString();
+            const text = `Cursor: (${sx}, ${sy})\nSol range: ${range.toLocaleString()}u`;
+            if (this.bottomRightText.text !== text) this.bottomRightText.text = text;
+            return;
+        }
+        const playerPos = this.lastRenderParams?.playerPos;
+        if (playerPos) {
+            const px = Math.round(playerPos.x);
+            const py = Math.round(playerPos.y);
+            const sx = px >= 0 ? `+${px.toLocaleString()}` : px.toLocaleString();
+            const sy = py >= 0 ? `+${py.toLocaleString()}` : py.toLocaleString();
+            const text = `Ship: (${sx}, ${sy})\nPress M or Esc to close`;
+            if (this.bottomRightText.text !== text) this.bottomRightText.text = text;
+            return;
+        }
+        if (this.bottomRightText.text !== 'Press M or Esc to close') {
+            this.bottomRightText.text = 'Press M or Esc to close';
+        }
+    }
+
+    renderState(params: MegaMapRenderParams): void {
         const {
             screenSize,
             statusBarWidth,
@@ -674,72 +1160,31 @@ export class MegaSystemMap {
             planets,
             ships,
             comets = [],
-            marketPorts,
-            playerHangar,
             now,
         } = params;
+        this.lastRenderParams = params;
 
         const layout = computeMegaMapLayout(screenSize, statusBarWidth);
         this.layout = layout;
-        const mapW = layout.width - 12;
-        const mapH = layout.height - HEADER_HEIGHT - FOOTER_HEIGHT - 8;
-        const mapOriginX = layout.x + 6;
-        const mapOriginY = layout.y + HEADER_HEIGHT + 4;
-        const cx = mapW * 0.5;
-        const cy = mapH * 0.5;
-        const mapRadiusPx = Math.min(mapW, mapH) * 0.46;
-        const scale = mapRadiusPx / MEGA_MAP_WORLD_RADIUS;
 
         this.backdrop.clear();
         this.backdrop
-            .rect(0, 0, Math.max(1, screenSize.x - statusBarWidth), Math.max(1, screenSize.y))
-            .fill({ color: 0x02050c, alpha: 0.45 });
+            .rect(0, 0, Math.max(1, screenSize.x - Math.max(0, statusBarWidth)), Math.max(1, screenSize.y))
+            .fill({ color: 0x000000, alpha: 0.55 });
 
-        this.frameGraphics.clear();
-        this.frameGraphics
-            .rect(layout.x, layout.y, layout.width, layout.height)
-            .fill({ color: 0x060608, alpha: 0.95 })
-            .stroke({ width: 1, color: 0x4b525c, alpha: 0.95 });
-        // Header strip
-        this.frameGraphics
-            .rect(layout.x + 1, layout.y + 1, layout.width - 2, HEADER_HEIGHT - 1)
-            .fill({ color: 0x111317, alpha: 0.98 });
-        // Footer strip
-        this.frameGraphics
-            .rect(
-                layout.x + 1,
-                layout.y + layout.height - FOOTER_HEIGHT,
-                layout.width - 2,
-                FOOTER_HEIGHT - 1,
-            )
-            .fill({ color: 0x0d0f12, alpha: 0.98 });
+        this.frameContainer.position.set(layout.centerX, layout.centerY);
+        this.frameContainer.scale.set(layout.scale);
 
-        this.viewportContainer.position.set(mapOriginX, mapOriginY);
-        this.viewportMask.clear();
-        this.viewportMask.rect(0, 0, mapW, mapH).fill(0xffffff);
-
-        this.titleText.position.set(layout.x + 14, layout.y + HEADER_HEIGHT * 0.5);
-        this.closeText.position.set(layout.x + layout.width - 12, layout.y + HEADER_HEIGHT * 0.5);
-        this.sensorBadgeText.position.set(layout.x + layout.width - 102, layout.y + HEADER_HEIGHT * 0.5);
-
-        if (sensor.fullSystem) {
-            const badge = sensor.source === 'outfit'
-                ? 'DEEP-SPACE SCANNER'
-                : 'CAPITAL SENSORS';
-            if (this.sensorBadgeText.text !== badge) this.sensorBadgeText.text = badge;
-            if (this.sensorBadgeText.style.fill !== 0xe2e4e8) this.sensorBadgeText.style.fill = 0xe2e4e8;
-        } else {
-            const badge = `LOCAL SENSORS (${Math.round(sensor.range)}u)`;
-            if (this.sensorBadgeText.text !== badge) this.sensorBadgeText.text = badge;
-            if (this.sensorBadgeText.style.fill !== 0x9a9a9a) this.sensorBadgeText.style.fill = 0x9a9a9a;
-        }
+        const cx = WELL_CENTER_X;
+        const cy = WELL_CENTER_Y;
+        const scale = WELL_WORLD_SCALE;
 
         // Draw orbital reference rings, crosshairs, and outer perimeter ring
         this.gridGraphics.clear();
         for (const ringWorld of [1_500, 3_000]) {
             this.gridGraphics
                 .circle(cx, cy, ringWorld * scale)
-                .stroke({ width: 1, color: 0x252930, alpha: 0.6 });
+                .stroke({ width: 1, color: 0x252930, alpha: 0.65 });
         }
         const safePx = MEGA_SAFE_RADIUS * scale;
         const playerDist = Math.hypot(playerPos.x, playerPos.y);
@@ -747,18 +1192,18 @@ export class MegaSystemMap {
         const perimeterColor = outsideSafe ? 0xd94848 : 0x7c6a4a;
         this.gridGraphics
             .circle(cx, cy, safePx)
-            .stroke({ width: 1.3, color: perimeterColor, alpha: outsideSafe ? 0.92 : 0.72 });
+            .stroke({ width: 1.2, color: perimeterColor, alpha: outsideSafe ? 0.92 : 0.72 });
 
         this.gridGraphics
-            .moveTo(cx - mapRadiusPx, cy)
-            .lineTo(cx + mapRadiusPx, cy)
+            .moveTo(cx - WELL_RADIUS_PX, cy)
+            .lineTo(cx + WELL_RADIUS_PX, cy)
             .stroke({ width: 1, color: 0x1d2026, alpha: 0.55 });
         this.gridGraphics
-            .moveTo(cx, cy - mapRadiusPx)
-            .lineTo(cx, cy + mapRadiusPx)
+            .moveTo(cx, cy - WELL_RADIUS_PX)
+            .lineTo(cx, cy + WELL_RADIUS_PX)
             .stroke({ width: 1, color: 0x1d2026, alpha: 0.55 });
 
-        this.perimeterLabel.position.set(cx, Math.max(14, cy - safePx - 4));
+        this.perimeterLabel.position.set(cx, Math.max(12, cy - safePx - 3));
         if (this.perimeterLabel.style.fill !== perimeterColor) {
             this.perimeterLabel.style.fill = perimeterColor;
         }
@@ -766,17 +1211,17 @@ export class MegaSystemMap {
         this.overlayGraphics.clear();
         this.hitTargets = [];
 
-        // Soft central star glow + miniature blazing Sun sprite (no hard orange border!)
-        this.overlayGraphics.circle(cx, cy, 26).fill({ color: 0xff8c1a, alpha: 0.14 });
-        this.overlayGraphics.circle(cx, cy, 16).fill({ color: 0xffc857, alpha: 0.24 });
+        // Soft central star glow + miniature blazing Sun sprite
+        this.overlayGraphics.circle(cx, cy, 20).fill({ color: 0xff8c1a, alpha: 0.14 });
+        this.overlayGraphics.circle(cx, cy, 12).fill({ color: 0xffc857, alpha: 0.24 });
         if (this.starSprite) {
             this.starSprite.visible = true;
             this.starSprite.position.set(cx, cy);
             const maxDim = Math.max(1, this.starSprite.texture.width, this.starSprite.texture.height);
-            this.starSprite.scale.set(46 / maxDim);
+            this.starSprite.scale.set(36 / maxDim);
         } else {
-            this.overlayGraphics.circle(cx, cy, 13).fill({ color: 0xff981a, alpha: 0.92 });
-            this.overlayGraphics.circle(cx, cy, 7).fill({ color: 0xfff5c0, alpha: 1 });
+            this.overlayGraphics.circle(cx, cy, 10).fill({ color: 0xff981a, alpha: 0.92 });
+            this.overlayGraphics.circle(cx, cy, 5.5).fill({ color: 0xfff5c0, alpha: 1 });
         }
 
         const targetBlink = isRadarTargetBlinkOn(now);
@@ -801,10 +1246,10 @@ export class MegaSystemMap {
             const parentX = cx + parent.pos.x * scale;
             const parentY = cy + parent.pos.y * scale;
             const orbitR = Math.hypot(moon.pos.x - parent.pos.x, moon.pos.y - parent.pos.y) * scale;
-            if (orbitR >= 4 && orbitR <= 120) {
+            if (orbitR >= 3 && orbitR <= 100) {
                 this.gridGraphics
                     .circle(parentX, parentY, orbitR)
-                    .stroke({ width: 0.8, color: 0x3a4048, alpha: 0.5 });
+                    .stroke({ width: 0.75, color: 0x3a4048, alpha: 0.5 });
             }
         }
 
@@ -817,23 +1262,27 @@ export class MegaSystemMap {
             ...planets.filter(p => isMegaSolMoonId(p.planetId) || isMegaMoonName(p.name)),
         ];
 
-        // Planets, Moons, and Space Stations with proportionally scaled live miniature sprites
+        // Planets, Moons, and Space Stations with crisp shape-coded markers and clean names
         for (let i = 0; i < orderedPlanets.length; i++) {
             const planet = orderedPlanets[i]!;
             const px = cx + planet.pos.x * scale;
             const py = cy + planet.pos.y * scale;
             const isNav = planet.uuid === navTargetUuid || planet.uuid === targetUuid;
+            const isSelected = planet.uuid === this.selectedPlanetUuid;
             const isDwarf = isMegaDwarfPlanetId(planet.planetId);
             const isMoon = isMegaSolMoonId(planet.planetId) || isMegaMoonName(planet.name);
             const isMinorBody = isDwarf || isMoon;
+            const hubSpec = planet.isInhabited ? getMegaHubSpec(planet.planetId) : undefined;
             const accent = planet.isStation
-                ? 0xd4d4d8
-                : planet.isInhabited
-                    ? 0xa8b4c2
-                    : 0x808088;
+                ? 0xe8df7a
+                : hubSpec
+                    ? 0xe8df7a
+                    : planet.isInhabited
+                        ? 0xd4d4d8
+                        : 0x8c929a;
             const tex = planet.texture;
             const hasTex = Boolean(tex && tex !== PIXI.Texture.EMPTY && tex.width > 1 && tex.height > 1);
-            let iconRadius = isMinorBody ? 4.5 : (planet.isStation ? 6.5 : 8);
+            let iconRadius = isMinorBody ? 3.8 : (planet.isStation ? 5.5 : 6.8);
 
             if (hasTex && tex) {
                 const sprite = this.getPlanetSprite(spriteIdx++);
@@ -841,9 +1290,9 @@ export class MegaSystemMap {
                 const maxDim = Math.max(1, tex.width, tex.height);
                 const iconSize = computeMapPlanetIconSize(
                     maxDim,
-                    19,
-                    isMoon ? 5.5 : 7.5,
-                    28,
+                    15,
+                    isMoon ? 4.8 : 6.5,
+                    22,
                     planet.isStation,
                     isMinorBody,
                 );
@@ -852,35 +1301,58 @@ export class MegaSystemMap {
                 sprite.position.set(px, py);
                 sprite.visible = true;
 
-                if (isNav && targetBlink) {
-                    this.overlayGraphics.circle(px, py, iconRadius + 2.5).stroke({ width: 2.2, color: 0xffea00, alpha: 1 });
-                } else if (!isMinorBody || planet.isInhabited) {
-                    this.overlayGraphics.circle(px, py, iconRadius + 1.6).stroke({ width: 1.15, color: accent, alpha: 0.8 });
+                // Crisp shape-coded border around thumbnail:
+                // diamond for Trade Stations, circle for Inhabited Ports, square for Extraction Sites
+                if (planet.isStation) {
+                    const d = iconRadius + 2.5;
+                    this.overlayGraphics
+                        .poly([px, py - d, px + d, py, px, py + d, px - d, py])
+                        .stroke({ width: 1.25, color: accent, alpha: 0.9 });
+                } else if (planet.isInhabited) {
+                    this.overlayGraphics
+                        .circle(px, py, iconRadius + 1.6)
+                        .stroke({ width: 1.15, color: accent, alpha: 0.85 });
                 } else {
-                    this.overlayGraphics.circle(px, py, iconRadius + 1.1).stroke({ width: 0.8, color: accent, alpha: 0.45 });
+                    const s = iconRadius + 1.4;
+                    this.overlayGraphics
+                        .rect(px - s, py - s, s * 2, s * 2)
+                        .stroke({ width: 0.9, color: accent, alpha: isMinorBody ? 0.55 : 0.78 });
                 }
             } else {
+                // Distinct geometric shapes when planet texture is unavailable
+                const fill = isNav && targetBlink ? 0xffffff : accent;
                 if (planet.isStation) {
                     this.overlayGraphics
                         .poly([px, py - iconRadius, px + iconRadius, py, px, py + iconRadius, px - iconRadius, py])
-                        .fill({ color: isNav && targetBlink ? 0xffffff : accent, alpha: 0.95 });
-                } else {
+                        .fill({ color: fill, alpha: 0.95 });
+                } else if (planet.isInhabited) {
                     this.overlayGraphics
                         .circle(px, py, iconRadius)
-                        .fill({ color: isNav && targetBlink ? 0xffffff : accent, alpha: 0.95 });
-                }
-                if (isNav && targetBlink) {
-                    this.overlayGraphics.circle(px, py, iconRadius + 3.5).stroke({ width: 2, color: 0xffea00, alpha: 1 });
+                        .fill({ color: fill, alpha: 0.95 });
+                } else {
+                    const half = iconRadius * 0.85;
+                    this.overlayGraphics
+                        .rect(px - half, py - half, half * 2, half * 2)
+                        .fill({ color: fill, alpha: 0.9 });
                 }
             }
 
-            const tag = planet.isStation
-                ? ` (+${MEGA_STATION_BONUS_PERCENT}%)`
-                : (!planet.isInhabited && !isMinorBody ? ' [MINE]' : '');
-            const labelText = `${planet.name}${tag}`;
-            const estW = Math.max(26, labelText.length * 5.6);
-            const estH = 11;
-            const belowY = py + iconRadius + 3.5;
+            if (isNav && targetBlink) {
+                this.overlayGraphics
+                    .circle(px, py, iconRadius + 3.2)
+                    .stroke({ width: 1.8, color: 0xffff00, alpha: 1 });
+            } else if (isSelected) {
+                const r = iconRadius + 3.4;
+                this.overlayGraphics
+                    .rect(px - r, py - r, r * 2, r * 2)
+                    .stroke({ width: 1.1, color: 0xe8df7a, alpha: 0.95 });
+            }
+
+            // Clean planet name only (no [MINE] or (+25%) bracket clutter)
+            const labelText = planet.name;
+            const estW = Math.max(24, labelText.length * 5.2);
+            const estH = 10.5;
+            const belowY = py + iconRadius + 3;
             const aboveY = py - iconRadius - estH - 2.5;
             const overlaps = (lx: number, ly: number) => {
                 const x1 = lx - estW * 0.5;
@@ -897,17 +1369,19 @@ export class MegaSystemMap {
             };
             const belowBlocked = overlaps(px, belowY);
             const aboveBlocked = overlaps(px, aboveY);
-            const suppressMoonLabel = isMoon && !isNav && !planet.isInhabited && belowBlocked && aboveBlocked;
+            const suppressMoonLabel = isMoon && !isNav && !isSelected && !planet.isInhabited && belowBlocked && aboveBlocked;
             if (!suppressMoonLabel) {
                 const label = this.getLabel(labelIdx++);
                 if (label.text !== labelText) label.text = labelText;
                 const labelFill = isNav
                     ? 0xffff00
-                    : planet.isStation || planet.isInhabited
-                        ? 0xffffff
-                        : isMinorBody
-                            ? 0x9a9a9a
-                            : 0xc8ccd2;
+                    : isSelected
+                        ? 0xe8df7a
+                        : planet.isStation || planet.isInhabited
+                            ? 0xffffff
+                            : isMinorBody
+                                ? 0x9a9a9a
+                                : 0xc8ccd2;
                 if (label.style.fill !== labelFill) label.style.fill = labelFill;
                 const labelY = belowBlocked && !aboveBlocked ? aboveY : belowY;
                 placedLabelBoxes.push({
@@ -926,7 +1400,7 @@ export class MegaSystemMap {
                 name: planet.name,
                 x: px,
                 y: py,
-                hitRadius: Math.max(isMinorBody ? 14 : 18, iconRadius + 8),
+                hitRadius: Math.max(isMinorBody ? 13 : 16, iconRadius + 7),
             });
         }
         for (let i = spriteIdx; i < this.planetSprites.length; i++) {
@@ -950,26 +1424,26 @@ export class MegaSystemMap {
             const ship = visibleShips[i]!;
             const sx = cx + ship.pos.x * scale;
             const sy = cy + ship.pos.y * scale;
-            if (sx < 6 || sx > mapW - 6 || sy < 6 || sy > mapH - 6) continue;
+            if (sx < 5 || sx > WELL_WIDTH - 5 || sy < 5 || sy > WELL_HEIGHT - 5) continue;
 
             const isTarget = ship.uuid === targetUuid;
             if (ship.isAlienGuardian) {
                 this.overlayGraphics
-                    .poly([sx, sy - 6, sx + 5.5, sy + 4.5, sx - 5.5, sy + 4.5])
-                    .fill({ color: isTarget && targetBlink ? 0xffffff : 0xff3b3b, alpha: 0.96 });
+                    .poly([sx, sy - 5.5, sx + 5, sy + 4, sx - 5, sy + 4])
+                    .fill({ color: isTarget && targetBlink ? 0xffffff : 0xd94848, alpha: 0.96 });
             } else if (ship.isPlayer) {
                 this.overlayGraphics
-                    .poly([sx, sy - 5.5, sx + 5.5, sy, sx, sy + 5.5, sx - 5.5, sy])
+                    .poly([sx, sy - 5, sx + 5, sy, sx, sy + 5, sx - 5, sy])
                     .fill({ color: 0xffffff, alpha: 1 });
                 if (ship.label) {
                     const pLabel = this.getLabel(labelIdx++);
                     if (pLabel.text !== ship.label) pLabel.text = ship.label;
-                    if (pLabel.style.fill !== 0xe2e4e8) pLabel.style.fill = 0xe2e4e8;
-                    pLabel.position.set(sx, sy + 7);
+                    if (pLabel.style.fill !== 0xe6e8ec) pLabel.style.fill = 0xe6e8ec;
+                    pLabel.position.set(sx, sy + 6);
                     pLabel.visible = true;
                 }
             } else {
-                const radius = ship.tier >= 5 ? 4.4 : ship.tier >= 3 ? 3.4 : 2.5;
+                const radius = ship.tier >= 5 ? 4 : ship.tier >= 3 ? 3.2 : 2.3;
                 const fill = ship.isHostile
                     ? 0xe05252
                     : ship.isEscort
@@ -978,14 +1452,14 @@ export class MegaSystemMap {
                             ? 0xd4c4a0
                             : 0x9096a0;
                 this.overlayGraphics
-                    .circle(sx, sy, isTarget && targetBlink ? radius + 1.5 : radius)
+                    .circle(sx, sy, isTarget && targetBlink ? radius + 1.4 : radius)
                     .fill({ color: isTarget && targetBlink ? 0xffffff : fill, alpha: 0.92 });
             }
 
             if (isTarget && targetBlink) {
                 this.overlayGraphics
-                    .rect(sx - 7, sy - 7, 14, 14)
-                    .stroke({ width: 1.5, color: 0xffea00 });
+                    .rect(sx - 6.5, sy - 6.5, 13, 13)
+                    .stroke({ width: 1.4, color: 0xffff00 });
             }
 
             this.hitTargets.push({
@@ -994,11 +1468,30 @@ export class MegaSystemMap {
                 name: ship.label || (ship.isAlienGuardian ? 'Alien Guardian' : 'Contact'),
                 x: sx,
                 y: sy,
-                hitRadius: 12,
+                hitRadius: 11,
             });
         }
         for (let i = labelIdx; i < this.labelsPool.length; i++) {
             this.labelsPool[i]!.visible = false;
+        }
+
+        // Active icy comets (filtered by sensor suite) with crisp streaking silver tail ticks
+        const visibleComets = filterMegaMapShipsBySensors(playerPos, comets, sensor);
+        for (let i = 0; i < visibleComets.length; i++) {
+            const comet = visibleComets[i]!;
+            const kx = cx + comet.pos.x * scale;
+            const ky = cy + comet.pos.y * scale;
+            if (kx < 5 || kx > WELL_WIDTH - 5 || ky < 5 || ky > WELL_HEIGHT - 5) continue;
+            const spd = Math.hypot(comet.vel.x, comet.vel.y);
+            const bx = spd > 1 ? -comet.vel.x / spd : -1;
+            const by = spd > 1 ? -comet.vel.y / spd : 0;
+            this.overlayGraphics
+                .moveTo(kx, ky)
+                .lineTo(kx + bx * 12, ky + by * 12)
+                .stroke({ width: 1.4, color: 0xb8c4d0, alpha: 0.65 });
+            this.overlayGraphics
+                .circle(kx, ky, 2.3)
+                .fill({ color: 0xffffff, alpha: 0.95 });
         }
 
         // Player directional chevron on top
@@ -1008,127 +1501,39 @@ export class MegaSystemMap {
         const rightY = Math.sin(playerRotation);
         this.overlayGraphics
             .poly([
-                pScreenX + fwdX * 8,
-                pScreenY + fwdY * 8,
-                pScreenX - fwdX * 5 - rightX * 5,
-                pScreenY - fwdY * 5 - rightY * 5,
-                pScreenX - fwdX * 1.5,
-                pScreenY - fwdY * 1.5,
-                pScreenX - fwdX * 5 + rightX * 5,
-                pScreenY - fwdY * 5 + rightY * 5,
+                pScreenX + fwdX * 7,
+                pScreenY + fwdY * 7,
+                pScreenX - fwdX * 4.5 - rightX * 4.5,
+                pScreenY - fwdY * 4.5 - rightY * 4.5,
+                pScreenX - fwdX * 1.3,
+                pScreenY - fwdY * 1.3,
+                pScreenX - fwdX * 4.5 + rightX * 4.5,
+                pScreenY - fwdY * 4.5 + rightY * 4.5,
             ])
             .fill(0xffffff);
 
-        // Footer status & upgrade guidance
-        const distLabel = `Star dist: ${Math.round(playerDist).toLocaleString()}u  •  Contacts: ${visibleShips.length}`;
-        const leftText = now < this.lastStatusNoticeUntil && this.lastStatusNotice
-            ? `${this.lastStatusNotice}  •  ${distLabel}`
-            : distLabel;
-        if (this.footerLeftText.text !== leftText) this.footerLeftText.text = leftText;
-        this.footerLeftText.position.set(layout.x + 14, layout.y + layout.height - FOOTER_HEIGHT * 0.5);
+        // Native right-hand CRT column inspector / overview
+        this.renderRightColumn(params);
 
-        // Active icy comets (filtered by sensor suite) with crisp streaking cyan tail ticks
-        const visibleComets = filterMegaMapShipsBySensors(playerPos, comets, sensor);
-        for (let i = 0; i < visibleComets.length; i++) {
-            const comet = visibleComets[i]!;
-            const kx = cx + comet.pos.x * scale;
-            const ky = cy + comet.pos.y * scale;
-            if (kx < 6 || kx > mapW - 6 || ky < 6 || ky > mapH - 6) continue;
-            const spd = Math.hypot(comet.vel.x, comet.vel.y);
-            const bx = spd > 1 ? -comet.vel.x / spd : -1;
-            const by = spd > 1 ? -comet.vel.y / spd : 0;
-            this.overlayGraphics
-                .moveTo(kx, ky)
-                .lineTo(kx + bx * 14, ky + by * 14)
-                .stroke({ width: 1.5, color: 0xb8c4d0, alpha: 0.65 });
-            this.overlayGraphics
-                .circle(kx, ky, 2.6)
-                .fill({ color: 0xffffff, alpha: 0.95 });
+        // Native PICT 8509 bottom strip summary + cursor/ship coordinates
+        const distLabel = `Star dist: ${Math.round(playerDist).toLocaleString()}u • Contacts: ${visibleShips.length}`;
+        const line1 = now < this.lastStatusNoticeUntil && this.lastStatusNotice
+            ? `${this.lastStatusNotice} • ${distLabel}`
+            : `SOL MEGA-SYSTEM • ${distLabel}`;
+        const sensorSummary = sensor.fullSystem
+            ? (sensor.source === 'outfit' ? 'Deep-Space Scanner' : 'Capital Sensors')
+            : `Local Sensors (${Math.round(sensor.range)}u)`;
+        const line2 = outsideSafe
+            ? `${sensorSummary} • OUTER PERIMETER (ALIEN SPACE)`
+            : sensorSummary;
+        const bottomLeft = `${line1}\n${line2}`;
+        if (this.bottomLeftText.text !== bottomLeft) {
+            this.bottomLeftText.text = bottomLeft;
         }
-
-        // Compact Corner Inspector Card when a planet/station is selected
-        const selectedPlanet = this.selectedPlanetUuid
-            ? planets.find(p => p.uuid === this.selectedPlanetUuid)
-            : undefined;
-        if (selectedPlanet) {
-            const summary = buildPlanetInspectorSummary({
-                planet: selectedPlanet,
-                playerPos,
-                marketPorts,
-                playerHangar,
-            });
-            const cardW = Math.min(276, Math.max(220, Math.floor(layout.width * 0.39)));
-            const cardH = 54 + summary.lines.length * 14;
-            const cardX = layout.x + 14;
-            const cardY = layout.y + HEADER_HEIGHT + 12;
-
-            this.inspectorContainer.position.set(cardX, cardY);
-            this.inspectorBg.clear();
-            this.inspectorBg
-                .rect(0, 0, cardW, cardH)
-                .fill({ color: 0x08080a, alpha: 0.96 })
-                .stroke({ width: 1, color: 0x525864, alpha: 0.95 });
-
-            if (this.inspectorTitleText.text !== summary.title) {
-                this.inspectorTitleText.text = summary.title;
-            }
-            this.inspectorTitleText.position.set(10, 8);
-            this.inspectorCloseText.position.set(cardW - 8, 8);
-
-            if (this.inspectorRoleText.text !== summary.roleLabel) {
-                this.inspectorRoleText.text = summary.roleLabel;
-            }
-            if (this.inspectorRoleText.style.fill !== summary.roleColor) {
-                this.inspectorRoleText.style.fill = summary.roleColor;
-            }
-            this.inspectorRoleText.position.set(10, 24);
-
-            if (this.inspectorDistText.text !== summary.distanceText) {
-                this.inspectorDistText.text = summary.distanceText;
-            }
-            this.inspectorDistText.position.set(10, 36);
-
-            while (this.inspectorLines.length < summary.lines.length) {
-                const extraLine = new PIXI.Text({
-                    text: '',
-                    style: {
-                        fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                        fontSize: 9,
-                        fill: 0xe2e8f0,
-                    },
-                });
-                extraLine.visible = false;
-                this.inspectorLines.push(extraLine);
-                this.inspectorContainer.addChild(extraLine);
-            }
-            for (let i = 0; i < this.inspectorLines.length; i++) {
-                const lineEl = this.inspectorLines[i]!;
-                const entry = summary.lines[i];
-                if (!entry) {
-                    lineEl.visible = false;
-                    continue;
-                }
-                if (lineEl.text !== entry.text) lineEl.text = entry.text;
-                if (lineEl.style.fill !== entry.color) lineEl.style.fill = entry.color;
-                lineEl.position.set(10, 50 + i * 14);
-                lineEl.visible = true;
-            }
-            this.inspectorContainer.visible = true;
-        } else {
-            this.inspectorContainer.visible = false;
-        }
-
-        const rightText = sensor.fullSystem
-            ? 'Click world to inspect & lock Nav • Click ship to target'
-            : 'Buy Deep-Space Scanner (Upgrades → Systems) or T4+ ship for full map tracking';
-        if (this.footerRightText.text !== rightText) this.footerRightText.text = rightText;
-        this.footerRightText.position.set(
-            layout.x + layout.width - 14,
-            layout.y + layout.height - FOOTER_HEIGHT * 0.5,
-        );
+        this.updateBottomRightReadout();
     }
 
-    getLayout() {
+    getLayout(): MegaMapLayout {
         return this.layout;
     }
 }
@@ -1179,8 +1584,12 @@ export const MegaSystemMapControlSystem = new System({
         PlayerShipSelector,
         Optional(PlayerStateComponent),
         Optional(RealmModeResource),
+        Optional(GameDataResource),
     ] as const,
-    step(controlEvents, megaMap, _playerShip, playerState, realmMode) {
+    step(controlEvents, megaMap, _playerShip, playerState, realmMode, gameData) {
+        if (gameData) {
+            megaMap.setGameData(gameData);
+        }
         const inMega = isFfaMegaRealmMode(realmMode)
             || Boolean(playerState && isFfaMegaMode(playerState));
         if (!inMega) {
@@ -1215,6 +1624,7 @@ export const DrawMegaSystemMapSystem: System = new System({
         Optional(SystemIdResource),
         Optional(StatusBarResource),
         Optional(TimeResource),
+        Optional(GameDataResource),
         MegaMapShipsQuery,
         MegaMapPlanetsQuery,
         MegaMapCometsQuery,
@@ -1235,11 +1645,15 @@ export const DrawMegaSystemMapSystem: System = new System({
         systemId,
         statusBar,
         time,
+        gameData,
         ships,
         allPlanets,
         allAsteroids,
         worldStates,
     ) {
+        if (gameData) {
+            megaMap.setGameData(gameData);
+        }
         if (!megaMap.visible) {
             return;
         }

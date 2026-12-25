@@ -13,6 +13,7 @@ import {
 } from '../nova_plugin/conquest_cargo';
 import { isArenaMode } from '../nova_plugin/conquest_config';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
+import { isVellosHullId } from '../nova_plugin/fuel';
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
 import {
     classifyOutfitCategory,
@@ -394,6 +395,17 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
     }
 
     private async checkCanBuyOne(outfit: OutfitData, currentCount: number): Promise<BuyRejection | undefined> {
+        if (
+            this.playerState
+            && isArenaMode(this.playerState)
+            && isVellosHullId(this.shipData?.id ?? this.playerState.shipId)
+            && !outfit.id.startsWith('conquest:vellos_')
+        ) {
+            return {
+                feedback: 'Vell-os psychic projections cannot mount physical ship hardware.',
+                warn: `Vell-os hull ${this.shipData?.id ?? this.playerState.shipId} cannot mount physical outfit ${outfit.id}.`,
+            };
+        }
         if (outfit.max > 0 && currentCount >= outfit.max) {
             return {
                 feedback: `Already at maximum (${outfit.max}).`,

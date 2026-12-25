@@ -1,6 +1,15 @@
 import 'jasmine';
+import * as PIXI from 'pixi.js';
+import { EMPTY } from 'rxjs';
 import { MissionData, MissionOfferLocation } from 'novadatainterface/MissionData';
-import { MISSION_OFFER_FRAME, MissionOfferPrompt } from './mission_offer_dialog';
+import {
+    MISSION_OFFER_BUTTON_LAYOUT,
+    MISSION_OFFER_FRAME,
+    MissionOfferDialog,
+    MissionOfferPrompt,
+} from './mission_offer_dialog';
+
+const BUTTON_CAPS = 26;
 
 describe('MissionOfferDialog configuration', () => {
     const mockMission: MissionData = {
@@ -95,5 +104,34 @@ describe('MissionOfferDialog configuration', () => {
         expect(MISSION_OFFER_FRAME.height).toBe(414);
         expect(MISSION_OFFER_FRAME.topHeight + MISSION_OFFER_FRAME.middleHeight + MISSION_OFFER_FRAME.bottomHeight)
             .toBe(MISSION_OFFER_FRAME.height);
+    });
+
+    it('keeps Refuse and Accept retail buttons non-overlapping and strictly inside PICT 8523 bounds', () => {
+        const halfWidth = MISSION_OFFER_FRAME.width / 2; // 220.5
+        const refuse = MISSION_OFFER_BUTTON_LAYOUT.refuse;
+        const accept = MISSION_OFFER_BUTTON_LAYOUT.accept;
+        const refuseRight = refuse.x + refuse.width + BUTTON_CAPS;
+        const acceptRight = accept.x + accept.width + BUTTON_CAPS;
+
+        expect(refuseRight).toBeLessThan(accept.x);
+        expect(acceptRight).toBeLessThanOrEqual(halfWidth);
+
+        const fakeGameData = {
+            spriteFromPict: () => new PIXI.Sprite(PIXI.Texture.EMPTY),
+            textureFromPict: () => PIXI.Texture.EMPTY,
+            textureFromPictAsync: async () => PIXI.Texture.EMPTY,
+            data: { Sound: { get: async () => ({ play: () => undefined }) } },
+        };
+        const dialog = new MissionOfferDialog(fakeGameData as any, EMPTY);
+        const refuseBtn = dialog.getButton('refuse')!;
+        const acceptBtn = dialog.getButton('accept')!;
+        const refuseHit = refuseBtn.container.hitArea as PIXI.Rectangle;
+        const acceptHit = acceptBtn.container.hitArea as PIXI.Rectangle;
+
+        expect(refuseBtn.container.position.x + refuseHit.width)
+            .toBeLessThan(acceptBtn.container.position.x);
+        expect(acceptBtn.container.position.x + acceptHit.width)
+            .toBeLessThanOrEqual(halfWidth);
+        dialog.destroy();
     });
 });

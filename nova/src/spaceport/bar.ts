@@ -2,10 +2,12 @@ import { MissionOfferLocation } from 'novadatainterface/MissionData';
 import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
-import { isArenaMode } from '../nova_plugin/conquest_config';
+import { resourceId } from '../common/resource_id';
+import { isArenaMode, isFfaMegaMode } from '../nova_plugin/conquest_config';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { MAXIMUM_ESCORTS } from '../nova_plugin/escort_terms';
-import { PlayerStateComponent } from '../nova_plugin/player_state';
+import { getMegaHubSpec } from '../nova_plugin/mega_system_hubs';
+import { PlayerState, PlayerStateComponent } from '../nova_plugin/player_state';
 import {
     BarChatSnapshotDto,
     fetchBarChatSnapshot,
@@ -15,13 +17,14 @@ import {
 import {
     BAR_STRING_LISTS,
     BarFlavorKind,
+    BarRumorContext,
     RetailStringLists,
     barButtonLabel,
     barFlavorText,
     barRumorText,
 } from './bar_content';
 import { resolveBarEscortCandidates } from './bar_escorts';
-import { BAR_LAYOUT, barButtonSlots } from './bar_layout';
+import { BAR_FRAME, BAR_LAYOUT, barButtonSlots } from './bar_layout';
 import { Button } from './button';
 import { GambleDialog } from './gamble_dialog';
 import { HireEscortDialog } from './hire_escort_dialog';
@@ -49,6 +52,38 @@ export function formatBarChatLines(snapshot: BarChatSnapshotDto | undefined, max
     return recent.map(m => `${m.pilotName}: ${m.text}`).join('\n');
 }
 
+export function buildBarRumorContext(params: {
+    planetId: string;
+    planetName?: string;
+    planetGovernment?: number;
+    governmentName?: string;
+    playerState?: Pick<PlayerState, 'gameMode' | 'credits' | 'kills' | 'missionBits' | 'legalRecords'>;
+}): BarRumorContext {
+    const { planetId, planetName, planetGovernment, governmentName, playerState } = params;
+    const megaHub = playerState && isFfaMegaMode(playerState)
+        ? getMegaHubSpec(planetId)
+        : undefined;
+    const governmentId = megaHub
+        ? megaHub.faction
+        : (planetGovernment !== undefined && planetGovernment >= 0
+            ? resourceId(planetGovernment)
+            : undefined);
+    const resolvedGovernmentName = megaHub ? megaHub.mapBadge : governmentName;
+    const legalStanding = planetGovernment !== undefined && planetGovernment >= 0
+        ? (playerState?.legalRecords?.[String(planetGovernment)]
+            ?? (governmentId ? playerState?.legalRecords?.[governmentId] : undefined))
+        : undefined;
+    return {
+        planetName: megaHub?.name ?? planetName ?? planetId,
+        governmentId,
+        governmentName: resolvedGovernmentName,
+        legalStanding,
+        credits: playerState?.credits,
+        combatRating: playerState?.kills,
+        missionBits: playerState?.missionBits,
+    };
+}
+
 export class Bar extends MissionBoard {
     private readonly currentPlanetId: string;
     private readonly hub = new PIXI.Container();
@@ -70,7 +105,7 @@ export class Bar extends MissionBoard {
         style: {
             fontFamily: 'Geneva, Chicago, Arial, sans-serif',
             fontSize: 10,
-            fill: 0xdbeafe,
+            fill: 0xe6e8ec,
             align: 'left',
             wordWrap: true,
             wordWrapWidth: BAR_LAYOUT.picture.width - 4,
@@ -90,6 +125,9 @@ export class Bar extends MissionBoard {
     private flavorIndex = 0;
     private retailStrings: RetailStringLists = {};
     private retailStringsPromise?: Promise<void>;
+    private planetName?: string;
+    private planetGovernment?: number;
+    private governmentName?: string;
     private chatActive = false;
     private barOpen = false;
     private chatSnapshot?: BarChatSnapshotDto;
@@ -372,17 +410,21 @@ export class Bar extends MissionBoard {
         form.setAttribute('data-nova-bar-chat', 'true');
         form.style.position = 'fixed';
         form.style.left = '50%';
-        form.style.top = 'calc(50% + 168px)';
+        form.style.top = `calc(50% + ${BAR_FRAME.height / 2 - 1}px)`;
         form.style.transform = 'translateX(-50%)';
         form.style.zIndex = '1200';
         form.style.display = 'flex';
-        form.style.gap = '6px';
-        form.style.padding = '6px 8px';
-        form.style.background = '#0b1220';
-        form.style.border = '1px solid #475569';
-        form.style.borderRadius = '4px';
-        form.style.boxShadow = '0 6px 18px rgba(0, 0, 0, 0.7)';
-        form.style.width = '300px';
+        form.style.alignItems = 'stretch';
+        form.style.gap = '4px';
+        form.style.padding = '5px 6px';
+        form.style.background = '#282725';
+        form.style.borderTop = '1px solid #5a5753';
+        form.style.borderLeft = '1px solid #5a5753';
+        form.style.borderRight = '1px solid #1a1918';
+        form.style.borderBottom = '2px solid #1a1918';
+        form.style.borderRadius = '0';
+        form.style.boxShadow = '0 3px 10px rgba(0, 0, 0, 0.75)';
+        form.style.width = `${BAR_FRAME.width}px`;
         form.style.boxSizing = 'border-box';
 
         const input = document.createElement('input');
@@ -390,25 +432,33 @@ export class Bar extends MissionBoard {
         input.maxLength = 200;
         input.placeholder = 'Chat with pilots in port... (Enter)';
         input.style.flex = '1';
-        input.style.background = '#111827';
-        input.style.color = '#f8fafc';
-        input.style.border = '1px solid #334155';
-        input.style.borderRadius = '3px';
-        input.style.padding = '4px 6px';
-        input.style.fontFamily = 'Geneva, Arial, sans-serif';
-        input.style.fontSize = '12px';
+        input.style.minWidth = '0';
+        input.style.background = '#000000';
+        input.style.color = '#ffffff';
+        input.style.borderTop = '1px solid #1a1918';
+        input.style.borderLeft = '1px solid #1a1918';
+        input.style.borderRight = '1px solid #5a5753';
+        input.style.borderBottom = '1px solid #5a5753';
+        input.style.borderRadius = '0';
+        input.style.padding = '3px 5px';
+        input.style.fontFamily = 'Geneva, Chicago, Arial, sans-serif';
+        input.style.fontSize = '11px';
         input.style.outline = 'none';
 
         const sendBtn = document.createElement('button');
         sendBtn.type = 'submit';
         sendBtn.textContent = 'Send';
-        sendBtn.style.background = '#1e3a5f';
-        sendBtn.style.color = '#e0f2fe';
-        sendBtn.style.border = '1px solid #525864';
-        sendBtn.style.borderRadius = '3px';
-        sendBtn.style.padding = '4px 10px';
-        sendBtn.style.fontFamily = 'Geneva, Arial, sans-serif';
-        sendBtn.style.fontSize = '12px';
+        sendBtn.style.background = 'linear-gradient(180deg, #7d2424 0%, #571515 55%, #3d0e0e 100%)';
+        sendBtn.style.color = '#ffffff';
+        sendBtn.style.borderTop = '1px solid #a84848';
+        sendBtn.style.borderLeft = '1px solid #8a3434';
+        sendBtn.style.borderRight = '1px solid #260909';
+        sendBtn.style.borderBottom = '1px solid #260909';
+        sendBtn.style.borderRadius = '0';
+        sendBtn.style.padding = '3px 10px';
+        sendBtn.style.fontFamily = 'Charcoal, Geneva, Arial, sans-serif';
+        sendBtn.style.fontSize = '11px';
+        sendBtn.style.fontWeight = 'bold';
         sendBtn.style.cursor = 'pointer';
 
         const stopKeyPropagation = (ev: KeyboardEvent) => {
@@ -517,8 +567,25 @@ export class Bar extends MissionBoard {
             return this.retailStringsPromise;
         }
         this.retailStringsPromise = (async () => {
+            const loadPlanetAndGovt = async () => {
+                try {
+                    const planet = await this.gameData.data.Planet?.get(this.currentPlanetId);
+                    if (planet) {
+                        this.planetName = planet.name;
+                        this.planetGovernment = planet.government;
+                        if (planet.government !== undefined && planet.government >= 0) {
+                            const govt = await this.gameData.data.Govt?.get(resourceId(planet.government))
+                                .catch(() => undefined);
+                            this.governmentName = govt?.name ?? govt?.mediumName;
+                        }
+                    }
+                } catch {
+                    // Planet metadata optional in synthetic unit tests
+                }
+            };
             const stringLists = this.gameData.data.StringList;
             if (!stringLists) {
+                await loadPlanetAndGovt();
                 return;
             }
             const load = async (id: number) => {
@@ -533,6 +600,7 @@ export class Bar extends MissionBoard {
                 load(BAR_STRING_LISTS.messages),
                 load(BAR_STRING_LISTS.commercials),
                 load(BAR_STRING_LISTS.news),
+                loadPlanetAndGovt(),
             ]);
             this.retailStrings = { buttons, messages, commercials, news };
         })();
@@ -620,13 +688,22 @@ export class Bar extends MissionBoard {
         this.loungeText.visible = Boolean(this.chatSnapshot && this.chatSnapshot.pilotsInPort.length > 0);
         this.loungeText.text = this.loungeText.visible ? `${header}\n${formatBarChatLines(this.chatSnapshot, 3)}` : '';
 
+        const cachedPlanet = this.gameData.data.Planet?.getCached?.(this.currentPlanetId);
+        const planetGov = this.planetGovernment ?? cachedPlanet?.government;
+        const cachedGovtName = this.governmentName
+            ?? (planetGov !== undefined && planetGov >= 0
+                ? this.gameData.data.Govt?.getCached?.(resourceId(planetGov))?.name
+                : undefined);
+        const rumorContext = buildBarRumorContext({
+            planetId: this.currentPlanetId,
+            planetName: this.planetName ?? cachedPlanet?.name,
+            planetGovernment: planetGov,
+            governmentName: cachedGovtName,
+            playerState,
+        });
+
         if (this.flavorKind === 'rumors' || this.flavorKind === 'leads') {
-            this.content.text = barRumorText({
-                planetName: this.currentPlanetId,
-                credits: playerState?.credits,
-                combatRating: playerState?.kills,
-                missionBits: playerState?.missionBits,
-            }, this.flavorIndex);
+            this.content.text = barRumorText(rumorContext, this.flavorIndex);
         } else {
             const text = barFlavorText(
                 this.retailStrings,
@@ -635,12 +712,7 @@ export class Bar extends MissionBoard {
             );
             this.content.text = (text && text.trim().length > 0)
                 ? text
-                : barRumorText({
-                    planetName: this.currentPlanetId,
-                    credits: playerState?.credits,
-                    combatRating: playerState?.kills,
-                    missionBits: playerState?.missionBits,
-                }, this.flavorIndex);
+                : barRumorText(rumorContext, this.flavorIndex);
         }
     }
 }

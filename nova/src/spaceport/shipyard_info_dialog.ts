@@ -132,7 +132,7 @@ export class ShipyardInfoDialog extends ClassicDialog<ShipData> {
                         const dividerLine = new PIXI.Graphics()
                             .moveTo(-290, STAT_BAND_Y - 8)
                             .lineTo(290, STAT_BAND_Y - 8)
-                            .stroke({ color: 0x334155, width: 1, alpha: 0.75 });
+                            .stroke({ color: 0x444850, width: 1, alpha: 0.75 });
                         container.addChild(dividerLine);
 
                         // 2) Three aligned, masked stat columns strictly inside PICT 8507's upper black pane
@@ -176,7 +176,7 @@ export class ShipyardInfoDialog extends ClassicDialog<ShipData> {
                         addMaskedText(container, -290, 180, 244, 78, lowerNote, {
                             fontFamily: 'Geneva',
                             fontSize: 9,
-                            fill: 0xcbd5e1,
+                            fill: 0xc8ccd2,
                             lineHeight: 13.5,
                         });
                     },

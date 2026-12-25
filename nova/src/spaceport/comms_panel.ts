@@ -44,6 +44,8 @@ import { findPersLinkOffer, notifyPersLinkAccepted, PersLinkInfo } from './pers_
 
 /** STR# 7100: përs CommQuote lines. */
 const PERS_COMM_QUOTES = 'nova:7100';
+/** Brushed EV Nova steel scrollbar thumb color. */
+export const COMMS_SCROLLBAR_THUMB_COLOR = 0x8c929a;
 
 const COMMS_FONT = {
     fontFamily: 'Geneva, Arial, sans-serif',
@@ -238,19 +240,39 @@ export class Comms extends Menu<Entity> {
             frameHeight: this.currentFrameHeight,
             hostile,
         });
+
+        let clipHeight = bounds.height;
+        if (hostile && this.buttons?.mercy?.container) {
+            const mercyBtn = this.buttons.mercy.container;
+            const mercyY = Math.min(
+                COMMS_LAYOUT.mercyY,
+                COMMS_LAYOUT.footerY - COMMS_LAYOUT.buttonHeight - 5,
+            );
+            const mercyHit = mercyBtn.hitArea instanceof PIXI.Rectangle
+                ? mercyBtn.hitArea.width
+                : 136;
+            const maxX = Math.floor(this.currentFrameWidth / 2) - 10 - mercyHit;
+            const minX = -Math.floor(this.currentFrameWidth / 2) + 10;
+            mercyBtn.position.set(
+                Math.max(minX, Math.min(maxX, mercyBtn.position.x)),
+                mercyY,
+            );
+            clipHeight = Math.max(36, Math.min(bounds.height, mercyY - 8 - bounds.y));
+        }
+
         this.message.style.wordWrapWidth = Math.max(80, bounds.width - 10);
 
         this.messageMask.clear();
-        this.messageMask.rect(bounds.x, bounds.y, bounds.width, bounds.height).fill(0xffffff);
+        this.messageMask.rect(bounds.x, bounds.y, bounds.width, clipHeight).fill(0xffffff);
         this.messageViewport.hitArea = new PIXI.Rectangle(
             bounds.x,
             bounds.y,
             bounds.width,
-            bounds.height,
+            clipHeight,
         );
 
         const textHeight = typeof document !== 'undefined' ? this.message.height : 0;
-        const maxScroll = Math.max(0, Math.ceil(textHeight) - bounds.height);
+        const maxScroll = Math.max(0, Math.ceil(textHeight) - clipHeight);
         if (scrollToBottom) {
             this.messageScrollOffset = maxScroll;
         } else {
@@ -263,12 +285,12 @@ export class Comms extends Menu<Entity> {
             if (maxScroll > 0) {
                 const trackX = bounds.x + bounds.width - 4;
                 const trackY = bounds.y + 2;
-                const trackH = Math.max(12, bounds.height - 4);
-                const thumbH = Math.max(14, Math.round(trackH * (bounds.height / Math.max(bounds.height, textHeight))));
+                const trackH = Math.max(12, clipHeight - 4);
+                const thumbH = Math.max(14, Math.round(trackH * (clipHeight / Math.max(clipHeight, textHeight))));
                 const thumbRange = Math.max(0, trackH - thumbH);
                 const thumbY = trackY + Math.round((this.messageScrollOffset / maxScroll) * thumbRange);
                 this.scrollbar.rect(trackX, trackY, 3, trackH).fill({ color: 0xffffff, alpha: 0.14 });
-                this.scrollbar.rect(trackX, thumbY, 3, thumbH).fill({ color: 0x9bd6ff, alpha: 0.72 });
+                this.scrollbar.rect(trackX, thumbY, 3, thumbH).fill({ color: COMMS_SCROLLBAR_THUMB_COLOR, alpha: 0.85 });
             }
         }
     }

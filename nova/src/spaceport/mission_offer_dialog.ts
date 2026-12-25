@@ -6,13 +6,24 @@ import { ClassicDialog, CLASSIC_MAC_FONT, CLASSIC_MAC_TITLE_FONT } from './class
 import * as PIXI from 'pixi.js';
 
 // Retail PICT 8521 (upper, 441x9), 8522 (middle, 441x365), 8523 (lower, 441x40)
-// "Mission offer" 3-piece dialog frame (total 441x414)
+// "Mission offer" 3-piece dialog frame (total 441x414, centered x in [-220.5, +220.5])
 export const MISSION_OFFER_FRAME = {
     width: 441,
     height: 414,
     topHeight: 9,
     middleHeight: 365,
     bottomHeight: 40,
+} as const;
+
+/**
+ * Non-overlapping retail Button layout inside PICT 8523's lower footer strip.
+ * Each Button adds 26px of left+right caps around `width`:
+ *   refuse: [20, 110]  (90px physical)
+ *   accept: [120, 210] (90px physical, +10px gap, <= +220.5 right edge)
+ */
+export const MISSION_OFFER_BUTTON_LAYOUT = {
+    refuse: { x: 20, y: 174, width: 64 },
+    accept: { x: 120, y: 174, width: 64 },
 } as const;
 
 export interface MissionOfferPrompt {
@@ -122,7 +133,7 @@ export class MissionOfferDialog extends ClassicDialog<MissionOfferPrompt> {
                     type: 'text',
                     id: 'statusText',
                     position: { x: -200, y: 178 },
-                    width: 235,
+                    width: 212,
                     content: prompt => {
                         const parts: string[] = [];
                         if (prompt.payText) parts.push(`Payment: ${prompt.payText}`);
@@ -140,8 +151,11 @@ export class MissionOfferDialog extends ClassicDialog<MissionOfferPrompt> {
                 {
                     id: 'refuse',
                     label: 'Refuse',
-                    width: 70,
-                    position: { x: 45, y: 174 },
+                    width: MISSION_OFFER_BUTTON_LAYOUT.refuse.width,
+                    position: {
+                        x: MISSION_OFFER_BUTTON_LAYOUT.refuse.x,
+                        y: MISSION_OFFER_BUTTON_LAYOUT.refuse.y,
+                    },
                     isCancel: true,
                     action: (_dialog, prompt) => {
                         prompt.accepted = false;
@@ -151,8 +165,11 @@ export class MissionOfferDialog extends ClassicDialog<MissionOfferPrompt> {
                 {
                     id: 'accept',
                     label: 'Accept',
-                    width: 70,
-                    position: { x: 130, y: 174 },
+                    width: MISSION_OFFER_BUTTON_LAYOUT.accept.width,
+                    position: {
+                        x: MISSION_OFFER_BUTTON_LAYOUT.accept.x,
+                        y: MISSION_OFFER_BUTTON_LAYOUT.accept.y,
+                    },
                     isDefault: true,
                     action: (_dialog, prompt) => {
                         prompt.accepted = true;

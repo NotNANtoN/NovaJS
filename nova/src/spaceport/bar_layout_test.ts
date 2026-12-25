@@ -1,4 +1,9 @@
 import 'jasmine';
+import * as PIXI from 'pixi.js';
+import { EMPTY } from 'rxjs';
+import { createInitialPlayerState } from '../nova_plugin/player_state';
+import { Bar, buildBarRumorContext } from './bar';
+import { barRumorText, FACTION_RUMORS } from './bar_content';
 import {
     BAR_FRAME,
     BAR_LAYOUT,
@@ -65,5 +70,88 @@ describe('retail Bar + pict layout', () => {
         expect(last.x + last.visualWidth)
             .toBeLessThanOrEqual(BAR_SLOTS.footer.x
                 + BAR_SLOTS.footer.width);
+    });
+
+    it('passes Sol hub faction or planet government into barRumorText so faction rumors activate', () => {
+        const megaState = { ...createInitialPlayerState(), gameMode: 'ffa_mega' as const };
+        const hubs: ReadonlyArray<[string, keyof typeof FACTION_RUMORS]> = [
+            ['nova:128', 'federation'],
+            ['nova:158', 'auroran'],
+            ['nova:160', 'polaris'],
+            ['conquest:dwarf_ceres', 'pirate'],
+            ['conquest:moon_titan', 'rebel'],
+        ];
+        for (const [planetId, faction] of hubs) {
+            const ctx = buildBarRumorContext({ planetId, playerState: megaState });
+            expect(ctx.governmentId).toBe(faction);
+            const rumor = barRumorText(ctx, 0);
+            expect(FACTION_RUMORS[faction]).toContain(rumor);
+        }
+
+        const storyState = { ...createInitialPlayerState(), gameMode: 'story' as const };
+        const storyCtx = buildBarRumorContext({
+            planetId: 'nova:128',
+            planetName: 'Earth',
+            planetGovernment: 128,
+            governmentName: 'Federation',
+            playerState: storyState,
+        });
+        expect(storyCtx.governmentId).toBe('nova:128');
+        expect(storyCtx.governmentName).toBe('Federation');
+        expect(FACTION_RUMORS.federation).toContain(barRumorText(storyCtx, 0));
+    });
+
+    it('uses EVN warm silver loungeText and flush weathered-steel chat bar docked to PICT 8504', () => {
+        const fakeGameData = {
+            spriteFromPict: () => new PIXI.Sprite(PIXI.Texture.EMPTY),
+            textureFromPict: () => PIXI.Texture.EMPTY,
+            textureFromPictAsync: async () => PIXI.Texture.EMPTY,
+            data: { Sound: { get: async () => ({ play: () => undefined }) } },
+        };
+        const bar = new Bar(fakeGameData as any, 'nova:128', EMPTY);
+        expect((bar as any).loungeText.style.fill).toBe(0xe6e8ec);
+
+        const created: Array<{ tag: string; style: Record<string, string>; attrs: Record<string, string> }> = [];
+        const makeEl = (tag: string) => {
+            const node = {
+                tag,
+                style: {} as Record<string, string>,
+                attrs: {} as Record<string, string>,
+                setAttribute(k: string, v: string) { this.attrs[k] = v; },
+                addEventListener() {},
+                append() {},
+                remove() {},
+            };
+            created.push(node);
+            return node;
+        };
+        const prevDoc = (globalThis as { document?: unknown }).document;
+        (globalThis as { document?: unknown }).document = {
+            createElement: makeEl,
+            body: { appendChild() {} },
+        };
+        try {
+            (bar as any).mountChatInput();
+            const form = created.find(el => el.tag === 'form')!;
+            const input = created.find(el => el.tag === 'input')!;
+            const sendBtn = created.find(el => el.tag === 'button')!;
+            expect(form.style.width).toBe(`${BAR_FRAME.width}px`);
+            expect(form.style.top).toBe(`calc(50% + ${BAR_FRAME.height / 2 - 1}px)`);
+            expect(form.style.borderRadius).toBe('0');
+            expect(input.style.background).toBe('#000000');
+            expect(input.style.color).toBe('#ffffff');
+            expect(input.style.borderRadius).toBe('0');
+            expect(sendBtn.style.borderRadius).toBe('0');
+            expect(sendBtn.style.background).toContain('#571515');
+            // Zero Tailwind colors
+            const serialized = JSON.stringify([form.style, input.style, sendBtn.style]);
+            for (const banned of ['#0b1220', '#111827', '#1e3a5f', '#334155', '#475569', '#dbeafe']) {
+                expect(serialized.toLowerCase()).not.toContain(banned);
+            }
+            (bar as any).unmountChatInput();
+        } finally {
+            (globalThis as { document?: unknown }).document = prevDoc;
+            bar.destroy();
+        }
     });
 });

@@ -11,10 +11,19 @@ import { createInitialPlayerState, PlayerStateComponent } from '../nova_plugin/p
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { domModalManager } from '../ui/dom_modal_manager';
 import { ClassicDialog } from './classic_dialog';
+import { COMMS_SCROLLBAR_THUMB_COLOR, Comms } from './comms_panel';
+import { GAMBLE_BUTTON_LAYOUT, GambleDialog } from './gamble_dialog';
 import { HangarDialog } from './hangar_dialog';
+import { HIRE_BACKGROUND, HIRE_ESCORT_BUTTON_LAYOUT, HireEscortDialog } from './hire_escort_dialog';
 import { ItemGrid } from './item_grid';
 import { formatPrice } from './outfitter';
 import { PlayerChatDialog } from './player_chat_dialog';
+import {
+    PLAYER_DIRECTORY_BACKGROUND,
+    PLAYER_DIRECTORY_LAYOUT,
+    PlayerDirectoryDialog,
+} from './player_directory_dialog';
+import { SHIP_INFO_FRAME } from './ship_info_layout';
 import { Shipyard } from './shipyard';
 
 function stubGameData(): MockGameData {
@@ -290,5 +299,165 @@ describe('Shipyard feedback & empty selection clearing', () => {
         await showPromise;
         shipyard.destroy();
         expect(shipyard.container.destroyed).toBeTrue();
+    });
+});
+
+describe('Retail PICT 8507 Pilot Directory, HireEscort, Gamble, and Comms regressions', () => {
+    const BUTTON_CAPS = 26;
+    const BUTTON_HEIGHT = 25;
+
+    function boxesOverlap(
+        a: { left: number; top: number; right: number; bottom: number },
+        b: { left: number; top: number; right: number; bottom: number },
+    ): boolean {
+        return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    }
+
+    it('hosts PlayerDirectoryDialog on retail PICT 8507 with non-overlapping buttons clear of the lower-left detail well', () => {
+        expect(PLAYER_DIRECTORY_BACKGROUND).toBe('nova:8507');
+        expect(PLAYER_DIRECTORY_LAYOUT.frame).toEqual(SHIP_INFO_FRAME);
+
+        const detailRight = PLAYER_DIRECTORY_LAYOUT.detailWell.x + PLAYER_DIRECTORY_LAYOUT.detailWell.width;
+        const gameData = stubGameData();
+        const dialog = new PlayerDirectoryDialog(gameData as any, EMPTY);
+        const ids = ['wingInvite', 'plot', 'refresh', 'done'] as const;
+        const boxes = ids.map(id => {
+            const btn = dialog.getButton(id)!;
+            const hit = btn.container.hitArea as PIXI.Rectangle;
+            return {
+                id,
+                left: btn.container.position.x,
+                top: btn.container.position.y,
+                right: btn.container.position.x + hit.width,
+                bottom: btn.container.position.y + BUTTON_HEIGHT,
+            };
+        });
+
+        for (let i = 0; i < boxes.length; i++) {
+            const box = boxes[i]!;
+            // All 4 buttons stay right of the lower-left well and inside PICT 8507
+            expect(box.left).toBeGreaterThan(detailRight);
+            expect(box.right).toBeLessThanOrEqual(SHIP_INFO_FRAME.width / 2);
+            expect(box.bottom).toBeLessThanOrEqual(SHIP_INFO_FRAME.height / 2);
+            for (let j = i + 1; j < boxes.length; j++) {
+                expect(boxesOverlap(box, boxes[j]!)).toBeFalse();
+            }
+        }
+        dialog.destroy();
+    });
+
+    it('renders escort ship pict in HireEscortDialog and keeps dialog open via keepOpen on Next/Hire', async () => {
+        expect(HIRE_BACKGROUND).toBe('nova:8507');
+        const gameData = stubGameData();
+        const mockPictTex = { width: 200, height: 120 } as PIXI.Texture;
+        (gameData as any).textureFromPictAsync = async (id: string) =>
+            id === 'nova:5128' || id === 'nova:5129' ? mockPictTex : PIXI.Texture.EMPTY;
+
+        const ship1 = { ...getDefaultShipData(), id: 'nova:128', name: 'Shuttle', pict: 'nova:5128' };
+        const ship2 = { ...getDefaultShipData(), id: 'nova:129', name: 'Starbridge', pict: 'nova:5129' };
+        gameData.data.Ship.map.set(ship1.id, ship1);
+        gameData.data.Ship.map.set(ship2.id, ship2);
+
+        const dialog = new HireEscortDialog(gameData as any, EMPTY);
+        // Verify non-overlapping button positions on PICT 8507 lower-right metal deck
+        const ordered = [
+            HIRE_ESCORT_BUTTON_LAYOUT.next,
+            HIRE_ESCORT_BUTTON_LAYOUT.hire,
+            HIRE_ESCORT_BUTTON_LAYOUT.done,
+        ];
+        expect(ordered[0]!.x).toBeGreaterThan(-47);
+        for (let i = 0; i < ordered.length; i++) {
+            const right = ordered[i]!.x + ordered[i]!.width + BUTTON_CAPS;
+            expect(right).toBeLessThanOrEqual(SHIP_INFO_FRAME.width / 2);
+            if (i + 1 < ordered.length) {
+                expect(right).toBeLessThan(ordered[i + 1]!.x);
+            }
+        }
+
+        let hiredCount = 0;
+        const showPromise = dialog.show({
+            credits: 100_000,
+            roster: [],
+            candidates: [
+                { id: 'nova:128', shipType: 'Shuttle', terms: { id: 'nova:128', shipId: 'nova:128', hirePrice: 10_000, dailyPay: 1_000 }, shields: 50, armor: 40, speed: 300, pictId: 'nova:5128' },
+                { id: 'nova:129', shipType: 'Starbridge', terms: { id: 'nova:129', shipId: 'nova:129', hirePrice: 25_000, dailyPay: 2_500 }, shields: 200, armor: 150, speed: 450, pictId: 'nova:5129' },
+            ],
+            selectedCandidateIndex: 0,
+            onHire: () => { hiredCount++; return true; },
+        });
+        await new Promise(r => setTimeout(r, 15));
+        expect(dialog.container.visible).toBeTrue();
+        expect(((dialog as any).pictContainer as PIXI.Container).children.length).toBe(1);
+
+        // Next Wingman keeps dialog open (no recursive show()) and swaps ship pict
+        dialog.getButton('next')!.click.next(undefined);
+        await new Promise(r => setTimeout(r, 15));
+        expect(dialog.container.visible).toBeTrue();
+        expect(dialog.getTitleText().text).toContain('Starbridge');
+        expect(((dialog as any).pictContainer as PIXI.Container).children.length).toBe(1);
+
+        // Sign Contract keeps dialog open, deducts fee, and updates status
+        dialog.getButton('hire')!.click.next(undefined);
+        await new Promise(r => setTimeout(r, 15));
+        expect(dialog.container.visible).toBeTrue();
+        expect(hiredCount).toBe(1);
+        expect((dialog as any).statusTextNode.text).toContain('Contract signed');
+
+        // Done resolves cleanly
+        dialog.getButton('done')!.click.next(undefined);
+        const result = await showPromise;
+        expect(result.credits).toBe(75_000);
+        expect(dialog.container.visible).toBeFalse();
+        dialog.destroy();
+    });
+
+    it('keeps GambleDialog open via keepOpen on Bet actions and updates credits in place', async () => {
+        const gameData = stubGameData();
+        const dialog = new GambleDialog(gameData as any, EMPTY);
+
+        // Non-overlapping buttons on PICT 8515
+        const ordered = [
+            GAMBLE_BUTTON_LAYOUT.bet1000,
+            GAMBLE_BUTTON_LAYOUT.bet5000,
+            GAMBLE_BUTTON_LAYOUT.leave,
+        ];
+        for (let i = 0; i + 1 < ordered.length; i++) {
+            expect(ordered[i]!.x + ordered[i]!.width + BUTTON_CAPS).toBeLessThan(ordered[i + 1]!.x);
+        }
+
+        const showPromise = dialog.show({
+            credits: 10_000,
+            lastWager: 0,
+            lastResult: 'Place your wager.',
+            totalWon: 0,
+        });
+        await new Promise(r => setTimeout(r, 10));
+        expect(dialog.container.visible).toBeTrue();
+
+        dialog.getButton('bet1000')!.click.next(undefined);
+        await new Promise(r => setTimeout(r, 10));
+        expect(dialog.container.visible).toBeTrue();
+        expect((dialog as any).stateData.lastWager).toBe(1_000);
+
+        dialog.getButton('leave')!.click.next(undefined);
+        await showPromise;
+        expect(dialog.container.visible).toBeFalse();
+        dialog.destroy();
+    });
+
+    it('uses brushed steel scrollbar in Comms and keeps hostile Beg for Mercy clear of message text', () => {
+        expect(COMMS_SCROLLBAR_THUMB_COLOR).toBe(0x8c929a);
+        const gameData = stubGameData();
+        const comms = new Comms(gameData as any, EMPTY);
+        comms.setTarget({ name: 'Pirate Raider', relation: 'enemy', record: -50, hostile: true });
+        (comms as any).openChannel();
+
+        const mercyBtn = (comms as any).buttons.mercy;
+        const closeBtn = (comms as any).buttons.close;
+        const viewportHit = (comms as any).messageViewport.hitArea as PIXI.Rectangle;
+        expect(mercyBtn.container.visible).toBeTrue();
+        expect(viewportHit.y + viewportHit.height).toBeLessThanOrEqual(mercyBtn.container.position.y - 8);
+        expect(mercyBtn.container.position.y + BUTTON_HEIGHT).toBeLessThan(closeBtn.container.position.y);
+        comms.destroy();
     });
 });

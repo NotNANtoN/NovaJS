@@ -99,6 +99,7 @@ describe('Outfitter Conquest buy/sell workflow', () => {
         gameData.data.Outfit.map.set(mediumBlaster.id, mediumBlaster);
         const baseIds = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(gameData), 'ids')!.get!;
         Object.defineProperty(gameData, 'ids', {
+            configurable: true,
             get: async () => ({
                 ...await baseIds.call(gameData),
                 Ship: [lightning.id],
@@ -360,5 +361,77 @@ describe('Outfitter Conquest buy/sell workflow', () => {
         expect(finalOutfits.get('nova:135')?.count).toBe(1);
         expect(finalOutfits.has('nova:137')).toBeFalse();
         expect(finalOutfits.get('nova:129')?.count).toBe(1);
+    });
+
+    it('blocks physical hardware purchases on Vell-os hulls in Arena modes while permitting conquest:vellos_* licenses', async () => {
+        const vellosDart: ShipData = {
+            ...getDefaultShipData(),
+            id: 'nova:173',
+            name: 'Vell-os Dart',
+            maxGuns: 4,
+            maxTurrets: 2,
+            physics: { ...getDefaultShipData().physics, freeMass: 30 },
+        };
+        const vellosLicense: OutfitData = {
+            ...getDefaultOutfitData(),
+            id: 'conquest:vellos_arrow_license',
+            name: 'Vell-os T4 Attunement (Arrow)',
+            price: 50_000,
+            max: 1,
+            flags: 0,
+            displayWeight: 40,
+            physics: { freeMass: 0 },
+        };
+        gameData.data.Ship.map.set(vellosDart.id, vellosDart);
+        gameData.data.Outfit.map.set(vellosLicense.id, vellosLicense);
+        const baseIds = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(gameData), 'ids')!.get!;
+        Object.defineProperty(gameData, 'ids', {
+            get: async () => ({
+                ...await baseIds.call(gameData),
+                Ship: [lightning.id, vellosDart.id],
+                Outfit: [mediumBlaster.id, vellosLicense.id],
+            }),
+        });
+
+        const planet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            hasOutfitter: true,
+            inhabited: true,
+        };
+        const playerState: PlayerState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega',
+            shipId: vellosDart.id,
+            credits: 200_000,
+        };
+
+        const outfitter = new Outfitter(gameData as any, controlEvents);
+        outfitter.setPlanetData(planet);
+        outfitter.setPlayerState(playerState);
+        outfitter.setShipData(vellosDart);
+
+        const resultPromise = outfitter.show(new Map());
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        const grid = (outfitter as any).itemGrid;
+        // Physical blaster must be rejected cleanly on a Vell-os psychic projection in Arena mode
+        expect(grid.selectId('nova:129')).toBe(true);
+        await (outfitter as any).buyOutfit(1);
+        expect((outfitter as any).text.feedback.text)
+            .toBe('Vell-os psychic projections cannot mount physical ship hardware.');
+        expect(playerState.credits).toBe(200_000);
+
+        // Psychic Vell-os attunement license remains purchasable
+        expect(grid.selectId('conquest:vellos_arrow_license')).toBe(true);
+        await (outfitter as any).buyOutfit(1);
+        expect((outfitter as any).text.feedback.text).toBe('');
+        expect(playerState.credits).toBe(150_000);
+
+        (outfitter as any).done();
+        const finalOutfits = await resultPromise;
+        expect(finalOutfits.has('nova:129')).toBeFalse();
+        expect(finalOutfits.get('conquest:vellos_arrow_license')?.count).toBe(1);
     });
 });

@@ -124,6 +124,36 @@ const LANDSCAPE_X = -306;
 const LANDSCAPE_Y = -256;
 
 /**
+ * Notice text regions strictly inside PICT 8500's center description well
+ * (x in [-162, +148], wordWrapWidth <= 306) so notices never bleed over the
+ * left (-306..-168) or right (+154..+306) metal button strips.
+ */
+export const SPACEPORT_NOTICE_LAYOUT = {
+    missionNotice: { x: -156, y: 176, wordWrapWidth: 298 },
+    rechargeNotice: { x: -156, y: 204, wordWrapWidth: 298 },
+    repairNotice: { x: -156, y: 234, wordWrapWidth: 298 },
+} as const;
+
+export function formatSpaceportRechargeReceipt(params: {
+    buyer: string;
+    purchasedJumps: number;
+    fuelUnitsAdded: number;
+    creditsSpent: number;
+    isFfaMega: boolean;
+}): string {
+    const { buyer, purchasedJumps, fuelUnitsAdded, creditsSpent, isFfaMega } = params;
+    if (isFfaMega) {
+        const units = Math.max(0, Math.round(fuelUnitsAdded));
+        return `${buyer} ${units.toLocaleString()} fuel unit${
+            units === 1 ? '' : 's'} (cloak & thruster reserves) for ${
+            formatCredits(creditsSpent)} cr.`;
+    }
+    return `${buyer} ${purchasedJumps} jump${
+        purchasedJumps === 1 ? '' : 's'} for ${
+        formatCredits(creditsSpent)} cr.`;
+}
+
+/**
  * Each opener closes its dialog in a `finally`, so a rejected `show()` looks
  * exactly like a screen that never opened. Log it instead of discarding it.
  */
@@ -240,30 +270,35 @@ export class Spaceport extends Menu<Entity> {
         text: "",
         style: {
             fontFamily: "Geneva", fontSize: 10, fill: 0xffff00,
-            align: "left", wordWrap: true, wordWrapWidth: 420,
+            align: "left", wordWrap: true,
+            wordWrapWidth: SPACEPORT_NOTICE_LAYOUT.missionNotice.wordWrapWidth,
         },
     });
     // The status bar, which is where a pilot would otherwise watch their fuel
     // and credits change, is hidden behind the landing screen. One click buys
-    // every missing jump, so without a receipt the deduction looks arbitrary.
+    // every missing jump (or cloak & thruster fuel reserve in ffa_mega), so
+    // without a receipt the deduction looks arbitrary.
     private rechargeNotice = new PIXI.Text({
         text: "",
         style: {
             fontFamily: "Geneva", fontSize: 10, fill: 0xffffff,
-            align: "left", wordWrap: true, wordWrapWidth: 420,
+            align: "left", wordWrap: true,
+            wordWrapWidth: SPACEPORT_NOTICE_LAYOUT.rechargeNotice.wordWrapWidth,
         },
     });
-    private repairBanner = new PIXI.Container();
-    private repairBannerBg = new PIXI.Graphics();
     private repairNotice = new PIXI.Text({
         text: "",
         style: {
-            fontFamily: "Geneva", fontSize: 10, fill: 0xd4d4d8,
-            align: "left", wordWrap: true, wordWrapWidth: 288,
+            fontFamily: "Geneva", fontSize: 10, fill: 0xe8df7a,
+            align: "left", wordWrap: true,
+            wordWrapWidth: SPACEPORT_NOTICE_LAYOUT.repairNotice.wordWrapWidth,
         },
     });
+    private get repairBanner(): PIXI.Text {
+        return this.repairNotice;
+    }
     private lastRepairText = '';
-    private lastRepairFill = 0xd4d4d8;
+    private lastRepairFill = 0xe8df7a;
     private activeDialogOpen = false;
     private repairInterval?: ReturnType<typeof setInterval>;
     private repairCompleteTimer?: ReturnType<typeof setTimeout>;
@@ -748,7 +783,8 @@ export class Spaceport extends Menu<Entity> {
             return;
         }
         const spent = state.credits;
-        const result = buyFuel(state.fuel ?? 0, capacity, state.credits);
+        const fuelBefore = state.fuel ?? 0;
+        const result = buyFuel(fuelBefore, capacity, state.credits);
         if (result.purchased <= 0) {
             return;
         }
@@ -765,9 +801,15 @@ export class Spaceport extends Menu<Entity> {
             state.credits = result.credits;
         }
         this.onUpdateShip?.(ship);
-        this.rechargeNotice.text = `${buyer} ${result.purchased} jump${
-            result.purchased === 1 ? '' : 's'} for ${
-            formatCredits(spent - result.credits)} cr.`;
+        const fuelUnitsAdded = Math.max(0, (state.fuel ?? result.fuel) - fuelBefore);
+        const creditsSpent = Math.max(0, spent - state.credits);
+        this.rechargeNotice.text = formatSpaceportRechargeReceipt({
+            buyer,
+            purchasedJumps: result.purchased,
+            fuelUnitsAdded,
+            creditsSpent,
+            isFfaMega: this.isMegaSystem || isFfaMegaMode(state),
+        });
         this.updateRechargeState();
     }
 
@@ -851,7 +893,7 @@ export class Spaceport extends Menu<Entity> {
             if (child === this.modalDimmer) {
                 continue;
             }
-            if (child === this.repairBanner) {
+            if (child === this.repairNotice) {
                 child.visible = active === undefined && Boolean(this.lastRepairText);
                 continue;
             }
@@ -1000,23 +1042,26 @@ export class Spaceport extends Menu<Entity> {
         this.container.addChild(this.modalDimmer);
         this.container.addChild(this.landingNoticeDialog.container);
         this.container.addChild(this.missionOfferDialog.container);
-        this.missionNotice.position.set(-210, 145);
+        this.missionNotice.position.set(
+            SPACEPORT_NOTICE_LAYOUT.missionNotice.x,
+            SPACEPORT_NOTICE_LAYOUT.missionNotice.y,
+        );
         this.container.addChild(this.missionNotice);
-        this.rechargeNotice.position.set(-210, 175);
+        this.rechargeNotice.position.set(
+            SPACEPORT_NOTICE_LAYOUT.rechargeNotice.x,
+            SPACEPORT_NOTICE_LAYOUT.rechargeNotice.y,
+        );
         this.container.addChild(this.rechargeNotice);
-        this.repairBanner.label = 'RepairBanner';
-        this.repairBanner.position.set(-151, 232);
-        this.repairBanner.visible = false;
-        this.repairBannerBg
-            .rect(0, 0, 302, 20)
-            .fill({ color: 0x08080a, alpha: 0.92 })
-            .stroke({ width: 1, color: 0x4b525c, alpha: 0.9 });
-        this.repairNotice.position.set(8, 4);
-        this.repairBanner.addChild(this.repairBannerBg, this.repairNotice);
-        this.container.addChild(this.repairBanner);
+        this.repairNotice.label = 'RepairNotice';
+        this.repairNotice.position.set(
+            SPACEPORT_NOTICE_LAYOUT.repairNotice.x,
+            SPACEPORT_NOTICE_LAYOUT.repairNotice.y,
+        );
+        this.repairNotice.visible = false;
+        this.container.addChild(this.repairNotice);
     }
 
-    private setRepairBannerText(text: string, fill = 0xd4d4d8): void {
+    private setRepairBannerText(text: string, fill = 0xe8df7a): void {
         if (!this.repairNotice || this.repairNotice.destroyed) {
             this.lastRepairText = '';
             return;
@@ -1029,9 +1074,7 @@ export class Spaceport extends Menu<Entity> {
             this.lastRepairText = text;
             this.repairNotice.text = text;
         }
-        if (this.repairBanner && !this.repairBanner.destroyed) {
-            this.repairBanner.visible = Boolean(text) && !this.activeDialogOpen;
-        }
+        this.repairNotice.visible = Boolean(text) && !this.activeDialogOpen;
     }
 
     private reconcileRepairAfterOutfitter(previousShipId: string | undefined): void {
@@ -1060,7 +1103,7 @@ export class Spaceport extends Menu<Entity> {
             if (this.repairInterval === undefined) {
                 this.startLandedRepairTicker(this.input, Date.now());
             } else {
-                this.setRepairBannerText(this.formatRepairStatus(this.input), 0xd4d4d8);
+                this.setRepairBannerText(this.formatRepairStatus(this.input), 0xe8df7a);
             }
         } else {
             this.stopLandedRepairTicker();
@@ -1146,9 +1189,9 @@ export class Spaceport extends Menu<Entity> {
         }
         this.onUpdateShip?.(ship);
         if (repaired.complete) {
-            this.setRepairBannerText('Repairs complete.', 0xffffff);
+            this.setRepairBannerText('Repairs complete.', 0xe6e8ec);
         } else {
-            this.setRepairBannerText(this.formatRepairStatus(ship), 0xd4d4d8);
+            this.setRepairBannerText(this.formatRepairStatus(ship), 0xe8df7a);
         }
         return repaired.complete;
     }
