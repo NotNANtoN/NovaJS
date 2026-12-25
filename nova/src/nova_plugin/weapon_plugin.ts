@@ -112,6 +112,9 @@ export const BAY_WEAPON_FIGHTER_OUTFIT: Readonly<Record<string, string>> = {
     'nova:152': 'nova:164', // Phoenix Bay -> Phoenix
     'nova:153': 'nova:166', // Thunderhead Bay -> Thunderhead
     'nova:154': 'nova:168', // Manta Bay -> Manta
+    'nova:169': 'nova:219', // Pirate Viper Bay -> Pirate Viper
+    'nova:176': 'nova:285', // Pirate Thunderhead Bay -> Pirate Thunderhead
+    'nova:192': 'nova:299', // Rebel Viper Bay -> Rebel Viper
     'nova:207': 'nova:226', // Create Dart -> Dart
 };
 

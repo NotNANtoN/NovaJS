@@ -14,6 +14,7 @@ import { DeltaPlugin } from 'nova_ecs/plugins/delta_plugin';
 import { TimePlugin } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
 import { buildPlanetInspectorSummary } from '../display/mega_system_map';
+import { BAY_WEAPON_FIGHTER_OUTFIT } from './weapon_plugin';
 import { PlayerStore } from '../server/player_store';
 import { isSpaceportServiceAvailable } from '../spaceport/spaceport';
 import { ARENA_PORT_DEFENSE_ORBIT_RADIUS } from './arena_protection_component';
@@ -1302,5 +1303,30 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
             await store.flush();
             await fs.rm(tmpDir, { recursive: true, force: true });
         }
+    });
+
+    it('ships all custom orbital hub SpriteSheet assets on disk and maps Pirate/Rebel fighter bays', async () => {
+        const objectsRoot = path.resolve(process.cwd(), 'nova/objects');
+        for (const hub of MEGA_HUB_SPECS) {
+            if (!hub.customSpriteId) continue;
+            const enc = encodeURIComponent(hub.customSpriteId);
+            const sheetPath = path.join(objectsRoot, 'SpriteSheet', `${enc}.json`);
+            const framesPath = path.join(objectsRoot, 'SpriteSheetFrames', `${enc}.json`);
+            const imagePath = path.join(objectsRoot, 'SpriteSheetImage', `${enc}.png`);
+
+            const sheet = JSON.parse(await fs.readFile(sheetPath, 'utf8'));
+            const frames = JSON.parse(await fs.readFile(framesPath, 'utf8'));
+            const pngStat = await fs.stat(imagePath);
+
+            expect(sheet.id).toBe(hub.customSpriteId);
+            expect(Array.isArray(sheet.hulls) && sheet.hulls.length > 0).toBeTrue();
+            expect(frames.frames[`${hub.customSpriteId} 0.png`]).toBeDefined();
+            expect(frames.meta.image).toBe(`../SpriteSheetImage/${enc}.png`);
+            expect(pngStat.size).toBeGreaterThan(2_000);
+        }
+
+        expect(BAY_WEAPON_FIGHTER_OUTFIT['nova:169']).toBe('nova:219');
+        expect(BAY_WEAPON_FIGHTER_OUTFIT['nova:176']).toBe('nova:285');
+        expect(BAY_WEAPON_FIGHTER_OUTFIT['nova:192']).toBe('nova:299');
     });
 });
