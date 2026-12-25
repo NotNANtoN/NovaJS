@@ -3,6 +3,7 @@ import { createInitialPlayerState } from '../nova_plugin/player_state';
 import {
     formatCargo,
     formatCredits,
+    formatSecondaryWeaponLabel,
     statusBarCargoText,
     boardingOutcomeText,
     statusBarNavigationText,
@@ -19,6 +20,14 @@ describe('status bar content', () => {
 
     it('formats used cargo out of total capacity', () => {
         expect(formatCargo(1_234, 10_000)).toEqual('1,234 / 10,000 tons');
+    });
+
+    it('formats secondary weapon labels with finite ammo counts and omits counts for unlimited weapons', () => {
+        expect(formatSecondaryWeaponLabel('IR Missile', 12)).toBe('IR Missile (12)');
+        expect(formatSecondaryWeaponLabel('IR Missile', 0)).toBe('IR Missile (0)');
+        expect(formatSecondaryWeaponLabel('Viper Bay', 4)).toBe('Viper Bay (4)');
+        expect(formatSecondaryWeaponLabel('Summer Bloom', undefined)).toBe('Summer Bloom');
+        expect(formatSecondaryWeaponLabel('', 5)).toBeUndefined();
     });
 
     it('builds cargo content from live player state', () => {

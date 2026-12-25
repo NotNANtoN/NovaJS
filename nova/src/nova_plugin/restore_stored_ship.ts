@@ -34,6 +34,7 @@ import {
 } from './server_teleport';
 import { ShipComponent } from './ship_plugin';
 import { TargetComponent } from './target_component';
+import { BayAmmoComponent } from './weapon_plugin';
 
 /**
  * These components identify a live world session rather than durable ship
@@ -60,6 +61,7 @@ export const STORED_SHIP_EXCLUDED_COMPONENTS = new Set([
     AssistanceOutcomeComponent.name,
     ServerTeleportComponent.name,
     ServerTeleportAckComponent.name,
+    BayAmmoComponent.name,
 ]);
 
 export interface StoredShipRestoreResult {

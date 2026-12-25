@@ -70,6 +70,7 @@ import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
 import { StatusBarResource } from './status_bar';
 import { combatShopTransaction } from '../nova_plugin/combat_resources';
+import { BayAmmoComponent } from '../nova_plugin/weapon_plugin';
 
 
 export const SpaceportComponent = new Component<Spaceport>("Spaceport");
@@ -225,6 +226,7 @@ export const LandSystem = new System({
         );
         playerShip.components.set(FireSyncLocalStateComponent, preservedFireSync);
         playerShip.components.delete(FireIntentComponent);
+        playerShip.components.delete(BayAmmoComponent);
         playerShip.components.delete(HarvestRequestComponent);
         playerShip.components.delete(HarvestBeamStateComponent);
         playerShip.components.delete(LandingStateComponent);

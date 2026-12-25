@@ -10,6 +10,7 @@ import { MockGameData } from 'novadatainterface/MockGameData';
 import { getDefaultOutfitData } from 'novadatainterface/OutfitData';
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
+import { getDefaultSystemData } from 'novadatainterface/SystemData';
 import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { combatLedger } from '../nova_plugin/combat_resources';
 import { makeShip } from '../nova_plugin/make_ship';
@@ -163,6 +164,8 @@ describe('/debug routes', () => {
         expect(authority.balance.shipId).toBe('nova:128');
         authority.balance.fuel = 300;
         authority.balance.ammo['nova:139'] = 50;
+        authority.installedOutfits.set('pre-switch-launcher', 2);
+        const prevBayEpoch = authority.bayResetEpoch;
         const entity = makeShip(gameData.data.Ship.map.get('nova:128')!);
         entity.components.set(PlayerStateComponent, createInitialPlayerState());
         entity.components.set(MultiplayerData, { owner: 'peer' });
@@ -175,6 +178,9 @@ describe('/debug routes', () => {
         expect(body.balance.fuel).toBe(200);
         expect(body.balance.ammo['nova:139']).toBe(4);
         expect(authority.balance.shipId).toBe('nova:381');
+        expect(authority.installedOutfits.has('pre-switch-launcher')).toBeFalse();
+        expect(authority.installedOutfits.get('nova:138')).toBe(1);
+        expect(authority.bayResetEpoch).toBe(prevBayEpoch + 1);
         expect(entity.components.get(ShipComponent)?.id).toBe('nova:381');
         expect(entity.components.get(PlayerStateComponent)?.shipId).toBe('nova:381');
         expect(entity.components.get(OutfitsStateComponent)?.get('nova:138')?.count).toBe(1);
@@ -283,6 +289,8 @@ describe('/debug routes', () => {
 
         const ledger = combatLedger(playerStore, gameData);
         const authority = await ledger.get('ffa-pilot');
+        authority.installedOutfits.set('nova:138', 2);
+        const prevBayEpoch = authority.bayResetEpoch;
 
         const roomWorld = new World('ffa-room');
         await roomWorld.addPlugin(DeltaPlugin);
@@ -331,6 +339,41 @@ describe('/debug routes', () => {
 
         const admin = arenaAdminForWorld(() => rootWorld, playerStore, gameData);
         await admin.startNewRound('ffa');
+
+        // Round wipe MUST reset installedOutfits to starter hull stock and bump bayResetEpoch,
+        // so pre-wipe outfits cannot be sold for forged credits after a round wipe!
+        expect(authority.installedOutfits.has('nova:138')).toBeFalse();
+        expect(authority.bayResetEpoch).toBe(prevBayEpoch + 1);
+        const portPlanet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:300',
+            name: 'Earth',
+            canLand: true,
+            inhabited: true,
+            hasOutfitter: true,
+        };
+        gameData.data.Planet.map.set(portPlanet.id, portPlanet);
+        gameData.data.System.map.set(authority.state.currentSystem, {
+            ...getDefaultSystemData(),
+            id: authority.state.currentSystem,
+            planets: [portPlanet.id],
+        });
+        authority.position = undefined;
+        const openedAfterWipe = await ledger.transact('ffa-pilot', {
+            action: 'open',
+            planet: portPlanet.id,
+            state: authority.state,
+            revision: authority.balance.revision,
+        });
+        await expectAsync(ledger.transact('ffa-pilot', {
+            action: 'sell',
+            planet: portPlanet.id,
+            item: 'nova:138',
+            outfits: [['nova:138', 2]],
+            state: { ...authority.state, credits: openedAfterWipe.credits, combatResources: openedAfterWipe.balance },
+            revision: authority.balance.revision,
+        })).toBeRejectedWithError(/Cannot sell outfit/);
+        authority.clearLandingState();
 
         // Post-round mutation MUST still persist cleanly without hitting conflicted=true!
         const liveState = entity.components.get(PlayerStateComponent)!;

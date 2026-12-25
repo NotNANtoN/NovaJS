@@ -308,6 +308,8 @@ export function arenaAdminForWorld(
 
                 if (authority && !authority.retired) {
                     authority.balance = copyCombatResources(nextBalance);
+                    authority.resetInstalledOutfits(starterHull.outfits);
+                    authority.bayResetEpoch++;
                     authority.state = freshWithBalance;
                     authority.holdsRevision = nextBalance.revision;
                     authority.roundResetRevision = nextBalance.revision;
@@ -611,6 +613,8 @@ export class DebugActions {
         authority.balance.shipId = hull.id;
         authority.balance.fuel = clampFuel(authority.balance.fuel, hull.fuelCapacity);
         resetAmmoToHullDefaults(authority.balance, hull);
+        authority.resetInstalledOutfits(hull.outfits);
+        authority.bayResetEpoch++;
         authority.commit();
         const entity = this.locatePilot(playerToken)?.entity;
         if (entity) {

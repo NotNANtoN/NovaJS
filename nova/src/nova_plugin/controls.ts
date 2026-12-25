@@ -208,9 +208,24 @@ export function getActions(controls: Controls,
         return [];
     }
 
+    // Release every action bound to this physical key so changing modifier state
+    // mid-hold (e.g. holding W then pressing Alt before releasing W) never
+    // leaves the originally pressed action stuck down.
+    if (event.type === 'keyup') {
+        return possibleActions.map(({ action }) => action);
+    }
+
     const actions: ControlAction[] = [];
+    let bestSpecificity = -1;
     for (const { action, modifiers } of possibleActions) {
-        if (modifiersPressed(event, modifiers)) {
+        if (!modifiersPressed(event, modifiers)) {
+            continue;
+        }
+        if (modifiers.length > bestSpecificity) {
+            bestSpecificity = modifiers.length;
+            actions.length = 0;
+            actions.push(action);
+        } else if (modifiers.length === bestSpecificity) {
             actions.push(action);
         }
     }

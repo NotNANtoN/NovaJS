@@ -85,6 +85,7 @@ export function buildFlightGuideEntries(
         { key: `${accel} ${left} ${right} ${rev}`, label: 'Fly & Steer Ship' },
         { key: ref.get('Fire primary') ?? 'Space', label: 'Fire Primary Weapons' },
         { key: ref.get('Fire secondary') ?? 'Left Shift', label: 'Fire Secondary' },
+        { key: ref.get('Next secondary') ?? 'W', label: 'Cycle Secondary' },
         { key: ref.get('Next target') ?? 'Tab', label: 'Cycle Target' },
         { key: ref.get('Land') ?? 'L', label: 'Land on Targeted Planet' },
         {

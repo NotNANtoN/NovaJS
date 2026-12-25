@@ -291,6 +291,10 @@ export abstract class WeaponEntry {
         }
     }
 
+    getEntityMap(): EntityMap {
+        return this.entities;
+    }
+
     protected shouldEmitWeaponSound(source: string | undefined, nowMs: number): boolean {
         if (!this.data.sound) {
             return false;

@@ -26,7 +26,7 @@ import { DisabledComponent, PlayerDeathComponent } from "./death_plugin";
 import { wrappedDelta } from "./ai_steering";
 import { ArmorComponent, ShieldComponent } from "./health_plugin";
 import { DestructionStartedComponent } from "./destruction_state";
-import { HiredEscortComponent } from "./fleet_lineage";
+import { HiredEscortComponent, SourceComponent } from "./fleet_lineage";
 import {
     GovernmentData,
     GovernmentFlags,
@@ -764,6 +764,7 @@ export const NpcPurposeAI = new System({
         if (platform !== "node" || multiplayer.owner !== "server"
             || destructionStarted || armor && armor.current <= 0
             || commandedEscort !== undefined
+            || entity.components.has(SourceComponent)
             || entity.components.has(ConquestBotComponent)) {
             entity.components.delete(NpcFleeComponent);
             return;
@@ -877,13 +878,15 @@ export const ParkInterceptorAI = new System({
         Optional(ArmorComponent),
         Optional(CommandedEscortComponent),
         Optional(ConquestBotComponent),
+        Optional(SourceComponent),
     ] as const,
     step(movement, physics, target, planets, shipData, multiplayer, platform,
-        _npc, fleeing, jumpState, destructionStarted, armor, commandedEscort, conquestBot) {
+        _npc, fleeing, jumpState, destructionStarted, armor, commandedEscort, conquestBot, source) {
         const profile = getShipAIProfile(shipData);
         if (platform !== "node" || multiplayer.owner !== "server"
             || commandedEscort !== undefined
             || conquestBot !== undefined
+            || source !== undefined
             || target.target || !profile.parksWithoutEnemies || fleeing
             || jumpState || destructionStarted || armor && armor.current <= 0) {
             return;
