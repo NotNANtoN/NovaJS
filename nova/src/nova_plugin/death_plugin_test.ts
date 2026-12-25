@@ -65,6 +65,8 @@ import { PlatformResource } from './platform_plugin';
 import { CombatAuthorityComponent, CombatLedger } from './combat_resources';
 import { MockGameData } from 'novadatainterface/MockGameData';
 import { getDefaultOutfitData } from 'novadatainterface/OutfitData';
+import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
+import { getDefaultSystemData } from 'novadatainterface/SystemData';
 
 async function makeNetworkedCombatWorlds() {
     const serverCommunicator = new MockCommunicator('server');
@@ -1070,5 +1072,249 @@ describe('player death', () => {
         expect(recoveredOutfits.has('conquest:vellos_dart_license')).toBeFalse();
         expect(authority.installedOutfits.get('conquest:vellos_arrow_license')).toBe(1);
         expect(authority.installedOutfits.has('conquest:vellos_dart_license')).toBeFalse();
+    });
+
+    it('enforces server-authoritative Escape Pod Hull Insurance and permits re-buying max:1 pod after death', async () => {
+        const time = {
+            time: 30_000,
+            delta_ms: 16,
+            delta_s: 0.016,
+            frame: 0,
+        };
+        const basicHull = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            fuelCapacity: 300,
+            cargoCapacity: 10,
+            outfits: { 'nova:128': 1 },
+            physics: {
+                ...getDefaultShipData().physics,
+                shield: 30,
+                armor: 30,
+                freeMass: 20,
+                freeCargo: 10,
+            },
+        };
+        const carrierHull = {
+            ...getDefaultShipData(),
+            id: 'nova:200',
+            fuelCapacity: 500,
+            cargoCapacity: 25,
+            outfits: { 'nova:128': 1 },
+            physics: {
+                ...getDefaultShipData().physics,
+                shield: 200,
+                armor: 200,
+                freeMass: 40,
+                freeCargo: 25,
+            },
+        };
+        const escapePod = {
+            ...getDefaultOutfitData(),
+            id: 'nova:188',
+            name: 'Escape Pod',
+            price: 10_000,
+            max: 1,
+            flags: 0,
+            isEscapePod: true,
+            physics: { freeMass: 1 },
+        };
+        const gameData = new MockGameData();
+        gameData.data.Ship.map.set('nova:128', basicHull);
+        gameData.data.Ship.map.set('nova:200', carrierHull);
+        gameData.data.Outfit.map.set('nova:128', {
+            ...getDefaultOutfitData(),
+            id: 'nova:128',
+            physics: { freeMass: 1 },
+        });
+        gameData.data.Outfit.map.set('nova:188', escapePod);
+        gameData.data.Planet.map.set('nova:128', {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            canLand: true,
+            inhabited: true,
+            hasShipyard: true,
+            hasOutfitter: true,
+            techLevel: 10,
+            flags: 0x0000_0001 | 0x0000_0002 | 0x0000_0010,
+        });
+        gameData.data.System.map.set('nova:130', {
+            ...getDefaultSystemData(),
+            id: 'nova:130',
+            name: 'Sol',
+            planets: ['nova:128'],
+        });
+
+        const makeWorld = async () => {
+            const w = new World('arena-escape-pod-insurance-test');
+            w.resources.set(TimeResource, time);
+            w.resources.set(GameDataResource, {
+                data: {
+                    Explosion: { getCached: () => undefined },
+                    Outfit: {
+                        getCached: (id: string) => gameData.data.Outfit.map.get(id),
+                        get: async (id: string) => gameData.data.Outfit.map.get(id),
+                    },
+                    Ship: {
+                        get: async (id: string) => gameData.data.Ship.map.get(id) ?? basicHull,
+                        getCached: (id: string) => gameData.data.Ship.map.get(id) ?? basicHull,
+                    },
+                },
+            } as never);
+            await w.addPlugin(DeltaPlugin);
+            await w.addPlugin(DeathPlugin);
+            return w;
+        };
+
+        // 1) Spoofed client-only Escape Pod in OutfitsStateComponent (absent from authority.installedOutfits)
+        // must NOT trigger Hull Insurance — pilot resets to the basic Shuttle.
+        const spoofState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            shipId: 'nova:200',
+            currentSystem: 'nova:130',
+            lastLandedSystem: 'nova:130',
+            lastLandedPlanet: 'nova:128',
+            lastLandedPosition: [321, -123] as [number, number],
+            credits: 50_000,
+        };
+        const spoofLedger = new CombatLedger({
+            get: async () => spoofState,
+            saveCombatResources: () => undefined,
+        } as unknown as PlayerStorePort, gameData);
+        const spoofAuthority = await spoofLedger.get('spoof-pod-pilot', 'ffa_mega');
+        const spoofWorld = await makeWorld();
+        const spoofPlayer = new Entity('spoof-player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(PlayerStateComponent, spoofState)
+            .addComponent(CombatAuthorityComponent, spoofAuthority)
+            .addComponent(ShipComponent, { id: 'nova:200' })
+            .addComponent(ShipDataComponent, carrierHull)
+            .addComponent(OutfitsStateComponent, new Map([
+                ['nova:188', { count: 1 }],
+                ['nova:128', { count: 1 }],
+            ]))
+            .addComponent(MovementStateComponent, {
+                accelerating: 0,
+                position: new Position(42, 24),
+                rotation: new Angle(0),
+                turnBack: false,
+                turning: 0,
+                turnTo: new Angle(0),
+                velocity: new Vector(0, 0),
+            })
+            .addComponent(ShieldComponent, new Stat({ current: 0, recharge: 0, max: 200 }))
+            .addComponent(ArmorComponent, new Stat({ current: 0, recharge: 0, max: 200 }))
+            .addComponent(DisabledComponent, true)
+            .addComponent(DestructionStartedComponent, true);
+        spoofWorld.entities.set('spoof-player', spoofPlayer);
+
+        spoofWorld.emitNow(DeathEvent, time, ['spoof-player']);
+        spoofWorld.step();
+        const spoofDeath = spoofPlayer.components.get(PlayerDeathComponent)!;
+        expect(spoofDeath.escapePodOutfitId).toBeUndefined();
+        time.time = spoofDeath.respawnAt!;
+        spoofWorld.step();
+        expect(spoofPlayer.components.get(ShipComponent)?.id).toBe('nova:128');
+        expect(spoofAuthority.balance.shipId).toBe('nova:128');
+
+        // 2) Legitimately bought Escape Pod triggers Hull Insurance, keeps carrier hull,
+        // decrements authority.installedOutfits, bumps bayResetEpoch, and allows re-buying max:1 pod.
+        const legitState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            shipId: 'nova:200',
+            currentSystem: 'nova:130',
+            lastLandedSystem: 'nova:130',
+            lastLandedPlanet: 'nova:128',
+            lastLandedPosition: [321, -123] as [number, number],
+            credits: 50_000,
+        };
+        const legitLedger = new CombatLedger({
+            get: async () => legitState,
+            saveCombatResources: () => undefined,
+        } as unknown as PlayerStorePort, gameData);
+        const legitAuthority = await legitLedger.get('legit-pod-pilot', 'ffa_mega');
+        legitAuthority.position = undefined;
+
+        const opened1 = await legitLedger.transact('legit-pod-pilot', {
+            action: 'open',
+            planet: 'nova:128',
+            state: legitAuthority.state,
+            revision: legitAuthority.balance.revision,
+        });
+        const boughtPod1 = await legitLedger.transact('legit-pod-pilot', {
+            action: 'buy',
+            planet: 'nova:128',
+            item: 'nova:188',
+            outfits: [['nova:128', 1]],
+            state: { ...legitAuthority.state, credits: opened1.credits, combatResources: opened1.balance },
+            revision: legitAuthority.balance.revision,
+        });
+        expect(legitAuthority.installedOutfits.get('nova:188')).toBe(1);
+        await legitLedger.transact('legit-pod-pilot', {
+            action: 'close',
+            planet: 'nova:128',
+            state: { ...legitAuthority.state, credits: boughtPod1.credits, combatResources: boughtPod1.balance },
+            revision: legitAuthority.balance.revision,
+        });
+
+        const bayEpochBeforeDeath = legitAuthority.bayResetEpoch;
+        const legitWorld = await makeWorld();
+        const legitPlayer = new Entity('legit-player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(PlayerStateComponent, legitState)
+            .addComponent(CombatAuthorityComponent, legitAuthority)
+            .addComponent(ShipComponent, { id: 'nova:200' })
+            .addComponent(ShipDataComponent, carrierHull)
+            .addComponent(OutfitsStateComponent, new Map([
+                ['nova:188', { count: 1 }],
+                ['nova:128', { count: 1 }],
+            ]))
+            .addComponent(MovementStateComponent, {
+                accelerating: 0,
+                position: new Position(42, 24),
+                rotation: new Angle(0),
+                turnBack: false,
+                turning: 0,
+                turnTo: new Angle(0),
+                velocity: new Vector(0, 0),
+            })
+            .addComponent(ShieldComponent, new Stat({ current: 0, recharge: 0, max: 200 }))
+            .addComponent(ArmorComponent, new Stat({ current: 0, recharge: 0, max: 200 }))
+            .addComponent(DisabledComponent, true)
+            .addComponent(DestructionStartedComponent, true);
+        legitWorld.entities.set('legit-player', legitPlayer);
+
+        legitWorld.emitNow(DeathEvent, time, ['legit-player']);
+        legitWorld.step();
+        const legitDeath = legitPlayer.components.get(PlayerDeathComponent)!;
+        expect(legitDeath.escapePodOutfitId).toBe('nova:188');
+        time.time = legitDeath.respawnAt!;
+        legitWorld.step();
+
+        expect(legitPlayer.components.get(ShipComponent)?.id).toBe('nova:200');
+        expect(legitPlayer.components.get(OutfitsStateComponent)?.has('nova:188')).toBeFalse();
+        expect(legitAuthority.installedOutfits.has('nova:188')).toBeFalse();
+        expect(legitAuthority.bayResetEpoch).toBeGreaterThan(bayEpochBeforeDeath);
+
+        // Docking back on Earth must allow re-buying the max:1 Escape Pod without lockout.
+        const opened2 = await legitLedger.transact('legit-pod-pilot', {
+            action: 'open',
+            planet: 'nova:128',
+            state: legitAuthority.state,
+            revision: legitAuthority.balance.revision,
+        });
+        const boughtPod2 = await legitLedger.transact('legit-pod-pilot', {
+            action: 'buy',
+            planet: 'nova:128',
+            item: 'nova:188',
+            outfits: [['nova:128', 1]],
+            state: { ...legitAuthority.state, credits: opened2.credits, combatResources: opened2.balance },
+            revision: legitAuthority.balance.revision,
+        });
+        expect(boughtPod2.credits).toBe(30_000);
+        expect(legitAuthority.installedOutfits.get('nova:188')).toBe(1);
     });
 });

@@ -923,13 +923,22 @@ function resolvePlayerDeath(
             : undefined;
         const visualDuration = explosionVisualDurationMs(explosion);
         const gameData = world.resources.get(GameDataResource);
-        const escapePodOutfitId = outfits && gameData
+        const conquest = isArenaMode(playerState);
+        const authority = entity.components.get(CombatAuthorityComponent);
+        const escapePodSource = conquest && authority
+            ? (authority.retired
+                ? undefined
+                : new Map(
+                    [...authority.installedOutfits.entries()]
+                        .map(([id, count]) => [id, { count }] as const),
+                ))
+            : outfits;
+        const escapePodOutfitId = escapePodSource && gameData
             ? findEscapePodOutfit(
-                outfits,
+                escapePodSource,
                 id => gameData.data.Outfit.getCached(id),
             )
             : undefined;
-        const conquest = isArenaMode(playerState);
         const outcome = conquest
             ? 'escaped' as const
             : outfits
@@ -1048,17 +1057,38 @@ function resolvePlayerRespawn(
         if (death.outcome === 'escaped') {
             const conquest = isArenaMode(playerState);
             const currentOutfits = entity.components.get(OutfitsStateComponent);
-            if (conquest && death.escapePodOutfitId && currentOutfits) {
+            const authority = entity.components.get(CombatAuthorityComponent);
+            if (conquest && death.escapePodOutfitId && (currentOutfits || (authority && !authority.retired))) {
                 // In Galactic Conquest, an installed Escape Pod acts as Hull
                 // Insurance: consume 1 Escape Pod and keep the current ship
                 // and outfits intact!
-                const podEntry = currentOutfits.get(death.escapePodOutfitId);
-                if (podEntry && podEntry.count > 1) {
-                    currentOutfits.set(death.escapePodOutfitId, { count: podEntry.count - 1 });
-                } else {
-                    currentOutfits.delete(death.escapePodOutfitId);
+                if (authority && !authority.retired) {
+                    const prevAuth = authority.installedOutfits.get(death.escapePodOutfitId) ?? 0;
+                    if (prevAuth > 1) {
+                        authority.installedOutfits.set(death.escapePodOutfitId, prevAuth - 1);
+                    } else {
+                        authority.installedOutfits.delete(death.escapePodOutfitId);
+                    }
+                    if (currentOutfits) {
+                        const nextOutfits = new Map(currentOutfits);
+                        const nextCount = authority.installedOutfits.get(death.escapePodOutfitId) ?? 0;
+                        if (nextCount > 0) {
+                            nextOutfits.set(death.escapePodOutfitId, { count: nextCount });
+                        } else {
+                            nextOutfits.delete(death.escapePodOutfitId);
+                        }
+                        entity.components.set(OutfitsStateComponent, nextOutfits);
+                    }
+                } else if (currentOutfits) {
+                    const nextOutfits = new Map(currentOutfits);
+                    const podEntry = nextOutfits.get(death.escapePodOutfitId);
+                    if (podEntry && podEntry.count > 1) {
+                        nextOutfits.set(death.escapePodOutfitId, { count: podEntry.count - 1 });
+                    } else {
+                        nextOutfits.delete(death.escapePodOutfitId);
+                    }
+                    entity.components.set(OutfitsStateComponent, nextOutfits);
                 }
-                entity.components.set(OutfitsStateComponent, currentOutfits);
             } else {
                 const gameData = world.resources.get(GameDataResource);
                 const basicHull = gameData?.data.Ship.getCached(
@@ -1090,7 +1120,6 @@ function resolvePlayerRespawn(
                     return;
                 }
 
-                const authority = entity.components.get(CombatAuthorityComponent);
                 const carriedLicenses: Array<[string, { count: number }]> = conquest
                     ? (authority
                         ? (authority.retired
