@@ -38,6 +38,7 @@ export const DamagedEvent = new EcsEvent<{
     damager: string,
     scale?: number,
     fromExplosion?: boolean,
+    asteroidMiner?: boolean,
 }>('DamagedEvent');
 
 export const AppliedDamageEvent = new EcsEvent<{

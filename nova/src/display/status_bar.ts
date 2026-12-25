@@ -1670,15 +1670,31 @@ const DrawStatusBarTarget = new System({
             }
             const asteroidResult = runQuery(AsteroidTargetInfoQuery, target)[0];
             if (asteroidResult) {
-                const [, asteroidData, armor, asteroidGraphic] = asteroidResult;
-                const name = asteroidData?.name || 'Asteroid';
-                const commodity = asteroidData?.yield.commodity;
+                const [asteroid, asteroidData, armor, asteroidGraphic] = asteroidResult;
+                const rarity = asteroid.rarity;
+                let name: string;
+                if (asteroid.isComet) {
+                    name = rarity === 'jackpot' ? 'Exotic Comet' : 'Comet';
+                } else if (rarity === 'jackpot') {
+                    name = 'Exotic Asteroid';
+                } else if (rarity === 'rare') {
+                    name = 'Rare Asteroid';
+                } else {
+                    name = asteroidData?.name || 'Asteroid';
+                }
+                const preRolledCommodity = asteroid.commodity;
+                const dataCommodity = asteroidData?.yield.commodity;
                 const yieldQty = asteroidData?.yield.quantity ?? 0;
-                const subtitle = commodity && yieldQty > 0
-                    ? `Yield: ${commodity}`
-                    : 'Barren Asteroid';
+                const subtitle = preRolledCommodity
+                    ? `Yield: ${preRolledCommodity}`
+                    : (dataCommodity && yieldQty > 0
+                        ? `Yield: ${dataCommodity}`
+                        : 'Barren Asteroid');
+                const government = (asteroid.isComet || rarity === 'rare' || rarity === 'jackpot')
+                    ? (rarity === 'jackpot' ? 'EXOTIC' : 'RARE')
+                    : undefined;
                 statusBar.drawTarget(
-                    { name, subtitle },
+                    { name, subtitle, ...(government ? { government } : {}) },
                     undefined,
                     armor?.percent,
                     undefined,

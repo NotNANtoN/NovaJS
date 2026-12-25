@@ -21,9 +21,16 @@ import { Time, TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Query } from 'nova_ecs/query';
 import { v4 } from 'uuid';
 import { System } from 'nova_ecs/system';
+import {
+    AsteroidComponent,
+    AsteroidDataComponent,
+    computeAsteroidMass,
+    LastAsteroidImpactComponent,
+} from './asteroid_physics';
 import { BlastDamageComponent } from './blast_plugin';
+import { HitboxHullComponent } from './collisions_plugin';
 import { ArmorComponent, IonizationColorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
-import { ProjectileComponent } from './projectile_data';
+import { ProjectileComponent, ProjectileDataComponent } from './projectile_data';
 import { markShipOutfitsHull, ShipComponent, ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { Position } from 'nova_ecs/datatypes/position';
@@ -120,6 +127,75 @@ export {
 };
 
 /**
+ * Shared unshielded-target (asteroid / projectile) armor damage formula used by
+ * both authoritative server `DamageSystem` and browser `applyOptimisticClientHitDamage`
+ * so client health-bar prediction and server damage stay 100% identical.
+ */
+export function computeUnshieldedTargetArmorDamage(
+    rawDamage: WeaponDamage,
+    options: {
+        isProjectile: boolean;
+        isShip: boolean;
+        shooter?: Entity;
+        asteroidMiner?: boolean;
+    },
+): number {
+    const { isProjectile, isShip, shooter, asteroidMiner } = options;
+    const isAsteroidLike = !isProjectile && !isShip;
+    let asteroidBonus = 1;
+    if (isAsteroidLike) {
+        if (asteroidMiner) {
+            asteroidBonus *= 10;
+        }
+        if (shooter) {
+            const shooterOutfits = shooter.components.get(OutfitsStateComponent);
+            const shooterPlayer = shooter.components.get(PlayerStateComponent);
+            if (
+                isArenaMode(shooterPlayer)
+                || shooter.components.has(ConquestBotComponent)
+            ) {
+                asteroidBonus *= 1.5;
+            }
+            const drillCount = shooterOutfits?.get('conquest:seismic_drill')?.count ?? 0;
+            if (drillCount > 0) {
+                asteroidBonus *= (1 + 1.5 * drillCount);
+            }
+        }
+    }
+    const energyFactor = isAsteroidLike ? 0.65 : 0.5;
+    return (rawDamage.armor + rawDamage.shield * energyFactor) * asteroidBonus;
+}
+
+function computeHitDirection(
+    targetPosition: { readonly x: number; readonly y: number },
+    damagerMovement: MovementState,
+    isBlastOrExplosion: boolean,
+    isDamagerProjectile: boolean,
+): { x: number; y: number } | undefined {
+    if (isBlastOrExplosion) {
+        const ox = targetPosition.x - damagerMovement.position.x;
+        const oy = targetPosition.y - damagerMovement.position.y;
+        const lenSq = ox * ox + oy * oy;
+        if (lenSq === 0 || !Number.isFinite(lenSq)) {
+            return undefined;
+        }
+        const invLen = 1 / Math.sqrt(lenSq);
+        return { x: ox * invLen, y: oy * invLen };
+    }
+    if (isDamagerProjectile) {
+        const vx = damagerMovement.velocity.x;
+        const vy = damagerMovement.velocity.y;
+        const vLenSq = vx * vx + vy * vy;
+        if (Number.isFinite(vLenSq) && vLenSq > 1) {
+            const invLen = 1 / Math.sqrt(vLenSq);
+            return { x: vx * invLen, y: vy * invLen };
+        }
+    }
+    const theta = damagerMovement.rotation.angle;
+    return { x: Math.sin(theta), y: -Math.cos(theta) };
+}
+
+/**
  * Optimistically updates a replicated target's local Shield / Armor values on
  * the browser when hit by the local player's own predicted projectile or beam.
  * Clamps armor above 0 (`0.5`) so the client never triggers local zero-armor
@@ -132,6 +208,7 @@ export function applyOptimisticClientHitDamage(
     rawDamage: WeaponDamage,
     scale = 1,
     shooter?: Entity,
+    asteroidMiner?: boolean,
 ): void {
     if (
         target.components.has(PlayerDeathComponent)
@@ -147,23 +224,12 @@ export function applyOptimisticClientHitDamage(
 
     let armorDamage = rawDamage.armor;
     if ((isProjectile || !isShip) && !hasShield) {
-        let asteroidBonus = 1;
-        if (!isProjectile && !isShip && shooter) {
-            const shooterOutfits = shooter.components.get(OutfitsStateComponent);
-            const shooterPlayer = shooter.components.get(PlayerStateComponent);
-            if (
-                isArenaMode(shooterPlayer)
-                || shooter.components.has(ConquestBotComponent)
-            ) {
-                asteroidBonus *= 2.5;
-            }
-            const drillCount = shooterOutfits?.get('conquest:seismic_drill')?.count ?? 0;
-            if (drillCount > 0) {
-                asteroidBonus *= (1 + 1.5 * drillCount);
-            }
-        }
-        const energyFactor = (!isProjectile && !isShip) ? 1 : 0.5;
-        armorDamage = (rawDamage.armor + rawDamage.shield * energyFactor) * asteroidBonus;
+        armorDamage = computeUnshieldedTargetArmorDamage(rawDamage, {
+            isProjectile,
+            isShip,
+            shooter,
+            asteroidMiner,
+        });
     }
 
     if (shield && !rawDamage.passThroughShield) {
@@ -268,7 +334,7 @@ const DamageSystem = new System({
         Optional(MultiplayerData), GetEntity, Entities,
         Optional(SystemIdResource), Optional(CombatTelemetryResource),
         Optional(ArenaProtectionStateResource)] as const,
-    step(emit, emitNow, { damage, scale = 1, damager, fromExplosion },
+    step(emit, emitNow, { damage, scale = 1, damager, fromExplosion, asteroidMiner },
         shield, armor, ionization, ionizationColor, isProjectile, playerDeath,
         time, uuid, platform, multiplayer, entity, entities, systemId, telemetry,
         protectionState) {
@@ -477,36 +543,32 @@ const DamageSystem = new System({
             }
         }
         if ((isProjectile || !isShip) && !hasShield) {
-            // Unshielded targets (projectiles and asteroids) absorb the
+            // Unshielded targets (projectiles and asteroids) absorb part of the
             // weapon's shield energy into armor damage so energy blasters
-            // can effectively mine rocks as well as swat missiles.
-            let asteroidBonus = 1;
+            // can mine rocks as well as swat missiles.
+            let shooterEnt: Entity | undefined;
+            let effectiveAsteroidMiner = Boolean(asteroidMiner);
             if (!isProjectile && !isShip && damager) {
                 const damagerEnt = entities.get(damager);
+                if (!effectiveAsteroidMiner) {
+                    effectiveAsteroidMiner = Boolean(
+                        damagerEnt?.components.get(ProjectileDataComponent)?.asteroidMiner,
+                    );
+                }
                 const shooterId = damagerEnt?.components.get(SourceComponent)
                     ?? damagerEnt?.components.get(OwnerComponent)?.owner
                     ?? parseLoggedShotEntityId(damager)?.source
                     ?? damager;
-                const shooterEnt = entities.get(shooterId);
-                const shooterOutfits = shooterEnt?.components.get(OutfitsStateComponent);
-                const shooterPlayer = shooterEnt?.components.get(PlayerStateComponent);
-                if (
-                    isArenaMode(shooterPlayer)
-                    || shooterEnt?.components.has(ConquestBotComponent)
-                ) {
-                    // In Galactic Conquest, boost asteroid mining damage so starter
-                    // blasters (e.g. Shuttle / Viper Light Blasters) break rocks briskly.
-                    asteroidBonus *= 2.5;
-                }
-                const drillCount = shooterOutfits?.get('conquest:seismic_drill')?.count ?? 0;
-                if (drillCount > 0) {
-                    asteroidBonus *= (1 + 1.5 * drillCount);
-                }
+                shooterEnt = entities.get(shooterId);
             }
-            const energyFactor = (!isProjectile && !isShip) ? 1 : 0.5;
             damage = {
                 ...damage,
-                armor: (damage.armor + damage.shield * energyFactor) * asteroidBonus,
+                armor: computeUnshieldedTargetArmorDamage(damage, {
+                    isProjectile: Boolean(isProjectile),
+                    isShip,
+                    shooter: shooterEnt,
+                    asteroidMiner: effectiveAsteroidMiner,
+                }),
             };
         }
 
@@ -553,6 +615,28 @@ const DamageSystem = new System({
                 );
                 armorScale = scale * overflowFraction;
             }
+        }
+        if (platform === 'node' && entity.components.has(AsteroidComponent)) {
+            const damagerEnt = damager ? entities.get(damager) : undefined;
+            const targetMov = entity.components.get(MovementStateComponent);
+            const damagerMov = damagerEnt?.components.get(MovementStateComponent);
+            const isBlast = Boolean(damagerEnt?.components.has(BlastDamageComponent));
+            const isDamagerProjectile = Boolean(damagerEnt?.components.has(ProjectileComponent));
+            const hitDir = targetMov && damagerMov
+                ? computeHitDirection(
+                    targetMov.position,
+                    damagerMov,
+                    Boolean(fromExplosion || isBlast),
+                    isDamagerProjectile,
+                )
+                : undefined;
+            entity.components.set(LastAsteroidImpactComponent, {
+                impact: scaledKnockback,
+                damage: Math.max(0, damage.armor * armorScale),
+                dirX: hitDir?.x ?? 0,
+                dirY: hitDir?.y ?? 0,
+                fromExplosion: Boolean(fromExplosion || isBlast),
+            });
         }
         if (armor) {
             const previousArmor = armor.current;
@@ -702,7 +786,11 @@ const ShipDeathBlastSystem = new System({
     }
 });
 
-const MovementQuery = new Query([MovementStateComponent, Optional(BlastDamageComponent)] as const);
+const MovementQuery = new Query([
+    MovementStateComponent,
+    Optional(BlastDamageComponent),
+    Optional(ProjectileComponent),
+] as const);
 function authorsMovementState(
     platform: Platform,
     owner: string | undefined,
@@ -728,9 +816,12 @@ const KnockbackSystem = new System({
         Optional(ShipPhysicsComponent), RunQuery,
         Optional(MultiplayerData), PlatformResource,
         Optional(RemoteMovementPresentationComponent),
-        Optional(TimeResource), GetEntity] as const,
+        Optional(TimeResource), GetEntity,
+        Optional(AsteroidComponent), Optional(AsteroidDataComponent),
+        Optional(HitboxHullComponent)] as const,
     step({ knockback, damager, fromExplosion }, movementState, _movementPhysics,
-        shipPhysics, runQuery, multiplayer, platform, presentation, time, entity) {
+        shipPhysics, runQuery, multiplayer, platform, presentation, time, entity,
+        asteroid, asteroidData, hitboxHull) {
         if (!knockback) {
             return;
         }
@@ -750,37 +841,35 @@ const KnockbackSystem = new System({
         if (!val[0]) {
             return;
         }
-        const [otherMovement, isBlast] = val[0];
+        const [otherMovement, isBlast, otherProjectile] = val[0];
 
         let targetMass = 1;
-        if (shipPhysics) {
+        let maxDeltaV = Infinity;
+        if (asteroid) {
+            targetMass = computeAsteroidMass(asteroid, asteroidData, hitboxHull);
+            maxDeltaV = asteroid.isComet ? 10 : asteroid.isSwarm ? 18 : 26;
+        } else if (shipPhysics) {
             targetMass = shipPhysics.mass || 1;
         }
 
-        const magnitude = knockback / targetMass * 5;
+        let magnitude = knockback / targetMass * 5;
         if (!Number.isFinite(magnitude) || magnitude === 0) {
             return;
         }
-        let impX: number;
-        let impY: number;
-        if (isBlast || fromExplosion) {
-            const ox = movementState.position.x - otherMovement.position.x;
-            const oy = movementState.position.y - otherMovement.position.y;
-            const lenSq = ox * ox + oy * oy;
-            // A blast commonly originates exactly at its victim's position.
-            // Normalizing that zero vector throws and aborts the entire world
-            // step, freezing every ship in the system.
-            if (lenSq === 0) {
-                return;
-            }
-            const invLen = magnitude / Math.sqrt(lenSq);
-            impX = ox * invLen;
-            impY = oy * invLen;
-        } else {
-            const theta = otherMovement.rotation.angle;
-            impX = Math.sin(theta) * magnitude;
-            impY = -Math.cos(theta) * magnitude;
+        if (Number.isFinite(maxDeltaV) && Math.abs(magnitude) > maxDeltaV) {
+            magnitude = Math.sign(magnitude) * maxDeltaV;
         }
+        const hitDir = computeHitDirection(
+            movementState.position,
+            otherMovement,
+            Boolean(isBlast || fromExplosion),
+            Boolean(otherProjectile),
+        );
+        if (!hitDir) {
+            return;
+        }
+        const impX = hitDir.x * magnitude;
+        const impY = hitDir.y * magnitude;
         if (!Number.isFinite(impX) || !Number.isFinite(impY)
             || (impX === 0 && impY === 0)) {
             return;

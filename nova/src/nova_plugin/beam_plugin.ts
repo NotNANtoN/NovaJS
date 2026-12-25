@@ -637,6 +637,7 @@ const BeamCollisionSystem = new System({
                     beamData.damage,
                     scale,
                     shooterEntity,
+                    beamData.asteroidMiner,
                 );
                 contact.target = collision.other;
                 contact.position = { x: hitPoint.x, y: hitPoint.y };
@@ -647,7 +648,12 @@ const BeamCollisionSystem = new System({
             self.components.set(BeamContactComponent, contact);
         }
 
-        emitNow(DamagedEvent, { damage: beamData.damage, damager: uuid, scale }, [collision.other]);
+        emitNow(DamagedEvent, {
+            damage: beamData.damage,
+            damager: uuid,
+            scale,
+            ...(beamData.asteroidMiner ? { asteroidMiner: true } : {}),
+        }, [collision.other]);
     }
 });
 

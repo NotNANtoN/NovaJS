@@ -1,10 +1,20 @@
-import { AsteroidData } from 'novadatainterface/AsteroidData';
 import type { ShipData } from 'novadatainterface/ShipData';
 import * as t from 'io-ts';
 import { Entities, UUID, GetEntity, Emit } from 'nova_ecs/arg_types';
 import { SoundEvent } from './sound_event';
 import { CollisionSystem, HitboxHullComponent, Hull } from './collisions_plugin';
-import { PlayerDeathComponent } from './death_plugin';
+import { PlayerDeathComponent } from './damage_events';
+import {
+    AsteroidComponent,
+    AsteroidDataComponent,
+    AsteroidType,
+    computeAsteroidMaxArmor,
+    computeFragmentKinematics,
+    computeOreKinematics,
+    LastAsteroidImpactComponent,
+    rollArenaAsteroidCargo,
+} from './asteroid_physics';
+export { AsteroidComponent, AsteroidDataComponent, AsteroidType };
 import { DestructionStartedComponent } from './destruction_state';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { BoardingNoticeComponent } from './boarding_notice';
@@ -55,7 +65,6 @@ import { ExternalImpulsePlugin } from './external_impulse';
 import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
 import {
     CONQUEST_BASE_MAGNET_RADIUS,
-    CONQUEST_FRONTIER_SYSTEM,
     CONQUEST_MAGNET_ACCEL,
     CONQUEST_ORE_SCATTER_DELAY_MS,
     CONQUEST_UPGRADED_MAGNET_RADIUS,
@@ -65,9 +74,7 @@ import {
     ConquestCargoRarity,
     ConquestCargoRarityCodec,
     conquestCargoRarity,
-    rollConquestAsteroidCommodity,
 } from './conquest_cargo';
-import { megaSystemBeltRingForRadius } from './mega_system_layout';
 import { isArenaRealmMode, isFfaMegaRealmMode, RealmModeResource } from './realm';
 import { ServerReconciliationResource } from './server_reconciliation';
 import { SystemIdResource } from './system_id_resource';
@@ -317,25 +324,6 @@ export function enforceOreEntityCap(
     }
 }
 
-export const AsteroidType = t.intersection([
-    t.type({
-        id: t.string,
-        /** Signed tumble rate in radians per second. */
-        spin: t.number,
-    }),
-    t.partial({
-        /** True for fast-moving icy comets that drop rich rare cargo without fragmenting. */
-        isComet: t.boolean,
-        /** True for solar-slingshot cluster asteroids curved by central star gravity. */
-        isSwarm: t.boolean,
-    }),
-]);
-export type AsteroidType = t.TypeOf<typeof AsteroidType>;
-export const AsteroidComponent = new Component<AsteroidType>('Asteroid');
-
-export const AsteroidDataComponent =
-    new Component<AsteroidData>('AsteroidData');
-
 export const OreType = t.intersection([
     t.type({
         /** The asteroid this came from, used to look up the ore artwork. */
@@ -402,12 +390,19 @@ export function oreChunkTons(quantity: number): number[] {
         base + (index < remainder ? 1 : 0));
 }
 
+export interface MakeAsteroidOptions {
+    commodity?: string;
+    rarity?: ConquestCargoRarity;
+    isFragment?: boolean;
+}
+
 export function makeAsteroid(
     asteroidId: string,
     position: Position,
     velocity = randomDrift(ASTEROID_DRIFT_SPEED),
     isComet = false,
     isSwarm = false,
+    options?: MakeAsteroidOptions,
 ): Entity {
     const asteroid = new Entity(isComet ? `comet ${asteroidId}` : `asteroid ${asteroidId}`);
     asteroid.components.set(AsteroidComponent, {
@@ -415,6 +410,9 @@ export function makeAsteroid(
         spin: randomSpin(isComet ? ASTEROID_MAX_SPIN * 1.8 : ASTEROID_MAX_SPIN),
         ...(isComet ? { isComet: true } : {}),
         ...(isSwarm ? { isSwarm: true } : {}),
+        ...(options?.commodity !== undefined ? { commodity: options.commodity } : {}),
+        ...(options?.rarity !== undefined ? { rarity: options.rarity } : {}),
+        ...(options?.isFragment ? { isFragment: true } : {}),
     });
     asteroid.components.set(MovementStateComponent, {
         accelerating: 0,
@@ -493,15 +491,34 @@ const AsteroidVulnerabilityProvider = Provide({
 const AsteroidArmorProvider = Provide({
     name: 'AsteroidArmorProvider',
     provided: ArmorComponent,
-    update: [AsteroidDataComponent],
-    args: [AsteroidDataComponent, Optional(ArmorComponent)] as const,
-    factory: (data, armor) => new Stat({
-        current: armor?.current ?? data.strength,
-        max: data.strength,
-        min: 0,
-        // Rock does not heal.
-        recharge: 0,
-    }),
+    after: [AsteroidDataProvider],
+    update: [AsteroidDataComponent, AsteroidComponent],
+    args: [
+        AsteroidComponent,
+        AsteroidDataComponent,
+        Optional(ArmorComponent),
+        Optional(RealmModeResource),
+        Optional(PlatformResource),
+    ] as const,
+    factory: (asteroid, data, armor, realmMode, platform) => {
+        if (platform === 'browser' && armor && armor.max > 0) {
+            return armor;
+        }
+        const maxArmor = computeAsteroidMaxArmor(data, asteroid, realmMode);
+        if (armor) {
+            const nextCurrent = Math.max(0, Math.min(maxArmor, armor.current));
+            armor.max = maxArmor;
+            armor.current = nextCurrent;
+            return armor;
+        }
+        return new Stat({
+            current: maxArmor,
+            max: maxArmor,
+            min: 0,
+            // Rock does not heal.
+            recharge: 0,
+        });
+    },
 });
 
 const AsteroidMovementPhysicsProvider = Provide({
@@ -624,9 +641,10 @@ const AsteroidDestroyedSystem = new System({
     args: [AsteroidComponent, AsteroidDataComponent, ArmorComponent,
         MovementStateComponent, UUID, Entities, MultiplayerData,
         PlatformResource, EntityBudgetResource, TimeResource,
-        OreCollectorsQuery, Optional(SystemIdResource), Optional(RealmModeResource)] as const,
+        OreCollectorsQuery, Optional(SystemIdResource), Optional(RealmModeResource),
+        Optional(LastAsteroidImpactComponent)] as const,
     step(asteroid, data, armor, movement, selfUuid, entities, multiplayer,
-        platform, budget, time, collectors, systemId, realmMode) {
+        platform, budget, time, collectors, systemId, realmMode, lastImpact) {
         if (platform !== 'node' || multiplayer.owner !== 'server') {
             return;
         }
@@ -640,11 +658,6 @@ const AsteroidDestroyedSystem = new System({
         const conquestActive = isArenaRealmMode(realmMode)
             || collectors.some(([, pState]) => isArenaMode(pState));
 
-        // Each new entity needs its own Position instance, because the movement
-        // system mutates it in place.
-        const origin = () => new Position(
-            movement.position.x, movement.position.y);
-
         let activeAsteroids = 0;
         for (const ent of entities.values()) {
             if (ent.components.has(AsteroidComponent)) {
@@ -654,28 +667,60 @@ const AsteroidDestroyedSystem = new System({
         const isComet = Boolean(asteroid.isComet);
         const isSwarm = Boolean(asteroid.isSwarm);
         const isMega = isFfaMegaRealmMode(realmMode);
-        const maxFragments = isComet || isSwarm || activeAsteroids >= (isMega ? 44 : 24) ? 0 : data.fragmentCount;
-        for (let index = 0; index < maxFragments; index++) {
+
+        let commodity: string | undefined;
+        let rarity: ConquestCargoRarity | undefined;
+        if (conquestActive) {
+            if (asteroid.commodity !== undefined) {
+                commodity = asteroid.commodity;
+                rarity = asteroid.rarity ?? conquestCargoRarity(asteroid.commodity);
+            } else {
+                const rolled = rollArenaAsteroidCargo({
+                    rawYieldCommodity: data.yield.commodity,
+                    systemId,
+                    isMega,
+                    isComet,
+                    isSwarm,
+                    position: movement.position,
+                });
+                commodity = rolled.commodity;
+                rarity = rolled.rarity;
+            }
+        } else {
+            commodity = asteroid.commodity ?? (isComet ? 'Superconducting Lattice' : data.yield.commodity);
+            rarity = asteroid.rarity;
+        }
+
+        const maxFragments = isComet || isSwarm || activeAsteroids >= (isMega ? 44 : 24)
+            ? 0
+            : data.fragmentCount;
+        const fragmentKinematics = maxFragments > 0 && data.fragments.length > 0
+            ? computeFragmentKinematics({
+                parentPosition: movement.position,
+                parentVelocity: movement.velocity,
+                count: maxFragments,
+                lastImpact,
+                isComet,
+                applyOffset: conquestActive,
+            })
+            : [];
+        for (let index = 0; index < fragmentKinematics.length; index++) {
             const fragmentId = data.fragments[index % data.fragments.length];
             if (!fragmentId) {
                 break;
             }
-            let fragment: Entity;
-            if (conquestActive) {
-                const angle = (index / Math.max(1, data.fragmentCount)) * Math.PI * 2
-                    + (Math.random() - 0.5) * 0.5;
-                const fragPos = new Position(
-                    movement.position.x + Math.cos(angle) * 20,
-                    movement.position.y + Math.sin(angle) * 20,
-                );
-                const fragVel = new Vector(
-                    Math.cos(angle) * (ASTEROID_DRIFT_SPEED * 1.2),
-                    Math.sin(angle) * (ASTEROID_DRIFT_SPEED * 1.2),
-                );
-                fragment = makeAsteroid(fragmentId, fragPos, fragVel);
-            } else {
-                fragment = makeAsteroid(fragmentId, origin());
-            }
+            const kinematics = fragmentKinematics[index]!;
+            const fragment = makeAsteroid(
+                fragmentId,
+                kinematics.position,
+                kinematics.velocity,
+                false,
+                false,
+                {
+                    ...(conquestActive && commodity !== undefined ? { commodity, rarity } : {}),
+                    isFragment: true,
+                },
+            );
             if (!reserveEntity(budget, fragment, 'asteroid')) {
                 break;
             }
@@ -683,27 +728,6 @@ const AsteroidDestroyedSystem = new System({
             entities.set(uuid(), fragment);
         }
 
-        const effectiveDropSystemId = (isComet || isSwarm)
-            ? CONQUEST_FRONTIER_SYSTEM
-            : isMega
-                ? (() => {
-                    const ring = megaSystemBeltRingForRadius(
-                        Math.hypot(movement.position.x, movement.position.y),
-                    );
-                    if (ring === 'inner_rare' || (ring === 'mid_industrial' && Math.random() < 0.35)) {
-                        return CONQUEST_FRONTIER_SYSTEM;
-                    }
-                    return systemId;
-                })()
-                : systemId;
-        const conquestRoll = conquestActive
-            ? rollConquestAsteroidCommodity(
-                isComet ? 'Superconducting Lattice' : data.yield.commodity,
-                effectiveDropSystemId,
-            )
-            : undefined;
-        const commodity = conquestRoll?.commodity ?? (isComet ? 'Superconducting Lattice' : data.yield.commodity);
-        const rarity = conquestRoll?.rarity;
         const baseYield = data.yield.quantity > 0
             ? data.yield.quantity
             : (conquestActive ? 3 : 0);
@@ -711,33 +735,34 @@ const AsteroidDestroyedSystem = new System({
         if (commodity && yieldQty > 0) {
             const chunks = oreChunkTons(yieldQty);
             enforceOreEntityCap(entities, chunks.length, MAX_ACTIVE_ORE_ENTITIES, budget);
+            const oreKinematics = computeOreKinematics({
+                parentPosition: movement.position,
+                parentVelocity: movement.velocity,
+                count: chunks.length,
+                lastImpact,
+                isComet,
+                applyOffset: conquestActive,
+            });
             for (let idx = 0; idx < chunks.length; idx++) {
-                const tons = chunks[idx];
-                let ore: Entity;
-                if (conquestActive) {
-                    const angle = (idx / Math.max(1, chunks.length)) * Math.PI * 2
-                        + (Math.random() - 0.5) * 0.6;
-                    const speed = 36 + Math.random() * 28;
-                    const chunkPos = new Position(
-                        movement.position.x + Math.cos(angle) * 22,
-                        movement.position.y + Math.sin(angle) * 22,
-                    );
-                    const chunkVel = new Vector(
-                        Math.cos(angle) * speed,
-                        Math.sin(angle) * speed,
-                    );
-                    ore = makeOre(
+                const tons = chunks[idx]!;
+                const kinematics = oreKinematics[idx]!;
+                const ore = conquestActive
+                    ? makeOre(
                         asteroid.id,
                         commodity,
                         tons,
-                        chunkPos,
-                        chunkVel,
+                        kinematics.position,
+                        kinematics.velocity,
                         time.time,
                         rarity,
+                    )
+                    : makeOre(
+                        asteroid.id,
+                        commodity,
+                        tons,
+                        kinematics.position,
+                        kinematics.velocity,
                     );
-                } else {
-                    ore = makeOre(asteroid.id, commodity, tons, origin());
-                }
                 if (!reserveEntity(budget, ore, 'asteroid')) {
                     break;
                 }
@@ -902,6 +927,7 @@ export const AsteroidPlugin: Plugin = {
         }
         world.addComponent(AsteroidComponent);
         world.addComponent(AsteroidDataComponent);
+        world.addComponent(LastAsteroidImpactComponent);
         world.addComponent(OreComponent);
         world.addComponent(CargoScoopOutfitComponent);
         world.addComponent(HitboxHullComponent);

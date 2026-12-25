@@ -18,6 +18,9 @@ import { PlatformResource } from './platform_plugin';
 // Damage done by a blast.
 export const BlastDamageComponent = new Component<WeaponDamage>('BlastComponent');
 
+/** Optional marker forwarded from a weapon with `Flags2 0x8000` (`asteroidMiner`). */
+export const BlastAsteroidMinerComponent = new Component<boolean>('BlastAsteroidMinerComponent');
+
 // A set of entities not to interact with. Usually just the entity that
 // the projectile already hit so damage is not applied twice.
 export const BlastIgnoreComponent = new Component<Set<string>>('BlastIgnoreComponent');
@@ -36,9 +39,10 @@ const BlastCollisionSystem = new System({
     args: [CollisionEvent, BlastDamageComponent,
         Optional(BlastIgnoreComponent), EmitNow, UUID, Entities,
         Optional(BlastShotComponent), Optional(PlatformResource),
-        Optional(TimeResource), Optional(MovementStateComponent)] as const,
+        Optional(TimeResource), Optional(MovementStateComponent),
+        Optional(BlastAsteroidMinerComponent)] as const,
     step(collision, damage, ignore, emitNow, uuid, entities, shot, platform,
-        time, movement) {
+        time, movement, asteroidMiner) {
         if (ignore?.has(collision.other)) {
             return;
         }
@@ -58,6 +62,7 @@ const BlastCollisionSystem = new System({
             damage,
             damager: uuid,
             fromExplosion: true,
+            ...(asteroidMiner ? { asteroidMiner: true } : {}),
         }, [collision.other])
     }
 });

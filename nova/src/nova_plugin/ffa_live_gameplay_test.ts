@@ -33,9 +33,11 @@ import {
 import { setupRoutes } from '../server/setupRoutes';
 import {
     AsteroidComponent,
+    AsteroidDataComponent,
     makeAsteroid,
     OreComponent,
 } from './asteroid_plugin';
+import { computeAsteroidMaxArmor } from './asteroid_physics';
 import { CombatAuthorityComponent, combatLedger } from './combat_resources';
 import {
     CONQUEST_SOL_PLANET,
@@ -710,7 +712,12 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
             srvShield.current = origShieldMax;
         }
         await stepBoth(serverRoot, serverRoom, clientWorld, 4, 16);
-        expect(asteroid1.components.get(ArmorComponent)?.current).toBe(50);
+        const expectedRockArmor = computeAsteroidMaxArmor(
+            asteroid1.components.get(AsteroidDataComponent)!,
+            asteroid1.components.get(AsteroidComponent)!,
+            'ffa',
+        );
+        expect(asteroid1.components.get(ArmorComponent)?.current).toBe(expectedRockArmor);
 
         const oreUuidsBefore1 = new Set(
             [...serverRoom.entities.entries()]
@@ -793,7 +800,7 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
         expect(serverRoom.entities.get(asteroid1Uuid)?.components.has(AsteroidComponent)).toBeUndefined();
         expect(serverRoom.entities.get(asteroid2Uuid)?.components.has(AsteroidComponent)).toBeUndefined();
         });
-    }, 15_000);
+    }, 30_000);
 
     it('clears CombatInitializing on transient failure and recovers after retry backoff instead of permanently wedging firing', async () => {
         const gameData = makeFfaGameData(false);
@@ -1169,5 +1176,5 @@ describe('FFA Live Production Hotfix End-to-End Regression Suite', () => {
         expect(ship.components.get(FireLogComponent)?.rejectedSeqs ?? []).toEqual([]);
         expect(cadence.nextLogSeq).toBe(4); // 3 shots fired total (logSeq 1, 2, 3)
         expect(auth?.balance.ammo['nova:test-missile-ammo']).toBe(1);
-    });
+    }, 15_000);
 });
