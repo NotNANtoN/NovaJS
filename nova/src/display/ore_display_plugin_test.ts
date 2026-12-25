@@ -24,6 +24,7 @@ import {
     oreVisualSpec,
     shouldOptimisticallyCollectOre,
 } from './ore_display_plugin';
+import { CommStatusBarResource, CommStatusBarState } from './comm_status_bar_plugin';
 import { PlanetaryHarvestDisplayPlugin } from './planetary_harvest_display_plugin';
 import { Space } from './space_resource';
 import { Stage } from './stage_resource';
@@ -278,13 +279,15 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
         expect(body.visible).toBeTrue();
     });
 
-    it('hides the PlanetaryHarvestDisplayPlugin prompt HUD immediately when the player ship is removed on landing', () => {
+    it('routes the PlanetaryHarvestDisplayPlugin prompt to CommStatusBar and clears immediately when the player ship is removed on landing', () => {
         const world = new World('harvest-hud-test');
         const stage = new PIXI.Container();
         const space = new PIXI.Container();
         stage.addChild(space);
+        const commBar = new CommStatusBarState();
         world.resources.set(Stage, stage);
         world.resources.set(Space, space);
+        world.resources.set(CommStatusBarResource, commBar);
         world.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
         world.addPlugin(TimePlugin);
         world.addPlugin(PlanetaryHarvestDisplayPlugin);
@@ -318,14 +321,15 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
         world.entities.set('player', player);
 
         world.step();
-        const hudPrompt = stage.children.find(c => c.label === 'PlanetaryHarvestPrompt');
-        expect(hudPrompt).toBeDefined();
-        expect(hudPrompt!.visible).toBeTrue();
+        expect(stage.children.find(c => c.label === 'PlanetaryHarvestPrompt')).toBeUndefined();
+        const active = commBar.resolve(0);
+        expect(active?.priority).toBe('harvest');
+        expect(active?.text).toContain('Luna');
 
-        // Landing removes the player ship entity from the world -> HUD prompt MUST hide immediately!
+        // Landing removes the player ship entity from the world -> CommStatusBar harvest slot MUST clear immediately!
         world.entities.delete('player');
         world.step();
-        expect(hudPrompt!.visible).toBeFalse();
+        expect(commBar.resolve(0)).toBeUndefined();
     });
 
     it('builds valid 3D meshes for all 6 collectible shapes and continuously advances 3D rotation over time', () => {
@@ -387,8 +391,10 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
         const stage = new PIXI.Container();
         const space = new PIXI.Container();
         stage.addChild(space);
+        const commBar = new CommStatusBarState();
         world.resources.set(Stage, stage);
         world.resources.set(Space, space);
+        world.resources.set(CommStatusBarResource, commBar);
         world.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
         world.addPlugin(TimePlugin);
         world.addPlugin(PlanetaryHarvestDisplayPlugin);
@@ -427,7 +433,7 @@ describe('OreDisplayPlugin & PlanetaryHarvestDisplayPlugin', () => {
             }));
 
         world.step();
-        const hudPrompt = stage.children.find(c => c.label === 'PlanetaryHarvestPrompt');
-        expect(hudPrompt?.visible ?? false).toBeFalse();
+        expect(stage.children.find(c => c.label === 'PlanetaryHarvestPrompt')).toBeUndefined();
+        expect(commBar.resolve(0)).toBeUndefined();
     });
 });

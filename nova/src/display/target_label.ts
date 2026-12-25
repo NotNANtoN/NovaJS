@@ -93,3 +93,47 @@ export function targetLabel(
     label.government = abbreviateTargetGovernment(government);
     return label;
 }
+
+/**
+ * Formats an AI model badge strictly when debug diagnostics are enabled (`?debug`).
+ * Always returns `undefined` during normal gameplay so internal RL labels never
+ * leak into the cockpit target CRT or floating space callsigns.
+ */
+export function formatDebugAiModelTag(
+    aiModel: string | undefined,
+    debugEnabled: boolean,
+): string | undefined {
+    if (!debugEnabled) {
+        return undefined;
+    }
+    if (aiModel === 'unified') return 'RL-UNI';
+    if (aiModel === 'v4') return 'RL-v4';
+    if (aiModel === 'v3') return 'RL-v3';
+    return undefined;
+}
+
+/**
+ * Formats a Conquest/FFA bot subtitle for the right-hand Target CRT.
+ * Normal play displays only the pilot callsign (EV Nova authentic); `?debug`
+ * appends tier, role/personality, and RL model diagnostics.
+ */
+export function formatBotTargetSubtitle(params: {
+    callsign: string;
+    tier: number;
+    inFfa: boolean;
+    personality?: string;
+    aiModel?: string;
+    debugEnabled: boolean;
+}): string {
+    const cleanCallsign = params.callsign.trim();
+    if (!params.debugEnabled) {
+        return cleanCallsign;
+    }
+    const aiTag = formatDebugAiModelTag(params.aiModel, true);
+    const aiSuffix = aiTag ? ` · ${aiTag}` : '';
+    if (params.inFfa) {
+        const role = (params.personality ?? 'raider').toUpperCase();
+        return `${cleanCallsign} · T${params.tier + 1} ${role}${aiSuffix}`;
+    }
+    return `${cleanCallsign} · Tier ${params.tier + 1}${aiSuffix}`;
+}

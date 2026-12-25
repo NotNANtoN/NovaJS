@@ -4,7 +4,13 @@ import {
     cycleRadialIndex,
     drawActionIcon,
     gamepadRadialSelection,
+    RADIAL_BAY_INNER_RADIUS,
+    RADIAL_BAY_OUTER_RADIUS,
+    RADIAL_CONSOLE_ASSET_URL,
+    RADIAL_HUB_INNER_RADIUS,
     RADIAL_OPTIONS,
+    RADIAL_OUTER_RADIUS,
+    RadialMenu,
 } from "./radial_menu_plugin";
 
 describe("Radial menu pure helpers", () => {
@@ -17,11 +23,33 @@ describe("Radial menu pure helpers", () => {
             expect(computeRadialSelection(300, 300, NUM_OPTIONS, 45, 145)).toBe(-1);
         });
 
-        it("computes correct sector based on angle starting from top", () => {
-            expect(computeRadialSelection(0, -100, NUM_OPTIONS, 45, 145)).toBe(0);
-            const rightSector = computeRadialSelection(100, 0, NUM_OPTIONS, 45, 145);
-            expect(rightSector).toBeGreaterThan(0);
-            expect(rightSector).toBeLessThan(NUM_OPTIONS);
+        it("computes exact 45-degree bays centered at N, NE, E, SE, S, SW, W, NW matching evn_ui_radial_console.webp", () => {
+            expect(RADIAL_CONSOLE_ASSET_URL).toBe("/assets/evn_ui_radial_console.webp");
+            expect(RADIAL_OUTER_RADIUS).toBeCloseTo(172.6, 1);
+            expect(RADIAL_BAY_INNER_RADIUS).toBeCloseTo(73.1, 1);
+            expect(RADIAL_BAY_OUTER_RADIUS).toBeCloseTo(140.6, 1);
+            expect(RADIAL_HUB_INNER_RADIUS).toBeCloseTo(61.9, 1);
+
+            expect(computeRadialSelection(0, -100, NUM_OPTIONS, 45, 145)).toBe(0);   // N
+            expect(computeRadialSelection(80, -80, NUM_OPTIONS, 45, 145)).toBe(1);   // NE
+            expect(computeRadialSelection(100, 0, NUM_OPTIONS, 45, 145)).toBe(2);    // E
+            expect(computeRadialSelection(80, 80, NUM_OPTIONS, 45, 145)).toBe(3);    // SE
+            expect(computeRadialSelection(0, 100, NUM_OPTIONS, 45, 145)).toBe(4);    // S
+            expect(computeRadialSelection(-80, 80, NUM_OPTIONS, 45, 145)).toBe(5);   // SW
+            expect(computeRadialSelection(-100, 0, NUM_OPTIONS, 45, 145)).toBe(6);   // W
+            expect(computeRadialSelection(-80, -80, NUM_OPTIONS, 45, 145)).toBe(7);  // NW
+        });
+
+        it("renders backdrop scrim from passed ScreenSize without requiring window globals", () => {
+            const menu = new RadialMenu();
+            try {
+                expect(() => menu.show(640, 360, 1280, 720)).not.toThrow();
+                expect(menu.container.visible).toBeTrue();
+                menu.selectIndex(2);
+                expect((menu as any).centerTitle.text).toBe("ENERGY TRANSFER");
+            } finally {
+                menu.dispose();
+            }
         });
     });
 

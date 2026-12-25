@@ -2,6 +2,7 @@ import 'jasmine';
 import * as PIXI from 'pixi.js';
 import { Subject } from 'rxjs';
 import { MockGameData } from 'novadatainterface/MockGameData';
+import { getDefaultAnimationImage } from 'novadatainterface/Animation';
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import { getDefaultStatusBarData } from 'novadatainterface/StatusBarData';
 import {
@@ -25,7 +26,17 @@ import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { createInitialPlayerState, PlayerStateComponent } from '../nova_plugin/player_state';
 import { domModalManager } from '../ui/dom_modal_manager';
 import { installFakeDom } from '../ui/dom_test_harness';
-import { buildFlightGuideEntries } from './flight_guide_plugin';
+import {
+    buildFlightGuideEntries,
+    FLIGHT_GUIDE_HINT_TEXT,
+    FlightGuidePlugin,
+    FlightGuideResource,
+} from './flight_guide_plugin';
+import { CommStatusBarResource, CommStatusBarState } from './comm_status_bar_plugin';
+import { CombatFxPlugin, CombatFxResource, RecordDamageFxSystem } from './combat_fx_plugin';
+import { AppliedDamageEvent } from '../nova_plugin/death_plugin';
+import { getDefaultShipData } from 'novadatainterface/ShipData';
+import { ShipDataComponent } from '../nova_plugin/ship_plugin';
 import {
     FlightCursor,
     FlightCursorPlugin,
@@ -155,7 +166,7 @@ describe('FlightCursor modal blocking & post-jump cursor reset', () => {
         await world.removePlugin(SpaceportPlugin);
     });
 
-    it('resets lastBodyCursor on FlightCursorPlugin.remove() so post-jump flight hides OS cursor again', async () => {
+    it('never hides the native OS cursor and keeps the static 11x11 crosshair hidden over empty space across hyperjumps', async () => {
         const dom = installFakeDom();
         try {
             const makeWorld = async () => {
@@ -170,20 +181,25 @@ describe('FlightCursor modal blocking & post-jump cursor reset', () => {
             };
 
             const world1 = await makeWorld();
-            // Trigger a pointermove so pointerState.inWindow becomes true
             window.dispatchEvent(new Event('pointermove'));
             world1.step();
-            expect(dom.body.style.cursor).toBe('none');
+            // Authentic EV Nova: native OS cursor is never hidden!
+            expect(dom.body.style.cursor).not.toBe('none');
+            // Static hover crosshair stays invisible over empty vacuum
+            const cursor1 = world1.resources.get(FlightCursorResource)!;
+            expect(cursor1.container.visible).toBeFalse();
+            // Hovering a targetable object makes the static crosshair visible without rotation
+            cursor1.update(0xe8df7a, true);
+            expect(cursor1.container.visible).toBeTrue();
+            expect((cursor1 as any).reticleGraphics.rotation).toBe(0);
 
-            // Hyperjump tears down the old system world
             await world1.removePlugin(FlightCursorPlugin);
             expect(dom.body.style.cursor).toBe('');
 
-            // New system world mounts FlightCursorPlugin and steps — OS cursor must become 'none' again!
             const world2 = await makeWorld();
             world2.step();
-            expect(world2.resources.get(FlightCursorResource)?.container.visible).toBeTrue();
-            expect(dom.body.style.cursor).toBe('none');
+            expect(dom.body.style.cursor).not.toBe('none');
+            expect(world2.resources.get(FlightCursorResource)?.container.visible).toBeFalse();
 
             await world2.removePlugin(FlightCursorPlugin);
         } finally {
@@ -428,7 +444,7 @@ describe('StatusBar rotation reset & destroy cleanup', () => {
     });
 });
 
-describe('FlightGuide ffa_mega mode entries', () => {
+describe('FlightGuide ffa_mega mode entries & PICT 8524 dialog', () => {
     it('shows Sol Mega-System Map, Orbital Planet Harvest, and Cycle Secondary (W) right next to Fire Secondary', () => {
         const megaEntries = buildFlightGuideEntries(undefined, undefined, { gameMode: 'ffa_mega' });
         expect(megaEntries.some(e => e.label === 'Hyperspace Jump')).toBeFalse();
@@ -440,6 +456,112 @@ describe('FlightGuide ffa_mega mode entries', () => {
 
         const storyEntries = buildFlightGuideEntries(undefined, undefined, { gameMode: 'story' });
         expect(storyEntries.some(e => e.label === 'Hyperspace Jump')).toBeTrue();
+    });
+
+    it('removes the floating circular ? FAB, hosts F1 controls in PICT 8524/8525/8526, and emits a one-time comm hint', async () => {
+        const dom = installFakeDom();
+        try {
+            const world = new World('flight-guide-evn-test');
+            const commBar = new CommStatusBarState();
+            world.resources.set(CommStatusBarResource, commBar);
+            await world.addPlugin(TimePlugin);
+            await world.addPlugin(FlightGuidePlugin);
+
+            const guideRoot = dom.document.getElementById('nova-flight-guide')!;
+            expect(guideRoot).not.toBeNull();
+            expect(guideRoot.dataset.evnPictChassis).toBe('nova:8524/8525/8526');
+            // Zero circular ? FAB button anywhere inside guide
+            expect(guideRoot.style.cssText).not.toContain('border-radius: 50%');
+            expect(guideRoot.style.display).toBe('none');
+
+            const newPilot = createInitialPlayerState();
+            newPilot.kills = 0;
+            world.entities.set('player', new Entity('player')
+                .addComponent(PlayerShipSelector, undefined)
+                .addComponent(PlayerStateComponent, newPilot));
+            world.step();
+
+            // Does NOT pop open a blocking card; emits one-time bottom comm line hint instead
+            const guide = world.resources.get(FlightGuideResource)!;
+            expect(guide.visible).toBeFalse();
+            expect(commBar.resolve(0)?.text).toBe(FLIGHT_GUIDE_HINT_TEXT);
+
+            // Pressing F1 opens the EV Nova PICT 8524/8525/8526 dialog
+            dom.dispatchKey('keydown', { key: 'F1', code: 'F1' });
+            expect(guide.visible).toBeTrue();
+            expect(guideRoot.style.display).toBe('block');
+
+            await world.removePlugin(FlightGuidePlugin);
+        } finally {
+            domModalManager.close('nova-flight-guide');
+            dom.cleanup();
+        }
+    });
+});
+
+describe('StatusBar sidebar extension, faction console fallback, and CommStatusBar routing', () => {
+    it('mounts SidebarExtension + AuxTacticalCrtWell, falls back cleanly when PICT 702 is unavailable, and routes landing messages to CommStatusBar', async () => {
+        const data = new MockGameData();
+        (data as any).spriteFromPictAsync = async () => new PIXI.Sprite(PIXI.Texture.WHITE);
+        (data as any).textureFromPictAsync = async () => PIXI.Texture.EMPTY;
+
+        const renderer = { render: jasmine.createSpy('render') } as unknown as PIXI.Renderer;
+        const statusBar = new StatusBar(getDefaultStatusBarData(), data as any, renderer);
+        await statusBar.buildPromise;
+
+        expect(statusBar.container.getChildByLabel('SidebarExtension')).not.toBeNull();
+        expect(statusBar.container.getChildByLabel('LandingMessage')).toBeNull();
+
+        const commBar = new CommStatusBarState();
+        statusBar.setCommStatusBar(commBar);
+        statusBar.showLandingMessage('Clearance granted', 1_000, 3_500);
+        expect(commBar.resolve(1_500)?.text).toBe('Clearance granted');
+
+        // Requesting unavailable faction PICT 702 safely falls back to default console
+        statusBar.setFactionConsole('nova:702');
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(statusBar.getActiveConsolePictId()).toBe(statusBar.defaultConsolePictId);
+
+        statusBar.destroy();
+    });
+});
+
+describe('CombatFx retail shield suppression', () => {
+    it('suppresses cartoon vector shield bubbles when a ship already has a retail shän shieldImage, emitting crisp impact sparks instead', async () => {
+        const stage = new PIXI.Container();
+        const space = new PIXI.Container();
+        stage.addChild(space);
+        const world = new World('combat-fx-shield-test');
+        world.resources.set(Stage, stage);
+        world.resources.set(Space, space);
+        await world.addPlugin(TimePlugin);
+        await world.addPlugin(CombatFxPlugin);
+
+        const shipWithShield = getDefaultShipData();
+        shipWithShield.animation.images.shieldImage = {
+            ...getDefaultAnimationImage(),
+            id: 'nova:1001',
+        };
+        const entity = new Entity('ship')
+            .addComponent(ShipDataComponent, shipWithShield)
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+        world.entities.set('ship', entity);
+        world.emitNow(AppliedDamageEvent, { shield: 25, armor: 0, damager: 'attacker' }, ['ship']);
+
+        const fx = world.resources.get(CombatFxResource)!;
+        expect(fx.shieldFlares.length).toBe(0);
+        expect(fx.sparks.length).toBeGreaterThan(0);
+        expect(RecordDamageFxSystem).toBeDefined();
+
+        await world.removePlugin(CombatFxPlugin);
     });
 });
 

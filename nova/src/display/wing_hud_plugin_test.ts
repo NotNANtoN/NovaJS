@@ -22,8 +22,17 @@ import {
 } from '../spaceport/player_directory_dialog';
 import {
     collectWingHudMembers,
+    OpenPilotDirectoryEvent,
+    PILOT_ROSTER_KEY,
     plotJumpRouteToSystem,
+    shouldOpenPilotRosterKey,
+    WingHudPlugin,
+    WingHudSummaryResource,
 } from './wing_hud_plugin';
+import { World } from 'nova_ecs/world';
+import { GameDataResource } from '../nova_plugin/game_data_resource';
+import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
+import { installFakeDom } from '../ui/dom_test_harness';
 
 function createMockCatalog(): GameDataInterface {
     const systems = new Map([
@@ -282,5 +291,44 @@ describe('Co-op Wing HUD & Pilot Directory', () => {
         expect(summary.members[0].pilotName).toBe('Captain');
         expect(summary.members[0].systemId).toBe('nova:132');
         expect(summary.needsJumpToWing).toBeTrue();
+    });
+
+    it('mounts zero floating DOM pills, feeds WingHudSummaryResource for the Sidebar Aux CRT, and opens Pilot Roster on F3', async () => {
+        const dom = installFakeDom();
+        try {
+            const gameData = createMockCatalog();
+            const world = new World('wing-hud-no-dom-test');
+            world.resources.set(GameDataResource, gameData);
+            await world.addPlugin(WingHudPlugin);
+
+            // Must NOT mount any persistent floating PILOTS / WING DOM element!
+            expect(dom.document.getElementById('nova-wing-hud')).toBeNull();
+
+            const myState = createInitialPlayerState();
+            myState.pilotName = 'Commander';
+            myState.wingId = 'wing:alpha';
+            myState.currentSystem = 'nova:130';
+            world.entities.set('me', new Entity('me')
+                .addComponent(PlayerShipSelector, undefined)
+                .addComponent(PlayerStateComponent, myState));
+            world.step();
+
+            expect(world.resources.get(WingHudSummaryResource)?.wingId).toBe('wing:alpha');
+
+            let opened = 0;
+            world.events.get(OpenPilotDirectoryEvent).subscribe(() => { opened++; });
+            expect(PILOT_ROSTER_KEY).toBe('F3');
+            expect(shouldOpenPilotRosterKey({
+                key: 'F3', code: 'F3', repeat: false, defaultPrevented: false,
+                ctrlKey: false, altKey: false, metaKey: false,
+            }, null, false)).toBeTrue();
+
+            dom.dispatchKey('keydown', { key: 'F3', code: 'F3' });
+            expect(opened).toBe(1);
+
+            await world.removePlugin(WingHudPlugin);
+        } finally {
+            dom.cleanup();
+        }
     });
 });

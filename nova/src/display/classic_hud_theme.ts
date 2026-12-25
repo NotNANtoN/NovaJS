@@ -46,5 +46,34 @@ export const CLASSIC_HUD_CSS = {
     accentSilver: '#d4d4d8',
     barTrack: '#1a1d24',
     shieldBar: '#c8ccd2',
-    danger: '#e06060',
+    danger: '#e05858',
+    factionFed: '#5c8ab8',
+    factionAur: '#c4544c',
+    factionNeutral: '#c8a84b',
 } as const;
+
+/**
+ * True only when the URL explicitly enables debug diagnostics (`?debug`,
+ * `?debug=1`, `?debug=true`, or `?debug=<token>`). `?debug=0`, `?debug=off`,
+ * `?debug=false`, or an absent parameter return false so internal RL/AI tags
+ * stay hidden during normal gameplay.
+ */
+export function isDebugMode(search?: string): boolean {
+    const rawSearch = search
+        ?? (typeof window !== 'undefined' && typeof window.location?.search === 'string'
+            ? window.location.search
+            : '');
+    if (!rawSearch) {
+        return false;
+    }
+    try {
+        const params = new URLSearchParams(rawSearch);
+        if (!params.has('debug')) {
+            return false;
+        }
+        const value = (params.get('debug') ?? '').trim().toLowerCase();
+        return value !== '0' && value !== 'false' && value !== 'off';
+    } catch {
+        return false;
+    }
+}

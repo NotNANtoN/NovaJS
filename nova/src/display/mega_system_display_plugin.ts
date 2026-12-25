@@ -19,6 +19,12 @@ import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { isFfaMegaRealmMode, RealmModeResource } from '../nova_plugin/realm';
 import { Space } from './space_resource';
+import {
+    COMM_COLOR_HAZARD,
+    COMM_COLOR_WARNING,
+    CommStatusBarResource,
+    CommStatusBarState,
+} from './comm_status_bar_plugin';
 
 export const MEGA_STAR_ASSET_URL = '/assets/mega_star.webp';
 /** Diameter in world units so the 54%-width solar disc aligns cleanly with MEGA_STAR_RADIUS (175u). */
@@ -54,8 +60,6 @@ interface MegaSystemDisplayState {
     kuiperMotes?: KuiperMote[];
     cometTailGraphics?: PIXI.Graphics;
     perimeterAlertMode?: 'normal' | 'warning' | 'danger';
-    warningBannerEl?: HTMLDivElement;
-    lastWarningText?: string;
 }
 
 const MegaSystemDisplayResource =
@@ -237,13 +241,13 @@ function buildPerimeterBuoys(): {
         const hull = new PIXI.Graphics();
         hull.rect(-1.5, -9, 3, 18).fill({ color: 0x64748b, alpha: 0.92 });
         hull.rect(-6, -1.5, 12, 3).fill({ color: 0x94a3b8, alpha: 0.92 });
-        hull.circle(0, 0, 3.2).fill({ color: 0x1e293b, alpha: 1 });
+        hull.circle(0, 0, 3.2).fill({ color: 0x262930, alpha: 1 });
         buoy.addChild(hull);
 
         // Soft blinking beacon halo
         const halo = new PIXI.Graphics();
         const isAmber = i % 2 === 0;
-        halo.circle(0, 0, 14).fill({ color: isAmber ? 0xf59e0b : 0xef4444, alpha: 0.24 });
+        halo.circle(0, 0, 14).fill({ color: isAmber ? 0xd9a038 : 0xc4544c, alpha: 0.24 });
         halo.circle(0, 0, 8).fill({ color: isAmber ? 0xfbbf24 : 0xf87171, alpha: 0.42 });
         buoy.addChild(halo);
 
@@ -288,55 +292,17 @@ function buildKuiperMotes(): KuiperMote[] {
     return motes;
 }
 
-function setBannerState(
-    state: MegaSystemDisplayState,
+function publishMegaPerimeterWarning(
+    commBar: CommStatusBarState | undefined,
     text: string | undefined,
     danger: boolean,
 ): void {
-    if (typeof document === 'undefined' || !document.body) {
-        return;
-    }
-    if (!text) {
-        if (state.warningBannerEl) {
-            state.warningBannerEl.style.display = 'none';
-        }
-        state.lastWarningText = undefined;
-        return;
-    }
-    if (!state.warningBannerEl) {
-        const el = document.createElement('div');
-        el.dataset.megaSystemWarning = '';
-        el.style.cssText = `
-            position: fixed;
-            top: 86px;
-            left: 50%;
-            transform: translateX(-50%);
-            z-index: 120;
-            pointer-events: none;
-            padding: 5px 12px;
-            border-radius: 2px;
-            font-family: Geneva, Monaco, Arial, sans-serif;
-            font-size: 11px;
-            font-weight: 700;
-            letter-spacing: 0.06em;
-            text-transform: uppercase;
-            text-align: center;
-            background: rgba(8, 8, 10, 0.92);
-            border: 1px solid #525864;
-            color: #e8df7a;
-        `;
-        document.body.appendChild(el);
-        state.warningBannerEl = el;
-    }
-    const key = `${danger ? 'D' : 'W'}:${text}`;
-    if (state.lastWarningText !== key) {
-        state.lastWarningText = key;
-        state.warningBannerEl.textContent = text;
-        state.warningBannerEl.style.borderColor = danger ? '#c84848' : '#525864';
-        state.warningBannerEl.style.color = danger ? '#f08080' : '#e8df7a';
-        state.warningBannerEl.style.background = 'rgba(8, 8, 10, 0.92)';
-    }
-    state.warningBannerEl.style.display = 'block';
+    commBar?.setHazard(
+        'mega_perimeter',
+        text,
+        danger ? COMM_COLOR_HAZARD : COMM_COLOR_WARNING,
+        danger ? 2 : 1,
+    );
 }
 
 const MegaSystemDisplaySystem = new System({
@@ -349,8 +315,9 @@ const MegaSystemDisplaySystem = new System({
         MegaDisplayCometsQuery,
         MegaSystemDisplayResource,
         Optional(RealmModeResource),
+        Optional(CommStatusBarResource),
     ] as const,
-    step(_singleton, space, time, players, comets, state, realmMode) {
+    step(_singleton, space, time, players, comets, state, realmMode, commBar) {
         const playerRow = players[0];
         const inMega = isFfaMegaRealmMode(realmMode)
             || Boolean(playerRow && isFfaMegaMode(playerRow[2]));
@@ -360,7 +327,7 @@ const MegaSystemDisplaySystem = new System({
             if (state.perimeterBuoysContainer) state.perimeterBuoysContainer.visible = false;
             if (state.kuiperDustGraphics) state.kuiperDustGraphics.visible = false;
             if (state.cometTailGraphics) state.cometTailGraphics.visible = false;
-            setBannerState(state, undefined, false);
+            publishMegaPerimeterWarning(commBar, undefined, false);
             return;
         }
 
@@ -496,7 +463,7 @@ const MegaSystemDisplaySystem = new System({
                 dust.circle(mx, my, mote.size).fill({ color: mote.tint, alpha: moteAlphaBase * twinkle });
             }
         }
-        setBannerState(state, warningText, warningDanger);
+        publishMegaPerimeterWarning(commBar, warningText, warningDanger);
 
         // 3. Streaking icy comet coma & dust tails (oriented opposite velocity vector)
         if (!state.cometTailGraphics) {
@@ -569,8 +536,8 @@ export const MegaSystemDisplayPlugin: Plugin = {
             if (state.cometTailGraphics && !state.cometTailGraphics.destroyed) {
                 state.cometTailGraphics.destroy();
             }
-            state.warningBannerEl?.remove();
         }
+        world.resources.get(CommStatusBarResource)?.setHazard('mega_perimeter', undefined);
         world.resources.delete(MegaSystemDisplayResource);
     },
 };

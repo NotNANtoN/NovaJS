@@ -225,15 +225,15 @@ export class SmallMap {
 
     private drawBackground(): void {
         this.bgGraphics.clear();
-        // Outer classic EV Nova charcoal panel
+        // Outer classic EV Nova charcoal panel (crisp 0px EV Nova corners)
         this.bgGraphics
-            .roundRect(0, 0, MAP_SIZE, MAP_SIZE, 4)
+            .rect(0, 0, MAP_SIZE, MAP_SIZE)
             .fill({ color: CLASSIC_HUD_HEX.bg, alpha: 0.9 })
             .stroke({ width: 1.5, color: CLASSIC_HUD_HEX.border, alpha: 0.95 });
 
         // Header bar
         this.bgGraphics
-            .roundRect(2, 2, MAP_SIZE - 4, 22, 3)
+            .rect(2, 2, MAP_SIZE - 4, 22)
             .fill({ color: CLASSIC_HUD_HEX.bgHeader, alpha: 0.96 });
 
         // Radar grid

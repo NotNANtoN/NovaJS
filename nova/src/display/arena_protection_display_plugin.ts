@@ -8,16 +8,16 @@ import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { SingletonComponent } from 'nova_ecs/world';
 import * as PIXI from 'pixi.js';
-import {
-    ARENA_PORT_DEFENSE_ORBIT_RADIUS,
-    ArenaProtectionComponent,
-} from '../nova_plugin/arena_protection';
-import { isStellarInhabited } from '../nova_plugin/conquest_cargo';
+import { ArenaProtectionComponent } from '../nova_plugin/arena_protection';
 import { isArenaMode } from '../nova_plugin/conquest_config';
-import { PlanetComponent } from '../nova_plugin/planet_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { isArenaRealmMode, RealmModeResource } from '../nova_plugin/realm';
+import {
+    COMM_COLOR_NOTICE,
+    COMM_COLOR_WARNING,
+    CommStatusBarResource,
+} from './comm_status_bar_plugin';
 import { Space } from './space_resource';
 
 const PORT_BEAM_LIFETIME_MS = 320;
@@ -33,20 +33,12 @@ interface ActivePortBeam {
     expiresAt: number;
 }
 
-interface PortPerimeterEntry {
-    container: PIXI.Container;
-    shimmer: PIXI.Sprite;
-    alertMode?: 'calm' | 'hostile';
-}
-
 interface PortDefenseDisplayState {
     graphics?: PIXI.Graphics;
-    perimetersLayer?: PIXI.Container;
-    perimetersByPlanet: Map<string, PortPerimeterEntry>;
     lastSeqByUuid: Map<string, number>;
     seenUuids: Set<string>;
-    seenPlanets: Set<string>;
     beams: ActivePortBeam[];
+    lastLocalSafeOrbit?: boolean;
 }
 
 const PortDefenseDisplayResource =
@@ -58,75 +50,18 @@ const ProtectedShipsQuery = new Query([
     MovementStateComponent,
 ] as const, 'PortDefenseBeamShips');
 
-const PortPlanetsQuery = new Query([
-    UUID,
-    PlanetComponent,
-    MovementStateComponent,
-] as const, 'PortDefensePerimeterPlanets');
-
 const LocalPlayerQuery = new Query([
     PlayerShipSelector,
-    MovementStateComponent,
     Optional(PlayerStateComponent),
     Optional(ArenaProtectionComponent),
 ] as const, 'PortDefenseLocalPlayer');
 
-let cachedShimmerCalmTexture: PIXI.Texture | undefined;
-let cachedShimmerAlertTexture: PIXI.Texture | undefined;
-
-function getPortShimmerTexture(hostile: boolean): PIXI.Texture | undefined {
-    if (hostile && cachedShimmerAlertTexture) return cachedShimmerAlertTexture;
-    if (!hostile && cachedShimmerCalmTexture) return cachedShimmerCalmTexture;
-    if (typeof document === 'undefined') return undefined;
-
-    const size = 256;
-    const canvas = document.createElement('canvas');
-    canvas.width = size;
-    canvas.height = size;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return undefined;
-
-    const half = size * 0.5;
-    const grad = ctx.createRadialGradient(half, half, half * 0.28, half, half, half);
-    if (hostile) {
-        grad.addColorStop(0.0, 'rgba(239, 68, 68, 0.00)');
-        grad.addColorStop(0.55, 'rgba(248, 113, 113, 0.08)');
-        grad.addColorStop(0.84, 'rgba(239, 68, 68, 0.16)');
-        grad.addColorStop(0.95, 'rgba(254, 202, 202, 0.08)');
-        grad.addColorStop(1.0, 'rgba(0, 0, 0, 0)');
-    } else {
-        // Ultra-subtle cyan-blue orbital security shimmer — soft fade, zero hard rings
-        grad.addColorStop(0.0, 'rgba(56, 189, 248, 0.00)');
-        grad.addColorStop(0.56, 'rgba(125, 211, 252, 0.05)');
-        grad.addColorStop(0.85, 'rgba(56, 189, 248, 0.11)');
-        grad.addColorStop(0.95, 'rgba(186, 230, 253, 0.05)');
-        grad.addColorStop(1.0, 'rgba(0, 0, 0, 0)');
-    }
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, size, size);
-    const tex = PIXI.Texture.from(canvas);
-    if (hostile) cachedShimmerAlertTexture = tex;
-    else cachedShimmerCalmTexture = tex;
-    return tex;
-}
-
-function buildPortPerimeterEntry(x: number, y: number): PortPerimeterEntry {
-    const container = new PIXI.Container();
-    container.label = 'PortSecurityPerimeter';
-    container.position.set(x, y);
-
-    const shimmerTex = getPortShimmerTexture(false);
-    const shimmer = new PIXI.Sprite(shimmerTex ?? PIXI.Texture.EMPTY);
-    shimmer.anchor.set(0.5, 0.5);
-    shimmer.width = ARENA_PORT_DEFENSE_ORBIT_RADIUS * 2.12;
-    shimmer.height = ARENA_PORT_DEFENSE_ORBIT_RADIUS * 2.12;
-    shimmer.blendMode = 'add';
-    shimmer.alpha = 0.72;
-    container.addChild(shimmer);
-
-    return { container, shimmer, alertMode: 'calm' };
-}
-
+/**
+ * Renders crisp EV Nova orbital defense & EMP beams around Arena ports and
+ * announces safe-orbit entry/exit cleanly on the bottom comm line (paired with
+ * the right-hand Nav CRT). Permanent glowing PortSecurityPerimeters fog spheres
+ * are intentionally omitted so deep space stays pure uncluttered EV Nova black.
+ */
 const PortDefenseBeamDisplaySystem = new System({
     name: 'PortDefenseBeamDisplaySystem',
     args: [
@@ -134,78 +69,34 @@ const PortDefenseBeamDisplaySystem = new System({
         Space,
         TimeResource,
         ProtectedShipsQuery,
-        PortPlanetsQuery,
         LocalPlayerQuery,
         Optional(RealmModeResource),
         Optional(PortDefenseDisplayResource),
+        Optional(CommStatusBarResource),
     ] as const,
-    step(_singleton, space, time, ships, planets, localPlayers, realmMode, state) {
+    step(_singleton, space, time, ships, localPlayers, realmMode, state, commBar) {
         if (!state) return;
         const now = time.time;
         const playerRow = localPlayers[0];
         const inArena = isArenaRealmMode(realmMode)
-            || Boolean(playerRow && isArenaMode(playerRow[2]));
-        const playerHostile = Boolean((playerRow?.[3]?.portAggroSec ?? 0) > 0);
+            || Boolean(playerRow && isArenaMode(playerRow[1]));
 
-        // 1. Subtle diegetic safe-orbit shimmer aura around inhabited ports (Arena only, zero dots/beacons)
-        if (!inArena) {
-            if (state.perimetersLayer) {
-                state.perimetersLayer.visible = false;
+        // 1. Announce safe-orbit entry/exit cleanly via the unified bottom comm line
+        if (inArena && playerRow) {
+            const safeOrbit = Boolean(playerRow[2]?.safeOrbit);
+            if (state.lastLocalSafeOrbit !== undefined && state.lastLocalSafeOrbit !== safeOrbit) {
+                commBar?.showNotice(
+                    safeOrbit
+                        ? 'Entering port safe orbit — orbital defense active'
+                        : 'Leaving port safe orbit',
+                    now,
+                    3_000,
+                    safeOrbit ? COMM_COLOR_NOTICE : COMM_COLOR_WARNING,
+                );
             }
+            state.lastLocalSafeOrbit = safeOrbit;
         } else {
-            if (!state.perimetersLayer) {
-                const layer = new PIXI.Container();
-                layer.label = 'PortSecurityPerimeters';
-                layer.zIndex = -6;
-                space.addChild(layer);
-                state.perimetersLayer = layer;
-            }
-            const layer = state.perimetersLayer;
-            layer.visible = true;
-            const seenPlanets = state.seenPlanets;
-            seenPlanets.clear();
-            const px = playerRow?.[1].position.x;
-            const py = playerRow?.[1].position.y;
-
-            for (let i = 0; i < planets.length; i++) {
-                const [planetUuid, planet, mov] = planets[i]!;
-                if (planet.canLand === false || !isStellarInhabited(planet)) {
-                    continue;
-                }
-                seenPlanets.add(planetUuid);
-                let entry = state.perimetersByPlanet.get(planetUuid);
-                if (!entry) {
-                    entry = buildPortPerimeterEntry(mov.position.x, mov.position.y);
-                    state.perimetersByPlanet.set(planetUuid, entry);
-                    layer.addChild(entry.container);
-                } else {
-                    entry.container.position.set(mov.position.x, mov.position.y);
-                }
-
-                // Cull shimmer animation when far offscreen
-                const nearPlayer = px === undefined || py === undefined
-                    || (Math.abs(mov.position.x - px) < 1_300 && Math.abs(mov.position.y - py) < 1_000);
-                entry.container.visible = nearPlayer;
-                if (!nearPlayer) continue;
-
-                const desiredMode: 'calm' | 'hostile' = playerHostile ? 'hostile' : 'calm';
-                if (entry.alertMode !== desiredMode) {
-                    entry.alertMode = desiredMode;
-                    const tex = getPortShimmerTexture(desiredMode === 'hostile');
-                    if (tex) {
-                        entry.shimmer.texture = tex;
-                    }
-                }
-                const breath = 0.5 + 0.5 * Math.sin(now / (playerHostile ? 320 : 1_100));
-                entry.shimmer.alpha = playerHostile ? (0.62 + 0.30 * breath) : (0.58 + 0.24 * breath);
-            }
-
-            for (const [uuid, entry] of state.perimetersByPlanet) {
-                if (!seenPlanets.has(uuid)) {
-                    entry.container.destroy({ children: true });
-                    state.perimetersByPlanet.delete(uuid);
-                }
-            }
+            state.lastLocalSafeOrbit = undefined;
         }
 
         // 2. Slim, crisp EV-Nova-style port defense beams (firing from planet rim, not dead center!)
@@ -274,8 +165,8 @@ const PortDefenseBeamDisplaySystem = new System({
             }
             state.beams[write++] = beam;
             const life = 1 - Math.max(0, Math.min(1, (now - beam.startedAt) / PORT_BEAM_LIFETIME_MS));
-            const outerColor = beam.emp ? 0x38bdf8 : 0xef4444;
-            const coreColor = beam.emp ? 0xe0f2fe : 0xfef08a;
+            const outerColor = beam.emp ? 0x6ba6d6 : 0xd64848;
+            const coreColor = beam.emp ? 0xe8f4ff : 0xf4e48a;
             // Slim classic EV Nova defense pulse
             g.moveTo(beam.fromX, beam.fromY);
             g.lineTo(beam.toX, beam.toY);
@@ -298,8 +189,6 @@ export const ArenaProtectionDisplayPlugin: Plugin = {
         world.resources.set(PortDefenseDisplayResource, {
             lastSeqByUuid: new Map(),
             seenUuids: new Set<string>(),
-            seenPlanets: new Set<string>(),
-            perimetersByPlanet: new Map(),
             beams: [],
         });
         world.addSystem(PortDefenseBeamDisplaySystem);
@@ -309,9 +198,6 @@ export const ArenaProtectionDisplayPlugin: Plugin = {
         const state = world.resources.get(PortDefenseDisplayResource);
         if (state?.graphics && !state.graphics.destroyed) {
             state.graphics.destroy();
-        }
-        if (state?.perimetersLayer && !state.perimetersLayer.destroyed) {
-            state.perimetersLayer.destroy({ children: true });
         }
         world.resources.delete(PortDefenseDisplayResource);
     },

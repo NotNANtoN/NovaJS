@@ -168,4 +168,19 @@ describe('SmallMap', () => {
         }).not.toThrow();
         smallMap.dispose();
     });
+
+    it('preserves full H minimap functionality (range cycling, masked viewport, planet sprites) with crisp EV Nova corners', () => {
+        const smallMap = new SmallMap();
+        try {
+            expect(smallMap.viewportContainer.mask).toBeDefined();
+            expect(smallMap.currentRange).toBe(10_000);
+            expect(smallMap.cycleRange()).toBe(25_000);
+            expect(smallMap.isMaxRange()).toBeTrue();
+            expect(smallMap.cycleRange()).toBe(5_000);
+            smallMap.resetRange();
+            expect(smallMap.currentRange).toBe(10_000);
+        } finally {
+            smallMap.dispose();
+        }
+    });
 });

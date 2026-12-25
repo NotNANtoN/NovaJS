@@ -1,3 +1,6 @@
+import type { ShipData } from 'novadatainterface/ShipData';
+import { bareResourceId } from '../common/resource_id';
+import { COMBAT_RATING_LADDER, combatRating } from '../nova_plugin/legal_record';
 import {
     getFreeSpace,
     PlayerState,
@@ -32,6 +35,17 @@ function formatNumber(value: number): string {
 
 export function formatCredits(credits: number): string {
     return formatNumber(credits);
+}
+
+export function formatCompactCredits(amount: number): string {
+    const rounded = Math.max(0, Math.round(amount));
+    if (rounded >= 1_000_000) {
+        return `${(rounded / 1_000_000).toFixed(1)}M`;
+    }
+    if (rounded >= 1_000) {
+        return `${Math.round(rounded / 1_000)}k`;
+    }
+    return String(rounded);
 }
 
 export function formatCargo(used: number, capacity: number): string {
@@ -162,4 +176,259 @@ export function isRadarTargetBlinkOn(
     }
     const halfPeriod = periodMs / 2;
     return Math.floor(nowMs / halfPeriod) % 2 === 0;
+}
+
+/** Retail EV Nova status bar PICT IDs by faction console. */
+export const FACTION_CONSOLE_PICTS = {
+    civilian: 'nova:700',
+    polaris: 'nova:701',
+    federation: 'nova:702',
+    rebel: 'nova:703',
+    auroran: 'nova:704',
+    pirate: 'nova:705',
+    vellos: 'nova:706',
+} as const;
+
+const CIVILIAN_SHIP_NUMS = new Set([128, 129, 131, 132, 133, 134, 135, 136, 137, 165, 167, 379]);
+const POLARIS_SHIP_NUMS = new Set([158, 159, 160, 161, 162, 163, 164, 182, 256]);
+const FEDERATION_SHIP_NUMS = new Set([140, 141, 142, 143, 144, 145, 172, 187]);
+const REBEL_SHIP_NUMS = new Set([177, 178, 179, 180, 181, 191, 274, 276, 412]);
+const AURORAN_SHIP_NUMS = new Set([138, 139, 152, 153, 154, 155, 156, 157, 380]);
+const PIRATE_SHIP_NUMS = new Set([146, 147, 148, 149, 150, 151, 166, 275, 378]);
+const VELLOS_SHIP_NUMS = new Set([173, 174, 175]);
+
+/**
+ * Maps a retail EV Nova ship to its matching faction status bar console PICT
+ * (`nova:700` Civilian through `nova:706` Vell-os) without touching server-only
+ * modules. Falls back safely to `fallbackPictId` (`nova:700`).
+ */
+export function resolveFactionConsolePictId(
+    shipData: Pick<ShipData, 'id' | 'name' | 'inherentGovt'> | undefined,
+    fallbackPictId: string = FACTION_CONSOLE_PICTS.civilian,
+): string {
+    if (!shipData) {
+        return fallbackPictId;
+    }
+    const numericId = Number(bareResourceId(shipData.id));
+    if (Number.isFinite(numericId)) {
+        if (VELLOS_SHIP_NUMS.has(numericId)) return FACTION_CONSOLE_PICTS.vellos;
+        if (POLARIS_SHIP_NUMS.has(numericId)) return FACTION_CONSOLE_PICTS.polaris;
+        if (FEDERATION_SHIP_NUMS.has(numericId)) return FACTION_CONSOLE_PICTS.federation;
+        if (REBEL_SHIP_NUMS.has(numericId)) return FACTION_CONSOLE_PICTS.rebel;
+        if (AURORAN_SHIP_NUMS.has(numericId)) return FACTION_CONSOLE_PICTS.auroran;
+        if (PIRATE_SHIP_NUMS.has(numericId)) return FACTION_CONSOLE_PICTS.pirate;
+        if (CIVILIAN_SHIP_NUMS.has(numericId)) return FACTION_CONSOLE_PICTS.civilian;
+    }
+
+    const name = shipData.name?.trim() ?? '';
+    if (name) {
+        if (/\bvell-?os\b|\bjavelin\b|\b(?:vell-?os\s+)?dart\b/i.test(name)) {
+            return FACTION_CONSOLE_PICTS.vellos;
+        }
+        if (/\bpirate\b|\bmanticore\b/i.test(name)) {
+            return FACTION_CONSOLE_PICTS.pirate;
+        }
+        if (/\brebel\b|\bwild geese\b/i.test(name)) {
+            return FACTION_CONSOLE_PICTS.rebel;
+        }
+        if (/\bpolaris\b|\barachnid\b|\bcambrian\b|\bscarab\b|\bzephyr\b|\bmanta\b|\braven\b/i.test(name)) {
+            return FACTION_CONSOLE_PICTS.polaris;
+        }
+        if (/\bauror|\bfirebird\b|\bphoenix\b|\babomination\b|\bthunderforge\b|\bthunderhead\b/i.test(name)) {
+            return FACTION_CONSOLE_PICTS.auroran;
+        }
+        if (/\bfed\b|\bfederation\b|\bida frigate\b|\brage\b/i.test(name)) {
+            return FACTION_CONSOLE_PICTS.federation;
+        }
+    }
+
+    switch (shipData.inherentGovt) {
+        case 128: return FACTION_CONSOLE_PICTS.federation;
+        case 129: return FACTION_CONSOLE_PICTS.auroran;
+        case 130:
+        case 135: return FACTION_CONSOLE_PICTS.pirate;
+        case 131: return FACTION_CONSOLE_PICTS.polaris;
+        case 132: return FACTION_CONSOLE_PICTS.rebel;
+        case 133: return FACTION_CONSOLE_PICTS.vellos;
+        default: return fallbackPictId;
+    }
+}
+
+export interface AuxTacticalLine {
+    readonly text: string;
+    readonly fill: number;
+}
+
+export interface AuxTacticalPanelContent {
+    readonly header: string;
+    readonly lines: readonly AuxTacticalLine[];
+    readonly footerLeft?: string;
+    readonly footerRight?: string;
+}
+
+export interface AuxWingMemberSummary {
+    readonly pilotName: string;
+    readonly systemName: string;
+    readonly inSystem: boolean;
+    readonly shieldRatio?: number;
+    readonly armorRatio?: number;
+}
+
+export interface AuxTacticalPanelInput {
+    readonly mode: 'story' | 'conquest' | 'ffa' | 'ffa_mega';
+    readonly matchNumber?: number;
+    readonly playerRank?: number;
+    readonly totalContenders?: number;
+    readonly leaderName?: string;
+    readonly kills: number;
+    readonly combatLadder?: readonly string[];
+    readonly bounty?: number;
+    readonly hullInsured?: boolean;
+    readonly federationScore?: number;
+    readonly auroranScore?: number;
+    readonly targetScore?: number;
+    readonly sectors?: ReadonlyArray<{ label: string; owner: 'federation' | 'auroran' | 'neutral' }>;
+    readonly systemName?: string;
+    readonly wingId?: string;
+    readonly wingMembers?: readonly AuxWingMemberSummary[];
+}
+
+function clipText(value: string, maxLen: number): string {
+    const trimmed = value.trim();
+    if (trimmed.length <= maxLen) return trimmed;
+    return `${trimmed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function formatCompactWingSummary(members: readonly AuxWingMemberSummary[]): string {
+    if (members.length === 0) {
+        return 'Wing: Solo (awaiting pilots)';
+    }
+    const first = members[0]!;
+    const suffix = members.length > 1 ? ` +${members.length - 1}` : '';
+    const status = first.inSystem
+        ? (first.shieldRatio !== undefined ? `${Math.round(first.shieldRatio * 100)}%` : 'Here')
+        : clipText(first.systemName, 8);
+    return `Wing: ${clipText(first.pilotName, 11)} (${status})${suffix}`;
+}
+
+/**
+ * Pure formatter for the Sidebar Extension Auxiliary Tactical CRT well
+ * (`175x143` inside `/assets/evn_ui_sidebar_ext.webp`).
+ */
+export function formatAuxTacticalPanel(
+    input: AuxTacticalPanelInput,
+): AuxTacticalPanelContent {
+    const rating = combatRating(
+        input.kills,
+        input.combatLadder && input.combatLadder.length > 0
+            ? input.combatLadder
+            : COMBAT_RATING_LADDER,
+    );
+
+    if (input.mode === 'ffa' || input.mode === 'ffa_mega') {
+        const header = input.mode === 'ffa_mega'
+            ? `SOL ARENA · R#${input.matchNumber ?? 1}`
+            : `FFA ARENA · R#${input.matchNumber ?? 1}`;
+        const rankText = input.playerRank !== undefined && input.playerRank > 0
+            ? `#${input.playerRank}${input.totalContenders ? `/${input.totalContenders}` : ''}`
+            : '—';
+        const leaderText = input.leaderName ? clipText(input.leaderName, 12) : 'None';
+        const lines: AuxTacticalLine[] = [
+            { text: `Rank: ${rankText}   Ldr: ${leaderText}`, fill: 0xffffff },
+            { text: `Kills: ${input.kills} · ${clipText(rating, 16)}`, fill: 0xd4d4d8 },
+            {
+                text: `Bounty: ${formatCompactCredits(input.bounty ?? 0)} cr`,
+                fill: 0xd4d4d8,
+            },
+            {
+                text: input.hullInsured ? 'Hull: INSURED' : 'Hull: UNINSURED',
+                fill: input.hullInsured ? 0x90d8a8 : 0xe05858,
+            },
+        ];
+        if (input.wingId) {
+            lines.push({
+                text: formatCompactWingSummary(input.wingMembers ?? []),
+                fill: 0xe8df7a,
+            });
+        }
+        return {
+            header,
+            lines,
+            footerLeft: '[F2] Standings',
+            footerRight: '[F3] Roster',
+        };
+    }
+
+    if (input.mode === 'conquest') {
+        const header = `CONQUEST · MATCH #${input.matchNumber ?? 1}`;
+        const sectorCode = (owner: 'federation' | 'auroran' | 'neutral') =>
+            owner === 'federation' ? 'FED' : owner === 'auroran' ? 'AUR' : 'NEU';
+        const sectorText = (input.sectors ?? [])
+            .slice(0, 3)
+            .map(s => `${s.label.slice(0, 3).toUpperCase()}:${sectorCode(s.owner)}`)
+            .join(' ');
+        const lines: AuxTacticalLine[] = [
+            {
+                text: `FED ${input.federationScore ?? 0} — ${input.auroranScore ?? 0} AUR`,
+                fill: 0xffffff,
+            },
+            {
+                text: sectorText || 'SOL:FED FRN:NEU AUR:AUR',
+                fill: 0xd4d4d8,
+            },
+            {
+                text: `Kills: ${input.kills} · ${clipText(rating, 14)}`,
+                fill: 0xd4d4d8,
+            },
+            {
+                text: input.hullInsured ? 'Hull: INSURED' : 'Hull: UNINSURED',
+                fill: input.hullInsured ? 0x90d8a8 : 0xe05858,
+            },
+        ];
+        if (input.wingId) {
+            lines.push({
+                text: formatCompactWingSummary(input.wingMembers ?? []),
+                fill: 0xe8df7a,
+            });
+        }
+        return {
+            header,
+            lines,
+            footerLeft: '[F2] Standings',
+            footerRight: '[F3] Roster',
+        };
+    }
+
+    // Story Co-op: show live Wingmates when in a Wing, otherwise concise Ship Status
+    if (input.wingId) {
+        const members = input.wingMembers ?? [];
+        const lines: AuxTacticalLine[] = members.length === 0
+            ? [{ text: 'Awaiting wingmates...', fill: 0x8c8c94 }]
+            : members.slice(0, 4).map((m) => {
+                const status = m.inSystem
+                    ? `S:${Math.round((m.shieldRatio ?? 1) * 100)}% A:${Math.round((m.armorRatio ?? 1) * 100)}%`
+                    : clipText(m.systemName, 11);
+                return {
+                    text: `${clipText(m.pilotName, 12)} · ${status}`,
+                    fill: m.inSystem ? 0xffffff : 0x9ca3af,
+                };
+            });
+        return {
+            header: `WING (${members.length + 1})`,
+            lines,
+            footerLeft: '[F1] Controls',
+            footerRight: '[F3] Roster',
+        };
+    }
+
+    return {
+        header: 'TACTICAL STATUS',
+        lines: [
+            { text: `System: ${clipText(input.systemName || 'Deep Space', 16)}`, fill: 0xffffff },
+            { text: `Kills: ${input.kills}`, fill: 0xd4d4d8 },
+            { text: `Rating: ${clipText(rating, 16)}`, fill: 0xd4d4d8 },
+        ],
+        footerLeft: '[F1] Controls',
+        footerRight: '[F3] Roster',
+    };
 }

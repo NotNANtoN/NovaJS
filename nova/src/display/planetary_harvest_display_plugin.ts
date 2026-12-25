@@ -26,12 +26,13 @@ import {
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { cargoTons, getFreeSpace, PlayerStateComponent } from '../nova_plugin/player_state';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
+import {
+    COMM_COLOR_HARVEST,
+    COMM_COLOR_HAZARD,
+    CommStatusBarResource,
+} from './comm_status_bar_plugin';
 import { oreVisualSpec } from './ore_display_plugin';
-import { ScreenSize } from './screen_size_plugin';
 import { Space } from './space_resource';
-import { Stage } from './stage_resource';
-import { STAGE_Z } from './stage_layers';
-import { StatusBarResource } from './status_bar';
 
 const ActiveHarvestBeamsQuery = new Query([
     HarvestBeamStateComponent,
@@ -52,13 +53,6 @@ const LocalHarvestPlayerQuery = new Query([
 interface HarvestDisplayState {
     beamLayer: PIXI.Graphics;
     hadBeams: boolean;
-    hudContainer?: PIXI.Container;
-    hudBg?: PIXI.Graphics;
-    hudText?: PIXI.Text;
-    hudProgressBar?: PIXI.Graphics;
-    lastHudText: string;
-    lastProgress: number;
-    lastWidth: number;
 }
 
 const HarvestDisplayResource = new Resource<HarvestDisplayState>('HarvestDisplayState');
@@ -216,25 +210,22 @@ const HarvestPromptHudSystem = new System({
         SingletonComponent,
         LocalHarvestPlayerQuery,
         HarvestPlanetsQuery,
-        Stage,
-        HarvestDisplayResource,
-        Optional(ScreenSize),
-        Optional(StatusBarResource),
+        Optional(CommStatusBarResource),
         Optional(SystemIdResource),
     ] as const,
     step(
         _singleton,
         localPlayers,
         planets,
-        stage,
-        display,
-        screenSize,
-        statusBar,
+        commBar,
         systemId,
     ) {
+        if (!commBar) {
+            return;
+        }
         let promptText = '';
-        let progress = -1;
-        let accentColor = 0x55ddff;
+        let progress: number | undefined;
+        let color = COMM_COLOR_HARVEST;
 
         const row = localPlayers[0];
         if (row) {
@@ -273,11 +264,9 @@ const HarvestPromptHudSystem = new System({
                         localHubPortName,
                     });
                     progress = beamState.progress;
-                    accentColor = beamState.veinState === 'depleted'
-                        ? 0xff7755
-                        : beamState.veinState === 'strained'
-                            ? 0xffbb55
-                            : oreVisualSpec(beamState.commodity, beamState.rarity).glowColor;
+                    color = beamState.veinState === 'depleted'
+                        ? COMM_COLOR_HAZARD
+                        : COMM_COLOR_HARVEST;
                 } else {
                     const candidate = findHarvestablePlanet(
                         movement.position,
@@ -286,14 +275,13 @@ const HarvestPromptHudSystem = new System({
                         systemId,
                     );
                     if (candidate) {
-                        accentColor = oreVisualSpec(candidate.spec.name, candidate.spec.rarity).glowColor;
                         const speed = Math.hypot(movement.velocity.x, movement.velocity.y);
                         const localHubPortName = isFfaMegaMode(playerState)
                             ? findLocalHubPortName(candidate.planet.id, candidate.planetName, planets)
                             : undefined;
                         if (free <= 0) {
                             promptText = 'Cargo hold full — land at a planet to sell';
-                            accentColor = 0xffaa44;
+                            color = COMM_COLOR_HARVEST;
                         } else if (speed >= HARVEST_MAX_SPEED) {
                             promptText = `Slow down (< ${HARVEST_MAX_SPEED} u/s) to harvest ${candidate.spec.name} (${candidate.planetName})`;
                         } else {
@@ -306,78 +294,14 @@ const HarvestPromptHudSystem = new System({
         }
 
         if (!promptText) {
-            if (display.hudContainer) {
-                display.hudContainer.visible = false;
-            }
+            commBar.setHarvest(undefined);
             return;
         }
-
-        if (!display.hudContainer) {
-            const container = new PIXI.Container();
-            container.label = 'PlanetaryHarvestPrompt';
-            container.zIndex = STAGE_Z.HUD;
-            const bg = new PIXI.Graphics();
-            const text = new PIXI.Text({
-                text: '',
-                style: {
-                    fontFamily: 'Geneva, Monaco, Arial, sans-serif',
-                    fontSize: 11,
-                    fontWeight: 'bold',
-                    fill: 0xeaf7ff,
-                    letterSpacing: 0.4,
-                },
-            });
-            text.position.set(12, 7);
-            const bar = new PIXI.Graphics();
-            bar.position.set(12, 24);
-            container.addChild(bg, text, bar);
-            stage.addChild(container);
-            display.hudContainer = container;
-            display.hudBg = bg;
-            display.hudText = text;
-            display.hudProgressBar = bar;
-        }
-
-        display.hudContainer.visible = true;
-        const textChanged = promptText !== display.lastHudText;
-        if (textChanged) {
-            display.lastHudText = promptText;
-            display.hudText!.text = promptText;
-        }
-
-        const measuredTextWidth = typeof document !== 'undefined'
-            ? display.hudText!.width
-            : promptText.length * 7;
-        const pillWidth = Math.max(220, Math.round(measuredTextWidth + 24));
-        const pillHeight = progress >= 0 ? 34 : 28;
-        if (textChanged || pillWidth !== display.lastWidth || (progress >= 0) !== (display.lastProgress >= 0)) {
-            display.lastWidth = pillWidth;
-            const bg = display.hudBg!;
-            bg.clear();
-            bg.roundRect(0, 0, pillWidth, pillHeight, 6)
-                .fill({ color: 0x07101a, alpha: 0.82 })
-                .stroke({ width: 1.2, color: accentColor, alpha: 0.78 });
-        }
-
-        if (progress !== display.lastProgress || textChanged) {
-            display.lastProgress = progress;
-            const bar = display.hudProgressBar!;
-            bar.clear();
-            if (progress >= 0) {
-                const barW = pillWidth - 24;
-                bar.rect(0, 0, barW, 4).fill({ color: 0x162638, alpha: 0.95 });
-                bar.rect(0, 0, Math.max(2, barW * Math.min(1, progress)), 4)
-                    .fill({ color: accentColor, alpha: 0.95 });
-            }
-        }
-
-        const viewW = screenSize?.x ?? (typeof window !== 'undefined' ? window.innerWidth : 1280);
-        const viewH = screenSize?.y ?? (typeof window !== 'undefined' ? window.innerHeight : 720);
-        const playW = Math.max(240, viewW - (statusBar?.width ?? 0));
-        display.hudContainer.position.set(
-            Math.round((playW - pillWidth) / 2),
-            Math.max(48, viewH - 72),
-        );
+        commBar.setHarvest({
+            text: promptText,
+            progress,
+            color,
+        });
     },
 });
 
@@ -392,9 +316,6 @@ export const PlanetaryHarvestDisplayPlugin: Plugin = {
         world.resources.set(HarvestDisplayResource, {
             beamLayer,
             hadBeams: false,
-            lastHudText: '',
-            lastProgress: -1,
-            lastWidth: 0,
         });
         world.addSystem(HarvestBeamRenderSystem);
         world.addSystem(HarvestPromptHudSystem);
@@ -402,16 +323,11 @@ export const PlanetaryHarvestDisplayPlugin: Plugin = {
     remove(world) {
         world.removeSystem(HarvestBeamRenderSystem);
         world.removeSystem(HarvestPromptHudSystem);
+        world.resources.get(CommStatusBarResource)?.setHarvest(undefined);
         const display = world.resources.get(HarvestDisplayResource);
-        if (display) {
-            if (!display.beamLayer.destroyed) {
-                display.beamLayer.removeFromParent();
-                display.beamLayer.destroy();
-            }
-            if (display.hudContainer && !display.hudContainer.destroyed) {
-                display.hudContainer.removeFromParent();
-                display.hudContainer.destroy({ children: true });
-            }
+        if (display && !display.beamLayer.destroyed) {
+            display.beamLayer.removeFromParent();
+            display.beamLayer.destroy();
         }
         world.resources.delete(HarvestDisplayResource);
     },

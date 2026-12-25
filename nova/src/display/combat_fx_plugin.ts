@@ -1,6 +1,5 @@
 import { UUID } from 'nova_ecs/arg_types';
 import { Plugin } from 'nova_ecs/plugin';
-import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { SingletonComponent } from 'nova_ecs/world';
@@ -8,10 +7,9 @@ import { Optional } from 'nova_ecs/optional';
 import * as PIXI from 'pixi.js';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
-import { AsteroidComponent } from '../nova_plugin/asteroid_plugin';
 import { AppliedDamageEvent, DisabledComponent } from '../nova_plugin/death_plugin';
 import { HitFeedbackEvent } from '../nova_plugin/damage_events';
-import { ArmorComponent, ShieldComponent } from '../nova_plugin/health_plugin';
+import { ShieldComponent } from '../nova_plugin/health_plugin';
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { AnimationGraphicComponent } from './animation_graphic_plugin';
 import { Space } from './space_resource';
@@ -70,7 +68,8 @@ export const ClearCombatFx = new System({
 /**
  * In multiplayer browsers health is server state and AppliedDamageEvent never
  * fires; the server's hit outcome arrives as HitFeedbackEvent instead. Pick
- * the effect from the replicated shield (flare while it holds, sparks after).
+ * the effect from the replicated shield (retail shän shieldImage + crisp
+ * sparks while shielded, armor sparks after).
  */
 export const RecordHitFeedbackFxSystem = new System({
     name: 'RecordHitFeedbackFxSystem',
@@ -79,15 +78,16 @@ export const RecordHitFeedbackFxSystem = new System({
         HitFeedbackEvent,
         MovementStateComponent,
         Optional(ShipDataComponent),
+        Optional(AnimationGraphicComponent),
         Optional(ShieldComponent),
         TimeResource,
         CombatFxResource,
     ] as const,
-    step(hit, movement, shipData, shield, time, state) {
+    step(hit, movement, shipData, animation, shield, time, state) {
         const shielded = (shield?.current ?? 0) > 0;
         RecordDamageFxSystem.step(
             { shield: shielded ? 1 : 0, armor: shielded ? 0 : 5, damager: hit.damager },
-            movement, shipData, time, state);
+            movement, shipData, animation, time, state);
     },
 });
 
@@ -98,23 +98,48 @@ export const RecordDamageFxSystem = new System({
         AppliedDamageEvent,
         MovementStateComponent,
         Optional(ShipDataComponent),
+        Optional(AnimationGraphicComponent),
         TimeResource,
         CombatFxResource,
     ] as const,
-    step(damage, movement, shipData, time, state) {
+    step(damage, movement, shipData, animation, time, state) {
         const x = movement.position.x;
         const y = movement.position.y;
         const mass = shipData?.physics.mass ?? 120;
         const radius = Math.min(68, Math.max(25, Math.sqrt(mass) * 1.6));
+        const hasRetailShieldSprite = Boolean(
+            animation?.sprites.get('shieldImage')
+            || shipData?.animation?.images?.shieldImage,
+        );
 
-        if (damage.shield > 0 && state.shieldFlares.length < 50) {
-            state.shieldFlares.push({
-                x,
-                y,
-                radius,
-                startedAt: time.time,
-                duration: 160,
-            });
+        if (damage.shield > 0) {
+            if (hasRetailShieldSprite) {
+                // Suppress cartoon vector shield bubble when retail shän shieldImage handles the flash;
+                // emit crisp high-contrast micro impact sparks instead.
+                if (state.sparks.length < 150) {
+                    for (let i = 0; i < 3; i++) {
+                        const angle = Math.random() * Math.PI * 2;
+                        const speed = 55 + Math.random() * 120;
+                        state.sparks.push({
+                            x: x + (Math.random() - 0.5) * 14,
+                            y: y + (Math.random() - 0.5) * 14,
+                            vx: movement.velocity.x * 0.25 + Math.cos(angle) * speed,
+                            vy: movement.velocity.y * 0.25 + Math.sin(angle) * speed,
+                            color: i === 0 ? 0xffffff : 0xc8d8e8,
+                            startedAt: time.time,
+                            duration: 110 + Math.random() * 50,
+                        });
+                    }
+                }
+            } else if (state.shieldFlares.length < 50) {
+                state.shieldFlares.push({
+                    x,
+                    y,
+                    radius,
+                    startedAt: time.time,
+                    duration: 140,
+                });
+            }
         }
 
         if (damage.armor > 0 && state.sparks.length < 150) {
@@ -158,7 +183,6 @@ export const DisabledSmokeSystem = new System({
         }
         state.lastSmokeAt.set(uuid, now);
 
-        // Drift behind ship velocity
         const speed = movement.velocity.length;
         const trailX = speed > 0 ? -movement.velocity.x / speed * 12 : 0;
         const trailY = speed > 0 ? -movement.velocity.y / speed * 12 : 0;
@@ -173,7 +197,6 @@ export const DisabledSmokeSystem = new System({
             duration: 380,
         });
 
-        // Occasional electrical spark
         if (Math.random() < 0.35 && state.sparks.length < 150) {
             const angle = Math.random() * Math.PI * 2;
             state.sparks.push({
@@ -181,20 +204,13 @@ export const DisabledSmokeSystem = new System({
                 y: movement.position.y + (Math.random() - 0.5) * 12,
                 vx: Math.cos(angle) * 70,
                 vy: Math.sin(angle) * 70,
-                color: 0x88eeff,
+                color: 0xd4d4d8,
                 startedAt: now,
                 duration: 120,
             });
         }
     },
 });
-
-const DamagedAsteroidsQuery = new Query([
-    AsteroidComponent,
-    ArmorComponent,
-    MovementStateComponent,
-    Optional(AnimationGraphicComponent),
-] as const, 'DamagedAsteroids');
 
 export const DrawCombatFxSystem = new System({
     name: 'DrawCombatFxSystem',
@@ -203,42 +219,38 @@ export const DrawCombatFxSystem = new System({
         CombatFxGraphics,
         CombatFxResource,
         TimeResource,
-        DamagedAsteroidsQuery,
         SingletonComponent,
     ] as const,
-    step(graphicsHandle, state, time, asteroids) {
+    step(graphicsHandle, state, time) {
         const g = graphicsHandle.root as PIXI.Graphics;
         const now = time.time;
         const dt = time.delta_s;
         let drewAnything = false;
 
-        // 1. Render Shield Flares
+        // 1. Render subtle fallback shield flares strictly for hulls without retail shän shieldImage
         let flareWrite = 0;
         for (let i = 0; i < state.shieldFlares.length; i++) {
-            const flare = state.shieldFlares[i];
+            const flare = state.shieldFlares[i]!;
             const elapsed = now - flare.startedAt;
             if (elapsed >= flare.duration) {
                 continue;
             }
             const progress = elapsed / flare.duration;
-            const currentRadius = flare.radius * (1 + progress * 0.18);
-            const alpha = (1 - progress) * 0.85;
+            const currentRadius = flare.radius * (1 + progress * 0.14);
+            const alpha = (1 - progress) * 0.65;
 
-            // Electric cyan/blue translucent shield bubble
             g.circle(flare.x, flare.y, currentRadius)
-                .stroke({ width: 2.5 * (1 - progress), color: 0x88eeff, alpha });
-            g.circle(flare.x, flare.y, currentRadius * 0.94)
-                .fill({ color: 0x2277dd, alpha: alpha * 0.22 });
+                .stroke({ width: 1.5 * (1 - progress), color: 0xb8d4ee, alpha });
             drewAnything = true;
 
             state.shieldFlares[flareWrite++] = flare;
         }
         state.shieldFlares.length = flareWrite;
 
-        // 2. Render Velocity-Stretched Hull Sparks (punchier combat hit feedback)
+        // 2. Render Velocity-Stretched Hull Sparks
         let sparkWrite = 0;
         for (let i = 0; i < state.sparks.length; i++) {
-            const spark = state.sparks[i];
+            const spark = state.sparks[i]!;
             const elapsed = now - spark.startedAt;
             if (elapsed >= spark.duration) {
                 continue;
@@ -260,10 +272,10 @@ export const DrawCombatFxSystem = new System({
         }
         state.sparks.length = sparkWrite;
 
-        // 3. Render Smoke Puffs
+        // 3. Render Smoke Puffs for disabled ships
         let smokeWrite = 0;
         for (let i = 0; i < state.smokePuffs.length; i++) {
-            const smoke = state.smokePuffs[i];
+            const smoke = state.smokePuffs[i]!;
             const elapsed = now - smoke.startedAt;
             if (elapsed >= smoke.duration) {
                 continue;
@@ -282,35 +294,10 @@ export const DrawCombatFxSystem = new System({
         }
         state.smokePuffs.length = smokeWrite;
 
-        // Clean stale smoke spatial keys
         if (state.lastSmokeAt.size > 200) {
             state.lastSmokeAt.clear();
         }
 
-        // 4. Render Asteroid Health Bars for damaged rocks
-        for (const [, armor, movement, graphic] of asteroids) {
-            if (armor.max <= 0 || armor.current <= 0 || armor.current >= armor.max) {
-                continue;
-            }
-            const ratio = Math.max(0, Math.min(1, armor.current / armor.max));
-            const barWidth = 34;
-            const barHeight = 4;
-            const halfH = (graphic?.size.y ?? 36) / 2;
-            const bx = movement.position.x - barWidth / 2;
-            const by = movement.position.y + halfH + 6;
-            const fillColor = ratio > 0.55
-                ? 0x38ff75
-                : ratio > 0.25
-                    ? 0xffcc00
-                    : 0xff3838;
-
-            g.roundRect(bx - 1, by - 1, barWidth + 2, barHeight + 2, 2)
-                .fill({ color: 0x050505, alpha: 0.85 })
-                .stroke({ width: 1, color: 0x444444, alpha: 0.9 });
-            g.roundRect(bx, by, Math.max(2, barWidth * ratio), barHeight, 1)
-                .fill({ color: fillColor, alpha: 0.95 });
-            drewAnything = true;
-        }
         if (drewAnything) {
             state.wasDrawn = true;
         }
