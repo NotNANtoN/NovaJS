@@ -1511,6 +1511,7 @@ def main():
     ap.add_argument("--init-combat-wake", action="store_true")
     ap.add_argument("--init-warship-combat-fix", action="store_true")
     ap.add_argument("--init-apex-predator", action="store_true")
+    ap.add_argument("--reset-fire-rows", action="store_true")
     ap.add_argument("--reset-shopper-head", action="store_true")
     ap.add_argument("--midgame-workers", type=int, default=0)
     ap.add_argument("--midgame-sec", type=int, default=240)
@@ -1640,6 +1641,41 @@ def main():
             model.fc_skip[2, 5, 65] = 1.00   # HARVEST land_harv -> harv_inZone
             model.core_enc.weight[:, 65:68].normal_(0.0, 0.04)
         print("[v12 HarvPrior] Wired obs[65..67] = (harv_inZone, harv_ux, harv_uy) into HARVEST fc_skip", flush=True)
+
+    if args.reset_fire_rows and model.v12:
+        with torch.no_grad():
+            # Cleanly reset ONLY the saturated Shuttle-era fire output rows (fc_flight[3:5], fc_g_out[3:5], fc_skip[:, 3:5, :])
+            # that held a -6.00 trigger offset even on 1.00 bullseye aim — leaving turn/thrust/brake/land/cloak/shopper 100% intact!
+            model.fc_flight.weight[3:5].normal_(0.0, 0.03)
+            model.fc_g_out.weight[3:5].normal_(0.0, 0.03)
+            model.fc_skip[:, 3:5, :].zero_()
+            model.int_flight_bias[:, 3:5].zero_()
+            model.fc_flight.bias[3] = -1.65        # Default OFF in empty space (zero blind spray)
+            model.fc_flight.bias[4] = -1.85        # Secondary default OFF in empty space
+            # Tier-gated ATTACK separation: Shuttles stay in HARVEST/HAUL/GATHER; Tier 2-6 warships enter ATTACK!
+            model.int_h.bias[0] = -1.05
+            model.int_core.weight[1, [11, 16, 17, 18, 43]] = 0.0
+            model.int_core.weight[0, [18, 21, 22]] = 0.0
+            model.int_core.weight[0, 11] = 0.60    # Turreted warships welcome ATTACK
+            model.int_core.weight[0, 16] = 2.60    # Warship tier gate (0 on Shuttle, +1.95 on T6!)
+            model.int_core.weight[0, 17] = 0.90    # Warship hull worth -> ATTACK
+            model.int_core.weight[0, 47] = 0.85    # Unprotected enemy in weapon range
+            model.int_core.weight[0, 60] = -2.60   # Never ATTACK inside safe-orbit
+            # Lead-aim on ATTACK + crisp physical fire triggers across intents
+            model.fc_skip[0, 0, 45] = 0.95         # ATTACK turn -> enemy lead_ux
+            model.fc_skip[0, 1, 46] = 0.55         # ATTACK thrust -> enemy lead_uy
+            model.fc_skip[:, 3, 47] = 1.40         # Unprotected enemy in weapon range -> fire pri (self-defense + attack)
+            model.fc_skip[:, 3, 46] = 0.95         # Aimed at enemy -> fire pri (+0.70 on bullseye; holds fire if facing away!)
+            model.fc_skip[0, 3, 47] = 1.75         # ATTACK extra primary aggression
+            model.fc_skip[0, 3, 11] = 0.85         # ATTACK 360-deg turret broadsides while kiting!
+            model.fc_skip[0, 4, 47] = 2.40         # ATTACK secondary missiles, torpedoes & fighter bays!
+            model.fc_skip[1, 4, 47] = 1.60         # GATHER self-defense secondary when engaged
+            model.fc_skip[1, 3, 49] = 1.45         # GATHER asteroid mining laser when aimed at rock
+            model.fc_skip[1, 3, 50] = -1.10        # Don't shoot asteroids when far away (obs[50] = astDist/1200)
+            model.fc_skip[:, 3:5, 60].fill_(-4.50) # IRONCLAD -4.50 safe-orbit ceasefire across ALL 5 intents (pD = 0!)
+            model.fc_skip[0, 6, 61] = 0.70         # ATTACK cloak -> hasCloakDevice
+            model.fc_skip[4, 6, 61] = 1.35         # RETREAT cloak -> stealth escape
+        print("[v12 ResetFireRows] Reset saturated -6.00 fire rows (turn/thrust/land/shopper untouched!) + tier-gated ATTACK + -4.50 safe-orbit ceasefire", flush=True)
 
     if args.init_apex_predator and model.v12:
         with torch.no_grad():
