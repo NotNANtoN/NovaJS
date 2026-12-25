@@ -643,20 +643,18 @@ export class Bar extends MissionBoard {
                 playerState,
             );
             if (!this.barOpen || this.container.destroyed) return;
+            const roster = (playerState.escorts ??= []);
             await this.hireDialog.show({
                 credits: playerState.credits ?? 0,
-                roster: playerState.escorts ?? [],
+                roster,
                 candidates,
                 selectedCandidateIndex: 0,
                 onHire: (candidate) => {
-                    if (!playerState.escorts) {
-                        playerState.escorts = [];
-                    }
-                    if (playerState.escorts.length >= MAXIMUM_ESCORTS) {
+                    if (roster.length >= MAXIMUM_ESCORTS) {
                         return false;
                     }
                     playerState.credits = Math.max(0, (playerState.credits ?? 0) - candidate.terms.hirePrice);
-                    playerState.escorts.push({
+                    roster.push({
                         id: `${candidate.id}:${Date.now()}`,
                         shipId: candidate.id,
                         dailyPay: candidate.terms.dailyPay,

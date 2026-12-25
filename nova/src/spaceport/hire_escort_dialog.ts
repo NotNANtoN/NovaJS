@@ -62,6 +62,8 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
     private statusTextNode?: PIXI.Text;
     private lowerNoteNode?: PIXI.Text;
     private pictLoadSeq = 0;
+    private loadedPictCandidateId?: string;
+    private dialogOpen = false;
 
     constructor(
         gameData: GameData,
@@ -86,11 +88,11 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
                     type: 'custom',
                     id: 'hireContent',
                     preserveChildren: true,
-                    render: async (container) => {
+                    render: (container) => {
                         if (container.children.length === 0) {
                             this.mountLayout(container);
                         }
-                        await this.refreshView();
+                        this.refreshView();
                     },
                 },
             ],
@@ -109,7 +111,7 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
                             this.stateData.selectedCandidateIndex =
                                 (this.stateData.selectedCandidateIndex + 1) % this.stateData.candidates.length;
                             this.stateData.statusMessage = 'Viewing next mercenary candidate.';
-                            await this.refreshView();
+                            this.refreshView();
                         }
                         return this.stateData;
                     },
@@ -125,7 +127,7 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
                     keepOpen: true,
                     action: async () => {
                         this.executeHire();
-                        await this.refreshView();
+                        this.refreshView();
                         return this.stateData;
                     },
                 },
@@ -244,7 +246,15 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
     }
 
     private async renderCandidatePict(candidate: EscortCandidate | undefined): Promise<void> {
+        if (
+            candidate
+            && candidate.id === this.loadedPictCandidateId
+            && this.pictContainer.children.length > 0
+        ) {
+            return;
+        }
         const seq = ++this.pictLoadSeq;
+        this.loadedPictCandidateId = undefined;
         for (const child of this.pictContainer.removeChildren()) {
             child.destroy({ children: true });
         }
@@ -268,10 +278,24 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
         addUnique(candidate.pictId);
 
         for (const pictId of pictIds) {
-            if (seq !== this.pictLoadSeq || this.pictContainer.destroyed) return;
+            if (
+                seq !== this.pictLoadSeq
+                || this.container.destroyed
+                || this.pictContainer.destroyed
+                || !this.dialogOpen
+            ) {
+                return;
+            }
             try {
                 const texture = await this.gameData.textureFromPictAsync(pictId);
-                if (seq !== this.pictLoadSeq || this.pictContainer.destroyed) return;
+                if (
+                    seq !== this.pictLoadSeq
+                    || this.container.destroyed
+                    || this.pictContainer.destroyed
+                    || !this.dialogOpen
+                ) {
+                    return;
+                }
                 if (texture && texture !== PIXI.Texture.EMPTY && texture.width > 1 && texture.height > 1) {
                     const sprite = new PIXI.Sprite(texture);
                     sprite.anchor.set(0.5);
@@ -282,6 +306,7 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
                         SHIP_PICT_MAX.height,
                     ));
                     this.pictContainer.addChild(sprite);
+                    this.loadedPictCandidateId = candidate.id;
                     return;
                 }
             } catch {
@@ -290,7 +315,7 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
         }
     }
 
-    private async refreshView(): Promise<void> {
+    private refreshView(): void {
         const data = this.stateData;
         if (!data || this.container.destroyed) return;
         const candidate = data.candidates[data.selectedCandidateIndex];
@@ -349,7 +374,7 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
             hireBtn.state = candidate ? 'normal' : 'grey';
         }
 
-        await this.renderCandidatePict(candidate);
+        void this.renderCandidatePict(candidate);
     }
 
     private executeHire(): void {
@@ -373,11 +398,40 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
         if (success !== false) {
             this.stateData.credits -= candidate.terms.hirePrice;
             this.stateData.statusMessage = `Contract signed! ${candidate.shipType} added to your escort formation.`;
+        } else {
+            this.stateData.statusMessage = 'Unable to sign contract — fleet roster full or unavailable.';
         }
     }
 
     override async show(input: HireEscortState): Promise<HireEscortState> {
         this.stateData = input;
-        return super.show(input);
+        this.dialogOpen = true;
+        try {
+            return await super.show(input);
+        } finally {
+            this.dialogOpen = false;
+            this.pictLoadSeq++;
+        }
+    }
+
+    override destroy(): void {
+        this.dialogOpen = false;
+        this.pictLoadSeq++;
+        this.loadedPictCandidateId = undefined;
+        for (const node of [
+            this.pictContainer,
+            this.specsContainer,
+            this.termsContainer,
+            this.dividerLine,
+            this.statusMask,
+            this.lowerNoteMask,
+            this.statusTextNode,
+            this.lowerNoteNode,
+        ]) {
+            if (node && !node.destroyed && !node.parent) {
+                node.destroy({ children: true });
+            }
+        }
+        super.destroy();
     }
 }

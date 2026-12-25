@@ -433,5 +433,69 @@ describe('Outfitter Conquest buy/sell workflow', () => {
         const finalOutfits = await resultPromise;
         expect(finalOutfits.has('nova:129')).toBeFalse();
         expect(finalOutfits.get('conquest:vellos_arrow_license')?.count).toBe(1);
+
+        // Zero-freeMass / zero-gun-mount Vell-os hull STILL reports the Vell-os rejection (not space/mounts),
+        // and refillAmmo() also blocks physical ammo purchases without touching the combat shop.
+        const zeroSpaceVellos: ShipData = {
+            ...vellosDart,
+            maxGuns: 0,
+            maxTurrets: 0,
+            physics: { ...vellosDart.physics, freeMass: 0 },
+        };
+        const irWeapon = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:134',
+            name: 'IR Missile',
+            fireGroup: 'secondary' as const,
+            ammoType: ['outfit', 'nova:135'] as ['outfit', string],
+        };
+        gameData.data.Weapon.map.set(irWeapon.id, irWeapon);
+        gameData.data.Ship.map.set(zeroSpaceVellos.id, zeroSpaceVellos);
+        Object.defineProperty(gameData, 'ids', {
+            configurable: true,
+            get: async () => ({
+                ...await baseIds.call(gameData),
+                Ship: [zeroSpaceVellos.id],
+                Outfit: [mediumBlaster.id, irLauncher.id, irMissile.id],
+            }),
+        });
+
+        const zeroState: PlayerState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega',
+            shipId: zeroSpaceVellos.id,
+            credits: 200_000,
+            combatResources: {
+                shipId: zeroSpaceVellos.id,
+                fuel: 500,
+                ammo: { 'nova:135': 1 },
+                revision: 1,
+            },
+        };
+        const vellosOutfitter = new Outfitter(gameData as any, controlEvents);
+        vellosOutfitter.setPlanetData(planet);
+        vellosOutfitter.setPlayerState(zeroState);
+        vellosOutfitter.setShipData(zeroSpaceVellos);
+        const shopSpy = spyOn(vellosOutfitter as any, 'executeCombatShopTransaction');
+
+        const p2 = vellosOutfitter.show(new Map([
+            ['nova:134', { count: 1 }],
+            ['nova:135', { count: 1 }],
+        ]));
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        expect((vellosOutfitter as any).itemGrid.selectId('nova:129')).toBe(true);
+        await (vellosOutfitter as any).buyOutfit(1);
+        expect((vellosOutfitter as any).text.feedback.text)
+            .toBe('Vell-os psychic projections cannot mount physical ship hardware.');
+        expect(shopSpy).not.toHaveBeenCalled();
+
+        await (vellosOutfitter as any).refillAmmo();
+        expect((vellosOutfitter as any).text.feedback.text)
+            .toBe('Vell-os psychic projections cannot mount physical ship hardware.');
+        expect(shopSpy).not.toHaveBeenCalled();
+
+        (vellosOutfitter as any).done();
+        await p2;
     });
 });

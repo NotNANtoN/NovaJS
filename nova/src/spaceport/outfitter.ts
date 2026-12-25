@@ -394,7 +394,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         return computeOutfitHangarDiscount(outfit, this.playerState.planetHangar, this.planetData.id);
     }
 
-    private async checkCanBuyOne(outfit: OutfitData, currentCount: number): Promise<BuyRejection | undefined> {
+    private vellosHardwareRejection(outfit: OutfitData): BuyRejection | undefined {
         if (
             this.playerState
             && isArenaMode(this.playerState)
@@ -405,6 +405,14 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                 feedback: 'Vell-os psychic projections cannot mount physical ship hardware.',
                 warn: `Vell-os hull ${this.shipData?.id ?? this.playerState.shipId} cannot mount physical outfit ${outfit.id}.`,
             };
+        }
+        return undefined;
+    }
+
+    private async checkCanBuyOne(outfit: OutfitData, currentCount: number): Promise<BuyRejection | undefined> {
+        const vellosRejection = this.vellosHardwareRejection(outfit);
+        if (vellosRejection) {
+            return vellosRejection;
         }
         if (outfit.max > 0 && currentCount >= outfit.max) {
             return {
@@ -620,6 +628,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         let hasOwnedAmmoWeapon = false;
         let neededAny = false;
         let availableAny = false;
+        let vellosBlockedFeedback: string | undefined;
         await this.withCombatLock(async () => {
             const ownedAmmoIds = await this.collectOwnedAmmoIds();
             hasOwnedAmmoWeapon = ownedAmmoIds.size > 0;
@@ -632,6 +641,11 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                 let currentCount = Math.max(0, count);
                 if (max <= 0 || currentCount >= max) continue;
                 neededAny = true;
+                const vellosRejection = this.vellosHardwareRejection(outfit);
+                if (vellosRejection) {
+                    vellosBlockedFeedback = vellosRejection.feedback;
+                    continue;
+                }
                 if (!isPurchaseAvailable(outfit, this.planetData!, this.playerState!,
                     this.outfits, await this.contribute())) continue;
                 availableAny = true;
@@ -658,6 +672,8 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         });
         if (boughtAny) {
             await this.commitOutfitTrade('nova:150');
+        } else if (vellosBlockedFeedback) {
+            this.setFeedback(vellosBlockedFeedback);
         } else if (!hasOwnedAmmoWeapon) {
             this.setFeedback('No ammo-using weapons installed.');
         } else if (!neededAny) {

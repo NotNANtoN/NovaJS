@@ -115,6 +115,7 @@ const BOTTOM_RIGHT_REGION = {
 } as const;
 
 let nextMegaMapModalId = 1;
+const lastMegaMapDrawAt = new WeakMap<MegaSystemMap, number>();
 
 function hasPixiPictSupport(gameData: GameDataInterface | GameData | undefined): gameData is GameData {
     return Boolean(
@@ -464,6 +465,8 @@ export class MegaSystemMap {
 
         // Retail PICT 8509 (601x513) centered container, scaled cleanly per viewport
         this.frameContainer.label = 'MegaMapFrame';
+        this.frameContainer.position.set(this.layout.centerX, this.layout.centerY);
+        this.frameContainer.scale.set(this.layout.scale);
         this.drawFallbackFrame();
         this.fallbackFrame.eventMode = 'static';
         this.fallbackFrame.on('pointerdown', (event: PIXI.FederatedPointerEvent) => {
@@ -823,6 +826,7 @@ export class MegaSystemMap {
     show(): void {
         if (this.container.visible) return;
         this.container.visible = true;
+        lastMegaMapDrawAt.delete(this);
         this.ensureStarSprite();
         domModalManager.open({
             id: this.modalId,
@@ -1604,8 +1608,6 @@ export const MegaSystemMapControlSystem = new System({
         }
     },
 });
-
-const lastMegaMapDrawAt = new WeakMap<MegaSystemMap, number>();
 
 export const DrawMegaSystemMapSystem: System = new System({
     name: 'DrawMegaSystemMapSystem',

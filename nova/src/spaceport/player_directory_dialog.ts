@@ -284,6 +284,7 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
     private resolvedRows: ResolvedPilotRow[] = [];
     private selectedIndex = 0;
     private transientStatus = '';
+    private refreshSeq = 0;
     private context: PlayerDirectoryContext = {};
 
     constructor(
@@ -331,6 +332,7 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
                         x: PLAYER_DIRECTORY_LAYOUT.buttons.plot.x,
                         y: PLAYER_DIRECTORY_LAYOUT.buttons.plot.y,
                     },
+                    keepOpen: true,
                     action: async () => {
                         const chosen = this.getSelectedRow();
                         if (!chosen) {
@@ -343,6 +345,8 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
                         }
                         await this.context.onPlotCourse?.(chosen.entry.currentSystem, chosen.entry);
                         this.setStatusFeedback(`Course plotted to ${chosen.systemName}.`);
+                        this.setInput(chosen.entry.currentSystem);
+                        this.done();
                         return chosen.entry.currentSystem;
                     },
                 },
@@ -471,6 +475,11 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
         }
 
         const selected = this.getSelectedRow();
+        const plotBtn = this.getButton('plot');
+        if (plotBtn) {
+            const canPlot = Boolean(selected && !isSelfDirectoryPilot(selected.entry, this.context.myPilotId));
+            plotBtn.state = canPlot ? 'normal' : 'grey';
+        }
         if (!selected) {
             this.detailText.text = 'SELECTED PILOT\nNone selected.\nClick any pilot row to inspect ship, location, and wing status.';
             return;
@@ -560,21 +569,39 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
     }
 
     async refresh() {
+        const seq = ++this.refreshSeq;
+        if (this.container.destroyed || this.rowsContainer.destroyed) {
+            return;
+        }
         const mode = this.context.gameMode
             ?? this.context.playerEntity?.components.get(PlayerStateComponent)?.gameMode
             ?? 'story';
         this.headerText.text = `● ${mode.toUpperCase()} REALM TRANSPONDERS — Click a pilot row to inspect`;
         try {
             const response = await fetch(pilotDirectoryUrl(mode));
-            if (response.ok) {
-                const pilots = await response.json() as PilotDirectoryEntry[];
-                this.resolvedRows = await resolvePilotDirectoryRows(pilots, this.gameData);
-                if (this.selectedIndex >= this.resolvedRows.length) {
-                    this.selectedIndex = 0;
-                }
-                this.renderEntries();
+            if (seq !== this.refreshSeq || this.container.destroyed || this.rowsContainer.destroyed) {
+                return;
             }
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+            const pilots = await response.json() as PilotDirectoryEntry[];
+            if (seq !== this.refreshSeq || this.container.destroyed || this.rowsContainer.destroyed) {
+                return;
+            }
+            const resolved = await resolvePilotDirectoryRows(pilots, this.gameData);
+            if (seq !== this.refreshSeq || this.container.destroyed || this.rowsContainer.destroyed) {
+                return;
+            }
+            this.resolvedRows = resolved;
+            if (this.selectedIndex >= this.resolvedRows.length) {
+                this.selectedIndex = 0;
+            }
+            this.renderEntries();
         } catch {
+            if (seq !== this.refreshSeq || this.container.destroyed || this.rowsContainer.destroyed) {
+                return;
+            }
             this.resolvedRows = [];
             this.emptyMessageText.visible = true;
             this.emptyMessageText.text = 'Unable to reach galaxy transponder relay.';
@@ -700,5 +727,25 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
         this.statusText.text = '';
         void this.refresh();
         return super.show(input);
+    }
+
+    override destroy(): void {
+        this.refreshSeq++;
+        for (const node of [
+            this.headerText,
+            this.tableHeaderContainer,
+            this.rowsContainer,
+            this.rowsMask,
+            this.emptyMessageText,
+            this.statusText,
+            this.statusMask,
+            this.detailText,
+            this.detailMask,
+        ]) {
+            if (!node.destroyed && !node.parent) {
+                node.destroy({ children: true });
+            }
+        }
+        super.destroy();
     }
 }

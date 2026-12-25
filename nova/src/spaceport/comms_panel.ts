@@ -127,6 +127,7 @@ export class Comms extends Menu<Entity> {
     private readonly messageMask = new PIXI.Graphics();
     private readonly scrollbar = new PIXI.Graphics();
     private readonly buttons: { assistance: Button; greetings: Button; close: Button; mercy: Button };
+    private readonly mercyBaseX: number;
     private messageScrollOffset = 0;
     private currentFrameWidth: number = COMMS_LAYOUT.width;
     private currentFrameHeight: number = COMMS_LAYOUT.height;
@@ -198,6 +199,7 @@ export class Comms extends Menu<Entity> {
             assistSlot.width,
             { x: assistSlot.x, y: COMMS_LAYOUT.mercyY },
         );
+        this.mercyBaseX = assistSlot.x;
         mercy.container.visible = false;
         this.buttons = { assistance, greetings, close, mercy };
         this.addButtons(this.buttons);
@@ -254,7 +256,7 @@ export class Comms extends Menu<Entity> {
             const maxX = Math.floor(this.currentFrameWidth / 2) - 10 - mercyHit;
             const minX = -Math.floor(this.currentFrameWidth / 2) + 10;
             mercyBtn.position.set(
-                Math.max(minX, Math.min(maxX, mercyBtn.position.x)),
+                Math.max(minX, Math.min(maxX, this.mercyBaseX)),
                 mercyY,
             );
             clipHeight = Math.max(36, Math.min(bounds.height, mercyY - 8 - bounds.y));

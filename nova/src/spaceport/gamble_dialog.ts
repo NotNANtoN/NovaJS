@@ -57,21 +57,22 @@ export class GambleDialog extends ClassicDialog<GambleState> {
                     id: 'gamblePane',
                     preserveChildren: true,
                     render: (container) => {
-                        this.statsContainer.position.set(-140, -25);
+                        this.statsContainer.position.set(-140, -32);
                         if (!this.resultTextNode || this.resultTextNode.destroyed) {
                             this.resultTextNode = new PIXI.Text({
                                 text: '',
                                 style: {
                                     ...CLASSIC_MAC_FONT,
-                                    fontSize: 11,
+                                    fontSize: 10,
+                                    lineHeight: 12,
                                     fill: 0xffffff,
                                     align: 'center',
                                     wordWrap: true,
-                                    wordWrapWidth: 260,
+                                    wordWrapWidth: 276,
                                 },
                             });
                             this.resultTextNode.anchor.set(0.5, 0);
-                            this.resultTextNode.position.set(0, 26);
+                            this.resultTextNode.position.set(0, 18);
                         }
                         container.addChild(this.statsContainer, this.resultTextNode);
                         this.refreshView();
@@ -208,5 +209,14 @@ export class GambleDialog extends ClassicDialog<GambleState> {
     override async show(input: GambleState): Promise<GambleState> {
         this.stateData = input;
         return super.show(input);
+    }
+
+    override destroy(): void {
+        for (const node of [this.statsContainer, this.resultTextNode]) {
+            if (node && !node.destroyed && !node.parent) {
+                node.destroy({ children: true });
+            }
+        }
+        super.destroy();
     }
 }

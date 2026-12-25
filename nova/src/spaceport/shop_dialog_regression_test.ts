@@ -7,9 +7,11 @@ import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { Entity } from 'nova_ecs/entity';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { World } from 'nova_ecs/world';
+import { MAXIMUM_ESCORTS } from '../nova_plugin/escort_terms';
 import { createInitialPlayerState, PlayerStateComponent } from '../nova_plugin/player_state';
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { domModalManager } from '../ui/dom_modal_manager';
+import { Bar } from './bar';
 import { ClassicDialog } from './classic_dialog';
 import { COMMS_SCROLLBAR_THUMB_COLOR, Comms } from './comms_panel';
 import { GAMBLE_BUTTON_LAYOUT, GambleDialog } from './gamble_dialog';
@@ -459,5 +461,200 @@ describe('Retail PICT 8507 Pilot Directory, HireEscort, Gamble, and Comms regres
         expect(viewportHit.y + viewportHit.height).toBeLessThanOrEqual(mercyBtn.container.position.y - 8);
         expect(mercyBtn.container.position.y + BUTTON_HEIGHT).toBeLessThan(closeBtn.container.position.y);
         comms.destroy();
+    });
+
+    it('updates Active Fleet live from undefined escorts in Bar.openHireEscort, reports failed onHire, skips redundant pict reloads, and cleans up unattached nodes on destroy', async () => {
+        const gameData = stubGameData();
+        const mockPictTex = { width: 200, height: 120 } as PIXI.Texture;
+        const pictCalls: string[] = [];
+        (gameData as any).textureFromPictAsync = async (id: string) => {
+            pictCalls.push(id);
+            return id === 'nova:5128' ? mockPictTex : PIXI.Texture.EMPTY;
+        };
+
+        const shuttle = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            name: 'Shuttle',
+            cost: 20_000,
+            hireRandom: 100,
+            displayWeight: 10,
+            pict: 'nova:5128',
+        };
+        const earth = { ...getDefaultPlanetData(), id: 'nova:128', name: 'Earth', techLevel: 10, inhabited: true };
+        gameData.data.Ship.map.set(shuttle.id, shuttle);
+        gameData.data.Planet.map.set(earth.id, earth);
+        const baseIds = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(gameData), 'ids')!.get!;
+        Object.defineProperty(gameData, 'ids', {
+            configurable: true,
+            get: async () => ({ ...await baseIds.call(gameData), Ship: [shuttle.id], Planet: [earth.id] }),
+        });
+
+        const state = createInitialPlayerState();
+        state.credits = 100_000;
+        state.escorts = undefined; // Explicitly start undefined to verify live aliasing!
+        const ship = new Entity('ship').addComponent(PlayerStateComponent, state);
+        const bar = new Bar(gameData as any, 'nova:128', EMPTY);
+        (bar as any).barOpen = true;
+        (bar as any).setInput(ship);
+        pictCalls.length = 0;
+
+        const openPromise = (bar as any).openHireEscort();
+        await new Promise(r => setTimeout(r, 20));
+        const hireDialog: HireEscortDialog = (bar as any).hireDialog;
+        expect(hireDialog.container.visible).toBeTrue();
+        expect(pictCalls).toEqual(['nova:5128']);
+
+        // Sign contract once: Active Fleet text updates live from 0 -> 1 AND pict is not reloaded
+        hireDialog.getButton('hire')!.click.next(undefined);
+        await new Promise(r => setTimeout(r, 15));
+        expect(ship.components.get(PlayerStateComponent)?.escorts?.length).toBe(1);
+        const termsTexts = ((hireDialog as any).termsContainer as PIXI.Container).children
+            .filter((c): c is PIXI.Text => c instanceof PIXI.Text)
+            .map(t => t.text);
+        expect(termsTexts).toContain(`1 / ${MAXIMUM_ESCORTS} escorts`);
+        expect(pictCalls).toEqual(['nova:5128']);
+
+        hireDialog.getButton('done')!.click.next(undefined);
+        await openPromise;
+        bar.destroy();
+
+        // Rejected onHire must populate statusMessage, and destroy-before-show cleans up unattached nodes
+        const rejectedDialog = new HireEscortDialog(gameData as any, EMPTY);
+        const rejectPromise = rejectedDialog.show({
+            credits: 100_000,
+            roster: [],
+            candidates: [
+                { id: 'nova:128', shipType: 'Shuttle', terms: { id: 'nova:128', shipId: 'nova:128', hirePrice: 10_000, dailyPay: 1_000 }, shields: 50, armor: 40, speed: 300, pictId: 'nova:5128' },
+            ],
+            selectedCandidateIndex: 0,
+            onHire: () => false,
+        });
+        await new Promise(r => setTimeout(r, 15));
+        rejectedDialog.getButton('hire')!.click.next(undefined);
+        await new Promise(r => setTimeout(r, 10));
+        expect((rejectedDialog as any).statusTextNode.text).toContain('Unable to sign contract');
+        rejectedDialog.getButton('done')!.click.next(undefined);
+        await rejectPromise;
+        rejectedDialog.destroy();
+
+        const neverShownHire = new HireEscortDialog(gameData as any, EMPTY);
+        neverShownHire.destroy();
+        expect(((neverShownHire as any).pictContainer as PIXI.Container).destroyed).toBeTrue();
+
+        const neverShownGamble = new GambleDialog(gameData as any, EMPTY);
+        neverShownGamble.destroy();
+        expect(((neverShownGamble as any).statsContainer as PIXI.Container).destroyed).toBeTrue();
+    });
+
+    it('handles HTTP 500, out-of-order refreshes, destroy-while-refreshing, and plot validation cleanly in PlayerDirectoryDialog', async () => {
+        const gameData = stubGameData();
+        const prevFetch = globalThis.fetch;
+
+        try {
+            // 1) HTTP 500 surfaces an error message instead of hanging on 'Fetching active transponders...'
+            const dialog = new PlayerDirectoryDialog(gameData as any, EMPTY);
+            (globalThis as { fetch?: typeof fetch }).fetch = (async () => ({
+                ok: false,
+                status: 500,
+                json: async () => [],
+            }) as unknown as Response) as typeof fetch;
+            await dialog.refresh();
+            expect((dialog as any).emptyMessageText.visible).toBeTrue();
+            expect((dialog as any).emptyMessageText.text).toBe('Unable to reach galaxy transponder relay.');
+
+            // 2) Out-of-order refresh: slower first request must NOT overwrite faster second request
+            let resolveFirst!: (v: Response) => void;
+            let resolveSecond!: (v: Response) => void;
+            let callNum = 0;
+            (globalThis as { fetch?: typeof fetch }).fetch = (() => {
+                callNum++;
+                if (callNum === 1) {
+                    return new Promise<Response>(r => { resolveFirst = r; });
+                }
+                return new Promise<Response>(r => { resolveSecond = r; });
+            }) as typeof fetch;
+
+            const firstRefresh = dialog.refresh();
+            const secondRefresh = dialog.refresh();
+            resolveSecond({
+                ok: true,
+                status: 200,
+                json: async () => [{
+                    pilotId: 'newest',
+                    pilotName: 'Newest Pilot',
+                    shipName: 'Valkyrie',
+                    shipId: 'nova:137',
+                    currentSystem: 'nova:130',
+                    kills: 5,
+                    credits: 10_000,
+                    isOnline: true,
+                    gameMode: 'story',
+                }],
+            } as unknown as Response);
+            await secondRefresh;
+            expect(dialog.getSelectedRow()?.entry.pilotId).toBe('newest');
+
+            resolveFirst({
+                ok: true,
+                status: 200,
+                json: async () => [{
+                    pilotId: 'stale',
+                    pilotName: 'Stale Pilot',
+                    shipName: 'Shuttle',
+                    shipId: 'nova:128',
+                    currentSystem: 'nova:130',
+                    kills: 0,
+                    credits: 1_000,
+                    isOnline: true,
+                    gameMode: 'story',
+                }],
+            } as unknown as Response);
+            await firstRefresh;
+            expect(dialog.getSelectedRow()?.entry.pilotId).toBe('newest');
+
+            // 3) Plot button stays disabled & keeps dialog open on self-selection validation failure
+            dialog.setContext({ myPilotId: 'newest' });
+            (dialog as any).updateSummaryAndDetail();
+            expect(dialog.getButton('plot')!.state).toBe('grey');
+
+            const showPromise = dialog.show(undefined);
+            await new Promise(r => setTimeout(r, 10));
+            dialog.getButton('plot')!.click.next(undefined);
+            await new Promise(r => setTimeout(r, 10));
+            expect(dialog.container.visible).toBeTrue();
+            expect((dialog as any).statusText.text).toContain('cannot plot a course to yourself');
+            dialog.getButton('done')!.click.next(undefined);
+            await showPromise;
+
+            // 4) Destroy while a refresh is in flight must never throw and must clean up detached nodes
+            let resolveInFlight!: (v: Response) => void;
+            (globalThis as { fetch?: typeof fetch }).fetch = (() =>
+                new Promise<Response>(r => { resolveInFlight = r; })) as typeof fetch;
+            const neverShownDir = new PlayerDirectoryDialog(gameData as any, EMPTY);
+            const pendingRefresh = neverShownDir.refresh();
+            neverShownDir.destroy();
+            expect(((neverShownDir as any).rowsContainer as PIXI.Container).destroyed).toBeTrue();
+            expect(((neverShownDir as any).headerText as PIXI.Text).destroyed).toBeTrue();
+            resolveInFlight({
+                ok: true,
+                status: 200,
+                json: async () => [{
+                    pilotId: 'late',
+                    pilotName: 'Late Pilot',
+                    shipName: 'Shuttle',
+                    shipId: 'nova:128',
+                    currentSystem: 'nova:130',
+                    kills: 0,
+                    credits: 1_000,
+                    isOnline: true,
+                    gameMode: 'story',
+                }],
+            } as unknown as Response);
+            await expectAsync(pendingRefresh).toBeResolved();
+            dialog.destroy();
+        } finally {
+            globalThis.fetch = prevFetch;
+        }
     });
 });
