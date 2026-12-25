@@ -1923,4 +1923,75 @@ describe('Multiplayer Plugin', () => {
 
         expect(world2.entities.get('e-heal')?.components.get(BarComponent)).toEqual({ y: 'updated' });
     });
+
+    it('clears server movement lifecycle and input queues even when beforePeerLeave deletes the leaving peer entity', async () => {
+        const serverComm = new MockCommunicator('server');
+        const clientComm = new MockCommunicator('client');
+        const peersMap = new Map([['server', serverComm], ['client', clientComm]]);
+        serverComm.mockPeers = peersMap;
+        clientComm.mockPeers = peersMap;
+        serverComm.peers.current.next(new Set(['server', 'client']));
+        clientComm.peers.current.next(new Set(['server', 'client']));
+
+        const server = new World('server-before-leave');
+        let deletedInHook = false;
+        await server.addPlugin(multiplayer(serverComm, {
+            inputPrediction: true,
+            beforePeerLeave: (peer, w) => {
+                for (const [uuid, ent] of [...w.entities]) {
+                    if (ent.components.get(MultiplayerData)?.owner === peer) {
+                        deletedInHook = true;
+                        w.entities.delete(uuid);
+                    }
+                }
+            },
+        }));
+        server.addComponent(MovementStateComponent);
+        server.addComponent(MovementPhysicsComponent);
+        server.resources.get(DeltaResource)!.addComponent(MovementStateComponent, {
+            componentType: MovementState,
+        });
+        server.singletonEntity.components.get(Comms)!.admins = new Set(['server']);
+
+        const ship = new Entity()
+            .addComponent(MultiplayerData, { owner: 'client' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                turning: 0,
+                turnBack: false,
+                accelerating: 0,
+            })
+            .addComponent(MovementPhysicsComponent, {
+                maxVelocity: 300,
+                turnRate: 3,
+                acceleration: 200,
+                movementType: MovementType.INERTIAL,
+            });
+        server.entities.set('ship-leave', ship);
+        // Prime server input queue + movement driver for ship-leave
+        server.singletonEntity.components.get(Comms)!.messages.push({
+            source: 'client',
+            message: {
+                inputs: new Map([['ship-leave', [{
+                    seq: 1,
+                    dtMs: 16,
+                    accelerating: 1,
+                    turning: 0,
+                    turnBack: false,
+                    turnTo: null,
+                }]]]),
+            },
+        });
+        server.step();
+        expect(ship.components.has(MovementDriverComponent)).toBeTrue();
+
+        // Trigger peer leave where beforePeerLeave deletes ship-leave before multiplayer_plugin's cleanup loop!
+        serverComm.peers.leave.next('client');
+        expect(deletedInHook).toBeTrue();
+        expect(server.entities.has('ship-leave')).toBeFalse();
+        // MovementDriverComponent must have been cleared by session.clearMovementLifecycle('ship-leave')!
+        expect(ship.components.has(MovementDriverComponent)).toBeFalse();
+    });
 });

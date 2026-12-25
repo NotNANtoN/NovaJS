@@ -104,7 +104,7 @@ function cloneEncodedEntity(ship: EncodedEntity): EncodedEntity {
     return structuredClone(ship);
 }
 
-function extractEncodedShipId(ship: EncodedEntity): string | undefined {
+export function extractEncodedShipId(ship: EncodedEntity): string | undefined {
     for (const [name, value] of ship.components) {
         if ((name === 'Ship' || name === 'ShipComponent')
             && value && typeof value === 'object'

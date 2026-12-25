@@ -20,7 +20,8 @@ import { System } from "nova_ecs/system";
 import { SingletonComponent } from "nova_ecs/world";
 import { Angle } from "nova_ecs/datatypes/angle";
 import { BoardingNoticeComponent } from "./boarding_notice";
-import { CombatAuthorityComponent } from "./combat_resources";
+import { CombatAuthorityComponent, noteServerHolds } from "./combat_resources";
+import { ServerReconciliationResource } from "./server_reconciliation";
 import { DisabledComponent, PlayerDeathComponent } from "./death_plugin";
 import { wrappedDelta } from "./ai_steering";
 import { ArmorComponent, ShieldComponent } from "./health_plugin";
@@ -468,6 +469,13 @@ function getCandidateLookupMap(
         for (let i = 0; i < targets.length; i++) {
             const cand = targets[i]!;
             cache.byUuid.set(cand[0], cand);
+        }
+        if (cache.provocationVersionByNpc.size > Math.max(64, targets.length * 2)) {
+            for (const npcId of cache.provocationVersionByNpc.keys()) {
+                if (!cache.byUuid.has(npcId)) {
+                    cache.provocationVersionByNpc.delete(npcId);
+                }
+            }
         }
         cache.frame = frame;
         cache.time = time;
@@ -968,7 +976,6 @@ const WanderAI = new System({
 export const CUSTOMS_SCAN_DISTANCE = 350;
 export const CUSTOMS_SCAN_COOLDOWN_MS = 30_000;
 const CUSTOMS_SCAN_TICK_INTERVAL_MS = 500;
-const OUTFIT_ILLEGAL_FLAG = 0x0100;
 
 interface CustomsScanState {
     lastTickAt?: number;
@@ -997,10 +1004,10 @@ export interface ContrabandDetectionResult {
 }
 
 function scanMaskMatches(itemMask: number | undefined, govtMask: number): boolean {
-    if (!itemMask) {
+    if (!itemMask || !govtMask) {
         return false;
     }
-    return govtMask === 0 || (itemMask & govtMask) !== 0;
+    return (itemMask & govtMask) !== 0;
 }
 
 /**
@@ -1077,8 +1084,7 @@ export function detectPlayerContraband(
                 (OutfitData & { scanMask?: number }) | undefined;
             if (!outfit) continue;
             const illegalByMask = scanMaskMatches(outfit.scanMask, govtScanMask);
-            const illegalByFlag = Boolean((outfit.flags ?? 0) & OUTFIT_ILLEGAL_FLAG);
-            if (illegalByMask || illegalByFlag) {
+            if (illegalByMask) {
                 illegalOutfits.push(outfit.name || outfitId);
             }
         }
@@ -1141,6 +1147,7 @@ export const NpcCustomsScanSystem = new System({
         PlatformResource,
         CustomsScanStateResource,
         Optional(RealmModeResource),
+        Optional(ServerReconciliationResource),
     ] as const,
     step(
         _singleton,
@@ -1154,6 +1161,7 @@ export const NpcCustomsScanSystem = new System({
         platform,
         scanState,
         realmMode,
+        reconciliation,
     ) {
         if (
             platform !== "node"
@@ -1291,8 +1299,18 @@ export const NpcCustomsScanSystem = new System({
                 const authority = playerEnt?.components.get(CombatAuthorityComponent);
                 if (authority && !authority.retired && playerEnt) {
                     authority.state.credits = playerState.credits;
+                    authority.state.legalRecords = { ...playerState.legalRecords };
+                    if (detection.illegalHolds.length > 0) {
+                        noteServerHolds(
+                            playerMp.owner,
+                            playerState.holds,
+                            reconciliation,
+                            authority,
+                        );
+                    }
                     authority.commit();
                     authority.project(playerEnt);
+                    reconciliation?.requestPlayerStateEcho(playerMp.owner);
                 }
 
                 const updatedRecord = recordFor(playerState.legalRecords, govtKey, govt);

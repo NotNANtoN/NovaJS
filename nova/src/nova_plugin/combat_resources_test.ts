@@ -1290,4 +1290,72 @@ describe('authoritative combat resources', () => {
         expect(afterMegaMult).toBeLessThan(beforeMegaMult);
         expect(afterConquestMult).toBe(beforeConquestMult);
     });
+
+    it('preserves bounded Story landed trade/bar credit deltas across transact() while rejecting any Arena credit tamper', async () => {
+        const { ledger, authority, entity } = await setup();
+        authority.state.gameMode = 'story';
+        authority.state.credits = 1_000;
+        const baseState = {
+            ...entity.components.get(PlayerStateComponent)!,
+            gameMode: 'story' as const,
+            credits: 1_000,
+            combatResources: copyCombatResources(authority.balance),
+        };
+
+        // Open spaceport in Story mode
+        const opened = await ledger.transact('pilot', {
+            action: 'open',
+            planet: 'port',
+            state: baseState,
+            revision: authority.balance.revision,
+        });
+
+        // Player earns 25,000 cr from Trade Center / Story mission while landed, then buys 20 cr ammo:
+        // Story credit gain must NOT be erased back to 1,000!
+        const bought = await ledger.transact('pilot', {
+            action: 'buy',
+            planet: 'port',
+            item: 'ammo',
+            state: { ...baseState, credits: opened.credits + 25_000, combatResources: opened.balance },
+            revision: authority.balance.revision,
+        });
+        expect(bought.credits).toBe(25_980);
+
+        // Player spends 5,000 cr in Bar/Trade Center before Take Off ('close'):
+        // Must persist 20,980 (NOT refund back to 25,980!).
+        const closed = await ledger.transact('pilot', {
+            action: 'close',
+            planet: 'port',
+            state: { ...baseState, credits: bought.credits - 5_000, combatResources: bought.balance },
+            revision: authority.balance.revision,
+        });
+        expect(closed.credits).toBe(20_980);
+        expect(authority.state.credits).toBe(20_980);
+
+        // Arena mode: even a small +500 client credit tamper is unconditionally ignored in transact().
+        authority.position = undefined;
+        authority.state.gameMode = 'ffa_mega';
+        authority.state.credits = 500;
+        const openedArena = await ledger.transact('pilot', {
+            action: 'open',
+            planet: 'port',
+            state: {
+                ...baseState,
+                gameMode: 'ffa_mega',
+                credits: 1_000,
+                combatResources: copyCombatResources(authority.balance),
+            },
+            revision: authority.balance.revision,
+        });
+        expect(openedArena.credits).toBe(500);
+        const boughtArena = await ledger.transact('pilot', {
+            action: 'buy',
+            planet: 'port',
+            item: 'ammo',
+            state: { ...baseState, gameMode: 'ffa_mega', credits: 1_000, combatResources: openedArena.balance },
+            revision: authority.balance.revision,
+        });
+        expect(boughtArena.credits).toBe(480);
+        expect(authority.state.credits).toBe(480);
+    });
 });

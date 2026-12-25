@@ -370,8 +370,9 @@ export class ClassicDialog<TData> extends Menu<TData> {
 
         const keyHandler = (e: KeyboardEvent) => {
             if (!this.container.visible || !this.waitingForResult || this.actionInFlight) return;
-            if (domModalManager.hasOpenModal() || isTextEntryTarget(e.target)) return;
+            if (isTextEntryTarget(e.target)) return;
             if (e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter' || e.key === ' ' || e.code === 'Space') {
+                if (domModalManager.isBlockingFlightKeys()) return;
                 e.preventDefault();
                 e.stopPropagation();
                 if (this.defaultBtn) {
@@ -380,6 +381,7 @@ export class ClassicDialog<TData> extends Menu<TData> {
                     void this.triggerButton(this.cancelBtn);
                 }
             } else if (e.key === 'Escape' || e.code === 'Escape') {
+                if (domModalManager.hasOpenModal()) return;
                 e.preventDefault();
                 e.stopPropagation();
                 if (this.cancelBtn) {

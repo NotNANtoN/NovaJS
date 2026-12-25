@@ -27,6 +27,7 @@ import { oreVisualSpec } from './ore_display_plugin';
 import { ScreenSize } from './screen_size_plugin';
 import { Space } from './space_resource';
 import { Stage } from './stage_resource';
+import { STAGE_Z } from './stage_layers';
 import { StatusBarResource } from './status_bar';
 
 const ActiveHarvestBeamsQuery = new Query([
@@ -229,6 +230,7 @@ const HarvestPromptHudSystem = new System({
         if (!display.hudContainer) {
             const container = new PIXI.Container();
             container.label = 'PlanetaryHarvestPrompt';
+            container.zIndex = STAGE_Z.HUD;
             const bg = new PIXI.Graphics();
             const text = new PIXI.Text({
                 text: '',

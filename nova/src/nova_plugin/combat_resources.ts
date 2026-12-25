@@ -255,6 +255,43 @@ function mergeConquestAuthoritativeHolds(
     return merged;
 }
 
+const MAX_STORY_CLIENT_CREDIT_DELTA = 5_000_000;
+const MAX_STORY_CREDITS = 2_000_000_000;
+
+/**
+ * Shared credit-authority rule used by both replicated `mergeCombatPlayerState`
+ * and HTTP `CombatLedger.transact`:
+ * - Arena modes (`conquestAuthoritative`) keep credits strictly server-authoritative.
+ * - Story Co-op still settles Trade Center, Bar, and mission payouts client-side,
+ *   so client-reported credits are accepted only when non-negative and within a
+ *   bounded upward delta/ceiling (and never over a newer server revision/round reset).
+ */
+function resolveAuthoritativeClientCredits(
+    authority: CombatAuthority,
+    clientCredits: number,
+    conquestAuthoritative: boolean,
+    serverHasNewerRevision: boolean,
+    serverHasRoundReset: boolean,
+): { credits: number; overridden: boolean } {
+    if (conquestAuthoritative || serverHasNewerRevision || serverHasRoundReset) {
+        return {
+            credits: authority.state.credits,
+            overridden: clientCredits !== authority.state.credits,
+        };
+    }
+    if (
+        !Nonnegative.is(clientCredits)
+        || clientCredits > MAX_STORY_CREDITS
+        || clientCredits - authority.state.credits > MAX_STORY_CLIENT_CREDIT_DELTA
+    ) {
+        return {
+            credits: authority.state.credits,
+            overridden: true,
+        };
+    }
+    return { credits: clientCredits, overridden: false };
+}
+
 export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     context: ReplicationMergeContext): PlayerState {
     if (!ownerWrite(context)) {
@@ -330,34 +367,32 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     if (!planetHangarEqual(remote.planetHangar, authoritativePlanetHangar)) {
         reconciliation?.requestPlayerStateEcho(context.owner);
     }
-    // Arena modes keep credits strictly server-authoritative across every sync.
-    // Story Co-op still executes Trade Center and Mission payouts client-side, so
-    // legitimate Story increases are accepted within a sanity ceiling while invalid
-    // values and blatant single-tick minting are rejected back to server authority.
-    const MAX_STORY_CLIENT_CREDIT_DELTA = 5_000_000;
-    const MAX_STORY_CREDITS = 2_000_000_000;
     let authoritativeCredits: number | undefined;
     if (authority) {
-        if (conquestAuthoritative || serverHasNewerRevision || serverHasRoundReset) {
-            authoritativeCredits = authority.state.credits;
-            if (remote.credits !== authoritativeCredits) {
-                reconciliation?.requestPlayerStateEcho(context.owner);
-            }
-        } else if (
-            !Nonnegative.is(remote.credits)
-            || remote.credits > MAX_STORY_CREDITS
-            || remote.credits - authority.state.credits > MAX_STORY_CLIENT_CREDIT_DELTA
-        ) {
-            authoritativeCredits = authority.state.credits;
+        const resolvedCredits = resolveAuthoritativeClientCredits(
+            authority,
+            remote.credits,
+            conquestAuthoritative,
+            serverHasNewerRevision,
+            serverHasRoundReset,
+        );
+        if (resolvedCredits.overridden) {
+            authoritativeCredits = resolvedCredits.credits;
             reconciliation?.requestPlayerStateEcho(context.owner);
+        } else if (conquestAuthoritative || serverHasNewerRevision || serverHasRoundReset) {
+            authoritativeCredits = resolvedCredits.credits;
         }
     } else if (isArenaMode(local) || isArenaMode(remote)) {
         authoritativeCredits = local.credits;
     }
+    const authoritativeLegalRecords = authority && (serverHasNewerRevision || serverHasRoundReset)
+        ? { ...authority.state.legalRecords }
+        : undefined;
     return mergeServerMissionProgress(local, withState(remote, {
         fuel,
         shipId: authority?.balance.shipId ?? local.shipId,
         ...(authoritativeCredits !== undefined ? { credits: authoritativeCredits } : {}),
+        ...(authoritativeLegalRecords !== undefined ? { legalRecords: authoritativeLegalRecords } : {}),
         ...(serverHasRoundReset ? {
             kills: authority!.state.kills ?? 0,
             activeMissions: [],
@@ -1282,7 +1317,15 @@ export class CombatLedger {
         }
         assert(authority.balance.revision === originalRevision && request.revision === originalRevision, 'Stale combat transaction');
 
-        let credits = authority.state.credits;
+        const clientStateRev = sanitizedState.combatResources?.revision ?? -1;
+        const serverHasNewerRevision = clientStateRev < authority.balance.revision;
+        let credits = resolveAuthoritativeClientCredits(
+            authority,
+            sanitizedState.credits,
+            conquest,
+            serverHasNewerRevision,
+            false,
+        ).credits;
         assert(Nonnegative.is(credits), 'Invalid credits');
         const requireLanded = () => assert(authority.landed === planet.id, 'Not landed');
         const authoritativeHangar = clonePlanetHangar(authority.state.planetHangar);

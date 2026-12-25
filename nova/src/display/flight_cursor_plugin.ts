@@ -191,7 +191,7 @@ function bindPointerListeners() {
 }
 
 export function isFlightCursorBlocked(world: World, stage?: PIXI.Container): boolean {
-    if (domModalManager.hasOpenModal() || isSpaceportOpen(world)) {
+    if (domModalManager.isBlockingFlightKeys() || isSpaceportOpen(world)) {
         return true;
     }
     if (

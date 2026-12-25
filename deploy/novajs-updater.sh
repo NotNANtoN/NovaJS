@@ -4,7 +4,10 @@ set -Eeuo pipefail
 deploy_dir="${NOVA_DEPLOY_DIR:-/opt/novajs}"
 env_file="${NOVA_ENV_FILE:-${deploy_dir}/.env}"
 state_file="${deploy_dir}/.deployed-image-digest"
-lock_file='/run/lock/novajs-updater.lock'
+lock_file="${NOVA_UPDATER_LOCK_FILE:-/run/lock/novajs-updater.lock}"
+systemd_dir="${NOVA_SYSTEMD_DIR:-/etc/systemd/system}"
+health_attempts="${NOVA_HEALTH_ATTEMPTS:-180}"
+health_sleep_seconds="${NOVA_HEALTH_SLEEP_SECONDS:-2}"
 asset_root='/usr/local/share/novajs/deploy'
 manifest_headers=''
 staging_dir=''
@@ -346,10 +349,10 @@ asset_targets=(
     "${deploy_dir}/scripts/render_caddyfile.sh"
     "${deploy_dir}/scripts/backup_player_data.sh"
     "${deploy_dir}/scripts/novajs-updater.sh"
-    /etc/systemd/system/novajs-updater.service
-    /etc/systemd/system/novajs-updater.timer
-    /etc/systemd/system/novajs-player-backup.service
-    /etc/systemd/system/novajs-player-backup.timer
+    "${systemd_dir}/novajs-updater.service"
+    "${systemd_dir}/novajs-updater.timer"
+    "${systemd_dir}/novajs-player-backup.service"
+    "${systemd_dir}/novajs-player-backup.timer"
 )
 asset_modes=(0644 0644 0755 0755 0755 0755 0644 0644 0644 0644)
 
@@ -373,7 +376,7 @@ done
 
 assets_installed=1
 for index in "${!asset_targets[@]}"; do
-    if [[ "${asset_targets[$index]}" == /etc/systemd/system/* \
+    if [[ "${asset_targets[$index]}" == "${systemd_dir}"/* \
         || "${asset_targets[$index]}" == "${deploy_dir}/scripts/novajs-updater.sh" ]]; then
         continue
     fi
@@ -438,7 +441,7 @@ if [[ "$needs_deploy" -eq 1 ]]; then
     ready=0
     # Probes before the listeners bind are expected, so they stay quiet. The
     # reason is reported once below if the deployment never becomes ready.
-    for _ in $(seq 1 180); do
+    for _ in $(seq 1 "$health_attempts"); do
         if curl --fail --silent --max-time 5 \
             http://127.0.0.1:8200/ >/dev/null 2>&1 \
             && curl --fail --silent --max-time 5 \
@@ -446,7 +449,7 @@ if [[ "$needs_deploy" -eq 1 ]]; then
             ready=1
             break
         fi
-        sleep 2
+        sleep "$health_sleep_seconds"
     done
 
     if [[ "$ready" -ne 1 ]] || ! service_running caddy; then
@@ -474,7 +477,7 @@ fi
 # application healthy. A future run can be recovered from an immutable image.
 for index in "${!asset_targets[@]}"; do
     if [[ "${asset_targets[$index]}" != "${deploy_dir}/scripts/novajs-updater.sh" \
-        && "${asset_targets[$index]}" != /etc/systemd/system/* ]]; then
+        && "${asset_targets[$index]}" != "${systemd_dir}"/* ]]; then
         continue
     fi
     install -m "${asset_modes[$index]}" \

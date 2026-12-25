@@ -167,6 +167,15 @@ export function multiplayer(
             world.emit(MultiplayerMessageEvent, message);
         });
         peerLeaveSubscription = communicator.peers.leave.subscribe(peer => {
+            // Snapshot entities owned by the leaving peer BEFORE beforePeerLeave runs:
+            // the hook may delete entities after capturing/flushing them, and we must still
+            // release their per-session movement lifecycle maps and prediction/input queues.
+            const ownedUuids = new Set<string>();
+            for (const [uuid, entity] of world.entities) {
+                if (entity.components.get(MultiplayerData)?.owner === peer) {
+                    ownedUuids.add(uuid);
+                }
+            }
             if (options.beforePeerLeave) {
                 try {
                     options.beforePeerLeave(peer, world);
@@ -191,9 +200,12 @@ export function multiplayer(
             }
             for (const [uuid, entity] of [...world.entities]) {
                 if (entity.components.get(MultiplayerData)?.owner === peer) {
+                    ownedUuids.add(uuid);
                     world.entities.delete(uuid);
-                    session.clearMovementLifecycle(uuid);
                 }
+            }
+            for (const uuid of ownedUuids) {
+                session.clearMovementLifecycle(uuid);
             }
         });
     }

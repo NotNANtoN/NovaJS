@@ -7,7 +7,7 @@ import { brotliCompress, constants as zlibConstants, gzip } from "zlib";
 import { idsPath, dataPath, settingsPrefix } from "../common/GameDataPaths";
 import { GameDataInterface } from "../../../novadatainterface/GameDataInterface";
 import { NovaDataType } from "../../../novadatainterface/NovaDataInterface";
-import { PlayerStore, publicPilotId } from "./player_store";
+import { extractEncodedShipId, PlayerStore, publicPilotId } from "./player_store";
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import { combatLedger, CombatShopRequest, copyCombatResources, isShipGrantSource,
     makePlayerDataWithCombatResources as makePlayerData } from '../nova_plugin/combat_resources';
@@ -556,8 +556,16 @@ class GameDataServer {
                     }
                     decodedReplaceShip = replaceShipResult.right;
                 }
+                const matchesBaselineHull = (candidate: EncodedEntity | undefined): EncodedEntity | undefined => {
+                    if (!candidate) return undefined;
+                    const candidateHull = extractEncodedShipId(candidate);
+                    if (candidateHull !== undefined && candidateHull !== baseline.shipId) {
+                        return undefined;
+                    }
+                    return candidate;
+                };
                 const encodedShip = existing?.combatResources
-                    ? decodedShip
+                    ? matchesBaselineHull(decodedShip)
                     : existing?.ship;
                 try {
                     await this.playerStore!.archiveSnapshot(
@@ -572,9 +580,11 @@ class GameDataServer {
                     return;
                 }
                 if (replaceCurrent && typeof replaceCurrent === 'object') {
-                    const encodedReplaceShip = existing?.combatResources
-                        ? decodedReplaceShip
-                        : existing?.ship;
+                    const encodedReplaceShip = isArenaMode(baseline)
+                        ? existing?.ship
+                        : (existing?.combatResources
+                            ? matchesBaselineHull(decodedReplaceShip)
+                            : existing?.ship);
                     try {
                         const decoded = decodePlayerState(replaceCurrent);
                         if (decoded._tag === 'Left') throw new Error('Invalid replacement pilot');
@@ -594,30 +604,33 @@ class GameDataServer {
                                 ...(decoded.right.conquestFaction ? { conquestFaction: decoded.right.conquestFaction } : {}),
                             });
                         } else {
+                            const nextSavedState = {
+                                ...toPersistentPlayerState(decoded.right),
+                                fuel: baseline.fuel,
+                                shipId: baseline.shipId,
+                                credits: baseline.credits,
+                                kills: baseline.kills,
+                                gameMode: baseline.gameMode,
+                                ...(isArenaMode(baseline)
+                                    ? {
+                                        holds: baseline.holds,
+                                        cargoCapacity: baseline.cargoCapacity,
+                                    }
+                                    : {}),
+                                ...(existing?.planetHangar !== undefined
+                                    ? { planetHangar: existing.planetHangar }
+                                    : {}),
+                                combatResources: existing?.combatResources,
+                            };
                             const savedRevision = await this.playerStore!.save(
                                 token,
-                                {
-                                    ...toPersistentPlayerState(decoded.right),
-                                    fuel: baseline.fuel,
-                                    shipId: baseline.shipId,
-                                    credits: baseline.credits,
-                                    kills: baseline.kills,
-                                    gameMode: baseline.gameMode,
-                                    ...(isArenaMode(baseline)
-                                        ? {
-                                            holds: baseline.holds,
-                                            cargoCapacity: baseline.cargoCapacity,
-                                        }
-                                        : {}),
-                                    ...(existing?.planetHangar !== undefined
-                                        ? { planetHangar: existing.planetHangar }
-                                        : {}),
-                                    combatResources: existing?.combatResources,
-                                },
+                                nextSavedState,
                                 encodedReplaceShip,
                             );
                             const liveAuthority = combatLedger(this.playerStore!, this.gameData).getSync(token);
                             if (liveAuthority && !liveAuthority.retired) {
+                                liveAuthority.state = nextSavedState as PlayerState;
+                                liveAuthority.storeRevision = savedRevision;
                                 syncFlightRecordRevision(liveAuthority, savedRevision);
                             }
                         }

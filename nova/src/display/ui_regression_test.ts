@@ -123,7 +123,15 @@ describe('FlightCursor modal blocking & post-jump cursor reset', () => {
         fakeComms.container.visible = false;
         expect(isFlightCursorBlocked(world, stage)).toBeFalse();
 
-        // Open DOM modal blocks cursor
+        // Non-blocking DOM panels (e.g. auto-opened FlightGuide) must NOT block the flight cursor!
+        domModalManager.open({ id: 'test-flight-guide', blockFlightKeys: false });
+        try {
+            expect(isFlightCursorBlocked(world, stage)).toBeFalse();
+        } finally {
+            domModalManager.close('test-flight-guide');
+        }
+
+        // Blocking DOM modal blocks cursor
         domModalManager.open({ id: 'test-cursor-modal', blockFlightKeys: true });
         try {
             expect(isFlightCursorBlocked(world, stage)).toBeTrue();

@@ -230,7 +230,9 @@ class PICTParse {
         var pxBufOffset = 0;
         var packedBytesCount = 0;
         this.log(px);
-        const scanlineBytes = sourceRect.width * (px.packType === 3 ? 2 : px.cmpCount);
+        const scanlineBytes = px.packType === 3
+            ? sourceRect.width * 2
+            : Math.max(sourceRect.width, px.bounds.width) * px.cmpCount;
         for (let scanline = 0; scanline < sourceRect.height; scanline++) {
             // Narrow pictures don't use the pack bits compression. 
             // See (2) Table 5

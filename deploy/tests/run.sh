@@ -336,12 +336,144 @@ EOF
 }
 
 test_updater_skips_self_overwrite_and_rolls_back() {
-    assert_contains "$repo_root/deploy/novajs-updater.sh" \
-        '"${asset_targets[$index]}" == "${deploy_dir}/scripts/novajs-updater.sh"'
-    assert_contains "$repo_root/deploy/novajs-updater.sh" \
-        'rollback_image="ghcr.io/${image_repository}@${current_digest}"'
-    assert_contains "$repo_root/deploy/novajs-updater.sh" \
-        'NOVA_IMAGE="$rollback_image"'
+    local fake_bin="${work_dir}/updater-bin"
+    local deploy_dir="${work_dir}/updater-deploy"
+    local systemd_dir="${work_dir}/updater-systemd"
+    local data_dir="${work_dir}/updater-data"
+    local lock_file="${work_dir}/updater.lock"
+    local docker_log="${work_dir}/updater-docker.log"
+    local updater_during_fetch="${work_dir}/updater-during-fetch.txt"
+    local old_digest='sha256:1111111111111111111111111111111111111111111111111111111111111111'
+    local new_digest='sha256:2222222222222222222222222222222222222222222222222222222222222222'
+
+    mkdir -p "$fake_bin" "${deploy_dir}/scripts" "$systemd_dir" "$data_dir"
+    cat >"${deploy_dir}/.env" <<EOF
+NOVA_IMAGE=ghcr.io/notnanton/novajs:latest
+CADDY_HOSTNAME=example.invalid
+NOVA_DATA_DIR=${data_dir}
+EOF
+    printf '%s\n' "$old_digest" >"${deploy_dir}/.deployed-image-digest"
+    printf 'OLD-COMPOSE\n' >"${deploy_dir}/docker-compose.yml"
+    printf 'OLD-UPDATER-SCRIPT\n' >"${deploy_dir}/scripts/novajs-updater.sh"
+    chmod 0755 "${deploy_dir}/scripts/novajs-updater.sh"
+
+    cat >"${fake_bin}/flock" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    cat >"${fake_bin}/systemctl" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    cat >"${fake_bin}/jq" <<'EOF'
+#!/usr/bin/env bash
+printf 'fake-token\n'
+EOF
+    cat >"${fake_bin}/curl" <<'EOF'
+#!/usr/bin/env bash
+# Succeed on GHCR token + manifest HEAD; fail on local readiness health probes.
+for arg in "$@"; do
+    case "$arg" in
+        *ghcr.io/token*)
+            printf '{"token":"fake-token"}\n'
+            exit 0
+            ;;
+        *ghcr.io/v2/*)
+            out=''
+            prev=''
+            for a in "$@"; do
+                if [[ "$prev" == '-D' ]]; then
+                    out="$a"
+                    break
+                fi
+                prev="$a"
+            done
+            if [[ -n "$out" ]]; then
+                printf 'HTTP/1.1 200 OK\r\ndocker-content-digest: %s\r\n\r\n' "$NEW_DIGEST" >"$out"
+            fi
+            exit 0
+            ;;
+        *127.0.0.1*)
+            exit 22
+            ;;
+    esac
+done
+exit 0
+EOF
+    cat >"${fake_bin}/docker" <<'EOF'
+#!/usr/bin/env bash
+printf '%s | NOVA_IMAGE=%s\n' "$*" "${NOVA_IMAGE:-}" >>"$DOCKER_LOG"
+case "$1" in
+    pull)
+        exit 0
+        ;;
+    create)
+        printf 'fake-extract-container\n'
+        exit 0
+        ;;
+    cp)
+        dest="${3}"
+        mkdir -p "${dest}/scripts" "${dest}/systemd"
+        printf 'NEW-COMPOSE\n' >"${dest}/docker-compose.yml"
+        printf 'NEW-CADDY\n' >"${dest}/Caddyfile"
+        cat >"${dest}/scripts/fetch_nova_data.sh" <<FETCH
+#!/usr/bin/env bash
+cat "${DEPLOY_DIR}/scripts/novajs-updater.sh" >"${UPDATER_DURING_FETCH}"
+exit 0
+FETCH
+        printf '#!/usr/bin/env bash\nexit 0\n' >"${dest}/scripts/render_caddyfile.sh"
+        printf '#!/usr/bin/env bash\nexit 0\n' >"${dest}/scripts/backup_player_data.sh"
+        printf '#!/usr/bin/env bash\n# NEW-UPDATER-SCRIPT\nexit 0\n' >"${dest}/scripts/novajs-updater.sh"
+        printf '[Unit]\n' >"${dest}/systemd/novajs-updater.service"
+        printf '[Timer]\n' >"${dest}/systemd/novajs-updater.timer"
+        printf '[Unit]\n' >"${dest}/systemd/novajs-player-backup.service"
+        printf '[Timer]\n' >"${dest}/systemd/novajs-player-backup.timer"
+        chmod +x "${dest}/scripts/"*.sh
+        exit 0
+        ;;
+    rm|tag|run)
+        exit 0
+        ;;
+    compose)
+        for arg in "$@"; do
+            if [[ "$arg" == '--images' ]]; then
+                printf 'caddy:2-alpine\n'
+            fi
+        done
+        exit 0
+        ;;
+    inspect)
+        printf 'running\n'
+        exit 0
+        ;;
+esac
+exit 0
+EOF
+    chmod +x "${fake_bin}/flock" "${fake_bin}/systemctl" "${fake_bin}/jq" "${fake_bin}/curl" "${fake_bin}/docker"
+
+    if PATH="${fake_bin}:${PATH}" \
+        NOVA_DEPLOY_DIR="$deploy_dir" \
+        NOVA_ENV_FILE="${deploy_dir}/.env" \
+        NOVA_UPDATER_LOCK_FILE="$lock_file" \
+        NOVA_SYSTEMD_DIR="$systemd_dir" \
+        NOVA_HEALTH_ATTEMPTS=1 \
+        NOVA_HEALTH_SLEEP_SECONDS=0 \
+        NEW_DIGEST="$new_digest" \
+        DOCKER_LOG="$docker_log" \
+        DEPLOY_DIR="$deploy_dir" \
+        UPDATER_DURING_FETCH="$updater_during_fetch" \
+        bash "$repo_root/deploy/novajs-updater.sh" >/dev/null 2>&1; then
+        fail 'novajs-updater.sh unexpectedly succeeded when health probes failed'
+    fi
+
+    # 1. Running updater script was NOT overwritten in-place before health checks!
+    assert_contains "$updater_during_fetch" 'OLD-UPDATER-SCRIPT'
+    assert_contains "${deploy_dir}/scripts/novajs-updater.sh" 'OLD-UPDATER-SCRIPT'
+    # 2. Failed deploy restored previous docker-compose.yml and rolled back container to old_digest!
+    assert_contains "${deploy_dir}/docker-compose.yml" 'OLD-COMPOSE'
+    assert_contains "$docker_log" "tag ghcr.io/notnanton/novajs@${old_digest} ghcr.io/notnanton/novajs:latest"
+    assert_contains "$docker_log" "NOVA_IMAGE=ghcr.io/notnanton/novajs@${old_digest}"
+
     bash -n "$repo_root/deploy/novajs-updater.sh"
     bash -n "$repo_root/deploy/backup_player_data.sh"
     bash -n "$repo_root/scripts/fetch_nova_data.sh"

@@ -764,4 +764,141 @@ describe('Track 1 gameplay, combat, AI, and mega-system regression fixes', () =>
         expect(playerState.credits).toBe(10_000);
         expect(playerState.holds.length).toBe(1);
     });
+
+    it('never flags EV Nova 0x0100 Require-gated outfits or scanMask=0 governments, and persists confiscation across client sync', async () => {
+        const {
+            CombatAuthority,
+            CombatAuthorityComponent,
+            copyCombatResources,
+            mergeCombatPlayerState,
+        } = await import('./combat_resources');
+        const { ServerReconciliationResource, ServerReconciliationStore } = await import('./server_reconciliation');
+        const { detectPlayerContraband } = await import('./npc_plugin');
+        const { OutfitsStateComponent } = await import('./outfit_plugin');
+        const { getDefaultOutfitData } = await import('novadatainterface/OutfitData');
+
+        const gameData = new MockGameData();
+        const fedGovt = {
+            ...getDefaultGovtData(),
+            id: 'nova:128',
+            name: 'Federation',
+            scanFine: 2_500,
+            scanMask: 0x0001,
+            crimeTolerance: 20,
+            penalties: { smuggling: 10, disabling: 10, boarding: 10, killing: 50, shooting: 0 },
+        };
+        const zeroMaskGovt = {
+            ...fedGovt,
+            id: 'nova:129',
+            scanMask: 0,
+        };
+        const licenseOutfit = {
+            ...getDefaultOutfitData(),
+            id: 'nova:300',
+            name: 'Federation License',
+            flags: 0x0100, // EV Nova "Don't show unless Require bits met" — NOT illegal!
+        };
+        const contrabandJunk = {
+            ...getDefaultJunkData(),
+            id: 'junk:1',
+            name: 'Illegal Narcotics',
+            lcName: 'illegal narcotics',
+            scanMask: 0x0001,
+        };
+        gameData.data.Govt.map.set('nova:128', fedGovt as never);
+        gameData.data.Outfit.map.set('nova:300', licenseOutfit as never);
+        gameData.data.Junk.map.set('junk:1', contrabandJunk);
+        await gameData.data.Outfit.get('nova:300');
+        await gameData.data.Junk.get('junk:1');
+
+        const outfits = new Map([['nova:300', { count: 1 }]]);
+        const cleanState = createInitialPlayerState();
+        cleanState.holds = [{ commodity: 'Illegal Narcotics', tons: 5, isMissionCargo: false }];
+
+        // 1. Outfit with flags 0x0100 is NOT flagged; govt with scanMask 0 flags NOTHING.
+        const zeroMaskResult = detectPlayerContraband(cleanState, outfits, zeroMaskGovt as never, gameData);
+        expect(zeroMaskResult.hasContraband).toBeFalse();
+        expect(zeroMaskResult.illegalOutfits).toEqual([]);
+        expect(zeroMaskResult.illegalHolds).toEqual([]);
+
+        const outfitOnlyState = createInitialPlayerState();
+        const outfitCheck = detectPlayerContraband(outfitOnlyState, outfits, fedGovt as never, gameData);
+        expect(outfitCheck.hasContraband).toBeFalse();
+        expect(outfitCheck.illegalOutfits).toEqual([]);
+
+        // 2. Round-trip with CombatAuthority + ServerReconciliation: confiscation, fine, and legalRecords survive owning-client sync!
+        const world = new World('customs-sync-test');
+        const time = { time: 1_000, delta_ms: 16, delta_s: 0.016, frame: 1 };
+        const reconciliation = new ServerReconciliationStore();
+        world.resources.set(TimeResource, time);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(GameDataResource, gameData);
+        world.resources.set(ServerReconciliationResource, reconciliation);
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(NpcPlugin);
+
+        const preScanState = createInitialPlayerState();
+        preScanState.gameMode = 'story';
+        preScanState.credits = 10_000;
+        preScanState.holds = [{ commodity: 'Illegal Narcotics', tons: 5, isMissionCargo: false }];
+        const authority = new CombatAuthority(
+            { reconciliation, persist: () => undefined } as never,
+            'pilot-token',
+            {
+                revision: 1,
+                shipId: 'nova:128',
+                fuel: 300,
+                ammo: {},
+            },
+            { ...preScanState, holds: preScanState.holds.map(h => ({ ...h })) },
+        );
+        const staleClientCopy = {
+            ...preScanState,
+            holds: preScanState.holds.map(h => ({ ...h })),
+            legalRecords: {},
+            combatResources: copyCombatResources(authority.balance),
+        };
+        const player = new Entity('player')
+            .addComponent(ShipComponent, { id: 'nova:128' })
+            .addComponent(PlayerStateComponent, preScanState)
+            .addComponent(OutfitsStateComponent, outfits)
+            .addComponent(CombatAuthorityComponent, authority)
+            .addComponent(MovementStateComponent, movAt(100, 0))
+            .addComponent(MultiplayerData, { owner: 'peer-1' });
+        const patrol = new Entity('patrol')
+            .addComponent(ShipComponent, { id: 'nova:142' })
+            .addComponent(NpcAIComponent, undefined)
+            .addComponent(NpcCombatRoleComponent, 'military')
+            .addComponent(GovtComponent, { id: 128 })
+            .addComponent(ChooseRandomTargetComponent, { interval: 5_000 })
+            .addComponent(TargetComponent, { target: undefined })
+            .addComponent(MovementStateComponent, movAt(200, 0))
+            .addComponent(MultiplayerData, { owner: 'server' });
+
+        world.entities.set('player', player);
+        world.entities.set('patrol', patrol);
+        world.step();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        time.time = 1_600;
+        world.step();
+
+        // Simulate stale owning-client sync packet arriving right after the customs scan!
+        const merged = mergeCombatPlayerState(
+            player.components.get(PlayerStateComponent)!,
+            staleClientCopy,
+            {
+                localEntity: player,
+                owner: 'peer-1',
+                source: 'peer-1',
+                localUuid: 'server',
+                localIsAdmin: true,
+                peerIsAdmin: false,
+                world,
+            },
+        );
+        expect(merged.credits).toBe(7_500);
+        expect(merged.holds).toEqual([]);
+        expect(merged.legalRecords?.['nova:128']).toBe(-10);
+        expect(reconciliation.takePlayerStateEcho('peer-1')).toBeTrue();
+    });
 });

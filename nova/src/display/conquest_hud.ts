@@ -455,7 +455,7 @@ export class ConquestHudController {
         };
         window.addEventListener('keydown', this.keydownHandler);
 
-        root.addEventListener('pointerdown', (e) => {
+        const onButtonPointerDown = (e: Event) => {
             if ((e as PointerEvent).button !== 0) {
                 return;
             }
@@ -463,7 +463,9 @@ export class ConquestHudController {
             if (target?.closest?.('button')) {
                 this.pointerPressedInside = true;
             }
-        });
+        };
+        root.addEventListener('pointerdown', onButtonPointerDown);
+        scoreboard.addEventListener('pointerdown', onButtonPointerDown);
         this.pointerResetHandler = () => {
             this.pointerPressedInside = false;
         };

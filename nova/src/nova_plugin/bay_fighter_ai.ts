@@ -35,6 +35,7 @@ import {
 import { DeathEvent } from "./death_plugin";
 import { DestructionStartedComponent } from "./destruction_state";
 import { HiredEscortComponent } from "./escort_plugin";
+import { resolveFleetRootUuid } from "./fleet_lineage";
 import {
     isAngleInTurretBlindSpot,
     OwnerComponent,
@@ -81,10 +82,7 @@ export function resolveEntityFleetOwner(
     if (!direct) {
         return undefined;
     }
-    const parent = entities.get(direct);
-    return parent?.components.get(OwnerComponent)?.owner
-        ?? parent?.components.get(HiredEscortComponent)?.ownerUuid
-        ?? direct;
+    return resolveFleetRootUuid(direct, entities);
 }
 
 export function isTargetBlockedByArenaProtectionForAttacker(

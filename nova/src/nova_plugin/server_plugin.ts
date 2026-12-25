@@ -891,6 +891,14 @@ export const ServerPlugin: Plugin = {
             }
             // Only detach room subscriptions and MultiRoom membership if no
             // new peer arrived while plugins were tearing down.
+            detachSystemRoomIfStillEmpty(roomId, systemRoom, arenaRuntime);
+        };
+
+        const detachSystemRoomIfStillEmpty = (
+            roomId: string,
+            systemRoom?: ReturnType<typeof multiRoom.join>,
+            arenaRuntime?: ArenaRealmRuntime,
+        ) => {
             const roomEmpty = !systemRoom || [...systemRoom.peers.current.value]
                 .every(v => systemRoom.servers.value.has(v));
             const arenaInactive = !arenaRuntime
@@ -975,7 +983,7 @@ export const ServerPlugin: Plugin = {
                             await system.addPlugin(ServerSystemPlugin);
                             if (!arenaRuntime.activated && !hasAnyArenaPeer(arenaRuntime)) {
                                 await system.removeAllPlugins();
-                                detachSystemRoom(roomId, arenaRuntime);
+                                detachSystemRoomIfStillEmpty(roomId, systemRoom, arenaRuntime);
                                 return;
                             }
                             world.entities.set(roomId, new Entity()
@@ -1028,7 +1036,7 @@ export const ServerPlugin: Plugin = {
                                 .every(v => systemRoom.servers.value.has(v));
                             if (stillEmpty) {
                                 await system.removeAllPlugins();
-                                detachSystemRoom(roomId);
+                                detachSystemRoomIfStillEmpty(roomId, systemRoom);
                                 return;
                             }
                             world.entities.set(roomId, new Entity()

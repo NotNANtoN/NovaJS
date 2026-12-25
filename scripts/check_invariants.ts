@@ -623,7 +623,7 @@ export function checkServerImportBoundary(
         const imports = extractModuleImports(sourceFile);
 
         for (const imp of imports) {
-            if (imp.isTypeOnly && relPath !== current.origin) {
+            if (imp.isTypeOnly) {
                 continue;
             }
             const resolved = resolveLocalModule(current.file, imp.spec, root);
@@ -717,7 +717,7 @@ export function checkBrowserImportBoundary(
         const imports = extractModuleImports(sourceFile);
 
         for (const imp of imports) {
-            if (imp.isTypeOnly && relPath !== current.origin) {
+            if (imp.isTypeOnly) {
                 continue;
             }
             const resolved = resolveLocalModule(current.file, imp.spec, root);
