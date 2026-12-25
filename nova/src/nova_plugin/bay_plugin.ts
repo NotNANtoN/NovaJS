@@ -43,8 +43,9 @@ import {
     isHomePortDefenseExemption,
     resolveEffectiveAttackerTier,
 } from './arena_protection_component';
-import { ConquestBotComponent, isConquestMode, playerConquestFaction } from './conquest_config';
+import { ConquestBotComponent, isArenaMode, isConquestMode, playerConquestFaction } from './conquest_config';
 import { PlayerStateComponent } from './player_state';
+import { isArenaRealmMode, RealmGameMode, RealmModeResource } from './realm';
 import { getNpcBayMaxCapacity, NpcWeaponAmmoComponent } from './weapon_plugin';
 import { PlatformResource } from './platform_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
@@ -245,6 +246,7 @@ export function isLiveCombatTarget(
     carrierEntity?: Entity,
     protectionState?: ArenaProtectionState,
     nowMs = 0,
+    realmMode?: RealmGameMode,
 ): boolean {
     if (!targetUuid || targetUuid === selfUuid || targetUuid === carrierUuid) {
         return false;
@@ -285,45 +287,51 @@ export function isLiveCombatTarget(
             return false;
         }
     }
-    // Hold fire against peaceful ships inside an inhabited planet's safe orbit unless
-    // defending against an active attacker, finishing an outside-orbit duel, or
-    // defending our own Team Conquest home port.
-    const targetMov = ent.components.get(MovementStateComponent);
-    const targetPort = protectionState && targetMov
-        ? findInhabitedPortWithinRadius(
-            protectionState.inhabitedPorts,
-            targetMov.position.x,
-            targetMov.position.y,
-            ARENA_PORT_DEFENSE_ORBIT_RADIUS,
-        )
-        : undefined;
-    if (prot?.safeOrbit || targetPort) {
-        const rootEnt = entities.get(fleetRoot) ?? carrierEnt;
-        const carrierBot = rootEnt?.components.get(ConquestBotComponent);
-        const carrierPlayer = rootEnt?.components.get(PlayerStateComponent);
-        const targetBot = ent.components.get(ConquestBotComponent);
-        const targetPlayer = ent.components.get(PlayerStateComponent);
-        const isConquestFactionWar = Boolean(
-            (carrierPlayer && isConquestMode(carrierPlayer))
-            || (targetPlayer && isConquestMode(targetPlayer)),
-        );
-        const attackerGovt = carrierBot?.factionGovt
-            ?? (carrierPlayer ? playerConquestFaction(carrierPlayer, rootEnt?.components.get(ShipComponent)?.id) : undefined);
-        const victimGovt = targetBot?.factionGovt
-            ?? (targetPlayer ? playerConquestFaction(targetPlayer, ent.components.get(ShipComponent)?.id) : undefined);
-        const homeDefense = isHomePortDefenseExemption(targetPort, {
-            isConquestFactionWar,
-            attackerGovt,
-            victimGovt,
-        });
-        const inOutsideCombat = isArenaShipPairInOutsideCombat(protectionState, fleetRoot, targetUuid, nowMs)
-            || isArenaShipPairInOutsideCombat(protectionState, carrierUuid, targetUuid, nowMs)
-            || isArenaShipPairInOutsideCombat(protectionState, selfUuid, targetUuid, nowMs);
-        const activeSelfDefense = rootEnt?.components.get(LastAttackerComponent) === targetUuid
-            || carrierEnt?.components.get(LastAttackerComponent) === targetUuid
-            || entities.get(selfUuid)?.components.get(LastAttackerComponent) === targetUuid;
-        if (!homeDefense && !inOutsideCombat && !activeSelfDefense) {
-            return false;
+    // Hold fire against peaceful ships inside an inhabited planet's safe orbit in Arena
+    // realms unless finishing an outside-orbit duel or defending our Team Conquest home port.
+    // Story Co-op Carriers & NPCs must continue engaging targets freely near inhabited planets.
+    const rootEnt = entities.get(fleetRoot) ?? carrierEnt;
+    const carrierBot = rootEnt?.components.get(ConquestBotComponent);
+    const carrierPlayer = rootEnt?.components.get(PlayerStateComponent);
+    const targetBot = ent.components.get(ConquestBotComponent);
+    const targetPlayer = ent.components.get(PlayerStateComponent);
+    const inArenaContext = isArenaRealmMode(realmMode)
+        || isArenaMode(carrierPlayer)
+        || isArenaMode(targetPlayer)
+        || Boolean(carrierBot)
+        || Boolean(targetBot)
+        || Boolean(prot);
+    if (inArenaContext) {
+        const targetMov = ent.components.get(MovementStateComponent);
+        const targetPort = protectionState && targetMov
+            ? findInhabitedPortWithinRadius(
+                protectionState.inhabitedPorts,
+                targetMov.position.x,
+                targetMov.position.y,
+                ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+            )
+            : undefined;
+        if (prot?.safeOrbit || targetPort) {
+            const isConquestFactionWar = realmMode === 'conquest'
+                || Boolean(
+                    (carrierPlayer && isConquestMode(carrierPlayer))
+                    || (targetPlayer && isConquestMode(targetPlayer)),
+                );
+            const attackerGovt = carrierBot?.factionGovt
+                ?? (carrierPlayer ? playerConquestFaction(carrierPlayer, rootEnt?.components.get(ShipComponent)?.id) : undefined);
+            const victimGovt = targetBot?.factionGovt
+                ?? (targetPlayer ? playerConquestFaction(targetPlayer, ent.components.get(ShipComponent)?.id) : undefined);
+            const homeDefense = isHomePortDefenseExemption(targetPort, {
+                isConquestFactionWar,
+                attackerGovt,
+                victimGovt,
+            });
+            const inOutsideCombat = isArenaShipPairInOutsideCombat(protectionState, fleetRoot, targetUuid, nowMs)
+                || isArenaShipPairInOutsideCombat(protectionState, carrierUuid, targetUuid, nowMs)
+                || isArenaShipPairInOutsideCombat(protectionState, selfUuid, targetUuid, nowMs);
+            if (!homeDefense && !inOutsideCombat) {
+                return false;
+            }
         }
     }
     return true;
@@ -344,6 +352,7 @@ const BayFighterSupervisorSystem = new System({
         Optional(PlatformResource),
         Optional(ArenaProtectionStateResource),
         Optional(TimeResource),
+        Optional(RealmModeResource),
     ] as const,
     step(
         source,
@@ -358,6 +367,7 @@ const BayFighterSupervisorSystem = new System({
         platform,
         protectionState,
         time,
+        realmMode,
     ) {
         if (platform && platform !== 'node') {
             return;
@@ -365,7 +375,7 @@ const BayFighterSupervisorSystem = new System({
         const now = time?.time ?? 0;
         const carrier = entities.get(source);
         const ownTargetValid = isLiveCombatTarget(
-            entities, target.target, uuid, source, carrier, protectionState, now,
+            entities, target.target, uuid, source, carrier, protectionState, now, realmMode,
         );
         if (!carrier || carrier.components.has(DestructionStartedComponent)) {
             if (!ownTargetValid) {
@@ -381,7 +391,7 @@ const BayFighterSupervisorSystem = new System({
             : (carrier.components.get(TargetComponent)?.target
                 ?? carrier.components.get(LastAttackerComponent));
         const carrierTargetValid = isLiveCombatTarget(
-            entities, carrierTarget, uuid, source, carrier, protectionState, now,
+            entities, carrierTarget, uuid, source, carrier, protectionState, now, realmMode,
         );
 
         if (!ownTargetValid && carrierTargetValid) {

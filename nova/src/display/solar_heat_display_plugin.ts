@@ -465,11 +465,14 @@ const SolarHeatDisplaySystem = new System({
             if (state.embers.length > 0) state.embers.length = 0;
             if (state.flames.length > 0) state.flames.length = 0;
             if (state.smoke.length > 0) state.smoke.length = 0;
-            if (state.overlay && state.wasDrawn) {
+            state.emberAccum.clear();
+            state.flameAccum.clear();
+            state.smokeAccum.clear();
+            if (state.overlay && state.wasDrawn && !state.overlay.destroyed) {
                 state.overlay.clear();
                 state.wasDrawn = false;
             }
-            if (state.smokeOverlay && state.smokeWasDrawn) {
+            if (state.smokeOverlay && state.smokeWasDrawn && !state.smokeOverlay.destroyed) {
                 state.smokeOverlay.clear();
                 state.smokeWasDrawn = false;
             }
@@ -499,7 +502,7 @@ const SolarHeatDisplaySystem = new System({
             if (!state.smokeOverlay || state.smokeOverlay.destroyed) {
                 const gfx = new PIXI.Graphics();
                 gfx.label = 'SolarHeatSmokeOverlay';
-                gfx.zIndex = 9;
+                gfx.zIndex = 10.5;
                 gfx.blendMode = 'normal';
                 space.addChild(gfx);
                 state.smokeOverlay = gfx;
@@ -656,10 +659,18 @@ const SolarHeatDisplaySystem = new System({
             if (!activeThisFrame.has(uuid)) {
                 releaseFilterEntry(entry);
                 state.attachedFilters.delete(uuid);
-                state.emberAccum.delete(uuid);
-                state.flameAccum.delete(uuid);
-                state.smokeAccum.delete(uuid);
             }
+        }
+        // Prune spawn accumulators independently of attachedFilters so shader creation
+        // failures cannot leak stale ship UUIDs.
+        for (const uuid of state.emberAccum.keys()) {
+            if (!activeThisFrame.has(uuid)) state.emberAccum.delete(uuid);
+        }
+        for (const uuid of state.flameAccum.keys()) {
+            if (!activeThisFrame.has(uuid)) state.flameAccum.delete(uuid);
+        }
+        for (const uuid of state.smokeAccum.keys()) {
+            if (!activeThisFrame.has(uuid)) state.smokeAccum.delete(uuid);
         }
 
         // Advance and render scorched smoke puffs (normal blend, behind fire)

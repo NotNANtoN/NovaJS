@@ -41,7 +41,7 @@ import {
     ZeroArmorEvent,
 } from './damage_events';
 import { DestructionStartedComponent } from './destruction_state';
-import { HiredEscortComponent } from './fleet_lineage';
+import { resolveFleetRootUuid } from './fleet_lineage';
 import { PlanetComponent, PlanetDataComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlayerStateComponent } from './player_state';
@@ -111,20 +111,48 @@ const ArenaProtectionTickSystem = new System({
         const now = time.time;
         const realmIsArena = isArenaRealmMode(realmMode);
 
-        // Cache inhabited ports (including faction govt) once per step
-        const ports: InhabitedPortRef[] = [];
-        for (let i = 0; i < planets.length; i++) {
-            const [planet, mov, data] = planets[i]!;
-            if (planet.canLand === false || !isStellarInhabited(planet)) {
-                continue;
+        // Determine which ships participate in Arena protection / port defense.
+        // Include fleet descendants (hired escorts & bay fighters) whose flagship
+        // root is an arena player or bot even when RealmModeResource is omitted.
+        const arenaShipFlags: boolean[] = new Array(ships.length);
+        let hasAnyArenaShip = realmIsArena;
+        for (let i = 0; i < ships.length; i++) {
+            const [uuid, , , playerState, bot] = ships[i]!;
+            const ent = entities.get(uuid);
+            let isArenaShip = realmIsArena || isArenaMode(playerState) || Boolean(bot);
+            if (!isArenaShip && ent) {
+                const rootUuid = resolveFleetRootUuid(uuid, entities, ent);
+                if (rootUuid !== uuid) {
+                    const rootEnt = entities.get(rootUuid);
+                    isArenaShip = Boolean(
+                        isArenaMode(rootEnt?.components.get(PlayerStateComponent))
+                        || rootEnt?.components.has(ConquestBotComponent),
+                    );
+                }
             }
-            ports.push({
-                id: planet.id,
-                name: planet.name || planet.id,
-                x: mov.position.x,
-                y: mov.position.y,
-                govt: data?.government,
-            });
+            arenaShipFlags[i] = isArenaShip;
+            if (isArenaShip) {
+                hasAnyArenaShip = true;
+            }
+        }
+
+        // Cache inhabited ports (including faction govt) strictly in Arena worlds
+        // so Story Co-op escorts and Carrier bay fighters never hold fire near ports.
+        const ports: InhabitedPortRef[] = [];
+        if (hasAnyArenaShip) {
+            for (let i = 0; i < planets.length; i++) {
+                const [planet, mov, data] = planets[i]!;
+                if (planet.canLand === false || !isStellarInhabited(planet)) {
+                    continue;
+                }
+                ports.push({
+                    id: planet.id,
+                    name: planet.name || planet.id,
+                    x: mov.position.x,
+                    y: mov.position.y,
+                    govt: data?.government,
+                });
+            }
         }
         state.inhabitedPorts = ports;
 
@@ -194,17 +222,9 @@ const ArenaProtectionTickSystem = new System({
         // Track active ship protection & safe-orbit status (dirty-checked; NO auto-45s grace on undock/jump!)
         const activeUuids = new Set<string>();
         for (let i = 0; i < ships.length; i++) {
-            const [uuid, ship, mov, playerState, bot, authority] = ships[i]!;
+            const [uuid, ship, mov, playerState, , authority] = ships[i]!;
             const ent = entities.get(uuid);
-            const hiredOwner = ent?.components.get(HiredEscortComponent)?.ownerUuid;
-            const escortOwnerIsArena = hiredOwner
-                ? isArenaMode(entities.get(hiredOwner)?.components.get(PlayerStateComponent))
-                : false;
-            const isArenaShip = realmIsArena
-                || isArenaMode(playerState)
-                || Boolean(bot)
-                || escortOwnerIsArena;
-            if (!isArenaShip || !ent) {
+            if (!arenaShipFlags[i] || !ent) {
                 continue;
             }
             activeUuids.add(uuid);

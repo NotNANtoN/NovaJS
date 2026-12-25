@@ -41,8 +41,9 @@ import { DestructionStartedComponent } from './destruction_state';
 import { OwnerComponent, SourceComponent } from './fire_weapon_plugin';
 import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
 import { applyOutfitPhysics } from './outfit_plugin';
-import { PlanetComponent } from './planet_plugin';
+import { PlanetComponent, PlanetDataComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
+import { isLiveCombatTarget } from './bay_plugin';
 import { ConquestBotComponent } from './conquest_config';
 import { EscortDefenseSystem, EscortOrderComponent, EscortRosterComponent } from './escort_plugin';
 import { HiredEscortComponent } from './fleet_lineage';
@@ -787,5 +788,301 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
 
         expect(escort.components.get(ArenaProtectionComponent)?.portAggroSec).toBeGreaterThan(0);
         expect(escort.components.get(ShieldComponent)!.current).toBeLessThan(200);
+    });
+
+    it('preserves Story Co-op combat near inhabited planets for hired escorts and Carrier bay fighters', async () => {
+        const world = new World('nova:130');
+        world.addPlugin(DeltaPlugin);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'story');
+        const timeRes = { time: 1_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(TimeResource, timeRes);
+        await world.addPlugin(ArenaProtectionPlugin);
+        world.addSystem(EscortDefenseSystem);
+
+        const earth = new Entity();
+        earth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        earth.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+
+        const owner = makeShipEntity({ shipId: 'nova:133', x: 1_650, y: 0, gameMode: 'story', kills: 2 });
+        owner.components.set(EscortRosterComponent, {
+            contracts: [{ id: 'esc-story', shipId: 'nova:144', dailyPay: 100 }],
+        });
+        owner.components.set(EscortOrderComponent, { mode: 'defend', sequence: 1 });
+        owner.components.set(TargetComponent, { target: 'pirate' });
+        owner.components.set(WeaponsStateComponent, new Map([['nova:128', { count: 1, firing: true }]]));
+
+        const escort = new Entity('escort');
+        escort.components.set(ShipComponent, { id: 'nova:144' });
+        escort.components.set(HiredEscortComponent, { ownerUuid: 'owner', contractId: 'esc-story', slot: 0 });
+        escort.components.set(MultiplayerData, { owner: 'server' });
+        escort.components.set(TargetComponent, { target: undefined });
+        escort.components.set(MovementStateComponent, {
+            position: new Position(1_600, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+
+        const pirate = new Entity('pirate');
+        pirate.components.set(ShipComponent, { id: 'nova:133' });
+        pirate.components.set(TargetComponent, { target: 'owner' });
+        pirate.components.set(MovementStateComponent, {
+            position: new Position(1_500, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+
+        const fighter = new Entity('bay-fighter');
+        fighter.components.set(ShipComponent, { id: 'nova:144' });
+        fighter.components.set(SourceComponent, 'owner');
+        fighter.components.set(MovementStateComponent, {
+            position: new Position(1_560, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+
+        world.entities.set('earth', earth);
+        world.entities.set('owner', owner);
+        world.entities.set('escort', escort);
+        world.entities.set('pirate', pirate);
+        world.entities.set('bay-fighter', fighter);
+
+        world.step();
+        const protState = world.resources.get(ArenaProtectionStateResource)!;
+        expect(protState.inhabitedPorts.length).toBe(0);
+        expect(escort.components.get(TargetComponent)?.target).toBe('pirate');
+        expect(isLiveCombatTarget(
+            world.entities, 'pirate', 'bay-fighter', 'owner', owner, protState, timeRes.time, 'story',
+        )).toBeTrue();
+    });
+
+    it('blocks stale LastAttackerComponent from triggering safe-orbit attacks by escorts or bay fighters', async () => {
+        const world = new World('nova:130');
+        world.addPlugin(DeltaPlugin);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        const timeRes = { time: 1_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(TimeResource, timeRes);
+        await world.addPlugin(ArenaProtectionPlugin);
+        world.addSystem(EscortDefenseSystem);
+
+        const earth = new Entity();
+        earth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        earth.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+
+        const owner = makeShipEntity({ shipId: 'nova:133', x: 1_750, y: 0, gameMode: 'ffa_mega', kills: 2 });
+        owner.components.set(EscortRosterComponent, {
+            contracts: [{ id: 'esc-1', shipId: 'nova:144', dailyPay: 100 }],
+        });
+        owner.components.set(EscortOrderComponent, { mode: 'defend', sequence: 1 });
+        // Stale LastAttackerComponent from minutes ago — outsideCombatPairAt is NOT set.
+        owner.components.set(LastAttackerComponent, 'old-attacker');
+
+        const escort = new Entity('escort');
+        escort.components.set(ShipComponent, { id: 'nova:144' });
+        escort.components.set(HiredEscortComponent, { ownerUuid: 'owner', contractId: 'esc-1', slot: 0 });
+        escort.components.set(MultiplayerData, { owner: 'server' });
+        escort.components.set(TargetComponent, { target: undefined });
+        escort.components.set(LastAttackerComponent, 'old-attacker');
+        escort.components.set(MovementStateComponent, {
+            position: new Position(1_700, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+
+        const oldAttacker = makeShipEntity({ shipId: 'nova:144', x: 1_500, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        oldAttacker.components.set(TargetComponent, { target: undefined });
+
+        const fighter = new Entity('bay-fighter');
+        fighter.components.set(ShipComponent, { id: 'nova:144' });
+        fighter.components.set(SourceComponent, 'owner');
+        fighter.components.set(LastAttackerComponent, 'old-attacker');
+
+        world.entities.set('earth', earth);
+        world.entities.set('owner', owner);
+        world.entities.set('escort', escort);
+        world.entities.set('old-attacker', oldAttacker);
+        world.entities.set('bay-fighter', fighter);
+
+        world.step();
+        const protState = world.resources.get(ArenaProtectionStateResource)!;
+        expect(oldAttacker.components.get(ArenaProtectionComponent)?.safeOrbit).toBeTrue();
+        expect(escort.components.get(TargetComponent)?.target).toBeUndefined();
+        expect(isLiveCombatTarget(
+            world.entities, 'old-attacker', 'bay-fighter', 'owner', owner, protState, timeRes.time, 'ffa_mega',
+        )).toBeFalse();
+    });
+
+    it('does not punish the flagship when an escort finishes an outside-orbit fight against a ship that shot the escort', async () => {
+        const world = new World('nova:130');
+        world.addPlugin(DeltaPlugin);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        const timeRes = { time: 10_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(TimeResource, timeRes);
+        await world.addPlugin(ArenaProtectionPlugin);
+        await world.addPlugin(DeathPlugin);
+
+        const earth = new Entity();
+        earth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        earth.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+
+        const owner = makeShipEntity({ shipId: 'nova:133', x: 2_600, y: 0, gameMode: 'ffa_mega', kills: 2 });
+        const escort = new Entity('escort');
+        escort.components.set(ShipComponent, { id: 'nova:144' });
+        escort.components.set(HiredEscortComponent, { ownerUuid: 'owner', contractId: 'esc-1', slot: 0 });
+        escort.components.set(MovementStateComponent, {
+            position: new Position(2_500, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        escort.components.set(ShieldComponent, new Stat({ current: 200, max: 200, min: 0, recharge: 0 }));
+        escort.components.set(ArmorComponent, new Stat({ current: 200, max: 200, min: 0, recharge: 0 }));
+
+        const raider = makeShipEntity({ shipId: 'nova:144', x: 2_550, y: 0, gameMode: 'ffa_mega', kills: 1 });
+
+        const escortShot = new Entity('escort-shot');
+        escortShot.components.set(SourceComponent, 'escort');
+
+        world.entities.set('earth', earth);
+        world.entities.set('owner', owner);
+        world.entities.set('escort', escort);
+        world.entities.set('raider', raider);
+        world.entities.set('escort-shot', escortShot);
+        world.step();
+
+        // Raider attacks escort OUTSIDE safe orbit (sets outsideCombatPairAt for escort|raider)
+        world.emit(DamagedEvent, {
+            damage: { shield: 20, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            damager: 'raider',
+        }, ['escort']);
+        world.step();
+
+        // Raider flees inside Earth's safe orbit 2s later; escort returns fire
+        timeRes.time = 12_000;
+        raider.components.get(MovementStateComponent)!.position = new Position(1_500, 0);
+        world.step();
+        world.emit(DamagedEvent, {
+            damage: { shield: 20, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            damager: 'escort-shot',
+        }, ['raider']);
+        world.step();
+
+        const protState = world.resources.get(ArenaProtectionStateResource)!;
+        expect(isShipWeaponsJammed(protState, owner, 'owner', timeRes.time)).toBeFalse();
+        expect(isShipWeaponsJammed(protState, escort, 'escort', timeRes.time)).toBeFalse();
+        expect(owner.components.get(ArenaProtectionComponent)?.portAggroSec).toBeUndefined();
+        expect(escort.components.get(ArenaProtectionComponent)?.portAggroSec).toBeUndefined();
+    });
+
+    it('handles Team Conquest bot-vs-bot bay home-port defense, direct bay-fighter port retaliation without RealmModeResource, and preserves EMP notices', async () => {
+        // Part A: Team Conquest AI Carrier defending its own home port against an invading AI bot
+        const conquestWorld = new World('nova:130');
+        conquestWorld.addPlugin(DeltaPlugin);
+        conquestWorld.resources.set(PlatformResource, 'node');
+        conquestWorld.resources.set(RealmModeResource, 'conquest');
+        const cTime = { time: 5_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        conquestWorld.resources.set(TimeResource, cTime);
+        await conquestWorld.addPlugin(ArenaProtectionPlugin);
+
+        const fedPort = new Entity();
+        fedPort.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        fedPort.components.set(PlanetDataComponent, { government: 128 } as never);
+        fedPort.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        const makeBot = (id: string, govt: number, x: number) => {
+            const e = new Entity(id);
+            e.components.set(ShipComponent, { id: 'nova:144' });
+            e.components.set(ConquestBotComponent, {
+                botId: id, callsign: id, archetype: 'capital', personality: 'upgrader',
+                mode: 'attack', factionGovt: govt, homeSystem: 'nova:130',
+                tier: 3, gatheredCredits: 0, lastModeSwitchAt: 0, upgradePending: false,
+            });
+            e.components.set(MovementStateComponent, {
+                position: new Position(x, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+                accelerating: 0, turning: 0, turnBack: false,
+            });
+            return e;
+        };
+        const fedCarrier = makeBot('fed-carrier', 128, 1_600);
+        const invaderBot = makeBot('invader', 132, 1_500);
+        const fedFighter = new Entity('fed-fighter');
+        fedFighter.components.set(ShipComponent, { id: 'nova:144' });
+        fedFighter.components.set(SourceComponent, 'fed-carrier');
+
+        conquestWorld.entities.set('fed-port', fedPort);
+        conquestWorld.entities.set('fed-carrier', fedCarrier);
+        conquestWorld.entities.set('invader', invaderBot);
+        conquestWorld.entities.set('fed-fighter', fedFighter);
+        conquestWorld.step();
+
+        const cProtState = conquestWorld.resources.get(ArenaProtectionStateResource)!;
+        expect(isLiveCombatTarget(
+            conquestWorld.entities, 'invader', 'fed-fighter', 'fed-carrier', fedCarrier, cProtState, cTime.time, 'conquest',
+        )).toBeTrue();
+
+        // Part B: Omitting RealmModeResource still keeps bay fighter weaponsJammedUntilByUuid alive across ticks
+        // AND shooting a protected starter Shuttle in safe orbit preserves the Port Defense EMP notice
+        const mixedWorld = new World('nova:130');
+        mixedWorld.addPlugin(DeltaPlugin);
+        mixedWorld.resources.set(PlatformResource, 'node');
+        const mTime = { time: 20_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        mixedWorld.resources.set(TimeResource, mTime);
+        await mixedWorld.addPlugin(ArenaProtectionPlugin);
+        await mixedWorld.addPlugin(DeathPlugin);
+
+        const earth = new Entity();
+        earth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        earth.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        const carrier = makeShipEntity({ shipId: 'nova:133', x: 2_600, y: 0, gameMode: 'ffa_mega', kills: 3 });
+        const bayFighter = new Entity('bay-fighter');
+        bayFighter.components.set(ShipComponent, { id: 'nova:144' });
+        bayFighter.components.set(SourceComponent, 'carrier');
+        bayFighter.components.set(MovementStateComponent, {
+            position: new Position(1_530, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        bayFighter.components.set(ShieldComponent, new Stat({ current: 100, max: 100, min: 0, recharge: 0 }));
+        bayFighter.components.set(ArmorComponent, new Stat({ current: 100, max: 100, min: 0, recharge: 0 }));
+        bayFighter.components.set(IonizationComponent, new Stat({ current: 0, max: 100, min: 0, recharge: 0 }));
+
+        const newbie = makeShipEntity({
+            shipId: 'nova:128', x: 1_500, y: 0, gameMode: 'ffa_mega', shield: 50, armor: 100, kills: 0,
+        });
+        const bayShot = new Entity('bay-shot');
+        bayShot.components.set(SourceComponent, 'bay-fighter');
+
+        mixedWorld.entities.set('earth', earth);
+        mixedWorld.entities.set('carrier', carrier);
+        mixedWorld.entities.set('bay-fighter', bayFighter);
+        mixedWorld.entities.set('newbie', newbie);
+        mixedWorld.entities.set('bay-shot', bayShot);
+        mixedWorld.step();
+
+        mixedWorld.emit(DamagedEvent, {
+            damage: { shield: 20, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            damager: 'bay-shot',
+        }, ['newbie']);
+        mixedWorld.step();
+
+        // Advance one tick so ArenaProtectionTickSystem runs its activeUuids pruning pass
+        mTime.time = 20_500;
+        mixedWorld.step();
+
+        const mProtState = mixedWorld.resources.get(ArenaProtectionStateResource)!;
+        expect(isShipWeaponsJammed(mProtState, bayFighter, 'bay-fighter', mTime.time)).toBeTrue();
+        expect(bayFighter.components.get(ArenaProtectionComponent)?.weaponsJammedSec).toBeGreaterThan(0);
+        // Port Defense EMP notice must NOT be clobbered by SAFE ORBIT fallback notice
+        expect(carrier.components.get(BoardingNoticeComponent)?.text).toContain('DEFENSE');
+        expect(newbie.components.get(ShieldComponent)?.current).toBe(50);
     });
 });

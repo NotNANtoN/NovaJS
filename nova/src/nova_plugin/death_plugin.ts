@@ -389,13 +389,14 @@ const DamageSystem = new System({
 
                     // Always evaluate & fire port defense BEFORE blocking damage (unless attacker
                     // is already dying, so we never shoot corpses or overwrite kill attribution!).
+                    let portDefenseNoticeEmitted = false;
                     if (victimMov) {
                         const applyDefenseAgainst = (
                             offenderUuid: string,
                             offenderEnt: Entity | undefined,
                             pairAttackerUuid?: string,
-                        ) => {
-                            if (!offenderEnt) return;
+                        ): boolean => {
+                            if (!offenderEnt) return false;
                             const outcome = evaluatePortDefenseOnShipAttack(
                                 protectionState,
                                 offenderUuid,
@@ -432,10 +433,18 @@ const DamageSystem = new System({
                                     },
                                 },
                             );
+                            return outcome.kind !== 'none';
                         };
 
+                        const directAttackerPairUuid = directShooter && directShooter.uuid !== shooterId
+                            ? directShooter.uuid
+                            : undefined;
                         if (!shooterDead) {
-                            applyDefenseAgainst(shooterId, shooterEnt);
+                            portDefenseNoticeEmitted = applyDefenseAgainst(
+                                shooterId,
+                                shooterEnt,
+                                directAttackerPairUuid,
+                            );
                         }
                         // When a hired escort or bay fighter fires inside a planet's
                         // no-fighting zone, EMP-jam and return defense fire directly at
@@ -450,7 +459,7 @@ const DamageSystem = new System({
                         }
                     }
                     if (damageBlocked) {
-                        if (shooterPlayer && shooterEnt) {
+                        if (shooterPlayer && shooterEnt && !portDefenseNoticeEmitted) {
                             const noticeText = safeOrbitShielded
                                 ? 'SAFE ORBIT: Protected starter ship cannot be damaged in port orbit.'
                                 : 'NEWBIE PROTECTION: Cannot damage protected starter Shuttle.';

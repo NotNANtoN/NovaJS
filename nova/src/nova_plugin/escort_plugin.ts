@@ -62,7 +62,8 @@ import {
     HiredEscortData,
 } from './fleet_lineage';
 import { WeaponsStateComponent } from './weapons_state';
-import { ConquestBotComponent, isBotRogue, isConquestMode, isFfaMode, playerConquestFaction } from './conquest_config';
+import { ConquestBotComponent, isArenaMode, isBotRogue, isConquestMode, isFfaMode, playerConquestFaction } from './conquest_config';
+import { isArenaRealmMode, RealmModeResource } from './realm';
 import { ControlStateEvent } from './control_state_event';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
@@ -649,6 +650,7 @@ export const EscortDefenseSystem = new System({
         Optional(EscortDefenseScanResource),
         Optional(TimeResource),
         Optional(ArenaProtectionStateResource),
+        Optional(RealmModeResource),
     ] as const,
     step(
         escort,
@@ -661,6 +663,7 @@ export const EscortDefenseSystem = new System({
         lastScanByEscort,
         time,
         protectionState,
+        realmMode,
     ) {
         if (platform !== 'node' || multiplayer.owner !== 'server') {
             return;
@@ -723,11 +726,18 @@ export const EscortDefenseSystem = new System({
             }
             return false;
         };
+        const inArenaContext = isArenaRealmMode(realmMode)
+            || isArenaMode(ownerPlayer)
+            || owner.components.has(ConquestBotComponent)
+            || Boolean(escortEntity?.components.get(ArenaProtectionComponent));
         const isSafeZoneHoldFireTarget = (candidateUuid: string, ent: Entity | undefined): boolean => {
             if (!ent) {
                 return false;
             }
             const prot = ent.components.get(ArenaProtectionComponent);
+            if (!inArenaContext && !prot) {
+                return false;
+            }
             const mov = ent.components.get(MovementStateComponent);
             const port = protectionState && mov
                 ? findInhabitedPortWithinRadius(
@@ -751,12 +761,11 @@ export const EscortDefenseSystem = new System({
                     return false;
                 }
             }
-            // Allow finishing a fight that started outside safe orbit or defending against an active attacker.
+            // Allow finishing a fight that started outside safe orbit (strictly matches
+            // evaluatePortDefenseOnShipAttack; never bypass via ttl-less LastAttackerComponent).
             if (
                 isArenaShipPairInOutsideCombat(protectionState, escort.ownerUuid, candidateUuid, now)
                 || isArenaShipPairInOutsideCombat(protectionState, escortUuid, candidateUuid, now)
-                || owner.components.get(LastAttackerComponent) === candidateUuid
-                || escortEntity?.components.get(LastAttackerComponent) === candidateUuid
             ) {
                 return false;
             }
@@ -862,6 +871,7 @@ export const EscortDefenseSystem = new System({
                 && !isSameConquestTeam(lastAttackerEnt)
                 && !isDisabledOrDying(lastAttackerEnt)
                 && !isArenaProtectedTarget(lastAttackerEnt)
+                && !isSafeZoneHoldFireTarget(ownerLastAttacker, lastAttackerEnt)
                 && distanceBetween(lastAttackerEnt, owner) <= ESCORT_DEFEND_LEASH
             ) {
                 target.target = ownerLastAttacker;
