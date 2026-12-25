@@ -1,6 +1,13 @@
 import "jasmine";
+import { Vector } from "nova_ecs/datatypes/vector";
+import { World } from "nova_ecs/world";
+import * as PIXI from "pixi.js";
+import { EcsControlEvent } from "../nova_plugin/controls_plugin";
 import { domModalManager } from "../ui/dom_modal_manager";
 import { installFakeDom } from "../ui/dom_test_harness";
+import { ScreenSize } from "./screen_size_plugin";
+import { STAGE_Z } from "./stage_layers";
+import { Stage } from "./stage_resource";
 import {
     computeRadialSelection,
     cycleRadialIndex,
@@ -14,6 +21,8 @@ import {
     RADIAL_OPTIONS,
     RADIAL_OUTER_RADIUS,
     RadialMenu,
+    RadialMenuPlugin,
+    RadialMenuResource,
 } from "./radial_menu_plugin";
 
 describe("Radial menu pure helpers", () => {
@@ -85,6 +94,69 @@ describe("Radial menu pure helpers", () => {
                 }
             } finally {
                 menu.dispose();
+                domModalManager.clear();
+                dom.cleanup();
+            }
+        });
+
+        it("blocks Q from opening RadialMenu while Spaceport, Pixi modals, or DOM modals are open, and hides before invoking onAction", async () => {
+            const dom = installFakeDom();
+            const stage = new PIXI.Container();
+            const world = new World("radial-modal-guard-test");
+            world.resources.set(Stage, stage);
+            world.resources.set(ScreenSize, new Vector(1280, 720));
+            try {
+                await world.addPlugin(RadialMenuPlugin);
+                const menu = world.resources.get(RadialMenuResource)!;
+
+                // 1. DOM modal open -> Q must not open RadialMenu
+                domModalManager.open({ id: "nova-flight-guide", blockFlightKeys: false });
+                world.emitNow(EcsControlEvent, [{ action: "radialMenu", state: "start" }]);
+                expect(menu.container.visible).toBeFalse();
+                domModalManager.close("nova-flight-guide");
+
+                // 2. Pixi modal / Spaceport visible on Stage -> Q must not open RadialMenu
+                const spaceportOverlay = new PIXI.Container();
+                spaceportOverlay.zIndex = STAGE_Z.MODALS;
+                spaceportOverlay.visible = true;
+                stage.addChild(spaceportOverlay);
+                world.emitNow(EcsControlEvent, [{ action: "radialMenu", state: "start" }]);
+                expect(menu.container.visible).toBeFalse();
+                stage.removeChild(spaceportOverlay);
+                spaceportOverlay.destroy();
+
+                // 3. Death overlay visible -> Q must not open RadialMenu
+                const deathOverlay = new PIXI.Container();
+                deathOverlay.label = "PlayerDeathOverlay";
+                deathOverlay.zIndex = STAGE_Z.DEATH_AND_FLASH;
+                deathOverlay.visible = true;
+                stage.addChild(deathOverlay);
+                world.emitNow(EcsControlEvent, [{ action: "radialMenu", state: "start" }]);
+                expect(menu.container.visible).toBeFalse();
+                stage.removeChild(deathOverlay);
+                deathOverlay.destroy();
+
+                // 4. Clean flight -> Q opens RadialMenu; executeCurrent() hides BEFORE calling onAction
+                world.emitNow(EcsControlEvent, [{ action: "radialMenu", state: "start" }]);
+                expect(menu.container.visible).toBeTrue();
+                expect(domModalManager.isOpen(RADIAL_MENU_MODAL_ID)).toBeTrue();
+
+                let visibleDuringAction: boolean | undefined;
+                let modalOpenDuringAction: boolean | undefined;
+                menu.onAction = () => {
+                    visibleDuringAction = menu.container.visible;
+                    modalOpenDuringAction = domModalManager.isOpen(RADIAL_MENU_MODAL_ID);
+                    throw new Error("simulated action error");
+                };
+                menu.selectIndex(0);
+                expect(() => menu.executeCurrent()).toThrowError("simulated action error");
+                expect(visibleDuringAction).toBeFalse();
+                expect(modalOpenDuringAction).toBeFalse();
+                expect(menu.container.visible).toBeFalse();
+                expect(domModalManager.isOpen(RADIAL_MENU_MODAL_ID)).toBeFalse();
+
+                await world.removePlugin(RadialMenuPlugin);
+            } finally {
                 domModalManager.clear();
                 dom.cleanup();
             }

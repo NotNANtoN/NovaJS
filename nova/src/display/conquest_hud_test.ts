@@ -405,4 +405,50 @@ describe('ConquestHud scoreboard keybind', () => {
             dom.cleanup();
         }
     });
+
+    it('blocks toggleScoreboard() and clicking Team Conquest top strip from stacking PICT 8507 over FlightGuide or DebugMenu', () => {
+        const controller = new ConquestMatchController({ ruleset: 'conquest' });
+        const player = createInitialPlayerState();
+        player.gameMode = 'conquest';
+        const snap = formatConquestHudSnapshot({
+            worldState: controller.toReplicatedSnapshot(),
+            playerState: player,
+            currentSystemId: 'nova:128',
+            now: 1_000,
+        });
+
+        const dom = installFakeDom({ innerWidth: 1280, innerHeight: 720 });
+        try {
+            const hud = new ConquestHudController({ debugEnabled: () => false });
+            hud.update(snap, 194, 1_000);
+
+            const strip = dom.body.querySelector('[data-conquest-tactical-strip]')!;
+            expect(strip).not.toBeNull();
+
+            // Non-blocking HUD dialog ([F1] Flight Controls) open -> neither toggleScoreboard nor strip click may stack PICT 8507
+            domModalManager.open({ id: 'nova-flight-guide', blockFlightKeys: false });
+            hud.toggleScoreboard();
+            expect(hud.isScoreboardOpen()).toBeFalse();
+            strip.click();
+            expect(hud.isScoreboardOpen()).toBeFalse();
+            domModalManager.close('nova-flight-guide');
+
+            // Blocking DOM modal (DebugMenu) open -> neither toggleScoreboard nor strip click may stack PICT 8507
+            domModalManager.open({ id: 'nova-debug-menu', blockFlightKeys: true });
+            hud.toggleScoreboard();
+            expect(hud.isScoreboardOpen()).toBeFalse();
+            strip.click();
+            expect(hud.isScoreboardOpen()).toBeFalse();
+            domModalManager.close('nova-debug-menu');
+
+            // Once modals are closed, clicking the top strip opens PICT 8507 cleanly
+            strip.click();
+            expect(hud.isScoreboardOpen()).toBeTrue();
+
+            hud.dispose();
+        } finally {
+            domModalManager.clear();
+            dom.cleanup();
+        }
+    });
 });

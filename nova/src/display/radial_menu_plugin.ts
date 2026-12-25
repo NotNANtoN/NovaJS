@@ -14,6 +14,7 @@ import { PlayerStateComponent } from "../nova_plugin/player_state";
 import { domModalManager } from "../ui/dom_modal_manager";
 import { CLASSIC_HUD_FONT } from "./classic_hud_theme";
 import { ScreenSize } from "./screen_size_plugin";
+import { isSpaceportOpen } from "./spaceport_plugin";
 import { STAGE_Z } from "./stage_layers";
 import { Stage } from "./stage_resource";
 import { OpenPilotDirectoryEvent } from "./wing_hud_plugin";
@@ -723,17 +724,41 @@ export class RadialMenu {
     }
 
     executeCurrent() {
-        if (this.selectedIndex >= 0 && this.onAction) {
-            const opt = RADIAL_OPTIONS[this.selectedIndex]!;
-            this.onAction(opt);
-        }
+        const opt = this.selectedIndex >= 0 ? RADIAL_OPTIONS[this.selectedIndex] : undefined;
+        const action = this.onAction;
         this.hide();
+        if (opt && action) {
+            action(opt);
+        }
     }
 
     onAction?: (option: RadialOption) => void;
 }
 
 export const RadialMenuResource = new Resource<RadialMenu>("RadialMenuResource");
+
+function isRadialMenuBlocked(world: World): boolean {
+    if (domModalManager.hasOpenModal() || isSpaceportOpen(world)) {
+        return true;
+    }
+    const stage = world.resources.get(Stage);
+    if (!stage) {
+        return false;
+    }
+    for (const child of stage.children) {
+        if (
+            child.visible
+            && !child.destroyed
+            && (
+                (child.zIndex >= STAGE_Z.MODALS && child.zIndex < STAGE_Z.DEATH_AND_FLASH)
+                || child.label === "PlayerDeathOverlay"
+            )
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
 
 export const RadialMenuSystem = new System({
     name: "RadialMenuSystem",
@@ -750,7 +775,7 @@ export const RadialMenuSystem = new System({
         if (hasRadial) {
             if (menu.container.visible) {
                 menu.hide();
-            } else {
+            } else if (!isRadialMenuBlocked(world)) {
                 menu.show(screenSize.x / 2, screenSize.y / 2, screenSize.x, screenSize.y);
                 menu.onAction = (opt) => {
                     const ship = findPlayerShip(world);

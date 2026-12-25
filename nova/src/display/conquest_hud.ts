@@ -720,14 +720,11 @@ export class ConquestHudController {
         this.scoreboardDialog = scoreboardDialog;
 
         this.keydownHandler = (event: KeyboardEvent) => {
-            const otherModalOpen = this.isBlocked()
-                || (domModalManager.hasOpenModal()
-                    && !(this.scoreboardOpen && domModalManager.top()?.id === this.scoreboardModalId));
             if (!shouldToggleConquestScoreboard(
                 event,
                 this.hudActive,
                 document.activeElement,
-                otherModalOpen,
+                this.isOtherModalBlocking(),
             )) {
                 return;
             }
@@ -739,9 +736,15 @@ export class ConquestHudController {
 
     private readonly scoreboardModalId = 'nova-conquest-scoreboard';
 
+    private isOtherModalBlocking(): boolean {
+        return this.isBlocked()
+            || (domModalManager.hasOpenModal()
+                && domModalManager.top()?.id !== this.scoreboardModalId);
+    }
+
     toggleScoreboard(): void {
         if (!this.hudActive) return;
-        if (!this.scoreboardOpen && this.isBlocked()) return;
+        if (!this.scoreboardOpen && this.isOtherModalBlocking()) return;
         this.setScoreboardOpen(!this.scoreboardOpen);
     }
 
@@ -749,7 +752,7 @@ export class ConquestHudController {
         if (this.scoreboardOpen === open) {
             return;
         }
-        if (open && this.isBlocked()) {
+        if (open && this.isOtherModalBlocking()) {
             return;
         }
         this.scoreboardOpen = open;
