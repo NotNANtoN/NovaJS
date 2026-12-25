@@ -600,6 +600,7 @@ def run_phase0_distill(
     sr_morris: float,
     teacher_mode: str = "champion",
     teacher_weights: str = "",
+    min_scale: float = 0.01,
 ):
     demo_dir = out_dir / "demos"
     demo_dir.mkdir(parents=True, exist_ok=True)
@@ -793,7 +794,7 @@ def run_phase0_distill(
             for l in model.morris_layers():
                 fl_n, _ = l.commit_morris_step(step_rate=cur_sr)
                 flips_ep += int(fl_n)
-            model.clamp_morris_scales(0.01)
+            model.clamp_morris_scales(min_scale)
 
             with torch.no_grad():
                 ep_loss += float(loss.item())
@@ -944,6 +945,8 @@ def run_phase1_ppo(
             else:
                 if w_i == args.matches_per_update - 1 and args.matches_per_update >= 4:
                     opp_m = "selfplay"
+                elif args.rollout_opp_mode == "triple_league":
+                    opp_m = "triple_league" if (w_i % 4 != 3) else "dual_league"
                 elif args.rollout_opp_mode == "dual_league":
                     opp_m = "dual_league" if (w_i % 3 != 2) else "league"
                 elif w_i % 2 == 0:
@@ -1192,7 +1195,7 @@ def run_phase1_ppo(
             for l in model.morris_layers():
                 fl_n, _ = l.commit_morris_step(step_rate=sr_eff)
                 flips += int(fl_n)
-            model.clamp_morris_scales(0.01)
+            model.clamp_morris_scales(args.min_scale)
 
         flip_pct = 100.0 * flips / max(1, tot_w)
         uni_sc = float(np.mean([r["unifiedStats"]["avgScore"] for r in res]))
@@ -1283,6 +1286,7 @@ def main():
     ap.add_argument("--eval-sec", type=int, default=240)
     ap.add_argument("--eval-opp-mode", type=str, default="four_way")
     ap.add_argument("--rollout-opp-mode", type=str, default="league")
+    ap.add_argument("--min-scale", type=float, default=0.01)
     ap.add_argument("--reset-best", action="store_true")
     args = ap.parse_args()
 
@@ -1319,6 +1323,7 @@ def main():
                 sr_morris=args.phase0_sr,
                 teacher_mode=args.phase0_teacher,
                 teacher_weights=args.phase0_teacher_weights,
+                min_scale=args.min_scale,
             )
             p0_w = out_dir / "phase0_unified_weights.json"
             sz = model.export_w1a1_json(p0_w, {"phase": 0})

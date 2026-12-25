@@ -93,8 +93,9 @@ const MINER_WEIGHTS_PATH = path.join(REPO_ROOT, 'nova/src/nova_plugin/conquest/m
 const MACRO_WEIGHTS_PATH = path.join(REPO_ROOT, 'nova/src/nova_plugin/conquest/macro_policy_mlp_weights.json');
 const R224_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/w1a1_pure_wide224_v1/dogfight_mlp_weights.json');
 const STE_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/bitnet_w1a1_r256_v1/dogfight_mlp_weights.json');
-const V3_UNIFIED_WEIGHTS_PATH = path.join(REPO_ROOT, 'nova/src/nova_plugin/conquest/unified_ffa_weights.json');
+const V3_UNIFIED_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/unified_ffa_v3/unified_ffa_weights.json');
 const V6_UNIFIED_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/unified_ffa_v6/unified_ffa_weights.json');
+const V7_UNIFIED_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/unified_ffa_v7/unified_ffa_weights.json');
 
 function mulberry32(seed: number): () => number {
     let s = seed >>> 0;
@@ -170,6 +171,7 @@ function reloadBaselineBrains(): {
     } catch { /* ignore */ }
     let v3Unified: UnifiedFfaRuntime | undefined;
     let v6Unified: UnifiedFfaRuntime | undefined;
+    let v7Unified: UnifiedFfaRuntime | undefined;
     try {
         if (fs.existsSync(V3_UNIFIED_WEIGHTS_PATH)) {
             const raw = JSON.parse(fs.readFileSync(V3_UNIFIED_WEIGHTS_PATH, 'utf8')) as UnifiedFfaWeightsJson;
@@ -182,11 +184,18 @@ function reloadBaselineBrains(): {
             v6Unified = loadUnifiedFfaWeights(raw);
         }
     } catch { /* ignore */ }
+    try {
+        if (fs.existsSync(V7_UNIFIED_WEIGHTS_PATH)) {
+            const raw = JSON.parse(fs.readFileSync(V7_UNIFIED_WEIGHTS_PATH, 'utf8')) as UnifiedFfaWeightsJson;
+            v7Unified = loadUnifiedFfaWeights(raw);
+        }
+    } catch { /* ignore */ }
     return {
         r224: loadOptionalDogfight(R224_WEIGHTS_PATH),
         ste: loadOptionalDogfight(STE_WEIGHTS_PATH),
         v3Unified,
         v6Unified,
+        v7Unified,
     };
 }
 
@@ -440,12 +449,12 @@ async function runRecordDemos(
         durationSec?: number;
         outBinPath: string;
         r224Fraction?: number;
-        teacherMode?: 'champion' | 'v3' | 'v3_v6_mix';
+        teacherMode?: 'champion' | 'v3' | 'v3_v6_mix' | 'v7_v3_mix';
         teacherWeightsPath?: string;
     },
     retailGameData: MockGameData,
     hasRetail: boolean,
-    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime; v3Unified?: UnifiedFfaRuntime; v6Unified?: UnifiedFfaRuntime },
+    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime; v3Unified?: UnifiedFfaRuntime; v6Unified?: UnifiedFfaRuntime; v7Unified?: UnifiedFfaRuntime },
 ): Promise<Record<string, unknown>> {
     const seed = req.seed ?? 101;
     const durationSec = req.durationSec ?? 240;
@@ -453,9 +462,12 @@ async function runRecordDemos(
     const rng = mulberry32(seed);
     let teacherUnified: UnifiedFfaRuntime | undefined;
     let teacherUnifiedB: UnifiedFfaRuntime | undefined;
-    if (req.teacherMode === 'v3' || req.teacherMode === 'v3_v6_mix') {
+    if (req.teacherMode === 'v3' || req.teacherMode === 'v3_v6_mix' || req.teacherMode === 'v7_v3_mix') {
         if (req.teacherWeightsPath && fs.existsSync(req.teacherWeightsPath)) {
             teacherUnified = loadUnifiedFfaWeights(JSON.parse(fs.readFileSync(req.teacherWeightsPath, 'utf8')) as UnifiedFfaWeightsJson);
+        } else if (req.teacherMode === 'v7_v3_mix') {
+            teacherUnified = baselines.v7Unified ?? baselines.v3Unified;
+            teacherUnifiedB = baselines.v3Unified;
         } else {
             teacherUnified = baselines.v3Unified;
         }
@@ -836,7 +848,7 @@ async function runPpoRollout(
         seed?: number;
         durationSec?: number;
         unifiedCount?: number;
-        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet';
+        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet';
         turnStd?: number;
         bernTemp?: number;
         shopTemp?: number;
@@ -844,7 +856,7 @@ async function runPpoRollout(
     },
     retailGameData: MockGameData,
     hasRetail: boolean,
-    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime; v3Unified?: UnifiedFfaRuntime; v6Unified?: UnifiedFfaRuntime },
+    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime; v3Unified?: UnifiedFfaRuntime; v6Unified?: UnifiedFfaRuntime; v7Unified?: UnifiedFfaRuntime },
 ): Promise<Record<string, unknown>> {
     const seed = req.seed ?? 42;
     const durationSec = req.durationSec ?? 180;
@@ -891,7 +903,7 @@ async function runPpoRollout(
         order[j] = tmp;
     }
 
-    if (oppMode === 'four_way' || oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet') {
+    if (oppMode === 'four_way' || oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet' || oppMode === 'v7_gauntlet') {
         for (let k = 0; k < order.length; k++) {
             const botId = roster[order[k]!]!.botId;
             const grp = k % 4;
@@ -900,19 +912,24 @@ async function runPpoRollout(
                 unifiedSet.add(botId);
                 trajs.set(botId, makeBotTraj());
             } else if (grp === 1) {
-                setBotIdAiModelOverride(botId, 'v4');
+                if (oppMode === 'v7_gauntlet' && baselines.v7Unified) {
+                    // Slot 1 = frozen UNI v7 (live World Champion) in All-Champion Gauntlet!
+                    setBotIdUnifiedBrainOverride(botId, baselines.v7Unified);
+                } else {
+                    setBotIdAiModelOverride(botId, 'v4');
+                }
                 champSet.add(botId);
             } else if (grp === 2) {
-                if (oppMode === 'v3_v6_gauntlet' && baselines.v6Unified) {
-                    // Slot 2 = frozen UNI v6 (824k Hyper-Farmer) in gauntlet mode!
+                if ((oppMode === 'v3_v6_gauntlet' || oppMode === 'v7_gauntlet') && baselines.v6Unified) {
+                    // Slot 2 = frozen UNI v6 (824k Hyper-Farmer)!
                     setBotIdUnifiedBrainOverride(botId, baselines.v6Unified);
                 } else {
                     setBotIdAiModelOverride(botId, 'v4');
                     if (baselines.ste) setBotIdDogfightWeightsOverride(botId, baselines.ste);
                 }
                 steSet.add(botId);
-            } else if ((oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet') && baselines.v3Unified) {
-                // Slot 3 = live frozen UNI v3 champion (Hunter)!
+            } else if ((oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet' || oppMode === 'v7_gauntlet') && baselines.v3Unified) {
+                // Slot 3 = frozen UNI v3 (Hunter)!
                 setBotIdUnifiedBrainOverride(botId, baselines.v3Unified);
                 heurSet.add(botId);
             } else {
@@ -940,6 +957,19 @@ async function runPpoRollout(
                 } else {
                     setBotIdAiModelOverride(botId, 'v4');
                     champSet.add(botId);
+                }
+            } else if (oppMode === 'triple_league' && baselines.v7Unified && baselines.v6Unified && baselines.v3Unified) {
+                // Triple-Champion League: 50% UNI v7 + 25% UNI v6 + 25% UNI v3!
+                const rem = k - nUni;
+                if (rem % 4 < 2) {
+                    setBotIdUnifiedBrainOverride(botId, baselines.v7Unified);
+                    champSet.add(botId);
+                } else if (rem % 4 === 2) {
+                    setBotIdUnifiedBrainOverride(botId, baselines.v6Unified);
+                    steSet.add(botId);
+                } else {
+                    setBotIdUnifiedBrainOverride(botId, baselines.v3Unified);
+                    heurSet.add(botId);
                 }
             } else if (oppMode === 'dual_league' && baselines.v3Unified && baselines.v6Unified) {
                 // Dual-Archetype Champion League: 50% UNI v3 (Hunter) + 50% UNI v6 (824k Farmer)!
@@ -1342,7 +1372,7 @@ async function main(): Promise<void> {
             if (cmd === 'quit') break;
             if (cmd === 'record_demos') {
                 const res = await runRecordDemos(
-                    req as { seed?: number; durationSec?: number; outBinPath: string; r224Fraction?: number; teacherMode?: 'champion' | 'v3' | 'v3_v6_mix'; teacherWeightsPath?: string },
+                    req as { seed?: number; durationSec?: number; outBinPath: string; r224Fraction?: number; teacherMode?: 'champion' | 'v3' | 'v3_v6_mix' | 'v7_v3_mix'; teacherWeightsPath?: string },
                     retail.gameData,
                     retail.hasRetail,
                     baselines,
@@ -1356,7 +1386,7 @@ async function main(): Promise<void> {
                         seed?: number;
                         durationSec?: number;
                         unifiedCount?: number;
-                        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet';
+                        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet';
                         turnStd?: number;
                         bernTemp?: number;
                         shopTemp?: number;
