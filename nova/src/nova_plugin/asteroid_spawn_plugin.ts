@@ -506,23 +506,21 @@ const AsteroidRecycleSystem = new System({
 
             entity.components.delete(LastAsteroidImpactComponent);
 
-            const existingArmor = entity.components.get(ArmorComponent);
             if (data) {
                 const fullMaxArmor = computeAsteroidMaxArmor(data, nextAsteroid, effectiveRealmMode);
-                if (existingArmor) {
-                    existingArmor.max = fullMaxArmor;
-                    existingArmor.current = fullMaxArmor;
-                    existingArmor.lastSent = 0;
-                } else {
-                    entity.components.set(ArmorComponent, new Stat({
-                        current: fullMaxArmor,
-                        max: fullMaxArmor,
-                        min: 0,
-                        recharge: 0,
-                    }));
-                }
-            } else if (existingArmor) {
-                existingArmor.current = existingArmor.max;
+                // Replace the Stat reference unconditionally so DeltaMaker emits
+                // full componentStates['Armor'] alongside AsteroidComponent and
+                // clears any stale client optimistic damage on recycle.
+                entity.components.set(ArmorComponent, new Stat({
+                    current: fullMaxArmor,
+                    max: fullMaxArmor,
+                    min: 0,
+                    recharge: 0,
+                }));
+            } else {
+                // Remove stale ArmorComponent so AsteroidArmorProvider initializes
+                // full HP once AsteroidDataProvider resolves.
+                entity.components.delete(ArmorComponent);
             }
         }
     },

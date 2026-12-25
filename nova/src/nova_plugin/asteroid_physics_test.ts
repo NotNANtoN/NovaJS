@@ -2,14 +2,23 @@ import 'jasmine';
 import * as SAT from 'sat';
 import { getDefaultAsteroidData } from 'novadatainterface/AsteroidData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
-import { getDefaultProjectileWeaponData, WeaponDamage } from 'novadatainterface/WeaponData';
+import {
+    getDefaultBeamWeaponData,
+    getDefaultProjectileWeaponData,
+    WeaponDamage,
+} from 'novadatainterface/WeaponData';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
-import { DeltaPlugin } from 'nova_ecs/plugins/delta_plugin';
-import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
-import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
+import { DeltaPlugin, DeltaResource } from 'nova_ecs/plugins/delta_plugin';
+import { MockCommunicator } from 'nova_ecs/plugins/mock_communicator';
+import {
+    MovementPhysicsComponent,
+    MovementStateComponent,
+    MovementType,
+} from 'nova_ecs/plugins/movement_plugin';
+import { multiplayer, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
 import {
@@ -30,9 +39,17 @@ import {
     selectTopHalfCometTypes,
 } from './asteroid_physics';
 import { ASTEROID_CULL_RADIUS, AsteroidSpawnPlugin } from './asteroid_spawn_plugin';
+import { BeamDataComponent, BeamPlugin, BeamStateComponent } from './beam_plugin';
+import {
+    BlastAsteroidMinerComponent,
+    BlastDamageComponent,
+    BlastPlugin,
+} from './blast_plugin';
+import { CollisionEvent } from './collision_interaction';
 import { CompositeHull, HitboxHullComponent } from './collisions_plugin';
 import { CONQUEST_SOL_SYSTEM, ConquestBotComponent } from './conquest_config';
 import { ConquestSalvageDropSystem } from './conquest/salvage';
+import { CreateTime } from './create_time';
 import {
     applyOptimisticClientHitDamage,
     DamagedEvent,
@@ -40,19 +57,21 @@ import {
     DeathPlugin,
 } from './death_plugin';
 import { createEntityBudget, EntityBudgetResource } from './entity_budget';
+import { loggedShotEntityId } from './fire_sync';
+import { FireWeaponPlugin, SourceComponent } from './fire_weapon_plugin';
 import { GameDataResource } from './game_data_resource';
-import { ArmorComponent } from './health_plugin';
+import { ArmorComponent, HealthPlugin } from './health_plugin';
 import {
     AlienGuardianComponent,
     AlienGuardianDeathSystem,
+    MegaSystemPlugin,
 } from './mega_system_plugin';
 import { OutfitsStateComponent } from './outfit_plugin';
 import { PlatformResource } from './platform_plugin';
 import { createInitialPlayerState, PlayerStateComponent } from './player_state';
-import { SourceComponent } from './fire_weapon_plugin';
 import { ProjectileComponent, ProjectileDataComponent } from './projectile_data';
 import { RealmModeResource } from './realm';
-import { ShipComponent, ShipDataComponent } from './ship_plugin';
+import { ShipComponent, ShipDataComponent, ShipPhysicsComponent } from './ship_plugin';
 import { Stat } from './stat';
 import { SystemIdResource } from './system_id_resource';
 
@@ -771,6 +790,537 @@ describe('asteroid & comet physics overhaul', () => {
                 expect(relSpeed).toBeGreaterThanOrEqual(13.9);
                 expect(relSpeed).toBeLessThanOrEqual(28.1);
             }
+        });
+    });
+
+    describe('contract-boundary regressions', () => {
+        it('keeps computeAsteroidMass rotation-invariant across tumble angles via CompositeHull.localBbox', () => {
+            const ast = { id: 'nova:130', rarity: 'common' as const };
+            const data = { ...getDefaultAsteroidData(), mass: 40 };
+            const hull = makeBoxHull(28);
+
+            hull.angle = 0;
+            const massAt0 = computeAsteroidMass(ast, data, hull);
+            const bboxWidthAt0 = hull.bbox.maxX - hull.bbox.minX;
+
+            hull.angle = Math.PI / 4;
+            const bboxWidthAt45 = hull.bbox.maxX - hull.bbox.minX;
+            const massAt45 = computeAsteroidMass(ast, data, hull);
+
+            expect(bboxWidthAt45).toBeGreaterThan(bboxWidthAt0 * 1.35);
+            expect(massAt45).toBe(massAt0);
+        });
+
+        it('skips blow-through at zero crack energy and inverts blow-through direction on negative impact', () => {
+            const zeroImpact = { impact: 0, damage: 0, dirX: 1, dirY: 0, fromExplosion: false };
+            const noImpactFrags = computeFragmentKinematics({
+                parentPosition: { x: 0, y: 0 },
+                parentVelocity: { x: 0, y: 0 },
+                count: 4,
+                lastImpact: undefined,
+                applyOffset: true,
+                rng: makeMulberry32(12345),
+            });
+            const zeroEnergyFrags = computeFragmentKinematics({
+                parentPosition: { x: 0, y: 0 },
+                parentVelocity: { x: 0, y: 0 },
+                count: 4,
+                lastImpact: zeroImpact,
+                applyOffset: true,
+                rng: makeMulberry32(12345),
+            });
+            for (let i = 0; i < 4; i++) {
+                expect(zeroEnergyFrags[i]!.velocity.x).toBeCloseTo(noImpactFrags[i]!.velocity.x, 8);
+                expect(zeroEnergyFrags[i]!.velocity.y).toBeCloseTo(noImpactFrags[i]!.velocity.y, 8);
+            }
+
+            const posPullMeanX = (() => {
+                const rng = makeMulberry32(77);
+                let sum = 0;
+                let n = 0;
+                for (let t = 0; t < 20; t++) {
+                    const ores = computeOreKinematics({
+                        parentPosition: { x: 0, y: 0 },
+                        parentVelocity: { x: 0, y: 0 },
+                        count: 4,
+                        lastImpact: { impact: 120, damage: 40, dirX: 1, dirY: 0, fromExplosion: false },
+                        rng,
+                    });
+                    for (const o of ores) { sum += o.velocity.x; n++; }
+                }
+                return sum / n;
+            })();
+            const negPullMeanX = (() => {
+                const rng = makeMulberry32(77);
+                let sum = 0;
+                let n = 0;
+                for (let t = 0; t < 20; t++) {
+                    const ores = computeOreKinematics({
+                        parentPosition: { x: 0, y: 0 },
+                        parentVelocity: { x: 0, y: 0 },
+                        count: 4,
+                        lastImpact: { impact: -120, damage: 40, dirX: 1, dirY: 0, fromExplosion: false },
+                        rng,
+                    });
+                    for (const o of ores) { sum += o.velocity.x; n++; }
+                }
+                return sum / n;
+            })();
+            expect(posPullMeanX).toBeGreaterThan(6);
+            expect(negPullMeanX).toBeLessThan(-6);
+        });
+
+        it('keeps isProjectile target damage at energyFactor=0.5 without asteroidMiner, Arena 1.5x, or seismic_drill on both server and client', async () => {
+            const { world } = await makeCombatAsteroidWorld('ffa_mega');
+            const arenaState = createInitialPlayerState();
+            arenaState.gameMode = 'ffa_mega';
+            const shooter = new Entity('pd-shooter')
+                .addComponent(PlayerStateComponent, arenaState)
+                .addComponent(OutfitsStateComponent, new Map([
+                    ['conquest:seismic_drill', { count: 2 }],
+                ]));
+            world.entities.set('pd-shooter', shooter);
+
+            const makeMissile = (name: string) => new Entity(name)
+                .addComponent(ProjectileComponent, { id: 'nova:missile' })
+                .addComponent(ArmorComponent, new Stat({ current: 100, max: 100, recharge: 0 }));
+
+            const serverMissile = makeMissile('server-missile');
+            const clientMissile = makeMissile('client-missile');
+            world.entities.set('server-missile', serverMissile);
+
+            const rawDamage: WeaponDamage = {
+                shield: 20,
+                armor: 10,
+                ionization: 0,
+                ionizationColor: 0,
+                passThroughShield: 0,
+                knockback: 0,
+            };
+
+            // Expected for projectile target: 10 + 20 * 0.5 = 20 (NOT 23, NOT *1.5, NOT *4, NOT *10!)
+            world.emitNow(DamagedEvent, {
+                damage: rawDamage,
+                damager: 'pd-shooter',
+                asteroidMiner: true,
+            }, ['server-missile']);
+            applyOptimisticClientHitDamage(clientMissile, rawDamage, 1, shooter, true);
+
+            const serverApplied = 100 - serverMissile.components.get(ArmorComponent)!.current;
+            const clientApplied = 100 - clientMissile.components.get(ArmorComponent)!.current;
+            expect(serverApplied).toBeCloseTo(20, 6);
+            expect(clientApplied).toBeCloseTo(20, 6);
+        });
+
+        it('round-trips AsteroidComponent through DeltaMaker and replicates AsteroidRecycleSystem full ArmorComponent to browser even when RealmModeResource is omitted', async () => {
+            // Part A: Direct DeltaMaker.getDelta -> DeltaMaker.applyDelta wire round-trip
+            const wireWorld = new World('delta-wire-test');
+            wireWorld.resources.set(GameDataResource, {
+                ids: Promise.resolve({ Asteroid: [] }),
+                data: { Asteroid: { get: async () => getDefaultAsteroidData() } },
+            } as never);
+            wireWorld.resources.set(PlatformResource, 'node');
+            wireWorld.resources.set(TimeResource, { time: 0, delta_ms: 16, delta_s: 0.016, frame: 0 });
+            wireWorld.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+            await wireWorld.addPlugin(DeltaPlugin);
+            await wireWorld.addPlugin(AsteroidPlugin);
+            const deltaMaker = wireWorld.resources.get(DeltaResource)!;
+
+            const plainSrc = makeAsteroid('nova:128', new Position(0, 0), new Vector(0, 0));
+            const plainDelta = deltaMaker.getDelta(plainSrc)!;
+            const plainDst = new Entity('plain-dst');
+            deltaMaker.applyDelta(plainDst, plainDelta);
+            expect(plainDst.components.get(AsteroidComponent)).toEqual(
+                plainSrc.components.get(AsteroidComponent),
+            );
+            expect(plainDst.components.get(AsteroidComponent)?.commodity).toBeUndefined();
+            expect(plainDst.components.get(AsteroidComponent)?.rarity).toBeUndefined();
+
+            const richSrc = makeAsteroid(
+                'nova:131',
+                new Position(0, 0),
+                new Vector(0, 0),
+                true,
+                true,
+                { commodity: 'Exotic Matter', rarity: 'jackpot', isFragment: true },
+            );
+            const richDelta = deltaMaker.getDelta(richSrc)!;
+            const richDst = new Entity('rich-dst');
+            deltaMaker.applyDelta(richDst, richDelta);
+            expect(richDst.components.get(AsteroidComponent)).toEqual(
+                richSrc.components.get(AsteroidComponent),
+            );
+            expect(richDst.components.get(AsteroidComponent)?.commodity).toBe('Exotic Matter');
+            expect(richDst.components.get(AsteroidComponent)?.rarity).toBe('jackpot');
+            expect(richDst.components.get(AsteroidComponent)?.isFragment).toBeTrue();
+
+            // Part B: Full server -> browser replication on AsteroidRecycleSystem WITHOUT RealmModeResource
+            const serverComm = new MockCommunicator('server');
+            const clientComm = new MockCommunicator('client');
+            const peers = new Map([
+                ['server', serverComm],
+                ['client', clientComm],
+            ]);
+            serverComm.mockPeers = peers;
+            clientComm.mockPeers = peers;
+            serverComm.peers.current.next(new Set(peers.keys()));
+            clientComm.peers.current.next(new Set(peers.keys()));
+
+            const bigRock = {
+                ...getDefaultAsteroidData(),
+                id: 'nova:131',
+                name: 'Metal Huge',
+                strength: 200,
+                mass: 120,
+                prevalence: 25,
+                yield: { commodity: 'metal', quantity: 10 },
+            };
+            const gameData = {
+                ids: Promise.resolve({ Asteroid: [bigRock.id] }),
+                data: {
+                    System: { get: async () => ({ asteroidDensity: 0 }) },
+                    Asteroid: { get: async () => bigRock },
+                },
+            };
+
+            const setupNetWorld = async (name: string, platform: 'node' | 'browser', comm: MockCommunicator) => {
+                const w = new World(name);
+                // Deliberately OMIT RealmModeResource to verify Arena player fallback!
+                w.resources.set(GameDataResource, gameData as never);
+                w.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
+                w.resources.set(PlatformResource, platform);
+                w.resources.set(TimeResource, { time: 1_000, delta_ms: 16, delta_s: 0.016, frame: 0 });
+                w.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+                await w.addPlugin(multiplayer(comm));
+                await w.addPlugin(HealthPlugin);
+                await w.addPlugin(AsteroidPlugin);
+                if (platform === 'node') {
+                    await w.addPlugin(AsteroidSpawnPlugin);
+                }
+                return w;
+            };
+
+            const server = await setupNetWorld('recycle-server', 'node', serverComm);
+            const browser = await setupNetWorld('recycle-browser', 'browser', clientComm);
+
+            // Add a Conquest player so hasConquest=true even without RealmModeResource
+            const pState = createInitialPlayerState();
+            pState.gameMode = 'conquest';
+            const playerEnt = new Entity('pilot')
+                .addComponent(PlayerStateComponent, pState)
+                .addComponent(MultiplayerData, { owner: 'client' })
+                .addComponent(MovementStateComponent, {
+                    position: new Position(0, 0),
+                    velocity: new Vector(0, 0),
+                    rotation: new Angle(0),
+                    accelerating: 0,
+                    turning: 0,
+                    turnBack: false,
+                });
+            server.entities.set('pilot', playerEnt);
+
+            const rock = makeAsteroid(
+                bigRock.id,
+                new Position(500, 0),
+                new Vector(0, 0),
+                false,
+                false,
+                { commodity: 'Refined Metal', rarity: 'industrial' },
+            );
+            rock.components.set(MultiplayerData, { owner: 'server' });
+            server.entities.set('net-rock', rock);
+
+            for (let i = 0; i < 8; i++) {
+                server.step();
+                await Promise.resolve();
+                browser.step();
+                await Promise.resolve();
+            }
+
+            const initialArenaMax = computeAsteroidMaxArmor(
+                bigRock,
+                rock.components.get(AsteroidComponent)!,
+                'conquest',
+            );
+            // Must NOT drop to Story HP (270) even without RealmModeResource!
+            expect(rock.components.get(ArmorComponent)!.max).toBe(initialArenaMax);
+            const browserRock = browser.entities.get('net-rock')!;
+            expect(browserRock).toBeDefined();
+            expect(browserRock.components.get(ArmorComponent)!.max).toBe(initialArenaMax);
+            expect(browserRock.components.get(ArmorComponent)!.current).toBe(initialArenaMax);
+
+            // Client applies local optimistic damage while server armor stays full
+            applyOptimisticClientHitDamage(
+                browserRock,
+                { shield: 0, armor: 120, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+                1,
+            );
+            expect(browserRock.components.get(ArmorComponent)!.current).toBeLessThan(initialArenaMax);
+
+            // Push rock past cull radius moving outward so AsteroidRecycleSystem recycles it
+            const srvMov = rock.components.get(MovementStateComponent)!;
+            srvMov.position = new Position(ASTEROID_CULL_RADIUS + 1_200, 0);
+            srvMov.velocity = new Vector(60, 0);
+
+            for (let i = 0; i < 8; i++) {
+                server.step();
+                await Promise.resolve();
+                browser.step();
+                await Promise.resolve();
+            }
+
+            const recycledAst = rock.components.get(AsteroidComponent)!;
+            const expectedRecycledMax = computeAsteroidMaxArmor(bigRock, recycledAst, 'conquest');
+            expect(rock.components.get(ArmorComponent)!.max).toBe(expectedRecycledMax);
+            expect(rock.components.get(ArmorComponent)!.current).toBe(expectedRecycledMax);
+            // Browser MUST receive full ArmorComponent reset (clearing stale optimistic damage!)
+            expect(browserRock.components.get(AsteroidComponent)?.commodity).toBe(recycledAst.commodity);
+            expect(browserRock.components.get(AsteroidComponent)?.rarity).toBe(recycledAst.rarity);
+            expect(browserRock.components.get(ArmorComponent)!.max).toBe(expectedRecycledMax);
+            expect(browserRock.components.get(ArmorComponent)!.current).toBe(expectedRecycledMax);
+        });
+
+        it('propagates asteroidMiner through BlastCollisionSystem and BeamCollisionSystem, keeps ship knockback uncapped, and preserves lethal LastAsteroidImpact on same-tick post-death hits', async () => {
+            const { world, smallRock } = await makeCombatAsteroidWorld('story');
+            await world.addPlugin(FireWeaponPlugin);
+            await world.addPlugin(BlastPlugin);
+            await world.addPlugin(BeamPlugin);
+
+            // 1) BlastCollisionSystem with BlastAsteroidMinerComponent applies x10 bonus, radial knockback, and fromExplosion=true
+            const blastTarget = makeAsteroid(smallRock.id, new Position(100, 0), new Vector(0, 0));
+            blastTarget.components.set(MultiplayerData, { owner: 'server' });
+            world.entities.set('blast-rock', blastTarget);
+
+            const beamRock = makeAsteroid(smallRock.id, new Position(0, -100), new Vector(0, 0));
+            beamRock.components.set(MultiplayerData, { owner: 'server' });
+            world.entities.set('beam-rock', beamRock);
+
+            // Settle AsteroidDataProvider, AsteroidArmorProvider, and AsteroidMovementPhysicsProvider first
+            await settle(world, 4);
+            blastTarget.components.set(ArmorComponent, new Stat({ current: 1_000, max: 1_000, recharge: 0 }));
+            beamRock.components.set(ArmorComponent, new Stat({ current: 1_000, max: 1_000, recharge: 0 }));
+
+            const blastEntity = new Entity('mining-blast')
+                .addComponent(BlastDamageComponent, {
+                    shield: 20,
+                    armor: 10,
+                    ionization: 0,
+                    ionizationColor: 0,
+                    passThroughShield: 0,
+                    knockback: 32767,
+                })
+                .addComponent(BlastAsteroidMinerComponent, true)
+                .addComponent(MovementStateComponent, {
+                    position: new Position(50, 0),
+                    velocity: new Vector(0, 0),
+                    rotation: new Angle(0),
+                    accelerating: 0,
+                    turning: 0,
+                    turnBack: false,
+                });
+            world.entities.set('mining-blast', blastEntity);
+
+            world.emitNow(CollisionEvent, { other: 'blast-rock', initiator: true }, ['mining-blast']);
+            // Story x10 mining bonus: (10 + 20 * 0.65) * 10 = 230
+            expect(1_000 - blastTarget.components.get(ArmorComponent)!.current).toBeCloseTo(230, 6);
+            // Radial blast knockback along +X clamped to 26 u/s for rock
+            expect(blastTarget.components.get(MovementStateComponent)!.velocity.x).toBeCloseTo(26, 6);
+            expect(blastTarget.components.get(LastAsteroidImpactComponent)?.fromExplosion).toBeTrue();
+            expect(blastTarget.components.get(LastAsteroidImpactComponent)?.dirX).toBeCloseTo(1, 6);
+
+            // 2) BeamCollisionSystem with asteroidMiner applies x10 bonus on both server & browser and rotation knockback on asteroid
+            const beamData = {
+                ...getDefaultBeamWeaponData(),
+                id: 'nova:mining-beam',
+                shotDuration: 1_000,
+                asteroidMiner: true,
+                damage: {
+                    shield: 20,
+                    armor: 10,
+                    ionization: 0,
+                    ionizationColor: 0,
+                    passThroughShield: 0,
+                    knockback: 120,
+                },
+            };
+
+            const time = world.resources.get(TimeResource)!;
+            time.time = 20_000;
+            time.delta_ms = 50; // scale = 50 * 30 / 1000 = 1.5
+            const beamUuid = loggedShotEntityId('beam-shooter', 1);
+            const beamEntity = new Entity('mining-beam')
+                .addComponent(BeamDataComponent, beamData)
+                .addComponent(BeamStateComponent, { inaccuracy: 0, length: 200 })
+                .addComponent(CreateTime, 20_000)
+                .addComponent(MovementStateComponent, {
+                    position: new Position(0, 0),
+                    velocity: new Vector(0, 0),
+                    rotation: new Angle(0), // pointing -Y
+                    accelerating: 0,
+                    turning: 0,
+                    turnBack: false,
+                });
+            world.entities.set(beamUuid, beamEntity);
+
+            world.emitNow(CollisionEvent, { other: 'beam-rock', initiator: true }, [beamUuid]);
+            // Server: scale=1.5 * (10 + 20*0.65)*10 = 1.5 * 230 = 345
+            const serverBeamDmg = 1_000 - beamRock.components.get(ArmorComponent)!.current;
+            expect(serverBeamDmg).toBeCloseTo(345, 6);
+            // Beam rotation knockback along -Y (angle 0)
+            expect(beamRock.components.get(MovementStateComponent)!.velocity.y).toBeLessThan(-1);
+            expect(beamRock.components.get(MovementStateComponent)!.velocity.x).toBeCloseTo(0, 6);
+
+            // Browser BeamCollisionSystem optimistic damage matches server 100%
+            const browserWorld = new World('beam-browser-test');
+            browserWorld.resources.set(PlatformResource, 'browser');
+            browserWorld.resources.set(TimeResource, { time: 20_000, delta_ms: 50, delta_s: 0.05, frame: 0 });
+            browserWorld.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+            browserWorld.resources.set(GameDataResource, world.resources.get(GameDataResource)!);
+            await browserWorld.addPlugin(DeltaPlugin);
+            await browserWorld.addPlugin(FireWeaponPlugin);
+            await browserWorld.addPlugin(BeamPlugin);
+
+            const browserRock = makeAsteroid(smallRock.id, new Position(0, -100), new Vector(0, 0));
+            browserRock.components.set(MultiplayerData, { owner: 'server' });
+            browserRock.components.set(ArmorComponent, new Stat({ current: 1_000, max: 1_000, recharge: 0 }));
+            browserWorld.entities.set('beam-rock', browserRock);
+            browserWorld.entities.set(beamUuid, beamEntity);
+
+            browserWorld.emitNow(CollisionEvent, { other: 'beam-rock', initiator: true }, [beamUuid]);
+            const clientBeamDmg = 1_000 - browserRock.components.get(ArmorComponent)!.current;
+            expect(clientBeamDmg).toBeCloseTo(serverBeamDmg, 6);
+
+            // 3) Ship knockback stays uncapped (NOT clamped to 26 u/s!)
+            const ship = new Entity('test-ship')
+                .addComponent(ShipComponent, { id: 'nova:128' })
+                .addComponent(ShipPhysicsComponent, { ...getDefaultShipData().physics, mass: 100 })
+                .addComponent(MovementPhysicsComponent, {
+                    acceleration: 0,
+                    maxVelocity: 500,
+                    turnRate: 0,
+                    movementType: MovementType.INERTIAL,
+                })
+                .addComponent(MovementStateComponent, {
+                    position: new Position(0, 0),
+                    velocity: new Vector(0, 0),
+                    rotation: new Angle(0),
+                    accelerating: 0,
+                    turning: 0,
+                    turnBack: false,
+                })
+                .addComponent(ArmorComponent, new Stat({ current: 500, max: 500, recharge: 0 }));
+            world.entities.set('test-ship', ship);
+
+            const heavyShot = new Entity('heavy-ship-shot')
+                .addComponent(ProjectileComponent, { id: 'nova:heavy' })
+                .addComponent(MovementStateComponent, {
+                    position: new Position(0, 0),
+                    velocity: new Vector(800, 0),
+                    rotation: new Angle(Math.PI / 2),
+                    accelerating: 0,
+                    turning: 0,
+                    turnBack: false,
+                });
+            world.entities.set('heavy-ship-shot', heavyShot);
+
+            world.emitNow(DamagedEvent, {
+                damage: { shield: 0, armor: 10, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 2_000 },
+                damager: 'heavy-ship-shot',
+            }, ['test-ship']);
+            // 2000 / 100 * 5 = 100 u/s (uncapped!)
+            expect(ship.components.get(MovementStateComponent)!.velocity.x).toBeCloseTo(100, 6);
+
+            // 4) Lethal hit followed by post-death same-tick hit preserves lethal LastAsteroidImpactComponent
+            const dyingRock = makeAsteroid(smallRock.id, new Position(300, 0), new Vector(0, 0));
+            dyingRock.components.set(MultiplayerData, { owner: 'server' });
+            dyingRock.components.set(ArmorComponent, new Stat({ current: 50, max: 50, recharge: 0 }));
+            world.entities.set('dying-rock', dyingRock);
+
+            const strayShot = new Entity('stray-shot')
+                .addComponent(ProjectileComponent, { id: 'nova:stray' })
+                .addComponent(MovementStateComponent, {
+                    position: new Position(310, 0),
+                    velocity: new Vector(-500, 0),
+                    rotation: new Angle(-Math.PI / 2),
+                    accelerating: 0,
+                    turning: 0,
+                    turnBack: false,
+                });
+            world.entities.set('stray-shot', strayShot);
+
+            // Lethal hit 1 (+X, impact 120, armor 200) drops armor to 0
+            world.emitNow(DamagedEvent, {
+                damage: { shield: 0, armor: 200, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 120 },
+                damager: 'heavy-ship-shot',
+            }, ['dying-rock']);
+            expect(dyingRock.components.get(ArmorComponent)!.current).toBe(0);
+
+            // Same-tick stray hit 2 (-X, impact 10, armor 5) MUST NOT overwrite lethal impact!
+            world.emitNow(DamagedEvent, {
+                damage: { shield: 0, armor: 5, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 10 },
+                damager: 'stray-shot',
+            }, ['dying-rock']);
+
+            const recorded = dyingRock.components.get(LastAsteroidImpactComponent);
+            expect(recorded?.impact).toBe(120);
+            expect(recorded?.dirX).toBeCloseTo(1, 6);
+            expect(recorded?.damage).toBeGreaterThanOrEqual(200);
+        });
+
+        it('filters prevalence=0 roid types out of MegaSystemGravityAndSwarmSystem slingshot clusters when positive-prevalence types exist', async () => {
+            const world = new World('swarm-prevalence-test');
+            const zeroPrev = {
+                ...getDefaultAsteroidData(),
+                id: 'nova:140',
+                name: 'Fragment Only',
+                prevalence: 0,
+                strength: 500,
+                mass: 300,
+                yield: { commodity: 'metal', quantity: 5 },
+            };
+            const positivePrev = {
+                ...getDefaultAsteroidData(),
+                id: 'nova:141',
+                name: 'Belt Rock',
+                prevalence: 25,
+                strength: 120,
+                mass: 80,
+                yield: { commodity: 'metal', quantity: 5 },
+            };
+            const map = new Map([
+                [zeroPrev.id, zeroPrev],
+                [positivePrev.id, positivePrev],
+            ]);
+            world.resources.set(GameDataResource, {
+                ids: Promise.resolve({ Asteroid: [...map.keys()] }),
+                data: {
+                    Asteroid: { get: async (id: string) => map.get(id)! },
+                    Ship: { get: async () => getDefaultShipData(), getCached: () => undefined },
+                    Outfit: { get: async () => undefined },
+                    Weapon: { get: async () => undefined },
+                },
+            } as never);
+            world.resources.set(PlatformResource, 'node');
+            world.resources.set(RealmModeResource, 'ffa_mega');
+            const time = { time: 1_000, delta_ms: 16, delta_s: 0.016, frame: 0 };
+            world.resources.set(TimeResource, time);
+            world.resources.set(EntityBudgetResource, createEntityBudget('modern'));
+            await world.addPlugin(DeltaPlugin);
+            await world.addPlugin(MegaSystemPlugin);
+
+            // Step 1 schedules nextSlingshotSwarmAt (+50s) and triggers async asteroid spec preload
+            world.step();
+            await new Promise(resolve => setTimeout(resolve, 10));
+
+            // Advance past first swarm trigger
+            time.time += 55_000;
+            world.step();
+
+            const spawnedAsteroids = [...world.entities.values()]
+                .map(e => e.components.get(AsteroidComponent))
+                .filter((a): a is NonNullable<typeof a> => a !== undefined);
+            expect(spawnedAsteroids.length).toBeGreaterThanOrEqual(2);
+            expect(spawnedAsteroids.every(a => a.id === positivePrev.id)).toBeTrue();
         });
     });
 });

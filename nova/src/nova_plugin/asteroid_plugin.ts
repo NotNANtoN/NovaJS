@@ -488,6 +488,10 @@ const AsteroidVulnerabilityProvider = Provide({
     factory: () => ({ vulnerableTo: new Set(['normal']) }),
 });
 
+const AsteroidArenaPlayersQuery = new Query([
+    PlayerStateComponent,
+] as const, 'AsteroidArenaPlayers');
+
 const AsteroidArmorProvider = Provide({
     name: 'AsteroidArmorProvider',
     provided: ArmorComponent,
@@ -499,16 +503,26 @@ const AsteroidArmorProvider = Provide({
         Optional(ArmorComponent),
         Optional(RealmModeResource),
         Optional(PlatformResource),
+        AsteroidArenaPlayersQuery,
     ] as const,
-    factory: (asteroid, data, armor, realmMode, platform) => {
+    factory: (asteroid, data, armor, realmMode, platform, arenaPlayers) => {
         if (platform === 'browser' && armor && armor.max > 0) {
             return armor;
         }
-        const maxArmor = computeAsteroidMaxArmor(data, asteroid, realmMode);
+        const inArena = isArenaRealmMode(realmMode)
+            || asteroid.rarity !== undefined
+            || Boolean(asteroid.isComet)
+            || Boolean(asteroid.isSwarm)
+            || arenaPlayers.some(([pState]) => isArenaMode(pState));
+        const effectiveRealmMode = realmMode ?? (inArena ? 'conquest' : undefined);
+        const maxArmor = computeAsteroidMaxArmor(data, asteroid, effectiveRealmMode);
         if (armor) {
             const nextCurrent = Math.max(0, Math.min(maxArmor, armor.current));
-            armor.max = maxArmor;
-            armor.current = nextCurrent;
+            if (armor.max !== maxArmor || armor.current !== nextCurrent) {
+                armor.max = maxArmor;
+                armor.current = nextCurrent;
+                armor.lastSent = 0;
+            }
             return armor;
         }
         return new Stat({

@@ -616,7 +616,11 @@ const DamageSystem = new System({
                 armorScale = scale * overflowFraction;
             }
         }
-        if (platform === 'node' && entity.components.has(AsteroidComponent)) {
+        if (
+            platform === 'node'
+            && entity.components.has(AsteroidComponent)
+            && (!armor || armor.current > 0)
+        ) {
             const damagerEnt = damager ? entities.get(damager) : undefined;
             const targetMov = entity.components.get(MovementStateComponent);
             const damagerMov = damagerEnt?.components.get(MovementStateComponent);

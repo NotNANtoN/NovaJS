@@ -445,12 +445,13 @@ export const MegaSystemGravityAndSwarmSystem = new System({
             void gameData.ids.then(async ids => {
                 const rawIds = ids.Asteroid ?? [];
                 const asteroidTable = gameData.data.Asteroid;
-                const specs = await Promise.all(rawIds.map(async id => {
+                const rawSpecs = await Promise.all(rawIds.map(async id => {
                     try {
                         const data = asteroidTable ? await asteroidTable.get(id) : undefined;
                         if (data) {
                             return {
                                 id,
+                                prevalence: data.prevalence,
                                 strength: data.strength,
                                 mass: data.mass,
                                 yieldCommodity: data.yield.commodity,
@@ -459,8 +460,10 @@ export const MegaSystemGravityAndSwarmSystem = new System({
                     } catch {
                         // Fall back to default spec when missing in mock data.
                     }
-                    return { id, strength: 100, mass: 100, yieldCommodity: undefined };
+                    return { id, prevalence: 1, strength: 100, mass: 100, yieldCommodity: undefined };
                 }));
+                const positiveSpecs = rawSpecs.filter(s => s.prevalence > 0);
+                const specs = positiveSpecs.length > 0 ? positiveSpecs : rawSpecs;
                 runtime.cachedAsteroidSpecs = specs;
                 runtime.cachedCometSpecs = selectTopHalfCometTypes(specs);
             }).catch(() => {

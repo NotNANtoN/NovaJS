@@ -64,6 +64,12 @@ export interface AsteroidPhysicsInput {
 }
 
 export interface BBoxHullLike {
+    readonly localBbox?: {
+        readonly minX: number;
+        readonly minY: number;
+        readonly maxX: number;
+        readonly maxY: number;
+    };
     readonly bbox: {
         readonly minX: number;
         readonly minY: number;
@@ -194,9 +200,9 @@ export function resolveAsteroidRadius(
     hull?: BBoxHullLike,
 ): number {
     if (hull) {
-        const { minX, minY, maxX, maxY } = hull.bbox;
-        const halfW = (maxX - minX) * 0.5;
-        const halfH = (maxY - minY) * 0.5;
+        const box = hull.localBbox ?? hull.bbox;
+        const halfW = (box.maxX - box.minX) * 0.5;
+        const halfH = (box.maxY - box.minY) * 0.5;
         if (
             Number.isFinite(halfW)
             && Number.isFinite(halfH)
@@ -359,15 +365,16 @@ function computeShatterKinematics(
 
     let blowX = 0;
     let blowY = 0;
-    if (options.lastImpact) {
+    if (options.lastImpact && energy > 0) {
         const dx = options.lastImpact.dirX;
         const dy = options.lastImpact.dirY;
         const dirLenSq = dx * dx + dy * dy;
         if (Number.isFinite(dirLenSq) && dirLenSq > 1e-6) {
             const invLen = 1 / Math.sqrt(dirLenSq);
+            const sign = options.lastImpact.impact < 0 ? -1 : 1;
             const blowMag = (3 + 9 * energy) * (options.isComet ? 0.45 : 1.0);
-            blowX = dx * invLen * blowMag;
-            blowY = dy * invLen * blowMag;
+            blowX = dx * invLen * sign * blowMag;
+            blowY = dy * invLen * sign * blowMag;
         }
     }
 
