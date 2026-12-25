@@ -356,4 +356,64 @@ describe('Binary packet codec (v2 session-aliased)', () => {
 
         client.disconnect();
     });
+
+    it('rejects crafted oversized varuint counts without OOM and never mutates rxStrings on malformed frames', () => {
+        const rx = new BinaryPacketSession();
+        rx.rxStrings.push('existing-room', 'existing-entity');
+
+        // 1. Huge newCount varuint (0x0fffffff) with only 2 trailing bytes -> bounded rejection, rxStrings untouched.
+        const hugeNewCount = new Uint8Array([
+            BINARY_PACKET_MAGIC,
+            BINARY_PACKET_VERSION_SESSION,
+            0x00, // no reset
+            0xff, 0xff, 0xff, 0x7f, // varuint = 268,435,455
+            0x00, 0x00,
+        ]);
+        expect(decodeFastBinaryPacket(hugeNewCount, rx)).toBeUndefined();
+        expect(rx.rxStrings).toEqual(['existing-room', 'existing-entity']);
+
+        // 2. Truncated packet with SESSION_FLAG_RESET + 1 valid new string -> must NOT clear or append rxStrings!
+        const resetThenTruncated = new Uint8Array([
+            BINARY_PACKET_MAGIC,
+            BINARY_PACKET_VERSION_SESSION,
+            0x01, // SESSION_FLAG_RESET
+            0x01, // newCount = 1
+            0x03, 0x66, 0x6f, 0x6f, // "foo"
+            // Missing flags1 / body -> truncated!
+        ]);
+        expect(decodeFastBinaryPacket(resetThenTruncated, rx)).toBeUndefined();
+        expect(rx.rxStrings).toEqual(['existing-room', 'existing-entity']);
+
+        // 3. Huge delta count varuint inside a frame with valid header -> bounded rejection without allocating huge array.
+        const hugeDeltaCount = new Uint8Array([
+            BINARY_PACKET_MAGIC,
+            BINARY_PACKET_VERSION_SESSION,
+            0x00, // no reset
+            0x00, // 0 new strings
+            0x80, // flags1 = FLAG_HAS_SECTION_2
+            0x02, // flags2 = FLAG2_HAS_DELTAS
+            0x00, // room ref 0 ("existing-room")
+            0xff, 0xff, 0xff, 0x7f, // delta count = 268,435,455
+        ]);
+        expect(decodeFastBinaryPacket(hugeDeltaCount, rx)).toBeUndefined();
+        expect(rx.rxStrings).toEqual(['existing-room', 'existing-entity']);
+
+        // 4. Enforces MAX_SESSION_ALIASES on RX when base + newCount exceeds limit.
+        const fullRx = new BinaryPacketSession();
+        for (let i = 0; i < 60_000; i++) {
+            fullRx.rxStrings.push(`s${i}`);
+        }
+        const overflowFrame = new Uint8Array([
+            BINARY_PACKET_MAGIC,
+            BINARY_PACKET_VERSION_SESSION,
+            0x00, // no reset
+            0x01, // +1 string pushes rxStrings to 60,001 > MAX_SESSION_ALIASES
+            0x01, 0x78, // "x"
+            0x08, // flags1 = FLAG_HAS_SENT_AT
+            0x00, // room ref 0
+            0, 0, 0, 0, 0, 0, 0, 0, // sentAt f64
+        ]);
+        expect(decodeFastBinaryPacket(overflowFrame, fullRx)).toBeUndefined();
+        expect(fullRx.rxStrings.length).toBe(60_000);
+    });
 });

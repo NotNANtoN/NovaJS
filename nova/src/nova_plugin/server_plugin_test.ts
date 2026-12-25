@@ -14,6 +14,7 @@ import { World } from 'nova_ecs/world';
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import { MultiRoom } from '../communication/multi_room_communicator';
 import {
+    captureAndFlushDisconnectedPeer,
     ManageClientsSystem,
     InitializeCombatResourcesSystem,
     PersistPlayerStateSystem,
@@ -629,5 +630,75 @@ describe('server player bootstrap', () => {
         expect(tokenSeenBySystemRoomLeave).toBe('pilot-multiroom-secret');
         expect(leaveOrder).toEqual(['system-leave', 'unbind']);
         expect(store.getTokenForPeer('client')).toBeUndefined();
+    });
+
+    it('captures and flushes disconnected peer state immediately via captureAndFlushDisconnectedPeer without waiting for world.step()', async () => {
+        const { entity, store, world } = setup(true);
+        world.step();
+        entity.components.get(PlayerStateComponent)!.credits = 88_888;
+
+        captureAndFlushDisconnectedPeer(world, 'peer');
+        await Promise.resolve();
+
+        expect(store.saves.at(-1)?.state.credits).toBe(88_888);
+        expect(store.flushes).toBe(1);
+        expect(world.entities.has('player')).toBeFalse();
+
+        // Calling again (e.g. from deferred ManageClientsSystem) is a safe idempotent no-op.
+        captureAndFlushDisconnectedPeer(world, 'peer');
+        expect(store.flushes).toBe(1);
+    });
+
+    it('cleans up room subscriptions and MultiRoom membership when an empty non-Arena room closes and cleanly re-attaches on re-join', async () => {
+        const { getDefaultSystemData } = await import('novadatainterface/SystemData');
+        const peers = new Map<string, MockCommunicator>();
+        const server = new MockCommunicator('server', peers) as
+            MockCommunicator & {
+                getPlayerToken(peer: string): string | undefined;
+            };
+        server.getPlayerToken = () => 'pilot-room-lifecycle';
+        const client = new MockCommunicator('client', peers);
+        peers.set('server', server);
+        peers.set('client', client);
+
+        const gameData = new MockGameData();
+        gameData.data.System.map.set('nova:130', { ...getDefaultSystemData(), id: 'nova:130', planets: [] });
+        const store = {
+            ready: Promise.resolve(),
+            bindPeer: () => {},
+            unbindPeer: () => {},
+            getTokenForPeer: () => 'pilot-room-lifecycle',
+            get: async () => undefined,
+            getSnapshots: async () => [],
+            flush: async () => {},
+        };
+
+        const multiRoom = new MultiRoom(server);
+        const mainRoom = multiRoom.join('main room');
+        const mainWorld = new World('room-lifecycle-test');
+        mainWorld.resources.set(GameDataResource, gameData);
+        mainWorld.resources.set(MultiRoomResource, multiRoom);
+        mainWorld.resources.set(PlayerStoreResource, store as any);
+        await mainWorld.addPlugin(multiplayer(mainRoom));
+        await mainWorld.addPlugin(ServerPlugin);
+
+        server.peers.current.next(new Set(['server', 'client']));
+        const clientMultiRoom = new MultiRoom(client);
+        clientMultiRoom.join('story:nova:130');
+        await new Promise(resolve => setTimeout(resolve, 30));
+        expect(mainWorld.entities.has('story:nova:130')).toBeTrue();
+
+        // Client leaves -> room closes AND detaches from MultiRoom.
+        clientMultiRoom.leave('story:nova:130');
+        await new Promise(resolve => setTimeout(resolve, 30));
+        expect(mainWorld.entities.has('story:nova:130')).toBeFalse();
+        expect((multiRoom as any).roomMap.has('story:nova:130')).toBeFalse();
+
+        // Client re-joins -> room re-attaches and spawns cleanly!
+        clientMultiRoom.join('story:nova:130');
+        await new Promise(resolve => setTimeout(resolve, 30));
+        expect(mainWorld.entities.has('story:nova:130')).toBeTrue();
+
+        await mainWorld.removeAllPlugins();
     });
 });

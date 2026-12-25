@@ -45,7 +45,7 @@ import {
     normalizeRealmMode,
     RealmModeResource,
 } from '../nova_plugin/realm';
-import { ArenaRealmHandlesResource } from '../nova_plugin/server_plugin';
+import { ArenaRealmHandlesResource, syncFlightRecordRevision } from '../nova_plugin/server_plugin';
 import { ShipComponent, ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import {
@@ -53,7 +53,8 @@ import {
     recordPilotStellarRegeneration,
 } from '../nova_plugin/stellar_damage_plugin';
 import { SystemComponent } from '../nova_plugin/nova_plugin';
-import { getServerLogs } from './server_log_buffer';
+import { extractClientIp } from './http_limiter';
+import { getServerLogs, redactPilotToken } from './server_log_buffer';
 
 /** Environment variable that enables the debug menu. Unset means disabled. */
 export const DEBUG_TOKEN_ENV = 'NOVA_DEBUG_TOKEN';
@@ -315,7 +316,7 @@ export function arenaAdminForWorld(
                     authority.clearPendingHealthProjection();
                     authority.receipts.clear();
                     if (storeRevision !== undefined) {
-                        authority.storeRevision = storeRevision;
+                        syncFlightRecordRevision(authority, storeRevision);
                     }
                     authority.shield = starterHull.physics.shield;
                     authority.armor = starterHull.physics.armor;
@@ -656,10 +657,6 @@ export interface DebugRouteOptions {
     failureWindowMs?: number;
 }
 
-function clientKey(req: express.Request): string {
-    return req.ip || req.socket.remoteAddress || 'unknown';
-}
-
 /**
  * Mounts `/debug/*`. Must run after express.json() and before the index.html
  * catch-all, which would otherwise answer every unknown path with 200.
@@ -678,7 +675,7 @@ export function setupDebugRoutes(app: Express, gameData: GameDataInterface,
     const failures = new Map<string, { count: number; resetAt: number }>();
 
     const authorized = (req: express.Request, res: express.Response, provided: unknown): boolean => {
-        const key = clientKey(req);
+        const key = extractClientIp(req);
         const now = Date.now();
         const entry = failures.get(key);
         if (entry && entry.resetAt <= now) failures.delete(key);
@@ -731,10 +728,10 @@ export function setupDebugRoutes(app: Express, gameData: GameDataInterface,
             return;
         }
         const { action, ...details } = request;
-        const pilotTag = playerToken ? `[pilot:${playerToken.slice(0, 8)}]` : '[admin]';
+        const pilotTag = playerToken ? `[${redactPilotToken(playerToken)}]` : '[admin]';
         try {
             const result = await actions.run(playerToken, request);
-            log(`[DEBUG] ${pilotTag} ${action} ${JSON.stringify(details)} ok (from ${clientKey(req)})`);
+            log(`[DEBUG] ${pilotTag} ${action} ${JSON.stringify(details)} ok (from ${extractClientIp(req)})`);
             res.json(result);
         } catch (error) {
             const status = error instanceof DebugActionError ? error.status : 500;

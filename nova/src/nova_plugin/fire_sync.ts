@@ -92,12 +92,55 @@ export function getFireIntentDelta(
     previous: FireIntent | undefined,
     current: FireIntent,
 ): FireIntentDelta | undefined {
-    if (!previous || !previous.shots || previous.shots.length === 0) {
-        return current.shots && current.shots.length > 0 ? { shots: [...current.shots] } : undefined;
+    const currShots = current.shots;
+    if (!currShots || currShots.length === 0) {
+        return undefined;
     }
-    const highestPrevSeq = Math.max(0, ...previous.shots.map(s => s.seq));
-    const newShots = current.shots.filter(s => s.seq > highestPrevSeq);
-    return newShots.length > 0 ? { shots: newShots } : undefined;
+    const prevShots = previous?.shots;
+    if (!prevShots || prevShots.length === 0) {
+        return { shots: [...currShots] };
+    }
+    let highestPrevSeq = 0;
+    for (let i = 0; i < prevShots.length; i++) {
+        if (prevShots[i].seq > highestPrevSeq) {
+            highestPrevSeq = prevShots[i].seq;
+        }
+    }
+    let newShots: FireIntentShot[] | undefined;
+    for (let i = 0; i < currShots.length; i++) {
+        if (currShots[i].seq > highestPrevSeq) {
+            (newShots ??= []).push(currShots[i]);
+        }
+    }
+    return newShots ? { shots: newShots } : undefined;
+}
+
+export function isFireIntentSnapshotDirty(
+    previous: FireIntent | undefined,
+    current: FireIntent,
+): boolean {
+    const currShots = current.shots;
+    if (!currShots || currShots.length === 0) return false;
+    const prevShots = previous?.shots;
+    if (!prevShots || prevShots.length === 0) return true;
+    const prevLast = prevShots[prevShots.length - 1];
+    const currLast = currShots[currShots.length - 1];
+    if (currLast.seq > prevLast.seq) return true;
+    if (prevShots.length === currShots.length && prevLast === currLast && prevShots[0] === currShots[0]) {
+        return false;
+    }
+    let highestPrevSeq = 0;
+    for (let i = 0; i < prevShots.length; i++) {
+        if (prevShots[i].seq > highestPrevSeq) {
+            highestPrevSeq = prevShots[i].seq;
+        }
+    }
+    for (let i = 0; i < currShots.length; i++) {
+        if (currShots[i].seq > highestPrevSeq) {
+            return true;
+        }
+    }
+    return false;
 }
 
 export function applyFireIntentDelta(
@@ -127,24 +170,109 @@ export function getFireLogDelta(
     previous: FireLog | undefined,
     current: FireLog,
 ): FireLogDelta | undefined {
-    const prevShots = previous?.shots ?? [];
-    const prevRejected = previous?.rejectedSeqs ?? [];
-    const highestPrevSeq = prevShots.length > 0
-        ? Math.max(0, ...prevShots.map(fireLogSequence))
-        : 0;
-    const highestPrevRejected = prevRejected.length > 0
-        ? Math.max(0, ...prevRejected)
-        : 0;
-    const newShots = (current.shots ?? []).filter(s => fireLogSequence(s) > highestPrevSeq);
-    const newRejected = (current.rejectedSeqs ?? []).filter(seq => seq > highestPrevRejected);
-    if (newShots.length === 0 && newRejected.length === 0) {
+    const prevShots = previous?.shots;
+    const currShots = current.shots;
+    let highestPrevSeq = 0;
+    if (prevShots) {
+        for (let i = 0; i < prevShots.length; i++) {
+            const seq = fireLogSequence(prevShots[i]);
+            if (seq > highestPrevSeq) {
+                highestPrevSeq = seq;
+            }
+        }
+    }
+    let newShots: FireLogShot[] | undefined;
+    if (currShots) {
+        for (let i = 0; i < currShots.length; i++) {
+            if (fireLogSequence(currShots[i]) > highestPrevSeq) {
+                (newShots ??= []).push(currShots[i]);
+            }
+        }
+    }
+
+    const prevRejected = previous?.rejectedSeqs;
+    const currRejected = current.rejectedSeqs;
+    let newRejected: number[] | undefined;
+    if (currRejected && currRejected.length > 0) {
+        if (!prevRejected || prevRejected.length === 0) {
+            newRejected = [...currRejected];
+        } else {
+            const prevSet = prevRejected.length > 8 ? new Set(prevRejected) : undefined;
+            for (let i = 0; i < currRejected.length; i++) {
+                const seq = currRejected[i];
+                const seen = prevSet ? prevSet.has(seq) : prevRejected.includes(seq);
+                if (!seen) {
+                    (newRejected ??= []).push(seq);
+                }
+            }
+        }
+    }
+
+    if (!newShots && !newRejected) {
         return undefined;
     }
-    const delta: FireLogDelta = { shots: newShots };
-    if (newRejected.length > 0) {
+    const delta: FireLogDelta = { shots: newShots ?? [] };
+    if (newRejected) {
         delta.rejectedSeqs = newRejected;
     }
     return delta;
+}
+
+export function isFireLogSnapshotDirty(
+    previous: FireLog | undefined,
+    current: FireLog,
+): boolean {
+    const currShots = current.shots;
+    if (currShots && currShots.length > 0) {
+        const prevShots = previous?.shots;
+        if (!prevShots || prevShots.length === 0) return true;
+        const prevLast = prevShots[prevShots.length - 1];
+        const currLast = currShots[currShots.length - 1];
+        if (fireLogSequence(currLast) > fireLogSequence(prevLast)) return true;
+        if (
+            prevShots.length !== currShots.length
+            || prevLast !== currLast
+            || prevShots[0] !== currShots[0]
+        ) {
+            let highestPrevSeq = 0;
+            for (let i = 0; i < prevShots.length; i++) {
+                const seq = fireLogSequence(prevShots[i]);
+                if (seq > highestPrevSeq) highestPrevSeq = seq;
+            }
+            for (let i = 0; i < currShots.length; i++) {
+                if (fireLogSequence(currShots[i]) > highestPrevSeq) return true;
+            }
+        }
+    }
+
+    const currRejected = current.rejectedSeqs;
+    if (currRejected && currRejected.length > 0) {
+        const prevRejected = previous?.rejectedSeqs;
+        if (!prevRejected || prevRejected.length === 0) return true;
+        if (currRejected.length !== prevRejected.length) {
+            for (let i = 0; i < currRejected.length; i++) {
+                if (!prevRejected.includes(currRejected[i])) return true;
+            }
+            return false;
+        }
+        // Buffers are sorted ascending by recordRejectedShot / applyFireLogDelta;
+        // O(1) endpoint check catches unchanged buffers without scanning.
+        if (
+            currRejected[0] === prevRejected[0]
+            && currRejected[currRejected.length - 1] === prevRejected[prevRejected.length - 1]
+        ) {
+            for (let i = 1; i < currRejected.length - 1; i++) {
+                if (currRejected[i] !== prevRejected[i]) {
+                    if (!prevRejected.includes(currRejected[i])) return true;
+                }
+            }
+            return false;
+        }
+        for (let i = 0; i < currRejected.length; i++) {
+            if (!prevRejected.includes(currRejected[i])) return true;
+        }
+    }
+    return false;
 }
 
 export function applyFireLogDelta(
@@ -242,11 +370,54 @@ export function getShotImpactDelta(
     previous: ShotImpactLog | undefined,
     current: ShotImpactLog,
 ): ShotImpactLog | undefined {
-    const highest = Math.max(0,
-        ...(previous?.impacts ?? []).map(impact => impact.impactSeq));
-    const impacts = current.impacts.filter(
-        impact => impact.impactSeq > highest);
-    return impacts.length > 0 ? { impacts } : undefined;
+    const currImpacts = current.impacts;
+    if (!currImpacts || currImpacts.length === 0) {
+        return undefined;
+    }
+    const prevImpacts = previous?.impacts;
+    let highest = 0;
+    if (prevImpacts) {
+        for (let i = 0; i < prevImpacts.length; i++) {
+            if (prevImpacts[i].impactSeq > highest) {
+                highest = prevImpacts[i].impactSeq;
+            }
+        }
+    }
+    let impacts: ShotImpact[] | undefined;
+    for (let i = 0; i < currImpacts.length; i++) {
+        if (currImpacts[i].impactSeq > highest) {
+            (impacts ??= []).push(currImpacts[i]);
+        }
+    }
+    return impacts ? { impacts } : undefined;
+}
+
+export function isShotImpactSnapshotDirty(
+    previous: ShotImpactLog | undefined,
+    current: ShotImpactLog,
+): boolean {
+    const currImpacts = current.impacts;
+    if (!currImpacts || currImpacts.length === 0) return false;
+    const prevImpacts = previous?.impacts;
+    if (!prevImpacts || prevImpacts.length === 0) return true;
+    const prevLast = prevImpacts[prevImpacts.length - 1];
+    const currLast = currImpacts[currImpacts.length - 1];
+    if (currLast.impactSeq > prevLast.impactSeq) return true;
+    if (
+        prevImpacts.length === currImpacts.length
+        && prevLast === currLast
+        && prevImpacts[0] === currImpacts[0]
+    ) {
+        return false;
+    }
+    let highest = 0;
+    for (let i = 0; i < prevImpacts.length; i++) {
+        if (prevImpacts[i].impactSeq > highest) highest = prevImpacts[i].impactSeq;
+    }
+    for (let i = 0; i < currImpacts.length; i++) {
+        if (currImpacts[i].impactSeq > highest) return true;
+    }
+    return false;
 }
 
 export function applyShotImpactDelta(
@@ -567,7 +738,7 @@ export const FireSyncPlugin: Plugin = {
             componentType: ShotImpactLog,
             deltaType: ShotImpactLog,
             snapshotValue: log => ({ impacts: [...(log.impacts ?? [])] }),
-            isSnapshotDirty: (prev, curr) => getShotImpactDelta(prev, curr) !== undefined,
+            isSnapshotDirty: isShotImpactSnapshotDirty,
             getDelta: getShotImpactDelta,
             applyDelta: applyShotImpactDelta,
         });
@@ -575,7 +746,7 @@ export const FireSyncPlugin: Plugin = {
             componentType: FireIntent,
             deltaType: FireIntentDelta,
             snapshotValue: intent => ({ shots: [...(intent.shots ?? [])] }),
-            isSnapshotDirty: (prev, curr) => getFireIntentDelta(prev, curr) !== undefined,
+            isSnapshotDirty: isFireIntentSnapshotDirty,
             getDelta: getFireIntentDelta,
             applyDelta: applyFireIntentDelta,
         });
@@ -586,7 +757,7 @@ export const FireSyncPlugin: Plugin = {
                 shots: [...(log.shots ?? [])],
                 ...(log.rejectedSeqs ? { rejectedSeqs: [...log.rejectedSeqs] } : {}),
             }),
-            isSnapshotDirty: (prev, curr) => getFireLogDelta(prev, curr) !== undefined,
+            isSnapshotDirty: isFireLogSnapshotDirty,
             getDelta: getFireLogDelta,
             applyDelta: applyFireLogDelta,
         });

@@ -24,17 +24,14 @@ import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
-import { SingletonComponent } from 'nova_ecs/world';
+import { SingletonComponent, World } from 'nova_ecs/world';
 import { Subscription } from 'rxjs';
 import { CommunicatorServer } from '../communication/CommunicatorServer';
 import { GameDataResource } from "./game_data_resource";
 import { createLogger } from '../util/logger';
-import { fnv1a32 } from '../common/hash';
+import { redactPilotToken } from '../server/server_log_buffer';
 
 const log = createLogger('ROOMS');
-function redactPilotToken(token: string): string {
-    return `pilot#${fnv1a32(token).toString(16).padStart(8, '0')}`;
-}
 import { makeSystem } from './make_system';
 import { MultiRoomResource, SystemComponent } from "./nova_plugin";
 import {
@@ -160,6 +157,28 @@ function flightRecordFor(token: string, authority: { storeRevision?: number } | 
 }
 
 /**
+ * Re-synchronizes a pilot's flight persistence record after an authoritative
+ * server whole-state write (such as `startNewRound` or `restoreSnapshot`) so
+ * subsequent flight saves continue cleanly instead of tripping `conflicted`.
+ */
+export function syncFlightRecordRevision(
+    authority: { storeRevision?: number } | undefined,
+    revision: number | undefined,
+): void {
+    if (!authority || revision === undefined) return;
+    authority.storeRevision = Math.max(authority.storeRevision ?? 0, revision);
+    const record = flightPersistence.get(authority);
+    if (!record) return;
+    if (record.revision === undefined || revision > record.revision) {
+        record.revision = revision;
+        record.conflicted = false;
+        record.observedState = undefined;
+        record.nextSnapshotAt = undefined;
+        record.queued = undefined;
+    }
+}
+
+/**
  * Persists a pilot's state, dropping the write when the store has already
  * moved past the revision this session last saw. Returns the revision to
  * remember for the next write.
@@ -201,6 +220,11 @@ function queueFlightSave(store: PlayerStorePort, record: PlayerStatePersistenceR
                 }
             } catch (error) {
                 if (!(error instanceof PlayerRevisionConflictError)) throw error;
+                if (record.revision !== undefined && record.revision >= error.actual) {
+                    // An authoritative server reset already re-synced this record
+                    // past the stale in-flight write; continue draining newer snapshots.
+                    continue;
+                }
                 // Only combat revisions are rebased by the store. Do not adopt
                 // another session's whole-state revision and overwrite it later.
                 record.conflicted = true;
@@ -222,72 +246,96 @@ const LeavingPeerTokens = new Resource<Map<string, string>>(
 const RoomPeerTokens = new Resource<Map<string, string>>(
     'RoomPeerTokens');
 
+/**
+ * Synchronously captures, queues persistence, flushes, and removes entities
+ * owned by a disconnecting peer in a system world. Safe to call both from
+ * pre-leave hooks / `peers.leave` and from `ManageClientsSystem` (idempotent).
+ */
+export function captureAndFlushDisconnectedPeer(
+    world: World,
+    removedPeer: string,
+): void {
+    const playerStore = world.resources.get(PlayerStoreResource) as PlayerStorePort | undefined;
+    const systemId = world.resources.get(SystemIdResource);
+    const snapshots = world.resources.get(PlayerStateSnapshots);
+    const gameData = world.resources.get(GameDataResource);
+    const leavingPeerTokens = world.resources.get(LeavingPeerTokens);
+    const roomPeerTokens = world.resources.get(RoomPeerTokens);
+
+    for (const [uuid, entity] of [...world.entities]) {
+        const multiplayerData = entity.components.get(MultiplayerData);
+        if (!multiplayerData || multiplayerData.owner !== removedPeer) {
+            continue;
+        }
+        const state = entity.components.get(PlayerStateComponent);
+        const authority = entity.components.get(CombatAuthorityComponent);
+        authority?.capture(entity);
+        const playerJumpingTo = state?.currentSystem && systemId && state.currentSystem !== systemId
+            ? state.currentSystem
+            : undefined;
+        if (playerJumpingTo && gameData && systemId) {
+            captureSystemNpcState(
+                gameData,
+                world,
+                systemId,
+                0,
+                wallClockNow(),
+                playerJumpingTo,
+            );
+        }
+        const token = playerStore?.getTokenForPeer(removedPeer)
+            ?? leavingPeerTokens?.get(removedPeer)
+            ?? roomPeerTokens?.get(removedPeer)
+            ?? snapshots?.get(uuid)?.token;
+        if (playerStore && token && state && (!playerStore.saveCombatResources || authority && !authority.retired)) {
+            // PlayerStore copies the state before retaining it.
+            const persistedState = toPersistentPlayerState(state);
+            if (!persistedState.currentSystem && systemId) {
+                persistedState.currentSystem = systemId;
+            }
+            const record = snapshots?.get(uuid);
+            // The success and conflict paths both flush from the same
+            // promise callback, so a disconnect still reaches disk in
+            // the same turn it used to.
+            const expected = record?.token === token ? record.revision : authority?.storeRevision;
+            const flightRecord = flightRecordFor(token, authority, record);
+            void (playerStore.saveFlightState
+                ? queueFlightSave(playerStore, flightRecord, persistedState)
+                : playerStore.save(token, persistedState, undefined, expected))
+                .then(
+                    () => playerStore.flush(),
+                    error => {
+                        if (error instanceof
+                            PlayerRevisionConflictError) {
+                            console.warn(
+                                `Dropped a stale disconnect save for `
+                                + `${redactPilotToken(token)}: ${error.message}`);
+                            return playerStore.flush();
+                        }
+                        throw error;
+                    })
+                .catch(error => console.error(
+                    'Failed to flush player state on disconnect', error));
+        } else if (playerStore && token) {
+            void playerStore.flush().catch(error => console.error(
+                'Failed to flush player state on disconnect', error));
+        }
+        snapshots?.delete(uuid);
+        world.entities.delete(uuid);
+    }
+    leavingPeerTokens?.delete(removedPeer);
+    roomPeerTokens?.delete(removedPeer);
+}
+
 export const ManageClientsSystem = new System({
     name: 'ManageClients',
     events: [RemovedPeerEvent],
     args: [RemovedPeerEvent, PlayerEntitiesQuery, Entities, SingletonComponent,
         PlayerStoreResource, SystemIdResource, PlayerStateSnapshots,
         Optional(GameDataResource), GetWorld, Optional(LeavingPeerTokens)] as const,
-    step: (removedPeer, multiplayerEntities, entities, _singleton,
-        playerStore, systemId, snapshots, gameData, world, leavingPeerTokens) => {
-        // Remove entities of peers who have disconnected
-        for (const [multiplayerData, uuid, state, authority, entity] of multiplayerEntities) {
-            if (multiplayerData.owner === removedPeer) {
-                authority?.capture(entity);
-                const playerJumpingTo = state?.currentSystem && state.currentSystem !== systemId
-                    ? state.currentSystem
-                    : undefined;
-                if (playerJumpingTo && gameData) {
-                    captureSystemNpcState(
-                        gameData,
-                        world,
-                        systemId,
-                        0,
-                        wallClockNow(),
-                        playerJumpingTo,
-                    );
-                }
-                const token = playerStore.getTokenForPeer(removedPeer)
-                    ?? leavingPeerTokens?.get(removedPeer)
-                    ?? snapshots.get(uuid)?.token;
-                if (token && state && (!playerStore.saveCombatResources || authority && !authority.retired)) {
-                    // PlayerStore copies the state before retaining it.
-                    const persistedState = toPersistentPlayerState(state);
-                    if (!persistedState.currentSystem) {
-                        persistedState.currentSystem = systemId;
-                    }
-                    const record = snapshots.get(uuid);
-                    // The success and conflict paths both flush from the same
-                    // promise callback, so a disconnect still reaches disk in
-                    // the same turn it used to.
-                    const expected = record?.token === token ? record.revision : authority?.storeRevision;
-                    const flightRecord = flightRecordFor(token, authority, record);
-                    void (playerStore.saveFlightState
-                        ? queueFlightSave(playerStore, flightRecord, persistedState)
-                        : playerStore.save(token, persistedState, undefined, expected))
-                        .then(
-                            () => playerStore.flush(),
-                            error => {
-                                if (error instanceof
-                                    PlayerRevisionConflictError) {
-                                    console.warn(
-                                        `Dropped a stale disconnect save for `
-                                        + `${redactPilotToken(token)}: ${error.message}`);
-                                    return playerStore.flush();
-                                }
-                                throw error;
-                            })
-                        .catch(error => console.error(
-                            'Failed to flush player state on disconnect', error));
-                } else if (token) {
-                    void playerStore.flush().catch(error => console.error(
-                        'Failed to flush player state on disconnect', error));
-                }
-                snapshots.delete(uuid);
-                entities.delete(uuid);
-            }
-        }
-        leavingPeerTokens?.delete(removedPeer);
+    step: (removedPeer, _multiplayerEntities, _entities, _singleton,
+        _playerStore, _systemId, _snapshots, _gameData, world, _leavingPeerTokens) => {
+        captureAndFlushDisconnectedPeer(world, removedPeer);
     }
 });
 
@@ -537,6 +585,9 @@ const ServerSystemPlugin: Plugin = {
             if (token) {
                 leavingPeerTokens.set(peer, token);
             }
+            // Capture and flush synchronously before the room can be closed
+            // (e.g. when the last peer disconnects before another world.step()).
+            captureAndFlushDisconnectedPeer(world, peer);
             world.emit(RemovedPeerEvent, peer);
         });
         subscription.add(communicator.peers.join.subscribe(peer => {
@@ -622,7 +673,19 @@ export const ServerPlugin: Plugin = {
         });
 
         const validSystems = new Set((await gameData.ids).System);
+        if (validSystems.size > 0) {
+            multiRoom.setCanJoinRoom?.((room: string, peer?: string) => {
+                if (room === 'main room') return true;
+                const parsed = parseRealmRoomId(room);
+                if (!validSystems.has(parsed.systemId)) {
+                    log.warn(`Ignoring room join from peer ${peer ?? 'unknown'} for unknown system room "${room}" (parsed systemId="${parsed.systemId}")`);
+                    return false;
+                }
+                return true;
+            });
+        }
         const attachedRooms = new Set<string>();
+        const roomPeerSubscriptions = new Map<string, Subscription>();
         const roomLifecycleChains = new Map<string, Promise<void>>();
         const serverReconciliation = ledger.reconciliation;
 
@@ -678,7 +741,9 @@ export const ServerPlugin: Plugin = {
             ffa: createArenaRuntime('ffa'),
             ffa_mega: createArenaRuntime('ffa_mega'),
         };
-        ledger.conquestMatchController = arenaRuntimes.conquest.controller;
+        for (const realm of ARENA_REALM_MODES) {
+            ledger.setArenaMatchController(realm, arenaRuntimes[realm].controller);
+        }
 
         const persistArenaRuntime = (runtime: ArenaRealmRuntime, now = wallClockNow()): void => {
             if (!arenaStateStore || !isFfaRuleset(runtime.realm)) {
@@ -792,20 +857,46 @@ export const ServerPlugin: Plugin = {
             (runtime.idleTimer as { unref?: () => void }).unref?.();
         };
 
-        const closeSystemRoom = async (roomId: string): Promise<void> => {
-            if (!world.entities.has(roomId)) {
-                return;
+        const detachSystemRoom = (
+            roomId: string,
+            arenaRuntime?: ArenaRealmRuntime,
+        ): void => {
+            roomPeerSubscriptions.get(roomId)?.unsubscribe();
+            roomPeerSubscriptions.delete(roomId);
+            attachedRooms.delete(roomId);
+            if (arenaRuntime) {
+                arenaRuntime.roomCommunicators.delete(roomId);
+                arenaRuntime.roomUpdaters.delete(roomId);
             }
-            log.info(`Closing empty system room: ${roomId}`);
-            const systemEntity = world.entities.get(roomId);
-            world.entities.delete(roomId);
-            const system = systemEntity?.components.get(SystemComponent);
-            if (system) {
-                try {
-                    await system.removeAllPlugins();
-                } catch (e) {
-                    log.warn(`Error cleaning up plugins for empty system ${roomId}:`, e);
+            multiRoom.leave(roomId);
+        };
+
+        const closeSystemRoom = async (
+            roomId: string,
+            systemRoom?: ReturnType<typeof multiRoom.join>,
+            arenaRuntime?: ArenaRealmRuntime,
+        ): Promise<void> => {
+            if (world.entities.has(roomId)) {
+                log.info(`Closing empty system room: ${roomId}`);
+                const systemEntity = world.entities.get(roomId);
+                world.entities.delete(roomId);
+                const system = systemEntity?.components.get(SystemComponent);
+                if (system) {
+                    try {
+                        await system.removeAllPlugins();
+                    } catch (e) {
+                        log.warn(`Error cleaning up plugins for empty system ${roomId}:`, e);
+                    }
                 }
+            }
+            // Only detach room subscriptions and MultiRoom membership if no
+            // new peer arrived while plugins were tearing down.
+            const roomEmpty = !systemRoom || [...systemRoom.peers.current.value]
+                .every(v => systemRoom.servers.value.has(v));
+            const arenaInactive = !arenaRuntime
+                || (!arenaRuntime.activated && !hasAnyArenaPeer(arenaRuntime));
+            if (roomEmpty && arenaInactive) {
+                detachSystemRoom(roomId, arenaRuntime);
             }
         };
 
@@ -835,7 +926,7 @@ export const ServerPlugin: Plugin = {
                     if (arenaRuntime) {
                         if (forceAction === 'teardown') {
                             if (!hasAnyArenaPeer(arenaRuntime)) {
-                                await closeSystemRoom(roomId);
+                                await closeSystemRoom(roomId, systemRoom, arenaRuntime);
                             }
                             return;
                         }
@@ -851,7 +942,7 @@ export const ServerPlugin: Plugin = {
                             || anyArenaPeer
                             || arenaRuntime.activated;
                         if (!shouldKeepAlive) {
-                            await closeSystemRoom(roomId);
+                            await closeSystemRoom(roomId, systemRoom, arenaRuntime);
                             return;
                         }
                         if (!world.entities.has(roomId)) {
@@ -881,6 +972,7 @@ export const ServerPlugin: Plugin = {
                             await system.addPlugin(ServerSystemPlugin);
                             if (!arenaRuntime.activated && !hasAnyArenaPeer(arenaRuntime)) {
                                 await system.removeAllPlugins();
+                                detachSystemRoom(roomId, arenaRuntime);
                                 return;
                             }
                             world.entities.set(roomId, new Entity()
@@ -894,7 +986,7 @@ export const ServerPlugin: Plugin = {
                     // Delete non-Arena systems that have no (non-server) peers.
                     const empty = [...currentPeers].every(v => systemRoom.servers.value.has(v));
                     if (empty) {
-                        await closeSystemRoom(roomId);
+                        await closeSystemRoom(roomId, systemRoom);
                     } else {
                         // Create the system if it doesn't exist yet.
                         if (!world.entities.has(roomId)) {
@@ -930,6 +1022,7 @@ export const ServerPlugin: Plugin = {
                                 .every(v => systemRoom.servers.value.has(v));
                             if (stillEmpty) {
                                 await system.removeAllPlugins();
+                                detachSystemRoom(roomId);
                                 return;
                             }
                             world.entities.set(roomId, new Entity()
@@ -941,6 +1034,10 @@ export const ServerPlugin: Plugin = {
                     }
                 }).catch(e => {
                     log.warn(`Room lifecycle error for ${roomId}:`, e);
+                }).finally(() => {
+                    if (roomLifecycleChains.get(roomId) === next && !attachedRooms.has(roomId)) {
+                        roomLifecycleChains.delete(roomId);
+                    }
                 });
                 roomLifecycleChains.set(roomId, next);
             };
@@ -949,9 +1046,12 @@ export const ServerPlugin: Plugin = {
                 arenaRuntime.roomUpdaters.set(roomId, enqueueRoomUpdate);
             }
 
-            systemRoom.peers.current.subscribe(() => {
-                enqueueRoomUpdate();
-            });
+            roomPeerSubscriptions.set(
+                roomId,
+                systemRoom.peers.current.subscribe(() => {
+                    enqueueRoomUpdate();
+                }),
+            );
             if (initialForceSpawn && arenaRuntime) {
                 enqueueRoomUpdate('spawn');
             }
@@ -990,6 +1090,12 @@ export const ServerPlugin: Plugin = {
             if (persistTimer !== undefined) {
                 clearInterval(persistTimer);
             }
+            for (const sub of roomPeerSubscriptions.values()) {
+                sub.unsubscribe();
+            }
+            roomPeerSubscriptions.clear();
+            attachedRooms.clear();
+            roomLifecycleChains.clear();
             const now = wallClockNow();
             for (const realm of ARENA_REALM_MODES) {
                 cancelArenaIdleShutdown(arenaRuntimes[realm]);

@@ -43,11 +43,24 @@ export class CommunicatorServer implements Communicator {
                 case MessageType.peers:
                     console.warn(`${source} tried to change server peers`);
                     return;
-                case MessageType.message:
+                case MessageType.message: {
                     const message = maybeMessage.right.message;
                     const destination = maybeMessage.right.destination;
-                    this.sendMessageWithSource(message, source, this.getDestSet(source, destination));
+                    // Never allow clients to relay messages directly to other
+                    // client sockets or trigger server-wide broadcasts. All
+                    // client-originated traffic may only target the server.
+                    if (destination !== undefined) {
+                        if (typeof destination === 'string') {
+                            if (destination !== this.uuid) {
+                                return;
+                            }
+                        } else if (!destination.has(this.uuid)) {
+                            return;
+                        }
+                    }
+                    this.messages.next({ message, source });
                     return;
+                }
             }
         });
 
@@ -57,72 +70,63 @@ export class CommunicatorServer implements Communicator {
             this.sendUuid(clientId);
             peerJoin.next(clientId);
         });
-        this.peers.current.subscribe(() => {
-            this.sendPeers();
-        });
 
-        channel.clientDisconnect.subscribe(peerLeave)
+        channel.clientDisconnect.subscribe(peerLeave);
     }
 
     getPlayerToken(peer: string) {
         return this.channel.getPlayerToken?.(peer);
     }
 
-    private getDestSet(source: string, destination?: string | Set<string>) {
-        let destSet: Set<string>;
-        if (destination instanceof Set) {
-            destSet = destination;
-        } else if (typeof destination === 'string') {
-            destSet = new Set([destination]);
-        } else {
-            destSet = new Set([...this.peers.current.value]);
-            destSet.delete(source);
-            destSet.add(this.uuid);
-        }
-        return destSet;
-    }
-
-    private send(message: CommunicatorMessage, destination: string) {
-        this.channel.send(destination, CommunicatorMessage.encode(message));
-    }
-
-    private sendPeers() {
-        const message: CommunicatorMessage = {
-            type: MessageType.peers,
-            peers: this.peers.current.value,
-        }
-        for (const peer of this.peers.current.value) {
-            this.send(message, peer);
-        }
+    private hasClient(id: string): boolean {
+        return this.channel.hasClient
+            ? this.channel.hasClient(id)
+            : this.channel.clients.has(id);
     }
 
     private sendUuid(uuid: string) {
-        this.send({
+        this.channel.send(uuid, {
             type: MessageType.uuid,
-            uuid
-        }, uuid);
-    }
-
-    private sendMessageWithSource(message: unknown, source: string,
-        destination: Set<string>) {
-        const communicatorMessage: CommunicatorMessage = {
-            type: MessageType.message,
-            message, source
-        };
-
-        for (const dest of destination) {
-            if (dest === this.uuid) {
-                this.messages.next({ message, source });
-            } else if (this.channel.clients.has(dest)) {
-                this.send(communicatorMessage, dest);
-            }
-        }
-
+            uuid,
+        });
     }
 
     sendMessage(message: unknown, destination?: string | Set<string>) {
-        const dest = this.getDestSet(this.uuid, destination);
-        this.sendMessageWithSource(message, this.uuid, dest);
+        if (typeof destination === 'string') {
+            if (destination === this.uuid) {
+                this.messages.next({ message, source: this.uuid });
+            } else if (this.hasClient(destination)) {
+                this.channel.send(destination, {
+                    type: MessageType.message,
+                    message,
+                    source: this.uuid,
+                });
+            }
+            return;
+        }
+
+        const wireMessage = {
+            type: MessageType.message,
+            message,
+            source: this.uuid,
+        };
+        if (destination instanceof Set) {
+            for (const dest of destination) {
+                if (dest === this.uuid) {
+                    this.messages.next({ message, source: this.uuid });
+                } else if (this.hasClient(dest)) {
+                    this.channel.send(dest, wireMessage);
+                }
+            }
+            return;
+        }
+
+        this.messages.next({ message, source: this.uuid });
+        for (const dest of this.peers.current.value) {
+            if (dest !== this.uuid && this.hasClient(dest)) {
+                this.channel.send(dest, wireMessage);
+            }
+        }
     }
 }
 

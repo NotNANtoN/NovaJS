@@ -975,6 +975,7 @@ const PUBLIC_OBSERVER_PLAYER_FIELDS = new Set<string>([
     'lastLandedSystem',
     'wingId',
     'gameMode',
+    'conquestFaction',
     'kills',
     'activeRanks',
 ]);
@@ -1056,6 +1057,7 @@ export function projectPlayerStateForObserver(
     if (typeof raw.kills === 'number') projected.kills = raw.kills;
     if (typeof raw.wingId === 'string') projected.wingId = raw.wingId;
     if (typeof raw.gameMode === 'string') projected.gameMode = raw.gameMode;
+    if (typeof raw.conquestFaction === 'string') projected.conquestFaction = raw.conquestFaction;
     return projected;
 }
 

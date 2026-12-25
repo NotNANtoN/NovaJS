@@ -205,10 +205,12 @@ describe('authoritative combat resources', () => {
         expect(await ledger.transact('pilot', buy)).toEqual(receipt);
         expect(authority.balance.ammo.ammo).toBe(4);
         await expectAsync(ledger.transact('pilot', { ...buy, action: 'sell' })).toBeRejected();
-        expect((await ledger.transact('pilot', { ...base(), action: 'sell', item: 'ammo' })).balance.ammo.ammo).toBe(3);
+        const sold = await ledger.transact('pilot', { ...base(), action: 'sell', item: 'ammo' });
+        expect(sold.balance.ammo.ammo).toBe(3);
+        expect(sold.credits).toBe(9985);
         const refuel = await ledger.transact('pilot', { ...base(), action: 'refuel' });
         expect(refuel.balance.fuel).toBe(300);
-        expect(refuel.credits).toBe(9800);
+        expect(refuel.credits).toBe(9785);
         const ship = await ledger.transact('pilot', { ...base(), action: 'ship', item: 'upgrade' });
         expect(ship.balance.shipId).toBe('upgrade');
         expect(ship.balance.ammo.ammo).toBe(5);
@@ -1177,5 +1179,115 @@ describe('authoritative combat resources', () => {
         expect(closeMega.repairedHealth?.complete).toBeTrue();
         expect(authority.shield).toBeUndefined();
         expect(authority.armor).toBeUndefined();
+    });
+
+    it('spends strictly against authoritative server credits in transact, ignoring forged client credits', async () => {
+        const { ledger, authority, entity } = await setup();
+        authority.state.credits = 100;
+        const forgedState = {
+            ...entity.components.get(PlayerStateComponent)!,
+            credits: 999_999_999,
+        };
+        const open = await ledger.transact('pilot', {
+            action: 'open',
+            planet: 'port',
+            state: forgedState,
+            revision: authority.balance.revision,
+        });
+        expect(open.credits).toBe(100);
+        // Ship upgrade costs 2000 - 800 = 1200; must fail even with forged 999M client credits.
+        await expectAsync(ledger.transact('pilot', {
+            action: 'ship',
+            planet: 'port',
+            item: 'upgrade',
+            state: forgedState,
+            revision: authority.balance.revision,
+        })).toBeRejectedWithError(/Insufficient credits/);
+        // Legitimate affordable ammo purchase (20 cr) debits authoritative 100 -> 80.
+        const bought = await ledger.transact('pilot', {
+            action: 'buy',
+            planet: 'port',
+            item: 'ammo',
+            state: forgedState,
+            revision: authority.balance.revision,
+        });
+        expect(bought.credits).toBe(80);
+        expect(authority.state.credits).toBe(80);
+    });
+
+    it('protects Arena credits unconditionally and blocks blatant Story credit minting in mergeCombatPlayerState', async () => {
+        const { authority, entity } = await setup();
+        // Arena mode: client-forged credits are unconditionally rejected even on matching revision.
+        authority.state.gameMode = 'ffa';
+        authority.state.credits = 5_000;
+        const localArena = {
+            ...entity.components.get(PlayerStateComponent)!,
+            gameMode: 'ffa' as const,
+            credits: 5_000,
+            combatResources: copyCombatResources(authority.balance),
+        };
+        const forgedArena = { ...localArena, credits: 50_000 };
+        const mergedArena = mergeCombatPlayerState(localArena, forgedArena, {
+            ...ownerContext,
+            localEntity: entity,
+        });
+        expect(mergedArena.credits).toBe(5_000);
+
+        // Story mode: legitimate mission/trade increase passes, blatant single-tick minting is rejected.
+        authority.state.gameMode = 'story';
+        authority.state.credits = 10_000;
+        const localStory = {
+            ...entity.components.get(PlayerStateComponent)!,
+            gameMode: 'story' as const,
+            credits: 10_000,
+            combatResources: copyCombatResources(authority.balance),
+        };
+        const legitStory = mergeCombatPlayerState(localStory, { ...localStory, credits: 50_000 }, {
+            ...ownerContext,
+            localEntity: entity,
+        });
+        expect(legitStory.credits).toBe(50_000);
+
+        const mintedStory = mergeCombatPlayerState(localStory, { ...localStory, credits: 500_000_000 }, {
+            ...ownerContext,
+            localEntity: entity,
+        });
+        expect(mintedStory.credits).toBe(10_000);
+    });
+
+    it('isolates FFA and FFA Mega market multipliers from the Conquest match controller', async () => {
+        const { ConquestMatchController } = await import('./conquest_match');
+        const { ledger, authority } = await setup();
+        const conquestCtrl = new ConquestMatchController({ ruleset: 'conquest' });
+        const ffaCtrl = new ConquestMatchController({ ruleset: 'ffa' });
+        const ffaMegaCtrl = new ConquestMatchController({ ruleset: 'ffa_mega' });
+        ledger.setArenaMatchController('conquest', conquestCtrl);
+        ledger.setArenaMatchController('ffa', ffaCtrl);
+        ledger.setArenaMatchController('ffa_mega', ffaMegaCtrl);
+
+        authority.position = undefined;
+        authority.state.gameMode = 'ffa_mega';
+        authority.state.holds = [{ commodity: 'Silicates', tons: 50, isMissionCargo: false }];
+        const ffaState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            currentSystem: 'nova:130',
+            holds: [{ commodity: 'Silicates', tons: 50, isMissionCargo: false }],
+        };
+        const now = Date.now();
+        const beforeConquestMult = conquestCtrl.getMarketMultiplier('port', 'Silicates', now);
+        const beforeMegaMult = ffaMegaCtrl.getMarketMultiplier('port', 'Silicates', now);
+
+        await ledger.transact('pilot', {
+            action: 'open',
+            planet: 'port',
+            state: ffaState,
+            revision: authority.balance.revision,
+        });
+
+        const afterConquestMult = conquestCtrl.getMarketMultiplier('port', 'Silicates', Date.now());
+        const afterMegaMult = ffaMegaCtrl.getMarketMultiplier('port', 'Silicates', Date.now());
+        expect(afterMegaMult).toBeLessThan(beforeMegaMult);
+        expect(afterConquestMult).toBe(beforeConquestMult);
     });
 });

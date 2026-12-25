@@ -104,6 +104,26 @@ describe('MultiRoomCommunicator', () => {
         expect(r1Room1.peers.current.value).toEqual(newPeers);
     });
 
+    it('enforces canJoinRoom guard and prunes empty roomPeers entries not in roomMap', () => {
+        server.setCanJoinRoom(room => room === 'allowed-room');
+
+        r1.join('forbidden-room');
+        expect((server as any).roomPeers.has('forbidden-room')).toBeFalse();
+
+        r1.join('allowed-room');
+        expect((server as any).roomPeers.has('allowed-room')).toBeTrue();
+        expect((server as any).roomPeers.get('allowed-room').current.value).toEqual(new Set([c1.uuid]));
+
+        r1.leave('allowed-room');
+        expect((server as any).roomPeers.has('allowed-room')).toBeFalse();
+
+        // Also prunes on peer disconnect when server hasn't joined the room itself.
+        r1.join('allowed-room');
+        expect((server as any).roomPeers.has('allowed-room')).toBeTrue();
+        serverCommunicator.peers.current.next(new Set([c2.uuid!, serverCommunicator.uuid!]));
+        expect((server as any).roomPeers.has('allowed-room')).toBeFalse();
+    });
+
     xit('peer joins its rooms when it connects', () => {
         const serverRoom1 = server.join('room1');
         const r1Room1 = r1.join('room1');

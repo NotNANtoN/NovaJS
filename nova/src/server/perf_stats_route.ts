@@ -12,6 +12,7 @@ import {
     PerfSample,
     PerfSampleType,
 } from '../common/perf_stats';
+import { extractClientIp } from './http_limiter';
 
 /**
  * Server-side endpoint and sinks for development-only client performance
@@ -362,7 +363,7 @@ export function registerPerfStatsRoute(
         PERF_STATS_PATH,
         (req: Request, res: Response, next: NextFunction) => {
             const ts = now().getTime();
-            const ip = req.ip || req.socket.remoteAddress || 'unknown';
+            const ip = extractClientIp(req);
             if (!limiter.allowAny(ts) || !limiter.allowIp(ip, ts)) {
                 res.status(429).end();
                 return;

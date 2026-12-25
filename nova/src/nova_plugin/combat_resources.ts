@@ -75,6 +75,11 @@ import {
     type ConquestMatchController,
     resolveConquestMatchController,
 } from './conquest_match';
+import {
+    type ArenaRealmMode,
+    isArenaRealmMode,
+    normalizeRealmMode,
+} from './realm';
 import { ShipComponent, ShipType } from './ship_component';
 import { Stat } from './stat';
 import { isPlanetInSystem } from './system_variants';
@@ -325,10 +330,34 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     if (!planetHangarEqual(remote.planetHangar, authoritativePlanetHangar)) {
         reconciliation?.requestPlayerStateEcho(context.owner);
     }
+    // Arena modes keep credits strictly server-authoritative across every sync.
+    // Story Co-op still executes Trade Center and Mission payouts client-side, so
+    // legitimate Story increases are accepted within a sanity ceiling while invalid
+    // values and blatant single-tick minting are rejected back to server authority.
+    const MAX_STORY_CLIENT_CREDIT_DELTA = 5_000_000;
+    const MAX_STORY_CREDITS = 2_000_000_000;
+    let authoritativeCredits: number | undefined;
+    if (authority) {
+        if (conquestAuthoritative || serverHasNewerRevision || serverHasRoundReset) {
+            authoritativeCredits = authority.state.credits;
+            if (remote.credits !== authoritativeCredits) {
+                reconciliation?.requestPlayerStateEcho(context.owner);
+            }
+        } else if (
+            !Nonnegative.is(remote.credits)
+            || remote.credits > MAX_STORY_CREDITS
+            || remote.credits - authority.state.credits > MAX_STORY_CLIENT_CREDIT_DELTA
+        ) {
+            authoritativeCredits = authority.state.credits;
+            reconciliation?.requestPlayerStateEcho(context.owner);
+        }
+    } else if (isArenaMode(local) || isArenaMode(remote)) {
+        authoritativeCredits = local.credits;
+    }
     return mergeServerMissionProgress(local, withState(remote, {
         fuel,
         shipId: authority?.balance.shipId ?? local.shipId,
-        ...(serverHasNewerRevision || serverHasRoundReset ? { credits: authority!.state.credits } : {}),
+        ...(authoritativeCredits !== undefined ? { credits: authoritativeCredits } : {}),
         ...(serverHasRoundReset ? {
             kills: authority!.state.kills ?? 0,
             activeMissions: [],
@@ -827,6 +856,7 @@ export class CombatLedger {
     readonly owners = new Map<string, CombatAuthority>();
     readonly reconciliation = new ServerReconciliationStore();
     conquestMatchController?: ConquestMatchController;
+    readonly arenaMatchControllers = new Map<ArenaRealmMode, ConquestMatchController>();
     private readonly loading = new Map<string, Promise<CombatAuthority>>();
     readonly ready: Promise<void>;
     constructor(readonly store: PlayerStorePort, readonly gameData: GameDataInterface) {
@@ -835,6 +865,22 @@ export class CombatLedger {
             const weapons = await Promise.all(ids.Weapon.map(id => gameData.data.Weapon.get(id)));
             registerCombatAmmoIds(weapons.flatMap(weapon => [...ammoOutfitIds(weapon.ammoType)]));
         })();
+    }
+    setArenaMatchController(realm: ArenaRealmMode, controller: ConquestMatchController): void {
+        this.arenaMatchControllers.set(realm, controller);
+        if (realm === 'conquest') {
+            this.conquestMatchController = controller;
+        }
+    }
+    resolveMatchController(gameMode?: unknown): ConquestMatchController {
+        const mode = normalizeRealmMode(gameMode);
+        if (isArenaRealmMode(mode)) {
+            const controller = this.arenaMatchControllers.get(mode);
+            if (controller) {
+                return controller;
+            }
+        }
+        return resolveConquestMatchController(this.conquestMatchController);
     }
     computeCargoCapacitySync(
         hull: { cargoCapacity?: number; physics?: { freeCargo?: number } },
@@ -1236,7 +1282,7 @@ export class CombatLedger {
         }
         assert(authority.balance.revision === originalRevision && request.revision === originalRevision, 'Stale combat transaction');
 
-        let credits = sanitizedState.credits;
+        let credits = authority.state.credits;
         assert(Nonnegative.is(credits), 'Invalid credits');
         const requireLanded = () => assert(authority.landed === planet.id, 'Not landed');
         const authoritativeHangar = clonePlanetHangar(authority.state.planetHangar);
@@ -1343,9 +1389,10 @@ export class CombatLedger {
                             landedInhabited = role.inhabited;
                         }
                     }
-                    const matchController = resolveConquestMatchController(
-                        this.conquestMatchController,
-                    );
+                    const effectiveRealmMode = isArenaRealmMode(normalizeRealmMode(authority.state.gameMode))
+                        ? authority.state.gameMode
+                        : sanitizedState.gameMode;
+                    const matchController = this.resolveMatchController(effectiveRealmMode);
                     const inhabitedMegaPorts: string[] = [];
                     if (megaResolvedRoles && megaActivePlanetIds) {
                         for (const pid of megaActivePlanetIds) {
@@ -1595,7 +1642,10 @@ export class CombatLedger {
                     const role = megaResolvedRoles.get(planet.id);
                     if (role) landedIsStation = role.isStation;
                 }
-                const matchController = resolveConquestMatchController(this.conquestMatchController);
+                const effectiveRealmMode = isArenaRealmMode(normalizeRealmMode(authority.state.gameMode))
+                    ? authority.state.gameMode
+                    : sanitizedState.gameMode;
+                const matchController = this.resolveMatchController(effectiveRealmMode);
                 const nowMs = Date.now();
                 const stationMult = landedIsStation ? (1 + CONQUEST_STATION_BONUS_PERCENT / 100) : 1;
                 const rawMult = matchController.getMarketMultiplier(planet.id, spec.name, nowMs);

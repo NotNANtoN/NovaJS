@@ -788,4 +788,66 @@ describe('player data safety', () => {
         expect(err.message).toContain(publicPilotId(secret));
         expect(err.message).not.toContain(secret);
     });
+
+    it('prevents ship, credit, and Arena cargo duplication on restoreSnapshot and writes compact JSON', async () => {
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'nova-player-antidup-'));
+        const filePath = path.join(directory, 'players.json');
+        const store = new PlayerStore(filePath);
+        try {
+            await store.ready;
+            const richOld = {
+                ...stateFor(1),
+                gameMode: 'conquest' as const,
+                credits: 900_000,
+                shipId: 'nova:200',
+                holds: [{ commodity: 'Exotic Matter', tons: 20, isMissionCargo: false }],
+                cargoCapacity: 30,
+            };
+            const oldShip: EncodedEntity = {
+                name: 'old-cruiser',
+                components: [['Ship', { id: 'nova:200' }]],
+            };
+            const snap = await store.snapshot('pilot-dup', richOld, oldShip, 'manual');
+
+            // Live authoritative combat state moves to a starter Shuttle with 500 cr and empty holds.
+            store.saveCombatResources(
+                'pilot-dup',
+                { shipId: 'nova:128', fuel: 80, ammo: { ammo: 1 }, revision: 4 },
+                500,
+                [],
+            );
+
+            const restored = await store.restoreSnapshot('pilot-dup', snap.id);
+            expect(restored).toBeDefined();
+            expect(restored?.credits).toBe(500);
+            expect(restored?.shipId).toBe('nova:128');
+            expect(restored?.fuel).toBe(80);
+            expect(restored?.holds).toEqual([]);
+            // Mismatched ship entity (nova:200 != nova:128) MUST be dropped to prevent hull/outfit duplication.
+            expect(restored?.ship).toBeUndefined();
+
+            // Matching hull snapshot ship IS retained cleanly.
+            const matchingShip: EncodedEntity = {
+                name: 'shuttle',
+                components: [['Ship', { id: 'nova:128' }]],
+            };
+            const matchingSnap = await store.archiveSnapshot(
+                'pilot-dup',
+                { ...stateFor(2), gameMode: 'conquest' as const, shipId: 'nova:128', credits: 999_999 },
+                matchingShip,
+                'manual',
+            );
+            const restoredMatching = await store.restoreSnapshot('pilot-dup', matchingSnap.id);
+            expect(restoredMatching?.credits).toBe(500);
+            expect(restoredMatching?.ship).toEqual(matchingShip);
+
+            await store.flush();
+            const rawDisk = await fs.readFile(filePath, 'utf8');
+            // Compact JSON: single line ending with '\n' (no pretty-print indentation).
+            expect(rawDisk.trimEnd().includes('\n')).toBeFalse();
+        } finally {
+            await store.flush();
+            await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
 });

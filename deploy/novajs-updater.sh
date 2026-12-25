@@ -373,7 +373,8 @@ done
 
 assets_installed=1
 for index in "${!asset_targets[@]}"; do
-    if [[ "${asset_targets[$index]}" == /etc/systemd/system/* ]]; then
+    if [[ "${asset_targets[$index]}" == /etc/systemd/system/* \
+        || "${asset_targets[$index]}" == "${deploy_dir}/scripts/novajs-updater.sh" ]]; then
         continue
     fi
     install -m "${asset_modes[$index]}" \
@@ -456,6 +457,15 @@ if [[ "$needs_deploy" -eq 1 ]]; then
             http://127.0.0.1/__novajs_health >/dev/null || true
         "${compose[@]}" ps >&2 || true
         "${compose[@]}" logs --tail=100 novajs caddy >&2 || true
+        if [[ -n "$current_digest" && "$current_digest" != "$remote_digest" ]]; then
+            rollback_image="ghcr.io/${image_repository}@${current_digest}"
+            printf 'Rolling back NovaJS deployment to %s.\n' "$rollback_image" >&2
+            restore_assets
+            assets_installed=0
+            docker tag "$rollback_image" "$configured_image" 2>/dev/null || true
+            NOVA_IMAGE="$rollback_image" \
+                "${compose[@]}" up -d --force-recreate --remove-orphans --scale novajs=1 >&2 || true
+        fi
         exit 1
     fi
 fi

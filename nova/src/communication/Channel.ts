@@ -24,6 +24,7 @@ export interface ChannelServer {
     readonly clientConnect: Subject<string>;
     readonly clientDisconnect: Subject<string>;
     readonly clients: Set<string>;
+    readonly hasClient?: (clientId: string) => boolean;
     readonly connected: BehaviorSubject<boolean>;
     /** Optional because non-WebSocket channels may not have a token. */
     readonly getPlayerToken?: (clientId: string) => string | undefined;

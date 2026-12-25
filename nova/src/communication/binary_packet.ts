@@ -351,7 +351,8 @@ class BinaryReader {
     private view!: DataView;
     private bytes!: Uint8Array;
     offset = 0;
-    strings: readonly string[] = [];
+    baseStrings: readonly string[] = [];
+    stagedStrings: readonly string[] | undefined = undefined;
 
     constructor(data?: ArrayBuffer | ArrayBufferView) {
         if (data !== undefined) {
@@ -361,7 +362,8 @@ class BinaryReader {
 
     reset(data: ArrayBuffer | ArrayBufferView): void {
         this.offset = 0;
-        this.strings = [];
+        this.baseStrings = [];
+        this.stagedStrings = undefined;
         if (ArrayBuffer.isView(data)) {
             this.bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
             this.view = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -369,6 +371,20 @@ class BinaryReader {
             this.bytes = new Uint8Array(data);
             this.view = new DataView(data);
         }
+    }
+
+    get remainingBytes(): number {
+        return Math.max(0, this.bytes.byteLength - this.offset);
+    }
+
+    readBoundedCount(max: number, minBytesPerElement = 1): number {
+        const count = this.readVarUint();
+        if (count > max || count * minBytesPerElement > this.remainingBytes) {
+            throw new RangeError(
+                `Count ${count} exceeds bounds (max=${max}, remaining=${this.remainingBytes})`,
+            );
+        }
+        return count;
     }
 
     readU8(): number {
@@ -471,10 +487,15 @@ class BinaryReader {
 
     readStringRef(): string {
         const idx = this.readVarUint();
-        if (idx >= this.strings.length) {
-            throw new RangeError('String table index out of bounds');
+        const baseLen = this.baseStrings.length;
+        if (idx < baseLen) {
+            return this.baseStrings[idx];
         }
-        return this.strings[idx];
+        const staged = this.stagedStrings;
+        if (staged && idx - baseLen < staged.length) {
+            return staged[idx - baseLen];
+        }
+        throw new RangeError('String table index out of bounds');
     }
 
     readRawString(): string {
@@ -1310,7 +1331,7 @@ function writeTargetDelta(writer: BinaryWriter, patches: SimplePatch[]): void {
 }
 
 function readTargetDelta(reader: BinaryReader): SimplePatch[] {
-    const count = reader.readVarUint();
+    const count = reader.readBoundedCount(4096, 1);
     const out: SimplePatch[] = new Array(count);
     for (let i = 0; i < count; i++) {
         const header = reader.readU8();
@@ -1362,7 +1383,7 @@ function writeWeaponsState(
 function readWeaponsState(
     reader: BinaryReader,
 ): Array<[string, { count: number; firing: boolean; target?: string }]> {
-    const count = reader.readVarUint();
+    const count = reader.readBoundedCount(4096, 3);
     const out: Array<[string, { count: number; firing: boolean; target?: string }]> = new Array(count);
     for (let i = 0; i < count; i++) {
         const weaponId = reader.readStringRef();
@@ -1406,7 +1427,7 @@ function writeWeaponsDelta(writer: BinaryWriter, patches: SimplePatch[]): void {
 }
 
 function readWeaponsDelta(reader: BinaryReader): SimplePatch[] {
-    const count = reader.readVarUint();
+    const count = reader.readBoundedCount(4096, 2);
     const out: SimplePatch[] = new Array(count);
     for (let i = 0; i < count; i++) {
         const header = reader.readU8();
@@ -1476,7 +1497,7 @@ function readFireIntentObject(
     reader: BinaryReader,
     sentAt: number | undefined,
 ): { shots: Array<Record<string, any>> } {
-    const count = reader.readVarUint();
+    const count = reader.readBoundedCount(1024, 5);
     const shots: Array<Record<string, any>> = new Array(count);
     for (let i = 0; i < count; i++) {
         const mask = reader.readU8();
@@ -1538,7 +1559,7 @@ function readFireLogObject(
     sentAt: number | undefined,
 ): { shots: Array<Record<string, any>>; rejectedSeqs?: number[] } {
     const hasRejected = reader.readU8() !== 0;
-    const count = reader.readVarUint();
+    const count = reader.readBoundedCount(1024, 8);
     const shots: Array<Record<string, any>> = new Array(count);
     for (let i = 0; i < count; i++) {
         const mask = reader.readU8();
@@ -1559,7 +1580,7 @@ function readFireLogObject(
     }
     const out: { shots: Array<Record<string, any>>; rejectedSeqs?: number[] } = { shots };
     if (hasRejected) {
-        const rCount = reader.readVarUint();
+        const rCount = reader.readBoundedCount(1024, 1);
         const rejected: number[] = new Array(rCount);
         for (let i = 0; i < rCount; i++) {
             rejected[i] = reader.readCompactUint();
@@ -1595,7 +1616,7 @@ function readShotImpactLogObject(
     reader: BinaryReader,
     sentAt: number | undefined,
 ): { impacts: Array<Record<string, any>> } {
-    const count = reader.readVarUint();
+    const count = reader.readBoundedCount(1024, 5);
     const impacts: Array<Record<string, any>> = new Array(count);
     for (let i = 0; i < count; i++) {
         const mask = reader.readU8();
@@ -1690,7 +1711,7 @@ function readComponentEntry(
             if (section === 'componentStates') {
                 return [name, { color: reader.readCompactNumber() }];
             } else {
-                const count = reader.readVarUint();
+                const count = reader.readBoundedCount(4096, 2);
                 const patches: SimplePatch[] = new Array(count);
                 for (let i = 0; i < count; i++) {
                     patches[i] = {
@@ -2157,14 +2178,21 @@ export function decodeFastBinaryPacket(
             return undefined;
         }
         const sessionFlags = reader.readU8();
-        if (sessionFlags & SESSION_FLAG_RESET) {
-            session.resetRx();
+        const resetRx = (sessionFlags & SESSION_FLAG_RESET) !== 0;
+        const baseStrings = resetRx ? [] : session.rxStrings;
+        const newCount = reader.readBoundedCount(MAX_SESSION_ALIASES, 1);
+        if (baseStrings.length + newCount > MAX_SESSION_ALIASES) {
+            return undefined;
         }
-        const newCount = reader.readVarUint();
-        for (let i = 0; i < newCount; i++) {
-            session.rxStrings.push(reader.readRawString());
+        let stagedStrings: string[] | undefined;
+        if (newCount > 0) {
+            stagedStrings = new Array(newCount);
+            for (let i = 0; i < newCount; i++) {
+                stagedStrings[i] = reader.readRawString();
+            }
         }
-        reader.strings = session.rxStrings;
+        reader.baseStrings = baseStrings;
+        reader.stagedStrings = stagedStrings;
 
         const flags1 = reader.readU8();
         const flags2 = (flags1 & FLAG_HAS_SECTION_2) ? reader.readU8() : 0;
@@ -2179,7 +2207,7 @@ export function decodeFastBinaryPacket(
         if (flags1 & FLAG_HAS_DEST_STRING) {
             commMsg.destination = reader.readStringRef();
         } else if (flags1 & FLAG_HAS_DEST_ARRAY) {
-            const count = reader.readVarUint();
+            const count = reader.readBoundedCount(4096, 1);
             const dests: string[] = new Array(count);
             for (let i = 0; i < count; i++) {
                 dests[i] = reader.readStringRef();
@@ -2204,11 +2232,11 @@ export function decodeFastBinaryPacket(
             };
         }
         if (flags1 & FLAG_HAS_INPUTS) {
-            const entityCount = reader.readVarUint();
+            const entityCount = reader.readBoundedCount(4096, 2);
             const inputs: Array<[string, Array<Record<string, any>>]> = new Array(entityCount);
             for (let i = 0; i < entityCount; i++) {
                 const uuid = reader.readStringRef();
-                const cmdCount = reader.readVarUint();
+                const cmdCount = reader.readBoundedCount(4096, 3);
                 const cmds: Array<Record<string, any>> = new Array(cmdCount);
                 for (let j = 0; j < cmdCount; j++) {
                     const seq = reader.readCompactUint();
@@ -2248,7 +2276,7 @@ export function decodeFastBinaryPacket(
             innerMsg.inputs = inputs;
         }
         if (flags2 & FLAG2_HAS_INPUT_ACKS) {
-            const count = reader.readVarUint();
+            const count = reader.readBoundedCount(4096, 4);
             const acks: Array<[string, { seq: number; state: Record<string, any> }]> = new Array(count);
             for (let i = 0; i < count; i++) {
                 const uuid = reader.readStringRef();
@@ -2261,7 +2289,7 @@ export function decodeFastBinaryPacket(
 
         let deltaUuids: string[] | undefined;
         if (flags2 & FLAG2_HAS_DELTAS) {
-            const count = reader.readVarUint();
+            const count = reader.readBoundedCount(16384, 2);
             const delta: Array<[string, Record<string, any>]> = new Array(count);
             deltaUuids = new Array(count);
             for (let i = 0; i < count; i++) {
@@ -2276,7 +2304,7 @@ export function decodeFastBinaryPacket(
                     const subFlags = header >> 2;
                     const entityDelta: Record<string, any> = {};
                     if (subFlags & DELTA_MULTI_HAS_STATES) {
-                        const sCount = reader.readVarUint();
+                        const sCount = reader.readBoundedCount(256, 2);
                         const states: Array<[string, any]> = new Array(sCount);
                         for (let j = 0; j < sCount; j++) {
                             states[j] = readComponentEntry(reader, 'componentStates', sentAt);
@@ -2284,7 +2312,7 @@ export function decodeFastBinaryPacket(
                         entityDelta.componentStates = states;
                     }
                     if (subFlags & DELTA_MULTI_HAS_DELTAS) {
-                        const dCount = reader.readVarUint();
+                        const dCount = reader.readBoundedCount(256, 2);
                         const deltas: Array<[string, any]> = new Array(dCount);
                         for (let j = 0; j < dCount; j++) {
                             deltas[j] = readComponentEntry(reader, 'componentDeltas', sentAt);
@@ -2292,7 +2320,7 @@ export function decodeFastBinaryPacket(
                         entityDelta.componentDeltas = deltas;
                     }
                     if (subFlags & DELTA_MULTI_HAS_REMOVES) {
-                        const rCount = reader.readVarUint();
+                        const rCount = reader.readBoundedCount(256, 1);
                         const removes: string[] = new Array(rCount);
                         for (let j = 0; j < rCount; j++) {
                             removes[j] = reader.readStringRef();
@@ -2324,7 +2352,7 @@ export function decodeFastBinaryPacket(
                 }
                 innerMsg.movementTimestamps = ts;
             } else {
-                const count = reader.readVarUint();
+                const count = reader.readBoundedCount(16384, 2);
                 const ts: Array<[string, number]> = new Array(count);
                 for (let i = 0; i < count; i++) {
                     ts[i] = [reader.readStringRef(), reader.readTimestamp(sentAt)];
@@ -2342,7 +2370,7 @@ export function decodeFastBinaryPacket(
                 }
                 innerMsg.movementSequences = seqs;
             } else {
-                const count = reader.readVarUint();
+                const count = reader.readBoundedCount(16384, 2);
                 const seqs: Array<[string, number]> = new Array(count);
                 for (let i = 0; i < count; i++) {
                     seqs[i] = [reader.readStringRef(), reader.readCompactUint()];
@@ -2352,12 +2380,23 @@ export function decodeFastBinaryPacket(
         }
 
         if (flags2 & FLAG2_HAS_STATE_HASHES) {
-            const count = reader.readVarUint();
+            const count = reader.readBoundedCount(16384, 5);
             const hashes: Array<[string, number]> = new Array(count);
             for (let i = 0; i < count; i++) {
                 hashes[i] = [reader.readStringRef(), reader.readU32()];
             }
             innerMsg.stateHashes = hashes;
+        }
+
+        // Commit staged session string mutations only after the full packet
+        // decoded cleanly so malformed/truncated frames never corrupt RX state.
+        if (resetRx) {
+            session.resetRx();
+        }
+        if (stagedStrings) {
+            for (let i = 0; i < stagedStrings.length; i++) {
+                session.rxStrings.push(stagedStrings[i]);
+            }
         }
 
         commMsg.message = {
@@ -2368,6 +2407,7 @@ export function decodeFastBinaryPacket(
     } catch {
         return undefined;
     } finally {
-        pooledReader.strings = [];
+        pooledReader.baseStrings = [];
+        pooledReader.stagedStrings = undefined;
     }
 }

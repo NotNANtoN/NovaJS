@@ -26,8 +26,11 @@ import {
     makeFireLogShot,
     pushShot, appendShot, newShotsAfter,
     getFireIntentDelta,
+    isFireIntentSnapshotDirty,
     applyFireIntentDelta,
     getFireLogDelta,
+    isFireLogSnapshotDirty,
+    isShotImpactSnapshotDirty,
     applyFireLogDelta } from './fire_sync';
 import { ServerClockOffsetResource } from 'nova_ecs/plugins/multiplayer_plugin';
 import { CombatAuthority, CombatAuthorityComponent, CombatLedger } from './combat_resources';
@@ -549,5 +552,32 @@ describe('clock skew protection with ServerClockOffsetResource', () => {
         expect(world.entities.has(predictedId)).toBeFalse();
         expect(sync.spawnedSeqs.has(5)).toBeFalse();
         expect(sync.highestRejectedSeq).toBe(5);
+    });
+
+    it('emits out-of-order rejectedSeqs via set difference and tracks snapshot dirtiness without false negatives', () => {
+        const prev = { shots: [], rejectedSeqs: [10] };
+        const curr = { shots: [], rejectedSeqs: [8, 10] };
+
+        expect(isFireLogSnapshotDirty(prev, prev)).toBeFalse();
+        expect(isFireLogSnapshotDirty(prev, curr)).toBeTrue();
+
+        const delta = getFireLogDelta(prev, curr);
+        expect(delta).toBeDefined();
+        expect(delta?.rejectedSeqs).toEqual([8]);
+
+        const applied = applyFireLogDelta({ shots: [], rejectedSeqs: [10] }, delta!);
+        expect(applied.rejectedSeqs).toEqual([8, 10]);
+        expect(getFireLogDelta(applied, curr)).toBeUndefined();
+        expect(isFireLogSnapshotDirty(applied, curr)).toBeFalse();
+
+        const intentA = { shots: [{ seq: 1, weaponId: 'blaster', seed: 1, exitIndex: 0 }] };
+        const intentB = { shots: [...intentA.shots, { seq: 2, weaponId: 'blaster', seed: 2, exitIndex: 0 }] };
+        expect(isFireIntentSnapshotDirty(intentA, { shots: [...intentA.shots] })).toBeFalse();
+        expect(isFireIntentSnapshotDirty(intentA, intentB)).toBeTrue();
+
+        const impactA = { impacts: [{ impactSeq: 1, seq: 1, at: 10, position: new Position(0, 0) }] };
+        const impactB = { impacts: [...impactA.impacts, { impactSeq: 2, seq: 2, at: 20, position: new Position(1, 1) }] };
+        expect(isShotImpactSnapshotDirty(impactA, { impacts: [...impactA.impacts] })).toBeFalse();
+        expect(isShotImpactSnapshotDirty(impactA, impactB)).toBeTrue();
     });
 });

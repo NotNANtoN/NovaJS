@@ -80,6 +80,7 @@ staging_dir="$(mktemp -d "${parent}/.novajs-data-staging.XXXXXX")"
 archive_path="${work_dir}/${archive_name}"
 backup_dir=''
 original_moved=0
+target_replaced=0
 installed_target=0
 
 cleanup() {
@@ -87,7 +88,7 @@ cleanup() {
     if [[ -n "$staging_dir" && -e "$staging_dir" ]]; then
         rm -rf "$staging_dir"
     fi
-    if [[ "$installed_target" -eq 0 && -e "$data_dir" ]]; then
+    if [[ "$target_replaced" -eq 1 && "$installed_target" -eq 0 && -e "$data_dir" ]]; then
         rm -rf "$data_dir"
     fi
     if [[ "$original_moved" -eq 1 && -e "$backup_dir" \
@@ -153,6 +154,7 @@ if [[ -e "$data_dir" ]]; then
     original_moved=1
 fi
 mv "$staging_dir" "$data_dir"
+target_replaced=1
 staging_dir=''
 printf '%s\n' "$expected" > "${data_dir}/.nova-data.sha256"
 chmod 0644 "${data_dir}/.nova-data.sha256"

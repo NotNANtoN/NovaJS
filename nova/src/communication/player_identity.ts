@@ -1,6 +1,7 @@
 import { v4 as uuid } from 'uuid';
+import { normalizeRealmMode, type RealmGameMode } from '../nova_plugin/realm';
 
-export type PlayerIdentityRealm = 'story' | 'ffa_mega' | 'ffa' | 'conquest';
+export type PlayerIdentityRealm = RealmGameMode;
 
 export const PLAYER_TOKEN_STORAGE_KEY = 'nova.playerToken';
 export const FFA_MEGA_PLAYER_TOKEN_STORAGE_KEY = 'nova.ffaMegaPlayerToken';
@@ -11,10 +12,7 @@ export const GAME_MODE_STORAGE_KEY = 'novaGameMode';
 export function normalizePlayerIdentityRealm(
     value: unknown,
 ): PlayerIdentityRealm {
-    if (value === 'conquest' || value === 'ffa' || value === 'ffa_mega') {
-        return value;
-    }
-    return 'story';
+    return normalizeRealmMode(value);
 }
 
 export function playerTokenStorageKeyForRealm(

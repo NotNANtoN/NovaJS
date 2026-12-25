@@ -105,4 +105,42 @@ describe('SocketChannelServer duplicate-token session eviction', () => {
         ws2.emit('close');
         expect(server.clients.size).toBe(0);
     });
+
+    it('ignores incoming sockets already in CLOSING or CLOSED state without throwing, leaking, or evicting live sessions', () => {
+        const wss = new EventEmitter();
+        const warn = jasmine.createSpy('warn');
+        const server = new SocketChannelServer({
+            wss: wss as unknown as WebSocketServer,
+            timeout: 30_000,
+            warn,
+        });
+
+        const liveWs = new MockWsSocket();
+        const req = {
+            url: '/?playerToken=live-pilot-token',
+            headers: { host: 'localhost' },
+        } as http.IncomingMessage;
+        wss.emit('connection', liveWs as unknown as WebSocket, req);
+        const liveId = [...server.clients][0]!;
+        expect(server.hasClient(liveId)).toBeTrue();
+
+        const closedWs = new MockWsSocket();
+        closedWs.readyState = 3; // CLOSED
+        expect(() => {
+            wss.emit('connection', closedWs as unknown as WebSocket, req);
+        }).not.toThrow();
+
+        const closingWs = new MockWsSocket();
+        closingWs.readyState = 2; // CLOSING
+        expect(() => {
+            wss.emit('connection', closingWs as unknown as WebSocket, req);
+        }).not.toThrow();
+
+        expect(server.clients.size).toBe(1);
+        expect(server.hasClient(liveId)).toBeTrue();
+        expect(liveWs.closeCalls).toEqual([]);
+
+        liveWs.emit('close');
+        expect(server.hasClient(liveId)).toBeFalse();
+    });
 });

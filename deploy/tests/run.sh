@@ -230,8 +230,129 @@ EOF
     ((tests_run += 1))
 }
 
+test_backup_env_overrides() {
+    local fake_bin="${work_dir}/backup-env-bin"
+    local env_file="${work_dir}/backup-override.env"
+    local s3_log="${work_dir}/s3cmd-override.log"
+    local s3_ls_log="${work_dir}/s3cmd-ls.log"
+    local five_days_ago
+    local one_day_ago
+    local old_url
+    local recent_url
+
+    mkdir -p "$fake_bin"
+    five_days_ago="$(
+        date -u -v-5d +%F 2>/dev/null \
+            || date -u -d '5 days ago' +%F
+    )"
+    one_day_ago="$(
+        date -u -v-1d +%F 2>/dev/null \
+            || date -u -d '1 day ago' +%F
+    )"
+    old_url='s3://novajs-assets/custom/backups/players-five-days.json'
+    recent_url='s3://novajs-assets/custom/backups/players-one-day.json'
+    cat >"$env_file" <<'EOF'
+LINODE_BASE_URL=https://us-east-1.linodeobjects.com
+LINODE_REGION=us-east-1
+LINODE_BUCKET_NAME=novajs-assets
+LINODE_BUCKET_KEY=test-key
+LINODE_SECRET_KEY=test-secret
+NOVA_PLAYER_BACKUP_RETENTION_DAYS=3
+NOVA_PLAYER_BACKUP_PREFIX=custom/backups
+EOF
+    cat >"${fake_bin}/s3cmd" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+for argument in "$@"; do
+    if [[ "$argument" == 'ls' ]]; then
+        printf '%s\n' "${*: -1}" >>"$S3_LS_LOG"
+        printf '%s 03:17 100 %s\n' "$OLD_DATE" "$OLD_URL"
+        printf '%s 03:17 100 %s\n' "$RECENT_DATE" "$RECENT_URL"
+        exit 0
+    fi
+    if [[ "$argument" == 'rm' ]]; then
+        printf '%s\n' "${*: -1}" >>"$S3_LOG"
+        exit 0
+    fi
+done
+exit 0
+EOF
+    chmod +x "${fake_bin}/s3cmd"
+
+    # Unset outer env vars so overrides MUST come from .env
+    env -u NOVA_PLAYER_BACKUP_RETENTION_DAYS -u NOVA_PLAYER_BACKUP_PREFIX \
+        PATH="${fake_bin}:${PATH}" \
+        NOVA_ENV_FILE="$env_file" \
+        OLD_DATE="$five_days_ago" RECENT_DATE="$one_day_ago" \
+        OLD_URL="$old_url" RECENT_URL="$recent_url" \
+        S3_LOG="$s3_log" S3_LS_LOG="$s3_ls_log" \
+        "$repo_root/deploy/backup_player_data.sh" --prune-only \
+        >/dev/null
+    assert_contains "$s3_ls_log" 's3://novajs-assets/custom/backups/'
+    assert_contains "$s3_log" "$old_url"
+    assert_not_contains "$s3_log" "$recent_url"
+    ((tests_run += 1))
+}
+
+test_fetch_nova_data_preserves_existing_on_failure() {
+    local data_dir="${work_dir}/Nova_Data"
+    local fake_bin="${work_dir}/fetch-bin"
+    local old_sha='1111111111111111111111111111111111111111111111111111111111111111'
+    local new_sha='2222222222222222222222222222222222222222222222222222222222222222'
+
+    mkdir -p "${data_dir}/Nova Files" "${data_dir}/Plug-ins" "$fake_bin"
+    printf 'existing-retail-data' >"${data_dir}/Nova Files/sentinel.ndat"
+    printf '%s\n' "$old_sha" >"${data_dir}/.nova-data.sha256"
+
+    cat >"${fake_bin}/curl" <<'EOF'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+out=''
+while (( $# > 0 )); do
+    if [[ "$1" == '--output' ]]; then
+        out="$2"
+        shift 2
+        continue
+    fi
+    shift
+done
+printf 'corrupted-archive-bytes' >"$out"
+EOF
+    chmod +x "${fake_bin}/curl"
+
+    if PATH="${fake_bin}:${PATH}" \
+        NOVA_DATA_DIR="$data_dir" \
+        NOVA_DATA_SHA256="$new_sha" \
+        NOVA_DATA_URL='https://example.invalid/nova-data.tar.gz' \
+        bash "$repo_root/scripts/fetch_nova_data.sh" >/dev/null 2>&1; then
+        fail 'fetch_nova_data.sh unexpectedly succeeded with mismatched checksum'
+    fi
+    if [[ ! -f "${data_dir}/Nova Files/sentinel.ndat" ]]; then
+        fail 'fetch_nova_data.sh deleted existing Nova_Data after a failed refresh'
+    fi
+    assert_contains "${data_dir}/Nova Files/sentinel.ndat" 'existing-retail-data'
+    assert_contains "${data_dir}/.nova-data.sha256" "$old_sha"
+    ((tests_run += 1))
+}
+
+test_updater_skips_self_overwrite_and_rolls_back() {
+    assert_contains "$repo_root/deploy/novajs-updater.sh" \
+        '"${asset_targets[$index]}" == "${deploy_dir}/scripts/novajs-updater.sh"'
+    assert_contains "$repo_root/deploy/novajs-updater.sh" \
+        'rollback_image="ghcr.io/${image_repository}@${current_digest}"'
+    assert_contains "$repo_root/deploy/novajs-updater.sh" \
+        'NOVA_IMAGE="$rollback_image"'
+    bash -n "$repo_root/deploy/novajs-updater.sh"
+    bash -n "$repo_root/deploy/backup_player_data.sh"
+    bash -n "$repo_root/scripts/fetch_nova_data.sh"
+    ((tests_run += 1))
+}
+
 test_caddy_rendering
 test_asset_validation_rejects_bad_compose
 test_hostname_detection
 test_backup_retention
+test_backup_env_overrides
+test_fetch_nova_data_preserves_existing_on_failure
+test_updater_skips_self_overwrite_and_rolls_back
 printf 'Ran %s deployment test groups; 0 failed.\n' "$tests_run"

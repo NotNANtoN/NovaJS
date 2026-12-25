@@ -5,9 +5,11 @@ import { World } from 'nova_ecs/world';
 import {
     createInitialPlayerState,
     decodePlayerState,
+    filterPlayerStateDeltaForObserver,
     formatGameDate,
     PlayerStateComponent,
     PlayerStatePlugin,
+    projectPlayerStateForObserver,
     setMissionBit,
     toPersistentPlayerState,
 } from './player_state';
@@ -142,6 +144,29 @@ describe('PlayerStatePlugin delta replication', () => {
                 path: ['missionBits', 10],
                 value: true,
             },
+        ]);
+    });
+
+    it('preserves conquestFaction in observer projections and observer delta filtering', () => {
+        const state = {
+            ...createInitialPlayerState(),
+            gameMode: 'conquest' as const,
+            conquestFaction: 'auroran' as const,
+            credits: 999_999,
+            holds: [{ commodity: 'Silicates', tons: 10, isMissionCargo: false }],
+        };
+        const projected = projectPlayerStateForObserver(state) as Record<string, unknown>;
+        expect(projected.conquestFaction).toBe('auroran');
+        expect(projected.gameMode).toBe('conquest');
+        expect(projected.credits).toBe(0);
+        expect(projected.holds).toEqual([]);
+
+        const filtered = filterPlayerStateDeltaForObserver([
+            { op: 'replace', path: ['conquestFaction'], value: 'federation' },
+            { op: 'replace', path: ['credits'], value: 123_456 },
+        ], undefined) as Array<{ op: string; path: unknown[]; value: unknown }>;
+        expect(filtered).toEqual([
+            { op: 'replace', path: ['conquestFaction'], value: 'federation' },
         ]);
     });
 });

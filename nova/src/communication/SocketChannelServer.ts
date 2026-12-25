@@ -74,6 +74,10 @@ export class SocketChannelServer implements ChannelServer {
         return new Set(this.clientMap.keys());
     }
 
+    hasClient(clientId: string): boolean {
+        return this.clientMap.has(clientId);
+    }
+
     private sendRawIfOpen(destination: string,
         socketMessage: SocketMessage): boolean {
 
@@ -81,9 +85,8 @@ export class SocketChannelServer implements ChannelServer {
         if (!client) {
             this.warn(`No such client ${destination}`);
         } else if (client.socket.readyState === WebSocket.OPEN) {
-            const encoded = SocketMessage.encode(socketMessage);
-            const binary = tryEncodeFastBinaryPacket(encoded, client.binarySession);
-            client.socket.send(binary ?? JSON.stringify(encoded));
+            const binary = tryEncodeFastBinaryPacket(socketMessage, client.binarySession);
+            client.socket.send(binary ?? JSON.stringify(socketMessage));
             return true;
         }
         return false;
@@ -124,6 +127,19 @@ export class SocketChannelServer implements ChannelServer {
 
     /** Handles when a client first connects */
     private onConnect(webSocket: WebSocket, request?: http.IncomingMessage) {
+        // Guard against already-closing/closed incoming sockets before evicting
+        // existing sessions, mutating clientMap, or starting keepalive timers.
+        if (
+            webSocket.readyState !== WebSocket.CONNECTING
+            && webSocket.readyState !== WebSocket.OPEN
+        ) {
+            webSocket.on("error", () => {});
+            const state = webSocket.readyState === WebSocket.CLOSING
+                ? "CLOSING" : "CLOSED";
+            this.warn(`Ignoring incoming socket in ${state} state`);
+            return;
+        }
+
         const clientUUID = v4();
         // This uuid is used only for communication and
         // has nothing to do with the game engine's uuids
@@ -146,21 +162,19 @@ export class SocketChannelServer implements ChannelServer {
         this.clientMap.set(clientUUID, client);
         this.resetClientTimeout(clientUUID);
 
-        if (webSocket.readyState === WebSocket.CONNECTING) {
-            webSocket.on("open", () => {
-                this.clientConnect.next(clientUUID);
-            });
-        } else if (webSocket.readyState === WebSocket.OPEN) {
-            this.clientConnect.next(clientUUID);
-        } else {
-            const state = webSocket.readyState === WebSocket.CLOSING
-                ? "CLOSING" : "CLOSED";
-            throw new Error(`Expected socket to be in CONNECTING or CONNECTED state but it was ${state}`);
-        }
-
         webSocket.on("message", this.handleMessageFromClient.bind(this, clientUUID));
         webSocket.on("close", this.handleClientClose.bind(this, clientUUID));
         webSocket.on("error", () => {});
+
+        if (webSocket.readyState === WebSocket.CONNECTING) {
+            webSocket.on("open", () => {
+                if (this.clientMap.has(clientUUID)) {
+                    this.clientConnect.next(clientUUID);
+                }
+            });
+        } else {
+            this.clientConnect.next(clientUUID);
+        }
     }
 
     private evictDuplicateToken(playerToken: string) {

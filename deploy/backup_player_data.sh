@@ -3,8 +3,6 @@ set -Eeuo pipefail
 
 deploy_dir="${NOVA_DEPLOY_DIR:-/opt/novajs}"
 env_file="${NOVA_ENV_FILE:-${deploy_dir}/.env}"
-retention_days="${NOVA_PLAYER_BACKUP_RETENTION_DAYS:-14}"
-object_prefix="${NOVA_PLAYER_BACKUP_PREFIX:-novajs/player-backups}"
 work_dir=''
 listing_file=''
 
@@ -27,6 +25,9 @@ set -a
 # shellcheck disable=SC1090
 . "$env_file"
 set +a
+
+retention_days="${NOVA_PLAYER_BACKUP_RETENTION_DAYS:-14}"
+object_prefix="${NOVA_PLAYER_BACKUP_PREFIX:-novajs/player-backups}"
 
 if [[ ! "$retention_days" =~ ^[1-9][0-9]*$ ]]; then
     printf '%s\n' \

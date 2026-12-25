@@ -119,4 +119,33 @@ describe('lossless WebP cache', () => {
 
         expect(maxActive).toBe(1);
     });
+
+    it('enforces maxEntries LRU cap and evicts failed promises so retries succeed', async () => {
+        let calls = 0;
+        const cache = new LosslessWebPCache(async png => {
+            calls++;
+            if (calls === 1) {
+                throw new Error('transient sharp failure');
+            }
+            return Buffer.from(png);
+        }, 2);
+        const png = fixturePng();
+
+        // Rejected promise is deleted so retry runs encode again and succeeds.
+        await expectAsync(cache.get('k1', png)).toBeRejectedWithError(/transient/);
+        expect(cache.size).toBe(0);
+        await cache.get('k1', png);
+        await cache.get('k2', png);
+        // Touch k1 to make k2 the LRU entry.
+        await cache.get('k1', png);
+        await cache.get('k3', png);
+        expect(cache.size).toBe(2);
+
+        const callsBefore = calls;
+        // k1 should still be cached; k2 was evicted and must re-encode.
+        await cache.get('k1', png);
+        expect(calls).toBe(callsBefore);
+        await cache.get('k2', png);
+        expect(calls).toBe(callsBefore + 1);
+    });
 });

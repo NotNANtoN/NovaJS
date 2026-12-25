@@ -8,10 +8,13 @@ import { idsPath, dataPath, settingsPrefix } from "../common/GameDataPaths";
 import { GameDataInterface } from "../../../novadatainterface/GameDataInterface";
 import { NovaDataType } from "../../../novadatainterface/NovaDataInterface";
 import { PlayerStore, publicPilotId } from "./player_store";
-import { combatLedger, CombatShopRequest, isShipGrantSource,
+import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
+import { combatLedger, CombatShopRequest, copyCombatResources, isShipGrantSource,
     makePlayerDataWithCombatResources as makePlayerData } from '../nova_plugin/combat_resources';
-import { createInitialPlayerState, decodePlayerState, PlayerState, PlayerStateCodec } from '../nova_plugin/player_state';
-import { setupHttpLimiter } from './http_limiter';
+import { isArenaMode } from '../nova_plugin/conquest_config';
+import { createInitialPlayerState, decodePlayerState, PlayerState, PlayerStateCodec, toPersistentPlayerState } from '../nova_plugin/player_state';
+import { syncFlightRecordRevision } from '../nova_plugin/server_plugin';
+import { negotiateEncoding, setupHttpLimiter, UNCOMPRESSIBLE_ASSET_PATTERN } from './http_limiter';
 import { DebugRouteOptions, setupDebugRoutes } from './debug_routes';
 import { LosslessWebPCache } from './lossless_webp';
 import {
@@ -22,6 +25,8 @@ import { PlanetBarChatStore } from './planet_bar_chat';
 import { recordServerLog, redactPilotToken, redactSensitiveTokens } from './server_log_buffer';
 import { injectPerfStatsMeta, isProductionEnv, perfStatsEnabledFromEnv } from '../common/perf_stats';
 import { installPerfStats } from './perf_stats_route';
+
+export { negotiateEncoding };
 
 export interface SetupPerfStatsOptions {
     enabled?: boolean;
@@ -40,17 +45,6 @@ export function gameDataCacheControl(requestPath: string): string {
     return /\.(?:png|webp|mp3)$/i.test(requestPath)
         ? IMMUTABLE_ASSET_CACHE
         : REVALIDATE_METADATA_CACHE;
-}
-
-export function negotiateEncoding(
-    acceptEncoding: string | string[] | undefined,
-): 'br' | 'gzip' | undefined {
-    const header = Array.isArray(acceptEncoding)
-        ? acceptEncoding.join(',')
-        : (acceptEncoding ?? '');
-    if (/\bbr\b/i.test(header)) return 'br';
-    if (/\bgzip\b/i.test(header)) return 'gzip';
-    return undefined;
 }
 
 function compressBuffer(
@@ -85,7 +79,7 @@ export function setupRoutes(gameData: GameDataInterface, app: Express, htmlPath:
 function compressionMiddleware(req: express.Request, res: express.Response,
     next: express.NextFunction) {
     const preferred = negotiateEncoding(req.headers['accept-encoding']);
-    if (!preferred || /\.(?:png|webp|mp3)(?:$|\?)/i.test(req.path)) {
+    if (!preferred || UNCOMPRESSIBLE_ASSET_PATTERN.test(req.path)) {
         next();
         return;
     }
@@ -159,9 +153,13 @@ class GameDataServer {
     private readonly compressedFileCache = new Map<string, Promise<CachedCompressedAsset>>();
     private readonly compressedFileMtime = new Map<string, number>();
     private preloadedBuffers?: Promise<{ json: Buffer; gzip: Buffer; br: Buffer; etag: string }>;
+    private cachedIndexHtml?: { htmlMtimeMs: number; bundleMtimeMs: number; html: string };
+    private cachedIdsRef?: object;
+    private cachedIdSets = new Map<string, Set<string>>();
 
-    private getCachedFile(filePath: string): Promise<CachedCompressedAsset> {
-        const mtimeMs = fs.statSync(filePath).mtimeMs;
+    private async getCachedFile(filePath: string): Promise<CachedCompressedAsset> {
+        const stat = await fs.promises.stat(filePath);
+        const mtimeMs = stat.mtimeMs;
         const cached = this.compressedFileCache.get(filePath);
         if (cached && this.compressedFileMtime.get(filePath) === mtimeMs) {
             return cached;
@@ -178,7 +176,52 @@ class GameDataServer {
             return { mtimeMs, raw, gzip: gzipBuf, br: brBuf, etag };
         })();
         this.compressedFileCache.set(filePath, promise);
+        void promise.catch(() => {
+            if (this.compressedFileCache.get(filePath) === promise) {
+                this.compressedFileCache.delete(filePath);
+                this.compressedFileMtime.delete(filePath);
+            }
+        });
         return promise;
+    }
+
+    private sendNegotiatedBuffers(
+        req: express.Request,
+        res: express.Response,
+        options: {
+            raw: Buffer;
+            gzip: Buffer;
+            br: Buffer;
+            etag: string;
+            contentType: string;
+            cacheControl?: string;
+        },
+    ): void {
+        if (options.cacheControl !== undefined) {
+            res.setHeader('Cache-Control', options.cacheControl);
+        }
+        res.setHeader('ETag', options.etag);
+        res.setHeader('Vary', 'Accept-Encoding');
+
+        if (req.headers['if-none-match'] === options.etag) {
+            res.status(304).end();
+            return;
+        }
+
+        const encoding = negotiateEncoding(req.headers['accept-encoding']);
+        res.setHeader('Content-Type', options.contentType);
+        if (encoding === 'br' && options.br.length < options.raw.length) {
+            res.setHeader('Content-Encoding', 'br');
+            res.setHeader('Content-Length', options.br.length);
+            res.status(200).end(req.method === 'HEAD' ? undefined : options.br);
+        } else if (encoding === 'gzip' && options.gzip.length < options.raw.length) {
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Content-Length', options.gzip.length);
+            res.status(200).end(req.method === 'HEAD' ? undefined : options.gzip);
+        } else {
+            res.setHeader('Content-Length', options.raw.length);
+            res.status(200).end(req.method === 'HEAD' ? undefined : options.raw);
+        }
     }
 
     private async serveCompressedAsset(
@@ -190,29 +233,14 @@ class GameDataServer {
     ): Promise<void> {
         try {
             const asset = await this.getCachedFile(filePath);
-            res.setHeader('Cache-Control', cacheControl(asset.mtimeMs));
-            res.setHeader('ETag', asset.etag);
-            res.setHeader('Vary', 'Accept-Encoding');
-
-            if (req.headers['if-none-match'] === asset.etag) {
-                res.status(304).end();
-                return;
-            }
-
-            const encoding = negotiateEncoding(req.headers['accept-encoding']);
-            res.setHeader('Content-Type', contentType);
-            if (encoding === 'br' && asset.br.length < asset.raw.length) {
-                res.setHeader('Content-Encoding', 'br');
-                res.setHeader('Content-Length', asset.br.length);
-                res.end(req.method === 'HEAD' ? undefined : asset.br);
-            } else if (encoding === 'gzip' && asset.gzip.length < asset.raw.length) {
-                res.setHeader('Content-Encoding', 'gzip');
-                res.setHeader('Content-Length', asset.gzip.length);
-                res.end(req.method === 'HEAD' ? undefined : asset.gzip);
-            } else {
-                res.setHeader('Content-Length', asset.raw.length);
-                res.end(req.method === 'HEAD' ? undefined : asset.raw);
-            }
+            this.sendNegotiatedBuffers(req, res, {
+                raw: asset.raw,
+                gzip: asset.gzip,
+                br: asset.br,
+                etag: asset.etag,
+                contentType,
+                cacheControl: cacheControl(asset.mtimeMs),
+            });
         } catch {
             res.status(404).send('Not found');
         }
@@ -220,7 +248,7 @@ class GameDataServer {
 
     private getPreloadedBuffers(): Promise<{ json: Buffer; gzip: Buffer; br: Buffer; etag: string }> {
         if (!this.preloadedBuffers) {
-            this.preloadedBuffers = (async () => {
+            const promise = (async () => {
                 const data = this.gameData.preloadData ? await this.gameData.preloadData : {};
                 const jsonString = JSON.stringify(data);
                 const json = Buffer.from(jsonString, 'utf8');
@@ -232,8 +260,60 @@ class GameDataServer {
                 const etag = `W/"${json.length.toString(16)}-${hash.slice(0, 16)}"`;
                 return { json, gzip: gzipBuf, br: brBuf, etag };
             })();
+            this.preloadedBuffers = promise;
+            void promise.catch(() => {
+                if (this.preloadedBuffers === promise) {
+                    this.preloadedBuffers = undefined;
+                }
+            });
         }
         return this.preloadedBuffers;
+    }
+
+    private async getIndexHtml(): Promise<string> {
+        const [htmlStat, bundleStat] = await Promise.all([
+            fs.promises.stat(this.htmlPath),
+            fs.promises.stat(this.bundlePath),
+        ]);
+        const cached = this.cachedIndexHtml;
+        if (
+            cached
+            && cached.htmlMtimeMs === htmlStat.mtimeMs
+            && cached.bundleMtimeMs === bundleStat.mtimeMs
+        ) {
+            return cached.html;
+        }
+        const rawHtml = await fs.promises.readFile(this.htmlPath, 'utf8');
+        const bundleVersion = Math.floor(bundleStat.mtimeMs);
+        let html = rawHtml.replace(
+            'browser_bundle.js',
+            `browser_bundle.js?v=${bundleVersion}`,
+        );
+        html = injectPerfStatsMeta(html, this.perfStatsEnabled);
+        this.cachedIndexHtml = {
+            htmlMtimeMs: htmlStat.mtimeMs,
+            bundleMtimeMs: bundleStat.mtimeMs,
+            html,
+        };
+        return html;
+    }
+
+    private async validIdsForType(name: string): Promise<Set<string> | undefined> {
+        const ids = await this.gameData.ids;
+        if (this.cachedIdsRef !== ids) {
+            this.cachedIdsRef = ids;
+            this.cachedIdSets.clear();
+        }
+        let idSet = this.cachedIdSets.get(name);
+        if (!idSet) {
+            const list = (ids as Record<string, unknown>)[name];
+            if (!Array.isArray(list)) {
+                return undefined;
+            }
+            idSet = new Set(list as string[]);
+            this.cachedIdSets.set(name, idSet);
+        }
+        return idSet;
     }
 
     private readonly perfStatsEnabled: boolean;
@@ -311,32 +391,17 @@ class GameDataServer {
         }
 
         this.app.all('/preloadData.json', async (req, res) => {
-            res.setHeader('Cache-Control', REVALIDATE_METADATA_CACHE);
             try {
                 const { json, gzip: gzipBuf, br: brBuf, etag } = await this.getPreloadedBuffers();
-                res.setHeader('ETag', etag);
-                res.setHeader('Vary', 'Accept-Encoding');
-
-                if (req.headers['if-none-match'] === etag) {
-                    res.status(304).end();
-                    return;
-                }
-
-                const encoding = negotiateEncoding(req.headers['accept-encoding']);
-                res.setHeader('Content-Type', 'application/json; charset=utf-8');
-                if (encoding === 'br' && brBuf.length < json.length) {
-                    res.setHeader('Content-Encoding', 'br');
-                    res.setHeader('Content-Length', brBuf.length);
-                    res.status(200).end(req.method === 'HEAD' ? undefined : brBuf);
-                } else if (encoding === 'gzip' && gzipBuf.length < json.length) {
-                    res.setHeader('Content-Encoding', 'gzip');
-                    res.setHeader('Content-Length', gzipBuf.length);
-                    res.status(200).end(req.method === 'HEAD' ? undefined : gzipBuf);
-                } else {
-                    res.setHeader('Content-Length', json.length);
-                    res.status(200).end(req.method === 'HEAD' ? undefined : json);
-                }
-            } catch (err) {
+                this.sendNegotiatedBuffers(req, res, {
+                    raw: json,
+                    gzip: gzipBuf,
+                    br: brBuf,
+                    etag,
+                    contentType: 'application/json; charset=utf-8',
+                    cacheControl: REVALIDATE_METADATA_CACHE,
+                });
+            } catch {
                 res.status(500).send('Failed to serve preload data');
             }
         });
@@ -471,8 +536,28 @@ class GameDataServer {
                 const protectedState = { ...state, fuel: baseline.fuel,
                     shipId: baseline.shipId, combatResources: existing?.combatResources };
                 const ship = req.body?.ship;
+                let decodedShip: EncodedEntity | undefined;
+                if (ship !== undefined) {
+                    const shipResult = EncodedEntity.decode(ship);
+                    if (shipResult._tag === 'Left') {
+                        res.status(400).send('Invalid ship snapshot');
+                        return;
+                    }
+                    decodedShip = shipResult.right;
+                }
+                const replaceCurrent = req.body?.replaceCurrent;
+                const replaceShip = req.body?.replaceShip;
+                let decodedReplaceShip: EncodedEntity | undefined;
+                if (replaceCurrent && typeof replaceCurrent === 'object' && replaceShip !== undefined) {
+                    const replaceShipResult = EncodedEntity.decode(replaceShip);
+                    if (replaceShipResult._tag === 'Left') {
+                        res.status(400).send('Invalid replacement ship');
+                        return;
+                    }
+                    decodedReplaceShip = replaceShipResult.right;
+                }
                 const encodedShip = existing?.combatResources
-                    ? ship && typeof ship === 'object' ? ship : undefined
+                    ? decodedShip
                     : existing?.ship;
                 try {
                     await this.playerStore!.archiveSnapshot(
@@ -486,11 +571,9 @@ class GameDataServer {
                     res.status(500).send('Pilot archive failed');
                     return;
                 }
-                const replaceCurrent = req.body?.replaceCurrent;
                 if (replaceCurrent && typeof replaceCurrent === 'object') {
-                    const replaceShip = req.body?.replaceShip;
                     const encodedReplaceShip = existing?.combatResources
-                        ? replaceShip && typeof replaceShip === 'object' ? replaceShip : undefined
+                        ? decodedReplaceShip
                         : existing?.ship;
                     try {
                         const decoded = decodePlayerState(replaceCurrent);
@@ -511,12 +594,32 @@ class GameDataServer {
                                 ...(decoded.right.conquestFaction ? { conquestFaction: decoded.right.conquestFaction } : {}),
                             });
                         } else {
-                            await this.playerStore!.save(
+                            const savedRevision = await this.playerStore!.save(
                                 token,
-                                { ...replaceCurrent, fuel: baseline.fuel,
-                                    shipId: baseline.shipId, combatResources: existing?.combatResources },
+                                {
+                                    ...toPersistentPlayerState(decoded.right),
+                                    fuel: baseline.fuel,
+                                    shipId: baseline.shipId,
+                                    credits: baseline.credits,
+                                    kills: baseline.kills,
+                                    gameMode: baseline.gameMode,
+                                    ...(isArenaMode(baseline)
+                                        ? {
+                                            holds: baseline.holds,
+                                            cargoCapacity: baseline.cargoCapacity,
+                                        }
+                                        : {}),
+                                    ...(existing?.planetHangar !== undefined
+                                        ? { planetHangar: existing.planetHangar }
+                                        : {}),
+                                    combatResources: existing?.combatResources,
+                                },
                                 encodedReplaceShip,
                             );
+                            const liveAuthority = combatLedger(this.playerStore!, this.gameData).getSync(token);
+                            if (liveAuthority && !liveAuthority.retired) {
+                                syncFlightRecordRevision(liveAuthority, savedRevision);
+                            }
                         }
                     } catch (error) {
                         console.error('Pilot switch save failed', error);
@@ -543,6 +646,18 @@ class GameDataServer {
                     if (!player) {
                         res.status(404).send('Snapshot not found');
                         return;
+                    }
+                    const liveAuthority = combatLedger(this.playerStore!, this.gameData).getSync(token);
+                    if (liveAuthority && !liveAuthority.retired) {
+                        const synced = toPersistentPlayerState(player) as PlayerState;
+                        synced.combatResources = copyCombatResources(liveAuthority.balance);
+                        synced.fuel = liveAuthority.balance.fuel;
+                        synced.shipId = liveAuthority.balance.shipId;
+                        synced.credits = player.credits;
+                        liveAuthority.state = synced;
+                        liveAuthority.clearLandingState();
+                        liveAuthority.receipts.clear();
+                        syncFlightRecordRevision(liveAuthority, player.revision);
                     }
                     res.send(makePlayerData('persisted', {
                         pilotId: publicPilotId(token),
@@ -712,16 +827,14 @@ class GameDataServer {
             );
         });
 
-        this.app.use("/", (_req: express.Request, res: express.Response) => {
+        this.app.use("/", async (_req: express.Request, res: express.Response) => {
             res.setHeader('Cache-Control', 'no-cache');
-            let html = fs.readFileSync(this.htmlPath, 'utf8');
-            const bundleVersion = Math.floor(
-                fs.statSync(this.bundlePath).mtimeMs);
-            html = html.replace(
-                'browser_bundle.js',
-                `browser_bundle.js?v=${bundleVersion}`);
-            html = injectPerfStatsMeta(html, this.perfStatsEnabled);
-            res.type('html').send(html);
+            try {
+                const html = await this.getIndexHtml();
+                res.type('html').send(html);
+            } catch {
+                res.status(500).send('Failed to load index');
+            }
         });
         return perfStatsStatus;
     }
@@ -732,10 +845,23 @@ class GameDataServer {
         const wantsWebP = /\.webp$/i.test(req.path);
 
         // TODO: Replace with protobufs
-        var dataGettable = this.gameData.data[name as NovaDataType];
+        const dataGettable = Object.prototype.hasOwnProperty.call(this.gameData.data, name)
+            ? this.gameData.data[name as NovaDataType]
+            : undefined;
 
-        if (dataGettable) {
-            let data = await dataGettable.get(item);
+        if (!dataGettable) {
+            res.status(404).send("Unknown data type " + name);
+            return;
+        }
+
+        try {
+            const validIds = await this.validIdsForType(name);
+            if (!validIds || !validIds.has(item)) {
+                res.status(404).send('Not found');
+                return;
+            }
+
+            const data = await dataGettable.get(item);
             if (data instanceof ArrayBuffer) {
                 const buffer = Buffer.from(data);
                 if (wantsWebP) {
@@ -753,13 +879,11 @@ class GameDataServer {
                 } else {
                     res.type('png').send(buffer);
                 }
-            }
-            else {
+            } else {
                 res.send(data);
             }
-        }
-        else {
-            res.send("Unknown data type " + name);
+        } catch {
+            res.status(404).send('Not found');
         }
     }
 

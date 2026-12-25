@@ -484,4 +484,111 @@ describe('/player/state', () => {
         const parsedOffline = await resOffline.json() as Array<Record<string, unknown>>;
         expect(parsedOffline[0].isOnline).toBeFalse();
     });
+
+    it('rejects malformed ship payloads on POST /player/snapshots and protects authoritative credits/kills/gameMode', async () => {
+        const initial = createInitialPlayerState();
+        initial.gameMode = 'ffa';
+        initial.credits = 2_500;
+        initial.kills = 4;
+        initial.gameDate = 10;
+        await playerStore.save('pilot-guard', initial);
+        playerStore.saveCombatResources(
+            'pilot-guard',
+            { shipId: initial.shipId, fuel: 120, ammo: {}, revision: 2 },
+            2_500,
+            [],
+        );
+
+        // Malformed ship object MUST be rejected with 400 (cannot quarantine pilot on restart).
+        const badShipRes = await fetch(`${baseUrl}/player/snapshots`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                token: 'pilot-guard',
+                state: initial,
+                ship: { components: 'not-an-array' },
+            }),
+        });
+        expect(badShipRes.status).toBe(400);
+
+        const badReplaceShipRes = await fetch(`${baseUrl}/player/snapshots`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                token: 'pilot-guard',
+                state: initial,
+                replaceCurrent: { ...initial, gameDate: 20 },
+                replaceShip: { invalid: true },
+            }),
+        });
+        expect(badReplaceShipRes.status).toBe(400);
+
+        // Non-fresh replaceCurrent cannot mint credits, inflate kills, or switch gameMode.
+        const tampered = {
+            ...initial,
+            gameDate: 25,
+            credits: 99_999_999,
+            kills: 500,
+            gameMode: 'story',
+        };
+        const replaceRes = await fetch(`${baseUrl}/player/snapshots`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                token: 'pilot-guard',
+                state: initial,
+                replaceCurrent: tampered,
+            }),
+        });
+        expect(replaceRes.status).toBe(200);
+        const saved = await playerStore.get('pilot-guard');
+        expect(saved?.credits).toBe(2_500);
+        expect(saved?.kills).toBe(4);
+        expect(saved?.gameMode).toBe('ffa');
+    });
+
+    it('syncs live CombatAuthority and flight revision on snapshot restore so flight saves keep working', async () => {
+        gameData.data.Ship.map.set('nova:128', { ...getDefaultShipData(), id: 'nova:128', fuelCapacity: 300 });
+        const state = createInitialPlayerState();
+        state.gameDate = 3;
+        state.credits = 5_000;
+        const snap = await playerStore.snapshot('pilot-restore-sync', state, undefined, 'manual');
+
+        const authority = await combatLedger(playerStore, gameData).get('pilot-restore-sync');
+        const beforeRev = authority.storeRevision ?? 0;
+
+        const res = await fetch(
+            `${baseUrl}/player/snapshots/${encodeURIComponent(snap.id)}/restore`,
+            {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token: 'pilot-restore-sync' }),
+            },
+        );
+        expect(res.status).toBe(200);
+        expect(authority.storeRevision).toBeGreaterThan(beforeRev);
+        // A flight save using the synced authority.storeRevision succeeds without conflict.
+        const nextRev = await playerStore.saveFlightState(
+            'pilot-restore-sync',
+            { ...state, gameDate: 9 },
+            authority.storeRevision,
+        );
+        expect(nextRev).toBeGreaterThan(authority.storeRevision!);
+    });
+
+    it('returns 404 for unknown game-data item IDs without calling Gettable.get', async () => {
+        gameData.data.Ship.map.set('nova:128', { ...getDefaultShipData(), id: 'nova:128' });
+        const getSpy = spyOn(gameData.data.Ship, 'get').and.callThrough();
+
+        const missing = await fetch(`${baseUrl}/gameData/data/Ship/nova%3A999999.json`);
+        expect(missing.status).toBe(404);
+        expect(getSpy).not.toHaveBeenCalled();
+
+        const unknownType = await fetch(`${baseUrl}/gameData/data/NoSuchType/nova%3A128.json`);
+        expect(unknownType.status).toBe(404);
+
+        const existing = await fetch(`${baseUrl}/gameData/data/Ship/nova%3A128.json`);
+        expect(existing.status).toBe(200);
+        expect(getSpy).toHaveBeenCalledOnceWith('nova:128');
+    });
 });

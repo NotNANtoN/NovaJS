@@ -3,6 +3,22 @@ import { Express } from 'express';
 
 export const HTTP_LIMIT_HEALTH_PATH = '/__novajs_health';
 const REJECTION_BODY = 'Too many requests\n';
+export const UNCOMPRESSIBLE_ASSET_PATTERN = /\.(?:png|webp|mp3)(?:$|\?)/i;
+
+export function extractClientIp(req: express.Request): string {
+    return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+export function negotiateEncoding(
+    acceptEncoding: string | string[] | undefined,
+): 'br' | 'gzip' | undefined {
+    const header = Array.isArray(acceptEncoding)
+        ? acceptEncoding.join(',')
+        : (acceptEncoding ?? '');
+    if (/\bbr\b/i.test(header)) return 'br';
+    if (/\bgzip\b/i.test(header)) return 'gzip';
+    return undefined;
+}
 
 // A measured cold launch and 40 seconds of play used 215 requests and 12 MiB.
 // A 1,200-request bucket refilling at 20/s leaves ample burst headroom. The
@@ -309,7 +325,7 @@ export function setupHttpLimiter(
             return;
         }
 
-        const client = req.ip || req.socket.remoteAddress || 'unknown';
+        const client = extractClientIp(req);
         const decision = limiter.check(client, now());
         if (!decision.allowed) {
             res.setHeader('Retry-After', String(decision.retryAfterSeconds));
@@ -382,11 +398,11 @@ export function setupHttpLimiter(
             return originalEnd(chunk, encoding, callback);
         }) as typeof res.end;
         res.once('pipe', (source: NodeJS.ReadableStream) => {
-            const gzipWillBuffer = /\bgzip\b/i.test(
-                String(req.headers['accept-encoding'] ?? ''))
-                && !/\.(?:png|mp3)(?:$|\?)/i.test(req.path);
+            const compressionWillBuffer = Boolean(
+                negotiateEncoding(req.headers['accept-encoding']),
+            ) && !UNCOMPRESSIBLE_ASSET_PATTERN.test(req.path);
             const contentLength = Number(res.getHeader('Content-Length'));
-            if (gzipWillBuffer || !Number.isSafeInteger(contentLength)
+            if (compressionWillBuffer || !Number.isSafeInteger(contentLength)
                 || contentLength < 0) {
                 return;
             }

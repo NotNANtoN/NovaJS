@@ -17,12 +17,14 @@ import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import { createInitialPlayerState, isStellarDestroyed, PlayerStateComponent } from '../nova_plugin/player_state';
 import { ShipComponent } from '../nova_plugin/ship_plugin';
 import {
+    arenaAdminForWorld,
     debugTokenMatches,
     parseDebugAction,
     PilotLocator,
     resolveDebugToken,
 } from './debug_routes';
 import { PlayerStore } from './player_store';
+import { redactPilotToken } from './server_log_buffer';
 import { setupRoutes } from './setupRoutes';
 
 describe('debug token helpers', () => {
@@ -177,7 +179,9 @@ describe('/debug routes', () => {
         expect(entity.components.get(PlayerStateComponent)?.shipId).toBe('nova:381');
         expect(entity.components.get(OutfitsStateComponent)?.get('nova:138')?.count).toBe(1);
         expect((await playerStore.get('pilot'))?.shipId).toBe('nova:381');
-        expect(logs.some(line => line.includes('[DEBUG] [pilot:pilot] ship {"shipId":"nova:381"} ok'))).toBeTrue();
+        const expectedTag = `[${redactPilotToken('pilot')}]`;
+        expect(logs.some(line => line.includes(`[DEBUG] ${expectedTag} ship {"shipId":"nova:381"} ok`))).toBeTrue();
+        expect(logs.some(line => line.includes('[pilot:pilot]'))).toBeFalse();
 
         expect((await action({ action: 'ship', shipId: 'nova:999' })).status).toBe(400);
         authority.landed = 'port';
@@ -241,10 +245,103 @@ describe('/debug routes', () => {
         expect((await action({ action: 'stellar', planetId: 'nova:9999', destroyed: true })).status).toBe(400);
     });
 
-    it('logs client-applied notes', async () => {
+    it('logs client-applied notes without leaking raw player tokens', async () => {
         await start(TOKEN);
-        const response = await action({ action: 'note', what: 'bit', detail: 'b100=1' });
+        const secretToken = 'secret-pilot-token-do-not-leak';
+        const response = await fetch(`${baseUrl}/debug/action`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ token: TOKEN, playerToken: secretToken, action: 'note', what: 'bit', detail: 'b100=1' }),
+        });
         expect(response.status).toBe(200);
-        expect(logs).toContain(jasmine.stringMatching(/^\[DEBUG\] \[pilot:pilot\] note .*b100=1.* ok/));
+        const expectedTag = `[${redactPilotToken(secretToken)}]`;
+        expect(logs.some(line => line.includes(`[DEBUG] ${expectedTag} note`) && line.includes('b100=1'))).toBeTrue();
+        expect(logs.some(line => line.includes(secretToken.slice(0, 8)))).toBeFalse();
+    });
+
+    it('keeps flight persistence active after startNewRound instead of stalling in conflicted state', async () => {
+        const { World } = await import('nova_ecs/world');
+        const { DeltaPlugin } = await import('nova_ecs/plugins/delta_plugin');
+        const { ConquestMatchController } = await import('../nova_plugin/conquest_match');
+        const { ConquestBotTransferQueue } = await import('../nova_plugin/conquest_config');
+        const { SystemComponent } = await import('../nova_plugin/nova_plugin');
+        const { RealmModeResource } = await import('../nova_plugin/realm');
+        const { SystemIdResource } = await import('../nova_plugin/system_id_resource');
+        const { PlayerStatePlugin, PlayerStoreResource } = await import('../nova_plugin/player_state');
+        const {
+            ArenaRealmHandlesResource,
+            PersistPlayerStateSystem,
+            PlayerStateSnapshots,
+        } = await import('../nova_plugin/server_plugin');
+        const { CombatAuthorityComponent } = await import('../nova_plugin/combat_resources');
+
+        const ffaPilot = createInitialPlayerState();
+        ffaPilot.gameMode = 'ffa';
+        ffaPilot.credits = 500_000;
+        ffaPilot.kills = 12;
+        await playerStore.save('ffa-pilot', ffaPilot);
+        playerStore.bindPeer('peer-ffa', 'ffa-pilot');
+
+        const ledger = combatLedger(playerStore, gameData);
+        const authority = await ledger.get('ffa-pilot');
+
+        const roomWorld = new World('ffa-room');
+        await roomWorld.addPlugin(DeltaPlugin);
+        await roomWorld.addPlugin(PlayerStatePlugin);
+        roomWorld.resources.set(PlayerStoreResource, playerStore);
+        roomWorld.resources.set(SystemIdResource, 'nova:128');
+        roomWorld.resources.set(RealmModeResource, 'ffa');
+        roomWorld.resources.set(PlayerStateSnapshots, new Map());
+        roomWorld.addSystem(PersistPlayerStateSystem);
+
+        const entity = makeShip(gameData.data.Ship.map.get('nova:128')!);
+        entity.components.set(MultiplayerData, { owner: 'peer-ffa' });
+        entity.components.set(PlayerStateComponent, { ...ffaPilot });
+        entity.components.set(CombatAuthorityComponent, authority);
+        authority.project(entity);
+        roomWorld.entities.set('ship-ffa', entity);
+
+        // Initial flight save establishes flightPersistence record for authority.
+        roomWorld.step();
+        const snapshots = roomWorld.resources.get(PlayerStateSnapshots)!;
+        await snapshots.get('ship-ffa')?.pending;
+
+        const rootWorld = new World('root');
+        const controller = new ConquestMatchController({ ruleset: 'ffa' });
+        const transferQueue = new ConquestBotTransferQueue();
+        const makeHandle = (realm: 'conquest' | 'ffa' | 'ffa_mega') => ({
+            realm,
+            controller,
+            transferQueue,
+            resetBots: () => ({ realm, botResetGeneration: 1 }),
+            resetMatch: (now = Date.now(), inc = true, alert?: string) => {
+                controller.resetMatch(now, inc, alert);
+                return {
+                    realm,
+                    matchNumber: controller.getState().matchNumber,
+                    matchGeneration: controller.getMatchGeneration(),
+                };
+            },
+        });
+        rootWorld.resources.set(ArenaRealmHandlesResource, {
+            conquest: makeHandle('conquest'),
+            ffa: makeHandle('ffa'),
+            ffa_mega: makeHandle('ffa_mega'),
+        });
+        rootWorld.entities.set('ffa:nova:128', new Entity().addComponent(SystemComponent, roomWorld));
+
+        const admin = arenaAdminForWorld(() => rootWorld, playerStore, gameData);
+        await admin.startNewRound('ffa');
+
+        // Post-round mutation MUST still persist cleanly without hitting conflicted=true!
+        const liveState = entity.components.get(PlayerStateComponent)!;
+        liveState.kills = 3;
+        liveState.gameDate = 42;
+        roomWorld.step();
+        await snapshots.get('ship-ffa')?.pending;
+
+        expect(snapshots.get('ship-ffa')?.conflicted).toBeFalsy();
+        const persisted = await playerStore.get('ffa-pilot');
+        expect(persisted?.kills).toBe(3);
+        expect(persisted?.gameDate).toBe(42);
     });
 });

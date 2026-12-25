@@ -32,6 +32,7 @@ import { ALL_REALM_MODES, normalizeRealmMode, type RealmGameMode } from '../nova
 
 const PLAYER_DATA_DIRECTORY = 'NovaJS-data';
 const PLAYER_DATA_FILE = 'players.json';
+const PLAYER_SAVE_DEBOUNCE_MS = 1_500;
 export const MAX_PLAYER_SNAPSHOTS = 10;
 
 /**
@@ -101,6 +102,17 @@ export type StartingStateFactory =
 
 function cloneEncodedEntity(ship: EncodedEntity): EncodedEntity {
     return structuredClone(ship);
+}
+
+function extractEncodedShipId(ship: EncodedEntity): string | undefined {
+    for (const [name, value] of ship.components) {
+        if ((name === 'Ship' || name === 'ShipComponent')
+            && value && typeof value === 'object'
+            && 'id' in value && typeof (value as { id?: unknown }).id === 'string') {
+            return (value as { id: string }).id;
+        }
+    }
+    return undefined;
 }
 
 function cloneSnapshot(snapshot: PlayerSnapshot): PlayerSnapshot {
@@ -579,18 +591,42 @@ export class PlayerStore implements PlayerStorePort {
             return undefined;
         }
         const restored = clonePlayerState(snapshot.state);
-        // Snapshot rollback remains a legacy pilot feature, not a combat
-        // refill transaction. Never restore an uploaded balance over the ledger.
+        let restoredShip: EncodedEntity | undefined = snapshot.ship === undefined
+            ? undefined
+            : cloneEncodedEntity(snapshot.ship);
+        // Snapshot rollback remains a legacy pilot feature, not a combat/economy
+        // refill or ship/credit duplication vector. Never restore an uploaded
+        // balance, credits, Arena cargo, or mismatched hull over the ledger.
         if (player.combatResources) {
             restored.combatResources = copyCombatResources(player.combatResources);
             restored.fuel = player.combatResources.fuel;
             restored.shipId = player.combatResources.shipId;
+            restored.credits = player.credits;
+            restored.gameMode = player.gameMode;
+            if (isArenaMode(player) || isArenaMode(restored)) {
+                restored.holds = player.holds.map(hold => ({ ...hold }));
+                restored.cargoCapacity = player.cargoCapacity;
+            }
             if (player.planetHangar !== undefined) {
                 restored.planetHangar = clonePlanetHangar(player.planetHangar);
             } else {
                 delete restored.planetHangar;
             }
+            if (restoredShip !== undefined) {
+                const shipHullId = extractEncodedShipId(restoredShip);
+                if (
+                    (shipHullId !== undefined && shipHullId !== player.combatResources.shipId)
+                    || (shipHullId === undefined && snapshot.state.shipId !== player.combatResources.shipId)
+                ) {
+                    restoredShip = undefined;
+                }
+            }
         } else {
+            if (isArenaMode(player) || isArenaMode(restored)) {
+                restored.credits = player.credits;
+                restored.holds = player.holds.map(hold => ({ ...hold }));
+                restored.cargoCapacity = player.cargoCapacity;
+            }
             delete restored.combatResources;
         }
         delete restored.diedAt;
@@ -605,9 +641,9 @@ export class PlayerStore implements PlayerStorePort {
             // A snapshot taken before ships were stored has none. Keeping the
             // newer ship would pair it with an older pilot's state, so the
             // hull is rebuilt from the restored shipId instead.
-            ...(snapshot.ship === undefined
+            ...(restoredShip === undefined
                 ? {}
-                : { ship: cloneEncodedEntity(snapshot.ship) }),
+                : { ship: restoredShip }),
         });
         this.lastWholeStateRevision.set(token, (player.revision ?? 0) + 1);
         this.scheduleSave();
@@ -669,7 +705,7 @@ export class PlayerStore implements PlayerStorePort {
             void this.flush().catch(error => {
                 console.error(`Failed to save player data to ${this.filePath}`, error);
             });
-        }, 100);
+        }, PLAYER_SAVE_DEBOUNCE_MS);
     }
 
     async flush() {
@@ -705,7 +741,7 @@ export class PlayerStore implements PlayerStorePort {
         for (const [token, player] of this.players) {
             records[token] = player;
         }
-        const contents = JSON.stringify(records, null, 2) + '\n';
+        const contents = JSON.stringify(records) + '\n';
         const temporaryPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
         let renamed = false;
         try {

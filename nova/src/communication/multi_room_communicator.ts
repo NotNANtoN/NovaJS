@@ -40,13 +40,22 @@ class RoomCommunicator implements Communicator {
     }
 }
 
+export interface MultiRoomOptions {
+    canJoinRoom?: (room: string, peer?: string) => boolean;
+}
+
 export class MultiRoom {
     private roomMap: DefaultMap<string, [Communicator, () => void]>;
     private roomPeers = new DefaultMap<string, Peers>(() =>
         new Peers(new BehaviorSubject(new Set())));
+    private canJoinRoom?: (room: string, peer?: string) => boolean;
     readonly roomJoined = new Subject<{ room: string; peer: string }>();
 
-    constructor(private communicator: Communicator) {
+    constructor(private communicator: Communicator, options?: MultiRoomOptions) {
+        this.canJoinRoom = options?.canJoinRoom;
+        const isServer = Boolean(
+            communicator.uuid && communicator.servers.value.has(communicator.uuid),
+        );
         const messages = communicator.messages.pipe(
             map(({ message, source }) => ({
                 maybeMessage: RoomMessage.decode(message),
@@ -69,28 +78,50 @@ export class MultiRoom {
             }));
 
 
-        if (communicator.uuid && communicator.servers.value.has(communicator.uuid)) {
+        if (isServer) {
             // We are a server. Keep track of all peers for each room.
             messages.pipe(
                 filter(({ message }) => 'inRoom' in message)
             ).subscribe(({ message, source }) => {
-                const peers = this.roomPeers.get(message.room);
-                const currentPeers = new Set([...peers.current.value]);
                 if (message.inRoom) {
+                    const fromServer = source === communicator.uuid
+                        || communicator.servers.value.has(source);
+                    if (
+                        !fromServer
+                        && !this.roomMap.has(message.room)
+                        && this.canJoinRoom
+                        && !this.canJoinRoom(message.room, source)
+                    ) {
+                        return;
+                    }
+                    const peers = this.roomPeers.get(message.room);
+                    const currentPeers = new Set([...peers.current.value]);
                     currentPeers.add(source);
                     peers.current.next(currentPeers);
+
+                    communicator.sendMessage(RoomMessage.encode({
+                        room: message.room,
+                        peers: currentPeers,
+                    }), currentPeers);
+
+                    this.roomJoined.next({ room: message.room, peer: source });
                 } else {
+                    if (!this.roomPeers.has(message.room)) {
+                        return;
+                    }
+                    const peers = this.roomPeers.get(message.room);
+                    const currentPeers = new Set([...peers.current.value]);
                     currentPeers.delete(source);
                     peers.current.next(currentPeers);
-                }
 
-                communicator.sendMessage(RoomMessage.encode({
-                    room: message.room,
-                    peers: currentPeers,
-                }), currentPeers);
-
-                if (message.inRoom) {
-                    this.roomJoined.next({ room: message.room, peer: source });
+                    if (currentPeers.size > 0) {
+                        communicator.sendMessage(RoomMessage.encode({
+                            room: message.room,
+                            peers: currentPeers,
+                        }), currentPeers);
+                    } else if (!this.roomMap.has(message.room)) {
+                        this.roomPeers.delete(message.room);
+                    }
                 }
             });
         }
@@ -101,11 +132,28 @@ export class MultiRoom {
             // unbinds the peer token.
             const entries = [...this.roomPeers.entries()];
             entries.sort(([a], [b]) => (a === 'main room' ? 1 : b === 'main room' ? -1 : 0));
-            for (const [, peers] of entries) {
+            for (const [room, peers] of entries) {
                 if (peers.current.value.has(peer)) {
                     const newPeers = new Set([...peers.current.value]);
                     newPeers.delete(peer);
                     peers.current.next(newPeers);
+                    if (isServer && newPeers.size > 0) {
+                        const nonServer = new Set<string>();
+                        for (const remaining of newPeers) {
+                            if (!communicator.servers.value.has(remaining)) {
+                                nonServer.add(remaining);
+                            }
+                        }
+                        if (nonServer.size > 0) {
+                            communicator.sendMessage(RoomMessage.encode({
+                                room,
+                                peers: newPeers,
+                            }), nonServer);
+                        }
+                    }
+                    if (newPeers.size === 0 && !this.roomMap.has(room)) {
+                        this.roomPeers.delete(room);
+                    }
                 }
             }
         });
@@ -148,20 +196,19 @@ export class MultiRoom {
                     map(({ message, source }) => ({ message: message.message, source }))
                 ),
                 (message: unknown, destination?: string | Set<string>) => {
-                    let destSet: Set<string>;
-                    if (destination instanceof Set) {
+                    let destSet: string | Set<string>;
+                    if (destination instanceof Set || typeof destination === 'string') {
                         destSet = destination;
-                    } else if (typeof destination === 'string') {
-                        destSet = new Set([destination]);
                     } else {
-                        destSet = new Set(peers.current.value);
+                        const targets = new Set(peers.current.value);
                         // Don't send to self
-                        destSet.delete(communicator.uuid ?? '');
+                        targets.delete(communicator.uuid ?? '');
+                        destSet = targets;
                     }
-                    this.communicator.sendMessage(RoomMessage.encode({
+                    this.communicator.sendMessage({
                         message,
                         room: key,
-                    }), destSet);
+                    }, destSet);
                 },
                 peers,
                 communicator.servers,
@@ -169,15 +216,15 @@ export class MultiRoom {
             ), cleanup];
         });
 
-        if (communicator.connected.value) {
-            this.joinCurrentRooms();
-        }
-
         communicator.connected.subscribe(connected => {
             if (connected) {
                 this.joinCurrentRooms();
             }
         });
+    }
+
+    setCanJoinRoom(guard: ((room: string, peer?: string) => boolean) | undefined): void {
+        this.canJoinRoom = guard;
     }
 
     join(room: string) {
