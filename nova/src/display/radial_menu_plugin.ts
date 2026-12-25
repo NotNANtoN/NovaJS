@@ -10,6 +10,7 @@ import { SingletonComponent, World } from "nova_ecs/world";
 import * as PIXI from "pixi.js";
 import { EcsControlEvent } from "../nova_plugin/controls_plugin";
 import { ControlStateEvent } from "../nova_plugin/control_state_event";
+import { PlayerDeathComponent } from "../nova_plugin/death_plugin";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { PlayerStateComponent } from "../nova_plugin/player_state";
 import { domModalManager } from "../ui/dom_modal_manager";
@@ -799,8 +800,11 @@ export const RadialGamepadSystem = new System({
         if (!menu.container.visible) {
             return;
         }
+        const player = findPlayerShip(world);
         if (
-            isSpaceportOpen(world)
+            !player
+            || player.entity.components.has(PlayerDeathComponent)
+            || isSpaceportOpen(world)
             || Boolean(stage?.getChildByLabel("PlayerDeathOverlay")?.visible)
         ) {
             menu.hide();

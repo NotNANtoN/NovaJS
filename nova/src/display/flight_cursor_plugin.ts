@@ -117,7 +117,7 @@ const pointerState: PointerState = {
 let activeCanvas: HTMLCanvasElement | undefined;
 let activeWorld: World | undefined;
 let activeStage: PIXI.Container | undefined;
-let listenersBound = false;
+let unbindPointerListeners: (() => void) | undefined;
 
 function resetPointerPresence() {
     pointerState.inWindow = false;
@@ -126,20 +126,25 @@ function resetPointerPresence() {
 }
 
 function bindPointerListeners() {
-    if (listenersBound || typeof window === 'undefined') return;
-    listenersBound = true;
+    if (unbindPointerListeners) {
+        unbindPointerListeners();
+        unbindPointerListeners = undefined;
+    }
+    if (typeof window === 'undefined') return;
+    const win = window;
+    const doc = typeof document !== 'undefined' ? document : undefined;
 
-    window.addEventListener('pointermove', e => {
+    const onPointerMove = (e: PointerEvent) => {
         pointerState.x = e.clientX;
         pointerState.y = e.clientY;
         pointerState.inWindow = true;
         pointerState.overDom = Boolean(activeCanvas && e.target && e.target !== activeCanvas);
-    });
+    };
 
     // Capture phase runs BEFORE PixiJS canvas listeners can close a modal
     // (such as MegaSystemMap's backdrop or Done button), preventing modal
     // dismissal clicks from arming a stale space click-to-target.
-    window.addEventListener('pointerdown', e => {
+    const onPointerDown = (e: PointerEvent) => {
         if (
             e.defaultPrevented
             || domModalManager.isBlockingFlightKeys()
@@ -152,12 +157,19 @@ function bindPointerListeners() {
             pointerState.clickX = e.clientX;
             pointerState.clickY = e.clientY;
         }
-    }, true);
+    };
 
-    if (typeof document !== 'undefined') {
-        document.addEventListener('pointerleave', resetPointerPresence);
-    }
-    window.addEventListener('blur', resetPointerPresence);
+    win.addEventListener('pointermove', onPointerMove);
+    win.addEventListener('pointerdown', onPointerDown, true);
+    doc?.addEventListener('pointerleave', resetPointerPresence);
+    win.addEventListener('blur', resetPointerPresence);
+
+    unbindPointerListeners = () => {
+        win.removeEventListener('pointermove', onPointerMove);
+        win.removeEventListener('pointerdown', onPointerDown, true);
+        doc?.removeEventListener('pointerleave', resetPointerPresence);
+        win.removeEventListener('blur', resetPointerPresence);
+    };
 }
 
 /**
@@ -507,10 +519,11 @@ export const FlightCursorPlugin: Plugin = {
             }
         }
         world.resources.delete(FlightCursorResource);
+        unbindPointerListeners?.();
+        unbindPointerListeners = undefined;
         activeCanvas = undefined;
         activeWorld = undefined;
         activeStage = undefined;
-        pointerState.pendingClick = false;
-        pointerState.overDom = false;
+        resetPointerPresence();
     },
 };

@@ -61,7 +61,7 @@ import {
     ShipInfoResource,
     ShipInfoSystem,
 } from './pilot_dialogs_plugin';
-import { ConquestHudController } from './conquest_hud';
+import { ConquestHudController, ConquestHudSnapshot } from './conquest_hud';
 import { LandEvent, PlanetTargetComponent } from '../nova_plugin/planet_plugin';
 import { ShipComponent } from '../nova_plugin/ship_plugin';
 import { PlayerDeathComponent } from '../nova_plugin/death_plugin';
@@ -885,48 +885,50 @@ describe('Cross-track modal, landing, click-through, and Victory HUD integration
             .addComponent(PlayerStateComponent, playerState);
         world.entities.set('player', player);
 
-        // 1) Landing while MegaSystemMap is open hides MegaSystemMap & releases domModalManager
+        // 1) Landing while MegaSystemMap and RadialMenu are open hides both immediately
+        // (even while spaceport.container.visible is still false during async authorizeLanding)
+        // and releases domModalManager!
         megaMap.show();
         expect(megaMap.visible).toBeTrue();
         expect(domModalManager.hasOpenModal()).toBeTrue();
 
         const fakeSpaceport = {
             container: new PIXI.Container(),
-            authorizeLanding: async () => ({ ok: true }),
+            authorizeLanding: async () => new Promise(() => {}),
             show: () => new Promise(() => {}),
             setDeparturePosition: () => {},
             setOnLeave: () => {},
             setFrontierOwner: () => {},
             cancelLandingPresentation: () => {},
         };
+        fakeSpaceport.container.visible = false;
         const planet = new Entity('planet-1')
             .addComponent(PlanetComponent, { id: 'nova:128', name: 'Earth' } as any)
             .addComponent(SpaceportComponent, fakeSpaceport as any);
         world.entities.set('planet-1', planet);
 
+        const radial = world.resources.get(RadialMenuResource)!;
+        radial.show(640, 360, 1280, 720);
+        expect(radial.container.visible).toBeTrue();
+
         world.emitNow(LandEvent, { id: 'nova:128', uuid: 'planet-1' }, ['player']);
         expect(megaMap.visible).toBeFalse();
+        // RadialGamepadSystem hides RadialMenu immediately when player ship is detached
+        // even before spaceport.container.visible flips true (covers async auth & landingRecoveryDialog).
+        world.step();
+        expect(radial.container.visible).toBeFalse();
         expect(domModalManager.hasOpenModal()).toBeFalse();
 
-        // 2) Player death while MegaSystemMap or RadialMenu is open immediately hides both
+        // 2) PlayerDeathComponent (pre-overlay explosion window) immediately hides BOTH MegaSystemMap & RadialMenu!
         world.entities.set('player', player);
         megaMap.show();
+        radial.show(640, 360, 1280, 720);
         player.components.set(PlayerDeathComponent, {
             wreckPosition: [0, 0],
             visualFallbackAt: 1000,
         });
         world.step();
         expect(megaMap.visible).toBeFalse();
-        expect(domModalManager.hasOpenModal()).toBeFalse();
-
-        const radial = world.resources.get(RadialMenuResource)!;
-        radial.show(640, 360, 1280, 720);
-        expect(radial.container.visible).toBeTrue();
-        const deathOverlay = new PIXI.Container();
-        deathOverlay.label = 'PlayerDeathOverlay';
-        deathOverlay.visible = true;
-        stage.addChild(deathOverlay);
-        world.step();
         expect(radial.container.visible).toBeFalse();
         expect(domModalManager.hasOpenModal()).toBeFalse();
 
@@ -1035,6 +1037,14 @@ describe('Cross-track modal, landing, click-through, and Victory HUD integration
             megaMap.show();
             expect(megaMap.visible).toBeTrue();
 
+            // Move pointer over canvas at enemy coordinates so pointerState.inWindow === true
+            dom.window.dispatchEvent({
+                type: 'pointermove',
+                clientX: 100,
+                clientY: 100,
+                target: canvas,
+            });
+
             // Simulate pointerdown on canvas at enemy coordinates while MegaSystemMap is open:
             // capture-phase FlightCursor listener runs BEFORE backdrop hides MegaSystemMap.
             dom.window.dispatchEvent({
@@ -1053,6 +1063,18 @@ describe('Cross-track modal, landing, click-through, and Victory HUD integration
             world.step();
             expect(player.components.get(TargetComponent)?.target).toBeUndefined();
 
+            // Positive control: clicking the exact same coordinate when MegaSystemMap is closed DOES target enemy-1!
+            dom.window.dispatchEvent({
+                type: 'pointerdown',
+                button: 0,
+                clientX: 100,
+                clientY: 100,
+                target: canvas,
+                defaultPrevented: false,
+            });
+            world.step();
+            expect(player.components.get(TargetComponent)?.target).toBe('enemy-1');
+
             megaMap.dispose();
             await world.removePlugin(FlightCursorPlugin);
         } finally {
@@ -1064,32 +1086,49 @@ describe('Cross-track modal, landing, click-through, and Victory HUD integration
         const dom = installFakeDom();
         try {
             const hud = new ConquestHudController();
-            const victorySnapshot: any = {
+            const victorySnapshot: ConquestHudSnapshot = {
                 visible: true,
                 ruleset: 'conquest',
-                roundNumber: 2,
-                scoreLimit: 1000,
+                matchNumber: 2,
+                playerFaction: 'federation',
                 federationScore: 1000,
                 auroranScore: 420,
-                phase: 'victory',
-                winner: 'federation',
-                victoryBanner: {
-                    title: 'FEDERATION VICTORY',
-                    subtitle: 'Round #2 complete — next match in 12s',
-                    topPilots: [],
-                    restartInSeconds: 12,
-                },
+                targetScore: 1000,
+                federationPercent: 100,
+                auroranPercent: 42,
                 sectors: [
-                    { systemId: 'nova:130', label: 'Sol', owner: 'federation', captureProgress: 1, contested: false },
-                    { systemId: 'nova:129', label: 'Frontier', owner: 'federation', captureProgress: 1, contested: false },
-                    { systemId: 'nova:315', label: 'Aurora', owner: 'auroran', captureProgress: -1, contested: false },
+                    { systemId: 'nova:130', label: 'Sol', owner: 'federation', captureProgress: 1, contested: false, isCurrent: true, color: '#4672b0' },
+                    { systemId: 'nova:129', label: 'Frontier', owner: 'federation', captureProgress: 1, contested: false, isCurrent: false, color: '#4672b0' },
+                    { systemId: 'nova:315', label: 'Aurora', owner: 'auroran', captureProgress: -1, contested: false, isCurrent: false, color: '#9e2b27' },
                 ],
-                roster: [],
+                pilotTier: 3,
+                pilotKills: 5,
+                pilotCombatRating: 'Average Ability',
+                pilotCredits: 250_000,
+                pilotBounty: 15_000,
+                pilotCargoUsed: 0,
+                pilotCargoCapacity: 20,
+                hullInsured: true,
+                currentSystemLabel: 'Sol',
+                victoryBanner: {
+                    winner: 'federation',
+                    isPlayerVictory: true,
+                    title: 'FEDERATION VICTORY',
+                    reason: 'Federation reached 1,000 war score',
+                    resetInSec: 12,
+                    federationScore: 1000,
+                    auroranScore: 420,
+                    topPilots: [],
+                },
+                federationRoster: [],
+                auroranRoster: [],
+                ffaLeaderboard: [],
             };
 
             hud.update(victorySnapshot, 194, 1_000);
             const victory = dom.body.querySelector('[data-conquest-victory]')!;
             expect(victory.style.display).toBe('block');
+            expect(victory.textContent).toContain('12s');
 
             // Opening a Pixi modal hides HUD; closing it must immediately restore victoryDialog with same snapshot!
             hud.hide();
