@@ -128,7 +128,7 @@ def analyze_checkpoint(
         signed_enc=signed_enc,
         v12=is_v12,
     )
-    m.load_state_dict(ckpt["model"])
+    m.load_state_dict(ckpt["model"], strict=False)
     m.eval()
 
     upd = ckpt.get("update", "?")

@@ -1662,7 +1662,9 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
                 bestMkt = pl;
                 bestMktMult = mult;
             }
-            const safeScore = -d - dangerRatio * 1_400;
+            // Healthy loaded haulers also avoid -90% local oversupply hubs on bestSafe; wounded ships always pick closest shelter!
+            const safeOversupplyPen = (p.carriedTons > 0 && out[5]! > 0.65 && mult < 0.35) ? 5_000 : 0;
+            const safeScore = -d - dangerRatio * 1_400 - safeOversupplyPen;
             if (safeScore > bestSafeScore) {
                 bestSafeScore = safeScore;
                 bestSafe = pl;

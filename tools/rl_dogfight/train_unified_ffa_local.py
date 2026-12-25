@@ -256,6 +256,9 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.vd_in = nn.Linear(gru_h + UNIFIED_DOCK_DIM, 64)
         self.vd_out = nn.Linear(64, 1)
 
+        self.vsh_in = nn.Linear(gru_h + 2 * self.shop_dim, 64)
+        self.vsh_out = nn.Linear(64, 1)
+
     def morris_layers(self) -> list[PureBitLinear]:
         layers = [self.fc1, self.gru_ih, self.fc2, self.fc_g, self.fc2b]
         if self.fc2c is not None:
@@ -269,6 +272,8 @@ class UnifiedFfaPureBitNet(nn.Module):
             + list(self.v_out.parameters())
             + list(self.vd_in.parameters())
             + list(self.vd_out.parameters())
+            + list(self.vsh_in.parameters())
+            + list(self.vsh_out.parameters())
         )
 
     def _enc_set1(self, obs, cnt_off, data_off, max_n, item_d, l1, l2, la):
@@ -384,6 +389,13 @@ class UnifiedFfaPureBitNet(nn.Module):
     def value_dock(self, h: torch.Tensor, dock_obs: torch.Tensor) -> torch.Tensor:
         v0 = rms_norm_silu(self.vd_in(torch.cat([h.detach(), dock_obs], dim=-1)))
         return self.vd_out(v0).squeeze(-1)
+
+    def value_shop(self, h: torch.Tensor, cand_feats: torch.Tensor, sh_msk: torch.Tensor) -> torch.Tensor:
+        mf = sh_msk.unsqueeze(-1).float()
+        c_mean = (cand_feats * mf).sum(dim=1) / mf.sum(dim=1).clamp(min=1.0)
+        c_max = cand_feats.masked_fill(~sh_msk.unsqueeze(-1), -1e9).max(dim=1).values
+        v0 = rms_norm_silu(self.vsh_in(torch.cat([h.detach(), c_mean, c_max], dim=-1)))
+        return self.vsh_out(v0).squeeze(-1)
 
     def clamp_morris_scales(self, min_scale: float = 0.01):
         with torch.no_grad():
@@ -806,7 +818,7 @@ def run_phase0_distill(
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if name.startswith(("v_", "vd_")):
+        if name.startswith(("v_", "vd_", "vsh_")):
             continue
         float_params.append(p)
     opt = torch.optim.Adam(float_params, lr=lr_float)
@@ -1043,7 +1055,7 @@ def run_phase1_ppo(
 
     actor_float_params = [
         p for n, p in model.named_parameters()
-        if p.requires_grad and not n.startswith(("v_", "vd_"))
+        if p.requires_grad and not n.startswith(("v_", "vd_", "vsh_"))
     ]
     critic_params = model.critic_params()
     opt_actor = torch.optim.Adam(actor_float_params, lr=args.ppo_lr)
@@ -1324,23 +1336,36 @@ def run_phase1_ppo(
                     opt_critic.step()
                     dk_loss_sum += float(l_dk.item())
 
-        # Update Universal Shopper Head (ZERO STE, exact PPO clip loss over variable candidates!)
-        if sh_cands_t.shape[0] >= 4 and not is_critic_warmup:
+        # Update Universal Shopper Head (ZERO STE, exact PPO clip loss + state-conditioned shop critic!)
+        if sh_cands_t.shape[0] >= 4:
             c_rng = torch.arange(MC).unsqueeze(0)
             sh_msk = c_rng < sh_nc_t.unsqueeze(1)
+            with torch.no_grad():
+                v_sh0 = model.value_shop(sh_h_t, sh_cands_t, sh_msk)
+                sh_adv_c = sh_ret_t - v_sh0
+                sh_adv_c = (sh_adv_c - sh_adv_c.mean()) / (sh_adv_c.std() + 1e-5)
             for _ in range(3):
-                opt_actor.zero_grad()
-                lg_sh = model.shop_logits(sh_h_t, sh_cands_t) / max(0.2, bern_temp)
-                lg_sh = lg_sh.masked_fill(~sh_msk, -1e9)
-                log_probs = F.log_softmax(lg_sh, dim=-1)
-                new_sh_lp = log_probs.gather(1, sh_act_t.unsqueeze(1)).squeeze(1)
-                r_sh = torch.exp((new_sh_lp - sh_oldlp_t).clamp(-4.0, 4.0))
-                probs_sh = torch.exp(log_probs).masked_fill(~sh_msk, 0.0)
-                ent_sh = -(probs_sh * log_probs.clamp(min=-20.0)).sum(dim=-1).mean()
-                l_sh = -torch.min(r_sh * sh_adv_t, r_sh.clamp(0.8, 1.2) * sh_adv_t).mean() - 0.025 * ent_sh
-                l_sh.backward()
-                opt_actor.step()
-                sh_loss_sum += float(l_sh.item())
+                opt_critic.zero_grad()
+                if not is_critic_warmup:
+                    opt_actor.zero_grad()
+                v_sh = model.value_shop(sh_h_t, sh_cands_t, sh_msk)
+                loss_vsh = F.mse_loss(v_sh, sh_ret_t)
+                if is_critic_warmup:
+                    loss_vsh.backward()
+                    opt_critic.step()
+                else:
+                    lg_sh = model.shop_logits(sh_h_t, sh_cands_t) / max(0.2, bern_temp)
+                    lg_sh = lg_sh.masked_fill(~sh_msk, -1e9)
+                    log_probs = F.log_softmax(lg_sh, dim=-1)
+                    new_sh_lp = log_probs.gather(1, sh_act_t.unsqueeze(1)).squeeze(1)
+                    r_sh = torch.exp((new_sh_lp - sh_oldlp_t).clamp(-4.0, 4.0))
+                    probs_sh = torch.exp(log_probs).masked_fill(~sh_msk, 0.0)
+                    ent_sh = -(probs_sh * log_probs.clamp(min=-20.0)).sum(dim=-1).mean()
+                    l_sh = -torch.min(r_sh * sh_adv_c, r_sh.clamp(0.8, 1.2) * sh_adv_c).mean() - 0.025 * ent_sh
+                    (l_sh + 0.5 * loss_vsh).backward()
+                    opt_actor.step()
+                    opt_critic.step()
+                    sh_loss_sum += float(l_sh.item())
 
         # ONE clean KL-gated Polar-Express Morris commit for the entire PPO rollout!
         flips = 0
@@ -1530,7 +1555,7 @@ def main():
         print(f"[WarmStart v11->v12] Loaded {args.warm_start_v11_pt}: {copied} exact + {adapted} expanded tensors", flush=True)
     elif args.resume_pt:
         ckpt = torch.load(args.resume_pt, map_location="cpu", weights_only=False)
-        model.load_state_dict(ckpt["model"])
+        model.load_state_dict(ckpt["model"], strict=False)
         start_update = 0 if args.reset_best else int(ckpt.get("update", 0))
         best_score = -1e9 if args.reset_best else float(ckpt.get("best_score", -1e9))
         print(f"[Resume] Loaded {args.resume_pt} (update={start_update}, best={best_score:.1f})", flush=True)

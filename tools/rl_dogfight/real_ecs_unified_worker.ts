@@ -277,6 +277,7 @@ interface BotTraj {
     dock: DockRec[];
     shop: ShopRec[];
     lastWorthLog: number;
+    lastHullVal: number;
     lastTier: number;
     lastOutfits: number;
     lastKills: number;
@@ -295,6 +296,7 @@ function makeBotTraj(): BotTraj {
         dock: [],
         shop: [],
         lastWorthLog: 0,
+        lastHullVal: 10_000,
         lastTier: 0,
         lastOutfits: 0,
         lastKills: 0,
@@ -1202,6 +1204,7 @@ async function runPpoRollout(
                             last.done = 1;
                         }
                         tr.lastWorthLog = 0;
+                        tr.lastHullVal = 10_000;
                         tr.lastTier = 0;
                         tr.lastOutfits = 0;
                         tr.lastHpRatio = 1;
@@ -1314,13 +1317,19 @@ async function runPpoRollout(
                                 }
                             }
                             const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
-                            const hullVal = shipCost > 0 ? shipCost : hullCumulativeCost(rb.tier);
+                            const hullVal = shipCost > 0 ? shipCost : Math.max(10_000, hullCumulativeCost(rb.tier));
                             const worthNow = rb.gatheredCredits
                                 + (Math.pow(2, obs[20]! * 6) - 1) * 25_000 * 0.50
                                 + hullVal
                                 + outfitVal;
                             const wlNow = worthLog(worthNow);
-                            const dWl = clamp(wlNow - tr.lastWorthLog, -2.5, 2.0);
+                            const rawDWl = clamp(wlNow - tr.lastWorthLog, -2.5, 2.0);
+                            const hullUpgradedStep = hullVal > tr.lastHullVal + 500;
+                            // Never punish real-retail hull upgrades for the 20% trade-in depreciation / old-outfit strip!
+                            const dWl = hullUpgradedStep ? Math.max(0, rawDWl) : rawDWl;
+                            const hullStepBonus = hullUpgradedStep
+                                ? 0.75 * Math.log2(hullVal / Math.max(10_000, tr.lastHullVal))
+                                : 0;
                             const dTier = Math.max(0, rb.tier - tr.lastTier);
                             const dOut = Math.max(0, outfitCnt - tr.lastOutfits);
                             const hpNow = 0.5 * (obs[3]! + obs[4]!);
@@ -1372,6 +1381,7 @@ async function runPpoRollout(
                             if (obs[27]! > 0.99) hazardPen -= 0.04;
 
                             prev.rew += dWl * 2.4
+                                + hullStepBonus
                                 + dTier * 0.40
                                 + killBonus
                                 + dmgBonus
@@ -1382,6 +1392,7 @@ async function runPpoRollout(
                             void dOut;
 
                             tr.lastWorthLog = wlNow;
+                            tr.lastHullVal = hullVal;
                             tr.lastTier = rb.tier;
                             tr.lastOutfits = outfitCnt;
                             tr.lastHpRatio = hpNow;
