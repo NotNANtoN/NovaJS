@@ -1038,10 +1038,10 @@ async function runPpoRollout(
                 steSet.add(botId);
             } else {
                 const rem = k - (nLive + nLeagueSnap);
-                if (rem === 0 || rem === 1) {
+                if (rem <= 2) {
                     setBotIdAiBackendOverride(botId, 'heuristic');
                     heurSet.add(botId);
-                } else if ((rem === 2 || rem === 3) && baselines.v3Unified) {
+                } else if (rem === 3 && baselines.v3Unified) {
                     setBotIdUnifiedBrainOverride(botId, baselines.v3Unified);
                     champSet.add(botId);
                 } else if (rem === 4) {
@@ -1172,12 +1172,12 @@ async function runPpoRollout(
                 if (ship) {
                     const maxHp = Math.max(40, (sh?.max ?? 0) + (ar?.max ?? 0));
                     const dmgFrac = clamp(dealt / maxHp, 0, 1);
-                    pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * 0.42);
+                    pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * 0.55);
                 } else if (ast) {
                     // Dense asteroid-hit credit bridges the 4-8s ore-scatter/scoop delay for Pure RL!
                     const maxAst = Math.max(15, ar?.max ?? 50);
                     const astFrac = clamp(dealt / maxAst, 0, 1);
-                    pendingAstDmgRew.set(attackerBot.botId, (pendingAstDmgRew.get(attackerBot.botId) ?? 0) + astFrac * 0.08);
+                    pendingAstDmgRew.set(attackerBot.botId, (pendingAstDmgRew.get(attackerBot.botId) ?? 0) + astFrac * 0.12);
                 }
             },
         }));
@@ -1196,8 +1196,9 @@ async function runPpoRollout(
                         const tr = trajs.get(bot.botId)!;
                         if (tr.flight.length > 0) {
                             const last = tr.flight[tr.flight.length - 1]!;
-                            // Dying drops worth -> 0! baseDeathPen=1.35 > kill+dmg (1.27) prevents Tier-0 kamikaze trading!
-                            last.rew -= tr.lastWorthLog * 1.2 + 1.35 + (killedByPort ? 1.00 : 0);
+                            // Dying drops worth -> 0! baseDeathPen=1.35 > kill+dmg prevents Tier-0 kamikaze trading,
+                            // while portDeath +0.65 punishes port-defense deaths without collapsing global firing!
+                            last.rew -= tr.lastWorthLog * 1.2 + 1.35 + (killedByPort ? 0.65 : 0);
                             last.done = 1;
                         }
                         tr.lastWorthLog = 0;
@@ -1326,26 +1327,26 @@ async function runPpoRollout(
                             const dHp = hpNow - tr.lastHpRatio;
                             const killBonus = pendingKillRew.get(botId) ?? 0;
                             if (killBonus > 0) pendingKillRew.set(botId, 0);
-                            const dmgBonus = Math.min(0.80, pendingDmgRew.get(botId) ?? 0);
+                            const dmgBonus = Math.min(0.95, pendingDmgRew.get(botId) ?? 0);
                             if (dmgBonus > 0) pendingDmgRew.set(botId, 0);
                             const rawAstDmg = pendingAstDmgRew.get(botId) ?? 0;
                             if (rawAstDmg > 0) pendingAstDmgRew.set(botId, 0);
                             // Only reward mining rock hits while cargo hold has room (< 95% full)
-                            const astDmgBonus = obs[19]! < 0.95 ? Math.min(0.16, rawAstDmg) : 0;
+                            const astDmgBonus = obs[19]! < 0.95 ? Math.min(0.20, rawAstDmg) : 0;
 
-                            // Goldilocks forward-cone trigger discipline & real Earth/Port defense feedback (NO haulProg magnet!):
+                            // Balanced trigger discipline & exact real ArenaProtectionPlugin feedback (NO fire collapse!):
                             let disciplinePen = 0;
                             if (prev.sampledAct[3]! >= 0.5) {
                                 const hasTurret = prev.obs[11]! >= 0.5;
                                 const enemyAimedOrTurret = prev.obs[47]! >= 0.5 && (prev.obs[46]! > 0.72 || hasTurret);
                                 const astAimed = prev.obs[50]! < 0.60 && prev.obs[49]! > 0.72;
                                 if (!enemyAimedOrTurret && !astAimed) {
-                                    disciplinePen -= 0.0018;
+                                    disciplinePen -= 0.0006;
                                 }
                             }
                             if (prev.sampledAct[4]! >= 0.5 && prev.obs[47]! < 0.5) {
                                 // Mild discipline on secondary ordnance when no unprotected enemy is in range
-                                disciplinePen -= 0.0015;
+                                disciplinePen -= 0.0008;
                             }
                             let selfPortAggro = false;
                             let selfInSafeOrbit = false;
@@ -1357,12 +1358,12 @@ async function runPpoRollout(
                             }
                             const firingAny = prev.sampledAct[3]! >= 0.5 || prev.sampledAct[4]! >= 0.5;
                             if (selfInSafeOrbit && firingAny && prev.obs[shipCntOff]! > 0.5) {
-                                // Strict trigger discipline inside inhabited port safe-orbit around other ships
-                                disciplinePen -= 0.04;
+                                // Trigger discipline inside inhabited port safe-orbit around other ships
+                                disciplinePen -= 0.025;
                             }
                             if (selfPortAggro) {
                                 // Active Earth/Port defense battery retaliation!
-                                disciplinePen -= 0.06;
+                                disciplinePen -= 0.04;
                             }
 
                             // Corona / perimeter hazard penalty directly from exact obs[26], obs[27]
@@ -1370,15 +1371,15 @@ async function runPpoRollout(
                             if (obs[26]! > 0.99) hazardPen -= 0.04;
                             if (obs[27]! > 0.99) hazardPen -= 0.04;
 
-                            prev.rew += dWl * 1.8
-                                + dTier * 0.35
-                                + dOut * 0.12
+                            prev.rew += dWl * 2.4
+                                + dTier * 0.40
                                 + killBonus
                                 + dmgBonus
                                 + astDmgBonus
                                 + (dHp < -0.005 ? dHp * 0.22 : 0)
                                 + disciplinePen
                                 + hazardPen;
+                            void dOut;
 
                             tr.lastWorthLog = wlNow;
                             tr.lastTier = rb.tier;
@@ -1509,14 +1510,31 @@ async function runPpoRollout(
 
     await sim.stepSeconds(durationSec);
 
-    // Also flush corona/perimeter check & final worth delta on last flight step
+    // Also flush corona/perimeter check & final worth delta on last flight step (using real retail hull/outfit prices!)
+    const finalShips: Record<string, number> = {};
+    let podCount = 0;
+    let cloakCount = 0;
     for (const botId of unifiedSet) {
         const tr = trajs.get(botId)!;
-        if (tr.flight.length > 0 && !tr.pendingNewEp) {
-            const rb = sim.matchController.getRosterBot(botId);
-            if (rb) {
-                const outfitCnt = Object.values(rb.ownedOutfits ?? {}).reduce((a, c) => a + c, 0);
-                const worthNow = rb.gatheredCredits + hullCumulativeCost(rb.tier) + outfitCnt * 28_000;
+        const rb = sim.matchController.getRosterBot(botId);
+        if (rb) {
+            const sId = rb.shipId ?? `tier:${rb.tier}`;
+            finalShips[sId] = (finalShips[sId] ?? 0) + 1;
+            let outfitVal = 0;
+            if (rb.ownedOutfits) {
+                for (const [oid, cnt] of Object.entries(rb.ownedOutfits)) {
+                    if (cnt <= 0) continue;
+                    if (oid === 'nova:188') podCount += cnt;
+                    const od = sim.gameData.data.Outfit.getCached?.(oid);
+                    if (od?.cloak) cloakCount += cnt;
+                    const op = od?.price;
+                    outfitVal += cnt * (op && op > 0 ? op : 28_000);
+                }
+            }
+            if (tr.flight.length > 0 && !tr.pendingNewEp) {
+                const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
+                const hullVal = shipCost > 0 ? shipCost : hullCumulativeCost(rb.tier);
+                const worthNow = rb.gatheredCredits + hullVal + outfitVal;
                 const wlNow = worthLog(worthNow);
                 tr.flight[tr.flight.length - 1]!.rew += clamp(wlNow - tr.lastWorthLog, -2.5, 2.0) * 1.2;
             }
@@ -1553,6 +1571,9 @@ async function runPpoRollout(
         intentCounts,
         firePriRate: totalFlightTicks > 0 ? firePriTicks / totalFlightTicks : 0,
         portDeaths,
+        finalShips,
+        podCount,
+        cloakCount,
         unifiedStats,
         champStats,
         steStats,
@@ -1562,6 +1583,12 @@ async function runPpoRollout(
 
 async function main(): Promise<void> {
     const retail = loadRetailGameDataSync();
+    if (!retail.isRetail || retail.gameData.data.Ship.getCached('nova:128')?.name !== 'Shuttle') {
+        throw new Error(
+            `[UnifiedWorker] Refusing to train on synthetic data! isRetail=${retail.isRetail}, `
+            + `nova:128=${retail.gameData.data.Ship.getCached('nova:128')?.name}`,
+        );
+    }
     const baselines = reloadBaselineBrains();
 
     const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -1576,7 +1603,7 @@ async function main(): Promise<void> {
                 const res = await runRecordDemos(
                     req as { seed?: number; durationSec?: number; outBinPath: string; r224Fraction?: number; teacherMode?: 'champion' | 'v3' | 'v3_v6_mix' | 'v7_v3_mix' | 'v8_v7_mix'; teacherWeightsPath?: string },
                     retail.gameData,
-                    retail.hasRetail,
+                    retail.isRetail,
                     baselines,
                 );
                 process.stdout.write(`${JSON.stringify(res)}\n`);
@@ -1596,7 +1623,7 @@ async function main(): Promise<void> {
                         deterministic?: boolean;
                     },
                     retail.gameData,
-                    retail.hasRetail,
+                    retail.isRetail,
                     baselines,
                 );
                 process.stdout.write(`${JSON.stringify(res)}\n`);

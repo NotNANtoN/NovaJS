@@ -285,8 +285,10 @@ def analyze_checkpoint(
                     continue
                 f0 = demo_gru_h + a * m.shop_dim
                 if sh[r, f0 + 0] > 0.5:
+                    n_save += 1
+                elif sh[r, f0 + 1] > 0.5:
                     n_hull += 1
-                if sh[r, f0 + 1] > 0.5:
+                else:
                     n_out += 1
                 if m.shop_dim >= 22:
                     if sh[r, f0 + 18] > 0.5:

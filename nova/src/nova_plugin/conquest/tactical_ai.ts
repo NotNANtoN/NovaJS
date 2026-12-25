@@ -138,6 +138,7 @@ import {
 import {
     buyBotUpgradesWithNeuralShopper,
     buyBotUpgradesWithUnifiedShopper,
+    estimateNextMegaHubShipNetCost,
     stepRlMacroDecision,
     stepRlMinerControl,
     stepUnifiedBrainControl,
@@ -2227,9 +2228,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             const curCarriedTons = totalCarriedCargoTons(botState);
             const curEstCargoCredits = estimateCarriedCargoValue(botState);
 
-            const nextHullCost = botState.tier + 1 < tiers.length
-                ? upgradeCostForTier(botState.tier)
-                : Infinity;
+            const nextHullCost = isMega
+                ? estimateNextMegaHubShipNetCost(gameData, selfShipData, botState.ownedOutfits)
+                : (botState.tier + 1 < tiers.length ? upgradeCostForTier(botState.tier) : Infinity);
             const uRes = stepUnifiedBrainControl({
                 botEntity,
                 botUuid,
@@ -2379,9 +2380,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         const teacherRec = isMega ? getUnifiedTeacherRecorder() : undefined;
         if (teacherRec) {
             ensureShipSummaries();
-            const nextHullCost = botState.tier + 1 < tiers.length
-                ? upgradeCostForTier(botState.tier)
-                : Infinity;
+            const nextHullCost = isMega
+                ? estimateNextMegaHubShipNetCost(gameData, selfShipData, botState.ownedOutfits)
+                : (botState.tier + 1 < tiers.length ? upgradeCostForTier(botState.tier) : Infinity);
             const shR = selfShield && selfShield.max > 0 ? selfShield.current / selfShield.max : 1;
             const arR = selfArmor && selfArmor.max > 0 ? selfArmor.current / selfArmor.max : 1;
             const packed = packUnifiedFfaObservation({

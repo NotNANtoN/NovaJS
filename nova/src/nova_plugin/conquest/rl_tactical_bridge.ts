@@ -7,6 +7,7 @@ import {
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { OutfitData } from 'novadatainterface/OutfitData';
 import { ShipData } from 'novadatainterface/ShipData';
+import { ammoOutfitIds } from 'novadatainterface/WeaponData';
 import { fnv1a32 } from '../../common/hash';
 import { sameResourceId } from '../../common/resource_id';
 import { computeShipPickupRadius } from '../asteroid_plugin';
@@ -28,6 +29,7 @@ import { WeaponsComponent } from '../fire_weapon_plugin';
 import { ArmorComponent } from '../health_plugin';
 import {
     getMegaHubSpec,
+    MEGA_HUB_SPECS,
     MEGA_OUTPOST_UTILITY_OUTFITS,
 } from '../mega_system_hubs';
 import { MEGA_SAFE_RADIUS, megaSystemBeltRingForRadius } from '../mega_system_layout';
@@ -336,7 +338,7 @@ function discoverMegaHubShipCandidates(
             if (!hub.allowsVellos || !vellosReqs.some(lic => (owned[lic] ?? 0) > 0)) continue;
         }
         const ship = gameData.data.Ship.getCached?.(id);
-        if (!ship) continue;
+        if (!ship || !sameResourceId(ship.id, id)) continue;
         const netCost = Math.max(0, Math.floor(ship.cost) - tradeIn);
         if (credits < netCost) continue;
         const tier = estimateHullCombatTier(ship.id, 0);
@@ -391,7 +393,8 @@ function discoverMegaHubOutfits(
         if (cnt <= 0) continue;
         const od = gameData.data.Outfit.getCached?.(oid);
         if (od?.physics.freeMass) {
-            remFreeMass += od.physics.freeMass * cnt;
+            // Retail novaparse convention: positive freeMass = mass consumed, negative = Mass Expansion added!
+            remFreeMass -= od.physics.freeMass * cnt;
         }
     }
     remFreeMass = Math.max(0, remFreeMass);
@@ -402,11 +405,11 @@ function discoverMegaHubOutfits(
         if (seen.has(id)) return;
         seen.add(id);
         const data = gameData.data.Outfit.getCached?.(id);
-        if (!data || !(data.price > 0) || credits < data.price) return;
+        if (!data || !sameResourceId(data.id, id) || !(data.price > 0) || credits < data.price) return;
         const ownedCount = owned[id] ?? 0;
         const maxAllowed = Math.max(1, data.max || 1);
         if (ownedCount >= maxAllowed) return;
-        const massNeed = Math.max(0, -(data.physics.freeMass ?? 0));
+        const massNeed = Math.max(0, data.physics.freeMass ?? 0);
         if (massNeed > remFreeMass) return;
         if (outfitIsAmmoOnly(data)) return;
         const hasWeapon = Boolean(data.weapons && Object.keys(data.weapons).length > 0);
@@ -435,6 +438,143 @@ function discoverMegaHubOutfits(
         outfits: priority.slice(0, 15).map(({ outfit, ownedCount }) => ({ outfit, ownedCount })),
         freeMass: remFreeMass,
     };
+}
+
+const nextMegaHubShipCostCache = new WeakMap<GameDataInterface, Map<string, number>>();
+
+export function estimateNextMegaHubShipNetCost(
+    gameData: GameDataInterface,
+    curShip: ShipData | undefined,
+    ownedOutfits: Readonly<Record<string, number>> | undefined,
+): number {
+    const owned = ownedOutfits ?? {};
+    const vellosMask = ((owned['conquest:vellos_dart_license'] ?? 0) > 0 ? 1 : 0)
+        | ((owned['conquest:vellos_arrow_license'] ?? 0) > 0 ? 2 : 0)
+        | ((owned['conquest:vellos_javelin_license'] ?? 0) > 0 ? 4 : 0);
+    const cacheKey = `${curShip?.id ?? ''}:${vellosMask}`;
+    let perGd = nextMegaHubShipCostCache.get(gameData);
+    if (!perGd) {
+        perGd = new Map<string, number>();
+        nextMegaHubShipCostCache.set(gameData, perGd);
+    }
+    const cached = perGd.get(cacheKey);
+    if (cached !== undefined) return cached;
+
+    const curCost = curShip?.cost ?? 10_000;
+    const tradeIn = Math.floor(curCost * 0.8);
+    const curTier = curShip ? estimateHullCombatTier(curShip.id, 0) : 0;
+    const curCargo = curShip?.cargoCapacity ?? 10;
+    let cheapest = Infinity;
+    for (let i = 0; i < MEGA_HUB_SPECS.length; i++) {
+        const hub = MEGA_HUB_SPECS[i]!;
+        if (!hub.hasShipyard) continue;
+        for (const num of hub.shipNums) {
+            const id = `nova:${num}`;
+            if (curShip && sameResourceId(id, curShip.id)) continue;
+            const vellosReqs = VELLOS_BOT_ATTUNEMENT[num];
+            if (vellosReqs) {
+                if (!hub.allowsVellos || !vellosReqs.some(lic => (owned[lic] ?? 0) > 0)) continue;
+                perGd.set(cacheKey, 1_000);
+                return 1_000; // Already attuned — ship itself is free at Earth!
+            }
+            const ship = gameData.data.Ship.getCached?.(id);
+            if (!ship || !sameResourceId(ship.id, id)) continue;
+            const tier = estimateHullCombatTier(ship.id, 0);
+            if (ship.cost <= curCost && tier <= curTier && ship.cargoCapacity < curCargo * 1.5) continue;
+            const net = Math.max(1_000, Math.floor(ship.cost) - tradeIn);
+            if (net < cheapest) cheapest = net;
+        }
+    }
+    perGd.set(cacheKey, cheapest);
+    return cheapest;
+}
+
+function refillBotOwnedWeaponAmmo(params: {
+    botState: ConquestBotState;
+    curShip: ShipData | undefined;
+    planet: ConquestSystemPlanet | undefined;
+    gameData: GameDataInterface;
+    isMega: boolean;
+}): number {
+    const { botState, curShip, planet, gameData, isMega } = params;
+    if (!curShip || !planet || !planet.inhabited) return 0;
+    const hub = isMega ? getMegaHubSpec(planet.id) : undefined;
+    if (hub && !hub.hasOutfitter) return 0;
+
+    // Collect installed weapons from stock hull outfits + purchased outfits
+    const installedOutfitIds = new Set<string>();
+    for (const [oid, cnt] of Object.entries(curShip.outfits ?? {})) {
+        if (cnt > 0) installedOutfitIds.add(oid);
+    }
+    for (const [oid, cnt] of Object.entries(botState.ownedOutfits ?? {})) {
+        if (cnt > 0) installedOutfitIds.add(oid);
+    }
+
+    const ammoIds = new Set<string>();
+    for (const oid of installedOutfitIds) {
+        const od = gameData.data.Outfit.getCached?.(oid);
+        if (!od?.weapons) continue;
+        for (const [wid, wcnt] of Object.entries(od.weapons)) {
+            if (wcnt <= 0) continue;
+            const wd = gameData.data.Weapon.getCached?.(wid);
+            if (!wd) continue;
+            for (const aid of ammoOutfitIds(wd.ammoType)) {
+                ammoIds.add(aid);
+            }
+        }
+    }
+    if (ammoIds.size === 0) return 0;
+
+    let remFreeMass = curShip.physics.freeMass ?? 25;
+    for (const [oid, cnt] of Object.entries(botState.ownedOutfits ?? {})) {
+        if (cnt <= 0) continue;
+        const od = gameData.data.Outfit.getCached?.(oid);
+        if (od?.physics.freeMass) remFreeMass -= od.physics.freeMass * cnt;
+    }
+    remFreeMass = Math.max(0, remFreeMass);
+
+    // Spend at most 25% of liquid credits on ammo refills so bots preserve ship-upgrade savings
+    let ammoBudget = Math.floor(botState.gatheredCredits * 0.25);
+    let boughtTotal = 0;
+
+    for (const ammoId of ammoIds) {
+        const ammoOutfit = gameData.data.Outfit.getCached?.(ammoId);
+        if (!ammoOutfit || !sameResourceId(ammoOutfit.id, ammoId) || !(ammoOutfit.price > 0)) continue;
+        if (hub) {
+            const m = /^nova:(\d+)$/.exec(ammoId);
+            const num = m ? Number(m[1]) : NaN;
+            const stockedAtHub = Number.isFinite(num) && (
+                hub.outfitNums.has(num)
+                || (hub.outpostUtilityOnly && MEGA_OUTPOST_UTILITY_OUTFITS.has(num))
+                || (!hub.outpostUtilityOnly && (
+                    MEGA_BOT_SHARED_OUTFIT_NUMS.includes(num)
+                    || num === 135 || num === 137 // IR / Radar Missiles matching shared launchers 134 / 136
+                ))
+            );
+            if (!stockedAtHub) continue;
+        }
+        const stockCnt = curShip.outfits?.[ammoId] ?? 0;
+        const ownedCnt = botState.ownedOutfits?.[ammoId] ?? 0;
+        const maxAllowed = Math.max(1, ammoOutfit.max || 1);
+        const cap = Math.min(maxAllowed, 40);
+        const need = Math.max(0, cap - (stockCnt + ownedCnt));
+        if (need <= 0) continue;
+        const massPerUnit = Math.max(0, ammoOutfit.physics.freeMass ?? 0);
+        let canBuy = Math.min(need, Math.floor(ammoBudget / ammoOutfit.price));
+        if (massPerUnit > 0) {
+            canBuy = Math.min(canBuy, Math.floor(remFreeMass / massPerUnit));
+        }
+        if (canBuy <= 0) continue;
+        const totalCost = canBuy * ammoOutfit.price;
+        botState.gatheredCredits -= totalCost;
+        ammoBudget -= totalCost;
+        remFreeMass -= canBuy * massPerUnit;
+        const nextOwned = { ...(botState.ownedOutfits ?? {}) };
+        nextOwned[ammoId] = (nextOwned[ammoId] ?? 0) + canBuy;
+        botState.ownedOutfits = nextOwned;
+        boughtTotal += canBuy;
+    }
+    return boughtTotal;
 }
 
 export function buyBotUpgradesWithUnifiedShopper(params: {
@@ -620,6 +760,24 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
         break;
     }
 
+    // Fair mirror of human Outfitter "Refill Ammo" button for installed missile launchers & fighter bays
+    if (useMegaHubShop && planet) {
+        const finalShip = resolveBotShipData(
+            gameData,
+            botState.factionGovt,
+            botState.tier,
+            botState.archetype,
+            botState.shipId,
+        );
+        refillBotOwnedWeaponAmmo({
+            botState,
+            curShip: finalShip,
+            planet,
+            gameData,
+            isMega,
+        });
+    }
+
     return { hullUpgraded, outfitsBought };
 }
 
@@ -801,19 +959,24 @@ export function stepUnifiedBrainControl(params: {
             );
         }
 
-        // Learned 4-ship target selection via Ship Attention Head 1 (falls back to nearest non-invulnerable / asteroid)
-        const learnedTargetUuid = scratchSelectedShipIdx >= 0 && scratchSelectedShipIdx < packed.shipCount
-            ? packed.shipUuids[scratchSelectedShipIdx]
-            : undefined;
+        // Learned 4-ship target selection via Ship Attention Head 1 (NEVER locks onto safeOrbit / spawnProtected ships!)
+        const learnedTargetValid = scratchSelectedShipIdx >= 0
+            && scratchSelectedShipIdx < packed.shipCount
+            && packed.shipInvuln[scratchSelectedShipIdx] === 0;
+        const learnedTargetUuid = learnedTargetValid ? packed.shipUuids[scratchSelectedShipIdx] : undefined;
+        let targetIsCombatShip = false;
         if (learnedTargetUuid) {
             params.targetComp.target = learnedTargetUuid;
+            targetIsCombatShip = true;
         } else if (packed.nearestHostileUuid) {
             params.targetComp.target = packed.nearestHostileUuid;
+            targetIsCombatShip = true;
         } else if (packed.nearestAstUuid) {
             params.targetComp.target = packed.nearestAstUuid;
         } else if (params.targetComp.target !== undefined) {
             params.targetComp.target = undefined;
         }
+        cache.targetIsCombatShip = targetIsCombatShip;
 
         cache.lastEvalMs = cache.lastEvalMs === -Infinity ? params.nowMs - stagger : params.nowMs;
     }
@@ -827,6 +990,7 @@ export function stepUnifiedBrainControl(params: {
         params.targetComp.target,
         params.botEntity,
         params.nowMs,
+        cache.targetIsCombatShip,
     );
 
     return {

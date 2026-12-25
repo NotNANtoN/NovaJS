@@ -980,6 +980,12 @@ def evaluate_unified_tournament(
         ],
         "firePriRate": float(np.mean([r.get("firePriRate", 0.0) for r in res])),
         "portDeaths": int(sum(r.get("portDeaths", 0) for r in res)),
+        "podCount": int(sum(r.get("podCount", 0) for r in res)),
+        "cloakCount": int(sum(r.get("cloakCount", 0) for r in res)),
+        "finalShips": {
+            k: sum(int((r.get("finalShips") or {}).get(k, 0)) for r in res)
+            for k in sorted({sk for r in res for sk in (r.get("finalShips") or {}).keys()})
+        },
     }
 
 
@@ -1001,7 +1007,15 @@ def format_eval_summary(ev: dict[str, Any]) -> str:
     ic = ev.get("intentCounts") or []
     fp = 100.0 * float(ev.get("firePriRate", 0.0))
     pd = int(ev.get("portDeaths", 0))
-    parts.append(f"shop=[H:{sb['hull']} O:{sb['outfit']} S:{sb['save']}] dock={ev['dockUndocks']}/{ev['dockCalls']} fire={fp:.1f}% pD={pd} int={ic}")
+    pods = int(ev.get("podCount", 0))
+    clks = int(ev.get("cloakCount", 0))
+    fs_map = ev.get("finalShips") or {}
+    top_ships = sorted(((v, k) for k, v in fs_map.items() if k != "nova:128"), reverse=True)[:4]
+    sh_str = ",".join(f"{k.replace('nova:', '')}:{v}" for v, k in top_ships)
+    parts.append(
+        f"shop=[H:{sb['hull']} O:{sb['outfit']} S:{sb['save']}] dock={ev['dockUndocks']}/{ev['dockCalls']} "
+        f"fire={fp:.1f}% pD={pd} pod={pods} clk={clks} hulls=[{sh_str}] int={ic}"
+    )
     return " | ".join(parts)
 
 
@@ -1020,6 +1034,10 @@ def run_phase1_ppo(
     league_dir = out_dir / "league_pool"
     league_dir.mkdir(parents=True, exist_ok=True)
     league_pool_paths: list[str] = sorted(str(p) for p in league_dir.glob("snap_u*.json"))
+    if args.league_save_every > 0 and not league_pool_paths:
+        snap0 = league_dir / "snap_u0000.json"
+        model.export_w1a1_json(snap0, {"update": start_update, "league_snap": True})
+        league_pool_paths.append(str(snap0))
     live_weights_path = out_dir / "live_unified_weights.json"
     best_weights_path = out_dir / "unified_ffa_weights.json"
 
@@ -1350,8 +1368,8 @@ def run_phase1_ppo(
             flush=True,
         )
 
-        # Save rolling historical self-play league snapshot every `league_save_every` updates
-        if args.league_save_every > 0 and upd % args.league_save_every == 0:
+        # Quality-gated rolling historical self-play league snapshot (never admit collapsed snapshots!)
+        if args.league_save_every > 0 and upd % args.league_save_every == 0 and fire_pct >= 3.0 and uni_w >= 20_000.0:
             snap_p = league_dir / f"snap_u{upd:04d}.json"
             model.export_w1a1_json(snap_p, {"update": upd, "league_snap": True})
             league_pool_paths.append(str(snap_p))
@@ -1417,6 +1435,7 @@ def main():
     ap.add_argument("--signed-enc", action="store_true")
     ap.add_argument("--v12", action="store_true")
     ap.add_argument("--warm-start-v11-pt", type=str, default="")
+    ap.add_argument("--init-v12-port-prior", action="store_true")
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--resume-pt", type=str, default="")
     ap.add_argument("--skip-phase0", action="store_true")
@@ -1509,6 +1528,25 @@ def main():
         start_update = 0 if args.reset_best else int(ckpt.get("update", 0))
         best_score = -1e9 if args.reset_best else float(ckpt.get("best_score", -1e9))
         print(f"[Resume] Loaded {args.resume_pt} (update={start_update}, best={best_score:.1f})", flush=True)
+
+    if args.init_v12_port_prior and model.v12:
+        with torch.no_grad():
+            # Wake up near-zero new v12 input columns (obs[60..67], planet[9..11], shop[18..21]) so PPO gets immediate gradients!
+            if float(model.core_enc.weight[:, 60:68].abs().mean()) < 0.015:
+                model.core_enc.weight[:, 60:68].normal_(0.0, 0.04)
+            if float(model.pl1.weight[:, 9:12].abs().mean()) < 0.015:
+                model.pl1.weight[:, 9:12].normal_(0.0, 0.04)
+            if float(model.sh1.weight[:, -4:].abs().mean()) < 0.015:
+                model.sh1.weight[:, -4:].normal_(0.0, 0.04)
+            # Direct port-defense fire-discipline prior on obs[60] (portSafeNoFireHazard) -> fire_pri & fire_sec
+            if float(model.fc_skip[:, 3:5, 60].abs().mean()) < 0.25:
+                model.fc_skip[:, 3:5, 60].fill_(-0.9)
+            # Tactical cloak bias (off by default, slightly positive when CloakDevice is installed!)
+            if abs(float(model.fc_flight.bias[6])) < 0.25 or float(model.fc_flight.bias[6]) < -1.9:
+                model.fc_flight.bias[6].fill_(-1.6)
+            if float(model.fc_skip[:, 6, 61].abs().mean()) < 0.15:
+                model.fc_skip[:, 6, 61].fill_(0.5)
+        print("[v12 Prior] Activated obs[60..67]/planet[9..11]/shop[18..21] + port-safety skip wire (-1.25) + cloak prior", flush=True)
 
     pool = UnifiedWorkerPool(args.workers)
     try:

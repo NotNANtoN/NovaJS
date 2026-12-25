@@ -571,6 +571,7 @@ export interface UnifiedBotCache {
     readonly actions: Float32Array;
     readonly lastObs: Float32Array;
     hasObs: boolean;
+    targetIsCombatShip: boolean;
 }
 
 const unifiedCaches = new Map<string, UnifiedBotCache>();
@@ -586,6 +587,7 @@ export function getOrCreateUnifiedBotCache(botId: string): UnifiedBotCache {
             actions: new Float32Array(UNIFIED_MAX_FLIGHT_ACT_DIM),
             lastObs: new Float32Array(UNIFIED_MAX_OBS_DIM),
             hasObs: false,
+            targetIsCombatShip: false,
         };
         unifiedCaches.set(botId, c);
     }
@@ -1234,7 +1236,7 @@ function fillExtraOutfitShopFeatures(
             }
         }
     }
-    const massUsed = Math.max(0, -(outfit.physics?.freeMass ?? 0));
+    const massUsed = Math.max(0, outfit.physics?.freeMass ?? 0);
     out[18] = isEscapePod ? 1 : 0;
     out[19] = outfit.cloak ? 1 : (isVellosLic ? -1 : 0);
     out[20] = isBayOrTurret ? 1 : 0;
@@ -1374,6 +1376,7 @@ const SCRATCH_U_OR_DIST = new Float32Array(UNIFIED_MAX_ORES);
 const SCRATCH_U_PL_KEY = new Float64Array(UNIFIED_V12_MAX_PLANETS);
 const SCRATCH_U_PL_IDX = new Int32Array(UNIFIED_V12_MAX_PLANETS);
 const SCRATCH_U_SHIP_UUIDS: string[] = ['', '', '', ''];
+const SCRATCH_U_SHIP_INVULN = new Uint8Array(UNIFIED_MAX_SHIPS);
 
 function egoAngleToRadarSector(egoX: number, egoY: number): number {
     // 0 = dead ahead (+egoY), clockwise around 360° into 16 wedges (22.5° each)
@@ -1517,6 +1520,7 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     nearestHostileUuid: string | undefined;
     nearestAstUuid: string | undefined;
     shipUuids: readonly string[];
+    shipInvuln: Uint8Array;
     shipCount: number;
 } {
     const out = p.out ?? SCRATCH_UNIFIED_OBS;
@@ -1771,25 +1775,9 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         }
     }
     out[shipCntOff] = sCnt;
-    if (isV12) {
-        // v12 Sol-Hub & Capability Core features (60..67)
-        out[60] = (nearestInhabitedDist <= ARENA_PORT_DEFENSE_RANGE && anyShipWithin950) ? 1 : 0;
-        out[61] = p.botEntity.components.get(CloakDeviceComponent)?.canCloak ? 1 : 0;
-        out[62] = p.botEntity.components.get(CloakStateComponent)?.cloaked ? 1 : 0;
-        out[63] = (p.botState.ownedOutfits?.['nova:188'] ?? 0) > 0 ? 1 : 0;
-        out[64] = hasFighterBay;
-        out[65] = bestHarvVeinHealth;
-        if (bestHubShipyard) {
-            const hdx = wrappedDelta(posX, bestHubShipyard.position.x);
-            const hdy = wrappedDelta(posY, bestHubShipyard.position.y);
-            const hd = Math.hypot(hdx, hdy);
-            const invH = hd > 1 ? 1 / hd : 0;
-            out[66] = (hdx * cosT + hdy * sinT) * invH;
-            out[67] = (hdx * sinT - hdy * cosT) * invH;
-        }
-    }
     let nearestHostileUuid: string | undefined;
     let maxNearbyThreatRating = 0;
+    let anySafeOrbitShipInWeaponRange = false;
     const shotSpeed = Math.max(450, caps.primaryShotSpeed || 850);
     const primRangeCore = Math.max(250, caps.primaryRange);
     let leadPicked = false;
@@ -1806,6 +1794,12 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
             Boolean(hs.safeOrbit)
             || (Boolean(hs.spawnProtected) && p.selfProfile.tier >= 2)
         ) ? 1 : 0;
+        SCRATCH_U_SHIP_INVULN[k] = isInvuln;
+        const egoDx = dx * cosT + dy * sinT;
+        const egoDy = dx * sinT - dy * cosT;
+        if (hs.safeOrbit && dist <= Math.min(680, primRangeCore * 1.05) && egoDy > 0.55 * dist) {
+            anySafeOrbitShipInWeaponRange = true;
+        }
         // Purely environmental: dot(enemyForward, unitVecFromEnemyToMe) in [-1, 1] (+1 = enemy nose pointed right at us).
         // Avoids causal-confusion latch from feeding our own previous target-lock action back into obs!
         const enemyAimingAtMe = dist > 1
@@ -1817,8 +1811,6 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         }
         const relAng = hs.rotationRad - theta;
         const relRating = clamp(Math.log2(Math.max(1, p.selfProfile.combatRating) / Math.max(1, hs.combatRating)) * 0.5, -1, 1);
-        const egoDx = dx * cosT + dy * sinT;
-        const egoDy = dx * sinT - dy * cosT;
         const b = shipDataOff + k * shipDim;
         out[b] = clamp(egoDx / 1_400, -1.5, 1.5);
         out[b + 1] = clamp(egoDy / 1_400, -1.5, 1.5);
@@ -1846,7 +1838,28 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
             out[47] = dist <= primRangeCore * 1.05 ? 1 : 0;
         }
     }
-    if (!nearestHostileUuid && sCnt > 0) nearestHostileUuid = SCRATCH_U_SHIP_UUIDS[0];
+    if (isV12) {
+        // v12 Sol-Hub & Capability Core features (60..67):
+        // out[60] is razor-sharp port-defense fire hazard (active port aggro, own ship inside 220u safeOrbit, or safeOrbit ship in forward weapon cone)
+        out[60] = (
+            hasPortAggro
+            || Boolean(selfProt?.safeOrbit)
+            || anySafeOrbitShipInWeaponRange
+        ) ? 1 : 0;
+        out[61] = p.botEntity.components.get(CloakDeviceComponent)?.canCloak ? 1 : 0;
+        out[62] = p.botEntity.components.get(CloakStateComponent)?.cloaked ? 1 : 0;
+        out[63] = (p.botState.ownedOutfits?.['nova:188'] ?? 0) > 0 ? 1 : 0;
+        out[64] = hasFighterBay;
+        out[65] = bestHarvVeinHealth;
+        if (bestHubShipyard) {
+            const hdx = wrappedDelta(posX, bestHubShipyard.position.x);
+            const hdy = wrappedDelta(posY, bestHubShipyard.position.y);
+            const hd = Math.hypot(hdx, hdy);
+            const invH = hd > 1 ? 1 / hd : 0;
+            out[66] = (hdx * cosT + hdy * sinT) * invH;
+            out[67] = (hdx * sinT - hdy * cosT) * invH;
+        }
+    }
     out[59] = maxNearbyThreatRating > 0
         ? clamp(Math.log2(maxNearbyThreatRating / Math.max(1, p.selfProfile.combatRating)) * 0.5, -1, 1)
         : -1;
@@ -2028,6 +2041,7 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
             nearestHostileUuid,
             nearestAstUuid,
             shipUuids: SCRATCH_U_SHIP_UUIDS,
+            shipInvuln: SCRATCH_U_SHIP_INVULN,
             shipCount: sCnt,
         };
     }
@@ -2237,6 +2251,7 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         nearestHostileUuid,
         nearestAstUuid,
         shipUuids: SCRATCH_U_SHIP_UUIDS,
+        shipInvuln: SCRATCH_U_SHIP_INVULN,
         shipCount: sCnt,
     };
 }
@@ -2252,6 +2267,7 @@ export function applyUnifiedFlightActionToShip(
     targetUuid?: string,
     botEntity?: Entity,
     nowMs?: number,
+    targetIsCombatShip = true,
 ): { wantLandOrHarvest: boolean } {
     const turn = clamp(actions[0]!, -1, 1);
     const thrust = actions[1]! >= 0.5 ? 1 : 0;
@@ -2296,7 +2312,8 @@ export function applyUnifiedFlightActionToShip(
                 wState.target = targetUuid;
             }
             if (wData.type === 'BayWeaponData') {
-                wState.firing = Boolean(targetUuid);
+                // Only launch bay fighters when actively engaging a non-protected combat ship!
+                wState.firing = Boolean(targetUuid) && targetIsCombatShip && (firePri || fireSec);
                 continue;
             }
             const guidance = 'guidance' in wData ? wData.guidance : undefined;

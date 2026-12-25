@@ -52,7 +52,8 @@ interface RetailCachePayload {
     systems: Record<string, SystemData>;
 }
 
-function putMock<T>(gettable: { gotten: Record<string, T> }, id: string, value: T): void {
+function putMock<T>(gettable: { map?: Map<string, T>; gotten: Record<string, T> }, id: string, value: T): void {
+    gettable.map?.set(id, value);
     gettable.gotten[id] = value;
 }
 
