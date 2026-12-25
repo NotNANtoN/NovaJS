@@ -1,15 +1,20 @@
-import * as t from 'io-ts';
 import { Emit, GetEntity } from 'nova_ecs/arg_types';
 import { Component } from 'nova_ecs/component';
 import { StepEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
-import { replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { ChangeEvents } from 'nova_ecs/provide';
 import { System } from 'nova_ecs/system';
+import {
+    CLOAK_TRANSITION_MS,
+    CLOAKED_ALPHA,
+    CloakState,
+    CloakStateCodec,
+    CloakStateComponent,
+} from './cloak_state';
 import { ControlStateEvent } from './control_state_event';
 import { GameDataResource } from './game_data_resource';
 import { OutfitsStateComponent } from './outfit_plugin';
@@ -20,21 +25,13 @@ import { SoundEvent } from './sound_event';
 import { WeaponsSystem } from './weapon_plugin';
 import { WeaponsStateComponent } from './weapons_state';
 
-export const CLOAK_TRANSITION_MS = 600;
-export const CLOAKED_ALPHA = 0.12;
-
-export const CloakStateCodec = t.type({
-    cloaked: t.boolean,
-    transitionStartedAt: t.number,
-    alpha: t.number,
-});
-export type CloakState = t.TypeOf<typeof CloakStateCodec>;
-export const CloakStateComponent = new Component<CloakState>('CloakStateComponent');
-
-replicationPolicies.register(CloakStateComponent, {
-    codec: CloakStateCodec,
-    authority: 'entity-owner',
-});
+export {
+    CLOAK_TRANSITION_MS,
+    CLOAKED_ALPHA,
+    CloakStateCodec,
+    CloakStateComponent,
+};
+export type { CloakState };
 
 export const CloakDeviceComponent = new Component<{ canCloak: boolean }>('CloakDeviceComponent');
 

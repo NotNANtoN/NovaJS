@@ -37,10 +37,13 @@ import {
 import {
     ArenaProtectionStateResource,
     isShipWeaponsJammed,
+    resolveConquestEntityFaction,
     stripProtectedTargetForAttacker,
 } from './arena_protection_component';
 import { BoardingNoticeComponent } from './boarding_notice';
-import { areSameFleet } from './fleet_lineage';
+import { CloakStateComponent } from './cloak_state';
+import { ConquestBotComponent, isBotRogue, isConquestMode } from './conquest_config';
+import { areSameFleet, resolveFleetRootUuid } from './fleet_lineage';
 import {
     FireIntent,
     FireIntentComponent,
@@ -86,7 +89,6 @@ import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
 import { clampLagMs, LagCompensationComponent, MAX_LAG_COMPENSATION_MS } from './lag_compensation';
 import { CreateTime } from './create_time';
-import { ConquestBotComponent } from './conquest_config';
 import {
     CombatTelemetryResource,
     CombatTelemetryState,
@@ -113,6 +115,7 @@ export const BAY_WEAPON_FIGHTER_OUTFIT: Readonly<Record<string, string>> = {
     'nova:207': 'nova:226', // Create Dart -> Dart
 };
 
+export const BayWeaponIdComponent = new Component<string>('BayWeaponId');
 export const BayAmmoState = t.record(t.string, t.number);
 export type BayAmmoState = t.TypeOf<typeof BayAmmoState>;
 export const BayAmmoComponent = new Component<BayAmmoState>('BayAmmoComponent');
@@ -148,6 +151,7 @@ function getBayMaxCapacityFromState(
     playerState?: PlayerState,
 ): number {
     const defaultCap = weaponId === 'nova:207' ? 3 : 4;
+    const maxCapLimit = weaponId === 'nova:207' ? 6 : 12;
     const fighterOutfitId = BAY_WEAPON_FIGHTER_OUTFIT[weaponId];
     if (!fighterOutfitId) {
         return defaultCap;
@@ -159,9 +163,26 @@ function getBayMaxCapacityFromState(
         : 0;
     const installed = Math.max(outfitCount, ledgerCount);
     if (Number.isFinite(installed) && installed > 0) {
-        return Math.max(defaultCap, Math.floor(installed));
+        return Math.min(maxCapLimit, Math.max(defaultCap, Math.floor(installed)));
     }
     return defaultCap;
+}
+
+export function countActiveBayFighters(
+    entities: EntityMap,
+    carrierUuid: string,
+    weaponId: string,
+): number {
+    let active = 0;
+    for (const ent of entities.values()) {
+        if (
+            ent.components.get(SourceComponent) === carrierUuid
+            && ent.components.get(BayWeaponIdComponent) === weaponId
+        ) {
+            active++;
+        }
+    }
+    return active;
 }
 
 export function getBayMaxCapacity(entity: Entity, weaponId: string): number {
@@ -231,6 +252,7 @@ function resolveValidBrowserBayTarget(
     carrier: Entity,
     rawTarget: string | undefined,
     entities: EntityMap,
+    nowMs = 0,
 ): { target?: string; missingTarget: boolean } {
     if (!rawTarget || rawTarget === carrierUuid || areSameFleet(carrierUuid, rawTarget, entities)) {
         return { missingTarget: true };
@@ -244,6 +266,35 @@ function resolveValidBrowserBayTarget(
         || targetEnt.components.get(DisabledComponent) === true
     ) {
         return { missingTarget: true };
+    }
+    const targetCloak = targetEnt.components.get(CloakStateComponent);
+    if (targetCloak?.cloaked && (targetCloak.alpha ?? 1) < 0.5) {
+        return { missingTarget: true };
+    }
+    const carrierRootUuid = resolveFleetRootUuid(carrierUuid, entities, carrier);
+    const targetRootUuid = resolveFleetRootUuid(rawTarget, entities, targetEnt);
+    const carrierRootEnt = entities.get(carrierRootUuid) ?? carrier;
+    const targetRootEnt = entities.get(targetRootUuid) ?? targetEnt;
+    const carrierPlayer = carrierRootEnt.components.get(PlayerStateComponent);
+    const targetPlayer = targetRootEnt.components.get(PlayerStateComponent)
+        ?? targetEnt.components.get(PlayerStateComponent);
+    const isConquestFactionWar = Boolean(
+        (carrierPlayer && isConquestMode(carrierPlayer))
+        || (targetPlayer && isConquestMode(targetPlayer)),
+    );
+    if (isConquestFactionWar) {
+        const attackerGovt = resolveConquestEntityFaction(carrierRootEnt, entities);
+        const victimGovt = resolveConquestEntityFaction(targetRootEnt, entities);
+        const targetBot = targetRootEnt.components.get(ConquestBotComponent)
+            ?? targetEnt.components.get(ConquestBotComponent);
+        if (
+            attackerGovt !== undefined
+            && victimGovt !== undefined
+            && attackerGovt === victimGovt
+            && !isBotRogue(targetBot, nowMs)
+        ) {
+            return { missingTarget: true };
+        }
     }
     const allowedTarget = stripProtectedTargetForAttacker(rawTarget, entities, carrier, false);
     if (!allowedTarget) {
@@ -304,6 +355,9 @@ function fireWithCost(
     // but must still respect empty fuel/energy and finite outfit ammo so client
     // weapons do not fire vanishing ghost shots.
     if (platform !== 'node' || owner !== 'server') {
+        if (paidCopies?.has(copy)) {
+            return fire();
+        }
         if (weapon.ammoType[0] === 'energy') {
             const cost = weapon.ammoType[1];
             const state = entity.components.get(PlayerStateComponent);
@@ -329,7 +383,11 @@ function fireWithCost(
                 }
             }
         }
-        return fire();
+        const fired = fire();
+        if (fired) {
+            paidCopies?.add(copy);
+        }
+        return fired;
     }
     if (paidCopies?.has(copy)) return fire();
     if (weapon.ammoType[0] === 'energy') {
@@ -679,7 +737,9 @@ export const WeaponsSystem = new System({
                         fireUnavailable = true;
                         break;
                     }
-                    const resolved = resolveValidBrowserBayTarget(uuid, entity, targetComp?.target, weapon.getEntityMap());
+                    const resolved = resolveValidBrowserBayTarget(
+                        uuid, entity, targetComp?.target, weapon.getEntityMap(), time.time,
+                    );
                     if (!resolved.target) {
                         if (resolved.missingTarget && entity.components.has(PlayerShipSelector)) {
                             postThrottledWeaponNotice(
@@ -717,7 +777,7 @@ export const WeaponsSystem = new System({
                     }
                 } else {
                     let paidCopies: Set<number> | undefined;
-                    if (platform === 'node' && multiplayer.owner === 'server'
+                    if (((platform === 'node' && multiplayer.owner === 'server') || platform === 'browser')
                         && weapon.data.ammoType !== 'unlimited'
                         && 'oneAmmoPerBurst' in weapon.data
                         && weapon.data.oneAmmoPerBurst && weapon.data.burstCount > 0) {
@@ -734,6 +794,7 @@ export const WeaponsSystem = new System({
                     if (weapon.data.fireSimultaneously) {
                         for (let copy = 0; copy < count; copy++) {
                             const seed = randomShotSeed();
+                            const alreadyPaidCopy = Boolean(paidCopies?.has(copy));
                             const shot = fireWithCost(entity, weapon.data,
                                 platform, multiplayer.owner,
                                 () => weapon.fireFromEntityDetailed(
@@ -742,7 +803,7 @@ export const WeaponsSystem = new System({
                                 ), paidCopies, copy, telemetry, time.time, predictedOutfitShots);
                             if (shot) {
                                 fired = true;
-                                if (weapon.data.ammoType !== 'unlimited' && weapon.data.ammoType[0] !== 'energy') {
+                                if (!alreadyPaidCopy && weapon.data.ammoType !== 'unlimited' && weapon.data.ammoType[0] !== 'energy') {
                                     predictedOutfitShots++;
                                 }
                                 if (weapon.syncAsFireEvent !== false) {
@@ -755,15 +816,17 @@ export const WeaponsSystem = new System({
                         }
                     } else {
                         const seed = randomShotSeed();
+                        const copy = localState.burstCount % count;
+                        const alreadyPaidCopy = Boolean(paidCopies?.has(copy));
                         const shot = fireWithCost(entity, weapon.data,
                             platform, multiplayer.owner,
                             () => weapon.fireFromEntityDetailed(
                                 uuid, seed, true, undefined,
                                 fireEventEntityId(weapon, uuid, sync.nextSeq),
-                            ), paidCopies, localState.burstCount % count, telemetry, time.time, predictedOutfitShots);
+                            ), paidCopies, copy, telemetry, time.time, predictedOutfitShots);
                         if (shot) {
                             fired = true;
-                            if (weapon.data.ammoType !== 'unlimited' && weapon.data.ammoType[0] !== 'energy') {
+                            if (!alreadyPaidCopy && weapon.data.ammoType !== 'unlimited' && weapon.data.ammoType[0] !== 'energy') {
                                 predictedOutfitShots++;
                             }
                             if (weapon.syncAsFireEvent !== false) {
@@ -851,6 +914,8 @@ export class ServerFireCadenceState {
     boundaryLandingCount: number | undefined;
     boundarySystemId: string | undefined;
     boundaryRoundResetRevision: number | undefined;
+    boundaryAuthorityShipId: string | undefined;
+    boundaryBayResetEpoch: number | undefined;
     blocked = false;
     hadIntent = false;
     invalidated = false;
@@ -909,6 +974,11 @@ function fireIntentShot(
     systemId?: string, telemetry?: CombatTelemetryState,
 ): FiredShot | undefined {
     const entityId = loggedShotEntityId(source, shot.seq);
+    if (weapon.data.type === 'BayWeaponData') {
+        return weapon.fireFromEntityDetailed(source, shot.seed, true, shot.exitIndex, {
+            entityId, target: shot.target,
+        });
+    }
     if (shot.at !== undefined && shot.position && shot.rotation
         && shot.sourceVelocity && shot.inaccuracy !== undefined
         && typeof weapon.fireFromPose === 'function') {
@@ -976,7 +1046,12 @@ export function fireScheduledIntent(
     };
     const data = weapon.data;
     if (data.type === 'BayWeaponData') {
-        const remaining = getBayRemainingCount(entity, data.id);
+        const maxCap = getBayMaxCapacity(entity, data.id);
+        const activeCount = countActiveBayFighters(weapon.getEntityMap(), source, data.id);
+        const remaining = Math.min(
+            getBayRemainingCount(entity, data.id),
+            Math.max(0, maxCap - activeCount),
+        );
         if (remaining <= 0) {
             return undefined;
         }
@@ -1066,6 +1141,8 @@ export const ServerFireIntentSystem = new System({
         const curDiedAt = player?.diedAt;
         const curLandingCount = player?.landingCount;
         const curRoundResetRevision = authority?.roundResetRevision;
+        const curAuthorityShipId = authority?.balance.shipId;
+        const curBayResetEpoch = authority?.bayResetEpoch;
         const blocked = multiplayer.owner === 'server' || !weapons
             || entity.components.has(DestructionStartedComponent)
             || entity.components.has(PlayerDeathComponent)
@@ -1083,6 +1160,16 @@ export const ServerFireIntentSystem = new System({
             || local.boundarySystemId !== systemId
             || !Object.is(local.boundaryRoundResetRevision, curRoundResetRevision)
         );
+        // Only server-authoritative boundaries (never owner-writable PlayerState
+        // landingCount/diedAt) may replenish server-owned BayAmmoComponent.
+        const bayBoundaryChanged = local.hasBoundary && (
+            local.boundaryOwner !== curOwner
+            || local.boundaryShipId !== curShipId
+            || local.boundaryAuthorityShipId !== curAuthorityShipId
+            || local.boundarySystemId !== systemId
+            || !Object.is(local.boundaryRoundResetRevision, curRoundResetRevision)
+            || !Object.is(local.boundaryBayResetEpoch, curBayResetEpoch)
+        );
         const invalidate = blocked || local.blocked || local.invalidated
             || boundaryChanged;
         local.invalidated = false;
@@ -1095,6 +1182,8 @@ export const ServerFireIntentSystem = new System({
         local.boundaryLandingCount = curLandingCount;
         local.boundarySystemId = systemId;
         local.boundaryRoundResetRevision = curRoundResetRevision;
+        local.boundaryAuthorityShipId = curAuthorityShipId;
+        local.boundaryBayResetEpoch = curBayResetEpoch;
         local.blocked = blocked;
 
         const intentShots = intent?.shots ?? [];
@@ -1118,8 +1207,10 @@ export const ServerFireIntentSystem = new System({
                 entity.components.set(FireLogComponent, log);
             }
         };
-        if (boundaryChanged) {
+        if (bayBoundaryChanged) {
             entity.components.delete(BayAmmoComponent);
+        }
+        if (boundaryChanged) {
             if (!intent || !hasValidIntentShot || maxValidIntentSeq < sync.highestIntentSeq) {
                 // A boundary change (new owner/ship/system/round reset) with either no
                 // intent or a fresh lower sequence counter from a new client session
@@ -1237,9 +1328,7 @@ export const ServerFireIntentSystem = new System({
                         && payment.token === context.burstToken
                         && payment.copies.has(context.copy),
                     );
-                    const bayEmpty = weapon.data.type === 'BayWeaponData'
-                        && getBayRemainingCount(entity, weapon.data.id) <= 0;
-                    if (bayEmpty
+                    if (weapon.data.type === 'BayWeaponData'
                         || (entity.components.has(CombatAuthorityComponent)
                             && (!canPay(entity, 'unlimited')
                                 || (!prepaidBurstCopy && !canPay(entity, weapon.data.ammoType))))) {

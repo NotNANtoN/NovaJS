@@ -281,10 +281,22 @@ describe('Outfitter Conquest buy/sell workflow', () => {
         spyOn(outfitter as any, 'executeCombatShopTransaction').and.callFake(
             async (action: string, itemId: string) => {
                 shopCalls.push({ action, itemId });
-                const boughtOutfit = await gameData.data.Outfit.get(itemId);
-                playerState.credits -= boughtOutfit.price;
-                if (playerState.combatResources?.ammo[itemId] !== undefined) {
-                    playerState.combatResources.ammo[itemId] += 1;
+                const tradedOutfit = await gameData.data.Outfit.get(itemId);
+                if (action === 'sell') {
+                    playerState.credits += Math.floor(tradedOutfit.price * 0.25);
+                    if (playerState.combatResources?.ammo[itemId] !== undefined) {
+                        playerState.combatResources.ammo[itemId] = Math.max(
+                            0,
+                            playerState.combatResources.ammo[itemId] - 1,
+                        );
+                    }
+                } else {
+                    const effectivePrice = (outfitter as any).getActiveOutfitDiscount(tradedOutfit)?.discountedPrice
+                        ?? tradedOutfit.price;
+                    playerState.credits -= effectivePrice;
+                    if (playerState.combatResources?.ammo[itemId] !== undefined) {
+                        playerState.combatResources.ammo[itemId] += 1;
+                    }
                 }
                 return { ok: true };
             },
@@ -307,16 +319,45 @@ describe('Outfitter Conquest buy/sell workflow', () => {
         expect(playerState.combatResources!.ammo['nova:135']).toBe(8);
         expect(playerState.combatResources!.ammo['nova:137']).toBe(0);
 
-        // Non-ammo outfit purchase (Medium Blaster) in Arena mode MUST also route through combat shop!
+        // Non-ammo outfit purchase AND sale (Medium Blaster) in Arena mode MUST route through combat shop!
         shopCalls.length = 0;
         const grid = (outfitter as any).itemGrid;
         expect(grid.selectId('nova:129')).toBe(true);
         await (outfitter as any).buyOutfit(1);
         expect(shopCalls).toEqual([{ action: 'buy', itemId: 'nova:129' }]);
 
+        shopCalls.length = 0;
+        await (outfitter as any).sellOutfit(1);
+        expect(shopCalls).toEqual([{ action: 'sell', itemId: 'nova:129' }]);
+        await (outfitter as any).buyOutfit(1);
+
+        // Refill ammo when spaceport does NOT sell that ammo -> reports 'Ammo is not sold at this spaceport.' (not 'already full'!)
+        playerState.gameMode = 'story';
+        playerState.combatResources!.ammo['nova:135'] = 0;
+        irMissile.availabilityNCB = 'b999'; // Unavailable at this spaceport
+        shopCalls.length = 0;
+        await (outfitter as any).refillAmmo();
+        expect(shopCalls).toEqual([]);
+        expect((outfitter as any).text.feedback.text).toBe('Ammo is not sold at this spaceport.');
+
+        // Refill ammo with hangar discount succeeds even when credits are below base price!
+        playerState.gameMode = 'ffa_mega';
+        irMissile.availabilityNCB = '';
+        irMissile.price = 10_000;
+        playerState.credits = 7_500;
+        spyOn(outfitter as any, 'getActiveOutfitDiscount').and.returnValue({
+            material: 'Metallic Hydrogen',
+            tonsRequired: 1,
+            discountPercent: 25,
+            discountedPrice: 7_500,
+        });
+        await (outfitter as any).refillAmmo();
+        expect(shopCalls).toEqual([{ action: 'buy', itemId: 'nova:135' }]);
+        expect(playerState.credits).toBe(0);
+
         (outfitter as any).done();
         const finalOutfits = await resultPromise;
-        expect(finalOutfits.get('nova:135')?.count).toBe(8);
+        expect(finalOutfits.get('nova:135')?.count).toBe(1);
         expect(finalOutfits.has('nova:137')).toBeFalse();
         expect(finalOutfits.get('nova:129')?.count).toBe(1);
     });

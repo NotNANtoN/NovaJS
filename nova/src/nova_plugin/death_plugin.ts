@@ -1116,6 +1116,7 @@ function resolvePlayerRespawn(
         if (respawnAuthority && !respawnAuthority.retired) {
             respawnAuthority.clearLandingState();
             respawnAuthority.clearPendingHealthProjection();
+            respawnAuthority.bayResetEpoch++;
             const liveShield = entity.components.get(ShieldComponent);
             const liveArmor = entity.components.get(ArmorComponent);
             const liveIon = entity.components.get(IonizationComponent);

@@ -1125,19 +1125,32 @@ class StatusBar {
         });
     }
 
-    private lastSecondaryKey?: string;
+    private lastSecondaryName?: string | null;
+    private lastSecondaryAmmo?: number;
+    private hasDrawnSecondary = false;
 
     drawSecondary(name: string | null | undefined, ammoCount?: number) {
         if (!this.built) {
             return;
         }
-        const formatted = name ? formatSecondaryWeaponLabel(name, ammoCount) : undefined;
-        const empty = ammoCount !== undefined && ammoCount <= 0;
-        const key = formatted ? `${formatted}|${empty ? 0 : 1}` : '';
-        if (key === this.lastSecondaryKey) {
+        const normalizedName = name || null;
+        const normalizedAmmo = ammoCount !== undefined && Number.isFinite(ammoCount)
+            ? Math.max(0, Math.floor(ammoCount))
+            : undefined;
+        if (
+            this.hasDrawnSecondary
+            && normalizedName === this.lastSecondaryName
+            && normalizedAmmo === this.lastSecondaryAmmo
+        ) {
             return;
         }
-        this.lastSecondaryKey = key;
+        this.hasDrawnSecondary = true;
+        this.lastSecondaryName = normalizedName;
+        this.lastSecondaryAmmo = normalizedAmmo;
+        const formatted = normalizedName
+            ? formatSecondaryWeaponLabel(normalizedName, normalizedAmmo)
+            : undefined;
+        const empty = normalizedAmmo !== undefined && normalizedAmmo <= 0;
         if (formatted) {
             this.setTextIfChanged(this.text.weapon, formatted);
             this.text.weapon.style.fill = empty
@@ -1415,26 +1428,28 @@ class StatusBar {
             hideArmor,
         );
         const activeSecondary = ship.components.get(ActiveSecondaryWeapon);
-        if (activeSecondary) {
-            const secondaryId = activeSecondary.secondary;
-            const weaponsState = ship.components.get(WeaponsStateComponent);
-            const installed = !secondaryId
-                ? false
-                : !weaponsState || (weaponsState.get(secondaryId)?.count ?? 0) > 0;
-            const weapon = secondaryId && installed
-                ? this.gameData.data.Weapon.getCached(secondaryId)
-                : undefined;
-            if (weapon) {
-                const ammoCount = getSecondaryWeaponAmmoCount(
-                    weapon,
-                    ship.components.get(OutfitsStateComponent),
-                    playerState,
-                    ship.components.get(BayAmmoComponent),
-                );
-                this.drawSecondary(weapon.name, ammoCount);
-            } else {
-                this.drawSecondary(null);
-            }
+        if (!activeSecondary) {
+            this.drawSecondary(null);
+            return;
+        }
+        const secondaryId = activeSecondary.secondary;
+        const weaponsState = ship.components.get(WeaponsStateComponent);
+        const installed = !secondaryId
+            ? false
+            : !weaponsState || (weaponsState.get(secondaryId)?.count ?? 0) > 0;
+        const weapon = secondaryId && installed
+            ? this.gameData.data.Weapon.getCached(secondaryId)
+            : undefined;
+        if (weapon) {
+            const ammoCount = getSecondaryWeaponAmmoCount(
+                weapon,
+                ship.components.get(OutfitsStateComponent),
+                playerState,
+                ship.components.get(BayAmmoComponent),
+            );
+            this.drawSecondary(weapon.name, ammoCount);
+        } else {
+            this.drawSecondary(null);
         }
     }
     showLandingMessage(message: string, now: number, durationMs = 3_500) {

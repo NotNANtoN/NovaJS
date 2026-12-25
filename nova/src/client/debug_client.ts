@@ -193,12 +193,19 @@ export class DebugClient {
     async adjustOutfit(outfitId: string, delta: number): Promise<number> {
         const { entity } = this.requirePlayer();
         const outfit = await this.host.gameData.data.Outfit.get(outfitId);
-        const current = outfitsCopy(entity).get(outfitId)?.count ?? 0;
-        const next = adjustedOutfitCount(current, delta);
         const playerState = entity.components.get(PlayerStateComponent);
         const combatAmmo = playerState?.combatResources?.ammo;
+        const hasLedgerAmmo = Boolean(
+            combatAmmo && Object.prototype.hasOwnProperty.call(combatAmmo, outfitId),
+        );
+        // Vell-os Dart ('nova:226') is seeded in combatResources.ammo for bay
+        // capacity display on Javelin, but is not in server ammoIds.
         const isAmmo = isCombatAmmoId(outfitId)
-            || Boolean(combatAmmo && Object.prototype.hasOwnProperty.call(combatAmmo, outfitId));
+            || (outfitId !== 'nova:226' && hasLedgerAmmo);
+        const current = isAmmo && hasLedgerAmmo
+            ? Math.max(0, Math.floor(combatAmmo![outfitId]))
+            : (outfitsCopy(entity).get(outfitId)?.count ?? 0);
+        const next = adjustedOutfitCount(current, delta);
         if (isAmmo) {
             this.applyReceipt(await this.server({ action: 'ammo', outfitId, count: next }));
             return next;

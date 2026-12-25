@@ -448,6 +448,10 @@ export class CombatAuthority {
     holdsRevision = -1;
     /** Revision of an admin full-round wipe; overrides stale client state until acknowledged. */
     roundResetRevision?: number;
+    /** Server-authoritative counter incremented on landing, hull swap, or respawn to replenish bay counts. */
+    bayResetEpoch = 0;
+    /** Server-authoritative installed non-ammo outfit counts (prevents forged sells in Arena/Conquest). */
+    readonly installedOutfits = new Map<string, number>();
     /** Highest combatResources.revision seen from the owning client's ECS writes. */
     lastRemoteRevision?: number;
     readonly receipts = new Map<string, CombatShopResult>();
@@ -482,6 +486,20 @@ export class CombatAuthority {
         this.landedMaxArmor = undefined;
         this.landedMaxIonization = undefined;
         this.landedHullReplaced = false;
+    }
+    resetInstalledOutfits(
+        outfits: Readonly<Record<string, number>> | Iterable<readonly [string, number]>,
+    ): void {
+        this.installedOutfits.clear();
+        const entries = Symbol.iterator in Object(outfits)
+            ? (outfits as Iterable<readonly [string, number]>)
+            : Object.entries(outfits as Readonly<Record<string, number>>);
+        for (const [id, raw] of entries) {
+            if (ammoIds.has(id)) continue;
+            if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+                this.installedOutfits.set(id, Math.floor(raw));
+            }
+        }
     }
     clearPendingHealthProjection(): void {
         this.pendingShieldProjection = false;
@@ -656,6 +674,9 @@ export class CombatAuthority {
                     const count = outfits.get(id)?.count ?? 0;
                     if (Count.is(count) && count !== this.balance.ammo[id]) this.balance.ammo[id] = count;
                 }
+                this.resetInstalledOutfits(
+                    [...outfits.entries()].map(([id, val]) => [id, val.count] as const),
+                );
             }
         }
         const conquest = isArenaMode(this.state) || isArenaMode(state);
@@ -728,6 +749,8 @@ export class CombatAuthority {
         this.balance.shipId = hull.id;
         this.balance.fuel = Math.max(0, nextState.fuel ?? hull.fuelCapacity);
         resetAmmoToHullDefaults(this.balance, hull);
+        this.resetInstalledOutfits(hull.outfits);
+        this.bayResetEpoch++;
         this.state.shipId = hull.id;
         this.state.cargoCapacity = nextState.cargoCapacity;
         this.state.holds = cloneCargoHolds(nextState.holds);
@@ -920,12 +943,13 @@ export class CombatLedger {
     computeCargoCapacitySync(
         hull: { cargoCapacity?: number; physics?: { freeCargo?: number } },
         outfits: Iterable<readonly [string, number]>,
+        resolvedOutfits?: ReadonlyMap<string, { physics?: { freeCargo?: number } }>,
     ): number {
         let total = Math.max(0, Math.floor(hull.cargoCapacity ?? hull.physics?.freeCargo ?? 0));
         for (const [id, count] of outfits) {
             if (!Number.isFinite(count) || count <= 0) continue;
-            const outfit = this.gameData.data.Outfit.getCached?.(id);
-            const freeCargo = outfit?.physics.freeCargo;
+            const outfit = resolvedOutfits?.get(id) ?? this.gameData.data.Outfit.getCached?.(id);
+            const freeCargo = outfit?.physics?.freeCargo;
             if (typeof freeCargo === 'number' && Number.isFinite(freeCargo)) {
                 total += freeCargo * Math.floor(count);
             }
@@ -1059,9 +1083,9 @@ export class CombatLedger {
         const hull = await this.gameData.data.Ship.get(state.shipId);
         const saved = state.combatResources;
         const stock = new Map(Object.entries(hull.outfits).map(([id, count]) => [id, { count }]));
+        const loadedOutfits = new Map<string, { count: number }>();
         const encoded = stored?.ship?.components.find(([name]) => name === 'OutfitsStateComponent')?.[1];
         if (Array.isArray(encoded)) {
-            const loadedOutfits = new Map<string, { count: number }>();
             for (const entry of encoded) {
                 if (Array.isArray(entry) && typeof entry[0] === 'string' && Count.is(entry[1]?.count)) {
                     loadedOutfits.set(entry[0], { count: entry[1].count });
@@ -1088,6 +1112,13 @@ export class CombatLedger {
             if (balance.ammo[id] === undefined) balance.ammo[id] = saved ? 0 : Math.max(0, Math.floor(stock.get(id)?.count ?? 0));
         }
         const authority = new CombatAuthority(this, token, balance, toPersistentPlayerState(state) as PlayerState);
+        if (loadedOutfits.size > 0) {
+            authority.resetInstalledOutfits(
+                [...loadedOutfits.entries()].map(([id, v]) => [id, v.count] as const),
+            );
+        } else {
+            authority.resetInstalledOutfits(hull.outfits);
+        }
         if (isArenaMode(state) || state.holds.length > 0) {
             authority.holdsRevision = balance.revision + 1;
         }
@@ -1248,6 +1279,23 @@ export class CombatLedger {
 
         const conquest = isArenaMode(authority.state) || isArenaMode(sanitizedState);
         const teamConquest = isConquestMode(authority.state) || isConquestMode(sanitizedState);
+        const preloadedOutfits = new Map<string, { physics?: { freeCargo?: number } }>();
+        if (outfit) {
+            preloadedOutfits.set(outfit.id, outfit);
+        }
+        for (const [data] of installed) {
+            preloadedOutfits.set(data.id, data);
+        }
+        if (conquest && (request.action === 'buy' || request.action === 'sell')) {
+            // Preload authoritative installed outfits into the catalog cache before
+            // the atomic transaction fence so post-trade cargo capacity is exact.
+            await Promise.all(
+                [...authority.installedOutfits.keys()].map(async id => {
+                    const data = await this.gameData.data.Outfit.get(id).catch(() => undefined);
+                    if (data) preloadedOutfits.set(id, data);
+                }),
+            );
+        }
         let authCargoCapacity: number | undefined;
         if (conquest) {
             if ((request.action === 'ship' || request.action === 'grant') && shipItem) {
@@ -1343,6 +1391,20 @@ export class CombatLedger {
                 assert(shipItem && grant, 'Invalid ship grant');
                 // No credits change: a control-bit hull change is not a sale.
                 applyShipChange(authority.balance, shipItem, grant);
+                if (grant.resetNonPersistent) {
+                    authority.resetInstalledOutfits(grant.includeDefaults ? shipItem.outfits : {});
+                } else if (grant.includeDefaults) {
+                    for (const [id, raw] of Object.entries(shipItem.outfits)) {
+                        if (ammoIds.has(id)) continue;
+                        if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+                            authority.installedOutfits.set(
+                                id,
+                                (authority.installedOutfits.get(id) ?? 0) + Math.floor(raw),
+                            );
+                        }
+                    }
+                }
+                authority.bayResetEpoch++;
                 delete authority.shield;
                 delete authority.armor;
                 delete authority.ionization;
@@ -1389,6 +1451,7 @@ export class CombatLedger {
                 authority.landed = planet.id;
                 authority.landedAt = Date.now();
                 authority.landedHullReplaced = false;
+                authority.bayResetEpoch++;
                 authority.landedMaxShield = Math.max(
                     0,
                     authority.maxShield ?? outfitHealthCaps?.shield ?? hull.physics?.shield ?? 0,
@@ -1609,6 +1672,8 @@ export class CombatLedger {
                     hangarChanged = true;
                 }
                 authority.balance.shipId = shipItem.id;
+                authority.resetInstalledOutfits(shipItem.outfits);
+                authority.bayResetEpoch++;
                 const isVellosOrConquest = isArenaMode(sanitizedState)
                     || isVellosHullId(shipItem.id);
                 authority.balance.fuel = isVellosOrConquest
@@ -1635,9 +1700,16 @@ export class CombatLedger {
                 const outfitDiscount = (request.action === 'buy' && conquest && outfit)
                     ? computeOutfitHangarDiscount(outfit, authoritativeHangar, planet.id)
                     : undefined;
-                assert(outfit && (isAmmoOutfit || (request.action === 'buy' && (conquest || Boolean(outfitDiscount)))), 'Invalid combat transaction');
+                assert(
+                    outfit && (isAmmoOutfit || conquest || (request.action === 'buy' && Boolean(outfitDiscount))),
+                    'Invalid combat transaction',
+                );
                 assert(hasSpaceportService(planet, 'outfitter') || (conquest && Boolean(planet.inhabited)), 'No outfitter');
-                const held = isAmmoOutfit ? (authority.balance.ammo[outfit.id] ?? 0) : (inventory.get(outfit.id) ?? 0);
+                const held = isAmmoOutfit
+                    ? (authority.balance.ammo[outfit.id] ?? 0)
+                    : (conquest
+                        ? (authority.installedOutfits.get(outfit.id) ?? 0)
+                        : (inventory.get(outfit.id) ?? 0));
                 if (request.action === 'buy') {
                     assert(isPurchaseAvailable(outfit, planet, sanitizedState, inventory, contribute)
                         && !(outfit.max > 0 && held >= outfit.max), isAmmoOutfit ? 'Ammo unavailable' : 'Outfit unavailable');
@@ -1665,11 +1737,34 @@ export class CombatLedger {
                     }
                     if (isAmmoOutfit) {
                         authority.balance.ammo[outfit.id] = (flags & 0x0010) === 0 ? held + 1 : held;
+                    } else if ((flags & 0x0010) === 0) {
+                        authority.installedOutfits.set(
+                            outfit.id,
+                            (authority.installedOutfits.get(outfit.id) ?? 0) + 1,
+                        );
                     }
                 } else {
-                    assert(isAmmoOutfit && held >= 1 && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell ammo');
-                    authority.balance.ammo[outfit.id] = held - 1;
+                    if (isAmmoOutfit) {
+                        assert(held >= 1 && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell ammo');
+                        authority.balance.ammo[outfit.id] = held - 1;
+                    } else {
+                        assert(conquest && held >= 1 && ((outfit.flags ?? 0) & 0x0008) === 0, 'Cannot sell outfit');
+                        if (held <= 1) {
+                            authority.installedOutfits.delete(outfit.id);
+                        } else {
+                            authority.installedOutfits.set(outfit.id, held - 1);
+                        }
+                    }
                     credits += Math.floor(Math.max(0, outfit.price) * 0.25);
+                }
+                if (conquest) {
+                    const postOutfits = new Map(authority.installedOutfits);
+                    for (const [ammoId, ammoCount] of Object.entries(authority.balance.ammo)) {
+                        if (ammoCount > 0) {
+                            postOutfits.set(ammoId, ammoCount);
+                        }
+                    }
+                    authCargoCapacity = this.computeCargoCapacitySync(hull, postOutfits.entries(), preloadedOutfits);
                 }
                 break;
             }

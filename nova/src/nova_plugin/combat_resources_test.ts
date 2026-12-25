@@ -1359,7 +1359,7 @@ describe('authoritative combat resources', () => {
         expect(authority.state.credits).toBe(480);
     });
 
-    it('authorizes non-ammo outfit/launcher purchases in Arena/Conquest mode against server credits', async () => {
+    it('authorizes Arena/Conquest non-ammo buy, sell, re-buy, and cargo capacity recomputation while rejecting forged sells', async () => {
         const { ledger, authority, gameData } = await setup();
         gameData.data.Outfit.map.set('nova:134', {
             ...getDefaultOutfitData(),
@@ -1371,23 +1371,34 @@ describe('authoritative combat resources', () => {
             displayWeight: 10,
             physics: { freeMass: 5 },
         });
+        gameData.data.Outfit.map.set('nova:cargo-exp', {
+            ...getDefaultOutfitData(),
+            id: 'nova:cargo-exp',
+            name: 'Cargo Expansion',
+            price: 10_000,
+            max: 4,
+            flags: 0,
+            displayWeight: 10,
+            physics: { freeMass: 5, freeCargo: 10 },
+        });
         gameData.data.Ship.map.set('nova:128', {
             ...getDefaultShipData(),
             id: 'nova:128',
+            cargoCapacity: 25,
             fuelCapacity: 300,
             cost: 1000,
             outfits: {},
-            physics: { ...getDefaultShipData().physics, freeMass: 20 },
+            physics: { ...getDefaultShipData().physics, freeMass: 20, freeCargo: 25 },
         });
         authority.position = undefined;
         authority.state.gameMode = 'ffa_mega';
-        authority.state.credits = 25_000;
+        authority.state.credits = 30_000;
 
         const baseState = {
             ...createInitialPlayerState(),
             gameMode: 'ffa_mega' as const,
             shipId: 'nova:128',
-            credits: 25_000,
+            credits: 30_000,
             combatResources: copyCombatResources(authority.balance),
         };
         const opened = await ledger.transact('pilot', {
@@ -1396,6 +1407,20 @@ describe('authoritative combat resources', () => {
             state: baseState,
             revision: authority.balance.revision,
         });
+        expect(authority.bayResetEpoch).toBeGreaterThanOrEqual(1);
+
+        // Forged sell of an unowned outfit MUST be rejected even when client claims ownership in request.outfits!
+        await expectAsync(ledger.transact('pilot', {
+            action: 'sell',
+            planet: 'port',
+            item: 'nova:134',
+            outfits: [['nova:134', 5]],
+            state: { ...baseState, credits: opened.credits, combatResources: opened.balance },
+            revision: authority.balance.revision,
+        })).toBeRejectedWithError(/Cannot sell outfit/);
+        expect(authority.state.credits).toBe(30_000);
+
+        // Buy IR Missile Launcher (20,000 cr) -> credits 30,000 -> 10,000
         const bought = await ledger.transact('pilot', {
             action: 'buy',
             planet: 'port',
@@ -1404,16 +1429,79 @@ describe('authoritative combat resources', () => {
             state: { ...baseState, credits: opened.credits, combatResources: opened.balance },
             revision: authority.balance.revision,
         });
-        expect(bought.credits).toBe(5_000);
-        expect(authority.state.credits).toBe(5_000);
+        expect(bought.credits).toBe(10_000);
+        expect(authority.state.credits).toBe(10_000);
+        expect(authority.installedOutfits.get('nova:134')).toBe(1);
 
-        // Insufficient credits for a second launcher (needs 20,000, has 5,000) -> rejected!
+        // Buy Cargo Expansion (10,000 cr, +10 cargo) -> credits 0, cargoCapacity 25 -> 35 immediately!
+        const boughtCargo = await ledger.transact('pilot', {
+            action: 'buy',
+            planet: 'port',
+            item: 'nova:cargo-exp',
+            outfits: [['nova:134', 1]],
+            state: { ...baseState, credits: bought.credits, combatResources: bought.balance },
+            revision: authority.balance.revision,
+        });
+        expect(boughtCargo.credits).toBe(0);
+        expect(boughtCargo.cargoCapacity).toBe(35);
+        expect(authority.state.cargoCapacity).toBe(35);
+
+        // Sell Cargo Expansion (+2,500 cr refund) -> cargoCapacity immediately drops 35 -> 25!
+        const soldCargo = await ledger.transact('pilot', {
+            action: 'sell',
+            planet: 'port',
+            item: 'nova:cargo-exp',
+            outfits: [['nova:134', 1], ['nova:cargo-exp', 1]],
+            state: { ...baseState, credits: boughtCargo.credits, combatResources: boughtCargo.balance },
+            revision: authority.balance.revision,
+        });
+        expect(soldCargo.credits).toBe(2_500);
+        expect(soldCargo.cargoCapacity).toBe(25);
+        expect(authority.state.credits).toBe(2_500);
+        expect(authority.installedOutfits.has('nova:cargo-exp')).toBeFalse();
+
+        // Sell IR Missile Launcher (+5,000 cr refund -> 7,500 cr total), then second sell MUST fail (0 owned)!
+        const soldLauncher = await ledger.transact('pilot', {
+            action: 'sell',
+            planet: 'port',
+            item: 'nova:134',
+            outfits: [['nova:134', 1]],
+            state: { ...baseState, credits: soldCargo.credits, combatResources: soldCargo.balance },
+            revision: authority.balance.revision,
+        });
+        expect(soldLauncher.credits).toBe(7_500);
+        expect(authority.state.credits).toBe(7_500);
+        expect(authority.installedOutfits.has('nova:134')).toBeFalse();
+
+        await expectAsync(ledger.transact('pilot', {
+            action: 'sell',
+            planet: 'port',
+            item: 'nova:134',
+            outfits: [['nova:134', 2]],
+            state: { ...baseState, credits: soldLauncher.credits, combatResources: soldLauncher.balance },
+            revision: authority.balance.revision,
+        })).toBeRejectedWithError(/Cannot sell outfit/);
+
+        // Re-buy Cargo Expansion after earning enough credits -> works cleanly and updates capacity again!
+        authority.state.credits = 15_000;
+        const reboughtCargo = await ledger.transact('pilot', {
+            action: 'buy',
+            planet: 'port',
+            item: 'nova:cargo-exp',
+            outfits: [],
+            state: { ...baseState, credits: 15_000, combatResources: soldLauncher.balance },
+            revision: authority.balance.revision,
+        });
+        expect(reboughtCargo.credits).toBe(5_000);
+        expect(reboughtCargo.cargoCapacity).toBe(35);
+
+        // Insufficient credits for launcher (needs 20,000, has 5,000) -> rejected even with forged client credits!
         await expectAsync(ledger.transact('pilot', {
             action: 'buy',
             planet: 'port',
             item: 'nova:134',
-            outfits: [['nova:134', 1]],
-            state: { ...baseState, credits: 999_999, combatResources: bought.balance },
+            outfits: [['nova:cargo-exp', 1]],
+            state: { ...baseState, credits: 999_999, combatResources: reboughtCargo.balance },
             revision: authority.balance.revision,
         })).toBeRejectedWithError(/Insufficient credits/);
     });

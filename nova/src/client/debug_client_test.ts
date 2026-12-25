@@ -104,30 +104,39 @@ describe('DebugClient', () => {
         expect(entity.components.get(OutfitsStateComponent)!.has('nova:150')).toBeFalse();
     });
 
-    it('detects ammo via playerState.combatResources.ammo fallback when browser isCombatAmmoId is unpopulated', async () => {
+    it('detects ammo via playerState.combatResources.ammo fallback, reads ledger current count, and excludes nova:226 Dart', async () => {
         gameData.data.Outfit.map.set('nova:135', { ...getDefaultOutfitData(), id: 'nova:135', name: 'IR Missile' });
+        gameData.data.Outfit.map.set('nova:226', { ...getDefaultOutfitData(), id: 'nova:226', name: 'Dart' });
         state().combatResources = {
             shipId: 'nova:128',
             fuel: 300,
-            ammo: { 'nova:135': 0 },
+            ammo: { 'nova:135': 4, 'nova:226': 3 },
             revision: 1,
         };
         reply = body => body.action === 'ammo'
             ? {
                 ok: true,
                 credits: 500,
-                balance: { shipId: 'nova:128', fuel: 300, ammo: { 'nova:135': body.count }, revision: 2 },
+                balance: { shipId: 'nova:128', fuel: 300, ammo: { 'nova:135': body.count, 'nova:226': 3 }, revision: 2 },
             }
             : { ok: true };
 
+        // OutfitsStateComponent has 0 for nova:135, while combatResources.ammo has 4 -> delta +10 must send 14!
         await client.adjustOutfit('nova:135', 10);
         expect(requests[0]).toEqual(jasmine.objectContaining({
             action: 'ammo',
             outfitId: 'nova:135',
-            count: 10,
+            count: 14,
         }));
-        expect(entity.components.get(OutfitsStateComponent)!.get('nova:135')?.count).toBe(10);
-        expect(state().combatResources?.ammo['nova:135']).toBe(10);
+        expect(entity.components.get(OutfitsStateComponent)!.get('nova:135')?.count).toBe(14);
+        expect(state().combatResources?.ammo['nova:135']).toBe(14);
+
+        // Vell-os Dart ('nova:226') must NOT route through { action: 'ammo' } even when seeded in combatResources.ammo!
+        // applyReceipt synced nova:226=3 into OutfitsStateComponent above, so delta +2 updates locally 3 -> 5.
+        requests.length = 0;
+        await client.adjustOutfit('nova:226', 2);
+        expect(requests.some(r => r.action === 'ammo')).toBeFalse();
+        expect(entity.components.get(OutfitsStateComponent)!.get('nova:226')?.count).toBe(5);
     });
 
     it('toggles the Planet Buster launcher', async () => {

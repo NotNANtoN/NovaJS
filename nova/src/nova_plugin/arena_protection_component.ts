@@ -9,12 +9,20 @@ import {
     ConquestBotComponent,
     estimateHullCombatTier,
     isArenaMode,
+    isConquestMode,
+    playerConquestFaction,
 } from './conquest_config';
 import { PlayerDeathComponent } from './damage_events';
 import { DestructionStartedComponent } from './destruction_state';
 import { parseLoggedShotEntityId } from './fire_sync';
-import { walkLivingFleetShips } from './fleet_lineage';
+import {
+    HiredEscortComponent,
+    OwnerComponent,
+    SourceComponent,
+    walkLivingFleetShips,
+} from './fleet_lineage';
 import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
+import { GovtComponent } from './npc_components';
 import { PlayerState, PlayerStateComponent } from './player_state';
 import { ShipComponent } from './ship_component';
 import { WeaponsStateComponent } from './weapons_state';
@@ -812,4 +820,64 @@ export function applyPortDefenseResponseToWorld(
             }
         }
     }
+}
+
+/**
+ * Resolves the Team Conquest government/faction ID for a ship, escort, or bay
+ * fighter by following fleet-ownership links (`HiredEscortComponent`,
+ * `SourceComponent`, `OwnerComponent`) back to the controlling player or bot.
+ */
+export function resolveConquestEntityFaction(
+    ent: Entity | undefined,
+    entities: EntityMap,
+    visited?: Set<Entity>,
+): number | undefined {
+    if (!ent) {
+        return undefined;
+    }
+    const seen = visited ?? new Set<Entity>();
+    if (seen.has(ent)) {
+        return ent.components.get(GovtComponent)?.id;
+    }
+    seen.add(ent);
+
+    const bot = ent.components.get(ConquestBotComponent);
+    if (bot) {
+        return bot.factionGovt;
+    }
+    const player = ent.components.get(PlayerStateComponent);
+    if (player && isConquestMode(player)) {
+        return playerConquestFaction(player, ent.components.get(ShipComponent)?.id);
+    }
+    const hired = ent.components.get(HiredEscortComponent);
+    if (hired) {
+        const ownerEnt = entities.get(hired.ownerUuid);
+        if (ownerEnt && ownerEnt !== ent) {
+            const ownerFaction = resolveConquestEntityFaction(ownerEnt, entities, seen);
+            if (ownerFaction !== undefined) {
+                return ownerFaction;
+            }
+        }
+    }
+    const sourceUuid = ent.components.get(SourceComponent);
+    if (sourceUuid) {
+        const sourceEnt = entities.get(sourceUuid);
+        if (sourceEnt && sourceEnt !== ent) {
+            const sourceFaction = resolveConquestEntityFaction(sourceEnt, entities, seen);
+            if (sourceFaction !== undefined) {
+                return sourceFaction;
+            }
+        }
+    }
+    const ownerUuid = ent.components.get(OwnerComponent)?.owner;
+    if (ownerUuid) {
+        const ownerEnt = entities.get(ownerUuid);
+        if (ownerEnt && ownerEnt !== ent) {
+            const ownerFaction = resolveConquestEntityFaction(ownerEnt, entities, seen);
+            if (ownerFaction !== undefined) {
+                return ownerFaction;
+            }
+        }
+    }
+    return ent.components.get(GovtComponent)?.id;
 }

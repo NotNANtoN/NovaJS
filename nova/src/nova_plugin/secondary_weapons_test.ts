@@ -30,18 +30,20 @@ import {
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
 import { PlayerStore } from '../server/player_store';
-import { BayWeaponIdComponent, ReturnComponent } from './bay_plugin';
+import { BayWeaponIdComponent, isLiveCombatTarget, ReturnComponent } from './bay_plugin';
 import { BoardingNoticeComponent } from './boarding_notice';
+import { CloakStateComponent } from './cloak_state';
 import { ClientSystemPlugin } from './client_system_plugin';
 import { CombatAuthorityComponent, CombatLedger } from './combat_resources';
+import { ConquestBotComponent, playerConquestFaction } from './conquest_config';
 import { DEFAULT_CONTROL_SETTINGS, EcsControlEvent } from './controls_plugin';
 import { LastAttackerComponent } from './death_plugin';
 import { HiredEscortComponent, OwnerComponent, SourceComponent } from './fleet_lineage';
-import { FireIntentComponent } from './fire_sync';
+import { FireIntentComponent, FireLogComponent } from './fire_sync';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { makeShip } from './make_ship';
 import { makeSystem } from './make_system';
-import { NpcAIComponent } from './npc_components';
+import { GovtComponent, NpcAIComponent } from './npc_components';
 import { OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
 import { PlatformPlugin, PlatformResource } from './platform_plugin';
 import { PlayerShipPlugin, PlayerShipSelector } from './player_ship_plugin';
@@ -51,6 +53,7 @@ import {
     toPersistentPlayerState,
 } from './player_state';
 import { ProjectileDataComponent } from './projectile_data';
+import { RealmModeResource } from './realm';
 import { createBaseSystemWorld } from './shared_system_plugins';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { TargetComponent } from './target_component';
@@ -211,7 +214,29 @@ function buildSecondaryGameData() {
         shotSpeed: 80,
     };
 
-    for (const w of [lightBlaster, irMissile, radarMissile, viperBay, thunderheadBay, createDartBay]) {
+    const burstPod = {
+        ...getDefaultProjectileWeaponData(),
+        id: 'nova:139',
+        name: 'Burst Pod',
+        fireGroup: 'secondary' as const,
+        guidance: 'unguided' as const,
+        ammoType: ['outfit', 'nova:140'] as ['outfit', string],
+        exitType: 'center' as const,
+        accuracy: 0,
+        reload: 33,
+        burstCount: 3,
+        burstReload: 1500,
+        oneAmmoPerBurst: true,
+        shotDuration: 2000,
+        shotSpeed: 550,
+        animation: shotAnimation,
+        physics: {
+            ...getDefaultProjectileWeaponData().physics,
+            speed: 550,
+        },
+    };
+
+    for (const w of [lightBlaster, irMissile, radarMissile, burstPod, viperBay, thunderheadBay, createDartBay]) {
         gameData.data.Weapon.map.set(w.id, w);
         gameData.data.Weapon.gotten[w.id] = w;
     }
@@ -222,6 +247,8 @@ function buildSecondaryGameData() {
         { ...getDefaultOutfitData(), id: 'nova:135', name: 'IR Missile', weapons: {}, max: 50 },
         { ...getDefaultOutfitData(), id: 'nova:136', name: 'Radar Missile Launcher', weapons: { 'nova:136': 1 } },
         { ...getDefaultOutfitData(), id: 'nova:137', name: 'Radar Missile', weapons: {}, max: 50 },
+        { ...getDefaultOutfitData(), id: 'nova:139', name: 'Burst Pod Launcher', weapons: { 'nova:139': 1 } },
+        { ...getDefaultOutfitData(), id: 'nova:140', name: 'Burst Pod Ammo', weapons: {}, max: 50 },
         { ...getDefaultOutfitData(), id: 'nova:157', name: 'Viper Bay', weapons: { 'nova:149': 1 } },
         { ...getDefaultOutfitData(), id: 'nova:158', name: 'Viper', weapons: {}, max: 12 },
         { ...getDefaultOutfitData(), id: 'nova:165', name: 'Thunderhead Bay', weapons: { 'nova:153': 1 } },
@@ -577,6 +604,15 @@ describe('secondary weapon selection, dry-fire protection, and player fighter ba
             .addComponent(OutfitsStateComponent, new Map([['nova:166', { count: 6 }]]));
         expect(getBayMaxCapacity(thunderheadCarrier, 'nova:153')).toBe(6);
 
+        // Owner-writable OutfitsStateComponent inflation must be clamped to strict server ceiling (12 / 6).
+        const inflatedCarrier = new Entity()
+            .addComponent(OutfitsStateComponent, new Map([
+                ['nova:158', { count: 999 }],
+                ['nova:226', { count: 99 }],
+            ]));
+        expect(getBayMaxCapacity(inflatedCarrier, 'nova:149')).toBe(12);
+        expect(getBayMaxCapacity(inflatedCarrier, 'nova:207')).toBe(6);
+
         const javelin = new Entity()
             .addComponent(OutfitsStateComponent, new Map([['nova:226', { count: 3 }]]));
         expect(getBayMaxCapacity(javelin, 'nova:207')).toBe(3);
@@ -716,11 +752,208 @@ describe('secondary weapon selection, dry-fire protection, and player fighter ba
         expect(serverShip.components.get(BayAmmoComponent)?.['nova:149']).toBe(4);
         expect(clientShip.components.get(BayAmmoComponent)?.['nova:149']).toBe(4);
 
-        // 5. Landing boundary change clears server-authoritative BayAmmoComponent so lost bays replenish on takeoff.
+        // 5. Owner-writable PlayerState landingCount/diedAt MUST NOT clear server BayAmmoComponent!
         serverShip.components.set(BayAmmoComponent, { 'nova:149': 1 });
         const srvState = serverShip.components.get(PlayerStateComponent)!;
         srvState.landingCount = (srvState.landingCount ?? 0) + 1;
+        srvState.diedAt = 12345;
+        await h.step(4);
+        expect(serverShip.components.get(BayAmmoComponent)?.['nova:149']).toBe(1);
+
+        // Only server-authoritative bayResetEpoch (e.g. CombatLedger open/replaceHull/respawn) clears BayAmmoComponent!
+        h.authority.bayResetEpoch++;
         await h.step(4);
         expect(serverShip.components.has(BayAmmoComponent)).toBeFalse();
+    });
+
+    it('enforces live bay fighter ceiling across resets and avoids 2s head-of-line stall on dead bay targets', async () => {
+        const h = await createMultiplayerHarness(
+            path.join(tmpDir, 'bay-cap-hol.json'),
+            { 'nova:157': 1 }, // Viper Bay (cap 4)
+        );
+        stores.push(h.store);
+
+        const serverShip = h.server.entities.get('player')!;
+        const enemy = makeShip(h.serverFx.pirateTargetHull);
+        enemy.components.set(ShipDataComponent, h.serverFx.pirateTargetHull);
+        enemy.components.set(OutfitsStateComponent, new Map());
+        enemy.components.set(MultiplayerData, { owner: 'server' });
+        enemy.components.set(NpcAIComponent, undefined);
+        enemy.components.get(MovementStateComponent)!.position = new Position(1_500, -400);
+        h.server.entities.set('live-enemy', enemy);
+        await h.step(6);
+        const enemyShield = enemy.components.get(ShieldComponent);
+        if (enemyShield) {
+            enemyShield.max = 10_000;
+            enemyShield.current = 10_000;
+        }
+
+        // Send a bay intent targeting a non-existent/dead target (seq 1) followed immediately by
+        // a valid live target (seq 2): seq 1 must be discarded immediately (no 2s head-of-line stall!).
+        serverShip.components.set(FireIntentComponent, {
+            shots: [{ seq: 1, weaponId: 'nova:149', seed: 11, exitIndex: 0, target: 'dead-target' }],
+        });
+        await h.step(1);
+        expect(serverShip.components.get(FireLogComponent)?.rejectedSeqs).toContain(1);
+
+        // Immediately send seq 2 targeting live-enemy -> spawns right away without waiting 2s!
+        serverShip.components.set(FireIntentComponent, {
+            shots: [{ seq: 2, weaponId: 'nova:149', seed: 12, exitIndex: 0, target: 'live-enemy' }],
+        });
+        await h.step(2);
+        const countLiveFighters = () => [...h.server.entities.values()]
+            .filter(e => e.components.get(SourceComponent) === 'player'
+                && e.components.get(BayWeaponIdComponent) === 'nova:149').length;
+        expect(countLiveFighters()).toBe(1);
+
+        // Launch 3 more fighters (reaches cap 4), then force a server bayResetEpoch reset while
+        // all 4 fighters are still alive: attempting a 5th launch MUST be blocked by activeCount < maxCap!
+        let seq = 3;
+        for (let i = 0; i < 3; i++) {
+            await h.step(12); // > 300ms reload
+            serverShip.components.set(FireIntentComponent, {
+                shots: [{ seq: seq++, weaponId: 'nova:149', seed: 20 + i, exitIndex: 0, target: 'live-enemy' }],
+            });
+            await h.step(2);
+        }
+        expect(countLiveFighters()).toBe(4);
+
+        h.authority.bayResetEpoch++;
+        await h.step(12);
+        expect(serverShip.components.has(BayAmmoComponent)).toBeFalse();
+
+        // Try to stack a 5th fighter while 4 are still flying -> blocked!
+        serverShip.components.set(FireIntentComponent, {
+            shots: [{ seq: seq++, weaponId: 'nova:149', seed: 99, exitIndex: 0, target: 'live-enemy' }],
+        });
+        await h.step(4);
+        expect(countLiveFighters()).toBe(4);
+    });
+
+    it('blocks Team Conquest friendly fire and cloaked bay launches, and sets faction GovtComponent on player bay fighters', async () => {
+        const h = await createMultiplayerHarness(
+            path.join(tmpDir, 'bay-conquest-team.json'),
+            { 'nova:157': 1 },
+        );
+        stores.push(h.store);
+
+        h.server.resources.set(RealmModeResource, 'conquest');
+        h.client.resources.set(RealmModeResource, 'conquest');
+
+        const clientShip = h.client.entities.get('player')!;
+        const serverShip = h.server.entities.get('player')!;
+        const clientPlayerState = clientShip.components.get(PlayerStateComponent)!;
+        const serverPlayerState = serverShip.components.get(PlayerStateComponent)!;
+        clientPlayerState.gameMode = 'conquest';
+        clientPlayerState.conquestFaction = 'federation';
+        serverPlayerState.gameMode = 'conquest';
+        serverPlayerState.conquestFaction = 'federation';
+        // Carrier has NO GovtComponent -> fighter must still inherit player's Conquest faction!
+        serverShip.components.delete(GovtComponent);
+        const fedGovt = playerConquestFaction(serverPlayerState, serverShip.components.get(ShipComponent)?.id);
+
+        const makeBotState = (callsign: string, factionGovt: number) => ({
+            callsign,
+            mode: 'attack' as const,
+            factionGovt,
+            homeSystem: 'nova:130',
+            tier: 1,
+            gatheredCredits: 0,
+            lastModeSwitchAt: 0,
+            upgradePending: false,
+        });
+
+        // Spawn same-team Conquest ally, cloaked enemy, and visible enemy.
+        const ally = makeShip(h.serverFx.pirateTargetHull);
+        ally.components.set(ShipDataComponent, h.serverFx.pirateTargetHull);
+        ally.components.set(MultiplayerData, { owner: 'server' });
+        ally.components.set(ConquestBotComponent, makeBotState('Fed Ally', fedGovt));
+        ally.components.get(MovementStateComponent)!.position = new Position(1_500, -250);
+        h.server.entities.set('conquest-ally', ally);
+
+        const cloakedEnemy = makeShip(h.serverFx.pirateTargetHull);
+        cloakedEnemy.components.set(ShipDataComponent, h.serverFx.pirateTargetHull);
+        cloakedEnemy.components.set(MultiplayerData, { owner: 'server' });
+        cloakedEnemy.components.set(ConquestBotComponent, makeBotState('Auroran Ghost', fedGovt + 1));
+        cloakedEnemy.components.set(CloakStateComponent, {
+            cloaked: true,
+            transitionStartedAt: 0,
+            alpha: 0.12,
+        });
+        cloakedEnemy.components.get(MovementStateComponent)!.position = new Position(1_500, -250);
+        h.server.entities.set('cloaked-enemy', cloakedEnemy);
+
+        const visibleEnemy = makeShip(h.serverFx.pirateTargetHull);
+        visibleEnemy.components.set(ShipDataComponent, h.serverFx.pirateTargetHull);
+        visibleEnemy.components.set(MultiplayerData, { owner: 'server' });
+        visibleEnemy.components.set(ConquestBotComponent, makeBotState('Auroran Raider', fedGovt + 1));
+        visibleEnemy.components.get(MovementStateComponent)!.position = new Position(1_500, -250);
+        h.server.entities.set('visible-enemy', visibleEnemy);
+        await h.step(10);
+        expect(h.client.entities.has('conquest-ally')).toBeTrue();
+        expect(h.client.entities.has('cloaked-enemy')).toBeTrue();
+        expect(h.client.entities.has('visible-enemy')).toBeTrue();
+
+        // Server isLiveCombatTarget must reject same-team ally AND cloaked enemy, and accept visible enemy!
+        expect(isLiveCombatTarget(
+            h.server.entities, 'conquest-ally', '', 'player', serverShip, undefined, 0, 'conquest',
+        )).toBeFalse();
+        expect(isLiveCombatTarget(
+            h.server.entities, 'cloaked-enemy', '', 'player', serverShip, undefined, 0, 'conquest',
+        )).toBeFalse();
+        expect(isLiveCombatTarget(
+            h.server.entities, 'visible-enemy', '', 'player', serverShip, undefined, 0, 'conquest',
+        )).toBeTrue();
+
+        // Browser attempt to launch at same-team ally must NOT emit FireIntent or spawn a fighter!
+        clientShip.components.set(TargetComponent, { target: 'conquest-ally' });
+        h.client.emit(EcsControlEvent, [{ action: 'fireSecondary', state: 'start' }]);
+        await h.step(4);
+        h.client.emit(EcsControlEvent, [{ action: 'fireSecondary', state: false }]);
+        await h.step(4);
+        expect([...h.server.entities.values()].filter(e => e.components.has(BayWeaponIdComponent)).length).toBe(0);
+
+        // Browser attempt to launch at cloaked enemy must NOT emit FireIntent or spawn a fighter!
+        clientShip.components.set(TargetComponent, { target: 'cloaked-enemy' });
+        h.client.emit(EcsControlEvent, [{ action: 'fireSecondary', state: 'start' }]);
+        await h.step(4);
+        h.client.emit(EcsControlEvent, [{ action: 'fireSecondary', state: false }]);
+        await h.step(4);
+        expect([...h.server.entities.values()].filter(e => e.components.has(BayWeaponIdComponent)).length).toBe(0);
+
+        // Direct server intent against visible enemy spawns fighter WITH player's Team Conquest GovtComponent!
+        clientShip.components.set(TargetComponent, { target: 'visible-enemy' });
+        h.client.emit(EcsControlEvent, [{ action: 'fireSecondary', state: 'start' }]);
+        await h.step(2);
+        h.client.emit(EcsControlEvent, [{ action: 'fireSecondary', state: false }]);
+        await h.step(10);
+        const fighters = [...h.server.entities.values()].filter(
+            e => e.components.get(BayWeaponIdComponent) === 'nova:149',
+        );
+        expect(fighters.length).toBe(1);
+        expect(fighters[0]!.components.get(GovtComponent)?.id).toBe(fedGovt);
+    });
+
+    it('completes a full oneAmmoPerBurst secondary burst on its final 1 ammo unit on browser', async () => {
+        const h = await createMultiplayerHarness(
+            path.join(tmpDir, 'burst-final-ammo.json'),
+            { 'nova:139': 1, 'nova:140': 1 }, // Burst Pod (burstCount=3, oneAmmoPerBurst=true) with ONLY 1 ammo!
+            { 'nova:140': 1 },
+        );
+        stores.push(h.store);
+
+        const clientShip = h.client.entities.get('player')!;
+        expect(clientShip.components.get(ActiveSecondaryWeapon)?.secondary).toBe('nova:139');
+
+        // Hold fireSecondary across the 3-shot burst (reload=33ms -> 1 shot per tick for 3 ticks).
+        // All 3 shots of the final burst MUST predict & fire cleanly for 1 ammo unit!
+        h.client.emit(EcsControlEvent, [{ action: 'fireSecondary', state: 'start' }]);
+        await h.step(6);
+        h.client.emit(EcsControlEvent, [{ action: 'fireSecondary', state: false }]);
+        await h.step(6);
+
+        const intentShots = clientShip.components.get(FireIntentComponent)?.shots ?? [];
+        expect(intentShots.filter(s => s.weaponId === 'nova:139').length).toBe(3);
+        expect(h.authority.balance.ammo['nova:140']).toBe(0);
     });
 });

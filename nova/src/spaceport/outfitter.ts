@@ -557,12 +557,13 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                     console.warn('Cannot sell outfit without player state.');
                     break;
                 }
-                if (this.playerState.combatResources?.ammo[id] !== undefined) {
+                const isTrackedAmmo = this.playerState.combatResources?.ammo[id] !== undefined;
+                if (this.playerState.combatResources && (isTrackedAmmo || isArenaMode(this.playerState))) {
                     const tx = await this.executeCombatShopTransaction(
-                        'sell', id, this.outfits, 'Ammo sale rejected');
+                        'sell', id, this.outfits, isTrackedAmmo ? 'Ammo sale rejected' : 'Outfit sale rejected');
                     if (!tx.ok) {
                         this.syncCombatAmmo();
-                        this.setFeedback('Ammo sale rejected.');
+                        this.setFeedback(isTrackedAmmo ? 'Ammo sale rejected.' : 'Outfit sale rejected.');
                         break;
                     }
                 } else {
@@ -606,6 +607,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         let boughtAny = false;
         let hasOwnedAmmoWeapon = false;
         let neededAny = false;
+        let availableAny = false;
         await this.withCombatLock(async () => {
             const ownedAmmoIds = await this.collectOwnedAmmoIds();
             hasOwnedAmmoWeapon = ownedAmmoIds.size > 0;
@@ -617,14 +619,16 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                 const max = outfit.max ?? 1;
                 let currentCount = Math.max(0, count);
                 if (max <= 0 || currentCount >= max) continue;
+                neededAny = true;
                 if (!isPurchaseAvailable(outfit, this.planetData!, this.playerState!,
                     this.outfits, await this.contribute())) continue;
-                neededAny = true;
+                availableAny = true;
 
                 const needed = max - currentCount;
                 for (let i = 0; i < needed; i++) {
                     const mass = outfit.physics.freeMass ?? 0;
-                    if (this.playerState!.credits < outfit.price || (mass > 0 && mass > this.getAvailableMass())) {
+                    const effectivePrice = this.getActiveOutfitDiscount(outfit)?.discountedPrice ?? outfit.price;
+                    if (this.playerState!.credits < effectivePrice || (mass > 0 && mass > this.getAvailableMass())) {
                         break;
                     }
                     const tx = await this.executeCombatShopTransaction(
@@ -646,6 +650,8 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
             this.setFeedback('No ammo-using weapons installed.');
         } else if (!neededAny) {
             this.setFeedback('Ammo is already full.');
+        } else if (!availableAny) {
+            this.setFeedback('Ammo is not sold at this spaceport.');
         } else {
             this.setFeedback('Unable to refill ammo (insufficient credits or space).');
         }

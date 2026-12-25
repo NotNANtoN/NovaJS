@@ -159,7 +159,12 @@ describe('Controls', () => {
             throw new Error('Failed to decode controls');
         }
 
-        const keyEvent = (code: string, heldModifiers: readonly string[] = []) => ({
+        const keyEvent = (
+            code: string,
+            heldModifiers: readonly string[] = [],
+            type: 'keydown' | 'keyup' = 'keydown',
+        ) => ({
+            type,
             code,
             getModifierState: (mod: string) => heldModifiers.includes(mod),
         } as unknown as KeyboardEvent);
@@ -170,6 +175,15 @@ describe('Controls', () => {
         expect(getActions(controls.right, keyEvent('Tab'))).toEqual(['nextTarget']);
         expect(getActions(controls.right, keyEvent('KeyS'))).toEqual(
             jasmine.arrayWithExactContents(['resetSecondary', 'shipyard', 'sell']),
+        );
+
+        // Releasing a key after changing modifiers mid-hold must release ALL actions bound to
+        // that physical key so lower-specificity actions (like unmodified KeyW) never get stuck!
+        expect(getActions(controls.right, keyEvent('KeyW', ['Alt'], 'keyup'))).toEqual(
+            jasmine.arrayWithExactContents(['previousSecondary', 'nextSecondary']),
+        );
+        expect(getActions(controls.right, keyEvent('KeyW', [], 'keyup'))).toEqual(
+            jasmine.arrayWithExactContents(['previousSecondary', 'nextSecondary']),
         );
     });
 });

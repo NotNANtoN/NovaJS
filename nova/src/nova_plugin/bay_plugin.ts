@@ -41,13 +41,16 @@ import {
     isArenaShipPairInOutsideCombat,
     isBlockedByArenaProtection,
     isHomePortDefenseExemption,
+    resolveConquestEntityFaction,
     resolveEffectiveAttackerTier,
 } from './arena_protection_component';
-import { ConquestBotComponent, isArenaMode, isConquestMode, playerConquestFaction } from './conquest_config';
+import { CloakStateComponent } from './cloak_state';
+import { ConquestBotComponent, isArenaMode, isBotRogue, isConquestMode, playerConquestFaction } from './conquest_config';
 import { PlayerStateComponent } from './player_state';
 import { isArenaRealmMode, RealmGameMode, RealmModeResource } from './realm';
 import {
     BayAmmoComponent,
+    BayWeaponIdComponent,
     getBayMaxCapacity,
     getNpcBayMaxCapacity,
     NpcWeaponAmmoComponent,
@@ -56,10 +59,11 @@ import { PlatformResource } from './platform_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Optional } from 'nova_ecs/optional';
 
+export { BayWeaponIdComponent };
+
 const CollectableEscortComponent = new Component<undefined>('CollectableEscort');
 export const ReturnComponent = new Component<undefined>('ReturnComponent');
 const ReturnWhenTargetRemovedComponent = new Component<undefined>('ReturnWhenTargetRemoved');
-export const BayWeaponIdComponent = new Component<string>('BayWeaponId');
 
 const BayFireContextQuery = new Query([
     Optional(PlatformResource),
@@ -196,9 +200,16 @@ class BayWeaponEntry extends WeaponEntry {
         if (!reserveEntity(this.budget, ship, 'ship')) {
             return undefined;
         }
-        const parentGovt = this.entities.get(source)?.components.get(GovtComponent);
+        const parentGovt = sourceEnt?.components.get(GovtComponent);
         if (parentGovt) {
             ship.components.set(GovtComponent, { id: parentGovt.id });
+        } else {
+            const carrierPlayer = sourceEnt?.components.get(PlayerStateComponent);
+            if (carrierPlayer && (realmMode === 'conquest' || isConquestMode(carrierPlayer))) {
+                ship.components.set(GovtComponent, {
+                    id: playerConquestFaction(carrierPlayer, sourceEnt?.components.get(ShipComponent)?.id),
+                });
+            }
         }
         ship.components.set(OwnerComponent, {owner});
         ship.components.set(SourceComponent, source);
@@ -314,6 +325,10 @@ export function isLiveCombatTarget(
     ) {
         return false;
     }
+    const targetCloak = ent.components.get(CloakStateComponent);
+    if (targetCloak?.cloaked && (targetCloak.alpha ?? 1) < 0.5) {
+        return false;
+    }
     const prot = ent.components.get(ArenaProtectionComponent);
     if (prot?.spawnProtected) {
         if (prot.safeOrbit) {
@@ -332,10 +347,27 @@ export function isLiveCombatTarget(
     // realms unless finishing an outside-orbit duel or defending our Team Conquest home port.
     // Story Co-op Carriers & NPCs must continue engaging targets freely near inhabited planets.
     const rootEnt = entities.get(fleetRoot) ?? carrierEnt;
+    const targetRootEnt = entities.get(targetRoot) ?? ent;
     const carrierBot = rootEnt?.components.get(ConquestBotComponent);
     const carrierPlayer = rootEnt?.components.get(PlayerStateComponent);
-    const targetBot = ent.components.get(ConquestBotComponent);
-    const targetPlayer = ent.components.get(PlayerStateComponent);
+    const targetBot = targetRootEnt.components.get(ConquestBotComponent) ?? ent.components.get(ConquestBotComponent);
+    const targetPlayer = targetRootEnt.components.get(PlayerStateComponent) ?? ent.components.get(PlayerStateComponent);
+    const isConquestFactionWar = realmMode === 'conquest'
+        || Boolean(
+            (carrierPlayer && isConquestMode(carrierPlayer))
+            || (targetPlayer && isConquestMode(targetPlayer)),
+        );
+    const attackerGovt = resolveConquestEntityFaction(rootEnt, entities);
+    const victimGovt = resolveConquestEntityFaction(targetRootEnt, entities);
+    if (
+        isConquestFactionWar
+        && attackerGovt !== undefined
+        && victimGovt !== undefined
+        && attackerGovt === victimGovt
+        && !isBotRogue(targetBot, nowMs)
+    ) {
+        return false;
+    }
     const inArenaContext = isArenaRealmMode(realmMode)
         || isArenaMode(carrierPlayer)
         || isArenaMode(targetPlayer)
@@ -353,15 +385,6 @@ export function isLiveCombatTarget(
             )
             : undefined;
         if (prot?.safeOrbit || targetPort) {
-            const isConquestFactionWar = realmMode === 'conquest'
-                || Boolean(
-                    (carrierPlayer && isConquestMode(carrierPlayer))
-                    || (targetPlayer && isConquestMode(targetPlayer)),
-                );
-            const attackerGovt = carrierBot?.factionGovt
-                ?? (carrierPlayer ? playerConquestFaction(carrierPlayer, rootEnt?.components.get(ShipComponent)?.id) : undefined);
-            const victimGovt = targetBot?.factionGovt
-                ?? (targetPlayer ? playerConquestFaction(targetPlayer, ent.components.get(ShipComponent)?.id) : undefined);
             const homeDefense = isHomePortDefenseExemption(targetPort, {
                 isConquestFactionWar,
                 attackerGovt,
