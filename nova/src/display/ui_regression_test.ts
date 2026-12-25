@@ -4,6 +4,11 @@ import { Subject } from 'rxjs';
 import { MockGameData } from 'novadatainterface/MockGameData';
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import { getDefaultStatusBarData } from 'novadatainterface/StatusBarData';
+import {
+    getDefaultBayWeaponData,
+    getDefaultBeamWeaponData,
+    getDefaultProjectileWeaponData,
+} from 'novadatainterface/WeaponData';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
@@ -42,7 +47,14 @@ import { Space } from './space_resource';
 import { SpaceportComponent, SpaceportPlugin } from './spaceport_plugin';
 import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
-import { StatusBar } from './status_bar';
+import { StatusBar, StatusBarPlugin, StatusBarResource } from './status_bar';
+import { PixiAppResource } from './pixi_app_resource';
+import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
+import { WeaponsStateComponent } from '../nova_plugin/weapons_state';
+import { ActiveSecondaryWeapon, BayAmmoComponent } from '../nova_plugin/weapon_plugin';
+import { SystemIdResource } from '../nova_plugin/system_id_resource';
+import { GovernmentRelationResource, GovernmentRelationStore } from '../nova_plugin/govt_relations';
+import { TimePlugin } from 'nova_ecs/plugins/time_plugin';
 import { TargetCorners } from './target_corners_plugin';
 import { EcsControlEvent } from '../nova_plugin/controls_plugin';
 
@@ -300,14 +312,131 @@ describe('StatusBar rotation reset & destroy cleanup', () => {
         expect(destroySpy).toHaveBeenCalledWith(true);
         expect(statusBar.container.destroyed).toBeTrue();
     });
+
+    it('syncs secondary weapon name and ammo count on StepEvent across hyperjump, ammo burn, bay launch, ship swap, and removal', async () => {
+        const hadWindow = 'window' in globalThis;
+        const prevWindow = (globalThis as { window?: unknown }).window;
+        (globalThis as { window?: unknown }).window = { innerWidth: 1280, innerHeight: 720 };
+        spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({
+            width: 50,
+            height: 12,
+            lines: ['test'],
+            lineHeight: 12,
+            maxLineWidth: 50,
+            fontProperties: { ascent: 10, descent: 2, fontSize: 12 },
+        } as any);
+        try {
+            const data = new MockGameData();
+            data.data.StatusBar.map.set('nova:128', getDefaultStatusBarData());
+            data.data.Weapon.map.set('nova:134', {
+                ...getDefaultProjectileWeaponData(),
+                id: 'nova:134',
+                name: 'IR Missile',
+                fireGroup: 'secondary',
+                ammoType: ['outfit', 'nova:135'],
+            });
+            data.data.Weapon.map.set('nova:149', {
+                ...getDefaultBayWeaponData(),
+                id: 'nova:149',
+                name: 'Viper Bay',
+                fireGroup: 'secondary',
+            });
+            data.data.Weapon.map.set('nova:204', {
+                ...getDefaultBeamWeaponData(),
+                id: 'nova:204',
+                name: 'Summer Bloom',
+                fireGroup: 'secondary',
+                ammoType: ['energy', 2],
+            });
+            // Pre-populate Weapon.gotten cache (getCached reads gotten)
+            await data.data.Weapon.get('nova:134');
+            await data.data.Weapon.get('nova:149');
+            await data.data.Weapon.get('nova:204');
+            (data as any).spriteFromPictAsync = async () => new PIXI.Sprite(PIXI.Texture.EMPTY);
+            (data as any).textureFromPictAsync = async () => PIXI.Texture.EMPTY;
+
+            const stage = new PIXI.Container();
+            const world = new World('statusbar-secondary-sync-test');
+            world.resources.set(GameDataResource, data as any);
+            world.resources.set(SystemIdResource, 'nova:130');
+            world.resources.set(GovernmentRelationResource, new GovernmentRelationStore(data as any));
+            world.resources.set(Stage, stage);
+            world.resources.set(PixiAppResource, {
+                renderer: { render: jasmine.createSpy('render') },
+            } as any);
+            await world.addPlugin(TimePlugin);
+            await world.addPlugin(StatusBarPlugin);
+
+            const statusBar = world.resources.get(StatusBarResource)!;
+            const playerState = createInitialPlayerState();
+            playerState.combatResources = {
+                shipId: 'nova:128',
+                fuel: 300,
+                ammo: { 'nova:135': 12 },
+                revision: 1,
+            };
+            const ship = new Entity('player')
+                .addComponent(PlayerShipSelector, undefined)
+                .addComponent(PlayerStateComponent, playerState)
+                .addComponent(OutfitsStateComponent, new Map([['nova:135', { count: 12 }]]))
+                .addComponent(WeaponsStateComponent, new Map([
+                    ['nova:134', { count: 1, firing: false }],
+                    ['nova:149', { count: 1, firing: false }],
+                ]))
+                .addComponent(ActiveSecondaryWeapon, { secondary: 'nova:134', autoSelected: true });
+            world.entities.set('player', ship);
+
+            // Step without any ChangeSecondaryEvent (simulating hyperjump/fresh HUD mount!)
+            world.step();
+            expect((statusBar as any).text.weapon.visible).toBeTrue();
+            expect((statusBar as any).text.noWeapon.visible).toBeFalse();
+            expect((statusBar as any).text.weapon.text).toBe('IR Missile (12)');
+
+            // Ammo drops to 0 -> updates immediately to IR Missile (0)
+            playerState.combatResources.ammo['nova:135'] = 0;
+            world.step();
+            expect((statusBar as any).text.weapon.text).toBe('IR Missile (0)');
+
+            // Switch to Viper Bay -> shows Viper Bay (4), then Viper Bay (3) after launch
+            ship.components.set(ActiveSecondaryWeapon, { secondary: 'nova:149', autoSelected: true });
+            world.step();
+            expect((statusBar as any).text.weapon.text).toBe('Viper Bay (4)');
+            ship.components.set(BayAmmoComponent, { 'nova:149': 3 });
+            world.step();
+            expect((statusBar as any).text.weapon.text).toBe('Viper Bay (3)');
+
+            // Unlimited/energy weapon -> plain name with no count
+            ship.components.get(WeaponsStateComponent)!.set('nova:204', { count: 1, firing: false });
+            ship.components.set(ActiveSecondaryWeapon, { secondary: 'nova:204', autoSelected: true });
+            world.step();
+            expect((statusBar as any).text.weapon.text).toBe('Summer Bloom');
+
+            // Remove weapon from ship -> immediately shows No Secondary Weapon
+            ship.components.get(WeaponsStateComponent)!.delete('nova:204');
+            world.step();
+            expect((statusBar as any).text.weapon.visible).toBeFalse();
+            expect((statusBar as any).text.noWeapon.visible).toBeTrue();
+
+            await world.removePlugin(StatusBarPlugin);
+        } finally {
+            if (hadWindow) {
+                (globalThis as { window?: unknown }).window = prevWindow;
+            } else {
+                delete (globalThis as { window?: unknown }).window;
+            }
+        }
+    });
 });
 
 describe('FlightGuide ffa_mega mode entries', () => {
-    it('shows Sol Mega-System Map and Orbital Planet Harvest instead of disabled Hyperspace Jump in ffa_mega', () => {
+    it('shows Sol Mega-System Map, Orbital Planet Harvest, and Cycle Secondary (W) right next to Fire Secondary', () => {
         const megaEntries = buildFlightGuideEntries(undefined, undefined, { gameMode: 'ffa_mega' });
         expect(megaEntries.some(e => e.label === 'Hyperspace Jump')).toBeFalse();
         expect(megaEntries.some(e => e.label === 'Sol Mega-System Map')).toBeTrue();
         expect(megaEntries.some(e => e.key === 'G' && e.label === 'Orbital Planet Harvest')).toBeTrue();
+        const fireSecIdx = megaEntries.findIndex(e => e.label === 'Fire Secondary');
+        expect(fireSecIdx).toBeGreaterThanOrEqual(0);
+        expect(megaEntries[fireSecIdx + 1]).toEqual({ key: 'W', label: 'Cycle Secondary' });
 
         const storyEntries = buildFlightGuideEntries(undefined, undefined, { gameMode: 'story' });
         expect(storyEntries.some(e => e.label === 'Hyperspace Jump')).toBeTrue();

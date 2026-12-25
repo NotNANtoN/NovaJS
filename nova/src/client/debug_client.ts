@@ -195,7 +195,11 @@ export class DebugClient {
         const outfit = await this.host.gameData.data.Outfit.get(outfitId);
         const current = outfitsCopy(entity).get(outfitId)?.count ?? 0;
         const next = adjustedOutfitCount(current, delta);
-        if (isCombatAmmoId(outfitId)) {
+        const playerState = entity.components.get(PlayerStateComponent);
+        const combatAmmo = playerState?.combatResources?.ammo;
+        const isAmmo = isCombatAmmoId(outfitId)
+            || Boolean(combatAmmo && Object.prototype.hasOwnProperty.call(combatAmmo, outfitId));
+        if (isAmmo) {
             this.applyReceipt(await this.server({ action: 'ammo', outfitId, count: next }));
             return next;
         }

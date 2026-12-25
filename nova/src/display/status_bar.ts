@@ -65,7 +65,13 @@ import { CloakStateComponent } from "../nova_plugin/cloaking_plugin";
 import { TargetComponent } from "../nova_plugin/target_component";
 import { PlanetComponent, PlanetTargetComponent, PlanetType } from "../nova_plugin/planet_plugin";
 import { targetableStellars } from "../nova_plugin/stellar_visibility";
-import { ChangeSecondaryEvent } from "../nova_plugin/weapon_plugin";
+import {
+    ActiveSecondaryWeapon,
+    BayAmmoComponent,
+    getSecondaryWeaponAmmoCount,
+} from "../nova_plugin/weapon_plugin";
+import { OutfitsStateComponent } from "../nova_plugin/outfit_plugin";
+import { WeaponsStateComponent } from "../nova_plugin/weapons_state";
 import { AnimationGraphic } from "./animation_graphic";
 import { AnimationGraphicComponent } from "./animation_graphic_plugin";
 import { DisabledComponent } from "../nova_plugin/death_plugin";
@@ -78,6 +84,7 @@ import { STAGE_Z } from "./stage_layers";
 import { Stage } from "./stage_resource";
 import {
     boardingOutcomeText,
+    formatSecondaryWeaponLabel,
     isRadarTargetBlinkOn,
     statusBarCargoText,
     statusBarNavigationText,
@@ -573,7 +580,7 @@ class StatusBar {
         this.text.noWeapon.position.y = this.statusBarData.dataAreas.weapons.size[1] / 2;;
         secondaryWeaponContainer.addChild(this.text.noWeapon);
 
-        this.text.weapon = new PIXI.Text({ text: "", style: font });
+        this.text.weapon = new PIXI.Text({ text: "", style: font.clone() });
         this.text.weapon.anchor.x = 0.5;
         this.text.weapon.anchor.y = 0.5;
         this.text.weapon.position.x = this.statusBarData.dataAreas.weapons.size[0] / 2;
@@ -1118,12 +1125,24 @@ class StatusBar {
         });
     }
 
-    drawSecondary(name: string | null | undefined) {
+    private lastSecondaryKey?: string;
+
+    drawSecondary(name: string | null | undefined, ammoCount?: number) {
         if (!this.built) {
             return;
         }
-        if (name) {
-            this.setTextIfChanged(this.text.weapon, name);
+        const formatted = name ? formatSecondaryWeaponLabel(name, ammoCount) : undefined;
+        const empty = ammoCount !== undefined && ammoCount <= 0;
+        const key = formatted ? `${formatted}|${empty ? 0 : 1}` : '';
+        if (key === this.lastSecondaryKey) {
+            return;
+        }
+        this.lastSecondaryKey = key;
+        if (formatted) {
+            this.setTextIfChanged(this.text.weapon, formatted);
+            this.text.weapon.style.fill = empty
+                ? this.readableDimColor()
+                : this.statusBarData.colors.brightText;
             this.text.weapon.visible = true;
             this.text.noWeapon.visible = false;
         } else {
@@ -1395,6 +1414,28 @@ class StatusBar {
             playerState,
             hideArmor,
         );
+        const activeSecondary = ship.components.get(ActiveSecondaryWeapon);
+        if (activeSecondary) {
+            const secondaryId = activeSecondary.secondary;
+            const weaponsState = ship.components.get(WeaponsStateComponent);
+            const installed = !secondaryId
+                ? false
+                : !weaponsState || (weaponsState.get(secondaryId)?.count ?? 0) > 0;
+            const weapon = secondaryId && installed
+                ? this.gameData.data.Weapon.getCached(secondaryId)
+                : undefined;
+            if (weapon) {
+                const ammoCount = getSecondaryWeaponAmmoCount(
+                    weapon,
+                    ship.components.get(OutfitsStateComponent),
+                    playerState,
+                    ship.components.get(BayAmmoComponent),
+                );
+                this.drawSecondary(weapon.name, ammoCount);
+            } else {
+                this.drawSecondary(null);
+            }
+        }
     }
     showLandingMessage(message: string, now: number, durationMs = 3_500) {
         const changed = this.landingMessage.text !== message;
@@ -1561,17 +1602,38 @@ const DrawStatusBarStats = new System({
 
 const DrawStatusBarSecondaryWeapon = new System({
     name: 'DrawStatusBarSecondaryWeapon',
-    events: [ChangeSecondaryEvent],
-    args: [StatusBarResource, ChangeSecondaryEvent, GameDataResource,
-        PlayerShipSelector] as const,
-    step(statusBar, activeSecondary, gameData) {
-        if (activeSecondary.secondary) {
-            const secondaryName = gameData.data.Weapon
-                .getCached(activeSecondary.secondary);
-            statusBar.drawSecondary(secondaryName?.name);
-        } else {
+    args: [
+        StatusBarResource,
+        Optional(ActiveSecondaryWeapon),
+        Optional(WeaponsStateComponent),
+        Optional(OutfitsStateComponent),
+        Optional(PlayerStateComponent),
+        Optional(BayAmmoComponent),
+        GameDataResource,
+        PlayerShipSelector,
+    ] as const,
+    step(statusBar, activeSecondary, weaponsState, outfits, playerState, bayAmmo, gameData) {
+        const secondaryId = activeSecondary?.secondary;
+        if (!secondaryId) {
             statusBar.drawSecondary(null);
+            return;
         }
+        if (weaponsState && (weaponsState.get(secondaryId)?.count ?? 0) <= 0) {
+            statusBar.drawSecondary(null);
+            return;
+        }
+        const weapon = gameData.data.Weapon.getCached(secondaryId);
+        if (!weapon) {
+            statusBar.drawSecondary(null);
+            return;
+        }
+        const ammoCount = getSecondaryWeaponAmmoCount(
+            weapon,
+            outfits,
+            playerState,
+            bayAmmo,
+        );
+        statusBar.drawSecondary(weapon.name, ammoCount);
     }
 });
 

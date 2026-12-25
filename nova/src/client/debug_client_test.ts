@@ -104,6 +104,32 @@ describe('DebugClient', () => {
         expect(entity.components.get(OutfitsStateComponent)!.has('nova:150')).toBeFalse();
     });
 
+    it('detects ammo via playerState.combatResources.ammo fallback when browser isCombatAmmoId is unpopulated', async () => {
+        gameData.data.Outfit.map.set('nova:135', { ...getDefaultOutfitData(), id: 'nova:135', name: 'IR Missile' });
+        state().combatResources = {
+            shipId: 'nova:128',
+            fuel: 300,
+            ammo: { 'nova:135': 0 },
+            revision: 1,
+        };
+        reply = body => body.action === 'ammo'
+            ? {
+                ok: true,
+                credits: 500,
+                balance: { shipId: 'nova:128', fuel: 300, ammo: { 'nova:135': body.count }, revision: 2 },
+            }
+            : { ok: true };
+
+        await client.adjustOutfit('nova:135', 10);
+        expect(requests[0]).toEqual(jasmine.objectContaining({
+            action: 'ammo',
+            outfitId: 'nova:135',
+            count: 10,
+        }));
+        expect(entity.components.get(OutfitsStateComponent)!.get('nova:135')?.count).toBe(10);
+        expect(state().combatResources?.ammo['nova:135']).toBe(10);
+    });
+
     it('toggles the Planet Buster launcher', async () => {
         expect(await client.givePlanetBuster()).toBe(1);
         expect(entity.components.get(OutfitsStateComponent)!.get(PLANET_BUSTER_OUTFIT_ID)?.count).toBe(1);

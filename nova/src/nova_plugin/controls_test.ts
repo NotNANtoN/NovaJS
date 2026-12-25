@@ -1,6 +1,6 @@
 import { isLeft } from 'nova_ecs/either';
 import 'jasmine';
-import { Controls, SavedControls } from './controls';
+import { Controls, getActions, SavedControls } from './controls';
 
 describe('SavedControls', () => {
     it('parses single keys', () => {
@@ -139,5 +139,37 @@ describe('Controls', () => {
         const encoded = Controls.encode(controls.right);
 
         expect(encoded).toEqual(savedControls);
+    });
+
+    it('prefers more-specific modifier chords in getActions while preserving equal-specificity bindings', () => {
+        const savedControls = SavedControls.decode({
+            nextSecondary: 'KeyW',
+            previousSecondary: { key: 'KeyW', modifiers: ['Alt'] },
+            nextTarget: { key: 'Tab' },
+            friendlyTarget: { key: 'Tab', modifiers: ['Alt'] },
+            resetSecondary: 'KeyS',
+            shipyard: 'KeyS',
+            sell: 'KeyS',
+        });
+        if (isLeft(savedControls)) {
+            throw new Error('Failed to decode saved controls');
+        }
+        const controls = Controls.decode(savedControls.right);
+        if (isLeft(controls)) {
+            throw new Error('Failed to decode controls');
+        }
+
+        const keyEvent = (code: string, heldModifiers: readonly string[] = []) => ({
+            code,
+            getModifierState: (mod: string) => heldModifiers.includes(mod),
+        } as unknown as KeyboardEvent);
+
+        expect(getActions(controls.right, keyEvent('KeyW', ['Alt']))).toEqual(['previousSecondary']);
+        expect(getActions(controls.right, keyEvent('KeyW'))).toEqual(['nextSecondary']);
+        expect(getActions(controls.right, keyEvent('Tab', ['Alt']))).toEqual(['friendlyTarget']);
+        expect(getActions(controls.right, keyEvent('Tab'))).toEqual(['nextTarget']);
+        expect(getActions(controls.right, keyEvent('KeyS'))).toEqual(
+            jasmine.arrayWithExactContents(['resetSecondary', 'shipyard', 'sell']),
+        );
     });
 });

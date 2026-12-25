@@ -1358,4 +1358,63 @@ describe('authoritative combat resources', () => {
         expect(boughtArena.credits).toBe(480);
         expect(authority.state.credits).toBe(480);
     });
+
+    it('authorizes non-ammo outfit/launcher purchases in Arena/Conquest mode against server credits', async () => {
+        const { ledger, authority, gameData } = await setup();
+        gameData.data.Outfit.map.set('nova:134', {
+            ...getDefaultOutfitData(),
+            id: 'nova:134',
+            name: 'IR Missile Launcher',
+            price: 20_000,
+            max: 2,
+            flags: 0,
+            displayWeight: 10,
+            physics: { freeMass: 5 },
+        });
+        gameData.data.Ship.map.set('nova:128', {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            fuelCapacity: 300,
+            cost: 1000,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, freeMass: 20 },
+        });
+        authority.position = undefined;
+        authority.state.gameMode = 'ffa_mega';
+        authority.state.credits = 25_000;
+
+        const baseState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            shipId: 'nova:128',
+            credits: 25_000,
+            combatResources: copyCombatResources(authority.balance),
+        };
+        const opened = await ledger.transact('pilot', {
+            action: 'open',
+            planet: 'port',
+            state: baseState,
+            revision: authority.balance.revision,
+        });
+        const bought = await ledger.transact('pilot', {
+            action: 'buy',
+            planet: 'port',
+            item: 'nova:134',
+            outfits: [],
+            state: { ...baseState, credits: opened.credits, combatResources: opened.balance },
+            revision: authority.balance.revision,
+        });
+        expect(bought.credits).toBe(5_000);
+        expect(authority.state.credits).toBe(5_000);
+
+        // Insufficient credits for a second launcher (needs 20,000, has 5,000) -> rejected!
+        await expectAsync(ledger.transact('pilot', {
+            action: 'buy',
+            planet: 'port',
+            item: 'nova:134',
+            outfits: [['nova:134', 1]],
+            state: { ...baseState, credits: 999_999, combatResources: bought.balance },
+            revision: authority.balance.revision,
+        })).toBeRejectedWithError(/Insufficient credits/);
+    });
 });

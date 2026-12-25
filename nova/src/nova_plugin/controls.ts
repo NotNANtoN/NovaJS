@@ -209,8 +209,16 @@ export function getActions(controls: Controls,
     }
 
     const actions: ControlAction[] = [];
+    let bestSpecificity = -1;
     for (const { action, modifiers } of possibleActions) {
-        if (modifiersPressed(event, modifiers)) {
+        if (!modifiersPressed(event, modifiers)) {
+            continue;
+        }
+        if (modifiers.length > bestSpecificity) {
+            bestSpecificity = modifiers.length;
+            actions.length = 0;
+            actions.push(action);
+        } else if (modifiers.length === bestSpecificity) {
             actions.push(action);
         }
     }

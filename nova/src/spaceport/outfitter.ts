@@ -1,5 +1,6 @@
 import { OutfitData } from 'novadatainterface/OutfitData';
 import { ShipData } from 'novadatainterface/ShipData';
+import { ammoOutfitIds } from 'novadatainterface/WeaponData';
 import { Entity } from 'nova_ecs/entity';
 import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
@@ -480,7 +481,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                 const player = this.playerState!;
                 const discount = this.getActiveOutfitDiscount(outfit);
                 const isCombatTrackedAmmo = player.combatResources?.ammo[outfit.id] !== undefined;
-                if (player.combatResources && (isCombatTrackedAmmo || Boolean(discount))) {
+                if (player.combatResources && (isCombatTrackedAmmo || isArenaMode(player) || Boolean(discount))) {
                     const tx = await this.executeCombatShopTransaction(
                         'buy', outfit.id, this.outfits, 'Outfit purchase rejected');
                     if (!tx.ok) {
@@ -577,22 +578,48 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         }
     }
 
+    private async collectOwnedAmmoIds(): Promise<Set<string>> {
+        const ownedAmmoIds = new Set<string>();
+        for (const [outfitId, qty] of this.outfits) {
+            if (qty <= 0) continue;
+            const installedOutfit = this.outfitDataMap.get(outfitId)
+                ?? await this.gameData.data.Outfit.get(outfitId).catch(() => undefined);
+            if (!installedOutfit?.weapons) continue;
+            for (const [weaponId, weaponCount] of Object.entries(installedOutfit.weapons)) {
+                if (weaponCount <= 0) continue;
+                const weapon = this.gameData.data.Weapon.getCached(weaponId)
+                    ?? await this.gameData.data.Weapon.get(weaponId).catch(() => undefined);
+                if (!weapon) continue;
+                for (const ammoId of ammoOutfitIds(weapon.ammoType)) {
+                    ownedAmmoIds.add(ammoId);
+                }
+            }
+        }
+        return ownedAmmoIds;
+    }
+
     private async refillAmmo() {
         if (this.combatBusy || !this.playerState || !this.planetData) return;
         const ammoResources = this.playerState.combatResources?.ammo;
         if (!ammoResources) return;
 
         let boughtAny = false;
+        let hasOwnedAmmoWeapon = false;
+        let neededAny = false;
         await this.withCombatLock(async () => {
-            for (const [ammoId, count] of Object.entries(ammoResources)) {
+            const ownedAmmoIds = await this.collectOwnedAmmoIds();
+            hasOwnedAmmoWeapon = ownedAmmoIds.size > 0;
+            for (const ammoId of ownedAmmoIds) {
+                const count = ammoResources[ammoId] ?? this.getOutfitCount(ammoId);
                 const outfit = this.outfitDataMap.get(ammoId)
                     ?? await this.gameData.data.Outfit.get(ammoId).catch(() => undefined);
                 if (!outfit) continue;
                 const max = outfit.max ?? 1;
-                let currentCount = this.getOutfitCount(ammoId) || count;
+                let currentCount = Math.max(0, count);
                 if (max <= 0 || currentCount >= max) continue;
                 if (!isPurchaseAvailable(outfit, this.planetData!, this.playerState!,
                     this.outfits, await this.contribute())) continue;
+                neededAny = true;
 
                 const needed = max - currentCount;
                 for (let i = 0; i < needed; i++) {
@@ -615,6 +642,12 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         });
         if (boughtAny) {
             await this.commitOutfitTrade('nova:150');
+        } else if (!hasOwnedAmmoWeapon) {
+            this.setFeedback('No ammo-using weapons installed.');
+        } else if (!neededAny) {
+            this.setFeedback('Ammo is already full.');
+        } else {
+            this.setFeedback('Unable to refill ammo (insufficient credits or space).');
         }
     }
 

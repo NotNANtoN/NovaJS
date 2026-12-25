@@ -1635,7 +1635,7 @@ export class CombatLedger {
                 const outfitDiscount = (request.action === 'buy' && conquest && outfit)
                     ? computeOutfitHangarDiscount(outfit, authoritativeHangar, planet.id)
                     : undefined;
-                assert(outfit && (isAmmoOutfit || (request.action === 'buy' && Boolean(outfitDiscount))), 'Invalid combat transaction');
+                assert(outfit && (isAmmoOutfit || (request.action === 'buy' && (conquest || Boolean(outfitDiscount)))), 'Invalid combat transaction');
                 assert(hasSpaceportService(planet, 'outfitter') || (conquest && Boolean(planet.inhabited)), 'No outfitter');
                 const held = isAmmoOutfit ? (authority.balance.ammo[outfit.id] ?? 0) : (inventory.get(outfit.id) ?? 0);
                 if (request.action === 'buy') {

@@ -38,6 +38,20 @@ export function formatCargo(used: number, capacity: number): string {
     return `${formatNumber(used)} / ${formatNumber(capacity)} tons`;
 }
 
+export function formatSecondaryWeaponLabel(
+    weaponName: string | undefined,
+    ammoCount?: number,
+): string | undefined {
+    const trimmed = weaponName?.trim();
+    if (!trimmed) {
+        return undefined;
+    }
+    if (ammoCount !== undefined && Number.isFinite(ammoCount)) {
+        return `${trimmed} (${Math.max(0, Math.floor(ammoCount))})`;
+    }
+    return trimmed;
+}
+
 export function statusBarCargoText(
     state: StatusBarCargoState,
     cargoNames: readonly string[] = [],

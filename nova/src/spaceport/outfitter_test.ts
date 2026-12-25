@@ -5,6 +5,7 @@ import { MockGameData } from 'novadatainterface/MockGameData';
 import { getDefaultOutfitData, OutfitData } from 'novadatainterface/OutfitData';
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import { getDefaultShipData, ShipData } from 'novadatainterface/ShipData';
+import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { createInitialPlayerState, PlayerState } from '../nova_plugin/player_state';
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
@@ -61,6 +62,7 @@ describe('Outfitter Conquest buy/sell workflow', () => {
             ...getDefaultOutfitData(),
             id: 'nova:134',
             name: 'IR Missile Launcher',
+            weapons: { 'nova:134': 1 },
             price: 20000,
             max: 4,
             flags: 0,
@@ -214,5 +216,108 @@ describe('Outfitter Conquest buy/sell workflow', () => {
 
         (outfitter as any).done();
         await resultPromise;
+    });
+
+    it('only refills ammo for installed launchers in Arena/Conquest mode and routes non-ammo buys through combat shop', async () => {
+        const radarMissile: OutfitData = {
+            ...getDefaultOutfitData(),
+            id: 'nova:137',
+            name: 'Radar Missile',
+            price: 1000,
+            max: 30,
+            flags: 0,
+            displayWeight: 18,
+            physics: { freeMass: 0 },
+        };
+        const irWeapon = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:134',
+            name: 'IR Missile',
+            fireGroup: 'secondary' as const,
+            ammoType: ['outfit', 'nova:135'] as ['outfit', string],
+        };
+        const radarWeapon = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:136',
+            name: 'Radar Missile',
+            fireGroup: 'secondary' as const,
+            ammoType: ['outfit', 'nova:137'] as ['outfit', string],
+        };
+        gameData.data.Outfit.map.set(radarMissile.id, radarMissile);
+        gameData.data.Weapon.map.set(irWeapon.id, irWeapon);
+        gameData.data.Weapon.map.set(radarWeapon.id, radarWeapon);
+        // Set max IR Missiles to 8 so refill loop is compact and exact
+        irMissile.max = 8;
+
+        const planet = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            hasOutfitter: true,
+            inhabited: true,
+        };
+        const playerState: PlayerState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega',
+            shipId: lightning.id,
+            credits: 100_000,
+            combatResources: {
+                shipId: lightning.id,
+                fuel: 300,
+                ammo: {
+                    'nova:135': 5, // Owned IR Missile Launcher
+                    'nova:137': 0, // Unowned Radar Missile Launcher!
+                },
+                revision: 1,
+            },
+        };
+
+        const outfitter = new Outfitter(gameData as any, controlEvents);
+        outfitter.setPlanetData(planet);
+        outfitter.setPlayerState(playerState);
+        outfitter.setShipData(lightning);
+
+        const shopCalls: Array<{ action: string; itemId: string }> = [];
+        spyOn(outfitter as any, 'executeCombatShopTransaction').and.callFake(
+            async (action: string, itemId: string) => {
+                shopCalls.push({ action, itemId });
+                const boughtOutfit = await gameData.data.Outfit.get(itemId);
+                playerState.credits -= boughtOutfit.price;
+                if (playerState.combatResources?.ammo[itemId] !== undefined) {
+                    playerState.combatResources.ammo[itemId] += 1;
+                }
+                return { ok: true };
+            },
+        );
+
+        const resultPromise = outfitter.show(new Map([
+            ['nova:134', { count: 1 }],
+            ['nova:135', { count: 5 }],
+        ]));
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        await (outfitter as any).refillAmmo();
+
+        // Must refill ONLY IR Missiles (5 -> 8 = 3 purchases), NEVER Radar Missiles!
+        expect(shopCalls).toEqual([
+            { action: 'buy', itemId: 'nova:135' },
+            { action: 'buy', itemId: 'nova:135' },
+            { action: 'buy', itemId: 'nova:135' },
+        ]);
+        expect(playerState.combatResources!.ammo['nova:135']).toBe(8);
+        expect(playerState.combatResources!.ammo['nova:137']).toBe(0);
+
+        // Non-ammo outfit purchase (Medium Blaster) in Arena mode MUST also route through combat shop!
+        shopCalls.length = 0;
+        const grid = (outfitter as any).itemGrid;
+        expect(grid.selectId('nova:129')).toBe(true);
+        await (outfitter as any).buyOutfit(1);
+        expect(shopCalls).toEqual([{ action: 'buy', itemId: 'nova:129' }]);
+
+        (outfitter as any).done();
+        const finalOutfits = await resultPromise;
+        expect(finalOutfits.get('nova:135')?.count).toBe(8);
+        expect(finalOutfits.has('nova:137')).toBeFalse();
+        expect(finalOutfits.get('nova:129')?.count).toBe(1);
     });
 });
