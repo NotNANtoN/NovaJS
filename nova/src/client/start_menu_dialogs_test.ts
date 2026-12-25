@@ -823,7 +823,24 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
 
             dom.dispatchKey('keydown', { key: 'ArrowDown', target: pilotRows[0] });
             expect(pilotRows.map(r => r.tabIndex)).toEqual([-1, 0, -1]);
+            expect(pilotRows.map(r => r.getAttribute('tabindex'))).toEqual(['-1', '0', '-1']);
             expect(pilotRows[1].getAttribute('aria-checked')).toBe('true');
+            expect(dom.document.activeElement).toBe(pilotRows[1]);
+
+            // Focus trap honors roving tabindex: Shift+Tab on pilotRows[1] wraps to Back (not escaping),
+            // and Tab on Back wraps back to pilotRows[1] (not pilotRows[0] which has tabindex="-1").
+            const openPilotBack = dom.body.querySelectorAll('button').find(b => b.textContent === 'Back')!;
+            expect(openPilotBack).toBeTruthy();
+            const shiftTabResult = dom.dispatchKey('keydown', {
+                key: 'Tab', shiftKey: true, target: pilotRows[1],
+            });
+            expect(shiftTabResult.defaultPrevented).toBeTrue();
+            expect(dom.document.activeElement).toBe(openPilotBack);
+
+            const forwardTabResult = dom.dispatchKey('keydown', {
+                key: 'Tab', shiftKey: false, target: openPilotBack,
+            });
+            expect(forwardTabResult.defaultPrevented).toBeTrue();
             expect(dom.document.activeElement).toBe(pilotRows[1]);
 
             dom.dispatchKey('keydown', { key: 'ArrowUp', target: pilotRows[1] });

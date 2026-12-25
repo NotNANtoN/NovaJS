@@ -1105,6 +1105,7 @@ export class StartMenu {
             bay.title = `${option.label} — ${option.description}`;
             bay.textContent = REALM_BAY_LABELS[option.id];
             bay.tabIndex = active ? 0 : -1;
+            bay.setAttribute('tabindex', active ? '0' : '-1');
             bay.addEventListener('click', () => {
                 if (option.id !== this.selectedGameMode) {
                     onRealmSelected(option.id, `[data-realm-mode="${option.id}"]`);

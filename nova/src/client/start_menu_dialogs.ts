@@ -301,10 +301,15 @@ export function containDialogFocus(
             return;
         }
         const focusable = [...dialog.querySelectorAll<HTMLElement>(
-            'a[href], button:not([disabled]), input:not([disabled]), '
-            + 'select:not([disabled]), textarea:not([disabled]), '
+            'a[href]:not([tabindex="-1"]), '
+            + 'button:not([disabled]):not([tabindex="-1"]), '
+            + 'input:not([disabled]):not([tabindex="-1"]), '
+            + 'select:not([disabled]):not([tabindex="-1"]), '
+            + 'textarea:not([disabled]):not([tabindex="-1"]), '
             + '[tabindex]:not([tabindex="-1"])',
-        )].filter(element => element.offsetParent !== null);
+        )].filter(element =>
+            element.offsetParent !== null
+            && (!element.hasAttribute('tabindex') || element.tabIndex >= 0));
         if (focusable.length === 0) {
             event.preventDefault();
             dialog.focus();
@@ -437,6 +442,7 @@ export class RetailMenuDialogs {
                 const isSelected = choices[index] === selected;
                 row.setAttribute('aria-checked', String(isSelected));
                 row.tabIndex = isSelected ? 0 : -1;
+                row.setAttribute('tabindex', isSelected ? '0' : '-1');
             }
             const deceased = choice.diedAt !== undefined;
             select.disabled = choices.length === 0
@@ -454,6 +460,7 @@ export class RetailMenuDialogs {
                 row.type = 'button';
                 row.setAttribute('role', 'radio');
                 row.tabIndex = -1;
+                row.setAttribute('tabindex', '-1');
                 row.className = choice.diedAt !== undefined
                     ? 'nova-pilot-row nova-pilot-deceased'
                     : 'nova-pilot-row';
