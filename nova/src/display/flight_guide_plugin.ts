@@ -1,3 +1,4 @@
+import { GetWorld } from 'nova_ecs/arg_types';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { Resource } from 'nova_ecs/resource';
@@ -11,7 +12,12 @@ import {
 } from '../nova_plugin/custom_controls';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
+import { isFfaMegaRealmMode, RealmGameMode, RealmModeResource } from '../nova_plugin/realm';
 import { controlReference } from '../client/start_menu_dialogs';
+import { domModalManager } from '../ui/dom_modal_manager';
+import { CLASSIC_HUD_CSS, CLASSIC_HUD_MONO_FONT } from './classic_hud_theme';
+import { isSpaceportOpen } from './spaceport_plugin';
+import { MegaSystemMapResource, StarmapResource } from './starmap_plugin';
 
 export const FLIGHT_GUIDE_DISMISSED_KEY = 'novaFlightGuideDismissed';
 
@@ -62,13 +68,18 @@ export function shouldAutoShowFlightGuide(options: {
     return (options.kills ?? 0) === 0;
 }
 
-export function buildFlightGuideEntries(baseControls?: unknown, storage?: StorageLike): FlightGuideEntry[] {
+export function buildFlightGuideEntries(
+    baseControls?: unknown,
+    storage?: StorageLike,
+    options?: { gameMode?: RealmGameMode },
+): FlightGuideEntry[] {
     const merged = mergeControlSettings(baseControls, loadCustomControlOverrides(storage));
     const ref = new Map(controlReference(merged).map(e => [e.action, e.binding]));
     const accel = ref.get('Accelerate') ?? '↑';
     const left = ref.get('Turn left') ?? '←';
     const right = ref.get('Turn right') ?? '→';
     const rev = ref.get('Reverse') ?? '↓';
+    const inFfaMega = isFfaMegaRealmMode(options?.gameMode);
 
     return [
         { key: `${accel} ${left} ${right} ${rev}`, label: 'Fly & Steer Ship' },
@@ -76,8 +87,13 @@ export function buildFlightGuideEntries(baseControls?: unknown, storage?: Storag
         { key: ref.get('Fire secondary') ?? 'Left Shift', label: 'Fire Secondary' },
         { key: ref.get('Next target') ?? 'Tab', label: 'Cycle Target' },
         { key: ref.get('Land') ?? 'L', label: 'Land on Targeted Planet' },
-        { key: ref.get('Map') ?? 'M', label: 'Galaxy Starmap' },
-        { key: ref.get('Hyperspace') ?? 'J', label: 'Hyperspace Jump' },
+        {
+            key: ref.get('Map') ?? 'M',
+            label: inFfaMega ? 'Sol Mega-System Map' : 'Galaxy Starmap',
+        },
+        inFfaMega
+            ? { key: 'G', label: 'Orbital Planet Harvest' }
+            : { key: ref.get('Hyperspace') ?? 'J', label: 'Hyperspace Jump' },
         { key: ref.get('Hail target') ?? 'Y', label: 'Hail Ship / Planet' },
         { key: ref.get('Small map') ?? 'H', label: 'Toggle Minimap' },
         { key: ref.get('Board ship') ?? 'B', label: 'Board Disabled Ship' },
@@ -86,8 +102,10 @@ export function buildFlightGuideEntries(baseControls?: unknown, storage?: Storag
 }
 
 interface FlightGuideController {
+    root: HTMLDivElement;
     visible: boolean;
     initialized: boolean;
+    setGameMode: (mode: RealmGameMode | undefined) => void;
     setVisible: (next: boolean) => void;
     toggle: () => void;
     refreshBindings: () => void;
@@ -95,11 +113,14 @@ interface FlightGuideController {
 }
 
 const FlightGuideResource = new Resource<FlightGuideController>('FlightGuideResource');
+const FLIGHT_GUIDE_MODAL_ID = 'nova-flight-guide';
 
 function createFlightGuideController(): FlightGuideController | undefined {
     if (typeof document === 'undefined' || typeof window === 'undefined') {
         return undefined;
     }
+
+    let activeGameMode: RealmGameMode | undefined;
 
     const root = document.createElement('div');
     root.id = 'nova-flight-guide';
@@ -108,8 +129,8 @@ function createFlightGuideController(): FlightGuideController | undefined {
         left: 14px;
         bottom: 14px;
         z-index: 430;
-        font-family: Geneva, Arial, sans-serif;
-        color: #eaf5ff;
+        font-family: ${CLASSIC_HUD_CSS.fontFamily};
+        color: ${CLASSIC_HUD_CSS.textPrimary};
         user-select: none;
         display: flex;
         flex-direction: column;
@@ -123,9 +144,9 @@ function createFlightGuideController(): FlightGuideController | undefined {
     card.style.cssText = `
         display: none;
         width: 318px;
-        background: rgba(7, 15, 26, 0.94);
-        border: 1px solid rgba(68, 212, 255, 0.55);
-        border-radius: 6px;
+        background: ${CLASSIC_HUD_CSS.bgPanel};
+        border: 1px solid ${CLASSIC_HUD_CSS.border};
+        border-radius: 2px;
         padding: 10px 12px;
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.65);
     `;
@@ -137,21 +158,21 @@ function createFlightGuideController(): FlightGuideController | undefined {
         align-items: center;
         margin-bottom: 8px;
         padding-bottom: 5px;
-        border-bottom: 1px solid rgba(68, 212, 255, 0.25);
+        border-bottom: 1px solid ${CLASSIC_HUD_CSS.borderSubtle};
     `;
     const title = document.createElement('strong');
     title.textContent = 'FLIGHT CONTROLS QUICK-GUIDE';
-    title.style.cssText = 'font-size: 11px; letter-spacing: 0.08em; color: #5ce1ff;';
+    title.style.cssText = `font-size: 11px; letter-spacing: 0.08em; color: ${CLASSIC_HUD_CSS.accentGold};`;
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.textContent = 'X';
     closeBtn.title = 'Hide quick-guide (F1)';
     closeBtn.style.cssText = `
-        background: transparent;
-        border: 1px solid rgba(140, 180, 210, 0.35);
-        border-radius: 3px;
-        color: #b8d0e4;
+        background: ${CLASSIC_HUD_CSS.bgButton};
+        border: 1px solid ${CLASSIC_HUD_CSS.border};
+        border-radius: 2px;
+        color: ${CLASSIC_HUD_CSS.accentSilver};
         cursor: pointer;
         font-size: 11px;
         padding: 1px 6px;
@@ -174,21 +195,21 @@ function createFlightGuideController(): FlightGuideController | undefined {
         align-items: center;
         margin-top: 9px;
         padding-top: 7px;
-        border-top: 1px solid rgba(68, 212, 255, 0.2);
+        border-top: 1px solid ${CLASSIC_HUD_CSS.borderSubtle};
         gap: 8px;
     `;
     const tip = document.createElement('span');
     tip.textContent = 'Rebind keys anytime in Set Prefs';
-    tip.style.cssText = 'font-size: 10px; color: #96b0c4;';
+    tip.style.cssText = `font-size: 10px; color: ${CLASSIC_HUD_CSS.textMuted};`;
 
     const dismissBtn = document.createElement('button');
     dismissBtn.type = 'button';
     dismissBtn.textContent = 'Got it';
     dismissBtn.style.cssText = `
-        border: 1px solid rgba(68, 212, 255, 0.65);
-        background: rgba(16, 78, 108, 0.85);
-        color: #e6fbff;
-        border-radius: 3px;
+        border: 1px solid ${CLASSIC_HUD_CSS.borderActive};
+        background: ${CLASSIC_HUD_CSS.bgButtonActive};
+        color: ${CLASSIC_HUD_CSS.textPrimary};
+        border-radius: 2px;
         padding: 3px 10px;
         font-size: 11px;
         cursor: pointer;
@@ -205,12 +226,12 @@ function createFlightGuideController(): FlightGuideController | undefined {
         width: 28px;
         height: 28px;
         border-radius: 50%;
-        border: 1px solid rgba(68, 212, 255, 0.55);
-        background: rgba(8, 20, 34, 0.84);
-        color: #5ce1ff;
-        font: bold 14px Geneva, Arial, sans-serif;
+        border: 1px solid ${CLASSIC_HUD_CSS.border};
+        background: ${CLASSIC_HUD_CSS.bgTranslucent};
+        color: ${CLASSIC_HUD_CSS.accentGold};
+        font: bold 14px ${CLASSIC_HUD_CSS.fontFamily};
         cursor: pointer;
-        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.55);
     `;
 
     root.append(card, toggleBtn);
@@ -218,42 +239,63 @@ function createFlightGuideController(): FlightGuideController | undefined {
 
     const renderGrid = () => {
         grid.replaceChildren();
-        for (const entry of buildFlightGuideEntries()) {
+        for (const entry of buildFlightGuideEntries(undefined, undefined, { gameMode: activeGameMode })) {
             const kbd = document.createElement('kbd');
             kbd.textContent = entry.key;
             kbd.style.cssText = `
-                background: rgba(20, 48, 72, 0.85);
-                border: 1px solid rgba(86, 205, 245, 0.45);
-                border-radius: 3px;
+                background: ${CLASSIC_HUD_CSS.bgButton};
+                border: 1px solid ${CLASSIC_HUD_CSS.border};
+                border-radius: 2px;
                 padding: 2px 6px;
-                color: #ffd88a;
-                font: 10px Geneva, Monaco, Arial, sans-serif;
+                color: ${CLASSIC_HUD_CSS.accentGold};
+                font: 10px ${CLASSIC_HUD_MONO_FONT};
                 white-space: nowrap;
                 text-align: center;
             `;
             const label = document.createElement('span');
             label.textContent = entry.label;
-            label.style.cssText = 'color: #d8e9f8;';
+            label.style.cssText = `color: ${CLASSIC_HUD_CSS.textPrimary};`;
             grid.append(kbd, label);
         }
     };
     renderGrid();
 
     const controller: FlightGuideController = {
+        root,
         visible: false,
         initialized: false,
+        setGameMode(mode: RealmGameMode | undefined) {
+            if (activeGameMode === mode) return;
+            activeGameMode = mode;
+            renderGrid();
+        },
         setVisible(next: boolean) {
+            if (controller.visible === next && card.style.display === (next ? 'block' : 'none')) {
+                return;
+            }
             controller.visible = next;
             card.style.display = next ? 'block' : 'none';
             toggleBtn.style.background = next
-                ? 'rgba(20, 92, 126, 0.92)'
-                : 'rgba(8, 20, 34, 0.84)';
+                ? CLASSIC_HUD_CSS.bgButtonActive
+                : CLASSIC_HUD_CSS.bgTranslucent;
+            if (next) {
+                domModalManager.open({
+                    id: FLIGHT_GUIDE_MODAL_ID,
+                    element: card,
+                    blockFlightKeys: false,
+                    trapFocus: false,
+                    onEscape: () => controller.setVisible(false),
+                });
+            } else {
+                domModalManager.close(FLIGHT_GUIDE_MODAL_ID);
+            }
         },
         toggle() {
             controller.setVisible(!controller.visible);
         },
         refreshBindings: renderGrid,
         cleanup() {
+            domModalManager.close(FLIGHT_GUIDE_MODAL_ID);
             window.removeEventListener('keydown', onKeyDown, true);
             window.removeEventListener(CONTROLS_UPDATED_EVENT, renderGrid);
             root.remove();
@@ -261,16 +303,23 @@ function createFlightGuideController(): FlightGuideController | undefined {
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
-        if (event.key === 'F1' || event.code === 'F1') {
+        if ((event.key === 'F1' || event.code === 'F1') && !event.repeat) {
             event.preventDefault();
             event.stopPropagation();
             controller.toggle();
         }
     };
 
-    toggleBtn.addEventListener('click', () => controller.toggle());
-    closeBtn.addEventListener('click', () => controller.setVisible(false));
+    toggleBtn.addEventListener('click', () => {
+        toggleBtn.blur();
+        controller.toggle();
+    });
+    closeBtn.addEventListener('click', () => {
+        closeBtn.blur();
+        controller.setVisible(false);
+    });
     dismissBtn.addEventListener('click', () => {
+        dismissBtn.blur();
         dismissFlightGuide();
         controller.setVisible(false);
     });
@@ -286,14 +335,43 @@ const FlightGuideAutoShowSystem = new System({
         PlayerShipSelector,
         PlayerStateComponent,
         Optional(FlightGuideResource),
+        Optional(RealmModeResource),
     ] as const,
-    step(_selector, playerState, guide) {
-        if (!guide || guide.initialized) {
+    step(_selector, playerState, guide, realmMode) {
+        if (!guide) {
+            return;
+        }
+        guide.setGameMode(realmMode ?? playerState.gameMode);
+        if (guide.initialized) {
             return;
         }
         guide.initialized = true;
         if (shouldAutoShowFlightGuide({ kills: playerState.kills })) {
             guide.setVisible(true);
+        }
+    },
+});
+
+const FlightGuideVisibilitySystem = new System({
+    name: 'FlightGuideVisibilitySystem',
+    args: [
+        SingletonComponent,
+        GetWorld,
+        Optional(FlightGuideResource),
+        Optional(StarmapResource),
+        Optional(MegaSystemMapResource),
+    ] as const,
+    step(_singleton, world, guide, starmap, megaMap) {
+        if (!guide) return;
+        const hidden = isSpaceportOpen(world)
+            || Boolean(starmap?.container.visible)
+            || Boolean(megaMap?.visible);
+        const desired = hidden ? 'none' : 'flex';
+        if (guide.root.style.display !== desired) {
+            guide.root.style.display = desired;
+        }
+        if (hidden && guide.visible) {
+            guide.setVisible(false);
         }
     },
 });
@@ -305,9 +383,11 @@ export const FlightGuidePlugin: Plugin = {
         if (controller) {
             world.resources.set(FlightGuideResource, controller);
         }
+        world.addSystem(FlightGuideVisibilitySystem);
         world.addSystem(FlightGuideAutoShowSystem);
     },
     remove(world) {
+        world.removeSystem(FlightGuideVisibilitySystem);
         world.removeSystem(FlightGuideAutoShowSystem);
         const controller = world.resources.get(FlightGuideResource);
         controller?.cleanup();

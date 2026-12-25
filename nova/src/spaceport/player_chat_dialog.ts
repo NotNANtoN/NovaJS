@@ -165,6 +165,7 @@ export class PlayerChatDialog extends Menu<Entity> {
         const myState = this.input?.components.get(PlayerStateComponent);
         const peerState = this.targetEntity?.components.get(PlayerStateComponent);
         const inWingTogether = areWingmates(myState, peerState);
+        this.wingButton.setText(inWingTogether ? 'Leave Wing' : 'Form Wing');
         this.headerText.text = inWingTogether
             ? `Wing Channel: ${name} (${this.target.shipName}) [IN WING]`
             : `Channel open to ${name} (${this.target.shipName})`;
@@ -335,5 +336,10 @@ export class PlayerChatDialog extends Menu<Entity> {
             window.removeEventListener('keydown', this.keyListener, true);
             this.keyListener = undefined;
         }
+    }
+
+    override destroy(): void {
+        this.unbindKeyboard();
+        super.destroy();
     }
 }

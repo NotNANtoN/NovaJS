@@ -11,6 +11,7 @@ import {
 } from 'nova_ecs/plugins/multiplayer_plugin';
 import * as PIXI from 'pixi.js';
 import { Stage } from './stage_resource';
+import { STAGE_Z } from './stage_layers';
 import { ScreenSize } from './screen_size_plugin';
 
 export const ChatHistoryResource =
@@ -83,7 +84,7 @@ export const ChatReceiveSystem = new System({
         if (!container) {
             container = new PIXI.Container();
             container.label = 'ChatHudContainer';
-            container.zIndex = 100;
+            container.zIndex = STAGE_Z.HUD;
             stage.addChild(container);
         }
 

@@ -489,7 +489,6 @@ export class SystemGraph {
             };
 
             circleContainer.on('pointertap', onSelect);
-            circleContainer.on('click', onSelect);
             circleContainer.addChild(graphics);
 
             const nameText = new PIXI.Text({ text: s.name, style: SYSTEM_TEXT });
@@ -498,7 +497,6 @@ export class SystemGraph {
             nameText.eventMode = 'static';
             nameText.cursor = 'pointer';
             nameText.on('pointertap', onSelect);
-            nameText.on('click', onSelect);
             container.addChild(nameText);
 
             this.mapContainer.addChild(container);
@@ -857,7 +855,7 @@ export class SystemGraph {
         this.territoryField = computeTerritoryField(livePoints);
         if (this.territorySprite) {
             this.territoryContainer.removeChild(this.territorySprite);
-            this.territorySprite.destroy({ texture: true });
+            this.territorySprite.destroy({ texture: true, textureSource: true });
             this.territorySprite = undefined;
         }
         const field = this.territoryField;
@@ -967,6 +965,17 @@ export class SystemGraph {
         this.graphics.moveTo(posA[0], posA[1]);
         this.graphics.lineTo(posB[0], posB[1]);
         this.graphics.stroke({ width: thickness, color, cap: 'round', join: 'round' });
+    }
+
+    dispose() {
+        this.unbindWheel();
+        if (this.territorySprite) {
+            this.territoryContainer.removeChild(this.territorySprite);
+            if (!this.territorySprite.destroyed) {
+                this.territorySprite.destroy({ texture: true, textureSource: true });
+            }
+            this.territorySprite = undefined;
+        }
     }
 
     private computeShortestPaths() {
@@ -1246,7 +1255,7 @@ export class Starmap extends Menu<string[] /* route list of systems */> {
 
     dispose(): void {
         domModalManager.close(this.modalId);
-        this.systemGraph?.unbindWheel();
+        this.systemGraph?.dispose();
         this.managed.dispose();
     }
 

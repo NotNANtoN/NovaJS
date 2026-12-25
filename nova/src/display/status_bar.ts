@@ -74,6 +74,7 @@ import { renderOre3DToCanvas } from "./ore_3d_mesh";
 import { getCollectibleSpriteTexture, oreVisualSpec, OreVisualSpec } from "./ore_display_plugin";
 import { PixiAppResource } from "./pixi_app_resource";
 import { ResizeEvent } from "./screen_size_plugin";
+import { STAGE_Z } from "./stage_layers";
 import { Stage } from "./stage_resource";
 import {
     boardingOutcomeText,
@@ -301,10 +302,15 @@ class StatusBar {
                 private renderer: PIXI.Renderer) {
         this.buildPromise = this.build();
         this.container.label = 'StatusBar';
+        this.container.zIndex = STAGE_Z.HUD;
     }
 
     private async build() {
         const background = await this.gameData.spriteFromPictAsync(this.statusBarData.image);
+        if (this.destroyed) {
+            background.destroy();
+            return;
+        }
         this.baseWidth = background.width;
         this.baseHeight = background.height;
         this.width = background.width;
@@ -422,10 +428,13 @@ class StatusBar {
     private async loadCargoNames() {
         try {
             const cargoNames = await this.gameData.data.StringList?.get('nova:4000');
+            if (this.destroyed) return;
             if (!cargoNames) { this.cargoNames = []; return; }
             this.cargoNames = cargoNames.strings;
         } catch {
-            this.cargoNames = [];
+            if (!this.destroyed) {
+                this.cargoNames = [];
+            }
         }
     }
 
@@ -1084,7 +1093,8 @@ class StatusBar {
                 ? this.gameData.data.System.get(lastHop).catch(() => undefined)
                 : undefined,
         ]).then(([nextSystem, finalSystem]) => {
-            if (request !== this.navigationRequest
+            if (this.destroyed
+                || request !== this.navigationRequest
                 || firstHop !== this.navigationHop) {
                 return;
             }
@@ -1102,7 +1112,7 @@ class StatusBar {
             }
             this.navigationContainer.visible = true;
         }).catch(() => {
-            if (request === this.navigationRequest) {
+            if (!this.destroyed && request === this.navigationRequest) {
                 this.navigationContainer.visible = false;
             }
         });
@@ -1160,10 +1170,12 @@ class StatusBar {
             const request = ++this.targetPictRequest;
             void this.gameData.textureFromPictAsync(targetPict)
                 .then(texture => {
-                    if (request !== this.targetPictRequest
+                    if (this.destroyed
+                        || request !== this.targetPictRequest
                         || targetPict !== this.requestedTargetPict) {
                         return;
                     }
+                    this.targetSprite.rotation = 0;
                     this.targetSprite.texture = texture;
                     this.readyTargetPict = targetPict;
                     this.layoutTargetSprite(
@@ -1180,6 +1192,7 @@ class StatusBar {
         }
 
         if (targetPict && this.readyTargetPict === targetPict) {
+            this.targetSprite.rotation = 0;
             this.layoutTargetSprite(
                 this.targetSprite.texture.width,
                 this.targetSprite.texture.height,
@@ -1419,7 +1432,7 @@ class StatusBar {
         this.radarPlanetLabels = [];
         if (this.targetRenderTexture) {
             this.targetSprite.texture = PIXI.Texture.EMPTY;
-            this.targetRenderTexture.destroy(false);
+            this.targetRenderTexture.destroy(true);
             this.targetRenderTexture = undefined;
             this.targetRenderTextureSize = { width: 0, height: 0 };
         }
@@ -1430,8 +1443,14 @@ class StatusBar {
         }
         this.orePreviewCanvas = undefined;
         this.orePreviewCtx = undefined;
+        if (!this.container.destroyed) {
+            this.container.parent?.removeChild(this.container);
+            this.container.destroy({ children: true });
+        }
     }
 }
+
+export { StatusBar };
 
 export const StatusBarResource = new Resource<StatusBar>('StatusBar');
 

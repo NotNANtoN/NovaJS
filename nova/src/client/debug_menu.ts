@@ -3,7 +3,7 @@ import { PLANET_BUSTER_OUTFIT_ID } from '../common/debug_content';
 import { isStellarDestroyed } from '../nova_plugin/player_state';
 import { ArenaRealmMode, isArenaRealmMode, normalizeRealmMode } from '../nova_plugin/realm';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
-import { domModalManager } from '../ui/dom_modal_manager';
+import { domModalManager, isTextEntryTarget } from '../ui/dom_modal_manager';
 import { DebugClient, DebugClientHost, entryKey } from './debug_client';
 import {
     catalogFrom,
@@ -59,13 +59,6 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K,
         element.append(child);
     }
     return element;
-}
-
-function isTextEntry(target: EventTarget | null): boolean {
-    const element = target as HTMLElement | null;
-    const tag = element?.tagName;
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
-        || Boolean(element?.isContentEditable);
 }
 
 /**
@@ -139,7 +132,7 @@ export class DebugMenu {
         // handled by domModalManager, and keyup passes through to release keys).
         for (const type of ['keydown', 'keypress'] as const) {
             this.panel.addEventListener(type, event => {
-                if (isTextEntry(event.target)) event.stopPropagation();
+                if (isTextEntryTarget(event.target)) event.stopPropagation();
             });
         }
         document.body.append(this.button, this.panel);

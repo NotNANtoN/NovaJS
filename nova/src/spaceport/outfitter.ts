@@ -4,6 +4,7 @@ import { Entity } from 'nova_ecs/entity';
 import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
+import { formatCredits } from '../display/status_bar_content';
 import {
     computeOutfitHangarDiscount,
     getHangarDiscountHintForOutfit,
@@ -523,7 +524,10 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         if (!this.itemGrid || !this.planetData) return;
         const before = this.itemGrid.itemIds.join(',');
         const next = await this.makeItemsGrid();
-        if (next.itemIds.join(',') === before) return;
+        if (next.itemIds.join(',') === before) {
+            next.destroy();
+            return;
+        }
         await this.refreshGrid(next);
         this.itemGrid.selectId(selectedId);
     }
@@ -579,33 +583,36 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         if (!ammoResources) return;
 
         let boughtAny = false;
-        for (const [ammoId, count] of Object.entries(ammoResources)) {
-            const outfit = this.outfitDataMap.get(ammoId)
-                ?? await this.gameData.data.Outfit.get(ammoId).catch(() => undefined);
-            if (!outfit) continue;
-            const max = outfit.max ?? 1;
-            let currentCount = this.getOutfitCount(ammoId) || count;
-            if (max <= 0 || currentCount >= max) continue;
-            if (!isPurchaseAvailable(outfit, this.planetData, this.playerState,
-                this.outfits, await this.contribute())) continue;
+        await this.withCombatLock(async () => {
+            for (const [ammoId, count] of Object.entries(ammoResources)) {
+                const outfit = this.outfitDataMap.get(ammoId)
+                    ?? await this.gameData.data.Outfit.get(ammoId).catch(() => undefined);
+                if (!outfit) continue;
+                const max = outfit.max ?? 1;
+                let currentCount = this.getOutfitCount(ammoId) || count;
+                if (max <= 0 || currentCount >= max) continue;
+                if (!isPurchaseAvailable(outfit, this.planetData!, this.playerState!,
+                    this.outfits, await this.contribute())) continue;
 
-            const needed = max - currentCount;
-            for (let i = 0; i < needed; i++) {
-                const mass = outfit.physics.freeMass ?? 0;
-                if (this.playerState.credits < outfit.price || (mass > 0 && mass > this.getAvailableMass())) {
-                    break;
+                const needed = max - currentCount;
+                for (let i = 0; i < needed; i++) {
+                    const mass = outfit.physics.freeMass ?? 0;
+                    if (this.playerState!.credits < outfit.price || (mass > 0 && mass > this.getAvailableMass())) {
+                        break;
+                    }
+                    const tx = await this.executeCombatShopTransaction(
+                        'buy', outfit.id, this.outfits, 'Refill ammo rejected',
+                    );
+                    if (!tx.ok) {
+                        this.syncCombatAmmo();
+                        break;
+                    }
+                    currentCount++;
+                    this.setOutfitCount(ammoId, this.playerState!.combatResources?.ammo[ammoId] ?? currentCount);
+                    boughtAny = true;
                 }
-                const tx = await this.withCombatLock(() =>
-                    this.executeCombatShopTransaction('buy', outfit.id, this.outfits, 'Refill ammo rejected'));
-                if (!tx.ok) {
-                    this.syncCombatAmmo();
-                    break;
-                }
-                currentCount++;
-                this.setOutfitCount(ammoId, this.playerState.combatResources?.ammo[ammoId] ?? currentCount);
-                boughtAny = true;
             }
-        }
+        });
         if (boughtAny) {
             await this.commitOutfitTrade('nova:150');
         }
@@ -621,6 +628,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
     }
 
     protected override onItemSelected(outfitTile: ItemTile<OutfitData> | undefined) {
+        if (this.container.destroyed) return;
         this.setTilePicture(outfitTile);
         this.text.description.text = '';
         this.text.price.text = '';
@@ -693,10 +701,10 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
 export function formatPrice(p: number): string {
     const mil = 1_000_000;
     if (p >= mil) {
-        const modmil = String(p % mil).substring(0, 3).padEnd(3, '0');
+        const modmil = String(Math.floor(p % mil)).padStart(6, '0').slice(0, 3);
         return `${Math.floor(p / mil).toLocaleString()}.${modmil}M cr`;
     }
-    return `${p.toLocaleString()} cr`;
+    return `${formatCredits(p)} cr`;
 }
 
 function formatMass(m: number): string {

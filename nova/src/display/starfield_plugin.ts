@@ -9,6 +9,7 @@ import { GameDataResource } from "../nova_plugin/game_data_resource";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { ResizeEvent } from "./screen_size_plugin";
 import { Stage } from "./stage_resource";
+import { STAGE_Z } from "./stage_layers";
 import { texturesFromFrames } from "./textures_from_frames";
 import { createGraphicHandle, ManagedGraphic } from './managed_graphic';
 
@@ -82,6 +83,7 @@ class Starfield {
         this.positionFactorRange = positionFactorRange;
         this.seed = seed ?? 'stars';
         this.container.label = 'Starfield';
+        this.container.zIndex = STAGE_Z.STARFIELD;
 
         this.fudge = textures.length > 0
             ? Math.max(...textures.map(t => Math.max(t.width, t.height))) + 1

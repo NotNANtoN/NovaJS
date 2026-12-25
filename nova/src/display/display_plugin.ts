@@ -42,6 +42,8 @@ import { EscortVoicePlugin } from "./escort_voice_plugin";
 import { SpaceportPlugin } from "./spaceport_plugin";
 import { Space } from "./space_resource";
 import { Stage } from "./stage_resource";
+import { STAGE_Z } from "./stage_layers";
+import { CLASSIC_HUD_HEX, CLASSIC_HUD_MONO_FONT } from "./classic_hud_theme";
 import { starfield } from "./starfield_plugin";
 import { StarmapPlugin } from "./starmap_plugin";
 import { StatusBarResource, StatusBarPlugin } from "./status_bar";
@@ -208,6 +210,7 @@ const DeathOverlaySystem = new System({
             const viewH = screenSize?.y ?? (typeof window !== 'undefined' ? window.innerHeight : 720);
             const overlay = new PIXI.Container();
             overlay.label = 'PlayerDeathOverlay';
+            overlay.zIndex = STAGE_Z.DEATH_AND_FLASH;
             const background = new PIXI.Graphics();
             background.rect(0, 0, viewW, viewH).fill({ color: 0x000000, alpha: 0.65 });
             const text = new PIXI.Text({
@@ -259,6 +262,7 @@ const JumpTransitionOverlaySystem = new System({
         if (!flash) {
             flash = new PIXI.Graphics();
             flash.label = 'PlayerJumpTransition';
+            flash.zIndex = STAGE_Z.DEATH_AND_FLASH;
             stage.addChild(flash);
             cache.jumpFlash = flash;
         }
@@ -370,6 +374,7 @@ const MissileWarningOverlaySystem = new System({
         if (!overlay) {
             overlay = new PIXI.Container();
             overlay.label = HOSTILE_LOCK_OVERLAY;
+            overlay.zIndex = STAGE_Z.HUD;
             const corners = new PIXI.Graphics();
             const arrow = new PIXI.Graphics();
             arrow.poly([16, 0, -8, 10, -4, 0, -8, -10]).fill({ color: 0xff2828, alpha: 0.95 });
@@ -429,17 +434,18 @@ const FlightTelemetrySystem = new System({
         if (!panel) {
             panel = new PIXI.Container();
             panel.label = 'FlightTelemetry';
+            panel.zIndex = STAGE_Z.HUD;
             const bg = new PIXI.Graphics();
-            bg.roundRect(0, 0, 148, 46, 5)
-                .fill({ color: 0x070c14, alpha: 0.72 })
-                .stroke({ width: 1, color: 0x2a5678, alpha: 0.65 });
+            bg.roundRect(0, 0, 148, 46, 3)
+                .fill({ color: CLASSIC_HUD_HEX.bg, alpha: 0.88 })
+                .stroke({ width: 1, color: CLASSIC_HUD_HEX.border, alpha: 0.9 });
             const sysText = new PIXI.Text({
                 text: '',
                 style: {
-                    fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                    fontFamily: CLASSIC_HUD_MONO_FONT,
                     fontSize: 10,
                     fontWeight: 'bold',
-                    fill: 0x7ad8ff,
+                    fill: CLASSIC_HUD_HEX.accentGold,
                     letterSpacing: 0.8,
                 },
             });
@@ -448,9 +454,9 @@ const FlightTelemetrySystem = new System({
             const speedText = new PIXI.Text({
                 text: '',
                 style: {
-                    fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+                    fontFamily: CLASSIC_HUD_MONO_FONT,
                     fontSize: 10,
-                    fill: 0xd8e8f5,
+                    fill: CLASSIC_HUD_HEX.textPrimary,
                 },
             });
             speedText.position.set(8, 20);
@@ -491,9 +497,9 @@ const FlightTelemetrySystem = new System({
             cache.lastSpeedRatio = ratio;
             const bar = cache.telemetrySpeedBar!;
             bar.clear();
-            bar.rect(0, 0, 132, 4).fill({ color: 0x162638, alpha: 0.9 });
+            bar.rect(0, 0, 132, 4).fill({ color: CLASSIC_HUD_HEX.barTrack, alpha: 0.9 });
             if (ratio > 0) {
-                const barColor = ratio > 0.92 ? 0x55eeff : 0x2aa8e8;
+                const barColor = ratio > 0.92 ? CLASSIC_HUD_HEX.barFillHigh : CLASSIC_HUD_HEX.barFill;
                 bar.rect(0, 0, 132 * ratio, 4).fill({ color: barColor, alpha: 0.95 });
             }
         }
@@ -507,8 +513,10 @@ export const Display: Plugin = {
     async build(world) {
         const stage = new PIXI.Container();
         stage.label = 'Stage';
+        stage.sortableChildren = true;
         const space = new PIXI.Container();
         space.label = 'Space';
+        space.zIndex = STAGE_Z.SPACE;
         space.sortableChildren = true;
         stage.addChild(space);
         world.resources.set(Stage, stage);
@@ -615,6 +623,9 @@ export const Display: Plugin = {
         const space = world.resources.get(Space);
         if (stage && space) {
             stage.removeChild(space);
+        }
+        if (space && !space.destroyed) {
+            space.destroy({ children: true });
         }
         if (stage && !stage.destroyed) {
             stage.destroy({ children: true });

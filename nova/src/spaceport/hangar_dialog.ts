@@ -9,7 +9,6 @@ import {
     renderOre3DToCanvas,
 } from '../display/ore_display_plugin';
 import { combatSellHangarItem } from '../nova_plugin/combat_resources';
-import { getMasterVolume } from '../display/music';
 import {
     CONQUEST_STATION_BONUS_PERCENT,
     getPlanetHangarInventory,
@@ -26,6 +25,7 @@ import { ClassicDialog, CLASSIC_MAC_FONT, CLASSIC_MAC_TITLE_FONT } from './class
 import { Menu } from './menu';
 import { formatPrice } from './outfitter';
 import { SHIP_INFO_LAYOUT } from './ship_info_layout';
+import { playSpaceportSound } from './spaceport_sound';
 
 export interface HangarInfoInput {
     readonly entry: PlanetHangarEntry;
@@ -60,6 +60,7 @@ function addMaskedText(
 async function resolveCollectiblePreviewTexture(
     gameData: GameData,
     entry: PlanetHangarEntry,
+    customTextureCache?: Map<string, PIXI.Texture>,
 ): Promise<PIXI.Texture | undefined> {
     const profile = entry.profile ?? getRareMaterialProfile(entry.commodity);
     if (profile) {
@@ -79,19 +80,35 @@ async function resolveCollectiblePreviewTexture(
     try {
         if (typeof document !== 'undefined') {
             const spec = oreVisualSpec(entry.commodity, entry.rarity);
+            const cacheKey = `${spec.shape}:${spec.primaryColor}:${spec.secondaryColor}`;
+            const cachedCanvasTex = customTextureCache?.get(cacheKey);
+            if (cachedCanvasTex && !cachedCanvasTex.destroyed) {
+                return cachedCanvasTex;
+            }
             const canvas = document.createElement('canvas');
             canvas.width = 160;
             canvas.height = 160;
             const ctx = canvas.getContext('2d');
             if (ctx) {
                 renderOre3DToCanvas(ctx, 160, spec, 0.55);
-                return PIXI.Texture.from(canvas);
+                const texture = PIXI.Texture.from(canvas);
+                customTextureCache?.set(cacheKey, texture);
+                return texture;
             }
         }
     } catch {
         // Headless test environments gracefully omit preview textures
     }
     return undefined;
+}
+
+function destroyTextureMap(cache: Map<string, PIXI.Texture>): void {
+    for (const tex of cache.values()) {
+        if (!tex.destroyed) {
+            tex.destroy(true);
+        }
+    }
+    cache.clear();
 }
 
 /**
@@ -103,6 +120,7 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
     private previewSprite?: PIXI.Sprite;
     private animTick?: (ticker: PIXI.Ticker) => void;
     private animTime = 0;
+    private readonly customCanvasTextures = new Map<string, PIXI.Texture>();
 
     constructor(
         gameData: GameData,
@@ -149,7 +167,9 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
                             });
                         container.addChild(box);
 
-                        const tex = await resolveCollectiblePreviewTexture(gameData, entry);
+                        const tex = await resolveCollectiblePreviewTexture(
+                            gameData, entry, this.customCanvasTextures,
+                        );
                         if (tex && !container.destroyed) {
                             const sprite = new PIXI.Sprite(tex);
                             sprite.anchor.set(0.5);
@@ -260,7 +280,20 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
             this.stopAnim();
         }
     }
+
+    protected override done(): void {
+        this.stopAnim();
+        super.done();
+    }
+
+    override destroy(): void {
+        this.stopAnim();
+        destroyTextureMap(this.customCanvasTextures);
+        super.destroy();
+    }
 }
+
+const HANGAR_PAGE_SIZE = 6;
 
 /**
  * Physical Per-Planet Hangar Storage showcase built on retail PICT 8507 (614×537):
@@ -271,6 +304,7 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
 export class HangarDialog extends Menu<Entity> {
     private planetData?: PlanetData;
     private selectedIndex = 0;
+    private scrollOffset = 0;
     private entries: PlanetHangarEntry[] = [];
     private busy = false;
     private statusMessage = '';
@@ -279,6 +313,7 @@ export class HangarDialog extends Menu<Entity> {
     private heroBaseScale = 1;
     private heroAnimTick?: (ticker: PIXI.Ticker) => void;
     private heroAnimTime = 0;
+    private readonly customCanvasTextures = new Map<string, PIXI.Texture>();
 
     private readonly infoDialog: HangarInfoDialog;
     private readonly listContainer = new PIXI.Container();
@@ -317,6 +352,12 @@ export class HangarDialog extends Menu<Entity> {
         });
 
         this.listContainer.position.set(-290, -204);
+        this.listContainer.eventMode = 'static';
+        this.listContainer.hitArea = new PIXI.Rectangle(0, 0, 290, 336);
+        this.listContainer.on('wheel', (event: PIXI.FederatedWheelEvent) => {
+            if (this.entries.length <= HANGAR_PAGE_SIZE) return;
+            this.scrollBy(event.deltaY > 0 ? 1 : -1);
+        });
         this.heroContainer.position.set(10, -204);
         this.container.addChild(this.listContainer, this.heroContainer);
 
@@ -373,6 +414,7 @@ export class HangarDialog extends Menu<Entity> {
         this.setInput(input);
         this.statusMessage = '';
         this.selectedIndex = 0;
+        this.scrollOffset = 0;
         this.renderInventory();
         try {
             return await super.show(input);
@@ -411,9 +453,33 @@ export class HangarDialog extends Menu<Entity> {
         this.heroSprite = undefined;
     }
 
+    private clampScrollToSelection(): void {
+        const maxOffset = Math.max(0, this.entries.length - HANGAR_PAGE_SIZE);
+        if (this.selectedIndex < this.scrollOffset) {
+            this.scrollOffset = this.selectedIndex;
+        } else if (this.selectedIndex >= this.scrollOffset + HANGAR_PAGE_SIZE) {
+            this.scrollOffset = this.selectedIndex - HANGAR_PAGE_SIZE + 1;
+        }
+        this.scrollOffset = Math.max(0, Math.min(maxOffset, this.scrollOffset));
+    }
+
+    private scrollBy(delta: number): void {
+        const maxOffset = Math.max(0, this.entries.length - HANGAR_PAGE_SIZE);
+        const next = Math.max(0, Math.min(maxOffset, this.scrollOffset + delta));
+        if (next === this.scrollOffset) return;
+        this.scrollOffset = next;
+        if (this.selectedIndex < this.scrollOffset) {
+            this.selectedIndex = this.scrollOffset;
+        } else if (this.selectedIndex >= this.scrollOffset + HANGAR_PAGE_SIZE) {
+            this.selectedIndex = this.scrollOffset + HANGAR_PAGE_SIZE - 1;
+        }
+        this.renderInventory();
+    }
+
     private moveSelection(delta: number): void {
         if (this.entries.length === 0) return;
         this.selectedIndex = (this.selectedIndex + delta + this.entries.length) % this.entries.length;
+        this.clampScrollToSelection();
         this.renderInventory();
     }
 
@@ -486,14 +552,18 @@ export class HangarDialog extends Menu<Entity> {
         this.sellOneBtn.state = canAct ? 'normal' : 'grey';
         this.sellAllBtn.state = canAct ? 'normal' : 'grey';
 
-        // Left column: selectable rows with artwork thumbnails
-        const rowHeight = 50;
-        const maxRows = Math.min(6, this.entries.length);
-        for (let i = 0; i < maxRows; i++) {
+        // Left column: selectable rows with artwork thumbnails (paginated/scrollable)
+        this.clampScrollToSelection();
+        const hasPagination = this.entries.length > HANGAR_PAGE_SIZE;
+        const rowHeight = hasPagination ? 47 : 50;
+        const rowGap = hasPagination ? 4 : 5;
+        const visibleCount = Math.min(HANGAR_PAGE_SIZE, this.entries.length - this.scrollOffset);
+        for (let slot = 0; slot < visibleCount; slot++) {
+            const i = this.scrollOffset + slot;
             const entry = this.entries[i]!;
             const profile = entry.profile ?? getRareMaterialProfile(entry.commodity);
             const isSelected = i === this.selectedIndex;
-            const y = i * (rowHeight + 5);
+            const y = slot * (rowHeight + rowGap);
             const row = new PIXI.Container();
             row.position.set(0, y);
             row.eventMode = 'static';
@@ -511,21 +581,28 @@ export class HangarDialog extends Menu<Entity> {
                 });
             row.addChild(bg);
 
-            // Row thumbnail well (40x40)
+            // Row thumbnail well (38x38)
+            const thumbSize = hasPagination ? 38 : 40;
+            const thumbY = Math.floor((rowHeight - thumbSize) / 2);
             const thumbBg = new PIXI.Graphics()
-                .rect(6, 5, 40, 40)
+                .rect(6, thumbY, thumbSize, thumbSize)
                 .fill({ color: 0x040406, alpha: 0.98 })
                 .stroke({ color: 0x3a3f47, width: 0.8, alpha: 0.85 });
             row.addChild(thumbBg);
 
             const rowIndex = i;
-            void resolveCollectiblePreviewTexture(this.gameData, entry).then(tex => {
+            void resolveCollectiblePreviewTexture(
+                this.gameData, entry, this.customCanvasTextures,
+            ).then(tex => {
                 if (!tex || seq !== this.previewSeq || row.destroyed) return;
                 const sp = new PIXI.Sprite(tex);
                 sp.anchor.set(0.5);
-                const fit = Math.min(34 / Math.max(1, tex.width), 34 / Math.max(1, tex.height));
+                const fit = Math.min(
+                    (thumbSize - 6) / Math.max(1, tex.width),
+                    (thumbSize - 6) / Math.max(1, tex.height),
+                );
                 sp.scale.set(fit);
-                sp.position.set(26, 25);
+                sp.position.set(6 + thumbSize / 2, thumbY + thumbSize / 2);
                 row.addChild(sp);
             });
 
@@ -538,7 +615,7 @@ export class HangarDialog extends Menu<Entity> {
                     fill: entry.rarity === 'jackpot' ? 0xe8e2cc : 0xffffff,
                 },
             });
-            label.position.set(54, 8);
+            label.position.set(54, 7);
             row.addChild(label);
 
             const estTotal = Math.round(entry.tons * entry.basePrice * stationBonus);
@@ -550,7 +627,7 @@ export class HangarDialog extends Menu<Entity> {
                     fill: 0xc8ccd2,
                 },
             });
-            valueLabel.position.set(54, 32);
+            valueLabel.position.set(54, rowHeight - 17);
             row.addChild(valueLabel);
 
             const roleTag = new PIXI.Text({
@@ -562,7 +639,7 @@ export class HangarDialog extends Menu<Entity> {
                 },
             });
             roleTag.anchor.set(1, 0);
-            roleTag.position.set(278, 32);
+            roleTag.position.set(278, rowHeight - 17);
             row.addChild(roleTag);
 
             row.on('pointertap', () => {
@@ -571,6 +648,46 @@ export class HangarDialog extends Menu<Entity> {
                 this.renderInventory();
             });
             this.listContainer.addChild(row);
+        }
+
+        if (hasPagination) {
+            const pagerY = visibleCount * (rowHeight + rowGap) + 2;
+            const rangeStart = this.scrollOffset + 1;
+            const rangeEnd = this.scrollOffset + visibleCount;
+            const canPrev = this.scrollOffset > 0;
+            const canNext = this.scrollOffset + HANGAR_PAGE_SIZE < this.entries.length;
+
+            const makePagerBtn = (text: string, x: number, enabled: boolean, delta: number) => {
+                const btn = new PIXI.Text({
+                    text,
+                    style: {
+                        ...CLASSIC_MAC_FONT,
+                        fontSize: 9,
+                        fontWeight: 'bold',
+                        fill: enabled ? 0xe8df7a : 0x525864,
+                    },
+                });
+                btn.position.set(x, pagerY);
+                if (enabled) {
+                    btn.eventMode = 'static';
+                    btn.cursor = 'pointer';
+                    btn.on('pointertap', () => this.scrollBy(delta));
+                }
+                this.listContainer.addChild(btn);
+            };
+            makePagerBtn('▲ Prev', 4, canPrev, -HANGAR_PAGE_SIZE);
+            const countText = new PIXI.Text({
+                text: `${rangeStart}–${rangeEnd} of ${this.entries.length}`,
+                style: {
+                    ...CLASSIC_MAC_FONT,
+                    fontSize: 9,
+                    fill: 0x9a9fa8,
+                },
+            });
+            countText.anchor.set(0.5, 0);
+            countText.position.set(143, pagerY);
+            this.listContainer.addChild(countText);
+            makePagerBtn('Next ▼', 242, canNext, HANGAR_PAGE_SIZE);
         }
 
         // Right column: classic EV Nova monochrome display frame for the 3D collectible artwork
@@ -616,7 +733,9 @@ export class HangarDialog extends Menu<Entity> {
                 lineHeight: 15.5,
             }, infoLines);
 
-            void resolveCollectiblePreviewTexture(this.gameData, selected).then(tex => {
+            void resolveCollectiblePreviewTexture(
+                this.gameData, selected, this.customCanvasTextures,
+            ).then(tex => {
                 if (!tex || seq !== this.previewSeq || this.heroContainer.destroyed) return;
                 const sp = new PIXI.Sprite(tex);
                 sp.anchor.set(0.5);
@@ -687,7 +806,7 @@ export class HangarDialog extends Menu<Entity> {
                 playerState.credits += earned;
             }
             this.statusMessage = `Sold ${sellTons}t ${entry.commodity} for +${formatPrice(earned)}!`;
-            void this.gameData.data.Sound?.get('nova:151').then(s => s.play({ volume: getMasterVolume() })).catch(() => {});
+            playSpaceportSound(this.gameData, 'nova:151');
         } catch (error) {
             this.statusMessage = error instanceof Error ? error.message : 'Sale failed.';
         } finally {
@@ -698,7 +817,16 @@ export class HangarDialog extends Menu<Entity> {
 
     protected override done(): void {
         if (!this.busy) {
+            this.stopHeroAnim();
             super.done();
         }
+    }
+
+    override destroy(): void {
+        this.previewSeq++;
+        this.stopHeroAnim();
+        this.infoDialog.destroy();
+        destroyTextureMap(this.customCanvasTextures);
+        super.destroy();
     }
 }

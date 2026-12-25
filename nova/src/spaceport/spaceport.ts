@@ -10,6 +10,8 @@ import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { AnimationGraphic } from '../display/animation_graphic';
 import { getMasterVolume } from '../display/music';
+import { formatCredits } from '../display/status_bar_content';
+import { playSpaceportSound } from './spaceport_sound';
 
 const SPACEPORT_OPEN_SOUND_ID = 'nova:602';
 const SPACEPORT_CLOSE_SOUND_ID = 'nova:603';
@@ -260,6 +262,7 @@ export class Spaceport extends Menu<Entity> {
     private repairCompleteTimer?: ReturnType<typeof setTimeout>;
     private lastRepairTickAt = 0;
     private landedRepairOpenedAt?: number;
+    private destroyed = false;
 
     private font = {
         title: {
@@ -416,18 +419,22 @@ export class Spaceport extends Menu<Entity> {
                     const shipBuildWorld = new World('outfit builder');
                     shipBuildWorld.resources.set(GameDataResource, gameData);
                     shipBuildWorld.resources.set(SystemIdResource, 'nova:128');
-                    await shipBuildWorld.addPlugin(ClientSystemPlugin);
                     const preservedOutfits = cloneValue(
                         newInput.components.get(OutfitsStateComponent));
-                    shipBuildWorld.entities.set('ship', newInput);
-                    shipBuildWorld.step();
-                    await shipBuildWorld.resources.get(AsyncSystemResource)?.done;
-                    shipBuildWorld.step();
-                    await shipBuildWorld.resources.get(AsyncSystemResource)?.done;
-                    shipBuildWorld.step();
-                    await shipBuildWorld.resources.get(AsyncSystemResource)?.done;
-                    shipBuildWorld.step();
-                    shipBuildWorld.entities.delete('ship');
+                    try {
+                        await shipBuildWorld.addPlugin(ClientSystemPlugin);
+                        shipBuildWorld.entities.set('ship', newInput);
+                        shipBuildWorld.step();
+                        await shipBuildWorld.resources.get(AsyncSystemResource)?.done;
+                        shipBuildWorld.step();
+                        await shipBuildWorld.resources.get(AsyncSystemResource)?.done;
+                        shipBuildWorld.step();
+                        await shipBuildWorld.resources.get(AsyncSystemResource)?.done;
+                        shipBuildWorld.step();
+                        shipBuildWorld.entities.delete('ship');
+                    } finally {
+                        await shipBuildWorld.removeAllPlugins();
+                    }
                     newInput.components.set(FireSyncLocalStateComponent, previousFireSync);
                     newInput.components.delete(FireIntentComponent);
                     if (preservedOutfits && preservedOutfits.size > 0) {
@@ -459,6 +466,7 @@ export class Spaceport extends Menu<Entity> {
         buttons.shipyard.click.subscribe(showShipyard);
 
         this.missionInfo = new MissionInfo(gameData, controlEvents);
+        this.missionInfo.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
         this.landingNoticeDialog = new LandingNoticeDialog(gameData, controlEvents);
         this.ncbRuntime = new NcbRuntime(gameData);
         this.missionOfferDialog = new MissionOfferDialog(gameData, controlEvents);
@@ -497,8 +505,6 @@ export class Spaceport extends Menu<Entity> {
         this.bar.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
         this.tradeCenter = new TradeCenter(gameData, this.id, controlEvents);
         this.tradeCenter.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
-        this.missionInfo = new MissionInfo(gameData, controlEvents);
-        this.missionInfo.onUpdateShip = (ship) => this.onUpdateShip?.(ship);
         this.dialogContainers.add(this.outfitter.container);
         this.dialogContainers.add(this.shipyard.container);
         this.dialogContainers.add(this.missionBbs.container);
@@ -612,7 +618,6 @@ export class Spaceport extends Menu<Entity> {
             }
         };
 
-        this.addButtons(buttons);
         this.updateServiceButtons(this.authoritativePlanet as unknown as PlanetData);
 
         this.controls = new MenuControls(controlEvents, {
@@ -753,7 +758,7 @@ export class Spaceport extends Menu<Entity> {
         this.onUpdateShip?.(ship);
         this.rechargeNotice.text = `${buyer} ${result.purchased} jump${
             result.purchased === 1 ? '' : 's'} for ${
-            (spent - result.credits).toLocaleString()} cr.`;
+            formatCredits(spent - result.credits)} cr.`;
         this.updateRechargeState();
     }
 
@@ -811,7 +816,9 @@ export class Spaceport extends Menu<Entity> {
                     this.onUpdateShip?.(this.input);
                 }
                 this.setActiveDialog(returnToDialog);
-                this.controls.bind();
+                if (returnToDialog === undefined) {
+                    this.controls.bind();
+                }
                 this.onUpdateShip?.(this.input);
             }
         } catch (error) {
@@ -867,6 +874,7 @@ export class Spaceport extends Menu<Entity> {
             this.landingNoticeDialog.buildPromise,
         ]);
         const localData = await this.gameData.data.Planet.get(this.id);
+        if (this.destroyed || this.container.destroyed) return;
         const data = resolveSpaceportPlanetData(
             localData, this.authoritativePlanet);
         this.data = data;
@@ -878,6 +886,7 @@ export class Spaceport extends Menu<Entity> {
         this.tradeCenterAvailable =
             hasSpaceportService(data, "commodity")
             || await this.tradeCenter.hasJunkTradeLocation();
+        if (this.destroyed || this.container.destroyed) return;
         this.updateServiceButtons(data);
         const title = new PIXI.Text({ text: data.name, style: this.font.title });
         title.position.x = -24;
@@ -905,6 +914,10 @@ export class Spaceport extends Menu<Entity> {
                     animation: data.animation,
                 });
                 await planetGraphic.buildPromise;
+                if (this.destroyed || this.container.destroyed) {
+                    planetGraphic.dispose();
+                    return;
+                }
                 planetGraphic.progress = 0;
                 const graphicWidth = planetGraphic.size.x || 100;
                 const graphicHeight = planetGraphic.size.y || 100;
@@ -1156,10 +1169,30 @@ export class Spaceport extends Menu<Entity> {
         }
     }
 
-    destroy(): void {
+    override destroy(): void {
+        if (this.destroyed) {
+            return;
+        }
+        this.destroyed = true;
         this.cancelLandingPresentation();
         this.onUpdateShip = undefined;
         this.stopAmbientSound();
+        for (const dialog of [
+            this.outfitter,
+            this.shipyard,
+            this.missionBbs,
+            this.bar,
+            this.hangar,
+            this.tradeCenter,
+            this.missionInfo,
+            this.shipInfo,
+            this.landingNoticeDialog,
+            this.missionOfferDialog,
+        ]) {
+            dialog?.destroy();
+        }
+        this.dialogContainers.clear();
+        super.destroy();
     }
 
     async authorizeLanding(input: Entity): Promise<void> {
@@ -1184,7 +1217,7 @@ export class Spaceport extends Menu<Entity> {
                             if (combatState.legalRecords) {
                                 combatState.legalRecords[govtKey] = 0;
                             }
-                            this.rechargeNotice.text = `Docked after settling ${fine.toLocaleString()} cr port security fine.`;
+                            this.rechargeNotice.text = `Docked after settling ${formatCredits(fine)} cr port security fine.`;
                         } else {
                             throw new Error(`Docking clearance denied: outstanding criminal bounty (${Math.abs(standing)}) and insufficient funds to settle fine.`);
                         }
@@ -1217,7 +1250,7 @@ export class Spaceport extends Menu<Entity> {
     cancelLandingPresentation(): void {
         this.clearPendingDone();
         this.stopLandedRepairTicker();
-        this.bar.destroy();
+        this.bar.closeSession();
         this.landedRepairOpenedAt = undefined;
         this.pendingAutoSellReport = undefined;
         this.pendingContractCompletions = undefined;
@@ -1356,11 +1389,11 @@ export class Spaceport extends Menu<Entity> {
                                     }
                                     const failedCount = storedItems.length - soldItemCount;
                                     if (totalEarned > 0 && failedCount === 0) {
-                                        this.rechargeNotice.text = `Sold ${totalTons}t collected rare cargo (+${totalEarned.toLocaleString()} cr).`;
+                                        this.rechargeNotice.text = `Sold ${totalTons}t collected rare cargo (+${formatCredits(totalEarned)} cr).`;
                                         this.playOnce('nova:151');
                                         this.onUpdateShip?.(input);
                                     } else if (totalEarned > 0 && failedCount > 0) {
-                                        this.rechargeNotice.text = `Sold ${totalTons}t (+${totalEarned.toLocaleString()} cr); ${failedCount} item(s) could not be sold — open Hangar to retry.`;
+                                        this.rechargeNotice.text = `Sold ${totalTons}t (+${formatCredits(totalEarned)} cr); ${failedCount} item(s) could not be sold — open Hangar to retry.`;
                                         this.playOnce('nova:151');
                                         this.onUpdateShip?.(input);
                                     } else {
@@ -1384,8 +1417,8 @@ export class Spaceport extends Menu<Entity> {
                             kind: 'success',
                             title: 'WAR CONTRACT COMPLETE',
                             text: allCompletedContracts.map(c =>
-                                `${c.title} complete — +${c.creditReward.toLocaleString()} cr & +${c.warScoreReward} War Score`
-                            ).join('\n') + `\n\nTotal payout: +${combinedCredits.toLocaleString()} cr (+${combinedWarScore} War Score)`,
+                                `${c.title} complete — +${formatCredits(c.creditReward)} cr & +${c.warScoreReward} War Score`
+                            ).join('\n') + `\n\nTotal payout: +${formatCredits(combinedCredits)} cr (+${combinedWarScore} War Score)`,
                         });
                     }
                 }
@@ -1428,9 +1461,7 @@ export class Spaceport extends Menu<Entity> {
     private opened = false;
 
     private playOnce(id: string): void {
-        void this.gameData.data.Sound?.get(id).then(sound => {
-            sound.play({ volume: getMasterVolume() });
-        }).catch(() => undefined);
+        playSpaceportSound(this.gameData, id);
     }
 
     /** Loop the stellar's CustSndID landscape sound while landed. */

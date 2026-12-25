@@ -60,31 +60,27 @@ describe("Radial menu pure helpers", () => {
             expect(RADIAL_OPTIONS.map(o => o.id)).toEqual(expectedIds);
         });
 
-        it("invokes vector drawing commands for all action icons without throwing", () => {
+        it("invokes Pixi v8 stroke/circle vector commands for all action icons without throwing", () => {
             const recordedCalls: string[] = [];
             const mockGraphics = {
-                setStrokeStyle(...args: any[]) { recordedCalls.push("setStrokeStyle"); return this; },
-                fill(...args: any[]) { recordedCalls.push("fill"); return this; },
-                lineStyle(...args: any[]) { recordedCalls.push("lineStyle"); return this; },
-                beginFill(...args: any[]) { recordedCalls.push("beginFill"); return this; },
-                endFill(...args: any[]) { recordedCalls.push("endFill"); return this; },
-                moveTo(...args: any[]) { recordedCalls.push("moveTo"); return this; },
-                lineTo(...args: any[]) { recordedCalls.push("lineTo"); return this; },
-                arc(...args: any[]) { recordedCalls.push("arc"); return this; },
-                drawCircle(...args: any[]) { recordedCalls.push("drawCircle"); return this; },
-                rect(...args: any[]) { recordedCalls.push("rect"); return this; },
-                drawRect(...args: any[]) { recordedCalls.push("drawRect"); return this; },
-                closePath(...args: any[]) { recordedCalls.push("closePath"); return this; },
+                stroke(..._args: any[]) { recordedCalls.push("stroke"); return this; },
+                fill(..._args: any[]) { recordedCalls.push("fill"); return this; },
+                moveTo(..._args: any[]) { recordedCalls.push("moveTo"); return this; },
+                lineTo(..._args: any[]) { recordedCalls.push("lineTo"); return this; },
+                arc(..._args: any[]) { recordedCalls.push("arc"); return this; },
+                circle(..._args: any[]) { recordedCalls.push("circle"); return this; },
+                rect(..._args: any[]) { recordedCalls.push("rect"); return this; },
+                closePath(..._args: any[]) { recordedCalls.push("closePath"); return this; },
             } as any;
 
             for (const opt of RADIAL_OPTIONS) {
                 recordedCalls.length = 0;
                 expect(() => drawActionIcon(mockGraphics, opt.id, 100, 100, 0xffcc88, false)).not.toThrow();
-                expect(recordedCalls.length).toBeGreaterThan(0);
+                expect(recordedCalls).toContain("stroke");
 
                 recordedCalls.length = 0;
                 expect(() => drawActionIcon(mockGraphics, opt.id, 100, 100, 0xffea00, true)).not.toThrow();
-                expect(recordedCalls.length).toBeGreaterThan(0);
+                expect(recordedCalls).toContain("stroke");
             }
         });
     });

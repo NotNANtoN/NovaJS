@@ -1000,6 +1000,11 @@ export class Comms extends Menu<Entity> {
         finishShow?.();
     }
 
+    override destroy(): void {
+        this.done();
+        super.destroy();
+    }
+
     private async loadLines() {
         const lists = this.gameData.data.StringList;
         if (!lists) return;

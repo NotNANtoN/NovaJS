@@ -194,11 +194,13 @@ describe('ConquestHud scoreboard keybind', () => {
             expect(root.textContent).not.toContain('FED ');
             expect(root.textContent).not.toContain(' AUR');
 
-            // Open F2 Leaderboard modal and verify ranked table renders with zero backdrop-filter
+            // Open F2 Leaderboard modal and verify it mounts on document.body (escaping root's stacking context)
             const toggleBtn = root.querySelector('[data-ffa-leaderboard-toggle]')!;
             toggleBtn.click();
             hud.update(snapshot, 194, 2_700);
-            const board = root.querySelector('[data-conquest-scoreboard]')!;
+            expect(root.querySelector('[data-conquest-scoreboard]')).toBeNull();
+            const board = dom.body.querySelector('[data-conquest-scoreboard]')!;
+            expect(board).toBeDefined();
             expect(board.style.display).toBe('flex');
             expect(board.textContent).toContain('FFA ARENA LEADERBOARD — ROUND #2');
             expect(board.textContent).toContain('Pilot / Bot');

@@ -56,6 +56,7 @@ import {
     persLinkInfo,
 } from '../spaceport/pers_link_offer';
 import { MissionOfferDialog } from '../spaceport/mission_offer_dialog';
+import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
 import {
     handlePilotDialogEvent,
@@ -412,10 +413,12 @@ export const PilotDialogsPlugin: Plugin = {
         }
 
         const shipInfo = new ShipInfo(gameData as GameData, controls);
+        shipInfo.container.zIndex = STAGE_Z.MODALS;
         stage.addChild(shipInfo.container);
         world.resources.set(ShipInfoResource, shipInfo);
 
         const missionLog = new MissionInfo(gameData as GameData, controls);
+        missionLog.container.zIndex = STAGE_Z.MODALS;
         stage.addChild(missionLog.container);
         world.resources.set(MissionLogResource, missionLog);
 
@@ -429,22 +432,27 @@ export const PilotDialogsPlugin: Plugin = {
         }
 
         const comms = new Comms(gameData as GameData, controls);
+        comms.container.zIndex = STAGE_Z.MODALS;
         stage.addChild(comms.container);
         world.resources.set(CommsResource, comms);
 
         const playerChatDialog = new PlayerChatDialog(gameData as GameData, controls);
+        playerChatDialog.container.zIndex = STAGE_Z.MODALS;
         stage.addChild(playerChatDialog.container);
 
         const playerDirectoryDialog = new PlayerDirectoryDialog(gameData as GameData, controls);
+        playerDirectoryDialog.container.zIndex = STAGE_Z.MODALS;
         stage.addChild(playerDirectoryDialog.container);
         world.resources.set(PlayerDirectoryDialogResource, playerDirectoryDialog);
 
         const boardingDialog = new BoardingDialog(gameData as GameData, controls);
+        boardingDialog.container.zIndex = STAGE_Z.MODALS;
         stage.addChild(boardingDialog.container);
         world.resources.set(BoardingDialogResource, boardingDialog);
         world.resources.set(PlayerChatDialogResource, playerChatDialog);
 
         const missionOffer = new MissionOfferDialog(gameData as GameData, controls);
+        missionOffer.container.zIndex = STAGE_Z.MODALS;
         stage.addChild(missionOffer.container);
         world.resources.set(FlightMissionOfferResource, missionOffer);
 
@@ -470,25 +478,25 @@ export const PilotDialogsPlugin: Plugin = {
         world.removeSystem(BoardingSystem);
         world.removeSystem(PlayerDirectorySystem);
         const comms = world.resources.get(CommsResource);
-        comms?.container.parent?.removeChild(comms.container);
+        comms?.destroy();
         world.resources.delete(CommsResource);
         const playerChatDialog = world.resources.get(PlayerChatDialogResource);
-        playerChatDialog?.container.parent?.removeChild(playerChatDialog.container);
+        playerChatDialog?.destroy();
         world.resources.delete(PlayerChatDialogResource);
         const playerDirectoryDialog = world.resources.get(PlayerDirectoryDialogResource);
-        playerDirectoryDialog?.container.parent?.removeChild(playerDirectoryDialog.container);
+        playerDirectoryDialog?.destroy();
         world.resources.delete(PlayerDirectoryDialogResource);
         const boardingDialog = world.resources.get(BoardingDialogResource);
-        boardingDialog?.container.parent?.removeChild(boardingDialog.container);
+        boardingDialog?.destroy();
         world.resources.delete(BoardingDialogResource);
         const missionOffer = world.resources.get(FlightMissionOfferResource);
-        missionOffer?.container.parent?.removeChild(missionOffer.container);
+        missionOffer?.destroy();
         world.resources.delete(FlightMissionOfferResource);
         const shipInfo = world.resources.get(ShipInfoResource);
-        shipInfo?.container.parent?.removeChild(shipInfo.container);
+        shipInfo?.destroy();
         world.resources.delete(ShipInfoResource);
         const missionLog = world.resources.get(MissionLogResource);
-        missionLog?.container.parent?.removeChild(missionLog.container);
+        missionLog?.destroy();
         world.resources.delete(MissionLogResource);
     },
 };

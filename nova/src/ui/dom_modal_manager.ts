@@ -40,12 +40,18 @@ function isInteractiveTarget(target: EventTarget | null): boolean {
         || tag === 'SELECT' || tag === 'TEXTAREA';
 }
 
-export function isTextEntryTarget(target: EventTarget | null): boolean {
-    const el = target as HTMLElement | null;
+export function isTextEntryTarget(target: EventTarget | null | undefined): boolean {
+    const el = target as HTMLElement | null | undefined;
     if (!el) return false;
-    const tag = el.tagName;
-    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
-        || Boolean(el.isContentEditable);
+    const tag = el.tagName?.toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        return true;
+    }
+    if (el.isContentEditable) {
+        return true;
+    }
+    const attr = typeof el.getAttribute === 'function' ? el.getAttribute('contenteditable') : null;
+    return attr === '' || attr === 'true' || attr === 'plaintext-only';
 }
 
 function containsTarget(element: HTMLElement, target: EventTarget | null): boolean {

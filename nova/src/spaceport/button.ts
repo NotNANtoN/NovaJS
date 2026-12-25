@@ -1,7 +1,7 @@
 import * as PIXI from 'pixi.js';
 import { Subject } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
-import { getMasterVolume } from '../display/music';
+import { playSpaceportSound } from './spaceport_sound';
 
 const BUTTON_IDS = new Map([
     ['normal', {
@@ -138,8 +138,10 @@ export class Button {
             stateContainer.addChild(middleSprite);
             if (middleTex === PIXI.Texture.EMPTY) {
                 void this.gameData.textureFromPictAsync(middle).then(texture => {
-                    middleSprite.texture = texture;
-                });
+                    if (!middleSprite.destroyed) {
+                        middleSprite.texture = texture;
+                    }
+                }).catch(() => undefined);
             }
 
             const rightSprite = this.gameData.spriteFromPict(right);
@@ -152,9 +154,7 @@ export class Button {
     }
 
     private playSound(id: string) {
-        void this.gameData.data?.Sound?.get(id).then(sound => {
-            sound.play({ volume: getMasterVolume() });
-        }).catch(() => undefined);
+        playSpaceportSound(this.gameData, id);
     }
 
     set state(state: string) {

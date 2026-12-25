@@ -1,22 +1,19 @@
-import { Entities, GetEntity, GetWorld, UUID } from "nova_ecs/arg_types";
-import { AsyncSystem } from "nova_ecs/async_system";
+import { GetWorld } from "nova_ecs/arg_types";
+import { Entity } from "nova_ecs/entity";
 import { MovementStateComponent } from "nova_ecs/plugins/movement_plugin";
-import { broadcastChat, Comms } from "nova_ecs/plugins/multiplayer_plugin";
+import { broadcastChat } from "nova_ecs/plugins/multiplayer_plugin";
 import { Plugin } from "nova_ecs/plugin";
 import { Resource } from "nova_ecs/resource";
 import { System } from "nova_ecs/system";
-import { World } from "nova_ecs/world";
-import { SingletonComponent } from "nova_ecs/world";
+import { SingletonComponent, World } from "nova_ecs/world";
 import * as PIXI from "pixi.js";
-import { ControlsSubject, EcsControlEvent } from "../nova_plugin/controls_plugin";
+import { EcsControlEvent } from "../nova_plugin/controls_plugin";
 import { ControlStateEvent } from "../nova_plugin/control_state_event";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { PlayerStateComponent } from "../nova_plugin/player_state";
-import { TargetComponent } from "../nova_plugin/target_component";
 import { ScreenSize } from "./screen_size_plugin";
-import { Space } from "./space_resource";
+import { STAGE_Z } from "./stage_layers";
 import { Stage } from "./stage_resource";
-import { attachGraphic, ManagedGraphic } from "./managed_graphic";
 import { OpenPilotDirectoryEvent } from "./wing_hud_plugin";
 
 export interface RadialOption {
@@ -148,9 +145,30 @@ export function gamepadRadialSelection(
     return Math.floor(angle / arc) % numOptions;
 }
 
-export function sendDistressBeacon(world: World, playerEntity?: any) {
-    const mov = playerEntity?.components.get(MovementStateComponent);
-    const state = playerEntity?.components.get(PlayerStateComponent);
+export function findPlayerShip(world: World): { entity: Entity; uuid: string } | undefined {
+    for (const [uuid, entity] of world.entities) {
+        if (entity.components.has(PlayerShipSelector)) {
+            return { entity, uuid };
+        }
+    }
+    return undefined;
+}
+
+function resolvePlayerEntity(world: World, provided?: Entity): Entity | undefined {
+    if (provided && (
+        provided.components.has(PlayerShipSelector)
+        || provided.components.has(MovementStateComponent)
+        || provided.components.has(PlayerStateComponent)
+    )) {
+        return provided;
+    }
+    return findPlayerShip(world)?.entity ?? provided;
+}
+
+export function sendDistressBeacon(world: World, playerEntity?: Entity) {
+    const resolved = resolvePlayerEntity(world, playerEntity);
+    const mov = resolved?.components.get(MovementStateComponent);
+    const state = resolved?.components.get(PlayerStateComponent);
     const name = state?.pilotName || "Captain";
     const system = state?.currentSystem || "nova:130";
     const x = Math.round(mov?.position.x ?? 0);
@@ -167,9 +185,10 @@ export function sendDistressBeacon(world: World, playerEntity?: any) {
     });
 }
 
-export function shareLocation(world: World, playerEntity?: any) {
-    const mov = playerEntity?.components.get(MovementStateComponent);
-    const state = playerEntity?.components.get(PlayerStateComponent);
+export function shareLocation(world: World, playerEntity?: Entity) {
+    const resolved = resolvePlayerEntity(world, playerEntity);
+    const mov = resolved?.components.get(MovementStateComponent);
+    const state = resolved?.components.get(PlayerStateComponent);
     const name = state?.pilotName || "Captain";
     const system = state?.currentSystem || "nova:130";
     const x = Math.round(mov?.position.x ?? 0);
@@ -186,23 +205,6 @@ export function shareLocation(world: World, playerEntity?: any) {
     });
 }
 
-function applyStroke(g: any, width: number, color: number, alpha = 1) {
-    if (typeof g.setStrokeStyle === 'function') {
-        g.setStrokeStyle({ width, color, alpha });
-    } else if (typeof g.lineStyle === 'function') {
-        g.lineStyle(width, color, alpha);
-    }
-}
-
-function fillCurrent(g: any, color: number, alpha = 1) {
-    if (typeof g.fill === 'function') {
-        g.fill({ color, alpha });
-    } else if (typeof g.beginFill === 'function') {
-        g.beginFill(color, alpha);
-        g.endFill();
-    }
-}
-
 export function drawActionIcon(
     g: PIXI.Graphics,
     id: RadialActionId,
@@ -212,7 +214,6 @@ export function drawActionIcon(
     isHovered: boolean,
 ) {
     const strokeWidth = isHovered ? 2 : 1.5;
-    applyStroke(g, strokeWidth, color, 1);
 
     switch (id) {
         case "hail": {
@@ -222,16 +223,18 @@ export function drawActionIcon(
             g.lineTo(cx - 3, cy + 1);
             g.moveTo(cx - 3, cy + 1);
             g.lineTo(cx + 4, cy + 1);
-            applyStroke(g, strokeWidth, color, 0.9);
-            g.arc(cx + 4, cy + 1, 5, -Math.PI * 0.35, Math.PI * 0.35, false);
-            applyStroke(g, strokeWidth, color, 0.5);
-            g.arc(cx + 4, cy + 1, 9, -Math.PI * 0.35, Math.PI * 0.35, false);
+            g.stroke({ width: strokeWidth, color, alpha: 1 });
+            g.arc(cx + 4, cy + 1, 5, -Math.PI * 0.35, Math.PI * 0.35, false)
+                .stroke({ width: strokeWidth, color, alpha: 0.9 });
+            g.arc(cx + 4, cy + 1, 9, -Math.PI * 0.35, Math.PI * 0.35, false)
+                .stroke({ width: strokeWidth, color, alpha: 0.55 });
             break;
         }
         case "board": {
             // Boarding Grapple & Airlock Clamps
-            g.drawCircle(cx, cy, 4);
-            fillCurrent(g, 0x0e0c0c, 0.8);
+            g.circle(cx, cy, 4)
+                .fill({ color: 0x0e0c0c, alpha: 0.8 })
+                .stroke({ width: strokeWidth, color, alpha: 1 });
             // Left grappling jaw
             g.moveTo(cx - 4, cy - 7);
             g.lineTo(cx - 10, cy - 2);
@@ -247,6 +250,7 @@ export function drawActionIcon(
             // Hydraulic hinge links
             g.moveTo(cx - 4, cy - 1);
             g.lineTo(cx + 4, cy - 1);
+            g.stroke({ width: strokeWidth, color, alpha: 1 });
             break;
         }
         case "transfer": {
@@ -258,7 +262,8 @@ export function drawActionIcon(
             g.lineTo(cx + 6, cy + 1);
             g.lineTo(cx + 1, cy + 1);
             g.closePath();
-            fillCurrent(g, color, isHovered ? 0.35 : 0.15);
+            g.fill({ color, alpha: isHovered ? 0.35 : 0.15 })
+                .stroke({ width: strokeWidth, color, alpha: 1 });
             break;
         }
         case "sos": {
@@ -270,13 +275,13 @@ export function drawActionIcon(
             g.closePath();
             g.moveTo(cx, cy - 5);
             g.lineTo(cx, cy + 1);
-            g.drawCircle(cx, cy + 4.5, 1.2);
-            fillCurrent(g, color, 1);
+            g.stroke({ width: strokeWidth, color, alpha: 1 });
+            g.circle(cx, cy + 4.5, 1.3).fill({ color, alpha: 1 });
             break;
         }
         case "coords": {
             // Navigational Waypoint & Crosshair Reticle
-            g.drawCircle(cx, cy, 7);
+            g.circle(cx, cy, 7);
             g.moveTo(cx, cy - 10);
             g.lineTo(cx, cy - 4);
             g.moveTo(cx, cy + 4);
@@ -285,17 +290,18 @@ export function drawActionIcon(
             g.lineTo(cx - 4, cy);
             g.moveTo(cx + 4, cy);
             g.lineTo(cx + 10, cy);
+            g.stroke({ width: strokeWidth, color, alpha: 1 });
             g.moveTo(cx, cy - 2);
             g.lineTo(cx + 2, cy);
             g.lineTo(cx, cy + 2);
             g.lineTo(cx - 2, cy);
             g.closePath();
-            fillCurrent(g, color, 0.9);
+            g.fill({ color, alpha: 0.9 }).stroke({ width: 1, color, alpha: 1 });
             break;
         }
         case "jettison": {
             // Cargo Canister Pod with Ejection Thrust
-            (g.rect ? g.rect(cx - 7, cy - 8, 14, 10) : (g as any).drawRect(cx - 7, cy - 8, 14, 10));
+            g.rect(cx - 7, cy - 8, 14, 10);
             g.moveTo(cx - 7, cy - 4);
             g.lineTo(cx + 7, cy - 4);
             g.moveTo(cx - 4, cy + 4);
@@ -304,23 +310,25 @@ export function drawActionIcon(
             g.moveTo(cx - 4, cy + 7);
             g.lineTo(cx, cy + 11);
             g.lineTo(cx + 4, cy + 7);
+            g.stroke({ width: strokeWidth, color, alpha: 1 });
             break;
         }
         case "map": {
             // Galaxy Hyperlane Map & Constellation Nodes
-            applyStroke(g, 1, color, 0.6);
             g.moveTo(cx - 7, cy + 6);
             g.lineTo(cx - 5, cy - 5);
             g.lineTo(cx + 4, cy - 7);
             g.lineTo(cx + 8, cy + 4);
             g.lineTo(cx - 7, cy + 6);
-            applyStroke(g, strokeWidth, color, 1);
-            g.drawCircle(cx - 7, cy + 6, 2);
-            g.drawCircle(cx - 5, cy - 5, 2);
-            g.drawCircle(cx + 8, cy + 4, 2);
-            fillCurrent(g, 0x0e0c0c, 1);
-            g.drawCircle(cx + 4, cy - 7, 3);
-            fillCurrent(g, color, 1);
+            g.stroke({ width: 1, color, alpha: 0.65 });
+            g.circle(cx - 7, cy + 6, 2);
+            g.circle(cx - 5, cy - 5, 2);
+            g.circle(cx + 8, cy + 4, 2);
+            g.fill({ color: 0x0e0c0c, alpha: 1 })
+                .stroke({ width: strokeWidth, color, alpha: 1 });
+            g.circle(cx + 4, cy - 7, 3)
+                .fill({ color, alpha: 1 })
+                .stroke({ width: strokeWidth, color, alpha: 1 });
             break;
         }
         case "directory": {
@@ -343,10 +351,11 @@ export function drawActionIcon(
             g.lineTo(cx + 10, cy - 3);
             g.moveTo(cx + 4, cy + 2);
             g.lineTo(cx + 9, cy + 1);
+            g.stroke({ width: strokeWidth, color, alpha: 1 });
             break;
         }
         default: {
-            g.drawCircle(cx, cy, 6);
+            g.circle(cx, cy, 6).stroke({ width: strokeWidth, color, alpha: 1 });
             break;
         }
     }
@@ -388,7 +397,7 @@ export class RadialMenu {
 
     constructor() {
         this.container.label = "RadialMenuContainer";
-        this.container.zIndex = 999;
+        this.container.zIndex = STAGE_Z.RADIAL_MENU;
         this.container.visible = false;
 
         this.container.addChild(this.bg);
@@ -633,24 +642,26 @@ export const RadialMenuSystem = new System({
         EcsControlEvent,
         RadialMenuResource,
         ScreenSize,
-        GetEntity,
-        UUID,
         GetWorld,
         SingletonComponent,
     ] as const,
-    step(controlEvents, menu, screenSize, entity, uuid, world) {
+    step(controlEvents, menu, screenSize, world) {
         const hasRadial = controlEvents.some(e => e.action === "radialMenu" && e.state === "start");
         if (hasRadial) {
             if (menu.container.visible) {
                 menu.hide();
             } else {
                 menu.show(screenSize.x / 2, screenSize.y / 2);
-                menu.onAction = (opt) => opt.action(world, entity, uuid);
+                menu.onAction = (opt) => {
+                    const ship = findPlayerShip(world);
+                    opt.action(world, ship?.entity, ship?.uuid ?? '');
+                };
             }
         }
         const hasSos = controlEvents.some(e => e.action === "sos" && e.state === "start");
         if (hasSos) {
-            sendDistressBeacon(world, entity);
+            const ship = findPlayerShip(world);
+            sendDistressBeacon(world, ship?.entity);
         }
     },
 });

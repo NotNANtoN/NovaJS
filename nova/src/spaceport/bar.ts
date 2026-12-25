@@ -280,8 +280,15 @@ export class Bar extends MissionBoard {
         super.done();
     }
 
-    destroy(): void {
+    closeSession(): void {
         this.cleanupBarSession();
+    }
+
+    override destroy(): void {
+        this.cleanupBarSession();
+        this.gambleDialog.destroy();
+        this.hireDialog.destroy();
+        super.destroy();
     }
 
     private cleanupBarSession(): void {
@@ -536,56 +543,66 @@ export class Bar extends MissionBoard {
         const playerState = this.input?.components?.get(PlayerStateComponent);
         if (!playerState) return;
         this.setChatActive(false);
-
-        await this.gambleDialog.show({
-            credits: playerState.credits ?? 0,
-            lastWager: 0,
-            lastResult: 'Place your bet against the cantina dealer.',
-            totalWon: 0,
-            onCreditsChange: (newCredits) => {
-                playerState.credits = newCredits;
-                this.onUpdateShip?.(this.input);
-            },
-        });
-        this.onUpdateShip?.(this.input);
-        this.showHub();
+        this.controls.unbind();
+        try {
+            await this.gambleDialog.show({
+                credits: playerState.credits ?? 0,
+                lastWager: 0,
+                lastResult: 'Place your bet against the cantina dealer.',
+                totalWon: 0,
+                onCreditsChange: (newCredits) => {
+                    playerState.credits = newCredits;
+                    this.onUpdateShip?.(this.input);
+                },
+            });
+        } finally {
+            this.onUpdateShip?.(this.input);
+            if (this.barOpen && !this.container.destroyed) {
+                this.showHub();
+            }
+        }
     }
 
     private async openHireEscort() {
         const playerState = this.input?.components?.get(PlayerStateComponent);
         if (!playerState) return;
         this.setChatActive(false);
-
-        const candidates = await resolveBarEscortCandidates(
-            this.gameData,
-            this.currentPlanetId,
-            playerState,
-        );
-
-        await this.hireDialog.show({
-            credits: playerState.credits ?? 0,
-            roster: playerState.escorts ?? [],
-            candidates,
-            selectedCandidateIndex: 0,
-            onHire: (candidate) => {
-                if (!playerState.escorts) {
-                    playerState.escorts = [];
-                }
-                if (playerState.escorts.length >= MAXIMUM_ESCORTS) {
-                    return false;
-                }
-                playerState.credits = Math.max(0, (playerState.credits ?? 0) - candidate.terms.hirePrice);
-                playerState.escorts.push({
-                    id: `${candidate.id}:${Date.now()}`,
-                    shipId: candidate.id,
-                    dailyPay: candidate.terms.dailyPay,
-                });
-                this.onUpdateShip?.(this.input);
-                return true;
-            },
-        });
-        this.onUpdateShip?.(this.input);
-        this.showHub();
+        this.controls.unbind();
+        try {
+            const candidates = await resolveBarEscortCandidates(
+                this.gameData,
+                this.currentPlanetId,
+                playerState,
+            );
+            if (!this.barOpen || this.container.destroyed) return;
+            await this.hireDialog.show({
+                credits: playerState.credits ?? 0,
+                roster: playerState.escorts ?? [],
+                candidates,
+                selectedCandidateIndex: 0,
+                onHire: (candidate) => {
+                    if (!playerState.escorts) {
+                        playerState.escorts = [];
+                    }
+                    if (playerState.escorts.length >= MAXIMUM_ESCORTS) {
+                        return false;
+                    }
+                    playerState.credits = Math.max(0, (playerState.credits ?? 0) - candidate.terms.hirePrice);
+                    playerState.escorts.push({
+                        id: `${candidate.id}:${Date.now()}`,
+                        shipId: candidate.id,
+                        dailyPay: candidate.terms.dailyPay,
+                    });
+                    this.onUpdateShip?.(this.input);
+                    return true;
+                },
+            });
+        } finally {
+            this.onUpdateShip?.(this.input);
+            if (this.barOpen && !this.container.destroyed) {
+                this.showHub();
+            }
+        }
     }
 
     private renderFlavor() {

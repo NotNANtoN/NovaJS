@@ -16,43 +16,44 @@ import {
 } from '../nova_plugin/player_state';
 import { normalizeRealmMode, RealmGameMode } from '../nova_plugin/realm';
 import { deriveWingId } from '../nova_plugin/wing';
+import { CLASSIC_HUD_FONT, CLASSIC_HUD_HEX, CLASSIC_HUD_MONO_FONT } from '../display/classic_hud_theme';
 import { ClassicDialog } from './classic_dialog';
 
 const DIRECTORY_TITLE_FONT = {
     fontFamily: 'Geneva, Chicago, Arial, sans-serif',
     fontSize: 14,
     fontWeight: 'bold',
-    fill: 0xffd588,
+    fill: CLASSIC_HUD_HEX.accentGold,
     align: 'center',
 } as const;
 
 const SECTION_HEADER_FONT = {
-    fontFamily: 'Geneva, Arial, sans-serif',
+    fontFamily: CLASSIC_HUD_FONT,
     fontSize: 11,
     fontWeight: 'bold',
-    fill: 0x44ddff,
+    fill: CLASSIC_HUD_HEX.accentSilver,
     align: 'left',
 } as const;
 
 const ENTRY_FONT = {
-    fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+    fontFamily: CLASSIC_HUD_MONO_FONT,
     fontSize: 10,
-    fill: 0xe0e0e0,
+    fill: CLASSIC_HUD_HEX.textSecondary,
     align: 'left',
 } as const;
 
 const SELECTED_ENTRY_FONT = {
-    fontFamily: 'Geneva, Monaco, Arial, sans-serif',
+    fontFamily: CLASSIC_HUD_MONO_FONT,
     fontSize: 10,
     fontWeight: 'bold',
-    fill: 0xffffff,
+    fill: CLASSIC_HUD_HEX.textPrimary,
     align: 'left',
 } as const;
 
 const STATUS_FONT = {
-    fontFamily: 'Geneva, Arial, sans-serif',
+    fontFamily: CLASSIC_HUD_FONT,
     fontSize: 10,
-    fill: 0xffe088,
+    fill: CLASSIC_HUD_HEX.accentGold,
     align: 'left',
 } as const;
 
@@ -239,6 +240,7 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
                     label: 'Wing Invite',
                     width: 82,
                     position: { x: -200, y: 155 },
+                    keepOpen: true,
                     action: async () => {
                         this.sendWingInvite();
                         return undefined;
@@ -269,6 +271,7 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
                     label: 'Refresh',
                     width: 60,
                     position: { x: 30, y: 155 },
+                    keepOpen: true,
                     action: async () => {
                         await this.refresh();
                         return undefined;
@@ -402,12 +405,14 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
             rowContainer.cursor = 'pointer';
 
             const bg = new PIXI.Graphics();
-            bg.roundRect(0, 0, 410, ROW_HEIGHT - 2, 3).fill({
-                color: isSelected ? 0x1b4c6b : (row.entry.isOnline ? 0x10202a : 0x141418),
-                alpha: isSelected ? 0.92 : 0.65,
+            bg.roundRect(0, 0, 410, ROW_HEIGHT - 2, 2).fill({
+                color: isSelected
+                    ? CLASSIC_HUD_HEX.bgRowSelected
+                    : (row.entry.isOnline ? CLASSIC_HUD_HEX.bgRow : CLASSIC_HUD_HEX.bg),
+                alpha: isSelected ? 0.94 : 0.78,
             });
             if (isSelected) {
-                bg.stroke({ width: 1, color: 0x44ddff, alpha: 0.95 });
+                bg.stroke({ width: 1, color: CLASSIC_HUD_HEX.borderBright, alpha: 0.95 });
             }
             const label = new PIXI.Text({
                 text: formatPilotDirectoryRow(row, isSelected, myWingId, this.context.myPilotId),
@@ -415,7 +420,7 @@ export class PlayerDirectoryDialog extends ClassicDialog<string | undefined> {
                     ? SELECTED_ENTRY_FONT
                     : {
                         ...ENTRY_FONT,
-                        fill: row.entry.isOnline ? 0xdff6ff : 0xa8aeb8,
+                        fill: row.entry.isOnline ? CLASSIC_HUD_HEX.textPrimary : CLASSIC_HUD_HEX.textMuted,
                     },
             });
             label.position.set(6, 3);

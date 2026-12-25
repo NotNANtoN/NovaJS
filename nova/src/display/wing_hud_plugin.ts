@@ -27,6 +27,9 @@ import { TargetComponent } from '../nova_plugin/target_component';
 import { areWingmates } from '../nova_plugin/wing';
 import { pilotDirectoryUrl } from '../spaceport/player_directory_dialog';
 import { shortestRoutes } from '../spaceport/route_planning';
+import { CLASSIC_HUD_CSS } from './classic_hud_theme';
+import { isSpaceportOpen } from './spaceport_plugin';
+import { MegaSystemMapResource, StarmapResource } from './starmap_plugin';
 
 /** Emitted to open the Galaxy Pilot Directory & Transponders dialog in flight. */
 export const OpenPilotDirectoryEvent = new EcsEvent<void>('OpenPilotDirectoryEvent');
@@ -274,8 +277,8 @@ function createWingHudController(): WingHudController | undefined {
         top: 14px;
         left: 14px;
         z-index: 420;
-        font-family: Geneva, Arial, sans-serif;
-        color: #e6f4ff;
+        font-family: ${CLASSIC_HUD_CSS.fontFamily};
+        color: ${CLASSIC_HUD_CSS.textPrimary};
         user-select: none;
         pointer-events: auto;
     `;
@@ -433,12 +436,12 @@ function makeHudChipButton(label: string, onClick: () => void, accent = false): 
     btn.type = 'button';
     btn.textContent = label;
     btn.style.cssText = `
-        border: 1px solid ${accent ? 'rgba(56, 217, 255, 0.7)' : 'rgba(130, 175, 205, 0.45)'};
-        background: ${accent ? 'rgba(14, 72, 102, 0.82)' : 'rgba(12, 22, 34, 0.78)'};
-        color: ${accent ? '#d8f8ff' : '#c6d8e8'};
-        border-radius: 3px;
+        border: 1px solid ${accent ? CLASSIC_HUD_CSS.borderActive : CLASSIC_HUD_CSS.border};
+        background: ${accent ? CLASSIC_HUD_CSS.bgButtonActive : CLASSIC_HUD_CSS.bgButton};
+        color: ${accent ? CLASSIC_HUD_CSS.accentGold : CLASSIC_HUD_CSS.accentSilver};
+        border-radius: 2px;
         padding: 2px 7px;
-        font: 10px Geneva, Arial, sans-serif;
+        font: 10px ${CLASSIC_HUD_CSS.fontFamily};
         letter-spacing: 0.04em;
         cursor: pointer;
     `;
@@ -469,9 +472,9 @@ function renderWingHud(
             align-items: center;
             gap: 6px;
             padding: 4px 8px;
-            background: rgba(8, 16, 26, 0.86);
-            border: 1px solid rgba(68, 180, 230, 0.35);
-            border-radius: 4px;
+            background: ${CLASSIC_HUD_CSS.bgTranslucent};
+            border: 1px solid ${CLASSIC_HUD_CSS.border};
+            border-radius: 2px;
             font-size: 11px;
         `;
         const rosterBtn = makeHudChipButton('PILOTS / WING', actions.onOpenRoster, true);
@@ -484,11 +487,11 @@ function renderWingHud(
     panel.style.cssText = `
         min-width: 224px;
         max-width: 270px;
-        background: rgba(7, 16, 28, 0.90);
-        border: 1px solid rgba(56, 217, 255, 0.45);
-        border-radius: 5px;
+        background: ${CLASSIC_HUD_CSS.bgPanel};
+        border: 1px solid ${CLASSIC_HUD_CSS.border};
+        border-radius: 2px;
         padding: 7px 9px;
-        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
     `;
 
     const header = document.createElement('div');
@@ -501,7 +504,7 @@ function renderWingHud(
     `;
     const title = document.createElement('span');
     title.textContent = `WING (${summary.members.length + 1})`;
-    title.style.cssText = 'font-size: 11px; font-weight: bold; color: #5ce1ff; letter-spacing: 0.06em;';
+    title.style.cssText = `font-size: 11px; font-weight: bold; color: ${CLASSIC_HUD_CSS.accentGold}; letter-spacing: 0.06em;`;
 
     const controls = document.createElement('div');
     controls.style.cssText = 'display: flex; gap: 4px;';
@@ -525,7 +528,7 @@ function renderWingHud(
     if (summary.members.length === 0) {
         const empty = document.createElement('div');
         empty.textContent = 'Awaiting wingmates… Open Roster to invite pilots.';
-        empty.style.cssText = 'font-size: 10px; color: #9db6c8; padding: 2px 0;';
+        empty.style.cssText = `font-size: 10px; color: ${CLASSIC_HUD_CSS.textSecondary}; padding: 2px 0;`;
         panel.appendChild(empty);
         root.appendChild(panel);
         return;
@@ -536,16 +539,16 @@ function renderWingHud(
         row.style.cssText = `
             padding: 5px 6px;
             margin-top: 4px;
-            background: rgba(14, 30, 46, 0.72);
-            border: 1px solid ${member.inSystem ? 'rgba(68, 221, 255, 0.35)' : 'rgba(120, 140, 160, 0.25)'};
-            border-radius: 3px;
+            background: ${CLASSIC_HUD_CSS.bgRow};
+            border: 1px solid ${member.inSystem ? CLASSIC_HUD_CSS.border : CLASSIC_HUD_CSS.borderSubtle};
+            border-radius: 2px;
         `;
 
         const top = document.createElement('div');
         top.style.cssText = 'display: flex; justify-content: space-between; align-items: center; gap: 6px;';
         const name = document.createElement('span');
         name.textContent = `${member.isLeader ? '[LDR] ' : ''}${member.pilotName}`;
-        name.style.cssText = `font-size: 11px; font-weight: bold; color: ${member.inSystem ? '#ffffff' : '#b7c7d6'};`;
+        name.style.cssText = `font-size: 11px; font-weight: bold; color: ${member.inSystem ? CLASSIC_HUD_CSS.textPrimary : CLASSIC_HUD_CSS.textSecondary};`;
 
         const btn = member.inSystem && member.entityUuid
             ? makeHudChipButton('TGT', () => actions.onTargetWingmate(member.entityUuid!), true)
@@ -554,7 +557,7 @@ function renderWingHud(
 
         const sub = document.createElement('div');
         sub.textContent = `${member.shipName} · ${member.inSystem ? 'In System' : member.systemName}`;
-        sub.style.cssText = `font-size: 10px; color: ${member.inSystem ? '#7ce8ff' : '#96a9ba'}; margin-top: 2px;`;
+        sub.style.cssText = `font-size: 10px; color: ${member.inSystem ? CLASSIC_HUD_CSS.accentSilver : CLASSIC_HUD_CSS.textMuted}; margin-top: 2px;`;
         row.append(top, sub);
 
         if (member.inSystem && (member.shieldRatio !== undefined || member.armorRatio !== undefined)) {
@@ -563,14 +566,14 @@ function renderWingHud(
 
             const makeBar = (ratio: number | undefined, color: string) => {
                 const track = document.createElement('div');
-                track.style.cssText = 'height: 4px; background: rgba(0,0,0,0.65); border-radius: 2px; overflow: hidden;';
+                track.style.cssText = `height: 4px; background: ${CLASSIC_HUD_CSS.barTrack}; border-radius: 1px; overflow: hidden;`;
                 const fill = document.createElement('div');
                 fill.style.cssText = `height: 100%; width: ${percentWidth(ratio)}; background: ${color};`;
                 track.appendChild(fill);
                 return track;
             };
             bars.append(
-                makeBar(member.shieldRatio, '#22d3ee'),
+                makeBar(member.shieldRatio, CLASSIC_HUD_CSS.shieldBar),
                 makeBar(member.armorRatio, armorBarColor(member.armorRatio)),
             );
             row.appendChild(bars);
@@ -607,6 +610,27 @@ const WingHudSyncSystem = new System({
     },
 });
 
+const WingHudVisibilitySystem = new System({
+    name: 'WingHudVisibilitySystem',
+    args: [
+        SingletonComponent,
+        GetWorld,
+        Optional(WingHudControllerResource),
+        Optional(StarmapResource),
+        Optional(MegaSystemMapResource),
+    ] as const,
+    step(_singleton, world, controller, starmap, megaMap) {
+        if (!controller) return;
+        const hidden = isSpaceportOpen(world)
+            || Boolean(starmap?.container.visible)
+            || Boolean(megaMap?.visible);
+        const desired = hidden ? 'none' : '';
+        if (controller.root.style.display !== desired) {
+            controller.root.style.display = desired;
+        }
+    },
+});
+
 export const WingHudPlugin: Plugin = {
     name: 'WingHudPlugin',
     build(world) {
@@ -614,9 +638,11 @@ export const WingHudPlugin: Plugin = {
         if (controller) {
             world.resources.set(WingHudControllerResource, controller);
         }
+        world.addSystem(WingHudVisibilitySystem);
         world.addSystem(WingHudSyncSystem);
     },
     remove(world) {
+        world.removeSystem(WingHudVisibilitySystem);
         world.removeSystem(WingHudSyncSystem);
         const controller = world.resources.get(WingHudControllerResource);
         controller?.cleanup();

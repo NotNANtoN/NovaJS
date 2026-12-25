@@ -16,7 +16,6 @@ import { Plugin } from 'nova_ecs/plugin';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { CommunicatorResource, MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
-import { Provide } from 'nova_ecs/provide';
 import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
@@ -66,6 +65,7 @@ import { PlanetDataComponent } from '../nova_plugin/planet_plugin';
 import { Spaceport } from '../spaceport/spaceport';
 import { ResizeEvent, ScreenSize } from './screen_size_plugin';
 import { persistDeparture } from './spaceport_departure';
+import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
 import { StatusBarResource } from './status_bar';
 import { combatShopTransaction } from '../nova_plugin/combat_resources';
@@ -73,6 +73,7 @@ import { combatShopTransaction } from '../nova_plugin/combat_resources';
 
 export const SpaceportComponent = new Component<Spaceport>("Spaceport");
 const TrackedSpaceportsResource = new Resource<Set<Spaceport>>("TrackedSpaceports");
+const TrackedRecoveryDialogsResource = new Resource<Set<HTMLElement>>("TrackedRecoveryDialogs");
 
 export function isSpaceportOpen(world: World): boolean {
     const tracked = world.resources.get(TrackedSpaceportsResource);
@@ -80,30 +81,35 @@ export function isSpaceportOpen(world: World): boolean {
         return false;
     }
     for (const spaceport of tracked) {
-        if (spaceport.container.visible) {
+        if (!spaceport.container.destroyed && spaceport.container.visible) {
             return true;
         }
     }
     return false;
 }
 
-const SpaceportProvider = Provide({
+const SpaceportProvider = new System({
     name: "SpaceportProvider",
-    provided: SpaceportComponent,
     args: [
+        GetEntity,
+        PlanetComponent,
+        Optional(SpaceportComponent),
         GameDataResource,
         ControlsSubject,
         Stage,
-        PlanetComponent,
         Optional(TrackedSpaceportsResource),
     ] as const,
-    factory(gameData, controls, stage, planet, tracked) {
+    step(entity, planet, existing, gameData, controls, stage, tracked) {
+        if (existing || planet.canLand === false) {
+            return;
+        }
         const spaceport = new Spaceport(
             gameData as GameData, planet, controls);
+        spaceport.container.zIndex = STAGE_Z.MODALS;
         stage.addChild(spaceport.container);
         tracked?.add(spaceport);
-        return spaceport;
-    }
+        entity.components.set(SpaceportComponent, spaceport);
+    },
 });
 
 const SpaceportCleanupSystem = new System({
@@ -236,7 +242,14 @@ export const LandSystem = new System({
         }
         spaceport.container.position.x = x / 2;
         spaceport.container.position.y = y / 2;
+        const recoveryDialogs = world.resources.get(TrackedRecoveryDialogsResource);
         let recoveryDialog: HTMLElement | undefined;
+        const clearRecoveryDialog = () => {
+            if (!recoveryDialog) return;
+            recoveryDialog.remove();
+            recoveryDialogs?.delete(recoveryDialog);
+            recoveryDialog = undefined;
+        };
         let didLand = false;
 
         void runLandingSession({
@@ -283,7 +296,7 @@ export const LandSystem = new System({
                 return playerShip;
             },
             restore: newShip => {
-                recoveryDialog?.remove();
+                clearRecoveryDialog();
                 if (communicator?.uuid) newShip.components.set(MultiplayerData, { owner: communicator.uuid });
                 if (!newShip.components.has(FireSyncLocalStateComponent)) {
                     newShip.components.set(FireSyncLocalStateComponent, preservedFireSync);
@@ -333,8 +346,9 @@ export const LandSystem = new System({
             },
             abort: () => spaceport.cancelLandingPresentation(),
             failed: (error, retry) => {
-                recoveryDialog?.remove();
+                clearRecoveryDialog();
                 recoveryDialog = landingRecoveryDialog(error, retry);
+                recoveryDialogs?.add(recoveryDialog);
             },
         });
     }
@@ -354,12 +368,20 @@ export const SpaceportPlugin: Plugin = {
     name: 'SpaceportPlugin',
     build(world) {
         world.resources.set(TrackedSpaceportsResource, new Set());
+        world.resources.set(TrackedRecoveryDialogsResource, new Set());
         world.addSystem(SpaceportProvider);
         world.addSystem(SpaceportCleanupSystem);
         world.addSystem(LandSystem);
         world.addSystem(SpaceportResizeSystem);
     },
     remove(world) {
+        const recoveryDialogs = world.resources.get(TrackedRecoveryDialogsResource);
+        if (recoveryDialogs) {
+            for (const dialog of recoveryDialogs) {
+                dialog.remove();
+            }
+            recoveryDialogs.clear();
+        }
         const tracked = world.resources.get(TrackedSpaceportsResource);
         if (tracked) {
             for (const spaceport of tracked) {
@@ -372,5 +394,6 @@ export const SpaceportPlugin: Plugin = {
         world.removeSystem(LandSystem);
         world.removeSystem(SpaceportResizeSystem);
         world.resources.delete(TrackedSpaceportsResource);
+        world.resources.delete(TrackedRecoveryDialogsResource);
     }
 }

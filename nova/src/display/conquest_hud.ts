@@ -1,4 +1,4 @@
-import { Entities } from 'nova_ecs/arg_types';
+import { Entities, GetWorld } from 'nova_ecs/arg_types';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
@@ -37,24 +37,16 @@ import {
 } from '../nova_plugin/player_state';
 import { ShipComponent } from '../nova_plugin/ship_plugin';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
-import { domModalManager } from '../ui/dom_modal_manager';
+import { domModalManager, isTextEntryTarget } from '../ui/dom_modal_manager';
+import { CLASSIC_HUD_CSS } from './classic_hud_theme';
+import { isSpaceportOpen } from './spaceport_plugin';
+import { MegaSystemMapResource, StarmapResource } from './starmap_plugin';
 import { StatusBarResource } from './status_bar';
 
 export const CONQUEST_SCOREBOARD_KEY = 'F2';
 
 export function isEditableElement(element: Element | null): boolean {
-    if (!element) {
-        return false;
-    }
-    const tagName = element.tagName?.toUpperCase();
-    if (tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT') {
-        return true;
-    }
-    if ((element as HTMLElement).isContentEditable) {
-        return true;
-    }
-    const attr = element.getAttribute?.('contenteditable');
-    return attr === '' || attr === 'true' || attr === 'plaintext-only';
+    return isTextEntryTarget(element);
 }
 
 export function shouldToggleConquestScoreboard(
@@ -162,8 +154,8 @@ function createAiModelBadge(entry: ConquestPilotStat): HTMLSpanElement | undefin
     badge.dataset.aiBadge = entry.aiModel;
     badge.textContent = isV4 ? 'RL-v4' : 'RL-v3';
     badge.style.cssText = isV4
-        ? 'display:inline-block;margin-left:4px;padding:0 4px;border-radius:3px;font-size:8px;font-weight:800;letter-spacing:0.03em;color:#083344;background:#22d3ee;vertical-align:middle;'
-        : 'display:inline-block;margin-left:4px;padding:0 4px;border-radius:3px;font-size:8px;font-weight:800;letter-spacing:0.03em;color:#451a03;background:#fbbf24;vertical-align:middle;';
+        ? `display:inline-block;margin-left:4px;padding:0 4px;border-radius:2px;font-size:8px;font-weight:700;letter-spacing:0.03em;color:${CLASSIC_HUD_CSS.accentSilver};background:${CLASSIC_HUD_CSS.bgButtonActive};border:1px solid ${CLASSIC_HUD_CSS.border};vertical-align:middle;`
+        : `display:inline-block;margin-left:4px;padding:0 4px;border-radius:2px;font-size:8px;font-weight:700;letter-spacing:0.03em;color:${CLASSIC_HUD_CSS.accentGold};background:${CLASSIC_HUD_CSS.bgButton};border:1px solid ${CLASSIC_HUD_CSS.border};vertical-align:middle;`;
     return badge;
 }
 
@@ -426,13 +418,17 @@ export class ConquestHudController {
             position: fixed; top: 106px; left: 50%; transform: translateX(-50%);
             display: none; flex-direction: column; gap: 10px;
             width: 560px; max-width: 90vw; padding: 12px 14px; border-radius: 2px;
-            background: rgba(8, 8, 10, 0.94);
-            border: 1px solid #525864;
+            background: ${CLASSIC_HUD_CSS.bgPanel};
+            border: 1px solid ${CLASSIC_HUD_CSS.border};
+            font-family: ${CLASSIC_HUD_CSS.fontFamily};
+            color: ${CLASSIC_HUD_CSS.textPrimary};
+            user-select: none;
             pointer-events: auto;
         `;
 
-        root.append(warBar, pilotStrip, captureBar, alertBanner, victoryOverlay, scoreboard);
+        root.append(warBar, pilotStrip, captureBar, alertBanner, victoryOverlay);
         document.body.appendChild(root);
+        document.body.appendChild(scoreboard);
 
         this.root = root;
         this.warBarEl = warBar;
@@ -934,6 +930,8 @@ export class ConquestHudController {
             this.pointerResetHandler = undefined;
         }
         this.pointerPressedInside = false;
+        this.scoreboardEl?.remove();
+        this.scoreboardEl = undefined;
         this.root?.remove();
         this.root = undefined;
     }
@@ -947,6 +945,7 @@ const ConquestHudUpdateSystem = new System({
     name: 'ConquestHudUpdate',
     args: [
         SingletonComponent,
+        GetWorld,
         ConquestHudResource,
         Entities,
         TimeResource,
@@ -954,8 +953,15 @@ const ConquestHudUpdateSystem = new System({
         Optional(StatusBarResource),
         Optional(GameDataResource),
         Optional(LocalPilotIdResource),
+        Optional(StarmapResource),
+        Optional(MegaSystemMapResource),
     ] as const,
-    step(_singleton, hud, entities, time, systemId, statusBar, gameData, localPilotId) {
+    step(_singleton, world, hud, entities, time, systemId, statusBar, gameData, localPilotId, starmap, megaMap) {
+        if (isSpaceportOpen(world) || starmap?.container.visible || megaMap?.visible) {
+            hud.hide();
+            lastConquestHudScanAt.delete(hud);
+            return;
+        }
         const lastScan = lastConquestHudScanAt.get(hud) ?? -Infinity;
         if (time.time - lastScan >= 0 && time.time - lastScan < 100) {
             return;

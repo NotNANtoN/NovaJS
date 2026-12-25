@@ -2,7 +2,6 @@ import { PlanetData } from 'novadatainterface/PlanetData';
 import * as PIXI from 'pixi.js';
 import { Observable, Subscription } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
-import { getMasterVolume } from '../display/music';
 import { combatShopTransaction } from '../nova_plugin/combat_resources';
 import { Bits64 } from '../nova_plugin/contribute';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
@@ -12,6 +11,7 @@ import { formatShopItemDescription } from './availability';
 import { ItemGrid, ItemTile } from './item_grid';
 import { Menu } from './menu';
 import { contributeForPlayer } from './player_contribute_context';
+import { playSpaceportSound } from './spaceport_sound';
 
 export interface ShopGridItem {
     name: string;
@@ -64,7 +64,15 @@ export abstract class ShopMenuBase<
 
     protected override async build() {
         await super.build();
-        this.mountGrid(await this.makeItemsGrid());
+        if (this.container.destroyed) {
+            return;
+        }
+        const grid = await this.makeItemsGrid();
+        if (this.container.destroyed) {
+            grid.destroy();
+            return;
+        }
+        this.mountGrid(grid);
     }
 
     setPlayerState(playerState: PlayerState | undefined) {
@@ -90,9 +98,15 @@ export abstract class ShopMenuBase<
     }
 
     protected mountGrid(itemGrid: ItemGrid<TItem>): void {
+        if (this.container.destroyed) {
+            itemGrid.destroy();
+            return;
+        }
         this.activeTileSub?.unsubscribe();
+        this.pictContainer.removeChildren();
         if (this.itemGrid) {
             this.container.removeChild(this.itemGrid.container);
+            this.itemGrid.destroy();
         }
         this.itemGrid = itemGrid;
         this.container.addChild(itemGrid.container);
@@ -116,11 +130,13 @@ export abstract class ShopMenuBase<
         // Sequencing prevents stale async builds from overwriting newer state.
         const seq = ++this.refreshSeq;
         await this.buildPromise;
-        if (!this.itemGrid || !this.planetData || seq !== this.refreshSeq) {
+        if (!this.itemGrid || !this.planetData || seq !== this.refreshSeq || this.container.destroyed) {
+            prebuilt?.destroy();
             return;
         }
         const itemGrid = prebuilt ?? await this.makeItemsGrid();
-        if (seq !== this.refreshSeq) {
+        if (seq !== this.refreshSeq || this.container.destroyed) {
+            itemGrid.destroy();
             return;
         }
         this.mountGrid(itemGrid);
@@ -128,8 +144,8 @@ export abstract class ShopMenuBase<
     }
 
     protected setTilePicture(tile: ItemTile<TItem> | undefined): void {
-        this.pictContainer.children.length = 0;
-        if (tile?.largePict) {
+        this.pictContainer.removeChildren();
+        if (tile?.largePict && !tile.largePict.destroyed) {
             this.pictContainer.addChild(tile.largePict);
         }
     }
@@ -145,9 +161,7 @@ export abstract class ShopMenuBase<
     }
 
     protected playUiSound(id: string): void {
-        void this.gameData.data.Sound?.get(id).then(sound => {
-            sound.play({ volume: getMasterVolume() });
-        }).catch(() => {});
+        playSpaceportSound(this.gameData, id);
     }
 
     protected async withCombatLock<R>(action: () => Promise<R>): Promise<R> {
@@ -193,5 +207,15 @@ export abstract class ShopMenuBase<
         if (!this.combatBusy) {
             super.done();
         }
+    }
+
+    override destroy(): void {
+        this.refreshSeq++;
+        this.activeTileSub?.unsubscribe();
+        this.activeTileSub = undefined;
+        this.pictContainer.removeChildren();
+        this.itemGrid?.destroy();
+        this.itemGrid = undefined;
+        super.destroy();
     }
 }

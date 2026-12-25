@@ -12,6 +12,7 @@ import {
 } from "nova_ecs/plugins/movement_plugin";
 import { Provide } from "nova_ecs/provide";
 import { ProvideAsync } from "nova_ecs/provide_async";
+import { Resource } from "nova_ecs/resource";
 import { System } from "nova_ecs/system";
 import { AnimationComponent, ExplosionDataComponent } from "../nova_plugin/animation_plugin";
 import { GameDataResource } from "../nova_plugin/game_data_resource";
@@ -28,6 +29,7 @@ import { Space } from "./space_resource";
 
 export const AnimationGraphicComponent = new Component<AnimationGraphic>('AnimationGraphic');
 export const AnimationGraphicLoadedComponent = new Component<AnimationGraphic>('AnimationGraphicLoaded');
+const RecyclableGraphicsResource = new Resource<Set<AnimationGraphic>>('RecyclableGraphicsResource');
 replicationPolicies.register(AnimationGraphicComponent, { codec: t.any, authority: 'local-only' });
 replicationPolicies.register(AnimationGraphicLoadedComponent, { codec: t.any, authority: 'local-only' });
 /** The animation a graphic was built from, to notice a hull change. */
@@ -137,14 +139,18 @@ const AnimationGraphicLoader = ProvideAsync({
 export const AnimationGraphicProvider = Provide({
     name: "AnimationGraphicProvider",
     provided: AnimationGraphicComponent,
-    args: [AnimationGraphicLoadedComponent, Space, Entities, UUID, Optional(ReturnToQueueComponent), Optional(AnimationGraphicComponent)] as const,
-    factory(graphic, space, entities, uuid, recyclable, existingGraphic) {
+    args: [AnimationGraphicLoadedComponent, Space, Entities, UUID, Optional(ReturnToQueueComponent), Optional(AnimationGraphicComponent), Optional(RecyclableGraphicsResource)] as const,
+    factory(graphic, space, entities, uuid, recyclable, existingGraphic, recyclablePool) {
         if (existingGraphic && existingGraphic !== graphic) {
             if (recyclable) {
+                recyclablePool?.add(existingGraphic);
                 existingGraphic.detach();
             } else {
                 existingGraphic.dispose();
             }
+        }
+        if (recyclable) {
+            recyclablePool?.add(graphic);
         }
         // Only add the graphic to the container if the entity still exists
         if (entities.has(uuid)) {
@@ -217,13 +223,14 @@ const AnimationGraphicCleanup = new System({
     name: 'AnimationGraphicCleanup',
     events: [DeleteEvent],
     args: [AnimationGraphicComponent, Optional(ReturnToQueueComponent),
-        Space, GetEntity] as const,
-    step: (graphic, recyclable, _space, entity) => {
+        Space, GetEntity, Optional(RecyclableGraphicsResource)] as const,
+    step: (graphic, recyclable, _space, entity, recyclablePool) => {
         if (recyclable) {
             // Projectiles are pooled: the same Entity (and therefore the same
             // AnimationGraphic) is reused for the next shot. Destroying the
             // Pixi subtree here would leave every later shot simulated,
             // audible, and collidable, but never drawn.
+            recyclablePool?.add(graphic);
             graphic.detach();
             return;
         }
@@ -242,9 +249,12 @@ const AnimationGraphicCleanup = new System({
 const SyncAnimationGraphicInsert = new System({
     name: 'SyncAnimationGraphicInsert',
     events: [AddEvent],
-    args: [AnimationComponent, GameDataResource, Space, Optional(MovementStateComponent), GetEntity, Optional(AnimationGraphicComponent)] as const,
-    step(animation, gameData, space, movementState, entity, existingGraphic) {
+    args: [AnimationComponent, GameDataResource, Space, Optional(MovementStateComponent), GetEntity, Optional(AnimationGraphicComponent), Optional(ReturnToQueueComponent), Optional(RecyclableGraphicsResource)] as const,
+    step(animation, gameData, space, movementState, entity, existingGraphic, recyclable, recyclablePool) {
         if (existingGraphic && !existingGraphic.managed.disposed) {
+            if (recyclable) {
+                recyclablePool?.add(existingGraphic);
+            }
             existingGraphic.attachTo(space);
             if (movementState) {
                 existingGraphic.container.position.x = movementState.position.x;
@@ -282,6 +292,9 @@ const SyncAnimationGraphicInsert = new System({
         }
 
         builtFrom.set(graphic, key);
+        if (recyclable) {
+            recyclablePool?.add(graphic);
+        }
         graphic.attachTo(space);
         if (movementState) {
             graphic.container.position.x = movementState.position.x;
@@ -304,6 +317,7 @@ const SyncAnimationGraphicInsert = new System({
 export const AnimationGraphicPlugin: Plugin = {
     name: 'AnimationGraphicPlugin',
     build(world) {
+        world.resources.set(RecyclableGraphicsResource, new Set());
         world.addSystem(SyncAnimationGraphicInsert);
         world.addSystem(AnimationGraphicLoader);
         world.addSystem(AnimationGraphicProvider);
@@ -312,10 +326,20 @@ export const AnimationGraphicPlugin: Plugin = {
     },
     remove(world) {
         clearExplosionGraphicPool();
+        const recyclablePool = world.resources.get(RecyclableGraphicsResource);
+        if (recyclablePool) {
+            for (const graphic of recyclablePool) {
+                if (!graphic.managed.disposed) {
+                    graphic.dispose();
+                }
+            }
+            recyclablePool.clear();
+        }
         world.removeSystem(SyncAnimationGraphicInsert);
         world.removeSystem(AnimationGraphicLoader);
         world.removeSystem(AnimationGraphicProvider);
         world.removeSystem(ObjectDrawSystem);
         world.removeSystem(AnimationGraphicCleanup);
+        world.resources.delete(RecyclableGraphicsResource);
     }
 }

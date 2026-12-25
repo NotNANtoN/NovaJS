@@ -126,10 +126,8 @@ const gameData = new GameData();
 const app = new PIXI.Application();
 if (typeof window !== 'undefined') {
     (window as any).app = app;
+    (window as any).novaTitleMusicState = getTitleMusicState;
 }
-
-(window as any).app = app;
-(window as any).novaTitleMusicState = getTitleMusicState;
 
 const channel = new SocketChannelClient({});
 const communicator = new CommunicatorClient(channel);
@@ -374,6 +372,8 @@ const inFlightSelectedWarmups = new Map<string, Promise<void>>();
 let preloadGeneration = 0;
 let selectedJumpPreloadGeneration = 0;
 let transitionInFlight = false;
+let activeTransitionAbort: AbortController | undefined;
+let activeTransitionPromise: Promise<void> | undefined;
 
 function warmSystemInBackground(
     systemId: string,
@@ -531,13 +531,25 @@ async function transitionTo(
         uuid: string,
     },
     cause: SystemTransitionCause,
-    signal?: AbortSignal,
+    callerSignal?: AbortSignal,
 ) {
     if (transitionInFlight) {
         return;
     }
+    const transitionAbort = new AbortController();
+    const signal = transitionAbort.signal;
+    const onCallerAbort = () => transitionAbort.abort();
+    if (callerSignal) {
+        if (callerSignal.aborted) {
+            transitionAbort.abort();
+        } else {
+            callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+    }
+    activeTransitionAbort = transitionAbort;
+    const run = (async () => {
     const throwIfCancelled = () => {
-        if (signal?.aborted) {
+        if (signal.aborted) {
             throw new LoadCancelledError();
         }
     };
@@ -716,6 +728,9 @@ async function transitionTo(
         throwIfCancelled();
 
         const failedTransition = async (error: unknown) => {
+            if (error instanceof LoadCancelledError) {
+                return;
+            }
             console.error('Failed to enter system', error);
             reportClientError(error, 'failedTransition');
             gamePaused = true;
@@ -880,9 +895,22 @@ async function transitionTo(
         overlayVisible = false;
         releasePriority();
         transitionInFlight = false;
+        if (activeTransitionAbort === transitionAbort) {
+            activeTransitionAbort = undefined;
+        }
+        callerSignal?.removeEventListener('abort', onCallerAbort);
         if (overlayFallbackTimeout) clearTimeout(overlayFallbackTimeout);
         hideEnteringOverlay();
-        if (!wasPaused) resumeGameplay();
+        if (!wasPaused && gameRunning && !signal.aborted) resumeGameplay();
+    }
+    })();
+    activeTransitionPromise = run;
+    try {
+        await run;
+    } finally {
+        if (activeTransitionPromise === run) {
+            activeTransitionPromise = undefined;
+        }
     }
 }
 
@@ -1195,6 +1223,10 @@ async function returnToMainMenu(playerState?: PlayerState) {
     gamePaused = true;
     gameRunning = false;
     try {
+        activeTransitionAbort?.abort();
+        if (activeTransitionPromise) {
+            await activeTransitionPromise.catch(() => undefined);
+        }
         // Snapshot player state before leaving the world so the menu keeps an
         // isolated copy after world teardown.
         const raw = playerState ?? world?.resources.get(PlayerStateResource);
@@ -1228,6 +1260,8 @@ async function returnToMainMenu(playerState?: PlayerState) {
             multiRoom.leave('main room');
             mainRoomJoined = false;
         }
+        await world?.removeAllPlugins();
+        world = undefined;
         await showMainMenu(currentPlayerData);
     } finally {
         mainMenuTransitioning = false;

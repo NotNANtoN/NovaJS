@@ -1,11 +1,11 @@
 import * as PIXI from 'pixi.js';
-import { Emit, Entities, RunQuery, UUID } from 'nova_ecs/arg_types';
+import { Emit, GetWorld, RunQuery, UUID } from 'nova_ecs/arg_types';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
-import { SingletonComponent } from 'nova_ecs/world';
+import { SingletonComponent, World } from 'nova_ecs/world';
 import { System } from 'nova_ecs/system';
 import { OreComponent } from '../nova_plugin/asteroid_plugin';
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
@@ -25,10 +25,24 @@ import {
 import { TargetComponent } from '../nova_plugin/target_component';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { targetableStellars } from '../nova_plugin/stellar_visibility';
+import { domModalManager } from '../ui/dom_modal_manager';
 import { oreVisualSpec } from './ore_display_plugin';
+import {
+    BoardingDialogResource,
+    CommsResource,
+    FlightMissionOfferResource,
+    MissionLogResource,
+    PlayerChatDialogResource,
+    PlayerDirectoryDialogResource,
+    ShipInfoResource,
+} from './pilot_dialogs_plugin';
+import { PixiAppResource } from './pixi_app_resource';
+import { RadialMenuResource } from './radial_menu_plugin';
 import { Space } from './space_resource';
+import { isSpaceportOpen } from './spaceport_plugin';
+import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
-import { StarmapResource } from './starmap_plugin';
+import { MegaSystemMapResource, StarmapResource } from './starmap_plugin';
 
 export const CURSOR_COLOR_DEFAULT = 0xff2828;   // Authentic EV Nova target red
 export const CURSOR_COLOR_PLANET = 0x00c8ff;    // Stellar cyan
@@ -47,7 +61,7 @@ export class FlightCursor {
     constructor() {
         this.container = new PIXI.Container();
         this.container.label = 'FlightCursor';
-        this.container.zIndex = 100000;
+        this.container.zIndex = STAGE_Z.CURSOR;
         this.container.eventMode = 'none';
 
         this.reticleGraphics = new PIXI.Graphics();
@@ -128,6 +142,7 @@ interface PointerState {
     x: number;
     y: number;
     inWindow: boolean;
+    overDom: boolean;
     pendingClick: boolean;
     clickX: number;
     clickY: number;
@@ -138,12 +153,14 @@ const pointerState: PointerState = {
     x: -9999,
     y: -9999,
     inWindow: false,
+    overDom: false,
     pendingClick: false,
     clickX: 0,
     clickY: 0,
     lastMoveTime: Date.now(),
 };
 
+let activeCanvas: HTMLCanvasElement | undefined;
 let listenersBound = false;
 
 function bindPointerListeners() {
@@ -154,11 +171,12 @@ function bindPointerListeners() {
         pointerState.x = e.clientX;
         pointerState.y = e.clientY;
         pointerState.inWindow = true;
+        pointerState.overDom = Boolean(activeCanvas && e.target && e.target !== activeCanvas);
         pointerState.lastMoveTime = Date.now();
     });
 
     window.addEventListener('pointerdown', e => {
-        if (e.button === 0) {
+        if (e.button === 0 && (!activeCanvas || e.target === activeCanvas)) {
             pointerState.pendingClick = true;
             pointerState.clickX = e.clientX;
             pointerState.clickY = e.clientY;
@@ -168,7 +186,34 @@ function bindPointerListeners() {
 
     window.addEventListener('pointerleave', () => {
         pointerState.inWindow = false;
+        pointerState.overDom = false;
     });
+}
+
+export function isFlightCursorBlocked(world: World, stage?: PIXI.Container): boolean {
+    if (domModalManager.hasOpenModal() || isSpaceportOpen(world)) {
+        return true;
+    }
+    if (
+        world.resources.get(StarmapResource)?.container.visible
+        || world.resources.get(MegaSystemMapResource)?.visible
+        || world.resources.get(RadialMenuResource)?.container.visible
+        || world.resources.get(ShipInfoResource)?.container.visible
+        || world.resources.get(MissionLogResource)?.container.visible
+        || world.resources.get(CommsResource)?.container.visible
+        || world.resources.get(PlayerChatDialogResource)?.container.visible
+        || world.resources.get(PlayerDirectoryDialogResource)?.container.visible
+        || world.resources.get(BoardingDialogResource)?.container.visible
+        || world.resources.get(FlightMissionOfferResource)?.container.visible
+    ) {
+        return true;
+    }
+    return Boolean(
+        stage?.getChildByLabel('MegaSystemMap')?.visible
+        || stage?.getChildByLabel('StarMap')?.visible
+        || stage?.getChildByLabel('PlayerDeathOverlay')?.visible
+        || stage?.getChildByLabel('RadialMenuContainer')?.visible,
+    );
 }
 
 const ShipsQuery = new Query([
@@ -222,42 +267,33 @@ export const FlightCursorSystem = new System({
     name: 'FlightCursorSystem',
     args: [
         SingletonComponent,
+        GetWorld,
         Stage,
         Space,
         FlightCursorResource,
-        Entities,
         Emit,
         RunQuery,
-        Optional(StarmapResource),
         Optional(GovernmentRelationResource),
     ] as const,
     step(
         _singleton,
+        world,
         stage,
         space,
         cursor,
-        entities,
         emit,
         runQuery,
-        starmap,
         govts,
     ) {
         // Check if any fullscreen / modal UI is currently displayed
-        const modalOpen = Boolean(
-            starmap?.container.visible ||
-            stage.getChildByLabel('MegaSystemMap')?.visible ||
-            stage.getChildByLabel('Spaceport')?.visible ||
-            stage.getChildByLabel('StarMap')?.visible ||
-            stage.getChildByLabel('PlayerDeathOverlay')?.visible ||
-            stage.getChildByLabel('RadialMenuContainer')?.visible
-        );
+        const modalOpen = isFlightCursorBlocked(world, stage);
 
         // Check if cursor or its container has been destroyed or unmounted
         if (!cursor?.container || (cursor.container as any).destroyed || !cursor.container.position) {
             return;
         }
 
-        if (modalOpen || !pointerState.inWindow) {
+        if (modalOpen || !pointerState.inWindow || pointerState.overDom) {
             cursor.container.visible = false;
             setBodyCursor('');
             pointerState.pendingClick = false;
@@ -464,6 +500,10 @@ export const FlightCursorPlugin: Plugin = {
         if (!stage) {
             throw new Error('Expected Stage resource to exist');
         }
+        const app = world.resources.get(PixiAppResource);
+        activeCanvas = app?.canvas;
+        pointerState.pendingClick = false;
+        pointerState.overDom = false;
 
         const cursor = new FlightCursor();
         stage.addChild(cursor.container);
@@ -480,6 +520,10 @@ export const FlightCursorPlugin: Plugin = {
             }
         }
         world.resources.delete(FlightCursorResource);
+        activeCanvas = undefined;
+        pointerState.pendingClick = false;
+        pointerState.overDom = false;
+        lastBodyCursor = undefined;
         if (typeof document !== 'undefined' && document.body) {
             document.body.style.cursor = '';
         }

@@ -183,6 +183,7 @@ export class ItemGrid<I extends Item> {
 
     /** Select by id; returns false when the item is not listed. */
     selectId(id: string): boolean {
+        if (this.container.destroyed) return false;
         const index = this.items.findIndex(item => item.id === id);
         if (index < 0) return false;
         const pageSize = BOX_COUNT[0] * BOX_COUNT[1];
@@ -195,11 +196,13 @@ export class ItemGrid<I extends Item> {
     }
 
     tileClicked(tile: ItemTile<I>) {
+        if (this.container.destroyed) return;
         this.wrappedSelectionIndex = this.tiles.indexOf(tile);
         this.drawGrid();
     }
 
     drawGrid() {
+        if (this.container.destroyed) return;
         if (this.wrappedSelectionIndex === -1 && this.items.length > 0) {
             this.wrappedSelectionIndex = 0;
         }
@@ -250,9 +253,12 @@ export class ItemGrid<I extends Item> {
     }
 
     left() {
+        if (this.items.length === 0) return;
         if (this.wrappedSelectionIndex === -1) {
-            this.wrappedSelectionIndex = Math.min(BOX_COUNT[0] * BOX_COUNT[1],
-                this.items.length);
+            this.wrappedSelectionIndex = Math.max(0, Math.min(
+                BOX_COUNT[0] * BOX_COUNT[1] - 1,
+                this.items.length - 1,
+            ));
         }
         else {
             this.wrappedSelectionIndex -= 1;
@@ -262,12 +268,13 @@ export class ItemGrid<I extends Item> {
         }
 
         if (this.scroll * BOX_COUNT[0] > this.wrappedSelectionIndex) {
-            this.scroll -= 1;
+            this.scroll = Math.max(0, this.scroll - 1);
         }
         this.drawGrid();
     }
 
     right() {
+        if (this.items.length === 0) return;
         if (this.wrappedSelectionIndex === -1) {
             this.wrappedSelectionIndex = 0;
         }
@@ -286,21 +293,25 @@ export class ItemGrid<I extends Item> {
     }
 
     up() {
+        if (this.items.length === 0) return;
         if (this.wrappedSelectionIndex === -1) {
-            this.wrappedSelectionIndex = Math.min(BOX_COUNT[0] * BOX_COUNT[1],
-                this.items.length);
+            this.wrappedSelectionIndex = Math.max(0, Math.min(
+                BOX_COUNT[0] * BOX_COUNT[1] - 1,
+                this.items.length - 1,
+            ));
         }
         else if (this.wrappedSelectionIndex - BOX_COUNT[0] >= 0) {
             this.wrappedSelectionIndex -= BOX_COUNT[0];
         }
 
         if (this.scroll * BOX_COUNT[0] > this.wrappedSelectionIndex) {
-            this.scroll -= 1;
+            this.scroll = Math.max(0, this.scroll - 1);
         }
         this.drawGrid();
     }
 
     down() {
+        if (this.items.length === 0) return;
         if (this.wrappedSelectionIndex === -1) {
             this.wrappedSelectionIndex = 0;
         }
@@ -317,6 +328,22 @@ export class ItemGrid<I extends Item> {
         }
 
         this.drawGrid();
+    }
+
+    destroy(): void {
+        this.activeTile.complete();
+        for (const tile of this.tiles) {
+            if (!tile.largePict.destroyed) {
+                tile.largePict.parent?.removeChild(tile.largePict);
+                tile.largePict.destroy({ children: true });
+            }
+        }
+        this.tiles = [];
+        this.tilesDict.clear();
+        this.container.parent?.removeChild(this.container);
+        if (!this.container.destroyed) {
+            this.container.destroy({ children: true });
+        }
     }
 
 }

@@ -2,6 +2,7 @@ import * as PIXI from "pixi.js";
 import { Observable } from "rxjs";
 import { GameData } from "../client/gamedata/GameData";
 import { ControlEvent } from "../nova_plugin/controls_plugin";
+import { domModalManager, isTextEntryTarget } from "../ui/dom_modal_manager";
 import { Button } from "./button";
 import { Menu } from "./menu";
 
@@ -69,6 +70,8 @@ export interface ClassicDialogButton<TData> {
     position: ClassicDialogPosition;
     isDefault?: boolean;
     isCancel?: boolean;
+    /** Keep the dialog open after running `action` instead of dismissing it. */
+    keepOpen?: boolean;
     action?: (
         dialog: ClassicDialog<TData>,
         data: TData,
@@ -121,6 +124,7 @@ export class ClassicDialog<TData> extends Menu<TData> {
     private customOutput?: TData;
     private waitingForResult = false;
     private actionInFlight = false;
+    private activeKeyHandler?: (e: KeyboardEvent) => void;
 
     constructor(
         gameData: GameData,
@@ -257,7 +261,7 @@ export class ClassicDialog<TData> extends Menu<TData> {
                     this.customOutput = result;
                 }
             }
-            if (this.waitingForResult) {
+            if (this.waitingForResult && !btnConfig.keepOpen) {
                 this.closeWithResult();
             }
         } finally {
@@ -366,6 +370,7 @@ export class ClassicDialog<TData> extends Menu<TData> {
 
         const keyHandler = (e: KeyboardEvent) => {
             if (!this.container.visible || !this.waitingForResult || this.actionInFlight) return;
+            if (domModalManager.hasOpenModal() || isTextEntryTarget(e.target)) return;
             if (e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter' || e.key === ' ' || e.code === 'Space') {
                 e.preventDefault();
                 e.stopPropagation();
@@ -385,6 +390,8 @@ export class ClassicDialog<TData> extends Menu<TData> {
             }
         };
 
+        this.detachKeyHandler();
+        this.activeKeyHandler = keyHandler;
         if (typeof window !== 'undefined') {
             window.addEventListener('keydown', keyHandler, true);
         }
@@ -394,10 +401,21 @@ export class ClassicDialog<TData> extends Menu<TData> {
             return await super.show(input);
         } finally {
             this.waitingForResult = false;
-            if (typeof window !== 'undefined') {
-                window.removeEventListener('keydown', keyHandler, true);
-            }
+            this.detachKeyHandler();
         }
+    }
+
+    private detachKeyHandler(): void {
+        if (this.activeKeyHandler && typeof window !== 'undefined') {
+            window.removeEventListener('keydown', this.activeKeyHandler, true);
+            this.activeKeyHandler = undefined;
+        }
+    }
+
+    override destroy(): void {
+        this.waitingForResult = false;
+        this.detachKeyHandler();
+        super.destroy();
     }
 }
 

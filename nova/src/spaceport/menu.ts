@@ -93,4 +93,14 @@ export abstract class Menu<T> {
             this.pendingDone = true;
         }
     }
+
+    destroy(): void {
+        this.controls.unbind();
+        this.awaitingResult = false;
+        this.pendingDone = false;
+        this.container.parent?.removeChild(this.container);
+        if (!this.container.destroyed) {
+            this.container.destroy({ children: true });
+        }
+    }
 }

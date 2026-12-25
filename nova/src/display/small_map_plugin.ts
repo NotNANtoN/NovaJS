@@ -27,16 +27,25 @@ import { OreComponent } from "../nova_plugin/asteroid_plugin";
 import { MissionShipComponent } from "../nova_plugin/mission_ship_plugin";
 import { isSpaceStationStellar, isStellarInhabited } from "../nova_plugin/conquest_cargo";
 import { isFfaMegaMode } from "../nova_plugin/conquest_config";
-import { MEGA_SAFE_RADIUS } from "../nova_plugin/mega_system_layout";
+import {
+    isMegaDwarfPlanetId,
+    isMegaMoonName,
+    isMegaSolMoonId,
+    MEGA_SAFE_RADIUS,
+} from "../nova_plugin/mega_system_layout";
 import { isFfaMegaRealmMode, RealmModeResource } from "../nova_plugin/realm";
 import { AnimationGraphicComponent } from "./animation_graphic_plugin";
+import { CLASSIC_HUD_HEX, CLASSIC_HUD_MONO_FONT } from "./classic_hud_theme";
 import { createGraphicHandle, ManagedGraphic } from "./managed_graphic";
 import { MEGA_STAR_ASSET_URL } from "./mega_system_display_plugin";
 import { ScreenSize } from "./screen_size_plugin";
+import { STAGE_Z } from "./stage_layers";
 import { Stage } from "./stage_resource";
 import {
     computeMapPlanetIconSize,
     extractPlanetThumbnailTexture,
+    RadarPlanetLabelCandidate,
+    selectRadarPlanetLabels,
     StatusBarResource,
 } from "./status_bar";
 import { isRadarTargetBlinkOn } from "./status_bar_content";
@@ -49,6 +58,7 @@ export const RADAR_RANGE_LEVELS = [5_000, 10_000, 25_000] as const;
 
 export interface SmallMapPlanetEntry {
     uuid: string;
+    planetId?: string;
     name: string;
     pos: { x: number; y: number };
     texture?: PIXI.Texture;
@@ -74,13 +84,19 @@ export function computeSmallMapPosition(
     return { x, y };
 }
 
+const VIEWPORT_X = 4;
+const VIEWPORT_Y = 25;
+const VIEWPORT_W = MAP_SIZE - 8;
+const VIEWPORT_H = MAP_SIZE - 29;
+
 export class SmallMap {
     readonly container = new PIXI.Container();
     readonly managed: ManagedGraphic = createGraphicHandle(this.container);
     private readonly bgGraphics = new PIXI.Graphics();
     private readonly gridGraphics = new PIXI.Graphics();
+    readonly viewportContainer = new PIXI.Container();
+    private readonly viewportMask = new PIXI.Graphics();
     private readonly planetIconContainer = new PIXI.Container();
-    private readonly planetIconMask = new PIXI.Graphics();
     private readonly blipsGraphics = new PIXI.Graphics();
     private readonly labelContainer = new PIXI.Container();
     private readonly titleText: PIXI.Text;
@@ -91,16 +107,17 @@ export class SmallMap {
     private rangeIndex = 1;
 
     constructor() {
-        this.container.zIndex = 900;
+        this.container.label = "SmallMap";
+        this.container.zIndex = STAGE_Z.MINIMAP;
         this.container.visible = false;
 
         this.titleText = new PIXI.Text({
             text: "TACTICAL GRID (H) [10k u]",
             style: {
-                fontFamily: "Geneva, Monaco, Chicago, Arial, sans-serif",
+                fontFamily: CLASSIC_HUD_MONO_FONT,
                 fontSize: 9,
                 fontWeight: "bold",
-                fill: 0x58c0ff,
+                fill: CLASSIC_HUD_HEX.accentGold,
                 align: "center",
             },
         });
@@ -111,15 +128,17 @@ export class SmallMap {
         this.titleText.cursor = 'pointer';
         this.titleText.on('pointerdown', () => this.cycleRange());
 
-        this.planetIconMask.rect(4, 25, MAP_SIZE - 8, MAP_SIZE - 29).fill(0xffffff);
-        this.planetIconContainer.addChild(this.planetIconMask);
-        this.planetIconContainer.mask = this.planetIconMask;
+        this.viewportMask.rect(VIEWPORT_X, VIEWPORT_Y, VIEWPORT_W, VIEWPORT_H).fill(0xffffff);
+        this.viewportContainer.label = "SmallMapViewport";
+        this.viewportContainer.addChild(this.viewportMask);
+        this.viewportContainer.addChild(this.planetIconContainer);
+        this.viewportContainer.addChild(this.blipsGraphics);
+        this.viewportContainer.addChild(this.labelContainer);
+        this.viewportContainer.mask = this.viewportMask;
 
         this.container.addChild(this.bgGraphics);
         this.container.addChild(this.gridGraphics);
-        this.container.addChild(this.planetIconContainer);
-        this.container.addChild(this.blipsGraphics);
-        this.container.addChild(this.labelContainer);
+        this.container.addChild(this.viewportContainer);
         this.container.addChild(this.titleText);
 
         this.drawBackground();
@@ -184,7 +203,7 @@ export class SmallMap {
                 const sprite = new PIXI.Sprite(texture);
                 sprite.anchor.set(0.5, 0.5);
                 sprite.visible = false;
-                this.planetIconContainer.addChildAt(sprite, 1);
+                this.planetIconContainer.addChildAt(sprite, 0);
                 this.starSprite = sprite;
             })
             .catch(() => {
@@ -206,16 +225,16 @@ export class SmallMap {
 
     private drawBackground(): void {
         this.bgGraphics.clear();
-        // Outer dark window panel
+        // Outer classic EV Nova charcoal panel
         this.bgGraphics
-            .roundRect(0, 0, MAP_SIZE, MAP_SIZE, 8)
-            .fill({ color: 0x050c18, alpha: 0.85 })
-            .stroke({ width: 1.5, color: 0x225588, alpha: 0.9 });
+            .roundRect(0, 0, MAP_SIZE, MAP_SIZE, 4)
+            .fill({ color: CLASSIC_HUD_HEX.bg, alpha: 0.9 })
+            .stroke({ width: 1.5, color: CLASSIC_HUD_HEX.border, alpha: 0.95 });
 
         // Header bar
         this.bgGraphics
-            .roundRect(2, 2, MAP_SIZE - 4, 22, 6)
-            .fill({ color: 0x0e243d, alpha: 0.9 });
+            .roundRect(2, 2, MAP_SIZE - 4, 22, 3)
+            .fill({ color: CLASSIC_HUD_HEX.bgHeader, alpha: 0.96 });
 
         // Radar grid
         this.gridGraphics.clear();
@@ -226,13 +245,13 @@ export class SmallMap {
         const r3 = HALF_SIZE - 25;
 
         // Concentric distance rings
-        this.gridGraphics.circle(center, cy, r1).stroke({ width: 1, color: 0x163e66, alpha: 0.5 });
-        this.gridGraphics.circle(center, cy, r2).stroke({ width: 1, color: 0x163e66, alpha: 0.5 });
-        this.gridGraphics.circle(center, cy, r3).stroke({ width: 1, color: 0x20558a, alpha: 0.65 });
+        this.gridGraphics.circle(center, cy, r1).stroke({ width: 1, color: CLASSIC_HUD_HEX.gridRing, alpha: 0.7 });
+        this.gridGraphics.circle(center, cy, r2).stroke({ width: 1, color: CLASSIC_HUD_HEX.gridRing, alpha: 0.7 });
+        this.gridGraphics.circle(center, cy, r3).stroke({ width: 1, color: CLASSIC_HUD_HEX.gridRingOuter, alpha: 0.8 });
 
         // Crosshairs
-        this.gridGraphics.moveTo(center - r3, cy).lineTo(center + r3, cy).stroke({ width: 1, color: 0x163e66, alpha: 0.4 });
-        this.gridGraphics.moveTo(center, cy - r3).lineTo(center, cy + r3).stroke({ width: 1, color: 0x163e66, alpha: 0.4 });
+        this.gridGraphics.moveTo(center - r3, cy).lineTo(center + r3, cy).stroke({ width: 1, color: CLASSIC_HUD_HEX.gridCrosshair, alpha: 0.7 });
+        this.gridGraphics.moveTo(center, cy - r3).lineTo(center, cy + r3).stroke({ width: 1, color: CLASSIC_HUD_HEX.gridCrosshair, alpha: 0.7 });
     }
 
     private getLabel(index: number): PIXI.Text {
@@ -242,10 +261,10 @@ export class SmallMap {
         const label = new PIXI.Text({
             text: "",
             style: {
-                fontFamily: "Geneva, Monaco, Arial, sans-serif",
+                fontFamily: CLASSIC_HUD_MONO_FONT,
                 fontSize: 8,
-                fill: 0xa0c8e0,
-                stroke: { color: 0x040912, width: 2 },
+                fill: CLASSIC_HUD_HEX.textSecondary,
+                stroke: { color: 0x050507, width: 2 },
                 align: "center",
             },
         });
@@ -313,16 +332,19 @@ export class SmallMap {
             this.starSprite.visible = false;
         }
 
-        let labelIdx = 0;
         let planetSpriteIdx = 0;
+        const labelCandidates: RadarPlanetLabelCandidate[] = [];
 
         // Draw planets and spobs with miniature icons
         for (const planet of planets) {
             const px = cx + planet.pos.x * mapScale;
             const py = cy + planet.pos.y * mapScale;
-            if (px < 10 || px > MAP_SIZE - 10 || py < 30 || py > MAP_SIZE - 10) continue;
+            if (px < VIEWPORT_X + 6 || px > MAP_SIZE - VIEWPORT_X - 6 || py < VIEWPORT_Y + 5 || py > MAP_SIZE - VIEWPORT_X - 6) continue;
 
             const isTarget = planet.uuid === targetUuid;
+            const isDwarf = isMegaDwarfPlanetId(planet.planetId);
+            const isMoon = isMegaSolMoonId(planet.planetId) || isMegaMoonName(planet.name);
+            const isMinorBody = isDwarf || isMoon;
             const accentColor = planet.isStation
                 ? 0xd4d4d8
                 : planet.isInhabited === false
@@ -338,7 +360,7 @@ export class SmallMap {
                     sprite.texture = tex;
                 }
                 const maxDim = Math.max(1, tex.width, tex.height);
-                const iconSize = computeMapPlanetIconSize(maxDim, 13, 7.5, 18, Boolean(planet.isStation));
+                const iconSize = computeMapPlanetIconSize(maxDim, 13, 7.5, 18, Boolean(planet.isStation), isMinorBody);
                 iconRadius = iconSize * 0.5;
                 sprite.scale.set(iconSize / maxDim);
                 sprite.position.set(px, py);
@@ -364,19 +386,48 @@ export class SmallMap {
                 }
             }
 
-            const label = this.getLabel(labelIdx++);
-            if (label.text !== planet.name) {
-                label.text = planet.name;
-            }
+            const dxWorld = planet.pos.x - playerPos.x;
+            const dyWorld = planet.pos.y - playerPos.y;
+            const distWorldSq = dxWorld * dxWorld + dyWorld * dyWorld;
             const labelFill = isTarget
-                ? 0xffff00
+                ? CLASSIC_HUD_HEX.accentGold
                 : planet.isStation || planet.isInhabited !== false
-                    ? 0xe2e4e8
-                    : 0x9a9a9a;
-            if (label.style.fill !== labelFill) {
-                label.style.fill = labelFill;
+                    ? CLASSIC_HUD_HEX.textPrimary
+                    : CLASSIC_HUD_HEX.textMuted;
+            const priority = isTarget
+                ? 100
+                : planet.isStation
+                    ? 80
+                    : planet.isInhabited !== false
+                        ? 70
+                        : !isMinorBody
+                            ? 50
+                            : 25;
+            if (planet.name) {
+                labelCandidates.push({
+                    text: planet.name,
+                    px: px - VIEWPORT_X,
+                    py: py - VIEWPORT_Y,
+                    iconRadius,
+                    fill: labelFill,
+                    priority,
+                    distWorldSq,
+                });
             }
-            label.position.set(px, py + iconRadius + 2.5);
+        }
+
+        const placedLabels = selectRadarPlanetLabels(labelCandidates, VIEWPORT_W, VIEWPORT_H);
+        let labelIdx = 0;
+        for (let i = 0; i < placedLabels.length; i++) {
+            const placed = placedLabels[i]!;
+            const label = this.getLabel(labelIdx++);
+            if (label.text !== placed.text) {
+                label.text = placed.text;
+            }
+            if (label.style.fill !== placed.fill) {
+                label.style.fill = placed.fill;
+            }
+            label.position.set(placed.x + VIEWPORT_X, placed.y + VIEWPORT_Y);
             label.visible = true;
         }
 
@@ -454,7 +505,7 @@ export class SmallMap {
         // Draw hyperspace jump vector if destination planned
         if (jumpRoute && jumpRoute.length > 0) {
             this.blipsGraphics.moveTo(pScreenX, pScreenY).lineTo(pScreenX + forwardX * 22, pScreenY + forwardY * 22)
-                .stroke({ width: 1.5, color: 0x00e5ff, alpha: 0.8 });
+                .stroke({ width: 1.5, color: CLASSIC_HUD_HEX.accentGold, alpha: 0.85 });
         }
     }
 }
@@ -571,6 +622,7 @@ export const DrawSmallMapSystem: System = new System({
         for (const [uuid, movement, planetData, planet, graphic] of planets) {
             planetEntries.push({
                 uuid,
+                planetId: planetData.id || planet?.id,
                 name: planetData.name,
                 pos: { x: movement.position.x, y: movement.position.y },
                 texture: extractPlanetThumbnailTexture(graphic),

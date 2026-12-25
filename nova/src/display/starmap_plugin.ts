@@ -24,6 +24,7 @@ import {
     MegaSystemMapResource,
 } from './mega_system_map';
 import { ScreenSize } from './screen_size_plugin';
+import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
 import {
     handleMapControlEvent,
@@ -130,6 +131,7 @@ export const StarmapPlugin: Plugin = {
         }
 
         const starmap = new Starmap(gameData as GameData, systemId, controls);
+        starmap.container.zIndex = STAGE_Z.MODALS;
         starmap.onRouteSelected = route => {
             world.resources.get(JumpRoutePreviewCallbackResource)?.(route);
         };

@@ -59,6 +59,7 @@ import { AnimationGraphicComponent } from './animation_graphic_plugin';
 import { createGraphicHandle, ManagedGraphic } from './managed_graphic';
 import { MEGA_STAR_ASSET_URL } from './mega_system_display_plugin';
 import { ScreenSize } from './screen_size_plugin';
+import { STAGE_Z } from './stage_layers';
 import {
     computeMapPlanetIconSize,
     extractPlanetThumbnailTexture,
@@ -283,7 +284,7 @@ export class MegaSystemMap {
     private keydownHandler?: (event: KeyboardEvent) => void;
 
     constructor() {
-        this.container.zIndex = 960;
+        this.container.zIndex = STAGE_Z.MODALS;
         this.container.visible = false;
         this.container.label = 'MegaSystemMap';
 

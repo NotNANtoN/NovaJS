@@ -70,6 +70,7 @@ export class TargetCorners {
     readonly managed: ManagedGraphic = createGraphicHandle(this.container);
     private sprites: PIXI.Sprite[] = [];
     private textures = new Map<string, PIXI.Texture>();
+    private fallbackTextures: PIXI.Texture[] = [];
     private currentStyle = 'neutral';
     private appliedStyle?: string;
     private appliedTexture?: PIXI.Texture;
@@ -162,22 +163,32 @@ export class TargetCorners {
     }
 
     private async build(gameData: GameData, id: string) {
+        if (this.managed.disposed) return;
         const isPlanet = id === 'planetCorners';
-        this.textures.set('neutral', createFallbackCornerTexture(isPlanet ? 0x00c8ff : 0xffea00));
-        this.textures.set('hostile', createFallbackCornerTexture(0xff2828));
-        this.textures.set('friendly', createFallbackCornerTexture(0x28ff28));
-        this.textures.set('disabled', createFallbackCornerTexture(0x888888));
-        this.textures.set('player', createFallbackCornerTexture(0x00f0ff));
-        this.textures.set('escort', createFallbackCornerTexture(0x38ff75));
+        const registerFallback = (name: string, color: number) => {
+            const tex = createFallbackCornerTexture(color);
+            this.textures.set(name, tex);
+            if (tex !== PIXI.Texture.EMPTY) {
+                this.fallbackTextures.push(tex);
+            }
+        };
+        registerFallback('neutral', isPlanet ? 0x00c8ff : 0xffea00);
+        registerFallback('hostile', 0xff2828);
+        registerFallback('friendly', 0x28ff28);
+        registerFallback('disabled', 0x888888);
+        registerFallback('player', 0x00f0ff);
+        registerFallback('escort', 0x38ff75);
         this.appliedTexture = undefined;
         this.setStyle(this.currentStyle);
 
         try {
             const targetCornersData = await gameData.data.TargetCorners.get(id);
+            if (this.managed.disposed) return;
             if (targetCornersData?.images) {
                 for (const [cornerName, imageId] of Object.entries(targetCornersData.images)) {
                     try {
                         const texture = await gameData.textureFromCicn(imageId);
+                        if (this.managed.disposed) return;
                         if (texture && texture !== PIXI.Texture.EMPTY) {
                             this.textures.set(cornerName, texture);
                         }
@@ -189,6 +200,7 @@ export class TargetCorners {
         } catch (e) {
             console.warn(`Failed to load target corners data ${id}`, e);
         }
+        if (this.managed.disposed) return;
         this.appliedTexture = undefined;
         this.setStyle(this.currentStyle);
     }
@@ -217,6 +229,20 @@ export class TargetCorners {
     }
 
     dispose(): void {
+        for (let i = 0; i < this.sprites.length; i++) {
+            const sprite = this.sprites[i];
+            if (sprite && !sprite.destroyed) {
+                sprite.texture = PIXI.Texture.EMPTY;
+            }
+        }
+        for (const tex of this.fallbackTextures) {
+            if (!tex.destroyed) {
+                tex.destroy(true);
+            }
+        }
+        this.fallbackTextures = [];
+        this.textures.clear();
+        this.appliedTexture = undefined;
         this.managed.dispose();
     }
 

@@ -154,7 +154,7 @@ describe('Outfitter Conquest buy/sell workflow', () => {
         expect((outfitter as any).getAvailableMass()).toBe(31);
 
         // Buy Medium Blaster (-20,000 cr -> 7,500 cr, -8t -> 23t free)
-        expect(grid.selectId('nova:129')).toBe(true);
+        expect((outfitter as any).itemGrid.selectId('nova:129')).toBe(true);
         await (outfitter as any).buyOutfit(1);
         expect(playerState.credits).toBe(7500);
         expect((outfitter as any).getAvailableMass()).toBe(23);
