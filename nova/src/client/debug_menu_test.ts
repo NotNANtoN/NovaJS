@@ -211,4 +211,30 @@ describe('debug menu DOM', () => {
             globalThis.fetch = prevFetch;
         }
     });
+
+    it('uses weathered EV Nova gunmetal/charcoal theme with amber accents and zero legacy indigo', async () => {
+        const menu = await installDebugMenu(host(), 'pilot',
+            (async () => ({ ok: true, status: 200 })) as any);
+        expect(menu).toBeDefined();
+        try {
+            const panel = dom.body.find(el => el.attributes.get('role') === 'dialog')!;
+            expect(panel.style.background).toContain('rgba(8, 8, 10');
+            expect(panel.style.borderLeft).toContain('#5a5d64');
+
+            const styleEl = dom.head.find(el => el.tagName === 'STYLE' && el.textContent.includes('data-nova-debug'))!;
+            expect(styleEl).toBeDefined();
+            const css = styleEl.textContent;
+            expect(css).toContain('#e8df7a');
+            expect(css).toContain('border-radius: 0');
+            expect(css).toContain('scrollbar-color:');
+            expect(css).toContain('@supports not (scrollbar-color: auto)');
+            expect(css).not.toContain('#06081a');
+            expect(css).not.toContain('#1c2350');
+            expect(css).not.toContain('#5a66b0');
+            expect(css).not.toContain('#05071a');
+            expect(css).not.toContain('#3b4690');
+        } finally {
+            menu?.dispose();
+        }
+    });
 });

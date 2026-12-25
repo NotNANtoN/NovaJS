@@ -148,6 +148,13 @@ export function isStartMenuActionDisabled(
     return action === 'Enter Ship' && !canEnterShip(state);
 }
 
+const REALM_BAY_LABELS: Readonly<Record<NovaGameMode, string>> = {
+    story: 'STORY',
+    ffa_mega: 'SOL ARENA',
+    ffa: 'CORRIDOR',
+    conquest: 'CONQUEST',
+};
+
 const RETAIL_BUTTON_SPECS = [
     ['New Pilot', '8050', 120, 61, 349, 400],
     ['Open Pilot', '8051', 99, 60, 344, 464],
@@ -963,10 +970,16 @@ export class StartMenu {
             this.content.className = 'nova-menu-content nova-menu-fallback-content';
             const fallback = document.createElement('section');
             fallback.className = 'nova-panel nova-fallback-panel';
+            const headerWell = document.createElement('div');
+            headerWell.className = 'nova-well nova-fallback-header';
             const title = document.createElement('h1');
             title.textContent = 'Escape Velocity Nova';
             title.className = 'nova-fallback-title';
-            fallback.appendChild(title);
+            headerWell.appendChild(title);
+            fallback.appendChild(headerWell);
+
+            const bodyWell = document.createElement('div');
+            bodyWell.className = 'nova-well nova-fallback-well';
             const deathNotice = pilotDeathNotice(existing);
             const noticeText = quarantineNotice ?? deathNotice;
             if (noticeText) {
@@ -978,7 +991,7 @@ export class StartMenu {
                 }
                 notice.textContent = noticeText;
                 notice.className = 'nova-fallback-notice';
-                fallback.appendChild(notice);
+                bodyWell.appendChild(notice);
             }
             const actions = document.createElement('div');
             actions.className = 'nova-fallback-actions';
@@ -1007,7 +1020,8 @@ export class StartMenu {
                 });
                 actions.appendChild(button);
             }
-            fallback.appendChild(actions);
+            bodyWell.appendChild(actions);
+            fallback.appendChild(bodyWell);
             fallback.appendChild(
                 this.makeGameModeSelectorElement(false, existing, onRealmSelected),
             );
@@ -1038,65 +1052,87 @@ export class StartMenu {
         wrapper.className = retailLayout
             ? 'nova-mode-selector nova-mode-retail'
             : 'nova-mode-selector nova-mode-fallback';
-        const modeRow = document.createElement('div');
-        modeRow.style.cssText = 'display: inline-flex; align-items: center; gap: 6px;';
-        const label = document.createElement('label');
-        label.textContent = 'Realm:';
-        const select = document.createElement('select');
-        select.setAttribute('aria-label', 'Game mode selector');
-        select.className = 'nova-mode-select';
-        for (const option of GAME_MODE_OPTIONS) {
-            const opt = document.createElement('option');
-            opt.value = option.id;
-            opt.textContent = option.label;
-            opt.title = option.description;
-            opt.selected = option.id === this.selectedGameMode;
-            select.appendChild(opt);
+
+        const consoleEl = document.createElement('div');
+        consoleEl.className = 'nova-realm-console';
+        consoleEl.dataset.realmConsole = '';
+        consoleEl.setAttribute('role', 'radiogroup');
+        consoleEl.setAttribute('aria-label', 'Game mode selector');
+
+        const headerSlot = document.createElement('div');
+        headerSlot.className = 'nova-realm-header';
+        headerSlot.setAttribute('aria-hidden', 'true');
+        headerSlot.textContent = 'REALM SELECT';
+        consoleEl.appendChild(headerSlot);
+
+        for (const [index, option] of GAME_MODE_OPTIONS.entries()) {
+            const active = option.id === this.selectedGameMode;
+            const bay = document.createElement('button');
+            bay.type = 'button';
+            bay.className = `nova-realm-bay nova-realm-bay-${index}`;
+            bay.dataset.realmMode = option.id;
+            bay.setAttribute('role', 'radio');
+            bay.setAttribute('aria-checked', String(active));
+            bay.setAttribute('aria-label', option.label);
+            bay.title = `${option.label} — ${option.description}`;
+            bay.textContent = REALM_BAY_LABELS[option.id];
+            bay.tabIndex = active ? 0 : -1;
+            bay.addEventListener('click', () => {
+                if (option.id !== this.selectedGameMode) {
+                    onRealmSelected(option.id);
+                }
+            });
+            bay.addEventListener('keydown', event => {
+                let nextIndex: number | undefined;
+                if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+                    nextIndex = (index + 1) % GAME_MODE_OPTIONS.length;
+                } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+                    nextIndex = (index - 1 + GAME_MODE_OPTIONS.length) % GAME_MODE_OPTIONS.length;
+                }
+                if (nextIndex !== undefined) {
+                    event.preventDefault();
+                    const nextOption = GAME_MODE_OPTIONS[nextIndex];
+                    onRealmSelected(nextOption.id);
+                    window.requestAnimationFrame(() => {
+                        this.content.querySelector<HTMLButtonElement>(
+                            `[data-realm-mode="${nextOption.id}"]`,
+                        )?.focus();
+                    });
+                }
+            });
+            consoleEl.appendChild(bay);
         }
-        modeRow.append(label, select);
 
         const factionRow = document.createElement('div');
         factionRow.dataset.conquestFactionSelector = '';
-        factionRow.style.cssText = `
-          display: ${this.selectedGameMode === 'conquest' ? 'inline-flex' : 'none'};
-          align-items: center; gap: 5px;
-        `;
+        factionRow.className = 'nova-faction-bar';
+        factionRow.style.display = this.selectedGameMode === 'conquest'
+            ? 'inline-flex'
+            : 'none';
         const factionLabel = document.createElement('span');
-        factionLabel.textContent = 'Faction:';
+        factionLabel.className = 'nova-faction-label';
+        factionLabel.textContent = 'FACTION:';
         factionRow.appendChild(factionLabel);
 
         const factionButtons: Array<{
             id: ConquestFaction;
             button: HTMLButtonElement;
-            accentColor: string;
         }> = [];
 
         const syncFactionButtonStyles = () => {
             for (const entry of factionButtons) {
                 const active = entry.id === this.selectedConquestFaction;
                 entry.button.setAttribute('aria-pressed', String(active));
-                entry.button.style.borderColor = active ? entry.accentColor : '#5a3a32';
-                entry.button.style.background = active
-                    ? (entry.id === 'federation'
-                        ? 'rgba(59, 130, 246, 0.28)'
-                        : 'rgba(239, 68, 68, 0.28)')
-                    : '#140808';
-                entry.button.style.color = active ? '#ffffff' : '#c9b4a0';
-                entry.button.style.fontWeight = active ? '700' : '400';
             }
         };
 
         for (const option of CONQUEST_FACTION_OPTIONS) {
             const btn = document.createElement('button');
             btn.type = 'button';
+            btn.className = 'nova-faction-btn';
             btn.dataset.conquestFaction = option.id;
             btn.textContent = option.shortLabel;
             btn.title = option.description;
-            btn.style.cssText = `
-              padding: 2px 8px; border-radius: 2px; border: 1px solid #5a3a32;
-              background: #140808; color: #c9b4a0; font: inherit; cursor: pointer;
-              transition: background 120ms ease, border-color 120ms ease;
-            `;
             btn.addEventListener('click', () => {
                 this.selectedConquestFaction = option.id;
                 if (this.selectedGameMode === 'conquest'
@@ -1115,17 +1151,12 @@ export class StartMenu {
             factionButtons.push({
                 id: option.id,
                 button: btn,
-                accentColor: option.accentColor,
             });
             factionRow.appendChild(btn);
         }
         syncFactionButtonStyles();
 
-        select.addEventListener('change', () => {
-            const nextRealm = normalizeGameMode(select.value);
-            onRealmSelected(nextRealm);
-        });
-        wrapper.append(modeRow, factionRow);
+        wrapper.append(consoleEl, factionRow);
         return wrapper;
     }
 
@@ -1178,13 +1209,21 @@ export class StartMenu {
         this.content.replaceChildren();
         const dialog = document.createElement('section');
         dialog.tabIndex = -1;
-        dialog.className = 'nova-panel nova-dialog nova-dialog-name';
+        dialog.className = 'nova-panel nova-dialog nova-dialog-framed nova-dialog-name';
         dialog.setAttribute('role', 'dialog');
         dialog.setAttribute('aria-modal', 'true');
-        dialog.setAttribute('aria-label', 'Create new pilot');
+        dialog.setAttribute('aria-labelledby', 'nova-new-pilot-heading');
+
+        const header = document.createElement('div');
+        header.className = 'nova-dialog-header';
         const heading = document.createElement('h2');
+        heading.id = 'nova-new-pilot-heading';
         heading.textContent = 'NEW PILOT';
         heading.className = 'nova-dialog-heading';
+        header.appendChild(heading);
+
+        const body = document.createElement('div');
+        body.className = 'nova-dialog-body nova-dialog-body-center';
         const subtitle = document.createElement('p');
         subtitle.textContent = 'Enter your name, Captain';
         subtitle.className = 'nova-dialog-subtitle';
@@ -1195,13 +1234,18 @@ export class StartMenu {
         input.placeholder = 'Pilot name';
         input.value = INITIAL_PLAYER_STATE.pilotName;
         input.className = 'nova-name-input';
+        body.append(subtitle, input);
 
+        const footer = document.createElement('div');
+        footer.className = 'nova-dialog-footer';
         const launch = makeThemedButton('Launch', 'nova-btn-wide');
         const cancel = makeThemedButton('Back', 'nova-btn-wide');
         const actions = document.createElement('div');
         actions.className = 'nova-dialog-actions';
         actions.append(launch, cancel);
-        dialog.append(heading, subtitle, input, actions);
+        footer.appendChild(actions);
+
+        dialog.append(header, body, footer);
         this.content.appendChild(dialog);
         input.focus();
         let submitting = false;
@@ -1254,17 +1298,34 @@ export class EscapeMenu {
     ) {
         ensureStartMenuStyles();
         this.root.className = 'nova-menu-root nova-escape-root';
-        this.card.className = 'nova-panel nova-escape-card';
+        this.card.className = 'nova-panel nova-dialog nova-dialog-framed nova-escape-card';
         this.card.setAttribute('role', 'dialog');
         this.card.setAttribute('aria-modal', 'true');
-        this.card.setAttribute('aria-label', 'Paused');
+        this.card.setAttribute('aria-labelledby', 'nova-escape-heading');
         this.card.tabIndex = -1;
+
+        const header = document.createElement('div');
+        header.className = 'nova-dialog-header';
         const heading = document.createElement('h2');
-        heading.textContent = 'Paused';
-        heading.className = 'nova-escape-heading';
-        const resume = makeThemedButton('Resume', 'nova-btn-full');
-        const mainMenu = makeThemedButton('Return to Main Menu', 'nova-btn-full');
-        this.card.append(heading, resume, mainMenu);
+        heading.id = 'nova-escape-heading';
+        heading.textContent = 'PAUSED';
+        heading.className = 'nova-dialog-heading nova-escape-heading';
+        header.appendChild(heading);
+
+        const body = document.createElement('div');
+        body.className = 'nova-dialog-body nova-dialog-body-center';
+        const subtitle = document.createElement('p');
+        subtitle.className = 'nova-escape-subtitle';
+        subtitle.textContent = 'Flight paused. Resume flight or return to the main menu.';
+        body.appendChild(subtitle);
+
+        const footer = document.createElement('div');
+        footer.className = 'nova-dialog-footer';
+        const resume = makeThemedButton('Resume', 'nova-btn-wide');
+        const mainMenu = makeThemedButton('Return to Main Menu', 'nova-btn-wide');
+        footer.append(resume, mainMenu);
+
+        this.card.append(header, body, footer);
         this.root.appendChild(this.card);
         document.body.appendChild(this.root);
         resume.addEventListener('click', () => {

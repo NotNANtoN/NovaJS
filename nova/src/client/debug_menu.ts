@@ -25,26 +25,93 @@ const LIST_LIMIT = 60;
 const ROOT_ATTRIBUTE = 'data-nova-debug';
 
 const STYLE = `
-[${ROOT_ATTRIBUTE}] { font: 12px/1.35 Geneva, Verdana, sans-serif; color: #c8d0ff; }
-[${ROOT_ATTRIBUTE}] button { font: inherit; color: #e8ecff; background: #1c2350; border: 1px solid #5a66b0;
-  border-radius: 2px; padding: 2px 7px; cursor: pointer; }
-[${ROOT_ATTRIBUTE}] button:hover { background: #2c3778; }
+[${ROOT_ATTRIBUTE}] {
+  --scrollbar-thumb: #787b82;
+  --scrollbar-track: #000000;
+  font: 12px/1.35 Geneva, Verdana, sans-serif;
+  color: #d4d6dc;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+[${ROOT_ATTRIBUTE}] button {
+  font: inherit;
+  color: #f0f1f4;
+  background: linear-gradient(180deg, #3a3c42 0%, #24262b 100%);
+  border: 1px solid #5a5d64;
+  border-radius: 0;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+[${ROOT_ATTRIBUTE}] button:hover:not(:disabled) {
+  background: linear-gradient(180deg, #4b4e56 0%, #303238 100%);
+  border-color: #e8df7a;
+  color: #ffffff;
+}
+[${ROOT_ATTRIBUTE}] button:focus-visible {
+  outline: 1px solid #e8df7a;
+  outline-offset: 1px;
+}
 [${ROOT_ATTRIBUTE}] button:disabled { opacity: .5; cursor: default; }
-[${ROOT_ATTRIBUTE}] input, [${ROOT_ATTRIBUTE}] select { font: inherit; color: #fff; background: #05071a;
-  border: 1px solid #47508f; padding: 2px 4px; box-sizing: border-box; }
-[${ROOT_ATTRIBUTE}] .nd-section { border-top: 1px solid #333c7a; padding: 8px 10px; }
-[${ROOT_ATTRIBUTE}] .nd-section h3 { margin: 0 0 6px; font-size: 12px; color: #9fb0ff; text-transform: uppercase;
-  letter-spacing: .08em; }
+[${ROOT_ATTRIBUTE}] input, [${ROOT_ATTRIBUTE}] select {
+  font: inherit;
+  color: #ffffff;
+  background: #000000;
+  border: 1px solid #5a5d64;
+  border-radius: 0;
+  padding: 2px 4px;
+  box-sizing: border-box;
+}
+[${ROOT_ATTRIBUTE}] input:focus, [${ROOT_ATTRIBUTE}] select:focus {
+  outline: none;
+  border-color: #e8df7a;
+}
+[${ROOT_ATTRIBUTE}] .nd-section { border-top: 1px solid #35373c; padding: 8px 10px; }
+[${ROOT_ATTRIBUTE}] .nd-section h3 {
+  margin: 0 0 6px;
+  font-size: 12px;
+  color: #e8df7a;
+  text-transform: uppercase;
+  letter-spacing: .08em;
+}
 [${ROOT_ATTRIBUTE}] .nd-row { display: flex; gap: 4px; align-items: center; margin: 3px 0; flex-wrap: wrap; }
-[${ROOT_ATTRIBUTE}] .nd-list { max-height: 170px; overflow-y: auto; border: 1px solid #262d63; margin-top: 4px; }
+[${ROOT_ATTRIBUTE}] .nd-list {
+  --scrollbar-thumb: #787b82;
+  --scrollbar-track: #000000;
+  max-height: 170px;
+  overflow-y: auto;
+  border: 1px solid #45474e;
+  background: #000000;
+  margin-top: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+@supports not (scrollbar-color: auto) {
+  [${ROOT_ATTRIBUTE}], [${ROOT_ATTRIBUTE}] .nd-list { scrollbar-width: auto; }
+  [${ROOT_ATTRIBUTE}]::-webkit-scrollbar,
+  [${ROOT_ATTRIBUTE}] .nd-list::-webkit-scrollbar { width: 10px; height: 10px; }
+  [${ROOT_ATTRIBUTE}]::-webkit-scrollbar-track,
+  [${ROOT_ATTRIBUTE}] .nd-list::-webkit-scrollbar-track { background: var(--scrollbar-track); }
+  [${ROOT_ATTRIBUTE}]::-webkit-scrollbar-thumb,
+  [${ROOT_ATTRIBUTE}] .nd-list::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); }
+}
 [${ROOT_ATTRIBUTE}] .nd-item { display: flex; justify-content: space-between; gap: 6px; padding: 2px 4px;
   align-items: center; }
-[${ROOT_ATTRIBUTE}] .nd-item:nth-child(odd) { background: #0b0f2c; }
+[${ROOT_ATTRIBUTE}] .nd-item:nth-child(odd) { background: #101114; }
 [${ROOT_ATTRIBUTE}] .nd-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-[${ROOT_ATTRIBUTE}] .nd-dim { color: #7880b0; }
-[${ROOT_ATTRIBUTE}] .nd-big { width: 100%; padding: 6px; background: #5a1010; border-color: #ff5050;
-  font-weight: bold; color: #ffd0d0; }
-[${ROOT_ATTRIBUTE}] .nd-big:hover { background: #7a1818; }
+[${ROOT_ATTRIBUTE}] .nd-dim { color: #8c9099; }
+[${ROOT_ATTRIBUTE}] .nd-big {
+  width: 100%;
+  padding: 6px;
+  background: linear-gradient(180deg, #8a1916 0%, #5c0d0b 100%);
+  border-color: #a6342e;
+  border-radius: 0;
+  font-weight: bold;
+  color: #ffffff;
+}
+[${ROOT_ATTRIBUTE}] .nd-big:hover:not(:disabled) {
+  background: linear-gradient(180deg, #a6221e 0%, #721310 100%);
+  border-color: #e8df7a;
+}
 `;
 
 type Child = Node | string | undefined | false;
@@ -95,8 +162,8 @@ export class DebugMenu {
         this.button.setAttribute(ROOT_ATTRIBUTE, '');
         Object.assign(this.button.style, {
             position: 'fixed', right: '0', bottom: '0', zIndex: '9000', display: 'none',
-            padding: '3px 0', letterSpacing: '.15em', fontWeight: 'bold',
-            background: '#3a0c0c', borderColor: '#b03030', color: '#ffb0b0',
+            padding: '3px 0', letterSpacing: '.15em', fontWeight: 'bold', borderRadius: '0',
+            background: '#4d0c0b', borderColor: '#8e2420', color: '#f4e8d8',
         });
         this.button.addEventListener('click', () => {
             this.button.blur();
@@ -105,7 +172,7 @@ export class DebugMenu {
 
         this.status = el('div', { className: 'nd-dim' });
         this.message = el('div');
-        Object.assign(this.message.style, { minHeight: '16px', color: '#ffe080', whiteSpace: 'pre-wrap' });
+        Object.assign(this.message.style, { minHeight: '16px', color: '#e8df7a', whiteSpace: 'pre-wrap' });
         const close = el('button', { textContent: 'X', title: 'Close' });
         close.addEventListener('click', () => this.hide());
         const header = el('div', {},
@@ -115,7 +182,7 @@ export class DebugMenu {
                 close),
             this.status, this.message);
         Object.assign(header.style, { padding: '8px 10px', position: 'sticky', top: '0',
-            background: '#080b22', zIndex: '1' });
+            background: '#18191c', borderBottom: '1px solid #45474e', zIndex: '1' });
         (header.firstChild as HTMLElement).style.justifyContent = 'space-between';
         this.body = el('div');
         this.panel = el('div', {}, header, this.body);
@@ -124,8 +191,8 @@ export class DebugMenu {
         this.panel.setAttribute('aria-label', 'Debug menu');
         Object.assign(this.panel.style, {
             position: 'fixed', top: '0', bottom: '0', right: '0', width: '380px', maxWidth: '100vw',
-            overflowY: 'auto', background: 'rgba(6, 8, 26, 0.96)', borderLeft: '2px solid #3b4690',
-            zIndex: '9001', display: 'none', boxShadow: '-4px 0 16px rgba(0,0,0,.6)',
+            overflowY: 'auto', background: 'rgba(8, 8, 10, 0.97)', borderLeft: '2px solid #5a5d64',
+            zIndex: '9001', display: 'none', boxShadow: '-4px 0 16px rgba(0,0,0,.78)',
         });
         // Typing in the panel must not fly the ship: KeyboardPlugin listens on
         // document, so stop text-entry keydown/keypress at the panel (Escape is
@@ -215,7 +282,7 @@ export class DebugMenu {
 
     private say(text: string, isError = false): void {
         this.message.textContent = text;
-        this.message.style.color = isError ? '#ff8080' : '#ffe080';
+        this.message.style.color = isError ? '#e06c65' : '#e8df7a';
     }
 
     /** Wrap an action: report success/failure and refresh the panel. */
@@ -579,7 +646,7 @@ export class DebugMenu {
                     display: 'block',
                     whiteSpace: 'pre-wrap',
                     wordBreak: 'break-word',
-                    color: entry.level === 'error' ? '#ff9898' : '#ffe088',
+                    color: entry.level === 'error' ? '#e67c73' : '#e8df7a',
                     padding: '3px 5px',
                 });
                 row.textContent = `[${timePart}] [${entry.level.toUpperCase()}] [${entry.source}] ${entry.message}`;
