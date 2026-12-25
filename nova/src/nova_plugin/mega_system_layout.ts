@@ -173,31 +173,31 @@ export const MEGA_SOL_MOON_SPECS: Readonly<Record<string, MegaMoonSpec>> = {
     luna: {
         parentName: 'Earth',
         parentIdHint: 'nova:128',
-        offset: [255, -145],
+        offset: [440, -250],
         note: 'Moon of Earth · Tidally locked mare & highland regolith',
     },
     moon: {
         parentName: 'Earth',
         parentIdHint: 'nova:128',
-        offset: [255, -145],
+        offset: [440, -250],
         note: 'Moon of Earth · Tidally locked mare & highland regolith',
     },
     phobos: {
         parentName: 'Mars',
         parentIdHint: 'conquest:sol_mars',
-        offset: [235, -155],
+        offset: [400, -240],
         note: 'Moon of Mars · Captured low-orbit carbonaceous body',
     },
     deimos: {
         parentName: 'Mars',
         parentIdHint: 'conquest:sol_mars',
-        offset: [-275, 180],
+        offset: [-440, 260],
         note: 'Moon of Mars · Outer regolith-blanketed satellite',
     },
     io: {
         parentName: 'Jupiter',
         parentIdHint: 'conquest:sol_jupiter',
-        offset: [235, -125],
+        offset: [420, -220],
         note: 'Moon of Jupiter · Tidally heated volcanic sulfur world',
     },
     europa: {
@@ -339,6 +339,109 @@ export function megaCustomPlanetSubtitle(planetId: string | undefined): string |
     const moonSpec = getMegaMoonSpecById(planetId);
     if (moonSpec) return `Moon of ${moonSpec.parentName}`;
     return MEGA_SOL_PLANET_SUBTITLES[planetId];
+}
+
+const MEGA_PLANETARY_HUB_BY_ID: Readonly<Record<string, string>> = {
+    'nova:128': 'earth',
+    'nova:158': 'mars',
+    'conquest:sol_mars': 'mars',
+    'nova:159': 'jupiter',
+    'nova:160': 'jupiter',
+    'conquest:sol_jupiter': 'jupiter',
+    'conquest:sol_saturn': 'saturn',
+    'conquest:sol_uranus': 'uranus',
+    'conquest:sol_neptune': 'neptune',
+    'conquest:dwarf_pluto': 'pluto',
+};
+
+const MEGA_PLANETARY_HUB_NAMES: ReadonlySet<string> = new Set([
+    'earth',
+    'mars',
+    'jupiter',
+    'saturn',
+    'uranus',
+    'neptune',
+    'pluto',
+]);
+
+const MEGA_RETAIL_PARENT_ID_BY_HUB: Readonly<Record<string, string>> = {
+    earth: 'nova:128',
+    mars: 'nova:158',
+    jupiter: 'nova:159',
+};
+
+/**
+ * Resolves a Sol planet or moon into its local planetary hub key (`'earth'`,
+ * `'mars'`, `'jupiter'`, `'saturn'`, `'uranus'`, `'neptune'`, `'pluto'`) so
+ * parent worlds and their moons share a local-oversupply hub while independent
+ * space stations (e.g. "Titan Station") and standalone bodies return `undefined`.
+ */
+export function resolveMegaPlanetaryHubKey(
+    planetId?: string,
+    planetName?: string,
+): string | undefined {
+    const normalizedId = planetId?.trim().toLowerCase();
+    if (normalizedId) {
+        if (Object.prototype.hasOwnProperty.call(MEGA_PLANETARY_HUB_BY_ID, normalizedId)) {
+            return MEGA_PLANETARY_HUB_BY_ID[normalizedId];
+        }
+        const moonSpecById = getMegaMoonSpecById(normalizedId);
+        if (moonSpecById) {
+            return moonSpecById.parentName.toLowerCase();
+        }
+    }
+    const normalizedName = planetName?.trim().toLowerCase();
+    if (normalizedName) {
+        if (MEGA_PLANETARY_HUB_NAMES.has(normalizedName)) {
+            return normalizedName;
+        }
+        const moonSpecByName = getMegaMoonSpec(normalizedName);
+        if (moonSpecByName) {
+            return moonSpecByName.parentName.toLowerCase();
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Pure synchronous orbital position resolver for any Sol Mega-System stellar:
+ * retail Sol stellars (via `retailResolvedOrbits` or Earth slot 0 fallback),
+ * custom Sol planets (`MEGA_SOL_ORBIT_POSITIONS`), Sol dwarf planets
+ * (`MEGA_DWARF_ORBIT_POSITIONS`), and Sol moons (`parentPos + offset`).
+ */
+export function resolveMegaAnyStellarPosition(
+    planetId: string,
+    retailResolvedOrbits?: ReadonlyMap<string, readonly [number, number]>,
+): readonly [number, number] | undefined {
+    const directRetail = retailResolvedOrbits?.get(planetId);
+    if (directRetail) {
+        return directRetail;
+    }
+    const normalizedId = planetId.trim().toLowerCase();
+    const directCustom = megaCustomPlanetOrbitPosition(normalizedId);
+    if (directCustom) {
+        return directCustom;
+    }
+    if (normalizedId === 'nova:128') {
+        return MEGA_PLANET_ORBIT_SLOTS[0];
+    }
+    const moonSpec = getMegaMoonSpecById(normalizedId)
+        ?? (normalizedId === 'nova:160' ? MEGA_SOL_MOON_SPECS['europa'] : undefined);
+    if (moonSpec) {
+        const hubKey = moonSpec.parentName.toLowerCase();
+        const retailParentId = MEGA_RETAIL_PARENT_ID_BY_HUB[hubKey];
+        const parentPos = (retailParentId ? retailResolvedOrbits?.get(retailParentId) : undefined)
+            ?? retailResolvedOrbits?.get(moonSpec.parentIdHint)
+            ?? megaCustomPlanetOrbitPosition(moonSpec.parentIdHint)
+            ?? (hubKey === 'earth' ? MEGA_PLANET_ORBIT_SLOTS[0] : undefined);
+        if (parentPos) {
+            return [
+                parentPos[0] + moonSpec.offset[0],
+                parentPos[1] + moonSpec.offset[1],
+            ];
+        }
+    }
+    return undefined;
 }
 
 /** Radius inside which ships feel subtle atmospheric solar gravity toward `(0, 0)` (zero pull outside!). */
@@ -574,11 +677,13 @@ const FLAG_UNINHABITED = 0x0020;
 /**
  * Guarantees that the star-centered FFA Mega-System (`ffa_mega`) always has a
  * complete economic mix around the central star:
- * - Earth (`nova:128`, slot 0) remains an inhabited planet (harvestable + port).
- * - At least one inhabited Space Station (cannot be harvested; +25% trade bonus).
+ * - Earth (`nova:128`, slot 0) remains an inhabited planet (port).
+ * - At least one inhabited Space Station (cannot be harvested; +15% trade bonus in Mega-System).
  * - At least one Uninhabited Planet (rich orbital harvesting; cannot sell cargo).
  * Existing retail station / uninhabited flags are preserved verbatim; fallback
- * designations only apply deterministically when a role is missing.
+ * station promotion only considers already-inhabited, landable non-Earth
+ * stellars so uninhabited/unlandable gas giants (e.g. `nova:159` Jupiter) are
+ * never promoted into stations.
  */
 export function resolveMegaSystemStellarRoles(
     stellars: readonly MegaStellarRoleInput[],
@@ -613,12 +718,18 @@ export function resolveMegaSystemStellarRoles(
     }
 
     // Reserve Earth (`nova:128`) at slot 0 as the inhabited starting home planet,
-    // and never promote custom Sol worlds or dwarf planets into inhabited stations.
+    // and never promote custom Sol worlds, dwarf planets, or uninhabited/unlandable
+    // bodies (such as retail Jupiter `nova:159`) into inhabited stations.
     const candidates = sortedIds.filter(id => id !== 'nova:128' && !isMegaCustomPlanetId(id));
+    const stationCandidates = candidates.filter(id => {
+        const prev = result.get(id);
+        return Boolean(prev && prev.inhabited && prev.canLand);
+    });
 
-    if (!hasInhabitedStation && candidates.length >= 2) {
-        // Pick an inner/mid non-Earth slot (prefer slot index 1 of non-Earth stellars)
-        const stationId = candidates[Math.min(1, candidates.length - 1)]!;
+    if (!hasInhabitedStation && candidates.length >= 2 && stationCandidates.length >= 1) {
+        // Pick an inner/mid non-Earth inhabited port (prefer index 1 so Mars stays a market
+        // planet and Europa `nova:160` becomes the Outer-Sol Trade Station).
+        const stationId = stationCandidates[Math.min(1, stationCandidates.length - 1)]!;
         const prev = result.get(stationId)!;
         const nextFlags = (prev.flags | FLAG_CAN_LAND | FLAG_IS_STATION) & ~FLAG_UNINHABITED;
         result.set(stationId, {

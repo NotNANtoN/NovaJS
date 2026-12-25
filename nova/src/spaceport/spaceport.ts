@@ -54,9 +54,9 @@ import {
     getFireSyncLocalState,
 } from '../nova_plugin/fire_sync';
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
-import { isArenaMode, isConquestMode, isFfaMode } from '../nova_plugin/conquest_config';
+import { isArenaMode, isConquestMode, isFfaMegaMode, isFfaMode } from '../nova_plugin/conquest_config';
 import {
-    CONQUEST_STATION_BONUS_PERCENT,
+    conquestStationBonusPercent,
     ConquestAutoSellReport,
     conquestCargoUnitPrice,
     formatConquestAutoSellReceipt,
@@ -1313,13 +1313,18 @@ export class Spaceport extends Menu<Entity> {
                         || hasStoredHangar
                         || autoSellReport.heldOriginItems.length > 0)
                 ) {
+                    const allLocalOversupply = autoSellReport.soldItems.length > 0
+                        && !hasStoredHangar
+                        && autoSellReport.soldItems.every(item => item.provenanceTier === 'local_oversupply');
                     const noticeTitle = autoSellReport.totalCredits > 0 && hasStoredHangar
                         ? 'CARGO SOLD & STORED'
-                        : autoSellReport.totalCredits > 0
-                            ? 'CARGO SOLD'
-                            : hasStoredHangar
-                                ? 'RARE CARGO STORED'
-                                : 'CARGO HELD';
+                        : allLocalOversupply
+                            ? 'LOCAL OVERSUPPLY (-90%)'
+                            : autoSellReport.totalCredits > 0
+                                ? 'CARGO SOLD'
+                                : hasStoredHangar
+                                    ? 'RARE CARGO STORED'
+                                    : 'CARGO HELD';
                     const collectibleIcons: LandingNoticeCollectibleIcon[] = [];
                     for (const item of storedItems) {
                         const profile = getRareMaterialProfile(item.commodity);
@@ -1335,7 +1340,9 @@ export class Spaceport extends Menu<Entity> {
                     const planetIdForSale = this.data?.id ?? this.id;
                     allLandingNotices.unshift({
                         missionId: 'conquest:auto-sell',
-                        kind: (autoSellReport.totalCredits > 0 || hasStoredHangar) ? 'success' : 'failure',
+                        kind: allLocalOversupply
+                            ? 'failure'
+                            : ((autoSellReport.totalCredits > 0 || hasStoredHangar) ? 'success' : 'failure'),
                         title: noticeTitle,
                         text: formatConquestAutoSellReceipt(autoSellReport, this.data?.name),
                         ...(collectibleIcons.length > 0 ? { collectibleIcons } : {}),
@@ -1348,8 +1355,9 @@ export class Spaceport extends Menu<Entity> {
                                     let totalEarned = 0;
                                     let totalTons = 0;
                                     let soldItemCount = 0;
+                                    const stationBonusPct = conquestStationBonusPercent(isFfaMegaMode(landedState));
                                     const stationMult = isSpaceStationStellar(this.data)
-                                        ? (1 + CONQUEST_STATION_BONUS_PERCENT / 100)
+                                        ? (1 + stationBonusPct / 100)
                                         : 1;
                                     for (const item of storedItems) {
                                         try {

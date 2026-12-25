@@ -10,6 +10,7 @@ import { EntityBudgetResource } from './entity_budget';
 import { GameDataResource } from './game_data_resource';
 import { FollowAI, ShootAllWeaponsAI } from './npc_plugin';
 import { ProvocationResource } from './npc_hostility';
+import { PlanetaryVeinReserveResource } from './planetary_harvest_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlayerStoreResource } from './player_state';
 import { SystemIdResource } from './system_id_resource';
@@ -154,6 +155,7 @@ const ConquestBotLifecycleSystem = new System({
         Optional(ConquestBotTransferQueueResource),
         Optional(ConquestTelemetryHookResource),
         Optional(PlayerStoreResource),
+        Optional(PlanetaryVeinReserveResource),
     ] as const,
     step(
         _singleton,
@@ -177,6 +179,7 @@ const ConquestBotLifecycleSystem = new System({
         transferQueue,
         telemetry,
         playerStore,
+        veinReserves,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
@@ -244,6 +247,7 @@ const ConquestBotLifecycleSystem = new System({
             matchController: matchControllerResource,
             telemetry,
             playerStore,
+            veinReserves,
         });
     },
 });

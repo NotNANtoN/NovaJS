@@ -10,7 +10,7 @@ import {
 } from '../display/ore_display_plugin';
 import { combatSellHangarItem } from '../nova_plugin/combat_resources';
 import {
-    CONQUEST_STATION_BONUS_PERCENT,
+    conquestStationBonusPercent,
     getPlanetHangarInventory,
     getRareMaterialProfile,
     isSpaceStationStellar,
@@ -18,6 +18,7 @@ import {
     RARE_MATERIAL_PROFILES,
     removePlanetHangarTons,
 } from '../nova_plugin/conquest_cargo';
+import { isFfaMegaMode } from '../nova_plugin/conquest_config';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { Button } from './button';
@@ -31,6 +32,7 @@ export interface HangarInfoInput {
     readonly entry: PlanetHangarEntry;
     readonly planetName: string;
     readonly isStation: boolean;
+    readonly stationBonusPercent?: number;
 }
 
 function addMaskedText(
@@ -149,11 +151,12 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
                             child.destroy({ children: true });
                         }
                         this.stopAnim();
-                        const { entry, planetName, isStation } = input;
+                        const { entry, planetName, isStation, stationBonusPercent } = input;
+                        const stationPct = stationBonusPercent ?? conquestStationBonusPercent(false);
                         const profile = entry.profile ?? getRareMaterialProfile(entry.commodity);
                         const rarityTag = entry.rarity === 'jackpot' ? 'JACKPOT COLLECTIBLE' : 'RARE MATERIAL';
                         const unitPrice = Math.round(
-                            entry.basePrice * (isStation ? (1 + CONQUEST_STATION_BONUS_PERCENT / 100) : 1),
+                            entry.basePrice * (isStation ? (1 + stationPct / 100) : 1),
                         );
 
                         // Hero showcase well inside upper pane (classic EV Nova monochrome steel framing)
@@ -194,7 +197,7 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
                         }, [
                             `${rarityTag}  •  ${roleLine}`,
                             `Stored at ${planetName}: ${entry.tons}t`,
-                            `Sell Value: ~${formatPrice(unitPrice)} / ton${isStation ? ' (+25% Station)' : ''}`,
+                            `Sell Value: ~${formatPrice(unitPrice)} / ton${isStation ? ` (+${stationPct}% Station)` : ''}`,
                             `Stack Value: ~${formatPrice(unitPrice * entry.tons)}`,
                         ].join('\n'));
 
@@ -229,7 +232,7 @@ export class HangarInfoDialog extends ClassicDialog<HangarInfoInput> {
                             fontSize: 9,
                             fill: 0x9ca3af,
                             lineHeight: 14,
-                        }, 'Tip: Keep 2–3t here for big build discounts, or sell manually when you want credits fast. Space Stations pay +25% bonus.');
+                        }, `Tip: Keep 2–3t here for big build discounts, or sell manually when you want credits fast. Space Stations pay +${stationPct}% bonus.`);
                     },
                 },
             ],
@@ -506,14 +509,15 @@ export class HangarDialog extends Menu<Entity> {
         const planetId = this.planetData?.id ?? playerState?.lastLandedPlanet ?? '';
         const planetName = this.planetData?.name ?? planetId;
         const isStation = isSpaceStationStellar(this.planetData);
-        const stationBonus = isStation ? (1 + CONQUEST_STATION_BONUS_PERCENT / 100) : 1;
+        const stationPct = conquestStationBonusPercent(Boolean(playerState && isFfaMegaMode(playerState)));
+        const stationBonus = isStation ? (1 + stationPct / 100) : 1;
 
         this.entries = getPlanetHangarInventory(playerState?.planetHangar, planetId);
         const totalTons = this.entries.reduce((sum, e) => sum + e.tons, 0);
 
         this.titleText.text = `${planetName} — Hangar Storage`;
         this.headerText.text = `Credits: ${formatPrice(Math.floor(playerState?.credits ?? 0))}   •   Stored at ${planetName}: ${totalTons}t`
-            + (isStation ? '   •   Station +25% Bonus' : '');
+            + (isStation ? `   •   Station +${stationPct}% Bonus` : '');
         this.statusText.text = this.statusMessage || 'Select a collectible to inspect its 3D model, discount role, or sell manually.';
         this.statusText.style.fill = this.statusMessage ? 0xffff00 : 0xd4d4d8;
 
@@ -756,10 +760,12 @@ export class HangarDialog extends Menu<Entity> {
         this.stopHeroAnim();
         this.container.addChild(this.infoDialog.container);
         try {
+            const playerState = this.input?.components.get(PlayerStateComponent);
             await this.infoDialog.show({
                 entry,
                 planetName: this.planetData?.name ?? 'this port',
                 isStation: isSpaceStationStellar(this.planetData),
+                stationBonusPercent: conquestStationBonusPercent(Boolean(playerState && isFfaMegaMode(playerState))),
             });
         } catch (error) {
             console.warn('Failed to display hangar collectible info dialog', error);
@@ -799,8 +805,9 @@ export class HangarDialog extends Menu<Entity> {
                     entry.commodity,
                     sellTons,
                 );
+                const stationPct = conquestStationBonusPercent(isFfaMegaMode(playerState));
                 const stationMult = isSpaceStationStellar(this.planetData)
-                    ? (1 + CONQUEST_STATION_BONUS_PERCENT / 100)
+                    ? (1 + stationPct / 100)
                     : 1;
                 earned = Math.round(removed * entry.basePrice * stationMult);
                 playerState.credits += earned;

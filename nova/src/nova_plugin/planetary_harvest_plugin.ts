@@ -64,11 +64,125 @@ export const DEFAULT_PLANET_RADIUS = 80;
 /** Maximum ship speed (engine units/sec) allowed while harvesting a planet. */
 export const HARVEST_MAX_SPEED = 120;
 /** Base milliseconds required to extract 1 ton of planetary specialty cargo. */
-export const HARVEST_BASE_INTERVAL_MS = 500;
-/** Minimum milliseconds per ton after stacking mining upgrades. */
-export const HARVEST_MIN_INTERVAL_MS = 220;
+export const HARVEST_BASE_INTERVAL_MS = 1_200;
+/** Minimum milliseconds per ton after stacking mining upgrades (before vein fatigue). */
+export const HARVEST_MIN_INTERVAL_MS = 600;
 /** Damage threshold that interrupts active planetary extraction. */
 export const HARVEST_INTERRUPT_SHIELD_DAMAGE = 15;
+
+/** Full fresh vein reserve per planetary extraction body, in tons. */
+export const PLANETARY_VEIN_MAX_RESERVE = 30;
+/** Floor on negative vein reserve so heavily camped bodies still recover cleanly. */
+export const PLANETARY_VEIN_MIN_RESERVE = -60;
+/** Continuous per-body vein regeneration rate, in tons per second. */
+export const PLANETARY_VEIN_REGEN_TONS_PER_SEC = 0.22;
+
+export const HarvestVeinStateCodec = t.union([
+    t.literal('rich'),
+    t.literal('strained'),
+    t.literal('depleted'),
+]);
+export type HarvestVeinState = t.TypeOf<typeof HarvestVeinStateCodec>;
+
+export interface PlanetaryVeinStatus {
+    readonly reserve: number;
+    readonly veinState: HarvestVeinState;
+    readonly intervalMultiplier: number;
+}
+
+interface PlanetaryVeinEntry {
+    reserve: number;
+    updatedAtMs: number;
+}
+
+/**
+ * Server-side shared per-body planetary vein reserve tracker.
+ * Uses lazy timestamp regeneration (no extra StepEvent system) so idle worlds
+ * incur zero tick overhead while active mining slows smoothly under heavy draw:
+ * - `reserve > 0t`: `'rich'` (`1.0x`)
+ * - `-30t <= reserve <= 0t`: `'strained'` (`2.5x`)
+ * - `reserve < -30t`: `'depleted'` (`4.0x`)
+ */
+export class PlanetaryVeinReserveState {
+    readonly maxReserve: number;
+    readonly regenTonsPerSec: number;
+    readonly minReserve: number;
+    private readonly veins = new Map<string, PlanetaryVeinEntry>();
+
+    constructor(
+        maxReserve = PLANETARY_VEIN_MAX_RESERVE,
+        regenTonsPerSec = PLANETARY_VEIN_REGEN_TONS_PER_SEC,
+        minReserve = PLANETARY_VEIN_MIN_RESERVE,
+    ) {
+        this.maxReserve = maxReserve;
+        this.regenTonsPerSec = regenTonsPerSec;
+        this.minReserve = minReserve;
+    }
+
+    private keyFor(planetId: string): string {
+        return planetId.trim().toLowerCase();
+    }
+
+    private regenerateEntry(key: string, nowMs: number): PlanetaryVeinEntry {
+        let entry = this.veins.get(key);
+        if (!entry) {
+            entry = { reserve: this.maxReserve, updatedAtMs: nowMs };
+            this.veins.set(key, entry);
+            return entry;
+        }
+        if (nowMs > entry.updatedAtMs) {
+            const elapsedSec = (nowMs - entry.updatedAtMs) / 1_000;
+            entry.reserve = Math.min(
+                this.maxReserve,
+                entry.reserve + elapsedSec * this.regenTonsPerSec,
+            );
+            entry.updatedAtMs = nowMs;
+        } else if (nowMs < entry.updatedAtMs) {
+            entry.updatedAtMs = nowMs;
+        }
+        return entry;
+    }
+
+    getReserve(planetId: string, nowMs: number): number {
+        const key = this.keyFor(planetId);
+        if (!this.veins.has(key)) {
+            return this.maxReserve;
+        }
+        const entry = this.regenerateEntry(key, nowMs);
+        if (entry.reserve >= this.maxReserve - 1e-6) {
+            this.veins.delete(key);
+            return this.maxReserve;
+        }
+        return entry.reserve;
+    }
+
+    getVeinStatus(planetId: string, nowMs: number): PlanetaryVeinStatus {
+        const reserve = this.getReserve(planetId, nowMs);
+        if (reserve > 0) {
+            return { reserve, veinState: 'rich', intervalMultiplier: 1.0 };
+        }
+        if (reserve >= -30) {
+            return { reserve, veinState: 'strained', intervalMultiplier: 2.5 };
+        }
+        return { reserve, veinState: 'depleted', intervalMultiplier: 4.0 };
+    }
+
+    consume(planetId: string, tons: number, nowMs: number): PlanetaryVeinStatus {
+        const key = this.keyFor(planetId);
+        const entry = this.regenerateEntry(key, nowMs);
+        const draw = Number.isFinite(tons) && tons > 0 ? tons : 0;
+        entry.reserve = Math.max(this.minReserve, entry.reserve - draw);
+        entry.updatedAtMs = nowMs;
+        return this.getVeinStatus(planetId, nowMs);
+    }
+
+    clear(): void {
+        this.veins.clear();
+    }
+}
+
+export const PlanetaryVeinReserveResource =
+    new Resource<PlanetaryVeinReserveState>('PlanetaryVeinReserve');
 
 export const HarvestRequestCodec = t.type({
     active: t.boolean,
@@ -85,14 +199,19 @@ replicationPolicies.register(HarvestRequestComponent, {
 });
 excludeFromStateHash(HarvestRequestComponent.name);
 
-export const HarvestBeamStateCodec = t.type({
-    active: t.boolean,
-    planetId: t.string,
-    planetUuid: t.string,
-    commodity: t.string,
-    rarity: ConquestCargoRarityCodec,
-    progress: t.number,
-});
+export const HarvestBeamStateCodec = t.intersection([
+    t.type({
+        active: t.boolean,
+        planetId: t.string,
+        planetUuid: t.string,
+        commodity: t.string,
+        rarity: ConquestCargoRarityCodec,
+        progress: t.number,
+    }),
+    t.partial({
+        veinState: HarvestVeinStateCodec,
+    }),
+]);
 export type HarvestBeamState = t.TypeOf<typeof HarvestBeamStateCodec>;
 export const HarvestBeamStateComponent =
     new Component<HarvestBeamState>('HarvestBeamStateComponent');
@@ -130,7 +249,12 @@ export function estimatePlanetRadius(hull?: Hull): number {
     return DEFAULT_PLANET_RADIUS;
 }
 
-export function harvestIntervalMs(outfits?: OutfitsState): number {
+export function planetaryHarvestMaxRange(planetRadius: number): number {
+    const margin = Math.min(HARVEST_ORBIT_MARGIN, Math.max(130, planetRadius * 3));
+    return planetRadius + margin;
+}
+
+export function harvestIntervalMs(outfits?: OutfitsState, veinMultiplier = 1): number {
     let interval = HARVEST_BASE_INTERVAL_MS;
     if (outfits) {
         if ((outfits.get('conquest:mining_tractor')?.count ?? 0) > 0) {
@@ -140,7 +264,9 @@ export function harvestIntervalMs(outfits?: OutfitsState): number {
             interval *= 0.70;
         }
     }
-    return Math.max(HARVEST_MIN_INTERVAL_MS, Math.round(interval));
+    const base = Math.max(HARVEST_MIN_INTERVAL_MS, Math.round(interval));
+    const mult = Number.isFinite(veinMultiplier) && veinMultiplier > 0 ? veinMultiplier : 1;
+    return Math.round(base * mult);
 }
 
 export const HarvestPlanetsQuery = new Query([
@@ -229,7 +355,7 @@ export function findHarvestablePlanet(
             continue;
         }
         const planetRadius = estimatePlanetRadius(hull);
-        const maxRange = planetRadius + HARVEST_ORBIT_MARGIN;
+        const maxRange = planetaryHarvestMaxRange(planetRadius);
         const dx = wrappedDelta(planetMov.position.x, shipPosition.x);
         const dy = wrappedDelta(planetMov.position.y, shipPosition.y);
         const distance = Math.hypot(dx, dy);
@@ -472,6 +598,7 @@ export const ServerPlanetaryHarvestSystem = new System({
         Optional(JumpStateComponent),
         Optional(LandingStateComponent),
         Optional(ServerReconciliationResource),
+        Optional(PlanetaryVeinReserveResource),
     ] as const,
     step(
         request,
@@ -494,6 +621,7 @@ export const ServerPlanetaryHarvestSystem = new System({
         jump,
         landing,
         reconciliation,
+        veinReserves,
     ) {
         if (platform !== 'node' || multiplayer.owner === 'server') {
             return;
@@ -565,7 +693,9 @@ export const ServerPlanetaryHarvestSystem = new System({
             return;
         }
 
-        const interval = harvestIntervalMs(outfits);
+        const nowMs = time.time;
+        let veinStatus = veinReserves?.getVeinStatus(candidate.planet.id, nowMs);
+        let interval = harvestIntervalMs(outfits, veinStatus?.intervalMultiplier ?? 1);
         const dtMs = Math.min(100, Math.max(0, time.delta_ms || 16));
         let accum = (runtime.accumMsByShip.get(shipUuid) ?? 0) + dtMs;
         let extracted = 0;
@@ -583,6 +713,10 @@ export const ServerPlanetaryHarvestSystem = new System({
                 break;
             }
             extracted++;
+            if (veinReserves) {
+                veinStatus = veinReserves.consume(candidate.planet.id, 1, nowMs);
+                interval = harvestIntervalMs(outfits, veinStatus.intervalMultiplier);
+            }
         }
 
         if (extracted > 0) {
@@ -600,6 +734,7 @@ export const ServerPlanetaryHarvestSystem = new System({
 
         runtime.accumMsByShip.set(shipUuid, accum);
         const progress = Math.min(1, Math.max(0, Math.round((accum / interval) * 20) / 20));
+        const veinState: HarvestVeinState = veinStatus?.veinState ?? 'rich';
         const existing = entity.components.get(HarvestBeamStateComponent);
         if (
             !existing
@@ -609,6 +744,7 @@ export const ServerPlanetaryHarvestSystem = new System({
             || existing.commodity !== candidate.spec.name
             || existing.rarity !== candidate.spec.rarity
             || existing.progress !== progress
+            || existing.veinState !== veinState
         ) {
             entity.components.set(HarvestBeamStateComponent, {
                 active: true,
@@ -617,6 +753,7 @@ export const ServerPlanetaryHarvestSystem = new System({
                 commodity: candidate.spec.name,
                 rarity: candidate.spec.rarity,
                 progress,
+                veinState,
             });
         }
     },
@@ -663,6 +800,9 @@ export const PlanetaryHarvestPlugin: Plugin = {
             accumMsByShip: new Map(),
             haltedSequenceByShip: new Map(),
         });
+        if (!world.resources.has(PlanetaryVeinReserveResource)) {
+            world.resources.set(PlanetaryVeinReserveResource, new PlanetaryVeinReserveState());
+        }
         world.addComponent(HarvestRequestComponent);
         world.addComponent(HarvestBeamStateComponent);
         const deltaMaker = world.resources.get(DeltaResource);
@@ -687,5 +827,6 @@ export const PlanetaryHarvestPlugin: Plugin = {
         world.removeSystem(ServerPlanetaryHarvestSystem);
         world.removeSystem(PlanetaryHarvestCleanupSystem);
         world.resources.delete(PlanetaryHarvestRuntimeResource);
+        world.resources.delete(PlanetaryVeinReserveResource);
     },
 };

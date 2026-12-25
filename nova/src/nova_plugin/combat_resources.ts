@@ -50,6 +50,7 @@ import {
     playerConquestFaction,
 } from './conquest_config';
 import {
+    resolveMegaAnyStellarPosition,
     resolveMegaSystemOrbitPositions,
     resolveMegaSystemStellarRoles,
 } from './mega_system_layout';
@@ -57,7 +58,7 @@ import {
     addPlanetHangarTons,
     computeOutfitHangarDiscount,
     computeShipHangarDiscount,
-    CONQUEST_STATION_BONUS_PERCENT,
+    conquestStationBonusPercent,
     type ConquestAutoSellReport,
     conquestCommodityInfo,
     evaluateConquestLandingAutoSell,
@@ -1283,6 +1284,7 @@ export class CombatLedger {
         let megaActivePlanetIds: string[] | undefined;
         let megaResolvedOrbits: Map<string, [number, number]> | undefined;
         let megaResolvedRoles: ReturnType<typeof resolveMegaSystemStellarRoles> | undefined;
+        let megaPlanetNames: Map<string, string> | undefined;
         if (isMegaPortAction && system?.planets) {
             const loadedStellars = await Promise.all(
                 system.planets.map(async pid => {
@@ -1302,6 +1304,12 @@ export class CombatLedger {
             megaActivePlanetIds = filteredStellars.map(s => s.id);
             megaResolvedOrbits = resolveMegaSystemOrbitPositions(filteredStellars);
             megaResolvedRoles = resolveMegaSystemStellarRoles(filteredStellars);
+            megaPlanetNames = new Map<string, string>();
+            for (const s of filteredStellars) {
+                if (s.name) {
+                    megaPlanetNames.set(s.id, s.name);
+                }
+            }
         }
 
         // No await is allowed below this point. Recheck after the FINAL catalog
@@ -1447,14 +1455,26 @@ export class CombatLedger {
                         }
                     }
                     const nowMs = Date.now();
+                    const landedMegaPosition = isMegaMode
+                        ? resolveMegaAnyStellarPosition(planet.id, megaResolvedOrbits)
+                        : undefined;
                     const evalResult = evaluateConquestLandingAutoSell({
                         holds: authority.state.holds,
                         landedPlanetId: planet.id,
+                        landedPlanetName: planet.name,
                         landedSystemId: effectiveSystemId,
                         landedSystemPlanets: megaActivePlanetIds ?? system?.planets,
                         faction,
                         landedIsStation,
                         landedInhabited,
+                        isMegaSystem: isMegaMode,
+                        landedPosition: landedMegaPosition,
+                        resolveOriginPosition: isMegaMode
+                            ? (oid) => resolveMegaAnyStellarPosition(oid, megaResolvedOrbits)
+                            : undefined,
+                        resolveOriginName: isMegaMode
+                            ? (oid) => megaPlanetNames?.get(oid)
+                            : undefined,
                         storeRaresInHangar: true,
                         marketMultiplierForCommodity: (commodity) =>
                             matchController.getMarketMultiplier(planet.id, commodity, nowMs),
@@ -1470,6 +1490,9 @@ export class CombatLedger {
                             pid => !sameResourceId(pid, planet.id),
                         );
                         for (const soldItem of evalResult.report.soldItems) {
+                            if (soldItem.provenanceTier === 'local_oversupply') {
+                                continue;
+                            }
                             matchController.recordMarketDelivery(
                                 planet.id,
                                 soldItem.commodity,
@@ -1690,7 +1713,8 @@ export class CombatLedger {
                     : sanitizedState.gameMode;
                 const matchController = this.resolveMatchController(effectiveRealmMode);
                 const nowMs = Date.now();
-                const stationMult = landedIsStation ? (1 + CONQUEST_STATION_BONUS_PERCENT / 100) : 1;
+                const stationBonusPct = conquestStationBonusPercent(isMegaMode);
+                const stationMult = landedIsStation ? (1 + stationBonusPct / 100) : 1;
                 const rawMult = matchController.getMarketMultiplier(planet.id, spec.name, nowMs);
                 const marketMult = Number.isFinite(rawMult)
                     ? Math.max(0.65, Math.min(1.35, Math.round(rawMult * 100) / 100))

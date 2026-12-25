@@ -24,12 +24,15 @@ import {
     NAV_CONTEXT_STEERING_SCRATCH,
     resolveContextSteering,
 } from '../ai_steering';
+import { ARENA_PORT_DEFENSE_ORBIT_RADIUS } from '../arena_protection_component';
 import { computeShipPickupRadius } from '../asteroid_plugin';
 import {
     ConquestCargoRarity,
     conquestCargoRarity,
     conquestCargoUnitPrice,
+    conquestStationBonusPercent,
     evaluateConquestLandingAutoSell,
+    evaluatePlanetaryCargoProvenance,
     planetaryHarvestYieldForPlanet,
 } from '../conquest_cargo';
 import {
@@ -81,6 +84,7 @@ import {
     MEGA_BOT_ROAM_RADIUS,
     MEGA_SAFE_RADIUS,
     MEGA_STAR_KEEPOUT_RADIUS,
+    resolveMegaAnyStellarPosition,
 } from '../mega_system_layout';
 import {
     DisabledComponent,
@@ -104,9 +108,10 @@ import { ProvocationState } from '../npc_hostility';
 import { OutfitsState } from '../outfit_plugin';
 import {
     HARVEST_MAX_SPEED,
-    HARVEST_ORBIT_MARGIN,
     HarvestBeamStateComponent,
     harvestIntervalMs,
+    planetaryHarvestMaxRange,
+    PlanetaryVeinReserveState,
 } from '../planetary_harvest_plugin';
 import {
     BOT_LANDING_DESCENT_DURATION_MS,
@@ -874,6 +879,70 @@ function sellableCargoTonsAtPlanet(
     return sellable;
 }
 
+function isBotShelteredFromExtractionBody(
+    posX: number,
+    posY: number,
+    bodyPos: { x: number; y: number },
+    systemPlanets: readonly ConquestSystemPlanet[],
+): boolean {
+    const safeSq = ARENA_PORT_DEFENSE_ORBIT_RADIUS * ARENA_PORT_DEFENSE_ORBIT_RADIUS;
+    for (let i = 0; i < systemPlanets.length; i++) {
+        const port = systemPlanets[i]!;
+        if (!port.isStation && !port.inhabited) continue;
+        if (wrappedDistSq(posX, posY, port.position.x, port.position.y) <= safeSq) {
+            if (wrappedDistSq(port.position.x, port.position.y, bodyPos.x, bodyPos.y) > safeSq) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function resolveSystemPlanetOrigin(
+    originPlanetId: string,
+    systemPlanets: readonly ConquestSystemPlanet[],
+    isMega: boolean,
+): { position?: readonly [number, number]; name?: string } {
+    for (let i = 0; i < systemPlanets.length; i++) {
+        const sp = systemPlanets[i]!;
+        if (sameResourceId(sp.id, originPlanetId)) {
+            return { position: [sp.position.x, sp.position.y], name: sp.name };
+        }
+    }
+    return {
+        position: isMega ? resolveMegaAnyStellarPosition(originPlanetId) : undefined,
+    };
+}
+
+function hasLocalOversupplyCargoForPlanet(
+    botState: ConquestBotState,
+    planet: ConquestSystemPlanet,
+    systemPlanets: readonly ConquestSystemPlanet[],
+    isMega: boolean,
+): boolean {
+    const cargo = botState.carriedCargo;
+    if (!cargo || cargo.length === 0) return false;
+    for (let i = 0; i < cargo.length; i++) {
+        const entry = cargo[i]!;
+        if (entry.tons <= 0 || !entry.originPlanetId) continue;
+        if (sameResourceId(entry.originPlanetId, planet.id)) continue;
+        const origin = resolveSystemPlanetOrigin(entry.originPlanetId, systemPlanets, isMega);
+        const provenance = evaluatePlanetaryCargoProvenance({
+            originPlanetId: entry.originPlanetId,
+            originPlanetName: origin.name,
+            landedPlanetId: planet.id,
+            landedPlanetName: planet.name,
+            isMegaSystem: isMega,
+            originPosition: origin.position,
+            landedPosition: [planet.position.x, planet.position.y],
+        });
+        if (provenance.isLocalOversupply) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function pickBestSafePlanet(params: {
     systemPlanets: readonly ConquestSystemPlanet[];
     posX: number;
@@ -884,6 +953,7 @@ function pickBestSafePlanet(params: {
     requireSellableForBot?: ConquestBotState;
     preferDifferentFromOrigin?: boolean;
     forHarvest?: boolean;
+    isMega?: boolean;
     marketMultiplierForPlanet?: (planetId: string, commodity: string) => number;
 }): ConquestSystemPlanet | undefined {
     const {
@@ -895,10 +965,12 @@ function pickBestSafePlanet(params: {
         avoidPlanetId,
         requireSellableForBot,
         forHarvest = false,
+        isMega = false,
     } = params;
 
     let best: ConquestSystemPlanet | undefined;
     let bestScore = -Infinity;
+    const stationBonusPct = conquestStationBonusPercent(isMega);
 
     for (let i = 0; i < systemPlanets.length; i++) {
         const planet = systemPlanets[i]!;
@@ -929,22 +1001,43 @@ function pickBestSafePlanet(params: {
         if (requireSellableForBot) {
             const sellable = sellableCargoTonsAtPlanet(requireSellableForBot, planet.id);
             score += Math.min(4.0, sellable * 0.2);
-            if (planet.isStation && sellable > 0) {
-                // Space stations pay +25% bonus on sold cargo!
-                score += 1.8;
-            }
-            if (sellable > 0 && params.marketMultiplierForPlanet && requireSellableForBot.carriedCargo) {
-                let weightedSum = 0;
-                let totalTons = 0;
+            if (sellable > 0 && requireSellableForBot.carriedCargo) {
+                let weightedExpected = 0;
+                let weightedBase = 0;
                 for (const entry of requireSellableForBot.carriedCargo) {
                     if (entry.tons <= 0) continue;
                     if (entry.originPlanetId && sameResourceId(entry.originPlanetId, planet.id)) continue;
-                    weightedSum += entry.tons * params.marketMultiplierForPlanet(planet.id, entry.commodity);
-                    totalTons += entry.tons;
+                    const baseValue = entry.tons * conquestCargoUnitPrice(entry.commodity);
+                    let provenanceMult = 1;
+                    let isLocalOversupply = false;
+                    if (entry.originPlanetId) {
+                        const origin = resolveSystemPlanetOrigin(entry.originPlanetId, systemPlanets, isMega);
+                        const provenance = evaluatePlanetaryCargoProvenance({
+                            originPlanetId: entry.originPlanetId,
+                            originPlanetName: origin.name,
+                            landedPlanetId: planet.id,
+                            landedPlanetName: planet.name,
+                            isMegaSystem: isMega,
+                            originPosition: origin.position,
+                            landedPosition: [planet.position.x, planet.position.y],
+                        });
+                        provenanceMult = provenance.multiplier;
+                        isLocalOversupply = provenance.isLocalOversupply;
+                    }
+                    const stationMult = (!isLocalOversupply && planet.isStation)
+                        ? (1 + stationBonusPct / 100)
+                        : 1;
+                    const mktMult = isLocalOversupply
+                        ? 1
+                        : (params.marketMultiplierForPlanet
+                            ? params.marketMultiplierForPlanet(planet.id, entry.commodity)
+                            : 1);
+                    weightedExpected += baseValue * provenanceMult * stationMult * mktMult;
+                    weightedBase += baseValue;
                 }
-                if (totalTons > 0) {
-                    const avgMult = weightedSum / totalTons;
-                    score += (avgMult - 1) * 8.0;
+                if (weightedBase > 0) {
+                    const avgEffMult = weightedExpected / weightedBase;
+                    score += (avgEffMult - 1) * 10.0;
                 }
             }
         }
@@ -1223,6 +1316,7 @@ export interface ConquestTacticalAIParams {
     matchController?: ConquestMatchController;
     telemetry?: ConquestTelemetryHook;
     playerStore?: StablePilotStoreLookup;
+    veinReserves?: PlanetaryVeinReserveState;
 }
 
 export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
@@ -1243,6 +1337,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
         matchController,
         telemetry,
         playerStore,
+        veinReserves,
     } = params;
 
     const ruleset = matchController?.getRuleset();
@@ -1650,11 +1745,20 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 const sold = evaluateConquestLandingAutoSell({
                     holds,
                     landedPlanetId: planet.id,
+                    landedPlanetName: planet.name,
                     landedSystemId: systemId,
                     landedSystemPlanets: systemPlanets.map(p => p.id),
                     faction: isFfa ? undefined : conquestFactionFromGovt(botState.factionGovt),
                     landedIsStation: planet.isStation,
                     landedInhabited: planet.inhabited,
+                    isMegaSystem: isMega,
+                    landedPosition: [planet.position.x, planet.position.y],
+                    resolveOriginPosition: isMega
+                        ? (oid) => resolveSystemPlanetOrigin(oid, systemPlanets, true).position
+                        : undefined,
+                    resolveOriginName: isMega
+                        ? (oid) => resolveSystemPlanetOrigin(oid, systemPlanets, true).name
+                        : undefined,
                     marketMultiplierForCommodity: matchController
                         ? (commodity) => matchController.getMarketMultiplier(planet.id, commodity, time.time)
                         : undefined,
@@ -1666,6 +1770,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             .filter(p => p.inhabited && !sameResourceId(p.id, planet.id))
                             .map(p => p.id);
                         for (const item of sold.report.soldItems) {
+                            if (item.provenanceTier === 'local_oversupply') {
+                                continue;
+                            }
                             matchController.recordMarketDelivery(
                                 planet.id,
                                 item.commodity,
@@ -2035,6 +2142,54 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             }
         }
 
+        // Provenance-aware market multiplier for unified & RL brains so they naturally
+        // haul planetary ore cross-Sol instead of dumping local moon ore at 0.10x.
+        const rawMarketMultiplierForPlanet = matchController
+            ? (planetId: string, commodity: string) => matchController.getMarketMultiplier(planetId, commodity, time.time)
+            : undefined;
+        const provenanceMarketMultiplierForPlanet = (planetId: string, commodity: string): number => {
+            const mktMult = rawMarketMultiplierForPlanet
+                ? rawMarketMultiplierForPlanet(planetId, commodity)
+                : 1;
+            if (!isMega) {
+                return mktMult;
+            }
+            const cargo = botState.carriedCargo;
+            if (!cargo || cargo.length === 0) {
+                return mktMult;
+            }
+            const landedPlanet = systemPlanets.find(sp => sameResourceId(sp.id, planetId));
+            const landedPos: readonly [number, number] | undefined = landedPlanet
+                ? [landedPlanet.position.x, landedPlanet.position.y]
+                : resolveMegaAnyStellarPosition(planetId);
+            let matchedTons = 0;
+            let weightedMult = 0;
+            for (let ci = 0; ci < cargo.length; ci++) {
+                const entry = cargo[ci]!;
+                if (entry.tons <= 0 || entry.commodity !== commodity) continue;
+                if (entry.originPlanetId && sameResourceId(entry.originPlanetId, planetId)) continue;
+                if (!entry.originPlanetId) {
+                    matchedTons += entry.tons;
+                    weightedMult += entry.tons * mktMult;
+                    continue;
+                }
+                const origin = resolveSystemPlanetOrigin(entry.originPlanetId, systemPlanets, true);
+                const prov = evaluatePlanetaryCargoProvenance({
+                    originPlanetId: entry.originPlanetId,
+                    originPlanetName: origin.name,
+                    landedPlanetId: planetId,
+                    landedPlanetName: landedPlanet?.name,
+                    isMegaSystem: true,
+                    originPosition: origin.position,
+                    landedPosition: landedPos,
+                });
+                const effMult = prov.isLocalOversupply ? prov.multiplier : prov.multiplier * mktMult;
+                matchedTons += entry.tons;
+                weightedMult += entry.tons * effMult;
+            }
+            return matchedTons > 0 ? weightedMult / matchedTons : mktMult;
+        };
+
         // Unified End-to-End Zero-STE Pure-BitNet Brain (`unified_ffa_w1a1_v1`)
         // Directly drives flight, weapons, docking, and harvesting in one shared trunk!
         const unifiedWeights = isMega
@@ -2096,9 +2251,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 minOutfitCost: minUpgradeCost,
                 ffaRankNorm: 0.5,
                 nowMs: time.time,
-                marketMultiplierForPlanet: matchController
-                    ? (planetId, commodity) => matchController.getMarketMultiplier(planetId, commodity, time.time)
-                    : undefined,
+                marketMultiplierForPlanet: provenanceMarketMultiplierForPlanet,
                 entities,
                 gameData,
                 weights: unifiedWeights,
@@ -2132,7 +2285,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         for (let pi = 0; pi < systemPlanets.length; pi++) {
                             const pl = systemPlanets[pi]!;
                             if (pl.isStation || pl.inhabited) continue;
-                            const maxR = pl.radius + HARVEST_ORBIT_MARGIN;
+                            if (isBotShelteredFromExtractionBody(posX, posY, pl.position, systemPlanets)) {
+                                continue;
+                            }
+                            const maxR = planetaryHarvestMaxRange(pl.radius);
                             if (wrappedDistSq(posX, posY, pl.position.x, pl.position.y) <= maxR * maxR) {
                                 harvPlanet = pl;
                                 break;
@@ -2145,7 +2301,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                 harvPlanet.name,
                                 harvPlanet.inhabited,
                             );
-                            const interval = harvestIntervalMs(selfOutfits);
+                            let veinStatus = veinReserves?.getVeinStatus(harvPlanet.id, time.time);
+                            let interval = harvestIntervalMs(selfOutfits, veinStatus?.intervalMultiplier ?? 1);
                             const dtMs = Math.min(100, Math.max(0, time.delta_ms || 16));
                             let accum = (runtime.botHarvestAccumMsByBot.get(botUuid) ?? 0) + dtMs;
                             let extracted = 0;
@@ -2161,6 +2318,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                 );
                                 if (added <= 0) break;
                                 extracted += added;
+                                if (veinReserves) {
+                                    veinStatus = veinReserves.consume(harvPlanet.id, added, time.time);
+                                    interval = harvestIntervalMs(selfOutfits, veinStatus.intervalMultiplier);
+                                }
                             }
                             runtime.botHarvestAccumMsByBot.set(botUuid, accum);
                             if (extracted > 0) {
@@ -2173,6 +2334,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                 );
                             }
                             const progress = Math.min(1, Math.max(0, Math.round((accum / interval) * 20) / 20));
+                            const veinState = veinStatus?.veinState ?? 'rich';
                             const existingBeam = botEntity.components.get(HarvestBeamStateComponent);
                             const planetUuid = harvPlanet.uuid ?? `planet ${harvPlanet.id}`;
                             if (
@@ -2180,6 +2342,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                 || !existingBeam.active
                                 || existingBeam.planetId !== harvPlanet.id
                                 || existingBeam.progress !== progress
+                                || existingBeam.veinState !== veinState
                             ) {
                                 botEntity.components.set(HarvestBeamStateComponent, {
                                     active: true,
@@ -2188,6 +2351,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                     commodity: spec.name,
                                     rarity: spec.rarity,
                                     progress,
+                                    veinState,
                                 });
                             }
                             didHarvestOrLand = true;
@@ -2235,9 +2399,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 ores,
                 systemPlanets,
                 planetDangerMap: tactical.planetDangerMap,
-                marketMultiplierForPlanet: matchController
-                    ? (planetId, commodity) => matchController.getMarketMultiplier(planetId, commodity, time.time)
-                    : undefined,
+                marketMultiplierForPlanet: provenanceMarketMultiplierForPlanet,
                 dyingHazards: dyingShipHazardsScratch,
                 currentTargetUuid: targetComp.target,
                 entities,
@@ -2297,9 +2459,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     botIdForTelemetry,
                     macroWeights: getMacroWeightsForBot(botEntity, botState.botId, ruleset),
                     telemetry,
-                    marketMultiplierForPlanet: matchController
-                        ? (planetId, commodity) => matchController.getMarketMultiplier(planetId, commodity, time.time)
-                        : undefined,
+                    marketMultiplierForPlanet: provenanceMarketMultiplierForPlanet,
                     switchBotMode,
                     clearHarvestBeam: () => clearBotHarvestBeam(botEntity, botUuid, runtime),
                     enterRetreat,
@@ -2606,6 +2766,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         && (
                             !isPlanetSafeForBot(destPlanet, tactical, selfProfile.combatRating)
                             || (carriedTons > 0 && sellableCargoTonsAtPlanet(botState, destPlanet.id) <= 0)
+                            || (isMega && carriedTons > 0 && hasLocalOversupplyCargoForPlanet(botState, destPlanet, systemPlanets, true))
                         )
                     ) {
                         destPlanet = undefined;
@@ -2619,10 +2780,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             selfRating: selfProfile.combatRating,
                             avoidPlanetId: carriedTons <= 0 ? brain.avoidPlanetId : undefined,
                             requireSellableForBot: carriedTons > 0 ? botState : undefined,
-                            marketMultiplierForPlanet: matchController
-                                ? (planetId, commodity) =>
-                                    matchController.getMarketMultiplier(planetId, commodity, time.time)
-                                : undefined,
+                            isMega,
+                            marketMultiplierForPlanet: rawMarketMultiplierForPlanet,
                         });
                     }
                 }
@@ -2831,10 +2990,16 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 const pdy = wrappedDelta(posY, harvestPlanet.position.y);
                 const dist = Math.hypot(pdx, pdy);
                 const orbitStandoff = Math.max(135, Math.min(185, harvestPlanet.radius + 75));
-                const maxHarvestRange = harvestPlanet.radius + HARVEST_ORBIT_MARGIN;
+                const maxHarvestRange = planetaryHarvestMaxRange(harvestPlanet.radius);
                 const speed = Math.hypot(movement.velocity.x, movement.velocity.y);
                 const underFire = tactical.lastDamagedAt !== undefined
                     && (time.time - tactical.lastDamagedAt) < 1_500;
+                const shelteredFromBody = isBotShelteredFromExtractionBody(
+                    posX,
+                    posY,
+                    harvestPlanet.position,
+                    systemPlanets,
+                );
 
                 // Approach & station-keep smoothly inside orbital harvest range
                 steerBotWithContextEvasion({
@@ -2859,7 +3024,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     hostileAvoidRadius: 520,
                 });
 
-                if (dist <= maxHarvestRange && speed < HARVEST_MAX_SPEED && !underFire) {
+                if (dist <= maxHarvestRange && speed < HARVEST_MAX_SPEED && !underFire && !shelteredFromBody) {
                     const spec = planetaryHarvestYieldForPlanet(
                         harvestPlanet.id,
                         systemId,
@@ -2867,7 +3032,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         harvestPlanet.inhabited,
                     );
                     const effectiveOutfits: OutfitsState | undefined = selfOutfits;
-                    const interval = harvestIntervalMs(effectiveOutfits);
+                    let veinStatus = veinReserves?.getVeinStatus(harvestPlanet.id, time.time);
+                    let interval = harvestIntervalMs(effectiveOutfits, veinStatus?.intervalMultiplier ?? 1);
                     const dtMs = Math.min(100, Math.max(0, time.delta_ms || 16));
                     let accum = (runtime.botHarvestAccumMsByBot.get(botUuid) ?? 0) + dtMs;
                     let extracted = 0;
@@ -2884,6 +3050,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         );
                         if (added <= 0) break;
                         extracted += added;
+                        if (veinReserves) {
+                            veinStatus = veinReserves.consume(harvestPlanet.id, added, time.time);
+                            interval = harvestIntervalMs(effectiveOutfits, veinStatus.intervalMultiplier);
+                        }
                     }
                     runtime.botHarvestAccumMsByBot.set(botUuid, accum);
                     if (extracted > 0) {
@@ -2896,6 +3066,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         );
                     }
                     const progress = Math.min(1, Math.max(0, Math.round((accum / interval) * 20) / 20));
+                    const veinState = veinStatus?.veinState ?? 'rich';
                     const existingBeam = botEntity.components.get(HarvestBeamStateComponent);
                     const planetUuid = harvestPlanet.uuid ?? `planet ${harvestPlanet.id}`;
                     if (
@@ -2903,6 +3074,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         || !existingBeam.active
                         || existingBeam.planetId !== harvestPlanet.id
                         || existingBeam.progress !== progress
+                        || existingBeam.veinState !== veinState
                     ) {
                         botEntity.components.set(HarvestBeamStateComponent, {
                             active: true,
@@ -2911,6 +3083,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             commodity: spec.name,
                             rarity: spec.rarity,
                             progress,
+                            veinState,
                         });
                     }
                 } else {
@@ -2952,6 +3125,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         selfRating: selfProfile.combatRating,
                         avoidPlanetId: carriedTons <= 0 ? brain.avoidPlanetId : undefined,
                         requireSellableForBot: carriedTons > 0 ? botState : undefined,
+                        isMega,
+                        marketMultiplierForPlanet: rawMarketMultiplierForPlanet,
                     });
                     // Direct dock check if already right on the planet (keeps single-step upgrade test crisp!)
                     if (

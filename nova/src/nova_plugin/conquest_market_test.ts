@@ -292,21 +292,21 @@ describe('Sol Economy — Planet Roles, Live Supply & Demand & Comets', () => {
         const earthPos = orbits.get('nova:128')!;
         const lunaPos = orbits.get('conquest:moon_luna')!;
         const earthLunaDist = Math.hypot(lunaPos[0] - earthPos[0], lunaPos[1] - earthPos[1]);
-        expect(earthLunaDist).toBeCloseTo(Math.hypot(255, -145), 1);
-        expect(earthLunaDist).toBeGreaterThan(260);
+        expect(earthLunaDist).toBeCloseTo(Math.hypot(440, -250), 1);
+        expect(earthLunaDist).toBeGreaterThan(450);
 
         const marsPos = orbits.get('nova:158')!;
         const phobosPos = orbits.get('conquest:moon_phobos')!;
         const deimosPos = orbits.get('conquest:moon_deimos')!;
-        expect(Math.hypot(phobosPos[0] - marsPos[0], phobosPos[1] - marsPos[1])).toBeCloseTo(Math.hypot(235, -155), 1);
-        expect(Math.hypot(phobosPos[0] - marsPos[0], phobosPos[1] - marsPos[1])).toBeGreaterThan(260);
-        expect(Math.hypot(deimosPos[0] - marsPos[0], deimosPos[1] - marsPos[1])).toBeCloseTo(Math.hypot(-275, 180), 1);
-        expect(Math.hypot(deimosPos[0] - marsPos[0], deimosPos[1] - marsPos[1])).toBeGreaterThan(260);
+        expect(Math.hypot(phobosPos[0] - marsPos[0], phobosPos[1] - marsPos[1])).toBeCloseTo(Math.hypot(400, -240), 1);
+        expect(Math.hypot(phobosPos[0] - marsPos[0], phobosPos[1] - marsPos[1])).toBeGreaterThan(450);
+        expect(Math.hypot(deimosPos[0] - marsPos[0], deimosPos[1] - marsPos[1])).toBeCloseTo(Math.hypot(-440, 260), 1);
+        expect(Math.hypot(deimosPos[0] - marsPos[0], deimosPos[1] - marsPos[1])).toBeGreaterThan(450);
 
         const jupiterPos = orbits.get('nova:159')!;
         const ioPos = orbits.get('conquest:moon_io')!;
-        expect(Math.hypot(ioPos[0] - jupiterPos[0], ioPos[1] - jupiterPos[1])).toBeCloseTo(Math.hypot(235, -125), 1);
-        expect(Math.hypot(ioPos[0] - jupiterPos[0], ioPos[1] - jupiterPos[1])).toBeGreaterThan(260);
+        expect(Math.hypot(ioPos[0] - jupiterPos[0], ioPos[1] - jupiterPos[1])).toBeCloseTo(Math.hypot(420, -220), 1);
+        expect(Math.hypot(ioPos[0] - jupiterPos[0], ioPos[1] - jupiterPos[1])).toBeGreaterThan(450);
 
         // Safe-orbit anti-exploit: findHarvestablePlanet rejects harvesting at Earth/Mars centers AND anywhere inside 220u port defense
         const harvestRows = [

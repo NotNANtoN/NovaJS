@@ -10,6 +10,10 @@ import {
     ConquestFaction,
     conquestHomePlanetForFaction,
 } from './conquest_config';
+import {
+    resolveMegaAnyStellarPosition,
+    resolveMegaPlanetaryHubKey,
+} from './mega_system_layout';
 import type { CargoHold } from './player_state';
 
 export const ConquestCargoRarityCodec = t.union([
@@ -366,20 +370,21 @@ export function isPlanetHarvestable(
 }
 
 const DWARF_PLANET_SPECIALTY_BY_ID: Readonly<Record<string, string>> = {
-    'conquest:sol_mercury': 'platinum-group metals',
-    'conquest:sol_venus': 'superconducting lattice',
+    'conquest:sol_mercury': 'refined metal',
+    'conquest:sol_venus': 'fuel isotopes',
     'conquest:sol_mars': 'industrial alloys',
     'conquest:sol_jupiter': 'metallic hydrogen',
+    'nova:159': 'metallic hydrogen',
     'conquest:sol_saturn': 'helium-3 isotope',
     'conquest:sol_uranus': 'helium-3 isotope',
-    'conquest:sol_neptune': 'exotic matter',
+    'conquest:sol_neptune': 'metallic hydrogen',
     'conquest:dwarf_ceres': 'platinum-group metals',
     'conquest:dwarf_pluto': 'helium-3 isotope',
     'conquest:dwarf_haumea': 'superconducting lattice',
     'conquest:dwarf_makemake': 'metallic hydrogen',
     'conquest:dwarf_eris': 'superconducting lattice',
     'conquest:dwarf_2026_ed138': 'exotic matter',
-    'conquest:moon_luna': 'helium-3 isotope',
+    'conquest:moon_luna': 'refined metal',
     'conquest:moon_phobos': 'refined metal',
     'conquest:moon_deimos': 'silicates',
     'conquest:moon_io': 'industrial alloys',
@@ -421,7 +426,7 @@ export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
         iconId: 'conquest:ore_helium3',
         symbol: '[He3]',
         roleTag: 'Speed & Energy',
-        origin: 'Pluto, icy moons, and solar-wind-exposed inner belt rock',
+        origin: 'Saturn, Uranus, Pluto, Triton, and solar-wind-exposed belt rock',
         lore: 'Aneutronic fusion fuel prized by high-thrust drive engineers. Solar wind implants trace He-3 into airless regolith over billions of years; concentrating pure canisters cuts reactor and drive-core fabrication costs sharply.',
         discountLabel: '-25% Speed, Thrusters & Reactors (uses 2t)',
         discountPercent: 25,
@@ -447,7 +452,7 @@ export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
         iconId: 'conquest:ore_metallic_hydrogen',
         symbol: '[MH2]',
         roleTag: 'Heavy Warships',
-        origin: 'Makemake, outer belts, and deep-space comets',
+        origin: 'Jupiter, Neptune, Makemake, outer belts, and deep-space comets',
         lore: 'Metastable room-temperature metallic hydrogen stabilized under megabar pressures. Packs several times the specific impulse of standard fusion slush, making it coveted by heavy warship yards.',
         discountLabel: '-25% Medium & Heavy Warships (uses 3t)',
         discountPercent: 25,
@@ -999,6 +1004,144 @@ export function planetaryHarvestYieldForPlanet(
     return CATALOG_BY_LOWER.get(name.toLowerCase())!;
 }
 
+export type CargoProvenanceTier = 'standard' | 'local_oversupply' | 'regional' | 'cross_sol';
+
+export const MEGA_LOCAL_HAUL_MIN_DISTANCE = 700;
+export const MEGA_REGIONAL_HAUL_FULL_DISTANCE = 2_200;
+export const MEGA_CROSS_SOL_MAX_DISTANCE = 4_200;
+export const MEGA_LOCAL_OVERSUPPLY_MULTIPLIER = 0.10;
+export const MEGA_REGIONAL_MIN_MULTIPLIER = 0.50;
+export const MEGA_CROSS_SOL_MAX_MULTIPLIER = 1.55;
+export const MEGA_STATION_BONUS_PERCENT = 15;
+
+export interface PlanetaryCargoProvenanceInput {
+    readonly originPlanetId?: string;
+    readonly originPlanetName?: string;
+    readonly landedPlanetId: string;
+    readonly landedPlanetName?: string;
+    readonly isMegaSystem?: boolean;
+    readonly originPosition?: readonly [number, number];
+    readonly landedPosition?: readonly [number, number];
+}
+
+export interface PlanetaryCargoProvenanceResult {
+    readonly isLocalOversupply: boolean;
+    readonly multiplier: number;
+    readonly tier: CargoProvenanceTier;
+    readonly distance?: number;
+    readonly originHubKey?: string;
+    readonly landedHubKey?: string;
+    readonly label?: string;
+    readonly localOversupplyReason?: string;
+}
+
+/**
+ * Evaluates distance and planetary-hub provenance valuation for harvested cargo:
+ * - Asteroid, comet, swarm, and combat salvage cargo (`originPlanetId === undefined`)
+ *   always keeps `1.00x` with zero local oversupply penalty.
+ * - Planetary cargo delivered to a port in the same planetary hub (e.g. Luna -> Earth,
+ *   Phobos/Deimos -> Mars, Jupiter/Io/Ganymede/Callisto -> Europa) OR hauled `< 700u`
+ *   triggers `local_oversupply` (`0.10x`, no station bonus, no hangar auto-storage).
+ * - Non-local planetary cargo in Sol Mega-System (`isMegaSystem === true`) scales
+ *   smoothly with haul distance:
+ *   - `700u <= d < 2,200u`: linear `0.50x -> 1.00x` (`'regional'`)
+ *   - `2,200u <= d <= 4,200u+`: linear `1.00x -> 1.55x` capped at `1.55x` (`'cross_sol'`)
+ */
+export function evaluatePlanetaryCargoProvenance(
+    input: PlanetaryCargoProvenanceInput,
+): PlanetaryCargoProvenanceResult {
+    if (!input.originPlanetId) {
+        return {
+            isLocalOversupply: false,
+            multiplier: 1,
+            tier: 'standard',
+        };
+    }
+
+    const originHubKey = resolveMegaPlanetaryHubKey(input.originPlanetId, input.originPlanetName);
+    const landedHubKey = resolveMegaPlanetaryHubKey(input.landedPlanetId, input.landedPlanetName);
+    const hasPositions = Boolean(
+        input.originPosition
+        && input.landedPosition
+        && Number.isFinite(input.originPosition[0])
+        && Number.isFinite(input.originPosition[1])
+        && Number.isFinite(input.landedPosition[0])
+        && Number.isFinite(input.landedPosition[1]),
+    );
+    const distance = hasPositions
+        ? Math.hypot(
+            input.landedPosition![0] - input.originPosition![0],
+            input.landedPosition![1] - input.originPosition![1],
+        )
+        : undefined;
+
+    const isSameHub = Boolean(originHubKey && landedHubKey && originHubKey === landedHubKey);
+    const isTooClose = distance !== undefined && distance < MEGA_LOCAL_HAUL_MIN_DISTANCE;
+
+    if (isSameHub || isTooClose) {
+        return {
+            isLocalOversupply: true,
+            multiplier: MEGA_LOCAL_OVERSUPPLY_MULTIPLIER,
+            tier: 'local_oversupply',
+            ...(distance !== undefined ? { distance } : {}),
+            ...(originHubKey ? { originHubKey } : {}),
+            ...(landedHubKey ? { landedHubKey } : {}),
+            label: 'Local Oversupply -90%',
+            localOversupplyReason: isSameHub
+                ? 'Local orbital authority harvests its own moons via automated mass-drivers — haul to another planetary hub for full export value.'
+                : 'Short-hop haul (< 700u) is saturated by local mass-drivers — haul farther across Sol for full export value.',
+        };
+    }
+
+    if (input.isMegaSystem && distance !== undefined) {
+        if (distance < MEGA_REGIONAL_HAUL_FULL_DISTANCE) {
+            const frac = (distance - MEGA_LOCAL_HAUL_MIN_DISTANCE)
+                / (MEGA_REGIONAL_HAUL_FULL_DISTANCE - MEGA_LOCAL_HAUL_MIN_DISTANCE);
+            const multiplier = MEGA_REGIONAL_MIN_MULTIPLIER
+                + frac * (1 - MEGA_REGIONAL_MIN_MULTIPLIER);
+            const diffPct = Math.round((multiplier - 1) * 100);
+            return {
+                isLocalOversupply: false,
+                multiplier,
+                tier: 'regional',
+                distance,
+                ...(originHubKey ? { originHubKey } : {}),
+                ...(landedHubKey ? { landedHubKey } : {}),
+                label: diffPct < 0 ? `Regional ${diffPct}%` : 'Regional',
+            };
+        }
+
+        const frac = Math.min(
+            1,
+            (distance - MEGA_REGIONAL_HAUL_FULL_DISTANCE)
+                / (MEGA_CROSS_SOL_MAX_DISTANCE - MEGA_REGIONAL_HAUL_FULL_DISTANCE),
+        );
+        const multiplier = Math.min(
+            MEGA_CROSS_SOL_MAX_MULTIPLIER,
+            1 + frac * (MEGA_CROSS_SOL_MAX_MULTIPLIER - 1),
+        );
+        const diffPct = Math.round((multiplier - 1) * 100);
+        return {
+            isLocalOversupply: false,
+            multiplier,
+            tier: 'cross_sol',
+            distance,
+            ...(originHubKey ? { originHubKey } : {}),
+            ...(landedHubKey ? { landedHubKey } : {}),
+            label: diffPct > 0 ? `Cross-Sol +${diffPct}%` : 'Cross-Sol',
+        };
+    }
+
+    return {
+        isLocalOversupply: false,
+        multiplier: 1,
+        tier: 'standard',
+        ...(distance !== undefined ? { distance } : {}),
+        ...(originHubKey ? { originHubKey } : {}),
+        ...(landedHubKey ? { landedHubKey } : {}),
+    };
+}
+
 export interface ConquestAutoSellItem {
     commodity: string;
     tons: number;
@@ -1007,6 +1150,10 @@ export interface ConquestAutoSellItem {
     bonusPercent?: number;
     bonusLabel?: string;
     marketMultiplier?: number;
+    provenanceMultiplier?: number;
+    provenanceTier?: CargoProvenanceTier;
+    provenanceLabel?: string;
+    localOversupplyReason?: string;
 }
 
 export interface ConquestStoredHangarItem {
@@ -1031,6 +1178,7 @@ export interface ConquestAutoSellReport {
     totalTonsStored?: number;
     totalCredits: number;
     uninhabited?: boolean;
+    localOversupplyNote?: string;
 }
 
 export interface ConquestAutoSellEvaluation {
@@ -1043,6 +1191,10 @@ export const CONQUEST_FRONTIER_PORT_BONUS_PERCENT = 25;
 export const CONQUEST_OUTPOST_BONUS_PERCENT = 20;
 export const CONQUEST_STATION_BONUS_PERCENT = 25;
 
+export function conquestStationBonusPercent(isMegaSystem?: boolean): number {
+    return isMegaSystem ? MEGA_STATION_BONUS_PERCENT : CONQUEST_STATION_BONUS_PERCENT;
+}
+
 /**
  * Evaluates origin-aware landing auto-sell (and optional rare-collectible
  * Hangar storage) for Arena / Conquest modes:
@@ -1050,33 +1202,46 @@ export const CONQUEST_STATION_BONUS_PERCENT = 25;
  * - Uninhabited worlds (`landedInhabited === false`) have no market: 0 cargo sells.
  * - Planetary-harvested cargo (`originPlanetId` set) is NEVER sold at its
  *   origin planet (`sameResourceId(originPlanetId, landedPlanetId)`).
- * - When `storeRaresInHangar` is true, `rare` and `jackpot` collectibles transfer
- *   automatically into the landed planet's local Hangar Storage instead of
- *   auto-liquidating, while bulk/industrial cargo auto-sells!
- * - Selling at an inhabited Space Station (`landedIsStation === true`) grants
- *   a +25% Space Station trade bonus on all sold cargo!
+ * - Planetary provenance is evaluated BEFORE Hangar storage: local-hub / short-hop
+ *   (`< 700u`) planetary cargo triggers `local_oversupply` (`0.10x` payout, zero
+ *   station bonus, never auto-stored in Hangar).
+ * - When `storeRaresInHangar` is true and the cargo is NOT `local_oversupply`,
+ *   `rare` and `jackpot` collectibles transfer automatically into the landed
+ *   planet's local Hangar Storage instead of auto-liquidating.
+ * - Selling at an inhabited Space Station grants `+15%` in `ffa_mega` (`+25%` in
+ *   Team Conquest) on non-local cargo.
  * - Optional `marketMultiplierForCommodity` applies live Supply & Demand scaling
- *   (`[0.65, 1.35]`) on top of base/bonus pricing.
+ *   (`[0.65, 1.35]`) on top of base/bonus pricing for non-local cargo.
  */
 export function evaluateConquestLandingAutoSell(params: {
     holds: readonly CargoHold[];
     landedPlanetId: string;
+    landedPlanetName?: string;
     landedSystemId?: string;
     landedSystemPlanets?: readonly string[];
     faction?: ConquestFaction;
     landedIsStation?: boolean;
     landedInhabited?: boolean;
+    isMegaSystem?: boolean;
+    landedPosition?: readonly [number, number];
+    resolveOriginPosition?: (originPlanetId: string) => readonly [number, number] | undefined;
+    resolveOriginName?: (originPlanetId: string) => string | undefined;
     storeRaresInHangar?: boolean;
     marketMultiplierForCommodity?: (commodity: string) => number;
 }): ConquestAutoSellEvaluation {
     const {
         holds,
         landedPlanetId,
+        landedPlanetName,
         landedSystemId,
         landedSystemPlanets,
         faction,
         landedIsStation = false,
         landedInhabited = true,
+        isMegaSystem = false,
+        landedPosition,
+        resolveOriginPosition,
+        resolveOriginName,
         storeRaresInHangar = false,
         marketMultiplierForCommodity,
     } = params;
@@ -1087,6 +1252,7 @@ export function evaluateConquestLandingAutoSell(params: {
     let totalTonsSold = 0;
     let totalTonsStored = 0;
     let totalCredits = 0;
+    let localOversupplyNote: string | undefined;
 
     if (!landedInhabited) {
         for (const hold of holds) {
@@ -1118,6 +1284,9 @@ export function evaluateConquestLandingAutoSell(params: {
         };
     }
 
+    const stationBonusPercent = conquestStationBonusPercent(isMegaSystem);
+    const resolvedLandedPosition = landedPosition
+        ?? (isMegaSystem ? resolveMegaAnyStellarPosition(landedPlanetId) : undefined);
     const homePlanetId = faction ? conquestHomePlanetForFaction(faction) : undefined;
     const landedInFrontier = landedSystemId === CONQUEST_FRONTIER_SYSTEM;
     const landedAtHomePlanet = homePlanetId !== undefined
@@ -1170,9 +1339,31 @@ export function evaluateConquestLandingAutoSell(params: {
         }
 
         const spec = conquestCommodityInfo(hold.commodity);
+        const originPosition = hold.originPlanetId
+            ? (resolveOriginPosition?.(hold.originPlanetId)
+                ?? (isMegaSystem ? resolveMegaAnyStellarPosition(hold.originPlanetId) : undefined))
+            : undefined;
+        const originPlanetName = hold.originPlanetId
+            ? resolveOriginName?.(hold.originPlanetId)
+            : undefined;
+        const provenance = evaluatePlanetaryCargoProvenance({
+            originPlanetId: hold.originPlanetId,
+            originPlanetName,
+            landedPlanetId,
+            landedPlanetName,
+            isMegaSystem,
+            originPosition,
+            landedPosition: resolvedLandedPosition,
+        });
 
-        if (storeRaresInHangar && (spec.rarity === 'rare' || spec.rarity === 'jackpot')) {
-            const estBonus = landedIsStation ? (1 + CONQUEST_STATION_BONUS_PERCENT / 100) : 1;
+        // Evaluate provenance BEFORE Hangar auto-storage so local-hub/short-hop
+        // rares can never be laundered into free Hangar stock or Outfitter discounts!
+        if (
+            storeRaresInHangar
+            && !provenance.isLocalOversupply
+            && (spec.rarity === 'rare' || spec.rarity === 'jackpot')
+        ) {
+            const estBonus = landedIsStation ? (1 + stationBonusPercent / 100) : 1;
             const estMult = marketMultiplierForCommodity?.(spec.name) ?? 1;
             const estCredits = Math.round(tons * spec.basePrice * estBonus * estMult);
             totalTonsStored += tons;
@@ -1194,41 +1385,53 @@ export function evaluateConquestLandingAutoSell(params: {
         let bonusPercent = 0;
         let bonusLabel: string | undefined;
 
-        if (landedIsStation) {
-            bonusPercent = CONQUEST_STATION_BONUS_PERCENT;
-            bonusLabel = `Station +${bonusPercent}%`;
-        } else if (hold.originPlanetId) {
-            const originSystem = hold.originSystemId ?? conquestSystemForPlanet(hold.originPlanetId);
-            const isSameSystem = Boolean(
-                (originSystem !== undefined
-                    && landedSystemId !== undefined
-                    && sameResourceId(originSystem, landedSystemId))
-                || landedSystemPlanets?.some(p => sameResourceId(p, hold.originPlanetId!)),
-            );
-            const isCrossSystem = !isSameSystem && (
-                landedInFrontier
-                || (landedSystemId !== undefined
-                    && originSystem !== undefined
-                    && !sameResourceId(originSystem, landedSystemId))
-            );
-            if (isCrossSystem) {
-                bonusPercent = CONQUEST_CROSS_SYSTEM_BONUS_PERCENT;
-                bonusLabel = `Cross-System +${bonusPercent}%`;
+        if (!provenance.isLocalOversupply) {
+            if (landedIsStation) {
+                bonusPercent = stationBonusPercent;
+                bonusLabel = `Station +${bonusPercent}%`;
+            } else if (hold.originPlanetId) {
+                if (!isMegaSystem) {
+                    const originSystem = hold.originSystemId ?? conquestSystemForPlanet(hold.originPlanetId);
+                    const isSameSystem = Boolean(
+                        (originSystem !== undefined
+                            && landedSystemId !== undefined
+                            && sameResourceId(originSystem, landedSystemId))
+                        || landedSystemPlanets?.some(p => sameResourceId(p, hold.originPlanetId!)),
+                    );
+                    const isCrossSystem = !isSameSystem && (
+                        landedInFrontier
+                        || (landedSystemId !== undefined
+                            && originSystem !== undefined
+                            && !sameResourceId(originSystem, landedSystemId))
+                    );
+                    if (isCrossSystem) {
+                        bonusPercent = CONQUEST_CROSS_SYSTEM_BONUS_PERCENT;
+                        bonusLabel = `Cross-System +${bonusPercent}%`;
+                    }
+                }
+            } else if (landedInFrontier) {
+                bonusPercent = CONQUEST_FRONTIER_PORT_BONUS_PERCENT;
+                bonusLabel = `Frontier +${bonusPercent}%`;
+            } else if (homePlanetId !== undefined && !landedAtHomePlanet) {
+                bonusPercent = CONQUEST_OUTPOST_BONUS_PERCENT;
+                bonusLabel = `Outpost +${bonusPercent}%`;
             }
-        } else if (landedInFrontier) {
-            bonusPercent = CONQUEST_FRONTIER_PORT_BONUS_PERCENT;
-            bonusLabel = `Frontier +${bonusPercent}%`;
-        } else if (homePlanetId !== undefined && !landedAtHomePlanet) {
-            bonusPercent = CONQUEST_OUTPOST_BONUS_PERCENT;
-            bonusLabel = `Outpost +${bonusPercent}%`;
+        } else if (!localOversupplyNote && provenance.localOversupplyReason) {
+            localOversupplyNote = provenance.localOversupplyReason;
         }
 
-        const rawMult = marketMultiplierForCommodity?.(spec.name) ?? 1;
+        const rawMult = provenance.isLocalOversupply
+            ? 1
+            : (marketMultiplierForCommodity?.(spec.name) ?? 1);
         const marketMultiplier = Number.isFinite(rawMult)
             ? Math.max(0.65, Math.min(1.35, Math.round(rawMult * 100) / 100))
             : 1;
         const credits = Math.round(
-            tons * spec.basePrice * (1 + bonusPercent / 100) * marketMultiplier,
+            tons
+            * spec.basePrice
+            * provenance.multiplier
+            * (1 + bonusPercent / 100)
+            * marketMultiplier,
         );
         totalTonsSold += tons;
         totalCredits += credits;
@@ -1237,9 +1440,9 @@ export function evaluateConquestLandingAutoSell(params: {
         const demandLabel = Math.abs(demandDiffPct) >= 3
             ? (demandDiffPct > 0 ? `Demand +${demandDiffPct}%` : `Oversupply ${demandDiffPct}%`)
             : undefined;
-        const combinedLabel = [bonusLabel, demandLabel].filter(Boolean).join(', ') || undefined;
+        const combinedLabel = [provenance.label, bonusLabel, demandLabel].filter(Boolean).join(', ') || undefined;
 
-        const soldKey = `${hold.commodity}::${combinedLabel ?? ''}`;
+        const soldKey = `${hold.commodity}::${provenance.tier}::${combinedLabel ?? ''}`;
         const existingSold = soldByKey.get(soldKey);
         if (existingSold) {
             existingSold.tons += tons;
@@ -1253,6 +1456,14 @@ export function evaluateConquestLandingAutoSell(params: {
                 ...(bonusPercent > 0 ? { bonusPercent } : {}),
                 ...(combinedLabel ? { bonusLabel: combinedLabel } : {}),
                 ...(Math.abs(demandDiffPct) >= 3 ? { marketMultiplier } : {}),
+                ...(provenance.tier !== 'standard' ? {
+                    provenanceMultiplier: provenance.multiplier,
+                    provenanceTier: provenance.tier,
+                    ...(provenance.label ? { provenanceLabel: provenance.label } : {}),
+                    ...(provenance.localOversupplyReason
+                        ? { localOversupplyReason: provenance.localOversupplyReason }
+                        : {}),
+                } : {}),
             });
         }
     }
@@ -1266,6 +1477,7 @@ export function evaluateConquestLandingAutoSell(params: {
             heldOriginItems: [...heldByKey.values()],
             totalTonsSold,
             totalCredits,
+            ...(localOversupplyNote ? { localOversupplyNote } : {}),
         },
         remainingHolds,
     };
@@ -1296,6 +1508,13 @@ export function formatConquestAutoSellReceipt(
         }
         lines.push('');
         lines.push(`Total earned: +${report.totalCredits.toLocaleString()} cr`);
+    }
+
+    const oversupplyReason = report.localOversupplyNote
+        ?? report.soldItems.find(item => item.provenanceTier === 'local_oversupply')?.localOversupplyReason;
+    if (oversupplyReason) {
+        lines.push('');
+        lines.push(`Local Supply Notice: ${oversupplyReason}`);
     }
 
     if (report.storedHangarItems && report.storedHangarItems.length > 0) {

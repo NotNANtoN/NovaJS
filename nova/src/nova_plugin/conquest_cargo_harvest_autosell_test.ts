@@ -650,8 +650,9 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             });
             serverWorld.entities.set('player', serverShip);
 
-            // Step 500ms -> 1 ton extracted, beam active, tagged with originPlanetId & originSystemId
-            for (let i = 0; i < 5; i++) {
+            // Step HARVEST_BASE_INTERVAL_MS (1200ms) -> 1 ton extracted, beam active, tagged with originPlanetId & originSystemId
+            const stepsPerTon = Math.ceil(HARVEST_BASE_INTERVAL_MS / 100);
+            for (let i = 0; i < stepsPerTon; i++) {
                 time.time += 100;
                 serverWorld.step();
             }
@@ -667,8 +668,8 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             ]);
             expect(serverShip.components.get(HarvestBeamStateComponent)?.active).toBeTrue();
 
-            // Step another 500ms -> 2nd ton fills hold -> stops cleanly with full-hold notice!
-            for (let i = 0; i < 5; i++) {
+            // Step another HARVEST_BASE_INTERVAL_MS -> 2nd ton fills hold -> stops cleanly with full-hold notice!
+            for (let i = 0; i < stepsPerTon; i++) {
                 time.time += 100;
                 serverWorld.step();
             }

@@ -13,6 +13,7 @@ import {
     getPlanetHangarInventory,
     isSpaceStationStellar,
     isStellarInhabited,
+    MEGA_STATION_BONUS_PERCENT,
     planetaryHarvestYieldForPlanet,
     StellarRole,
 } from '../nova_plugin/conquest_cargo';
@@ -39,6 +40,7 @@ import {
     MEGA_SOL_ASTRONOMY_NOTES,
     megaCustomPlanetSubtitle,
     MEGA_SAFE_RADIUS,
+    resolveMegaPlanetaryHubKey,
 } from '../nova_plugin/mega_system_layout';
 import { AlienGuardianComponent } from '../nova_plugin/mega_system_plugin';
 import { GovtComponent } from '../nova_plugin/npc_components';
@@ -133,7 +135,20 @@ export function buildPlanetInspectorSummary(params: {
             lines.push({ text: astroNote, color: 0xb8b8b8 });
         }
         lines.push({ text: `Yield: ${yieldSpec.name} (${rarityLabel})`, color: 0xe8e2cc });
-        lines.push({ text: 'No market — haul cargo to an inhabited port', color: 0x9a9a9a });
+        const hubKey = resolveMegaPlanetaryHubKey(planet.planetId, planet.name);
+        const localHubPort = hubKey === 'earth'
+            ? 'Earth'
+            : hubKey === 'mars'
+                ? 'Mars'
+                : hubKey === 'jupiter'
+                    ? 'Europa'
+                    : undefined;
+        lines.push({
+            text: localHubPort
+                ? `No market — export past ${localHubPort} for full value (-90% local)`
+                : 'No market — haul cargo to an inhabited port across Sol',
+            color: 0x9a9a9a,
+        });
         return {
             title: planet.name,
             role,
@@ -147,7 +162,7 @@ export function buildPlanetInspectorSummary(params: {
     }
 
     const roleLabel = role === 'trade_station'
-        ? 'TRADE STATION • +25% SALE BONUS'
+        ? `TRADE STATION • +${MEGA_STATION_BONUS_PERCENT}% SALE BONUS`
         : moonSpec
             ? `MOON OF ${moonSpec.parentName.toUpperCase()} • INHABITED PORT`
             : 'INHABITED PORT • MARKET ONLY';
@@ -846,7 +861,7 @@ export class MegaSystemMap {
             }
 
             const tag = planet.isStation
-                ? ' (+25%)'
+                ? ` (+${MEGA_STATION_BONUS_PERCENT}%)`
                 : (!planet.isInhabited && !isMinorBody ? ' [MINE]' : '');
             const labelText = `${planet.name}${tag}`;
             const estW = Math.max(26, labelText.length * 5.6);

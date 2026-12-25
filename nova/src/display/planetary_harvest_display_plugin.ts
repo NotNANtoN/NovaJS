@@ -10,15 +10,18 @@ import { SingletonComponent } from 'nova_ecs/world';
 import * as PIXI from 'pixi.js';
 import { sameResourceId } from '../common/resource_id';
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
-import { isArenaMode } from '../nova_plugin/conquest_config';
+import { isSpaceStationStellar, isStellarInhabited } from '../nova_plugin/conquest_cargo';
+import { isArenaMode, isFfaMegaMode } from '../nova_plugin/conquest_config';
 import { PlayerDeathComponent } from '../nova_plugin/death_plugin';
 import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
 import { JumpStateComponent } from '../nova_plugin/jump_plugin';
+import { resolveMegaPlanetaryHubKey } from '../nova_plugin/mega_system_layout';
 import {
     findHarvestablePlanet,
     HARVEST_MAX_SPEED,
     HarvestBeamStateComponent,
     HarvestPlanetsQuery,
+    HarvestVeinState,
 } from '../nova_plugin/planetary_harvest_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { cargoTons, getFreeSpace, PlayerStateComponent } from '../nova_plugin/player_state';
@@ -59,6 +62,60 @@ interface HarvestDisplayState {
 }
 
 const HarvestDisplayResource = new Resource<HarvestDisplayState>('HarvestDisplayState');
+
+export function formatActiveHarvestHudText(params: {
+    commodity: string;
+    usedTons: number;
+    capacityTons: number;
+    veinState?: HarvestVeinState;
+    localHubPortName?: string;
+}): string {
+    const veinTag = params.veinState === 'depleted'
+        ? '  |  Vein: Depleted'
+        : params.veinState === 'strained'
+            ? '  |  Vein: Strained'
+            : '';
+    const routeHint = params.localHubPortName
+        ? `  |  Export past ${params.localHubPortName} for full value`
+        : '';
+    return `HARVESTING ${params.commodity}: ${params.usedTons}/${params.capacityTons}t${veinTag}${routeHint}  [G to stop]`;
+}
+
+function findLocalHubPortName(
+    harvestPlanetId: string,
+    harvestPlanetName: string | undefined,
+    planets: ReadonlyArray<readonly [
+        string,
+        { id: string; name?: string; flags?: number; inhabited?: boolean },
+        unknown,
+        { name?: string; flags?: number; inhabited?: boolean } | undefined,
+        unknown,
+    ]>,
+): string | undefined {
+    const harvestHub = resolveMegaPlanetaryHubKey(harvestPlanetId, harvestPlanetName);
+    if (!harvestHub) {
+        return undefined;
+    }
+    for (let i = 0; i < planets.length; i++) {
+        const [, planet, , planetData] = planets[i]!;
+        if (sameResourceId(planet.id, harvestPlanetId)) {
+            continue;
+        }
+        const name = planet.name ?? planetData?.name ?? planet.id;
+        const meta = {
+            flags: planet.flags ?? planetData?.flags,
+            inhabited: planet.inhabited ?? planetData?.inhabited,
+            name,
+        };
+        if (!isSpaceStationStellar(meta) && !isStellarInhabited(meta)) {
+            continue;
+        }
+        if (resolveMegaPlanetaryHubKey(planet.id, name) === harvestHub) {
+            return name;
+        }
+    }
+    return undefined;
+}
 
 const HarvestBeamRenderSystem = new System({
     name: 'HarvestBeamRender',
@@ -194,9 +251,22 @@ const HarvestPromptHudSystem = new System({
                 const free = getFreeSpace(playerState);
 
                 if (beamState?.active) {
-                    promptText = `HARVESTING ${beamState.commodity}: ${used}/${cap}t  [G to stop]`;
+                    const localHubPortName = isFfaMegaMode(playerState)
+                        ? findLocalHubPortName(beamState.planetId, undefined, planets)
+                        : undefined;
+                    promptText = formatActiveHarvestHudText({
+                        commodity: beamState.commodity,
+                        usedTons: used,
+                        capacityTons: cap,
+                        veinState: beamState.veinState,
+                        localHubPortName,
+                    });
                     progress = beamState.progress;
-                    accentColor = oreVisualSpec(beamState.commodity, beamState.rarity).glowColor;
+                    accentColor = beamState.veinState === 'depleted'
+                        ? 0xff7755
+                        : beamState.veinState === 'strained'
+                            ? 0xffbb55
+                            : oreVisualSpec(beamState.commodity, beamState.rarity).glowColor;
                 } else {
                     const candidate = findHarvestablePlanet(
                         movement.position,
@@ -207,13 +277,17 @@ const HarvestPromptHudSystem = new System({
                     if (candidate) {
                         accentColor = oreVisualSpec(candidate.spec.name, candidate.spec.rarity).glowColor;
                         const speed = Math.hypot(movement.velocity.x, movement.velocity.y);
+                        const localHubPortName = isFfaMegaMode(playerState)
+                            ? findLocalHubPortName(candidate.planet.id, candidate.planetName, planets)
+                            : undefined;
                         if (free <= 0) {
                             promptText = 'Cargo hold full — land at a planet to sell';
                             accentColor = 0xffaa44;
                         } else if (speed >= HARVEST_MAX_SPEED) {
                             promptText = `Slow down (< ${HARVEST_MAX_SPEED} u/s) to harvest ${candidate.spec.name} (${candidate.planetName})`;
                         } else {
-                            promptText = `Press G to harvest ${candidate.spec.name} (${candidate.planetName})`;
+                            const routeHint = localHubPortName ? ` (export past ${localHubPortName})` : '';
+                            promptText = `Press G to harvest ${candidate.spec.name} (${candidate.planetName})${routeHint}`;
                         }
                     }
                 }

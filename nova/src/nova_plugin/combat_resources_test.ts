@@ -1144,23 +1144,31 @@ describe('authoritative combat resources', () => {
         });
     });
 
-    it('repairs on close for an ffa_mega promoted station even when raw inhabited is false', async () => {
+    it('never promotes uninhabited rocks to ffa_mega stations and repairs cleanly on close for a promoted inhabited station', async () => {
         const { ledger, authority, gameData } = await setup();
-        // resolveMegaSystemStellarRoles promotes candidates[1] (mega-rock-b) into
-        // an inhabited station when >= 2 non-Earth candidates exist without one.
-        for (const [id, name] of [['mega-rock-a', 'Outer Rock'], ['mega-rock-b', 'Promoted Station']] as const) {
+        // Uninhabited bodies (such as retail Jupiter nova:159) must NEVER be promoted into stations.
+        gameData.data.Planet.map.set('mega-gas-giant', {
+            ...getDefaultPlanetData(),
+            id: 'mega-gas-giant',
+            name: 'Jupiter',
+            canLand: false,
+            inhabited: false,
+            flags: 0x0020,
+            position: [0, 0],
+        });
+        for (const [id, name] of [['mega-port-a', 'Mars'], ['mega-port-b', 'Europa']] as const) {
             gameData.data.Planet.map.set(id, {
                 ...getDefaultPlanetData(),
                 id,
                 name,
                 canLand: true,
-                inhabited: false,
-                flags: 0x0021,
+                inhabited: true,
+                flags: 0x0001,
                 position: [0, 0],
             });
         }
         gameData.data.System.map.set('nova:128', {
-            id: 'nova:128', name: 'Sol', planets: ['mega-rock-a', 'mega-rock-b'], links: [], position: [0, 0],
+            id: 'nova:128', name: 'Sol', planets: ['mega-gas-giant', 'mega-port-a', 'mega-port-b'], links: [], position: [0, 0],
             government: 128, interference: 0, asteroids: [], message: '',
         } as any);
         authority.system = 'nova:128';
@@ -1169,12 +1177,17 @@ describe('authoritative combat resources', () => {
         authority.armor = 20;
         authority.ionization = 0;
         const megaState = { ...createInitialPlayerState(), gameMode: 'ffa_mega' as const, currentSystem: 'nova:128' };
+        // Opening uninhabited gas giant is rejected cleanly.
+        await expectAsync(ledger.transact('pilot', {
+            action: 'open', planet: 'mega-gas-giant', state: megaState, revision: authority.balance.revision,
+        })).toBeRejectedWithError(/Not at this spaceport|no usable spaceport/);
+        // Already-inhabited non-Earth port promoted to Trade Station opens and repairs cleanly on close.
         const openMega = await ledger.transact('pilot', {
-            action: 'open', planet: 'mega-rock-b', state: megaState, revision: authority.balance.revision,
+            action: 'open', planet: 'mega-port-b', state: megaState, revision: authority.balance.revision,
         });
         authority.landedAt = Date.now() - 60_000;
         const closeMega = await ledger.transact('pilot', {
-            action: 'close', planet: 'mega-rock-b', state: megaState, revision: openMega.balance.revision,
+            action: 'close', planet: 'mega-port-b', state: megaState, revision: openMega.balance.revision,
         });
         expect(closeMega.repairedHealth?.complete).toBeTrue();
         expect(authority.shield).toBeUndefined();

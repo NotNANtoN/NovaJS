@@ -131,12 +131,13 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
             expect(Math.hypot(actual[0], actual[1])).toBeLessThan(MEGA_SAFE_RADIUS);
         }
 
-        // Luna orbits locally around Earth (outside Earth's 220u safe-orbit aura)
+        // Luna orbits locally around Earth, pushed well clear of Earth's 220u safe-orbit aura + 170u harvest ring
         const earthPos = planetPositions.get('nova:128')!;
         const lunaPos = planetPositions.get('nova:1282')!;
         const lunaDistFromEarth = Math.hypot(lunaPos[0] - earthPos[0], lunaPos[1] - earthPos[1]);
-        expect(lunaDistFromEarth).toBeGreaterThan(240);
-        expect(lunaDistFromEarth).toBeLessThan(360);
+        expect(lunaDistFromEarth).toBeCloseTo(Math.hypot(440, -250), 1);
+        expect(lunaDistFromEarth).toBeGreaterThan(450);
+        expect(lunaDistFromEarth).toBeLessThan(600);
     });
 
     it('refuses hyperjumps with mega_disabled in ffa_mega', async () => {
