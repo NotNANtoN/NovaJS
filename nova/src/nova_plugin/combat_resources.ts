@@ -1094,13 +1094,11 @@ export class CombatLedger {
                     }
                 }
             }
-            if (loadedOutfits.size > 0 && isArenaMode(state)) {
+            if (isArenaMode(state)) {
                 state.cargoCapacity = await this.loadCargoCapacity(
                     hull,
                     [...loadedOutfits.entries()].map(([id, v]) => [id, v.count] as const),
                 );
-            } else if (isArenaMode(state)) {
-                state.cargoCapacity = await this.loadCargoCapacity(hull, Object.entries(hull.outfits));
             }
         } else if (isArenaMode(state)) {
             state.cargoCapacity = await this.loadCargoCapacity(hull, Object.entries(hull.outfits));
@@ -1112,7 +1110,7 @@ export class CombatLedger {
             if (balance.ammo[id] === undefined) balance.ammo[id] = saved ? 0 : Math.max(0, Math.floor(stock.get(id)?.count ?? 0));
         }
         const authority = new CombatAuthority(this, token, balance, toPersistentPlayerState(state) as PlayerState);
-        if (loadedOutfits.size > 0) {
+        if (Array.isArray(encoded)) {
             authority.resetInstalledOutfits(
                 [...loadedOutfits.entries()].map(([id, v]) => [id, v.count] as const),
             );

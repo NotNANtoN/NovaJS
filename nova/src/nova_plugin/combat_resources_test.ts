@@ -1505,4 +1505,61 @@ describe('authoritative combat resources', () => {
             revision: authority.balance.revision,
         })).toBeRejectedWithError(/Insufficient credits/);
     });
+
+    it('keeps installedOutfits empty on reconnect when saved ship explicitly has zero outfits', async () => {
+        const { gameData } = await setup();
+        gameData.data.Outfit.map.set('nova:134', {
+            ...getDefaultOutfitData(),
+            id: 'nova:134',
+            name: 'Stock Launcher',
+            price: 10_000,
+            max: 2,
+            flags: 0,
+            physics: { freeMass: 5 },
+        });
+        gameData.data.Ship.map.set('nova:128', {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            cargoCapacity: 25,
+            fuelCapacity: 300,
+            cost: 1000,
+            outfits: { 'nova:134': 1 },
+            physics: { ...getDefaultShipData().physics, freeMass: 20, freeCargo: 25 },
+        });
+
+        const emptyShipState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            shipId: 'nova:128',
+            credits: 10_000,
+            ship: {
+                name: 'Shuttle',
+                components: [['OutfitsStateComponent', []] as [string, unknown]],
+            },
+        };
+        const emptyStore = {
+            get: async () => emptyShipState,
+            saveCombatResources: () => undefined,
+        } as unknown as PlayerStorePort;
+
+        const freshLedger = new CombatLedger(emptyStore, gameData);
+        const reconnected = await freshLedger.get('empty-pilot');
+        expect(reconnected.installedOutfits.size).toBe(0);
+
+        reconnected.position = undefined;
+        const opened = await freshLedger.transact('empty-pilot', {
+            action: 'open',
+            planet: 'port',
+            state: reconnected.state,
+            revision: reconnected.balance.revision,
+        });
+        await expectAsync(freshLedger.transact('empty-pilot', {
+            action: 'sell',
+            planet: 'port',
+            item: 'nova:134',
+            outfits: [['nova:134', 1]],
+            state: { ...reconnected.state, credits: opened.credits, combatResources: opened.balance },
+            revision: reconnected.balance.revision,
+        })).toBeRejectedWithError(/Cannot sell outfit/);
+    });
 });
