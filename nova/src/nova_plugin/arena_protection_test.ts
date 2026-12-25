@@ -43,6 +43,12 @@ import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_p
 import { applyOutfitPhysics } from './outfit_plugin';
 import { PlanetComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
+import { ConquestBotComponent } from './conquest_config';
+import { EscortDefenseSystem, EscortOrderComponent, EscortRosterComponent } from './escort_plugin';
+import { HiredEscortComponent } from './fleet_lineage';
+import { TargetComponent } from './target_component';
+import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
+import { WeaponsStateComponent } from './weapons_state';
 import { createInitialPlayerState, PlayerStateComponent } from './player_state';
 import { RealmModeResource } from './realm';
 import { ShipComponent } from './ship_plugin';
@@ -623,5 +629,163 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
         protState.weaponsJammedUntilByUuid.set('attacker', 70_000);
         clearPortAggroOnDock(protState, 'attacker', 'nova:128');
         expect(protState.weaponsJammedUntilByUuid.has('attacker')).toBeFalse();
+    });
+
+    it('never grants newbie damage immunity to Tier 0 AI bots (Unified/V4) so players can always damage their armor', async () => {
+        const world = new World('nova:130');
+        world.addPlugin(DeltaPlugin);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        const timeRes = { time: 1_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(TimeResource, timeRes);
+        await world.addPlugin(ArenaProtectionPlugin);
+        await world.addPlugin(DeathPlugin);
+
+        const earth = new Entity();
+        earth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        earth.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        const player = makeShipEntity({ shipId: 'nova:133', x: 1_550, y: 0, gameMode: 'ffa_mega', kills: 5 });
+
+        const unifiedBot = new Entity('bot-uni');
+        unifiedBot.components.set(ShipComponent, { id: 'nova:128' });
+        unifiedBot.components.set(ConquestBotComponent, {
+            botId: 'ffa-0',
+            callsign: 'Vanguard',
+            archetype: 'interceptor',
+            personality: 'upgrader',
+            aiModel: 'unified',
+            mode: 'gather',
+            factionGovt: 128,
+            homeSystem: 'nova:130',
+            tier: 0,
+            gatheredCredits: 0,
+            lastModeSwitchAt: 0,
+            upgradePending: false,
+        });
+        unifiedBot.components.set(MovementStateComponent, {
+            position: new Position(1_520, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        unifiedBot.components.set(ShieldComponent, new Stat({ current: 0, max: 50, min: 0, recharge: 0 }));
+        unifiedBot.components.set(ArmorComponent, new Stat({ current: 100, max: 100, min: 0, recharge: 0 }));
+
+        const newbieHuman = makeShipEntity({
+            shipId: 'nova:128', x: 3_000, y: 0, gameMode: 'ffa_mega', shield: 0, armor: 100, kills: 0,
+        });
+
+        world.entities.set('earth', earth);
+        world.entities.set('player', player);
+        world.entities.set('bot-uni', unifiedBot);
+        world.entities.set('human-newbie', newbieHuman);
+        world.step();
+
+        // AI bot must NOT get spawnProtected even at Tier 0 with 0 cargo inside safe orbit
+        expect(unifiedBot.components.get(ArenaProtectionComponent)?.spawnProtected).toBeFalse();
+        expect(newbieHuman.components.get(ArenaProtectionComponent)?.spawnProtected).toBeTrue();
+
+        // Shooting the Tier 0 Unified bot reduces its armor immediately
+        world.emit(DamagedEvent, {
+            damage: { shield: 0, armor: 35, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            damager: 'player',
+        }, ['bot-uni']);
+        world.step();
+        expect(unifiedBot.components.get(ArmorComponent)?.current).toBe(65);
+
+        // Shooting a protected human newbie is still blocked and surfaces a notice
+        world.emit(DamagedEvent, {
+            damage: { shield: 0, armor: 35, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            damager: 'player',
+        }, ['human-newbie']);
+        world.step();
+        expect(newbieHuman.components.get(ArmorComponent)?.current).toBe(100);
+        expect(player.components.get(BoardingNoticeComponent)?.text).toContain('NEWBIE PROTECTION');
+    });
+
+    it('makes escorts respect planet safe zones and ensures port defense EMP-jams and shoots offending escorts directly', async () => {
+        const world = new World('nova:130');
+        world.addPlugin(DeltaPlugin);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        const timeRes = { time: 1_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(TimeResource, timeRes);
+        await world.addPlugin(ArenaProtectionPlugin);
+        await world.addPlugin(DeathPlugin);
+        world.addSystem(EscortDefenseSystem);
+
+        const earth = new Entity();
+        earth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        earth.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+
+        const owner = makeShipEntity({ shipId: 'nova:133', x: 2_300, y: 0, gameMode: 'ffa_mega', kills: 2 });
+        owner.components.set(EscortRosterComponent, {
+            contracts: [{ id: 'esc-1', shipId: 'nova:144', dailyPay: 100 }],
+        });
+        owner.components.set(EscortOrderComponent, { mode: 'defend', sequence: 1 });
+        owner.components.set(TargetComponent, { target: 'peaceful-target' });
+
+        const escort = new Entity('escort');
+        escort.components.set(ShipComponent, { id: 'nova:144' });
+        escort.components.set(HiredEscortComponent, { ownerUuid: 'owner', contractId: 'esc-1', slot: 0 });
+        escort.components.set(MultiplayerData, { owner: 'server' });
+        escort.components.set(TargetComponent, { target: undefined });
+        escort.components.set(MovementStateComponent, {
+            position: new Position(1_530, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        escort.components.set(ShieldComponent, new Stat({ current: 200, max: 200, min: 0, recharge: 0 }));
+        escort.components.set(ArmorComponent, new Stat({ current: 200, max: 200, min: 0, recharge: 0 }));
+        escort.components.set(IonizationComponent, new Stat({ current: 0, max: 100, min: 0, recharge: 0 }));
+        escort.components.set(WeaponsStateComponent, new Map([['nova:128', { count: 1, firing: true }]]));
+
+        const peacefulTarget = makeShipEntity({ shipId: 'nova:144', x: 1_500, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        peacefulTarget.components.set(TargetComponent, { target: undefined });
+
+        world.entities.set('earth', earth);
+        world.entities.set('owner', owner);
+        world.entities.set('escort', escort);
+        world.entities.set('peaceful-target', peacefulTarget);
+
+        // Move owner within escort leash (near planet safe zone edge) and verify escort holds fire
+        owner.components.get(MovementStateComponent)!.position = new Position(1_750, 0);
+        world.step();
+        expect(peacefulTarget.components.get(ArenaProtectionComponent)?.safeOrbit).toBeTrue();
+        expect(escort.components.get(TargetComponent)?.target).toBeUndefined();
+
+        // If the escort DOES fire into the planet safe zone (e.g. player orders 'attack'),
+        // port defense must EMP-jam and then shoot the escort itself even if owner is out of range!
+        owner.components.get(MovementStateComponent)!.position = new Position(3_000, 0);
+        const shot = new Entity('escort-shot');
+        shot.components.set(SourceComponent, 'escort');
+        world.entities.set('escort-shot', shot);
+
+        timeRes.time = 60_000;
+        world.step();
+        world.emit(DamagedEvent, {
+            damage: { shield: 15, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            damager: 'escort-shot',
+        }, ['peaceful-target']);
+        world.step();
+
+        const protState = world.resources.get(ArenaProtectionStateResource)!;
+        expect(isShipWeaponsJammed(protState, escort, 'escort', timeRes.time)).toBeTrue();
+        expect(escort.components.get(IonizationComponent)?.current).toBe(ARENA_PORT_EMP_IONIZATION);
+        expect(escort.components.get(WeaponsStateComponent)?.get('nova:128')?.firing).toBeFalse();
+
+        // Repeat shot from escort locks heavy port defense battery directly onto the escort!
+        timeRes.time = 63_000;
+        world.emit(DamagedEvent, {
+            damage: { shield: 15, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            damager: 'escort-shot',
+        }, ['peaceful-target']);
+        world.step();
+
+        expect(escort.components.get(ArenaProtectionComponent)?.portAggroSec).toBeGreaterThan(0);
+        expect(escort.components.get(ShieldComponent)!.current).toBeLessThan(200);
     });
 });

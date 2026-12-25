@@ -120,8 +120,6 @@ describe('solar heat display VFX', () => {
         const state = world.resources.get(SolarHeatDisplayResource)!;
         const firstGraphic = ship.components.get(AnimationGraphicComponent)!;
         expect(state.activeShipCount).toBe(1);
-        expect(state.wasDrawn).toBeTrue();
-        expect(state.overlay).toBeDefined();
         expect(createdFilters.length).toBe(1);
         const firstFilter = createdFilters[0]!;
         expect(firstGraphic.container.filters).toContain(firstFilter as unknown as PIXI.Filter);
@@ -144,31 +142,44 @@ describe('solar heat display VFX', () => {
         const secondFilter = createdFilters[1]!;
         expect(swappedGraphic.container.filters).toContain(secondFilter as unknown as PIXI.Filter);
 
-        // Drop shields and step several frames to spawn hull ablation embers blowing away from (0, 0)
+        // Drop shields and step several frames to spawn fiery flame streaks, scorched smoke, and embers blowing away from (0, 0)
         ship.components.get(ShieldComponent)!.current = 0;
         const time = world.resources.get(TimeResource)!;
-        for (let i = 0; i < 15; i++) {
+        for (let i = 0; i < 20; i++) {
             time.time += 16;
             time.delta_s = 0.016;
             world.step();
         }
         expect(secondFilter.lastShielded).toBeFalse();
+        expect(state.wasDrawn).toBeTrue();
+        expect(state.smokeWasDrawn).toBeTrue();
+        expect(state.flames.length).toBeGreaterThan(0);
+        expect(state.smoke.length).toBeGreaterThan(0);
         expect(state.embers.length).toBeGreaterThan(0);
         // Ship sits at (+260, 0), so anti-sunward solar wind blows toward +X
+        for (const flame of state.flames) {
+            expect(flame.vx).toBeGreaterThan(0);
+        }
+        for (const puff of state.smoke) {
+            expect(puff.vx).toBeGreaterThan(0);
+        }
         for (const ember of state.embers) {
             expect(ember.vx).toBeGreaterThan(0);
         }
 
         // Flying outside the solar heating radius detaches and destroys the filter cleanly
         ship.components.get(MovementStateComponent)!.position = new Position(1450, 0);
-        for (let i = 0; i < 40; i++) {
+        for (let i = 0; i < 60; i++) {
             time.time += 32;
             time.delta_s = 0.032;
             world.step();
         }
         expect(state.activeShipCount).toBe(0);
+        expect(state.flames.length).toBe(0);
+        expect(state.smoke.length).toBe(0);
         expect(state.embers.length).toBe(0);
         expect(state.wasDrawn).toBeFalse();
+        expect(state.smokeWasDrawn).toBeFalse();
         expect(secondFilter.destroyed).toBeTrue();
         expect(swappedGraphic.container.filters).toBeNull();
     });

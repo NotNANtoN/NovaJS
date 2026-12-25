@@ -20,6 +20,7 @@ import { areWingmates } from "../nova_plugin/wing";
 import { HiredEscortComponent } from "../nova_plugin/escort_plugin";
 import { GovernmentRelationResource, relation } from "../nova_plugin/govt_relations";
 import { ArmorComponent, ShieldComponent } from "../nova_plugin/health_plugin";
+import { ArenaProtectionComponent } from "../nova_plugin/arena_protection_component";
 import { ScreenSize } from "./screen_size_plugin";
 import { AnimationGraphicComponent, ObjectDrawSystem } from "./animation_graphic_plugin";
 import { StatusBarResource } from "./status_bar";
@@ -442,6 +443,7 @@ const TargetEntityQuery = new Query([
     Optional(OreComponent),
     Optional(ShieldComponent),
     Optional(ArmorComponent),
+    Optional(ArenaProtectionComponent),
 ] as const);
 
 const cachedTargetScreenBounds = { width: 1280, height: 720, statusBarWidth: 0 };
@@ -483,7 +485,7 @@ const DrawTargetCornersSystem = new System({
         let showHealth = false;
         const targetComponents = runQuery(TargetEntityQuery, target)[0];
         if (targetComponents) {
-            const [disabled, targetGovt, targetLock, targetPlayer, targetEscort, conquestBot, asteroid, ore, shield, armor] = targetComponents;
+            const [disabled, targetGovt, targetLock, targetPlayer, targetEscort, conquestBot, asteroid, ore, shield, armor, targetProtection] = targetComponents;
             const inFfa = isFfaMode(playerState);
             const isWingmate = !inFfa && areWingmates(playerState, targetPlayer);
             if (ore) {
@@ -589,6 +591,9 @@ const DrawTargetCornersSystem = new System({
                     }
                 } else {
                     targetCorners.setStyle("neutral");
+                }
+                if (targetProtection?.spawnProtected && callsign) {
+                    callsign = `${callsign} [PROTECTED]`;
                 }
             }
         } else {

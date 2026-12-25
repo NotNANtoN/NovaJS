@@ -44,8 +44,13 @@ import { TargetComponent } from './target_component';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import { DeathEvent, DisabledComponent, LastAttackerComponent } from './death_plugin';
 import {
+    ARENA_PORT_DEFENSE_ORBIT_RADIUS,
     ArenaProtectionComponent,
+    ArenaProtectionStateResource,
+    findInhabitedPortWithinRadius,
+    isArenaShipPairInOutsideCombat,
     isBlockedByArenaProtection,
+    isHomePortDefenseExemption,
     resolveEffectiveAttackerTier,
     resolveEffectiveShipCombatTier,
 } from './arena_protection_component';
@@ -643,6 +648,7 @@ export const EscortDefenseSystem = new System({
         EscortDefenseCandidatesQuery,
         Optional(EscortDefenseScanResource),
         Optional(TimeResource),
+        Optional(ArenaProtectionStateResource),
     ] as const,
     step(
         escort,
@@ -654,6 +660,7 @@ export const EscortDefenseSystem = new System({
         defenseCandidates,
         lastScanByEscort,
         time,
+        protectionState,
     ) {
         if (platform !== 'node' || multiplayer.owner !== 'server') {
             return;
@@ -704,7 +711,7 @@ export const EscortDefenseSystem = new System({
             if (prot.spawnProtected && (prot.safeOrbit || isBlockedByArenaProtection(effectiveFleetTier, true))) {
                 return true;
             }
-            if (prot.safeOrbit) {
+            if (prot.safeOrbit && ent?.components.has(PlayerStateComponent)) {
                 const tgtTier = resolveEffectiveShipCombatTier(
                     ent,
                     ent?.components.get(ShipComponent)?.id,
@@ -715,6 +722,45 @@ export const EscortDefenseSystem = new System({
                 }
             }
             return false;
+        };
+        const isSafeZoneHoldFireTarget = (candidateUuid: string, ent: Entity | undefined): boolean => {
+            if (!ent) {
+                return false;
+            }
+            const prot = ent.components.get(ArenaProtectionComponent);
+            const mov = ent.components.get(MovementStateComponent);
+            const port = protectionState && mov
+                ? findInhabitedPortWithinRadius(
+                    protectionState.inhabitedPorts,
+                    mov.position.x,
+                    mov.position.y,
+                    ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+                )
+                : undefined;
+            if (!prot?.safeOrbit && !port) {
+                return false;
+            }
+            // Team Conquest home-port defenders may fire on invaders in their own port orbit.
+            if (ownerConquestFaction !== undefined && port) {
+                const targetFaction = resolveConquestEntityFaction(ent, entities);
+                if (isHomePortDefenseExemption(port, {
+                    isConquestFactionWar: true,
+                    attackerGovt: ownerConquestFaction,
+                    victimGovt: targetFaction,
+                })) {
+                    return false;
+                }
+            }
+            // Allow finishing a fight that started outside safe orbit or defending against an active attacker.
+            if (
+                isArenaShipPairInOutsideCombat(protectionState, escort.ownerUuid, candidateUuid, now)
+                || isArenaShipPairInOutsideCombat(protectionState, escortUuid, candidateUuid, now)
+                || owner.components.get(LastAttackerComponent) === candidateUuid
+                || escortEntity?.components.get(LastAttackerComponent) === candidateUuid
+            ) {
+                return false;
+            }
+            return true;
         };
         const isDisabledOrDying = (ent: Entity | undefined) =>
             !ent
@@ -757,6 +803,7 @@ export const EscortDefenseSystem = new System({
                 || isSameConquestTeam(currentEnt)
                 || isDisabledOrDying(currentEnt)
                 || isArenaProtectedTarget(currentEnt)
+                || isSafeZoneHoldFireTarget(current, currentEnt)
                 || distanceBetween(currentEnt, owner) > ESCORT_DEFEND_LEASH
             )
         ) {
@@ -787,6 +834,7 @@ export const EscortDefenseSystem = new System({
             && !isSameConquestTeam(ownerTargetEnt)
             && !isDisabledOrDying(ownerTargetEnt)
             && !isArenaProtectedTarget(ownerTargetEnt)
+            && !isSafeZoneHoldFireTarget(ownerTargetUuid, ownerTargetEnt)
             && distanceBetween(ownerTargetEnt, owner) <= ESCORT_DEFEND_LEASH
         ) {
             const attackedByOwner = ownerTargetEnt.components.get(LastAttackerComponent) === escort.ownerUuid;
@@ -841,6 +889,7 @@ export const EscortDefenseSystem = new System({
                 || isSameConquestTeam(entity)
                 || isDisabledOrDying(entity)
                 || isArenaProtectedTarget(entity)
+                || isSafeZoneHoldFireTarget(entityUuid, entity)
             ) {
                 continue;
             }

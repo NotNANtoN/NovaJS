@@ -127,13 +127,12 @@ function pairKey(a: string, b: string): string {
 }
 
 /**
- * Resolves the authoritative ship UUID/Entity behind a damager ID:
- * - Unwraps projectile `SourceComponent` and falls back to `OwnerComponent.owner`
- *   when the parent projectile expired (submunitions!).
- * - Attributes bay-launched fighter shots to their living owning Carrier so
- *   fighters cannot bypass Tier 2+ protection or deflect port defense fire.
+ * Resolves the direct firing ship UUID/Entity behind a damager ID without
+ * walking up hired-escort / bay-fighter ownership chains. Used so port defense
+ * can EMP-jam and return fire directly at an offending escort or bay fighter
+ * in addition to holding its flagship owner accountable.
  */
-export function resolveAttackerShipEntity(
+export function resolveDirectShooterShipEntity(
     damagerId: string | undefined,
     entities: EntityMap,
     sourceComp: Component<string>,
@@ -147,24 +146,36 @@ export function resolveAttackerShipEntity(
     const ownerId = damagerEnt?.components.get(ownerComp)?.owner;
     const parsedSource = parseLoggedShotEntityId(damagerId)?.source;
 
-    let shipUuid: string | undefined;
-    let shipEnt: Entity | undefined;
-
     for (const candidate of [sourceId, ownerId, parsedSource, damagerId]) {
         if (!candidate) continue;
         const ent = entities.get(candidate);
         if (ent && ent.components.has(ShipComponent)) {
-            shipUuid = candidate;
-            shipEnt = ent;
-            break;
+            return { uuid: candidate, entity: ent };
         }
     }
-    if (!shipUuid || !shipEnt) {
+    return undefined;
+}
+
+/**
+ * Resolves the authoritative ship UUID/Entity behind a damager ID:
+ * - Unwraps projectile `SourceComponent` and falls back to `OwnerComponent.owner`
+ *   when the parent projectile expired (submunitions!).
+ * - Attributes bay-launched fighter shots to their living owning Carrier so
+ *   fighters cannot bypass Tier 2+ protection or deflect port defense fire.
+ */
+export function resolveAttackerShipEntity(
+    damagerId: string | undefined,
+    entities: EntityMap,
+    sourceComp: Component<string>,
+    ownerComp: Component<{ owner: string }>,
+): { uuid: string; entity: Entity } | undefined {
+    const direct = resolveDirectShooterShipEntity(damagerId, entities, sourceComp, ownerComp);
+    if (!direct) {
         return undefined;
     }
     // Bay-launched fighters and hired escorts -> attribute to the top-level living
     // owning flagship/Carrier so kills credit the owner and respect tier/spawn protection.
-    return walkLivingFleetShips(shipUuid, shipEnt, entities);
+    return walkLivingFleetShips(direct.uuid, direct.entity, entities);
 }
 
 /**
@@ -324,6 +335,7 @@ export function isBlockedBySafeOrbitProtection(params: {
     victimWasProtected: boolean;
     victimTier: number;
     nowMs: number;
+    victimIsHuman?: boolean;
     opts?: { isConquestFactionWar?: boolean; attackerGovt?: number; victimGovt?: number };
 }): boolean {
     const {
@@ -334,9 +346,10 @@ export function isBlockedBySafeOrbitProtection(params: {
         victimWasProtected,
         victimTier,
         nowMs,
+        victimIsHuman = true,
         opts,
     } = params;
-    if (!victimPort) {
+    if (!victimPort || !victimIsHuman) {
         return false;
     }
     if (state.protectionBrokenByUuid.has(victimUuid)) {
@@ -414,17 +427,15 @@ export function isShipProtectedByEntity(
     if (!state || !entity || state.protectionBrokenByUuid.has(uuid)) {
         return false;
     }
+    // Newbie / spawn damage immunity is strictly for human players, never AI bots.
     const playerState = entity.components.get(PlayerStateComponent);
-    const bot = entity.components.get(ConquestBotComponent);
-    if (!isArenaMode(playerState) && !bot) {
+    if (!playerState || !isArenaMode(playerState)) {
         return false;
     }
     const shipId = entity.components.get(ShipComponent)?.id;
-    const kills = playerState ? (playerState.kills ?? 0) : 0;
-    const cargoTons = playerState
-        ? countNonMissionCargoTons(playerState)
-        : (bot?.carriedCargo?.reduce((sum: number, c: { tons: number }) => sum + Math.max(0, c.tons), 0) ?? 0);
-    return isArenaShipProtected(state, uuid, shipId, kills, cargoTons, nowMs, bot?.tier, entity);
+    const kills = playerState.kills ?? 0;
+    const cargoTons = countNonMissionCargoTons(playerState);
+    return isArenaShipProtected(state, uuid, shipId, kills, cargoTons, nowMs, undefined, entity);
 }
 
 export function clearPortAggroOnDock(
@@ -533,7 +544,12 @@ export function evaluatePortDefenseOnShipAttack(
     victimWasProtected: boolean,
     nowMs: number,
     ports: readonly InhabitedPortRef[] = state.inhabitedPorts,
-    opts?: { isConquestFactionWar?: boolean; attackerGovt?: number; victimGovt?: number },
+    opts?: {
+        isConquestFactionWar?: boolean;
+        attackerGovt?: number;
+        victimGovt?: number;
+        pairAttackerUuid?: string;
+    },
 ): PortDefenseOutcome {
     const port = findInhabitedPortWithinRadius(
         ports,
@@ -555,7 +571,10 @@ export function evaluatePortDefenseOnShipAttack(
     }
 
     // Never allow outside-combat tags to exempt attacks against spawn-protected Shuttles.
-    if (!victimWasProtected && isArenaShipPairInOutsideCombat(state, attackerUuid, victimUuid, nowMs)) {
+    const inOutsideCombat = isArenaShipPairInOutsideCombat(state, attackerUuid, victimUuid, nowMs)
+        || (opts?.pairAttackerUuid !== undefined
+            && isArenaShipPairInOutsideCombat(state, opts.pairAttackerUuid, victimUuid, nowMs));
+    if (!victimWasProtected && inOutsideCombat) {
         state.outsideCombatPairAt.set(pairKey(attackerUuid, victimUuid), nowMs);
         return { kind: 'none' };
     }

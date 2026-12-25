@@ -41,6 +41,7 @@ import {
     ZeroArmorEvent,
 } from './damage_events';
 import { DestructionStartedComponent } from './destruction_state';
+import { HiredEscortComponent } from './fleet_lineage';
 import { PlanetComponent, PlanetDataComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlayerStateComponent } from './player_state';
@@ -194,8 +195,16 @@ const ArenaProtectionTickSystem = new System({
         const activeUuids = new Set<string>();
         for (let i = 0; i < ships.length; i++) {
             const [uuid, ship, mov, playerState, bot, authority] = ships[i]!;
-            const isArenaShip = realmIsArena || isArenaMode(playerState) || Boolean(bot);
-            if (!isArenaShip) {
+            const ent = entities.get(uuid);
+            const hiredOwner = ent?.components.get(HiredEscortComponent)?.ownerUuid;
+            const escortOwnerIsArena = hiredOwner
+                ? isArenaMode(entities.get(hiredOwner)?.components.get(PlayerStateComponent))
+                : false;
+            const isArenaShip = realmIsArena
+                || isArenaMode(playerState)
+                || Boolean(bot)
+                || escortOwnerIsArena;
+            if (!isArenaShip || !ent) {
                 continue;
             }
             activeUuids.add(uuid);
@@ -205,23 +214,19 @@ const ArenaProtectionTickSystem = new System({
                 clearPortAggroOnDock(state, uuid, authority.landed);
             }
 
-            const ent = entities.get(uuid);
-            if (!ent) continue;
-
-            const kills = playerState ? (playerState.kills ?? 0) : 0;
-            const cargoTons = playerState
-                ? countNonMissionCargoTons(playerState)
-                : (bot?.carriedCargo?.reduce((sum: number, c: { tons: number }) => sum + Math.max(0, c.tons), 0) ?? 0);
-            const spawnProtected = isArenaShipProtected(
-                state,
-                uuid,
-                ship.id,
-                kills,
-                cargoTons,
-                now,
-                bot?.tier,
-                ent,
-            );
+            // Newbie / spawn damage immunity applies strictly to human players, never AI bots or escorts.
+            const spawnProtected = playerState && isArenaMode(playerState)
+                ? isArenaShipProtected(
+                    state,
+                    uuid,
+                    ship.id,
+                    playerState.kills ?? 0,
+                    countNonMissionCargoTons(playerState),
+                    now,
+                    undefined,
+                    ent,
+                )
+                : false;
             const safeOrbit = Boolean(
                 findInhabitedPortWithinRadius(
                     ports,

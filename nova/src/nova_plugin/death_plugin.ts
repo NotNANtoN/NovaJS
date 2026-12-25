@@ -74,8 +74,10 @@ import {
     isShipProtectedByEntity,
     markArenaShipSpawned,
     resolveAttackerShipEntity,
+    resolveDirectShooterShipEntity,
     resolveEffectiveShipCombatTier,
 } from './arena_protection_component';
+import { BoardingNoticeComponent } from './boarding_notice';
 import {
     ConquestBotComponent,
     isArenaMode,
@@ -282,6 +284,12 @@ const DamageSystem = new System({
         const hasShield = shield && shield.max > 0;
         const isShip = entity.components.has(ShipComponent);
         if (isShip && damager) {
+            const directShooter = resolveDirectShooterShipEntity(
+                damager,
+                entities,
+                SourceComponent,
+                OwnerComponent,
+            );
             const resolvedAttacker = resolveAttackerShipEntity(
                 damager,
                 entities,
@@ -300,6 +308,12 @@ const DamageSystem = new System({
                 shooterEnt && (
                     shooterEnt.components.has(PlayerDeathComponent)
                     || shooterEnt.components.has(DestructionStartedComponent)
+                ),
+            );
+            const directShooterDead = Boolean(
+                directShooter?.entity && (
+                    directShooter.entity.components.has(PlayerDeathComponent)
+                    || directShooter.entity.components.has(DestructionStartedComponent)
                 ),
             );
             if (
@@ -367,6 +381,7 @@ const DamageSystem = new System({
                         victimWasProtected,
                         victimTier,
                         nowMs: time.time,
+                        victimIsHuman: Boolean(victimPlayer),
                         opts: factionOpts,
                     });
                     const damageBlocked = safeOrbitShielded
@@ -374,43 +389,76 @@ const DamageSystem = new System({
 
                     // Always evaluate & fire port defense BEFORE blocking damage (unless attacker
                     // is already dying, so we never shoot corpses or overwrite kill attribution!).
-                    if (victimMov && !shooterDead) {
-                        const outcome = evaluatePortDefenseOnShipAttack(
-                            protectionState,
-                            shooterId,
-                            uuid,
-                            victimMov.position.x,
-                            victimMov.position.y,
-                            victimWasProtected || safeOrbitShielded,
-                            time.time,
-                            protectionState.inhabitedPorts,
-                            factionOpts,
-                        );
-                        const shooterMov = shooterEnt?.components.get(MovementStateComponent);
-                        applyPortDefenseResponseToWorld(
-                            protectionState,
-                            outcome,
-                            shooterId,
-                            shooterEnt,
-                            time.time,
-                            shooterMov?.position,
-                            {
-                                onZeroArmor: ({ offenderUuid, planetId }) => {
-                                    shooterEnt?.components.set(LastAttackerComponent, `port:${planetId}`);
-                                    emit(ZeroArmorEvent, time, [offenderUuid]);
+                    if (victimMov) {
+                        const applyDefenseAgainst = (
+                            offenderUuid: string,
+                            offenderEnt: Entity | undefined,
+                            pairAttackerUuid?: string,
+                        ) => {
+                            if (!offenderEnt) return;
+                            const outcome = evaluatePortDefenseOnShipAttack(
+                                protectionState,
+                                offenderUuid,
+                                uuid,
+                                victimMov.position.x,
+                                victimMov.position.y,
+                                victimWasProtected || safeOrbitShielded,
+                                time.time,
+                                protectionState.inhabitedPorts,
+                                pairAttackerUuid
+                                    ? { ...factionOpts, pairAttackerUuid }
+                                    : factionOpts,
+                            );
+                            const offenderMov = offenderEnt.components.get(MovementStateComponent);
+                            applyPortDefenseResponseToWorld(
+                                protectionState,
+                                outcome,
+                                offenderUuid,
+                                offenderEnt,
+                                time.time,
+                                offenderMov?.position,
+                                {
+                                    onZeroArmor: ({ offenderUuid: hitUuid, planetId }) => {
+                                        offenderEnt.components.set(LastAttackerComponent, `port:${planetId}`);
+                                        emit(ZeroArmorEvent, time, [hitUuid]);
+                                    },
+                                    onAppliedDamage: ({ offenderUuid: hitUuid, planetId, shield: sDmg, armor: aDmg }) => {
+                                        emitNow(AppliedDamageEvent, {
+                                            shield: sDmg,
+                                            armor: aDmg,
+                                            damager: `port:${planetId}`,
+                                            fromExplosion: false,
+                                        }, [hitUuid]);
+                                    },
                                 },
-                                onAppliedDamage: ({ offenderUuid, planetId, shield: sDmg, armor: aDmg }) => {
-                                    emitNow(AppliedDamageEvent, {
-                                        shield: sDmg,
-                                        armor: aDmg,
-                                        damager: `port:${planetId}`,
-                                        fromExplosion: false,
-                                    }, [offenderUuid]);
-                                },
-                            },
-                        );
+                            );
+                        };
+
+                        if (!shooterDead) {
+                            applyDefenseAgainst(shooterId, shooterEnt);
+                        }
+                        // When a hired escort or bay fighter fires inside a planet's
+                        // no-fighting zone, EMP-jam and return defense fire directly at
+                        // the offending escort/fighter itself as well as its owner.
+                        if (
+                            directShooter
+                            && directShooter.uuid !== shooterId
+                            && directShooter.uuid !== uuid
+                            && !directShooterDead
+                        ) {
+                            applyDefenseAgainst(directShooter.uuid, directShooter.entity, shooterId);
+                        }
                     }
                     if (damageBlocked) {
+                        if (shooterPlayer && shooterEnt) {
+                            const noticeText = safeOrbitShielded
+                                ? 'SAFE ORBIT: Protected starter ship cannot be damaged in port orbit.'
+                                : 'NEWBIE PROTECTION: Cannot damage protected starter Shuttle.';
+                            const prevNotice = shooterEnt.components.get(BoardingNoticeComponent)?.text;
+                            if (prevNotice !== noticeText) {
+                                shooterEnt.components.set(BoardingNoticeComponent, { text: noticeText });
+                            }
+                        }
                         return;
                     }
                 }
