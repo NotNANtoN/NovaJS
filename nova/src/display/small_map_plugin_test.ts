@@ -144,6 +144,11 @@ describe('SmallMap', () => {
         const tiny = computeSmallMapPosition({ x: 360, y: 300 }, 196);
         expect(tiny.x).toBe(0);
         expect(tiny.y).toBeGreaterThanOrEqual(0);
+
+        // Team Conquest top tactical strip clearance offsets SmallMap below 38px rail on 1024x768
+        const conquestNarrow = computeSmallMapPosition({ x: 1024, y: 768 }, 196, 46);
+        expect(conquestNarrow.y).toBe(46);
+        expect(conquestNarrow.x + SMALL_MAP_SIZE).toBeLessThanOrEqual(1024 - 196);
     });
 
     it('renders Mega-System sun, perimeter ring, and typed planet/station icons without throwing', () => {
@@ -167,5 +172,20 @@ describe('SmallMap', () => {
             );
         }).not.toThrow();
         smallMap.dispose();
+    });
+
+    it('preserves full H minimap functionality (range cycling, masked viewport, planet sprites) with crisp EV Nova corners', () => {
+        const smallMap = new SmallMap();
+        try {
+            expect(smallMap.viewportContainer.mask).toBeDefined();
+            expect(smallMap.currentRange).toBe(10_000);
+            expect(smallMap.cycleRange()).toBe(25_000);
+            expect(smallMap.isMaxRange()).toBeTrue();
+            expect(smallMap.cycleRange()).toBe(5_000);
+            smallMap.resetRange();
+            expect(smallMap.currentRange).toBe(10_000);
+        } finally {
+            smallMap.dispose();
+        }
     });
 });

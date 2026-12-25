@@ -11,10 +11,21 @@ import { EcsControlEvent } from "../nova_plugin/controls_plugin";
 import { ControlStateEvent } from "../nova_plugin/control_state_event";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { PlayerStateComponent } from "../nova_plugin/player_state";
+import { domModalManager } from "../ui/dom_modal_manager";
+import { CLASSIC_HUD_FONT } from "./classic_hud_theme";
 import { ScreenSize } from "./screen_size_plugin";
+import { isSpaceportOpen } from "./spaceport_plugin";
 import { STAGE_Z } from "./stage_layers";
 import { Stage } from "./stage_resource";
 import { OpenPilotDirectoryEvent } from "./wing_hud_plugin";
+
+export const RADIAL_CONSOLE_ASSET_URL = "/assets/evn_ui_radial_console.webp";
+export const RADIAL_CONSOLE_SIZE = 360;
+export const RADIAL_OUTER_RADIUS = 172.6;
+export const RADIAL_BAY_INNER_RADIUS = 73.1;
+export const RADIAL_BAY_OUTER_RADIUS = 140.6;
+export const RADIAL_HUB_INNER_RADIUS = 61.9;
+export const RADIAL_MENU_MODAL_ID = "nova-radial-menu";
 
 export interface RadialOption {
     id: string;
@@ -91,7 +102,7 @@ export const RADIAL_OPTIONS: RadialOption[] = [
     {
         id: "directory",
         label: "PILOT ROSTER",
-        sublabel: "Wing & Transponders",
+        sublabel: "Wing & Roster (F3)",
         icon: "directory",
         action: (world) => {
             world.emitNow(OpenPilotDirectoryEvent, undefined);
@@ -101,20 +112,25 @@ export const RADIAL_OPTIONS: RadialOption[] = [
 
 export type RadialActionId = typeof RADIAL_OPTIONS[number]['id'];
 
+/**
+ * Maps pointer offset `(dx, dy)` onto exact 45-degree radial bays centered at
+ * N (0), NE (1), E (2), SE (3), S (4), SW (5), W (6), NW (7), matching the
+ * riveted steel spoke geometry of `/assets/evn_ui_radial_console.webp`.
+ */
 export function computeRadialSelection(
     dx: number,
     dy: number,
     numOptions: number,
-    innerRadius = 45,
-    outerRadius = 145,
+    innerRadius = RADIAL_HUB_INNER_RADIUS,
+    outerRadius = RADIAL_OUTER_RADIUS,
 ): number {
     const dist = Math.hypot(dx, dy);
     if (dist < innerRadius || dist > outerRadius + 40) {
         return -1;
     }
     const arc = (Math.PI * 2) / numOptions;
-    let angle = Math.atan2(dy, dx) + Math.PI / 2;
-    if (angle < 0) angle += Math.PI * 2;
+    let angle = Math.atan2(dy, dx) + Math.PI / 2 + arc / 2;
+    angle = ((angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
     return Math.floor(angle / arc) % numOptions;
 }
 
@@ -140,8 +156,8 @@ export function gamepadRadialSelection(
         return undefined;
     }
     const arc = (Math.PI * 2) / numOptions;
-    let angle = Math.atan2(axisY, axisX) + Math.PI / 2;
-    if (angle < 0) angle += Math.PI * 2;
+    let angle = Math.atan2(axisY, axisX) + Math.PI / 2 + arc / 2;
+    angle = ((angle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
     return Math.floor(angle / arc) % numOptions;
 }
 
@@ -213,149 +229,133 @@ export function drawActionIcon(
     color: number,
     isHovered: boolean,
 ) {
-    const strokeWidth = isHovered ? 2 : 1.5;
+    const strokeWidth = isHovered ? 1.8 : 1.35;
 
     switch (id) {
         case "hail": {
-            // Comms Antenna Dish & Broadcast Signal
-            g.arc(cx - 3, cy + 1, 8, -Math.PI * 0.45, Math.PI * 0.45, false);
-            g.moveTo(cx - 7, cy + 9);
+            g.arc(cx - 3, cy + 1, 7, -Math.PI * 0.45, Math.PI * 0.45, false);
+            g.moveTo(cx - 6, cy + 8);
             g.lineTo(cx - 3, cy + 1);
             g.moveTo(cx - 3, cy + 1);
-            g.lineTo(cx + 4, cy + 1);
+            g.lineTo(cx + 3, cy + 1);
             g.stroke({ width: strokeWidth, color, alpha: 1 });
-            g.arc(cx + 4, cy + 1, 5, -Math.PI * 0.35, Math.PI * 0.35, false)
+            g.arc(cx + 3, cy + 1, 4.5, -Math.PI * 0.35, Math.PI * 0.35, false)
                 .stroke({ width: strokeWidth, color, alpha: 0.9 });
-            g.arc(cx + 4, cy + 1, 9, -Math.PI * 0.35, Math.PI * 0.35, false)
+            g.arc(cx + 3, cy + 1, 8, -Math.PI * 0.35, Math.PI * 0.35, false)
                 .stroke({ width: strokeWidth, color, alpha: 0.55 });
             break;
         }
         case "board": {
-            // Boarding Grapple & Airlock Clamps
-            g.circle(cx, cy, 4)
-                .fill({ color: 0x0e0c0c, alpha: 0.8 })
+            g.circle(cx, cy, 3.5)
+                .fill({ color: 0x08080a, alpha: 0.9 })
                 .stroke({ width: strokeWidth, color, alpha: 1 });
-            // Left grappling jaw
-            g.moveTo(cx - 4, cy - 7);
-            g.lineTo(cx - 10, cy - 2);
-            g.lineTo(cx - 9, cy + 5);
-            g.lineTo(cx - 4, cy + 8);
-            g.lineTo(cx - 2, cy + 5);
-            // Right grappling jaw
-            g.moveTo(cx + 4, cy - 7);
-            g.lineTo(cx + 10, cy - 2);
-            g.lineTo(cx + 9, cy + 5);
-            g.lineTo(cx + 4, cy + 8);
-            g.lineTo(cx + 2, cy + 5);
-            // Hydraulic hinge links
+            g.moveTo(cx - 4, cy - 6);
+            g.lineTo(cx - 9, cy - 2);
+            g.lineTo(cx - 8, cy + 4);
+            g.lineTo(cx - 4, cy + 7);
+            g.lineTo(cx - 2, cy + 4);
+            g.moveTo(cx + 4, cy - 6);
+            g.lineTo(cx + 9, cy - 2);
+            g.lineTo(cx + 8, cy + 4);
+            g.lineTo(cx + 4, cy + 7);
+            g.lineTo(cx + 2, cy + 4);
             g.moveTo(cx - 4, cy - 1);
             g.lineTo(cx + 4, cy - 1);
             g.stroke({ width: strokeWidth, color, alpha: 1 });
             break;
         }
         case "transfer": {
-            // Energy Lightning Bolt & Power Conduit
-            g.moveTo(cx + 2, cy - 10);
-            g.lineTo(cx - 6, cy - 1);
+            g.moveTo(cx + 2, cy - 9);
+            g.lineTo(cx - 5, cy - 1);
             g.lineTo(cx - 1, cy - 1);
-            g.lineTo(cx - 4, cy + 10);
-            g.lineTo(cx + 6, cy + 1);
+            g.lineTo(cx - 3, cy + 9);
+            g.lineTo(cx + 5, cy + 1);
             g.lineTo(cx + 1, cy + 1);
             g.closePath();
-            g.fill({ color, alpha: isHovered ? 0.35 : 0.15 })
+            g.fill({ color, alpha: isHovered ? 0.3 : 0.12 })
                 .stroke({ width: strokeWidth, color, alpha: 1 });
             break;
         }
         case "sos": {
-            // Emergency Mayday Warning Beacon
-            g.moveTo(cx, cy - 10);
-            g.lineTo(cx + 10, cy);
-            g.lineTo(cx, cy + 10);
-            g.lineTo(cx - 10, cy);
+            g.moveTo(cx, cy - 9);
+            g.lineTo(cx + 9, cy);
+            g.lineTo(cx, cy + 9);
+            g.lineTo(cx - 9, cy);
             g.closePath();
-            g.moveTo(cx, cy - 5);
+            g.moveTo(cx, cy - 4.5);
             g.lineTo(cx, cy + 1);
             g.stroke({ width: strokeWidth, color, alpha: 1 });
-            g.circle(cx, cy + 4.5, 1.3).fill({ color, alpha: 1 });
+            g.circle(cx, cy + 4, 1.2).fill({ color, alpha: 1 });
             break;
         }
         case "coords": {
-            // Navigational Waypoint & Crosshair Reticle
-            g.circle(cx, cy, 7);
-            g.moveTo(cx, cy - 10);
-            g.lineTo(cx, cy - 4);
-            g.moveTo(cx, cy + 4);
-            g.lineTo(cx, cy + 10);
-            g.moveTo(cx - 10, cy);
-            g.lineTo(cx - 4, cy);
-            g.moveTo(cx + 4, cy);
-            g.lineTo(cx + 10, cy);
+            g.circle(cx, cy, 6);
+            g.moveTo(cx, cy - 9);
+            g.lineTo(cx, cy - 3.5);
+            g.moveTo(cx, cy + 3.5);
+            g.lineTo(cx, cy + 9);
+            g.moveTo(cx - 9, cy);
+            g.lineTo(cx - 3.5, cy);
+            g.moveTo(cx + 3.5, cy);
+            g.lineTo(cx + 9, cy);
             g.stroke({ width: strokeWidth, color, alpha: 1 });
-            g.moveTo(cx, cy - 2);
-            g.lineTo(cx + 2, cy);
-            g.lineTo(cx, cy + 2);
-            g.lineTo(cx - 2, cy);
-            g.closePath();
-            g.fill({ color, alpha: 0.9 }).stroke({ width: 1, color, alpha: 1 });
+            g.circle(cx, cy, 1.5).fill({ color, alpha: 0.95 });
             break;
         }
         case "jettison": {
-            // Cargo Canister Pod with Ejection Thrust
-            g.rect(cx - 7, cy - 8, 14, 10);
-            g.moveTo(cx - 7, cy - 4);
-            g.lineTo(cx + 7, cy - 4);
-            g.moveTo(cx - 4, cy + 4);
-            g.lineTo(cx, cy + 8);
-            g.lineTo(cx + 4, cy + 4);
-            g.moveTo(cx - 4, cy + 7);
-            g.lineTo(cx, cy + 11);
-            g.lineTo(cx + 4, cy + 7);
+            g.rect(cx - 6, cy - 7, 12, 9);
+            g.moveTo(cx - 6, cy - 3);
+            g.lineTo(cx + 6, cy - 3);
+            g.moveTo(cx - 3.5, cy + 4);
+            g.lineTo(cx, cy + 7.5);
+            g.lineTo(cx + 3.5, cy + 4);
+            g.moveTo(cx - 3.5, cy + 7);
+            g.lineTo(cx, cy + 10);
+            g.lineTo(cx + 3.5, cy + 7);
             g.stroke({ width: strokeWidth, color, alpha: 1 });
             break;
         }
         case "map": {
-            // Galaxy Hyperlane Map & Constellation Nodes
-            g.moveTo(cx - 7, cy + 6);
-            g.lineTo(cx - 5, cy - 5);
-            g.lineTo(cx + 4, cy - 7);
-            g.lineTo(cx + 8, cy + 4);
-            g.lineTo(cx - 7, cy + 6);
+            g.moveTo(cx - 6, cy + 5);
+            g.lineTo(cx - 4, cy - 4);
+            g.lineTo(cx + 4, cy - 6);
+            g.lineTo(cx + 7, cy + 3.5);
+            g.lineTo(cx - 6, cy + 5);
             g.stroke({ width: 1, color, alpha: 0.65 });
-            g.circle(cx - 7, cy + 6, 2);
-            g.circle(cx - 5, cy - 5, 2);
-            g.circle(cx + 8, cy + 4, 2);
-            g.fill({ color: 0x0e0c0c, alpha: 1 })
+            g.circle(cx - 6, cy + 5, 1.8);
+            g.circle(cx - 4, cy - 4, 1.8);
+            g.circle(cx + 7, cy + 3.5, 1.8);
+            g.fill({ color: 0x08080a, alpha: 1 })
                 .stroke({ width: strokeWidth, color, alpha: 1 });
-            g.circle(cx + 4, cy - 7, 3)
+            g.circle(cx + 4, cy - 6, 2.5)
                 .fill({ color, alpha: 1 })
                 .stroke({ width: strokeWidth, color, alpha: 1 });
             break;
         }
         case "directory": {
-            // Pilot Roster / Commander Wings & Shield
-            g.moveTo(cx - 4, cy - 6);
-            g.lineTo(cx + 4, cy - 6);
-            g.lineTo(cx + 4, cy + 1);
-            g.lineTo(cx, cy + 6);
-            g.lineTo(cx - 4, cy + 1);
+            g.moveTo(cx - 3.5, cy - 5.5);
+            g.lineTo(cx + 3.5, cy - 5.5);
+            g.lineTo(cx + 3.5, cy + 1);
+            g.lineTo(cx, cy + 5.5);
+            g.lineTo(cx - 3.5, cy + 1);
             g.closePath();
-            g.moveTo(cx - 4, cy - 4);
-            g.lineTo(cx - 10, cy - 7);
-            g.moveTo(cx - 4, cy - 1);
-            g.lineTo(cx - 10, cy - 3);
-            g.moveTo(cx - 4, cy + 2);
-            g.lineTo(cx - 9, cy + 1);
-            g.moveTo(cx + 4, cy - 4);
-            g.lineTo(cx + 10, cy - 7);
-            g.moveTo(cx + 4, cy - 1);
-            g.lineTo(cx + 10, cy - 3);
-            g.moveTo(cx + 4, cy + 2);
-            g.lineTo(cx + 9, cy + 1);
+            g.moveTo(cx - 3.5, cy - 3.5);
+            g.lineTo(cx - 9, cy - 6);
+            g.moveTo(cx - 3.5, cy - 0.5);
+            g.lineTo(cx - 9, cy - 2.5);
+            g.moveTo(cx - 3.5, cy + 2);
+            g.lineTo(cx - 8, cy + 1);
+            g.moveTo(cx + 3.5, cy - 3.5);
+            g.lineTo(cx + 9, cy - 6);
+            g.moveTo(cx + 3.5, cy - 0.5);
+            g.lineTo(cx + 9, cy - 2.5);
+            g.moveTo(cx + 3.5, cy + 2);
+            g.lineTo(cx + 8, cy + 1);
             g.stroke({ width: strokeWidth, color, alpha: 1 });
             break;
         }
         default: {
-            g.circle(cx, cy, 6).stroke({ width: strokeWidth, color, alpha: 1 });
+            g.circle(cx, cy, 5.5).stroke({ width: strokeWidth, color, alpha: 1 });
             break;
         }
     }
@@ -364,26 +364,31 @@ export function drawActionIcon(
 export class RadialMenu {
     readonly container = new PIXI.Container();
     private readonly bg = new PIXI.Graphics();
+    private readonly consoleFallback = new PIXI.Graphics();
+    private readonly consoleSprite = new PIXI.Sprite();
     private readonly wheel = new PIXI.Graphics();
     private readonly icons = new PIXI.Graphics();
-    private readonly centerCircle = new PIXI.Graphics();
     private readonly centerTitle = new PIXI.Text({
         text: "",
         style: {
-            fontFamily: "Geneva, Arial, sans-serif",
-            fontSize: 13,
+            fontFamily: CLASSIC_HUD_FONT,
+            fontSize: 11,
             fontWeight: "bold",
-            fill: 0xffd588,
+            fill: 0xe8df7a,
             align: "center",
+            wordWrap: true,
+            wordWrapWidth: 102,
         },
     });
     private readonly centerSub = new PIXI.Text({
         text: "",
         style: {
-            fontFamily: "Geneva, Arial, sans-serif",
-            fontSize: 10,
-            fill: 0xbbbbbb,
+            fontFamily: CLASSIC_HUD_FONT,
+            fontSize: 9,
+            fill: 0x9ca3af,
             align: "center",
+            wordWrap: true,
+            wordWrapWidth: 102,
         },
     });
     private readonly optionLabels: PIXI.Text[] = [];
@@ -391,33 +396,41 @@ export class RadialMenu {
     private selectedIndex = -1;
     private mousePos = { x: 0, y: 0 };
     private center = { x: 400, y: 300 };
+    private viewport = { width: 1280, height: 720 };
+    private consoleLoaded = false;
+    private disposed = false;
 
-    readonly innerRadius = 45;
-    readonly outerRadius = 145;
+    readonly innerRadius = RADIAL_HUB_INNER_RADIUS;
+    readonly outerRadius = RADIAL_OUTER_RADIUS;
 
     constructor() {
         this.container.label = "RadialMenuContainer";
         this.container.zIndex = STAGE_Z.RADIAL_MENU;
         this.container.visible = false;
 
+        this.consoleSprite.label = "RadialConsoleSprite";
+        this.consoleSprite.anchor.set(0.5, 0.5);
+        this.consoleSprite.visible = false;
+
         this.container.addChild(this.bg);
+        this.container.addChild(this.consoleFallback);
+        this.container.addChild(this.consoleSprite);
         this.container.addChild(this.wheel);
         this.container.addChild(this.icons);
-        this.container.addChild(this.centerCircle);
 
-        this.centerTitle.anchor.set(0.5, 0.7);
-        this.centerSub.anchor.set(0.5, -0.4);
+        this.centerTitle.anchor.set(0.5, 1);
+        this.centerSub.anchor.set(0.5, 0);
         this.container.addChild(this.centerTitle);
         this.container.addChild(this.centerSub);
 
         for (let i = 0; i < RADIAL_OPTIONS.length; i++) {
-            const opt = RADIAL_OPTIONS[i];
+            const opt = RADIAL_OPTIONS[i]!;
             const text = new PIXI.Text({
-                text: `[${i + 1}] ${opt.label.split(" ")[0]}`,
+                text: `${i + 1} ${opt.label.split(" ")[0]}`,
                 style: {
-                    fontFamily: "Geneva, Arial, sans-serif",
-                    fontSize: 10,
-                    fill: 0xd0c4b2,
+                    fontFamily: CLASSIC_HUD_FONT,
+                    fontSize: 9,
+                    fill: 0xc8ccd2,
                     align: "center",
                 },
             });
@@ -426,77 +439,105 @@ export class RadialMenu {
             this.optionLabels.push(text);
         }
 
-        this.onMouseMove = (e: MouseEvent) => {
+        this.loadConsoleAsset();
+
+        this.onPointerMove = (e: PointerEvent) => {
             if (!this.container.visible) return;
             this.mousePos.x = e.clientX;
             this.mousePos.y = e.clientY;
             this.updateSelection();
         };
-        this.onMouseDown = (e: MouseEvent) => {
+        this.onPointerDown = (e: PointerEvent) => {
             if (!this.container.visible || e.button !== 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            this.mousePos.x = e.clientX;
+            this.mousePos.y = e.clientY;
+            this.updateSelection();
             this.executeCurrent();
-        };
-        this.onKeyDown = (e: KeyboardEvent) => {
-            if (!this.container.visible) return;
-
-            const num = parseInt(e.key, 10);
-            if (!isNaN(num) && num >= 1 && num <= RADIAL_OPTIONS.length) {
-                e.preventDefault();
-                e.stopPropagation();
-                this.executeIndex(num - 1);
-                return;
-            }
-
-            if (e.code === "ArrowDown" || e.code === "ArrowRight" || e.code === "Tab") {
-                e.preventDefault();
-                e.stopPropagation();
-                this.cycleSelection(1);
-                return;
-            }
-
-            if (e.code === "ArrowUp" || e.code === "ArrowLeft") {
-                e.preventDefault();
-                e.stopPropagation();
-                this.cycleSelection(-1);
-                return;
-            }
-
-            if (e.code === "Enter" || e.code === "Space") {
-                e.preventDefault();
-                e.stopPropagation();
-                if (this.selectedIndex >= 0) {
-                    this.executeCurrent();
-                }
-                return;
-            }
-
-            if (e.code === "Escape" || e.code === "KeyQ") {
-                e.preventDefault();
-                e.stopPropagation();
-                this.hide();
-                return;
-            }
         };
 
         if (typeof window !== "undefined") {
-            window.addEventListener("mousemove", this.onMouseMove);
-            window.addEventListener("mousedown", this.onMouseDown);
-            window.addEventListener("keydown", this.onKeyDown);
+            window.addEventListener("pointermove", this.onPointerMove);
+            window.addEventListener("pointerdown", this.onPointerDown, true);
         }
     }
 
-    private readonly onMouseMove: (e: MouseEvent) => void;
-    private readonly onMouseDown: (e: MouseEvent) => void;
-    private readonly onKeyDown: (e: KeyboardEvent) => void;
+    private handleModalKeyDown(e: KeyboardEvent): boolean {
+        if (!this.container.visible) return false;
+
+        const num = parseInt(e.key, 10);
+        if (!isNaN(num) && num >= 1 && num <= RADIAL_OPTIONS.length) {
+            this.executeIndex(num - 1);
+            return true;
+        }
+
+        if (e.code === "ArrowDown" || e.code === "ArrowRight" || e.code === "Tab") {
+            this.cycleSelection(1);
+            return true;
+        }
+
+        if (e.code === "ArrowUp" || e.code === "ArrowLeft") {
+            this.cycleSelection(-1);
+            return true;
+        }
+
+        if (e.code === "Enter" || e.code === "Space") {
+            if (this.selectedIndex >= 0) {
+                this.executeCurrent();
+            }
+            return true;
+        }
+
+        if (e.code === "KeyQ" || e.key === "q" || e.key === "Q") {
+            this.hide();
+            return true;
+        }
+
+        return false;
+    }
+
+    private loadConsoleAsset() {
+        if (typeof document === "undefined") {
+            return;
+        }
+        void PIXI.Assets.load<PIXI.Texture>(RADIAL_CONSOLE_ASSET_URL)
+            .then((texture) => {
+                if (this.disposed || !texture || texture === PIXI.Texture.EMPTY) {
+                    return;
+                }
+                this.consoleSprite.texture = texture;
+                this.consoleSprite.width = RADIAL_CONSOLE_SIZE;
+                this.consoleSprite.height = RADIAL_CONSOLE_SIZE;
+                this.consoleSprite.visible = true;
+                this.consoleLoaded = true;
+                if (this.container.visible) {
+                    this.lastDrawnIndex = -2;
+                    this.drawWheel();
+                }
+            })
+            .catch(() => {
+                // Keep weathered-steel procedural fallback when asset cannot load.
+            });
+    }
+
+    private readonly onPointerMove: (e: PointerEvent) => void;
+    private readonly onPointerDown: (e: PointerEvent) => void;
     private lastDrawnIndex = -2;
     private lastDrawnCenterX = Number.NaN;
     private lastDrawnCenterY = Number.NaN;
+    private lastDrawnViewW = 0;
+    private lastDrawnViewH = 0;
 
     dispose() {
+        this.disposed = true;
+        domModalManager.close(RADIAL_MENU_MODAL_ID);
+        if (!this.consoleSprite.destroyed) {
+            this.consoleSprite.texture = PIXI.Texture.EMPTY;
+        }
         if (typeof window !== "undefined") {
-            window.removeEventListener("mousemove", this.onMouseMove);
-            window.removeEventListener("mousedown", this.onMouseDown);
-            window.removeEventListener("keydown", this.onKeyDown);
+            window.removeEventListener("pointermove", this.onPointerMove);
+            window.removeEventListener("pointerdown", this.onPointerDown, true);
         }
         this.container.destroy({ children: true });
     }
@@ -524,18 +565,32 @@ export class RadialMenu {
         this.executeCurrent();
     }
 
-    show(centerX: number, centerY: number) {
+    show(centerX: number, centerY: number, viewportWidth?: number, viewportHeight?: number) {
         this.center = { x: centerX, y: centerY };
+        this.viewport = {
+            width: viewportWidth ?? Math.max(1, centerX * 2),
+            height: viewportHeight ?? Math.max(1, centerY * 2),
+        };
         this.container.position.set(0, 0);
         this.container.visible = true;
+        // Start clean with no stale bay hover carried over from prior openings.
+        this.selectedIndex = -1;
         this.lastDrawnIndex = -2;
-        this.updateSelection();
+        domModalManager.open({
+            id: RADIAL_MENU_MODAL_ID,
+            blockFlightKeys: true,
+            trapFocus: false,
+            onEscape: () => this.hide(),
+            onKeyDown: (e) => this.handleModalKeyDown(e),
+        });
+        this.drawWheel();
     }
 
     hide() {
         this.container.visible = false;
         this.selectedIndex = -1;
         this.lastDrawnIndex = -2;
+        domModalManager.close(RADIAL_MENU_MODAL_ID);
     }
 
     private updateSelection() {
@@ -551,7 +606,9 @@ export class RadialMenu {
         if (nextIndex === this.selectedIndex
             && this.lastDrawnIndex === nextIndex
             && this.lastDrawnCenterX === this.center.x
-            && this.lastDrawnCenterY === this.center.y) {
+            && this.lastDrawnCenterY === this.center.y
+            && this.lastDrawnViewW === this.viewport.width
+            && this.lastDrawnViewH === this.viewport.height) {
             return;
         }
         this.selectedIndex = nextIndex;
@@ -562,78 +619,146 @@ export class RadialMenu {
         this.lastDrawnIndex = this.selectedIndex;
         this.lastDrawnCenterX = this.center.x;
         this.lastDrawnCenterY = this.center.y;
+        this.lastDrawnViewW = this.viewport.width;
+        this.lastDrawnViewH = this.viewport.height;
         const numOptions = RADIAL_OPTIONS.length;
         const arc = (Math.PI * 2) / numOptions;
 
         this.bg.clear();
-        this.bg.rect(0, 0, window.innerWidth, window.innerHeight).fill({ color: 0x000000, alpha: 0.4 });
+        this.bg.rect(0, 0, this.viewport.width, this.viewport.height)
+            .fill({ color: 0x000000, alpha: 0.45 });
+
+        this.consoleSprite.position.set(this.center.x, this.center.y);
+        this.consoleFallback.clear();
+        if (!this.consoleLoaded) {
+            // Weathered steel procedural fallback matching evn_ui_radial_console geometry
+            this.consoleFallback
+                .circle(this.center.x, this.center.y, RADIAL_OUTER_RADIUS)
+                .fill({ color: 0x26292f, alpha: 0.96 })
+                .stroke({ width: 2, color: 0x5c6370, alpha: 0.95 });
+            this.consoleFallback
+                .circle(this.center.x, this.center.y, RADIAL_BAY_OUTER_RADIUS)
+                .fill({ color: 0x101216, alpha: 0.98 })
+                .stroke({ width: 1.5, color: 0x4b525c, alpha: 0.9 });
+            for (let i = 0; i < numOptions; i++) {
+                const spokeAngle = i * arc - Math.PI / 2 - arc / 2;
+                this.consoleFallback
+                    .moveTo(
+                        this.center.x + Math.cos(spokeAngle) * RADIAL_BAY_INNER_RADIUS,
+                        this.center.y + Math.sin(spokeAngle) * RADIAL_BAY_INNER_RADIUS,
+                    )
+                    .lineTo(
+                        this.center.x + Math.cos(spokeAngle) * RADIAL_BAY_OUTER_RADIUS,
+                        this.center.y + Math.sin(spokeAngle) * RADIAL_BAY_OUTER_RADIUS,
+                    )
+                    .stroke({ width: 5, color: 0x3b4048, alpha: 0.95 });
+            }
+            this.consoleFallback
+                .circle(this.center.x, this.center.y, RADIAL_HUB_INNER_RADIUS)
+                .fill({ color: 0x000000, alpha: 0.98 })
+                .stroke({ width: 2, color: 0x5c6370, alpha: 0.95 });
+        }
 
         this.wheel.clear();
         this.icons.clear();
-        this.centerCircle.clear();
 
-        // Draw sectors
+        // Exact 45-degree bays centered at N, NE, E, SE, S, SW, W, NW (spokes at 22.5 deg + k*45 deg)
+        const spokePad = 0.055;
+        const hiInner = RADIAL_BAY_INNER_RADIUS + 2;
+        const hiOuter = RADIAL_BAY_OUTER_RADIUS - 2;
+
         for (let i = 0; i < numOptions; i++) {
-            const startAngle = i * arc - Math.PI / 2;
-            const endAngle = (i + 1) * arc - Math.PI / 2;
+            const midAngle = i * arc - Math.PI / 2;
+            const startAngle = midAngle - arc / 2 + spokePad;
+            const endAngle = midAngle + arc / 2 - spokePad;
             const isHovered = i === this.selectedIndex;
 
-            this.wheel.arc(this.center.x, this.center.y, this.outerRadius, startAngle, endAngle);
-            this.wheel.arc(this.center.x, this.center.y, this.innerRadius, endAngle, startAngle, true);
-            this.wheel.closePath();
-            this.wheel.fill({ color: isHovered ? 0x6e201c : 0x181414, alpha: isHovered ? 0.95 : 0.85 });
-            this.wheel.stroke({ width: isHovered ? 2 : 1, color: isHovered ? 0xffcc88 : 0x4d4943, alpha: 0.9 });
+            if (isHovered) {
+                this.wheel.arc(this.center.x, this.center.y, hiOuter, startAngle, endAngle);
+                this.wheel.arc(this.center.x, this.center.y, hiInner, endAngle, startAngle, true);
+                this.wheel.closePath();
+                this.wheel.fill({ color: 0x3a2f14, alpha: 0.82 });
+                this.wheel.stroke({ width: 1.5, color: 0xe8df7a, alpha: 0.95 });
+            }
 
-            const midAngle = startAngle + arc / 2;
-            const iconRadius = 82;
-            const labelRadius = 118;
-
+            const iconRadius = 96;
+            const labelRadius = 123;
             const iconX = this.center.x + Math.cos(midAngle) * iconRadius;
             const iconY = this.center.y + Math.sin(midAngle) * iconRadius;
-            const opt = RADIAL_OPTIONS[i];
-            const iconColor = isHovered ? 0xffea00 : 0xd5c8b5;
+            const opt = RADIAL_OPTIONS[i]!;
+            const iconColor = isHovered ? 0xe8df7a : 0xc8ccd2;
 
             drawActionIcon(this.icons, opt.id, iconX, iconY, iconColor, isHovered);
 
-            const label = this.optionLabels[i];
+            const label = this.optionLabels[i]!;
             label.position.set(
                 this.center.x + Math.cos(midAngle) * labelRadius,
                 this.center.y + Math.sin(midAngle) * labelRadius,
             );
-            label.style.fill = isHovered ? 0xffea00 : 0xe0d6c8;
+            label.style.fill = isHovered ? 0xe8df7a : 0xc8ccd2;
             label.style.fontWeight = isHovered ? "bold" : "normal";
         }
 
-        // Draw center
-        this.centerCircle.circle(this.center.x, this.center.y, this.innerRadius)
-            .fill({ color: 0x0e0c0c, alpha: 0.95 })
-            .stroke({ width: 2, color: this.selectedIndex >= 0 ? 0xffbb55 : 0x666666, alpha: 1 });
+        // Subtle amber ring inside the circular black center CRT hub when an option is armed
+        if (this.selectedIndex >= 0) {
+            this.wheel
+                .circle(this.center.x, this.center.y, RADIAL_HUB_INNER_RADIUS - 2)
+                .stroke({ width: 1.2, color: 0xe8df7a, alpha: 0.72 });
+        }
 
-        this.centerTitle.position.set(this.center.x, this.center.y);
-        this.centerSub.position.set(this.center.x, this.center.y);
+        this.centerTitle.position.set(this.center.x, this.center.y - 2);
+        this.centerSub.position.set(this.center.x, this.center.y + 4);
 
         if (this.selectedIndex >= 0) {
-            const opt = RADIAL_OPTIONS[this.selectedIndex];
+            const opt = RADIAL_OPTIONS[this.selectedIndex]!;
             this.centerTitle.text = opt.label;
+            this.centerTitle.style.fill = 0xe8df7a;
             this.centerSub.text = opt.sublabel;
+            this.centerSub.style.fill = 0xd4d4d8;
         } else {
-            this.centerTitle.text = "ACTIONS";
-            this.centerSub.text = "Hover option";
+            this.centerTitle.text = "COMMAND DIAL";
+            this.centerTitle.style.fill = 0xc8ccd2;
+            this.centerSub.text = "Select Bay [1-8]";
+            this.centerSub.style.fill = 0x8c8c94;
         }
     }
 
     executeCurrent() {
-        if (this.selectedIndex >= 0 && this.onAction) {
-            const opt = RADIAL_OPTIONS[this.selectedIndex];
-            this.onAction(opt);
-        }
+        const opt = this.selectedIndex >= 0 ? RADIAL_OPTIONS[this.selectedIndex] : undefined;
+        const action = this.onAction;
         this.hide();
+        if (opt && action) {
+            action(opt);
+        }
     }
 
     onAction?: (option: RadialOption) => void;
 }
 
 export const RadialMenuResource = new Resource<RadialMenu>("RadialMenuResource");
+
+function isRadialMenuBlocked(world: World): boolean {
+    if (domModalManager.hasOpenModal() || isSpaceportOpen(world)) {
+        return true;
+    }
+    const stage = world.resources.get(Stage);
+    if (!stage) {
+        return false;
+    }
+    for (const child of stage.children) {
+        if (
+            child.visible
+            && !child.destroyed
+            && (
+                (child.zIndex >= STAGE_Z.MODALS && child.zIndex < STAGE_Z.DEATH_AND_FLASH)
+                || child.label === "PlayerDeathOverlay"
+            )
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
 
 export const RadialMenuSystem = new System({
     name: "RadialMenuSystem",
@@ -650,8 +775,8 @@ export const RadialMenuSystem = new System({
         if (hasRadial) {
             if (menu.container.visible) {
                 menu.hide();
-            } else {
-                menu.show(screenSize.x / 2, screenSize.y / 2);
+            } else if (!isRadialMenuBlocked(world)) {
+                menu.show(screenSize.x / 2, screenSize.y / 2, screenSize.x, screenSize.y);
                 menu.onAction = (opt) => {
                     const ship = findPlayerShip(world);
                     opt.action(world, ship?.entity, ship?.uuid ?? '');
@@ -677,19 +802,16 @@ export const RadialGamepadSystem = new System({
         for (let g = 0; g < gamepads.length; g++) {
             const pad = gamepads[g];
             if (!pad) continue;
-            // Left Stick direction
             const axisX = pad.axes[0] ?? 0;
             const axisY = pad.axes[1] ?? 0;
             const selection = gamepadRadialSelection(axisX, axisY, RADIAL_OPTIONS.length);
             if (selection !== undefined) {
                 menu.selectIndex(selection);
             }
-            // Button 0 (A / Cross) -> Execute
             if (pad.buttons[0]?.pressed) {
                 menu.executeCurrent();
                 break;
             }
-            // Button 1 (B / Circle) -> Close
             if (pad.buttons[1]?.pressed || pad.buttons[8]?.pressed || pad.buttons[9]?.pressed) {
                 menu.hide();
                 break;

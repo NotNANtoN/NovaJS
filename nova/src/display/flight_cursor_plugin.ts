@@ -26,112 +26,68 @@ import { TargetComponent } from '../nova_plugin/target_component';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { targetableStellars } from '../nova_plugin/stellar_visibility';
 import { domModalManager } from '../ui/dom_modal_manager';
+import { hasOpenPixiModal } from './modal_guards';
 import { oreVisualSpec } from './ore_display_plugin';
-import {
-    BoardingDialogResource,
-    CommsResource,
-    FlightMissionOfferResource,
-    MissionLogResource,
-    PlayerChatDialogResource,
-    PlayerDirectoryDialogResource,
-    ShipInfoResource,
-} from './pilot_dialogs_plugin';
 import { PixiAppResource } from './pixi_app_resource';
-import { RadialMenuResource } from './radial_menu_plugin';
+import { ScreenSize } from './screen_size_plugin';
+import { SMALL_MAP_SIZE, SmallMapResource } from './small_map_plugin';
 import { Space } from './space_resource';
-import { isSpaceportOpen } from './spaceport_plugin';
 import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
-import { MegaSystemMapResource, StarmapResource } from './starmap_plugin';
+import { StatusBarResource } from './status_bar';
 
-export const CURSOR_COLOR_DEFAULT = 0xff2828;   // Authentic EV Nova target red
-export const CURSOR_COLOR_PLANET = 0x00c8ff;    // Stellar cyan
-export const CURSOR_COLOR_HOSTILE = 0xff1818;   // Vivid hostile red
-export const CURSOR_COLOR_NEUTRAL = 0xffea00;   // Amber / yellow
-export const CURSOR_COLOR_FRIENDLY = 0x28ff28;  // Friendly green
-export const CURSOR_COLOR_DISABLED = 0x888888;  // Disabled gray
+export const CURSOR_COLOR_DEFAULT = 0xd4d4d8;
+export const CURSOR_COLOR_PLANET = 0xd4d4d8;
+export const CURSOR_COLOR_HOSTILE = 0xe05050;
+export const CURSOR_COLOR_NEUTRAL = 0xe8df7a;
+export const CURSOR_COLOR_FRIENDLY = 0x62d982;
+export const CURSOR_COLOR_DISABLED = 0x8c8c94;
 
+/**
+ * Minimal static 11x11 1px EV Nova hover crosshair. Leaves the native OS
+ * pointer intact at all times (never hides `document.body.style.cursor`),
+ * stays invisible over empty vacuum, and appears without rotation strictly
+ * while hovering a targetable ship, collectible, or planet.
+ */
 export class FlightCursor {
     readonly container: PIXI.Container;
     private readonly reticleGraphics: PIXI.Graphics;
-    private readonly centerDot: PIXI.Graphics;
     private currentColor = CURSOR_COLOR_DEFAULT;
-    private currentSpread = 1.0;
 
     constructor() {
         this.container = new PIXI.Container();
         this.container.label = 'FlightCursor';
         this.container.zIndex = STAGE_Z.CURSOR;
         this.container.eventMode = 'none';
+        this.container.visible = false;
 
         this.reticleGraphics = new PIXI.Graphics();
-        this.centerDot = new PIXI.Graphics();
-
         this.container.addChild(this.reticleGraphics);
-        this.container.addChild(this.centerDot);
-
-        this.drawReticle(CURSOR_COLOR_DEFAULT, 1.0);
+        this.drawReticle(CURSOR_COLOR_DEFAULT);
     }
 
-    drawReticle(color: number, spread: number) {
+    drawReticle(color: number) {
         this.currentColor = color;
-        this.currentSpread = spread;
         this.reticleGraphics.clear();
-        this.centerDot.clear();
-
-        // Fine center aiming dot with soft glow
-        this.centerDot.circle(0, 0, 1.5).fill({ color, alpha: 0.95 });
-
-        // Inner circular reticle with round antialiased stroke
-        this.reticleGraphics.circle(0, 0, 8).stroke({ width: 1.2, color, alpha: 0.85, cap: 'round', join: 'round' });
-
-        // 4 radial crosshair ticks with center gap and round caps
-        this.reticleGraphics.moveTo(0, -10).lineTo(0, -15).stroke({ width: 1.5, color, alpha: 0.9, cap: 'round', join: 'round' });
-        this.reticleGraphics.moveTo(0, 10).lineTo(0, 15).stroke({ width: 1.5, color, alpha: 0.9, cap: 'round', join: 'round' });
-        this.reticleGraphics.moveTo(-10, 0).lineTo(-15, 0).stroke({ width: 1.5, color, alpha: 0.9, cap: 'round', join: 'round' });
-        this.reticleGraphics.moveTo(10, 0).lineTo(15, 0).stroke({ width: 1.5, color, alpha: 0.9, cap: 'round', join: 'round' });
-
-        // 4 outer corner targeting brackets
-        const b = 17 * spread;
-        const arm = 5;
-        // Top-left
-        this.reticleGraphics.moveTo(-b, -b + arm).lineTo(-b, -b).lineTo(-b + arm, -b).stroke({ width: 1.5, color, alpha: 0.85, cap: 'round', join: 'round' });
-        // Top-right
-        this.reticleGraphics.moveTo(b - arm, -b).lineTo(b, -b).lineTo(b, -b + arm).stroke({ width: 1.5, color, alpha: 0.85, cap: 'round', join: 'round' });
-        // Bottom-left
-        this.reticleGraphics.moveTo(-b, b - arm).lineTo(-b, b).lineTo(-b + arm, b).stroke({ width: 1.5, color, alpha: 0.85, cap: 'round', join: 'round' });
-        // Bottom-right
-        this.reticleGraphics.moveTo(b - arm, b).lineTo(b, b).lineTo(b, b - arm).stroke({ width: 1.5, color, alpha: 0.85, cap: 'round', join: 'round' });
+        // Crisp static 11x11 1px EVN crosshair (4 ticks with 2px center gap)
+        this.reticleGraphics
+            .moveTo(0, -5).lineTo(0, -2)
+            .moveTo(0, 2).lineTo(0, 5)
+            .moveTo(-5, 0).lineTo(-2, 0)
+            .moveTo(2, 0).lineTo(5, 0)
+            .stroke({ width: 1, color, alpha: 0.88 });
     }
 
-    update(hoverColor: number, isHovering: boolean, idleTimeMs: number) {
+    update(hoverColor: number, isHovering: boolean) {
         if (!this.container || (this.container as any).destroyed) {
             return;
         }
-        // Continuous smooth rotation
-        this.reticleGraphics.rotation += 0.015;
-
-        // Disappearing animation when mouse is not moving
-        const IDLE_DELAY_MS = 1500;
-        const FADE_DURATION_MS = 800;
-
-        let targetSpread = isHovering ? 0.85 : 1.0;
-
-        if (idleTimeMs > IDLE_DELAY_MS) {
-            const fade = Math.min(1, (idleTimeMs - IDLE_DELAY_MS) / FADE_DURATION_MS);
-            // Smooth ease out
-            const alpha = Math.max(0, 1 - fade);
-            this.container.alpha = alpha;
-            // Brackets subtly dissolve outwards as it disappears
-            targetSpread = (isHovering ? 0.85 : 1.0) + fade * 0.4;
-        } else {
-            // Quickly and smoothly fade in when moving
-            this.container.alpha = Math.min(1, this.container.alpha + 0.25);
+        this.container.visible = isHovering;
+        if (!isHovering) {
+            return;
         }
-
-        if (Math.abs(this.currentSpread - targetSpread) > 0.01 || this.currentColor !== hoverColor) {
-            const nextSpread = this.currentSpread + (targetSpread - this.currentSpread) * 0.25;
-            this.drawReticle(hoverColor, nextSpread);
+        if (this.currentColor !== hoverColor) {
+            this.drawReticle(hoverColor);
         }
     }
 }
@@ -146,7 +102,6 @@ interface PointerState {
     pendingClick: boolean;
     clickX: number;
     clickY: number;
-    lastMoveTime: number;
 }
 
 const pointerState: PointerState = {
@@ -157,11 +112,16 @@ const pointerState: PointerState = {
     pendingClick: false,
     clickX: 0,
     clickY: 0,
-    lastMoveTime: Date.now(),
 };
 
 let activeCanvas: HTMLCanvasElement | undefined;
 let listenersBound = false;
+
+function resetPointerPresence() {
+    pointerState.inWindow = false;
+    pointerState.overDom = false;
+    pointerState.pendingClick = false;
+}
 
 function bindPointerListeners() {
     if (listenersBound || typeof window === 'undefined') return;
@@ -172,48 +132,57 @@ function bindPointerListeners() {
         pointerState.y = e.clientY;
         pointerState.inWindow = true;
         pointerState.overDom = Boolean(activeCanvas && e.target && e.target !== activeCanvas);
-        pointerState.lastMoveTime = Date.now();
     });
 
     window.addEventListener('pointerdown', e => {
+        if (e.defaultPrevented || domModalManager.isBlockingFlightKeys()) {
+            return;
+        }
         if (e.button === 0 && (!activeCanvas || e.target === activeCanvas)) {
             pointerState.pendingClick = true;
             pointerState.clickX = e.clientX;
             pointerState.clickY = e.clientY;
-            pointerState.lastMoveTime = Date.now();
         }
     });
 
-    window.addEventListener('pointerleave', () => {
-        pointerState.inWindow = false;
-        pointerState.overDom = false;
-    });
+    if (typeof document !== 'undefined') {
+        document.addEventListener('pointerleave', resetPointerPresence);
+    }
+    window.addEventListener('blur', resetPointerPresence);
 }
 
-export function isFlightCursorBlocked(world: World, stage?: PIXI.Container): boolean {
-    if (domModalManager.isBlockingFlightKeys() || isSpaceportOpen(world)) {
+/**
+ * True when screen coordinates `(x, y)` fall inside an interactive Pixi HUD
+ * panel (`StatusBar` + Sidebar Extension or visible `SmallMap`), preventing
+ * space hover crosshairs and click-to-target from firing through HUD panels.
+ */
+export function isPointerOverFlightHud(
+    x: number,
+    y: number,
+    viewportWidth: number,
+    statusBarWidth: number,
+    smallMapRect?: { visible: boolean; x: number; y: number; width: number; height: number },
+): boolean {
+    if (statusBarWidth > 0 && x >= viewportWidth - statusBarWidth) {
         return true;
     }
     if (
-        world.resources.get(StarmapResource)?.container.visible
-        || world.resources.get(MegaSystemMapResource)?.visible
-        || world.resources.get(RadialMenuResource)?.container.visible
-        || world.resources.get(ShipInfoResource)?.container.visible
-        || world.resources.get(MissionLogResource)?.container.visible
-        || world.resources.get(CommsResource)?.container.visible
-        || world.resources.get(PlayerChatDialogResource)?.container.visible
-        || world.resources.get(PlayerDirectoryDialogResource)?.container.visible
-        || world.resources.get(BoardingDialogResource)?.container.visible
-        || world.resources.get(FlightMissionOfferResource)?.container.visible
+        smallMapRect?.visible
+        && x >= smallMapRect.x
+        && x <= smallMapRect.x + smallMapRect.width
+        && y >= smallMapRect.y
+        && y <= smallMapRect.y + smallMapRect.height
     ) {
         return true;
     }
-    return Boolean(
-        stage?.getChildByLabel('MegaSystemMap')?.visible
-        || stage?.getChildByLabel('StarMap')?.visible
-        || stage?.getChildByLabel('PlayerDeathOverlay')?.visible
-        || stage?.getChildByLabel('RadialMenuContainer')?.visible,
-    );
+    return false;
+}
+
+export function isFlightCursorBlocked(world: World, stage?: PIXI.Container): boolean {
+    if (domModalManager.isBlockingFlightKeys()) {
+        return true;
+    }
+    return hasOpenPixiModal(world, stage);
 }
 
 const ShipsQuery = new Query([
@@ -249,19 +218,8 @@ const PlayerShipTargetQuery = new Query([
     Optional(PlayerStateComponent),
 ] as const);
 
-let lastBodyCursor: string | undefined;
 const cursorGlobalPoint = new PIXI.Point();
 const cursorWorldPoint = new PIXI.Point();
-
-function setBodyCursor(cursor: string): void {
-    if (cursor === lastBodyCursor) {
-        return;
-    }
-    lastBodyCursor = cursor;
-    if (typeof document !== 'undefined' && document.body) {
-        document.body.style.cursor = cursor;
-    }
-}
 
 export const FlightCursorSystem = new System({
     name: 'FlightCursorSystem',
@@ -274,6 +232,9 @@ export const FlightCursorSystem = new System({
         Emit,
         RunQuery,
         Optional(GovernmentRelationResource),
+        Optional(ScreenSize),
+        Optional(StatusBarResource),
+        Optional(SmallMapResource),
     ] as const,
     step(
         _singleton,
@@ -284,34 +245,47 @@ export const FlightCursorSystem = new System({
         emit,
         runQuery,
         govts,
+        screenSize,
+        statusBar,
+        smallMap,
     ) {
-        // Check if any fullscreen / modal UI is currently displayed
         const modalOpen = isFlightCursorBlocked(world, stage);
-
-        // Check if cursor or its container has been destroyed or unmounted
         if (!cursor?.container || (cursor.container as any).destroyed || !cursor.container.position) {
             return;
         }
 
-        if (modalOpen || !pointerState.inWindow || pointerState.overDom) {
+        const viewW = screenSize?.x ?? (typeof window !== 'undefined' ? window.innerWidth : 1280);
+        const statusBarW = statusBar?.width ?? 0;
+        const smallMapRect = smallMap
+            ? {
+                visible: smallMap.visible,
+                x: smallMap.container.position.x,
+                y: smallMap.container.position.y,
+                width: SMALL_MAP_SIZE,
+                height: SMALL_MAP_SIZE,
+            }
+            : undefined;
+        const overHud = isPointerOverFlightHud(
+            pointerState.x,
+            pointerState.y,
+            viewW,
+            statusBarW,
+            smallMapRect,
+        );
+
+        if (modalOpen || !pointerState.inWindow || pointerState.overDom || overHud) {
             cursor.container.visible = false;
-            setBodyCursor('');
             pointerState.pendingClick = false;
             return;
         }
 
-        // Active flight scene: hide OS cursor and show custom reticle
-        cursor.container.visible = true;
-        if (cursor.container.position) {
-            cursor.container.position.set(pointerState.x, pointerState.y);
-        }
-        setBodyCursor('none');
+        cursor.container.position.set(pointerState.x, pointerState.y);
 
         if (!space || (space as any).destroyed || typeof space.toLocal !== 'function') {
+            cursor.container.visible = false;
             return;
         }
 
-        // Convert pointer position to space world coordinates without per-frame Point allocations
         cursorGlobalPoint.set(pointerState.x, pointerState.y);
         const worldPos = space.toLocal(cursorGlobalPoint, undefined, cursorWorldPoint);
 
@@ -323,7 +297,6 @@ export const FlightCursorSystem = new System({
         const playerGovt = playerShip ? playerShip[5] : undefined;
         const localState = playerShip ? playerShip[6] : undefined;
 
-        // Hover detection
         let hoveredColor = CURSOR_COLOR_DEFAULT;
         let isHovering = false;
 
@@ -364,7 +337,6 @@ export const FlightCursorSystem = new System({
         }
 
         // 3. Check planet under cursor
-        // Stellars this pilot destroyed cannot be hovered or clicked.
         const allPlanets = targetableStellars(runQuery(PlanetsQuery),
             row => row[2].id, localState);
         let closestPlanet: (typeof allPlanets)[number] | undefined;
@@ -411,18 +383,25 @@ export const FlightCursorSystem = new System({
             hoveredColor = CURSOR_COLOR_PLANET;
         }
 
-        const idleElapsedMs = Date.now() - pointerState.lastMoveTime;
-        cursor.update(hoveredColor, isHovering, idleElapsedMs);
+        cursor.update(hoveredColor, isHovering);
 
         // Click-to-target handling
         if (pointerState.pendingClick) {
             pointerState.pendingClick = false;
+            if (isPointerOverFlightHud(
+                pointerState.clickX,
+                pointerState.clickY,
+                viewW,
+                statusBarW,
+                smallMapRect,
+            )) {
+                return;
+            }
 
             const clickWorldPos = space.toLocal(
-                new PIXI.Point(pointerState.clickX, pointerState.clickY)
+                new PIXI.Point(pointerState.clickX, pointerState.clickY),
             );
 
-            // 1. Re-evaluate ship under click coordinates
             let clickShip: (typeof allShips)[number] | undefined;
             let clickShipDistSq = Infinity;
             for (const shipRow of allShips) {
@@ -446,7 +425,6 @@ export const FlightCursorSystem = new System({
                 return;
             }
 
-            // 2. If no ship was clicked, check floating collectibles (inspect large 3D preview on right HUD!)
             let clickOre: (typeof allOres)[number] | undefined;
             let clickOreDistSq = Infinity;
             for (const oreRow of allOres) {
@@ -467,7 +445,6 @@ export const FlightCursorSystem = new System({
                 return;
             }
 
-            // 3. If no ship or collectible was clicked, check planets
             let clickPlanet: (typeof allPlanets)[number] | undefined;
             let clickPlanetDistSq = Infinity;
             for (const planetRow of allPlanets) {
@@ -483,7 +460,6 @@ export const FlightCursorSystem = new System({
             }
 
             if (clickPlanet && playerPlanetTarget) {
-                // Click strictly targets the planet. Only pressing 'L' lands.
                 const [planetUuid] = clickPlanet;
                 playerPlanetTarget.target = planetUuid;
                 emit(SoundEvent, { id: SELECT_STELLAR_SOUND_ID });
@@ -523,9 +499,5 @@ export const FlightCursorPlugin: Plugin = {
         activeCanvas = undefined;
         pointerState.pendingClick = false;
         pointerState.overDom = false;
-        lastBodyCursor = undefined;
-        if (typeof document !== 'undefined' && document.body) {
-            document.body.style.cursor = '';
-        }
     },
 };

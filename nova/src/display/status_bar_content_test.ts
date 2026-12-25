@@ -1,9 +1,12 @@
 import 'jasmine';
 import { createInitialPlayerState } from '../nova_plugin/player_state';
 import {
+    FACTION_CONSOLE_PICTS,
+    formatAuxTacticalPanel,
     formatCargo,
     formatCredits,
     formatSecondaryWeaponLabel,
+    resolveFactionConsolePictId,
     statusBarCargoText,
     boardingOutcomeText,
     statusBarNavigationText,
@@ -168,5 +171,72 @@ describe('radar target blinking', () => {
 
         // And OFF in 450..599ms
         expect(isRadarTargetBlinkOn(450)).toBeFalse();
+    });
+});
+
+describe('faction console PICT 700-706 resolution', () => {
+    it('maps all 7 retail EV Nova factions to their matching console PICT IDs with safe fallback', () => {
+        expect(resolveFactionConsolePictId({ id: 'nova:128', name: 'Shuttle', inherentGovt: -1 }))
+            .toBe(FACTION_CONSOLE_PICTS.civilian);
+        expect(resolveFactionConsolePictId({ id: 'nova:164', name: 'Polaris Raven', inherentGovt: 131 }))
+            .toBe(FACTION_CONSOLE_PICTS.polaris);
+        expect(resolveFactionConsolePictId({ id: 'nova:141', name: 'Fed Destroyer', inherentGovt: 128 }))
+            .toBe(FACTION_CONSOLE_PICTS.federation);
+        expect(resolveFactionConsolePictId({ id: 'nova:181', name: 'Rebel Destroyer', inherentGovt: 132 }))
+            .toBe(FACTION_CONSOLE_PICTS.rebel);
+        expect(resolveFactionConsolePictId({ id: 'nova:154', name: 'Aurora Cruiser', inherentGovt: 129 }))
+            .toBe(FACTION_CONSOLE_PICTS.auroran);
+        expect(resolveFactionConsolePictId({ id: 'nova:146', name: 'Manticore', inherentGovt: 130 }))
+            .toBe(FACTION_CONSOLE_PICTS.pirate);
+        expect(resolveFactionConsolePictId({ id: 'nova:175', name: 'Vell-os Javelin', inherentGovt: 133 }))
+            .toBe(FACTION_CONSOLE_PICTS.vellos);
+        expect(resolveFactionConsolePictId(undefined)).toBe('nova:700');
+    });
+});
+
+describe('sidebar auxiliary tactical CRT formatter', () => {
+    it('formats FFA Mega-System summary with rank, leader, STR# 138 combat rating, bounty, insurance, and wingmates', () => {
+        const panel = formatAuxTacticalPanel({
+            mode: 'ffa_mega',
+            matchNumber: 3,
+            playerRank: 2,
+            totalContenders: 14,
+            leaderName: 'VegaPrime',
+            kills: 4,
+            bounty: 145_000,
+            hullInsured: true,
+            wingId: 'wing:sol',
+            wingMembers: [{ pilotName: 'WingAlpha', systemName: 'Sol', inSystem: true, shieldRatio: 0.8 }],
+        });
+
+        expect(panel.header).toBe('SOL ARENA · R#3');
+        expect(panel.lines.some(l => l.text.includes('#2/14') && l.text.includes('VegaPrime'))).toBeTrue();
+        expect(panel.lines.some(l => l.text.includes('Kills: 4') && l.text.includes('Average Ability'))).toBeTrue();
+        expect(panel.lines.some(l => l.text.includes('145k cr'))).toBeTrue();
+        expect(panel.lines.some(l => l.text === 'Hull: INSURED')).toBeTrue();
+        expect(panel.lines.some(l => l.text.includes('Wing: WingAlpha'))).toBeTrue();
+        expect(panel.footerLeft).toBe('[F2] Standings');
+        expect(panel.footerRight).toBe('[F3] Roster');
+    });
+
+    it('formats Team Conquest summary with Fed vs Auroran scores and sector abbreviations', () => {
+        const panel = formatAuxTacticalPanel({
+            mode: 'conquest',
+            matchNumber: 2,
+            kills: 1,
+            federationScore: 420,
+            auroranScore: 310,
+            hullInsured: false,
+            sectors: [
+                { label: 'Sol', owner: 'federation' },
+                { label: 'Frontier', owner: 'neutral' },
+                { label: 'Aurora', owner: 'auroran' },
+            ],
+        });
+
+        expect(panel.header).toBe('CONQUEST · MATCH #2');
+        expect(panel.lines[0]?.text).toBe('FED 420 — 310 AUR');
+        expect(panel.lines[1]?.text).toBe('SOL:FED FRO:NEU AUR:AUR');
+        expect(panel.lines.some(l => l.text === 'Hull: UNINSURED' && l.fill === 0xe05858)).toBeTrue();
     });
 });

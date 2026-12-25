@@ -1,7 +1,7 @@
 import { PlanetData } from "novadatainterface/PlanetData";
 import { ShipData } from "novadatainterface/ShipData";
 import { StatusBarData, StatusBarDataArea } from "novadatainterface/StatusBarData";
-import { GetEntity, RunQuery, UUID } from "nova_ecs/arg_types";
+import { Entities, GetEntity, RunQuery, UUID } from "nova_ecs/arg_types";
 import { Component } from "nova_ecs/component";
 import { Position } from "nova_ecs/datatypes/position";
 import { Vector } from "nova_ecs/datatypes/vector";
@@ -9,6 +9,7 @@ import { Optional } from "nova_ecs/optional";
 import { Entity } from "nova_ecs/entity";
 import { Plugin } from "nova_ecs/plugin";
 import { MovementState, MovementStateComponent } from "nova_ecs/plugins/movement_plugin";
+import { MultiplayerData } from "nova_ecs/plugins/multiplayer_plugin";
 import { TimeResource } from "nova_ecs/plugins/time_plugin";
 import { Query } from "nova_ecs/query";
 import { Resource } from "nova_ecs/resource";
@@ -36,9 +37,11 @@ import {
 import { ShipDataComponent, ShipPhysicsComponent } from "../nova_plugin/ship_plugin";
 import { effectiveFuelCapacity, shouldHideArmorBar } from "../nova_plugin/fuel_regen_plugin";
 import {
+    LocalPilotIdResource,
     PlayerState,
     PlayerStateComponent,
 } from "../nova_plugin/player_state";
+import { findEscapePodOutfit } from "../nova_plugin/escape_pod";
 import {
     FuelGauge,
     fuelJumpBlocks,
@@ -83,9 +86,13 @@ import { ResizeEvent } from "./screen_size_plugin";
 import { STAGE_Z } from "./stage_layers";
 import { Stage } from "./stage_resource";
 import {
+    AuxTacticalPanelContent,
     boardingOutcomeText,
+    FACTION_CONSOLE_PICTS,
+    formatAuxTacticalPanel,
     formatSecondaryWeaponLabel,
     isRadarTargetBlinkOn,
+    resolveFactionConsolePictId,
     statusBarCargoText,
     statusBarNavigationText,
     statusBarTargetHealth,
@@ -97,9 +104,32 @@ import {
 } from "../nova_plugin/boarding_plugin";
 import { EscortOrderNoticeComponent, HiredEscortComponent } from "../nova_plugin/escort_plugin";
 import { ArenaProtectionComponent } from "../nova_plugin/arena_protection";
-import { ConquestBotComponent, isFfaMegaMode, isFfaMode } from "../nova_plugin/conquest_config";
-import { isFfaMegaRealmMode, RealmModeResource } from "../nova_plugin/realm";
-import { targetLabel, TargetLabelPieces } from "./target_label";
+import {
+    CONQUEST_SYSTEM_LABELS,
+    ConquestBotComponent,
+    isArenaMode,
+    isFfaMegaMode,
+    isFfaMode,
+} from "../nova_plugin/conquest_config";
+import { findConquestWorldState, isFfaRuleset } from "../nova_plugin/conquest_match";
+import { isArenaRealmMode, isFfaMegaRealmMode, RealmModeResource } from "../nova_plugin/realm";
+import { CLASSIC_HUD_FONT, isDebugMode } from "./classic_hud_theme";
+import { domModalManager } from "../ui/dom_modal_manager";
+import {
+    CommStatusBarResource,
+    CommStatusBarState,
+    ToggleFlightGuideEvent,
+    ToggleScoreboardEvent,
+} from "./comm_status_bar_plugin";
+import { formatBotTargetSubtitle, targetLabel, TargetLabelPieces } from "./target_label";
+import { OpenPilotDirectoryEvent, WingHudSummaryResource } from "./wing_hud_plugin";
+
+export const SIDEBAR_EXT_ASSET_URL = '/assets/evn_ui_sidebar_ext.webp';
+const SIDEBAR_EXT_WIDTH = 194;
+const SIDEBAR_EXT_HEIGHT = 260;
+const AUX_CRT_RECT = { x: 9, y: 9, w: 175, h: 143 } as const;
+const AUX_CRT_LAYOUT_HEIGHT = 156;
+const AUX_BODY_LINE_COUNT = 5;
 
 const STATUS_BAR_CONTENT_HEIGHT = 620;
 const STATUS_BAR_MIN_SCALE = 1.0;
@@ -108,7 +138,7 @@ const STATUS_BAR_MAX_WIDTH_FRACTION = 0.27;
 
 /**
  * Computes a crisp responsive scale factor for the right-hand HUD StatusBar so
- * the classic 192px EV Nova sidebar scales up cleanly on modern desktop displays
+ * the classic 194px EV Nova sidebar scales up cleanly on modern desktop displays
  * without clipping active HUD panels or crowding narrower viewports.
  */
 export function computeStatusBarScale(
@@ -116,11 +146,15 @@ export function computeStatusBarScale(
     viewportHeight: number,
     baseWidth: number,
     baseHeight: number,
+    auxHeight = 0,
 ): number {
     if (baseWidth <= 0 || baseHeight <= 0 || viewportWidth <= 0 || viewportHeight <= 0) {
         return 1;
     }
-    const effectiveHeight = Math.min(baseHeight, STATUS_BAR_CONTENT_HEIGHT);
+    const baseEffective = Math.min(baseHeight, STATUS_BAR_CONTENT_HEIGHT);
+    const effectiveHeight = auxHeight > 0
+        ? Math.max(baseEffective, baseHeight + auxHeight)
+        : baseEffective;
     const byHeight = (viewportHeight * 0.98) / Math.max(1, effectiveHeight);
     const byWidth = (viewportWidth * STATUS_BAR_MAX_WIDTH_FRACTION) / Math.max(1, baseWidth);
     const raw = Math.min(byHeight, byWidth, STATUS_BAR_MAX_SCALE);
@@ -258,6 +292,7 @@ export function selectRadarPlanetLabels(
 class StatusBar {
     readonly container = new PIXI.Container();
     readonly buildPromise: Promise<void>;
+    readonly defaultConsolePictId: string;
     built = false;
     width = 0;
     baseWidth = 0;
@@ -267,6 +302,29 @@ class StatusBar {
     private radarScale = new Vector(6000, 6000);
     private readonly megaRadarSpan = 6_800;
     private bottomFill = new PIXI.Graphics();
+    private backgroundSprite?: PIXI.Sprite;
+    private defaultBackgroundTexture?: PIXI.Texture;
+    private activeConsolePictId: string;
+    private consolePictRequest = 0;
+    private availablePictIds?: Set<string>;
+    private consolePictRetryAfter = new Map<string, number>();
+    private sidebarExtContainer = new PIXI.Container();
+    private sidebarExtFallback = new PIXI.Graphics();
+    private sidebarExtSprite = new PIXI.Sprite();
+    private auxCrtContainer = new PIXI.Container();
+    private auxCrtMask = new PIXI.Graphics();
+    private auxHeaderText?: PIXI.Text;
+    private auxBodyTexts: PIXI.Text[] = [];
+    private auxFooterLeftText?: PIXI.Text;
+    private auxFooterRightText?: PIXI.Text;
+    private lastAuxKey = '';
+    private lastAuxContent?: AuxTacticalPanelContent;
+    private visibleAuxHeight: number = AUX_CRT_RECT.h;
+    private playerInFlight = true;
+    private commStatusBar?: CommStatusBarState;
+    private onAuxFooterLeftClick?: () => void;
+    private onAuxFooterRightClick?: () => void;
+    private combatLadder: readonly string[] = [];
     private radarOverlayContainer = new PIXI.Container();
     private radarOverlayMask = new PIXI.Graphics();
     private radarStarSprite?: PIXI.Sprite;
@@ -278,11 +336,6 @@ class StatusBar {
     private statsGraphics = new PIXI.Graphics();
     private cargoContainer = new PIXI.Container();
     private navigationContainer = new PIXI.Container();
-    private landingMessageContainer = new PIXI.Container();
-    private landingMessageBg = new PIXI.Graphics();
-    private landingMessageMask = new PIXI.Graphics();
-    private landingMessage = new PIXI.Text({ text: '' });
-    private landingMessageClearAt = 0;
 
     private targetContainer = new PIXI.Container();
     private noTargetContainer = new PIXI.Container();
@@ -307,9 +360,39 @@ class StatusBar {
 
     constructor(private statusBarData: StatusBarData, private gameData: GameData,
                 private renderer: PIXI.Renderer) {
+        this.defaultConsolePictId = statusBarData.image || FACTION_CONSOLE_PICTS.civilian;
+        this.activeConsolePictId = this.defaultConsolePictId;
         this.buildPromise = this.build();
         this.container.label = 'StatusBar';
         this.container.zIndex = STAGE_Z.HUD;
+    }
+
+    setCommStatusBar(commStatusBar: CommStatusBarState | undefined): void {
+        this.commStatusBar = commStatusBar;
+    }
+
+    setAuxFooterHandlers(handlers: {
+        onLeftClick?: () => void;
+        onRightClick?: () => void;
+    }): void {
+        this.onAuxFooterLeftClick = handlers.onLeftClick;
+        this.onAuxFooterRightClick = handlers.onRightClick;
+    }
+
+    getCombatLadder(): readonly string[] {
+        return this.combatLadder;
+    }
+
+    getActiveConsolePictId(): string {
+        return this.activeConsolePictId;
+    }
+
+    setPlayerInFlight(inFlight: boolean): void {
+        this.playerInFlight = inFlight;
+    }
+
+    isPlayerInFlight(): boolean {
+        return this.playerInFlight;
     }
 
     private async build() {
@@ -318,11 +401,14 @@ class StatusBar {
             background.destroy();
             return;
         }
+        this.backgroundSprite = background;
+        this.defaultBackgroundTexture = background.texture;
         this.baseWidth = background.width;
         this.baseHeight = background.height;
         this.width = background.width;
         this.container.addChild(this.bottomFill);
         this.container.addChild(background);
+        this.buildSidebarExtension();
 
         const dataAreas = this.statusBarData.dataAreas;
         const [radarX, radarY] = dataAreas.radar.position;
@@ -350,30 +436,319 @@ class StatusBar {
         this.targetSprite.position.y = targetH / 2;
 
         this.makeText();
-        void this.loadCargoNames();
-        this.makeLandingMessage();
+        void this.loadStringLists();
+        void this.loadAvailablePictIds();
         this.built = true;
     }
 
+    private async loadAvailablePictIds(): Promise<void> {
+        try {
+            const ids = await this.gameData.ids;
+            if (!this.destroyed && Array.isArray(ids?.PictImage) && ids.PictImage.length > 0) {
+                this.availablePictIds = new Set(ids.PictImage);
+            }
+        } catch {
+            // Leave undefined so textureFromPictAsync handles availability cleanly.
+        }
+    }
+
+    /**
+     * Dynamically swaps the retail EV Nova faction status bar console
+     * (`nova:700` Civilian through `nova:706` Vell-os) with dimension checks,
+     * transient retry backoff (never permanently blacklisting temporary load
+     * errors), and safe fallback to `defaultConsolePictId` when unavailable.
+     */
+    setFactionConsole(pictId: string): void {
+        const requested = pictId || this.defaultConsolePictId;
+        const now = Date.now();
+        const retryAt = this.consolePictRetryAfter.get(requested) ?? 0;
+        const desired = (retryAt > now) ? this.defaultConsolePictId : requested;
+        if (desired === this.activeConsolePictId || !this.backgroundSprite || this.destroyed) {
+            return;
+        }
+        this.activeConsolePictId = desired;
+        const request = ++this.consolePictRequest;
+
+        if (desired === this.defaultConsolePictId) {
+            if (this.defaultBackgroundTexture && !this.backgroundSprite.destroyed) {
+                this.backgroundSprite.texture = this.defaultBackgroundTexture;
+                if (this.baseWidth > 0 && this.baseHeight > 0) {
+                    this.backgroundSprite.width = this.baseWidth;
+                    this.backgroundSprite.height = this.baseHeight;
+                }
+            }
+            return;
+        }
+
+        if (this.availablePictIds && !this.availablePictIds.has(desired)) {
+            this.restoreDefaultConsole(request);
+            return;
+        }
+
+        void this.gameData.textureFromPictAsync(desired)
+            .then((texture) => {
+                if (
+                    this.destroyed
+                    || request !== this.consolePictRequest
+                    || !this.backgroundSprite
+                    || this.backgroundSprite.destroyed
+                ) {
+                    return;
+                }
+                const validTexture = Boolean(
+                    texture
+                    && texture !== PIXI.Texture.EMPTY
+                    && texture.width > 1
+                    && texture.height > 1,
+                );
+                const compatibleGeometry = validTexture && (
+                    this.baseWidth <= 0
+                    || this.baseHeight <= 0
+                    || (
+                        Math.abs(texture.width - this.baseWidth) <= 4
+                        && Math.abs(texture.height - this.baseHeight) <= 4
+                    )
+                );
+                if (compatibleGeometry) {
+                    this.consolePictRetryAfter.delete(desired);
+                    this.backgroundSprite.texture = texture;
+                    if (this.baseWidth > 0 && this.baseHeight > 0) {
+                        this.backgroundSprite.width = this.baseWidth;
+                        this.backgroundSprite.height = this.baseHeight;
+                    }
+                } else {
+                    this.consolePictRetryAfter.set(desired, Date.now() + 15_000);
+                    this.restoreDefaultConsole(request);
+                }
+            })
+            .catch(() => {
+                this.consolePictRetryAfter.set(desired, Date.now() + 15_000);
+                this.restoreDefaultConsole(request);
+            });
+    }
+
+    private restoreDefaultConsole(request: number): void {
+        if (
+            this.destroyed
+            || request !== this.consolePictRequest
+            || !this.backgroundSprite
+            || this.backgroundSprite.destroyed
+        ) {
+            return;
+        }
+        this.activeConsolePictId = this.defaultConsolePictId;
+        if (this.defaultBackgroundTexture) {
+            this.backgroundSprite.texture = this.defaultBackgroundTexture;
+            if (this.baseWidth > 0 && this.baseHeight > 0) {
+                this.backgroundSprite.width = this.baseWidth;
+                this.backgroundSprite.height = this.baseHeight;
+            }
+        }
+    }
+
+    private buildSidebarExtension(): void {
+        const extWidth = this.baseWidth > 0 ? this.baseWidth : SIDEBAR_EXT_WIDTH;
+        const extY = this.baseHeight > 0 ? this.baseHeight : 600;
+
+        this.sidebarExtContainer.label = 'SidebarExtension';
+        this.sidebarExtContainer.position.set(0, extY);
+
+        // Weathered steel fallback matching /assets/evn_ui_sidebar_ext.webp (194x260)
+        this.sidebarExtFallback.clear();
+        this.sidebarExtFallback
+            .rect(0, 0, extWidth, SIDEBAR_EXT_HEIGHT)
+            .fill({ color: 0x26292f, alpha: 1 })
+            .stroke({ width: 1, color: 0x4b525c, alpha: 1 });
+        this.sidebarExtFallback
+            .rect(AUX_CRT_RECT.x, AUX_CRT_RECT.y, AUX_CRT_RECT.w, AUX_CRT_RECT.h)
+            .fill({ color: 0x000000, alpha: 1 })
+            .stroke({ width: 1, color: 0x3b4048, alpha: 1 });
+        this.sidebarExtContainer.addChild(this.sidebarExtFallback);
+
+        this.sidebarExtSprite.label = 'SidebarExtensionSprite';
+        this.sidebarExtSprite.visible = false;
+        this.sidebarExtContainer.addChild(this.sidebarExtSprite);
+
+        // Auxiliary Tactical CRT Well strictly inside x=9, y=9, w=175, h=143
+        this.auxCrtContainer.label = 'AuxTacticalCrtWell';
+        this.auxCrtContainer.position.set(AUX_CRT_RECT.x, AUX_CRT_RECT.y);
+        this.auxCrtMask.clear();
+        this.auxCrtMask.rect(0, 0, AUX_CRT_RECT.w, AUX_CRT_RECT.h).fill(0xffffff);
+        this.auxCrtContainer.addChild(this.auxCrtMask);
+        this.auxCrtContainer.mask = this.auxCrtMask;
+
+        this.auxHeaderText = new PIXI.Text({
+            text: '',
+            style: {
+                fontFamily: CLASSIC_HUD_FONT,
+                fontSize: 9.5,
+                fontWeight: 'bold',
+                fill: 0xe8df7a,
+                align: 'center',
+            },
+        });
+        this.auxHeaderText.anchor.set(0.5, 0);
+        this.auxHeaderText.position.set(AUX_CRT_RECT.w / 2, 5);
+        this.auxCrtContainer.addChild(this.auxHeaderText);
+
+        this.auxBodyTexts = [];
+        for (let i = 0; i < AUX_BODY_LINE_COUNT; i++) {
+            const line = new PIXI.Text({
+                text: '',
+                style: {
+                    fontFamily: CLASSIC_HUD_FONT,
+                    fontSize: 9,
+                    fill: 0xd4d4d8,
+                    align: 'left',
+                },
+            });
+            line.position.set(7, 21 + i * 14);
+            line.visible = false;
+            this.auxCrtContainer.addChild(line);
+            this.auxBodyTexts.push(line);
+        }
+
+        const footerStyle: PIXI.TextStyleOptions = {
+            fontFamily: CLASSIC_HUD_FONT,
+            fontSize: 8.5,
+            fill: 0x9ca3af,
+        };
+        this.auxFooterLeftText = new PIXI.Text({ text: '', style: { ...footerStyle } });
+        this.auxFooterLeftText.position.set(7, AUX_CRT_RECT.h - 15);
+        this.auxFooterLeftText.eventMode = 'static';
+        (this.auxFooterLeftText as any).interactive = true;
+        this.auxFooterLeftText.cursor = 'pointer';
+        this.auxFooterLeftText.on('pointerdown', () => this.onAuxFooterLeftClick?.());
+
+        this.auxFooterRightText = new PIXI.Text({ text: '', style: { ...footerStyle } });
+        this.auxFooterRightText.anchor.set(1, 0);
+        this.auxFooterRightText.position.set(AUX_CRT_RECT.w - 7, AUX_CRT_RECT.h - 15);
+        this.auxFooterRightText.eventMode = 'static';
+        (this.auxFooterRightText as any).interactive = true;
+        this.auxFooterRightText.cursor = 'pointer';
+        this.auxFooterRightText.on('pointerdown', () => this.onAuxFooterRightClick?.());
+
+        this.auxCrtContainer.addChild(this.auxFooterLeftText, this.auxFooterRightText);
+        this.sidebarExtContainer.addChild(this.auxCrtContainer);
+        this.container.addChild(this.sidebarExtContainer);
+
+        if (typeof document !== 'undefined') {
+            void PIXI.Assets.load<PIXI.Texture>(SIDEBAR_EXT_ASSET_URL)
+                .then((texture) => {
+                    if (
+                        this.destroyed
+                        || !texture
+                        || texture === PIXI.Texture.EMPTY
+                        || this.sidebarExtSprite.destroyed
+                    ) {
+                        return;
+                    }
+                    this.sidebarExtSprite.texture = texture;
+                    this.sidebarExtSprite.width = extWidth;
+                    this.sidebarExtSprite.height = SIDEBAR_EXT_HEIGHT;
+                    this.sidebarExtSprite.visible = true;
+                    this.sidebarExtFallback.visible = false;
+                })
+                .catch(() => {
+                    // Keep weathered-steel fallback visible when asset cannot load.
+                });
+        }
+    }
+
+    updateAuxTacticalPanel(content: AuxTacticalPanelContent): void {
+        this.lastAuxContent = content;
+        if (!this.built || !this.auxHeaderText) {
+            return;
+        }
+        const key = `${content.header}|${content.footerLeft ?? ''}|${content.footerRight ?? ''}|${Math.floor(this.visibleAuxHeight)}|`
+            + content.lines.map(l => `${l.text}:${l.fill}`).join(';');
+        if (key === this.lastAuxKey) {
+            return;
+        }
+        this.lastAuxKey = key;
+
+        const footerY = Math.min(
+            AUX_CRT_RECT.h - 15,
+            Math.max(20, Math.floor(this.visibleAuxHeight) - 15),
+        );
+        const hasFooter = Boolean(content.footerLeft || content.footerRight);
+        const maxBodyBottom = hasFooter ? footerY - 2 : Math.floor(this.visibleAuxHeight) - 2;
+
+        this.setTextIfChanged(this.auxHeaderText, content.header);
+        for (let i = 0; i < this.auxBodyTexts.length; i++) {
+            const sprite = this.auxBodyTexts[i]!;
+            const line = content.lines[i];
+            const lineBottom = 21 + i * 14 + 12;
+            if (line && lineBottom <= maxBodyBottom) {
+                this.setTextIfChanged(sprite, line.text);
+                if (sprite.style.fill !== line.fill) {
+                    sprite.style.fill = line.fill;
+                }
+                sprite.visible = true;
+            } else {
+                sprite.visible = false;
+            }
+        }
+
+        if (this.auxFooterLeftText) {
+            this.setTextIfChanged(this.auxFooterLeftText, content.footerLeft ?? '');
+            this.auxFooterLeftText.position.y = footerY;
+            this.auxFooterLeftText.visible = Boolean(content.footerLeft);
+        }
+        if (this.auxFooterRightText) {
+            this.setTextIfChanged(this.auxFooterRightText, content.footerRight ?? '');
+            this.auxFooterRightText.position.y = footerY;
+            this.auxFooterRightText.visible = Boolean(content.footerRight);
+        }
+    }
+
     applyViewportLayout(viewportWidth: number, viewportHeight: number) {
+        const auxLayoutHeight = this.baseHeight > 0 && viewportHeight >= this.baseHeight + 100
+            ? AUX_CRT_LAYOUT_HEIGHT
+            : 0;
         this.scale = computeStatusBarScale(
             viewportWidth,
             viewportHeight,
             this.baseWidth,
             this.baseHeight,
+            auxLayoutHeight,
         );
         this.container.scale.set(this.scale);
         this.width = Math.round(this.baseWidth * this.scale);
         this.container.position.x = Math.round(viewportWidth - this.width);
         this.container.position.y = 0;
 
+        if (this.baseHeight > 0) {
+            this.sidebarExtContainer.position.y = this.baseHeight;
+        }
+        const localViewportHeight = this.scale > 0 ? viewportHeight / this.scale : viewportHeight;
+        const auxTop = this.sidebarExtContainer.position.y + AUX_CRT_RECT.y;
+        const rawAux = localViewportHeight - auxTop;
+
+        if (rawAux < 48) {
+            this.sidebarExtContainer.visible = false;
+            this.visibleAuxHeight = 0;
+        } else {
+            this.sidebarExtContainer.visible = true;
+            this.visibleAuxHeight = Math.min(AUX_CRT_RECT.h, rawAux);
+            this.auxCrtMask.clear();
+            this.auxCrtMask.rect(0, 0, AUX_CRT_RECT.w, this.visibleAuxHeight).fill(0xffffff);
+            if (this.lastAuxContent) {
+                this.lastAuxKey = '';
+                this.updateAuxTacticalPanel(this.lastAuxContent);
+            }
+        }
+
+        // Solid #000000 extension strictly below evn_ui_sidebar_ext (or PICT 700 when ext hidden) on tall monitors
         this.bottomFill.clear();
-        const scaledHeight = this.baseHeight * this.scale;
-        if (viewportHeight > scaledHeight && this.baseWidth > 0 && this.scale > 0) {
-            const extraLocalHeight = Math.ceil((viewportHeight - scaledHeight) / this.scale) + 2;
+        const extVisibleHeight = this.sidebarExtContainer.visible ? SIDEBAR_EXT_HEIGHT : 0;
+        const combinedLocalHeight = this.baseHeight + extVisibleHeight;
+        const combinedHeight = combinedLocalHeight * this.scale;
+        if (viewportHeight > combinedHeight && this.baseWidth > 0 && this.scale > 0) {
+            const extraLocalHeight = Math.ceil((viewportHeight - combinedHeight) / this.scale) + 2;
             this.bottomFill
-                .rect(0, this.baseHeight - 1, this.baseWidth, extraLocalHeight)
-                .fill(0x0b0f16);
+                .rect(0, combinedLocalHeight - 1, this.baseWidth, extraLocalHeight)
+                .fill(0x000000);
         }
     }
 
@@ -420,8 +795,14 @@ class StatusBar {
             style: {
                 fontFamily: 'Geneva, Monaco, Arial, sans-serif',
                 fontSize: 7.5,
-                fill: 0xdbeeff,
-                stroke: { color: 0x050912, width: 2 },
+                fill: 0xd4d4d8,
+                dropShadow: {
+                    alpha: 0.9,
+                    angle: Math.PI / 4,
+                    blur: 0,
+                    color: 0x000000,
+                    distance: 1,
+                },
                 align: 'center',
             },
         });
@@ -432,16 +813,24 @@ class StatusBar {
         return label;
     }
 
-    private async loadCargoNames() {
+    private async loadStringLists() {
         try {
             const cargoNames = await this.gameData.data.StringList?.get('nova:4000');
-            if (this.destroyed) return;
-            if (!cargoNames) { this.cargoNames = []; return; }
-            this.cargoNames = cargoNames.strings;
+            if (!this.destroyed) {
+                this.cargoNames = cargoNames?.strings ?? [];
+            }
         } catch {
             if (!this.destroyed) {
                 this.cargoNames = [];
             }
+        }
+        try {
+            const combatList = await this.gameData.data.StringList?.get('nova:138');
+            if (!this.destroyed && combatList?.strings?.length) {
+                this.combatLadder = combatList.strings;
+            }
+        } catch {
+            // Fall back to compiled-in STR# 138 ladder.
         }
     }
 
@@ -453,58 +842,6 @@ class StatusBar {
         const lum = 0.299 * r + 0.587 * g + 0.114 * b;
         // Boost very dark retail dimText colors so HUD labels remain crisp on dark backgrounds.
         return lum < 140 ? 0xaab4be : raw;
-    }
-
-    private layoutLandingMessageBox() {
-        const localWidth = this.baseWidth || this.width;
-        const boxW = Math.max(80, localWidth - 14);
-        const textH = typeof document !== 'undefined'
-            ? this.landingMessage.height
-            : Math.max(16, Math.ceil(this.landingMessage.text.length / 22) * 14);
-        const boxH = Math.max(44, Math.min(180, Math.ceil(textH) + 16));
-        this.landingMessageBg.clear();
-        this.landingMessageBg.roundRect(0, 0, boxW, boxH, 4)
-            .fill({ color: 0x0a0d12, alpha: 0.92 })
-            .stroke({ width: 1, color: 0x55a8d8, alpha: 0.85 });
-        this.landingMessageMask.clear();
-        this.landingMessageMask.rect(4, 4, Math.max(1, boxW - 8), Math.max(1, boxH - 8))
-            .fill(0xffffff);
-    }
-
-    private makeLandingMessage() {
-        this.landingMessageContainer.label = 'LandingMessage';
-        this.landingMessageContainer.visible = false;
-        const localWidth = this.baseWidth || this.width;
-        const cargoArea = this.statusBarData.dataAreas.cargo;
-        const messageY = Math.max(520, cargoArea.position[1] + cargoArea.size[1] + 10);
-        this.landingMessageContainer.position.set(7, messageY);
-        this.landingMessageBg.label = 'LandingMessageBackground';
-        this.landingMessage = new PIXI.Text({
-            text: '',
-            style: {
-                fontFamily: 'Geneva',
-                fontSize: 11,
-                fill: this.statusBarData.colors.brightText,
-                wordWrap: true,
-                breakWords: true,
-                wordWrapWidth: Math.max(68, localWidth - 26),
-                align: 'center',
-            },
-        });
-        this.landingMessage.label = 'LandingMessageText';
-        this.landingMessage.anchor.x = 0.5;
-        this.landingMessage.position.set(
-            Math.max(40, (localWidth - 14) / 2),
-            8,
-        );
-        this.landingMessage.mask = this.landingMessageMask;
-        this.layoutLandingMessageBox();
-        this.landingMessageContainer.addChild(
-            this.landingMessageBg,
-            this.landingMessageMask,
-            this.landingMessage,
-        );
-        this.container.addChild(this.landingMessageContainer);
     }
 
     private makeText() {
@@ -878,7 +1215,7 @@ class StatusBar {
                 } else if (isEscort) {
                     targetColor = 0x38ff75;
                 } else if (isPlayer) {
-                    targetColor = 0x00f0ff;
+                    targetColor = 0xe8df7a;
                 } else {
                     targetColor = this.statusBarData.colors.brightRadar;
                 }
@@ -896,7 +1233,7 @@ class StatusBar {
                 color = 0x38ff75;
                 dotSize = 2;
             } else if (isPlayer) {
-                color = 0x00f0ff;
+                color = 0xe8df7a;
                 dotSize = pulse > 0.65 ? 3 : 2;
             } else {
                 color = this.statusBarData.colors.dimRadar;
@@ -1172,7 +1509,7 @@ class StatusBar {
         this.setTextIfChanged(this.text.targetName, label.name);
         this.setTextIfChanged(this.text.targetSubtitle, label.subtitle ?? '');
         this.text.targetSubtitle.visible = label.subtitle !== undefined;
-        const desiredFill = label.isPlayer ? 0x00f0ff : 0xffffff;
+        const desiredFill = label.isPlayer ? 0xe8df7a : 0xffffff;
         if (this.text.targetSubtitle.style.fill !== desiredFill) {
             this.text.targetSubtitle.style.fill = desiredFill;
         }
@@ -1453,25 +1790,32 @@ class StatusBar {
         }
     }
     showLandingMessage(message: string, now: number, durationMs = 3_500) {
-        const changed = this.landingMessage.text !== message;
-        this.setTextIfChanged(this.landingMessage, message);
-        if (changed && message) {
-            this.layoutLandingMessageBox();
+        if (!this.commStatusBar) {
+            return;
         }
-        this.landingMessageContainer.visible = Boolean(message);
-        this.landingMessageClearAt = message ? now + durationMs : 0;
+        if (message) {
+            this.commStatusBar.showNotice(message, now, durationMs);
+        } else {
+            this.commStatusBar.clearNotice();
+        }
     }
     updateLandingMessage(now: number) {
-        if (this.landingMessageContainer.visible
-            && now >= this.landingMessageClearAt) {
-            this.showLandingMessage('', now);
-        }
+        this.commStatusBar?.expire(now);
     }
     destroy() {
         this.destroyed = true;
         this.clearTarget();
         this.showLandingMessage('', 0);
+        this.commStatusBar = undefined;
+        this.onAuxFooterLeftClick = undefined;
+        this.onAuxFooterRightClick = undefined;
         this.bottomFill.clear();
+        if (this.backgroundSprite && !this.backgroundSprite.destroyed) {
+            this.backgroundSprite.texture = PIXI.Texture.EMPTY;
+        }
+        if (!this.sidebarExtSprite.destroyed) {
+            this.sidebarExtSprite.texture = PIXI.Texture.EMPTY;
+        }
         if (this.radarStarSprite) {
             this.radarStarSprite.visible = false;
             this.radarStarSprite.destroy();
@@ -1702,12 +2046,18 @@ const DrawStatusBarTarget = new System({
                         ? governments.getCached(government.id)
                         : undefined;
                 const isPlayer = Boolean(playerState);
+                const debug = isDebugMode();
                 const baseSubtitle = playerState?.pilotName
-                    ? (inFfa ? `${playerState.pilotName} [FFA]` : playerState.pilotName)
+                    ? playerState.pilotName
                     : conquestBot?.callsign
-                        ? (inFfa
-                            ? `${conquestBot.callsign} • T${conquestBot.tier + 1} ${(conquestBot.personality ?? 'raider').toUpperCase()}${conquestBot.aiModel === 'unified' ? ' • RL-UNI' : conquestBot.aiModel === 'v4' ? ' • RL-v4' : conquestBot.aiModel === 'v3' ? ' • RL-v3' : ''}`
-                            : `${conquestBot.callsign} • Tier ${conquestBot.tier + 1}`)
+                        ? formatBotTargetSubtitle({
+                            callsign: conquestBot.callsign,
+                            tier: conquestBot.tier,
+                            inFfa,
+                            personality: conquestBot.personality,
+                            aiModel: conquestBot.aiModel,
+                            debugEnabled: debug,
+                        })
                         : shipData.subtitle;
                 const subtitle = protection?.spawnProtected
                     ? (baseSubtitle
@@ -1929,6 +2279,128 @@ const ShowBoardingOutcome = new System({
     },
 });
 
+const lastStatusBarAuxScanAt = new WeakMap<StatusBar, number>();
+
+const PlayerShipAuxQuery = new Query([PlayerShipSelector] as const);
+
+const UpdateStatusBarAuxAndConsole = new System({
+    name: 'UpdateStatusBarAuxAndConsole',
+    args: [
+        SingletonComponent,
+        StatusBarResource,
+        Entities,
+        TimeResource,
+        GameDataResource,
+        PlayerShipAuxQuery,
+        Optional(SystemIdResource),
+        Optional(LocalPilotIdResource),
+        Optional(RealmModeResource),
+        Optional(WingHudSummaryResource),
+    ] as const,
+    step(
+        _singleton,
+        statusBar,
+        entities,
+        time,
+        gameData,
+        playerShips,
+        systemId,
+        localPilotId,
+        realmMode,
+        wingSummary,
+    ) {
+        // Immediately track whether the player ship is in flight BEFORE the 120ms
+        // throttle so landing/death preserves the last live console & Aux CRT
+        // telemetry and blocks Aux footer clicks on the very first tick.
+        if (playerShips.length === 0) {
+            statusBar.setPlayerInFlight(false);
+            return;
+        }
+        statusBar.setPlayerInFlight(true);
+
+        const lastScan = lastStatusBarAuxScanAt.get(statusBar) ?? -Infinity;
+        if (time.time - lastScan >= 0 && time.time - lastScan < 120) {
+            return;
+        }
+        lastStatusBarAuxScanAt.set(statusBar, time.time);
+
+        let playerState: PlayerState | undefined;
+        let playerShipData: ShipData | undefined;
+        let playerOutfits: Map<string, { count: number }> | undefined;
+        let playerOwner: string | undefined;
+        for (const entity of entities.values()) {
+            if (entity.components.has(PlayerShipSelector)) {
+                playerState = entity.components.get(PlayerStateComponent);
+                playerShipData = entity.components.get(ShipDataComponent);
+                playerOutfits = entity.components.get(OutfitsStateComponent);
+                playerOwner = entity.components.get(MultiplayerData)?.owner;
+                break;
+            }
+        }
+
+        const inArena = isArenaRealmMode(realmMode) || Boolean(playerState && isArenaMode(playerState));
+        // Dynamic Faction PICT 700-706 console swapping in Arena / Sol modes
+        if (inArena && playerShipData) {
+            const consolePict = resolveFactionConsolePictId(
+                playerShipData,
+                statusBar.defaultConsolePictId,
+            );
+            statusBar.setFactionConsole(consolePict);
+        } else {
+            statusBar.setFactionConsole(statusBar.defaultConsolePictId);
+        }
+
+        const worldState = findConquestWorldState(entities);
+        const mode: 'story' | 'conquest' | 'ffa' | 'ffa_mega' =
+            worldState?.ruleset === 'ffa_mega' || isFfaMegaRealmMode(realmMode) || isFfaMegaMode(playerState)
+                ? 'ffa_mega'
+                : worldState?.ruleset === 'ffa' || realmMode === 'ffa' || isFfaMode(playerState)
+                    ? 'ffa'
+                    : (inArena ? 'conquest' : 'story');
+
+        const resolvedPilotId = localPilotId
+            ?? (playerOwner && playerOwner !== 'server' ? playerOwner : undefined);
+        const topPilots = worldState?.topPilots ?? [];
+        const selfIdx = topPilots.findIndex((p) => {
+            if (p.isBot) return false;
+            if (resolvedPilotId) return p.id === resolvedPilotId;
+            return Boolean(playerState?.pilotName && p.name === playerState.pilotName);
+        });
+        const selfEntry = selfIdx >= 0 ? topPilots[selfIdx] : undefined;
+        const hullInsured = Boolean(
+            playerOutfits
+            && findEscapePodOutfit(playerOutfits, id => gameData.data.Outfit.getCached(id)),
+        );
+        const resolvedSystemId = systemId ?? playerState?.currentSystem;
+        const systemName = (resolvedSystemId && gameData.data.System.getCached(resolvedSystemId)?.name)
+            ?? (resolvedSystemId && CONQUEST_SYSTEM_LABELS[resolvedSystemId])
+            ?? resolvedSystemId;
+
+        const auxContent = formatAuxTacticalPanel({
+            mode,
+            matchNumber: worldState?.matchNumber,
+            playerRank: selfIdx >= 0 ? selfIdx + 1 : undefined,
+            totalContenders: topPilots.length > 0 ? topPilots.length : undefined,
+            leaderName: topPilots[0]?.name,
+            kills: playerState?.kills ?? 0,
+            combatLadder: statusBar.getCombatLadder(),
+            bounty: selfEntry?.bountyEarned ?? 0,
+            hullInsured,
+            federationScore: isFfaRuleset(worldState?.ruleset) ? 0 : Math.round(worldState?.federationScore ?? 0),
+            auroranScore: isFfaRuleset(worldState?.ruleset) ? 0 : Math.round(worldState?.auroranScore ?? 0),
+            targetScore: worldState?.targetScore,
+            sectors: (worldState?.sectors ?? []).map(s => ({
+                label: CONQUEST_SYSTEM_LABELS[s.systemId] ?? s.name,
+                owner: s.owner,
+            })),
+            systemName,
+            wingId: wingSummary?.wingId,
+            wingMembers: wingSummary?.members,
+        });
+        statusBar.updateAuxTacticalPanel(auxContent);
+    },
+});
+
 export const StatusBarPlugin: Plugin = {
     name: 'StatusBar',
     async build(world) {
@@ -1950,6 +2422,53 @@ export const StatusBarPlugin: Plugin = {
         const statusBar = new StatusBar(await gameData.data.StatusBar.get("nova:128"),
             gameData as GameData, app.renderer);
         await statusBar.buildPromise;
+        statusBar.setCommStatusBar(world.resources.get(CommStatusBarResource));
+        const isAuxClickBlocked = (): boolean => {
+            if (!statusBar.isPlayerInFlight() || domModalManager.isBlockingFlightKeys()) {
+                return true;
+            }
+            for (const child of stage.children) {
+                if (
+                    child.visible
+                    && !child.destroyed
+                    && (
+                        (child.zIndex >= STAGE_Z.RADIAL_MENU && child.zIndex <= STAGE_Z.MODALS)
+                        || child.label === 'PlayerDeathOverlay'
+                    )
+                ) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        statusBar.setAuxFooterHandlers({
+            onLeftClick: () => {
+                if (isAuxClickBlocked()) {
+                    return;
+                }
+                const realmMode = world.resources.get(RealmModeResource);
+                const worldState = findConquestWorldState(world.entities);
+                if (isArenaRealmMode(realmMode) || worldState) {
+                    world.emitNow(ToggleScoreboardEvent, undefined);
+                } else {
+                    world.emitNow(ToggleFlightGuideEvent, undefined);
+                }
+            },
+            onRightClick: () => {
+                if (isAuxClickBlocked()) {
+                    return;
+                }
+                for (let guard = 0; guard < 4 && domModalManager.hasOpenModal() && !domModalManager.isBlockingFlightKeys(); guard++) {
+                    const top = domModalManager.top();
+                    if (!top?.onEscape) break;
+                    top.onEscape();
+                }
+                if (domModalManager.hasOpenModal()) {
+                    return;
+                }
+                world.emitNow(OpenPilotDirectoryEvent, undefined);
+            },
+        });
         stage.addChild(statusBar.container);
         statusBar.applyViewportLayout(window.innerWidth, window.innerHeight);
 
@@ -1960,6 +2479,7 @@ export const StatusBarPlugin: Plugin = {
         world.addSystem(DrawStatusBarStats);
         world.addSystem(DrawStatusBarSecondaryWeapon);
         world.addSystem(DrawStatusBarNavigation);
+        world.addSystem(UpdateStatusBarAuxAndConsole);
         world.addComponent(ShownBoardingOutcome);
         world.addSystem(ShowBoardingNotice);
         world.addSystem(ShowEscortOrderNotice);
@@ -1975,6 +2495,7 @@ export const StatusBarPlugin: Plugin = {
         world.removeSystem(DrawStatusBarStats);
         world.removeSystem(DrawStatusBarSecondaryWeapon);
         world.removeSystem(DrawStatusBarNavigation);
+        world.removeSystem(UpdateStatusBarAuxAndConsole);
         world.removeSystem(DrawStatusBarTarget);
         world.removeSystem(DrawLandingMessage);
         world.removeSystem(ShowJumpRefusal);

@@ -1,16 +1,15 @@
 import { Optional } from "nova_ecs/optional";
 import { Plugin } from "nova_ecs/plugin";
-import { MovementPhysicsComponent, MovementStateComponent } from "nova_ecs/plugins/movement_plugin";
+import { MovementStateComponent } from "nova_ecs/plugins/movement_plugin";
 import { TimeResource } from "nova_ecs/plugins/time_plugin";
 import { System } from "nova_ecs/system";
+import { SingletonComponent } from "nova_ecs/world";
 import * as PIXI from "pixi.js";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { TargetComponent } from "../nova_plugin/target_component";
 import { OwnerComponent, VulnerableToPD } from "../nova_plugin/fire_weapon_plugin";
 import { ProjectileComponent, ProjectileDataComponent } from "../nova_plugin/projectile_data";
 import { AppliedDamageEvent, HitFeedbackEvent } from "../nova_plugin/damage_events";
-import { GameDataResource } from "../nova_plugin/game_data_resource";
-import { SystemIdResource } from "../nova_plugin/system_id_resource";
 import { UUID } from "nova_ecs/arg_types";
 import { Query } from "nova_ecs/query";
 import { Resource } from "nova_ecs/resource";
@@ -43,12 +42,12 @@ import { SpaceportPlugin } from "./spaceport_plugin";
 import { Space } from "./space_resource";
 import { Stage } from "./stage_resource";
 import { STAGE_Z } from "./stage_layers";
-import { CLASSIC_HUD_HEX, CLASSIC_HUD_MONO_FONT } from "./classic_hud_theme";
 import { starfield } from "./starfield_plugin";
 import { StarmapPlugin } from "./starmap_plugin";
 import { StatusBarResource, StatusBarPlugin } from "./status_bar";
 import { TargetCornersPlugin } from "./target_corners_plugin";
 import { ChatFeedPlugin } from "./chat_feed_plugin";
+import { COMM_COLOR_HAZARD, CommStatusBarResource } from "./comm_status_bar_plugin";
 import { RadialMenuPlugin } from "./radial_menu_plugin";
 import { SmallMapPlugin } from "./small_map_plugin";
 import { FlightCursorPlugin } from "./flight_cursor_plugin";
@@ -77,19 +76,6 @@ interface DisplayOverlayCache {
     jumpFlash?: PIXI.Graphics;
     jumpFlashW: number;
     jumpFlashH: number;
-    hostileLock?: PIXI.Container;
-    hostileLockCorners?: PIXI.Graphics;
-    hostileLockArrow?: PIXI.Graphics;
-    hostileLockW: number;
-    hostileLockH: number;
-    telemetryContainer?: PIXI.Container;
-    telemetrySystemText?: PIXI.Text;
-    telemetrySpeedText?: PIXI.Text;
-    telemetrySpeedBar?: PIXI.Graphics;
-    lastTelemetryAt: number;
-    lastSystemLabel: string;
-    lastSpeedLabel: string;
-    lastSpeedRatio: number;
 }
 
 const DisplayOverlayCacheResource = new Resource<DisplayOverlayCache>('DisplayOverlayCache');
@@ -288,31 +274,6 @@ const IncomingMissileOverlayQuery = new Query([
     VulnerableToPD,
 ] as const);
 
-const HOSTILE_LOCK_OVERLAY = 'HostileLockWarning';
-
-function drawHostileLockCorners(
-    graphics: PIXI.Graphics,
-    width: number,
-    height: number,
-) {
-    const inset = 12;
-    const arm = Math.min(56, Math.max(28, Math.min(width, height) * 0.08));
-    graphics.clear();
-    graphics.moveTo(inset, inset + arm);
-    graphics.lineTo(inset, inset);
-    graphics.lineTo(inset + arm, inset);
-    graphics.moveTo(width - inset - arm, inset);
-    graphics.lineTo(width - inset, inset);
-    graphics.lineTo(width - inset, inset + arm);
-    graphics.moveTo(width - inset, height - inset - arm);
-    graphics.lineTo(width - inset, height - inset);
-    graphics.lineTo(width - inset - arm, height - inset);
-    graphics.moveTo(inset + arm, height - inset);
-    graphics.lineTo(inset, height - inset);
-    graphics.lineTo(inset, height - inset - arm);
-    graphics.stroke({ width: 4, color: 0xff2020, alpha: 1 });
-}
-
 const reusableMissileCheck = {
     target: undefined as string | undefined,
     owner: '',
@@ -322,188 +283,59 @@ const reusableMissileCheck = {
     velocity: { x: 0, y: 0 },
 };
 
-const MissileWarningOverlaySystem = new System({
-    name: 'MissileWarningOverlaySystem',
+const LocalPlayerMissileQuery = new Query([
+    UUID,
+    PlayerShipSelector,
+    MovementStateComponent,
+    Optional(PlayerDeathComponent),
+] as const, 'LocalPlayerMissileQuery');
+
+/**
+ * Surfaces inbound missile lock alerts strictly via the unified bottom phosphor
+ * comm line ("INCOMING MISSILE") while keeping authentic radar threat blink and
+ * klaxon audio untouched — zero flashing viewport corner brackets.
+ * Runs as a SingletonComponent system so landing (removing the player ship
+ * entity) immediately clears `'missile_lock'` instead of stranding the alert.
+ */
+export const MissileWarningCommSystem = new System({
+    name: 'MissileWarningCommSystem',
     args: [
-        UUID,
-        PlayerShipSelector,
-        MovementStateComponent,
-        Stage,
-        TimeResource,
-        Optional(PlayerDeathComponent),
-        Optional(StatusBarResource),
+        SingletonComponent,
+        LocalPlayerMissileQuery,
         IncomingMissileOverlayQuery,
-        DisplayOverlayCacheResource,
-        Optional(ScreenSize),
+        Optional(CommStatusBarResource),
     ] as const,
-    step(playerUuid, _player, playerMovement, stage, time, death, statusBar, missiles, cache, screenSize) {
-        let closestDistSq = Infinity;
-        let closestDx = 0;
-        let closestDy = 0;
+    step(_singleton, localPlayers, missiles, commBar) {
+        if (!commBar) {
+            return;
+        }
+        const playerRow = localPlayers[0];
+        if (!playerRow) {
+            commBar.setHazard('missile_lock', undefined);
+            return;
+        }
+        const [playerUuid, , playerMovement, death] = playerRow;
+        let hasInbound = false;
         if (!death && missiles.length > 0) {
             for (let i = 0; i < missiles.length; i++) {
-                const [, , data, target, owner, movement] = missiles[i];
+                const [, , data, target, owner, movement] = missiles[i]!;
                 reusableMissileCheck.target = target.target;
                 reusableMissileCheck.owner = owner.owner;
                 reusableMissileCheck.guidance = data.guidance;
                 reusableMissileCheck.position = movement.position;
                 reusableMissileCheck.velocity = movement.velocity;
                 if (isInboundMissile(reusableMissileCheck, playerUuid, playerMovement)) {
-                    const dx = movement.position.x - playerMovement.position.x;
-                    const dy = movement.position.y - playerMovement.position.y;
-                    const dSq = dx * dx + dy * dy;
-                    if (dSq < closestDistSq) {
-                        closestDistSq = dSq;
-                        closestDx = dx;
-                        closestDy = dy;
-                    }
+                    hasInbound = true;
+                    break;
                 }
             }
         }
-        if (closestDistSq === Infinity) {
-            if (cache.hostileLock) {
-                cache.hostileLock.visible = false;
-            }
-            return;
-        }
-        const viewW = screenSize?.x ?? (typeof window !== 'undefined' ? window.innerWidth : 1280);
-        const viewH = screenSize?.y ?? (typeof window !== 'undefined' ? window.innerHeight : 720);
-        const width = Math.max(1, viewW - (statusBar?.width ?? 0));
-        const height = viewH;
-
-        let overlay = cache.hostileLock;
-        if (!overlay) {
-            overlay = new PIXI.Container();
-            overlay.label = HOSTILE_LOCK_OVERLAY;
-            overlay.zIndex = STAGE_Z.HUD;
-            const corners = new PIXI.Graphics();
-            const arrow = new PIXI.Graphics();
-            arrow.poly([16, 0, -8, 10, -4, 0, -8, -10]).fill({ color: 0xff2828, alpha: 0.95 });
-            overlay.addChild(corners, arrow);
-            stage.addChild(overlay);
-            cache.hostileLock = overlay;
-            cache.hostileLockCorners = corners;
-            cache.hostileLockArrow = arrow;
-        }
-        if (cache.hostileLockW !== width || cache.hostileLockH !== height) {
-            cache.hostileLockW = width;
-            cache.hostileLockH = height;
-            drawHostileLockCorners(cache.hostileLockCorners!, width, height);
-        }
-        const pulse = 0.4 + 0.45 * Math.abs(Math.sin(time.time / 160));
-        overlay.alpha = pulse;
-        overlay.visible = true;
-
-        // Point directional threat chevron along screen edge toward closest inbound missile
-        const arrow = cache.hostileLockArrow!;
-        if (closestDx !== 0 || closestDy !== 0) {
-            const angle = Math.atan2(closestDy, closestDx);
-            const halfW = Math.max(60, width / 2 - 42);
-            const halfH = Math.max(60, height / 2 - 42);
-            const scale = Math.min(halfW / Math.max(1, Math.abs(closestDx)), halfH / Math.max(1, Math.abs(closestDy)));
-            arrow.position.set(width / 2 + closestDx * scale, height / 2 + closestDy * scale);
-            arrow.rotation = angle;
-            arrow.visible = true;
-        } else {
-            arrow.visible = false;
-        }
-    },
-});
-
-const FlightTelemetrySystem = new System({
-    name: 'FlightTelemetrySystem',
-    args: [
-        PlayerShipSelector,
-        MovementStateComponent,
-        Optional(MovementPhysicsComponent),
-        Stage,
-        TimeResource,
-        DisplayOverlayCacheResource,
-        Optional(ScreenSize),
-        Optional(SystemIdResource),
-        Optional(GameDataResource),
-    ] as const,
-    step(_player, movement, physics, stage, time, cache, screenSize, systemId, gameData) {
-        const now = time.time;
-        if (now - cache.lastTelemetryAt >= 0 && now - cache.lastTelemetryAt < 90) {
-            return;
-        }
-        cache.lastTelemetryAt = now;
-
-        const viewH = screenSize?.y ?? (typeof window !== 'undefined' ? window.innerHeight : 720);
-        let panel = cache.telemetryContainer;
-        if (!panel) {
-            panel = new PIXI.Container();
-            panel.label = 'FlightTelemetry';
-            panel.zIndex = STAGE_Z.HUD;
-            const bg = new PIXI.Graphics();
-            bg.roundRect(0, 0, 148, 46, 3)
-                .fill({ color: CLASSIC_HUD_HEX.bg, alpha: 0.88 })
-                .stroke({ width: 1, color: CLASSIC_HUD_HEX.border, alpha: 0.9 });
-            const sysText = new PIXI.Text({
-                text: '',
-                style: {
-                    fontFamily: CLASSIC_HUD_MONO_FONT,
-                    fontSize: 10,
-                    fontWeight: 'bold',
-                    fill: CLASSIC_HUD_HEX.accentGold,
-                    letterSpacing: 0.8,
-                },
-            });
-            sysText.position.set(8, 5);
-
-            const speedText = new PIXI.Text({
-                text: '',
-                style: {
-                    fontFamily: CLASSIC_HUD_MONO_FONT,
-                    fontSize: 10,
-                    fill: CLASSIC_HUD_HEX.textPrimary,
-                },
-            });
-            speedText.position.set(8, 20);
-
-            const speedBar = new PIXI.Graphics();
-            speedBar.position.set(8, 36);
-
-            panel.addChild(bg, sysText, speedText, speedBar);
-            stage.addChild(panel);
-            cache.telemetryContainer = panel;
-            cache.telemetrySystemText = sysText;
-            cache.telemetrySpeedText = speedText;
-            cache.telemetrySpeedBar = speedBar;
-        }
-        // Sit neatly in the bottom-left above the `?` help button
-        panel.position.set(14, Math.max(60, viewH - 104));
-
-        const sysName = (systemId && gameData?.data.System.getCached(systemId)?.name)
-            || systemId
-            || '';
-        const sysLabel = sysName.toUpperCase();
-        if (sysLabel !== cache.lastSystemLabel) {
-            cache.lastSystemLabel = sysLabel;
-            cache.telemetrySystemText!.text = sysLabel;
-        }
-
-        const speed = Math.round(Math.hypot(movement.velocity.x, movement.velocity.y));
-        const headingDeg = ((Math.round((movement.rotation.angle * 180) / Math.PI) % 360) + 360) % 360;
-        const speedLabel = `SPD ${speed} u/s  HDG ${String(headingDeg).padStart(3, '0')}°`;
-        if (speedLabel !== cache.lastSpeedLabel) {
-            cache.lastSpeedLabel = speedLabel;
-            cache.telemetrySpeedText!.text = speedLabel;
-        }
-
-        const maxV = physics?.maxVelocity && physics.maxVelocity > 0 ? physics.maxVelocity : 300;
-        const ratio = Math.min(1, Math.round((speed / maxV) * 40) / 40);
-        if (ratio !== cache.lastSpeedRatio) {
-            cache.lastSpeedRatio = ratio;
-            const bar = cache.telemetrySpeedBar!;
-            bar.clear();
-            bar.rect(0, 0, 132, 4).fill({ color: CLASSIC_HUD_HEX.barTrack, alpha: 0.9 });
-            if (ratio > 0) {
-                const barColor = ratio > 0.92 ? CLASSIC_HUD_HEX.barFillHigh : CLASSIC_HUD_HEX.barFill;
-                bar.rect(0, 0, 132 * ratio, 4).fill({ color: barColor, alpha: 0.95 });
-            }
-        }
+        commBar.setHazard(
+            'missile_lock',
+            hasInbound ? 'INCOMING MISSILE' : undefined,
+            COMM_COLOR_HAZARD,
+            3,
+        );
     },
 });
 
@@ -532,15 +364,10 @@ export const Display: Plugin = {
         world.resources.set(DisplayOverlayCacheResource, {
             jumpFlashW: 0,
             jumpFlashH: 0,
-            hostileLockW: 0,
-            hostileLockH: 0,
-            lastTelemetryAt: -Infinity,
-            lastSystemLabel: '',
-            lastSpeedLabel: '',
-            lastSpeedRatio: -1,
         });
         await world.addPlugin(ScreenSizePlugin);
         await world.addPlugin(starfieldPlugin);
+        await world.addPlugin(ChatFeedPlugin);
         await world.addPlugin(StatusBarPlugin);
         await world.addPlugin(AnimationGraphicPlugin);
         await world.addPlugin(JumpEffectPlugin);
@@ -551,10 +378,8 @@ export const Display: Plugin = {
         world.addSystem(CenterShipSystem);
         world.addSystem(DeathOverlaySystem);
         world.addSystem(JumpTransitionOverlaySystem);
-        world.addSystem(MissileWarningOverlaySystem);
-        world.addSystem(FlightTelemetrySystem);
+        world.addSystem(MissileWarningCommSystem);
         await world.addPlugin(TargetCornersPlugin);
-        await world.addPlugin(ChatFeedPlugin);
         await world.addPlugin(RadialMenuPlugin);
         await world.addPlugin(SmallMapPlugin);
         await world.addPlugin(ParticlesPlugin);
@@ -603,11 +428,9 @@ export const Display: Plugin = {
         await world.removePlugin(ParticlesPlugin);
         await world.removePlugin(SmallMapPlugin);
         await world.removePlugin(RadialMenuPlugin);
-        await world.removePlugin(ChatFeedPlugin);
         await world.removePlugin(TargetCornersPlugin);
 
-        world.removeSystem(FlightTelemetrySystem);
-        world.removeSystem(MissileWarningOverlaySystem);
+        world.removeSystem(MissileWarningCommSystem);
         world.removeSystem(JumpTransitionOverlaySystem);
         world.removeSystem(DeathOverlaySystem);
         world.removeSystem(CenterShipSystem);
@@ -619,6 +442,7 @@ export const Display: Plugin = {
         await world.removePlugin(JumpEffectPlugin);
         await world.removePlugin(AnimationGraphicPlugin);
         await world.removePlugin(StatusBarPlugin);
+        await world.removePlugin(ChatFeedPlugin);
         await world.removePlugin(starfieldPlugin);
         await world.removePlugin(ScreenSizePlugin);
 

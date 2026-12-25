@@ -26,7 +26,7 @@ import { GameDataResource } from "../nova_plugin/game_data_resource";
 import { OreComponent } from "../nova_plugin/asteroid_plugin";
 import { MissionShipComponent } from "../nova_plugin/mission_ship_plugin";
 import { isSpaceStationStellar, isStellarInhabited } from "../nova_plugin/conquest_cargo";
-import { isFfaMegaMode } from "../nova_plugin/conquest_config";
+import { isConquestMode, isFfaMegaMode } from "../nova_plugin/conquest_config";
 import {
     isMegaDwarfPlanetId,
     isMegaMoonName,
@@ -66,21 +66,28 @@ export interface SmallMapPlanetEntry {
     isInhabited?: boolean;
 }
 
+/** Top clearance when Team Conquest's flush 520x38 tactical strip is shown on narrow screens. */
+const CONQUEST_STRIP_TOP_CLEARANCE = 46;
+const CONQUEST_STRIP_NARROW_PLAYABLE_WIDTH = 1040;
+
 /**
  * Computes the top-left Stage coordinates for SmallMap so its entire
  * `MAP_SIZE × MAP_SIZE` panel stays inside the visible play area to the left
- * of the right-hand StatusBar.
+ * of the right-hand StatusBar (and below the Team Conquest top tactical strip
+ * on narrower viewports).
  */
 export function computeSmallMapPosition(
     screenSize: { x: number; y: number },
     statusBarWidth = 0,
+    topClearance = 0,
 ): { x: number; y: number } {
     const safeBarWidth = Math.max(0, statusBarWidth);
     const playableWidth = Math.max(0, screenSize.x - safeBarWidth);
     const maxX = Math.max(0, playableWidth - MAP_SIZE);
     const maxY = Math.max(0, screenSize.y - MAP_SIZE);
     const x = Math.min(maxX, Math.max(0, playableWidth - MAP_SIZE - SMALL_MAP_MARGIN));
-    const y = Math.min(maxY, Math.max(0, SMALL_MAP_MARGIN));
+    const desiredY = Math.max(SMALL_MAP_MARGIN, topClearance);
+    const y = Math.min(maxY, Math.max(0, desiredY));
     return { x, y };
 }
 
@@ -225,15 +232,15 @@ export class SmallMap {
 
     private drawBackground(): void {
         this.bgGraphics.clear();
-        // Outer classic EV Nova charcoal panel
+        // Outer classic EV Nova charcoal panel (crisp 0px EV Nova corners)
         this.bgGraphics
-            .roundRect(0, 0, MAP_SIZE, MAP_SIZE, 4)
+            .rect(0, 0, MAP_SIZE, MAP_SIZE)
             .fill({ color: CLASSIC_HUD_HEX.bg, alpha: 0.9 })
             .stroke({ width: 1.5, color: CLASSIC_HUD_HEX.border, alpha: 0.95 });
 
         // Header bar
         this.bgGraphics
-            .roundRect(2, 2, MAP_SIZE - 4, 22, 3)
+            .rect(2, 2, MAP_SIZE - 4, 22)
             .fill({ color: CLASSIC_HUD_HEX.bgHeader, alpha: 0.96 });
 
         // Radar grid
@@ -578,8 +585,15 @@ export const DrawSmallMapSystem: System = new System({
             return;
         }
 
-        // Position in top-right of the playable area, to the left of StatusBar.
-        const pos = computeSmallMapPosition(screenSize, statusBar?.width ?? 0);
+        // Position in top-right of the playable area, to the left of StatusBar,
+        // clearing the 520x38 Team Conquest tactical strip on narrower viewports.
+        const safeBarWidth = statusBar?.width ?? 0;
+        const playableWidth = Math.max(0, screenSize.x - safeBarWidth);
+        const conquestStripActive = realmMode === 'conquest' || isConquestMode(localState);
+        const topClearance = conquestStripActive && playableWidth < CONQUEST_STRIP_NARROW_PLAYABLE_WIDTH
+            ? CONQUEST_STRIP_TOP_CLEARANCE
+            : 0;
+        const pos = computeSmallMapPosition(screenSize, safeBarWidth, topClearance);
         smallMap.container.position.set(pos.x, pos.y);
 
         const now = time?.time ?? 0;

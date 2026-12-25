@@ -1,18 +1,16 @@
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { SystemData } from 'novadatainterface/SystemData';
-import { Entities, GetEntity, GetWorld, UUID } from 'nova_ecs/arg_types';
+import { GetWorld, UUID } from 'nova_ecs/arg_types';
 import { Entity } from 'nova_ecs/entity';
 import { EcsEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
-import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
-import { SingletonComponent, World } from 'nova_ecs/world';
+import { World } from 'nova_ecs/world';
 import { GameDataResource } from '../nova_plugin/game_data_resource';
 import { ArmorComponent, ShieldComponent } from '../nova_plugin/health_plugin';
-import { JumpRouteComponent } from '../nova_plugin/jump_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import {
     LocalPilotIdResource,
@@ -23,16 +21,19 @@ import {
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { isSystemVisible } from '../nova_plugin/system_variants';
-import { TargetComponent } from '../nova_plugin/target_component';
 import { areWingmates } from '../nova_plugin/wing';
 import { pilotDirectoryUrl } from '../spaceport/player_directory_dialog';
 import { shortestRoutes } from '../spaceport/route_planning';
-import { CLASSIC_HUD_CSS } from './classic_hud_theme';
+import { domModalManager, isTextEntryTarget } from '../ui/dom_modal_manager';
 import { isSpaceportOpen } from './spaceport_plugin';
+import { STAGE_Z } from './stage_layers';
+import { Stage } from './stage_resource';
 import { MegaSystemMapResource, StarmapResource } from './starmap_plugin';
 
 /** Emitted to open the Galaxy Pilot Directory & Transponders dialog in flight. */
 export const OpenPilotDirectoryEvent = new EcsEvent<void>('OpenPilotDirectoryEvent');
+
+export const PILOT_ROSTER_KEY = 'F3';
 
 export interface WingHudMember {
     id: string;
@@ -55,6 +56,14 @@ export interface WingHudSummary {
     leaderSystemName?: string;
     needsJumpToWing: boolean;
 }
+
+/**
+ * Shared ECS resource carrying the latest Wing summary so the right-hand
+ * Sidebar Auxiliary Tactical CRT can display live wingmates without any
+ * floating top-left DOM card or solo `PILOTS / WING` pill cluttering space.
+ */
+export const WingHudSummaryResource =
+    new Resource<WingHudSummary | undefined>('WingHudSummaryResource');
 
 function ratioOf(stat: { current: number; max: number } | undefined): number | undefined {
     if (!stat || !Number.isFinite(stat.max) || stat.max <= 0) {
@@ -150,9 +159,6 @@ export function collectWingHudMembers(options: {
             continue;
         }
         seenPilotIds.add(entry.pilotId);
-        // Avoid duplicating an online wingmate already represented by a live
-        // in-system ECS entity, without suppressing distinct wingmates who
-        // happen to share a default name (e.g. "Captain") in other systems.
         if (entry.isOnline && entry.currentSystem === options.currentSystemId) {
             const nameKey = (entry.pilotName || '').trim().toLowerCase();
             const shipKey = (entry.shipName || '').trim().toLowerCase();
@@ -181,7 +187,6 @@ export function collectWingHudMembers(options: {
         });
     }
 
-    // Deterministic leader selection: first online member alphabetically by id
     members.sort((a, b) => {
         if (a.inSystem !== b.inSystem) return a.inSystem ? -1 : 1;
         if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
@@ -233,356 +238,95 @@ export async function plotJumpRouteToSystem(
     return routes.get(toSystemId) ?? [];
 }
 
-interface WingHudController {
-    root: HTMLDivElement;
+export function shouldOpenPilotRosterKey(
+    event: Pick<KeyboardEvent, 'key' | 'code' | 'repeat' | 'defaultPrevented' | 'ctrlKey' | 'altKey' | 'metaKey'>,
+    activeElement: Element | null,
+    blocked: boolean,
+): boolean {
+    if (
+        (event.key !== PILOT_ROSTER_KEY && event.code !== PILOT_ROSTER_KEY)
+        || event.repeat
+        || event.defaultPrevented
+        || event.ctrlKey
+        || event.altKey
+        || event.metaKey
+        || blocked
+    ) {
+        return false;
+    }
+    return !isTextEntryTarget(activeElement);
+}
+
+interface WingHudState {
     directoryPilots: PilotDirectoryEntry[];
     lastDirectoryFetchAt: number;
-    lastRenderKey: string;
-    collapsed: boolean;
+    lastSyncAt: number;
+    keydownHandler?: (event: KeyboardEvent) => void;
     cleanup: () => void;
-    update: (
-        world: World,
-        playerEntity: Entity,
-        playerUuid: string,
-        playerState: PlayerState,
-        systemId: string,
-        gameData: GameDataInterface,
-    ) => void;
 }
 
-const WingHudControllerResource = new Resource<WingHudController>('WingHudControllerResource');
+const WingHudStateResource = new Resource<WingHudState>('WingHudStateResource');
 const DIRECTORY_POLL_INTERVAL_MS = 10_000;
+const WING_SYNC_INTERVAL_MS = 200;
 
-function percentWidth(ratio: number | undefined): string {
-    const pct = Math.round(Math.max(0, Math.min(1, ratio ?? 0)) * 100);
-    return `${pct}%`;
+function hasVisiblePixiDialogOnStage(world: World): boolean {
+    const stage = world.resources.get(Stage);
+    if (!stage) return false;
+    for (const child of stage.children) {
+        if (
+            child.visible
+            && !child.destroyed
+            && (
+                (child.zIndex >= STAGE_Z.RADIAL_MENU && child.zIndex <= STAGE_Z.MODALS)
+                || child.label === 'PlayerDeathOverlay'
+            )
+        ) {
+            return true;
+        }
+    }
+    return false;
 }
 
-function armorBarColor(ratio: number | undefined): string {
-    const r = ratio ?? 1;
-    if (r > 0.6) return '#4ade80';
-    if (r > 0.3) return '#f59e0b';
-    return '#ef4444';
-}
-
-function createWingHudController(): WingHudController | undefined {
-    if (typeof document === 'undefined') {
-        return undefined;
-    }
-
-    const root = document.createElement('div');
-    root.id = 'nova-wing-hud';
-    root.style.cssText = `
-        position: fixed;
-        top: 14px;
-        left: 14px;
-        z-index: 420;
-        font-family: ${CLASSIC_HUD_CSS.fontFamily};
-        color: ${CLASSIC_HUD_CSS.textPrimary};
-        user-select: none;
-        pointer-events: auto;
-    `;
-    document.body.appendChild(root);
-
-    let activeWorld: World | undefined;
-    let activePlayer: Entity | undefined;
-    let activeGameData: GameDataInterface | undefined;
-    let activeSystemId = '';
-    let lastHudSyncAt = 0;
-    let pointerPressedInside = false;
-
-    const onRootPointerDown = (e: Event) => {
-        if ((e as PointerEvent).button !== 0) {
-            return;
-        }
-        const target = e.target as HTMLElement | null;
-        if (target?.closest?.('button')) {
-            pointerPressedInside = true;
-        }
-    };
-    const resetPointerPressed = () => {
-        pointerPressedInside = false;
-    };
-    root.addEventListener('pointerdown', onRootPointerDown);
-    root.addEventListener('click', resetPointerPressed, true);
-    if (typeof window !== 'undefined') {
-        window.addEventListener('pointerup', resetPointerPressed, true);
-        window.addEventListener('pointercancel', resetPointerPressed, true);
-        window.addEventListener('contextmenu', resetPointerPressed, true);
-        window.addEventListener('blur', resetPointerPressed);
-    }
-
-    const controller: WingHudController = {
-        root,
+function createWingHudState(world: World): WingHudState {
+    const state: WingHudState = {
         directoryPilots: [],
         lastDirectoryFetchAt: 0,
-        lastRenderKey: '',
-        collapsed: false,
+        lastSyncAt: 0,
         cleanup() {
-            pointerPressedInside = false;
-            root.removeEventListener('pointerdown', onRootPointerDown);
-            root.removeEventListener('click', resetPointerPressed, true);
-            if (typeof window !== 'undefined') {
-                window.removeEventListener('pointerup', resetPointerPressed, true);
-                window.removeEventListener('pointercancel', resetPointerPressed, true);
-                window.removeEventListener('contextmenu', resetPointerPressed, true);
-                window.removeEventListener('blur', resetPointerPressed);
+            if (state.keydownHandler && typeof window !== 'undefined') {
+                window.removeEventListener('keydown', state.keydownHandler);
+                state.keydownHandler = undefined;
             }
-            root.remove();
-        },
-        update(world, playerEntity, playerUuid, playerState, systemId, gameData) {
-            activeWorld = world;
-            activePlayer = playerEntity;
-            activeGameData = gameData;
-            activeSystemId = systemId;
-
-            if (pointerPressedInside) {
-                return;
-            }
-
-            const now = Date.now();
-            if (!playerState.wingId && controller.lastRenderKey === 'solo') {
-                return;
-            }
-            if (playerState.wingId
-                && controller.lastRenderKey !== ''
-                && now - lastHudSyncAt < 200) {
-                return;
-            }
-            lastHudSyncAt = now;
-
-            if (playerState.wingId && now - controller.lastDirectoryFetchAt > DIRECTORY_POLL_INTERVAL_MS) {
-                controller.lastDirectoryFetchAt = now;
-                const mode = playerState.gameMode ?? 'story';
-                void fetch(pilotDirectoryUrl(mode))
-                    .then(res => (res.ok ? res.json() : []))
-                    .then((pilots: PilotDirectoryEntry[]) => {
-                        if (Array.isArray(pilots)) {
-                            controller.directoryPilots = pilots;
-                        }
-                    })
-                    .catch(() => {});
-            }
-
-            if (!playerState.wingId) {
-                controller.lastRenderKey = 'solo';
-                renderWingHud(root, { wingId: undefined, leaderSystemId: undefined, members: [], needsJumpToWing: false }, controller, {
-                    onOpenRoster: () => {
-                        activeWorld?.emitNow(OpenPilotDirectoryEvent, undefined);
-                    },
-                    onTargetWingmate: () => {},
-                    onPlotToSystem: () => {},
-                });
-                return;
-            }
-
-            const summary = collectWingHudMembers({
-                myUuid: playerUuid,
-                myPilotId: world.resources.get(LocalPilotIdResource),
-                myState: playerState,
-                currentSystemId: systemId,
-                inSystemEntities: world.entities.entries(),
-                directoryPilots: controller.directoryPilots,
-                gameData,
-            });
-
-            const renderKey = JSON.stringify({
-                collapsed: controller.collapsed,
-                wingId: summary.wingId,
-                leaderSystemId: summary.leaderSystemId,
-                members: summary.members.map(m => [
-                    m.id,
-                    m.inSystem,
-                    m.systemName,
-                    Math.round((m.shieldRatio ?? -1) * 20),
-                    Math.round((m.armorRatio ?? -1) * 20),
-                    m.isOnline,
-                ]),
-            });
-            if (renderKey === controller.lastRenderKey) {
-                return;
-            }
-            controller.lastRenderKey = renderKey;
-            renderWingHud(root, summary, controller, {
-                onOpenRoster: () => {
-                    activeWorld?.emitNow(OpenPilotDirectoryEvent, undefined);
-                },
-                onTargetWingmate: (entityUuid: string) => {
-                    activePlayer?.components.set(TargetComponent, { target: entityUuid });
-                },
-                onPlotToSystem: (destSystemId: string) => {
-                    if (!activeGameData || !activePlayer) return;
-                    const state = activePlayer.components.get(PlayerStateComponent);
-                    void plotJumpRouteToSystem(
-                        activeGameData,
-                        activeSystemId,
-                        destSystemId,
-                        state,
-                    ).then(route => {
-                        const jumpRoute = activePlayer?.components.get(JumpRouteComponent);
-                        if (jumpRoute && route.length > 0) {
-                            jumpRoute.route = route;
-                        }
-                    });
-                },
-            });
         },
     };
-    return controller;
-}
 
-function makeHudChipButton(label: string, onClick: () => void, accent = false): HTMLButtonElement {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.textContent = label;
-    btn.style.cssText = `
-        border: 1px solid ${accent ? CLASSIC_HUD_CSS.borderActive : CLASSIC_HUD_CSS.border};
-        background: ${accent ? CLASSIC_HUD_CSS.bgButtonActive : CLASSIC_HUD_CSS.bgButton};
-        color: ${accent ? CLASSIC_HUD_CSS.accentGold : CLASSIC_HUD_CSS.accentSilver};
-        border-radius: 2px;
-        padding: 2px 7px;
-        font: 10px ${CLASSIC_HUD_CSS.fontFamily};
-        letter-spacing: 0.04em;
-        cursor: pointer;
-    `;
-    btn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        btn.blur();
-        onClick();
-    });
-    return btn;
-}
-
-function renderWingHud(
-    root: HTMLDivElement,
-    summary: WingHudSummary,
-    controller: WingHudController,
-    actions: {
-        onOpenRoster: () => void;
-        onTargetWingmate: (entityUuid: string) => void;
-        onPlotToSystem: (systemId: string) => void;
-    },
-) {
-    root.replaceChildren();
-
-    if (!summary.wingId) {
-        const pill = document.createElement('div');
-        pill.style.cssText = `
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 4px 8px;
-            background: ${CLASSIC_HUD_CSS.bgTranslucent};
-            border: 1px solid ${CLASSIC_HUD_CSS.border};
-            border-radius: 2px;
-            font-size: 11px;
-        `;
-        const rosterBtn = makeHudChipButton('PILOTS / WING', actions.onOpenRoster, true);
-        pill.appendChild(rosterBtn);
-        root.appendChild(pill);
-        return;
+    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+        state.keydownHandler = (event: KeyboardEvent) => {
+            const blocked = isSpaceportOpen(world)
+                || domModalManager.isBlockingFlightKeys()
+                || Boolean(world.resources.get(StarmapResource)?.container.visible)
+                || Boolean(world.resources.get(MegaSystemMapResource)?.visible)
+                || hasVisiblePixiDialogOnStage(world);
+            if (!shouldOpenPilotRosterKey(event, document.activeElement, blocked)) {
+                return;
+            }
+            event.preventDefault();
+            // Close any non-blocking HUD overlay (such as [F2] Standings or [F1] Controls)
+            // cleanly before opening PlayerDirectoryDialog so it is never hidden behind DOM modals.
+            for (let guard = 0; guard < 4 && domModalManager.hasOpenModal() && !domModalManager.isBlockingFlightKeys(); guard++) {
+                const top = domModalManager.top();
+                if (!top?.onEscape) break;
+                top.onEscape();
+            }
+            if (domModalManager.hasOpenModal()) {
+                return;
+            }
+            world.emitNow(OpenPilotDirectoryEvent, undefined);
+        };
+        window.addEventListener('keydown', state.keydownHandler);
     }
 
-    const panel = document.createElement('div');
-    panel.style.cssText = `
-        min-width: 224px;
-        max-width: 270px;
-        background: ${CLASSIC_HUD_CSS.bgPanel};
-        border: 1px solid ${CLASSIC_HUD_CSS.border};
-        border-radius: 2px;
-        padding: 7px 9px;
-        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
-    `;
-
-    const header = document.createElement('div');
-    header.style.cssText = `
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 6px;
-        margin-bottom: ${controller.collapsed ? '0' : '6px'};
-    `;
-    const title = document.createElement('span');
-    title.textContent = `WING (${summary.members.length + 1})`;
-    title.style.cssText = `font-size: 11px; font-weight: bold; color: ${CLASSIC_HUD_CSS.accentGold}; letter-spacing: 0.06em;`;
-
-    const controls = document.createElement('div');
-    controls.style.cssText = 'display: flex; gap: 4px;';
-    controls.appendChild(makeHudChipButton('Roster', actions.onOpenRoster));
-    if (summary.needsJumpToWing && summary.leaderSystemId) {
-        const dest = summary.leaderSystemId;
-        controls.appendChild(makeHudChipButton('Plot Wing', () => actions.onPlotToSystem(dest), true));
-    }
-    controls.appendChild(makeHudChipButton(controller.collapsed ? '+' : '−', () => {
-        controller.collapsed = !controller.collapsed;
-        controller.lastRenderKey = '';
-    }));
-    header.append(title, controls);
-    panel.appendChild(header);
-
-    if (controller.collapsed) {
-        root.appendChild(panel);
-        return;
-    }
-
-    if (summary.members.length === 0) {
-        const empty = document.createElement('div');
-        empty.textContent = 'Awaiting wingmates… Open Roster to invite pilots.';
-        empty.style.cssText = `font-size: 10px; color: ${CLASSIC_HUD_CSS.textSecondary}; padding: 2px 0;`;
-        panel.appendChild(empty);
-        root.appendChild(panel);
-        return;
-    }
-
-    for (const member of summary.members) {
-        const row = document.createElement('div');
-        row.style.cssText = `
-            padding: 5px 6px;
-            margin-top: 4px;
-            background: ${CLASSIC_HUD_CSS.bgRow};
-            border: 1px solid ${member.inSystem ? CLASSIC_HUD_CSS.border : CLASSIC_HUD_CSS.borderSubtle};
-            border-radius: 2px;
-        `;
-
-        const top = document.createElement('div');
-        top.style.cssText = 'display: flex; justify-content: space-between; align-items: center; gap: 6px;';
-        const name = document.createElement('span');
-        name.textContent = `${member.isLeader ? '[LDR] ' : ''}${member.pilotName}`;
-        name.style.cssText = `font-size: 11px; font-weight: bold; color: ${member.inSystem ? CLASSIC_HUD_CSS.textPrimary : CLASSIC_HUD_CSS.textSecondary};`;
-
-        const btn = member.inSystem && member.entityUuid
-            ? makeHudChipButton('TGT', () => actions.onTargetWingmate(member.entityUuid!), true)
-            : makeHudChipButton('PLOT', () => actions.onPlotToSystem(member.systemId));
-        top.append(name, btn);
-
-        const sub = document.createElement('div');
-        sub.textContent = `${member.shipName} · ${member.inSystem ? 'In System' : member.systemName}`;
-        sub.style.cssText = `font-size: 10px; color: ${member.inSystem ? CLASSIC_HUD_CSS.accentSilver : CLASSIC_HUD_CSS.textMuted}; margin-top: 2px;`;
-        row.append(top, sub);
-
-        if (member.inSystem && (member.shieldRatio !== undefined || member.armorRatio !== undefined)) {
-            const bars = document.createElement('div');
-            bars.style.cssText = 'display: flex; flex-direction: column; gap: 2px; margin-top: 4px;';
-
-            const makeBar = (ratio: number | undefined, color: string) => {
-                const track = document.createElement('div');
-                track.style.cssText = `height: 4px; background: ${CLASSIC_HUD_CSS.barTrack}; border-radius: 1px; overflow: hidden;`;
-                const fill = document.createElement('div');
-                fill.style.cssText = `height: 100%; width: ${percentWidth(ratio)}; background: ${color};`;
-                track.appendChild(fill);
-                return track;
-            };
-            bars.append(
-                makeBar(member.shieldRatio, CLASSIC_HUD_CSS.shieldBar),
-                makeBar(member.armorRatio, armorBarColor(member.armorRatio)),
-            );
-            row.appendChild(bars);
-        }
-
-        panel.appendChild(row);
-    }
-
-    root.appendChild(panel);
+    return state;
 }
 
 const WingHudSyncSystem = new System({
@@ -591,61 +335,63 @@ const WingHudSyncSystem = new System({
         PlayerShipSelector,
         PlayerStateComponent,
         UUID,
-        GetEntity,
         GetWorld,
         GameDataResource,
         Optional(SystemIdResource),
-        Optional(WingHudControllerResource),
+        Optional(WingHudStateResource),
     ] as const,
-    step(_selector, playerState, playerUuid, playerEntity, world, gameData, systemId, controller) {
-        if (!controller) return;
-        controller.update(
-            world,
-            playerEntity,
-            playerUuid,
-            playerState,
-            systemId ?? playerState.currentSystem ?? 'nova:130',
-            gameData,
-        );
-    },
-});
+    step(_selector, playerState, playerUuid, world, gameData, systemId, state) {
+        if (!state) return;
 
-const WingHudVisibilitySystem = new System({
-    name: 'WingHudVisibilitySystem',
-    args: [
-        SingletonComponent,
-        GetWorld,
-        Optional(WingHudControllerResource),
-        Optional(StarmapResource),
-        Optional(MegaSystemMapResource),
-    ] as const,
-    step(_singleton, world, controller, starmap, megaMap) {
-        if (!controller) return;
-        const hidden = isSpaceportOpen(world)
-            || Boolean(starmap?.container.visible)
-            || Boolean(megaMap?.visible);
-        const desired = hidden ? 'none' : '';
-        if (controller.root.style.display !== desired) {
-            controller.root.style.display = desired;
+        const now = Date.now();
+        if (!playerState.wingId) {
+            if (world.resources.get(WingHudSummaryResource) !== undefined) {
+                world.resources.set(WingHudSummaryResource, undefined);
+            }
+            return;
         }
+        if (now - state.lastSyncAt < WING_SYNC_INTERVAL_MS && world.resources.get(WingHudSummaryResource)) {
+            return;
+        }
+        state.lastSyncAt = now;
+
+        if (typeof fetch === 'function' && now - state.lastDirectoryFetchAt > DIRECTORY_POLL_INTERVAL_MS) {
+            state.lastDirectoryFetchAt = now;
+            const mode = playerState.gameMode ?? 'story';
+            void fetch(pilotDirectoryUrl(mode))
+                .then(res => (res.ok ? res.json() : []))
+                .then((pilots: PilotDirectoryEntry[]) => {
+                    if (Array.isArray(pilots)) {
+                        state.directoryPilots = pilots;
+                    }
+                })
+                .catch(() => {});
+        }
+
+        const summary = collectWingHudMembers({
+            myUuid: playerUuid,
+            myPilotId: world.resources.get(LocalPilotIdResource),
+            myState: playerState,
+            currentSystemId: systemId ?? playerState.currentSystem ?? 'nova:130',
+            inSystemEntities: world.entities.entries(),
+            directoryPilots: state.directoryPilots,
+            gameData,
+        });
+        world.resources.set(WingHudSummaryResource, summary);
     },
 });
 
 export const WingHudPlugin: Plugin = {
     name: 'WingHudPlugin',
     build(world) {
-        const controller = createWingHudController();
-        if (controller) {
-            world.resources.set(WingHudControllerResource, controller);
-        }
-        world.addSystem(WingHudVisibilitySystem);
+        world.resources.set(WingHudSummaryResource, undefined);
+        world.resources.set(WingHudStateResource, createWingHudState(world));
         world.addSystem(WingHudSyncSystem);
     },
     remove(world) {
-        world.removeSystem(WingHudVisibilitySystem);
         world.removeSystem(WingHudSyncSystem);
-        const controller = world.resources.get(WingHudControllerResource);
-        controller?.cleanup();
-        world.resources.delete(WingHudControllerResource);
+        world.resources.get(WingHudStateResource)?.cleanup();
+        world.resources.delete(WingHudStateResource);
+        world.resources.delete(WingHudSummaryResource);
     },
 };
