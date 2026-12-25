@@ -16,13 +16,19 @@ import { getPrimaryForwardWeapon } from '../nova_plugin/npc_fighter_ai';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { createInitialPlayerState, PlayerStateComponent } from '../nova_plugin/player_state';
 import { RealmModeResource } from '../nova_plugin/realm';
+import * as PIXI from 'pixi.js';
+import { MAP_WELL, STARMAP_LAYOUT } from '../spaceport/starmap_layout';
+import { domModalManager } from '../ui/dom_modal_manager';
 import {
     buildPlanetInspectorSummary,
     computeMegaMapLayout,
     filterMegaMapShipsBySensors,
+    MEGA_MAP_BACKGROUND,
+    MEGA_MAP_MAX_SCALE,
     MegaSystemMap,
     MegaSystemMapControlSystem,
     MegaSystemMapResource,
+    projectWorldToMegaMapWell,
 } from './mega_system_map';
 import { computeMapPlanetIconSize, selectRadarPlanetLabels } from './status_bar';
 import {
@@ -103,11 +109,19 @@ describe('MegaSystemMap & Sensor Upgrade Progression', () => {
         expect(isPurchaseAvailable(scanner, earth, ffaCorridorPlayer)).toBeFalse();
     });
 
-    it('renders full Mega-System layout cleanly inside playable viewport and supports click-to-lock', () => {
+    it('renders full Mega-System layout cleanly inside PICT 8509 within playable viewport and supports click-to-lock', () => {
         const layout = computeMegaMapLayout({ x: 1280, y: 800 }, 242);
         expect(layout.x).toBeGreaterThanOrEqual(8);
         expect(layout.x + layout.width).toBeLessThanOrEqual(1280 - 242);
         expect(layout.y + layout.height).toBeLessThanOrEqual(800);
+        expect(layout.scale).toBeCloseTo(MEGA_MAP_MAX_SCALE, 2);
+        expect(layout.wellSize).toEqual(MAP_WELL.size);
+
+        const compactLayout = computeMegaMapLayout({ x: 800, y: 500 }, 200);
+        expect(compactLayout.x).toBeGreaterThanOrEqual(8);
+        expect(compactLayout.x + compactLayout.width).toBeLessThanOrEqual(600);
+        expect(compactLayout.y + compactLayout.height).toBeLessThanOrEqual(500);
+        expect(compactLayout.scale).toBeLessThan(1);
 
         const megaMap = new MegaSystemMap();
         const selectedPlanets: string[] = [];
@@ -116,6 +130,7 @@ describe('MegaSystemMap & Sensor Upgrade Progression', () => {
         megaMap.onSelectShip = (uuid) => selectedShips.push(uuid);
 
         megaMap.show();
+        expect(domModalManager.isOpen(megaMap.modalId)).toBeTrue();
         megaMap.renderState({
             screenSize: { x: 1280, y: 800 },
             statusBarWidth: 242,
@@ -123,9 +138,9 @@ describe('MegaSystemMap & Sensor Upgrade Progression', () => {
             playerRotation: 0.4,
             sensor: { fullSystem: true, range: Infinity, source: 'outfit' },
             planets: [
-                { uuid: 'earth', name: 'Earth', pos: { x: 1_800, y: 0 }, isStation: false, isInhabited: true },
-                { uuid: 'station', name: 'Solar Relay', pos: { x: -1_800, y: 1_200 }, isStation: true, isInhabited: true },
-                { uuid: 'europa', name: 'Europa', pos: { x: 0, y: -2_600 }, isStation: false, isInhabited: false },
+                { uuid: 'earth', planetId: 'nova:128', name: 'Earth', pos: { x: 1_800, y: 0 }, isStation: false, isInhabited: true },
+                { uuid: 'station', planetId: 'nova:160', name: 'Solar Relay', pos: { x: -1_800, y: 1_200 }, isStation: true, isInhabited: true },
+                { uuid: 'europa', planetId: 'nova:141', name: 'Europa', pos: { x: 0, y: -2_600 }, isStation: false, isInhabited: false },
             ],
             ships: [
                 { uuid: 'rival-1', label: 'Ace Pilot', pos: { x: -2_000, y: -1_500 }, isPlayer: true, isAlienGuardian: false, isHostile: false, isEscort: false, tier: 4 },
@@ -134,20 +149,74 @@ describe('MegaSystemMap & Sensor Upgrade Progression', () => {
             now: 1_000,
         });
 
-        // Click directly on Earth's projected position inside viewportContainer
-        const mapW = layout.width - 12;
-        const mapH = layout.height - 38 - 34 - 8;
-        const cx = mapW * 0.5;
-        const cy = mapH * 0.5;
-        const scale = (Math.min(mapW, mapH) * 0.46) / 5_850;
-        const earthHit = megaMap.handleMapClick(cx + 1_800 * scale, cy, 1_000);
+        // Map labels must NOT have [MINE] or (+25%) bracket clutter
+        const visibleLabels = ((megaMap as any).labelsPool as PIXI.Text[])
+            .filter(l => l.visible)
+            .map(l => l.text);
+        expect(visibleLabels).toContain('Earth');
+        expect(visibleLabels).toContain('Solar Relay');
+        expect(visibleLabels).toContain('Europa');
+        for (const label of visibleLabels) {
+            expect(label).not.toContain('[MINE]');
+            expect(label).not.toContain('(+');
+        }
+
+        // Click directly on Earth's projected position inside PICT 8509's 462x425 MAP_WELL
+        const earthPt = projectWorldToMegaMapWell({ x: 1_800, y: 0 });
+        const earthHit = megaMap.handleMapClick(earthPt.x, earthPt.y, 1_000);
         expect(earthHit?.uuid).toBe('earth');
         expect(selectedPlanets).toEqual(['earth']);
+        expect((megaMap as any).rightHeadingText.text).toBe('Earth');
+        expect((megaMap as any).rightRoleText.text).toContain('FEDERATION CORE');
 
-        const rivalHit = megaMap.handleMapClick(cx - 2_000 * scale, cy - 1_500 * scale, 1_050);
+        const rivalPt = projectWorldToMegaMapWell({ x: -2_000, y: -1_500 });
+        const rivalHit = megaMap.handleMapClick(rivalPt.x, rivalPt.y, 1_050);
         expect(rivalHit?.uuid).toBe('rival-1');
         expect(selectedShips).toEqual(['rival-1']);
 
+        // Escape via domModalManager hides MegaSystemMap cleanly
+        domModalManager.top()?.onEscape?.();
+        expect(megaMap.visible).toBeFalse();
+        expect(domModalManager.isOpen(megaMap.modalId)).toBeFalse();
+
+        megaMap.dispose();
+    });
+
+    it('hosts MegaSystemMap inside retail PICT 8509 with a real retail Done Button when GameData is bound', () => {
+        const requestedPicts: string[] = [];
+        const fakeTex = { width: 601, height: 513 } as PIXI.Texture;
+        const fakeGameData = {
+            spriteFromPict: (id: string) => {
+                requestedPicts.push(id);
+                return new PIXI.Sprite(PIXI.Texture.EMPTY);
+            },
+            textureFromPict: (id: string) => {
+                requestedPicts.push(id);
+                return id === MEGA_MAP_BACKGROUND ? fakeTex : PIXI.Texture.EMPTY;
+            },
+            textureFromPictAsync: async (id: string) => {
+                requestedPicts.push(id);
+                return id === MEGA_MAP_BACKGROUND ? fakeTex : PIXI.Texture.EMPTY;
+            },
+            data: { Sound: { get: async () => ({ play: () => undefined }) } },
+        };
+        const megaMap = new MegaSystemMap(fakeGameData as any);
+        expect(requestedPicts).toContain('nova:8509');
+        expect(requestedPicts).toContain('nova:7500');
+        expect(requestedPicts).toContain('nova:7501');
+        expect(requestedPicts).toContain('nova:7502');
+
+        const doneBtn = megaMap.getDoneButton();
+        expect(doneBtn).toBeDefined();
+        expect(doneBtn!.container.position.x).toBe(STARMAP_LAYOUT.doneButton.x);
+        expect(doneBtn!.container.position.y).toBe(STARMAP_LAYOUT.doneButton.y);
+        expect((megaMap as any).frameSprite.visible).toBeTrue();
+        expect((megaMap as any).fallbackFrame.visible).toBeFalse();
+
+        megaMap.show();
+        expect(megaMap.visible).toBeTrue();
+        doneBtn!.click.next(undefined);
+        expect(megaMap.visible).toBeFalse();
         megaMap.dispose();
     });
 
@@ -335,15 +404,14 @@ describe('Rule-based bot dogfighting improvements', () => {
             ships: [],
             now: 1_000,
         });
-        const layout = computeMegaMapLayout({ x: 1280, y: 800 }, 242);
-        const mapW = layout.width - 12;
-        const mapH = layout.height - 38 - 34 - 8;
-        const scale = (Math.min(mapW, mapH) * 0.46) / 5_850;
-        megaMap.handleMapClick(mapW * 0.5 + 1_800 * scale, mapH * 0.5, 1_000);
+        const earthPt = projectWorldToMegaMapWell({ x: 1_800, y: 0 });
+        megaMap.handleMapClick(earthPt.x, earthPt.y, 1_000);
         expect(megaMap.getSelectedPlanetUuid()).toBe('earth');
-        // Clicking empty space dismisses Inspector Card cleanly
+        expect((megaMap as any).rightHeadingText.text).toBe('Earth');
+        // Clicking empty space clears selection and restores Sol overview in right column
         megaMap.handleMapClick(10, 10, 1_050);
         expect(megaMap.getSelectedPlanetUuid()).toBeUndefined();
+        expect((megaMap as any).rightHeadingText.text).toBe('SOL SYSTEM');
         megaMap.dispose();
     });
 

@@ -210,4 +210,74 @@ describe('spaceportButtonColumn', () => {
         expect(classifyUpgradeSubcategory({ id: 'conquest:mining_tractor', name: 'Magnetic Ore Attractor', techLevel: 1, availabilityNCB: '' })).toBe('mining');
         expect(classifyUpgradeSubcategory({ id: 'conquest:vellos_dart_license', name: 'Vell-os T3 Attunement (Dart)', techLevel: 1, availabilityNCB: '' })).toBe('licenses');
     });
+
+    it('constrains Spaceport notices inside the center description pane, removes repairBanner box, and uses ffa_mega fuel copy', async () => {
+        const PIXI = await import('pixi.js');
+        const { EMPTY } = await import('rxjs');
+        const { Entity } = await import('nova_ecs/entity');
+        const { MockGameData } = await import('novadatainterface/MockGameData');
+        const { getDefaultPlanetData } = await import('novadatainterface/PlanetData');
+        const { getDefaultShipData } = await import('novadatainterface/ShipData');
+        const { createInitialPlayerState, PlayerStateComponent } = await import('../nova_plugin/player_state');
+        const { ShipDataComponent } = await import('../nova_plugin/ship_plugin');
+        const {
+            formatSpaceportRechargeReceipt,
+            Spaceport,
+            SPACEPORT_NOTICE_LAYOUT,
+        } = await import('./spaceport');
+
+        // Every notice sits strictly inside PICT 8500's center description well (x in [-162, +148], wrap <= 306)
+        for (const region of Object.values(SPACEPORT_NOTICE_LAYOUT)) {
+            expect(region.x).toBeGreaterThanOrEqual(-162);
+            expect(region.wordWrapWidth).toBeLessThanOrEqual(306);
+            expect(region.x + region.wordWrapWidth).toBeLessThanOrEqual(148);
+        }
+
+        // Recharge copy differentiates ffa_mega fuel reserves vs hyperspace jumps
+        expect(formatSpaceportRechargeReceipt({
+            buyer: 'Recharged',
+            purchasedJumps: 2,
+            fuelUnitsAdded: 200,
+            creditsSpent: 200,
+            isFfaMega: true,
+        })).toBe('Recharged 200 fuel units (cloak & thruster reserves) for 200 cr.');
+        expect(formatSpaceportRechargeReceipt({
+            buyer: 'Recharged',
+            purchasedJumps: 2,
+            fuelUnitsAdded: 200,
+            creditsSpent: 200,
+            isFfaMega: false,
+        })).toBe('Recharged 2 jumps for 200 cr.');
+
+        // Verify live Spaceport build places notices inside center well without a procedural repairBannerBg box
+        const gameData = new MockGameData();
+        (gameData as any).spriteFromPict = () => new PIXI.Sprite(PIXI.Texture.EMPTY);
+        (gameData as any).spriteFromPictAsync = async () => new PIXI.Sprite(PIXI.Texture.EMPTY);
+        (gameData as any).textureFromPict = () => PIXI.Texture.EMPTY;
+        (gameData as any).textureFromPictAsync = async () => PIXI.Texture.EMPTY;
+        const planet = { ...getDefaultPlanetData(), id: 'nova:128', name: 'Earth', inhabited: true, canLand: true };
+        gameData.data.Planet.map.set(planet.id, planet);
+
+        const spaceport = new Spaceport(gameData as any, planet, EMPTY, true);
+        await spaceport.buildPromise;
+        expect((spaceport as any).repairBannerBg).toBeUndefined();
+        expect((spaceport as any).missionNotice.position.x).toBe(SPACEPORT_NOTICE_LAYOUT.missionNotice.x);
+        expect((spaceport as any).rechargeNotice.position.x).toBe(SPACEPORT_NOTICE_LAYOUT.rechargeNotice.x);
+        expect((spaceport as any).repairNotice.position.x).toBe(SPACEPORT_NOTICE_LAYOUT.repairNotice.x);
+        expect((spaceport as any).missionNotice.style.wordWrapWidth).toBeLessThanOrEqual(306);
+        expect((spaceport as any).rechargeNotice.style.wordWrapWidth).toBeLessThanOrEqual(306);
+
+        const state = createInitialPlayerState();
+        state.gameMode = 'ffa_mega';
+        state.fuel = 100;
+        state.credits = 1_000;
+        const ship = new Entity('ship')
+            .addComponent(PlayerStateComponent, state)
+            .addComponent(ShipDataComponent, { ...getDefaultShipData(), fuelCapacity: 300 });
+        (spaceport as any).setInput(ship);
+        await (spaceport as any).recharge(ship);
+        expect((spaceport as any).rechargeNotice.text)
+            .toBe('Recharged 200 fuel units (cloak & thruster reserves) for 200 cr.');
+        spaceport.destroy();
+    });
 });

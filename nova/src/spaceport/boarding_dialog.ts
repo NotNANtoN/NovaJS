@@ -9,6 +9,22 @@ export { BoardingDialogResource };
 // Retail PICT 8515 "Plunder"
 export const PLUNDER_BACKGROUND = 'nova:8515';
 
+/**
+ * Non-overlapping retail Button layout inside PICT 8515's footer strip.
+ * Each Button renders 13px left + right end caps (26px total) around `width`,
+ * so physical span is `[x, x + width + 26]`:
+ *   plunder:    [-148, -84] (64px)
+ *   capture:    [-80,   +8] (88px, +4px gap)
+ *   commandeer: [+12,  +88] (76px, +4px gap)
+ *   leave:      [+92, +148] (56px, +4px gap)
+ */
+export const BOARDING_BUTTON_LAYOUT = {
+    plunder: { x: -148, y: 56, width: 38 },
+    capture: { x: -80, y: 56, width: 62 },
+    commandeer: { x: 12, y: 56, width: 50 },
+    leave: { x: 92, y: 56, width: 30 },
+} as const;
+
 export interface BoardingTargetInfo {
     uuid: string;
     shipName: string;
@@ -83,8 +99,11 @@ export class BoardingDialog extends ClassicDialog<BoardingTargetInfo> {
                 {
                     id: 'plunder',
                     label: 'Plunder',
-                    width: 44,
-                    position: { x: -130, y: 56 },
+                    width: BOARDING_BUTTON_LAYOUT.plunder.width,
+                    position: {
+                        x: BOARDING_BUTTON_LAYOUT.plunder.x,
+                        y: BOARDING_BUTTON_LAYOUT.plunder.y,
+                    },
                     action: async (_dialog, info) => {
                         this.selectedAction = 'plunder';
                         onAction?.({ action: 'plunder', targetUuid: info.uuid });
@@ -93,8 +112,11 @@ export class BoardingDialog extends ClassicDialog<BoardingTargetInfo> {
                 {
                     id: 'capture',
                     label: 'Add to Fleet',
-                    width: 52,
-                    position: { x: -62, y: 56 },
+                    width: BOARDING_BUTTON_LAYOUT.capture.width,
+                    position: {
+                        x: BOARDING_BUTTON_LAYOUT.capture.x,
+                        y: BOARDING_BUTTON_LAYOUT.capture.y,
+                    },
                     action: async (_dialog, info) => {
                         this.selectedAction = 'capture';
                         onAction?.({ action: 'capture', targetUuid: info.uuid });
@@ -103,8 +125,11 @@ export class BoardingDialog extends ClassicDialog<BoardingTargetInfo> {
                 {
                     id: 'commandeer',
                     label: 'Take Over',
-                    width: 52,
-                    position: { x: 8, y: 56 },
+                    width: BOARDING_BUTTON_LAYOUT.commandeer.width,
+                    position: {
+                        x: BOARDING_BUTTON_LAYOUT.commandeer.x,
+                        y: BOARDING_BUTTON_LAYOUT.commandeer.y,
+                    },
                     action: async (_dialog, info) => {
                         this.selectedAction = 'commandeer';
                         onAction?.({ action: 'commandeer', targetUuid: info.uuid });
@@ -113,8 +138,11 @@ export class BoardingDialog extends ClassicDialog<BoardingTargetInfo> {
                 {
                     id: 'leave',
                     label: 'Leave',
-                    width: 44,
-                    position: { x: 76, y: 56 },
+                    width: BOARDING_BUTTON_LAYOUT.leave.width,
+                    position: {
+                        x: BOARDING_BUTTON_LAYOUT.leave.x,
+                        y: BOARDING_BUTTON_LAYOUT.leave.y,
+                    },
                     isDefault: true,
                     isCancel: true,
                     action: async (_dialog, info) => {
