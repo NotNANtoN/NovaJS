@@ -967,8 +967,11 @@ export const ServerPlugin: Plugin = {
                             system.resources.set(RealmModeResource, arenaRuntime.realm);
 
                             log.info(`Spawned persistent ${arenaRuntime.realm} room: ${roomId}`);
-                            await system.addPlugin(multiplayer(systemRoom,
-                                message => `System ${roomId}: ${message}`));
+                            await system.addPlugin(multiplayer(
+                                systemRoom,
+                                message => `System ${roomId}: ${message}`,
+                                { beforePeerLeave: (peer, w) => captureAndFlushDisconnectedPeer(w, peer) },
+                            ));
                             await system.addPlugin(ServerSystemPlugin);
                             if (!arenaRuntime.activated && !hasAnyArenaPeer(arenaRuntime)) {
                                 await system.removeAllPlugins();
@@ -1013,8 +1016,11 @@ export const ServerPlugin: Plugin = {
                             }
 
                             log.info(`Spawned system room: ${roomId}`);
-                            await system.addPlugin(multiplayer(systemRoom,
-                                message => `System ${roomId}: ${message}`));
+                            await system.addPlugin(multiplayer(
+                                systemRoom,
+                                message => `System ${roomId}: ${message}`,
+                                { beforePeerLeave: (peer, w) => captureAndFlushDisconnectedPeer(w, peer) },
+                            ));
                             await system.addPlugin(ServerSystemPlugin);
                             // Re-check emptiness after async plugin build in case the peer
                             // already disconnected while the room was initializing.

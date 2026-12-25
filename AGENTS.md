@@ -31,7 +31,7 @@ bun run verify
 
 (`typecheck` → `lint` → `check:invariants` → `build` → `test`). Use `bun run check:deadcode` for Knip audits and `deploy/tests/run.sh` when editing `deploy/`.
 
-## 6 Non-Negotiable Invariants
+## 7 Non-Negotiable Invariants
 
 Enforced automatically by `bun run check:invariants` (`scripts/check_invariants.ts`):
 
@@ -41,3 +41,4 @@ Enforced automatically by `bun run check:invariants` (`scripts/check_invariants.
 4. **Pure-JS MacRoman:** Never call `new TextDecoder('macintosh')` (unsupported in Bun); import `decodeMacRoman` from `resource_fork`.
 5. **No Type Suppressions:** Never use `@ts-ignore`, `@ts-expect-error`, or `@ts-nocheck` in production TypeScript.
 6. **No Immer:** Never import `immer` in production TypeScript; mutate plain JS objects directly and use `nova_ecs/patch.ts` for cloning, diffing, and patching.
+7. **Browser Import Boundary:** Client/browser modules (`browser.ts`, `client_system_plugin.ts`, `display/`, `spaceport/`) must never statically import server-only AI or RL weight modules (`npc_plugin`, `npc_fighter_ai`, `conquest/dogfight_mlp`, `conquest/miner_mlp`, `conquest/macro_policy_mlp`).
