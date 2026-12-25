@@ -1,6 +1,7 @@
 import { Resource } from "resource_fork";
 import { NovaResources } from "./ResourceHolderBase";
 import { BaseResource } from "./NovaResourceBase";
+import { readMacRomanCString } from "./macroman";
 
 export class OopsResource extends BaseResource {
     readonly stellar: number;
@@ -20,12 +21,6 @@ export class OopsResource extends BaseResource {
         this.duration = d.getInt16(6);
         this.freq = d.getInt16(8);
 
-        let s = "";
-        for (let i = 10; i < Math.min(282, d.byteLength); i++) {
-            const val = d.getUint8(i);
-            if (val === 0) break;
-            s += String.fromCharCode(val);
-        }
-        this.activateOn = s;
+        this.activateOn = readMacRomanCString(d, 10, 272);
     }
 }

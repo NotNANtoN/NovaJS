@@ -1,6 +1,7 @@
 import { BaseResource } from "./NovaResourceBase";
 import { NovaResources } from "./ResourceHolderBase";
 import { Resource } from "resource_fork";
+import { readMacRomanCString } from "./macroman";
 
 type OutfitFunctions = Array<[string, number | boolean]>;
 class OutfResource extends BaseResource {
@@ -32,14 +33,7 @@ class OutfResource extends BaseResource {
         return this.data.getInt32(14);
     }
     private getString(start: number, length: number): string {
-        let result = "";
-        for (let i = start; i < Math.min(start + length, this.data.byteLength); i++) {
-            const value = this.data.getUint8(i);
-            if (value !== 0) {
-                result += String.fromCharCode(value);
-            }
-        }
-        return result;
+        return readMacRomanCString(this.data, start, length);
     }
     get availabilityNCB(): string {
         return this.getString(46, 255);

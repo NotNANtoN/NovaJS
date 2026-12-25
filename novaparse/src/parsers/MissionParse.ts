@@ -2,6 +2,7 @@ import { MissionData, MissionOfferLocation } from "novadatainterface/MissionData
 import { BaseData } from "novadatainterface/BaseData";
 import { BaseParse } from "./BaseParse";
 import { MisnResource } from "../resource_parsers/MisnResource";
+import { readMacRomanStringList } from "../resource_parsers/macroman";
 
 export const standardCargoNames = [
     "food",
@@ -18,18 +19,7 @@ function getStringList(resource: MisnResource): string[] {
         return standardCargoNames;
     }
 
-    var d = stringResource.data;
-    var count = d.getUint16(0);
-    var offset = 2;
-    var strings: string[] = [];
-    for (var i = 0; i < count && offset < d.byteLength; i++) {
-        var length = d.getUint8(offset++);
-        var value = "";
-        for (var j = 0; j < length && offset < d.byteLength; j++) {
-            value += String.fromCharCode(d.getUint8(offset++));
-        }
-        strings.push(value);
-    }
+    var strings = readMacRomanStringList(stringResource.data);
     return strings.length > 0 ? strings : standardCargoNames;
 }
 

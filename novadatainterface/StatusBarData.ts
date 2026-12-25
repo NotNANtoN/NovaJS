@@ -81,7 +81,10 @@ export function getDefaultStatusBarDataAreas(): StatusBarDataAreas {
 export interface StatusBarData extends BaseData {
     image: string,
     colors: StatusBarColors,
-    dataAreas: StatusBarDataAreas
+    dataAreas: StatusBarDataAreas,
+    statusFont?: string,
+    statFontSize?: number,
+    subtitleSize?: number,
 }
 
 export function getDefaultStatusBarData(): StatusBarData {

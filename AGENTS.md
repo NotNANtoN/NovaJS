@@ -1,6 +1,6 @@
 # NovaJS — Agent Guide
 
-NovaJS is a TypeScript browser + Node.js engine for *Escape Velocity: Nova* that parses user-supplied retail data files and runs two online multiplayer realms: **Story Co-op** (persistent retail EV Nova campaign) and **Galactic Conquest** (diep.io-style territory control and progression).
+NovaJS is a TypeScript browser + Node.js engine for *Escape Velocity: Nova* that parses user-supplied retail data files and runs online multiplayer realms: **Story Co-op** (persistent retail EV Nova campaign), **FFA Mega System** (giant single-system Sol arena with planetary harvesting and safe-zone PvP), and **Galactic Conquest** (diep.io-style territory control and progression).
 
 ## Hard Constraints
 
@@ -31,7 +31,7 @@ bun run verify
 
 (`typecheck` → `lint` → `check:invariants` → `build` → `test`). Use `bun run check:deadcode` for Knip audits and `deploy/tests/run.sh` when editing `deploy/`.
 
-## 5 Non-Negotiable Invariants
+## 6 Non-Negotiable Invariants
 
 Enforced automatically by `bun run check:invariants` (`scripts/check_invariants.ts`):
 
@@ -40,3 +40,4 @@ Enforced automatically by `bun run check:invariants` (`scripts/check_invariants.
 3. **No Numeric Debug IDs:** Never add `debug:<digits>` in `nova/objects/` (`sameResourceId` compares the suffix and aliases `nova:<digits>`).
 4. **Pure-JS MacRoman:** Never call `new TextDecoder('macintosh')` (unsupported in Bun); import `decodeMacRoman` from `resource_fork`.
 5. **No Type Suppressions:** Never use `@ts-ignore`, `@ts-expect-error`, or `@ts-nocheck` in production TypeScript.
+6. **No Immer:** Never import `immer` in production TypeScript; mutate plain JS objects directly and use `nova_ecs/patch.ts` for cloning, diffing, and patching.

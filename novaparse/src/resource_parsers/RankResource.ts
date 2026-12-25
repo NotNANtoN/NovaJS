@@ -1,6 +1,7 @@
 import { Resource } from "resource_fork";
 import { NovaResources } from "./ResourceHolderBase";
 import { BaseResource } from "./NovaResourceBase";
+import { readMacRomanCString } from "./macroman";
 
 /**
  * EV Nova Bible, ränk resource (verified against retail data):
@@ -32,15 +33,8 @@ export class RankResource extends BaseResource {
         this.contribute = [d.getUint32(14), d.getUint32(18)];
         this.flags = d.getUint16(22);
 
-        const getString = (start: number, length: number): string => {
-            let s = "";
-            for (let i = start; i < Math.min(start + length, d.byteLength); i++) {
-                const val = d.getUint8(i);
-                if (val === 0) break;
-                s += String.fromCharCode(val);
-            }
-            return s;
-        };
+        const getString = (start: number, length: number): string =>
+            readMacRomanCString(d, start, length);
 
         this.convName = getString(24, 64);
         this.shortName = getString(88, 64);

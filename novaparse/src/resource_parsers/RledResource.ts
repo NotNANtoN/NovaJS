@@ -51,8 +51,9 @@ class RledResource extends BaseResource {
             position = pointer;
 
             if ((rowStart != 0) && ((position - rowStart) & 0x03)) {
-                position += 4 - ((position - rowStart) & 0x03);
-                pointer += 4 - (count & 0x03);
+                const pad = 4 - ((position - rowStart) & 0x03);
+                position += pad;
+                pointer += pad;
             }
 
 
@@ -114,15 +115,17 @@ class RledResource extends BaseResource {
                     break;
                 case 4://RLEOpCode_PixelRun = 0x04;
                     pixelRun = this.data.getUint32(pointer); pointer += 4;
-
-                    for (var i = 0; i < count; i += 4) {
-                        var offset = (currentLine * this.size[0] + col) << 2;
-                        mapSetColor(frames[currentFrame], offset, pixel); col++;
-                        if (i + 2 < count) {
-                            var offset = (currentLine * this.size[0] + col) << 2;
-                            mapSetColor(frames[currentFrame], offset, pixel); col++;
-                        } // allignment
-
+                    {
+                        const firstPixel = (pixelRun >>> 16) & 0xFFFF;
+                        const secondPixel = pixelRun & 0xFFFF;
+                        for (let i = 0; i < count; i += 4) {
+                            const firstOffset = (currentLine * this.size[0] + col) << 2;
+                            mapSetColor(frames[currentFrame], firstOffset, firstPixel); col++;
+                            if (i + 2 < count) {
+                                const secondOffset = (currentLine * this.size[0] + col) << 2;
+                                mapSetColor(frames[currentFrame], secondOffset, secondPixel); col++;
+                            } // alignment
+                        }
                     }
                     break;
             }

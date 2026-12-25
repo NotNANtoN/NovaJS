@@ -1,6 +1,7 @@
 import { Resource } from "resource_fork";
 import { NovaResources } from "./ResourceHolderBase";
 import { BaseResource } from "./NovaResourceBase";
+import { readMacRomanCString } from "./macroman";
 
 class GovtResource extends BaseResource {
     voiceType: number;
@@ -77,16 +78,7 @@ class GovtResource extends BaseResource {
     }
 
     private getString(start: number, length: number): string {
-        var s = "";
-        var end = Math.min(start + length, this.data.byteLength);
-        for (var i = start; i < end; i++) {
-            var c = this.data.getUint8(i);
-            if (c === 0) {
-                break;
-            }
-            s += String.fromCharCode(c);
-        }
-        return s;
+        return readMacRomanCString(this.data, start, length);
     }
 }
 

@@ -1,6 +1,7 @@
-import { decodeMacRoman, Resource } from "resource_fork";
+import { Resource } from "resource_fork";
 import { NovaResources } from "./ResourceHolderBase";
 import { BaseResource } from "./NovaResourceBase";
+import { readMacRomanCString } from "./macroman";
 
 const SOLD_AT_OFFSET = 0;
 const BOUGHT_AT_OFFSET = 16;
@@ -17,23 +18,6 @@ function int16Array(data: DataView, offset: number, count: number): number[] {
         { length: count },
         (_, index) => data.getInt16(offset + index * 2),
     );
-}
-
-function fixedCString(data: DataView, offset: number, length: number): string {
-    const end = Math.min(data.byteLength, offset + length);
-    let terminator = end;
-    for (let index = offset; index < end; index++) {
-        if (data.getUint8(index) === 0) {
-            terminator = index;
-            break;
-        }
-    }
-    const bytes = new Uint8Array(
-        data.buffer,
-        data.byteOffset + offset,
-        Math.max(0, terminator - offset),
-    );
-    return decodeMacRoman(bytes);
 }
 
 class JunkResource extends BaseResource {
@@ -60,12 +44,12 @@ class JunkResource extends BaseResource {
         this.basePrice = d.getInt16(BASE_PRICE_OFFSET);
         this.flags = d.getUint16(FLAGS_OFFSET);
         this.scanMask = d.getUint16(SCAN_MASK_OFFSET);
-        this.lcName = fixedCString(d, LC_NAME_OFFSET, 64);
-        this.abbreviation = fixedCString(d, ABBREVIATION_OFFSET, 64);
+        this.lcName = readMacRomanCString(d, LC_NAME_OFFSET, 64);
+        this.abbreviation = readMacRomanCString(d, ABBREVIATION_OFFSET, 64);
         // Bible: "This jünk will only be available to be bought when this
         // expression evaluates true"; SellOn applies the equivalent sell gate.
-        this.buyOn = fixedCString(d, BUY_ON_OFFSET, 255);
-        this.sellOn = fixedCString(d, SELL_ON_OFFSET, 255);
+        this.buyOn = readMacRomanCString(d, BUY_ON_OFFSET, 255);
+        this.sellOn = readMacRomanCString(d, SELL_ON_OFFSET, 255);
     }
 }
 

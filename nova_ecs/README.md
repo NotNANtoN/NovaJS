@@ -3,9 +3,9 @@
 Nova ECS is the [Entity Component System](https://en.wikipedia.org/wiki/Entity_component_system) that NovaJS uses. It is heavily inspired by [Bevy ECS](https://bevyengine.org/).
 
 ## What an ECS is
-[Bevy](https://bevyengine.org/learn/book/getting-started/ecs/) and [Wikipedia](https://en.wikipedia.org/wiki/Entity_component_system) have good explainations, so this section is TODO(mattsoulanille).
+An Entity Component System separates state (**Components**) from behavior (**Systems**) and attaches components to lightweight IDs (**Entities**). See [Bevy's ECS overview](https://bevyengine.org/learn/book/getting-started/ecs/) and [Wikipedia](https://en.wikipedia.org/wiki/Entity_component_system) for background.
 
-### Entitiy
+### Entity
 An Entity is a general purpose object that has a unique id and a number of components attached to it. In NovaJS, most things that show up on the screen are entities, including ships, projectiles, planets, and asteroids, but an entity does not need to correspond to something visible to the user. 
 
 ```ts
@@ -108,13 +108,13 @@ console.log(testEntity.components.get(PositionComponent));
 Install the [`nova_ecs` node module](https://www.npmjs.com/package/nova_ecs) and copy-paste this into an `index.ts` file to see it in action.
 
 ### Resource
-This documentation is TODO, but a resource is essentially a globally available component that's added to the world instead of to an entity. Similar to Bevy's [Resource](https://bevyengine.org/learn/book/getting-started/resources/).
+A `Resource<T>` holds world-wide singleton data (such as simulation time, game data, or networking state) stored in `world.resources` rather than on individual entities. Similar to Bevy's [Resource](https://bevyengine.org/learn/book/getting-started/resources/).
 
 ### Query
-This documentation is TODO. Similar to Bevy's Query. Everything uses it. `args` of `System` are actually just used to create a query.
+A `Query` selects every entity in a `World` matching a list of components and modifiers. A `System`'s `args` list is compiled into a `Query` automatically, and systems can also run nested queries via `RunQuery`.
 
 ### Modifier
-This documentation is TODO. Allows doing more with queries than just requiring components. See `optional.ts` and `provider.ts` for example uses.
+Query modifiers customize how `args` match entities and resources — for example `Optional(Comp)` returns `undefined` when a component is absent, `Without(Comp)` excludes matching entities, and `Provide(...)` attaches derived components lazily. See `optional.ts`, `without.ts`, and `provider.ts`.
 
 ### Plugins
-Docs TODO, but they essentially are just functions that the world calls with itself.
+A `Plugin` bundles related components, resources, and systems into a reusable unit registered via `world.addPlugin(plugin)` (with optional `remove` cleanup hooks).

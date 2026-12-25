@@ -1,6 +1,6 @@
 # NovaJS Architecture
 
-NovaJS is a TypeScript browser and Node.js engine for *Escape Velocity: Nova* that parses user-supplied retail data files and runs online multiplayer realms (**Story Co-op** and **Galactic Conquest**).
+NovaJS is a TypeScript browser and Node.js engine for *Escape Velocity: Nova* that parses user-supplied retail data files and runs online multiplayer realms (**Story Co-op**, **FFA Mega System**, **FFA Arena**, and **Galactic Conquest**).
 
 ## 1. Package Map
 
@@ -22,7 +22,7 @@ Each active star system runs an independent `nova_ecs` `World` stepped at a fixe
 - **Systems & Ordering:** `System` and `AsyncSystem` run on `StepEvent` (default) or explicit `EcsEvent` triggers, ordered topologically via `before`, `after`, `during`, and `Phase` markers. `AsyncSystem` clones mutable inputs via `nova_ecs/patch.ts`, diffs mutations via `diffValues`, and applies forward patches on the next world step.
 - **Singleton Rule:** Any `StepEvent` system that only reads Resources, Events, or nested Queries **must** include `SingletonComponent` in `args`; an empty component filter matches every entity in the world and executes $N$ times per tick.
 - **Spatial Indexing & Collisions:** `collisions_plugin.ts` uses zero-allocation flat `Float32Array` broadphase (`nova_ecs/spatial_kernels.ts`) with swept/SAT collision detection.
-- **Server/Client Separation:** `nova/src/server/` must never import browser or rendering modules (`client/`, `display/`, `spaceport/`, `pixi.js`, `@pixi/sound`). Browser-only bundling trims server-only plugins via shims in `scripts/build.mjs`.
+- **Server/Client Separation:** `nova/src/server/` must never import browser or rendering modules (`client/`, `display/`, `spaceport/`, `pixi.js`, `@pixi/sound`). Browser star-system worlds are assembled via `makeBrowserSystem` (`nova/src/nova_plugin/make_browser_system.ts`) and `ClientSystemPlugin` (`nova/src/nova_plugin/client_system_plugin.ts`), keeping server-only simulation plugins out of the client bundle; `scripts/build.mjs` bundles the browser entry with PixiJS and `@xmldom/xmldom` size optimizations.
 
 ## 3. Multiplayer Netcode & Authority
 
@@ -37,8 +37,9 @@ Each active star system runs an independent `nova_ecs` `World` stepped at a fixe
 
 `MultiRoom` partitions star-system worlds by game-mode prefix (`realmRoomId` in `nova/src/nova_plugin/realm.ts`) so pilots in different modes never collide:
 
-- **Story Co-op (`story`):** Online EV Nova campaign using retail missions, NCB expressions/effects, governments, bar/spaceport services, escort wings, and persistent pilots saved in `PlayerStore`.
-- **Galactic Conquest (`conquest`):** Fast-paced territory-control and progression mode built on the same retail ship/weapon/system engine with sector capture, contracts, mining, and conquest upgrades (`nova/objects/Outfit/conquest%3A*.json`). Orchestrated by `nova/src/nova_plugin/conquest_mode.ts` across modular subsystems under `nova/src/nova_plugin/conquest/` (`runtime.ts`, `bot_spawning.ts`, `tactical_assess.ts`, `tactical_ai.ts`, `match_loop.ts`, `salvage.ts`).
+- **Story Co-op (`story`):** Online EV Nova campaign using retail missions, NCB expressions/effects, governments, bar/spaceport services (including live spaceport bar chat in `nova/src/server/planet_bar_chat.ts`), co-op escort wings (`nova/src/nova_plugin/wing.ts`), and persistent pilots saved in `PlayerStore`.
+- **FFA Mega System (`ffa_mega`):** Giant single-system Sol arena orchestrated by `nova/src/nova_plugin/mega_system_plugin.ts` and `nova/src/nova_plugin/planetary_harvest_plugin.ts` (with inner safe zone, planetary resource harvesting, and live arena state persistence via `nova/src/server/arena_state_store.ts`).
+- **Galactic Conquest (`conquest`) & FFA Arena (`ffa`):** Fast-paced territory-control, PvP, and bot-filled progression modes built on the same retail ship/weapon/system engine with sector capture, contracts, mining, and conquest upgrades (`nova/objects/Outfit/conquest%3A*.json`). Orchestrated by `nova/src/nova_plugin/conquest_mode.ts` across modular subsystems under `nova/src/nova_plugin/conquest/` (`runtime.ts`, `bot_spawning.ts`, `tactical_assess.ts`, `tactical_ai.ts`, `match_loop.ts`, `salvage.ts`), backed by `nova/src/server/arena_state_store.ts`.
 
 ## 5. Retail Data Pipeline
 

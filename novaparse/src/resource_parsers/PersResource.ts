@@ -1,6 +1,7 @@
-import { decodeMacRoman, Resource } from "resource_fork";
+import { Resource } from "resource_fork";
 import { NovaResources } from "./ResourceHolderBase";
 import { BaseResource } from "./NovaResourceBase";
+import { readMacRomanCString } from "./macroman";
 
 const LINK_SYST_OFFSET = 0;
 const GOVERNMENT_OFFSET = 2;
@@ -38,27 +39,6 @@ function int16Array(
         { length: count },
         (_, index) => data.getInt16(offset + index * 2),
     );
-}
-
-function fixedCString(
-    data: DataView,
-    offset: number,
-    length: number,
-): string {
-    const end = Math.min(data.byteLength, offset + length);
-    let terminator = end;
-    for (let index = offset; index < end; index++) {
-        if (data.getUint8(index) === 0) {
-            terminator = index;
-            break;
-        }
-    }
-    const bytes = new Uint8Array(
-        data.buffer,
-        data.byteOffset + offset,
-        Math.max(0, terminator - offset),
-    );
-    return decodeMacRoman(bytes);
 }
 
 /**
@@ -114,9 +94,9 @@ class PersResource extends BaseResource {
         this.hailQuote = d.getInt16(HAIL_QUOTE_OFFSET);
         this.linkMission = d.getInt16(LINK_MISSION_OFFSET);
         this.flags = d.getUint16(FLAGS_OFFSET);
-        this.activeOn = fixedCString(
+        this.activeOn = readMacRomanCString(
             d, ACTIVE_ON_OFFSET, ACTIVE_ON_LENGTH);
-        this.shipSubtitle = fixedCString(
+        this.shipSubtitle = readMacRomanCString(
             d, SHIP_SUBTITLE_OFFSET, SHIP_SUBTITLE_LENGTH);
         this.grantClass = d.getInt16(GRANT_CLASS_OFFSET);
         this.grantProb = d.getInt16(GRANT_PROB_OFFSET);

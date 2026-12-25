@@ -57,6 +57,7 @@ import { BoomResource } from "./src/resource_parsers/BoomResource";
 import { DudeResource } from "./src/resource_parsers/DudeResource";
 import { MisnResource } from "./src/resource_parsers/MisnResource";
 import { GovtResource } from "./src/resource_parsers/GovtResource";
+import { IntfResource } from "./src/resource_parsers/IntfResource";
 import { BaseResource } from "./src/resource_parsers/NovaResourceBase";
 import { OutfResource } from "./src/resource_parsers/OutfResource";
 import { PictResource } from "./src/resource_parsers/PictResource";
@@ -216,7 +217,7 @@ export class NovaParse implements GameDataInterface {
             SpriteSheet: this.spriteSheetDataGettable,
             SpriteSheetImage: this.spriteSheetImageGettable,
             SpriteSheetFrames: this.spriteSheetFramesGettable,
-            StatusBar: this.makeGettable<BaseResource, StatusBarData>(NovaResourceType.ïntf, StatusBarParse),
+            StatusBar: this.makeGettable<IntfResource, StatusBarData>(NovaResourceType.ïntf, StatusBarParse),
             Explosion: this.makeGettable<BoomResource, ExplosionData>(NovaResourceType.bööm, ExplosionParse),
             Govt: this.makeGettable<GovtResource, GovtData>(NovaResourceType.gövt, GovtParse),
             Asteroid: this.makeGettable<RoidResource, AsteroidData>(
@@ -254,7 +255,10 @@ export class NovaParse implements GameDataInterface {
             // identifier, so the enum value cannot index the id space.
             const idSpaceKey = resourceType === NovaResourceType.STRH
                 ? "STRH" : resourceType;
-            var resource = <T>idSpace[idSpaceKey][id];
+            const bucket = idSpace[idSpaceKey];
+            var resource = Object.prototype.hasOwnProperty.call(bucket, id)
+                ? <T>bucket[id]
+                : undefined;
 
             // Shouldn't this just call resourceNotFoundFunction???
             if (typeof resource === "undefined") {

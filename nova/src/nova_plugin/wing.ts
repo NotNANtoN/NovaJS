@@ -223,3 +223,266 @@ export function resolveWingJumpTarget(
 
     return ownTarget;
 }
+
+export interface WingBountyParticipant {
+    readonly playerUuid: string;
+    readonly isKiller?: boolean;
+    readonly damageDealt?: number;
+}
+
+export interface WingBountyShare {
+    readonly playerUuid: string;
+    readonly credits: number;
+}
+
+const WING_ASSIST_BONUS_PER_MATE = 0.15;
+const WING_ASSIST_BONUS_MAX = 0.45;
+const WING_EQUAL_PARTICIPATION_FLOOR = 0.25;
+
+/**
+ * Splits a combat bounty across co-op wingmates present in the system.
+ *
+ * - Returns an empty list for non-positive/non-finite bounties or empty rosters.
+ * - A solo pilot receives 100% of the floored bounty.
+ * - Multi-pilot wings earn a modest co-op bonus (+15% per assisting wingmate,
+ *   capped at +45%), divided using damage weights above a 25% equal-participation
+ *   floor (or evenly when no positive damage breakdown is provided). Any integer
+ *   rounding remainder is assigned to the killer (or first participant) so the
+ *   sum of awarded shares always equals the exact total pool.
+ */
+export function computeWingBountySplit(
+    totalBounty: number,
+    participants: readonly WingBountyParticipant[],
+): WingBountyShare[] {
+    if (!Number.isFinite(totalBounty) || totalBounty <= 0 || participants.length === 0) {
+        return [];
+    }
+
+    const deduped: Array<{ playerUuid: string; isKiller: boolean; damageDealt: number }> = [];
+    const byUuid = new Map<string, number>();
+    for (const participant of participants) {
+        const uuid = participant.playerUuid?.trim();
+        if (!uuid) {
+            continue;
+        }
+        const safeDamage = participant.damageDealt !== undefined
+            && Number.isFinite(participant.damageDealt)
+            && participant.damageDealt > 0
+            ? participant.damageDealt
+            : 0;
+        const existingIdx = byUuid.get(uuid);
+        if (existingIdx !== undefined) {
+            const entry = deduped[existingIdx]!;
+            entry.isKiller = entry.isKiller || Boolean(participant.isKiller);
+            entry.damageDealt += safeDamage;
+        } else {
+            byUuid.set(uuid, deduped.length);
+            deduped.push({
+                playerUuid: uuid,
+                isKiller: Boolean(participant.isKiller),
+                damageDealt: safeDamage,
+            });
+        }
+    }
+
+    if (deduped.length === 0) {
+        return [];
+    }
+
+    const baseBounty = Math.floor(totalBounty);
+    if (baseBounty <= 0) {
+        return [];
+    }
+    if (deduped.length === 1) {
+        return [{ playerUuid: deduped[0]!.playerUuid, credits: baseBounty }];
+    }
+
+    const bonusMultiplier = 1 + Math.min(
+        WING_ASSIST_BONUS_MAX,
+        (deduped.length - 1) * WING_ASSIST_BONUS_PER_MATE,
+    );
+    const totalPool = Math.floor(baseBounty * bonusMultiplier);
+    const totalDamage = deduped.reduce((sum, entry) => sum + entry.damageDealt, 0);
+
+    const shares = deduped.map(entry => ({
+        playerUuid: entry.playerUuid,
+        credits: 0,
+    }));
+
+    let allocated = 0;
+    if (totalDamage > 0) {
+        const equalCut = Math.floor((totalPool * WING_EQUAL_PARTICIPATION_FLOOR) / deduped.length);
+        const damagePool = totalPool - equalCut * deduped.length;
+        for (let i = 0; i < deduped.length; i++) {
+            const damageShare = Math.floor(damagePool * (deduped[i]!.damageDealt / totalDamage));
+            const credits = equalCut + damageShare;
+            shares[i]!.credits = credits;
+            allocated += credits;
+        }
+    } else {
+        const each = Math.floor(totalPool / deduped.length);
+        for (let i = 0; i < deduped.length; i++) {
+            shares[i]!.credits = each;
+            allocated += each;
+        }
+    }
+
+    const remainder = totalPool - allocated;
+    if (remainder > 0) {
+        let recipientIndex = deduped.findIndex(entry => entry.isKiller);
+        if (recipientIndex < 0) {
+            recipientIndex = 0;
+            if (totalDamage > 0) {
+                for (let i = 1; i < deduped.length; i++) {
+                    if (deduped[i]!.damageDealt > deduped[recipientIndex]!.damageDealt) {
+                        recipientIndex = i;
+                    }
+                }
+            }
+        }
+        shares[recipientIndex]!.credits += remainder;
+    }
+
+    return shares;
+}
+
+export interface WingRallyDestination {
+    readonly systemId: string;
+    readonly source: 'wingmate-jumping' | 'wingmate-mission' | 'wingmate-system';
+    readonly wingmateUuid?: string;
+}
+
+function findMatchingLink(
+    targetSystemId: string,
+    currentSystemLinks: readonly string[],
+    systems: SystemLookup,
+): string | undefined {
+    for (const link of currentSystemLinks) {
+        if (sameId(link, targetSystemId)
+            || areSystemsSameOrVariants(link, targetSystemId, systems)) {
+            return link;
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Resolves the best directly reachable hyperspace rally destination for a pilot
+ * flying in a Wing:
+ * 1. A wingmate in the current system who is actively jumping to a linked system
+ *    (follows them into their exact variant room).
+ * 2. A wingmate in the current system with an active combat mission targeting a
+ *    linked system (routes into the wingmate's variant room for that system).
+ * 3. A remote wingmate already present in a linked system (from
+ *    `options.remoteWingmateSystems`).
+ * Returns `undefined` when the pilot is not in a wing or no wing rally target
+ * is directly reachable via `currentSystemLinks`.
+ */
+export function resolveWingRallyDestination(
+    currentSystemLinks: readonly string[],
+    playerState: PlayerState | undefined,
+    entities: ReadonlyMap<string, Entity> | undefined,
+    systems: SystemLookup & { getCached(id: string): any },
+    options?: {
+        jumpingToGetter?: (entity: Entity) => string | undefined;
+        remoteWingmateSystems?: ReadonlyMap<string, string> | readonly string[];
+    },
+): WingRallyDestination | undefined {
+    if (!playerState?.wingId || currentSystemLinks.length === 0) {
+        return undefined;
+    }
+
+    const index = variantIndexForCatalog(systems);
+    let missionRally: WingRallyDestination | undefined;
+
+    if (entities) {
+        for (const [peerUuid, entity] of entities) {
+            const peerMp = entity.components.get(MultiplayerData);
+            const peerState = entity.components.get(PlayerStateComponent);
+            if (!peerMp || peerMp.owner === 'server' || !peerState
+                || peerState === playerState
+                || !areWingmates(playerState, peerState)) {
+                continue;
+            }
+
+            const peerJumpTo = options?.jumpingToGetter?.(entity);
+            if (peerJumpTo && findMatchingLink(peerJumpTo, currentSystemLinks, systems)) {
+                return {
+                    systemId: peerJumpTo,
+                    source: 'wingmate-jumping',
+                    wingmateUuid: peerUuid,
+                };
+            }
+
+            if (!missionRally) {
+                for (const entry of peerState.activeMissions) {
+                    if (entry.state !== 'active'
+                        || entry.shipGoalProgress?.completed
+                        || !isCombatSharedMissionGoal(entry.shipGoalProgress?.goal)
+                        || !entry.shipSystem
+                        || entry.shipSystem === '*') {
+                        continue;
+                    }
+                    const matchedLink = findMatchingLink(
+                        entry.shipSystem,
+                        currentSystemLinks,
+                        systems,
+                    );
+                    if (!matchedLink) {
+                        continue;
+                    }
+                    const resolvedVariant = visibleJumpTarget(
+                        matchedLink,
+                        currentSystemLinks,
+                        peerState.missionBits,
+                        id => systems.getCached(id),
+                        index,
+                    );
+                    const systemId = areSystemsSameOrVariants(
+                        resolvedVariant,
+                        entry.shipSystem,
+                        systems,
+                    )
+                        ? resolvedVariant
+                        : entry.shipSystem;
+                    missionRally = {
+                        systemId,
+                        source: 'wingmate-mission',
+                        wingmateUuid: peerUuid,
+                    };
+                    break;
+                }
+            }
+        }
+    }
+
+    if (missionRally) {
+        return missionRally;
+    }
+
+    const remote = options?.remoteWingmateSystems;
+    if (remote) {
+        if (Array.isArray(remote)) {
+            for (const remoteSystemId of remote) {
+                if (findMatchingLink(remoteSystemId, currentSystemLinks, systems)) {
+                    return {
+                        systemId: remoteSystemId,
+                        source: 'wingmate-system',
+                    };
+                }
+            }
+        } else {
+            for (const [wingmateUuid, remoteSystemId] of remote) {
+                if (findMatchingLink(remoteSystemId, currentSystemLinks, systems)) {
+                    return {
+                        systemId: remoteSystemId,
+                        source: 'wingmate-system',
+                        wingmateUuid,
+                    };
+                }
+            }
+        }
+    }
+
+    return undefined;
+}

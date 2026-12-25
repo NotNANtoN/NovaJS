@@ -1,6 +1,7 @@
 import { Resource } from "resource_fork";
 import { NovaResources } from "./ResourceHolderBase";
 import { BaseResource } from "./NovaResourceBase";
+import { readMacRomanCString } from "./macroman";
 
 /**
  * CFletResource stores 15 meaningful words followed by a 256-byte
@@ -42,14 +43,7 @@ class FletResource extends BaseResource {
         }
         this.government = d.getInt16(26);
         this.linkSyst = d.getInt16(28);
-        this.appearOn = "";
-        for (var j = 0; j < FLET_APPEAR_ON_BYTES; j++) {
-            var c = d.getUint8(30 + j);
-            if (c === 0) {
-                break;
-            }
-            this.appearOn += String.fromCharCode(c);
-        }
+        this.appearOn = readMacRomanCString(d, 30, FLET_APPEAR_ON_BYTES);
         this.quote = d.getInt16(286);
         this.flags = d.getUint16(288);
     }

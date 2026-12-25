@@ -1,5 +1,6 @@
 import "jasmine";
 import { Gettable } from "./Gettable";
+import { NovaIDNotFoundError } from "./NovaDataInterface";
 
 
 function getFunc(id: string) {
@@ -51,6 +52,30 @@ describe("Gettable", function() {
         spy.and.callThrough();
         expect(g.getCached("hello")).toBeUndefined();
         expect(spy).toHaveBeenCalledWith("hello");
+    });
+
+    it("does not resolve Object.prototype keys like constructor, toString, or __proto__", async () => {
+        const store = new Map<string, string>([["nova:128", "Shuttle"]]);
+        const strictGettable = new Gettable<string>(async (id) => {
+            const val = store.get(id);
+            if (val === undefined) {
+                throw new NovaIDNotFoundError(`Missing ${id}`);
+            }
+            return val;
+        }, warn);
+
+        for (const key of ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"]) {
+            expect(strictGettable.getCached(key)).toBeUndefined();
+            await expectAsync(strictGettable.get(key)).toBeRejectedWithError(NovaIDNotFoundError);
+        }
+
+        // Also guard against callers reassigning `gotten` to a plain object literal
+        strictGettable.gotten = { "nova:128": "Shuttle" };
+        for (const key of ["constructor", "toString", "__proto__"]) {
+            expect(strictGettable.getCached(key)).toBeUndefined();
+            await expectAsync(strictGettable.get(key)).toBeRejectedWithError(NovaIDNotFoundError);
+        }
+        await expectAsync(strictGettable.get("nova:128")).toBeResolvedTo("Shuttle");
     });
 });
 

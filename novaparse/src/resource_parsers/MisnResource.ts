@@ -1,6 +1,7 @@
 import { Resource } from "resource_fork";
 import { NovaResources } from "./ResourceHolderBase";
 import { BaseResource } from "./NovaResourceBase";
+import { readMacRomanCString } from "./macroman";
 
 class MisnResource extends BaseResource {
     availStel: number;
@@ -101,18 +102,8 @@ class MisnResource extends BaseResource {
         this.refuseText = d.getInt16(88);
         this.availShipType = d.getInt16(90);
 
-        var getString = (start: number, length: number): string => {
-            var s = "";
-            var end = Math.min(start + length, d.byteLength);
-            for (var i = start; i < end; i++) {
-                var c = d.getUint8(i);
-                if (c === 0) {
-                    break;
-                }
-                s += String.fromCharCode(c);
-            }
-            return s;
-        };
+        var getString = (start: number, length: number): string =>
+            readMacRomanCString(d, start, length);
 
         // The first six NCB strings occupy 255 bytes each. Require and the
         // date field follow them; OnShipDone is stored after DatePostInc.

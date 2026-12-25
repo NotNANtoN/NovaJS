@@ -5,7 +5,7 @@ import { RledResource } from "../resource_parsers/RledResource";
 import { PNG } from "pngjs";
 import * as path from "path";
 import { convexHullRgba } from "./convex_hull";
-import { bufferToArrayBuffer } from "./buffer_to_array_buffer";
+import { bufferToArrayBuffer } from "resource_fork";
 
 
 export interface SpriteSheetMulti {
@@ -104,11 +104,10 @@ function makeHull(png: PNG): Hull {
     return [convexHull];
 }
 
-function buildSpriteSheetFrames(rled: RledResource): SpriteSheetFramesData {
-    var frames = rled.frames;
+function buildSpriteSheetFrames(globalID: string, frames: Array<PNG>): SpriteSheetFramesData {
     var { fullPixelHeight, fullPixelWidth, singleFrameHeight, singleFrameWidth } = getWH(frames);
 
-    var imagePath = path.join(DefaultImageLocation, rled.globalID + ".png");
+    var imagePath = path.join(DefaultImageLocation, globalID + ".png");
 
     var meta = {
         format: "RGBA8888",
@@ -126,7 +125,7 @@ function buildSpriteSheetFrames(rled: RledResource): SpriteSheetFramesData {
         var col = f % SHEET_LOOP;
         var row = Math.floor(f / SHEET_LOOP);
 
-        frameInfoObj[rled.globalID + " " + f + ".png"] = {
+        frameInfoObj[globalID + " " + f + ".png"] = {
             frame: {
                 x: col * singleFrameWidth,
                 y: row * singleFrameHeight,
@@ -151,17 +150,18 @@ function buildSpriteSheetFrames(rled: RledResource): SpriteSheetFramesData {
 // They are separated from each other due to PIXI.js peculiarities.
 export async function SpriteSheetMultiParse(rled: RledResource, notFoundFunction: (m: string) => void): Promise<SpriteSheetMulti> {
     const base: BaseData = await BaseParse(rled, notFoundFunction);
+    const frames = rled.frames;
 
-    const assembledPNG: PNG = buildPNG(rled.frames);
+    const assembledPNG: PNG = buildPNG(frames);
     const buf = PNG.sync.write(assembledPNG);
     const spriteSheetImage = bufferToArrayBuffer(buf);
 
     const spriteSheet: SpriteSheetData = {
         ...base,
-        hulls: rled.frames.map(makeHull),
+        hulls: frames.map(makeHull),
     }
 
-    const spriteSheetFrames = buildSpriteSheetFrames(rled);
+    const spriteSheetFrames = buildSpriteSheetFrames(rled.globalID, frames);
 
     return {
         spriteSheet,

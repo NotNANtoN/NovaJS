@@ -108,4 +108,23 @@ describe("SpriteSheetMultiParse", () => {
         expect(getPixel(decoded, 1, 3)).toEqual([255, 0, 0, 255]);
         expect(getPixel(decoded, 13, 3)).toEqual([0, 255, 0, 255]);
     });
+
+    it("reads rled.frames only once instead of re-decoding the RLE stream three times", async () => {
+        const frames = [makeSolidFrame(4, 4, 128, 64, 32)];
+        let getterCalls = 0;
+        const mockRled = {
+            globalID: "nova:9003",
+            name: "SingleDecodeSprite",
+            prefix: "nova",
+            get frames() {
+                getterCalls++;
+                return frames;
+            },
+        } as unknown as RledResource;
+
+        const result = await SpriteSheetMultiParse(mockRled, () => {});
+        expect(getterCalls).toBe(1);
+        expect(result.spriteSheet.hulls.length).toBe(1);
+        expect(Object.keys(result.spriteSheetFrames.frames)).toEqual(["nova:9003 0.png"]);
+    });
 });

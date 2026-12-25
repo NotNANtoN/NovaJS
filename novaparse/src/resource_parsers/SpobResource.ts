@@ -1,6 +1,7 @@
 import { Resource } from "resource_fork";
 import { NovaResources } from "./ResourceHolderBase";
 import { BaseResource } from "./NovaResourceBase";
+import { readMacRomanCString } from "./macroman";
 import {
     getTradeCommodities,
     TradeCommodity,
@@ -70,15 +71,8 @@ class SpobResource extends BaseResource {
         this.deadTime = d.byteLength >= 580 ? d.getInt16(578) : -1;
         this.explodType = d.byteLength >= 582 ? d.getInt16(580) : -1;
 
-        const getString = (start: number, length: number): string => {
-            let s = "";
-            for (let i = start; i < Math.min(start + length, d.byteLength); i++) {
-                const value = d.getUint8(i);
-                if (value === 0) break;
-                s += String.fromCharCode(value);
-            }
-            return s;
-        };
+        const getString = (start: number, length: number): string =>
+            readMacRomanCString(d, start, length);
         this.onDominate = getString(54, 256);
         this.onRelease = getString(310, 256);
         this.onDestroy = getString(582, 256);

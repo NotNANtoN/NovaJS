@@ -8,6 +8,7 @@ import { DudeResource } from "./DudeResource";
 import { DescResource } from "./DescResource";
 import { FletResource } from "./FletResource";
 import { GovtResource } from "./GovtResource";
+import { IntfResource } from "./IntfResource";
 import { MisnResource } from "./MisnResource";
 import { OutfResource } from "./OutfResource";
 import { RledResource } from "./RledResource";
@@ -87,7 +88,7 @@ type NovaResources = {
     düde: ResList<DudeResource>;
     flët: ResList<FletResource>;
     gövt: ResList<GovtResource>;
-    ïntf: ResList<BaseResource>;
+    ïntf: ResList<IntfResource>;
     jünk: ResList<JunkResource>;
     mïsn: ResList<MisnResource>;
     nëbu: ResList<NebuResource>;

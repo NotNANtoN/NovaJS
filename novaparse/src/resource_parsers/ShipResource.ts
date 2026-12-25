@@ -1,6 +1,7 @@
 import { Resource } from "resource_fork";
 import { NovaResources } from "./ResourceHolderBase";
 import { BaseResource } from "./NovaResourceBase";
+import { readMacRomanCString } from "./macroman";
 
 type ShipWeap = {
     id: number,
@@ -178,14 +179,8 @@ class ShipResource extends BaseResource {
         this.skillVariation = d.getInt16(96);
         this.flags2N = d.getUint16(98);
 
-        var getString = function(start: number, length: number): string {
-            var s = "";
-            for (var i = start; i < start + length; i++) {
-                if (0 != d.getUint8(i))
-                    s += String.fromCharCode(d.getUint8(i));
-            }
-            return s;
-        };
+        var getString = (start: number, length: number): string =>
+            readMacRomanCString(d, start, length);
 
         this.availabilityNCB = getString(108, 255);
 

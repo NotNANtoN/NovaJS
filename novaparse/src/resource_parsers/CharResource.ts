@@ -1,6 +1,7 @@
 import { Resource } from "resource_fork";
 import { NovaResources } from "./ResourceHolderBase";
 import { BaseResource } from "./NovaResourceBase";
+import { readMacRomanCString } from "./macroman";
 
 /**
  * EV Nova Bible, chär resource (verified against retail data, 362 bytes):
@@ -33,15 +34,8 @@ export class CharResource extends BaseResource {
         const d = this.data;
         const int16s = (start: number, count: number) =>
             Array.from({ length: count }, (_, i) => d.getInt16(start + 2 * i));
-        const getString = (start: number, length: number): string => {
-            let s = "";
-            for (let i = start; i < Math.min(start + length, d.byteLength); i++) {
-                const value = d.getUint8(i);
-                if (value === 0) break;
-                s += String.fromCharCode(value);
-            }
-            return s;
-        };
+        const getString = (start: number, length: number): string =>
+            readMacRomanCString(d, start, length);
 
         this.cash = d.getInt32(0);
         this.shipType = d.getInt16(4);

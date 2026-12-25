@@ -193,7 +193,7 @@ class PICTParse {
                 }
                 pos += valueSize;
                 for (let i = 0; i <= run; i++) {
-                    result = result.concat(val);
+                    result.push(...val);
                 }
             }
 
@@ -230,15 +230,16 @@ class PICTParse {
         var pxBufOffset = 0;
         var packedBytesCount = 0;
         this.log(px);
+        const scanlineBytes = sourceRect.width * (px.packType === 3 ? 2 : px.cmpCount);
         for (let scanline = 0; scanline < sourceRect.height; scanline++) {
             // Narrow pictures don't use the pack bits compression. 
             // See (2) Table 5
             // Below 8 bits, it is uncompressed.
             if (px.rowBytes < 8) {
                 // gets px.rowBytes number of bytes from d
-                // Then, puts sourceRect.width * 2 of them in 'raw'
+                // Then, keeps one full scanline of pixel/component data in 'raw'
                 var data = this.readDataUint8(px.rowBytes);
-                raw = data.slice(0, sourceRect.width * 2);
+                raw = data.slice(0, scanlineBytes);
             }
             else { // Pack bits compression
                 if (px.rowBytes > 250) {
@@ -256,7 +257,7 @@ class PICTParse {
                 else {
                     decodedScanLine = this.packBitsDecode(1, encodedScanLine);
                 }
-                raw = decodedScanLine.slice(0, sourceRect.width * 2);
+                raw = decodedScanLine.slice(0, scanlineBytes);
             }
 
             if (px.packType === 3) {
