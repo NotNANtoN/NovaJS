@@ -178,7 +178,7 @@ describe('Sol Mega-System Economy Overhaul', () => {
         expect(planetaryHarvestYieldForPlanet('conquest:moon_luna', 'nova:130', 'Luna', false).name)
             .toBe('Refined Metal');
         expect(planetaryHarvestYieldForPlanet('conquest:sol_mercury', 'nova:130', 'Mercury', false).name)
-            .toBe('Refined Metal');
+            .toBe('Platinum-Group Metals');
         expect(planetaryHarvestYieldForPlanet('conquest:sol_venus', 'nova:130', 'Venus', false).name)
             .toBe('Fuel Isotopes');
         expect(planetaryHarvestYieldForPlanet('conquest:sol_jupiter', 'nova:130', 'Jupiter', false).name)

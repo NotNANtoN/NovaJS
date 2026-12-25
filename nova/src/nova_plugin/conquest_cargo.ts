@@ -272,13 +272,16 @@ const FALLBACK_HARVEST_SPECIALTIES = [
 
 export interface StellarClassificationInput {
     readonly flags?: number;
+    readonly flags2?: number;
     readonly inhabited?: boolean;
     readonly name?: string;
 }
 
 /**
- * Returns true when a stellar body is a Wormhole (`0x0800`) or Hypergate
- * (`0x0400`), or carries an explicit wormhole/hypergate name.
+ * Returns true when a stellar body is a Hypergate (`spöb` Flags2 `0x1000`) or
+ * Wormhole (`spöb` Flags2 `0x2000`), or carries an explicit wormhole/hypergate name.
+ * Note: `spöb` Flags `0x0400` is "Equipment: High Price" (e.g. retail Europa `nova:160`),
+ * NEVER a Hypergate flag — gate flags live exclusively in `flags2 & 0x3000`.
  */
 export function isWormholeOrHypergateStellar(
     stellar: StellarClassificationInput | undefined,
@@ -286,8 +289,8 @@ export function isWormholeOrHypergateStellar(
     if (!stellar) {
         return false;
     }
-    if (typeof stellar.flags === 'number' && Number.isFinite(stellar.flags)) {
-        if ((stellar.flags & 0x0c00) !== 0) {
+    if (typeof stellar.flags2 === 'number' && Number.isFinite(stellar.flags2)) {
+        if ((stellar.flags2 & 0x3000) !== 0) {
             return true;
         }
     }
@@ -370,7 +373,7 @@ export function isPlanetHarvestable(
 }
 
 const DWARF_PLANET_SPECIALTY_BY_ID: Readonly<Record<string, string>> = {
-    'conquest:sol_mercury': 'refined metal',
+    'conquest:sol_mercury': 'platinum-group metals',
     'conquest:sol_venus': 'fuel isotopes',
     'conquest:sol_mars': 'industrial alloys',
     'conquest:sol_jupiter': 'metallic hydrogen',
@@ -426,7 +429,7 @@ export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
         iconId: 'conquest:ore_helium3',
         symbol: '[He3]',
         roleTag: 'Speed & Energy',
-        origin: 'Saturn, Uranus, Pluto, Triton, and solar-wind-exposed belt rock',
+        origin: 'Saturn, Uranus, Pluto, and solar-wind-exposed belt rock',
         lore: 'Aneutronic fusion fuel prized by high-thrust drive engineers. Solar wind implants trace He-3 into airless regolith over billions of years; concentrating pure canisters cuts reactor and drive-core fabrication costs sharply.',
         discountLabel: '-25% Speed, Thrusters & Reactors (uses 2t)',
         discountPercent: 25,
@@ -439,7 +442,7 @@ export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
         iconId: 'conquest:ore_platinum_metals',
         symbol: '[PGM]',
         roleTag: 'Attack & Hull Defense',
-        origin: 'Ceres, M-type metallic asteroids, and slingshot clusters',
+        origin: 'Mercury, Charon, M-type metallic asteroids, and slingshot clusters',
         lore: 'Dense iridium, osmium, and platinum alloys excavated from shattered proto-planetary cores. Essential for high-energy weapon barrel liners, emitter coils, and ablative composite hull plating.',
         discountLabel: '-25% Weapons & Hull/Shield Defense (uses 2t)',
         discountPercent: 25,
@@ -1075,10 +1078,11 @@ export function evaluatePlanetaryCargoProvenance(
         )
         : undefined;
 
+    const isSameBody = sameResourceId(input.originPlanetId, input.landedPlanetId);
     const isSameHub = Boolean(originHubKey && landedHubKey && originHubKey === landedHubKey);
     const isTooClose = distance !== undefined && distance < MEGA_LOCAL_HAUL_MIN_DISTANCE;
 
-    if (isSameHub || isTooClose) {
+    if (isSameBody || isSameHub || isTooClose) {
         return {
             isLocalOversupply: true,
             multiplier: MEGA_LOCAL_OVERSUPPLY_MULTIPLIER,
@@ -1087,7 +1091,7 @@ export function evaluatePlanetaryCargoProvenance(
             ...(originHubKey ? { originHubKey } : {}),
             ...(landedHubKey ? { landedHubKey } : {}),
             label: 'Local Oversupply -90%',
-            localOversupplyReason: isSameHub
+            localOversupplyReason: isSameBody || isSameHub
                 ? 'Local orbital authority harvests its own moons via automated mass-drivers — haul to another planetary hub for full export value.'
                 : 'Short-hop haul (< 700u) is saturated by local mass-drivers — haul farther across Sol for full export value.',
         };

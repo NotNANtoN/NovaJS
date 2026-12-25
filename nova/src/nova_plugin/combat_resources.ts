@@ -50,10 +50,17 @@ import {
     playerConquestFaction,
 } from './conquest_config';
 import {
+    canonicalMegaStellarKey,
+    MEGA_SYSTEM_ID,
     resolveMegaAnyStellarPosition,
     resolveMegaSystemOrbitPositions,
     resolveMegaSystemStellarRoles,
 } from './mega_system_layout';
+import {
+    applyMegaHubPlanetOverrides,
+    isMegaHubCustomPlanetId,
+    MEGA_HUB_CUSTOM_PLANET_IDS,
+} from './mega_system_hubs';
 import {
     addPlanetHangarTons,
     computeOutfitHangarDiscount,
@@ -1202,7 +1209,9 @@ export class CombatLedger {
         const { loadPlayerContribute } = await import('./player_contribute');
         const { activeCronIds } = await import('./cron_plugin');
 
-        const planet = await this.gameData.data.Planet.get(request.planet);
+        const isMegaMode = isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState);
+        const rawPlanet = await this.gameData.data.Planet.get(request.planet);
+        const planet = isMegaMode ? applyMegaHubPlanetOverrides(rawPlanet) : rawPlanet;
         const hull = await this.gameData.data.Ship.get(authority.balance.shipId);
         const shipItem = (request.action === 'ship' || request.action === 'grant') && request.item
             ? await this.gameData.data.Ship.get(request.item) : undefined;
@@ -1269,14 +1278,11 @@ export class CombatLedger {
             : undefined;
 
         const effectiveSystemId = authority.system ?? authority.state.currentSystem ?? sanitizedState.currentSystem;
-        const isMegaMode = isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState);
         const system = (request.action === 'open' || request.action === 'sell_hangar'
             || (request.action === 'close' && isMegaMode))
             ? await this.gameData.data.System.get(effectiveSystemId).catch(() => undefined)
             : undefined;
         const systemIds = resolveSystemIds(await this.gameData.ids, this.gameData.data.System);
-        const planetInSystem = request.action === 'open'
-            ? await isPlanetInSystem(planet.id, system, this.gameData.data.System, systemIds) : false;
 
         const isMegaPortAction = (request.action === 'open' || request.action === 'sell_hangar' || request.action === 'close')
             && isMegaMode
@@ -1290,10 +1296,13 @@ export class CombatLedger {
                 system.planets.map(async pid => {
                     const pd = sameResourceId(pid, planet.id)
                         ? planet
-                        : await this.gameData.data.Planet.get(pid).catch(() => undefined);
+                        : await this.gameData.data.Planet.get(pid)
+                            .then(raw => applyMegaHubPlanetOverrides(raw))
+                            .catch(() => undefined);
                     return {
                         id: pid,
                         flags: pd?.flags,
+                        flags2: pd?.flags2,
                         canLand: pd?.canLand,
                         inhabited: pd?.inhabited,
                         name: pd?.name,
@@ -1301,6 +1310,46 @@ export class CombatLedger {
                 }),
             );
             const filteredStellars = loadedStellars.filter(s => !isWormholeOrHypergateStellar(s));
+            const seenIds = new Set(filteredStellars.map(s => s.id));
+            const seenKeys = new Set<string>();
+            for (const s of filteredStellars) {
+                const k = canonicalMegaStellarKey(s.id, s.name);
+                if (k) {
+                    seenKeys.add(k);
+                }
+            }
+            if (sameResourceId(system.id, MEGA_SYSTEM_ID)) {
+                const customHubCandidates = [...MEGA_HUB_CUSTOM_PLANET_IDS, 'conquest:sol_mars'];
+                for (const customId of customHubCandidates) {
+                    if (seenIds.has(customId)) {
+                        continue;
+                    }
+                    const customPd = sameResourceId(customId, planet.id)
+                        ? planet
+                        : await this.gameData.data.Planet.get(customId)
+                            .then(raw => applyMegaHubPlanetOverrides(raw))
+                            .catch(() => undefined);
+                    if (!customPd) {
+                        continue;
+                    }
+                    const k = canonicalMegaStellarKey(customId, customPd.name);
+                    if (k && seenKeys.has(k)) {
+                        continue;
+                    }
+                    filteredStellars.push({
+                        id: customId,
+                        flags: customPd.flags,
+                        flags2: customPd.flags2,
+                        canLand: customPd.canLand,
+                        inhabited: customPd.inhabited,
+                        name: customPd.name,
+                    });
+                    seenIds.add(customId);
+                    if (k) {
+                        seenKeys.add(k);
+                    }
+                }
+            }
             megaActivePlanetIds = filteredStellars.map(s => s.id);
             megaResolvedOrbits = resolveMegaSystemOrbitPositions(filteredStellars);
             megaResolvedRoles = resolveMegaSystemStellarRoles(filteredStellars);
@@ -1311,6 +1360,14 @@ export class CombatLedger {
                 }
             }
         }
+        const planetInSystem = request.action === 'open'
+            ? (await isPlanetInSystem(planet.id, system, this.gameData.data.System, systemIds)
+                || Boolean(isMegaMode
+                    && system
+                    && sameResourceId(system.id, MEGA_SYSTEM_ID)
+                    && isMegaHubCustomPlanetId(planet.id)
+                    && megaActivePlanetIds?.some(pid => sameResourceId(pid, planet.id))))
+            : false;
 
         // No await is allowed below this point. Recheck after the FINAL catalog
         // read, including System.get: a close/recovery may have run meanwhile.
@@ -1386,7 +1443,10 @@ export class CombatLedger {
                     assert(inhabitedForArena, `${planet.name || planet.id} has no usable spaceport`);
                 }
                 if (authority.position && planet.position) {
-                    const megaOrbitPos = megaResolvedOrbits?.get(planet.id);
+                    const megaOrbitPos = megaResolvedOrbits?.get(planet.id)
+                        ?? (isMegaMode
+                            ? resolveMegaAnyStellarPosition(planet.id, megaResolvedOrbits, megaPlanetNames)
+                            : undefined);
                     const effectivePlanetPos = megaOrbitPos ?? planet.position;
                     const dx = Math.abs(authority.position[0] - effectivePlanetPos[0]);
                     const dy = Math.abs(authority.position[1] - effectivePlanetPos[1]);
@@ -1659,7 +1719,11 @@ export class CombatLedger {
                     ? computeOutfitHangarDiscount(outfit, authoritativeHangar, planet.id)
                     : undefined;
                 assert(outfit && (isAmmoOutfit || (request.action === 'buy' && Boolean(outfitDiscount))), 'Invalid combat transaction');
-                assert(hasSpaceportService(planet, 'outfitter') || (conquest && Boolean(planet.inhabited)), 'No outfitter');
+                assert(
+                    hasSpaceportService(planet, 'outfitter')
+                    || (!isMegaMode && conquest && Boolean(planet.inhabited) && planet.hasOutfitter !== false),
+                    'No outfitter',
+                );
                 const held = isAmmoOutfit ? (authority.balance.ammo[outfit.id] ?? 0) : (inventory.get(outfit.id) ?? 0);
                 if (request.action === 'buy') {
                     assert(isPurchaseAvailable(outfit, planet, sanitizedState, inventory, contribute)

@@ -1,6 +1,7 @@
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
 import { sameResourceId } from '../common/resource_id';
+import { computeMegaHubFlags, getMegaHubSpec } from './mega_system_hubs';
 
 /** Single star-centered system used for FFA Mega-System (`ffa_mega`). */
 export const MEGA_SYSTEM_ID = 'nova:130';
@@ -102,7 +103,7 @@ export const MEGA_SOL_ORBIT_POSITIONS: Readonly<Record<string, readonly [number,
 };
 
 export const MEGA_SOL_ASTRONOMY_NOTES: Readonly<Record<string, string>> = {
-    'conquest:sol_mercury': 'Inner Planet · 0.39 AU · Cratered silicate crust & iron core',
+    'conquest:sol_mercury': 'Inner Planet · 0.39 AU · Cratered silicate crust & platinum-group core',
     'conquest:sol_venus': 'Terrestrial · 0.72 AU · Sulfuric cloud bands & greenhouse heat',
     'conquest:sol_mars': 'Terrestrial · 1.52 AU · Valles Marineris & polar ice caps',
     'conquest:sol_jupiter': 'Gas Giant · 5.20 AU · Great Red Spot & metallic hydrogen',
@@ -222,7 +223,7 @@ export const MEGA_SOL_MOON_SPECS: Readonly<Record<string, MegaMoonSpec>> = {
     titan: {
         parentName: 'Saturn',
         parentIdHint: 'conquest:sol_saturn',
-        offset: [-265, -165],
+        offset: [-110, -490],
         note: 'Moon of Saturn · Dense nitrogen haze & liquid methane seas',
     },
     enceladus: {
@@ -258,7 +259,7 @@ export const MEGA_SOL_MOON_SPECS: Readonly<Record<string, MegaMoonSpec>> = {
     triton: {
         parentName: 'Neptune',
         parentIdHint: 'conquest:sol_neptune',
-        offset: [215, -145],
+        offset: [240, -420],
         note: 'Moon of Neptune · Retrograde captured Kuiper world with nitrogen geysers',
     },
     charon: {
@@ -705,6 +706,7 @@ export function resolveMegaSystemOrbitPositions(
 export interface MegaStellarRoleInput {
     readonly id: string;
     readonly flags?: number;
+    readonly flags2?: number;
     readonly canLand?: boolean;
     readonly inhabited?: boolean;
     readonly name?: string;
@@ -747,6 +749,20 @@ export function resolveMegaSystemStellarRoles(
 
     for (const id of sortedIds) {
         const raw = byId.get(id)!;
+        const hub = getMegaHubSpec(id);
+        if (hub) {
+            const hubFlags = computeMegaHubFlags(raw.flags, hub);
+            if (hub.isStation) {
+                hasInhabitedStation = true;
+            }
+            result.set(id, {
+                flags: hubFlags,
+                canLand: true,
+                inhabited: true,
+                isStation: hub.isStation,
+            });
+            continue;
+        }
         const baseFlags = typeof raw.flags === 'number' && Number.isFinite(raw.flags)
             ? raw.flags
             : ((raw.canLand !== false ? FLAG_CAN_LAND : 0) | (raw.inhabited === false ? FLAG_UNINHABITED : 0));
@@ -764,10 +780,13 @@ export function resolveMegaSystemStellarRoles(
         result.set(id, { flags: baseFlags, canLand, inhabited, isStation });
     }
 
-    // Reserve Earth (`nova:128`) at slot 0 as the inhabited starting home planet,
-    // and never promote custom Sol worlds, dwarf planets, or uninhabited/unlandable
-    // bodies (such as retail Jupiter `nova:159`) into inhabited stations.
-    const candidates = sortedIds.filter(id => id !== 'nova:128' && !isMegaCustomPlanetId(id));
+    // Reserve Earth (`nova:128`) and all declarative Sol Mega hubs from fallback
+    // reassignment, and never promote non-hub custom Sol worlds, dwarf planets,
+    // or uninhabited/unlandable bodies (such as retail Jupiter `nova:159`) into
+    // inhabited stations.
+    const candidates = sortedIds.filter(id =>
+        id !== 'nova:128' && !isMegaCustomPlanetId(id) && !getMegaHubSpec(id),
+    );
     const stationCandidates = candidates.filter(id => {
         const prev = result.get(id);
         return Boolean(prev && prev.inhabited && prev.canLand);

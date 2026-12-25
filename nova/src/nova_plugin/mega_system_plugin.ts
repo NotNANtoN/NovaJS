@@ -250,6 +250,7 @@ export const MegaSystemPlanetLayoutSystem = new System({
             const [entUuid, planet, , planetData] = row;
             if (isWormholeOrHypergateStellar({
                 flags: planet.flags ?? planetData?.flags,
+                flags2: planet.flags2 ?? planetData?.flags2,
                 inhabited: planet.inhabited ?? planetData?.inhabited,
                 name: planet.name ?? planetData?.name,
             })) {
@@ -291,14 +292,15 @@ export const MegaSystemPlanetLayoutSystem = new System({
         const stellarDescriptors = allSorted.map(([, planet, , planetData]) => ({
             id: planet.id,
             flags: planet.flags ?? planetData?.flags,
+            flags2: planet.flags2 ?? planetData?.flags2,
             canLand: planet.canLand ?? planetData?.canLand,
             inhabited: planet.inhabited ?? planetData?.inhabited,
             name: planet.name || planetData?.name,
         }));
         const roles = resolveMegaSystemStellarRoles(stellarDescriptors);
         const orbitPositions = resolveMegaSystemOrbitPositions(stellarDescriptors);
-        for (let i = 0; i < sortedRegular.length; i++) {
-            const [, planet, movement, planetData] = sortedRegular[i]!;
+        for (let i = 0; i < allSorted.length; i++) {
+            const [, planet, movement, planetData] = allSorted[i]!;
             const resolvedPos = orbitPositions.get(planet.id);
             if (!resolvedPos) continue;
             const [ox, oy] = resolvedPos;
@@ -315,23 +317,11 @@ export const MegaSystemPlanetLayoutSystem = new System({
                     planetData.flags = role.flags;
                     planetData.canLand = role.canLand;
                     planetData.inhabited = role.inhabited;
+                    planetData.hasCommodityExchange = (role.flags & 0x0002) !== 0;
+                    planetData.hasOutfitter = (role.flags & 0x0004) !== 0;
+                    planetData.hasShipyard = (role.flags & 0x0008) !== 0;
+                    planetData.hasBar = (role.flags & 0x0040) !== 0;
                 }
-            }
-        }
-        for (let i = 0; i < sortedDwarfs.length; i++) {
-            const [, planet, movement, planetData] = sortedDwarfs[i]!;
-            const customPos = orbitPositions.get(planet.id);
-            if (!customPos) continue;
-            const [ox, oy] = customPos;
-            movement.position = new Position(ox, oy);
-            planet.flags = 0x0020;
-            planet.canLand = false;
-            planet.inhabited = false;
-            if (planetData) {
-                planetData.position = [ox, oy];
-                planetData.flags = 0x0020;
-                planetData.canLand = false;
-                planetData.inhabited = false;
             }
         }
     },

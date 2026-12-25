@@ -5,6 +5,7 @@ import { fnv1aPercent } from "../common/hash";
 import { numericResourceId } from "../common/resource_id";
 import { evaluateTestExpression } from "./ncb";
 import { ncbTestContext } from "./ncb_runtime";
+import { getMegaHubSpec, MEGA_OUTPOST_UTILITY_OUTFITS } from "./mega_system_hubs";
 import type { PlayerState } from "./player_state";
 import { meetsRequire } from "./contribute";
 
@@ -245,15 +246,17 @@ export type UpgradeSubcategory =
 
 const MISSILE_OUTFIT_NUMS = new Set<number>([
     134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146,
-    147, 148, 175, 176, 254, 255, 298, 299, 328, 329, 330, 345, 346,
+    151, 152, 155, 156, 175, 176, 254, 255, 276, 277, 329, 330, 345, 346,
+    435, 436,
 ]);
 
 const TURRET_OR_HEAVY_OUTFIT_NUMS = new Set<number>([
-    131, 132, 133, 150, 171, 172, 173, 174, 215, 216,
+    131, 132, 133, 150, 171, 172, 173, 174, 215, 216, 220, 328,
 ]);
 
 const FIGHTER_BAY_OUTFIT_NUMS = new Set<number>([
     157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168,
+    218, 219, 284, 285, 298, 299,
 ]);
 
 const MINING_WEAPON_OUTFIT_NUMS = new Set<number>([270]);
@@ -437,39 +440,100 @@ function isConquestPurchaseAvailable(
     item: PurchaseData,
     planet: PlanetData,
     outfits?: ReadonlyMap<string, unknown>,
-    allFactions = false,
+    gameMode: 'conquest' | 'ffa' | 'ffa_mega' = 'conquest',
 ): boolean {
     const id = item.id ?? '';
-    const onAurora = !allFactions && isAuroraPlanet(planet);
-    if (id.startsWith('conquest:vellos_')) return !onAurora;
-    if (id === 'conquest:deep_space_scanner') return allFactions;
-    if (id.startsWith('conquest:')) return true;
-    if (id.startsWith('debug:') || (item.displayWeight !== undefined && item.displayWeight <= 0)) {
+    if (id.startsWith('debug:')) {
         return false;
     }
 
     const isShip = 'cost' in item || item.buyRandom !== undefined;
     const bareNum = numericResourceId(id);
+
+    if (gameMode === 'ffa_mega') {
+        const hub = getMegaHubSpec(planet.id);
+        if (hub) {
+            if (id.startsWith('conquest:vellos_')) {
+                return hub.hasOutfitter && hub.allowsVellos;
+            }
+            if (id.startsWith('conquest:')) {
+                return hub.hasOutfitter;
+            }
+            if (isShip) {
+                if (!hub.hasShipyard) {
+                    return false;
+                }
+                if (!Number.isFinite(bareNum)) {
+                    return item.displayWeight === undefined || item.displayWeight > 0;
+                }
+                const requiredLicenses = VELLOS_ATTUNEMENT_TIERS[bareNum];
+                if (requiredLicenses) {
+                    return hub.allowsVellos && requiredLicenses.some(lic => hasInstalledOutfit(outfits, lic));
+                }
+                // Check explicit Hub ship allowlist BEFORE displayWeight <= 0 so retail
+                // ships with DispWeight 0 (Thunderhead 157, Cambrian 160, Zephyr 256,
+                // Wild Geese Lightning 191) are cleanly purchasable.
+                return hub.shipNums.has(bareNum);
+            }
+            if (!hub.hasOutfitter || (item.price ?? 0) <= 0) {
+                return false;
+            }
+            if (!Number.isFinite(bareNum)) {
+                return (item.displayWeight === undefined || item.displayWeight > 0)
+                    && item.techLevel >= 0 && item.techLevel <= 15;
+            }
+            if (hub.outpostUtilityOnly) {
+                return MEGA_OUTPOST_UTILITY_OUTFITS.has(bareNum) || hub.outfitNums.has(bareNum);
+            }
+            // Check explicit Hub outfit allowlist BEFORE displayWeight <= 0 so Sigma
+            // Tune-ups (333-335, 340) and faction-special items are cleanly purchasable.
+            return CONQUEST_SHARED_OUTFITS.has(bareNum) || hub.outfitNums.has(bareNum);
+        }
+        // Fallback for synthetic non-hub test planets in ffa_mega
+        if (id.startsWith('conquest:vellos_')) return true;
+        if (id.startsWith('conquest:')) return true;
+        if (isShip) {
+            if (!Number.isFinite(bareNum)) {
+                return item.displayWeight === undefined || item.displayWeight > 0;
+            }
+            const requiredLicenses = VELLOS_ATTUNEMENT_TIERS[bareNum];
+            if (requiredLicenses) {
+                return requiredLicenses.some(lic => hasInstalledOutfit(outfits, lic));
+            }
+            return CONQUEST_SOL_SHIPS.has(bareNum) || CONQUEST_AURORA_SHIPS.has(bareNum);
+        }
+        if ((item.price ?? 0) <= 0) return false;
+        if (!Number.isFinite(bareNum)) {
+            return (item.displayWeight === undefined || item.displayWeight > 0)
+                && item.techLevel >= 0 && item.techLevel <= 15;
+        }
+        return CONQUEST_SHARED_OUTFITS.has(bareNum)
+            || CONQUEST_SOL_EXCLUSIVE_OUTFITS.has(bareNum)
+            || CONQUEST_AURORA_EXCLUSIVE_OUTFITS.has(bareNum);
+    }
+
+    // Team Conquest ('conquest') and 3-System FFA Corridor ('ffa')
+    const onAurora = isAuroraPlanet(planet);
+    if (id.startsWith('conquest:vellos_')) return !onAurora;
+    if (id === 'conquest:deep_space_scanner') return false;
+    if (id.startsWith('conquest:')) return true;
+
     if (isShip) {
-        if (!Number.isFinite(bareNum)) return true;
+        if (!Number.isFinite(bareNum)) {
+            return item.displayWeight === undefined || item.displayWeight > 0;
+        }
         const requiredLicenses = VELLOS_ATTUNEMENT_TIERS[bareNum];
         if (requiredLicenses) {
             return !onAurora && requiredLicenses.some(lic => hasInstalledOutfit(outfits, lic));
         }
-        if (allFactions) {
-            return CONQUEST_SOL_SHIPS.has(bareNum) || CONQUEST_AURORA_SHIPS.has(bareNum);
-        }
+        // Explicit Arena ship allowlist checked before displayWeight <= 0 (unlocks Thunderhead 157)
         return (onAurora ? CONQUEST_AURORA_SHIPS : CONQUEST_SOL_SHIPS).has(bareNum);
     }
 
     if ((item.price ?? 0) <= 0) return false;
     if (!Number.isFinite(bareNum)) {
-        return item.techLevel >= 0 && item.techLevel <= 15;
-    }
-    if (allFactions) {
-        return CONQUEST_SHARED_OUTFITS.has(bareNum)
-            || CONQUEST_SOL_EXCLUSIVE_OUTFITS.has(bareNum)
-            || CONQUEST_AURORA_EXCLUSIVE_OUTFITS.has(bareNum);
+        return (item.displayWeight === undefined || item.displayWeight > 0)
+            && item.techLevel >= 0 && item.techLevel <= 15;
     }
     return CONQUEST_SHARED_OUTFITS.has(bareNum)
         || (onAurora ? CONQUEST_AURORA_EXCLUSIVE_OUTFITS : CONQUEST_SOL_EXCLUSIVE_OUTFITS).has(bareNum);
@@ -493,6 +557,7 @@ export interface AuthoritativePlanetMetadata {
     id: string;
     name?: string;
     flags?: number;
+    flags2?: number;
     techLevel?: number;
     specialTech?: number[];
     canLand?: boolean;
@@ -537,6 +602,7 @@ export function resolveSpaceportPlanetData(
         ...local,
         name: authoritative.name ?? local.name,
         flags,
+        ...(authoritative.flags2 !== undefined ? { flags2: authoritative.flags2 } : {}),
         techLevel: authoritative.techLevel ?? local.techLevel ?? -1,
         specialTech: [
             ...(authoritative.specialTech ?? local.specialTech ?? []),
@@ -582,7 +648,7 @@ function evaluatePurchaseAvailability(
         ? playerStateOrMissionBits
         : undefined;
     if (state?.gameMode === 'conquest' || state?.gameMode === 'ffa' || state?.gameMode === 'ffa_mega') {
-        return isConquestPurchaseAvailable(item, planet, outfits, state.gameMode === 'ffa_mega');
+        return isConquestPurchaseAvailable(item, planet, outfits, state.gameMode);
     }
     if ((item.id ?? '').startsWith('conquest:')
         || (item.displayWeight !== undefined && item.displayWeight <= 0)

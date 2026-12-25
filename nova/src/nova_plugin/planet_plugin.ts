@@ -56,6 +56,8 @@ import { DestructionStartedComponent } from './destruction_state';
 import { ControlAction } from './controls';
 import { SystemIdResource } from './system_id_resource';
 import { PlayerStateComponent } from './player_state';
+import { applyMegaHubPlanetOverrides } from './mega_system_hubs';
+import { isFfaMegaRealmMode, RealmModeResource } from './realm';
 import { isStellarTargetable, targetableStellars } from './stellar_visibility';
 import { WeaponsStateComponent } from './weapons_state';
 
@@ -86,6 +88,7 @@ export const PlanetType = t.intersection([
     t.partial({
         name: t.string,
         flags: t.number,
+        flags2: t.number,
         techLevel: t.number,
         specialTech: t.array(t.number),
         canLand: t.boolean,
@@ -105,13 +108,25 @@ export const PlanetDataComponent = new Component<PlanetData>('PlanetData');
 export const PlanetDataProvider = ProvideAsync({
     name: "PlanetDataProvider",
     provided: PlanetDataComponent,
-    args: [GameDataResource, PlanetComponent] as const,
-    factory: async (gameData, planet) => {
+    args: [GameDataResource, PlanetComponent, Optional(RealmModeResource)] as const,
+    factory: async (gameData, planet, realmMode) => {
         const data = await gameData.data.Planet.get(planet.id);
         // Stellar destruction explosions are placed synchronously; warm them.
         await Promise.all([data.explosion, data.secondaryExplosion]
             .filter((id): id is string => Boolean(id))
             .map(id => gameData.data.Explosion.get(id).catch(() => undefined)));
+        if (isFfaMegaRealmMode(realmMode)) {
+            const ids = await gameData.ids?.catch?.(() => undefined);
+            const availablePictIds = ids?.PictImage ? new Set(ids.PictImage) : undefined;
+            const availableSpriteIds = ids?.SpriteSheet ? new Set(ids.SpriteSheet) : undefined;
+            const overridden = applyMegaHubPlanetOverrides(data, {
+                availablePictIds,
+                availableSpriteIds,
+            });
+            // Always return a distinct object in ffa_mega so MegaSystemPlanetLayoutSystem
+            // never mutates the shared GameData planet cache used by Story/Conquest realms.
+            return overridden === data ? { ...data } : overridden;
+        }
         return data;
     }
 });

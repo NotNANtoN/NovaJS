@@ -47,12 +47,15 @@ describe('Sol Economy — Planet Roles, Live Supply & Demand & Comets', () => {
         expect(isPlanetHarvestable({ flags: 0x0011, inhabited: true, name: 'Titan Station' })).toBeFalse();
         expect(isPlanetHarvestable({ flags: 0x0021, inhabited: false, name: 'Europa' })).toBeTrue();
 
-        // Wormholes (0x0800) and Hypergates (0x0400) are detected and never harvestable
-        expect(isWormholeOrHypergateStellar({ flags: 0x0800, name: 'Sol Wormhole' })).toBeTrue();
-        expect(isWormholeOrHypergateStellar({ flags: 0x0400, name: 'Hypergate' })).toBeTrue();
+        // Wormholes (flags2 0x2000) and Hypergates (flags2 0x1000) are detected and never harvestable,
+        // whereas spöb.flags bit 0x0400 (Equipment: High Price, e.g. retail Europa 0x00022403) is NOT a hypergate!
+        expect(isWormholeOrHypergateStellar({ flags2: 0x2200, name: 'Sol Wormhole' })).toBeTrue();
+        expect(isWormholeOrHypergateStellar({ flags2: 0x1000, name: 'Hypergate' })).toBeTrue();
+        expect(isWormholeOrHypergateStellar({ flags2: 0x2000, name: 'Spatial Rift' })).toBeTrue();
         expect(isWormholeOrHypergateStellar({ name: 'Wormhole Alpha' })).toBeTrue();
+        expect(isWormholeOrHypergateStellar({ flags: 0x00022403, flags2: 0, name: 'Europa' })).toBeFalse();
         expect(isWormholeOrHypergateStellar({ flags: 0x0020, inhabited: false, name: 'Pluto' })).toBeFalse();
-        expect(isPlanetHarvestable({ flags: 0x0800, inhabited: false, name: 'Sol Wormhole' })).toBeFalse();
+        expect(isPlanetHarvestable({ flags2: 0x2200, inhabited: false, name: 'Sol Wormhole' })).toBeFalse();
     });
 
     it('saturates local port demand, boosts competing ports, decays back toward 1.0, and omits neutral entries', () => {
@@ -159,7 +162,8 @@ describe('Sol Economy — Planet Roles, Live Supply & Demand & Comets', () => {
             expect(radius).toBeGreaterThan(2_000);
             expect(radius).toBeLessThan(MEGA_SAFE_RADIUS);
 
-            expect(roles.get(dwarfId)?.inhabited).toBeFalse();
+            const expectInhabitedHub = dwarfId === 'conquest:dwarf_ceres';
+            expect(roles.get(dwarfId)?.inhabited).toBe(expectInhabitedHub);
             expect(roles.get(dwarfId)?.isStation).toBeFalse();
             expect(planetaryHarvestYieldForPlanet(dwarfId, 'nova:130', planet.name, false).basePrice)
                 .toBeGreaterThan(1_500);
@@ -211,7 +215,8 @@ describe('Sol Economy — Planet Roles, Live Supply & Demand & Comets', () => {
             expect(radius).toBeGreaterThan(600);
             expect(radius).toBeLessThan(MEGA_SAFE_RADIUS);
 
-            expect(roles.get(solId)?.inhabited).toBeFalse();
+            const expectInhabitedHub = solId === 'conquest:sol_venus' || solId === 'conquest:sol_mars';
+            expect(roles.get(solId)?.inhabited).toBe(expectInhabitedHub);
             expect(roles.get(solId)?.isStation).toBeFalse();
             expect(megaCustomPlanetSubtitle(solId)).toBeDefined();
             expect(planetaryHarvestYieldForPlanet(solId, 'nova:130', planet.name, false).basePrice)
@@ -276,7 +281,8 @@ describe('Sol Economy — Planet Roles, Live Supply & Demand & Comets', () => {
             expect(r).toBeGreaterThan(400);
             expect(r).toBeLessThan(MEGA_SAFE_RADIUS);
 
-            expect(roles.get(moonId)?.inhabited).toBeFalse();
+            const expectInhabitedHub = moonId === 'conquest:moon_titan' || moonId === 'conquest:moon_triton';
+            expect(roles.get(moonId)?.inhabited).toBe(expectInhabitedHub);
             expect(roles.get(moonId)?.isStation).toBeFalse();
             expect(megaCustomPlanetSubtitle(moonId)).toContain('Moon of ');
             expect(planetaryHarvestYieldForPlanet(moonId, 'nova:130', planet.name, false).basePrice)

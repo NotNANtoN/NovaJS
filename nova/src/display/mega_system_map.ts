@@ -30,6 +30,7 @@ import { EcsControlEvent } from '../nova_plugin/controls_plugin';
 import { DisabledComponent, PlayerDeathComponent } from '../nova_plugin/death_plugin';
 import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
 import { HiredEscortComponent } from '../nova_plugin/escort_plugin';
+import { getMegaHubSpec } from '../nova_plugin/mega_system_hubs';
 import {
     ALIEN_GUARDIAN_GOVT,
     getMegaMoonSpecForStellar,
@@ -142,7 +143,11 @@ export function buildPlanetInspectorSummary(params: {
                 ? 'Mars'
                 : hubKey === 'jupiter'
                     ? 'Europa'
-                    : undefined;
+                    : hubKey === 'saturn'
+                        ? 'Titan'
+                        : hubKey === 'neptune'
+                            ? 'Triton'
+                            : undefined;
         lines.push({
             text: localHubPort
                 ? `No market — export past ${localHubPort} for full value (-90% local)`
@@ -161,12 +166,21 @@ export function buildPlanetInspectorSummary(params: {
         };
     }
 
-    const roleLabel = role === 'trade_station'
-        ? `TRADE STATION • +${MEGA_STATION_BONUS_PERCENT}% SALE BONUS`
-        : moonSpec
-            ? `MOON OF ${moonSpec.parentName.toUpperCase()} • INHABITED PORT`
-            : 'INHABITED PORT • MARKET ONLY';
-    const roleColor = 0xd4d4d8;
+    const hubSpec = planet.isInhabited ? getMegaHubSpec(planet.planetId) : undefined;
+    const roleLabel = hubSpec
+        ? (role === 'trade_station'
+            ? `${hubSpec.mapBadge} • TRADE STATION (+${MEGA_STATION_BONUS_PERCENT}%)`
+            : !hubSpec.hasShipyard
+                ? `${hubSpec.mapBadge} • OUTPOST (NO SHIPYARD)`
+                : !hubSpec.isMajorHub
+                    ? `${hubSpec.mapBadge} • LIGHT SHIPYARD`
+                    : `${hubSpec.mapBadge} • MAJOR HUB`)
+        : (role === 'trade_station'
+            ? `TRADE STATION • +${MEGA_STATION_BONUS_PERCENT}% SALE BONUS`
+            : moonSpec
+                ? `MOON OF ${moonSpec.parentName.toUpperCase()} • INHABITED PORT`
+                : 'INHABITED PORT • MARKET ONLY');
+    const roleColor = hubSpec ? 0xe8df7a : 0xd4d4d8;
     const lines: Array<{ text: string; color: number }> = [];
     if (moonSpec) {
         lines.push({ text: moonSpec.note, color: 0xb8b8b8 });
@@ -1043,7 +1057,7 @@ export class MegaSystemMap {
                 marketPorts,
                 playerHangar,
             });
-            const cardW = Math.min(250, Math.max(200, Math.floor(layout.width * 0.36)));
+            const cardW = Math.min(276, Math.max(220, Math.floor(layout.width * 0.39)));
             const cardH = 54 + summary.lines.length * 14;
             const cardX = layout.x + 14;
             const cardY = layout.y + HEADER_HEIGHT + 12;

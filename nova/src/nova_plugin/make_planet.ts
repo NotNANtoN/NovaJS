@@ -18,6 +18,7 @@ export function makePlanet(planetData: PlanetData): Entity {
         id: planetData.id,
         name: planetData.name,
         flags: planetData.flags,
+        ...(planetData.flags2 !== undefined ? { flags2: planetData.flags2 } : {}),
         techLevel: planetData.techLevel,
         specialTech: [...(planetData.specialTech ?? [])],
         canLand: planetData.canLand,

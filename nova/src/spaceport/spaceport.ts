@@ -55,6 +55,7 @@ import {
 } from '../nova_plugin/fire_sync';
 import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
 import { isArenaMode, isConquestMode, isFfaMegaMode, isFfaMode } from '../nova_plugin/conquest_config';
+import { applyMegaHubPlanetOverrides, getMegaHubSpec } from '../nova_plugin/mega_system_hubs';
 import {
     conquestStationBonusPercent,
     ConquestAutoSellReport,
@@ -174,6 +175,12 @@ export function isSpaceportServiceAvailable(
         if (!isArenaMode(playerState)) {
             return false;
         }
+        if (data.hasOutfitter === false) {
+            return false;
+        }
+        if (isFfaMegaMode(playerState)) {
+            return hasSpaceportService(data, SERVICE_FLAG[service]);
+        }
         return hasSpaceportService(data, SERVICE_FLAG[service])
             || Boolean(data.inhabited);
     }
@@ -278,7 +285,8 @@ export class Spaceport extends Menu<Entity> {
     constructor(
         gameData: GameData,
         private readonly authoritativePlanet: PlanetType,
-        controlEvents: Observable<ControlEvent>) {
+        controlEvents: Observable<ControlEvent>,
+        private readonly isMegaSystem = false) {
         super(gameData, "nova:8500", controlEvents);
         this.id = authoritativePlanet.id;
         this.container.label = 'Spaceport';
@@ -342,8 +350,9 @@ export class Spaceport extends Menu<Entity> {
             const playerState = this.input.components.get(PlayerStateComponent);
             const arena = isArenaMode(playerState);
             const hasAccess = this.data
+                && this.data.hasOutfitter !== false
                 && (hasSpaceportService(this.data, "outfitter")
-                    || (arena && Boolean(this.data.inhabited)));
+                    || (!isFfaMegaMode(playerState) && arena && Boolean(this.data.inhabited)));
             if (!hasAccess) {
                 return;
             }
@@ -873,8 +882,17 @@ export class Spaceport extends Menu<Entity> {
             this.shipInfo.buildPromise,
             this.landingNoticeDialog.buildPromise,
         ]);
-        const localData = await this.gameData.data.Planet.get(this.id);
+        const rawLocalData = await this.gameData.data.Planet.get(this.id);
         if (this.destroyed || this.container.destroyed) return;
+        let localData = rawLocalData;
+        if (this.isMegaSystem) {
+            const ids = await this.gameData.ids?.catch?.(() => undefined);
+            if (this.destroyed || this.container.destroyed) return;
+            localData = applyMegaHubPlanetOverrides(rawLocalData, {
+                availablePictIds: ids?.PictImage ? new Set(ids.PictImage) : undefined,
+                availableSpriteIds: ids?.SpriteSheet ? new Set(ids.SpriteSheet) : undefined,
+            });
+        }
         const data = resolveSpaceportPlanetData(
             localData, this.authoritativePlanet);
         this.data = data;
@@ -893,9 +911,28 @@ export class Spaceport extends Menu<Entity> {
         title.position.y = 39;
         this.container.addChild(title);
 
+        const megaHub = this.isMegaSystem ? getMegaHubSpec(data.id) : undefined;
+        if (megaHub) {
+            const subtitle = new PIXI.Text({
+                text: megaHub.subtitle,
+                style: {
+                    fontFamily: "Geneva",
+                    fontSize: 9.5,
+                    fontWeight: "bold",
+                    fill: 0xe8df7a,
+                    align: "left",
+                    wordWrap: true,
+                    wordWrapWidth: 301,
+                },
+            });
+            subtitle.position.x = -149;
+            subtitle.position.y = 66;
+            this.container.addChild(subtitle);
+        }
+
         const desc = new PIXI.Text({ text: data.landingDesc, style: this.font.desc });
         desc.position.x = -149;
-        desc.position.y = 70;
+        desc.position.y = megaHub ? 82 : 70;
         this.container.addChild(desc);
 
         let spaceportLandscape: PIXI.Container | PIXI.Sprite;

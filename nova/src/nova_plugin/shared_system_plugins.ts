@@ -63,6 +63,7 @@ import { WeaponPlugin } from "./weapon_plugin";
 
 import { Optional } from "nova_ecs/optional";
 import { isWormholeOrHypergateStellar } from "./conquest_cargo";
+import { applyMegaHubPlanetOverrides } from "./mega_system_hubs";
 import {
     canonicalMegaStellarKey,
     MEGA_DWARF_PLANET_IDS,
@@ -85,13 +86,23 @@ export const MakePlanetsSystem = new AsyncSystem({
         }
         const isMega = isFfaMegaRealmMode(realmMode);
         const systemData = await gameData.data.System.get(systemId);
+        const ids = isMega ? await gameData.ids?.catch?.(() => undefined) : undefined;
+        const megaOverrideOpts = isMega
+            ? {
+                availablePictIds: ids?.PictImage ? new Set(ids.PictImage) : undefined,
+                availableSpriteIds: ids?.SpriteSheet ? new Set(ids.SpriteSheet) : undefined,
+            }
+            : undefined;
         const spawnedIds = new Set<string>();
         const spawnedKeys = new Set<string>();
         for (const planetId of systemData.planets) {
-            const planetData = await gameData.data.Planet.get(planetId);
-            if (isMega && isWormholeOrHypergateStellar(planetData)) {
+            const rawPlanetData = await gameData.data.Planet.get(planetId);
+            if (isMega && isWormholeOrHypergateStellar(rawPlanetData)) {
                 continue;
             }
+            const planetData = isMega
+                ? applyMegaHubPlanetOverrides(rawPlanetData, megaOverrideOpts)
+                : rawPlanetData;
             const planet = makePlanet(planetData);
             planet.components.set(MultiplayerData, { owner: 'server' });
             entities.set(`planet ${planetId}`, planet);
@@ -107,12 +118,13 @@ export const MakePlanetsSystem = new AsyncSystem({
                     continue;
                 }
                 try {
-                    const customData = await gameData.data.Planet.get(customId);
-                    const canonicalKey = canonicalMegaStellarKey(customId, customData.name);
+                    const rawCustomData = await gameData.data.Planet.get(customId);
+                    const canonicalKey = canonicalMegaStellarKey(customId, rawCustomData.name);
                     if (canonicalKey && spawnedKeys.has(canonicalKey)) {
                         // Retail Sol already includes this planet or moon alias (e.g. Mars, Europa, Moon/Luna) — avoid duplicates!
                         continue;
                     }
+                    const customData = applyMegaHubPlanetOverrides(rawCustomData, megaOverrideOpts);
                     const customPlanet = makePlanet(customData);
                     customPlanet.components.set(MultiplayerData, { owner: 'server' });
                     entities.set(`planet ${customId}`, customPlanet);

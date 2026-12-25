@@ -773,35 +773,72 @@ export const CONQUEST_BOT_OUTFIT_IDS = [
 ] as const;
 
 const SHIP_COMBAT_TIER_BY_ID: Readonly<Record<string, number>> = {
+    // Civilian / Guild / Utility
     'nova:128': 0, // Shuttle
     'nova:129': 1, // Heavy Shuttle
     'nova:136': 1, // Terrapin
-    'nova:187': 1, // Fed Scout Ship
-    'nova:155': 1, // Firebird
-    'nova:157': 1, // Thunderhead
-    'nova:144': 2, // Fed Viper
-    'nova:167': 2, // Viper
-    'nova:145': 2, // Fed Anaconda
-    'nova:156': 2, // Phoenix
-    'nova:138': 2, // Argosy
     'nova:132': 2, // Pegasus
+    'nova:134': 2, // Star Liner
+    'nova:379': 2, // Asteroid Miner
     'nova:133': 3, // Starbridge
     'nova:135': 3, // Lightning
     'nova:165': 3, // Mod Starbridge
-    'nova:139': 3, // Enterprise
     'nova:131': 3, // Leviathan
     'nova:137': 4, // Valkyrie
+    // Federation Military
+    'nova:187': 1, // Fed Scout Ship
+    'nova:144': 2, // Fed Viper
+    'nova:167': 2, // Viper
+    'nova:145': 2, // Fed Anaconda
     'nova:142': 4, // Fed Patrol Boat
     'nova:172': 4, // RAGE Gunboat
-    'nova:152': 4, // Abomination
-    'nova:175': 5, // Vell-os Javelin
     'nova:140': 5, // IDA Frigate
-    'nova:154': 5, // Aurora Cruiser
-    'nova:174': 6, // Vell-os Arrow
     'nova:141': 6, // Fed Destroyer
     'nova:143': 7, // Fed Carrier
-    'nova:153': 7, // Aurora Carrier
+    // Vell-os Psychic
+    'nova:175': 5, // Vell-os Javelin
+    'nova:174': 6, // Vell-os Arrow
     'nova:173': 7, // Vell-os Dart
+    // Auroran Empire
+    'nova:155': 1, // Firebird
+    'nova:157': 1, // Thunderhead
+    'nova:156': 2, // Phoenix
+    'nova:138': 2, // Argosy
+    'nova:139': 3, // Enterprise
+    'nova:152': 4, // Abomination
+    'nova:154': 5, // Aurora Cruiser
+    'nova:153': 7, // Aurora Carrier
+    'nova:380': 8, // Auroran Thunderforge
+    // Polaris
+    'nova:182': 2, // Polaris Sprite
+    'nova:161': 3, // Polaris Manta
+    'nova:256': 4, // Polaris Zephyr
+    'nova:163': 5, // Polaris Striker
+    'nova:158': 5, // Polaris Arachnid
+    'nova:160': 6, // Polaris Cambrian
+    'nova:159': 6, // Polaris Dragon
+    'nova:162': 7, // Polaris Scarab
+    'nova:164': 8, // Polaris Raven
+    // Pirate / Outlaw
+    'nova:166': 2, // Pirate Viper
+    'nova:275': 2, // Pirate Thunderhead
+    'nova:150': 3, // Pirate Argosy
+    'nova:148': 4, // Pirate Starbridge
+    'nova:151': 4, // Pirate Enterprise
+    'nova:149': 5, // Pirate Valkyrie
+    'nova:146': 6, // Manticore
+    'nova:147': 7, // Pirate Carrier
+    'nova:378': 7, // Kestrel
+    // Rebel & Wild Geese
+    'nova:177': 2, // Rebel Viper
+    'nova:276': 2, // Rebel Thunderhead
+    'nova:191': 3, // Wild Geese Lightning
+    'nova:274': 3, // Rebel Lightning
+    'nova:178': 4, // Rebel Starbridge
+    'nova:179': 5, // Rebel Valkyrie
+    'nova:412': 5, // Rebel IDA Frigate
+    'nova:181': 6, // Rebel Destroyer
+    'nova:180': 7, // Rebel Dragon
 };
 
 /**

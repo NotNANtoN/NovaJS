@@ -53,6 +53,7 @@ import {
     MissionRuntimeResource,
 } from '../nova_plugin/mission_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
+import { isFfaMegaRealmMode, RealmModeResource } from '../nova_plugin/realm';
 import { PlayerStoreResource } from '../nova_plugin/player_state';
 import {
     advanceGameDate,
@@ -98,13 +99,14 @@ const SpaceportProvider = new System({
         ControlsSubject,
         Stage,
         Optional(TrackedSpaceportsResource),
+        Optional(RealmModeResource),
     ] as const,
-    step(entity, planet, existing, gameData, controls, stage, tracked) {
+    step(entity, planet, existing, gameData, controls, stage, tracked, realmMode) {
         if (existing || planet.canLand === false) {
             return;
         }
         const spaceport = new Spaceport(
-            gameData as GameData, planet, controls);
+            gameData as GameData, planet, controls, isFfaMegaRealmMode(realmMode));
         spaceport.container.zIndex = STAGE_Z.MODALS;
         stage.addChild(spaceport.container);
         tracked?.add(spaceport);

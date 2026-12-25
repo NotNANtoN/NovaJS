@@ -91,12 +91,16 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
         expect(Math.hypot(pState.lastLandedPosition![0], pState.lastLandedPosition![1]))
             .toBeGreaterThanOrEqual(1_400);
 
-        // Combined multi-faction Arena availability: Auroran warships purchasable right in Sol!
+        // Sol Faction Hub specialization: Mars sells Auroran warships (incl. Thunderhead 157),
+        // while Earth sells Federation warships (incl. Fed Scout Ship 187)!
         const earthPlanet = { ...getDefaultPlanetData(), id: CONQUEST_SOL_PLANET, techLevel: 100 };
-        const auroranCarrier = { ...getDefaultShipData(), id: 'nova:157', techLevel: 100 };
-        const fedCarrier = { ...getDefaultShipData(), id: 'nova:187', techLevel: 100 };
-        expect(isPurchaseAvailable(auroranCarrier, earthPlanet, pState)).toBeTrue();
-        expect(isPurchaseAvailable(fedCarrier, earthPlanet, pState)).toBeTrue();
+        const marsPlanet = { ...getDefaultPlanetData(), id: 'nova:158', techLevel: 100 };
+        const auroranThunderhead = { ...getDefaultShipData(), id: 'nova:157', techLevel: 100, displayWeight: 0 };
+        const fedScout = { ...getDefaultShipData(), id: 'nova:187', techLevel: 100 };
+        expect(isPurchaseAvailable(auroranThunderhead, marsPlanet, pState)).toBeTrue();
+        expect(isPurchaseAvailable(auroranThunderhead, earthPlanet, pState)).toBeFalse();
+        expect(isPurchaseAvailable(fedScout, earthPlanet, pState)).toBeTrue();
+        expect(isPurchaseAvailable(fedScout, marsPlanet, pState)).toBeFalse();
     });
 
     it('repositions all planets and moons onto star-centered orbital slots matching resolveMegaSystemOrbitPositions', async () => {
