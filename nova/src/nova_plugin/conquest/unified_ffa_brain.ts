@@ -1655,7 +1655,8 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         if (pl.canLand && pl.inhabited) {
             if (d < nearestInhabitedDist) nearestInhabitedDist = d;
             const mult = p.marketMultiplierForPlanet ? p.marketMultiplierForPlanet(pl.id, topCommodity) : 1;
-            const mktScore = mult * 2_000 - d * 0.55 - dangerRatio * 750;
+            const localOversupplyPen = (p.carriedTons > 0 && mult < 0.35) ? 5_000 : 0;
+            const mktScore = mult * 4_500 - d * 0.40 - dangerRatio * 750 - localOversupplyPen;
             if (mktScore > bestMktScore) {
                 bestMktScore = mktScore;
                 bestMkt = pl;
@@ -1850,15 +1851,18 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         out[62] = p.botEntity.components.get(CloakStateComponent)?.cloaked ? 1 : 0;
         out[63] = (p.botState.ownedOutfits?.['nova:188'] ?? 0) > 0 ? 1 : 0;
         out[64] = hasFighterBay;
-        out[65] = bestHarvVeinHealth;
-        if (bestHubShipyard) {
-            const hdx = wrappedDelta(posX, bestHubShipyard.position.x);
-            const hdy = wrappedDelta(posY, bestHubShipyard.position.y);
+        if (bestHarv) {
+            const hdx = wrappedDelta(posX, bestHarv.position.x);
+            const hdy = wrappedDelta(posY, bestHarv.position.y);
             const hd = Math.hypot(hdx, hdy);
             const invH = hd > 1 ? 1 / hd : 0;
+            const harvMaxR = planetaryHarvestMaxRange(bestHarv.radius);
+            out[65] = (hd <= harvMaxR && p.carriedTons < p.cargoCap && bestHarvVeinHealth > 0.05) ? 1 : 0;
             out[66] = (hdx * cosT + hdy * sinT) * invH;
             out[67] = (hdx * sinT - hdy * cosT) * invH;
         }
+        void bestHubShipyard;
+        void bestHubShipyardDist;
     }
     out[59] = maxNearbyThreatRating > 0
         ? clamp(Math.log2(maxNearbyThreatRating / Math.max(1, p.selfProfile.combatRating)) * 0.5, -1, 1)

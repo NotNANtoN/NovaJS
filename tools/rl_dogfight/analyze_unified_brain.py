@@ -38,7 +38,7 @@ CORE_NAMES_68 = [
     "mkt_ux", "mkt_uy", "mkt_velAlign",
     "safe_ux", "safe_uy", "maxThreatRel",
     "inPortDef650", "hasCloakDev", "isCloaked", "hasEscapePod",
-    "hasFighterBay", "harvVeinHp", "bestHubYardUx", "bestHubYardUy",
+    "hasFighterBay", "harv_inZone", "harv_ux", "harv_uy",
 ]
 
 INTENT_NAMES = ["GATHER", "HAUL", "HARVEST", "ATTACK", "RETREAT"]
@@ -65,7 +65,7 @@ def build_feature_groups(obs_dim: int, core_dim: int, max_planets: int, planet_d
     if core_dim >= 68:
         groups.extend([
             ("Hub Port/Cloak/Pod/Bay", 60, 65),
-            ("Vein Health & Hub Yard", 65, 68),
+            ("Rich Harvest Bearing", 65, 68),
         ])
     off = core_dim
     ship_span = 1 + tr.UNIFIED_MAX_SHIPS * tr.UNIFIED_SHIP_DIM

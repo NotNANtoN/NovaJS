@@ -1162,7 +1162,9 @@ def run_phase1_ppo(
             old_logp_fl = d_turn_old.log_prob(act_t[:, 0]) + d_bern_old.log_prob(act_t[:, 1:]).sum(dim=-1)
 
         adv_np, ret_np, dk_ret_np, sh_ret_np = compute_continuous_time_gae_and_returns(
-            fl_all, dk_all, sh_all, vals_np, gru_h=G, obs_dim=O, act_dim=A, shop_dim=SD, max_shop_cands=MC
+            fl_all, dk_all, sh_all, vals_np,
+            gru_h=G, obs_dim=O, act_dim=A, shop_dim=SD, max_shop_cands=MC,
+            tau_flight=args.tau_flight, tau_shop=args.tau_shop,
         )
         adv_t = torch.from_numpy((adv_np - adv_np.mean()) / (adv_np.std() + 1e-6))
         ret_t = torch.from_numpy(ret_np)
@@ -1335,7 +1337,7 @@ def run_phase1_ppo(
                 r_sh = torch.exp((new_sh_lp - sh_oldlp_t).clamp(-4.0, 4.0))
                 probs_sh = torch.exp(log_probs).masked_fill(~sh_msk, 0.0)
                 ent_sh = -(probs_sh * log_probs.clamp(min=-20.0)).sum(dim=-1).mean()
-                l_sh = -torch.min(r_sh * sh_adv_t, r_sh.clamp(0.8, 1.2) * sh_adv_t).mean() - 0.015 * ent_sh
+                l_sh = -torch.min(r_sh * sh_adv_t, r_sh.clamp(0.8, 1.2) * sh_adv_t).mean() - 0.025 * ent_sh
                 l_sh.backward()
                 opt_actor.step()
                 sh_loss_sum += float(l_sh.item())
@@ -1436,6 +1438,10 @@ def main():
     ap.add_argument("--v12", action="store_true")
     ap.add_argument("--warm-start-v11-pt", type=str, default="")
     ap.add_argument("--init-v12-port-prior", action="store_true")
+    ap.add_argument("--init-harv-prior", action="store_true")
+    ap.add_argument("--reset-shopper-head", action="store_true")
+    ap.add_argument("--tau-flight", type=float, default=25.0)
+    ap.add_argument("--tau-shop", type=float, default=35.0)
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--resume-pt", type=str, default="")
     ap.add_argument("--skip-phase0", action="store_true")
@@ -1546,7 +1552,25 @@ def main():
                 model.fc_flight.bias[6].fill_(-1.6)
             if float(model.fc_skip[:, 6, 61].abs().mean()) < 0.15:
                 model.fc_skip[:, 6, 61].fill_(0.5)
-        print("[v12 Prior] Activated obs[60..67]/planet[9..11]/shop[18..21] + port-safety skip wire (-1.25) + cloak prior", flush=True)
+        print("[v12 Prior] Activated obs[60..67]/planet[9..11]/shop[18..21] + port-safety skip wire (-0.9) + cloak prior", flush=True)
+
+    if args.init_harv_prior and model.v12:
+        with torch.no_grad():
+            # Clean direct skip prior on HARVEST intent (2) for obs[65..67] = (harv_inZone, harv_ux, harv_uy)
+            model.fc_skip[2, 0, 66] = 0.55   # HARVEST turn -> harv_ux
+            model.fc_skip[2, 1, 67] = 0.45   # HARVEST thrust -> harv_uy
+            model.fc_skip[2, 2, 65] = 0.70   # HARVEST brake -> harv_inZone (slow below 120 u/s!)
+            model.fc_skip[2, 5, 65] = 1.00   # HARVEST land_harv -> harv_inZone
+            model.core_enc.weight[:, 65:68].normal_(0.0, 0.04)
+        print("[v12 HarvPrior] Wired obs[65..67] = (harv_inZone, harv_ux, harv_uy) into HARVEST fc_skip", flush=True)
+
+    if args.reset_shopper_head:
+        with torch.no_grad():
+            nn.init.kaiming_uniform_(model.sh1.weight, a=math.sqrt(5))
+            nn.init.zeros_(model.sh1.bias)
+            nn.init.normal_(model.sh2.weight, mean=0.0, std=0.05)
+            nn.init.zeros_(model.sh2.bias)
+        print("[ShopperReset] Re-initialized sh1/sh2 cleanly for real-retail Sol hub economy", flush=True)
 
     pool = UnifiedWorkerPool(args.workers)
     try:
