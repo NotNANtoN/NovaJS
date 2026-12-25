@@ -1313,7 +1313,9 @@ async function runPpoRollout(
                                     if (cnt <= 0) continue;
                                     outfitCnt += cnt;
                                     const op = sim.gameData.data.Outfit.getCached?.(oid)?.price;
-                                    outfitVal += cnt * (op && op > 0 ? op : 28_000);
+                                    const unitVal = op && op > 0 ? op : 28_000;
+                                    const keepFrac = (oid === 'nova:188' || oid.startsWith('conquest:vellos_')) ? 1.0 : 0.60;
+                                    outfitVal += cnt * unitVal * keepFrac;
                                 }
                             }
                             const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
@@ -1323,10 +1325,10 @@ async function runPpoRollout(
                                 + hullVal
                                 + outfitVal;
                             const wlNow = worthLog(worthNow);
-                            const rawDWl = clamp(wlNow - tr.lastWorthLog, -2.5, 2.0);
                             const hullUpgradedStep = hullVal > tr.lastHullVal + 500;
-                            // Never punish real-retail hull upgrades for the 20% trade-in depreciation / old-outfit strip!
-                            const dWl = hullUpgradedStep ? Math.max(0, rawDWl) : rawDWl;
+                            // Forgive ONLY the unavoidable 20% hull trade-in fee, NEVER stripped Shuttle outfit waste!
+                            const hullTradeTax = hullUpgradedStep ? Math.floor(0.20 * tr.lastHullVal) : 0;
+                            const dWl = clamp(worthLog(worthNow + hullTradeTax) - tr.lastWorthLog, -2.5, 2.0);
                             const hullStepBonus = hullUpgradedStep
                                 ? 0.75 * Math.log2(hullVal / Math.max(10_000, tr.lastHullVal))
                                 : 0;
@@ -1458,6 +1460,17 @@ async function runPpoRollout(
             onShopDecision(botId, gruHidden, candidateFeats, logits) {
                 if (candidateFeats.length <= 1) return 0;
                 const nC = Math.min(maxShopCands, candidateFeats.length);
+                if (!unifiedSet.has(botId)) {
+                    let bestIdx = 0;
+                    let bestV = logits[0]!;
+                    for (let i = 1; i < nC; i++) {
+                        if (logits[i]! > bestV) {
+                            bestV = logits[i]!;
+                            bestIdx = i;
+                        }
+                    }
+                    return bestIdx;
+                }
                 let act = 0;
                 let logp = 0;
                 if (deterministic) {
@@ -1491,16 +1504,46 @@ async function runPpoRollout(
                     logp = Math.log(Math.max(1e-6, probs[act]! / Math.max(1e-12, sum)));
                 }
 
-                if (act === 0 || candidateFeats[act]![0]! > 0.5) shopBuys.save++;
-                else if (candidateFeats[act]![1]! > 0.5) shopBuys.hull++;
+                const chosen = candidateFeats[act]!;
+                if (act === 0 || chosen[0]! > 0.5) shopBuys.save++;
+                else if (chosen[1]! > 0.5) shopBuys.hull++;
                 else shopBuys.outfit++;
 
-                if (req.outBinPath && unifiedSet.has(botId)) {
+                if (req.outBinPath) {
                     const tr = trajs.get(botId)!;
                     const flat = new Float32Array(maxShopCands * shopDim);
                     for (let c = 0; c < nC; c++) {
                         const src = candidateFeats[c]!;
                         flat.set(src.length === shopDim ? src : src.subarray(0, shopDim), c * shopDim);
+                    }
+                    // Exact per-decision immediate shop reward/depreciation (aligned with fwd_ret_shop[f_idx+1]):
+                    // Hull upgrades earn immediate step credit; Escape Pod & Vell-os licenses earn modest unlocks;
+                    // generic outfits pay their real EV Nova resale depreciation (-0.25 * price/credits) upfront
+                    // so they must genuinely pay back in post-undock space play to beat Saving for bigger hulls!
+                    let shopImmRew = 0;
+                    if (act > 0 && chosen[1]! > 0.5) {
+                        const curTierEst = (chosen[12] ?? 0) * 7;
+                        const newTierEst = shopDim >= UNIFIED_V12_SHOP_FEAT_DIM ? (chosen[21] ?? 0) * 8 : curTierEst + 1;
+                        const tierJump = newTierEst - curTierEst;
+                        const statGain = Math.max(0, chosen[4] ?? 0)
+                            + Math.max(0, chosen[5] ?? 0)
+                            + Math.max(0, chosen[11] ?? 0)
+                            + Math.max(0, chosen[6] ?? 0) * 0.5;
+                        // Strictly guard against downgrade/lateral ping-pong: reward only tier jumps or paid stat step-ups!
+                        if (tierJump > 0.25) {
+                            shopImmRew = 0.80 + 0.55 * tierJump + 0.55 * statGain;
+                        } else if (tierJump >= -0.25 && (chosen[2] ?? 0) > 0.02 && statGain > 0.25) {
+                            shopImmRew = 0.35 + 0.45 * statGain;
+                        }
+                    } else if (act > 0 && chosen[0]! < 0.5) {
+                        if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[18] ?? 0) > 0.5 && (chosen[12] ?? 0) >= 0.12) {
+                            shopImmRew = 0.35;
+                        } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) < -0.5) {
+                            shopImmRew = 0.55;
+                        } else {
+                            // Real resale depreciation cost proportional to cash share spent
+                            shopImmRew = -0.25 * clamp(chosen[2] ?? 0, 0, 1);
+                        }
                     }
                     tr.shop.push({
                         gruHidden: new Float32Array(gruHidden.subarray(0, unifiedW.gruDim)),
@@ -1508,7 +1551,7 @@ async function runPpoRollout(
                         candFeats: flat,
                         actIdx: act,
                         oldLogp: logp,
-                        rew: 0,
+                        rew: shopImmRew,
                         dtSec: 0,
                         done: 0,
                         flightIdx: tr.flight.length - 1,

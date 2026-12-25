@@ -638,6 +638,7 @@ def compute_continuous_time_gae_and_returns(
     fl_tail, _, _, _ = dataset_strides(gru_h, obs_dim, act_dim, shop_dim, max_shop_cands)
     dk_rew_col = gru_h + UNIFIED_DOCK_DIM + 2
     dk_fidx_col = gru_h + UNIFIED_DOCK_DIM + 5
+    sh_rew_col = gru_h + max_shop_cands * shop_dim + 3
     sh_fidx_col = gru_h + max_shop_cands * shop_dim + 6
     rews = fl[:, fl_tail + 0]
     dts = np.clip(fl[:, fl_tail + 1], 0.05, 30.0)
@@ -692,14 +693,15 @@ def compute_continuous_time_gae_and_returns(
             # Stayed docked until match end (never undocked!)
             dk_ret[j] = imm - 0.35
 
-    # Shop return: exact 35s-horizon continuous-time return of subsequent space play!
+    # Shop return: exact per-decision immediate upgrade credit + continuous-time return of subsequent space play!
     sh_ret = np.zeros(sh.shape[0], dtype=np.float32)
     for j in range(sh.shape[0]):
         f_idx = int(sh[j, sh_fidx_col])
+        imm_sh = float(sh[j, sh_rew_col])
         if 0 <= f_idx + 1 < N and is_new[f_idx + 1] < 0.5:
-            sh_ret[j] = float(fwd_ret_shop[f_idx + 1])
-        elif 0 <= f_idx < N:
-            sh_ret[j] = float(fwd_ret_shop[f_idx])
+            sh_ret[j] = imm_sh + float(fwd_ret_shop[f_idx + 1])
+        else:
+            sh_ret[j] = imm_sh
 
     return adv, ret, dk_ret, sh_ret
 
@@ -1055,10 +1057,15 @@ def run_phase1_ppo(
 
     actor_float_params = [
         p for n, p in model.named_parameters()
-        if p.requires_grad and not n.startswith(("v_", "vd_", "vsh_"))
+        if p.requires_grad and not n.startswith(("v_", "vd_", "vsh_", "sh1.", "sh2."))
+    ]
+    shop_params = [
+        p for n, p in model.named_parameters()
+        if p.requires_grad and n.startswith(("sh1.", "sh2."))
     ]
     critic_params = model.critic_params()
     opt_actor = torch.optim.Adam(actor_float_params, lr=args.ppo_lr)
+    opt_shop = torch.optim.Adam(shop_params, lr=args.shop_lr)
     opt_critic = torch.optim.Adam(critic_params, lr=args.critic_lr)
 
     t0 = time.time()
@@ -1073,8 +1080,11 @@ def run_phase1_ppo(
         cos_mult = 0.10 + 0.90 * 0.5 * (1.0 + math.cos(math.pi * frac))
         cur_sr = args.ppo_sr * cos_mult
         cur_lr = args.ppo_lr * cos_mult
+        cur_shop_lr = args.shop_lr * cos_mult
         for pg in opt_actor.param_groups:
             pg["lr"] = cur_lr
+        for pg in opt_shop.param_groups:
+            pg["lr"] = cur_shop_lr
 
         # Export current binary weights for all parallel Bun workers
         model.export_w1a1_json(live_weights_path, {"update": upd})
@@ -1340,32 +1350,42 @@ def run_phase1_ppo(
         if sh_cands_t.shape[0] >= 4:
             c_rng = torch.arange(MC).unsqueeze(0)
             sh_msk = c_rng < sh_nc_t.unsqueeze(1)
+            inv_sh_t = 1.0 / max(0.2, bern_temp)
             with torch.no_grad():
                 v_sh0 = model.value_shop(sh_h_t, sh_cands_t, sh_msk)
                 sh_adv_c = sh_ret_t - v_sh0
                 sh_adv_c = (sh_adv_c - sh_adv_c.mean()) / (sh_adv_c.std() + 1e-5)
-            for _ in range(3):
+                lg_sh0 = (model.shop_logits(sh_h_t, sh_cands_t) * inv_sh_t).masked_fill(~sh_msk, -1e9)
+                sh_oldlp_exact = F.log_softmax(lg_sh0, dim=-1).gather(1, sh_act_t.unsqueeze(1)).squeeze(1)
+            for _ in range(8):
                 opt_critic.zero_grad()
                 if not is_critic_warmup:
-                    opt_actor.zero_grad()
+                    opt_shop.zero_grad()
                 v_sh = model.value_shop(sh_h_t, sh_cands_t, sh_msk)
                 loss_vsh = F.mse_loss(v_sh, sh_ret_t)
                 if is_critic_warmup:
                     loss_vsh.backward()
                     opt_critic.step()
                 else:
-                    lg_sh = model.shop_logits(sh_h_t, sh_cands_t) / max(0.2, bern_temp)
-                    lg_sh = lg_sh.masked_fill(~sh_msk, -1e9)
+                    raw_lg_sh = model.shop_logits(sh_h_t, sh_cands_t)
+                    lg_sh = (raw_lg_sh * inv_sh_t).masked_fill(~sh_msk, -1e9)
                     log_probs = F.log_softmax(lg_sh, dim=-1)
                     new_sh_lp = log_probs.gather(1, sh_act_t.unsqueeze(1)).squeeze(1)
-                    r_sh = torch.exp((new_sh_lp - sh_oldlp_t).clamp(-4.0, 4.0))
+                    log_r_sh = (new_sh_lp - sh_oldlp_exact).clamp(-4.0, 4.0)
+                    r_sh = torch.exp(log_r_sh)
                     probs_sh = torch.exp(log_probs).masked_fill(~sh_msk, 0.0)
                     ent_sh = -(probs_sh * log_probs.clamp(min=-20.0)).sum(dim=-1).mean()
-                    l_sh = -torch.min(r_sh * sh_adv_c, r_sh.clamp(0.8, 1.2) * sh_adv_c).mean() - 0.025 * ent_sh
+                    sh_reg = 2.0e-4 * (raw_lg_sh.pow(2) * sh_msk.float()).sum() / sh_msk.float().sum().clamp(min=1.0)
+                    l_sh = -torch.min(r_sh * sh_adv_c, r_sh.clamp(0.8, 1.2) * sh_adv_c).mean() - 0.020 * ent_sh + sh_reg
                     (l_sh + 0.5 * loss_vsh).backward()
-                    opt_actor.step()
+                    torch.nn.utils.clip_grad_norm_(shop_params, 1.0)
+                    opt_shop.step()
                     opt_critic.step()
                     sh_loss_sum += float(l_sh.item())
+                    with torch.no_grad():
+                        sh_kl = float(((r_sh - 1.0) - log_r_sh).mean().item())
+                        if sh_kl > 0.03:
+                            break
 
         # ONE clean KL-gated Polar-Express Morris commit for the entire PPO rollout!
         flips = 0
@@ -1386,10 +1406,13 @@ def run_phase1_ppo(
         ch_sc = float(np.mean([x["avgScore"] for x in ch_rows])) if ch_rows else 0.0
         fire_pct = 100.0 * float(np.mean([r.get("firePriRate", 0.0) for r in res]))
         port_d = int(sum(r.get("portDeaths", 0) for r in res))
+        sh_h = int(sum(r.get("shopBuys", {}).get("hull", 0) for r in res))
+        sh_o = int(sum(r.get("shopBuys", {}).get("outfit", 0) for r in res))
+        sh_s = int(sum(r.get("shopBuys", {}).get("save", 0) for r in res))
         tag = "CRIT-WARM" if is_critic_warmup else "PPO      "
         print(
             f"[Phase 1] {tag} upd {upd:03d}/{total_updates} ({time.time()-t0:6.1f}s, roll {roll_s:.1f}s) | "
-            f"fl={N:,} dk={dk_obs_t.shape[0]} sh={sh_cands_t.shape[0]} | "
+            f"fl={N:,} dk={dk_obs_t.shape[0]} sh={sh_cands_t.shape[0]}[H:{sh_h} O:{sh_o} S:{sh_s}] | "
             f"UNI(sc={uni_sc:.0f} w={uni_w/1000:.1f}k T={uni_t:.2f} fire={fire_pct:.0f}% pD={port_d}) vs C5(sc={ch_sc:.0f}) | "
             f"vf={vf_loss_sum/max(1,n_mb):.3f} kl={kl_sum/max(1,n_mb):.4f} flip={flip_pct:.3f}%",
             flush=True,
@@ -1492,6 +1515,7 @@ def main():
     ap.add_argument("--minibatch-size", type=int, default=1024)
     ap.add_argument("--max-fl-samples", type=int, default=24576)
     ap.add_argument("--ppo-lr", type=float, default=1.5e-4)
+    ap.add_argument("--shop-lr", type=float, default=8.0e-4)
     ap.add_argument("--critic-lr", type=float, default=1.2e-3)
     ap.add_argument("--ppo-sr", type=float, default=18.0)
     ap.add_argument("--turn-std-start", type=float, default=0.35)
