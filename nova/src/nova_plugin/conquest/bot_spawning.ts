@@ -72,6 +72,7 @@ import {
     drainConquestBotTransfers,
     enqueueConquestBotTransfer,
     evaluateShipCombatProfile,
+    FEDERATION_GOVT,
     FEDERATION_UPGRADE_TIERS,
     hullTiersForBot,
     isArenaMode,
@@ -128,7 +129,9 @@ export function selectBotLaunchPlanet(
         const preferred = options.factionGovt === AURORAN_GOVT
             ? launchPool.find(p =>
                 sameResourceId(p.id, 'nova:158') || sameResourceId(p.id, 'conquest:sol_mars'))
-            : launchPool.find(p => sameResourceId(p.id, 'nova:128'));
+            : options.factionGovt === FEDERATION_GOVT
+                ? launchPool.find(p => sameResourceId(p.id, 'nova:128'))
+                : undefined;
         if (preferred) {
             return preferred;
         }

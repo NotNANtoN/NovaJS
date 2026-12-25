@@ -668,8 +668,13 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
         expect(isPurchaseAvailable({ ...getDefaultShipData(), id: 'nova:160', techLevel: 100, displayWeight: 0 }, earth, story)).toBeFalse();
         expect(isPurchaseAvailable({ ...getDefaultOutfitData(), id: 'nova:333', techLevel: 100, displayWeight: 0 }, earth, story)).toBeFalse();
 
-        // Team Conquest keeps Fed on Sol, Auroran on Aurora/Mars, and excludes Polaris/Pirate/Rebel hulls
+        // Team Conquest keeps Fed on Sol, Auroran on Aurora/Mars, moves Auroran Thunderhead Bay (165/166) to Aurora, and excludes Polaris/Pirate/Rebel hulls
+        const aurora = { ...getDefaultPlanetData(), id: 'nova:382', name: 'Aurora', techLevel: 100 };
         expect(isPurchaseAvailable({ ...getDefaultShipData(), id: 'nova:143', techLevel: 100 }, earth, conquest)).toBeTrue();
+        expect(isPurchaseAvailable({ ...getDefaultOutfitData(), id: 'nova:165', price: 25_000, techLevel: 100 }, earth, conquest)).toBeFalse();
+        expect(isPurchaseAvailable({ ...getDefaultOutfitData(), id: 'nova:166', price: 2_500, techLevel: 100 }, earth, conquest)).toBeFalse();
+        expect(isPurchaseAvailable({ ...getDefaultOutfitData(), id: 'nova:165', price: 25_000, techLevel: 100 }, aurora, conquest)).toBeTrue();
+        expect(isPurchaseAvailable({ ...getDefaultOutfitData(), id: 'nova:166', price: 2_500, techLevel: 100 }, aurora, conquest)).toBeTrue();
         expect(isPurchaseAvailable({ ...getDefaultShipData(), id: 'nova:164', techLevel: 100 }, earth, conquest)).toBeFalse();
         expect(isPurchaseAvailable({ ...getDefaultShipData(), id: 'nova:146', techLevel: 100 }, earth, conquest)).toBeFalse();
         expect(isPurchaseAvailable({ ...getDefaultShipData(), id: 'nova:181', techLevel: 100 }, earth, conquest)).toBeFalse();

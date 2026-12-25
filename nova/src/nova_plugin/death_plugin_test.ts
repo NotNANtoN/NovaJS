@@ -23,6 +23,9 @@ import {
     AppliedDamageEvent,
     ARENA_ESCAPE_POD_INSURED_MESSAGE,
     ARENA_ESCAPE_POD_UNINSURED_MESSAGE,
+    CONQUEST_ESCAPE_POD_INSURED_MESSAGE,
+    CONQUEST_ESCAPE_POD_UNINSURED_MESSAGE,
+    arenaEscapePodMessage,
     DamagedEvent,
     DeathEvent,
     DeathPlugin,
@@ -1320,5 +1323,13 @@ describe('player death', () => {
         });
         expect(boughtPod2.credits).toBe(30_000);
         expect(legitAuthority.installedOutfits.get('nova:188')).toBe(1);
+
+        // Team Conquest / 3-system FFA uses faction-neutral Port Authority wording (never Sol-specific)
+        expect(arenaEscapePodMessage(true, true)).toBe(ARENA_ESCAPE_POD_INSURED_MESSAGE);
+        expect(arenaEscapePodMessage(false, true)).toBe(ARENA_ESCAPE_POD_UNINSURED_MESSAGE);
+        expect(arenaEscapePodMessage(true, false)).toBe(CONQUEST_ESCAPE_POD_INSURED_MESSAGE);
+        expect(arenaEscapePodMessage(false, false)).toBe(CONQUEST_ESCAPE_POD_UNINSURED_MESSAGE);
+        expect(CONQUEST_ESCAPE_POD_INSURED_MESSAGE).not.toContain('Sol Port Authority');
+        expect(CONQUEST_ESCAPE_POD_UNINSURED_MESSAGE).not.toContain('Sol Port Authority');
     });
 });

@@ -107,9 +107,16 @@ describe('Grounded Hard-SF Rare Materials, Per-Planet Hangar Storage & Fabricati
             'Platinum-Group Metals',
         ]);
 
-        // Zero-cost Vell-os psychic manifestation has no physical shipyard fabrication discount
+        // Zero-cost Vell-os psychic manifestation has no physical shipyard fabrication discount,
+        // and even a synthetic non-zero-cost Vell-os ship does NOT get Exotic Matter ship discounts
+        // (Exotic Matter applies only to capital flagships >= 2.5M cr and Vell-os attunement licenses).
         const dart = { id: 'nova:173', name: 'Vell-os Dart', cost: 0 };
         expect(computeShipHangarDiscount(dart, hangar, 'nova:earth')).toBeUndefined();
+        const syntheticPricedDart = { id: 'nova:173', name: 'Vell-os Dart', cost: 200_000 };
+        expect(computeShipHangarDiscount(syntheticPricedDart, { 'nova:earth': { 'Exotic Matter': 4 } }, 'nova:earth'))
+            .toBeUndefined();
+        expect(getHangarDiscountHintForShip(syntheticPricedDart, { 'nova:earth': { 'Exotic Matter': 4 } }, 'nova:earth')?.material)
+            .toBe('Salvage Core');
 
         // Capital Flagship on Earth gets -35% from 2t Exotic Matter; on Mars gets none!
         const carrier = { id: 'nova:143', name: 'Fed Carrier', cost: 3_000_000 };

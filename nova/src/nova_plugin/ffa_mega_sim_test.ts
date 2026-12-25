@@ -408,6 +408,14 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
             factionGovt: AURORAN_GOVT,
         }).id).toBe('conquest:sol_mars');
 
+        // Unmatched faction govt (e.g. Polaris 130) falls through to round-robin indexSeed instead of forcing Earth
+        expect(selectBotLaunchPlanet(hubs, {
+            isFfa: true,
+            isMega: true,
+            indexSeed: 3,
+            factionGovt: 130,
+        }).id).toBe('nova:160');
+
         // Falls back cleanly to available landable hubs if faction hub is absent
         const fallbackHubs = [
             { id: 'conquest:dwarf_ceres', name: 'Ceres', position: new Position(1_850, 1_360), radius: 80, canLand: true, isStation: false, inhabited: true },

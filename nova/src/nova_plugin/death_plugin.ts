@@ -281,6 +281,23 @@ export const ARENA_ESCAPE_POD_INSURED_MESSAGE =
 export const ARENA_ESCAPE_POD_UNINSURED_MESSAGE =
     'Emergency ejection beacon recovered by Sol Port Authority patrol craft. '
     + 'Your uninsured hull was lost; a charter Shuttle awaits at your last docked port.';
+export const CONQUEST_ESCAPE_POD_INSURED_MESSAGE =
+    'Emergency stasis beacon locked. Port Authority salvage tugs recovered '
+    + 'your insured vessel to your last docked port. (1 Escape Pod salvage contract expended.)';
+export const CONQUEST_ESCAPE_POD_UNINSURED_MESSAGE =
+    'Emergency ejection beacon recovered by Port Authority patrol craft. '
+    + 'Your uninsured hull was lost; a charter Shuttle awaits at your last docked port.';
+
+export function arenaEscapePodMessage(insured: boolean, isMega: boolean): string {
+    if (isMega) {
+        return insured
+            ? ARENA_ESCAPE_POD_INSURED_MESSAGE
+            : ARENA_ESCAPE_POD_UNINSURED_MESSAGE;
+    }
+    return insured
+        ? CONQUEST_ESCAPE_POD_INSURED_MESSAGE
+        : CONQUEST_ESCAPE_POD_UNINSURED_MESSAGE;
+}
 
 export function recordPlayerDeath(
     state: PlayerState,
@@ -965,9 +982,7 @@ function resolvePlayerDeath(
         }
         const escapeMessage = outcome === 'escaped'
             ? (conquest
-                ? (escapePodOutfitId
-                    ? ARENA_ESCAPE_POD_INSURED_MESSAGE
-                    : ARENA_ESCAPE_POD_UNINSURED_MESSAGE)
+                ? arenaEscapePodMessage(Boolean(escapePodOutfitId), isFfaMegaMode(playerState))
                 : ESCAPE_POD_RETAIL_MESSAGE)
             : undefined;
         const deathState: PlayerDeathState = {
