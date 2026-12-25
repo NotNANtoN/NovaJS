@@ -332,11 +332,10 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
                 savedAt: 5_000,
             } as any);
 
-            // Switch Realm dropdown from Story -> Conquest
-            const selectToConquest = dom.body.querySelector('.nova-mode-select')!;
-            expect(selectToConquest).toBeTruthy();
-            selectToConquest.value = 'conquest';
-            selectToConquest.dispatchEvent({ type: 'change' });
+            // Switch Realm console bay from Story -> Conquest
+            const conquestBay = dom.body.querySelector('[data-realm-mode="conquest"]')!;
+            expect(conquestBay).toBeTruthy();
+            conquestBay.click();
             await new Promise(resolve => setTimeout(resolve, 0));
 
             // Conquest slot has no pilot yet -> Enter Ship is disabled, and Story pilot was NOT mutated!
@@ -348,10 +347,9 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             expect(storyPilot.exploredSystems).toEqual(['nova:130', 'nova:140']);
             expect(storyPilot.legalRecords).toEqual({ 'nova:128': -5 });
 
-            // Switch Realm dropdown back from Conquest -> Story
-            const selectToStory = dom.body.querySelector('.nova-mode-select')!;
-            selectToStory.value = 'story';
-            selectToStory.dispatchEvent({ type: 'change' });
+            // Switch Realm console bay back from Conquest -> Story
+            const storyBay = dom.body.querySelector('[data-realm-mode="story"]')!;
+            storyBay.click();
             await new Promise(resolve => setTimeout(resolve, 0));
 
             const enterInStory = dom.body.querySelector('[data-menu-action="Enter Ship"]')!;
@@ -496,9 +494,8 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             await new Promise(resolve => setTimeout(resolve, 0));
 
             // Switch to Conquest (fetch is still pending!)
-            const select = dom.body.querySelector('.nova-mode-select')!;
-            select.value = 'conquest';
-            select.dispatchEvent({ type: 'change' });
+            const conquestBay = dom.body.querySelector('[data-realm-mode="conquest"]')!;
+            conquestBay.click();
 
             // Immediately click New Pilot and Launch BEFORE conquestFetch resolves
             dom.body.querySelector('[data-menu-action="New Pilot"]')!.click();
@@ -568,23 +565,21 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
 
             // In Story: Faction selector hidden
             const storyFactionRow = dom.body.querySelector('[data-conquest-faction-selector]')!;
-            expect(storyFactionRow.style.cssText).toContain('display: none');
+            expect(storyFactionRow.style.display).toBe('none');
 
             // Switch to Conquest: Faction selector visible
-            const select1 = dom.body.querySelector('.nova-mode-select')!;
-            select1.value = 'conquest';
-            select1.dispatchEvent({ type: 'change' });
+            const conquestBay = dom.body.querySelector('[data-realm-mode="conquest"]')!;
+            conquestBay.click();
             await new Promise(resolve => setTimeout(resolve, 0));
             const conqFactionRow = dom.body.querySelector('[data-conquest-faction-selector]')!;
-            expect(conqFactionRow.style.cssText).toContain('display: inline-flex');
+            expect(conqFactionRow.style.display).toBe('inline-flex');
 
             // Switch to FFA: Faction selector hidden again, Story pilot untouched
-            const select2 = dom.body.querySelector('.nova-mode-select')!;
-            select2.value = 'ffa';
-            select2.dispatchEvent({ type: 'change' });
+            const ffaBay = dom.body.querySelector('[data-realm-mode="ffa"]')!;
+            ffaBay.click();
             await new Promise(resolve => setTimeout(resolve, 0));
             const ffaFactionRow = dom.body.querySelector('[data-conquest-faction-selector]')!;
-            expect(ffaFactionRow.style.cssText).toContain('display: none');
+            expect(ffaFactionRow.style.display).toBe('none');
             expect(storyPilot.gameMode).toBe('story');
             expect(storyPilot.currentSystem).toBe('nova:140');
 
@@ -688,6 +683,218 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             });
         } finally {
             globalThis.fetch = origFetch;
+            hideEnteringOverlay();
+            dom.cleanup();
+        }
+    });
+
+    it('renders the 4-bay EV Nova realm console with no native select, zero Tailwind colors, and weathered steel dialogs', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu, EscapeMenu } = await import('./start_menu');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+        try {
+            const menu = new StartMenu(undefined, {
+                compatibilityProfile: 'modern',
+                loadRealmPlayerData: async () => undefined,
+            });
+            void menu.show(undefined);
+
+            // 4-bay console replaces native <select>
+            const selector = dom.body.querySelector('[data-game-mode-selector]')!;
+            expect(selector.querySelector('select')).toBeNull();
+            const consoleEl = selector.querySelector('[data-realm-console]')!;
+            expect(consoleEl.getAttribute('role')).toBe('radiogroup');
+            const bays = consoleEl.querySelectorAll('[data-realm-mode]');
+            expect(bays.map(b => b.dataset.realmMode)).toEqual(['story', 'ffa_mega', 'ffa', 'conquest']);
+            expect(bays.map(b => b.textContent)).toEqual(['STORY', 'SOL ARENA', 'CORRIDOR', 'CONQUEST']);
+            expect(bays[1].getAttribute('aria-label')).toBe('Sol Arena — FFA Mega-System');
+            expect(bays[0].getAttribute('aria-checked')).toBe('true');
+
+            // Keyboard arrow cycling advances realm selection
+            bays[0].dispatchEvent({ type: 'keydown', key: 'ArrowRight' });
+            await new Promise(resolve => setTimeout(resolve, 0));
+            expect(dom.body.querySelector('[data-realm-mode="ffa_mega"]')?.getAttribute('aria-checked')).toBe('true');
+
+            // Conquest faction buttons use CSS classes without Tailwind inline hexes
+            dom.body.querySelector('[data-realm-mode="conquest"]')!.click();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            const fedBtn = dom.body.querySelector('[data-conquest-faction="federation"]')!;
+            const aurBtn = dom.body.querySelector('[data-conquest-faction="auroran"]')!;
+            expect(fedBtn.className).toContain('nova-faction-btn');
+            expect(fedBtn.style.cssText).not.toContain('#3b82f6');
+            expect(aurBtn.style.cssText).not.toContain('#ef4444');
+            aurBtn.click();
+            expect(aurBtn.getAttribute('aria-pressed')).toBe('true');
+            expect(fedBtn.getAttribute('aria-pressed')).toBe('false');
+
+            // Set Prefs dialog uses framed weathered steel shell and amber custom keybind class (no cyan)
+            dom.body.querySelector('[data-menu-action="Set Prefs"]')!.click();
+            const prefsDialog = dom.body.querySelector('.nova-dialog-prefs')!;
+            expect(prefsDialog.className).toContain('nova-dialog-framed');
+            expect(prefsDialog.querySelector('.nova-dialog-header')).toBeTruthy();
+            expect(prefsDialog.querySelector('.nova-dialog-body')).toBeTruthy();
+            expect(prefsDialog.querySelector('.nova-dialog-footer')).toBeTruthy();
+            const accelBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            accelBtn.click();
+            const capturingBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            expect(capturingBtn.className).toContain('is-capturing');
+            expect(capturingBtn.style.cssText).not.toContain('#7de8ff');
+            dom.dispatchKey('keydown', { key: 'w', code: 'KeyW' });
+            const reboundBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            expect(reboundBtn.className).toContain('is-customized');
+            expect(reboundBtn.style.cssText).not.toContain('#7de8ff');
+            expect(reboundBtn.style.cssText).not.toContain('#4db8d8');
+
+            // EscapeMenu also uses framed weathered steel structure
+            const escMenu = new EscapeMenu(() => {}, () => {});
+            const escCard = escMenu.root.querySelector('.nova-escape-card')!;
+            expect(escCard.className).toContain('nova-dialog-framed');
+            expect(escCard.querySelector('.nova-dialog-header')).toBeTruthy();
+            expect(escCard.querySelector('.nova-dialog-footer')).toBeTruthy();
+            escMenu.root.remove();
+
+            // Verify stylesheet compliance: WebP frames, non-overlapping upper realm slot, scrollbars, zero legacy colors
+            const styleEl = dom.head.querySelector('#nova-start-menu-styles')!;
+            const css = styleEl.textContent;
+            expect(css).toContain('/assets/evn_ui_modal_frame.webp');
+            expect(css).toContain('/assets/evn_ui_loading_frame.webp');
+            expect(css).toContain('/assets/evn_ui_realm_bar.webp');
+            expect(css).toContain('top: 2.2%;');
+            expect(css).toContain('top: 79.1667%;');
+            expect(css).toContain('top: 87.7604%;');
+            expect(css).toContain('scrollbar-color:');
+            expect(css).toContain('@supports not (scrollbar-color: auto)');
+            expect(css).not.toContain('#8eeaff');
+            expect(css).not.toContain('#00a8d6');
+            expect(css).not.toContain('#004c73');
+            expect(css).not.toContain('#7de8ff');
+            expect(css).not.toContain('#3b82f6');
+            expect(css).not.toContain('#ef4444');
+        } finally {
+            hideEnteringOverlay();
+            dom.cleanup();
+        }
+    });
+
+    it('retains keyboard focus and Escape trapping during Set Prefs keybind rebinding, async realm switching, and Open Pilot radiogroup navigation', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu } = await import('./start_menu');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+        try {
+            let resolveRealmLoad!: (value: any) => void;
+            const realmLoadPromise = new Promise<any>(resolve => {
+                resolveRealmLoad = resolve;
+            });
+            const conquestPilot = createInitialPlayerState();
+            conquestPilot.gameMode = 'conquest';
+            conquestPilot.pilotName = 'Admiral Sol';
+
+            const storyPilot = createInitialPlayerState();
+            storyPilot.gameMode = 'story';
+            storyPilot.pilotName = 'Captain One';
+
+            const menu = new StartMenu(undefined, {
+                compatibilityProfile: 'modern',
+                loadRealmPlayerData: (realm: string) => realm === 'conquest'
+                    ? realmLoadPromise
+                    : Promise.resolve(undefined),
+            });
+            void menu.show(
+                {
+                    uuid: 'story-u',
+                    playerState: storyPilot,
+                    savedAt: 5_000,
+                    snapshots: [
+                        { id: 'snap-1', createdAt: 4_000, reason: 'manual', pilotName: 'Captain Two', currentSystem: 'nova:130' },
+                        { id: 'snap-2', createdAt: 3_000, reason: 'landing', pilotName: 'Captain Three', currentSystem: 'nova:131' },
+                    ],
+                } as any,
+            );
+
+            // 1. Open Pilot radiogroup: roving tabIndex and ArrowDown/ArrowUp wraparound
+            dom.body.querySelector('[data-menu-action="Open Pilot"]')!.click();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            const pilotRows = dom.body.querySelectorAll('.nova-pilot-row');
+            expect(pilotRows.length).toBe(3);
+            expect(pilotRows.map(r => r.tabIndex)).toEqual([0, -1, -1]);
+            expect(dom.document.activeElement).toBe(pilotRows[0]);
+
+            dom.dispatchKey('keydown', { key: 'ArrowDown', target: pilotRows[0] });
+            expect(pilotRows.map(r => r.tabIndex)).toEqual([-1, 0, -1]);
+            expect(pilotRows.map(r => r.getAttribute('tabindex'))).toEqual(['-1', '0', '-1']);
+            expect(pilotRows[1].getAttribute('aria-checked')).toBe('true');
+            expect(dom.document.activeElement).toBe(pilotRows[1]);
+
+            // Focus trap honors roving tabindex: Shift+Tab on pilotRows[1] wraps to Back (not escaping),
+            // and Tab on Back wraps back to pilotRows[1] (not pilotRows[0] which has tabindex="-1").
+            const openPilotBack = dom.body.querySelectorAll('button').find(b => b.textContent === 'Back')!;
+            expect(openPilotBack).toBeTruthy();
+            const shiftTabResult = dom.dispatchKey('keydown', {
+                key: 'Tab', shiftKey: true, target: pilotRows[1],
+            });
+            expect(shiftTabResult.defaultPrevented).toBeTrue();
+            expect(dom.document.activeElement).toBe(openPilotBack);
+
+            const forwardTabResult = dom.dispatchKey('keydown', {
+                key: 'Tab', shiftKey: false, target: openPilotBack,
+            });
+            expect(forwardTabResult.defaultPrevented).toBeTrue();
+            expect(dom.document.activeElement).toBe(pilotRows[1]);
+
+            dom.dispatchKey('keydown', { key: 'ArrowUp', target: pilotRows[1] });
+            dom.dispatchKey('keydown', { key: 'ArrowUp', target: pilotRows[0] });
+            expect(pilotRows.map(r => r.tabIndex)).toEqual([-1, -1, 0]);
+            expect(pilotRows[2].getAttribute('aria-checked')).toBe('true');
+            expect(dom.document.activeElement).toBe(pilotRows[2]);
+
+            // Escape closes Open Pilot back to Main Menu
+            dom.dispatchKey('keydown', { key: 'Escape', target: pilotRows[2] });
+            expect(dom.body.querySelector('[data-menu-action="Open Pilot"]')).toBeTruthy();
+
+            // 2. Set Prefs keybind rebinding preserves focus and Escape trapping
+            dom.body.querySelector('[data-menu-action="Set Prefs"]')!.click();
+            const prefsDialog = dom.body.querySelector('.nova-dialog-prefs')!;
+            prefsDialog.querySelector('[data-control-action="accelerate"]')!.click();
+            const capturingBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            expect(dom.document.activeElement).toBe(capturingBtn);
+
+            // First Escape cancels capture and keeps focus on the accelerate button (dialog stays open!)
+            dom.dispatchKey('keydown', { key: 'Escape', code: 'Escape' });
+            const cancelledBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            expect(dom.document.activeElement).toBe(cancelledBtn);
+            expect(dom.body.querySelector('.nova-dialog-prefs')).toBeTruthy();
+
+            // Start capture again, bind a key, focus stays on the rebound button
+            cancelledBtn.click();
+            dom.dispatchKey('keydown', { key: 'i', code: 'KeyI' });
+            const reboundBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            expect(reboundBtn.className).toContain('is-customized');
+            expect(dom.document.activeElement).toBe(reboundBtn);
+
+            // Subsequent Escape closes Set Prefs cleanly via containDialogFocus
+            dom.dispatchKey('keydown', { key: 'Escape', code: 'Escape' });
+            expect(dom.body.querySelector('.nova-dialog-prefs')).toBeNull();
+            expect(dom.body.querySelector('[data-menu-action="Set Prefs"]')).toBeTruthy();
+
+            // 3. Realm-radio focus survives async loadRealmPlayerData re-render
+            const conquestBay = dom.body.querySelector('[data-realm-mode="conquest"]')!;
+            conquestBay.focus();
+            conquestBay.click();
+            expect(dom.document.activeElement?.dataset.realmMode).toBe('conquest');
+
+            resolveRealmLoad({
+                uuid: 'conq-u',
+                playerState: conquestPilot,
+                savedAt: 9_000,
+                snapshots: [],
+            });
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            const rerenderedConquestBay = dom.body.querySelector('[data-realm-mode="conquest"]')!;
+            expect(dom.document.activeElement).toBe(rerenderedConquestBay);
+        } finally {
             hideEnteringOverlay();
             dom.cleanup();
         }

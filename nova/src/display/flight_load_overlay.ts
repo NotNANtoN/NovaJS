@@ -7,76 +7,22 @@ export interface EnteringOverlayOptions {
 }
 
 const DEFAULT_CANCEL_DELAY_MS = 4_000;
-
-const OVERLAY_STYLE = `
-    position: fixed; inset: 0; z-index: 1400; overflow: hidden;
-    display: flex; align-items: center; justify-content: center;
-    padding: 16px; box-sizing: border-box;
-    color: #f4f0e4; font-family: Charcoal, Geneva, Arial, sans-serif;
-    background: radial-gradient(circle at 50% 40%, rgba(86, 18, 16, .28) 0%, #030306 70%);
-`;
-
-const PANEL_LAYOUT_STYLE = `
-    width: min(92vw, 520px); padding: 24px 28px 22px;
-    text-align: center;
-`;
-
-const HEADER_ROW_STYLE = `
-    display: flex; align-items: center; justify-content: center;
-    letter-spacing: .12em; font-size: 18px; text-transform: uppercase;
-    color: #f4dcc4; text-shadow: 2px 2px #160000;
-`;
-
-const WAIT_DOT_STYLE = `
-    display: inline-block; width: 0.9em; text-align: left;
-    animation: novaEnterWait 1s steps(1, end) infinite;
-`;
-
-const PROGRESS_CONTAINER_STYLE = `
-    display: flex; flex-direction: column; width: 100%; margin-top: 18px;
-`;
-
-const PROGRESS_BAR_TRACK_STYLE = `
-    box-sizing: border-box; width: 100%; height: 16px;
-    background: #0b0707; border: 1px solid #77766f; border-radius: 2px;
-    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.9), 0 1px 0 rgba(255, 255, 255, 0.15);
-    overflow: hidden; position: relative;
-`;
-
-const PROGRESS_BAR_FILL_STYLE = `
-    height: 100%; width: 0%;
-    transition: width 0.12s ease-out;
-    background: linear-gradient(to bottom, #8eeaff 0%, #00a8d6 50%, #004c73 100%);
-    box-shadow: 0 0 10px rgba(0, 200, 255, 0.5);
-`;
-
-const PROGRESS_LABELS_STYLE = `
-    display: flex; justify-content: space-between; align-items: center;
-    margin-top: 8px; font-size: 12px; font-family: Geneva, Arial, sans-serif;
-    color: #b8b0a2; letter-spacing: 0.04em; text-transform: none;
-`;
-
-const ERROR_BODY_STYLE = `
-    margin: 14px 0 0; padding: 12px 14px; text-align: left;
-    color: #f3d9cf; font: 13px/1.5 Geneva, Arial, sans-serif;
-    letter-spacing: 0; text-transform: none; overflow-wrap: anywhere;
-`;
-
-const ACTIONS_ROW_STYLE = `
-    display: flex; justify-content: center; gap: 12px; margin-top: 18px;
-`;
+const TITLE_ID = 'nova-entering-title';
 
 let overlay: HTMLDivElement | undefined;
 let panelNode: HTMLDivElement | undefined;
 let statusNode: HTMLSpanElement | undefined;
 let waitDotNode: HTMLSpanElement | undefined;
-let progressContainer: HTMLDivElement | undefined;
-let progressBarInner: HTMLDivElement | undefined;
+let metaRowNode: HTMLDivElement | undefined;
+let gaugeSlotNode: HTMLDivElement | undefined;
+let progressBarNode: HTMLProgressElement | undefined;
 let detailNode: HTMLSpanElement | undefined;
 let percentNode: HTMLSpanElement | undefined;
 let errorBodyNode: HTMLDivElement | undefined;
+let lowerDeckNode: HTMLDivElement | undefined;
 let cancelRowNode: HTMLDivElement | undefined;
 let cancelButtonNode: HTMLButtonElement | undefined;
+let errorActionsNode: HTMLDivElement | undefined;
 let cancelTimer: ReturnType<typeof setTimeout> | undefined;
 let activeCancelHandler: (() => void) | undefined;
 
@@ -102,24 +48,6 @@ export function formatEnteringSystemTitle(
         return 'Entering FFA Arena';
     }
     return 'Entering Star System';
-}
-
-function ensureKeyframes(): void {
-    if (typeof document === 'undefined' || !document.head) {
-        return;
-    }
-    if (document.getElementById('nova-enter-wait-style')) {
-        return;
-    }
-    const style = document.createElement('style');
-    style.id = 'nova-enter-wait-style';
-    style.textContent = `
-        @keyframes novaEnterWait {
-            0%, 49% { opacity: 1; }
-            50%, 100% { opacity: 0; }
-        }
-    `;
-    document.head.appendChild(style);
 }
 
 function clearCancelTimer(): void {
@@ -168,58 +96,68 @@ export function showEnteringOverlay(
         return;
     }
     ensureStartMenuStyles();
-    ensureKeyframes();
     if (!overlay) {
         overlay = document.createElement('div');
         overlay.dataset.novaOverlay = 'entering';
+        overlay.className = 'nova-load-overlay';
         overlay.setAttribute('role', 'status');
         overlay.setAttribute('aria-live', 'polite');
-        overlay.setAttribute('style', OVERLAY_STYLE);
 
         panelNode = document.createElement('div');
-        panelNode.className = 'nova-panel';
-        panelNode.setAttribute('style', PANEL_LAYOUT_STYLE);
+        panelNode.className = 'nova-panel nova-load-frame';
+
+        const statusWell = document.createElement('div');
+        statusWell.className = 'nova-load-status-well';
 
         const headerRow = document.createElement('div');
-        headerRow.setAttribute('style', HEADER_ROW_STYLE);
+        headerRow.className = 'nova-load-header-row';
 
         statusNode = document.createElement('span');
+        statusNode.id = TITLE_ID;
         waitDotNode = document.createElement('span');
+        waitDotNode.className = 'nova-load-wait-dot';
         waitDotNode.textContent = '...';
-        waitDotNode.setAttribute('style', WAIT_DOT_STYLE);
         headerRow.append(statusNode, waitDotNode);
 
-        progressContainer = document.createElement('div');
-        progressContainer.setAttribute('style', PROGRESS_CONTAINER_STYLE);
-
-        const track = document.createElement('div');
-        track.setAttribute('style', PROGRESS_BAR_TRACK_STYLE);
-
-        progressBarInner = document.createElement('div');
-        progressBarInner.dataset.novaProgressBar = 'fill';
-        progressBarInner.setAttribute('style', PROGRESS_BAR_FILL_STYLE);
-        track.append(progressBarInner);
-
-        const labelsRow = document.createElement('div');
-        labelsRow.setAttribute('style', PROGRESS_LABELS_STYLE);
+        metaRowNode = document.createElement('div');
+        metaRowNode.className = 'nova-load-meta-row';
 
         detailNode = document.createElement('span');
+        detailNode.className = 'nova-load-detail';
         detailNode.textContent = 'Initializing...';
 
         percentNode = document.createElement('span');
-        percentNode.style.cssText = 'font-weight: bold; color: #f4f0e4; margin-left: 12px;';
+        percentNode.className = 'nova-load-percent';
         percentNode.textContent = '0%';
 
-        labelsRow.append(detailNode, percentNode);
-        progressContainer.append(track, labelsRow);
+        metaRowNode.append(detailNode, percentNode);
+        statusWell.append(headerRow, metaRowNode);
+
+        gaugeSlotNode = document.createElement('div');
+        gaugeSlotNode.className = 'nova-load-gauge-slot';
+
+        progressBarNode = document.createElement('progress');
+        progressBarNode.className = 'nova-load-progress';
+        progressBarNode.dataset.novaProgressBar = 'fill';
+        progressBarNode.max = 100;
+        progressBarNode.value = 0;
+        progressBarNode.setAttribute('max', '100');
+        progressBarNode.setAttribute('value', '0');
+        progressBarNode.setAttribute('aria-labelledby', TITLE_ID);
+        gaugeSlotNode.append(progressBarNode);
 
         errorBodyNode = document.createElement('div');
-        errorBodyNode.className = 'nova-field';
+        errorBodyNode.className = 'nova-field nova-load-error-body';
         errorBodyNode.dataset.novaOverlayError = '';
-        errorBodyNode.setAttribute('style', `${ERROR_BODY_STYLE} display: none;`);
+        errorBodyNode.style.display = 'none';
+
+        lowerDeckNode = document.createElement('div');
+        lowerDeckNode.className = 'nova-load-lower-deck';
 
         cancelRowNode = document.createElement('div');
-        cancelRowNode.setAttribute('style', `${ACTIONS_ROW_STYLE} display: none;`);
+        cancelRowNode.className = 'nova-load-actions';
+        cancelRowNode.style.display = 'none';
+
         cancelButtonNode = document.createElement('button');
         cancelButtonNode.type = 'button';
         cancelButtonNode.className = 'nova-btn nova-btn-wide';
@@ -232,10 +170,16 @@ export function showEnteringOverlay(
             handler?.();
         });
         cancelRowNode.append(cancelButtonNode);
+        lowerDeckNode.append(cancelRowNode);
 
-        panelNode.append(headerRow, progressContainer, errorBodyNode, cancelRowNode);
+        panelNode.append(statusWell, gaugeSlotNode, errorBodyNode, lowerDeckNode);
         overlay.append(panelNode);
         document.body.append(overlay);
+    }
+    panelNode?.classList.remove('is-error');
+    if (errorActionsNode) {
+        errorActionsNode.remove();
+        errorActionsNode = undefined;
     }
     if (statusNode) {
         statusNode.textContent = status;
@@ -243,12 +187,20 @@ export function showEnteringOverlay(
     if (waitDotNode) {
         waitDotNode.style.display = 'inline-block';
     }
+    if (metaRowNode) {
+        metaRowNode.style.display = 'flex';
+    }
+    if (gaugeSlotNode) {
+        gaugeSlotNode.style.display = 'flex';
+    }
     if (errorBodyNode) {
         errorBodyNode.style.display = 'none';
         errorBodyNode.textContent = '';
     }
     if (percentage !== undefined) {
         setEnteringProgress(percentage, detail);
+    } else if (detail !== undefined && detailNode) {
+        detailNode.textContent = detail;
     }
     if (options?.onCancel !== undefined) {
         setEnteringCancelHandler(options.onCancel, options.cancelDelayMs);
@@ -256,15 +208,20 @@ export function showEnteringOverlay(
 }
 
 export function setEnteringProgress(percentage: number, detail?: string): void {
-    if (typeof document === 'undefined' || !overlay) {
+    if (typeof document === 'undefined' || !overlay || panelNode?.classList.contains('is-error')) {
         return;
     }
     const clamped = Math.max(0, Math.min(100, Math.round(percentage)));
-    if (progressContainer) {
-        progressContainer.style.display = 'flex';
+    if (metaRowNode) {
+        metaRowNode.style.display = 'flex';
     }
-    if (progressBarInner) {
-        progressBarInner.style.width = `${clamped}%`;
+    if (gaugeSlotNode) {
+        gaugeSlotNode.style.display = 'flex';
+    }
+    if (progressBarNode) {
+        progressBarNode.max = 100;
+        progressBarNode.value = clamped;
+        progressBarNode.setAttribute('value', String(clamped));
     }
     if (percentNode) {
         percentNode.textContent = `${clamped}%`;
@@ -294,11 +251,15 @@ export async function showFlightLoadError(error: unknown): Promise<void> {
         ? error.message
         : 'Could not enter the star system. Please retry.';
     showEnteringOverlay('Unable to Enter System');
+    panelNode?.classList.add('is-error');
     if (waitDotNode) {
         waitDotNode.style.display = 'none';
     }
-    if (progressContainer) {
-        progressContainer.style.display = 'none';
+    if (metaRowNode) {
+        metaRowNode.style.display = 'none';
+    }
+    if (gaugeSlotNode) {
+        gaugeSlotNode.style.display = 'none';
     }
     if (cancelRowNode) {
         cancelRowNode.style.display = 'none';
@@ -307,16 +268,17 @@ export async function showFlightLoadError(error: unknown): Promise<void> {
         errorBodyNode.textContent = message;
         errorBodyNode.style.display = 'block';
     }
-    if (!panelNode) return;
+    if (!panelNode || !lowerDeckNode) return;
 
     const actions = document.createElement('div');
-    actions.setAttribute('style', ACTIONS_ROW_STYLE);
+    actions.className = 'nova-load-actions';
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'nova-btn nova-btn-wide';
     button.textContent = 'Return to Menu';
     actions.append(button);
-    panelNode.append(actions);
+    lowerDeckNode.append(actions);
+    errorActionsNode = actions;
     button.focus?.();
     await new Promise<void>(resolve =>
         button.addEventListener('click', () => resolve(), { once: true }),
@@ -334,11 +296,14 @@ export function hideEnteringOverlay(): void {
     panelNode = undefined;
     statusNode = undefined;
     waitDotNode = undefined;
-    progressContainer = undefined;
-    progressBarInner = undefined;
+    metaRowNode = undefined;
+    gaugeSlotNode = undefined;
+    progressBarNode = undefined;
     detailNode = undefined;
     percentNode = undefined;
     errorBodyNode = undefined;
+    lowerDeckNode = undefined;
     cancelRowNode = undefined;
     cancelButtonNode = undefined;
+    errorActionsNode = undefined;
 }

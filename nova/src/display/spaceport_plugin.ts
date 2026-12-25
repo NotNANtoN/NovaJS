@@ -22,6 +22,7 @@ import { System } from 'nova_ecs/system';
 import type { World } from 'nova_ecs/world';
 import { GameData } from '../client/gamedata/GameData';
 import { reportClientError } from '../client/client_telemetry';
+import { ensureStartMenuStyles } from '../client/start_menu_styles';
 import { ControlsSubject } from '../nova_plugin/controls_plugin';
 import { GameDataResource } from '../nova_plugin/game_data_resource';
 import { NcbRuntimeResource } from '../nova_plugin/ncb_runtime';
@@ -159,25 +160,55 @@ export async function runLandingSession(actions: LandingSessionActions): Promise
 }
 
 function landingRecoveryDialog(error: unknown, retry: () => Promise<void>): HTMLElement {
-    const panel = document.createElement('div');
+    ensureStartMenuStyles();
+    const backdrop = document.createElement('div');
+    backdrop.className = 'nova-recovery-backdrop';
+
+    const panel = document.createElement('section');
+    panel.className = 'nova-panel nova-dialog nova-dialog-framed nova-dialog-recovery';
     panel.setAttribute('role', 'alertdialog');
-    Object.assign(panel.style, { position: 'fixed', inset: '30% 15% auto', padding: '24px',
-        background: '#111', color: '#fff', zIndex: '10000', border: '1px solid #888' });
+    panel.setAttribute('aria-modal', 'true');
+    panel.setAttribute('aria-labelledby', 'nova-recovery-heading');
+    panel.setAttribute('aria-describedby', 'nova-recovery-message');
+
+    const header = document.createElement('div');
+    header.className = 'nova-dialog-header';
+    const heading = document.createElement('h2');
+    heading.id = 'nova-recovery-heading';
+    heading.className = 'nova-dialog-heading';
+    heading.textContent = 'LANDING RECOVERY';
+    header.append(heading);
+
+    const body = document.createElement('div');
+    body.className = 'nova-dialog-body nova-dialog-body-center';
     const message = document.createElement('p');
+    message.id = 'nova-recovery-message';
+    message.className = 'nova-recovery-message';
     message.textContent = `Landing recovery is waiting for the server. Your ship will not resume flight until recovery is confirmed. ${error instanceof Error ? error.message : ''}`;
+    body.append(message);
+
+    const footer = document.createElement('div');
+    footer.className = 'nova-dialog-footer';
     const retryButton = document.createElement('button');
+    retryButton.type = 'button';
+    retryButton.className = 'nova-btn nova-btn-wide';
     retryButton.textContent = 'Retry recovery';
     retryButton.onclick = () => {
         retryButton.disabled = true;
         void retry().finally(() => { retryButton.disabled = false; });
     };
     const reloadButton = document.createElement('button');
+    reloadButton.type = 'button';
+    reloadButton.className = 'nova-btn nova-btn-wide';
     reloadButton.textContent = 'Reload / return to menu';
     reloadButton.onclick = () => window.location.reload();
-    panel.append(message, retryButton, reloadButton);
-    document.body.append(panel);
+    footer.append(retryButton, reloadButton);
+
+    panel.append(header, body, footer);
+    backdrop.append(panel);
+    document.body.append(backdrop);
     retryButton.focus();
-    return panel;
+    return backdrop;
 }
 
 export const LandSystem = new System({

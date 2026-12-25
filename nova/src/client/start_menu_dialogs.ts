@@ -301,10 +301,15 @@ export function containDialogFocus(
             return;
         }
         const focusable = [...dialog.querySelectorAll<HTMLElement>(
-            'a[href], button:not([disabled]), input:not([disabled]), '
-            + 'select:not([disabled]), textarea:not([disabled]), '
+            'a[href]:not([tabindex="-1"]), '
+            + 'button:not([disabled]):not([tabindex="-1"]), '
+            + 'input:not([disabled]):not([tabindex="-1"]), '
+            + 'select:not([disabled]):not([tabindex="-1"]), '
+            + 'textarea:not([disabled]):not([tabindex="-1"]), '
             + '[tabindex]:not([tabindex="-1"])',
-        )].filter(element => element.offsetParent !== null);
+        )].filter(element =>
+            element.offsetParent !== null
+            && (!element.hasAttribute('tabindex') || element.tabIndex >= 0));
         if (focusable.length === 0) {
             event.preventDefault();
             dialog.focus();
@@ -328,15 +333,28 @@ function makeDialogShell(
     variantClass: string,
     labelledBy: string,
     role: 'dialog' | 'alertdialog' = 'dialog',
-): HTMLElement {
+): {
+    dialog: HTMLElement;
+    header: HTMLDivElement;
+    body: HTMLDivElement;
+    footer: HTMLDivElement;
+} {
     ensureStartMenuStyles();
     const dialog = document.createElement('section');
     dialog.tabIndex = -1;
-    dialog.className = `nova-panel nova-dialog ${variantClass}`;
+    dialog.className = `nova-panel nova-dialog nova-dialog-framed ${variantClass}`;
     dialog.setAttribute('role', role);
     dialog.setAttribute('aria-modal', 'true');
     dialog.setAttribute('aria-labelledby', labelledBy);
-    return dialog;
+
+    const header = document.createElement('div');
+    header.className = 'nova-dialog-header';
+    const body = document.createElement('div');
+    body.className = 'nova-dialog-body';
+    const footer = document.createElement('div');
+    footer.className = 'nova-dialog-footer';
+    dialog.append(header, body, footer);
+    return { dialog, header, body, footer };
 }
 
 function makeHeading(text: string, subtitle?: string): HTMLElement[] {
@@ -395,13 +413,15 @@ export class RetailMenuDialogs {
     ) {
         this.clear();
         this.options.content.replaceChildren();
-        const dialog = makeDialogShell('nova-dialog-open', 'nova-open-pilot-heading');
+        const { dialog, header, body, footer } = makeDialogShell(
+            'nova-dialog-open', 'nova-open-pilot-heading');
         const [heading, subtitle] = makeHeading(
             'OPEN PILOT',
             'Living pilots appear first, most recently used at the top. '
             + 'Deceased pilots remain available for restore.',
         );
         heading.id = 'nova-open-pilot-heading';
+        header.appendChild(heading);
         const list = document.createElement('div');
         list.className = 'nova-field nova-pilot-list';
         list.setAttribute('role', 'radiogroup');
@@ -419,7 +439,10 @@ export class RetailMenuDialogs {
         const updateSelection = (choice: PilotChoice) => {
             selected = choice;
             for (const [index, row] of rows.entries()) {
-                row.setAttribute('aria-checked', String(choices[index] === selected));
+                const isSelected = choices[index] === selected;
+                row.setAttribute('aria-checked', String(isSelected));
+                row.tabIndex = isSelected ? 0 : -1;
+                row.setAttribute('tabindex', isSelected ? '0' : '-1');
             }
             const deceased = choice.diedAt !== undefined;
             select.disabled = choices.length === 0
@@ -432,10 +455,12 @@ export class RetailMenuDialogs {
                 current, nextSnapshots, savedAt, currentShip);
             list.replaceChildren();
             rows.length = 0;
-            for (const choice of choices) {
+            for (const [rowIndex, choice] of choices.entries()) {
                 const row = document.createElement('button');
                 row.type = 'button';
                 row.setAttribute('role', 'radio');
+                row.tabIndex = -1;
+                row.setAttribute('tabindex', '-1');
                 row.className = choice.diedAt !== undefined
                     ? 'nova-pilot-row nova-pilot-deceased'
                     : 'nova-pilot-row';
@@ -469,7 +494,17 @@ export class RetailMenuDialogs {
                 row.append(name, kind, date, location);
                 row.addEventListener('click', () => updateSelection(choice));
                 row.addEventListener('keydown', event => {
-                    if (event.key === 'Enter') {
+                    if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
+                        event.preventDefault();
+                        const nextIndex = (rowIndex + 1) % choices.length;
+                        updateSelection(choices[nextIndex]);
+                        rows[nextIndex]?.focus();
+                    } else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
+                        event.preventDefault();
+                        const nextIndex = (rowIndex - 1 + choices.length) % choices.length;
+                        updateSelection(choices[nextIndex]);
+                        rows[nextIndex]?.focus();
+                    } else if (event.key === 'Enter') {
                         event.preventDefault();
                         updateSelection(choice);
                         select.click();
@@ -537,13 +572,8 @@ export class RetailMenuDialogs {
             select.disabled = false;
         });
         back.addEventListener('click', goBack);
-        dialog.append(
-            heading,
-            subtitle!,
-            list,
-            status,
-            makeActions(select, back),
-        );
+        body.append(subtitle!, list, status);
+        footer.appendChild(makeActions(select, back));
         this.options.content.appendChild(dialog);
         if (loadSnapshots) {
             status.textContent = 'Loading saved pilots…';
@@ -567,9 +597,11 @@ export class RetailMenuDialogs {
     showPreferences() {
         this.clear();
         this.options.content.replaceChildren();
-        const dialog = makeDialogShell('nova-dialog-prefs', 'nova-prefs-heading');
+        const { dialog, header, body, footer } = makeDialogShell(
+            'nova-dialog-prefs', 'nova-prefs-heading');
         const [heading] = makeHeading('SET PREFS');
         heading.id = 'nova-prefs-heading';
+        header.appendChild(heading);
 
         const settings = document.createElement('div');
         settings.className = 'nova-prefs-grid';
@@ -594,6 +626,11 @@ export class RetailMenuDialogs {
             const percent = Number(volume.value);
             volumeValue.textContent = `${percent}%`;
             volume.setAttribute('aria-valuetext', `${percent} percent`);
+            if (typeof volume.style.setProperty === 'function') {
+                volume.style.setProperty('--attr-min', volume.min || '0');
+                volume.style.setProperty('--attr-max', volume.max || '100');
+                volume.style.setProperty('--control-value', String(percent));
+            }
             setMasterVolume(percent / 100);
         };
         volumeLabel.appendChild(volumeValue);
@@ -659,16 +696,16 @@ export class RetailMenuDialogs {
         controlsStatus.setAttribute('role', 'status');
         controlsStatus.textContent = 'CLICK ANY KEY TO REBIND';
         controlsStatus.className = 'nova-prefs-readonly';
-        const resetDefaults = makeThemedButton('Reset to Defaults');
-        resetDefaults.style.cssText += 'min-height: 24px; padding: 2px 10px; font-size: 11px; letter-spacing: .04em;';
+        const resetDefaults = makeThemedButton('Reset to Defaults', 'nova-btn-mini');
         controlsHeading.append(controlsTitle, controlsStatus, resetDefaults);
 
         const controlsList = document.createElement('div');
         controlsList.className = 'nova-field nova-prefs-controls-list';
 
-        const renderControlsRows = () => {
+        const renderControlsRows = (focusAction?: string) => {
             controlsList.replaceChildren();
             const merged = mergeControlSettings(this.options.controls, customOverrides);
+            let focusTarget: HTMLButtonElement | undefined;
             for (const entry of controlReference(merged)) {
                 const actionKey = entry.key ?? entry.action;
                 const row = document.createElement('div');
@@ -681,27 +718,29 @@ export class RetailMenuDialogs {
                 const bindingBtn = document.createElement('button');
                 bindingBtn.type = 'button';
                 bindingBtn.dataset.controlAction = actionKey;
+                bindingBtn.dataset.customized = String(isCustomized);
+                bindingBtn.dataset.capturing = String(isCapturing);
                 bindingBtn.textContent = isCapturing ? 'Press key…' : entry.binding;
                 bindingBtn.title = `Click to rebind ${entry.action}`;
-                bindingBtn.className = 'nova-prefs-kbd';
-                bindingBtn.style.cssText = `
-                  min-width: 78px; padding: 2px 7px; border-radius: 2px;
-                  cursor: pointer; white-space: nowrap; text-align: center;
-                  font: 11px Geneva, Arial, sans-serif;
-                  color: ${isCapturing ? '#fff7d6' : isCustomized ? '#7de8ff' : '#efcfaa'};
-                  background: ${isCapturing ? '#6b221e' : 'rgba(28, 22, 20, .88)'};
-                  border: 1px solid ${isCapturing ? '#ffd27d' : isCustomized ? '#4db8d8' : '#6e665c'};
-                `;
+                bindingBtn.className = isCapturing
+                    ? 'nova-prefs-kbd is-capturing'
+                    : isCustomized
+                        ? 'nova-prefs-kbd is-customized'
+                        : 'nova-prefs-kbd';
                 bindingBtn.addEventListener('click', () => {
                     capturingAction = capturingAction === actionKey ? undefined : actionKey;
                     controlsStatus.textContent = capturingAction
                         ? `Press any key for "${entry.action}" (Esc to cancel)`
                         : 'CLICK ANY KEY TO REBIND';
-                    renderControlsRows();
+                    renderControlsRows(actionKey);
                 });
+                if (focusAction === actionKey) {
+                    focusTarget = bindingBtn;
+                }
                 row.append(action, bindingBtn);
                 controlsList.appendChild(row);
             }
+            focusTarget?.focus();
         };
 
         const onCaptureKeyDown = (event: KeyboardEvent) => {
@@ -714,13 +753,13 @@ export class RetailMenuDialogs {
             capturingAction = undefined;
             if (event.code === 'Escape' || event.key === 'Escape') {
                 controlsStatus.textContent = 'Rebind cancelled.';
-                renderControlsRows();
+                renderControlsRows(targetKey);
                 return;
             }
             customOverrides = rebindControlAction(customOverrides, targetKey, event.code);
             const label = CONTROL_LABELS[targetKey] ?? targetKey;
             controlsStatus.textContent = `Rebound "${label}" to ${humanizeKey(event.code)}`;
-            renderControlsRows();
+            renderControlsRows(targetKey);
         };
 
         resetDefaults.addEventListener('click', () => {
@@ -740,14 +779,13 @@ export class RetailMenuDialogs {
         actions.appendChild(back);
         const goBack = () => this.options.onBack('Set Prefs');
         back.addEventListener('click', goBack);
-        dialog.append(
-            heading,
+        body.append(
             settings,
             compatibility,
             controlsHeading,
             controlsList,
-            actions,
         );
+        footer.appendChild(actions);
         this.options.content.appendChild(dialog);
         volume.focus();
         const focusCleanup = containDialogFocus(dialog, goBack, back);
@@ -765,13 +803,17 @@ export class RetailMenuDialogs {
     showAbout() {
         this.clear();
         this.options.content.replaceChildren();
-        const dialog = makeDialogShell('nova-dialog-about', 'nova-about-heading');
+        const { dialog, header, body, footer } = makeDialogShell(
+            'nova-dialog-about', 'nova-about-heading');
         const [heading, subtitle] = makeHeading(
             'ABOUT NOVA',
             'Credits and preservation context',
         );
         heading.id = 'nova-about-heading';
+        header.appendChild(heading);
         const buildInfo = getBuildInfo();
+        const scroll = document.createElement('div');
+        scroll.className = 'nova-about-scroll';
         const credits = document.createElement('div');
         credits.className = 'nova-field nova-about-credits';
         credits.innerHTML = `
@@ -805,10 +847,12 @@ export class RetailMenuDialogs {
         note.className = 'nova-about-note';
         note.textContent =
             'This screen supplies attribution and historical context; it is not legal advice.';
-        const back = makeThemedButton('Back', 'nova-btn-back nova-about-back');
+        scroll.append(subtitle!, credits, note);
+        body.appendChild(scroll);
+        const back = makeThemedButton('Back', 'nova-btn-back');
         const goBack = () => this.options.onBack('About Nova');
         back.addEventListener('click', goBack);
-        dialog.append(heading, subtitle!, credits, note, back);
+        footer.appendChild(back);
         this.options.content.appendChild(dialog);
         back.focus();
         this.cleanup = containDialogFocus(dialog, goBack, back);
@@ -817,11 +861,13 @@ export class RetailMenuDialogs {
     showQuit() {
         this.clear();
         this.options.content.replaceChildren();
-        const dialog = makeDialogShell(
+        const { dialog, header, body, footer } = makeDialogShell(
             'nova-dialog-quit', 'nova-quit-heading', 'alertdialog');
         dialog.setAttribute('aria-describedby', 'nova-quit-message');
         const [heading] = makeHeading('QUIT NOVA');
         heading.id = 'nova-quit-heading';
+        header.appendChild(heading);
+        body.classList.add('nova-dialog-body-center');
         const message = document.createElement('p');
         message.id = 'nova-quit-message';
         message.className = 'nova-quit-message';
@@ -845,7 +891,8 @@ export class RetailMenuDialogs {
                 cancel.focus();
             }, 180);
         });
-        dialog.append(heading, message, makeActions(quit, cancel));
+        body.appendChild(message);
+        footer.appendChild(makeActions(quit, cancel));
         this.options.content.appendChild(dialog);
         cancel.focus();
         this.cleanup = containDialogFocus(dialog, goBack, quit);

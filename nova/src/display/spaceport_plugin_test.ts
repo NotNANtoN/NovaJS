@@ -122,6 +122,39 @@ describe('spaceport landing recovery', () => {
         expect(world.entities.has('player')).toBeTrue();
     });
 
+    it('renders the EV Nova styled recovery alertdialog with aria-describedby and themed buttons when recovery fails', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const dom = installFakeDom();
+        try {
+            const { spaceport, land, fetchSpy, settle } = await setupLanding();
+            spaceport.authorizeLanding = async () => { throw new Error('Lost open response'); };
+            fetchSpy.and.callFake(async () => new Response('Unavailable', { status: 503 }));
+
+            land();
+            await settle();
+            await settle();
+
+            const dialog = dom.body.querySelector('[role="alertdialog"]')!;
+            expect(dialog).toBeTruthy();
+            expect(dialog.className).toContain('nova-panel');
+            expect(dialog.className).toContain('nova-dialog-framed');
+            expect(dialog.className).toContain('nova-dialog-recovery');
+            expect(dialog.getAttribute('aria-labelledby')).toBe('nova-recovery-heading');
+            expect(dialog.getAttribute('aria-describedby')).toBe('nova-recovery-message');
+
+            const message = dialog.querySelector('#nova-recovery-message')!;
+            expect(message).toBeTruthy();
+            expect(message.textContent).toContain('Landing recovery is waiting for the server');
+
+            const buttons = dialog.querySelectorAll('button');
+            expect(buttons.map(b => b.textContent)).toEqual(['Retry recovery', 'Reload / return to menu']);
+            expect(buttons.every(b => b.className.includes('nova-btn'))).toBeTrue();
+            expect(dom.head.querySelector('#nova-start-menu-styles')).toBeTruthy();
+        } finally {
+            dom.cleanup();
+        }
+    });
+
     it('releases the real departure combatBusy guard when requests never settle', async () => {
         const { ship, fetchSpy } = await setupLanding();
         fetchSpy.and.callFake(() => new Promise<Response>(() => {}));

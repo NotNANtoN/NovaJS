@@ -28,7 +28,7 @@ describe('flight load overlay', () => {
         expect(formatEnteringSystemTitle('Sol', 'story')).toBe('Entering Sol');
     });
 
-    it('creates an overlay with an EV Nova styled progress bar and status text', () => {
+    it('creates an overlay with a native EV Nova crimson <progress> console and status text', () => {
         showEnteringOverlay('Entering Sol', 25, 'Loading textures (10/40)');
         const overlay = dom.document.querySelector('[data-nova-overlay="entering"]') as FakeElement;
         expect(overlay).toBeTruthy();
@@ -38,10 +38,21 @@ describe('flight load overlay', () => {
 
         const fill = overlay.querySelector('[data-nova-progress-bar="fill"]') as FakeElement;
         expect(fill).toBeTruthy();
-        expect(fill.style.width).toBe('25%');
+        expect(fill.tagName).toBe('PROGRESS');
+        expect(Number(fill.max)).toBe(100);
+        expect(Number(fill.value)).toBe(25);
+        expect(fill.getAttribute('value')).toBe('25');
 
         expect(overlay.textContent).toContain('25%');
         expect(overlay.textContent).toContain('Loading textures (10/40)');
+
+        const styleEl = dom.head.querySelector('#nova-start-menu-styles')!;
+        expect(styleEl.textContent).toContain('/assets/evn_ui_loading_frame.webp');
+        expect(styleEl.textContent).toContain('.nova-load-progress::-webkit-progress-value');
+        expect(styleEl.textContent).toContain('.nova-load-progress::-moz-progress-bar');
+        expect(styleEl.textContent).not.toMatch(/::-webkit-progress-value\s*,\s*[^{]*::-moz-progress-bar/);
+        expect(styleEl.textContent).not.toContain('#8eeaff');
+        expect(styleEl.textContent).not.toContain('#00a8d6');
     });
 
     it('updates progress and clamps percentages to 0-100%', () => {
@@ -114,5 +125,32 @@ describe('flight load overlay', () => {
 
         setEnteringProgress(94, 'Receiving sector snapshot...');
         expect(dom.document.querySelector('[data-nova-overlay="entering"]')).toBeNull();
+    });
+
+    it('applies .is-error on load error, ignores late setEnteringProgress ticks, and clears .is-error on re-show', () => {
+        showEnteringOverlay('Entering Sol', 40, 'Downloading sector...');
+        void showFlightLoadError(new Error('Handshake timed out'));
+
+        const overlay = dom.document.querySelector('[data-nova-overlay="entering"]') as FakeElement;
+        const frame = overlay.querySelector('.nova-load-frame') as FakeElement;
+        const gaugeSlot = overlay.querySelector('.nova-load-gauge-slot') as FakeElement;
+        const metaRow = overlay.querySelector('.nova-load-meta-row') as FakeElement;
+        expect(frame.classList.contains('is-error')).toBeTrue();
+        expect(gaugeSlot.style.display).toBe('none');
+        expect(metaRow.style.display).toBe('none');
+
+        // Late async progress tick during error state must NOT unhide gauge or meta row
+        setEnteringProgress(90, 'late');
+        expect(frame.classList.contains('is-error')).toBeTrue();
+        expect(gaugeSlot.style.display).toBe('none');
+        expect(metaRow.style.display).toBe('none');
+
+        // Re-showing the entering overlay clears .is-error and restores progress slots
+        showEnteringOverlay('Entering Sol', 15, 'Retrying...');
+        expect(frame.classList.contains('is-error')).toBeFalse();
+        expect(gaugeSlot.style.display).toBe('flex');
+        expect(metaRow.style.display).toBe('flex');
+        const fill = overlay.querySelector('[data-nova-progress-bar="fill"]') as FakeElement;
+        expect(Number(fill.value)).toBe(15);
     });
 });
