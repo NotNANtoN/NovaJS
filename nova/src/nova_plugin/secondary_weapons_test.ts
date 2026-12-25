@@ -351,6 +351,7 @@ async function createMultiplayerHarness(
     storePath: string,
     playerOutfits: Record<string, number>,
     ammoBalance: Record<string, number> = {},
+    gameMode: 'story' | 'conquest' = 'story',
 ) {
     const serverFx = buildSecondaryGameData();
     const clientFx = buildSecondaryGameData();
@@ -358,7 +359,10 @@ async function createMultiplayerHarness(
     const store = new PlayerStore(storePath);
     const token = 'sec-pilot';
     const initial = createInitialPlayerState();
-    initial.gameMode = 'story';
+    initial.gameMode = gameMode;
+    if (gameMode === 'conquest') {
+        initial.conquestFaction = 'federation';
+    }
     initial.shipId = serverFx.carrierHull.id;
     initial.fuel = serverFx.carrierHull.fuelCapacity;
     initial.currentSystem = 'nova:130';
@@ -834,6 +838,8 @@ describe('secondary weapon selection, dry-fire protection, and player fighter ba
         const h = await createMultiplayerHarness(
             path.join(tmpDir, 'bay-conquest-team.json'),
             { 'nova:157': 1 },
+            {},
+            'conquest',
         );
         stores.push(h.store);
 
@@ -844,9 +850,7 @@ describe('secondary weapon selection, dry-fire protection, and player fighter ba
         const serverShip = h.server.entities.get('player')!;
         const clientPlayerState = clientShip.components.get(PlayerStateComponent)!;
         const serverPlayerState = serverShip.components.get(PlayerStateComponent)!;
-        clientPlayerState.gameMode = 'conquest';
         clientPlayerState.conquestFaction = 'federation';
-        serverPlayerState.gameMode = 'conquest';
         serverPlayerState.conquestFaction = 'federation';
         // Carrier has NO GovtComponent -> fighter must still inherit player's Conquest faction!
         serverShip.components.delete(GovtComponent);
