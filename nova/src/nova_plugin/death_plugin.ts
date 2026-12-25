@@ -462,6 +462,7 @@ const DamageSystem = new System({
         let appliedShield = 0;
         let appliedArmor = 0;
         let armorScale = scale;
+        const scaledKnockback = damage.knockback * scale;
         if (shield && !damage.passThroughShield) {
             const previousShield = Math.max(0, shield.current);
             const shieldDmg = damage.shield * scale;
@@ -483,6 +484,7 @@ const DamageSystem = new System({
                     armor: 0,
                     damager,
                     fromExplosion,
+                    ...(scaledKnockback !== 0 ? { knockback: scaledKnockback } : {}),
                 }, [uuid]);
                 return;
             }
@@ -517,6 +519,7 @@ const DamageSystem = new System({
             armor: appliedArmor,
             damager,
             fromExplosion,
+            ...(scaledKnockback !== 0 ? { knockback: scaledKnockback } : {}),
         }, [uuid]);
     }
 });
@@ -662,14 +665,23 @@ function authorsMovementState(
 
 const KnockbackSystem = new System({
     name: 'KnockbackSystem',
-    events: [DamagedEvent],
-    args: [DamagedEvent, MovementStateComponent, MovementPhysicsComponent,
+    events: [AppliedDamageEvent],
+    args: [AppliedDamageEvent, MovementStateComponent, MovementPhysicsComponent,
         Optional(ShipPhysicsComponent), RunQuery,
         Optional(MultiplayerData), PlatformResource,
         Optional(RemoteMovementPresentationComponent),
         Optional(TimeResource), GetEntity] as const,
-    step({ damage, damager, scale = 1, fromExplosion }, movementState, movementPhysics,
+    step({ knockback, damager, fromExplosion }, movementState, _movementPhysics,
         shipPhysics, runQuery, multiplayer, platform, presentation, time, entity) {
+        if (!knockback) {
+            return;
+        }
+        if (
+            entity.components.has(PlayerDeathComponent)
+            || entity.components.has(DestructionStartedComponent)
+        ) {
+            return;
+        }
         const serverForPlayer = platform === 'node' && multiplayer !== undefined
             && multiplayer.owner !== 'server' && presentation === undefined;
         if (!serverForPlayer && !authorsMovementState(
@@ -687,7 +699,7 @@ const KnockbackSystem = new System({
             targetMass = shipPhysics.mass || 1;
         }
 
-        const magnitude = damage.knockback * scale / targetMass * 5;
+        const magnitude = knockback / targetMass * 5;
         if (!Number.isFinite(magnitude) || magnitude === 0) {
             return;
         }
@@ -773,9 +785,14 @@ function resolvePlayerDeath(
                 ? escapePodOutfitId ? 'escaped' as const : 'killed' as const
                 : undefined;
         if (escapePodOutfitId || conquest) {
-            // Start fetching the replacement hull during the explosion so the
-            // synchronous respawn step never has to guess at its retail data.
+            // Start fetching the replacement hull and its stock outfits during the
+            // explosion so the synchronous respawn step never stalls on an uncached outfit.
             void gameData?.data.Ship.get(BASIC_ESCAPE_POD_SHIP_ID)
+                .then(basicShip => Promise.all(
+                    Object.keys(basicShip?.outfits ?? {}).map(outfitId =>
+                        gameData.data.Outfit.get(outfitId).catch(() => undefined),
+                    ),
+                ))
                 .catch(error => console.warn(
                     'Could not load the escape-pod recovery hull', error));
         }
@@ -809,38 +826,16 @@ function resolvePlayerDeath(
 
 export const PlayerDeathSystem = new System({
     name: 'PlayerDeathSystem',
-    args: [Optional(ShieldComponent), Optional(ArmorComponent),
-           Optional(IonizationComponent), MovementStateComponent,
-           PlayerShipSelector, DeathEvent, GetEntity,
-           Optional(ShipDataComponent), Optional(OutfitsStateComponent),
-           Optional(PlayerStateComponent), GetWorld,
-           PlatformResource] as const,
-    events: [DeathEvent],
-    step(_shield, _armor, _ionization, movement, _playerShip, { time }, entity,
-        ship, outfits, playerState, world, platform) {
-        resolvePlayerDeath(movement, time, entity, ship, outfits, playerState,
-            world, platform);
-    }
-});
-
-/**
- * PlayerShipSelector means "the ship I am flying" and is set by the browser
- * alone, so the authoritative world, the only one that resolves death, could
- * never recognise a pilot: they sat at zero armor being shot forever. A
- * replicated player state is what identifies a human's ship there.
- *
- * This is a second system rather than a relaxed argument on the first because
- * widening that query reorders the scheduler, which changes when NPC hostility
- * observes a hit.
- */
-export const ServerPlayerDeathSystem = new System({
-    name: 'ServerPlayerDeathSystem',
-    args: [MovementStateComponent, PlayerStateComponent, DeathEvent, GetEntity,
+    args: [MovementStateComponent, DeathEvent, GetEntity,
+           Optional(PlayerStateComponent),
            Optional(ShipDataComponent), Optional(OutfitsStateComponent),
            GetWorld, PlatformResource] as const,
     events: [DeathEvent],
-    step(movement, playerState, { time }, entity, ship, outfits, world,
-        platform) {
+    step(movement, { time }, entity, playerState,
+        ship, outfits, world, platform) {
+        if (!entity.components.has(PlayerShipSelector) && playerState === undefined) {
+            return;
+        }
         resolvePlayerDeath(movement, time, entity, ship, outfits, playerState,
             world, platform);
     }
@@ -918,16 +913,27 @@ function resolvePlayerRespawn(
                 const basicHull = gameData?.data.Ship.getCached(
                     BASIC_ESCAPE_POD_SHIP_ID);
                 if (!gameData || !basicHull || !playerState || !shipType) {
+                    if (gameData && !basicHull) {
+                        void gameData.data.Ship.get(BASIC_ESCAPE_POD_SHIP_ID).catch(() => {});
+                    }
                     movement.position = new Position(...death.wreckPosition);
                     movement.velocity = new Vector(0, 0);
                     return;
                 }
+                const missingOutfitIds: string[] = [];
                 const defaultOutfits = Object.entries(basicHull.outfits)
                     .map(([id, count]) => {
                         const outfit = gameData.data.Outfit.getCached(id);
-                        return outfit ? [outfit, count] as const : undefined;
+                        if (!outfit) {
+                            missingOutfitIds.push(id);
+                            return undefined;
+                        }
+                        return [outfit, count] as const;
                     });
-                if (defaultOutfits.some(entry => entry === undefined)) {
+                if (missingOutfitIds.length > 0) {
+                    for (const missingId of missingOutfitIds) {
+                        void gameData.data.Outfit.get(missingId).catch(() => {});
+                    }
                     movement.position = new Position(...death.wreckPosition);
                     movement.velocity = new Vector(0, 0);
                     return;
@@ -1112,22 +1118,13 @@ const RESPAWN_ARGS = [
 
 const PlayerRespawnSystem = new System({
     name: 'PlayerRespawnSystem',
-    args: [...RESPAWN_ARGS, PlayerShipSelector, Optional(ShipComponent),
+    args: [...RESPAWN_ARGS, Optional(ShipComponent),
         GetWorld, PlatformResource] as const,
     step(time, death, shield, armor, ionization, playerState, movement,
-        entity, entities, uuid, emit, _playerShip, shipType, world, platform) {
-        resolvePlayerRespawn(time, death, shield, armor, ionization, playerState,
-            movement, entity, entities, uuid, emit, shipType, world, platform);
-    },
-});
-
-/** The authoritative twin of PlayerRespawnSystem. See ServerPlayerDeathSystem. */
-const ServerPlayerRespawnSystem = new System({
-    name: 'ServerPlayerRespawnSystem',
-    args: [...RESPAWN_ARGS, PlayerStateComponent, Optional(ShipComponent),
-        GetWorld, PlatformResource] as const,
-    step(time, death, shield, armor, ionization, _playerState, movement,
-        entity, entities, uuid, emit, playerState, shipType, world, platform) {
+        entity, entities, uuid, emit, shipType, world, platform) {
+        if (!entity.components.has(PlayerShipSelector) && playerState === undefined) {
+            return;
+        }
         resolvePlayerRespawn(time, death, shield, armor, ionization, playerState,
             movement, entity, entities, uuid, emit, shipType, world, platform);
     },
@@ -1167,26 +1164,22 @@ export const DeathPlugin: Plugin = {
         world.addSystem(DamageSystem);
         world.addSystem(KnockbackSystem);
         world.addSystem(PlayerDeathSystem);
-        world.addSystem(ServerPlayerDeathSystem);
         world.addSystem(PlayerDestructionCompleteSystem);
         world.addSystem(PlayerDestructionFallbackSystem);
         world.addSystem(ShipZeroArmorSystem);
         world.addSystem(ExplodingFinishedSystem);
         world.addSystem(ShipDeathBlastSystem);
         world.addSystem(PlayerRespawnSystem);
-        world.addSystem(ServerPlayerRespawnSystem);
     },
     remove(world) {
         world.removeSystem(DamageSystem);
         world.removeSystem(KnockbackSystem);
         world.removeSystem(PlayerDeathSystem);
-        world.removeSystem(ServerPlayerDeathSystem);
         world.removeSystem(PlayerDestructionCompleteSystem);
         world.removeSystem(PlayerDestructionFallbackSystem);
         world.removeSystem(ShipZeroArmorSystem);
         world.removeSystem(ExplodingFinishedSystem);
         world.removeSystem(ShipDeathBlastSystem);
         world.removeSystem(PlayerRespawnSystem);
-        world.removeSystem(ServerPlayerRespawnSystem);
     }
 }

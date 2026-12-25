@@ -30,11 +30,12 @@ import {
 } from "./conquest_config";
 import { ConquestMatchControllerResource } from "./conquest_match";
 import { ControlStateEvent } from "./control_state_event";
-import { AppliedDamageEvent } from "./damage_events";
+import { AppliedDamageEvent, DisabledComponent } from "./damage_events";
 import { DestructionStartedComponent } from "./destruction_state";
 import { canJump, isVellosHullId, spendJumpFuel } from "./fuel";
 import { GameDataResource } from "./game_data_resource";
-import { ArmorComponent } from "./health_plugin";
+import { ArmorComponent, ShieldComponent } from "./health_plugin";
+import { LandingStateComponent } from "./landing_state";
 import { NpcAIComponent, NpcDepartureComponent } from "./npc_components";
 import { PlatformResource } from "./platform_plugin";
 import { PlayerShipSelector } from "./player_ship_plugin";
@@ -152,6 +153,12 @@ export type JumpState = t.TypeOf<typeof JumpStateCodec>;
 
 export const JumpStateComponent = new Component<JumpState>('JumpStateComponent');
 replicationPolicies.register(JumpStateComponent, { codec: JumpStateCodec, authority: 'owning-client' });
+
+interface JumpDamageWatchState {
+    jumpKey: string;
+    lastObservedHp: number;
+}
+const jumpDamageWatchByEntity = new WeakMap<Entity, JumpDamageWatchState>();
 
 /** Consumes the pending arrival bang once at the end of the arrival flash. */
 export function takeArrivalSound(state: Pick<ArrivingJumpState, 'arrivalSoundPending'>): string | undefined {
@@ -474,6 +481,7 @@ export function cancelJumpFlight(entity: Entity, movement: MovementState, physic
     entity.components.delete(JumpStateComponent);
     entity.components.delete(RemoteMovementPresentationComponent);
     entity.components.delete(NpcDepartureComponent);
+    jumpDamageWatchByEntity.delete(entity);
     movement.accelerating = 0;
     movement.turning = 0;
     movement.turnBack = false;
@@ -561,6 +569,13 @@ function tryInitiatePlayerJump(params: {
     if (isFfaMegaMode(playerState) || isFfaMegaRealmMode(realmMode)) {
         jumpRoute.route = [];
         refuse('mega_disabled');
+        return false;
+    }
+    if (
+        entity.components.get(DisabledComponent) === true
+        || entity.components.has(LandingStateComponent)
+        || entity.components.has(DestructionStartedComponent)
+    ) {
         return false;
     }
 
@@ -710,6 +725,8 @@ const InitiateJumpSystem = new System({
             || isFfaMegaMode(playerState)
             || jumpState
             || to === from
+            || entity.components.get(DisabledComponent) === true
+            || entity.components.has(LandingStateComponent)
             || entity.components.has(DestructionStartedComponent)
             || (armor && armor.current <= 0)
         ) {
@@ -748,13 +765,39 @@ export const JumpLifecycleSystem = new System({
         TimeResource, GameDataResource, Entities, GetEntity, UUID, Emit,
         Optional(PlayerStateComponent), Optional(ArmorComponent), PlayerShipSelector,
         Optional(ControlStateResource), Optional(ShipDataComponent), Optional(RealmModeResource),
-        Optional(SystemIdResource),
+        Optional(SystemIdResource), Optional(PlatformResource),
     ] as const,
     step(state, movement, physics, route, time, gameData, entities, entity, uuid, emit,
-        playerState, armor, _playerShip, controlState, shipData, realmMode, currentSystemId) {
-        if (armor && armor.current <= 0) {
+        playerState, armor, _playerShip, controlState, shipData, realmMode, currentSystemId,
+        platform) {
+        if (
+            (armor && armor.current <= 0)
+            || entity.components.get(DisabledComponent) === true
+            || entity.components.has(DestructionStartedComponent)
+        ) {
             cancelJumpFlight(entity, movement, physics);
+            emit(SoundEvent, { id: 'nova:128', stop: true });
             return;
+        }
+        // Client-side damage detection from server-replicated health deltas
+        // (mirrors planet_plugin LandingStateComponent cancellation, since
+        // AppliedDamageEvent is server-only for replicated ships).
+        const shield = entity.components.get(ShieldComponent);
+        if (platform === 'browser' && state.phase !== 'arriving' && (shield || armor)) {
+            const currentHp = (shield?.current ?? 0) + (armor?.current ?? 0);
+            const jumpKey = `${state.from}->${state.to}:${state.createdAt ?? state.phaseStartedAt}`;
+            const watch = jumpDamageWatchByEntity.get(entity);
+            if (watch && watch.jumpKey === jumpKey && currentHp < watch.lastObservedHp - 0.01) {
+                cancelJumpFlight(entity, movement, physics);
+                emit(JumpRefusedEvent, { reason: 'damage' as const });
+                emit(SoundEvent, { id: 'nova:128', stop: true });
+                emit(SoundEvent, { id: 'nova:130', stop: true });
+                emit(SoundEvent, { id: 'nova:153' });
+                return;
+            }
+            jumpDamageWatchByEntity.set(entity, { jumpKey, lastObservedHp: currentHp });
+        } else if (state.phase === 'arriving') {
+            jumpDamageWatchByEntity.delete(entity);
         }
         const conquest = isArenaMode(playerState);
         const { source, destination, coords } = resolveJumpSystemCoords(
@@ -881,11 +924,15 @@ export const NpcJumpLifecycleSystem = new System({
         Optional(StorylineNpcDepartureRecorderResource),
         Optional(ConquestBotTransferQueueResource),
         Optional(ConquestMatchControllerResource),
+        Optional(RealmModeResource),
     ] as const,
-    step(state, movement, physics, _npc, multiplayer, platform, entities, uuid, entity, time, gameData, recordDeparture, transferQueue, matchController) {
+    step(state, movement, physics, _npc, multiplayer, platform, entities, uuid, entity, time, gameData, recordDeparture, transferQueue, matchController, realmMode) {
         if (entity.components.has(PlayerShipSelector) || platform !== 'node' || multiplayer.owner !== 'server') return;
         if (
-            entity.components.has(DestructionStartedComponent)
+            isFfaMegaRealmMode(realmMode)
+            || matchController?.getRuleset() === 'ffa_mega'
+            || entity.components.get(DisabledComponent) === true
+            || entity.components.has(DestructionStartedComponent)
             || (entity.components.get(ArmorComponent)?.current ?? 1) <= 0
         ) {
             cancelJumpFlight(entity, movement, physics);

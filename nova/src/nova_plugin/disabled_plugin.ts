@@ -7,6 +7,7 @@ import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import {
+    MovementPhysics,
     MovementPhysicsComponent,
     MovementState,
     MovementStateComponent,
@@ -30,7 +31,13 @@ import { cancelJumpFlight } from './jump_plugin';
 import { GameDataResource } from './game_data_resource';
 import { OutfitsStateComponent } from './outfit_plugin';
 import { Platform, PlatformResource } from './platform_plugin';
-import { ShipComponent, ShipDataComponent } from './ship_plugin';
+import { PlayerShipSelector } from './player_ship_plugin';
+import {
+    getShipMovementPhysics,
+    ShipComponent,
+    ShipDataComponent,
+    ShipPhysicsComponent,
+} from './ship_plugin';
 import { WeaponsStateComponent } from './weapons_state';
 
 /**
@@ -81,6 +88,8 @@ export const RepairSystemOutfitComponent =
     new Component<{ enabled: boolean }>('RepairSystemOutfitComponent');
 const RepairAttemptStateComponent =
     new Component<{ nextAttemptAt: number }>('RepairAttemptStateComponent');
+const DisabledSavedPhysicsComponent =
+    new Component<MovementPhysics>('DisabledSavedPhysicsComponent');
 
 /** Local cadence for the Bible's deliberately non-specific "occasionally". */
 export const REPAIR_ATTEMPT_INTERVAL_MS = 5_000;
@@ -125,15 +134,33 @@ function ownsSimulation(
         || platform === 'browser' && multiplayer.owner === 'server');
 }
 
+function restoreDisabledPhysics(
+    entity: Parameters<typeof cancelJumpFlight>[0],
+    physics?: MovementPhysics,
+): void {
+    const saved = entity.components.get(DisabledSavedPhysicsComponent);
+    if (!saved) {
+        return;
+    }
+    entity.components.delete(DisabledSavedPhysicsComponent);
+    const shipPhysics = entity.components.get(ShipPhysicsComponent);
+    const restored = shipPhysics
+        ? getShipMovementPhysics(shipPhysics, entity.components.has(PlayerShipSelector))
+        : saved;
+    if (physics) {
+        physics.acceleration = restored.acceleration;
+        physics.maxVelocity = restored.maxVelocity;
+        physics.movementType = restored.movementType;
+        physics.turnRate = restored.turnRate;
+    } else {
+        entity.components.set(MovementPhysicsComponent, { ...restored });
+    }
+}
+
 function suppressMovementAndWeapons(
     entity: Parameters<typeof cancelJumpFlight>[0],
     movement: MovementState,
-    physics: {
-        acceleration: number,
-        maxVelocity: number,
-        movementType: MovementType,
-        turnRate: number,
-    },
+    physics: MovementPhysics,
     weapons: Map<string, {
         count: number,
         firing: boolean,
@@ -145,6 +172,30 @@ function suppressMovementAndWeapons(
     movement.turnBack = false;
     movement.turnTo = null;
     movement.targetSpeed = movement.velocity.length;
+
+    // Save the ship's real MovementPhysics once before overriding it for
+    // inertial drift, and subscribe to DisabledComponent deletion so repairing
+    // or server-replicated recovery restores full propulsion & turning immediately.
+    if (!entity.components.has(DisabledSavedPhysicsComponent)) {
+        entity.components.set(DisabledSavedPhysicsComponent, {
+            acceleration: physics.acceleration,
+            maxVelocity: physics.maxVelocity,
+            movementType: physics.movementType,
+            turnRate: physics.turnRate,
+        });
+        const subscription = entity.components.events.delete.subscribe(deleted => {
+            for (const [component] of deleted) {
+                if (component === DisabledComponent) {
+                    subscription.unsubscribe();
+                    restoreDisabledPhysics(
+                        entity,
+                        entity.components.get(MovementPhysicsComponent),
+                    );
+                    break;
+                }
+            }
+        });
+    }
 
     // Inertialess ships normally bend their velocity toward their heading
     // even at zero throttle. Disabled hulls must preserve their velocity, so
@@ -341,6 +392,7 @@ export const DisabledRecoverySystem = new System({
             entity.components.delete(DisabledComponent);
             entity.components.delete(DisabledLifecycleComponent);
             entity.components.delete(RepairAttemptStateComponent);
+            restoreDisabledPhysics(entity, entity.components.get(MovementPhysicsComponent));
             return;
         }
         if (lifecycle && armor.current > lifecycle.armorCeiling) {

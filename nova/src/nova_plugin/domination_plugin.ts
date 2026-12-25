@@ -25,8 +25,10 @@ import { SingletonComponent } from 'nova_ecs/world';
 import { v4 as uuidV4 } from 'uuid';
 import { resourceId } from '../common/resource_id';
 import { CombatAuthorityComponent } from './combat_resources';
+import { ConquestBotComponent, isArenaMode } from './conquest_config';
 import { DisabledComponent, PlayerDeathComponent } from './death_plugin';
 import { DestructionStartedComponent } from './destruction_state';
+import { EntityBudgetResource, reserveEntity } from './entity_budget';
 import { GameDataResource } from './game_data_resource';
 import {
     GovernmentFlags,
@@ -35,6 +37,7 @@ import {
 } from './govt_relations';
 import { ArmorComponent } from './health_plugin';
 import { recordFor } from './legal_record';
+import { AlienGuardianComponent } from './mega_system_plugin';
 import { executeSetOperations, parseSetExpression } from './ncb';
 import { createNcbHandlers } from './ncb_handlers';
 import {
@@ -51,6 +54,7 @@ import { makeNpc } from './make_npc';
 import { PlanetDataComponent } from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlayerState, PlayerStateComponent } from './player_state';
+import { isArenaRealmMode, RealmModeResource } from './realm';
 import { ShipDataComponent } from './ship_plugin';
 import { SystemIdResource } from './system_id_resource';
 import { TargetComponent } from './target_component';
@@ -416,6 +420,8 @@ export const DominationRequestSystem = new AsyncSystem({
         GetWorld,
         Optional(ShipDataComponent),
         Optional(SystemIdResource),
+        Optional(RealmModeResource),
+        Optional(EntityBudgetResource),
     ] as const,
     async step(
         request,
@@ -432,6 +438,8 @@ export const DominationRequestSystem = new AsyncSystem({
         world,
         shipData,
         systemId,
+        realmMode,
+        budget,
     ) {
         if (platform !== 'node' || multiplayer.owner === 'server') {
             return;
@@ -444,6 +452,17 @@ export const DominationRequestSystem = new AsyncSystem({
             return;
         }
         player.components.set(DominationSequenceComponent, request.sequence);
+
+        if (isArenaMode(state) || isArenaRealmMode(realmMode)) {
+            player.components.set(DominationOutcomeComponent, {
+                planetId: request.planetId,
+                planetName: request.planetId,
+                sequence: request.sequence,
+                status: 'rejected',
+                reason: 'Planetary domination is only available in Story Co-op.',
+            });
+            return;
+        }
 
         // Locate the target planet entity in this system
         let planetEntity = entities.get(request.planetUuid);
@@ -561,6 +580,9 @@ export const DominationRequestSystem = new AsyncSystem({
             const angle = (Math.PI * 2 * i) / Math.max(1, defenderShips.length);
             const radius = 240 + (i % 2) * 55;
             const defender = makeNpc(defenderShipData);
+            if (budget && !reserveEntity(budget, defender, 'ship', true)) {
+                break;
+            }
             const defenderUuid = uuidV4();
             defender.name = `${planetSnap.name} Defense ${defenderShipData.name}`;
             defender.components.set(MultiplayerData, { owner: 'server' });
@@ -774,7 +796,13 @@ export const MercySystem = new System({
 
         const kind = request.kind ?? 'mercy';
         const target = entities.get(request.target);
-        if (!target || request.target === playerUuid || !target.components.has(NpcAIComponent)) {
+        if (
+            !target
+            || request.target === playerUuid
+            || !target.components.has(NpcAIComponent)
+            || target.components.has(ConquestBotComponent)
+            || target.components.has(AlienGuardianComponent)
+        ) {
             player.components.set(MercyOutcomeComponent, {
                 target: request.target,
                 sequence: request.sequence,
@@ -792,8 +820,9 @@ export const MercySystem = new System({
                 provocation.attackersByVictimGovernment.get(targetGovt)?.delete(playerUuid);
                 provocation.threatReportsByGovernment.get(targetGovt)?.delete(playerUuid);
             }
-            if (target.components.get(TargetComponent)?.target === playerUuid) {
-                target.components.delete(TargetComponent);
+            const targetComp = target.components.get(TargetComponent);
+            if (targetComp && targetComp.target === playerUuid) {
+                targetComp.target = undefined;
             }
         };
 

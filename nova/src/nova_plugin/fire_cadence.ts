@@ -1,3 +1,24 @@
+/**
+ * In EV Nova, continuous 1-frame beams (Flower of Spring, Summer Bloom,
+ * Autumn Petal, Winter Tempest, BioRelay Laser) have Reload = 0 and
+ * Duration = 1 frame (33.33ms). Clamping both client shot accumulation and
+ * server FireCadence to at least one EV Nova frame (or shotDuration) prevents
+ * 0ms reload beams from spawning 16 beams/tick or exploiting 1000/s RoF.
+ */
+export const CONTINUOUS_BEAM_MIN_RELOAD_MS = 1000 / 30;
+
+export function resolveEffectiveReloadMs(
+    weapon: { type?: string; reload: number; shotDuration?: number },
+): number {
+    if (weapon.type === 'BeamWeaponData' && weapon.reload <= 0) {
+        return Math.max(
+            CONTINUOUS_BEAM_MIN_RELOAD_MS,
+            weapon.shotDuration || CONTINUOUS_BEAM_MIN_RELOAD_MS,
+        );
+    }
+    return weapon.reload;
+}
+
 export interface FireCadenceWeapon {
     /** Trusted server weapon data; times are milliseconds. */
     reload: number;

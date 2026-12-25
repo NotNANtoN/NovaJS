@@ -1,11 +1,6 @@
 import { Entities, GetEntity, UUID } from "nova_ecs/arg_types";
 import { Optional } from "nova_ecs/optional";
 import { PlatformResource } from "./platform_plugin";
-import { CollisionSystem } from "./collisions_plugin";
-import {
-    CollisionHitter,
-    CollisionHitterComponent,
-} from "./collision_interaction";
 import { AppliedDamageEvent, LastAttackerComponent, PlayerDeathComponent } from "./damage_events";
 import { DisabledComponent } from "./death_plugin";
 import { DestructionStartedComponent } from "./destruction_state";
@@ -15,8 +10,8 @@ import {
     SourceComponent,
 } from "./fire_weapon_plugin";
 import { parseLoggedShotEntityId } from "./fire_sync";
+import { areSameFleet } from "./fleet_lineage";
 import { ConquestBotComponent, isBotRogue } from "./conquest_config";
-import { HiredEscortComponent } from "./escort_plugin";
 import { RealmModeResource } from "./realm";
 import { WeaponsStateComponent } from "./weapons_state";
 import {
@@ -25,7 +20,6 @@ import {
     GovernmentRelationStore,
 } from "./govt_relations";
 import { ShipComponent } from "./ship_plugin";
-import { Query } from "nova_ecs/query";
 import { Resource } from "nova_ecs/resource";
 import { System } from "nova_ecs/system";
 import { SingletonComponent } from "nova_ecs/world";
@@ -49,6 +43,7 @@ import { TimeResource } from "nova_ecs/plugins/time_plugin";
 export const PROVOCATION_DAMAGE_FRACTION = 0.03;
 export const PROVOCATION_DECAY_MS = 60_000;
 export const RETALIATION_SWITCH_COOLDOWN_MS = 3_500;
+export const PROVOCATION_CLEANUP_INTERVAL_MS = 1_000;
 
 interface DamageAccumulator {
     damage: number;
@@ -80,6 +75,12 @@ export interface ProvocationState {
     readonly personalAttackersByVictim: Map<string, Map<string, number>>;
     readonly governmentProvocationsByVictim: Map<string, Set<string>>;
     readonly lastRetaliationSwitchAt: Map<string, number>;
+    /** Monotonic counter bumped whenever any provocation is recorded. */
+    version: number;
+    /** Timestamp of last periodic ProvocationCleanupSystem prune. */
+    lastCleanupAt?: number;
+    /** Players already cleared during their current PlayerDeathComponent lifetime. */
+    readonly cleanedDeadPlayers: Set<string>;
 }
 
 export function createProvocationState(): ProvocationState {
@@ -91,6 +92,9 @@ export function createProvocationState(): ProvocationState {
         personalAttackersByVictim: new Map(),
         governmentProvocationsByVictim: new Map(),
         lastRetaliationSwitchAt: new Map(),
+        version: 0,
+        lastCleanupAt: undefined,
+        cleanedDeadPlayers: new Set(),
     };
 }
 
@@ -114,6 +118,7 @@ export function recordPersonalProvocation(
         state.personalAttackersByVictim.set(victim, attackers);
     }
     attackers.set(attacker, now);
+    state.version++;
 }
 
 export function isPersonallyProvoked(
@@ -161,6 +166,7 @@ export function recordProvocation(
         }
         provocations.add(key);
     }
+    state.version++;
 }
 
 /**
@@ -276,9 +282,14 @@ export function clearProvocation(
 
 export function pruneProvocations(
     state: ProvocationState,
-    activeEntities: ReadonlySet<string>,
+    activeEntities: { has(key: string): boolean },
     now?: number,
 ): void {
+    for (const deadUuid of state.cleanedDeadPlayers) {
+        if (!activeEntities.has(deadUuid)) {
+            state.cleanedDeadPlayers.delete(deadUuid);
+        }
+    }
     for (const victim of state.lastRetaliationSwitchAt.keys()) {
         if (!activeEntities.has(victim)) {
             state.lastRetaliationSwitchAt.delete(victim);
@@ -371,35 +382,10 @@ export const ProvocationResource =
 
 export { NpcAIComponent } from "./npc_components";
 
-type DamageSourceEntry = readonly [
-    CollisionHitter,
-    string,
-    string | undefined,
-    { owner: string } | undefined,
-    ShipComponentData | undefined,
-    { target: string } | undefined,
-];
-
-type ShipComponentData = {
-    id: string,
-};
-
-const DamageSourcesQuery = new Query([
-    CollisionHitterComponent,
-    UUID,
-    Optional(SourceComponent),
-    Optional(OwnerComponent),
-    Optional(ShipComponent),
-    Optional(AttackIntentComponent),
-] as const, "NpcDamageSources");
-
 interface DamageAttribution {
     attacker: string;
     intendedTarget?: string;
 }
-
-const damageSourceByHitter =
-    new WeakMap<CollisionHitter, DamageAttribution>();
 
 function findShipUuid(
     start: string | undefined,
@@ -432,32 +418,6 @@ function findShipUuid(
     );
 }
 
-/**
- * Projectile and beam entities carry SourceComponent. Blasts reuse their
- * projectile's collision hitter but currently do not copy SourceComponent, so
- * this short-lived map preserves attribution across the explosion boundary.
- */
-const TrackDamageSourcesSystem = new System({
-    name: "TrackNpcDamageSources",
-    before: [CollisionSystem],
-    args: [DamageSourcesQuery, Entities, SingletonComponent] as const,
-    step(sources, entities) {
-        for (const [
-            hitter, uuid, source, owner, ship, intent,
-        ] of sources as DamageSourceEntry[]) {
-            const attacker = findShipUuid(source, entities)
-                ?? findShipUuid(owner?.owner, entities, new Set([uuid]))
-                ?? (ship ? uuid : undefined);
-            if (attacker) {
-                damageSourceByHitter.set(hitter, {
-                    attacker,
-                    intendedTarget: intent?.target,
-                });
-            }
-        }
-    },
-});
-
 export function resolveDamageSource(
     damager: string,
     entities: EntityMap,
@@ -471,40 +431,18 @@ export function resolveDamageSource(
                 .get(AttackIntentComponent)?.target,
         };
     }
-    const hitter = damageEntity?.components.get(CollisionHitterComponent);
-    const tracked = hitter ? damageSourceByHitter.get(hitter) : undefined;
     const attacker = findShipUuid(
         damageEntity?.components.get(SourceComponent),
         entities,
     ) ?? findShipUuid(
         damageEntity?.components.get(OwnerComponent)?.owner,
         entities,
-    ) ?? tracked?.attacker
-    ?? findShipUuid(parseLoggedShotEntityId(damager)?.source, entities);
+    ) ?? findShipUuid(parseLoggedShotEntityId(damager)?.source, entities);
     return attacker ? {
         attacker,
         intendedTarget: damageEntity?.components
-            .get(AttackIntentComponent)?.target ?? tracked?.intendedTarget,
+            .get(AttackIntentComponent)?.target,
     } : undefined;
-}
-
-function resolveFleetRootUuid(entities: EntityMap, shipUuid: string, ship: Entity): string {
-    let curUuid = shipUuid;
-    let curEnt: Entity | undefined = ship;
-    for (let hop = 0; hop < 2; hop++) {
-        if (!curEnt) {
-            break;
-        }
-        const parentUuid = curEnt.components.get(OwnerComponent)?.owner
-            ?? curEnt.components.get(HiredEscortComponent)?.ownerUuid
-            ?? curEnt.components.get(SourceComponent);
-        if (!parentUuid || parentUuid === curUuid) {
-            break;
-        }
-        curUuid = parentUuid;
-        curEnt = entities.get(parentUuid);
-    }
-    return curUuid;
 }
 
 function isValidExternalAttacker(
@@ -526,9 +464,7 @@ function isValidExternalAttacker(
 
     // Same-fleet splash/blast damage (own Carrier, sibling bay fighters, hired escorts)
     // must never trigger retaliation or provocation even in FFA.
-    const victimRoot = resolveFleetRootUuid(entities, victim.uuid, victim);
-    const attackerRoot = resolveFleetRootUuid(entities, attackerUuid, attacker);
-    if (victimRoot === attackerRoot) {
+    if (areSameFleet(victim.uuid, attackerUuid, entities)) {
         return false;
     }
 
@@ -722,15 +658,35 @@ function retaliate(
     }
 }
 
+function hasAnyProvocationState(state: ProvocationState): boolean {
+    return state.attackersByVictimGovernment.size > 0
+        || state.threatReportsByGovernment.size > 0
+        || state.damageByVictimAttacker.size > 0
+        || state.personalAttackersByVictim.size > 0
+        || state.governmentProvocationsByVictim.size > 0
+        || state.lastRetaliationSwitchAt.size > 0
+        || state.cleanedDeadPlayers.size > 0;
+}
+
 const ProvocationCleanupSystem = new System({
     name: "NpcProvocationCleanup",
     args: [Entities, ProvocationResource, SingletonComponent, TimeResource] as const,
     step(entities, provocations, _singleton, time) {
-        pruneProvocations(
-            provocations,
-            new Set([...entities].map(([uuid]) => uuid)),
-            time.time,
-        );
+        if (!hasAnyProvocationState(provocations)) {
+            return;
+        }
+        const lastAt = provocations.lastCleanupAt;
+        if (lastAt !== undefined && time.time >= lastAt && time.time - lastAt < PROVOCATION_CLEANUP_INTERVAL_MS) {
+            return;
+        }
+        provocations.lastCleanupAt = time.time;
+        for (const deadUuid of provocations.cleanedDeadPlayers) {
+            const ent = entities.get(deadUuid);
+            if (!ent || !ent.components.has(PlayerDeathComponent)) {
+                provocations.cleanedDeadPlayers.delete(deadUuid);
+            }
+        }
+        pruneProvocations(provocations, entities, time.time);
     },
 });
 
@@ -778,18 +734,21 @@ export function clearEntityHostility(
 }
 
 // On the authoritative server, the client's local PlayerDeathEvent is not
-// emitted. The replicated death marker lets hostility state be cleared in
-// both local and server worlds before the player can respawn.
+// emitted. The replicated death marker lets hostility state be cleared once
+// per death before the player can respawn (avoiding per-tick full-world sweeps).
 const PlayerDeathProvocationCleanupSystem = new System({
     name: "PlayerDeathProvocationCleanup",
     args: [PlayerDeathComponent, UUID, ProvocationResource, Entities] as const,
     step: (_death, uuid, provocations, entities) => {
+        if (provocations.cleanedDeadPlayers.has(uuid)) {
+            return;
+        }
+        provocations.cleanedDeadPlayers.add(uuid);
         clearEntityHostility(entities, provocations, uuid);
     },
 });
 
 export const NpcHostilitySystems = {
-    trackDamageSources: TrackDamageSourcesSystem,
     provocation: ProvocationSystem,
     cleanup: ProvocationCleanupSystem,
     playerDeathCleanup: PlayerDeathProvocationCleanupSystem,

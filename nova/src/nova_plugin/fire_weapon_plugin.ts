@@ -28,6 +28,7 @@ import { DestructionStartedComponent } from './destruction_state';
 import { EntityBudget, EntityBudgetResource } from './entity_budget';
 import { applyExitPoint, ExitPointData, getExitPointData } from './exit_point';
 import { FireLogShot, fireLogReplayTiming, loggedShotEntityId } from './fire_sync';
+import { areSameFleet, OwnerComponent, OwnerComponentType, SourceComponent } from './fleet_lineage';
 import { GameDataResource } from './game_data_resource';
 import { firstOrderWithFallback } from './guidance';
 import { ArmorComponent } from './health_plugin';
@@ -189,7 +190,7 @@ export function getRandomInCone(angle: number, count: number, rng: ShotRng) {
     return angles;
 }
 
-export const SourceComponent = new Component<string>('Source');
+export { OwnerComponent, SourceComponent };
 export const ShotSeedComponent = new Component<{ seed: number }>('ShotSeedComponent');
 export const ShotPresentationDelayComponent = new Component<number>('ShotPresentationDelay');
 
@@ -219,10 +220,6 @@ export function attackOriginLocked(
 ): boolean {
     return Boolean(destructionStarted) || (armorCurrent !== undefined && armorCurrent <= 0);
 }
-
-const OwnerComponentType = t.type({ owner: t.string });
-type OwnerComponentType = t.TypeOf<typeof OwnerComponentType>;
-export const OwnerComponent = new Component<OwnerComponentType>('Owner');
 
 const FireFromEntityQuery = new Query([
     Optional(WeaponsComponent), Entities, MovementStateComponent, AnimationComponent, UUID,
@@ -408,7 +405,14 @@ export abstract class WeaponEntry {
                 let closestUuid: string | undefined;
                 let distance2 = Infinity;
                 for (const [pdMovement, pdOwner, pdUuid, pdTarget] of this.runQuery(PointDefenseQuery)) {
-                    if ((pdOwner ?? { owner: pdUuid }) === owner) continue;
+                    const pdOwnerId = pdOwner?.owner ?? pdUuid;
+                    if (
+                        pdOwnerId === owner.owner
+                        || pdOwnerId === source
+                        || areSameFleet(pdUuid, source, entities)
+                    ) {
+                        continue;
+                    }
                     if (pdTarget?.target !== owner.owner && pdTarget?.target !== source) continue;
                     const newDistance2 = pdMovement.position.subtract(exitPoint).lengthSquared;
                     if (newDistance2 >= distance2) continue;

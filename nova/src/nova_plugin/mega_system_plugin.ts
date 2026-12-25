@@ -33,6 +33,7 @@ import {
 } from './death_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { EntityBudgetResource, reserveEntity } from './entity_budget';
+import { authorExternalImpulse } from './external_impulse';
 import { GameDataResource } from './game_data_resource';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import {
@@ -65,7 +66,7 @@ import { PlatformResource } from './platform_plugin';
 import { PlanetComponent, PlanetDataComponent } from './planet_plugin';
 import { PlayerStateComponent } from './player_state';
 import { isFfaMegaRealmMode, RealmModeResource } from './realm';
-import { markShipOutfitsHull, ShipComponent } from './ship_plugin';
+import { markShipOutfitsHull, ShipComponent, ShipStatFloorComponent } from './ship_plugin';
 import { Stat } from './stat';
 import { TargetComponent } from './target_component';
 
@@ -124,8 +125,16 @@ const ALIEN_GUARDIAN_MOCK_FALLBACK_HULLS: readonly AlienGuardianHullSpec[] = [
     { id: 'nova:128', callsign: 'Abyssal Sentinel' },
 ] as const;
 
+interface MegaPlanetLayoutSnapshotEntry {
+    readonly uuid: string;
+    readonly id: string;
+    readonly hasData: boolean;
+    readonly name: string;
+}
+
 interface MegaSystemRuntimeState {
     laidOutPlanetIds: string;
+    lastLayoutSnapshot: MegaPlanetLayoutSnapshotEntry[];
     lastCoronaNoticeByShip: Map<string, number>;
     lastPerimeterNoticeByShip: Map<string, number>;
     lastGuardianSpawnAt: number;
@@ -144,6 +153,7 @@ const MegaSystemRuntimeResource =
 function createMegaRuntime(): MegaSystemRuntimeState {
     return {
         laidOutPlanetIds: '',
+        lastLayoutSnapshot: [],
         lastCoronaNoticeByShip: new Map(),
         lastPerimeterNoticeByShip: new Map(),
         lastGuardianSpawnAt: -Infinity,
@@ -212,6 +222,27 @@ export const MegaSystemPlanetLayoutSystem = new System({
         if (!isFfaMegaRealmMode(realmMode) || planets.length === 0) {
             return;
         }
+        // Fast zero-allocation cache check: planets are static once laid out and loaded.
+        const prevSnap = runtime.lastLayoutSnapshot;
+        if (prevSnap.length === planets.length) {
+            let unchanged = true;
+            for (let i = 0; i < planets.length; i++) {
+                const row = planets[i]!;
+                const prev = prevSnap[i]!;
+                if (
+                    row[0] !== prev.uuid
+                    || row[1].id !== prev.id
+                    || Boolean(row[3]) !== prev.hasData
+                    || (row[1].name || row[3]?.name || '') !== prev.name
+                ) {
+                    unchanged = false;
+                    break;
+                }
+            }
+            if (unchanged) {
+                return;
+            }
+        }
         // Strip any wormholes or hypergates that may exist in retail Sol.
         const activePlanets: typeof planets = [];
         for (let i = 0; i < planets.length; i++) {
@@ -228,8 +259,15 @@ export const MegaSystemPlanetLayoutSystem = new System({
             activePlanets.push(row);
         }
         if (activePlanets.length === 0) {
+            runtime.lastLayoutSnapshot = [];
             return;
         }
+        runtime.lastLayoutSnapshot = activePlanets.map(row => ({
+            uuid: row[0],
+            id: row[1].id,
+            hasData: Boolean(row[3]),
+            name: row[1].name || row[3]?.name || '',
+        }));
 
         const regularPlanets = activePlanets.filter(row => !isMegaCustomPlanetId(row[1].id));
         const dwarfPlanets = activePlanets.filter(row => isMegaCustomPlanetId(row[1].id));
@@ -365,11 +403,12 @@ export const MegaSystemGravityAndSwarmSystem = new System({
         // 2) Subtle near-Sun gravity pull on living non-guardian ships ONLY inside 850u.
         const humanPlayers: Array<readonly [{ position: Position }, unknown]> = [];
         for (let i = 0; i < ships.length; i++) {
-            const [, , mov, mp, playerState, guardian, dying, playerDeath, , armor] = ships[i]!;
+            const [shipUuid, , mov, mp, playerState, guardian, dying, playerDeath, , armor] = ships[i]!;
             if (dying || playerDeath || (armor && armor.current <= 0)) {
                 continue;
             }
-            if (playerState && mp && mp.owner !== 'server') {
+            const isHumanClientOwned = Boolean(playerState && mp && mp.owner !== 'server');
+            if (isHumanClientOwned) {
                 humanPlayers.push([mov, playerState]);
             }
             if (guardian) {
@@ -377,7 +416,16 @@ export const MegaSystemGravityAndSwarmSystem = new System({
             }
             const [ax, ay] = computeSolarGravityAccelForShip(mov.position.x, mov.position.y);
             if (ax !== 0 || ay !== 0) {
-                mov.velocity = new Vector(mov.velocity.x + ax * dt, mov.velocity.y + ay * dt);
+                const dvx = ax * dt;
+                const dvy = ay * dt;
+                if (mp && mp.owner !== 'server') {
+                    const shipEnt = entities.get(shipUuid);
+                    if (shipEnt) {
+                        authorExternalImpulse(shipEnt, mov, mp.owner, time.time, dvx, dvy);
+                    }
+                } else {
+                    mov.velocity = new Vector(mov.velocity.x + dvx, mov.velocity.y + dvy);
+                }
             }
         }
 
@@ -788,15 +836,23 @@ export const MegaSystemBoundaryGuardianSystem = new System({
             // Boss-tier durability — scary strong, yet genuinely killable by maxed whales or coordinated fire!
             const shieldMax = Math.max(1_800, (cachedShip.physics.shield ?? 0) * 1.4);
             const armorMax = Math.max(1_200, (cachedShip.physics.armor ?? 0) * 1.3);
+            const shieldRecharge = Math.max(18, cachedShip.physics.shieldRecharge ?? 0);
+            const armorRecharge = Math.max(4, cachedShip.physics.armorRecharge ?? 0);
+            guardianEntity.components.set(ShipStatFloorComponent, {
+                shield: shieldMax,
+                armor: armorMax,
+                shieldRecharge,
+                armorRecharge,
+            });
             guardianEntity.components.set(ShieldComponent, new Stat({
                 current: shieldMax,
                 max: shieldMax,
-                recharge: Math.max(18, cachedShip.physics.shieldRecharge ?? 0),
+                recharge: shieldRecharge,
             }));
             guardianEntity.components.set(ArmorComponent, new Stat({
                 current: armorMax,
                 max: armorMax,
-                recharge: Math.max(4, cachedShip.physics.armorRecharge ?? 0),
+                recharge: armorRecharge,
             }));
 
             entities.set(uuid(), guardianEntity);

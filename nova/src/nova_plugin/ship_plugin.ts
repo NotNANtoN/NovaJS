@@ -100,18 +100,60 @@ ShipOutfitsProvider.query.stepExcludeComponent = ShipOutfitsHullComponent;
 
 export const ShipPhysicsComponent = new Component<ShipPhysics>('ShipPhysicsComponent');
 
+export interface ShipStatFloor {
+    shield?: number;
+    armor?: number;
+    shieldRecharge?: number;
+    armorRecharge?: number;
+}
+
+/**
+ * Optional minimum stat floors (e.g. boss-tier Alien Boundary Guardians)
+ * preserved whenever `ShipPhysicsProvider` or `rebuildShipOutfitComponents`
+ * recomputes derived shield/armor stats from raw hull + outfit data.
+ */
+export const ShipStatFloorComponent =
+    new Component<ShipStatFloor>('ShipStatFloorComponent');
+
+function applyShipStatFloors(
+    physics: ShipPhysics,
+    floors: ShipStatFloor | undefined,
+): ShipPhysics {
+    if (!floors) {
+        return physics;
+    }
+    if (floors.shield !== undefined) {
+        physics.shield = Math.max(physics.shield, floors.shield);
+    }
+    if (floors.armor !== undefined) {
+        physics.armor = Math.max(physics.armor, floors.armor);
+    }
+    if (floors.shieldRecharge !== undefined) {
+        physics.shieldRecharge = Math.max(physics.shieldRecharge, floors.shieldRecharge);
+    }
+    if (floors.armorRecharge !== undefined) {
+        physics.armorRecharge = Math.max(physics.armorRecharge, floors.armorRecharge);
+    }
+    return physics;
+}
+
 export const ShipPhysicsProvider = ProvideAsync({
     name: "ShipPhysicsProvider",
     provided: ShipPhysicsComponent,
-    args: [ShipDataComponent, GameDataResource, OutfitsStateComponent] as const,
-    update: [ShipDataComponent, OutfitsStateComponent],
-    async factory(shipData, gameData, outfitsState) {
+    args: [
+        ShipDataComponent,
+        GameDataResource,
+        OutfitsStateComponent,
+        Optional(ShipStatFloorComponent),
+    ] as const,
+    update: [ShipDataComponent, OutfitsStateComponent, ShipStatFloorComponent],
+    async factory(shipData, gameData, outfitsState, statFloors) {
         const physics = { ...shipData.physics };
         const outfits = await Promise.all(
             [...outfitsState].map(async ([id, { count }]) =>
                 [await gameData.data.Outfit.get(id), count] as const
             ));
-        return applyOutfitPhysics(physics, outfits);
+        return applyShipStatFloors(applyOutfitPhysics(physics, outfits), statFloors);
     }
 });
 
@@ -181,7 +223,10 @@ export async function rebuildShipOutfitComponents(
                 [await gameData.data.Outfit.get(id), count] as const
             ),
         );
-        const nextPhysics = applyOutfitPhysics({ ...shipData.physics }, loadedOutfits);
+        const nextPhysics = applyShipStatFloors(
+            applyOutfitPhysics({ ...shipData.physics }, loadedOutfits),
+            ship.components.get(ShipStatFloorComponent),
+        );
         ship.components.set(ShipPhysicsComponent, nextPhysics);
         ship.components.set(
             MovementPhysicsComponent,

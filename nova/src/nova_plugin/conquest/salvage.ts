@@ -21,8 +21,7 @@ import { BoardingNoticeComponent } from '../boarding_notice';
 import { AppliedDamageEvent, DeathEvent, LastAttackerComponent } from '../death_plugin';
 import { DestructionStartedComponent } from '../destruction_state';
 import { EntityBudgetResource, reserveEntity } from '../entity_budget';
-import { HiredEscortComponent } from '../escort_plugin';
-import { OwnerComponent, SourceComponent } from '../fire_weapon_plugin';
+import { areSameFleet } from '../fleet_lineage';
 import { GameDataResource } from '../game_data_resource';
 import { ArmorComponent, ShieldComponent } from '../health_plugin';
 import { resolveDamageSource } from '../npc_hostility';
@@ -112,6 +111,7 @@ export const ConquestBotDamageTelemetrySystem = new System({
         Optional(GameDataResource),
         Optional(TimeResource),
         Optional(PlayerStoreResource),
+        Optional(ConquestRuntimeResource),
     ] as const,
     step(
         { shield: shieldDamage, armor: armorDamage, damager },
@@ -124,6 +124,7 @@ export const ConquestBotDamageTelemetrySystem = new System({
         gameData,
         time,
         playerStore,
+        runtime,
     ) {
         if (platform !== 'node' || !isConquestPocketSystem(systemId)) {
             return;
@@ -152,36 +153,31 @@ export const ConquestBotDamageTelemetrySystem = new System({
         if (!attackerEnt || attackerEnt.components.has(DestructionStartedComponent)) {
             return;
         }
-        // Ignore own-fleet blast/friendly splashes (own bay fighters, hired escorts, parent carrier)
-        const victimOwner = victimEntity.components.get(OwnerComponent)?.owner
-            ?? victimEntity.components.get(HiredEscortComponent)?.ownerUuid
-            ?? victimEntity.components.get(SourceComponent);
-        const attackerOwner = attackerEnt.components.get(OwnerComponent)?.owner
-            ?? attackerEnt.components.get(HiredEscortComponent)?.ownerUuid
-            ?? attackerEnt.components.get(SourceComponent);
-        if (
-            attackerOwner === victimUuid
-            || victimOwner === attackerUuid
-            || (victimOwner !== undefined && attackerOwner === victimOwner)
-        ) {
+        // Ignore own-fleet blast/friendly splashes across full lineage (bay fighters, hired escorts, carrier, flagship).
+        if (areSameFleet(victimUuid, attackerUuid, entities)) {
             return;
         }
-        const attackerShip = attackerEnt.components.get(ShipComponent);
-        const attackerBot = attackerEnt.components.get(ConquestBotComponent);
-        const attackerProfile = evaluateShipCombatProfile({
-            shipId: attackerShip?.id,
-            botTier: attackerBot?.tier,
-            shipData: attackerEnt.components.get(ShipDataComponent),
-            shield: attackerEnt.components.get(ShieldComponent),
-            armor: attackerEnt.components.get(ArmorComponent),
-            weapons: attackerEnt.components.get(WeaponsStateComponent),
-            outfits: attackerEnt.components.get(OutfitsStateComponent),
-            ownedOutfits: attackerBot?.ownedOutfits,
-            movementPhysics: attackerEnt.components.get(MovementPhysicsComponent),
-            gameData,
-        });
+        let attackerRating = runtime?.shipCombatRatingByUuid.get(attackerUuid);
+        if (attackerRating === undefined) {
+            const attackerShip = attackerEnt.components.get(ShipComponent);
+            const attackerBot = attackerEnt.components.get(ConquestBotComponent);
+            const attackerProfile = evaluateShipCombatProfile({
+                shipId: attackerShip?.id,
+                botTier: attackerBot?.tier,
+                shipData: attackerEnt.components.get(ShipDataComponent),
+                shield: attackerEnt.components.get(ShieldComponent),
+                armor: attackerEnt.components.get(ArmorComponent),
+                weapons: attackerEnt.components.get(WeaponsStateComponent),
+                outfits: attackerEnt.components.get(OutfitsStateComponent),
+                ownedOutfits: attackerBot?.ownedOutfits,
+                movementPhysics: attackerEnt.components.get(MovementPhysicsComponent),
+                gameData,
+            });
+            attackerRating = attackerProfile.combatRating;
+            runtime?.shipCombatRatingByUuid.set(attackerUuid, attackerRating);
+        }
         brain.lastAttackerUuid = attackerUuid;
-        brain.lastAttackerRating = attackerProfile.combatRating;
+        brain.lastAttackerRating = attackerRating;
         brain.lastAttackerAt = now;
 
         const attackerMov = attackerEnt.components.get(MovementStateComponent);
@@ -201,7 +197,7 @@ export const ConquestBotDamageTelemetrySystem = new System({
                 lastSeenY: attackerMov?.position.y ?? 0,
                 lastSeenAt: now,
                 cameFromAngle,
-                lastCombatRating: attackerProfile.combatRating,
+                lastCombatRating: attackerRating,
                 grudgeUntil: now + CONQUEST_BOT_GRUDGE_ATTACK_TTL_MS,
                 attackedMeAt: now,
             },
@@ -280,19 +276,8 @@ export const ConquestFriendlyFireSystem = new System({
         if (!attackerEnt || attackerEnt.components.has(DestructionStartedComponent)) {
             return;
         }
-        // Ignore own-fleet blast/friendly splashes (own bay fighters, hired escorts, parent carrier)
-        const ffVictimEnt = entities.get(victimUuid);
-        const victimOwner = ffVictimEnt?.components.get(OwnerComponent)?.owner
-            ?? ffVictimEnt?.components.get(HiredEscortComponent)?.ownerUuid
-            ?? ffVictimEnt?.components.get(SourceComponent);
-        const attackerOwner = attackerEnt.components.get(OwnerComponent)?.owner
-            ?? attackerEnt.components.get(HiredEscortComponent)?.ownerUuid
-            ?? attackerEnt.components.get(SourceComponent);
-        if (
-            attackerOwner === victimUuid
-            || victimOwner === attackerUuid
-            || (victimOwner !== undefined && attackerOwner === victimOwner)
-        ) {
+        // Ignore own-fleet blast/friendly splashes across full lineage (bay fighters, hired escorts, carrier, flagship).
+        if (areSameFleet(victimUuid, attackerUuid, entities)) {
             return;
         }
         const attackerBot = attackerEnt.components.get(ConquestBotComponent);

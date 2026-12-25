@@ -8,13 +8,17 @@ import {
     MovementPhysicsComponent,
     MovementState,
 } from 'nova_ecs/plugins/movement_plugin';
-import { PlayerDeathComponent } from './damage_events';
+import { DisabledComponent, PlayerDeathComponent } from './damage_events';
 import { DestructionStartedComponent } from './destruction_state';
+import { isFfaMegaMode } from './conquest_config';
 import { approachTarget, FlightCommand, headingError, stoppingDistance } from './flight_controller';
 import { wrappedDelta } from './ai_steering';
 import { ArmorComponent, ShieldComponent } from './health_plugin';
 import { createBrakingJumpState, JumpStateComponent } from './jump_plugin';
+import { LandingStateComponent } from './landing_state';
 import { OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
+import { PlayerStateComponent } from './player_state';
+import { isFfaMegaRealmMode, RealmGameMode } from './realm';
 import {
     getShipMovementPhysics,
     ShipComponent,
@@ -162,11 +166,24 @@ export function initiateShipJump(
     to: string,
     now: number,
     requiresAdjacency = false,
-): void {
+    realmMode?: RealmGameMode,
+): boolean {
+    if (
+        !to
+        || to === from
+        || isFfaMegaRealmMode(realmMode)
+        || isFfaMegaMode(entity.components.get(PlayerStateComponent))
+        || entity.components.get(DisabledComponent) === true
+        || entity.components.has(LandingStateComponent)
+        || entity.components.has(DestructionStartedComponent)
+    ) {
+        return false;
+    }
     entity.components.set(
         JumpStateComponent,
         createBrakingJumpState(from, to, now, requiresAdjacency),
     );
+    return true;
 }
 
 /** Replace an entity's OutfitsStateComponent from a stock `{ [id]: count }` record. */

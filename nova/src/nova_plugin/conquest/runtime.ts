@@ -433,7 +433,6 @@ function planetRadiusFromHull(hull?: Hull): number {
     return 80;
 }
 
-const allPlanetsScratch: ConquestSystemPlanet[] = [];
 const cachedSystemPlanets = new WeakMap<object, Map<string, ConquestSystemPlanet[]>>();
 
 function fallbackOriginPlanetForSystem(systemId: string): ConquestSystemPlanet {
@@ -461,36 +460,36 @@ export function resolveConquestSystemPlanets(
     systemId: string,
     livePlanets: ReadonlyArray<ConquestPlanetRowInput>,
 ): ConquestSystemPlanet[] {
-    allPlanetsScratch.length = 0;
-    for (let i = 0; i < livePlanets.length; i++) {
-        const entry = livePlanets[i]!;
-        const entityUuid = entry[0];
-        const pos = entry[1].position;
-        const planet = entry[2];
-        const planetData = entry.length > 3 ? entry[3] : undefined;
-        const hull = entry.length > 4 ? entry[4] : undefined;
-        const flags = planet.flags ?? planetData?.flags;
-        const name = planet.name ?? planetData?.name ?? planet.id;
-        const inhabited = planet.inhabited !== false
-            && planetData?.inhabited !== false
-            && (flags === undefined || (flags & 0x0020) === 0);
-        const isStation = flags !== undefined
-            ? (flags & 0x0010) !== 0
-            : /\b(station|depot|orbital|starport)\b/i.test(name);
-        const canLand = inhabited && planet.canLand !== false;
-        allPlanetsScratch.push({
-            uuid: entityUuid,
-            id: planet.id,
-            name,
-            position: pos,
-            radius: planetRadiusFromHull(hull),
-            canLand,
-            isStation,
-            inhabited,
-        });
-    }
-    if (allPlanetsScratch.length > 0) {
-        return allPlanetsScratch;
+    if (livePlanets.length > 0) {
+        const liveList: ConquestSystemPlanet[] = new Array(livePlanets.length);
+        for (let i = 0; i < livePlanets.length; i++) {
+            const entry = livePlanets[i]!;
+            const entityUuid = entry[0];
+            const pos = entry[1].position;
+            const planet = entry[2];
+            const planetData = entry.length > 3 ? entry[3] : undefined;
+            const hull = entry.length > 4 ? entry[4] : undefined;
+            const flags = planet.flags ?? planetData?.flags;
+            const name = planet.name ?? planetData?.name ?? planet.id;
+            const inhabited = planet.inhabited !== false
+                && planetData?.inhabited !== false
+                && (flags === undefined || (flags & 0x0020) === 0);
+            const isStation = flags !== undefined
+                ? (flags & 0x0010) !== 0
+                : /\b(station|depot|orbital|starport)\b/i.test(name);
+            const canLand = inhabited && planet.canLand !== false;
+            liveList[i] = {
+                uuid: entityUuid,
+                id: planet.id,
+                name,
+                position: pos,
+                radius: planetRadiusFromHull(hull),
+                canLand,
+                isStation,
+                inhabited,
+            };
+        }
+        return liveList;
     }
     let perGameData = cachedSystemPlanets.get(gameData);
     if (!perGameData) {

@@ -642,6 +642,7 @@ function steerBotTowardOrePickup(params: {
     entities: EntityMap;
     nowMs: number;
     isFfa: boolean;
+    isMega: boolean;
     selfRating: number;
     oreMov: MovementState;
 }): void {
@@ -659,6 +660,7 @@ function steerBotTowardOrePickup(params: {
         entities: params.entities,
         nowMs: params.nowMs,
         isFfa: params.isFfa,
+        isMega: params.isMega,
         selfRating: params.selfRating,
         desiredHeadingRad: headingFromVector(
             wrappedDelta(params.movement.position.x, params.oreMov.position.x),
@@ -994,7 +996,7 @@ function steerBotWithContextEvasion(params: {
     entities: EntityMap;
     nowMs: number;
     isFfa: boolean;
-    isMega?: boolean;
+    isMega: boolean;
     selfRating: number;
     desiredHeadingRad: number;
     targetPos?: Position;
@@ -1017,7 +1019,7 @@ function steerBotWithContextEvasion(params: {
         entities,
         nowMs,
         isFfa,
-        isMega = false,
+        isMega,
         selfRating,
         desiredHeadingRad,
         targetPos,
@@ -1739,7 +1741,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     || planetDanger > selfProfile.combatRating * 0.90;
 
                 const hasUnsellableOriginCargo = totalCarriedCargoTons(botState) > 0;
-                const links = conquestLinksFor(systemId);
+                const links = conquestLinksFor(systemId, ruleset);
                 let preferredJumpSystem: string | undefined;
                 if (wasEscaping || hasUnsellableOriginCargo) {
                     preferredJumpSystem = pickCommittedJumpDestination(
@@ -1750,6 +1752,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         isFfa,
                         false,
                         true,
+                        ruleset,
                     );
                 }
 
@@ -1980,6 +1983,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     entities,
                     nowMs: time.time,
                     isFfa,
+                    isMega,
                     selfRating: selfProfile.combatRating,
                     desiredHeadingRad: jumpHeading.angle,
                     evadeHostiles: isEscaping || retreatRecommended,
@@ -1988,7 +1992,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 });
                 return;
             }
-            initiateShipJump(botEntity, systemId, destSystem, time.time);
+            initiateShipJump(botEntity, systemId, destSystem, time.time, false, isMega ? 'ffa_mega' : undefined);
         };
 
         if (isMega) {
@@ -2174,6 +2178,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         entities,
                         nowMs: time.time,
                         isFfa,
+                        isMega,
                         selfRating: selfProfile.combatRating,
                         desiredHeadingRad: movement.rotation.angle,
                         evadeHostiles: true,
@@ -2206,6 +2211,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         entities,
                         nowMs: time.time,
                         isFfa,
+                        isMega,
                         selfRating: selfProfile.combatRating,
                         desiredHeadingRad: toPlanetRad,
                         targetPos: destPlanet.position,
@@ -2265,6 +2271,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         entities,
                         nowMs: time.time,
                         isFfa,
+                        isMega,
                         selfRating: selfProfile.combatRating,
                         desiredHeadingRad: orbitRad,
                         evadeHostiles: true,
@@ -2413,6 +2420,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     entities,
                     nowMs: time.time,
                     isFfa,
+                    isMega,
                     selfRating: selfProfile.combatRating,
                     desiredHeadingRad: toDestRad,
                     targetPos: destPlanet.position,
@@ -2527,6 +2535,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             entities,
                             nowMs: time.time,
                             isFfa,
+                            isMega,
                             selfRating: selfProfile.combatRating,
                             oreMov: valuableOre.movement,
                         });
@@ -2584,6 +2593,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     entities,
                     nowMs: time.time,
                     isFfa,
+                    isMega,
                     selfRating: selfProfile.combatRating,
                     desiredHeadingRad: headingFromVector(pdx, pdy),
                     targetPos: harvestPlanet.position,
@@ -2721,6 +2731,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         entities,
                         nowMs: time.time,
                         isFfa,
+                        isMega,
                         selfRating: selfProfile.combatRating,
                         desiredHeadingRad: headingFromVector(
                             wrappedDelta(posX, upgradePlanet.position.x),
@@ -2827,6 +2838,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         entities,
                         nowMs: time.time,
                         isFfa,
+                        isMega,
                         selfRating: selfProfile.combatRating,
                         oreMov: bestOre.movement,
                     });
@@ -2935,6 +2947,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             entities,
                             nowMs: time.time,
                             isFfa,
+                            isMega,
                             selfRating: selfProfile.combatRating,
                             oreMov: bestOre.movement,
                         });
@@ -2990,6 +3003,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                 entities,
                                 nowMs: time.time,
                                 isFfa,
+                                isMega,
                                 selfRating: selfProfile.combatRating,
                                 desiredHeadingRad: cmd.turnTo ? cmd.turnTo.angle : leadAngle.angle,
                                 targetPos: closestRockMov.position,
@@ -3050,6 +3064,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             botIdx,
                             isFfa,
                             inEnemyHomeSystem,
+                            false,
+                            ruleset,
                         );
                         if (relocateDest && (time.time - botState.lastModeSwitchAt) >= 2_500) {
                             executeJumpToward(relocateDest, 'gather', BOT_ESCAPE_JUMP_DISTANCE, false);
@@ -3116,6 +3132,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             entities,
                             nowMs: time.time,
                             isFfa,
+                            isMega,
                             selfRating: selfProfile.combatRating,
                             oreMov: valuableOre.movement,
                         });
@@ -3154,7 +3171,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     ) {
                         brain.jumpDestination = raidDestSystem;
                         brain.jumpArrivalMode = isFfa ? 'gather' : 'attack';
-                        initiateShipJump(botEntity, systemId, raidDestSystem, time.time);
+                        initiateShipJump(botEntity, systemId, raidDestSystem, time.time, false, isMega ? 'ffa_mega' : undefined);
                         break;
                     }
                     const leaderMov = leaderEnt.components.get(MovementStateComponent);
@@ -3171,6 +3188,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             entities,
                             nowMs: time.time,
                             isFfa,
+                            isMega,
                             selfRating: selfProfile.combatRating,
                             desiredHeadingRad: headingFromVector(
                                 wrappedDelta(posX, leaderMov.position.x),
@@ -3195,7 +3213,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 } else {
                     brain.jumpDestination = raidDestSystem;
                     brain.jumpArrivalMode = arrivalMode;
-                    initiateShipJump(botEntity, systemId, raidDestSystem, time.time);
+                    initiateShipJump(botEntity, systemId, raidDestSystem, time.time, false, isMega ? 'ffa_mega' : undefined);
                     if (botState.squadId) {
                         for (const [allyUuid, allyState, , , , , , allyDisabled, , , allyEnt] of bots) {
                             if (
@@ -3208,7 +3226,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                 const allyBrain = getOrCreateConquestBotBrain(allyEnt);
                                 allyBrain.jumpDestination = raidDestSystem;
                                 allyBrain.jumpArrivalMode = arrivalMode;
-                                initiateShipJump(allyEnt, systemId, raidDestSystem, time.time);
+                                initiateShipJump(allyEnt, systemId, raidDestSystem, time.time, false, isMega ? 'ffa_mega' : undefined);
                             }
                         }
                     }
@@ -3291,6 +3309,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             entities,
                             nowMs: time.time,
                             isFfa,
+                            isMega,
                             selfRating: selfProfile.combatRating,
                             oreMov: valuableOre.movement,
                         });

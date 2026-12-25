@@ -59,7 +59,11 @@ import { ArmorComponent } from './health_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { randomShotSeed } from './shot_rng';
 import { OutfitsStateComponent } from './outfit_plugin';
-import { FireCadence, FireCadenceShotContext } from './fire_cadence';
+import {
+    FireCadence,
+    FireCadenceShotContext,
+    resolveEffectiveReloadMs,
+} from './fire_cadence';
 import { DisabledComponent, PlayerDeathComponent } from './death_plugin';
 import { JumpStateComponent } from './jump_plugin';
 import { LandingStateComponent } from './landing_state';
@@ -383,13 +387,7 @@ function addShotsOwed(weapon: WeaponData, state: WeaponState,
     localState: WeaponLocalState, time: Time, reloadingBurst: boolean,
     maxFireCalls: number) {
     const count = getWeaponCount(state);
-    // In EV Nova, continuous 1-frame beams (Flower of Spring, Summer Bloom,
-    // Autumn Petal, Winter Tempest, BioRelay Laser) have Reload = 0 and
-    // Duration = 1 frame (33.33ms). Using 0ms reload would spawn 16 beams per
-    // single frame (960/sec), exhausting EntityBudget and overflowing cadence.
-    const baseReload = weapon.type === 'BeamWeaponData' && weapon.reload <= 0
-        ? Math.max(1000 / 30, weapon.shotDuration || 1000 / 30)
-        : weapon.reload;
+    const baseReload = resolveEffectiveReloadMs(weapon);
     const reloadTime = reloadingBurst ? weapon.burstReload : baseReload;
     const callsPerReload = reloadingBurst || weapon.fireSimultaneously ? 1 : count;
     const deltaMs = Math.max(0, time.delta_ms);
@@ -589,7 +587,7 @@ export function weaponShotRateCeiling(
     installedCount: number,
 ): number {
     const count = Math.max(1, Math.floor(installedCount));
-    const reload = Math.max(1, weapon.reload);
+    const reload = Math.max(1, resolveEffectiveReloadMs(weapon));
     const sustained = Math.ceil(1000 / reload) * count;
     const burst = weapon.burstCount > 0
         ? weapon.burstCount * count : count;
@@ -916,7 +914,7 @@ export const ServerFireIntentSystem = new System({
                 if (weaponsJammed && !isPointDefenseGuidance(weapon.data.guidance)) continue;
                 try {
                     local.cadence.setWeapon(id, {
-                        reload: weapon.data.reload,
+                        reload: resolveEffectiveReloadMs(weapon.data),
                         burstReload: weapon.data.burstReload,
                         burstCount: weapon.data.burstCount,
                         fireSimultaneously: weapon.data.fireSimultaneously,

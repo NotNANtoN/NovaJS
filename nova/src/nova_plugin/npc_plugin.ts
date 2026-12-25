@@ -1,4 +1,5 @@
 import { ShipData } from "novadatainterface/ShipData";
+import { OutfitData } from "novadatainterface/OutfitData";
 import { GameDataInterface } from "novadatainterface/GameDataInterface";
 import { Emit, Entities, GetEntity, UUID } from "nova_ecs/arg_types";
 import { Plugin } from "nova_ecs/plugin";
@@ -8,17 +9,23 @@ import {
     MovementPhysicsComponent,
     MovementState,
     MovementStateComponent,
+    MovementSystem,
 } from "nova_ecs/plugins/movement_plugin";
 import { Optional } from "nova_ecs/optional";
 import { PlatformResource } from "./platform_plugin";
 import { TimeResource } from "nova_ecs/plugins/time_plugin";
 import { Query } from "nova_ecs/query";
+import { Resource } from "nova_ecs/resource";
 import { System } from "nova_ecs/system";
+import { SingletonComponent } from "nova_ecs/world";
 import { Angle } from "nova_ecs/datatypes/angle";
+import { BoardingNoticeComponent } from "./boarding_notice";
+import { CombatAuthorityComponent } from "./combat_resources";
 import { DisabledComponent, PlayerDeathComponent } from "./death_plugin";
 import { wrappedDelta } from "./ai_steering";
 import { ArmorComponent, ShieldComponent } from "./health_plugin";
 import { DestructionStartedComponent } from "./destruction_state";
+import { HiredEscortComponent } from "./fleet_lineage";
 import {
     GovernmentData,
     GovernmentFlags,
@@ -38,7 +45,10 @@ import {
     createProvocationState,
     isPersonallyProvoked,
     isProvoked,
+    recordPersonalProvocation,
+    recordProvocation,
 } from "./npc_hostility";
+import { OutfitsState, OutfitsStateComponent } from "./outfit_plugin";
 import {
     addNpcAIPhases,
     ChooseRandomTargetAIPhase,
@@ -63,8 +73,8 @@ import {
 } from "./npc_fighter_ai";
 import { makeNpc } from "./make_npc";
 import { createMinerSystems, MiningShipProvider } from "./miner_ai";
-import { PlayerState, PlayerStateComponent } from "./player_state";
-import { isCriminal, recordFor } from "./legal_record";
+import { PlayerState, PlayerStateComponent, releaseCargo } from "./player_state";
+import { applyCrime, isCriminal, recordFor } from "./legal_record";
 import { approachTarget } from "./flight_controller";
 import { PlanetComponent } from "./planet_plugin";
 import {
@@ -73,8 +83,10 @@ import {
 } from "./jump_plugin";
 import { SystemIdResource } from "./system_id_resource";
 import { CloakStateComponent } from "./cloaking_plugin";
-import { ConquestBotComponent } from "./conquest_config";
+import { ConquestBotComponent, isArenaMode } from "./conquest_config";
+import { isArenaRealmMode, RealmModeResource } from "./realm";
 import { fnv1a32 } from "../common/hash";
+import { resourceId } from "../common/resource_id";
 export {
     ChooseRandomTargetAIPhase,
     ChooseRandomTargetComponent,
@@ -419,6 +431,57 @@ function hasUnresolvedTargetGovernment(
     });
 }
 
+const IDLE_TARGET_RECHECK_MS = 500;
+
+interface NpcTargetLookupCache {
+    frame: number;
+    time: number;
+    count: number;
+    byUuid: Map<string, TargetCandidate>;
+    provocationVersionByNpc: Map<string, number>;
+}
+
+const NpcTargetLookupCacheResource =
+    new Resource<NpcTargetLookupCache>("NpcTargetLookupCache");
+
+function createNpcTargetLookupCache(): NpcTargetLookupCache {
+    return {
+        frame: -1,
+        time: NaN,
+        count: -1,
+        byUuid: new Map(),
+        provocationVersionByNpc: new Map(),
+    };
+}
+
+function getCandidateLookupMap(
+    cache: NpcTargetLookupCache | undefined,
+    targets: readonly TargetCandidate[],
+    frame: number,
+    time: number,
+): Map<string, TargetCandidate> {
+    if (cache) {
+        if (cache.frame === frame && cache.time === time && cache.count === targets.length) {
+            return cache.byUuid;
+        }
+        cache.byUuid.clear();
+        for (let i = 0; i < targets.length; i++) {
+            const cand = targets[i]!;
+            cache.byUuid.set(cand[0], cand);
+        }
+        cache.frame = frame;
+        cache.time = time;
+        cache.count = targets.length;
+        return cache.byUuid;
+    }
+    const map = new Map<string, TargetCandidate>();
+    for (let i = 0; i < targets.length; i++) {
+        const cand = targets[i]!;
+        map.set(cand[0], cand);
+    }
+    return map;
+}
+
 export const ChooseRandomTargetAI = new System({
     name: 'ChooseRandomTarget',
     during: [ChooseRandomTargetAIPhase],
@@ -428,10 +491,11 @@ export const ChooseRandomTargetAI = new System({
         GovtComponent, NpcAIComponent, NpcCombatRoleComponent,
         Optional(ShipDataComponent),
         Optional(DestructionStartedComponent),
-        Optional(ArmorComponent)] as const,
+        Optional(ArmorComponent),
+        Optional(NpcTargetLookupCacheResource)] as const,
     step(target, targets, randomTargetData, time, uuid, movementState, entities,
         relationStore, provocations, multiplayer, platform, government,
-        _npcAI, combatRole, shipData, destructionStarted, armor) {
+        _npcAI, combatRole, shipData, destructionStarted, armor, lookupCache) {
         if (platform !== "node" || multiplayer.owner !== "server") {
             return;
         }
@@ -440,9 +504,11 @@ export const ChooseRandomTargetAI = new System({
             return;
         }
 
+        const candidateByUuid = getCandidateLookupMap(lookupCache, targets, time.frame, time.time);
         const currentCandidate = target.target
-            ? targets.find(candidate => candidate[0] === target.target)
+            ? candidateByUuid.get(target.target)
             : undefined;
+        let invalidatedCurrentTarget = false;
         if (target.target && (
             target.target === uuid
             || !currentCandidate
@@ -460,22 +526,35 @@ export const ChooseRandomTargetAI = new System({
             ) === "ally"
         )) {
             target.target = undefined;
+            invalidatedCurrentTarget = true;
         }
 
-        if ((randomTargetData.nextTime ?? 0) > time.time &&
-            target.target && entities.has(target.target)) {
+        const lastProvVersion = lookupCache?.provocationVersionByNpc.get(uuid);
+        const provocationChanged = lastProvVersion !== provocations.version
+            && (lastProvVersion !== undefined || provocations.version > 0);
+        if (
+            !invalidatedCurrentTarget
+            && !provocationChanged
+            && (randomTargetData.nextTime ?? 0) > time.time
+            && (target.target ? entities.has(target.target) : true)
+        ) {
             return;
         }
 
+        const retryDelayMs = randomTargetData.interval > 0 ? 100 : 0;
         const selfGovernment = relationStore.getCached(government.id);
         if (!selfGovernment) {
             // Government data is asynchronous. Retry promptly once it has
             // arrived instead of waiting for the normal target interval.
-            randomTargetData.nextTime = time.time + 100;
+            randomTargetData.nextTime = time.time + retryDelayMs;
             target.target = undefined;
             return;
         }
 
+        lookupCache?.provocationVersionByNpc.set(uuid, provocations.version);
+        const idleInterval = randomTargetData.interval > 0
+            ? Math.min(randomTargetData.interval, IDLE_TARGET_RECHECK_MS)
+            : 0;
         randomTargetData.nextTime = time.time + randomTargetData.interval;
         const profile = shipData ? getShipAIProfile(shipData) : undefined;
         const validTargets = getValidTargets(
@@ -497,7 +576,7 @@ export const ChooseRandomTargetAI = new System({
         )) {
             // Incomplete government JSON must not dump a live lock. Retry
             // picking a *new* target shortly; keep whoever we already have.
-            randomTargetData.nextTime = time.time + 100;
+            randomTargetData.nextTime = time.time + retryDelayMs;
             return;
         }
 
@@ -514,9 +593,6 @@ export const ChooseRandomTargetAI = new System({
             return;
         }
 
-        const candidateByUuid = new Map(
-            targets.map(candidate => [candidate[0], candidate] as const),
-        );
         if (!returningFire && shipData && selfGovernment.maxOdds !== undefined
             && validTargets.length > 0) {
             const targetIds = new Set(validTargets);
@@ -536,7 +612,7 @@ export const ChooseRandomTargetAI = new System({
                 .filter(candidate => targetIds.has(candidate[0]));
             if ([...friendCandidates, ...enemyCandidates]
                 .some(candidate => combatStrengthOf(candidate) === undefined)) {
-                randomTargetData.nextTime = time.time + 100;
+                randomTargetData.nextTime = time.time + retryDelayMs;
                 return;
             }
             const friends = friendCandidates
@@ -549,6 +625,7 @@ export const ChooseRandomTargetAI = new System({
                 selfGovernment.maxOdds,
             )) {
                 target.target = undefined;
+                randomTargetData.nextTime = time.time + idleInterval;
                 return;
             }
         }
@@ -590,6 +667,9 @@ export const ChooseRandomTargetAI = new System({
         }
 
         target.target = bestTargetUuid;
+        if (!bestTargetUuid) {
+            randomTargetData.nextTime = time.time + idleInterval;
+        }
     }
 });
 
@@ -885,6 +965,373 @@ const WanderAI = new System({
 });
 
 
+export const CUSTOMS_SCAN_DISTANCE = 350;
+export const CUSTOMS_SCAN_COOLDOWN_MS = 30_000;
+const CUSTOMS_SCAN_TICK_INTERVAL_MS = 500;
+const OUTFIT_ILLEGAL_FLAG = 0x0100;
+
+interface CustomsScanState {
+    lastTickAt?: number;
+    readonly lastScanByPair: Map<string, number>;
+}
+
+const CustomsScanStateResource =
+    new Resource<CustomsScanState>("NpcCustomsScanState");
+
+function createCustomsScanState(): CustomsScanState {
+    return {
+        lastTickAt: undefined,
+        lastScanByPair: new Map(),
+    };
+}
+
+export interface ContrabandDetectionResult {
+    hasContraband: boolean;
+    illegalHolds: Array<{
+        commodity: string;
+        tons: number;
+        originPlanetId?: string | null;
+    }>;
+    illegalMissionCargo: boolean;
+    illegalOutfits: string[];
+}
+
+function scanMaskMatches(itemMask: number | undefined, govtMask: number): boolean {
+    if (!itemMask) {
+        return false;
+    }
+    return govtMask === 0 || (itemMask & govtMask) !== 0;
+}
+
+/**
+ * Inspect a player's cargo holds and installed outfits against a patrolling
+ * government's `scanMask` (EV Nova gövt/ScanMask + ScanFine enforcement).
+ */
+export function detectPlayerContraband(
+    playerState: PlayerState,
+    outfits: OutfitsState | undefined,
+    govt: GovernmentData,
+    gameData: GameDataInterface,
+): ContrabandDetectionResult {
+    const govtScanMask = (govt as GovernmentData & { scanMask?: number }).scanMask ?? 0;
+    const illegalHolds: ContrabandDetectionResult['illegalHolds'] = [];
+    let illegalMissionCargo = false;
+    const illegalOutfits: string[] = [];
+
+    const junkTable = gameData.data.Junk;
+    for (let i = 0; i < playerState.holds.length; i++) {
+        const hold = playerState.holds[i]!;
+        if (!(hold.tons > 0)) {
+            continue;
+        }
+        if (hold.isMissionCargo) {
+            for (let m = 0; m < playerState.activeMissions.length; m++) {
+                const active = playerState.activeMissions[m]!;
+                if (active.state !== 'active') continue;
+                const missionMask = (active.missionData as { scanMask?: number } | undefined)?.scanMask;
+                if (scanMaskMatches(missionMask, govtScanMask)) {
+                    illegalMissionCargo = true;
+                    break;
+                }
+            }
+            continue;
+        }
+        let junk: { id: string; name: string; lcName?: string; scanMask: number } | undefined =
+            junkTable?.getCached?.(hold.commodity);
+        if (junk && junk.id === 'default' && hold.commodity !== 'default') {
+            junk = undefined;
+        }
+        if (!junk && junkTable) {
+            const needle = hold.commodity.toLowerCase();
+            const mapValues = (junkTable as unknown as {
+                map?: Map<string, { id: string; name: string; lcName?: string; scanMask: number }>;
+            }).map?.values();
+            const candidates = junkTable.gotten && Object.keys(junkTable.gotten).length > 0
+                ? Object.values(junkTable.gotten)
+                : (mapValues ? [...mapValues] : []);
+            for (const candidate of candidates) {
+                if (
+                    candidate
+                    && (candidate.name.toLowerCase() === needle
+                        || candidate.lcName?.toLowerCase() === needle
+                        || candidate.id === hold.commodity)
+                ) {
+                    junk = candidate;
+                    break;
+                }
+            }
+        }
+        if (junk && scanMaskMatches(junk.scanMask, govtScanMask)) {
+            illegalHolds.push({
+                commodity: hold.commodity,
+                tons: hold.tons,
+                originPlanetId: hold.originPlanetId ?? null,
+            });
+        }
+    }
+
+    if (outfits && outfits.size > 0) {
+        for (const [outfitId, { count }] of outfits) {
+            if (count <= 0) continue;
+            const outfit = gameData.data.Outfit?.getCached?.(outfitId) as
+                (OutfitData & { scanMask?: number }) | undefined;
+            if (!outfit) continue;
+            const illegalByMask = scanMaskMatches(outfit.scanMask, govtScanMask);
+            const illegalByFlag = Boolean((outfit.flags ?? 0) & OUTFIT_ILLEGAL_FLAG);
+            if (illegalByMask || illegalByFlag) {
+                illegalOutfits.push(outfit.name || outfitId);
+            }
+        }
+    }
+
+    return {
+        hasContraband: illegalHolds.length > 0 || illegalMissionCargo || illegalOutfits.length > 0,
+        illegalHolds,
+        illegalMissionCargo,
+        illegalOutfits,
+    };
+}
+
+const CustomsPatrolsQuery = new Query([
+    UUID,
+    MovementStateComponent,
+    GovtComponent,
+    NpcAIComponent,
+    NpcCombatRoleComponent,
+    MultiplayerData,
+    Optional(DisabledComponent),
+    Optional(DestructionStartedComponent),
+    Optional(ArmorComponent),
+    Optional(JumpStateComponent),
+    Optional(ConquestBotComponent),
+    Optional(HiredEscortComponent),
+] as const, "NpcCustomsPatrols");
+
+const CustomsPlayersQuery = new Query([
+    UUID,
+    MovementStateComponent,
+    PlayerStateComponent,
+    MultiplayerData,
+    Optional(OutfitsStateComponent),
+    Optional(PlayerDeathComponent),
+    Optional(DestructionStartedComponent),
+    Optional(JumpStateComponent),
+    Optional(CloakStateComponent),
+] as const, "NpcCustomsPlayers");
+
+/**
+ * Story Co-op customs enforcement: military patrols belonging to a government
+ * with `scanFine > 0` scan nearby human pilots for contraband cargo or illegal
+ * outfits, issuing fines, confiscating non-mission contraband, updating legal
+ * records, and turning hostile if the pilot cannot pay or becomes wanted.
+ */
+export const NpcCustomsScanSystem = new System({
+    name: "NpcCustomsScanSystem",
+    after: [MovementSystem],
+    before: [ChooseRandomTargetAIPhase],
+    args: [
+        SingletonComponent,
+        CustomsPatrolsQuery,
+        CustomsPlayersQuery,
+        Entities,
+        GovernmentRelationResource,
+        ProvocationResource,
+        GameDataResource,
+        TimeResource,
+        PlatformResource,
+        CustomsScanStateResource,
+        Optional(RealmModeResource),
+    ] as const,
+    step(
+        _singleton,
+        patrols,
+        players,
+        entities,
+        relationStore,
+        provocations,
+        gameData,
+        time,
+        platform,
+        scanState,
+        realmMode,
+    ) {
+        if (
+            platform !== "node"
+            || isArenaRealmMode(realmMode)
+            || patrols.length === 0
+            || players.length === 0
+        ) {
+            return;
+        }
+        const now = time.time;
+        if (
+            scanState.lastTickAt !== undefined
+            && now >= scanState.lastTickAt
+            && now - scanState.lastTickAt < CUSTOMS_SCAN_TICK_INTERVAL_MS
+        ) {
+            return;
+        }
+        scanState.lastTickAt = now;
+
+        if (scanState.lastScanByPair.size > 128) {
+            for (const [key, scannedAt] of scanState.lastScanByPair) {
+                if (now < scannedAt || now - scannedAt >= CUSTOMS_SCAN_COOLDOWN_MS) {
+                    scanState.lastScanByPair.delete(key);
+                }
+            }
+        }
+
+        const scanRangeSq = CUSTOMS_SCAN_DISTANCE * CUSTOMS_SCAN_DISTANCE;
+        for (let pIdx = 0; pIdx < players.length; pIdx++) {
+            const [
+                playerUuid,
+                playerMov,
+                playerState,
+                playerMp,
+                playerOutfits,
+                playerDeath,
+                playerDying,
+                playerJump,
+                playerCloak,
+            ] = players[pIdx]!;
+            if (
+                playerMp.owner === "server"
+                || isArenaMode(playerState)
+                || playerDeath
+                || playerDying
+                || playerJump
+                || (playerCloak?.cloaked && playerCloak.alpha < 0.5)
+            ) {
+                continue;
+            }
+
+            for (let nIdx = 0; nIdx < patrols.length; nIdx++) {
+                const [
+                    patrolUuid,
+                    patrolMov,
+                    govtRef,
+                    _npcAI,
+                    combatRole,
+                    patrolMp,
+                    patrolDisabled,
+                    patrolDying,
+                    patrolArmor,
+                    patrolJump,
+                    conquestBot,
+                    hiredEscort,
+                ] = patrols[nIdx]!;
+                if (
+                    patrolMp.owner !== "server"
+                    || combatRole !== "military"
+                    || conquestBot
+                    || hiredEscort
+                    || patrolDisabled === true
+                    || patrolDying
+                    || (patrolArmor && patrolArmor.current <= 0)
+                    || patrolJump
+                ) {
+                    continue;
+                }
+                const govt = relationStore.getCached(govtRef.id);
+                if (!govt || !(govt.scanFine && govt.scanFine > 0)) {
+                    continue;
+                }
+                const dx = wrappedDelta(patrolMov.position.x, playerMov.position.x);
+                const dy = wrappedDelta(patrolMov.position.y, playerMov.position.y);
+                if (dx * dx + dy * dy > scanRangeSq) {
+                    continue;
+                }
+
+                const pairKey = `${patrolUuid}:${playerUuid}`;
+                const lastScan = scanState.lastScanByPair.get(pairKey);
+                if (lastScan !== undefined && now >= lastScan && now - lastScan < CUSTOMS_SCAN_COOLDOWN_MS) {
+                    continue;
+                }
+                scanState.lastScanByPair.set(pairKey, now);
+
+                const detection = detectPlayerContraband(
+                    playerState,
+                    playerOutfits,
+                    govt,
+                    gameData,
+                );
+                if (!detection.hasContraband) {
+                    continue;
+                }
+
+                const fine = Math.max(0, Math.floor(govt.scanFine));
+                const currentCredits = Math.max(0, playerState.credits ?? 0);
+                const paid = Math.min(currentCredits, fine);
+                playerState.credits = currentCredits - paid;
+
+                for (let h = 0; h < detection.illegalHolds.length; h++) {
+                    const illegal = detection.illegalHolds[h]!;
+                    releaseCargo(
+                        playerState,
+                        illegal.commodity,
+                        illegal.tons,
+                        false,
+                        illegal.originPlanetId ?? null,
+                    );
+                }
+
+                const govtKey = govt.id || resourceId(govtRef.id);
+                if ((govt.penalties?.smuggling ?? 0) > 0) {
+                    playerState.legalRecords = applyCrime(
+                        playerState.legalRecords,
+                        "smuggling",
+                        {
+                            victim: govtKey,
+                            governments: new Map([[govtKey, govt]]),
+                        },
+                    );
+                }
+
+                const playerEnt = entities.get(playerUuid);
+                const authority = playerEnt?.components.get(CombatAuthorityComponent);
+                if (authority && !authority.retired && playerEnt) {
+                    authority.state.credits = playerState.credits;
+                    authority.commit();
+                    authority.project(playerEnt);
+                }
+
+                const updatedRecord = recordFor(playerState.legalRecords, govtKey, govt);
+                const unpaid = paid < fine;
+                const wanted = isCriminal(updatedRecord, govt.crimeTolerance ?? 0);
+                if (unpaid || wanted) {
+                    recordPersonalProvocation(provocations, patrolUuid, playerUuid, now);
+                    recordProvocation(
+                        provocations,
+                        govtRef.id,
+                        playerUuid,
+                        now,
+                        patrolUuid,
+                        "deliberate-targeting",
+                    );
+                }
+
+                const foundLabels: string[] = [];
+                if (detection.illegalHolds.length > 0) {
+                    foundLabels.push(detection.illegalHolds.map(h => h.commodity).join(", "));
+                }
+                if (detection.illegalMissionCargo) {
+                    foundLabels.push("illegal cargo");
+                }
+                if (detection.illegalOutfits.length > 0) {
+                    foundLabels.push(detection.illegalOutfits.join(", "));
+                }
+                const foundSummary = foundLabels.join("; ") || "contraband";
+                const statusSuffix = unpaid
+                    ? " (insufficient credits - arrest warrant issued)"
+                    : (wanted ? " (criminal status reached)" : "");
+                playerEnt?.components.set(BoardingNoticeComponent, {
+                    text: `CUSTOMS SCAN (${govt.name}): Detected ${foundSummary}. Fined ${paid.toLocaleString()} cr${statusSuffix}.`,
+                });
+            }
+        }
+    },
+});
+
 /**
  * Built here rather than in miner_ai.ts so that module does not have to
  * import this one back, which would leave the ordering markers undefined.
@@ -910,11 +1357,15 @@ export const NpcPlugin: Plugin = {
             new GovernmentRelationStore(world.resources.get(GameDataResource)!),
         );
         world.resources.set(ProvocationResource, createProvocationState());
+        world.resources.set(NpcTargetLookupCacheResource, createNpcTargetLookupCache());
+        world.resources.set(CustomsScanStateResource, createCustomsScanState());
         addNpcAIPhases(world);
-        world.addSystem(NpcHostilitySystems.trackDamageSources);
         world.addSystem(NpcHostilitySystems.provocation);
         world.addSystem(NpcHostilitySystems.cleanup);
         world.addSystem(NpcHostilitySystems.playerDeathCleanup);
+        if (world.resources.get(PlatformResource) !== 'browser') {
+            world.addSystem(NpcCustomsScanSystem);
+        }
         world.addSystem(ChooseRandomTargetAI);
         world.addSystem(NpcPurposeAI);
         world.addSystem(MiningShipProvider);
@@ -928,10 +1379,10 @@ export const NpcPlugin: Plugin = {
         world.addSystem(DeathAISystem);
     },
     remove(world) {
-        world.removeSystem(NpcHostilitySystems.trackDamageSources);
         world.removeSystem(NpcHostilitySystems.provocation);
         world.removeSystem(NpcHostilitySystems.cleanup);
         world.removeSystem(NpcHostilitySystems.playerDeathCleanup);
+        world.removeSystem(NpcCustomsScanSystem);
         world.removeSystem(ChooseRandomTargetAI);
         world.removeSystem(NpcPurposeAI);
         world.removeSystem(MiningShipProvider);
@@ -945,6 +1396,8 @@ export const NpcPlugin: Plugin = {
         world.removeSystem(DeathAISystem);
         world.resources.delete(GovernmentRelationResource);
         world.resources.delete(ProvocationResource);
+        world.resources.delete(NpcTargetLookupCacheResource);
+        world.resources.delete(CustomsScanStateResource);
     }
 }
 

@@ -551,7 +551,7 @@ export const ProjectileCollisionSystem = new System({
             return;
         }
         const otherOwner = other.components.get(OwnerComponent);
-        if (collision.other === owner?.owner || otherOwner?.owner === owner?.owner) {
+        if (owner && (collision.other === owner.owner || otherOwner?.owner === owner.owner)) {
             return;
         }
 

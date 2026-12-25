@@ -13,6 +13,7 @@ import {
 import { PlayerDeathComponent } from './damage_events';
 import { DestructionStartedComponent } from './destruction_state';
 import { parseLoggedShotEntityId } from './fire_sync';
+import { walkLivingFleetShips } from './fleet_lineage';
 import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
 import { PlayerState, PlayerStateComponent } from './player_state';
 import { ShipComponent } from './ship_component';
@@ -161,15 +162,9 @@ export function resolveAttackerShipEntity(
     if (!shipUuid || !shipEnt) {
         return undefined;
     }
-    // Bay-launched fighter -> attribute to owning parent Carrier if alive in world.
-    const parentOwner = shipEnt.components.get(ownerComp)?.owner;
-    if (parentOwner && parentOwner !== shipUuid) {
-        const parentEnt = entities.get(parentOwner);
-        if (parentEnt && parentEnt.components.has(ShipComponent)) {
-            return { uuid: parentOwner, entity: parentEnt };
-        }
-    }
-    return { uuid: shipUuid, entity: shipEnt };
+    // Bay-launched fighters and hired escorts -> attribute to the top-level living
+    // owning flagship/Carrier so kills credit the owner and respect tier/spawn protection.
+    return walkLivingFleetShips(shipUuid, shipEnt, entities);
 }
 
 /**
@@ -357,28 +352,12 @@ export function isBlockedBySafeOrbitProtection(params: {
         && !isArenaShipPairInOutsideCombat(state, attackerUuid, victimUuid, nowMs);
 }
 
-function readEntityFleetParentUuid(entity: Entity | undefined): string | undefined {
-    if (!entity) {
-        return undefined;
-    }
-    const comps = entity.components as unknown as Map<{ name: string }, { owner?: string; ownerUuid?: string }>;
-    let escortOwner: string | undefined;
-    for (const [comp, val] of comps) {
-        if (comp.name === 'Owner' && typeof val?.owner === 'string' && val.owner) {
-            return val.owner;
-        }
-        if (comp.name === 'HiredEscortComponent' && typeof val?.ownerUuid === 'string' && val.ownerUuid) {
-            escortOwner = val.ownerUuid;
-        }
-    }
-    return escortOwner;
-}
-
 /**
  * Resolves the effective combat tier for an attacker, taking the max of the
- * attacker's own tier and any living parent Carrier / flagship tier (up to 2 hops,
- * e.g. bay fighter -> hired Carrier escort -> player flagship) so Tier 1 bay
- * fighters of a Tier 7 Carrier match `DamageSystem`'s parent-attributed tier check.
+ * attacker's own tier and any living parent Carrier / flagship tier along the
+ * full fleet lineage (e.g. bay fighter -> hired Carrier escort -> player flagship)
+ * so Tier 1 bay fighters of a Tier 7 Carrier match `DamageSystem`'s parent-attributed
+ * tier check.
  */
 export function resolveEffectiveAttackerTier(
     entities: EntityMap,
@@ -387,31 +366,17 @@ export function resolveEffectiveAttackerTier(
     if (!attackerEntity) {
         return 0;
     }
-    let bestTier = resolveEffectiveShipCombatTier(
-        attackerEntity,
-        attackerEntity.components.get(ShipComponent)?.id,
-        attackerEntity.components.get(ConquestBotComponent)?.tier,
-    );
-    let cursor: Entity | undefined = attackerEntity;
-    for (let hop = 0; hop < 2; hop++) {
-        const parentUuid = readEntityFleetParentUuid(cursor);
-        if (!parentUuid) {
-            break;
-        }
-        const parentEnt = entities.get(parentUuid);
-        if (!parentEnt || parentEnt === cursor || !parentEnt.components.has(ShipComponent)) {
-            break;
-        }
-        const parentTier = resolveEffectiveShipCombatTier(
-            parentEnt,
-            parentEnt.components.get(ShipComponent)?.id,
-            parentEnt.components.get(ConquestBotComponent)?.tier,
+    let bestTier = 0;
+    walkLivingFleetShips(attackerEntity.uuid, attackerEntity, entities, (_uuid, shipEnt) => {
+        const tier = resolveEffectiveShipCombatTier(
+            shipEnt,
+            shipEnt.components.get(ShipComponent)?.id,
+            shipEnt.components.get(ConquestBotComponent)?.tier,
         );
-        if (parentTier > bestTier) {
-            bestTier = parentTier;
+        if (tier > bestTier) {
+            bestTier = tier;
         }
-        cursor = parentEnt;
-    }
+    });
     return bestTier;
 }
 

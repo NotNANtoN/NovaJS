@@ -20,7 +20,8 @@ import { wrappedDelta } from './ai_steering';
 import { HitboxHullComponent, HurtboxHullComponent } from './collisions_plugin';
 import { CollisionEvent, CollisionHitterComponent, CollisionVulnerabilityComponent } from './collision_interaction';
 import { ExitPointData } from './exit_point';
-import { OwnerComponent, ShotCreation, ShotSeedComponent, SourceComponent, WeaponEntry, registerWeaponConstructor } from './fire_weapon_plugin';
+import { OwnerComponent, ShotCreation, ShotSeedComponent, SourceComponent, WeaponEntries, WeaponEntry, registerWeaponConstructor } from './fire_weapon_plugin';
+import { areSameFleet, resolveFleetRootUuid } from './fleet_lineage';
 import { approachTarget } from './flight_controller';
 import { DeathAIComponent, FollowComponent, GovtComponent, NpcAIComponent, NpcCombatRoleComponent, ShootAllWeaponsComponent } from './npc_components';
 import { reserveEntity } from './entity_budget';
@@ -37,7 +38,6 @@ import {
     resolveEffectiveAttackerTier,
 } from './arena_protection_component';
 import { ConquestBotComponent } from './conquest_config';
-import { HiredEscortComponent } from './escort_plugin';
 import { getNpcBayMaxCapacity, NpcWeaponAmmoComponent } from './weapon_plugin';
 import { PlatformResource } from './platform_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
@@ -122,9 +122,9 @@ class BayWeaponEntry extends WeaponEntry {
             return undefined;
         }
         const sourceEnt = this.entities.get(source);
-        const sourceRootOwner = resolveBayFleetRootUuid(this.entities, source, sourceEnt) ?? owner;
+        const sourceRootOwner = resolveFleetRootUuid(source, this.entities, sourceEnt) || owner;
         const targetEnt = this.entities.get(target);
-        const targetRootOwner = resolveBayFleetRootUuid(this.entities, target, targetEnt);
+        const targetRootOwner = resolveFleetRootUuid(target, this.entities, targetEnt);
         if (
             target === sourceRootOwner
             || targetRootOwner === owner
@@ -230,29 +230,6 @@ const ReturnAI = new System({
     }
 });
 
-function resolveBayFleetRootUuid(
-    entities: Map<string, Entity>,
-    entityUuid: string,
-    entity?: Entity,
-): string {
-    let curUuid = entityUuid;
-    let curEnt = entity ?? entities.get(entityUuid);
-    for (let hop = 0; hop < 2; hop++) {
-        if (!curEnt) {
-            break;
-        }
-        const parentUuid = curEnt.components.get(OwnerComponent)?.owner
-            ?? curEnt.components.get(HiredEscortComponent)?.ownerUuid
-            ?? curEnt.components.get(SourceComponent);
-        if (!parentUuid || parentUuid === curUuid) {
-            break;
-        }
-        curUuid = parentUuid;
-        curEnt = entities.get(parentUuid);
-    }
-    return curUuid;
-}
-
 export function isLiveCombatTarget(
     entities: Map<string, Entity>,
     targetUuid: string | undefined,
@@ -268,10 +245,14 @@ export function isLiveCombatTarget(
         return false;
     }
     const carrierEnt = carrierEntity ?? entities.get(carrierUuid);
-    const fleetRoot = resolveBayFleetRootUuid(entities, carrierUuid, carrierEnt);
-    const targetRoot = resolveBayFleetRootUuid(entities, targetUuid, ent);
+    const fleetRoot = resolveFleetRootUuid(carrierUuid, entities, carrierEnt);
+    const targetRoot = resolveFleetRootUuid(targetUuid, entities, ent);
     // Never target sibling bay fighters, hired escorts, or the flagship of the same fleet!
-    if (targetRoot === carrierUuid || targetRoot === fleetRoot) {
+    if (
+        targetRoot === carrierUuid
+        || targetRoot === fleetRoot
+        || areSameFleet(selfUuid, targetUuid, entities)
+    ) {
         return false;
     }
     if (
@@ -401,8 +382,19 @@ const BayCarrierReplenishSystem = new System({
         BayReplenishStateResource,
         Optional(TimeResource),
         Optional(PlatformResource),
+        Optional(WeaponEntries),
     ] as const,
-    step(npcAmmo, weapons, carrierUuid, carrier, activeFighters, lastReplenishByCarrier, time, platform) {
+    step(
+        npcAmmo,
+        weapons,
+        carrierUuid,
+        carrier,
+        activeFighters,
+        lastReplenishByCarrier,
+        time,
+        platform,
+        weaponEntries,
+    ) {
         if (platform && platform !== 'node') {
             return;
         }
@@ -419,6 +411,10 @@ const BayCarrierReplenishSystem = new System({
 
         for (const [weaponId, remaining] of npcAmmo) {
             if (!weapons.has(weaponId)) {
+                continue;
+            }
+            const weaponData = weaponEntries?.getCached(weaponId)?.data;
+            if (weaponData?.type !== 'BayWeaponData') {
                 continue;
             }
             const maxCap = getNpcBayMaxCapacity(carrier, weaponId);

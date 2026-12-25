@@ -120,6 +120,10 @@ const MissionPlayersQuery = new Query([
     UUID, MultiplayerData, PlayerStateComponent,
 ] as const, 'MissionPlayers');
 
+const ActiveMissionShipsQuery = new Query([
+    MissionShipComponent, MissionShipOwnerComponent,
+] as const, 'ActiveMissionShips');
+
 const StellarTargetsQuery = new Query([
     UUID, MovementStateComponent, PlanetComponent,
 ] as const, 'MissionStellarTargets');
@@ -272,6 +276,45 @@ function playerTokenFor(
  * again, which revokes any draft read beforehand and makes the next touch of
  * it throw — which used to take the whole server process down.
  */
+function collectMissionSpawnCandidatesFromRows(
+    rows: Iterable<readonly [string, { owner: string }, PlayerState]>,
+    store: PlayerStorePort | undefined,
+    systemId: string,
+    systems?: SystemLookup,
+): Array<{
+    playerUuid: string,
+    token: string,
+    missions: PlayerState['activeMissions'],
+}> {
+    const candidates: Array<{
+        playerUuid: string,
+        token: string,
+        missions: PlayerState['activeMissions'],
+    }> = [];
+    for (const [playerUuid, multiplayer, state] of rows) {
+        const missions: PlayerState['activeMissions'] = [];
+        for (const entry of state.activeMissions) {
+            if (entry.state !== 'active') continue;
+            if (isConquestContractId(entry.missionId)) continue;
+            const shipSyst = missionShipSystemForEntry(entry);
+            if (!shipSyst || !missionShipAppearsInSystem(shipSyst, systemId, systems)) {
+                continue;
+            }
+            const snap = { ...entry };
+            if (!snap.shipSystem) {
+                snap.shipSystem = shipSyst;
+            }
+            missions.push(snap);
+        }
+        candidates.push({
+            playerUuid,
+            token: playerTokenFor(multiplayer, store),
+            missions,
+        });
+    }
+    return candidates;
+}
+
 export function collectMissionSpawnCandidates(
     entities: Iterable<readonly [string, Entity]>,
     store: PlayerStorePort | undefined,
@@ -282,32 +325,16 @@ export function collectMissionSpawnCandidates(
     token: string,
     missions: PlayerState['activeMissions'],
 }> {
-    return [...entities].flatMap(([uuid, entity]) => {
+    const rows: Array<readonly [string, { owner: string }, PlayerState]> = [];
+    for (const [entityUuid, entity] of entities) {
         const multiplayer = entity.components.get(MultiplayerData);
         const state = entity.components.get(PlayerStateComponent);
         if (!multiplayer || !state) {
-            return [];
+            continue;
         }
-        return [{
-            playerUuid: uuid,
-            token: playerTokenFor(multiplayer, store),
-            missions: state.activeMissions
-                .filter(entry => {
-                    if (entry.state !== 'active') return false;
-                    if (isConquestContractId(entry.missionId)) return false;
-                    const shipSyst = missionShipSystemForEntry(entry);
-                    return Boolean(shipSyst && missionShipAppearsInSystem(
-                        shipSyst, systemId, systems));
-                })
-                .map(entry => {
-                    const snap = { ...entry };
-                    if (!snap.shipSystem) {
-                        snap.shipSystem = missionShipSystemForEntry(entry);
-                    }
-                    return snap;
-                }),
-        }];
-    });
+        rows.push([entityUuid, multiplayer, state]);
+    }
+    return collectMissionSpawnCandidatesFromRows(rows, store, systemId, systems);
 }
 
 function activeEntryKey(entry: ActiveMission): string {
@@ -619,12 +646,14 @@ const MissionShipSpawnSystem = new AsyncSystem({
         TimeResource,
         SingletonComponent,
         Entities,
+        MissionPlayersQuery,
+        ActiveMissionShipsQuery,
         Optional(PlayerStoreResource),
         EntityBudgetResource,
     ] as const,
     exclusive: true,
-    canSkipStep(_gameData, _systemId, platform) {
-        return platform !== 'node';
+    canSkipStep(_gameData, _systemId, platform, _time, _singleton, _entities, players) {
+        return platform !== 'node' || players.length === 0;
     },
     async step(
         gameData,
@@ -633,6 +662,8 @@ const MissionShipSpawnSystem = new AsyncSystem({
         time,
         _singleton,
         entities,
+        missionPlayers,
+        activeMissionShips,
         playerStore,
         budget,
     ) {
@@ -641,17 +672,14 @@ const MissionShipSpawnSystem = new AsyncSystem({
         }
         const store = playerStore;
         const existing = new Set<string>();
-        for (const [, entity] of entities) {
-            const missionShip = entity.components.get(MissionShipComponent);
-            const owner = entity.components.get(MissionShipOwnerComponent);
-            if (missionShip && owner) {
-                existing.add(
-                    `${owner.playerToken}:${missionShip.missionUuid}${missionShip.isAux ? ':aux' : ''}`,
-                );
-            }
+        for (let i = 0; i < activeMissionShips.length; i++) {
+            const [missionShip, owner] = activeMissionShips[i]!;
+            existing.add(
+                `${owner.playerToken}:${missionShip.missionUuid}${missionShip.isAux ? ':aux' : ''}`,
+            );
         }
-        const players = collectMissionSpawnCandidates(
-            entities, store, systemId, gameData.data.System);
+        const players = collectMissionSpawnCandidatesFromRows(
+            missionPlayers, store, systemId, gameData.data.System);
 
         for (const { playerUuid, token, missions } of players) {
             for (const entry of missions) {

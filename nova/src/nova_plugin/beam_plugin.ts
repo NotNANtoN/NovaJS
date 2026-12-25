@@ -1,5 +1,5 @@
 import { BeamWeaponData, WeaponData } from 'novadatainterface/WeaponData';
-import { Emit, EmitNow, Entities, RunQuery, RunQueryFunction, UUID } from 'nova_ecs/arg_types';
+import { Emit, EmitNow, Entities, RunQueryFunction, UUID } from 'nova_ecs/arg_types';
 import { ArmorComponent } from './health_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { Component } from 'nova_ecs/component';
@@ -15,6 +15,8 @@ import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { MovementPlaybackComponent } from 'nova_ecs/plugins/network_timing';
 import { Query } from 'nova_ecs/query';
 import { System } from 'nova_ecs/system';
+import { SingletonComponent } from 'nova_ecs/world';
+import { AabbBroadphase } from 'nova_ecs/spatial_kernels';
 import * as SAT from "sat";
 import { v4 } from 'uuid';
 import {
@@ -68,12 +70,23 @@ export const BeamStateComponent = new Component<BeamState>('BeamState');
 export const BeamDataComponent = new Component<BeamWeaponData>('BeamData');
 
 const BeamSubsQuery = new Query([MovementStateComponent] as const);
+const BeamSoundsQuery = new Query([UUID, BeamDataComponent] as const, 'BeamSounds');
+const BeamsClipQuery = new Query([
+    BeamDataComponent,
+    BeamStateComponent,
+    MovementStateComponent,
+    HurtboxHullComponent,
+    Optional(OwnerComponent),
+    UUID,
+    Optional(BeamContactComponent),
+] as const, 'BeamsClip');
 const BeamTargetsQuery = new Query([
     HitboxHullComponent,
     UUID,
     CollisionVulnerabilityComponent,
     Optional(OwnerComponent),
 ] as const);
+const beamClipBroadphase = new AabbBroadphase(128, 64, 1024);
 
 interface BeamLocalPoint {
     x: number;
@@ -150,10 +163,15 @@ function getBeamHitDistance(origin: Position, rotation: Angle, width: number,
 
             const axialRadius = Math.sqrt(Math.max(
                 0, shape.r ** 2 - distanceFromStrip ** 2));
+            const minDist = center.distance - axialRadius;
+            const maxDist = center.distance + axialRadius;
+            if (maxDist < -BEAM_CLIP_EPSILON || minDist > length + BEAM_CLIP_EPSILON) {
+                continue;
+            }
             const closestX = Math.max(-halfWidth, Math.min(halfWidth, center.x));
             addBeamClipCandidate(candidates, {
                 x: closestX,
-                distance: center.distance - axialRadius,
+                distance: Math.max(0, minDist),
             }, halfWidth, length);
             continue;
         }
@@ -352,11 +370,11 @@ export const BeamSystem = new System({
         FireLogSpawnSystem,
     ],
     args: [BeamDataComponent, BeamStateComponent, MovementStateComponent, FireSubs,
-        CreateTimeArgProvider, TimeResource, UUID, Entities, Optional(SourceComponent),
+        CreateTimeArgProvider, TimeResource, UUID, Entities, BeamSoundsQuery, Optional(SourceComponent),
         Optional(TargetComponent), Optional(MovementPlaybackComponent), Emit,
         Optional(ArenaProtectionStateResource), Optional(PlatformResource)] as const,
     step(beamData, beamState, movement, fireSubs, fireTime, { time }, uuid,
-        entities, source, target, playback, emit, protectionState, platform) {
+        entities, activeBeams, source, target, playback, emit, protectionState, platform) {
         // Recompute clipping every frame so a target that moves out of the
         // beam no longer leaves it permanently shortened.
         beamState.length = beamData.beamAnimation.length;
@@ -379,10 +397,10 @@ export const BeamSystem = new System({
             entities.delete(uuid);
             if (beamData.sound && beamData.loopSound) {
                 let otherActiveBeams = false;
-                for (const [id, e] of entities) {
+                for (let i = 0; i < activeBeams.length; i++) {
+                    const [id, bData] = activeBeams[i]!;
                     if (id === uuid) continue;
-                    const bData = e.components.get(BeamDataComponent);
-                    if (bData && bData.loopSound && bData.sound === beamData.sound) {
+                    if (bData.loopSound && bData.sound === beamData.sound) {
                         otherActiveBeams = true;
                         break;
                     }
@@ -457,34 +475,77 @@ function serverDecidesBeamContact(platform: string | undefined, beamUuid: string
 
 export const BeamClippingSystem = new System({
     name: 'BeamClippingSystem',
-    args: [BeamDataComponent, BeamStateComponent, MovementStateComponent,
-        HurtboxHullComponent, Optional(OwnerComponent), RunQuery, UUID, Entities,
-        Optional(PlatformResource), Optional(CommunicatorResource),
-        Optional(BeamContactComponent)] as const,
+    args: [
+        SingletonComponent,
+        BeamsClipQuery,
+        BeamTargetsQuery,
+        Entities,
+        Optional(PlatformResource),
+        Optional(CommunicatorResource),
+    ] as const,
     after: [UpdateHitboxHullSystem, UpdateHurtboxHullSystem],
     before: [CollisionSystem],
-    step(beamData, beamState, movement, beamHull, owner, runQuery, uuid, entities,
-        platform, communicator, contact) {
-        const maxLength = Math.max(0, beamData.beamAnimation.length);
-        const hitType = weaponHitType(beamData);
-        let effectiveLength = maxLength;
+    step(_singleton, beams, targets, entities, platform, communicator) {
+        const beamCount = beams.length;
+        if (beamCount === 0) {
+            return;
+        }
+        for (let b = 0; b < beamCount; b++) {
+            const [beamData, beamState, movement, , , , contact] = beams[b]!;
+            const maxLength = Math.max(0, beamData.beamAnimation.length);
+            let effectiveLength = maxLength;
 
-        // A server-reported contact clips the beam where the server says it
-        // hits, even though this client presents the target elsewhere.
-        if (contact?.target && contact.position) {
-            const toContact = {
-                x: contact.position.x - movement.position.x,
-                y: contact.position.y - movement.position.y,
-            };
-            const forward = movement.rotation.getUnitVector();
-            const along = toContact.x * forward.x + toContact.y * forward.y;
-            if (along >= 0) {
-                effectiveLength = Math.min(effectiveLength, along);
+            // A server-reported contact clips the beam where the server says it
+            // hits, even though this client presents the target elsewhere.
+            if (contact?.target && contact.position) {
+                const toContact = {
+                    x: contact.position.x - movement.position.x,
+                    y: contact.position.y - movement.position.y,
+                };
+                const forward = movement.rotation.getUnitVector();
+                const along = toContact.x * forward.x + toContact.y * forward.y;
+                if (along >= 0) {
+                    effectiveLength = Math.min(effectiveLength, along);
+                }
             }
+            beamState.length = effectiveLength;
         }
 
-        for (const [targetHull, targetUuid, vulnerability, targetOwner]
-            of runQuery(BeamTargetsQuery)) {
+        const targetCount = targets.length;
+        if (targetCount === 0) {
+            return;
+        }
+
+        const maxPairs = Math.max(1024, Math.min(32768, targetCount * beamCount));
+        beamClipBroadphase.ensureCapacity(targetCount, beamCount, maxPairs);
+        const hitAabbs = beamClipBroadphase.hitAabbs;
+        const hurtAabbs = beamClipBroadphase.hurtAabbs;
+
+        for (let t = 0; t < targetCount; t++) {
+            const bbox = targets[t]![0].bbox;
+            const off = t << 2;
+            hitAabbs[off] = bbox.minX - 0.5;
+            hitAabbs[off + 1] = bbox.minY - 0.5;
+            hitAabbs[off + 2] = bbox.maxX + 0.5;
+            hitAabbs[off + 3] = bbox.maxY + 0.5;
+        }
+        for (let b = 0; b < beamCount; b++) {
+            const bbox = beams[b]![3].bbox;
+            const off = b << 2;
+            hurtAabbs[off] = bbox.minX - 0.5;
+            hurtAabbs[off + 1] = bbox.minY - 0.5;
+            hurtAabbs[off + 2] = bbox.maxX + 0.5;
+            hurtAabbs[off + 3] = bbox.maxY + 0.5;
+        }
+
+        const pairCount = beamClipBroadphase.run(targetCount, beamCount);
+        const outPairs = beamClipBroadphase.outPairs;
+        for (let p = 0; p < pairCount; p++) {
+            const beamIdx = outPairs[p << 1]!;
+            const targetIdx = outPairs[(p << 1) + 1]!;
+            const [beamData, beamState, movement, beamHull, owner, uuid] = beams[beamIdx]!;
+            const [targetHull, targetUuid, vulnerability, targetOwner] = targets[targetIdx]!;
+            const hitType = weaponHitType(beamData);
             if (targetUuid === owner?.owner
                 || (owner && targetOwner?.owner === owner.owner)
                 || !vulnerability.vulnerableTo.has(hitType)
@@ -493,16 +554,14 @@ export const BeamClippingSystem = new System({
                 || !beamHull.collides(targetHull)) {
                 continue;
             }
-
+            const maxLength = Math.max(0, beamData.beamAnimation.length);
             const hitDistance = getBeamHitDistance(
                 movement.position, movement.rotation, beamData.beamAnimation.width,
                 maxLength, targetHull);
             if (hitDistance !== undefined) {
-                effectiveLength = Math.min(effectiveLength, hitDistance);
+                beamState.length = Math.min(beamState.length ?? maxLength, hitDistance);
             }
         }
-
-        beamState.length = effectiveLength;
     },
 });
 
@@ -682,16 +741,16 @@ const PREDICTED_CONTACT_TTL_MS = 100;
 const BeamDeletedSoundCleanupSystem = new System({
     name: 'BeamDeletedSoundCleanupSystem',
     events: [DeleteEvent],
-    args: [BeamDataComponent, Entities, UUID, Emit] as const,
-    step(beamData, entities, uuid, emit) {
+    args: [BeamDataComponent, BeamSoundsQuery, UUID, Emit] as const,
+    step(beamData, activeBeams, uuid, emit) {
         if (!beamData.sound || !beamData.loopSound) {
             return;
         }
         let otherActiveBeams = false;
-        for (const [id, e] of entities) {
+        for (let i = 0; i < activeBeams.length; i++) {
+            const [id, bData] = activeBeams[i]!;
             if (id === uuid) continue;
-            const bData = e.components.get(BeamDataComponent);
-            if (bData && bData.loopSound && bData.sound === beamData.sound) {
+            if (bData.loopSound && bData.sound === beamData.sound) {
                 otherActiveBeams = true;
                 break;
             }

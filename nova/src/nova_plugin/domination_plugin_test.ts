@@ -261,7 +261,8 @@ describe('Planetary Domination Siege & Beg for Mercy', () => {
         expect(player.components.get(MercyOutcomeComponent)).toEqual(
             jasmine.objectContaining({ accepted: true, kind: 'mercy', reason: 'spared' }),
         );
-        expect(attacker.components.has(TargetComponent)).toBeFalse();
+        expect(attacker.components.has(TargetComponent)).toBeTrue();
+        expect(attacker.components.get(TargetComponent)?.target).toBeUndefined();
         expect(isPersonallyProvoked(provocation, 'npc-1', 'player-1')).toBeFalse();
 
         // Offer bribe deducts credits and clears hostility
@@ -282,6 +283,7 @@ describe('Planetary Domination Siege & Beg for Mercy', () => {
             }),
         );
         expect(player.components.get(PlayerStateComponent)?.credits).toBe(5_000 - HOSTILE_BRIBE_COST);
-        expect(attacker.components.has(TargetComponent)).toBeFalse();
+        expect(attacker.components.has(TargetComponent)).toBeTrue();
+        expect(attacker.components.get(TargetComponent)?.target).toBeUndefined();
     });
 });

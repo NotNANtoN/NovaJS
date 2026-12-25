@@ -7,9 +7,13 @@ import { Angle } from 'nova_ecs/datatypes/angle';
 import { Component } from 'nova_ecs/component';
 import { Entity } from 'nova_ecs/entity';
 import { EntityMap } from 'nova_ecs/entity_map';
+import { DeleteEvent } from 'nova_ecs/events';
 import { assertArchetype } from 'nova_ecs/archetype';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
+import { Query } from 'nova_ecs/query';
+import { Resource } from 'nova_ecs/resource';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import {
     MultiplayerData,
     replicationPolicies,
@@ -45,10 +49,15 @@ import {
     resolveEffectiveAttackerTier,
     resolveEffectiveShipCombatTier,
 } from './arena_protection_component';
+import { wrappedDelta } from './ai_steering';
 import { DestructionStartedComponent } from './destruction_state';
-import { OwnerComponent, SourceComponent } from './fire_weapon_plugin';
+import {
+    areSameFleet,
+    HiredEscortComponent,
+    HiredEscortData,
+} from './fleet_lineage';
 import { WeaponsStateComponent } from './weapons_state';
-import { ConquestBotComponent, isConquestMode, isFfaMode, playerConquestFaction } from './conquest_config';
+import { ConquestBotComponent, isBotRogue, isConquestMode, isFfaMode, playerConquestFaction } from './conquest_config';
 import { ControlStateEvent } from './control_state_event';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
@@ -208,15 +217,7 @@ replicationPolicies.register(EscortOrderComponent, {
     authority: 'owning-client',
 });
 
-const HiredEscortData = t.type({
-    ownerUuid: t.string,
-    contractId: t.string,
-    slot: t.number,
-});
-type HiredEscortData = t.TypeOf<typeof HiredEscortData>;
-
-export const HiredEscortComponent =
-    new Component<HiredEscortData>('HiredEscortComponent');
+export { HiredEscortComponent };
 
 export interface FormationSlotOffset {
     lateral: number;      // positive = starboard (right), negative = port (left)
@@ -583,11 +584,50 @@ const FollowEscortOwner = new System({
  */
 export const ESCORT_DEFEND_LEASH = 600;
 export const ESCORT_MAX_SELF_DISTANCE_FROM_OWNER = 420;
+const ESCORT_DEFENSE_SCAN_INTERVAL_MS = 200;
+
+const EscortDefenseScanResource =
+    new Resource<Map<string, number>>('EscortDefenseScanResource');
+
+const EscortDefenseCandidatesQuery = new Query([
+    UUID,
+    MovementStateComponent,
+    TargetComponent,
+    GetEntity,
+] as const, 'EscortDefenseCandidates');
 
 function distanceBetween(a: Entity | undefined, b: Entity | undefined): number {
     const pa = a?.components.get(MovementStateComponent)?.position;
     const pb = b?.components.get(MovementStateComponent)?.position;
-    return pa && pb ? pa.subtract(pb).length : Infinity;
+    if (!pa || !pb) {
+        return Infinity;
+    }
+    return Math.hypot(wrappedDelta(pa.x, pb.x), wrappedDelta(pa.y, pb.y));
+}
+
+function resolveConquestEntityFaction(
+    ent: Entity | undefined,
+    entities: EntityMap,
+): number | undefined {
+    if (!ent) {
+        return undefined;
+    }
+    const bot = ent.components.get(ConquestBotComponent);
+    if (bot) {
+        return bot.factionGovt;
+    }
+    const player = ent.components.get(PlayerStateComponent);
+    if (player && isConquestMode(player)) {
+        return playerConquestFaction(player, ent.components.get(ShipComponent)?.id);
+    }
+    const hired = ent.components.get(HiredEscortComponent);
+    if (hired) {
+        const escortOwnerEnt = entities.get(hired.ownerUuid);
+        if (escortOwnerEnt && escortOwnerEnt !== ent) {
+            return resolveConquestEntityFaction(escortOwnerEnt, entities);
+        }
+    }
+    return ent.components.get(GovtComponent)?.id;
 }
 
 export const EscortDefenseSystem = new System({
@@ -600,8 +640,21 @@ export const EscortDefenseSystem = new System({
         MultiplayerData,
         PlatformResource,
         UUID,
+        EscortDefenseCandidatesQuery,
+        Optional(EscortDefenseScanResource),
+        Optional(TimeResource),
     ] as const,
-    step(escort, target, entities, multiplayer, platform, escortUuid) {
+    step(
+        escort,
+        target,
+        entities,
+        multiplayer,
+        platform,
+        escortUuid,
+        defenseCandidates,
+        lastScanByEscort,
+        time,
+    ) {
         if (platform !== 'node' || multiplayer.owner !== 'server') {
             return;
         }
@@ -613,39 +666,35 @@ export const EscortDefenseSystem = new System({
         const order = owner.components.get(EscortOrderComponent);
         const mode = order?.mode ?? 'defend';
 
-        if (mode === 'hold') {
+        if (mode === 'hold' || mode === 'formation') {
             target.target = undefined;
             return;
         }
 
+        const now = time?.time ?? 0;
         const escortEntity = entities.get(escortUuid);
+        const ownerPlayer = owner.components.get(PlayerStateComponent);
+        const ownerConquestFaction = ownerPlayer && isConquestMode(ownerPlayer)
+            ? playerConquestFaction(ownerPlayer, owner.components.get(ShipComponent)?.id)
+            : undefined;
         const effectiveFleetTier = Math.max(
             resolveEffectiveAttackerTier(entities, escortEntity),
             resolveEffectiveAttackerTier(entities, owner),
         );
-        const isOwnFleet = (uuid: string): boolean => {
-            if (uuid === escort.ownerUuid) {
-                return true;
-            }
-            const ent = entities.get(uuid);
-            if (!ent) {
+        const isOwnFleet = (candidateUuid: string): boolean =>
+            candidateUuid === escort.ownerUuid
+            || areSameFleet(escort.ownerUuid, candidateUuid, entities)
+            || areSameFleet(escortUuid, candidateUuid, entities);
+        const isSameConquestTeam = (ent: Entity | undefined): boolean => {
+            if (ownerConquestFaction === undefined || !ent) {
                 return false;
             }
-            if (ent.components.get(HiredEscortComponent)?.ownerUuid === escort.ownerUuid) {
-                return true;
+            const bot = ent.components.get(ConquestBotComponent);
+            if (bot && isBotRogue(bot, now)) {
+                return false;
             }
-            const directOwner = ent.components.get(OwnerComponent)?.owner
-                ?? ent.components.get(SourceComponent);
-            if (directOwner === escort.ownerUuid) {
-                return true;
-            }
-            if (directOwner) {
-                const parent = entities.get(directOwner);
-                if (parent?.components.get(HiredEscortComponent)?.ownerUuid === escort.ownerUuid) {
-                    return true;
-                }
-            }
-            return false;
+            const targetFaction = resolveConquestEntityFaction(ent, entities);
+            return targetFaction !== undefined && targetFaction === ownerConquestFaction;
         };
         const isArenaProtectedTarget = (ent: Entity | undefined): boolean => {
             const prot = ent?.components.get(ArenaProtectionComponent);
@@ -681,6 +730,7 @@ export const EscortDefenseSystem = new System({
                 attackTarget
                 && attackEnt
                 && !isOwnFleet(attackTarget)
+                && !isSameConquestTeam(attackEnt)
                 && !isDisabledOrDying(attackEnt)
                 && !isArenaProtectedTarget(attackEnt)
             ) {
@@ -704,6 +754,7 @@ export const EscortDefenseSystem = new System({
             current && (
                 !currentEnt
                 || isOwnFleet(current)
+                || isSameConquestTeam(currentEnt)
                 || isDisabledOrDying(currentEnt)
                 || isArenaProtectedTarget(currentEnt)
                 || distanceBetween(currentEnt, owner) > ESCORT_DEFEND_LEASH
@@ -718,28 +769,32 @@ export const EscortDefenseSystem = new System({
         // If the flagship has a valid hostile/attacked target within leash, assist immediately!
         const ownerTargetUuid = owner.components.get(TargetComponent)?.target;
         const ownerTargetEnt = ownerTargetUuid ? entities.get(ownerTargetUuid) : undefined;
-        const ownerPlayer = owner.components.get(PlayerStateComponent);
         const ownerWeapons = owner.components.get(WeaponsStateComponent);
-        const ownerIsFiring = Boolean(
-            ownerWeapons && [...ownerWeapons.values()].some(w => w.firing),
-        );
+        let ownerIsFiring = false;
+        if (ownerWeapons) {
+            for (const w of ownerWeapons.values()) {
+                if (w.firing) {
+                    ownerIsFiring = true;
+                    break;
+                }
+            }
+        }
         if (
             ownerTargetUuid
             && ownerTargetEnt
             && ownerTargetEnt.components.has(ShipComponent)
             && !isOwnFleet(ownerTargetUuid)
+            && !isSameConquestTeam(ownerTargetEnt)
             && !isDisabledOrDying(ownerTargetEnt)
             && !isArenaProtectedTarget(ownerTargetEnt)
             && distanceBetween(ownerTargetEnt, owner) <= ESCORT_DEFEND_LEASH
         ) {
             const attackedByOwner = ownerTargetEnt.components.get(LastAttackerComponent) === escort.ownerUuid;
+            const targetFaction = resolveConquestEntityFaction(ownerTargetEnt, entities);
             const conquestHostile = Boolean(
                 isFfaMode(ownerPlayer)
-                || (isConquestMode(ownerPlayer) && (
-                    (ownerTargetEnt.components.get(ConquestBotComponent)?.factionGovt
-                        ?? ownerTargetEnt.components.get(GovtComponent)?.id)
-                    !== playerConquestFaction(ownerPlayer)
-                )),
+                || (ownerConquestFaction !== undefined
+                    && targetFaction !== ownerConquestFaction),
             );
             if (attackedByOwner || ownerIsFiring || conquestHostile) {
                 target.target = ownerTargetUuid;
@@ -747,18 +802,49 @@ export const EscortDefenseSystem = new System({
             }
         }
 
+        // Immediate check against whoever last damaged the flagship (catches untargeted human attackers too).
+        const ownerLastAttacker = owner.components.get(LastAttackerComponent);
+        if (ownerLastAttacker && !isOwnFleet(ownerLastAttacker)) {
+            const lastAttackerEnt = entities.get(ownerLastAttacker);
+            if (
+                lastAttackerEnt
+                && (lastAttackerEnt.components.has(ShipComponent)
+                    || lastAttackerEnt.components.has(NpcAIComponent)
+                    || lastAttackerEnt.components.has(PlayerStateComponent))
+                && !isSameConquestTeam(lastAttackerEnt)
+                && !isDisabledOrDying(lastAttackerEnt)
+                && !isArenaProtectedTarget(lastAttackerEnt)
+                && distanceBetween(lastAttackerEnt, owner) <= ESCORT_DEFEND_LEASH
+            ) {
+                target.target = ownerLastAttacker;
+                return;
+            }
+        }
+
+        if (lastScanByEscort) {
+            const lastAt = lastScanByEscort.get(escortUuid);
+            if (lastAt !== undefined && now >= lastAt && now - lastAt < ESCORT_DEFENSE_SCAN_INTERVAL_MS) {
+                return;
+            }
+            lastScanByEscort.set(escortUuid, now);
+        }
+
         let attackerUuid: string | undefined;
         let attackerDistance = ESCORT_DEFEND_LEASH;
-        for (const [entityUuid, entity] of entities) {
+        for (let i = 0; i < defenseCandidates.length; i++) {
+            const [entityUuid, , entityTargetComp, entity] = defenseCandidates[i]!;
             if (
                 isOwnFleet(entityUuid)
-                || !entity.components.has(NpcAIComponent)
+                || (!entity.components.has(ShipComponent)
+                    && !entity.components.has(NpcAIComponent)
+                    && !entity.components.has(PlayerStateComponent))
+                || isSameConquestTeam(entity)
                 || isDisabledOrDying(entity)
                 || isArenaProtectedTarget(entity)
             ) {
                 continue;
             }
-            const entityTarget = entity.components.get(TargetComponent)?.target;
+            const entityTarget = entityTargetComp.target;
             const attackedByOwner = entity.components.get(LastAttackerComponent) === escort.ownerUuid;
             if (
                 entityTarget !== escort.ownerUuid
@@ -775,6 +861,15 @@ export const EscortDefenseSystem = new System({
             }
         }
         target.target = attackerUuid;
+    },
+});
+
+const EscortDefenseCleanupSystem = new System({
+    name: 'EscortDefenseCleanup',
+    events: [DeleteEvent],
+    args: [HiredEscortComponent, UUID, EscortDefenseScanResource] as const,
+    step(_escort, escortUuid, lastScanByEscort) {
+        lastScanByEscort.delete(escortUuid);
     },
 });
 
@@ -922,11 +1017,13 @@ export const EscortPlugin: Plugin = {
         deltaMaker.addComponent(EscortOrderComponent, {
             componentType: EscortOrderData,
         });
+        world.resources.set(EscortDefenseScanResource, new Map());
         world.addSystem(SyncEscortRoster);
         world.addSystem(PlayerEscortCommandInputSystem);
         world.addSystem(SpawnHiredEscorts);
         world.addSystem(FollowEscortOwner);
         world.addSystem(EscortDefenseSystem);
+        world.addSystem(EscortDefenseCleanupSystem);
         world.addSystem(HiredEscortJumpRelaySystem);
         world.addSystem(HandleEscortDestruction);
         world.addSystem(RemoveDismissedEscorts);
@@ -937,8 +1034,10 @@ export const EscortPlugin: Plugin = {
         world.removeSystem(SpawnHiredEscorts);
         world.removeSystem(FollowEscortOwner);
         world.removeSystem(EscortDefenseSystem);
+        world.removeSystem(EscortDefenseCleanupSystem);
         world.removeSystem(HiredEscortJumpRelaySystem);
         world.removeSystem(HandleEscortDestruction);
         world.removeSystem(RemoveDismissedEscorts);
+        world.resources.delete(EscortDefenseScanResource);
     },
 };

@@ -45,6 +45,7 @@ export const AppliedDamageEvent = new EcsEvent<{
     armor: number,
     damager: string,
     fromExplosion?: boolean,
+    knockback?: number,
 }>('AppliedDamageEvent');
 
 /**
