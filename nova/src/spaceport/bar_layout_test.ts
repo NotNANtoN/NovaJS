@@ -3,7 +3,7 @@ import * as PIXI from 'pixi.js';
 import { EMPTY } from 'rxjs';
 import { createInitialPlayerState } from '../nova_plugin/player_state';
 import { Bar, buildBarRumorContext } from './bar';
-import { barRumorText, FACTION_RUMORS } from './bar_content';
+import { barRumorText, FACTION_RUMORS, SOL_CHARTER_RUMORS } from './bar_content';
 import {
     BAR_FRAME,
     BAR_LAYOUT,
@@ -74,18 +74,21 @@ describe('retail Bar + pict layout', () => {
 
     it('passes Sol hub faction or planet government into barRumorText so faction rumors activate', () => {
         const megaState = { ...createInitialPlayerState(), gameMode: 'ffa_mega' as const };
-        const hubs: ReadonlyArray<[string, keyof typeof FACTION_RUMORS]> = [
+        const hubs: ReadonlyArray<[string, keyof typeof SOL_CHARTER_RUMORS]> = [
             ['nova:128', 'federation'],
             ['nova:158', 'auroran'],
             ['nova:160', 'polaris'],
             ['conquest:dwarf_ceres', 'pirate'],
             ['conquest:moon_titan', 'rebel'],
+            ['conquest:sol_venus', 'frontier_outpost'],
+            ['conquest:moon_triton', 'frontier_outpost'],
         ];
         for (const [planetId, faction] of hubs) {
             const ctx = buildBarRumorContext({ planetId, playerState: megaState });
+            expect(ctx.gameMode).toBe('ffa_mega');
             expect(ctx.governmentId).toBe(faction);
             const rumor = barRumorText(ctx, 0);
-            expect(FACTION_RUMORS[faction]).toContain(rumor);
+            expect(SOL_CHARTER_RUMORS[faction]).toContain(rumor);
         }
 
         const storyState = { ...createInitialPlayerState(), gameMode: 'story' as const };
@@ -96,9 +99,12 @@ describe('retail Bar + pict layout', () => {
             governmentName: 'Federation',
             playerState: storyState,
         });
+        expect(storyCtx.gameMode).toBe('story');
         expect(storyCtx.governmentId).toBe('nova:128');
         expect(storyCtx.governmentName).toBe('Federation');
-        expect(FACTION_RUMORS.federation).toContain(barRumorText(storyCtx, 0));
+        const storyRumor = barRumorText(storyCtx, 0);
+        expect(FACTION_RUMORS.federation).toContain(storyRumor);
+        expect(SOL_CHARTER_RUMORS.federation).not.toContain(storyRumor);
     });
 
     it('uses EVN warm silver loungeText and flush weathered-steel chat bar docked to PICT 8504', () => {

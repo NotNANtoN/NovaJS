@@ -321,7 +321,7 @@ function resolveBarFactionPool(context: BarRumorContext): readonly string[] | un
         return undefined;
     }
     if (faction === 'frontier_outpost') {
-        return context.gameMode === 'story' ? undefined : SOL_CHARTER_RUMORS.frontier_outpost;
+        return undefined;
     }
     return FACTION_RUMORS[faction];
 }

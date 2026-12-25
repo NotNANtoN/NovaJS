@@ -77,6 +77,7 @@ export function buildBarRumorContext(params: {
         planetName: megaHub?.name ?? planetName ?? planetId,
         governmentId,
         governmentName: resolvedGovernmentName,
+        gameMode: playerState?.gameMode,
         legalStanding,
         credits: playerState?.credits,
         combatRating: playerState?.kills,
