@@ -86,9 +86,9 @@ export function findLocalHubPortName(
     harvestPlanetName: string | undefined,
     planets: ReadonlyArray<readonly [
         string,
-        { id: string; name?: string; flags?: number; inhabited?: boolean },
+        { id: string; name?: string; flags?: number; flags2?: number; inhabited?: boolean },
         unknown,
-        { name?: string; flags?: number; inhabited?: boolean } | undefined,
+        { name?: string; flags?: number; flags2?: number; inhabited?: boolean } | undefined,
         unknown,
     ]>,
 ): string | undefined {
@@ -114,6 +114,7 @@ export function findLocalHubPortName(
         const name = planet.name ?? planetData?.name ?? planet.id;
         const meta = {
             flags: planet.flags ?? planetData?.flags,
+            flags2: planet.flags2 ?? planetData?.flags2,
             inhabited: planet.inhabited ?? planetData?.inhabited,
             name,
         };

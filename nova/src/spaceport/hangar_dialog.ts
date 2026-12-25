@@ -529,7 +529,7 @@ export class HangarDialog extends Menu<Entity> {
             this.listContainer.addChild(emptyBox);
 
             const emptyText = new PIXI.Text({
-                text: `No rare collectibles stored at ${planetName} yet.\n\nMine comets, Sol dwarf planets (Ceres, Pluto, Haumea, Makemake, Eris, 2026 ED138),\nor combat salvage — rare drops auto-store here when you land!`,
+                text: `No rare collectibles stored at ${planetName} yet.\n\nMine comets, Mercury, Charon, outer dwarf planets (Pluto, Haumea, Makemake, Eris, 2026 ED138),\nor combat salvage — rare drops auto-store here when you land!`,
                 style: {
                     ...CLASSIC_MAC_FONT,
                     fontSize: 10,

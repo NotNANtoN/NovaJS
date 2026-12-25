@@ -1190,6 +1190,10 @@ export class CombatLedger {
 
         const originalRevision = authority.balance.revision;
         const sanitizedState = toPersistentPlayerState(request.state) as PlayerState;
+        const authoritativeGameMode = authority.state.gameMode ?? sanitizedState.gameMode;
+        if (authoritativeGameMode !== undefined) {
+            sanitizedState.gameMode = authoritativeGameMode;
+        }
         const sanitizedOutfits = 'outfits' in request
             ? request.outfits?.map(([id, count]): [string, number] => [id, count]) : undefined;
         const requestItem = 'item' in request ? request.item : undefined;
@@ -1209,7 +1213,7 @@ export class CombatLedger {
         const { loadPlayerContribute } = await import('./player_contribute');
         const { activeCronIds } = await import('./cron_plugin');
 
-        const isMegaMode = isFfaMegaMode(authority.state) || isFfaMegaMode(sanitizedState);
+        const isMegaMode = isFfaMegaMode(authoritativeGameMode);
         const rawPlanet = await this.gameData.data.Planet.get(request.planet);
         const planet = isMegaMode ? applyMegaHubPlanetOverrides(rawPlanet) : rawPlanet;
         const hull = await this.gameData.data.Ship.get(authority.balance.shipId);
@@ -1256,8 +1260,8 @@ export class CombatLedger {
             activeCrons: activeCronIds({ crons: sanitizedState.crons ?? [] }),
         }) : undefined;
 
-        const conquest = isArenaMode(authority.state) || isArenaMode(sanitizedState);
-        const teamConquest = isConquestMode(authority.state) || isConquestMode(sanitizedState);
+        const conquest = isArenaMode(authoritativeGameMode);
+        const teamConquest = isConquestMode(authoritativeGameMode);
         let authCargoCapacity: number | undefined;
         if (conquest) {
             if ((request.action === 'ship' || request.action === 'grant') && shipItem) {
@@ -1360,7 +1364,7 @@ export class CombatLedger {
                 }
             }
         }
-        const planetInSystem = request.action === 'open'
+        const planetInSystem = request.action === 'open' && !(isMegaMode && isWormholeOrHypergateStellar(planet))
             ? (await isPlanetInSystem(planet.id, system, this.gameData.data.System, systemIds)
                 || Boolean(isMegaMode
                     && system
@@ -1500,10 +1504,7 @@ export class CombatLedger {
                             landedInhabited = role.inhabited;
                         }
                     }
-                    const effectiveRealmMode = isArenaRealmMode(normalizeRealmMode(authority.state.gameMode))
-                        ? authority.state.gameMode
-                        : sanitizedState.gameMode;
-                    const matchController = this.resolveMatchController(effectiveRealmMode);
+                    const matchController = this.resolveMatchController(authoritativeGameMode);
                     const inhabitedMegaPorts: string[] = [];
                     if (megaResolvedRoles && megaActivePlanetIds) {
                         for (const pid of megaActivePlanetIds) {
@@ -1692,7 +1693,7 @@ export class CombatLedger {
                     hangarChanged = true;
                 }
                 authority.balance.shipId = shipItem.id;
-                const isVellosOrConquest = isArenaMode(sanitizedState)
+                const isVellosOrConquest = conquest
                     || isVellosHullId(shipItem.id);
                 authority.balance.fuel = isVellosOrConquest
                     ? Math.max(0, shipItem.fuelCapacity) : clampFuel(authority.balance.fuel, shipItem.fuelCapacity);
@@ -1720,8 +1721,9 @@ export class CombatLedger {
                     : undefined;
                 assert(outfit && (isAmmoOutfit || (request.action === 'buy' && Boolean(outfitDiscount))), 'Invalid combat transaction');
                 assert(
-                    hasSpaceportService(planet, 'outfitter')
-                    || (!isMegaMode && conquest && Boolean(planet.inhabited) && planet.hasOutfitter !== false),
+                    planet.hasOutfitter !== false
+                    && (hasSpaceportService(planet, 'outfitter')
+                        || (!isMegaMode && conquest && Boolean(planet.inhabited))),
                     'No outfitter',
                 );
                 const held = isAmmoOutfit ? (authority.balance.ammo[outfit.id] ?? 0) : (inventory.get(outfit.id) ?? 0);
@@ -1772,10 +1774,7 @@ export class CombatLedger {
                     const role = megaResolvedRoles.get(planet.id);
                     if (role) landedIsStation = role.isStation;
                 }
-                const effectiveRealmMode = isArenaRealmMode(normalizeRealmMode(authority.state.gameMode))
-                    ? authority.state.gameMode
-                    : sanitizedState.gameMode;
-                const matchController = this.resolveMatchController(effectiveRealmMode);
+                const matchController = this.resolveMatchController(authoritativeGameMode);
                 const nowMs = Date.now();
                 const stationBonusPct = conquestStationBonusPercent(isMegaMode);
                 const stationMult = landedIsStation ? (1 + stationBonusPct / 100) : 1;

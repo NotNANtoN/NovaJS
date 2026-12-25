@@ -126,7 +126,7 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
             175, 176,           // EMP Torpedo Tube & Torpedo
             211,                // Federation Cloaking Device
             235,                // Matter/Antimatter Reactor
-            333, 334, 335, 340, // Sigma Tune-ups (Engine, Electrical, Mounts, Mass)
+            333, 334, 340,      // Sigma Tune-ups (Engine, Electrical, Mass; excludes 335 Mounts no-op)
             435, 436, 438,      // Hellhound Missile Launcher/Ammo, Light Cannon
         ]),
         allowsVellos: true,

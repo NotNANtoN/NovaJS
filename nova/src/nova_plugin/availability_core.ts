@@ -454,10 +454,10 @@ function isConquestPurchaseAvailable(
         const hub = getMegaHubSpec(planet.id);
         if (hub) {
             if (id.startsWith('conquest:vellos_')) {
-                return hub.hasOutfitter && hub.allowsVellos;
+                return !isShip && hub.hasOutfitter && planet.hasOutfitter !== false && hub.allowsVellos;
             }
             if (id.startsWith('conquest:')) {
-                return hub.hasOutfitter;
+                return !isShip && hub.hasOutfitter && planet.hasOutfitter !== false;
             }
             if (isShip) {
                 if (!hub.hasShipyard) {
@@ -475,7 +475,7 @@ function isConquestPurchaseAvailable(
                 // Wild Geese Lightning 191) are cleanly purchasable.
                 return hub.shipNums.has(bareNum);
             }
-            if (!hub.hasOutfitter || (item.price ?? 0) <= 0) {
+            if (!hub.hasOutfitter || planet.hasOutfitter === false || (item.price ?? 0) <= 0) {
                 return false;
             }
             if (!Number.isFinite(bareNum)) {
@@ -486,7 +486,7 @@ function isConquestPurchaseAvailable(
                 return MEGA_OUTPOST_UTILITY_OUTFITS.has(bareNum) || hub.outfitNums.has(bareNum);
             }
             // Check explicit Hub outfit allowlist BEFORE displayWeight <= 0 so Sigma
-            // Tune-ups (333-335, 340) and faction-special items are cleanly purchasable.
+            // Tune-ups (333, 334, 340) and faction-special items are cleanly purchasable.
             return CONQUEST_SHARED_OUTFITS.has(bareNum) || hub.outfitNums.has(bareNum);
         }
         // Fallback for synthetic non-hub test planets in ffa_mega

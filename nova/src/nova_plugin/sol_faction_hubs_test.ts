@@ -43,6 +43,7 @@ import {
 } from './mega_system_layout';
 import { MegaSystemPlugin } from './mega_system_plugin';
 import { PlanetComponent, PlanetDataComponent, PlanetPlugin, type PlanetType } from './planet_plugin';
+import { findHarvestablePlanet } from './planetary_harvest_plugin';
 import { PlatformResource } from './platform_plugin';
 import { createInitialPlayerState, type PlayerStorePort } from './player_state';
 import { RealmModeResource } from './realm';
@@ -223,9 +224,16 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
         expect(isPurchaseAvailable(makeShip('nova:379'), earth, mega)).toBeTrue(); // Asteroid Miner
         expect(isPurchaseAvailable(makeShip('nova:173'), earth, mega, new Map())).toBeFalse(); // Vell-os needs license
         expect(isPurchaseAvailable(makeShip('nova:173'), earth, mega, new Map([['conquest:vellos_dart_license', { count: 1 }]]))).toBeTrue();
-        expect(isPurchaseAvailable(makeOutfit('nova:333', 0), earth, mega)).toBeTrue(); // Sigma Tune-up (displayWeight=0)
-        expect(isPurchaseAvailable(makeOutfit('nova:340', 0), earth, mega)).toBeTrue();
+        expect(isPurchaseAvailable(makeOutfit('nova:333', 0), earth, mega)).toBeTrue();  // Sigma Engine Tune-up (displayWeight=0)
+        expect(isPurchaseAvailable(makeOutfit('nova:334', 0), earth, mega)).toBeTrue();  // Sigma Electrical Tune-up
+        expect(isPurchaseAvailable(makeOutfit('nova:335', 0), earth, mega)).toBeFalse(); // Sigma Mounts Tune-up excluded (ModType 45/46 no-op)
+        expect(isPurchaseAvailable(makeOutfit('nova:340', 0), earth, mega)).toBeTrue();  // Sigma Mass Tune-up
         expect(isPurchaseAvailable(makeOutfit('conquest:vellos_dart_license'), earth, mega)).toBeTrue();
+        // conquest:* guard: ships are never auto-approved as outfits, and !hasOutfitter blocks conquest:* outfits
+        expect(isPurchaseAvailable(makeShip('conquest:synthetic_ship'), earth, mega)).toBeFalse();
+        const earthNoOutfitter = { ...earth, hasOutfitter: false };
+        expect(isPurchaseAvailable(makeOutfit('conquest:vellos_dart_license'), earthNoOutfitter, mega)).toBeFalse();
+        expect(isPurchaseAvailable(makeOutfit('conquest:mining_tractor'), earthNoOutfitter, mega)).toBeFalse();
         expect(isPurchaseAvailable(makeShip('nova:157', 0), earth, mega)).toBeFalse(); // No Auroran Thunderhead
         expect(isPurchaseAvailable(makeShip('nova:164'), earth, mega)).toBeFalse();    // No Polaris Raven
         expect(isPurchaseAvailable(makeShip('nova:146'), earth, mega)).toBeFalse();    // No Pirate Manticore
@@ -816,5 +824,241 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
 
         // Sanity check alias resolution
         expect(getMegaHubSpec('conquest:sol_mars')?.planetId).toBe('nova:158');
+    });
+
+    it('blocks cross-realm gameMode spoofing, rejects inhabited Hypergates in ffa_mega, enforces hasOutfitter on ammo buy, and prevents harvesting flags2 wormholes', async () => {
+        // 1. Finding 3: findHarvestablePlanet rejects non-matching-name flags2: 0x2000 wormholes
+        //    whether flags2 comes from PlanetComponent or PlanetDataComponent!
+        const wormholeRows = [
+            [
+                'rift-comp',
+                { id: 'nova:901', name: 'Spatial Rift', flags: 0x0020, flags2: 0x2000, canLand: false, inhabited: false },
+                { position: { x: 2_000, y: 0 } },
+                undefined,
+                undefined,
+            ],
+            [
+                'rift-data',
+                { id: 'nova:902', name: 'Deep Anomaly', flags: 0x0020, canLand: false, inhabited: false },
+                { position: { x: 2_000, y: 0 } },
+                { name: 'Deep Anomaly', flags: 0x0020, flags2: 0x2000, inhabited: false },
+                undefined,
+            ],
+        ] as const;
+        expect(findHarvestablePlanet({ x: 2_000, y: 0 }, wormholeRows, undefined, 'nova:130')).toBeUndefined();
+
+        const normalMoonRows = [
+            ...wormholeRows,
+            [
+                'moon-ok',
+                { id: 'conquest:moon_io', name: 'Io', flags: 0x0020, flags2: 0, canLand: false, inhabited: false },
+                { position: { x: 2_000, y: 0 } },
+                undefined,
+                undefined,
+            ],
+        ] as const;
+        expect(findHarvestablePlanet({ x: 2_000, y: 0 }, normalMoonRows, undefined, 'nova:130')?.planet.id)
+            .toBe('conquest:moon_io');
+
+        // Shared MockGameData for CombatLedger negative security & parity checks
+        const makeGameData = () => {
+            const gd = new MockGameData();
+            gd.data.Planet.map.set('nova:128', {
+                ...getDefaultPlanetData(),
+                id: 'nova:128',
+                name: 'Earth',
+                flags: 0x004f,
+                flags2: 0,
+                canLand: true,
+                inhabited: true,
+                techLevel: 5,
+                position: [0, 0],
+            });
+            gd.data.Planet.map.set('nova:160', {
+                ...getDefaultPlanetData(),
+                id: 'nova:160',
+                name: 'Europa',
+                flags: 0x0002240f,
+                flags2: 0,
+                canLand: true,
+                inhabited: true,
+                techLevel: 5,
+                position: [0, 0],
+            });
+            gd.data.Planet.map.set('conquest:dwarf_ceres', {
+                ...getDefaultPlanetData(),
+                id: 'conquest:dwarf_ceres',
+                name: 'Ceres',
+                flags: 0x0020,
+                flags2: 0,
+                canLand: false,
+                inhabited: false,
+                techLevel: 100,
+                position: [0, 0],
+            });
+            // Inhabited Hypergate (flags2 bit 0x1000, non-matching name "North Gate")
+            gd.data.Planet.map.set('nova:466', {
+                ...getDefaultPlanetData(),
+                id: 'nova:466',
+                name: 'North Gate',
+                flags: 0x004f,
+                flags2: 0x1000,
+                canLand: true,
+                inhabited: true,
+                techLevel: 5,
+                position: [0, 0],
+            });
+            // Port with outfitter bit in flags but explicit hasOutfitter: false (parity check)
+            gd.data.Planet.map.set('nova:170', {
+                ...getDefaultPlanetData(),
+                id: 'nova:170',
+                name: 'Drydock Outpost',
+                flags: 0x004f,
+                flags2: 0,
+                canLand: true,
+                inhabited: true,
+                hasOutfitter: false,
+                techLevel: 100,
+                position: [0, 0],
+            });
+            gd.data.System.map.set('nova:130', {
+                ...getDefaultSystemData(),
+                id: 'nova:130',
+                name: 'Sol',
+                planets: ['nova:128', 'nova:160', 'nova:466', 'nova:170'],
+            });
+            gd.data.Ship.map.set('nova:128', {
+                ...getDefaultShipData(),
+                id: 'nova:128',
+                name: 'Shuttle',
+                cost: 10_000,
+                fuelCapacity: 300,
+                cargoCapacity: 20,
+                techLevel: 1,
+                physics: { ...getDefaultShipData().physics, freeMass: 100 },
+            });
+            gd.data.Ship.map.set('nova:164', {
+                ...getDefaultShipData(),
+                id: 'nova:164',
+                name: 'Polaris Raven',
+                cost: 500_000,
+                fuelCapacity: 500,
+                cargoCapacity: 40,
+                techLevel: 50,
+            });
+            gd.data.Outfit.map.set('nova:135', {
+                ...getDefaultOutfitData(),
+                id: 'nova:135',
+                name: 'IR Missile',
+                price: 250,
+                max: 60,
+                techLevel: 1,
+                physics: { ...getDefaultOutfitData().physics, freeMass: 1 },
+            });
+            gd.data.Weapon.map.set('nova:134', {
+                ...getDefaultProjectileWeaponData(),
+                id: 'nova:134',
+                name: 'IR Missile Launcher',
+                guidance: 'guided',
+                ammoType: ['outfit', 'nova:135'],
+            });
+            return gd;
+        };
+
+        // 2. Finding 1 (CRITICAL): Story & Conquest pilots forging state.gameMode = 'ffa_mega'
+        //    CANNOT open conquest:dwarf_ceres or buy a Polaris Raven at nova:160!
+        for (const realMode of ['story', 'conquest'] as const) {
+            const gd = makeGameData();
+            const initial = makeState(realMode);
+            initial.credits = 2_000_000;
+            const store = {
+                get: async () => structuredClone(initial),
+                saveCombatResources: () => 1,
+            } as unknown as PlayerStorePort;
+            const ledger = new CombatLedger(store, gd);
+            if (realMode === 'conquest') {
+                ledger.setArenaMatchController('conquest', new ConquestMatchController({ ruleset: 'conquest' }));
+            }
+            const authority = await ledger.get(`pilot-${realMode}`);
+            authority.system = 'nova:130';
+            authority.position = undefined;
+
+            const forgedMegaState = () => {
+                const s = structuredClone(authority.state);
+                s.gameMode = 'ffa_mega';
+                s.combatResources = copyCombatResources(authority.balance);
+                return s;
+            };
+
+            // Forging gameMode='ffa_mega' must NOT allow opening custom Sol hub Ceres!
+            await expectAsync(ledger.transact(`pilot-${realMode}`, {
+                action: 'open',
+                planet: 'conquest:dwarf_ceres',
+                revision: authority.balance.revision,
+                state: forgedMegaState(),
+            })).toBeRejectedWithError(/Not at this spaceport/);
+            expect(authority.state.gameMode).toBe(realMode);
+
+            // Opening Europa with forged gameMode='ffa_mega' must stay pinned to realMode
+            // and MUST NOT allow buying a Polaris Raven (nova:164)!
+            await ledger.transact(`pilot-${realMode}`, {
+                action: 'open',
+                planet: 'nova:160',
+                revision: authority.balance.revision,
+                state: forgedMegaState(),
+            });
+            expect(authority.state.gameMode).toBe(realMode);
+            await expectAsync(ledger.transact(`pilot-${realMode}`, {
+                action: 'ship',
+                planet: 'nova:160',
+                item: 'nova:164',
+                revision: authority.balance.revision,
+                state: forgedMegaState(),
+            })).toBeRejectedWithError(/Ship unavailable/);
+            expect(authority.state.gameMode).toBe(realMode);
+            expect(authority.balance.shipId).toBe('nova:128');
+        }
+
+        // 3. Finding 4 (MODERATE) & Finding 5 (MINOR):
+        //    - Direct HTTP open on an inhabited Hypergate (flags2: 0x1000) is REJECTED in ffa_mega.
+        //    - Direct HTTP ammo buy on a port with hasOutfitter: false is REJECTED even if flags has 0x0004.
+        const gdMega = makeGameData();
+        const megaInitial = makeState('ffa_mega');
+        megaInitial.credits = 100_000;
+        const megaStore = {
+            get: async () => structuredClone(megaInitial),
+            saveCombatResources: () => 1,
+        } as unknown as PlayerStorePort;
+        const megaLedger = new CombatLedger(megaStore, gdMega);
+        megaLedger.setArenaMatchController('ffa_mega', new ConquestMatchController({ ruleset: 'ffa_mega' }));
+        const megaAuth = await megaLedger.get('pilot-mega-gate');
+        megaAuth.system = 'nova:130';
+        megaAuth.position = undefined;
+        const nextMegaState = () => {
+            const s = structuredClone(megaAuth.state);
+            s.combatResources = copyCombatResources(megaAuth.balance);
+            return s;
+        };
+
+        await expectAsync(megaLedger.transact('pilot-mega-gate', {
+            action: 'open',
+            planet: 'nova:466',
+            revision: megaAuth.balance.revision,
+            state: nextMegaState(),
+        })).toBeRejectedWithError(/Not at this spaceport/);
+
+        await megaLedger.transact('pilot-mega-gate', {
+            action: 'open',
+            planet: 'nova:170',
+            revision: megaAuth.balance.revision,
+            state: nextMegaState(),
+        });
+        await expectAsync(megaLedger.transact('pilot-mega-gate', {
+            action: 'buy',
+            planet: 'nova:170',
+            item: 'nova:135',
+            revision: megaAuth.balance.revision,
+            state: nextMegaState(),
+        })).toBeRejectedWithError(/No outfitter/);
     });
 });

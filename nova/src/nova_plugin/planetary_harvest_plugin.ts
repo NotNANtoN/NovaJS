@@ -281,16 +281,17 @@ type HarvestPlanetRow = readonly [
     string,
     PlanetType,
     { position: { x: number; y: number } },
-    { name?: string; flags?: number; inhabited?: boolean } | undefined,
+    { name?: string; flags?: number; flags2?: number; inhabited?: boolean } | undefined,
     Hull | undefined,
 ];
 
 function stellarMetaFromRow(
     planet: PlanetType,
-    planetData: { name?: string; flags?: number; inhabited?: boolean } | undefined,
-): { flags?: number; inhabited?: boolean; name: string } {
+    planetData: { name?: string; flags?: number; flags2?: number; inhabited?: boolean } | undefined,
+): { flags?: number; flags2?: number; inhabited?: boolean; name: string } {
     return {
         flags: planet.flags ?? planetData?.flags,
+        flags2: planet.flags2 ?? planetData?.flags2,
         inhabited: planet.inhabited ?? planetData?.inhabited,
         name: planet.name ?? planetData?.name ?? planet.id,
     };
