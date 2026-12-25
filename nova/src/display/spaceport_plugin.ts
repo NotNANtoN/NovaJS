@@ -70,6 +70,7 @@ import { persistDeparture } from './spaceport_departure';
 import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
 import { StatusBarResource } from './status_bar';
+import { MegaSystemMapResource, StarmapResource } from './starmap_plugin';
 import { combatShopTransaction } from '../nova_plugin/combat_resources';
 import { BayAmmoComponent } from '../nova_plugin/weapon_plugin';
 
@@ -269,6 +270,11 @@ export const LandSystem = new System({
                 : [0, 0];
         spaceport.setDeparturePosition?.(landingPosition);
         const owner = playerMultiplayer?.owner;
+        world.resources.get(MegaSystemMapResource)?.hide();
+        const openStarmap = world.resources.get(StarmapResource);
+        if (openStarmap?.container.visible) {
+            openStarmap.done();
+        }
         entities.delete(shipUuid);
         const statusBar = world.resources.get(StatusBarResource);
         if (statusBar) {

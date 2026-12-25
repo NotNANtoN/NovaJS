@@ -788,6 +788,8 @@ export class ConquestHudController {
 
     hide(): void {
         this.hudActive = false;
+        this.lastRenderKey = '';
+        this.lastRenderAt = -Infinity;
         if (this.root && this.root.style.display !== 'none') {
             this.root.style.display = 'none';
         }

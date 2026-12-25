@@ -6,6 +6,7 @@ import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
+import { SingletonComponent } from 'nova_ecs/world';
 import * as PIXI from 'pixi.js';
 import type { GameData } from '../client/gamedata/GameData';
 import { AsteroidComponent } from '../nova_plugin/asteroid_plugin';
@@ -68,6 +69,7 @@ import { AnimationGraphicComponent } from './animation_graphic_plugin';
 import { createGraphicHandle, ManagedGraphic } from './managed_graphic';
 import { MEGA_STAR_ASSET_URL } from './mega_system_display_plugin';
 import { ScreenSize } from './screen_size_plugin';
+import { Stage } from './stage_resource';
 import { STAGE_Z } from './stage_layers';
 import {
     computeMapPlanetIconSize,
@@ -1579,6 +1581,58 @@ const MegaMapWorldStateQuery = new Query([
     ConquestWorldStateComponent,
 ] as const);
 
+const MegaMapLocalPlayersQuery = new Query([
+    PlayerShipSelector,
+    Optional(PlayerDeathComponent),
+] as const);
+
+function isOtherModalBlockingMegaMap(
+    megaMap: MegaSystemMap,
+    stage: PIXI.Container | undefined,
+): boolean {
+    if (domModalManager.hasOpenModal()) {
+        return true;
+    }
+    if (!stage) {
+        return false;
+    }
+    for (const child of stage.children) {
+        if (
+            child !== megaMap.container
+            && child.visible
+            && !child.destroyed
+            && (
+                (child.zIndex >= STAGE_Z.RADIAL_MENU && child.zIndex <= STAGE_Z.MODALS)
+                || child.label === 'PlayerDeathOverlay'
+            )
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+export const MegaSystemMapVisibilitySystem = new System({
+    name: 'MegaSystemMapVisibilitySystem',
+    args: [
+        SingletonComponent,
+        MegaSystemMapResource,
+        MegaMapLocalPlayersQuery,
+        Optional(Stage),
+    ] as const,
+    step(_singleton, megaMap, localPlayers, stage) {
+        if (!megaMap.visible) {
+            return;
+        }
+        const playerDead = localPlayers.length === 0
+            || Boolean(localPlayers[0]?.[1])
+            || Boolean(stage?.getChildByLabel('PlayerDeathOverlay')?.visible);
+        if (playerDead) {
+            megaMap.hide();
+        }
+    },
+});
+
 export const MegaSystemMapControlSystem = new System({
     name: 'MegaSystemMapControlSystem',
     events: [EcsControlEvent],
@@ -1589,8 +1643,9 @@ export const MegaSystemMapControlSystem = new System({
         Optional(PlayerStateComponent),
         Optional(RealmModeResource),
         Optional(GameDataResource),
+        Optional(Stage),
     ] as const,
-    step(controlEvents, megaMap, _playerShip, playerState, realmMode, gameData) {
+    step(controlEvents, megaMap, _playerShip, playerState, realmMode, gameData, stage) {
         if (gameData) {
             megaMap.setGameData(gameData);
         }
@@ -1602,7 +1657,11 @@ export const MegaSystemMapControlSystem = new System({
         }
         for (const event of controlEvents) {
             if (event.action === 'map' && event.state === 'start') {
-                megaMap.toggle();
+                if (megaMap.visible) {
+                    megaMap.hide();
+                } else if (!isOtherModalBlockingMegaMap(megaMap, stage)) {
+                    megaMap.show();
+                }
                 break;
             }
         }

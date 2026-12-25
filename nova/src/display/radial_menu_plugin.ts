@@ -1,5 +1,6 @@
 import { GetWorld } from "nova_ecs/arg_types";
 import { Entity } from "nova_ecs/entity";
+import { Optional } from "nova_ecs/optional";
 import { MovementStateComponent } from "nova_ecs/plugins/movement_plugin";
 import { broadcastChat } from "nova_ecs/plugins/multiplayer_plugin";
 import { Plugin } from "nova_ecs/plugin";
@@ -793,9 +794,19 @@ export const RadialMenuSystem = new System({
 
 export const RadialGamepadSystem = new System({
     name: "RadialGamepadSystem",
-    args: [RadialMenuResource, SingletonComponent] as const,
-    step(menu) {
-        if (!menu.container.visible || typeof navigator === "undefined" || !navigator.getGamepads) {
+    args: [RadialMenuResource, GetWorld, Optional(Stage), SingletonComponent] as const,
+    step(menu, world, stage) {
+        if (!menu.container.visible) {
+            return;
+        }
+        if (
+            isSpaceportOpen(world)
+            || Boolean(stage?.getChildByLabel("PlayerDeathOverlay")?.visible)
+        ) {
+            menu.hide();
+            return;
+        }
+        if (typeof navigator === "undefined" || !navigator.getGamepads) {
             return;
         }
         const gamepads = navigator.getGamepads();

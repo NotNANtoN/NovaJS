@@ -115,6 +115,8 @@ const pointerState: PointerState = {
 };
 
 let activeCanvas: HTMLCanvasElement | undefined;
+let activeWorld: World | undefined;
+let activeStage: PIXI.Container | undefined;
 let listenersBound = false;
 
 function resetPointerPresence() {
@@ -134,8 +136,15 @@ function bindPointerListeners() {
         pointerState.overDom = Boolean(activeCanvas && e.target && e.target !== activeCanvas);
     });
 
+    // Capture phase runs BEFORE PixiJS canvas listeners can close a modal
+    // (such as MegaSystemMap's backdrop or Done button), preventing modal
+    // dismissal clicks from arming a stale space click-to-target.
     window.addEventListener('pointerdown', e => {
-        if (e.defaultPrevented || domModalManager.isBlockingFlightKeys()) {
+        if (
+            e.defaultPrevented
+            || domModalManager.isBlockingFlightKeys()
+            || (activeWorld && isFlightCursorBlocked(activeWorld, activeStage))
+        ) {
             return;
         }
         if (e.button === 0 && (!activeCanvas || e.target === activeCanvas)) {
@@ -143,7 +152,7 @@ function bindPointerListeners() {
             pointerState.clickX = e.clientX;
             pointerState.clickY = e.clientY;
         }
-    });
+    }, true);
 
     if (typeof document !== 'undefined') {
         document.addEventListener('pointerleave', resetPointerPresence);
@@ -478,6 +487,8 @@ export const FlightCursorPlugin: Plugin = {
         }
         const app = world.resources.get(PixiAppResource);
         activeCanvas = app?.canvas;
+        activeWorld = world;
+        activeStage = stage;
         pointerState.pendingClick = false;
         pointerState.overDom = false;
 
@@ -497,6 +508,8 @@ export const FlightCursorPlugin: Plugin = {
         }
         world.resources.delete(FlightCursorResource);
         activeCanvas = undefined;
+        activeWorld = undefined;
+        activeStage = undefined;
         pointerState.pendingClick = false;
         pointerState.overDom = false;
     },

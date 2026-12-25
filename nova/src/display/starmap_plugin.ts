@@ -22,6 +22,7 @@ import {
     MegaSystemMap,
     MegaSystemMapControlSystem,
     MegaSystemMapResource,
+    MegaSystemMapVisibilitySystem,
 } from './mega_system_map';
 import { ScreenSize } from './screen_size_plugin';
 import { STAGE_Z } from './stage_layers';
@@ -168,10 +169,12 @@ export const StarmapPlugin: Plugin = {
 
         world.addSystem(MapSystem);
         world.addSystem(MegaSystemMapControlSystem);
+        world.addSystem(MegaSystemMapVisibilitySystem);
         world.addSystem(DrawMegaSystemMapSystem);
     },
     remove(world) {
         world.removeSystem(DrawMegaSystemMapSystem);
+        world.removeSystem(MegaSystemMapVisibilitySystem);
         world.removeSystem(MegaSystemMapControlSystem);
         world.removeSystem(MapSystem);
         const megaMap = world.resources.get(MegaSystemMapResource);

@@ -50,8 +50,21 @@ import {
     isFlightCursorBlocked,
     isPointerOverFlightHud,
 } from './flight_cursor_plugin';
-import { MegaSystemMap } from './mega_system_map';
-import { CommsResource, ShipInfoResource } from './pilot_dialogs_plugin';
+import {
+    MegaSystemMap,
+    MegaSystemMapControlSystem,
+    MegaSystemMapResource,
+    MegaSystemMapVisibilitySystem,
+} from './mega_system_map';
+import {
+    CommsResource,
+    ShipInfoResource,
+    ShipInfoSystem,
+} from './pilot_dialogs_plugin';
+import { ConquestHudController } from './conquest_hud';
+import { LandEvent, PlanetTargetComponent } from '../nova_plugin/planet_plugin';
+import { ShipComponent } from '../nova_plugin/ship_plugin';
+import { PlayerDeathComponent } from '../nova_plugin/death_plugin';
 import {
     RadialMenu,
     RadialMenuPlugin,
@@ -842,5 +855,251 @@ describe('TargetCorners disposal & async build guard', () => {
 
         resolveCorners({ images: { neutral: 'nova:100' } });
         await expectAsync(corners.built).toBeResolved();
+    });
+});
+
+describe('Cross-track modal, landing, click-through, and Victory HUD integration seams', () => {
+    it('dismisses MegaSystemMap and RadialMenu on landing or player death and releases domModalManager', async () => {
+        const stage = new PIXI.Container();
+        const world = new World('modal-landing-death-cleanup-test');
+        world.resources.set(Stage, stage);
+        world.resources.set(ScreenSize, { x: 1280, y: 720 } as any);
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        world.resources.set(ControlsSubject, new Subject());
+        const mockGameData = new MockGameData();
+        world.resources.set(GameDataResource, mockGameData as any);
+        world.resources.set(NcbRuntimeResource, new NcbRuntime(mockGameData));
+        world.resources.set(SerializerResource, { encode: () => ({ name: 'p', components: [] }) } as any);
+        world.resources.set(Comms, {} as any);
+
+        const megaMap = new MegaSystemMap();
+        megaMap.attachTo(stage);
+        world.resources.set(MegaSystemMapResource, megaMap);
+        world.addSystem(MegaSystemMapVisibilitySystem);
+        await world.addPlugin(RadialMenuPlugin);
+        await world.addPlugin(SpaceportPlugin);
+
+        const playerState = { ...createInitialPlayerState(), gameMode: 'ffa_mega' as const };
+        const player = new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(PlayerStateComponent, playerState);
+        world.entities.set('player', player);
+
+        // 1) Landing while MegaSystemMap is open hides MegaSystemMap & releases domModalManager
+        megaMap.show();
+        expect(megaMap.visible).toBeTrue();
+        expect(domModalManager.hasOpenModal()).toBeTrue();
+
+        const fakeSpaceport = {
+            container: new PIXI.Container(),
+            authorizeLanding: async () => ({ ok: true }),
+            show: () => new Promise(() => {}),
+            setDeparturePosition: () => {},
+            setOnLeave: () => {},
+            setFrontierOwner: () => {},
+            cancelLandingPresentation: () => {},
+        };
+        const planet = new Entity('planet-1')
+            .addComponent(PlanetComponent, { id: 'nova:128', name: 'Earth' } as any)
+            .addComponent(SpaceportComponent, fakeSpaceport as any);
+        world.entities.set('planet-1', planet);
+
+        world.emitNow(LandEvent, { id: 'nova:128', uuid: 'planet-1' }, ['player']);
+        expect(megaMap.visible).toBeFalse();
+        expect(domModalManager.hasOpenModal()).toBeFalse();
+
+        // 2) Player death while MegaSystemMap or RadialMenu is open immediately hides both
+        world.entities.set('player', player);
+        megaMap.show();
+        player.components.set(PlayerDeathComponent, {
+            wreckPosition: [0, 0],
+            visualFallbackAt: 1000,
+        });
+        world.step();
+        expect(megaMap.visible).toBeFalse();
+        expect(domModalManager.hasOpenModal()).toBeFalse();
+
+        const radial = world.resources.get(RadialMenuResource)!;
+        radial.show(640, 360, 1280, 720);
+        expect(radial.container.visible).toBeTrue();
+        const deathOverlay = new PIXI.Container();
+        deathOverlay.label = 'PlayerDeathOverlay';
+        deathOverlay.visible = true;
+        stage.addChild(deathOverlay);
+        world.step();
+        expect(radial.container.visible).toBeFalse();
+        expect(domModalManager.hasOpenModal()).toBeFalse();
+
+        megaMap.dispose();
+        await world.removePlugin(RadialMenuPlugin);
+        await world.removePlugin(SpaceportPlugin);
+    });
+
+    it('enforces mutual modal blocking between MegaSystemMap ([M]) and Pixi pilot dialogs ([P]/[F3])', async () => {
+        const stage = new PIXI.Container();
+        const world = new World('modal-mutual-block-test');
+        world.resources.set(Stage, stage);
+        world.resources.set(ScreenSize, { x: 1280, y: 720 } as any);
+        world.resources.set(RealmModeResource, 'ffa_mega');
+
+        const megaMap = new MegaSystemMap();
+        megaMap.attachTo(stage);
+        world.resources.set(MegaSystemMapResource, megaMap);
+
+        let shipInfoShowCount = 0;
+        const shipInfoContainer = new PIXI.Container();
+        shipInfoContainer.zIndex = STAGE_Z.MODALS;
+        shipInfoContainer.visible = false;
+        stage.addChild(shipInfoContainer);
+        world.resources.set(ShipInfoResource, {
+            container: shipInfoContainer,
+            show: async () => {
+                shipInfoShowCount++;
+                shipInfoContainer.visible = true;
+            },
+        } as any);
+
+        world.addSystem(MegaSystemMapControlSystem);
+        world.addSystem(ShipInfoSystem);
+
+        const player = new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(PlayerStateComponent, { ...createInitialPlayerState(), gameMode: 'ffa_mega' });
+        world.entities.set('player', player);
+
+        // Open ShipInfo ([P]) -> pressing [M] must NOT open MegaSystemMap underneath it
+        shipInfoContainer.visible = true;
+        world.emitNow(EcsControlEvent, [{ action: 'map', state: 'start' }]);
+        expect(megaMap.visible).toBeFalse();
+        shipInfoContainer.visible = false;
+
+        // Open MegaSystemMap ([M]) -> pressing [P] must NOT open ShipInfo over it
+        world.emitNow(EcsControlEvent, [{ action: 'map', state: 'start' }]);
+        expect(megaMap.visible).toBeTrue();
+        world.emitNow(EcsControlEvent, [{ action: 'properties', state: 'start' }]);
+        await Promise.resolve();
+        expect(shipInfoShowCount).toBe(0);
+
+        // Pressing [M] again closes MegaSystemMap cleanly
+        world.emitNow(EcsControlEvent, [{ action: 'map', state: 'start' }]);
+        expect(megaMap.visible).toBeFalse();
+        expect(domModalManager.hasOpenModal()).toBeFalse();
+
+        megaMap.dispose();
+    });
+
+    it('prevents MegaSystemMap backdrop dismissal clicks from leaking into FlightCursorSystem click-to-target', async () => {
+        const dom = installFakeDom();
+        try {
+            const canvas = dom.document.createElement('canvas') as any;
+            const stage = new PIXI.Container();
+            const space = new PIXI.Container();
+            stage.addChild(space);
+            const world = new World('megamap-clickthrough-test');
+            world.resources.set(Stage, stage);
+            world.resources.set(Space, space);
+            world.resources.set(ScreenSize, { x: 1280, y: 720 } as any);
+            world.resources.set(PixiAppResource, { canvas } as any);
+
+            const megaMap = new MegaSystemMap();
+            megaMap.attachTo(stage);
+            world.resources.set(MegaSystemMapResource, megaMap);
+
+            await world.addPlugin(FlightCursorPlugin);
+
+            const player = new Entity('player')
+                .addComponent(PlayerShipSelector, undefined)
+                .addComponent(TargetComponent, { target: undefined })
+                .addComponent(PlanetTargetComponent, { target: undefined })
+                .addComponent(MovementStateComponent, {
+                    position: new Position(0, 0),
+                    velocity: new Vector(0, 0),
+                    rotation: new Angle(0),
+                    accelerating: 0,
+                    turning: 0,
+                    turnBack: false,
+                });
+            const enemy = new Entity('enemy-1')
+                .addComponent(ShipComponent, { id: 'nova:128' })
+                .addComponent(MovementStateComponent, {
+                    position: new Position(100, 100),
+                    velocity: new Vector(0, 0),
+                    rotation: new Angle(0),
+                    accelerating: 0,
+                    turning: 0,
+                    turnBack: false,
+                });
+            world.entities.set('player', player);
+            world.entities.set('enemy-1', enemy);
+
+            megaMap.show();
+            expect(megaMap.visible).toBeTrue();
+
+            // Simulate pointerdown on canvas at enemy coordinates while MegaSystemMap is open:
+            // capture-phase FlightCursor listener runs BEFORE backdrop hides MegaSystemMap.
+            dom.window.dispatchEvent({
+                type: 'pointerdown',
+                button: 0,
+                clientX: 100,
+                clientY: 100,
+                target: canvas,
+                defaultPrevented: false,
+            });
+            // Now MegaSystemMap backdrop closes synchronously on the same click:
+            megaMap.hide();
+            expect(megaMap.visible).toBeFalse();
+
+            // Next tick runs FlightCursorSystem with MegaSystemMap closed: target must stay undefined!
+            world.step();
+            expect(player.components.get(TargetComponent)?.target).toBeUndefined();
+
+            megaMap.dispose();
+            await world.removePlugin(FlightCursorPlugin);
+        } finally {
+            dom.cleanup();
+        }
+    });
+
+    it('restores ConquestHud victoryDialog immediately after hide() without waiting for a changed snapshot', () => {
+        const dom = installFakeDom();
+        try {
+            const hud = new ConquestHudController();
+            const victorySnapshot: any = {
+                visible: true,
+                ruleset: 'conquest',
+                roundNumber: 2,
+                scoreLimit: 1000,
+                federationScore: 1000,
+                auroranScore: 420,
+                phase: 'victory',
+                winner: 'federation',
+                victoryBanner: {
+                    title: 'FEDERATION VICTORY',
+                    subtitle: 'Round #2 complete — next match in 12s',
+                    topPilots: [],
+                    restartInSeconds: 12,
+                },
+                sectors: [
+                    { systemId: 'nova:130', label: 'Sol', owner: 'federation', captureProgress: 1, contested: false },
+                    { systemId: 'nova:129', label: 'Frontier', owner: 'federation', captureProgress: 1, contested: false },
+                    { systemId: 'nova:315', label: 'Aurora', owner: 'auroran', captureProgress: -1, contested: false },
+                ],
+                roster: [],
+            };
+
+            hud.update(victorySnapshot, 194, 1_000);
+            const victory = dom.body.querySelector('[data-conquest-victory]')!;
+            expect(victory.style.display).toBe('block');
+
+            // Opening a Pixi modal hides HUD; closing it must immediately restore victoryDialog with same snapshot!
+            hud.hide();
+            expect(victory.style.display).toBe('none');
+            hud.update(victorySnapshot, 194, 1_020);
+            expect(victory.style.display).toBe('block');
+
+            hud.dispose();
+        } finally {
+            dom.cleanup();
+        }
     });
 });

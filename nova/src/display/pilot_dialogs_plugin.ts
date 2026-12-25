@@ -1,5 +1,6 @@
 import { Entities, GetEntity, GetWorld, UUID, Emit } from 'nova_ecs/arg_types';
 import { Optional } from 'nova_ecs/optional';
+import type * as PIXI from 'pixi.js';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { AsyncSystem } from 'nova_ecs/async_system';
 import { Plugin } from 'nova_ecs/plugin';
@@ -56,6 +57,7 @@ import {
     persLinkInfo,
 } from '../spaceport/pers_link_offer';
 import { MissionOfferDialog } from '../spaceport/mission_offer_dialog';
+import { domModalManager } from '../ui/dom_modal_manager';
 import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
 import {
@@ -76,6 +78,32 @@ export const PlayerDirectoryDialogResource = new Resource<PlayerDirectoryDialog>
 export const FlightMissionOfferResource = new Resource<MissionOfferDialog>('FlightMissionOffer');
 export { BoardingDialogResource } from '../spaceport/boarding_dialog';
 
+function isOtherModalOpenForPilotDialog(
+    stage: PIXI.Container | undefined,
+    selfContainer?: PIXI.Container,
+): boolean {
+    if (domModalManager.hasOpenModal()) {
+        return true;
+    }
+    if (!stage) {
+        return false;
+    }
+    for (const child of stage.children) {
+        if (
+            child !== selfContainer
+            && child.visible
+            && !child.destroyed
+            && (
+                (child.zIndex >= STAGE_Z.RADIAL_MENU && child.zIndex <= STAGE_Z.MODALS)
+                || child.label === 'PlayerDeathOverlay'
+            )
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /** Retail's "P" pilot status, available in flight as well as when landed. */
 export const ShipInfoSystem = new AsyncSystem({
     name: 'ShipInfoSystem',
@@ -84,11 +112,17 @@ export const ShipInfoSystem = new AsyncSystem({
     alwaysRunOnEvents: false,
     skipIfApplyingPatches: true,
     args: [EcsControlEvent, ShipInfoResource, ScreenSize, GetEntity,
-        PlayerShipSelector] as const,
-    canSkipStep(controlEvent, shipInfo) {
-        return !isDialogStartEdge(controlEvent, 'properties', shipInfo.container.visible);
+        PlayerShipSelector, Optional(Stage)] as const,
+    canSkipStep(controlEvent, shipInfo, _screenSize, _entity, _player, stage) {
+        if (!isDialogStartEdge(controlEvent, 'properties', shipInfo.container.visible)) {
+            return true;
+        }
+        return isOtherModalOpenForPilotDialog(stage, shipInfo.container);
     },
-    async step(controlEvent, shipInfo, screenSize, entity) {
+    async step(controlEvent, shipInfo, screenSize, entity, _player, stage) {
+        if (isOtherModalOpenForPilotDialog(stage, shipInfo.container)) {
+            return;
+        }
         return handlePilotDialogEvent(
             controlEvent, 'properties', shipInfo, screenSize, entity);
     },
@@ -102,11 +136,17 @@ export const MissionLogSystem = new AsyncSystem({
     alwaysRunOnEvents: false,
     skipIfApplyingPatches: true,
     args: [EcsControlEvent, MissionLogResource, ScreenSize, GetEntity,
-        PlayerShipSelector] as const,
-    canSkipStep(controlEvent, missionLog) {
-        return !isDialogStartEdge(controlEvent, 'missions', missionLog.container.visible);
+        PlayerShipSelector, Optional(Stage)] as const,
+    canSkipStep(controlEvent, missionLog, _screenSize, _entity, _player, stage) {
+        if (!isDialogStartEdge(controlEvent, 'missions', missionLog.container.visible)) {
+            return true;
+        }
+        return isOtherModalOpenForPilotDialog(stage, missionLog.container);
     },
-    async step(controlEvent, missionLog, screenSize, entity) {
+    async step(controlEvent, missionLog, screenSize, entity, _player, stage) {
+        if (isOtherModalOpenForPilotDialog(stage, missionLog.container)) {
+            return;
+        }
         return handlePilotDialogEvent(
             controlEvent, 'missions', missionLog, screenSize, entity);
     },
@@ -124,14 +164,21 @@ export const CommsSystem = new AsyncSystem({
     skipIfApplyingPatches: true,
     args: [EcsControlEvent, CommsResource, PlayerChatDialogResource, ScreenSize, GetEntity, UUID,
         TargetComponent, Entities, GovernmentRelationResource,
-        PlayerShipSelector, GetWorld] as const,
-    canSkipStep(controlEvent, comms, playerChatDialog) {
-        return !isDialogStartEdge(
-            controlEvent, 'hail', comms.container.visible || playerChatDialog.container.visible);
+        PlayerShipSelector, GetWorld, Optional(Stage)] as const,
+    canSkipStep(controlEvent, comms, playerChatDialog, _screenSize, _entity, _uuid,
+        _target, _entities, _govts, _playerSelector, _world, stage) {
+        if (!isDialogStartEdge(
+            controlEvent, 'hail', comms.container.visible || playerChatDialog.container.visible)) {
+            return true;
+        }
+        return isOtherModalOpenForPilotDialog(stage, comms.container);
     },
     async step(controlEvent, comms, playerChatDialog, screenSize, entity, uuid, target, entities,
-        governments, _playerSelector, world) {
+        governments, _playerSelector, world, stage) {
         if (!isDialogStartEdge(controlEvent, 'hail', comms.container.visible || playerChatDialog.container.visible)) {
+            return;
+        }
+        if (isOtherModalOpenForPilotDialog(stage, comms.container)) {
             return;
         }
         const hailed = target.target
@@ -227,14 +274,23 @@ export const BoardingSystem = new AsyncSystem({
         Entities,
         Optional(FlightMissionOfferResource),
         GameDataResource,
+        Optional(Stage),
     ] as const,
-    canSkipStep(controlEvent, boardingDialog) {
-        return !isDialogStartEdge(controlEvent, 'board', (boardingDialog as any).container.visible);
+    canSkipStep(controlEvent, boardingDialog, _screenSize, _entity, _target,
+        _movement, _request, _boarding, _disabledTargets, _player, _emit,
+        _entities, _missionOffer, _gameData, stage) {
+        if (!isDialogStartEdge(controlEvent, 'board', (boardingDialog as any).container.visible)) {
+            return true;
+        }
+        return isOtherModalOpenForPilotDialog(stage, (boardingDialog as any).container);
     },
     async step(controlEvent, boardingDialog, screenSize, entity, target,
         movement, request, boarding, disabledTargets, _player, emit,
-        entities, missionOffer, gameData) {
+        entities, missionOffer, gameData, stage) {
         if (!isDialogStartEdge(controlEvent, 'board', (boardingDialog as any).container.visible)) {
+            return;
+        }
+        if (isOtherModalOpenForPilotDialog(stage, (boardingDialog as any).container)) {
             return;
         }
         const targetUuid = target.target;
