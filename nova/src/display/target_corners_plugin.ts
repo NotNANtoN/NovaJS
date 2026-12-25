@@ -504,11 +504,13 @@ const DrawTargetCornersSystem = new System({
                     showHealth = true;
                 }
                 if (conquestBot) {
-                    const aiTag = conquestBot.aiModel === 'v4'
-                        ? ' · RL-v4'
-                        : conquestBot.aiModel === 'v3'
-                            ? ' · RL-v3'
-                            : '';
+                    const aiTag = conquestBot.aiModel === 'unified'
+                        ? ' · RL-UNI'
+                        : conquestBot.aiModel === 'v4'
+                            ? ' · RL-v4'
+                            : conquestBot.aiModel === 'v3'
+                                ? ' · RL-v3'
+                                : '';
                     if (inFfa) {
                         const ffaTag = (conquestBot.personality ?? 'raider').toUpperCase();
                         callsign = `${conquestBot.callsign} [T${conquestBot.tier + 1} ${ffaTag}${aiTag}]`;

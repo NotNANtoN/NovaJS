@@ -88,9 +88,16 @@ import { AlienGuardianComponent } from '../mega_system_plugin';
 import { evalDockUndockPolicy, SCRATCH_DOCK_OBS } from './macro_policy_mlp';
 import {
     getMacroWeightsForBot,
+    getUnifiedBrainWeightsForBot,
     resolveBotAiModel,
     shouldUseRlMacro,
 } from './rl_bot_config';
+import {
+    evalUnifiedDockUndock,
+    getOrCreateUnifiedBotCache,
+    getUnifiedBrainHook,
+    resetUnifiedBotCache,
+} from './unified_ffa_brain';
 import {
     ConquestBotsRows,
     ConquestPlayersRows,
@@ -708,7 +715,8 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
             ? (rosterBot) => {
                 const docked = rosterBot.docked;
                 if (!docked) return false;
-                if (!shouldUseRlMacro(undefined, rosterBot.botId, ruleset)) {
+                const unifiedWeights = getUnifiedBrainWeightsForBot(undefined, rosterBot.botId, ruleset);
+                if (!unifiedWeights && !shouldUseRlMacro(undefined, rosterBot.botId, ruleset)) {
                     return docked.shieldRatio >= 0.98 && docked.armorRatio >= 0.98;
                 }
                 // Hard upper bound so no docked RL bot ever camps indefinitely
@@ -780,6 +788,15 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                 if (SCRATCH_DOCK_OBS.length >= 12) {
                     SCRATCH_DOCK_OBS[10] = hostileMovingAway > 0.5 ? -0.5 : (maxHostileRating > 0 ? 0.5 : 0);
                     SCRATCH_DOCK_OBS[11] = Math.max(0, Math.min(1, 1 - (time.time % 180_000) / 180_000));
+                }
+                if (unifiedWeights) {
+                    const uCache = getOrCreateUnifiedBotCache(rosterBot.botId);
+                    const uProb = evalUnifiedDockUndock(SCRATCH_DOCK_OBS, uCache.gruHidden, unifiedWeights);
+                    const hook = getUnifiedBrainHook();
+                    if (hook?.onDockDecision) {
+                        return hook.onDockDecision(rosterBot.botId, uCache.gruHidden, SCRATCH_DOCK_OBS, uProb);
+                    }
+                    return uProb >= 0.5;
                 }
                 const prob = evalDockUndockPolicy(
                     SCRATCH_DOCK_OBS,
@@ -1049,6 +1066,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
             try {
                 const dueAiModel = resolveBotAiModel(undefined, dueBot.botId, ruleset);
                 dueBot.aiModel = dueAiModel;
+                resetUnifiedBotCache(dueBot.botId);
                 const bot = spawnConquestBotEntity(
                     gameData,
                     budget,

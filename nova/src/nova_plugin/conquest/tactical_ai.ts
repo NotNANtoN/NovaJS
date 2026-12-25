@@ -125,15 +125,23 @@ import {
 } from './bot_spawning';
 import {
     getMacroWeightsForBot,
+    getUnifiedBrainWeightsForBot,
     resolveBotAiModel,
     shouldUseRlMacro,
     shouldUseRlMiner,
 } from './rl_bot_config';
 import {
     buyBotUpgradesWithNeuralShopper,
+    buyBotUpgradesWithUnifiedShopper,
     stepRlMacroDecision,
     stepRlMinerControl,
+    stepUnifiedBrainControl,
 } from './rl_tactical_bridge';
+import {
+    computeBotTotalNetWorth,
+    getUnifiedTeacherRecorder,
+    packUnifiedFfaObservation,
+} from './unified_ffa_brain';
 import {
     CONQUEST_TACTICAL_REASSESS_MS,
     ConquestAsteroidsRows,
@@ -158,6 +166,8 @@ import {
     botTacticalCache,
     buildTacticalEngagementMaps,
     buildTacticalShipSummaries,
+    dyingShipHazardsScratch,
+    tacticalShipScratch,
     electNewSquadLeader,
     rallySquadRetreat as rallySquadRetreatHelper,
     switchBotMode as switchBotModeHelper,
@@ -1683,12 +1693,31 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 }));
             }
 
-            // 2. Buy Conquest outfits & hull upgrades (universal neural stat-delta shopper in ffa_mega RL mode)
+            // 2. Buy Conquest outfits & hull upgrades (unified or neural stat-delta shopper in ffa_mega RL mode)
             const rosterBot = botState.botId
                 ? matchController?.getRosterBot(botState.botId)
                 : undefined;
-            const useRlShopper = isMega && shouldUseRlMacro(botEntity, botState.botId, ruleset);
-            const { hullUpgraded, outfitsBought } = useRlShopper
+            const unifiedShopWeights = isMega
+                ? getUnifiedBrainWeightsForBot(botEntity, botState.botId, ruleset)
+                : undefined;
+            const useRlShopper = !unifiedShopWeights
+                && isMega
+                && shouldUseRlMacro(botEntity, botState.botId, ruleset);
+            const { hullUpgraded, outfitsBought } = unifiedShopWeights
+                ? buyBotUpgradesWithUnifiedShopper({
+                    botState,
+                    tiers,
+                    gameData,
+                    systemId,
+                    botId: botIdForTelemetry,
+                    selfShipData,
+                    selfProfile,
+                    cargoCap,
+                    maxPurchases: rosterBot ? 4 : 1,
+                    weights: unifiedShopWeights,
+                    telemetry,
+                })
+                : useRlShopper
                 ? buyBotUpgradesWithNeuralShopper({
                     botState,
                     tiers,
@@ -2005,6 +2034,233 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 rb.aiModel = resolvedModel;
             }
         }
+
+        // Unified End-to-End Zero-STE Pure-BitNet Brain (`unified_ffa_w1a1_v1`)
+        // Directly drives flight, weapons, docking, and harvesting in one shared trunk!
+        const unifiedWeights = isMega
+            ? getUnifiedBrainWeightsForBot(botEntity, botState.botId, ruleset)
+            : undefined;
+        if (unifiedWeights) {
+            // 1) Physical magnetic tractor pull & cargo ore pickup (identical to legacy bots)
+            tractorScoopAndSelectBestOre({
+                botEntity,
+                botUuid,
+                botState,
+                brain,
+                movement,
+                selfOutfits,
+                ores,
+                ships,
+                entities,
+                cargoCap,
+                carriedTons,
+                systemId,
+                botIdForTelemetry,
+                nowMs: time.time,
+                deltaSec: time.delta_s,
+                isFfa,
+                selfRogue,
+                scanRadius: 450,
+                highValueOnly: false,
+                telemetry,
+            });
+            const curCarriedTons = totalCarriedCargoTons(botState);
+            const curEstCargoCredits = estimateCarriedCargoValue(botState);
+
+            const nextHullCost = botState.tier + 1 < tiers.length
+                ? upgradeCostForTier(botState.tier)
+                : Infinity;
+            const uRes = stepUnifiedBrainControl({
+                botEntity,
+                botUuid,
+                botKey: botIdForTelemetry,
+                botState,
+                brain,
+                movement,
+                physics,
+                weapons,
+                selfOutfits,
+                selfProfile,
+                selfShield,
+                selfArmor,
+                targetComp,
+                tactical,
+                projectiles,
+                asteroids,
+                ores,
+                systemPlanets,
+                cargoCap,
+                carriedTons: curCarriedTons,
+                estimatedCargoCredits: curEstCargoCredits,
+                nextHullCost,
+                minOutfitCost: minUpgradeCost,
+                ffaRankNorm: 0.5,
+                nowMs: time.time,
+                marketMultiplierForPlanet: matchController
+                    ? (planetId, commodity) => matchController.getMarketMultiplier(planetId, commodity, time.time)
+                    : undefined,
+                entities,
+                gameData,
+                weights: unifiedWeights,
+                ensureShipSummaries,
+            });
+            const speed = Math.hypot(movement.velocity.x, movement.velocity.y);
+            let didHarvestOrLand = false;
+            if (uRes.wantLandOrHarvest) {
+                // 2) Try docking at any in-range inhabited landable planet (exact same dockRadius = radius + 75 as legacy bots)
+                if (!landingOnCooldown) {
+                    let dockPlanet: ConquestSystemPlanet | undefined;
+                    for (let pi = 0; pi < systemPlanets.length; pi++) {
+                        const pl = systemPlanets[pi]!;
+                        if (!pl.canLand || !pl.inhabited) continue;
+                        const landR = pl.radius + 75;
+                        if (wrappedDistSq(posX, posY, pl.position.x, pl.position.y) <= landR * landR) {
+                            dockPlanet = pl;
+                            break;
+                        }
+                    }
+                    if (dockPlanet && beginBotDocking(dockPlanet, curCarriedTons > 0 ? 'trade_dock' : 'unified_dock')) {
+                        didHarvestOrLand = true;
+                    }
+                }
+                // 3) Otherwise try orbital harvesting if near an uninhabited harvest planet
+                if (!didHarvestOrLand && curCarriedTons < cargoCap && speed < HARVEST_MAX_SPEED) {
+                    const underFire = tactical.lastDamagedAt !== undefined
+                        && (time.time - tactical.lastDamagedAt) < 1_500;
+                    if (!underFire) {
+                        let harvPlanet: ConquestSystemPlanet | undefined;
+                        for (let pi = 0; pi < systemPlanets.length; pi++) {
+                            const pl = systemPlanets[pi]!;
+                            if (pl.isStation || pl.inhabited) continue;
+                            const maxR = pl.radius + HARVEST_ORBIT_MARGIN;
+                            if (wrappedDistSq(posX, posY, pl.position.x, pl.position.y) <= maxR * maxR) {
+                                harvPlanet = pl;
+                                break;
+                            }
+                        }
+                        if (harvPlanet) {
+                            const spec = planetaryHarvestYieldForPlanet(
+                                harvPlanet.id,
+                                systemId,
+                                harvPlanet.name,
+                                harvPlanet.inhabited,
+                            );
+                            const interval = harvestIntervalMs(selfOutfits);
+                            const dtMs = Math.min(100, Math.max(0, time.delta_ms || 16));
+                            let accum = (runtime.botHarvestAccumMsByBot.get(botUuid) ?? 0) + dtMs;
+                            let extracted = 0;
+                            while (accum >= interval && totalCarriedCargoTons(botState) < cargoCap) {
+                                accum -= interval;
+                                const added = addBotCargo(
+                                    botState,
+                                    spec.name,
+                                    1,
+                                    cargoCap,
+                                    harvPlanet.id,
+                                    systemId,
+                                );
+                                if (added <= 0) break;
+                                extracted += added;
+                            }
+                            runtime.botHarvestAccumMsByBot.set(botUuid, accum);
+                            if (extracted > 0) {
+                                telemetry?.onPlanetHarvested?.(
+                                    systemId,
+                                    botIdForTelemetry,
+                                    harvPlanet.id,
+                                    spec.name,
+                                    extracted,
+                                );
+                            }
+                            const progress = Math.min(1, Math.max(0, Math.round((accum / interval) * 20) / 20));
+                            const existingBeam = botEntity.components.get(HarvestBeamStateComponent);
+                            const planetUuid = harvPlanet.uuid ?? `planet ${harvPlanet.id}`;
+                            if (
+                                !existingBeam
+                                || !existingBeam.active
+                                || existingBeam.planetId !== harvPlanet.id
+                                || existingBeam.progress !== progress
+                            ) {
+                                botEntity.components.set(HarvestBeamStateComponent, {
+                                    active: true,
+                                    planetId: harvPlanet.id,
+                                    planetUuid,
+                                    commodity: spec.name,
+                                    rarity: spec.rarity,
+                                    progress,
+                                });
+                            }
+                            didHarvestOrLand = true;
+                        }
+                    }
+                }
+            }
+            if (!didHarvestOrLand) {
+                clearBotHarvestBeam(botEntity, botUuid, runtime);
+            }
+            continue;
+        }
+
+        // Optional Phase-0 teacher demo recorder (unset in production -> zero overhead)
+        const teacherRec = isMega ? getUnifiedTeacherRecorder() : undefined;
+        if (teacherRec) {
+            ensureShipSummaries();
+            const nextHullCost = botState.tier + 1 < tiers.length
+                ? upgradeCostForTier(botState.tier)
+                : Infinity;
+            const shR = selfShield && selfShield.max > 0 ? selfShield.current / selfShield.max : 1;
+            const arR = selfArmor && selfArmor.max > 0 ? selfArmor.current / selfArmor.max : 1;
+            const packed = packUnifiedFfaObservation({
+                botEntity,
+                botUuid,
+                botState,
+                brain,
+                movement,
+                physics,
+                weapons,
+                outfits: selfOutfits,
+                selfProfile,
+                selfShieldRatio: shR,
+                selfArmorRatio: arR,
+                cargoCap,
+                carriedTons,
+                estimatedCargoCredits,
+                nextHullCost,
+                minOutfitCost: minUpgradeCost,
+                nowMs: time.time,
+                ffaRankNorm: 0.5,
+                hostileShips: tacticalShipScratch,
+                projectiles,
+                asteroids,
+                ores,
+                systemPlanets,
+                planetDangerMap: tactical.planetDangerMap,
+                marketMultiplierForPlanet: matchController
+                    ? (planetId, commodity) => matchController.getMarketMultiplier(planetId, commodity, time.time)
+                    : undefined,
+                dyingHazards: dyingShipHazardsScratch,
+                currentTargetUuid: targetComp.target,
+                entities,
+                gameData,
+            });
+            const isLandingNow = Boolean(botEntity.components.get(LandingStateComponent)?.phase === 'descending');
+            const isHarvNow = Boolean(botEntity.components.get(HarvestBeamStateComponent)?.active);
+            teacherRec({
+                botId: botIdForTelemetry,
+                botUuid,
+                nowMs: time.time,
+                obs: packed.obs,
+                movement,
+                physics,
+                weapons,
+                gameData,
+                isLanding: isLandingNow,
+                isHarvesting: isHarvNow,
+                totalNetWorth: computeBotTotalNetWorth(botState, estimatedCargoCredits),
+                mode: botState.mode,
+            });
+        }
+
         const useRlMacro = isMega && shouldUseRlMacro(botEntity, botState.botId, ruleset);
         const useRlMiner = isMega && shouldUseRlMiner(botEntity, botState.botId, ruleset);
 

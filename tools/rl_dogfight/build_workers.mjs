@@ -13,6 +13,7 @@ const defaultTargets = [
     ['tools/rl_dogfight/real_ecs_dogfight_v5_worker.ts', 'dogfight_v5_worker.mjs'],
     ['tools/rl_dogfight/real_ecs_miner_worker.ts', 'miner_worker.mjs'],
     ['tools/rl_dogfight/real_ecs_macro_worker.ts', 'macro_worker.mjs'],
+    ['tools/rl_dogfight/real_ecs_unified_worker.ts', 'unified_worker.mjs'],
 ];
 
 const requested = process.argv.slice(2);

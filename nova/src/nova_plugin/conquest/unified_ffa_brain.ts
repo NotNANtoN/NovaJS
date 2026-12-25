@@ -1,0 +1,1904 @@
+/**
+ * Unified End-to-End Zero-STE Pure-BitNet Brain (`unified_ffa_w1a1_v1`) for `ffa_mega`.
+ *
+ * Replaces all 3 legacy brains (Dogfighter + Miner + Macro) + scripted flight steering
+ * with ONE unified Pure-BitNet (W1A1 + 318-byte inline WASM SIMD128 `i8x16.popcnt`)
+ * trained jointly on full 16-bot real-retail `ffa_mega` net worth, ship power, and FFA score:
+ *
+ *   - Unified ego-centric observation (`UNIFIED_OBS_DIM = 205` floats):
+ *       * Core self / economy / ship value / planet / hazard context (`45`)
+ *       * Top-4 hostile ships attention (`1 + 4*9 = 37`)
+ *       * Top-6 incoming hostile projectiles attention (`1 + 6*6 = 37`)
+ *       * Top-6 asteroids & comets attention (`1 + 6*8 = 49`)
+ *       * Top-6 floating ore attention (`1 + 6*6 = 37`)
+ *   - Shared 2-block Deep Balanced 1-bit Pure-BitNet trunk (`R = 256`, `GRU-32`)
+ *   - 3 event-triggered heads (exact policy-gradient factorization, ZERO STE):
+ *       1. Flight Head (20 Hz in space): `[turn, thrust, brake, fire_pri, fire_sec, land_or_harvest]`
+ *       2. Dock Stay-vs-Undock Head (2 Hz ONLY while docked): reads `(h_next[32], dockObs[12])`
+ *       3. Universal Stat-Delta Shopper Head (ONLY when docked with credits): scores every
+ *          affordable hull/outfit + "Save Cash" candidate using `(h_next[32], shopFeat[18])`
+ */
+
+import { Entity } from 'nova_ecs/entity';
+import { EntityMap } from 'nova_ecs/entity_map';
+import { MovementPhysics, MovementState } from 'nova_ecs/plugins/movement_plugin';
+import { GameDataInterface } from 'novadatainterface/GameDataInterface';
+import { OutfitData } from 'novadatainterface/OutfitData';
+import { ShipData } from 'novadatainterface/ShipData';
+import { conquestCargoUnitPrice } from '../conquest_cargo';
+import {
+    CONQUEST_ORE_SCATTER_DELAY_MS,
+    ConquestBotBrain,
+    ConquestBotState,
+    ShipCombatProfile,
+    computeRecentIncomingDps,
+} from '../conquest_config';
+import { WeaponsComponent } from '../fire_weapon_plugin';
+import { ArmorComponent } from '../health_plugin';
+import {
+    MEGA_SAFE_RADIUS,
+    MEGA_STAR_CORONA_RADIUS,
+} from '../mega_system_layout';
+import { classifyWeaponOrdnanceTier } from '../npc_fighter_ai';
+import { OutfitsState } from '../outfit_plugin';
+import { ProjectileComponent } from '../projectile_data';
+import { WeaponsState } from '../weapons_state';
+import { W1A1SimdArena, W1A1SimdLayerHandle } from './bitnet_simd_wasm';
+import {
+    extractShipWeaponCapabilities,
+    SCRATCH_WEAPON_CAPS,
+} from './dogfight_mlp';
+import {
+    DOCK_WAIT_OBS_DIM,
+    fillHullUpgradeFeatures,
+    fillOutfitPurchaseFeatures,
+    fillSaveCreditsFeatures,
+    SHOPPER_FEAT_DIM,
+    ShopCandidateContext,
+} from './macro_policy_mlp';
+import {
+    ConquestAsteroidsRows,
+    ConquestOresRows,
+    ConquestProjectilesRows,
+    ConquestSystemPlanet,
+    upgradeCostForTier,
+    wrappedDelta,
+} from './runtime';
+import bundledUnifiedWeightsJson from './unified_ffa_weights.json';
+
+// ── Exact Observation & Architecture Dimensions ─────────────────────────────
+
+export const UNIFIED_CORE_DIM = 60;
+
+export const UNIFIED_MAX_SHIPS = 4;
+export const UNIFIED_SHIP_DIM = 12; // [dx,dy,dvx,dvy,dist,sinAng,cosAng,hp,relRating,isDisabled,isInvuln,isLocked]
+export const UNIFIED_SHIP_HEADS = 2; // head 0 = threat/context attn, head 1 = target-lock attn
+export const UNIFIED_SHIP_CNT_OFF = UNIFIED_CORE_DIM; // 60
+export const UNIFIED_SHIP_DATA_OFF = UNIFIED_SHIP_CNT_OFF + 1; // 61
+
+export const UNIFIED_MAX_PROJS = 6;
+export const UNIFIED_PROJ_DIM = 6;
+export const UNIFIED_PROJ_CNT_OFF = UNIFIED_SHIP_DATA_OFF + UNIFIED_MAX_SHIPS * UNIFIED_SHIP_DIM; // 109
+export const UNIFIED_PROJ_DATA_OFF = UNIFIED_PROJ_CNT_OFF + 1; // 110
+
+export const UNIFIED_MAX_ASTS = 6;
+export const UNIFIED_AST_DIM = 8;
+export const UNIFIED_AST_CNT_OFF = UNIFIED_PROJ_DATA_OFF + UNIFIED_MAX_PROJS * UNIFIED_PROJ_DIM; // 146
+export const UNIFIED_AST_DATA_OFF = UNIFIED_AST_CNT_OFF + 1; // 147
+
+export const UNIFIED_MAX_ORES = 6;
+export const UNIFIED_ORE_DIM = 6;
+export const UNIFIED_ORE_CNT_OFF = UNIFIED_AST_DATA_OFF + UNIFIED_MAX_ASTS * UNIFIED_AST_DIM; // 195
+export const UNIFIED_ORE_DATA_OFF = UNIFIED_ORE_CNT_OFF + 1; // 196
+
+export const UNIFIED_MAX_PLANETS = 7;
+export const UNIFIED_PLANET_DIM = 9; // [dx,dy,ux,uy,dist,inZone,mktMult-1,danger,kind]
+export const UNIFIED_PLANET_CNT_OFF = UNIFIED_ORE_DATA_OFF + UNIFIED_MAX_ORES * UNIFIED_ORE_DIM; // 232
+export const UNIFIED_PLANET_DATA_OFF = UNIFIED_PLANET_CNT_OFF + 1; // 233
+
+export const UNIFIED_RADAR_SECTORS = 16;
+export const UNIFIED_RADAR_CH = 3; // [danger+explosions+corona, incoming_projs, opportunity]
+export const UNIFIED_RADAR_OUT_CH = 8;
+export const UNIFIED_RADAR_DIM = UNIFIED_RADAR_SECTORS * UNIFIED_RADAR_CH; // 48
+export const UNIFIED_RADAR_OFF = UNIFIED_PLANET_DATA_OFF + UNIFIED_MAX_PLANETS * UNIFIED_PLANET_DIM; // 296
+
+export const UNIFIED_OBS_DIM = UNIFIED_RADAR_OFF + UNIFIED_RADAR_DIM; // 344
+export const UNIFIED_V3_SHIP_DIM = 9;
+export const UNIFIED_V3_PROJ_CNT_OFF = UNIFIED_SHIP_DATA_OFF + UNIFIED_MAX_SHIPS * UNIFIED_V3_SHIP_DIM; // 97
+export const UNIFIED_V3_AST_CNT_OFF = UNIFIED_V3_PROJ_CNT_OFF + 1 + UNIFIED_MAX_PROJS * UNIFIED_PROJ_DIM; // 134
+export const UNIFIED_V3_ORE_CNT_OFF = UNIFIED_V3_AST_CNT_OFF + 1 + UNIFIED_MAX_ASTS * UNIFIED_AST_DIM; // 183
+export const UNIFIED_V3_OBS_DIM = UNIFIED_V3_ORE_CNT_OFF + 1 + UNIFIED_MAX_ORES * UNIFIED_ORE_DIM; // 220
+export const UNIFIED_V3_TRUNK_IN = UNIFIED_CORE_DIM + 144; // 204
+
+export const UNIFIED_ATTN_H = 16;
+export const UNIFIED_PROJ_HEADS = 2;
+export const UNIFIED_TRUNK_IN =
+    UNIFIED_CORE_DIM
+    + UNIFIED_ATTN_H * (1 + UNIFIED_SHIP_HEADS) // ships: max + 2-head attn (48)
+    + UNIFIED_ATTN_H * (1 + UNIFIED_PROJ_HEADS) // projs: max + 2-head attn (48)
+    + UNIFIED_ATTN_H * 2 // asts: max + attn (32)
+    + UNIFIED_ATTN_H * 2 // ores: max + attn (32)
+    + UNIFIED_ATTN_H * 2 // planets: max + attn (32)
+    + UNIFIED_RADAR_OUT_CH * 4; // 4-quadrant circular-conv radar (32) => 60 + 224 = 284
+
+export const UNIFIED_GRU_H = 32;
+export const UNIFIED_INTENT_DIM = 5; // 0=gather, 1=haul_dock, 2=harvest, 3=attack, 4=retreat
+export const UNIFIED_FLIGHT_ACT_DIM = 6; // [turn, thrust, brake, fire_pri, fire_sec, land_or_harvest]
+export const UNIFIED_DOCK_H = 24;
+export const UNIFIED_SHOP_H = 24;
+
+export interface UnifiedFfaWeightsJson {
+    version: number;
+    trained: boolean;
+    arch: 'unified_ffa_w1a1_v1';
+    obsDim: number;
+    resH: number;
+    gruDim: number;
+    flightActDim: number;
+    dockDim: number;
+    dockH: number;
+    shopDim: number;
+    shopH: number;
+    encBits?: 8 | 16;
+
+    // 5 attention encoders (ships 2-head in v4 / 1-head in v3, projs 2-head, asts, ores, optional planets + radar)
+    scaleS1: number; s1: string; sb1: number[];
+    scaleS2: number; s2: string; sb2: number[]; sa: number[]; sab: number | number[];
+    scaleP1: number; p1: string; pb1: number[];
+    scaleP2: number; p2: string; pb2: number[]; pa: number[]; pab: number[];
+    scaleA1: number; a1: string; ab1: number[];
+    scaleA2: number; a2: string; ab2: number[]; aa: number[]; aab: number;
+    scaleO1: number; o1: string; ob1: number[];
+    scaleO2: number; o2: string; ob2: number[]; oa: number[]; oab: number;
+    scalePl1?: number; pl1?: string; plb1?: number[];
+    scalePl2?: number; pl2?: string; plb2?: number[]; pla?: number[]; plab?: number;
+    scaleRad?: number; radW?: string; radB?: number[];
+
+    // 5 Pure-BitNet 1-bit W1A1 layers (fc1, gru_ih, fc2, fc_g, fc2b)
+    w1Bin: string; w1Alpha: number[]; b1: number[];
+    wGiBin: string; wGiAlpha: number[]; bGi: number[];
+    scaleWgh: number; wGh: string; bGh: number[];
+    w2Bin: string; w2Alpha: number[]; b2: number[];
+    wGBin: string; wGAlpha: number[];
+    w2bBin: string; w2bAlpha: number[]; b2b: number[];
+
+    // Optional 5-way Hierarchical Intent Head + FiLM gating on h3 (ZERO STE!)
+    hasIntentHead?: boolean;
+    scaleWIntH?: number; wIntH?: string;
+    scaleWIntG?: number; wIntG?: string;
+    bInt?: number[];
+    scaleWIntGate?: number; wIntGate?: string;
+    scaleWIntShift?: number; wIntShift?: string;
+    wIntFlightBias?: number[];
+
+    // Flight head + GRU direct skip + core skip (per-intent [5*6*45] when hasIntentHead)
+    scaleWFlight: number; wFlight: string; bFlight: number[];
+    scaleWGOut: number; wGOut: string;
+    scaleWSkip: number; wSkip: string;
+
+    // Dock stay-vs-undock head: (GRU_H + 12) -> dockH -> 1
+    scaleWD1: number; wD1: string; bD1: number[];
+    wD2: number[]; bD2: number;
+
+    // Universal shopper head: (GRU_H + 18) -> shopH -> 1
+    scaleWSh1: number; wSh1: string; bSh1: number[];
+    wSh2: number[]; bSh2: number;
+    meta?: Record<string, unknown>;
+}
+
+export interface UnifiedFfaRuntime {
+    readonly version: number;
+    readonly arch: 'unified_ffa_w1a1_v1';
+    readonly trained: boolean;
+    readonly obsDim: number;
+    readonly trunkIn: number;
+    readonly isV4: boolean;
+    readonly resH: number;
+    readonly gruDim: number;
+    readonly dockH: number;
+    readonly shopH: number;
+
+    readonly s1: Float32Array; readonly sb1: Float32Array;
+    readonly s2: Float32Array; readonly sb2: Float32Array;
+    readonly sa: Float32Array; readonly sab: Float32Array; readonly sabScalar: number;
+    readonly p1: Float32Array; readonly pb1: Float32Array;
+    readonly p2: Float32Array; readonly pb2: Float32Array;
+    readonly pa: Float32Array; readonly pab: Float32Array;
+    readonly a1: Float32Array; readonly ab1: Float32Array;
+    readonly a2: Float32Array; readonly ab2: Float32Array;
+    readonly aa: Float32Array; readonly aab: number;
+    readonly o1: Float32Array; readonly ob1: Float32Array;
+    readonly o2: Float32Array; readonly ob2: Float32Array;
+    readonly oa: Float32Array; readonly oab: number;
+    readonly pl1?: Float32Array; readonly plb1?: Float32Array;
+    readonly pl2?: Float32Array; readonly plb2?: Float32Array;
+    readonly pla?: Float32Array; readonly plab: number;
+    readonly radW?: Float32Array; readonly radB?: Float32Array;
+
+    readonly w1Bin: Int32Array; readonly w1Alpha: Float32Array; readonly b1: Float32Array;
+    readonly wGiBin: Int32Array; readonly wGiAlpha: Float32Array; readonly bGi: Float32Array;
+    readonly wGh: Float32Array; readonly bGh: Float32Array;
+    readonly w2Bin: Int32Array; readonly w2Alpha: Float32Array; readonly b2: Float32Array;
+    readonly wGBin: Int32Array; readonly wGAlpha: Float32Array;
+    readonly w2bBin: Int32Array; readonly w2bAlpha: Float32Array; readonly b2b: Float32Array;
+
+    readonly hasIntentHead: boolean;
+    readonly wIntH?: Float32Array;
+    readonly wIntG?: Float32Array;
+    readonly bInt?: Float32Array;
+    readonly wIntGate?: Float32Array;
+    readonly wIntShift?: Float32Array;
+    readonly wIntFlightBias?: Float32Array;
+
+    readonly wFlight: Float32Array; readonly bFlight: Float32Array;
+    readonly wGOut: Float32Array;
+    readonly wSkip: Float32Array;
+
+    readonly wD1: Float32Array; readonly bD1: Float32Array;
+    readonly wD2: Float32Array; readonly bD2: number;
+
+    readonly wSh1: Float32Array; readonly bSh1: Float32Array;
+    readonly wSh2: Float32Array; readonly bSh2: number;
+
+    readonly simdArena?: W1A1SimdArena;
+    readonly simdW1?: W1A1SimdLayerHandle;
+    readonly simdWGi?: W1A1SimdLayerHandle;
+    readonly simdW2?: W1A1SimdLayerHandle;
+    readonly simdWG?: W1A1SimdLayerHandle;
+    readonly simdW2b?: W1A1SimdLayerHandle;
+}
+
+// ── Decoders ────────────────────────────────────────────────────────────────
+
+function decodeBase64Bytes(b64: string): Uint8Array {
+    if (typeof Buffer !== 'undefined') {
+        const buf = Buffer.from(b64, 'base64');
+        return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+}
+
+function decodeQuant(b64: string, scale: number, bits: 8 | 16 = 8): Float32Array {
+    const raw = decodeBase64Bytes(b64);
+    if (bits === 16) {
+        const copy = new Uint8Array(raw.byteLength);
+        copy.set(raw);
+        const i16 = new Int16Array(copy.buffer);
+        const out = new Float32Array(i16.length);
+        for (let i = 0; i < i16.length; i++) out[i] = i16[i]! * scale;
+        return out;
+    }
+    const i8 = new Int8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    const out = new Float32Array(i8.length);
+    for (let i = 0; i < i8.length; i++) out[i] = i8[i]! * scale;
+    return out;
+}
+
+function decodeBin32(b64: string): Int32Array {
+    const raw = decodeBase64Bytes(b64);
+    const copy = new Uint8Array(raw.byteLength);
+    copy.set(raw);
+    return new Int32Array(copy.buffer);
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+function fastSigmoid(x: number): number {
+    if (x >= 40) return 1;
+    if (x <= -40) return 4.248354255291589e-18;
+    return 1 / (1 + Math.exp(-x));
+}
+
+function fastSiLU(x: number): number {
+    return x * fastSigmoid(x);
+}
+
+function popcnt32(x: number): number {
+    let v = x - ((x >>> 1) & 0x55555555);
+    v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
+    return (((v + (v >>> 4)) & 0x0f0f0f0f) * 0x01010101) >>> 24;
+}
+
+function packSignBits(src: Float32Array, len: number, dst: Int32Array): number {
+    const words = (len + 31) >>> 5;
+    for (let w = 0; w < words; w++) {
+        const base = w << 5;
+        const end = base + 32 < len ? base + 32 : len;
+        let mask = 0;
+        for (let i = base; i < end; i++) {
+            if (src[i]! >= 0) mask |= 1 << (i - base);
+        }
+        dst[w] = mask;
+    }
+    return words;
+}
+
+function centeredRmsNormSiLUInPlace(buf: Float32Array, len: number): void {
+    let mean = 0;
+    for (let i = 0; i < len; i++) mean += buf[i]!;
+    mean /= len;
+    let sq = 0;
+    for (let i = 0; i < len; i++) {
+        const d = buf[i]! - mean;
+        buf[i] = d;
+        sq += d * d;
+    }
+    const invRms = 1 / Math.sqrt(sq / len + 1e-5);
+    for (let i = 0; i < len; i++) {
+        buf[i] = fastSiLU(buf[i]! * invRms);
+    }
+}
+
+export function loadUnifiedFfaWeights(
+    json: UnifiedFfaWeightsJson | undefined,
+): UnifiedFfaRuntime | undefined {
+    if (!json || !json.trained || json.arch !== 'unified_ffa_w1a1_v1') return undefined;
+    const H = json.resH;
+    const G = json.gruDim;
+    const isV4 = json.obsDim === UNIFIED_OBS_DIM;
+    const isV3 = json.obsDim === UNIFIED_V3_OBS_DIM;
+    if (!(H > 0 && H <= 512) || G !== UNIFIED_GRU_H || (!isV4 && !isV3)) {
+        return undefined;
+    }
+    const trunkIn = isV4 ? UNIFIED_TRUNK_IN : UNIFIED_V3_TRUNK_IN;
+    const b1 = new Float32Array(json.b1);
+    const bGi = new Float32Array(json.bGi);
+    const b2 = new Float32Array(json.b2);
+    const b2b = new Float32Array(json.b2b);
+    const w1Bin = decodeBin32(json.w1Bin);
+    const w1Alpha = new Float32Array(json.w1Alpha);
+    const wGiBin = decodeBin32(json.wGiBin);
+    const wGiAlpha = new Float32Array(json.wGiAlpha);
+    const w2Bin = decodeBin32(json.w2Bin);
+    const w2Alpha = new Float32Array(json.w2Alpha);
+    const wGBin = decodeBin32(json.wGBin);
+    const wGAlpha = new Float32Array(json.wGAlpha);
+    const w2bBin = decodeBin32(json.w2bBin);
+    const w2bAlpha = new Float32Array(json.w2bAlpha);
+
+    const simdArena = W1A1SimdArena.create(Math.max(192 * 1024, H * H * 2));
+    const simdW1 = simdArena?.registerLayer(w1Bin, H, trunkIn, w1Alpha, b1);
+    const simdWGi = simdArena?.registerLayer(wGiBin, 3 * G, H, wGiAlpha, bGi);
+    const simdW2 = simdArena?.registerLayer(w2Bin, H, H, w2Alpha, b2);
+    const simdWG = simdArena?.registerLayer(wGBin, H, G, wGAlpha);
+    const simdW2b = simdArena?.registerLayer(w2bBin, H, H, w2bAlpha, b2b);
+
+    const eb: 8 | 16 = json.encBits === 16 ? 16 : 8;
+    const sabArr = Array.isArray(json.sab) ? new Float32Array(json.sab) : new Float32Array([json.sab, 0]);
+    const sabScalar = Array.isArray(json.sab) ? (json.sab[0] ?? 0) : json.sab;
+    return {
+        version: json.version || 1,
+        arch: 'unified_ffa_w1a1_v1',
+        trained: true,
+        obsDim: json.obsDim,
+        trunkIn,
+        isV4,
+        resH: H,
+        gruDim: G,
+        dockH: json.dockH || UNIFIED_DOCK_H,
+        shopH: json.shopH || UNIFIED_SHOP_H,
+
+        s1: decodeQuant(json.s1, json.scaleS1, eb), sb1: new Float32Array(json.sb1),
+        s2: decodeQuant(json.s2, json.scaleS2, eb), sb2: new Float32Array(json.sb2),
+        sa: new Float32Array(json.sa), sab: sabArr, sabScalar,
+        p1: decodeQuant(json.p1, json.scaleP1, eb), pb1: new Float32Array(json.pb1),
+        p2: decodeQuant(json.p2, json.scaleP2, eb), pb2: new Float32Array(json.pb2),
+        pa: new Float32Array(json.pa), pab: new Float32Array(json.pab),
+        a1: decodeQuant(json.a1, json.scaleA1, eb), ab1: new Float32Array(json.ab1),
+        a2: decodeQuant(json.a2, json.scaleA2, eb), ab2: new Float32Array(json.ab2),
+        aa: new Float32Array(json.aa), aab: json.aab,
+        o1: decodeQuant(json.o1, json.scaleO1, eb), ob1: new Float32Array(json.ob1),
+        o2: decodeQuant(json.o2, json.scaleO2, eb), ob2: new Float32Array(json.ob2),
+        oa: new Float32Array(json.oa), oab: json.oab,
+        pl1: isV4 && json.pl1 && json.scalePl1 !== undefined ? decodeQuant(json.pl1, json.scalePl1, eb) : undefined,
+        plb1: isV4 && json.plb1 ? new Float32Array(json.plb1) : undefined,
+        pl2: isV4 && json.pl2 && json.scalePl2 !== undefined ? decodeQuant(json.pl2, json.scalePl2, eb) : undefined,
+        plb2: isV4 && json.plb2 ? new Float32Array(json.plb2) : undefined,
+        pla: isV4 && json.pla ? new Float32Array(json.pla) : undefined,
+        plab: json.plab ?? 0,
+        radW: isV4 && json.radW && json.scaleRad !== undefined ? decodeQuant(json.radW, json.scaleRad, eb) : undefined,
+        radB: isV4 && json.radB ? new Float32Array(json.radB) : undefined,
+
+        w1Bin, w1Alpha, b1,
+        wGiBin, wGiAlpha, bGi,
+        wGh: decodeQuant(json.wGh, json.scaleWgh, eb), bGh: new Float32Array(json.bGh),
+        w2Bin, w2Alpha, b2,
+        wGBin, wGAlpha,
+        w2bBin, w2bAlpha, b2b,
+
+        hasIntentHead: Boolean(json.hasIntentHead && json.wIntH && json.wIntG && json.bInt && json.wIntGate && json.wIntShift),
+        wIntH: json.wIntH && json.scaleWIntH !== undefined ? decodeQuant(json.wIntH, json.scaleWIntH, eb) : undefined,
+        wIntG: json.wIntG && json.scaleWIntG !== undefined ? decodeQuant(json.wIntG, json.scaleWIntG, eb) : undefined,
+        bInt: json.bInt ? new Float32Array(json.bInt) : undefined,
+        wIntGate: json.wIntGate && json.scaleWIntGate !== undefined ? decodeQuant(json.wIntGate, json.scaleWIntGate, eb) : undefined,
+        wIntShift: json.wIntShift && json.scaleWIntShift !== undefined ? decodeQuant(json.wIntShift, json.scaleWIntShift, eb) : undefined,
+        wIntFlightBias: json.wIntFlightBias ? new Float32Array(json.wIntFlightBias) : undefined,
+
+        wFlight: decodeQuant(json.wFlight, json.scaleWFlight, eb), bFlight: new Float32Array(json.bFlight),
+        wGOut: decodeQuant(json.wGOut, json.scaleWGOut, eb),
+        wSkip: decodeQuant(json.wSkip, json.scaleWSkip, eb),
+
+        wD1: decodeQuant(json.wD1, json.scaleWD1, eb), bD1: new Float32Array(json.bD1),
+        wD2: new Float32Array(json.wD2), bD2: json.bD2,
+
+        wSh1: decodeQuant(json.wSh1, json.scaleWSh1, eb), bSh1: new Float32Array(json.bSh1),
+        wSh2: new Float32Array(json.wSh2), bSh2: json.bSh2,
+
+        simdArena, simdW1, simdWGi, simdW2, simdWG, simdW2b,
+    };
+}
+
+// ── Zero-Allocation Inference Scratch Buffers ───────────────────────────────
+
+export const SCRATCH_UNIFIED_OBS = new Float32Array(UNIFIED_OBS_DIM);
+const SCRATCH_U_TRUNK_IN = new Float32Array(UNIFIED_TRUNK_IN);
+const SCRATCH_U_ENC1 = new Float32Array(UNIFIED_ATTN_H);
+const SCRATCH_U_EMB = new Float32Array(8 * UNIFIED_ATTN_H);
+const SCRATCH_U_LOGIT0 = new Float32Array(8);
+const SCRATCH_U_LOGIT1 = new Float32Array(8);
+const SCRATCH_U_H1 = new Float32Array(512);
+const SCRATCH_U_H2 = new Float32Array(512);
+const SCRATCH_U_TMP = new Float32Array(512);
+const SCRATCH_U_PACK = new Int32Array(16);
+const SCRATCH_U_PACK_G = new Int32Array(4);
+const SCRATCH_U_GRU_I = new Float32Array(3 * UNIFIED_GRU_H);
+const SCRATCH_U_GRU_H = new Float32Array(3 * UNIFIED_GRU_H);
+const SCRATCH_U_GRU_ZERO = new Float32Array(UNIFIED_GRU_H);
+const SCRATCH_U_DOCK_IN = new Float32Array(UNIFIED_GRU_H + DOCK_WAIT_OBS_DIM);
+const SCRATCH_U_DOCK_H = new Float32Array(64);
+const SCRATCH_U_SHOP_IN = new Float32Array(UNIFIED_GRU_H + SHOPPER_FEAT_DIM);
+const SCRATCH_U_SHOP_H = new Float32Array(64);
+const SCRATCH_U_SHOP_FEAT = new Float32Array(SHOPPER_FEAT_DIM);
+export const SCRATCH_U_RAW_LOGITS = new Float32Array(UNIFIED_FLIGHT_ACT_DIM);
+export const SCRATCH_U_INTENT_LOGITS = new Float32Array(UNIFIED_INTENT_DIM);
+export let scratchSelectedShipIdx = -1;
+const SCRATCH_U_RAD_CONV = new Float32Array(UNIFIED_RADAR_SECTORS * UNIFIED_RADAR_OUT_CH);
+
+// ── Global Active Weights & Per-Bot Cache ───────────────────────────────────
+
+let activeUnifiedWeights: UnifiedFfaRuntime | undefined = loadUnifiedFfaWeights(
+    bundledUnifiedWeightsJson as unknown as UnifiedFfaWeightsJson,
+);
+
+export function setUnifiedFfaWeights(weights: UnifiedFfaRuntime | undefined): void {
+    activeUnifiedWeights = weights;
+}
+
+export function getUnifiedFfaWeights(): UnifiedFfaRuntime | undefined {
+    return activeUnifiedWeights;
+}
+
+export function hasTrainedUnifiedFfaWeights(): boolean {
+    return Boolean(activeUnifiedWeights?.trained);
+}
+
+export interface UnifiedBotCache {
+    lastEvalMs: number;
+    lastIntentMs: number;
+    intent: number;
+    readonly gruHidden: Float32Array;
+    readonly actions: Float32Array;
+    readonly lastObs: Float32Array;
+    hasObs: boolean;
+}
+
+const unifiedCaches = new Map<string, UnifiedBotCache>();
+
+export function getOrCreateUnifiedBotCache(botId: string): UnifiedBotCache {
+    let c = unifiedCaches.get(botId);
+    if (!c) {
+        c = {
+            lastEvalMs: -Infinity,
+            lastIntentMs: -Infinity,
+            intent: 0,
+            gruHidden: new Float32Array(UNIFIED_GRU_H),
+            actions: new Float32Array(UNIFIED_FLIGHT_ACT_DIM),
+            lastObs: new Float32Array(UNIFIED_OBS_DIM),
+            hasObs: false,
+        };
+        unifiedCaches.set(botId, c);
+    }
+    return c;
+}
+
+export function resetUnifiedBotCache(botId: string): void {
+    const c = unifiedCaches.get(botId);
+    if (c) {
+        c.lastEvalMs = -Infinity;
+        c.lastIntentMs = -Infinity;
+        c.intent = 0;
+        c.gruHidden.fill(0);
+        c.actions.fill(0);
+        c.hasObs = false;
+    }
+}
+
+export function clearAllUnifiedBotCaches(): void {
+    unifiedCaches.clear();
+}
+
+// ── Attention Set Helper (1-head or 2-head, zero alloc) ─────────────────────
+
+function encodeAttentionSet1(
+    obs: Float32Array,
+    cntOff: number,
+    dataOff: number,
+    maxItems: number,
+    itemDim: number,
+    w1: Float32Array, b1: Float32Array,
+    w2: Float32Array, b2: Float32Array,
+    wa: Float32Array, ba: number,
+    outDst: Float32Array,
+    outOff: number,
+): void {
+    const cnt = Math.min(maxItems, Math.max(0, Math.round(obs[cntOff]!)));
+    const D = UNIFIED_ATTN_H;
+    if (cnt === 0) {
+        outDst.fill(0, outOff, outOff + D * 2);
+        return;
+    }
+    let maxL = -1e9;
+    for (let n = 0; n < cnt; n++) {
+        const xOff = dataOff + n * itemDim;
+        for (let i = 0; i < D; i++) {
+            let s = b1[i]!;
+            const row = i * itemDim;
+            for (let j = 0; j < itemDim; j++) s += w1[row + j]! * obs[xOff + j]!;
+            SCRATCH_U_ENC1[i] = fastSiLU(s);
+        }
+        const eBase = n * D;
+        let aScore = ba;
+        for (let i = 0; i < D; i++) {
+            let s = b2[i]!;
+            const row = i * D;
+            for (let j = 0; j < D; j++) s += w2[row + j]! * SCRATCH_U_ENC1[j]!;
+            const v = fastSiLU(s);
+            SCRATCH_U_EMB[eBase + i] = v;
+            if (n === 0 || v > outDst[outOff + i]!) outDst[outOff + i] = v;
+            aScore += wa[i]! * v;
+        }
+        SCRATCH_U_LOGIT0[n] = aScore;
+        if (aScore > maxL) maxL = aScore;
+    }
+    let wSum = 0;
+    for (let n = 0; n < cnt; n++) {
+        const ew = Math.exp(SCRATCH_U_LOGIT0[n]! - maxL);
+        SCRATCH_U_LOGIT0[n] = ew;
+        wSum += ew;
+    }
+    const invW = wSum > 1e-12 ? 1 / wSum : 1 / cnt;
+    const attnOff = outOff + D;
+    outDst.fill(0, attnOff, attnOff + D);
+    for (let n = 0; n < cnt; n++) {
+        const wt = SCRATCH_U_LOGIT0[n]! * invW;
+        const eBase = n * D;
+        for (let i = 0; i < D; i++) {
+            outDst[attnOff + i] = outDst[attnOff + i]! + wt * SCRATCH_U_EMB[eBase + i]!;
+        }
+    }
+}
+
+function encodeAttentionSet2(
+    obs: Float32Array,
+    cntOff: number,
+    dataOff: number,
+    maxItems: number,
+    itemDim: number,
+    w1: Float32Array, b1: Float32Array,
+    w2: Float32Array, b2: Float32Array,
+    wa: Float32Array, ba: Float32Array,
+    outDst: Float32Array,
+    outOff: number,
+): void {
+    const cnt = Math.min(maxItems, Math.max(0, Math.round(obs[cntOff]!)));
+    const D = UNIFIED_ATTN_H;
+    if (cnt === 0) {
+        outDst.fill(0, outOff, outOff + D * 3);
+        return;
+    }
+    let max0 = -1e9, max1 = -1e9;
+    for (let n = 0; n < cnt; n++) {
+        const xOff = dataOff + n * itemDim;
+        for (let i = 0; i < D; i++) {
+            let s = b1[i]!;
+            const row = i * itemDim;
+            for (let j = 0; j < itemDim; j++) s += w1[row + j]! * obs[xOff + j]!;
+            SCRATCH_U_ENC1[i] = fastSiLU(s);
+        }
+        const eBase = n * D;
+        let s0 = ba[0]!, s1 = ba[1]!;
+        for (let i = 0; i < D; i++) {
+            let s = b2[i]!;
+            const row = i * D;
+            for (let j = 0; j < D; j++) s += w2[row + j]! * SCRATCH_U_ENC1[j]!;
+            const v = fastSiLU(s);
+            SCRATCH_U_EMB[eBase + i] = v;
+            if (n === 0 || v > outDst[outOff + i]!) outDst[outOff + i] = v;
+            s0 += wa[i]! * v;
+            s1 += wa[D + i]! * v;
+        }
+        SCRATCH_U_LOGIT0[n] = s0;
+        SCRATCH_U_LOGIT1[n] = s1;
+        if (s0 > max0) max0 = s0;
+        if (s1 > max1) max1 = s1;
+    }
+    let wS0 = 0, wS1 = 0;
+    for (let n = 0; n < cnt; n++) {
+        const e0 = Math.exp(SCRATCH_U_LOGIT0[n]! - max0);
+        const e1 = Math.exp(SCRATCH_U_LOGIT1[n]! - max1);
+        SCRATCH_U_LOGIT0[n] = e0; SCRATCH_U_LOGIT1[n] = e1;
+        wS0 += e0; wS1 += e1;
+    }
+    const inv0 = wS0 > 1e-12 ? 1 / wS0 : 1 / cnt;
+    const inv1 = wS1 > 1e-12 ? 1 / wS1 : 1 / cnt;
+    const a0Off = outOff + D;
+    const a1Off = outOff + D * 2;
+    outDst.fill(0, a0Off, a0Off + D * 2);
+    for (let n = 0; n < cnt; n++) {
+        const wt0 = SCRATCH_U_LOGIT0[n]! * inv0;
+        const wt1 = SCRATCH_U_LOGIT1[n]! * inv1;
+        const eBase = n * D;
+        for (let i = 0; i < D; i++) {
+            const v = SCRATCH_U_EMB[eBase + i]!;
+            outDst[a0Off + i] = outDst[a0Off + i]! + wt0 * v;
+            outDst[a1Off + i] = outDst[a1Off + i]! + wt1 * v;
+        }
+    }
+}
+
+// ── Forward Pass 1: Unified Flight Step (20 Hz in Space, WASM SIMD128) ──────
+
+function runSwarBinLayer(
+    wBin: Int32Array,
+    alpha: Float32Array,
+    bias: Float32Array | undefined,
+    inPacked: Int32Array,
+    rows: number,
+    cols: number,
+    outDst: Float32Array,
+    addToOut: boolean,
+): void {
+    const words = (cols + 31) >>> 5;
+    const lastMask = (cols & 31) === 0 ? -1 : (1 << (cols & 31)) - 1;
+    for (let i = 0; i < rows; i++) {
+        let acc = 0;
+        const rOff = i * words;
+        for (let w = 0; w < words; w++) {
+            const m = w === words - 1 ? lastMask : -1;
+            acc += popcnt32(~(wBin[rOff + w]! ^ inPacked[w]!) & m);
+        }
+        const val = ((acc << 1) - cols) * alpha[i]! + (bias ? bias[i]! : 0);
+        outDst[i] = addToOut ? outDst[i]! + val : val;
+    }
+}
+
+export function evalUnifiedFlightPolicy(
+    obs: Float32Array,
+    outActions: Float32Array,
+    weights: UnifiedFfaRuntime | undefined = activeUnifiedWeights,
+    gruHidden?: Float32Array,
+    intentOpts?: {
+        currentIntent: number;
+        reselect: boolean;
+        selectIntent?: (logits: Float32Array) => number;
+    },
+): number {
+    if (!weights || !weights.trained) return -1;
+    const H = weights.resH;
+    const G = weights.gruDim;
+
+    // 0) Core + Attention Sets (+ optional Planet Set & Polar Radar in v4) -> SCRATCH_U_TRUNK_IN
+    for (let i = 0; i < UNIFIED_CORE_DIM; i++) SCRATCH_U_TRUNK_IN[i] = obs[i]!;
+    let off = UNIFIED_CORE_DIM;
+    if (weights.isV4 && weights.pl1 && weights.plb1 && weights.pl2 && weights.plb2 && weights.pla && weights.radW && weights.radB) {
+        encodeAttentionSet2(
+            obs, UNIFIED_SHIP_CNT_OFF, UNIFIED_SHIP_DATA_OFF, UNIFIED_MAX_SHIPS, UNIFIED_SHIP_DIM,
+            weights.s1, weights.sb1, weights.s2, weights.sb2, weights.sa, weights.sab,
+            SCRATCH_U_TRUNK_IN, off,
+        );
+        const sCnt = Math.min(UNIFIED_MAX_SHIPS, Math.max(0, Math.round(obs[UNIFIED_SHIP_CNT_OFF]!)));
+        let bestTargetIdx = -1;
+        let bestTargetWt = -1;
+        for (let k = 0; k < sCnt; k++) {
+            const isInvuln = obs[UNIFIED_SHIP_DATA_OFF + k * UNIFIED_SHIP_DIM + 10]! > 0.5;
+            const wt = SCRATCH_U_LOGIT1[k]! * (isInvuln ? 1e-4 : 1);
+            if (wt > bestTargetWt) {
+                bestTargetWt = wt;
+                bestTargetIdx = k;
+            }
+        }
+        scratchSelectedShipIdx = bestTargetIdx;
+        off += UNIFIED_ATTN_H * (1 + UNIFIED_SHIP_HEADS);
+        encodeAttentionSet2(
+            obs, UNIFIED_PROJ_CNT_OFF, UNIFIED_PROJ_DATA_OFF, UNIFIED_MAX_PROJS, UNIFIED_PROJ_DIM,
+            weights.p1, weights.pb1, weights.p2, weights.pb2, weights.pa, weights.pab,
+            SCRATCH_U_TRUNK_IN, off,
+        );
+        off += UNIFIED_ATTN_H * (1 + UNIFIED_PROJ_HEADS);
+        encodeAttentionSet1(
+            obs, UNIFIED_AST_CNT_OFF, UNIFIED_AST_DATA_OFF, UNIFIED_MAX_ASTS, UNIFIED_AST_DIM,
+            weights.a1, weights.ab1, weights.a2, weights.ab2, weights.aa, weights.aab,
+            SCRATCH_U_TRUNK_IN, off,
+        );
+        off += UNIFIED_ATTN_H * 2;
+        encodeAttentionSet1(
+            obs, UNIFIED_ORE_CNT_OFF, UNIFIED_ORE_DATA_OFF, UNIFIED_MAX_ORES, UNIFIED_ORE_DIM,
+            weights.o1, weights.ob1, weights.o2, weights.ob2, weights.oa, weights.oab,
+            SCRATCH_U_TRUNK_IN, off,
+        );
+        off += UNIFIED_ATTN_H * 2;
+        encodeAttentionSet1(
+            obs, UNIFIED_PLANET_CNT_OFF, UNIFIED_PLANET_DATA_OFF, UNIFIED_MAX_PLANETS, UNIFIED_PLANET_DIM,
+            weights.pl1, weights.plb1, weights.pl2, weights.plb2, weights.pla, weights.plab,
+            SCRATCH_U_TRUNK_IN, off,
+        );
+        off += UNIFIED_ATTN_H * 2;
+        const radW = weights.radW, radB = weights.radB;
+        const S = UNIFIED_RADAR_SECTORS, C = UNIFIED_RADAR_CH, OC = UNIFIED_RADAR_OUT_CH;
+        for (let s = 0; s < S; s++) {
+            const sPrev = (s + S - 1) & 15;
+            const sNext = (s + 1) & 15;
+            const oPrev = UNIFIED_RADAR_OFF + sPrev * C;
+            const oCur = UNIFIED_RADAR_OFF + s * C;
+            const oNext = UNIFIED_RADAR_OFF + sNext * C;
+            const dstS = s * OC;
+            for (let oc = 0; oc < OC; oc++) {
+                let sum = radB[oc]!;
+                const wBase = oc * (C * 3);
+                for (let ic = 0; ic < C; ic++) {
+                    const icOff = wBase + ic * 3;
+                    sum += radW[icOff]! * obs[oPrev + ic]!
+                        + radW[icOff + 1]! * obs[oCur + ic]!
+                        + radW[icOff + 2]! * obs[oNext + ic]!;
+                }
+                SCRATCH_U_RAD_CONV[dstS + oc] = fastSiLU(sum);
+            }
+        }
+        for (let q = 0; q < 4; q++) {
+            const qOff = off + q * OC;
+            for (let oc = 0; oc < OC; oc++) {
+                let mx = -1e9;
+                for (let t = 0; t < 4; t++) {
+                    const sec = (q * 4 - 1 + t + S) & 15;
+                    const v = SCRATCH_U_RAD_CONV[sec * OC + oc]!;
+                    if (v > mx) mx = v;
+                }
+                SCRATCH_U_TRUNK_IN[qOff + oc] = mx;
+            }
+        }
+    } else {
+        // v3 layout (obsDim=220, trunkIn=204): 1-head ships(9) + 2-head projs + asts + ores
+        scratchSelectedShipIdx = -1;
+        encodeAttentionSet1(
+            obs, UNIFIED_SHIP_CNT_OFF, UNIFIED_SHIP_DATA_OFF, UNIFIED_MAX_SHIPS, UNIFIED_V3_SHIP_DIM,
+            weights.s1, weights.sb1, weights.s2, weights.sb2, weights.sa, weights.sabScalar,
+            SCRATCH_U_TRUNK_IN, off,
+        );
+        off += UNIFIED_ATTN_H * 2;
+        encodeAttentionSet2(
+            obs, UNIFIED_V3_PROJ_CNT_OFF, UNIFIED_V3_PROJ_CNT_OFF + 1, UNIFIED_MAX_PROJS, UNIFIED_PROJ_DIM,
+            weights.p1, weights.pb1, weights.p2, weights.pb2, weights.pa, weights.pab,
+            SCRATCH_U_TRUNK_IN, off,
+        );
+        off += UNIFIED_ATTN_H * (1 + UNIFIED_PROJ_HEADS);
+        encodeAttentionSet1(
+            obs, UNIFIED_V3_AST_CNT_OFF, UNIFIED_V3_AST_CNT_OFF + 1, UNIFIED_MAX_ASTS, UNIFIED_AST_DIM,
+            weights.a1, weights.ab1, weights.a2, weights.ab2, weights.aa, weights.aab,
+            SCRATCH_U_TRUNK_IN, off,
+        );
+        off += UNIFIED_ATTN_H * 2;
+        encodeAttentionSet1(
+            obs, UNIFIED_V3_ORE_CNT_OFF, UNIFIED_V3_ORE_CNT_OFF + 1, UNIFIED_MAX_ORES, UNIFIED_ORE_DIM,
+            weights.o1, weights.ob1, weights.o2, weights.ob2, weights.oa, weights.oab,
+            SCRATCH_U_TRUNK_IN, off,
+        );
+    }
+
+    const arena = weights.simdArena;
+
+    // 1) Pure-BitNet fc1(trunkIn -> H) + centeredRmsNormSiLU
+    if (arena && weights.simdW1) {
+        arena.packInputSigns(SCRATCH_U_TRUNK_IN, weights.trunkIn);
+        arena.runLayer(weights.simdW1, SCRATCH_U_H1, false);
+    } else {
+        packSignBits(SCRATCH_U_TRUNK_IN, weights.trunkIn, SCRATCH_U_PACK);
+        runSwarBinLayer(weights.w1Bin, weights.w1Alpha, weights.b1, SCRATCH_U_PACK, H, weights.trunkIn, SCRATCH_U_H1, false);
+    }
+    centeredRmsNormSiLUInPlace(SCRATCH_U_H1, H);
+
+    // 2) GRU-32 with 1-bit gru_ih (H -> 96) + INT8 gru_hh (32 -> 96)
+    const hIn = gruHidden ?? SCRATCH_U_GRU_ZERO;
+    const hOut = gruHidden ?? SCRATCH_U_GRU_ZERO;
+    const G3 = 3 * G;
+    if (arena && weights.simdWGi) {
+        arena.packInputSigns(SCRATCH_U_H1, H);
+        arena.runLayer(weights.simdWGi, SCRATCH_U_GRU_I, false);
+    } else {
+        packSignBits(SCRATCH_U_H1, H, SCRATCH_U_PACK);
+        runSwarBinLayer(weights.wGiBin, weights.wGiAlpha, weights.bGi, SCRATCH_U_PACK, G3, H, SCRATCH_U_GRU_I, false);
+    }
+    const wGh = weights.wGh, bGh = weights.bGh;
+    for (let i = 0; i < G3; i++) {
+        let s = bGh[i]!;
+        const rOff = i * G;
+        for (let j = 0; j < G; j += 4) {
+            s += wGh[rOff + j]! * hIn[j]!
+                + wGh[rOff + j + 1]! * hIn[j + 1]!
+                + wGh[rOff + j + 2]! * hIn[j + 2]!
+                + wGh[rOff + j + 3]! * hIn[j + 3]!;
+        }
+        SCRATCH_U_GRU_H[i] = s;
+    }
+    for (let k = 0; k < G; k++) {
+        const r = fastSigmoid(SCRATCH_U_GRU_I[k]! + SCRATCH_U_GRU_H[k]!);
+        const z = fastSigmoid(SCRATCH_U_GRU_I[G + k]! + SCRATCH_U_GRU_H[G + k]!);
+        const n = Math.tanh(SCRATCH_U_GRU_I[2 * G + k]! + r * SCRATCH_U_GRU_H[2 * G + k]!);
+        hOut[k] = (1 - z) * n + z * hIn[k]!;
+    }
+
+    // 3) Residual Block 1: h2 = h1 + centeredRmsNormSiLU(fc2(h1) + fc_g(h_next))
+    if (arena && weights.simdW2 && weights.simdWG) {
+        arena.packInputSigns(SCRATCH_U_H1, H);
+        arena.runLayer(weights.simdW2, SCRATCH_U_TMP, false);
+        arena.packInputSigns(hOut, G);
+        arena.runLayer(weights.simdWG, SCRATCH_U_TMP, true);
+    } else {
+        packSignBits(SCRATCH_U_H1, H, SCRATCH_U_PACK);
+        runSwarBinLayer(weights.w2Bin, weights.w2Alpha, weights.b2, SCRATCH_U_PACK, H, H, SCRATCH_U_TMP, false);
+        packSignBits(hOut, G, SCRATCH_U_PACK_G);
+        runSwarBinLayer(weights.wGBin, weights.wGAlpha, undefined, SCRATCH_U_PACK_G, H, G, SCRATCH_U_TMP, true);
+    }
+    centeredRmsNormSiLUInPlace(SCRATCH_U_TMP, H);
+    for (let i = 0; i < H; i++) SCRATCH_U_H2[i] = SCRATCH_U_H1[i]! + SCRATCH_U_TMP[i]!;
+
+    // 4) Residual Block 2: h3 = h2 + centeredRmsNormSiLU(fc2b(h2))
+    if (arena && weights.simdW2b) {
+        arena.packInputSigns(SCRATCH_U_H2, H);
+        arena.runLayer(weights.simdW2b, SCRATCH_U_TMP, false);
+    } else {
+        packSignBits(SCRATCH_U_H2, H, SCRATCH_U_PACK);
+        runSwarBinLayer(weights.w2bBin, weights.w2bAlpha, weights.b2b, SCRATCH_U_PACK, H, H, SCRATCH_U_TMP, false);
+    }
+    centeredRmsNormSiLUInPlace(SCRATCH_U_TMP, H);
+    for (let i = 0; i < H; i++) SCRATCH_U_H2[i] = SCRATCH_U_H2[i]! + SCRATCH_U_TMP[i]!;
+
+    // 5) Optional Head 0 (5-way Hierarchical Intent) + FiLM modulation on h3
+    let activeIntent = intentOpts ? intentOpts.currentIntent : 0;
+    let hForFlight = SCRATCH_U_H2;
+    let skipBase = 0;
+    let intBiasOff = -1;
+    if (weights.hasIntentHead && weights.wIntH && weights.wIntG && weights.bInt && weights.wIntGate && weights.wIntShift) {
+        const wIH = weights.wIntH, wIG = weights.wIntG, bI = weights.bInt;
+        let bestI = 0;
+        let bestV = -1e9;
+        for (let m = 0; m < UNIFIED_INTENT_DIM; m++) {
+            let s = bI[m]!;
+            const oH = m * H;
+            for (let j = 0; j < H; j += 4) {
+                s += wIH[oH + j]! * SCRATCH_U_H2[j]!
+                    + wIH[oH + j + 1]! * SCRATCH_U_H2[j + 1]!
+                    + wIH[oH + j + 2]! * SCRATCH_U_H2[j + 2]!
+                    + wIH[oH + j + 3]! * SCRATCH_U_H2[j + 3]!;
+            }
+            const oG = m * G;
+            for (let j = 0; j < G; j += 4) {
+                s += wIG[oG + j]! * hOut[j]!
+                    + wIG[oG + j + 1]! * hOut[j + 1]!
+                    + wIG[oG + j + 2]! * hOut[j + 2]!
+                    + wIG[oG + j + 3]! * hOut[j + 3]!;
+            }
+            SCRATCH_U_INTENT_LOGITS[m] = s;
+            if (s > bestV) { bestV = s; bestI = m; }
+        }
+        if (!intentOpts || intentOpts.reselect) {
+            activeIntent = intentOpts?.selectIntent ? intentOpts.selectIntent(SCRATCH_U_INTENT_LOGITS) : bestI;
+        }
+        activeIntent = Math.max(0, Math.min(UNIFIED_INTENT_DIM - 1, activeIntent));
+        const gOff = activeIntent * H;
+        const wGate = weights.wIntGate, wSh = weights.wIntShift;
+        for (let j = 0; j < H; j++) {
+            SCRATCH_U_TMP[j] = SCRATCH_U_H2[j]! * (0.5 + fastSigmoid(wGate[gOff + j]!)) + wSh[gOff + j]!;
+        }
+        hForFlight = SCRATCH_U_TMP;
+        skipBase = activeIntent * UNIFIED_FLIGHT_ACT_DIM * UNIFIED_CORE_DIM;
+        if (weights.wIntFlightBias) intBiasOff = activeIntent * UNIFIED_FLIGHT_ACT_DIM;
+    }
+
+    // 6) Head 1: Flight Head + Direct Continuous GRU Skip + Direct Core(45) Skip
+    const wF = weights.wFlight, bF = weights.bFlight, wGO = weights.wGOut, wSk = weights.wSkip;
+    for (let i = 0; i < UNIFIED_FLIGHT_ACT_DIM; i++) {
+        let s = bF[i]! + (intBiasOff >= 0 ? weights.wIntFlightBias![intBiasOff + i]! : 0);
+        const offH = i * H;
+        for (let j = 0; j < H; j += 4) {
+            s += wF[offH + j]! * hForFlight[j]!
+                + wF[offH + j + 1]! * hForFlight[j + 1]!
+                + wF[offH + j + 2]! * hForFlight[j + 2]!
+                + wF[offH + j + 3]! * hForFlight[j + 3]!;
+        }
+        const offG = i * G;
+        for (let j = 0; j < G; j += 4) {
+            s += wGO[offG + j]! * hOut[j]!
+                + wGO[offG + j + 1]! * hOut[j + 1]!
+                + wGO[offG + j + 2]! * hOut[j + 2]!
+                + wGO[offG + j + 3]! * hOut[j + 3]!;
+        }
+        const offX = skipBase + i * UNIFIED_CORE_DIM;
+        let j = 0;
+        for (; j <= UNIFIED_CORE_DIM - 4; j += 4) {
+            s += wSk[offX + j]! * obs[j]!
+                + wSk[offX + j + 1]! * obs[j + 1]!
+                + wSk[offX + j + 2]! * obs[j + 2]!
+                + wSk[offX + j + 3]! * obs[j + 3]!;
+        }
+        for (; j < UNIFIED_CORE_DIM; j++) s += wSk[offX + j]! * obs[j]!;
+        SCRATCH_U_RAW_LOGITS[i] = s;
+        outActions[i] = i === 0 ? Math.tanh(s) : fastSigmoid(s);
+    }
+    return activeIntent;
+}
+
+// ── Forward Pass 2: Conditional Docked Stay-vs-Undock Head (2 Hz while Docked) ──
+
+export function evalUnifiedDockUndock(
+    dockObs: Float32Array,
+    gruHidden: Float32Array,
+    weights: UnifiedFfaRuntime | undefined = activeUnifiedWeights,
+): number {
+    if (!weights || !weights.trained) return 1;
+    const G = weights.gruDim;
+    const inDim = G + DOCK_WAIT_OBS_DIM;
+    for (let i = 0; i < G; i++) SCRATCH_U_DOCK_IN[i] = gruHidden[i]!;
+    for (let i = 0; i < DOCK_WAIT_OBS_DIM; i++) SCRATCH_U_DOCK_IN[G + i] = dockObs[i]!;
+
+    const H = weights.dockH;
+    const w1 = weights.wD1, b1 = weights.bD1, w2 = weights.wD2;
+    let out = weights.bD2;
+    for (let i = 0; i < H; i++) {
+        let s = b1[i]!;
+        const rOff = i * inDim;
+        for (let j = 0; j < inDim; j++) s += w1[rOff + j]! * SCRATCH_U_DOCK_IN[j]!;
+        const act = fastSiLU(s);
+        SCRATCH_U_DOCK_H[i] = act;
+        out += w2[i]! * act;
+    }
+    return fastSigmoid(out);
+}
+
+// ── Forward Pass 3: Conditional Universal Stat-Delta Shopper Head ───────────
+
+export function scoreUnifiedShopCandidate(
+    candFeat: Float32Array,
+    gruHidden: Float32Array,
+    weights: UnifiedFfaRuntime | undefined = activeUnifiedWeights,
+): number {
+    if (!weights || !weights.trained) return 0;
+    const G = weights.gruDim;
+    const inDim = G + SHOPPER_FEAT_DIM;
+    for (let i = 0; i < G; i++) SCRATCH_U_SHOP_IN[i] = gruHidden[i]!;
+    for (let i = 0; i < SHOPPER_FEAT_DIM; i++) SCRATCH_U_SHOP_IN[G + i] = candFeat[i]!;
+
+    const H = weights.shopH;
+    const w1 = weights.wSh1, b1 = weights.bSh1, w2 = weights.wSh2;
+    let out = weights.bSh2;
+    for (let i = 0; i < H; i++) {
+        let s = b1[i]!;
+        const rOff = i * inDim;
+        for (let j = 0; j < inDim; j++) s += w1[rOff + j]! * SCRATCH_U_SHOP_IN[j]!;
+        const act = fastSiLU(s);
+        SCRATCH_U_SHOP_H[i] = act;
+        out += w2[i]! * act;
+    }
+    return out;
+}
+
+export interface UnifiedShopDecisionHook {
+    onShopDecision?: (
+        botId: string,
+        gruHidden: Float32Array,
+        candidateFeats: Float32Array[],
+        logits: number[],
+    ) => number;
+    onDockDecision?: (
+        botId: string,
+        gruHidden: Float32Array,
+        dockObs: Float32Array,
+        undockProb: number,
+    ) => boolean;
+    onSelectIntent?: (
+        botId: string,
+        intentLogits: Float32Array,
+    ) => number;
+    onFlightDecision?: (
+        botId: string,
+        obs: Float32Array,
+        gruHiddenBefore: Float32Array,
+        rawLogits: Float32Array,
+        actionsOut: Float32Array,
+        intent: number,
+        intentReselected: boolean,
+        intentLogits: Float32Array,
+    ) => void;
+}
+
+let unifiedBrainHook: UnifiedShopDecisionHook | undefined;
+
+export function setUnifiedBrainHook(hook: UnifiedShopDecisionHook | undefined): void {
+    unifiedBrainHook = hook;
+}
+
+export function getUnifiedBrainHook(): UnifiedShopDecisionHook | undefined {
+    return unifiedBrainHook;
+}
+
+export function chooseUnifiedDockPurchase(params: {
+    ctx: ShopCandidateContext;
+    canUpgradeHull: boolean;
+    nextShip: ShipData | undefined;
+    availableOutfits: ReadonlyArray<{ outfit: OutfitData; ownedCount: number }>;
+    gameData: GameDataInterface;
+    gruHidden: Float32Array;
+    weights?: UnifiedFfaRuntime;
+    botId?: string;
+}): { kind: 'save' } | { kind: 'hull' } | { kind: 'outfit'; outfit: OutfitData } {
+    const {
+        ctx,
+        canUpgradeHull,
+        nextShip,
+        availableOutfits,
+        gameData,
+        gruHidden,
+        weights = activeUnifiedWeights,
+        botId,
+    } = params;
+
+    if (unifiedBrainHook?.onShopDecision && botId) {
+        const candidates: Array<{ kind: 'save' } | { kind: 'hull' } | { kind: 'outfit'; outfit: OutfitData }> = [];
+        const feats: Float32Array[] = [];
+        const logits: number[] = [];
+
+        const fSave = new Float32Array(SHOPPER_FEAT_DIM);
+        fillSaveCreditsFeatures(ctx, fSave);
+        candidates.push({ kind: 'save' });
+        feats.push(fSave);
+        logits.push(scoreUnifiedShopCandidate(fSave, gruHidden, weights));
+
+        if (canUpgradeHull && ctx.credits >= ctx.nextHullCost) {
+            const fHull = new Float32Array(SHOPPER_FEAT_DIM);
+            fillHullUpgradeFeatures(ctx, nextShip, gameData, fHull);
+            candidates.push({ kind: 'hull' });
+            feats.push(fHull);
+            logits.push(scoreUnifiedShopCandidate(fHull, gruHidden, weights));
+        }
+
+        for (let i = 0; i < availableOutfits.length; i++) {
+            const entry = availableOutfits[i]!;
+            const price = Math.max(1_000, entry.outfit.price || 25_000);
+            const maxAllowed = Math.max(1, entry.outfit.max || 1);
+            if (entry.ownedCount >= maxAllowed || ctx.credits < price) continue;
+            const fOut = new Float32Array(SHOPPER_FEAT_DIM);
+            fillOutfitPurchaseFeatures(ctx, entry.outfit, entry.ownedCount, gameData, fOut);
+            candidates.push({ kind: 'outfit', outfit: entry.outfit });
+            feats.push(fOut);
+            logits.push(scoreUnifiedShopCandidate(fOut, gruHidden, weights));
+        }
+
+        const picked = unifiedBrainHook.onShopDecision(botId, gruHidden, feats, logits);
+        return candidates[Math.max(0, Math.min(candidates.length - 1, picked))] ?? { kind: 'save' };
+    }
+
+    let bestKind: 'save' | 'hull' | 'outfit' = 'save';
+    let bestOutfit: OutfitData | undefined;
+    fillSaveCreditsFeatures(ctx, SCRATCH_U_SHOP_FEAT);
+    let bestScore = scoreUnifiedShopCandidate(SCRATCH_U_SHOP_FEAT, gruHidden, weights);
+
+    if (canUpgradeHull && ctx.credits >= ctx.nextHullCost) {
+        fillHullUpgradeFeatures(ctx, nextShip, gameData, SCRATCH_U_SHOP_FEAT);
+        const s = scoreUnifiedShopCandidate(SCRATCH_U_SHOP_FEAT, gruHidden, weights);
+        if (s > bestScore) {
+            bestScore = s;
+            bestKind = 'hull';
+        }
+    }
+
+    for (let i = 0; i < availableOutfits.length; i++) {
+        const entry = availableOutfits[i]!;
+        const price = Math.max(1_000, entry.outfit.price || 25_000);
+        const maxAllowed = Math.max(1, entry.outfit.max || 1);
+        if (entry.ownedCount >= maxAllowed || ctx.credits < price) continue;
+        fillOutfitPurchaseFeatures(ctx, entry.outfit, entry.ownedCount, gameData, SCRATCH_U_SHOP_FEAT);
+        const s = scoreUnifiedShopCandidate(SCRATCH_U_SHOP_FEAT, gruHidden, weights);
+        if (s > bestScore) {
+            bestScore = s;
+            bestKind = 'outfit';
+            bestOutfit = entry.outfit;
+        }
+    }
+
+    if (bestKind === 'hull') return { kind: 'hull' };
+    if (bestKind === 'outfit' && bestOutfit) return { kind: 'outfit', outfit: bestOutfit };
+    return { kind: 'save' };
+}
+
+// ── Unified Observation Builder (Zero-GC Insertion Sort over Real ECS State) ─
+
+const SCRATCH_U_SP_SCORE = new Float64Array(UNIFIED_MAX_SHIPS);
+const SCRATCH_U_SP_IDX = new Int32Array(UNIFIED_MAX_SHIPS);
+const SCRATCH_U_PR_KEY = new Float64Array(UNIFIED_MAX_PROJS);
+const SCRATCH_U_PR_X = new Float32Array(UNIFIED_MAX_PROJS);
+const SCRATCH_U_PR_Y = new Float32Array(UNIFIED_MAX_PROJS);
+const SCRATCH_U_PR_VX = new Float32Array(UNIFIED_MAX_PROJS);
+const SCRATCH_U_PR_VY = new Float32Array(UNIFIED_MAX_PROJS);
+const SCRATCH_U_PR_URG = new Float32Array(UNIFIED_MAX_PROJS);
+const SCRATCH_U_PR_PERP = new Float32Array(UNIFIED_MAX_PROJS);
+const SCRATCH_U_AS_KEY = new Float64Array(UNIFIED_MAX_ASTS);
+const SCRATCH_U_AS_IDX = new Int32Array(UNIFIED_MAX_ASTS);
+const SCRATCH_U_OR_KEY = new Float64Array(UNIFIED_MAX_ORES);
+const SCRATCH_U_OR_IDX = new Int32Array(UNIFIED_MAX_ORES);
+const SCRATCH_U_OR_VAL = new Float32Array(UNIFIED_MAX_ORES);
+const SCRATCH_U_OR_DIST = new Float32Array(UNIFIED_MAX_ORES);
+const SCRATCH_U_PL_KEY = new Float64Array(UNIFIED_MAX_PLANETS);
+const SCRATCH_U_PL_IDX = new Int32Array(UNIFIED_MAX_PLANETS);
+const SCRATCH_U_SHIP_UUIDS: string[] = ['', '', '', ''];
+
+function egoAngleToRadarSector(egoX: number, egoY: number): number {
+    // 0 = dead ahead (+egoY), clockwise around 360° into 16 wedges (22.5° each)
+    let ang = Math.atan2(egoX, egoY); // [-PI, PI], 0 = ahead, +PI/2 = right
+    if (ang < 0) ang += Math.PI * 2;
+    return Math.floor((ang + Math.PI / 16) / (Math.PI / 8)) & 15;
+}
+
+export interface UnifiedHostileShipSummary {
+    readonly uuid: string;
+    readonly x: number;
+    readonly y: number;
+    readonly vx: number;
+    readonly vy: number;
+    readonly rotationRad: number;
+    readonly hpRatio: number;
+    readonly combatRating: number;
+    readonly tier?: number;
+    readonly isDisabled?: boolean;
+    readonly spawnProtected?: boolean;
+    readonly safeOrbit?: boolean;
+}
+
+export interface UnifiedDyingHazardSummary {
+    readonly x: number;
+    readonly y: number;
+    readonly avoidRadius: number;
+}
+
+export interface UnifiedTeacherFlightSample {
+    readonly botId: string;
+    readonly botUuid: string;
+    readonly nowMs: number;
+    readonly obs: Float32Array;
+    readonly movement: MovementState;
+    readonly physics: MovementPhysics | undefined;
+    readonly weapons: WeaponsState | undefined;
+    readonly gameData: GameDataInterface;
+    readonly isLanding: boolean;
+    readonly isHarvesting: boolean;
+    readonly totalNetWorth: number;
+    readonly mode: string;
+}
+
+let unifiedTeacherRecorder: ((sample: UnifiedTeacherFlightSample) => void) | undefined;
+
+export function setUnifiedTeacherRecorder(
+    fn: ((sample: UnifiedTeacherFlightSample) => void) | undefined,
+): void {
+    unifiedTeacherRecorder = fn;
+}
+
+export function getUnifiedTeacherRecorder(): ((sample: UnifiedTeacherFlightSample) => void) | undefined {
+    return unifiedTeacherRecorder;
+}
+
+export interface UnifiedObsPackParams {
+    readonly botEntity: Entity;
+    readonly botUuid: string;
+    readonly botState: ConquestBotState;
+    readonly brain: ConquestBotBrain;
+    readonly movement: MovementState;
+    readonly physics: MovementPhysics | undefined;
+    readonly weapons: WeaponsState | undefined;
+    readonly outfits: OutfitsState | undefined;
+    readonly selfProfile: ShipCombatProfile;
+    readonly selfShieldRatio: number;
+    readonly selfArmorRatio: number;
+    readonly cargoCap: number;
+    readonly carriedTons: number;
+    readonly estimatedCargoCredits: number;
+    readonly nextHullCost: number;
+    readonly minOutfitCost: number;
+    readonly nowMs: number;
+    readonly ffaRankNorm: number;
+    readonly hostileShips: readonly UnifiedHostileShipSummary[];
+    readonly projectiles: ConquestProjectilesRows;
+    readonly asteroids: ConquestAsteroidsRows;
+    readonly ores: ConquestOresRows;
+    readonly systemPlanets: readonly ConquestSystemPlanet[];
+    readonly planetDangerMap?: ReadonlyMap<string, number>;
+    readonly marketMultiplierForPlanet?: (planetId: string, commodity: string) => number;
+    readonly dyingHazards?: readonly UnifiedDyingHazardSummary[];
+    readonly currentTargetUuid?: string;
+    readonly obsDim?: number;
+    readonly entities: EntityMap;
+    readonly gameData: GameDataInterface;
+    readonly out?: Float32Array;
+}
+
+export function hullCumulativeCostForTier(tier: number): number {
+    let total = 0;
+    for (let t = 0; t < tier; t++) total += upgradeCostForTier(t);
+    return total;
+}
+
+export function computeBotTotalNetWorth(
+    botState: ConquestBotState,
+    estimatedCargoCredits: number,
+): number {
+    const outfitCount = Object.values(botState.ownedOutfits ?? {}).reduce((a, c) => a + c, 0);
+    return botState.gatheredCredits
+        + estimatedCargoCredits
+        + hullCumulativeCostForTier(botState.tier)
+        + outfitCount * 28_000;
+}
+
+export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
+    obs: Float32Array;
+    bestMarketPlanet: ConquestSystemPlanet | undefined;
+    bestSafePlanet: ConquestSystemPlanet | undefined;
+    nearestHarvestPlanet: ConquestSystemPlanet | undefined;
+    nearestHostileUuid: string | undefined;
+    nearestAstUuid: string | undefined;
+    shipUuids: readonly string[];
+    shipCount: number;
+} {
+    const out = p.out ?? SCRATCH_UNIFIED_OBS;
+    const isV4 = (p.obsDim ?? UNIFIED_OBS_DIM) === UNIFIED_OBS_DIM;
+    const shipDim = isV4 ? UNIFIED_SHIP_DIM : UNIFIED_V3_SHIP_DIM;
+    const projCntOff = isV4 ? UNIFIED_PROJ_CNT_OFF : UNIFIED_V3_PROJ_CNT_OFF;
+    const projDataOff = projCntOff + 1;
+    const astCntOff = isV4 ? UNIFIED_AST_CNT_OFF : UNIFIED_V3_AST_CNT_OFF;
+    const astDataOff = astCntOff + 1;
+    const oreCntOff = isV4 ? UNIFIED_ORE_CNT_OFF : UNIFIED_V3_ORE_CNT_OFF;
+    const oreDataOff = oreCntOff + 1;
+    out.fill(0);
+
+    const posX = p.movement.position.x;
+    const posY = p.movement.position.y;
+    const svx = p.movement.velocity.x;
+    const svy = p.movement.velocity.y;
+    const theta = p.movement.rotation.angle;
+    const cosT = Math.cos(theta);
+    const sinT = Math.sin(theta);
+
+    const maxVel = Math.max(120, p.physics?.maxVelocity ?? 220);
+    const turnRate = Math.max(0.5, p.physics?.turnRate ?? 2.6);
+    const egoVx = svx * cosT + svy * sinT;
+    const egoVy = svx * sinT - svy * cosT;
+    const speed = Math.hypot(svx, svy);
+
+    const caps = extractShipWeaponCapabilities(p.weapons, p.gameData, SCRATCH_WEAPON_CAPS, p.outfits);
+    let primaryReady = 0;
+    let secondaryReady = 0;
+    const weaponsLocal = p.botEntity.components.get(WeaponsComponent);
+    if (p.weapons) {
+        for (const [wId, wState] of p.weapons) {
+            if (wState.count <= 0) continue;
+            const wData = p.gameData.data.Weapon.getCached(wId);
+            if (!wData || wData.type === 'BayWeaponData') continue;
+            const owed = weaponsLocal?.get(wId)?.shotsOwed ?? 1;
+            if (owed < 0.99) continue;
+            const tier = classifyWeaponOrdnanceTier(wData);
+            if (tier === 'primary') {
+                primaryReady = 1;
+            } else if (tier === 'light-secondary' || tier === 'heavy-secondary') {
+                secondaryReady = 1;
+            }
+        }
+    }
+    const recentDps = computeRecentIncomingDps(p.brain, p.nowMs);
+    const maxHp = Math.max(50, p.selfProfile.maxHp);
+    const totalWorth = computeBotTotalNetWorth(p.botState, p.estimatedCargoCredits);
+    const shipWorth = hullCumulativeCostForTier(p.botState.tier)
+        + Object.values(p.botState.ownedOutfits ?? {}).reduce((a, c) => a + c, 0) * 28_000
+        + 25_000;
+
+    // 1. Self, Combat, Economy & Worth (0..23)
+    out[0] = clamp(egoVx / maxVel, -1.5, 1.5);
+    out[1] = clamp(egoVy / maxVel, -1.5, 1.5);
+    out[2] = clamp(speed / maxVel, 0, 1.5);
+    out[3] = clamp(p.selfShieldRatio, 0, 1);
+    out[4] = clamp(p.selfArmorRatio, 0, 1);
+    out[5] = Math.min(out[3]!, out[4]!);
+    out[6] = clamp(recentDps / (maxHp * 0.35), 0, 1.5);
+    out[7] = clamp(caps.secAmmoRatio, 0, 1);
+    out[8] = primaryReady;
+    out[9] = secondaryReady;
+    out[10] = caps.hasForwardGun;
+    out[11] = caps.hasTurret;
+    out[12] = caps.hasBeam;
+    out[13] = clamp(caps.primaryRange / 1_000, 0, 1.5);
+    out[14] = clamp(caps.primaryShotSpeed / 1_000, 0, 1.5);
+    out[15] = clamp(turnRate / 4, 0, 1.5);
+    out[16] = clamp(p.botState.tier / 7, 0, 1);
+    out[17] = clamp(Math.log2(shipWorth / 25_000) / 6, 0, 1.5);
+    out[18] = clamp(Math.log2(p.botState.gatheredCredits / 25_000 + 1) / 6, 0, 1.5);
+    out[19] = p.cargoCap > 0 ? clamp(p.carriedTons / p.cargoCap, 0, 1) : 0;
+    out[20] = clamp(Math.log2(p.estimatedCargoCredits / 25_000 + 1) / 6, 0, 1.5);
+    out[21] = Number.isFinite(p.nextHullCost) && p.botState.gatheredCredits >= p.nextHullCost ? 1 : 0;
+    out[22] = Number.isFinite(p.minOutfitCost) && p.botState.gatheredCredits >= p.minOutfitCost ? 1 : 0;
+    out[23] = Number.isFinite(p.nextHullCost) && p.nextHullCost > 0
+        ? clamp(p.botState.gatheredCredits / p.nextHullCost, 0, 2) - 1
+        : 1;
+
+    // 2. Solar Corona & Perimeter (24..27)
+    const sx = -posX;
+    const sy = -posY;
+    const distStar = Math.hypot(sx, sy);
+    const invStar = distStar > 1 ? 1 / distStar : 0;
+    out[24] = (sx * cosT + sy * sinT) * invStar;
+    out[25] = (sx * sinT - sy * cosT) * invStar;
+    out[26] = clamp((920 - distStar) / (920 - MEGA_STAR_CORONA_RADIUS), 0, 1.5);
+    out[27] = clamp((distStar - (MEGA_SAFE_RADIUS - 1_200)) / 1_200, 0, 1.5);
+
+    // 3. Best Market Planet, Nearest Safe Planet, Nearest Harvestable Planet (28..40)
+    let bestMkt: ConquestSystemPlanet | undefined;
+    let bestMktScore = -1e9;
+    let bestMktMult = 1;
+    let bestSafe: ConquestSystemPlanet | undefined;
+    let bestSafeScore = -1e9;
+    let bestHarv: ConquestSystemPlanet | undefined;
+    let bestHarvDist = Infinity;
+
+    const topCommodity = p.botState.carriedCargo && p.botState.carriedCargo.length > 0
+        ? p.botState.carriedCargo[0]!.commodity
+        : 'Platinum';
+
+    for (let i = 0; i < p.systemPlanets.length; i++) {
+        const pl = p.systemPlanets[i]!;
+        const dx = wrappedDelta(posX, pl.position.x);
+        const dy = wrappedDelta(posY, pl.position.y);
+        const d = Math.hypot(dx, dy);
+        const danger = p.planetDangerMap?.get(pl.id) ?? 0;
+        const dangerRatio = danger / Math.max(1, p.selfProfile.combatRating);
+        if (pl.canLand && pl.inhabited) {
+            const mult = p.marketMultiplierForPlanet ? p.marketMultiplierForPlanet(pl.id, topCommodity) : 1;
+            const mktScore = mult * 2_000 - d * 0.55 - dangerRatio * 750;
+            if (mktScore > bestMktScore) {
+                bestMktScore = mktScore;
+                bestMkt = pl;
+                bestMktMult = mult;
+            }
+            const safeScore = -d - dangerRatio * 1_400;
+            if (safeScore > bestSafeScore) {
+                bestSafeScore = safeScore;
+                bestSafe = pl;
+            }
+        } else if (!pl.isStation && !pl.inhabited && d < bestHarvDist) {
+            bestHarvDist = d;
+            bestHarv = pl;
+        }
+    }
+
+    if (bestMkt) {
+        const dx = wrappedDelta(posX, bestMkt.position.x);
+        const dy = wrappedDelta(posY, bestMkt.position.y);
+        const d = Math.hypot(dx, dy);
+        const invD = d > 1 ? 1 / d : 0;
+        const landR = bestMkt.radius + 75;
+        const danger = (p.planetDangerMap?.get(bestMkt.id) ?? 0) / Math.max(1, p.selfProfile.combatRating);
+        const egoDx = dx * cosT + dy * sinT;
+        const egoDy = dx * sinT - dy * cosT;
+        out[28] = clamp(egoDx / 2_500, -1.5, 1.5);
+        out[29] = clamp(egoDy / 2_500, -1.5, 1.5);
+        out[30] = clamp(d / 4_000, 0, 1.5);
+        out[31] = d <= landR ? 1 : 0;
+        out[32] = clamp(bestMktMult - 1, -0.5, 0.8);
+        out[33] = clamp(danger, 0, 2) * 0.5;
+        out[34] = bestMkt.isStation ? 1 : 0;
+        // v3 explicit unit bearing + velocity alignment toward best market port (54..56)
+        out[54] = egoDx * invD;
+        out[55] = egoDy * invD;
+        out[56] = clamp(((svx * dx + svy * dy) * invD) / maxVel, -1.5, 1.5);
+    }
+    if (bestSafe) {
+        const dx = wrappedDelta(posX, bestSafe.position.x);
+        const dy = wrappedDelta(posY, bestSafe.position.y);
+        const d = Math.hypot(dx, dy);
+        const invD = d > 1 ? 1 / d : 0;
+        const landR = bestSafe.radius + 75;
+        const danger = (p.planetDangerMap?.get(bestSafe.id) ?? 0) / Math.max(1, p.selfProfile.combatRating);
+        const egoDx = dx * cosT + dy * sinT;
+        const egoDy = dx * sinT - dy * cosT;
+        out[35] = clamp(egoDx / 2_500, -1.5, 1.5);
+        out[36] = clamp(egoDy / 2_500, -1.5, 1.5);
+        out[37] = clamp(d / 4_000, 0, 1.5);
+        out[38] = d <= landR ? 1 : 0;
+        out[39] = clamp(danger, 0, 2) * 0.5;
+        // v3 explicit unit bearing toward safest port (57..58)
+        out[57] = egoDx * invD;
+        out[58] = egoDy * invD;
+    }
+    out[40] = Number.isFinite(bestHarvDist) ? clamp(bestHarvDist / 4_000, 0, 1.5) : 1.5;
+
+    // 4. Match, Docking Cooldown & Net Worth Context (41..44)
+    const onDockCooldown = p.brain.landingRetryAfter !== undefined && p.nowMs < p.brain.landingRetryAfter;
+    out[41] = onDockCooldown ? 1 : 0;
+    out[42] = (p.carriedTons > 0 && p.estimatedCargoCredits > 0) ? 1 : 0;
+    out[43] = clamp(Math.log2(totalWorth / 25_000 + 1) / 6, 0, 1.5);
+    out[44] = clamp(p.ffaRankNorm, 0, 1);
+
+    // 5. Top-4 Hostile Ships (45..81)
+    let sCnt = 0;
+    for (let i = 0; i < p.hostileShips.length; i++) {
+        const hs = p.hostileShips[i]!;
+        if (hs.uuid === p.botUuid) continue;
+        const dx = wrappedDelta(posX, hs.x);
+        const dy = wrappedDelta(posY, hs.y);
+        const dSq = dx * dx + dy * dy;
+        if (dSq > 2_400 * 2_400) continue;
+        // Prioritize closer ships (slight boost for dangerous/weak targets nearby)
+        const key = dSq;
+        if (sCnt < UNIFIED_MAX_SHIPS || key < SCRATCH_U_SP_SCORE[UNIFIED_MAX_SHIPS - 1]!) {
+            let pos = sCnt < UNIFIED_MAX_SHIPS ? sCnt : UNIFIED_MAX_SHIPS - 1;
+            if (sCnt < UNIFIED_MAX_SHIPS) sCnt++;
+            while (pos > 0 && key < SCRATCH_U_SP_SCORE[pos - 1]!) {
+                SCRATCH_U_SP_SCORE[pos] = SCRATCH_U_SP_SCORE[pos - 1]!;
+                SCRATCH_U_SP_IDX[pos] = SCRATCH_U_SP_IDX[pos - 1]!;
+                pos--;
+            }
+            SCRATCH_U_SP_SCORE[pos] = key;
+            SCRATCH_U_SP_IDX[pos] = i;
+        }
+    }
+    out[UNIFIED_SHIP_CNT_OFF] = sCnt;
+    let nearestHostileUuid: string | undefined;
+    let maxNearbyThreatRating = 0;
+    const shotSpeed = Math.max(450, caps.primaryShotSpeed || 850);
+    const primRangeCore = Math.max(250, caps.primaryRange);
+    let leadPicked = false;
+    for (let k = 0; k < sCnt; k++) {
+        const hs = p.hostileShips[SCRATCH_U_SP_IDX[k]!]!;
+        SCRATCH_U_SHIP_UUIDS[k] = hs.uuid;
+        const dx = wrappedDelta(posX, hs.x);
+        const dy = wrappedDelta(posY, hs.y);
+        const dvx = hs.vx - svx;
+        const dvy = hs.vy - svy;
+        const dist = Math.hypot(dx, dy);
+        const isDisabled = hs.isDisabled ? 1 : 0;
+        const isInvuln = (
+            (Boolean(hs.spawnProtected) && p.selfProfile.tier >= 2)
+            || (Boolean(hs.safeOrbit) && (Boolean(hs.spawnProtected) || (hs.tier ?? 0) === 0))
+        ) ? 1 : 0;
+        const isLocked = (p.currentTargetUuid !== undefined && hs.uuid === p.currentTargetUuid) ? 1 : 0;
+        if (!nearestHostileUuid && isInvuln === 0) nearestHostileUuid = hs.uuid;
+        if (dist <= 1_400 && isInvuln === 0 && hs.combatRating > maxNearbyThreatRating) {
+            maxNearbyThreatRating = hs.combatRating;
+        }
+        const relAng = hs.rotationRad - theta;
+        const relRating = clamp(Math.log2(Math.max(1, p.selfProfile.combatRating) / Math.max(1, hs.combatRating)) * 0.5, -1, 1);
+        const egoDx = dx * cosT + dy * sinT;
+        const egoDy = dx * sinT - dy * cosT;
+        const b = UNIFIED_SHIP_DATA_OFF + k * shipDim;
+        out[b] = clamp(egoDx / 1_400, -1.5, 1.5);
+        out[b + 1] = clamp(egoDy / 1_400, -1.5, 1.5);
+        out[b + 2] = clamp((dvx * cosT + dvy * sinT) / 500, -1.5, 1.5);
+        out[b + 3] = clamp((dvx * sinT - dvy * cosT) / 500, -1.5, 1.5);
+        out[b + 4] = clamp(dist / 1_400, 0, 1.5);
+        out[b + 5] = Math.sin(relAng);
+        out[b + 6] = Math.cos(relAng);
+        out[b + 7] = clamp(hs.hpRatio, 0, 1);
+        out[b + 8] = relRating;
+        if (isV4) {
+            out[b + 9] = isDisabled;
+            out[b + 10] = isInvuln;
+            out[b + 11] = isLocked;
+        }
+        if ((isV4 && ((isLocked === 1 && isInvuln === 0) || (!leadPicked && isInvuln === 0))) || (!isV4 && k === 0)) {
+            leadPicked = true;
+            const tLead = Math.min(1.6, dist / shotSpeed);
+            const ldx = dx + dvx * tLead;
+            const ldy = dy + dvy * tLead;
+            const lDist = Math.hypot(ldx, ldy);
+            const invL = lDist > 1 ? 1 / lDist : 0;
+            out[45] = (ldx * cosT + ldy * sinT) * invL;
+            out[46] = (ldx * sinT - ldy * cosT) * invL;
+            out[47] = dist <= primRangeCore * 1.05 ? 1 : 0;
+        }
+    }
+    if (!nearestHostileUuid && sCnt > 0) nearestHostileUuid = SCRATCH_U_SHIP_UUIDS[0];
+    out[59] = maxNearbyThreatRating > 0
+        ? clamp(Math.log2(maxNearbyThreatRating / Math.max(1, p.selfProfile.combatRating)) * 0.5, -1, 1)
+        : -1;
+
+    // 6. Top-6 Incoming Hostile Projectiles (82..118)
+    let pCnt = 0;
+    for (let i = 0; i < p.projectiles.length; i++) {
+        const [, pMov, , pSource, pOwner] = p.projectiles[i]!;
+        if (pSource === p.botUuid || pOwner?.owner === p.botUuid) continue;
+        const dx = wrappedDelta(posX, pMov.position.x);
+        const dy = wrappedDelta(posY, pMov.position.y);
+        const dSq = dx * dx + dy * dy;
+        if (dSq > 850 * 850) continue;
+        const rvx = pMov.velocity.x - svx;
+        const rvy = pMov.velocity.y - svy;
+        const rvSq = rvx * rvx + rvy * rvy;
+        const dot = dx * rvx + dy * rvy;
+        if (dot >= 0) continue; // moving away
+        const tca = rvSq > 1 ? Math.min(2.0, -dot / rvSq) : 2.0;
+        const missX = dx + rvx * tca;
+        const missY = dy + rvy * tca;
+        const missDist = Math.hypot(missX, missY);
+        if (missDist > 260) continue;
+        const urg = clamp(1 - tca / 1.6, 0, 1);
+        const key = tca + missDist * 0.004;
+        if (pCnt < UNIFIED_MAX_PROJS || key < SCRATCH_U_PR_KEY[UNIFIED_MAX_PROJS - 1]!) {
+            let pos = pCnt < UNIFIED_MAX_PROJS ? pCnt : UNIFIED_MAX_PROJS - 1;
+            if (pCnt < UNIFIED_MAX_PROJS) pCnt++;
+            while (pos > 0 && key < SCRATCH_U_PR_KEY[pos - 1]!) {
+                SCRATCH_U_PR_KEY[pos] = SCRATCH_U_PR_KEY[pos - 1]!;
+                SCRATCH_U_PR_X[pos] = SCRATCH_U_PR_X[pos - 1]!;
+                SCRATCH_U_PR_Y[pos] = SCRATCH_U_PR_Y[pos - 1]!;
+                SCRATCH_U_PR_VX[pos] = SCRATCH_U_PR_VX[pos - 1]!;
+                SCRATCH_U_PR_VY[pos] = SCRATCH_U_PR_VY[pos - 1]!;
+                SCRATCH_U_PR_URG[pos] = SCRATCH_U_PR_URG[pos - 1]!;
+                SCRATCH_U_PR_PERP[pos] = SCRATCH_U_PR_PERP[pos - 1]!;
+                pos--;
+            }
+            const cross = dx * rvy - dy * rvx;
+            const signedMiss = (cross >= 0 ? 1 : -1) * missDist;
+            SCRATCH_U_PR_KEY[pos] = key;
+            SCRATCH_U_PR_X[pos] = clamp((dx * cosT + dy * sinT) / 700, -1.5, 1.5);
+            SCRATCH_U_PR_Y[pos] = clamp((dx * sinT - dy * cosT) / 700, -1.5, 1.5);
+            SCRATCH_U_PR_VX[pos] = clamp((rvx * cosT + rvy * sinT) / 900, -1.5, 1.5);
+            SCRATCH_U_PR_VY[pos] = clamp((rvx * sinT - rvy * cosT) / 900, -1.5, 1.5);
+            SCRATCH_U_PR_URG[pos] = urg;
+            SCRATCH_U_PR_PERP[pos] = clamp(signedMiss / 120, -1.5, 1.5);
+        }
+    }
+    out[projCntOff] = pCnt;
+    for (let k = 0; k < pCnt; k++) {
+        const b = projDataOff + k * UNIFIED_PROJ_DIM;
+        out[b] = SCRATCH_U_PR_X[k]!;
+        out[b + 1] = SCRATCH_U_PR_Y[k]!;
+        out[b + 2] = SCRATCH_U_PR_VX[k]!;
+        out[b + 3] = SCRATCH_U_PR_VY[k]!;
+        out[b + 4] = SCRATCH_U_PR_URG[k]!;
+        out[b + 5] = SCRATCH_U_PR_PERP[k]!;
+    }
+
+    // 7. Top-6 Asteroids & Comets (119..167)
+    let aCnt = 0;
+    const primRange = Math.max(250, caps.primaryRange);
+    for (let i = 0; i < p.asteroids.length; i++) {
+        const [, aMov, aAst] = p.asteroids[i]!;
+        const dx = wrappedDelta(posX, aMov.position.x);
+        const dy = wrappedDelta(posY, aMov.position.y);
+        const dSq = dx * dx + dy * dy;
+        if (dSq > 1_800 * 1_800) continue;
+        const prioSq = aAst.isComet ? dSq * 0.20 : aAst.isSwarm ? dSq * 0.50 : dSq;
+        if (aCnt < UNIFIED_MAX_ASTS || prioSq < SCRATCH_U_AS_KEY[UNIFIED_MAX_ASTS - 1]!) {
+            let pos = aCnt < UNIFIED_MAX_ASTS ? aCnt : UNIFIED_MAX_ASTS - 1;
+            if (aCnt < UNIFIED_MAX_ASTS) aCnt++;
+            while (pos > 0 && prioSq < SCRATCH_U_AS_KEY[pos - 1]!) {
+                SCRATCH_U_AS_KEY[pos] = SCRATCH_U_AS_KEY[pos - 1]!;
+                SCRATCH_U_AS_IDX[pos] = SCRATCH_U_AS_IDX[pos - 1]!;
+                pos--;
+            }
+            SCRATCH_U_AS_KEY[pos] = prioSq;
+            SCRATCH_U_AS_IDX[pos] = i;
+        }
+    }
+    out[astCntOff] = aCnt;
+    let nearestAstUuid: string | undefined;
+    out[50] = 1.5;
+    for (let k = 0; k < aCnt; k++) {
+        const [aUuid, aMov, aAst] = p.asteroids[SCRATCH_U_AS_IDX[k]!]!;
+        if (k === 0) nearestAstUuid = aUuid;
+        const dx = wrappedDelta(posX, aMov.position.x);
+        const dy = wrappedDelta(posY, aMov.position.y);
+        const dvx = aMov.velocity.x - svx;
+        const dvy = aMov.velocity.y - svy;
+        const dist = Math.hypot(dx, dy);
+        const aArm = p.entities.get(aUuid)?.components.get(ArmorComponent);
+        const hp = aArm && aArm.max > 0 ? clamp(aArm.current / aArm.max, 0, 1) : 1;
+        const b = astDataOff + k * UNIFIED_AST_DIM;
+        out[b] = clamp((dx * cosT + dy * sinT) / 900, -1.5, 1.5);
+        out[b + 1] = clamp((dx * sinT - dy * cosT) / 900, -1.5, 1.5);
+        out[b + 2] = clamp((dvx * cosT + dvy * sinT) / 250, -1.5, 1.5);
+        out[b + 3] = clamp((dvx * sinT - dvy * cosT) / 250, -1.5, 1.5);
+        out[b + 4] = hp;
+        out[b + 5] = dist <= primRange * 0.95 ? 1 : 0;
+        out[b + 6] = aAst.isComet ? 1 : 0;
+        out[b + 7] = aAst.isSwarm ? 1 : 0;
+        if (k === 0) {
+            // v3 explicit ballistic lead unit bearing for nearest/priority asteroid (48..50)
+            const tLead = Math.min(1.4, dist / shotSpeed);
+            const ldx = dx + dvx * tLead;
+            const ldy = dy + dvy * tLead;
+            const lDist = Math.hypot(ldx, ldy);
+            const invL = lDist > 1 ? 1 / lDist : 0;
+            out[48] = (ldx * cosT + ldy * sinT) * invL;
+            out[49] = (ldx * sinT - ldy * cosT) * invL;
+            out[50] = clamp(dist / 1_200, 0, 1.5);
+        }
+    }
+
+    // 8. Top-6 Floating Ore (168..204)
+    let oCnt = 0;
+    for (let i = 0; i < p.ores.length; i++) {
+        const [oUuid, ore, oMov] = p.ores[i]!;
+        if (!p.entities.has(oUuid) || Math.floor(ore.tons) < 1) continue;
+        const dx = wrappedDelta(posX, oMov.position.x);
+        const dy = wrappedDelta(posY, oMov.position.y);
+        const dSq = dx * dx + dy * dy;
+        if (dSq > 1_200 * 1_200) continue;
+        const ready = ore.spawnedAt === undefined || (p.nowMs - ore.spawnedAt) >= CONQUEST_ORE_SCATTER_DELAY_MS;
+        const price = conquestCargoUnitPrice(ore.commodity);
+        const valW = price >= 8_000 ? 10 : price >= 4_000 ? 5 : price >= 1_800 ? 2 : 1;
+        const d = Math.sqrt(dSq);
+        const sc = (valW * (ready ? 1 : 0.45)) / (d + 90);
+        if (oCnt < UNIFIED_MAX_ORES || sc > SCRATCH_U_OR_KEY[UNIFIED_MAX_ORES - 1]!) {
+            let pos = oCnt < UNIFIED_MAX_ORES ? oCnt : UNIFIED_MAX_ORES - 1;
+            if (oCnt < UNIFIED_MAX_ORES) oCnt++;
+            while (pos > 0 && sc > SCRATCH_U_OR_KEY[pos - 1]!) {
+                SCRATCH_U_OR_KEY[pos] = SCRATCH_U_OR_KEY[pos - 1]!;
+                SCRATCH_U_OR_IDX[pos] = SCRATCH_U_OR_IDX[pos - 1]!;
+                SCRATCH_U_OR_VAL[pos] = SCRATCH_U_OR_VAL[pos - 1]!;
+                SCRATCH_U_OR_DIST[pos] = SCRATCH_U_OR_DIST[pos - 1]!;
+                pos--;
+            }
+            SCRATCH_U_OR_KEY[pos] = sc;
+            SCRATCH_U_OR_IDX[pos] = i;
+            SCRATCH_U_OR_VAL[pos] = (valW / 10) * (ready ? 1 : -0.5);
+            SCRATCH_U_OR_DIST[pos] = clamp(d / 1_200, 0, 1);
+        }
+    }
+    out[oreCntOff] = oCnt;
+    out[53] = 1.5;
+    for (let k = 0; k < oCnt; k++) {
+        const [, , oMov] = p.ores[SCRATCH_U_OR_IDX[k]!]!;
+        const dx = wrappedDelta(posX, oMov.position.x);
+        const dy = wrappedDelta(posY, oMov.position.y);
+        const dvx = oMov.velocity.x - svx;
+        const dvy = oMov.velocity.y - svy;
+        const b = oreDataOff + k * UNIFIED_ORE_DIM;
+        out[b] = clamp((dx * cosT + dy * sinT) / 650, -1.5, 1.5);
+        out[b + 1] = clamp((dx * sinT - dy * cosT) / 650, -1.5, 1.5);
+        out[b + 2] = clamp((dvx * cosT + dvy * sinT) / 250, -1.5, 1.5);
+        out[b + 3] = clamp((dvx * sinT - dvy * cosT) / 250, -1.5, 1.5);
+        out[b + 4] = SCRATCH_U_OR_VAL[k]!;
+        out[b + 5] = SCRATCH_U_OR_DIST[k]!;
+        if (k === 0) {
+            // v3 explicit unit bearing to best floating ore (51..53)
+            const od = Math.hypot(dx, dy);
+            const invO = od > 1 ? 1 / od : 0;
+            out[51] = (dx * cosT + dy * sinT) * invO;
+            out[52] = (dx * sinT - dy * cosT) * invO;
+            out[53] = clamp(od / 1_200, 0, 1.5);
+        }
+    }
+
+    if (!isV4) {
+        return {
+            obs: out,
+            bestMarketPlanet: bestMkt,
+            bestSafePlanet: bestSafe,
+            nearestHarvestPlanet: bestHarv,
+            nearestHostileUuid,
+            nearestAstUuid,
+            shipUuids: SCRATCH_U_SHIP_UUIDS,
+            shipCount: sCnt,
+        };
+    }
+
+    // 9. Full Planet Attention Set (up to 7 planets in ffa_mega, sorted by distance)
+    let plCnt = 0;
+    for (let i = 0; i < p.systemPlanets.length; i++) {
+        const pl = p.systemPlanets[i]!;
+        const dx = wrappedDelta(posX, pl.position.x);
+        const dy = wrappedDelta(posY, pl.position.y);
+        const dSq = dx * dx + dy * dy;
+        if (plCnt < UNIFIED_MAX_PLANETS || dSq < SCRATCH_U_PL_KEY[UNIFIED_MAX_PLANETS - 1]!) {
+            let pos = plCnt < UNIFIED_MAX_PLANETS ? plCnt : UNIFIED_MAX_PLANETS - 1;
+            if (plCnt < UNIFIED_MAX_PLANETS) plCnt++;
+            while (pos > 0 && dSq < SCRATCH_U_PL_KEY[pos - 1]!) {
+                SCRATCH_U_PL_KEY[pos] = SCRATCH_U_PL_KEY[pos - 1]!;
+                SCRATCH_U_PL_IDX[pos] = SCRATCH_U_PL_IDX[pos - 1]!;
+                pos--;
+            }
+            SCRATCH_U_PL_KEY[pos] = dSq;
+            SCRATCH_U_PL_IDX[pos] = i;
+        }
+    }
+    out[UNIFIED_PLANET_CNT_OFF] = plCnt;
+    for (let k = 0; k < plCnt; k++) {
+        const pl = p.systemPlanets[SCRATCH_U_PL_IDX[k]!]!;
+        const dx = wrappedDelta(posX, pl.position.x);
+        const dy = wrappedDelta(posY, pl.position.y);
+        const d = Math.hypot(dx, dy);
+        const invD = d > 1 ? 1 / d : 0;
+        const egoDx = dx * cosT + dy * sinT;
+        const egoDy = dx * sinT - dy * cosT;
+        const mult = pl.inhabited && p.marketMultiplierForPlanet ? p.marketMultiplierForPlanet(pl.id, topCommodity) : 1;
+        const danger = (p.planetDangerMap?.get(pl.id) ?? 0) / Math.max(1, p.selfProfile.combatRating);
+        const landR = pl.inhabited ? pl.radius + 75 : pl.radius + 140;
+        const b = UNIFIED_PLANET_DATA_OFF + k * UNIFIED_PLANET_DIM;
+        out[b] = clamp(egoDx / 2_500, -1.5, 1.5);
+        out[b + 1] = clamp(egoDy / 2_500, -1.5, 1.5);
+        out[b + 2] = egoDx * invD;
+        out[b + 3] = egoDy * invD;
+        out[b + 4] = clamp(d / 4_000, 0, 1.5);
+        out[b + 5] = d <= landR ? 1 : 0;
+        out[b + 6] = clamp(mult - 1, -0.5, 0.8);
+        out[b + 7] = clamp(danger, 0, 2) * 0.5;
+        out[b + 8] = pl.inhabited ? (pl.isStation ? 1.0 : 0.5) : -1.0;
+    }
+
+    // 10. 16-Sector 360° Ego-Centric Polar Radar Ring (48 floats, < 3 µs)
+    // Ch0: Danger (hostile threats + dying explosions + corona + perimeter)
+    // Ch1: Incoming hostile projectile urgency density
+    // Ch2: Opportunity (asteroids/comets + floating ore + weak/disabled prey)
+    const selfRat = Math.max(1, p.selfProfile.combatRating);
+    for (let i = 0; i < p.hostileShips.length; i++) {
+        const hs = p.hostileShips[i]!;
+        if (hs.uuid === p.botUuid) continue;
+        const dx = wrappedDelta(posX, hs.x);
+        const dy = wrappedDelta(posY, hs.y);
+        const dSq = dx * dx + dy * dy;
+        if (dSq > 1_600 * 1_600) continue;
+        const d = Math.sqrt(dSq);
+        const egoDx = dx * cosT + dy * sinT;
+        const egoDy = dx * sinT - dy * cosT;
+        const sec = egoAngleToRadarSector(egoDx, egoDy);
+        const rOff = UNIFIED_RADAR_OFF + sec * UNIFIED_RADAR_CH;
+        const prox = clamp(1 - d / 1_600, 0, 1);
+        const ratio = hs.combatRating / selfRat;
+        if (!hs.isDisabled && ratio >= 0.7) {
+            const thrVal = clamp(prox * Math.min(2.0, ratio), 0, 1.5);
+            if (thrVal > out[rOff]!) out[rOff] = thrVal;
+        }
+        const isInv = (Boolean(hs.spawnProtected) && p.selfProfile.tier >= 2)
+            || (Boolean(hs.safeOrbit) && (Boolean(hs.spawnProtected) || (hs.tier ?? 0) === 0));
+        if (!isInv && (hs.isDisabled || ratio < 0.85 || hs.hpRatio < 0.45)) {
+            const oppVal = prox * (hs.isDisabled ? 1.2 : 0.8);
+            out[rOff + 2] = Math.min(1.5, out[rOff + 2]! + oppVal);
+        }
+    }
+    if (p.dyingHazards) {
+        for (let i = 0; i < p.dyingHazards.length; i++) {
+            const haz = p.dyingHazards[i]!;
+            const dx = wrappedDelta(posX, haz.x);
+            const dy = wrappedDelta(posY, haz.y);
+            const d = Math.hypot(dx, dy);
+            const rad = Math.max(240, haz.avoidRadius * 1.4);
+            if (d > rad) continue;
+            const sec = egoAngleToRadarSector(dx * cosT + dy * sinT, dx * sinT - dy * cosT);
+            const rOff = UNIFIED_RADAR_OFF + sec * UNIFIED_RADAR_CH;
+            const blastVal = clamp((1 - d / rad) * 1.5, 0, 1.5);
+            if (blastVal > out[rOff]!) out[rOff] = blastVal;
+        }
+    }
+    if (out[26]! > 0.05) {
+        const starSec = egoAngleToRadarSector(out[24]!, out[25]!);
+        const rOff = UNIFIED_RADAR_OFF + starSec * UNIFIED_RADAR_CH;
+        if (out[26]! > out[rOff]!) out[rOff] = out[26]!;
+    }
+    if (out[27]! > 0.05) {
+        const outSec = egoAngleToRadarSector(-out[24]!, -out[25]!);
+        const rOff = UNIFIED_RADAR_OFF + outSec * UNIFIED_RADAR_CH;
+        if (out[27]! > out[rOff]!) out[rOff] = out[27]!;
+    }
+    for (let k = 0; k < pCnt; k++) {
+        const b = UNIFIED_PROJ_DATA_OFF + k * UNIFIED_PROJ_DIM;
+        const sec = egoAngleToRadarSector(out[b]!, out[b + 1]!);
+        const rOff = UNIFIED_RADAR_OFF + sec * UNIFIED_RADAR_CH;
+        out[rOff + 1] = Math.min(1.5, out[rOff + 1]! + out[b + 4]! * 0.65);
+    }
+    for (let k = 0; k < aCnt; k++) {
+        const b = UNIFIED_AST_DATA_OFF + k * UNIFIED_AST_DIM;
+        const sec = egoAngleToRadarSector(out[b]!, out[b + 1]!);
+        const rOff = UNIFIED_RADAR_OFF + sec * UNIFIED_RADAR_CH;
+        const bonus = out[b + 6]! > 0.5 ? 0.9 : 0.35;
+        out[rOff + 2] = Math.min(1.5, out[rOff + 2]! + bonus);
+    }
+    for (let k = 0; k < oCnt; k++) {
+        const b = UNIFIED_ORE_DATA_OFF + k * UNIFIED_ORE_DIM;
+        const sec = egoAngleToRadarSector(out[b]!, out[b + 1]!);
+        const rOff = UNIFIED_RADAR_OFF + sec * UNIFIED_RADAR_CH;
+        out[rOff + 2] = Math.min(1.5, out[rOff + 2]! + 0.45);
+    }
+
+    return {
+        obs: out,
+        bestMarketPlanet: bestMkt,
+        bestSafePlanet: bestSafe,
+        nearestHarvestPlanet: bestHarv,
+        nearestHostileUuid,
+        nearestAstUuid,
+        shipUuids: SCRATCH_U_SHIP_UUIDS,
+        shipCount: sCnt,
+    };
+}
+
+// ── Apply Unified Flight Controls Directly to Real ECS Ship ─────────────────
+
+export function applyUnifiedFlightActionToShip(
+    movement: MovementState,
+    physics: MovementPhysics | undefined,
+    weapons: WeaponsState | undefined,
+    gameData: GameDataInterface,
+    actions: Float32Array,
+    targetUuid?: string,
+): { wantLandOrHarvest: boolean } {
+    const turn = clamp(actions[0]!, -1, 1);
+    const thrust = actions[1]! >= 0.5 ? 1 : 0;
+    const brake = actions[2]! >= 0.5 && thrust === 0;
+    const firePri = actions[3]! >= 0.5;
+    const fireSec = actions[4]! >= 0.5;
+    const wantLandOrHarvest = actions[5]! >= 0.5;
+
+    if (brake) {
+        movement.turnTo = null;
+        movement.turnBack = true;
+        const speedSq = movement.velocity.x * movement.velocity.x + movement.velocity.y * movement.velocity.y;
+        if (speedSq > 16) {
+            const speed = Math.sqrt(speedSq);
+            const noseX = Math.sin(movement.rotation.angle);
+            const noseY = -Math.cos(movement.rotation.angle);
+            const dotRetro = -(noseX * movement.velocity.x + noseY * movement.velocity.y) / speed;
+            movement.accelerating = dotRetro > 0.65 ? 1 : 0;
+        } else {
+            movement.accelerating = 0;
+        }
+    } else {
+        movement.turnBack = false;
+        movement.turnTo = null;
+        movement.turning = Math.abs(turn) < 0.03 ? 0 : turn;
+        movement.accelerating = thrust;
+    }
+    if (physics && physics.turnRate <= 0) {
+        movement.turning = 0;
+    }
+
+    if (weapons) {
+        for (const [wId, wState] of weapons) {
+            if (wState.count <= 0) {
+                if (wState.firing) wState.firing = false;
+                continue;
+            }
+            const wData = gameData.data.Weapon.getCached(wId);
+            if (!wData) continue;
+            if (wState.target !== targetUuid) {
+                wState.target = targetUuid;
+            }
+            if (wData.type === 'BayWeaponData') {
+                wState.firing = Boolean(targetUuid);
+                continue;
+            }
+            const guidance = 'guidance' in wData ? wData.guidance : undefined;
+            if (guidance === 'pointDefense' || guidance === 'pointDefenseBeam') {
+                wState.firing = true;
+                continue;
+            }
+            const tier = classifyWeaponOrdnanceTier(wData);
+            const isSec = tier === 'light-secondary' || tier === 'heavy-secondary';
+            wState.firing = isSec ? fireSec : firePri;
+        }
+    }
+
+    return { wantLandOrHarvest };
+}
+
+// Re-export ProjectileComponent type helper to keep import clean if needed
+export type UnifiedProjectileRow = readonly [string, MovementState, { source?: string; sourceGovt?: number }];
+export { ProjectileComponent };

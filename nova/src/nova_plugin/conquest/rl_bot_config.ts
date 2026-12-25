@@ -21,6 +21,11 @@ import {
     MacroPolicyRuntime,
 } from './macro_policy_mlp';
 import { hasTrainedMinerWeights } from './miner_mlp';
+import {
+    getUnifiedFfaWeights,
+    hasTrainedUnifiedFfaWeights,
+    UnifiedFfaRuntime,
+} from './unified_ffa_brain';
 
 export type FfaMegaRlMode = 'auto' | 'always' | 'off';
 export type BotAiBackend = 'rl' | 'heuristic';
@@ -28,11 +33,11 @@ export type BotAiModel = ConquestBotAiModel;
 
 /**
  * Default share of `ffa_mega` roster bots controlled by RL in `'auto'` mode when using
- * fractional hash rollout (`~2/3` = `1/3` v4-GRU + `1/3` v3 ResNet, `1/3` heuristic).
+ * fractional hash rollout (`3/4` = unified + v4 + v3, `1/4` heuristic).
  * For canonical `ffa-0..ffa-15` IDs with default settings, `defaultFfaMegaBotAiModel`
- * assigns an exact **6 v4 / 5 v3 / 5 heuristic** split (balanced across factions).
+ * assigns an exact **5 unified / 4 v4 / 3 v3 / 4 heuristic** split (~31% unified RL-UNI).
  */
-export const DEFAULT_FFA_MEGA_RL_FRACTION = 2 / 3;
+export const DEFAULT_FFA_MEGA_RL_FRACTION = 0.75;
 
 function readEnvRlMode(): FfaMegaRlMode {
     const raw = typeof process !== 'undefined' ? process.env?.NOVA_FFA_MEGA_RL_MODE : undefined;
@@ -64,6 +69,8 @@ let globalFfaMegaRlFractionIsCustom: boolean = initFraction.isCustom;
  */
 const botIdBackendOverrides = new Map<string, BotAiBackend>();
 const botIdModelOverrides = new Map<string, BotAiModel>();
+const botIdDogfightWeightsOverrides = new Map<string, DogfightMlpRuntime>();
+const botIdUnifiedBrainOverrides = new Map<string, UnifiedFfaRuntime>();
 
 export function setFfaMegaRlMode(mode: FfaMegaRlMode): void {
     globalFfaMegaRlMode = mode;
@@ -108,9 +115,27 @@ export function setBotIdAiModelOverride(botId: string, model: BotAiModel | undef
     }
 }
 
+export function setBotIdDogfightWeightsOverride(botId: string, weights: DogfightMlpRuntime | undefined): void {
+    if (weights === undefined) {
+        botIdDogfightWeightsOverrides.delete(botId);
+    } else {
+        botIdDogfightWeightsOverrides.set(botId, weights);
+    }
+}
+
+export function setBotIdUnifiedBrainOverride(botId: string, weights: UnifiedFfaRuntime | undefined): void {
+    if (weights === undefined) {
+        botIdUnifiedBrainOverrides.delete(botId);
+    } else {
+        botIdUnifiedBrainOverrides.set(botId, weights);
+    }
+}
+
 export function clearBotIdAiBackendOverrides(): void {
     botIdBackendOverrides.clear();
     botIdModelOverrides.clear();
+    botIdDogfightWeightsOverrides.clear();
+    botIdUnifiedBrainOverrides.clear();
 }
 
 export function resolveBotAiModel(
@@ -147,7 +172,7 @@ export function resolveBotAiModel(
     if (globalFfaMegaRlFraction >= 1) {
         return 'v4';
     }
-    // Exact balanced 3-way split (6 v4 / 5 v3 / 5 heuristic) for canonical ffa-0..15 IDs
+    // Exact balanced 4-way split (5 unified / 4 v4 / 3 v3 / 4 heuristic) for canonical ffa-0..15 IDs
     // when no custom NOVA_FFA_MEGA_RL_FRACTION override is active.
     if (!globalFfaMegaRlFractionIsCustom && botId !== undefined && /^ffa-\d+$/.test(botId)) {
         return defaultFfaMegaBotAiModel(botId);
@@ -157,8 +182,11 @@ export function resolveBotAiModel(
         if (bucket >= globalFfaMegaRlFraction) {
             return 'heuristic';
         }
-        // Split active RL share evenly between v4-GRU and v3 ResNet
-        return bucket < globalFfaMegaRlFraction * 0.5 ? 'v4' : 'v3';
+        // Split active RL share across unified (5/12), v4 (4/12), and v3 (3/12)
+        const rel = bucket / globalFfaMegaRlFraction;
+        if (rel < 5 / 12) return 'unified';
+        if (rel < 9 / 12) return 'v4';
+        return 'v3';
     }
     return 'heuristic';
 }
@@ -178,6 +206,12 @@ export function getDogfightWeightsForBot(
     botId: string | undefined,
     realmOrRuleset: ConquestRuleset | string | undefined,
 ): DogfightMlpRuntime | undefined {
+    if (botId !== undefined) {
+        const override = botIdDogfightWeightsOverrides.get(botId);
+        if (override !== undefined) {
+            return override;
+        }
+    }
     const model = resolveBotAiModel(entity, botId, realmOrRuleset);
     if (model === 'v3') {
         return getDogfightV3Weights() ?? getDogfightWeights();
@@ -232,4 +266,33 @@ export function shouldUseRlMacro(
     if (model === 'v3') return hasTrainedMacroV3Weights() || hasTrainedMacroPolicyWeights();
     if (model === 'v4') return hasTrainedMacroPolicyWeights();
     return false;
+}
+
+export function getUnifiedBrainWeightsForBot(
+    entity: Entity | undefined,
+    botId: string | undefined,
+    realmOrRuleset: ConquestRuleset | string | undefined,
+): UnifiedFfaRuntime | undefined {
+    if (realmOrRuleset !== 'ffa_mega') return undefined;
+    if (botId !== undefined) {
+        const override = botIdUnifiedBrainOverrides.get(botId);
+        if (override !== undefined) return override;
+    }
+    const active = getUnifiedFfaWeights();
+    if (active && active.trained && resolveBotAiModel(entity, botId, realmOrRuleset) === 'unified') {
+        return active;
+    }
+    return undefined;
+}
+
+export function shouldUseUnifiedBrain(
+    entity: Entity | undefined,
+    botId: string | undefined,
+    realmOrRuleset: ConquestRuleset | string | undefined,
+): boolean {
+    if (realmOrRuleset !== 'ffa_mega') return false;
+    if (botId !== undefined && botIdUnifiedBrainOverrides.has(botId)) {
+        return true;
+    }
+    return hasTrainedUnifiedFfaWeights() && resolveBotAiModel(entity, botId, realmOrRuleset) === 'unified';
 }

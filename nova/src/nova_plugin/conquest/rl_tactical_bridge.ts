@@ -72,13 +72,27 @@ import {
 import {
     ConquestAsteroidsRows,
     ConquestOresRows,
+    ConquestProjectilesRows,
     ConquestSystemPlanet,
     ConquestTelemetryHook,
     upgradeCostForTier,
     wrappedDelta,
     wrappedDistSq,
 } from './runtime';
-import { BotTacticalCache, tacticalShipScratch } from './tactical_assess';
+import { BotTacticalCache, dyingShipHazardsScratch, tacticalShipScratch } from './tactical_assess';
+import {
+    applyUnifiedFlightActionToShip,
+    chooseUnifiedDockPurchase,
+    evalUnifiedFlightPolicy,
+    getOrCreateUnifiedBotCache,
+    getUnifiedBrainHook,
+    packUnifiedFfaObservation,
+    SCRATCH_U_INTENT_LOGITS,
+    SCRATCH_U_RAW_LOGITS,
+    scratchSelectedShipIdx,
+    UnifiedFfaRuntime,
+    UNIFIED_GRU_H,
+} from './unified_ffa_brain';
 
 const MACRO_EVAL_INTERVAL_MS = 500; // 2 Hz staggered
 const MINER_EVAL_INTERVAL_MS = 50;  // 20 Hz staggered
@@ -229,6 +243,282 @@ export function buyBotUpgradesWithNeuralShopper(params: {
     }
 
     return { hullUpgraded, outfitsBought };
+}
+
+export function buyBotUpgradesWithUnifiedShopper(params: {
+    botState: ConquestBotState;
+    tiers: readonly string[];
+    gameData: GameDataInterface;
+    systemId: string;
+    botId: string;
+    selfShipData: ShipData | undefined;
+    selfProfile: ShipCombatProfile;
+    cargoCap: number;
+    maxPurchases?: number;
+    matchTimeRemainingNorm?: number;
+    creditsPerMinNorm?: number;
+    weights: UnifiedFfaRuntime;
+    telemetry?: ConquestTelemetryHook;
+}): { hullUpgraded: boolean; outfitsBought: number } {
+    const {
+        botState,
+        tiers,
+        gameData,
+        systemId,
+        botId,
+        selfProfile,
+        cargoCap,
+        maxPurchases = 4,
+        matchTimeRemainingNorm,
+        creditsPerMinNorm,
+        weights,
+        telemetry,
+    } = params;
+    const cache = getOrCreateUnifiedBotCache(botId);
+    let hullUpgraded = false;
+    let outfitsBought = 0;
+
+    for (let iter = 0; iter < maxPurchases; iter++) {
+        const canUpgradeHull = botState.tier + 1 < tiers.length;
+        const nextHullCost = canUpgradeHull ? upgradeCostForTier(botState.tier) : Infinity;
+        const nextShip = canUpgradeHull
+            ? resolveBotShipData(gameData, botState.factionGovt, botState.tier + 1, botState.archetype)
+            : undefined;
+        const curShip = resolveBotShipData(gameData, botState.factionGovt, botState.tier, botState.archetype);
+        const curProfile = evaluateShipCombatProfile({
+            shipId: curShip?.id,
+            botTier: botState.tier,
+            shipData: curShip,
+            ownedOutfits: botState.ownedOutfits,
+            gameData,
+        });
+        const availableOutfits = discoverShopOutfits(gameData, botState.ownedOutfits);
+        const ctx: ShopCandidateContext = {
+            tier: botState.tier,
+            credits: botState.gatheredCredits,
+            nextHullCost,
+            curMaxHp: Math.max(50, curProfile.maxHp || selfProfile.maxHp),
+            curDps: Math.max(10, curProfile.estimatedDps || selfProfile.estimatedDps),
+            curSpeed: Math.max(100, curProfile.speed || selfProfile.speed),
+            curTurnRate: curShip?.physics.turnRate ?? 2.6,
+            curCargoCap: Math.max(12, curShip?.cargoCapacity ?? cargoCap),
+            matchTimeRemainingNorm,
+            creditsPerMinNorm,
+        };
+
+        const choice = chooseUnifiedDockPurchase({
+            ctx,
+            canUpgradeHull,
+            nextShip,
+            availableOutfits,
+            gameData,
+            gruHidden: cache.gruHidden,
+            weights,
+            botId,
+        });
+
+        if (choice.kind === 'save') {
+            break;
+        }
+        if (choice.kind === 'hull' && canUpgradeHull && botState.gatheredCredits >= nextHullCost) {
+            const fromTier = botState.tier;
+            botState.gatheredCredits -= nextHullCost;
+            botState.tier += 1;
+            hullUpgraded = true;
+            telemetry?.onHullUpgraded?.(
+                systemId,
+                botId,
+                fromTier,
+                botState.tier,
+                nextShip?.id ?? tiers[botState.tier] ?? 'nova:128',
+            );
+            continue;
+        }
+        if (choice.kind === 'outfit') {
+            const price = Math.max(1_000, choice.outfit.price || 25_000);
+            if (botState.gatheredCredits >= price) {
+                botState.gatheredCredits -= price;
+                const nextOwned = { ...(botState.ownedOutfits ?? {}) };
+                nextOwned[choice.outfit.id] = (nextOwned[choice.outfit.id] ?? 0) + 1;
+                botState.ownedOutfits = nextOwned;
+                outfitsBought++;
+                telemetry?.onOutfitPurchased?.(systemId, botId, choice.outfit.id, price);
+                continue;
+            }
+        }
+        break;
+    }
+
+    return { hullUpgraded, outfitsBought };
+}
+
+const SCRATCH_U_GRU_BEFORE = new Float32Array(UNIFIED_GRU_H);
+
+export function stepUnifiedBrainControl(params: {
+    botEntity: Entity;
+    botUuid: string;
+    botKey: string;
+    botState: ConquestBotState;
+    brain: ConquestBotBrain;
+    movement: MovementState;
+    physics: MovementPhysics | undefined;
+    weapons: WeaponsState | undefined;
+    selfOutfits: OutfitsState | undefined;
+    selfProfile: ShipCombatProfile;
+    selfShield: { current: number; max: number } | undefined;
+    selfArmor: { current: number; max: number } | undefined;
+    targetComp: { target?: string };
+    tactical: BotTacticalCache;
+    projectiles: ConquestProjectilesRows;
+    asteroids: ConquestAsteroidsRows;
+    ores: ConquestOresRows;
+    systemPlanets: readonly ConquestSystemPlanet[];
+    cargoCap: number;
+    carriedTons: number;
+    estimatedCargoCredits: number;
+    nextHullCost: number;
+    minOutfitCost: number;
+    ffaRankNorm: number;
+    nowMs: number;
+    marketMultiplierForPlanet?: (planetId: string, commodity: string) => number;
+    entities: EntityMap;
+    gameData: GameDataInterface;
+    weights: UnifiedFfaRuntime;
+    ensureShipSummaries: () => void;
+}): {
+    wantLandOrHarvest: boolean;
+    bestMarketPlanet: ConquestSystemPlanet | undefined;
+    bestSafePlanet: ConquestSystemPlanet | undefined;
+    nearestHarvestPlanet: ConquestSystemPlanet | undefined;
+} {
+    const cache = getOrCreateUnifiedBotCache(params.botKey);
+    const stagger = (fnv1a32(params.botUuid) % 3) * 16;
+    const due = cache.lastEvalMs === -Infinity
+        || params.nowMs < cache.lastEvalMs
+        || (params.nowMs - cache.lastEvalMs) >= MINER_EVAL_INTERVAL_MS;
+
+    let bestMarketPlanet: ConquestSystemPlanet | undefined;
+    let bestSafePlanet: ConquestSystemPlanet | undefined;
+    let nearestHarvestPlanet: ConquestSystemPlanet | undefined;
+
+    if (due) {
+        params.ensureShipSummaries();
+        const shR = params.selfShield && params.selfShield.max > 0
+            ? params.selfShield.current / params.selfShield.max
+            : 1;
+        const arR = params.selfArmor && params.selfArmor.max > 0
+            ? params.selfArmor.current / params.selfArmor.max
+            : 1;
+
+        const packed = packUnifiedFfaObservation({
+            botEntity: params.botEntity,
+            botUuid: params.botUuid,
+            botState: params.botState,
+            brain: params.brain,
+            movement: params.movement,
+            physics: params.physics,
+            weapons: params.weapons,
+            outfits: params.selfOutfits,
+            selfProfile: params.selfProfile,
+            selfShieldRatio: shR,
+            selfArmorRatio: arR,
+            cargoCap: params.cargoCap,
+            carriedTons: params.carriedTons,
+            estimatedCargoCredits: params.estimatedCargoCredits,
+            nextHullCost: params.nextHullCost,
+            minOutfitCost: params.minOutfitCost,
+            nowMs: params.nowMs,
+            ffaRankNorm: params.ffaRankNorm,
+            hostileShips: tacticalShipScratch,
+            projectiles: params.projectiles,
+            asteroids: params.asteroids,
+            ores: params.ores,
+            systemPlanets: params.systemPlanets,
+            planetDangerMap: params.tactical.planetDangerMap,
+            marketMultiplierForPlanet: params.marketMultiplierForPlanet,
+            dyingHazards: dyingShipHazardsScratch,
+            currentTargetUuid: params.targetComp.target,
+            obsDim: params.weights.obsDim,
+            entities: params.entities,
+            gameData: params.gameData,
+            out: cache.lastObs,
+        });
+        cache.hasObs = true;
+        bestMarketPlanet = packed.bestMarketPlanet;
+        bestSafePlanet = packed.bestSafePlanet;
+        nearestHarvestPlanet = packed.nearestHarvestPlanet;
+
+        const hook = getUnifiedBrainHook();
+        if (hook?.onFlightDecision) {
+            SCRATCH_U_GRU_BEFORE.set(cache.gruHidden);
+        }
+        const reselectIntent = cache.lastIntentMs === -Infinity
+            || params.nowMs < cache.lastIntentMs
+            || (params.nowMs - cache.lastIntentMs) >= MACRO_EVAL_INTERVAL_MS;
+        const chosenIntent = evalUnifiedFlightPolicy(
+            cache.lastObs,
+            cache.actions,
+            params.weights,
+            cache.gruHidden,
+            {
+                currentIntent: cache.intent,
+                reselect: reselectIntent,
+                selectIntent: hook?.onSelectIntent
+                    ? (logits) => hook.onSelectIntent!(params.botKey, logits)
+                    : undefined,
+            },
+        );
+        if (chosenIntent >= 0) {
+            cache.intent = chosenIntent;
+            if (reselectIntent) {
+                cache.lastIntentMs = params.nowMs;
+            }
+        }
+        if (hook?.onFlightDecision) {
+            hook.onFlightDecision(
+                params.botKey,
+                cache.lastObs,
+                SCRATCH_U_GRU_BEFORE,
+                SCRATCH_U_RAW_LOGITS,
+                cache.actions,
+                cache.intent,
+                reselectIntent,
+                SCRATCH_U_INTENT_LOGITS,
+            );
+        }
+
+        // Learned 4-ship target selection via Ship Attention Head 1 (falls back to nearest non-invulnerable / asteroid)
+        const learnedTargetUuid = scratchSelectedShipIdx >= 0 && scratchSelectedShipIdx < packed.shipCount
+            ? packed.shipUuids[scratchSelectedShipIdx]
+            : undefined;
+        if (learnedTargetUuid) {
+            params.targetComp.target = learnedTargetUuid;
+        } else if (packed.nearestHostileUuid) {
+            params.targetComp.target = packed.nearestHostileUuid;
+        } else if (packed.nearestAstUuid) {
+            params.targetComp.target = packed.nearestAstUuid;
+        } else if (params.targetComp.target !== undefined) {
+            params.targetComp.target = undefined;
+        }
+
+        cache.lastEvalMs = cache.lastEvalMs === -Infinity ? params.nowMs - stagger : params.nowMs;
+    }
+
+    const { wantLandOrHarvest } = applyUnifiedFlightActionToShip(
+        params.movement,
+        params.physics,
+        params.weapons,
+        params.gameData,
+        cache.actions,
+        params.targetComp.target,
+    );
+
+    return {
+        wantLandOrHarvest,
+        bestMarketPlanet,
+        bestSafePlanet,
+        nearestHarvestPlanet,
+    };
 }
 
 export interface RlMacroStepParams {

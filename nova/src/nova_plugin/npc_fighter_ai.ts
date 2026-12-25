@@ -71,6 +71,7 @@ import {
 import {
     getDogfightWeightsForBot,
     shouldUseRlDogfighter,
+    shouldUseUnifiedBrain,
 } from "./conquest/rl_bot_config";
 import { fnv1a32 } from "../common/hash";
 import { RealmModeResource } from "./realm";
@@ -538,6 +539,9 @@ export const FollowAI = new System({
         const isFfa = realmMode === 'ffa' || realmMode === 'ffa_mega';
         if (platform === "node" && multiplayer.owner !== "server"
             || platform === "browser" && multiplayer.owner === "server") {
+            return;
+        }
+        if (conquestBot && shouldUseUnifiedBrain(selfEntity, conquestBot.botId, realmMode)) {
             return;
         }
         if (conquestBot && conquestBot.mode !== 'attack') {
@@ -1613,6 +1617,9 @@ export const ShootAllWeaponsAI = new System({
         const isFfa = realmMode === 'ffa' || realmMode === 'ffa_mega';
         if (platform === "node" && multiplayer.owner !== "server"
             || platform === "browser" && multiplayer.owner === "server") {
+            return;
+        }
+        if (conquestBot && shouldUseUnifiedBrain(selfEntity, conquestBot.botId, realmMode)) {
             return;
         }
         if (conquestBot && (conquestBot.mode === 'gather' || conquestBot.mode === 'harvest')) {

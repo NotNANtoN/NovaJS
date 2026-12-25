@@ -1,0 +1,1189 @@
+/**
+ * Real NovaJS ECS Full 16-Bot Retail `ffa_mega` Worker for the Unified Zero-STE
+ * Pure-BitNet Brain (`unified_ffa_w1a1_v1`).
+ *
+ * Supports 3 modes over fast newline-JSON request / binary-file + JSON-summary response:
+ *   1. `record_demos`: Runs full 16-bot real-retail `ffa_mega` matches with our Live 3-Brain
+ *      Champion Stack (C5 Dogfighter + Miner v7 + Macro v8, plus optional R=224 v1 mix) and
+ *      records exact sequential (ep-ordered!) Flight(205->6), Dock(12->1), and Shop(C*18->idx)
+ *      demonstrations for Phase 0 zero-STE Pure-BitNet distillation.
+ *   2. `rollout`: Runs a full 16-bot real-retail `ffa_mega` match with `unifiedCount` bots
+ *      controlled by our Unified Pure-BitNet (with stochastic exploration via `setUnifiedBrainHook`)
+ *      against Champion Stack / Heuristic / Self-Play opponents, writing compact binary
+ *      Float32 trajectories (Flight + Dock + Shop) with exact direct net-worth + combat rewards!
+ *   3. `eval`: Runs a deterministic head-to-head full-game `ffa_mega` tournament (e.g. 4 Unified
+ *      vs 4 Live 3-Brain Champion Stack vs 4 STE vs 4 Heuristic) and returns exact per-group metrics.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { UUID } from 'nova_ecs/arg_types';
+import { Optional } from 'nova_ecs/optional';
+import { MovementPhysicsComponent, MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import { System } from 'nova_ecs/system';
+import { MockGameData } from 'novadatainterface/MockGameData';
+import { conquestCargoUnitPrice } from '../../nova/src/nova_plugin/conquest_cargo';
+import { ConquestBotComponent } from '../../nova/src/nova_plugin/conquest_config';
+import {
+    buildConquestSimGameData,
+    createHeadlessConquestSim,
+} from '../../nova/src/nova_plugin/conquest_sim_harness';
+import { DeathEvent, LastAttackerComponent } from '../../nova/src/nova_plugin/death_plugin';
+import { ArmorComponent, ShieldComponent } from '../../nova/src/nova_plugin/health_plugin';
+import { MEGA_SAFE_RADIUS, MEGA_STAR_CORONA_RADIUS } from '../../nova/src/nova_plugin/mega_system_layout';
+import { classifyWeaponOrdnanceTier } from '../../nova/src/nova_plugin/npc_fighter_ai';
+import { HarvestBeamStateComponent } from '../../nova/src/nova_plugin/planetary_harvest_plugin';
+import { LandingStateComponent } from '../../nova/src/nova_plugin/planet_plugin';
+import { ShipComponent } from '../../nova/src/nova_plugin/ship_plugin';
+import { WeaponsStateComponent } from '../../nova/src/nova_plugin/weapons_state';
+import {
+    DogfightMlpRuntime,
+    DogfightMlpWeightsJson,
+    loadDogfightWeights,
+    setDogfightWeights,
+} from '../../nova/src/nova_plugin/conquest/dogfight_mlp';
+import {
+    DOCK_WAIT_OBS_DIM,
+    loadMacroPolicyWeights,
+    MacroPolicyWeightsJson,
+    setMacroPolicyWeights,
+    setMacroTrainingHook,
+    SHOPPER_FEAT_DIM,
+} from '../../nova/src/nova_plugin/conquest/macro_policy_mlp';
+import {
+    loadMinerWeights,
+    MinerMlpWeightsJson,
+    setMinerWeights,
+} from '../../nova/src/nova_plugin/conquest/miner_mlp';
+import {
+    clearBotIdAiBackendOverrides,
+    setBotIdAiBackendOverride,
+    setBotIdAiModelOverride,
+    setBotIdDogfightWeightsOverride,
+    setBotIdUnifiedBrainOverride,
+    setFfaMegaRlMode,
+} from '../../nova/src/nova_plugin/conquest/rl_bot_config';
+import { upgradeCostForTier } from '../../nova/src/nova_plugin/conquest/runtime';
+import {
+    clearAllUnifiedBotCaches,
+    loadUnifiedFfaWeights,
+    setUnifiedBrainHook,
+    setUnifiedFfaWeights,
+    setUnifiedTeacherRecorder,
+    UNIFIED_FLIGHT_ACT_DIM,
+    UNIFIED_GRU_H,
+    UNIFIED_OBS_DIM,
+    UnifiedFfaWeightsJson,
+} from '../../nova/src/nova_plugin/conquest/unified_ffa_brain';
+import { loadRetailGameDataSync } from './retail_game_data';
+
+const MAGIC = 0x55464641; // 'UFFA'
+const FORMAT_VER = 1;
+const MAX_SHOP_CANDS = 16;
+
+// Binary record strides (in Float32 elements)
+const FLIGHT_STRIDE = UNIFIED_OBS_DIM + UNIFIED_GRU_H + UNIFIED_FLIGHT_ACT_DIM + UNIFIED_FLIGHT_ACT_DIM + 6; // 255
+const DOCK_STRIDE = UNIFIED_GRU_H + DOCK_WAIT_OBS_DIM + 6; // 50
+const SHOP_STRIDE = UNIFIED_GRU_H + MAX_SHOP_CANDS * SHOPPER_FEAT_DIM + 8; // 328
+
+const REPO_ROOT = process.cwd();
+const DOGFIGHT_WEIGHTS_PATH = path.join(REPO_ROOT, 'nova/src/nova_plugin/conquest/dogfight_mlp_weights.json');
+const MINER_WEIGHTS_PATH = path.join(REPO_ROOT, 'nova/src/nova_plugin/conquest/miner_mlp_weights.json');
+const MACRO_WEIGHTS_PATH = path.join(REPO_ROOT, 'nova/src/nova_plugin/conquest/macro_policy_mlp_weights.json');
+const R224_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/w1a1_pure_wide224_v1/dogfight_mlp_weights.json');
+const STE_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/bitnet_w1a1_r256_v1/dogfight_mlp_weights.json');
+
+function mulberry32(seed: number): () => number {
+    let s = seed >>> 0;
+    return () => {
+        s = (s + 0x6D2B79F5) >>> 0;
+        let t = Math.imul(s ^ (s >>> 15), 1 | s);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+    return v < lo ? lo : v > hi ? hi : v;
+}
+
+function wrapAngle(rad: number): number {
+    let a = rad % (2 * Math.PI);
+    if (a > Math.PI) a -= 2 * Math.PI;
+    if (a < -Math.PI) a += 2 * Math.PI;
+    return a;
+}
+
+function randn(rng: () => number): number {
+    const u1 = Math.max(1e-7, rng());
+    const u2 = rng();
+    return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+}
+
+function hullCumulativeCost(tier: number): number {
+    let total = 0;
+    for (let t = 0; t < tier; t++) total += upgradeCostForTier(t);
+    return total;
+}
+
+function worthLog(worth: number): number {
+    return Math.log1p(Math.max(0, worth) / 25_000);
+}
+
+function loadOptionalDogfight(filePath: string): DogfightMlpRuntime | undefined {
+    try {
+        if (!fs.existsSync(filePath)) return undefined;
+        const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as DogfightMlpWeightsJson;
+        return loadDogfightWeights(raw);
+    } catch {
+        return undefined;
+    }
+}
+
+function reloadBaselineBrains(): {
+    r224?: DogfightMlpRuntime;
+    ste?: DogfightMlpRuntime;
+} {
+    try {
+        if (fs.existsSync(DOGFIGHT_WEIGHTS_PATH)) {
+            const raw = JSON.parse(fs.readFileSync(DOGFIGHT_WEIGHTS_PATH, 'utf8')) as DogfightMlpWeightsJson;
+            const loaded = loadDogfightWeights(raw);
+            if (loaded) setDogfightWeights(loaded);
+        }
+    } catch { /* ignore */ }
+    try {
+        if (fs.existsSync(MINER_WEIGHTS_PATH)) {
+            const raw = JSON.parse(fs.readFileSync(MINER_WEIGHTS_PATH, 'utf8')) as MinerMlpWeightsJson;
+            const loaded = loadMinerWeights(raw);
+            if (loaded) setMinerWeights(loaded);
+        }
+    } catch { /* ignore */ }
+    try {
+        if (fs.existsSync(MACRO_WEIGHTS_PATH)) {
+            const raw = JSON.parse(fs.readFileSync(MACRO_WEIGHTS_PATH, 'utf8')) as MacroPolicyWeightsJson;
+            const loaded = loadMacroPolicyWeights(raw);
+            if (loaded) setMacroPolicyWeights(loaded);
+        }
+    } catch { /* ignore */ }
+    return {
+        r224: loadOptionalDogfight(R224_WEIGHTS_PATH),
+        ste: loadOptionalDogfight(STE_WEIGHTS_PATH),
+    };
+}
+
+interface FlightRec {
+    obs: Float32Array;
+    gruBefore: Float32Array;
+    rawLogits: Float32Array;
+    sampledAct: Float32Array;
+    rew: number;
+    dtSec: number;
+    done: number;
+    isNewEp: number;
+    intent: number;
+    intentResel: number;
+    timeMs: number;
+}
+
+interface DockRec {
+    gruHidden: Float32Array;
+    dockObs: Float32Array;
+    act: number;
+    oldProb: number;
+    rew: number;
+    dtSec: number;
+    done: number;
+    flightIdx: number;
+    timeMs: number;
+}
+
+interface ShopRec {
+    gruHidden: Float32Array;
+    numCands: number;
+    candFeats: Float32Array; // MAX_SHOP_CANDS * SHOPPER_FEAT_DIM
+    actIdx: number;
+    oldLogp: number;
+    rew: number;
+    dtSec: number;
+    done: number;
+    flightIdx: number;
+    timeMs: number;
+}
+
+interface BotTraj {
+    flight: FlightRec[];
+    dock: DockRec[];
+    shop: ShopRec[];
+    lastWorthLog: number;
+    lastTier: number;
+    lastOutfits: number;
+    lastKills: number;
+    lastDeaths: number;
+    lastHpRatio: number;
+    lastEntityUuid: string;
+    lastFlightTimeMs: number;
+    lastDockEvalMs: number;
+    lastDockAct: number;
+    pendingNewEp: boolean;
+}
+
+function makeBotTraj(): BotTraj {
+    return {
+        flight: [],
+        dock: [],
+        shop: [],
+        lastWorthLog: 0,
+        lastTier: 0,
+        lastOutfits: 0,
+        lastKills: 0,
+        lastDeaths: 0,
+        lastHpRatio: 1,
+        lastEntityUuid: '',
+        lastFlightTimeMs: -Infinity,
+        lastDockEvalMs: -Infinity,
+        lastDockAct: 0,
+        pendingNewEp: true,
+    };
+}
+
+function writeBinaryDataset(
+    outBinPath: string,
+    botTrajs: Iterable<BotTraj>,
+): { flightN: number; dockN: number; shopN: number } {
+    const allFlight: FlightRec[] = [];
+    const allDock: DockRec[] = [];
+    const allShop: ShopRec[] = [];
+
+    for (const tr of botTrajs) {
+        const baseFlightIdx = allFlight.length;
+        for (let i = 0; i < tr.flight.length; i++) {
+            allFlight.push(tr.flight[i]!);
+        }
+        for (let i = 0; i < tr.dock.length; i++) {
+            const d = tr.dock[i]!;
+            d.flightIdx = d.flightIdx >= 0 ? baseFlightIdx + d.flightIdx : -1;
+            allDock.push(d);
+        }
+        for (let i = 0; i < tr.shop.length; i++) {
+            const s = tr.shop[i]!;
+            s.flightIdx = s.flightIdx >= 0 ? baseFlightIdx + s.flightIdx : -1;
+            allShop.push(s);
+        }
+    }
+
+    const flightN = allFlight.length;
+    const dockN = allDock.length;
+    const shopN = allShop.length;
+
+    const headerBytes = 10 * 4;
+    const totalFloats = flightN * FLIGHT_STRIDE + dockN * DOCK_STRIDE + shopN * SHOP_STRIDE;
+    const buf = Buffer.allocUnsafe(headerBytes + totalFloats * 4);
+    const hdr = new Int32Array(buf.buffer, buf.byteOffset, 10);
+    hdr[0] = MAGIC;
+    hdr[1] = FORMAT_VER;
+    hdr[2] = flightN;
+    hdr[3] = dockN;
+    hdr[4] = shopN;
+    hdr[5] = UNIFIED_OBS_DIM;
+    hdr[6] = UNIFIED_GRU_H;
+    hdr[7] = UNIFIED_FLIGHT_ACT_DIM;
+    hdr[8] = DOCK_WAIT_OBS_DIM;
+    hdr[9] = SHOPPER_FEAT_DIM;
+
+    const f32 = new Float32Array(buf.buffer, buf.byteOffset + headerBytes, totalFloats);
+    let off = 0;
+    for (let i = 0; i < flightN; i++) {
+        const r = allFlight[i]!;
+        f32.set(r.obs, off); off += UNIFIED_OBS_DIM;
+        f32.set(r.gruBefore, off); off += UNIFIED_GRU_H;
+        f32.set(r.rawLogits, off); off += UNIFIED_FLIGHT_ACT_DIM;
+        f32.set(r.sampledAct, off); off += UNIFIED_FLIGHT_ACT_DIM;
+        f32[off++] = r.rew;
+        f32[off++] = r.dtSec;
+        f32[off++] = r.done;
+        f32[off++] = r.isNewEp;
+        f32[off++] = r.intent;
+        f32[off++] = r.intentResel;
+    }
+    for (let i = 0; i < dockN; i++) {
+        const d = allDock[i]!;
+        f32.set(d.gruHidden, off); off += UNIFIED_GRU_H;
+        f32.set(d.dockObs, off); off += DOCK_WAIT_OBS_DIM;
+        f32[off++] = d.act;
+        f32[off++] = d.oldProb;
+        f32[off++] = d.rew;
+        f32[off++] = d.dtSec;
+        f32[off++] = d.done;
+        f32[off++] = d.flightIdx;
+    }
+    for (let i = 0; i < shopN; i++) {
+        const s = allShop[i]!;
+        f32.set(s.gruHidden, off); off += UNIFIED_GRU_H;
+        f32.set(s.candFeats, off); off += MAX_SHOP_CANDS * SHOPPER_FEAT_DIM;
+        f32[off++] = s.numCands;
+        f32[off++] = s.actIdx;
+        f32[off++] = s.oldLogp;
+        f32[off++] = s.rew;
+        f32[off++] = s.dtSec;
+        f32[off++] = s.done;
+        f32[off++] = s.flightIdx;
+        f32[off++] = 0;
+    }
+
+    fs.mkdirSync(path.dirname(outBinPath), { recursive: true });
+    fs.writeFileSync(outBinPath, buf);
+    return { flightN, dockN, shopN };
+}
+
+function summarizeRosterGroup(
+    sim: Awaited<ReturnType<typeof createHeadlessConquestSim>>,
+    botIds: ReadonlySet<string>,
+    killCounts: ReadonlyMap<string, number>,
+    deathCounts: ReadonlyMap<string, number>,
+): {
+    count: number;
+    avgScore: number;
+    avgWorth: number;
+    avgTier: number;
+    maxTier: number;
+    avgKills: number;
+    avgDeaths: number;
+    kd: number;
+    win: number;
+    top3: number;
+} {
+    const roster = sim.matchController.getRoster();
+    const liveMap = new Map<string, number>();
+    for (const lb of sim.getLiveBots()) {
+        const bs = lb.entity.components.get(ConquestBotComponent);
+        if (!bs?.botId) continue;
+        let cv = 0;
+        if (bs.carriedCargo) {
+            for (const c of bs.carriedCargo) cv += c.tons * conquestCargoUnitPrice(c.commodity);
+        }
+        liveMap.set(bs.botId, cv);
+    }
+
+    const scored = roster.map(rb => {
+        const kills = killCounts.get(rb.botId) ?? (rb.kills ?? 0);
+        const deaths = deathCounts.get(rb.botId) ?? (rb.deaths ?? 0);
+        const outfits = Object.values(rb.ownedOutfits ?? {}).reduce((a, c) => a + c, 0);
+        const cargo = liveMap.get(rb.botId) ?? 0;
+        const worth = rb.gatheredCredits + cargo + hullCumulativeCost(rb.tier) + outfits * 28_000;
+        const bounty = rb.bountyCredits ?? 0;
+        const score = rb.tier * 500 + kills * 200 + bounty / 500;
+        return { botId: rb.botId, score, worth, tier: rb.tier, kills, deaths };
+    });
+    scored.sort((a, b) => b.score - a.score || b.worth - a.worth);
+
+    let count = 0;
+    let sumScore = 0;
+    let sumWorth = 0;
+    let sumTier = 0;
+    let maxTier = 0;
+    let sumKills = 0;
+    let sumDeaths = 0;
+    let win = 0;
+    let top3 = 0;
+    for (let rank = 0; rank < scored.length; rank++) {
+        const row = scored[rank]!;
+        if (!botIds.has(row.botId)) continue;
+        count++;
+        sumScore += row.score;
+        sumWorth += row.worth;
+        sumTier += row.tier;
+        if (row.tier > maxTier) maxTier = row.tier;
+        sumKills += row.kills;
+        sumDeaths += row.deaths;
+        if (rank === 0) win = 1;
+        if (rank < 3) top3++;
+    }
+    const denom = Math.max(1, count);
+    return {
+        count,
+        avgScore: sumScore / denom,
+        avgWorth: sumWorth / denom,
+        avgTier: sumTier / denom,
+        maxTier,
+        avgKills: sumKills / denom,
+        avgDeaths: sumDeaths / denom,
+        kd: sumKills / Math.max(1, sumDeaths),
+        win,
+        top3,
+    };
+}
+
+// ── Mode 1: Record Live 3-Brain Champion Stack Teacher Demos (Phase 0) ──────
+
+async function runRecordDemos(
+    req: {
+        seed?: number;
+        durationSec?: number;
+        outBinPath: string;
+        r224Fraction?: number;
+    },
+    retailGameData: MockGameData,
+    hasRetail: boolean,
+    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime },
+): Promise<Record<string, unknown>> {
+    const seed = req.seed ?? 101;
+    const durationSec = req.durationSec ?? 240;
+    const r224Frac = req.r224Fraction ?? 0.25;
+    const rng = mulberry32(seed);
+
+    setUnifiedFfaWeights(undefined);
+    setUnifiedBrainHook(undefined);
+    clearAllUnifiedBotCaches();
+    setFfaMegaRlMode('always');
+    clearBotIdAiBackendOverrides();
+
+    const gameData = hasRetail ? retailGameData : buildConquestSimGameData();
+    const sim = await createHeadlessConquestSim({
+        ruleset: 'ffa_mega',
+        initialAsteroidsPerSystem: 36,
+        stepMs: 50,
+        gameData,
+    });
+
+    const roster = sim.matchController.getRoster();
+    const trajs = new Map<string, BotTraj>();
+    const allIds = new Set<string>();
+    for (let i = 0; i < roster.length; i++) {
+        const botId = roster[i]!.botId;
+        allIds.add(botId);
+        setBotIdAiModelOverride(botId, 'v4');
+        if (baselines.r224 && rng() < r224Frac) {
+            setBotIdDogfightWeightsOverride(botId, baselines.r224);
+        }
+        trajs.set(botId, makeBotTraj());
+    }
+
+    const killCounts = new Map<string, number>();
+    const deathCounts = new Map<string, number>();
+    for (const [sysId, w] of sim.worlds) {
+        w.addSystem(new System({
+            name: `UnifiedDemoDeath_${sysId}`,
+            events: [DeathEvent],
+            args: [UUID, Optional(ShipComponent), Optional(ConquestBotComponent), Optional(LastAttackerComponent)] as const,
+            step(_uid, ship, bot, lastAttacker) {
+                if (!ship) return;
+                if (bot) {
+                    deathCounts.set(bot.botId, (deathCounts.get(bot.botId) ?? 0) + 1);
+                    const tr = trajs.get(bot.botId);
+                    if (tr) {
+                        if (tr.flight.length > 0) tr.flight[tr.flight.length - 1]!.done = 1;
+                        tr.pendingNewEp = true;
+                    }
+                }
+                if (lastAttacker) {
+                    const killerBot = w.entities.get(lastAttacker)?.components.get(ConquestBotComponent);
+                    if (killerBot) {
+                        killCounts.set(killerBot.botId, (killCounts.get(killerBot.botId) ?? 0) + 1);
+                    }
+                }
+            },
+        }));
+    }
+
+    // Pending pre-step observations keyed by botId (paired with exact post-step teacher controls!)
+    const pendingObs = new Map<string, { obs: Float32Array; botUuid: string; mode: string; worth: number; rotBefore: number }>();
+    // Map teacher mode -> 5-way unified intent (0=gather, 1=haul_dock, 2=harvest, 3=attack, 4=retreat)
+    const modeToIntent = (m: string): number => {
+        switch (m) {
+            case 'gather': return 0;
+            case 'haul': return 1;
+            case 'harvest': return 2;
+            case 'attack': return 3;
+            case 'retreat': return 4;
+            default: return 0;
+        }
+    };
+
+    setUnifiedTeacherRecorder((sample) => {
+        pendingObs.set(sample.botId, {
+            obs: new Float32Array(sample.obs),
+            botUuid: sample.botUuid,
+            mode: sample.mode,
+            worth: sample.totalNetWorth,
+            rotBefore: sample.movement.rotation.angle,
+        });
+    });
+
+    // Capture teacher Dock & Shop decisions cleanly using MacroTrainingHook (deterministic argmax!)
+    setMacroTrainingHook({
+        onModeDecision(_botId, _obs, validMask, logits) {
+            let best = 0;
+            let bestV = -Infinity;
+            for (let i = 0; i < logits.length; i++) {
+                if (((validMask >>> i) & 1) !== 0 && logits[i]! > bestV) {
+                    bestV = logits[i]!;
+                    best = i;
+                }
+            }
+            return best;
+        },
+        onDockDecision(botId, dockObs, logit) {
+            const prob = 1 / (1 + Math.exp(-clamp(logit, -15, 15)));
+            const act = prob >= 0.5 ? 1 : 0;
+            if (botId) {
+                const tr = trajs.get(botId);
+                if (tr && sim.nowMs - tr.lastDockEvalMs >= 500) {
+                    tr.lastDockEvalMs = sim.nowMs;
+                    tr.dock.push({
+                        gruHidden: new Float32Array(UNIFIED_GRU_H),
+                        dockObs: new Float32Array(dockObs),
+                        act,
+                        oldProb: prob,
+                        rew: 0,
+                        dtSec: 0.5,
+                        done: 0,
+                        flightIdx: tr.flight.length - 1,
+                        timeMs: sim.nowMs,
+                    });
+                }
+            }
+            return act;
+        },
+        onShopDecision(botId, candidateFeats, scores) {
+            let best = 0;
+            for (let i = 1; i < scores.length; i++) {
+                if (scores[i]! > scores[best]!) best = i;
+            }
+            if (botId && candidateFeats.length > 1) {
+                const tr = trajs.get(botId);
+                if (tr) {
+                    const nC = Math.min(MAX_SHOP_CANDS, candidateFeats.length);
+                    const flat = new Float32Array(MAX_SHOP_CANDS * SHOPPER_FEAT_DIM);
+                    for (let c = 0; c < nC; c++) {
+                        flat.set(candidateFeats[c]!, c * SHOPPER_FEAT_DIM);
+                    }
+                    tr.shop.push({
+                        gruHidden: new Float32Array(UNIFIED_GRU_H),
+                        numCands: nC,
+                        candFeats: flat,
+                        actIdx: Math.min(nC - 1, best),
+                        oldLogp: 0,
+                        rew: 0,
+                        dtSec: 0,
+                        done: 0,
+                        flightIdx: tr.flight.length - 1,
+                        timeMs: sim.nowMs,
+                    });
+                }
+            }
+            return best;
+        },
+    });
+
+    const totalTicks = Math.round((durationSec * 1000) / 50);
+    for (let step = 0; step < totalTicks; step++) {
+        pendingObs.clear();
+        await sim.step(1);
+
+        if (pendingObs.size > 0) {
+            for (const lb of sim.getLiveBots()) {
+                const bs = lb.entity.components.get(ConquestBotComponent);
+                if (!bs?.botId) continue;
+                const pend = pendingObs.get(bs.botId);
+                if (!pend) continue;
+                const tr = trajs.get(bs.botId);
+                if (!tr) continue;
+
+                const mov = lb.entity.components.get(MovementStateComponent);
+                if (!mov) continue;
+                const phys = lb.entity.components.get(MovementPhysicsComponent);
+                const weps = lb.entity.components.get(WeaponsStateComponent);
+                const turnRate = Math.max(0.5, phys?.turnRate ?? 2.6);
+
+                let turn = 0;
+                const brake = mov.turnBack ? 1 : 0;
+                if (!mov.turnBack) {
+                    const tt = mov.turnTo;
+                    if (tt && typeof tt === 'object' && typeof tt.angle === 'number') {
+                        const dAng = wrapAngle(tt.angle - mov.rotation.angle);
+                        turn = clamp(dAng / (turnRate * 0.05), -1, 1);
+                    } else if (typeof tt === 'string') {
+                        const w = sim.worlds.get(lb.systemId);
+                        const tPos = w?.entities.get(tt)?.components.get(MovementStateComponent)?.position;
+                        if (tPos) {
+                            const dx = tPos.x - mov.position.x;
+                            const dy = tPos.y - mov.position.y;
+                            const dAng = wrapAngle(Math.atan2(dx, -dy) - mov.rotation.angle);
+                            turn = clamp(dAng / (turnRate * 0.05), -1, 1);
+                        } else {
+                            turn = clamp(mov.turning, -1, 1);
+                        }
+                    } else {
+                        turn = clamp(mov.turning, -1, 1);
+                    }
+                    if (!Number.isFinite(turn)) turn = 0;
+                }
+                const thrust = mov.accelerating > 0.25 ? 1 : 0;
+
+                let firePri = 0;
+                let fireSec = 0;
+                if (weps) {
+                    for (const [wId, wState] of weps) {
+                        if (!wState.firing || wState.count <= 0) continue;
+                        const wData = gameData.data.Weapon.getCached(wId);
+                        if (!wData || wData.type === 'BayWeaponData') continue;
+                        const tier = classifyWeaponOrdnanceTier(wData);
+                        if (tier === 'light-secondary' || tier === 'heavy-secondary') fireSec = 1;
+                        else if (tier === 'primary') firePri = 1;
+                    }
+                }
+                const isLanding = Boolean(lb.entity.components.get(LandingStateComponent)?.phase === 'descending');
+                const isHarvesting = Boolean(lb.entity.components.get(HarvestBeamStateComponent)?.active);
+                const wantDockInZone = (pend.mode === 'haul' || pend.mode === 'retreat')
+                    && (pend.obs[31]! > 0.5 || pend.obs[38]! > 0.5);
+                const landOrHarv = (isLanding || isHarvesting || wantDockInZone) ? 1 : 0;
+
+                const dtSec = tr.lastFlightTimeMs === -Infinity
+                    ? 0.05
+                    : Math.max(0.05, (sim.nowMs - tr.lastFlightTimeMs) / 1000);
+                tr.lastFlightTimeMs = sim.nowMs;
+
+                const intentCode = modeToIntent(pend.mode);
+                const meta = new Float32Array(UNIFIED_FLIGHT_ACT_DIM);
+                meta[0] = intentCode;
+                meta[1] = worthLog(pend.worth);
+                const act = new Float32Array(UNIFIED_FLIGHT_ACT_DIM);
+                act[0] = turn;
+                act[1] = thrust;
+                act[2] = brake;
+                act[3] = firePri;
+                act[4] = fireSec;
+                act[5] = landOrHarv;
+
+                tr.flight.push({
+                    obs: pend.obs,
+                    gruBefore: new Float32Array(UNIFIED_GRU_H),
+                    rawLogits: meta,
+                    sampledAct: act,
+                    rew: 0,
+                    dtSec,
+                    done: 0,
+                    isNewEp: tr.pendingNewEp ? 1 : 0,
+                    intent: intentCode,
+                    intentResel: 1,
+                    timeMs: sim.nowMs,
+                });
+                tr.pendingNewEp = false;
+            }
+        }
+    }
+
+    setUnifiedTeacherRecorder(undefined);
+    setMacroTrainingHook(undefined);
+    clearBotIdAiBackendOverrides();
+
+    // Tag final score onto rawLogits[2] so Python can weight top trajectories if desired!
+    const rosterFinal = sim.matchController.getRoster();
+    for (const rb of rosterFinal) {
+        const tr = trajs.get(rb.botId);
+        if (!tr) continue;
+        const sc = rb.tier * 500 + (killCounts.get(rb.botId) ?? 0) * 200 + (rb.bountyCredits ?? 0) / 500;
+        for (let i = 0; i < tr.flight.length; i++) tr.flight[i]!.rawLogits[2] = sc;
+    }
+
+    const counts = writeBinaryDataset(req.outBinPath, trajs.values());
+    const stats = summarizeRosterGroup(sim, allIds, killCounts, deathCounts);
+    return { ok: true, mode: 'record_demos', ...counts, stats };
+}
+
+// ── Mode 2: Phase 1 Joint Full-Game PPO Rollout ─────────────────────────────
+
+async function runPpoRollout(
+    req: {
+        weightsPath: string;
+        outBinPath?: string;
+        seed?: number;
+        durationSec?: number;
+        unifiedCount?: number;
+        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum';
+        turnStd?: number;
+        bernTemp?: number;
+        shopTemp?: number;
+        deterministic?: boolean;
+    },
+    retailGameData: MockGameData,
+    hasRetail: boolean,
+    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime },
+): Promise<Record<string, unknown>> {
+    const seed = req.seed ?? 42;
+    const durationSec = req.durationSec ?? 180;
+    const unifiedCount = req.unifiedCount ?? 8;
+    const oppMode = req.oppMode ?? 'champion_mix';
+    const turnStd = req.turnStd ?? 0.35;
+    const bernTemp = Math.max(0.2, req.bernTemp ?? 1.0);
+    const shopTemp = Math.max(0.2, req.shopTemp ?? 1.0);
+    const deterministic = Boolean(req.deterministic);
+    const rng = mulberry32(seed);
+
+    const rawW = JSON.parse(fs.readFileSync(req.weightsPath, 'utf8')) as UnifiedFfaWeightsJson;
+    const unifiedW = loadUnifiedFfaWeights(rawW);
+    if (!unifiedW) throw new Error(`Failed to load unified weights from ${req.weightsPath}`);
+
+    setUnifiedFfaWeights(undefined); // only override selected unified bots!
+    setUnifiedTeacherRecorder(undefined);
+    setMacroTrainingHook(undefined);
+    clearAllUnifiedBotCaches();
+    setFfaMegaRlMode('always');
+    clearBotIdAiBackendOverrides();
+
+    const gameData = hasRetail ? retailGameData : buildConquestSimGameData();
+    const sim = await createHeadlessConquestSim({
+        ruleset: 'ffa_mega',
+        initialAsteroidsPerSystem: 36,
+        stepMs: 50,
+        gameData,
+    });
+
+    const roster = sim.matchController.getRoster();
+    const unifiedSet = new Set<string>();
+    const champSet = new Set<string>();
+    const steSet = new Set<string>();
+    const heurSet = new Set<string>();
+    const trajs = new Map<string, BotTraj>();
+
+    // Permute roster deterministically by seed so spawn slots are balanced across factions
+    const order = roster.map((_, i) => i);
+    for (let i = order.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        const tmp = order[i]!;
+        order[i] = order[j]!;
+        order[j] = tmp;
+    }
+
+    if (oppMode === 'four_way') {
+        for (let k = 0; k < order.length; k++) {
+            const botId = roster[order[k]!]!.botId;
+            const grp = k % 4;
+            if (grp === 0) {
+                setBotIdUnifiedBrainOverride(botId, unifiedW);
+                unifiedSet.add(botId);
+                trajs.set(botId, makeBotTraj());
+            } else if (grp === 1) {
+                setBotIdAiModelOverride(botId, 'v4');
+                champSet.add(botId);
+            } else if (grp === 2) {
+                setBotIdAiModelOverride(botId, 'v4');
+                if (baselines.ste) setBotIdDogfightWeightsOverride(botId, baselines.ste);
+                steSet.add(botId);
+            } else {
+                setBotIdAiBackendOverride(botId, 'heuristic');
+                heurSet.add(botId);
+            }
+        }
+    } else {
+        const nUni = oppMode === 'selfplay' ? roster.length : Math.max(1, Math.min(roster.length, unifiedCount));
+        for (let k = 0; k < order.length; k++) {
+            const botId = roster[order[k]!]!.botId;
+            if (k < nUni) {
+                setBotIdUnifiedBrainOverride(botId, unifiedW);
+                unifiedSet.add(botId);
+                trajs.set(botId, makeBotTraj());
+            } else if (oppMode === 'champion_only') {
+                setBotIdAiModelOverride(botId, 'v4');
+                champSet.add(botId);
+            } else if (oppMode === 'curriculum') {
+                // Balanced early curriculum: 50% Heuristic + 50% Live 3-Brain Champion Stack
+                const rem = k - nUni;
+                if (rem % 2 === 0) {
+                    setBotIdAiBackendOverride(botId, 'heuristic');
+                    heurSet.add(botId);
+                } else {
+                    setBotIdAiModelOverride(botId, 'v4');
+                    champSet.add(botId);
+                }
+            } else {
+                // champion_mix: 50% C5 Champion Stack, 25% R=224 v1, 25% Heuristic
+                const rem = k - nUni;
+                if (rem % 4 === 3) {
+                    setBotIdAiBackendOverride(botId, 'heuristic');
+                    heurSet.add(botId);
+                } else if (rem % 4 === 2 && baselines.r224) {
+                    setBotIdAiModelOverride(botId, 'v4');
+                    setBotIdDogfightWeightsOverride(botId, baselines.r224);
+                    champSet.add(botId);
+                } else {
+                    setBotIdAiModelOverride(botId, 'v4');
+                    champSet.add(botId);
+                }
+            }
+        }
+    }
+
+    const killCounts = new Map<string, number>();
+    const deathCounts = new Map<string, number>();
+    const pendingKillRew = new Map<string, number>();
+    const pendingDeathFlag = new Map<string, boolean>();
+    for (const [sysId, w] of sim.worlds) {
+        w.addSystem(new System({
+            name: `UnifiedRolloutDeath_${sysId}`,
+            events: [DeathEvent],
+            args: [UUID, Optional(ShipComponent), Optional(ConquestBotComponent), Optional(LastAttackerComponent)] as const,
+            step(_uid, ship, bot, lastAttacker) {
+                if (!ship) return;
+                if (bot) {
+                    deathCounts.set(bot.botId, (deathCounts.get(bot.botId) ?? 0) + 1);
+                    if (unifiedSet.has(bot.botId)) {
+                        pendingDeathFlag.set(bot.botId, true);
+                        const tr = trajs.get(bot.botId)!;
+                        if (tr.flight.length > 0) {
+                            const last = tr.flight[tr.flight.length - 1]!;
+                            // Dying drops worth -> 0! Credit the exact loss + base death penalty on the terminal step!
+                            last.rew -= tr.lastWorthLog * 1.2 + 0.55;
+                            last.done = 1;
+                        }
+                        tr.lastWorthLog = 0;
+                        tr.lastTier = 0;
+                        tr.lastOutfits = 0;
+                        tr.lastHpRatio = 1;
+                        tr.pendingNewEp = true;
+                    }
+                }
+                if (lastAttacker) {
+                    const killerBot = w.entities.get(lastAttacker)?.components.get(ConquestBotComponent);
+                    if (killerBot) {
+                        killCounts.set(killerBot.botId, (killCounts.get(killerBot.botId) ?? 0) + 1);
+                        if (unifiedSet.has(killerBot.botId)) {
+                            pendingKillRew.set(killerBot.botId, (pendingKillRew.get(killerBot.botId) ?? 0) + 0.85);
+                        }
+                    }
+                }
+            },
+        }));
+    }
+
+    let dockCalls = 0;
+    let dockUndocks = 0;
+    let shopBuys = { save: 0, hull: 0, outfit: 0 };
+
+    const intentCounts = [0, 0, 0, 0, 0];
+    setUnifiedBrainHook({
+            onSelectIntent(botId, intentLogits) {
+                const nI = intentLogits.length;
+                if (deterministic || !unifiedSet.has(botId)) {
+                    let best = 0;
+                    for (let i = 1; i < nI; i++) if (intentLogits[i]! > intentLogits[best]!) best = i;
+                    if (unifiedSet.has(botId)) intentCounts[best]!++;
+                    return best;
+                }
+                const invT = 1 / bernTemp;
+                let maxL = -Infinity;
+                for (let i = 0; i < nI; i++) {
+                    const v = intentLogits[i]! * invT;
+                    if (v > maxL) maxL = v;
+                }
+                let sum = 0;
+                const probs = new Float64Array(nI);
+                for (let i = 0; i < nI; i++) {
+                    const p = Math.exp(Math.max(-30, intentLogits[i]! * invT - maxL));
+                    probs[i] = p;
+                    sum += p;
+                }
+                let u = rng() * sum;
+                let picked = nI - 1;
+                for (let i = 0; i < nI; i++) {
+                    u -= probs[i]!;
+                    if (u <= 0) { picked = i; break; }
+                }
+                intentCounts[picked]!++;
+                return picked;
+            },
+            onFlightDecision(botId, obs, gruBefore, rawLogits, actionsOut, intent, intentResel) {
+                if (!unifiedSet.has(botId)) return;
+                const tr = trajs.get(botId)!;
+
+                const sampled = new Float32Array(UNIFIED_FLIGHT_ACT_DIM);
+                if (deterministic) {
+                    sampled[0] = rawLogits[0]!;
+                    actionsOut[0] = Math.tanh(rawLogits[0]!);
+                    for (let i = 1; i < UNIFIED_FLIGHT_ACT_DIM; i++) {
+                        const a = actionsOut[i]! >= 0.5 ? 1 : 0;
+                        sampled[i] = a;
+                        actionsOut[i] = a;
+                    }
+                } else {
+                    const zTurn = clamp(rawLogits[0]! + randn(rng) * turnStd, -4.5, 4.5);
+                    sampled[0] = zTurn;
+                    actionsOut[0] = Math.tanh(zTurn);
+                    for (let i = 1; i < UNIFIED_FLIGHT_ACT_DIM; i++) {
+                        const p = 1 / (1 + Math.exp(-clamp(rawLogits[i]! / bernTemp, -14, 14)));
+                        const a = rng() < p ? 1 : 0;
+                        sampled[i] = a;
+                        actionsOut[i] = a;
+                    }
+                }
+
+                if (req.outBinPath) {
+                    const dtSec = tr.lastFlightTimeMs === -Infinity
+                        ? 0.05
+                        : Math.max(0.05, (sim.nowMs - tr.lastFlightTimeMs) / 1000);
+                    tr.lastFlightTimeMs = sim.nowMs;
+
+                    // Credit previous step with exact economic + combat delta
+                    if (tr.flight.length > 0 && !tr.pendingNewEp) {
+                        const prev = tr.flight[tr.flight.length - 1]!;
+                        const rb = sim.matchController.getRosterBot(botId);
+                        if (rb) {
+                            const outfitCnt = Object.values(rb.ownedOutfits ?? {}).reduce((a, c) => a + c, 0);
+                            const worthNow = rb.gatheredCredits
+                                + (Math.pow(2, obs[20]! * 6) - 1) * 25_000 * 0.50
+                                + hullCumulativeCost(rb.tier)
+                                + outfitCnt * 28_000;
+                            const wlNow = worthLog(worthNow);
+                            const dWl = clamp(wlNow - tr.lastWorthLog, -2.5, 2.0);
+                            const dTier = Math.max(0, rb.tier - tr.lastTier);
+                            const dOut = Math.max(0, outfitCnt - tr.lastOutfits);
+                            const hpNow = 0.5 * (obs[3]! + obs[4]!);
+                            const dHp = hpNow - tr.lastHpRatio;
+                            const killBonus = pendingKillRew.get(botId) ?? 0;
+                            if (killBonus > 0) pendingKillRew.set(botId, 0);
+
+                            // Bridge 4-6s flight home when hold is >=65% full or hull upgrade affordable
+                            let haulProg = 0;
+                            if (obs[19]! >= 0.65 || obs[21]! > 0.5) {
+                                const prevDist = prev.obs[30]!;
+                                const curDist = obs[30]!;
+                                haulProg = clamp((prevDist - curDist) * 0.85, -0.02, 0.06);
+                            }
+
+                            // Corona / perimeter hazard penalty directly from exact obs[26], obs[27]
+                            let hazardPen = 0;
+                            if (obs[26]! > 0.99) hazardPen -= 0.04;
+                            if (obs[27]! > 0.99) hazardPen -= 0.04;
+
+                            prev.rew += dWl * 1.4
+                                + dTier * 0.25
+                                + dOut * 0.08
+                                + killBonus
+                                + haulProg
+                                + (dHp < -0.005 ? dHp * 0.18 : 0)
+                                + hazardPen;
+
+                            tr.lastWorthLog = wlNow;
+                            tr.lastTier = rb.tier;
+                            tr.lastOutfits = outfitCnt;
+                            tr.lastHpRatio = hpNow;
+                        }
+                    }
+
+                    tr.flight.push({
+                        obs: new Float32Array(obs),
+                        gruBefore: new Float32Array(gruBefore),
+                        rawLogits: new Float32Array(rawLogits),
+                        sampledAct: sampled,
+                        rew: 0,
+                        dtSec,
+                        done: 0,
+                        isNewEp: tr.pendingNewEp ? 1 : 0,
+                        intent,
+                        intentResel: intentResel ? 1 : 0,
+                        timeMs: sim.nowMs,
+                    });
+                    tr.pendingNewEp = false;
+                }
+            },
+
+            onDockDecision(botId, gruHidden, dockObs, undockProb) {
+                if (!unifiedSet.has(botId)) return undockProb >= 0.5;
+                const tr = trajs.get(botId)!;
+                if (sim.nowMs - tr.lastDockEvalMs < 500) {
+                    return tr.lastDockAct === 1;
+                }
+                tr.lastDockEvalMs = sim.nowMs;
+                dockCalls++;
+                const act = deterministic ? (undockProb >= 0.5 ? 1 : 0) : (rng() < undockProb ? 1 : 0);
+                tr.lastDockAct = act;
+                if (act === 1) dockUndocks++;
+
+                if (req.outBinPath) {
+                    // Mild immediate shaping on top of unified continuous-time post-undock return:
+                    // prevents AFK sitting when already 95%+ healed & safe!
+                    const minHp = dockObs[2]!;
+                    const hostileRel = dockObs[4]!;
+                    const hostileDist = dockObs[5]!;
+                    const dangerCamp = hostileRel > 0.05 && hostileDist < 0.65;
+                    let imm = 0;
+                    if (act === 0 && minHp >= 0.90 && !dangerCamp) imm = -0.08;
+                    if (act === 1 && minHp >= 0.85 && !dangerCamp) imm = 0.08;
+                    tr.dock.push({
+                        gruHidden: new Float32Array(gruHidden),
+                        dockObs: new Float32Array(dockObs),
+                        act,
+                        oldProb: clamp(undockProb, 1e-4, 1 - 1e-4),
+                        rew: imm,
+                        dtSec: 0.5,
+                        done: 0,
+                        flightIdx: tr.flight.length - 1,
+                        timeMs: sim.nowMs,
+                    });
+                }
+                return act === 1;
+            },
+
+            onShopDecision(botId, gruHidden, candidateFeats, logits) {
+                if (candidateFeats.length <= 1) return 0;
+                const nC = Math.min(MAX_SHOP_CANDS, candidateFeats.length);
+                let act = 0;
+                let logp = 0;
+                if (deterministic) {
+                    let bestV = logits[0]!;
+                    for (let i = 1; i < nC; i++) {
+                        if (logits[i]! > bestV) {
+                            bestV = logits[i]!;
+                            act = i;
+                        }
+                    }
+                } else {
+                    const invT = 1 / shopTemp;
+                    let maxL = -Infinity;
+                    for (let i = 0; i < nC; i++) {
+                        const v = logits[i]! * invT;
+                        if (v > maxL) maxL = v;
+                    }
+                    let sum = 0;
+                    const probs = new Float64Array(nC);
+                    for (let i = 0; i < nC; i++) {
+                        const p = Math.exp(Math.max(-30, logits[i]! * invT - maxL));
+                        probs[i] = p;
+                        sum += p;
+                    }
+                    let u = rng() * sum;
+                    act = nC - 1;
+                    for (let i = 0; i < nC; i++) {
+                        u -= probs[i]!;
+                        if (u <= 0) { act = i; break; }
+                    }
+                    logp = Math.log(Math.max(1e-6, probs[act]! / Math.max(1e-12, sum)));
+                }
+
+                if (act === 0 || candidateFeats[act]![0]! > 0.5) shopBuys.save++;
+                else if (candidateFeats[act]![1]! > 0.5) shopBuys.hull++;
+                else shopBuys.outfit++;
+
+                if (req.outBinPath && unifiedSet.has(botId)) {
+                    const tr = trajs.get(botId)!;
+                    const flat = new Float32Array(MAX_SHOP_CANDS * SHOPPER_FEAT_DIM);
+                    for (let c = 0; c < nC; c++) {
+                        flat.set(candidateFeats[c]!, c * SHOPPER_FEAT_DIM);
+                    }
+                    tr.shop.push({
+                        gruHidden: new Float32Array(gruHidden),
+                        numCands: nC,
+                        candFeats: flat,
+                        actIdx: act,
+                        oldLogp: logp,
+                        rew: 0,
+                        dtSec: 0,
+                        done: 0,
+                        flightIdx: tr.flight.length - 1,
+                        timeMs: sim.nowMs,
+                    });
+                }
+                return act;
+            },
+        });
+
+    await sim.stepSeconds(durationSec);
+
+    // Also flush corona/perimeter check & final worth delta on last flight step
+    for (const botId of unifiedSet) {
+        const tr = trajs.get(botId)!;
+        if (tr.flight.length > 0 && !tr.pendingNewEp) {
+            const rb = sim.matchController.getRosterBot(botId);
+            if (rb) {
+                const outfitCnt = Object.values(rb.ownedOutfits ?? {}).reduce((a, c) => a + c, 0);
+                const worthNow = rb.gatheredCredits + hullCumulativeCost(rb.tier) + outfitCnt * 28_000;
+                const wlNow = worthLog(worthNow);
+                tr.flight[tr.flight.length - 1]!.rew += clamp(wlNow - tr.lastWorthLog, -2.5, 2.0) * 1.2;
+            }
+        }
+    }
+
+    setUnifiedBrainHook(undefined);
+    clearBotIdAiBackendOverrides();
+
+    let counts = { flightN: 0, dockN: 0, shopN: 0 };
+    if (req.outBinPath) {
+        counts = writeBinaryDataset(req.outBinPath, trajs.values());
+    }
+
+    const unifiedStats = summarizeRosterGroup(sim, unifiedSet, killCounts, deathCounts);
+    const champStats = champSet.size > 0 ? summarizeRosterGroup(sim, champSet, killCounts, deathCounts) : undefined;
+    const steStats = steSet.size > 0 ? summarizeRosterGroup(sim, steSet, killCounts, deathCounts) : undefined;
+    const heurStats = heurSet.size > 0 ? summarizeRosterGroup(sim, heurSet, killCounts, deathCounts) : undefined;
+
+    // Suppress unused import warning on MEGA_SAFE_RADIUS / MEGA_STAR_CORONA_RADIUS
+    void MEGA_SAFE_RADIUS;
+    void MEGA_STAR_CORONA_RADIUS;
+    void pendingDeathFlag;
+    void ShieldComponent;
+    void ArmorComponent;
+
+    return {
+        ok: true,
+        mode: deterministic && !req.outBinPath ? 'eval' : 'rollout',
+        ...counts,
+        dockCalls,
+        dockUndocks,
+        shopBuys,
+        intentCounts,
+        unifiedStats,
+        champStats,
+        steStats,
+        heurStats,
+    };
+}
+
+async function main(): Promise<void> {
+    const retail = loadRetailGameDataSync();
+    const baselines = reloadBaselineBrains();
+
+    const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+    for await (const line of rl) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+            const req = JSON.parse(trimmed) as Record<string, unknown>;
+            const cmd = req.cmd as string;
+            if (cmd === 'quit') break;
+            if (cmd === 'record_demos') {
+                const res = await runRecordDemos(
+                    req as { seed?: number; durationSec?: number; outBinPath: string; r224Fraction?: number },
+                    retail.gameData,
+                    retail.hasRetail,
+                    baselines,
+                );
+                process.stdout.write(`${JSON.stringify(res)}\n`);
+            } else if (cmd === 'rollout' || cmd === 'eval') {
+                const res = await runPpoRollout(
+                    req as {
+                        weightsPath: string;
+                        outBinPath?: string;
+                        seed?: number;
+                        durationSec?: number;
+                        unifiedCount?: number;
+                        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way';
+                        turnStd?: number;
+                        bernTemp?: number;
+                        shopTemp?: number;
+                        deterministic?: boolean;
+                    },
+                    retail.gameData,
+                    retail.hasRetail,
+                    baselines,
+                );
+                process.stdout.write(`${JSON.stringify(res)}\n`);
+            } else {
+                process.stdout.write(`${JSON.stringify({ ok: false, error: `Unknown cmd: ${cmd}` })}\n`);
+            }
+        } catch (err) {
+            process.stdout.write(`${JSON.stringify({ ok: false, error: String(err) })}\n`);
+        }
+    }
+}
+
+void main();

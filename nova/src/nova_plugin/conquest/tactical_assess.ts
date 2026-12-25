@@ -97,6 +97,7 @@ export interface TacticalShipSummary {
     y: number;
     vx: number;
     vy: number;
+    rotationRad: number;
     govtId: number | undefined;
     isPlayer: boolean;
     isConquestPlayer: boolean;
@@ -236,6 +237,7 @@ export function buildTacticalShipSummaries(
                 y: candidateMov.position.y,
                 vx: candidateMov.velocity.x,
                 vy: candidateMov.velocity.y,
+                rotationRad: candidateMov.rotation.angle,
                 govtId: candidateBot?.factionGovt ?? candidateGovt?.id,
                 isPlayer: Boolean(candidatePlayer),
                 isConquestPlayer: isConqPlayer,
@@ -263,6 +265,7 @@ export function buildTacticalShipSummaries(
             entry.y = candidateMov.position.y;
             entry.vx = candidateMov.velocity.x;
             entry.vy = candidateMov.velocity.y;
+            entry.rotationRad = candidateMov.rotation.angle;
             entry.govtId = candidateBot?.factionGovt ?? candidateGovt?.id;
             entry.isPlayer = Boolean(candidatePlayer);
             entry.isConquestPlayer = isConqPlayer;

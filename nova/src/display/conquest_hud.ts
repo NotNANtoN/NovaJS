@@ -148,14 +148,21 @@ function formatCompactCredits(amount: number): string {
 
 function createAiModelBadge(entry: ConquestPilotStat): HTMLSpanElement | undefined {
     if (!entry.isBot) return undefined;
-    if (entry.aiModel !== 'v4' && entry.aiModel !== 'v3') return undefined;
+    if (entry.aiModel !== 'unified' && entry.aiModel !== 'v4' && entry.aiModel !== 'v3') {
+        return undefined;
+    }
     const badge = document.createElement('span');
-    const isV4 = entry.aiModel === 'v4';
     badge.dataset.aiBadge = entry.aiModel;
-    badge.textContent = isV4 ? 'RL-v4' : 'RL-v3';
-    badge.style.cssText = isV4
-        ? `display:inline-block;margin-left:4px;padding:0 4px;border-radius:2px;font-size:8px;font-weight:700;letter-spacing:0.03em;color:${CLASSIC_HUD_CSS.accentSilver};background:${CLASSIC_HUD_CSS.bgButtonActive};border:1px solid ${CLASSIC_HUD_CSS.border};vertical-align:middle;`
-        : `display:inline-block;margin-left:4px;padding:0 4px;border-radius:2px;font-size:8px;font-weight:700;letter-spacing:0.03em;color:${CLASSIC_HUD_CSS.accentGold};background:${CLASSIC_HUD_CSS.bgButton};border:1px solid ${CLASSIC_HUD_CSS.border};vertical-align:middle;`;
+    if (entry.aiModel === 'unified') {
+        badge.textContent = 'RL-UNI';
+        badge.style.cssText = 'display:inline-block;margin-left:4px;padding:0 4px;border-radius:2px;font-size:8px;font-weight:800;letter-spacing:0.03em;color:#fdf4ff;background:#a21caf;border:1px solid #e879f9;vertical-align:middle;';
+    } else if (entry.aiModel === 'v4') {
+        badge.textContent = 'RL-v4';
+        badge.style.cssText = `display:inline-block;margin-left:4px;padding:0 4px;border-radius:2px;font-size:8px;font-weight:700;letter-spacing:0.03em;color:${CLASSIC_HUD_CSS.accentSilver};background:${CLASSIC_HUD_CSS.bgButtonActive};border:1px solid ${CLASSIC_HUD_CSS.border};vertical-align:middle;`;
+    } else {
+        badge.textContent = 'RL-v3';
+        badge.style.cssText = `display:inline-block;margin-left:4px;padding:0 4px;border-radius:2px;font-size:8px;font-weight:700;letter-spacing:0.03em;color:${CLASSIC_HUD_CSS.accentGold};background:${CLASSIC_HUD_CSS.bgButton};border:1px solid ${CLASSIC_HUD_CSS.border};vertical-align:middle;`;
+    }
     return badge;
 }
 

@@ -84,13 +84,23 @@ import {
     DEFAULT_FFA_MEGA_RL_FRACTION,
     getDogfightWeightsForBot,
     getMacroWeightsForBot,
+    getUnifiedBrainWeightsForBot,
     resetFfaMegaRlFractionToDefault,
     resolveBotAiBackend,
     resolveBotAiModel,
     setBotIdAiBackendOverride,
     setFfaMegaRlFraction,
     setFfaMegaRlMode,
+    shouldUseUnifiedBrain,
 } from './rl_bot_config';
+import {
+    evalUnifiedFlightPolicy,
+    hasTrainedUnifiedFfaWeights,
+    loadUnifiedFfaWeights,
+    UNIFIED_FLIGHT_ACT_DIM,
+    UnifiedFfaWeightsJson,
+} from './unified_ffa_brain';
+import rawUnifiedWeights from './unified_ffa_weights.json';
 
 describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () => {
     afterEach(() => {
@@ -99,34 +109,49 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         resetFfaMegaRlFractionToDefault();
     });
 
-    it('uses exact 3-way v4/v3/heuristic split (6/5/5) by default in ffa_mega and loads both stacks', () => {
+    it('uses exact 4-way unified/v4/v3/heuristic split (5/4/3/4) by default in ffa_mega and loads all stacks', () => {
         setFfaMegaRlMode('auto');
         resetFfaMegaRlFractionToDefault();
+        let unifiedCount = 0;
         let v4Count = 0;
         let v3Count = 0;
         let heurCount = 0;
         for (let i = 0; i < 16; i++) {
             const id = `ffa-${i}`;
             const m = resolveBotAiModel(undefined, id, 'ffa_mega');
-            if (m === 'v4') {
+            if (m === 'unified') {
+                unifiedCount++;
+                expect(shouldUseUnifiedBrain(undefined, id, 'ffa_mega')).toBeTrue();
+                expect(getUnifiedBrainWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('unified_ffa_w1a1_v1');
+                expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
+                expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
+            } else if (m === 'v4') {
                 v4Count++;
+                expect(shouldUseUnifiedBrain(undefined, id, 'ffa_mega')).toBeFalse();
+                expect(getUnifiedBrainWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
                 expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('bitnet_w1a1_v1');
                 expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
             } else if (m === 'v3') {
                 v3Count++;
+                expect(shouldUseUnifiedBrain(undefined, id, 'ffa_mega')).toBeFalse();
+                expect(getUnifiedBrainWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
                 expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
                 expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')?.arch).toBe('res_silu_rmsnorm');
             } else {
                 heurCount++;
+                expect(shouldUseUnifiedBrain(undefined, id, 'ffa_mega')).toBeFalse();
+                expect(getUnifiedBrainWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
                 expect(getDogfightWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
                 expect(getMacroWeightsForBot(undefined, id, 'ffa_mega')).toBeUndefined();
             }
         }
-        expect(v4Count).toBe(6);
-        expect(v3Count).toBe(5);
-        expect(heurCount).toBe(5);
+        expect(unifiedCount).toBe(5);
+        expect(v4Count).toBe(4);
+        expect(v3Count).toBe(3);
+        expect(heurCount).toBe(4);
         // Non-ffa_mega realms stay heuristic
         expect(resolveBotAiModel(undefined, 'ffa-0', 'corridor')).toBe('heuristic');
+        expect(shouldUseUnifiedBrain(undefined, 'ffa-0', 'corridor')).toBeFalse();
     });
 
     it('supports deterministic fractional RL bot rollout in ffa_mega auto mode', () => {
@@ -146,27 +171,66 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         // Fraction 0 disables RL cleanly
         setFfaMegaRlFraction(0);
         expect(resolveBotAiBackend(undefined, 'ffa-bot-0', 'ffa_mega')).toBe('heuristic');
-        expect(DEFAULT_FFA_MEGA_RL_FRACTION).toBeCloseTo(2 / 3, 5);
+        expect(DEFAULT_FFA_MEGA_RL_FRACTION).toBeCloseTo(0.75, 5);
     });
 
-    it('ships compact (<78 KB) zero-dependency pure-JS/WASM weights for all 3 brains (v4 + v3)', () => {
+    it('ships compact zero-dependency pure-JS/WASM weights for unified + legacy 3-brain stacks', () => {
+        expect(hasTrainedUnifiedFfaWeights()).toBeTrue();
         expect(hasTrainedDogfightWeights()).toBeTrue();
         expect(hasTrainedDogfightV3Weights()).toBeTrue();
         expect(hasTrainedMinerWeights()).toBeTrue();
         expect(hasTrainedMacroPolicyWeights()).toBeTrue();
         expect(hasTrainedMacroV3Weights()).toBeTrue();
 
+        const unifiedBytes = JSON.stringify(rawUnifiedWeights).length;
         const dogfightBytes = JSON.stringify(rawDogfightWeights).length;
         const dogfightV3Bytes = JSON.stringify(rawDogfightV3Weights).length;
         const minerBytes = JSON.stringify(rawMinerWeights).length;
         const macroBytes = JSON.stringify(rawMacroWeights).length;
         const macroV3Bytes = JSON.stringify(rawMacroV3Weights).length;
 
+        expect(unifiedBytes).toBeLessThan(110_000);
         expect(dogfightBytes).toBeLessThan(78_000);
         expect(dogfightV3Bytes).toBeLessThan(25_000);
         expect(minerBytes).toBeLessThan(20_000);
         expect(macroBytes).toBeLessThan(25_000);
         expect(macroV3Bytes).toBeLessThan(25_000);
+    });
+
+    it('matches unified Pure-BitNet WASM SIMD128 kernel bit-for-bit against pure-JS SWAR fallback', () => {
+        const wSimd = loadUnifiedFfaWeights(rawUnifiedWeights as unknown as UnifiedFfaWeightsJson);
+        expect(wSimd).toBeDefined();
+        expect(wSimd?.arch).toBe('unified_ffa_w1a1_v1');
+        expect(wSimd?.simdArena).toBeDefined();
+        const wSwar = { ...wSimd!, simdArena: undefined };
+
+        const obs = new Float32Array(wSimd!.obsDim);
+        for (let i = 0; i < obs.length; i++) obs[i] = Math.sin(i * 0.87) * 0.6;
+        const hSimd = new Float32Array(wSimd!.gruDim);
+        const hSwar = new Float32Array(wSimd!.gruDim);
+        const outSimd = new Float32Array(UNIFIED_FLIGHT_ACT_DIM);
+        const outSwar = new Float32Array(UNIFIED_FLIGHT_ACT_DIM);
+        let intentSimd = 0;
+        let intentSwar = 0;
+
+        for (let step = 0; step < 5; step++) {
+            obs[0] = Math.cos(step * 0.7) * 0.5;
+            intentSimd = evalUnifiedFlightPolicy(obs, outSimd, wSimd!, hSimd, {
+                currentIntent: intentSimd,
+                reselect: step % 2 === 0,
+            });
+            intentSwar = evalUnifiedFlightPolicy(obs, outSwar, wSwar, hSwar, {
+                currentIntent: intentSwar,
+                reselect: step % 2 === 0,
+            });
+            expect(intentSimd).toBe(intentSwar);
+            for (let j = 0; j < UNIFIED_FLIGHT_ACT_DIM; j++) {
+                expect(Math.abs(outSimd[j]! - outSwar[j]!)).toBeLessThan(1e-5);
+            }
+            for (let j = 0; j < wSimd!.gruDim; j++) {
+                expect(Math.abs(hSimd[j]! - hSwar[j]!)).toBeLessThan(1e-5);
+            }
+        }
     });
 
     it('matches inline WASM SIMD128 W1A1 kernel bit-for-bit against pure-JS SWAR fallback', () => {
