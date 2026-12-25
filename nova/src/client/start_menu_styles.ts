@@ -168,28 +168,28 @@ const START_MENU_CSS = `
 
 .nova-pilot-stats {
   position: absolute;
-  left: 32.8125%; top: 77.6%; width: 38.2813%;
+  left: 32.8125%; top: 79.1667%; width: 38.2813%;
   display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
   justify-content: space-between; gap: 0 12px; color: ${PILOT_STATS_RED};
-  text-align: left; font: clamp(8.5px, 0.96vw, 10px)/1.15 Geneva, Arial, sans-serif;
+  text-align: left; font: clamp(9px, 1.05vw, 11px)/1.25 Geneva, Arial, sans-serif;
   text-shadow: 0 0 1px #280000;
 }
 .nova-pilot-stats dl { margin: 0; padding: 0; }
-.nova-pilot-stats dl > div { margin: 0 0 2px; }
+.nova-pilot-stats dl > div { margin: 0 0 5px; }
 .nova-pilot-stats dt, .nova-pilot-stats dd { margin: 0; font-weight: 400; }
 .nova-pilot-death {
   grid-column: 1 / -1; margin: 1px 0 0; color: ${PILOT_STATS_RED};
-  font: clamp(8.5px, 0.95vw, 10px)/1.15 Geneva, Arial, sans-serif;
+  font: clamp(9px, 1vw, 11px)/1.25 Geneva, Arial, sans-serif;
 }
 .nova-pilot-quarantine {
   position: absolute;
-  left: 29.2969%; top: 77.5%; width: 41.4063%; margin: 0;
-  color: ${PILOT_STATS_RED}; font: clamp(9px, 1vw, 11px)/1.2 Geneva, Arial, sans-serif;
+  left: 29.2969%; top: 78.6458%; width: 41.4063%; margin: 0;
+  color: ${PILOT_STATS_RED}; font: clamp(10px, 1.1vw, 12px)/1.3 Geneva, Arial, sans-serif;
 }
 .nova-pilot-target-pict {
   position: absolute;
-  left: 50.1953%; top: 82.4%; width: auto; height: auto;
-  max-width: 10.5%; max-height: 6.2%; transform: translate(-50%, -50%);
+  left: 50.1953%; top: 87.7604%; width: auto; height: auto;
+  max-width: 11%; max-height: 7.3%; transform: translate(-50%, -50%);
   object-fit: contain; pointer-events: none;
 }
 
@@ -238,7 +238,8 @@ const START_MENU_CSS = `
 .nova-mode-retail {
   position: absolute;
   left: 50%;
-  bottom: 0.5%;
+  top: 2.2%;
+  bottom: auto;
   transform: translateX(-50%);
   width: 34.4%;
   z-index: 3;
@@ -252,7 +253,10 @@ const START_MENU_CSS = `
   width: 100%;
   max-width: 420px;
   aspect-ratio: 420 / 92;
-  background-image: url("/assets/evn_ui_realm_bar.webp");
+  background-color: #2f2e2d;
+  background-image:
+    url("/assets/evn_ui_realm_bar.webp"),
+    linear-gradient(180deg, #4b4a48 0%, #343332 55%, #2a2928 100%);
   background-position: center;
   background-size: 100% 100%;
   background-repeat: no-repeat;
@@ -294,6 +298,7 @@ const START_MENU_CSS = `
   align-items: center;
   justify-content: center;
   text-align: center;
+  overflow: hidden;
   font: 400 clamp(7.5px, 0.88vw, 10px)/1.1 Geneva, Arial, sans-serif;
   letter-spacing: .04em;
   text-transform: uppercase;
@@ -303,7 +308,7 @@ const START_MENU_CSS = `
   font-size: clamp(8.5px, 2.2vw, 11px);
 }
 .nova-realm-bay-0 { left: 6.905%; width: 20.238%; }
-.nova-realm-bay-1 { left: 28.810%; width: 20.238%; }
+.nova-realm-bay-1 { left: 29.048%; width: 20.000%; }
 .nova-realm-bay-2 { left: 50.952%; width: 20.000%; }
 .nova-realm-bay-3 { left: 72.857%; width: 20.238%; }
 .nova-realm-bay:hover {
@@ -440,6 +445,7 @@ const START_MENU_CSS = `
   justify-content: center;
   padding: 0 14px;
   overflow: hidden;
+  background: #000000;
 }
 .nova-dialog-framed > .nova-dialog-body {
   position: absolute;
@@ -451,16 +457,22 @@ const START_MENU_CSS = `
   display: flex;
   flex-direction: column;
   padding: 10px 14px;
-  overflow: hidden;
+  overflow-y: auto;
   text-align: left;
-  background: transparent;
+  background: #000000;
 }
 .nova-dialog-framed > .nova-dialog-body.nova-dialog-body-center {
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
   text-align: center;
   gap: 10px;
   padding: 16px 24px;
+}
+.nova-dialog-framed > .nova-dialog-body.nova-dialog-body-center > :first-child {
+  margin-top: auto;
+}
+.nova-dialog-framed > .nova-dialog-body.nova-dialog-body-center > :last-child {
+  margin-bottom: auto;
 }
 .nova-dialog-framed > .nova-dialog-footer {
   position: absolute;
@@ -572,34 +584,44 @@ const START_MENU_CSS = `
 }
 
 /* EV Nova steel-gray on pure #000000 custom scrollbars (Modern Web Guidance compliant) */
+.nova-dialog-body,
 .nova-pilot-list,
 .nova-prefs-controls-list,
-.nova-about-scroll {
+.nova-about-scroll,
+.nova-load-error-body {
   --scrollbar-thumb: #787b82;
   --scrollbar-track: #000000;
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 @supports not (scrollbar-color: auto) {
+  .nova-dialog-body,
   .nova-pilot-list,
   .nova-prefs-controls-list,
-  .nova-about-scroll {
+  .nova-about-scroll,
+  .nova-load-error-body {
     scrollbar-width: auto;
   }
+  .nova-dialog-body::-webkit-scrollbar,
   .nova-pilot-list::-webkit-scrollbar,
   .nova-prefs-controls-list::-webkit-scrollbar,
-  .nova-about-scroll::-webkit-scrollbar {
+  .nova-about-scroll::-webkit-scrollbar,
+  .nova-load-error-body::-webkit-scrollbar {
     width: 10px;
     height: 10px;
   }
+  .nova-dialog-body::-webkit-scrollbar-track,
   .nova-pilot-list::-webkit-scrollbar-track,
   .nova-prefs-controls-list::-webkit-scrollbar-track,
-  .nova-about-scroll::-webkit-scrollbar-track {
+  .nova-about-scroll::-webkit-scrollbar-track,
+  .nova-load-error-body::-webkit-scrollbar-track {
     background: var(--scrollbar-track);
   }
+  .nova-dialog-body::-webkit-scrollbar-thumb,
   .nova-pilot-list::-webkit-scrollbar-thumb,
   .nova-prefs-controls-list::-webkit-scrollbar-thumb,
-  .nova-about-scroll::-webkit-scrollbar-thumb {
+  .nova-about-scroll::-webkit-scrollbar-thumb,
+  .nova-load-error-body::-webkit-scrollbar-thumb {
     background: var(--scrollbar-thumb);
     border: 1px solid #2b2c30;
   }
@@ -782,7 +804,7 @@ const START_MENU_CSS = `
 .nova-prefs-readonly { color: #9ea2ab; font-size: 10.5px; }
 .nova-prefs-controls-list {
   flex: 1 1 auto;
-  min-height: 96px;
+  min-height: 72px;
   padding: 6px 10px 12px;
   overflow-y: auto;
   display: grid;
@@ -880,7 +902,7 @@ const START_MENU_CSS = `
   position: fixed;
   inset: 0;
   z-index: 1400;
-  overflow: hidden;
+  overflow: auto;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -917,6 +939,7 @@ const START_MENU_CSS = `
   height: 36.7%;
   box-sizing: border-box;
   padding: 6px 14px;
+  background: #000000;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -970,6 +993,7 @@ const START_MENU_CSS = `
   height: 11.9%;
   box-sizing: border-box;
   padding: 4px 3px;
+  background: #000000;
   display: flex;
   align-items: center;
 }
@@ -1020,6 +1044,8 @@ const START_MENU_CSS = `
   display: none;
   margin: 10px 0 0;
   padding: 12px 14px;
+  max-height: 45vh;
+  overflow-y: auto;
   text-align: left;
   color: #e8d8d4;
   font: 13px/1.5 Geneva, Arial, sans-serif;
@@ -1040,6 +1066,9 @@ const START_MENU_CSS = `
       rgba(0, 0, 0, .06) 1px 3px
     ),
     linear-gradient(180deg, #4b4a48 0%, #383736 16%, #2b2a29 84%, #3c3a38 100%);
+}
+.nova-load-frame.is-error > .nova-load-gauge-slot {
+  display: none;
 }
 .nova-load-frame.is-error > .nova-load-status-well {
   position: static;

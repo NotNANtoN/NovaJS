@@ -208,7 +208,7 @@ export function showEnteringOverlay(
 }
 
 export function setEnteringProgress(percentage: number, detail?: string): void {
-    if (typeof document === 'undefined' || !overlay) {
+    if (typeof document === 'undefined' || !overlay || panelNode?.classList.contains('is-error')) {
         return;
     }
     const clamped = Math.max(0, Math.min(100, Math.round(percentage)));

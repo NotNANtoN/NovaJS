@@ -126,4 +126,31 @@ describe('flight load overlay', () => {
         setEnteringProgress(94, 'Receiving sector snapshot...');
         expect(dom.document.querySelector('[data-nova-overlay="entering"]')).toBeNull();
     });
+
+    it('applies .is-error on load error, ignores late setEnteringProgress ticks, and clears .is-error on re-show', () => {
+        showEnteringOverlay('Entering Sol', 40, 'Downloading sector...');
+        void showFlightLoadError(new Error('Handshake timed out'));
+
+        const overlay = dom.document.querySelector('[data-nova-overlay="entering"]') as FakeElement;
+        const frame = overlay.querySelector('.nova-load-frame') as FakeElement;
+        const gaugeSlot = overlay.querySelector('.nova-load-gauge-slot') as FakeElement;
+        const metaRow = overlay.querySelector('.nova-load-meta-row') as FakeElement;
+        expect(frame.classList.contains('is-error')).toBeTrue();
+        expect(gaugeSlot.style.display).toBe('none');
+        expect(metaRow.style.display).toBe('none');
+
+        // Late async progress tick during error state must NOT unhide gauge or meta row
+        setEnteringProgress(90, 'late');
+        expect(frame.classList.contains('is-error')).toBeTrue();
+        expect(gaugeSlot.style.display).toBe('none');
+        expect(metaRow.style.display).toBe('none');
+
+        // Re-showing the entering overlay clears .is-error and restores progress slots
+        showEnteringOverlay('Entering Sol', 15, 'Retrying...');
+        expect(frame.classList.contains('is-error')).toBeFalse();
+        expect(gaugeSlot.style.display).toBe('flex');
+        expect(metaRow.style.display).toBe('flex');
+        const fill = overlay.querySelector('[data-nova-progress-bar="fill"]') as FakeElement;
+        expect(Number(fill.value)).toBe(15);
+    });
 });

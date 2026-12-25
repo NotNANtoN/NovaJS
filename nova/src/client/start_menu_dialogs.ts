@@ -434,7 +434,9 @@ export class RetailMenuDialogs {
         const updateSelection = (choice: PilotChoice) => {
             selected = choice;
             for (const [index, row] of rows.entries()) {
-                row.setAttribute('aria-checked', String(choices[index] === selected));
+                const isSelected = choices[index] === selected;
+                row.setAttribute('aria-checked', String(isSelected));
+                row.tabIndex = isSelected ? 0 : -1;
             }
             const deceased = choice.diedAt !== undefined;
             select.disabled = choices.length === 0
@@ -447,10 +449,11 @@ export class RetailMenuDialogs {
                 current, nextSnapshots, savedAt, currentShip);
             list.replaceChildren();
             rows.length = 0;
-            for (const choice of choices) {
+            for (const [rowIndex, choice] of choices.entries()) {
                 const row = document.createElement('button');
                 row.type = 'button';
                 row.setAttribute('role', 'radio');
+                row.tabIndex = -1;
                 row.className = choice.diedAt !== undefined
                     ? 'nova-pilot-row nova-pilot-deceased'
                     : 'nova-pilot-row';
@@ -484,7 +487,17 @@ export class RetailMenuDialogs {
                 row.append(name, kind, date, location);
                 row.addEventListener('click', () => updateSelection(choice));
                 row.addEventListener('keydown', event => {
-                    if (event.key === 'Enter') {
+                    if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
+                        event.preventDefault();
+                        const nextIndex = (rowIndex + 1) % choices.length;
+                        updateSelection(choices[nextIndex]);
+                        rows[nextIndex]?.focus();
+                    } else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
+                        event.preventDefault();
+                        const nextIndex = (rowIndex - 1 + choices.length) % choices.length;
+                        updateSelection(choices[nextIndex]);
+                        rows[nextIndex]?.focus();
+                    } else if (event.key === 'Enter') {
                         event.preventDefault();
                         updateSelection(choice);
                         select.click();
@@ -682,9 +695,10 @@ export class RetailMenuDialogs {
         const controlsList = document.createElement('div');
         controlsList.className = 'nova-field nova-prefs-controls-list';
 
-        const renderControlsRows = () => {
+        const renderControlsRows = (focusAction?: string) => {
             controlsList.replaceChildren();
             const merged = mergeControlSettings(this.options.controls, customOverrides);
+            let focusTarget: HTMLButtonElement | undefined;
             for (const entry of controlReference(merged)) {
                 const actionKey = entry.key ?? entry.action;
                 const row = document.createElement('div');
@@ -711,11 +725,15 @@ export class RetailMenuDialogs {
                     controlsStatus.textContent = capturingAction
                         ? `Press any key for "${entry.action}" (Esc to cancel)`
                         : 'CLICK ANY KEY TO REBIND';
-                    renderControlsRows();
+                    renderControlsRows(actionKey);
                 });
+                if (focusAction === actionKey) {
+                    focusTarget = bindingBtn;
+                }
                 row.append(action, bindingBtn);
                 controlsList.appendChild(row);
             }
+            focusTarget?.focus();
         };
 
         const onCaptureKeyDown = (event: KeyboardEvent) => {
@@ -728,13 +746,13 @@ export class RetailMenuDialogs {
             capturingAction = undefined;
             if (event.code === 'Escape' || event.key === 'Escape') {
                 controlsStatus.textContent = 'Rebind cancelled.';
-                renderControlsRows();
+                renderControlsRows(targetKey);
                 return;
             }
             customOverrides = rebindControlAction(customOverrides, targetKey, event.code);
             const label = CONTROL_LABELS[targetKey] ?? targetKey;
             controlsStatus.textContent = `Rebound "${label}" to ${humanizeKey(event.code)}`;
-            renderControlsRows();
+            renderControlsRows(targetKey);
         };
 
         resetDefaults.addEventListener('click', () => {

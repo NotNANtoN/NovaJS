@@ -708,6 +708,7 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             const bays = consoleEl.querySelectorAll('[data-realm-mode]');
             expect(bays.map(b => b.dataset.realmMode)).toEqual(['story', 'ffa_mega', 'ffa', 'conquest']);
             expect(bays.map(b => b.textContent)).toEqual(['STORY', 'SOL ARENA', 'CORRIDOR', 'CONQUEST']);
+            expect(bays[1].getAttribute('aria-label')).toBe('Sol Arena — FFA Mega-System');
             expect(bays[0].getAttribute('aria-checked')).toBe('true');
 
             // Keyboard arrow cycling advances realm selection
@@ -753,12 +754,15 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             expect(escCard.querySelector('.nova-dialog-footer')).toBeTruthy();
             escMenu.root.remove();
 
-            // Verify stylesheet compliance: WebP frames, standard scrollbars, zero neon cyan/Tailwind colors
+            // Verify stylesheet compliance: WebP frames, non-overlapping upper realm slot, scrollbars, zero legacy colors
             const styleEl = dom.head.querySelector('#nova-start-menu-styles')!;
             const css = styleEl.textContent;
             expect(css).toContain('/assets/evn_ui_modal_frame.webp');
             expect(css).toContain('/assets/evn_ui_loading_frame.webp');
             expect(css).toContain('/assets/evn_ui_realm_bar.webp');
+            expect(css).toContain('top: 2.2%;');
+            expect(css).toContain('top: 79.1667%;');
+            expect(css).toContain('top: 87.7604%;');
             expect(css).toContain('scrollbar-color:');
             expect(css).toContain('@supports not (scrollbar-color: auto)');
             expect(css).not.toContain('#8eeaff');
@@ -767,6 +771,112 @@ describe('StartMenu responsive layout and New Pilot -> Launch flow', () => {
             expect(css).not.toContain('#7de8ff');
             expect(css).not.toContain('#3b82f6');
             expect(css).not.toContain('#ef4444');
+        } finally {
+            hideEnteringOverlay();
+            dom.cleanup();
+        }
+    });
+
+    it('retains keyboard focus and Escape trapping during Set Prefs keybind rebinding, async realm switching, and Open Pilot radiogroup navigation', async () => {
+        const { installFakeDom } = await import('../ui/dom_test_harness');
+        const { StartMenu } = await import('./start_menu');
+        const { hideEnteringOverlay } = await import('../display/flight_load_overlay');
+        const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+        try {
+            let resolveRealmLoad!: (value: any) => void;
+            const realmLoadPromise = new Promise<any>(resolve => {
+                resolveRealmLoad = resolve;
+            });
+            const conquestPilot = createInitialPlayerState();
+            conquestPilot.gameMode = 'conquest';
+            conquestPilot.pilotName = 'Admiral Sol';
+
+            const storyPilot = createInitialPlayerState();
+            storyPilot.gameMode = 'story';
+            storyPilot.pilotName = 'Captain One';
+
+            const menu = new StartMenu(undefined, {
+                compatibilityProfile: 'modern',
+                loadRealmPlayerData: (realm: string) => realm === 'conquest'
+                    ? realmLoadPromise
+                    : Promise.resolve(undefined),
+            });
+            void menu.show(
+                {
+                    uuid: 'story-u',
+                    playerState: storyPilot,
+                    savedAt: 5_000,
+                    snapshots: [
+                        { id: 'snap-1', createdAt: 4_000, reason: 'manual', pilotName: 'Captain Two', currentSystem: 'nova:130' },
+                        { id: 'snap-2', createdAt: 3_000, reason: 'landing', pilotName: 'Captain Three', currentSystem: 'nova:131' },
+                    ],
+                } as any,
+            );
+
+            // 1. Open Pilot radiogroup: roving tabIndex and ArrowDown/ArrowUp wraparound
+            dom.body.querySelector('[data-menu-action="Open Pilot"]')!.click();
+            await new Promise(resolve => setTimeout(resolve, 0));
+            const pilotRows = dom.body.querySelectorAll('.nova-pilot-row');
+            expect(pilotRows.length).toBe(3);
+            expect(pilotRows.map(r => r.tabIndex)).toEqual([0, -1, -1]);
+            expect(dom.document.activeElement).toBe(pilotRows[0]);
+
+            dom.dispatchKey('keydown', { key: 'ArrowDown', target: pilotRows[0] });
+            expect(pilotRows.map(r => r.tabIndex)).toEqual([-1, 0, -1]);
+            expect(pilotRows[1].getAttribute('aria-checked')).toBe('true');
+            expect(dom.document.activeElement).toBe(pilotRows[1]);
+
+            dom.dispatchKey('keydown', { key: 'ArrowUp', target: pilotRows[1] });
+            dom.dispatchKey('keydown', { key: 'ArrowUp', target: pilotRows[0] });
+            expect(pilotRows.map(r => r.tabIndex)).toEqual([-1, -1, 0]);
+            expect(pilotRows[2].getAttribute('aria-checked')).toBe('true');
+            expect(dom.document.activeElement).toBe(pilotRows[2]);
+
+            // Escape closes Open Pilot back to Main Menu
+            dom.dispatchKey('keydown', { key: 'Escape', target: pilotRows[2] });
+            expect(dom.body.querySelector('[data-menu-action="Open Pilot"]')).toBeTruthy();
+
+            // 2. Set Prefs keybind rebinding preserves focus and Escape trapping
+            dom.body.querySelector('[data-menu-action="Set Prefs"]')!.click();
+            const prefsDialog = dom.body.querySelector('.nova-dialog-prefs')!;
+            prefsDialog.querySelector('[data-control-action="accelerate"]')!.click();
+            const capturingBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            expect(dom.document.activeElement).toBe(capturingBtn);
+
+            // First Escape cancels capture and keeps focus on the accelerate button (dialog stays open!)
+            dom.dispatchKey('keydown', { key: 'Escape', code: 'Escape' });
+            const cancelledBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            expect(dom.document.activeElement).toBe(cancelledBtn);
+            expect(dom.body.querySelector('.nova-dialog-prefs')).toBeTruthy();
+
+            // Start capture again, bind a key, focus stays on the rebound button
+            cancelledBtn.click();
+            dom.dispatchKey('keydown', { key: 'i', code: 'KeyI' });
+            const reboundBtn = prefsDialog.querySelector('[data-control-action="accelerate"]')!;
+            expect(reboundBtn.className).toContain('is-customized');
+            expect(dom.document.activeElement).toBe(reboundBtn);
+
+            // Subsequent Escape closes Set Prefs cleanly via containDialogFocus
+            dom.dispatchKey('keydown', { key: 'Escape', code: 'Escape' });
+            expect(dom.body.querySelector('.nova-dialog-prefs')).toBeNull();
+            expect(dom.body.querySelector('[data-menu-action="Set Prefs"]')).toBeTruthy();
+
+            // 3. Realm-radio focus survives async loadRealmPlayerData re-render
+            const conquestBay = dom.body.querySelector('[data-realm-mode="conquest"]')!;
+            conquestBay.focus();
+            conquestBay.click();
+            expect(dom.document.activeElement?.dataset.realmMode).toBe('conquest');
+
+            resolveRealmLoad({
+                uuid: 'conq-u',
+                playerState: conquestPilot,
+                savedAt: 9_000,
+                snapshots: [],
+            });
+            await new Promise(resolve => setTimeout(resolve, 0));
+
+            const rerenderedConquestBay = dom.body.querySelector('[data-realm-mode="conquest"]')!;
+            expect(dom.document.activeElement).toBe(rerenderedConquestBay);
         } finally {
             hideEnteringOverlay();
             dom.cleanup();

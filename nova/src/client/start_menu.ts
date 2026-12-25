@@ -155,6 +155,13 @@ const REALM_BAY_LABELS: Readonly<Record<NovaGameMode, string>> = {
     conquest: 'CONQUEST',
 };
 
+const REALM_BAY_ARIA_LABELS: Readonly<Record<NovaGameMode, string>> = {
+    story: 'Story & Co-op Universe',
+    ffa_mega: 'Sol Arena — FFA Mega-System',
+    ffa: 'FFA Corridor (Legacy)',
+    conquest: 'Galactic Conquest',
+};
+
 const RETAIL_BUTTON_SPECS = [
     ['New Pilot', '8050', 120, 61, 349, 400],
     ['Open Pilot', '8051', 99, 60, 344, 464],
@@ -256,7 +263,7 @@ async function loadRetailMenuAssets(
 }
 
 function isCompactViewport(): boolean {
-    return typeof window !== 'undefined' && window.innerWidth < 640;
+    return typeof window !== 'undefined' && window.innerWidth <= 640;
 }
 
 function makeRetailButton(
@@ -544,11 +551,32 @@ export class StartMenu {
                 this.root.remove();
                 resolvePromise({ playerState: state, ship, continued });
             };
-            let showMainMenu: (focusLabel?: string) => void;
-            const onRealmSelected = (nextRealm: NovaGameMode) => {
+            let showMainMenu: (focusTarget?: string) => void;
+            const captureFocusedControlSelector = (): string | undefined => {
+                const activeElement = document.activeElement;
+                if (!(activeElement instanceof HTMLElement)
+                    || !this.content.contains(activeElement)) {
+                    return undefined;
+                }
+                if (activeElement.dataset.menuAction) {
+                    return `[data-menu-action="${activeElement.dataset.menuAction}"]`;
+                }
+                if (activeElement.dataset.realmMode) {
+                    return `[data-realm-mode="${activeElement.dataset.realmMode}"]`;
+                }
+                if (activeElement.dataset.conquestFaction) {
+                    return `[data-conquest-faction="${activeElement.dataset.conquestFaction}"]`;
+                }
+                return undefined;
+            };
+            const onRealmSelected = (
+                nextRealm: NovaGameMode,
+                focusSelector?: string,
+            ) => {
                 if (resolved) {
                     return;
                 }
+                const restoredFocus = focusSelector ?? captureFocusedControlSelector();
                 this.selectedGameMode = nextRealm;
                 setActivePlayerRealm(nextRealm);
                 const slot = slots[nextRealm];
@@ -558,7 +586,7 @@ export class StartMenu {
                     );
                 }
                 const seq = ++realmSwitchSeq;
-                showMainMenu();
+                showMainMenu(restoredFocus);
                 if (this.options.loadRealmPlayerData) {
                     const loadPromise = this.options.loadRealmPlayerData(nextRealm).then(loaded => {
                         if (resolved || seq !== realmSwitchSeq) {
@@ -591,7 +619,7 @@ export class StartMenu {
                         }
                         if (this.root.isConnected
                             && this.content.querySelector('[data-menu-action]')) {
-                            showMainMenu();
+                            showMainMenu(captureFocusedControlSelector());
                         }
                     }).catch(() => {
                         // Keep the isolated slot state if the server fetch fails.
@@ -708,12 +736,7 @@ export class StartMenu {
                     || !this.content.querySelector('[data-menu-action]')) {
                     return;
                 }
-                const activeElement = document.activeElement;
-                const focusLabel = activeElement instanceof HTMLElement
-                    && this.content.contains(activeElement)
-                    ? activeElement.dataset.menuAction
-                    : undefined;
-                showMainMenu(focusLabel);
+                showMainMenu(captureFocusedControlSelector());
             };
             this.onViewportModeChange = upgradeVisibleMenu;
             if (needsInitialRealmSync) {
@@ -754,9 +777,9 @@ export class StartMenu {
         ) => void,
         continued: boolean,
         onNewPilotCreated: (state: PlayerState, isCancelled?: () => boolean) => void,
-        showMainMenu: (focusLabel?: string) => void,
-        onRealmSelected: (realm: NovaGameMode) => void,
-        focusLabel?: string,
+        showMainMenu: (focusTarget?: string) => void,
+        onRealmSelected: (realm: NovaGameMode, focusSelector?: string) => void,
+        focusTarget?: string,
         refreshSnapshots?: () => Promise<readonly PlayerSnapshotSummary[]>,
     ) {
         const renderVersion = ++this.menuRenderVersion;
@@ -1027,20 +1050,25 @@ export class StartMenu {
             );
             this.content.appendChild(fallback);
         }
-        if (focusLabel) {
-            window.requestAnimationFrame(() => {
-                const button = this.content.querySelector<HTMLButtonElement>(
-                    `[data-menu-action="${focusLabel}"]`,
-                );
-                button?.focus();
-            });
+        if (focusTarget) {
+            const selector = focusTarget.startsWith('[')
+                ? focusTarget
+                : `[data-menu-action="${focusTarget}"]`;
+            const target = this.content.querySelector<HTMLButtonElement>(selector);
+            if (target && !target.disabled) {
+                target.focus();
+            } else if (target?.disabled) {
+                this.content.querySelector<HTMLButtonElement>(
+                    '[data-realm-mode][aria-checked="true"]',
+                )?.focus();
+            }
         }
     }
 
     private makeGameModeSelectorElement(
         retailLayout: boolean,
         existing: PlayerState | undefined,
-        onRealmSelected: (realm: NovaGameMode) => void,
+        onRealmSelected: (realm: NovaGameMode, focusSelector?: string) => void,
     ): HTMLElement {
         if (this.selectedGameMode === 'conquest' && existing?.conquestFaction) {
             this.selectedConquestFaction = normalizeConquestFaction(
@@ -1073,13 +1101,13 @@ export class StartMenu {
             bay.dataset.realmMode = option.id;
             bay.setAttribute('role', 'radio');
             bay.setAttribute('aria-checked', String(active));
-            bay.setAttribute('aria-label', option.label);
+            bay.setAttribute('aria-label', REALM_BAY_ARIA_LABELS[option.id]);
             bay.title = `${option.label} — ${option.description}`;
             bay.textContent = REALM_BAY_LABELS[option.id];
             bay.tabIndex = active ? 0 : -1;
             bay.addEventListener('click', () => {
                 if (option.id !== this.selectedGameMode) {
-                    onRealmSelected(option.id);
+                    onRealmSelected(option.id, `[data-realm-mode="${option.id}"]`);
                 }
             });
             bay.addEventListener('keydown', event => {
@@ -1092,12 +1120,7 @@ export class StartMenu {
                 if (nextIndex !== undefined) {
                     event.preventDefault();
                     const nextOption = GAME_MODE_OPTIONS[nextIndex];
-                    onRealmSelected(nextOption.id);
-                    window.requestAnimationFrame(() => {
-                        this.content.querySelector<HTMLButtonElement>(
-                            `[data-realm-mode="${nextOption.id}"]`,
-                        )?.focus();
-                    });
+                    onRealmSelected(nextOption.id, `[data-realm-mode="${nextOption.id}"]`);
                 }
             });
             consoleEl.appendChild(bay);

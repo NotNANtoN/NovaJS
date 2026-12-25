@@ -169,6 +169,7 @@ function landingRecoveryDialog(error: unknown, retry: () => Promise<void>): HTML
     panel.setAttribute('role', 'alertdialog');
     panel.setAttribute('aria-modal', 'true');
     panel.setAttribute('aria-labelledby', 'nova-recovery-heading');
+    panel.setAttribute('aria-describedby', 'nova-recovery-message');
 
     const header = document.createElement('div');
     header.className = 'nova-dialog-header';
@@ -181,6 +182,7 @@ function landingRecoveryDialog(error: unknown, retry: () => Promise<void>): HTML
     const body = document.createElement('div');
     body.className = 'nova-dialog-body nova-dialog-body-center';
     const message = document.createElement('p');
+    message.id = 'nova-recovery-message';
     message.className = 'nova-recovery-message';
     message.textContent = `Landing recovery is waiting for the server. Your ship will not resume flight until recovery is confirmed. ${error instanceof Error ? error.message : ''}`;
     body.append(message);
