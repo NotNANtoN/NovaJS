@@ -3,6 +3,17 @@ import * as t from 'io-ts';
 
 const TWO_PI = 2 * Math.PI;
 
+/**
+ * Shortest signed angular difference from `fromAngle` to `toAngle` in `[-PI, PI)`.
+ */
+export function wrapAngleDiff(fromAngle: number, toAngle: number): number {
+    let diff = ((toAngle - fromAngle) % TWO_PI + TWO_PI) % TWO_PI;
+    if (diff >= Math.PI) {
+        diff -= TWO_PI;
+    }
+    return diff === 0 ? 0 : diff;
+}
+
 export const AngleLike = t.type({
     angle: t.number,
 });

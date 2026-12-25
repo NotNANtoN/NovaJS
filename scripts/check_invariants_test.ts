@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
+    checkBrowserImportBoundary,
     checkMacIntoshTextDecoder,
     checkNoImmer,
     checkNumericDebugIds,
@@ -266,6 +267,74 @@ describe('check_invariants', () => {
             expect(specs.some(s => s.includes('nova/src/nova_plugin/esm_helper.ts') && s.includes('../client/widget.js'))).toBeTrue();
             expect(specs.some(s => s.includes('nova/src/nova_plugin/mjs_helper.ts') && s.includes('pixi.js'))).toBeTrue();
             expect(specs.some(s => s.includes('nova/src/nova_plugin/cjs_helper.tsx') && s.includes('../display/overlay.js'))).toBeTrue();
+        });
+    });
+
+    describe('browser-import-boundary', () => {
+        it('catches direct and transitive imports of server-only AI and RL weight modules from browser roots', () => {
+            const clientSystem = writeFixture(tempDir, 'nova/src/nova_plugin/client_system_plugin.ts', `
+                import { BayFighterAIPlugin } from './npc_fighter_ai';
+                import { helper } from './shared_helper';
+                void [BayFighterAIPlugin, helper];
+            `);
+            const sharedHelper = writeFixture(tempDir, 'nova/src/nova_plugin/shared_helper.ts', `
+                import { makeNpc } from './npc_plugin';
+                export const helper = makeNpc;
+            `);
+            const displayMod = writeFixture(tempDir, 'nova/src/display/hud.ts', `
+                import { evalDogfightPolicy } from '../nova_plugin/conquest/dogfight_mlp';
+                export const hud = evalDogfightPolicy;
+            `);
+            const spaceportMod = writeFixture(tempDir, 'nova/src/spaceport/bar.ts', `
+                import { evalMiner } from '../nova_plugin/conquest/miner_mlp';
+                export const bar = evalMiner;
+            `);
+            const browserEntry = writeFixture(tempDir, 'nova/src/browser.ts', `
+                import { evalMacro } from './nova_plugin/conquest/macro_policy_mlp';
+                void evalMacro;
+            `);
+            writeFixture(tempDir, 'nova/src/nova_plugin/npc_fighter_ai.ts', 'export const BayFighterAIPlugin = {};');
+            writeFixture(tempDir, 'nova/src/nova_plugin/npc_plugin.ts', 'export const makeNpc = () => ({});');
+            writeFixture(tempDir, 'nova/src/nova_plugin/conquest/dogfight_mlp.ts', 'export const evalDogfightPolicy = () => {};');
+            writeFixture(tempDir, 'nova/src/nova_plugin/conquest/miner_mlp.ts', 'export const evalMiner = () => {};');
+            writeFixture(tempDir, 'nova/src/nova_plugin/conquest/macro_policy_mlp.ts', 'export const evalMacro = () => {};');
+
+            const violations: Violation[] = [];
+            checkBrowserImportBoundary(
+                [clientSystem, sharedHelper, displayMod, spaceportMod, browserEntry],
+                violations,
+                { root: tempDir, allowlist: new Map() },
+            );
+
+            const specs = violations.map(v => `${v.file}:${v.message}`);
+            expect(specs.some(s => s.includes('client_system_plugin.ts') && s.includes('./npc_fighter_ai'))).toBeTrue();
+            expect(specs.some(s => s.includes('shared_helper.ts') && s.includes('./npc_plugin'))).toBeTrue();
+            expect(specs.some(s => s.includes('display/hud.ts') && s.includes('dogfight_mlp'))).toBeTrue();
+            expect(specs.some(s => s.includes('spaceport/bar.ts') && s.includes('miner_mlp'))).toBeTrue();
+            expect(specs.some(s => s.includes('nova/src/browser.ts') && s.includes('macro_policy_mlp'))).toBeTrue();
+            expect(violations.every(v => v.rule === 'browser-import-boundary')).toBeTrue();
+        });
+
+        it('allows clean browser graphs importing browser-safe bay_fighter_ai and npc_components', () => {
+            const clientSystem = writeFixture(tempDir, 'nova/src/nova_plugin/client_system_plugin.ts', `
+                import { BayFighterAIPlugin } from './bay_fighter_ai';
+                import { GovtComponent } from './npc_components';
+                void [BayFighterAIPlugin, GovtComponent];
+            `);
+            const bayAi = writeFixture(tempDir, 'nova/src/nova_plugin/bay_fighter_ai.ts', `
+                export const BayFighterAIPlugin = {};
+            `);
+            const npcComponents = writeFixture(tempDir, 'nova/src/nova_plugin/npc_components.ts', `
+                export const GovtComponent = {};
+            `);
+
+            const violations: Violation[] = [];
+            checkBrowserImportBoundary([clientSystem, bayAi, npcComponents], violations, {
+                root: tempDir,
+                allowlist: new Map(),
+            });
+
+            expect(violations).toEqual([]);
         });
     });
 

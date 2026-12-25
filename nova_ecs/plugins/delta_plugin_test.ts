@@ -963,4 +963,63 @@ describe('Delta Plugin', () => {
         deltaMaker2.applyDelta(receiver, d3!);
         expect(receiver.components.get(NestedComp)).toEqual({ fuel: 101, nested: { count: 3 } });
     });
+
+    it('returns missing components from applyRemoteDelta so callers can request full state', () => {
+        const HealthComp = new Component<{ hp: number }>('RemoteMissingHealth');
+        const HealthCodec = t.type({ hp: t.number });
+        deltaMaker1.addComponent(HealthComp, { componentType: HealthCodec });
+        deltaMaker2.addComponent(HealthComp, { componentType: HealthCodec });
+
+        const source = new Entity().addComponent(HealthComp, { hp: 100 });
+        deltaMaker1.getDelta(source); // establish baseline
+        source.components.get(HealthComp)!.hp = 80;
+        const patchDelta = deltaMaker1.getDelta(source)!;
+        expect(patchDelta.componentDeltas?.has(HealthComp.name)).toBeTrue();
+
+        // Target entity is missing HealthComp — applyRemoteDelta must report it!
+        const target = new Entity();
+        const missing = deltaMaker2.applyRemoteDelta(target, patchDelta);
+        expect(missing.size).toBe(1);
+        expect([...missing].map(c => c.name)).toEqual([HealthComp.name]);
+    });
+
+    it('scans steady-state components once per getDelta without double-scanning via isDirty', () => {
+        const CounterComp = new Component<{ n: number }>('SingleScanCounter');
+        const CounterCodec = t.type({ n: t.number });
+        let dirtyChecks = 0;
+        deltaMaker1.addComponent(CounterComp, {
+            componentType: CounterCodec,
+            snapshotValue: v => ({ n: v.n }),
+            isSnapshotDirty: (base, cur) => {
+                dirtyChecks++;
+                return base.n !== cur.n;
+            },
+            getDelta: (base, cur) => (
+                base.n !== cur.n ? [{ op: 'replace', path: ['n'], value: cur.n }] : undefined
+            ),
+        });
+
+        const entity = new Entity().addComponent(CounterComp, { n: 0 });
+        // Initial full state establishes baseline and clears dirty flag.
+        expect(deltaMaker1.getDelta(entity)).toBeDefined();
+
+        // Steady-state clean tick: exactly 1 dirty check.
+        dirtyChecks = 0;
+        expect(deltaMaker1.getDelta(entity)).toBeUndefined();
+        expect(dirtyChecks).toBe(1);
+
+        // Steady-state dirty tick: still exactly 1 dirty check (no isDirty + getDelta double scan).
+        dirtyChecks = 0;
+        entity.components.get(CounterComp)!.n = 1;
+        const d1 = deltaMaker1.getDelta(entity);
+        expect(d1?.componentDeltas?.has(CounterComp.name)).toBeTrue();
+        expect(dirtyChecks).toBe(1);
+
+        // Next dirty tick reuses the same checkList with updated in-place baseline.
+        dirtyChecks = 0;
+        entity.components.get(CounterComp)!.n = 2;
+        const d2 = deltaMaker1.getDelta(entity);
+        expect(d2?.componentDeltas?.has(CounterComp.name)).toBeTrue();
+        expect(dirtyChecks).toBe(1);
+    });
 });

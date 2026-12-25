@@ -154,7 +154,6 @@ export function createOutboundMultiplayerSystem(session: MultiplayerSession) {
 
             const delta = new Map<string, EntityDelta>(relayedDeltas);
             const state = new Map<string, EncodedEntity>(relayedStates);
-            let ownedUuids: string[] = [];
 
             // Send states for new entities
             for (let i = 0; i < addedEntities.length; i++) {
@@ -457,10 +456,6 @@ export function createOutboundMultiplayerSystem(session: MultiplayerSession) {
                 changes.remove = remove;
                 send = true;
             }
-            if (ownedUuids.length > 0) {
-                changes.ownedUuids = ownedUuids;
-                send = true;
-            }
             if (inputs.size > 0) {
                 changes.inputs = inputs;
                 session.lastInputSendAt = localTime;
@@ -479,7 +474,6 @@ export function createOutboundMultiplayerSystem(session: MultiplayerSession) {
                     state,
                     delta,
                     remove,
-                    ownedUuids,
                     outboundChat,
                     inputAcksByOwner,
                     encodeReplicatedEntity,

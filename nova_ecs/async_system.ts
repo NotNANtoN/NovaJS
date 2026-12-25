@@ -22,17 +22,35 @@ export class AsyncSystemData {
         DefaultMap<string /* entity uuid */, {
             patches: Patch[][],
             promise: Promise<void>,
-            running?: boolean, // Only meaningful on exclusive systems
+            inFlightCount: number,
         }>> = new DefaultMap(
             () => new DefaultMap(() => {
                 return {
                     patches: [],
                     promise: Promise.resolve(),
-                }
+                    inFlightCount: 0,
+                };
             })
         );
     pendingPatchUuids = new Map<string /* system name */, Set<string>>();
-    done: Promise<void> = Promise.resolve();
+    private activePromises = new Set<Promise<void>>();
+
+    trackPromise(promise: Promise<void>): void {
+        this.activePromises.add(promise);
+        // Attach a settlement listener so failed runs clean up and cannot
+        // poison future `done` awaits or leak unhandled rejections.
+        const cleanup = () => {
+            this.activePromises.delete(promise);
+        };
+        promise.then(cleanup, cleanup);
+    }
+
+    get done(): Promise<void> {
+        if (this.activePromises.size === 0) {
+            return Promise.resolve();
+        }
+        return Promise.all([...this.activePromises]).then(() => undefined);
+    }
 
     hasPendingPatches(systemName: string): boolean {
         const pending = this.pendingPatchUuids.get(systemName);
@@ -50,12 +68,6 @@ export interface AsyncSystemArgs<StepArgTypes extends readonly ArgTypes[]>
     skipIfApplyingPatches?: boolean; // Don't run the system if there are patches to apply from previous runs. Just apply the patches.
     alwaysRunOnEvents?: boolean; // Always run the system on events other than the step event.
     canSkipStep?: (...args: ArgsToData<StepArgTypes>) => boolean;
-    /**
-     * When false, pass step arguments directly without cloning/diffing.
-     * Used by read-only providers such as `ProvideAsync` that mutate live
-     * entity components directly after awaiting. Defaults to true.
-     */
-    isolateArgs?: boolean;
 }
 
 const OptionalStepEvent = Optional(StepEvent);
@@ -82,7 +94,6 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
 
     constructor(systemArgs: AsyncSystemArgs<StepArgTypes>) {
         const alwaysRunOnEvents = systemArgs.alwaysRunOnEvents ?? true;
-        const isolateArgs = systemArgs.isolateArgs ?? true;
         const skipIsolation = systemArgs.args.map(isNonIsolatableArgDescriptor);
         super({
             ...systemArgs,
@@ -95,10 +106,9 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                 }
 
                 const canSkip = step || !alwaysRunOnEvents;
-                if (systemArgs.exclusive && entityStatus.running && canSkip) {
+                if (systemArgs.exclusive && entityStatus.inFlightCount > 0 && canSkip) {
                     return;
                 }
-                entityStatus.running = true; // Only for exclusive systems.
 
                 // Drain queued patches before applying so a stale/failed patch
                 // can never replay on every subsequent frame or wedge exclusive systems.
@@ -109,58 +119,46 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                 if (hasPatches) {
                     entityStatus.patches = [];
                     asyncSystemData.pendingPatchUuids.get(this.name)?.delete(UUID);
-                    try {
-                        for (const patches of queued) {
-                            applyAsyncPatchesSafely(stepArgs, patches);
-                        }
-                    } catch (e) {
-                        entityStatus.running = false;
-                        throw e;
+                    for (const patches of queued) {
+                        applyAsyncPatchesSafely(stepArgs, patches);
                     }
                 }
 
-                let baseSnapshots: unknown[] | undefined;
-                let workingArgs: unknown[];
-                let diffIndices: number[] | undefined;
-                let stepPromise: Promise<void | boolean>;
-                try {
-                    if (willSkip || (canSkip && systemArgs.canSkipStep?.(...stepArgs))) {
-                        entityStatus.running = false;
-                        return;
-                    }
+                if (willSkip || (canSkip && systemArgs.canSkipStep?.(...stepArgs))) {
+                    return;
+                }
 
-                    if (!isolateArgs) {
-                        workingArgs = stepArgs;
+                // Snapshot mutable container arguments before running the async
+                // step so mutations performed asynchronously are isolated from
+                // live world state and can be diffed back as forward patches on
+                // the next synchronous step.
+                const baseSnapshots = new Array<unknown>(stepArgs.length);
+                const workingArgs = new Array<unknown>(stepArgs.length);
+                const diffIndices: number[] = [];
+                for (let i = 0; i < stepArgs.length; i++) {
+                    const arg = stepArgs[i];
+                    if (!skipIsolation[i] && isCloneableContainer(arg)) {
+                        baseSnapshots[i] = cloneValue(arg);
+                        workingArgs[i] = cloneValue(arg);
+                        diffIndices.push(i);
                     } else {
-                        // Snapshot mutable container arguments before running the async
-                        // step so mutations performed asynchronously are isolated from
-                        // live world state and can be diffed back as forward patches on
-                        // the next synchronous step.
-                        baseSnapshots = new Array<unknown>(stepArgs.length);
-                        workingArgs = new Array<unknown>(stepArgs.length);
-                        diffIndices = [];
-                        for (let i = 0; i < stepArgs.length; i++) {
-                            const arg = stepArgs[i];
-                            if (!skipIsolation[i] && isCloneableContainer(arg)) {
-                                baseSnapshots[i] = cloneValue(arg);
-                                workingArgs[i] = cloneValue(arg);
-                                diffIndices.push(i);
-                            } else {
-                                baseSnapshots[i] = arg;
-                                workingArgs[i] = arg;
-                            }
-                        }
+                        baseSnapshots[i] = arg;
+                        workingArgs[i] = arg;
                     }
+                }
 
+                let stepPromise: Promise<void | boolean>;
+                entityStatus.inFlightCount++;
+                try {
                     stepPromise = systemArgs.step(...(workingArgs as typeof stepArgs));
                 } catch (e) {
-                    entityStatus.running = false;
+                    entityStatus.inFlightCount = Math.max(0, entityStatus.inFlightCount - 1);
                     throw e;
                 }
 
-                entityStatus.promise = stepPromise
+                const trackedPromise = stepPromise
                     .then(apply => {
-                        if (!diffIndices || diffIndices.length === 0 || !baseSnapshots) {
+                        if (diffIndices.length === 0) {
                             return;
                         }
                         const shouldApply = apply == null || Boolean(apply);
@@ -185,13 +183,11 @@ export class AsyncSystem<StepArgTypes extends readonly ArgTypes[] = readonly Arg
                         }
                     })
                     .finally(() => {
-                        entityStatus.running = false;
+                        entityStatus.inFlightCount = Math.max(0, entityStatus.inFlightCount - 1);
                     });
 
-                asyncSystemData.done = Promise.all([
-                    asyncSystemData.done,
-                    entityStatus.promise
-                ]).then(() => {/* Ignore non-errors */ });
+                entityStatus.promise = trackedPromise;
+                asyncSystemData.trackPromise(trackedPromise);
             }
         });
     }

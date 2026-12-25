@@ -10,8 +10,7 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 const distPath = path.join(projectRoot, "dist");
 const buildInfoFile = path.join(projectRoot, "nova/src/client/build_info.json");
 
-await rm(path.join(distPath, "chunks"), { recursive: true, force: true });
-await rm(path.join(distPath, "assets"), { recursive: true, force: true });
+await rm(distPath, { recursive: true, force: true });
 await mkdir(distPath, { recursive: true });
 const sourceAssetsDir = path.join(projectRoot, "nova/assets");
 if (existsSync(sourceAssetsDir)) {
@@ -82,7 +81,7 @@ const commonOptions = {
     plugins: [packedPngPlugin(projectRoot)],
     resolveExtensions: [".mjs", ".js", ".ts", ".tsx", ".jsx"],
     sourcemap: true,
-    sourcesContent: true,
+    sourcesContent: process.env.NODE_ENV !== "production",
     target: "es2020",
     tsconfig: path.join(projectRoot, "tsconfig.json"),
 };
@@ -90,9 +89,6 @@ const commonOptions = {
 await Promise.all([
     build({
         ...commonOptions,
-        alias: {
-            path: "path-browserify",
-        },
         chunkNames: "chunks/[name]-[hash]",
         entryPoints: {
             browser_bundle: path.join(projectRoot, "nova/src/browser.ts"),

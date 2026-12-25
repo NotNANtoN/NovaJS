@@ -89,6 +89,14 @@ export class EventMap<K, V> extends Map<K, V> {
         return ev;
     }
 
+    protected onStorageSet(_key: K, _value: V, _isNew: boolean): void {
+        // Optional subclass hook run immediately after Map.set, before event subscribers fire
+    }
+
+    protected onStorageDelete(_key: K, _value: V): void {
+        // Optional subclass hook run immediately after Map.delete, before event subscribers fire
+    }
+
     protected onAfterSet(_key: K, _value: V, _isNew: boolean, _silent: boolean): void {
         // Optional subclass hook (zero-closure fast path for Entity components)
     }
@@ -114,14 +122,20 @@ export class EventMap<K, V> extends Map<K, V> {
     }
     override set(key: K, value: V, silent = false): this {
         const events = this._events;
-        if (!events && this.onAfterSet === EventMap.prototype.onAfterSet) {
+        const hasStorageHook = this.onStorageSet !== EventMap.prototype.onStorageSet;
+        const hasAfterHook = this.onAfterSet !== EventMap.prototype.onAfterSet;
+        if (!events && !hasStorageHook && !hasAfterHook) {
             super.set(key, value);
             return this;
         }
         const needNewCheck = (!silent && Boolean(events?.add.hasSubscribers))
-            || this.onAfterSet !== EventMap.prototype.onAfterSet;
+            || hasStorageHook
+            || hasAfterHook;
         const isNew = needNewCheck ? !this.has(key) : false;
         super.set(key, value);
+        if (hasStorageHook) {
+            this.onStorageSet(key, value, isNew);
+        }
         if (events) {
             const emitAlways = events.setAlways.hasSubscribers;
             const emitSet = !silent && events.set.hasSubscribers;
@@ -133,14 +147,17 @@ export class EventMap<K, V> extends Map<K, V> {
                 if (emitAdd) events.add.next(pair);
             }
         }
-        this.onAfterSet(key, value, isNew, silent);
+        if (hasAfterHook) {
+            this.onAfterSet(key, value, isNew, silent);
+        }
         return this;
     }
     override delete(key: K) {
         const events = this._events;
+        const hasStorageHook = this.onStorageDelete !== EventMap.prototype.onStorageDelete;
         const hasHook = this.onAfterDelete !== EventMap.prototype.onAfterDelete;
         const hasSub = Boolean(events?.delete.hasSubscribers);
-        if (!hasSub && !hasHook) {
+        if (!hasSub && !hasHook && !hasStorageHook) {
             return super.delete(key);
         }
         if (!this.has(key)) {
@@ -148,6 +165,9 @@ export class EventMap<K, V> extends Map<K, V> {
         }
         const val = this.get(key)!;
         const result = super.delete(key);
+        if (hasStorageHook) {
+            this.onStorageDelete(key, val);
+        }
         if (hasSub) {
             events!.delete.next(new Set([[key, val]]));
         }

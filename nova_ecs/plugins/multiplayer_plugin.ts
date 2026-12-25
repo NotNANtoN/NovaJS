@@ -2,6 +2,11 @@ import * as t from 'io-ts';
 import { Plugin } from '../plugin';
 import { World } from '../world';
 import { DeltaPlugin, DeltaResource } from './delta_plugin';
+import {
+    clearGuidanceTargetTrack,
+    GuidanceTargetTrackComponent,
+    RemoteMovementPresentationComponent,
+} from './movement_plugin';
 import { NetworkTimingResource } from './network_timing';
 import { TimeResource, wallClockNow } from './time_plugin';
 import {
@@ -58,9 +63,20 @@ export {
 
 export function multiplayer(
     communicator: Communicator,
-    warn: (message: string) => void = console.warn,
-    options: MultiplayerOptions = {},
+    options?: MultiplayerOptions,
+): Plugin;
+export function multiplayer(
+    communicator: Communicator,
+    warn?: (message: string) => void,
+    options?: MultiplayerOptions,
+): Plugin;
+export function multiplayer(
+    communicator: Communicator,
+    warnOrOptions: ((message: string) => void) | MultiplayerOptions = console.warn,
+    maybeOptions: MultiplayerOptions = {},
 ): Plugin {
+    const warn = typeof warnOrOptions === 'function' ? warnOrOptions : console.warn;
+    const options = typeof warnOrOptions === 'function' ? maybeOptions : warnOrOptions;
     const session = createMultiplayerSession(communicator, warn, options);
     const inboundMultiplayerSystem = createInboundMultiplayerSystem(session);
     const outboundMultiplayerSystem = createOutboundMultiplayerSystem(session);
@@ -109,7 +125,6 @@ export function multiplayer(
         world.addSystem(MessageSystem);
         world.addComponent(MultiplayerData);
         world.singletonEntity.components.set(Comms, {
-            ownedUuids: new Set<string>(),
             uuid: communicator.uuid,
             admins: new Set<string>(['server']),
             lastEntities: new Map<string, string>(),
@@ -124,6 +139,21 @@ export function multiplayer(
             for (const uuid of [...session.predictions.keys()]) session.stopPrediction(uuid);
             for (const peer of [...session.networkTiming.clocks.keys()]) session.networkTiming.resetPeer(peer);
             session.lastClockReplyAt.clear();
+            session.latestInboundMovement.clear();
+            session.hashMismatchSince.clear();
+            session.lastStateHashAt.clear();
+            session.predictionFallbackUntil.clear();
+            for (const entity of world.entities.values()) {
+                const presentation = entity.components.get(RemoteMovementPresentationComponent);
+                if (presentation) {
+                    presentation.snapshots.length = 0;
+                    presentation.clock = undefined;
+                }
+                const track = entity.components.get(GuidanceTargetTrackComponent);
+                if (track) {
+                    clearGuidanceTargetTrack(track);
+                }
+            }
             const comms = world.singletonEntity.components.get(Comms);
             if (comms) {
                 comms.initialStateRequested = false;
@@ -137,6 +167,13 @@ export function multiplayer(
             world.emit(MultiplayerMessageEvent, message);
         });
         peerLeaveSubscription = communicator.peers.leave.subscribe(peer => {
+            if (options.beforePeerLeave) {
+                try {
+                    options.beforePeerLeave(peer, world);
+                } catch (err) {
+                    warn(`beforePeerLeave hook failed for '${peer}': ${err}`);
+                }
+            }
             session.networkTiming.resetPeer(peer);
             session.lastClockReplyAt.delete(peer);
             session.lastStateHashAt.delete(peer);
@@ -171,6 +208,12 @@ export function multiplayer(
             peerLeaveSubscription = undefined;
             connectionSubscription?.unsubscribe();
             connectionSubscription = undefined;
+            for (const uuid of [...session.predictions.keys()]) {
+                session.stopPrediction(uuid);
+            }
+            for (const uuid of [...session.inputQueues.keys()]) {
+                session.endServerInputMode(uuid);
+            }
             world.removeSystem(inboundMultiplayerSystem);
             world.removeSystem(outboundMultiplayerSystem);
             world.removeSystem(MessageSystem);

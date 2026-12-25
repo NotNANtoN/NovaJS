@@ -17,6 +17,7 @@ import { SerializerResource } from './serializer_plugin';
 import {
     applyMovementStateDelta,
     copyMovementState,
+    MovementDriverComponent,
     MovementPhysicsComponent,
     MovementPlugin,
     RemoteMovementPresentationComponent,
@@ -25,6 +26,7 @@ import {
     MovementStateDelta,
     MovementType,
 } from './movement_plugin';
+import { mergeEntityDeltas } from './multiplayer/delta_filters';
 import { TimePlugin, TimeResource } from './time_plugin';
 import { NetworkTimingResource } from './network_timing';
 import {
@@ -1637,5 +1639,288 @@ describe('Multiplayer Plugin', () => {
             .toBeTrue();
         expect(world2.entities.get('planet-2')?.components.get(BarComponent))
             .toEqual({ y: 'Pollux' });
+    });
+
+    it('invokes beforePeerLeave right before deleting a leaving peer\'s entities', async () => {
+        const serverComm = new MockCommunicator('server');
+        const server = new World('server-leave-hook');
+        const captured: Array<{ peer: string; hadShip: boolean; y: string | undefined }> = [];
+
+        await server.addPlugin(multiplayer(serverComm, {
+            beforePeerLeave(peer, world) {
+                const ship = world.entities.get('pilot-ship');
+                captured.push({
+                    peer,
+                    hadShip: ship !== undefined,
+                    y: ship?.components.get(BarComponent)?.y,
+                });
+            },
+        }));
+        server.entities.set('pilot-ship', new Entity()
+            .addComponent(MultiplayerData, { owner: 'pilot-1' })
+            .addComponent(BarComponent, { y: 'unsaved-state' }));
+
+        serverComm.peers.leave.next('pilot-1');
+
+        expect(captured).toEqual([{ peer: 'pilot-1', hadShip: true, y: 'unsaved-state' }]);
+        expect(server.entities.has('pilot-ship')).toBeFalse();
+    });
+
+    it('clears latestInboundMovement on disconnect so reconnecting after room restart does not freeze remote entities', async () => {
+        const clientComm = new MockCommunicator('client');
+        const serverComm = new MockCommunicator('server');
+        const peersMap = new Map([['server', serverComm], ['client', clientComm]]);
+        clientComm.mockPeers = peersMap;
+        serverComm.mockPeers = peersMap;
+        clientComm.peers.current.next(new Set(['server', 'client']));
+        serverComm.peers.current.next(new Set(['server', 'client']));
+
+        const client = new World('client-reconnect');
+        await client.addPlugin(multiplayer(clientComm));
+        client.addComponent(MovementStateComponent);
+        client.resources.get(DeltaResource)!.addComponent(MovementStateComponent, {
+            componentType: MovementState,
+        });
+        client.singletonEntity.components.get(Comms)!.admins = new Set(['server']);
+
+        const makeMove = (x: number): MovementState => ({
+            position: new Position(x, 0),
+            velocity: new Vector(0, 0),
+            rotation: new Angle(0),
+            turning: 0,
+            turnBack: false,
+            accelerating: 0,
+        });
+        const npc = new Entity()
+            .addComponent(MultiplayerData, { owner: 'server' })
+            .addComponent(MovementStateComponent, makeMove(100));
+        client.entities.set('npc-1', npc);
+
+        // High sequence number received before room restart (e.g., sequence = 500).
+        client.singletonEntity.components.get(Comms)!.messages.push({
+            source: 'server',
+            message: {
+                sentAt: 5000,
+                delta: new Map([['npc-1', {
+                    componentStates: new Map([[MovementStateComponent.name, MovementState.encode(makeMove(200))]]),
+                }]]),
+                movementSequences: new Map([['npc-1', 500]]),
+                movementTimestamps: new Map([['npc-1', 5000]]),
+            },
+        });
+        client.step();
+        expect(npc.components.get(RemoteMovementPresentationComponent)?.snapshots.at(-1)?.state.position.x)
+            .toBe(200);
+
+        // Simulate disconnect + room restart (sequences reset to 1).
+        clientComm.connected.next(false);
+        clientComm.connected.next(true);
+
+        client.singletonEntity.components.get(Comms)!.messages.push({
+            source: 'server',
+            message: {
+                sentAt: 100,
+                delta: new Map([['npc-1', {
+                    componentStates: new Map([[MovementStateComponent.name, MovementState.encode(makeMove(350))]]),
+                }]]),
+                movementSequences: new Map([['npc-1', 1]]),
+                movementTimestamps: new Map([['npc-1', 100]]),
+            },
+        });
+        client.step();
+        expect(npc.components.get(RemoteMovementPresentationComponent)?.snapshots.at(-1)?.state.position.x)
+            .toBe(350);
+    });
+
+    it('merges entity deltas cleanly across state replacement, removal, and patch array concatenation', () => {
+        // 1. second.componentStates clears stale componentDeltas and removeComponents for that component.
+        const replaced = mergeEntityDeltas(
+            {
+                componentDeltas: new Map([['A', [{ op: 'replace', path: ['x'], value: 1 }]]]),
+                removeComponents: new Set(['A', 'B']),
+            },
+            {
+                componentStates: new Map([['A', { x: 99 }]]),
+            },
+        );
+        expect(replaced.componentStates?.get('A')).toEqual({ x: 99 });
+        expect(replaced.componentDeltas).toBeUndefined();
+        expect(replaced.removeComponents).toEqual(new Set(['B']));
+
+        // 2. second.removeComponents clears stale componentStates and componentDeltas for that component.
+        const removed = mergeEntityDeltas(
+            {
+                componentStates: new Map([['A', { x: 1 }]]),
+                componentDeltas: new Map([['A', [{ op: 'replace', path: ['x'], value: 2 }]]]),
+            },
+            {
+                removeComponents: new Set(['A']),
+            },
+        );
+        expect(removed.componentStates).toBeUndefined();
+        expect(removed.componentDeltas).toBeUndefined();
+        expect(removed.removeComponents).toEqual(new Set(['A']));
+
+        // 3. Patch arrays for the same component are concatenated in order.
+        const concatenated = mergeEntityDeltas(
+            {
+                componentDeltas: new Map([['A', [{ op: 'replace', path: ['a'], value: 1 }]]]),
+            },
+            {
+                componentDeltas: new Map([['A', [{ op: 'replace', path: ['b'], value: 2 }]]]),
+            },
+        );
+        expect(concatenated.componentDeltas?.get('A')).toEqual([
+            { op: 'replace', path: ['a'], value: 1 },
+            { op: 'replace', path: ['b'], value: 2 },
+        ]);
+    });
+
+    it('sanitizes relayed chat entries, overwrites spoofed sender, and rejects non-admin client state injection', () => {
+        const warnings: string[] = [];
+        const serverComm = new MockCommunicator('server');
+        const clientComm = new MockCommunicator('client');
+        const attackerComm = new MockCommunicator('attacker');
+        const peersMap = new Map([
+            ['server', serverComm],
+            ['client', clientComm],
+            ['attacker', attackerComm],
+        ]);
+        const peerSet = new Set(['server', 'client', 'attacker']);
+        for (const c of peersMap.values()) {
+            c.mockPeers = peersMap;
+            c.peers.current.next(peerSet);
+        }
+
+        const server = new World('server-sec');
+        server.addPlugin(multiplayer(serverComm, msg => warnings.push(msg)));
+        server.addComponent(BarComponent);
+        server.resources.get(DeltaResource)!.addComponent(BarComponent, { componentType: t.type({ y: t.string }) });
+        server.singletonEntity.components.get(Comms)!.admins = new Set(['server']);
+
+        const client = new World('client-sec');
+        client.addPlugin(multiplayer(clientComm, msg => warnings.push(msg)));
+        client.addComponent(BarComponent);
+        client.resources.get(DeltaResource)!.addComponent(BarComponent, { componentType: t.type({ y: t.string }) });
+        client.singletonEntity.components.get(Comms)!.admins = new Set(['server']);
+
+        const receivedChat: Array<{ from: string; kind?: string; text: string }> = [];
+        client.addSystem(new System({
+            name: 'ObserveChat',
+            events: [ChatMessageEvent],
+            args: [ChatMessageEvent] as const,
+            step(entry) {
+                receivedChat.push({ from: entry.from, kind: entry.kind, text: entry.text });
+            },
+        }));
+
+        // Attacker tries to spoof chat from 'server' with kind='security' and oversized text.
+        server.singletonEntity.components.get(Comms)!.messages.push({
+            source: 'attacker',
+            message: {
+                chat: [{
+                    id: 'spoof-1',
+                    from: 'server',
+                    fromName: 'Admin\nFake',
+                    to: 'all',
+                    text: 'X'.repeat(600),
+                    time: 1000,
+                    kind: 'security',
+                }],
+            },
+        });
+        server.step();
+        client.step();
+
+        expect(receivedChat.length).toBe(1);
+        expect(receivedChat[0].from).toBe('attacker');
+        expect(receivedChat[0].kind).toBe('chat');
+        expect(receivedChat[0].text.length).toBe(500);
+
+        // Attacker tries to inject entity state directly to client in a server-managed room.
+        const fakeEntity = new Entity()
+            .addComponent(MultiplayerData, { owner: 'attacker' })
+            .addComponent(BarComponent, { y: 'injected' });
+        const encodedFake = client.resources.get(SerializerResource)!.encode(fakeEntity);
+        client.singletonEntity.components.get(Comms)!.messages.push({
+            source: 'attacker',
+            message: {
+                state: new Map([['injected-entity', encodedFake]]),
+            },
+        });
+        client.step();
+        expect(client.entities.has('injected-entity')).toBeFalse();
+        expect(warnings.some(w => w.includes('Non-admin'))).toBeTrue();
+    });
+
+    it('stops prediction drivers and server input queues when multiplayer plugin is removed', async () => {
+        const serverComm = new MockCommunicator('server');
+        const clientComm = new MockCommunicator('client');
+        const peersMap = new Map([['server', serverComm], ['client', clientComm]]);
+        serverComm.mockPeers = peersMap;
+        clientComm.mockPeers = peersMap;
+        serverComm.peers.current.next(new Set(['server', 'client']));
+        clientComm.peers.current.next(new Set(['server', 'client']));
+
+        const client = new World('client-remove');
+        const clientMp = multiplayer(clientComm, { inputPrediction: true });
+        await client.addPlugin(clientMp);
+        client.addComponent(MovementStateComponent);
+        client.addComponent(MovementPhysicsComponent);
+        client.resources.get(DeltaResource)!.addComponent(MovementStateComponent, {
+            componentType: MovementState,
+        });
+        client.singletonEntity.components.get(Comms)!.admins = new Set(['server']);
+
+        const ship = new Entity()
+            .addComponent(MultiplayerData, { owner: 'client' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                turning: 0,
+                turnBack: false,
+                accelerating: 0,
+            })
+            .addComponent(MovementPhysicsComponent, {
+                maxVelocity: 300,
+                turnRate: 3,
+                acceleration: 200,
+                movementType: MovementType.INERTIAL,
+            });
+        client.entities.set('ship-1', ship);
+        client.step();
+        expect(ship.components.has(MovementDriverComponent)).toBeTrue();
+
+        await client.removePlugin(clientMp);
+        expect(ship.components.has(MovementDriverComponent)).toBeFalse();
+    });
+
+    it('requests full state when applyRemoteDelta encounters a missing component on an existing entity', () => {
+        world1.singletonEntity.components.get(Comms)!.admins = new Set(['world1 uuid']);
+        world2.singletonEntity.components.get(Comms)!.admins = new Set(['world1 uuid']);
+
+        const entityOnServer = new Entity()
+            .addComponent(MultiplayerData, { owner: 'world1 uuid' })
+            .addComponent(BarComponent, { y: 'initial' });
+        world1.entities.set('e-heal', entityOnServer);
+        world1.step();
+        world2.step();
+
+        // Simulate missing component on client (e.g., dropped add or unhashed component).
+        const entityOnClient = world2.entities.get('e-heal')!;
+        entityOnClient.components.delete(BarComponent);
+        expect(entityOnClient.components.has(BarComponent)).toBeFalse();
+
+        // Server sends an incremental patch delta for BarComponent.
+        entityOnServer.components.get(BarComponent)!.y = 'updated';
+        world1.step();
+        // Client applies delta -> detects missing BarComponent -> requests full state.
+        world2.step();
+        // Server answers requestState -> client self-heals BarComponent.
+        world1.step();
+        world2.step();
+
+        expect(world2.entities.get('e-heal')?.components.get(BarComponent)).toEqual({ y: 'updated' });
     });
 });

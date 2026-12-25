@@ -1,4 +1,4 @@
-import { BOUNDARY } from '../../datatypes/position';
+import { BOUNDARY, wrappedAxisDistance } from '../../datatypes/position';
 import { InterestKernel } from '../../spatial_kernels';
 import { MovementState, MovementStateComponent } from '../movement_plugin';
 import {
@@ -9,10 +9,7 @@ import {
     ReplicatedEntry,
 } from './types';
 
-export function wrappedAxisDistance(a: number, b: number): number {
-    const direct = Math.abs(a - b);
-    return Math.min(direct, BOUNDARY * 2 - direct);
-}
+export { wrappedAxisDistance };
 
 export function coordsWithinRadius(
     ax: number,

@@ -4,9 +4,6 @@
     "nova/server.ts",
     "nova/src/browser.ts",
     "nova/src/server/parsing/nova_parse_worker.ts",
-    "scripts/build.mjs",
-    "scripts/test.mjs",
-    "scripts/check_invariants.ts",
     "scripts/bench_perf.ts",
     "scripts/pixi_browser_entry.mjs",
     "scripts/xmldom_browser_shim.mjs",
@@ -22,8 +19,6 @@
     "scripts/**/*.{ts,mjs}"
   ],
   "ignore": [
-    "dist/**",
-    "nova_ecs/demo/**",
-    "novaparse/test/**"
+    "nova_ecs/demo/**"
   ]
 }

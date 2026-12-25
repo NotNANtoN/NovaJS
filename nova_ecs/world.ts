@@ -157,18 +157,37 @@ export class World {
      * Remove all plugins in reverse order as they were added to the `World` by
      * calling their corresponding `removePlugin` functions (if present). This
      * does not remove plugins passed to World as `basePlugins` when it was
-     * constructed.
+     * constructed. Continues tearing down remaining plugins if one fails and
+     * rethrows any collected error(s) afterwards.
      */
     async removeAllPlugins() {
         const plugins = [...this.plugins].reverse().filter(p => !this.basePlugins.has(p));
+        const errors: unknown[] = [];
         for (const plugin of plugins) {
-            await this.removePlugin(plugin);
+            try {
+                const res = this.removePluginInternal(plugin);
+                if (isPromise(res)) {
+                    await res;
+                }
+            } catch (err) {
+                errors.push(err);
+            }
+        }
+        if (errors.length === 1) {
+            throw errors[0];
+        }
+        if (errors.length > 1) {
+            throw new AggregateError(
+                errors,
+                `Failed to remove ${errors.length} plugins from ${this.toString()}`,
+            );
         }
     }
 
     /**
      * Add a plugin to the `World` if it is not already added by calling its
-     * `build` function with `this` instance of the `World`.
+     * `build` function with `this` instance of the `World`. Rolls back
+     * registration if `build` throws or rejects.
      */
     async addPlugin(plugin: Plugin) {
         // TODO: Namespace component and system names? Perhaps use ':' or '/' to
@@ -180,34 +199,87 @@ export class World {
         }
 
         this.plugins.add(plugin);
-        const pluginPromise = plugin.build(this);
+        let pluginPromise: void | Promise<void>;
+        try {
+            pluginPromise = plugin.build(this);
+        } catch (err) {
+            this.plugins.delete(plugin);
+            this.pluginPromises.delete(plugin);
+            throw err;
+        }
         if (isPromise(pluginPromise)) {
             this.pluginPromises.set(plugin, pluginPromise);
-            await pluginPromise;
+            try {
+                await pluginPromise;
+            } catch (err) {
+                this.plugins.delete(plugin);
+                this.pluginPromises.delete(plugin);
+                throw err;
+            }
         }
     }
 
-    /**
-     * Remove a plugin from the world by calling its `remove` function. If a
-     * plugin does not implement a `remove` function, this does nothing.
-     */
-    async removePlugin(plugin: Plugin): Promise<boolean> {
-        // TODO: Track what systems and resources a plugin adds and remove them
-        // automatically (if a plugin does not implement `removePlugin`) as long
-        // as no other plugins use them?
-
-        // Wait for the plugin to finish building before removing it since this
-        // can not be interrupted.
-        if (this.pluginPromises.has(plugin)) {
-            await this.pluginPromises.get(plugin)!;
+    private removePluginInternal(plugin: Plugin): boolean | Promise<boolean> {
+        const pending = this.pluginPromises.get(plugin);
+        if (pending) {
+            return (async () => {
+                try {
+                    await pending;
+                } catch {
+                    this.plugins.delete(plugin);
+                    this.pluginPromises.delete(plugin);
+                    return false;
+                }
+                return this.finishRemovePlugin(plugin);
+            })();
         }
-        if (plugin.remove != null) {
-            plugin.remove(this); 
+        return this.finishRemovePlugin(plugin);
+    }
+
+    private finishRemovePlugin(plugin: Plugin): boolean | Promise<boolean> {
+        if (!this.plugins.has(plugin)) {
+            this.pluginPromises.delete(plugin);
+            return false;
+        }
+        if (plugin.remove == null) {
             this.plugins.delete(plugin);
             this.pluginPromises.delete(plugin);
-            return true;
+            return false;
         }
-        return false;
+        let removeResult: void | Promise<void>;
+        try {
+            removeResult = plugin.remove(this);
+        } catch (err) {
+            this.plugins.delete(plugin);
+            this.pluginPromises.delete(plugin);
+            throw err;
+        }
+        if (isPromise(removeResult)) {
+            return removeResult.then(
+                () => {
+                    this.plugins.delete(plugin);
+                    this.pluginPromises.delete(plugin);
+                    return true;
+                },
+                (err) => {
+                    this.plugins.delete(plugin);
+                    this.pluginPromises.delete(plugin);
+                    throw err;
+                },
+            );
+        }
+        this.plugins.delete(plugin);
+        this.pluginPromises.delete(plugin);
+        return true;
+    }
+
+    /**
+     * Remove a plugin from the world by calling its `remove` function (if
+     * present) and unregistering it from `this.plugins`.
+     */
+    async removePlugin(plugin: Plugin): Promise<boolean> {
+        const result = this.removePluginInternal(plugin);
+        return isPromise(result) ? await result : result;
     }
 
     /**

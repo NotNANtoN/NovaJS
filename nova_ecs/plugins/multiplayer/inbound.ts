@@ -22,6 +22,7 @@ import {
     restoreEntityClientIntents,
 } from './policy';
 import {
+    ChatMessageEntry,
     ChatMessageEvent,
     Comms,
     InboundMultiplayerPhase,
@@ -34,6 +35,69 @@ import { applyInboundEntityStates, InboundMessageContext } from './inbound_state
 import { applyInboundEntityDeltas, reconcilePredictionAndStateHashes } from './inbound_deltas';
 
 const INITIAL_STATE_RETRY_MS = 500;
+const MAX_CHAT_ENTRIES_PER_MESSAGE = 10;
+const MAX_CHAT_TEXT_LENGTH = 500;
+const MAX_CHAT_FROM_NAME_LENGTH = 64;
+const MAX_CHAT_ID_LENGTH = 128;
+const MAX_CHAT_TO_LENGTH = 128;
+const MAX_CHAT_SYSTEM_LENGTH = 64;
+const CLIENT_ALLOWED_CHAT_KINDS = new Set<NonNullable<ChatMessageEntry['kind']>>([
+    'chat',
+    'sos',
+    'coords',
+    'wing',
+]);
+
+function stripChatControlChars(raw: string, maxLen: number): string {
+    let out = '';
+    for (let i = 0; i < raw.length; i++) {
+        const code = raw.charCodeAt(i);
+        out += (code < 0x20 || code === 0x7f) ? ' ' : raw[i];
+    }
+    return out.trim().slice(0, maxLen);
+}
+
+function sanitizeInboundChatEntry(
+    entry: ChatMessageEntry,
+    source: string,
+    peerIsAdmin: boolean,
+    nowMs: number,
+): ChatMessageEntry | undefined {
+    const text = stripChatControlChars(entry.text, MAX_CHAT_TEXT_LENGTH);
+    if (!text) {
+        return undefined;
+    }
+    const from = peerIsAdmin ? entry.from.slice(0, MAX_CHAT_ID_LENGTH) : source;
+    const fromName = stripChatControlChars(entry.fromName, MAX_CHAT_FROM_NAME_LENGTH) || 'Captain';
+    const id = entry.id.slice(0, MAX_CHAT_ID_LENGTH);
+    const to = entry.to.slice(0, MAX_CHAT_TO_LENGTH);
+    const time = Number.isFinite(entry.time) ? entry.time : nowMs;
+    const sanitized: ChatMessageEntry = {
+        id,
+        from,
+        fromName,
+        to,
+        text,
+        time,
+    };
+    if (entry.kind !== undefined) {
+        sanitized.kind = peerIsAdmin || CLIENT_ALLOWED_CHAT_KINDS.has(entry.kind)
+            ? entry.kind
+            : 'chat';
+    }
+    if (entry.system !== undefined) {
+        const sys = stripChatControlChars(entry.system, MAX_CHAT_SYSTEM_LENGTH);
+        if (sys) {
+            sanitized.system = sys;
+        }
+    }
+    if (entry.coords !== undefined
+        && Number.isFinite(entry.coords[0])
+        && Number.isFinite(entry.coords[1])) {
+        sanitized.coords = [entry.coords[0], entry.coords[1]];
+    }
+    return sanitized;
+}
 
 export function createInboundMultiplayerSystem(session: MultiplayerSession) {
     const {
@@ -391,12 +455,34 @@ export function createInboundMultiplayerSystem(session: MultiplayerSession) {
 
                 // Handle chat messages
                 if (message.chat && message.chat.length > 0) {
-                    for (const entry of message.chat) {
-                        if (isAdmin) {
-                            relayedChat.push(entry);
-                        } else {
-                            if (entry.to === comms.uuid || entry.to === 'all' || entry.from === comms.uuid) {
-                                emit(ChatMessageEvent, entry);
+                    const hasRemoteAdmin = !isAdmin && [...comms.admins].some(
+                        admin => admin !== comms.uuid
+                            && communicator.peers.current.value.has(admin),
+                    );
+                    if (!isAdmin && !peerIsAdmin && hasRemoteAdmin) {
+                        warn(`Non-admin '${source}' tried to send direct chat to client '${comms.uuid}'`);
+                    } else {
+                        const limit = peerIsAdmin
+                            ? message.chat.length
+                            : Math.min(message.chat.length, MAX_CHAT_ENTRIES_PER_MESSAGE);
+                        for (let i = 0; i < limit; i++) {
+                            const sanitized = sanitizeInboundChatEntry(
+                                message.chat[i],
+                                source,
+                                peerIsAdmin,
+                                localTime,
+                            );
+                            if (!sanitized) {
+                                continue;
+                            }
+                            if (isAdmin) {
+                                relayedChat.push(sanitized);
+                            } else if (
+                                sanitized.to === comms.uuid
+                                || sanitized.to === 'all'
+                                || sanitized.from === comms.uuid
+                            ) {
+                                emit(ChatMessageEvent, sanitized);
                             }
                         }
                     }
@@ -514,6 +600,9 @@ export function createInboundMultiplayerSystem(session: MultiplayerSession) {
             if (fullStateRequests.size > 0) {
                 // Request state from a (maybe) trusted source
                 for (const [source, uuids] of fullStateRequests) {
+                    if (uuids.size === 0) {
+                        continue;
+                    }
                     sendMessage({
                         requestState: {
                             uuids, invert: false,

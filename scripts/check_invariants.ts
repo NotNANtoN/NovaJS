@@ -51,6 +51,29 @@ const SERVER_FORBIDDEN_IMPORTS = [
     /^@pixi\/sound(?:\/|$)/,
 ];
 
+const BROWSER_FORBIDDEN_IMPORTS = [
+    /(?:^|\/)npc_plugin(?:\.(?:[cm]?js|tsx?))?$/,
+    /(?:^|\/)npc_fighter_ai(?:\.(?:[cm]?js|tsx?))?$/,
+    /(?:^|\/)conquest\/dogfight_mlp(?:\.(?:[cm]?js|tsx?))?$/,
+    /(?:^|\/)conquest\/miner_mlp(?:\.(?:[cm]?js|tsx?))?$/,
+    /(?:^|\/)conquest\/macro_policy_mlp(?:\.(?:[cm]?js|tsx?))?$/,
+    /(?:^|\/)conquest\/rl_bot_config(?:\.(?:[cm]?js|tsx?))?$/,
+    /(?:^|\/)conquest\/unified_ffa_brain(?:\.(?:[cm]?js|tsx?))?$/,
+    /(?:^|\/)conquest\/[^/]*_weights\.json$/,
+    /(?:^|\/)server(?:\/|$)/,
+];
+
+const BROWSER_FORBIDDEN_RESOLVED_FILES = new Set([
+    'nova/server.ts',
+    'nova/src/nova_plugin/npc_plugin.ts',
+    'nova/src/nova_plugin/npc_fighter_ai.ts',
+    'nova/src/nova_plugin/conquest/dogfight_mlp.ts',
+    'nova/src/nova_plugin/conquest/miner_mlp.ts',
+    'nova/src/nova_plugin/conquest/macro_policy_mlp.ts',
+    'nova/src/nova_plugin/conquest/rl_bot_config.ts',
+    'nova/src/nova_plugin/conquest/unified_ffa_brain.ts',
+]);
+
 const MONOREPO_PREFIXES = [
     'nova/',
     'nova_ecs/',
@@ -65,6 +88,11 @@ const MACROMAN_ENCODING_ALIASES = /^(?:macintosh|mac|x-mac-roman|csmacintosh)$/i
  * Zero server -> client/display/spaceport/pixi leaks are permitted.
  */
 export const DEFAULT_SERVER_BOUNDARY_ALLOWLIST: ReadonlyMap<string, ReadonlySet<string>> = new Map();
+
+/**
+ * Zero browser -> server-only AI / RL weight leaks are permitted.
+ */
+export const DEFAULT_BROWSER_BOUNDARY_ALLOWLIST: ReadonlyMap<string, ReadonlySet<string>> = new Map();
 
 /**
  * Narrow allowlist for Provide() calls that intentionally attach a component
@@ -629,6 +657,103 @@ export function checkServerImportBoundary(
     }
 }
 
+function isForbiddenBrowserImport(spec: string, resolvedRel?: string): boolean {
+    if (BROWSER_FORBIDDEN_IMPORTS.some(pattern => pattern.test(spec))) {
+        return true;
+    }
+    if (resolvedRel) {
+        if (
+            BROWSER_FORBIDDEN_RESOLVED_FILES.has(resolvedRel)
+            || resolvedRel.startsWith('nova/src/server/')
+            || /^nova\/src\/nova_plugin\/conquest\/[^/]*_weights\.json$/.test(resolvedRel)
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+export function checkBrowserImportBoundary(
+    prodFiles: string[],
+    violations: Violation[],
+    options: {
+        root?: string;
+        allowlist?: ReadonlyMap<string, ReadonlySet<string>>;
+    } = {},
+): void {
+    const root = options.root ?? REPO_ROOT;
+    const allowlist = options.allowlist ?? DEFAULT_BROWSER_BOUNDARY_ALLOWLIST;
+
+    const browserEntryFiles = prodFiles.filter(f => {
+        const rel = normalizeRel(root, f);
+        return rel === 'nova/src/browser.ts'
+            || rel === 'nova/src/nova_plugin/client_system_plugin.ts'
+            || rel.startsWith('nova/src/client/')
+            || rel.startsWith('nova/src/display/')
+            || rel.startsWith('nova/src/spaceport/');
+    });
+
+    const visited = new Set<string>();
+    const reportedEdges = new Set<string>();
+    const queue: Array<{ file: string; origin: string }> = browserEntryFiles.map(file => ({
+        file,
+        origin: normalizeRel(root, file),
+    }));
+
+    while (queue.length > 0) {
+        const current = queue.shift()!;
+        const relPath = normalizeRel(root, current.file);
+        if (visited.has(relPath)) {
+            continue;
+        }
+        visited.add(relPath);
+
+        if (!/\.(?:ts|tsx|js|mjs|cjs)$/.test(current.file)) {
+            continue;
+        }
+
+        const content = readFileSync(current.file, 'utf8');
+        const sourceFile = ts.createSourceFile(current.file, content, ts.ScriptTarget.Latest, true);
+        const imports = extractModuleImports(sourceFile);
+
+        for (const imp of imports) {
+            if (imp.isTypeOnly && relPath !== current.origin) {
+                continue;
+            }
+            const resolved = resolveLocalModule(current.file, imp.spec, root);
+            const resolvedRel = resolved ? normalizeRel(root, resolved) : undefined;
+
+            if (isForbiddenBrowserImport(imp.spec, resolvedRel)) {
+                if (imp.isTypeOnly) {
+                    continue;
+                }
+                const allowedSpecs = allowlist.get(relPath);
+                if (allowedSpecs?.has(imp.spec)) {
+                    continue;
+                }
+                const edgeKey = `${relPath}:${imp.line}:${imp.spec}`;
+                if (!reportedEdges.has(edgeKey)) {
+                    reportedEdges.add(edgeKey);
+                    const viaNote = relPath === current.origin
+                        ? ''
+                        : ` (reachable from ${current.origin})`;
+                    violations.push({
+                        rule: 'browser-import-boundary',
+                        file: relPath,
+                        line: imp.line,
+                        message: `Browser graph imports forbidden server-only AI/RL dependency "${imp.spec}"${viaNote}`,
+                    });
+                }
+                continue;
+            }
+
+            if (resolved && resolvedRel && !visited.has(resolvedRel)) {
+                queue.push({ file: resolved, origin: current.origin });
+            }
+        }
+    }
+}
+
 export function checkNumericDebugIds(
     violations: Violation[],
     options: { root?: string; objectsDir?: string } = {},
@@ -840,6 +965,7 @@ export function runAllInvariants(root: string = REPO_ROOT): { prodFileCount: num
     const violations: Violation[] = [];
     checkSingletonStepSystems(prodTsFiles, violations, { root });
     checkServerImportBoundary(prodTsFiles, violations, { root });
+    checkBrowserImportBoundary(prodTsFiles, violations, { root });
     checkNumericDebugIds(violations, { root });
     checkMacIntoshTextDecoder(violations, { root });
     checkTsSuppressions(prodTsFiles, violations, { root });
@@ -862,5 +988,5 @@ if (isEntrypoint) {
         }
         process.exit(1);
     }
-    console.log(`All 6 invariant checks passed across ${prodFileCount} production TypeScript files.`);
+    console.log(`All 7 invariant checks passed across ${prodFileCount} production TypeScript files.`);
 }

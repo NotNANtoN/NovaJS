@@ -30,7 +30,6 @@ export interface OutboundInterestContext {
     readonly state: Map<string, EncodedEntity>;
     readonly delta: Map<string, EntityDelta>;
     readonly remove: string[];
-    readonly ownedUuids: string[];
     readonly outboundChat: ChatMessageEntry[];
     readonly inputAcksByOwner: DefaultMap<string, Map<string, InputAck>>;
     readonly encodeReplicatedEntity: (entity: Entity, uuid: string, owner: string) => EncodedEntity;
@@ -48,7 +47,6 @@ export function sendInterestManagedChangesForPeers(ctx: OutboundInterestContext)
         state,
         delta,
         remove,
-        ownedUuids,
         outboundChat,
         inputAcksByOwner,
         encodeReplicatedEntity,
@@ -223,10 +221,6 @@ export function sendInterestManagedChangesForPeers(ctx: OutboundInterestContext)
                 }
                 if (peerRemove && peerRemove.length > 0) {
                     peerChanges.remove = peerRemove;
-                    peerSend = true;
-                }
-                if (ownedUuids.length > 0) {
-                    peerChanges.ownedUuids = ownedUuids;
                     peerSend = true;
                 }
                 if (inputAcksByOwner.has(peer)) {

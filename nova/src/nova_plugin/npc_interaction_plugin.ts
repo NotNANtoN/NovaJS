@@ -12,9 +12,8 @@ import { broadcastChat, ChatMessageEvent, ChatMessageEntry, Comms, MultiplayerDa
 import { PlayerShipSelector } from './player_ship_plugin';
 import { PlayerStateComponent } from './player_state';
 import { ShipDataComponent } from './ship_plugin';
-import { GovtComponent } from './npc_plugin';
+import { GovtComponent, NpcCombatRoleComponent } from './npc_components';
 import { GovernmentFlags, GovernmentRelationResource, relation } from './govt_relations';
-import { NpcCombatRoleComponent } from './npc_components';
 import { NpcTrafficComponent } from './npc_traffic_plugin';
 import { MiningShipComponent } from './miner_ai';
 import { PlanetComponent } from './planet_plugin';

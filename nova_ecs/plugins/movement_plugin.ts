@@ -2,7 +2,7 @@ import * as t from 'io-ts';
 import { Entities } from '../arg_types';
 import { EntityMap } from '../entity_map';
 import { Component } from '../component';
-import { Angle, AngleType } from '../datatypes/angle';
+import { Angle, AngleType, wrapAngleDiff } from '../datatypes/angle';
 import { BOUNDARY, Position, PositionType, wrapCoordinate } from '../datatypes/position';
 import { Vector, VectorLike, VectorType } from '../datatypes/vector';
 import { Entity } from '../entity';
@@ -788,14 +788,6 @@ function shortestWrappedDelta(from: number, to: number): number {
         delta += WORLD_PERIOD;
     }
     return delta;
-}
-
-function wrapAngleDiff(fromAngle: number, toAngle: number): number {
-    let diff = ((toAngle - fromAngle) % TWO_PI + TWO_PI) % TWO_PI;
-    if (diff >= Math.PI) {
-        diff -= TWO_PI;
-    }
-    return diff;
 }
 
 function interpolateMovementState(

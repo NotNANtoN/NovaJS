@@ -10,7 +10,7 @@ import {
     GovernmentRelationStore,
 } from "./govt_relations";
 import { GovtComponent, GovtData } from "./npc_components";
-import { BayFighterAIPlugin } from "./npc_fighter_ai";
+import { BayFighterAIPlugin } from "./bay_fighter_ai";
 import { createProvocationState, ProvocationResource } from "./npc_hostility";
 import {
     PersComponent,

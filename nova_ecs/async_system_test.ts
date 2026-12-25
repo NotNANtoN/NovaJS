@@ -877,4 +877,85 @@ describe('async system', () => {
         world.step();
         expect(entity.components.get(FOO_COMPONENT)!.x).toBe(77);
     });
+
+    it('does not permanently poison AsyncSystemData.done after a rejected async step', async () => {
+        let attempt = 0;
+        const asyncSystem = new AsyncSystem({
+            name: 'RejectThenSucceedSystem',
+            exclusive: true,
+            args: [FOO_COMPONENT] as const,
+            step: async (foo) => {
+                attempt++;
+                await sleep(10);
+                if (attempt === 1) {
+                    throw new Error('transient async failure');
+                }
+                foo.x = 42;
+            },
+        });
+        world.addSystem(asyncSystem);
+
+        const entity = new Entity().addComponent(FOO_COMPONENT, { x: 1 });
+        world.entities.set('e-reject', entity);
+
+        // First run rejects.
+        world.step();
+        const firstDone = world.resources.get(AsyncSystemResource)!.done;
+        clock.tick(11);
+        await expectAsync(firstDone).toBeRejectedWithError('transient async failure');
+
+        // Second run must resolve cleanly (done is NOT permanently poisoned).
+        world.step();
+        const secondDone = world.resources.get(AsyncSystemResource)!.done;
+        clock.tick(11);
+        await expectAsync(secondDone).toBeResolved();
+        world.step();
+        expect(entity.components.get(FOO_COMPONENT)!.x).toBe(42);
+    });
+
+    it('keeps exclusive: true enforced when an overlapping event run finishes before a slow step run', async () => {
+        const TriggerEvent = new EcsEvent<string>('OverlapTrigger');
+        const started: string[] = [];
+        const resolvers: Array<() => void> = [];
+
+        const asyncSystem = new AsyncSystem({
+            name: 'ExclusiveOverlapSystem',
+            exclusive: true,
+            events: [StepEvent, TriggerEvent],
+            args: [FOO_COMPONENT, Optional(TriggerEvent)] as const,
+            step: async (_foo, trigger) => {
+                started.push(trigger ?? 'step');
+                await new Promise<void>(resolve => {
+                    resolvers.push(resolve);
+                });
+            },
+        });
+        world.addSystem(asyncSystem);
+        world.entities.set('e-overlap', new Entity().addComponent(FOO_COMPONENT, { x: 0 }));
+
+        // Step 1 starts a slow step run (inFlightCount = 1).
+        world.step();
+        expect(started).toEqual(['step']);
+
+        // Event fires while step 1 is still in flight (alwaysRunOnEvents = true -> inFlightCount = 2).
+        world.emitNow(TriggerEvent, 'evt');
+        expect(started).toEqual(['step', 'evt']);
+
+        // Event run finishes FIRST (inFlightCount drops 2 -> 1, still > 0!).
+        resolvers[1]();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // Next world.step() MUST STILL skip because step 1 is still in flight!
+        world.step();
+        expect(started).toEqual(['step', 'evt']);
+
+        // Once step 1 finishes (inFlightCount drops 1 -> 0), the next step runs.
+        resolvers[0]();
+        await world.resources.get(AsyncSystemResource)?.done;
+        world.step();
+        expect(started).toEqual(['step', 'evt', 'step']);
+        resolvers[2]();
+        await world.resources.get(AsyncSystemResource)?.done;
+    });
 });

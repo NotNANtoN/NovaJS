@@ -12,6 +12,48 @@ export function wrapCoordinate(n: number): number {
     return mod((n + BOUNDARY), (BOUNDARY * 2)) - BOUNDARY;
 }
 
+/**
+ * Shortest unsigned distance between two coordinates on the toroidal
+ * `[-boundary, boundary)` axis.
+ */
+export function wrappedAxisDistance(a: number, b: number, boundary = BOUNDARY): number {
+    let d = Math.abs(a - b);
+    const span = boundary * 2;
+    if (d > span) {
+        d %= span;
+    }
+    return d > boundary ? span - d : d;
+}
+
+/**
+ * Shortest signed displacement from `from` to `to` across the toroidal
+ * `[-boundary, boundary)` wrap.
+ */
+export function wrappedDelta(from: number, to: number, boundary = BOUNDARY): number {
+    let d = to - from;
+    if (d >= boundary || d < -boundary) {
+        const span = boundary * 2;
+        d = mod(d + boundary, span) - boundary;
+    }
+    return d === 0 ? 0 : d;
+}
+
+/**
+ * Squared Euclidean distance between `(ax, ay)` and `(bx, by)` on the toroidal
+ * `[-boundary, boundary)` plane.
+ */
+export function wrappedDistSq(
+    ax: number,
+    ay: number,
+    bx: number,
+    by: number,
+    boundary = BOUNDARY,
+): number {
+    const dx = wrappedDelta(ax, bx, boundary);
+    const dy = wrappedDelta(ay, by, boundary);
+    return dx * dx + dy * dy;
+}
+
 function wrap(n: number): number {
     return wrapCoordinate(n);
 }
@@ -40,29 +82,5 @@ export class Position extends Vector {
 
     protected override factory(x: number, y: number): Position {
         return new Position(x, y);
-    }
-
-    getClosestRelativeTo(other: Position) {
-        let relativeToZero = this.subtract(other);
-        let xOffset = 0;
-        let yOffset = 0;
-
-        if (relativeToZero.x > BOUNDARY) {
-            xOffset = 1;
-        }
-        else if (relativeToZero.x < -BOUNDARY) {
-            xOffset = -1;
-        }
-        if (relativeToZero.y > BOUNDARY) {
-            yOffset = 1;
-        }
-        else if (relativeToZero.y < -BOUNDARY) {
-            yOffset = -1;
-        }
-
-        return new Position(
-            this.x + xOffset * (BOUNDARY * 2),
-            this.y + yOffset * (BOUNDARY * 2)
-        )
     }
 }

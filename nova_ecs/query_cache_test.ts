@@ -229,4 +229,22 @@ describe('query cache', () => {
         cache.clear();
         expect(entities.events.setAlways.subscriberCount).toBe(0);
     });
+
+    it('stays in sync when a new component is added silently via entity.components.set(..., true)', () => {
+        const query = new Query([FooComponent, BarComponent] as const, 'SilentAddQuery');
+        const e1 = new Entity().addComponent(FooComponent, { x: 10 });
+        entities.set('e1', e1);
+
+        const cached = queryCache.get(query);
+        getArg.and.callFake((arg, entity) => right(entity.components.get(arg as never) as never));
+
+        // Initially e1 lacks BarComponent, so it must not match.
+        expect(cached.getResult()).toEqual([]);
+
+        // Silently add BarComponent (set(comp, val, true)) — QueryCache must still pick up e1.
+        (e1.components as unknown as { set(k: unknown, v: unknown, silent?: boolean): void })
+            .set(BarComponent, { y: 'silent' }, true);
+
+        expect(cached.getResult()).toEqual([[{ x: 10 }, { y: 'silent' }]]);
+    });
 });

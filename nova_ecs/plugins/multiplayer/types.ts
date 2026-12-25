@@ -112,7 +112,6 @@ export const Message = t.partial({
         invert: t.boolean,
     }),
     remove: t.array(t.string),
-    ownedUuids: t.array(t.string),
     admins: set(t.string),
     peers: set(t.string),
     chat: t.array(ChatMessageEntry),
@@ -137,6 +136,11 @@ export interface MultiplayerOptions {
      * path, per entity.
      */
     readonly inputPrediction?: boolean;
+    /**
+     * Optional hook invoked right before deleting a leaving peer's entities so
+     * the server can capture/flush player state before entity removal.
+     */
+    readonly beforePeerLeave?: (peer: string, world: World) => void;
 }
 
 export const INPUT_ACK_INTERVAL_MS = 1000 / 60;
@@ -282,7 +286,6 @@ export interface MessageWithSource<M> {
 }
 
 export const Comms = new Component<{
-    ownedUuids: Set<string>,
     admins: Set<string>,
     uuid: string | undefined,
     stateRequests: Map<string /* peer uuid */, Set<string /* Entity uuid */>>,

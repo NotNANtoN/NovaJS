@@ -2118,4 +2118,99 @@ describe('world', () => {
         world.entities.delete('e1');
         expect(readParentXs()).toEqual([2, 3]);
     });
+
+    it('rolls back plugin registration if build throws synchronously or rejects asynchronously', async () => {
+        let shouldFail = true;
+        const syncPlugin: Plugin = {
+            name: 'FlakySyncPlugin',
+            build() {
+                if (shouldFail) {
+                    throw new Error('sync build failure');
+                }
+            },
+        };
+        await expectAsync(world.addPlugin(syncPlugin)).toBeRejectedWithError('sync build failure');
+        expect(world.plugins.has(syncPlugin)).toBeFalse();
+
+        // Retrying after failure succeeds because registration was rolled back.
+        shouldFail = false;
+        await expectAsync(world.addPlugin(syncPlugin)).toBeResolved();
+        expect(world.plugins.has(syncPlugin)).toBeTrue();
+
+        let asyncFail = true;
+        const asyncPlugin: Plugin = {
+            name: 'FlakyAsyncPlugin',
+            async build() {
+                await Promise.resolve();
+                if (asyncFail) {
+                    throw new Error('async build failure');
+                }
+            },
+        };
+        await expectAsync(world.addPlugin(asyncPlugin)).toBeRejectedWithError('async build failure');
+        expect(world.plugins.has(asyncPlugin)).toBeFalse();
+
+        asyncFail = false;
+        await expectAsync(world.addPlugin(asyncPlugin)).toBeResolved();
+        expect(world.plugins.has(asyncPlugin)).toBeTrue();
+    });
+
+    it('unregisters a plugin in removePlugin even when plugin.remove is omitted', async () => {
+        const noRemovePlugin: Plugin = {
+            name: 'NoRemovePlugin',
+            build() { },
+        };
+        await world.addPlugin(noRemovePlugin);
+        expect(world.plugins.has(noRemovePlugin)).toBeTrue();
+
+        const removed = await world.removePlugin(noRemovePlugin);
+        expect(removed).toBeFalse();
+        expect(world.plugins.has(noRemovePlugin)).toBeFalse();
+    });
+
+    it('continues tearing down remaining plugins in removeAllPlugins and aggregates errors', async () => {
+        const tornDown: string[] = [];
+        const p1: Plugin = {
+            name: 'Plugin1',
+            build() { },
+            remove() {
+                tornDown.push('p1');
+            },
+        };
+        const p2: Plugin = {
+            name: 'Plugin2Fails',
+            build() { },
+            remove() {
+                tornDown.push('p2');
+                throw new Error('p2 teardown failed');
+            },
+        };
+        const p3: Plugin = {
+            name: 'Plugin3Fails',
+            build() { },
+            remove() {
+                tornDown.push('p3');
+                throw new Error('p3 teardown failed');
+            },
+        };
+
+        await world.addPlugin(p1);
+        await world.addPlugin(p2);
+        await world.addPlugin(p3);
+
+        let caught: unknown;
+        try {
+            await world.removeAllPlugins();
+        } catch (err) {
+            caught = err;
+        }
+        // Reverse order: p3 -> p2 -> p1, all attempted despite failures.
+        expect(tornDown).toEqual(['p3', 'p2', 'p1']);
+        expect(world.plugins).toEqual(world.basePlugins);
+        expect(caught).toBeInstanceOf(AggregateError);
+        expect((caught as AggregateError).errors.map((e: Error) => e.message)).toEqual([
+            'p3 teardown failed',
+            'p2 teardown failed',
+        ]);
+    });
 });

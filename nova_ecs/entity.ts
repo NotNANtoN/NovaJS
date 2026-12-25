@@ -20,24 +20,34 @@ class EntityComponentMap extends EventMap<UnknownComponent, unknown> {
         super(entries ?? []);
     }
 
+    protected override onStorageSet(
+        component: UnknownComponent,
+        _value: unknown,
+        isNew: boolean,
+    ): void {
+        if (isNew && this.ownerEntity) {
+            this.ownerEntity.componentsBinSet.add(component);
+        }
+    }
+
+    protected override onStorageDelete(component: UnknownComponent): void {
+        if (this.ownerEntity) {
+            this.ownerEntity.componentsBinSet.delete(component);
+        }
+    }
+
     protected override onAfterSet(
         component: UnknownComponent,
         _value: unknown,
         isNew: boolean,
         silent: boolean,
     ): void {
-        if (isNew && this.ownerEntity) {
-            this.ownerEntity.componentsBinSet.add(component);
-        }
         if (this.worldOwner) {
             this.worldOwner._onEntityComponentSet(this.ownerEntity, component, isNew, silent);
         }
     }
 
     protected override onAfterDelete(component: UnknownComponent): void {
-        if (this.ownerEntity) {
-            this.ownerEntity.componentsBinSet.delete(component);
-        }
         if (this.worldOwner) {
             this.worldOwner._onEntityComponentDelete(this.ownerEntity, component);
         }

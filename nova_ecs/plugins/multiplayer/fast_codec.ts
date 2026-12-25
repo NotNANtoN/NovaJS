@@ -75,7 +75,6 @@ export function encodeMessageFast(
         };
     }
     if (message.remove !== undefined) out.remove = message.remove;
-    if (message.ownedUuids !== undefined) out.ownedUuids = message.ownedUuids;
     if (message.admins !== undefined) out.admins = Array.from(message.admins);
     if (message.peers !== undefined) out.peers = Array.from(message.peers);
     if (message.chat !== undefined) out.chat = message.chat;
@@ -335,13 +334,6 @@ export function decodeMessageFast(raw: unknown): Message | undefined {
             if (typeof o.remove[i] !== 'string') return undefined;
         }
         msg.remove = o.remove;
-    }
-    if (o.ownedUuids !== undefined) {
-        if (!Array.isArray(o.ownedUuids)) return undefined;
-        for (let i = 0; i < o.ownedUuids.length; i++) {
-            if (typeof o.ownedUuids[i] !== 'string') return undefined;
-        }
-        msg.ownedUuids = o.ownedUuids;
     }
     if (o.admins !== undefined) {
         if (!Array.isArray(o.admins)) return undefined;

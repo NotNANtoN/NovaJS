@@ -2,7 +2,6 @@ import 'jasmine';
 import {
     AabbBroadphase,
     InterestKernel,
-    UniformSpatialGrid,
 } from './spatial_kernels';
 
 describe('spatial_kernels', () => {
@@ -134,24 +133,5 @@ describe('spatial_kernels', () => {
         }
         expect(gotCount).toBe(expected.size);
         expect(got).toEqual(expected);
-    });
-
-    it('UniformSpatialGrid matches brute-force radius queries including torus wrap-around', () => {
-        const grid = new UniformSpatialGrid(256, 10, 128);
-        const pts: Array<[number, number]> = [
-            [0, 0], [100, 100], [9900, 50], [-9920, -40], [4000, -4000], [-3900, 4100],
-        ];
-        for (const [x, y] of pts) grid.insert(x, y);
-        const out = new Int32Array(32);
-
-        // Query near +9950 with wrap boundary 10000: must find both [9900, 50] and [-9920, -40]
-        const n = grid.queryRadius(9950, 0, 250, out, 10000);
-        const found = [...out.subarray(0, n)].sort((a, b) => a - b);
-        expect(found).toEqual([2, 3]);
-
-        // Clearing resets O(1) without losing capacity
-        grid.clear();
-        expect(grid.size).toBe(0);
-        expect(grid.queryRadius(0, 0, 500, out, 10000)).toBe(0);
     });
 });

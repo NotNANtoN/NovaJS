@@ -44,7 +44,6 @@ export interface InboundMessageContext {
     readonly localTime: number;
     readonly comms: {
         uuid: string;
-        ownedUuids: Set<string>;
         admins: Set<string>;
     };
     readonly entities: EntityMap;
@@ -124,7 +123,12 @@ export function applyInboundEntityStates(ctx: InboundMessageContext, message: Me
                             deltaMaker.untrack(removedEntity);
                         }
                         entities.delete(uuid);
-                        fullStateRequests.delete(uuid);
+                        for (const [peer, uuids] of fullStateRequests) {
+                            uuids.delete(uuid);
+                            if (uuids.size === 0) {
+                                fullStateRequests.delete(peer);
+                            }
+                        }
                         added.delete(uuid);
                         removed.add(uuid);
                         entityMap.delete(uuid);
@@ -137,6 +141,13 @@ export function applyInboundEntityStates(ctx: InboundMessageContext, message: Me
                 }
 
                 // Add new entities
+                const hasRemoteAdmin = !isAdmin && [...comms.admins].some(
+                    admin => admin !== comms.uuid
+                        && session.communicator.peers.current.value.has(admin),
+                );
+                if (!isAdmin && !peerIsAdmin && hasRemoteAdmin && message.state && message.state.size > 0) {
+                    warn(`Non-admin '${source}' tried to send entity state to client '${comms.uuid}'`);
+                } else {
                 for (const [uuid, encodedEntity] of message.state ?? []) {
                     const maybeEntity = serializer.decode(encodedEntity);
                     if (isLeft(maybeEntity)) {
@@ -151,11 +162,15 @@ export function applyInboundEntityStates(ctx: InboundMessageContext, message: Me
                         warn(`'${source}' tried to replace existing entity '${uuid}'`);
                         continue;
                     }
+                    const decodedOwnerBeforeSanitize = decodedEntity.components
+                        .get(MultiplayerData)?.owner ?? '';
+                    if (!peerIsAdmin && decodedOwnerBeforeSanitize !== source) {
+                        warn(`'${source}' tried to send state for entity '${uuid}' owned by '${decodedOwnerBeforeSanitize}'`);
+                        continue;
+                    }
                     if (!existingEntry) {
                         clearMovementLifecycle(uuid);
                     }
-                    const decodedOwnerBeforeSanitize = decodedEntity.components
-                        .get(MultiplayerData)?.owner ?? '';
                     if (!existingEntry
                         && isAdmin
                         && !peerIsAdmin
@@ -336,10 +351,5 @@ export function applyInboundEntityStates(ctx: InboundMessageContext, message: Me
                         emit(NewOwnedEntityEvent, uuid);
                     }
                 }
-
-                // Set UUIDs
-                if (message.ownedUuids) {
-                    comms.ownedUuids = new Set(message.ownedUuids);
                 }
-
 }

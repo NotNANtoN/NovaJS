@@ -114,39 +114,51 @@ export function mergeEntityDeltas(
     first: EntityDelta,
     second: EntityDelta,
 ): EntityDelta {
-    const merged: EntityDelta = {};
-    if (first.componentStates || second.componentStates) {
-        const componentStates = new Map<string, unknown>(first.componentStates);
-        if (second.componentStates) {
-            for (const [k, v] of second.componentStates) {
-                componentStates.set(k, v);
-            }
-        }
-        if (componentStates.size > 0) {
-            merged.componentStates = componentStates;
+    const componentStates = (first.componentStates || second.componentStates)
+        ? new Map<string, unknown>(first.componentStates)
+        : undefined;
+    const componentDeltas = (first.componentDeltas || second.componentDeltas)
+        ? new Map<string, unknown>(first.componentDeltas)
+        : undefined;
+    const removeComponents = (first.removeComponents || second.removeComponents)
+        ? new Set<string>(first.removeComponents)
+        : undefined;
+
+    if (second.componentStates && componentStates) {
+        for (const [k, v] of second.componentStates) {
+            componentStates.set(k, v);
+            componentDeltas?.delete(k);
+            removeComponents?.delete(k);
         }
     }
-    if (first.componentDeltas || second.componentDeltas) {
-        const componentDeltas = new Map<string, unknown>(first.componentDeltas);
-        if (second.componentDeltas) {
-            for (const [k, v] of second.componentDeltas) {
+    if (second.componentDeltas && componentDeltas) {
+        for (const [k, v] of second.componentDeltas) {
+            removeComponents?.delete(k);
+            const prev = componentDeltas.get(k);
+            if (Array.isArray(prev) && Array.isArray(v)) {
+                componentDeltas.set(k, [...prev, ...v]);
+            } else {
                 componentDeltas.set(k, v);
             }
         }
-        if (componentDeltas.size > 0) {
-            merged.componentDeltas = componentDeltas;
+    }
+    if (second.removeComponents && removeComponents) {
+        for (const k of second.removeComponents) {
+            removeComponents.add(k);
+            componentStates?.delete(k);
+            componentDeltas?.delete(k);
         }
     }
-    if (first.removeComponents || second.removeComponents) {
-        const removeComponents = new Set<string>(first.removeComponents);
-        if (second.removeComponents) {
-            for (const k of second.removeComponents) {
-                removeComponents.add(k);
-            }
-        }
-        if (removeComponents.size > 0) {
-            merged.removeComponents = removeComponents;
-        }
+
+    const merged: EntityDelta = {};
+    if (componentStates && componentStates.size > 0) {
+        merged.componentStates = componentStates;
+    }
+    if (componentDeltas && componentDeltas.size > 0) {
+        merged.componentDeltas = componentDeltas;
+    }
+    if (removeComponents && removeComponents.size > 0) {
+        merged.removeComponents = removeComponents;
     }
     return merged;
 }

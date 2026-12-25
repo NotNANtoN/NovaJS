@@ -193,6 +193,11 @@ class CachedQueryCacheEntry<Args extends readonly ArgTypes[] = readonly ArgTypes
 
     onChangeComponentAlways(uuid: string, entity: Entity): void {
         if (!this.entities.has(uuid)) {
+            if (this.query.supportsEntity(entity)) {
+                this.entities.set(uuid, entity);
+                this.entityResults.delete(entity);
+                this.resultValid = false;
+            }
             return;
         }
         this.entityResults.delete(entity);

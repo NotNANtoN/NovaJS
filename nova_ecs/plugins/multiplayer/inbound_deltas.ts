@@ -194,7 +194,7 @@ export function applyInboundEntityDeltas(ctx: InboundMessageContext, message: Me
                                 entity,
                                 world,
                             );
-                            deltaMaker.applyRemoteDelta(
+                            const missingComponents = deltaMaker.applyRemoteDelta(
                                 entity,
                                 delta,
                                 (component, local, remote) => {
@@ -217,6 +217,9 @@ export function applyInboundEntityDeltas(ctx: InboundMessageContext, message: Me
                                 },
                                 component => Boolean(policyFor(component.name).merge),
                             );
+                            if (missingComponents.size > 0) {
+                                fullStateRequests.get(source).add(uuid);
+                            }
                             // DeltaMaker only preserves changes that are
                             // still pending. A held trigger can already have
                             // been sent, so preserve the current intent

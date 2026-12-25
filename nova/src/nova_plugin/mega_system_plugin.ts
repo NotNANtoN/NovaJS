@@ -59,7 +59,7 @@ import {
     GovtComponent,
     WanderComponent,
 } from './npc_components';
-import { makeNpc } from './npc_plugin';
+import { makeNpc } from './make_npc';
 import { OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlanetComponent, PlanetDataComponent } from './planet_plugin';

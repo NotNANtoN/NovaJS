@@ -1,6 +1,6 @@
 import * as t from 'io-ts';
-import { Angle, AngleType } from '../datatypes/angle';
-import { BOUNDARY, Position } from '../datatypes/position';
+import { Angle, AngleType, wrapAngleDiff } from '../datatypes/angle';
+import { Position, wrappedDelta } from '../datatypes/position';
 import { Vector } from '../datatypes/vector';
 import { Entity } from '../entity';
 import { EntityMap } from '../entity_map';
@@ -154,20 +154,6 @@ export function assignMovement(into: MovementState, from: MovementState) {
     } else {
         into.targetSpeed = from.targetSpeed;
     }
-}
-
-function wrappedDelta(from: number, to: number): number {
-    let delta = to - from;
-    if (delta > BOUNDARY) delta -= BOUNDARY * 2;
-    else if (delta < -BOUNDARY) delta += BOUNDARY * 2;
-    return delta;
-}
-
-const TWO_PI = 2 * Math.PI;
-function wrapAngleDiff(fromAngle: number, toAngle: number): number {
-    let diff = ((toAngle - fromAngle) % TWO_PI + TWO_PI) % TWO_PI;
-    if (diff >= Math.PI) diff -= TWO_PI;
-    return diff;
 }
 
 export type ReconcileResult = 'adopted' | 'blended' | 'snapped' | 'stale';
