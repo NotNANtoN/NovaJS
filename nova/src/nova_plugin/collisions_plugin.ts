@@ -42,6 +42,11 @@ export abstract class Hull {
     abstract angle: number;
     abstract readonly bbox: BBox;
 
+    /** Rotation-invariant unrotated local bounding box; defaults to `bbox`. */
+    get localBbox(): BBox {
+        return this.bbox;
+    }
+
     collides(other: Hull) {
         for (const shape of this.shapes) {
             for (const otherShape of other.shapes) {
@@ -140,6 +145,10 @@ export class CompositeHull extends Hull {
         return this.wrappedAngle;
     }
 
+    override get localBbox(): BBox {
+        return this.bboxShape;
+    }
+
     get bbox() {
         const angle = this.wrappedAngle;
         if (!this.rotatedBboxValid || this.cachedBboxAngle !== angle) {
@@ -202,6 +211,10 @@ class MultiFrameHull extends Hull {
         newHull.angle = this.wrappedAngle;
         newHull.pos = this.pos;
         this.activeHull = newHull;
+    }
+
+    override get localBbox(): BBox {
+        return this.activeHull.localBbox;
     }
 
     get bbox() {

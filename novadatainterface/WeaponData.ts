@@ -169,6 +169,11 @@ export interface NotBayWeaponData extends BaseWeaponData {
     blastHurtsFiringShip: boolean,
     detonateWhenShotExpires: boolean,
     damageType: DamageType; // Should this be a set?
+    /**
+     * wëap Flags2 0x8000: asteroid mining weapon — deals 10x normal damage to
+     * asteroids (EV Nova Bible, p. 69).
+     */
+    asteroidMiner?: boolean;
 }
 
 export function getDefaultNotBayWeaponData(): NotBayWeaponData {

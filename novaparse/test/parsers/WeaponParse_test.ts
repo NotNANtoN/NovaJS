@@ -198,4 +198,27 @@ describe('WeaponParse ammunition', () => {
             }
         }
     });
+
+    it('forwards Flags2 0x8000 (asteroidMiner) to NotBayWeaponData', async () => {
+        const normal = weapon(-1, 0, 0);
+        const normalParsed = await WeaponParse(normal, () => {});
+        if (normalParsed.type === 'BayWeaponData') throw new Error('Expected non-bay weapon');
+        expect(normalParsed.asteroidMiner).toBeFalse();
+
+        const data = new DataView(new ArrayBuffer(120));
+        data.setInt16(8, 0); // beam
+        data.setInt16(12, -1); // unlimited ammo
+        data.setInt16(14, 0);
+        data.setInt16(18, -1);
+        data.setInt16(22, -1);
+        data.setUint16(72, 0x8000); // Flags2 asteroidMiner
+        const minerResource = new WeapResource(new Resource('wëap', 201, 'Mining Laser', data), getEmptyNovaResources());
+        minerResource.globalID = 'plugin:201';
+        minerResource.prefix = 'plugin';
+        minerResource.idSpace.wëap[201] = minerResource;
+
+        const minerParsed = await WeaponParse(minerResource, () => {});
+        if (minerParsed.type === 'BayWeaponData') throw new Error('Expected non-bay weapon');
+        expect(minerParsed.asteroidMiner).toBeTrue();
+    });
 });

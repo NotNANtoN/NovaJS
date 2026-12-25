@@ -31,7 +31,7 @@ import * as SAT from "sat";
 import { v4 } from 'uuid';
 import { FactoryQueue } from '../common/factory_queue';
 import { AnimationComponent } from './animation_plugin';
-import { BlastDamageComponent, BlastIgnoreComponent } from './blast_plugin';
+import { BlastAsteroidMinerComponent, BlastDamageComponent, BlastIgnoreComponent } from './blast_plugin';
 import { CompositeHull, HitboxHullComponent, hullFromAnimation, HurtboxHullComponent, recordSpawnMovementStart, SweptCollisionContact } from './collisions_plugin';
 import { CollisionEvent, CollisionHitterComponent, CollisionVulnerabilityComponent } from './collision_interaction';
 import { CreateTime } from './create_time';
@@ -523,7 +523,11 @@ export function resolveProjectileHit(
         if (movement) movement.position = new Position(position.x, position.y);
     }
     if (applyDamage) {
-        emitNow(DamagedEvent, { damage: applyDamage.damage, damager: uuid }, [applyDamage.target]);
+        emitNow(DamagedEvent, {
+            damage: applyDamage.damage,
+            damager: uuid,
+            ...(projectileData?.asteroidMiner ? { asteroidMiner: true } : {}),
+        }, [applyDamage.target]);
     }
     if (projectileData) {
         fireSubs(projectileData.id, uuid, false);
@@ -603,6 +607,7 @@ export const ProjectileCollisionSystem = new System({
                 projectileData.damage,
                 1,
                 shooterEntity,
+                projectileData.asteroidMiner,
             );
             emitNow(HitFeedbackEvent, {
                 damager: uuid, kind: 'projectile' as const, position: impact,
@@ -798,6 +803,9 @@ const ProjectileBlastSystem = new System({
                 turnBack: false,
                 velocity: new Vector(0, 0),
             });
+        if (projectileData.asteroidMiner) {
+            blast.addComponent(BlastAsteroidMinerComponent, true);
+        }
         if (source) {
             blast.addComponent(SourceComponent, source);
         }

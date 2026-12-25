@@ -18,7 +18,7 @@ import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { SingletonComponent } from 'nova_ecs/world';
 import { PlatformResource } from './platform_plugin';
-import { DisabledComponent, PlayerDeathComponent } from './death_plugin';
+import { DisabledComponent, PlayerDeathComponent } from './damage_events';
 import { DestructionStartedComponent } from './destruction_state';
 import { JumpStateComponent } from './jump_plugin';
 import { LandingStateComponent } from './landing_state';

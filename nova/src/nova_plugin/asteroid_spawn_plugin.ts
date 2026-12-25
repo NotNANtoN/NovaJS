@@ -13,9 +13,18 @@ import { v4 as uuid } from 'uuid';
 import {
     AsteroidComponent,
     asteroidCountForDensity,
+    AsteroidDataComponent,
     makeAsteroid,
     OreComponent,
 } from './asteroid_plugin';
+import {
+    computeAsteroidMaxArmor,
+    LastAsteroidImpactComponent,
+    rollArenaAsteroidCargo,
+    selectTopHalfCometTypes,
+} from './asteroid_physics';
+import { ArmorComponent } from './health_plugin';
+import { Stat } from './stat';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { PlayerStateComponent } from './player_state';
 import { System } from 'nova_ecs/system';
@@ -91,13 +100,23 @@ const AsteroidFieldPlayersQuery = new Query([
     MovementStateComponent, PlayerStateComponent,
 ] as const, 'AsteroidFieldPlayers');
 
+interface AsteroidSpawnType {
+    id: string;
+    weight: number;
+    strength: number;
+    mass: number;
+    yieldCommodity?: string;
+}
+
 interface AsteroidSpawnState {
     initialized: boolean;
     disabled: boolean;
     awaitingConquest?: boolean;
     target: number;
     /** Asteroid ids with their relative likelihood of being picked. */
-    types: { id: string, weight: number }[];
+    types: AsteroidSpawnType[];
+    /** Top-half strength/mass asteroid types preferred for streaking comets. */
+    cometTypes: AsteroidSpawnType[];
     nextSpawnAt: number;
     spawnedInitialBelt: boolean;
 }
@@ -281,12 +300,19 @@ export const AsteroidSpawnSystem = new AsyncSystem({
             const types = await Promise.all(ids.map(async id => {
                 try {
                     const data = await asteroidData.get(id);
-                    return { id, weight: data.prevalence };
+                    return {
+                        id,
+                        weight: data.prevalence,
+                        strength: data.strength,
+                        mass: data.mass,
+                        yieldCommodity: data.yield.commodity,
+                    };
                 } catch (_error) {
-                    return { id, weight: 0 };
+                    return { id, weight: 0, strength: 0, mass: 0, yieldCommodity: undefined };
                 }
             }));
             state.types = types.filter(type => type.weight > 0);
+            state.cometTypes = selectTopHalfCometTypes(state.types);
             if (state.types.length === 0) {
                 state.disabled = true;
                 return;
@@ -340,17 +366,37 @@ export const AsteroidSpawnSystem = new AsyncSystem({
         const cometsNeeded = isMega ? Math.max(0, MEGA_COMET_TARGET_COUNT - activeComets) : 0;
 
         for (let index = 0; index < missing; index++) {
-            const type = pickWeighted(state.types);
+            const spawnAsComet = isMega && index < cometsNeeded;
+            const pool = spawnAsComet && state.cometTypes.length > 0
+                ? state.cometTypes
+                : state.types;
+            const type = pickWeighted(pool);
             if (!type) {
                 break;
             }
-            const spawnAsComet = isMega && index < cometsNeeded;
             const { position: spawnPos, velocity: spawnVel } = spawnAsComet
                 ? megaSystemCometSpawn(players)
                 : isMega
                     ? megaSystemRingAsteroidSpawn(players)
                     : offscreenAsteroidSpawn(players);
-            const asteroid = makeAsteroid(type.id, spawnPos, spawnVel, spawnAsComet);
+            const cargoRoll = hasConquest
+                ? rollArenaAsteroidCargo({
+                    rawYieldCommodity: type.yieldCommodity,
+                    systemId,
+                    isMega,
+                    isComet: spawnAsComet,
+                    isSwarm: false,
+                    position: spawnPos,
+                })
+                : undefined;
+            const asteroid = makeAsteroid(
+                type.id,
+                spawnPos,
+                spawnVel,
+                spawnAsComet,
+                false,
+                cargoRoll,
+            );
             if (!reserveEntity(budget, asteroid, 'asteroid')) {
                 break;
             }
@@ -377,10 +423,15 @@ const AsteroidRecycleSystem = new System({
         AsteroidFieldPlayersQuery,
         Entities,
         Optional(RealmModeResource),
+        Optional(SystemIdResource),
     ] as const,
-    step(_singleton, asteroids, players, entities, realmMode) {
+    step(_singleton, asteroids, players, entities, realmMode, systemId) {
         const isMega = isFfaMegaRealmMode(realmMode)
             || players.some(([, pState]) => isFfaMegaMode(pState));
+        const hasConquest = isArenaRealmMode(realmMode)
+            || players.some(([, pState]) => isArenaMode(pState));
+        const effectiveRealmMode = realmMode
+            ?? (isMega ? 'ffa_mega' : (hasConquest ? 'conquest' : 'story'));
         const centre = isMega
             ? new Position(0, 0)
             : (players[0]?.[0].position ?? new Position(0, 0));
@@ -415,7 +466,7 @@ const AsteroidRecycleSystem = new System({
             }
             const entity = entities.get(rockUuid);
             const state = entity?.components.get(MovementStateComponent);
-            if (!state) {
+            if (!entity || !state) {
                 continue;
             }
             const { position, velocity } = isMega
@@ -423,7 +474,54 @@ const AsteroidRecycleSystem = new System({
                 : offscreenAsteroidSpawn(players);
             state.position = position;
             state.velocity = velocity;
-            entity?.components.set(MovementStateComponent, state);
+            entity.components.set(MovementStateComponent, state);
+
+            const data = entity.components.get(AsteroidDataComponent);
+            let nextAsteroid = asteroid;
+            if (hasConquest) {
+                const rolled = rollArenaAsteroidCargo({
+                    rawYieldCommodity: data?.yield.commodity,
+                    systemId,
+                    isMega,
+                    isComet: asteroid.isComet,
+                    isSwarm: false,
+                    position,
+                });
+                nextAsteroid = {
+                    id: asteroid.id,
+                    spin: asteroid.spin,
+                    ...(asteroid.isComet ? { isComet: true } : {}),
+                    commodity: rolled.commodity,
+                    rarity: rolled.rarity,
+                };
+                entity.components.set(AsteroidComponent, nextAsteroid);
+            } else if (asteroid.isFragment) {
+                nextAsteroid = {
+                    id: asteroid.id,
+                    spin: asteroid.spin,
+                    ...(asteroid.isComet ? { isComet: true } : {}),
+                };
+                entity.components.set(AsteroidComponent, nextAsteroid);
+            }
+
+            entity.components.delete(LastAsteroidImpactComponent);
+
+            if (data) {
+                const fullMaxArmor = computeAsteroidMaxArmor(data, nextAsteroid, effectiveRealmMode);
+                // Replace the Stat reference unconditionally so DeltaMaker emits
+                // full componentStates['Armor'] alongside AsteroidComponent and
+                // clears any stale client optimistic damage on recycle.
+                entity.components.set(ArmorComponent, new Stat({
+                    current: fullMaxArmor,
+                    max: fullMaxArmor,
+                    min: 0,
+                    recharge: 0,
+                }));
+            } else {
+                // Remove stale ArmorComponent so AsteroidArmorProvider initializes
+                // full HP once AsteroidDataProvider resolves.
+                entity.components.delete(ArmorComponent);
+            }
         }
     },
 });
@@ -437,6 +535,7 @@ export const AsteroidSpawnPlugin: Plugin = {
             disabled: false,
             target: 0,
             types: [],
+            cometTypes: [],
             nextSpawnAt: 0,
             spawnedInitialBelt: false,
         });

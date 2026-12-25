@@ -20,6 +20,7 @@ import { System } from 'nova_ecs/system';
 import { SingletonComponent } from 'nova_ecs/world';
 import { v4 as uuid } from 'uuid';
 import { AsteroidComponent, enforceOreEntityCap, makeAsteroid, makeOre } from './asteroid_plugin';
+import { rollArenaAsteroidCargo, selectTopHalfCometTypes } from './asteroid_physics';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { CombatAuthorityComponent } from './combat_resources';
 import { isWormholeOrHypergateStellar } from './conquest_cargo';
@@ -132,6 +133,13 @@ interface MegaPlanetLayoutSnapshotEntry {
     readonly name: string;
 }
 
+interface CachedSwarmAsteroidSpec {
+    readonly id: string;
+    readonly strength: number;
+    readonly mass: number;
+    readonly yieldCommodity?: string;
+}
+
 interface MegaSystemRuntimeState {
     laidOutPlanetIds: string;
     lastLayoutSnapshot: MegaPlanetLayoutSnapshotEntry[];
@@ -143,7 +151,8 @@ interface MegaSystemRuntimeState {
     guardianPrewarmStarted: boolean;
     guardianPrewarmSettled: boolean;
     nextSlingshotSwarmAt?: number;
-    cachedAsteroidIds?: string[];
+    cachedAsteroidSpecs?: CachedSwarmAsteroidSpec[];
+    cachedCometSpecs?: CachedSwarmAsteroidSpec[];
     asteroidIdsLoading?: boolean;
 }
 
@@ -162,7 +171,8 @@ function createMegaRuntime(): MegaSystemRuntimeState {
         guardianPrewarmStarted: false,
         guardianPrewarmSettled: false,
         nextSlingshotSwarmAt: undefined,
-        cachedAsteroidIds: undefined,
+        cachedAsteroidSpecs: undefined,
+        cachedCometSpecs: undefined,
         asteroidIdsLoading: false,
     };
 }
@@ -420,12 +430,35 @@ export const MegaSystemGravityAndSwarmSystem = new System({
         }
 
         // 3) Periodic "Slingshot Asteroid Cluster" event curving around the Sun.
-        if (!runtime.cachedAsteroidIds && !runtime.asteroidIdsLoading) {
+        if (!runtime.cachedAsteroidSpecs && !runtime.asteroidIdsLoading) {
             runtime.asteroidIdsLoading = true;
-            void gameData.ids.then(ids => {
-                runtime.cachedAsteroidIds = ids.Asteroid ?? [];
+            void gameData.ids.then(async ids => {
+                const rawIds = ids.Asteroid ?? [];
+                const asteroidTable = gameData.data.Asteroid;
+                const rawSpecs = await Promise.all(rawIds.map(async id => {
+                    try {
+                        const data = asteroidTable ? await asteroidTable.get(id) : undefined;
+                        if (data) {
+                            return {
+                                id,
+                                prevalence: data.prevalence,
+                                strength: data.strength,
+                                mass: data.mass,
+                                yieldCommodity: data.yield.commodity,
+                            };
+                        }
+                    } catch {
+                        // Fall back to default spec when missing in mock data.
+                    }
+                    return { id, prevalence: 1, strength: 100, mass: 100, yieldCommodity: undefined };
+                }));
+                const positiveSpecs = rawSpecs.filter(s => s.prevalence > 0);
+                const specs = positiveSpecs.length > 0 ? positiveSpecs : rawSpecs;
+                runtime.cachedAsteroidSpecs = specs;
+                runtime.cachedCometSpecs = selectTopHalfCometTypes(specs);
             }).catch(() => {
-                runtime.cachedAsteroidIds = [];
+                runtime.cachedAsteroidSpecs = [];
+                runtime.cachedCometSpecs = [];
             });
         }
         if (runtime.nextSlingshotSwarmAt === undefined) {
@@ -436,11 +469,14 @@ export const MegaSystemGravityAndSwarmSystem = new System({
         if (time.time < runtime.nextSlingshotSwarmAt) {
             return;
         }
-        const asteroidIds = runtime.cachedAsteroidIds;
-        if (!asteroidIds || asteroidIds.length === 0) {
+        const asteroidSpecs = runtime.cachedAsteroidSpecs;
+        if (!asteroidSpecs || asteroidSpecs.length === 0) {
             runtime.nextSlingshotSwarmAt = time.time + 15_000;
             return;
         }
+        const cometSpecs = runtime.cachedCometSpecs && runtime.cachedCometSpecs.length > 0
+            ? runtime.cachedCometSpecs
+            : asteroidSpecs;
         runtime.nextSlingshotSwarmAt = time.time + MEGA_SLINGSHOT_SWARM_INTERVAL_MS;
 
         // Avoid oversaturating the system if too many swarm rocks are already active.
@@ -461,8 +497,24 @@ export const MegaSystemGravityAndSwarmSystem = new System({
         let spawned = 0;
         for (let i = 0; i < cluster.length; i++) {
             const member = cluster[i]!;
-            const astId = asteroidIds[i % asteroidIds.length]!;
-            const ent = makeAsteroid(astId, member.position, member.velocity, member.isComet, !member.isComet);
+            const spec = member.isComet
+                ? cometSpecs[Math.floor(Math.random() * cometSpecs.length)]!
+                : asteroidSpecs[i % asteroidSpecs.length]!;
+            const cargoRoll = rollArenaAsteroidCargo({
+                rawYieldCommodity: spec.yieldCommodity,
+                isMega: true,
+                isComet: member.isComet,
+                isSwarm: !member.isComet,
+                position: member.position,
+            });
+            const ent = makeAsteroid(
+                spec.id,
+                member.position,
+                member.velocity,
+                member.isComet,
+                !member.isComet,
+                cargoRoll,
+            );
             if (!reserveEntity(budget, ent, 'asteroid')) {
                 break;
             }
@@ -881,10 +933,10 @@ export const AlienGuardianDeathSystem = new System({
         enforceOreEntityCap(entities, 4, undefined, budget);
         for (let i = 0; i < 4; i++) {
             const angle = (i / 4) * Math.PI * 2 + 0.4;
-            const speed = 42 + i * 8;
+            const speed = 18 + i * 4;
             const pos = new Position(
-                movement.position.x + Math.cos(angle) * 28,
-                movement.position.y + Math.sin(angle) * 28,
+                movement.position.x + Math.cos(angle) * 20,
+                movement.position.y + Math.sin(angle) * 20,
             );
             const vel = new Vector(Math.cos(angle) * speed, Math.sin(angle) * speed);
             const ore = makeOre('nova:128', 'Exotic Matter', 4, pos, vel, time.time, 'jackpot');

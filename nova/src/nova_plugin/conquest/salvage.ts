@@ -17,6 +17,7 @@ import {
     MAX_ACTIVE_ORE_ENTITIES,
     oreChunkTons,
 } from '../asteroid_plugin';
+import { clampVectorMagnitude } from '../asteroid_physics';
 import { BoardingNoticeComponent } from '../boarding_notice';
 import { AppliedDamageEvent, DeathEvent, LastAttackerComponent } from '../death_plugin';
 import { DestructionStartedComponent } from '../destruction_state';
@@ -567,14 +568,23 @@ export const ConquestSalvageDropSystem = new System({
         const totalIncoming = salvageChunks + spillDrops.length;
         enforceOreEntityCap(entities, totalIncoming, MAX_ACTIVE_ORE_ENTITIES, budget);
 
+        const [inhX, inhY] = clampVectorMagnitude(
+            movement.velocity.x * 0.4,
+            movement.velocity.y * 0.4,
+            45,
+        );
+
         for (let i = 0; i < salvageChunks; i++) {
             const angle = (i / Math.max(1, salvageChunks)) * Math.PI * 2 + (Math.random() - 0.5) * 0.5;
-            const speed = 26 + Math.random() * 24;
+            const speed = 14 + Math.random() * 14;
             const origin = new Position(
-                movement.position.x + Math.cos(angle) * 20,
-                movement.position.y + Math.sin(angle) * 20,
+                movement.position.x + Math.cos(angle) * 14,
+                movement.position.y + Math.sin(angle) * 14,
             );
-            const velocity = new Vector(Math.cos(angle) * speed, Math.sin(angle) * speed);
+            const velocity = new Vector(
+                inhX + Math.cos(angle) * speed,
+                inhY + Math.sin(angle) * speed,
+            );
             const salvage = makeOre(
                 'nova:140',
                 'Salvage Core',
@@ -594,12 +604,15 @@ export const ConquestSalvageDropSystem = new System({
         for (let i = 0; i < spillDrops.length; i++) {
             const drop = spillDrops[i]!;
             const angle = (i / Math.max(1, spillDrops.length)) * Math.PI * 2 + 0.4 + (Math.random() - 0.5) * 0.4;
-            const speed = 34 + Math.random() * 28;
+            const speed = 14 + Math.random() * 14;
             const origin = new Position(
-                movement.position.x + Math.cos(angle) * 26,
-                movement.position.y + Math.sin(angle) * 26,
+                movement.position.x + Math.cos(angle) * 18,
+                movement.position.y + Math.sin(angle) * 18,
             );
-            const velocity = new Vector(Math.cos(angle) * speed, Math.sin(angle) * speed);
+            const velocity = new Vector(
+                inhX + Math.cos(angle) * speed,
+                inhY + Math.sin(angle) * speed,
+            );
             const spilledOre = makeOre(
                 'nova:140',
                 drop.commodity,
