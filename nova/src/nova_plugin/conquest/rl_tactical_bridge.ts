@@ -89,9 +89,11 @@ import {
     packUnifiedFfaObservation,
     SCRATCH_U_INTENT_LOGITS,
     SCRATCH_U_RAW_LOGITS,
+    SCRATCH_UNIFIED_OBS,
     scratchSelectedShipIdx,
     UnifiedFfaRuntime,
     UNIFIED_GRU_H,
+    UNIFIED_OBS_DIM,
 } from './unified_ffa_brain';
 
 const MACRO_EVAL_INTERVAL_MS = 500; // 2 Hz staggered
@@ -475,9 +477,46 @@ export function stepUnifiedBrainControl(params: {
             }
         }
         if (hook?.onFlightDecision) {
+            let obsForHook = cache.lastObs;
+            if (hook.recordFullObs344 && params.weights.obsDim !== UNIFIED_OBS_DIM) {
+                packUnifiedFfaObservation({
+                    botEntity: params.botEntity,
+                    botUuid: params.botUuid,
+                    botState: params.botState,
+                    brain: params.brain,
+                    movement: params.movement,
+                    physics: params.physics,
+                    weapons: params.weapons,
+                    outfits: params.selfOutfits,
+                    selfProfile: params.selfProfile,
+                    selfShieldRatio: shR,
+                    selfArmorRatio: arR,
+                    cargoCap: params.cargoCap,
+                    carriedTons: params.carriedTons,
+                    estimatedCargoCredits: params.estimatedCargoCredits,
+                    nextHullCost: params.nextHullCost,
+                    minOutfitCost: params.minOutfitCost,
+                    nowMs: params.nowMs,
+                    ffaRankNorm: params.ffaRankNorm,
+                    hostileShips: tacticalShipScratch,
+                    projectiles: params.projectiles,
+                    asteroids: params.asteroids,
+                    ores: params.ores,
+                    systemPlanets: params.systemPlanets,
+                    planetDangerMap: params.tactical.planetDangerMap,
+                    marketMultiplierForPlanet: params.marketMultiplierForPlanet,
+                    dyingHazards: dyingShipHazardsScratch,
+                    currentTargetUuid: params.targetComp.target,
+                    obsDim: UNIFIED_OBS_DIM,
+                    entities: params.entities,
+                    gameData: params.gameData,
+                    out: SCRATCH_UNIFIED_OBS,
+                });
+                obsForHook = SCRATCH_UNIFIED_OBS;
+            }
             hook.onFlightDecision(
                 params.botKey,
-                cache.lastObs,
+                obsForHook,
                 SCRATCH_U_GRU_BEFORE,
                 SCRATCH_U_RAW_LOGITS,
                 cache.actions,

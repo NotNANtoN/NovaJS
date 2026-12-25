@@ -102,10 +102,12 @@ def analyze_checkpoint(
     eval_matches: int = 0,
     eval_sec: int = 300,
     seed_base: int = 90000,
+    opp_mode: str = "four_way",
 ):
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     res_h = int(ckpt.get("res_h", 256))
-    m = tr.UnifiedFfaPureBitNet(res_h=res_h)
+    depth = int(ckpt.get("depth", 3 if "fc2c.w_int" in ckpt["model"] else 2))
+    m = tr.UnifiedFfaPureBitNet(res_h=res_h, depth=depth)
     m.load_state_dict(ckpt["model"])
     m.eval()
 
@@ -115,7 +117,10 @@ def analyze_checkpoint(
 
     # 1. Pure-BitNet Morris counter & neuron health
     print("\n1) Pure-BitNet 16-bit Morris Counter & Scale Health:")
-    for name, layer in [("fc1", m.fc1), ("gru_ih", m.gru_ih), ("fc2", m.fc2), ("fc_g", m.fc_g), ("fc2b", m.fc2b)]:
+    m_layers = [("fc1", m.fc1), ("gru_ih", m.gru_ih), ("fc2", m.fc2), ("fc_g", m.fc_g), ("fc2b", m.fc2b)]
+    if getattr(m, "fc2c", None) is not None:
+        m_layers.append(("fc2c", m.fc2c))
+    for name, layer in m_layers:
         fsm = layer.fsm.float()
         sc = layer.scale.detach()
         pos_pct = float((layer.w_int > 0).float().mean()) * 100
@@ -233,9 +238,10 @@ def analyze_checkpoint(
         pool = tr.UnifiedWorkerPool(min(6, eval_matches))
         try:
             ev = tr.evaluate_unified_tournament(
-                pool, weights_path, n_matches=eval_matches, duration_sec=eval_sec, seed_base=seed_base, opp_mode="four_way"
+                pool, weights_path, n_matches=eval_matches, duration_sec=eval_sec, seed_base=seed_base, opp_mode=opp_mode
             )
-            print(f"\n6) {eval_matches}-Match Unseen-Seed {eval_sec}s 4-Way Tournament ({eval_matches*4} bot-matches/group):")
+            label = "Head-to-Head vs UNI v3 + C5 + STE" if opp_mode == "vs_v3" else "4-Way Tournament"
+            print(f"\n6) {eval_matches}-Match Unseen-Seed {eval_sec}s {label} ({eval_matches*4} bot-matches/group):")
             print("  " + tr.format_eval_summary(ev))
             print(json.dumps(ev, indent=2))
         finally:
@@ -250,6 +256,7 @@ def main():
     ap.add_argument("--eval-matches", type=int, default=12)
     ap.add_argument("--eval-sec", type=int, default=300)
     ap.add_argument("--seed-base", type=int, default=90000)
+    ap.add_argument("--opp-mode", type=str, default="four_way")
     args = ap.parse_args()
     analyze_checkpoint(
         Path(args.ckpt),
@@ -258,6 +265,7 @@ def main():
         eval_matches=args.eval_matches,
         eval_sec=args.eval_sec,
         seed_base=args.seed_base,
+        opp_mode=args.opp_mode,
     )
 
 

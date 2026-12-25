@@ -69,9 +69,10 @@ import bundledUnifiedWeightsJson from './unified_ffa_weights.json';
 // ── Exact Observation & Architecture Dimensions ─────────────────────────────
 
 export const UNIFIED_CORE_DIM = 60;
+export const UNIFIED_CORE_EMB_DIM = 64;
 
 export const UNIFIED_MAX_SHIPS = 4;
-export const UNIFIED_SHIP_DIM = 12; // [dx,dy,dvx,dvy,dist,sinAng,cosAng,hp,relRating,isDisabled,isInvuln,isLocked]
+export const UNIFIED_SHIP_DIM = 12; // [dx,dy,dvx,dvy,dist,sinAng,cosAng,hp,relRating,isDisabled,isInvuln,enemyAimingAtMe]
 export const UNIFIED_SHIP_HEADS = 2; // head 0 = threat/context attn, head 1 = target-lock attn
 export const UNIFIED_SHIP_CNT_OFF = UNIFIED_CORE_DIM; // 60
 export const UNIFIED_SHIP_DATA_OFF = UNIFIED_SHIP_CNT_OFF + 1; // 61
@@ -120,6 +121,7 @@ export const UNIFIED_TRUNK_IN =
     + UNIFIED_ATTN_H * 2 // ores: max + attn (32)
     + UNIFIED_ATTN_H * 2 // planets: max + attn (32)
     + UNIFIED_RADAR_OUT_CH * 4; // 4-quadrant circular-conv radar (32) => 60 + 224 = 284
+export const UNIFIED_V5_TRUNK_IN = UNIFIED_TRUNK_IN - UNIFIED_CORE_DIM + UNIFIED_CORE_EMB_DIM; // 64 + 224 = 288
 
 export const UNIFIED_GRU_H = 32;
 export const UNIFIED_INTENT_DIM = 5; // 0=gather, 1=haul_dock, 2=harvest, 3=attack, 4=retreat
@@ -153,6 +155,8 @@ export interface UnifiedFfaWeightsJson {
     scalePl1?: number; pl1?: string; plb1?: number[];
     scalePl2?: number; pl2?: string; plb2?: number[]; pla?: number[]; plab?: number;
     scaleRad?: number; radW?: string; radB?: number[];
+    // Optional v5 continuous CoreEncoder (60 -> 64 + centeredRmsNormSiLU) so fc1 1-bit sign() sees all [0,1] core features!
+    scaleCoreEnc?: number; coreEncW?: string; coreEncB?: number[];
 
     // 5 Pure-BitNet 1-bit W1A1 layers (fc1, gru_ih, fc2, fc_g, fc2b)
     w1Bin: string; w1Alpha: number[]; b1: number[];
@@ -161,11 +165,14 @@ export interface UnifiedFfaWeightsJson {
     w2Bin: string; w2Alpha: number[]; b2: number[];
     wGBin: string; wGAlpha: number[];
     w2bBin: string; w2bAlpha: number[]; b2b: number[];
+    // Optional v7 3rd Pure-BitNet 1-bit residual block (fc2c: H -> H)
+    w2cBin?: string; w2cAlpha?: number[]; b2c?: number[];
 
     // Optional 5-way Hierarchical Intent Head + FiLM gating on h3 (ZERO STE!)
     hasIntentHead?: boolean;
     scaleWIntH?: number; wIntH?: string;
     scaleWIntG?: number; wIntG?: string;
+    scaleWIntCore?: number; wIntCore?: string;
     bInt?: number[];
     scaleWIntGate?: number; wIntGate?: string;
     scaleWIntShift?: number; wIntShift?: string;
@@ -214,6 +221,7 @@ export interface UnifiedFfaRuntime {
     readonly pl2?: Float32Array; readonly plb2?: Float32Array;
     readonly pla?: Float32Array; readonly plab: number;
     readonly radW?: Float32Array; readonly radB?: Float32Array;
+    readonly coreEncW?: Float32Array; readonly coreEncB?: Float32Array;
 
     readonly w1Bin: Int32Array; readonly w1Alpha: Float32Array; readonly b1: Float32Array;
     readonly wGiBin: Int32Array; readonly wGiAlpha: Float32Array; readonly bGi: Float32Array;
@@ -221,10 +229,12 @@ export interface UnifiedFfaRuntime {
     readonly w2Bin: Int32Array; readonly w2Alpha: Float32Array; readonly b2: Float32Array;
     readonly wGBin: Int32Array; readonly wGAlpha: Float32Array;
     readonly w2bBin: Int32Array; readonly w2bAlpha: Float32Array; readonly b2b: Float32Array;
+    readonly w2cBin?: Int32Array; readonly w2cAlpha?: Float32Array; readonly b2c?: Float32Array;
 
     readonly hasIntentHead: boolean;
     readonly wIntH?: Float32Array;
     readonly wIntG?: Float32Array;
+    readonly wIntCore?: Float32Array;
     readonly bInt?: Float32Array;
     readonly wIntGate?: Float32Array;
     readonly wIntShift?: Float32Array;
@@ -246,6 +256,7 @@ export interface UnifiedFfaRuntime {
     readonly simdW2?: W1A1SimdLayerHandle;
     readonly simdWG?: W1A1SimdLayerHandle;
     readonly simdW2b?: W1A1SimdLayerHandle;
+    readonly simdW2c?: W1A1SimdLayerHandle;
 }
 
 // ── Decoders ────────────────────────────────────────────────────────────────
@@ -345,7 +356,8 @@ export function loadUnifiedFfaWeights(
     if (!(H > 0 && H <= 512) || G !== UNIFIED_GRU_H || (!isV4 && !isV3)) {
         return undefined;
     }
-    const trunkIn = isV4 ? UNIFIED_TRUNK_IN : UNIFIED_V3_TRUNK_IN;
+    const hasCoreEnc = Boolean(isV4 && json.coreEncW && json.coreEncB && json.scaleCoreEnc !== undefined);
+    const trunkIn = hasCoreEnc ? UNIFIED_V5_TRUNK_IN : (isV4 ? UNIFIED_TRUNK_IN : UNIFIED_V3_TRUNK_IN);
     const b1 = new Float32Array(json.b1);
     const bGi = new Float32Array(json.bGi);
     const b2 = new Float32Array(json.b2);
@@ -360,13 +372,18 @@ export function loadUnifiedFfaWeights(
     const wGAlpha = new Float32Array(json.wGAlpha);
     const w2bBin = decodeBin32(json.w2bBin);
     const w2bAlpha = new Float32Array(json.w2bAlpha);
+    const hasFc2c = Boolean(json.w2cBin && json.w2cAlpha && json.b2c);
+    const w2cBin = hasFc2c ? decodeBin32(json.w2cBin!) : undefined;
+    const w2cAlpha = hasFc2c ? new Float32Array(json.w2cAlpha!) : undefined;
+    const b2c = hasFc2c ? new Float32Array(json.b2c!) : undefined;
 
-    const simdArena = W1A1SimdArena.create(Math.max(192 * 1024, H * H * 2));
+    const simdArena = W1A1SimdArena.create(Math.max(256 * 1024, H * H * (hasFc2c ? 3 : 2)));
     const simdW1 = simdArena?.registerLayer(w1Bin, H, trunkIn, w1Alpha, b1);
     const simdWGi = simdArena?.registerLayer(wGiBin, 3 * G, H, wGiAlpha, bGi);
     const simdW2 = simdArena?.registerLayer(w2Bin, H, H, w2Alpha, b2);
     const simdWG = simdArena?.registerLayer(wGBin, H, G, wGAlpha);
     const simdW2b = simdArena?.registerLayer(w2bBin, H, H, w2bAlpha, b2b);
+    const simdW2c = hasFc2c ? simdArena?.registerLayer(w2cBin!, H, H, w2cAlpha!, b2c!) : undefined;
 
     const eb: 8 | 16 = json.encBits === 16 ? 16 : 8;
     const sabArr = Array.isArray(json.sab) ? new Float32Array(json.sab) : new Float32Array([json.sab, 0]);
@@ -403,6 +420,8 @@ export function loadUnifiedFfaWeights(
         plab: json.plab ?? 0,
         radW: isV4 && json.radW && json.scaleRad !== undefined ? decodeQuant(json.radW, json.scaleRad, eb) : undefined,
         radB: isV4 && json.radB ? new Float32Array(json.radB) : undefined,
+        coreEncW: hasCoreEnc ? decodeQuant(json.coreEncW!, json.scaleCoreEnc!, eb) : undefined,
+        coreEncB: hasCoreEnc ? new Float32Array(json.coreEncB!) : undefined,
 
         w1Bin, w1Alpha, b1,
         wGiBin, wGiAlpha, bGi,
@@ -410,10 +429,12 @@ export function loadUnifiedFfaWeights(
         w2Bin, w2Alpha, b2,
         wGBin, wGAlpha,
         w2bBin, w2bAlpha, b2b,
+        w2cBin, w2cAlpha, b2c,
 
         hasIntentHead: Boolean(json.hasIntentHead && json.wIntH && json.wIntG && json.bInt && json.wIntGate && json.wIntShift),
         wIntH: json.wIntH && json.scaleWIntH !== undefined ? decodeQuant(json.wIntH, json.scaleWIntH, eb) : undefined,
         wIntG: json.wIntG && json.scaleWIntG !== undefined ? decodeQuant(json.wIntG, json.scaleWIntG, eb) : undefined,
+        wIntCore: json.wIntCore && json.scaleWIntCore !== undefined ? decodeQuant(json.wIntCore, json.scaleWIntCore, eb) : undefined,
         bInt: json.bInt ? new Float32Array(json.bInt) : undefined,
         wIntGate: json.wIntGate && json.scaleWIntGate !== undefined ? decodeQuant(json.wIntGate, json.scaleWIntGate, eb) : undefined,
         wIntShift: json.wIntShift && json.scaleWIntShift !== undefined ? decodeQuant(json.wIntShift, json.scaleWIntShift, eb) : undefined,
@@ -429,14 +450,14 @@ export function loadUnifiedFfaWeights(
         wSh1: decodeQuant(json.wSh1, json.scaleWSh1, eb), bSh1: new Float32Array(json.bSh1),
         wSh2: new Float32Array(json.wSh2), bSh2: json.bSh2,
 
-        simdArena, simdW1, simdWGi, simdW2, simdWG, simdW2b,
+        simdArena, simdW1, simdWGi, simdW2, simdWG, simdW2b, simdW2c,
     };
 }
 
 // ── Zero-Allocation Inference Scratch Buffers ───────────────────────────────
 
 export const SCRATCH_UNIFIED_OBS = new Float32Array(UNIFIED_OBS_DIM);
-const SCRATCH_U_TRUNK_IN = new Float32Array(UNIFIED_TRUNK_IN);
+const SCRATCH_U_TRUNK_IN = new Float32Array(Math.max(UNIFIED_TRUNK_IN, UNIFIED_V5_TRUNK_IN));
 const SCRATCH_U_ENC1 = new Float32Array(UNIFIED_ATTN_H);
 const SCRATCH_U_EMB = new Float32Array(8 * UNIFIED_ATTN_H);
 const SCRATCH_U_LOGIT0 = new Float32Array(8);
@@ -692,9 +713,28 @@ export function evalUnifiedFlightPolicy(
     const H = weights.resH;
     const G = weights.gruDim;
 
-    // 0) Core + Attention Sets (+ optional Planet Set & Polar Radar in v4) -> SCRATCH_U_TRUNK_IN
-    for (let i = 0; i < UNIFIED_CORE_DIM; i++) SCRATCH_U_TRUNK_IN[i] = obs[i]!;
-    let off = UNIFIED_CORE_DIM;
+    // 0) Core (+ optional v5 CoreEncoder) + Attention Sets (+ optional Planet Set & Polar Radar in v4/v5) -> SCRATCH_U_TRUNK_IN
+    let off: number;
+    if (weights.coreEncW && weights.coreEncB) {
+        const cw = weights.coreEncW;
+        const cb = weights.coreEncB;
+        for (let i = 0; i < UNIFIED_CORE_EMB_DIM; i++) {
+            let s = cb[i]!;
+            const row = i * UNIFIED_CORE_DIM;
+            for (let j = 0; j < UNIFIED_CORE_DIM; j += 4) {
+                s += cw[row + j]! * obs[j]!
+                    + cw[row + j + 1]! * obs[j + 1]!
+                    + cw[row + j + 2]! * obs[j + 2]!
+                    + cw[row + j + 3]! * obs[j + 3]!;
+            }
+            SCRATCH_U_TRUNK_IN[i] = s;
+        }
+        centeredRmsNormSiLUInPlace(SCRATCH_U_TRUNK_IN, UNIFIED_CORE_EMB_DIM);
+        off = UNIFIED_CORE_EMB_DIM;
+    } else {
+        for (let i = 0; i < UNIFIED_CORE_DIM; i++) SCRATCH_U_TRUNK_IN[i] = obs[i]!;
+        off = UNIFIED_CORE_DIM;
+    }
     if (weights.isV4 && weights.pl1 && weights.plb1 && weights.pl2 && weights.plb2 && weights.pla && weights.radW && weights.radB) {
         encodeAttentionSet2(
             obs, UNIFIED_SHIP_CNT_OFF, UNIFIED_SHIP_DATA_OFF, UNIFIED_MAX_SHIPS, UNIFIED_SHIP_DIM,
@@ -867,6 +907,19 @@ export function evalUnifiedFlightPolicy(
     centeredRmsNormSiLUInPlace(SCRATCH_U_TMP, H);
     for (let i = 0; i < H; i++) SCRATCH_U_H2[i] = SCRATCH_U_H2[i]! + SCRATCH_U_TMP[i]!;
 
+    // 4b) Optional v7 Residual Block 3: h4 = h3 + centeredRmsNormSiLU(fc2c(h3))
+    if (weights.w2cBin && weights.w2cAlpha && weights.b2c) {
+        if (arena && weights.simdW2c) {
+            arena.packInputSigns(SCRATCH_U_H2, H);
+            arena.runLayer(weights.simdW2c, SCRATCH_U_TMP, false);
+        } else {
+            packSignBits(SCRATCH_U_H2, H, SCRATCH_U_PACK);
+            runSwarBinLayer(weights.w2cBin, weights.w2cAlpha, weights.b2c, SCRATCH_U_PACK, H, H, SCRATCH_U_TMP, false);
+        }
+        centeredRmsNormSiLUInPlace(SCRATCH_U_TMP, H);
+        for (let i = 0; i < H; i++) SCRATCH_U_H2[i] = SCRATCH_U_H2[i]! + SCRATCH_U_TMP[i]!;
+    }
+
     // 5) Optional Head 0 (5-way Hierarchical Intent) + FiLM modulation on h3
     let activeIntent = intentOpts ? intentOpts.currentIntent : 0;
     let hForFlight = SCRATCH_U_H2;
@@ -891,6 +944,16 @@ export function evalUnifiedFlightPolicy(
                     + wIG[oG + j + 1]! * hOut[j + 1]!
                     + wIG[oG + j + 2]! * hOut[j + 2]!
                     + wIG[oG + j + 3]! * hOut[j + 3]!;
+            }
+            if (weights.wIntCore) {
+                const wIC = weights.wIntCore;
+                const oC = m * UNIFIED_CORE_DIM;
+                for (let j = 0; j < UNIFIED_CORE_DIM; j += 4) {
+                    s += wIC[oC + j]! * obs[j]!
+                        + wIC[oC + j + 1]! * obs[j + 1]!
+                        + wIC[oC + j + 2]! * obs[j + 2]!
+                        + wIC[oC + j + 3]! * obs[j + 3]!;
+                }
             }
             SCRATCH_U_INTENT_LOGITS[m] = s;
             if (s > bestV) { bestV = s; bestI = m; }
@@ -1013,6 +1076,7 @@ export interface UnifiedShopDecisionHook {
         botId: string,
         intentLogits: Float32Array,
     ) => number;
+    recordFullObs344?: boolean;
     onFlightDecision?: (
         botId: string,
         obs: Float32Array,
@@ -1479,7 +1543,11 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
             (Boolean(hs.spawnProtected) && p.selfProfile.tier >= 2)
             || (Boolean(hs.safeOrbit) && (Boolean(hs.spawnProtected) || (hs.tier ?? 0) === 0))
         ) ? 1 : 0;
-        const isLocked = (p.currentTargetUuid !== undefined && hs.uuid === p.currentTargetUuid) ? 1 : 0;
+        // Purely environmental: dot(enemyForward, unitVecFromEnemyToMe) in [-1, 1] (+1 = enemy nose pointed right at us).
+        // Avoids causal-confusion latch from feeding our own previous target-lock action back into obs!
+        const enemyAimingAtMe = dist > 1
+            ? clamp((dy * Math.cos(hs.rotationRad) - dx * Math.sin(hs.rotationRad)) / dist, -1, 1)
+            : 0;
         if (!nearestHostileUuid && isInvuln === 0) nearestHostileUuid = hs.uuid;
         if (dist <= 1_400 && isInvuln === 0 && hs.combatRating > maxNearbyThreatRating) {
             maxNearbyThreatRating = hs.combatRating;
@@ -1501,9 +1569,9 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         if (isV4) {
             out[b + 9] = isDisabled;
             out[b + 10] = isInvuln;
-            out[b + 11] = isLocked;
+            out[b + 11] = enemyAimingAtMe;
         }
-        if ((isV4 && ((isLocked === 1 && isInvuln === 0) || (!leadPicked && isInvuln === 0))) || (!isV4 && k === 0)) {
+        if ((isV4 && !leadPicked && isInvuln === 0) || (!isV4 && k === 0)) {
             leadPicked = true;
             const tLead = Math.min(1.6, dist / shotSpeed);
             const ldx = dx + dvx * tLead;

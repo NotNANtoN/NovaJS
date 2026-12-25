@@ -37,8 +37,9 @@ import torch.nn.functional as F
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pure_bitnet_morris import PureBitLinear
 
-# Exact dimensions matching `nova/src/nova_plugin/conquest/unified_ffa_brain.ts` (v4!)
+# Exact dimensions matching `nova/src/nova_plugin/conquest/unified_ffa_brain.ts` (v5!)
 UNIFIED_CORE_DIM = 60
+UNIFIED_CORE_EMB_DIM = 64
 UNIFIED_MAX_SHIPS = 4
 UNIFIED_SHIP_DIM = 12
 UNIFIED_SHIP_HEADS = 2
@@ -75,14 +76,14 @@ UNIFIED_OBS_DIM = UNIFIED_RADAR_OFF + UNIFIED_RADAR_DIM  # 344
 UNIFIED_ATTN_H = 16
 UNIFIED_PROJ_HEADS = 2
 UNIFIED_TRUNK_IN = (
-    UNIFIED_CORE_DIM
+    UNIFIED_CORE_EMB_DIM
     + UNIFIED_ATTN_H * (1 + UNIFIED_SHIP_HEADS)
     + UNIFIED_ATTN_H * (1 + UNIFIED_PROJ_HEADS)
     + UNIFIED_ATTN_H * 2
     + UNIFIED_ATTN_H * 2
     + UNIFIED_ATTN_H * 2
     + UNIFIED_RADAR_OUT_CH * 4
-)  # 60 + 48 + 48 + 32 + 32 + 32 + 32 = 284
+)  # 64 + 48 + 48 + 32 + 32 + 32 + 32 = 288
 UNIFIED_GRU_H = 32
 UNIFIED_INTENT_DIM = 5
 UNIFIED_FLIGHT_ACT_DIM = 6
@@ -115,9 +116,10 @@ def rms_norm_silu(x: torch.Tensor) -> torch.Tensor:
 class UnifiedFfaPureBitNet(nn.Module):
     """Single Unified Zero-STE Pure-BitNet Brain (R=256, GRU-32, 3 event-triggered heads)."""
 
-    def __init__(self, res_h: int = 256, morris_alpha: float = 0.0):
+    def __init__(self, res_h: int = 256, morris_alpha: float = 0.0, depth: int = 2):
         super().__init__()
         self.res_h = res_h
+        self.depth = depth
         self.morris_alpha = morris_alpha
 
         # 5 exact Q16 attention encoders (ships 2-head, projs 2-head, asts, ores, planets) + 360° circular 1D conv radar
@@ -142,6 +144,8 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.pla = nn.Linear(UNIFIED_ATTN_H, 1)
 
         self.rad_conv = nn.Conv1d(UNIFIED_RADAR_CH, UNIFIED_RADAR_OUT_CH, kernel_size=3, padding=0)
+        # v5 continuous CoreEncoder (60 -> 64 + centeredRmsNormSiLU) so fc1's 1-bit sign() sees all 38 [0,1] core features!
+        self.core_enc = nn.Linear(UNIFIED_CORE_DIM, UNIFIED_CORE_EMB_DIM, bias=True)
 
         # 5 TRUE Zero-STE Pure-BitNet W1A1 layers (16-bit linear Morris + Polar Express pe3!)
         kw = dict(
@@ -159,10 +163,13 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.fc2 = PureBitLinear(res_h, res_h, bias=True, **kw)
         self.fc_g = PureBitLinear(UNIFIED_GRU_H, res_h, bias=False, **kw)
         self.fc2b = PureBitLinear(res_h, res_h, bias=True, **kw)
+        self.fc2c = PureBitLinear(res_h, res_h, bias=True, **kw) if depth >= 3 else None
 
-        # Head 0: 5-way Hierarchical Intent Head + FiLM Gating on h3 (ZERO STE!)
+        # Head 0: 5-way Hierarchical Intent Head + FiLM Gating on h3 + Direct Core Skip (ZERO STE!)
         self.int_h = nn.Linear(res_h, UNIFIED_INTENT_DIM)
         self.int_g = nn.Linear(UNIFIED_GRU_H, UNIFIED_INTENT_DIM, bias=False)
+        self.int_core = nn.Linear(UNIFIED_CORE_DIM, UNIFIED_INTENT_DIM, bias=False)
+        nn.init.normal_(self.int_core.weight, mean=0.0, std=0.04)
         self.int_gate = nn.Parameter(torch.zeros(UNIFIED_INTENT_DIM, res_h))
         self.int_shift = nn.Parameter(torch.zeros(UNIFIED_INTENT_DIM, res_h))
         self.int_flight_bias = nn.Parameter(torch.zeros(UNIFIED_INTENT_DIM, UNIFIED_FLIGHT_ACT_DIM))
@@ -190,7 +197,10 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.vd_out = nn.Linear(64, 1)
 
     def morris_layers(self) -> list[PureBitLinear]:
-        return [self.fc1, self.gru_ih, self.fc2, self.fc_g, self.fc2b]
+        layers = [self.fc1, self.gru_ih, self.fc2, self.fc_g, self.fc2b]
+        if self.fc2c is not None:
+            layers.append(self.fc2c)
+        return layers
 
     def critic_params(self):
         return (
@@ -229,6 +239,7 @@ class UnifiedFfaPureBitNet(nn.Module):
     def encode_trunk(self, obs: torch.Tensor) -> torch.Tensor:
         B = obs.shape[0]
         core = obs[:, :UNIFIED_CORE_DIM]
+        core_emb = centered_rms_norm_silu(self.core_enc(core))
         sm, sa0, sa1 = self._enc_set2(obs, UNIFIED_SHIP_CNT_OFF, UNIFIED_SHIP_DATA_OFF, UNIFIED_MAX_SHIPS, UNIFIED_SHIP_DIM, self.s1, self.s2, self.sa)
         pm, pa0, pa1 = self._enc_set2(obs, UNIFIED_PROJ_CNT_OFF, UNIFIED_PROJ_DATA_OFF, UNIFIED_MAX_PROJS, UNIFIED_PROJ_DIM, self.p1, self.p2, self.pa)
         am, aa = self._enc_set1(obs, UNIFIED_AST_CNT_OFF, UNIFIED_AST_DATA_OFF, UNIFIED_MAX_ASTS, UNIFIED_AST_DIM, self.a1, self.a2, self.aa)
@@ -240,7 +251,7 @@ class UnifiedFfaPureBitNet(nn.Module):
         r_conv = F.silu(self.rad_conv(rad_pad))  # [B, 8, 16]
         r_roll = torch.roll(r_conv, shifts=1, dims=2)  # [15,0,1,2 | 3,4,5,6 | 7,8,9,10 | 11,12,13,14]
         r_quad = r_roll.view(B, UNIFIED_RADAR_OUT_CH, 4, 4).max(dim=3).values.permute(0, 2, 1).reshape(B, UNIFIED_RADAR_OUT_CH * 4)
-        return torch.cat([core, sm, sa0, sa1, pm, pa0, pa1, am, aa, om, oa, plm, pla, r_quad], dim=-1)
+        return torch.cat([core_emb, sm, sa0, sa1, pm, pa0, pa1, am, aa, om, oa, plm, pla, r_quad], dim=-1)
 
     def step_flight(self, obs: torch.Tensor, h_prev: torch.Tensor, intent_idx: torch.Tensor | None = None):
         z = self.encode_trunk(obs)
@@ -254,8 +265,10 @@ class UnifiedFfaPureBitNet(nn.Module):
         h_next = (1.0 - zg) * n + zg * h_prev
         h2 = h1 + centered_rms_norm_silu(self.fc2(h1) + self.fc_g(h_next))
         h3 = h2 + centered_rms_norm_silu(self.fc2b(h2))
+        if self.fc2c is not None:
+            h3 = h3 + centered_rms_norm_silu(self.fc2c(h3))
 
-        int_logits = self.int_h(h3) + self.int_g(h_next)
+        int_logits = self.int_h(h3) + self.int_g(h_next) + self.int_core(obs[:, :UNIFIED_CORE_DIM])
         if intent_idx is None:
             intent_idx = int_logits.argmax(dim=-1)
         gate = 0.5 + torch.sigmoid(self.int_gate[intent_idx])
@@ -338,6 +351,7 @@ class UnifiedFfaPureBitNet(nn.Module):
         o1, sc_o1 = q16(self.o1.weight); o2, sc_o2 = q16(self.o2.weight)
         pl1, sc_pl1 = q16(self.pl1.weight); pl2, sc_pl2 = q16(self.pl2.weight)
         radw, sc_rad = q16(self.rad_conv.weight)
+        cew, sc_ce = q16(self.core_enc.weight)
 
         w1b, w1a = pack_bin(self.fc1)
         wgib, wgia = pack_bin(self.gru_ih)
@@ -345,9 +359,11 @@ class UnifiedFfaPureBitNet(nn.Module):
         w2b, w2a = pack_bin(self.fc2)
         wgb, wga = pack_bin(self.fc_g)
         w2bb, w2ba = pack_bin(self.fc2b)
+        w2cb, w2ca = pack_bin(self.fc2c) if self.fc2c is not None else (None, None)
 
         wih, sc_wih = q16(self.int_h.weight)
         wig, sc_wig = q16(self.int_g.weight)
+        wic, sc_wic = q16(self.int_core.weight)
         wigate, sc_wigate = q16(self.int_gate)
         wishift, sc_wishift = q16(self.int_shift)
 
@@ -393,6 +409,7 @@ class UnifiedFfaPureBitNet(nn.Module):
             "pla": r4(self.pla.weight), "plab": round(float(self.pla.bias.item()), 5),
 
             "scaleRad": sc_rad, "radW": radw, "radB": r4(self.rad_conv.bias),
+            "scaleCoreEnc": sc_ce, "coreEncW": cew, "coreEncB": r4(self.core_enc.bias),
 
             "w1Bin": w1b, "w1Alpha": w1a, "b1": r4(self.fc1.bias),
             "wGiBin": wgib, "wGiAlpha": wgia, "bGi": r4(self.gru_ih.bias),
@@ -400,10 +417,12 @@ class UnifiedFfaPureBitNet(nn.Module):
             "w2Bin": w2b, "w2Alpha": w2a, "b2": r4(self.fc2.bias),
             "wGBin": wgb, "wGAlpha": wga,
             "w2bBin": w2bb, "w2bAlpha": w2ba, "b2b": r4(self.fc2b.bias),
+            **({"w2cBin": w2cb, "w2cAlpha": w2ca, "b2c": r4(self.fc2c.bias)} if self.fc2c is not None else {}),
 
             "hasIntentHead": True,
             "scaleWIntH": sc_wih, "wIntH": wih,
             "scaleWIntG": sc_wig, "wIntG": wig,
+            "scaleWIntCore": sc_wic, "wIntCore": wic,
             "bInt": r4(self.int_h.bias),
             "scaleWIntGate": sc_wigate, "wIntGate": wigate,
             "scaleWIntShift": sc_wishift, "wIntShift": wishift,
@@ -579,6 +598,8 @@ def run_phase0_distill(
     batch_seqs: int,
     lr_float: float,
     sr_morris: float,
+    teacher_mode: str = "champion",
+    teacher_weights: str = "",
 ):
     demo_dir = out_dir / "demos"
     demo_dir.mkdir(parents=True, exist_ok=True)
@@ -593,6 +614,8 @@ def run_phase0_distill(
                 "durationSec": duration_sec,
                 "outBinPath": str(p),
                 "r224Fraction": 0.25,
+                "teacherMode": teacher_mode,
+                **({"teacherWeightsPath": teacher_weights} if teacher_weights else {}),
             }
             for m, p in missing
         ]
@@ -902,8 +925,9 @@ def run_phase1_ppo(
         turn_std = args.turn_std_start + (args.turn_std_end - args.turn_std_start) * frac
         bern_temp = args.bern_temp_start + (args.bern_temp_end - args.bern_temp_start) * frac
         ent_coef = args.ent_start + (args.ent_end - args.ent_start) * frac
-        cur_sr = args.ppo_sr * (0.45 + 0.55 * (1.0 - frac))
-        cur_lr = args.ppo_lr * (0.35 + 0.65 * (1.0 - frac))
+        cos_mult = 0.10 + 0.90 * 0.5 * (1.0 + math.cos(math.pi * frac))
+        cur_sr = args.ppo_sr * cos_mult
+        cur_lr = args.ppo_lr * cos_mult
         for pg in opt_actor.param_groups:
             pg["lr"] = cur_lr
 
@@ -918,7 +942,14 @@ def run_phase1_ppo(
             if rel_upd <= args.curriculum_updates:
                 opp_m = "selfplay" if (w_i == args.matches_per_update - 1 and args.matches_per_update >= 4) else "curriculum"
             else:
-                opp_m = "selfplay" if (w_i == args.matches_per_update - 1 and args.matches_per_update >= 4) else "champion_mix"
+                if w_i == args.matches_per_update - 1 and args.matches_per_update >= 4:
+                    opp_m = "selfplay"
+                elif args.rollout_opp_mode == "dual_league":
+                    opp_m = "dual_league" if (w_i % 3 != 2) else "league"
+                elif w_i % 2 == 0:
+                    opp_m = "league"
+                else:
+                    opp_m = "champion_mix"
             reqs.append({
                 "cmd": "rollout",
                 "weightsPath": str(live_weights_path),
@@ -1152,12 +1183,14 @@ def run_phase1_ppo(
                 opt_actor.step()
                 sh_loss_sum += float(l_sh.item())
 
-        # ONE clean Polar-Express Morris commit for the entire PPO rollout!
+        # ONE clean KL-gated Polar-Express Morris commit for the entire PPO rollout!
         flips = 0
         tot_w = sum(l.w_int.numel() for l in model.morris_layers())
-        if not is_critic_warmup:
+        avg_kl = kl_sum / max(1, n_mb)
+        if not is_critic_warmup and avg_kl <= 2.5 * args.target_kl:
+            sr_eff = cur_sr * min(1.0, args.target_kl / max(avg_kl, 1e-6))
             for l in model.morris_layers():
-                fl_n, _ = l.commit_morris_step(step_rate=cur_sr)
+                fl_n, _ = l.commit_morris_step(step_rate=sr_eff)
                 flips += int(fl_n)
             model.clamp_morris_scales(0.01)
 
@@ -1178,7 +1211,7 @@ def run_phase1_ppo(
 
         # Save last checkpoint every update
         torch.save(
-            {"model": model.state_dict(), "update": upd, "best_score": best_score, "res_h": model.res_h},
+            {"model": model.state_dict(), "update": upd, "best_score": best_score, "res_h": model.res_h, "depth": model.depth},
             out_dir / "last_unified.pt",
         )
 
@@ -1186,7 +1219,11 @@ def run_phase1_ppo(
         if upd % args.eval_every == 0 or upd == total_updates:
             model.export_w1a1_json(live_weights_path, {"update": upd})
             ev = evaluate_unified_tournament(
-                pool, live_weights_path, n_matches=args.eval_matches, duration_sec=args.eval_sec
+                pool,
+                live_weights_path,
+                n_matches=args.eval_matches,
+                duration_sec=args.eval_sec,
+                opp_mode=args.eval_opp_mode,
             )
             u_sc = ev["unified"]["avgScore"]
             u_w = ev["unified"]["avgWorth"]
@@ -1196,7 +1233,7 @@ def run_phase1_ppo(
                 best_score = metric
                 sz = model.export_w1a1_json(best_weights_path, {"update": upd, "eval": ev})
                 torch.save(
-                    {"model": model.state_dict(), "update": upd, "best_score": best_score, "eval": ev, "res_h": model.res_h},
+                    {"model": model.state_dict(), "update": upd, "best_score": best_score, "eval": ev, "res_h": model.res_h, "depth": model.depth},
                     out_dir / "best_unified.pt",
                 )
                 marker = f"  *** NEW BEST ({sz:,} B) ***"
@@ -1207,6 +1244,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out-dir", type=str, default=str(REPO_ROOT / "tools/rl_dogfight/runs/unified_ffa_v1"))
     ap.add_argument("--res-h", type=int, default=256)
+    ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--resume-pt", type=str, default="")
     ap.add_argument("--skip-phase0", action="store_true")
@@ -1217,6 +1255,8 @@ def main():
     ap.add_argument("--phase0-batch-seqs", type=int, default=64)
     ap.add_argument("--phase0-lr", type=float, default=2.5e-3)
     ap.add_argument("--phase0-sr", type=float, default=64.0)
+    ap.add_argument("--phase0-teacher", type=str, default="champion")
+    ap.add_argument("--phase0-teacher-weights", type=str, default="")
 
     ap.add_argument("--ppo-updates", type=int, default=80)
     ap.add_argument("--critic-warmup", type=int, default=8)
@@ -1241,6 +1281,9 @@ def main():
     ap.add_argument("--eval-every", type=int, default=10)
     ap.add_argument("--eval-matches", type=int, default=4)
     ap.add_argument("--eval-sec", type=int, default=240)
+    ap.add_argument("--eval-opp-mode", type=str, default="four_way")
+    ap.add_argument("--rollout-opp-mode", type=str, default="league")
+    ap.add_argument("--reset-best", action="store_true")
     args = ap.parse_args()
 
     torch.set_num_threads(1)
@@ -1250,14 +1293,14 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    model = UnifiedFfaPureBitNet(res_h=args.res_h, morris_alpha=0.0)
+    model = UnifiedFfaPureBitNet(res_h=args.res_h, morris_alpha=0.0, depth=args.depth)
     start_update = 0
     best_score = -1e9
     if args.resume_pt:
         ckpt = torch.load(args.resume_pt, map_location="cpu", weights_only=False)
         model.load_state_dict(ckpt["model"])
-        start_update = int(ckpt.get("update", 0))
-        best_score = float(ckpt.get("best_score", -1e9))
+        start_update = 0 if args.reset_best else int(ckpt.get("update", 0))
+        best_score = -1e9 if args.reset_best else float(ckpt.get("best_score", -1e9))
         print(f"[Resume] Loaded {args.resume_pt} (update={start_update}, best={best_score:.1f})", flush=True)
 
     pool = UnifiedWorkerPool(args.workers)
@@ -1274,17 +1317,25 @@ def main():
                 batch_seqs=args.phase0_batch_seqs,
                 lr_float=args.phase0_lr,
                 sr_morris=args.phase0_sr,
+                teacher_mode=args.phase0_teacher,
+                teacher_weights=args.phase0_teacher_weights,
             )
             p0_w = out_dir / "phase0_unified_weights.json"
             sz = model.export_w1a1_json(p0_w, {"phase": 0})
             torch.save(
-                {"model": model.state_dict(), "update": 0, "best_score": -1e9, "res_h": model.res_h},
+                {"model": model.state_dict(), "update": 0, "best_score": -1e9, "res_h": model.res_h, "depth": model.depth},
                 out_dir / "phase0_unified.pt",
             )
-            ev0 = evaluate_unified_tournament(pool, p0_w, n_matches=args.eval_matches, duration_sec=args.eval_sec)
+            ev0 = evaluate_unified_tournament(
+                pool, p0_w, n_matches=args.eval_matches, duration_sec=args.eval_sec, opp_mode=args.eval_opp_mode
+            )
             print(f"[Phase 0 EVAL ({sz:,} B)] {format_eval_summary(ev0)}", flush=True)
             best_score = ev0["unified"]["avgScore"] + ev0["unified"]["avgWorth"] / 200.0
             model.export_w1a1_json(out_dir / "unified_ffa_weights.json", {"phase": 0, "eval": ev0})
+            torch.save(
+                {"model": model.state_dict(), "update": 0, "best_score": best_score, "eval": ev0, "res_h": model.res_h, "depth": model.depth},
+                out_dir / "best_unified.pt",
+            )
 
         if args.ppo_updates > 0:
             run_phase1_ppo(model, pool, out_dir, args, start_update=start_update, best_score=best_score)

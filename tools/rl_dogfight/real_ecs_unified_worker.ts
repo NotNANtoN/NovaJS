@@ -28,7 +28,7 @@ import {
     buildConquestSimGameData,
     createHeadlessConquestSim,
 } from '../../nova/src/nova_plugin/conquest_sim_harness';
-import { DeathEvent, LastAttackerComponent } from '../../nova/src/nova_plugin/death_plugin';
+import { AppliedDamageEvent, DeathEvent, LastAttackerComponent } from '../../nova/src/nova_plugin/death_plugin';
 import { ArmorComponent, ShieldComponent } from '../../nova/src/nova_plugin/health_plugin';
 import { MEGA_SAFE_RADIUS, MEGA_STAR_CORONA_RADIUS } from '../../nova/src/nova_plugin/mega_system_layout';
 import { classifyWeaponOrdnanceTier } from '../../nova/src/nova_plugin/npc_fighter_ai';
@@ -73,6 +73,7 @@ import {
     UNIFIED_FLIGHT_ACT_DIM,
     UNIFIED_GRU_H,
     UNIFIED_OBS_DIM,
+    UnifiedFfaRuntime,
     UnifiedFfaWeightsJson,
 } from '../../nova/src/nova_plugin/conquest/unified_ffa_brain';
 import { loadRetailGameDataSync } from './retail_game_data';
@@ -92,6 +93,8 @@ const MINER_WEIGHTS_PATH = path.join(REPO_ROOT, 'nova/src/nova_plugin/conquest/m
 const MACRO_WEIGHTS_PATH = path.join(REPO_ROOT, 'nova/src/nova_plugin/conquest/macro_policy_mlp_weights.json');
 const R224_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/w1a1_pure_wide224_v1/dogfight_mlp_weights.json');
 const STE_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/bitnet_w1a1_r256_v1/dogfight_mlp_weights.json');
+const V3_UNIFIED_WEIGHTS_PATH = path.join(REPO_ROOT, 'nova/src/nova_plugin/conquest/unified_ffa_weights.json');
+const V6_UNIFIED_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/unified_ffa_v6/unified_ffa_weights.json');
 
 function mulberry32(seed: number): () => number {
     let s = seed >>> 0;
@@ -165,9 +168,25 @@ function reloadBaselineBrains(): {
             if (loaded) setMacroPolicyWeights(loaded);
         }
     } catch { /* ignore */ }
+    let v3Unified: UnifiedFfaRuntime | undefined;
+    let v6Unified: UnifiedFfaRuntime | undefined;
+    try {
+        if (fs.existsSync(V3_UNIFIED_WEIGHTS_PATH)) {
+            const raw = JSON.parse(fs.readFileSync(V3_UNIFIED_WEIGHTS_PATH, 'utf8')) as UnifiedFfaWeightsJson;
+            v3Unified = loadUnifiedFfaWeights(raw);
+        }
+    } catch { /* ignore */ }
+    try {
+        if (fs.existsSync(V6_UNIFIED_WEIGHTS_PATH)) {
+            const raw = JSON.parse(fs.readFileSync(V6_UNIFIED_WEIGHTS_PATH, 'utf8')) as UnifiedFfaWeightsJson;
+            v6Unified = loadUnifiedFfaWeights(raw);
+        }
+    } catch { /* ignore */ }
     return {
         r224: loadOptionalDogfight(R224_WEIGHTS_PATH),
         ste: loadOptionalDogfight(STE_WEIGHTS_PATH),
+        v3Unified,
+        v6Unified,
     };
 }
 
@@ -421,15 +440,29 @@ async function runRecordDemos(
         durationSec?: number;
         outBinPath: string;
         r224Fraction?: number;
+        teacherMode?: 'champion' | 'v3' | 'v3_v6_mix';
+        teacherWeightsPath?: string;
     },
     retailGameData: MockGameData,
     hasRetail: boolean,
-    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime },
+    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime; v3Unified?: UnifiedFfaRuntime; v6Unified?: UnifiedFfaRuntime },
 ): Promise<Record<string, unknown>> {
     const seed = req.seed ?? 101;
     const durationSec = req.durationSec ?? 240;
     const r224Frac = req.r224Fraction ?? 0.25;
     const rng = mulberry32(seed);
+    let teacherUnified: UnifiedFfaRuntime | undefined;
+    let teacherUnifiedB: UnifiedFfaRuntime | undefined;
+    if (req.teacherMode === 'v3' || req.teacherMode === 'v3_v6_mix') {
+        if (req.teacherWeightsPath && fs.existsSync(req.teacherWeightsPath)) {
+            teacherUnified = loadUnifiedFfaWeights(JSON.parse(fs.readFileSync(req.teacherWeightsPath, 'utf8')) as UnifiedFfaWeightsJson);
+        } else {
+            teacherUnified = baselines.v3Unified;
+        }
+        if (req.teacherMode === 'v3_v6_mix') {
+            teacherUnifiedB = baselines.v6Unified ?? baselines.v3Unified;
+        }
+    }
 
     setUnifiedFfaWeights(undefined);
     setUnifiedBrainHook(undefined);
@@ -451,9 +484,13 @@ async function runRecordDemos(
     for (let i = 0; i < roster.length; i++) {
         const botId = roster[i]!.botId;
         allIds.add(botId);
-        setBotIdAiModelOverride(botId, 'v4');
-        if (baselines.r224 && rng() < r224Frac) {
-            setBotIdDogfightWeightsOverride(botId, baselines.r224);
+        if (teacherUnified) {
+            setBotIdUnifiedBrainOverride(botId, (teacherUnifiedB && i % 2 === 1) ? teacherUnifiedB : teacherUnified);
+        } else {
+            setBotIdAiModelOverride(botId, 'v4');
+            if (baselines.r224 && rng() < r224Frac) {
+                setBotIdDogfightWeightsOverride(botId, baselines.r224);
+            }
         }
         trajs.set(botId, makeBotTraj());
     }
@@ -483,6 +520,105 @@ async function runRecordDemos(
                 }
             },
         }));
+    }
+
+    if (teacherUnified) {
+        // Iterated Distillation: record deterministic Unified Champion (e.g. UNI v3) paired with full OBS=344!
+        setUnifiedBrainHook({
+            recordFullObs344: true,
+            onSelectIntent(_botId, intentLogits) {
+                let best = 0;
+                for (let i = 1; i < intentLogits.length; i++) {
+                    if (intentLogits[i]! > intentLogits[best]!) best = i;
+                }
+                return best;
+            },
+            onFlightDecision(botId, obs, _gruBefore, rawLogits, actionsOut, intent, intentResel) {
+                const tr = trajs.get(botId);
+                if (!tr) return;
+                const act = new Float32Array(UNIFIED_FLIGHT_ACT_DIM);
+                act[0] = Math.tanh(rawLogits[0]!);
+                actionsOut[0] = act[0]!;
+                for (let i = 1; i < UNIFIED_FLIGHT_ACT_DIM; i++) {
+                    const a = actionsOut[i]! >= 0.5 ? 1 : 0;
+                    act[i] = a;
+                    actionsOut[i] = a;
+                }
+                const dtSec = tr.lastFlightTimeMs === -Infinity
+                    ? 0.05
+                    : Math.max(0.05, (sim.nowMs - tr.lastFlightTimeMs) / 1000);
+                tr.lastFlightTimeMs = sim.nowMs;
+                tr.flight.push({
+                    obs: new Float32Array(obs),
+                    gruBefore: new Float32Array(UNIFIED_GRU_H),
+                    rawLogits: new Float32Array(rawLogits),
+                    sampledAct: act,
+                    rew: 0,
+                    dtSec,
+                    done: 0,
+                    isNewEp: tr.pendingNewEp ? 1 : 0,
+                    intent,
+                    intentResel: intentResel ? 1 : 0,
+                    timeMs: sim.nowMs,
+                });
+                tr.pendingNewEp = false;
+            },
+            onDockDecision(botId, _gruHidden, dockObs, undockProb) {
+                const prob = clamp(undockProb, 1e-4, 1 - 1e-4);
+                const act = prob >= 0.5 ? 1 : 0;
+                const tr = trajs.get(botId);
+                if (tr && sim.nowMs - tr.lastDockEvalMs >= 500) {
+                    tr.lastDockEvalMs = sim.nowMs;
+                    tr.dock.push({
+                        gruHidden: new Float32Array(UNIFIED_GRU_H),
+                        dockObs: new Float32Array(dockObs),
+                        act,
+                        oldProb: prob,
+                        rew: 0,
+                        dtSec: 0.5,
+                        done: 0,
+                        flightIdx: tr.flight.length - 1,
+                        timeMs: sim.nowMs,
+                    });
+                }
+                return act === 1;
+            },
+            onShopDecision(botId, _gruHidden, candidateFeats, logits) {
+                const numCands = logits.length;
+                let best = 0;
+                for (let i = 1; i < numCands; i++) {
+                    if (logits[i]! > logits[best]!) best = i;
+                }
+                const tr = trajs.get(botId);
+                if (tr && numCands >= 2) {
+                    const c = Math.min(MAX_SHOP_CANDS, numCands);
+                    const flat = new Float32Array(MAX_SHOP_CANDS * SHOPPER_FEAT_DIM);
+                    for (let i = 0; i < c; i++) {
+                        flat.set(candidateFeats[i]!, i * SHOPPER_FEAT_DIM);
+                    }
+                    tr.shop.push({
+                        gruHidden: new Float32Array(UNIFIED_GRU_H),
+                        numCands: c,
+                        candFeats: flat,
+                        actIdx: Math.min(best, c - 1),
+                        oldLogp: 0,
+                        rew: 0,
+                        flightIdx: tr.flight.length - 1,
+                        timeMs: sim.nowMs,
+                    });
+                }
+                return best;
+            },
+        });
+        const totalTicks = Math.round((durationSec * 1000) / 50);
+        for (let step = 0; step < totalTicks; step++) {
+            await sim.step(1);
+        }
+        setUnifiedBrainHook(undefined);
+        clearBotIdAiBackendOverrides();
+        const counts = writeBinaryDataset(req.outBinPath, trajs.values());
+        const stats = summarizeRosterGroup(sim, allIds, killCounts, deathCounts);
+        return { ok: true, mode: 'record_demos', ...counts, stats };
     }
 
     // Pending pre-step observations keyed by botId (paired with exact post-step teacher controls!)
@@ -700,7 +836,7 @@ async function runPpoRollout(
         seed?: number;
         durationSec?: number;
         unifiedCount?: number;
-        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum';
+        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet';
         turnStd?: number;
         bernTemp?: number;
         shopTemp?: number;
@@ -708,7 +844,7 @@ async function runPpoRollout(
     },
     retailGameData: MockGameData,
     hasRetail: boolean,
-    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime },
+    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime; v3Unified?: UnifiedFfaRuntime; v6Unified?: UnifiedFfaRuntime },
 ): Promise<Record<string, unknown>> {
     const seed = req.seed ?? 42;
     const durationSec = req.durationSec ?? 180;
@@ -755,7 +891,7 @@ async function runPpoRollout(
         order[j] = tmp;
     }
 
-    if (oppMode === 'four_way') {
+    if (oppMode === 'four_way' || oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet') {
         for (let k = 0; k < order.length; k++) {
             const botId = roster[order[k]!]!.botId;
             const grp = k % 4;
@@ -767,9 +903,18 @@ async function runPpoRollout(
                 setBotIdAiModelOverride(botId, 'v4');
                 champSet.add(botId);
             } else if (grp === 2) {
-                setBotIdAiModelOverride(botId, 'v4');
-                if (baselines.ste) setBotIdDogfightWeightsOverride(botId, baselines.ste);
+                if (oppMode === 'v3_v6_gauntlet' && baselines.v6Unified) {
+                    // Slot 2 = frozen UNI v6 (824k Hyper-Farmer) in gauntlet mode!
+                    setBotIdUnifiedBrainOverride(botId, baselines.v6Unified);
+                } else {
+                    setBotIdAiModelOverride(botId, 'v4');
+                    if (baselines.ste) setBotIdDogfightWeightsOverride(botId, baselines.ste);
+                }
                 steSet.add(botId);
+            } else if ((oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet') && baselines.v3Unified) {
+                // Slot 3 = live frozen UNI v3 champion (Hunter)!
+                setBotIdUnifiedBrainOverride(botId, baselines.v3Unified);
+                heurSet.add(botId);
             } else {
                 setBotIdAiBackendOverride(botId, 'heuristic');
                 heurSet.add(botId);
@@ -796,6 +941,30 @@ async function runPpoRollout(
                     setBotIdAiModelOverride(botId, 'v4');
                     champSet.add(botId);
                 }
+            } else if (oppMode === 'dual_league' && baselines.v3Unified && baselines.v6Unified) {
+                // Dual-Archetype Champion League: 50% UNI v3 (Hunter) + 50% UNI v6 (824k Farmer)!
+                const rem = k - nUni;
+                if (rem % 2 === 0) {
+                    setBotIdUnifiedBrainOverride(botId, baselines.v3Unified);
+                    champSet.add(botId);
+                } else {
+                    setBotIdUnifiedBrainOverride(botId, baselines.v6Unified);
+                    steSet.add(botId);
+                }
+            } else if (oppMode === 'league' && baselines.v3Unified) {
+                // Strongest league mix: 50% frozen live UNI v3 + 25% 3B-C5 + 25% STE!
+                const rem = k - nUni;
+                if (rem % 4 < 2) {
+                    setBotIdUnifiedBrainOverride(botId, baselines.v3Unified);
+                    champSet.add(botId);
+                } else if (rem % 4 === 2 && baselines.ste) {
+                    setBotIdAiModelOverride(botId, 'v4');
+                    setBotIdDogfightWeightsOverride(botId, baselines.ste);
+                    steSet.add(botId);
+                } else {
+                    setBotIdAiModelOverride(botId, 'v4');
+                    champSet.add(botId);
+                }
             } else {
                 // champion_mix: 50% C5 Champion Stack, 25% R=224 v1, 25% Heuristic
                 const rem = k - nUni;
@@ -817,8 +986,24 @@ async function runPpoRollout(
     const killCounts = new Map<string, number>();
     const deathCounts = new Map<string, number>();
     const pendingKillRew = new Map<string, number>();
+    const pendingDmgRew = new Map<string, number>();
     const pendingDeathFlag = new Map<string, boolean>();
     for (const [sysId, w] of sim.worlds) {
+        w.addSystem(new System({
+            name: `UnifiedRolloutDamage_${sysId}`,
+            events: [AppliedDamageEvent],
+            args: [AppliedDamageEvent, Optional(ShipComponent), Optional(ShieldComponent), Optional(ArmorComponent)] as const,
+            step(evt, ship, sh, ar) {
+                if (!ship || !evt.damager) return;
+                const dealt = Math.max(0, evt.shield) + Math.max(0, evt.armor);
+                if (dealt <= 0) return;
+                const attackerBot = w.entities.get(evt.damager)?.components.get(ConquestBotComponent);
+                if (!attackerBot || !unifiedSet.has(attackerBot.botId)) return;
+                const maxHp = Math.max(40, (sh?.max ?? 0) + (ar?.max ?? 0));
+                const dmgFrac = clamp(dealt / maxHp, 0, 1);
+                pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * 0.42);
+            },
+        }));
         w.addSystem(new System({
             name: `UnifiedRolloutDeath_${sysId}`,
             events: [DeathEvent],
@@ -848,7 +1033,9 @@ async function runPpoRollout(
                     if (killerBot) {
                         killCounts.set(killerBot.botId, (killCounts.get(killerBot.botId) ?? 0) + 1);
                         if (unifiedSet.has(killerBot.botId)) {
-                            pendingKillRew.set(killerBot.botId, (pendingKillRew.get(killerBot.botId) ?? 0) + 0.85);
+                            const victimTier = bot ? bot.tier : 0;
+                            const killRew = 0.85 + 0.22 * Math.min(7, Math.max(0, victimTier));
+                            pendingKillRew.set(killerBot.botId, (pendingKillRew.get(killerBot.botId) ?? 0) + killRew);
                         }
                     }
                 }
@@ -941,6 +1128,8 @@ async function runPpoRollout(
                             const dHp = hpNow - tr.lastHpRatio;
                             const killBonus = pendingKillRew.get(botId) ?? 0;
                             if (killBonus > 0) pendingKillRew.set(botId, 0);
+                            const dmgBonus = Math.min(0.80, pendingDmgRew.get(botId) ?? 0);
+                            if (dmgBonus > 0) pendingDmgRew.set(botId, 0);
 
                             // Bridge 4-6s flight home when hold is >=65% full or hull upgrade affordable
                             let haulProg = 0;
@@ -959,6 +1148,7 @@ async function runPpoRollout(
                                 + dTier * 0.25
                                 + dOut * 0.08
                                 + killBonus
+                                + dmgBonus
                                 + haulProg
                                 + (dHp < -0.005 ? dHp * 0.18 : 0)
                                 + hazardPen;
@@ -1152,7 +1342,7 @@ async function main(): Promise<void> {
             if (cmd === 'quit') break;
             if (cmd === 'record_demos') {
                 const res = await runRecordDemos(
-                    req as { seed?: number; durationSec?: number; outBinPath: string; r224Fraction?: number },
+                    req as { seed?: number; durationSec?: number; outBinPath: string; r224Fraction?: number; teacherMode?: 'champion' | 'v3' | 'v3_v6_mix'; teacherWeightsPath?: string },
                     retail.gameData,
                     retail.hasRetail,
                     baselines,
@@ -1166,7 +1356,7 @@ async function main(): Promise<void> {
                         seed?: number;
                         durationSec?: number;
                         unifiedCount?: number;
-                        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way';
+                        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet';
                         turnStd?: number;
                         bernTemp?: number;
                         shopTemp?: number;

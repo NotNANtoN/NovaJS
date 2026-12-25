@@ -189,7 +189,7 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         const macroBytes = JSON.stringify(rawMacroWeights).length;
         const macroV3Bytes = JSON.stringify(rawMacroV3Weights).length;
 
-        expect(unifiedBytes).toBeLessThan(110_000);
+        expect(unifiedBytes).toBeLessThan(220_000);
         expect(dogfightBytes).toBeLessThan(78_000);
         expect(dogfightV3Bytes).toBeLessThan(25_000);
         expect(minerBytes).toBeLessThan(20_000);
