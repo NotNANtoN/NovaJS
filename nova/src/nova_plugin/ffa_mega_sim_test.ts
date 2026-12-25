@@ -8,13 +8,17 @@ import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { OreComponent } from './asteroid_plugin';
 import { isPurchaseAvailable } from './availability_core';
+import { BoardingNoticeComponent } from './boarding_notice';
 import {
+    AURORAN_GOVT,
     CONQUEST_SOL_PLANET,
     CONQUEST_SOL_SYSTEM,
+    FEDERATION_GOVT,
     applyConquestPocketSystems,
     conquestLinksFor,
     ensureConquestPocketState,
 } from './conquest_config';
+import { selectBotLaunchPlanet } from './conquest/bot_spawning';
 import { createHeadlessConquestSim } from './conquest_sim_harness';
 import { ControlStateEvent } from './control_state_event';
 import { DeathEvent, DisabledComponent, LastAttackerComponent } from './death_plugin';
@@ -282,6 +286,8 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
 
         expect(intruderState.credits).toBe(10_000 + MEGA_GUARDIAN_BOUNTY_CREDITS);
         expect(intruderState.kills).toBe(1);
+        expect(intruder.components.get(BoardingNoticeComponent)?.text)
+            .toBe('ALIEN ENTITY DESTROYED! +150,000 cr — Exotic Matter salvage detected!');
         const relicOres = [...world.entities.values()]
             .map(e => e.components.get(OreComponent))
             .filter(o => o && o.commodity === 'Exotic Matter' && o.rarity === 'jackpot');
@@ -303,7 +309,7 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
         expect(remainingGuardians.length).toBe(0);
     });
 
-    it('spawns authentic EV Nova Alien ships (Wraith Adult, Krypt Pod, Hyperioid) with their own native alien weapons instead of Fed Scout Ship (nova:187)', async () => {
+    it('spawns deep-space EV Nova Alien void predators (Wraith Adult, Krypt Pod, Wraith Youth) and excludes star-feeding Hyperioid (nova:171) from outer boundary guardians', async () => {
         const sim = await createHeadlessConquestSim({
             ruleset: 'ffa_mega',
             initialAsteroidsPerSystem: 0,
@@ -324,18 +330,26 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
             name: 'Krypt Pod',
             outfits: { 'nova:232': 1 }, // Krypt Nanites
         });
+        sim.gameData.data.Ship.map.set('nova:169', {
+            ...getDefaultShipData(),
+            id: 'nova:169',
+            name: 'Wraith Youth',
+            outfits: { 'nova:234': 1 }, // Wraith Graviton Beam (Youth)
+        });
         sim.gameData.data.Ship.map.set('nova:171', {
             ...getDefaultShipData(),
             id: 'nova:171',
             name: 'Hyperioid',
-            outfits: { 'nova:233': 1 }, // Solar Lance
+            outfits: { 'nova:233': 1 }, // Solar Lance — star-feeder, never frozen outer Kuiper!
         });
 
-        // Primary roster must never include Fed Scout Ship (nova:187)
+        // Primary outer-boundary roster must exclude Fed Scout Ship (nova:187) and star-feeding Hyperioid (nova:171)
         expect(ALIEN_GUARDIAN_PRIMARY_HULLS.some(h => h.id === 'nova:187')).toBeFalse();
+        expect(ALIEN_GUARDIAN_PRIMARY_HULLS.some(h => h.id === 'nova:171')).toBeFalse();
         expect(selectAlienGuardianSpec(sim.gameData, 0, true)?.spec.id).toBe('nova:168');
         expect(selectAlienGuardianSpec(sim.gameData, 1, true)?.spec.id).toBe('nova:176');
-        expect(selectAlienGuardianSpec(sim.gameData, 2, true)?.spec.id).toBe('nova:171');
+        expect(selectAlienGuardianSpec(sim.gameData, 2, true)?.spec.id).toBe('nova:169');
+        expect(selectAlienGuardianSpec(sim.gameData, 3, true)?.spec.id).toBe('nova:168');
 
         const playerShip = makeShip(sim.gameData.data.Ship.getCached('nova:128')!);
         const pState = createInitialPlayerState();
@@ -360,6 +374,51 @@ describe('Star-Centered FFA Mega-System (ffa_mega)', () => {
         expect(spawned!.components.get(ShipComponent)?.id).toBe('nova:168');
         expect(spawned!.components.get(AlienGuardianComponent)?.callsign).toBe('Void Wraith');
         expect(spawned!.components.get(OutfitsStateComponent)?.get('nova:231')?.count).toBe(1);
+    });
+
+    it('launches FFA Mega bots from their faction-matched Sol hub (Federation -> Earth, Auroran -> Mars) with clean fallback', () => {
+        const hubs = [
+            { id: 'conquest:dwarf_ceres', name: 'Ceres', position: new Position(1_850, 1_360), radius: 80, canLand: true, isStation: false, inhabited: true },
+            { id: 'nova:128', name: 'Earth', position: new Position(1_450, 0), radius: 80, canLand: true, isStation: false, inhabited: true },
+            { id: 'nova:158', name: 'Mars', position: new Position(900, -1_450), radius: 80, canLand: true, isStation: false, inhabited: true },
+            { id: 'nova:160', name: 'Europa', position: new Position(-1_700, -2_520), radius: 80, canLand: true, isStation: true, inhabited: true },
+        ];
+        expect(selectBotLaunchPlanet(hubs, {
+            isFfa: true,
+            isMega: true,
+            indexSeed: 0,
+            factionGovt: FEDERATION_GOVT,
+        }).id).toBe('nova:128');
+        expect(selectBotLaunchPlanet(hubs, {
+            isFfa: true,
+            isMega: true,
+            indexSeed: 0,
+            factionGovt: AURORAN_GOVT,
+        }).id).toBe('nova:158');
+
+        // Also supports alias conquest:sol_mars when retail nova:158 is absent
+        const aliasHubs = [
+            { id: 'nova:128', name: 'Earth', position: new Position(1_450, 0), radius: 80, canLand: true, isStation: false, inhabited: true },
+            { id: 'conquest:sol_mars', name: 'Mars', position: new Position(900, -1_450), radius: 80, canLand: true, isStation: false, inhabited: true },
+        ];
+        expect(selectBotLaunchPlanet(aliasHubs, {
+            isFfa: true,
+            isMega: true,
+            indexSeed: 0,
+            factionGovt: AURORAN_GOVT,
+        }).id).toBe('conquest:sol_mars');
+
+        // Falls back cleanly to available landable hubs if faction hub is absent
+        const fallbackHubs = [
+            { id: 'conquest:dwarf_ceres', name: 'Ceres', position: new Position(1_850, 1_360), radius: 80, canLand: true, isStation: false, inhabited: true },
+            { id: 'nova:160', name: 'Europa', position: new Position(-1_700, -2_520), radius: 80, canLand: true, isStation: true, inhabited: true },
+        ];
+        expect(selectBotLaunchPlanet(fallbackHubs, {
+            isFfa: true,
+            isMega: true,
+            indexSeed: 1,
+            factionGovt: AURORAN_GOVT,
+        }).id).toBe('nova:160');
     });
 
     it('immediately drops target and never crosses inside MEGA_SAFE_RADIUS when the intruder retreats inside the perimeter', async () => {

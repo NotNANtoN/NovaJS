@@ -68,7 +68,7 @@ export const MEGA_DWARF_ASTRONOMY_NOTES: Readonly<Record<string, string>> = {
     'conquest:dwarf_haumea': 'Kuiper Belt · 43.1 AU · Fast-spinning ringed crystalline world',
     'conquest:dwarf_makemake': 'Kuiper Belt · 45.8 AU · Reddish tholin & methane frost crust',
     'conquest:dwarf_eris': 'Scattered Disc · 67.8 AU · Blinding methane-ice shell',
-    'conquest:dwarf_2026_ed138': 'Outer Kuiper · ~46 AU · Rubin Observatory Oct 2026 discovery',
+    'conquest:dwarf_2026_ed138': 'Outer Kuiper · ~46 AU · Archival 21st-century Rubin Observatory designation',
 };
 
 /**

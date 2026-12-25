@@ -46,6 +46,7 @@ import {
     MEGA_HUB_SPECS,
 } from './mega_system_hubs';
 import {
+    MEGA_DWARF_ASTRONOMY_NOTES,
     MEGA_DWARF_ORBIT_POSITIONS,
     MEGA_SOL_MOON_SPECS,
     MEGA_SOL_ORBIT_POSITIONS,
@@ -245,6 +246,10 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
         expect(isPurchaseAvailable(makeOutfit('nova:334', 0), earth, mega)).toBeTrue();  // Sigma Electrical Tune-up
         expect(isPurchaseAvailable(makeOutfit('nova:335', 0), earth, mega)).toBeFalse(); // Sigma Mounts Tune-up excluded (ModType 45/46 no-op)
         expect(isPurchaseAvailable(makeOutfit('nova:340', 0), earth, mega)).toBeTrue();  // Sigma Mass Tune-up
+        expect(isPurchaseAvailable(makeOutfit('nova:157'), earth, mega)).toBeTrue();     // Viper Bay on Earth
+        expect(isPurchaseAvailable(makeOutfit('nova:159'), earth, mega)).toBeTrue();     // Anaconda Bay on Earth
+        expect(isPurchaseAvailable(makeOutfit('nova:165'), earth, mega)).toBeFalse();    // Auroran Thunderhead Bay moved to Mars
+        expect(isPurchaseAvailable(makeOutfit('nova:166'), earth, mega)).toBeFalse();    // Auroran Thunderhead fighter moved to Mars
         expect(isPurchaseAvailable(makeOutfit('conquest:vellos_dart_license'), earth, mega)).toBeTrue();
         // conquest:* guard: ships are never auto-approved as outfits, and !hasOutfitter blocks conquest:* outfits
         expect(isPurchaseAvailable(makeShip('conquest:synthetic_ship'), earth, mega)).toBeFalse();
@@ -262,6 +267,8 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
             expect(isPurchaseAvailable(makeShip('nova:380'), marsHub, mega)).toBeTrue();    // Auroran Thunderforge
             expect(isPurchaseAvailable(makeShip('nova:156'), marsHub, mega)).toBeTrue();    // Auroran Carrier
             expect(isPurchaseAvailable(makeOutfit('nova:217'), marsHub, mega)).toBeTrue();  // Thunderhead Lance
+            expect(isPurchaseAvailable(makeOutfit('nova:165'), marsHub, mega)).toBeTrue();  // Thunderhead Bay
+            expect(isPurchaseAvailable(makeOutfit('nova:166'), marsHub, mega)).toBeTrue();  // Thunderhead fighter
             expect(isPurchaseAvailable(makeOutfit('nova:328'), marsHub, mega)).toBeTrue();  // Disabling FP Turret
             expect(isPurchaseAvailable(makeShip('nova:143'), marsHub, mega)).toBeFalse();   // No Fed Carrier
             expect(isPurchaseAvailable(makeOutfit('conquest:vellos_t1'), marsHub, mega)).toBeFalse();
@@ -1328,5 +1335,85 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
         expect(BAY_WEAPON_FIGHTER_OUTFIT['nova:169']).toBe('nova:219');
         expect(BAY_WEAPON_FIGHTER_OUTFIT['nova:176']).toBe('nova:285');
         expect(BAY_WEAPON_FIGHTER_OUTFIT['nova:192']).toBe('nova:299');
+    });
+
+    it('enforces Sol Free-Trade Charter EV Nova canon across hub descriptions, 2026 ED138 archival notes, and custom outfits', async () => {
+        const earthSpec = getMegaHubSpec('nova:128')!;
+        const marsSpec = getMegaHubSpec('nova:158')!;
+        const europaSpec = getMegaHubSpec('nova:160')!;
+        const titanSpec = getMegaHubSpec('conquest:moon_titan')!;
+
+        expect(earthSpec.subtitle).toBe('FEDERATION CORE — KANE BAND & VELL-OS CONCLAVE');
+        expect(earthSpec.landingDesc).toContain('Kane Band');
+        expect(earthSpec.landingDesc).toContain('Sigma Shipyards');
+        expect(earthSpec.landingDesc).toContain('Vell-os Conclave');
+        expect(earthSpec.outfitNums.has(165)).toBeFalse();
+        expect(earthSpec.outfitNums.has(166)).toBeFalse();
+        expect(earthSpec.outfitNums.has(157)).toBeTrue();
+        expect(earthSpec.outfitNums.has(159)).toBeTrue();
+
+        expect(marsSpec.landingDesc).toContain('toxic algae');
+        expect(marsSpec.landingDesc).toContain('Five Auroran Houses');
+        expect(marsSpec.landingDesc).toContain('Matrix Steel');
+        expect(marsSpec.outfitNums.has(165)).toBeTrue();
+        expect(marsSpec.outfitNums.has(166)).toBeTrue();
+
+        expect(europaSpec.landingDesc).toContain("Mu'hari");
+        expect(europaSpec.landingDesc).toContain("Nil'kemorya");
+        expect(europaSpec.landingDesc).toContain('Colonial Council');
+        expect(europaSpec.landingDesc).toContain('Sol Wormhole');
+        expect(europaSpec.landingDesc).toContain('+15%');
+        expect(europaSpec.landingDesc).toContain('Titan');
+
+        expect(titanSpec.landingDesc).toContain("Nil'kemorya");
+        expect(titanSpec.landingDesc).toContain('Europa');
+
+        for (const hub of MEGA_HUB_SPECS) {
+            expect(hub.landingDesc).toBeDefined();
+            const overridden = applyMegaHubPlanetOverrides({
+                ...getDefaultPlanetData(),
+                id: hub.planetId,
+                name: hub.name,
+                landingDesc: 'Stale retail text',
+            });
+            expect(overridden.landingDesc).toBe(hub.landingDesc!);
+        }
+
+        // 2026 ED138 archival 32nd-century phrasing
+        expect(MEGA_DWARF_ASTRONOMY_NOTES['conquest:dwarf_2026_ed138'])
+            .toBe('Outer Kuiper · ~46 AU · Archival 21st-century Rubin Observatory designation');
+        const objectsRoot = path.resolve(process.cwd(), 'nova/objects');
+        const ed138Json = JSON.parse(await fs.readFile(
+            path.join(objectsRoot, 'Planet', 'conquest%3Adwarf_2026_ed138.json'),
+            'utf8',
+        )) as { landingDesc: string };
+        expect(ed138Json.landingDesc).not.toContain('Newly discovered');
+        expect(ed138Json.landingDesc).not.toContain('late 2026');
+        expect(ed138Json.landingDesc.toLowerCase()).toContain('archival 21st-century');
+
+        // Custom Arena outfits grounded in 32nd-century EV Nova engineering
+        const readOutfitDesc = async (name: string) => {
+            const parsed = JSON.parse(await fs.readFile(
+                path.join(objectsRoot, 'Outfit', `conquest%3A${name}.json`),
+                'utf8',
+            )) as { desc: string };
+            return parsed.desc;
+        };
+        const hullDesc = await readOutfitDesc('hull_nanites');
+        expect(hullDesc.toLowerCase()).not.toContain('tritanium');
+        expect(hullDesc.toLowerCase()).not.toContain('nanite');
+        expect(hullDesc).toContain('Titanium-Matrix');
+
+        const shieldDesc = await readOutfitDesc('shield_overcharger');
+        expect(shieldDesc).not.toContain('Auroran');
+        expect(shieldDesc).toContain('Sigma Shipyards');
+
+        const thrusterDesc = await readOutfitDesc('hyperthrusters');
+        expect(thrusterDesc).not.toContain('Sol-Aurora border');
+        expect(thrusterDesc).toContain('Sol Charter');
+
+        const tractorDesc = await readOutfitDesc('mining_tractor');
+        expect(tractorDesc.toLowerCase()).not.toContain('mineral purity');
+        expect(tractorDesc.toLowerCase()).toContain('laser-assay');
     });
 });

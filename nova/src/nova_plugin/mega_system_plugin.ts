@@ -95,16 +95,15 @@ export interface AlienGuardianHullSpec {
 
 /**
  * Authentic EV Nova deep-space Alien ship resources (Category: Nova-Alien Ships).
- * Each spawns with its own retail alien sprite, physics, and native alien weapons:
+ * Outer-Kuiper boundary guardians (`5,100u`) are strictly deep-space void predators
+ * (star-feeding Hyperioids `nova:171` belong near solar coronas, never frozen outer voids):
  * - `nova:168` Wraith Adult  — Wraith Graviton Beam (Adult), Wraith Cloak, inertialess
  * - `nova:176` Krypt Pod     — Shield-piercing Nanites, extreme regen
- * - `nova:171` Hyperioid     — Solar Lance, ethereal star-feeding alien
  * - `nova:169` Wraith Youth  — Wraith Graviton Beam (Youth), Wraith Cloak
  */
 export const ALIEN_GUARDIAN_PRIMARY_HULLS: readonly AlienGuardianHullSpec[] = [
     { id: 'nova:168', callsign: 'Void Wraith' },
     { id: 'nova:176', callsign: 'Krypt Sentinel' },
-    { id: 'nova:171', callsign: 'Abyssal Hyperioid' },
     { id: 'nova:169', callsign: 'Wraith Stalker' },
 ] as const;
 
@@ -524,7 +523,7 @@ export const MegaSystemGravityAndSwarmSystem = new System({
         }
         if (spawned > 0) {
             matchController?.setAlert(
-                'SOLAR SLINGSHOT: A rich comet & asteroid cluster is swinging around the Sun!',
+                'SOL NAV-CONTROL: Perihelion comet & debris cluster rounding the corona — high metallic assay.',
                 time.time,
             );
         }
@@ -708,7 +707,7 @@ export const MegaSystemBoundaryGuardianSystem = new System({
             return;
         }
 
-        // Pre-warm authentic EV Nova alien ships (Wraith, Krypt Pod, Hyperioid) and
+        // Pre-warm authentic EV Nova deep-space alien ships (Wraith Adult/Youth, Krypt Pod) and
         // their native weapons as soon as FFA Mega boots so the first perimeter breach
         // spawns real alien assets immediately instead of falling back.
         prewarmAlienGuardianAssets(gameData, runtime);
@@ -869,7 +868,7 @@ export const MegaSystemBoundaryGuardianSystem = new System({
                 callsign,
             });
             // Preserve the alien ship's authentic retail outfits & weapons (Wraith Graviton Beam,
-            // Krypt Nanites, Hyperioid Solar Lance, Polaris beams/torpedoes) immediately on spawn.
+            // Krypt Nanites, Polaris beams/torpedoes) immediately on spawn.
             markShipOutfitsHull(guardianEntity, cachedShip.id);
             guardianEntity.components.set(
                 OutfitsStateComponent,
@@ -909,7 +908,7 @@ export const MegaSystemBoundaryGuardianSystem = new System({
 
 /**
  * Rewards bold pilots who genuinely kill a Deep-Space Alien Boundary Guardian
- * with a huge credit bounty, 4 jackpot Relic Alloy salvage cores, and a
+ * with a huge credit bounty, 4 jackpot Exotic Matter salvage cores, and a
  * server-wide announcement.
  */
 export const AlienGuardianDeathSystem = new System({
@@ -963,7 +962,7 @@ export const AlienGuardianDeathSystem = new System({
                     killerAuthority.project(killer!);
                 }
                 killer?.components.set(BoardingNoticeComponent, {
-                    text: `ALIEN GUARDIAN SLAIN! +${guardian.bountyCredits.toLocaleString()} cr + Relic Salvage!`,
+                    text: `ALIEN ENTITY DESTROYED! +${guardian.bountyCredits.toLocaleString()} cr — Exotic Matter salvage detected!`,
                 });
             }
         }

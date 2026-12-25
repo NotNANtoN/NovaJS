@@ -13,7 +13,7 @@
   },
   "pict": "conquest:shield_overcharger",
   "price": 45000,
-  "desc": "A heavy military-grade shield emitter matrix developed by Federation and Auroran fleet engineers. Adds +250 maximum shield capacity and +16 shield regeneration per unit (max 2).",
+  "desc": "A military-grade harmonic shield emitter matrix engineered by Sigma Shipyards for sustained orbital engagements. Adds +250 maximum shield capacity and +16 shield regeneration per unit (max 2).",
   "displayWeight": 90,
   "flags": 0,
   "max": 2,

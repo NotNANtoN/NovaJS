@@ -11,7 +11,7 @@
   },
   "pict": "conquest:mining_tractor",
   "price": 25000,
-  "desc": "Projects a wide-area gravimetric tractor field that pulls scattered asteroid ore and ship salvage packages into your collector from 380 units away, while refining mineral purity for a +50% credit bonus on every scooped package.",
+  "desc": "Projects a wide-area gravimetric attractor field that pulls scattered asteroid ore and ship salvage packages into your collector from 380 units away, using inline laser-assay slag sorting to discard waste rock for a +50% credit bonus on every scooped package.",
   "displayWeight": 90,
   "flags": 0,
   "max": 1,

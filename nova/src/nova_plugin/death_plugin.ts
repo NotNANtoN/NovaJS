@@ -275,6 +275,13 @@ replicationPolicies.register(PlayerDeathComponent, {
 export const PLAYER_DEATH_MESSAGE_HOLD_MS = 2_700;
 export const PLAYER_DEATH_VISUAL_FALLBACK_GRACE_MS = 4_500;
 
+export const ARENA_ESCAPE_POD_INSURED_MESSAGE =
+    'Emergency stasis beacon locked. Sol Port Authority salvage tugs recovered '
+    + 'your insured vessel to your last docked port. (1 Escape Pod salvage contract expended.)';
+export const ARENA_ESCAPE_POD_UNINSURED_MESSAGE =
+    'Emergency ejection beacon recovered by Sol Port Authority patrol craft. '
+    + 'Your uninsured hull was lost; a charter Shuttle awaits at your last docked port.';
+
 export function recordPlayerDeath(
     state: PlayerState,
     outcome: NonNullable<PlayerDeathState['outcome']>,
@@ -956,6 +963,13 @@ function resolvePlayerDeath(
                 .catch(error => console.warn(
                     'Could not load the escape-pod recovery hull', error));
         }
+        const escapeMessage = outcome === 'escaped'
+            ? (conquest
+                ? (escapePodOutfitId
+                    ? ARENA_ESCAPE_POD_INSURED_MESSAGE
+                    : ARENA_ESCAPE_POD_UNINSURED_MESSAGE)
+                : ESCAPE_POD_RETAIL_MESSAGE)
+            : undefined;
         const deathState: PlayerDeathState = {
             wreckPosition: [movement.position.x, movement.position.y],
             visualFallbackAt: time + visualDuration
@@ -964,9 +978,7 @@ function resolvePlayerDeath(
             // inventory. Preserve their former respawn behavior; a real
             // player ship always has an explicit (possibly empty) inventory.
             ...(outcome ? { outcome } : {}),
-            ...(outcome === 'escaped'
-                ? { message: ESCAPE_POD_RETAIL_MESSAGE }
-                : {}),
+            ...(escapeMessage ? { message: escapeMessage } : {}),
             ...(escapePodOutfitId ? { escapePodOutfitId } : {}),
         };
         if (playerState && outcome) {

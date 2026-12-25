@@ -21,6 +21,8 @@ import {
 } from './player_state';
 import {
     AppliedDamageEvent,
+    ARENA_ESCAPE_POD_INSURED_MESSAGE,
+    ARENA_ESCAPE_POD_UNINSURED_MESSAGE,
     DamagedEvent,
     DeathEvent,
     DeathPlugin,
@@ -1214,6 +1216,7 @@ describe('player death', () => {
         spoofWorld.step();
         const spoofDeath = spoofPlayer.components.get(PlayerDeathComponent)!;
         expect(spoofDeath.escapePodOutfitId).toBeUndefined();
+        expect(spoofDeath.message).toBe(ARENA_ESCAPE_POD_UNINSURED_MESSAGE);
         time.time = spoofDeath.respawnAt!;
         spoofWorld.step();
         expect(spoofPlayer.components.get(ShipComponent)?.id).toBe('nova:128');
@@ -1291,6 +1294,7 @@ describe('player death', () => {
         legitWorld.step();
         const legitDeath = legitPlayer.components.get(PlayerDeathComponent)!;
         expect(legitDeath.escapePodOutfitId).toBe('nova:188');
+        expect(legitDeath.message).toBe(ARENA_ESCAPE_POD_INSURED_MESSAGE);
         time.time = legitDeath.respawnAt!;
         legitWorld.step();
 

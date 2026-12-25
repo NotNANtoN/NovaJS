@@ -158,37 +158,108 @@ export const GENERIC_RUMORS = [
 ];
 
 export const FACTION_RUMORS: Record<string, string[]> = {
-    // Federation / Core
+    // Federation / Core & Sol Charter Earth
     federation: [
-        "A naval officer mutters: 'Command is tightening security around the core jumpgates. Too many rebel sympathizers slipping contraband through the network.'",
-        "A supply sergeant talks quietly: 'The fleet is dispatching heavy destroyers to the border. The Auroran clans have been testing our patrol perimeters again.'",
-        "A civil administrator sighs: 'The Bureau of Internal Security is running full diagnostic audits on all incoming shipping containers. Expect delays at customs.'",
+        "A naval officer mutters: 'Command is tightening security around the core hypergates. Too many rebel sympathizers slipping contraband through the network.'",
+        "A supply sergeant talks quietly: 'The fleet is dispatching heavy destroyers to the border. The Auroran Houses have been testing our patrol perimeters again.'",
+        "A civil administrator sighs: 'The Bureau of Internal Investigation is running full diagnostic audits on all incoming shipping containers. Expect delays at customs.'",
+        "A Sigma Shipyards foreman taps his glass: 'Half the Kane Band gantries are back on civilian refits under the Sol Free-Trade Charter, though the navy still reserves the inner slips.'",
+        "A retired courier lowers his voice: 'With the Bureau collars finally broken, Earth's Vell-os Conclave answers to no intelligence director — they accept outer-Sol Exotic Matter tributes on their own terms.'",
     ],
-    // Auroran / Clans
+    // Auroran / Five Houses & Mars Foundry
     auroran: [
-        "A clan warrior slams his gauntlet on the bar: 'The Moash and the Tekel clans trade words, but honor is proven in the void with railguns and heavy armor.'",
-        "A weapon smith grins fiercely: 'Our hulls may not have Polaris shielding, but our reinforced armor plates can take a blast that would vaporize a Federation scout.'",
-        "A clan elder speaks with measured pride: 'The Federation sends diplomats with paper treaties. True Aurorans respect only strength and unwavering loyalty.'",
+        "A House warrior slams his gauntlet on the bar: 'Houses Moash and Tekel trade sharp words in Council, but honor is proven in the void with railguns and Matrix Steel.'",
+        "A weapon smith grins fiercely: 'Our hulls may not carry Polaris shielding, but our Matrix Steel armor plates take a barrage that would vaporize a Federation scout.'",
+        "A House elder speaks with measured pride: 'The Federation sends diplomats with paper treaties. True Aurorans respect only strength and unwavering loyalty to their House.'",
+        "A House Heraan quartermaster checks a freight manifest: 'Mars below is still choked with eight-century-old toxic algae, yet the orbital Matrix Steel foundries we leased under the Sol Charter forge Thunderheads faster than half the Rim.'",
     ],
-    // Polaris / Mystic
+    // Polaris / Castes & Europa Bio-Enclave
     polaris: [
-        "A cloaked Polaris observer murmurs: 'The Mu'ursh watch the outer stars. Those who tamper with forbidden bioship tech invite the reckoning of the Raven.'",
-        "A technician speaks softly: 'Polaris capacitor banks replenish shields faster than any standard human generator. But outsiders will never understand the symbiosis.'",
-        "A quiet scholar observes: 'Energy ripples have been detected along the galactic rim. The ancient artifacts are awakening.'",
+        "A cloaked Polaris observer murmurs: 'The Nil'kemorya watch the outer stars. Those who tamper with stolen bioship tech invite the reckoning of the Raven.'",
+        "A black-clad Mu'hari envoy speaks quietly: 'Our enclave inside Europa's old Colonial Council garrison came through the outer Sol Wormhole under the Charter — we hold the +15% station exchange, and what the Nil'kemorya share with Titan stays between friends.'",
+        "A technician speaks softly: 'Polaris capacitor banks replenish organic shields faster than any standard human generator. Outsiders rarely appreciate the symbiosis.'",
+        "A quiet scholar observes: 'Graviton ripples have been detected along the outer Kuiper perimeter. Deep-space Wraiths are circling beyond the nav buoys.'",
     ],
-    // Rebel / Insurgency
+    // Rebel / Wild Geese & Titan Haven
     rebel: [
-        "A freedom fighter whispers: 'The Council on Earth claims peace, but out here we see the true cost of their tyranny. Every liberated shipment counts.'",
-        "A scout reports: 'Underground cells have established safe hyperlane waypoints for friendly commanders. Keep your eyes open for the beacon frequencies.'",
+        "A freedom fighter whispers: 'The Federation Senate claims peace, but out here we see the cost of the Bureau's shadow games. Every liberated shipment counts.'",
+        "A Wild Geese pilot checks a methane-haze radar plot: 'Between refurbished Federation frames and the BioRelay conduits slipping over from Europa's Nil'kemorya enclave, Titan can outrun half the core patrols.'",
+        "A scout reports: 'Underground cells have established safe waypoints for friendly commanders. Keep your eyes open for encrypted beacon frequencies.'",
         "A rebel technician smiles: 'We just retrofitted a captured gunship with military-grade blasters. The core fleets are in for a surprise.'",
     ],
-    // Pirate / Syndicate
+    // Pirate / Outlaw & Ceres Freeport
     pirate: [
+        "A scarred drydock rigger laughs: 'Under Occator Crater's salt flats on Ceres, nobody checks Sol Charter manifests — bring enough salvage and our bays will bolt illegal cloaks onto anything that flies.'",
         "A scarred corsair laughs: 'The fat ore convoys coming out of the refinery worlds have half-strength escort wings this rotation. Time to collect a tax.'",
         "A smuggler winks: 'If you know how to mask your cargo hold emissions, you can slip right past the patrol scans and make triple on contraband.'",
         "A mercenary grunts: 'Watch out for local bounty hunters. If you have a price on your hull, stay away from the primary stellar nav-buoys.'",
     ],
+    // Minor Frontier Outposts (Venus Aerostat & Triton Rim Station)
+    frontier_outpost: [
+        "A Venus aerostat deckhand wipes sulfuric condensation from a datapad: 'Up at fifty-five kilometers we patch hulls, top off fusion tanks, and sell Asteroid Miners — if you want a capital warship, burn for Earth or Mars.'",
+        "A Triton cryogenic technician nurses a mug of hot broth: 'Out on Neptune's rim we keep no shipyard slips, just repair bays, Hangar lockers, and long-range warnings when Void Wraiths drift inside the Kuiper perimeter.'",
+        "An independent belt hauler mutters: 'Port Authority local mass-drivers wreck short-hop moon prices, so haul Saturn Helium-3 or Kuiper lattices across Sol if you want real Charter margins.'",
+    ],
 };
+
+const CUSTOM_HUB_FACTION_BY_PLANET_ID: Readonly<Record<string, keyof typeof FACTION_RUMORS>> = {
+    'conquest:sol_mars': 'auroran',
+    'conquest:dwarf_ceres': 'pirate',
+    'conquest:moon_titan': 'rebel',
+    'conquest:sol_venus': 'frontier_outpost',
+    'conquest:moon_triton': 'frontier_outpost',
+};
+
+function resolveBarFactionPool(context: BarRumorContext): string[] | undefined {
+    const govtKey = bareResourceId((context.governmentId || '').trim().toLowerCase());
+    if (govtKey && FACTION_RUMORS[govtKey]) {
+        return FACTION_RUMORS[govtKey];
+    }
+    const govtName = (context.governmentName || '').trim().toLowerCase();
+    if (govtName && FACTION_RUMORS[govtName]) {
+        return FACTION_RUMORS[govtName];
+    }
+    const combined = `${govtKey} ${govtName}`.trim();
+    if (combined.length > 0) {
+        if (combined.includes('frontier') || combined.includes('outpost') || combined.includes('aerostat')) {
+            return FACTION_RUMORS.frontier_outpost;
+        }
+        if (
+            combined.includes('auror')
+            || combined.includes('moash')
+            || combined.includes('vella')
+            || combined.includes('tekel')
+            || combined.includes('dani')
+            || combined.includes('heraan')
+        ) {
+            return FACTION_RUMORS.auroran;
+        }
+        if (
+            combined.includes('polar')
+            || combined.includes("mu'hari")
+            || combined.includes("nil'kemorya")
+        ) {
+            return FACTION_RUMORS.polaris;
+        }
+        if (combined.includes('rebel') || combined.includes('wild geese')) {
+            return FACTION_RUMORS.rebel;
+        }
+        if (
+            combined.includes('pirat')
+            || combined.includes('freeport')
+            || combined.includes('corsair')
+            || combined.includes('syndicate')
+        ) {
+            return FACTION_RUMORS.pirate;
+        }
+        if (combined.includes('fed') || combined.includes('bureau') || combined.includes('vell-os')) {
+            return FACTION_RUMORS.federation;
+        }
+    }
+    const planetKey = (context.planetName || '').trim().toLowerCase();
+    const customHubFaction = CUSTOM_HUB_FACTION_BY_PLANET_ID[planetKey];
+    return customHubFaction ? FACTION_RUMORS[customHubFaction] : undefined;
+}
 
 /**
  * Generates dynamic, context-aware spaceport bar rumors based on planet,
@@ -217,13 +288,7 @@ export function barRumorText(
     }
 
     // Faction-specific rumors
-    const govtKey = bareResourceId((context.governmentId || '').toLowerCase());
-    const factionPool = FACTION_RUMORS[govtKey]
-        || (context.governmentName?.toLowerCase().includes('auror') ? FACTION_RUMORS.auroran : undefined)
-        || (context.governmentName?.toLowerCase().includes('polar') ? FACTION_RUMORS.polaris : undefined)
-        || (context.governmentName?.toLowerCase().includes('rebel') ? FACTION_RUMORS.rebel : undefined)
-        || (context.governmentName?.toLowerCase().includes('pirat') ? FACTION_RUMORS.pirate : undefined)
-        || (context.governmentName?.toLowerCase().includes('fed') ? FACTION_RUMORS.federation : undefined);
+    const factionPool = resolveBarFactionPool(context);
 
     if (factionPool && factionPool.length > 0) {
         pool.push(...factionPool);

@@ -4,6 +4,7 @@ import {
     barRumorText,
     BarRumorContext,
     ESCORT_MESSAGE_STRING_INDEX,
+    FACTION_RUMORS,
     barButtonLabel,
     barFlavorText,
     retailString,
@@ -105,5 +106,41 @@ describe('dynamic bar rumors and faction gossip', () => {
         const bits = new Set([100]);
         const text = barRumorText({ missionBits: bits }, 0);
         expect(typeof text).toBe('string');
+    });
+
+    it('uses canonical EV Nova faction terminology and covers all 6 Sol Charter hub factions', () => {
+        const allFactionText = Object.values(FACTION_RUMORS).flat().join('\n');
+        expect(allFactionText).not.toContain("Mu'ursh");
+        expect(allFactionText).not.toContain('Bureau of Internal Security');
+        expect(allFactionText).not.toContain('Council on Earth');
+        expect(allFactionText.toLowerCase()).not.toMatch(/\bclans?\b/);
+
+        expect(allFactionText).toContain("Nil'kemorya");
+        expect(allFactionText).toContain("Mu'hari");
+        expect(allFactionText).toContain('Bureau of Internal Investigation');
+        expect(allFactionText).toContain('Federation Senate');
+        expect(allFactionText).toContain('Auroran Houses');
+
+        const expectedFactions = [
+            'federation',
+            'auroran',
+            'polaris',
+            'pirate',
+            'rebel',
+            'frontier_outpost',
+        ] as const;
+        for (const faction of expectedFactions) {
+            expect(FACTION_RUMORS[faction]?.length).toBeGreaterThanOrEqual(3);
+            const byId = barRumorText({ governmentId: faction }, 0);
+            expect(FACTION_RUMORS[faction]).toContain(byId);
+            const byName = barRumorText({ governmentName: faction }, 0);
+            expect(FACTION_RUMORS[faction]).toContain(byName);
+        }
+
+        // Custom Sol hub IDs resolve cleanly even without explicit governmentId
+        expect(FACTION_RUMORS.pirate).toContain(barRumorText({ planetName: 'conquest:dwarf_ceres' }, 0));
+        expect(FACTION_RUMORS.rebel).toContain(barRumorText({ planetName: 'conquest:moon_titan' }, 0));
+        expect(FACTION_RUMORS.frontier_outpost).toContain(barRumorText({ planetName: 'conquest:sol_venus' }, 0));
+        expect(FACTION_RUMORS.frontier_outpost).toContain(barRumorText({ planetName: 'conquest:moon_triton' }, 0));
     });
 });

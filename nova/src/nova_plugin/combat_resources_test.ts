@@ -1665,6 +1665,15 @@ describe('authoritative combat resources', () => {
             flags: 0,
             physics: { freeMass: 0 },
         });
+        gameData.data.Outfit.map.set('conquest:vellos_dart_license', {
+            ...getDefaultOutfitData(),
+            id: 'conquest:vellos_dart_license',
+            name: 'Vell-os T3 Attunement (Dart)',
+            price: 450_000,
+            max: 1,
+            flags: 0,
+            physics: { freeMass: 0 },
+        });
         gameData.data.Outfit.map.set('conquest:vellos_javelin_license', {
             ...getDefaultOutfitData(),
             id: 'conquest:vellos_javelin_license',
@@ -1673,6 +1682,25 @@ describe('authoritative combat resources', () => {
             max: 1,
             flags: 0,
             physics: { freeMass: 0 },
+        });
+        gameData.data.Outfit.map.set('conquest:hull_nanites', {
+            ...getDefaultOutfitData(),
+            id: 'conquest:hull_nanites',
+            name: 'Nano-Armor Plating',
+            price: 40_000,
+            max: 2,
+            flags: 0,
+            physics: { freeMass: 5, armor: 220 },
+        });
+        gameData.data.Outfit.map.set('nova:188', {
+            ...getDefaultOutfitData(),
+            id: 'nova:188',
+            name: 'Escape Pod',
+            price: 10_000,
+            max: 1,
+            flags: 0,
+            isEscapePod: true,
+            physics: { freeMass: 1 },
         });
 
         const initial = {
@@ -1735,13 +1763,35 @@ describe('authoritative combat resources', () => {
         expect(authority.installedOutfits.get('nova:336')).toBe(1);
         expect(authority.balance.ammo['nova:226']).toBe(3);
 
+        // 3b) Vell-os psychic projections must reject physical ship hardware (weapons, armor, Escape Pods)
+        // in Arena modes, while still permitting conquest:vellos_* attunement licenses!
+        for (const hardwareId of ['nova:128', 'conquest:hull_nanites', 'nova:188']) {
+            await expectAsync(vellosLedger.transact('vellos-pilot', {
+                action: 'buy',
+                planet: 'nova:128',
+                item: hardwareId,
+                outfits: [],
+                state: { ...authority.state, credits: boughtJavelin.credits, combatResources: boughtJavelin.balance },
+                revision: authority.balance.revision,
+            })).toBeRejectedWithError(/Vell-os psychic projections cannot mount physical ship hardware/);
+        }
+        const boughtDartLicenseOnJavelin = await vellosLedger.transact('vellos-pilot', {
+            action: 'buy',
+            planet: 'nova:128',
+            item: 'conquest:vellos_dart_license',
+            outfits: [],
+            state: { ...authority.state, credits: boughtJavelin.credits, combatResources: boughtJavelin.balance },
+            revision: authority.balance.revision,
+        });
+        expect(authority.installedOutfits.get('conquest:vellos_dart_license')).toBe(1);
+
         // 4) Duplicate purchase of the max:1 license must remain rejected after hull swap.
         await expectAsync(vellosLedger.transact('vellos-pilot', {
             action: 'buy',
             planet: 'nova:128',
             item: 'conquest:vellos_javelin_license',
             outfits: [],
-            state: { ...authority.state, credits: boughtJavelin.credits, combatResources: boughtJavelin.balance },
+            state: { ...authority.state, credits: boughtDartLicenseOnJavelin.credits, combatResources: boughtDartLicenseOnJavelin.balance },
             revision: authority.balance.revision,
         })).toBeRejectedWithError(/Outfit unavailable/);
 

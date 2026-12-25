@@ -493,10 +493,10 @@ export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
         basePrice: 12_000,
         iconId: 'conquest:ore_exotic_matter',
         symbol: '[EXO]',
-        roleTag: 'Apex & Vell-os Hulls',
+        roleTag: 'Flagships & Attunement',
         origin: '2026 ED138 frontier anomalies, outer comets, and slain Alien Guardians',
-        lore: 'Negative-energy-density metric-stabilizing matter recovered from extreme trans-Neptunian anomalies and deep-space alien hulls. Indispensable for inertialess drives, telepathic Vell-os weaves, and flagship reactors.',
-        discountLabel: '-35% Vell-os & Flagships (uses 2t)',
+        lore: "Negative-energy-density metric-stabilizing matter recovered from extreme trans-Neptunian anomalies and slain deep-space alien entities. Used to power inertialess flagship drives and accepted by Earth's Vell-os Conclave as a rare outer-Sol research tribute toward telepathic attunement.",
+        discountLabel: '-35% Flagships & Vell-os Tributes (uses 2t)',
         discountPercent: 35,
         requiredTons: 2,
     },
@@ -675,32 +675,7 @@ export function computeShipHangarDiscount(
         return undefined;
     }
 
-    const lowerName = (ship.name ?? '').toLowerCase();
-    const isVellos = lowerName.includes('vell-os')
-        || lowerName.includes('dart')
-        || lowerName.includes('arrow')
-        || lowerName.includes('javelin')
-        || ship.id === 'nova:173'
-        || ship.id === 'nova:174'
-        || ship.id === 'nova:175';
-    const isCapital = baseCost >= 2_500_000;
-    const isMediumOrHeavy = baseCost >= 250_000;
-
-    const candidates: RareMaterialProfile[] = [];
-    if (isVellos || isCapital) {
-        const exotic = RARE_PROFILE_BY_LOWER.get('exotic matter');
-        if (exotic) candidates.push(exotic);
-    }
-    if (isCapital) {
-        const lattice = RARE_PROFILE_BY_LOWER.get('superconducting lattice');
-        if (lattice) candidates.push(lattice);
-    }
-    if (isMediumOrHeavy) {
-        const mh = RARE_PROFILE_BY_LOWER.get('metallic hydrogen');
-        if (mh) candidates.push(mh);
-    }
-    const salvage = RARE_PROFILE_BY_LOWER.get('salvage core');
-    if (salvage) candidates.push(salvage);
+    const candidates = resolveShipDiscountCandidates(ship);
 
     for (const profile of candidates) {
         if (getStockTonsForMaterial(stock, profile.name) >= profile.requiredTons) {
@@ -815,22 +790,12 @@ export interface HangarDiscountHint {
 
 function resolveShipDiscountCandidates(ship: { readonly id: string; readonly name?: string; readonly cost: number }): RareMaterialProfile[] {
     const baseCost = Math.max(0, Math.floor(ship.cost));
-    const lowerName = (ship.name ?? '').toLowerCase();
-    const isVellos = lowerName.includes('vell-os')
-        || lowerName.includes('dart')
-        || lowerName.includes('arrow')
-        || lowerName.includes('javelin')
-        || ship.id === 'nova:173'
-        || ship.id === 'nova:174'
-        || ship.id === 'nova:175';
     const isCapital = baseCost >= 2_500_000;
     const isMediumOrHeavy = baseCost >= 250_000;
     const candidates: RareMaterialProfile[] = [];
-    if (isVellos || isCapital) {
+    if (isCapital) {
         const exotic = RARE_PROFILE_BY_LOWER.get('exotic matter');
         if (exotic) candidates.push(exotic);
-    }
-    if (isCapital) {
         const lattice = RARE_PROFILE_BY_LOWER.get('superconducting lattice');
         if (lattice) candidates.push(lattice);
     }
@@ -1092,8 +1057,8 @@ export function evaluatePlanetaryCargoProvenance(
             ...(landedHubKey ? { landedHubKey } : {}),
             label: 'Local Oversupply -90%',
             localOversupplyReason: isSameBody || isSameHub
-                ? 'Local orbital authority harvests its own moons via automated mass-drivers — haul to another planetary hub for full export value.'
-                : 'Short-hop haul (< 700u) is saturated by local mass-drivers — haul farther across Sol for full export value.',
+                ? 'Port Authority Local Tariff (-90%): Local orbital mass-drivers already saturate this planetary hub — haul to another Sol port for full export value.'
+                : 'Port Authority Short-Hop Tariff (-90%): Local mass-drivers saturate routes under 700u — haul farther across Sol for full export value.',
         };
     }
 
