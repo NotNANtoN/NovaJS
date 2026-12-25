@@ -27,14 +27,18 @@ import { System } from 'nova_ecs/system';
 import { World } from 'nova_ecs/world';
 import { v4 as uuid } from 'uuid';
 import { AnimationComponent, AnimationPlugin } from './animation_plugin';
+import { ArenaProtectionPlugin } from './arena_protection';
 import {
     AsteroidComponent,
     AsteroidPlugin,
     makeAsteroid,
 } from './asteroid_plugin';
 import { AsteroidSpawnPlugin } from './asteroid_spawn_plugin';
+import { BayPlugin } from './bay_plugin';
 import { BeamPlugin } from './beam_plugin';
 import { BlastPlugin } from './blast_plugin';
+import { CloakingPlugin } from './cloaking_plugin';
+import { isWormholeOrHypergateStellar } from './conquest_cargo';
 import {
     CollisionsPlugin,
     CollisionSystem,
@@ -80,6 +84,13 @@ import { GameDataResource } from './game_data_resource';
 import { ArmorComponent, HealthPlugin } from './health_plugin';
 import { JumpPlugin } from './jump_plugin';
 import { makePlanet } from './make_planet';
+import { applyMegaHubPlanetOverrides } from './mega_system_hubs';
+import {
+    canonicalMegaStellarKey,
+    MEGA_DWARF_PLANET_IDS,
+    MEGA_SOL_MOON_IDS,
+    MEGA_SOL_PLANET_IDS,
+} from './mega_system_layout';
 import { MegaSystemPlugin } from './mega_system_plugin';
 import { NpcPlugin } from './npc_plugin';
 import { OutfitPlugin } from './outfit_plugin';
@@ -520,6 +531,8 @@ export interface HeadlessConquestSimOptions {
     startTimeMs?: number;
     /** Optional preloaded GameData (e.g., real retail EV Nova data cache). */
     gameData?: MockGameData;
+    /** Enable real ArenaProtectionPlugin (port defense batteries & safe-orbit aura; default true for ffa_mega). */
+    enableArenaProtection?: boolean;
 }
 
 export interface HeadlessConquestSim {
@@ -761,6 +774,7 @@ export async function createHeadlessConquestSim(
             AnimationPlugin,
             PlanetPlugin,
             MegaSystemPlugin,
+            ...(options.enableArenaProtection ? [ArenaProtectionPlugin] : []),
             MovementPlugin,
             DeathPlugin,
             FireWeaponPlugin,
@@ -772,6 +786,8 @@ export async function createHeadlessConquestSim(
             HealthPlugin,
             TargetPlugin,
             BeamPlugin,
+            BayPlugin,
+            CloakingPlugin,
             JumpPlugin,
             NpcPlugin,
             AsteroidPlugin,
@@ -792,12 +808,42 @@ export async function createHeadlessConquestSim(
         time.time = startTimeMs;
 
         // Materialize all planets synchronously so Tick 0 has full planet metadata
+        // (matching live MakePlanetsSystem: Sol Faction Hub overrides + custom Sol planets/moons/dwarfs!)
+        const isMega = options.ruleset === 'ffa_mega';
         const sysData = gameData.data.System.getCached(sysId)!;
+        const spawnedIds = new Set<string>();
+        const spawnedKeys = new Set<string>();
         for (const planetId of sysData.planets) {
-            const planetData = gameData.data.Planet.getCached(planetId)!;
+            const rawPlanetData = gameData.data.Planet.getCached(planetId);
+            if (!rawPlanetData) continue;
+            if (isMega && isWormholeOrHypergateStellar(rawPlanetData)) continue;
+            const planetData = isMega ? applyMegaHubPlanetOverrides(rawPlanetData) : rawPlanetData;
             const planetEnt = makePlanet(planetData);
             planetEnt.components.set(MultiplayerData, { owner: 'server' });
             world.entities.set(`planet ${planetId}`, planetEnt);
+            spawnedIds.add(planetId);
+            const cKey = isMega ? canonicalMegaStellarKey(planetId, planetData.name) : undefined;
+            if (cKey) spawnedKeys.add(cKey);
+        }
+        if (isMega) {
+            const customIds = [
+                ...MEGA_DWARF_PLANET_IDS,
+                ...MEGA_SOL_PLANET_IDS,
+                ...MEGA_SOL_MOON_IDS,
+            ];
+            for (const customId of customIds) {
+                if (spawnedIds.has(customId)) continue;
+                const rawCustom = gameData.data.Planet.getCached(customId);
+                if (!rawCustom || rawCustom.id !== customId) continue;
+                const cKey = canonicalMegaStellarKey(customId, rawCustom.name);
+                if (cKey && spawnedKeys.has(cKey)) continue;
+                const customData = applyMegaHubPlanetOverrides(rawCustom);
+                const customEnt = makePlanet(customData);
+                customEnt.components.set(MultiplayerData, { owner: 'server' });
+                world.entities.set(`planet ${customId}`, customEnt);
+                spawnedIds.add(customId);
+                if (cKey) spawnedKeys.add(cKey);
+            }
         }
 
         if (initialAsteroids > 0) {

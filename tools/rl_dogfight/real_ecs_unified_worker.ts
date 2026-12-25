@@ -23,6 +23,8 @@ import { MovementPhysicsComponent, MovementStateComponent } from 'nova_ecs/plugi
 import { System } from 'nova_ecs/system';
 import { MockGameData } from 'novadatainterface/MockGameData';
 import { conquestCargoUnitPrice } from '../../nova/src/nova_plugin/conquest_cargo';
+import { ArenaProtectionComponent } from '../../nova/src/nova_plugin/arena_protection_component';
+import { AsteroidComponent } from '../../nova/src/nova_plugin/asteroid_plugin';
 import { ConquestBotComponent } from '../../nova/src/nova_plugin/conquest_config';
 import {
     buildConquestSimGameData,
@@ -73,6 +75,9 @@ import {
     UNIFIED_FLIGHT_ACT_DIM,
     UNIFIED_GRU_H,
     UNIFIED_OBS_DIM,
+    UNIFIED_V12_FLIGHT_ACT_DIM,
+    UNIFIED_V12_OBS_DIM,
+    UNIFIED_V12_SHOP_FEAT_DIM,
     UnifiedFfaRuntime,
     UnifiedFfaWeightsJson,
 } from '../../nova/src/nova_plugin/conquest/unified_ffa_brain';
@@ -81,11 +86,12 @@ import { loadRetailGameDataSync } from './retail_game_data';
 const MAGIC = 0x55464641; // 'UFFA'
 const FORMAT_VER = 1;
 const MAX_SHOP_CANDS = 16;
+const MAX_SHOP_CANDS_V12 = 24;
 
 // Binary record strides (in Float32 elements)
-const FLIGHT_STRIDE = UNIFIED_OBS_DIM + UNIFIED_GRU_H + UNIFIED_FLIGHT_ACT_DIM + UNIFIED_FLIGHT_ACT_DIM + 6; // 255
-const DOCK_STRIDE = UNIFIED_GRU_H + DOCK_WAIT_OBS_DIM + 6; // 50
-const SHOP_STRIDE = UNIFIED_GRU_H + MAX_SHOP_CANDS * SHOPPER_FEAT_DIM + 8; // 328
+const FLIGHT_STRIDE = UNIFIED_OBS_DIM + UNIFIED_GRU_H + UNIFIED_FLIGHT_ACT_DIM + UNIFIED_FLIGHT_ACT_DIM + 6;
+const DOCK_STRIDE = UNIFIED_GRU_H + DOCK_WAIT_OBS_DIM + 6;
+const SHOP_STRIDE = UNIFIED_GRU_H + MAX_SHOP_CANDS * SHOPPER_FEAT_DIM + 8;
 
 const REPO_ROOT = process.cwd();
 const DOGFIGHT_WEIGHTS_PATH = path.join(REPO_ROOT, 'nova/src/nova_plugin/conquest/dogfight_mlp_weights.json');
@@ -96,6 +102,26 @@ const STE_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/bitnet_w1a
 const V3_UNIFIED_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/unified_ffa_v3/unified_ffa_weights.json');
 const V6_UNIFIED_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/unified_ffa_v6/unified_ffa_weights.json');
 const V7_UNIFIED_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/unified_ffa_v7/unified_ffa_weights.json');
+const V8_UNIFIED_WEIGHTS_PATH = path.join(REPO_ROOT, 'tools/rl_dogfight/runs/unified_ffa_v8/unified_ffa_weights.json');
+
+const leagueWeightCache = new Map<string, { mtimeMs: number; runtime: UnifiedFfaRuntime }>();
+function loadCachedUnifiedWeights(filePath: string): UnifiedFfaRuntime | undefined {
+    try {
+        if (!fs.existsSync(filePath)) return undefined;
+        const st = fs.statSync(filePath);
+        const cached = leagueWeightCache.get(filePath);
+        if (cached && cached.mtimeMs === st.mtimeMs) return cached.runtime;
+        const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as UnifiedFfaWeightsJson;
+        const rt = loadUnifiedFfaWeights(raw);
+        if (rt) {
+            if (leagueWeightCache.size > 32) leagueWeightCache.clear();
+            leagueWeightCache.set(filePath, { mtimeMs: st.mtimeMs, runtime: rt });
+        }
+        return rt;
+    } catch {
+        return undefined;
+    }
+}
 
 function mulberry32(seed: number): () => number {
     let s = seed >>> 0;
@@ -172,6 +198,7 @@ function reloadBaselineBrains(): {
     let v3Unified: UnifiedFfaRuntime | undefined;
     let v6Unified: UnifiedFfaRuntime | undefined;
     let v7Unified: UnifiedFfaRuntime | undefined;
+    let v8Unified: UnifiedFfaRuntime | undefined;
     try {
         if (fs.existsSync(V3_UNIFIED_WEIGHTS_PATH)) {
             const raw = JSON.parse(fs.readFileSync(V3_UNIFIED_WEIGHTS_PATH, 'utf8')) as UnifiedFfaWeightsJson;
@@ -190,12 +217,19 @@ function reloadBaselineBrains(): {
             v7Unified = loadUnifiedFfaWeights(raw);
         }
     } catch { /* ignore */ }
+    try {
+        if (fs.existsSync(V8_UNIFIED_WEIGHTS_PATH)) {
+            const raw = JSON.parse(fs.readFileSync(V8_UNIFIED_WEIGHTS_PATH, 'utf8')) as UnifiedFfaWeightsJson;
+            v8Unified = loadUnifiedFfaWeights(raw);
+        }
+    } catch { /* ignore */ }
     return {
         r224: loadOptionalDogfight(R224_WEIGHTS_PATH),
         ste: loadOptionalDogfight(STE_WEIGHTS_PATH),
         v3Unified,
         v6Unified,
         v7Unified,
+        v8Unified,
     };
 }
 
@@ -277,6 +311,11 @@ function makeBotTraj(): BotTraj {
 function writeBinaryDataset(
     outBinPath: string,
     botTrajs: Iterable<BotTraj>,
+    gruH: number = UNIFIED_GRU_H,
+    obsDim: number = UNIFIED_OBS_DIM,
+    actDim: number = UNIFIED_FLIGHT_ACT_DIM,
+    shopDim: number = SHOPPER_FEAT_DIM,
+    maxShopCands: number = MAX_SHOP_CANDS,
 ): { flightN: number; dockN: number; shopN: number } {
     const allFlight: FlightRec[] = [];
     const allDock: DockRec[] = [];
@@ -303,8 +342,12 @@ function writeBinaryDataset(
     const dockN = allDock.length;
     const shopN = allShop.length;
 
+    const flightStride = obsDim + gruH + actDim + actDim + 6;
+    const dockStride = gruH + DOCK_WAIT_OBS_DIM + 6;
+    const shopStride = gruH + maxShopCands * shopDim + 8;
+
     const headerBytes = 10 * 4;
-    const totalFloats = flightN * FLIGHT_STRIDE + dockN * DOCK_STRIDE + shopN * SHOP_STRIDE;
+    const totalFloats = flightN * flightStride + dockN * dockStride + shopN * shopStride;
     const buf = Buffer.allocUnsafe(headerBytes + totalFloats * 4);
     const hdr = new Int32Array(buf.buffer, buf.byteOffset, 10);
     hdr[0] = MAGIC;
@@ -312,20 +355,20 @@ function writeBinaryDataset(
     hdr[2] = flightN;
     hdr[3] = dockN;
     hdr[4] = shopN;
-    hdr[5] = UNIFIED_OBS_DIM;
-    hdr[6] = UNIFIED_GRU_H;
-    hdr[7] = UNIFIED_FLIGHT_ACT_DIM;
-    hdr[8] = DOCK_WAIT_OBS_DIM;
-    hdr[9] = SHOPPER_FEAT_DIM;
+    hdr[5] = obsDim;
+    hdr[6] = gruH;
+    hdr[7] = actDim;
+    hdr[8] = maxShopCands;
+    hdr[9] = shopDim;
 
     const f32 = new Float32Array(buf.buffer, buf.byteOffset + headerBytes, totalFloats);
     let off = 0;
     for (let i = 0; i < flightN; i++) {
         const r = allFlight[i]!;
-        f32.set(r.obs, off); off += UNIFIED_OBS_DIM;
-        f32.set(r.gruBefore, off); off += UNIFIED_GRU_H;
-        f32.set(r.rawLogits, off); off += UNIFIED_FLIGHT_ACT_DIM;
-        f32.set(r.sampledAct, off); off += UNIFIED_FLIGHT_ACT_DIM;
+        f32.set(r.obs.length === obsDim ? r.obs : r.obs.subarray(0, obsDim), off); off += obsDim;
+        f32.set(r.gruBefore.length === gruH ? r.gruBefore : r.gruBefore.subarray(0, gruH), off); off += gruH;
+        f32.set(r.rawLogits.length === actDim ? r.rawLogits : r.rawLogits.subarray(0, actDim), off); off += actDim;
+        f32.set(r.sampledAct.length === actDim ? r.sampledAct : r.sampledAct.subarray(0, actDim), off); off += actDim;
         f32[off++] = r.rew;
         f32[off++] = r.dtSec;
         f32[off++] = r.done;
@@ -335,7 +378,7 @@ function writeBinaryDataset(
     }
     for (let i = 0; i < dockN; i++) {
         const d = allDock[i]!;
-        f32.set(d.gruHidden, off); off += UNIFIED_GRU_H;
+        f32.set(d.gruHidden.length === gruH ? d.gruHidden : d.gruHidden.subarray(0, gruH), off); off += gruH;
         f32.set(d.dockObs, off); off += DOCK_WAIT_OBS_DIM;
         f32[off++] = d.act;
         f32[off++] = d.oldProb;
@@ -346,8 +389,8 @@ function writeBinaryDataset(
     }
     for (let i = 0; i < shopN; i++) {
         const s = allShop[i]!;
-        f32.set(s.gruHidden, off); off += UNIFIED_GRU_H;
-        f32.set(s.candFeats, off); off += MAX_SHOP_CANDS * SHOPPER_FEAT_DIM;
+        f32.set(s.gruHidden.length === gruH ? s.gruHidden : s.gruHidden.subarray(0, gruH), off); off += gruH;
+        f32.set(s.candFeats, off); off += maxShopCands * shopDim;
         f32[off++] = s.numCands;
         f32[off++] = s.actIdx;
         f32[off++] = s.oldLogp;
@@ -358,6 +401,12 @@ function writeBinaryDataset(
         f32[off++] = 0;
     }
 
+    void FLIGHT_STRIDE;
+    void DOCK_STRIDE;
+    void SHOP_STRIDE;
+    void UNIFIED_V12_OBS_DIM;
+    void UNIFIED_V12_FLIGHT_ACT_DIM;
+    void UNIFIED_V12_SHOP_FEAT_DIM;
     fs.mkdirSync(path.dirname(outBinPath), { recursive: true });
     fs.writeFileSync(outBinPath, buf);
     return { flightN, dockN, shopN };
@@ -395,9 +444,18 @@ function summarizeRosterGroup(
     const scored = roster.map(rb => {
         const kills = killCounts.get(rb.botId) ?? (rb.kills ?? 0);
         const deaths = deathCounts.get(rb.botId) ?? (rb.deaths ?? 0);
-        const outfits = Object.values(rb.ownedOutfits ?? {}).reduce((a, c) => a + c, 0);
+        let outfitVal = 0;
+        if (rb.ownedOutfits) {
+            for (const [oid, cnt] of Object.entries(rb.ownedOutfits)) {
+                if (cnt <= 0) continue;
+                const op = sim.gameData.data.Outfit.getCached?.(oid)?.price;
+                outfitVal += cnt * (op && op > 0 ? op : 28_000);
+            }
+        }
+        const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
+        const hullVal = shipCost > 0 ? shipCost : hullCumulativeCost(rb.tier);
         const cargo = liveMap.get(rb.botId) ?? 0;
-        const worth = rb.gatheredCredits + cargo + hullCumulativeCost(rb.tier) + outfits * 28_000;
+        const worth = rb.gatheredCredits + cargo + hullVal + outfitVal;
         const bounty = rb.bountyCredits ?? 0;
         const score = rb.tier * 500 + kills * 200 + bounty / 500;
         return { botId: rb.botId, score, worth, tier: rb.tier, kills, deaths };
@@ -449,12 +507,12 @@ async function runRecordDemos(
         durationSec?: number;
         outBinPath: string;
         r224Fraction?: number;
-        teacherMode?: 'champion' | 'v3' | 'v3_v6_mix' | 'v7_v3_mix';
+        teacherMode?: 'champion' | 'v3' | 'v3_v6_mix' | 'v7_v3_mix' | 'v8_v7_mix';
         teacherWeightsPath?: string;
     },
     retailGameData: MockGameData,
     hasRetail: boolean,
-    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime; v3Unified?: UnifiedFfaRuntime; v6Unified?: UnifiedFfaRuntime; v7Unified?: UnifiedFfaRuntime },
+    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime; v3Unified?: UnifiedFfaRuntime; v6Unified?: UnifiedFfaRuntime; v7Unified?: UnifiedFfaRuntime; v8Unified?: UnifiedFfaRuntime },
 ): Promise<Record<string, unknown>> {
     const seed = req.seed ?? 101;
     const durationSec = req.durationSec ?? 240;
@@ -462,9 +520,12 @@ async function runRecordDemos(
     const rng = mulberry32(seed);
     let teacherUnified: UnifiedFfaRuntime | undefined;
     let teacherUnifiedB: UnifiedFfaRuntime | undefined;
-    if (req.teacherMode === 'v3' || req.teacherMode === 'v3_v6_mix' || req.teacherMode === 'v7_v3_mix') {
+    if (req.teacherMode === 'v3' || req.teacherMode === 'v3_v6_mix' || req.teacherMode === 'v7_v3_mix' || req.teacherMode === 'v8_v7_mix') {
         if (req.teacherWeightsPath && fs.existsSync(req.teacherWeightsPath)) {
             teacherUnified = loadUnifiedFfaWeights(JSON.parse(fs.readFileSync(req.teacherWeightsPath, 'utf8')) as UnifiedFfaWeightsJson);
+        } else if (req.teacherMode === 'v8_v7_mix') {
+            teacherUnified = baselines.v8Unified ?? baselines.v7Unified;
+            teacherUnifiedB = baselines.v7Unified ?? baselines.v3Unified;
         } else if (req.teacherMode === 'v7_v3_mix') {
             teacherUnified = baselines.v7Unified ?? baselines.v3Unified;
             teacherUnifiedB = baselines.v3Unified;
@@ -488,6 +549,7 @@ async function runRecordDemos(
         initialAsteroidsPerSystem: 36,
         stepMs: 50,
         gameData,
+        enableArenaProtection: true,
     });
 
     const roster = sim.matchController.getRoster();
@@ -848,7 +910,8 @@ async function runPpoRollout(
         seed?: number;
         durationSec?: number;
         unifiedCount?: number;
-        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet';
+        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval';
+        leaguePoolPaths?: string[];
         turnStd?: number;
         bernTemp?: number;
         shopTemp?: number;
@@ -856,7 +919,7 @@ async function runPpoRollout(
     },
     retailGameData: MockGameData,
     hasRetail: boolean,
-    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime; v3Unified?: UnifiedFfaRuntime; v6Unified?: UnifiedFfaRuntime; v7Unified?: UnifiedFfaRuntime },
+    baselines: { r224?: DogfightMlpRuntime; ste?: DogfightMlpRuntime; v3Unified?: UnifiedFfaRuntime; v6Unified?: UnifiedFfaRuntime; v7Unified?: UnifiedFfaRuntime; v8Unified?: UnifiedFfaRuntime },
 ): Promise<Record<string, unknown>> {
     const seed = req.seed ?? 42;
     const durationSec = req.durationSec ?? 180;
@@ -885,6 +948,7 @@ async function runPpoRollout(
         initialAsteroidsPerSystem: 36,
         stepMs: 50,
         gameData,
+        enableArenaProtection: true,
     });
 
     const roster = sim.matchController.getRoster();
@@ -903,7 +967,7 @@ async function runPpoRollout(
         order[j] = tmp;
     }
 
-    if (oppMode === 'four_way' || oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet' || oppMode === 'v7_gauntlet') {
+    if (oppMode === 'four_way' || oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet' || oppMode === 'v7_gauntlet' || oppMode === 'v8_gauntlet' || oppMode === 'pure_rl_eval') {
         for (let k = 0; k < order.length; k++) {
             const botId = roster[order[k]!]!.botId;
             const grp = k % 4;
@@ -912,15 +976,24 @@ async function runPpoRollout(
                 unifiedSet.add(botId);
                 trajs.set(botId, makeBotTraj());
             } else if (grp === 1) {
-                if (oppMode === 'v7_gauntlet' && baselines.v7Unified) {
-                    // Slot 1 = frozen UNI v7 (live World Champion) in All-Champion Gauntlet!
+                if ((oppMode === 'v8_gauntlet' || oppMode === 'pure_rl_eval') && baselines.v8Unified) {
+                    // Slot 1 = frozen UNI v8!
+                    setBotIdUnifiedBrainOverride(botId, baselines.v8Unified);
+                } else if (oppMode === 'v7_gauntlet' && baselines.v7Unified) {
+                    // Slot 1 = frozen UNI v7 (R=384 3-blk)!
                     setBotIdUnifiedBrainOverride(botId, baselines.v7Unified);
                 } else {
                     setBotIdAiModelOverride(botId, 'v4');
                 }
                 champSet.add(botId);
             } else if (grp === 2) {
-                if ((oppMode === 'v3_v6_gauntlet' || oppMode === 'v7_gauntlet') && baselines.v6Unified) {
+                if (oppMode === 'pure_rl_eval' && baselines.v3Unified) {
+                    // Slot 2 = frozen UNI v3 (older aggressive hunter)!
+                    setBotIdUnifiedBrainOverride(botId, baselines.v3Unified);
+                } else if (oppMode === 'v8_gauntlet' && baselines.v7Unified) {
+                    // Slot 2 = frozen UNI v7!
+                    setBotIdUnifiedBrainOverride(botId, baselines.v7Unified);
+                } else if ((oppMode === 'v3_v6_gauntlet' || oppMode === 'v7_gauntlet') && baselines.v6Unified) {
                     // Slot 2 = frozen UNI v6 (824k Hyper-Farmer)!
                     setBotIdUnifiedBrainOverride(botId, baselines.v6Unified);
                 } else {
@@ -928,6 +1001,14 @@ async function runPpoRollout(
                     if (baselines.ste) setBotIdDogfightWeightsOverride(botId, baselines.ste);
                 }
                 steSet.add(botId);
+            } else if (oppMode === 'pure_rl_eval') {
+                // Slot 3 = Heuristic baseline bot!
+                setBotIdAiBackendOverride(botId, 'heuristic');
+                heurSet.add(botId);
+            } else if (oppMode === 'v8_gauntlet' && baselines.v6Unified) {
+                // Slot 3 = frozen UNI v6!
+                setBotIdUnifiedBrainOverride(botId, baselines.v6Unified);
+                heurSet.add(botId);
             } else if ((oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet' || oppMode === 'v7_gauntlet') && baselines.v3Unified) {
                 // Slot 3 = frozen UNI v3 (Hunter)!
                 setBotIdUnifiedBrainOverride(botId, baselines.v3Unified);
@@ -935,6 +1016,44 @@ async function runPpoRollout(
             } else {
                 setBotIdAiBackendOverride(botId, 'heuristic');
                 heurSet.add(botId);
+            }
+        }
+    } else if (oppMode === 'pure_rl_league') {
+        // Anton's 60% Self-Play (live + rolling historical league) + 40% Older/Diverse Bots (Heuristic + v3 + 3B-C5 + v8)!
+        // 16 bots: 6 live learners + 4 rolling self-play league snapshots (= 10/16 = 62.5% self-play)
+        //        + 2 Heuristic + 2 older UNI v3 + 1 3B-C5 + 1 UNI v8 (= 6/16 = 37.5% older/diverse)!
+        const poolPaths = req.leaguePoolPaths ?? [];
+        const nLive = Math.max(1, Math.min(8, unifiedCount));
+        const nLeagueSnap = Math.min(4, Math.max(0, 10 - nLive));
+        for (let k = 0; k < order.length; k++) {
+            const botId = roster[order[k]!]!.botId;
+            if (k < nLive) {
+                setBotIdUnifiedBrainOverride(botId, unifiedW);
+                unifiedSet.add(botId);
+                trajs.set(botId, makeBotTraj());
+            } else if (k < nLive + nLeagueSnap) {
+                const snapPath = poolPaths.length > 0 ? poolPaths[Math.floor(rng() * poolPaths.length)] : undefined;
+                const snapW = snapPath ? loadCachedUnifiedWeights(snapPath) : undefined;
+                setBotIdUnifiedBrainOverride(botId, snapW ?? unifiedW);
+                steSet.add(botId);
+            } else {
+                const rem = k - (nLive + nLeagueSnap);
+                if (rem === 0 || rem === 1) {
+                    setBotIdAiBackendOverride(botId, 'heuristic');
+                    heurSet.add(botId);
+                } else if ((rem === 2 || rem === 3) && baselines.v3Unified) {
+                    setBotIdUnifiedBrainOverride(botId, baselines.v3Unified);
+                    champSet.add(botId);
+                } else if (rem === 4) {
+                    setBotIdAiModelOverride(botId, 'v4');
+                    champSet.add(botId);
+                } else if (baselines.v8Unified) {
+                    setBotIdUnifiedBrainOverride(botId, baselines.v8Unified);
+                    champSet.add(botId);
+                } else {
+                    setBotIdAiBackendOverride(botId, 'heuristic');
+                    heurSet.add(botId);
+                }
             }
         }
     } else {
@@ -957,6 +1076,23 @@ async function runPpoRollout(
                 } else {
                     setBotIdAiModelOverride(botId, 'v4');
                     champSet.add(botId);
+                }
+            } else if (oppMode === 'quad_league' && baselines.v8Unified && baselines.v7Unified && baselines.v6Unified && baselines.v3Unified) {
+                // Quad-Champion League: 50% UNI v8 + 25% UNI v7 + 12.5% UNI v6 + 12.5% UNI v3!
+                const rem = k - nUni;
+                const m8 = rem % 8;
+                if (m8 < 4) {
+                    setBotIdUnifiedBrainOverride(botId, baselines.v8Unified);
+                    champSet.add(botId);
+                } else if (m8 < 6) {
+                    setBotIdUnifiedBrainOverride(botId, baselines.v7Unified);
+                    steSet.add(botId);
+                } else if (m8 === 6) {
+                    setBotIdUnifiedBrainOverride(botId, baselines.v6Unified);
+                    heurSet.add(botId);
+                } else {
+                    setBotIdUnifiedBrainOverride(botId, baselines.v3Unified);
+                    heurSet.add(botId);
                 }
             } else if (oppMode === 'triple_league' && baselines.v7Unified && baselines.v6Unified && baselines.v3Unified) {
                 // Triple-Champion League: 50% UNI v7 + 25% UNI v6 + 25% UNI v3!
@@ -1017,21 +1153,32 @@ async function runPpoRollout(
     const deathCounts = new Map<string, number>();
     const pendingKillRew = new Map<string, number>();
     const pendingDmgRew = new Map<string, number>();
+    const pendingAstDmgRew = new Map<string, number>();
     const pendingDeathFlag = new Map<string, boolean>();
+    let portDeaths = 0;
+    let firePriTicks = 0;
+    let totalFlightTicks = 0;
     for (const [sysId, w] of sim.worlds) {
         w.addSystem(new System({
             name: `UnifiedRolloutDamage_${sysId}`,
             events: [AppliedDamageEvent],
-            args: [AppliedDamageEvent, Optional(ShipComponent), Optional(ShieldComponent), Optional(ArmorComponent)] as const,
-            step(evt, ship, sh, ar) {
-                if (!ship || !evt.damager) return;
+            args: [AppliedDamageEvent, Optional(ShipComponent), Optional(AsteroidComponent), Optional(ShieldComponent), Optional(ArmorComponent)] as const,
+            step(evt, ship, ast, sh, ar) {
+                if ((!ship && !ast) || !evt.damager) return;
                 const dealt = Math.max(0, evt.shield) + Math.max(0, evt.armor);
                 if (dealt <= 0) return;
                 const attackerBot = w.entities.get(evt.damager)?.components.get(ConquestBotComponent);
                 if (!attackerBot || !unifiedSet.has(attackerBot.botId)) return;
-                const maxHp = Math.max(40, (sh?.max ?? 0) + (ar?.max ?? 0));
-                const dmgFrac = clamp(dealt / maxHp, 0, 1);
-                pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * 0.42);
+                if (ship) {
+                    const maxHp = Math.max(40, (sh?.max ?? 0) + (ar?.max ?? 0));
+                    const dmgFrac = clamp(dealt / maxHp, 0, 1);
+                    pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * 0.42);
+                } else if (ast) {
+                    // Dense asteroid-hit credit bridges the 4-8s ore-scatter/scoop delay for Pure RL!
+                    const maxAst = Math.max(15, ar?.max ?? 50);
+                    const astFrac = clamp(dealt / maxAst, 0, 1);
+                    pendingAstDmgRew.set(attackerBot.botId, (pendingAstDmgRew.get(attackerBot.botId) ?? 0) + astFrac * 0.08);
+                }
             },
         }));
         w.addSystem(new System({
@@ -1044,11 +1191,13 @@ async function runPpoRollout(
                     deathCounts.set(bot.botId, (deathCounts.get(bot.botId) ?? 0) + 1);
                     if (unifiedSet.has(bot.botId)) {
                         pendingDeathFlag.set(bot.botId, true);
+                        const killedByPort = typeof lastAttacker === 'string' && lastAttacker.startsWith('port:');
+                        if (killedByPort) portDeaths++;
                         const tr = trajs.get(bot.botId)!;
                         if (tr.flight.length > 0) {
                             const last = tr.flight[tr.flight.length - 1]!;
-                            // Dying drops worth -> 0! Credit the exact loss + base death penalty on the terminal step!
-                            last.rew -= tr.lastWorthLog * 1.2 + 0.55;
+                            // Dying drops worth -> 0! baseDeathPen=1.35 > kill+dmg (1.27) prevents Tier-0 kamikaze trading!
+                            last.rew -= tr.lastWorthLog * 1.2 + 1.35 + (killedByPort ? 1.00 : 0);
                             last.done = 1;
                         }
                         tr.lastWorthLog = 0;
@@ -1076,6 +1225,12 @@ async function runPpoRollout(
     let dockCalls = 0;
     let dockUndocks = 0;
     let shopBuys = { save: 0, hull: 0, outfit: 0 };
+
+    const actDim = unifiedW.flightActDim;
+    const obsDim = unifiedW.obsDim;
+    const shopDim = unifiedW.shopDim;
+    const maxShopCands = unifiedW.isV12 ? MAX_SHOP_CANDS_V12 : MAX_SHOP_CANDS;
+    const shipCntOff = unifiedW.isV12 ? 68 : 60;
 
     const intentCounts = [0, 0, 0, 0, 0];
     setUnifiedBrainHook({
@@ -1113,26 +1268,28 @@ async function runPpoRollout(
                 if (!unifiedSet.has(botId)) return;
                 const tr = trajs.get(botId)!;
 
-                const sampled = new Float32Array(UNIFIED_FLIGHT_ACT_DIM);
+                const sampled = new Float32Array(actDim);
                 if (deterministic) {
                     sampled[0] = rawLogits[0]!;
                     actionsOut[0] = Math.tanh(rawLogits[0]!);
-                    for (let i = 1; i < UNIFIED_FLIGHT_ACT_DIM; i++) {
+                    for (let i = 1; i < actDim; i++) {
                         const a = actionsOut[i]! >= 0.5 ? 1 : 0;
                         sampled[i] = a;
                         actionsOut[i] = a;
                     }
                 } else {
-                    const zTurn = clamp(rawLogits[0]! + randn(rng) * turnStd, -4.5, 4.5);
+                    const zTurn = rawLogits[0]! + randn(rng) * turnStd;
                     sampled[0] = zTurn;
                     actionsOut[0] = Math.tanh(zTurn);
-                    for (let i = 1; i < UNIFIED_FLIGHT_ACT_DIM; i++) {
+                    for (let i = 1; i < actDim; i++) {
                         const p = 1 / (1 + Math.exp(-clamp(rawLogits[i]! / bernTemp, -14, 14)));
                         const a = rng() < p ? 1 : 0;
                         sampled[i] = a;
                         actionsOut[i] = a;
                     }
                 }
+                totalFlightTicks++;
+                if (sampled[3]! >= 0.5) firePriTicks++;
 
                 if (req.outBinPath) {
                     const dtSec = tr.lastFlightTimeMs === -Infinity
@@ -1145,11 +1302,22 @@ async function runPpoRollout(
                         const prev = tr.flight[tr.flight.length - 1]!;
                         const rb = sim.matchController.getRosterBot(botId);
                         if (rb) {
-                            const outfitCnt = Object.values(rb.ownedOutfits ?? {}).reduce((a, c) => a + c, 0);
+                            let outfitCnt = 0;
+                            let outfitVal = 0;
+                            if (rb.ownedOutfits) {
+                                for (const [oid, cnt] of Object.entries(rb.ownedOutfits)) {
+                                    if (cnt <= 0) continue;
+                                    outfitCnt += cnt;
+                                    const op = sim.gameData.data.Outfit.getCached?.(oid)?.price;
+                                    outfitVal += cnt * (op && op > 0 ? op : 28_000);
+                                }
+                            }
+                            const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
+                            const hullVal = shipCost > 0 ? shipCost : hullCumulativeCost(rb.tier);
                             const worthNow = rb.gatheredCredits
                                 + (Math.pow(2, obs[20]! * 6) - 1) * 25_000 * 0.50
-                                + hullCumulativeCost(rb.tier)
-                                + outfitCnt * 28_000;
+                                + hullVal
+                                + outfitVal;
                             const wlNow = worthLog(worthNow);
                             const dWl = clamp(wlNow - tr.lastWorthLog, -2.5, 2.0);
                             const dTier = Math.max(0, rb.tier - tr.lastTier);
@@ -1160,13 +1328,41 @@ async function runPpoRollout(
                             if (killBonus > 0) pendingKillRew.set(botId, 0);
                             const dmgBonus = Math.min(0.80, pendingDmgRew.get(botId) ?? 0);
                             if (dmgBonus > 0) pendingDmgRew.set(botId, 0);
+                            const rawAstDmg = pendingAstDmgRew.get(botId) ?? 0;
+                            if (rawAstDmg > 0) pendingAstDmgRew.set(botId, 0);
+                            // Only reward mining rock hits while cargo hold has room (< 95% full)
+                            const astDmgBonus = obs[19]! < 0.95 ? Math.min(0.16, rawAstDmg) : 0;
 
-                            // Bridge 4-6s flight home when hold is >=65% full or hull upgrade affordable
-                            let haulProg = 0;
-                            if (obs[19]! >= 0.65 || obs[21]! > 0.5) {
-                                const prevDist = prev.obs[30]!;
-                                const curDist = obs[30]!;
-                                haulProg = clamp((prevDist - curDist) * 0.85, -0.02, 0.06);
+                            // Goldilocks forward-cone trigger discipline & real Earth/Port defense feedback (NO haulProg magnet!):
+                            let disciplinePen = 0;
+                            if (prev.sampledAct[3]! >= 0.5) {
+                                const hasTurret = prev.obs[11]! >= 0.5;
+                                const enemyAimedOrTurret = prev.obs[47]! >= 0.5 && (prev.obs[46]! > 0.72 || hasTurret);
+                                const astAimed = prev.obs[50]! < 0.60 && prev.obs[49]! > 0.72;
+                                if (!enemyAimedOrTurret && !astAimed) {
+                                    disciplinePen -= 0.0018;
+                                }
+                            }
+                            if (prev.sampledAct[4]! >= 0.5 && prev.obs[47]! < 0.5) {
+                                // Mild discipline on secondary ordnance when no unprotected enemy is in range
+                                disciplinePen -= 0.0015;
+                            }
+                            let selfPortAggro = false;
+                            let selfInSafeOrbit = false;
+                            if (rb.entityUuid) {
+                                const ent = sim.worlds.get(rb.systemId)?.entities.get(rb.entityUuid);
+                                const prot = ent?.components.get(ArenaProtectionComponent);
+                                if (prot?.portAggroSec && prot.portAggroSec > 0) selfPortAggro = true;
+                                if (prot?.safeOrbit) selfInSafeOrbit = true;
+                            }
+                            const firingAny = prev.sampledAct[3]! >= 0.5 || prev.sampledAct[4]! >= 0.5;
+                            if (selfInSafeOrbit && firingAny && prev.obs[shipCntOff]! > 0.5) {
+                                // Strict trigger discipline inside inhabited port safe-orbit around other ships
+                                disciplinePen -= 0.04;
+                            }
+                            if (selfPortAggro) {
+                                // Active Earth/Port defense battery retaliation!
+                                disciplinePen -= 0.06;
                             }
 
                             // Corona / perimeter hazard penalty directly from exact obs[26], obs[27]
@@ -1174,13 +1370,14 @@ async function runPpoRollout(
                             if (obs[26]! > 0.99) hazardPen -= 0.04;
                             if (obs[27]! > 0.99) hazardPen -= 0.04;
 
-                            prev.rew += dWl * 1.4
-                                + dTier * 0.25
-                                + dOut * 0.08
+                            prev.rew += dWl * 1.8
+                                + dTier * 0.35
+                                + dOut * 0.12
                                 + killBonus
                                 + dmgBonus
-                                + haulProg
-                                + (dHp < -0.005 ? dHp * 0.18 : 0)
+                                + astDmgBonus
+                                + (dHp < -0.005 ? dHp * 0.22 : 0)
+                                + disciplinePen
                                 + hazardPen;
 
                             tr.lastWorthLog = wlNow;
@@ -1191,9 +1388,9 @@ async function runPpoRollout(
                     }
 
                     tr.flight.push({
-                        obs: new Float32Array(obs),
-                        gruBefore: new Float32Array(gruBefore),
-                        rawLogits: new Float32Array(rawLogits),
+                        obs: new Float32Array(obs.subarray(0, obsDim)),
+                        gruBefore: new Float32Array(gruBefore.subarray(0, unifiedW.gruDim)),
+                        rawLogits: new Float32Array(rawLogits.subarray(0, actDim)),
                         sampledAct: sampled,
                         rew: 0,
                         dtSec,
@@ -1222,15 +1419,17 @@ async function runPpoRollout(
                 if (req.outBinPath) {
                     // Mild immediate shaping on top of unified continuous-time post-undock return:
                     // prevents AFK sitting when already 95%+ healed & safe!
+                    const dockedNorm = dockObs[0]!;
                     const minHp = dockObs[2]!;
                     const hostileRel = dockObs[4]!;
                     const hostileDist = dockObs[5]!;
                     const dangerCamp = hostileRel > 0.05 && hostileDist < 0.65;
                     let imm = 0;
-                    if (act === 0 && minHp >= 0.90 && !dangerCamp) imm = -0.08;
-                    if (act === 1 && minHp >= 0.85 && !dangerCamp) imm = 0.08;
+                    if (act === 0 && minHp >= 0.85 && !dangerCamp) imm = -0.20;
+                    if (act === 1 && minHp >= 0.80 && !dangerCamp) imm = 0.20;
+                    if (act === 0 && dockedNorm > 0.40 && !dangerCamp) imm -= 0.15;
                     tr.dock.push({
-                        gruHidden: new Float32Array(gruHidden),
+                        gruHidden: new Float32Array(gruHidden.subarray(0, unifiedW.gruDim)),
                         dockObs: new Float32Array(dockObs),
                         act,
                         oldProb: clamp(undockProb, 1e-4, 1 - 1e-4),
@@ -1246,7 +1445,7 @@ async function runPpoRollout(
 
             onShopDecision(botId, gruHidden, candidateFeats, logits) {
                 if (candidateFeats.length <= 1) return 0;
-                const nC = Math.min(MAX_SHOP_CANDS, candidateFeats.length);
+                const nC = Math.min(maxShopCands, candidateFeats.length);
                 let act = 0;
                 let logp = 0;
                 if (deterministic) {
@@ -1286,12 +1485,13 @@ async function runPpoRollout(
 
                 if (req.outBinPath && unifiedSet.has(botId)) {
                     const tr = trajs.get(botId)!;
-                    const flat = new Float32Array(MAX_SHOP_CANDS * SHOPPER_FEAT_DIM);
+                    const flat = new Float32Array(maxShopCands * shopDim);
                     for (let c = 0; c < nC; c++) {
-                        flat.set(candidateFeats[c]!, c * SHOPPER_FEAT_DIM);
+                        const src = candidateFeats[c]!;
+                        flat.set(src.length === shopDim ? src : src.subarray(0, shopDim), c * shopDim);
                     }
                     tr.shop.push({
-                        gruHidden: new Float32Array(gruHidden),
+                        gruHidden: new Float32Array(gruHidden.subarray(0, unifiedW.gruDim)),
                         numCands: nC,
                         candFeats: flat,
                         actIdx: act,
@@ -1328,7 +1528,7 @@ async function runPpoRollout(
 
     let counts = { flightN: 0, dockN: 0, shopN: 0 };
     if (req.outBinPath) {
-        counts = writeBinaryDataset(req.outBinPath, trajs.values());
+        counts = writeBinaryDataset(req.outBinPath, trajs.values(), unifiedW.gruDim, obsDim, actDim, shopDim, maxShopCands);
     }
 
     const unifiedStats = summarizeRosterGroup(sim, unifiedSet, killCounts, deathCounts);
@@ -1351,6 +1551,8 @@ async function runPpoRollout(
         dockUndocks,
         shopBuys,
         intentCounts,
+        firePriRate: totalFlightTicks > 0 ? firePriTicks / totalFlightTicks : 0,
+        portDeaths,
         unifiedStats,
         champStats,
         steStats,
@@ -1372,7 +1574,7 @@ async function main(): Promise<void> {
             if (cmd === 'quit') break;
             if (cmd === 'record_demos') {
                 const res = await runRecordDemos(
-                    req as { seed?: number; durationSec?: number; outBinPath: string; r224Fraction?: number; teacherMode?: 'champion' | 'v3' | 'v3_v6_mix' | 'v7_v3_mix'; teacherWeightsPath?: string },
+                    req as { seed?: number; durationSec?: number; outBinPath: string; r224Fraction?: number; teacherMode?: 'champion' | 'v3' | 'v3_v6_mix' | 'v7_v3_mix' | 'v8_v7_mix'; teacherWeightsPath?: string },
                     retail.gameData,
                     retail.hasRetail,
                     baselines,
@@ -1386,7 +1588,8 @@ async function main(): Promise<void> {
                         seed?: number;
                         durationSec?: number;
                         unifiedCount?: number;
-                        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet';
+                        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval';
+                        leaguePoolPaths?: string[];
                         turnStd?: number;
                         bernTemp?: number;
                         shopTemp?: number;

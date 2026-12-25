@@ -25,6 +25,15 @@ import {
     CONQUEST_CORRIDOR_SYSTEMS,
 } from '../../nova/src/nova_plugin/conquest_config';
 import { buildConquestSimGameData } from '../../nova/src/nova_plugin/conquest_sim_harness';
+import {
+    MEGA_HUB_SPECS,
+    MEGA_OUTPOST_UTILITY_OUTFITS,
+} from '../../nova/src/nova_plugin/mega_system_hubs';
+import {
+    MEGA_DWARF_PLANET_IDS,
+    MEGA_SOL_MOON_IDS,
+    MEGA_SOL_PLANET_IDS,
+} from '../../nova/src/nova_plugin/mega_system_layout';
 import { FilesystemData } from '../../nova/src/server/parsing/FilesystemData';
 import { GameDataAggregator } from '../../nova/src/server/parsing/GameDataAggregator';
 
@@ -52,7 +61,13 @@ export async function buildRetailCacheFile(
     cachePath = DEFAULT_CACHE_PATH,
 ): Promise<RetailCachePayload> {
     const t0 = performance.now();
-    const np = new NovaParse(novaDataDir, false);
+    const pluginsSubdir = fs.existsSync(path.join(novaDataDir, 'Plug-ins'))
+        ? 'Plug-ins'
+        : 'Nova Plug-ins';
+    const np = new NovaParse(novaDataDir, false, {
+        novaFiles: 'Nova Files',
+        novaPlugins: pluginsSubdir,
+    });
     const fsData = new FilesystemData(path.join(REPO_ROOT, 'nova/objects'), {
         excludeIdPrefixes: ['debug:'],
     });
@@ -137,20 +152,14 @@ export async function buildRetailCacheFile(
         }
     };
 
-    // 1. All 25 Conquest/ffa_mega progression hulls + extra iconic retail ships
-    const extraHulls = [
-        'nova:130', // Light Freighter
-        'nova:131', // Terrapin
-        'nova:134', // Pirate Valkyrie
-        'nova:136', // Pirate Argosy
-        'nova:158', // Polaris Zephyr
-        'nova:159', // Polaris Cambrians / Manta
-        'nova:160', // Polaris Arachnid
-        'nova:161', // Polaris Scarab
-        'nova:163', // Polaris Raven
-        'nova:173', // Vell-os Dart
-    ];
-    for (const hid of [...ALL_CONQUEST_UPGRADE_HULLS, ...extraHulls]) {
+    // 1. All Conquest/ffa_mega progression hulls + ALL 5 Sol Faction Hub & Outpost shipyards!
+    const allHubShipIds = new Set<string>(ALL_CONQUEST_UPGRADE_HULLS);
+    for (const hub of MEGA_HUB_SPECS) {
+        for (const num of hub.shipNums) {
+            allHubShipIds.add(`nova:${num}`);
+        }
+    }
+    for (const hid of allHubShipIds) {
         try {
             await ensureShip(hid);
         } catch {
@@ -158,7 +167,7 @@ export async function buildRetailCacheFile(
         }
     }
 
-    // 2. All Conquest outfits + common ammo outfits
+    // 2. All Conquest/Vell-os outfits + ALL Sol Faction Hub & Shared/Outpost outfits!
     for (const oid of CONQUEST_BOT_OUTFIT_IDS) {
         await ensureOutfit(oid);
     }
@@ -166,6 +175,20 @@ export async function buildRetailCacheFile(
         if (oid.startsWith('conquest:') || oid.startsWith('arena:')) {
             await ensureOutfit(oid);
         }
+    }
+    const allHubOutfitNums = new Set<number>([
+        128, 129, 130, 131, 132, 133, 134, 135, 136, 137,
+        177, 179, 180, 182, 188, 190, 192, 193, 195, 199,
+        224, 226, 228, 262, 270, 336, 437,
+        ...MEGA_OUTPOST_UTILITY_OUTFITS,
+    ]);
+    for (const hub of MEGA_HUB_SPECS) {
+        for (const num of hub.outfitNums) {
+            allHubOutfitNums.add(num);
+        }
+    }
+    for (const num of allHubOutfitNums) {
+        await ensureOutfit(`nova:${num}`);
     }
 
     // 3. All retail asteroids
@@ -179,7 +202,21 @@ export async function buildRetailCacheFile(
         }
     }
 
-    // 4. Sol / Frontier / Aurora systems & planets (used by ffa_mega)
+    // 4. Sol / Frontier / Aurora systems & planets + ALL 26 custom Sol planets/moons/dwarfs!
+    const customPlanetIds = [
+        ...MEGA_DWARF_PLANET_IDS,
+        ...MEGA_SOL_PLANET_IDS,
+        ...MEGA_SOL_MOON_IDS,
+    ];
+    for (const pid of customPlanetIds) {
+        try {
+            const p = await gd.data.Planet.get(pid);
+            payload.planets[pid] = p;
+            await ensureSprite(p.animation?.images?.baseImage?.id);
+        } catch {
+            // ignore
+        }
+    }
     for (const sysId of CONQUEST_CORRIDOR_SYSTEMS) {
         try {
             const sys = await gd.data.System.get(sysId);

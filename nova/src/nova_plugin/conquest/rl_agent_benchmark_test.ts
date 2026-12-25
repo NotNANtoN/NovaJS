@@ -189,7 +189,7 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         const macroBytes = JSON.stringify(rawMacroWeights).length;
         const macroV3Bytes = JSON.stringify(rawMacroV3Weights).length;
 
-        expect(unifiedBytes).toBeLessThan(300_000);
+        expect(unifiedBytes).toBeLessThan(360_000);
         expect(dogfightBytes).toBeLessThan(78_000);
         expect(dogfightV3Bytes).toBeLessThan(25_000);
         expect(minerBytes).toBeLessThan(20_000);
@@ -208,8 +208,9 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
         for (let i = 0; i < obs.length; i++) obs[i] = Math.sin(i * 0.87) * 0.6;
         const hSimd = new Float32Array(wSimd!.gruDim);
         const hSwar = new Float32Array(wSimd!.gruDim);
-        const outSimd = new Float32Array(UNIFIED_FLIGHT_ACT_DIM);
-        const outSwar = new Float32Array(UNIFIED_FLIGHT_ACT_DIM);
+        const actDim = Math.max(UNIFIED_FLIGHT_ACT_DIM, wSimd!.flightActDim);
+        const outSimd = new Float32Array(actDim);
+        const outSwar = new Float32Array(actDim);
         let intentSimd = 0;
         let intentSwar = 0;
 
@@ -224,7 +225,7 @@ describe('ffa_mega RL Neural Micro-Dogfighter, Micro-Miner & Macro Agent', () =>
                 reselect: step % 2 === 0,
             });
             expect(intentSimd).toBe(intentSwar);
-            for (let j = 0; j < UNIFIED_FLIGHT_ACT_DIM; j++) {
+            for (let j = 0; j < actDim; j++) {
                 expect(Math.abs(outSimd[j]! - outSwar[j]!)).toBeLessThan(1e-5);
             }
             for (let j = 0; j < wSimd!.gruDim; j++) {

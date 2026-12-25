@@ -827,6 +827,7 @@ function buyBotUpgradesAtDock(params: {
                 botState.factionGovt,
                 botState.tier,
                 botState.archetype,
+                botState.shipId,
             );
             telemetry?.onHullUpgraded?.(
                 systemId,
@@ -1821,6 +1822,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     selfShipData,
                     selfProfile,
                     cargoCap,
+                    planet,
+                    isMega,
                     maxPurchases: rosterBot ? 4 : 1,
                     weights: unifiedShopWeights,
                     telemetry,
@@ -1860,6 +1863,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 botState.factionGovt,
                 botState.tier,
                 botState.archetype,
+                botState.shipId,
             );
 
             // 3. Roster bots physically dock off-map, heal gradually at LANDED_REPAIR_RATE_PER_SEC,
@@ -2253,6 +2257,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 ffaRankNorm: 0.5,
                 nowMs: time.time,
                 marketMultiplierForPlanet: provenanceMarketMultiplierForPlanet,
+                veinReserves,
+                selfShipData,
                 entities,
                 gameData,
                 weights: unifiedWeights,

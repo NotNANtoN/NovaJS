@@ -475,6 +475,7 @@ export const ConquestBotStateCodec = t.intersection([
     }),
     t.partial({
         botId: t.string,
+        shipId: t.string,
         squadId: t.string,
         squadLeaderUuid: t.string,
         garrison: t.boolean,

@@ -117,7 +117,15 @@ export function resolveBotShipData(
     factionGovt: number,
     tier: number,
     archetype?: ConquestBotArchetype,
+    explicitShipId?: string,
 ): ShipData | undefined {
+    if (explicitShipId) {
+        const explicit = gameData.data.Ship.getCached(explicitShipId);
+        if (explicit) {
+            return explicit;
+        }
+        void gameData.data.Ship.get(explicitShipId).catch(() => {});
+    }
     const branchTiers = hullTiersForBot(factionGovt, archetype);
     const clampedTier = Math.max(0, Math.min(branchTiers.length - 1, tier));
     const primaryId = branchTiers[clampedTier];
@@ -363,13 +371,16 @@ export function spawnConquestBotEntity(
         );
     }
     const tiers = hullTiersForBot(botState.factionGovt, botState.archetype);
-    const clampedTier = Math.max(0, Math.min(tiers.length - 1, botState.tier));
+    const clampedTier = botState.shipId
+        ? Math.max(0, Math.min(8, botState.tier))
+        : Math.max(0, Math.min(tiers.length - 1, botState.tier));
     botState.tier = clampedTier;
     const shipData = resolveBotShipData(
         gameData,
         botState.factionGovt,
         clampedTier,
         botState.archetype,
+        botState.shipId,
     );
     if (!shipData) {
         return undefined;
@@ -732,6 +743,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                     rosterBot.factionGovt,
                     docked.botState.tier,
                     rosterBot.archetype,
+                    docked.botState.shipId ?? rosterBot.shipId,
                 );
                 const selfProfile = evaluateShipCombatProfile({
                     shipId: nextShip?.id,
@@ -840,6 +852,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
             rosterBot.factionGovt,
             docked.botState.tier,
             rosterBot.archetype,
+            docked.botState.shipId ?? rosterBot.shipId,
         );
         const selfProfile = evaluateShipCombatProfile({
             shipId: nextShipData?.id,
@@ -1013,6 +1026,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                     homeSystem: resumedBot.homeSystem,
                     tier: resumedBot.tier,
                     gatheredCredits: resumedBot.gatheredCredits,
+                    ...(resumedBot.shipId ? { shipId: resumedBot.shipId } : {}),
                     ...(resumedBot.ownedOutfits
                         ? { ownedOutfits: { ...resumedBot.ownedOutfits } }
                         : {}),
@@ -1083,8 +1097,12 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                         mode: 'gather',
                         factionGovt: dueBot.factionGovt,
                         homeSystem: dueBot.homeSystem,
-                        tier: 0,
-                        gatheredCredits: 0,
+                        tier: dueBot.tier,
+                        gatheredCredits: dueBot.gatheredCredits,
+                        ...(dueBot.shipId ? { shipId: dueBot.shipId } : {}),
+                        ...(dueBot.ownedOutfits
+                            ? { ownedOutfits: { ...dueBot.ownedOutfits } }
+                            : {}),
                         lastModeSwitchAt: time.time,
                         upgradePending: false,
                     },

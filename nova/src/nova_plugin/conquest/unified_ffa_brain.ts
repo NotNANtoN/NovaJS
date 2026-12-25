@@ -25,7 +25,16 @@ import { MovementPhysics, MovementState } from 'nova_ecs/plugins/movement_plugin
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { OutfitData } from 'novadatainterface/OutfitData';
 import { ShipData } from 'novadatainterface/ShipData';
-import { conquestCargoUnitPrice } from '../conquest_cargo';
+import {
+    ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+    ARENA_PORT_DEFENSE_RANGE,
+    ArenaProtectionComponent,
+} from '../arena_protection_component';
+import { CloakDeviceComponent, CloakStateComponent } from '../cloaking_plugin';
+import {
+    conquestCargoUnitPrice,
+    planetaryHarvestYieldForPlanet,
+} from '../conquest_cargo';
 import {
     CONQUEST_ORE_SCATTER_DELAY_MS,
     ConquestBotBrain,
@@ -35,12 +44,17 @@ import {
 } from '../conquest_config';
 import { WeaponsComponent } from '../fire_weapon_plugin';
 import { ArmorComponent } from '../health_plugin';
+import { getMegaHubSpec } from '../mega_system_hubs';
 import {
     MEGA_SAFE_RADIUS,
     MEGA_STAR_CORONA_RADIUS,
 } from '../mega_system_layout';
 import { classifyWeaponOrdnanceTier } from '../npc_fighter_ai';
 import { OutfitsState } from '../outfit_plugin';
+import {
+    planetaryHarvestMaxRange,
+    PlanetaryVeinReserveState,
+} from '../planetary_harvest_plugin';
 import { ProjectileComponent } from '../projectile_data';
 import { WeaponsState } from '../weapons_state';
 import { W1A1SimdArena, W1A1SimdLayerHandle } from './bitnet_simd_wasm';
@@ -104,6 +118,27 @@ export const UNIFIED_RADAR_DIM = UNIFIED_RADAR_SECTORS * UNIFIED_RADAR_CH; // 48
 export const UNIFIED_RADAR_OFF = UNIFIED_PLANET_DATA_OFF + UNIFIED_MAX_PLANETS * UNIFIED_PLANET_DIM; // 296
 
 export const UNIFIED_OBS_DIM = UNIFIED_RADAR_OFF + UNIFIED_RADAR_DIM; // 344
+export const UNIFIED_V12_CORE_DIM = 68;
+export const UNIFIED_V12_SHIP_CNT_OFF = UNIFIED_V12_CORE_DIM; // 68
+export const UNIFIED_V12_SHIP_DATA_OFF = UNIFIED_V12_SHIP_CNT_OFF + 1; // 69
+export const UNIFIED_V12_PROJ_CNT_OFF = UNIFIED_V12_SHIP_DATA_OFF + UNIFIED_MAX_SHIPS * UNIFIED_SHIP_DIM; // 117
+export const UNIFIED_V12_PROJ_DATA_OFF = UNIFIED_V12_PROJ_CNT_OFF + 1; // 118
+export const UNIFIED_V12_AST_CNT_OFF = UNIFIED_V12_PROJ_DATA_OFF + UNIFIED_MAX_PROJS * UNIFIED_PROJ_DIM; // 154
+export const UNIFIED_V12_AST_DATA_OFF = UNIFIED_V12_AST_CNT_OFF + 1; // 155
+export const UNIFIED_V12_ORE_CNT_OFF = UNIFIED_V12_AST_DATA_OFF + UNIFIED_MAX_ASTS * UNIFIED_AST_DIM; // 203
+export const UNIFIED_V12_ORE_DATA_OFF = UNIFIED_V12_ORE_CNT_OFF + 1; // 204
+export const UNIFIED_V12_MAX_PLANETS = 10; // All 7 Sol hubs/outposts + 3 best rich extraction worlds
+export const UNIFIED_V12_PLANET_DIM = 12; // [dx,dy,ux,uy,dist,inZone,mktMult-1,danger,kind,veinOrShipyard,hubFaction,canUpOrPort650]
+export const UNIFIED_V12_PLANET_CNT_OFF = UNIFIED_V12_ORE_DATA_OFF + UNIFIED_MAX_ORES * UNIFIED_ORE_DIM; // 240
+export const UNIFIED_V12_PLANET_DATA_OFF = UNIFIED_V12_PLANET_CNT_OFF + 1; // 241
+export const UNIFIED_V12_RADAR_OFF = UNIFIED_V12_PLANET_DATA_OFF + UNIFIED_V12_MAX_PLANETS * UNIFIED_V12_PLANET_DIM; // 361
+export const UNIFIED_V12_OBS_DIM = UNIFIED_V12_RADAR_OFF + UNIFIED_RADAR_DIM; // 409
+export const UNIFIED_V12_FLIGHT_ACT_DIM = 7; // [turn, thrust, brake, fire_pri, fire_sec, land_or_harvest, cloak]
+export const UNIFIED_V12_SHOP_FEAT_DIM = 22; // 18 legacy + [isEscapePod, isCloakOrLicense, isBayOrTurret, tierOrMassNorm]
+export const UNIFIED_MAX_OBS_DIM = UNIFIED_V12_OBS_DIM;
+export const UNIFIED_MAX_FLIGHT_ACT_DIM = UNIFIED_V12_FLIGHT_ACT_DIM;
+export const UNIFIED_MAX_SHOP_FEAT_DIM = UNIFIED_V12_SHOP_FEAT_DIM;
+
 export const UNIFIED_V3_SHIP_DIM = 9;
 export const UNIFIED_V3_PROJ_CNT_OFF = UNIFIED_SHIP_DATA_OFF + UNIFIED_MAX_SHIPS * UNIFIED_V3_SHIP_DIM; // 97
 export const UNIFIED_V3_AST_CNT_OFF = UNIFIED_V3_PROJ_CNT_OFF + 1 + UNIFIED_MAX_PROJS * UNIFIED_PROJ_DIM; // 134
@@ -124,6 +159,7 @@ export const UNIFIED_TRUNK_IN =
 export const UNIFIED_V5_TRUNK_IN = UNIFIED_TRUNK_IN - UNIFIED_CORE_DIM + UNIFIED_CORE_EMB_DIM; // 64 + 224 = 288
 
 export const UNIFIED_GRU_H = 32;
+export const UNIFIED_MAX_GRU_H = 64;
 export const UNIFIED_INTENT_DIM = 5; // 0=gather, 1=haul_dock, 2=harvest, 3=attack, 4=retreat
 export const UNIFIED_FLIGHT_ACT_DIM = 6; // [turn, thrust, brake, fire_pri, fire_sec, land_or_harvest]
 export const UNIFIED_DOCK_H = 24;
@@ -157,6 +193,9 @@ export interface UnifiedFfaWeightsJson {
     scaleRad?: number; radW?: string; radB?: number[];
     // Optional v5 continuous CoreEncoder (60 -> 64 + centeredRmsNormSiLU) so fc1 1-bit sign() sees all [0,1] core features!
     scaleCoreEnc?: number; coreEncW?: string; coreEncB?: number[];
+    // Optional v9 unblinded signed attention/radar encoders + per-channel learned threshold zBias before fc1 sign()!
+    signedEnc?: boolean;
+    zBias?: number[];
 
     // 5 Pure-BitNet 1-bit W1A1 layers (fc1, gru_ih, fc2, fc_g, fc2b)
     w1Bin: string; w1Alpha: number[]; b1: number[];
@@ -198,8 +237,14 @@ export interface UnifiedFfaRuntime {
     readonly arch: 'unified_ffa_w1a1_v1';
     readonly trained: boolean;
     readonly obsDim: number;
+    readonly coreDim: number;
+    readonly flightActDim: number;
+    readonly shopDim: number;
+    readonly maxPlanets: number;
+    readonly planetDim: number;
     readonly trunkIn: number;
     readonly isV4: boolean;
+    readonly isV12: boolean;
     readonly resH: number;
     readonly gruDim: number;
     readonly dockH: number;
@@ -222,6 +267,8 @@ export interface UnifiedFfaRuntime {
     readonly pla?: Float32Array; readonly plab: number;
     readonly radW?: Float32Array; readonly radB?: Float32Array;
     readonly coreEncW?: Float32Array; readonly coreEncB?: Float32Array;
+    readonly signedEnc: boolean;
+    readonly zBias?: Float32Array;
 
     readonly w1Bin: Int32Array; readonly w1Alpha: Float32Array; readonly b1: Float32Array;
     readonly wGiBin: Int32Array; readonly wGiAlpha: Float32Array; readonly bGi: Float32Array;
@@ -351,11 +398,21 @@ export function loadUnifiedFfaWeights(
     if (!json || !json.trained || json.arch !== 'unified_ffa_w1a1_v1') return undefined;
     const H = json.resH;
     const G = json.gruDim;
-    const isV4 = json.obsDim === UNIFIED_OBS_DIM;
+    const isV12 = json.obsDim === UNIFIED_V12_OBS_DIM;
+    const isV4 = isV12 || json.obsDim === UNIFIED_OBS_DIM;
     const isV3 = json.obsDim === UNIFIED_V3_OBS_DIM;
-    if (!(H > 0 && H <= 512) || G !== UNIFIED_GRU_H || (!isV4 && !isV3)) {
+    if (!(H > 0 && H <= 512) || !(G > 0 && G <= UNIFIED_MAX_GRU_H && G % 4 === 0) || (!isV4 && !isV3)) {
         return undefined;
     }
+    const coreDim = isV12 ? UNIFIED_V12_CORE_DIM : UNIFIED_CORE_DIM;
+    const flightActDim = json.flightActDim === UNIFIED_V12_FLIGHT_ACT_DIM
+        ? UNIFIED_V12_FLIGHT_ACT_DIM
+        : UNIFIED_FLIGHT_ACT_DIM;
+    const shopDim = json.shopDim === UNIFIED_V12_SHOP_FEAT_DIM
+        ? UNIFIED_V12_SHOP_FEAT_DIM
+        : SHOPPER_FEAT_DIM;
+    const maxPlanets = isV12 ? UNIFIED_V12_MAX_PLANETS : UNIFIED_MAX_PLANETS;
+    const planetDim = isV12 ? UNIFIED_V12_PLANET_DIM : UNIFIED_PLANET_DIM;
     const hasCoreEnc = Boolean(isV4 && json.coreEncW && json.coreEncB && json.scaleCoreEnc !== undefined);
     const trunkIn = hasCoreEnc ? UNIFIED_V5_TRUNK_IN : (isV4 ? UNIFIED_TRUNK_IN : UNIFIED_V3_TRUNK_IN);
     const b1 = new Float32Array(json.b1);
@@ -393,8 +450,14 @@ export function loadUnifiedFfaWeights(
         arch: 'unified_ffa_w1a1_v1',
         trained: true,
         obsDim: json.obsDim,
+        coreDim,
+        flightActDim,
+        shopDim,
+        maxPlanets,
+        planetDim,
         trunkIn,
         isV4,
+        isV12,
         resH: H,
         gruDim: G,
         dockH: json.dockH || UNIFIED_DOCK_H,
@@ -422,6 +485,8 @@ export function loadUnifiedFfaWeights(
         radB: isV4 && json.radB ? new Float32Array(json.radB) : undefined,
         coreEncW: hasCoreEnc ? decodeQuant(json.coreEncW!, json.scaleCoreEnc!, eb) : undefined,
         coreEncB: hasCoreEnc ? new Float32Array(json.coreEncB!) : undefined,
+        signedEnc: Boolean(json.signedEnc),
+        zBias: json.zBias && json.zBias.length === trunkIn ? new Float32Array(json.zBias) : undefined,
 
         w1Bin, w1Alpha, b1,
         wGiBin, wGiAlpha, bGi,
@@ -456,26 +521,26 @@ export function loadUnifiedFfaWeights(
 
 // ── Zero-Allocation Inference Scratch Buffers ───────────────────────────────
 
-export const SCRATCH_UNIFIED_OBS = new Float32Array(UNIFIED_OBS_DIM);
+export const SCRATCH_UNIFIED_OBS = new Float32Array(UNIFIED_MAX_OBS_DIM);
 const SCRATCH_U_TRUNK_IN = new Float32Array(Math.max(UNIFIED_TRUNK_IN, UNIFIED_V5_TRUNK_IN));
 const SCRATCH_U_ENC1 = new Float32Array(UNIFIED_ATTN_H);
-const SCRATCH_U_EMB = new Float32Array(8 * UNIFIED_ATTN_H);
-const SCRATCH_U_LOGIT0 = new Float32Array(8);
-const SCRATCH_U_LOGIT1 = new Float32Array(8);
+const SCRATCH_U_EMB = new Float32Array(12 * UNIFIED_ATTN_H);
+const SCRATCH_U_LOGIT0 = new Float32Array(12);
+const SCRATCH_U_LOGIT1 = new Float32Array(12);
 const SCRATCH_U_H1 = new Float32Array(512);
 const SCRATCH_U_H2 = new Float32Array(512);
 const SCRATCH_U_TMP = new Float32Array(512);
 const SCRATCH_U_PACK = new Int32Array(16);
 const SCRATCH_U_PACK_G = new Int32Array(4);
-const SCRATCH_U_GRU_I = new Float32Array(3 * UNIFIED_GRU_H);
-const SCRATCH_U_GRU_H = new Float32Array(3 * UNIFIED_GRU_H);
-const SCRATCH_U_GRU_ZERO = new Float32Array(UNIFIED_GRU_H);
-const SCRATCH_U_DOCK_IN = new Float32Array(UNIFIED_GRU_H + DOCK_WAIT_OBS_DIM);
+const SCRATCH_U_GRU_I = new Float32Array(3 * UNIFIED_MAX_GRU_H);
+const SCRATCH_U_GRU_H = new Float32Array(3 * UNIFIED_MAX_GRU_H);
+const SCRATCH_U_GRU_ZERO = new Float32Array(UNIFIED_MAX_GRU_H);
+const SCRATCH_U_DOCK_IN = new Float32Array(UNIFIED_MAX_GRU_H + DOCK_WAIT_OBS_DIM);
 const SCRATCH_U_DOCK_H = new Float32Array(64);
-const SCRATCH_U_SHOP_IN = new Float32Array(UNIFIED_GRU_H + SHOPPER_FEAT_DIM);
+const SCRATCH_U_SHOP_IN = new Float32Array(UNIFIED_MAX_GRU_H + UNIFIED_MAX_SHOP_FEAT_DIM);
 const SCRATCH_U_SHOP_H = new Float32Array(64);
-const SCRATCH_U_SHOP_FEAT = new Float32Array(SHOPPER_FEAT_DIM);
-export const SCRATCH_U_RAW_LOGITS = new Float32Array(UNIFIED_FLIGHT_ACT_DIM);
+const SCRATCH_U_SHOP_FEAT = new Float32Array(UNIFIED_MAX_SHOP_FEAT_DIM);
+export const SCRATCH_U_RAW_LOGITS = new Float32Array(UNIFIED_MAX_FLIGHT_ACT_DIM);
 export const SCRATCH_U_INTENT_LOGITS = new Float32Array(UNIFIED_INTENT_DIM);
 export let scratchSelectedShipIdx = -1;
 const SCRATCH_U_RAD_CONV = new Float32Array(UNIFIED_RADAR_SECTORS * UNIFIED_RADAR_OUT_CH);
@@ -517,9 +582,9 @@ export function getOrCreateUnifiedBotCache(botId: string): UnifiedBotCache {
             lastEvalMs: -Infinity,
             lastIntentMs: -Infinity,
             intent: 0,
-            gruHidden: new Float32Array(UNIFIED_GRU_H),
-            actions: new Float32Array(UNIFIED_FLIGHT_ACT_DIM),
-            lastObs: new Float32Array(UNIFIED_OBS_DIM),
+            gruHidden: new Float32Array(UNIFIED_MAX_GRU_H),
+            actions: new Float32Array(UNIFIED_MAX_FLIGHT_ACT_DIM),
+            lastObs: new Float32Array(UNIFIED_MAX_OBS_DIM),
             hasObs: false,
         };
         unifiedCaches.set(botId, c);
@@ -556,6 +621,7 @@ function encodeAttentionSet1(
     wa: Float32Array, ba: number,
     outDst: Float32Array,
     outOff: number,
+    signedOut = false,
 ): void {
     const cnt = Math.min(maxItems, Math.max(0, Math.round(obs[cntOff]!)));
     const D = UNIFIED_ATTN_H;
@@ -578,7 +644,7 @@ function encodeAttentionSet1(
             let s = b2[i]!;
             const row = i * D;
             for (let j = 0; j < D; j++) s += w2[row + j]! * SCRATCH_U_ENC1[j]!;
-            const v = fastSiLU(s);
+            const v = signedOut ? s : fastSiLU(s);
             SCRATCH_U_EMB[eBase + i] = v;
             if (n === 0 || v > outDst[outOff + i]!) outDst[outOff + i] = v;
             aScore += wa[i]! * v;
@@ -615,6 +681,7 @@ function encodeAttentionSet2(
     wa: Float32Array, ba: Float32Array,
     outDst: Float32Array,
     outOff: number,
+    signedOut = false,
 ): void {
     const cnt = Math.min(maxItems, Math.max(0, Math.round(obs[cntOff]!)));
     const D = UNIFIED_ATTN_H;
@@ -637,7 +704,7 @@ function encodeAttentionSet2(
             let s = b2[i]!;
             const row = i * D;
             for (let j = 0; j < D; j++) s += w2[row + j]! * SCRATCH_U_ENC1[j]!;
-            const v = fastSiLU(s);
+            const v = signedOut ? s : fastSiLU(s);
             SCRATCH_U_EMB[eBase + i] = v;
             if (n === 0 || v > outDst[outOff + i]!) outDst[outOff + i] = v;
             s0 += wa[i]! * v;
@@ -712,16 +779,29 @@ export function evalUnifiedFlightPolicy(
     if (!weights || !weights.trained) return -1;
     const H = weights.resH;
     const G = weights.gruDim;
+    const coreDim = weights.coreDim;
+    const actDim = weights.flightActDim;
+    const shipCntOff = weights.isV12 ? UNIFIED_V12_SHIP_CNT_OFF : UNIFIED_SHIP_CNT_OFF;
+    const shipDataOff = shipCntOff + 1;
+    const projCntOff = weights.isV12 ? UNIFIED_V12_PROJ_CNT_OFF : UNIFIED_PROJ_CNT_OFF;
+    const projDataOff = projCntOff + 1;
+    const astCntOff = weights.isV12 ? UNIFIED_V12_AST_CNT_OFF : UNIFIED_AST_CNT_OFF;
+    const astDataOff = astCntOff + 1;
+    const oreCntOff = weights.isV12 ? UNIFIED_V12_ORE_CNT_OFF : UNIFIED_ORE_CNT_OFF;
+    const oreDataOff = oreCntOff + 1;
+    const planetCntOff = weights.isV12 ? UNIFIED_V12_PLANET_CNT_OFF : UNIFIED_PLANET_CNT_OFF;
+    const planetDataOff = planetCntOff + 1;
+    const radarOff = weights.isV12 ? UNIFIED_V12_RADAR_OFF : UNIFIED_RADAR_OFF;
 
-    // 0) Core (+ optional v5 CoreEncoder) + Attention Sets (+ optional Planet Set & Polar Radar in v4/v5) -> SCRATCH_U_TRUNK_IN
+    // 0) Core (+ optional v5 CoreEncoder) + Attention Sets (+ optional Planet Set & Polar Radar in v4/v5/v12) -> SCRATCH_U_TRUNK_IN
     let off: number;
     if (weights.coreEncW && weights.coreEncB) {
         const cw = weights.coreEncW;
         const cb = weights.coreEncB;
         for (let i = 0; i < UNIFIED_CORE_EMB_DIM; i++) {
             let s = cb[i]!;
-            const row = i * UNIFIED_CORE_DIM;
-            for (let j = 0; j < UNIFIED_CORE_DIM; j += 4) {
+            const row = i * coreDim;
+            for (let j = 0; j < coreDim; j += 4) {
                 s += cw[row + j]! * obs[j]!
                     + cw[row + j + 1]! * obs[j + 1]!
                     + cw[row + j + 2]! * obs[j + 2]!
@@ -732,20 +812,21 @@ export function evalUnifiedFlightPolicy(
         centeredRmsNormSiLUInPlace(SCRATCH_U_TRUNK_IN, UNIFIED_CORE_EMB_DIM);
         off = UNIFIED_CORE_EMB_DIM;
     } else {
-        for (let i = 0; i < UNIFIED_CORE_DIM; i++) SCRATCH_U_TRUNK_IN[i] = obs[i]!;
-        off = UNIFIED_CORE_DIM;
+        for (let i = 0; i < coreDim; i++) SCRATCH_U_TRUNK_IN[i] = obs[i]!;
+        off = coreDim;
     }
     if (weights.isV4 && weights.pl1 && weights.plb1 && weights.pl2 && weights.plb2 && weights.pla && weights.radW && weights.radB) {
+        const sEnc = weights.signedEnc;
         encodeAttentionSet2(
-            obs, UNIFIED_SHIP_CNT_OFF, UNIFIED_SHIP_DATA_OFF, UNIFIED_MAX_SHIPS, UNIFIED_SHIP_DIM,
+            obs, shipCntOff, shipDataOff, UNIFIED_MAX_SHIPS, UNIFIED_SHIP_DIM,
             weights.s1, weights.sb1, weights.s2, weights.sb2, weights.sa, weights.sab,
-            SCRATCH_U_TRUNK_IN, off,
+            SCRATCH_U_TRUNK_IN, off, sEnc,
         );
-        const sCnt = Math.min(UNIFIED_MAX_SHIPS, Math.max(0, Math.round(obs[UNIFIED_SHIP_CNT_OFF]!)));
+        const sCnt = Math.min(UNIFIED_MAX_SHIPS, Math.max(0, Math.round(obs[shipCntOff]!)));
         let bestTargetIdx = -1;
         let bestTargetWt = -1;
         for (let k = 0; k < sCnt; k++) {
-            const isInvuln = obs[UNIFIED_SHIP_DATA_OFF + k * UNIFIED_SHIP_DIM + 10]! > 0.5;
+            const isInvuln = obs[shipDataOff + k * UNIFIED_SHIP_DIM + 10]! > 0.5;
             const wt = SCRATCH_U_LOGIT1[k]! * (isInvuln ? 1e-4 : 1);
             if (wt > bestTargetWt) {
                 bestTargetWt = wt;
@@ -755,27 +836,27 @@ export function evalUnifiedFlightPolicy(
         scratchSelectedShipIdx = bestTargetIdx;
         off += UNIFIED_ATTN_H * (1 + UNIFIED_SHIP_HEADS);
         encodeAttentionSet2(
-            obs, UNIFIED_PROJ_CNT_OFF, UNIFIED_PROJ_DATA_OFF, UNIFIED_MAX_PROJS, UNIFIED_PROJ_DIM,
+            obs, projCntOff, projDataOff, UNIFIED_MAX_PROJS, UNIFIED_PROJ_DIM,
             weights.p1, weights.pb1, weights.p2, weights.pb2, weights.pa, weights.pab,
-            SCRATCH_U_TRUNK_IN, off,
+            SCRATCH_U_TRUNK_IN, off, sEnc,
         );
         off += UNIFIED_ATTN_H * (1 + UNIFIED_PROJ_HEADS);
         encodeAttentionSet1(
-            obs, UNIFIED_AST_CNT_OFF, UNIFIED_AST_DATA_OFF, UNIFIED_MAX_ASTS, UNIFIED_AST_DIM,
+            obs, astCntOff, astDataOff, UNIFIED_MAX_ASTS, UNIFIED_AST_DIM,
             weights.a1, weights.ab1, weights.a2, weights.ab2, weights.aa, weights.aab,
-            SCRATCH_U_TRUNK_IN, off,
+            SCRATCH_U_TRUNK_IN, off, sEnc,
         );
         off += UNIFIED_ATTN_H * 2;
         encodeAttentionSet1(
-            obs, UNIFIED_ORE_CNT_OFF, UNIFIED_ORE_DATA_OFF, UNIFIED_MAX_ORES, UNIFIED_ORE_DIM,
+            obs, oreCntOff, oreDataOff, UNIFIED_MAX_ORES, UNIFIED_ORE_DIM,
             weights.o1, weights.ob1, weights.o2, weights.ob2, weights.oa, weights.oab,
-            SCRATCH_U_TRUNK_IN, off,
+            SCRATCH_U_TRUNK_IN, off, sEnc,
         );
         off += UNIFIED_ATTN_H * 2;
         encodeAttentionSet1(
-            obs, UNIFIED_PLANET_CNT_OFF, UNIFIED_PLANET_DATA_OFF, UNIFIED_MAX_PLANETS, UNIFIED_PLANET_DIM,
+            obs, planetCntOff, planetDataOff, weights.maxPlanets, weights.planetDim,
             weights.pl1, weights.plb1, weights.pl2, weights.plb2, weights.pla, weights.plab,
-            SCRATCH_U_TRUNK_IN, off,
+            SCRATCH_U_TRUNK_IN, off, sEnc,
         );
         off += UNIFIED_ATTN_H * 2;
         const radW = weights.radW, radB = weights.radB;
@@ -783,9 +864,9 @@ export function evalUnifiedFlightPolicy(
         for (let s = 0; s < S; s++) {
             const sPrev = (s + S - 1) & 15;
             const sNext = (s + 1) & 15;
-            const oPrev = UNIFIED_RADAR_OFF + sPrev * C;
-            const oCur = UNIFIED_RADAR_OFF + s * C;
-            const oNext = UNIFIED_RADAR_OFF + sNext * C;
+            const oPrev = radarOff + sPrev * C;
+            const oCur = radarOff + s * C;
+            const oNext = radarOff + sNext * C;
             const dstS = s * OC;
             for (let oc = 0; oc < OC; oc++) {
                 let sum = radB[oc]!;
@@ -796,7 +877,7 @@ export function evalUnifiedFlightPolicy(
                         + radW[icOff + 1]! * obs[oCur + ic]!
                         + radW[icOff + 2]! * obs[oNext + ic]!;
                 }
-                SCRATCH_U_RAD_CONV[dstS + oc] = fastSiLU(sum);
+                SCRATCH_U_RAD_CONV[dstS + oc] = sEnc ? sum : fastSiLU(sum);
             }
         }
         for (let q = 0; q < 4; q++) {
@@ -837,6 +918,15 @@ export function evalUnifiedFlightPolicy(
             weights.o1, weights.ob1, weights.o2, weights.ob2, weights.oa, weights.oab,
             SCRATCH_U_TRUNK_IN, off,
         );
+    }
+
+    // 0b) Optional v9 per-channel learned threshold zBias before fc1's 1-bit sign()
+    if (weights.zBias) {
+        const zb = weights.zBias;
+        const ti = weights.trunkIn;
+        for (let i = 0; i < ti; i++) {
+            SCRATCH_U_TRUNK_IN[i] = SCRATCH_U_TRUNK_IN[i]! + zb[i]!;
+        }
     }
 
     const arena = weights.simdArena;
@@ -947,8 +1037,8 @@ export function evalUnifiedFlightPolicy(
             }
             if (weights.wIntCore) {
                 const wIC = weights.wIntCore;
-                const oC = m * UNIFIED_CORE_DIM;
-                for (let j = 0; j < UNIFIED_CORE_DIM; j += 4) {
+                const oC = m * coreDim;
+                for (let j = 0; j < coreDim; j += 4) {
                     s += wIC[oC + j]! * obs[j]!
                         + wIC[oC + j + 1]! * obs[j + 1]!
                         + wIC[oC + j + 2]! * obs[j + 2]!
@@ -968,13 +1058,13 @@ export function evalUnifiedFlightPolicy(
             SCRATCH_U_TMP[j] = SCRATCH_U_H2[j]! * (0.5 + fastSigmoid(wGate[gOff + j]!)) + wSh[gOff + j]!;
         }
         hForFlight = SCRATCH_U_TMP;
-        skipBase = activeIntent * UNIFIED_FLIGHT_ACT_DIM * UNIFIED_CORE_DIM;
-        if (weights.wIntFlightBias) intBiasOff = activeIntent * UNIFIED_FLIGHT_ACT_DIM;
+        skipBase = activeIntent * actDim * coreDim;
+        if (weights.wIntFlightBias) intBiasOff = activeIntent * actDim;
     }
 
-    // 6) Head 1: Flight Head + Direct Continuous GRU Skip + Direct Core(45) Skip
+    // 6) Head 1: Flight Head + Direct Continuous GRU Skip + Direct Core Skip
     const wF = weights.wFlight, bF = weights.bFlight, wGO = weights.wGOut, wSk = weights.wSkip;
-    for (let i = 0; i < UNIFIED_FLIGHT_ACT_DIM; i++) {
+    for (let i = 0; i < actDim; i++) {
         let s = bF[i]! + (intBiasOff >= 0 ? weights.wIntFlightBias![intBiasOff + i]! : 0);
         const offH = i * H;
         for (let j = 0; j < H; j += 4) {
@@ -990,17 +1080,21 @@ export function evalUnifiedFlightPolicy(
                 + wGO[offG + j + 2]! * hOut[j + 2]!
                 + wGO[offG + j + 3]! * hOut[j + 3]!;
         }
-        const offX = skipBase + i * UNIFIED_CORE_DIM;
+        const offX = skipBase + i * coreDim;
         let j = 0;
-        for (; j <= UNIFIED_CORE_DIM - 4; j += 4) {
+        for (; j <= coreDim - 4; j += 4) {
             s += wSk[offX + j]! * obs[j]!
                 + wSk[offX + j + 1]! * obs[j + 1]!
                 + wSk[offX + j + 2]! * obs[j + 2]!
                 + wSk[offX + j + 3]! * obs[j + 3]!;
         }
-        for (; j < UNIFIED_CORE_DIM; j++) s += wSk[offX + j]! * obs[j]!;
+        for (; j < coreDim; j++) s += wSk[offX + j]! * obs[j]!;
         SCRATCH_U_RAW_LOGITS[i] = s;
         outActions[i] = i === 0 ? Math.tanh(s) : fastSigmoid(s);
+    }
+    for (let i = actDim; i < outActions.length; i++) {
+        outActions[i] = 0;
+        if (i < SCRATCH_U_RAW_LOGITS.length) SCRATCH_U_RAW_LOGITS[i] = 0;
     }
     return activeIntent;
 }
@@ -1041,9 +1135,10 @@ export function scoreUnifiedShopCandidate(
 ): number {
     if (!weights || !weights.trained) return 0;
     const G = weights.gruDim;
-    const inDim = G + SHOPPER_FEAT_DIM;
+    const shopDim = weights.shopDim;
+    const inDim = G + shopDim;
     for (let i = 0; i < G; i++) SCRATCH_U_SHOP_IN[i] = gruHidden[i]!;
-    for (let i = 0; i < SHOPPER_FEAT_DIM; i++) SCRATCH_U_SHOP_IN[G + i] = candFeat[i]!;
+    for (let i = 0; i < shopDim; i++) SCRATCH_U_SHOP_IN[G + i] = i < candFeat.length ? candFeat[i]! : 0;
 
     const H = weights.shopH;
     const w1 = weights.wSh1, b1 = weights.bSh1, w2 = weights.wSh2;
@@ -1099,42 +1194,106 @@ export function getUnifiedBrainHook(): UnifiedShopDecisionHook | undefined {
     return unifiedBrainHook;
 }
 
+export interface UnifiedShopShipCandidate {
+    readonly ship: ShipData;
+    readonly netCost: number;
+    readonly tier: number;
+    readonly hasBay?: boolean;
+}
+
+function fillExtraShipShopFeatures(
+    cand: UnifiedShopShipCandidate,
+    out: Float32Array,
+): void {
+    if (out.length < UNIFIED_V12_SHOP_FEAT_DIM) return;
+    const id = cand.ship.id;
+    const isVellos = id === 'nova:173' || id === 'nova:174' || id === 'nova:175';
+    out[18] = 0;
+    out[19] = isVellos ? -1 : 0;
+    out[20] = cand.hasBay ? 1 : 0;
+    out[21] = clamp(cand.tier / 8, 0, 1);
+}
+
+function fillExtraOutfitShopFeatures(
+    outfit: OutfitData,
+    curFreeMass: number,
+    gameData: GameDataInterface,
+    out: Float32Array,
+): void {
+    if (out.length < UNIFIED_V12_SHOP_FEAT_DIM) return;
+    const isEscapePod = Boolean(outfit.isEscapePod) || outfit.id === 'nova:188';
+    const isVellosLic = outfit.id.startsWith('conquest:vellos_');
+    let isBayOrTurret = false;
+    if (outfit.weapons) {
+        for (const wid of Object.keys(outfit.weapons)) {
+            const wd = gameData.data.Weapon.getCached?.(wid);
+            if (!wd) continue;
+            if (wd.type === 'BayWeaponData' || ('guidance' in wd && wd.guidance === 'turret')) {
+                isBayOrTurret = true;
+                break;
+            }
+        }
+    }
+    const massUsed = Math.max(0, -(outfit.physics?.freeMass ?? 0));
+    out[18] = isEscapePod ? 1 : 0;
+    out[19] = outfit.cloak ? 1 : (isVellosLic ? -1 : 0);
+    out[20] = isBayOrTurret ? 1 : 0;
+    out[21] = clamp(massUsed / Math.max(10, curFreeMass), 0, 1.5);
+}
+
 export function chooseUnifiedDockPurchase(params: {
     ctx: ShopCandidateContext;
     canUpgradeHull: boolean;
     nextShip: ShipData | undefined;
+    candidateShips?: ReadonlyArray<UnifiedShopShipCandidate>;
+    curFreeMass?: number;
     availableOutfits: ReadonlyArray<{ outfit: OutfitData; ownedCount: number }>;
     gameData: GameDataInterface;
     gruHidden: Float32Array;
     weights?: UnifiedFfaRuntime;
     botId?: string;
-}): { kind: 'save' } | { kind: 'hull' } | { kind: 'outfit'; outfit: OutfitData } {
+}): { kind: 'save' } | { kind: 'hull'; ship?: ShipData; netCost?: number } | { kind: 'outfit'; outfit: OutfitData } {
     const {
         ctx,
         canUpgradeHull,
         nextShip,
+        candidateShips,
+        curFreeMass = 30,
         availableOutfits,
         gameData,
         gruHidden,
         weights = activeUnifiedWeights,
         botId,
     } = params;
+    const featDim = weights?.shopDim ?? SHOPPER_FEAT_DIM;
+
+    const shipCands: UnifiedShopShipCandidate[] = candidateShips
+        ? [...candidateShips]
+        : (canUpgradeHull && nextShip && ctx.credits >= ctx.nextHullCost
+            ? [{ ship: nextShip, netCost: ctx.nextHullCost, tier: ctx.tier + 1 }]
+            : []);
 
     if (unifiedBrainHook?.onShopDecision && botId) {
-        const candidates: Array<{ kind: 'save' } | { kind: 'hull' } | { kind: 'outfit'; outfit: OutfitData }> = [];
+        const candidates: Array<{ kind: 'save' } | { kind: 'hull'; ship?: ShipData; netCost?: number } | { kind: 'outfit'; outfit: OutfitData }> = [];
         const feats: Float32Array[] = [];
         const logits: number[] = [];
 
-        const fSave = new Float32Array(SHOPPER_FEAT_DIM);
+        const fSave = new Float32Array(featDim);
         fillSaveCreditsFeatures(ctx, fSave);
         candidates.push({ kind: 'save' });
         feats.push(fSave);
         logits.push(scoreUnifiedShopCandidate(fSave, gruHidden, weights));
 
-        if (canUpgradeHull && ctx.credits >= ctx.nextHullCost) {
-            const fHull = new Float32Array(SHOPPER_FEAT_DIM);
-            fillHullUpgradeFeatures(ctx, nextShip, gameData, fHull);
-            candidates.push({ kind: 'hull' });
+        for (let i = 0; i < shipCands.length; i++) {
+            const sc = shipCands[i]!;
+            if (ctx.credits < sc.netCost) continue;
+            const fHull = new Float32Array(featDim);
+            const shipCtx: ShopCandidateContext = sc.netCost === ctx.nextHullCost
+                ? ctx
+                : { ...ctx, nextHullCost: Math.max(1_000, sc.netCost) };
+            fillHullUpgradeFeatures(shipCtx, sc.ship, gameData, fHull);
+            fillExtraShipShopFeatures(sc, fHull);
+            candidates.push({ kind: 'hull', ship: sc.ship, netCost: sc.netCost });
             feats.push(fHull);
             logits.push(scoreUnifiedShopCandidate(fHull, gruHidden, weights));
         }
@@ -1144,8 +1303,9 @@ export function chooseUnifiedDockPurchase(params: {
             const price = Math.max(1_000, entry.outfit.price || 25_000);
             const maxAllowed = Math.max(1, entry.outfit.max || 1);
             if (entry.ownedCount >= maxAllowed || ctx.credits < price) continue;
-            const fOut = new Float32Array(SHOPPER_FEAT_DIM);
+            const fOut = new Float32Array(featDim);
             fillOutfitPurchaseFeatures(ctx, entry.outfit, entry.ownedCount, gameData, fOut);
+            fillExtraOutfitShopFeatures(entry.outfit, curFreeMass, gameData, fOut);
             candidates.push({ kind: 'outfit', outfit: entry.outfit });
             feats.push(fOut);
             logits.push(scoreUnifiedShopCandidate(fOut, gruHidden, weights));
@@ -1155,17 +1315,24 @@ export function chooseUnifiedDockPurchase(params: {
         return candidates[Math.max(0, Math.min(candidates.length - 1, picked))] ?? { kind: 'save' };
     }
 
-    let bestKind: 'save' | 'hull' | 'outfit' = 'save';
-    let bestOutfit: OutfitData | undefined;
+    let bestChoice: { kind: 'save' } | { kind: 'hull'; ship?: ShipData; netCost?: number } | { kind: 'outfit'; outfit: OutfitData } = { kind: 'save' };
+    SCRATCH_U_SHOP_FEAT.fill(0);
     fillSaveCreditsFeatures(ctx, SCRATCH_U_SHOP_FEAT);
     let bestScore = scoreUnifiedShopCandidate(SCRATCH_U_SHOP_FEAT, gruHidden, weights);
 
-    if (canUpgradeHull && ctx.credits >= ctx.nextHullCost) {
-        fillHullUpgradeFeatures(ctx, nextShip, gameData, SCRATCH_U_SHOP_FEAT);
+    for (let i = 0; i < shipCands.length; i++) {
+        const sc = shipCands[i]!;
+        if (ctx.credits < sc.netCost) continue;
+        SCRATCH_U_SHOP_FEAT.fill(0);
+        const shipCtx: ShopCandidateContext = sc.netCost === ctx.nextHullCost
+            ? ctx
+            : { ...ctx, nextHullCost: Math.max(1_000, sc.netCost) };
+        fillHullUpgradeFeatures(shipCtx, sc.ship, gameData, SCRATCH_U_SHOP_FEAT);
+        fillExtraShipShopFeatures(sc, SCRATCH_U_SHOP_FEAT);
         const s = scoreUnifiedShopCandidate(SCRATCH_U_SHOP_FEAT, gruHidden, weights);
         if (s > bestScore) {
             bestScore = s;
-            bestKind = 'hull';
+            bestChoice = { kind: 'hull', ship: sc.ship, netCost: sc.netCost };
         }
     }
 
@@ -1174,18 +1341,17 @@ export function chooseUnifiedDockPurchase(params: {
         const price = Math.max(1_000, entry.outfit.price || 25_000);
         const maxAllowed = Math.max(1, entry.outfit.max || 1);
         if (entry.ownedCount >= maxAllowed || ctx.credits < price) continue;
+        SCRATCH_U_SHOP_FEAT.fill(0);
         fillOutfitPurchaseFeatures(ctx, entry.outfit, entry.ownedCount, gameData, SCRATCH_U_SHOP_FEAT);
+        fillExtraOutfitShopFeatures(entry.outfit, curFreeMass, gameData, SCRATCH_U_SHOP_FEAT);
         const s = scoreUnifiedShopCandidate(SCRATCH_U_SHOP_FEAT, gruHidden, weights);
         if (s > bestScore) {
             bestScore = s;
-            bestKind = 'outfit';
-            bestOutfit = entry.outfit;
+            bestChoice = { kind: 'outfit', outfit: entry.outfit };
         }
     }
 
-    if (bestKind === 'hull') return { kind: 'hull' };
-    if (bestKind === 'outfit' && bestOutfit) return { kind: 'outfit', outfit: bestOutfit };
-    return { kind: 'save' };
+    return bestChoice;
 }
 
 // ── Unified Observation Builder (Zero-GC Insertion Sort over Real ECS State) ─
@@ -1205,8 +1371,8 @@ const SCRATCH_U_OR_KEY = new Float64Array(UNIFIED_MAX_ORES);
 const SCRATCH_U_OR_IDX = new Int32Array(UNIFIED_MAX_ORES);
 const SCRATCH_U_OR_VAL = new Float32Array(UNIFIED_MAX_ORES);
 const SCRATCH_U_OR_DIST = new Float32Array(UNIFIED_MAX_ORES);
-const SCRATCH_U_PL_KEY = new Float64Array(UNIFIED_MAX_PLANETS);
-const SCRATCH_U_PL_IDX = new Int32Array(UNIFIED_MAX_PLANETS);
+const SCRATCH_U_PL_KEY = new Float64Array(UNIFIED_V12_MAX_PLANETS);
+const SCRATCH_U_PL_IDX = new Int32Array(UNIFIED_V12_MAX_PLANETS);
 const SCRATCH_U_SHIP_UUIDS: string[] = ['', '', '', ''];
 
 function egoAngleToRadarSector(egoX: number, egoY: number): number {
@@ -1293,6 +1459,8 @@ export interface UnifiedObsPackParams {
     readonly dyingHazards?: readonly UnifiedDyingHazardSummary[];
     readonly currentTargetUuid?: string;
     readonly obsDim?: number;
+    readonly veinReserves?: PlanetaryVeinReserveState;
+    readonly selfShipData?: ShipData;
     readonly entities: EntityMap;
     readonly gameData: GameDataInterface;
     readonly out?: Float32Array;
@@ -1307,12 +1475,38 @@ export function hullCumulativeCostForTier(tier: number): number {
 export function computeBotTotalNetWorth(
     botState: ConquestBotState,
     estimatedCargoCredits: number,
+    selfShipData?: ShipData,
+    gameData?: GameDataInterface,
 ): number {
-    const outfitCount = Object.values(botState.ownedOutfits ?? {}).reduce((a, c) => a + c, 0);
+    let outfitVal = 0;
+    if (botState.ownedOutfits) {
+        for (const [id, cnt] of Object.entries(botState.ownedOutfits)) {
+            if (cnt <= 0) continue;
+            const p = gameData?.data.Outfit.getCached?.(id)?.price;
+            outfitVal += cnt * (p && p > 0 ? p : 28_000);
+        }
+    }
+    const hullVal = selfShipData && selfShipData.cost > 0
+        ? selfShipData.cost
+        : hullCumulativeCostForTier(botState.tier);
     return botState.gatheredCredits
         + estimatedCargoCredits
-        + hullCumulativeCostForTier(botState.tier)
-        + outfitCount * 28_000;
+        + hullVal
+        + outfitVal;
+}
+
+function hubFactionCodeForPlanet(planetId: string): number {
+    const hub = getMegaHubSpec(planetId);
+    if (!hub) return 0;
+    switch (hub.faction) {
+        case 'federation': return 0.2;
+        case 'auroran': return 0.4;
+        case 'polaris': return 0.6;
+        case 'pirate': return 0.8;
+        case 'rebel': return 1.0;
+        case 'frontier_outpost': return hub.hasShipyard ? -0.3 : -0.6;
+        default: return 0;
+    }
 }
 
 export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
@@ -1326,15 +1520,22 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     shipCount: number;
 } {
     const out = p.out ?? SCRATCH_UNIFIED_OBS;
-    const isV4 = (p.obsDim ?? UNIFIED_OBS_DIM) === UNIFIED_OBS_DIM;
+    const obsDim = p.obsDim ?? UNIFIED_OBS_DIM;
+    const isV12 = obsDim === UNIFIED_V12_OBS_DIM;
+    const isV4 = isV12 || obsDim === UNIFIED_OBS_DIM;
     const shipDim = isV4 ? UNIFIED_SHIP_DIM : UNIFIED_V3_SHIP_DIM;
-    const projCntOff = isV4 ? UNIFIED_PROJ_CNT_OFF : UNIFIED_V3_PROJ_CNT_OFF;
+    const shipCntOff = isV12 ? UNIFIED_V12_SHIP_CNT_OFF : UNIFIED_SHIP_CNT_OFF;
+    const shipDataOff = shipCntOff + 1;
+    const projCntOff = isV12 ? UNIFIED_V12_PROJ_CNT_OFF : (isV4 ? UNIFIED_PROJ_CNT_OFF : UNIFIED_V3_PROJ_CNT_OFF);
     const projDataOff = projCntOff + 1;
-    const astCntOff = isV4 ? UNIFIED_AST_CNT_OFF : UNIFIED_V3_AST_CNT_OFF;
+    const astCntOff = isV12 ? UNIFIED_V12_AST_CNT_OFF : (isV4 ? UNIFIED_AST_CNT_OFF : UNIFIED_V3_AST_CNT_OFF);
     const astDataOff = astCntOff + 1;
-    const oreCntOff = isV4 ? UNIFIED_ORE_CNT_OFF : UNIFIED_V3_ORE_CNT_OFF;
+    const oreCntOff = isV12 ? UNIFIED_V12_ORE_CNT_OFF : (isV4 ? UNIFIED_ORE_CNT_OFF : UNIFIED_V3_ORE_CNT_OFF);
     const oreDataOff = oreCntOff + 1;
-    out.fill(0);
+    const planetCntOff = isV12 ? UNIFIED_V12_PLANET_CNT_OFF : UNIFIED_PLANET_CNT_OFF;
+    const planetDataOff = planetCntOff + 1;
+    const radarOff = isV12 ? UNIFIED_V12_RADAR_OFF : UNIFIED_RADAR_OFF;
+    out.fill(0, 0, Math.min(out.length, obsDim));
 
     const posX = p.movement.position.x;
     const posY = p.movement.position.y;
@@ -1353,12 +1554,17 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     const caps = extractShipWeaponCapabilities(p.weapons, p.gameData, SCRATCH_WEAPON_CAPS, p.outfits);
     let primaryReady = 0;
     let secondaryReady = 0;
+    let hasFighterBay = 0;
     const weaponsLocal = p.botEntity.components.get(WeaponsComponent);
     if (p.weapons) {
         for (const [wId, wState] of p.weapons) {
             if (wState.count <= 0) continue;
             const wData = p.gameData.data.Weapon.getCached(wId);
-            if (!wData || wData.type === 'BayWeaponData') continue;
+            if (!wData) continue;
+            if (wData.type === 'BayWeaponData') {
+                hasFighterBay = 1;
+                continue;
+            }
             const owed = weaponsLocal?.get(wId)?.shotsOwed ?? 1;
             if (owed < 0.99) continue;
             const tier = classifyWeaponOrdnanceTier(wData);
@@ -1371,10 +1577,13 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     }
     const recentDps = computeRecentIncomingDps(p.brain, p.nowMs);
     const maxHp = Math.max(50, p.selfProfile.maxHp);
-    const totalWorth = computeBotTotalNetWorth(p.botState, p.estimatedCargoCredits);
-    const shipWorth = hullCumulativeCostForTier(p.botState.tier)
-        + Object.values(p.botState.ownedOutfits ?? {}).reduce((a, c) => a + c, 0) * 28_000
-        + 25_000;
+    const totalWorth = computeBotTotalNetWorth(p.botState, p.estimatedCargoCredits, p.selfShipData, p.gameData);
+    const shipWorth = Math.max(
+        25_000,
+        (p.selfShipData && p.selfShipData.cost > 0
+            ? p.selfShipData.cost
+            : hullCumulativeCostForTier(p.botState.tier) + 25_000),
+    );
 
     // 1. Self, Combat, Economy & Worth (0..23)
     out[0] = clamp(egoVx / maxVel, -1.5, 1.5);
@@ -1393,7 +1602,7 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     out[13] = clamp(caps.primaryRange / 1_000, 0, 1.5);
     out[14] = clamp(caps.primaryShotSpeed / 1_000, 0, 1.5);
     out[15] = clamp(turnRate / 4, 0, 1.5);
-    out[16] = clamp(p.botState.tier / 7, 0, 1);
+    out[16] = clamp(p.botState.tier / (isV12 ? 8 : 7), 0, 1);
     out[17] = clamp(Math.log2(shipWorth / 25_000) / 6, 0, 1.5);
     out[18] = clamp(Math.log2(p.botState.gatheredCredits / 25_000 + 1) / 6, 0, 1.5);
     out[19] = p.cargoCap > 0 ? clamp(p.carriedTons / p.cargoCap, 0, 1) : 0;
@@ -1422,6 +1631,11 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     let bestSafeScore = -1e9;
     let bestHarv: ConquestSystemPlanet | undefined;
     let bestHarvDist = Infinity;
+    let bestHarvScore = -Infinity;
+    let bestHarvVeinHealth = 1.0;
+    let bestHubShipyard: ConquestSystemPlanet | undefined;
+    let bestHubShipyardDist = Infinity;
+    let nearestInhabitedDist = Infinity;
 
     const topCommodity = p.botState.carriedCargo && p.botState.carriedCargo.length > 0
         ? p.botState.carriedCargo[0]!.commodity
@@ -1435,6 +1649,7 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         const danger = p.planetDangerMap?.get(pl.id) ?? 0;
         const dangerRatio = danger / Math.max(1, p.selfProfile.combatRating);
         if (pl.canLand && pl.inhabited) {
+            if (d < nearestInhabitedDist) nearestInhabitedDist = d;
             const mult = p.marketMultiplierForPlanet ? p.marketMultiplierForPlanet(pl.id, topCommodity) : 1;
             const mktScore = mult * 2_000 - d * 0.55 - dangerRatio * 750;
             if (mktScore > bestMktScore) {
@@ -1447,12 +1662,37 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
                 bestSafeScore = safeScore;
                 bestSafe = pl;
             }
-        } else if (!pl.isStation && !pl.inhabited && d < bestHarvDist) {
-            bestHarvDist = d;
-            bestHarv = pl;
+            const hub = getMegaHubSpec(pl.id);
+            if ((!hub || (hub.isMajorHub && hub.hasShipyard)) && d < bestHubShipyardDist) {
+                bestHubShipyardDist = d;
+                bestHubShipyard = pl;
+            }
+        } else if (!pl.isStation && !pl.inhabited) {
+            const veinStatus = p.veinReserves?.getVeinStatus(pl.id, p.nowMs);
+            const vh = !veinStatus ? 1.0
+                : veinStatus.veinState === 'rich' ? 1.0
+                : veinStatus.veinState === 'strained' ? 0.4
+                : 0.0;
+            if (isV12) {
+                const yieldSpec = planetaryHarvestYieldForPlanet(pl.id, undefined, pl.name, pl.inhabited);
+                const valNorm = clamp(yieldSpec.basePrice / 6_600, 0.2, 2.0);
+                const hScore = ((0.25 + 0.75 * vh) * valNorm) / (d + 500) - dangerRatio * 0.0005;
+                if (hScore > bestHarvScore) {
+                    bestHarvScore = hScore;
+                    bestHarv = pl;
+                    bestHarvDist = d;
+                    bestHarvVeinHealth = vh;
+                }
+            } else if (d < bestHarvDist) {
+                bestHarvDist = d;
+                bestHarv = pl;
+                bestHarvVeinHealth = vh;
+            }
         }
     }
 
+    const selfProt = p.botEntity.components.get(ArenaProtectionComponent);
+    const hasPortAggro = Boolean(selfProt?.portAggroSec && selfProt.portAggroSec > 0);
     if (bestMkt) {
         const dx = wrappedDelta(posX, bestMkt.position.x);
         const dy = wrappedDelta(posY, bestMkt.position.y);
@@ -1467,7 +1707,7 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         out[30] = clamp(d / 4_000, 0, 1.5);
         out[31] = d <= landR ? 1 : 0;
         out[32] = clamp(bestMktMult - 1, -0.5, 0.8);
-        out[33] = clamp(danger, 0, 2) * 0.5;
+        out[33] = hasPortAggro ? 1.0 : clamp(danger, 0, 2) * 0.5;
         out[34] = bestMkt.isStation ? 1 : 0;
         // v3 explicit unit bearing + velocity alignment toward best market port (54..56)
         out[54] = egoDx * invD;
@@ -1487,7 +1727,7 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         out[36] = clamp(egoDy / 2_500, -1.5, 1.5);
         out[37] = clamp(d / 4_000, 0, 1.5);
         out[38] = d <= landR ? 1 : 0;
-        out[39] = clamp(danger, 0, 2) * 0.5;
+        out[39] = hasPortAggro ? 1.0 : clamp(danger, 0, 2) * 0.5;
         // v3 explicit unit bearing toward safest port (57..58)
         out[57] = egoDx * invD;
         out[58] = egoDy * invD;
@@ -1501,8 +1741,9 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     out[43] = clamp(Math.log2(totalWorth / 25_000 + 1) / 6, 0, 1.5);
     out[44] = clamp(p.ffaRankNorm, 0, 1);
 
-    // 5. Top-4 Hostile Ships (45..81)
+    // 5. Top-4 Hostile Ships (respects enemy cloaking beyond 280u!)
     let sCnt = 0;
+    let anyShipWithin950 = false;
     for (let i = 0; i < p.hostileShips.length; i++) {
         const hs = p.hostileShips[i]!;
         if (hs.uuid === p.botUuid) continue;
@@ -1510,6 +1751,11 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         const dy = wrappedDelta(posY, hs.y);
         const dSq = dx * dx + dy * dy;
         if (dSq > 2_400 * 2_400) continue;
+        if (dSq > 280 * 280) {
+            const cloak = p.entities.get(hs.uuid)?.components.get(CloakStateComponent);
+            if (cloak?.cloaked && cloak.alpha < 0.35) continue;
+        }
+        if (dSq <= 950 * 950) anyShipWithin950 = true;
         // Prioritize closer ships (slight boost for dangerous/weak targets nearby)
         const key = dSq;
         if (sCnt < UNIFIED_MAX_SHIPS || key < SCRATCH_U_SP_SCORE[UNIFIED_MAX_SHIPS - 1]!) {
@@ -1524,7 +1770,24 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
             SCRATCH_U_SP_IDX[pos] = i;
         }
     }
-    out[UNIFIED_SHIP_CNT_OFF] = sCnt;
+    out[shipCntOff] = sCnt;
+    if (isV12) {
+        // v12 Sol-Hub & Capability Core features (60..67)
+        out[60] = (nearestInhabitedDist <= ARENA_PORT_DEFENSE_RANGE && anyShipWithin950) ? 1 : 0;
+        out[61] = p.botEntity.components.get(CloakDeviceComponent)?.canCloak ? 1 : 0;
+        out[62] = p.botEntity.components.get(CloakStateComponent)?.cloaked ? 1 : 0;
+        out[63] = (p.botState.ownedOutfits?.['nova:188'] ?? 0) > 0 ? 1 : 0;
+        out[64] = hasFighterBay;
+        out[65] = bestHarvVeinHealth;
+        if (bestHubShipyard) {
+            const hdx = wrappedDelta(posX, bestHubShipyard.position.x);
+            const hdy = wrappedDelta(posY, bestHubShipyard.position.y);
+            const hd = Math.hypot(hdx, hdy);
+            const invH = hd > 1 ? 1 / hd : 0;
+            out[66] = (hdx * cosT + hdy * sinT) * invH;
+            out[67] = (hdx * sinT - hdy * cosT) * invH;
+        }
+    }
     let nearestHostileUuid: string | undefined;
     let maxNearbyThreatRating = 0;
     const shotSpeed = Math.max(450, caps.primaryShotSpeed || 850);
@@ -1540,8 +1803,8 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         const dist = Math.hypot(dx, dy);
         const isDisabled = hs.isDisabled ? 1 : 0;
         const isInvuln = (
-            (Boolean(hs.spawnProtected) && p.selfProfile.tier >= 2)
-            || (Boolean(hs.safeOrbit) && (Boolean(hs.spawnProtected) || (hs.tier ?? 0) === 0))
+            Boolean(hs.safeOrbit)
+            || (Boolean(hs.spawnProtected) && p.selfProfile.tier >= 2)
         ) ? 1 : 0;
         // Purely environmental: dot(enemyForward, unitVecFromEnemyToMe) in [-1, 1] (+1 = enemy nose pointed right at us).
         // Avoids causal-confusion latch from feeding our own previous target-lock action back into obs!
@@ -1556,7 +1819,7 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         const relRating = clamp(Math.log2(Math.max(1, p.selfProfile.combatRating) / Math.max(1, hs.combatRating)) * 0.5, -1, 1);
         const egoDx = dx * cosT + dy * sinT;
         const egoDy = dx * sinT - dy * cosT;
-        const b = UNIFIED_SHIP_DATA_OFF + k * shipDim;
+        const b = shipDataOff + k * shipDim;
         out[b] = clamp(egoDx / 1_400, -1.5, 1.5);
         out[b + 1] = clamp(egoDy / 1_400, -1.5, 1.5);
         out[b + 2] = clamp((dvx * cosT + dvy * sinT) / 500, -1.5, 1.5);
@@ -1769,26 +2032,82 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         };
     }
 
-    // 9. Full Planet Attention Set (up to 7 planets in ffa_mega, sorted by distance)
+    // 9. Planet & Faction Hub Attention Set (v12: ALL 7 Sol hubs + 3 richest extraction worlds = 10x12; v4: 7x9)
+    const maxPl = isV12 ? UNIFIED_V12_MAX_PLANETS : UNIFIED_MAX_PLANETS;
+    const plDim = isV12 ? UNIFIED_V12_PLANET_DIM : UNIFIED_PLANET_DIM;
     let plCnt = 0;
-    for (let i = 0; i < p.systemPlanets.length; i++) {
-        const pl = p.systemPlanets[i]!;
-        const dx = wrappedDelta(posX, pl.position.x);
-        const dy = wrappedDelta(posY, pl.position.y);
-        const dSq = dx * dx + dy * dy;
-        if (plCnt < UNIFIED_MAX_PLANETS || dSq < SCRATCH_U_PL_KEY[UNIFIED_MAX_PLANETS - 1]!) {
-            let pos = plCnt < UNIFIED_MAX_PLANETS ? plCnt : UNIFIED_MAX_PLANETS - 1;
-            if (plCnt < UNIFIED_MAX_PLANETS) plCnt++;
-            while (pos > 0 && dSq < SCRATCH_U_PL_KEY[pos - 1]!) {
-                SCRATCH_U_PL_KEY[pos] = SCRATCH_U_PL_KEY[pos - 1]!;
-                SCRATCH_U_PL_IDX[pos] = SCRATCH_U_PL_IDX[pos - 1]!;
-                pos--;
+    if (isV12) {
+        // First pack ALL inhabited hubs/outposts (up to 7, sorted by distance) so every faction shipyard & market is ALWAYS visible!
+        let hubCnt = 0;
+        const maxHubs = 7;
+        for (let i = 0; i < p.systemPlanets.length; i++) {
+            const pl = p.systemPlanets[i]!;
+            if (!pl.canLand || !pl.inhabited) continue;
+            const dx = wrappedDelta(posX, pl.position.x);
+            const dy = wrappedDelta(posY, pl.position.y);
+            const dSq = dx * dx + dy * dy;
+            if (hubCnt < maxHubs || dSq < SCRATCH_U_PL_KEY[maxHubs - 1]!) {
+                let pos = hubCnt < maxHubs ? hubCnt : maxHubs - 1;
+                if (hubCnt < maxHubs) hubCnt++;
+                while (pos > 0 && dSq < SCRATCH_U_PL_KEY[pos - 1]!) {
+                    SCRATCH_U_PL_KEY[pos] = SCRATCH_U_PL_KEY[pos - 1]!;
+                    SCRATCH_U_PL_IDX[pos] = SCRATCH_U_PL_IDX[pos - 1]!;
+                    pos--;
+                }
+                SCRATCH_U_PL_KEY[pos] = dSq;
+                SCRATCH_U_PL_IDX[pos] = i;
             }
-            SCRATCH_U_PL_KEY[pos] = dSq;
-            SCRATCH_U_PL_IDX[pos] = i;
+        }
+        // Remaining slots (3+) hold the best rich non-depleted extraction worlds/moons!
+        let extCnt = 0;
+        const maxExt = maxPl - hubCnt;
+        if (maxExt > 0) {
+            for (let i = 0; i < p.systemPlanets.length; i++) {
+                const pl = p.systemPlanets[i]!;
+                if (pl.isStation || pl.inhabited) continue;
+                const dx = wrappedDelta(posX, pl.position.x);
+                const dy = wrappedDelta(posY, pl.position.y);
+                const d = Math.hypot(dx, dy);
+                const vs = p.veinReserves?.getVeinStatus(pl.id, p.nowMs);
+                const vh = !vs ? 1.0 : vs.veinState === 'rich' ? 1.0 : vs.veinState === 'strained' ? 0.4 : 0.05;
+                const ySpec = planetaryHarvestYieldForPlanet(pl.id, undefined, pl.name, pl.inhabited);
+                const score = -((0.25 + 0.75 * vh) * (ySpec.basePrice / 4_000)) / (d + 450);
+                if (extCnt < maxExt || score < SCRATCH_U_PL_KEY[hubCnt + maxExt - 1]!) {
+                    let pos = extCnt < maxExt ? extCnt : maxExt - 1;
+                    if (extCnt < maxExt) extCnt++;
+                    while (pos > 0 && score < SCRATCH_U_PL_KEY[hubCnt + pos - 1]!) {
+                        SCRATCH_U_PL_KEY[hubCnt + pos] = SCRATCH_U_PL_KEY[hubCnt + pos - 1]!;
+                        SCRATCH_U_PL_IDX[hubCnt + pos] = SCRATCH_U_PL_IDX[hubCnt + pos - 1]!;
+                        pos--;
+                    }
+                    SCRATCH_U_PL_KEY[hubCnt + pos] = score;
+                    SCRATCH_U_PL_IDX[hubCnt + pos] = i;
+                }
+            }
+        }
+        plCnt = hubCnt + extCnt;
+    } else {
+        for (let i = 0; i < p.systemPlanets.length; i++) {
+            const pl = p.systemPlanets[i]!;
+            const dx = wrappedDelta(posX, pl.position.x);
+            const dy = wrappedDelta(posY, pl.position.y);
+            const dSq = dx * dx + dy * dy;
+            if (plCnt < maxPl || dSq < SCRATCH_U_PL_KEY[maxPl - 1]!) {
+                let pos = plCnt < maxPl ? plCnt : maxPl - 1;
+                if (plCnt < maxPl) plCnt++;
+                while (pos > 0 && dSq < SCRATCH_U_PL_KEY[pos - 1]!) {
+                    SCRATCH_U_PL_KEY[pos] = SCRATCH_U_PL_KEY[pos - 1]!;
+                    SCRATCH_U_PL_IDX[pos] = SCRATCH_U_PL_IDX[pos - 1]!;
+                    pos--;
+                }
+                SCRATCH_U_PL_KEY[pos] = dSq;
+                SCRATCH_U_PL_IDX[pos] = i;
+            }
         }
     }
-    out[UNIFIED_PLANET_CNT_OFF] = plCnt;
+    const selfShipCost = p.selfShipData?.cost ?? hullCumulativeCostForTier(p.botState.tier);
+    const portSafeSq = ARENA_PORT_DEFENSE_ORBIT_RADIUS * ARENA_PORT_DEFENSE_ORBIT_RADIUS;
+    out[planetCntOff] = plCnt;
     for (let k = 0; k < plCnt; k++) {
         const pl = p.systemPlanets[SCRATCH_U_PL_IDX[k]!]!;
         const dx = wrappedDelta(posX, pl.position.x);
@@ -1799,17 +2118,38 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         const egoDy = dx * sinT - dy * cosT;
         const mult = pl.inhabited && p.marketMultiplierForPlanet ? p.marketMultiplierForPlanet(pl.id, topCommodity) : 1;
         const danger = (p.planetDangerMap?.get(pl.id) ?? 0) / Math.max(1, p.selfProfile.combatRating);
-        const landR = pl.inhabited ? pl.radius + 75 : pl.radius + 140;
-        const b = UNIFIED_PLANET_DATA_OFF + k * UNIFIED_PLANET_DIM;
+        const landR = pl.inhabited ? pl.radius + 75 : planetaryHarvestMaxRange(pl.radius);
+        const b = planetDataOff + k * plDim;
         out[b] = clamp(egoDx / 2_500, -1.5, 1.5);
         out[b + 1] = clamp(egoDy / 2_500, -1.5, 1.5);
         out[b + 2] = egoDx * invD;
         out[b + 3] = egoDy * invD;
         out[b + 4] = clamp(d / 4_000, 0, 1.5);
         out[b + 5] = d <= landR ? 1 : 0;
-        out[b + 6] = clamp(mult - 1, -0.5, 0.8);
-        out[b + 7] = clamp(danger, 0, 2) * 0.5;
+        out[b + 6] = clamp(mult - 1, -0.95, 1.0);
+        out[b + 7] = (hasPortAggro && d <= 850) ? 1.0 : clamp(danger, 0, 2) * 0.5;
         out[b + 8] = pl.inhabited ? (pl.isStation ? 1.0 : 0.5) : -1.0;
+        if (isV12) {
+            if (pl.inhabited) {
+                const hub = getMegaHubSpec(pl.id);
+                out[b + 9] = !hub ? 1.0 : (hub.isMajorHub ? 1.0 : hub.hasShipyard ? 0.5 : 0.0);
+                out[b + 10] = hubFactionCodeForPlanet(pl.id);
+                const canAffordSomething = p.botState.gatheredCredits >= Math.max(15_000, selfShipCost * 0.45);
+                out[b + 11] = (d <= ARENA_PORT_DEFENSE_RANGE && anyShipWithin950)
+                    ? -1.0
+                    : ((!hub || hub.hasShipyard) && canAffordSomething ? 1.0 : 0.0);
+            } else {
+                const vs = p.veinReserves?.getVeinStatus(pl.id, p.nowMs);
+                const vh = !vs ? 1.0 : vs.veinState === 'rich' ? 1.0 : vs.veinState === 'strained' ? 0.4 : 0.0;
+                const ySpec = planetaryHarvestYieldForPlanet(pl.id, undefined, pl.name, pl.inhabited);
+                const rNorm = clamp(ySpec.basePrice / 12_000, 0.1, 1.0);
+                out[b + 9] = vh * (0.4 + 0.6 * rNorm);
+                out[b + 10] = 0;
+                out[b + 11] = (nearestInhabitedDist * nearestInhabitedDist <= portSafeSq && d > ARENA_PORT_DEFENSE_ORBIT_RADIUS)
+                    ? -1.0
+                    : vh;
+            }
+        }
     }
 
     // 10. 16-Sector 360° Ego-Centric Polar Radar Ring (48 floats, < 3 µs)
@@ -1824,19 +2164,22 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         const dy = wrappedDelta(posY, hs.y);
         const dSq = dx * dx + dy * dy;
         if (dSq > 1_600 * 1_600) continue;
+        if (dSq > 280 * 280) {
+            const cloak = p.entities.get(hs.uuid)?.components.get(CloakStateComponent);
+            if (cloak?.cloaked && cloak.alpha < 0.35) continue;
+        }
         const d = Math.sqrt(dSq);
         const egoDx = dx * cosT + dy * sinT;
         const egoDy = dx * sinT - dy * cosT;
         const sec = egoAngleToRadarSector(egoDx, egoDy);
-        const rOff = UNIFIED_RADAR_OFF + sec * UNIFIED_RADAR_CH;
+        const rOff = radarOff + sec * UNIFIED_RADAR_CH;
         const prox = clamp(1 - d / 1_600, 0, 1);
         const ratio = hs.combatRating / selfRat;
         if (!hs.isDisabled && ratio >= 0.7) {
             const thrVal = clamp(prox * Math.min(2.0, ratio), 0, 1.5);
             if (thrVal > out[rOff]!) out[rOff] = thrVal;
         }
-        const isInv = (Boolean(hs.spawnProtected) && p.selfProfile.tier >= 2)
-            || (Boolean(hs.safeOrbit) && (Boolean(hs.spawnProtected) || (hs.tier ?? 0) === 0));
+        const isInv = Boolean(hs.safeOrbit) || (Boolean(hs.spawnProtected) && p.selfProfile.tier >= 2);
         if (!isInv && (hs.isDisabled || ratio < 0.85 || hs.hpRatio < 0.45)) {
             const oppVal = prox * (hs.isDisabled ? 1.2 : 0.8);
             out[rOff + 2] = Math.min(1.5, out[rOff + 2]! + oppVal);
@@ -1851,38 +2194,38 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
             const rad = Math.max(240, haz.avoidRadius * 1.4);
             if (d > rad) continue;
             const sec = egoAngleToRadarSector(dx * cosT + dy * sinT, dx * sinT - dy * cosT);
-            const rOff = UNIFIED_RADAR_OFF + sec * UNIFIED_RADAR_CH;
+            const rOff = radarOff + sec * UNIFIED_RADAR_CH;
             const blastVal = clamp((1 - d / rad) * 1.5, 0, 1.5);
             if (blastVal > out[rOff]!) out[rOff] = blastVal;
         }
     }
     if (out[26]! > 0.05) {
         const starSec = egoAngleToRadarSector(out[24]!, out[25]!);
-        const rOff = UNIFIED_RADAR_OFF + starSec * UNIFIED_RADAR_CH;
+        const rOff = radarOff + starSec * UNIFIED_RADAR_CH;
         if (out[26]! > out[rOff]!) out[rOff] = out[26]!;
     }
     if (out[27]! > 0.05) {
         const outSec = egoAngleToRadarSector(-out[24]!, -out[25]!);
-        const rOff = UNIFIED_RADAR_OFF + outSec * UNIFIED_RADAR_CH;
+        const rOff = radarOff + outSec * UNIFIED_RADAR_CH;
         if (out[27]! > out[rOff]!) out[rOff] = out[27]!;
     }
     for (let k = 0; k < pCnt; k++) {
-        const b = UNIFIED_PROJ_DATA_OFF + k * UNIFIED_PROJ_DIM;
+        const b = projDataOff + k * UNIFIED_PROJ_DIM;
         const sec = egoAngleToRadarSector(out[b]!, out[b + 1]!);
-        const rOff = UNIFIED_RADAR_OFF + sec * UNIFIED_RADAR_CH;
+        const rOff = radarOff + sec * UNIFIED_RADAR_CH;
         out[rOff + 1] = Math.min(1.5, out[rOff + 1]! + out[b + 4]! * 0.65);
     }
     for (let k = 0; k < aCnt; k++) {
-        const b = UNIFIED_AST_DATA_OFF + k * UNIFIED_AST_DIM;
+        const b = astDataOff + k * UNIFIED_AST_DIM;
         const sec = egoAngleToRadarSector(out[b]!, out[b + 1]!);
-        const rOff = UNIFIED_RADAR_OFF + sec * UNIFIED_RADAR_CH;
+        const rOff = radarOff + sec * UNIFIED_RADAR_CH;
         const bonus = out[b + 6]! > 0.5 ? 0.9 : 0.35;
         out[rOff + 2] = Math.min(1.5, out[rOff + 2]! + bonus);
     }
     for (let k = 0; k < oCnt; k++) {
-        const b = UNIFIED_ORE_DATA_OFF + k * UNIFIED_ORE_DIM;
+        const b = oreDataOff + k * UNIFIED_ORE_DIM;
         const sec = egoAngleToRadarSector(out[b]!, out[b + 1]!);
-        const rOff = UNIFIED_RADAR_OFF + sec * UNIFIED_RADAR_CH;
+        const rOff = radarOff + sec * UNIFIED_RADAR_CH;
         out[rOff + 2] = Math.min(1.5, out[rOff + 2]! + 0.45);
     }
 
@@ -1907,6 +2250,8 @@ export function applyUnifiedFlightActionToShip(
     gameData: GameDataInterface,
     actions: Float32Array,
     targetUuid?: string,
+    botEntity?: Entity,
+    nowMs?: number,
 ): { wantLandOrHarvest: boolean } {
     const turn = clamp(actions[0]!, -1, 1);
     const thrust = actions[1]! >= 0.5 ? 1 : 0;
@@ -1914,6 +2259,7 @@ export function applyUnifiedFlightActionToShip(
     const firePri = actions[3]! >= 0.5;
     const fireSec = actions[4]! >= 0.5;
     const wantLandOrHarvest = actions[5]! >= 0.5;
+    const wantCloak = actions.length >= UNIFIED_V12_FLIGHT_ACT_DIM && actions[6]! >= 0.5;
 
     if (brake) {
         movement.turnTo = null;
@@ -1961,6 +2307,23 @@ export function applyUnifiedFlightActionToShip(
             const tier = classifyWeaponOrdnanceTier(wData);
             const isSec = tier === 'light-secondary' || tier === 'heavy-secondary';
             wState.firing = isSec ? fireSec : firePri;
+        }
+    }
+
+    // Optional v12 Cloak toggle (fair human rules: requires installed CloakDeviceComponent, auto-drops on fire/harvest)
+    if (botEntity && actions.length >= UNIFIED_V12_FLIGHT_ACT_DIM) {
+        const device = botEntity.components.get(CloakDeviceComponent);
+        if (device?.canCloak) {
+            const desiredCloak = wantCloak && !firePri && !fireSec && !wantLandOrHarvest;
+            const curCloak = botEntity.components.get(CloakStateComponent);
+            const isCurrentlyCloaked = Boolean(curCloak?.cloaked);
+            if (desiredCloak !== isCurrentlyCloaked) {
+                botEntity.components.set(CloakStateComponent, {
+                    cloaked: desiredCloak,
+                    transitionStartedAt: nowMs ?? 0,
+                    alpha: desiredCloak ? 1.0 : 0.12,
+                });
+            }
         }
     }
 

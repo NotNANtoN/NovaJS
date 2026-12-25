@@ -21,12 +21,18 @@ import {
     ConquestBotState,
     ShipCombatProfile,
     computeRecentIncomingDps,
+    estimateHullCombatTier,
     evaluateShipCombatProfile,
 } from '../conquest_config';
 import { WeaponsComponent } from '../fire_weapon_plugin';
 import { ArmorComponent } from '../health_plugin';
+import {
+    getMegaHubSpec,
+    MEGA_OUTPOST_UTILITY_OUTFITS,
+} from '../mega_system_hubs';
 import { MEGA_SAFE_RADIUS, megaSystemBeltRingForRadius } from '../mega_system_layout';
 import { OutfitsState } from '../outfit_plugin';
+import type { PlanetaryVeinReserveState } from '../planetary_harvest_plugin';
 import { disengageShip } from '../ship_actions';
 import { WeaponsState } from '../weapons_state';
 import { resolveBotShipData } from './bot_spawning';
@@ -92,8 +98,10 @@ import {
     SCRATCH_UNIFIED_OBS,
     scratchSelectedShipIdx,
     UnifiedFfaRuntime,
-    UNIFIED_GRU_H,
+    UnifiedShopShipCandidate,
+    UNIFIED_MAX_GRU_H,
     UNIFIED_OBS_DIM,
+    UNIFIED_V12_OBS_DIM,
 } from './unified_ffa_brain';
 
 const MACRO_EVAL_INTERVAL_MS = 500; // 2 Hz staggered
@@ -247,6 +255,188 @@ export function buyBotUpgradesWithNeuralShopper(params: {
     return { hullUpgraded, outfitsBought };
 }
 
+// Shared Sol Mega-System retail outfits (mirrors availability_core.ts CONQUEST_SHARED_OUTFITS)
+const MEGA_BOT_SHARED_OUTFIT_NUMS: readonly number[] = [
+    128, 129, 130, 131, 132, 133,
+    134, 136,
+    177, 179, 228,
+    180, 182,
+    188, // Escape Pod (Arena Hull Insurance!)
+    190, 192,
+    193, 195,
+    199,
+    262,
+    270,
+    437,
+];
+
+const VELLOS_BOT_ATTUNEMENT: Readonly<Record<number, readonly string[]>> = {
+    175: ['conquest:vellos_javelin_license'],
+    174: ['conquest:vellos_javelin_license', 'conquest:vellos_arrow_license'],
+    173: ['conquest:vellos_javelin_license', 'conquest:vellos_arrow_license', 'conquest:vellos_dart_license'],
+};
+
+const VELLOS_LICENSE_IDS: readonly string[] = [
+    'conquest:vellos_dart_license',
+    'conquest:vellos_arrow_license',
+    'conquest:vellos_javelin_license',
+];
+
+function shipHasBayWeapon(ship: ShipData, gameData: GameDataInterface): boolean {
+    for (const oid of Object.keys(ship.outfits ?? {})) {
+        const od = gameData.data.Outfit.getCached?.(oid);
+        if (!od?.weapons) continue;
+        for (const wid of Object.keys(od.weapons)) {
+            if (gameData.data.Weapon.getCached?.(wid)?.type === 'BayWeaponData') return true;
+        }
+    }
+    return false;
+}
+
+function outfitIsAmmoOnly(outfit: OutfitData): boolean {
+    // Retail ammo outfits have no physics boost, no cloak/escapePod/repair/scoop, and high max (>= 10) with small price
+    if (outfit.cloak || outfit.isEscapePod || outfit.repairSystem || outfit.cargoScoop) return false;
+    if (outfit.weapons && Object.keys(outfit.weapons).length > 0) return false;
+    const p = outfit.physics;
+    if (
+        (p.shield ?? 0) > 0 || (p.shieldRecharge ?? 0) > 0
+        || (p.armor ?? 0) > 0 || (p.armorRecharge ?? 0) > 0
+        || (p.speed ?? 0) > 0 || (p.acceleration ?? 0) > 0 || (p.turnRate ?? 0) > 0
+        || (p.freeCargo ?? 0) > 0 || (p.freeMass ?? 0) > 0
+        || (p.energy ?? 0) > 0 || (p.energyRecharge ?? 0) > 0
+    ) {
+        return false;
+    }
+    return outfit.max >= 10 && outfit.price < 15_000;
+}
+
+function discoverMegaHubShipCandidates(
+    gameData: GameDataInterface,
+    planetId: string,
+    curShip: ShipData | undefined,
+    ownedOutfits: Readonly<Record<string, number>> | undefined,
+    credits: number,
+): UnifiedShopShipCandidate[] | undefined {
+    const hub = getMegaHubSpec(planetId);
+    if (!hub) return undefined;
+    if (!hub.hasShipyard) return [];
+
+    const curCost = curShip?.cost ?? 10_000;
+    const tradeIn = Math.floor(curCost * 0.8);
+    const curTier = curShip ? estimateHullCombatTier(curShip.id, 0) : 0;
+    const curCargo = curShip?.cargoCapacity ?? 10;
+    const owned = ownedOutfits ?? {};
+
+    const eligible: Array<UnifiedShopShipCandidate & { combatScore: number; cargoCap: number }> = [];
+    for (const num of hub.shipNums) {
+        const id = `nova:${num}`;
+        if (curShip && sameResourceId(id, curShip.id)) continue;
+        const vellosReqs = VELLOS_BOT_ATTUNEMENT[num];
+        if (vellosReqs) {
+            if (!hub.allowsVellos || !vellosReqs.some(lic => (owned[lic] ?? 0) > 0)) continue;
+        }
+        const ship = gameData.data.Ship.getCached?.(id);
+        if (!ship) continue;
+        const netCost = Math.max(0, Math.floor(ship.cost) - tradeIn);
+        if (credits < netCost) continue;
+        const tier = estimateHullCombatTier(ship.id, 0);
+        const isVellos = Boolean(vellosReqs);
+        // Filter out strict downgrades while keeping higher-tier warships, stronger hulls, haulers (>=1.5x cargo), and unlocked Vell-os ships!
+        if (!isVellos && ship.cost <= curCost && tier <= curTier && ship.cargoCapacity < curCargo * 1.5) {
+            continue;
+        }
+        const prof = evaluateShipCombatProfile({ shipId: ship.id, botTier: tier, shipData: ship, gameData });
+        eligible.push({
+            ship,
+            netCost,
+            tier,
+            hasBay: shipHasBayWeapon(ship, gameData),
+            combatScore: prof.combatRating,
+            cargoCap: ship.cargoCapacity,
+        });
+    }
+    if (eligible.length <= 8) return eligible;
+
+    // Select up to 8 diverse top ships: top 4 combat, top 2 cargo haulers, top 2 mid-price step-ups!
+    const picked = new Map<string, UnifiedShopShipCandidate>();
+    const byCombat = [...eligible].sort((a, b) => b.combatScore - a.combatScore);
+    for (let i = 0; i < Math.min(4, byCombat.length); i++) picked.set(byCombat[i]!.ship.id, byCombat[i]!);
+    const byCargo = [...eligible].sort((a, b) => b.cargoCap - a.cargoCap);
+    for (let i = 0; i < byCargo.length && picked.size < 6; i++) {
+        const c = byCargo[i]!;
+        if (!picked.has(c.ship.id)) picked.set(c.ship.id, c);
+    }
+    const byCost = [...eligible].sort((a, b) => a.netCost - b.netCost);
+    for (let i = 0; i < byCost.length && picked.size < 8; i++) {
+        const c = byCost[i]!;
+        if (!picked.has(c.ship.id)) picked.set(c.ship.id, c);
+    }
+    return [...picked.values()];
+}
+
+function discoverMegaHubOutfits(
+    gameData: GameDataInterface,
+    planetId: string,
+    curShip: ShipData | undefined,
+    ownedOutfits: Readonly<Record<string, number>> | undefined,
+    credits: number,
+): { outfits: Array<{ outfit: OutfitData; ownedCount: number }>; freeMass: number } | undefined {
+    const hub = getMegaHubSpec(planetId);
+    if (!hub) return undefined;
+    if (!hub.hasOutfitter) return { outfits: [], freeMass: 0 };
+
+    const owned = ownedOutfits ?? {};
+    let remFreeMass = curShip?.physics.freeMass ?? 25;
+    for (const [oid, cnt] of Object.entries(owned)) {
+        if (cnt <= 0) continue;
+        const od = gameData.data.Outfit.getCached?.(oid);
+        if (od?.physics.freeMass) {
+            remFreeMass += od.physics.freeMass * cnt;
+        }
+    }
+    remFreeMass = Math.max(0, remFreeMass);
+
+    const priority: Array<{ outfit: OutfitData; ownedCount: number; score: number }> = [];
+    const seen = new Set<string>();
+    const consider = (id: string, boost: number) => {
+        if (seen.has(id)) return;
+        seen.add(id);
+        const data = gameData.data.Outfit.getCached?.(id);
+        if (!data || !(data.price > 0) || credits < data.price) return;
+        const ownedCount = owned[id] ?? 0;
+        const maxAllowed = Math.max(1, data.max || 1);
+        if (ownedCount >= maxAllowed) return;
+        const massNeed = Math.max(0, -(data.physics.freeMass ?? 0));
+        if (massNeed > remFreeMass) return;
+        if (outfitIsAmmoOnly(data)) return;
+        const hasWeapon = Boolean(data.weapons && Object.keys(data.weapons).length > 0);
+        const sc = boost
+            + (data.isEscapePod || id === 'nova:188' ? 100 : 0)
+            + (data.cloak ? 90 : 0)
+            + (id.startsWith('conquest:vellos_') ? 95 : 0)
+            + (hasWeapon ? 45 : 0)
+            + Math.min(40, data.price / 20_000);
+        priority.push({ outfit: data, ownedCount, score: sc });
+    };
+
+    // 1. Conquest arena upgrades (+ Vell-os licenses on Earth only)
+    for (const id of CONQUEST_BOT_OUTFIT_IDS) consider(id, 60);
+    if (hub.allowsVellos) {
+        for (const id of VELLOS_LICENSE_IDS) consider(id, 60);
+    }
+    // 2. Hub-exclusive faction outfits
+    for (const num of hub.outfitNums) consider(`nova:${num}`, 50);
+    // 3. Shared / Frontier Outpost utility outfits
+    const baseNums = hub.outpostUtilityOnly ? MEGA_OUTPOST_UTILITY_OUTFITS : MEGA_BOT_SHARED_OUTFIT_NUMS;
+    for (const num of baseNums) consider(`nova:${num}`, 20);
+
+    priority.sort((a, b) => b.score - a.score);
+    return {
+        outfits: priority.slice(0, 15).map(({ outfit, ownedCount }) => ({ outfit, ownedCount })),
+        freeMass: remFreeMass,
+    };
+}
+
 export function buyBotUpgradesWithUnifiedShopper(params: {
     botState: ConquestBotState;
     tiers: readonly string[];
@@ -256,6 +446,8 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
     selfShipData: ShipData | undefined;
     selfProfile: ShipCombatProfile;
     cargoCap: number;
+    planet?: ConquestSystemPlanet;
+    isMega?: boolean;
     maxPurchases?: number;
     matchTimeRemainingNorm?: number;
     creditsPerMinNorm?: number;
@@ -270,6 +462,8 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
         botId,
         selfProfile,
         cargoCap,
+        planet,
+        isMega = false,
         maxPurchases = 4,
         matchTimeRemainingNorm,
         creditsPerMinNorm,
@@ -279,14 +473,16 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
     const cache = getOrCreateUnifiedBotCache(botId);
     let hullUpgraded = false;
     let outfitsBought = 0;
+    const useMegaHubShop = Boolean(isMega && planet && getMegaHubSpec(planet.id));
 
     for (let iter = 0; iter < maxPurchases; iter++) {
-        const canUpgradeHull = botState.tier + 1 < tiers.length;
-        const nextHullCost = canUpgradeHull ? upgradeCostForTier(botState.tier) : Infinity;
-        const nextShip = canUpgradeHull
-            ? resolveBotShipData(gameData, botState.factionGovt, botState.tier + 1, botState.archetype)
-            : undefined;
-        const curShip = resolveBotShipData(gameData, botState.factionGovt, botState.tier, botState.archetype);
+        const curShip = resolveBotShipData(
+            gameData,
+            botState.factionGovt,
+            botState.tier,
+            botState.archetype,
+            botState.shipId,
+        );
         const curProfile = evaluateShipCombatProfile({
             shipId: curShip?.id,
             botTier: botState.tier,
@@ -294,16 +490,54 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
             ownedOutfits: botState.ownedOutfits,
             gameData,
         });
-        const availableOutfits = discoverShopOutfits(gameData, botState.ownedOutfits);
+
+        let canUpgradeHull = false;
+        let nextHullCost = Infinity;
+        let nextShip: ShipData | undefined;
+        let candidateShips: UnifiedShopShipCandidate[] | undefined;
+        let availableOutfits: Array<{ outfit: OutfitData; ownedCount: number }>;
+        let curFreeMass = curShip?.physics.freeMass ?? 25;
+
+        if (useMegaHubShop && planet) {
+            candidateShips = discoverMegaHubShipCandidates(
+                gameData,
+                planet.id,
+                curShip,
+                botState.ownedOutfits,
+                botState.gatheredCredits,
+            ) ?? [];
+            canUpgradeHull = candidateShips.length > 0;
+            if (candidateShips.length > 0) {
+                nextShip = candidateShips[0]!.ship;
+                nextHullCost = candidateShips[0]!.netCost;
+            }
+            const hubOut = discoverMegaHubOutfits(
+                gameData,
+                planet.id,
+                curShip,
+                botState.ownedOutfits,
+                botState.gatheredCredits,
+            );
+            availableOutfits = hubOut ? hubOut.outfits : discoverShopOutfits(gameData, botState.ownedOutfits);
+            if (hubOut) curFreeMass = hubOut.freeMass;
+        } else {
+            canUpgradeHull = botState.tier + 1 < tiers.length;
+            nextHullCost = canUpgradeHull ? upgradeCostForTier(botState.tier) : Infinity;
+            nextShip = canUpgradeHull
+                ? resolveBotShipData(gameData, botState.factionGovt, botState.tier + 1, botState.archetype)
+                : undefined;
+            availableOutfits = discoverShopOutfits(gameData, botState.ownedOutfits);
+        }
+
         const ctx: ShopCandidateContext = {
             tier: botState.tier,
             credits: botState.gatheredCredits,
-            nextHullCost,
+            nextHullCost: Number.isFinite(nextHullCost) ? Math.max(1_000, nextHullCost) : Infinity,
             curMaxHp: Math.max(50, curProfile.maxHp || selfProfile.maxHp),
             curDps: Math.max(10, curProfile.estimatedDps || selfProfile.estimatedDps),
             curSpeed: Math.max(100, curProfile.speed || selfProfile.speed),
             curTurnRate: curShip?.physics.turnRate ?? 2.6,
-            curCargoCap: Math.max(12, curShip?.cargoCapacity ?? cargoCap),
+            curCargoCap: Math.max(10, curShip?.cargoCapacity ?? cargoCap),
             matchTimeRemainingNorm,
             creditsPerMinNorm,
         };
@@ -312,6 +546,8 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
             ctx,
             canUpgradeHull,
             nextShip,
+            candidateShips,
+            curFreeMass,
             availableOutfits,
             gameData,
             gruHidden: cache.gruHidden,
@@ -322,19 +558,52 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
         if (choice.kind === 'save') {
             break;
         }
-        if (choice.kind === 'hull' && canUpgradeHull && botState.gatheredCredits >= nextHullCost) {
-            const fromTier = botState.tier;
-            botState.gatheredCredits -= nextHullCost;
-            botState.tier += 1;
-            hullUpgraded = true;
-            telemetry?.onHullUpgraded?.(
-                systemId,
-                botId,
-                fromTier,
-                botState.tier,
-                nextShip?.id ?? tiers[botState.tier] ?? 'nova:128',
-            );
-            continue;
+        if (choice.kind === 'hull') {
+            if (useMegaHubShop && choice.ship) {
+                const netCost = Math.max(0, choice.netCost ?? 0);
+                if (botState.gatheredCredits >= netCost) {
+                    const fromTier = botState.tier;
+                    botState.gatheredCredits -= netCost;
+                    botState.shipId = choice.ship.id;
+                    botState.tier = estimateHullCombatTier(choice.ship.id, botState.tier);
+                    // Preserve permanent Vell-os attunement licenses across hull swaps (matches human rule)
+                    const preserved: Record<string, number> = {};
+                    if (botState.ownedOutfits) {
+                        for (const [k, v] of Object.entries(botState.ownedOutfits)) {
+                            if (k.startsWith('conquest:vellos_') && v > 0) preserved[k] = v;
+                        }
+                    }
+                    if (choice.ship.id === 'nova:175') {
+                        preserved['nova:224'] = Math.max(preserved['nova:224'] ?? 0, 1);
+                        preserved['nova:336'] = Math.max(preserved['nova:336'] ?? 0, 1);
+                        preserved['nova:226'] = Math.max(preserved['nova:226'] ?? 0, 3);
+                    }
+                    botState.ownedOutfits = Object.keys(preserved).length > 0 ? preserved : undefined;
+                    hullUpgraded = true;
+                    telemetry?.onHullUpgraded?.(
+                        systemId,
+                        botId,
+                        fromTier,
+                        botState.tier,
+                        choice.ship.id,
+                    );
+                    continue;
+                }
+            } else if (canUpgradeHull && botState.gatheredCredits >= nextHullCost) {
+                const fromTier = botState.tier;
+                botState.gatheredCredits -= nextHullCost;
+                botState.tier += 1;
+                botState.shipId = nextShip?.id ?? tiers[botState.tier];
+                hullUpgraded = true;
+                telemetry?.onHullUpgraded?.(
+                    systemId,
+                    botId,
+                    fromTier,
+                    botState.tier,
+                    nextShip?.id ?? tiers[botState.tier] ?? 'nova:128',
+                );
+                continue;
+            }
         }
         if (choice.kind === 'outfit') {
             const price = Math.max(1_000, choice.outfit.price || 25_000);
@@ -354,7 +623,7 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
     return { hullUpgraded, outfitsBought };
 }
 
-const SCRATCH_U_GRU_BEFORE = new Float32Array(UNIFIED_GRU_H);
+const SCRATCH_U_GRU_BEFORE = new Float32Array(UNIFIED_MAX_GRU_H);
 
 export function stepUnifiedBrainControl(params: {
     botEntity: Entity;
@@ -383,6 +652,8 @@ export function stepUnifiedBrainControl(params: {
     ffaRankNorm: number;
     nowMs: number;
     marketMultiplierForPlanet?: (planetId: string, commodity: string) => number;
+    veinReserves?: PlanetaryVeinReserveState;
+    selfShipData?: ShipData;
     entities: EntityMap;
     gameData: GameDataInterface;
     weights: UnifiedFfaRuntime;
@@ -441,6 +712,8 @@ export function stepUnifiedBrainControl(params: {
             dyingHazards: dyingShipHazardsScratch,
             currentTargetUuid: params.targetComp.target,
             obsDim: params.weights.obsDim,
+            veinReserves: params.veinReserves,
+            selfShipData: params.selfShipData,
             entities: params.entities,
             gameData: params.gameData,
             out: cache.lastObs,
@@ -478,7 +751,7 @@ export function stepUnifiedBrainControl(params: {
         }
         if (hook?.onFlightDecision) {
             let obsForHook = cache.lastObs;
-            if (hook.recordFullObs344 && params.weights.obsDim !== UNIFIED_OBS_DIM) {
+            if (hook.recordFullObs344 && params.weights.obsDim !== UNIFIED_V12_OBS_DIM && params.weights.obsDim !== UNIFIED_OBS_DIM) {
                 packUnifiedFfaObservation({
                     botEntity: params.botEntity,
                     botUuid: params.botUuid,
@@ -508,6 +781,8 @@ export function stepUnifiedBrainControl(params: {
                     dyingHazards: dyingShipHazardsScratch,
                     currentTargetUuid: params.targetComp.target,
                     obsDim: UNIFIED_OBS_DIM,
+                    veinReserves: params.veinReserves,
+                    selfShipData: params.selfShipData,
                     entities: params.entities,
                     gameData: params.gameData,
                     out: SCRATCH_UNIFIED_OBS,
@@ -548,8 +823,10 @@ export function stepUnifiedBrainControl(params: {
         params.physics,
         params.weapons,
         params.gameData,
-        cache.actions,
+        cache.actions.subarray(0, params.weights.flightActDim),
         params.targetComp.target,
+        params.botEntity,
+        params.nowMs,
     );
 
     return {

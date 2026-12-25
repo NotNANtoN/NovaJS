@@ -409,6 +409,8 @@ export interface ConquestRosterBot {
     transferElapsedMs?: number;
     /** True when the bot was alive before idle hibernation or server restart and should resume with its saved tier/outfits/credits. */
     pendingResume?: boolean;
+    /** True when an installed Escape Pod (`nova:188`) insured the bot's hull & outfits across its latest death. */
+    escapePodInsured?: boolean;
 }
 
 export const ARENA_STATE_SCHEMA_VERSION = 1 as const;
@@ -814,10 +816,25 @@ export class ConquestMatchController {
                 bot.alive = true;
                 bot.spawnedInWorld = true;
                 bot.currentSystem = systemId;
-                bot.tier = 0;
-                bot.gatheredCredits = 0;
-                bot.shipId = undefined;
-                bot.ownedOutfits = undefined;
+                if (bot.escapePodInsured) {
+                    bot.escapePodInsured = false;
+                } else {
+                    bot.tier = 0;
+                    bot.gatheredCredits = 0;
+                    bot.shipId = undefined;
+                    // Preserve permanent Vell-os attunement licenses across respawns (matches human rule)
+                    const vellosOnly: Record<string, number> = {};
+                    let hasVellos = false;
+                    if (bot.ownedOutfits) {
+                        for (const [k, v] of Object.entries(bot.ownedOutfits)) {
+                            if (k.startsWith('conquest:vellos_') && v > 0) {
+                                vellosOnly[k] = v;
+                                hasVellos = true;
+                            }
+                        }
+                    }
+                    bot.ownedOutfits = hasVellos ? vellosOnly : undefined;
+                }
                 bot.carriedCargo = undefined;
                 bot.docked = undefined;
                 bot.initialLaunchSlot = undefined;
@@ -1020,17 +1037,42 @@ export class ConquestMatchController {
         bot.transferredAt = undefined;
         bot.transferElapsedMs = undefined;
         bot.docked = undefined;
-        bot.shipId = undefined;
-        bot.ownedOutfits = undefined;
         bot.carriedCargo = undefined;
         bot.currentSystem = bot.homeSystem;
-        bot.tier = 0;
-        bot.gatheredCredits = 0;
+        // Arena Escape Pod Hull Insurance (`nova:188`): consume 1 Escape Pod to preserve hull, tier, credits & outfits!
+        const podCount = bot.ownedOutfits?.['nova:188'] ?? 0;
+        if (podCount > 0 && bot.ownedOutfits) {
+            const nextOutfits = { ...bot.ownedOutfits };
+            if (podCount > 1) {
+                nextOutfits['nova:188'] = podCount - 1;
+            } else {
+                delete nextOutfits['nova:188'];
+            }
+            bot.ownedOutfits = Object.keys(nextOutfits).length > 0 ? nextOutfits : undefined;
+            bot.escapePodInsured = true;
+        } else {
+            bot.escapePodInsured = false;
+            bot.shipId = undefined;
+            // Preserve permanent Vell-os attunement licenses across uninsured death (matches human rule)
+            const vellosOnly: Record<string, number> = {};
+            let hasVellos = false;
+            if (bot.ownedOutfits) {
+                for (const [k, v] of Object.entries(bot.ownedOutfits)) {
+                    if (k.startsWith('conquest:vellos_') && v > 0) {
+                        vellosOnly[k] = v;
+                        hasVellos = true;
+                    }
+                }
+            }
+            bot.ownedOutfits = hasVellos ? vellosOnly : undefined;
+            bot.tier = 0;
+            bot.gatheredCredits = 0;
+        }
         bot.respawnAt = now + delayMs;
         bot.respawnRemainingMs = delayMs;
         const stat = this.pilotStats.get(botId);
         if (stat) {
-            stat.tier = 0;
+            stat.tier = bot.tier;
             stat.systemId = bot.homeSystem;
         }
     }
