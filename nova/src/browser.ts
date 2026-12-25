@@ -102,6 +102,10 @@ import {
     setActivePlayerRealm,
 } from "./communication/player_identity";
 import { ShipComponent } from "./nova_plugin/ship_plugin";
+import {
+    ServerTeleportAckComponent,
+    ServerTeleportComponent,
+} from "./nova_plugin/server_teleport";
 import { fetchNewPilotState } from "./client/new_pilot_state";
 import { getBuildInfo } from "./client/build_info";
 import { installPerfTelemetry, PerfTelemetryHandle } from "./client/perf_telemetry";
@@ -795,6 +799,8 @@ async function transitionTo(
         }
         transitionEntity.components.delete(AnimationGraphicComponent);
         transitionEntity.components.delete(AnimationGraphicLoadedComponent);
+        transitionEntity.components.delete(ServerTeleportComponent);
+        transitionEntity.components.delete(ServerTeleportAckComponent);
         newSystem.entities.set(uuid, transitionEntity);
         resetGameplayClocks();
         {

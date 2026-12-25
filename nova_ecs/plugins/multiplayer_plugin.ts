@@ -54,6 +54,7 @@ export {
 export { computeInterest } from './multiplayer/interest';
 export {
     ComponentAuthority,
+    holdOwnerMovementWhen,
     ReplicationMergeContext,
     ReplicationPeerContext,
     ReplicationPolicy,

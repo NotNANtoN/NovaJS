@@ -209,7 +209,12 @@ interface SolarHeatUniformValues {
     uTime: number;
 }
 
-class SolarHeatRimFilter extends PIXI.Filter {
+export interface SolarHeatFilterHandle {
+    update(sunDirX: number, sunDirY: number, heat: number, shielded: boolean, timeSec: number): void;
+    destroy(): void;
+}
+
+class SolarHeatRimFilter extends PIXI.Filter implements SolarHeatFilterHandle {
     readonly uniformValues: SolarHeatUniformValues;
 
     constructor(glProgram: PIXI.GlProgram, gpuProgram: PIXI.GpuProgram) {
@@ -224,6 +229,7 @@ class SolarHeatRimFilter extends PIXI.Filter {
             glProgram,
             gpuProgram,
             padding: 10,
+            resolution: 'inherit',
             resources: { solarHeatUniforms },
         });
         this.uniformValues = solarHeatUniforms.uniforms as unknown as SolarHeatUniformValues;
@@ -265,7 +271,8 @@ function getSharedSolarHeatPrograms(): { glProgram: PIXI.GlProgram; gpuProgram: 
         });
         sharedPrograms = { glProgram, gpuProgram };
         return sharedPrograms;
-    } catch {
+    } catch (err) {
+        console.warn('Failed to compile solar heat rim shader programs', err);
         sharedPrograms = null;
         return undefined;
     }
@@ -278,7 +285,8 @@ function createSolarHeatFilter(): SolarHeatRimFilter | undefined {
     }
     try {
         return new SolarHeatRimFilter(programs.glProgram, programs.gpuProgram);
-    } catch {
+    } catch (err) {
+        console.warn('Failed to instantiate SolarHeatRimFilter', err);
         return undefined;
     }
 }
@@ -302,7 +310,7 @@ function detachFilterFromContainer(container: PIXI.Container, filter: PIXI.Filte
 }
 
 interface AttachedFilterEntry {
-    filter: SolarHeatRimFilter;
+    filter: PIXI.Filter & SolarHeatFilterHandle;
     graphic: AnimationGraphic;
 }
 
@@ -324,6 +332,7 @@ export interface SolarHeatDisplayState {
     emberAccum: Map<string, number>;
     activeShipCount: number;
     wasDrawn: boolean;
+    createFilter: () => (PIXI.Filter & SolarHeatFilterHandle) | undefined;
 }
 
 export const SolarHeatDisplayResource =
@@ -441,6 +450,7 @@ const SolarHeatDisplaySystem = new System({
                 || graphic.managed.disposed
                 || graphic.container.destroyed
                 || !graphic.container.visible
+                || graphic.container.alpha <= 0.01
             ) {
                 continue;
             }
@@ -471,7 +481,7 @@ const SolarHeatDisplaySystem = new System({
                 filterEntry = undefined;
             }
             if (!filterEntry) {
-                const filter = createSolarHeatFilter();
+                const filter = state.createFilter();
                 if (filter) {
                     attachFilterToContainer(graphic.container, filter);
                     filterEntry = { filter, graphic };
@@ -601,6 +611,7 @@ export const SolarHeatDisplayPlugin: Plugin = {
             emberAccum: new Map(),
             activeShipCount: 0,
             wasDrawn: false,
+            createFilter: createSolarHeatFilter,
         });
         world.addSystem(SolarHeatDisplaySystem);
     },

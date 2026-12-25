@@ -6,15 +6,17 @@ import { Vector } from 'nova_ecs/datatypes/vector';
 import { Entity } from 'nova_ecs/entity';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
-import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
+import { DeltaResource, EntityDelta } from 'nova_ecs/plugins/delta_plugin';
 import {
+    clearGuidanceTargetTrack,
+    GuidanceTargetTrackComponent,
     MovementState,
     MovementStateComponent,
     MovementSystem,
 } from 'nova_ecs/plugins/movement_plugin';
 import {
-    Communicator,
     CommunicatorResource,
+    holdOwnerMovementWhen,
     InboundMultiplayerPhase,
     MultiplayerData,
     MultiplayerPhase,
@@ -62,12 +64,70 @@ replicationPolicies.register(ServerTeleportAckComponent, {
     relay: false,
 });
 
+function readAckSequenceFromEncoded(raw: unknown): number | undefined {
+    if (typeof raw === 'object' && raw !== null && 'sequence' in raw) {
+        const seq = (raw as { sequence?: unknown }).sequence;
+        if (typeof seq === 'number' && Number.isFinite(seq)) {
+            return seq;
+        }
+    }
+    return undefined;
+}
+
+function effectiveAckSequence(entity: Entity, incomingDelta?: EntityDelta): number {
+    let best = entity.components.get(ServerTeleportAckComponent)?.sequence ?? 0;
+    if (incomingDelta) {
+        const stateSeq = readAckSequenceFromEncoded(
+            incomingDelta.componentStates?.get(ServerTeleportAckComponent.name),
+        );
+        if (stateSeq !== undefined && stateSeq > best) {
+            best = stateSeq;
+        }
+        const deltaSeq = readAckSequenceFromEncoded(
+            incomingDelta.componentDeltas?.get(ServerTeleportAckComponent.name),
+        );
+        if (deltaSeq !== undefined && deltaSeq > best) {
+            best = deltaSeq;
+        }
+    }
+    return best;
+}
+
+export function isServerTeleportHoldActive(
+    entity: Entity,
+    now: number,
+    incomingDelta?: EntityDelta,
+): boolean {
+    const teleport = entity.components.get(ServerTeleportComponent);
+    if (!teleport) {
+        return false;
+    }
+    const owner = entity.components.get(MultiplayerData)?.owner;
+    if (!owner || owner === 'server' || teleport.owner !== owner) {
+        return false;
+    }
+    if (effectiveAckSequence(entity, incomingDelta) >= teleport.sequence) {
+        return false;
+    }
+    const ageMs = now - teleport.issuedAt;
+    return ageMs >= 0 && ageMs < SERVER_TELEPORT_HOLD_TIMEOUT_MS;
+}
+
+// Block stale pre-ack owner poses (and pre-ack inputs) inside InboundMultiplayer
+// so wreck coordinates are neither applied to the server, nor recorded in
+// GuidanceTargetTrack / lastMovementWireState, nor relayed to observers.
+holdOwnerMovementWhen((entity, timeMs, incomingDelta) =>
+    isServerTeleportHoldActive(entity, timeMs, incomingDelta),
+);
+
 function snapMovementTo(movement: MovementState, x: number, y: number): void {
     movement.position = new Position(x, y);
     movement.velocity = new Vector(0, 0);
     movement.accelerating = 0;
     movement.turning = 0;
+    movement.turnBack = false;
     movement.turnTo = null;
+    delete movement.targetSpeed;
 }
 
 /**
@@ -80,9 +140,8 @@ function snapMovementTo(movement: MovementState, x: number, y: number): void {
  * 1. The owning browser unconditionally snaps its local `MovementStateComponent`
  *    and sends back `ServerTeleportAckComponent`.
  * 2. Until that acknowledgement arrives (or `SERVER_TELEPORT_HOLD_TIMEOUT_MS`
- *    elapses), the server re-pins `MovementStateComponent` so stale in-flight
- *    pre-respawn pose packets from the client cannot overwrite the teleport
- *    back to the wreck site.
+ *    elapses), the server rejects stale pre-ack owner poses/inputs and keeps
+ *    `MovementStateComponent` pinned to the teleport coordinates.
  */
 export function authorServerTeleport(
     entity: Entity,
@@ -96,11 +155,16 @@ export function authorServerTeleport(
         return;
     }
     snapMovementTo(movement, x, y);
+    const track = entity.components.get(GuidanceTargetTrackComponent);
+    if (track) {
+        clearGuidanceTargetTrack(track);
+    }
     if (!owner || owner === 'server') {
         return;
     }
     const previous = entity.components.get(ServerTeleportComponent);
-    const sequence = (previous?.sequence ?? 0) + 1;
+    const existingAck = entity.components.get(ServerTeleportAckComponent)?.sequence ?? 0;
+    const sequence = Math.max(previous?.sequence ?? 0, existingAck) + 1;
     entity.components.set(ServerTeleportComponent, {
         sequence,
         owner,
@@ -118,9 +182,6 @@ interface TeleportCursor {
 
 interface TeleportReception {
     cursors: Map<string, TeleportCursor>;
-    onConnectionChange: () => void;
-    communicator?: Communicator;
-    unsubscribe?: () => void;
 }
 
 const TeleportReceptionResource =
@@ -141,20 +202,10 @@ export const ServerTeleportSystem = new System({
     step(_singleton, entities, platform, time, reception, communicator) {
         if (platform === 'node') {
             for (const entity of entities.values()) {
-                const teleport = entity.components.get(ServerTeleportComponent);
-                if (!teleport) continue;
-                const owner = entity.components.get(MultiplayerData)?.owner;
-                if (!owner || owner === 'server' || teleport.owner !== owner) {
+                if (!isServerTeleportHoldActive(entity, time.time)) {
                     continue;
                 }
-                const ack = entity.components.get(ServerTeleportAckComponent);
-                if ((ack?.sequence ?? 0) >= teleport.sequence) {
-                    continue;
-                }
-                const ageMs = time.time - teleport.issuedAt;
-                if (ageMs < 0 || ageMs >= SERVER_TELEPORT_HOLD_TIMEOUT_MS) {
-                    continue;
-                }
+                const teleport = entity.components.get(ServerTeleportComponent)!;
                 const movement = entity.components.get(MovementStateComponent);
                 if (!movement) continue;
                 snapMovementTo(movement, teleport.x, teleport.y);
@@ -164,14 +215,6 @@ export const ServerTeleportSystem = new System({
 
         if (platform !== 'browser' || !communicator) {
             return;
-        }
-        if (reception.communicator !== communicator) {
-            reception.unsubscribe?.();
-            reception.communicator = communicator;
-            const subscription = communicator.connected.subscribe(
-                reception.onConnectionChange,
-            );
-            reception.unsubscribe = () => subscription.unsubscribe();
         }
         if (!communicator.connected.value || !communicator.uuid) {
             return;
@@ -191,8 +234,10 @@ export const ServerTeleportSystem = new System({
             const teleport = entity.components.get(ServerTeleportComponent);
             const cursor = reception.cursors.get(id);
 
-            // On first observation (or after entity/owner replacement / reconnect),
+            // On first observation (or after entity/owner replacement),
             // establish a baseline without replaying historical teleports.
+            // Preserved live entities keep their cursor across reconnects so a
+            // respawn teleport issued while disconnected still snaps & acks.
             if (!cursor || cursor.entity !== entity || cursor.owner !== owner) {
                 const baselineSeq = teleport?.sequence ?? 0;
                 reception.cursors.set(id, {
@@ -253,19 +298,12 @@ export const ServerTeleportPlugin: Plugin = {
             applyDelta: (_previous, next) => next,
         });
 
-        const reception: TeleportReception = {
+        world.resources.set(TeleportReceptionResource, {
             cursors: new Map(),
-            onConnectionChange: () => {
-                const current = world.resources.get(TeleportReceptionResource);
-                if (!current) return;
-                current.cursors.clear();
-            },
-        };
-        world.resources.set(TeleportReceptionResource, reception);
+        });
         world.addSystem(ServerTeleportSystem);
     },
     remove(world) {
-        world.resources.get(TeleportReceptionResource)?.unsubscribe?.();
         world.removeSystem(ServerTeleportSystem);
         world.resources.delete(TeleportReceptionResource);
     },

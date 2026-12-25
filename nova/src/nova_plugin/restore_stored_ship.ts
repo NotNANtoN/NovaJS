@@ -28,6 +28,10 @@ import { DestructionStartedComponent } from './destruction_state';
 import { JumpStateComponent } from './jump_plugin';
 import { LandingStateComponent } from './landing_state';
 import { PlayerShipSelector } from './player_ship_plugin';
+import {
+    ServerTeleportAckComponent,
+    ServerTeleportComponent,
+} from './server_teleport';
 import { ShipComponent } from './ship_plugin';
 import { TargetComponent } from './target_component';
 
@@ -54,6 +58,8 @@ export const STORED_SHIP_EXCLUDED_COMPONENTS = new Set([
     BoardingStateComponent.name,
     AssistanceRequestComponent.name,
     AssistanceOutcomeComponent.name,
+    ServerTeleportComponent.name,
+    ServerTeleportAckComponent.name,
 ]);
 
 export interface StoredShipRestoreResult {

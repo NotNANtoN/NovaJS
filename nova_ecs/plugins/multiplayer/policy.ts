@@ -140,6 +140,31 @@ replicationPolicies.register(RemoteMovementPresentationComponent, {
     authority: 'local-only',
 });
 
+/**
+ * Predicates (registered by game code) under which the server discards
+ * inbound owner-authored `MovementState` deltas and `inputs` (for example,
+ * while waiting for an owning client to acknowledge a server-authored
+ * respawn teleport so stale pre-respawn wreck poses are neither applied
+ * nor relayed to observers).
+ */
+const ownerMovementHolds: Array<
+    (entity: Entity, timeMs: number, incomingDelta?: EntityDelta) => boolean
+> = [];
+
+export function holdOwnerMovementWhen(
+    predicate: (entity: Entity, timeMs: number, incomingDelta?: EntityDelta) => boolean,
+): void {
+    ownerMovementHolds.push(predicate);
+}
+
+export function ownerMovementHeld(
+    entity: Entity,
+    timeMs: number,
+    incomingDelta?: EntityDelta,
+): boolean {
+    return ownerMovementHolds.some(predicate => predicate(entity, timeMs, incomingDelta));
+}
+
 export function findEntityComponentByName(
     entity: Entity,
     componentName: string,

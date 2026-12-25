@@ -15,8 +15,8 @@ import { EcsEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
-import { MultiplayerData, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
-import { MovementPhysicsComponent, MovementState, MovementStateComponent, MovementType, RemoteMovementPresentationComponent } from 'nova_ecs/plugins/movement_plugin';
+import { MultiplayerData, MultiplayerPhase, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
+import { MovementPhysicsComponent, MovementState, MovementStateComponent, MovementSystem, MovementType, RemoteMovementPresentationComponent } from 'nova_ecs/plugins/movement_plugin';
 import { Time, TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Query } from 'nova_ecs/query';
 import { v4 } from 'uuid';
@@ -1032,7 +1032,9 @@ function resolvePlayerRespawn(
             movement.velocity = new Vector(0, 0);
             movement.accelerating = 0;
             movement.turning = 0;
+            movement.turnBack = false;
             movement.turnTo = null;
+            delete movement.targetSpeed;
         } else {
             const owner = entity.components.get(MultiplayerData)?.owner;
             authorServerTeleport(
@@ -1132,6 +1134,8 @@ const RESPAWN_ARGS = [
 
 const PlayerRespawnSystem = new System({
     name: 'PlayerRespawnSystem',
+    after: [MovementSystem],
+    before: [MultiplayerPhase],
     args: [...RESPAWN_ARGS, Optional(ShipComponent),
         GetWorld, PlatformResource] as const,
     step(time, death, shield, armor, ionization, playerState, movement,
@@ -1187,7 +1191,7 @@ export const DeathPlugin: Plugin = {
         world.addSystem(ShipDeathBlastSystem);
         world.addSystem(PlayerRespawnSystem);
     },
-    remove(world) {
+    async remove(world) {
         world.removeSystem(DamageSystem);
         world.removeSystem(KnockbackSystem);
         world.removeSystem(PlayerDeathSystem);
@@ -1197,5 +1201,6 @@ export const DeathPlugin: Plugin = {
         world.removeSystem(ExplodingFinishedSystem);
         world.removeSystem(ShipDeathBlastSystem);
         world.removeSystem(PlayerRespawnSystem);
+        await world.removePlugin(ServerTeleportPlugin);
     }
 }

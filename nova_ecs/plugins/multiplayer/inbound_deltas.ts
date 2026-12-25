@@ -10,6 +10,7 @@ import {
     captureEntityClientIntents,
     filterEntityDelta,
     mergeContext,
+    ownerMovementHeld,
     policyFor,
     replicatedStateHash,
     restoreEntityClientIntents,
@@ -126,8 +127,14 @@ export function applyInboundEntityDeltas(ctx: InboundMessageContext, message: Me
                             && owner !== comms.uuid
                             && delta !== undefined
                             && containsMovementState(delta);
+                        const movementHeld = isAdmin
+                            && source === owner
+                            && delta !== undefined
+                            && containsMovementState(delta)
+                            && ownerMovementHeld(entity, localTime, delta);
                         const movementCanApply = delta !== undefined
                             && containsMovementState(delta)
+                            && !movementHeld
                             && canApplyMovementInbound(
                                 source,
                                 peerIsAdmin,
@@ -262,7 +269,8 @@ export function applyInboundEntityDeltas(ctx: InboundMessageContext, message: Me
                         if (!entry || entry.data.owner !== source
                             || commands.length === 0
                             || !entry.entity.components.has(MovementStateComponent)
-                            || !entry.entity.components.has(MovementPhysicsComponent)) {
+                            || !entry.entity.components.has(MovementPhysicsComponent)
+                            || ownerMovementHeld(entry.entity, localTime)) {
                             continue;
                         }
                         let record = inputQueues.get(uuid);
