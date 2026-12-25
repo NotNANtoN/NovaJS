@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:hub_ceres 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 148,
+        "h": 148
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 148,
+        "h": 148
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 148,
+      "h": 148
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Ahub_ceres.png"
+  }
+}

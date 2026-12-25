@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:hub_venus 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 132,
+        "h": 132
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 132,
+        "h": 132
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 132,
+      "h": 132
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Ahub_venus.png"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:hub_europa 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 160,
+        "h": 160
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 160,
+        "h": 160
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 160,
+      "h": 160
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Ahub_europa.png"
+  }
+}

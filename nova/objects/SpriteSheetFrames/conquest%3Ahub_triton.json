@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:hub_triton 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 84,
+        "h": 84
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 84,
+        "h": 84
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 84,
+      "h": 84
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Ahub_triton.png"
+  }
+}

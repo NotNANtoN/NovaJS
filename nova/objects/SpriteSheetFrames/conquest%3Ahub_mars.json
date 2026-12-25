@@ -1,0 +1,27 @@
+{
+  "frames": {
+    "conquest:hub_mars 0.png": {
+      "frame": {
+        "x": 0,
+        "y": 0,
+        "w": 168,
+        "h": 168
+      },
+      "rotated": false,
+      "trimmed": false,
+      "sourceSize": {
+        "w": 168,
+        "h": 168
+      }
+    }
+  },
+  "meta": {
+    "format": "RGBA8888",
+    "size": {
+      "w": 168,
+      "h": 168
+    },
+    "scale": "1",
+    "image": "../SpriteSheetImage/conquest%3Ahub_mars.png"
+  }
+}
