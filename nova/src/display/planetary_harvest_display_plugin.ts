@@ -81,7 +81,7 @@ export function formatActiveHarvestHudText(params: {
     return `HARVESTING ${params.commodity}: ${params.usedTons}/${params.capacityTons}t${veinTag}${routeHint}  [G to stop]`;
 }
 
-function findLocalHubPortName(
+export function findLocalHubPortName(
     harvestPlanetId: string,
     harvestPlanetName: string | undefined,
     planets: ReadonlyArray<readonly [
@@ -92,7 +92,17 @@ function findLocalHubPortName(
         unknown,
     ]>,
 ): string | undefined {
-    const harvestHub = resolveMegaPlanetaryHubKey(harvestPlanetId, harvestPlanetName);
+    let resolvedHarvestName = harvestPlanetName;
+    if (!resolvedHarvestName) {
+        for (let i = 0; i < planets.length; i++) {
+            const [, planet, , planetData] = planets[i]!;
+            if (sameResourceId(planet.id, harvestPlanetId)) {
+                resolvedHarvestName = planet.name ?? planetData?.name;
+                break;
+            }
+        }
+    }
+    const harvestHub = resolveMegaPlanetaryHubKey(harvestPlanetId, resolvedHarvestName);
     if (!harvestHub) {
         return undefined;
     }

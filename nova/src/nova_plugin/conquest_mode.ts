@@ -224,6 +224,7 @@ const ConquestBotLifecycleSystem = new System({
             matchElapsedMs,
             systemPlanets,
             telemetry,
+            veinReserves,
         });
         // Never run Tactical AI over stale pre-reset `bots` query rows on a reset tick!
         if (resetPurged) {

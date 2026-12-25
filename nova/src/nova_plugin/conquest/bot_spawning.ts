@@ -36,6 +36,7 @@ import {
     OutfitsState,
     OutfitsStateComponent,
 } from '../outfit_plugin';
+import type { PlanetaryVeinReserveState } from '../planetary_harvest_plugin';
 import {
     LANDING_ASCENT_DURATION_MS,
     LandingStateComponent,
@@ -492,6 +493,7 @@ export interface ConquestBotSpawningParams {
     matchElapsedMs: number;
     systemPlanets: ConquestSystemPlanet[];
     telemetry?: ConquestTelemetryHook;
+    veinReserves?: PlanetaryVeinReserveState;
 }
 
 export interface ConquestBotSpawningResult {
@@ -514,6 +516,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         transferQueue,
         systemPlanets,
         telemetry,
+        veinReserves,
     } = params;
 
     const matchController = resolveConquestMatchController(matchControllerResource);
@@ -546,6 +549,7 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
         runtime.lastBotResetGeneration = currentBotResetGeneration;
         if (matchResetDetected) {
             runtime.matchStartedAt = time.time;
+            veinReserves?.clear();
         }
         return {
             sectorOwner: matchController.getSectorOwner(systemId),

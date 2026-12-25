@@ -1313,18 +1313,22 @@ export class Spaceport extends Menu<Entity> {
                         || hasStoredHangar
                         || autoSellReport.heldOriginItems.length > 0)
                 ) {
-                    const allLocalOversupply = autoSellReport.soldItems.length > 0
+                    const hasSoldItems = autoSellReport.soldItems.length > 0;
+                    const hasExportBonus = (autoSellReport.totalExportBonusCredits ?? 0) > 0;
+                    const allLocalOversupply = hasSoldItems
                         && !hasStoredHangar
                         && autoSellReport.soldItems.every(item => item.provenanceTier === 'local_oversupply');
-                    const noticeTitle = autoSellReport.totalCredits > 0 && hasStoredHangar
+                    const noticeTitle = hasSoldItems && hasStoredHangar
                         ? 'CARGO SOLD & STORED'
                         : allLocalOversupply
                             ? 'LOCAL OVERSUPPLY (-90%)'
-                            : autoSellReport.totalCredits > 0
+                            : hasSoldItems
                                 ? 'CARGO SOLD'
-                                : hasStoredHangar
-                                    ? 'RARE CARGO STORED'
-                                    : 'CARGO HELD';
+                                : hasStoredHangar && hasExportBonus
+                                    ? 'RARE STORED + EXPORT BONUS'
+                                    : hasStoredHangar
+                                        ? 'RARE CARGO STORED'
+                                        : 'CARGO HELD';
                     const collectibleIcons: LandingNoticeCollectibleIcon[] = [];
                     for (const item of storedItems) {
                         const profile = getRareMaterialProfile(item.commodity);

@@ -1,5 +1,6 @@
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
+import { sameResourceId } from '../common/resource_id';
 
 /** Single star-centered system used for FFA Mega-System (`ffa_mega`). */
 export const MEGA_SYSTEM_ID = 'nova:130';
@@ -107,7 +108,7 @@ export const MEGA_SOL_ASTRONOMY_NOTES: Readonly<Record<string, string>> = {
     'conquest:sol_jupiter': 'Gas Giant · 5.20 AU · Great Red Spot & metallic hydrogen',
     'conquest:sol_saturn': 'Gas Giant · 9.58 AU · Cassini ice rings & helium-3 clouds',
     'conquest:sol_uranus': 'Ice Giant · 19.2 AU · Tilted cyan atmosphere & vertical ring',
-    'conquest:sol_neptune': 'Ice Giant · 30.1 AU · Supersonic cobalt storms & exotic ice',
+    'conquest:sol_neptune': 'Ice Giant · 30.1 AU · Supersonic cobalt storms & metallic hydrogen',
 };
 
 export const MEGA_SOL_PLANET_SUBTITLES: Readonly<Record<string, string>> = {
@@ -203,7 +204,7 @@ export const MEGA_SOL_MOON_SPECS: Readonly<Record<string, MegaMoonSpec>> = {
     europa: {
         parentName: 'Jupiter',
         parentIdHint: 'conquest:sol_jupiter',
-        offset: [-260, -145],
+        offset: [-420, -240],
         note: 'Moon of Jupiter · Fractured ice crust & subsurface ocean',
     },
     ganymede: {
@@ -403,17 +404,49 @@ export function resolveMegaPlanetaryHubKey(
     return undefined;
 }
 
+function lookupOrbitById(
+    orbits: ReadonlyMap<string, readonly [number, number]> | undefined,
+    id: string,
+): readonly [number, number] | undefined {
+    if (!orbits) return undefined;
+    const exact = orbits.get(id);
+    if (exact) return exact;
+    for (const [key, pos] of orbits) {
+        if (sameResourceId(key, id)) {
+            return pos;
+        }
+    }
+    return undefined;
+}
+
+function lookupNameById(
+    names: ReadonlyMap<string, string> | undefined,
+    id: string,
+): string | undefined {
+    if (!names) return undefined;
+    const exact = names.get(id);
+    if (exact) return exact;
+    for (const [key, name] of names) {
+        if (sameResourceId(key, id)) {
+            return name;
+        }
+    }
+    return undefined;
+}
+
 /**
  * Pure synchronous orbital position resolver for any Sol Mega-System stellar:
  * retail Sol stellars (via `retailResolvedOrbits` or Earth slot 0 fallback),
  * custom Sol planets (`MEGA_SOL_ORBIT_POSITIONS`), Sol dwarf planets
- * (`MEGA_DWARF_ORBIT_POSITIONS`), and Sol moons (`parentPos + offset`).
+ * (`MEGA_DWARF_ORBIT_POSITIONS`), and Sol moons (`parentPos + offset`, matching
+ * parent planets by name via `retailPlanetNames` before falling back to ID hints).
  */
 export function resolveMegaAnyStellarPosition(
     planetId: string,
     retailResolvedOrbits?: ReadonlyMap<string, readonly [number, number]>,
+    retailPlanetNames?: ReadonlyMap<string, string>,
 ): readonly [number, number] | undefined {
-    const directRetail = retailResolvedOrbits?.get(planetId);
+    const directRetail = lookupOrbitById(retailResolvedOrbits, planetId);
     if (directRetail) {
         return directRetail;
     }
@@ -422,16 +455,30 @@ export function resolveMegaAnyStellarPosition(
     if (directCustom) {
         return directCustom;
     }
-    if (normalizedId === 'nova:128') {
+    if (sameResourceId(normalizedId, 'nova:128')) {
         return MEGA_PLANET_ORBIT_SLOTS[0];
     }
+    const retailName = lookupNameById(retailPlanetNames, planetId);
     const moonSpec = getMegaMoonSpecById(normalizedId)
-        ?? (normalizedId === 'nova:160' ? MEGA_SOL_MOON_SPECS['europa'] : undefined);
+        ?? getMegaMoonSpec(retailName)
+        ?? (sameResourceId(normalizedId, 'nova:160') ? MEGA_SOL_MOON_SPECS['europa'] : undefined);
     if (moonSpec) {
         const hubKey = moonSpec.parentName.toLowerCase();
+        let parentPos: readonly [number, number] | undefined;
+        if (retailResolvedOrbits && retailPlanetNames) {
+            for (const [id, name] of retailPlanetNames) {
+                if (name.trim().toLowerCase() === hubKey) {
+                    const matched = lookupOrbitById(retailResolvedOrbits, id);
+                    if (matched) {
+                        parentPos = matched;
+                        break;
+                    }
+                }
+            }
+        }
         const retailParentId = MEGA_RETAIL_PARENT_ID_BY_HUB[hubKey];
-        const parentPos = (retailParentId ? retailResolvedOrbits?.get(retailParentId) : undefined)
-            ?? retailResolvedOrbits?.get(moonSpec.parentIdHint)
+        parentPos ??= (retailParentId ? lookupOrbitById(retailResolvedOrbits, retailParentId) : undefined)
+            ?? lookupOrbitById(retailResolvedOrbits, moonSpec.parentIdHint)
             ?? megaCustomPlanetOrbitPosition(moonSpec.parentIdHint)
             ?? (hubKey === 'earth' ? MEGA_PLANET_ORBIT_SLOTS[0] : undefined);
         if (parentPos) {

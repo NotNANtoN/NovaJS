@@ -367,7 +367,7 @@ describe('Rule-based bot dogfighting improvements', () => {
         const saturn = MEGA_SOL_ORBIT_POSITIONS['conquest:sol_saturn']!;
 
         expect(Math.hypot(luna[0] - earth[0], luna[1] - earth[1])).toBeCloseTo(Math.hypot(440, -250), 1);
-        expect(Math.hypot(europa[0] - jupiter[0], europa[1] - jupiter[1])).toBeCloseTo(Math.hypot(-260, -145), 1);
+        expect(Math.hypot(europa[0] - jupiter[0], europa[1] - jupiter[1])).toBeCloseTo(Math.hypot(-420, -240), 1);
         expect(Math.hypot(titan[0] - saturn[0], titan[1] - saturn[1])).toBeCloseTo(Math.hypot(-265, -165), 1);
         // "Titan Station" is NOT treated as Saturn's moon; it gets an independent regular slot
         expect(Math.hypot(titanStation[0] - saturn[0], titanStation[1] - saturn[1])).toBeGreaterThan(600);

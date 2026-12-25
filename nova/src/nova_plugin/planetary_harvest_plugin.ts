@@ -403,7 +403,7 @@ export function findInhabitedPortInHarvestRange(
         if (!isStation && !isStellarInhabited(meta)) {
             continue;
         }
-        const maxRange = estimatePlanetRadius(hull) + HARVEST_ORBIT_MARGIN;
+        const maxRange = planetaryHarvestMaxRange(estimatePlanetRadius(hull));
         const distance = Math.hypot(
             wrappedDelta(planetMov.position.x, shipPosition.x),
             wrappedDelta(planetMov.position.y, shipPosition.y),
@@ -680,12 +680,18 @@ export const ServerPlanetaryHarvestSystem = new System({
             return;
         }
 
+        const requestedPlanetId = request.planetId.trim();
+        if (!requestedPlanetId) {
+            stopHarvest(true);
+            return;
+        }
+
         const candidate = findHarvestablePlanet(
             movement.position,
             planets,
             playerState,
             systemId,
-            request.planetId || undefined,
+            requestedPlanetId,
         );
         if (!candidate) {
             const wasActive = entity.components.get(HarvestBeamStateComponent)?.active;
@@ -693,11 +699,15 @@ export const ServerPlanetaryHarvestSystem = new System({
             return;
         }
 
+        const existing = entity.components.get(HarvestBeamStateComponent);
         const nowMs = time.time;
         let veinStatus = veinReserves?.getVeinStatus(candidate.planet.id, nowMs);
         let interval = harvestIntervalMs(outfits, veinStatus?.intervalMultiplier ?? 1);
         const dtMs = Math.min(100, Math.max(0, time.delta_ms || 16));
-        let accum = (runtime.accumMsByShip.get(shipUuid) ?? 0) + dtMs;
+        const switchedPlanet = Boolean(
+            existing?.active && !sameResourceId(existing.planetId, candidate.planet.id),
+        );
+        let accum = (switchedPlanet ? 0 : (runtime.accumMsByShip.get(shipUuid) ?? 0)) + dtMs;
         let extracted = 0;
 
         while (accum >= interval && getFreeSpace(playerState) > 0) {
@@ -735,7 +745,6 @@ export const ServerPlanetaryHarvestSystem = new System({
         runtime.accumMsByShip.set(shipUuid, accum);
         const progress = Math.min(1, Math.max(0, Math.round((accum / interval) * 20) / 20));
         const veinState: HarvestVeinState = veinStatus?.veinState ?? 'rich';
-        const existing = entity.components.get(HarvestBeamStateComponent);
         if (
             !existing
             || !existing.active

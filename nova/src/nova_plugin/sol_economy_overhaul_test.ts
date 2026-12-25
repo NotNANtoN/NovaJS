@@ -1,4 +1,6 @@
 import 'jasmine';
+import * as fs from 'fs';
+import * as path from 'path';
 import { MockGameData } from 'novadatainterface/MockGameData';
 import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
@@ -12,11 +14,19 @@ import { MovementPlugin, MovementStateComponent } from 'nova_ecs/plugins/movemen
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimePlugin, TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
-import { formatActiveHarvestHudText } from '../display/planetary_harvest_display_plugin';
+import {
+    findLocalHubPortName,
+    formatActiveHarvestHudText,
+} from '../display/planetary_harvest_display_plugin';
 import { buildPlanetInspectorSummary } from '../display/mega_system_map';
 import { ARENA_PORT_DEFENSE_ORBIT_RADIUS } from './arena_protection_component';
 import { AsteroidPlugin, OreComponent } from './asteroid_plugin';
-import { CombatLedger, copyCombatResources, noteServerHolds } from './combat_resources';
+import {
+    applyCombatReceipt,
+    CombatLedger,
+    copyCombatResources,
+    noteServerHolds,
+} from './combat_resources';
 import {
     conquestStationBonusPercent,
     evaluateConquestLandingAutoSell,
@@ -33,6 +43,7 @@ import {
     FEDERATION_GOVT,
 } from './conquest_config';
 import { ConquestMatchController } from './conquest_match';
+import { stepConquestBotSpawning } from './conquest/bot_spawning';
 import {
     setBotIdAiBackendOverride,
     setBotIdAiModelOverride,
@@ -42,11 +53,12 @@ import {
     createConquestRuntimeState,
 } from './conquest/runtime';
 import { stepConquestTacticalAI } from './conquest/tactical_ai';
-import { EntityBudgetPlugin } from './entity_budget';
+import { createEntityBudget, EntityBudgetPlugin } from './entity_budget';
 import { GameDataResource } from './game_data_resource';
 import { JettisonPlugin, JettisonRequestComponent } from './jettison_plugin';
 import {
     MEGA_DWARF_ORBIT_POSITIONS,
+    MEGA_SOL_ASTRONOMY_NOTES,
     MEGA_SOL_ORBIT_POSITIONS,
     resolveMegaAnyStellarPosition,
     resolveMegaPlanetaryHubKey,
@@ -56,6 +68,7 @@ import {
 import { PlanetComponent } from './planet_plugin';
 import {
     findHarvestablePlanet,
+    findInhabitedPortInHarvestRange,
     HARVEST_BASE_INTERVAL_MS,
     HARVEST_MIN_INTERVAL_MS,
     HarvestBeamStateCodec,
@@ -323,6 +336,7 @@ describe('Sol Mega-System Economy Overhaul', () => {
         });
         expect(jupToMarsStored.report.totalTonsStored).toBe(3);
         expect(jupToMarsStored.report.storedHangarItems?.[0]?.commodity).toBe('Metallic Hydrogen');
+        expect(jupToMarsStored.report.totalExportBonusCredits).toBe(Math.round(3 * 6_600 * (expectedJupMarsMult - 1)));
 
         const jupToMarsSold = evaluateConquestLandingAutoSell({
             holds: [{ commodity: 'Metallic Hydrogen', tons: 3, isMissionCargo: false, originPlanetId: 'nova:159', originSystemId: 'nova:130' }],
@@ -349,6 +363,7 @@ describe('Sol Mega-System Economy Overhaul', () => {
             storeRaresInHangar: true,
         });
         expect(edToEarthStored.report.totalTonsStored).toBe(2);
+        expect(edToEarthStored.report.totalExportBonusCredits).toBe(Math.round(2 * 12_000 * (expectedEdEarthMult - 1)));
 
         const edToEarthSold = evaluateConquestLandingAutoSell({
             holds: [{ commodity: 'Exotic Matter', tons: 2, isMissionCargo: false, originPlanetId: 'conquest:dwarf_2026_ed138', originSystemId: 'nova:130' }],
@@ -486,11 +501,497 @@ describe('Sol Mega-System Economy Overhaul', () => {
             revision: authority.balance.revision,
             state: clientState,
         });
+        const edPos = resolveMegaAnyStellarPosition('conquest:dwarf_2026_ed138', orbits)!;
+        const earthPos = orbits.get('nova:128')!;
+        const edEarthDist = Math.hypot(earthPos[0] - edPos[0], earthPos[1] - edPos[1]);
+        const edEarthMult = 1 + ((edEarthDist - 2_200) / (4_200 - 2_200)) * 0.55;
+        const expectedExportBonus = Math.round(2 * 12_000 * (edEarthMult - 1));
+        const expectedLunaScrap = Math.round(4 * 1_900 * 0.10);
         expect(receipt.autoSellReport?.totalTonsSold).toBe(4);
-        expect(receipt.autoSellReport?.totalCredits).toBe(Math.round(4 * 1_900 * 0.10));
+        expect(receipt.autoSellReport?.totalExportBonusCredits).toBe(expectedExportBonus);
+        expect(receipt.autoSellReport?.totalCredits).toBe(expectedLunaScrap + expectedExportBonus);
         expect(receipt.autoSellReport?.soldItems[0]?.provenanceTier).toBe('local_oversupply');
         expect(receipt.autoSellReport?.totalTonsStored).toBe(2);
         expect(receipt.planetHangar?.['nova:128']?.['Exotic Matter']).toBe(2);
+
+        // Selling stored Exotic Matter via sell_hangar pays base 1.00x; total with open's export bonus equals full Cross-Sol payout!
+        applyCombatReceipt(clientState, receipt);
+        const sellReceipt = await ledger.transact('pilot-mega', {
+            action: 'sell_hangar',
+            planet: 'nova:128',
+            item: 'Exotic Matter',
+            quantity: 2,
+            revision: authority.balance.revision,
+            state: clientState,
+        });
+        expect(sellReceipt.soldHangarCredits).toBe(24_000);
+        expect(expectedExportBonus + sellReceipt.soldHangarCredits!).toBe(Math.round(2 * 12_000 * edEarthMult));
+    });
+
+    it('gates Sol Mega-System provenance strictly to isMegaSystem=true so Team Conquest & FFA Corridor never suffer local oversupply', () => {
+        // Non-Mega provenance check immediately returns standard 1.00x even for Jupiter -> Europa!
+        const nonMegaProv = evaluatePlanetaryCargoProvenance({
+            originPlanetId: 'nova:159',
+            originPlanetName: 'Jupiter',
+            landedPlanetId: 'nova:160',
+            landedPlanetName: 'Europa',
+            isMegaSystem: false,
+            originPosition: [0, 0],
+            landedPosition: [200, 0],
+        });
+        expect(nonMegaProv).toEqual({
+            isLocalOversupply: false,
+            multiplier: 1,
+            tier: 'standard',
+        });
+
+        // Team Conquest / FFA Corridor station sale of Jupiter -> Europa gets full 1.00x + Station +25% and stores rares in Hangar
+        const nonMegaSale = evaluateConquestLandingAutoSell({
+            holds: [
+                { commodity: 'Silicates', tons: 4, isMissionCargo: false, originPlanetId: 'nova:159', originSystemId: 'nova:130' },
+                { commodity: 'Metallic Hydrogen', tons: 2, isMissionCargo: false, originPlanetId: 'nova:159', originSystemId: 'nova:130' },
+            ],
+            landedPlanetId: 'nova:160',
+            landedPlanetName: 'Europa',
+            landedSystemId: 'nova:130',
+            landedIsStation: true,
+            landedInhabited: true,
+            isMegaSystem: false,
+            storeRaresInHangar: true,
+        });
+        expect(nonMegaSale.report.totalTonsSold).toBe(4);
+        expect(nonMegaSale.report.totalCredits).toBe(Math.round(4 * 900 * 1.25));
+        expect(nonMegaSale.report.soldItems[0]?.bonusPercent).toBe(25);
+        expect(nonMegaSale.report.soldItems[0]?.provenanceTier).toBeUndefined();
+        expect(nonMegaSale.report.totalTonsStored).toBe(2);
+        expect(nonMegaSale.report.storedHangarItems?.[0]?.commodity).toBe('Metallic Hydrogen');
+
+        // Team Conquest (non-Mega) bot carrying nova:159 cargo chooses nearby nova:160 station without any Mega local-oversupply penalty
+        const nonMegaGameData = new MockGameData();
+        nonMegaGameData.data.Ship.map.set('nova:128', {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            cargoCapacity: 10,
+            cost: 10_000,
+        });
+        const nonMegaPlanets: ConquestSystemPlanet[] = [
+            { uuid: 'europa', id: 'nova:160', name: 'Europa', position: new Position(200, 0), radius: 60, canLand: true, isStation: true, inhabited: true },
+            { uuid: 'mars', id: 'nova:158', name: 'Mars', position: new Position(3_000, 0), radius: 75, canLand: true, isStation: false, inhabited: true },
+        ];
+        const tcBotState = {
+            botId: 'bot-tc-hauler',
+            callsign: 'TC Hauler',
+            mode: 'haul' as const,
+            factionGovt: FEDERATION_GOVT,
+            homeSystem: 'nova:130',
+            tier: 0,
+            gatheredCredits: 0,
+            lastModeSwitchAt: 0,
+            upgradePending: false,
+            carriedCargo: [{
+                commodity: 'Silicates',
+                tons: 6,
+                originPlanetId: 'nova:159',
+                originSystemId: 'nova:130',
+            }],
+        };
+        const tcBotEntity = new Entity('bot-tc-hauler')
+            .addComponent(ConquestBotComponent, tcBotState)
+            .addComponent(ShipComponent, { id: 'nova:128' })
+            .addComponent(TargetComponent, { target: undefined })
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+        stepConquestTacticalAI({
+            gameData: nonMegaGameData,
+            systemId: 'nova:130',
+            time: { time: 5_000, delta_ms: 50, delta_s: 0.05, frame: 1 },
+            entities: new Map([['bot-tc-hauler', tcBotEntity]]),
+            bots: [[
+                'bot-tc-hauler',
+                tcBotState,
+                tcBotEntity.components.get(MovementStateComponent)!,
+                undefined,
+                tcBotEntity.components.get(ShipComponent)!,
+                tcBotEntity.components.get(TargetComponent)!,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                tcBotEntity,
+                nonMegaGameData.data.Ship.getCached('nova:128'),
+                undefined,
+            ]],
+            asteroids: [],
+            ores: [],
+            projectiles: [],
+            ships: [],
+            provocations: undefined,
+            runtime: createConquestRuntimeState(),
+            systemPlanets: nonMegaPlanets,
+            sectorOwner: 'federation',
+            matchController: new ConquestMatchController({ ruleset: 'conquest' }),
+        });
+        expect(tcBotEntity.components.get(ConquestBotBrainComponent)?.haulPlanetId).toBe('nova:160');
+    });
+
+    it('prevents regional rare Hangar laundering (Ceres->Earth sells at regional rate) and pays Cross-Sol Export Bonus on Hangar-stored rares (2026 ED138->Mars)', async () => {
+        const retailOrbits = buildRetailSolOrbits();
+        const resolvePos = (id: string) => resolveMegaAnyStellarPosition(id, retailOrbits);
+        const earthPos = resolvePos('nova:128')!;
+        const marsPos = resolvePos('nova:158')!;
+        const ceresPos = resolvePos('conquest:dwarf_ceres')!;
+        const ceresEarthDist = Math.hypot(earthPos[0] - ceresPos[0], earthPos[1] - ceresPos[1]);
+        const expectedCeresMult = 0.50 + ((ceresEarthDist - 700) / (2_200 - 700)) * 0.50;
+        expect(expectedCeresMult).toBeLessThan(1);
+
+        // 1. Ceres Platinum-Group Metals (rare) -> Earth (~1,417u, regional ~0.74x):
+        //    MUST NOT auto-store in Hangar (closes regional -> 1.00x laundering!) — auto-sells at true regional rate!
+        const ceresToEarth = evaluateConquestLandingAutoSell({
+            holds: [{ commodity: 'Platinum-Group Metals', tons: 3, isMissionCargo: false, originPlanetId: 'conquest:dwarf_ceres', originSystemId: 'nova:130' }],
+            landedPlanetId: 'nova:128',
+            landedPlanetName: 'Earth',
+            isMegaSystem: true,
+            landedPosition: earthPos,
+            resolveOriginPosition: resolvePos,
+            storeRaresInHangar: true,
+        });
+        expect(ceresToEarth.report.storedHangarItems).toBeUndefined();
+        expect(ceresToEarth.report.totalTonsStored).toBeUndefined();
+        expect(ceresToEarth.report.totalTonsSold).toBe(3);
+        expect(ceresToEarth.report.totalCredits).toBe(Math.round(3 * 5_600 * expectedCeresMult));
+        expect(ceresToEarth.report.soldItems[0]?.provenanceTier).toBe('regional');
+
+        // 2. 2026 ED138 Exotic Matter -> Mars (> 4,200u -> 1.55x) end-to-end through CombatLedger open + sell_hangar:
+        const gameData = new MockGameData();
+        for (const p of [
+            { id: 'nova:128', name: 'Earth', flags: 0x0001, canLand: true, inhabited: true },
+            { id: 'nova:158', name: 'Mars', flags: 0x0001, canLand: true, inhabited: true },
+            { id: 'nova:159', name: 'Jupiter', flags: 0x0020, canLand: false, inhabited: false },
+            { id: 'nova:160', name: 'Europa', flags: 0x0001, canLand: true, inhabited: true },
+        ]) {
+            gameData.data.Planet.map.set(p.id, { ...getDefaultPlanetData(), ...p, position: [0, 0] });
+        }
+        gameData.data.System.map.set('nova:130', {
+            ...getDefaultSystemData(),
+            id: 'nova:130',
+            name: 'Sol',
+            planets: ['nova:128', 'nova:158', 'nova:159', 'nova:160'],
+        });
+        gameData.data.Ship.map.set('nova:128', {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            cargoCapacity: 30,
+            fuelCapacity: 300,
+            cost: 10_000,
+        });
+        const initial = createInitialPlayerState();
+        initial.gameMode = 'ffa_mega';
+        initial.credits = 5_000;
+        initial.cargoCapacity = 30;
+        initial.currentSystem = 'nova:130';
+        const store = {
+            get: async () => structuredClone(initial),
+            saveCombatResources: () => 1,
+        } as unknown as PlayerStorePort;
+        const ledger = new CombatLedger(store, gameData);
+        ledger.setArenaMatchController('ffa_mega', new ConquestMatchController({ ruleset: 'ffa_mega' }));
+        const authority = await ledger.get('pilot-cross-sol');
+        authority.system = 'nova:130';
+        authority.position = [...marsPos];
+
+        noteServerHolds('peer-cross-sol', [
+            { commodity: 'Exotic Matter', tons: 2, isMissionCargo: false, originPlanetId: 'conquest:dwarf_2026_ed138', originSystemId: 'nova:130' },
+        ], ledger.reconciliation, authority);
+        const clientState = structuredClone(initial);
+        clientState.combatResources = copyCombatResources(authority.balance);
+
+        const openReceipt = await ledger.transact('pilot-cross-sol', {
+            action: 'open',
+            planet: 'nova:158',
+            revision: authority.balance.revision,
+            state: clientState,
+        });
+        // Base value = 24,000 stored in Mars Hangar; +55% export premium (+13,200 cr) paid immediately!
+        expect(openReceipt.autoSellReport?.totalTonsStored).toBe(2);
+        expect(openReceipt.autoSellReport?.totalExportBonusCredits).toBe(13_200);
+        expect(openReceipt.autoSellReport?.totalCredits).toBe(13_200);
+        expect(openReceipt.credits).toBe(5_000 + 13_200);
+        expect(openReceipt.planetHangar?.['nova:158']?.['Exotic Matter']).toBe(2);
+        const receiptText = formatConquestAutoSellReceipt(openReceipt.autoSellReport!, 'Mars');
+        expect(receiptText).toContain('Cross-Sol +55% export bonus paid');
+        expect(receiptText).toContain('Cross-Sol export bonus paid: +13,200 cr');
+
+        applyCombatReceipt(clientState, openReceipt);
+        const sellReceipt = await ledger.transact('pilot-cross-sol', {
+            action: 'sell_hangar',
+            planet: 'nova:158',
+            item: 'Exotic Matter',
+            quantity: 2,
+            revision: authority.balance.revision,
+            state: clientState,
+        });
+        expect(sellReceipt.soldHangarCredits).toBe(24_000);
+        expect(sellReceipt.credits).toBe(5_000 + 37_200); // exact 2 * 12,000 * 1.55!
+    });
+
+    it('resolves non-default retail parent IDs by name (e.g. Mars=nova:1281), keeps Europa clear of Jupiter, and updates lore text', () => {
+        // Non-default retail Mars ID ('nova:1281') resolved via retailPlanetNames + sameResourceId
+        const customOrbits = new Map<string, [number, number]>([
+            ['nova:128', [1_450, 0]],
+            ['nova:1281', [2_000, -1_000]],
+        ]);
+        const customNames = new Map<string, string>([
+            ['nova:128', 'Earth'],
+            ['nova:1281', 'Mars'],
+        ]);
+        expect(resolveMegaAnyStellarPosition('conquest:moon_phobos', customOrbits, customNames))
+            .toEqual([2_400, -1_240]);
+        expect(resolveMegaAnyStellarPosition('conquest:moon_deimos', customOrbits, customNames))
+            .toEqual([1_560, -740]);
+        expect(resolveMegaAnyStellarPosition('1281', customOrbits, customNames))
+            .toEqual([2_000, -1_000]);
+
+        // Europa Trade Station sits 483.7u from Jupiter (clear of 220u safe orbit + hull/harvest ring) and 489u from Callisto
+        const retailOrbits = buildRetailSolOrbits();
+        const jupPos = resolveMegaAnyStellarPosition('nova:159', retailOrbits)!;
+        const eurPos = resolveMegaAnyStellarPosition('nova:160', retailOrbits)!;
+        const calPos = resolveMegaAnyStellarPosition('conquest:moon_callisto', retailOrbits)!;
+        expect(Math.hypot(eurPos[0] - jupPos[0], eurPos[1] - jupPos[1])).toBeCloseTo(Math.hypot(-420, -240), 1);
+        expect(Math.hypot(eurPos[0] - jupPos[0], eurPos[1] - jupPos[1])).toBeGreaterThan(450);
+        expect(Math.hypot(eurPos[0] - calPos[0], eurPos[1] - calPos[1])).toBeGreaterThan(450);
+
+        // Updated astronomy notes & Luna landingDesc match re-tiered commodities
+        expect(MEGA_SOL_ASTRONOMY_NOTES['conquest:sol_neptune']).toContain('metallic hydrogen');
+        expect(MEGA_SOL_ASTRONOMY_NOTES['conquest:sol_neptune']).not.toContain('exotic ice');
+        const lunaJson = JSON.parse(
+            fs.readFileSync(path.resolve(process.cwd(), 'nova/objects/Planet/conquest%3Amoon_luna.json'), 'utf8'),
+        ) as { landingDesc: string };
+        expect(lunaJson.landingDesc).toContain('ilmenite');
+        expect(lunaJson.landingDesc.toLowerCase()).not.toContain('helium-3');
+    });
+
+    it('clears PlanetaryVeinReserveResource on match reset and prevents Pluto->Charon accumulator carryover bursts', () => {
+        // 1. Match reset clears planetary vein reserves
+        const veins = new PlanetaryVeinReserveState();
+        veins.consume('conquest:moon_luna', 40, 1_000);
+        expect(veins.getVeinStatus('conquest:moon_luna', 1_000).veinState).toBe('strained');
+
+        const matchController = new ConquestMatchController({ ruleset: 'ffa_mega' });
+        const runtime = createConquestRuntimeState();
+        runtime.lastMatchGeneration = matchController.getMatchGeneration();
+        runtime.lastBotResetGeneration = matchController.getBotResetGeneration();
+        matchController.resetMatch(2_000);
+
+        const spawnResult = stepConquestBotSpawning({
+            gameData: new MockGameData(),
+            systemId: 'nova:130',
+            time: { time: 2_000, delta_ms: 50, delta_s: 0.05, frame: 1 },
+            entities: new Map(),
+            budget: createEntityBudget(),
+            players: [],
+            bots: [],
+            ships: [],
+            runtime,
+            matchControllerResource: matchController,
+            transferQueue: undefined,
+            matchStartedAt: 0,
+            matchElapsedMs: 2_000,
+            systemPlanets: [],
+            veinReserves: veins,
+        });
+        expect(spawnResult.resetPurged).toBeTrue();
+        expect(veins.getVeinStatus('conquest:moon_luna', 2_000)).toEqual({
+            reserve: 30,
+            veinState: 'rich',
+            intervalMultiplier: 1.0,
+        });
+
+        // 2. Cross-planet harvest switch (depleted Pluto -> fresh Charon) resets accum to 0 (no multi-ton burst!)
+        const world = new World('pluto-charon-carryover-test');
+        world.resources.set(GameDataResource, new MockGameData());
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(SystemIdResource, CONQUEST_SOL_SYSTEM);
+        world.resources.set(ServerReconciliationResource, new ServerReconciliationStore());
+        world.addPlugin(TimePlugin);
+        world.addPlugin(DeltaPlugin);
+        world.addPlugin(MovementPlugin);
+        world.addPlugin(PlanetaryHarvestPlugin);
+
+        const time = world.resources.get(TimeResource)!;
+        time.fixedDelta_ms = 100;
+        time.time = 10_000;
+        const worldVeins = world.resources.get(PlanetaryVeinReserveResource)!;
+        // Drain Pluto into depleted (4.0x = 4,800ms per ton) while Charon stays fresh (1.0x = 1,200ms per ton)
+        worldVeins.consume('conquest:dwarf_pluto', 65, time.time);
+        expect(worldVeins.getVeinStatus('conquest:dwarf_pluto', time.time).veinState).toBe('depleted');
+
+        world.entities.set('pluto', new Entity('pluto')
+            .addComponent(PlanetComponent, { id: 'conquest:dwarf_pluto', name: 'Pluto', canLand: false, inhabited: false, flags: 0x0020 })
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            }));
+        world.entities.set('charon', new Entity('charon')
+            .addComponent(PlanetComponent, { id: 'conquest:moon_charon', name: 'Charon', canLand: false, inhabited: false, flags: 0x0020 })
+            .addComponent(MovementStateComponent, {
+                position: new Position(105, -68),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            }));
+
+        const pState = createInitialPlayerState();
+        pState.gameMode = 'ffa_mega';
+        pState.cargoCapacity = 10;
+        const miner = new Entity('miner')
+            .addComponent(PlayerStateComponent, pState)
+            .addComponent(MultiplayerData, { owner: 'peer-switch' })
+            .addComponent(MovementStateComponent, {
+                position: new Position(50, -30),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            })
+            .addComponent(HarvestRequestComponent, { active: true, planetId: 'conquest:dwarf_pluto', sequence: 1 });
+        world.entities.set('miner', miner);
+
+        // Build 4,500ms of accumulator on depleted Pluto (0t extracted yet since 4,800ms needed)
+        for (let i = 0; i < 45; i++) {
+            time.time += 100;
+            world.step();
+        }
+        expect(pState.holds.length).toBe(0);
+        expect(miner.components.get(HarvestBeamStateComponent)?.planetId).toBe('conquest:dwarf_pluto');
+        expect(miner.components.get(HarvestBeamStateComponent)?.veinState).toBe('depleted');
+
+        // Switch immediately to fresh Charon -> accum MUST reset to 0 (0t burst on switch tick, 1t only after full 1,200ms!)
+        miner.components.set(HarvestRequestComponent, { active: true, planetId: 'conquest:moon_charon', sequence: 2 });
+        time.time += 100;
+        world.step();
+        expect(pState.holds.length).toBe(0);
+        expect(miner.components.get(HarvestBeamStateComponent)?.planetId).toBe('conquest:moon_charon');
+        expect(miner.components.get(HarvestBeamStateComponent)?.veinState).toBe('rich');
+
+        // 10 more ticks (1,100ms total on Charon) -> still 0t; 12th tick (1,200ms) -> exactly 1t!
+        for (let i = 0; i < 10; i++) {
+            time.time += 100;
+            world.step();
+        }
+        expect(pState.holds.length).toBe(0);
+        time.time += 100;
+        world.step();
+        expect(pState.holds.length).toBe(1);
+        expect(pState.holds[0]!.tons).toBe(1);
+        expect(pState.holds[0]!.originPlanetId).toBe('conquest:moon_charon');
+
+        // Empty request.planetId must be rejected cleanly by ServerPlanetaryHarvestSystem
+        miner.components.set(HarvestRequestComponent, { active: true, planetId: '', sequence: 3 });
+        time.time += 100;
+        world.step();
+        expect(miner.components.has(HarvestBeamStateComponent)).toBeFalse();
+
+        // 3. Bot cross-planet harvest switch (Pluto -> Charon) also resets botHarvestAccumMsByBot to 0
+        const botGameData = new MockGameData();
+        botGameData.data.Ship.map.set('nova:128', {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            cargoCapacity: 10,
+            cost: 10_000,
+        });
+        const botRuntime = createConquestRuntimeState();
+        botRuntime.botHarvestAccumMsByBot.set('bot-switch', 4_500);
+        const switchBotState = {
+            botId: 'bot-switch',
+            callsign: 'Switch Bot',
+            mode: 'harvest' as const,
+            factionGovt: FEDERATION_GOVT,
+            homeSystem: 'nova:130',
+            tier: 0,
+            gatheredCredits: 0,
+            lastModeSwitchAt: 0,
+            upgradePending: false,
+            carriedCargo: [],
+        };
+        const switchBotEntity = new Entity('bot-switch')
+            .addComponent(ConquestBotComponent, switchBotState)
+            .addComponent(ConquestBotBrainComponent, { harvestPlanetId: 'conquest:moon_charon' })
+            .addComponent(HarvestBeamStateComponent, {
+                active: true,
+                planetId: 'conquest:dwarf_pluto',
+                planetUuid: 'pluto',
+                commodity: 'Helium-3 Isotope',
+                rarity: 'rare',
+                progress: 0.9,
+                veinState: 'depleted',
+            })
+            .addComponent(ShipComponent, { id: 'nova:128' })
+            .addComponent(TargetComponent, { target: undefined })
+            .addComponent(MovementStateComponent, {
+                position: new Position(100, -65),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+        const botSwitchPlanets: ConquestSystemPlanet[] = [
+            { uuid: 'pluto', id: 'conquest:dwarf_pluto', name: 'Pluto', position: new Position(0, 0), radius: 50, canLand: false, isStation: false, inhabited: false },
+            { uuid: 'charon', id: 'conquest:moon_charon', name: 'Charon', position: new Position(105, -68), radius: 40, canLand: false, isStation: false, inhabited: false },
+        ];
+        setBotIdAiBackendOverride('bot-switch', 'heuristic');
+        try {
+            stepConquestTacticalAI({
+                gameData: botGameData,
+                systemId: 'nova:130',
+                time: { time: 5_000, delta_ms: 50, delta_s: 0.05, frame: 1 },
+                entities: new Map([['bot-switch', switchBotEntity]]),
+                bots: [[
+                    'bot-switch',
+                    switchBotState,
+                    switchBotEntity.components.get(MovementStateComponent)!,
+                    undefined,
+                    switchBotEntity.components.get(ShipComponent)!,
+                    switchBotEntity.components.get(TargetComponent)!,
+                    undefined,
+                    undefined,
+                    undefined,
+                    undefined,
+                    switchBotEntity,
+                    botGameData.data.Ship.getCached('nova:128'),
+                    undefined,
+                ]],
+                asteroids: [],
+                ores: [],
+                projectiles: [],
+                ships: [],
+                provocations: undefined,
+                runtime: botRuntime,
+                systemPlanets: botSwitchPlanets,
+                sectorOwner: 'neutral',
+                matchController,
+                veinReserves: worldVeins,
+            });
+        } finally {
+            setBotIdAiBackendOverride('bot-switch', undefined);
+        }
+        // Accumulator reset from 4,500ms -> 50ms on Charon switch (zero multi-ton burst!)
+        expect(switchBotState.carriedCargo.length).toBe(0);
+        expect(botRuntime.botHarvestAccumMsByBot.get('bot-switch')).toBe(50);
+        expect(switchBotEntity.components.get(HarvestBeamStateComponent)?.planetId).toBe('conquest:moon_charon');
     });
 
     it('preserves conquest:moon_luna originPlanetId across jettison and re-scoop outside Earth so origin cannot be laundered', () => {
@@ -689,6 +1190,20 @@ describe('Sol Mega-System Economy Overhaul', () => {
         ] as const;
         expect(findHarvestablePlanet({ x: 180, y: 0 }, rows, undefined, 'nova:130')).toBeUndefined();
         expect(findHarvestablePlanet({ x: 160, y: 0 }, rows, undefined, 'nova:130')?.planet.id).toBe('conquest:moon_luna');
+
+        // findInhabitedPortInHarvestRange also uses planetaryHarvestMaxRange (170u for 40u port)
+        const smallPortRows = [
+            ['port', { id: 'nova:160', name: 'Europa', canLand: true, inhabited: true, flags: 0x0011 }, { position: { x: 0, y: 0 } }, undefined, smallHull],
+        ] as const;
+        expect(findInhabitedPortInHarvestRange({ x: 180, y: 0 }, smallPortRows, undefined)).toBeUndefined();
+        expect(findInhabitedPortInHarvestRange({ x: 160, y: 0 }, smallPortRows, undefined)?.name).toBe('Europa');
+
+        // Name-resolved moon (e.g. non-custom ID 'nova:1282' named 'Luna') still finds local hub port 'Earth' for HUD hint
+        const hudPlanetRows = [
+            ['earth', { id: 'nova:128', name: 'Earth', flags: 0x0001, inhabited: true }, undefined, undefined, undefined],
+            ['luna', { id: 'nova:1282', name: 'Luna', flags: 0x0020, inhabited: false }, undefined, undefined, undefined],
+        ] as const;
+        expect(findLocalHubPortName('nova:1282', undefined, hudPlanetRows)).toBe('Earth');
     });
 
     it('formats HUD vein/export hints and Mega Map +15% station info cleanly, and aligns bots to haul cross-Sol and respect safe-orbit harvesting parity', () => {

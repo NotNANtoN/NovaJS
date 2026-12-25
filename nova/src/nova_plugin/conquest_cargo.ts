@@ -1050,7 +1050,7 @@ export interface PlanetaryCargoProvenanceResult {
 export function evaluatePlanetaryCargoProvenance(
     input: PlanetaryCargoProvenanceInput,
 ): PlanetaryCargoProvenanceResult {
-    if (!input.originPlanetId) {
+    if (!input.originPlanetId || !input.isMegaSystem) {
         return {
             isLocalOversupply: false,
             multiplier: 1,
@@ -1161,6 +1161,8 @@ export interface ConquestStoredHangarItem {
     tons: number;
     rarity: ConquestCargoRarity;
     estimatedCredits: number;
+    exportBonusCredits?: number;
+    provenanceLabel?: string;
 }
 
 export interface ConquestHeldOriginItem {
@@ -1177,6 +1179,7 @@ export interface ConquestAutoSellReport {
     totalTonsSold: number;
     totalTonsStored?: number;
     totalCredits: number;
+    totalExportBonusCredits?: number;
     uninhabited?: boolean;
     localOversupplyNote?: string;
 }
@@ -1252,6 +1255,7 @@ export function evaluateConquestLandingAutoSell(params: {
     let totalTonsSold = 0;
     let totalTonsStored = 0;
     let totalCredits = 0;
+    let totalExportBonusCredits = 0;
     let localOversupplyNote: string | undefined;
 
     if (!landedInhabited) {
@@ -1356,27 +1360,52 @@ export function evaluateConquestLandingAutoSell(params: {
             landedPosition: resolvedLandedPosition,
         });
 
-        // Evaluate provenance BEFORE Hangar auto-storage so local-hub/short-hop
-        // rares can never be laundered into free Hangar stock or Outfitter discounts!
+        // Evaluate provenance BEFORE Hangar auto-storage:
+        // - `local_oversupply` (0.10x) AND `regional` (< 1.00x) planetary rares MUST
+        //   auto-sell at their true provenance rate rather than laundering to 1.00x in Hangar.
+        // - Non-local / `cross_sol` (>= 1.00x) rares auto-store at base 1.00x stock in Hangar,
+        //   and any `cross_sol` export premium (`multiplier > 1`) is paid immediately on landing
+        //   (safe because Hangar has no withdraw-to-cargo action).
         if (
             storeRaresInHangar
             && !provenance.isLocalOversupply
+            && provenance.multiplier >= 1
             && (spec.rarity === 'rare' || spec.rarity === 'jackpot')
         ) {
             const estBonus = landedIsStation ? (1 + stationBonusPercent / 100) : 1;
-            const estMult = marketMultiplierForCommodity?.(spec.name) ?? 1;
+            const rawEstMult = marketMultiplierForCommodity?.(spec.name) ?? 1;
+            const estMult = Number.isFinite(rawEstMult)
+                ? Math.max(0.65, Math.min(1.35, Math.round(rawEstMult * 100) / 100))
+                : 1;
             const estCredits = Math.round(tons * spec.basePrice * estBonus * estMult);
+            const exportBonusCredits = provenance.multiplier > 1
+                ? Math.round(tons * spec.basePrice * (provenance.multiplier - 1) * estBonus * estMult)
+                : 0;
             totalTonsStored += tons;
+            if (exportBonusCredits > 0) {
+                totalCredits += exportBonusCredits;
+                totalExportBonusCredits += exportBonusCredits;
+            }
             const existingStored = storedByKey.get(spec.name);
             if (existingStored) {
                 existingStored.tons += tons;
                 existingStored.estimatedCredits += estCredits;
+                if (exportBonusCredits > 0) {
+                    existingStored.exportBonusCredits = (existingStored.exportBonusCredits ?? 0) + exportBonusCredits;
+                    if (provenance.label && !existingStored.provenanceLabel) {
+                        existingStored.provenanceLabel = provenance.label;
+                    }
+                }
             } else {
                 storedByKey.set(spec.name, {
                     commodity: spec.name,
                     tons,
                     rarity: spec.rarity,
                     estimatedCredits: estCredits,
+                    ...(exportBonusCredits > 0 ? {
+                        exportBonusCredits,
+                        ...(provenance.label ? { provenanceLabel: provenance.label } : {}),
+                    } : {}),
                 });
             }
             continue;
@@ -1477,6 +1506,7 @@ export function evaluateConquestLandingAutoSell(params: {
             heldOriginItems: [...heldByKey.values()],
             totalTonsSold,
             totalCredits,
+            ...(totalExportBonusCredits > 0 ? { totalExportBonusCredits } : {}),
             ...(localOversupplyNote ? { localOversupplyNote } : {}),
         },
         remainingHolds,
@@ -1493,6 +1523,7 @@ export function formatConquestAutoSellReceipt(
 ): string {
     const portLabel = planetName || report.landedPlanetId;
     const lines: string[] = [];
+    const exportBonusTotal = report.totalExportBonusCredits ?? 0;
 
     if (report.uninhabited) {
         lines.push(`${portLabel} is uninhabited — no trading post to sell cargo.`);
@@ -1507,7 +1538,12 @@ export function formatConquestAutoSellReceipt(
             lines.push(`• ${item.tons}t ${item.commodity} — +${item.credits.toLocaleString()} cr${bonusTag}`);
         }
         lines.push('');
-        lines.push(`Total earned: +${report.totalCredits.toLocaleString()} cr`);
+        if (exportBonusTotal > 0) {
+            const soldSubtotal = report.soldItems.reduce((sum, item) => sum + item.credits, 0);
+            lines.push(`Cargo sales: +${soldSubtotal.toLocaleString()} cr`);
+        } else {
+            lines.push(`Total earned: +${report.totalCredits.toLocaleString()} cr`);
+        }
     }
 
     const oversupplyReason = report.localOversupplyNote
@@ -1523,7 +1559,17 @@ export function formatConquestAutoSellReceipt(
         }
         lines.push(`Stored in ${portLabel} Hangar (local Ship/Upgrade discounts or manual sale):`);
         for (const item of report.storedHangarItems) {
-            lines.push(`• ${item.tons}t ${item.commodity} (~${item.estimatedCredits.toLocaleString()} cr value)`);
+            const exportTag = item.exportBonusCredits && item.exportBonusCredits > 0
+                ? ` (+${item.exportBonusCredits.toLocaleString()} cr ${item.provenanceLabel ?? 'Cross-Sol'} export bonus paid)`
+                : '';
+            lines.push(`• ${item.tons}t ${item.commodity} (~${item.estimatedCredits.toLocaleString()} cr value)${exportTag}`);
+        }
+        if (exportBonusTotal > 0) {
+            lines.push('');
+            lines.push(`Cross-Sol export bonus paid: +${exportBonusTotal.toLocaleString()} cr`);
+            if (report.soldItems.length > 0) {
+                lines.push(`Total earned: +${report.totalCredits.toLocaleString()} cr`);
+            }
         }
     }
 

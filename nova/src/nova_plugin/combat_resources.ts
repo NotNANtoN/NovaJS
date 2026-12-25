@@ -1456,7 +1456,7 @@ export class CombatLedger {
                     }
                     const nowMs = Date.now();
                     const landedMegaPosition = isMegaMode
-                        ? resolveMegaAnyStellarPosition(planet.id, megaResolvedOrbits)
+                        ? resolveMegaAnyStellarPosition(planet.id, megaResolvedOrbits, megaPlanetNames)
                         : undefined;
                     const evalResult = evaluateConquestLandingAutoSell({
                         holds: authority.state.holds,
@@ -1470,7 +1470,7 @@ export class CombatLedger {
                         isMegaSystem: isMegaMode,
                         landedPosition: landedMegaPosition,
                         resolveOriginPosition: isMegaMode
-                            ? (oid) => resolveMegaAnyStellarPosition(oid, megaResolvedOrbits)
+                            ? (oid) => resolveMegaAnyStellarPosition(oid, megaResolvedOrbits, megaPlanetNames)
                             : undefined,
                         resolveOriginName: isMegaMode
                             ? (oid) => megaPlanetNames?.get(oid)

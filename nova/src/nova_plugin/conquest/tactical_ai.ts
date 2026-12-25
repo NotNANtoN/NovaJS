@@ -920,6 +920,7 @@ function hasLocalOversupplyCargoForPlanet(
     systemPlanets: readonly ConquestSystemPlanet[],
     isMega: boolean,
 ): boolean {
+    if (!isMega) return false;
     const cargo = botState.carriedCargo;
     if (!cargo || cargo.length === 0) return false;
     for (let i = 0; i < cargo.length; i++) {
@@ -1010,14 +1011,14 @@ function pickBestSafePlanet(params: {
                     const baseValue = entry.tons * conquestCargoUnitPrice(entry.commodity);
                     let provenanceMult = 1;
                     let isLocalOversupply = false;
-                    if (entry.originPlanetId) {
+                    if (isMega && entry.originPlanetId) {
                         const origin = resolveSystemPlanetOrigin(entry.originPlanetId, systemPlanets, isMega);
                         const provenance = evaluatePlanetaryCargoProvenance({
                             originPlanetId: entry.originPlanetId,
                             originPlanetName: origin.name,
                             landedPlanetId: planet.id,
                             landedPlanetName: planet.name,
-                            isMegaSystem: isMega,
+                            isMegaSystem: true,
                             originPosition: origin.position,
                             landedPosition: [planet.position.x, planet.position.y],
                         });
@@ -2301,10 +2302,14 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                                 harvPlanet.name,
                                 harvPlanet.inhabited,
                             );
+                            const existingBeam = botEntity.components.get(HarvestBeamStateComponent);
                             let veinStatus = veinReserves?.getVeinStatus(harvPlanet.id, time.time);
                             let interval = harvestIntervalMs(selfOutfits, veinStatus?.intervalMultiplier ?? 1);
                             const dtMs = Math.min(100, Math.max(0, time.delta_ms || 16));
-                            let accum = (runtime.botHarvestAccumMsByBot.get(botUuid) ?? 0) + dtMs;
+                            const switchedHarvPlanet = Boolean(
+                                existingBeam?.active && !sameResourceId(existingBeam.planetId, harvPlanet.id),
+                            );
+                            let accum = (switchedHarvPlanet ? 0 : (runtime.botHarvestAccumMsByBot.get(botUuid) ?? 0)) + dtMs;
                             let extracted = 0;
                             while (accum >= interval && totalCarriedCargoTons(botState) < cargoCap) {
                                 accum -= interval;
@@ -2335,7 +2340,6 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                             }
                             const progress = Math.min(1, Math.max(0, Math.round((accum / interval) * 20) / 20));
                             const veinState = veinStatus?.veinState ?? 'rich';
-                            const existingBeam = botEntity.components.get(HarvestBeamStateComponent);
                             const planetUuid = harvPlanet.uuid ?? `planet ${harvPlanet.id}`;
                             if (
                                 !existingBeam
@@ -3031,11 +3035,15 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         harvestPlanet.name,
                         harvestPlanet.inhabited,
                     );
+                    const existingBeam = botEntity.components.get(HarvestBeamStateComponent);
                     const effectiveOutfits: OutfitsState | undefined = selfOutfits;
                     let veinStatus = veinReserves?.getVeinStatus(harvestPlanet.id, time.time);
                     let interval = harvestIntervalMs(effectiveOutfits, veinStatus?.intervalMultiplier ?? 1);
                     const dtMs = Math.min(100, Math.max(0, time.delta_ms || 16));
-                    let accum = (runtime.botHarvestAccumMsByBot.get(botUuid) ?? 0) + dtMs;
+                    const switchedHarvestPlanet = Boolean(
+                        existingBeam?.active && !sameResourceId(existingBeam.planetId, harvestPlanet.id),
+                    );
+                    let accum = (switchedHarvestPlanet ? 0 : (runtime.botHarvestAccumMsByBot.get(botUuid) ?? 0)) + dtMs;
                     let extracted = 0;
 
                     while (accum >= interval && totalCarriedCargoTons(botState) < cargoCap) {
@@ -3067,7 +3075,6 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     }
                     const progress = Math.min(1, Math.max(0, Math.round((accum / interval) * 20) / 20));
                     const veinState = veinStatus?.veinState ?? 'rich';
-                    const existingBeam = botEntity.components.get(HarvestBeamStateComponent);
                     const planetUuid = harvestPlanet.uuid ?? `planet ${harvestPlanet.id}`;
                     if (
                         !existingBeam
