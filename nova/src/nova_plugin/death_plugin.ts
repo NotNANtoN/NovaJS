@@ -59,6 +59,7 @@ import { Platform, PlatformPlugin, PlatformResource } from './platform_plugin';
 import { Stat } from './stat';
 import { computeShipDeathShockwave, makeShipExplosionBlast } from './ship_death_blast';
 import { authorExternalImpulse, ExternalImpulsePlugin } from './external_impulse';
+import { authorServerTeleport, ServerTeleportPlugin } from './server_teleport';
 import { OwnerComponent, SourceComponent } from './fire_weapon_plugin';
 import { parseLoggedShotEntityId } from './fire_sync';
 import {
@@ -1011,12 +1012,38 @@ function resolvePlayerRespawn(
         ) {
             position = megaSystemPlanetOrbitPosition(0);
         }
+        const from = playerState?.currentSystem;
+        let to = playerState?.lastLandedSystem;
+        // The stellar may have been landed on in a copy of the system that
+        // the story has since replaced; respawn in the copy that exists now.
+        const variants = variantIndexForCatalog(
+            world.resources.get(GameDataResource)?.data.System);
+        if (to && playerState && variants) {
+            to = variants.visibleVariant(to, playerState.missionBits);
+            playerState.lastLandedSystem = to;
+        }
+        if (playerState && to) {
+            playerState.currentSystem = to;
+        }
+        const relocating = Boolean(from && to && from !== to);
         cancelJumpFlight(entity, movement);
-        movement.position = new Position(...position);
-        movement.velocity = new Vector(0, 0);
-        movement.accelerating = 0;
-        movement.turning = 0;
-        movement.turnTo = null;
+        if (relocating) {
+            movement.position = new Position(...position);
+            movement.velocity = new Vector(0, 0);
+            movement.accelerating = 0;
+            movement.turning = 0;
+            movement.turnTo = null;
+        } else {
+            const owner = entity.components.get(MultiplayerData)?.owner;
+            authorServerTeleport(
+                entity,
+                movement,
+                owner,
+                time.time,
+                position[0],
+                position[1],
+            );
+        }
         if (shield) {
             shield.current = shield.max;
         }
@@ -1054,19 +1081,6 @@ function resolvePlayerRespawn(
                 respawnAuthority.maxIonization = undefined;
             }
         }
-        const from = playerState?.currentSystem;
-        let to = playerState?.lastLandedSystem;
-        // The stellar may have been landed on in a copy of the system that
-        // the story has since replaced; respawn in the copy that exists now.
-        const variants = variantIndexForCatalog(
-            world.resources.get(GameDataResource)?.data.System);
-        if (to && playerState && variants) {
-            to = variants.visibleVariant(to, playerState.missionBits);
-            playerState.lastLandedSystem = to;
-        }
-        if (playerState && to) {
-            playerState.currentSystem = to;
-        }
         entity.components.delete(DisabledComponent);
         entity.components.delete(DestructionStartedComponent);
         entity.components.delete(PlayerDeathComponent);
@@ -1089,7 +1103,7 @@ function resolvePlayerRespawn(
             world.resources.get(ProvocationResource),
             uuid,
         );
-        if (from && to && from !== to) {
+        if (relocating && from && to) {
             entities.delete(uuid);
             emit(RespawnRelocationEvent, {
                 cause: 'respawn' as const,
@@ -1159,8 +1173,10 @@ export const DeathPlugin: Plugin = {
         deltaMaker.addComponent(PlayerDeathComponent, {
             componentType: PlayerDeathStateCodec,
         });
-        // Knockback on player ships travels through external impulses.
+        // Knockback and same-system respawn teleports on player ships travel
+        // through server-authored movement channels.
         world.addPlugin(ExternalImpulsePlugin);
+        world.addPlugin(ServerTeleportPlugin);
         world.addSystem(DamageSystem);
         world.addSystem(KnockbackSystem);
         world.addSystem(PlayerDeathSystem);

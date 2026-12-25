@@ -44,6 +44,11 @@ export { DOMAdapter } from "../node_modules/pixi.js/lib/environment/adapter.mjs"
 export { BrowserAdapter } from "../node_modules/pixi.js/lib/environment-browser/BrowserAdapter.mjs";
 export { FederatedPointerEvent } from "../node_modules/pixi.js/lib/events/FederatedPointerEvent.mjs";
 export { FederatedWheelEvent } from "../node_modules/pixi.js/lib/events/FederatedWheelEvent.mjs";
+export { Filter } from "../node_modules/pixi.js/lib/filters/Filter.mjs";
+export { default as defaultFilterVert } from "../node_modules/pixi.js/lib/filters/defaults/defaultFilter.vert.mjs";
+export { GlProgram } from "../node_modules/pixi.js/lib/rendering/renderers/gl/shader/GlProgram.mjs";
+export { GpuProgram } from "../node_modules/pixi.js/lib/rendering/renderers/gpu/shader/GpuProgram.mjs";
+export { UniformGroup } from "../node_modules/pixi.js/lib/rendering/renderers/shared/shader/UniformGroup.mjs";
 export { Circle } from "../node_modules/pixi.js/lib/maths/shapes/Circle.mjs";
 export { Rectangle } from "../node_modules/pixi.js/lib/maths/shapes/Rectangle.mjs";
 export { Point } from "../node_modules/pixi.js/lib/maths/point/Point.mjs";

@@ -139,8 +139,38 @@ const AnimationGraphicLoader = ProvideAsync({
 export const AnimationGraphicProvider = Provide({
     name: "AnimationGraphicProvider",
     provided: AnimationGraphicComponent,
-    args: [AnimationGraphicLoadedComponent, Space, Entities, UUID, Optional(ReturnToQueueComponent), Optional(AnimationGraphicComponent), Optional(RecyclableGraphicsResource)] as const,
-    factory(graphic, space, entities, uuid, recyclable, existingGraphic, recyclablePool) {
+    // In-flight hull swaps (respawn reset to Shuttle, shipyard purchase,
+    // commandeering) replace AnimationGraphicLoadedComponent; attach the new
+    // sprite and dispose the previous one immediately.
+    update: [AnimationGraphicLoadedComponent],
+    args: [
+        AnimationGraphicLoadedComponent,
+        Space,
+        Entities,
+        UUID,
+        Optional(ReturnToQueueComponent),
+        Optional(AnimationGraphicComponent),
+        Optional(RecyclableGraphicsResource),
+        Optional(MovementStateComponent),
+        Optional(ExplosionDataComponent),
+    ] as const,
+    factory(
+        graphic,
+        space,
+        entities,
+        uuid,
+        recyclable,
+        existingGraphic,
+        recyclablePool,
+        movementState,
+        explosionData,
+    ) {
+        if (existingGraphic === graphic) {
+            if (entities.has(uuid)) {
+                graphic.attachTo(space);
+            }
+            return graphic;
+        }
         if (existingGraphic && existingGraphic !== graphic) {
             if (recyclable) {
                 recyclablePool?.add(existingGraphic);
@@ -155,6 +185,13 @@ export const AnimationGraphicProvider = Provide({
         // Only add the graphic to the container if the entity still exists
         if (entities.has(uuid)) {
             graphic.attachTo(space);
+            if (movementState) {
+                graphic.container.position.x = movementState.position.x;
+                graphic.container.position.y = movementState.position.y;
+                if (!explosionData) {
+                    graphic.rotation = movementState.rotation.angle;
+                }
+            }
         } else {
             if (recyclable) {
                 graphic.detach();

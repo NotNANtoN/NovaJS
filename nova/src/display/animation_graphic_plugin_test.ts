@@ -124,4 +124,47 @@ describe('animation graphic lifecycle', () => {
         expect(space.children).not.toContain(graphic.container);
         await Promise.allSettled([graphic.buildPromise]);
     });
+
+    it('swaps the displayed graphic and disposes the old sprite when AnimationComponent changes in flight', async () => {
+        const starbridgeAnim = {
+            ...getDefaultAnimation(),
+            id: 'nova:133',
+            name: 'Starbridge',
+        };
+        const shuttleAnim = {
+            ...getDefaultAnimation(),
+            id: 'nova:128',
+            name: 'Shuttle',
+        };
+
+        const entity = new Entity('player-ship')
+            .addComponent(AnimationComponent, starbridgeAnim)
+            .addComponent(MovementStateComponent, {
+                position: new Position(1450, -320), rotation: new Angle(1.2),
+                velocity: new Vector(0, 0), accelerating: 0, turning: 0, turnBack: false,
+            });
+        world.entities.set('player-1', entity);
+        world.step();
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        world.step();
+
+        const oldGraphic = entity.components.get(AnimationGraphicComponent)!;
+        expect(oldGraphic).toBeDefined();
+        expect(space.children).toContain(oldGraphic.container);
+
+        // Simulate in-place hull reset to Shuttle on respawn
+        entity.components.set(AnimationComponent, shuttleAnim);
+        world.step();
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        world.step();
+
+        const newGraphic = entity.components.get(AnimationGraphicComponent)!;
+        expect(newGraphic).toBeDefined();
+        expect(newGraphic).not.toBe(oldGraphic);
+        expect(oldGraphic.managed.disposed).toBeTrue();
+        expect(space.children).not.toContain(oldGraphic.container);
+        expect(space.children).toContain(newGraphic.container);
+        expect(newGraphic.container.position.x).toBe(1450);
+        expect(newGraphic.container.position.y).toBe(-320);
+    });
 });
