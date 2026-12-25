@@ -905,6 +905,46 @@ async function runRecordDemos(
 
 // ── Mode 2: Phase 1 Joint Full-Game PPO Rollout ─────────────────────────────
 
+interface MidgameWarshipPreset {
+    readonly shipId: string;
+    readonly tier: number;
+    readonly credits: number;
+    readonly outfits?: Readonly<Record<string, number>>;
+}
+
+// 100% real-retail Sol Faction Hub warships across all 6 factions (Federation, Auroran, Polaris, Pirate, Rebel, Sigma)
+const MIDGAME_WARSHIP_PRESETS: readonly MidgameWarshipPreset[] = [
+    // Tier 1-2 Light Fighters, Haulers & Miners
+    { shipId: 'nova:129', tier: 1, credits: 55_000, outfits: { 'nova:188': 1 } },                          // Heavy Shuttle + Pod
+    { shipId: 'nova:167', tier: 2, credits: 95_000, outfits: { 'nova:188': 1 } },                          // Viper
+    { shipId: 'nova:144', tier: 2, credits: 110_000, outfits: { 'nova:188': 1 } },                         // Fed Viper
+    { shipId: 'nova:166', tier: 2, credits: 115_000, outfits: { 'nova:188': 1 } },                         // Pirate Viper
+    { shipId: 'nova:177', tier: 2, credits: 120_000, outfits: { 'nova:188': 1 } },                         // Rebel Viper
+    { shipId: 'nova:136', tier: 2, credits: 125_000, outfits: { 'nova:188': 1 } },                         // Terrapin (125t hauler)
+    { shipId: 'nova:379', tier: 2, credits: 125_000, outfits: { 'nova:188': 1 } },                         // Asteroid Miner (100t + 4 lasers)
+    { shipId: 'nova:155', tier: 2, credits: 135_000, outfits: { 'nova:188': 1 } },                         // Auroran Firebird
+    { shipId: 'nova:156', tier: 2, credits: 135_000, outfits: { 'nova:188': 1 } },                         // Auroran Phoenix
+    // Tier 3-4 Heavy Fighters, Gunships & Corvettes
+    { shipId: 'nova:135', tier: 3, credits: 180_000, outfits: { 'nova:188': 1 } },                         // Lightning
+    { shipId: 'nova:161', tier: 3, credits: 190_000, outfits: { 'nova:188': 1 } },                         // Polaris Manta
+    { shipId: 'nova:157', tier: 3, credits: 210_000, outfits: { 'nova:188': 1 } },                         // Thunderhead
+    { shipId: 'nova:274', tier: 3, credits: 210_000, outfits: { 'nova:188': 1 } },                         // Rebel Lightning
+    { shipId: 'nova:137', tier: 4, credits: 260_000, outfits: { 'nova:188': 1 } },                         // Valkyrie
+    { shipId: 'nova:179', tier: 4, credits: 270_000, outfits: { 'nova:188': 1 } },                         // Rebel Valkyrie
+    { shipId: 'nova:149', tier: 4, credits: 300_000, outfits: { 'nova:188': 1 } },                         // Pirate Valkyrie
+    { shipId: 'nova:152', tier: 4, credits: 280_000, outfits: { 'nova:188': 1 } },                         // Auroran Abomination
+    { shipId: 'nova:142', tier: 4, credits: 310_000, outfits: { 'nova:188': 1 } },                         // Fed Patrol Boat
+    // Tier 5-6 Heavy Warships, Cruisers & Cloaked Ships
+    { shipId: 'nova:133', tier: 5, credits: 420_000, outfits: { 'nova:188': 1, 'nova:211': 1 } },          // Starbridge + Fed Cloak
+    { shipId: 'nova:178', tier: 5, credits: 420_000, outfits: { 'nova:188': 1 } },                         // Rebel Starbridge
+    { shipId: 'nova:165', tier: 5, credits: 460_000, outfits: { 'nova:188': 1 } },                         // Mod Starbridge
+    { shipId: 'nova:163', tier: 5, credits: 520_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },          // Polaris Striker + Cloak Organ
+    { shipId: 'nova:159', tier: 5, credits: 560_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },          // Polaris Dragon + Cloak Organ
+    { shipId: 'nova:141', tier: 6, credits: 700_000, outfits: { 'nova:188': 1 } },                         // Fed Destroyer
+    { shipId: 'nova:154', tier: 6, credits: 700_000, outfits: { 'nova:188': 1 } },                         // Aurora Cruiser
+    { shipId: 'nova:158', tier: 6, credits: 700_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },          // Polaris Arachnid + Cloak Organ
+];
+
 async function runPpoRollout(
     req: {
         weightsPath: string;
@@ -914,6 +954,7 @@ async function runPpoRollout(
         unifiedCount?: number;
         oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval';
         leaguePoolPaths?: string[];
+        startPhase?: 'early' | 'midgame';
         turnStd?: number;
         bernTemp?: number;
         shopTemp?: number;
@@ -967,6 +1008,43 @@ async function runPpoRollout(
         const tmp = order[i]!;
         order[i] = order[j]!;
         order[j] = tmp;
+    }
+
+    // Optional Mid/Late-Game Real-Retail Sol Warship Skirmish warm-start:
+    // Every group gets the EXACT same balanced mix of real-retail Tier 1-6 ships & credits
+    // so the unified brain masters warship dogfighting, target selection, missiles, bays,
+    // cloaking, Asteroid Miners, Escape Pods, and high-tier shopping on the persistent arena!
+    if (req.startPhase === 'midgame') {
+        for (const world of sim.worlds.values()) {
+            for (const [u, e] of [...world.entities]) {
+                if (e.components.has(ConquestBotComponent)) {
+                    world.entities.delete(u);
+                }
+            }
+        }
+        const tiersLow = MIDGAME_WARSHIP_PRESETS.slice(0, 9);
+        const tiersMid = MIDGAME_WARSHIP_PRESETS.slice(9, 18);
+        const tiersHigh = MIDGAME_WARSHIP_PRESETS.slice(18);
+        const groupPresets: MidgameWarshipPreset[] = [
+            tiersLow[Math.floor(rng() * tiersLow.length)]!,
+            tiersMid[Math.floor(rng() * tiersMid.length)]!,
+            tiersMid[Math.floor(rng() * tiersMid.length)]!,
+            tiersHigh[Math.floor(rng() * tiersHigh.length)]!,
+        ];
+        for (let k = 0; k < order.length; k++) {
+            const rb = roster[order[k]!]!;
+            const preset = groupPresets[Math.floor(k / 4) % groupPresets.length]!;
+            rb.shipId = preset.shipId;
+            rb.tier = preset.tier;
+            rb.gatheredCredits = preset.credits;
+            rb.ownedOutfits = preset.outfits ? { ...preset.outfits } : undefined;
+            rb.pendingResume = true;
+            rb.alive = false;
+            rb.spawnedInWorld = false;
+            rb.docked = false;
+            rb.entityUuid = undefined;
+            rb.respawnRemainingMs = (k % 8) * 150;
+        }
     }
 
     if (oppMode === 'four_way' || oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet' || oppMode === 'v7_gauntlet' || oppMode === 'v8_gauntlet' || oppMode === 'pure_rl_eval') {
@@ -1174,12 +1252,12 @@ async function runPpoRollout(
                 if (ship) {
                     const maxHp = Math.max(40, (sh?.max ?? 0) + (ar?.max ?? 0));
                     const dmgFrac = clamp(dealt / maxHp, 0, 1);
-                    pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * 0.55);
+                    pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * 0.85);
                 } else if (ast) {
                     // Dense asteroid-hit credit bridges the 4-8s ore-scatter/scoop delay for Pure RL!
                     const maxAst = Math.max(15, ar?.max ?? 50);
                     const astFrac = clamp(dealt / maxAst, 0, 1);
-                    pendingAstDmgRew.set(attackerBot.botId, (pendingAstDmgRew.get(attackerBot.botId) ?? 0) + astFrac * 0.12);
+                    pendingAstDmgRew.set(attackerBot.botId, (pendingAstDmgRew.get(attackerBot.botId) ?? 0) + astFrac * 0.18);
                 }
             },
         }));
@@ -1217,7 +1295,7 @@ async function runPpoRollout(
                         killCounts.set(killerBot.botId, (killCounts.get(killerBot.botId) ?? 0) + 1);
                         if (unifiedSet.has(killerBot.botId)) {
                             const victimTier = bot ? bot.tier : 0;
-                            const killRew = 0.85 + 0.22 * Math.min(7, Math.max(0, victimTier));
+                            const killRew = 1.60 + 0.45 * Math.min(7, Math.max(0, victimTier));
                             pendingKillRew.set(killerBot.botId, (pendingKillRew.get(killerBot.botId) ?? 0) + killRew);
                         }
                     }
@@ -1301,8 +1379,39 @@ async function runPpoRollout(
                         : Math.max(0.05, (sim.nowMs - tr.lastFlightTimeMs) / 1000);
                     tr.lastFlightTimeMs = sim.nowMs;
 
-                    // Credit previous step with exact economic + combat delta
-                    if (tr.flight.length > 0 && !tr.pendingNewEp) {
+                    // On first step of an episode/respawn (especially midgame warship spawns!),
+                    // initialize baseline worth/hull/tier cleanly so tick 1 never gets a fake dWl spike!
+                    if (tr.pendingNewEp) {
+                        const rb0 = sim.matchController.getRosterBot(botId);
+                        if (rb0) {
+                            let outfitCnt0 = 0;
+                            let outfitVal0 = 0;
+                            if (rb0.ownedOutfits) {
+                                for (const [oid, cnt] of Object.entries(rb0.ownedOutfits)) {
+                                    if (cnt <= 0) continue;
+                                    outfitCnt0 += cnt;
+                                    const op = sim.gameData.data.Outfit.getCached?.(oid)?.price;
+                                    const unitVal = op && op > 0 ? op : 28_000;
+                                    const keepFrac = (oid === 'nova:188' || oid.startsWith('conquest:vellos_')) ? 1.0 : 0.60;
+                                    outfitVal0 += cnt * unitVal * keepFrac;
+                                }
+                            }
+                            const shipCost0 = rb0.shipId ? (sim.gameData.data.Ship.getCached?.(rb0.shipId)?.cost ?? 0) : 0;
+                            const hullVal0 = shipCost0 > 0 ? shipCost0 : Math.max(10_000, hullCumulativeCost(rb0.tier));
+                            const worth0 = rb0.gatheredCredits
+                                + (Math.pow(2, obs[20]! * 6) - 1) * 25_000 * 0.50
+                                + hullVal0
+                                + outfitVal0;
+                            tr.lastWorthLog = worthLog(worth0);
+                            tr.lastHullVal = hullVal0;
+                            tr.lastTier = rb0.tier;
+                            tr.lastOutfits = outfitCnt0;
+                            tr.lastHpRatio = 0.5 * (obs[3]! + obs[4]!);
+                            pendingKillRew.set(botId, 0);
+                            pendingDmgRew.set(botId, 0);
+                            pendingAstDmgRew.set(botId, 0);
+                        }
+                    } else if (tr.flight.length > 0) {
                         const prev = tr.flight[tr.flight.length - 1]!;
                         const rb = sim.matchController.getRosterBot(botId);
                         if (rb) {
@@ -1338,26 +1447,26 @@ async function runPpoRollout(
                             const dHp = hpNow - tr.lastHpRatio;
                             const killBonus = pendingKillRew.get(botId) ?? 0;
                             if (killBonus > 0) pendingKillRew.set(botId, 0);
-                            const dmgBonus = Math.min(0.95, pendingDmgRew.get(botId) ?? 0);
+                            const dmgBonus = Math.min(1.40, pendingDmgRew.get(botId) ?? 0);
                             if (dmgBonus > 0) pendingDmgRew.set(botId, 0);
                             const rawAstDmg = pendingAstDmgRew.get(botId) ?? 0;
                             if (rawAstDmg > 0) pendingAstDmgRew.set(botId, 0);
                             // Only reward mining rock hits while cargo hold has room (< 95% full)
-                            const astDmgBonus = obs[19]! < 0.95 ? Math.min(0.20, rawAstDmg) : 0;
+                            const astDmgBonus = obs[19]! < 0.95 ? Math.min(0.25, rawAstDmg) : 0;
 
-                            // Balanced trigger discipline & exact real ArenaProtectionPlugin feedback (NO fire collapse!):
+                            // Balanced trigger discipline & exact real ArenaProtectionPlugin feedback:
+                            // NEVER penalize firing during an active open-space dogfight (obs[47] >= 0.5)!
                             let disciplinePen = 0;
                             if (prev.sampledAct[3]! >= 0.5) {
-                                const hasTurret = prev.obs[11]! >= 0.5;
-                                const enemyAimedOrTurret = prev.obs[47]! >= 0.5 && (prev.obs[46]! > 0.72 || hasTurret);
-                                const astAimed = prev.obs[50]! < 0.60 && prev.obs[49]! > 0.72;
-                                if (!enemyAimedOrTurret && !astAimed) {
-                                    disciplinePen -= 0.0006;
+                                const enemyInRange = prev.obs[47]! >= 0.5;
+                                const astAimed = prev.obs[50]! < 0.60 && prev.obs[49]! > 0.65;
+                                if (!enemyInRange && !astAimed) {
+                                    disciplinePen -= 0.0005;
                                 }
                             }
                             if (prev.sampledAct[4]! >= 0.5 && prev.obs[47]! < 0.5) {
                                 // Mild discipline on secondary ordnance when no unprotected enemy is in range
-                                disciplinePen -= 0.0008;
+                                disciplinePen -= 0.0006;
                             }
                             let selfPortAggro = false;
                             let selfInSafeOrbit = false;
@@ -1671,6 +1780,7 @@ async function main(): Promise<void> {
                         unifiedCount?: number;
                         oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval';
                         leaguePoolPaths?: string[];
+                        startPhase?: 'early' | 'midgame';
                         turnStd?: number;
                         bernTemp?: number;
                         shopTemp?: number;

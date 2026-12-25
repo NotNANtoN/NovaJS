@@ -944,6 +944,7 @@ def evaluate_unified_tournament(
     duration_sec: int = 240,
     seed_base: int = 7000,
     opp_mode: str = "four_way",
+    start_phase: str = "early",
 ) -> dict[str, Any]:
     reqs = [
         {
@@ -953,6 +954,7 @@ def evaluate_unified_tournament(
             "durationSec": duration_sec,
             "unifiedCount": 8,
             "oppMode": opp_mode,
+            "startPhase": start_phase,
             "deterministic": True,
         }
         for m in range(n_matches)
@@ -1111,14 +1113,16 @@ def run_phase1_ppo(
                     opp_m = "league"
                 else:
                     opp_m = "champion_mix"
+            is_mid = args.midgame_workers > 0 and w_i >= (args.matches_per_update - args.midgame_workers)
             reqs.append({
                 "cmd": "rollout",
                 "weightsPath": str(live_weights_path),
                 "outBinPath": str(rollout_dir / f"r_{w_i}.bin"),
                 "seed": 50000 + upd * 97 + w_i * 13,
-                "durationSec": args.rollout_sec,
+                "durationSec": args.midgame_sec if is_mid else args.rollout_sec,
                 "unifiedCount": args.unified_per_match,
                 "oppMode": opp_m,
+                "startPhase": "midgame" if is_mid else "early",
                 **({"leaguePoolPaths": league_pool_paths} if opp_m == "pure_rl_league" and league_pool_paths else {}),
                 "turnStd": turn_std,
                 "bernTemp": bern_temp,
@@ -1458,20 +1462,37 @@ def run_phase1_ppo(
                 n_matches=args.eval_matches,
                 duration_sec=args.eval_sec,
                 opp_mode=args.eval_opp_mode,
+                start_phase="early",
             )
+            ev_mid = None
+            if args.eval_midgame_matches > 0:
+                ev_mid = evaluate_unified_tournament(
+                    pool,
+                    live_weights_path,
+                    n_matches=args.eval_midgame_matches,
+                    duration_sec=args.eval_midgame_sec,
+                    seed_base=17000,
+                    opp_mode=args.eval_opp_mode,
+                    start_phase="midgame",
+                )
             u_sc = ev["unified"]["avgScore"]
             u_w = ev["unified"]["avgWorth"]
-            metric = u_sc + u_w / 200.0
+            metric = u_sc + u_w / 200.0 - 25.0 * float(ev.get("portDeaths", 0))
+            if ev_mid is not None:
+                m_u = ev_mid["unified"]
+                metric += 80.0 * min(3.0, float(m_u["kd"])) + 120.0 * (float(m_u["wins"]) / max(1, args.eval_midgame_matches)) - 25.0 * float(ev_mid.get("portDeaths", 0))
             marker = ""
             if metric > best_score:
                 best_score = metric
-                sz = model.export_w1a1_json(best_weights_path, {"update": upd, "eval": ev})
+                sz = model.export_w1a1_json(best_weights_path, {"update": upd, "eval": ev, **({"eval_mid": ev_mid} if ev_mid else {})})
                 torch.save(
-                    {"model": model.state_dict(), "update": upd, "best_score": best_score, "eval": ev, **ckpt_meta},
+                    {"model": model.state_dict(), "update": upd, "best_score": best_score, "eval": ev, **({"eval_mid": ev_mid} if ev_mid else {}), **ckpt_meta},
                     out_dir / "best_unified.pt",
                 )
                 marker = f"  *** NEW BEST ({sz:,} B) ***"
             print(f"  [EVAL upd {upd:03d}] {format_eval_summary(ev)}{marker}", flush=True)
+            if ev_mid is not None:
+                print(f"  [MIDG upd {upd:03d}] {format_eval_summary(ev_mid)}", flush=True)
 
 
 def main():
@@ -1487,7 +1508,14 @@ def main():
     ap.add_argument("--warm-start-v11-pt", type=str, default="")
     ap.add_argument("--init-v12-port-prior", action="store_true")
     ap.add_argument("--init-harv-prior", action="store_true")
+    ap.add_argument("--init-combat-wake", action="store_true")
+    ap.add_argument("--init-warship-combat-fix", action="store_true")
+    ap.add_argument("--init-apex-predator", action="store_true")
     ap.add_argument("--reset-shopper-head", action="store_true")
+    ap.add_argument("--midgame-workers", type=int, default=0)
+    ap.add_argument("--midgame-sec", type=int, default=240)
+    ap.add_argument("--eval-midgame-matches", type=int, default=0)
+    ap.add_argument("--eval-midgame-sec", type=int, default=180)
     ap.add_argument("--tau-flight", type=float, default=25.0)
     ap.add_argument("--tau-shop", type=float, default=35.0)
     ap.add_argument("--workers", type=int, default=6)
@@ -1612,6 +1640,82 @@ def main():
             model.fc_skip[2, 5, 65] = 1.00   # HARVEST land_harv -> harv_inZone
             model.core_enc.weight[:, 65:68].normal_(0.0, 0.04)
         print("[v12 HarvPrior] Wired obs[65..67] = (harv_inZone, harv_ux, harv_uy) into HARVEST fc_skip", flush=True)
+
+    if args.init_apex_predator and model.v12:
+        with torch.no_grad():
+            # Tier-gated ATTACK separation: Shuttles (obs[16]=0, obs[17]=0) stay in HARVEST/HAUL/GATHER
+            # so early-game economy keeps sc=320+, w=75k+, dock=240+, while Tier 2-6 Warships (obs[16]>=0.25)
+            # enter full-spectrum ATTACK with lead-aim, cannons, turrets, missiles, bays, and cloak!
+            model.int_h.bias[0] = -1.10            # Suppress Shuttle ATTACK; overridden by tier+worth on warships!
+            model.int_core.weight[1, [11, 16, 17, 18, 43]] = 0.0
+            model.int_core.weight[0, [18, 21, 22]] = 0.0
+            model.int_core.weight[0, 11] = 0.55    # Turreted warships welcome ATTACK
+            model.int_core.weight[0, 16] = 2.60    # Strong warship-tier ATTACK gate (0 on Shuttle, +1.95 on T6!)
+            model.int_core.weight[0, 17] = 0.85    # Expensive warship hull -> ATTACK
+            model.int_core.weight[0, 47] = 0.90    # Unprotected enemy in weapon range
+            model.int_core.weight[0, 60] = -2.40   # Ironclad safe-orbit suppression of ATTACK
+            model.fc_skip[0, 0, 45] = 0.90         # ATTACK turn -> enemy lead_ux
+            model.fc_skip[0, 1, 46] = 0.55         # ATTACK thrust -> enemy lead_uy
+            model.fc_skip[0, 3, 46] = 0.95         # ATTACK pri -> enemy aim dot
+            model.fc_skip[0, 3, 47] = 1.65         # ATTACK pri -> unprotected enemy in range
+            model.fc_skip[0, 4, 47] = 1.25         # ATTACK sec -> missiles & fighter bays!
+            model.fc_skip[1, 3, 47] = 0.70         # GATHER self-defense pri
+            model.fc_skip[1, 4, 47] = 0.45         # GATHER self-defense sec
+            model.fc_skip[3, 3, 47] = 0.65         # HAUL self-defense pri
+            model.fc_skip[:, 3:5, 60].fill_(-2.60) # Ironclad safe-orbit ceasefire across ALL 5 intents!
+            model.int_flight_bias[0, 3] = 0.65
+            model.int_flight_bias[0, 4] = 0.35
+            model.fc_skip[1, 3, 49] = 0.50         # GATHER mining laser -> asteroid aim
+            model.fc_skip[0, 6, 61] = 0.70         # ATTACK cloak -> hasCloakDevice
+            model.fc_skip[4, 6, 61] = 1.30         # RETREAT cloak -> tactical stealth escape!
+        print("[v12 ApexPredator] Tier-gated ATTACK (-1.10 bias + 2.60*tier + 0.85*worth) + lead-aim/fire + -2.60 safe-orbit ceasefire", flush=True)
+
+    if args.init_warship_combat_fix and model.v12:
+        with torch.no_grad():
+            # Mechanistic surgery removing the +5.44 Shuttle-era (GATHER - ATTACK) barrier on Tier 2-6 warships:
+            # 1) Clear inverted wealth/turret bias on GATHER & ATTACK
+            model.int_core.weight[1, [11, 16, 17, 18, 43]] = 0.0
+            model.int_core.weight[0, [17, 18, 21, 22]] = 0.0
+            model.int_core.weight[0, 11] = 0.55    # Turreted warships welcome ATTACK
+            model.int_core.weight[0, 16] = 1.35    # Higher-tier warships (obs[16] = tier/8) enter ATTACK
+            model.int_core.weight[0, 17] = 0.45    # Expensive warship hull -> ATTACK
+            model.int_core.weight[0, 47] = 1.65    # Unprotected enemy in weapon range -> ATTACK!
+            model.int_core.weight[0, 60] = -1.80   # Never enter ATTACK inside safe-orbit!
+            # 2) Lead-aim + fire primary/secondary on ATTACK + self-defense fire on GATHER/HAUL,
+            #    with an ironclad -2.20 safe-orbit hold-fire guard across ALL 5 intents!
+            model.fc_skip[0, 0, 45] = 0.85         # ATTACK turn -> enemy lead_ux
+            model.fc_skip[0, 1, 46] = 0.55         # ATTACK thrust -> enemy lead_uy
+            model.fc_skip[0, 3, 46] = 0.90         # ATTACK pri -> enemy lead_uy (aim dot)
+            model.fc_skip[0, 3, 47] = 1.45         # ATTACK pri -> unprotected enemy in range
+            model.fc_skip[0, 4, 47] = 1.15         # ATTACK sec -> missiles & fighter bays!
+            model.fc_skip[1, 3, 47] = 0.95         # GATHER self-defense pri when enemy in range
+            model.fc_skip[1, 4, 47] = 0.65         # GATHER self-defense sec when enemy in range
+            model.fc_skip[3, 3, 47] = 0.80         # HAUL self-defense pri when attacked
+            model.fc_skip[:, 3:5, 60].fill_(-2.40) # Ironclad safe-orbit ceasefire across ALL intents!
+            model.int_flight_bias[0, 3] = 0.50
+            model.int_flight_bias[0, 4] = 0.25
+            model.fc_skip[1, 3, 49] = 0.55         # GATHER mining laser -> asteroid aim
+            model.fc_skip[0, 6, 61] = 0.65         # ATTACK cloak -> hasCloakDevice
+            model.fc_skip[4, 6, 61] = 1.25         # RETREAT cloak -> tactical stealth escape!
+        print("[v12 WarshipFix] Exorcised +5.44 GATHER-ATTACK barrier + wired lead-aim/fire/self-defense + -2.40 safe-orbit ceasefire", flush=True)
+
+    if args.init_combat_wake and model.v12:
+        with torch.no_grad():
+            # Wake up ATTACK (0) intent on Tier 2+ warships (obs[16]) & unprotected enemies in range (obs[47]),
+            # while suppressing ATTACK & fire inside inhabited port safe-orbit (obs[60]) to keep pD = 0!
+            model.int_core.weight[0, 16] = 1.20   # Warship tier -> ATTACK readiness (0 on Tier-0 Shuttle!)
+            model.int_core.weight[0, 47] = 1.10   # Unprotected enemy in weapon range -> enter ATTACK!
+            model.int_core.weight[0, 60] = -1.20  # Never initiate ATTACK inside safe-orbit!
+            model.fc_skip[0, 3, 46] = 0.55   # ATTACK pri -> enemyAimDot
+            model.fc_skip[0, 3, 47] = 0.75   # ATTACK pri -> enemyInWeaponRange (non-safeOrbit!)
+            model.fc_skip[0, 4, 47] = 0.65   # ATTACK sec -> enemyInWeaponRange (missiles / bays!)
+            model.fc_skip[:, 3:5, 60].fill_(-1.20)  # Ironclad safe-orbit port-defense guard across ALL intents
+            model.int_flight_bias[0, 3] = 0.35
+            model.int_flight_bias[0, 4] = 0.15
+            model.fc_skip[1, 3, 49] = 0.45   # GATHER pri -> astAimDot (Asteroid Miner lasers!)
+            model.fc_skip[0, 6, 61] = 0.65   # ATTACK cloak -> hasCloakDevice
+            model.fc_skip[4, 6, 61] = 1.10   # RETREAT cloak -> hasCloakDevice (tactical stealth escape!)
+        print("[v12 CombatWake] Wired ATTACK intent/pri/sec/cloak + GATHER mining laser + ironclad obs[60] (-1.20) guard", flush=True)
 
     if args.reset_shopper_head:
         with torch.no_grad():

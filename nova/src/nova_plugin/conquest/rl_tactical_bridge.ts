@@ -326,7 +326,6 @@ function discoverMegaHubShipCandidates(
     const curCost = curShip?.cost ?? 10_000;
     const tradeIn = Math.floor(curCost * 0.8);
     const curTier = curShip ? estimateHullCombatTier(curShip.id, 0) : 0;
-    const curCargo = curShip?.cargoCapacity ?? 10;
     const owned = ownedOutfits ?? {};
 
     const eligible: Array<UnifiedShopShipCandidate & { combatScore: number; cargoCap: number }> = [];
@@ -343,8 +342,9 @@ function discoverMegaHubShipCandidates(
         if (credits < netCost) continue;
         const tier = estimateHullCombatTier(ship.id, 0);
         const isVellos = Boolean(vellosReqs);
-        // Filter out strict downgrades while keeping higher-tier warships, stronger hulls, haulers (>=1.5x cargo), and unlocked Vell-os ships!
-        if (!isVellos && ship.cost <= curCost && tier <= curTier && ship.cargoCapacity < curCargo * 1.5) {
+        // Never offer cheaper hulls or tier downgrades (trading a 2M Destroyer into a 150k Asteroid Miner
+        // vaporizes 1.85M cr with zero refund!). Unlocked free Vell-os ships require strictly higher tier.
+        if (isVellos ? tier <= curTier : (ship.cost <= curCost || tier < curTier)) {
             continue;
         }
         const prof = evaluateShipCombatProfile({ shipId: ship.id, botTier: tier, shipData: ship, gameData });
@@ -463,7 +463,6 @@ export function estimateNextMegaHubShipNetCost(
     const curCost = curShip?.cost ?? 10_000;
     const tradeIn = Math.floor(curCost * 0.8);
     const curTier = curShip ? estimateHullCombatTier(curShip.id, 0) : 0;
-    const curCargo = curShip?.cargoCapacity ?? 10;
     let cheapest = Infinity;
     for (let i = 0; i < MEGA_HUB_SPECS.length; i++) {
         const hub = MEGA_HUB_SPECS[i]!;
@@ -474,13 +473,15 @@ export function estimateNextMegaHubShipNetCost(
             const vellosReqs = VELLOS_BOT_ATTUNEMENT[num];
             if (vellosReqs) {
                 if (!hub.allowsVellos || !vellosReqs.some(lic => (owned[lic] ?? 0) > 0)) continue;
+                const vTier = estimateHullCombatTier(id, 0);
+                if (vTier <= curTier) continue;
                 perGd.set(cacheKey, 1_000);
-                return 1_000; // Already attuned — ship itself is free at Earth!
+                return 1_000; // Already attuned — strictly higher-tier Vell-os ship is free at Earth!
             }
             const ship = gameData.data.Ship.getCached?.(id);
             if (!ship || !sameResourceId(ship.id, id)) continue;
             const tier = estimateHullCombatTier(ship.id, 0);
-            if (ship.cost <= curCost && tier <= curTier && ship.cargoCapacity < curCargo * 1.5) continue;
+            if (ship.cost <= curCost || tier < curTier) continue;
             const net = Math.max(1_000, Math.floor(ship.cost) - tradeIn);
             if (net < cheapest) cheapest = net;
         }
@@ -639,13 +640,15 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
         let curFreeMass = curShip?.physics.freeMass ?? 25;
 
         if (useMegaHubShop && planet) {
-            candidateShips = discoverMegaHubShipCandidates(
-                gameData,
-                planet.id,
-                curShip,
-                botState.ownedOutfits,
-                botState.gatheredCredits,
-            ) ?? [];
+            candidateShips = hullUpgraded
+                ? []
+                : (discoverMegaHubShipCandidates(
+                    gameData,
+                    planet.id,
+                    curShip,
+                    botState.ownedOutfits,
+                    botState.gatheredCredits,
+                ) ?? []);
             canUpgradeHull = candidateShips.length > 0;
             if (candidateShips.length > 0) {
                 nextShip = candidateShips[0]!.ship;

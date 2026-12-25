@@ -1800,7 +1800,11 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         SCRATCH_U_SHIP_INVULN[k] = isInvuln;
         const egoDx = dx * cosT + dy * sinT;
         const egoDy = dx * sinT - dy * cosT;
-        if (hs.safeOrbit && dist <= Math.min(680, primRangeCore * 1.05) && egoDy > 0.55 * dist) {
+        if (
+            hs.safeOrbit
+            && dist <= Math.min(1_200, primRangeCore * 1.10)
+            && (caps.hasTurret > 0.5 || egoDy > 0.55 * dist)
+        ) {
             anySafeOrbitShipInWeaponRange = true;
         }
         // Purely environmental: dot(enemyForward, unitVecFromEnemyToMe) in [-1, 1] (+1 = enemy nose pointed right at us).
