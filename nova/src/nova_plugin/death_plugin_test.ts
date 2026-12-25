@@ -17,6 +17,7 @@ import {
 import {
     createInitialPlayerState,
     PlayerStateComponent,
+    PlayerStorePort,
 } from './player_state';
 import {
     AppliedDamageEvent,
@@ -61,6 +62,9 @@ import { MockCommunicator } from 'nova_ecs/plugins/mock_communicator';
 import { OutfitsStateComponent } from './outfit_plugin';
 import { GameDataResource } from './game_data_resource';
 import { PlatformResource } from './platform_plugin';
+import { CombatAuthorityComponent, CombatLedger } from './combat_resources';
+import { MockGameData } from 'novadatainterface/MockGameData';
+import { getDefaultOutfitData } from 'novadatainterface/OutfitData';
 
 async function makeNetworkedCombatWorlds() {
     const serverCommunicator = new MockCommunicator('server');
@@ -947,5 +951,124 @@ describe('player death', () => {
         }, ['victim']);
         expect(world.entities.get('victim')!.components
             .get(MovementStateComponent)!.velocity.x).toBe(10);
+    });
+
+    it('preserves only server-owned Vell-os licenses from CombatAuthority across Arena escape-pod respawn', async () => {
+        const time = {
+            time: 20_000,
+            delta_ms: 16,
+            delta_s: 0.016,
+            frame: 0,
+        };
+        const basicHull = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            fuelCapacity: 300,
+            cargoCapacity: 10,
+            outfits: { 'nova:128': 1 },
+            physics: {
+                ...getDefaultShipData().physics,
+                shield: 30,
+                armor: 30,
+                freeMass: 20,
+                freeCargo: 10,
+            },
+        };
+        const gameData = new MockGameData();
+        gameData.data.Ship.map.set('nova:128', basicHull);
+        gameData.data.Ship.map.set('nova:200', {
+            ...getDefaultShipData(),
+            id: 'nova:200',
+            outfits: { 'nova:128': 1 },
+        });
+        gameData.data.Outfit.map.set('nova:128', {
+            ...getDefaultOutfitData(),
+            id: 'nova:128',
+            physics: { freeMass: 1 },
+        });
+        gameData.data.Outfit.map.set('conquest:vellos_arrow_license', {
+            ...getDefaultOutfitData(),
+            id: 'conquest:vellos_arrow_license',
+            physics: { freeMass: 0 },
+        });
+        gameData.data.Outfit.map.set('conquest:vellos_dart_license', {
+            ...getDefaultOutfitData(),
+            id: 'conquest:vellos_dart_license',
+            physics: { freeMass: 0 },
+        });
+
+        const state = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            shipId: 'nova:200',
+            currentSystem: 'nova:130',
+            lastLandedSystem: 'nova:130',
+            lastLandedPlanet: 'nova:128',
+            lastLandedPosition: [321, -123] as [number, number],
+        };
+        const store = {
+            get: async () => state,
+            saveCombatResources: () => undefined,
+        } as unknown as PlayerStorePort;
+        const ledger = new CombatLedger(store, gameData);
+        const authority = await ledger.get('arena-respawn-pilot', 'ffa_mega');
+        authority.installedOutfits.set('conquest:vellos_arrow_license', 1);
+
+        const world = new World('arena-vellos-respawn-test');
+        world.resources.set(TimeResource, time);
+        world.resources.set(GameDataResource, {
+            data: {
+                Explosion: { getCached: () => undefined },
+                Outfit: {
+                    getCached: (id: string) => gameData.data.Outfit.map.get(id),
+                },
+                Ship: {
+                    get: async (id: string) => gameData.data.Ship.map.get(id) ?? basicHull,
+                    getCached: (id: string) => gameData.data.Ship.map.get(id) ?? basicHull,
+                },
+            },
+        } as never);
+        await world.addPlugin(DeltaPlugin);
+        await world.addPlugin(DeathPlugin);
+
+        const player = new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(PlayerStateComponent, state)
+            .addComponent(CombatAuthorityComponent, authority)
+            .addComponent(ShipComponent, { id: 'nova:200' })
+            .addComponent(ShipDataComponent, gameData.data.Ship.map.get('nova:200')!)
+            // Client-writable OutfitsStateComponent injects forged dart license and omits arrow license.
+            .addComponent(OutfitsStateComponent, new Map([
+                ['conquest:vellos_dart_license', { count: 1 }],
+                ['nova:128', { count: 1 }],
+            ]))
+            .addComponent(MovementStateComponent, {
+                accelerating: 0,
+                position: new Position(42, 24),
+                rotation: new Angle(0),
+                turnBack: false,
+                turning: 0,
+                turnTo: new Angle(0),
+                velocity: new Vector(0, 0),
+            })
+            .addComponent(ShieldComponent, new Stat({ current: 0, recharge: 0, max: 100 }))
+            .addComponent(ArmorComponent, new Stat({ current: 0, recharge: 0, max: 100 }))
+            .addComponent(DisabledComponent, true)
+            .addComponent(DestructionStartedComponent, true);
+        world.entities.set('player', player);
+
+        world.emitNow(DeathEvent, time, ['player']);
+        world.step();
+        const death = player.components.get(PlayerDeathComponent);
+        expect(death?.outcome).toBe('escaped');
+
+        time.time = death!.respawnAt!;
+        world.step();
+
+        const recoveredOutfits = player.components.get(OutfitsStateComponent)!;
+        expect(recoveredOutfits.get('conquest:vellos_arrow_license')?.count).toBe(1);
+        expect(recoveredOutfits.has('conquest:vellos_dart_license')).toBeFalse();
+        expect(authority.installedOutfits.get('conquest:vellos_arrow_license')).toBe(1);
+        expect(authority.installedOutfits.has('conquest:vellos_dart_license')).toBeFalse();
     });
 });

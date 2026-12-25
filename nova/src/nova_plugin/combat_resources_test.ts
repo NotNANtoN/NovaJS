@@ -1577,4 +1577,210 @@ describe('authoritative combat resources', () => {
             revision: reconnected.balance.revision,
         })).toBeRejectedWithError(/Cannot sell outfit/);
     });
+
+    it('enforces authoritative Vell-os attunement licenses across hull swaps, outfitter trades, and respawn', async () => {
+        const { gameData } = await setup();
+        const shuttle = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            name: 'Shuttle',
+            cost: 10_000,
+            fuelCapacity: 300,
+            cargoCapacity: 20,
+            outfits: { 'nova:128': 1 },
+            physics: { ...getDefaultShipData().physics, freeMass: 20, freeCargo: 20 },
+        };
+        const javelin = {
+            ...getDefaultShipData(),
+            id: 'nova:175',
+            name: 'Vell-os Javelin',
+            cost: 0,
+            fuelCapacity: 500,
+            cargoCapacity: 5,
+            outfits: { 'nova:175': 1 },
+            physics: { ...getDefaultShipData().physics, freeMass: 10, freeCargo: 5 },
+        };
+        const earthPort = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            canLand: true,
+            inhabited: true,
+            hasShipyard: true,
+            hasOutfitter: true,
+            techLevel: 10,
+            flags: 0x0000_0001 | 0x0000_0002 | 0x0000_0010,
+        };
+        gameData.data.Ship.map.set('nova:128', shuttle);
+        gameData.data.Ship.map.set('nova:175', javelin);
+        gameData.data.Planet.map.set('nova:128', earthPort);
+        gameData.data.System.map.set('nova:130', {
+            ...getDefaultSystemData(),
+            id: 'nova:130',
+            name: 'Sol',
+            planets: ['nova:128'],
+        });
+        gameData.data.Outfit.map.set('nova:128', {
+            ...getDefaultOutfitData(),
+            id: 'nova:128',
+            name: 'Light Blaster',
+            price: 1000,
+            max: 2,
+            flags: 0,
+            physics: { freeMass: 1 },
+        });
+        gameData.data.Outfit.map.set('nova:175', {
+            ...getDefaultOutfitData(),
+            id: 'nova:175',
+            name: 'Flowing Thought',
+            price: 0,
+            max: 1,
+            flags: 0x0008,
+            physics: { freeMass: 0 },
+        });
+        gameData.data.Outfit.map.set('nova:224', {
+            ...getDefaultOutfitData(),
+            id: 'nova:224',
+            name: 'Winter Tempest',
+            price: 0,
+            max: 1,
+            flags: 0x0008,
+            physics: { freeMass: 0 },
+        });
+        gameData.data.Outfit.map.set('nova:336', {
+            ...getDefaultOutfitData(),
+            id: 'nova:336',
+            name: 'Vell-os T1 Strength',
+            price: 0,
+            max: 1,
+            flags: 0x0008,
+            physics: { freeMass: 0 },
+        });
+        gameData.data.Outfit.map.set('nova:226', {
+            ...getDefaultOutfitData(),
+            id: 'nova:226',
+            name: 'Dart',
+            price: 0,
+            max: 6,
+            flags: 0,
+            physics: { freeMass: 0 },
+        });
+        gameData.data.Outfit.map.set('conquest:vellos_javelin_license', {
+            ...getDefaultOutfitData(),
+            id: 'conquest:vellos_javelin_license',
+            name: 'Vell-os T1 Attunement (Javelin)',
+            price: 950_000,
+            max: 1,
+            flags: 0,
+            physics: { freeMass: 0 },
+        });
+
+        const initial = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            currentSystem: 'nova:130',
+            shipId: 'nova:128',
+            credits: 2_000_000,
+        };
+        const vellosStore = {
+            get: async () => initial,
+            saveCombatResources: () => undefined,
+        } as unknown as PlayerStorePort;
+        const vellosLedger = new CombatLedger(vellosStore, gameData);
+        const authority = await vellosLedger.get('vellos-pilot', 'ffa_mega');
+        authority.position = undefined;
+
+        const opened = await vellosLedger.transact('vellos-pilot', {
+            action: 'open',
+            planet: 'nova:128',
+            state: authority.state,
+            revision: authority.balance.revision,
+        });
+
+        // 1) Spoofing conquest:vellos_javelin_license in client outfits without owning it must be rejected.
+        await expectAsync(vellosLedger.transact('vellos-pilot', {
+            action: 'ship',
+            planet: 'nova:128',
+            item: 'nova:175',
+            outfits: [['conquest:vellos_javelin_license', 1]],
+            state: { ...authority.state, credits: opened.credits, combatResources: opened.balance },
+            revision: authority.balance.revision,
+        })).toBeRejectedWithError(/Ship unavailable/);
+
+        // 2) Legitimately buy the T1 Javelin attunement license on Earth.
+        const boughtLicense = await vellosLedger.transact('vellos-pilot', {
+            action: 'buy',
+            planet: 'nova:128',
+            item: 'conquest:vellos_javelin_license',
+            outfits: [],
+            state: { ...authority.state, credits: opened.credits, combatResources: opened.balance },
+            revision: authority.balance.revision,
+        });
+        expect(boughtLicense.credits).toBe(1_050_000);
+        expect(authority.installedOutfits.get('conquest:vellos_javelin_license')).toBe(1);
+
+        // 3) Manifesting the Javelin succeeds even with empty client outfits, preserves the license,
+        // and seeds Javelin built-in telepathic weave + Dart escorts in server state.
+        const boughtJavelin = await vellosLedger.transact('vellos-pilot', {
+            action: 'ship',
+            planet: 'nova:128',
+            item: 'nova:175',
+            outfits: [],
+            state: { ...authority.state, credits: boughtLicense.credits, combatResources: boughtLicense.balance },
+            revision: authority.balance.revision,
+        });
+        expect(boughtJavelin.balance.shipId).toBe('nova:175');
+        expect(authority.installedOutfits.get('conquest:vellos_javelin_license')).toBe(1);
+        expect(authority.installedOutfits.get('nova:224')).toBe(1);
+        expect(authority.installedOutfits.get('nova:336')).toBe(1);
+        expect(authority.balance.ammo['nova:226']).toBe(3);
+
+        // 4) Duplicate purchase of the max:1 license must remain rejected after hull swap.
+        await expectAsync(vellosLedger.transact('vellos-pilot', {
+            action: 'buy',
+            planet: 'nova:128',
+            item: 'conquest:vellos_javelin_license',
+            outfits: [],
+            state: { ...authority.state, credits: boughtJavelin.credits, combatResources: boughtJavelin.balance },
+            revision: authority.balance.revision,
+        })).toBeRejectedWithError(/Outfit unavailable/);
+
+        // 5) Escape-pod / death respawn replaceHull preserves server-owned Vell-os licenses while resetting hull gear.
+        authority.clearLandingState();
+        authority.replaceHull(shuttle, {
+            cargoCapacity: shuttle.cargoCapacity,
+            holds: [],
+            fuel: shuttle.fuelCapacity,
+            activeMissions: [],
+        });
+        expect(authority.balance.shipId).toBe('nova:128');
+        expect(authority.installedOutfits.get('conquest:vellos_javelin_license')).toBe(1);
+        expect(authority.installedOutfits.has('nova:224')).toBeFalse();
+        expect(authority.installedOutfits.has('nova:336')).toBeFalse();
+
+        // 6) Re-landing on Earth still allows re-manifesting the Javelin, and selling the license revokes access.
+        const reopened = await vellosLedger.transact('vellos-pilot', {
+            action: 'open',
+            planet: 'nova:128',
+            state: authority.state,
+            revision: authority.balance.revision,
+        });
+        const soldLicense = await vellosLedger.transact('vellos-pilot', {
+            action: 'sell',
+            planet: 'nova:128',
+            item: 'conquest:vellos_javelin_license',
+            outfits: [],
+            state: { ...authority.state, credits: reopened.credits, combatResources: reopened.balance },
+            revision: authority.balance.revision,
+        });
+        expect(authority.installedOutfits.has('conquest:vellos_javelin_license')).toBeFalse();
+        await expectAsync(vellosLedger.transact('vellos-pilot', {
+            action: 'ship',
+            planet: 'nova:128',
+            item: 'nova:175',
+            outfits: [['conquest:vellos_javelin_license', 1]],
+            state: { ...authority.state, credits: soldLicense.credits, combatResources: soldLicense.balance },
+            revision: authority.balance.revision,
+        })).toBeRejectedWithError(/Ship unavailable/);
+    });
 });

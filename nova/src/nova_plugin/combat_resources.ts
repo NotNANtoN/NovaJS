@@ -769,10 +769,18 @@ export class CombatAuthority {
         nextState: Pick<PlayerState, 'cargoCapacity' | 'holds' | 'fuel' | 'activeMissions'>,
     ): void {
         if (this.retired) return;
+        const preservedVellos = isArenaMode(this.state)
+            ? [...this.installedOutfits.entries()].filter(
+                ([id, count]) => id.startsWith('conquest:vellos_') && count > 0,
+            )
+            : [];
         this.balance.shipId = hull.id;
         this.balance.fuel = Math.max(0, nextState.fuel ?? hull.fuelCapacity);
         resetAmmoToHullDefaults(this.balance, hull);
         this.resetInstalledOutfits(hull.outfits);
+        for (const [id, count] of preservedVellos) {
+            this.installedOutfits.set(id, count);
+        }
         this.bayResetEpoch++;
         this.state.shipId = hull.id;
         this.state.cargoCapacity = nextState.cargoCapacity;
@@ -1754,7 +1762,13 @@ export class CombatLedger {
                 requireLanded();
                 assert(shipItem, 'Invalid combat transaction');
                 assert(hasSpaceportService(planet, 'shipyard')
-                    && isPurchaseAvailable(shipItem, planet, sanitizedState, inventory, contribute), 'Ship unavailable');
+                    && isPurchaseAvailable(
+                        shipItem,
+                        planet,
+                        sanitizedState,
+                        conquest ? authority.installedOutfits : inventory,
+                        contribute,
+                    ), 'Ship unavailable');
                 const shipDiscount = conquest
                     ? computeShipHangarDiscount(shipItem, authoritativeHangar, planet.id)
                     : undefined;
@@ -1773,8 +1787,16 @@ export class CombatLedger {
                     appliedDiscount = shipDiscount;
                     hangarChanged = true;
                 }
+                const carriedVellos = conquest
+                    ? [...authority.installedOutfits.entries()].filter(
+                        ([id, count]) => id.startsWith('conquest:vellos_') && count > 0,
+                    )
+                    : [];
                 authority.balance.shipId = shipItem.id;
                 authority.resetInstalledOutfits(shipItem.outfits);
+                for (const [id, count] of carriedVellos) {
+                    authority.installedOutfits.set(id, count);
+                }
                 authority.bayResetEpoch++;
                 const isVellosOrConquest = conquest
                     || isVellosHullId(shipItem.id);
@@ -1783,6 +1805,11 @@ export class CombatLedger {
                 for (const id of ammoIds) authority.balance.ammo[id] = shipItem.outfits[id] ?? 0;
                 if (shipItem.id === 'nova:175') {
                     authority.balance.ammo['nova:226'] = Math.max(authority.balance.ammo['nova:226'] ?? 0, 3);
+                    authority.installedOutfits.set('nova:224', Math.max(authority.installedOutfits.get('nova:224') ?? 0, 1));
+                    authority.installedOutfits.set('nova:336', Math.max(authority.installedOutfits.get('nova:336') ?? 0, 1));
+                    if (!ammoIds.has('nova:226')) {
+                        authority.installedOutfits.set('nova:226', Math.max(authority.installedOutfits.get('nova:226') ?? 0, 3));
+                    }
                 }
                 // Brand-new hull starts at 100% health rather than inheriting old hull damage.
                 delete authority.shield;
@@ -1818,8 +1845,17 @@ export class CombatLedger {
                         ? (authority.installedOutfits.get(outfit.id) ?? 0)
                         : (inventory.get(outfit.id) ?? 0));
                 if (request.action === 'buy') {
-                    assert(isPurchaseAvailable(outfit, planet, sanitizedState, inventory, contribute)
-                        && !(outfit.max > 0 && held >= outfit.max), isAmmoOutfit ? 'Ammo unavailable' : 'Outfit unavailable');
+                    assert(
+                        isPurchaseAvailable(
+                            outfit,
+                            planet,
+                            sanitizedState,
+                            conquest ? authority.installedOutfits : inventory,
+                            contribute,
+                        )
+                        && !(outfit.max > 0 && held >= outfit.max),
+                        isAmmoOutfit ? 'Ammo unavailable' : 'Outfit unavailable',
+                    );
                     const usedMass = installed.reduce((sum, [data, count]) => sum + (data.physics.freeMass ?? 0) * count, 0);
                     const flags = outfit.flags ?? 0;
                     const mounts = (mask: number) => installed.reduce((sum, [data, count]) => sum + (((data.flags ?? 0) & mask) !== 0 ? count : 0), 0);

@@ -1090,9 +1090,18 @@ function resolvePlayerRespawn(
                     return;
                 }
 
-                const carriedLicenses = conquest && currentOutfits
-                    ? [...currentOutfits.entries()]
-                        .filter(([id, val]) => id.startsWith('conquest:vellos_') && val.count > 0)
+                const authority = entity.components.get(CombatAuthorityComponent);
+                const carriedLicenses: Array<[string, { count: number }]> = conquest
+                    ? (authority
+                        ? (authority.retired
+                            ? []
+                            : [...authority.installedOutfits.entries()]
+                                .filter(([id, count]) => id.startsWith('conquest:vellos_') && count > 0)
+                                .map(([id, count]) => [id, { count }] as [string, { count: number }]))
+                        : (currentOutfits
+                            ? [...currentOutfits.entries()]
+                                .filter(([id, val]) => id.startsWith('conquest:vellos_') && val.count > 0)
+                            : []))
                     : [];
                 const recovery = recoverPilotAfterEscapePod(
                     playerState, basicHull);
@@ -1106,7 +1115,6 @@ function resolvePlayerRespawn(
                 playerState.fuel = recovery.playerState.fuel;
                 playerState.activeMissions =
                     recovery.playerState.activeMissions;
-                const authority = entity.components.get(CombatAuthorityComponent);
                 if (authority && !authority.retired) {
                     authority.replaceHull(basicHull, recovery.playerState);
                 }
