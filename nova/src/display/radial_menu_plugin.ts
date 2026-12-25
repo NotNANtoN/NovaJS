@@ -11,6 +11,7 @@ import { EcsControlEvent } from "../nova_plugin/controls_plugin";
 import { ControlStateEvent } from "../nova_plugin/control_state_event";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { PlayerStateComponent } from "../nova_plugin/player_state";
+import { domModalManager } from "../ui/dom_modal_manager";
 import { CLASSIC_HUD_FONT } from "./classic_hud_theme";
 import { ScreenSize } from "./screen_size_plugin";
 import { STAGE_Z } from "./stage_layers";
@@ -23,6 +24,7 @@ export const RADIAL_OUTER_RADIUS = 172.6;
 export const RADIAL_BAY_INNER_RADIUS = 73.1;
 export const RADIAL_BAY_OUTER_RADIUS = 140.6;
 export const RADIAL_HUB_INNER_RADIUS = 61.9;
+export const RADIAL_MENU_MODAL_ID = "nova-radial-menu";
 
 export interface RadialOption {
     id: string;
@@ -438,63 +440,60 @@ export class RadialMenu {
 
         this.loadConsoleAsset();
 
-        this.onMouseMove = (e: MouseEvent) => {
+        this.onPointerMove = (e: PointerEvent) => {
             if (!this.container.visible) return;
             this.mousePos.x = e.clientX;
             this.mousePos.y = e.clientY;
             this.updateSelection();
         };
-        this.onMouseDown = (e: MouseEvent) => {
+        this.onPointerDown = (e: PointerEvent) => {
             if (!this.container.visible || e.button !== 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            this.mousePos.x = e.clientX;
+            this.mousePos.y = e.clientY;
+            this.updateSelection();
             this.executeCurrent();
-        };
-        this.onKeyDown = (e: KeyboardEvent) => {
-            if (!this.container.visible) return;
-
-            const num = parseInt(e.key, 10);
-            if (!isNaN(num) && num >= 1 && num <= RADIAL_OPTIONS.length) {
-                e.preventDefault();
-                e.stopPropagation();
-                this.executeIndex(num - 1);
-                return;
-            }
-
-            if (e.code === "ArrowDown" || e.code === "ArrowRight" || e.code === "Tab") {
-                e.preventDefault();
-                e.stopPropagation();
-                this.cycleSelection(1);
-                return;
-            }
-
-            if (e.code === "ArrowUp" || e.code === "ArrowLeft") {
-                e.preventDefault();
-                e.stopPropagation();
-                this.cycleSelection(-1);
-                return;
-            }
-
-            if (e.code === "Enter" || e.code === "Space") {
-                e.preventDefault();
-                e.stopPropagation();
-                if (this.selectedIndex >= 0) {
-                    this.executeCurrent();
-                }
-                return;
-            }
-
-            if (e.code === "Escape" || e.code === "KeyQ") {
-                e.preventDefault();
-                e.stopPropagation();
-                this.hide();
-                return;
-            }
         };
 
         if (typeof window !== "undefined") {
-            window.addEventListener("mousemove", this.onMouseMove);
-            window.addEventListener("mousedown", this.onMouseDown);
-            window.addEventListener("keydown", this.onKeyDown);
+            window.addEventListener("pointermove", this.onPointerMove);
+            window.addEventListener("pointerdown", this.onPointerDown, true);
         }
+    }
+
+    private handleModalKeyDown(e: KeyboardEvent): boolean {
+        if (!this.container.visible) return false;
+
+        const num = parseInt(e.key, 10);
+        if (!isNaN(num) && num >= 1 && num <= RADIAL_OPTIONS.length) {
+            this.executeIndex(num - 1);
+            return true;
+        }
+
+        if (e.code === "ArrowDown" || e.code === "ArrowRight" || e.code === "Tab") {
+            this.cycleSelection(1);
+            return true;
+        }
+
+        if (e.code === "ArrowUp" || e.code === "ArrowLeft") {
+            this.cycleSelection(-1);
+            return true;
+        }
+
+        if (e.code === "Enter" || e.code === "Space") {
+            if (this.selectedIndex >= 0) {
+                this.executeCurrent();
+            }
+            return true;
+        }
+
+        if (e.code === "KeyQ" || e.key === "q" || e.key === "Q") {
+            this.hide();
+            return true;
+        }
+
+        return false;
     }
 
     private loadConsoleAsset() {
@@ -521,9 +520,8 @@ export class RadialMenu {
             });
     }
 
-    private readonly onMouseMove: (e: MouseEvent) => void;
-    private readonly onMouseDown: (e: MouseEvent) => void;
-    private readonly onKeyDown: (e: KeyboardEvent) => void;
+    private readonly onPointerMove: (e: PointerEvent) => void;
+    private readonly onPointerDown: (e: PointerEvent) => void;
     private lastDrawnIndex = -2;
     private lastDrawnCenterX = Number.NaN;
     private lastDrawnCenterY = Number.NaN;
@@ -532,13 +530,13 @@ export class RadialMenu {
 
     dispose() {
         this.disposed = true;
+        domModalManager.close(RADIAL_MENU_MODAL_ID);
         if (!this.consoleSprite.destroyed) {
             this.consoleSprite.texture = PIXI.Texture.EMPTY;
         }
         if (typeof window !== "undefined") {
-            window.removeEventListener("mousemove", this.onMouseMove);
-            window.removeEventListener("mousedown", this.onMouseDown);
-            window.removeEventListener("keydown", this.onKeyDown);
+            window.removeEventListener("pointermove", this.onPointerMove);
+            window.removeEventListener("pointerdown", this.onPointerDown, true);
         }
         this.container.destroy({ children: true });
     }
@@ -574,14 +572,24 @@ export class RadialMenu {
         };
         this.container.position.set(0, 0);
         this.container.visible = true;
+        // Start clean with no stale bay hover carried over from prior openings.
+        this.selectedIndex = -1;
         this.lastDrawnIndex = -2;
-        this.updateSelection();
+        domModalManager.open({
+            id: RADIAL_MENU_MODAL_ID,
+            blockFlightKeys: true,
+            trapFocus: false,
+            onEscape: () => this.hide(),
+            onKeyDown: (e) => this.handleModalKeyDown(e),
+        });
+        this.drawWheel();
     }
 
     hide() {
         this.container.visible = false;
         this.selectedIndex = -1;
         this.lastDrawnIndex = -2;
+        domModalManager.close(RADIAL_MENU_MODAL_ID);
     }
 
     private updateSelection() {

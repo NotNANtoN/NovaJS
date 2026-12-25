@@ -15,12 +15,15 @@ import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { isFfaMegaRealmMode, RealmGameMode, RealmModeResource } from '../nova_plugin/realm';
 import { controlReference } from '../client/start_menu_dialogs';
-import { domModalManager } from '../ui/dom_modal_manager';
+import { domModalManager, isTextEntryTarget } from '../ui/dom_modal_manager';
 import { CLASSIC_HUD_CSS, CLASSIC_HUD_MONO_FONT } from './classic_hud_theme';
-import { COMM_COLOR_WARNING, CommStatusBarResource } from './comm_status_bar_plugin';
+import {
+    COMM_COLOR_WARNING,
+    CommStatusBarResource,
+    ToggleFlightGuideEvent,
+} from './comm_status_bar_plugin';
 import { createEvn8524DialogChassis, createEvnRetailButton } from './evn_pict_dialog';
-import { isSpaceportOpen } from './spaceport_plugin';
-import { MegaSystemMapResource, StarmapResource } from './starmap_plugin';
+import { hasOpenPixiModal } from './modal_guards';
 
 export const FLIGHT_GUIDE_DISMISSED_KEY = 'novaFlightGuideDismissed';
 export const FLIGHT_GUIDE_HINT_TEXT = 'Press F1 for flight controls';
@@ -121,16 +124,39 @@ export interface FlightGuideController {
 }
 
 export const FlightGuideResource = new Resource<FlightGuideController>('FlightGuideResource');
-const FLIGHT_GUIDE_MODAL_ID = 'nova-flight-guide';
+export const FLIGHT_GUIDE_MODAL_ID = 'nova-flight-guide';
+
+export function shouldToggleFlightGuide(
+    event: Pick<KeyboardEvent, 'key' | 'code' | 'repeat' | 'defaultPrevented' | 'ctrlKey' | 'altKey' | 'metaKey'>,
+    activeElement: Element | null,
+    blocked: boolean,
+): boolean {
+    if (
+        (event.key !== 'F1' && event.code !== 'F1')
+        || event.repeat
+        || event.defaultPrevented
+        || event.ctrlKey
+        || event.altKey
+        || event.metaKey
+        || blocked
+    ) {
+        return false;
+    }
+    return !isTextEntryTarget(activeElement);
+}
 
 /**
  * Authentic EV Nova `PICT 8524/8525/8526` (441x414) centered controls briefing
  * dialog opened on `[F1]`. Zero floating corner `?` Material FABs or web cards.
  */
-function createFlightGuideController(): FlightGuideController | undefined {
+function createFlightGuideController(options: {
+    isBlocked?: () => boolean;
+} = {}): FlightGuideController | undefined {
     if (typeof document === 'undefined' || typeof window === 'undefined') {
         return undefined;
     }
+
+    const isBlocked = options.isBlocked ?? (() => false);
 
     let activeGameMode: RealmGameMode | undefined;
     const chassis = createEvn8524DialogChassis('flightGuideDialog');
@@ -222,6 +248,9 @@ function createFlightGuideController(): FlightGuideController | undefined {
             }
         },
         toggle() {
+            if (!controller.visible && isBlocked()) {
+                return;
+            }
             controller.setVisible(!controller.visible);
         },
         refreshBindings: renderList,
@@ -241,11 +270,12 @@ function createFlightGuideController(): FlightGuideController | undefined {
     document.body.appendChild(root);
 
     const onKeyDown = (event: KeyboardEvent) => {
-        if ((event.key === 'F1' || event.code === 'F1') && !event.repeat) {
-            event.preventDefault();
-            event.stopPropagation();
-            controller.toggle();
+        if (!shouldToggleFlightGuide(event, document.activeElement, isBlocked())) {
+            return;
         }
+        event.preventDefault();
+        event.stopPropagation();
+        controller.toggle();
     };
 
     window.addEventListener('keydown', onKeyDown, true);
@@ -285,31 +315,53 @@ const FlightGuideVisibilitySystem = new System({
         SingletonComponent,
         GetWorld,
         Optional(FlightGuideResource),
-        Optional(StarmapResource),
-        Optional(MegaSystemMapResource),
     ] as const,
-    step(_singleton, world, guide, starmap, megaMap) {
+    step(_singleton, world, guide) {
         if (!guide) return;
-        const hidden = isSpaceportOpen(world)
-            || Boolean(starmap?.container.visible)
-            || Boolean(megaMap?.visible);
-        if (hidden && guide.visible) {
+        if (guide.visible && hasOpenPixiModal(world)) {
             guide.setVisible(false);
         }
+    },
+});
+
+const FlightGuideToggleSystem = new System({
+    name: 'FlightGuideToggleSystem',
+    events: [ToggleFlightGuideEvent],
+    args: [
+        ToggleFlightGuideEvent,
+        SingletonComponent,
+        Optional(FlightGuideResource),
+    ] as const,
+    step(_event, _singleton, guide) {
+        guide?.toggle();
     },
 });
 
 export const FlightGuidePlugin: Plugin = {
     name: 'FlightGuidePlugin',
     build(world) {
-        const controller = createFlightGuideController();
+        const isBlocked = () => {
+            if (hasOpenPixiModal(world)) {
+                return true;
+            }
+            if (domModalManager.hasOpenModal()) {
+                const top = domModalManager.top();
+                if (!top || top.id !== FLIGHT_GUIDE_MODAL_ID) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const controller = createFlightGuideController({ isBlocked });
         if (controller) {
             world.resources.set(FlightGuideResource, controller);
         }
         world.addSystem(FlightGuideVisibilitySystem);
         world.addSystem(FlightGuideAutoHintSystem);
+        world.addSystem(FlightGuideToggleSystem);
     },
     remove(world) {
+        world.removeSystem(FlightGuideToggleSystem);
         world.removeSystem(FlightGuideVisibilitySystem);
         world.removeSystem(FlightGuideAutoHintSystem);
         const controller = world.resources.get(FlightGuideResource);

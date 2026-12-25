@@ -3,6 +3,7 @@ import { Plugin } from "nova_ecs/plugin";
 import { MovementStateComponent } from "nova_ecs/plugins/movement_plugin";
 import { TimeResource } from "nova_ecs/plugins/time_plugin";
 import { System } from "nova_ecs/system";
+import { SingletonComponent } from "nova_ecs/world";
 import * as PIXI from "pixi.js";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { TargetComponent } from "../nova_plugin/target_component";
@@ -282,25 +283,38 @@ const reusableMissileCheck = {
     velocity: { x: 0, y: 0 },
 };
 
+const LocalPlayerMissileQuery = new Query([
+    UUID,
+    PlayerShipSelector,
+    MovementStateComponent,
+    Optional(PlayerDeathComponent),
+] as const, 'LocalPlayerMissileQuery');
+
 /**
  * Surfaces inbound missile lock alerts strictly via the unified bottom phosphor
  * comm line ("INCOMING MISSILE") while keeping authentic radar threat blink and
  * klaxon audio untouched — zero flashing viewport corner brackets.
+ * Runs as a SingletonComponent system so landing (removing the player ship
+ * entity) immediately clears `'missile_lock'` instead of stranding the alert.
  */
-const MissileWarningCommSystem = new System({
+export const MissileWarningCommSystem = new System({
     name: 'MissileWarningCommSystem',
     args: [
-        UUID,
-        PlayerShipSelector,
-        MovementStateComponent,
-        Optional(PlayerDeathComponent),
+        SingletonComponent,
+        LocalPlayerMissileQuery,
         IncomingMissileOverlayQuery,
         Optional(CommStatusBarResource),
     ] as const,
-    step(playerUuid, _player, playerMovement, death, missiles, commBar) {
+    step(_singleton, localPlayers, missiles, commBar) {
         if (!commBar) {
             return;
         }
+        const playerRow = localPlayers[0];
+        if (!playerRow) {
+            commBar.setHazard('missile_lock', undefined);
+            return;
+        }
+        const [playerUuid, , playerMovement, death] = playerRow;
         let hasInbound = false;
         if (!death && missiles.length > 0) {
             for (let i = 0; i < missiles.length; i++) {

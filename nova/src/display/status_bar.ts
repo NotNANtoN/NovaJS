@@ -114,12 +114,13 @@ import {
 import { findConquestWorldState, isFfaRuleset } from "../nova_plugin/conquest_match";
 import { isArenaRealmMode, isFfaMegaRealmMode, RealmModeResource } from "../nova_plugin/realm";
 import { CLASSIC_HUD_FONT, isDebugMode } from "./classic_hud_theme";
+import { domModalManager } from "../ui/dom_modal_manager";
 import {
     CommStatusBarResource,
     CommStatusBarState,
+    ToggleFlightGuideEvent,
     ToggleScoreboardEvent,
 } from "./comm_status_bar_plugin";
-import { FlightGuideResource } from "./flight_guide_plugin";
 import { formatBotTargetSubtitle, targetLabel, TargetLabelPieces } from "./target_label";
 import { OpenPilotDirectoryEvent, WingHudSummaryResource } from "./wing_hud_plugin";
 
@@ -306,7 +307,7 @@ class StatusBar {
     private activeConsolePictId: string;
     private consolePictRequest = 0;
     private availablePictIds?: Set<string>;
-    private failedConsolePicts = new Set<string>();
+    private consolePictRetryAfter = new Map<string, number>();
     private sidebarExtContainer = new PIXI.Container();
     private sidebarExtFallback = new PIXI.Graphics();
     private sidebarExtSprite = new PIXI.Sprite();
@@ -317,7 +318,9 @@ class StatusBar {
     private auxFooterLeftText?: PIXI.Text;
     private auxFooterRightText?: PIXI.Text;
     private lastAuxKey = '';
+    private lastAuxContent?: AuxTacticalPanelContent;
     private visibleAuxHeight: number = AUX_CRT_RECT.h;
+    private playerInFlight = true;
     private commStatusBar?: CommStatusBarState;
     private onAuxFooterLeftClick?: () => void;
     private onAuxFooterRightClick?: () => void;
@@ -384,6 +387,14 @@ class StatusBar {
         return this.activeConsolePictId;
     }
 
+    setPlayerInFlight(inFlight: boolean): void {
+        this.playerInFlight = inFlight;
+    }
+
+    isPlayerInFlight(): boolean {
+        return this.playerInFlight;
+    }
+
     private async build() {
         const background = await this.gameData.spriteFromPictAsync(this.statusBarData.image);
         if (this.destroyed) {
@@ -443,14 +454,15 @@ class StatusBar {
 
     /**
      * Dynamically swaps the retail EV Nova faction status bar console
-     * (`nova:700` Civilian through `nova:706` Vell-os) with safe fallback to
-     * `defaultConsolePictId` when unavailable.
+     * (`nova:700` Civilian through `nova:706` Vell-os) with dimension checks,
+     * transient retry backoff (never permanently blacklisting temporary load
+     * errors), and safe fallback to `defaultConsolePictId` when unavailable.
      */
     setFactionConsole(pictId: string): void {
         const requested = pictId || this.defaultConsolePictId;
-        const desired = this.failedConsolePicts.has(requested)
-            ? this.defaultConsolePictId
-            : requested;
+        const now = Date.now();
+        const retryAt = this.consolePictRetryAfter.get(requested) ?? 0;
+        const desired = (retryAt > now) ? this.defaultConsolePictId : requested;
         if (desired === this.activeConsolePictId || !this.backgroundSprite || this.destroyed) {
             return;
         }
@@ -469,7 +481,6 @@ class StatusBar {
         }
 
         if (this.availablePictIds && !this.availablePictIds.has(desired)) {
-            this.failedConsolePicts.add(desired);
             this.restoreDefaultConsole(request);
             return;
         }
@@ -484,19 +495,34 @@ class StatusBar {
                 ) {
                     return;
                 }
-                if (texture && texture !== PIXI.Texture.EMPTY && texture.width > 1 && texture.height > 1) {
+                const validTexture = Boolean(
+                    texture
+                    && texture !== PIXI.Texture.EMPTY
+                    && texture.width > 1
+                    && texture.height > 1,
+                );
+                const compatibleGeometry = validTexture && (
+                    this.baseWidth <= 0
+                    || this.baseHeight <= 0
+                    || (
+                        Math.abs(texture.width - this.baseWidth) <= 4
+                        && Math.abs(texture.height - this.baseHeight) <= 4
+                    )
+                );
+                if (compatibleGeometry) {
+                    this.consolePictRetryAfter.delete(desired);
                     this.backgroundSprite.texture = texture;
                     if (this.baseWidth > 0 && this.baseHeight > 0) {
                         this.backgroundSprite.width = this.baseWidth;
                         this.backgroundSprite.height = this.baseHeight;
                     }
                 } else {
-                    this.failedConsolePicts.add(desired);
+                    this.consolePictRetryAfter.set(desired, Date.now() + 15_000);
                     this.restoreDefaultConsole(request);
                 }
             })
             .catch(() => {
-                this.failedConsolePicts.add(desired);
+                this.consolePictRetryAfter.set(desired, Date.now() + 15_000);
                 this.restoreDefaultConsole(request);
             });
     }
@@ -630,21 +656,30 @@ class StatusBar {
     }
 
     updateAuxTacticalPanel(content: AuxTacticalPanelContent): void {
+        this.lastAuxContent = content;
         if (!this.built || !this.auxHeaderText) {
             return;
         }
-        const key = `${content.header}|${content.footerLeft ?? ''}|${content.footerRight ?? ''}|${this.visibleAuxHeight}|`
+        const key = `${content.header}|${content.footerLeft ?? ''}|${content.footerRight ?? ''}|${Math.floor(this.visibleAuxHeight)}|`
             + content.lines.map(l => `${l.text}:${l.fill}`).join(';');
         if (key === this.lastAuxKey) {
             return;
         }
         this.lastAuxKey = key;
 
+        const footerY = Math.min(
+            AUX_CRT_RECT.h - 15,
+            Math.max(20, Math.floor(this.visibleAuxHeight) - 15),
+        );
+        const hasFooter = Boolean(content.footerLeft || content.footerRight);
+        const maxBodyBottom = hasFooter ? footerY - 2 : Math.floor(this.visibleAuxHeight) - 2;
+
         this.setTextIfChanged(this.auxHeaderText, content.header);
         for (let i = 0; i < this.auxBodyTexts.length; i++) {
             const sprite = this.auxBodyTexts[i]!;
             const line = content.lines[i];
-            if (line) {
+            const lineBottom = 21 + i * 14 + 12;
+            if (line && lineBottom <= maxBodyBottom) {
                 this.setTextIfChanged(sprite, line.text);
                 if (sprite.style.fill !== line.fill) {
                     sprite.style.fill = line.fill;
@@ -655,7 +690,6 @@ class StatusBar {
             }
         }
 
-        const footerY = Math.min(AUX_CRT_RECT.h - 15, Math.max(88, Math.floor(this.visibleAuxHeight) - 15));
         if (this.auxFooterLeftText) {
             this.setTextIfChanged(this.auxFooterLeftText, content.footerLeft ?? '');
             this.auxFooterLeftText.position.y = footerY;
@@ -669,7 +703,7 @@ class StatusBar {
     }
 
     applyViewportLayout(viewportWidth: number, viewportHeight: number) {
-        const auxLayoutHeight = this.baseHeight > 0 && this.baseHeight <= STATUS_BAR_CONTENT_HEIGHT
+        const auxLayoutHeight = this.baseHeight > 0 && viewportHeight >= this.baseHeight + 100
             ? AUX_CRT_LAYOUT_HEIGHT
             : 0;
         this.scale = computeStatusBarScale(
@@ -689,18 +723,31 @@ class StatusBar {
         }
         const localViewportHeight = this.scale > 0 ? viewportHeight / this.scale : viewportHeight;
         const auxTop = this.sidebarExtContainer.position.y + AUX_CRT_RECT.y;
-        this.visibleAuxHeight = Math.max(
-            64,
-            Math.min(AUX_CRT_RECT.h, localViewportHeight - auxTop),
-        );
+        const rawAux = localViewportHeight - auxTop;
 
-        // Solid #000000 extension strictly below evn_ui_sidebar_ext on ultra-tall monitors
+        if (rawAux < 48) {
+            this.sidebarExtContainer.visible = false;
+            this.visibleAuxHeight = 0;
+        } else {
+            this.sidebarExtContainer.visible = true;
+            this.visibleAuxHeight = Math.min(AUX_CRT_RECT.h, rawAux);
+            this.auxCrtMask.clear();
+            this.auxCrtMask.rect(0, 0, AUX_CRT_RECT.w, this.visibleAuxHeight).fill(0xffffff);
+            if (this.lastAuxContent) {
+                this.lastAuxKey = '';
+                this.updateAuxTacticalPanel(this.lastAuxContent);
+            }
+        }
+
+        // Solid #000000 extension strictly below evn_ui_sidebar_ext (or PICT 700 when ext hidden) on tall monitors
         this.bottomFill.clear();
-        const combinedHeight = (this.baseHeight + SIDEBAR_EXT_HEIGHT) * this.scale;
+        const extVisibleHeight = this.sidebarExtContainer.visible ? SIDEBAR_EXT_HEIGHT : 0;
+        const combinedLocalHeight = this.baseHeight + extVisibleHeight;
+        const combinedHeight = combinedLocalHeight * this.scale;
         if (viewportHeight > combinedHeight && this.baseWidth > 0 && this.scale > 0) {
             const extraLocalHeight = Math.ceil((viewportHeight - combinedHeight) / this.scale) + 2;
             this.bottomFill
-                .rect(0, this.baseHeight + SIDEBAR_EXT_HEIGHT - 1, this.baseWidth, extraLocalHeight)
+                .rect(0, combinedLocalHeight - 1, this.baseWidth, extraLocalHeight)
                 .fill(0x000000);
         }
     }
@@ -2234,6 +2281,8 @@ const ShowBoardingOutcome = new System({
 
 const lastStatusBarAuxScanAt = new WeakMap<StatusBar, number>();
 
+const PlayerShipAuxQuery = new Query([PlayerShipSelector] as const);
+
 const UpdateStatusBarAuxAndConsole = new System({
     name: 'UpdateStatusBarAuxAndConsole',
     args: [
@@ -2242,6 +2291,7 @@ const UpdateStatusBarAuxAndConsole = new System({
         Entities,
         TimeResource,
         GameDataResource,
+        PlayerShipAuxQuery,
         Optional(SystemIdResource),
         Optional(LocalPilotIdResource),
         Optional(RealmModeResource),
@@ -2253,11 +2303,21 @@ const UpdateStatusBarAuxAndConsole = new System({
         entities,
         time,
         gameData,
+        playerShips,
         systemId,
         localPilotId,
         realmMode,
         wingSummary,
     ) {
+        // Immediately track whether the player ship is in flight BEFORE the 120ms
+        // throttle so landing/death preserves the last live console & Aux CRT
+        // telemetry and blocks Aux footer clicks on the very first tick.
+        if (playerShips.length === 0) {
+            statusBar.setPlayerInFlight(false);
+            return;
+        }
+        statusBar.setPlayerInFlight(true);
+
         const lastScan = lastStatusBarAuxScanAt.get(statusBar) ?? -Infinity;
         if (time.time - lastScan >= 0 && time.time - lastScan < 120) {
             return;
@@ -2363,17 +2423,49 @@ export const StatusBarPlugin: Plugin = {
             gameData as GameData, app.renderer);
         await statusBar.buildPromise;
         statusBar.setCommStatusBar(world.resources.get(CommStatusBarResource));
+        const isAuxClickBlocked = (): boolean => {
+            if (!statusBar.isPlayerInFlight() || domModalManager.isBlockingFlightKeys()) {
+                return true;
+            }
+            for (const child of stage.children) {
+                if (
+                    child.visible
+                    && !child.destroyed
+                    && (
+                        (child.zIndex >= STAGE_Z.RADIAL_MENU && child.zIndex <= STAGE_Z.MODALS)
+                        || child.label === 'PlayerDeathOverlay'
+                    )
+                ) {
+                    return true;
+                }
+            }
+            return false;
+        };
         statusBar.setAuxFooterHandlers({
             onLeftClick: () => {
+                if (isAuxClickBlocked()) {
+                    return;
+                }
                 const realmMode = world.resources.get(RealmModeResource);
                 const worldState = findConquestWorldState(world.entities);
                 if (isArenaRealmMode(realmMode) || worldState) {
                     world.emitNow(ToggleScoreboardEvent, undefined);
                 } else {
-                    world.resources.get(FlightGuideResource)?.toggle();
+                    world.emitNow(ToggleFlightGuideEvent, undefined);
                 }
             },
             onRightClick: () => {
+                if (isAuxClickBlocked()) {
+                    return;
+                }
+                for (let guard = 0; guard < 4 && domModalManager.hasOpenModal() && !domModalManager.isBlockingFlightKeys(); guard++) {
+                    const top = domModalManager.top();
+                    if (!top?.onEscape) break;
+                    top.onEscape();
+                }
+                if (domModalManager.hasOpenModal()) {
+                    return;
+                }
                 world.emitNow(OpenPilotDirectoryEvent, undefined);
             },
         });

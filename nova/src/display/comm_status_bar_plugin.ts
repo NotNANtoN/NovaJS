@@ -4,6 +4,9 @@ import { Resource } from 'nova_ecs/resource';
 /** Emitted to toggle the `[F2]` Arena Standings dialog from HUD controls. */
 export const ToggleScoreboardEvent = new EcsEvent<void>('ToggleScoreboardEvent');
 
+/** Emitted to toggle the `[F1]` Flight Controls dialog from HUD controls. */
+export const ToggleFlightGuideEvent = new EcsEvent<void>('ToggleFlightGuideEvent');
+
 export type CommStatusPriority = 'hazard' | 'harvest' | 'notice' | 'broadcast';
 
 export interface CommHazardEntry {

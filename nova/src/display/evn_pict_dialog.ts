@@ -38,7 +38,8 @@ export function createEvnRetailButton(
         width: ${totalWidth}px;
         height: 25px;
         padding: 0;
-        border: 1px solid #4e545e;
+        border: none;
+        box-shadow: inset 0 0 0 1px #4e545e;
         border-radius: 0;
         background: linear-gradient(180deg, #3c4047 0%, #24272c 52%, #191b1f 100%);
         color: ${options.disabled ? '#555860' : '#ffffff'};
@@ -147,9 +148,9 @@ export function createEvn8507DialogChassis(datasetKey: string): Evn8507DialogEle
         background-image: url('${evnPictUrl('nova:8507')}'), linear-gradient(180deg, #3c4048 0%, #282b31 48%, #1f2228 100%);
         background-size: ${EVN_PICT_8507_WIDTH}px ${EVN_PICT_8507_HEIGHT}px, 100% 100%;
         background-repeat: no-repeat;
-        border: 1px solid #59606c;
+        border: none;
         border-radius: 0;
-        box-shadow: 0 12px 36px rgba(0, 0, 0, 0.85);
+        box-shadow: inset 0 0 0 1px #59606c, 0 12px 36px rgba(0, 0, 0, 0.85);
         font-family: ${CLASSIC_HUD_CSS.fontFamily};
         color: #ffffff;
         user-select: none;
@@ -171,7 +172,8 @@ export function createEvn8507DialogChassis(datasetKey: string): Evn8507DialogEle
         border: 1px solid #353942;
         box-sizing: border-box;
         padding: 8px 10px;
-        overflow: hidden;
+        overflow-y: auto;
+        overflow-x: hidden;
         display: flex;
         flex-direction: column;
     `;
@@ -271,9 +273,9 @@ export function createEvn8524DialogChassis(datasetKey: string): Evn8524DialogEle
         background-position: 0 0, 0 374px, 0 9px, 0 0;
         background-size: 441px 9px, 441px 40px, 441px 365px, 100% 100%;
         background-repeat: no-repeat;
-        border: 1px solid #59606c;
+        border: none;
         border-radius: 0;
-        box-shadow: 0 12px 34px rgba(0, 0, 0, 0.85);
+        box-shadow: inset 0 0 0 1px #59606c, 0 12px 34px rgba(0, 0, 0, 0.85);
         font-family: ${CLASSIC_HUD_CSS.fontFamily};
         color: #ffffff;
         user-select: none;

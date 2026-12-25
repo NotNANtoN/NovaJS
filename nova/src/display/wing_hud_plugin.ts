@@ -26,6 +26,8 @@ import { pilotDirectoryUrl } from '../spaceport/player_directory_dialog';
 import { shortestRoutes } from '../spaceport/route_planning';
 import { domModalManager, isTextEntryTarget } from '../ui/dom_modal_manager';
 import { isSpaceportOpen } from './spaceport_plugin';
+import { STAGE_Z } from './stage_layers';
+import { Stage } from './stage_resource';
 import { MegaSystemMapResource, StarmapResource } from './starmap_plugin';
 
 /** Emitted to open the Galaxy Pilot Directory & Transponders dialog in flight. */
@@ -267,6 +269,24 @@ const WingHudStateResource = new Resource<WingHudState>('WingHudStateResource');
 const DIRECTORY_POLL_INTERVAL_MS = 10_000;
 const WING_SYNC_INTERVAL_MS = 200;
 
+function hasVisiblePixiDialogOnStage(world: World): boolean {
+    const stage = world.resources.get(Stage);
+    if (!stage) return false;
+    for (const child of stage.children) {
+        if (
+            child.visible
+            && !child.destroyed
+            && (
+                (child.zIndex >= STAGE_Z.RADIAL_MENU && child.zIndex <= STAGE_Z.MODALS)
+                || child.label === 'PlayerDeathOverlay'
+            )
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function createWingHudState(world: World): WingHudState {
     const state: WingHudState = {
         directoryPilots: [],
@@ -285,11 +305,22 @@ function createWingHudState(world: World): WingHudState {
             const blocked = isSpaceportOpen(world)
                 || domModalManager.isBlockingFlightKeys()
                 || Boolean(world.resources.get(StarmapResource)?.container.visible)
-                || Boolean(world.resources.get(MegaSystemMapResource)?.visible);
+                || Boolean(world.resources.get(MegaSystemMapResource)?.visible)
+                || hasVisiblePixiDialogOnStage(world);
             if (!shouldOpenPilotRosterKey(event, document.activeElement, blocked)) {
                 return;
             }
             event.preventDefault();
+            // Close any non-blocking HUD overlay (such as [F2] Standings or [F1] Controls)
+            // cleanly before opening PlayerDirectoryDialog so it is never hidden behind DOM modals.
+            for (let guard = 0; guard < 4 && domModalManager.hasOpenModal() && !domModalManager.isBlockingFlightKeys(); guard++) {
+                const top = domModalManager.top();
+                if (!top?.onEscape) break;
+                top.onEscape();
+            }
+            if (domModalManager.hasOpenModal()) {
+                return;
+            }
             world.emitNow(OpenPilotDirectoryEvent, undefined);
         };
         window.addEventListener('keydown', state.keydownHandler);

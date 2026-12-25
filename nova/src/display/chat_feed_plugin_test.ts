@@ -15,10 +15,12 @@ import {
     COMM_COLOR_NOTICE,
     CommStatusBarResource,
     CommStatusBarState,
+    fitCommLineToWidth,
     MAX_HUD_MESSAGES,
     resolveChatMessageAppearance,
     resolvePrimaryCommLine,
 } from './chat_feed_plugin';
+import { StatusBarResource } from './status_bar';
 
 describe('Chat feed & unified bottom CommStatusBar plugin', () => {
     let world: World;
@@ -142,7 +144,45 @@ describe('Chat feed & unified bottom CommStatusBar plugin', () => {
 
         const container = stage.getChildByLabel('ChatHudContainer') as PIXI.Container | null;
         expect(container).not.toBeNull();
+        expect(container?.mask).toBeDefined();
         const primary = container?.getChildByLabel('CommStatusPrimaryLine');
         expect(primary?.visible).toBeTrue();
+    });
+
+    it('truncates long primary comm lines inside playable width and syncs wordWrapWidth for newly arrived chat messages', () => {
+        const longHarvest = 'HARVESTING Platinum-Iridium Alloy: 14/20t | Vein: Strained | Export past Earth Orbital Hub for full value [G to stop]';
+        const fitted = fitCommLineToWidth(longHarvest, 260);
+        expect(fitted.endsWith('…')).toBeTrue();
+        expect(fitted.length).toBeLessThan(longHarvest.length);
+
+        // Narrow viewport with StatusBar (width 200) -> playable width = 400, clip = 388, maxWrap = 372
+        world.resources.set(ScreenSize, { x: 600, y: 500 });
+        world.resources.set(StatusBarResource, { width: 200 } as any);
+        world.step();
+
+        // Emit a new chat message AFTER the initial viewport size is already set
+        const prevDoc = (globalThis as { document?: unknown }).document;
+        (globalThis as { document?: unknown }).document = {};
+        spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({ width: 100, height: 14 } as any);
+        try {
+            world.emitNow(ChatMessageEvent, {
+                id: 'narrow-msg',
+                from: 'peer-9',
+                fromName: 'Pilot',
+                to: 'all',
+                text: 'Incoming transmission on a narrow viewport',
+                time: 1000,
+            });
+            world.step();
+
+            const container = stage.getChildByLabel('ChatHudContainer') as PIXI.Container;
+            const chatText = container.children.find(
+                c => c instanceof PIXI.Text && c.text.includes('Incoming transmission'),
+            ) as PIXI.Text | undefined;
+            expect(chatText).toBeDefined();
+            expect(chatText!.style.wordWrapWidth).toBe(372);
+        } finally {
+            (globalThis as { document?: unknown }).document = prevDoc;
+        }
     });
 });

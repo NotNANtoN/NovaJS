@@ -1,4 +1,6 @@
 import "jasmine";
+import { domModalManager } from "../ui/dom_modal_manager";
+import { installFakeDom } from "../ui/dom_test_harness";
 import {
     computeRadialSelection,
     cycleRadialIndex,
@@ -8,6 +10,7 @@ import {
     RADIAL_BAY_OUTER_RADIUS,
     RADIAL_CONSOLE_ASSET_URL,
     RADIAL_HUB_INNER_RADIUS,
+    RADIAL_MENU_MODAL_ID,
     RADIAL_OPTIONS,
     RADIAL_OUTER_RADIUS,
     RadialMenu,
@@ -49,6 +52,41 @@ describe("Radial menu pure helpers", () => {
                 expect((menu as any).centerTitle.text).toBe("ENERGY TRANSFER");
             } finally {
                 menu.dispose();
+            }
+        });
+
+        it("registers with domModalManager so Escape closes only RadialMenu and resets hover cleanly on reopen", () => {
+            const dom = installFakeDom();
+            const menu = new RadialMenu();
+            try {
+                let escapeLeaked = false;
+                const outerEsc = (e: KeyboardEvent) => {
+                    if (e.key === "Escape") escapeLeaked = true;
+                };
+                window.addEventListener("keydown", outerEsc);
+                try {
+                    menu.show(640, 360, 1280, 720);
+                    expect(domModalManager.top()?.id).toBe(RADIAL_MENU_MODAL_ID);
+                    expect(domModalManager.isBlockingFlightKeys()).toBeTrue();
+                    expect((menu as any).selectedIndex).toBe(-1);
+
+                    // Select a bay, then close via Escape -> must close RadialMenu without leaking Escape
+                    menu.selectIndex(3);
+                    dom.dispatchKey("keydown", { key: "Escape", code: "Escape" });
+                    expect(menu.container.visible).toBeFalse();
+                    expect(domModalManager.isOpen(RADIAL_MENU_MODAL_ID)).toBeFalse();
+                    expect(escapeLeaked).toBeFalse();
+
+                    // Reopening starts fresh at -1 (zero stale hover)
+                    menu.show(640, 360, 1280, 720);
+                    expect((menu as any).selectedIndex).toBe(-1);
+                } finally {
+                    window.removeEventListener("keydown", outerEsc);
+                }
+            } finally {
+                menu.dispose();
+                domModalManager.clear();
+                dom.cleanup();
             }
         });
     });

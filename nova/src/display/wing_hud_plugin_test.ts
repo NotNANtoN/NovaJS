@@ -33,6 +33,10 @@ import { World } from 'nova_ecs/world';
 import { GameDataResource } from '../nova_plugin/game_data_resource';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { installFakeDom } from '../ui/dom_test_harness';
+import { domModalManager } from '../ui/dom_modal_manager';
+import * as PIXI from 'pixi.js';
+import { Stage } from './stage_resource';
+import { STAGE_Z } from './stage_layers';
 
 function createMockCatalog(): GameDataInterface {
     const systems = new Map([
@@ -326,8 +330,34 @@ describe('Co-op Wing HUD & Pilot Directory', () => {
             dom.dispatchKey('keydown', { key: 'F3', code: 'F3' });
             expect(opened).toBe(1);
 
+            // Pressing F3 while a non-blocking modal (like [F2] Standings) is open closes it first
+            let scoreboardClosed = false;
+            domModalManager.open({
+                id: 'nova-conquest-scoreboard',
+                blockFlightKeys: false,
+                onEscape: () => {
+                    scoreboardClosed = true;
+                    domModalManager.close('nova-conquest-scoreboard');
+                },
+            });
+            dom.dispatchKey('keydown', { key: 'F3', code: 'F3' });
+            expect(scoreboardClosed).toBeTrue();
+            expect(domModalManager.hasOpenModal()).toBeFalse();
+            expect(opened).toBe(2);
+
+            // Pressing F3 while a Pixi pilot dialog is visible on Stage is ignored
+            const stage = new PIXI.Container();
+            const fakeDialog = new PIXI.Container();
+            fakeDialog.zIndex = STAGE_Z.MODALS;
+            fakeDialog.visible = true;
+            stage.addChild(fakeDialog);
+            world.resources.set(Stage, stage);
+            dom.dispatchKey('keydown', { key: 'F3', code: 'F3' });
+            expect(opened).toBe(2);
+
             await world.removePlugin(WingHudPlugin);
         } finally {
+            domModalManager.clear();
             dom.cleanup();
         }
     });

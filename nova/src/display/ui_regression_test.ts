@@ -32,19 +32,26 @@ import {
     FlightGuidePlugin,
     FlightGuideResource,
 } from './flight_guide_plugin';
-import { CommStatusBarResource, CommStatusBarState } from './comm_status_bar_plugin';
+import { CommStatusBarResource, CommStatusBarState, ToggleScoreboardEvent } from './comm_status_bar_plugin';
 import { CombatFxPlugin, CombatFxResource, RecordDamageFxSystem } from './combat_fx_plugin';
+import { MissileWarningCommSystem } from './display_plugin';
 import { AppliedDamageEvent } from '../nova_plugin/death_plugin';
+import { OwnerComponent, VulnerableToPD } from '../nova_plugin/fire_weapon_plugin';
+import { ProjectileComponent, ProjectileDataComponent } from '../nova_plugin/projectile_data';
+import { TargetComponent } from '../nova_plugin/target_component';
 import { getDefaultShipData } from 'novadatainterface/ShipData';
 import { ShipDataComponent } from '../nova_plugin/ship_plugin';
+import { getDefaultOutfitData } from 'novadatainterface/OutfitData';
+import { RealmModeResource } from '../nova_plugin/realm';
 import {
     FlightCursor,
     FlightCursorPlugin,
     FlightCursorResource,
     isFlightCursorBlocked,
+    isPointerOverFlightHud,
 } from './flight_cursor_plugin';
 import { MegaSystemMap } from './mega_system_map';
-import { CommsResource } from './pilot_dialogs_plugin';
+import { CommsResource, ShipInfoResource } from './pilot_dialogs_plugin';
 import {
     RadialMenu,
     RadialMenuPlugin,
@@ -65,7 +72,7 @@ import { WeaponsStateComponent } from '../nova_plugin/weapons_state';
 import { ActiveSecondaryWeapon, BayAmmoComponent } from '../nova_plugin/weapon_plugin';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import { GovernmentRelationResource, GovernmentRelationStore } from '../nova_plugin/govt_relations';
-import { TimePlugin } from 'nova_ecs/plugins/time_plugin';
+import { TimePlugin, TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { TargetCorners } from './target_corners_plugin';
 import { EcsControlEvent } from '../nova_plugin/controls_plugin';
 
@@ -491,10 +498,267 @@ describe('FlightGuide ffa_mega mode entries & PICT 8524 dialog', () => {
             expect(guide.visible).toBeTrue();
             expect(guideRoot.style.display).toBe('block');
 
+            // Pressing F1 again closes itself cleanly
+            dom.dispatchKey('keydown', { key: 'F1', code: 'F1' });
+            expect(guide.visible).toBeFalse();
+
+            // F1 must be ignored when EscapeMenu / Scoreboard modal is open
+            domModalManager.open({ id: 'nova-escape-menu', blockFlightKeys: true });
+            dom.dispatchKey('keydown', { key: 'F1', code: 'F1' });
+            expect(guide.visible).toBeFalse();
+            domModalManager.close('nova-escape-menu');
+
+            domModalManager.open({ id: 'nova-conquest-scoreboard', blockFlightKeys: false });
+            dom.dispatchKey('keydown', { key: 'F1', code: 'F1' });
+            expect(guide.visible).toBeFalse();
+            domModalManager.close('nova-conquest-scoreboard');
+
+            // F1 must be ignored when a Pixi pilot dialog (ShipInfo) is open
+            world.resources.set(ShipInfoResource, { container: { visible: true } } as any);
+            dom.dispatchKey('keydown', { key: 'F1', code: 'F1' });
+            expect(guide.visible).toBeFalse();
+            world.resources.delete(ShipInfoResource);
+
+            // F1 must be ignored when modified (Ctrl/Alt/Meta) or typing in an input
+            dom.dispatchKey('keydown', { key: 'F1', code: 'F1', ctrlKey: true });
+            expect(guide.visible).toBeFalse();
+            const inputEl = dom.document.createElement('input');
+            dom.document.activeElement = inputEl as any;
+            dom.dispatchKey('keydown', { key: 'F1', code: 'F1' });
+            expect(guide.visible).toBeFalse();
+            dom.document.activeElement = null;
+
             await world.removePlugin(FlightGuidePlugin);
         } finally {
-            domModalManager.close('nova-flight-guide');
+            domModalManager.clear();
             dom.cleanup();
+        }
+    });
+});
+
+describe('MissileWarningCommSystem landing cleanup', () => {
+    it('immediately clears INCOMING MISSILE hazard when the player ship entity is removed on landing', async () => {
+        const world = new World('missile-landing-cleanup-test');
+        const commBar = new CommStatusBarState();
+        world.resources.set(CommStatusBarResource, commBar);
+        world.addSystem(MissileWarningCommSystem);
+
+        const player = new Entity('player')
+            .addComponent(PlayerShipSelector, undefined)
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+        const missile = new Entity('missile-1')
+            .addComponent(ProjectileComponent, { id: 'nova:134' } as any)
+            .addComponent(ProjectileDataComponent, {
+                ...getDefaultProjectileWeaponData(),
+                guidance: 'guided',
+            } as any)
+            .addComponent(TargetComponent, { target: 'player' })
+            .addComponent(OwnerComponent, { owner: 'enemy-1' })
+            .addComponent(VulnerableToPD, undefined)
+            .addComponent(MovementStateComponent, {
+                position: new Position(200, 0),
+                velocity: new Vector(-250, 0),
+                rotation: new Angle(Math.PI),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            });
+        world.entities.set('player', player);
+        world.entities.set('missile-1', missile);
+
+        world.step();
+        expect(commBar.resolve(0)?.text).toBe('INCOMING MISSILE');
+
+        // Landing removes the player ship entity -> INCOMING MISSILE MUST clear immediately!
+        world.entities.delete('player');
+        world.step();
+        expect(commBar.resolve(0)).toBeUndefined();
+    });
+});
+
+describe('FlightCursor HUD bounds guard', () => {
+    it('blocks hover and click-to-target when pointer lies inside StatusBar or visible SmallMap', () => {
+        // Inside StatusBar on right edge (1280 - 200 = 1080)
+        expect(isPointerOverFlightHud(1100, 300, 1280, 200)).toBeTrue();
+        expect(isPointerOverFlightHud(1079, 300, 1280, 200)).toBeFalse();
+
+        // Inside visible SmallMap rect
+        const mapRect = { visible: true, x: 826, y: 14, width: 240, height: 240 };
+        expect(isPointerOverFlightHud(900, 100, 1280, 200, mapRect)).toBeTrue();
+        expect(isPointerOverFlightHud(500, 300, 1280, 200, mapRect)).toBeFalse();
+        expect(isPointerOverFlightHud(900, 100, 1280, 200, { ...mapRect, visible: false })).toBeFalse();
+    });
+});
+
+describe('StatusBar sidebar extension layout across resolutions & landing preservation', () => {
+    it('sizes SidebarExtension & Aux CRT cleanly across 720p, 768p, 900p, 1080p, and 1440p for both 600px and 768px PICT 700 with zero body/footer overlap', async () => {
+        const makeBar = async (baseHeight: number) => {
+            const data = new MockGameData();
+            const fakeSprite = new PIXI.Sprite(PIXI.Texture.WHITE);
+            Object.defineProperty(fakeSprite, 'width', { value: 194, configurable: true });
+            Object.defineProperty(fakeSprite, 'height', { value: baseHeight, configurable: true });
+            (data as any).spriteFromPictAsync = async () => fakeSprite;
+            (data as any).textureFromPictAsync = async () => PIXI.Texture.EMPTY;
+            const renderer = { render: jasmine.createSpy('render') } as unknown as PIXI.Renderer;
+            const bar = new StatusBar(getDefaultStatusBarData(), data as any, renderer);
+            await bar.buildPromise;
+            bar.updateAuxTacticalPanel({
+                header: 'SOL ARENA · R#1',
+                lines: [
+                    { text: 'Rank: #1   Ldr: Alpha', fill: 0xffffff },
+                    { text: 'Kills: 4 · Average Ability', fill: 0xd4d4d8 },
+                    { text: 'Bounty: 120k cr', fill: 0xd4d4d8 },
+                    { text: 'Hull: INSURED', fill: 0x90d8a8 },
+                    { text: 'Wing: Beta (Here)', fill: 0xe8df7a },
+                ],
+                footerLeft: '[F2] Standings',
+                footerRight: '[F3] Roster',
+            });
+            return bar;
+        };
+
+        const viewports = [
+            { w: 1280, h: 720 },
+            { w: 1024, h: 768 },
+            { w: 1440, h: 900 },
+            { w: 1920, h: 1080 },
+            { w: 2560, h: 1440 },
+        ];
+
+        for (const baseHeight of [600, 768]) {
+            const bar = await makeBar(baseHeight);
+            try {
+                for (const { w, h } of viewports) {
+                    bar.applyViewportLayout(w, h);
+                    const ext = bar.container.getChildByLabel('SidebarExtension') as PIXI.Container;
+                    if (baseHeight === 768 && h <= 768) {
+                        expect(ext.visible).toBeFalse();
+                    } else {
+                        expect(ext.visible).toBeTrue();
+                        const footerY = (bar as any).auxFooterLeftText.position.y as number;
+                        const auxTopPx = (ext.position.y + 9) * bar.scale;
+                        expect(auxTopPx + (footerY + 12) * bar.scale).toBeLessThanOrEqual(h + 2);
+                        const bodyTexts = (bar as any).auxBodyTexts as PIXI.Text[];
+                        for (let i = 0; i < bodyTexts.length; i++) {
+                            if (bodyTexts[i]!.visible) {
+                                expect(21 + i * 14 + 12).toBeLessThanOrEqual(footerY - 2);
+                            }
+                        }
+                    }
+                }
+            } finally {
+                bar.destroy();
+            }
+        }
+    });
+
+    it('preserves live faction console & Aux CRT stats while landed (player ship removed) and guards Aux clicks', async () => {
+        const hadWindow = 'window' in globalThis;
+        const prevWindow = (globalThis as { window?: unknown }).window;
+        (globalThis as { window?: unknown }).window = { innerWidth: 1920, innerHeight: 1080 };
+        spyOn(PIXI.CanvasTextMetrics, 'measureText').and.returnValue({
+            width: 50, height: 12, lines: ['test'], lineHeight: 12, maxLineWidth: 50,
+            fontProperties: { ascent: 10, descent: 2, fontSize: 12 },
+        } as any);
+        try {
+            const data = new MockGameData();
+            data.data.StatusBar.map.set('nova:128', { ...getDefaultStatusBarData(), image: 'nova:700' });
+            const escapePod = { ...getDefaultOutfitData(), id: 'nova:188', name: 'Escape Pod', isEscapePod: true };
+            data.data.Outfit.map.set('nova:188', escapePod);
+            await data.data.Outfit.get('nova:188');
+
+            const makeTex = () => {
+                const tex = Object.create(PIXI.Texture.WHITE);
+                Object.defineProperty(tex, 'width', { value: 194, configurable: true });
+                Object.defineProperty(tex, 'height', { value: 600, configurable: true });
+                return tex as PIXI.Texture;
+            };
+            const fedTex = makeTex();
+            (data as any).spriteFromPictAsync = async () => {
+                const sp = new PIXI.Sprite(makeTex());
+                Object.defineProperty(sp, 'width', { value: 194, writable: true, configurable: true });
+                Object.defineProperty(sp, 'height', { value: 600, writable: true, configurable: true });
+                return sp;
+            };
+            (data as any).textureFromPictAsync = async (id: string) =>
+                id === 'nova:702' ? fedTex : PIXI.Texture.EMPTY;
+
+            const stage = new PIXI.Container();
+            const world = new World('statusbar-landed-preserve-test');
+            world.resources.set(GameDataResource, data as any);
+            world.resources.set(SystemIdResource, 'nova:130');
+            world.resources.set(RealmModeResource, 'ffa_mega');
+            world.resources.set(GovernmentRelationResource, new GovernmentRelationStore(data as any));
+            world.resources.set(Stage, stage);
+            world.resources.set(PixiAppResource, {
+                renderer: { render: jasmine.createSpy('render') },
+            } as any);
+            await world.addPlugin(TimePlugin);
+            await world.addPlugin(StatusBarPlugin);
+
+            const time = world.resources.get(TimeResource)!;
+            time.fixedDelta_ms = 200;
+            const statusBar = world.resources.get(StatusBarResource)!;
+
+            const playerState = createInitialPlayerState();
+            playerState.gameMode = 'ffa_mega';
+            playerState.kills = 7;
+            const fedShip = { ...getDefaultShipData(), id: 'nova:141', name: 'Fed Destroyer', inherentGovt: 128 };
+            const player = new Entity('player')
+                .addComponent(PlayerShipSelector, undefined)
+                .addComponent(PlayerStateComponent, playerState)
+                .addComponent(ShipDataComponent, fedShip)
+                .addComponent(OutfitsStateComponent, new Map([['nova:188', { count: 1 }]]));
+            world.entities.set('player', player);
+
+            world.step();
+            await Promise.resolve();
+            await Promise.resolve();
+
+            expect(statusBar.getActiveConsolePictId()).toBe('nova:702');
+            const bodyTexts = (statusBar as any).auxBodyTexts as PIXI.Text[];
+            expect(bodyTexts.some(t => t.text.includes('Kills: 7'))).toBeTrue();
+            expect(bodyTexts.some(t => t.text === 'Hull: INSURED')).toBeTrue();
+
+            // Aux footer clicks while a modal (e.g. Starmap) is visible on Stage must be ignored
+            let toggleCount = 0;
+            world.events.get(ToggleScoreboardEvent).subscribe(() => { toggleCount++; });
+            const modalOverlay = new PIXI.Container();
+            modalOverlay.zIndex = STAGE_Z.MODALS;
+            modalOverlay.visible = true;
+            stage.addChild(modalOverlay);
+            (statusBar as any).onAuxFooterLeftClick?.();
+            expect(toggleCount).toBe(0);
+            stage.removeChild(modalOverlay);
+            modalOverlay.destroy();
+
+            // Simulate landing: player ship entity is removed from world
+            world.entities.delete('player');
+            world.step();
+
+            // Must KEEP Federation console and insured/kills telemetry instead of resetting!
+            expect(statusBar.getActiveConsolePictId()).toBe('nova:702');
+            expect(bodyTexts.some(t => t.text.includes('Kills: 7'))).toBeTrue();
+            expect(bodyTexts.some(t => t.text === 'Hull: INSURED')).toBeTrue();
+
+            // Aux footer clicks while landed must NOT fire ToggleScoreboardEvent
+            (statusBar as any).onAuxFooterLeftClick?.();
+            expect(toggleCount).toBe(0);
+
+            await world.removePlugin(StatusBarPlugin);
+        } finally {
+            if (hadWindow) {
+                (globalThis as { window?: unknown }).window = prevWindow;
+            } else {
+                delete (globalThis as { window?: unknown }).window;
+            }
         }
     });
 });

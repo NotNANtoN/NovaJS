@@ -58,8 +58,7 @@ import {
     Evn8524DialogElements,
     evnPictUrl,
 } from './evn_pict_dialog';
-import { isSpaceportOpen } from './spaceport_plugin';
-import { MegaSystemMapResource, StarmapResource } from './starmap_plugin';
+import { hasOpenPixiModal } from './modal_guards';
 import { StatusBarResource } from './status_bar';
 import { formatCompactCredits } from './status_bar_content';
 import { formatDebugAiModelTag } from './target_label';
@@ -514,6 +513,7 @@ const TACTICAL_STRIP_LAMP_SOCKETS = [
 export interface ConquestHudOptions {
     onOpenRoster?: () => void;
     debugEnabled?: () => boolean;
+    isBlocked?: () => boolean;
 }
 
 export class ConquestHudController {
@@ -528,17 +528,19 @@ export class ConquestHudController {
     private scoreboardDialog?: Evn8507DialogElements;
     private scoreboardOpen = false;
     private hudActive = false;
-    private pointerPressedInside = false;
+    private lastSnapshot?: ConquestHudSnapshot;
+    private lastLeaderKey = '';
     private lastRenderKey = '';
     private lastRenderAt = -Infinity;
     private keydownHandler?: (event: KeyboardEvent) => void;
-    private pointerResetHandler?: () => void;
     private readonly onOpenRoster?: () => void;
     private readonly debugEnabled: () => boolean;
+    private readonly isBlocked: () => boolean;
 
     constructor(options: ConquestHudOptions = {}) {
         this.onOpenRoster = options.onOpenRoster;
         this.debugEnabled = options.debugEnabled ?? (() => isDebugMode());
+        this.isBlocked = options.isBlocked ?? (() => false);
         if (typeof document === 'undefined') {
             return;
         }
@@ -568,6 +570,8 @@ export class ConquestHudController {
         strip.title = `Open Standings [${CONQUEST_SCOREBOARD_KEY}]`;
         strip.style.cssText = `
             position: relative;
+            flex-shrink: 0;
+            transform-origin: top center;
             width: ${TACTICAL_STRIP_WIDTH}px;
             height: ${TACTICAL_STRIP_HEIGHT}px;
             background-color: #24272d;
@@ -681,15 +685,23 @@ export class ConquestHudController {
 
         strip.append(leftTrough, rightTrough);
         strip.addEventListener('click', () => {
-            this.pointerPressedInside = false;
-            this.setScoreboardOpen(!this.scoreboardOpen);
+            this.toggleScoreboard();
         });
         root.appendChild(strip);
 
-        // 2. Retail PICT 8507 (614x537) Standings Dialog
+        // 2. Retail PICT 8507 (614x537) Standings Dialog — buttons mounted once so score ticks never drop clicks
         const scoreboardDialog = createEvn8507DialogChassis('conquestScoreboard');
         scoreboardDialog.root.setAttribute('role', 'dialog');
         scoreboardDialog.root.setAttribute('aria-label', 'Arena Standings');
+
+        const rosterBtn = createEvnRetailButton('Pilot Roster', 92, () => {
+            this.setScoreboardOpen(false);
+            this.onOpenRoster?.();
+        }, { datasetKey: 'scoreboardPilotRoster' });
+        const doneBtn = createEvnRetailButton('Done', 62, () => {
+            this.setScoreboardOpen(false);
+        }, { datasetKey: 'scoreboardDone' });
+        scoreboardDialog.buttonTray.append(rosterBtn, doneBtn);
 
         // 3. Retail PICT 8524/8525/8526 (441x414) Match Victory / Round Summary Dialog
         const victoryDialog = createEvn8524DialogChassis('conquestVictory');
@@ -708,8 +720,9 @@ export class ConquestHudController {
         this.scoreboardDialog = scoreboardDialog;
 
         this.keydownHandler = (event: KeyboardEvent) => {
-            const otherModalOpen = domModalManager.hasOpenModal()
-                && !(this.scoreboardOpen && domModalManager.top()?.id === this.scoreboardModalId);
+            const otherModalOpen = this.isBlocked()
+                || (domModalManager.hasOpenModal()
+                    && !(this.scoreboardOpen && domModalManager.top()?.id === this.scoreboardModalId));
             if (!shouldToggleConquestScoreboard(
                 event,
                 this.hudActive,
@@ -722,30 +735,13 @@ export class ConquestHudController {
             this.setScoreboardOpen(!this.scoreboardOpen);
         };
         window.addEventListener('keydown', this.keydownHandler);
-
-        const onButtonPointerDown = (e: Event) => {
-            if ((e as PointerEvent).button !== 0) {
-                return;
-            }
-            const target = e.target as HTMLElement | null;
-            if (target?.closest?.('button')) {
-                this.pointerPressedInside = true;
-            }
-        };
-        scoreboardDialog.root.addEventListener('pointerdown', onButtonPointerDown);
-        this.pointerResetHandler = () => {
-            this.pointerPressedInside = false;
-        };
-        window.addEventListener('pointerup', this.pointerResetHandler, true);
-        window.addEventListener('pointercancel', this.pointerResetHandler, true);
-        window.addEventListener('contextmenu', this.pointerResetHandler, true);
-        window.addEventListener('blur', this.pointerResetHandler);
     }
 
     private readonly scoreboardModalId = 'nova-conquest-scoreboard';
 
     toggleScoreboard(): void {
         if (!this.hudActive) return;
+        if (!this.scoreboardOpen && this.isBlocked()) return;
         this.setScoreboardOpen(!this.scoreboardOpen);
     }
 
@@ -753,9 +749,16 @@ export class ConquestHudController {
         if (this.scoreboardOpen === open) {
             return;
         }
+        if (open && this.isBlocked()) {
+            return;
+        }
         this.scoreboardOpen = open;
         this.lastRenderKey = '';
         if (open) {
+            // Render synchronously from cached snapshot so F2 never flashes blank for a frame
+            if (this.lastSnapshot) {
+                this.renderScoreboard(this.lastSnapshot, this.debugEnabled());
+            }
             domModalManager.open({
                 id: this.scoreboardModalId,
                 element: this.scoreboardDialog?.root,
@@ -782,7 +785,6 @@ export class ConquestHudController {
 
     hide(): void {
         this.hudActive = false;
-        this.pointerPressedInside = false;
         if (this.root && this.root.style.display !== 'none') {
             this.root.style.display = 'none';
         }
@@ -801,19 +803,30 @@ export class ConquestHudController {
             return;
         }
         this.hudActive = true;
-        if (this.pointerPressedInside) {
-            return;
-        }
+        this.lastSnapshot = snapshot;
         if (now >= this.lastRenderAt && now - this.lastRenderAt < HUD_REFRESH_INTERVAL_MS && this.lastRenderKey !== '') {
             return;
         }
         this.lastRenderAt = now;
-        this.root.style.right = `${Math.max(0, Math.round(statusBarWidth))}px`;
+        const safeBarW = Math.max(0, Math.round(statusBarWidth));
+        this.root.style.right = `${safeBarW}px`;
         this.root.dataset.arenaRuleset = snapshot.ruleset;
 
         // FFA / Sol Arena: ZERO top-center chrome! Team Conquest: single flush 520x38 rail.
         const showTopStrip = !isFfaRuleset(snapshot.ruleset);
         this.root.style.display = showTopStrip ? 'flex' : 'none';
+        if (showTopStrip) {
+            const viewW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+                ? window.innerWidth
+                : 1280;
+            const playableW = Math.max(200, viewW - safeBarW);
+            if (playableW < TACTICAL_STRIP_WIDTH + 8) {
+                const stripScale = Math.max(0.5, Math.round(((playableW - 8) / TACTICAL_STRIP_WIDTH) * 100) / 100);
+                this.tacticalStripEl.style.transform = `scale(${stripScale})`;
+            } else {
+                this.tacticalStripEl.style.transform = 'none';
+            }
+        }
 
         const debug = this.debugEnabled();
         const renderKey = JSON.stringify({
@@ -988,6 +1001,7 @@ export class ConquestHudController {
 
                     const nameCell = document.createElement('span');
                     nameCell.textContent = entry.name;
+                    nameCell.style.cssText = 'min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;';
                     const aiBadge = createDebugAiBadge(entry, debug);
                     if (aiBadge) {
                         nameCell.appendChild(aiBadge);
@@ -995,14 +1009,15 @@ export class ConquestHudController {
 
                     const shipCell = document.createElement('span');
                     shipCell.textContent = entry.shipClassName;
-                    shipCell.style.color = entry.isLocalPlayer ? '#e8df7a' : '#b8b8b8';
+                    shipCell.style.cssText = `min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: ${entry.isLocalPlayer ? '#e8df7a' : '#b8b8b8'};`;
 
                     const ratingCell = document.createElement('span');
                     ratingCell.textContent = `${entry.combatRatingLabel} (${entry.kills})`;
+                    ratingCell.style.cssText = 'min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;';
 
                     const bountyCell = document.createElement('span');
                     bountyCell.textContent = `${formatCompactCredits(entry.bountyEarned)} cr`;
-                    bountyCell.style.textAlign = 'right';
+                    bountyCell.style.cssText = 'text-align: right; white-space: nowrap;';
 
                     row.append(rankCell, nameCell, shipCell, ratingCell, bountyCell);
                     table.appendChild(row);
@@ -1053,16 +1068,17 @@ export class ConquestHudController {
                         `;
                         const name = document.createElement('span');
                         name.textContent = p.name;
+                        name.style.cssText = 'min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;';
                         const aiBadge = createDebugAiBadge(p, debug);
                         if (aiBadge) name.appendChild(aiBadge);
 
                         const ship = document.createElement('span');
                         ship.textContent = p.shipClassName;
-                        ship.style.color = p.isLocalPlayer ? '#e8df7a' : '#9ca3af';
+                        ship.style.cssText = `min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: ${p.isLocalPlayer ? '#e8df7a' : '#9ca3af'};`;
 
                         const stats = document.createElement('span');
                         stats.textContent = `${p.kills}K · ${p.captures}C`;
-                        stats.style.color = p.isLocalPlayer ? '#e8df7a' : '#b8b8b8';
+                        stats.style.cssText = `white-space: nowrap; color: ${p.isLocalPlayer ? '#e8df7a' : '#b8b8b8'};`;
 
                         row.append(name, ship, stats);
                         panel.appendChild(row);
@@ -1102,60 +1118,53 @@ export class ConquestHudController {
         `;
         dlg.dividerStrip.append(selfSummary, insuranceEl);
 
-        // 3. Lower-left CRT well (248x82): #1 Leader name, ship class, targetPict silhouette, pilot count
-        dlg.lowerLeftWell.replaceChildren();
+        // 3. Lower-left CRT well (248x82): rebuild only when leader summary actually changes (zero <img> flicker)
         const leader = snapshot.leader;
-        if (leader) {
-            if (leader.targetPict) {
-                const img = document.createElement('img');
-                img.alt = leader.shipClassName;
-                img.src = evnPictUrl(leader.targetPict);
-                img.style.cssText = 'width: 68px; height: 68px; object-fit: contain; flex-shrink: 0; background: #000000;';
-                img.addEventListener('error', () => {
-                    img.style.display = 'none';
-                });
-                dlg.lowerLeftWell.appendChild(img);
+        const leaderKey = leader
+            ? `${leader.id}|${leader.name}|${leader.shipClassName}|${leader.combatRatingLabel}|${leader.targetPict ?? ''}|${snapshot.ffaLeaderboard.length}`
+            : 'empty';
+        if (leaderKey !== this.lastLeaderKey) {
+            this.lastLeaderKey = leaderKey;
+            dlg.lowerLeftWell.replaceChildren();
+            if (leader) {
+                if (leader.targetPict) {
+                    const img = document.createElement('img');
+                    img.alt = leader.shipClassName;
+                    img.src = evnPictUrl(leader.targetPict);
+                    img.style.cssText = 'width: 68px; height: 68px; object-fit: contain; flex-shrink: 0; background: #000000;';
+                    img.addEventListener('error', () => {
+                        img.style.display = 'none';
+                    });
+                    dlg.lowerLeftWell.appendChild(img);
+                }
+                const info = document.createElement('div');
+                info.style.cssText = 'display: flex; flex-direction: column; gap: 2px; min-width: 0;';
+
+                const lbl = document.createElement('div');
+                lbl.textContent = 'ARENA LEADER (#1)';
+                lbl.style.cssText = 'font-size: 9px; color: #8c8c94; letter-spacing: 0.05em;';
+
+                const name = document.createElement('div');
+                name.textContent = leader.name;
+                name.style.cssText = 'font-size: 11px; font-weight: 700; color: #e8df7a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;';
+
+                const ship = document.createElement('div');
+                ship.textContent = `${leader.shipClassName} · ${leader.combatRatingLabel}`;
+                ship.style.cssText = 'font-size: 9px; color: #d4d4d8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;';
+
+                const pilots = document.createElement('div');
+                pilots.textContent = `${snapshot.ffaLeaderboard.length} active pilots`;
+                pilots.style.cssText = 'font-size: 9px; color: #8c8c94;';
+
+                info.append(lbl, name, ship, pilots);
+                dlg.lowerLeftWell.appendChild(info);
+            } else {
+                const emptyLeader = document.createElement('div');
+                emptyLeader.textContent = 'Awaiting leaderboard data…';
+                emptyLeader.style.cssText = 'font-size: 10px; color: #8c8c94;';
+                dlg.lowerLeftWell.appendChild(emptyLeader);
             }
-            const info = document.createElement('div');
-            info.style.cssText = 'display: flex; flex-direction: column; gap: 2px; min-width: 0;';
-
-            const lbl = document.createElement('div');
-            lbl.textContent = 'ARENA LEADER (#1)';
-            lbl.style.cssText = 'font-size: 9px; color: #8c8c94; letter-spacing: 0.05em;';
-
-            const name = document.createElement('div');
-            name.textContent = leader.name;
-            name.style.cssText = 'font-size: 11px; font-weight: 700; color: #e8df7a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;';
-
-            const ship = document.createElement('div');
-            ship.textContent = `${leader.shipClassName} · ${leader.combatRatingLabel}`;
-            ship.style.cssText = 'font-size: 9px; color: #d4d4d8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;';
-
-            const pilots = document.createElement('div');
-            pilots.textContent = `${snapshot.ffaLeaderboard.length} active pilots`;
-            pilots.style.cssText = 'font-size: 9px; color: #8c8c94;';
-
-            info.append(lbl, name, ship, pilots);
-            dlg.lowerLeftWell.appendChild(info);
-        } else {
-            const emptyLeader = document.createElement('div');
-            emptyLeader.textContent = 'Awaiting leaderboard data…';
-            emptyLeader.style.cssText = 'font-size: 10px; color: #8c8c94;';
-            dlg.lowerLeftWell.appendChild(emptyLeader);
         }
-
-        // 4. Bottom-right retail PICT 7500-7508 buttons ([ Pilot Roster ], [ Done ])
-        dlg.buttonTray.replaceChildren();
-        const rosterBtn = createEvnRetailButton('Pilot Roster', 92, () => {
-            this.pointerPressedInside = false;
-            this.setScoreboardOpen(false);
-            this.onOpenRoster?.();
-        }, { datasetKey: 'scoreboardPilotRoster' });
-        const doneBtn = createEvnRetailButton('Done', 62, () => {
-            this.pointerPressedInside = false;
-            this.setScoreboardOpen(false);
-        }, { datasetKey: 'scoreboardDone' });
-        dlg.buttonTray.append(rosterBtn, doneBtn);
     }
 
     dispose(): void {
@@ -1164,15 +1173,9 @@ export class ConquestHudController {
             window.removeEventListener('keydown', this.keydownHandler);
             this.keydownHandler = undefined;
         }
-        if (this.pointerResetHandler) {
-            window.removeEventListener('pointerup', this.pointerResetHandler, true);
-            window.removeEventListener('pointercancel', this.pointerResetHandler, true);
-            window.removeEventListener('contextmenu', this.pointerResetHandler, true);
-            window.removeEventListener('blur', this.pointerResetHandler);
-            this.pointerResetHandler = undefined;
-        }
-        this.pointerPressedInside = false;
         this.hudActive = false;
+        this.lastSnapshot = undefined;
+        this.lastLeaderKey = '';
         this.scoreboardDialog?.root.remove();
         this.scoreboardDialog = undefined;
         this.victoryDialog?.root.remove();
@@ -1215,8 +1218,6 @@ const ConquestHudUpdateSystem = new System({
         Optional(StatusBarResource),
         Optional(GameDataResource),
         Optional(LocalPilotIdResource),
-        Optional(StarmapResource),
-        Optional(MegaSystemMapResource),
         Optional(CommStatusBarResource),
     ] as const,
     step(
@@ -1230,11 +1231,9 @@ const ConquestHudUpdateSystem = new System({
         statusBar,
         gameData,
         localPilotId,
-        starmap,
-        megaMap,
         commBar,
     ) {
-        if (isSpaceportOpen(world) || starmap?.container.visible || megaMap?.visible) {
+        if (hasOpenPixiModal(world)) {
             hud.hide();
             commBar?.setBroadcast('arena_alert', undefined);
             commBar?.setBroadcast('arena_capture', undefined);
@@ -1350,6 +1349,7 @@ export const ConquestHudPlugin: Plugin = {
             onOpenRoster: () => {
                 world.emitNow(OpenPilotDirectoryEvent, undefined);
             },
+            isBlocked: () => hasOpenPixiModal(world),
         });
         world.resources.set(ConquestHudResource, hud);
         world.resources.set(ConquestHudMetaResource, {

@@ -327,4 +327,82 @@ describe('ConquestHud scoreboard keybind', () => {
         });
         expect(snapshot.pilotBounty).toBe(18_000);
     });
+
+    it('renders F2 synchronously without flashing blank, keeps stable buttons across ticks, preserves leader img, respects isBlocked, and avoids 2px PICT border clip', () => {
+        const controller = new ConquestMatchController({ ruleset: 'ffa_mega' });
+        controller.recordKill({
+            killerId: 'p1',
+            killerName: 'Commander Alpha',
+            killerFaction: 'federation',
+            killerTier: 3,
+            systemId: 'nova:130',
+            isBot: false,
+            victimTier: 2,
+            bounty: 50_000,
+            now: 1_000,
+        });
+        const player = createInitialPlayerState();
+        player.pilotName = 'Commander Alpha';
+        player.gameMode = 'ffa_mega';
+
+        const pilotShips = new Map([
+            ['p1', { shipName: 'Mod Starbridge', targetPict: 'nova:3037' }],
+        ]);
+        const snap1 = formatConquestHudSnapshot({
+            worldState: controller.toReplicatedSnapshot(),
+            playerState: player,
+            currentSystemId: 'nova:130',
+            localPilotId: 'p1',
+            now: 1_000,
+            pilotShips,
+        });
+
+        const dom = installFakeDom({ innerWidth: 1024, innerHeight: 768 });
+        try {
+            let blocked = false;
+            const hud = new ConquestHudController({
+                debugEnabled: () => false,
+                isBlocked: () => blocked,
+            });
+            hud.update(snap1, 194, 1_000);
+
+            // Blocked by a Pixi pilot dialog -> F2 must NOT open
+            blocked = true;
+            hud.toggleScoreboard();
+            expect(hud.isScoreboardOpen()).toBeFalse();
+
+            // Unblocked -> F2 renders synchronously BEFORE any subsequent update() call
+            blocked = false;
+            hud.toggleScoreboard();
+            expect(hud.isScoreboardOpen()).toBeTrue();
+            const board = dom.body.querySelector('[data-conquest-scoreboard]')!;
+            expect(board.textContent).toContain('Commander Alpha');
+            expect(board.textContent).toContain('Mod Starbridge');
+            // Exact retail PICT 8507 dimensions without 2px border clipping
+            expect(board.style.cssText).toContain('border: none');
+            const upperWell = board.querySelector('[data-evn-upper-well]')!;
+            expect(upperWell.style.cssText).toContain('overflow-y: auto');
+
+            // Buttons stay mounted across live score ticks (clicks never dropped!)
+            const rosterBtnBefore = board.querySelector('[data-scoreboard-pilot-roster]')!;
+            const doneBtnBefore = board.querySelector('[data-scoreboard-done]')!;
+            const leaderImgBefore = board.querySelector('[data-evn-lower-well] img');
+
+            const snap2 = { ...snap1, pilotCredits: snap1.pilotCredits + 5_000 };
+            hud.update(snap2, 194, 1_300);
+
+            expect(board.querySelector('[data-scoreboard-pilot-roster]')).toBe(rosterBtnBefore);
+            expect(board.querySelector('[data-scoreboard-done]')).toBe(doneBtnBefore);
+            expect(board.querySelector('[data-evn-lower-well] img')).toBe(leaderImgBefore);
+            expect(doneBtnBefore.style.cssText).toContain('border: none');
+
+            doneBtnBefore.click();
+            expect(hud.isScoreboardOpen()).toBeFalse();
+
+            hud.dispose();
+        } finally {
+            domModalManager.close('nova-conquest-scoreboard');
+            dom.cleanup();
+        }
+    });
 });

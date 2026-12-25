@@ -49,8 +49,10 @@ interface CommLineRenderCache {
     container?: PIXI.Container;
     primaryText?: PIXI.Text;
     harvestBar?: PIXI.Graphics;
+    clipMask?: PIXI.Graphics;
+    lastMaskW: number;
+    lastMaskH: number;
     lastKey: string;
-    lastWrapWidth: number;
 }
 
 const CommLineRenderResource =
@@ -68,6 +70,8 @@ const HARVEST_BAR_GAP = 2;
 const HARVEST_BAR_TOTAL_W =
     HARVEST_BAR_SEGMENTS * HARVEST_BAR_SEG_W + (HARVEST_BAR_SEGMENTS - 1) * HARVEST_BAR_GAP;
 
+const APPROX_CHAR_WIDTH_PX = 6.2;
+
 const EVN_DROP_SHADOW = {
     alpha: 0.92,
     angle: Math.PI / 4,
@@ -84,6 +88,39 @@ const CHAT_BASE_STYLE: PIXI.TextStyleOptions = {
     wordWrap: true,
     wordWrapWidth: 520,
 };
+
+/**
+ * Truncates a single-line bottom comm status string with an ellipsis so long
+ * harvest or alert messages never extend into the right-hand StatusBar.
+ */
+export function fitCommLineToWidth(
+    text: string,
+    maxWidthPx: number,
+    measureWidth?: (candidate: string) => number,
+): string {
+    const clean = text.trim();
+    if (!clean || maxWidthPx <= 0) {
+        return '';
+    }
+    const widthOf = measureWidth ?? ((s: string) => s.length * APPROX_CHAR_WIDTH_PX);
+    if (widthOf(clean) <= maxWidthPx) {
+        return clean;
+    }
+    let lo = 1;
+    let hi = clean.length;
+    let best = '…';
+    while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const candidate = `${clean.slice(0, mid).trimEnd()}…`;
+        if (widthOf(candidate) <= maxWidthPx) {
+            best = candidate;
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return best;
+}
 
 export function resolveChatMessageAppearance(entry: ChatMessageEntry): {
     text: string;
@@ -192,16 +229,40 @@ export const ChatHudUpdateSystem = new System({
     ] as const,
     step(hudMessages, commState, renderCache, stage, time, screenSize, _singleton, statusBar) {
         const now = time.time;
-        const playableWidth = Math.max(240, screenSize.x - (statusBar?.width ?? 0));
-        const maxWrapWidth = Math.max(180, playableWidth - 32);
+        const playableWidth = Math.max(120, screenSize.x - (statusBar?.width ?? 0));
         const startX = 16;
+        const clipWidth = Math.max(80, playableWidth - 12);
+        const maxWrapWidth = Math.max(80, clipWidth - startX);
 
-        // 1. Unified EV Nova bottom phosphor status line (pure crisp Geneva 11px, zero boxes/cards)
         const resolved = commState.resolve(now);
         const primaryY = Math.max(MIN_HUD_TOP_Y, screenSize.y - 22);
 
-        if (resolved) {
-            const container = getOrCreateChatHudContainer(stage);
+        const existingContainer = stage.getChildByLabel('ChatHudContainer') as PIXI.Container | null;
+        const container = resolved || existingContainer
+            ? getOrCreateChatHudContainer(stage)
+            : null;
+
+        // Hard clip mask guarantees neither primary comm line nor chat feed ever paints over StatusBar
+        if (container) {
+            if (!renderCache.clipMask || renderCache.clipMask.destroyed) {
+                const mask = new PIXI.Graphics();
+                mask.label = 'ChatHudClipMask';
+                container.addChild(mask);
+                container.mask = mask;
+                renderCache.clipMask = mask;
+                renderCache.lastMaskW = 0;
+                renderCache.lastMaskH = 0;
+            }
+            if (renderCache.lastMaskW !== clipWidth || renderCache.lastMaskH !== screenSize.y) {
+                renderCache.lastMaskW = clipWidth;
+                renderCache.lastMaskH = screenSize.y;
+                renderCache.clipMask.clear();
+                renderCache.clipMask.rect(0, 0, clipWidth, Math.max(1, screenSize.y)).fill(0xffffff);
+            }
+        }
+
+        // 1. Unified EV Nova bottom phosphor status line (pure crisp Geneva 11px, zero boxes/cards)
+        if (resolved && container) {
             if (!renderCache.primaryText || renderCache.primaryText.destroyed) {
                 const primaryContainer = new PIXI.Container();
                 primaryContainer.label = 'CommStatusPrimaryLine';
@@ -233,10 +294,21 @@ export const ChatHudUpdateSystem = new System({
             const segFilled = resolved.progress !== undefined
                 ? Math.round(resolved.progress * HARVEST_BAR_SEGMENTS)
                 : -1;
-            const renderKey = `${resolved.priority}:${resolved.color}:${segFilled}:${resolved.text}`;
+            const availablePrimaryW = Math.max(
+                60,
+                maxWrapWidth - (segFilled >= 0 ? HARVEST_BAR_TOTAL_W + 8 : 0),
+            );
+            const renderKey = `${resolved.priority}:${resolved.color}:${segFilled}:${Math.round(availablePrimaryW)}:${resolved.text}`;
             if (renderKey !== renderCache.lastKey) {
                 renderCache.lastKey = renderKey;
-                primaryText.text = resolved.text;
+                const measure = typeof document !== 'undefined'
+                    ? (candidate: string) =>
+                        PIXI.CanvasTextMetrics.measureText(
+                            candidate,
+                            primaryText.style as PIXI.TextStyle,
+                        ).width
+                    : undefined;
+                primaryText.text = fitCommLineToWidth(resolved.text, availablePrimaryW, measure);
                 primaryText.style.fill = resolved.color;
                 bar.clear();
                 if (segFilled >= 0) {
@@ -261,7 +333,6 @@ export const ChatHudUpdateSystem = new System({
         }
 
         // 2. Clean 3-line comms/chat feed immediately above the primary line (7s auto-fade)
-        const container = stage.getChildByLabel('ChatHudContainer') as PIXI.Container | null;
         if (!container) {
             return;
         }
@@ -281,15 +352,11 @@ export const ChatHudUpdateSystem = new System({
             }
         }
 
-        const wrapChanged = Math.abs(renderCache.lastWrapWidth - maxWrapWidth) >= 8;
-        if (wrapChanged) {
-            renderCache.lastWrapWidth = maxWrapWidth;
-        }
-
         let currentY = Math.max(MIN_HUD_TOP_Y, primaryY - 6);
         for (let i = hudMessages.length - 1; i >= 0; i--) {
             const item = hudMessages[i]!;
-            if (wrapChanged) {
+            // Unconditionally sync wordWrapWidth on every active sprite so newly arrived messages wrap cleanly
+            if (item.textSprite.style.wordWrapWidth !== maxWrapWidth) {
                 item.textSprite.style.wordWrapWidth = maxWrapWidth;
             }
             const h = typeof document !== 'undefined' ? item.textSprite.height : 14;
@@ -321,8 +388,9 @@ export const ChatFeedPlugin: Plugin = {
             world.resources.set(CommStatusBarResource, new CommStatusBarState());
         }
         world.resources.set(CommLineRenderResource, {
+            lastMaskW: 0,
+            lastMaskH: 0,
             lastKey: '',
-            lastWrapWidth: 0,
         });
         world.addSystem(ChatReceiveSystem);
         world.addSystem(ChatHudUpdateSystem);

@@ -26,23 +26,15 @@ import { TargetComponent } from '../nova_plugin/target_component';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { targetableStellars } from '../nova_plugin/stellar_visibility';
 import { domModalManager } from '../ui/dom_modal_manager';
+import { hasOpenPixiModal } from './modal_guards';
 import { oreVisualSpec } from './ore_display_plugin';
-import {
-    BoardingDialogResource,
-    CommsResource,
-    FlightMissionOfferResource,
-    MissionLogResource,
-    PlayerChatDialogResource,
-    PlayerDirectoryDialogResource,
-    ShipInfoResource,
-} from './pilot_dialogs_plugin';
 import { PixiAppResource } from './pixi_app_resource';
-import { RadialMenuResource } from './radial_menu_plugin';
+import { ScreenSize } from './screen_size_plugin';
+import { SMALL_MAP_SIZE, SmallMapResource } from './small_map_plugin';
 import { Space } from './space_resource';
-import { isSpaceportOpen } from './spaceport_plugin';
 import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
-import { MegaSystemMapResource, StarmapResource } from './starmap_plugin';
+import { StatusBarResource } from './status_bar';
 
 export const CURSOR_COLOR_DEFAULT = 0xd4d4d8;
 export const CURSOR_COLOR_PLANET = 0xd4d4d8;
@@ -125,6 +117,12 @@ const pointerState: PointerState = {
 let activeCanvas: HTMLCanvasElement | undefined;
 let listenersBound = false;
 
+function resetPointerPresence() {
+    pointerState.inWindow = false;
+    pointerState.overDom = false;
+    pointerState.pendingClick = false;
+}
+
 function bindPointerListeners() {
     if (listenersBound || typeof window === 'undefined') return;
     listenersBound = true;
@@ -137,6 +135,9 @@ function bindPointerListeners() {
     });
 
     window.addEventListener('pointerdown', e => {
+        if (e.defaultPrevented || domModalManager.isBlockingFlightKeys()) {
+            return;
+        }
         if (e.button === 0 && (!activeCanvas || e.target === activeCanvas)) {
             pointerState.pendingClick = true;
             pointerState.clickX = e.clientX;
@@ -144,36 +145,44 @@ function bindPointerListeners() {
         }
     });
 
-    window.addEventListener('pointerleave', () => {
-        pointerState.inWindow = false;
-        pointerState.overDom = false;
-    });
+    if (typeof document !== 'undefined') {
+        document.addEventListener('pointerleave', resetPointerPresence);
+    }
+    window.addEventListener('blur', resetPointerPresence);
 }
 
-export function isFlightCursorBlocked(world: World, stage?: PIXI.Container): boolean {
-    if (domModalManager.isBlockingFlightKeys() || isSpaceportOpen(world)) {
+/**
+ * True when screen coordinates `(x, y)` fall inside an interactive Pixi HUD
+ * panel (`StatusBar` + Sidebar Extension or visible `SmallMap`), preventing
+ * space hover crosshairs and click-to-target from firing through HUD panels.
+ */
+export function isPointerOverFlightHud(
+    x: number,
+    y: number,
+    viewportWidth: number,
+    statusBarWidth: number,
+    smallMapRect?: { visible: boolean; x: number; y: number; width: number; height: number },
+): boolean {
+    if (statusBarWidth > 0 && x >= viewportWidth - statusBarWidth) {
         return true;
     }
     if (
-        world.resources.get(StarmapResource)?.container.visible
-        || world.resources.get(MegaSystemMapResource)?.visible
-        || world.resources.get(RadialMenuResource)?.container.visible
-        || world.resources.get(ShipInfoResource)?.container.visible
-        || world.resources.get(MissionLogResource)?.container.visible
-        || world.resources.get(CommsResource)?.container.visible
-        || world.resources.get(PlayerChatDialogResource)?.container.visible
-        || world.resources.get(PlayerDirectoryDialogResource)?.container.visible
-        || world.resources.get(BoardingDialogResource)?.container.visible
-        || world.resources.get(FlightMissionOfferResource)?.container.visible
+        smallMapRect?.visible
+        && x >= smallMapRect.x
+        && x <= smallMapRect.x + smallMapRect.width
+        && y >= smallMapRect.y
+        && y <= smallMapRect.y + smallMapRect.height
     ) {
         return true;
     }
-    return Boolean(
-        stage?.getChildByLabel('MegaSystemMap')?.visible
-        || stage?.getChildByLabel('StarMap')?.visible
-        || stage?.getChildByLabel('PlayerDeathOverlay')?.visible
-        || stage?.getChildByLabel('RadialMenuContainer')?.visible,
-    );
+    return false;
+}
+
+export function isFlightCursorBlocked(world: World, stage?: PIXI.Container): boolean {
+    if (domModalManager.isBlockingFlightKeys()) {
+        return true;
+    }
+    return hasOpenPixiModal(world, stage);
 }
 
 const ShipsQuery = new Query([
@@ -223,6 +232,9 @@ export const FlightCursorSystem = new System({
         Emit,
         RunQuery,
         Optional(GovernmentRelationResource),
+        Optional(ScreenSize),
+        Optional(StatusBarResource),
+        Optional(SmallMapResource),
     ] as const,
     step(
         _singleton,
@@ -233,13 +245,35 @@ export const FlightCursorSystem = new System({
         emit,
         runQuery,
         govts,
+        screenSize,
+        statusBar,
+        smallMap,
     ) {
         const modalOpen = isFlightCursorBlocked(world, stage);
         if (!cursor?.container || (cursor.container as any).destroyed || !cursor.container.position) {
             return;
         }
 
-        if (modalOpen || !pointerState.inWindow || pointerState.overDom) {
+        const viewW = screenSize?.x ?? (typeof window !== 'undefined' ? window.innerWidth : 1280);
+        const statusBarW = statusBar?.width ?? 0;
+        const smallMapRect = smallMap
+            ? {
+                visible: smallMap.visible,
+                x: smallMap.container.position.x,
+                y: smallMap.container.position.y,
+                width: SMALL_MAP_SIZE,
+                height: SMALL_MAP_SIZE,
+            }
+            : undefined;
+        const overHud = isPointerOverFlightHud(
+            pointerState.x,
+            pointerState.y,
+            viewW,
+            statusBarW,
+            smallMapRect,
+        );
+
+        if (modalOpen || !pointerState.inWindow || pointerState.overDom || overHud) {
             cursor.container.visible = false;
             pointerState.pendingClick = false;
             return;
@@ -354,6 +388,15 @@ export const FlightCursorSystem = new System({
         // Click-to-target handling
         if (pointerState.pendingClick) {
             pointerState.pendingClick = false;
+            if (isPointerOverFlightHud(
+                pointerState.clickX,
+                pointerState.clickY,
+                viewW,
+                statusBarW,
+                smallMapRect,
+            )) {
+                return;
+            }
 
             const clickWorldPos = space.toLocal(
                 new PIXI.Point(pointerState.clickX, pointerState.clickY),
