@@ -26,6 +26,7 @@ import {
     createArenaProtectionState,
     findInhabitedPortWithinRadius,
     firePortDefenseBatteryShot,
+    hasPendingPortStateForUuid,
     hydrateAuthorityPortHostility,
     InhabitedPortRef,
     isArenaShipProtected,
@@ -196,6 +197,8 @@ const ArenaProtectionTickSystem = new System({
                 continue;
             }
             if (destructionStarted || playerDeath) {
+                state.seenAuthorityResetEpochByUuid.set(uuid, authority.portHostilityResetEpoch ?? 0);
+                state.hydratedAuthorityPortsByUuid.delete(uuid);
                 continue;
             }
             if (authority.landed) {
@@ -315,8 +318,13 @@ const ArenaProtectionTickSystem = new System({
                 state.portBeamSeqByUuid.delete(uuid);
             }
         }
-        for (const uuid of state.seenAuthorityResetEpochByUuid.keys()) {
+        for (const uuid of state.hydratedAuthorityPortsByUuid.keys()) {
             if (!activeUuids.has(uuid)) {
+                state.hydratedAuthorityPortsByUuid.delete(uuid);
+            }
+        }
+        for (const uuid of state.seenAuthorityResetEpochByUuid.keys()) {
+            if (!activeUuids.has(uuid) && !hasPendingPortStateForUuid(state, uuid)) {
                 state.seenAuthorityResetEpochByUuid.delete(uuid);
             }
         }

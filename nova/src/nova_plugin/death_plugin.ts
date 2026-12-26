@@ -1327,6 +1327,9 @@ function resolvePlayerRespawn(
                 world.resources.get(ArenaProtectionStateResource),
                 uuid,
                 time.time,
+                respawnAuthority && !respawnAuthority.retired
+                    ? respawnAuthority.portHostilityResetEpoch
+                    : undefined,
             );
             if (playerState?.legalRecords) {
                 for (const key of ['nova:128', '128', 'nova:129', '129']) {

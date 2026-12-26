@@ -135,6 +135,8 @@ export interface ArenaProtectionState {
     readonly weaponsJammedUntilByUuid: Map<string, number>;
     /** Last observed `CombatAuthority.portHostilityResetEpoch` per live ship UUID. */
     readonly seenAuthorityResetEpochByUuid: Map<string, number>;
+    /** Per-entity set of canonical port IDs already hydrated from `CombatAuthority` in this world. */
+    readonly hydratedAuthorityPortsByUuid: Map<string, Set<string>>;
     /** Cached inhabited port positions populated each tick by ArenaProtectionTickSystem. */
     inhabitedPorts: InhabitedPortRef[];
 }
@@ -152,6 +154,7 @@ export function createArenaProtectionState(): ArenaProtectionState {
         portBeamSeqByUuid: new Map(),
         weaponsJammedUntilByUuid: new Map(),
         seenAuthorityResetEpochByUuid: new Map(),
+        hydratedAuthorityPortsByUuid: new Map(),
         inhabitedPorts: [],
     };
 }
@@ -268,6 +271,7 @@ export function clearEntityPortHostility(
 ): void {
     if (!state) return;
     state.weaponsJammedUntilByUuid.delete(uuid);
+    state.hydratedAuthorityPortsByUuid.delete(uuid);
     for (const [key, entry] of state.portAggroByKey) {
         if (entry.offenderUuid === uuid) {
             state.portAggroByKey.delete(key);
@@ -284,16 +288,33 @@ export function markArenaShipSpawned(
     state: ArenaProtectionState | undefined,
     uuid: string,
     nowMs: number,
+    authorityResetEpoch?: number,
 ): void {
     if (!state) return;
     state.spawnedAtByUuid.set(uuid, nowMs);
     state.protectionBrokenByUuid.delete(uuid);
     clearEntityPortHostility(state, uuid);
+    if (authorityResetEpoch !== undefined) {
+        state.seenAuthorityResetEpochByUuid.set(uuid, authorityResetEpoch);
+    }
     for (const k of state.outsideCombatPairAt.keys()) {
         if (k.startsWith(`${uuid}|`) || k.endsWith(`|${uuid}`)) {
             state.outsideCombatPairAt.delete(k);
         }
     }
+}
+
+export function hasPendingPortStateForUuid(
+    state: ArenaProtectionState,
+    uuid: string,
+): boolean {
+    for (const entry of state.portAggroByKey.values()) {
+        if (entry.offenderUuid === uuid) return true;
+    }
+    for (const entry of state.portWarningsByKey.values()) {
+        if (entry.offenderUuid === uuid) return true;
+    }
+    return false;
 }
 
 export function clearArenaShipProtectionTracking(
@@ -305,7 +326,10 @@ export function clearArenaShipProtectionTracking(
     state.protectionBrokenByUuid.delete(uuid);
     state.portBeamSeqByUuid.delete(uuid);
     state.weaponsJammedUntilByUuid.delete(uuid);
-    state.seenAuthorityResetEpochByUuid.delete(uuid);
+    state.hydratedAuthorityPortsByUuid.delete(uuid);
+    if (!hasPendingPortStateForUuid(state, uuid)) {
+        state.seenAuthorityResetEpochByUuid.delete(uuid);
+    }
     for (const k of state.outsideCombatPairAt.keys()) {
         if (k.startsWith(`${uuid}|`) || k.endsWith(`|${uuid}`)) {
             state.outsideCombatPairAt.delete(k);
@@ -577,13 +601,15 @@ export function isPlanetWarningStatus(
 /**
  * Reconciles persistent token-scoped `CombatAuthority` hostility into the live
  * world's `ArenaProtectionState` before firing/syncing:
- * 1. If the authority's `portHostilityResetEpoch` advanced (e.g., pilot docked
- *    at another peaceful planet, died, or had a round reset), prunes stale
- *    per-world aggro/warnings for planets no longer hostile in `authority`.
- * 2. Hydrates any still-active `authority` hostility matching this world's
- *    inhabited ports onto the live ship `uuid`, so reloading/reconnecting with
- *    a fresh entity UUID or returning from a hyperspace jump cannot dodge
- *    sentry fire or docking denial.
+ * 1. If the authority's `portHostilityResetEpoch` advanced since last observed
+ *    for `uuid` (e.g., pilot docked at another peaceful planet, died, or had a
+ *    round reset), prunes stale per-world aggro/warnings not hostile in `authority`.
+ * 2. Hydrates any active `authority` hostility matching a live port in `ports`
+ *    whose port ID is not yet in `hydratedAuthorityPortsByUuid.get(uuid)`.
+ *    Because hydration is tracked per `(uuid, planetId)`, planets streamed in
+ *    asynchronously across multiple ticks by `MakePlanetsSystem` hydrate on the
+ *    exact tick they appear, while naturally sim-time-expired entries are never
+ *    resurrected.
  */
 export function hydrateAuthorityPortHostility(
     state: ArenaProtectionState | undefined,
@@ -598,20 +624,18 @@ export function hydrateAuthorityPortHostility(
     }
     const authEpoch = authority.portHostilityResetEpoch ?? 0;
     const prevEpoch = state.seenAuthorityResetEpochByUuid.get(uuid);
-    const firstSeen = prevEpoch === undefined;
-    const epochChanged = !firstSeen && prevEpoch !== authEpoch;
-    if (!firstSeen && !epochChanged) {
-        return;
-    }
-
+    const epochChanged = prevEpoch !== undefined && prevEpoch !== authEpoch;
     const authHostiles = authority.activePortHostilePlanets(nowWallMs);
-    if (epochChanged || (firstSeen && authEpoch > 0)) {
+
+    if (epochChanged) {
+        const hydrated = state.hydratedAuthorityPortsByUuid.get(uuid);
         for (const [key, entry] of state.portAggroByKey) {
             if (
                 entry.offenderUuid === uuid
                 && !authHostiles.some(h => sameResourceId(h.planetId, entry.planetId))
             ) {
                 state.portAggroByKey.delete(key);
+                hydrated?.delete(entry.planetId);
             }
         }
         for (const [key, entry] of state.portWarningsByKey) {
@@ -625,10 +649,11 @@ export function hydrateAuthorityPortHostility(
     }
     state.seenAuthorityResetEpochByUuid.set(uuid, authEpoch);
 
-    if (!firstSeen) {
+    if (authHostiles.length === 0 || ports.length === 0) {
         return;
     }
 
+    let hydrated = state.hydratedAuthorityPortsByUuid.get(uuid);
     for (let i = 0; i < authHostiles.length; i++) {
         const hostile = authHostiles[i]!;
         if (hostile.remainingMs <= 0) continue;
@@ -643,6 +668,15 @@ export function hydrateAuthorityPortHostility(
         if (!matchedPort) {
             continue;
         }
+        if (hydrated?.has(matchedPort.id)) {
+            continue;
+        }
+        if (!hydrated) {
+            hydrated = new Set<string>();
+            state.hydratedAuthorityPortsByUuid.set(uuid, hydrated);
+        }
+        hydrated.add(matchedPort.id);
+
         const key = aggroKey(matchedPort.id, uuid);
         const existing = state.portAggroByKey.get(key);
         if (!existing || existing.expiresAt <= nowMs) {
@@ -687,6 +721,21 @@ export function syncPortHostilityToAuthority(
         }
     }
     authority.setPortHostilePlanets(entries, nowWallMs, effectiveScope);
+
+    // Keep hydratedAuthorityPortsByUuid in sync once expired in-scope entries are cleared from authority.
+    const hydrated = state.hydratedAuthorityPortsByUuid.get(uuid);
+    if (hydrated && hydrated.size > 0) {
+        for (const hydratedId of [...hydrated]) {
+            const inScope = !effectiveScope
+                || effectiveScope.some(sid => sameResourceId(sid, hydratedId));
+            if (inScope && !entries.some(e => sameResourceId(e.planetId, hydratedId))) {
+                hydrated.delete(hydratedId);
+            }
+        }
+        if (hydrated.size === 0) {
+            state.hydratedAuthorityPortsByUuid.delete(uuid);
+        }
+    }
 }
 
 export function arenaProtectionStatusEqual(

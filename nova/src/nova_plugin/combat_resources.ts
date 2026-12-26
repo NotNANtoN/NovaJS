@@ -507,16 +507,14 @@ export class CombatAuthority {
     }
 
     clearPortHostilityExcept(keepPlanetId: string): void {
-        let clearedAny = false;
         for (const id of [...this.portHostileUntilByPlanet.keys()]) {
             if (!sameResourceId(id, keepPlanetId)) {
                 this.portHostileUntilByPlanet.delete(id);
-                clearedAny = true;
             }
         }
-        if (clearedAny) {
-            this.portHostilityResetEpoch++;
-        }
+        // Always advance reset epoch when docking at a peaceful port so per-world
+        // warnings and aggro from other planets are pruned on return to flight.
+        this.portHostilityResetEpoch++;
     }
 
     activePortHostilePlanets(nowWallMs = Date.now()): Array<{ planetId: string; remainingMs: number }> {

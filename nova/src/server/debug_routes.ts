@@ -392,6 +392,8 @@ export function arenaAdminForWorld(
                     protState.portAggroByKey.clear();
                     protState.portWarningsByKey.clear();
                     protState.weaponsJammedUntilByUuid.clear();
+                    protState.hydratedAuthorityPortsByUuid.clear();
+                    protState.seenAuthorityResetEpochByUuid.clear();
                 }
             }
 

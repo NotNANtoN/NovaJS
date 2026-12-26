@@ -1800,4 +1800,182 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
         expect(protState.portAggroByKey.size).toBe(1);
         expect(shooter.components.get(ShieldComponent)!.current).toBeLessThan(200);
     });
+
+    it('hydrates authority hostility when MakePlanetsSystem streams hostile planets asynchronously on later ticks and never resurrects after sim-time expiry', async () => {
+        const gameData = new MockGameData();
+        gameData.data.Ship.map.set('nova:144', { ...getDefaultShipData(), id: 'nova:144', fuelCapacity: 200, cost: 1000 });
+        gameData.data.Planet.map.set('nova:128', {
+            ...getDefaultPlanetData(), id: 'nova:128', name: 'Earth', canLand: true, inhabited: true, position: [1_450, 0],
+        });
+        gameData.data.Planet.map.set('nova:158', {
+            ...getDefaultPlanetData(), id: 'nova:158', name: 'Mars', canLand: true, inhabited: true, position: [2_450, 0],
+        });
+        gameData.data.System.map.set('nova:130', {
+            ...getDefaultSystemData(), id: 'nova:130', name: 'Sol', planets: ['nova:128', 'nova:158'],
+        });
+        const storedState = createInitialPlayerState();
+        storedState.gameMode = 'ffa_mega';
+        storedState.currentSystem = 'nova:130';
+        storedState.shipId = 'nova:144';
+        const store = { get: async () => structuredClone(storedState) } as unknown as PlayerStorePort;
+        const ledger = new CombatLedger(store, gameData);
+        const authority = await ledger.get('tok-async-planet', 'ffa_mega');
+        authority.system = 'nova:130';
+        authority.setPortHostilePlanets([{ planetId: 'nova:158', remainingMs: 15_000 }]);
+
+        const world = new World('nova:130');
+        world.addPlugin(DeltaPlugin);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        const timeRes = { time: 20_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(TimeResource, timeRes);
+        await world.addPlugin(ArenaProtectionPlugin);
+        await world.addPlugin(DeathPlugin);
+
+        // Tick 1: Only Earth has finished loading from MakePlanetsSystem; Mars is not in world.entities yet!
+        const earth = new Entity('earth');
+        earth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        earth.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        const pilot = makeShipEntity({ shipId: 'nova:144', x: 2_500, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        pilot.components.set(CombatAuthorityComponent, authority);
+        world.entities.set('earth', earth);
+        world.entities.set('pilot-async', pilot);
+        world.step();
+
+        // Mars hostility MUST survive Tick 1 in CombatAuthority while Mars is still loading!
+        expect(authority.portHostileRemainingMs('nova:158')).toBeGreaterThan(0);
+
+        // Tick 2: MakePlanetsSystem finishes loading Mars and inserts it into world.entities
+        const mars = new Entity('mars');
+        mars.components.set(PlanetComponent, { id: 'nova:158', name: 'Mars', canLand: true, inhabited: true });
+        mars.components.set(MovementStateComponent, {
+            position: new Position(2_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        world.entities.set('mars', mars);
+        timeRes.time = 20_050;
+        world.step();
+
+        // Mars MUST hydrate on Tick 2, fire sentries immediately (pilot is 50u from Mars), and deny docking!
+        const protState = world.resources.get(ArenaProtectionStateResource)!;
+        expect(protState.portAggroByKey.has('nova:158:pilot-async')).toBeTrue();
+        expect(pilot.components.get(ArenaProtectionComponent)?.portAggroPlanetIds).toEqual(['nova:158']);
+        expect(pilot.components.get(ShieldComponent)!.current).toBeLessThan(200);
+        expect(authority.portHostileRemainingMs('nova:158')).toBeGreaterThan(0);
+
+        let deniedMsg = '';
+        try {
+            await ledger.transact('tok-async-planet', {
+                action: 'open',
+                planet: 'nova:158',
+                revision: authority.balance.revision,
+                state: authority.state,
+            });
+        } catch (err) {
+            deniedMsg = err instanceof Error ? err.message : String(err);
+        }
+        expect(deniedMsg).toContain('denies landing — security hostile');
+
+        // Tick 3 & 4: After 15s synthetic sim-time elapses, Mars expires cleanly and MUST NOT resurrect!
+        timeRes.time = 20_050 + ARENA_PORT_AGGRO_DURATION_MS + 100;
+        world.step();
+        expect(protState.portAggroByKey.size).toBe(0);
+        expect(authority.portHostileRemainingMs('nova:158')).toBe(0);
+
+        timeRes.time += 100;
+        world.step();
+        expect(protState.portAggroByKey.size).toBe(0);
+        expect(authority.portHostileRemainingMs('nova:158')).toBe(0);
+    });
+
+    it('preserves active yellow warnings across brief detach/reattach when authEpoch > 0 and clears them upon docking at another peaceful planet', async () => {
+        const gameData = new MockGameData();
+        gameData.data.Ship.map.set('nova:144', { ...getDefaultShipData(), id: 'nova:144', fuelCapacity: 200, cost: 1000 });
+        gameData.data.Planet.map.set('nova:128', {
+            ...getDefaultPlanetData(), id: 'nova:128', name: 'Earth', canLand: true, inhabited: true, position: [1_450, 0],
+        });
+        gameData.data.Planet.map.set('nova:158', {
+            ...getDefaultPlanetData(), id: 'nova:158', name: 'Mars', canLand: true, inhabited: true, position: [2_450, 0],
+        });
+        gameData.data.System.map.set('nova:130', {
+            ...getDefaultSystemData(), id: 'nova:130', name: 'Sol', planets: ['nova:128', 'nova:158'],
+        });
+        const storedState = createInitialPlayerState();
+        storedState.gameMode = 'ffa_mega';
+        storedState.currentSystem = 'nova:130';
+        storedState.shipId = 'nova:144';
+        const store = { get: async () => structuredClone(storedState) } as unknown as PlayerStorePort;
+        const ledger = new CombatLedger(store, gameData);
+        const authority = await ledger.get('tok-warn-epoch', 'ffa_mega');
+        authority.system = 'nova:130';
+        // Simulate an earlier death/dock so portHostilityResetEpoch is already >= 1
+        authority.clearPortHostility();
+        expect(authority.portHostilityResetEpoch).toBeGreaterThanOrEqual(1);
+
+        const world = new World('nova:130');
+        world.addPlugin(DeltaPlugin);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        const timeRes = { time: 30_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(TimeResource, timeRes);
+        await world.addPlugin(ArenaProtectionPlugin);
+        await world.addPlugin(DeathPlugin);
+
+        const earth = new Entity('earth');
+        earth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        earth.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        const pilot = makeShipEntity({ shipId: 'nova:144', x: 1_500, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        pilot.components.set(CombatAuthorityComponent, authority);
+        const victim = makeShipEntity({ shipId: 'nova:144', x: 1_510, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        world.entities.set('earth', earth);
+        world.entities.set('pilot-warn', pilot);
+        world.entities.set('victim', victim);
+        world.step();
+
+        // Trigger yellow warning at Earth
+        world.emit(DamagedEvent, {
+            damage: { shield: 10, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            damager: 'pilot-warn',
+        }, ['victim']);
+        world.step();
+        const protState = world.resources.get(ArenaProtectionStateResource)!;
+        expect(protState.portWarningsByKey.has('nova:128:pilot-warn')).toBeTrue();
+        expect(pilot.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBe('nova:128');
+
+        // Brief detach/reattach with NO epoch bump (e.g. aborted landing round-trip) MUST preserve yellow warning!
+        world.entities.delete('pilot-warn');
+        timeRes.time = 30_200;
+        world.step();
+        world.entities.set('pilot-warn', pilot);
+        timeRes.time = 30_400;
+        world.step();
+        expect(protState.portWarningsByKey.has('nova:128:pilot-warn')).toBeTrue();
+        expect(pilot.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBe('nova:128');
+
+        // Docking at peaceful Mars bumps portHostilityResetEpoch -> undocking prunes Earth warning cleanly!
+        const prevEpoch = authority.portHostilityResetEpoch;
+        await ledger.transact('tok-warn-epoch', {
+            action: 'open',
+            planet: 'nova:158',
+            revision: authority.balance.revision,
+            state: authority.state,
+        });
+        expect(authority.portHostilityResetEpoch).toBe(prevEpoch + 1);
+        await ledger.transact('tok-warn-epoch', {
+            action: 'close',
+            planet: 'nova:158',
+            revision: authority.balance.revision,
+            state: authority.state,
+        });
+        timeRes.time = 30_600;
+        world.step();
+        expect(protState.portWarningsByKey.has('nova:128:pilot-warn')).toBeFalse();
+        expect(pilot.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBeUndefined();
+    });
 });
