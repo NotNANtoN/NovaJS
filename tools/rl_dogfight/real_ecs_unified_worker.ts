@@ -1471,21 +1471,21 @@ async function runPpoRollout(
                                 const enemyInRange = prev.obs[47]! >= 0.5;
                                 const astAimed = prev.obs[50]! < 0.60 && prev.obs[49]! > 0.65;
                                 if (!enemyInRange && !astAimed) {
-                                    disciplinePen -= 0.0002;
+                                    disciplinePen -= 0.0004;
                                 }
                             }
                             if (prev.sampledAct[4]! >= 0.5 && prev.obs[47]! < 0.5) {
                                 // Mild discipline on secondary ordnance when no unprotected enemy is in range
-                                disciplinePen -= 0.0004;
+                                disciplinePen -= 0.0005;
                             }
-                            // Dense Tier-2+ warship open-space bullseye trigger credit prevents slow negative drift on fire_pri
+                            // Gentle Tier-2+ warship open-space bullseye trigger credit keeps fire locked in 15-22% sweet spot!
                             const leadLockBonus = (
                                 prev.obs[16]! >= 0.25
                                 && prev.obs[47]! >= 0.5
                                 && prev.obs[60]! < 0.5
                                 && prev.obs[46]! > 0.85
                                 && prev.sampledAct[3]! >= 0.5
-                            ) ? 0.004 : 0;
+                            ) ? 0.0015 : 0;
                             let selfPortAggro = false;
                             let selfInSafeOrbit = false;
                             if (rb.entityUuid) {
@@ -1676,7 +1676,7 @@ async function runPpoRollout(
                             + Math.max(0, chosen[6] ?? 0) * 0.5;
                         // Strictly guard against downgrade/lateral ping-pong: reward only tier jumps or paid stat step-ups!
                         if (tierJump > 0.25) {
-                            const capitalBoost = newTierEst >= 4 ? 0.45 : 0;
+                            const capitalBoost = newTierEst >= 5 ? 0.65 : newTierEst >= 4 ? 0.45 : 0;
                             shopImmRew = 0.85 + 0.65 * tierJump + 0.55 * statGain + capitalBoost;
                         } else if (tierJump >= -0.25 && (chosen[2] ?? 0) > 0.02 && statGain > 0.25) {
                             shopImmRew = 0.35 + 0.45 * statGain;
@@ -1689,8 +1689,8 @@ async function runPpoRollout(
                         } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) < -0.5) {
                             shopImmRew = 0.60; // Vell-os Attunement License
                         } else {
-                            // Flat floor + real resale depreciation prevents cheap junk-outfit spam (O:245 S:4!)
-                            shopImmRew = -0.08 - 0.35 * clamp(chosen[2] ?? 0, 0, 1);
+                            // Flat floor + real resale depreciation prevents cheap junk-outfit spam
+                            shopImmRew = -0.10 - 0.35 * clamp(chosen[2] ?? 0, 0, 1);
                         }
                     }
                     tr.shop.push({

@@ -1057,16 +1057,25 @@ def run_phase1_ppo(
     live_weights_path = out_dir / "live_unified_weights.json"
     best_weights_path = out_dir / "unified_ffa_weights.json"
 
-    actor_float_params = [
+    enc_prefixes = ("core_enc.", "s1.", "s2.", "sa.", "p1.", "p2.", "pa.", "a1.", "a2.", "aa.", "o1.", "o2.", "oa.", "pl1.", "pl2.", "pla.", "rad_conv.", "z_bias")
+    enc_params = [
         p for n, p in model.named_parameters()
-        if p.requires_grad and not n.startswith(("v_", "vd_", "vsh_", "sh1.", "sh2."))
+        if p.requires_grad and n.startswith(enc_prefixes)
     ]
+    head_params = [
+        p for n, p in model.named_parameters()
+        if p.requires_grad and not n.startswith(("v_", "vd_", "vsh_", "sh1.", "sh2.")) and not n.startswith(enc_prefixes)
+    ]
+    actor_float_params = enc_params + head_params
     shop_params = [
         p for n, p in model.named_parameters()
         if p.requires_grad and n.startswith(("sh1.", "sh2."))
     ]
     critic_params = model.critic_params()
-    opt_actor = torch.optim.Adam(actor_float_params, lr=args.ppo_lr)
+    opt_actor = torch.optim.Adam([
+        {"params": enc_params, "lr": args.ppo_lr * args.enc_lr_mult, "lr_mult": args.enc_lr_mult},
+        {"params": head_params, "lr": args.ppo_lr, "lr_mult": 1.0},
+    ])
     opt_shop = torch.optim.Adam(shop_params, lr=args.shop_lr)
     opt_critic = torch.optim.Adam(critic_params, lr=args.critic_lr)
 
@@ -1084,7 +1093,7 @@ def run_phase1_ppo(
         cur_lr = args.ppo_lr * cos_mult
         cur_shop_lr = args.shop_lr * cos_mult
         for pg in opt_actor.param_groups:
-            pg["lr"] = cur_lr
+            pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
         for pg in opt_shop.param_groups:
             pg["lr"] = cur_shop_lr
 
@@ -1520,6 +1529,8 @@ def main():
     ap.add_argument("--reset-fire-rows", action="store_true")
     ap.add_argument("--init-haul-master", action="store_true")
     ap.add_argument("--polish-v12n", action="store_true")
+    ap.add_argument("--polish-v12o", action="store_true")
+    ap.add_argument("--enc-lr-mult", type=float, default=1.0)
     ap.add_argument("--reset-shopper-head", action="store_true")
     ap.add_argument("--midgame-workers", type=int, default=0)
     ap.add_argument("--midgame-sec", type=int, default=240)
@@ -1770,6 +1781,23 @@ def main():
             # 3) Re-center fc_flight.weight[3] mean to 0 to keep warship firing crisp
             model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
         print("[v12n Polish] Tightened safe-orbit ceasefire (-4.80) + refreshed sh1 cloak/Vell-os col + re-centered fire_pri", flush=True)
+
+    if args.polish_v12o and model.v12:
+        with torch.no_grad():
+            # Surgical v12o Grandmaster polish on top of v12n upd 072 champion (f6b2bc7b):
+            # 1) Wire prey-vs-predator threat ratio obs[59] into ATK (-1.25) & RET (+0.95):
+            #    aggressively hunt weaker/equal ships and proactively retreat/cloak from overpowering predators!
+            model.int_core.weight[0, 59] = -1.25
+            model.int_core.weight[4, 59] = 0.95
+            # 2) Fix inverted outer-rim obs[27] weight in HAUL (-0.51 -> +0.45) & HRV (-0.49 -> -0.15)
+            #    so full-cargo Pluto/Triton harvesters always fly straight home to Sol markets!
+            model.int_core.weight[3, 27] = 0.45
+            model.int_core.weight[2, 27] = -0.15
+            # 3) Re-center fc_flight.weight[3] (+1.35 -> 0.0) so warship fire stays locked in the crisp 15-22% sweet spot!
+            model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
+            # 4) Keep ironclad -4.80 safe-orbit ceasefire across all 5 intents
+            model.fc_skip[:, 3:5, 60].fill_(-4.80)
+        print("[v12o Grandmaster] Wired obs[59] prey/predator gating + fixed outer-rim obs[27] HAUL + re-centered fire_pri + -4.80 safe-orbit", flush=True)
 
     if args.init_apex_predator and model.v12:
         with torch.no_grad():
