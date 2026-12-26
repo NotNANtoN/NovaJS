@@ -2310,6 +2310,14 @@ export function applyUnifiedFlightActionToShip(
         movement.turning = 0;
     }
 
+    // Optional v12 Cloak toggle (fair human rules: requires installed CloakDeviceComponent, auto-drops on fire/harvest)
+    const canCloak = Boolean(
+        botEntity
+        && actions.length >= UNIFIED_V12_FLIGHT_ACT_DIM
+        && botEntity.components.get(CloakDeviceComponent)?.canCloak,
+    );
+    const desiredCloak = canCloak && wantCloak && !firePri && !fireSec && !wantLandOrHarvest;
+
     if (weapons) {
         for (const [wId, wState] of weapons) {
             if (wState.count <= 0) {
@@ -2328,7 +2336,8 @@ export function applyUnifiedFlightActionToShip(
             }
             const guidance = 'guidance' in wData ? wData.guidance : undefined;
             if (guidance === 'pointDefense' || guidance === 'pointDefenseBeam') {
-                wState.firing = true;
+                // Hold point-defense fire while stealth-cloaking so DecloakOnFireSystem never breaks cloak!
+                wState.firing = !desiredCloak;
                 continue;
             }
             const tier = classifyWeaponOrdnanceTier(wData);
@@ -2337,20 +2346,15 @@ export function applyUnifiedFlightActionToShip(
         }
     }
 
-    // Optional v12 Cloak toggle (fair human rules: requires installed CloakDeviceComponent, auto-drops on fire/harvest)
-    if (botEntity && actions.length >= UNIFIED_V12_FLIGHT_ACT_DIM) {
-        const device = botEntity.components.get(CloakDeviceComponent);
-        if (device?.canCloak) {
-            const desiredCloak = wantCloak && !firePri && !fireSec && !wantLandOrHarvest;
-            const curCloak = botEntity.components.get(CloakStateComponent);
-            const isCurrentlyCloaked = Boolean(curCloak?.cloaked);
-            if (desiredCloak !== isCurrentlyCloaked) {
-                botEntity.components.set(CloakStateComponent, {
-                    cloaked: desiredCloak,
-                    transitionStartedAt: nowMs ?? 0,
-                    alpha: desiredCloak ? 1.0 : 0.12,
-                });
-            }
+    if (canCloak && botEntity) {
+        const curCloak = botEntity.components.get(CloakStateComponent);
+        const isCurrentlyCloaked = Boolean(curCloak?.cloaked);
+        if (desiredCloak !== isCurrentlyCloaked) {
+            botEntity.components.set(CloakStateComponent, {
+                cloaked: desiredCloak,
+                transitionStartedAt: nowMs ?? 0,
+                alpha: desiredCloak ? 1.0 : 0.12,
+            });
         }
     }
 
