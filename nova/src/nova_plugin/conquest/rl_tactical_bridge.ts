@@ -283,12 +283,6 @@ const VELLOS_BOT_ATTUNEMENT: Readonly<Record<number, readonly string[]>> = {
     173: ['conquest:vellos_javelin_license', 'conquest:vellos_arrow_license', 'conquest:vellos_dart_license'],
 };
 
-const VELLOS_LICENSE_IDS: readonly string[] = [
-    'conquest:vellos_dart_license',
-    'conquest:vellos_arrow_license',
-    'conquest:vellos_javelin_license',
-];
-
 function shipHasBayWeapon(ship: ShipData, gameData: GameDataInterface): boolean {
     for (const oid of Object.keys(ship.outfits ?? {})) {
         const od = gameData.data.Outfit.getCached?.(oid);
@@ -577,7 +571,13 @@ function discoverMegaHubOutfits(
     for (const id of CONQUEST_BOT_OUTFIT_IDS) consider(id, 60);
     consider('conquest:deep_space_scanner', 45);
     if (hub.allowsVellos) {
-        for (const id of VELLOS_LICENSE_IDS) consider(id, 60);
+        const curTier = curShip ? estimateHullCombatTier(curShip.id, 0) : 0;
+        const hasJavLic = (owned['conquest:vellos_javelin_license'] ?? 0) > 0;
+        const hasArrLic = hasJavLic || (owned['conquest:vellos_arrow_license'] ?? 0) > 0;
+        // Only offer Vell-os licenses that unlock a strictly higher-tier hull than currently owned
+        if (!hasJavLic && curTier < 7) consider('conquest:vellos_javelin_license', 75);
+        if (!hasArrLic && curTier < 6) consider('conquest:vellos_arrow_license', 65);
+        if (!hasArrLic && curTier < 4) consider('conquest:vellos_dart_license', 60);
     }
     // 2. Hub-exclusive faction outfits
     for (const num of hub.outfitNums) consider(`nova:${num}`, 50);

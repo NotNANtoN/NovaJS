@@ -1248,20 +1248,25 @@ export interface UnifiedShopV13State {
     readonly curHubFactionCode: number;
 }
 
+const VELLOS_LICENSE_SHIP_ID: Readonly<Record<string, string>> = {
+    'conquest:vellos_dart_license': 'nova:173',
+    'conquest:vellos_arrow_license': 'nova:174',
+    'conquest:vellos_javelin_license': 'nova:175',
+};
+
 function fillExtraShipShopFeatures(
     cand: UnifiedShopShipCandidate,
     out: Float32Array,
 ): void {
     if (out.length < UNIFIED_V12_SHOP_FEAT_DIM) return;
-    const id = cand.ship.id;
-    const isVellos = id === 'nova:173' || id === 'nova:174' || id === 'nova:175';
     out[18] = 0;
-    out[19] = isVellos ? -1 : 0;
+    out[19] = 0;
     out[20] = cand.hasBay ? 1 : 0;
     out[21] = clamp(cand.tier / 8, 0, 1);
 }
 
 function fillExtraOutfitShopFeatures(
+    ctx: ShopCandidateContext,
     outfit: OutfitData,
     curFreeMass: number,
     gameData: GameDataInterface,
@@ -1269,7 +1274,28 @@ function fillExtraOutfitShopFeatures(
 ): void {
     if (out.length < UNIFIED_V12_SHOP_FEAT_DIM) return;
     const isEscapePod = Boolean(outfit.isEscapePod) || outfit.id === 'nova:188';
-    const isVellosLic = outfit.id.startsWith('conquest:vellos_');
+    const vellosTargetId = VELLOS_LICENSE_SHIP_ID[outfit.id];
+    if (vellosTargetId) {
+        // Honest stat preview: buying a Vell-os attunement license on Earth immediately unlocks the
+        // free Dart/Arrow/Javelin ship on the next click, so preview the unlocked ship's real stats
+        // without colliding with Cloak (+1) on out[19]!
+        const targetShip = gameData.data.Ship.getCached?.(vellosTargetId);
+        if (targetShip) {
+            fillHullUpgradeFeatures(
+                { ...ctx, nextHullCost: Math.max(1_000, outfit.price || 950_000) },
+                targetShip,
+                gameData,
+                out,
+            );
+            out[0] = 0;
+            out[1] = 0.85;
+            out[18] = 0;
+            out[19] = 0;
+            out[20] = vellosTargetId === 'nova:175' ? 1 : 0; // Javelin includes Create Dart psychic bay!
+            out[21] = clamp(estimateHullCombatTier(vellosTargetId, 4) / 8, 0, 1);
+            return;
+        }
+    }
     let isBayOrTurret = false;
     if (outfit.weapons) {
         for (const wid of Object.keys(outfit.weapons)) {
@@ -1284,7 +1310,7 @@ function fillExtraOutfitShopFeatures(
     // Signed mass fraction so Mass Expansion (-10t) & Sigma Mass Expansion (-100t) emit negative (freed mass)!
     const rawMass = outfit.physics?.freeMass ?? 0;
     out[18] = isEscapePod ? 1 : 0;
-    out[19] = outfit.cloak ? 1 : (isVellosLic ? -1 : 0);
+    out[19] = outfit.cloak ? 1 : 0;
     out[20] = isBayOrTurret ? 1 : 0;
     out[21] = clamp(rawMass / Math.max(10, curFreeMass), -1.0, 1.5);
 }
@@ -1325,7 +1351,7 @@ function fillSellCandidateFeatures(
     out[7] = -out[7]!;
     out[8] = -out[8]!;
     out[14] = 0;
-    fillExtraOutfitShopFeatures(sell.outfit, curFreeMass, gameData, out);
+    fillExtraOutfitShopFeatures(ctx, sell.outfit, curFreeMass, gameData, out);
     out[21] = 0;
     fillV13ShopTail(
         out,
@@ -1422,7 +1448,7 @@ export function chooseUnifiedDockPurchase(params: {
             if (entry.ownedCount >= maxAllowed || ctx.credits < price) continue;
             const fOut = new Float32Array(featDim);
             fillOutfitPurchaseFeatures(ctx, entry.outfit, entry.ownedCount, gameData, fOut);
-            fillExtraOutfitShopFeatures(entry.outfit, curFreeMass, gameData, fOut);
+            fillExtraOutfitShopFeatures(ctx, entry.outfit, curFreeMass, gameData, fOut);
             fillV13ShopTail(
                 fOut,
                 v13State,
@@ -1489,7 +1515,7 @@ export function chooseUnifiedDockPurchase(params: {
         if (entry.ownedCount >= maxAllowed || ctx.credits < price) continue;
         SCRATCH_U_SHOP_FEAT.fill(0);
         fillOutfitPurchaseFeatures(ctx, entry.outfit, entry.ownedCount, gameData, SCRATCH_U_SHOP_FEAT);
-        fillExtraOutfitShopFeatures(entry.outfit, curFreeMass, gameData, SCRATCH_U_SHOP_FEAT);
+        fillExtraOutfitShopFeatures(ctx, entry.outfit, curFreeMass, gameData, SCRATCH_U_SHOP_FEAT);
         fillV13ShopTail(
             SCRATCH_U_SHOP_FEAT,
             v13State,
@@ -2511,8 +2537,8 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
                         && (
                             (sameResourceId(p.selfShipData?.id ?? '', 'nova:173')
                                 && (p.botState.ownedOutfits?.['conquest:vellos_arrow_license'] ?? 0) === 0
-                                && p.botState.gatheredCredits >= 950_000)
-                            || p.botState.gatheredCredits >= 2_800_000
+                                && p.botState.gatheredCredits >= 3_600_000)
+                            || p.botState.gatheredCredits >= 7_500_000
                         ),
                     );
                     const hubStocksWeaponsAndPod = !hub || !hub.outpostUtilityOnly;

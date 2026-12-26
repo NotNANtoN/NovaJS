@@ -511,4 +511,112 @@ describe('v13 Hub-Aware Routing, Live Ammo Persistence, Cambrian Fix & Bot Outfi
         });
         expect(ent.components.get(OutfitsStateComponent)!.get('nova:156')?.count ?? 0).toBeGreaterThan(0);
     });
+
+    it('previews real Vell-os Javelin ship stats on the Earth attunement license without Cloak sign collision', () => {
+        const gd = new MockGameData();
+        const baseProj = getDefaultProjectileWeaponData();
+        gd.data.Weapon.map.set('nova:180', {
+            ...baseProj,
+            id: 'nova:180',
+            name: 'Winter Tempest',
+            reload: 250,
+            damage: { ...baseProj.damage, shield: 120, armor: 120 },
+        });
+        gd.data.Outfit.map.set('nova:224', {
+            ...getDefaultOutfitData(),
+            id: 'nova:224',
+            name: 'Winter Tempest Organ',
+            price: 0,
+            max: 1,
+            weapons: { 'nova:180': 1 },
+        });
+        gd.data.Outfit.map.set('conquest:vellos_javelin_license', {
+            ...getDefaultOutfitData(),
+            id: 'conquest:vellos_javelin_license',
+            name: 'Vell-os T1 Attunement (Javelin)',
+            price: 7_500_000,
+            max: 1,
+        });
+        gd.data.Outfit.map.set('conquest:vellos_dart_license', {
+            ...getDefaultOutfitData(),
+            id: 'conquest:vellos_dart_license',
+            name: 'Vell-os T3 Attunement (Dart)',
+            price: 950_000,
+            max: 1,
+        });
+        const starbridge = {
+            ...getDefaultShipData(),
+            id: 'nova:149',
+            name: 'Pirate Starbridge',
+            cost: 1_200_000,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, shield: 300, armor: 200, speed: 260, freeMass: 20 },
+        };
+        const javelin = {
+            ...getDefaultShipData(),
+            id: 'nova:175',
+            name: 'Vell-os Javelin',
+            cost: 0,
+            outfits: { 'nova:224': 1 },
+            physics: { ...getDefaultShipData().physics, shield: 2_500, armor: 800, speed: 460, freeMass: 0 },
+        };
+        gd.data.Ship.map.set('nova:149', starbridge);
+        gd.data.Ship.map.set('nova:175', javelin);
+
+        const rt = makeMinimalV13Runtime();
+        const botState = makeBotState({
+            botId: 'bot-vellos-test',
+            tier: 5, // Pirate Starbridge (Tier 5) -> Dart (Tier 4) skipped, Javelin (Tier 7) offered!
+            shipId: 'nova:149',
+            gatheredCredits: 9_000_000,
+        });
+        const earthPlanet: ConquestSystemPlanet = {
+            id: 'nova:128',
+            name: 'Earth',
+            position: new Position(800, 0),
+            radius: 50,
+            inhabited: true,
+            canLand: true,
+            isStation: false,
+        };
+        let javelinFeat: Float32Array | undefined;
+        let sawDartLic = false;
+        setUnifiedBrainHook({
+            onFlightDecision: () => {},
+            onDockDecision: () => true,
+            onShopDecision: (_botId, _gru, candFeats) => {
+                // Find Javelin license candidate: out[1] === 0.85, out[20] === 1 (Create Dart bay!), out[19] === 0 (no -1 Cloak collision!)
+                for (let i = 1; i < candFeats.length; i++) {
+                    const f = candFeats[i]!;
+                    if (Math.abs((f[1] ?? 0) - 0.85) < 1e-4) {
+                        if ((f[20] ?? 0) > 0.5) javelinFeat = new Float32Array(f);
+                        else sawDartLic = true;
+                    }
+                }
+                return 0;
+            },
+        });
+        const prof = evaluateShipCombatProfile({ shipId: 'nova:149', botTier: 5, shipData: starbridge, gameData: gd });
+        buyBotUpgradesWithUnifiedShopper({
+            botState,
+            tiers: ['nova:128'],
+            gameData: gd,
+            systemId: 'nova:130',
+            botId: 'bot-vellos-test',
+            selfShipData: starbridge,
+            selfProfile: prof,
+            cargoCap: 20,
+            planet: earthPlanet,
+            isMega: true,
+            maxPurchases: 2,
+            weights: rt,
+        });
+        expect(sawDartLic).toBeFalse();
+        expect(javelinFeat).toBeDefined();
+        expect(javelinFeat![4]).toBeGreaterThan(0.5);  // Huge HP gain previewed!
+        expect(javelinFeat![5]).toBeGreaterThan(0.5);  // Huge DPS gain previewed!
+        expect(javelinFeat![19]).toBe(0);              // Zero Cloak sign collision!
+        expect(javelinFeat![20]).toBe(1);              // Create Dart psychic bay flagged!
+        expect(javelinFeat![21]).toBeCloseTo(7 / 8, 3); // Tier 7 capital flagged!
+    });
 });
