@@ -287,6 +287,7 @@ interface BotTraj {
     lastFlightTimeMs: number;
     lastDockEvalMs: number;
     lastDockAct: number;
+    lastDockFlightIdx: number;
     pendingNewEp: boolean;
 }
 
@@ -306,6 +307,7 @@ function makeBotTraj(): BotTraj {
         lastFlightTimeMs: -Infinity,
         lastDockEvalMs: -Infinity,
         lastDockAct: 0,
+        lastDockFlightIdx: -2,
         pendingNewEp: true,
     };
 }
@@ -1252,7 +1254,7 @@ async function runPpoRollout(
                 if (ship) {
                     const maxHp = Math.max(40, (sh?.max ?? 0) + (ar?.max ?? 0));
                     const dmgFrac = clamp(dealt / maxHp, 0, 1);
-                    pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * 0.85);
+                    pendingDmgRew.set(attackerBot.botId, (pendingDmgRew.get(attackerBot.botId) ?? 0) + dmgFrac * 1.10);
                 } else if (ast) {
                     // Dense asteroid-hit credit bridges the 4-8s ore-scatter/scoop delay for Pure RL!
                     const maxAst = Math.max(15, ar?.max ?? 50);
@@ -1295,7 +1297,7 @@ async function runPpoRollout(
                         killCounts.set(killerBot.botId, (killCounts.get(killerBot.botId) ?? 0) + 1);
                         if (unifiedSet.has(killerBot.botId)) {
                             const victimTier = bot ? bot.tier : 0;
-                            const killRew = 1.60 + 0.45 * Math.min(7, Math.max(0, victimTier));
+                            const killRew = 2.00 + 0.50 * Math.min(7, Math.max(0, victimTier));
                             pendingKillRew.set(killerBot.botId, (pendingKillRew.get(killerBot.botId) ?? 0) + killRew);
                         }
                     }
@@ -1461,13 +1463,21 @@ async function runPpoRollout(
                                 const enemyInRange = prev.obs[47]! >= 0.5;
                                 const astAimed = prev.obs[50]! < 0.60 && prev.obs[49]! > 0.65;
                                 if (!enemyInRange && !astAimed) {
-                                    disciplinePen -= 0.0005;
+                                    disciplinePen -= 0.0002;
                                 }
                             }
                             if (prev.sampledAct[4]! >= 0.5 && prev.obs[47]! < 0.5) {
                                 // Mild discipline on secondary ordnance when no unprotected enemy is in range
-                                disciplinePen -= 0.0006;
+                                disciplinePen -= 0.0004;
                             }
+                            // Dense Tier-2+ warship open-space bullseye trigger credit prevents slow negative drift on fire_pri
+                            const leadLockBonus = (
+                                prev.obs[16]! >= 0.25
+                                && prev.obs[47]! >= 0.5
+                                && prev.obs[60]! < 0.5
+                                && prev.obs[46]! > 0.85
+                                && prev.sampledAct[3]! >= 0.5
+                            ) ? 0.004 : 0;
                             let selfPortAggro = false;
                             let selfInSafeOrbit = false;
                             if (rb.entityUuid) {
@@ -1497,6 +1507,7 @@ async function runPpoRollout(
                                 + killBonus
                                 + dmgBonus
                                 + astDmgBonus
+                                + leadLockBonus
                                 + (dHp < -0.005 ? dHp * 0.22 : 0)
                                 + disciplinePen
                                 + hazardPen;
@@ -1540,6 +1551,22 @@ async function runPpoRollout(
                 if (act === 1) dockUndocks++;
 
                 if (req.outBinPath) {
+                    // Penalize pointless empty healthy re-docking (no cargo, cannot afford hull/outfit, healthy, no predator)
+                    // once on the first tick of each new dock visit so Shuttles break out of 12s Earth/Mars re-dock loops!
+                    const curFidx = tr.flight.length - 1;
+                    if (curFidx >= 0 && curFidx !== tr.lastDockFlightIdx) {
+                        tr.lastDockFlightIdx = curFidx;
+                        const pf = tr.flight[curFidx]!;
+                        if (
+                            pf.obs[5]! > 0.85
+                            && pf.obs[19]! < 0.02
+                            && pf.obs[21]! < 0.5
+                            && pf.obs[22]! < 0.5
+                            && pf.obs[59]! < 0.20
+                        ) {
+                            pf.rew -= 0.45;
+                        }
+                    }
                     // Mild immediate shaping on top of unified continuous-time post-undock return:
                     // prevents AFK sitting when already 95%+ healed & safe!
                     const dockedNorm = dockObs[0]!;

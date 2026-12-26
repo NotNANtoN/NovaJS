@@ -1512,6 +1512,7 @@ def main():
     ap.add_argument("--init-warship-combat-fix", action="store_true")
     ap.add_argument("--init-apex-predator", action="store_true")
     ap.add_argument("--reset-fire-rows", action="store_true")
+    ap.add_argument("--init-haul-master", action="store_true")
     ap.add_argument("--reset-shopper-head", action="store_true")
     ap.add_argument("--midgame-workers", type=int, default=0)
     ap.add_argument("--midgame-sec", type=int, default=240)
@@ -1676,6 +1677,81 @@ def main():
             model.fc_skip[0, 6, 61] = 0.70         # ATTACK cloak -> hasCloakDevice
             model.fc_skip[4, 6, 61] = 1.35         # RETREAT cloak -> stealth escape
         print("[v12 ResetFireRows] Reset saturated -6.00 fire rows (turn/thrust/land/shopper untouched!) + tier-gated ATTACK + -4.50 safe-orbit ceasefire", flush=True)
+
+    if args.init_haul_master and model.v12:
+        with torch.no_grad():
+            # 1) Reset ONLY paralyzed thr(1), brk(2), lnd(5) output rows (which held a -3.54 thr / +4.01 lnd
+            #    speed=0.02 paralysis attractor!) while keeping turn(0), pri(3), sec(4), clk(6), trunk, GRU,
+            #    dock, and shopper 100% intact!
+            for a in [1, 2, 5]:
+                model.fc_flight.weight[a].normal_(0.0, 0.025)
+                model.fc_g_out.weight[a].normal_(0.0, 0.025)
+                model.fc_skip[:, a, :].zero_()
+                model.int_flight_bias[:, a].zero_()
+            model.fc_flight.bias[1] = 1.20         # Default FLY (breaks spd=0.02 paralysis!)
+            model.fc_flight.bias[2] = -1.80        # Default NO-BRAKE (brake only on pad/harvest zone)
+            model.fc_flight.bias[5] = -2.40        # Default NO-LAND in deep space!
+            # 2) Clean int_core separation: HRV(2) fills to ~85-100% hold -> HAU(3) hauls/upgrades -> RET(4) heals wounded warships!
+            model.int_core.weight[3, 19] = 2.10    # Full cargoFill -> HAUL!
+            model.int_core.weight[3, 20] = 0.50    # cargoVal -> HAUL
+            model.int_core.weight[3, 21] = 1.35    # canAffordNextHull -> fly straight to shipyard & upgrade!
+            model.int_core.weight[3, 42] = 0.0     # Don't prematurely HAUL on 1 ton of cargo!
+            model.int_core.weight[3, 41] = -0.80   # Don't enter HAUL while on dock cooldown
+            model.int_core.weight[3, 65] = -1.10   # Finish harvesting rich vein until ~80%+ full!
+            model.int_core.weight[2, 19] = -1.65   # Stop HARVEST cleanly when cargo hold is full!
+            model.int_core.weight[2, 21] = -1.10   # Stop HARVEST when ready to buy next hull!
+            model.int_core.weight[2, 65] = 1.25    # Stay in HARVEST inside a rich vein while hold has room!
+            model.int_core.weight[1, 19] = -0.70   # Stop wandering in GATHER when hold is full!
+            model.int_core.weight[1, 20] = -0.35
+            model.int_core.weight[1, 21] = -0.70
+            model.int_core.weight[4, 5] = -1.55    # Low minHp -> RETREAT!
+            model.int_core.weight[4, [11, 16, 17]] = 0.0  # Unblock wounded Tier-4..6 warships from retreating to heal!
+            # 3) Clean physical fc_skip controls across all 5 intents (leaving ATK pri/sec/clk & -4.50 safe-orbit guard untouched!)
+            # ATK(0): chase lead throttle, never accidentally land during dogfight
+            model.fc_skip[0, 1, 46] = 1.30
+            model.fc_skip[0, 1, 47] = -0.35
+            model.fc_skip[0, 2, 46] = -1.20
+            model.int_flight_bias[0, 5] = -2.0
+            # GAT(1): steer/thrust toward ore & asteroids, never empty-dock
+            model.fc_skip[1, 0, 51] = 0.65
+            model.fc_skip[1, 0, 48] = 0.55
+            model.fc_skip[1, 1, 52] = 0.85
+            model.fc_skip[1, 1, 49] = 0.60
+            model.fc_skip[1, 5, 65] = 3.20
+            model.fc_skip[1, 5, 41] = -2.50
+            model.int_flight_bias[1, 5] = -1.20
+            # HRV(2): fast cruise to best vein -> retro-brake & harvest beam inside ring!
+            model.fc_skip[2, 0, :].zero_()
+            model.fc_skip[2, 0, 66] = 0.95
+            model.fc_skip[2, 1, 67] = 1.40
+            model.fc_skip[2, 1, 65] = -3.60
+            model.fc_skip[2, 2, 65] = 3.40
+            model.fc_skip[2, 5, 65] = 4.80
+            # HAU(3): fast cruise to bestMkt -> retro-brake & land on market/shipyard pad!
+            model.fc_skip[3, 0, :].zero_()
+            model.fc_skip[3, 0, 54] = 1.05
+            model.fc_skip[3, 1, 55] = 1.40
+            model.fc_skip[3, 1, 31] = -3.80
+            model.fc_skip[3, 2, 31] = 3.60
+            model.fc_skip[3, 5, 31] = 5.00
+            model.fc_skip[3, 5, 41] = -3.00
+            # RET(4): fast cruise to bestSafe -> stealth cloak -> retro-brake & land on safe pad!
+            model.fc_skip[4, 0, :].zero_()
+            model.fc_skip[4, 0, 57] = 1.05
+            model.fc_skip[4, 1, 58] = 1.40
+            model.fc_skip[4, 1, 38] = -3.80
+            model.fc_skip[4, 2, 38] = 3.60
+            model.fc_skip[4, 5, 38] = 5.00
+            model.fc_skip[4, 5, 41] = -3.00
+            model.fc_skip[4, 6, 61] = 1.40
+            # 4) Re-center fc_flight.weight[3] (-0.177 -> 0.0) without losing learned combat features
+            model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
+            # 5) Wake up under-utilized v12 core_enc columns (45, 61..67) if col norm < 0.55
+            for col in [45, 61, 62, 63, 64, 65, 66, 67]:
+                cn = float(model.core_enc.weight[:, col].norm())
+                if 1e-6 < cn < 0.55:
+                    model.core_enc.weight[:, col].mul_(0.75 / cn)
+        print("[v12 HaulMaster] Un-paralyzed thr/brk/lnd (-3.54/+4.01 attractor cleared!) + crisp HRV->HAU->RET + re-centered fire_pri + boosted core_enc[45,61..67]", flush=True)
 
     if args.init_apex_predator and model.v12:
         with torch.no_grad():
