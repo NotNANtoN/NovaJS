@@ -1813,6 +1813,10 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             const useRlShopper = !unifiedShopWeights
                 && isMega
                 && shouldUseRlMacro(botEntity, botState.botId, ruleset);
+            const elapsedMin = Math.max(0.5, time.time / 60_000);
+            const liveCreditsPerMinNorm = Math.max(0.05, Math.min(1,
+                (botState.gatheredCredits + 50_000) / elapsedMin / 150_000,
+            ));
             const { hullUpgraded, outfitsBought } = unifiedShopWeights
                 ? buyBotUpgradesWithUnifiedShopper({
                     botState,
@@ -1826,6 +1830,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     planet,
                     isMega,
                     maxPurchases: rosterBot ? 8 : 1,
+                    matchTimeRemainingNorm: 0.5,
+                    creditsPerMinNorm: liveCreditsPerMinNorm,
                     weights: unifiedShopWeights,
                     telemetry,
                 })

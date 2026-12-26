@@ -816,7 +816,7 @@ const SHIP_COMBAT_TIER_BY_ID: Readonly<Record<string, number>> = {
     'nova:256': 4, // Polaris Zephyr
     'nova:163': 5, // Polaris Striker
     'nova:158': 5, // Polaris Arachnid
-    'nova:160': 6, // Polaris Cambrian
+    'nova:160': 2, // Polaris Cambrian (unarmed 0-mass bulk freighter, NOT a Tier 6 warship!)
     'nova:159': 6, // Polaris Dragon
     'nova:162': 7, // Polaris Scarab
     'nova:164': 8, // Polaris Raven
@@ -974,13 +974,15 @@ export function evaluateShipCombatProfile(
 
     // Live weapon DPS from hydrated WeaponsStateComponent (primary + turret + secondary with ammo)
     let estimatedDps = 0;
+    let inspectedExplicitWeapons = false;
     if (input.weapons && input.weapons.size > 0 && input.gameData) {
+        inspectedExplicitWeapons = true;
         for (const [weaponId, wState] of input.weapons) {
             if (wState.count <= 0) continue;
             const wData = input.gameData.data.Weapon.getCached?.(weaponId);
             if (!wData) continue;
             if (wData.type === 'BayWeaponData') {
-                estimatedDps += wState.count * 22;
+                estimatedDps += wState.count * 65;
                 continue;
             }
             const ammoIds = ammoOutfitIds(wData.ammoType);
@@ -1018,8 +1020,47 @@ export function evaluateShipCombatProfile(
             }
             estimatedDps += (dmg / reloadSec) * wState.count * roleWeight;
         }
+    } else if (input.shipData && input.gameData) {
+        // Inspect stock + owned outfits directly so unarmed hulls (Cambrian, Sprite, Leviathan) never hallucinate tierBaselineDps!
+        const combinedCounts = new Map<string, number>();
+        for (const [oid, cnt] of Object.entries(input.shipData.outfits ?? {})) {
+            if (cnt > 0) combinedCounts.set(oid, (combinedCounts.get(oid) ?? 0) + cnt);
+        }
+        for (const [oid, cnt] of Object.entries(input.ownedOutfits ?? {})) {
+            if (cnt > 0) combinedCounts.set(oid, (combinedCounts.get(oid) ?? 0) + cnt);
+        }
+        // Only treat an empty outfit map as truly unarmed on real priced retail hulls (cost > 0) so synthetic tests keep baseline fallback.
+        if (combinedCounts.size > 0 || (input.shipData.cost ?? 0) > 0) {
+            inspectedExplicitWeapons = true;
+            for (const [oid, oCount] of combinedCounts) {
+                const od = input.gameData.data.Outfit.getCached?.(oid);
+                if (!od?.weapons) continue;
+                for (const [wId, wCount] of Object.entries(od.weapons)) {
+                    if (wCount <= 0) continue;
+                    const wData = input.gameData.data.Weapon.getCached?.(wId);
+                    if (!wData) continue;
+                    if (wData.type === 'BayWeaponData') {
+                        estimatedDps += wCount * oCount * 65;
+                        continue;
+                    }
+                    const dmg = Math.max(0, (wData.damage?.shield ?? 0) + (wData.damage?.armor ?? 0));
+                    if (dmg <= 0) continue;
+                    const reloadSec = Math.max(0.08, (wData.reload || 500) / 1_000);
+                    let roleWeight = 1.0;
+                    if (wData.fireGroup === 'pointDefense') {
+                        roleWeight = 0.2;
+                    } else if (
+                        'guidance' in wData
+                        && (wData.guidance === 'turret' || wData.guidance === 'beamTurret')
+                    ) {
+                        roleWeight = 1.15;
+                    }
+                    estimatedDps += (dmg / reloadSec) * wCount * oCount * roleWeight;
+                }
+            }
+        }
     }
-    if (estimatedDps <= 0) {
+    if (estimatedDps <= 0 && !inspectedExplicitWeapons) {
         estimatedDps = tierBaselineDps(tier);
     }
 

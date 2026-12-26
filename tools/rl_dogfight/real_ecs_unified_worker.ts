@@ -86,7 +86,7 @@ import { loadRetailGameDataSync } from './retail_game_data';
 const MAGIC = 0x55464641; // 'UFFA'
 const FORMAT_VER = 1;
 const MAX_SHOP_CANDS = 16;
-const MAX_SHOP_CANDS_V12 = 24;
+const MAX_SHOP_CANDS_V12 = 64;
 
 // Binary record strides (in Float32 elements)
 const FLIGHT_STRIDE = UNIFIED_OBS_DIM + UNIFIED_GRU_H + UNIFIED_FLIGHT_ACT_DIM + UNIFIED_FLIGHT_ACT_DIM + 6;

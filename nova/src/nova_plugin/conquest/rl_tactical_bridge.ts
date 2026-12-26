@@ -36,6 +36,7 @@ import { MEGA_SAFE_RADIUS, megaSystemBeltRingForRadius } from '../mega_system_la
 import { OutfitsState } from '../outfit_plugin';
 import type { PlanetaryVeinReserveState } from '../planetary_harvest_plugin';
 import { disengageShip } from '../ship_actions';
+import { BAY_WEAPON_FIGHTER_OUTFIT } from '../weapon_plugin';
 import { WeaponsState } from '../weapons_state';
 import { resolveBotShipData } from './bot_spawning';
 import {
@@ -45,6 +46,7 @@ import {
 } from './dogfight_mlp';
 import {
     chooseNeuralDockPurchase,
+    estimateShipDataDps,
     evalMacroModePolicy,
     getMacroPolicyWeights,
     getOrCreateMacroCache,
@@ -240,7 +242,7 @@ export function buyBotUpgradesWithNeuralShopper(params: {
             continue;
         }
         if (choice.kind === 'outfit') {
-            const price = Math.max(1_000, choice.outfit.price || 25_000);
+            const price = Math.max(1, choice.outfit.price || 25_000);
             if (botState.gatheredCredits >= price) {
                 botState.gatheredCredits -= price;
                 const nextOwned = { ...(botState.ownedOutfits ?? {}) };
@@ -295,21 +297,84 @@ function shipHasBayWeapon(ship: ShipData, gameData: GameDataInterface): boolean 
     return false;
 }
 
-function outfitIsAmmoOnly(outfit: OutfitData): boolean {
-    // Retail ammo outfits have no physics boost, no cloak/escapePod/repair/scoop, and high max (>= 10) with small price
-    if (outfit.cloak || outfit.isEscapePod || outfit.repairSystem || outfit.cargoScoop) return false;
-    if (outfit.weapons && Object.keys(outfit.weapons).length > 0) return false;
-    const p = outfit.physics;
-    if (
-        (p.shield ?? 0) > 0 || (p.shieldRecharge ?? 0) > 0
-        || (p.armor ?? 0) > 0 || (p.armorRecharge ?? 0) > 0
-        || (p.speed ?? 0) > 0 || (p.acceleration ?? 0) > 0 || (p.turnRate ?? 0) > 0
-        || (p.freeCargo ?? 0) > 0 || (p.freeMass ?? 0) > 0
-        || (p.energy ?? 0) > 0 || (p.energyRecharge ?? 0) > 0
-    ) {
-        return false;
+function isVellosBotHull(shipId: string | undefined): boolean {
+    if (!shipId) return false;
+    return sameResourceId(shipId, 'nova:173')
+        || sameResourceId(shipId, 'nova:174')
+        || sameResourceId(shipId, 'nova:175');
+}
+
+const ammoAndFighterIdsCache = new WeakMap<GameDataInterface, Set<string>>();
+
+function getAllAmmoAndFighterOutfitIds(gameData: GameDataInterface): Set<string> {
+    let ids = ammoAndFighterIdsCache.get(gameData);
+    if (ids) return ids;
+    ids = new Set<string>(Object.values(BAY_WEAPON_FIGHTER_OUTFIT));
+    const gottenWeapons = (gameData.data.Weapon as { gotten?: Record<string, { ammoType?: unknown }> }).gotten;
+    if (gottenWeapons) {
+        for (const wid in gottenWeapons) {
+            const wd = gottenWeapons[wid];
+            if (!wd) continue;
+            for (const aid of ammoOutfitIds(wd.ammoType as Parameters<typeof ammoOutfitIds>[0])) {
+                ids.add(aid);
+            }
+        }
     }
-    return outfit.max >= 10 && outfit.price < 15_000;
+    // Also cover retail ammo IDs even before lazy Weapon cache hydration
+    for (const num of [135, 137, 139, 141, 143, 146, 152, 156, 170, 176, 277, 330, 346, 436]) {
+        ids.add(`nova:${num}`);
+    }
+    ammoAndFighterIdsCache.set(gameData, ids);
+    return ids;
+}
+
+function computeShipCapacityState(
+    curShip: ShipData | undefined,
+    ownedOutfits: Readonly<Record<string, number>> | undefined,
+    gameData: GameDataInterface,
+): { netFreeMass: number; freeGuns: number; freeTurrets: number } {
+    // Retail novaparse convention: ship.physics.freeMass is GROSS mass (freeSpace + stockOutfits.mass);
+    // positive outfit.physics.freeMass = mass consumed, negative = Mass Expansion added.
+    let netFreeMass = curShip?.physics.freeMass ?? 25;
+    let usedGuns = 0;
+    let usedTurrets = 0;
+
+    const account = (oid: string, cnt: number) => {
+        if (cnt <= 0) return;
+        const od = gameData.data.Outfit.getCached?.(oid);
+        if (!od) return;
+        if (od.physics.freeMass) netFreeMass -= od.physics.freeMass * cnt;
+        const flags = od.flags ?? 0;
+        if ((flags & 0x0001) !== 0) usedGuns += cnt;
+        if ((flags & 0x0002) !== 0) usedTurrets += cnt;
+    };
+
+    for (const [oid, cnt] of Object.entries(curShip?.outfits ?? {})) account(oid, cnt);
+    for (const [oid, cnt] of Object.entries(ownedOutfits ?? {})) account(oid, cnt);
+
+    const maxGuns = curShip?.maxGuns ?? 8;
+    const maxTurrets = curShip?.maxTurrets ?? 8;
+    return {
+        netFreeMass: Math.max(0, netFreeMass),
+        freeGuns: Math.max(0, maxGuns - usedGuns),
+        freeTurrets: Math.max(0, maxTurrets - usedTurrets),
+    };
+}
+
+function isAmmoStockedAtHub(
+    hub: ReturnType<typeof getMegaHubSpec>,
+    ammoId: string,
+): boolean {
+    if (!hub) return true;
+    const m = /^nova:(\d+)$/.exec(ammoId);
+    const num = m ? Number(m[1]) : NaN;
+    if (!Number.isFinite(num)) return false;
+    return hub.outfitNums.has(num)
+        || (hub.outpostUtilityOnly && MEGA_OUTPOST_UTILITY_OUTFITS.has(num))
+        || (!hub.outpostUtilityOnly && (
+            MEGA_BOT_SHARED_OUTFIT_NUMS.includes(num)
+            || num === 135 || num === 137 // IR / Radar Missiles matching shared launchers 134 / 136
+        ));
 }
 
 function discoverMegaHubShipCandidates(
@@ -326,6 +391,13 @@ function discoverMegaHubShipCandidates(
     const curCost = curShip?.cost ?? 10_000;
     const tradeIn = Math.floor(curCost * 0.8);
     const curTier = curShip ? estimateHullCombatTier(curShip.id, 0) : 0;
+    const curProf = evaluateShipCombatProfile({
+        shipId: curShip?.id,
+        botTier: curTier,
+        shipData: curShip,
+        ownedOutfits,
+        gameData,
+    });
     const owned = ownedOutfits ?? {};
 
     const eligible: Array<UnifiedShopShipCandidate & { combatScore: number; cargoCap: number }> = [];
@@ -347,38 +419,26 @@ function discoverMegaHubShipCandidates(
         if (isVellos ? tier <= curTier : (ship.cost <= curCost || tier < curTier)) {
             continue;
         }
+        const hasBay = shipHasBayWeapon(ship, gameData);
+        const candStockDps = estimateShipDataDps(ship, gameData);
+        const candCap = computeShipCapacityState(ship, undefined, gameData);
+        // Never trap an armed warship into an unarmed 0-DPS hull (e.g. Cambrian/Sprite with 0 freeMass, or unarmed 12M Leviathan!)
+        if (candStockDps <= 0 && !hasBay && (candCap.netFreeMass <= 0 || curProf.estimatedDps > 40)) {
+            continue;
+        }
         const prof = evaluateShipCombatProfile({ shipId: ship.id, botTier: tier, shipData: ship, gameData });
         eligible.push({
             ship,
             netCost,
             tier,
-            hasBay: shipHasBayWeapon(ship, gameData),
+            hasBay,
             combatScore: prof.combatRating,
             cargoCap: ship.cargoCapacity,
         });
     }
-    if (eligible.length <= 8) return eligible;
-
-    // Select up to 8 diverse top ships: top 2 highest-tier/cost capitals, top 3 combat, top 1 cargo, top 2 step-ups!
-    const picked = new Map<string, UnifiedShopShipCandidate>();
-    const byCapital = [...eligible].sort((a, b) => b.tier - a.tier || b.ship.cost - a.ship.cost || b.combatScore - a.combatScore);
-    for (let i = 0; i < Math.min(2, byCapital.length); i++) picked.set(byCapital[i]!.ship.id, byCapital[i]!);
-    const byCombat = [...eligible].sort((a, b) => b.combatScore - a.combatScore);
-    for (let i = 0; i < byCombat.length && picked.size < 5; i++) {
-        const c = byCombat[i]!;
-        if (!picked.has(c.ship.id)) picked.set(c.ship.id, c);
-    }
-    const byCargo = [...eligible].sort((a, b) => b.cargoCap - a.cargoCap);
-    for (let i = 0; i < byCargo.length && picked.size < 6; i++) {
-        const c = byCargo[i]!;
-        if (!picked.has(c.ship.id)) picked.set(c.ship.id, c);
-    }
-    const byCost = [...eligible].sort((a, b) => a.netCost - b.netCost);
-    for (let i = 0; i < byCost.length && picked.size < 8; i++) {
-        const c = byCost[i]!;
-        if (!picked.has(c.ship.id)) picked.set(c.ship.id, c);
-    }
-    return [...picked.values()];
+    // Return ALL eligible affordable ships at this hub (no 8-ship truncation!) sorted by tier/combat power.
+    eligible.sort((a, b) => b.tier - a.tier || b.combatScore - a.combatScore || b.ship.cost - a.ship.cost);
+    return eligible;
 }
 
 function discoverMegaHubOutfits(
@@ -393,54 +453,39 @@ function discoverMegaHubOutfits(
     if (!hub.hasOutfitter) return { outfits: [], freeMass: 0 };
 
     const owned = ownedOutfits ?? {};
-    let remFreeMass = curShip?.physics.freeMass ?? 25;
-    for (const [oid, cnt] of Object.entries(owned)) {
-        if (cnt <= 0) continue;
-        const od = gameData.data.Outfit.getCached?.(oid);
-        if (od?.physics.freeMass) {
-            // Retail novaparse convention: positive freeMass = mass consumed, negative = Mass Expansion added!
-            remFreeMass -= od.physics.freeMass * cnt;
-        }
-    }
-    remFreeMass = Math.max(0, remFreeMass);
+    const cap = computeShipCapacityState(curShip, owned, gameData);
+    const remFreeMass = cap.netFreeMass;
+    const isVellosHull = isVellosBotHull(curShip?.id);
+    const ammoAndFighters = getAllAmmoAndFighterOutfitIds(gameData);
 
-    type OutfitCat = 'special' | 'weapon' | 'defense' | 'utility';
-    const priority: Array<{ outfit: OutfitData; ownedCount: number; score: number; cat: OutfitCat }> = [];
+    const priority: Array<{ outfit: OutfitData; ownedCount: number; score: number }> = [];
     const seen = new Set<string>();
     const consider = (id: string, boost: number) => {
         if (seen.has(id)) return;
         seen.add(id);
+        // Exact human parity (combat_resources.ts:1844): Vell-os hulls cannot mount physical hardware.
+        if (isVellosHull && !id.startsWith('conquest:vellos_')) return;
+        if (ammoAndFighters.has(id)) return;
         const data = gameData.data.Outfit.getCached?.(id);
         if (!data || !sameResourceId(data.id, id) || !(data.price > 0) || credits < data.price) return;
         const ownedCount = owned[id] ?? 0;
+        const stockCount = curShip?.outfits?.[id] ?? 0;
         const maxAllowed = Math.max(1, data.max || 1);
-        if (ownedCount >= maxAllowed) return;
+        if (ownedCount + stockCount >= maxAllowed) return;
         const massNeed = Math.max(0, data.physics.freeMass ?? 0);
         if (massNeed > remFreeMass) return;
-        if (outfitIsAmmoOnly(data)) return;
+        const flags = data.flags ?? 0;
+        if ((flags & 0x0001) !== 0 && cap.freeGuns <= 0) return;
+        if ((flags & 0x0002) !== 0 && cap.freeTurrets <= 0) return;
         const hasWeapon = Boolean(data.weapons && Object.keys(data.weapons).length > 0);
-        const isSpecial = Boolean(data.isEscapePod || id === 'nova:188' || data.cloak || id.startsWith('conquest:vellos_'));
-        const p = data.physics;
-        const isDefenseOrReactor = Boolean(
-            (p.shield ?? 0) > 0 || (p.shieldRecharge ?? 0) > 0
-            || (p.armor ?? 0) > 0 || (p.armorRecharge ?? 0) > 0
-            || (p.energyRecharge ?? 0) > 0 || data.repairSystem,
-        );
-        const cat: OutfitCat = isSpecial
-            ? 'special'
-            : hasWeapon && id !== 'nova:270'
-            ? 'weapon'
-            : isDefenseOrReactor
-            ? 'defense'
-            : 'utility';
         const sc = boost
             + (data.isEscapePod || id === 'nova:188' ? 100 : 0)
             + (data.cloak ? 90 : 0)
             + (id.startsWith('conquest:vellos_') ? 95 : 0)
             + (hasWeapon ? 45 : 0)
-            + ((p.freeMass ?? 0) < 0 ? 35 : 0) // Mass Expansion
+            + ((data.physics.freeMass ?? 0) < 0 ? 35 : 0)
             + Math.min(40, data.price / 20_000);
-        priority.push({ outfit: data, ownedCount, score: sc, cat });
+        priority.push({ outfit: data, ownedCount, score: sc });
     };
 
     // 1. Conquest arena upgrades (+ Deep Space Scanner + Vell-os licenses on Earth only)
@@ -455,38 +500,13 @@ function discoverMegaHubOutfits(
     const baseNums = hub.outpostUtilityOnly ? MEGA_OUTPOST_UTILITY_OUTFITS : MEGA_BOT_SHARED_OUTFIT_NUMS;
     for (const num of baseNums) consider(`nova:${num}`, 20);
 
+    // Return ALL affordable legal outfits at this hub (no 15-outfit truncation!) so every weapon,
+    // defense, Escape Pod, reactor, Mass Expansion, and utility upgrade is 100% reachable.
     priority.sort((a, b) => b.score - a.score);
-    if (priority.length <= 15) {
-        return {
-            outfits: priority.map(({ outfit, ownedCount }) => ({ outfit, ownedCount })),
-            freeMass: remFreeMass,
-        };
-    }
-
-    // Balanced diverse top-15 so rich hubs never hide Reactors, Defenses, Mass Expansion, or Overdrive behind weapons!
-    const picked: Array<{ outfit: OutfitData; ownedCount: number }> = [];
-    const pickedIds = new Set<string>();
-    const takeCat = (cat: OutfitCat, limit: number) => {
-        let taken = 0;
-        for (let i = 0; i < priority.length && taken < limit && picked.length < 15; i++) {
-            const item = priority[i]!;
-            if (item.cat !== cat || pickedIds.has(item.outfit.id)) continue;
-            pickedIds.add(item.outfit.id);
-            picked.push({ outfit: item.outfit, ownedCount: item.ownedCount });
-            taken++;
-        }
+    return {
+        outfits: priority.map(({ outfit, ownedCount }) => ({ outfit, ownedCount })),
+        freeMass: remFreeMass,
     };
-    takeCat('special', 4);  // Escape Pod, Cloak(s), Vell-os Licenses
-    takeCat('weapon', 6);   // Top faction guns, turrets, missiles, fighter bays
-    takeCat('defense', 3);  // Top shields, armor, reactors, repair droids
-    takeCat('utility', 2);  // Mass Expansion, Mining Laser, Overdrive, Tractor/Drill
-    for (let i = 0; i < priority.length && picked.length < 15; i++) {
-        const item = priority[i]!;
-        if (pickedIds.has(item.outfit.id)) continue;
-        pickedIds.add(item.outfit.id);
-        picked.push({ outfit: item.outfit, ownedCount: item.ownedCount });
-    }
-    return { outfits: picked, freeMass: remFreeMass };
 }
 
 const nextMegaHubShipCostCache = new WeakMap<GameDataInterface, Map<string, number>>();
@@ -548,6 +568,7 @@ function refillBotOwnedWeaponAmmo(params: {
 }): number {
     const { botState, curShip, planet, gameData, isMega } = params;
     if (!curShip || !planet || !planet.inhabited) return 0;
+    if (isVellosBotHull(curShip.id)) return 0;
     const hub = isMega ? getMegaHubSpec(planet.id) : undefined;
     if (hub && !hub.hasOutfitter) return 0;
 
@@ -560,7 +581,9 @@ function refillBotOwnedWeaponAmmo(params: {
         if (cnt > 0) installedOutfitIds.add(oid);
     }
 
-    const ammoIds = new Set<string>();
+    // Track per-weapon refill targets so dual-ID weapons (e.g. Radar/Disabling Radar or Wraithii 152/346)
+    // never double-buy two separate ammo stacks, and Fighter Bays stock up to 12 fighters at their home hub!
+    const refillTargets = new Map<string, { ammoId: string; desiredCap: number }>();
     for (const oid of installedOutfitIds) {
         const od = gameData.data.Outfit.getCached?.(oid);
         if (!od?.weapons) continue;
@@ -568,45 +591,45 @@ function refillBotOwnedWeaponAmmo(params: {
             if (wcnt <= 0) continue;
             const wd = gameData.data.Weapon.getCached?.(wid);
             if (!wd) continue;
-            for (const aid of ammoOutfitIds(wd.ammoType)) {
-                ammoIds.add(aid);
+            if (wd.type === 'BayWeaponData') {
+                const fighterOutfitId = BAY_WEAPON_FIGHTER_OUTFIT[wid];
+                if (fighterOutfitId && isAmmoStockedAtHub(hub, fighterOutfitId)) {
+                    const prev = refillTargets.get(fighterOutfitId);
+                    const cap = 12;
+                    if (!prev || cap > prev.desiredCap) {
+                        refillTargets.set(fighterOutfitId, { ammoId: fighterOutfitId, desiredCap: cap });
+                    }
+                }
+                continue;
+            }
+            const aIds = ammoOutfitIds(wd.ammoType);
+            if (aIds.length === 0) continue;
+            // Pick the FIRST ammo ID stocked at this hub for this weapon (prevents dual-ID double-buying)
+            const stockedId = aIds.find(aid => isAmmoStockedAtHub(hub, aid));
+            if (!stockedId) continue;
+            // Realistic fire-rate-scaled cap: fast chainguns/wraithii up to 400 rounds, missiles/torps up to 80
+            const desiredCap = (wd.reload || 500) < 200 ? 400 : 80;
+            const prev = refillTargets.get(stockedId);
+            if (!prev || desiredCap > prev.desiredCap) {
+                refillTargets.set(stockedId, { ammoId: stockedId, desiredCap });
             }
         }
     }
-    if (ammoIds.size === 0) return 0;
+    if (refillTargets.size === 0) return 0;
 
-    let remFreeMass = curShip.physics.freeMass ?? 25;
-    for (const [oid, cnt] of Object.entries(botState.ownedOutfits ?? {})) {
-        if (cnt <= 0) continue;
-        const od = gameData.data.Outfit.getCached?.(oid);
-        if (od?.physics.freeMass) remFreeMass -= od.physics.freeMass * cnt;
-    }
-    remFreeMass = Math.max(0, remFreeMass);
+    let remFreeMass = computeShipCapacityState(curShip, botState.ownedOutfits, gameData).netFreeMass;
 
-    // Spend at most 25% of liquid credits on ammo refills so bots preserve ship-upgrade savings
+    // Spend at most 25% of liquid credits on ammo/fighter refills so bots preserve ship-upgrade savings
     let ammoBudget = Math.floor(botState.gatheredCredits * 0.25);
     let boughtTotal = 0;
 
-    for (const ammoId of ammoIds) {
+    for (const { ammoId, desiredCap } of refillTargets.values()) {
         const ammoOutfit = gameData.data.Outfit.getCached?.(ammoId);
         if (!ammoOutfit || !sameResourceId(ammoOutfit.id, ammoId) || !(ammoOutfit.price > 0)) continue;
-        if (hub) {
-            const m = /^nova:(\d+)$/.exec(ammoId);
-            const num = m ? Number(m[1]) : NaN;
-            const stockedAtHub = Number.isFinite(num) && (
-                hub.outfitNums.has(num)
-                || (hub.outpostUtilityOnly && MEGA_OUTPOST_UTILITY_OUTFITS.has(num))
-                || (!hub.outpostUtilityOnly && (
-                    MEGA_BOT_SHARED_OUTFIT_NUMS.includes(num)
-                    || num === 135 || num === 137 // IR / Radar Missiles matching shared launchers 134 / 136
-                ))
-            );
-            if (!stockedAtHub) continue;
-        }
         const stockCnt = curShip.outfits?.[ammoId] ?? 0;
         const ownedCnt = botState.ownedOutfits?.[ammoId] ?? 0;
         const maxAllowed = Math.max(1, ammoOutfit.max || 1);
-        const cap = Math.min(maxAllowed, 40);
+        const cap = Math.min(maxAllowed, desiredCap);
         const need = Math.max(0, cap - (stockCnt + ownedCnt));
         if (need <= 0) continue;
         const massPerUnit = Math.max(0, ammoOutfit.physics.freeMass ?? 0);
@@ -800,7 +823,7 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
             }
         }
         if (choice.kind === 'outfit') {
-            const price = Math.max(1_000, choice.outfit.price || 25_000);
+            const price = Math.max(1, choice.outfit.price || 25_000);
             if (botState.gatheredCredits >= price) {
                 botState.gatheredCredits -= price;
                 const nextOwned = { ...(botState.ownedOutfits ?? {}) };

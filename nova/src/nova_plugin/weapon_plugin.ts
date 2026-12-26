@@ -115,7 +115,8 @@ export const BAY_WEAPON_FIGHTER_OUTFIT: Readonly<Record<string, string>> = {
     'nova:169': 'nova:219', // Pirate Viper Bay -> Pirate Viper
     'nova:176': 'nova:285', // Pirate Thunderhead Bay -> Pirate Thunderhead
     'nova:192': 'nova:299', // Rebel Viper Bay -> Rebel Viper
-    'nova:207': 'nova:226', // Create Dart -> Dart
+    'nova:175': 'nova:226', // Create Dart (retail weapon ID) -> Dart
+    'nova:207': 'nova:226', // Create Dart (legacy fixture ID) -> Dart
 };
 
 export const BayWeaponIdComponent = new Component<string>('BayWeaponId');
@@ -153,8 +154,8 @@ function getBayMaxCapacityFromState(
     outfits?: OutfitsState,
     playerState?: PlayerState,
 ): number {
-    const defaultCap = weaponId === 'nova:207' ? 3 : 4;
-    const maxCapLimit = weaponId === 'nova:207' ? 6 : 12;
+    const defaultCap = (weaponId === 'nova:175' || weaponId === 'nova:207') ? 3 : 4;
+    const maxCapLimit = (weaponId === 'nova:175' || weaponId === 'nova:207') ? 6 : 12;
     const fighterOutfitId = BAY_WEAPON_FIGHTER_OUTFIT[weaponId];
     if (!fighterOutfitId) {
         return defaultCap;

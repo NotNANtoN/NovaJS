@@ -1236,11 +1236,12 @@ function fillExtraOutfitShopFeatures(
             }
         }
     }
-    const massUsed = Math.max(0, outfit.physics?.freeMass ?? 0);
+    // Signed mass fraction so Mass Expansion (-10t) & Sigma Mass Expansion (-100t) emit negative (freed mass)!
+    const rawMass = outfit.physics?.freeMass ?? 0;
     out[18] = isEscapePod ? 1 : 0;
     out[19] = outfit.cloak ? 1 : (isVellosLic ? -1 : 0);
     out[20] = isBayOrTurret ? 1 : 0;
-    out[21] = clamp(massUsed / Math.max(10, curFreeMass), 0, 1.5);
+    out[21] = clamp(rawMass / Math.max(10, curFreeMass), -1.0, 1.5);
 }
 
 export function chooseUnifiedDockPurchase(params: {
@@ -1302,7 +1303,7 @@ export function chooseUnifiedDockPurchase(params: {
 
         for (let i = 0; i < availableOutfits.length; i++) {
             const entry = availableOutfits[i]!;
-            const price = Math.max(1_000, entry.outfit.price || 25_000);
+            const price = Math.max(1, entry.outfit.price || 25_000);
             const maxAllowed = Math.max(1, entry.outfit.max || 1);
             if (entry.ownedCount >= maxAllowed || ctx.credits < price) continue;
             const fOut = new Float32Array(featDim);
@@ -1340,7 +1341,7 @@ export function chooseUnifiedDockPurchase(params: {
 
     for (let i = 0; i < availableOutfits.length; i++) {
         const entry = availableOutfits[i]!;
-        const price = Math.max(1_000, entry.outfit.price || 25_000);
+        const price = Math.max(1, entry.outfit.price || 25_000);
         const maxAllowed = Math.max(1, entry.outfit.max || 1);
         if (entry.ownedCount >= maxAllowed || ctx.credits < price) continue;
         SCRATCH_U_SHOP_FEAT.fill(0);

@@ -560,8 +560,13 @@ export function estimateShipDataDps(
         const outfit = gameData.data.Outfit.getCached?.(outfitId);
         if (!outfit?.weapons) continue;
         for (const [wId, wCount] of Object.entries(outfit.weapons)) {
+            if (wCount <= 0) continue;
             const w = gameData.data.Weapon.getCached?.(wId);
-            if (!w || w.type === 'BayWeaponData') continue;
+            if (!w) continue;
+            if (w.type === 'BayWeaponData') {
+                dps += 65 * wCount * oCount;
+                continue;
+            }
             const dmg = (w.damage?.shield ?? 0) + (w.damage?.armor ?? 0);
             const reloadSec = Math.max(0.08, (w.reload || 500) / 1_000);
             dps += (dmg / reloadSec) * wCount * oCount;
@@ -613,12 +618,13 @@ export function fillHullUpgradeFeatures(
     out[1] = 1; // isHullUpgrade
     out[2] = clamp(ctx.nextHullCost / Math.max(1, ctx.credits), 0, 1);
     out[3] = 1;
-    out[4] = clamp((nextHp - ctx.curMaxHp) / Math.max(50, ctx.curMaxHp), 0, 2) * 0.5;
-    out[5] = clamp((nextDps - ctx.curDps) / Math.max(10, ctx.curDps), 0, 2) * 0.5;
+    // Signed HP/DPS/Cargo deltas so dropping from an armed warship into an unarmed freighter emits negative deltaDps!
+    out[4] = clamp((nextHp - ctx.curMaxHp) / Math.max(50, ctx.curMaxHp), -2, 2) * 0.5;
+    out[5] = clamp((nextDps - ctx.curDps) / Math.max(10, ctx.curDps), -2, 2) * 0.5;
     out[6] = clamp((nextSpeed - ctx.curSpeed) / Math.max(100, ctx.curSpeed), -0.5, 1);
     out[7] = clamp((nextTurn - ctx.curTurnRate) / Math.max(1, ctx.curTurnRate), -0.5, 1);
     out[8] = clamp(nextRegen / Math.max(5, ctx.curMaxHp * 0.05), 0, 1);
-    out[11] = clamp((nextCargo - ctx.curCargoCap) / Math.max(10, ctx.curCargoCap), 0, 1);
+    out[11] = clamp((nextCargo - ctx.curCargoCap) / Math.max(10, ctx.curCargoCap), -1, 1);
     out[12] = clamp(ctx.tier / 7, 0, 1);
     out[14] = clamp(ctx.matchTimeRemainingNorm ?? 0.5, 0, 1);
     out[15] = clamp(ctx.creditsPerMinNorm ?? 0.3, 0, 1);
@@ -637,7 +643,7 @@ export function fillOutfitPurchaseFeatures(
     out: Float32Array = SCRATCH_SHOP_FEAT,
 ): Float32Array {
     out.fill(0);
-    const price = Math.max(1_000, outfit.price || 25_000);
+    const price = Math.max(1, outfit.price || 25_000);
     const phys = outfit.physics ?? {};
     const deltaHp = (phys.shield ?? 0) + (phys.armor ?? 0);
     const deltaDps = estimateOutfitDpsDelta(outfit, gameData);
@@ -660,14 +666,14 @@ export function fillOutfitPurchaseFeatures(
     out[3] = Number.isFinite(ctx.nextHullCost) && ctx.nextHullCost > 0
         ? clamp(price / ctx.nextHullCost, 0, 2) * 0.5
         : 0.25;
-    out[4] = clamp(deltaHp / Math.max(50, ctx.curMaxHp), 0, 2) * 0.5;
-    out[5] = clamp(deltaDps / Math.max(10, ctx.curDps), 0, 2) * 0.5;
-    out[6] = clamp(deltaSpeed / Math.max(100, ctx.curSpeed), 0, 1);
-    out[7] = clamp(deltaTurn / Math.max(1, ctx.curTurnRate), 0, 1);
+    out[4] = clamp(deltaHp / Math.max(50, ctx.curMaxHp), -2, 2) * 0.5;
+    out[5] = clamp(deltaDps / Math.max(10, ctx.curDps), -2, 2) * 0.5;
+    out[6] = clamp(deltaSpeed / Math.max(100, ctx.curSpeed), -0.5, 1);
+    out[7] = clamp(deltaTurn / Math.max(1, ctx.curTurnRate), -0.5, 1);
     out[8] = clamp(deltaRegen / Math.max(5, ctx.curMaxHp * 0.05), 0, 1);
     out[9] = isTractor ? 1 : 0;
     out[10] = isMining ? 1 : 0;
-    out[11] = clamp(deltaCargo / Math.max(10, ctx.curCargoCap), 0, 1);
+    out[11] = clamp(deltaCargo / Math.max(10, ctx.curCargoCap), -1, 1);
     out[12] = clamp(ctx.tier / 7, 0, 1);
     out[13] = clamp(ownedCount / maxAllowed, 0, 1);
     out[14] = clamp(ctx.matchTimeRemainingNorm ?? 0.5, 0, 1);
@@ -675,11 +681,14 @@ export function fillOutfitPurchaseFeatures(
     if (out.length >= SHOPPER_FEAT_DIM) {
         const addsFreeMass = (phys.freeMass ?? 0) < 0;
         const isReactorOrRepair = (phys.energyRecharge ?? 0) > 0 || Boolean(outfit.repairSystem);
+        const isTuningOrIon = outfit.id === 'nova:262' || outfit.id === 'nova:198'
+            || outfit.id === 'nova:199' || outfit.id === 'nova:200';
         const isUtility = Boolean(
             outfit.id.includes('scanner')
             || outfit.id.includes('radar')
             || addsFreeMass
-            || isReactorOrRepair,
+            || isReactorOrRepair
+            || isTuningOrIon,
         );
         out[16] = isUtility ? 1 : 0;
         out[17] = clamp((ctx.credits - price) / Math.max(10_000, ctx.credits), 0, 1);
