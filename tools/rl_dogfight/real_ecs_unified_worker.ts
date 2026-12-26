@@ -994,7 +994,7 @@ async function runPpoRollout(
         actSeed?: number;
         durationSec?: number;
         unifiedCount?: number;
-        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval';
+        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval' | 'h2h_8v8';
         leaguePoolPaths?: string[];
         leagueSlotPaths?: string[];
         startPhase?: 'early' | 'midgame' | 'skirmish' | 'endgame';
@@ -1069,13 +1069,13 @@ async function runPpoRollout(
         }
         let groupPresets: MidgameWarshipPreset[];
         if (req.startPhase === 'endgame') {
-            // Balanced Endgame 1.5M-15M Capital Progression + Full-Arsenal Outfitting!
+            // Interleaved [saving, cap, saving, cap] so both interleaved (k/4) and contiguous (k%4) modes get exact 50/50 split!
             const savingBand = ENDGAME_CAPITAL_PRESETS.slice(0, 9);
             const capBand = ENDGAME_CAPITAL_PRESETS.slice(9);
             groupPresets = [
                 savingBand[Math.floor(rng() * savingBand.length)]!,
-                savingBand[Math.floor(rng() * savingBand.length)]!,
                 capBand[Math.floor(rng() * capBand.length)]!,
+                savingBand[Math.floor(rng() * savingBand.length)]!,
                 capBand[Math.floor(rng() * capBand.length)]!,
             ];
         } else if (req.startPhase === 'skirmish') {
@@ -1087,19 +1087,25 @@ async function runPpoRollout(
                 SKIRMISH_WARSHIP_PRESETS[Math.floor(rng() * SKIRMISH_WARSHIP_PRESETS.length)]!,
             ];
         } else {
+            // Interleaved [low, high, mid, mid] so both interleaved (k/4) and contiguous (k%4) modes get balanced Tier 1-7 warships!
             const tiersLow = MIDGAME_WARSHIP_PRESETS.slice(0, 9);
             const tiersMid = MIDGAME_WARSHIP_PRESETS.slice(9, 18);
             const tiersHigh = MIDGAME_WARSHIP_PRESETS.slice(18);
             groupPresets = [
                 tiersLow[Math.floor(rng() * tiersLow.length)]!,
-                tiersMid[Math.floor(rng() * tiersMid.length)]!,
-                tiersMid[Math.floor(rng() * tiersMid.length)]!,
                 tiersHigh[Math.floor(rng() * tiersHigh.length)]!,
+                tiersMid[Math.floor(rng() * tiersMid.length)]!,
+                tiersMid[Math.floor(rng() * tiersMid.length)]!,
             ];
         }
+        const isInterleavedOpp = oppMode === 'four_way' || oppMode === 'vs_v3' || oppMode === 'v3_v6_gauntlet'
+            || oppMode === 'v7_gauntlet' || oppMode === 'v8_gauntlet' || oppMode === 'pure_rl_eval' || oppMode === 'h2h_8v8';
         for (let k = 0; k < order.length; k++) {
             const rb = roster[order[k]!]!;
-            const preset = groupPresets[Math.floor(k / 4) % groupPresets.length]!;
+            const presetIdx = isInterleavedOpp
+                ? (Math.floor(k / (oppMode === 'h2h_8v8' ? 2 : 4)) % groupPresets.length)
+                : (k % groupPresets.length);
+            const preset = groupPresets[presetIdx]!;
             rb.shipId = preset.shipId;
             rb.tier = preset.tier;
             rb.gatheredCredits = preset.credits;
@@ -1162,6 +1168,21 @@ async function runPpoRollout(
             } else {
                 setBotIdAiBackendOverride(botId, 'heuristic');
                 heurSet.add(botId);
+            }
+        }
+    } else if (oppMode === 'h2h_8v8') {
+        // 100% Symmetric 8v8 Direct Head-to-Head Cage Match: even slots = candidate (unifiedSet), odd slots = opponent (steSet)!
+        const oppPath = req.leagueSlotPaths?.[0] ?? req.leaguePoolPaths?.[0];
+        const oppW = oppPath ? loadCachedUnifiedWeights(oppPath) : undefined;
+        for (let k = 0; k < order.length; k++) {
+            const botId = roster[order[k]!]!.botId;
+            if (k % 2 === 0) {
+                setBotIdUnifiedBrainOverride(botId, unifiedW);
+                unifiedSet.add(botId);
+                trajs.set(botId, makeBotTraj());
+            } else {
+                setBotIdUnifiedBrainOverride(botId, oppW ?? unifiedW);
+                steSet.add(botId);
             }
         }
     } else if (oppMode === 'pure_rl_league') {
@@ -1983,7 +2004,7 @@ async function main(): Promise<void> {
                         seed?: number;
                         durationSec?: number;
                         unifiedCount?: number;
-                        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval';
+                        oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval' | 'h2h_8v8';
                         leaguePoolPaths?: string[];
                         leagueSlotPaths?: string[];
                         startPhase?: 'early' | 'midgame' | 'skirmish' | 'endgame';

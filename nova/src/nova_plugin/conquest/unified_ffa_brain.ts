@@ -1745,6 +1745,12 @@ const VELLOS_HUB_LICENSES: Readonly<Record<number, readonly string[]>> = {
     173: ['conquest:vellos_javelin_license', 'conquest:vellos_arrow_license', 'conquest:vellos_dart_license'],
 };
 
+const VELLOS_HUB_LICENSE_PRICE: Readonly<Record<number, number>> = {
+    175: 7_500_000,
+    174: 3_600_000,
+    173: 950_000,
+};
+
 export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     obs: Float32Array;
     bestMarketPlanet: ConquestSystemPlanet | undefined;
@@ -2507,7 +2513,7 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
                         bestRefillUx = egoDx * invD;
                         bestRefillUy = egoDy * invD;
                     }
-                    // pl[13]: true affordable ARMED ship upgrade at THIS hub (Venus never fakes for a Destroyer!)
+                    // pl[13]: true affordable ARMED ship upgrade at THIS hub (includes Earth Vell-os license unlocks!)
                     let bestTierJump = 0;
                     if (hub && hub.hasShipyard) {
                         const owned = p.botState.ownedOutfits ?? {};
@@ -2515,10 +2521,13 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
                             const sid = `nova:${num}`;
                             if (p.selfShipData && sameResourceId(sid, p.selfShipData.id)) continue;
                             const vReqs = VELLOS_HUB_LICENSES[num];
-                            if (vReqs && (!hub.allowsVellos || !vReqs.some(lic => (owned[lic] ?? 0) > 0))) continue;
+                            if (vReqs && !hub.allowsVellos) continue;
+                            const hasVellosLic = Boolean(vReqs && vReqs.some(lic => (owned[lic] ?? 0) > 0));
                             const sd = p.gameData.data.Ship.getCached?.(sid);
                             if (!sd) continue;
-                            const netC = Math.max(0, Math.floor(sd.cost) - selfTradeIn);
+                            const netC = vReqs
+                                ? (hasVellosLic ? 0 : (VELLOS_HUB_LICENSE_PRICE[num] ?? Infinity))
+                                : Math.max(0, Math.floor(sd.cost) - selfTradeIn);
                             if (p.botState.gatheredCredits < netC) continue;
                             const sTier = estimateHullCombatTier(sd.id, 0);
                             if (vReqs ? sTier <= selfCurTier : (sd.cost <= selfShipCost || sTier < selfCurTier)) continue;

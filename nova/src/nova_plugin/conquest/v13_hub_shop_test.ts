@@ -631,5 +631,53 @@ describe('v13 Hub-Aware Routing, Live Ammo Persistence, Cambrian Fix & Bot Outfi
         expect(shopRes.hullUpgraded).toBeTrue();
         expect(botState.shipId).toBe('nova:175');      // Manifested Vell-os Javelin in the SAME dock!
         expect(botState.ownedOutfits?.['conquest:vellos_javelin_license']).toBe(1);
+
+        // Verify Earth emits pl[13] > 0.5 for a rich Tier-5 ship even BEFORE owning the Javelin license!
+        const botEnt2 = new Entity('bot-vellos-obs');
+        const richState = makeBotState({
+            botId: 'bot-vellos-obs',
+            tier: 5,
+            shipId: 'nova:149',
+            gatheredCredits: 8_000_000,
+        });
+        const packedV = packUnifiedFfaObservation({
+            botEntity: botEnt2,
+            botUuid: 'bot-vellos-obs',
+            botState: richState,
+            brain: makeBrain(),
+            movement: {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            },
+            physics: makeShipPhysics(starbridge),
+            weapons: new Map(),
+            outfits: new Map(),
+            selfProfile: prof,
+            selfShieldRatio: 1,
+            selfArmorRatio: 1,
+            cargoCap: 20,
+            carriedTons: 0,
+            estimatedCargoCredits: 0,
+            nextHullCost: 7_500_000,
+            minOutfitCost: 25_000,
+            nowMs: 1_000,
+            ffaRankNorm: 0.5,
+            hostileShips: [],
+            projectiles: [],
+            asteroids: [],
+            ores: [],
+            systemPlanets: [earthPlanet],
+            obsDim: UNIFIED_V13_OBS_DIM,
+            selfShipData: starbridge,
+            entities: new Map([['bot-vellos-obs', botEnt2]]),
+            gameData: gd,
+            out: new Float32Array(UNIFIED_V13_OBS_DIM),
+        });
+        const earthPlOff = UNIFIED_V13_PLANET_CNT_OFF + 1;
+        expect(packedV.obs[earthPlOff + 13]).toBeGreaterThan(0.5);
     });
 });
