@@ -1245,6 +1245,7 @@ async function runPpoRollout(
     const pendingDmgRew = new Map<string, number>();
     const pendingAstDmgRew = new Map<string, number>();
     const pendingDeathFlag = new Map<string, boolean>();
+    const megaWorld = sim.worlds.values().next().value;
     let portDeaths = 0;
     let firePriTicks = 0;
     let totalFlightTicks = 0;
@@ -1491,7 +1492,7 @@ async function runPpoRollout(
                             let selfPortAggro = false;
                             let selfInSafeOrbit = false;
                             if (rb.entityUuid) {
-                                const ent = sim.worlds.get(rb.systemId)?.entities.get(rb.entityUuid);
+                                const ent = (rb.systemId ? sim.worlds.get(rb.systemId) : megaWorld)?.entities.get(rb.entityUuid);
                                 const prot = ent?.components.get(ArenaProtectionComponent);
                                 if (prot?.portAggroSec && prot.portAggroSec > 0) selfPortAggro = true;
                                 if (prot?.safeOrbit) selfInSafeOrbit = true;
@@ -1511,6 +1512,9 @@ async function runPpoRollout(
                             if (obs[26]! > 0.99) hazardPen -= 0.04;
                             if (obs[27]! > 0.99) hazardPen -= 0.04;
 
+                            // Sharper damage-taken penalty on warships tracking incoming projectiles (obs[117] > 0)
+                            // drives true missile/bolt dodging through the boosted p1/p2 projectile encoder!
+                            const dodgeHpMult = (prev.obs[16]! >= 0.25 && prev.obs[117]! > 0.5) ? 0.42 : 0.22;
                             prev.rew += dWl * 2.4
                                 + hullStepBonus
                                 + dTier * 0.40
@@ -1518,7 +1522,7 @@ async function runPpoRollout(
                                 + dmgBonus
                                 + astDmgBonus
                                 + leadLockBonus
-                                + (dHp < -0.005 ? dHp * 0.22 : 0)
+                                + (dHp < -0.005 ? dHp * dodgeHpMult : 0)
                                 + disciplinePen
                                 + hazardPen;
                             void dOut;

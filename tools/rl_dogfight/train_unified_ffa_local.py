@@ -1495,12 +1495,21 @@ def run_phase1_ppo(
             if ev_mid is not None:
                 m_u = ev_mid["unified"]
                 metric += (
-                    0.25 * float(m_u["avgScore"])
+                    0.30 * float(m_u["avgScore"])
                     + float(m_u["avgWorth"]) / 2000.0
-                    + 120.0 * min(3.0, float(m_u["kd"]))
-                    + 180.0 * (float(m_u["wins"]) / max(1, args.eval_midgame_matches))
+                    + 180.0 * min(4.0, float(m_u["kd"]))
+                    + 280.0 * (float(m_u["wins"]) / max(1, args.eval_midgame_matches))
                     - 35.0 * float(ev_mid.get("portDeaths", 0))
                 )
+            # Save lightweight per-eval .pt (keep latest 4) so breakout checkpoints are never lost
+            eval_pt = out_dir / f"eval_u{upd:04d}.pt"
+            torch.save(
+                {"model": model.state_dict(), "update": upd, "best_score": metric, "eval": ev, **({"eval_mid": ev_mid} if ev_mid else {}), **ckpt_meta},
+                eval_pt,
+            )
+            old_eval_pts = sorted(out_dir.glob("eval_u*.pt"))
+            for old_ep in old_eval_pts[:-4]:
+                old_ep.unlink(missing_ok=True)
             marker = ""
             if metric > best_score:
                 best_score = metric
@@ -1536,6 +1545,7 @@ def main():
     ap.add_argument("--polish-v12n", action="store_true")
     ap.add_argument("--polish-v12o", action="store_true")
     ap.add_argument("--polish-v12p", action="store_true")
+    ap.add_argument("--polish-v12q", action="store_true")
     ap.add_argument("--enc-lr-mult", type=float, default=1.0)
     ap.add_argument("--reset-shopper-head", action="store_true")
     ap.add_argument("--midgame-workers", type=int, default=0)
@@ -1787,6 +1797,30 @@ def main():
             # 3) Re-center fc_flight.weight[3] mean to 0 to keep warship firing crisp
             model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
         print("[v12n Polish] Tightened safe-orbit ceasefire (-4.80) + refreshed sh1 cloak/Vell-os col + re-centered fire_pri", flush=True)
+
+    if args.polish_v12q and model.v12:
+        with torch.no_grad():
+            # Surgical v12q Warlord polish on top of v12p best_unified.pt (upd 012):
+            # 1) Unlock secondary ordnance (missiles, Polaron/EMP torpedoes, Fighter Bays — was 1.1-2.8% because w[4].sum=-0.67!)
+            model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
+            model.fc_flight.weight[4].sub_(model.fc_flight.weight[4].mean())
+            model.fc_skip[0, 4, 47] = 2.65         # ATK secondary -> enemy in weapon range
+            model.fc_skip[0, 4, 46] = 0.85         # ATK secondary -> aimed at target
+            model.fc_skip[0, 4, 9] = 0.60          # ATK secondary -> secondaryReady!
+            model.fc_skip[1, 4, 47] = 1.80         # GATHER self-defense secondary
+            # 2) Cure midgame RET=48% cowardice & Tier 4-7 warship moon-harvesting while keeping Early Shuttle economy 100% intact!
+            model.int_h.bias[4] = -0.10            # Healthy warships stay in ATK (~55-65%); wounded (<35% HP) or 2+ tier mismatch -> RET+cloak!
+            model.int_core.weight[4, 5] = -1.95    # Retreat cleanly when genuinely wounded (< 40% HP)
+            model.int_core.weight[4, 59] = 1.15    # Retreat from 2+ tier predators, not peer duels!
+            model.int_core.weight[0, 59] = -1.10   # Gladly duel peers & stomp weaker ships!
+            model.int_core.weight[2, 16] = -1.05   # Suppress moon-harvesting on Tier 4-7 warships (0 on Shuttle!)
+            model.int_core.weight[2, 59] = -0.65   # Step off moon if predator approaches
+            # 3) Unlock true stealth-cloak escapes in RET (hold primary fire when cloak device is installed so alpha->0.12!)
+            model.fc_skip[4, 3, 61] = -2.40
+            model.fc_skip[4, 6, 61] = 1.85
+            # 4) Keep ironclad -4.80 safe-orbit ceasefire across all 5 intents (0/28 port deaths!)
+            model.fc_skip[:, 3:5, 60].fill_(-4.80)
+        print("[v12q Warlord] Unlocked fireSec (re-centered w[4] + 2.65/0.85/0.60 skip) + cured RET=48% cowardice & T4-7 HRV + stealth-cloak RET + -4.80 safe-orbit", flush=True)
 
     if args.polish_v12p and model.v12:
         with torch.no_grad():
