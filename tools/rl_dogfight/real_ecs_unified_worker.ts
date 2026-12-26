@@ -936,15 +936,23 @@ const MIDGAME_WARSHIP_PRESETS: readonly MidgameWarshipPreset[] = [
     { shipId: 'nova:149', tier: 4, credits: 300_000, outfits: { 'nova:188': 1 } },                         // Pirate Valkyrie
     { shipId: 'nova:152', tier: 4, credits: 280_000, outfits: { 'nova:188': 1 } },                         // Auroran Abomination
     { shipId: 'nova:142', tier: 4, credits: 310_000, outfits: { 'nova:188': 1 } },                         // Fed Patrol Boat
-    // Tier 5-6 Heavy Warships, Cruisers & Cloaked Ships
+    // Tier 5-7 Heavy Warships, Cruisers, Cloaked Ships & Capital Carriers
     { shipId: 'nova:133', tier: 5, credits: 420_000, outfits: { 'nova:188': 1, 'nova:211': 1 } },          // Starbridge + Fed Cloak
     { shipId: 'nova:178', tier: 5, credits: 420_000, outfits: { 'nova:188': 1 } },                         // Rebel Starbridge
+    { shipId: 'nova:148', tier: 5, credits: 440_000, outfits: { 'nova:188': 1 } },                         // Pirate Starbridge
+    { shipId: 'nova:140', tier: 5, credits: 460_000, outfits: { 'nova:188': 1 } },                         // IDA Frigate
     { shipId: 'nova:165', tier: 5, credits: 460_000, outfits: { 'nova:188': 1 } },                         // Mod Starbridge
     { shipId: 'nova:163', tier: 5, credits: 520_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },          // Polaris Striker + Cloak Organ
     { shipId: 'nova:159', tier: 5, credits: 560_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },          // Polaris Dragon + Cloak Organ
     { shipId: 'nova:141', tier: 6, credits: 700_000, outfits: { 'nova:188': 1 } },                         // Fed Destroyer
+    { shipId: 'nova:181', tier: 6, credits: 700_000, outfits: { 'nova:188': 1 } },                         // Rebel Destroyer
     { shipId: 'nova:154', tier: 6, credits: 700_000, outfits: { 'nova:188': 1 } },                         // Aurora Cruiser
     { shipId: 'nova:158', tier: 6, credits: 700_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },          // Polaris Arachnid + Cloak Organ
+    { shipId: 'nova:160', tier: 6, credits: 850_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },          // Polaris Cambrian + Cloak Organ
+    { shipId: 'nova:162', tier: 7, credits: 1_100_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },        // Polaris Scarab + Cloak Organ
+    { shipId: 'nova:143', tier: 7, credits: 1_200_000, outfits: { 'nova:188': 1 } },                       // Fed Carrier (Fighter Bays + Turrets)
+    { shipId: 'nova:153', tier: 7, credits: 1_200_000, outfits: { 'nova:188': 1 } },                       // Aurora Carrier (Fighter Bays + Railguns)
+    { shipId: 'nova:147', tier: 7, credits: 1_200_000, outfits: { 'nova:188': 1 } },                       // Pirate Carrier (Fighter Bays + Heavy Turrets)
 ];
 
 async function runPpoRollout(
@@ -1279,8 +1287,8 @@ async function runPpoRollout(
                         if (tr.flight.length > 0) {
                             const last = tr.flight[tr.flight.length - 1]!;
                             // Dying drops worth -> 0! baseDeathPen=1.35 > kill+dmg prevents Tier-0 kamikaze trading,
-                            // while portDeath +0.65 punishes port-defense deaths without collapsing global firing!
-                            last.rew -= tr.lastWorthLog * 1.2 + 1.35 + (killedByPort ? 0.65 : 0);
+                            // while portDeath +1.10 enforces ironclad pD=0 discipline without suppressing open-space combat!
+                            last.rew -= tr.lastWorthLog * 1.2 + 1.35 + (killedByPort ? 1.10 : 0);
                             last.done = 1;
                         }
                         tr.lastWorthLog = 0;
@@ -1493,7 +1501,7 @@ async function runPpoRollout(
                             }
                             if (selfPortAggro) {
                                 // Active Earth/Port defense battery retaliation!
-                                disciplinePen -= 0.04;
+                                disciplinePen -= 0.06;
                             }
 
                             // Corona / perimeter hazard penalty directly from exact obs[26], obs[27]
@@ -1653,9 +1661,10 @@ async function runPpoRollout(
                         flat.set(src.length === shopDim ? src : src.subarray(0, shopDim), c * shopDim);
                     }
                     // Exact per-decision immediate shop reward/depreciation (aligned with fwd_ret_shop[f_idx+1]):
-                    // Hull upgrades earn immediate step credit; Escape Pod & Vell-os licenses earn modest unlocks;
-                    // generic outfits pay their real EV Nova resale depreciation (-0.25 * price/credits) upfront
-                    // so they must genuinely pay back in post-undock space play to beat Saving for bigger hulls!
+                    // Hull upgrades earn immediate step credit (+ extra graduation bonus for T4-T7 warships/capitals);
+                    // Escape Pod, Cloaking Devices, and Vell-os licenses earn strategic unlock credit;
+                    // generic non-permanent outfits pay a flat -0.08 floor + 35% resale depreciation so bots
+                    // stop spamming cheap junk outfits and save cleanly for 500k-2.5M warships & capitals!
                     let shopImmRew = 0;
                     if (act > 0 && chosen[1]! > 0.5) {
                         const curTierEst = (chosen[12] ?? 0) * 7;
@@ -1667,18 +1676,21 @@ async function runPpoRollout(
                             + Math.max(0, chosen[6] ?? 0) * 0.5;
                         // Strictly guard against downgrade/lateral ping-pong: reward only tier jumps or paid stat step-ups!
                         if (tierJump > 0.25) {
-                            shopImmRew = 0.80 + 0.55 * tierJump + 0.55 * statGain;
+                            const capitalBoost = newTierEst >= 4 ? 0.45 : 0;
+                            shopImmRew = 0.85 + 0.65 * tierJump + 0.55 * statGain + capitalBoost;
                         } else if (tierJump >= -0.25 && (chosen[2] ?? 0) > 0.02 && statGain > 0.25) {
                             shopImmRew = 0.35 + 0.45 * statGain;
                         }
                     } else if (act > 0 && chosen[0]! < 0.5) {
                         if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[18] ?? 0) > 0.5 && (chosen[12] ?? 0) >= 0.12) {
-                            shopImmRew = 0.35;
+                            shopImmRew = 0.35; // Escape Pod
+                        } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) > 0.5) {
+                            shopImmRew = 0.35; // Cloaking Device / Cloak Organ
                         } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) < -0.5) {
-                            shopImmRew = 0.55;
+                            shopImmRew = 0.60; // Vell-os Attunement License
                         } else {
-                            // Real resale depreciation cost proportional to cash share spent
-                            shopImmRew = -0.25 * clamp(chosen[2] ?? 0, 0, 1);
+                            // Flat floor + real resale depreciation prevents cheap junk-outfit spam (O:245 S:4!)
+                            shopImmRew = -0.08 - 0.35 * clamp(chosen[2] ?? 0, 0, 1);
                         }
                     }
                     tr.shop.push({

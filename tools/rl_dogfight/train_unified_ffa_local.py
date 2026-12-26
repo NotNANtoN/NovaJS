@@ -1477,10 +1477,16 @@ def run_phase1_ppo(
                 )
             u_sc = ev["unified"]["avgScore"]
             u_w = ev["unified"]["avgWorth"]
-            metric = u_sc + u_w / 200.0 - 25.0 * float(ev.get("portDeaths", 0))
+            metric = u_sc + u_w / 200.0 - 30.0 * float(ev.get("portDeaths", 0))
             if ev_mid is not None:
                 m_u = ev_mid["unified"]
-                metric += 80.0 * min(3.0, float(m_u["kd"])) + 120.0 * (float(m_u["wins"]) / max(1, args.eval_midgame_matches)) - 25.0 * float(ev_mid.get("portDeaths", 0))
+                metric += (
+                    0.25 * float(m_u["avgScore"])
+                    + float(m_u["avgWorth"]) / 2000.0
+                    + 120.0 * min(3.0, float(m_u["kd"]))
+                    + 180.0 * (float(m_u["wins"]) / max(1, args.eval_midgame_matches))
+                    - 35.0 * float(ev_mid.get("portDeaths", 0))
+                )
             marker = ""
             if metric > best_score:
                 best_score = metric
@@ -1513,6 +1519,7 @@ def main():
     ap.add_argument("--init-apex-predator", action="store_true")
     ap.add_argument("--reset-fire-rows", action="store_true")
     ap.add_argument("--init-haul-master", action="store_true")
+    ap.add_argument("--polish-v12n", action="store_true")
     ap.add_argument("--reset-shopper-head", action="store_true")
     ap.add_argument("--midgame-workers", type=int, default=0)
     ap.add_argument("--midgame-sec", type=int, default=240)
@@ -1752,6 +1759,17 @@ def main():
                 if 1e-6 < cn < 0.55:
                     model.core_enc.weight[:, col].mul_(0.75 / cn)
         print("[v12 HaulMaster] Un-paralyzed thr/brk/lnd (-3.54/+4.01 attractor cleared!) + crisp HRV->HAU->RET + re-centered fire_pri + boosted core_enc[45,61..67]", flush=True)
+
+    if args.polish_v12n and model.v12:
+        with torch.no_grad():
+            # Surgical v12n polish on top of v12m upd 036 champion (keeps all flight/combat/haul/shopper gains intact!):
+            # 1) Ironclad -4.80 safe-orbit ceasefire across all 5 intents for pD=0 in midgame warships
+            model.fc_skip[:, 3:5, 60].fill_(-4.80)
+            # 2) Clear negative cloak/Vell-os column in sh1 so upgraded shopImmRew unlocks Cloaking Devices & Vell-os ships cleanly
+            model.sh1.weight[:, model.gru_h + 19].normal_(0.0, 0.03)
+            # 3) Re-center fc_flight.weight[3] mean to 0 to keep warship firing crisp
+            model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
+        print("[v12n Polish] Tightened safe-orbit ceasefire (-4.80) + refreshed sh1 cloak/Vell-os col + re-centered fire_pri", flush=True)
 
     if args.init_apex_predator and model.v12:
         with torch.no_grad():
