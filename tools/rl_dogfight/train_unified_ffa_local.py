@@ -1253,6 +1253,14 @@ def run_phase1_ppo(
         for p in m_ema.parameters():
             p.requires_grad_(False)
 
+    # Optional frozen Champion Anchor model for exact analytical KL anti-drift tether (--anchor-kl)
+    anchor_model: UnifiedFfaPureBitNet | None = None
+    if args.anchor_kl > 0.0:
+        anchor_model = copy.deepcopy(model)
+        anchor_model.eval()
+        for p in anchor_model.parameters():
+            p.requires_grad_(False)
+
     def eval_ema_space_dual(z_b: torch.Tensor, h_b: torch.Tensor, ph_b: torch.Tensor | None):
         parts = [z_b, h_b]
         if model.use_phase_critic:
@@ -1593,8 +1601,11 @@ def run_phase1_ppo(
 
         # Compute EXACT initial PyTorch logits & log-probs on `sel_seqs` (ratio == 1.0000 on minibatch 0!)
         inv_bt = 1.0 / max(0.2, bern_temp)
+        anc_lg_sel: torch.Tensor | None = None
+        anc_ilg_sel: torch.Tensor | None = None
         with torch.no_grad():
             old_lp_chunks, old_lg_chunks, old_ilg_chunks = [], [], []
+            anc_lg_chunks, anc_ilg_chunks = [], []
             for s0 in range(0, max_seqs, 256):
                 ii = sel_seqs[s0 : min(max_seqs, s0 + 256)]
                 lg0, ilg0, _, _ = model.forward_flight_seq(obs_seq[ii], new_seq[ii], h0_seq[ii], int_seq_full[ii], burn_in=K_burn)
@@ -1606,9 +1617,16 @@ def run_phase1_ppo(
                 old_lp_chunks.append(lp_f0 + lp_i0)
                 old_lg_chunks.append(lg0)
                 old_ilg_chunks.append(ilg0)
+                if anchor_model is not None:
+                    alg0, ailg0, _, _ = anchor_model.forward_flight_seq(obs_seq[ii], new_seq[ii], h0_seq[ii], int_seq_full[ii], burn_in=K_burn)
+                    anc_lg_chunks.append(alg0)
+                    anc_ilg_chunks.append(ailg0)
             old_lp_sel = torch.cat(old_lp_chunks, dim=0)
             old_lg_sel = torch.cat(old_lg_chunks, dim=0)
             old_ilg_sel = torch.cat(old_ilg_chunks, dim=0)
+            if anchor_model is not None:
+                anc_lg_sel = torch.cat(anc_lg_chunks, dim=0)
+                anc_ilg_sel = torch.cat(anc_ilg_chunks, dim=0)
 
         # Save a lightweight snapshot into PPG ring buffer (keep last 2 rollouts) if --ppg-aux-every > 0
         if args.ppg_aux_every > 0 and model.v_aux is not None:
@@ -1785,6 +1803,9 @@ def run_phase1_ppo(
                 extra_loss = logit_reg
                 if args.flip_then_project and ekl_t is not None:
                     extra_loss = extra_loss + 0.05 * ekl_t
+                if anc_lg_sel is not None and anc_ilg_sel is not None and args.anchor_kl > 0.0:
+                    anc_kl_t, _ = exact_flight_kl(anc_lg_sel[pos], anc_ilg_sel[pos], logits_s, ilg_s, int_res_seq[idx], turn_std, inv_bt)
+                    extra_loss = extra_loss + args.anchor_kl * anc_kl_t
                 if args.bl_sign:
                     obs_eval = obs_seq[idx, K_burn:].reshape(B_s * T, O)
                     extra_loss = extra_loss + encoder_equilibrium_loss(
@@ -1795,6 +1816,11 @@ def run_phase1_ppo(
 
                 total_loss = pi_loss + 0.5 * vf_loss - ent_coef * ent + extra_loss
                 total_loss.backward()
+                if model.v13 and args.v13_col_boost > 1.0:
+                    if model.core_enc.weight.grad is not None:
+                        model.core_enc.weight.grad[:, 68:76].mul_(args.v13_col_boost)
+                    if model.pl1.weight.grad is not None:
+                        model.pl1.weight.grad[:, 12:16].mul_(args.v13_col_boost)
                 torch.nn.utils.clip_grad_norm_(actor_float_params, 1.0)
                 torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
                 opt_actor.step()
@@ -1894,6 +1920,8 @@ def run_phase1_ppo(
                         l_sh = -torch.min(r_sh * sh_adv_c, r_sh.clamp(0.8, 1.2) * sh_adv_c).mean() - 0.008 * ent_sh + sh_reg
                         sh_kl = float(((r_sh - 1.0) - log_r_sh).mean().item())
                     l_sh.backward()
+                    if model.v13 and args.v13_col_boost > 1.0 and model.sh1.weight.grad is not None:
+                        model.sh1.weight.grad[:, -8:].mul_(args.v13_col_boost)
                     torch.nn.utils.clip_grad_norm_(shop_params, 1.0)
                     opt_shop.step()
                     sh_loss_sum += float(l_sh.item())
@@ -2099,6 +2127,8 @@ def run_phase1_ppo(
                     {"model": model.state_dict(), "update": upd, "best_score": best_score, "eval": ev, **({"eval_mid": ev_mid} if ev_mid else {}), **({"eval_endg": ev_endg} if ev_endg else {}), **ckpt_meta},
                     out_dir / "best_unified.pt",
                 )
+                if anchor_model is not None:
+                    anchor_model.load_state_dict(model.state_dict())
                 marker = f"  *** NEW BEST ({sz:,} B) ***"
             print(f"  [EVAL upd {upd:03d}] {format_eval_summary(ev)}{marker}", flush=True)
             if ev_mid is not None:
@@ -2199,6 +2229,8 @@ def main():
     ap.add_argument("--league-save-every", type=int, default=10)
     ap.add_argument("--league-max-pool", type=int, default=16)
     ap.add_argument("--min-scale", type=float, default=0.01)
+    ap.add_argument("--anchor-kl", type=float, default=0.0)
+    ap.add_argument("--v13-col-boost", type=float, default=1.0)
     ap.add_argument("--reset-best", action="store_true")
     args = ap.parse_args()
 

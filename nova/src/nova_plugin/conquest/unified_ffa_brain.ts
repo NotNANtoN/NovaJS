@@ -1288,7 +1288,7 @@ function fillExtraOutfitShopFeatures(
                 out,
             );
             out[0] = 0;
-            out[1] = 0.85;
+            out[1] = 1;
             out[18] = 0;
             out[19] = 0;
             out[20] = vellosTargetId === 'nova:175' ? 1 : 0; // Javelin includes Create Dart psychic bay!

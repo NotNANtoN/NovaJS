@@ -581,23 +581,32 @@ describe('v13 Hub-Aware Routing, Live Ammo Persistence, Cambrian Fix & Bot Outfi
         };
         let javelinFeat: Float32Array | undefined;
         let sawDartLic = false;
+        let shopCalls = 0;
         setUnifiedBrainHook({
             onFlightDecision: () => {},
             onDockDecision: () => true,
             onShopDecision: (_botId, _gru, candFeats) => {
-                // Find Javelin license candidate: out[1] === 0.85, out[20] === 1 (Create Dart bay!), out[19] === 0 (no -1 Cloak collision!)
+                shopCalls++;
+                // Call 1: pick Javelin license (out[1] === 1, out[20] === 1, out[21] === 7/8, out[2] > 0)
+                // Call 2: immediately manifest free Vell-os Javelin ship (out[1] === 1, out[2] === 0)!
                 for (let i = 1; i < candFeats.length; i++) {
                     const f = candFeats[i]!;
-                    if (Math.abs((f[1] ?? 0) - 0.85) < 1e-4) {
-                        if ((f[20] ?? 0) > 0.5) javelinFeat = new Float32Array(f);
-                        else sawDartLic = true;
+                    if (Math.abs((f[1] ?? 0) - 1) < 1e-4) {
+                        if (Math.abs((f[21] ?? 0) - 4 / 8) < 1e-3 && (f[2] ?? 0) > 0) sawDartLic = true;
+                        if (shopCalls === 1 && (f[20] ?? 0) > 0.5 && (f[2] ?? 0) > 0) {
+                            javelinFeat = new Float32Array(f);
+                            return i;
+                        }
+                        if (shopCalls === 2 && Math.abs((f[21] ?? 0) - 7 / 8) < 1e-3 && (f[2] ?? 0) < 0.05) {
+                            return i;
+                        }
                     }
                 }
                 return 0;
             },
         });
         const prof = evaluateShipCombatProfile({ shipId: 'nova:149', botTier: 5, shipData: starbridge, gameData: gd });
-        buyBotUpgradesWithUnifiedShopper({
+        const shopRes = buyBotUpgradesWithUnifiedShopper({
             botState,
             tiers: ['nova:128'],
             gameData: gd,
@@ -608,15 +617,19 @@ describe('v13 Hub-Aware Routing, Live Ammo Persistence, Cambrian Fix & Bot Outfi
             cargoCap: 20,
             planet: earthPlanet,
             isMega: true,
-            maxPurchases: 2,
+            maxPurchases: 1, // Even with maxPurchases=1, buying a license allows manifesting the free ship!
             weights: rt,
         });
         expect(sawDartLic).toBeFalse();
         expect(javelinFeat).toBeDefined();
+        expect(javelinFeat![1]).toBe(1);               // Full hull parity!
         expect(javelinFeat![4]).toBeGreaterThan(0.5);  // Huge HP gain previewed!
         expect(javelinFeat![5]).toBeGreaterThan(0.5);  // Huge DPS gain previewed!
         expect(javelinFeat![19]).toBe(0);              // Zero Cloak sign collision!
         expect(javelinFeat![20]).toBe(1);              // Create Dart psychic bay flagged!
         expect(javelinFeat![21]).toBeCloseTo(7 / 8, 3); // Tier 7 capital flagged!
+        expect(shopRes.hullUpgraded).toBeTrue();
+        expect(botState.shipId).toBe('nova:175');      // Manifested Vell-os Javelin in the SAME dock!
+        expect(botState.ownedOutfits?.['conquest:vellos_javelin_license']).toBe(1);
     });
 });

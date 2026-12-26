@@ -842,11 +842,12 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
     let hullUpgraded = false;
     let outfitsBought = 0;
     let sellsThisDock = 0;
+    let maxIter = maxPurchases;
     const boughtThisDock = new Set<string>();
     const soldThisDock = new Set<string>();
     const useMegaHubShop = Boolean(isMega && planet && getMegaHubSpec(planet.id));
 
-    for (let iter = 0; iter < maxPurchases; iter++) {
+    for (let iter = 0; iter < maxIter; iter++) {
         const curShip = resolveBotShipData(
             gameData,
             botState.factionGovt,
@@ -1041,6 +1042,12 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
                 botState.ownedOutfits = nextOwned;
                 boughtThisDock.add(choice.outfit.id);
                 outfitsBought++;
+                // Unlocking a Vell-os attunement license on Earth makes the Dart/Arrow/Javelin
+                // immediately free to manifest on the very next click in this same dock.
+                if (choice.outfit.id.startsWith('conquest:vellos_')) {
+                    hullUpgraded = false;
+                    maxIter = Math.min(maxIter + 1, maxPurchases + 2);
+                }
                 telemetry?.onOutfitPurchased?.(systemId, botId, choice.outfit.id, price);
                 continue;
             }
