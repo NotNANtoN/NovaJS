@@ -1326,6 +1326,10 @@ def run_phase1_ppo(
                 torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
                 opt_actor.step()
                 opt_critic.step()
+                if args.zero_mean_heads:
+                    with torch.no_grad():
+                        model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
+                        model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
 
                 with torch.no_grad():
                     approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
@@ -1546,6 +1550,7 @@ def main():
     ap.add_argument("--polish-v12o", action="store_true")
     ap.add_argument("--polish-v12p", action="store_true")
     ap.add_argument("--polish-v12q", action="store_true")
+    ap.add_argument("--zero-mean-heads", action="store_true")
     ap.add_argument("--enc-lr-mult", type=float, default=1.0)
     ap.add_argument("--reset-shopper-head", action="store_true")
     ap.add_argument("--midgame-workers", type=int, default=0)
@@ -1937,6 +1942,41 @@ def main():
             model.fc_skip[0, 6, 61] = 0.65   # ATTACK cloak -> hasCloakDevice
             model.fc_skip[4, 6, 61] = 1.10   # RETREAT cloak -> hasCloakDevice (tactical stealth escape!)
         print("[v12 CombatWake] Wired ATTACK intent/pri/sec/cloak + GATHER mining laser + ironclad obs[60] (-1.20) guard", flush=True)
+
+    if args.zero_mean_heads:
+        # Exact DC absorption into scalar biases before enforcing row-wise zero-mean on fc_flight.weight & int_h.weight.
+        # Eliminates 150-425x Adam bias-amplification on the positive-mean SiLU residual sum h3 (mu_h3 ≈ +0.29)!
+        with torch.no_grad():
+            g_probe = torch.Generator().manual_seed(0)
+            p_obs = torch.randn(128, model.obs_dim, generator=g_probe) * 0.4
+            p_obs[:, [model.ship_cnt_off, model.proj_cnt_off, model.ast_cnt_off, model.ore_cnt_off, model.planet_cnt_off]] = torch.tensor([2.0, 2.0, 3.0, 2.0, 7.0])
+            p_h = torch.zeros(128, model.gru_h)
+            pz = model.encode_trunk(p_obs)
+            ph1 = centered_rms_norm_silu(model.fc1(pz))
+            ph2 = ph1 + centered_rms_norm_silu(model.fc2(ph1) + model.fc_g(p_h))
+            ph3 = ph2 + centered_rms_norm_silu(model.fc2b(ph2))
+            if model.fc2c is not None:
+                ph3 = ph3 + centered_rms_norm_silu(model.fc2c(ph3))
+            mu_h3 = float(ph3.mean().item())
+            mu_hfl_per_int = [
+                float((ph3 * (0.5 + torch.sigmoid(model.int_gate[it])) + model.int_shift[it]).mean().item())
+                for it in range(UNIFIED_INTENT_DIM)
+            ]
+            mu_hfl = float(sum(mu_hfl_per_int) / UNIFIED_INTENT_DIM)
+            int_dc = model.int_h.weight.sum(dim=1) * mu_h3
+            model.int_h.bias.add_(int_dc)
+            model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
+            fl_wsum = model.fc_flight.weight.sum(dim=1)
+            model.fc_flight.bias.add_(fl_wsum * mu_hfl)
+            model.fc_flight.bias[0] = 0.0  # Eliminate residual left/right turn DC pull!
+            for it in range(UNIFIED_INTENT_DIM):
+                model.int_flight_bias[it].add_(fl_wsum * (mu_hfl_per_int[it] - mu_hfl))
+                model.int_flight_bias[it, 0] = 0.0
+            model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
+        print(
+            f"[ZeroMeanHeads] Absorbed exact DC (mu_h3={mu_h3:.3f}, mu_hfl={mu_hfl:.3f}) into biases & zeroed row means of fc_flight/int_h weights!",
+            flush=True,
+        )
 
     if args.reset_shopper_head:
         with torch.no_grad():
