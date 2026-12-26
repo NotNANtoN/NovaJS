@@ -169,6 +169,27 @@ describe("retail resource layouts", () => {
         }
     });
 
+    it("resolves default EV Nova landing landscapes (PICT 10000 + graphicIndex) for spöbs with CustPicID < 128", async () => {
+        if (skipWithoutRetailData()) return;
+        // New England (nova:138) has CustPicID = -1 and rlëD 2006 -> default PICT 10006
+        const newEngland = await parser.data.Planet.get("nova:138");
+        expect(newEngland.name).toBe("New England");
+        expect(newEngland.hasCustomLandingPict).toBeTrue();
+        expect(newEngland.landingPict).toBe("nova:10006");
+
+        // Port Kane (nova:137) has CustPicID = -1 and rlëD 2034 -> default PICT 10034
+        const portKane = await parser.data.Planet.get("nova:137");
+        expect(portKane.name).toBe("Port Kane");
+        expect(portKane.hasCustomLandingPict).toBeTrue();
+        expect(portKane.landingPict).toBe("nova:10034");
+
+        // Wormholes (nova:465, rawType 59 -> rlëD 2058) must NOT falsely resolve PICT 10059
+        const wormhole = await parser.data.Planet.get("nova:465");
+        expect(wormhole.name).toBe("Wormhole");
+        expect(wormhole.hasCustomLandingPict).toBeFalse();
+        expect(wormhole.landingPict).toBe("default");
+    });
+
     it("parses the chär starting template", async () => {
         if (skipWithoutRetailData()) return;
         const ids = await parser.ids;

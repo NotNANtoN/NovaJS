@@ -32,10 +32,14 @@ export async function PlanetParse(spob: SpobResource, notFoundFunction: (m: stri
 
     var pictID: string;
     // The Bible reserves CustPicID values below 128 for the standard
-    // landscape. Never try to resolve those values as resource IDs.
+    // landscape, which retail EV Nova resolves via PICT (10000 + graphicIndex)
+    // matching rlëD (2000 + graphicIndex), i.e. spob.graphic + 8000.
+    const defaultLandscapePictID = spob.graphic >= 2000 ? spob.graphic + 8000 : -1;
     var pict = spob.landingPictID >= 128
         ? spob.idSpace.PICT[spob.landingPictID]
-        : undefined;
+        : (defaultLandscapePictID >= 10000
+            ? spob.idSpace.PICT[defaultLandscapePictID]
+            : undefined);
     if (pict) {
         pictID = pict.globalID;
     }
@@ -44,9 +48,8 @@ export async function PlanetParse(spob: SpobResource, notFoundFunction: (m: stri
             // A custom picture was requested but is absent from the data.
             notFoundFunction("No matching PICT for spöb of id " + base.id);
         }
-        // Otherwise the spöb declares no custom picture (-1, or a reserved
-        // value below 128) and retail composes a standard landscape, which
-        // this engine does not yet generate.
+        // Otherwise no standard landscape PICT exists for this spöb graphic
+        // (e.g. wormholes/hypergates or minimal test fixtures).
         pictID = defaultPictData.id;
     }
 

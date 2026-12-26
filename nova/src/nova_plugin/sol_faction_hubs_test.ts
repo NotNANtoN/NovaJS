@@ -705,7 +705,7 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
         };
         const snapshot = structuredClone(cachedCeres);
         const overridden = applyMegaHubPlanetOverrides(cachedCeres, {
-            availablePictIds: new Set(['nova:11000']),
+            availablePictIds: new Set(['conquest:land_ceres', 'nova:11000']),
             availableSpriteIds: new Set(['conquest:hub_ceres']),
         });
         expect(cachedCeres).toEqual(snapshot);
@@ -713,8 +713,16 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
         expect(overridden.inhabited).toBeTrue();
         expect(overridden.hasShipyard).toBeTrue();
         expect(overridden.hasCustomLandingPict).toBeTrue();
-        expect(overridden.landingPict).toBe('nova:11000');
+        expect(overridden.landingPict).toBe('conquest:land_ceres');
         expect(overridden.animation.images.baseImage.id).toBe('conquest:hub_ceres');
+
+        // Custom landing PICT falls back to retail fallbackLandingPict when custom asset is omitted
+        const ceresFallback = applyMegaHubPlanetOverrides(cachedCeres, {
+            availablePictIds: new Set(['nova:11000']),
+            availableSpriteIds: new Set(),
+        });
+        expect(ceresFallback.hasCustomLandingPict).toBeTrue();
+        expect(ceresFallback.landingPict).toBe('nova:11000');
 
         // Custom orbital sprite & landing PICT hooks fall back gracefully when asset IDs do not exist yet
         const overriddenNoAssets = applyMegaHubPlanetOverrides(cachedCeres, {
@@ -724,20 +732,37 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
         expect(overriddenNoAssets.animation.images.baseImage.id).toBe('conquest:dwarf_ceres');
         expect(overriddenNoAssets.hasCustomLandingPict).toBeFalse();
 
-        // Mars falls back to nova:11002 when nova:11063 is absent
-        const marsRaw = {
-            ...getDefaultPlanetData(),
-            id: 'nova:158',
-            name: 'Mars',
-            landingPict: 'nova:10000',
-            hasCustomLandingPict: false,
-        };
-        const marsFallback = applyMegaHubPlanetOverrides(marsRaw, {
-            availablePictIds: new Set(['nova:11002']),
-            availableSpriteIds: new Set(),
-        });
-        expect(marsFallback.landingPict).toBe('nova:11002');
-        expect(marsFallback.hasCustomLandingPict).toBeTrue();
+        // All 6 non-Earth Sol hubs wire bespoke conquest:land_* landing artwork (and fall back cleanly)
+        const expectedCustomHubPicts: ReadonlyArray<readonly [string, string, string | undefined]> = [
+            ['nova:158', 'conquest:land_mars', 'nova:11002'],
+            ['nova:160', 'conquest:land_europa', 'nova:11003'],
+            ['conquest:dwarf_ceres', 'conquest:land_ceres', 'nova:11000'],
+            ['conquest:moon_titan', 'conquest:land_titan', 'nova:10028'],
+            ['conquest:sol_venus', 'conquest:land_venus', undefined],
+            ['conquest:moon_triton', 'conquest:land_triton', undefined],
+        ];
+        for (const [planetId, expectedPict, expectedFallback] of expectedCustomHubPicts) {
+            const raw = {
+                ...getDefaultPlanetData(),
+                id: planetId,
+                landingPict: 'nova:10000',
+                hasCustomLandingPict: false,
+            };
+            const withCustom = applyMegaHubPlanetOverrides(raw, {
+                availablePictIds: new Set([expectedPict]),
+                availableSpriteIds: new Set(),
+            });
+            expect(withCustom.landingPict).toBe(expectedPict);
+            expect(withCustom.hasCustomLandingPict).toBeTrue();
+            if (expectedFallback) {
+                const withFallback = applyMegaHubPlanetOverrides(raw, {
+                    availablePictIds: new Set([expectedFallback]),
+                    availableSpriteIds: new Set(),
+                });
+                expect(withFallback.landingPict).toBe(expectedFallback);
+                expect(withFallback.hasCustomLandingPict).toBeTrue();
+            }
+        }
     });
 
     it('keeps Titan and Triton safe orbits clear of Saturn/Neptune/sibling moons and exposes clean tactical map hub badges', () => {
@@ -1420,5 +1445,37 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
         const tractorDesc = await readOutfitDesc('mining_tractor');
         expect(tractorDesc.toLowerCase()).not.toContain('mineral purity');
         expect(tractorDesc.toLowerCase()).toContain('laser-assay');
+    });
+
+    it('bundles valid 612x285 custom landing Pict and PictImage assets for every custom Sol hub', async () => {
+        const objectsRoot = path.resolve(process.cwd(), 'nova/objects');
+        const customLandingIds = MEGA_HUB_SPECS
+            .map(h => h.customLandingPict)
+            .filter((id): id is string => typeof id === 'string' && id.startsWith('conquest:'));
+        expect(customLandingIds).toEqual([
+            'conquest:land_mars',
+            'conquest:land_europa',
+            'conquest:land_ceres',
+            'conquest:land_titan',
+            'conquest:land_venus',
+            'conquest:land_triton',
+        ]);
+        for (const id of customLandingIds) {
+            const encoded = encodeURIComponent(id);
+            const pictMeta = JSON.parse(await fs.readFile(
+                path.join(objectsRoot, 'Pict', `${encoded}.json`),
+                'utf8',
+            )) as { id: string; prefix: string };
+            expect(pictMeta.id).toBe(id);
+            expect(pictMeta.prefix).toBe('conquest');
+
+            const pngBytes = await fs.readFile(
+                path.join(objectsRoot, 'PictImage', `${encoded}.png`),
+            );
+            // Valid PNG signature + IHDR dimensions matching EV Nova's 612x285 landscape slot
+            expect(pngBytes.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+            expect(pngBytes.readUInt32BE(16)).toBe(612);
+            expect(pngBytes.readUInt32BE(20)).toBe(285);
+        }
     });
 });

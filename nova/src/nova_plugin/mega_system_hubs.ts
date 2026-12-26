@@ -163,7 +163,7 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
             328, 329, 330,      // Disabling Fusion Pulse Turret, Disabling Radar Launcher & Missile
         ]),
         allowsVellos: false,
-        customLandingPict: 'nova:11063',
+        customLandingPict: 'conquest:land_mars',
         fallbackLandingPict: 'nova:11002',
         customSpriteId: 'conquest:hub_mars',
     },
@@ -201,7 +201,8 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
             276, 277,           // Polaron Multi-Torpedo Tube & Polaron Multi-Torpedo
         ]),
         allowsVellos: false,
-        customLandingPict: 'nova:11044',
+        customLandingPict: 'conquest:land_europa',
+        fallbackLandingPict: 'nova:11003',
         customSpriteId: 'conquest:hub_europa',
     },
     {
@@ -239,7 +240,8 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
             435, 436, 438,      // Hellhound Missile Launcher/Ammo, Light Cannon
         ]),
         allowsVellos: false,
-        customLandingPict: 'nova:11000',
+        customLandingPict: 'conquest:land_ceres',
+        fallbackLandingPict: 'nova:11000',
         customSpriteId: 'conquest:hub_ceres',
     },
     {
@@ -275,7 +277,8 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
             435, 436, 438,      // Hellhound Missile Launcher/Ammo, Light Cannon
         ]),
         allowsVellos: false,
-        customLandingPict: 'nova:10028',
+        customLandingPict: 'conquest:land_titan',
+        fallbackLandingPict: 'nova:10028',
         customSpriteId: 'conquest:hub_titan',
     },
 
@@ -301,6 +304,7 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         outfitNums: new Set<number>(),
         allowsVellos: false,
         outpostUtilityOnly: true,
+        customLandingPict: 'conquest:land_venus',
         customSpriteId: 'conquest:hub_venus',
     },
     {
@@ -321,6 +325,7 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
         outfitNums: new Set<number>(),
         allowsVellos: false,
         outpostUtilityOnly: true,
+        customLandingPict: 'conquest:land_triton',
         customSpriteId: 'conquest:hub_triton',
     },
 ] as const;
