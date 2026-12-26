@@ -183,11 +183,22 @@ describe("retail resource layouts", () => {
         expect(portKane.hasCustomLandingPict).toBeTrue();
         expect(portKane.landingPict).toBe("nova:10034");
 
-        // Wormholes (nova:465, rawType 59 -> rlëD 2058) must NOT falsely resolve PICT 10059
+        // Wormholes (nova:465, rawType 59 -> rlëD 2058) and Hypergates (nova:1400) must stay on default
         const wormhole = await parser.data.Planet.get("nova:465");
         expect(wormhole.name).toBe("Wormhole");
         expect(wormhole.hasCustomLandingPict).toBeFalse();
         expect(wormhole.landingPict).toBe("default");
+
+        const hypergate = await parser.data.Planet.get("nova:1400");
+        expect(hypergate.hasCustomLandingPict).toBeFalse();
+        expect(hypergate.landingPict).toBe("default");
+
+        // Unlandable stellars (e.g. Jupiter nova:159 and all unlandable spöbs with CustPicID < 128) stay on default
+        const jupiter = await parser.data.Planet.get("nova:159");
+        expect(jupiter.name).toBe("Jupiter");
+        expect(jupiter.canLand).toBeFalse();
+        expect(jupiter.hasCustomLandingPict).toBeFalse();
+        expect(jupiter.landingPict).toBe("default");
     });
 
     it("parses the chär starting template", async () => {

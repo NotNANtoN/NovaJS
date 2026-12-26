@@ -30,26 +30,36 @@ export async function PlanetParse(spob: SpobResource, notFoundFunction: (m: stri
         }
     }
 
-    var pictID: string;
+    const canLand = (spob.flags & 0x00000001) !== 0;
+    // Hypergates (0x1000) and wormholes (0x2000) set the landable bit to
+    // trigger transit, never open a planetary Spaceport, and repurpose
+    // CustPicID (e.g. hypergate transition frame index).
+    const isGate = (spob.flags2 & 0x3000) !== 0;
     // The Bible reserves CustPicID values below 128 for the standard
     // landscape, which retail EV Nova resolves via PICT (10000 + graphicIndex)
-    // matching rlëD (2000 + graphicIndex), i.e. spob.graphic + 8000.
-    const defaultLandscapePictID = spob.graphic >= 2000 ? spob.graphic + 8000 : -1;
-    var pict = spob.landingPictID >= 128
-        ? spob.idSpace.PICT[spob.landingPictID]
-        : (defaultLandscapePictID >= 10000
-            ? spob.idSpace.PICT[defaultLandscapePictID]
-            : undefined);
+    // across the 256 stellar graphic classes (rlëD 2000..2255 -> PICT 10000..10255).
+    const defaultLandscapePictID =
+        !isGate && canLand && spob.graphic >= 2000 && spob.graphic <= 2255
+            ? spob.graphic + 8000
+            : -1;
+    var pictID: string;
+    var pict = isGate
+        ? undefined
+        : spob.landingPictID >= 128
+            ? spob.idSpace.PICT[spob.landingPictID]
+            : (defaultLandscapePictID >= 10000
+                ? spob.idSpace.PICT[defaultLandscapePictID]
+                : undefined);
     if (pict) {
         pictID = pict.globalID;
     }
     else {
-        if (spob.landingPictID >= 128) {
+        if (!isGate && spob.landingPictID >= 128) {
             // A custom picture was requested but is absent from the data.
             notFoundFunction("No matching PICT for spöb of id " + base.id);
         }
-        // Otherwise no standard landscape PICT exists for this spöb graphic
-        // (e.g. wormholes/hypergates or minimal test fixtures).
+        // Otherwise no standard landscape PICT applies (e.g. unlandable
+        // worlds, hypergates/wormholes, or minimal test fixtures).
         pictID = defaultPictData.id;
     }
 
@@ -166,7 +176,7 @@ export async function PlanetParse(spob: SpobResource, notFoundFunction: (m: stri
             : {}),
         ...(spob.defCount > 0 ? { defenseCount: spob.defCount } : {}),
         specialTech: [...spob.specialTech],
-        canLand: (spob.flags & 0x00000001) !== 0,
+        canLand,
         government: spob.government,
         inhabited: (spob.flags & 0x20) === 0,
         hasCommodityExchange: (spob.flags & 0x00000002) !== 0,

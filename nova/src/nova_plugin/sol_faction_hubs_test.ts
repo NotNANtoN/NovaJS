@@ -16,6 +16,7 @@ import { World } from 'nova_ecs/world';
 import { buildPlanetInspectorSummary } from '../display/mega_system_map';
 import { BAY_WEAPON_FIGHTER_OUTFIT } from './weapon_plugin';
 import { PlayerStore } from '../server/player_store';
+import { FilesystemData } from '../server/parsing/FilesystemData';
 import { isSpaceportServiceAvailable } from '../spaceport/spaceport';
 import { ARENA_PORT_DEFENSE_ORBIT_RADIUS } from './arena_protection_component';
 import {
@@ -732,9 +733,10 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
         expect(overriddenNoAssets.animation.images.baseImage.id).toBe('conquest:dwarf_ceres');
         expect(overriddenNoAssets.hasCustomLandingPict).toBeFalse();
 
-        // All 6 non-Earth Sol hubs wire bespoke conquest:land_* landing artwork (and fall back cleanly)
+        // All 6 non-Earth Sol hubs (including the conquest:sol_mars alias) wire bespoke conquest:land_* landing artwork
         const expectedCustomHubPicts: ReadonlyArray<readonly [string, string, string | undefined]> = [
             ['nova:158', 'conquest:land_mars', 'nova:11002'],
+            ['conquest:sol_mars', 'conquest:land_mars', 'nova:11002'],
             ['nova:160', 'conquest:land_europa', 'nova:11003'],
             ['conquest:dwarf_ceres', 'conquest:land_ceres', 'nova:11000'],
             ['conquest:moon_titan', 'conquest:land_titan', 'nova:10028'],
@@ -1447,8 +1449,10 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
         expect(tractorDesc.toLowerCase()).toContain('laser-assay');
     });
 
-    it('bundles valid 612x285 custom landing Pict and PictImage assets for every custom Sol hub', async () => {
+    it('bundles valid 612x285 custom landing Pict and PictImage assets discoverable via FilesystemData', async () => {
         const objectsRoot = path.resolve(process.cwd(), 'nova/objects');
+        const fsData = new FilesystemData(objectsRoot, { excludeIdPrefixes: ['debug:'] });
+        const ids = await fsData.ids;
         const customLandingIds = MEGA_HUB_SPECS
             .map(h => h.customLandingPict)
             .filter((id): id is string => typeof id === 'string' && id.startsWith('conquest:'));
@@ -1461,17 +1465,14 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
             'conquest:land_triton',
         ]);
         for (const id of customLandingIds) {
-            const encoded = encodeURIComponent(id);
-            const pictMeta = JSON.parse(await fs.readFile(
-                path.join(objectsRoot, 'Pict', `${encoded}.json`),
-                'utf8',
-            )) as { id: string; prefix: string };
+            expect(ids.Pict).withContext(`${id} in FilesystemData.ids.Pict`).toContain(id);
+            expect(ids.PictImage).withContext(`${id} in FilesystemData.ids.PictImage`).toContain(id);
+
+            const pictMeta = await fsData.data.Pict.get(id);
             expect(pictMeta.id).toBe(id);
             expect(pictMeta.prefix).toBe('conquest');
 
-            const pngBytes = await fs.readFile(
-                path.join(objectsRoot, 'PictImage', `${encoded}.png`),
-            );
+            const pngBytes = Buffer.from(await fsData.data.PictImage.get(id));
             // Valid PNG signature + IHDR dimensions matching EV Nova's 612x285 landscape slot
             expect(pngBytes.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
             expect(pngBytes.readUInt32BE(16)).toBe(612);

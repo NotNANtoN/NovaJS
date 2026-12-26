@@ -2021,6 +2021,26 @@ const PlanetTargetInfoQuery = new Query([
 
 const FFA_TARGET_GOVERNMENT = { name: 'FFA', targetName: 'FFA' } as const;
 
+/**
+ * Resolves the HUD targeting monitor PICT for a targeted stellar.
+ * Unlandable worlds and transit gates (hypergates `0x1000` / wormholes `0x2000`)
+ * return `undefined` so the targeting pane displays their live orbital sprite
+ * instead of a planetary landing landscape.
+ */
+export function resolvePlanetTargetPict(
+    planet: { canLand?: boolean; flags2?: number },
+    planetData?: { canLand?: boolean; flags2?: number; hasCustomLandingPict?: boolean; landingPict?: string },
+): string | undefined {
+    const canLand = (planet.canLand ?? planetData?.canLand) !== false;
+    const isGate = ((planet.flags2 ?? planetData?.flags2 ?? 0) & 0x3000) !== 0;
+    if (!canLand || isGate) {
+        return undefined;
+    }
+    return planetData?.hasCustomLandingPict && planetData.landingPict && planetData.landingPict !== 'default'
+        ? planetData.landingPict
+        : undefined;
+}
+
 const DrawStatusBarTarget = new System({
     name: 'DrawStatusBarTarget',
     args: [
@@ -2150,9 +2170,7 @@ const DrawStatusBarTarget = new System({
                 } else {
                     subtitle = planet.inhabited ? 'Inhabited Planet' : 'Uninhabited Planet';
                 }
-                const targetPict = (planetData?.hasCustomLandingPict && planetData.landingPict !== 'default')
-                    ? planetData.landingPict
-                    : undefined;
+                const targetPict = resolvePlanetTargetPict(planet, planetData);
                 statusBar.drawTarget(
                     {
                         name,

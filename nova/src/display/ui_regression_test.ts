@@ -78,7 +78,7 @@ import { Space } from './space_resource';
 import { SpaceportComponent, SpaceportPlugin } from './spaceport_plugin';
 import { STAGE_Z } from './stage_layers';
 import { Stage } from './stage_resource';
-import { StatusBar, StatusBarPlugin, StatusBarResource } from './status_bar';
+import { resolvePlanetTargetPict, StatusBar, StatusBarPlugin, StatusBarResource } from './status_bar';
 import { PixiAppResource } from './pixi_app_resource';
 import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
 import { WeaponsStateComponent } from '../nova_plugin/weapons_state';
@@ -347,6 +347,32 @@ describe('StatusBar rotation reset & destroy cleanup', () => {
         statusBar.destroy();
         expect(destroySpy).toHaveBeenCalledWith(true);
         expect(statusBar.container.destroyed).toBeTrue();
+    });
+
+    it('suppresses landing PICT previews in the HUD target monitor for unlandable worlds and transit gates', () => {
+        const landableData = {
+            ...getDefaultPlanetData(),
+            canLand: true,
+            hasCustomLandingPict: true,
+            landingPict: 'conquest:land_mars',
+        };
+        expect(resolvePlanetTargetPict({ canLand: true, flags2: 0 }, landableData))
+            .toBe('conquest:land_mars');
+        // Unlandable worlds must keep their orbital planetGraphic even if data carries a PICT
+        expect(resolvePlanetTargetPict({ canLand: false, flags2: 0 }, landableData))
+            .toBeUndefined();
+        expect(resolvePlanetTargetPict({}, { ...landableData, canLand: false }))
+            .toBeUndefined();
+        // Hypergates (0x1000) and wormholes (0x2000) must keep their live gate graphic
+        expect(resolvePlanetTargetPict({ canLand: true, flags2: 0x1000 }, landableData))
+            .toBeUndefined();
+        expect(resolvePlanetTargetPict({ canLand: true, flags2: 0x2000 }, landableData))
+            .toBeUndefined();
+        expect(resolvePlanetTargetPict({ canLand: true }, { ...landableData, flags2: 0x2000 }))
+            .toBeUndefined();
+        // Authoritative canLand=true overrides static canLand=false (e.g. ffa_mega custom hubs)
+        expect(resolvePlanetTargetPict({ canLand: true, flags2: 0 }, { ...landableData, canLand: false }))
+            .toBe('conquest:land_mars');
     });
 
     it('syncs secondary weapon name and ammo count on StepEvent across hyperjump, ammo burn, bay launch, ship swap, and removal', async () => {
