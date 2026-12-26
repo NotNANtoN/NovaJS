@@ -9,19 +9,17 @@ import { Query } from 'nova_ecs/query';
 import { System } from 'nova_ecs/system';
 import { SingletonComponent, World } from 'nova_ecs/world';
 import {
-    activePortAggroRemainingMs,
-    activeWeaponsJammedRemainingMs,
     ARENA_IN_COMBAT_TTL_MS,
-    ARENA_PORT_DEFENSE_DISENGAGE_RADIUS,
     ARENA_PORT_DEFENSE_ORBIT_RADIUS,
     ARENA_PORT_DEFENSE_RANGE,
-    ARENA_PORT_WARNING_WINDOW_MS,
     ArenaProtectionCodec,
     ArenaProtectionComponent,
     ArenaProtectionState,
     ArenaProtectionStateResource,
-    ArenaProtectionStatus,
+    arenaProtectionStatusEqual,
+    buildArenaProtectionStatus,
     clearArenaShipProtectionTracking,
+    clearEntityPortHostility,
     clearPortAggroOnDock,
     countNonMissionCargoTons,
     createArenaProtectionState,
@@ -29,8 +27,9 @@ import {
     firePortDefenseBatteryShot,
     InhabitedPortRef,
     isArenaShipProtected,
+    syncPortHostilityToAuthority,
 } from './arena_protection_component';
-import { BoardingNoticeComponent } from './boarding_notice';
+import { sameResourceId } from '../common/resource_id';
 import { CombatAuthorityComponent } from './combat_resources';
 import { isStellarInhabited } from './conquest_cargo';
 import { ConquestBotComponent, isArenaMode } from './conquest_config';
@@ -156,14 +155,24 @@ const ArenaProtectionTickSystem = new System({
         }
         state.inhabitedPorts = ports;
 
-        // Prune expired pairwise outside-combat tags and port warnings
+        // Prune expired pairwise outside-combat tags, warnings, and weapon jams
         for (const [k, at] of state.outsideCombatPairAt) {
             if (now - at > ARENA_IN_COMBAT_TTL_MS) {
                 state.outsideCombatPairAt.delete(k);
             }
         }
-        for (const [k, warnedAt] of state.portWarningsByKey) {
-            if (now - warnedAt > ARENA_PORT_WARNING_WINDOW_MS) {
+        for (const [k, warning] of state.portWarningsByKey) {
+            if (warning.expiresAt <= now) {
+                state.portWarningsByKey.delete(k);
+                continue;
+            }
+            const offender = entities.get(warning.offenderUuid);
+            if (
+                offender && (
+                    offender.components.has(DestructionStartedComponent)
+                    || offender.components.has(PlayerDeathComponent)
+                )
+            ) {
                 state.portWarningsByKey.delete(k);
             }
         }
@@ -173,33 +182,36 @@ const ArenaProtectionTickSystem = new System({
             }
         }
 
-        // Advance active non-stacking port defense batteries
+        // Advance active non-stacking 15s port defense hostility.
+        // Sentries ONLY fire while offender is inside the exact 220u orbital perimeter;
+        // leaving 220u halts shots immediately while keeping 15s red hostility & docking denial active.
         for (const [k, entry] of state.portAggroByKey) {
             if (entry.expiresAt <= now) {
                 state.portAggroByKey.delete(k);
                 continue;
             }
+            // Keep coordinates locked to orbiting inhabited moons (e.g. Europa, Titan, Triton).
+            for (let p = 0; p < ports.length; p++) {
+                const livePort = ports[p]!;
+                if (sameResourceId(livePort.id, entry.planetId)) {
+                    entry.planetX = livePort.x;
+                    entry.planetY = livePort.y;
+                    break;
+                }
+            }
             const offender = entities.get(entry.offenderUuid);
             if (!offender) {
-                // Keep entry alive until expiresAt so disconnect/relog can't dodge port defense
+                // Keep entry alive until expiresAt so disconnect/relog can't dodge port hostility
                 continue;
             }
             const mov = offender.components.get(MovementStateComponent);
             const dead = offender.components.has(DestructionStartedComponent)
                 || offender.components.has(PlayerDeathComponent);
             if (dead || !mov) {
-                state.portAggroByKey.delete(k);
+                clearEntityPortHostility(state, entry.offenderUuid);
                 continue;
             }
             const dist = Math.hypot(mov.position.x - entry.planetX, mov.position.y - entry.planetY);
-            if (dist > ARENA_PORT_DEFENSE_DISENGAGE_RADIUS) {
-                state.portAggroByKey.delete(k);
-                offender.components.set(BoardingNoticeComponent, {
-                    text: `${entry.planetName.toUpperCase()} DEFENSE: Target out of range — standing down.`,
-                });
-                continue;
-            }
-
             if (dist <= ARENA_PORT_DEFENSE_RANGE) {
                 firePortDefenseBatteryShot(state, entry, offender, now, {
                     onZeroArmor: ({ offenderUuid, planetId }) => {
@@ -220,6 +232,7 @@ const ArenaProtectionTickSystem = new System({
         }
 
         // Track active ship protection & safe-orbit status (dirty-checked; NO auto-45s grace on undock/jump!)
+        const nowWallMs = Date.now();
         const activeUuids = new Set<string>();
         for (let i = 0; i < ships.length; i++) {
             const [uuid, ship, mov, playerState, , authority] = ships[i]!;
@@ -232,6 +245,9 @@ const ArenaProtectionTickSystem = new System({
             // Clear aggro from OTHER planets strictly when server-authoritative docking confirms landed
             if (authority && !authority.retired && authority.landed) {
                 clearPortAggroOnDock(state, uuid, authority.landed);
+            }
+            if (authority && !authority.retired) {
+                syncPortHostilityToAuthority(state, uuid, authority, now, nowWallMs);
             }
 
             // Newbie / spawn damage immunity applies strictly to human players, never AI bots or escorts.
@@ -255,30 +271,13 @@ const ArenaProtectionTickSystem = new System({
                     ARENA_PORT_DEFENSE_ORBIT_RADIUS,
                 ),
             );
-            const aggroMs = activePortAggroRemainingMs(state, uuid, now);
-            const portAggroSec = aggroMs > 0 ? Math.ceil(aggroMs / 1_000) : undefined;
-            const jamMs = activeWeaponsJammedRemainingMs(state, uuid, now);
-            const weaponsJammedSec = jamMs > 0 ? Math.ceil(jamMs / 1_000) : undefined;
-
             const prev = ent.components.get(ArenaProtectionComponent);
-            const unchanged = prev
-                && prev.spawnProtected === spawnProtected
-                && prev.safeOrbit === safeOrbit
-                && prev.portAggroSec === portAggroSec
-                && prev.weaponsJammedSec === weaponsJammedSec;
-            if (!unchanged) {
-                const next: ArenaProtectionStatus = {
-                    spawnProtected,
-                    safeOrbit,
-                    ...(portAggroSec !== undefined ? { portAggroSec } : {}),
-                    ...(weaponsJammedSec !== undefined ? { weaponsJammedSec } : {}),
-                    ...(prev?.portBeamSeq !== undefined ? {
-                        portBeamPx: prev.portBeamPx,
-                        portBeamPy: prev.portBeamPy,
-                        portBeamEmp: prev.portBeamEmp,
-                        portBeamSeq: prev.portBeamSeq,
-                    } : {}),
-                };
+            const next = buildArenaProtectionStatus(state, uuid, now, {
+                spawnProtected,
+                safeOrbit,
+                prev,
+            });
+            if (!arenaProtectionStatusEqual(prev, next)) {
                 ent.components.set(ArenaProtectionComponent, next);
             }
         }

@@ -103,7 +103,12 @@ import {
     BoardingOutcomeComponent,
 } from "../nova_plugin/boarding_plugin";
 import { EscortOrderNoticeComponent, HiredEscortComponent } from "../nova_plugin/escort_plugin";
-import { ArenaProtectionComponent } from "../nova_plugin/arena_protection";
+import {
+    ArenaProtectionComponent,
+    ArenaProtectionStatus,
+    isPlanetHostileToStatus,
+    isPlanetWarningStatus,
+} from "../nova_plugin/arena_protection";
 import {
     CONQUEST_SYSTEM_LABELS,
     ConquestBotComponent,
@@ -1013,7 +1018,8 @@ class StatusBar {
         interference = 0,
         targetUuid?: string,
         navTargetUuid?: string,
-        inMegaSystem = false) {
+        inMegaSystem = false,
+        localProtection?: ArenaProtectionStatus) {
         this.radar.clear();
         const radarW = this.statusBarData.dataAreas.radar.size[0];
         const radarH = this.statusBarData.dataAreas.radar.size[1];
@@ -1075,10 +1081,16 @@ class StatusBar {
             const isInhabited = isStellarInhabited(planet ?? planetData);
             const rawName = planetData.name || planet?.name || '';
             const planetId = planetData.id || planet?.id;
+            const isHostilePort = isPlanetHostileToStatus(localProtection, planetId);
+            const isWarningPort = !isHostilePort && isPlanetWarningStatus(localProtection, planetId);
             const isDwarf = isMegaDwarfPlanetId(planetId);
             const isMoon = isMegaSolMoonId(planetId) || isMegaMoonName(rawName);
             const isMinorBody = isDwarf || isMoon;
-            const accentColor = isStation ? 0xd4d4d8 : (isInhabited ? 0xa8b4c2 : 0x808088);
+            const accentColor = isHostilePort
+                ? 0xef4444
+                : isWarningPort
+                    ? 0xf5b82e
+                    : isStation ? 0xd4d4d8 : (isInhabited ? 0xa8b4c2 : 0x808088);
             const thumbTex = extractPlanetThumbnailTexture(graphic);
 
             let iconRadius = isMinorBody ? 2.2 : (isStation ? 3.8 : 3.4);
@@ -1095,10 +1107,20 @@ class StatusBar {
                 sprite.visible = true;
 
                 const ringGap = iconSize < 7 ? 0.8 : 1.2;
-                if (isNavTarget && targetBlink) {
+                if (isHostilePort) {
+                    this.radar.circle(px, py, iconRadius + ringGap + 0.9)
+                        .stroke({ width: 1.5, color: 0xef4444, alpha: alert });
+                } else if (isWarningPort) {
+                    this.radar.circle(px, py, iconRadius + ringGap + 0.7)
+                        .stroke({ width: 1.3, color: 0xf5b82e, alpha: pulse });
+                } else if (isNavTarget && targetBlink) {
                     this.radar.circle(px, py, iconRadius + ringGap + 0.6).stroke({ width: 1.4, color: 0xffea00, alpha: 1 });
                 } else if (!isMinorBody || isInhabited) {
                     this.radar.circle(px, py, iconRadius + ringGap).stroke({ width: 0.85, color: accentColor, alpha: 0.62 });
+                }
+                if (isNavTarget && targetBlink && (isHostilePort || isWarningPort)) {
+                    this.radar.circle(px, py, iconRadius + ringGap + 2.4)
+                        .stroke({ width: 1.2, color: 0xffea00, alpha: 1 });
                 }
             } else {
                 if (isStation) {
@@ -1108,7 +1130,13 @@ class StatusBar {
                     this.radar.circle(px, py, iconRadius)
                         .fill({ color: isNavTarget && targetBlink ? 0xffffff : accentColor, alpha: isMinorBody && !isInhabited ? 0.78 : 0.95 });
                 }
-                if (isNavTarget && targetBlink) {
+                if (isHostilePort) {
+                    this.radar.circle(px, py, iconRadius + 2.6)
+                        .stroke({ width: 1.5, color: 0xef4444, alpha: alert });
+                } else if (isWarningPort) {
+                    this.radar.circle(px, py, iconRadius + 2.4)
+                        .stroke({ width: 1.3, color: 0xf5b82e, alpha: pulse });
+                } else if (isNavTarget && targetBlink) {
                     this.radar.circle(px, py, iconRadius + 2.4).stroke({ width: 1.4, color: 0xffea00, alpha: 1 });
                 }
             }
@@ -1122,27 +1150,37 @@ class StatusBar {
             const showLabel = Boolean(shortName) && (
                 !inMegaSystem
                 || isNavTarget
+                || isHostilePort
+                || isWarningPort
                 || isInhabited
                 || !isMinorBody
                 || distWorldSq <= 1_350 * 1_350
             );
             if (showLabel) {
-                const labelFill = isNavTarget
-                    ? 0xffff00
-                    : isStation || isInhabited
-                        ? 0xe2e4e8
-                        : isMinorBody
-                            ? 0x9a9a9a
-                            : 0xb8b8b8;
+                const labelFill = isHostilePort
+                    ? 0xff6b6b
+                    : isWarningPort
+                        ? 0xf5c852
+                        : isNavTarget
+                            ? 0xffff00
+                            : isStation || isInhabited
+                                ? 0xe2e4e8
+                                : isMinorBody
+                                    ? 0x9a9a9a
+                                    : 0xb8b8b8;
                 const priority = isNavTarget
                     ? 100
-                    : isStation
-                        ? 80
-                        : isInhabited
-                            ? 70
-                            : !isMinorBody
-                                ? 50
-                                : 25;
+                    : isHostilePort
+                        ? 95
+                        : isWarningPort
+                            ? 90
+                            : isStation
+                                ? 80
+                                : isInhabited
+                                    ? 70
+                                    : !isMinorBody
+                                        ? 50
+                                        : 25;
                 labelCandidates.push({
                     text: shortName,
                     px,
@@ -1365,6 +1403,7 @@ class StatusBar {
             safeOrbit: boolean;
             spawnProtected: boolean;
             portAggroSec?: number;
+            portWarnSec?: number;
             weaponsJammedSec?: number;
         },
     ) {
@@ -1384,10 +1423,15 @@ class StatusBar {
                 headingColor = 0xffff00;
                 valueColor = 0xffffff;
             } else if (sectorStatus?.portAggroSec && sectorStatus.portAggroSec > 0) {
-                heading = 'PORT DEFENSE';
-                value = `HOSTILE ${sectorStatus.portAggroSec}s`;
+                heading = 'PORT HOSTILE';
+                value = `NO DOCKING ${sectorStatus.portAggroSec}s`;
                 headingColor = 0xe05252;
                 valueColor = 0xf4b4b4;
+            } else if (sectorStatus?.portWarnSec && sectorStatus.portWarnSec > 0) {
+                heading = 'PORT CAUTION';
+                value = `HOLD FIRE ${sectorStatus.portWarnSec}s`;
+                headingColor = 0xf5b82e;
+                valueColor = 0xfde68a;
             } else if (sectorStatus?.safeOrbit && sectorStatus.spawnProtected) {
                 heading = 'SECTOR STATUS';
                 value = 'SAFE / PROT';
@@ -1879,10 +1923,11 @@ const DrawRadar = new System({
         GetEntity, UUID, PlayerShipSelector,
         SystemIdResource, GameDataResource,
         Optional(TargetComponent), Optional(PlanetTargetComponent),
-        Optional(PlayerStateComponent), Optional(RealmModeResource)] as const,
+        Optional(PlayerStateComponent), Optional(RealmModeResource),
+        Optional(ArenaProtectionComponent)] as const,
     step(radarTime, { time }, statusBar, { position }, ships, allPlanets, entity,
         playerUuid, _selector, systemId, gameData, playerTarget, planetTarget,
-        localState, realmMode) {
+        localState, realmMode, localProtection) {
         // Stellars this pilot destroyed are gone from their radar only.
         const planets = targetableStellars(allPlanets, row => row[2].id, localState);
         const interference = gameData.data.System.getCached(systemId)?.interference ?? 0;
@@ -1917,7 +1962,10 @@ const DrawRadar = new System({
         const targetChanged = radarTime.lastTargetUuid !== targetUuid
             || radarTime.lastNavTargetUuid !== navTargetUuid;
 
-        const activePeriod = (lockingPlayer || hasPlayerPeer || hasTarget)
+        const hasPortAlert = Boolean(
+            localProtection?.portAggroPlanetIds?.length || localProtection?.portWarnPlanetId,
+        );
+        const activePeriod = (lockingPlayer || hasPlayerPeer || hasTarget || hasPortAlert)
             ? 50
             : statusBar.radarPeriod;
 
@@ -1932,6 +1980,7 @@ const DrawRadar = new System({
                 targetUuid,
                 navTargetUuid,
                 inMegaSystem,
+                localProtection,
             );
             radarTime.lastTime = time;
             radarTime.lastTargetUuid = targetUuid;
@@ -2053,8 +2102,9 @@ const DrawStatusBarTarget = new System({
         Optional(PlanetTargetComponent),
         Optional(RealmModeResource),
         Optional(PlayerStateComponent),
+        Optional(ArenaProtectionComponent),
     ] as const,
-    step(statusBar, { target }, runQuery, governments, time, _playerShip, planetTarget, realmMode, localPlayerState) {
+    step(statusBar, { target }, runQuery, governments, time, _playerShip, planetTarget, realmMode, localPlayerState, localProtection) {
         if (target) {
             const result = runQuery(TargetQuery, target)[0];
             if (result) {
@@ -2160,8 +2210,14 @@ const DrawStatusBarTarget = new System({
                 const name = planet.name || planetData?.name || planet.id;
                 const isStation = Boolean(planet.flags && (planet.flags & 0x0010));
                 const customSubtitle = megaCustomPlanetSubtitle(planet.id);
+                const planetHostile = isPlanetHostileToStatus(localProtection, planet.id);
+                const planetWarn = !planetHostile && isPlanetWarningStatus(localProtection, planet.id);
                 let subtitle: string;
-                if (customSubtitle) {
+                if (planetHostile) {
+                    subtitle = 'HOSTILE — DOCKING DENIED';
+                } else if (planetWarn) {
+                    subtitle = 'SECURITY CAUTION — HOLD FIRE';
+                } else if (customSubtitle) {
                     subtitle = customSubtitle;
                 } else if (planet.canLand === false) {
                     subtitle = 'Unlandable World';

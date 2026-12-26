@@ -489,10 +489,58 @@ export class CombatAuthority {
     pendingIonizationProjection = false;
     position?: readonly [number, number];
     system?: string;
+    /** Server-authoritative wall-clock expiry timestamps (ms) for planets denying docking due to port hostility. */
+    readonly portHostileUntilByPlanet = new Map<string, number>();
     private readonly issuedFuel = new Map<string, { fuel: number; spent: number }>();
 
     private fuelBasisKey(revision: number, fuelRevision = 0): string {
         return `${revision}:${fuelRevision}`;
+    }
+
+    clearPortHostility(): void {
+        this.portHostileUntilByPlanet.clear();
+    }
+
+    setPortHostilePlanets(
+        entries: ReadonlyArray<{ readonly planetId: string; readonly remainingMs: number }>,
+        nowWallMs = Date.now(),
+    ): void {
+        if (entries.length === 0) {
+            if (this.portHostileUntilByPlanet.size > 0) {
+                this.portHostileUntilByPlanet.clear();
+            }
+            return;
+        }
+        const activeIds = new Set<string>();
+        for (let i = 0; i < entries.length; i++) {
+            const entry = entries[i]!;
+            if (entry.remainingMs > 0) {
+                activeIds.add(entry.planetId);
+                this.portHostileUntilByPlanet.set(entry.planetId, nowWallMs + entry.remainingMs);
+            }
+        }
+        for (const existingId of this.portHostileUntilByPlanet.keys()) {
+            if (!activeIds.has(existingId)) {
+                this.portHostileUntilByPlanet.delete(existingId);
+            }
+        }
+    }
+
+    portHostileRemainingMs(planetId: string, nowWallMs = Date.now()): number {
+        let maxRemaining = 0;
+        for (const [id, until] of this.portHostileUntilByPlanet) {
+            if (until <= nowWallMs) {
+                this.portHostileUntilByPlanet.delete(id);
+                continue;
+            }
+            if (sameResourceId(id, planetId)) {
+                const rem = until - nowWallMs;
+                if (rem > maxRemaining) {
+                    maxRemaining = rem;
+                }
+            }
+        }
+        return maxRemaining;
     }
 
     clearLandingState(): void {
@@ -782,6 +830,7 @@ export class CombatAuthority {
             this.installedOutfits.set(id, count);
         }
         this.bayResetEpoch++;
+        this.clearPortHostility();
         this.state.shipId = hull.id;
         this.state.cargoCapacity = nextState.cargoCapacity;
         this.state.holds = cloneCargoHolds(nextState.holds);
@@ -1533,6 +1582,11 @@ export class CombatLedger {
                     const megaInhabited = megaResolvedRoles?.get(planet.id)?.inhabited;
                     const inhabitedForArena = megaInhabited ?? isInhabitedStellar(planet);
                     assert(inhabitedForArena, `${planet.name || planet.id} has no usable spaceport`);
+                    const hostileRemainingMs = authority.portHostileRemainingMs(planet.id, Date.now());
+                    assert(
+                        hostileRemainingMs <= 0,
+                        `${planet.name || planet.id} Port Control denies landing — security hostile (${Math.ceil(hostileRemainingMs / 1000)}s)`,
+                    );
                 }
                 if (authority.position && planet.position) {
                     const megaOrbitPos = megaResolvedOrbits?.get(planet.id)

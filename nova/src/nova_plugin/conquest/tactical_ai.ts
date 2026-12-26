@@ -24,7 +24,11 @@ import {
     NAV_CONTEXT_STEERING_SCRATCH,
     resolveContextSteering,
 } from '../ai_steering';
-import { ARENA_PORT_DEFENSE_ORBIT_RADIUS } from '../arena_protection_component';
+import {
+    ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+    ArenaProtectionComponent,
+    isPlanetHostileToStatus,
+} from '../arena_protection_component';
 import { computeShipPickupRadius } from '../asteroid_plugin';
 import {
     ConquestCargoRarity,
@@ -2069,6 +2073,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 || inEnemyHomeSystem
                 || landingOnCooldown
                 || activeLanding?.phase === 'ascending'
+                || isPlanetHostileToStatus(botEntity.components.get(ArenaProtectionComponent), planet.id)
             ) {
                 return false;
             }
@@ -2103,7 +2108,9 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             const dockReason = brain.pendingDockReason ?? 'trade_dock';
             delete brain.pendingDockReason;
             botEntity.components.delete(LandingStateComponent);
-            performBotDocking(dockPlanet, dockReason);
+            if (!isPlanetHostileToStatus(botEntity.components.get(ArenaProtectionComponent), dockPlanet.id)) {
+                performBotDocking(dockPlanet, dockReason);
+            }
             continue;
         }
 

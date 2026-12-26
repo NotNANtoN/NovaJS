@@ -482,6 +482,11 @@ async function createClientServerHarness(
     };
 
     const ship = makeShip(shipData);
+    // Position clear of Earth's 220u orbital sentry no-fire perimeter while staying within landing range.
+    const shipMov = ship.components.get(MovementStateComponent);
+    if (shipMov) {
+        shipMov.position = new Position(400, 0);
+    }
     ship.components.set(ShipDataComponent, shipData);
     ship.components.set(OutfitsStateComponent, outfitsStateFromRecord({
         ...shipData.outfits,

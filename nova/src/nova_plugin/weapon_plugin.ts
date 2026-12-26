@@ -35,11 +35,20 @@ import {
     WeaponsLocalState,
 } from './fire_weapon_plugin';
 import {
+    applyPortDefenseResponseToWorld,
+    ArenaProtectionState,
     ArenaProtectionStateResource,
+    evaluatePortDefenseOnWeaponDischarge,
+    isShipProtectedByEntity,
     isShipWeaponsJammed,
     resolveConquestEntityFaction,
     stripProtectedTargetForAttacker,
 } from './arena_protection_component';
+import {
+    AppliedDamageEvent,
+    LastAttackerComponent,
+    ZeroArmorEvent,
+} from './damage_events';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { CloakStateComponent } from './cloak_state';
 import { ConquestBotComponent, isBotRogue, isConquestMode } from './conquest_config';
@@ -627,6 +636,89 @@ function addShotsOwed(weapon: WeaponData, state: WeaponState,
         Math.max(0, localState.shotsOwed ?? 1) + added);
 }
 
+function handleArenaPortWeaponDischarge(params: {
+    protectionState: ArenaProtectionState | undefined;
+    uuid: string;
+    entity: Entity;
+    entities: EntityMap | undefined;
+    time: Time;
+    emit: (event: any, data: any, entities?: string[]) => void;
+    targetUuid?: string;
+}): boolean {
+    const {
+        protectionState,
+        uuid,
+        entity,
+        entities,
+        time,
+        emit,
+        targetUuid,
+    } = params;
+    if (!protectionState || protectionState.inhabitedPorts.length === 0 || !entities) {
+        return false;
+    }
+    const mov = entity.components.get(MovementStateComponent);
+    if (!mov) {
+        return false;
+    }
+    const rootUuid = resolveFleetRootUuid(uuid, entities, entity);
+    const rootEnt = entities.get(rootUuid) ?? entity;
+    const playerState = rootEnt.components.get(PlayerStateComponent)
+        ?? entity.components.get(PlayerStateComponent);
+    const isConquestFactionWar = Boolean(playerState && isConquestMode(playerState));
+    const shooterGovt = isConquestFactionWar
+        ? resolveConquestEntityFaction(rootEnt, entities)
+        : undefined;
+    const targetEnt = targetUuid ? entities.get(targetUuid) : undefined;
+    const targetProtected = targetUuid && targetEnt
+        ? isShipProtectedByEntity(protectionState, targetEnt, targetUuid, time.time)
+        : false;
+
+    const outcome = evaluatePortDefenseOnWeaponDischarge(
+        protectionState,
+        uuid,
+        mov.position.x,
+        mov.position.y,
+        time.time,
+        protectionState.inhabitedPorts,
+        {
+            isConquestFactionWar,
+            shooterGovt,
+            targetUuid,
+            targetProtected,
+            pairShooterUuid: rootUuid !== uuid ? rootUuid : undefined,
+        },
+    );
+    if (outcome.kind === 'none') {
+        return false;
+    }
+    const authority = entity.components.get(CombatAuthorityComponent);
+    applyPortDefenseResponseToWorld(
+        protectionState,
+        outcome,
+        uuid,
+        entity,
+        time.time,
+        mov.position,
+        {
+            onZeroArmor: ({ offenderUuid, planetId }) => {
+                entity.components.set(LastAttackerComponent, `port:${planetId}`);
+                emit(ZeroArmorEvent, time, [offenderUuid]);
+            },
+            onAppliedDamage: ({ offenderUuid, planetId, shield, armor }) => {
+                emit(AppliedDamageEvent, {
+                    shield,
+                    armor,
+                    damager: `port:${planetId}`,
+                    fromExplosion: false,
+                }, [offenderUuid]);
+            },
+        },
+        authority,
+    );
+    return true;
+}
+
 export const WeaponsSystem = new System({
     name: 'WeaponsSystem',
     after: [InboundMultiplayerPhase, MovementSystem, RemoteMovementPresentationSystem],
@@ -643,11 +735,12 @@ export const WeaponsSystem = new System({
         Optional(CombatTelemetryResource),
         Optional(ArenaProtectionStateResource),
         Optional(TargetComponent),
-        Optional(MovementStateComponent)] as const,
+        Optional(MovementStateComponent),
+        Emit] as const,
     step(weaponsState, weaponsLocalState, time, uuid, weaponEntries,
         destructionStarted, armor, multiplayer, platform, communicator, entity,
         intent, log, network, serverClockOffset, telemetry, protectionState,
-        targetComp, movement) {
+        targetComp, movement, emit) {
         if (!worldOwnsWeaponCadence(
             platform, multiplayer.owner, communicator?.uuid)) {
             return;
@@ -719,10 +812,12 @@ export const WeaponsSystem = new System({
 
             let firedCalls = 0;
             let fireUnavailable = false;
+            let jammedByPort = false;
             let predictedOutfitShots = 0;
             let bayLaunchedInStep = 0;
             for (let i = 0; i < shotsToFire; i++) {
                 let fired = false;
+                let firedTarget: string | undefined = targetComp?.target;
                 if (platform === 'browser' && weapon.data.type === 'BayWeaponData') {
                     if (isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
                         fireUnavailable = true;
@@ -797,6 +892,14 @@ export const WeaponsSystem = new System({
                     }
                     if (weapon.data.fireSimultaneously) {
                         for (let copy = 0; copy < count; copy++) {
+                            if (
+                                copy > 0
+                                && !isPointDefenseGuidance(weapon.data.guidance)
+                                && isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)
+                            ) {
+                                jammedByPort = true;
+                                break;
+                            }
                             const seed = randomShotSeed();
                             const alreadyPaidCopy = Boolean(paidCopies?.has(copy));
                             const shot = fireWithCost(entity, weapon.data,
@@ -807,6 +910,7 @@ export const WeaponsSystem = new System({
                                 ), paidCopies, copy, telemetry, time.time, predictedOutfitShots);
                             if (shot) {
                                 fired = true;
+                                firedTarget = shot.target ?? firedTarget;
                                 if (!alreadyPaidCopy && weapon.data.ammoType !== 'unlimited' && weapon.data.ammoType[0] !== 'energy') {
                                     predictedOutfitShots++;
                                 }
@@ -815,6 +919,28 @@ export const WeaponsSystem = new System({
                                         entity, platform, id, seed,
                                         localState.exitIndex, shot, time,
                                         sync, intent, log, shotClock));
+                                }
+                                if (
+                                    platform === 'node'
+                                    && protectionState
+                                    && protectionState.inhabitedPorts.length > 0
+                                    && !isPointDefenseGuidance(weapon.data.guidance)
+                                ) {
+                                    handleArenaPortWeaponDischarge({
+                                        protectionState,
+                                        uuid,
+                                        entity,
+                                        entities: typeof weapon.getEntityMap === 'function'
+                                            ? weapon.getEntityMap()
+                                            : undefined,
+                                        time,
+                                        emit,
+                                        targetUuid: firedTarget,
+                                    });
+                                    if (isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
+                                        jammedByPort = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -830,6 +956,7 @@ export const WeaponsSystem = new System({
                             ), paidCopies, copy, telemetry, time.time, predictedOutfitShots);
                         if (shot) {
                             fired = true;
+                            firedTarget = shot.target ?? firedTarget;
                             if (!alreadyPaidCopy && weapon.data.ammoType !== 'unlimited' && weapon.data.ammoType[0] !== 'energy') {
                                 predictedOutfitShots++;
                             }
@@ -838,6 +965,27 @@ export const WeaponsSystem = new System({
                                     entity, platform, id, seed,
                                     localState.exitIndex, shot, time,
                                     sync, intent, log, shotClock));
+                            }
+                            if (
+                                platform === 'node'
+                                && protectionState
+                                && protectionState.inhabitedPorts.length > 0
+                                && !isPointDefenseGuidance(weapon.data.guidance)
+                            ) {
+                                handleArenaPortWeaponDischarge({
+                                    protectionState,
+                                    uuid,
+                                    entity,
+                                    entities: typeof weapon.getEntityMap === 'function'
+                                        ? weapon.getEntityMap()
+                                        : undefined,
+                                    time,
+                                    emit,
+                                    targetUuid: firedTarget,
+                                });
+                                if (isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
+                                    jammedByPort = true;
+                                }
                             }
                         }
                     }
@@ -854,6 +1002,9 @@ export const WeaponsSystem = new System({
                 firedCalls++;
                 if (weapon.data.burstCount) {
                     localState.burstCount++;
+                }
+                if (jammedByPort) {
+                    break;
                 }
             }
             if (burstLimit !== Infinity && localState.burstCount >= burstLimit
@@ -873,6 +1024,9 @@ export const WeaponsSystem = new System({
                     // (for example while a paused client is being resumed).
                     localState.shotsOwed = Math.min(localState.shotsOwed, 1);
                 }
+            }
+            if (jammedByPort) {
+                break;
             }
         }
     }
@@ -1107,9 +1261,12 @@ export const ServerFireIntentSystem = new System({
         Optional(SystemIdResource),
         Optional(CombatTelemetryResource),
         Optional(ArenaProtectionStateResource),
+        Optional(TargetComponent),
+        Emit,
     ] as const,
     step(intent, weapons, multiplayer, platform, weaponEntries, time, uuid,
-        entity, log, systemId, telemetry, protectionState) {
+        entity, log, systemId, telemetry, protectionState, targetComp,
+        emit) {
         if (platform !== 'node') return;
         let local = entity.components.get(ServerFireCadenceComponent);
         if (multiplayer.owner === 'server' && !local) return;
@@ -1320,10 +1477,21 @@ export const ServerFireIntentSystem = new System({
             }
         }
         // Drain every tick, independent of network arrivals and trigger state.
+        let jammedDuringStep = false;
         for (const id of active) {
             const weapon = weaponEntries.getCached(id)!;
+            const isPointDefense = isPointDefenseGuidance(weapon.data.guidance);
+            if (jammedDuringStep && !isPointDefense) {
+                local.cadence.clearPending(id);
+                continue;
+            }
             let unableToPay = false;
+            let jammedDuringWeaponDrain = false;
             local.cadence.drain(id, (shot, at, context) => {
+                if (!isPointDefense && isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
+                    jammedDuringWeaponDrain = true;
+                    return false;
+                }
                 const fired = fireScheduledIntent(entity, weapon, uuid, shot, context, time.time, systemId, telemetry);
                 if (!fired) {
                     const payment = entity.components.get(PlayerBurstPaymentsComponent)?.get(weapon.data.id);
@@ -1341,6 +1509,26 @@ export const ServerFireIntentSystem = new System({
                     return false;
                 }
                 rememberSpawnedShot(sync, shot.seq);
+                if (
+                    !isPointDefense
+                    && protectionState
+                    && protectionState.inhabitedPorts.length > 0
+                ) {
+                    handleArenaPortWeaponDischarge({
+                        protectionState,
+                        uuid,
+                        entity,
+                        entities: typeof weapon.getEntityMap === 'function'
+                            ? weapon.getEntityMap()
+                            : undefined,
+                        time,
+                        emit,
+                        targetUuid: fired.target ?? shot.target ?? targetComp?.target,
+                    });
+                    if (isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
+                        jammedDuringWeaponDrain = true;
+                    }
+                }
                 if (weapon.data.type === 'BayWeaponData') {
                     return true;
                 }
@@ -1366,8 +1554,11 @@ export const ServerFireIntentSystem = new System({
                 local!.nextLogSeq = sync.nextLogSeq;
                 return true;
             });
-            if (unableToPay) {
+            if (unableToPay || jammedDuringWeaponDrain) {
                 local.cadence.clearPending(id);
+            }
+            if (jammedDuringWeaponDrain) {
+                jammedDuringStep = true;
             }
         }
         if (local.rejectedSeqs.length > 0) {

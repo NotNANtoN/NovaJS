@@ -9,6 +9,11 @@ import { System } from "nova_ecs/system";
 import { SingletonComponent } from "nova_ecs/world";
 import * as PIXI from "pixi.js";
 import { EcsControlEvent } from "../nova_plugin/controls_plugin";
+import {
+    ArenaProtectionComponent,
+    isPlanetHostileToStatus,
+    isPlanetWarningStatus,
+} from "../nova_plugin/arena_protection";
 import { HiredEscortComponent } from "../nova_plugin/escort_plugin";
 import { JumpRouteComponent } from "../nova_plugin/jump_plugin";
 import {
@@ -64,6 +69,8 @@ export interface SmallMapPlanetEntry {
     texture?: PIXI.Texture;
     isStation?: boolean;
     isInhabited?: boolean;
+    isHostilePort?: boolean;
+    isWarningPort?: boolean;
 }
 
 /** Top clearance when Team Conquest's flush 520x38 tactical strip is shown on narrow screens. */
@@ -341,6 +348,8 @@ export class SmallMap {
 
         let planetSpriteIdx = 0;
         const labelCandidates: RadarPlanetLabelCandidate[] = [];
+        const alertAlpha = 0.52 + 0.48 * Math.abs(Math.sin(now / 160));
+        const warnAlpha = 0.55 + 0.45 * Math.abs(Math.sin(now / 220));
 
         // Draw planets and spobs with miniature icons
         for (const planet of planets) {
@@ -349,14 +358,20 @@ export class SmallMap {
             if (px < VIEWPORT_X + 6 || px > MAP_SIZE - VIEWPORT_X - 6 || py < VIEWPORT_Y + 5 || py > MAP_SIZE - VIEWPORT_X - 6) continue;
 
             const isTarget = planet.uuid === targetUuid;
+            const isHostilePort = Boolean(planet.isHostilePort);
+            const isWarningPort = !isHostilePort && Boolean(planet.isWarningPort);
             const isDwarf = isMegaDwarfPlanetId(planet.planetId);
             const isMoon = isMegaSolMoonId(planet.planetId) || isMegaMoonName(planet.name);
             const isMinorBody = isDwarf || isMoon;
-            const accentColor = planet.isStation
-                ? 0xd4d4d8
-                : planet.isInhabited === false
-                    ? 0x808088
-                    : 0xa8b4c2;
+            const accentColor = isHostilePort
+                ? 0xef4444
+                : isWarningPort
+                    ? 0xf5b82e
+                    : planet.isStation
+                        ? 0xd4d4d8
+                        : planet.isInhabited === false
+                            ? 0x808088
+                            : 0xa8b4c2;
             const tex = planet.texture;
             const hasTex = Boolean(tex && tex !== PIXI.Texture.EMPTY && tex.width > 1 && tex.height > 1);
             let iconRadius = planet.isStation ? 3.5 : 4;
@@ -373,10 +388,19 @@ export class SmallMap {
                 sprite.position.set(px, py);
                 sprite.visible = true;
 
-                if (isTarget && isTargetBlinkOn) {
+                if (isHostilePort) {
+                    this.blipsGraphics.circle(px, py, iconRadius + 2.0)
+                        .stroke({ width: 1.7, color: 0xef4444, alpha: alertAlpha });
+                } else if (isWarningPort) {
+                    this.blipsGraphics.circle(px, py, iconRadius + 1.8)
+                        .stroke({ width: 1.4, color: 0xf5b82e, alpha: warnAlpha });
+                } else if (isTarget && isTargetBlinkOn) {
                     this.blipsGraphics.circle(px, py, iconRadius + 1.8).stroke({ width: 1.6, color: 0xffea00 });
                 } else {
                     this.blipsGraphics.circle(px, py, iconRadius + 1.2).stroke({ width: 0.9, color: accentColor, alpha: 0.72 });
+                }
+                if (isTarget && isTargetBlinkOn && (isHostilePort || isWarningPort)) {
+                    this.blipsGraphics.circle(px, py, iconRadius + 3.4).stroke({ width: 1.3, color: 0xffea00 });
                 }
             } else {
                 if (planet.isStation) {
@@ -388,7 +412,13 @@ export class SmallMap {
                         .circle(px, py, isTarget && isTargetBlinkOn ? iconRadius + 0.8 : iconRadius)
                         .fill(isTarget && isTargetBlinkOn ? 0xffffff : accentColor);
                 }
-                if (isTarget && isTargetBlinkOn) {
+                if (isHostilePort) {
+                    this.blipsGraphics.circle(px, py, iconRadius + 2.6)
+                        .stroke({ width: 1.7, color: 0xef4444, alpha: alertAlpha });
+                } else if (isWarningPort) {
+                    this.blipsGraphics.circle(px, py, iconRadius + 2.4)
+                        .stroke({ width: 1.4, color: 0xf5b82e, alpha: warnAlpha });
+                } else if (isTarget && isTargetBlinkOn) {
                     this.blipsGraphics.circle(px, py, iconRadius + 2.5).stroke({ width: 1.5, color: 0xffea00 });
                 }
             }
@@ -396,20 +426,28 @@ export class SmallMap {
             const dxWorld = planet.pos.x - playerPos.x;
             const dyWorld = planet.pos.y - playerPos.y;
             const distWorldSq = dxWorld * dxWorld + dyWorld * dyWorld;
-            const labelFill = isTarget
-                ? CLASSIC_HUD_HEX.accentGold
-                : planet.isStation || planet.isInhabited !== false
-                    ? CLASSIC_HUD_HEX.textPrimary
-                    : CLASSIC_HUD_HEX.textMuted;
+            const labelFill = isHostilePort
+                ? 0xff6b6b
+                : isWarningPort
+                    ? 0xf5c852
+                    : isTarget
+                        ? CLASSIC_HUD_HEX.accentGold
+                        : planet.isStation || planet.isInhabited !== false
+                            ? CLASSIC_HUD_HEX.textPrimary
+                            : CLASSIC_HUD_HEX.textMuted;
             const priority = isTarget
                 ? 100
-                : planet.isStation
-                    ? 80
-                    : planet.isInhabited !== false
-                        ? 70
-                        : !isMinorBody
-                            ? 50
-                            : 25;
+                : isHostilePort
+                    ? 95
+                    : isWarningPort
+                        ? 90
+                        : planet.isStation
+                            ? 80
+                            : planet.isInhabited !== false
+                                ? 70
+                                : !isMinorBody
+                                    ? 50
+                                    : 25;
             if (planet.name) {
                 labelCandidates.push({
                     text: planet.name,
@@ -579,8 +617,9 @@ export const DrawSmallMapSystem: System = new System({
         Optional(PlayerStateComponent),
         Optional(StatusBarResource),
         Optional(RealmModeResource),
+        Optional(ArenaProtectionComponent),
     ] as const,
-    step(smallMap, screenSize, playerMovement, _selector, playerUuid, playerTarget, jumpRoute, ships, allPlanets, ores, systemId, gameData, time, planetTarget, localState, statusBar, realmMode) {
+    step(smallMap, screenSize, playerMovement, _selector, playerUuid, playerTarget, jumpRoute, ships, allPlanets, ores, systemId, gameData, time, planetTarget, localState, statusBar, realmMode, localProtection) {
         if (!smallMap.visible) {
             return;
         }
@@ -634,14 +673,17 @@ export const DrawSmallMapSystem: System = new System({
 
         const planetEntries: SmallMapPlanetEntry[] = [];
         for (const [uuid, movement, planetData, planet, graphic] of planets) {
+            const planetId = planetData.id || planet?.id;
             planetEntries.push({
                 uuid,
-                planetId: planetData.id || planet?.id,
+                planetId,
                 name: planetData.name,
                 pos: { x: movement.position.x, y: movement.position.y },
                 texture: extractPlanetThumbnailTexture(graphic),
                 isStation: isSpaceStationStellar(planet ?? planetData),
                 isInhabited: isStellarInhabited(planet ?? planetData),
+                isHostilePort: isPlanetHostileToStatus(localProtection, planetId),
+                isWarningPort: isPlanetWarningStatus(localProtection, planetId),
             });
         }
 

@@ -34,7 +34,10 @@ import {
     getFireSyncLocalState,
 } from '../nova_plugin/fire_sync';
 import { CONQUEST_FRONTIER_SYSTEM, isArenaMode } from '../nova_plugin/conquest_config';
-import { ArenaProtectionComponent } from '../nova_plugin/arena_protection_component';
+import {
+    ArenaProtectionComponent,
+    isPlanetHostileToStatus,
+} from '../nova_plugin/arena_protection_component';
 import { findConquestWorldState } from '../nova_plugin/conquest_match';
 import { AnimationGraphicComponent, AnimationGraphicLoadedComponent } from './animation_graphic_plugin';
 import {
@@ -251,6 +254,15 @@ export const LandSystem = new System({
             });
             return;
         }
+        if (isPlanetHostileToStatus(playerShip.components.get(ArenaProtectionComponent), id)) {
+            playerShip.components.delete(LandingStateComponent);
+            emit(LandingResultEvent, {
+                outcome: 'rejected',
+                reason: 'hostile-port',
+                planetName: landedPlanet?.name,
+            });
+            return;
+        }
         const preservedFireSync = getFireSyncLocalState(
             playerShip,
             playerShip.components.get(FireIntentComponent),
@@ -294,7 +306,20 @@ export const LandSystem = new System({
         let didLand = false;
 
         void runLandingSession({
-            authorize: () => spaceport.authorizeLanding(playerShip),
+            authorize: async () => {
+                try {
+                    await spaceport.authorizeLanding(playerShip);
+                } catch (error) {
+                    if (error instanceof Error && error.message.includes('denies landing')) {
+                        emit(LandingResultEvent, {
+                            outcome: 'rejected',
+                            reason: 'hostile-port',
+                            planetName: landedPlanet?.name,
+                        });
+                    }
+                    throw error;
+                }
+            },
             land: async () => {
                 if (landingState) {
                     landingState.lastLandedPlanet = id;

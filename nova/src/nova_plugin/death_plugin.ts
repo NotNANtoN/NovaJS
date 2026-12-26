@@ -74,6 +74,7 @@ import {
     ARENA_PORT_DEFENSE_ORBIT_RADIUS,
     ArenaProtectionStateResource,
     breakArenaProtection,
+    clearEntityPortHostility,
     evaluatePortDefenseOnShipAttack,
     findInhabitedPortWithinRadius,
     isBlockedByArenaProtection,
@@ -522,6 +523,7 @@ const DamageSystem = new System({
                                         }, [hitUuid]);
                                     },
                                 },
+                                offenderEnt.components.get(CombatAuthorityComponent),
                             );
                             return outcome.kind !== 'none';
                         };
@@ -1003,6 +1005,13 @@ function resolvePlayerDeath(
         // derive stable message and respawn timing from the same visual data.
         completePlayerDestruction(deathState, time + visualDuration);
         entity.components.set(PlayerDeathComponent, deathState);
+        clearEntityPortHostility(
+            world.resources.get(ArenaProtectionStateResource),
+            entity.uuid,
+        );
+        if (authority && !authority.retired) {
+            authority.clearPortHostility();
+        }
         clearEntityHostility(
             world.entities,
             world.resources.get(ProvocationResource),
@@ -1272,6 +1281,7 @@ function resolvePlayerRespawn(
         const respawnAuthority = entity.components.get(CombatAuthorityComponent);
         if (respawnAuthority && !respawnAuthority.retired) {
             respawnAuthority.clearLandingState();
+            respawnAuthority.clearPortHostility();
             respawnAuthority.clearPendingHealthProjection();
             respawnAuthority.bayResetEpoch++;
             const liveShield = entity.components.get(ShieldComponent);

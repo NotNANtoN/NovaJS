@@ -8,18 +8,34 @@ import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { DeltaPlugin } from 'nova_ecs/plugins/delta_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
+import { Gettable } from 'novadatainterface/Gettable';
+import { MockGameData } from 'novadatainterface/MockGameData';
 import { getDefaultOutfitData } from 'novadatainterface/OutfitData';
-import { getDefaultBeamWeaponData } from 'novadatainterface/WeaponData';
+import { getDefaultPlanetData } from 'novadatainterface/PlanetData';
+import { getDefaultShipData } from 'novadatainterface/ShipData';
+import { getDefaultSystemData } from 'novadatainterface/SystemData';
+import { getDefaultBeamWeaponData, getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
+import { DefaultMap } from 'nova_ecs/utils';
 import { BeamDataComponent, BeamStateComponent, BeamSystem } from './beam_plugin';
 import { CreateTime } from './create_time';
-import { FireSubs } from './fire_weapon_plugin';
+import {
+    FireSubs,
+    getDefaultWeaponLocalState,
+    OwnerComponent,
+    SourceComponent,
+    WeaponEntries,
+    WeaponEntry,
+    WeaponsComponent,
+} from './fire_weapon_plugin';
+import { FireIntentComponent } from './fire_sync';
+import { ServerFireIntentSystem, WeaponsSystem } from './weapon_plugin';
 import {
     ARENA_PORT_AGGRO_DURATION_MS,
     ARENA_PORT_DEFENSE_DISENGAGE_RADIUS,
     ARENA_PORT_DEFENSE_ORBIT_RADIUS,
+    ARENA_PORT_DEFENSE_RANGE,
     ARENA_PORT_EMP_IONIZATION,
     ARENA_PORT_EMP_WEAPON_JAM_MS,
-    ARENA_PORT_LIVE_FIRE_DELAY_AFTER_EMP_MS,
     ARENA_SPAWN_PROTECTION_MS,
     ArenaProtectionComponent,
     ArenaProtectionPlugin,
@@ -28,21 +44,33 @@ import {
     countNonMissionCargoTons,
     createArenaProtectionState,
     evaluatePortDefenseOnShipAttack,
+    evaluatePortDefenseOnWeaponDischarge,
     isArenaShipProtected,
+    isPlanetHostileToStatus,
     isShipWeaponsJammed,
     markArenaShipSpawned,
     resolveAttackerShipEntity,
     resolveEffectiveShipCombatTier,
 } from './arena_protection';
+import { CombatAuthority, CombatAuthorityComponent, CombatLedger } from './combat_resources';
 import { AsteroidComponent } from './asteroid_plugin';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { DamagedEvent, DeathPlugin, LastAttackerComponent, ZeroArmorEvent } from './death_plugin';
 import { DestructionStartedComponent } from './destruction_state';
-import { OwnerComponent, SourceComponent } from './fire_weapon_plugin';
 import { ArmorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
 import { applyOutfitPhysics } from './outfit_plugin';
-import { PlanetComponent, PlanetDataComponent } from './planet_plugin';
+import {
+    LANDING_DESCENT_DURATION_MS,
+    landingDecision,
+    LandingLifecycleSystem,
+    LandingResultEvent,
+    landingResultMessage,
+    LandingStateComponent,
+    PlanetComponent,
+    PlanetDataComponent,
+} from './planet_plugin';
 import { PlatformResource } from './platform_plugin';
+import { PlayerShipSelector } from './player_ship_plugin';
 import { isLiveCombatTarget } from './bay_plugin';
 import { ConquestBotComponent } from './conquest_config';
 import { EscortDefenseSystem, EscortOrderComponent, EscortRosterComponent } from './escort_plugin';
@@ -50,7 +78,7 @@ import { HiredEscortComponent } from './fleet_lineage';
 import { TargetComponent } from './target_component';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { WeaponsStateComponent } from './weapons_state';
-import { createInitialPlayerState, PlayerStateComponent } from './player_state';
+import { createInitialPlayerState, PlayerStateComponent, PlayerStorePort } from './player_state';
 import { RealmModeResource } from './realm';
 import { ShipComponent } from './ship_plugin';
 import { Stat } from './stat';
@@ -290,7 +318,8 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
         clearPortAggroOnDock(state, 'aggressor', 'nova:129');
         expect(state.portAggroByKey.size).toBe(0);
 
-        // Live world test: 1st offense applies EMP + notice, 2nd offense locks battery, 900u disengages
+        // Live world test: 1st offense applies 1s EMP + yellow warning, 2nd offense locks 15s red hostility;
+        // leaving 220u stops sentry shots immediately while keeping 15s hostility active until expiry!
         const world = new World('nova:130');
         world.addPlugin(DeltaPlugin);
         world.resources.set(PlatformResource, 'node');
@@ -319,21 +348,42 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
         world.step();
         expect(attacker.components.get(IonizationComponent)?.current).toBe(ARENA_PORT_EMP_IONIZATION);
         expect(attacker.components.get(BoardingNoticeComponent)?.text).toContain('SECURITY');
+        expect(attacker.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBe('nova:128');
+        expect(attacker.components.get(ArenaProtectionComponent)?.portWarnSec).toBeGreaterThan(0);
 
         timeRes.time = 62_000;
         world.emit(DamagedEvent, { damage: { shield: 10, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 }, damager: 'attacker' }, ['victim']);
         world.step();
         expect(world.resources.get(ArenaProtectionStateResource)?.portAggroByKey.size).toBe(1);
         expect(attacker.components.get(ArenaProtectionComponent)?.portAggroSec).toBeGreaterThan(0);
+        expect(attacker.components.get(ArenaProtectionComponent)?.portAggroPlanetIds).toEqual(['nova:128']);
+        expect(attacker.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBeUndefined();
+        const shieldAfterFirstLiveShot = attacker.components.get(ShieldComponent)!.current;
+        expect(shieldAfterFirstLiveShot).toBeLessThan(200);
 
+        // Moving outside 220u stops sentry shots immediately, while 15s red hostility keeps counting down
         attacker.components.get(MovementStateComponent)!.position =
-            new Position(1_450 + ARENA_PORT_DEFENSE_DISENGAGE_RADIUS + 50, 0);
+            new Position(1_450 + ARENA_PORT_DEFENSE_ORBIT_RADIUS + 50, 0);
         timeRes.time = 63_000;
         world.step();
+        expect(world.resources.get(ArenaProtectionStateResource)?.portAggroByKey.size).toBe(1);
+        expect(attacker.components.get(ShieldComponent)!.current).toBe(shieldAfterFirstLiveShot);
+        expect(isPlanetHostileToStatus(attacker.components.get(ArenaProtectionComponent), 'nova:128')).toBeTrue();
+
+        // Re-entering 220u before 15s expiry resumes sentry fire immediately!
+        attacker.components.get(MovementStateComponent)!.position = new Position(1_550, 0);
+        timeRes.time = 63_600;
+        world.step();
+        expect(attacker.components.get(ShieldComponent)!.current).toBeLessThan(shieldAfterFirstLiveShot);
+
+        // After 15s expires, hostility clears cleanly
+        timeRes.time = 62_000 + ARENA_PORT_AGGRO_DURATION_MS + 100;
+        world.step();
         expect(world.resources.get(ArenaProtectionStateResource)?.portAggroByKey.size).toBe(0);
+        expect(attacker.components.get(ArenaProtectionComponent)?.portAggroPlanetIds).toBeUndefined();
     });
 
-    it('replaces dashed ring with diegetic buoys/Kuiper motes, clones HUD TextStyles, and seeds first defense beam seq', () => {
+    it('replaces dashed ring with diegetic buoys/Kuiper motes, clones HUD TextStyles, and renders orbital sentries at 220u', () => {
         const displaySrc = readFileSync(
             join(process.cwd(), 'nova', 'src', 'display', 'mega_system_display_plugin.ts'),
             'utf8',
@@ -356,17 +406,18 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
             'utf8',
         );
         expect(beamSrc).toContain('state.lastSeqByUuid.set(uuid, 0)');
-        expect(beamSrc).toContain('PortSecurityPerimeters');
-        expect(beamSrc).toContain('PORT_PLANET_RIM_OFFSET');
-        expect(beamSrc).not.toContain('PORT_BEACON_COUNT');
+        expect(beamSrc).toContain('PortSentryTurrets');
+        expect(beamSrc).toContain('resolvePortSentryStyle');
         expect(ARENA_PORT_DEFENSE_ORBIT_RADIUS).toBe(220);
-        expect(ARENA_PORT_DEFENSE_DISENGAGE_RADIUS).toBe(850);
+        expect(ARENA_PORT_DEFENSE_RANGE).toBe(220);
+        expect(ARENA_PORT_DEFENSE_DISENGAGE_RADIUS).toBe(220);
+        expect(ARENA_PORT_EMP_WEAPON_JAM_MS).toBe(1_000);
         expect(statusSrc).toContain('this.targetContainer.mask = targetMask');
         expect(statusSrc).not.toContain('this.targetRenderTexture.resize(');
         expect(statusSrc).toContain('megaCustomPlanetSubtitle');
     });
 
-    it('shields peaceful Shuttles inside safe-orbit aura, interrupts attacker with EMP weapon jam, then opens live port defense fire', async () => {
+    it('shields peaceful Shuttles inside 220u, fires 1s EMP warning inside perimeter, and escalates to 15s red attack on repeat offense', async () => {
         const world = new World('nova:130');
         world.addPlugin(DeltaPlugin);
         world.resources.set(PlatformResource, 'node');
@@ -382,56 +433,74 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
             position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
             accelerating: 0, turning: 0, turnBack: false,
         });
-        // New Shuttle carrying 2t of starter ore inside Earth's 220u safe-orbit aura
+        // New Shuttle carrying 2t of starter ore inside Earth's 220u safe-orbit perimeter
         const shuttle = makeShipEntity({
             shipId: 'nova:128', x: 1_550, y: 0, gameMode: 'ffa_mega',
             shield: 100, armor: 100, nonMissionCargo: 2,
         });
-        // Tier 1 attacker sniping from 500u away (outside aura, inside 650u defense range)
-        const sniper = makeShipEntity({
-            shipId: 'nova:129', x: 1_950, y: 0, gameMode: 'ffa_mega',
+        // Tier 1 attacker inside the 220u sentry perimeter
+        const raider = makeShipEntity({
+            shipId: 'nova:129', x: 1_610, y: 0, gameMode: 'ffa_mega',
             shield: 200, armor: 200, kills: 1,
         });
         world.entities.set('earth', earth);
         world.entities.set('shuttle', shuttle);
-        world.entities.set('sniper', sniper);
+        world.entities.set('raider', raider);
         world.step();
 
         const protState = world.resources.get(ArenaProtectionStateResource)!;
 
-        // Tick 0: sniper fires at peaceful Shuttle inside Earth's aura
+        // Tick 0: raider hits peaceful Shuttle inside Earth's 220u perimeter
         timeRes.time = 60_000;
         world.step();
         world.emit(DamagedEvent, {
             damage: { shield: 80, armor: 40, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
-            damager: 'sniper',
+            damager: 'raider',
         }, ['shuttle']);
         world.step();
 
         // 1. Shuttle takes ZERO damage inside safe orbit even from a Tier 1 attacker while carrying ore
         expect(shuttle.components.get(ShieldComponent)?.current).toBe(100);
         expect(shuttle.components.get(ArmorComponent)?.current).toBe(100);
-        // 2. Port opens immediately with strong EMP + short weapon jam to interrupt the burst
-        expect(protState.portAggroByKey.size).toBe(1);
-        expect(sniper.components.get(IonizationComponent)?.current).toBe(ARENA_PORT_EMP_IONIZATION);
-        expect(sniper.components.get(ArenaProtectionComponent)?.portBeamEmp).toBeTrue();
-        expect(sniper.components.get(ArenaProtectionComponent)?.weaponsJammedSec).toBeGreaterThan(0);
-        expect(isShipWeaponsJammed(protState, sniper, 'sniper', 60_000)).toBeTrue();
-        expect(isShipWeaponsJammed(undefined, sniper, 'sniper', 60_000)).toBeTrue();
-        expect(sniper.components.get(ShieldComponent)?.current).toBe(200);
+        // 2. Sentries fire a 1s warning EMP + raise yellow caution (no lethal hull damage yet)
+        expect(protState.portWarningsByKey.size).toBe(1);
+        expect(protState.portAggroByKey.size).toBe(0);
+        expect(raider.components.get(IonizationComponent)?.current).toBe(ARENA_PORT_EMP_IONIZATION);
+        expect(raider.components.get(ArenaProtectionComponent)?.portBeamEmp).toBeTrue();
+        expect(raider.components.get(ArenaProtectionComponent)?.portBeamPlanetId).toBe('nova:128');
+        expect(raider.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBe('nova:128');
+        expect(raider.components.get(ArenaProtectionComponent)?.weaponsJammedSec).toBe(1);
+        expect(isShipWeaponsJammed(protState, raider, 'raider', 60_000)).toBeTrue();
+        expect(isShipWeaponsJammed(undefined, raider, 'raider', 60_000)).toBeTrue();
+        expect(raider.components.get(ShieldComponent)?.current).toBe(200);
 
-        // 3. After the brief EMP beat, live heavy defense battery fires automatically at the 500u sniper
-        timeRes.time = 60_000 + ARENA_PORT_LIVE_FIRE_DELAY_AFTER_EMP_MS;
+        // 3. In-flight projectile arriving during the 1s EMP grace (< 1000ms) does NOT double-escalate
+        timeRes.time = 60_400;
+        world.emit(DamagedEvent, {
+            damage: { shield: 80, armor: 40, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            damager: 'raider',
+        }, ['shuttle']);
         world.step();
-        expect(sniper.components.get(ArenaProtectionComponent)?.portBeamEmp).toBeFalse();
-        expect(sniper.components.get(ShieldComponent)?.current).toBeLessThan(200);
-        expect(sniper.components.get(ArenaProtectionComponent)?.weaponsJammedSec).toBeGreaterThan(0);
+        expect(shuttle.components.get(ShieldComponent)?.current).toBe(100);
+        expect(protState.portAggroByKey.size).toBe(0);
 
-        // 4. After ARENA_PORT_EMP_WEAPON_JAM_MS, weapon jam clears cleanly
+        // 4. After ARENA_PORT_EMP_WEAPON_JAM_MS (1s), weapon jam clears cleanly
         timeRes.time = 60_000 + ARENA_PORT_EMP_WEAPON_JAM_MS;
         world.step();
-        expect(isShipWeaponsJammed(protState, sniper, 'sniper', timeRes.time)).toBeFalse();
-        expect(sniper.components.get(ArenaProtectionComponent)?.weaponsJammedSec).toBeUndefined();
+        expect(isShipWeaponsJammed(protState, raider, 'raider', timeRes.time)).toBeFalse();
+        expect(raider.components.get(ArenaProtectionComponent)?.weaponsJammedSec).toBeUndefined();
+
+        // 5. Repeat offense after the 1s EMP immediately escalates to 15s red hostile fire!
+        timeRes.time = 61_200;
+        world.emit(DamagedEvent, {
+            damage: { shield: 80, armor: 40, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            damager: 'raider',
+        }, ['shuttle']);
+        world.step();
+        expect(protState.portAggroByKey.size).toBe(1);
+        expect(raider.components.get(ArenaProtectionComponent)?.portBeamEmp).toBeFalse();
+        expect(raider.components.get(ArenaProtectionComponent)?.portAggroPlanetIds).toEqual(['nova:128']);
+        expect(raider.components.get(ShieldComponent)?.current).toBeLessThan(200);
     });
 
     it('never retaliates against an already-dying attacker or overwrites LastAttackerComponent kill credit', async () => {
@@ -1081,8 +1150,364 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
         const mProtState = mixedWorld.resources.get(ArenaProtectionStateResource)!;
         expect(isShipWeaponsJammed(mProtState, bayFighter, 'bay-fighter', mTime.time)).toBeTrue();
         expect(bayFighter.components.get(ArenaProtectionComponent)?.weaponsJammedSec).toBeGreaterThan(0);
-        // Port Defense EMP notice must NOT be clobbered by SAFE ORBIT fallback notice
-        expect(carrier.components.get(BoardingNoticeComponent)?.text).toContain('DEFENSE');
+        // Port Security warning notice must NOT be clobbered by SAFE ORBIT fallback notice
+        expect(carrier.components.get(BoardingNoticeComponent)?.text).toContain('SECURITY');
         expect(newbie.components.get(ShieldComponent)?.current).toBe(50);
+    });
+
+    it('triggers 1s EMP + yellow warning on empty-space weapon discharge inside 220u, ignores outside 220u, and escalates to 15s red aggro on repeat shot', () => {
+        const state = createArenaProtectionState();
+        const ports = [{ id: 'nova:128', name: 'Earth', x: 1_450, y: 0, govt: 128 }];
+
+        // Outside 220u: discharging weapons is completely ignored
+        const outside = evaluatePortDefenseOnWeaponDischarge(
+            state, 'pilot', 1_450 + ARENA_PORT_DEFENSE_ORBIT_RADIUS + 5, 0, 10_000, ports,
+        );
+        expect(outside.kind).toBe('none');
+
+        // 1st shot inside 220u (hitting nobody) -> warning_emp
+        const first = evaluatePortDefenseOnWeaponDischarge(
+            state, 'pilot', 1_550, 0, 10_000, ports,
+        );
+        expect(first.kind).toBe('warning_emp');
+        expect(state.portWarningsByKey.size).toBe(1);
+        expect(state.portAggroByKey.size).toBe(0);
+
+        // Simultaneous second gun within 1s EMP grace (< 1000ms) must NOT double-escalate
+        const withinGrace = evaluatePortDefenseOnWeaponDischarge(
+            state, 'pilot', 1_550, 0, 10_250, ports,
+        );
+        expect(withinGrace.kind).toBe('none');
+        expect(state.portAggroByKey.size).toBe(0);
+
+        // Repeat shot after 1s EMP ends -> escalates to 15s red hostile aggro!
+        const second = evaluatePortDefenseOnWeaponDischarge(
+            state, 'pilot', 1_550, 0, 11_050, ports,
+        );
+        expect(second.kind).toBe('aggro');
+        if (second.kind === 'aggro') {
+            expect(second.newlyTriggered).toBeTrue();
+        }
+        expect(state.portWarningsByKey.size).toBe(0);
+        expect(state.portAggroByKey.size).toBe(1);
+        expect(state.portAggroByKey.get('nova:128:pilot')?.expiresAt).toBe(11_050 + ARENA_PORT_AGGRO_DURATION_MS);
+    });
+
+    it('denies landing on hostile planets both client-side (decision + descent abort) and server-authoritatively in CombatLedger while allowing peaceful planets', async () => {
+        // 1. Client landingDecision & message
+        const candidate = {
+            uuid: 'earth-ent',
+            id: 'nova:128',
+            name: 'Earth',
+            distanceSquared: 100,
+            canLand: true,
+            inhabited: true,
+        };
+        expect(landingDecision('earth-ent', candidate, 0, { hostilePort: true })).toEqual({
+            action: 'refuse',
+            reason: 'hostile-port',
+        });
+        expect(landingResultMessage({ outcome: 'rejected', reason: 'hostile-port', planetName: 'Earth' }))
+            .toContain('denies landing');
+
+        // 2. Client LandingLifecycleSystem aborts an in-progress landing descent if port turns hostile
+        const clientWorld = new World('nova:130');
+        clientWorld.resources.set(PlatformResource, 'browser');
+        clientWorld.resources.set(TimeResource, { time: 5_000, delta_s: 0.016, delta_ms: 16, frame: 1 });
+        clientWorld.addSystem(LandingLifecycleSystem);
+        const rejectedReasons: string[] = [];
+        clientWorld.events.get(LandingResultEvent).subscribe(ev => {
+            if (ev.outcome === 'rejected') rejectedReasons.push(ev.reason);
+        });
+        const earthEnt = new Entity('earth-ent');
+        earthEnt.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        const pilot = makeShipEntity({ shipId: 'nova:144', x: 1_500, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        pilot.components.set(PlayerShipSelector, undefined);
+        pilot.components.set(ArenaProtectionComponent, {
+            spawnProtected: false,
+            safeOrbit: true,
+            portAggroSec: 15,
+            portAggroPlanetIds: ['nova:128'],
+        });
+        pilot.components.set(LandingStateComponent, {
+            phase: 'descending' as const,
+            planetId: 'nova:128',
+            planetUuid: 'earth-ent',
+            planetX: 1_450,
+            planetY: 0,
+            startX: 1_500,
+            startY: 0,
+            startedAt: 4_900,
+            elapsedMs: 100,
+            durationMs: LANDING_DESCENT_DURATION_MS,
+        });
+        clientWorld.entities.set('earth-ent', earthEnt);
+        clientWorld.entities.set('pilot', pilot);
+        clientWorld.step();
+        expect(pilot.components.has(LandingStateComponent)).toBeFalse();
+        expect(rejectedReasons).toEqual(['hostile-port']);
+
+        // 3. Server-authoritative CombatLedger.transact('open') denies hostile Earth, allows Mars, then allows Earth after expiry
+        const gameData = new MockGameData();
+        gameData.data.Ship.map.set('nova:128', { ...getDefaultShipData(), id: 'nova:128', fuelCapacity: 200, cost: 1000 });
+        gameData.data.Planet.map.set('nova:128', {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            canLand: true,
+            inhabited: true,
+            position: [1_450, 0],
+        });
+        gameData.data.Planet.map.set('nova:158', {
+            ...getDefaultPlanetData(),
+            id: 'nova:158',
+            name: 'Mars',
+            canLand: true,
+            inhabited: true,
+            position: [2_450, 0],
+        });
+        gameData.data.System.map.set('nova:130', {
+            ...getDefaultSystemData(),
+            id: 'nova:130',
+            name: 'Sol',
+            planets: ['nova:128', 'nova:158'],
+        });
+        const storedState = createInitialPlayerState();
+        storedState.gameMode = 'ffa_mega';
+        storedState.currentSystem = 'nova:130';
+        storedState.shipId = 'nova:128';
+        const store = {
+            get: async () => structuredClone(storedState),
+        } as unknown as PlayerStorePort;
+        const ledger = new CombatLedger(store, gameData);
+        const authority = await ledger.get('tok-hostile', 'ffa_mega');
+        authority.system = 'nova:130';
+        authority.setPortHostilePlanets([{ planetId: 'nova:128', remainingMs: 15_000 }]);
+
+        let errMsg = '';
+        try {
+            await ledger.transact('tok-hostile', {
+                action: 'open',
+                planet: 'nova:128',
+                revision: authority.balance.revision,
+                state: authority.state,
+            });
+        } catch (err) {
+            errMsg = err instanceof Error ? err.message : String(err);
+        }
+        expect(errMsg).toContain('denies landing — security hostile');
+        expect(authority.landed).toBeUndefined();
+
+        // Peaceful planet (Mars / nova:158) is NOT hostile to this pilot -> authority returns 0 remaining ms
+        expect(authority.portHostileRemainingMs('nova:158')).toBe(0);
+        expect(authority.portHostileRemainingMs('nova:128')).toBeGreaterThan(0);
+
+        // Once 15s hostility clears, Earth landing succeeds!
+        authority.setPortHostilePlanets([]);
+        const ok = await ledger.transact('tok-hostile', {
+            action: 'open',
+            planet: 'nova:128',
+            revision: authority.balance.revision,
+            state: authority.state,
+        });
+        expect(ok.landed).toBe('nova:128');
+    });
+
+    it('tracks orbiting inhabited moons dynamically so the 220u sentry perimeter moves with the moon', async () => {
+        const world = new World('nova:130');
+        world.addPlugin(DeltaPlugin);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        const timeRes = { time: 10_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(TimeResource, timeRes);
+        await world.addPlugin(ArenaProtectionPlugin);
+        await world.addPlugin(DeathPlugin);
+
+        const europa = new Entity('europa');
+        europa.components.set(PlanetComponent, { id: 'nova:160', name: 'Europa', canLand: true, inhabited: true });
+        const europaMov = {
+            position: new Position(3_000, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        };
+        europa.components.set(MovementStateComponent, europaMov);
+
+        const attacker = makeShipEntity({ shipId: 'nova:144', x: 3_050, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        const victim = makeShipEntity({ shipId: 'nova:144', x: 3_060, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        const auth = new CombatAuthority(
+            { persist() {} } as unknown as CombatLedger,
+            'tok-moon',
+            { shipId: 'nova:144', fuel: 100, ammo: {}, revision: 1 },
+            attacker.components.get(PlayerStateComponent)!,
+        );
+        attacker.components.set(CombatAuthorityComponent, auth);
+        world.entities.set('europa', europa);
+        world.entities.set('attacker', attacker);
+        world.entities.set('victim', victim);
+        world.step();
+
+        // Trigger warning then aggro
+        world.emit(DamagedEvent, { damage: { shield: 10, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 }, damager: 'attacker' }, ['victim']);
+        world.step();
+        timeRes.time = 11_500;
+        world.emit(DamagedEvent, { damage: { shield: 10, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 }, damager: 'attacker' }, ['victim']);
+        world.step();
+        expect(auth.portHostileRemainingMs('nova:160')).toBeGreaterThan(0);
+
+        // Now Europa orbits 500u away, leaving attacker outside the moved moon's 220u sentry ring!
+        const shieldBeforeOrbit = attacker.components.get(ShieldComponent)!.current;
+        europaMov.position = new Position(3_500, 0);
+        timeRes.time = 12_200;
+        world.step();
+        expect(attacker.components.get(ShieldComponent)!.current).toBe(shieldBeforeOrbit);
+
+        // Attacker flies into Europa's new 220u orbit -> sentries immediately fire from the updated position!
+        attacker.components.get(MovementStateComponent)!.position = new Position(3_580, 0);
+        timeRes.time = 12_800;
+        world.step();
+        expect(attacker.components.get(ShieldComponent)!.current).toBeLessThan(shieldBeforeOrbit);
+        expect(attacker.components.get(ArenaProtectionComponent)?.portBeamPx).toBe(3_500);
+    });
+
+    it('hooks ServerFireIntentSystem & WeaponsSystem so 1st shot inside 220u fires 1s EMP without multi-gun double-escalation and 2nd shot triggers 15s red hostility', async () => {
+        const world = new World('nova:130');
+        world.addPlugin(DeltaPlugin);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        const timeRes = { time: 10_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(TimeResource, timeRes);
+        await world.addPlugin(ArenaProtectionPlugin);
+        await world.addPlugin(DeathPlugin);
+
+        const blasterData = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:128',
+            reload: 50,
+            fireSimultaneously: true,
+        };
+        const pdData = {
+            ...getDefaultProjectileWeaponData(),
+            id: 'nova:200',
+            reload: 50,
+            guidance: 'pointDefense' as const,
+        };
+        let shotsSpawned = 0;
+        const makeEntry = (data: typeof blasterData | typeof pdData): WeaponEntry => ({
+            data,
+            syncAsFireEvent: true,
+            getEntityMap: () => world.entities,
+            fireFromEntityDetailed: () => {
+                shotsSpawned++;
+                return {
+                    entity: new Entity(),
+                    position: new Position(1_500, 0),
+                    rotation: new Angle(0),
+                    sourceVelocity: new Vector(0, 0),
+                    inaccuracy: 0,
+                };
+            },
+        } as unknown as WeaponEntry);
+
+        const entries = new Gettable<WeaponEntry>(async id =>
+            id === 'nova:200' ? makeEntry(pdData) : makeEntry(blasterData));
+        await entries.get('nova:128');
+        await entries.get('nova:200');
+        world.resources.set(WeaponEntries, entries);
+        world.addSystem(WeaponsSystem);
+        world.addSystem(ServerFireIntentSystem);
+
+        const earth = new Entity('earth');
+        earth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        earth.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        world.entities.set('earth', earth);
+
+        // Human player inside 220u with 2 mounted blasters + point defense
+        const player = makeShipEntity({ shipId: 'nova:128', x: 1_510, y: 0, gameMode: 'ffa_mega', kills: 0 });
+        player.components.set(MultiplayerData, { owner: 'client-1' });
+        player.components.set(WeaponsStateComponent, new Map([
+            ['nova:128', { count: 2, firing: false }],
+            ['nova:200', { count: 1, firing: false }],
+        ]));
+        const fireLedger = new CombatLedger(
+            { get: async () => undefined } as unknown as PlayerStorePort,
+            new MockGameData(),
+        );
+        const auth = new CombatAuthority(
+            fireLedger,
+            'tok-fire',
+            { shipId: 'nova:128', fuel: 100, ammo: {}, revision: 1 },
+            player.components.get(PlayerStateComponent)!,
+        );
+        player.components.set(CombatAuthorityComponent, auth);
+        world.entities.set('player', player);
+        world.step();
+
+        const protState = world.resources.get(ArenaProtectionStateResource)!;
+
+        // 1. Point defense firing inside 220u NEVER triggers port security
+        timeRes.time = 10_100;
+        player.components.set(FireIntentComponent, {
+            shots: [{ seq: 1, weaponId: 'nova:200', seed: 1, exitIndex: 0 }],
+        });
+        world.step();
+        expect(shotsSpawned).toBe(1);
+        expect(protState.portWarningsByKey.size).toBe(0);
+        expect(protState.portAggroByKey.size).toBe(0);
+
+        // 2. Simultaneous 2-gun blaster salvo inside 220u: 1st copy fires, triggers 1s EMP + yellow warning,
+        //    cuts off 2nd simultaneous copy immediately (no double-escalation!), preserves newbie spawnProtected!
+        timeRes.time = 10_300;
+        player.components.set(FireIntentComponent, {
+            shots: [
+                { seq: 2, weaponId: 'nova:128', seed: 2, exitIndex: 0 },
+                { seq: 3, weaponId: 'nova:128', seed: 3, exitIndex: 1 },
+            ],
+        });
+        world.step();
+        expect(shotsSpawned).toBe(2); // 2nd simultaneous copy blocked by immediate EMP jam!
+        expect(protState.portWarningsByKey.size).toBe(1);
+        expect(protState.portAggroByKey.size).toBe(0);
+        expect(isShipWeaponsJammed(protState, player, 'player', 10_300)).toBeTrue();
+        expect(player.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBe('nova:128');
+        expect(player.components.get(ArenaProtectionComponent)?.spawnProtected).toBeTrue();
+
+        // 3. After 1s EMP wears off, firing again inside 220u immediately escalates to 15s red aggro + live fire + docking denial!
+        timeRes.time = 11_400;
+        player.components.set(FireIntentComponent, {
+            shots: [{ seq: 4, weaponId: 'nova:128', seed: 4, exitIndex: 0 }],
+        });
+        world.step();
+        expect(protState.portAggroByKey.size).toBe(1);
+        expect(player.components.get(ArenaProtectionComponent)?.portAggroPlanetIds).toEqual(['nova:128']);
+        expect(player.components.get(ShieldComponent)!.current).toBeLessThan(200);
+        expect(auth.portHostileRemainingMs('nova:128')).toBeGreaterThan(0);
+
+        // 4. Server-owned NPC firing inside 220u via WeaponsSystem also gets EMP-warned & firing cut off!
+        const npc = new Entity('npc-bot');
+        npc.components.set(ShipComponent, { id: 'nova:144' });
+        npc.components.set(ConquestBotComponent, {
+            botId: 'bot-1', callsign: 'Tester', archetype: 'interceptor', personality: 'upgrader',
+            mode: 'gather', factionGovt: 129, homeSystem: 'nova:130', tier: 1,
+            gatheredCredits: 0, lastModeSwitchAt: 0, upgradePending: false,
+        });
+        npc.components.set(MultiplayerData, { owner: 'server' });
+        npc.components.set(MovementStateComponent, {
+            position: new Position(1_520, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        npc.components.set(ShieldComponent, new Stat({ current: 200, max: 200, min: 0, recharge: 0 }));
+        npc.components.set(ArmorComponent, new Stat({ current: 200, max: 200, min: 0, recharge: 0 }));
+        npc.components.set(IonizationComponent, new Stat({ current: 0, max: 100, min: 0, recharge: 0 }));
+        npc.components.set(WeaponsStateComponent, new Map([['nova:128', { count: 2, firing: true }]]));
+        npc.components.set(WeaponsComponent, new DefaultMap(getDefaultWeaponLocalState));
+        world.entities.set('npc-bot', npc);
+
+        timeRes.time = 11_500;
+        world.step();
+        expect(isShipWeaponsJammed(protState, npc, 'npc-bot', 11_500)).toBeTrue();
+        expect(npc.components.get(WeaponsStateComponent)?.get('nova:128')?.firing).toBeFalse();
+        expect(npc.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBe('nova:128');
     });
 });

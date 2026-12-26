@@ -20,6 +20,10 @@ import { ProvideAsync } from "nova_ecs/provide_async";
 import { Query } from 'nova_ecs/query';
 import { System } from 'nova_ecs/system';
 import { AnimationComponent } from './animation_plugin';
+import {
+    ArenaProtectionComponent,
+    isPlanetHostileToStatus,
+} from './arena_protection_component';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { ConquestBotComponent, getOrCreateConquestBotBrain, isArenaMode } from './conquest_config';
 import { ControlStateEvent } from './control_state_event';
@@ -175,6 +179,7 @@ export type LandingRejectionReason =
     | 'metadata-unavailable'
     | 'destroyed'
     | 'spaceport-unavailable'
+    | 'hostile-port'
     | 'aborted'
     | 'damaged';
 
@@ -275,7 +280,7 @@ export function landingDecision(
     currentTarget: string | undefined,
     candidate: LandingCandidate,
     velocitySquared: number,
-    options?: { allowUninhabited?: boolean },
+    options?: { allowUninhabited?: boolean; hostilePort?: boolean },
 ): LandingDecision {
     const allowUninhabited = options?.allowUninhabited ?? true;
     const needsClearance = !allowUninhabited || stellarUsesClearance(candidate);
@@ -291,6 +296,9 @@ export function landingDecision(
     if (candidate.canLand === undefined
         || candidate.inhabited === undefined) {
         return { action: 'refuse', reason: 'metadata-unavailable' };
+    }
+    if (options?.hostilePort) {
+        return { action: 'refuse', reason: 'hostile-port' };
     }
     if (candidate.distanceSquared > LANDING_RANGE_SQUARED) {
         return { action: 'refuse', reason: 'too-far' };
@@ -349,6 +357,8 @@ export function landingResultMessage(result: LandingResult): string {
             return `${name} has been destroyed.`;
         case 'spaceport-unavailable':
             return `${name}'s spaceport is unavailable.`;
+        case 'hostile-port':
+            return `${name} Port Control denies landing — security hostile!`;
         case 'aborted':
             return 'Landing aborted.';
         case 'damaged':
@@ -431,10 +441,12 @@ const AttemptLandingSystem = new System({
         Optional(ShieldComponent), Optional(DisabledComponent),
         Optional(JumpStateComponent), Optional(LandingStateComponent),
         Optional(WeaponsStateComponent), Optional(TimeResource),
-        PlayerShipSelector, Optional(PlayerStateComponent)] as const,
+        PlayerShipSelector, Optional(PlayerStateComponent),
+        Optional(ArenaProtectionComponent)] as const,
     step(allPlanets, { position, velocity }, planetTarget, landingInput,
         controls, emit, entity, destructionStarted, armor, shield, disabled,
-        jumpState, landingState, weaponsState, time, _player, playerState) {
+        jumpState, landingState, weaponsState, time, _player, playerState,
+        arenaProtection) {
         // Stellars this pilot destroyed are gone for them (not for others).
         const planets = targetableStellars(allPlanets, row => row[2].id, playerState);
         const input = updateLandingInput(
@@ -488,7 +500,10 @@ const AttemptLandingSystem = new System({
             planetTarget.target,
             candidate,
             velocity.lengthSquared,
-            { allowUninhabited: !isArenaMode(playerState) },
+            {
+                allowUninhabited: !isArenaMode(playerState),
+                hostilePort: isPlanetHostileToStatus(arenaProtection, candidate.id),
+            },
         );
         if (decision.action === 'land') {
             if (weaponsState) {
@@ -595,6 +610,7 @@ export const LandingLifecycleSystem = new System({
         Optional(DisabledComponent),
         Optional(JumpStateComponent),
         Optional(ConquestBotComponent),
+        Optional(ArenaProtectionComponent),
     ] as const,
     step(
         landing,
@@ -614,6 +630,7 @@ export const LandingLifecycleSystem = new System({
         disabled,
         jumpState,
         conquestBot,
+        arenaProtection,
     ) {
         const dtMs = time ? Math.max(0, time.delta_ms) : 1000 / 60;
         const dtSec = dtMs / 1_000;
@@ -638,7 +655,13 @@ export const LandingLifecycleSystem = new System({
         if (isServerObservingPlayer) {
             if (
                 landing.phase === 'descending'
-                && (destructionStarted || disabled || (armor && armor.current <= 0) || jumpState)
+                && (
+                    destructionStarted
+                    || disabled
+                    || (armor && armor.current <= 0)
+                    || jumpState
+                    || isPlanetHostileToStatus(arenaProtection, landing.planetId)
+                )
             ) {
                 entity.components.delete(LandingStateComponent);
             }
@@ -660,6 +683,27 @@ export const LandingLifecycleSystem = new System({
             if (landingInput) {
                 landingInput.watchStartedAt = undefined;
                 landingInput.lastObservedHp = undefined;
+            }
+            return;
+        }
+
+        if (isPlanetHostileToStatus(arenaProtection, landing.planetId)) {
+            entity.components.delete(LandingStateComponent);
+            if (landingInput) {
+                landingInput.watchStartedAt = undefined;
+                landingInput.lastObservedHp = undefined;
+            }
+            if (isLocalPlayer) {
+                const planetEntity = entities.get(landing.planetUuid);
+                const planetName = planetEntity?.components.get(PlanetComponent)?.name
+                    ?? planetEntity?.components.get(PlanetDataComponent)?.name
+                    ?? landing.planetId;
+                emit(LandingResultEvent, {
+                    outcome: 'rejected',
+                    reason: 'hostile-port',
+                    planetName,
+                });
+                emit(SoundEvent, { id: 'nova:153' });
             }
             return;
         }
