@@ -19,6 +19,7 @@ Two clean stages (both strictly local CPU, zero STE, lossless checkpoint resume)
 
 import argparse
 import base64
+import copy
 import json
 import math
 import os
@@ -36,6 +37,17 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pure_bitnet_morris import PureBitLinear
+from rl_algo_kit import (
+    HLGaussCodec,
+    apply_phase_and_twin_norm,
+    aspo_factorized_flight_loss,
+    bl_sign_in,
+    cispo_shop_loss,
+    compute_dtvb_smdp_returns,
+    encoder_equilibrium_loss,
+    exact_flight_kl,
+    sample_event_stratified_windows,
+)
 
 # Exact dimensions matching `nova/src/nova_plugin/conquest/unified_ffa_brain.ts` (v5!)
 UNIFIED_CORE_DIM = 60
@@ -146,6 +158,11 @@ class UnifiedFfaPureBitNet(nn.Module):
         shop_h: int = UNIFIED_SHOP_H,
         signed_enc: bool = False,
         v12: bool = False,
+        hl_gauss: bool = False,
+        dtvb_smdp: bool = False,
+        bl_sign: bool = False,
+        morris_snr: bool = False,
+        ppg_aux: bool = False,
     ):
         super().__init__()
         self.res_h = res_h
@@ -156,6 +173,13 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.signed_enc = signed_enc
         self.morris_alpha = morris_alpha
         self.v12 = v12
+        self.hl_gauss = hl_gauss
+        self.dtvb_smdp = dtvb_smdp
+        self.bl_sign = bl_sign
+        self.morris_snr = morris_snr
+        self.ppg_aux = ppg_aux
+        self.hl_codec = HLGaussCodec(num_bins=51, v_min=-4.0, v_max=4.5, sigma_ratio=0.75) if hl_gauss else None
+        self.use_phase_critic = bool(hl_gauss or dtvb_smdp)
         self.core_dim = UNIFIED_V12_CORE_DIM if v12 else UNIFIED_CORE_DIM
         self.max_planets = UNIFIED_V12_MAX_PLANETS if v12 else UNIFIED_MAX_PLANETS
         self.planet_dim = UNIFIED_V12_PLANET_DIM if v12 else UNIFIED_PLANET_DIM
@@ -218,7 +242,7 @@ class UnifiedFfaPureBitNet(nn.Module):
             use_pe3=True,
         )
         self.fc1 = PureBitLinear(UNIFIED_TRUNK_IN, res_h, bias=True, **kw)
-        self.gru_ih = PureBitLinear(res_h, 3 * gru_h, bias=True, **kw)
+        self.gru_ih = PureBitLinear(res_h, 3 * gru_h, bias=True, pe3_groups=(3 if morris_snr else 1), **kw)
         self.gru_hh = nn.Linear(gru_h, 3 * gru_h, bias=True)
         self.fc2 = PureBitLinear(res_h, res_h, bias=True, **kw)
         self.fc_g = PureBitLinear(gru_h, res_h, bias=False, **kw)
@@ -249,15 +273,31 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.sh2 = nn.Linear(shop_h, 1)
 
         # Training-only Critics (never exported to JS!)
-        self.v_in = nn.Linear(UNIFIED_TRUNK_IN + gru_h, 128)
+        v_in_dim = UNIFIED_TRUNK_IN + gru_h + (4 if self.use_phase_critic else 0)
+        v_bins = self.hl_codec.num_bins if self.hl_codec is not None else 1
+        v_horizons = 2 if dtvb_smdp else 1
+        self.v_in = nn.Linear(v_in_dim, 128)
         self.v_r1 = nn.Linear(128, 128)
-        self.v_out = nn.Linear(128, 1)
+        self.v_out = nn.Linear(128, v_bins * v_horizons)
 
         self.vd_in = nn.Linear(gru_h + UNIFIED_DOCK_DIM, 64)
-        self.vd_out = nn.Linear(64, 1)
+        self.vd_out = nn.Linear(64, v_bins)
 
         self.vsh_in = nn.Linear(gru_h + 2 * self.shop_dim, 64)
-        self.vsh_out = nn.Linear(64, 1)
+        self.vsh_out = nn.Linear(64, v_bins)
+
+        if self.hl_gauss:
+            nn.init.zeros_(self.v_out.weight)
+            nn.init.zeros_(self.v_out.bias)
+            nn.init.zeros_(self.vd_out.weight)
+            nn.init.zeros_(self.vd_out.bias)
+            nn.init.zeros_(self.vsh_out.weight)
+            nn.init.zeros_(self.vsh_out.bias)
+
+        self.v_aux = nn.Linear(res_h + gru_h, v_bins) if ppg_aux else None
+        if self.v_aux is not None and self.hl_gauss:
+            nn.init.zeros_(self.v_aux.weight)
+            nn.init.zeros_(self.v_aux.bias)
 
     def morris_layers(self) -> list[PureBitLinear]:
         layers = [self.fc1, self.gru_ih, self.fc2, self.fc_g, self.fc2b]
@@ -266,7 +306,7 @@ class UnifiedFfaPureBitNet(nn.Module):
         return layers
 
     def critic_params(self):
-        return (
+        params = (
             list(self.v_in.parameters())
             + list(self.v_r1.parameters())
             + list(self.v_out.parameters())
@@ -275,6 +315,9 @@ class UnifiedFfaPureBitNet(nn.Module):
             + list(self.vsh_in.parameters())
             + list(self.vsh_out.parameters())
         )
+        if self.v_aux is not None:
+            params += list(self.v_aux.parameters())
+        return params
 
     def _enc_set1(self, obs, cnt_off, data_off, max_n, item_d, l1, l2, la):
         B = obs.shape[0]
@@ -326,18 +369,23 @@ class UnifiedFfaPureBitNet(nn.Module):
 
     def step_flight(self, obs: torch.Tensor, h_prev: torch.Tensor, intent_idx: torch.Tensor | None = None):
         z = self.encode_trunk(obs)
-        h1 = centered_rms_norm_silu(self.fc1(z))
-        gi = self.gru_ih(h1)
+        z_in = bl_sign_in(z, self.training) if self.bl_sign else z
+        h1 = centered_rms_norm_silu(self.fc1(z_in))
+        h1_in = bl_sign_in(h1, self.training) if self.bl_sign else h1
+        gi = self.gru_ih(h1_in)
         gh = self.gru_hh(h_prev)
         G = self.gru_h
         r = torch.sigmoid(gi[:, :G] + gh[:, :G])
         zg = torch.sigmoid(gi[:, G : 2 * G] + gh[:, G : 2 * G])
         n = torch.tanh(gi[:, 2 * G :] + r * gh[:, 2 * G :])
         h_next = (1.0 - zg) * n + zg * h_prev
-        h2 = h1 + centered_rms_norm_silu(self.fc2(h1) + self.fc_g(h_next))
-        h3 = h2 + centered_rms_norm_silu(self.fc2b(h2))
+        h_next_in = bl_sign_in(h_next, self.training) if self.bl_sign else h_next
+        h2 = h1 + centered_rms_norm_silu(self.fc2(h1_in) + self.fc_g(h_next_in))
+        h2_in = bl_sign_in(h2, self.training) if self.bl_sign else h2
+        h3 = h2 + centered_rms_norm_silu(self.fc2b(h2_in))
         if self.fc2c is not None:
-            h3 = h3 + centered_rms_norm_silu(self.fc2c(h3))
+            h3_in = bl_sign_in(h3, self.training) if self.bl_sign else h3
+            h3 = h3 + centered_rms_norm_silu(self.fc2c(h3_in))
 
         int_logits = self.int_h(h3) + self.int_g(h_next) + self.int_core(obs[:, :self.core_dim])
         if intent_idx is None:
@@ -348,6 +396,7 @@ class UnifiedFfaPureBitNet(nn.Module):
         skip_w = self.fc_skip[intent_idx]  # [B, act_dim, core_dim]
         skip_out = torch.bmm(skip_w, obs[:, :self.core_dim].unsqueeze(-1)).squeeze(-1)
         logits = self.fc_flight(h_fl) + self.fc_g_out(h_next) + skip_out + self.int_flight_bias[intent_idx]
+        self._last_h3 = h3
         return logits, int_logits, h_next, z
 
     def forward_flight_seq(
@@ -356,12 +405,21 @@ class UnifiedFfaPureBitNet(nn.Module):
         new_ep_seq: torch.Tensor,
         h0: torch.Tensor,
         intent_seq: torch.Tensor | None = None,
+        burn_in: int = 0,
+        return_h3: bool = False,
     ):
-        """obs_seq: [B, T, 205], new_ep_seq: [B, T], h0: [B, 32], intent_seq: [B, T] long."""
-        B, T, _ = obs_seq.shape
+        """obs_seq: [B, burn_in+T, O], new_ep_seq: [B, burn_in+T], h0: [B, G], intent_seq: [B, burn_in+T]."""
+        B, T_tot, _ = obs_seq.shape
         h = h0
-        lgs, ilgs, hs, zs = [], [], [], []
-        for t in range(T):
+        if burn_in > 0:
+            with torch.no_grad():
+                for t in range(burn_in):
+                    h = h * (1.0 - new_ep_seq[:, t : t + 1])
+                    it = intent_seq[:, t] if intent_seq is not None else None
+                    _, _, h, _ = self.step_flight(obs_seq[:, t], h, it)
+            h = h.detach()
+        lgs, ilgs, hs, zs, h3s = [], [], [], [], []
+        for t in range(burn_in, T_tot):
             h = h * (1.0 - new_ep_seq[:, t : t + 1])
             it = intent_seq[:, t] if intent_seq is not None else None
             lg, ilg, h, z = self.step_flight(obs_seq[:, t], h, it)
@@ -369,7 +427,12 @@ class UnifiedFfaPureBitNet(nn.Module):
             ilgs.append(ilg)
             hs.append(h)
             zs.append(z)
-        return torch.stack(lgs, 1), torch.stack(ilgs, 1), torch.stack(hs, 1), torch.stack(zs, 1)
+            if return_h3:
+                h3s.append(self._last_h3)
+        out = (torch.stack(lgs, 1), torch.stack(ilgs, 1), torch.stack(hs, 1), torch.stack(zs, 1))
+        if return_h3:
+            return (*out, torch.stack(h3s, 1))
+        return out
 
     def dock_logit(self, h: torch.Tensor, dock_obs: torch.Tensor) -> torch.Tensor:
         x = torch.cat([h, dock_obs], dim=-1)
@@ -382,20 +445,87 @@ class UnifiedFfaPureBitNet(nn.Module):
         x = torch.cat([h_exp, cand_feats], dim=-1)
         return self.sh2(F.silu(self.sh1(x))).squeeze(-1)
 
-    def value_space(self, z: torch.Tensor, h: torch.Tensor) -> torch.Tensor:
-        v0 = rms_norm_silu(self.v_in(torch.cat([z.detach(), h.detach()], dim=-1)))
-        return self.v_out(v0 + rms_norm_silu(self.v_r1(v0))).squeeze(-1)
+    def value_space_raw(self, z: torch.Tensor, h: torch.Tensor, phase_oh: torch.Tensor | None = None) -> torch.Tensor:
+        parts = [z.detach(), h.detach()]
+        if self.use_phase_critic:
+            if phase_oh is None:
+                phase_oh = z.new_zeros((z.shape[0], 4))
+            parts.append(phase_oh)
+        v0 = rms_norm_silu(self.v_in(torch.cat(parts, dim=-1)))
+        return self.v_out(v0 + rms_norm_silu(self.v_r1(v0)))
+
+    def value_space(self, z: torch.Tensor, h: torch.Tensor, phase_oh: torch.Tensor | None = None) -> torch.Tensor:
+        raw = self.value_space_raw(z, h, phase_oh)
+        if self.hl_codec is not None:
+            K = self.hl_codec.num_bins
+            return self.hl_codec.expected_value(raw[:, :K])
+        return raw[:, 0]
+
+    def value_space_dual(self, z: torch.Tensor, h: torch.Tensor, phase_oh: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        raw = self.value_space_raw(z, h, phase_oh)
+        if self.hl_codec is not None:
+            K = self.hl_codec.num_bins
+            vf = self.hl_codec.expected_value(raw[:, :K])
+            vs = self.hl_codec.expected_value(raw[:, K : 2 * K]) if self.dtvb_smdp else vf
+            return vf, vs
+        vf = raw[:, 0]
+        vs = raw[:, 1] if self.dtvb_smdp else vf
+        return vf, vs
+
+    def value_space_loss(
+        self,
+        z: torch.Tensor,
+        h: torch.Tensor,
+        ret_fast: torch.Tensor,
+        ret_slow: torch.Tensor | None = None,
+        phase_oh: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        raw = self.value_space_raw(z, h, phase_oh)
+        if self.hl_codec is not None:
+            K = self.hl_codec.num_bins
+            loss = self.hl_codec.loss(raw[:, :K], ret_fast)
+            if self.dtvb_smdp and ret_slow is not None:
+                loss = loss + 0.5 * self.hl_codec.loss(raw[:, K : 2 * K], ret_slow)
+            return loss
+        loss = F.mse_loss(raw[:, 0], ret_fast.reshape(-1))
+        if self.dtvb_smdp and ret_slow is not None:
+            loss = loss + 0.5 * F.mse_loss(raw[:, 1], ret_slow.reshape(-1))
+        return loss
+
+    def value_dock_raw(self, h: torch.Tensor, dock_obs: torch.Tensor) -> torch.Tensor:
+        v0 = rms_norm_silu(self.vd_in(torch.cat([h.detach(), dock_obs], dim=-1)))
+        return self.vd_out(v0)
 
     def value_dock(self, h: torch.Tensor, dock_obs: torch.Tensor) -> torch.Tensor:
-        v0 = rms_norm_silu(self.vd_in(torch.cat([h.detach(), dock_obs], dim=-1)))
-        return self.vd_out(v0).squeeze(-1)
+        raw = self.value_dock_raw(h, dock_obs)
+        if self.hl_codec is not None:
+            return self.hl_codec.expected_value(raw)
+        return raw.squeeze(-1)
 
-    def value_shop(self, h: torch.Tensor, cand_feats: torch.Tensor, sh_msk: torch.Tensor) -> torch.Tensor:
+    def value_dock_loss(self, h: torch.Tensor, dock_obs: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        raw = self.value_dock_raw(h, dock_obs)
+        if self.hl_codec is not None:
+            return self.hl_codec.loss(raw, targets)
+        return F.mse_loss(raw.squeeze(-1), targets)
+
+    def value_shop_raw(self, h: torch.Tensor, cand_feats: torch.Tensor, sh_msk: torch.Tensor) -> torch.Tensor:
         mf = sh_msk.unsqueeze(-1).float()
         c_mean = (cand_feats * mf).sum(dim=1) / mf.sum(dim=1).clamp(min=1.0)
         c_max = cand_feats.masked_fill(~sh_msk.unsqueeze(-1), -1e9).max(dim=1).values
         v0 = rms_norm_silu(self.vsh_in(torch.cat([h.detach(), c_mean, c_max], dim=-1)))
-        return self.vsh_out(v0).squeeze(-1)
+        return self.vsh_out(v0)
+
+    def value_shop(self, h: torch.Tensor, cand_feats: torch.Tensor, sh_msk: torch.Tensor) -> torch.Tensor:
+        raw = self.value_shop_raw(h, cand_feats, sh_msk)
+        if self.hl_codec is not None:
+            return self.hl_codec.expected_value(raw)
+        return raw.squeeze(-1)
+
+    def value_shop_loss(self, h: torch.Tensor, cand_feats: torch.Tensor, sh_msk: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        raw = self.value_shop_raw(h, cand_feats, sh_msk)
+        if self.hl_codec is not None:
+            return self.hl_codec.loss(raw, targets)
+        return F.mse_loss(raw.squeeze(-1), targets)
 
     def clamp_morris_scales(self, min_scale: float = 0.01):
         with torch.no_grad():
@@ -1088,6 +1218,32 @@ def run_phase1_ppo(
     opt_shop = torch.optim.Adam(shop_params, lr=args.shop_lr)
     opt_critic = torch.optim.Adam(critic_params, lr=args.critic_lr)
 
+    # Polyak-EMA target space critic for exact alive-timeout bootstrapping (--dtvb-smdp / --hl-gauss)
+    ema_v_in = copy.deepcopy(model.v_in)
+    ema_v_r1 = copy.deepcopy(model.v_r1)
+    ema_v_out = copy.deepcopy(model.v_out)
+    for m_ema in (ema_v_in, ema_v_r1, ema_v_out):
+        for p in m_ema.parameters():
+            p.requires_grad_(False)
+
+    def eval_ema_space_dual(z_b: torch.Tensor, h_b: torch.Tensor, ph_b: torch.Tensor | None):
+        parts = [z_b, h_b]
+        if model.use_phase_critic:
+            parts.append(ph_b if ph_b is not None else z_b.new_zeros((z_b.shape[0], 4)))
+        v0 = rms_norm_silu(ema_v_in(torch.cat(parts, dim=-1)))
+        raw = ema_v_out(v0 + rms_norm_silu(ema_v_r1(v0)))
+        if model.hl_codec is not None:
+            K = model.hl_codec.num_bins
+            vf = model.hl_codec.expected_value(raw[:, :K])
+            vs = model.hl_codec.expected_value(raw[:, K : 2 * K]) if model.dtvb_smdp else vf
+            return vf, vs
+        return raw[:, 0], (raw[:, 1] if model.dtvb_smdp else raw[:, 0])
+
+    twin_alpha_fl = 0.5
+    twin_alpha_sh = 0.5
+    phase_to_id = {"early": 0, "midgame": 1, "endgame": 2, "skirmish": 3}
+    ppg_buf: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
     t0 = time.time()
     total_updates = start_update + args.ppo_updates
 
@@ -1112,6 +1268,7 @@ def run_phase1_ppo(
         # Roll out parallel 16-bot real-retail matches!
         t_roll = time.time()
         reqs = []
+        req_phases = []
         rel_upd = upd - start_update
         for w_i in range(args.matches_per_update):
             if rel_upd <= args.curriculum_updates:
@@ -1131,16 +1288,35 @@ def run_phase1_ppo(
                     opp_m = "league"
                 else:
                     opp_m = "champion_mix"
-            is_skirm = args.skirmish_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers)
-            is_endg = (not is_skirm) and args.endgame_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers - args.endgame_workers)
-            is_mid = (not is_skirm) and (not is_endg) and args.midgame_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers - args.endgame_workers - args.midgame_workers)
-            phase = "skirmish" if is_skirm else ("endgame" if is_endg else ("midgame" if is_mid else "early"))
-            dur = args.skirmish_sec if is_skirm else (args.endgame_sec if is_endg else (args.midgame_sec if is_mid else args.rollout_sec))
+            if args.twin_crn:
+                # Pair workers (0,1), (2,3), ... with IDENTICAL (worldSeed, startPhase, durationSec) & distinct actSeed!
+                pair_i = w_i // 2
+                n_pairs = max(1, args.matches_per_update // 2)
+                if args.endgame_workers > 0 and pair_i == n_pairs - 1 and n_pairs >= 2:
+                    phase, dur = "endgame", args.endgame_sec
+                elif args.midgame_workers > 0 and pair_i == n_pairs - 2 and n_pairs >= 3:
+                    phase, dur = "midgame", args.midgame_sec
+                elif args.skirmish_workers > 0 and pair_i == n_pairs - 1:
+                    phase, dur = "skirmish", args.skirmish_sec
+                else:
+                    phase, dur = "early", args.rollout_sec
+                world_seed = 50000 + upd * 97 + pair_i * 29
+                act_seed = 900000 + upd * 131 + w_i * 17
+            else:
+                is_skirm = args.skirmish_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers)
+                is_endg = (not is_skirm) and args.endgame_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers - args.endgame_workers)
+                is_mid = (not is_skirm) and (not is_endg) and args.midgame_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers - args.endgame_workers - args.midgame_workers)
+                phase = "skirmish" if is_skirm else ("endgame" if is_endg else ("midgame" if is_mid else "early"))
+                dur = args.skirmish_sec if is_skirm else (args.endgame_sec if is_endg else (args.midgame_sec if is_mid else args.rollout_sec))
+                world_seed = 50000 + upd * 97 + w_i * 13
+                act_seed = world_seed
+            req_phases.append(phase_to_id[phase])
             reqs.append({
                 "cmd": "rollout",
                 "weightsPath": str(live_weights_path),
                 "outBinPath": str(rollout_dir / f"r_{w_i}.bin"),
-                "seed": 50000 + upd * 97 + w_i * 13,
+                "seed": world_seed,
+                "actSeed": act_seed,
                 "durationSec": dur,
                 "unifiedCount": args.unified_per_match,
                 "oppMode": opp_m,
@@ -1154,7 +1330,7 @@ def run_phase1_ppo(
         res = pool.map_requests(reqs)
         roll_s = time.time() - t_roll
 
-        # Load & concatenate all trajectories (with offset-adjusted flightIdx!)
+        # Load & concatenate all trajectories (with match_id, phase_id, and clock tracking!)
         G = model.gru_h
         O = model.obs_dim
         A = model.flight_act_dim
@@ -1170,21 +1346,52 @@ def run_phase1_ppo(
         sh_fidx_col = sh_nc_col + 6
 
         fl_list, dk_list, sh_list = [], [], []
+        fl_match_list, fl_phase_list, fl_clock_list = [], [], []
+        dk_match_list, dk_phase_list = [], []
+        sh_match_list, sh_phase_list = [], []
         base_fl = 0
         for w_i in range(args.matches_per_update):
             fl, dk, sh = read_binary_dataset(rollout_dir / f"r_{w_i}.bin")
+            ph_id = req_phases[w_i]
+            n_w = fl.shape[0]
+            if n_w > 0:
+                fl_match_list.append(np.full(n_w, w_i, dtype=np.int32))
+                fl_phase_list.append(np.full(n_w, ph_id, dtype=np.int32))
+                # Reconstruct episode clock per trajectory segment
+                dts_w = np.clip(fl[:, fl_tail + 1], 0.01, 5.0)
+                is_new_w = fl[:, fl_tail + 3]
+                clk_w = np.zeros(n_w, dtype=np.float32)
+                c_acc = 0.0
+                for ii in range(n_w):
+                    if is_new_w[ii] > 0.5:
+                        c_acc = 0.0
+                    c_acc += float(dts_w[ii])
+                    clk_w[ii] = c_acc
+                fl_clock_list.append(clk_w)
             if dk.shape[0] > 0:
                 dk[:, dk_fidx_col] = np.where(dk[:, dk_fidx_col] >= 0, dk[:, dk_fidx_col] + base_fl, -1)
+                dk_match_list.append(np.full(dk.shape[0], w_i, dtype=np.int32))
+                dk_phase_list.append(np.full(dk.shape[0], ph_id, dtype=np.int32))
             if sh.shape[0] > 0:
                 sh[:, sh_fidx_col] = np.where(sh[:, sh_fidx_col] >= 0, sh[:, sh_fidx_col] + base_fl, -1)
+                sh_match_list.append(np.full(sh.shape[0], w_i, dtype=np.int32))
+                sh_phase_list.append(np.full(sh.shape[0], ph_id, dtype=np.int32))
             fl_list.append(fl)
             dk_list.append(dk)
             sh_list.append(sh)
-            base_fl += fl.shape[0]
+            base_fl += n_w
 
         fl_all = np.concatenate(fl_list, axis=0)
         dk_all = np.concatenate(dk_list, axis=0)
         sh_all = np.concatenate(sh_list, axis=0)
+        fl_match_np = np.concatenate(fl_match_list, axis=0) if fl_match_list else np.zeros(0, dtype=np.int32)
+        fl_phase_np = np.concatenate(fl_phase_list, axis=0) if fl_phase_list else np.zeros(0, dtype=np.int32)
+        fl_clock_np = np.concatenate(fl_clock_list, axis=0) if fl_clock_list else np.zeros(0, dtype=np.float32)
+        dk_match_np = np.concatenate(dk_match_list, axis=0) if dk_match_list else np.zeros(0, dtype=np.int32)
+        dk_phase_np = np.concatenate(dk_phase_list, axis=0) if dk_phase_list else np.zeros(0, dtype=np.int32)
+        sh_match_np = np.concatenate(sh_match_list, axis=0) if sh_match_list else np.zeros(0, dtype=np.int32)
+        sh_phase_np = np.concatenate(sh_phase_list, axis=0) if sh_phase_list else np.zeros(0, dtype=np.int32)
+
         N = fl_all.shape[0]
         if N < 256:
             print(f"[Phase 1] upd {upd}: too few flight steps ({N}), skipping", flush=True)
@@ -1194,28 +1401,77 @@ def run_phase1_ppo(
         gru_t = torch.from_numpy(fl_all[:, O : O + G])
         raw_old_t = torch.from_numpy(fl_all[:, O + G : O + G + A])
         act_t = torch.from_numpy(fl_all[:, O + G + A : O + G + 2 * A])
+        phase_oh_t = F.one_hot(torch.from_numpy(fl_phase_np).long().clamp(0, 3), num_classes=4).float()
 
-        # Compute exact space critic values + old log-probs under exact sampling dist!
+        # Compute exact space critic values (+ cache z_all when --stratified-r2d2 for 100%-data critic training!)
         with torch.no_grad():
-            vals_np = np.zeros(N, dtype=np.float32)
+            vf_np = np.zeros(N, dtype=np.float32)
+            vs_np = np.zeros(N, dtype=np.float32)
+            vf_ema_np = np.zeros(N, dtype=np.float32)
+            vs_ema_np = np.zeros(N, dtype=np.float32)
+            z_all_cache = torch.empty((N, UNIFIED_TRUNK_IN), dtype=torch.float32) if args.stratified_r2d2 else None
             for s in range(0, N, 2048):
                 e = min(N, s + 2048)
                 z_b = model.encode_trunk(obs_t[s:e])
-                vals_np[s:e] = model.value_space(z_b, gru_t[s:e]).numpy()
+                if z_all_cache is not None:
+                    z_all_cache[s:e] = z_b
+                ph_b = phase_oh_t[s:e] if model.use_phase_critic else None
+                vf_b, vs_b = model.value_space_dual(z_b, gru_t[s:e], ph_b)
+                vf_np[s:e] = vf_b.numpy()
+                vs_np[s:e] = vs_b.numpy()
+                if args.dtvb_smdp or args.hl_gauss:
+                    vfe_b, vse_b = eval_ema_space_dual(z_b, gru_t[s:e], ph_b)
+                    vf_ema_np[s:e] = vfe_b.numpy()
+                    vs_ema_np[s:e] = vse_b.numpy()
 
-            # Old log-prob of sampled flight actions:
-            inv_bt = 1.0 / max(0.2, bern_temp)
-            d_turn_old = torch.distributions.Normal(raw_old_t[:, 0], turn_std)
-            d_bern_old = torch.distributions.Bernoulli(logits=(raw_old_t[:, 1:] * inv_bt).clamp(-14.0, 14.0))
-            old_logp_fl = d_turn_old.log_prob(act_t[:, 0]) + d_bern_old.log_prob(act_t[:, 1:]).sum(dim=-1)
+        if args.dtvb_smdp or args.hl_gauss:
+            adv_np, ret_fast_np, ret_slow_np, dk_ret_np, sh_ret_np = compute_dtvb_smdp_returns(
+                fl_all, dk_all, sh_all, vf_np, vs_np, vf_ema_np, vs_ema_np,
+                gru_h=G, obs_dim=O, act_dim=A, shop_dim=SD, max_shop_cands=MC,
+                tau_flight=args.tau_flight, tau_macro=args.tau_shop, tau_bridge=20.0,
+                use_value_bridge=args.dtvb_smdp,
+            )
+            ret_np = ret_fast_np
+        else:
+            adv_np, ret_np, dk_ret_np, sh_ret_np = compute_continuous_time_gae_and_returns(
+                fl_all, dk_all, sh_all, vf_np,
+                gru_h=G, obs_dim=O, act_dim=A, shop_dim=SD, max_shop_cands=MC,
+                tau_flight=args.tau_flight, tau_shop=args.tau_shop,
+            )
+            ret_slow_np = ret_np
 
-        adv_np, ret_np, dk_ret_np, sh_ret_np = compute_continuous_time_gae_and_returns(
-            fl_all, dk_all, sh_all, vals_np,
-            gru_h=G, obs_dim=O, act_dim=A, shop_dim=SD, max_shop_cands=MC,
-            tau_flight=args.tau_flight, tau_shop=args.tau_shop,
-        )
-        adv_t = torch.from_numpy((adv_np - adv_np.mean()) / (adv_np.std() + 1e-6))
+        # Critic Explained Variance diagnostic (tracks how accurate value_space actually is!)
+        ev_var = float(np.var(ret_np))
+        critic_ev = 1.0 - float(np.var(ret_np - vf_np)) / max(1e-6, ev_var) if ev_var > 1e-6 else 0.0
+
+        # Advantage normalization: Twin-Seed CRN + Per-Phase Norm (or legacy global norm for B0 baseline)
+        twin_corr = 0.0
+        if args.twin_crn or args.dtvb_smdp or args.hl_gauss:
+            adv_norm_np, twin_corr, twin_alpha_fl = apply_phase_and_twin_norm(
+                adv_np, fl_match_np, fl_phase_np, fl_clock_np,
+                paired_twins=args.twin_crn, alpha_ema=twin_alpha_fl,
+            )
+            adv_t = torch.from_numpy(adv_norm_np)
+        else:
+            adv_t = torch.from_numpy((adv_np - adv_np.mean()) / (adv_np.std() + 1e-6))
         ret_t = torch.from_numpy(ret_np)
+        ret_slow_t = torch.from_numpy(ret_slow_np)
+
+        # 100%-data fast critic pass on cached (z, h, phase_oh) when --stratified-r2d2 is enabled (<0.5s!)
+        if z_all_cache is not None:
+            perm_c = torch.randperm(N)
+            for s in range(0, N, 2048):
+                c_idx = perm_c[s : s + 2048]
+                if c_idx.numel() < 32:
+                    continue
+                opt_critic.zero_grad()
+                loss_c = model.value_space_loss(
+                    z_all_cache[c_idx], gru_t[c_idx], ret_t[c_idx], ret_slow_t[c_idx],
+                    phase_oh_t[c_idx] if model.use_phase_critic else None,
+                )
+                loss_c.backward()
+                torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
+                opt_critic.step()
 
         # Prepare Dock & Shop tensors
         dk_h_t = torch.from_numpy(dk_all[:, :G])
@@ -1230,50 +1486,102 @@ def run_phase1_ppo(
         sh_act_t = torch.from_numpy(sh_all[:, sh_act_col].astype(np.int64))
         sh_oldlp_t = torch.from_numpy(sh_all[:, sh_oldlp_col])
         sh_ret_t = torch.from_numpy(sh_ret_np)
-        if sh_ret_t.numel() > 1:
-            sh_adv_t = (sh_ret_t - sh_ret_t.mean()) / (sh_ret_t.std() + 1e-5)
-        else:
-            sh_adv_t = torch.zeros_like(sh_ret_t)
 
-        # Reshape contiguous Flight rollout into [N_seq, T=16] chunks for TRUE Recurrent GRU BPTT PPO!
+        # Build sequence windows [max_seqs, burn_in + T] (either event-stratified R2D2 or uniform contiguous)
         T = args.ppo_seq_len
-        n_seq = N // T
-        use_n = n_seq * T
-        if n_seq < 16:
-            print(f"[Phase 1] upd {upd}: too few flight seqs ({n_seq}), skipping", flush=True)
-            continue
+        K_burn = max(0, int(args.burn_in))
+        win_len = K_burn + T
+        new_all_t = torch.from_numpy(fl_all[:, fl_tail + 3])
+        int_all_t = torch.from_numpy(np.clip(np.round(fl_all[:, fl_tail + 4]).astype(np.int64), 0, UNIFIED_INTENT_DIM - 1))
+        int_res_all_t = torch.from_numpy(fl_all[:, fl_tail + 5])
 
-        obs_seq = obs_t[:use_n].view(n_seq, T, O)
-        h0_seq = gru_t[:use_n].view(n_seq, T, G)[:, 0, :]
-        act_seq = act_t[:use_n].view(n_seq, T, A)
-        adv_seq = adv_t[:use_n].view(n_seq, T)
-        ret_seq = ret_t[:use_n].view(n_seq, T)
-        new_seq = torch.from_numpy(fl_all[:use_n, fl_tail + 3]).view(n_seq, T)
-        int_seq = torch.from_numpy(np.clip(np.round(fl_all[:use_n, fl_tail + 4]).astype(np.int64), 0, UNIFIED_INTENT_DIM - 1)).view(n_seq, T)
-        int_res_seq = torch.from_numpy(fl_all[:use_n, fl_tail + 5]).view(n_seq, T)
+        if args.stratified_r2d2 or K_burn > 0:
+            max_seqs_target = max(16, args.max_fl_samples // T)
+            if args.stratified_r2d2:
+                starts_np, is_w_np = sample_event_stratified_windows(
+                    N, T, K_burn, max_seqs_target,
+                    adv_np, fl_all[:, fl_tail + 0], fl_all[:, fl_tail + 2], fl_all[:, fl_tail + 5],
+                )
+            else:
+                all_s = np.arange(0, max(0, N - win_len + 1), T, dtype=np.int64)
+                if all_s.shape[0] > max_seqs_target:
+                    perm_s = np.random.choice(all_s.shape[0], size=max_seqs_target, replace=False)
+                    starts_np = all_s[perm_s]
+                else:
+                    starts_np = all_s
+                is_w_np = np.ones(starts_np.shape[0], dtype=np.float32)
+            n_sel = int(starts_np.shape[0])
+            if n_sel < 16:
+                print(f"[Phase 1] upd {upd}: too few flight seqs ({n_sel}), skipping", flush=True)
+                continue
+            off_w = np.arange(win_len, dtype=np.int64)[None, :] + starts_np[:, None]
+            off_t = off_w[:, K_burn:]
+            obs_seq = obs_t[off_w]
+            h0_seq = gru_t[starts_np]
+            new_seq = new_all_t[off_w]
+            int_seq_full = int_all_t[off_w]
+            int_seq = int_all_t[off_t]
+            int_res_seq = int_res_all_t[off_t]
+            act_seq = act_t[off_t]
+            adv_seq = adv_t[off_t]
+            ret_seq = ret_t[off_t]
+            ret_slow_seq = ret_slow_t[off_t]
+            ph_seq = phase_oh_t[off_t]
+            seq_is_w_t = torch.from_numpy(is_w_np)
+            sel_seqs = torch.arange(n_sel)
+            max_seqs = n_sel
+        else:
+            n_seq = N // T
+            use_n = n_seq * T
+            if n_seq < 16:
+                print(f"[Phase 1] upd {upd}: too few flight seqs ({n_seq}), skipping", flush=True)
+                continue
+            obs_seq = obs_t[:use_n].view(n_seq, T, O)
+            h0_seq = gru_t[:use_n].view(n_seq, T, G)[:, 0, :]
+            act_seq = act_t[:use_n].view(n_seq, T, A)
+            adv_seq = adv_t[:use_n].view(n_seq, T)
+            ret_seq = ret_t[:use_n].view(n_seq, T)
+            ret_slow_seq = ret_slow_t[:use_n].view(n_seq, T)
+            ph_seq = phase_oh_t[:use_n].view(n_seq, T, 4)
+            new_seq = new_all_t[:use_n].view(n_seq, T)
+            int_seq_full = int_all_t[:use_n].view(n_seq, T)
+            int_seq = int_seq_full
+            int_res_seq = int_res_all_t[:use_n].view(n_seq, T)
+            max_seqs = min(n_seq, args.max_fl_samples // T)
+            sel_seqs = torch.randperm(n_seq)[:max_seqs]
+            seq_is_w_t = None
 
-        # Compute EXACT initial PyTorch log-probs (Flight + Intent chain rule, ZERO STE!)
-        # so ratio == 1.0000 and approx_kl == 0.0000 on minibatch 0!
+        # Compute EXACT initial PyTorch logits & log-probs on `sel_seqs` (ratio == 1.0000 on minibatch 0!)
+        inv_bt = 1.0 / max(0.2, bern_temp)
         with torch.no_grad():
-            inv_bt = 1.0 / max(0.2, bern_temp)
-            old_lp_chunks = []
-            for s0 in range(0, n_seq, 256):
-                e0 = min(n_seq, s0 + 256)
-                lg0, ilg0, _, _ = model.forward_flight_seq(obs_seq[s0:e0], new_seq[s0:e0], h0_seq[s0:e0], int_seq[s0:e0])
+            old_lp_chunks, old_lg_chunks, old_ilg_chunks = [], [], []
+            for s0 in range(0, max_seqs, 256):
+                ii = sel_seqs[s0 : min(max_seqs, s0 + 256)]
+                lg0, ilg0, _, _ = model.forward_flight_seq(obs_seq[ii], new_seq[ii], h0_seq[ii], int_seq_full[ii], burn_in=K_burn)
                 dt0 = torch.distributions.Normal(lg0[:, :, 0], turn_std)
                 db0 = torch.distributions.Bernoulli(logits=(lg0[:, :, 1:] * inv_bt).clamp(-14.0, 14.0))
                 di0 = torch.distributions.Categorical(logits=(ilg0 * inv_bt).clamp(-14.0, 14.0))
-                lp_f0 = dt0.log_prob(act_seq[s0:e0, :, 0]) + db0.log_prob(act_seq[s0:e0, :, 1:]).sum(dim=-1)
-                lp_i0 = di0.log_prob(int_seq[s0:e0]) * int_res_seq[s0:e0]
+                lp_f0 = dt0.log_prob(act_seq[ii, :, 0]) + db0.log_prob(act_seq[ii, :, 1:]).sum(dim=-1)
+                lp_i0 = di0.log_prob(int_seq[ii]) * int_res_seq[ii]
                 old_lp_chunks.append(lp_f0 + lp_i0)
-            old_lp_seq = torch.cat(old_lp_chunks, dim=0)
+                old_lg_chunks.append(lg0)
+                old_ilg_chunks.append(ilg0)
+            old_lp_sel = torch.cat(old_lp_chunks, dim=0)
+            old_lg_sel = torch.cat(old_lg_chunks, dim=0)
+            old_ilg_sel = torch.cat(old_ilg_chunks, dim=0)
 
-        # Accumulate exact gradients over PPO epochs, then commit ONE Morris step!
-        for l in model.morris_layers():
-            l.zero_accum_grad() if hasattr(l, "zero_accum_grad") else l.clear_grad_accum()
+        # Save a lightweight snapshot into PPG ring buffer (keep last 2 rollouts) if --ppg-aux-every > 0
+        if args.ppg_aux_every > 0 and model.v_aux is not None:
+            take_p = min(max_seqs, 1024)
+            p_idx = sel_seqs[:take_p]
+            ppg_buf.append((
+                obs_seq[p_idx].clone(), new_seq[p_idx].clone(), h0_seq[p_idx].clone(),
+                int_seq_full[p_idx].clone(), int_res_seq[p_idx].clone(),
+                old_lg_sel[:take_p].clone(), ret_seq[p_idx].clone(),
+            ))
+            if len(ppg_buf) > 2:
+                ppg_buf.pop(0)
 
-        max_seqs = min(n_seq, args.max_fl_samples // T)
-        sel_seqs = torch.randperm(n_seq)[:max_seqs]
         mb_seqs = max(8, args.minibatch_size // T)
         pi_loss_sum = 0.0
         vf_loss_sum = 0.0
@@ -1282,23 +1590,111 @@ def run_phase1_ppo(
         kl_sum = 0.0
         n_mb = 0
         kl_exceeded = False
+        flips = 0
+        tot_w = sum(l.w_int.numel() for l in model.morris_layers())
+        disc_kl_val = 0.0
+        morris_kw = dict(
+            ema_beta=(0.92 if args.morris_snr else 0.99),
+            mom_beta=(0.50 if args.morris_snr else 0.90),
+            noise_th=(0.25 if args.morris_snr else 0.0),
+            snr_gate=args.morris_snr,
+        )
 
-        for _ in range(args.ppo_epochs):
+        # ── INVENTION 1: FLIP-THEN-PROJECT PPO (Stages 1 & 2 before float epochs!) ──
+        if args.flip_then_project and not is_critic_warmup:
+            for l in model.morris_layers():
+                l.accum_enabled = True
+                l.clear_grad_accum()
+            # Stage 1: Pure on-policy unclipped PG harvest (r === 1.0, ZERO float drift!)
+            for s in range(0, max_seqs, mb_seqs):
+                pos = torch.arange(s, min(max_seqs, s + mb_seqs))
+                if pos.numel() < 8:
+                    continue
+                idx = sel_seqs[pos]
+                opt_actor.zero_grad()
+                logits_s, ilg_s, _, _ = model.forward_flight_seq(obs_seq[idx], new_seq[idx], h0_seq[idx], int_seq_full[idx], burn_in=K_burn)
+                d_turn = torch.distributions.Normal(logits_s[:, :, 0], turn_std)
+                d_bern = torch.distributions.Bernoulli(logits=(logits_s[:, :, 1:] * inv_bt).clamp(-14.0, 14.0))
+                d_int = torch.distributions.Categorical(logits=(ilg_s * inv_bt).clamp(-14.0, 14.0))
+                lp_f = d_turn.log_prob(act_seq[idx, :, 0]) + d_bern.log_prob(act_seq[idx, :, 1:]).sum(dim=-1)
+                lp_i = d_int.log_prob(int_seq[idx]) * int_res_seq[idx]
+                pg_term = -(lp_f + lp_i) * adv_seq[idx]
+                if seq_is_w_t is not None:
+                    pg_term = pg_term * seq_is_w_t[pos].unsqueeze(1)
+                ent = d_bern.entropy().mean() + 0.25 * d_int.entropy().mean()
+                (pg_term.mean() - ent_coef * ent).backward()
+            opt_actor.zero_grad()
+
+            # Stage 2: Commit discrete Morris weights FIRST with exact linear-KL backtracking!
+            snaps = {l: l.snapshot_state() for l in model.morris_layers()}
+            probe_n = min(64, max_seqs)
+            probe_idx = sel_seqs[:probe_n]
+            sr_try = cur_sr
+            disc_kl_lim = 0.45 * args.target_kl
+            for retry in range(3):
+                fl_try = 0
+                for l in model.morris_layers():
+                    fl_n, _ = l.commit_morris_step(step_rate=sr_try, **morris_kw)
+                    fl_try += int(fl_n)
+                model.clamp_morris_scales(args.min_scale)
+                with torch.no_grad():
+                    lg_p, ilg_p, _, _ = model.forward_flight_seq(
+                        obs_seq[probe_idx], new_seq[probe_idx], h0_seq[probe_idx], int_seq_full[probe_idx], burn_in=K_burn,
+                    )
+                    dkl_t, _ = exact_flight_kl(old_lg_sel[:probe_n], old_ilg_sel[:probe_n], lg_p, ilg_p, int_res_seq[probe_idx], turn_std, inv_bt)
+                    disc_kl_val = float(dkl_t.item())
+                if disc_kl_val <= disc_kl_lim or retry == 2:
+                    if disc_kl_val > args.target_kl:
+                        # Hard safety reject if discrete jump still exceeds full target_kl
+                        for l, sn in snaps.items():
+                            l.restore_state(sn)
+                            l.clear_grad_accum()
+                        flips = 0
+                    else:
+                        flips = fl_try
+                    break
+                for l, sn in snaps.items():
+                    l.restore_state(sn)
+                sr_try = sr_try * (0.85 * disc_kl_lim / max(disc_kl_val, 1e-6))
+
+            # Stage 3 prep: freeze Morris accumulation during float-head co-adaptation epochs!
+            for l in model.morris_layers():
+                l.accum_enabled = False
+                l.clear_grad_accum()
+        else:
+            for l in model.morris_layers():
+                l.accum_enabled = True
+                l.clear_grad_accum()
+
+        # Flight & Intent PPO / ASPO Epochs (Stage 3 co-adaptation when --flip-then-project!)
+        for ep_i in range(args.ppo_epochs):
             if kl_exceeded:
                 break
-            perm = sel_seqs[torch.randperm(max_seqs)]
+            if args.morris_snr and not args.flip_then_project:
+                # Epoch-1-only clean on-policy Morris accumulation (excludes Epoch-2 clipped grads!)
+                for l in model.morris_layers():
+                    l.accum_enabled = (ep_i == 0)
+            perm_pos = torch.randperm(max_seqs)
+            ep_kl_sum = 0.0
+            ep_mb = 0
             for s in range(0, max_seqs, mb_seqs):
-                idx = perm[s : s + mb_seqs]
-                if idx.numel() < 8:
+                pos = perm_pos[s : s + mb_seqs]
+                if pos.numel() < 8:
                     continue
+                idx = sel_seqs[pos]
                 opt_critic.zero_grad()
                 if not is_critic_warmup:
                     opt_actor.zero_grad()
 
-                logits_s, ilg_s, hs_s, zs_s = model.forward_flight_seq(obs_seq[idx], new_seq[idx], h0_seq[idx], int_seq[idx])
+                logits_s, ilg_s, hs_s, zs_s = model.forward_flight_seq(obs_seq[idx], new_seq[idx], h0_seq[idx], int_seq_full[idx], burn_in=K_burn)
                 B_s = idx.numel()
-                v_pred = model.value_space(zs_s.reshape(B_s * T, -1), hs_s.reshape(B_s * T, -1)).view(B_s, T)
-                vf_loss = F.mse_loss(v_pred, ret_seq[idx])
+                vf_loss = model.value_space_loss(
+                    zs_s.reshape(B_s * T, -1),
+                    hs_s.reshape(B_s * T, -1),
+                    ret_seq[idx].reshape(B_s * T),
+                    ret_slow_seq[idx].reshape(B_s * T),
+                    ph_seq[idx].reshape(B_s * T, 4) if model.use_phase_critic else None,
+                )
 
                 if is_critic_warmup:
                     vf_loss.backward()
@@ -1308,27 +1704,56 @@ def run_phase1_ppo(
                     n_mb += 1
                     continue
 
-                inv_bt = 1.0 / max(0.2, bern_temp)
-                d_turn = torch.distributions.Normal(logits_s[:, :, 0], turn_std)
-                d_bern = torch.distributions.Bernoulli(logits=(logits_s[:, :, 1:] * inv_bt).clamp(-14.0, 14.0))
-                d_int = torch.distributions.Categorical(logits=(ilg_s * inv_bt).clamp(-14.0, 14.0))
-                lp_f = d_turn.log_prob(act_seq[idx, :, 0]) + d_bern.log_prob(act_seq[idx, :, 1:]).sum(dim=-1)
-                lp_i = d_int.log_prob(int_seq[idx]) * int_res_seq[idx]
-                new_lp = lp_f + lp_i
-                log_ratio = (new_lp - old_lp_seq[idx]).clamp(-4.0, 4.0)
-                ratio = torch.exp(log_ratio)
-                a_b = adv_seq[idx]
-                surr1 = ratio * a_b
-                surr2 = ratio.clamp(1.0 - 0.2, 1.0 + 0.2) * a_b
-                pi_loss = -torch.min(surr1, surr2).mean()
-                ent = d_bern.entropy().mean() + 0.25 * d_int.entropy().mean()
+                is_w_mb = seq_is_w_t[pos] if seq_is_w_t is not None else None
+                if args.aspo_cispo:
+                    pi_loss, ent = aspo_factorized_flight_loss(
+                        logits_s, ilg_s, old_lg_sel[pos], old_ilg_sel[pos],
+                        act_seq[idx], int_seq[idx], int_res_seq[idx], adv_seq[idx],
+                        turn_std, inv_bt, seq_is_w=is_w_mb,
+                    )
+                    ekl_t, _ = exact_flight_kl(old_lg_sel[pos], old_ilg_sel[pos], logits_s, ilg_s, int_res_seq[idx], turn_std, inv_bt)
+                    approx_kl = float(ekl_t.item())
+                else:
+                    d_turn = torch.distributions.Normal(logits_s[:, :, 0], turn_std)
+                    d_bern = torch.distributions.Bernoulli(logits=(logits_s[:, :, 1:] * inv_bt).clamp(-14.0, 14.0))
+                    d_int = torch.distributions.Categorical(logits=(ilg_s * inv_bt).clamp(-14.0, 14.0))
+                    lp_f = d_turn.log_prob(act_seq[idx, :, 0]) + d_bern.log_prob(act_seq[idx, :, 1:]).sum(dim=-1)
+                    lp_i = d_int.log_prob(int_seq[idx]) * int_res_seq[idx]
+                    new_lp = lp_f + lp_i
+                    log_ratio = (new_lp - old_lp_sel[pos]).clamp(-4.0, 4.0)
+                    ratio = torch.exp(log_ratio)
+                    a_b = adv_seq[idx]
+                    surr1 = ratio * a_b
+                    surr2 = ratio.clamp(1.0 - 0.2, 1.0 + 0.2) * a_b
+                    j_min = torch.min(surr1, surr2)
+                    if is_w_mb is not None:
+                        j_min = j_min * is_w_mb.unsqueeze(1)
+                    pi_loss = -j_min.mean()
+                    ent = d_bern.entropy().mean() + 0.25 * d_int.entropy().mean()
+                    if args.flip_then_project:
+                        ekl_t, _ = exact_flight_kl(old_lg_sel[pos], old_ilg_sel[pos], logits_s, ilg_s, int_res_seq[idx], turn_std, inv_bt)
+                        approx_kl = float(ekl_t.item())
+                    else:
+                        ekl_t = None
+                        approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
+
                 logit_reg = (
                     2.0e-3 * logits_s[:, :, 0].pow(2).mean()
                     + 1.5e-4 * logits_s[:, :, 1:].pow(2).mean()
                     + 1.5e-4 * ilg_s.pow(2).mean()
                 )
+                extra_loss = logit_reg
+                if args.flip_then_project and ekl_t is not None:
+                    extra_loss = extra_loss + 0.05 * ekl_t
+                if args.bl_sign:
+                    obs_eval = obs_seq[idx, K_burn:].reshape(B_s * T, O)
+                    extra_loss = extra_loss + encoder_equilibrium_loss(
+                        obs_eval, zs_s.reshape(B_s * T, -1),
+                        model.ship_cnt_off, model.proj_cnt_off, model.ast_cnt_off,
+                        model.ore_cnt_off, model.planet_cnt_off, model.radar_off,
+                    )
 
-                total_loss = pi_loss + 0.5 * vf_loss - ent_coef * ent + logit_reg
+                total_loss = pi_loss + 0.5 * vf_loss - ent_coef * ent + extra_loss
                 total_loss.backward()
                 torch.nn.utils.clip_grad_norm_(actor_float_params, 1.0)
                 torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
@@ -1340,28 +1765,42 @@ def run_phase1_ppo(
                         model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
 
                 with torch.no_grad():
-                    approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
                     pi_loss_sum += float(pi_loss.item())
                     vf_loss_sum += float(vf_loss.item())
                     kl_sum += approx_kl
+                    ep_kl_sum += approx_kl
                     n_mb += 1
-                    if approx_kl > args.target_kl:
+                    ep_mb += 1
+                    if args.aspo_cispo or args.flip_then_project:
+                        if ep_mb >= 4 and (ep_kl_sum / ep_mb) > args.target_kl:
+                            kl_exceeded = True
+                            break
+                    elif approx_kl > args.target_kl:
                         kl_exceeded = True
                         break
 
-        # Update Dock Head (ZERO STE, exact PPO clip loss + docked critic)
+        for l in model.morris_layers():
+            l.accum_enabled = True
+
+        # Update Dock Head (ZERO STE, PPO/HL-Gauss + docked critic)
         if dk_obs_t.shape[0] >= 2:
             with torch.no_grad():
                 v_dk0 = model.value_dock(dk_h_t, dk_obs_t)
-                dk_adv = dk_ret_t - v_dk0
-                dk_adv = (dk_adv - dk_adv.mean()) / (dk_adv.std() + 1e-5)
+                dk_adv_np = (dk_ret_t - v_dk0).numpy()
+                if args.twin_crn or args.dtvb_smdp or args.hl_gauss:
+                    dk_adv_np, _, _ = apply_phase_and_twin_norm(
+                        dk_adv_np, dk_match_np, dk_phase_np, None, paired_twins=args.twin_crn, alpha_ema=0.5,
+                    )
+                    dk_adv = torch.from_numpy(dk_adv_np)
+                else:
+                    dk_adv = (dk_ret_t - v_dk0)
+                    dk_adv = (dk_adv - dk_adv.mean()) / (dk_adv.std() + 1e-5)
                 dk_old_lp = dk_act_t * torch.log(dk_oldp_t) + (1.0 - dk_act_t) * torch.log(1.0 - dk_oldp_t)
             for _ in range(3):
                 opt_critic.zero_grad()
                 if not is_critic_warmup:
                     opt_actor.zero_grad()
-                v_dk = model.value_dock(dk_h_t, dk_obs_t)
-                loss_vdk = F.mse_loss(v_dk, dk_ret_t)
+                loss_vdk = model.value_dock_loss(dk_h_t, dk_obs_t, dk_ret_t)
                 if is_critic_warmup:
                     loss_vdk.backward()
                     opt_critic.step()
@@ -1376,59 +1815,121 @@ def run_phase1_ppo(
                     opt_critic.step()
                     dk_loss_sum += float(l_dk.item())
 
-        # Update Universal Shopper Head (ZERO STE, exact PPO clip loss + state-conditioned shop critic!)
+        # Update Universal Shopper Head (ZERO STE, PPO or CISPO + HL-Gauss/DTVB shop critic!)
+        shop_ev = 0.0
         if sh_cands_t.shape[0] >= 4:
             c_rng = torch.arange(MC).unsqueeze(0)
             sh_msk = c_rng < sh_nc_t.unsqueeze(1)
             inv_sh_t = 1.0 / max(0.2, bern_temp)
             with torch.no_grad():
                 v_sh0 = model.value_shop(sh_h_t, sh_cands_t, sh_msk)
-                sh_adv_c = sh_ret_t - v_sh0
-                sh_adv_c = (sh_adv_c - sh_adv_c.mean()) / (sh_adv_c.std() + 1e-5)
+                sh_r_np = sh_ret_t.numpy()
+                sh_v_np = v_sh0.numpy()
+                sh_var = float(np.var(sh_r_np))
+                shop_ev = 1.0 - float(np.var(sh_r_np - sh_v_np)) / max(1e-6, sh_var) if sh_var > 1e-6 else 0.0
+                if args.twin_crn or args.dtvb_smdp or args.hl_gauss:
+                    sh_adv_np, _, twin_alpha_sh = apply_phase_and_twin_norm(
+                        sh_r_np - sh_v_np, sh_match_np, sh_phase_np, None,
+                        paired_twins=args.twin_crn, alpha_ema=twin_alpha_sh,
+                    )
+                    sh_adv_c = torch.from_numpy(sh_adv_np)
+                else:
+                    sh_adv_c = sh_ret_t - v_sh0
+                    sh_adv_c = (sh_adv_c - sh_adv_c.mean()) / (sh_adv_c.std() + 1e-5)
                 lg_sh0 = (model.shop_logits(sh_h_t, sh_cands_t) * inv_sh_t).masked_fill(~sh_msk, -1e9)
                 sh_oldlp_exact = F.log_softmax(lg_sh0, dim=-1).gather(1, sh_act_t.unsqueeze(1)).squeeze(1)
             for _ in range(3):
                 opt_critic.zero_grad()
                 if not is_critic_warmup:
                     opt_shop.zero_grad()
-                v_sh = model.value_shop(sh_h_t, sh_cands_t, sh_msk)
-                loss_vsh = F.mse_loss(v_sh, sh_ret_t)
+                loss_vsh = model.value_shop_loss(sh_h_t, sh_cands_t, sh_msk, sh_ret_t)
                 if is_critic_warmup:
                     loss_vsh.backward()
                     opt_critic.step()
                 else:
                     raw_lg_sh = model.shop_logits(sh_h_t, sh_cands_t)
-                    lg_sh = (raw_lg_sh * inv_sh_t).masked_fill(~sh_msk, -1e9)
-                    log_probs = F.log_softmax(lg_sh, dim=-1)
-                    new_sh_lp = log_probs.gather(1, sh_act_t.unsqueeze(1)).squeeze(1)
-                    log_r_sh = (new_sh_lp - sh_oldlp_exact).clamp(-4.0, 4.0)
-                    r_sh = torch.exp(log_r_sh)
-                    probs_sh = torch.exp(log_probs).masked_fill(~sh_msk, 0.0)
-                    ent_sh = -(probs_sh * log_probs.clamp(min=-20.0)).sum(dim=-1).mean()
-                    sh_reg = 2.0e-4 * (raw_lg_sh.pow(2) * sh_msk.float()).sum() / sh_msk.float().sum().clamp(min=1.0)
-                    l_sh = -torch.min(r_sh * sh_adv_c, r_sh.clamp(0.8, 1.2) * sh_adv_c).mean() - 0.008 * ent_sh + sh_reg
+                    if args.aspo_cispo:
+                        l_sh, sh_kl = cispo_shop_loss(raw_lg_sh, sh_oldlp_exact, sh_act_t, sh_adv_c, sh_msk, inv_sh_t)
+                    else:
+                        lg_sh = (raw_lg_sh * inv_sh_t).masked_fill(~sh_msk, -1e9)
+                        log_probs = F.log_softmax(lg_sh, dim=-1)
+                        new_sh_lp = log_probs.gather(1, sh_act_t.unsqueeze(1)).squeeze(1)
+                        log_r_sh = (new_sh_lp - sh_oldlp_exact).clamp(-4.0, 4.0)
+                        r_sh = torch.exp(log_r_sh)
+                        probs_sh = torch.exp(log_probs).masked_fill(~sh_msk, 0.0)
+                        ent_sh = -(probs_sh * log_probs.clamp(min=-20.0)).sum(dim=-1).mean()
+                        sh_reg = 2.0e-4 * (raw_lg_sh.pow(2) * sh_msk.float()).sum() / sh_msk.float().sum().clamp(min=1.0)
+                        l_sh = -torch.min(r_sh * sh_adv_c, r_sh.clamp(0.8, 1.2) * sh_adv_c).mean() - 0.008 * ent_sh + sh_reg
+                        sh_kl = float(((r_sh - 1.0) - log_r_sh).mean().item())
                     (l_sh + 0.5 * loss_vsh).backward()
                     torch.nn.utils.clip_grad_norm_(shop_params, 1.0)
                     opt_shop.step()
                     opt_critic.step()
                     sh_loss_sum += float(l_sh.item())
-                    with torch.no_grad():
-                        sh_kl = float(((r_sh - 1.0) - log_r_sh).mean().item())
-                        if sh_kl > 0.03:
-                            break
+                    if sh_kl > 0.03:
+                        break
 
-        # ONE clean KL-gated Polar-Express Morris commit for the entire PPO rollout!
-        flips = 0
-        tot_w = sum(l.w_int.numel() for l in model.morris_layers())
+        # Standard post-epoch Morris commit (skipped when --flip-then-project already committed cleanly in Stage 2!)
         avg_kl = kl_sum / max(1, n_mb)
-        if not is_critic_warmup and avg_kl <= 2.5 * args.target_kl:
+        if not args.flip_then_project and not is_critic_warmup and avg_kl <= 2.5 * args.target_kl:
             sr_eff = cur_sr * min(1.0, args.target_kl / max(avg_kl, 1e-6))
             for l in model.morris_layers():
-                fl_n, _ = l.commit_morris_step(step_rate=sr_eff)
+                fl_n, _ = l.commit_morris_step(step_rate=sr_eff, **morris_kw)
+                flips += int(fl_n)
+            model.clamp_morris_scales(args.min_scale)
+
+        # Update Polyak-EMA space critic (0.85 * ema + 0.15 * live)
+        with torch.no_grad():
+            for m_ema, m_live in ((ema_v_in, model.v_in), (ema_v_r1, model.v_r1), (ema_v_out, model.v_out)):
+                for pe, pl in zip(m_ema.parameters(), m_live.parameters()):
+                    pe.mul_(0.85).add_(pl, alpha=0.15)
+
+        # Optional PPG Auxiliary Representation Distillation into the 1-Bit Trunk (Rank #2b SOTA!)
+        if args.ppg_aux_every > 0 and model.v_aux is not None and not is_critic_warmup and (upd % args.ppg_aux_every == 0) and ppg_buf:
+            for l in model.morris_layers():
+                l.accum_enabled = True
+                l.clear_grad_accum()
+            for _aux_ep in range(2):
+                for (b_obs, b_new, b_h0, b_int, b_ires, b_old_lg, b_ret) in ppg_buf:
+                    bn = b_obs.shape[0]
+                    for bs in range(0, bn, mb_seqs):
+                        be = min(bn, bs + mb_seqs)
+                        if be - bs < 8:
+                            continue
+                        opt_actor.zero_grad()
+                        opt_critic.zero_grad()
+                        lg_a, ilg_a, hs_a, _, h3_a = model.forward_flight_seq(
+                            b_obs[bs:be], b_new[bs:be], b_h0[bs:be], b_int[bs:be], burn_in=K_burn, return_h3=True,
+                        )
+                        v_aux_in = torch.cat([h3_a, hs_a], dim=-1).reshape(-1, model.res_h + model.gru_h)
+                        v_aux_out = model.v_aux(v_aux_in)
+                        if model.hl_codec is not None:
+                            aux_v_loss = model.hl_codec.loss(v_aux_out, b_ret[bs:be].reshape(-1))
+                        else:
+                            aux_v_loss = F.mse_loss(v_aux_out.squeeze(-1), b_ret[bs:be].reshape(-1))
+                        # KL-anchor flight logits so 1-bit trunk value distillation never disturbs steering/firing!
+                        kl_turn_a = 0.5 * ((lg_a[..., 0] - b_old_lg[bs:be, ..., 0]) / max(1e-4, turn_std)).pow(2)
+                        l0b = (b_old_lg[bs:be, ..., 1:] * inv_bt).clamp(-14.0, 14.0)
+                        l1b = (lg_a[..., 1:] * inv_bt).clamp(-14.0, 14.0)
+                        p0b = torch.sigmoid(l0b)
+                        kl_bern_a = (p0b * (F.softplus(-l1b) - F.softplus(-l0b)) + (1.0 - p0b) * (F.softplus(l1b) - F.softplus(l0b))).sum(dim=-1)
+                        aux_loss = aux_v_loss + 1.0 * (kl_turn_a + kl_bern_a).mean()
+                        aux_loss.backward()
+                        torch.nn.utils.clip_grad_norm_(actor_float_params, 1.0)
+                        torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
+                        opt_actor.step()
+                        opt_critic.step()
+                        if args.zero_mean_heads:
+                            with torch.no_grad():
+                                model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
+                                model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
+            for l in model.morris_layers():
+                fl_n, _ = l.commit_morris_step(step_rate=0.6 * cur_sr, **morris_kw)
                 flips += int(fl_n)
             model.clamp_morris_scales(args.min_scale)
 
         flip_pct = 100.0 * flips / max(1, tot_w)
+        mean_snr = float(np.mean([l.last_snr for l in model.morris_layers()]))
         uni_sc = float(np.mean([r["unifiedStats"]["avgScore"] for r in res]))
         uni_w = float(np.mean([r["unifiedStats"]["avgWorth"] for r in res]))
         uni_t = float(np.mean([r["unifiedStats"]["avgTier"] for r in res]))
@@ -1440,11 +1941,18 @@ def run_phase1_ppo(
         sh_o = int(sum(r.get("shopBuys", {}).get("outfit", 0) for r in res))
         sh_s = int(sum(r.get("shopBuys", {}).get("save", 0) for r in res))
         tag = "CRIT-WARM" if is_critic_warmup else "PPO      "
+        diag_extra = f" ev={critic_ev:.2f}/{shop_ev:.2f}"
+        if args.flip_then_project:
+            diag_extra += f" dkl={disc_kl_val:.4f}"
+        if args.morris_snr:
+            diag_extra += f" snr={mean_snr:.2f}"
+        if args.twin_crn:
+            diag_extra += f" tcorr={twin_corr:.2f}"
         print(
             f"[Phase 1] {tag} upd {upd:03d}/{total_updates} ({time.time()-t0:6.1f}s, roll {roll_s:.1f}s) | "
             f"fl={N:,} dk={dk_obs_t.shape[0]} sh={sh_cands_t.shape[0]}[H:{sh_h} O:{sh_o} S:{sh_s}] | "
             f"UNI(sc={uni_sc:.0f} w={uni_w/1000:.1f}k T={uni_t:.2f} fire={fire_pct:.0f}% pD={port_d}) vs C5(sc={ch_sc:.0f}) | "
-            f"vf={vf_loss_sum/max(1,n_mb):.3f} kl={kl_sum/max(1,n_mb):.4f} flip={flip_pct:.3f}%",
+            f"vf={vf_loss_sum/max(1,n_mb):.3f} kl={avg_kl:.4f} flip={flip_pct:.3f}%{diag_extra}",
             flush=True,
         )
 
@@ -1582,6 +2090,16 @@ def main():
     ap.add_argument("--polish-v12p", action="store_true")
     ap.add_argument("--polish-v12q", action="store_true")
     ap.add_argument("--zero-mean-heads", action="store_true")
+    ap.add_argument("--hl-gauss", action="store_true")
+    ap.add_argument("--dtvb-smdp", action="store_true")
+    ap.add_argument("--aspo-cispo", action="store_true")
+    ap.add_argument("--flip-then-project", action="store_true")
+    ap.add_argument("--bl-sign", action="store_true")
+    ap.add_argument("--morris-snr", action="store_true")
+    ap.add_argument("--twin-crn", action="store_true")
+    ap.add_argument("--stratified-r2d2", action="store_true")
+    ap.add_argument("--burn-in", type=int, default=0)
+    ap.add_argument("--ppg-aux-every", type=int, default=0)
     ap.add_argument("--enc-lr-mult", type=float, default=1.0)
     ap.add_argument("--reset-shopper-head", action="store_true")
     ap.add_argument("--midgame-workers", type=int, default=0)
@@ -1657,6 +2175,11 @@ def main():
         shop_h=args.shop_h,
         signed_enc=args.signed_enc,
         v12=args.v12,
+        hl_gauss=args.hl_gauss,
+        dtvb_smdp=args.dtvb_smdp,
+        bl_sign=args.bl_sign,
+        morris_snr=args.morris_snr,
+        ppg_aux=(args.ppg_aux_every > 0),
     )
     start_update = 0
     best_score = -1e9
@@ -1685,10 +2208,20 @@ def main():
         print(f"[WarmStart v11->v12] Loaded {args.warm_start_v11_pt}: {copied} exact + {adapted} expanded tensors", flush=True)
     elif args.resume_pt:
         ckpt = torch.load(args.resume_pt, map_location="cpu", weights_only=False)
-        model.load_state_dict(ckpt["model"], strict=False)
+        src_sd = ckpt["model"]
+        dst_sd = model.state_dict()
+        filtered_sd = {}
+        skipped_critic = []
+        for k, v in src_sd.items():
+            if k in dst_sd and dst_sd[k].shape == v.shape:
+                filtered_sd[k] = v
+            else:
+                skipped_critic.append(k)
+        model.load_state_dict(filtered_sd, strict=False)
         start_update = 0 if args.reset_best else int(ckpt.get("update", 0))
         best_score = -1e9 if args.reset_best else float(ckpt.get("best_score", -1e9))
-        print(f"[Resume] Loaded {args.resume_pt} (update={start_update}, best={best_score:.1f})", flush=True)
+        sk_msg = f", fresh critics={skipped_critic}" if skipped_critic else ""
+        print(f"[Resume] Loaded {args.resume_pt} (update={start_update}, best={best_score:.1f}{sk_msg})", flush=True)
 
     if args.init_v12_port_prior and model.v12:
         with torch.no_grad():

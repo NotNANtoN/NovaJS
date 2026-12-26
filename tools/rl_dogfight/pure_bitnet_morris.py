@@ -141,11 +141,25 @@ class _PureBitFunction(torch.autograd.Function):
         dbias = dy_2d.sum(dim=0).to(scale.dtype) if ctx.has_bias else None
 
         # Accumulate unscaled gradient for deferred PPO-safe Morris conviction step!
-        if layer.training:
+        if layer.training and layer.accum_enabled:
+            g_det = g_unscaled.detach()
             if layer._grad_accum is None:
-                layer._grad_accum = g_unscaled.detach().clone()
+                layer._grad_accum = g_det.clone()
             else:
-                layer._grad_accum.add_(g_unscaled.detach())
+                layer._grad_accum.add_(g_det)
+            # Split-half buffers (even vs odd backward calls) for exact per-layer gradient cosine SNR!
+            if (layer._grad_accum_n & 1) == 0:
+                if layer._grad_accum_a is None:
+                    layer._grad_accum_a = g_det.clone()
+                else:
+                    layer._grad_accum_a.add_(g_det)
+                layer._grad_accum_na += 1
+            else:
+                if layer._grad_accum_b is None:
+                    layer._grad_accum_b = g_det.clone()
+                else:
+                    layer._grad_accum_b.add_(g_det)
+                layer._grad_accum_nb += 1
             layer._grad_accum_n += 1
 
         return dx, dscale, dbias, None
@@ -171,6 +185,7 @@ class PureBitLinear(nn.Module):
         deadband_ratio: float = -0.50,
         multi_step_max: int = 128,
         use_pe3: bool = True,
+        pe3_groups: int = 1,
         bias: bool = True,
     ) -> None:
         super().__init__()
@@ -183,6 +198,9 @@ class PureBitLinear(nn.Module):
         self.deadband_ratio = deadband_ratio
         self.multi_step_max = multi_step_max
         self.use_pe3 = use_pe3
+        self.pe3_groups = max(1, int(pe3_groups))
+        self.accum_enabled: bool = True
+        self.last_snr: float = 1.0
 
         # ONLY 1D float parameters (scale + bias) — strictly ZERO 2D float parameters!
         self.scale = nn.Parameter(torch.full((out_features,), 0.15, dtype=torch.float32))
@@ -199,6 +217,10 @@ class PureBitLinear(nn.Module):
 
         self._grad_accum: Optional[torch.Tensor] = None
         self._grad_accum_n: int = 0
+        self._grad_accum_a: Optional[torch.Tensor] = None
+        self._grad_accum_b: Optional[torch.Tensor] = None
+        self._grad_accum_na: int = 0
+        self._grad_accum_nb: int = 0
         self.init_random_counters()
 
     @torch.no_grad()
@@ -235,6 +257,44 @@ class PureBitLinear(nn.Module):
     def clear_grad_accum(self) -> None:
         self._grad_accum = None
         self._grad_accum_n = 0
+        self._grad_accum_a = None
+        self._grad_accum_b = None
+        self._grad_accum_na = 0
+        self._grad_accum_nb = 0
+
+    @torch.no_grad()
+    def snapshot_state(self) -> dict:
+        return {
+            "w_int": self.w_int.clone(),
+            "fsm": self.fsm.clone(),
+            "mom_q": self.mom_q.clone(),
+            "mom_sc": self.mom_sc.clone(),
+            "v_row": self.v_row.clone(),
+            "ema_step": self.ema_step.clone(),
+            "scale": self.scale.detach().clone(),
+            "ga": self._grad_accum.clone() if self._grad_accum is not None else None,
+            "gn": self._grad_accum_n,
+            "gaa": self._grad_accum_a.clone() if self._grad_accum_a is not None else None,
+            "gab": self._grad_accum_b.clone() if self._grad_accum_b is not None else None,
+            "gna": self._grad_accum_na,
+            "gnb": self._grad_accum_nb,
+        }
+
+    @torch.no_grad()
+    def restore_state(self, snap: dict) -> None:
+        self.w_int.copy_(snap["w_int"])
+        self.fsm.copy_(snap["fsm"])
+        self.mom_q.copy_(snap["mom_q"])
+        self.mom_sc.copy_(snap["mom_sc"])
+        self.v_row.copy_(snap["v_row"])
+        self.ema_step.copy_(snap["ema_step"])
+        self.scale.copy_(snap["scale"])
+        self._grad_accum = snap["ga"].clone() if snap["ga"] is not None else None
+        self._grad_accum_n = int(snap["gn"])
+        self._grad_accum_a = snap["gaa"].clone() if snap["gaa"] is not None else None
+        self._grad_accum_b = snap["gab"].clone() if snap["gab"] is not None else None
+        self._grad_accum_na = int(snap["gna"])
+        self._grad_accum_nb = int(snap["gnb"])
 
     @torch.no_grad()
     def commit_morris_step(
@@ -244,6 +304,9 @@ class PureBitLinear(nn.Module):
         mom_beta: float = 0.90,
         noise_th: float = 0.0,
         fsm_decay: float = 0.0,
+        snr_gate: bool = False,
+        snr_min: float = 0.02,
+        snr_full: float = 0.25,
     ) -> Tuple[int, float]:
         """Commit ONE exact v23.1 Pure-BitNet Morris conviction-counter update from accumulated grads.
 
@@ -251,11 +314,28 @@ class PureBitLinear(nn.Module):
         to avoid PyTorch 2.2 MPS int16/int32 kernel corruption bugs while keeping forward/backward on MPS.
         """
         if self._grad_accum is None or self._grad_accum_n == 0:
+            self.last_snr = 0.0
             return 0, 0.0
         dev = self.w_int.device
         g_unsc = (self._grad_accum / float(self._grad_accum_n)).detach().to("cpu", dtype=torch.float32)
-        self._grad_accum = None
-        self._grad_accum_n = 0
+
+        # Split-half cosine SNR across even/odd minibatches (measures signal vs RL rollout noise!)
+        snr_val = 1.0
+        if self._grad_accum_a is not None and self._grad_accum_b is not None and self._grad_accum_na > 0 and self._grad_accum_nb > 0:
+            ga = (self._grad_accum_a / float(self._grad_accum_na)).detach().to("cpu", dtype=torch.float32)
+            gb = (self._grad_accum_b / float(self._grad_accum_nb)).detach().to("cpu", dtype=torch.float32)
+            denom = float(ga.norm().item() * gb.norm().item()) + 1e-12
+            snr_val = float((ga * gb).sum().item() / denom)
+        self.last_snr = snr_val
+        self.clear_grad_accum()
+
+        pe_blend = 1.0
+        if snr_gate:
+            if snr_val <= snr_min:
+                return 0, 0.0
+            sr_scale = min(1.0, max(0.15, snr_val / 0.15))
+            step_rate = step_rate * sr_scale
+            pe_blend = min(1.0, max(0.0, snr_val / max(1e-6, snr_full)))
 
         self.ema_step.add_(1)
         st = int(self.ema_step.item())
@@ -294,9 +374,18 @@ class PureBitLinear(nn.Module):
         self.mom_q.copy_(q_int.to(dev))
         s = (q_int.to(torch.float32) * sc_new.unsqueeze(1)) * inv_mom_bc
 
-        # 4) Memory-free Polar Express 3-step orthogonalization (`post_rr=0`, `unit_rms=True`!)
+        # 4) Memory-free Polar Express 3-step orthogonalization (supports unfused multi-gate pe3 + SNR blending!)
         if self.use_pe3:
-            s = polar_express_orth(s, unit_rms=True)
+            if self.pe3_groups > 1 and (s.shape[0] % self.pe3_groups) == 0:
+                chunks = torch.chunk(s, self.pe3_groups, dim=0)
+                s_pe = torch.cat([polar_express_orth(c, unit_rms=True) for c in chunks], dim=0)
+            else:
+                s_pe = polar_express_orth(s, unit_rms=True)
+            if pe_blend < 0.999:
+                s_rms = torch.sqrt((s * s).mean().clamp_min(1e-16))
+                s = (1.0 - pe_blend) * (s / s_rms) + pe_blend * s_pe
+            else:
+                s = s_pe
         s = torch.nan_to_num(s, nan=0.0, posinf=0.0, neginf=0.0)
 
         # 5) Generalized Exponential Morris conviction-counter update

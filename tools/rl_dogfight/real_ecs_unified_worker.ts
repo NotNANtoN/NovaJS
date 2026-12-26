@@ -947,8 +947,8 @@ const MIDGAME_WARSHIP_PRESETS: readonly MidgameWarshipPreset[] = [
     { shipId: 'nova:141', tier: 6, credits: 700_000, outfits: { 'nova:188': 1 } },                         // Fed Destroyer
     { shipId: 'nova:181', tier: 6, credits: 700_000, outfits: { 'nova:188': 1 } },                         // Rebel Destroyer
     { shipId: 'nova:154', tier: 6, credits: 700_000, outfits: { 'nova:188': 1 } },                         // Aurora Cruiser
-    { shipId: 'nova:158', tier: 6, credits: 700_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },          // Polaris Arachnid + Cloak Organ
-    { shipId: 'nova:160', tier: 6, credits: 850_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },          // Polaris Cambrian + Cloak Organ
+    { shipId: 'nova:158', tier: 5, credits: 700_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },          // Polaris Arachnid + Cloak Organ
+    { shipId: 'nova:256', tier: 4, credits: 500_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },          // Polaris Zephyr + Cloak Organ (armed; replaces unarmed Cambrian!)
     { shipId: 'nova:162', tier: 7, credits: 1_100_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },        // Polaris Scarab + Cloak Organ
     { shipId: 'nova:143', tier: 7, credits: 1_200_000, outfits: { 'nova:188': 1 } },                       // Fed Carrier (Fighter Bays + Turrets)
     { shipId: 'nova:153', tier: 7, credits: 1_200_000, outfits: { 'nova:188': 1 } },                       // Aurora Carrier (Fighter Bays + Railguns)
@@ -972,7 +972,7 @@ const ENDGAME_CAPITAL_PRESETS: readonly MidgameWarshipPreset[] = [
     { shipId: 'nova:141', tier: 6, credits: 4_800_000, outfits: { 'nova:188': 1 } },                          // Fed Destroyer (4.8M -> outfitting or saving to 12M Carrier!)
     { shipId: 'nova:154', tier: 5, credits: 5_500_000, outfits: { 'nova:188': 1 } },                          // Aurora Cruiser (5.5M -> Railguns/FPB or saving to 12M/14M!)
     { shipId: 'nova:181', tier: 6, credits: 6_200_000, outfits: { 'nova:188': 1 } },                          // Rebel Destroyer (6.2M -> heavy outfits or saving!)
-    { shipId: 'nova:160', tier: 6, credits: 7_800_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },           // Polaris Cambrian (7.8M -> Scarab/Raven/Vell-os Javelin!)
+    { shipId: 'nova:158', tier: 5, credits: 7_800_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },           // Polaris Arachnid + Cloak (7.8M -> Scarab/Raven/Vell-os Javelin!)
     { shipId: 'nova:180', tier: 7, credits: 8_500_000, outfits: { 'nova:188': 1 } },                          // Rebel Dragon (8.5M -> 10M-15M capital!)
     { shipId: 'nova:162', tier: 7, credits: 9_800_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },           // Polaris Scarab (9.8M -> Raven/Carrier/Thunderforge!)
     // Direct 10M-15M Capital & Full-Arsenal Outfitting Band (200-518t free mass!)
@@ -991,6 +991,7 @@ async function runPpoRollout(
         weightsPath: string;
         outBinPath?: string;
         seed?: number;
+        actSeed?: number;
         durationSec?: number;
         unifiedCount?: number;
         oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval';
@@ -1014,6 +1015,7 @@ async function runPpoRollout(
     const shopTemp = Math.max(0.2, req.shopTemp ?? 1.0);
     const deterministic = Boolean(req.deterministic);
     const rng = mulberry32(seed);
+    const actRng = mulberry32(req.actSeed ?? seed);
 
     const rawW = JSON.parse(fs.readFileSync(req.weightsPath, 'utf8')) as UnifiedFfaWeightsJson;
     const unifiedW = loadUnifiedFfaWeights(rawW);
@@ -1402,7 +1404,7 @@ async function runPpoRollout(
                     probs[i] = p;
                     sum += p;
                 }
-                let u = rng() * sum;
+                let u = actRng() * sum;
                 let picked = nI - 1;
                 for (let i = 0; i < nI; i++) {
                     u -= probs[i]!;
@@ -1425,12 +1427,12 @@ async function runPpoRollout(
                         actionsOut[i] = a;
                     }
                 } else {
-                    const zTurn = rawLogits[0]! + randn(rng) * turnStd;
+                    const zTurn = rawLogits[0]! + randn(actRng) * turnStd;
                     sampled[0] = zTurn;
                     actionsOut[0] = Math.tanh(zTurn);
                     for (let i = 1; i < actDim; i++) {
                         const p = 1 / (1 + Math.exp(-clamp(rawLogits[i]! / bernTemp, -14, 14)));
-                        const a = rng() < p ? 1 : 0;
+                        const a = actRng() < p ? 1 : 0;
                         sampled[i] = a;
                         actionsOut[i] = a;
                     }
@@ -1612,7 +1614,7 @@ async function runPpoRollout(
                 }
                 tr.lastDockEvalMs = sim.nowMs;
                 dockCalls++;
-                const act = deterministic ? (undockProb >= 0.5 ? 1 : 0) : (rng() < undockProb ? 1 : 0);
+                const act = deterministic ? (undockProb >= 0.5 ? 1 : 0) : (actRng() < undockProb ? 1 : 0);
                 tr.lastDockAct = act;
                 if (act === 1) dockUndocks++;
 
@@ -1697,7 +1699,7 @@ async function runPpoRollout(
                         probs[i] = p;
                         sum += p;
                     }
-                    let u = rng() * sum;
+                    let u = actRng() * sum;
                     act = nC - 1;
                     for (let i = 0; i < nC; i++) {
                         u -= probs[i]!;
