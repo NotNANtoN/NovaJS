@@ -1316,17 +1316,17 @@ function fillSellCandidateFeatures(
     gameData: GameDataInterface,
     out: Float32Array,
 ): void {
-    // Invert buy stat deltas so selling a weak gun shows small negative DPS + positive freed mass/mount + 25% refund!
+    // Invert buy stat deltas cleanly without distorting remTime(17), candTier(21), or negative costFrac(2)!
     fillOutfitPurchaseFeatures(ctx, sell.outfit, sell.ownedCount, gameData, out);
-    out[2] = -clamp(sell.refund / Math.max(10_000, ctx.credits + sell.refund), 0, 1);
+    out[2] = 0;
     out[4] = -out[4]!;
     out[5] = -out[5]!;
     out[6] = -out[6]!;
     out[7] = -out[7]!;
     out[8] = -out[8]!;
-    out[17] = clamp((ctx.credits + sell.refund) / Math.max(10_000, ctx.credits + sell.refund), 0, 1);
+    out[14] = 0;
     fillExtraOutfitShopFeatures(sell.outfit, curFreeMass, gameData, out);
-    out[21] = -clamp(sell.freedMass / Math.max(10, curFreeMass), 0, 1.5);
+    out[21] = 0;
     fillV13ShopTail(
         out,
         v13State,

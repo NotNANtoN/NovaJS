@@ -405,7 +405,9 @@ describe('v13 Hub-Aware Routing, Live Ammo Persistence, Cambrian Fix & Bot Outfi
                     if (sellIdx > 0) {
                         sawSellCandidate = true;
                         const allSells = candFeats.filter(f => (f[22] ?? 0) > 0.5);
-                        expect(allSells.length).toBe(2);
+                        // Only Light Blaster (nova:128) is sellable; CANT_SELL (nova:199), Escape Pod (nova:188),
+                        // ammo (nova:156), AND the ship's ONLY armed weapon (nova:155) are strictly protected!
+                        expect(allSells.length).toBe(1);
                         return sellIdx;
                     }
                 }

@@ -1903,13 +1903,15 @@ async function runPpoRollout(
     for (const [bId, snapPath] of leagueBotSnapPath) {
         const rb = sim.matchController.getRosterBot(bId);
         if (!rb) continue;
-        const sc = Math.max(0, rb.score ?? 0);
         const ks = killCounts.get(bId) ?? rb.kills ?? 0;
         const ds = deathCounts.get(bId) ?? rb.deaths ?? 0;
+        const sc = rb.tier * 500 + ks * 200 + (rb.bountyCredits ?? 0) / 500;
+        const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
+        const hullVal = shipCost > 0 ? shipCost : hullCumulativeCost(rb.tier);
         leagueResults.push({
             path: snapPath,
             score: sc,
-            worth: Math.round(rb.gatheredCredits),
+            worth: Math.round(rb.gatheredCredits + hullVal),
             kd: ks / Math.max(1, ds),
             beatLive: sc > unifiedStats.avgScore,
         });

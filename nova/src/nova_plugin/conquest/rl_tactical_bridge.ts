@@ -602,15 +602,15 @@ function discoverMegaHubSellCandidates(
     curShip: ShipData | undefined,
     ownedOutfits: Readonly<Record<string, number>> | undefined,
     soldStockOutfits: Readonly<Record<string, number>> | undefined,
-    credits: number,
     boughtThisDock: ReadonlySet<string>,
     cap: { netFreeMass: number; freeGuns: number; freeTurrets: number },
 ): UnifiedShopSellCandidate[] {
     const hub = getMegaHubSpec(planetId);
     if (!hub || !hub.hasOutfitter || !curShip || isVellosBotHull(curShip.id)) return [];
-    // Only offer sells when space/hardpoints are constrained or bot has cash to refit weak weapons
-    const tightCap = cap.netFreeMass < 35 || cap.freeGuns === 0 || cap.freeTurrets === 0;
-    if (!tightCap && credits < 60_000) return [];
+    // Strictly require constrained capacity (mass or hardpoints full) so rich warships NEVER strip their own stock guns needlessly!
+    const tightCap = cap.netFreeMass < 25 || cap.freeGuns === 0 || cap.freeTurrets === 0;
+    if (!tightCap) return [];
+    if (hub.outpostUtilityOnly && cap.netFreeMass >= 15) return [];
 
     const ammoAndFighters = getAllAmmoAndFighterOutfitIds(gameData);
     const counts = new Map<string, number>();
@@ -620,6 +620,16 @@ function discoverMegaHubSellCandidates(
     }
     for (const [oid, cnt] of Object.entries(ownedOutfits ?? {})) {
         if (cnt > 0) counts.set(oid, (counts.get(oid) ?? 0) + cnt);
+    }
+
+    // Count total installed weapon outfits so a bot NEVER sells its very last weapon and disarms itself!
+    let totalWeaponOutfits = 0;
+    for (const [oid, cnt] of counts) {
+        if (cnt <= 0 || ammoAndFighters.has(oid)) continue;
+        const od = gameData.data.Outfit.getCached?.(oid);
+        if (od?.weapons && Object.keys(od.weapons).length > 0) {
+            totalWeaponOutfits += cnt;
+        }
     }
 
     const out: UnifiedShopSellCandidate[] = [];
@@ -632,6 +642,8 @@ function discoverMegaHubSellCandidates(
         const flags = data.flags ?? 0;
         if ((flags & 0x0008) !== 0) continue;
         if (data.isEscapePod || data.cloak) continue;
+        const isWeaponOutfit = Boolean(data.weapons && Object.keys(data.weapons).length > 0);
+        if (isWeaponOutfit && totalWeaponOutfits <= 1) continue;
         const freedMass = Math.max(0, data.physics.freeMass ?? 0);
         const freesMount = ((flags & 0x0001) !== 0) || ((flags & 0x0002) !== 0);
         if (freedMass <= 0 && !freesMount) continue;
@@ -897,7 +909,6 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
                         curShip,
                         botState.ownedOutfits,
                         botState.soldStockOutfits,
-                        botState.gatheredCredits,
                         boughtThisDock,
                         { netFreeMass: hubOut.freeMass, freeGuns: hubOut.freeGuns, freeTurrets: hubOut.freeTurrets },
                     );

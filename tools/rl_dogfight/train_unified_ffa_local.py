@@ -2253,6 +2253,16 @@ def main():
                 model.core_enc.weight[:, 68:76].normal_(0.0, 0.03)
                 model.pl1.weight[:, 12:16].normal_(0.0, 0.03)
                 model.sh1.weight[:, -8:].normal_(0.0, 0.03)
+                # Cure stale v12r Shuttle-era anti-weapon/anti-bay/anti-capital shopper poison & bias sell slightly cautious!
+                G_sh = model.gru_h
+                w_sh2_sign = torch.sign(model.sh2.weight.squeeze(0)).clamp(min=-1.0, max=1.0)
+                w_sh2_sign = torch.where(w_sh2_sign == 0, torch.ones_like(w_sh2_sign), w_sh2_sign)
+                # Flip stale anti-bay (col 20) & anti-candTier (col 21) & anti-speed (col 6) & anti-hp (col 4) into clean mild positive priors
+                model.sh1.weight[:, G_sh + 4].copy_(0.06 * w_sh2_sign)   # +dHp
+                model.sh1.weight[:, G_sh + 6].copy_(0.04 * w_sh2_sign)   # +dSpd
+                model.sh1.weight[:, G_sh + 20].copy_(0.08 * w_sh2_sign)  # +v12_bay (Fighter Bays!)
+                model.sh1.weight[:, G_sh + 21].copy_(0.08 * w_sh2_sign)  # +v12_candTier (Tier 7-8 Capitals!)
+                model.sh1.weight[:, G_sh + 22].copy_(-0.08 * w_sh2_sign) # cautious sell prior (only sell when genuinely tight!)
                 # Direct ammo-refill / unarmed navigation gentle prior on HAUL (3) toward bestRefillHub (73..74)
                 model.int_core.weight[3, 68] = 1.10   # unarmed -> fly to hub to buy weapons!
                 model.int_core.weight[3, 69] = 0.65   # low/empty ammo -> fly to matching refill hub!
