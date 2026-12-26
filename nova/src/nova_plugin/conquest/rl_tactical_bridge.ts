@@ -653,6 +653,8 @@ export function buyBotUpgradesWithUnifiedShopper(params: {
             if (candidateShips.length > 0) {
                 nextShip = candidateShips[0]!.ship;
                 nextHullCost = candidateShips[0]!.netCost;
+            } else {
+                nextHullCost = estimateNextMegaHubShipNetCost(gameData, curShip, botState.ownedOutfits);
             }
             const hubOut = discoverMegaHubOutfits(
                 gameData,

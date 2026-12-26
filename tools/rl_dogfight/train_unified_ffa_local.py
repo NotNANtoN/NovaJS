@@ -995,6 +995,8 @@ def evaluate_unified_tournament(
             for k in range(UNIFIED_INTENT_DIM)
         ],
         "firePriRate": float(np.mean([r.get("firePriRate", 0.0) for r in res])),
+        "cloakAvailTicks": int(sum(r.get("cloakAvailTicks", 0) for r in res)),
+        "cloakUseTicks": int(sum(r.get("cloakUseTicks", 0) for r in res)),
         "portDeaths": int(sum(r.get("portDeaths", 0) for r in res)),
         "podCount": int(sum(r.get("podCount", 0) for r in res)),
         "cloakCount": int(sum(r.get("cloakCount", 0) for r in res)),
@@ -1025,12 +1027,15 @@ def format_eval_summary(ev: dict[str, Any]) -> str:
     pd = int(ev.get("portDeaths", 0))
     pods = int(ev.get("podCount", 0))
     clks = int(ev.get("cloakCount", 0))
+    clk_av = int(ev.get("cloakAvailTicks", 0))
+    clk_us = int(ev.get("cloakUseTicks", 0))
+    clk_str = f"{clks}({100.0*clk_us/clk_av:.0f}%)" if clk_av > 0 else f"{clks}"
     fs_map = ev.get("finalShips") or {}
     top_ships = sorted(((v, k) for k, v in fs_map.items() if k != "nova:128"), reverse=True)[:4]
     sh_str = ",".join(f"{k.replace('nova:', '')}:{v}" for v, k in top_ships)
     parts.append(
         f"shop=[H:{sb['hull']} O:{sb['outfit']} S:{sb['save']}] dock={ev['dockUndocks']}/{ev['dockCalls']} "
-        f"fire={fp:.1f}% pD={pd} pod={pods} clk={clks} hulls=[{sh_str}] int={ic}"
+        f"fire={fp:.1f}% pD={pd} pod={pods} clk={clk_str} hulls=[{sh_str}] int={ic}"
     )
     return " | ".join(parts)
 
@@ -1370,7 +1375,7 @@ def run_phase1_ppo(
                 sh_adv_c = (sh_adv_c - sh_adv_c.mean()) / (sh_adv_c.std() + 1e-5)
                 lg_sh0 = (model.shop_logits(sh_h_t, sh_cands_t) * inv_sh_t).masked_fill(~sh_msk, -1e9)
                 sh_oldlp_exact = F.log_softmax(lg_sh0, dim=-1).gather(1, sh_act_t.unsqueeze(1)).squeeze(1)
-            for _ in range(8):
+            for _ in range(3):
                 opt_critic.zero_grad()
                 if not is_critic_warmup:
                     opt_shop.zero_grad()
@@ -1389,7 +1394,7 @@ def run_phase1_ppo(
                     probs_sh = torch.exp(log_probs).masked_fill(~sh_msk, 0.0)
                     ent_sh = -(probs_sh * log_probs.clamp(min=-20.0)).sum(dim=-1).mean()
                     sh_reg = 2.0e-4 * (raw_lg_sh.pow(2) * sh_msk.float()).sum() / sh_msk.float().sum().clamp(min=1.0)
-                    l_sh = -torch.min(r_sh * sh_adv_c, r_sh.clamp(0.8, 1.2) * sh_adv_c).mean() - 0.020 * ent_sh + sh_reg
+                    l_sh = -torch.min(r_sh * sh_adv_c, r_sh.clamp(0.8, 1.2) * sh_adv_c).mean() - 0.008 * ent_sh + sh_reg
                     (l_sh + 0.5 * loss_vsh).backward()
                     torch.nn.utils.clip_grad_norm_(shop_params, 1.0)
                     opt_shop.step()
@@ -1530,6 +1535,7 @@ def main():
     ap.add_argument("--init-haul-master", action="store_true")
     ap.add_argument("--polish-v12n", action="store_true")
     ap.add_argument("--polish-v12o", action="store_true")
+    ap.add_argument("--polish-v12p", action="store_true")
     ap.add_argument("--enc-lr-mult", type=float, default=1.0)
     ap.add_argument("--reset-shopper-head", action="store_true")
     ap.add_argument("--midgame-workers", type=int, default=0)
@@ -1781,6 +1787,29 @@ def main():
             # 3) Re-center fc_flight.weight[3] mean to 0 to keep warship firing crisp
             model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
         print("[v12n Polish] Tightened safe-orbit ceasefire (-4.80) + refreshed sh1 cloak/Vell-os col + re-centered fire_pri", flush=True)
+
+    if args.polish_v12p and model.v12:
+        with torch.no_grad():
+            # Surgical v12p Sovereign v2 polish on top of v12o best_unified.pt (upd 060):
+            # 1) Wake up projectile & ship 2-layer encoders (projs ||p1||*||p2||=8.7 was 14.8x weaker than ores=128.6!)
+            #    so the 1-bit fc1 trunk actually sees incoming missiles/bolts and learns true bullet-hell dodging!
+            model.p1.weight.mul_(1.6); model.p1.bias.mul_(1.6)
+            model.p2.weight.mul_(1.6); model.p2.bias.mul_(1.6)
+            model.pa.weight.mul_(1.4); model.pa.bias.mul_(1.4)
+            model.s1.weight.mul_(1.15); model.s1.bias.mul_(1.15)
+            model.s2.weight.mul_(1.15); model.s2.bias.mul_(1.15)
+            # 2) Sharpen wounded-vs-predator retreat & cloak escape (while keeping healthy safe Shuttle RET <= -2.80!)
+            model.int_h.bias[4] = 1.35
+            model.int_core.weight[4, 5] = -2.40    # Low minHp -> strongly prefer RETREAT + cloak!
+            model.int_core.weight[4, 59] = 1.75    # Proactively RETREAT + cloak when overpowering predator closes in!
+            model.int_core.weight[2, 5] = 0.55     # Prefer harvesting moons when healthy, not at 25% HP!
+            model.int_core.weight[2, 59] = -0.85   # Stop harvesting moon when overpowering predator approaches!
+            model.int_core.weight[0, 59] = -1.65   # Suppress suicide ATTACK against overpowering predators!
+            # 3) Re-center fc_flight.weight[3] mean to 0.0 to lock fire in crisp 15-22% sweet spot (with leadLockBonus=0!)
+            model.fc_flight.weight[3].sub_(model.fc_flight.weight[3].mean())
+            # 4) Keep ironclad -4.80 safe-orbit ceasefire across all 5 intents
+            model.fc_skip[:, 3:5, 60].fill_(-4.80)
+        print("[v12p SovereignV2] Boosted p1/p2 (1.6x), pa (1.4x), s1/s2 (1.15x) + sharpened wounded-vs-predator RET/cloak + re-centered fire_pri", flush=True)
 
     if args.polish_v12o and model.v12:
         with torch.no_grad():

@@ -1248,6 +1248,8 @@ async function runPpoRollout(
     let portDeaths = 0;
     let firePriTicks = 0;
     let totalFlightTicks = 0;
+    let cloakAvailTicks = 0;
+    let cloakUseTicks = 0;
     for (const [sysId, w] of sim.worlds) {
         w.addSystem(new System({
             name: `UnifiedRolloutDamage_${sysId}`,
@@ -1382,6 +1384,12 @@ async function runPpoRollout(
                 }
                 totalFlightTicks++;
                 if (sampled[3]! >= 0.5) firePriTicks++;
+                if (actDim >= 7 && obs[61]! > 0.5) {
+                    cloakAvailTicks++;
+                    if (sampled[6]! >= 0.5 && sampled[3]! < 0.5 && sampled[4]! < 0.5 && sampled[5]! < 0.5) {
+                        cloakUseTicks++;
+                    }
+                }
 
                 if (req.outBinPath) {
                     const dtSec = tr.lastFlightTimeMs === -Infinity
@@ -1478,14 +1486,8 @@ async function runPpoRollout(
                                 // Mild discipline on secondary ordnance when no unprotected enemy is in range
                                 disciplinePen -= 0.0005;
                             }
-                            // Gentle Tier-2+ warship open-space bullseye trigger credit keeps fire locked in 15-22% sweet spot!
-                            const leadLockBonus = (
-                                prev.obs[16]! >= 0.25
-                                && prev.obs[47]! >= 0.5
-                                && prev.obs[60]! < 0.5
-                                && prev.obs[46]! > 0.85
-                                && prev.sampledAct[3]! >= 0.5
-                            ) ? 0.0015 : 0;
+                            // Pure damage+kill trigger discipline (ZERO synthetic leadLockBonus so fire never drifts to 40%!)
+                            const leadLockBonus = 0;
                             let selfPortAggro = false;
                             let selfInSafeOrbit = false;
                             if (rb.entityUuid) {
@@ -1666,7 +1668,14 @@ async function runPpoRollout(
                     // generic non-permanent outfits pay a flat -0.08 floor + 35% resale depreciation so bots
                     // stop spamming cheap junk outfits and save cleanly for 500k-2.5M warships & capitals!
                     let shopImmRew = 0;
-                    if (act > 0 && chosen[1]! > 0.5) {
+                    if (act === 0 || chosen[0]! > 0.5) {
+                        // Small patience credit when actively saving toward an unaffordable next real Sol hub hull
+                        // (f[3] = credits / estimateNextMegaHubShipNetCost), never when a hull upgrade is already affordable!
+                        const saveProg = chosen[3] ?? 0;
+                        if (saveProg > 0.20 && saveProg < 0.99) {
+                            shopImmRew = 0.04;
+                        }
+                    } else if (act > 0 && chosen[1]! > 0.5) {
                         const curTierEst = (chosen[12] ?? 0) * 7;
                         const newTierEst = shopDim >= UNIFIED_V12_SHOP_FEAT_DIM ? (chosen[21] ?? 0) * 8 : curTierEst + 1;
                         const tierJump = newTierEst - curTierEst;
@@ -1772,6 +1781,8 @@ async function runPpoRollout(
         shopBuys,
         intentCounts,
         firePriRate: totalFlightTicks > 0 ? firePriTicks / totalFlightTicks : 0,
+        cloakAvailTicks,
+        cloakUseTicks,
         portDeaths,
         finalShips,
         podCount,
