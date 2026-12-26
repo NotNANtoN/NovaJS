@@ -130,6 +130,8 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
             435, 436, 438,      // Hellhound Missile Launcher/Ammo, Light Cannon
         ]),
         allowsVellos: true,
+        customLandingPict: 'conquest:land_earth',
+        fallbackLandingPict: 'nova:10000',
     },
     {
         planetId: 'nova:158',

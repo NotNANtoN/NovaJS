@@ -733,8 +733,9 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
         expect(overriddenNoAssets.animation.images.baseImage.id).toBe('conquest:dwarf_ceres');
         expect(overriddenNoAssets.hasCustomLandingPict).toBeFalse();
 
-        // All 6 non-Earth Sol hubs (including the conquest:sol_mars alias) wire bespoke conquest:land_* landing artwork
+        // All 7 Sol hubs (including Earth and the conquest:sol_mars alias) wire bespoke conquest:land_* landing artwork
         const expectedCustomHubPicts: ReadonlyArray<readonly [string, string, string | undefined]> = [
+            ['nova:128', 'conquest:land_earth', 'nova:10000'],
             ['nova:158', 'conquest:land_mars', 'nova:11002'],
             ['conquest:sol_mars', 'conquest:land_mars', 'nova:11002'],
             ['nova:160', 'conquest:land_europa', 'nova:11003'],
@@ -1457,6 +1458,7 @@ describe('Sol Mega-System Faction Hubs, Frontier Outposts & Europa Flag Fix', ()
             .map(h => h.customLandingPict)
             .filter((id): id is string => typeof id === 'string' && id.startsWith('conquest:'));
         expect(customLandingIds).toEqual([
+            'conquest:land_earth',
             'conquest:land_mars',
             'conquest:land_europa',
             'conquest:land_ceres',
