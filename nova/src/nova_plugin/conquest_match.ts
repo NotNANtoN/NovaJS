@@ -401,6 +401,8 @@ export interface ConquestRosterBot {
     gatheredCredits: number;
     shipId?: string;
     ownedOutfits?: Record<string, number>;
+    soldStockOutfits?: Record<string, number>;
+    ammoOverrides?: Record<string, number>;
     carriedCargo?: ConquestBotCargoEntry[];
     docked?: ConquestDockedBotState;
     entityUuid?: string;
@@ -434,6 +436,8 @@ export const PersistedConquestRosterBotCodec = t.intersection([
     t.partial({
         shipId: t.string,
         ownedOutfits: t.record(t.string, t.number),
+        soldStockOutfits: t.record(t.string, t.number),
+        ammoOverrides: t.record(t.string, t.number),
         carriedCargo: t.array(ConquestBotCargoEntryCodec),
         respawnRemainingMs: t.number,
     }),
@@ -834,6 +838,8 @@ export class ConquestMatchController {
                         }
                     }
                     bot.ownedOutfits = hasVellos ? vellosOnly : undefined;
+                    bot.soldStockOutfits = undefined;
+                    bot.ammoOverrides = undefined;
                 }
                 bot.carriedCargo = undefined;
                 bot.docked = undefined;
@@ -890,6 +896,12 @@ export class ConquestMatchController {
         if (docked.botState.ownedOutfits) {
             bot.ownedOutfits = { ...docked.botState.ownedOutfits };
         }
+        bot.soldStockOutfits = docked.botState.soldStockOutfits
+            ? { ...docked.botState.soldStockOutfits }
+            : undefined;
+        bot.ammoOverrides = docked.botState.ammoOverrides
+            ? { ...docked.botState.ammoOverrides }
+            : undefined;
         bot.carriedCargo = docked.botState.carriedCargo?.map(c => ({ ...c }));
         bot.docked = docked;
         return true;
@@ -1065,6 +1077,8 @@ export class ConquestMatchController {
                 }
             }
             bot.ownedOutfits = hasVellos ? vellosOnly : undefined;
+            bot.soldStockOutfits = undefined;
+            bot.ammoOverrides = undefined;
             bot.tier = 0;
             bot.gatheredCredits = 0;
         }
@@ -1161,6 +1175,8 @@ export class ConquestMatchController {
                 gatheredCredits: Math.max(0, Math.floor(bot.gatheredCredits)),
                 ...(bot.shipId !== undefined ? { shipId: bot.shipId } : {}),
                 ...(bot.ownedOutfits ? { ownedOutfits: { ...bot.ownedOutfits } } : {}),
+                ...(bot.soldStockOutfits ? { soldStockOutfits: { ...bot.soldStockOutfits } } : {}),
+                ...(bot.ammoOverrides ? { ammoOverrides: { ...bot.ammoOverrides } } : {}),
                 ...(bot.carriedCargo && bot.carriedCargo.length > 0
                     ? { carriedCargo: bot.carriedCargo.map(c => ({ ...c })) }
                     : {}),
@@ -1224,6 +1240,8 @@ export class ConquestMatchController {
                     gatheredCredits: Math.max(0, Math.floor(saved.gatheredCredits)),
                     ...(saved.shipId !== undefined ? { shipId: saved.shipId } : {}),
                     ...(saved.ownedOutfits ? { ownedOutfits: { ...saved.ownedOutfits } } : {}),
+                    ...(saved.soldStockOutfits ? { soldStockOutfits: { ...saved.soldStockOutfits } } : {}),
+                    ...(saved.ammoOverrides ? { ammoOverrides: { ...saved.ammoOverrides } } : {}),
                     ...(saved.carriedCargo && saved.carriedCargo.length > 0
                         ? { carriedCargo: saved.carriedCargo.map(c => ({ ...c })) }
                         : {}),

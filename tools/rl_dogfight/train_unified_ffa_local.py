@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pure_bitnet_morris import PureBitLinear
 from rl_algo_kit import (
     HLGaussCodec,
+    PFSPPool,
     apply_phase_and_twin_norm,
     aspo_factorized_flight_loss,
     bl_sign_in,
@@ -104,6 +105,23 @@ UNIFIED_V12_RADAR_OFF = UNIFIED_V12_PLANET_DATA_OFF + UNIFIED_V12_MAX_PLANETS * 
 UNIFIED_V12_OBS_DIM = UNIFIED_V12_RADAR_OFF + UNIFIED_RADAR_DIM  # 409
 UNIFIED_V12_FLIGHT_ACT_DIM = 7
 UNIFIED_V12_SHOP_DIM = 22
+# v13 Hub-Aware Ammo Refill Routing, Unarmed Detection & Outfit Selling dimensions
+UNIFIED_V13_CORE_DIM = 76
+UNIFIED_V13_SHIP_CNT_OFF = UNIFIED_V13_CORE_DIM  # 76
+UNIFIED_V13_SHIP_DATA_OFF = UNIFIED_V13_SHIP_CNT_OFF + 1  # 77
+UNIFIED_V13_PROJ_CNT_OFF = UNIFIED_V13_SHIP_DATA_OFF + UNIFIED_MAX_SHIPS * UNIFIED_SHIP_DIM  # 125
+UNIFIED_V13_PROJ_DATA_OFF = UNIFIED_V13_PROJ_CNT_OFF + 1  # 126
+UNIFIED_V13_AST_CNT_OFF = UNIFIED_V13_PROJ_DATA_OFF + UNIFIED_MAX_PROJS * UNIFIED_PROJ_DIM  # 162
+UNIFIED_V13_AST_DATA_OFF = UNIFIED_V13_AST_CNT_OFF + 1  # 163
+UNIFIED_V13_ORE_CNT_OFF = UNIFIED_V13_AST_DATA_OFF + UNIFIED_MAX_ASTS * UNIFIED_AST_DIM  # 211
+UNIFIED_V13_ORE_DATA_OFF = UNIFIED_V13_ORE_CNT_OFF + 1  # 212
+UNIFIED_V13_MAX_PLANETS = 10
+UNIFIED_V13_PLANET_DIM = 16
+UNIFIED_V13_PLANET_CNT_OFF = UNIFIED_V13_ORE_DATA_OFF + UNIFIED_MAX_ORES * UNIFIED_ORE_DIM  # 248
+UNIFIED_V13_PLANET_DATA_OFF = UNIFIED_V13_PLANET_CNT_OFF + 1  # 249
+UNIFIED_V13_RADAR_OFF = UNIFIED_V13_PLANET_DATA_OFF + UNIFIED_V13_MAX_PLANETS * UNIFIED_V13_PLANET_DIM  # 409
+UNIFIED_V13_OBS_DIM = UNIFIED_V13_RADAR_OFF + UNIFIED_RADAR_DIM  # 457
+UNIFIED_V13_SHOP_DIM = 30
 MAX_SHOP_CANDS_V12 = 64
 UNIFIED_ATTN_H = 16
 UNIFIED_PROJ_HEADS = 2
@@ -158,6 +176,7 @@ class UnifiedFfaPureBitNet(nn.Module):
         shop_h: int = UNIFIED_SHOP_H,
         signed_enc: bool = False,
         v12: bool = False,
+        v13: bool = False,
         hl_gauss: bool = False,
         dtvb_smdp: bool = False,
         bl_sign: bool = False,
@@ -172,7 +191,8 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.shop_h = shop_h
         self.signed_enc = signed_enc
         self.morris_alpha = morris_alpha
-        self.v12 = v12
+        self.v13 = v13
+        self.v12 = v12 or v13
         self.hl_gauss = hl_gauss
         self.dtvb_smdp = dtvb_smdp
         self.bl_sign = bl_sign
@@ -180,24 +200,24 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.ppg_aux = ppg_aux
         self.hl_codec = HLGaussCodec(num_bins=51, v_min=-4.0, v_max=4.5, sigma_ratio=0.75) if hl_gauss else None
         self.use_phase_critic = bool(hl_gauss or dtvb_smdp)
-        self.core_dim = UNIFIED_V12_CORE_DIM if v12 else UNIFIED_CORE_DIM
-        self.max_planets = UNIFIED_V12_MAX_PLANETS if v12 else UNIFIED_MAX_PLANETS
-        self.planet_dim = UNIFIED_V12_PLANET_DIM if v12 else UNIFIED_PLANET_DIM
-        self.obs_dim = UNIFIED_V12_OBS_DIM if v12 else UNIFIED_OBS_DIM
-        self.flight_act_dim = UNIFIED_V12_FLIGHT_ACT_DIM if v12 else UNIFIED_FLIGHT_ACT_DIM
-        self.shop_dim = UNIFIED_V12_SHOP_DIM if v12 else UNIFIED_SHOP_DIM
-        self.max_shop_cands = MAX_SHOP_CANDS_V12 if v12 else MAX_SHOP_CANDS
-        self.ship_cnt_off = UNIFIED_V12_SHIP_CNT_OFF if v12 else UNIFIED_SHIP_CNT_OFF
+        self.core_dim = UNIFIED_V13_CORE_DIM if v13 else (UNIFIED_V12_CORE_DIM if self.v12 else UNIFIED_CORE_DIM)
+        self.max_planets = UNIFIED_V13_MAX_PLANETS if v13 else (UNIFIED_V12_MAX_PLANETS if self.v12 else UNIFIED_MAX_PLANETS)
+        self.planet_dim = UNIFIED_V13_PLANET_DIM if v13 else (UNIFIED_V12_PLANET_DIM if self.v12 else UNIFIED_PLANET_DIM)
+        self.obs_dim = UNIFIED_V13_OBS_DIM if v13 else (UNIFIED_V12_OBS_DIM if self.v12 else UNIFIED_OBS_DIM)
+        self.flight_act_dim = UNIFIED_V12_FLIGHT_ACT_DIM if self.v12 else UNIFIED_FLIGHT_ACT_DIM
+        self.shop_dim = UNIFIED_V13_SHOP_DIM if v13 else (UNIFIED_V12_SHOP_DIM if self.v12 else UNIFIED_SHOP_DIM)
+        self.max_shop_cands = MAX_SHOP_CANDS_V12 if self.v12 else MAX_SHOP_CANDS
+        self.ship_cnt_off = UNIFIED_V13_SHIP_CNT_OFF if v13 else (UNIFIED_V12_SHIP_CNT_OFF if self.v12 else UNIFIED_SHIP_CNT_OFF)
         self.ship_data_off = self.ship_cnt_off + 1
-        self.proj_cnt_off = UNIFIED_V12_PROJ_CNT_OFF if v12 else UNIFIED_PROJ_CNT_OFF
+        self.proj_cnt_off = UNIFIED_V13_PROJ_CNT_OFF if v13 else (UNIFIED_V12_PROJ_CNT_OFF if self.v12 else UNIFIED_PROJ_CNT_OFF)
         self.proj_data_off = self.proj_cnt_off + 1
-        self.ast_cnt_off = UNIFIED_V12_AST_CNT_OFF if v12 else UNIFIED_AST_CNT_OFF
+        self.ast_cnt_off = UNIFIED_V13_AST_CNT_OFF if v13 else (UNIFIED_V12_AST_CNT_OFF if self.v12 else UNIFIED_AST_CNT_OFF)
         self.ast_data_off = self.ast_cnt_off + 1
-        self.ore_cnt_off = UNIFIED_V12_ORE_CNT_OFF if v12 else UNIFIED_ORE_CNT_OFF
+        self.ore_cnt_off = UNIFIED_V13_ORE_CNT_OFF if v13 else (UNIFIED_V12_ORE_CNT_OFF if self.v12 else UNIFIED_ORE_CNT_OFF)
         self.ore_data_off = self.ore_cnt_off + 1
-        self.planet_cnt_off = UNIFIED_V12_PLANET_CNT_OFF if v12 else UNIFIED_PLANET_CNT_OFF
+        self.planet_cnt_off = UNIFIED_V13_PLANET_CNT_OFF if v13 else (UNIFIED_V12_PLANET_CNT_OFF if self.v12 else UNIFIED_PLANET_CNT_OFF)
         self.planet_data_off = self.planet_cnt_off + 1
-        self.radar_off = UNIFIED_V12_RADAR_OFF if v12 else UNIFIED_RADAR_OFF
+        self.radar_off = UNIFIED_V13_RADAR_OFF if v13 else (UNIFIED_V12_RADAR_OFF if self.v12 else UNIFIED_RADAR_OFF)
 
         # 5 exact Q16 attention encoders (ships 2-head, projs 2-head, asts, ores, planets) + 360° circular 1D conv radar
         self.s1 = nn.Linear(UNIFIED_SHIP_DIM, UNIFIED_ATTN_H)
@@ -283,20 +303,21 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.vd_in = nn.Linear(gru_h + UNIFIED_DOCK_DIM, 64)
         self.vd_out = nn.Linear(64, v_bins)
 
-        self.vsh_in = nn.Linear(gru_h + 2 * self.shop_dim, 64)
+        self.vsh_in = nn.Linear(gru_h + 2 * self.shop_dim + (4 if self.use_phase_critic else 0), 64)
         self.vsh_out = nn.Linear(64, v_bins)
 
         if self.hl_gauss:
-            nn.init.zeros_(self.v_out.weight)
+            # Small non-zero init (std=0.02, NOT 0.0!) breaks step-1 hidden-layer zero-gradient saddle stall!
+            nn.init.normal_(self.v_out.weight, std=0.02)
             nn.init.zeros_(self.v_out.bias)
-            nn.init.zeros_(self.vd_out.weight)
+            nn.init.normal_(self.vd_out.weight, std=0.02)
             nn.init.zeros_(self.vd_out.bias)
-            nn.init.zeros_(self.vsh_out.weight)
+            nn.init.normal_(self.vsh_out.weight, std=0.02)
             nn.init.zeros_(self.vsh_out.bias)
 
         self.v_aux = nn.Linear(res_h + gru_h, v_bins) if ppg_aux else None
         if self.v_aux is not None and self.hl_gauss:
-            nn.init.zeros_(self.v_aux.weight)
+            nn.init.normal_(self.v_aux.weight, std=0.02)
             nn.init.zeros_(self.v_aux.bias)
 
     def morris_layers(self) -> list[PureBitLinear]:
@@ -508,21 +529,24 @@ class UnifiedFfaPureBitNet(nn.Module):
             return self.hl_codec.loss(raw, targets)
         return F.mse_loss(raw.squeeze(-1), targets)
 
-    def value_shop_raw(self, h: torch.Tensor, cand_feats: torch.Tensor, sh_msk: torch.Tensor) -> torch.Tensor:
+    def value_shop_raw(self, h: torch.Tensor, cand_feats: torch.Tensor, sh_msk: torch.Tensor, phase_oh: torch.Tensor | None = None) -> torch.Tensor:
         mf = sh_msk.unsqueeze(-1).float()
         c_mean = (cand_feats * mf).sum(dim=1) / mf.sum(dim=1).clamp(min=1.0)
         c_max = cand_feats.masked_fill(~sh_msk.unsqueeze(-1), -1e9).max(dim=1).values
-        v0 = rms_norm_silu(self.vsh_in(torch.cat([h.detach(), c_mean, c_max], dim=-1)))
+        parts = [h.detach(), c_mean, c_max]
+        if self.use_phase_critic:
+            parts.append(phase_oh if phase_oh is not None else h.new_zeros((h.shape[0], 4)))
+        v0 = rms_norm_silu(self.vsh_in(torch.cat(parts, dim=-1)))
         return self.vsh_out(v0)
 
-    def value_shop(self, h: torch.Tensor, cand_feats: torch.Tensor, sh_msk: torch.Tensor) -> torch.Tensor:
-        raw = self.value_shop_raw(h, cand_feats, sh_msk)
+    def value_shop(self, h: torch.Tensor, cand_feats: torch.Tensor, sh_msk: torch.Tensor, phase_oh: torch.Tensor | None = None) -> torch.Tensor:
+        raw = self.value_shop_raw(h, cand_feats, sh_msk, phase_oh)
         if self.hl_codec is not None:
             return self.hl_codec.expected_value(raw)
         return raw.squeeze(-1)
 
-    def value_shop_loss(self, h: torch.Tensor, cand_feats: torch.Tensor, sh_msk: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        raw = self.value_shop_raw(h, cand_feats, sh_msk)
+    def value_shop_loss(self, h: torch.Tensor, cand_feats: torch.Tensor, sh_msk: torch.Tensor, targets: torch.Tensor, phase_oh: torch.Tensor | None = None) -> torch.Tensor:
+        raw = self.value_shop_raw(h, cand_feats, sh_msk, phase_oh)
         if self.hl_codec is not None:
             return self.hl_codec.loss(raw, targets)
         return F.mse_loss(raw.squeeze(-1), targets)
@@ -1118,7 +1142,7 @@ def evaluate_unified_tournament(
         "dockUndocks": int(sum(r.get("dockUndocks", 0) for r in res)),
         "shopBuys": {
             k: int(sum(r.get("shopBuys", {}).get(k, 0) for r in res))
-            for k in ("save", "hull", "outfit")
+            for k in ("save", "hull", "outfit", "sell")
         },
         "intentCounts": [
             int(sum((r.get("intentCounts") or [0]*UNIFIED_INTENT_DIM)[k] for r in res))
@@ -1216,7 +1240,10 @@ def run_phase1_ppo(
         {"params": head_params, "lr": args.ppo_lr, "lr_mult": 1.0},
     ])
     opt_shop = torch.optim.Adam(shop_params, lr=args.shop_lr)
-    opt_critic = torch.optim.Adam(critic_params, lr=args.critic_lr)
+    critic_lr_eff = args.critic_lr * (3.0 if model.hl_gauss else 1.0)
+    opt_critic = torch.optim.Adam(critic_params, lr=critic_lr_eff)
+    pfsp_pool = PFSPPool(league_pool_paths) if args.pfsp else None
+    prev_critic_ev = 0.0
 
     # Polyak-EMA target space critic for exact alive-timeout bootstrapping (--dtvb-smdp / --hl-gauss)
     ema_v_in = copy.deepcopy(model.v_in)
@@ -1311,6 +1338,7 @@ def run_phase1_ppo(
                 world_seed = 50000 + upd * 97 + w_i * 13
                 act_seed = world_seed
             req_phases.append(phase_to_id[phase])
+            slot_paths = pfsp_pool.sample_slots(league_pool_paths, n_slots=4) if (pfsp_pool is not None and opp_m == "pure_rl_league" and league_pool_paths) else []
             reqs.append({
                 "cmd": "rollout",
                 "weightsPath": str(live_weights_path),
@@ -1322,6 +1350,7 @@ def run_phase1_ppo(
                 "oppMode": opp_m,
                 "startPhase": phase,
                 **({"leaguePoolPaths": league_pool_paths} if opp_m == "pure_rl_league" and league_pool_paths else {}),
+                **({"leagueSlotPaths": slot_paths} if slot_paths else {}),
                 "turnStd": turn_std,
                 "bernTemp": bern_temp,
                 "shopTemp": bern_temp,
@@ -1329,6 +1358,10 @@ def run_phase1_ppo(
             })
         res = pool.map_requests(reqs)
         roll_s = time.time() - t_roll
+        if pfsp_pool is not None:
+            for r_m in res:
+                if r_m.get("leagueResults"):
+                    pfsp_pool.record_results(r_m["leagueResults"])
 
         # Load & concatenate all trajectories (with match_id, phase_id, and clock tracking!)
         G = model.gru_h
@@ -1409,7 +1442,8 @@ def run_phase1_ppo(
             vs_np = np.zeros(N, dtype=np.float32)
             vf_ema_np = np.zeros(N, dtype=np.float32)
             vs_ema_np = np.zeros(N, dtype=np.float32)
-            z_all_cache = torch.empty((N, UNIFIED_TRUNK_IN), dtype=torch.float32) if args.stratified_r2d2 else None
+            need_full_critic = bool(args.stratified_r2d2 or args.hl_gauss or args.dtvb_smdp)
+            z_all_cache = torch.empty((N, UNIFIED_TRUNK_IN), dtype=torch.float32) if need_full_critic else None
             for s in range(0, N, 2048):
                 e = min(N, s + 2048)
                 z_b = model.encode_trunk(obs_t[s:e])
@@ -1425,11 +1459,14 @@ def run_phase1_ppo(
                     vs_ema_np[s:e] = vse_b.numpy()
 
         if args.dtvb_smdp or args.hl_gauss:
+            # Smoothly gate DTVB value bridge on critic accuracy (0 below ev=0.50 -> 1 above ev=0.75)
+            # so cold critics NEVER truncate 240s Endgame weapon/capital shop returns!
+            bridge_blend = max(0.0, min(1.0, (prev_critic_ev - 0.50) / 0.25)) if args.dtvb_smdp else 0.0
             adv_np, ret_fast_np, ret_slow_np, dk_ret_np, sh_ret_np = compute_dtvb_smdp_returns(
                 fl_all, dk_all, sh_all, vf_np, vs_np, vf_ema_np, vs_ema_np,
                 gru_h=G, obs_dim=O, act_dim=A, shop_dim=SD, max_shop_cands=MC,
-                tau_flight=args.tau_flight, tau_macro=args.tau_shop, tau_bridge=20.0,
-                use_value_bridge=args.dtvb_smdp,
+                tau_flight=args.tau_flight, tau_macro=args.tau_shop, tau_bridge=40.0,
+                use_value_bridge=args.dtvb_smdp, bridge_blend=bridge_blend,
             )
             ret_np = ret_fast_np
         else:
@@ -1443,6 +1480,7 @@ def run_phase1_ppo(
         # Critic Explained Variance diagnostic (tracks how accurate value_space actually is!)
         ev_var = float(np.var(ret_np))
         critic_ev = 1.0 - float(np.var(ret_np - vf_np)) / max(1e-6, ev_var) if ev_var > 1e-6 else 0.0
+        prev_critic_ev = critic_ev
 
         # Advantage normalization: Twin-Seed CRN + Per-Phase Norm (or legacy global norm for B0 baseline)
         twin_corr = 0.0
@@ -1457,21 +1495,23 @@ def run_phase1_ppo(
         ret_t = torch.from_numpy(ret_np)
         ret_slow_t = torch.from_numpy(ret_slow_np)
 
-        # 100%-data fast critic pass on cached (z, h, phase_oh) when --stratified-r2d2 is enabled (<0.5s!)
+        # 100%-data fast critic pass on cached (z, h, phase_oh) (<0.5s/epoch — snaps HL-Gauss to EV 0.80+ in 1-2 updates!)
         if z_all_cache is not None:
-            perm_c = torch.randperm(N)
-            for s in range(0, N, 2048):
-                c_idx = perm_c[s : s + 2048]
-                if c_idx.numel() < 32:
-                    continue
-                opt_critic.zero_grad()
-                loss_c = model.value_space_loss(
-                    z_all_cache[c_idx], gru_t[c_idx], ret_t[c_idx], ret_slow_t[c_idx],
-                    phase_oh_t[c_idx] if model.use_phase_critic else None,
-                )
-                loss_c.backward()
-                torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
-                opt_critic.step()
+            n_c_ep = 3 if (is_critic_warmup and model.hl_gauss) else (2 if model.hl_gauss else 1)
+            for _ in range(n_c_ep):
+                perm_c = torch.randperm(N)
+                for s in range(0, N, 2048):
+                    c_idx = perm_c[s : s + 2048]
+                    if c_idx.numel() < 32:
+                        continue
+                    opt_critic.zero_grad()
+                    loss_c = model.value_space_loss(
+                        z_all_cache[c_idx], gru_t[c_idx], ret_t[c_idx], ret_slow_t[c_idx],
+                        phase_oh_t[c_idx] if model.use_phase_critic else None,
+                    )
+                    loss_c.backward()
+                    torch.nn.utils.clip_grad_norm_(critic_params, 2.0)
+                    opt_critic.step()
 
         # Prepare Dock & Shop tensors
         dk_h_t = torch.from_numpy(dk_all[:, :G])
@@ -1796,57 +1836,49 @@ def run_phase1_ppo(
                     dk_adv = (dk_ret_t - v_dk0)
                     dk_adv = (dk_adv - dk_adv.mean()) / (dk_adv.std() + 1e-5)
                 dk_old_lp = dk_act_t * torch.log(dk_oldp_t) + (1.0 - dk_act_t) * torch.log(1.0 - dk_oldp_t)
-            for _ in range(3):
+            # Fit tiny dock critic cleanly (10 fast epochs on <100 rows = <2ms) so HL-Gauss converges immediately!
+            for _ in range(10 if model.hl_gauss else 3):
                 opt_critic.zero_grad()
-                if not is_critic_warmup:
+                model.value_dock_loss(dk_h_t, dk_obs_t, dk_ret_t).backward()
+                opt_critic.step()
+            if not is_critic_warmup:
+                for _ in range(3):
                     opt_actor.zero_grad()
-                loss_vdk = model.value_dock_loss(dk_h_t, dk_obs_t, dk_ret_t)
-                if is_critic_warmup:
-                    loss_vdk.backward()
-                    opt_critic.step()
-                else:
                     lg_dk = model.dock_logit(dk_h_t, dk_obs_t)
                     d_dk = torch.distributions.Bernoulli(logits=lg_dk.clamp(-14.0, 14.0))
                     new_dk_lp = d_dk.log_prob(dk_act_t)
                     r_dk = torch.exp((new_dk_lp - dk_old_lp).clamp(-4.0, 4.0))
                     l_dk = -torch.min(r_dk * dk_adv, r_dk.clamp(0.8, 1.2) * dk_adv).mean() - 0.01 * d_dk.entropy().mean()
-                    (l_dk + 0.5 * loss_vdk).backward()
+                    l_dk.backward()
                     opt_actor.step()
-                    opt_critic.step()
                     dk_loss_sum += float(l_dk.item())
 
-        # Update Universal Shopper Head (ZERO STE, PPO or CISPO + HL-Gauss/DTVB shop critic!)
+        # Update Universal Shopper Head (ZERO STE, Asymmetric Clip-PPO + phase-conditioned HL-Gauss/DTVB shop critic!)
         shop_ev = 0.0
         if sh_cands_t.shape[0] >= 4:
             c_rng = torch.arange(MC).unsqueeze(0)
             sh_msk = c_rng < sh_nc_t.unsqueeze(1)
             inv_sh_t = 1.0 / max(0.2, bern_temp)
+            sh_phase_oh_t = F.one_hot(torch.from_numpy(sh_phase_np).long().clamp(0, 3), num_classes=4).float() if model.use_phase_critic else None
             with torch.no_grad():
-                v_sh0 = model.value_shop(sh_h_t, sh_cands_t, sh_msk)
+                v_sh0 = model.value_shop(sh_h_t, sh_cands_t, sh_msk, sh_phase_oh_t)
                 sh_r_np = sh_ret_t.numpy()
                 sh_v_np = v_sh0.numpy()
                 sh_var = float(np.var(sh_r_np))
                 shop_ev = 1.0 - float(np.var(sh_r_np - sh_v_np)) / max(1e-6, sh_var) if sh_var > 1e-6 else 0.0
-                if args.twin_crn or args.dtvb_smdp or args.hl_gauss:
-                    sh_adv_np, _, twin_alpha_sh = apply_phase_and_twin_norm(
-                        sh_r_np - sh_v_np, sh_match_np, sh_phase_np, None,
-                        paired_twins=args.twin_crn, alpha_ema=twin_alpha_sh,
-                    )
-                    sh_adv_c = torch.from_numpy(sh_adv_np)
-                else:
-                    sh_adv_c = sh_ret_t - v_sh0
-                    sh_adv_c = (sh_adv_c - sh_adv_c.mean()) / (sh_adv_c.std() + 1e-5)
+                # Phase-conditioned v_sh already subtracts phase baseline; global standardization avoids zero-centering tiny Endgame slices!
+                sh_adv_c = sh_ret_t - v_sh0
+                sh_adv_c = (sh_adv_c - sh_adv_c.mean()) / (sh_adv_c.std() + 1e-5)
                 lg_sh0 = (model.shop_logits(sh_h_t, sh_cands_t) * inv_sh_t).masked_fill(~sh_msk, -1e9)
                 sh_oldlp_exact = F.log_softmax(lg_sh0, dim=-1).gather(1, sh_act_t.unsqueeze(1)).squeeze(1)
-            for _ in range(3):
+            # Fit tiny shop critic (12 fast epochs on ~200 rows = <5ms) so ev_shop actually converges!
+            for _ in range(12 if (model.hl_gauss or model.dtvb_smdp) else 4):
                 opt_critic.zero_grad()
-                if not is_critic_warmup:
+                model.value_shop_loss(sh_h_t, sh_cands_t, sh_msk, sh_ret_t, sh_phase_oh_t).backward()
+                opt_critic.step()
+            if not is_critic_warmup:
+                for _ in range(3):
                     opt_shop.zero_grad()
-                loss_vsh = model.value_shop_loss(sh_h_t, sh_cands_t, sh_msk, sh_ret_t)
-                if is_critic_warmup:
-                    loss_vsh.backward()
-                    opt_critic.step()
-                else:
                     raw_lg_sh = model.shop_logits(sh_h_t, sh_cands_t)
                     if args.aspo_cispo:
                         l_sh, sh_kl = cispo_shop_loss(raw_lg_sh, sh_oldlp_exact, sh_act_t, sh_adv_c, sh_msk, inv_sh_t)
@@ -1861,10 +1893,9 @@ def run_phase1_ppo(
                         sh_reg = 2.0e-4 * (raw_lg_sh.pow(2) * sh_msk.float()).sum() / sh_msk.float().sum().clamp(min=1.0)
                         l_sh = -torch.min(r_sh * sh_adv_c, r_sh.clamp(0.8, 1.2) * sh_adv_c).mean() - 0.008 * ent_sh + sh_reg
                         sh_kl = float(((r_sh - 1.0) - log_r_sh).mean().item())
-                    (l_sh + 0.5 * loss_vsh).backward()
+                    l_sh.backward()
                     torch.nn.utils.clip_grad_norm_(shop_params, 1.0)
                     opt_shop.step()
-                    opt_critic.step()
                     sh_loss_sum += float(l_sh.item())
                     if sh_kl > 0.03:
                         break
@@ -1940,6 +1971,7 @@ def run_phase1_ppo(
         sh_h = int(sum(r.get("shopBuys", {}).get("hull", 0) for r in res))
         sh_o = int(sum(r.get("shopBuys", {}).get("outfit", 0) for r in res))
         sh_s = int(sum(r.get("shopBuys", {}).get("save", 0) for r in res))
+        sh_x = int(sum(r.get("shopBuys", {}).get("sell", 0) for r in res))
         tag = "CRIT-WARM" if is_critic_warmup else "PPO      "
         diag_extra = f" ev={critic_ev:.2f}/{shop_ev:.2f}"
         if args.flip_then_project:
@@ -1948,9 +1980,12 @@ def run_phase1_ppo(
             diag_extra += f" snr={mean_snr:.2f}"
         if args.twin_crn:
             diag_extra += f" tcorr={twin_corr:.2f}"
+        if pfsp_pool is not None and league_pool_paths:
+            diag_extra += f" pfspMinWR={pfsp_pool.hardest_wr(league_pool_paths):.2f}"
+        sell_s = f" X:{sh_x}" if sh_x > 0 else ""
         print(
             f"[Phase 1] {tag} upd {upd:03d}/{total_updates} ({time.time()-t0:6.1f}s, roll {roll_s:.1f}s) | "
-            f"fl={N:,} dk={dk_obs_t.shape[0]} sh={sh_cands_t.shape[0]}[H:{sh_h} O:{sh_o} S:{sh_s}] | "
+            f"fl={N:,} dk={dk_obs_t.shape[0]} sh={sh_cands_t.shape[0]}[H:{sh_h} O:{sh_o} S:{sh_s}{sell_s}] | "
             f"UNI(sc={uni_sc:.0f} w={uni_w/1000:.1f}k T={uni_t:.2f} fire={fire_pct:.0f}% pD={port_d}) vs C5(sc={ch_sc:.0f}) | "
             f"vf={vf_loss_sum/max(1,n_mb):.3f} kl={avg_kl:.4f} flip={flip_pct:.3f}%{diag_extra}",
             flush=True,
@@ -1961,6 +1996,8 @@ def run_phase1_ppo(
             snap_p = league_dir / f"snap_u{upd:04d}.json"
             model.export_w1a1_json(snap_p, {"update": upd, "league_snap": True})
             league_pool_paths.append(str(snap_p))
+            if pfsp_pool is not None:
+                pfsp_pool.register(str(snap_p), score=uni_sc, worth=uni_w)
             if len(league_pool_paths) > args.league_max_pool:
                 # Keep oldest 4 anchors + most recent (max_pool - 4) snapshots!
                 keep = set(league_pool_paths[:4] + league_pool_paths[-(args.league_max_pool - 4):])
@@ -1971,6 +2008,8 @@ def run_phase1_ppo(
                         except OSError:
                             pass
                 league_pool_paths = [p for p in league_pool_paths if p in keep]
+                if pfsp_pool is not None:
+                    pfsp_pool.prune_to(league_pool_paths)
 
         # Save last checkpoint every update
         ckpt_meta = {
@@ -1981,6 +2020,7 @@ def run_phase1_ppo(
             "shop_h": model.shop_h,
             "signed_enc": model.signed_enc,
             "v12": model.v12,
+            "v13": model.v13,
         }
         torch.save(
             {"model": model.state_dict(), "update": upd, "best_score": best_score, **ckpt_meta},
@@ -2077,7 +2117,9 @@ def main():
     ap.add_argument("--shop-h", type=int, default=24)
     ap.add_argument("--signed-enc", action="store_true")
     ap.add_argument("--v12", action="store_true")
+    ap.add_argument("--v13", action="store_true")
     ap.add_argument("--warm-start-v11-pt", type=str, default="")
+    ap.add_argument("--warm-start-v12-pt", type=str, default="")
     ap.add_argument("--init-v12-port-prior", action="store_true")
     ap.add_argument("--init-harv-prior", action="store_true")
     ap.add_argument("--init-combat-wake", action="store_true")
@@ -2100,6 +2142,7 @@ def main():
     ap.add_argument("--stratified-r2d2", action="store_true")
     ap.add_argument("--burn-in", type=int, default=0)
     ap.add_argument("--ppg-aux-every", type=int, default=0)
+    ap.add_argument("--pfsp", action="store_true")
     ap.add_argument("--enc-lr-mult", type=float, default=1.0)
     ap.add_argument("--reset-shopper-head", action="store_true")
     ap.add_argument("--midgame-workers", type=int, default=0)
@@ -2175,6 +2218,7 @@ def main():
         shop_h=args.shop_h,
         signed_enc=args.signed_enc,
         v12=args.v12,
+        v13=args.v13,
         hl_gauss=args.hl_gauss,
         dtvb_smdp=args.dtvb_smdp,
         bl_sign=args.bl_sign,
@@ -2183,7 +2227,38 @@ def main():
     )
     start_update = 0
     best_score = -1e9
-    if args.warm_start_v11_pt:
+    if args.warm_start_v12_pt:
+        ckpt = torch.load(args.warm_start_v12_pt, map_location="cpu", weights_only=False)
+        src_sd = ckpt["model"]
+        dst_sd = model.state_dict()
+        copied, adapted, skipped = 0, 0, 0
+        with torch.no_grad():
+            for k, dst_t in dst_sd.items():
+                if k not in src_sd:
+                    continue
+                src_t = src_sd[k]
+                if src_t.shape == dst_t.shape:
+                    dst_t.copy_(src_t)
+                    copied += 1
+                elif k.startswith(("v_", "vd_", "vsh_", "v_aux")):
+                    skipped += 1
+                else:
+                    # Clean zero-padded expansion for v12 -> v13 (core 68->76, planet 12->16, shop 22->30)
+                    dst_t.zero_()
+                    slices = tuple(slice(0, min(a, b)) for a, b in zip(src_t.shape, dst_t.shape))
+                    dst_t[slices].copy_(src_t[slices])
+                    adapted += 1
+            if model.v13:
+                # Wake up new v13 input columns gently so PPO gets immediate gradients on hub-ammo/unarmed/sell signals!
+                model.core_enc.weight[:, 68:76].normal_(0.0, 0.03)
+                model.pl1.weight[:, 12:16].normal_(0.0, 0.03)
+                model.sh1.weight[:, -8:].normal_(0.0, 0.03)
+                # Direct ammo-refill / unarmed navigation gentle prior on HAUL (3) toward bestRefillHub (73..74)
+                model.int_core.weight[3, 68] = 1.10   # unarmed -> fly to hub to buy weapons!
+                model.int_core.weight[3, 69] = 0.65   # low/empty ammo -> fly to matching refill hub!
+                model.int_core.weight[0, 68] = -2.50  # never ATTACK when completely unarmed!
+        print(f"[WarmStart v12->v13] Loaded {args.warm_start_v12_pt}: {copied} exact + {adapted} expanded + {skipped} fresh critics", flush=True)
+    elif args.warm_start_v11_pt:
         ckpt = torch.load(args.warm_start_v11_pt, map_location="cpu", weights_only=False)
         src_sd = ckpt["model"]
         dst_sd = model.state_dict()

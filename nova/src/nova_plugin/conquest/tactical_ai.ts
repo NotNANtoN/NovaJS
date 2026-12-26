@@ -142,6 +142,7 @@ import {
     stepRlMacroDecision,
     stepRlMinerControl,
     stepUnifiedBrainControl,
+    syncBotLiveAmmoOnDock,
 } from './rl_tactical_bridge';
 import {
     computeBotTotalNetWorth,
@@ -1803,7 +1804,11 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                 }));
             }
 
-            // 2. Buy Conquest outfits & hull upgrades (unified or neural stat-delta shopper in ffa_mega RL mode)
+            // 2. Sync real depleted flight ammo back to botState before shopping/refilling in ffa_mega,
+            // then buy Conquest/Sol-Hub outfits, sells & hull upgrades
+            if (isMega) {
+                syncBotLiveAmmoOnDock(botState, selfOutfits, selfShipData, gameData);
+            }
             const rosterBot = botState.botId
                 ? matchController?.getRosterBot(botState.botId)
                 : undefined;
@@ -2011,7 +2016,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
             }
 
             // 4. Standalone / non-roster test entity fallback: apply hull/outfits in place!
-            if (nextShipData && (hullUpgraded || botState.ownedOutfits)) {
+            if (nextShipData && (hullUpgraded || botState.ownedOutfits || botState.soldStockOutfits || botState.ammoOverrides)) {
                 shipComp.id = nextShipData.id;
                 applyConquestBotHullAndOutfitsSync(
                     botEntity,
@@ -2022,6 +2027,8 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                         name: `${botState.callsign} (${nextShipData.name})`,
                         setShipComponent: true,
                         restoreHealth: hullUpgraded,
+                        soldStockOutfits: botState.soldStockOutfits,
+                        ammoOverrides: botState.ammoOverrides,
                     },
                 );
                 tactical!.lastObservedHp =

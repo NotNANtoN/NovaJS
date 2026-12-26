@@ -265,16 +265,18 @@ def cispo_shop_loss(
     reg_coef: float = 2.0e-4,
     is_w: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, float]:
-    """CISPO objective for variable-candidate Shopper: never zeros gradients of rare capital/weapon buys!"""
+    """Asymmetric Clip-PPO for the 64-arm Shopper: +40% upside (eps_high=0.28) on rare capital/weapon
+    discoveries while strictly clipping negative noisy gradients below 0.80 so rare weapons aren't crushed."""
     lg_sh = (raw_lg_sh * inv_sh_t).masked_fill(~sh_msk, -1e9)
     log_probs = F.log_softmax(lg_sh, dim=-1)
     new_lp = log_probs.gather(1, sh_act.unsqueeze(1)).squeeze(1)
     log_r = (new_lp - sh_oldlp).clamp(-4.0, 4.0)
     r = torch.exp(log_r)
-    r_clip = r.detach().clamp(1.0 - eps_low, 1.0 + eps_high)
+    r_clip = r.clamp(1.0 - eps_low, 1.0 + eps_high)
+    surr = torch.min(r * sh_adv, r_clip * sh_adv)
     if is_w is not None:
-        r_clip = r_clip * is_w
-    pg_loss = -(r_clip * sh_adv * new_lp).mean()
+        surr = surr * is_w
+    pg_loss = -surr.mean()
     probs = torch.exp(log_probs).masked_fill(~sh_msk, 0.0)
     ent = -(probs * log_probs.clamp(min=-20.0)).sum(dim=-1).mean()
     reg = reg_coef * (raw_lg_sh.pow(2) * sh_msk.float()).sum() / sh_msk.float().sum().clamp(min=1.0)
@@ -300,10 +302,11 @@ def compute_dtvb_smdp_returns(
     max_shop_cands: int,
     tau_flight: float = 65.0,
     tau_macro: float = 240.0,
-    tau_bridge: float = 20.0,
+    tau_bridge: float = 40.0,
     gae_lam: float = 0.95,
     dk_obs_dim: int = 12,
     use_value_bridge: bool = True,
+    bridge_blend: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Exact continuous-time GAE + DTVB-SMDP cross-head value bridge:
@@ -378,7 +381,9 @@ def compute_dtvb_smdp_returns(
         b_fast[i] = bf
         b_slow[i] = bs
 
-    # Dock return: exact stay-time exponential discount + telescoped V_fast bridge
+    bb = max(0.0, min(1.0, float(bridge_blend))) if use_value_bridge else 0.0
+
+    # Dock return: exact stay-time exponential discount + smoothly blended V_fast bridge
     dk_ret = np.zeros(dk.shape[0], dtype=np.float32)
     last_j_for_fidx: dict[int, int] = {}
     for j in range(dk.shape[0]):
@@ -389,12 +394,14 @@ def compute_dtvb_smdp_returns(
         if 0 <= f_idx + 1 < N and is_new[f_idx + 1] < 0.5:
             wait_sec = 0.5 * (last_j_for_fidx[f_idx] - j + 1)
             disc = math.exp(-wait_sec / max(1.0, tau_flight))
-            post_val = float(v_fast[f_idx + 1] + b_fast[f_idx + 1]) if use_value_bridge else float(ret_fast[f_idx + 1])
+            bridge_val = float(v_fast[f_idx + 1] + b_fast[f_idx + 1])
+            mc_val = float(ret_fast[f_idx + 1])
+            post_val = (1.0 - bb) * mc_val + bb * bridge_val
             dk_ret[j] = imm + disc * post_val
         else:
             dk_ret[j] = imm - 0.35
 
-    # Shop return: backward intra-dock multi-buy chaining + telescoping V_slow bridge + pre-dock residualization!
+    # Shop return: backward intra-dock multi-buy chaining + smoothly blended V_slow bridge + pre-dock residualization!
     M = sh.shape[0]
     sh_raw = np.zeros(M, dtype=np.float32)
     sh_res = np.zeros(M, dtype=np.float32)
@@ -406,7 +413,9 @@ def compute_dtvb_smdp_returns(
             # Chain intra-dock purchases (click m_1 gets credit for weapons/upgrades unlocked on clicks m_2..m_k!)
             sh_raw[j] = imm_sh + 0.99 * sh_raw[j + 1]
         elif 0 <= f_idx + 1 < N and is_new[f_idx + 1] < 0.5:
-            post_val = float(v_slow[f_idx + 1] + b_slow[f_idx + 1]) if use_value_bridge else float(ret_slow[f_idx + 1])
+            bridge_val = float(v_slow[f_idx + 1] + b_slow[f_idx + 1])
+            mc_val = float(ret_slow[f_idx + 1])
+            post_val = (1.0 - bb) * mc_val + bb * bridge_val
             sh_raw[j] = imm_sh + post_val
         elif 0 <= f_idx < N:
             # Docked at match end -> bootstrap from V_slow_ema instead of 0.0!
@@ -414,9 +423,9 @@ def compute_dtvb_smdp_returns(
         else:
             sh_raw[j] = imm_sh
 
-        # Subtract strictly F_m-measurable pre-dock value V_slow(s_f) -> zero-bias tier-invariant option value!
-        if use_value_bridge and 0 <= f_idx < N:
-            sh_res[j] = sh_raw[j] - float(v_slow[f_idx])
+        # Subtract strictly F_m-measurable pre-dock value V_slow(s_f) scaled by bridge_blend -> zero cold-critic distortion!
+        if bb > 0.0 and 0 <= f_idx < N:
+            sh_res[j] = sh_raw[j] - bb * float(v_slow[f_idx])
         else:
             sh_res[j] = sh_raw[j]
 
@@ -557,3 +566,88 @@ def sample_event_stratified_windows(
     is_w = np.clip(is_w, 0.4, 2.0)
     is_w = (is_w / is_w.mean()).astype(np.float32)
     return starts[chosen_idx], is_w
+
+
+# ── 8. FFA-PFSP + Behavioral Hall-of-Fame Opponent Sampler (SOTA Rank #5) ──
+
+class PFSPPool:
+    """Tracks per-snapshot EMA win-rate P(live > snap) + behavioral Hall-of-Fame for FFA-PFSP."""
+
+    def __init__(self, initial_paths: list[str] | None = None) -> None:
+        self.stats: dict[str, dict[str, float]] = {}
+        for p in (initial_paths or []):
+            self.register(p)
+
+    def register(self, path: str, *, score: float = 0.0, worth: float = 0.0, kd: float = 0.0) -> None:
+        if path not in self.stats:
+            self.stats[path] = {
+                "live_wr": 0.50,  # Neutral prior so newly added snapshots get explored fast!
+                "games": 0.0,
+                "ema_score": float(score),
+                "ema_worth": float(worth),
+                "ema_kd": float(kd),
+            }
+
+    def prune_to(self, valid_paths: list[str]) -> None:
+        valid = set(valid_paths)
+        for k in list(self.stats.keys()):
+            if k not in valid:
+                del self.stats[k]
+        for p in valid_paths:
+            self.register(p)
+
+    def record_results(self, results: list[dict]) -> None:
+        for r in results:
+            p = str(r.get("path", ""))
+            if not p:
+                continue
+            self.register(p)
+            st = self.stats[p]
+            live_win = 0.0 if r.get("beatLive") else 1.0
+            a = 0.35 if st["games"] < 4.0 else 0.18
+            st["live_wr"] = (1.0 - a) * st["live_wr"] + a * live_win
+            st["ema_score"] = (1.0 - a) * st["ema_score"] + a * float(r.get("score", 0.0))
+            st["ema_worth"] = (1.0 - a) * st["ema_worth"] + a * float(r.get("worth", 0.0))
+            st["ema_kd"] = (1.0 - a) * st["ema_kd"] + a * float(r.get("kd", 0.0))
+            st["games"] += 1.0
+
+    def sample_slots(self, pool_paths: list[str], n_slots: int = 4) -> list[str]:
+        if not pool_paths:
+            return []
+        self.prune_to(pool_paths)
+        if len(pool_paths) == 1:
+            return [pool_paths[0]] * n_slots
+
+        wrs = np.array([self.stats[p]["live_wr"] for p in pool_paths], dtype=np.float64)
+        games = np.array([self.stats[p]["games"] for p in pool_paths], dtype=np.float64)
+        untested_bonus = 0.15 / (1.0 + games)
+
+        # Hard weighting: (1 - live_wr)^2 focuses on snapshots that still beat us!
+        w_hard = np.power(np.clip(1.0 - wrs, 0.02, 1.0), 2.0) + untested_bonus + 0.04
+        w_hard /= w_hard.sum()
+        # Variance weighting: p*(1-p) picks closely matched peers!
+        w_var = np.clip(wrs * (1.0 - wrs), 0.02, 0.25) + untested_bonus + 0.03
+        w_var /= w_var.sum()
+
+        # Behavioral Hall-of-Fame: strongest hunter (KD), richest builder (worth), top score
+        hof = list({
+            max(pool_paths, key=lambda p: self.stats[p]["ema_kd"]),
+            max(pool_paths, key=lambda p: self.stats[p]["ema_worth"]),
+            max(pool_paths, key=lambda p: self.stats[p]["ema_score"]),
+            pool_paths[0],  # earliest anchor
+        })
+
+        slots: list[str] = []
+        for s in range(n_slots):
+            if s < max(1, n_slots // 2):
+                slots.append(str(np.random.choice(pool_paths, p=w_hard)))
+            elif s == n_slots - 1:
+                slots.append(str(hof[int(np.random.randint(0, len(hof)))]))
+            else:
+                slots.append(str(np.random.choice(pool_paths, p=w_var)))
+        return slots
+
+    def hardest_wr(self, pool_paths: list[str]) -> float:
+        if not pool_paths:
+            return 0.5
+        return float(min(self.stats.get(p, {}).get("live_wr", 0.5) for p in pool_paths))

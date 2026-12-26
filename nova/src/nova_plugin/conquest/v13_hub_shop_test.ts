@@ -1,0 +1,512 @@
+import 'jasmine';
+import { Angle } from 'nova_ecs/datatypes/angle';
+import { Position } from 'nova_ecs/datatypes/position';
+import { Vector } from 'nova_ecs/datatypes/vector';
+import { Entity } from 'nova_ecs/entity';
+import {
+    MovementPhysicsComponent,
+    MovementStateComponent,
+    MovementType,
+} from 'nova_ecs/plugins/movement_plugin';
+import { MockGameData } from 'novadatainterface/MockGameData';
+import { getDefaultOutfitData } from 'novadatainterface/OutfitData';
+import { getDefaultShipData } from 'novadatainterface/ShipData';
+import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
+import {
+    ConquestBotBrain,
+    ConquestBotState,
+    estimateHullCombatTier,
+    evaluateShipCombatProfile,
+    FEDERATION_GOVT,
+} from '../conquest_config';
+import { ArmorComponent, ShieldComponent } from '../health_plugin';
+import { OutfitsState, OutfitsStateComponent } from '../outfit_plugin';
+import { Stat } from '../stat';
+import { WeaponsState, WeaponsStateComponent } from '../weapons_state';
+import { applyConquestBotHullAndOutfitsSync } from './bot_spawning';
+import {
+    buyBotUpgradesWithUnifiedShopper,
+    syncBotLiveAmmoOnDock,
+} from './rl_tactical_bridge';
+import { ConquestSystemPlanet } from './runtime';
+import {
+    loadUnifiedFfaWeights,
+    packUnifiedFfaObservation,
+    setUnifiedBrainHook,
+    UNIFIED_V13_OBS_DIM,
+    UNIFIED_V13_PLANET_CNT_OFF,
+    UNIFIED_V13_PLANET_DIM,
+    UnifiedFfaRuntime,
+} from './unified_ffa_brain';
+
+function makeMinimalV13Runtime(): UnifiedFfaRuntime {
+    const H = 64;
+    const G = 16;
+    const obsDim = UNIFIED_V13_OBS_DIM;
+    const trunkIn = 64 + 16 * 3 + 16 * 3 + 16 * 2 + 16 * 2 + 16 * 2 + 4 * 8;
+    const zArr = (n: number) => Array<number>(n).fill(0);
+    const zB64 = (nBytes: number) => Buffer.alloc(nBytes).toString('base64');
+    const packBytes = (rows: number, cols: number) => rows * Math.ceil(cols / 8);
+    const rt = loadUnifiedFfaWeights({
+        version: 13,
+        trained: true,
+        arch: 'unified_ffa_w1a1_v1',
+        obsDim,
+        resH: H,
+        gruDim: G,
+        flightActDim: 7,
+        dockDim: 12,
+        dockH: 8,
+        shopDim: 30,
+        shopH: 8,
+        signedEnc: true,
+        scaleCoreEnc: 1, coreEncW: zB64(64 * 76), coreEncB: zArr(64),
+        scaleS1: 1, s1: zB64(16 * 12), sb1: zArr(16), scaleS2: 1, s2: zB64(16 * 16), sb2: zArr(16), sa: zArr(2 * 16), sab: zArr(2),
+        scaleP1: 1, p1: zB64(16 * 6), pb1: zArr(16), scaleP2: 1, p2: zB64(16 * 16), pb2: zArr(16), pa: zArr(2 * 16), pab: zArr(2),
+        scaleA1: 1, a1: zB64(16 * 8), ab1: zArr(16), scaleA2: 1, a2: zB64(16 * 16), ab2: zArr(16), aa: zArr(16), aab: 0,
+        scaleO1: 1, o1: zB64(16 * 6), ob1: zArr(16), scaleO2: 1, o2: zB64(16 * 16), ob2: zArr(16), oa: zArr(16), oab: 0,
+        scalePl1: 1, pl1: zB64(16 * UNIFIED_V13_PLANET_DIM), plb1: zArr(16), scalePl2: 1, pl2: zB64(16 * 16), plb2: zArr(16), pla: zArr(16), plab: 0,
+        scaleRad: 1, radW: zB64(8 * 3 * 3), radB: zArr(8),
+        w1Bin: zB64(packBytes(H, trunkIn)), w1Alpha: zArr(H), b1: zArr(H),
+        wGiBin: zB64(packBytes(3 * G, H)), wGiAlpha: zArr(3 * G), bGi: zArr(3 * G),
+        scaleWgh: 1, wGh: zB64(3 * G * G), bGh: zArr(3 * G),
+        w2Bin: zB64(packBytes(H, H)), w2Alpha: zArr(H), b2: zArr(H),
+        wGBin: zB64(packBytes(H, G)), wGAlpha: zArr(H),
+        w2bBin: zB64(packBytes(H, H)), w2bAlpha: zArr(H), b2b: zArr(H),
+        scaleWFlight: 1, wFlight: zB64(7 * H), bFlight: zArr(7),
+        scaleWGOut: 1, wGOut: zB64(7 * G),
+        scaleWSkip: 1, wSkip: zB64(7 * 76),
+        scaleWD1: 1, wD1: zB64(8 * (G + 12)), bD1: zArr(8), wD2: zArr(8), bD2: 0,
+        scaleWSh1: 1, wSh1: zB64(8 * (G + 30)), bSh1: zArr(8), wSh2: zArr(8), bSh2: 0,
+    });
+    if (!rt) throw new Error('Failed to build minimal v13 runtime');
+    return rt;
+}
+
+function makeBotState(overrides: Partial<ConquestBotState>): ConquestBotState {
+    return {
+        callsign: 'TestPilot',
+        mode: 'gather',
+        factionGovt: FEDERATION_GOVT,
+        homeSystem: 'nova:130',
+        tier: 5,
+        gatheredCredits: 80_000,
+        lastModeSwitchAt: 0,
+        upgradePending: false,
+        ...overrides,
+    };
+}
+
+function makeBrain(): ConquestBotBrain {
+    return {};
+}
+
+function makeShipPhysics(ship: ReturnType<typeof getDefaultShipData>) {
+    return {
+        maxVelocity: ship.physics.speed,
+        turnRate: ship.physics.turnRate,
+        acceleration: ship.physics.acceleration,
+        movementType: MovementType.INERTIAL,
+    };
+}
+
+describe('v13 Hub-Aware Routing, Live Ammo Persistence, Cambrian Fix & Bot Outfit Selling', () => {
+    afterEach(() => {
+        setUnifiedBrainHook(undefined);
+    });
+
+    it('routes depleted Polaris torpedo ships to Europa (pl[12]=1) while leaving Earth/Mars at 0 and detects unarmed Cambrian', () => {
+        const gd = new MockGameData();
+
+        const baseProj = getDefaultProjectileWeaponData();
+        gd.data.Weapon.map.set('nova:156', {
+            ...baseProj,
+            id: 'nova:156',
+            name: 'Polaron Torpedo',
+            ammoType: ['outfit', 'nova:156'],
+            reload: 600,
+            damage: { ...baseProj.damage, shield: 80, armor: 100 },
+        });
+        gd.data.Outfit.map.set('nova:155', {
+            ...getDefaultOutfitData(),
+            id: 'nova:155',
+            name: 'Polaron Torpedo Tube',
+            price: 120_000,
+            max: 4,
+            flags: 0x0001,
+            weapons: { 'nova:156': 1 },
+            physics: { ...getDefaultOutfitData().physics, freeMass: 15 },
+        });
+        gd.data.Outfit.map.set('nova:156', {
+            ...getDefaultOutfitData(),
+            id: 'nova:156',
+            name: 'Polaron Torpedo',
+            price: 2_500,
+            max: 100,
+            physics: { ...getDefaultOutfitData().physics, freeMass: 0 },
+        });
+
+        const zephyr = {
+            ...getDefaultShipData(),
+            id: 'nova:256',
+            name: 'Polaris Zephyr',
+            cost: 1_500_000,
+            maxGuns: 4,
+            maxTurrets: 2,
+            outfits: { 'nova:155': 1, 'nova:156': 10 },
+            physics: { ...getDefaultOutfitData().physics, ...getDefaultShipData().physics, freeMass: 60 },
+        };
+        gd.data.Ship.map.set('nova:256', zephyr);
+
+        const cambrian = {
+            ...getDefaultShipData(),
+            id: 'nova:160',
+            name: 'Polaris Cambrian',
+            cost: 2_500_000,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, freeMass: 0 },
+        };
+        gd.data.Ship.map.set('nova:160', cambrian);
+
+        expect(estimateHullCombatTier('nova:160', 0)).toBe(2);
+        const cambProfile = evaluateShipCombatProfile({
+            shipId: 'nova:160',
+            botTier: 2,
+            shipData: cambrian,
+            gameData: gd,
+        });
+        expect(cambProfile.estimatedDps).toBe(0);
+
+        const planets: ConquestSystemPlanet[] = [
+            { id: 'nova:128', name: 'Earth', position: new Position(800, 0), radius: 50, inhabited: true, canLand: true, isStation: false },
+            { id: 'nova:158', name: 'Mars', position: new Position(0, 900), radius: 50, inhabited: true, canLand: true, isStation: false },
+            { id: 'nova:160', name: 'Europa', position: new Position(-1200, 0), radius: 50, inhabited: true, canLand: true, isStation: true },
+            { id: 'conquest:sol_venus', name: 'Venus Outpost', position: new Position(0, -700), radius: 40, inhabited: true, canLand: true, isStation: false },
+        ];
+
+        const botEnt = new Entity('bot-zephyr');
+        const mov = {
+            position: new Position(0, 0),
+            velocity: new Vector(0, 0),
+            rotation: new Angle(0),
+            accelerating: 0,
+            turning: 0,
+            turnBack: false,
+        };
+        const weapons: WeaponsState = new Map([['nova:156', { count: 1, firing: false, fireTime: 0 }]]);
+        const outfits: OutfitsState = new Map([
+            ['nova:155', { count: 1 }],
+            ['nova:156', { count: 0 }],
+        ]);
+        const botState = makeBotState({
+            botId: 'bot-z',
+            tier: 5,
+            shipId: 'nova:256',
+            gatheredCredits: 80_000,
+            carriedCargo: [
+                { commodity: 'Food', tons: 1 },
+                { commodity: 'Platinum', tons: 10 },
+            ],
+        });
+        const brain = makeBrain();
+        const zProf = evaluateShipCombatProfile({
+            shipId: 'nova:256',
+            botTier: 5,
+            shipData: zephyr,
+            gameData: gd,
+        });
+
+        const packed = packUnifiedFfaObservation({
+            botEntity: botEnt,
+            botUuid: 'bot-zephyr',
+            botState,
+            brain,
+            movement: mov,
+            physics: makeShipPhysics(zephyr),
+            weapons,
+            outfits,
+            selfProfile: zProf,
+            selfShieldRatio: 1,
+            selfArmorRatio: 1,
+            cargoCap: 20,
+            carriedTons: 11,
+            estimatedCargoCredits: 50_000,
+            nextHullCost: 2_000_000,
+            minOutfitCost: 15_000,
+            nowMs: 1_000,
+            ffaRankNorm: 0.5,
+            hostileShips: [],
+            projectiles: [],
+            asteroids: [],
+            ores: [],
+            systemPlanets: planets,
+            marketMultiplierForPlanet: (pid, comm) => (pid === 'nova:128' && comm === 'Platinum' ? 1.5 : 1.0),
+            obsDim: UNIFIED_V13_OBS_DIM,
+            selfShipData: zephyr,
+            entities: new Map([['bot-zephyr', botEnt]]),
+            gameData: gd,
+            out: new Float32Array(UNIFIED_V13_OBS_DIM),
+        });
+
+        const obs = packed.obs;
+        expect(obs[68]).toBe(0);
+        expect(obs[69]).toBeGreaterThan(0.95);
+        expect(obs[73]).toBeCloseTo(-1, 3);
+        expect(obs[74]).toBeCloseTo(0, 3);
+
+        // Planets sorted by distance: Venus (700), Earth (800), Mars (900), Europa (1200)
+        expect(obs[UNIFIED_V13_PLANET_CNT_OFF]).toBe(4);
+        const plBase = UNIFIED_V13_PLANET_CNT_OFF + 1;
+        const canRefill = (slot: number) => obs[plBase + slot * UNIFIED_V13_PLANET_DIM + 12];
+        const mktMult = (slot: number) => obs[plBase + slot * UNIFIED_V13_PLANET_DIM + 6];
+        expect(canRefill(0)).toBe(0);
+        expect(canRefill(1)).toBe(0);
+        expect(canRefill(2)).toBe(0);
+        expect(canRefill(3)).toBe(1);
+        expect(mktMult(1)).toBeGreaterThan(0.4);
+
+        // Unarmed Cambrian detection + Venus utility-only outpost pl[14] stays 0 while Earth is 1
+        const cambPacked = packUnifiedFfaObservation({
+            botEntity: botEnt,
+            botUuid: 'bot-camb',
+            botState: makeBotState({ botId: 'bot-c', tier: 2, shipId: 'nova:160', gatheredCredits: 10_000 }),
+            brain,
+            movement: mov,
+            physics: makeShipPhysics(cambrian),
+            weapons: new Map(),
+            outfits: new Map(),
+            selfProfile: cambProfile,
+            selfShieldRatio: 1,
+            selfArmorRatio: 1,
+            cargoCap: 100,
+            carriedTons: 0,
+            estimatedCargoCredits: 0,
+            nextHullCost: 500_000,
+            minOutfitCost: 5_000,
+            nowMs: 1_000,
+            ffaRankNorm: 0.5,
+            hostileShips: [],
+            projectiles: [],
+            asteroids: [],
+            ores: [],
+            systemPlanets: planets,
+            obsDim: UNIFIED_V13_OBS_DIM,
+            selfShipData: cambrian,
+            entities: new Map([['bot-camb', botEnt]]),
+            gameData: gd,
+            out: new Float32Array(UNIFIED_V13_OBS_DIM),
+        });
+        expect(cambPacked.obs[68]).toBe(1);
+        expect(cambPacked.obs[13]).toBe(0);
+        expect(cambPacked.obs[14]).toBe(0);
+        const cambUsefulOut = (slot: number) => cambPacked.obs[plBase + slot * UNIFIED_V13_PLANET_DIM + 14];
+        expect(cambUsefulOut(0)).toBe(0);
+        expect(cambUsefulOut(1)).toBe(1);
+    });
+
+    it('persists live depleted ammo across wrong-hub docking, refills at Europa, and cleanly sells obsolete outfits with zero churn', () => {
+        const gd = new MockGameData();
+        const baseProj2 = getDefaultProjectileWeaponData();
+        gd.data.Weapon.map.set('nova:156', {
+            ...baseProj2,
+            id: 'nova:156',
+            ammoType: ['outfit', 'nova:156'],
+            reload: 600,
+            damage: { ...baseProj2.damage, shield: 80, armor: 100 },
+        });
+        gd.data.Outfit.map.set('nova:155', {
+            ...getDefaultOutfitData(),
+            id: 'nova:155',
+            name: 'Polaron Torpedo Tube',
+            price: 120_000,
+            max: 4,
+            flags: 0x0001,
+            weapons: { 'nova:156': 1 },
+            physics: { ...getDefaultOutfitData().physics, freeMass: 15 },
+        });
+        gd.data.Outfit.map.set('nova:156', {
+            ...getDefaultOutfitData(),
+            id: 'nova:156',
+            name: 'Polaron Torpedo',
+            price: 2_000,
+            max: 80,
+            physics: { ...getDefaultOutfitData().physics, freeMass: 0 },
+        });
+        gd.data.Outfit.map.set('nova:128', {
+            ...getDefaultOutfitData(),
+            id: 'nova:128',
+            name: 'Light Blaster',
+            price: 20_000,
+            max: 4,
+            flags: 0x0001,
+            physics: { ...getDefaultOutfitData().physics, freeMass: 10 },
+        });
+        gd.data.Outfit.map.set('nova:199', {
+            ...getDefaultOutfitData(),
+            id: 'nova:199',
+            name: 'Locked Core Module',
+            price: 50_000,
+            max: 1,
+            flags: 0x0008, // OUTFIT_FLAG_CANT_SELL
+            physics: { ...getDefaultOutfitData().physics, freeMass: 10 },
+        });
+        gd.data.Outfit.map.set('nova:188', {
+            ...getDefaultOutfitData(),
+            id: 'nova:188',
+            name: 'Escape Pod',
+            price: 25_000,
+            max: 1,
+            isEscapePod: true,
+            physics: { ...getDefaultOutfitData().physics, freeMass: 5 },
+        });
+
+        const ship = {
+            ...getDefaultShipData(),
+            id: 'nova:256',
+            name: 'Polaris Zephyr',
+            cost: 1_500_000,
+            maxGuns: 2,
+            maxTurrets: 1,
+            outfits: { 'nova:155': 1, 'nova:156': 10, 'nova:128': 1, 'nova:199': 1 },
+            physics: { ...getDefaultShipData().physics, freeMass: 45 },
+        };
+        gd.data.Ship.map.set('nova:256', ship);
+
+        const botState = makeBotState({
+            botId: 'bot-sell-test',
+            tier: 5,
+            shipId: 'nova:256',
+            gatheredCredits: 100_000,
+            ownedOutfits: { 'nova:188': 1 },
+        });
+
+        // 1. Live flight depleted Polaron Torpedoes to 0 -> sync on dock at Earth
+        const liveOutfits: OutfitsState = new Map([
+            ['nova:155', { count: 1 }],
+            ['nova:156', { count: 0 }],
+            ['nova:128', { count: 1 }],
+            ['nova:199', { count: 1 }],
+            ['nova:188', { count: 1 }],
+        ]);
+        syncBotLiveAmmoOnDock(botState, liveOutfits, ship, gd);
+        expect(botState.ammoOverrides?.['nova:156']).toBe(0);
+
+        // 2. Dock at Earth: Earth does NOT stock Polaron Torpedoes; force-pick Light Blaster sell candidate!
+        const rt = makeMinimalV13Runtime();
+        let sawSellCandidate = false;
+        let sellCalls = 0;
+        setUnifiedBrainHook({
+            onFlightDecision: () => {},
+            onDockDecision: () => true,
+            onShopDecision: (_botId, _gru, candFeats) => {
+                if (sellCalls === 0) {
+                    sellCalls++;
+                    const sellIdx = candFeats.findIndex(f => (f[22] ?? 0) > 0.5);
+                    if (sellIdx > 0) {
+                        sawSellCandidate = true;
+                        const allSells = candFeats.filter(f => (f[22] ?? 0) > 0.5);
+                        expect(allSells.length).toBe(2);
+                        return sellIdx;
+                    }
+                }
+                return 0;
+            },
+        });
+
+        const earthPlanet: ConquestSystemPlanet = {
+            id: 'nova:128',
+            name: 'Earth',
+            position: new Position(800, 0),
+            radius: 50,
+            inhabited: true,
+            canLand: true,
+            isStation: false,
+        };
+        const europaPlanet: ConquestSystemPlanet = {
+            id: 'nova:160',
+            name: 'Europa',
+            position: new Position(-1200, 0),
+            radius: 50,
+            inhabited: true,
+            canLand: true,
+            isStation: true,
+        };
+        const prof = evaluateShipCombatProfile({
+            shipId: 'nova:256',
+            botTier: 5,
+            shipData: ship,
+            ownedOutfits: botState.ownedOutfits,
+            gameData: gd,
+        });
+
+        buyBotUpgradesWithUnifiedShopper({
+            botState,
+            tiers: ['nova:128'],
+            gameData: gd,
+            systemId: 'nova:130',
+            botId: 'bot-sell-test',
+            selfShipData: ship,
+            selfProfile: prof,
+            cargoCap: 20,
+            planet: earthPlanet,
+            isMega: true,
+            maxPurchases: 4,
+            weights: rt,
+        });
+
+        expect(sawSellCandidate).toBeTrue();
+        expect(botState.soldStockOutfits?.['nova:128']).toBe(1);
+        expect(botState.gatheredCredits).toBe(105_000);
+        expect(botState.ammoOverrides?.['nova:156']).toBe(0);
+
+        const ent = new Entity('bot-undock')
+            .addComponent(MovementStateComponent, {
+                position: new Position(0, 0),
+                velocity: new Vector(0, 0),
+                rotation: new Angle(0),
+                accelerating: 0,
+                turning: 0,
+                turnBack: false,
+            })
+            .addComponent(MovementPhysicsComponent, makeShipPhysics(ship))
+            .addComponent(ShieldComponent, new Stat({ current: 100, max: 100, recharge: 5 }))
+            .addComponent(ArmorComponent, new Stat({ current: 100, max: 100, recharge: 0 }))
+            .addComponent(WeaponsStateComponent, new Map())
+            .addComponent(OutfitsStateComponent, new Map());
+
+        applyConquestBotHullAndOutfitsSync(ent, ship, botState.ownedOutfits, gd, {
+            soldStockOutfits: botState.soldStockOutfits,
+            ammoOverrides: botState.ammoOverrides,
+        });
+        const undockOutfits = ent.components.get(OutfitsStateComponent)!;
+        expect(undockOutfits.get('nova:128')?.count ?? 0).toBe(0);
+        expect(undockOutfits.get('nova:156')?.count ?? 0).toBe(0);
+
+        // 3. Dock at Europa: refillBotOwnedWeaponAmmo MUST refill Polaron Torpedoes!
+        setUnifiedBrainHook({
+            onFlightDecision: () => {},
+            onDockDecision: () => true,
+            onShopDecision: () => 0,
+        });
+        buyBotUpgradesWithUnifiedShopper({
+            botState,
+            tiers: ['nova:128'],
+            gameData: gd,
+            systemId: 'nova:130',
+            botId: 'bot-sell-test',
+            selfShipData: ship,
+            selfProfile: prof,
+            cargoCap: 20,
+            planet: europaPlanet,
+            isMega: true,
+            maxPurchases: 4,
+            weights: rt,
+        });
+        expect(botState.ammoOverrides?.['nova:156'] ?? 0).toBeGreaterThan(0);
+        applyConquestBotHullAndOutfitsSync(ent, ship, botState.ownedOutfits, gd, {
+            soldStockOutfits: botState.soldStockOutfits,
+            ammoOverrides: botState.ammoOverrides,
+        });
+        expect(ent.components.get(OutfitsStateComponent)!.get('nova:156')?.count ?? 0).toBeGreaterThan(0);
+    });
+});

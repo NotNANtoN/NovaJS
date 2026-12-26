@@ -25,6 +25,8 @@ import { MovementPhysics, MovementState } from 'nova_ecs/plugins/movement_plugin
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { OutfitData } from 'novadatainterface/OutfitData';
 import { ShipData } from 'novadatainterface/ShipData';
+import { ammoOutfitIds } from 'novadatainterface/WeaponData';
+import { sameResourceId } from '../../common/resource_id';
 import {
     ARENA_PORT_DEFENSE_ORBIT_RADIUS,
     ARENA_PORT_DEFENSE_RANGE,
@@ -41,10 +43,11 @@ import {
     ConquestBotState,
     ShipCombatProfile,
     computeRecentIncomingDps,
+    estimateHullCombatTier,
 } from '../conquest_config';
 import { WeaponsComponent } from '../fire_weapon_plugin';
 import { ArmorComponent } from '../health_plugin';
-import { getMegaHubSpec } from '../mega_system_hubs';
+import { getMegaHubSpec, MEGA_OUTPOST_UTILITY_OUTFITS } from '../mega_system_hubs';
 import {
     MEGA_SAFE_RADIUS,
     MEGA_STAR_CORONA_RADIUS,
@@ -56,6 +59,7 @@ import {
     PlanetaryVeinReserveState,
 } from '../planetary_harvest_plugin';
 import { ProjectileComponent } from '../projectile_data';
+import { BAY_WEAPON_FIGHTER_OUTFIT } from '../weapon_plugin';
 import { WeaponsState } from '../weapons_state';
 import { W1A1SimdArena, W1A1SimdLayerHandle } from './bitnet_simd_wasm';
 import {
@@ -64,6 +68,7 @@ import {
 } from './dogfight_mlp';
 import {
     DOCK_WAIT_OBS_DIM,
+    estimateShipDataDps,
     fillHullUpgradeFeatures,
     fillOutfitPurchaseFeatures,
     fillSaveCreditsFeatures,
@@ -135,9 +140,28 @@ export const UNIFIED_V12_RADAR_OFF = UNIFIED_V12_PLANET_DATA_OFF + UNIFIED_V12_M
 export const UNIFIED_V12_OBS_DIM = UNIFIED_V12_RADAR_OFF + UNIFIED_RADAR_DIM; // 409
 export const UNIFIED_V12_FLIGHT_ACT_DIM = 7; // [turn, thrust, brake, fire_pri, fire_sec, land_or_harvest, cloak]
 export const UNIFIED_V12_SHOP_FEAT_DIM = 22; // 18 legacy + [isEscapePod, isCloakOrLicense, isBayOrTurret, tierOrMassNorm]
-export const UNIFIED_MAX_OBS_DIM = UNIFIED_V12_OBS_DIM;
+
+// v13 Hub-Aware Ammo Routing, Unarmed Detection & Outfit Selling Schema (obsDim=457, shopDim=30)
+export const UNIFIED_V13_CORE_DIM = 76; // 68 v12 + [isUnarmed, ammoDepletionUrgency, bayFighterRatio, netFreeMassNorm, freeMountsNorm, bestRefillUx, bestRefillUy, hasAffordableHubUpgrade]
+export const UNIFIED_V13_SHIP_CNT_OFF = UNIFIED_V13_CORE_DIM; // 76
+export const UNIFIED_V13_SHIP_DATA_OFF = UNIFIED_V13_SHIP_CNT_OFF + 1; // 77
+export const UNIFIED_V13_PROJ_CNT_OFF = UNIFIED_V13_SHIP_DATA_OFF + UNIFIED_MAX_SHIPS * UNIFIED_SHIP_DIM; // 125
+export const UNIFIED_V13_PROJ_DATA_OFF = UNIFIED_V13_PROJ_CNT_OFF + 1; // 126
+export const UNIFIED_V13_AST_CNT_OFF = UNIFIED_V13_PROJ_DATA_OFF + UNIFIED_MAX_PROJS * UNIFIED_PROJ_DIM; // 162
+export const UNIFIED_V13_AST_DATA_OFF = UNIFIED_V13_AST_CNT_OFF + 1; // 163
+export const UNIFIED_V13_ORE_CNT_OFF = UNIFIED_V13_AST_DATA_OFF + UNIFIED_MAX_ASTS * UNIFIED_AST_DIM; // 211
+export const UNIFIED_V13_ORE_DATA_OFF = UNIFIED_V13_ORE_CNT_OFF + 1; // 212
+export const UNIFIED_V13_MAX_PLANETS = 10;
+export const UNIFIED_V13_PLANET_DIM = 16; // 12 v12 + [canRefillMyAmmo, canBuyBetterArmedShip, canBuyUsefulOutfit, isVellosOrMajorHub]
+export const UNIFIED_V13_PLANET_CNT_OFF = UNIFIED_V13_ORE_DATA_OFF + UNIFIED_MAX_ORES * UNIFIED_ORE_DIM; // 248
+export const UNIFIED_V13_PLANET_DATA_OFF = UNIFIED_V13_PLANET_CNT_OFF + 1; // 249
+export const UNIFIED_V13_RADAR_OFF = UNIFIED_V13_PLANET_DATA_OFF + UNIFIED_V13_MAX_PLANETS * UNIFIED_V13_PLANET_DIM; // 409
+export const UNIFIED_V13_OBS_DIM = UNIFIED_V13_RADAR_OFF + UNIFIED_RADAR_DIM; // 457
+export const UNIFIED_V13_SHOP_FEAT_DIM = 30; // 22 v12 + [isSell, curIsUnarmed, curNetFreeMassNorm, curFreeMountsNorm, candIsUnarmed, candNetFreeMassOrFreedNorm, candNeedsOffHubAmmo, curHubFaction]
+
+export const UNIFIED_MAX_OBS_DIM = UNIFIED_V13_OBS_DIM;
 export const UNIFIED_MAX_FLIGHT_ACT_DIM = UNIFIED_V12_FLIGHT_ACT_DIM;
-export const UNIFIED_MAX_SHOP_FEAT_DIM = UNIFIED_V12_SHOP_FEAT_DIM;
+export const UNIFIED_MAX_SHOP_FEAT_DIM = UNIFIED_V13_SHOP_FEAT_DIM;
 
 export const UNIFIED_V3_SHIP_DIM = 9;
 export const UNIFIED_V3_PROJ_CNT_OFF = UNIFIED_SHIP_DATA_OFF + UNIFIED_MAX_SHIPS * UNIFIED_V3_SHIP_DIM; // 97
@@ -245,6 +269,7 @@ export interface UnifiedFfaRuntime {
     readonly trunkIn: number;
     readonly isV4: boolean;
     readonly isV12: boolean;
+    readonly isV13: boolean;
     readonly resH: number;
     readonly gruDim: number;
     readonly dockH: number;
@@ -398,21 +423,22 @@ export function loadUnifiedFfaWeights(
     if (!json || !json.trained || json.arch !== 'unified_ffa_w1a1_v1') return undefined;
     const H = json.resH;
     const G = json.gruDim;
-    const isV12 = json.obsDim === UNIFIED_V12_OBS_DIM;
+    const isV13 = json.obsDim === UNIFIED_V13_OBS_DIM;
+    const isV12 = isV13 || json.obsDim === UNIFIED_V12_OBS_DIM;
     const isV4 = isV12 || json.obsDim === UNIFIED_OBS_DIM;
     const isV3 = json.obsDim === UNIFIED_V3_OBS_DIM;
     if (!(H > 0 && H <= 512) || !(G > 0 && G <= UNIFIED_MAX_GRU_H && G % 4 === 0) || (!isV4 && !isV3)) {
         return undefined;
     }
-    const coreDim = isV12 ? UNIFIED_V12_CORE_DIM : UNIFIED_CORE_DIM;
+    const coreDim = isV13 ? UNIFIED_V13_CORE_DIM : (isV12 ? UNIFIED_V12_CORE_DIM : UNIFIED_CORE_DIM);
     const flightActDim = json.flightActDim === UNIFIED_V12_FLIGHT_ACT_DIM
         ? UNIFIED_V12_FLIGHT_ACT_DIM
         : UNIFIED_FLIGHT_ACT_DIM;
-    const shopDim = json.shopDim === UNIFIED_V12_SHOP_FEAT_DIM
-        ? UNIFIED_V12_SHOP_FEAT_DIM
-        : SHOPPER_FEAT_DIM;
-    const maxPlanets = isV12 ? UNIFIED_V12_MAX_PLANETS : UNIFIED_MAX_PLANETS;
-    const planetDim = isV12 ? UNIFIED_V12_PLANET_DIM : UNIFIED_PLANET_DIM;
+    const shopDim = json.shopDim === UNIFIED_V13_SHOP_FEAT_DIM
+        ? UNIFIED_V13_SHOP_FEAT_DIM
+        : (json.shopDim === UNIFIED_V12_SHOP_FEAT_DIM ? UNIFIED_V12_SHOP_FEAT_DIM : SHOPPER_FEAT_DIM);
+    const maxPlanets = isV13 ? UNIFIED_V13_MAX_PLANETS : (isV12 ? UNIFIED_V12_MAX_PLANETS : UNIFIED_MAX_PLANETS);
+    const planetDim = isV13 ? UNIFIED_V13_PLANET_DIM : (isV12 ? UNIFIED_V12_PLANET_DIM : UNIFIED_PLANET_DIM);
     const hasCoreEnc = Boolean(isV4 && json.coreEncW && json.coreEncB && json.scaleCoreEnc !== undefined);
     const trunkIn = hasCoreEnc ? UNIFIED_V5_TRUNK_IN : (isV4 ? UNIFIED_TRUNK_IN : UNIFIED_V3_TRUNK_IN);
     const b1 = new Float32Array(json.b1);
@@ -458,6 +484,7 @@ export function loadUnifiedFfaWeights(
         trunkIn,
         isV4,
         isV12,
+        isV13,
         resH: H,
         gruDim: G,
         dockH: json.dockH || UNIFIED_DOCK_H,
@@ -783,17 +810,17 @@ export function evalUnifiedFlightPolicy(
     const G = weights.gruDim;
     const coreDim = weights.coreDim;
     const actDim = weights.flightActDim;
-    const shipCntOff = weights.isV12 ? UNIFIED_V12_SHIP_CNT_OFF : UNIFIED_SHIP_CNT_OFF;
+    const shipCntOff = weights.isV13 ? UNIFIED_V13_SHIP_CNT_OFF : (weights.isV12 ? UNIFIED_V12_SHIP_CNT_OFF : UNIFIED_SHIP_CNT_OFF);
     const shipDataOff = shipCntOff + 1;
-    const projCntOff = weights.isV12 ? UNIFIED_V12_PROJ_CNT_OFF : UNIFIED_PROJ_CNT_OFF;
+    const projCntOff = weights.isV13 ? UNIFIED_V13_PROJ_CNT_OFF : (weights.isV12 ? UNIFIED_V12_PROJ_CNT_OFF : UNIFIED_PROJ_CNT_OFF);
     const projDataOff = projCntOff + 1;
-    const astCntOff = weights.isV12 ? UNIFIED_V12_AST_CNT_OFF : UNIFIED_AST_CNT_OFF;
+    const astCntOff = weights.isV13 ? UNIFIED_V13_AST_CNT_OFF : (weights.isV12 ? UNIFIED_V12_AST_CNT_OFF : UNIFIED_AST_CNT_OFF);
     const astDataOff = astCntOff + 1;
-    const oreCntOff = weights.isV12 ? UNIFIED_V12_ORE_CNT_OFF : UNIFIED_ORE_CNT_OFF;
+    const oreCntOff = weights.isV13 ? UNIFIED_V13_ORE_CNT_OFF : (weights.isV12 ? UNIFIED_V12_ORE_CNT_OFF : UNIFIED_ORE_CNT_OFF);
     const oreDataOff = oreCntOff + 1;
-    const planetCntOff = weights.isV12 ? UNIFIED_V12_PLANET_CNT_OFF : UNIFIED_PLANET_CNT_OFF;
+    const planetCntOff = weights.isV13 ? UNIFIED_V13_PLANET_CNT_OFF : (weights.isV12 ? UNIFIED_V12_PLANET_CNT_OFF : UNIFIED_PLANET_CNT_OFF);
     const planetDataOff = planetCntOff + 1;
-    const radarOff = weights.isV12 ? UNIFIED_V12_RADAR_OFF : UNIFIED_RADAR_OFF;
+    const radarOff = weights.isV13 ? UNIFIED_V13_RADAR_OFF : (weights.isV12 ? UNIFIED_V12_RADAR_OFF : UNIFIED_RADAR_OFF);
 
     // 0) Core (+ optional v5 CoreEncoder) + Attention Sets (+ optional Planet Set & Polar Radar in v4/v5/v12) -> SCRATCH_U_TRUNK_IN
     let off: number;
@@ -1201,6 +1228,24 @@ export interface UnifiedShopShipCandidate {
     readonly netCost: number;
     readonly tier: number;
     readonly hasBay?: boolean;
+    readonly netFreeMass?: number;
+    readonly stockDps?: number;
+    readonly needsOffHubAmmo?: boolean;
+}
+
+export interface UnifiedShopSellCandidate {
+    readonly outfit: OutfitData;
+    readonly refund: number;
+    readonly ownedCount: number;
+    readonly freedMass: number;
+    readonly freesMount: boolean;
+}
+
+export interface UnifiedShopV13State {
+    readonly curIsUnarmed: boolean;
+    readonly curNetFreeMass: number;
+    readonly curFreeMounts: number;
+    readonly curHubFactionCode: number;
 }
 
 function fillExtraShipShopFeatures(
@@ -1244,18 +1289,74 @@ function fillExtraOutfitShopFeatures(
     out[21] = clamp(rawMass / Math.max(10, curFreeMass), -1.0, 1.5);
 }
 
+function fillV13ShopTail(
+    out: Float32Array,
+    v13State: UnifiedShopV13State | undefined,
+    isSell: boolean,
+    candIsUnarmed: boolean,
+    candMassNorm: number,
+    candNeedsOffHubAmmo: boolean,
+): void {
+    if (out.length < UNIFIED_V13_SHOP_FEAT_DIM) return;
+    out[22] = isSell ? 1 : 0;
+    out[23] = v13State?.curIsUnarmed ? 1 : 0;
+    out[24] = clamp((v13State?.curNetFreeMass ?? 30) / 120, 0, 1.5);
+    out[25] = clamp((v13State?.curFreeMounts ?? 2) / 6, 0, 1);
+    out[26] = candIsUnarmed ? 1 : 0;
+    out[27] = candMassNorm;
+    out[28] = candNeedsOffHubAmmo ? 1 : 0;
+    out[29] = v13State?.curHubFactionCode ?? 0;
+}
+
+function fillSellCandidateFeatures(
+    ctx: ShopCandidateContext,
+    sell: UnifiedShopSellCandidate,
+    curFreeMass: number,
+    v13State: UnifiedShopV13State | undefined,
+    gameData: GameDataInterface,
+    out: Float32Array,
+): void {
+    // Invert buy stat deltas so selling a weak gun shows small negative DPS + positive freed mass/mount + 25% refund!
+    fillOutfitPurchaseFeatures(ctx, sell.outfit, sell.ownedCount, gameData, out);
+    out[2] = -clamp(sell.refund / Math.max(10_000, ctx.credits + sell.refund), 0, 1);
+    out[4] = -out[4]!;
+    out[5] = -out[5]!;
+    out[6] = -out[6]!;
+    out[7] = -out[7]!;
+    out[8] = -out[8]!;
+    out[17] = clamp((ctx.credits + sell.refund) / Math.max(10_000, ctx.credits + sell.refund), 0, 1);
+    fillExtraOutfitShopFeatures(sell.outfit, curFreeMass, gameData, out);
+    out[21] = -clamp(sell.freedMass / Math.max(10, curFreeMass), 0, 1.5);
+    fillV13ShopTail(
+        out,
+        v13State,
+        true,
+        false,
+        clamp(sell.freedMass / 60 + (sell.freesMount ? 0.5 : 0), 0, 1.5),
+        false,
+    );
+}
+
+export type UnifiedDockChoice =
+    | { kind: 'save' }
+    | { kind: 'hull'; ship?: ShipData; netCost?: number }
+    | { kind: 'outfit'; outfit: OutfitData }
+    | { kind: 'sell'; outfit: OutfitData; refund: number };
+
 export function chooseUnifiedDockPurchase(params: {
     ctx: ShopCandidateContext;
     canUpgradeHull: boolean;
     nextShip: ShipData | undefined;
     candidateShips?: ReadonlyArray<UnifiedShopShipCandidate>;
     curFreeMass?: number;
-    availableOutfits: ReadonlyArray<{ outfit: OutfitData; ownedCount: number }>;
+    availableOutfits: ReadonlyArray<{ outfit: OutfitData; ownedCount: number; needsOffHubAmmo?: boolean }>;
+    sellCandidates?: ReadonlyArray<UnifiedShopSellCandidate>;
+    v13State?: UnifiedShopV13State;
     gameData: GameDataInterface;
     gruHidden: Float32Array;
     weights?: UnifiedFfaRuntime;
     botId?: string;
-}): { kind: 'save' } | { kind: 'hull'; ship?: ShipData; netCost?: number } | { kind: 'outfit'; outfit: OutfitData } {
+}): UnifiedDockChoice {
     const {
         ctx,
         canUpgradeHull,
@@ -1263,12 +1364,15 @@ export function chooseUnifiedDockPurchase(params: {
         candidateShips,
         curFreeMass = 30,
         availableOutfits,
+        sellCandidates,
+        v13State,
         gameData,
         gruHidden,
         weights = activeUnifiedWeights,
         botId,
     } = params;
     const featDim = weights?.shopDim ?? SHOPPER_FEAT_DIM;
+    const allowSell = Boolean(weights?.isV13 && sellCandidates && sellCandidates.length > 0);
 
     const shipCands: UnifiedShopShipCandidate[] = candidateShips
         ? [...candidateShips]
@@ -1277,12 +1381,13 @@ export function chooseUnifiedDockPurchase(params: {
             : []);
 
     if (unifiedBrainHook?.onShopDecision && botId) {
-        const candidates: Array<{ kind: 'save' } | { kind: 'hull'; ship?: ShipData; netCost?: number } | { kind: 'outfit'; outfit: OutfitData }> = [];
+        const candidates: UnifiedDockChoice[] = [];
         const feats: Float32Array[] = [];
         const logits: number[] = [];
 
         const fSave = new Float32Array(featDim);
         fillSaveCreditsFeatures(ctx, fSave);
+        fillV13ShopTail(fSave, v13State, false, false, 0, false);
         candidates.push({ kind: 'save' });
         feats.push(fSave);
         logits.push(scoreUnifiedShopCandidate(fSave, gruHidden, weights));
@@ -1296,6 +1401,15 @@ export function chooseUnifiedDockPurchase(params: {
                 : { ...ctx, nextHullCost: Math.max(1_000, sc.netCost) };
             fillHullUpgradeFeatures(shipCtx, sc.ship, gameData, fHull);
             fillExtraShipShopFeatures(sc, fHull);
+            const candDps = sc.stockDps ?? estimateShipDataDps(sc.ship, gameData);
+            fillV13ShopTail(
+                fHull,
+                v13State,
+                false,
+                candDps <= 0 && !sc.hasBay,
+                clamp((sc.netFreeMass ?? sc.ship.physics.freeMass ?? 25) / 120, 0, 1.5),
+                Boolean(sc.needsOffHubAmmo),
+            );
             candidates.push({ kind: 'hull', ship: sc.ship, netCost: sc.netCost });
             feats.push(fHull);
             logits.push(scoreUnifiedShopCandidate(fHull, gruHidden, weights));
@@ -1309,18 +1423,38 @@ export function chooseUnifiedDockPurchase(params: {
             const fOut = new Float32Array(featDim);
             fillOutfitPurchaseFeatures(ctx, entry.outfit, entry.ownedCount, gameData, fOut);
             fillExtraOutfitShopFeatures(entry.outfit, curFreeMass, gameData, fOut);
+            fillV13ShopTail(
+                fOut,
+                v13State,
+                false,
+                false,
+                clamp(-(entry.outfit.physics?.freeMass ?? 0) / 60, -1.0, 1.5),
+                Boolean(entry.needsOffHubAmmo),
+            );
             candidates.push({ kind: 'outfit', outfit: entry.outfit });
             feats.push(fOut);
             logits.push(scoreUnifiedShopCandidate(fOut, gruHidden, weights));
+        }
+
+        if (allowSell && sellCandidates) {
+            for (let i = 0; i < sellCandidates.length; i++) {
+                const sell = sellCandidates[i]!;
+                const fSell = new Float32Array(featDim);
+                fillSellCandidateFeatures(ctx, sell, curFreeMass, v13State, gameData, fSell);
+                candidates.push({ kind: 'sell', outfit: sell.outfit, refund: sell.refund });
+                feats.push(fSell);
+                logits.push(scoreUnifiedShopCandidate(fSell, gruHidden, weights));
+            }
         }
 
         const picked = unifiedBrainHook.onShopDecision(botId, gruHidden, feats, logits);
         return candidates[Math.max(0, Math.min(candidates.length - 1, picked))] ?? { kind: 'save' };
     }
 
-    let bestChoice: { kind: 'save' } | { kind: 'hull'; ship?: ShipData; netCost?: number } | { kind: 'outfit'; outfit: OutfitData } = { kind: 'save' };
+    let bestChoice: UnifiedDockChoice = { kind: 'save' };
     SCRATCH_U_SHOP_FEAT.fill(0);
     fillSaveCreditsFeatures(ctx, SCRATCH_U_SHOP_FEAT);
+    fillV13ShopTail(SCRATCH_U_SHOP_FEAT, v13State, false, false, 0, false);
     let bestScore = scoreUnifiedShopCandidate(SCRATCH_U_SHOP_FEAT, gruHidden, weights);
 
     for (let i = 0; i < shipCands.length; i++) {
@@ -1332,6 +1466,15 @@ export function chooseUnifiedDockPurchase(params: {
             : { ...ctx, nextHullCost: Math.max(1_000, sc.netCost) };
         fillHullUpgradeFeatures(shipCtx, sc.ship, gameData, SCRATCH_U_SHOP_FEAT);
         fillExtraShipShopFeatures(sc, SCRATCH_U_SHOP_FEAT);
+        const candDps = sc.stockDps ?? estimateShipDataDps(sc.ship, gameData);
+        fillV13ShopTail(
+            SCRATCH_U_SHOP_FEAT,
+            v13State,
+            false,
+            candDps <= 0 && !sc.hasBay,
+            clamp((sc.netFreeMass ?? sc.ship.physics.freeMass ?? 25) / 120, 0, 1.5),
+            Boolean(sc.needsOffHubAmmo),
+        );
         const s = scoreUnifiedShopCandidate(SCRATCH_U_SHOP_FEAT, gruHidden, weights);
         if (s > bestScore) {
             bestScore = s;
@@ -1347,10 +1490,31 @@ export function chooseUnifiedDockPurchase(params: {
         SCRATCH_U_SHOP_FEAT.fill(0);
         fillOutfitPurchaseFeatures(ctx, entry.outfit, entry.ownedCount, gameData, SCRATCH_U_SHOP_FEAT);
         fillExtraOutfitShopFeatures(entry.outfit, curFreeMass, gameData, SCRATCH_U_SHOP_FEAT);
+        fillV13ShopTail(
+            SCRATCH_U_SHOP_FEAT,
+            v13State,
+            false,
+            false,
+            clamp(-(entry.outfit.physics?.freeMass ?? 0) / 60, -1.0, 1.5),
+            Boolean(entry.needsOffHubAmmo),
+        );
         const s = scoreUnifiedShopCandidate(SCRATCH_U_SHOP_FEAT, gruHidden, weights);
         if (s > bestScore) {
             bestScore = s;
             bestChoice = { kind: 'outfit', outfit: entry.outfit };
+        }
+    }
+
+    if (allowSell && sellCandidates) {
+        for (let i = 0; i < sellCandidates.length; i++) {
+            const sell = sellCandidates[i]!;
+            SCRATCH_U_SHOP_FEAT.fill(0);
+            fillSellCandidateFeatures(ctx, sell, curFreeMass, v13State, gameData, SCRATCH_U_SHOP_FEAT);
+            const s = scoreUnifiedShopCandidate(SCRATCH_U_SHOP_FEAT, gruHidden, weights);
+            if (s > bestScore) {
+                bestScore = s;
+                bestChoice = { kind: 'sell', outfit: sell.outfit, refund: sell.refund };
+            }
         }
     }
 
@@ -1499,7 +1663,7 @@ export function computeBotTotalNetWorth(
         + outfitVal;
 }
 
-function hubFactionCodeForPlanet(planetId: string): number {
+export function hubFactionCodeForPlanet(planetId: string): number {
     const hub = getMegaHubSpec(planetId);
     if (!hub) return 0;
     switch (hub.faction) {
@@ -1512,6 +1676,48 @@ function hubFactionCodeForPlanet(planetId: string): number {
         default: return 0;
     }
 }
+
+const SHARED_HUB_AMMO_NUMS = new Set<number>([135, 137]);
+
+function hubStocksOutfitId(planetId: string, outfitId: string): boolean {
+    const hub = getMegaHubSpec(planetId);
+    if (!hub) return true;
+    if (!hub.hasOutfitter) return false;
+    const m = /^nova:(\d+)$/.exec(outfitId);
+    const num = m ? Number(m[1]) : NaN;
+    if (!Number.isFinite(num)) return outfitId.startsWith('conquest:') && (!outfitId.startsWith('conquest:vellos_') || hub.allowsVellos);
+    return hub.outfitNums.has(num)
+        || (hub.outpostUtilityOnly && MEGA_OUTPOST_UTILITY_OUTFITS.has(num))
+        || (!hub.outpostUtilityOnly && SHARED_HUB_AMMO_NUMS.has(num));
+}
+
+function computeWeightedMarketMult(
+    botState: ConquestBotState,
+    planetId: string,
+    marketMultiplierForPlanet: ((planetId: string, commodity: string) => number) | undefined,
+): number {
+    if (!marketMultiplierForPlanet) return 1;
+    const cargo = botState.carriedCargo;
+    if (!cargo || cargo.length === 0) {
+        return marketMultiplierForPlanet(planetId, 'Platinum');
+    }
+    let valSum = 0;
+    let wMultSum = 0;
+    for (let i = 0; i < cargo.length; i++) {
+        const c = cargo[i]!;
+        if (c.tons <= 0) continue;
+        const v = c.tons * conquestCargoUnitPrice(c.commodity);
+        valSum += v;
+        wMultSum += v * marketMultiplierForPlanet(planetId, c.commodity);
+    }
+    return valSum > 0 ? wMultSum / valSum : marketMultiplierForPlanet(planetId, 'Platinum');
+}
+
+const VELLOS_HUB_LICENSES: Readonly<Record<number, readonly string[]>> = {
+    175: ['conquest:vellos_javelin_license'],
+    174: ['conquest:vellos_javelin_license', 'conquest:vellos_arrow_license'],
+    173: ['conquest:vellos_javelin_license', 'conquest:vellos_arrow_license', 'conquest:vellos_dart_license'],
+};
 
 export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     obs: Float32Array;
@@ -1526,20 +1732,21 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
 } {
     const out = p.out ?? SCRATCH_UNIFIED_OBS;
     const obsDim = p.obsDim ?? UNIFIED_OBS_DIM;
-    const isV12 = obsDim === UNIFIED_V12_OBS_DIM;
+    const isV13 = obsDim === UNIFIED_V13_OBS_DIM;
+    const isV12 = isV13 || obsDim === UNIFIED_V12_OBS_DIM;
     const isV4 = isV12 || obsDim === UNIFIED_OBS_DIM;
     const shipDim = isV4 ? UNIFIED_SHIP_DIM : UNIFIED_V3_SHIP_DIM;
-    const shipCntOff = isV12 ? UNIFIED_V12_SHIP_CNT_OFF : UNIFIED_SHIP_CNT_OFF;
+    const shipCntOff = isV13 ? UNIFIED_V13_SHIP_CNT_OFF : (isV12 ? UNIFIED_V12_SHIP_CNT_OFF : UNIFIED_SHIP_CNT_OFF);
     const shipDataOff = shipCntOff + 1;
-    const projCntOff = isV12 ? UNIFIED_V12_PROJ_CNT_OFF : (isV4 ? UNIFIED_PROJ_CNT_OFF : UNIFIED_V3_PROJ_CNT_OFF);
+    const projCntOff = isV13 ? UNIFIED_V13_PROJ_CNT_OFF : (isV12 ? UNIFIED_V12_PROJ_CNT_OFF : (isV4 ? UNIFIED_PROJ_CNT_OFF : UNIFIED_V3_PROJ_CNT_OFF));
     const projDataOff = projCntOff + 1;
-    const astCntOff = isV12 ? UNIFIED_V12_AST_CNT_OFF : (isV4 ? UNIFIED_AST_CNT_OFF : UNIFIED_V3_AST_CNT_OFF);
+    const astCntOff = isV13 ? UNIFIED_V13_AST_CNT_OFF : (isV12 ? UNIFIED_V12_AST_CNT_OFF : (isV4 ? UNIFIED_AST_CNT_OFF : UNIFIED_V3_AST_CNT_OFF));
     const astDataOff = astCntOff + 1;
-    const oreCntOff = isV12 ? UNIFIED_V12_ORE_CNT_OFF : (isV4 ? UNIFIED_ORE_CNT_OFF : UNIFIED_V3_ORE_CNT_OFF);
+    const oreCntOff = isV13 ? UNIFIED_V13_ORE_CNT_OFF : (isV12 ? UNIFIED_V12_ORE_CNT_OFF : (isV4 ? UNIFIED_ORE_CNT_OFF : UNIFIED_V3_ORE_CNT_OFF));
     const oreDataOff = oreCntOff + 1;
-    const planetCntOff = isV12 ? UNIFIED_V12_PLANET_CNT_OFF : UNIFIED_PLANET_CNT_OFF;
+    const planetCntOff = isV13 ? UNIFIED_V13_PLANET_CNT_OFF : (isV12 ? UNIFIED_V12_PLANET_CNT_OFF : UNIFIED_PLANET_CNT_OFF);
     const planetDataOff = planetCntOff + 1;
-    const radarOff = isV12 ? UNIFIED_V12_RADAR_OFF : UNIFIED_RADAR_OFF;
+    const radarOff = isV13 ? UNIFIED_V13_RADAR_OFF : (isV12 ? UNIFIED_V12_RADAR_OFF : UNIFIED_RADAR_OFF);
     out.fill(0, 0, Math.min(out.length, obsDim));
 
     const posX = p.movement.position.x;
@@ -2057,9 +2264,9 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         };
     }
 
-    // 9. Planet & Faction Hub Attention Set (v12: ALL 7 Sol hubs + 3 richest extraction worlds = 10x12; v4: 7x9)
-    const maxPl = isV12 ? UNIFIED_V12_MAX_PLANETS : UNIFIED_MAX_PLANETS;
-    const plDim = isV12 ? UNIFIED_V12_PLANET_DIM : UNIFIED_PLANET_DIM;
+    // 9. Planet & Faction Hub Attention Set (v13: 10x16 w/ real ammo-refill & armed-upgrade signals; v12: 10x12; v4: 7x9)
+    const maxPl = isV13 ? UNIFIED_V13_MAX_PLANETS : (isV12 ? UNIFIED_V12_MAX_PLANETS : UNIFIED_MAX_PLANETS);
+    const plDim = isV13 ? UNIFIED_V13_PLANET_DIM : (isV12 ? UNIFIED_V12_PLANET_DIM : UNIFIED_PLANET_DIM);
     let plCnt = 0;
     if (isV12) {
         // First pack ALL inhabited hubs/outposts (up to 7, sorted by distance) so every faction shipyard & market is ALWAYS visible!
@@ -2131,7 +2338,102 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         }
     }
     const selfShipCost = p.selfShipData?.cost ?? hullCumulativeCostForTier(p.botState.tier);
+    const selfCurTier = p.selfShipData ? estimateHullCombatTier(p.selfShipData.id, 0) : p.botState.tier;
     const portSafeSq = ARENA_PORT_DEFENSE_ORBIT_RADIUS * ARENA_PORT_DEFENSE_ORBIT_RADIUS;
+
+    // v13 exact ammo depletion, bay capacity, net free mass, free mounts & unarmed detection!
+    let v13IsUnarmed = false;
+    let v13AmmoUrgency = 0;
+    let v13BayRatio = 0;
+    let v13NetFreeMass = p.selfShipData?.physics.freeMass ?? 25;
+    let v13FreeMounts = 2;
+    const v13DepletedAmmoIds: string[] = [];
+    if (isV13) {
+        v13IsUnarmed = p.selfProfile.estimatedDps <= 0 && hasFighterBay < 0.5;
+        if (v13IsUnarmed) {
+            out[13] = 0;
+            out[14] = 0;
+        }
+        let usedGuns = 0;
+        let usedTurrets = 0;
+        const soldStock = p.botState.soldStockOutfits;
+        const acctCap = (oid: string, cnt: number) => {
+            if (cnt <= 0) return;
+            const od = p.gameData.data.Outfit.getCached?.(oid);
+            if (!od) return;
+            if (od.physics.freeMass) v13NetFreeMass -= od.physics.freeMass * cnt;
+            const fl = od.flags ?? 0;
+            if ((fl & 0x0001) !== 0) usedGuns += cnt;
+            if ((fl & 0x0002) !== 0) usedTurrets += cnt;
+        };
+        for (const [oid, cnt] of Object.entries(p.selfShipData?.outfits ?? {})) {
+            acctCap(oid, Math.max(0, cnt - (soldStock?.[oid] ?? 0)));
+        }
+        for (const [oid, cnt] of Object.entries(p.botState.ownedOutfits ?? {})) {
+            acctCap(oid, cnt);
+        }
+        v13NetFreeMass = Math.max(0, v13NetFreeMass);
+        v13FreeMounts = Math.max(0, (p.selfShipData?.maxGuns ?? 8) - usedGuns)
+            + Math.max(0, (p.selfShipData?.maxTurrets ?? 8) - usedTurrets);
+
+        let bayTotalCur = 0;
+        let bayTotalCap = 0;
+        const seenDepleted = new Set<string>();
+        if (p.weapons) {
+            for (const [wid, wState] of p.weapons) {
+                if (wState.count <= 0) continue;
+                const wd = p.gameData.data.Weapon.getCached?.(wid);
+                if (!wd) continue;
+                if (wd.type === 'BayWeaponData') {
+                    const fid = BAY_WEAPON_FIGHTER_OUTFIT[wid];
+                    const curF = fid ? (p.outfits?.get(fid)?.count ?? 4) : 4;
+                    const capF = (wid === 'nova:175' || wid === 'nova:207') ? 6 : 12;
+                    bayTotalCur += Math.min(capF, curF);
+                    bayTotalCap += capF;
+                    if (fid && curF < 8 && !seenDepleted.has(fid)) {
+                        seenDepleted.add(fid);
+                        v13DepletedAmmoIds.push(fid);
+                        const urg = clamp((8 - curF) / 8, 0, 1) * 0.6;
+                        if (urg > v13AmmoUrgency) v13AmmoUrgency = urg;
+                    }
+                    continue;
+                }
+                const aIds = ammoOutfitIds(wd.ammoType);
+                if (aIds.length === 0) continue;
+                let totalHeld = 0;
+                for (let j = 0; j < aIds.length; j++) {
+                    totalHeld += p.outfits?.get(aIds[j]!)?.count ?? 0;
+                }
+                const refCap = (wd.reload || 500) < 200 ? 150 : 25;
+                if (totalHeld < refCap * 0.65) {
+                    const urg = clamp(1 - totalHeld / (refCap * 0.65), 0, 1);
+                    if (urg > v13AmmoUrgency) v13AmmoUrgency = urg;
+                    for (let j = 0; j < aIds.length; j++) {
+                        const aid = aIds[j]!;
+                        if (!seenDepleted.has(aid)) {
+                            seenDepleted.add(aid);
+                            v13DepletedAmmoIds.push(aid);
+                        }
+                    }
+                }
+            }
+        }
+        v13BayRatio = bayTotalCap > 0 ? clamp(bayTotalCur / bayTotalCap, 0, 1) : 0;
+    }
+
+    let bestRefillDist = Infinity;
+    let bestRefillUx = 0;
+    let bestRefillUy = 0;
+    let anyHubAffordableUpgrade = 0;
+    const isSelfVellos = Boolean(
+        p.selfShipData && (
+            sameResourceId(p.selfShipData.id, 'nova:173')
+            || sameResourceId(p.selfShipData.id, 'nova:174')
+            || sameResourceId(p.selfShipData.id, 'nova:175')
+        ),
+    );
+    const selfTradeIn = Math.floor(selfShipCost * 0.8);
+
     out[planetCntOff] = plCnt;
     for (let k = 0; k < plCnt; k++) {
         const pl = p.systemPlanets[SCRATCH_U_PL_IDX[k]!]!;
@@ -2141,7 +2443,11 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
         const invD = d > 1 ? 1 / d : 0;
         const egoDx = dx * cosT + dy * sinT;
         const egoDy = dx * sinT - dy * cosT;
-        const mult = pl.inhabited && p.marketMultiplierForPlanet ? p.marketMultiplierForPlanet(pl.id, topCommodity) : 1;
+        const mult = pl.inhabited
+            ? (isV13
+                ? computeWeightedMarketMult(p.botState, pl.id, p.marketMultiplierForPlanet)
+                : (p.marketMultiplierForPlanet ? p.marketMultiplierForPlanet(pl.id, topCommodity) : 1))
+            : 1;
         const danger = (p.planetDangerMap?.get(pl.id) ?? 0) / Math.max(1, p.selfProfile.combatRating);
         const landR = pl.inhabited ? pl.radius + 75 : planetaryHarvestMaxRange(pl.radius);
         const b = planetDataOff + k * plDim;
@@ -2159,10 +2465,78 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
                 const hub = getMegaHubSpec(pl.id);
                 out[b + 9] = !hub ? 1.0 : (hub.isMajorHub ? 1.0 : hub.hasShipyard ? 0.5 : 0.0);
                 out[b + 10] = hubFactionCodeForPlanet(pl.id);
-                const canAffordSomething = p.botState.gatheredCredits >= Math.max(15_000, selfShipCost * 0.45);
-                out[b + 11] = (d <= ARENA_PORT_DEFENSE_RANGE && anyShipWithin950)
-                    ? -1.0
-                    : ((!hub || hub.hasShipyard) && canAffordSomething ? 1.0 : 0.0);
+                if (isV13) {
+                    // Clean uncorrupted pl[11]: port fire conflict ONLY; pl[12..15]: real hub ammo/ship/outfit routing!
+                    out[b + 11] = (d <= ARENA_PORT_DEFENSE_RANGE && anyShipWithin950) ? -1.0 : 0.0;
+                    let refillMatch = 0;
+                    if (v13DepletedAmmoIds.length > 0 && (!hub || hub.hasOutfitter)) {
+                        for (let j = 0; j < v13DepletedAmmoIds.length; j++) {
+                            if (hubStocksOutfitId(pl.id, v13DepletedAmmoIds[j]!)) refillMatch++;
+                        }
+                    }
+                    const canRefillFrac = v13DepletedAmmoIds.length > 0 ? refillMatch / v13DepletedAmmoIds.length : 0;
+                    out[b + 12] = canRefillFrac;
+                    if (canRefillFrac > 0 && d < bestRefillDist) {
+                        bestRefillDist = d;
+                        bestRefillUx = egoDx * invD;
+                        bestRefillUy = egoDy * invD;
+                    }
+                    // pl[13]: true affordable ARMED ship upgrade at THIS hub (Venus never fakes for a Destroyer!)
+                    let bestTierJump = 0;
+                    if (hub && hub.hasShipyard) {
+                        const owned = p.botState.ownedOutfits ?? {};
+                        for (const num of hub.shipNums) {
+                            const sid = `nova:${num}`;
+                            if (p.selfShipData && sameResourceId(sid, p.selfShipData.id)) continue;
+                            const vReqs = VELLOS_HUB_LICENSES[num];
+                            if (vReqs && (!hub.allowsVellos || !vReqs.some(lic => (owned[lic] ?? 0) > 0))) continue;
+                            const sd = p.gameData.data.Ship.getCached?.(sid);
+                            if (!sd) continue;
+                            const netC = Math.max(0, Math.floor(sd.cost) - selfTradeIn);
+                            if (p.botState.gatheredCredits < netC) continue;
+                            const sTier = estimateHullCombatTier(sd.id, 0);
+                            if (vReqs ? sTier <= selfCurTier : (sd.cost <= selfShipCost || sTier < selfCurTier)) continue;
+                            if (estimateShipDataDps(sd, p.gameData) <= 0) continue;
+                            const jump = Math.max(1, sTier - selfCurTier + 1);
+                            if (jump > bestTierJump) bestTierJump = jump;
+                        }
+                    }
+                    const canBuyArmedShip = bestTierJump > 0 ? clamp(bestTierJump / 3, 0.35, 1.0) : 0;
+                    out[b + 13] = canBuyArmedShip;
+                    // pl[14]: true useful outfit availability at THIS hub (honoring Vell-os ban, Frontier utility-only & freeMass!)
+                    const vellosNeedsHigherLicense = Boolean(
+                        isSelfVellos
+                        && !sameResourceId(p.selfShipData?.id ?? '', 'nova:175')
+                        && (p.botState.ownedOutfits?.['conquest:vellos_javelin_license'] ?? 0) === 0
+                        && (
+                            (sameResourceId(p.selfShipData?.id ?? '', 'nova:173')
+                                && (p.botState.ownedOutfits?.['conquest:vellos_arrow_license'] ?? 0) === 0
+                                && p.botState.gatheredCredits >= 950_000)
+                            || p.botState.gatheredCredits >= 2_800_000
+                        ),
+                    );
+                    const hubStocksWeaponsAndPod = !hub || !hub.outpostUtilityOnly;
+                    const hasUsefulOut = Boolean(
+                        (!hub || hub.hasOutfitter) && (
+                            (hub?.allowsVellos && vellosNeedsHigherLicense)
+                            || (!isSelfVellos && (
+                                (hubStocksWeaponsAndPod && (p.botState.ownedOutfits?.['nova:188'] ?? 0) === 0 && p.botState.gatheredCredits >= 25_000 && v13NetFreeMass >= 5)
+                                || (v13NetFreeMass >= 5 && p.botState.gatheredCredits >= Math.max(15_000, selfShipCost * 0.08))
+                                || (hubStocksWeaponsAndPod && v13IsUnarmed && p.botState.gatheredCredits >= 5_000)
+                            ))
+                        ),
+                    );
+                    out[b + 14] = hasUsefulOut ? 1.0 : 0.0;
+                    if (canBuyArmedShip > 0 || (hasUsefulOut && v13IsUnarmed)) {
+                        anyHubAffordableUpgrade = 1;
+                    }
+                    out[b + 15] = !hub ? 0.5 : (hub.allowsVellos ? 1.0 : (hub.isMajorHub ? 0.6 : 0.1));
+                } else {
+                    const canAffordSomething = p.botState.gatheredCredits >= Math.max(15_000, selfShipCost * 0.45);
+                    out[b + 11] = (d <= ARENA_PORT_DEFENSE_RANGE && anyShipWithin950)
+                        ? -1.0
+                        : ((!hub || hub.hasShipyard) && canAffordSomething ? 1.0 : 0.0);
+                }
             } else {
                 const vs = p.veinReserves?.getVeinStatus(pl.id, p.nowMs);
                 const vh = !vs ? 1.0 : vs.veinState === 'rich' ? 1.0 : vs.veinState === 'strained' ? 0.4 : 0.0;
@@ -2173,8 +2547,24 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
                 out[b + 11] = (nearestInhabitedDist * nearestInhabitedDist <= portSafeSq && d > ARENA_PORT_DEFENSE_ORBIT_RADIUS)
                     ? -1.0
                     : vh;
+                if (isV13) {
+                    out[b + 12] = 0;
+                    out[b + 13] = 0;
+                    out[b + 14] = 0;
+                    out[b + 15] = -0.5;
+                }
             }
         }
+    }
+    if (isV13) {
+        out[68] = v13IsUnarmed ? 1 : 0;
+        out[69] = v13AmmoUrgency;
+        out[70] = v13BayRatio;
+        out[71] = clamp(v13NetFreeMass / 120, 0, 1.5);
+        out[72] = clamp(v13FreeMounts / 6, 0, 1);
+        out[73] = bestRefillUx;
+        out[74] = bestRefillUy;
+        out[75] = anyHubAffordableUpgrade;
     }
 
     // 10. 16-Sector 360° Ego-Centric Polar Radar Ring (48 floats, < 3 µs)

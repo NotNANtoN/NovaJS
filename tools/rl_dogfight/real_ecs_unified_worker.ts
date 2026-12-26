@@ -996,6 +996,7 @@ async function runPpoRollout(
         unifiedCount?: number;
         oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval';
         leaguePoolPaths?: string[];
+        leagueSlotPaths?: string[];
         startPhase?: 'early' | 'midgame' | 'skirmish' | 'endgame';
         turnStd?: number;
         bernTemp?: number;
@@ -1042,6 +1043,7 @@ async function runPpoRollout(
     const champSet = new Set<string>();
     const steSet = new Set<string>();
     const heurSet = new Set<string>();
+    const leagueBotSnapPath = new Map<string, string>();
     const trajs = new Map<string, BotTraj>();
 
     // Permute roster deterministically by seed so spawn slots are balanced across factions
@@ -1167,8 +1169,9 @@ async function runPpoRollout(
         // 16 bots: 6 live learners + 4 rolling self-play league snapshots (= 10/16 = 62.5% self-play)
         //        + 2 Heuristic + 2 older UNI v3 + 1 3B-C5 + 1 UNI v8 (= 6/16 = 37.5% older/diverse)!
         const poolPaths = req.leaguePoolPaths ?? [];
+        const slotPaths = req.leagueSlotPaths ?? [];
         const nLive = Math.max(1, Math.min(8, unifiedCount));
-        const nLeagueSnap = Math.min(4, Math.max(0, 10 - nLive));
+        const nLeagueSnap = Math.min(slotPaths.length > 0 ? Math.max(4, slotPaths.length) : 4, Math.max(0, 10 - nLive));
         for (let k = 0; k < order.length; k++) {
             const botId = roster[order[k]!]!.botId;
             if (k < nLive) {
@@ -1176,8 +1179,12 @@ async function runPpoRollout(
                 unifiedSet.add(botId);
                 trajs.set(botId, makeBotTraj());
             } else if (k < nLive + nLeagueSnap) {
-                const snapPath = poolPaths.length > 0 ? poolPaths[Math.floor(rng() * poolPaths.length)] : undefined;
+                const slotIdx = k - nLive;
+                const snapPath = slotPaths.length > 0
+                    ? slotPaths[slotIdx % slotPaths.length]
+                    : (poolPaths.length > 0 ? poolPaths[Math.floor(rng() * poolPaths.length)] : undefined);
                 const snapW = snapPath ? loadCachedUnifiedWeights(snapPath) : undefined;
+                if (snapPath && snapW) leagueBotSnapPath.set(botId, snapPath);
                 setBotIdUnifiedBrainOverride(botId, snapW ?? unifiedW);
                 steSet.add(botId);
             } else {
@@ -1373,13 +1380,14 @@ async function runPpoRollout(
 
     let dockCalls = 0;
     let dockUndocks = 0;
-    let shopBuys = { save: 0, hull: 0, outfit: 0 };
+    let shopBuys = { save: 0, hull: 0, outfit: 0, sell: 0 };
 
     const actDim = unifiedW.flightActDim;
     const obsDim = unifiedW.obsDim;
     const shopDim = unifiedW.shopDim;
     const maxShopCands = unifiedW.isV12 ? MAX_SHOP_CANDS_V12 : MAX_SHOP_CANDS;
-    const shipCntOff = unifiedW.isV12 ? 68 : 60;
+    const shipCntOff = unifiedW.isV13 ? 76 : (unifiedW.isV12 ? 68 : 60);
+    const projCntOff = unifiedW.isV13 ? 125 : (unifiedW.isV12 ? 117 : 109);
 
     const intentCounts = [0, 0, 0, 0, 0];
     setUnifiedBrainHook({
@@ -1566,9 +1574,9 @@ async function runPpoRollout(
                             if (obs[26]! > 0.99) hazardPen -= 0.04;
                             if (obs[27]! > 0.99) hazardPen -= 0.04;
 
-                            // Sharper damage-taken penalty on warships tracking incoming projectiles (obs[117] > 0)
+                            // Sharper damage-taken penalty on warships tracking incoming projectiles (obs[projCntOff] > 0)
                             // drives true missile/bolt dodging through the boosted p1/p2 projectile encoder!
-                            const dodgeHpMult = (prev.obs[16]! >= 0.25 && prev.obs[117]! > 0.5) ? 0.42 : 0.22;
+                            const dodgeHpMult = (prev.obs[16]! >= 0.25 && prev.obs[projCntOff]! > 0.5) ? 0.42 : 0.22;
                             prev.rew += dWl * 2.4
                                 + hullStepBonus
                                 + dTier * 0.40
@@ -1711,6 +1719,7 @@ async function runPpoRollout(
                 const chosen = candidateFeats[act]!;
                 if (act === 0 || chosen[0]! > 0.5) shopBuys.save++;
                 else if (chosen[1]! > 0.5) shopBuys.hull++;
+                else if (shopDim >= 30 && (chosen[22] ?? 0) > 0.5) shopBuys.sell++;
                 else shopBuys.outfit++;
 
                 if (req.outBinPath) {
@@ -1745,6 +1754,10 @@ async function runPpoRollout(
                             const capStep = newTierEst >= 6.5 ? 0.70 : 0;
                             shopImmRew = 0.35 + 0.45 * statGain + capStep;
                         }
+                    } else if (act > 0 && shopDim >= 30 && (chosen[22] ?? 0) > 0.5) {
+                        // v13 outfit selling: neutral/tiny positive when freeing constrained mounts/mass, slight drag if plenty of free room
+                        const tight = (chosen[25] ?? 1) < 0.05 || (chosen[24] ?? 1) < 0.25;
+                        shopImmRew = tight ? 0.04 : -0.05;
                     } else if (act > 0 && chosen[0]! < 0.5) {
                         const curTierEst = (chosen[12] ?? 0) * 7;
                         if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[18] ?? 0) > 0.5 && curTierEst >= 0.85) {
@@ -1886,6 +1899,21 @@ async function runPpoRollout(
     const champStats = champSet.size > 0 ? summarizeRosterGroup(sim, champSet, killCounts, deathCounts) : undefined;
     const steStats = steSet.size > 0 ? summarizeRosterGroup(sim, steSet, killCounts, deathCounts) : undefined;
     const heurStats = heurSet.size > 0 ? summarizeRosterGroup(sim, heurSet, killCounts, deathCounts) : undefined;
+    const leagueResults: Array<{ path: string; score: number; worth: number; kd: number; beatLive: boolean }> = [];
+    for (const [bId, snapPath] of leagueBotSnapPath) {
+        const rb = sim.matchController.getRosterBot(bId);
+        if (!rb) continue;
+        const sc = Math.max(0, rb.score ?? 0);
+        const ks = killCounts.get(bId) ?? rb.kills ?? 0;
+        const ds = deathCounts.get(bId) ?? rb.deaths ?? 0;
+        leagueResults.push({
+            path: snapPath,
+            score: sc,
+            worth: Math.round(rb.gatheredCredits),
+            kd: ks / Math.max(1, ds),
+            beatLive: sc > unifiedStats.avgScore,
+        });
+    }
 
     // Suppress unused import warning on MEGA_SAFE_RADIUS / MEGA_STAR_CORONA_RADIUS
     void MEGA_SAFE_RADIUS;
@@ -1915,6 +1943,7 @@ async function runPpoRollout(
         champStats,
         steStats,
         heurStats,
+        leagueResults,
     };
 }
 
@@ -1954,7 +1983,8 @@ async function main(): Promise<void> {
                         unifiedCount?: number;
                         oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval';
                         leaguePoolPaths?: string[];
-                        startPhase?: 'early' | 'midgame' | 'skirmish';
+                        leagueSlotPaths?: string[];
+                        startPhase?: 'early' | 'midgame' | 'skirmish' | 'endgame';
                         turnStd?: number;
                         bernTemp?: number;
                         shopTemp?: number;

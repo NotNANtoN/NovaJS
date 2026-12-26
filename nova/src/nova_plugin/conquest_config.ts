@@ -482,6 +482,8 @@ export const ConquestBotStateCodec = t.intersection([
         archetype: ConquestBotArchetypeCodec,
         carriedCargo: t.array(ConquestBotCargoEntryCodec),
         ownedOutfits: t.record(t.string, t.number),
+        soldStockOutfits: t.record(t.string, t.number),
+        ammoOverrides: t.record(t.string, t.number),
         personality: ConquestBotPersonalityCodec,
         aiModel: ConquestBotAiModelCodec,
         rogueUntil: t.number,
@@ -896,6 +898,7 @@ export interface EvaluateShipCombatProfileInput {
     weapons?: WeaponsState;
     outfits?: OutfitsState;
     ownedOutfits?: Readonly<Record<string, number>>;
+    soldStockOutfits?: Readonly<Record<string, number>>;
     movementPhysics?: Pick<MovementPhysics, 'maxVelocity' | 'turnRate'>;
     gameData?: GameDataInterface;
 }
@@ -1021,10 +1024,12 @@ export function evaluateShipCombatProfile(
             estimatedDps += (dmg / reloadSec) * wState.count * roleWeight;
         }
     } else if (input.shipData && input.gameData) {
-        // Inspect stock + owned outfits directly so unarmed hulls (Cambrian, Sprite, Leviathan) never hallucinate tierBaselineDps!
+        // Inspect stock - soldStock + owned outfits directly so unarmed hulls (Cambrian, Sprite, Leviathan) never hallucinate tierBaselineDps!
         const combinedCounts = new Map<string, number>();
         for (const [oid, cnt] of Object.entries(input.shipData.outfits ?? {})) {
-            if (cnt > 0) combinedCounts.set(oid, (combinedCounts.get(oid) ?? 0) + cnt);
+            const sold = input.soldStockOutfits?.[oid] ?? 0;
+            const net = Math.max(0, cnt - sold);
+            if (net > 0) combinedCounts.set(oid, (combinedCounts.get(oid) ?? 0) + net);
         }
         for (const [oid, cnt] of Object.entries(input.ownedOutfits ?? {})) {
             if (cnt > 0) combinedCounts.set(oid, (combinedCounts.get(oid) ?? 0) + cnt);

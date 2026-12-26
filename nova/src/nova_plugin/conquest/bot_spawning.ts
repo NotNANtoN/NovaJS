@@ -214,6 +214,8 @@ export function applyConquestBotHullAndOutfitsSync(
         armorRatio?: number;
         restoreHealth?: boolean;
         preserveFiring?: boolean;
+        soldStockOutfits?: Readonly<Record<string, number>>;
+        ammoOverrides?: Readonly<Record<string, number>>;
     },
 ): void {
     const gen = (pendingOutfitWarmGen.get(entity) ?? 0) + 1;
@@ -229,10 +231,12 @@ export function applyConquestBotHullAndOutfitsSync(
         entity.components.set(ShipComponent, { id: shipData.id });
     }
 
+    const soldStock = options?.soldStockOutfits;
     const mergedOutfits: OutfitsState = new Map();
     for (const [id, count] of Object.entries(shipData.outfits ?? {})) {
-        if (count > 0) {
-            mergedOutfits.set(id, { count });
+        const net = Math.max(0, count - (soldStock?.[id] ?? 0));
+        if (net > 0) {
+            mergedOutfits.set(id, { count: net });
         }
     }
     if (ownedOutfits) {
@@ -240,6 +244,18 @@ export function applyConquestBotHullAndOutfitsSync(
             if (count > 0) {
                 const prev = mergedOutfits.get(id)?.count ?? 0;
                 mergedOutfits.set(id, { count: prev + count });
+            }
+        }
+    }
+    // Real live ammo persistence: preserve depleted missile/torpedo/chaingun ammo across dock/undock
+    // until refilled at a hub that actually stocks that ammo (e.g. Europa for Polaris torpedoes)!
+    if (options?.ammoOverrides) {
+        for (const [aid, cnt] of Object.entries(options.ammoOverrides)) {
+            const clean = Math.max(0, Math.floor(cnt));
+            if (clean > 0) {
+                mergedOutfits.set(aid, { count: clean });
+            } else {
+                mergedOutfits.delete(aid);
             }
         }
     }
@@ -444,6 +460,8 @@ export function spawnConquestBotEntity(
         restoreHealth: !healthRatios,
         shieldRatio: healthRatios?.shieldRatio,
         armorRatio: healthRatios?.armorRatio,
+        soldStockOutfits: botState.soldStockOutfits,
+        ammoOverrides: botState.ammoOverrides,
     });
     bot.components
         .set(GovtComponent, { id: botState.factionGovt })
@@ -1058,6 +1076,12 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                     ...(resumedBot.ownedOutfits
                         ? { ownedOutfits: { ...resumedBot.ownedOutfits } }
                         : {}),
+                    ...(resumedBot.soldStockOutfits
+                        ? { soldStockOutfits: { ...resumedBot.soldStockOutfits } }
+                        : {}),
+                    ...(resumedBot.ammoOverrides
+                        ? { ammoOverrides: { ...resumedBot.ammoOverrides } }
+                        : {}),
                     ...(carriedCargo && carriedCargo.length > 0 ? { carriedCargo } : {}),
                     lastModeSwitchAt: time.time,
                     upgradePending: false,
@@ -1130,6 +1154,12 @@ export function stepConquestBotSpawning(params: ConquestBotSpawningParams): Conq
                         ...(dueBot.shipId ? { shipId: dueBot.shipId } : {}),
                         ...(dueBot.ownedOutfits
                             ? { ownedOutfits: { ...dueBot.ownedOutfits } }
+                            : {}),
+                        ...(dueBot.soldStockOutfits
+                            ? { soldStockOutfits: { ...dueBot.soldStockOutfits } }
+                            : {}),
+                        ...(dueBot.ammoOverrides
+                            ? { ammoOverrides: { ...dueBot.ammoOverrides } }
                             : {}),
                         lastModeSwitchAt: time.time,
                         upgradePending: false,
