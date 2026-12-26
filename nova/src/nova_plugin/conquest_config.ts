@@ -796,10 +796,10 @@ const SHIP_COMBAT_TIER_BY_ID: Readonly<Record<string, number>> = {
     'nova:140': 5, // IDA Frigate
     'nova:141': 6, // Fed Destroyer
     'nova:143': 7, // Fed Carrier
-    // Vell-os Psychic
-    'nova:175': 5, // Vell-os Javelin
+    // Vell-os Psychic (Dart 150sh -> Arrow 990sh -> Javelin 1740sh)
+    'nova:173': 4, // Vell-os Dart
     'nova:174': 6, // Vell-os Arrow
-    'nova:173': 7, // Vell-os Dart
+    'nova:175': 7, // Vell-os Javelin
     // Auroran Empire
     'nova:155': 1, // Firebird
     'nova:157': 1, // Thunderhead

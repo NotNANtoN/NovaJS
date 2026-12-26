@@ -1000,6 +1000,8 @@ def evaluate_unified_tournament(
         "portDeaths": int(sum(r.get("portDeaths", 0) for r in res)),
         "podCount": int(sum(r.get("podCount", 0) for r in res)),
         "cloakCount": int(sum(r.get("cloakCount", 0) for r in res)),
+        "wpnOutfitCount": int(sum(r.get("wpnOutfitCount", 0) for r in res)),
+        "capitalCount": int(sum(r.get("capitalCount", 0) for r in res)),
         "finalShips": {
             k: sum(int((r.get("finalShips") or {}).get(k, 0)) for r in res)
             for k in sorted({sk for r in res for sk in (r.get("finalShips") or {}).keys()})
@@ -1027,6 +1029,8 @@ def format_eval_summary(ev: dict[str, Any]) -> str:
     pd = int(ev.get("portDeaths", 0))
     pods = int(ev.get("podCount", 0))
     clks = int(ev.get("cloakCount", 0))
+    wpns = int(ev.get("wpnOutfitCount", 0))
+    caps = int(ev.get("capitalCount", 0))
     clk_av = int(ev.get("cloakAvailTicks", 0))
     clk_us = int(ev.get("cloakUseTicks", 0))
     clk_str = f"{clks}({100.0*clk_us/clk_av:.0f}%)" if clk_av > 0 else f"{clks}"
@@ -1035,7 +1039,7 @@ def format_eval_summary(ev: dict[str, Any]) -> str:
     sh_str = ",".join(f"{k.replace('nova:', '')}:{v}" for v, k in top_ships)
     parts.append(
         f"shop=[H:{sb['hull']} O:{sb['outfit']} S:{sb['save']}] dock={ev['dockUndocks']}/{ev['dockCalls']} "
-        f"fire={fp:.1f}% pD={pd} pod={pods} clk={clk_str} hulls=[{sh_str}] int={ic}"
+        f"fire={fp:.1f}% pD={pd} pod={pods} wpnO={wpns} cap={caps} clk={clk_str} hulls=[{sh_str}] int={ic}"
     )
     return " | ".join(parts)
 
@@ -1127,16 +1131,20 @@ def run_phase1_ppo(
                     opp_m = "league"
                 else:
                     opp_m = "champion_mix"
-            is_mid = args.midgame_workers > 0 and w_i >= (args.matches_per_update - args.midgame_workers)
+            is_skirm = args.skirmish_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers)
+            is_endg = (not is_skirm) and args.endgame_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers - args.endgame_workers)
+            is_mid = (not is_skirm) and (not is_endg) and args.midgame_workers > 0 and w_i >= (args.matches_per_update - args.skirmish_workers - args.endgame_workers - args.midgame_workers)
+            phase = "skirmish" if is_skirm else ("endgame" if is_endg else ("midgame" if is_mid else "early"))
+            dur = args.skirmish_sec if is_skirm else (args.endgame_sec if is_endg else (args.midgame_sec if is_mid else args.rollout_sec))
             reqs.append({
                 "cmd": "rollout",
                 "weightsPath": str(live_weights_path),
                 "outBinPath": str(rollout_dir / f"r_{w_i}.bin"),
                 "seed": 50000 + upd * 97 + w_i * 13,
-                "durationSec": args.midgame_sec if is_mid else args.rollout_sec,
+                "durationSec": dur,
                 "unifiedCount": args.unified_per_match,
                 "oppMode": opp_m,
-                "startPhase": "midgame" if is_mid else "early",
+                "startPhase": phase,
                 **({"leaguePoolPaths": league_pool_paths} if opp_m == "pure_rl_league" and league_pool_paths else {}),
                 "turnStd": turn_std,
                 "bernTemp": bern_temp,
@@ -1493,6 +1501,17 @@ def run_phase1_ppo(
                     opp_mode=args.eval_opp_mode,
                     start_phase="midgame",
                 )
+            ev_endg = None
+            if args.eval_endgame_matches > 0:
+                ev_endg = evaluate_unified_tournament(
+                    pool,
+                    live_weights_path,
+                    n_matches=args.eval_endgame_matches,
+                    duration_sec=args.eval_endgame_sec,
+                    seed_base=27000,
+                    opp_mode=args.eval_opp_mode,
+                    start_phase="endgame",
+                )
             u_sc = ev["unified"]["avgScore"]
             u_w = ev["unified"]["avgWorth"]
             metric = u_sc + u_w / 200.0 - 30.0 * float(ev.get("portDeaths", 0))
@@ -1505,27 +1524,39 @@ def run_phase1_ppo(
                     + 280.0 * (float(m_u["wins"]) / max(1, args.eval_midgame_matches))
                     - 35.0 * float(ev_mid.get("portDeaths", 0))
                 )
-            # Save lightweight per-eval .pt (keep latest 4) so breakout checkpoints are never lost
+            if ev_endg is not None:
+                e_u = ev_endg["unified"]
+                metric += (
+                    0.20 * float(e_u["avgScore"])
+                    + float(e_u["avgWorth"]) / 15000.0
+                    + 160.0 * min(4.0, float(e_u["kd"]))
+                    + 260.0 * (float(e_u["wins"]) / max(1, args.eval_endgame_matches))
+                    + 6.0 * min(40.0, float(ev_endg.get("wpnOutfitCount", 0)))
+                    - 35.0 * float(ev_endg.get("portDeaths", 0))
+                )
+            # Save lightweight per-eval .pt (keep latest 12) so breakout checkpoints are never lost
             eval_pt = out_dir / f"eval_u{upd:04d}.pt"
             torch.save(
-                {"model": model.state_dict(), "update": upd, "best_score": metric, "eval": ev, **({"eval_mid": ev_mid} if ev_mid else {}), **ckpt_meta},
+                {"model": model.state_dict(), "update": upd, "best_score": metric, "eval": ev, **({"eval_mid": ev_mid} if ev_mid else {}), **({"eval_endg": ev_endg} if ev_endg else {}), **ckpt_meta},
                 eval_pt,
             )
             old_eval_pts = sorted(out_dir.glob("eval_u*.pt"))
-            for old_ep in old_eval_pts[:-4]:
+            for old_ep in old_eval_pts[:-12]:
                 old_ep.unlink(missing_ok=True)
             marker = ""
             if metric > best_score:
                 best_score = metric
-                sz = model.export_w1a1_json(best_weights_path, {"update": upd, "eval": ev, **({"eval_mid": ev_mid} if ev_mid else {})})
+                sz = model.export_w1a1_json(best_weights_path, {"update": upd, "eval": ev, **({"eval_mid": ev_mid} if ev_mid else {}), **({"eval_endg": ev_endg} if ev_endg else {})})
                 torch.save(
-                    {"model": model.state_dict(), "update": upd, "best_score": best_score, "eval": ev, **({"eval_mid": ev_mid} if ev_mid else {}), **ckpt_meta},
+                    {"model": model.state_dict(), "update": upd, "best_score": best_score, "eval": ev, **({"eval_mid": ev_mid} if ev_mid else {}), **({"eval_endg": ev_endg} if ev_endg else {}), **ckpt_meta},
                     out_dir / "best_unified.pt",
                 )
                 marker = f"  *** NEW BEST ({sz:,} B) ***"
             print(f"  [EVAL upd {upd:03d}] {format_eval_summary(ev)}{marker}", flush=True)
             if ev_mid is not None:
                 print(f"  [MIDG upd {upd:03d}] {format_eval_summary(ev_mid)}", flush=True)
+            if ev_endg is not None:
+                print(f"  [ENDG upd {upd:03d}] {format_eval_summary(ev_endg)}", flush=True)
 
 
 def main():
@@ -1555,8 +1586,14 @@ def main():
     ap.add_argument("--reset-shopper-head", action="store_true")
     ap.add_argument("--midgame-workers", type=int, default=0)
     ap.add_argument("--midgame-sec", type=int, default=240)
+    ap.add_argument("--endgame-workers", type=int, default=0)
+    ap.add_argument("--endgame-sec", type=int, default=480)
+    ap.add_argument("--skirmish-workers", type=int, default=0)
+    ap.add_argument("--skirmish-sec", type=int, default=210)
     ap.add_argument("--eval-midgame-matches", type=int, default=0)
     ap.add_argument("--eval-midgame-sec", type=int, default=180)
+    ap.add_argument("--eval-endgame-matches", type=int, default=0)
+    ap.add_argument("--eval-endgame-sec", type=int, default=240)
     ap.add_argument("--tau-flight", type=float, default=25.0)
     ap.add_argument("--tau-shop", type=float, default=35.0)
     ap.add_argument("--workers", type=int, default=6)

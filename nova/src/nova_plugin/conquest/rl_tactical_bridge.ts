@@ -359,10 +359,15 @@ function discoverMegaHubShipCandidates(
     }
     if (eligible.length <= 8) return eligible;
 
-    // Select up to 8 diverse top ships: top 4 combat, top 2 cargo haulers, top 2 mid-price step-ups!
+    // Select up to 8 diverse top ships: top 2 highest-tier/cost capitals, top 3 combat, top 1 cargo, top 2 step-ups!
     const picked = new Map<string, UnifiedShopShipCandidate>();
+    const byCapital = [...eligible].sort((a, b) => b.tier - a.tier || b.ship.cost - a.ship.cost || b.combatScore - a.combatScore);
+    for (let i = 0; i < Math.min(2, byCapital.length); i++) picked.set(byCapital[i]!.ship.id, byCapital[i]!);
     const byCombat = [...eligible].sort((a, b) => b.combatScore - a.combatScore);
-    for (let i = 0; i < Math.min(4, byCombat.length); i++) picked.set(byCombat[i]!.ship.id, byCombat[i]!);
+    for (let i = 0; i < byCombat.length && picked.size < 5; i++) {
+        const c = byCombat[i]!;
+        if (!picked.has(c.ship.id)) picked.set(c.ship.id, c);
+    }
     const byCargo = [...eligible].sort((a, b) => b.cargoCap - a.cargoCap);
     for (let i = 0; i < byCargo.length && picked.size < 6; i++) {
         const c = byCargo[i]!;
@@ -399,7 +404,8 @@ function discoverMegaHubOutfits(
     }
     remFreeMass = Math.max(0, remFreeMass);
 
-    const priority: Array<{ outfit: OutfitData; ownedCount: number; score: number }> = [];
+    type OutfitCat = 'special' | 'weapon' | 'defense' | 'utility';
+    const priority: Array<{ outfit: OutfitData; ownedCount: number; score: number; cat: OutfitCat }> = [];
     const seen = new Set<string>();
     const consider = (id: string, boost: number) => {
         if (seen.has(id)) return;
@@ -413,17 +419,33 @@ function discoverMegaHubOutfits(
         if (massNeed > remFreeMass) return;
         if (outfitIsAmmoOnly(data)) return;
         const hasWeapon = Boolean(data.weapons && Object.keys(data.weapons).length > 0);
+        const isSpecial = Boolean(data.isEscapePod || id === 'nova:188' || data.cloak || id.startsWith('conquest:vellos_'));
+        const p = data.physics;
+        const isDefenseOrReactor = Boolean(
+            (p.shield ?? 0) > 0 || (p.shieldRecharge ?? 0) > 0
+            || (p.armor ?? 0) > 0 || (p.armorRecharge ?? 0) > 0
+            || (p.energyRecharge ?? 0) > 0 || data.repairSystem,
+        );
+        const cat: OutfitCat = isSpecial
+            ? 'special'
+            : hasWeapon && id !== 'nova:270'
+            ? 'weapon'
+            : isDefenseOrReactor
+            ? 'defense'
+            : 'utility';
         const sc = boost
             + (data.isEscapePod || id === 'nova:188' ? 100 : 0)
             + (data.cloak ? 90 : 0)
             + (id.startsWith('conquest:vellos_') ? 95 : 0)
             + (hasWeapon ? 45 : 0)
+            + ((p.freeMass ?? 0) < 0 ? 35 : 0) // Mass Expansion
             + Math.min(40, data.price / 20_000);
-        priority.push({ outfit: data, ownedCount, score: sc });
+        priority.push({ outfit: data, ownedCount, score: sc, cat });
     };
 
-    // 1. Conquest arena upgrades (+ Vell-os licenses on Earth only)
+    // 1. Conquest arena upgrades (+ Deep Space Scanner + Vell-os licenses on Earth only)
     for (const id of CONQUEST_BOT_OUTFIT_IDS) consider(id, 60);
+    consider('conquest:deep_space_scanner', 45);
     if (hub.allowsVellos) {
         for (const id of VELLOS_LICENSE_IDS) consider(id, 60);
     }
@@ -434,10 +456,37 @@ function discoverMegaHubOutfits(
     for (const num of baseNums) consider(`nova:${num}`, 20);
 
     priority.sort((a, b) => b.score - a.score);
-    return {
-        outfits: priority.slice(0, 15).map(({ outfit, ownedCount }) => ({ outfit, ownedCount })),
-        freeMass: remFreeMass,
+    if (priority.length <= 15) {
+        return {
+            outfits: priority.map(({ outfit, ownedCount }) => ({ outfit, ownedCount })),
+            freeMass: remFreeMass,
+        };
+    }
+
+    // Balanced diverse top-15 so rich hubs never hide Reactors, Defenses, Mass Expansion, or Overdrive behind weapons!
+    const picked: Array<{ outfit: OutfitData; ownedCount: number }> = [];
+    const pickedIds = new Set<string>();
+    const takeCat = (cat: OutfitCat, limit: number) => {
+        let taken = 0;
+        for (let i = 0; i < priority.length && taken < limit && picked.length < 15; i++) {
+            const item = priority[i]!;
+            if (item.cat !== cat || pickedIds.has(item.outfit.id)) continue;
+            pickedIds.add(item.outfit.id);
+            picked.push({ outfit: item.outfit, ownedCount: item.ownedCount });
+            taken++;
+        }
     };
+    takeCat('special', 4);  // Escape Pod, Cloak(s), Vell-os Licenses
+    takeCat('weapon', 6);   // Top faction guns, turrets, missiles, fighter bays
+    takeCat('defense', 3);  // Top shields, armor, reactors, repair droids
+    takeCat('utility', 2);  // Mass Expansion, Mining Laser, Overdrive, Tractor/Drill
+    for (let i = 0; i < priority.length && picked.length < 15; i++) {
+        const item = priority[i]!;
+        if (pickedIds.has(item.outfit.id)) continue;
+        pickedIds.add(item.outfit.id);
+        picked.push({ outfit: item.outfit, ownedCount: item.ownedCount });
+    }
+    return { outfits: picked, freeMass: remFreeMass };
 }
 
 const nextMegaHubShipCostCache = new WeakMap<GameDataInterface, Map<string, number>>();

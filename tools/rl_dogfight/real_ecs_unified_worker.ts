@@ -955,6 +955,37 @@ const MIDGAME_WARSHIP_PRESETS: readonly MidgameWarshipPreset[] = [
     { shipId: 'nova:147', tier: 7, credits: 1_200_000, outfits: { 'nova:188': 1 } },                       // Pirate Carrier (Fighter Bays + Heavy Turrets)
 ];
 
+// High-intensity Close-Quarters Warship Skirmish presets (adds real-retail Vell-os Dart/Arrow/Javelin + cloaked warships!)
+const SKIRMISH_WARSHIP_PRESETS: readonly MidgameWarshipPreset[] = [
+    ...MIDGAME_WARSHIP_PRESETS.slice(9),
+    { shipId: 'nova:173', tier: 4, credits: 250_000, outfits: { 'nova:188': 1 } },                                            // Vell-os Dart
+    { shipId: 'nova:174', tier: 6, credits: 550_000, outfits: { 'nova:188': 1 } },                                            // Vell-os Arrow
+    { shipId: 'nova:175', tier: 7, credits: 1_200_000, outfits: { 'nova:188': 1, 'nova:224': 1, 'nova:336': 1, 'nova:226': 3 } }, // Vell-os Javelin
+];
+
+// Endgame Capital & Full-Arsenal Outfitting presets (1.5M-12.5M liquid credits -> 10M-50M Capitals, Vell-os Javelin, heavy faction loadouts!)
+const ENDGAME_CAPITAL_PRESETS: readonly MidgameWarshipPreset[] = [
+    // Tier 5-6 Warships saving / upgrading into 7M-15M Capitals & Vell-os Arrow/Javelin
+    { shipId: 'nova:133', tier: 3, credits: 2_200_000, outfits: { 'nova:188': 1 } },                          // Starbridge (2.2M liquid)
+    { shipId: 'nova:140', tier: 5, credits: 3_200_000, outfits: { 'nova:188': 1 } },                          // IDA Frigate (3.2M -> Vell-os Arrow / Destroyer / Rebel Dragon)
+    { shipId: 'nova:159', tier: 6, credits: 3_800_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },           // Polaris Dragon + Cloak (3.8M -> Scarab/Raven)
+    { shipId: 'nova:141', tier: 6, credits: 4_800_000, outfits: { 'nova:188': 1 } },                          // Fed Destroyer (4.8M -> outfitting or saving to 12M Carrier!)
+    { shipId: 'nova:154', tier: 5, credits: 5_500_000, outfits: { 'nova:188': 1 } },                          // Aurora Cruiser (5.5M -> Railguns/FPB or saving to 12M/14M!)
+    { shipId: 'nova:181', tier: 6, credits: 6_200_000, outfits: { 'nova:188': 1 } },                          // Rebel Destroyer (6.2M -> heavy outfits or saving!)
+    { shipId: 'nova:160', tier: 6, credits: 7_800_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },           // Polaris Cambrian (7.8M -> Scarab/Raven/Vell-os Javelin!)
+    { shipId: 'nova:180', tier: 7, credits: 8_500_000, outfits: { 'nova:188': 1 } },                          // Rebel Dragon (8.5M -> 10M-15M capital!)
+    { shipId: 'nova:162', tier: 7, credits: 9_800_000, outfits: { 'nova:188': 1, 'nova:268': 1 } },           // Polaris Scarab (9.8M -> Raven/Carrier/Thunderforge!)
+    // Direct 10M-15M Capital & Full-Arsenal Outfitting Band (200-518t free mass!)
+    { shipId: 'nova:141', tier: 6, credits: 11_200_000, outfits: { 'nova:188': 1 } },                         // Fed Destroyer w/ 11.2M -> buys 12M Fed Carrier immediately (+trade-in!)
+    { shipId: 'nova:154', tier: 5, credits: 12_800_000, outfits: { 'nova:188': 1 } },                         // Aurora Cruiser w/ 12.8M -> buys 12M Aurora Carrier or 14M Thunderforge!
+    { shipId: 'nova:164', tier: 8, credits: 4_500_000, outfits: { 'nova:188': 1, 'nova:269': 1 } },           // Polaris Raven (10M) + 4.5M for full Polaris weapon/organelle loadout!
+    { shipId: 'nova:143', tier: 7, credits: 5_000_000, outfits: { 'nova:188': 1 } },                          // Fed Carrier (12M, 463t free mass!) + 5M for full arsenal outfitting!
+    { shipId: 'nova:153', tier: 7, credits: 5_000_000, outfits: { 'nova:188': 1 } },                          // Aurora Carrier (12M, 518t free mass!) + 5M for Railguns/FPB/Bays!
+    { shipId: 'nova:380', tier: 8, credits: 5_500_000, outfits: { 'nova:188': 1 } },                          // Aurora Thunderforge (14M, 241t free mass!) + 5.5M arsenal!
+    { shipId: 'nova:147', tier: 7, credits: 6_000_000, outfits: { 'nova:188': 1 } },                          // Pirate Carrier (15M, 421t free mass!) + 6M arsenal!
+    { shipId: 'nova:174', tier: 6, credits: 8_200_000, outfits: { 'nova:188': 1, 'conquest:vellos_arrow_license': 1 } }, // Vell-os Arrow + 8.2M -> buys Javelin License (7.5M) + Javelin!
+];
+
 async function runPpoRollout(
     req: {
         weightsPath: string;
@@ -964,7 +995,7 @@ async function runPpoRollout(
         unifiedCount?: number;
         oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval';
         leaguePoolPaths?: string[];
-        startPhase?: 'early' | 'midgame';
+        startPhase?: 'early' | 'midgame' | 'skirmish' | 'endgame';
         turnStd?: number;
         bernTemp?: number;
         shopTemp?: number;
@@ -1024,7 +1055,7 @@ async function runPpoRollout(
     // Every group gets the EXACT same balanced mix of real-retail Tier 1-6 ships & credits
     // so the unified brain masters warship dogfighting, target selection, missiles, bays,
     // cloaking, Asteroid Miners, Escape Pods, and high-tier shopping on the persistent arena!
-    if (req.startPhase === 'midgame') {
+    if (req.startPhase === 'midgame' || req.startPhase === 'skirmish' || req.startPhase === 'endgame') {
         for (const world of sim.worlds.values()) {
             for (const [u, e] of [...world.entities]) {
                 if (e.components.has(ConquestBotComponent)) {
@@ -1032,15 +1063,36 @@ async function runPpoRollout(
                 }
             }
         }
-        const tiersLow = MIDGAME_WARSHIP_PRESETS.slice(0, 9);
-        const tiersMid = MIDGAME_WARSHIP_PRESETS.slice(9, 18);
-        const tiersHigh = MIDGAME_WARSHIP_PRESETS.slice(18);
-        const groupPresets: MidgameWarshipPreset[] = [
-            tiersLow[Math.floor(rng() * tiersLow.length)]!,
-            tiersMid[Math.floor(rng() * tiersMid.length)]!,
-            tiersMid[Math.floor(rng() * tiersMid.length)]!,
-            tiersHigh[Math.floor(rng() * tiersHigh.length)]!,
-        ];
+        let groupPresets: MidgameWarshipPreset[];
+        if (req.startPhase === 'endgame') {
+            // Balanced Endgame 1.5M-15M Capital Progression + Full-Arsenal Outfitting!
+            const savingBand = ENDGAME_CAPITAL_PRESETS.slice(0, 9);
+            const capBand = ENDGAME_CAPITAL_PRESETS.slice(9);
+            groupPresets = [
+                savingBand[Math.floor(rng() * savingBand.length)]!,
+                savingBand[Math.floor(rng() * savingBand.length)]!,
+                capBand[Math.floor(rng() * capBand.length)]!,
+                capBand[Math.floor(rng() * capBand.length)]!,
+            ];
+        } else if (req.startPhase === 'skirmish') {
+            // Pure Tier 3-7 real-retail warship arena (including Vell-os Dart/Arrow/Javelin + cloaked ships!)
+            groupPresets = [
+                SKIRMISH_WARSHIP_PRESETS[Math.floor(rng() * SKIRMISH_WARSHIP_PRESETS.length)]!,
+                SKIRMISH_WARSHIP_PRESETS[Math.floor(rng() * SKIRMISH_WARSHIP_PRESETS.length)]!,
+                SKIRMISH_WARSHIP_PRESETS[Math.floor(rng() * SKIRMISH_WARSHIP_PRESETS.length)]!,
+                SKIRMISH_WARSHIP_PRESETS[Math.floor(rng() * SKIRMISH_WARSHIP_PRESETS.length)]!,
+            ];
+        } else {
+            const tiersLow = MIDGAME_WARSHIP_PRESETS.slice(0, 9);
+            const tiersMid = MIDGAME_WARSHIP_PRESETS.slice(9, 18);
+            const tiersHigh = MIDGAME_WARSHIP_PRESETS.slice(18);
+            groupPresets = [
+                tiersLow[Math.floor(rng() * tiersLow.length)]!,
+                tiersMid[Math.floor(rng() * tiersMid.length)]!,
+                tiersMid[Math.floor(rng() * tiersMid.length)]!,
+                tiersHigh[Math.floor(rng() * tiersHigh.length)]!,
+            ];
+        }
         for (let k = 0; k < order.length; k++) {
             const rb = roster[order[k]!]!;
             const preset = groupPresets[Math.floor(k / 4) % groupPresets.length]!;
@@ -1053,7 +1105,7 @@ async function runPpoRollout(
             rb.spawnedInWorld = false;
             rb.docked = false;
             rb.entityUuid = undefined;
-            rb.respawnRemainingMs = (k % 8) * 150;
+            rb.respawnRemainingMs = req.startPhase === 'skirmish' ? 50 : (k % 8) * 150;
         }
     }
 
@@ -1667,17 +1719,14 @@ async function runPpoRollout(
                         flat.set(src.length === shopDim ? src : src.subarray(0, shopDim), c * shopDim);
                     }
                     // Exact per-decision immediate shop reward/depreciation (aligned with fwd_ret_shop[f_idx+1]):
-                    // Hull upgrades earn immediate step credit (+ extra graduation bonus for T4-T7 warships/capitals);
-                    // Escape Pod, Cloaking Devices, and Vell-os licenses earn strategic unlock credit;
-                    // generic non-permanent outfits pay a flat -0.08 floor + 35% resale depreciation so bots
-                    // stop spamming cheap junk outfits and save cleanly for 500k-2.5M warships & capitals!
+                    // - Hull upgrades earn strong step credit (+ Tier 7-8 capital bonus for 10M-50M Raven/Carriers/Thunderforge/Kestrel/Javelin!)
+                    // - Tier 0-2 starter hulls keep anti-junk depreciation so Shuttles rush cleanly into real ships
+                    // - Tier 3-8 warships & capitals earn FAIR POSITIVE credit for real weapons, turrets, bays, shields, armor, reactors, Mass Expansions, Cloaks & Vell-os licenses!
                     let shopImmRew = 0;
                     if (act === 0 || chosen[0]! > 0.5) {
-                        // Small patience credit when actively saving toward an unaffordable next real Sol hub hull
-                        // (f[3] = credits / estimateNextMegaHubShipNetCost), never when a hull upgrade is already affordable!
                         const saveProg = chosen[3] ?? 0;
                         if (saveProg > 0.20 && saveProg < 0.99) {
-                            shopImmRew = 0.04;
+                            shopImmRew = 0.05;
                         }
                     } else if (act > 0 && chosen[1]! > 0.5) {
                         const curTierEst = (chosen[12] ?? 0) * 7;
@@ -1687,23 +1736,46 @@ async function runPpoRollout(
                             + Math.max(0, chosen[5] ?? 0)
                             + Math.max(0, chosen[11] ?? 0)
                             + Math.max(0, chosen[6] ?? 0) * 0.5;
-                        // Strictly guard against downgrade/lateral ping-pong: reward only tier jumps or paid stat step-ups!
                         if (tierJump > 0.25) {
-                            const capitalBoost = newTierEst >= 5 ? 0.65 : newTierEst >= 4 ? 0.45 : 0;
+                            const capitalBoost = newTierEst >= 7 ? 1.45 : newTierEst >= 5 ? 0.85 : newTierEst >= 4 ? 0.45 : 0;
                             shopImmRew = 0.85 + 0.65 * tierJump + 0.55 * statGain + capitalBoost;
-                        } else if (tierJump >= -0.25 && (chosen[2] ?? 0) > 0.02 && statGain > 0.25) {
-                            shopImmRew = 0.35 + 0.45 * statGain;
+                        } else if (tierJump >= -0.25 && (chosen[2] ?? 0) > 0.02 && (statGain > 0.20 || newTierEst >= 6.5)) {
+                            const capStep = newTierEst >= 6.5 ? 0.70 : 0;
+                            shopImmRew = 0.35 + 0.45 * statGain + capStep;
                         }
                     } else if (act > 0 && chosen[0]! < 0.5) {
-                        if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[18] ?? 0) > 0.5 && (chosen[12] ?? 0) >= 0.12) {
+                        const curTierEst = (chosen[12] ?? 0) * 7;
+                        if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[18] ?? 0) > 0.5 && curTierEst >= 0.85) {
                             shopImmRew = 0.35; // Escape Pod
                         } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) > 0.5) {
-                            shopImmRew = 0.35; // Cloaking Device / Cloak Organ
+                            shopImmRew = 0.55; // Cloaking Device / Cloak Organ
                         } else if (shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[19] ?? 0) < -0.5) {
-                            shopImmRew = 0.60; // Vell-os Attunement License
+                            shopImmRew = 0.85; // Vell-os Attunement License
+                        } else if (curTierEst < 2.5) {
+                            // Tier 0-2 starter hulls: discourage junk-outfit spam, neutral on mining gear
+                            const isMiningGear = (chosen[9] ?? 0) > 0.5 || (chosen[10] ?? 0) > 0.5;
+                            shopImmRew = isMiningGear ? 0.0 : (-0.08 - 0.30 * clamp(chosen[2] ?? 0, 0, 1));
                         } else {
-                            // Flat floor + real resale depreciation prevents cheap junk-outfit spam
-                            shopImmRew = -0.10 - 0.35 * clamp(chosen[2] ?? 0, 0, 1);
+                            // Tier 3-8 warships & capitals: reward real weapons, fighter bays, defenses, reactors, speed & Mass Expansion!
+                            const outGain = clamp(
+                                Math.max(0, chosen[4] ?? 0)
+                                + Math.max(0, chosen[5] ?? 0)
+                                + Math.max(0, chosen[6] ?? 0) * 0.6
+                                + Math.max(0, chosen[7] ?? 0) * 0.4
+                                + Math.max(0, chosen[8] ?? 0) * 0.6
+                                + ((shopDim >= UNIFIED_V12_SHOP_FEAT_DIM && (chosen[20] ?? 0) > 0.5) ? 0.30 : 0)
+                                + ((chosen[16] ?? 0) > 0.5 ? 0.18 : 0),
+                                0,
+                                2.0,
+                            );
+                            const dupFrac = clamp(chosen[13] ?? 0, 0, 1);
+                            if (curTierEst >= 5.5) {
+                                // Endgame Tier 6-8 ships (200-518t free mass): strongly reward decking out full arsenals!
+                                shopImmRew = 0.22 + 0.52 * outGain - 0.14 * dupFrac;
+                            } else {
+                                // Mid-tier Tier 3-5 warships: reward strong weapon/defense upgrades while preserving capital savings
+                                shopImmRew = 0.06 + 0.34 * outGain - 0.16 * clamp(chosen[2] ?? 0, 0, 1) - 0.10 * dupFrac;
+                            }
                         }
                     }
                     tr.shop.push({
@@ -1723,18 +1795,54 @@ async function runPpoRollout(
             },
         });
 
-    await sim.stepSeconds(durationSec);
+    if (req.startPhase === 'skirmish') {
+        // Spawn all 16 warships first, then gather into open-space Sol battle ring (-1800, +1800)
+        // far from all inhabited hub safe-orbits and central solar corona for 10x live-fire combat density!
+        await sim.stepSeconds(1.0);
+        if (megaWorld) {
+            const cx = -1_800;
+            const cy = 1_800;
+            let idx = 0;
+            for (const [, ent] of megaWorld.entities) {
+                if (!ent.components.has(ConquestBotComponent)) continue;
+                const mov = ent.components.get(MovementStateComponent);
+                if (mov) {
+                    const ang = (idx / 16) * Math.PI * 2 + (rng() - 0.5) * 0.25;
+                    const rad = 520 + rng() * 380;
+                    mov.position.x = cx + Math.cos(ang) * rad;
+                    mov.position.y = cy + Math.sin(ang) * rad;
+                    mov.velocity.x = 0;
+                    mov.velocity.y = 0;
+                    mov.rotation.angle = Math.atan2(cx - mov.position.x, -(cy - mov.position.y));
+                }
+                const prot = ent.components.get(ArenaProtectionComponent);
+                if (prot) {
+                    prot.spawnProtected = false;
+                    prot.safeOrbit = false;
+                }
+                idx++;
+            }
+        }
+        await sim.stepSeconds(durationSec);
+    } else {
+        await sim.stepSeconds(durationSec);
+    }
 
     // Also flush corona/perimeter check & final worth delta on last flight step (using real retail hull/outfit prices!)
     const finalShips: Record<string, number> = {};
     let podCount = 0;
     let cloakCount = 0;
+    let wpnOutfitCount = 0;
+    let capitalCount = 0;
     for (const botId of unifiedSet) {
         const tr = trajs.get(botId)!;
         const rb = sim.matchController.getRosterBot(botId);
         if (rb) {
             const sId = rb.shipId ?? `tier:${rb.tier}`;
             finalShips[sId] = (finalShips[sId] ?? 0) + 1;
+            const shipObj = rb.shipId ? sim.gameData.data.Ship.getCached?.(rb.shipId) : undefined;
+            const shipCost = shipObj?.cost ?? 0;
+            if (shipCost >= 7_000_000 || rb.shipId === 'nova:175') capitalCount++;
             let outfitVal = 0;
             if (rb.ownedOutfits) {
                 for (const [oid, cnt] of Object.entries(rb.ownedOutfits)) {
@@ -1742,12 +1850,20 @@ async function runPpoRollout(
                     if (oid === 'nova:188') podCount += cnt;
                     const od = sim.gameData.data.Outfit.getCached?.(oid);
                     if (od?.cloak) cloakCount += cnt;
+                    // Count non-pod, non-ammo real weapon/upgrade outfits!
+                    if (oid !== 'nova:188' && od && (
+                        (od.weapons && Object.keys(od.weapons).length > 0)
+                        || (od.physics.shield ?? 0) > 0 || (od.physics.armor ?? 0) > 0
+                        || (od.physics.energyRecharge ?? 0) > 0 || (od.physics.freeMass ?? 0) < 0
+                        || (od.physics.speed ?? 0) > 0 || od.repairSystem || oid.startsWith('conquest:')
+                    )) {
+                        wpnOutfitCount += cnt;
+                    }
                     const op = od?.price;
                     outfitVal += cnt * (op && op > 0 ? op : 28_000);
                 }
             }
             if (tr.flight.length > 0 && !tr.pendingNewEp) {
-                const shipCost = rb.shipId ? (sim.gameData.data.Ship.getCached?.(rb.shipId)?.cost ?? 0) : 0;
                 const hullVal = shipCost > 0 ? shipCost : hullCumulativeCost(rb.tier);
                 const worthNow = rb.gatheredCredits + hullVal + outfitVal;
                 const wlNow = worthLog(worthNow);
@@ -1791,6 +1907,8 @@ async function runPpoRollout(
         finalShips,
         podCount,
         cloakCount,
+        wpnOutfitCount,
+        capitalCount,
         unifiedStats,
         champStats,
         steStats,
@@ -1834,7 +1952,7 @@ async function main(): Promise<void> {
                         unifiedCount?: number;
                         oppMode?: 'champion_mix' | 'champion_only' | 'selfplay' | 'four_way' | 'curriculum' | 'league' | 'vs_v3' | 'dual_league' | 'v3_v6_gauntlet' | 'triple_league' | 'v7_gauntlet' | 'quad_league' | 'v8_gauntlet' | 'pure_rl_league' | 'pure_rl_eval';
                         leaguePoolPaths?: string[];
-                        startPhase?: 'early' | 'midgame';
+                        startPhase?: 'early' | 'midgame' | 'skirmish';
                         turnStd?: number;
                         bernTemp?: number;
                         shopTemp?: number;

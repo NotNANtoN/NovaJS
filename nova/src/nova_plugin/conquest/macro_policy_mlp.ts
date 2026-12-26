@@ -579,7 +579,12 @@ export function estimateOutfitDpsDelta(
     for (const [wId, wCount] of Object.entries(outfit.weapons)) {
         if (wCount <= 0) continue;
         const w = gameData.data.Weapon.getCached?.(wId);
-        if (!w || w.type === 'BayWeaponData') continue;
+        if (!w) continue;
+        if (w.type === 'BayWeaponData') {
+            // Fighter bays add sustained escort DPS (e.g. Viper/Firebird/Phoenix/Manta bays)
+            dps += 65 * wCount;
+            continue;
+        }
         const dmg = (w.damage?.shield ?? 0) + (w.damage?.armor ?? 0);
         const reloadSec = Math.max(0.08, (w.reload || 500) / 1_000);
         dps += (dmg / reloadSec) * wCount;
@@ -638,9 +643,16 @@ export function fillOutfitPurchaseFeatures(
     const deltaDps = estimateOutfitDpsDelta(outfit, gameData);
     const deltaSpeed = (phys.speed ?? 0) + (phys.acceleration ?? 0) * 0.35;
     const deltaTurn = phys.turnRate ?? 0;
-    const deltaRegen = (phys.shieldRecharge ?? 0) + (phys.armorRecharge ?? 0);
+    const deltaRegen = (phys.shieldRecharge ?? 0)
+        + (phys.armorRecharge ?? 0)
+        + (phys.energyRecharge ?? 0) * 0.25
+        + (outfit.repairSystem ? 8 : 0);
     const isTractor = Boolean(outfit.cargoScoop || outfit.id === 'conquest:mining_tractor');
-    const isMining = Boolean(outfit.id === 'conquest:seismic_drill' || outfit.cargoScoop);
+    const isMining = Boolean(
+        outfit.id === 'conquest:seismic_drill'
+        || outfit.id === 'nova:270'
+        || outfit.cargoScoop,
+    );
     const deltaCargo = phys.freeCargo ?? 0;
     const maxAllowed = Math.max(1, outfit.max || 1);
 
@@ -661,7 +673,14 @@ export function fillOutfitPurchaseFeatures(
     out[14] = clamp(ctx.matchTimeRemainingNorm ?? 0.5, 0, 1);
     out[15] = clamp(ctx.creditsPerMinNorm ?? 0.3, 0, 1);
     if (out.length >= SHOPPER_FEAT_DIM) {
-        const isUtility = Boolean(outfit.id.includes('scanner') || outfit.id.includes('radar'));
+        const addsFreeMass = (phys.freeMass ?? 0) < 0;
+        const isReactorOrRepair = (phys.energyRecharge ?? 0) > 0 || Boolean(outfit.repairSystem);
+        const isUtility = Boolean(
+            outfit.id.includes('scanner')
+            || outfit.id.includes('radar')
+            || addsFreeMass
+            || isReactorOrRepair,
+        );
         out[16] = isUtility ? 1 : 0;
         out[17] = clamp((ctx.credits - price) / Math.max(10_000, ctx.credits), 0, 1);
     }

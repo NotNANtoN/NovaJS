@@ -1825,7 +1825,7 @@ export function stepConquestTacticalAI(params: ConquestTacticalAIParams): void {
                     cargoCap,
                     planet,
                     isMega,
-                    maxPurchases: rosterBot ? 4 : 1,
+                    maxPurchases: rosterBot ? 8 : 1,
                     weights: unifiedShopWeights,
                     telemetry,
                 })
