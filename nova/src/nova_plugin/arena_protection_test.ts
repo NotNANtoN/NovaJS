@@ -1510,4 +1510,294 @@ describe('PR #40 balance, spawn protection, port defense, and diegetic Kuiper ri
         expect(npc.components.get(WeaponsStateComponent)?.get('nova:128')?.firing).toBeFalse();
         expect(npc.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBe('nova:128');
     });
+
+    it('preserves hostility across disconnect/reconnect with a new entity UUID and across hyperspace jumps, and clears on docking at another planet', async () => {
+        const gameData = new MockGameData();
+        gameData.data.Ship.map.set('nova:144', { ...getDefaultShipData(), id: 'nova:144', fuelCapacity: 200, cost: 1000 });
+        gameData.data.Planet.map.set('nova:128', {
+            ...getDefaultPlanetData(), id: 'nova:128', name: 'Earth', canLand: true, inhabited: true, position: [1_450, 0],
+        });
+        gameData.data.Planet.map.set('nova:158', {
+            ...getDefaultPlanetData(), id: 'nova:158', name: 'Mars', canLand: true, inhabited: true, position: [2_450, 0],
+        });
+        gameData.data.System.map.set('nova:130', {
+            ...getDefaultSystemData(), id: 'nova:130', name: 'Sol', planets: ['nova:128', 'nova:158'],
+        });
+        const storedState = createInitialPlayerState();
+        storedState.gameMode = 'ffa_mega';
+        storedState.currentSystem = 'nova:130';
+        storedState.shipId = 'nova:144';
+        const store = { get: async () => structuredClone(storedState) } as unknown as PlayerStorePort;
+        const ledger = new CombatLedger(store, gameData);
+        const authority = await ledger.get('tok-reconnect', 'ffa_mega');
+        authority.system = 'nova:130';
+
+        // World 1: Sol with Earth and Mars
+        const solWorld = new World('nova:130');
+        solWorld.addPlugin(DeltaPlugin);
+        solWorld.resources.set(PlatformResource, 'node');
+        solWorld.resources.set(RealmModeResource, 'ffa_mega');
+        const solTime = { time: 10_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        solWorld.resources.set(TimeResource, solTime);
+        await solWorld.addPlugin(ArenaProtectionPlugin);
+        await solWorld.addPlugin(DeathPlugin);
+
+        const earth = new Entity('earth');
+        earth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        earth.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        const victim = makeShipEntity({ shipId: 'nova:144', x: 1_510, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        const session1 = makeShipEntity({ shipId: 'nova:144', x: 1_500, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        session1.components.set(CombatAuthorityComponent, authority);
+        solWorld.entities.set('earth', earth);
+        solWorld.entities.set('victim', victim);
+        solWorld.entities.set('uuid-1', session1);
+        solWorld.step();
+
+        // Trigger 1s EMP warning, then 15s red hostility at Earth
+        solWorld.emit(DamagedEvent, { damage: { shield: 10, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 }, damager: 'uuid-1' }, ['victim']);
+        solWorld.step();
+        solTime.time = 11_500;
+        solWorld.emit(DamagedEvent, { damage: { shield: 10, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 }, damager: 'uuid-1' }, ['victim']);
+        solWorld.step();
+        expect(authority.portHostileRemainingMs('nova:128')).toBeGreaterThan(0);
+
+        // 1. Disconnect uuid-1 and reconnect with brand-new entity UUID uuid-2 sharing the SAME CombatAuthority
+        solWorld.entities.delete('uuid-1');
+        solTime.time = 12_000;
+        solWorld.step();
+
+        const session2 = makeShipEntity({ shipId: 'nova:144', x: 1_500, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        session2.components.set(CombatAuthorityComponent, authority);
+        solWorld.entities.set('uuid-2', session2);
+        solTime.time = 12_600;
+        solWorld.step();
+
+        // Reconnected entity MUST stay hostile, take sentry fire inside 220u, and still be denied Earth docking!
+        expect(authority.portHostileRemainingMs('nova:128')).toBeGreaterThan(0);
+        expect(session2.components.get(ArenaProtectionComponent)?.portAggroPlanetIds).toEqual(['nova:128']);
+        expect(session2.components.get(ShieldComponent)!.current).toBeLessThan(200);
+        let deniedMsg = '';
+        try {
+            await ledger.transact('tok-reconnect', {
+                action: 'open',
+                planet: 'nova:128',
+                revision: authority.balance.revision,
+                state: authority.state,
+            });
+        } catch (err) {
+            deniedMsg = err instanceof Error ? err.message : String(err);
+        }
+        expect(deniedMsg).toContain('denies landing — security hostile');
+
+        // 2. Jumping to another system World (different port nova:200) must NOT clear Earth hostility in CombatAuthority!
+        const otherWorld = new World('nova:131');
+        otherWorld.addPlugin(DeltaPlugin);
+        otherWorld.resources.set(PlatformResource, 'node');
+        otherWorld.resources.set(RealmModeResource, 'conquest');
+        otherWorld.resources.set(TimeResource, { time: 5_000, delta_s: 0.016, delta_ms: 16, frame: 1 });
+        await otherWorld.addPlugin(ArenaProtectionPlugin);
+        const otherPort = new Entity('other-port');
+        otherPort.components.set(PlanetComponent, { id: 'nova:200', name: 'Aurora', canLand: true, inhabited: true });
+        otherPort.components.set(MovementStateComponent, {
+            position: new Position(0, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        const jumpedShip = makeShipEntity({ shipId: 'nova:144', x: 500, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        jumpedShip.components.set(CombatAuthorityComponent, authority);
+        otherWorld.entities.set('other-port', otherPort);
+        otherWorld.entities.set('uuid-jump', jumpedShip);
+        otherWorld.step();
+        expect(authority.portHostileRemainingMs('nova:128')).toBeGreaterThan(0);
+
+        // 3. Docking at peaceful Mars clears Earth hostility via clearPortHostilityExcept & epoch bump
+        const marsOpen = await ledger.transact('tok-reconnect', {
+            action: 'open',
+            planet: 'nova:158',
+            revision: authority.balance.revision,
+            state: authority.state,
+        });
+        expect(marsOpen.landed).toBe('nova:158');
+        expect(authority.portHostileRemainingMs('nova:128')).toBe(0);
+        await ledger.transact('tok-reconnect', {
+            action: 'close',
+            planet: 'nova:158',
+            revision: authority.balance.revision,
+            state: authority.state,
+        });
+        // Returning to Sol on next tick prunes Earth from Sol's ArenaProtectionState cleanly
+        solTime.time = 13_500;
+        solWorld.step();
+        expect(session2.components.get(ArenaProtectionComponent)?.portAggroPlanetIds).toBeUndefined();
+    });
+
+    it('exempts Team Conquest AI bots & bay fighters defending their own homeworld while punishing enemy bots, and keeps Point Defense firing when EMP lands', async () => {
+        const world = new World('nova:130');
+        world.addPlugin(DeltaPlugin);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'conquest');
+        const timeRes = { time: 10_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(TimeResource, timeRes);
+        await world.addPlugin(ArenaProtectionPlugin);
+        await world.addPlugin(DeathPlugin);
+
+        const blasterData = { ...getDefaultProjectileWeaponData(), id: 'nova:128', reload: 50 };
+        const pdData = { ...getDefaultProjectileWeaponData(), id: 'nova:200', reload: 50, guidance: 'pointDefense' as const };
+        let pdShots = 0;
+        let blasterShots = 0;
+        const makeEntry = (data: typeof blasterData | typeof pdData): WeaponEntry => ({
+            data,
+            syncAsFireEvent: true,
+            getEntityMap: () => world.entities,
+            fireFromEntityDetailed: () => {
+                if (data.id === 'nova:200') pdShots++;
+                else blasterShots++;
+                return {
+                    entity: new Entity(),
+                    position: new Position(1_500, 0),
+                    rotation: new Angle(0),
+                    sourceVelocity: new Vector(0, 0),
+                    inaccuracy: 0,
+                };
+            },
+        } as unknown as WeaponEntry);
+        const entries = new Gettable<WeaponEntry>(async id =>
+            id === 'nova:200' ? makeEntry(pdData) : makeEntry(blasterData));
+        await entries.get('nova:128');
+        await entries.get('nova:200');
+        world.resources.set(WeaponEntries, entries);
+        world.addSystem(WeaponsSystem);
+
+        const fedEarth = new Entity('earth');
+        fedEarth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        fedEarth.components.set(PlanetDataComponent, { government: 128 } as never);
+        fedEarth.components.set(MovementStateComponent, {
+            position: new Position(1_450, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        world.entities.set('earth', fedEarth);
+
+        const makeConquestBot = (id: string, factionGovt: number, weapons: Array<[string, { count: number; firing: boolean }]>) => {
+            const bot = new Entity(id);
+            bot.components.set(ShipComponent, { id: 'nova:144' });
+            bot.components.set(ConquestBotComponent, {
+                botId: id, callsign: id, archetype: 'interceptor', personality: 'upgrader',
+                mode: 'attack', factionGovt, homeSystem: 'nova:130', tier: 2,
+                gatheredCredits: 0, lastModeSwitchAt: 0, upgradePending: false,
+            });
+            bot.components.set(MultiplayerData, { owner: 'server' });
+            bot.components.set(MovementStateComponent, {
+                position: new Position(1_510, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+                accelerating: 0, turning: 0, turnBack: false,
+            });
+            bot.components.set(ShieldComponent, new Stat({ current: 200, max: 200, min: 0, recharge: 0 }));
+            bot.components.set(ArmorComponent, new Stat({ current: 200, max: 200, min: 0, recharge: 0 }));
+            bot.components.set(IonizationComponent, new Stat({ current: 0, max: 100, min: 0, recharge: 0 }));
+            bot.components.set(WeaponsStateComponent, new Map(weapons));
+            bot.components.set(WeaponsComponent, new DefaultMap(getDefaultWeaponLocalState));
+            return bot;
+        };
+
+        // Allied Federation bot + its bay fighter (NO PlayerStateComponent!)
+        const fedBot = makeConquestBot('fed-bot', 128, [['nova:128', { count: 1, firing: true }]]);
+        const fedBayFighter = new Entity('fed-fighter');
+        fedBayFighter.components.set(ShipComponent, { id: 'nova:144' });
+        fedBayFighter.components.set(SourceComponent, 'fed-bot');
+        fedBayFighter.components.set(MultiplayerData, { owner: 'server' });
+        fedBayFighter.components.set(MovementStateComponent, {
+            position: new Position(1_520, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        fedBayFighter.components.set(WeaponsStateComponent, new Map([['nova:128', { count: 1, firing: true }]]));
+        fedBayFighter.components.set(WeaponsComponent, new DefaultMap(getDefaultWeaponLocalState));
+
+        // Enemy Auroran bot with blaster listed BEFORE pointDefense!
+        const aurBot = makeConquestBot('aur-bot', 129, [
+            ['nova:128', { count: 1, firing: true }],
+            ['nova:200', { count: 1, firing: false }],
+        ]);
+
+        world.entities.set('fed-bot', fedBot);
+        world.entities.set('fed-fighter', fedBayFighter);
+        world.entities.set('aur-bot', aurBot);
+
+        // Prime ArenaProtectionTickSystem ports cache first, then step firing
+        world.step();
+        const protState = world.resources.get(ArenaProtectionStateResource)!;
+
+        // Allied Federation bot & bay fighter defending Earth MUST NOT be EMP-jammed or warned!
+        expect(blasterShots).toBeGreaterThanOrEqual(2);
+        expect(isShipWeaponsJammed(protState, fedBot, 'fed-bot', timeRes.time)).toBeFalse();
+        expect(isShipWeaponsJammed(protState, fedBayFighter, 'fed-fighter', timeRes.time)).toBeFalse();
+        expect(fedBot.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBeUndefined();
+
+        // Enemy Auroran bot IS EMP-jammed on its blaster, yet its Point Defense weapon STILL fires on that exact same tick!
+        expect(isShipWeaponsJammed(protState, aurBot, 'aur-bot', timeRes.time)).toBeTrue();
+        expect(aurBot.components.get(ArenaProtectionComponent)?.portWarnPlanetId).toBe('nova:128');
+        expect(pdShots).toBe(1);
+    });
+
+    it('prevents a single slow projectile fired inside 220u from double-escalating >= 1s later and wraps perimeter checks across BOUNDARY', async () => {
+        const world = new World('nova:130');
+        world.addPlugin(DeltaPlugin);
+        world.resources.set(PlatformResource, 'node');
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        const timeRes = { time: 10_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(TimeResource, timeRes);
+        await world.addPlugin(ArenaProtectionPlugin);
+        await world.addPlugin(DeathPlugin);
+
+        // Place port right next to the +10,000 toroidal wrap seam; offender & victim across -10,000 seam (90u wrapped distance!)
+        const borderPort = new Entity('border-port');
+        borderPort.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        borderPort.components.set(MovementStateComponent, {
+            position: new Position(9_950, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        const shooter = makeShipEntity({ shipId: 'nova:144', x: -9_960, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        const victim = makeShipEntity({ shipId: 'nova:144', x: -9_955, y: 0, gameMode: 'ffa_mega', kills: 1 });
+        world.entities.set('border-port', borderPort);
+        world.entities.set('shooter', shooter);
+        world.entities.set('victim', victim);
+        world.step();
+
+        const protState = world.resources.get(ArenaProtectionStateResource)!;
+        // 1. Verify toroidal wrap: -9_960 is 90u from +9_950 across ±10,000 BOUNDARY!
+        expect(shooter.components.get(ArenaProtectionComponent)?.safeOrbit).toBeTrue();
+
+        // Simulate 1st shot fired at t=10_000 (creates warning with warnedAt = 10_000)
+        const discharge = evaluatePortDefenseOnWeaponDischarge(
+            protState, 'shooter', -9_960, 0, 10_000, protState.inhabitedPorts,
+        );
+        expect(discharge.kind).toBe('warning_emp');
+
+        // That SAME single slow missile (CreateTime = 10_000) impacts victim at t = 11_500 (> 1s later) -> MUST NOT double-escalate!
+        const slowMissile1 = new Entity('missile-1');
+        slowMissile1.components.set(SourceComponent, 'shooter');
+        slowMissile1.components.set(CreateTime, 10_000);
+        world.entities.set('missile-1', slowMissile1);
+        timeRes.time = 11_500;
+        world.emit(DamagedEvent, {
+            damage: { shield: 20, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            damager: 'missile-1',
+        }, ['victim']);
+        world.step();
+        expect(protState.portAggroByKey.size).toBe(0);
+
+        // A genuinely NEW second projectile fired AFTER the 1s EMP (CreateTime = 11_200 > 10_000) DOES escalate & fire across wrap seam!
+        const slowMissile2 = new Entity('missile-2');
+        slowMissile2.components.set(SourceComponent, 'shooter');
+        slowMissile2.components.set(CreateTime, 11_200);
+        world.entities.set('missile-2', slowMissile2);
+        timeRes.time = 11_800;
+        world.emit(DamagedEvent, {
+            damage: { shield: 20, armor: 0, ionization: 0, ionizationColor: 0, passThroughShield: 0, knockback: 0 },
+            damager: 'missile-2',
+        }, ['victim']);
+        world.step();
+        expect(protState.portAggroByKey.size).toBe(1);
+        expect(shooter.components.get(ShieldComponent)!.current).toBeLessThan(200);
+    });
 });

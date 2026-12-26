@@ -15,6 +15,11 @@ import {
     isCombatAmmoId,
     resetAmmoToHullDefaults,
 } from '../nova_plugin/combat_resources';
+import {
+    ArenaProtectionComponent,
+    ArenaProtectionStateResource,
+    clearEntityPortHostility,
+} from '../nova_plugin/arena_protection_component';
 import { BoardingNoticeComponent } from '../nova_plugin/boarding_plugin';
 import {
     CONQUEST_STARTING_SHIP_ID,
@@ -206,17 +211,17 @@ export function arenaAdminForWorld(
 
             const ledger = combatLedger(store, gameData);
             const realmRooms = roomsForArenaRealm(root, realm);
-            const liveByToken = new Map<string, { entity: Entity; owner: string; systemId?: string }>();
+            const liveByToken = new Map<string, { entityUuid: string; entity: Entity; owner: string; systemId?: string; room: World }>();
             for (const room of realmRooms) {
                 const roomSystemId = room.resources.get(SystemIdResource);
-                for (const entity of room.entities.values()) {
+                for (const [entityUuid, entity] of room.entities) {
                     const owner = entity.components.get(MultiplayerData)?.owner;
                     if (!owner || owner === 'server' || !entity.components.has(PlayerStateComponent)) {
                         continue;
                     }
                     const token = store.getTokenForPeer(owner);
                     if (token) {
-                        liveByToken.set(token, { entity, owner, systemId: roomSystemId });
+                        liveByToken.set(token, { entityUuid, entity, owner, systemId: roomSystemId, room });
                     }
                 }
             }
@@ -315,6 +320,7 @@ export function arenaAdminForWorld(
                     authority.roundResetRevision = nextBalance.revision;
                     authority.lastRemoteRevision = undefined;
                     authority.clearLandingState();
+                    authority.clearPortHostility();
                     authority.clearPendingHealthProjection();
                     authority.receipts.clear();
                     if (storeRevision !== undefined) {
@@ -330,7 +336,13 @@ export function arenaAdminForWorld(
                 }
 
                 if (live) {
-                    const { entity, owner } = live;
+                    const { entityUuid, entity, owner, room } = live;
+                    const protState = room.resources.get(ArenaProtectionStateResource);
+                    clearEntityPortHostility(protState, entityUuid);
+                    if (entity.uuid !== entityUuid) {
+                        clearEntityPortHostility(protState, entity.uuid);
+                    }
+                    entity.components.delete(ArenaProtectionComponent);
                     entity.components.delete(LandingStateComponent);
                     entity.components.delete(HarvestRequestComponent);
                     entity.components.delete(HarvestBeamStateComponent);
@@ -372,6 +384,15 @@ export function arenaAdminForWorld(
                     ledger.reconciliation.requestPlayerStateEcho(owner);
                 }
                 pilotsReset++;
+            }
+
+            for (const room of realmRooms) {
+                const protState = room.resources.get(ArenaProtectionStateResource);
+                if (protState) {
+                    protState.portAggroByKey.clear();
+                    protState.portWarningsByKey.clear();
+                    protState.weaponsJammedUntilByUuid.clear();
+                }
             }
 
             return {

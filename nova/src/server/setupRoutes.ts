@@ -669,6 +669,7 @@ class GameDataServer {
                         synced.credits = player.credits;
                         liveAuthority.state = synced;
                         liveAuthority.clearLandingState();
+                        liveAuthority.clearPortHostility();
                         liveAuthority.receipts.clear();
                         syncFlightRecordRevision(liveAuthority, player.revision);
                     }

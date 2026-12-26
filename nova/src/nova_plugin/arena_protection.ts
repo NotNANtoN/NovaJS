@@ -1,4 +1,5 @@
 import { Emit, EmitNow, Entities, UUID } from 'nova_ecs/arg_types';
+import { wrappedDistSq } from 'nova_ecs/datatypes/position';
 import { EntityMap } from 'nova_ecs/entity_map';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
@@ -25,6 +26,7 @@ import {
     createArenaProtectionState,
     findInhabitedPortWithinRadius,
     firePortDefenseBatteryShot,
+    hydrateAuthorityPortHostility,
     InhabitedPortRef,
     isArenaShipProtected,
     syncPortHostilityToAuthority,
@@ -182,9 +184,30 @@ const ArenaProtectionTickSystem = new System({
             }
         }
 
+        const nowWallMs = Date.now();
+        const worldPortIds = ports.map(p => p.id);
+
+        // Reconcile token-scoped CombatAuthority hostility onto live entities BEFORE the
+        // firing pass so reconnected pilots (new entity UUID) or returning jumpers immediately
+        // resume sentry engagement and docking denial, while dock/round resets prune stale entries.
+        for (let i = 0; i < ships.length; i++) {
+            const [uuid, , , , , authority, destructionStarted, playerDeath] = ships[i]!;
+            if (!arenaShipFlags[i] || !authority || authority.retired) {
+                continue;
+            }
+            if (destructionStarted || playerDeath) {
+                continue;
+            }
+            if (authority.landed) {
+                clearPortAggroOnDock(state, uuid, authority.landed);
+            }
+            hydrateAuthorityPortHostility(state, uuid, authority, ports, now, nowWallMs);
+        }
+
         // Advance active non-stacking 15s port defense hostility.
         // Sentries ONLY fire while offender is inside the exact 220u orbital perimeter;
         // leaving 220u halts shots immediately while keeping 15s red hostility & docking denial active.
+        const defenseRangeSq = ARENA_PORT_DEFENSE_RANGE * ARENA_PORT_DEFENSE_RANGE;
         for (const [k, entry] of state.portAggroByKey) {
             if (entry.expiresAt <= now) {
                 state.portAggroByKey.delete(k);
@@ -211,8 +234,8 @@ const ArenaProtectionTickSystem = new System({
                 clearEntityPortHostility(state, entry.offenderUuid);
                 continue;
             }
-            const dist = Math.hypot(mov.position.x - entry.planetX, mov.position.y - entry.planetY);
-            if (dist <= ARENA_PORT_DEFENSE_RANGE) {
+            const distSq = wrappedDistSq(mov.position.x, mov.position.y, entry.planetX, entry.planetY);
+            if (distSq <= defenseRangeSq) {
                 firePortDefenseBatteryShot(state, entry, offender, now, {
                     onZeroArmor: ({ offenderUuid, planetId }) => {
                         offender.components.set(LastAttackerComponent, `port:${planetId}`);
@@ -232,7 +255,6 @@ const ArenaProtectionTickSystem = new System({
         }
 
         // Track active ship protection & safe-orbit status (dirty-checked; NO auto-45s grace on undock/jump!)
-        const nowWallMs = Date.now();
         const activeUuids = new Set<string>();
         for (let i = 0; i < ships.length; i++) {
             const [uuid, ship, mov, playerState, , authority] = ships[i]!;
@@ -242,12 +264,8 @@ const ArenaProtectionTickSystem = new System({
             }
             activeUuids.add(uuid);
 
-            // Clear aggro from OTHER planets strictly when server-authoritative docking confirms landed
-            if (authority && !authority.retired && authority.landed) {
-                clearPortAggroOnDock(state, uuid, authority.landed);
-            }
             if (authority && !authority.retired) {
-                syncPortHostilityToAuthority(state, uuid, authority, now, nowWallMs);
+                syncPortHostilityToAuthority(state, uuid, authority, now, nowWallMs, worldPortIds);
             }
 
             // Newbie / spawn damage immunity applies strictly to human players, never AI bots or escorts.
@@ -295,6 +313,11 @@ const ArenaProtectionTickSystem = new System({
         for (const uuid of state.portBeamSeqByUuid.keys()) {
             if (!activeUuids.has(uuid)) {
                 state.portBeamSeqByUuid.delete(uuid);
+            }
+        }
+        for (const uuid of state.seenAuthorityResetEpochByUuid.keys()) {
+            if (!activeUuids.has(uuid)) {
+                state.seenAuthorityResetEpochByUuid.delete(uuid);
             }
         }
     },

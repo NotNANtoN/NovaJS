@@ -92,6 +92,7 @@ import { isVellosHullId } from './fuel_regen_plugin';
 import { canPay, withCost, CombatAuthority, CombatAuthorityComponent } from './combat_resources';
 import { PlayerState, PlayerStateComponent } from './player_state';
 import { SystemIdResource } from './system_id_resource';
+import { RealmGameMode, RealmModeResource } from './realm';
 import { TargetComponent } from './target_component';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { Position } from 'nova_ecs/datatypes/position';
@@ -643,6 +644,7 @@ function handleArenaPortWeaponDischarge(params: {
     entities: EntityMap | undefined;
     time: Time;
     emit: (event: any, data: any, entities?: string[]) => void;
+    realmMode?: RealmGameMode;
     targetUuid?: string;
 }): boolean {
     const {
@@ -652,6 +654,7 @@ function handleArenaPortWeaponDischarge(params: {
         entities,
         time,
         emit,
+        realmMode,
         targetUuid,
     } = params;
     if (!protectionState || protectionState.inhabitedPorts.length === 0 || !entities) {
@@ -665,7 +668,8 @@ function handleArenaPortWeaponDischarge(params: {
     const rootEnt = entities.get(rootUuid) ?? entity;
     const playerState = rootEnt.components.get(PlayerStateComponent)
         ?? entity.components.get(PlayerStateComponent);
-    const isConquestFactionWar = Boolean(playerState && isConquestMode(playerState));
+    const isConquestFactionWar = realmMode === 'conquest'
+        || Boolean(playerState && isConquestMode(playerState));
     const shooterGovt = isConquestFactionWar
         ? resolveConquestEntityFaction(rootEnt, entities)
         : undefined;
@@ -736,11 +740,12 @@ export const WeaponsSystem = new System({
         Optional(ArenaProtectionStateResource),
         Optional(TargetComponent),
         Optional(MovementStateComponent),
+        Optional(RealmModeResource),
         Emit] as const,
     step(weaponsState, weaponsLocalState, time, uuid, weaponEntries,
         destructionStarted, armor, multiplayer, platform, communicator, entity,
         intent, log, network, serverClockOffset, telemetry, protectionState,
-        targetComp, movement, emit) {
+        targetComp, movement, realmMode, emit) {
         if (!worldOwnsWeaponCadence(
             platform, multiplayer.owner, communicator?.uuid)) {
             return;
@@ -774,9 +779,8 @@ export const WeaponsSystem = new System({
                 continue;
             }
 
-            const shouldFire = state.firing
-                || weapon.data.guidance === 'pointDefense'
-                || weapon.data.guidance === 'pointDefenseBeam';
+            const isPointDefense = isPointDefenseGuidance(weapon.data.guidance);
+            const shouldFire = state.firing || isPointDefense;
             const burstLimit = getBurstLimit(weapon.data, count);
             const reloadingBurst = burstLimit !== Infinity
                 && localState.burstCount >= burstLimit;
@@ -793,6 +797,10 @@ export const WeaponsSystem = new System({
                 reloadingBurst, maxFireCalls);
 
             if (!shouldFire) {
+                continue;
+            }
+            if (!isPointDefense && isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
+                localState.shotsOwed = Math.min(localState.shotsOwed ?? 0, 1);
                 continue;
             }
 
@@ -924,7 +932,7 @@ export const WeaponsSystem = new System({
                                     platform === 'node'
                                     && protectionState
                                     && protectionState.inhabitedPorts.length > 0
-                                    && !isPointDefenseGuidance(weapon.data.guidance)
+                                    && !isPointDefense
                                 ) {
                                     handleArenaPortWeaponDischarge({
                                         protectionState,
@@ -935,6 +943,7 @@ export const WeaponsSystem = new System({
                                             : undefined,
                                         time,
                                         emit,
+                                        realmMode,
                                         targetUuid: firedTarget,
                                     });
                                     if (isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
@@ -970,7 +979,7 @@ export const WeaponsSystem = new System({
                                 platform === 'node'
                                 && protectionState
                                 && protectionState.inhabitedPorts.length > 0
-                                && !isPointDefenseGuidance(weapon.data.guidance)
+                                && !isPointDefense
                             ) {
                                 handleArenaPortWeaponDischarge({
                                     protectionState,
@@ -981,6 +990,7 @@ export const WeaponsSystem = new System({
                                         : undefined,
                                     time,
                                     emit,
+                                    realmMode,
                                     targetUuid: firedTarget,
                                 });
                                 if (isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
@@ -1024,9 +1034,6 @@ export const WeaponsSystem = new System({
                     // (for example while a paused client is being resumed).
                     localState.shotsOwed = Math.min(localState.shotsOwed, 1);
                 }
-            }
-            if (jammedByPort) {
-                break;
             }
         }
     }
@@ -1262,11 +1269,12 @@ export const ServerFireIntentSystem = new System({
         Optional(CombatTelemetryResource),
         Optional(ArenaProtectionStateResource),
         Optional(TargetComponent),
+        Optional(RealmModeResource),
         Emit,
     ] as const,
     step(intent, weapons, multiplayer, platform, weaponEntries, time, uuid,
         entity, log, systemId, telemetry, protectionState, targetComp,
-        emit) {
+        realmMode, emit) {
         if (platform !== 'node') return;
         let local = entity.components.get(ServerFireCadenceComponent);
         if (multiplayer.owner === 'server' && !local) return;
@@ -1523,6 +1531,7 @@ export const ServerFireIntentSystem = new System({
                             : undefined,
                         time,
                         emit,
+                        realmMode,
                         targetUuid: fired.target ?? shot.target ?? targetComp?.target,
                     });
                     if (isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {

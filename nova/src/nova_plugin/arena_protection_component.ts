@@ -1,5 +1,6 @@
 import * as t from 'io-ts';
 import { Component } from 'nova_ecs/component';
+import { wrappedDistSq } from 'nova_ecs/datatypes/position';
 import { Entity } from 'nova_ecs/entity';
 import { EntityMap } from 'nova_ecs/entity_map';
 import { MultiplayerData, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
@@ -104,9 +105,12 @@ export interface PortAggroEntry {
 
 export interface PortHostilityAuthority {
     readonly retired?: boolean;
+    readonly portHostilityResetEpoch?: number;
+    activePortHostilePlanets?(nowWallMs?: number): Array<{ planetId: string; remainingMs: number }>;
     setPortHostilePlanets(
         entries: ReadonlyArray<{ readonly planetId: string; readonly remainingMs: number }>,
         nowWallMs?: number,
+        scopedPlanetIds?: readonly string[],
     ): void;
 }
 
@@ -129,6 +133,8 @@ export interface ArenaProtectionState {
     readonly portBeamSeqByUuid: Map<string, number>;
     /** Authoritative EMP weapon-jam expiry timestamps (ms) enforced on weapon fire. */
     readonly weaponsJammedUntilByUuid: Map<string, number>;
+    /** Last observed `CombatAuthority.portHostilityResetEpoch` per live ship UUID. */
+    readonly seenAuthorityResetEpochByUuid: Map<string, number>;
     /** Cached inhabited port positions populated each tick by ArenaProtectionTickSystem. */
     inhabitedPorts: InhabitedPortRef[];
 }
@@ -145,6 +151,7 @@ export function createArenaProtectionState(): ArenaProtectionState {
         portAggroByKey: new Map(),
         portBeamSeqByUuid: new Map(),
         weaponsJammedUntilByUuid: new Map(),
+        seenAuthorityResetEpochByUuid: new Map(),
         inhabitedPorts: [],
     };
 }
@@ -298,6 +305,7 @@ export function clearArenaShipProtectionTracking(
     state.protectionBrokenByUuid.delete(uuid);
     state.portBeamSeqByUuid.delete(uuid);
     state.weaponsJammedUntilByUuid.delete(uuid);
+    state.seenAuthorityResetEpochByUuid.delete(uuid);
     for (const k of state.outsideCombatPairAt.keys()) {
         if (k.startsWith(`${uuid}|`) || k.endsWith(`|${uuid}`)) {
             state.outsideCombatPairAt.delete(k);
@@ -566,18 +574,107 @@ export function isPlanetWarningStatus(
     return sameResourceId(status.portWarnPlanetId, planetId);
 }
 
+/**
+ * Reconciles persistent token-scoped `CombatAuthority` hostility into the live
+ * world's `ArenaProtectionState` before firing/syncing:
+ * 1. If the authority's `portHostilityResetEpoch` advanced (e.g., pilot docked
+ *    at another peaceful planet, died, or had a round reset), prunes stale
+ *    per-world aggro/warnings for planets no longer hostile in `authority`.
+ * 2. Hydrates any still-active `authority` hostility matching this world's
+ *    inhabited ports onto the live ship `uuid`, so reloading/reconnecting with
+ *    a fresh entity UUID or returning from a hyperspace jump cannot dodge
+ *    sentry fire or docking denial.
+ */
+export function hydrateAuthorityPortHostility(
+    state: ArenaProtectionState | undefined,
+    uuid: string,
+    authority: PortHostilityAuthority | undefined,
+    ports: readonly InhabitedPortRef[],
+    nowMs: number,
+    nowWallMs = Date.now(),
+): void {
+    if (!state || !authority || authority.retired || !authority.activePortHostilePlanets) {
+        return;
+    }
+    const authEpoch = authority.portHostilityResetEpoch ?? 0;
+    const prevEpoch = state.seenAuthorityResetEpochByUuid.get(uuid);
+    const firstSeen = prevEpoch === undefined;
+    const epochChanged = !firstSeen && prevEpoch !== authEpoch;
+    if (!firstSeen && !epochChanged) {
+        return;
+    }
+
+    const authHostiles = authority.activePortHostilePlanets(nowWallMs);
+    if (epochChanged || (firstSeen && authEpoch > 0)) {
+        for (const [key, entry] of state.portAggroByKey) {
+            if (
+                entry.offenderUuid === uuid
+                && !authHostiles.some(h => sameResourceId(h.planetId, entry.planetId))
+            ) {
+                state.portAggroByKey.delete(key);
+            }
+        }
+        for (const [key, entry] of state.portWarningsByKey) {
+            if (
+                entry.offenderUuid === uuid
+                && !authHostiles.some(h => sameResourceId(h.planetId, entry.planetId))
+            ) {
+                state.portWarningsByKey.delete(key);
+            }
+        }
+    }
+    state.seenAuthorityResetEpochByUuid.set(uuid, authEpoch);
+
+    if (!firstSeen) {
+        return;
+    }
+
+    for (let i = 0; i < authHostiles.length; i++) {
+        const hostile = authHostiles[i]!;
+        if (hostile.remainingMs <= 0) continue;
+        let matchedPort: InhabitedPortRef | undefined;
+        for (let p = 0; p < ports.length; p++) {
+            const candidate = ports[p]!;
+            if (sameResourceId(candidate.id, hostile.planetId)) {
+                matchedPort = candidate;
+                break;
+            }
+        }
+        if (!matchedPort) {
+            continue;
+        }
+        const key = aggroKey(matchedPort.id, uuid);
+        const existing = state.portAggroByKey.get(key);
+        if (!existing || existing.expiresAt <= nowMs) {
+            state.portAggroByKey.set(key, {
+                planetId: matchedPort.id,
+                planetName: matchedPort.name,
+                planetX: matchedPort.x,
+                planetY: matchedPort.y,
+                offenderUuid: uuid,
+                expiresAt: nowMs + hostile.remainingMs,
+                lastFiredAt: nowMs - ARENA_PORT_DEFENSE_FIRE_INTERVAL_MS,
+            });
+            state.portWarningsByKey.delete(key);
+        }
+    }
+}
+
 export function syncPortHostilityToAuthority(
     state: ArenaProtectionState | undefined,
     uuid: string,
     authority: PortHostilityAuthority | undefined,
     nowMs: number,
     nowWallMs = Date.now(),
+    scopedPlanetIds?: readonly string[],
 ): void {
     if (!authority || authority.retired) {
         return;
     }
+    const effectiveScope = scopedPlanetIds
+        ?? (state ? state.inhabitedPorts.map(p => p.id) : undefined);
     if (!state) {
-        authority.setPortHostilePlanets([], nowWallMs);
+        authority.setPortHostilePlanets([], nowWallMs, effectiveScope);
         return;
     }
     const entries: Array<{ planetId: string; remainingMs: number }> = [];
@@ -589,7 +686,7 @@ export function syncPortHostilityToAuthority(
             });
         }
     }
-    authority.setPortHostilePlanets(entries, nowWallMs);
+    authority.setPortHostilePlanets(entries, nowWallMs, effectiveScope);
 }
 
 export function arenaProtectionStatusEqual(
@@ -741,9 +838,7 @@ export function findInhabitedPortWithinRadius(
     let bestDistSq = rSq;
     for (let i = 0; i < ports.length; i++) {
         const port = ports[i]!;
-        const dx = x - port.x;
-        const dy = y - port.y;
-        const dSq = dx * dx + dy * dy;
+        const dSq = wrappedDistSq(x, y, port.x, port.y);
         if (dSq <= bestDistSq) {
             bestDistSq = dSq;
             best = port;
@@ -851,6 +946,7 @@ export function evaluatePortDefenseOnShipAttack(
         attackerGovt?: number;
         victimGovt?: number;
         pairAttackerUuid?: string;
+        damagerCreatedAt?: number;
     },
 ): PortDefenseOutcome {
     const port = findInhabitedPortWithinRadius(
@@ -890,9 +986,12 @@ export function evaluatePortDefenseOnShipAttack(
 
     const existingWarn = state.portWarningsByKey.get(key);
     if (existingWarn && existingWarn.expiresAt > nowMs) {
-        // Honor the 1s EMP stun grace window so a projectile from the first warned shot
-        // arriving immediately does not double-escalate a single trigger tap into red aggro.
-        if (nowMs >= existingWarn.warnedAt && (nowMs - existingWarn.warnedAt) < ARENA_PORT_EMP_WEAPON_JAM_MS) {
+        // Honor both the 1s EMP stun grace window AND projectile CreateTime so a single
+        // already-in-flight shot/missile from the warned salvo never double-escalates on hit.
+        if (
+            (nowMs >= existingWarn.warnedAt && (nowMs - existingWarn.warnedAt) < ARENA_PORT_EMP_WEAPON_JAM_MS)
+            || (opts?.damagerCreatedAt !== undefined && opts.damagerCreatedAt <= existingWarn.warnedAt)
+        ) {
             return { kind: 'none' };
         }
         state.portAggroByKey.set(key, {
@@ -1045,10 +1144,13 @@ function applyPortEmpDisruptor(
     }
     const prevStatus = attackerEntity.components.get(ArenaProtectionComponent);
     const effectiveNow = nowMs ?? 0;
+    const spawnProtected = state.protectionBrokenByUuid.has(attackerUuid)
+        ? false
+        : (prevStatus?.spawnProtected ?? false);
     attackerEntity.components.set(
         ArenaProtectionComponent,
         buildArenaProtectionStatus(state, attackerUuid, effectiveNow, {
-            spawnProtected: prevStatus?.spawnProtected ?? false,
+            spawnProtected,
             safeOrbit: prevStatus?.safeOrbit ?? true,
             prev: prevStatus,
             beam: {
@@ -1080,11 +1182,13 @@ export function applyPortDefenseResponseToWorld(
     ) {
         return;
     }
-    const dist = attackerPos
-        ? Math.hypot(attackerPos.x - outcome.port.x, attackerPos.y - outcome.port.y)
+    const distSq = attackerPos
+        ? wrappedDistSq(attackerPos.x, attackerPos.y, outcome.port.x, outcome.port.y)
         : 0;
-    const inSentryPerimeter = dist <= ARENA_PORT_DEFENSE_RANGE;
+    const inSentryPerimeter = distSq <= ARENA_PORT_DEFENSE_RANGE * ARENA_PORT_DEFENSE_RANGE;
     const effectiveNow = nowMs ?? 0;
+    const effectiveSpawnProtected = (prev: ArenaProtectionStatus | undefined) =>
+        state.protectionBrokenByUuid.has(attackerUuid) ? false : (prev?.spawnProtected ?? false);
 
     if (outcome.kind === 'warning_emp') {
         if (inSentryPerimeter) {
@@ -1097,7 +1201,7 @@ export function applyPortDefenseResponseToWorld(
             attackerEntity.components.set(
                 ArenaProtectionComponent,
                 buildArenaProtectionStatus(state, attackerUuid, effectiveNow, {
-                    spawnProtected: prevStatus?.spawnProtected ?? false,
+                    spawnProtected: effectiveSpawnProtected(prevStatus),
                     safeOrbit: prevStatus?.safeOrbit ?? false,
                     prev: prevStatus,
                 }),
@@ -1133,7 +1237,7 @@ export function applyPortDefenseResponseToWorld(
         attackerEntity.components.set(
             ArenaProtectionComponent,
             buildArenaProtectionStatus(state, attackerUuid, effectiveNow, {
-                spawnProtected: prevStatus?.spawnProtected ?? false,
+                spawnProtected: effectiveSpawnProtected(prevStatus),
                 safeOrbit: prevStatus?.safeOrbit ?? inSentryPerimeter,
                 prev: prevStatus,
             }),

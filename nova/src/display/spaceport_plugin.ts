@@ -58,6 +58,7 @@ import {
 } from '../nova_plugin/mission_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { isFfaMegaRealmMode, RealmModeResource } from '../nova_plugin/realm';
+import { SoundEvent } from '../nova_plugin/sound_event';
 import { PlayerStoreResource } from '../nova_plugin/player_state';
 import {
     advanceGameDate,
@@ -141,6 +142,12 @@ export interface LandingSessionActions {
     failed(error: unknown, retry: () => Promise<void>): void;
 }
 
+const HOSTILE_PORT_DENIAL_MARKER = 'denies landing';
+
+function isExpectedLandingDenial(error: unknown): boolean {
+    return error instanceof Error && error.message.includes(HOSTILE_PORT_DENIAL_MARKER);
+}
+
 /** A failed/ambiguous landing remains detached until the server fences old
  * requests and confirms flight. Recovery failure always exposes a retry UI. */
 export async function runLandingSession(actions: LandingSessionActions): Promise<void> {
@@ -156,8 +163,10 @@ export async function runLandingSession(actions: LandingSessionActions): Promise
         await actions.authorize();
         actions.restore(await actions.land());
     } catch (error) {
-        console.error('Landing interrupted; reconciling with server', error);
-        reportClientError(error, 'landing-interrupted');
+        if (!isExpectedLandingDenial(error)) {
+            console.error('Landing interrupted; reconciling with server', error);
+            reportClientError(error, 'landing-interrupted');
+        }
         actions.abort();
         await retry();
     }
@@ -261,6 +270,7 @@ export const LandSystem = new System({
                 reason: 'hostile-port',
                 planetName: landedPlanet?.name,
             });
+            emit(SoundEvent, { id: 'nova:153' });
             return;
         }
         const preservedFireSync = getFireSyncLocalState(
@@ -310,12 +320,13 @@ export const LandSystem = new System({
                 try {
                     await spaceport.authorizeLanding(playerShip);
                 } catch (error) {
-                    if (error instanceof Error && error.message.includes('denies landing')) {
+                    if (isExpectedLandingDenial(error)) {
                         emit(LandingResultEvent, {
                             outcome: 'rejected',
                             reason: 'hostile-port',
                             planetName: landedPlanet?.name,
                         });
+                        emit(SoundEvent, { id: 'nova:153' });
                     }
                     throw error;
                 }
@@ -371,8 +382,8 @@ export const LandSystem = new System({
                 newShip.components.delete(AnimationGraphicComponent);
                 newShip.components.delete(AnimationGraphicLoadedComponent);
                 newShip.components.delete(LandingStateComponent);
+                newShip.components.delete(ArenaProtectionComponent);
                 if (didLand) {
-                    newShip.components.delete(ArenaProtectionComponent);
                     // Always anchor departure to the live orbital position of the planet we landed on,
                     // even if the Spaceport cached stale retail coordinates or the pilot bought a new ship.
                     const mov = newShip.components.get(MovementStateComponent);

@@ -231,6 +231,84 @@ describe('Option 3 Orbital Sentry Defense Display & 7 Planet Attack Styles', () 
         expect(space.children.length).toBe(0);
     });
 
+    it('re-renders beams after portBeamSeq resets (3 -> 1), freezes beam endpoint on target teleport, and hides sentries on destroyed stellars', async () => {
+        const world = new World('nova:130');
+        const space = new PIXI.Container();
+        const timeRes = { time: 10_000, delta_s: 0.016, delta_ms: 16, frame: 1 };
+        world.resources.set(Space, space);
+        world.resources.set(TimeResource, timeRes);
+        world.resources.set(RealmModeResource, 'ffa_mega');
+        await world.addPlugin(ArenaProtectionDisplayPlugin);
+
+        const earth = new Entity('earth');
+        earth.components.set(PlanetComponent, { id: 'nova:128', name: 'Earth', canLand: true, inhabited: true });
+        earth.components.set(MovementStateComponent, {
+            position: new Position(0, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        const local = new Entity('local-pilot');
+        const ps = createInitialPlayerState();
+        ps.gameMode = 'ffa_mega';
+        local.components.set(PlayerShipSelector, undefined);
+        local.components.set(PlayerStateComponent, ps);
+        local.components.set(MovementStateComponent, {
+            position: new Position(80, 0), velocity: new Vector(0, 0), rotation: new Angle(0),
+            accelerating: 0, turning: 0, turnBack: false,
+        });
+        local.components.set(ArenaProtectionComponent, {
+            spawnProtected: false,
+            safeOrbit: true,
+            portAggroSec: 15,
+            portAggroPlanetIds: ['nova:128'],
+            portBeamPx: 0,
+            portBeamPy: 0,
+            portBeamPlanetId: 'nova:128',
+            portBeamEmp: false,
+            portBeamSeq: 3,
+        });
+        world.entities.set('earth', earth);
+        world.entities.set('local-pilot', local);
+
+        // Seed lastSeqByUuid = 3
+        world.step();
+        const beamLayerBefore = space.children.find(c => c.label === 'PortDefenseBeams');
+        expect(beamLayerBefore).toBeUndefined();
+
+        // Server resets portBeamSeq back to 1 (e.g. after rejected landing reattach) -> beam MUST still spawn!
+        timeRes.time = 10_100;
+        local.components.set(ArenaProtectionComponent, {
+            spawnProtected: false,
+            safeOrbit: true,
+            portAggroSec: 14,
+            portAggroPlanetIds: ['nova:128'],
+            portBeamPx: 0,
+            portBeamPy: 0,
+            portBeamPlanetId: 'nova:128',
+            portBeamEmp: false,
+            portBeamSeq: 1,
+        });
+        world.step();
+        const beamLayer = space.children.find(c => c.label === 'PortDefenseBeams') as PIXI.Graphics | undefined;
+        expect(beamLayer).toBeDefined();
+        expect(beamLayer?.visible).toBeTrue();
+
+        // Teleport ship 5,000u away mid-beam: bounds of beam graphics must NOT stretch to 5,000u!
+        timeRes.time = 10_200;
+        local.components.get(MovementStateComponent)!.position = new Position(5_000, 0);
+        world.step();
+        const bounds = beamLayer!.getLocalBounds();
+        expect(bounds.maxX).toBeLessThan(1_000);
+
+        // Destroy Earth for this pilot: sentries & perimeters must hide cleanly!
+        ps.destroyedStellars = ['nova:128'];
+        timeRes.time = 10_800;
+        world.step();
+        const sentryLayer = space.children.find(c => c.label === 'PortSentryTurrets');
+        expect(sentryLayer?.visible).toBeFalse();
+
+        await world.removePlugin(ArenaProtectionDisplayPlugin);
+    });
+
     it('renders hostile and warning planet states on the H SmallMap cleanly', () => {
         const smallMap = new SmallMap();
         smallMap.visible = true;

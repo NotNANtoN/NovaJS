@@ -28,6 +28,7 @@ import {
     LastAsteroidImpactComponent,
 } from './asteroid_physics';
 import { BlastDamageComponent } from './blast_plugin';
+import { CreateTime } from './create_time';
 import { HitboxHullComponent } from './collisions_plugin';
 import { ArmorComponent, IonizationColorComponent, IonizationComponent, ShieldComponent } from './health_plugin';
 import { ProjectileComponent, ProjectileDataComponent } from './projectile_data';
@@ -94,6 +95,7 @@ import {
     playerConquestFaction,
 } from './conquest_config';
 import { MEGA_STAR_KEEPOUT_RADIUS, megaSystemPlanetOrbitPosition } from './mega_system_layout';
+import { RealmModeResource } from './realm';
 import { SystemIdResource } from './system_id_resource';
 import { CombatTelemetryResource, recordServerDamageTelemetry } from './combat_telemetry';
 import { isNovaResourceId } from '../common/resource_id';
@@ -358,11 +360,11 @@ const DamageSystem = new System({
         TimeResource, UUID, PlatformResource,
         Optional(MultiplayerData), GetEntity, Entities,
         Optional(SystemIdResource), Optional(CombatTelemetryResource),
-        Optional(ArenaProtectionStateResource)] as const,
+        Optional(ArenaProtectionStateResource), Optional(RealmModeResource)] as const,
     step(emit, emitNow, { damage, scale = 1, damager, fromExplosion, asteroidMiner },
         shield, armor, ionization, ionizationColor, isProjectile, playerDeath,
         time, uuid, platform, multiplayer, entity, entities, systemId, telemetry,
-        protectionState) {
+        protectionState, realmMode) {
         // A shot is not replicated: every world derives it from the same fire
         // event and flies its own copy, so the world holding one is the only
         // one that can resolve what happens to it. That is what lets point
@@ -446,15 +448,22 @@ const DamageSystem = new System({
                     breakArenaProtection(protectionState, shooterId);
 
                     const victimMov = entity.components.get(MovementStateComponent);
-                    const isConquestFactionWar = Boolean(
-                        (victimPlayer && isConquestMode(victimPlayer))
-                        || (shooterPlayer && isConquestMode(shooterPlayer)),
-                    );
+                    const isConquestFactionWar = realmMode === 'conquest'
+                        || Boolean(
+                            (victimPlayer && isConquestMode(victimPlayer))
+                            || (shooterPlayer && isConquestMode(shooterPlayer)),
+                        );
                     const attackerGovt = shooterBot?.factionGovt
                         ?? (shooterPlayer ? playerConquestFaction(shooterPlayer, shooterShipId) : undefined);
                     const victimGovt = victimBot?.factionGovt
                         ?? (victimPlayer ? playerConquestFaction(victimPlayer, victimShipId) : undefined);
-                    const factionOpts = { isConquestFactionWar, attackerGovt, victimGovt };
+                    const damagerCreatedAt = damagerEnt?.components.get(CreateTime);
+                    const factionOpts = {
+                        isConquestFactionWar,
+                        attackerGovt,
+                        victimGovt,
+                        ...(damagerCreatedAt !== undefined ? { damagerCreatedAt } : {}),
+                    };
 
                     const victimPort = victimMov
                         ? findInhabitedPortWithinRadius(
@@ -926,6 +935,7 @@ function resolvePlayerDeath(
     movement: MovementState,
     time: number,
     entity: Entity,
+    entityUuid: string,
     ship: ShipData | undefined,
     outfits: OutfitsState | undefined,
     playerState: PlayerState | undefined,
@@ -1005,34 +1015,35 @@ function resolvePlayerDeath(
         // derive stable message and respawn timing from the same visual data.
         completePlayerDestruction(deathState, time + visualDuration);
         entity.components.set(PlayerDeathComponent, deathState);
-        clearEntityPortHostility(
-            world.resources.get(ArenaProtectionStateResource),
-            entity.uuid,
-        );
+        const deathProtState = world.resources.get(ArenaProtectionStateResource);
+        clearEntityPortHostility(deathProtState, entityUuid);
+        if (entity.uuid !== entityUuid) {
+            clearEntityPortHostility(deathProtState, entity.uuid);
+        }
         if (authority && !authority.retired) {
             authority.clearPortHostility();
         }
         clearEntityHostility(
             world.entities,
             world.resources.get(ProvocationResource),
-            entity.uuid,
+            entityUuid,
         );
     }
 }
 
 export const PlayerDeathSystem = new System({
     name: 'PlayerDeathSystem',
-    args: [MovementStateComponent, DeathEvent, GetEntity,
+    args: [MovementStateComponent, DeathEvent, GetEntity, UUID,
            Optional(PlayerStateComponent),
            Optional(ShipDataComponent), Optional(OutfitsStateComponent),
            GetWorld, PlatformResource] as const,
     events: [DeathEvent],
-    step(movement, { time }, entity, playerState,
+    step(movement, { time }, entity, uuid, playerState,
         ship, outfits, world, platform) {
         if (!entity.components.has(PlayerShipSelector) && playerState === undefined) {
             return;
         }
-        resolvePlayerDeath(movement, time, entity, ship, outfits, playerState,
+        resolvePlayerDeath(movement, time, entity, uuid, ship, outfits, playerState,
             world, platform);
     }
 });

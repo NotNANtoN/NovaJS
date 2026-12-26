@@ -279,6 +279,11 @@ describe('/debug routes', () => {
             PlayerStateSnapshots,
         } = await import('../nova_plugin/server_plugin');
         const { CombatAuthorityComponent } = await import('../nova_plugin/combat_resources');
+        const {
+            ArenaProtectionComponent,
+            ArenaProtectionStateResource,
+            createArenaProtectionState,
+        } = await import('../nova_plugin/arena_protection_component');
 
         const ffaPilot = createInitialPlayerState();
         ffaPilot.gameMode = 'ffa';
@@ -290,6 +295,7 @@ describe('/debug routes', () => {
         const ledger = combatLedger(playerStore, gameData);
         const authority = await ledger.get('ffa-pilot');
         authority.installedOutfits.set('nova:138', 2);
+        authority.setPortHostilePlanets([{ planetId: 'nova:300', remainingMs: 15_000 }]);
         const prevBayEpoch = authority.bayResetEpoch;
 
         const roomWorld = new World('ffa-room');
@@ -299,12 +305,29 @@ describe('/debug routes', () => {
         roomWorld.resources.set(SystemIdResource, 'nova:128');
         roomWorld.resources.set(RealmModeResource, 'ffa');
         roomWorld.resources.set(PlayerStateSnapshots, new Map());
+        const roomProtState = createArenaProtectionState();
+        roomWorld.resources.set(ArenaProtectionStateResource, roomProtState);
         roomWorld.addSystem(PersistPlayerStateSystem);
 
         const entity = makeShip(gameData.data.Ship.map.get('nova:128')!);
         entity.components.set(MultiplayerData, { owner: 'peer-ffa' });
         entity.components.set(PlayerStateComponent, { ...ffaPilot });
         entity.components.set(CombatAuthorityComponent, authority);
+        entity.components.set(ArenaProtectionComponent, {
+            spawnProtected: false,
+            safeOrbit: true,
+            portAggroSec: 15,
+            portAggroPlanetIds: ['nova:300'],
+        });
+        roomProtState.portAggroByKey.set('nova:300:ship-ffa', {
+            planetId: 'nova:300',
+            planetName: 'Earth',
+            planetX: 0,
+            planetY: 0,
+            offenderUuid: 'ship-ffa',
+            expiresAt: Date.now() + 15_000,
+            lastFiredAt: 0,
+        });
         authority.project(entity);
         roomWorld.entities.set('ship-ffa', entity);
 
@@ -340,10 +363,14 @@ describe('/debug routes', () => {
         const admin = arenaAdminForWorld(() => rootWorld, playerStore, gameData);
         await admin.startNewRound('ffa');
 
-        // Round wipe MUST reset installedOutfits to starter hull stock and bump bayResetEpoch,
-        // so pre-wipe outfits cannot be sold for forged credits after a round wipe!
+        // Round wipe MUST reset installedOutfits to starter hull stock, bump bayResetEpoch,
+        // and clear all port hostility on both CombatAuthority and the live room so pilots
+        // aren't immediately blasted by Earth sentries or denied docking in the new round!
         expect(authority.installedOutfits.has('nova:138')).toBeFalse();
         expect(authority.bayResetEpoch).toBe(prevBayEpoch + 1);
+        expect(authority.portHostileRemainingMs('nova:300')).toBe(0);
+        expect(roomProtState.portAggroByKey.size).toBe(0);
+        expect(entity.components.has(ArenaProtectionComponent)).toBeFalse();
         const portPlanet = {
             ...getDefaultPlanetData(),
             id: 'nova:300',

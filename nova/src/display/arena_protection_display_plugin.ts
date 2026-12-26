@@ -22,6 +22,7 @@ import { PlanetComponent, PlanetDataComponent } from '../nova_plugin/planet_plug
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
 import { isArenaRealmMode, RealmModeResource } from '../nova_plugin/realm';
+import { targetableStellars } from '../nova_plugin/stellar_visibility';
 import {
     COMM_COLOR_NOTICE,
     COMM_COLOR_WARNING,
@@ -873,8 +874,9 @@ const PortDefenseBeamDisplaySystem = new System({
             style: PortSentryStyleSpec;
         }> = [];
         if (inArena) {
-            for (let i = 0; i < planets.length; i++) {
-                const [, planet, mov, planetData] = planets[i]!;
+            const visiblePlanets = targetableStellars(planets, row => row[1].id, playerRow?.[2]);
+            for (let i = 0; i < visiblePlanets.length; i++) {
+                const [, planet, mov, planetData] = visiblePlanets[i]!;
                 if (planet.canLand === false || !isStellarInhabited(planet)) {
                     continue;
                 }
@@ -922,7 +924,7 @@ const PortDefenseBeamDisplaySystem = new System({
                 && prot.portBeamPx !== undefined
                 && prot.portBeamPy !== undefined
             ) {
-                if (prevSeq !== undefined && seq > prevSeq) {
+                if (prevSeq !== undefined && seq !== prevSeq && seq > 0) {
                     let matchedPort = prot.portBeamPlanetId
                         ? inhabitedPorts.find(p => sameResourceId(p.id, prot.portBeamPlanetId!))
                         : undefined;
@@ -1202,8 +1204,12 @@ const PortDefenseBeamDisplaySystem = new System({
             state.beams[write++] = beam;
             const liveTargetPos = shipPosByUuid.get(beam.targetUuid);
             if (liveTargetPos) {
-                beam.toX = liveTargetPos.x;
-                beam.toY = liveTargetPos.y;
+                const jumpDx = liveTargetPos.x - beam.toX;
+                const jumpDy = liveTargetPos.y - beam.toY;
+                if (jumpDx * jumpDx + jumpDy * jumpDy <= 250 * 250) {
+                    beam.toX = liveTargetPos.x;
+                    beam.toY = liveTargetPos.y;
+                }
             }
             const life = 1 - Math.max(0, Math.min(1, (now - beam.startedAt) / PORT_BEAM_LIFETIME_MS));
             if (beam.emp) {
