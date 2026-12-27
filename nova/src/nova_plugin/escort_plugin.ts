@@ -74,6 +74,15 @@ import {
     EscortContractData,
     PlayerStateComponent,
 } from './player_state';
+import { CombatAuthorityComponent } from './combat_resources';
+import { OutfitsStateComponent } from './outfit_plugin';
+import { ServerReconciliationResource } from './server_reconciliation';
+import {
+    cloneEscorts,
+    computeFleetCargoCapacitySync,
+    shipBaseCargoCapacity,
+    trimExcessNonMissionCargo,
+} from './escort_terms';
 
 /**
  * The Bible's shïp/HireRandom definition is exact:
@@ -940,8 +949,11 @@ export const HandleEscortDestruction = new System({
         DeathEvent,
         Entities,
         PlatformResource,
+        Optional(ShipDataComponent),
+        Optional(GameDataResource),
+        Optional(ServerReconciliationResource),
     ] as const,
-    step(escort, _death, entities, platform) {
+    step(escort, _death, entities, platform, escortShipData, gameData, reconciliation) {
         if (platform !== 'node') {
             return;
         }
@@ -950,10 +962,80 @@ export const HandleEscortDestruction = new System({
             return;
         }
         const playerState = owner.components.get(PlayerStateComponent);
+        let removedFromState = false;
         if (playerState && playerState.escorts) {
+            const beforeLen = playerState.escorts.length;
             playerState.escorts = playerState.escorts.filter(
                 contract => contract.id !== escort.contractId,
             );
+            removedFromState = playerState.escorts.length !== beforeLen;
+            if (removedFromState) {
+                const ownerShipData = owner.components.get(ShipDataComponent)
+                    ?? gameData?.data.Ship.getCached?.(playerState.shipId);
+                const ownerOutfits = owner.components.get(OutfitsStateComponent);
+                let nextCap: number;
+                if (ownerShipData) {
+                    const computed = computeFleetCargoCapacitySync(
+                        ownerShipData,
+                        ownerOutfits
+                            ? [...ownerOutfits.entries()].map(([id, v]) => [id, v.count] as const)
+                            : Object.entries(ownerShipData.outfits),
+                        playerState.escorts,
+                        id => gameData?.data.Outfit.getCached?.(id),
+                        id => {
+                            const cached = gameData?.data.Ship.getCached?.(id);
+                            if (!cached && gameData) {
+                                void gameData.data.Ship.get(id).catch(() => {});
+                            }
+                            return cached;
+                        },
+                    );
+                    if (computed.complete) {
+                        nextCap = computed.total;
+                    } else {
+                        nextCap = Math.max(
+                            0,
+                            Math.floor(playerState.cargoCapacity) - shipBaseCargoCapacity(escortShipData),
+                        );
+                    }
+                } else {
+                    nextCap = Math.max(
+                        0,
+                        Math.floor(playerState.cargoCapacity) - shipBaseCargoCapacity(escortShipData),
+                    );
+                }
+                playerState.cargoCapacity = nextCap;
+                const trimmed = trimExcessNonMissionCargo(playerState.holds, nextCap);
+                if (trimmed.trimmedTons > 0) {
+                    playerState.holds = trimmed.holds;
+                }
+                const authority = owner.components.get(CombatAuthorityComponent);
+                const ownerPeer = owner.components.get(MultiplayerData)?.owner;
+                if (authority && !authority.retired) {
+                    authority.state.escorts = cloneEscorts(playerState.escorts);
+                    authority.state.cargoCapacity = nextCap;
+                    if (trimmed.trimmedTons > 0) {
+                        authority.state.holds = trimmed.holds;
+                        authority.holdsRevision = authority.balance.revision + 1;
+                    }
+                    authority.escortsRevision = authority.balance.revision + 1;
+                    authority.commit();
+                    if (ownerPeer && ownerPeer !== 'server') {
+                        if (trimmed.trimmedTons > 0) {
+                            reconciliation?.recordServerHolds(
+                                ownerPeer,
+                                authority,
+                                trimmed.holds,
+                                authority.balance.revision,
+                            );
+                        }
+                        reconciliation?.requestPlayerStateEcho(ownerPeer);
+                    }
+                    authority.project(owner);
+                } else if (ownerPeer && ownerPeer !== 'server') {
+                    reconciliation?.requestPlayerStateEcho(ownerPeer);
+                }
+            }
             owner.components.set(PlayerStateComponent, playerState);
         }
         const roster = owner.components.get(EscortRosterComponent);

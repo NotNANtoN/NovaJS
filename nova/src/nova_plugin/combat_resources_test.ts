@@ -13,7 +13,7 @@ import { getDefaultProjectileWeaponData } from 'novadatainterface/WeaponData';
 import { OutfitsStateComponent, OutfitPlugin } from './outfit_plugin';
 import { GameDataResource } from './game_data_resource';
 import { PersistentPlayerStateCodec, PlayerStateComponent, PlayerStateCodec, PlayerStatePlugin, PlayerStorePort, createInitialPlayerState } from './player_state';
-import { CombatAuthority, CombatAuthorityComponent, CombatLedger, bindCombatOwner, canPay, consumeShot,
+import { CombatAuthority, CombatAuthorityComponent, CombatLedger, applyCombatReceipt, bindCombatOwner, canPay, consumeShot,
     copyCombatResources, mergeCombatPlayerState, mergeCombatOutfits, withCost, fetchCombatShop, combatShopTransaction,
     grantedShipChange, noteServerMissionBits, noteServerStellarChanges, requestShipGrant } from './combat_resources';
 import { getDefaultMissionData } from 'novadatainterface/MissionData';
@@ -1832,5 +1832,275 @@ describe('authoritative combat resources', () => {
             state: { ...authority.state, credits: soldLicense.credits, combatResources: soldLicense.balance },
             revision: authority.balance.revision,
         })).toBeRejectedWithError(/Ship unavailable/);
+    });
+
+    it('hires bar escorts authoritatively, increases fleet cargoCapacity across shops/reload, and blocks forged escorts', async () => {
+        const gameData = new MockGameData();
+        const shuttle = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            name: 'Shuttle',
+            cargoCapacity: 10,
+            fuelCapacity: 300,
+            cost: 10_000,
+            displayWeight: 1,
+            hireRandom: 0,
+            techLevel: 0,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, freeMass: 20, freeCargo: 10 },
+        };
+        const cargoDrone = {
+            ...getDefaultShipData(),
+            id: 'nova:130',
+            name: 'Cargo Drone',
+            cargoCapacity: 10,
+            fuelCapacity: 200,
+            cost: 2_000, // Floored to 10,000 -> hirePrice 1,000 cr, dailyPay 100 cr
+            displayWeight: 2,
+            hireRandom: 100,
+            techLevel: 0,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, freeCargo: 10 },
+        };
+        const starbridge = {
+            ...getDefaultShipData(),
+            id: 'nova:135',
+            name: 'Starbridge',
+            cargoCapacity: 25,
+            fuelCapacity: 400,
+            cost: 50_000,
+            displayWeight: 3,
+            buyRandom: 100,
+            hireRandom: 0,
+            techLevel: 0,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, freeMass: 40, freeCargo: 25 },
+        };
+        const unofferedCarrier = {
+            ...getDefaultShipData(),
+            id: 'nova:999',
+            name: 'Secret Carrier',
+            cargoCapacity: 500,
+            cost: 9_000_000,
+            displayWeight: 0,
+            hireRandom: 0,
+            techLevel: 99,
+            outfits: {},
+        };
+        const cargoExp = {
+            ...getDefaultOutfitData(),
+            id: 'nova:cargo-exp',
+            name: 'Cargo Expansion',
+            price: 5_000,
+            max: 5,
+            techLevel: 0,
+            displayWeight: 1,
+            availabilityNCB: '',
+            flags: 0,
+            physics: { freeMass: 5, freeCargo: 10 },
+        };
+        const earth = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            canLand: true,
+            inhabited: true,
+            hasBar: true,
+            hasOutfitter: true,
+            hasShipyard: true,
+            techLevel: 10,
+            position: [0, 0] as [number, number],
+        };
+        gameData.data.Ship.map.set(shuttle.id, shuttle);
+        gameData.data.Ship.map.set(cargoDrone.id, cargoDrone);
+        gameData.data.Ship.map.set(starbridge.id, starbridge);
+        gameData.data.Ship.map.set(unofferedCarrier.id, unofferedCarrier);
+        gameData.data.Outfit.map.set(cargoExp.id, cargoExp);
+        gameData.data.Planet.map.set(earth.id, earth);
+        gameData.data.System.map.set('nova:130', {
+            ...getDefaultSystemData(),
+            id: 'nova:130',
+            planets: [earth.id],
+        });
+
+        let storedState = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            shipId: shuttle.id,
+            currentSystem: 'nova:130',
+            credits: 100_000,
+            cargoCapacity: 10,
+            gameDate: 10,
+        };
+        const store = {
+            get: async () => structuredClone(storedState),
+            saveCombatResources: (
+                _token: string,
+                balance: typeof storedState.combatResources,
+                credits?: number,
+                holds?: typeof storedState.holds,
+                _hangar?: unknown,
+                _gameMode?: unknown,
+                escorts?: typeof storedState.escorts,
+                cargoCapacity?: number,
+            ) => {
+                storedState = {
+                    ...storedState,
+                    combatResources: balance ? copyCombatResources(balance) : storedState.combatResources,
+                    shipId: balance?.shipId ?? storedState.shipId,
+                    fuel: balance?.fuel ?? storedState.fuel,
+                    credits: credits ?? storedState.credits,
+                    holds: holds ?? storedState.holds,
+                    ...(escorts !== undefined ? { escorts: escorts.map(e => ({ ...e })) } : {}),
+                    ...(cargoCapacity !== undefined ? { cargoCapacity } : {}),
+                };
+                return 1;
+            },
+        } as unknown as PlayerStorePort;
+
+        const ledger = new CombatLedger(store, gameData);
+        const authority = await ledger.get('escort-pilot', 'ffa_mega');
+        authority.position = undefined;
+        authority.system = 'nova:130';
+        expect(authority.state.cargoCapacity).toBe(10);
+
+        const clientState = {
+            ...structuredClone(storedState),
+            combatResources: copyCombatResources(authority.balance),
+        };
+        const opened = await ledger.transact('escort-pilot', {
+            action: 'open',
+            planet: earth.id,
+            state: clientState,
+            revision: authority.balance.revision,
+        });
+        applyCombatReceipt(clientState, opened);
+        // Simulate landing advancing client gameDate by +1 before entering Bar
+        clientState.gameDate += 1;
+
+        // Hire 1st Cargo Drone -> credits 100,000 -> 99,000; cargoCapacity 10 -> 20
+        const hired1 = await ledger.transact('escort-pilot', {
+            action: 'hire_escort',
+            planet: earth.id,
+            item: cargoDrone.id,
+            state: clientState,
+            revision: clientState.combatResources!.revision,
+        });
+        expect(hired1.credits).toBe(99_000);
+        expect(hired1.escorts?.length).toBe(1);
+        expect(hired1.escorts?.[0]?.shipId).toBe(cargoDrone.id);
+        expect(hired1.cargoCapacity).toBe(20);
+        applyCombatReceipt(clientState, hired1);
+        expect(clientState.cargoCapacity).toBe(20);
+        expect(clientState.escorts?.length).toBe(1);
+
+        // Hire 2nd Cargo Drone -> credits 99,000 -> 98,000; cargoCapacity 20 -> 30
+        const hired2 = await ledger.transact('escort-pilot', {
+            action: 'hire_escort',
+            planet: earth.id,
+            item: cargoDrone.id,
+            state: clientState,
+            revision: clientState.combatResources!.revision,
+        });
+        expect(hired2.credits).toBe(98_000);
+        expect(hired2.escorts?.length).toBe(2);
+        expect(hired2.cargoCapacity).toBe(30);
+        applyCombatReceipt(clientState, hired2);
+
+        // Buy Cargo Expansion (+10t) -> cargoCapacity 30 -> 40 (preserves both drones!)
+        const boughtExp = await ledger.transact('escort-pilot', {
+            action: 'buy',
+            planet: earth.id,
+            item: cargoExp.id,
+            outfits: [],
+            state: clientState,
+            revision: clientState.combatResources!.revision,
+        });
+        expect(boughtExp.cargoCapacity).toBe(40);
+        applyCombatReceipt(clientState, boughtExp);
+
+        // Buy Starbridge (25t hull) -> cargoCapacity 25 + 20 (two drones) = 45!
+        const boughtShip = await ledger.transact('escort-pilot', {
+            action: 'ship',
+            planet: earth.id,
+            item: starbridge.id,
+            outfits: [[cargoExp.id, 1]],
+            state: clientState,
+            revision: clientState.combatResources!.revision,
+        });
+        expect(boughtShip.cargoCapacity).toBe(45);
+        expect(boughtShip.escorts?.length).toBe(2);
+        applyCombatReceipt(clientState, boughtShip);
+
+        // Unoffered ship MUST be rejected
+        await expectAsync(ledger.transact('escort-pilot', {
+            action: 'hire_escort',
+            planet: earth.id,
+            item: unofferedCarrier.id,
+            state: clientState,
+            revision: clientState.combatResources!.revision,
+        })).toBeRejectedWithError(/Escort unavailable/);
+
+        // Hire 3rd & 4th drones -> 5th MUST be rejected (MAXIMUM_ESCORTS = 4)
+        for (let expectedCount = 3; expectedCount <= 4; expectedCount++) {
+            const hiredMore = await ledger.transact('escort-pilot', {
+                action: 'hire_escort',
+                planet: earth.id,
+                item: cargoDrone.id,
+                state: clientState,
+                revision: clientState.combatResources!.revision,
+            });
+            expect(hiredMore.escorts?.length).toBe(expectedCount);
+            expect(hiredMore.cargoCapacity).toBe(25 + expectedCount * 10);
+            applyCombatReceipt(clientState, hiredMore);
+        }
+        await expectAsync(ledger.transact('escort-pilot', {
+            action: 'hire_escort',
+            planet: earth.id,
+            item: cargoDrone.id,
+            state: clientState,
+            revision: clientState.combatResources!.revision,
+        })).toBeRejectedWithError(/Escort fleet is full/);
+
+        // Close spaceport preserves all 4 drones and 65t cargoCapacity
+        const closed = await ledger.transact('escort-pilot', {
+            action: 'close',
+            planet: earth.id,
+            state: clientState,
+            revision: clientState.combatResources!.revision,
+        });
+        expect(closed.escorts?.length).toBe(4);
+        expect(closed.cargoCapacity).toBe(65);
+        applyCombatReceipt(clientState, closed);
+
+        // Forged client delta trying to inject a 500t carrier or spoof cargoCapacity=999 is rejected!
+        const liveEntity = new Entity('escort-pilot')
+            .addComponent(PlayerStateComponent, structuredClone(clientState))
+            .addComponent(CombatAuthorityComponent, authority);
+        bindCombatOwner('peer-escort', authority);
+        const merged = mergeCombatPlayerState(
+            liveEntity.components.get(PlayerStateComponent)!,
+            {
+                ...structuredClone(clientState),
+                escorts: [{ id: 'fake', shipId: unofferedCarrier.id, dailyPay: 0 }],
+                cargoCapacity: 999,
+            },
+            {
+                source: 'peer-escort',
+                owner: 'peer-escort',
+                localUuid: 'server',
+                localIsAdmin: true,
+                peerIsAdmin: false,
+                localEntity: liveEntity,
+            },
+        );
+        expect(merged.escorts?.length).toBe(4);
+        expect(merged.cargoCapacity).toBe(65);
+
+        // Reloading into a fresh CombatLedger restores exact escorts & 65t fleet cargoCapacity!
+        const reloadedLedger = new CombatLedger(store, gameData);
+        const reloadedAuth = await reloadedLedger.get('escort-pilot', 'ffa_mega');
+        expect(reloadedAuth.state.escorts?.length).toBe(4);
+        expect(reloadedAuth.state.cargoCapacity).toBe(65);
     });
 });

@@ -48,10 +48,12 @@ import {
 import {
     conquestFactionFromGovt,
     ConquestSectorOwner,
+    isArenaMode,
     isConquestMode,
     isFfaMode,
     playerConquestFaction,
 } from '../nova_plugin/conquest_config';
+import { loadFleetCargoCapacity } from '../nova_plugin/escort_terms';
 import {
     formatConquestContractProgress,
     generateConquestWarContracts,
@@ -1099,32 +1101,37 @@ export abstract class MissionBoard extends Menu<Entity> {
     private async syncCargoCapacity(
         shipId: string,
     ): Promise<{ name?: string, inherentGovt?: number }> {
-        const applyCapacity = (capacity: number) => {
+        let shipData = this.input.components.get(ShipDataComponent);
+        if (!shipData) {
+            try {
+                shipData = await this.gameData.data.Ship.get(shipId);
+            } catch {
+                // The persisted fallback capacity remains usable for old data
+                // providers which do not expose ship cargo fields.
+                return {};
+            }
+        }
+        const liveBefore = this.input.components.get(PlayerStateComponent);
+        if (liveBefore && !isArenaMode(liveBefore)) {
+            const outfits = this.input.components.get(OutfitsStateComponent);
+            const outfitEntries = outfits
+                ? [...outfits.entries()].map(([id, val]) => [id, val.count] as const)
+                : Object.entries(shipData.outfits);
+            const capacity = await loadFleetCargoCapacity(
+                shipData,
+                outfitEntries,
+                liveBefore.escorts,
+                this.gameData,
+            );
             const live = this.input.components.get(PlayerStateComponent);
-            if (live) {
+            if (live && !isArenaMode(live)) {
                 setCargoCapacity(live, capacity);
             }
+        }
+        return {
+            name: shipData.name,
+            inherentGovt: shipData.inherentGovt,
         };
-        const shipData = this.input.components.get(ShipDataComponent);
-        if (shipData) {
-            applyCapacity(shipData.cargoCapacity);
-            return {
-                name: shipData.name,
-                inherentGovt: shipData.inherentGovt,
-            };
-        }
-        try {
-            const ship = await this.gameData.data.Ship.get(shipId);
-            applyCapacity(ship.cargoCapacity);
-            return {
-                name: ship.name,
-                inherentGovt: ship.inherentGovt,
-            };
-        } catch {
-            // The persisted fallback capacity remains usable for old data
-            // providers which do not expose ship cargo fields.
-            return {};
-        }
     }
 
     /** Vertical room the status line needs at the foot of a pane. */

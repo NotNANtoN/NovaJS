@@ -5,6 +5,8 @@ import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
+import { isArenaMode } from '../nova_plugin/conquest_config';
+import { loadFleetCargoCapacity } from '../nova_plugin/escort_terms';
 import {
     cargoTons,
     getFreeSpace,
@@ -323,19 +325,35 @@ export class TradeCenter extends Menu<Entity> {
      * is revoked by then, and writing to a copy would drop the change.
      */
     private async syncCargoCapacity(shipId: string) {
-        const shipData = this.input.components.get(ShipDataComponent);
-        let capacity = shipData?.cargoCapacity;
-        if (capacity === undefined) {
+        const initialLive = this.input.components.get(PlayerStateComponent);
+        if (initialLive && isArenaMode(initialLive)) {
+            return;
+        }
+        let shipData = this.input.components.get(ShipDataComponent);
+        if (!shipData) {
             try {
-                capacity = (await this.gameData.data.Ship.get(shipId))
-                    .cargoCapacity;
+                shipData = await this.gameData.data.Ship.get(shipId);
             } catch {
                 // Keep the capacity restored from the player save.
                 return;
             }
         }
+        const liveBeforeLoad = this.input.components.get(PlayerStateComponent);
+        if (!liveBeforeLoad || isArenaMode(liveBeforeLoad)) {
+            return;
+        }
+        const outfits = this.input.components.get(OutfitsStateComponent);
+        const outfitEntries = outfits
+            ? [...outfits.entries()].map(([id, val]) => [id, val.count] as const)
+            : Object.entries(shipData.outfits);
+        const capacity = await loadFleetCargoCapacity(
+            shipData,
+            outfitEntries,
+            liveBeforeLoad.escorts,
+            this.gameData,
+        );
         const live = this.input.components.get(PlayerStateComponent);
-        if (live) {
+        if (live && !isArenaMode(live)) {
             setCargoCapacity(live, capacity);
         }
     }

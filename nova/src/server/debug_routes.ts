@@ -269,6 +269,7 @@ export function arenaAdminForWorld(
                     shipId: starterHull.id,
                     cargoCapacity: starterCargoCapacity,
                     holds: [],
+                    escorts: [],
                     activeMissions: [],
                     kills: 0,
                     fuel: starterFuel,
@@ -317,6 +318,7 @@ export function arenaAdminForWorld(
                     authority.bayResetEpoch++;
                     authority.state = freshWithBalance;
                     authority.holdsRevision = nextBalance.revision;
+                    authority.escortsRevision = nextBalance.revision;
                     authority.roundResetRevision = nextBalance.revision;
                     authority.lastRemoteRevision = undefined;
                     authority.clearLandingState();
@@ -630,6 +632,13 @@ export class DebugActions {
         const ids = await this.gameData.ids;
         if (!ids.Ship.includes(shipId)) throw new DebugActionError(400, `Unknown ship ${shipId}`);
         const hull = await this.gameData.data.Ship.get(shipId);
+        const preAuthority = this.authority(playerToken);
+        const ledger = combatLedger(this.store, this.gameData);
+        const nextCargoCapacity = await ledger.loadCargoCapacity(
+            hull,
+            Object.entries(hull.outfits),
+            preAuthority.state.escorts,
+        );
         // Re-read after the await: the pilot may have landed or left.
         const authority = this.authority(playerToken);
         if (authority.landed) throw new DebugActionError(409, 'Take off before switching ships');
@@ -637,6 +646,7 @@ export class DebugActions {
         authority.balance.fuel = clampFuel(authority.balance.fuel, hull.fuelCapacity);
         resetAmmoToHullDefaults(authority.balance, hull);
         authority.resetInstalledOutfits(hull.outfits);
+        authority.state.cargoCapacity = nextCargoCapacity;
         authority.bayResetEpoch++;
         authority.commit();
         const entity = this.locatePilot(playerToken)?.entity;

@@ -21,6 +21,7 @@ import {
     CombatShopResult,
     requestShipGrant,
 } from '../nova_plugin/combat_resources';
+import { loadFleetCargoCapacity } from '../nova_plugin/escort_terms';
 import type { ShipGrantRequester } from '../nova_plugin/ncb_runtime';
 import { OutfitsState, outfitsStateFromRecord } from '../nova_plugin/outfit_plugin';
 import { PlayerState, setCargoCapacity } from '../nova_plugin/player_state';
@@ -132,7 +133,16 @@ export async function runShopSetExpression(
     if (state.shipId !== shipBefore) {
         ship = ships.get(state.shipId);
         if (ship) {
-            setCargoCapacity(state, ship.cargoCapacity);
+            const outfitEntries = input.outfits
+                ? [...input.outfits.entries()].map(([id, val]) => [id, val.count] as const)
+                : Object.entries(ship.outfits);
+            const fleetCap = await loadFleetCargoCapacity(
+                ship,
+                outfitEntries,
+                state.escorts,
+                gameData,
+            );
+            setCargoCapacity(state, fleetCap);
             input.entity?.components.set(ShipComponent, { id: ship.id });
             input.entity?.components.set(ShipDataComponent, ship);
         }

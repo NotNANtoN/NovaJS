@@ -19,7 +19,14 @@ import { consumeRequest } from 'nova_ecs/transient_request';
 import { assert, assertNever } from '../common/assert';
 import type { BoardingDialog } from '../spaceport/boarding_dialog';
 import { BoardingNoticeComponent } from './boarding_notice';
+import { CombatAuthorityComponent } from './combat_resources';
 import { ConquestBotComponent } from './conquest_config';
+import {
+    cloneEscorts,
+    computeFleetCargoCapacitySync,
+    shipBaseCargoCapacity,
+} from './escort_terms';
+import { ServerReconciliationResource } from './server_reconciliation';
 import { ControlStateEvent } from './control_state_event';
 import { DisabledComponent, DisableOnZeroArmorComponent, ExplodingComponent, ZeroArmorEvent } from './death_plugin';
 import { disableArmorFraction, DisabledLifecycleComponent } from './disabled_plugin';
@@ -386,9 +393,11 @@ export const PlayerBoardingSystem = new System({
         MultiplayerData, DisabledBoardingTargets, PlatformResource,
         Optional(BoardingStateComponent), Optional(DestructionStartedComponent),
         Optional(ArmorComponent), UUID, GetEntity, EmitNow, Entities, Optional(TimeResource),
+        Optional(GameDataResource), Optional(ServerReconciliationResource),
     ] as const,
     step(request, player, movement, multiplayer, disabledTargets, platform,
-        boarding, destructionStarted, armor, uuid, entity, emitNow, entities, time) {
+        boarding, destructionStarted, armor, uuid, entity, emitNow, entities, time,
+        gameData, reconciliation) {
         if (platform !== 'node' || multiplayer.owner === 'server'
             || destructionStarted || (armor && armor.current <= 0)) return;
         consumeRequest(entity, BoardingRequestComponent);
@@ -451,13 +460,54 @@ export const PlayerBoardingSystem = new System({
                     const rawName = victimShipData?.name ?? 'Ship';
                     const shipName = isDerelict ? `Derelict ${rawName}` : rawName;
                     if (action === 'commandeer') {
-                        transferFlagship(player, entity, victimShipId, uuid, MAX_BOARDING_ESCORTS);
+                        transferFlagship(player, entity, victimShipId, uuid, MAX_BOARDING_ESCORTS, {
+                            newShipData: victimShipData,
+                            previousShipData: entity.components.get(ShipDataComponent),
+                            gameData,
+                            reconciliation,
+                            ownerPeer: multiplayer.owner,
+                        });
                     } else {
                         const dailyPay = isDerelict ? 10 : Math.max(10, Math.floor((victimShipData?.cost ?? 50000) * 0.001));
                         player.escorts = [...currentEscorts, {
                             id: `capture-${uuid}-${Date.now()}`, shipId: victimShipId, dailyPay,
                         }];
+                        const ownerHull = entity.components.get(ShipDataComponent)
+                            ?? gameData?.data.Ship.getCached?.(player.shipId);
+                        const ownerOutfits = entity.components.get(OutfitsStateComponent);
+                        if (ownerHull) {
+                            const computed = computeFleetCargoCapacitySync(
+                                ownerHull,
+                                ownerOutfits
+                                    ? [...ownerOutfits.entries()].map(([id, v]) => [id, v.count] as const)
+                                    : Object.entries(ownerHull.outfits),
+                                player.escorts,
+                                id => gameData?.data.Outfit.getCached?.(id),
+                                id => (id === victimShipId && victimShipData
+                                    ? victimShipData
+                                    : gameData?.data.Ship.getCached?.(id)),
+                            );
+                            player.cargoCapacity = computed.complete
+                                ? computed.total
+                                : Math.max(0, Math.floor(player.cargoCapacity) + shipBaseCargoCapacity(victimShipData));
+                        } else {
+                            player.cargoCapacity = Math.max(
+                                0,
+                                Math.floor(player.cargoCapacity) + shipBaseCargoCapacity(victimShipData),
+                            );
+                        }
                         entity.components.set(PlayerStateComponent, player);
+                        const auth = entity.components.get(CombatAuthorityComponent);
+                        if (auth && !auth.retired) {
+                            auth.state.escorts = cloneEscorts(player.escorts);
+                            auth.state.cargoCapacity = player.cargoCapacity;
+                            auth.escortsRevision = auth.balance.revision + 1;
+                            auth.commit();
+                            auth.project(entity);
+                        }
+                        if (multiplayer.owner && multiplayer.owner !== 'server') {
+                            reconciliation?.requestPlayerStateEcho(multiplayer.owner);
+                        }
                     }
                     applyCaptureBits(player, victimShipData?.onCapture);
                     entities.delete(request.target);

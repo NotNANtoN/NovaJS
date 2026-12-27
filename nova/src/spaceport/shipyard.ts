@@ -11,6 +11,7 @@ import {
 } from '../nova_plugin/conquest_cargo';
 import { isArenaMode } from '../nova_plugin/conquest_config';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
+import { loadFleetCargoCapacity } from '../nova_plugin/escort_terms';
 import {
     FireIntentComponent,
     FireLogComponent,
@@ -244,6 +245,7 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
                 console.warn(`Not enough credits to buy ship ${selection.id} (requires ${netCost} after trade-in)`);
                 return;
             }
+            let receiptCargoCapacity: number | undefined;
             if (this.playerState!.combatResources) {
                 const tx = await this.executeCombatShopTransaction(
                     'ship', selection.id, previousOutfits, 'Ship purchase rejected',
@@ -252,6 +254,7 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
                     this.text.feedback.text = 'Ship purchase rejected.';
                     return;
                 }
+                receiptCargoCapacity = tx.result?.cargoCapacity;
             } else {
                 this.playerState!.credits -= netCost;
                 if (discount && this.playerState!.planetHangar && this.planetData) {
@@ -273,7 +276,15 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
                 destination,
             });
             this.playerState!.shipId = selection.id;
-            setCargoCapacity(this.playerState!, selection.cargoCapacity);
+            if (receiptCargoCapacity === undefined) {
+                const fleetCap = await loadFleetCargoCapacity(
+                    selection,
+                    Object.entries(selection.outfits),
+                    this.playerState!.escorts,
+                    this.gameData,
+                );
+                setCargoCapacity(this.playerState!, fleetCap);
+            }
             await runShopSetExpression({
                 gameData: this.gameData,
                 state: this.playerState!,

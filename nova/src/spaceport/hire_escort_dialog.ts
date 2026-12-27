@@ -15,8 +15,18 @@ export interface EscortCandidate {
     shields: number;
     armor: number;
     speed: number;
+    cargoCapacity?: number;
     pictId?: string;
 }
+
+type HireEscortHandlerResult =
+    | boolean
+    | {
+        ok: boolean;
+        credits?: number;
+        roster?: readonly EscortContract[];
+        message?: string;
+    };
 
 export interface HireEscortState {
     credits: number;
@@ -24,7 +34,7 @@ export interface HireEscortState {
     candidates: readonly EscortCandidate[];
     selectedCandidateIndex: number;
     statusMessage?: string;
-    onHire?: (candidate: EscortCandidate) => boolean;
+    onHire?: (candidate: EscortCandidate) => HireEscortHandlerResult | Promise<HireEscortHandlerResult>;
 }
 
 export const HIRE_BACKGROUND = 'nova:8507';
@@ -64,6 +74,7 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
     private pictLoadSeq = 0;
     private loadedPictCandidateId?: string;
     private dialogOpen = false;
+    private hiring = false;
 
     constructor(
         gameData: GameData,
@@ -107,6 +118,7 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
                     },
                     keepOpen: true,
                     action: async () => {
+                        if (this.hiring) return this.stateData;
                         if (this.stateData.candidates.length > 1) {
                             this.stateData.selectedCandidateIndex =
                                 (this.stateData.selectedCandidateIndex + 1) % this.stateData.candidates.length;
@@ -126,7 +138,7 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
                     },
                     keepOpen: true,
                     action: async () => {
-                        this.executeHire();
+                        await this.executeHire();
                         this.refreshView();
                         return this.stateData;
                     },
@@ -323,11 +335,16 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
             ? `Mercenary Pilot: ${candidate.shipType}`
             : 'No Escorts Available';
 
+        const cargoTons = Math.max(0, Math.floor(candidate?.cargoCapacity ?? 0));
         this.renderColumnRows(this.specsContainer, 118, [
             { label: 'Ship Class:', value: candidate?.shipType ?? 'None' },
-            { label: 'Shields:', value: `${candidate?.shields ?? 0}` },
-            { label: 'Armor:', value: `${candidate?.armor ?? 0}` },
+            { label: 'Shields / Armor:', value: `${candidate?.shields ?? 0} / ${candidate?.armor ?? 0}` },
             { label: 'Max Velocity:', value: `${candidate?.speed ?? 0}` },
+            {
+                label: 'Cargo Hold:',
+                value: cargoTons > 0 ? `+${cargoTons.toLocaleString()} tons` : '0 tons',
+                ...(cargoTons > 0 ? { valueColor: 0xe8df7a } : {}),
+            },
         ]);
 
         this.renderColumnRows(this.termsContainer, 118, [
@@ -367,17 +384,18 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
 
         const nextBtn = this.getButton('next');
         if (nextBtn) {
-            nextBtn.state = data.candidates.length > 1 ? 'normal' : 'grey';
+            nextBtn.state = (!this.hiring && data.candidates.length > 1) ? 'normal' : 'grey';
         }
         const hireBtn = this.getButton('hire');
         if (hireBtn) {
-            hireBtn.state = candidate ? 'normal' : 'grey';
+            hireBtn.state = (!this.hiring && candidate) ? 'normal' : 'grey';
         }
 
         void this.renderCandidatePict(candidate);
     }
 
-    private executeHire(): void {
+    private async executeHire(): Promise<void> {
+        if (this.hiring) return;
         const candidate = this.stateData.candidates[this.stateData.selectedCandidateIndex];
         if (!candidate) {
             this.stateData.statusMessage = 'No mercenary candidates available for hire.';
@@ -394,12 +412,35 @@ export class HireEscortDialog extends ClassicDialog<HireEscortState> {
             return;
         }
 
-        const success = this.stateData.onHire?.(candidate);
-        if (success !== false) {
-            this.stateData.credits -= candidate.terms.hirePrice;
-            this.stateData.statusMessage = `Contract signed! ${candidate.shipType} added to your escort formation.`;
-        } else {
-            this.stateData.statusMessage = 'Unable to sign contract — fleet roster full or unavailable.';
+        this.hiring = true;
+        this.stateData.statusMessage = `Signing contract with ${candidate.shipType}...`;
+        this.refreshView();
+        try {
+            const raw = await this.stateData.onHire?.(candidate);
+            const normalized = typeof raw === 'object' && raw !== null
+                ? raw
+                : { ok: raw !== false };
+            if (normalized.credits !== undefined) {
+                this.stateData.credits = normalized.credits;
+            }
+            if (normalized.roster !== undefined) {
+                this.stateData.roster = normalized.roster;
+            }
+            if (normalized.ok) {
+                if (normalized.credits === undefined) {
+                    this.stateData.credits = Math.max(0, this.stateData.credits - candidate.terms.hirePrice);
+                }
+                const cargoTons = Math.max(0, Math.floor(candidate.cargoCapacity ?? 0));
+                this.stateData.statusMessage = normalized.message
+                    ?? (cargoTons > 0
+                        ? `Contract signed! ${candidate.shipType} joined your fleet (+${cargoTons.toLocaleString()} tons cargo).`
+                        : `Contract signed! ${candidate.shipType} added to your escort formation.`);
+            } else {
+                this.stateData.statusMessage = normalized.message
+                    ?? 'Unable to sign contract — fleet roster full or unavailable.';
+            }
+        } finally {
+            this.hiring = false;
         }
     }
 

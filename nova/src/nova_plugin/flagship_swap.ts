@@ -3,17 +3,35 @@ import { GetEntity } from 'nova_ecs/arg_types';
 import { System } from 'nova_ecs/system';
 import { Optional } from 'nova_ecs/optional';
 import { Component } from 'nova_ecs/component';
+import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
+import type { ShipData } from 'novadatainterface/ShipData';
 import { EscortContract, PlayerState, PlayerStateComponent, setCargoCapacity } from './player_state';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { CombatAuthorityComponent } from './combat_resources';
+import { isArenaMode } from './conquest_config';
+import {
+    cloneEscorts,
+    computeFleetCargoCapacitySync,
+    shipBaseCargoCapacity,
+} from './escort_terms';
+import { OutfitsStateComponent } from './outfit_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
 import { PlatformResource } from './platform_plugin';
 import { GameDataResource } from './game_data_resource';
+import type { ServerReconciliationStore } from './server_reconciliation';
 
 export interface FlagshipTransferResult {
     previousShipId: string;
     newShipId: string;
     newEscortContract: EscortContract;
+}
+
+interface FlagshipTransferOptions {
+    newShipData?: ShipData;
+    previousShipData?: ShipData;
+    gameData?: GameDataInterface;
+    reconciliation?: ServerReconciliationStore;
+    ownerPeer?: string;
 }
 
 /**
@@ -28,6 +46,7 @@ export function transferFlagship(
     newShipId: string,
     playerUuid: string,
     maxEscorts = 6,
+    options?: FlagshipTransferOptions,
 ): FlagshipTransferResult {
     const previousShipId = playerState.shipId;
     playerState.shipId = newShipId;
@@ -40,15 +59,51 @@ export function transferFlagship(
     };
 
     const currentEscorts = playerState.escorts ?? [];
-    if (currentEscorts.length < maxEscorts) {
+    const addedEscort = currentEscorts.length < maxEscorts;
+    if (addedEscort) {
         playerState.escorts = [...currentEscorts, newEscortContract];
     }
+
+    const newHull = options?.newShipData
+        ?? options?.gameData?.data.Ship.getCached?.(newShipId);
+    const prevHull = options?.previousShipData
+        ?? entity.components.get(ShipDataComponent)
+        ?? options?.gameData?.data.Ship.getCached?.(previousShipId);
+    if (newHull) {
+        const computed = computeFleetCargoCapacitySync(
+            newHull,
+            Object.entries(newHull.outfits),
+            playerState.escorts,
+            id => options?.gameData?.data.Outfit.getCached?.(id),
+            id => {
+                if (id === previousShipId && prevHull) return prevHull;
+                if (id === newShipId) return newHull;
+                return options?.gameData?.data.Ship.getCached?.(id);
+            },
+        );
+        if (computed.complete) {
+            setCargoCapacity(playerState, computed.total);
+        } else {
+            const delta = shipBaseCargoCapacity(newHull)
+                - (addedEscort ? 0 : shipBaseCargoCapacity(prevHull));
+            setCargoCapacity(playerState, Math.max(shipBaseCargoCapacity(newHull), playerState.cargoCapacity + delta));
+        }
+    }
+
     entity.components.set(PlayerStateComponent, playerState);
 
     const auth = entity.components.get(CombatAuthorityComponent);
-    if (auth) {
+    if (auth && !auth.retired) {
         auth.balance.shipId = newShipId;
+        auth.state.shipId = newShipId;
+        auth.state.escorts = cloneEscorts(playerState.escorts);
+        auth.state.cargoCapacity = playerState.cargoCapacity;
+        auth.escortsRevision = auth.balance.revision + 1;
         auth.commit();
+        auth.project(entity);
+    }
+    if (options?.ownerPeer && options.ownerPeer !== 'server') {
+        options.reconciliation?.requestPlayerStateEcho(options.ownerPeer);
     }
 
     return {
@@ -84,24 +139,50 @@ export const RefreshChangedHullSystem = new System({
 
 /**
  * The owner adopts a hull the server assigned through its PlayerState, and
- * keeps the pilot's cargo capacity in step with the hull being flown.
+ * keeps the pilot's fleet cargo capacity (hull + outfits + escorts) in step
+ * in Story Co-op while leaving Arena capacity strictly server-authoritative.
  */
 export const AdoptServerHullSystem = new System({
     name: 'AdoptServerHullSystem',
     args: [PlayerShipSelector, PlayerStateComponent, ShipComponent,
-        Optional(ShipDataComponent), PlatformResource, GameDataResource,
+        Optional(ShipDataComponent), Optional(OutfitsStateComponent),
+        PlatformResource, GameDataResource,
         GetEntity] as const,
-    step(_player, state, ship, shipData, platform, gameData, entity) {
+    step(_player, state, ship, shipData, outfits, platform, gameData, entity) {
         if (platform !== 'browser' || !state.shipId) return;
         if (ship.id !== state.shipId) {
             entity.components.set(ShipComponent, { id: state.shipId });
             return;
         }
-        const capacity = shipData?.id === state.shipId
-            ? shipData.cargoCapacity
-            : gameData.data.Ship.getCached?.(state.shipId)?.cargoCapacity;
-        if (capacity !== undefined && state.cargoCapacity !== Math.floor(capacity)) {
-            setCargoCapacity(state, capacity);
+        if (isArenaMode(state)) return;
+        const hull = shipData?.id === state.shipId
+            ? shipData
+            : gameData.data.Ship.getCached?.(state.shipId);
+        if (!hull) return;
+        const outfitEntries = outfits
+            ? [...outfits.entries()].map(([id, val]) => [id, val.count] as const)
+            : Object.entries(hull.outfits);
+        const computed = computeFleetCargoCapacitySync(
+            hull,
+            outfitEntries,
+            state.escorts,
+            id => {
+                const cached = gameData.data.Outfit.getCached?.(id);
+                if (!cached) {
+                    void gameData.data.Outfit.get(id).catch(() => {});
+                }
+                return cached;
+            },
+            id => {
+                const cached = gameData.data.Ship.getCached?.(id);
+                if (!cached) {
+                    void gameData.data.Ship.get(id).catch(() => {});
+                }
+                return cached;
+            },
+        );
+        if (computed.complete && state.cargoCapacity !== computed.total) {
+            setCargoCapacity(state, computed.total);
         }
     },
 });

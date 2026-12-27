@@ -657,4 +657,117 @@ describe('Retail PICT 8507 Pilot Directory, HireEscort, Gamble, and Comms regres
             globalThis.fetch = prevFetch;
         }
     });
+
+    it('shows escort Cargo Hold in HireEscortDialog and increases cargoCapacity on both offline and server-authoritative hires', async () => {
+        const gameData = stubGameData();
+        (gameData as any).textureFromPictAsync = async () => PIXI.Texture.EMPTY;
+
+        const shuttle = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            name: 'Shuttle',
+            cargoCapacity: 10,
+            cost: 10_000,
+            hireRandom: 0,
+            displayWeight: 1,
+            pict: 'nova:5128',
+        };
+        const cargoDrone = {
+            ...getDefaultShipData(),
+            id: 'nova:130',
+            name: 'Cargo Drone',
+            cargoCapacity: 10,
+            cost: 2_000,
+            hireRandom: 100,
+            displayWeight: 2,
+            pict: 'nova:5130',
+        };
+        const earth = { ...getDefaultPlanetData(), id: 'nova:128', name: 'Earth', techLevel: 10, inhabited: true, hasBar: true };
+        gameData.data.Ship.map.set(shuttle.id, shuttle);
+        gameData.data.Ship.map.set(cargoDrone.id, cargoDrone);
+        gameData.data.Planet.map.set(earth.id, earth);
+        const baseIds = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(gameData), 'ids')!.get!;
+        Object.defineProperty(gameData, 'ids', {
+            configurable: true,
+            get: async () => ({ ...await baseIds.call(gameData), Ship: [shuttle.id, cargoDrone.id], Planet: [earth.id] }),
+        });
+
+        // 1) Offline fallback updates cargoCapacity (10 -> 20) and renders "+10 tons" in specs column
+        const offlineState = createInitialPlayerState();
+        offlineState.shipId = shuttle.id;
+        offlineState.cargoCapacity = 10;
+        offlineState.credits = 50_000;
+        const offlineShip = new Entity('offline-ship').addComponent(PlayerStateComponent, offlineState);
+        const bar = new Bar(gameData as any, earth.id, EMPTY);
+        (bar as any).barOpen = true;
+        (bar as any).setInput(offlineShip);
+
+        const offlineOpen = (bar as any).openHireEscort();
+        await new Promise(r => setTimeout(r, 20));
+        const hireDialog: HireEscortDialog = (bar as any).hireDialog;
+        const specTexts = ((hireDialog as any).specsContainer as PIXI.Container).children
+            .filter((c): c is PIXI.Text => c instanceof PIXI.Text)
+            .map(t => t.text);
+        expect(specTexts).toContain('Cargo Hold:');
+        expect(specTexts).toContain('+10 tons');
+
+        hireDialog.getButton('hire')!.click.next(undefined);
+        await new Promise(r => setTimeout(r, 20));
+        expect(offlineState.escorts?.length).toBe(1);
+        expect(offlineState.cargoCapacity).toBe(20);
+        expect((hireDialog as any).statusTextNode.text).toContain('+10 tons cargo');
+
+        hireDialog.getButton('done')!.click.next(undefined);
+        await offlineOpen;
+
+        // 2) Online multiplayer path routes through /player/combat/shop action='hire_escort' and updates cargoCapacity & roster live
+        const prevFetch = globalThis.fetch;
+        const requests: Array<{ action?: string; item?: string }> = [];
+        try {
+            (globalThis as { fetch?: typeof fetch }).fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+                const body = JSON.parse(String(init?.body ?? '{}'));
+                requests.push({ action: body.action, item: body.item });
+                return {
+                    ok: true,
+                    status: 200,
+                    json: async () => ({
+                        balance: { shipId: shuttle.id, fuel: 300, ammo: {}, revision: 2 },
+                        credits: 49_000,
+                        landed: earth.id,
+                        escorts: [{ id: 'nova:130:server', shipId: cargoDrone.id, dailyPay: 100 }],
+                        cargoCapacity: 20,
+                    }),
+                } as unknown as Response;
+            }) as typeof fetch;
+
+            const onlineState = createInitialPlayerState();
+            onlineState.gameMode = 'ffa_mega';
+            onlineState.shipId = shuttle.id;
+            onlineState.cargoCapacity = 10;
+            onlineState.credits = 50_000;
+            onlineState.combatResources = { shipId: shuttle.id, fuel: 300, ammo: {}, revision: 1 };
+            const onlineShip = new Entity('online-ship').addComponent(PlayerStateComponent, onlineState);
+            (bar as any).setInput(onlineShip);
+
+            const onlineOpen = (bar as any).openHireEscort();
+            await new Promise(r => setTimeout(r, 20));
+            hireDialog.getButton('hire')!.click.next(undefined);
+            await new Promise(r => setTimeout(r, 20));
+
+            expect(requests).toEqual([{ action: 'hire_escort', item: cargoDrone.id }]);
+            expect(onlineState.credits).toBe(49_000);
+            expect(onlineState.cargoCapacity).toBe(20);
+            expect(onlineState.escorts).toEqual([{ id: 'nova:130:server', shipId: cargoDrone.id, dailyPay: 100 }]);
+            const termsTexts = ((hireDialog as any).termsContainer as PIXI.Container).children
+                .filter((c): c is PIXI.Text => c instanceof PIXI.Text)
+                .map(t => t.text);
+            expect(termsTexts).toContain(`1 / ${MAXIMUM_ESCORTS} escorts`);
+
+            hireDialog.getButton('done')!.click.next(undefined);
+            await onlineOpen;
+        } finally {
+            globalThis.fetch = prevFetch;
+            bar.destroy();
+        }
+    });
 });

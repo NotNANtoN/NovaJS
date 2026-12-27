@@ -447,13 +447,13 @@ class GameDataServer {
                 if (typeof token !== 'string' || decoded._tag === 'Left'
                     || typeof req.body?.planet !== 'string'
                     || !Number.isSafeInteger(req.body?.revision)
-                    || !['open', 'close', 'buy', 'sell', 'ship', 'refuel', 'recover', 'sync', 'grant', 'sell_hangar'].includes(req.body?.action)
+                    || !['open', 'close', 'buy', 'sell', 'ship', 'refuel', 'recover', 'sync', 'grant', 'sell_hangar', 'hire_escort'].includes(req.body?.action)
                     || req.body?.item !== undefined && typeof req.body.item !== 'string'
                     || req.body?.quantity !== undefined && (!Number.isSafeInteger(req.body.quantity) || req.body.quantity <= 0)
-                    || req.body?.action === 'sell_hangar' && typeof req.body?.item !== 'string'
+                    || (req.body?.action === 'sell_hangar' || req.body?.action === 'hire_escort') && typeof req.body?.item !== 'string'
                     || req.body?.action === 'grant' && (typeof req.body?.item !== 'string' || !isShipGrantSource(req.body?.source))
                     || req.body?.source !== undefined && !isShipGrantSource(req.body.source)
-                    || req.body?.resolveAction !== undefined && !['open', 'close', 'buy', 'sell', 'ship', 'refuel', 'grant', 'sell_hangar'].includes(req.body.resolveAction)) {
+                    || req.body?.resolveAction !== undefined && !['open', 'close', 'buy', 'sell', 'ship', 'refuel', 'grant', 'sell_hangar', 'hire_escort'].includes(req.body.resolveAction)) {
                     res.status(400).send('Invalid combat transaction');
                     return;
                 }

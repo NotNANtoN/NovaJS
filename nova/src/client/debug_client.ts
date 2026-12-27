@@ -10,6 +10,7 @@ import {
     CONQUEST_STARTING_SHIP_ID,
     ensureConquestPocketState,
 } from '../nova_plugin/conquest_config';
+import { loadFleetCargoCapacity } from '../nova_plugin/escort_terms';
 import {
     abortMission,
     acceptMission,
@@ -180,7 +181,15 @@ export class DebugClient {
         const { entity } = this.requirePlayer();
         this.applyReceipt(result);
         const state = entity.components.get(PlayerStateComponent);
-        if (state) setCargoCapacity(state, hull.cargoCapacity);
+        if (state) {
+            const fleetCap = await loadFleetCargoCapacity(
+                hull,
+                Object.entries(hull.outfits),
+                state.escorts,
+                this.host.gameData,
+            );
+            setCargoCapacity(state, fleetCap);
+        }
         // Hull data before Ship so Ship-keyed providers read the new hull;
         // then the stock loadout, like a shipyard purchase.
         entity.components.set(ShipDataComponent, hull);
@@ -278,6 +287,7 @@ export class DebugClient {
                         ?? nextState.currentSystem;
                     nextState.shipId = starterHull.id;
                     nextState.holds = [];
+                    nextState.escorts = [];
                     nextState.activeMissions = [];
                     nextState.kills = 0;
                     setCargoCapacity(nextState, starterHull.cargoCapacity);

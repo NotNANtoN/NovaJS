@@ -53,7 +53,8 @@ describe('networked flagship swap', () => {
         const me = client.entities.get('me')!;
         expect(me.components.get(ShipComponent)?.id).toBe('nova:140');
         expect(me.components.get(ShipDataComponent)?.name).toBe('Pegasus');
-        expect(me.components.get(PlayerStateComponent)?.cargoCapacity).toBe(60);
+        // Pegasus flagship (60t) + previous Shuttle reassigned to escort fleet (10t) = 70t fleet cargo
+        expect(me.components.get(PlayerStateComponent)?.cargoCapacity).toBe(70);
         expect(serverShip.components.get(ShipDataComponent)?.name).toBe('Pegasus');
     // 120 simulated network steps; slower CI runners exceed the 5 s default.
     }, 60_000);

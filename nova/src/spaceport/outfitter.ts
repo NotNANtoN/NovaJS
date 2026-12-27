@@ -13,8 +13,10 @@ import {
 } from '../nova_plugin/conquest_cargo';
 import { isArenaMode } from '../nova_plugin/conquest_config';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
+import { loadFleetCargoCapacity } from '../nova_plugin/escort_terms';
 import { isVellosHullId } from '../nova_plugin/fuel';
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
+import { setCargoCapacity } from '../nova_plugin/player_state';
 import {
     classifyOutfitCategory,
     classifyUpgradeSubcategory,
@@ -468,6 +470,15 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
     }
 
     private async commitOutfitTrade(soundId: string, selectedId?: string): Promise<void> {
+        if (this.playerState && this.shipData && (!this.playerState.combatResources || !isArenaMode(this.playerState))) {
+            const fleetCap = await loadFleetCargoCapacity(
+                this.shipData,
+                this.outfits.entries(),
+                this.playerState.escorts,
+                this.gameData,
+            );
+            setCargoCapacity(this.playerState, fleetCap);
+        }
         this.setFeedback('');
         this.playUiSound(soundId);
         this.itemGrid?.setCounts(this.outfits);

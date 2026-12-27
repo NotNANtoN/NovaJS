@@ -2,7 +2,7 @@ import { PlanetData } from 'novadatainterface/PlanetData';
 import * as PIXI from 'pixi.js';
 import { Observable, Subscription } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
-import { combatShopTransaction } from '../nova_plugin/combat_resources';
+import { CombatShopResult, combatShopTransaction } from '../nova_plugin/combat_resources';
 import { Bits64 } from '../nova_plugin/contribute';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { OutfitsState } from '../nova_plugin/outfit_plugin';
@@ -21,7 +21,7 @@ export interface ShopGridItem {
 }
 
 export type ShopTransactionResult =
-    | { readonly ok: true }
+    | { readonly ok: true; readonly result?: CombatShopResult }
     | { readonly ok: false; readonly error: unknown };
 
 const GRID_POSITION = { x: -373, y: -153 } as const;
@@ -180,14 +180,14 @@ export abstract class ShopMenuBase<
         rejectLabel: string,
     ): Promise<ShopTransactionResult> {
         try {
-            await combatShopTransaction(
+            const result = await combatShopTransaction(
                 this.playerState!,
                 this.planetData!.id,
                 action,
                 itemId,
                 outfits,
             );
-            return { ok: true };
+            return { ok: true, result };
         } catch (error) {
             console.warn(rejectLabel, error);
             return { ok: false, error };

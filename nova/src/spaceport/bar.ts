@@ -4,10 +4,13 @@ import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { resourceId } from '../common/resource_id';
 import { isArenaMode, isFfaMegaMode } from '../nova_plugin/conquest_config';
+import { combatShopTransaction } from '../nova_plugin/combat_resources';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
-import { MAXIMUM_ESCORTS } from '../nova_plugin/escort_terms';
+import { loadFleetCargoCapacity, MAXIMUM_ESCORTS } from '../nova_plugin/escort_terms';
 import { getMegaHubSpec } from '../nova_plugin/mega_system_hubs';
-import { PlayerState, PlayerStateComponent } from '../nova_plugin/player_state';
+import { OutfitsStateComponent } from '../nova_plugin/outfit_plugin';
+import { PlayerState, PlayerStateComponent, setCargoCapacity } from '../nova_plugin/player_state';
+import { ShipDataComponent } from '../nova_plugin/ship_plugin';
 import {
     BarChatSnapshotDto,
     fetchBarChatSnapshot,
@@ -650,18 +653,87 @@ export class Bar extends MissionBoard {
                 roster,
                 candidates,
                 selectedCandidateIndex: 0,
-                onHire: (candidate) => {
-                    if (roster.length >= MAXIMUM_ESCORTS) {
-                        return false;
+                onHire: async (candidate) => {
+                    const liveState = this.input?.components?.get(PlayerStateComponent) ?? playerState;
+                    const currentEscorts = liveState.escorts ?? [];
+                    if (currentEscorts.length >= MAXIMUM_ESCORTS) {
+                        return {
+                            ok: false,
+                            credits: liveState.credits ?? 0,
+                            roster: currentEscorts,
+                            message: `Fleet roster full! Maximum of ${MAXIMUM_ESCORTS} escorts allowed.`,
+                        };
                     }
-                    playerState.credits = Math.max(0, (playerState.credits ?? 0) - candidate.terms.hirePrice);
-                    roster.push({
+                    if (liveState.combatResources) {
+                        try {
+                            const outfits = this.input?.components?.get(OutfitsStateComponent);
+                            await combatShopTransaction(
+                                liveState,
+                                this.currentPlanetId,
+                                'hire_escort',
+                                candidate.id,
+                                outfits,
+                            );
+                            this.onUpdateShip?.(this.input);
+                            return {
+                                ok: true,
+                                credits: liveState.credits ?? 0,
+                                roster: liveState.escorts ?? [],
+                            };
+                        } catch (error) {
+                            const message = error instanceof Error && error.message
+                                ? error.message
+                                : 'Unable to sign contract — rejected by spaceport control.';
+                            console.warn('Escort hire transaction rejected:', error);
+                            this.onUpdateShip?.(this.input);
+                            return {
+                                ok: false,
+                                credits: liveState.credits ?? 0,
+                                roster: liveState.escorts ?? [],
+                                message,
+                            };
+                        }
+                    }
+                    if ((liveState.credits ?? 0) < candidate.terms.hirePrice) {
+                        return {
+                            ok: false,
+                            credits: liveState.credits ?? 0,
+                            roster: currentEscorts,
+                            message: `Insufficient credits! You need ${candidate.terms.hirePrice.toLocaleString()} cr.`,
+                        };
+                    }
+                    liveState.credits = Math.max(0, (liveState.credits ?? 0) - candidate.terms.hirePrice);
+                    const nextRoster = (liveState.escorts ??= []);
+                    nextRoster.push({
                         id: `${candidate.id}:${Date.now()}`,
                         shipId: candidate.id,
                         dailyPay: candidate.terms.dailyPay,
                     });
+                    const shipData = this.input?.components?.get(ShipDataComponent)
+                        ?? (liveState.shipId
+                            ? await this.gameData.data.Ship.get(liveState.shipId).catch(() => undefined)
+                            : undefined);
+                    if (shipData) {
+                        const outfits = this.input?.components?.get(OutfitsStateComponent);
+                        const outfitEntries = outfits
+                            ? [...outfits.entries()].map(([id, val]) => [id, val.count] as const)
+                            : Object.entries(shipData.outfits);
+                        const fleetCap = await loadFleetCargoCapacity(
+                            shipData,
+                            outfitEntries,
+                            nextRoster,
+                            this.gameData,
+                        );
+                        setCargoCapacity(liveState, fleetCap);
+                    } else if (candidate.cargoCapacity && candidate.cargoCapacity > 0) {
+                        setCargoCapacity(liveState, (liveState.cargoCapacity ?? 0) + candidate.cargoCapacity);
+                    }
                     this.onUpdateShip?.(this.input);
-                    return true;
+                    return {
+                        ok: true,
+                        credits: liveState.credits ?? 0,
+                        roster: nextRoster,
+                    };
                 },
             });
         } finally {

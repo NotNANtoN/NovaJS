@@ -346,10 +346,11 @@ export class PlayerStore implements PlayerStorePort {
         if (rebaseCombat && previous?.combatResources
             && persistedState.combatResources?.revision !== previous.combatResources.revision) {
             // The pending flight snapshot predates an authoritative spend or
-            // Arena cargo mutation. Keep mission progress, not stale balances.
+            // escort mutation. Keep mission progress, not stale balances.
             persistedState.credits = previous.credits;
-            if (isArenaMode(previous)) {
-                persistedState.holds = previous.holds.map(hold => ({ ...hold }));
+            if (previous.escorts !== undefined) {
+                persistedState.escorts = previous.escorts.map(e => ({ ...e }));
+                persistedState.cargoCapacity = previous.cargoCapacity;
             }
         }
         // Whole-state saves are a legacy client projection, not authority to
@@ -361,6 +362,16 @@ export class PlayerStore implements PlayerStorePort {
             persistedState.combatResources = copyCombatResources(previous.combatResources);
             persistedState.fuel = previous.combatResources.fuel;
             persistedState.shipId = previous.combatResources.shipId;
+            if (isArenaMode(previous)) {
+                persistedState.credits = previous.credits;
+                persistedState.holds = previous.holds.map(hold => ({ ...hold }));
+                persistedState.cargoCapacity = previous.cargoCapacity;
+                if (previous.escorts !== undefined) {
+                    persistedState.escorts = previous.escorts.map(e => ({ ...e }));
+                } else {
+                    delete persistedState.escorts;
+                }
+            }
             if (previous.planetHangar !== undefined) {
                 persistedState.planetHangar = clonePlanetHangar(previous.planetHangar);
             } else {
@@ -453,6 +464,8 @@ export class PlayerStore implements PlayerStorePort {
         holds?: PersistentPlayerState['holds'],
         planetHangar?: PersistentPlayerState['planetHangar'],
         gameMode?: PersistentPlayerState['gameMode'],
+        escorts?: PersistentPlayerState['escorts'],
+        cargoCapacity?: number,
     ): number {
         this.assertWritable(token);
         if (!CombatResourcesCodec.is(balance)) throw new Error('Invalid combat balances');
@@ -481,6 +494,16 @@ export class PlayerStore implements PlayerStorePort {
                     ? { originSystemId: hold.originSystemId }
                     : {}),
             }));
+        }
+        if (escorts !== undefined) {
+            player.escorts = escorts.map(contract => ({
+                id: contract.id,
+                shipId: contract.shipId,
+                dailyPay: Math.max(0, Math.floor(contract.dailyPay)),
+            }));
+        }
+        if (cargoCapacity !== undefined && Number.isFinite(cargoCapacity) && cargoCapacity >= 0) {
+            player.cargoCapacity = Math.floor(cargoCapacity);
         }
         if (planetHangar !== undefined) {
             const cleanHangar = clonePlanetHangar(planetHangar);
@@ -614,6 +637,7 @@ export class PlayerStore implements PlayerStorePort {
             if (isArenaMode(player) || isArenaMode(restored)) {
                 restored.holds = player.holds.map(hold => ({ ...hold }));
                 restored.cargoCapacity = player.cargoCapacity;
+                restored.escorts = (player.escorts ?? []).map(contract => ({ ...contract }));
             }
             if (player.planetHangar !== undefined) {
                 restored.planetHangar = clonePlanetHangar(player.planetHangar);
@@ -634,6 +658,7 @@ export class PlayerStore implements PlayerStorePort {
                 restored.credits = player.credits;
                 restored.holds = player.holds.map(hold => ({ ...hold }));
                 restored.cargoCapacity = player.cargoCapacity;
+                restored.escorts = (player.escorts ?? []).map(contract => ({ ...contract }));
             }
             delete restored.combatResources;
         }

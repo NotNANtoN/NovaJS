@@ -42,7 +42,10 @@ import {
 } from './escort_plugin';
 import { NpcAIComponent } from './npc_plugin';
 import { PlatformResource } from './platform_plugin';
-import { PlayerStateComponent, createInitialPlayerState } from './player_state';
+import { PlayerStateComponent, PlayerStorePort, createInitialPlayerState } from './player_state';
+import { CombatAuthorityComponent, CombatLedger, copyCombatResources } from './combat_resources';
+import { ServerReconciliationResource } from './server_reconciliation';
+import { ShipDataComponent } from './ship_plugin';
 import { TargetComponent } from './target_component';
 import { InitiateJumpEvent } from './jump_plugin';
 import { ChooseRandomTargetComponent } from './npc_plugin';
@@ -222,6 +225,76 @@ describe('HandleEscortDestruction', () => {
         expect(player.components.get(EscortRosterComponent)?.contracts).toEqual([
             { id: 'contract-2', shipId: 'nova:130', dailyPay: 100 },
         ]);
+    });
+
+    it('reduces fleet cargoCapacity, trims excess non-mission cargo while preserving mission cargo, and syncs CombatAuthority', async () => {
+        const world = await escortTestWorld('escort-destruction-cargo-test');
+        const gameData = new MockGameData();
+        const shuttle = { ...getDefaultShipData(), id: 'nova:128', name: 'Shuttle', cargoCapacity: 10 };
+        const drone = { ...getDefaultShipData(), id: 'nova:130', name: 'Cargo Drone', cargoCapacity: 10 };
+        gameData.data.Ship.map.set(shuttle.id, shuttle);
+        gameData.data.Ship.map.set(drone.id, drone);
+        // Warm cache so sync lookups hit
+        await gameData.data.Ship.get(shuttle.id);
+        await gameData.data.Ship.get(drone.id);
+        world.resources.set(GameDataResource, gameData);
+
+        const state = createInitialPlayerState();
+        state.gameMode = 'ffa_mega';
+        state.shipId = shuttle.id;
+        state.escorts = [
+            { id: 'drone-1', shipId: drone.id, dailyPay: 100 },
+            { id: 'drone-2', shipId: drone.id, dailyPay: 100 },
+        ];
+        state.cargoCapacity = 30;
+        state.holds = [
+            { commodity: 'Mission Supplies', tons: 8, isMissionCargo: true },
+            { commodity: 'Refined Metal', tons: 18, isMissionCargo: false },
+        ];
+
+        const store = {
+            get: async () => structuredClone(state),
+            saveCombatResources: () => 1,
+        } as unknown as PlayerStorePort;
+        const ledger = new CombatLedger(store, gameData);
+        const authority = await ledger.get('pilot-drone-loss', 'ffa_mega');
+        authority.state.holds = state.holds.map(h => ({ ...h }));
+        state.combatResources = copyCombatResources(authority.balance);
+        world.resources.set(ServerReconciliationResource, ledger.reconciliation);
+
+        const player = new Entity('player')
+            .addComponent(PlayerStateComponent, state)
+            .addComponent(ShipDataComponent, shuttle)
+            .addComponent(CombatAuthorityComponent, authority)
+            .addComponent(EscortRosterComponent, { contracts: [...state.escorts] })
+            .addComponent(MultiplayerData, { owner: 'client-1' });
+
+        const escort = new Entity('escort-drone-1')
+            .addComponent(HiredEscortComponent, {
+                ownerUuid: 'player',
+                contractId: 'drone-1',
+                slot: 0,
+            })
+            .addComponent(ShipDataComponent, drone)
+            .addComponent(MultiplayerData, { owner: 'server' });
+
+        world.entities.set('player', player);
+        world.entities.set('escort-drone-1', escort);
+
+        world.emitNow(DeathEvent, { time: 1000, delta_ms: 16, delta_s: 0.016, frame: 1 }, ['escort-drone-1']);
+
+        const updated = player.components.get(PlayerStateComponent)!;
+        expect(updated.escorts).toEqual([{ id: 'drone-2', shipId: drone.id, dailyPay: 100 }]);
+        expect(updated.cargoCapacity).toBe(20);
+        // 8t mission cargo preserved intact; 18t non-mission cargo trimmed to 12t (8 + 12 = 20t cap)
+        expect(updated.holds).toEqual([
+            { commodity: 'Mission Supplies', tons: 8, isMissionCargo: true },
+            { commodity: 'Refined Metal', tons: 12, isMissionCargo: false },
+        ]);
+        expect(authority.state.escorts).toEqual([{ id: 'drone-2', shipId: drone.id, dailyPay: 100 }]);
+        expect(authority.state.cargoCapacity).toBe(20);
+        expect(authority.state.holds).toEqual(updated.holds);
+        expect(ledger.reconciliation.takePlayerStateEcho('client-1')).toBeTrue();
     });
 });
 

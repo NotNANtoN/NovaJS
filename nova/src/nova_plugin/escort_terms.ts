@@ -1,5 +1,12 @@
-import { ShipData } from 'novadatainterface/ShipData';
-import { EscortHireTerms } from './escort_plugin';
+import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
+import type { PlanetData } from 'novadatainterface/PlanetData';
+import type { ShipData } from 'novadatainterface/ShipData';
+import { fnv1aPercent } from '../common/hash';
+import { sameResourceId } from '../common/resource_id';
+import { isArenaMode, isFfaMegaMode } from './conquest_config';
+import type { EscortHireTerms } from './escort_plugin';
+import { applyMegaHubPlanetOverrides } from './mega_system_hubs';
+import type { CargoHold, EscortContract, PlayerState } from './player_state';
 
 /**
  * What it costs to hire and keep an escort.
@@ -18,6 +25,8 @@ import { EscortHireTerms } from './escort_plugin';
  */
 export const HIRE_PRICE_FRACTION = 0.1;
 export const DAILY_PAY_FRACTION = 0.01;
+const MIN_BAR_ESCORT_SHIP_COST = 10_000;
+export const MAX_BAR_ESCORT_CANDIDATES = 6;
 
 /**
  * The Bible does not state a maximum either, only that the escort dialog
@@ -44,4 +53,321 @@ export function escortTerms(
         hirePrice: hirePrice(ship),
         dailyPay: dailyPay(ship),
     };
+}
+
+/** Canonical Spaceport Bar escort hire terms (shared by client Bar UI and server CombatLedger). */
+export function barEscortHireTerms(
+    ship: Pick<ShipData, 'id' | 'cost'>,
+): EscortHireTerms {
+    const cost = Math.max(MIN_BAR_ESCORT_SHIP_COST, Math.floor(ship.cost));
+    return escortTerms(ship.id, { cost });
+}
+
+export function cloneEscorts(
+    escorts: readonly EscortContract[] | undefined,
+): EscortContract[] {
+    if (!escorts || escorts.length === 0) {
+        return [];
+    }
+    return escorts.map(contract => ({
+        id: contract.id,
+        shipId: contract.shipId,
+        dailyPay: Math.max(0, Math.floor(contract.dailyPay)),
+    }));
+}
+
+export function escortsEqual(
+    a: readonly EscortContract[] | undefined,
+    b: readonly EscortContract[] | undefined,
+): boolean {
+    const left = a ?? [];
+    const right = b ?? [];
+    if (left.length !== right.length) {
+        return false;
+    }
+    for (let i = 0; i < left.length; i++) {
+        if (
+            left[i]!.id !== right[i]!.id
+            || !sameResourceId(left[i]!.shipId, right[i]!.shipId)
+            || left[i]!.dailyPay !== right[i]!.dailyPay
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+export type CargoBearingShip = {
+    readonly cargoCapacity?: number;
+    readonly physics?: { readonly freeCargo?: number };
+};
+
+export type CargoModifyingOutfit = {
+    readonly physics?: { readonly freeCargo?: number };
+};
+
+export function shipBaseCargoCapacity(ship: CargoBearingShip | undefined): number {
+    if (!ship) {
+        return 0;
+    }
+    const raw = ship.cargoCapacity ?? ship.physics?.freeCargo ?? 0;
+    return Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
+}
+
+/**
+ * Sum cargo hold capacities of all active hired/captured escorts synchronously
+ * using a cached/preloaded ship lookup. Returns `complete: false` if any
+ * escort ship definition was not yet cached so callers can avoid clobbering
+ * an already-known cargo capacity during cold cache ticks.
+ */
+export function computeEscortCargoSync(
+    escorts: readonly EscortContract[] | undefined,
+    resolveShip: (shipId: string) => CargoBearingShip | undefined,
+): { total: number; complete: boolean } {
+    if (!escorts || escorts.length === 0) {
+        return { total: 0, complete: true };
+    }
+    let total = 0;
+    let complete = true;
+    for (const contract of escorts) {
+        const ship = resolveShip(contract.shipId);
+        if (!ship) {
+            complete = false;
+            continue;
+        }
+        total += shipBaseCargoCapacity(ship);
+    }
+    return { total, complete };
+}
+
+/**
+ * Compute total fleet cargo capacity synchronously:
+ * flagship base hull + flagship outfit cargo expansions + active escorts' hulls.
+ */
+export function computeFleetCargoCapacitySync(
+    hull: CargoBearingShip,
+    outfits: Iterable<readonly [string, number]>,
+    escorts: readonly EscortContract[] | undefined,
+    resolveOutfit: (outfitId: string) => CargoModifyingOutfit | undefined,
+    resolveShip: (shipId: string) => CargoBearingShip | undefined,
+): { total: number; complete: boolean } {
+    let total = shipBaseCargoCapacity(hull);
+    let complete = true;
+    for (const [id, count] of outfits) {
+        if (!Number.isFinite(count) || count <= 0) continue;
+        const outfit = resolveOutfit(id);
+        if (!outfit) {
+            complete = false;
+            continue;
+        }
+        const freeCargo = outfit.physics?.freeCargo;
+        if (typeof freeCargo === 'number' && Number.isFinite(freeCargo)) {
+            total += freeCargo * Math.floor(count);
+        }
+    }
+    const escortCargo = computeEscortCargoSync(escorts, resolveShip);
+    total += escortCargo.total;
+    return {
+        total: Math.max(0, Math.floor(total)),
+        complete: complete && escortCargo.complete,
+    };
+}
+
+/**
+ * Async canonical fleet cargo capacity calculation loading any uncached outfit
+ * or escort ship catalog entries from `gameData`.
+ */
+export async function loadFleetCargoCapacity(
+    hull: CargoBearingShip,
+    outfits: Iterable<readonly [string, number]>,
+    escorts: readonly EscortContract[] | undefined,
+    gameData: Pick<GameDataInterface, 'data'>,
+): Promise<number> {
+    let total = shipBaseCargoCapacity(hull);
+    const outfitEntries = [...outfits].filter(([, count]) => Number.isFinite(count) && count > 0);
+    const escortList = escorts ?? [];
+    const [loadedOutfits, loadedEscorts] = await Promise.all([
+        Promise.all(outfitEntries.map(async ([id, count]) => {
+            try {
+                const outfit = await gameData.data.Outfit.get(id);
+                return [outfit, Math.floor(count)] as const;
+            } catch {
+                return undefined;
+            }
+        })),
+        Promise.all(escortList.map(async contract => {
+            try {
+                return await gameData.data.Ship.get(contract.shipId);
+            } catch {
+                return undefined;
+            }
+        })),
+    ]);
+    for (const entry of loadedOutfits) {
+        if (!entry) continue;
+        const [outfit, count] = entry;
+        const freeCargo = outfit.physics?.freeCargo;
+        if (typeof freeCargo === 'number' && Number.isFinite(freeCargo)) {
+            total += freeCargo * count;
+        }
+    }
+    for (const escortShip of loadedEscorts) {
+        if (!escortShip) continue;
+        total += shipBaseCargoCapacity(escortShip);
+    }
+    return Math.max(0, Math.floor(total));
+}
+
+/**
+ * When an escort is destroyed and total cargo now exceeds remaining fleet
+ * capacity, jettison/lose excess non-mission cargo (preserving mission cargo)
+ * down to `maxCapacity`, matching EV Nova's escort-hold loss rules.
+ */
+export function trimExcessNonMissionCargo(
+    holds: readonly CargoHold[],
+    maxCapacity: number,
+): { holds: CargoHold[]; trimmedTons: number } {
+    const cap = Math.max(0, Math.floor(maxCapacity));
+    const cloned = holds.map(h => ({ ...h }));
+    let totalUsed = 0;
+    for (const hold of cloned) {
+        totalUsed += Math.max(0, Math.floor(hold.tons));
+    }
+    let excess = totalUsed - cap;
+    if (excess <= 0) {
+        return { holds: cloned, trimmedTons: 0 };
+    }
+    let trimmedTons = 0;
+    for (let i = cloned.length - 1; i >= 0 && excess > 0; i--) {
+        const hold = cloned[i]!;
+        if (hold.isMissionCargo) {
+            continue;
+        }
+        const removable = Math.min(Math.max(0, Math.floor(hold.tons)), excess);
+        if (removable <= 0) continue;
+        hold.tons -= removable;
+        excess -= removable;
+        trimmedTons += removable;
+        if (hold.tons <= 0) {
+            cloned.splice(i, 1);
+        }
+    }
+    return { holds: cloned, trimmedTons };
+}
+
+function isBarPlanetCompatibleShip(
+    ship: ShipData,
+    planet: PlanetData | undefined,
+    hasRequiredTechnologyFn: (itemTechLevel: number, planet: PlanetData) => boolean,
+): boolean {
+    if (!planet) {
+        return true;
+    }
+    if (hasRequiredTechnologyFn(ship.techLevel, planet)) {
+        return true;
+    }
+    if (planet.techLevel !== undefined && ship.techLevel >= 0 && ship.techLevel <= planet.techLevel + 2) {
+        return true;
+    }
+    return false;
+}
+
+function isBarGovernmentCompatibleShip(ship: ShipData, planet: PlanetData | undefined): boolean {
+    if (!planet || planet.government === undefined || planet.government < 0) {
+        return true;
+    }
+    return ship.inherentGovt === planet.government || ship.inherentGovt < 0;
+}
+
+function barEscortHashRank(seed: string): number {
+    let hash = 2166136261;
+    for (let i = 0; i < seed.length; i++) {
+        hash ^= seed.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+    }
+    return hash >>> 0;
+}
+
+/**
+ * Deterministic Bar escort ship selection shared between client Bar UI
+ * (`bar_escorts.ts`) and server `CombatLedger` (`hire_escort`), ensuring
+ * 100% offer/price/eligibility parity across Story, Conquest, and Sol FFA.
+ */
+export async function selectBarEscortShips(
+    gameData: GameDataInterface,
+    planetId: string,
+    playerState?: Pick<PlayerState, 'gameDate' | 'gameMode'>,
+    maxCandidates = MAX_BAR_ESCORT_CANDIDATES,
+    planetOverride?: PlanetData,
+): Promise<ShipData[]> {
+    // Load availability_core lazily so escort_terms can be imported statically
+    // by combat_resources without creating an outfit/provider initialization cycle.
+    const { hasRequiredTechnology } = await import('./availability_core');
+    const [rawPlanet, ids] = await Promise.all([
+        planetOverride ? Promise.resolve(planetOverride) : gameData.data.Planet.get(planetId).catch(() => undefined),
+        gameData.ids,
+    ]);
+    const planet = rawPlanet && playerState && isFfaMegaMode(playerState)
+        ? applyMegaHubPlanetOverrides(rawPlanet)
+        : rawPlanet;
+    const isConquest = isArenaMode(playerState);
+    const shipIds = ids.Ship.filter(id => {
+        if (id.startsWith('debug:')) return false;
+        if (!isConquest && id.startsWith('conquest:')) return false;
+        return true;
+    });
+
+    const loaded = await Promise.all(
+        shipIds.map(id => gameData.data.Ship.get(id).catch(() => undefined)),
+    );
+    const validShips = loaded.filter((ship): ship is ShipData =>
+        Boolean(ship && ship.cost > 0 && (ship.displayWeight > 0 || ship.hireRandom > 0)),
+    );
+    if (validShips.length === 0) {
+        return [];
+    }
+
+    const gameDate = Math.floor(playerState?.gameDate ?? 0);
+    const localTech = validShips.filter(s => isBarPlanetCompatibleShip(s, planet, hasRequiredTechnology));
+    const localPool = localTech.length > 0 ? localTech : validShips;
+    const localGovt = localPool.filter(s => isBarGovernmentCompatibleShip(s, planet));
+    const preferredPool = localGovt.length > 0 ? localGovt : localPool;
+
+    // 1. Authentic daily shïp/HireRandom offers from local government & tech pool
+    const hireablePool = preferredPool.filter(s => s.hireRandom > 0);
+    const dailyOffers = hireablePool.filter(ship => {
+        const chance = Math.max(0, Math.min(100, Math.floor(ship.hireRandom)));
+        const sample = fnv1aPercent(`${planetId}:${gameDate}:${ship.id}`);
+        return chance > 0 && sample >= 0 && sample < chance;
+    });
+
+    // 2. Deterministic supplemental picks if daily roll yielded few ships
+    const chosen: ShipData[] = [];
+    const seen = new Set<string>();
+    const addUnique = (ship: ShipData) => {
+        if (seen.has(ship.id) || chosen.length >= maxCandidates) return;
+        seen.add(ship.id);
+        chosen.push(ship);
+    };
+
+    const sortedDaily = [...dailyOffers].sort((a, b) => a.cost - b.cost);
+    for (const ship of sortedDaily) {
+        addUnique(ship);
+    }
+
+    if (chosen.length < Math.min(4, maxCandidates)) {
+        const supplementalSource = (hireablePool.length > 0 ? hireablePool : preferredPool)
+            .filter(s => !seen.has(s.id))
+            .sort((a, b) =>
+                barEscortHashRank(`${planetId}:${gameDate}:${a.id}`)
+                - barEscortHashRank(`${planetId}:${gameDate}:${b.id}`),
+            );
+        for (const ship of supplementalSource) {
+            addUnique(ship);
+            if (chosen.length >= Math.min(4, maxCandidates)) break;
+        }
+    }
+
+    chosen.sort((a, b) => a.cost - b.cost);
+    return chosen;
 }

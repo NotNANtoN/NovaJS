@@ -850,4 +850,58 @@ describe('player data safety', () => {
             await fs.rm(directory, { recursive: true, force: true });
         }
     });
+
+    it('persists authoritative Arena escorts and cargoCapacity across saves, snapshots, and disk reload', async () => {
+        const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'nova-player-escorts-'));
+        const filePath = path.join(directory, 'players.json');
+        const store = new PlayerStore(filePath);
+        try {
+            await store.ready;
+            await store.save('pilot-escort', {
+                ...stateFor(1),
+                gameMode: 'ffa_mega',
+                credits: 20_000,
+                cargoCapacity: 10,
+                escorts: [],
+            });
+            const hiredEscorts = [
+                { id: 'nova:130:1', shipId: 'nova:130', dailyPay: 100 },
+                { id: 'nova:130:2', shipId: 'nova:130', dailyPay: 100 },
+            ];
+            store.saveCombatResources(
+                'pilot-escort',
+                { shipId: 'nova:128', fuel: 300, ammo: {}, revision: 3 },
+                18_000,
+                [],
+                undefined,
+                'ffa_mega',
+                hiredEscorts,
+                30,
+            );
+
+            // Client whole-state save with forged escorts/cargoCapacity MUST NOT overwrite Arena authority!
+            await store.save('pilot-escort', {
+                ...stateFor(2),
+                gameMode: 'ffa_mega',
+                credits: 999_999,
+                cargoCapacity: 999,
+                escorts: [{ id: 'fake', shipId: 'nova:999', dailyPay: 0 }],
+            });
+            const afterClientSave = await store.get('pilot-escort');
+            expect(afterClientSave?.credits).toBe(18_000);
+            expect(afterClientSave?.cargoCapacity).toBe(30);
+            expect(afterClientSave?.escorts).toEqual(hiredEscorts);
+
+            // Reload from disk preserves authoritative escorts & cargoCapacity
+            await store.flush();
+            const reloaded = new PlayerStore(filePath);
+            await reloaded.ready;
+            const loaded = await reloaded.get('pilot-escort');
+            expect(loaded?.cargoCapacity).toBe(30);
+            expect(loaded?.escorts).toEqual(hiredEscorts);
+        } finally {
+            await store.flush();
+            await fs.rm(directory, { recursive: true, force: true });
+        }
+    });
 });

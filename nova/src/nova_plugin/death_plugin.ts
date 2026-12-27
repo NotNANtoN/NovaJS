@@ -60,6 +60,10 @@ import {
     recoverPilotAfterEscapePod,
 } from './escape_pod';
 import {
+    computeEscortCargoSync,
+    shipBaseCargoCapacity,
+} from './escort_terms';
+import {
     applyOutfitPhysics,
     OutfitsStateComponent,
 } from './outfit_plugin';
@@ -1181,6 +1185,20 @@ function resolvePlayerRespawn(
                     : [];
                 const recovery = recoverPilotAfterEscapePod(
                     playerState, basicHull);
+                const escortCargo = computeEscortCargoSync(
+                    playerState.escorts,
+                    id => {
+                        const cached = gameData.data.Ship.getCached?.(id);
+                        if (!cached) {
+                            void gameData.data.Ship.get(id).catch(() => {});
+                        }
+                        return cached;
+                    },
+                );
+                if (escortCargo.total > 0) {
+                    recovery.playerState.cargoCapacity =
+                        shipBaseCargoCapacity(basicHull) + escortCargo.total;
+                }
                 for (const [id, val] of carriedLicenses) {
                     recovery.outfits.set(id, { count: val.count });
                 }

@@ -65,7 +65,13 @@ import {
     PlayerState,
     PlayerStateComponent,
     isStellarDestroyed,
+    setCargoCapacity,
 } from '../nova_plugin/player_state';
+import {
+    loadFleetCargoCapacity,
+    trimExcessNonMissionCargo,
+} from '../nova_plugin/escort_terms';
+import { ShipDataComponent } from '../nova_plugin/ship_plugin';
 import { SerializerResource } from 'nova_ecs/plugins/serializer_plugin';
 import { PlanetDataComponent } from '../nova_plugin/planet_plugin';
 import { Spaceport } from '../spaceport/spaceport';
@@ -343,7 +349,37 @@ export const LandSystem = new System({
                 const notices = landingState && missionRuntime && !isArenaMode(landingState)
                     ? await missionRuntime.processLanding(
                         landingState, id, ncbRuntime.setContext(playerShip, landingState)) : [];
-                if (landingState) advanceGameDate(landingState);
+                if (landingState) {
+                    if (isArenaMode(landingState)) {
+                        landingState.gameDate += 1;
+                    } else {
+                        const beforeEscorts = landingState.escorts?.length ?? 0;
+                        advanceGameDate(landingState);
+                        if ((landingState.escorts?.length ?? 0) !== beforeEscorts) {
+                            const gameData = world.resources.get(GameDataResource);
+                            const shipData = playerShip.components.get(ShipDataComponent)
+                                ?? (gameData
+                                    ? await gameData.data.Ship.get(landingState.shipId).catch(() => undefined)
+                                    : undefined);
+                            if (shipData && gameData) {
+                                const outfitEntries = outfits
+                                    ? [...outfits.entries()].map(([oid, v]) => [oid, v.count] as const)
+                                    : Object.entries(shipData.outfits);
+                                const nextCap = await loadFleetCargoCapacity(
+                                    shipData,
+                                    outfitEntries,
+                                    landingState.escorts,
+                                    gameData,
+                                );
+                                setCargoCapacity(landingState, nextCap);
+                                const trimmed = trimExcessNonMissionCargo(landingState.holds, nextCap);
+                                if (trimmed.trimmedTons > 0) {
+                                    landingState.holds = trimmed.holds;
+                                }
+                            }
+                        }
+                    }
+                }
                 if (landingState && playerStore && owner && communicator) {
                     const token = playerStore.getTokenForPeer(owner);
                     if (token) void playerStore.snapshot(token, landingState, serializer.encode(playerShip))
