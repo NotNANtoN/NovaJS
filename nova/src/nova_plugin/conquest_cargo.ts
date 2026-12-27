@@ -489,10 +489,10 @@ export const RARE_MATERIAL_PROFILES: readonly RareMaterialProfile[] = [
         basePrice: 12_000,
         iconId: 'conquest:ore_exotic_matter',
         symbol: '[EXO]',
-        roleTag: 'Flagships & Attunement',
+        roleTag: 'Flagships, Cloak & Attunement',
         origin: '2026 ED138 frontier anomalies, outer comets, and slain Alien Guardians',
-        lore: "Negative-energy-density metric-stabilizing matter recovered from extreme trans-Neptunian anomalies and slain deep-space alien entities. Used to power inertialess flagship drives and accepted by Earth's Vell-os Conclave as a rare outer-Sol research tribute toward telepathic attunement.",
-        discountLabel: '-35% Flagships & Vell-os Tributes (uses 2t)',
+        lore: "Negative-energy-density metric-stabilizing matter recovered from extreme trans-Neptunian anomalies and slain deep-space alien entities. Used to power inertialess flagship drives, stabilize phase-shift cloaking fields, and accepted by Earth's Vell-os Conclave as a rare outer-Sol research tribute toward telepathic attunement.",
+        discountLabel: '-65% Cloaking (3t) · -35% Flagships & Vell-os (2t)',
         discountPercent: 35,
         requiredTons: 2,
     },
@@ -568,6 +568,43 @@ export function totalPlanetHangarTons(
         }
     }
     return total;
+}
+
+export interface OtherPlanetHangarSummary {
+    readonly planetId: string;
+    readonly planetName: string;
+    readonly totalTons: number;
+    readonly items: readonly PlanetHangarEntry[];
+}
+
+/**
+ * Lists all planets with stored rare Hangar materials (optionally excluding
+ * `excludePlanetId`) so Hangar dialogs, Ship Info, and Sol Map can show where
+ * collectibles are vaulted across Sol.
+ */
+export function summarizeOtherPlanetHangars(
+    hangar: Record<string, Record<string, number>> | undefined,
+    excludePlanetId: string | undefined,
+    resolvePlanetName: (planetId: string) => string,
+): OtherPlanetHangarSummary[] {
+    if (!hangar) return [];
+    const results: OtherPlanetHangarSummary[] = [];
+    for (const planetId of Object.keys(hangar)) {
+        if (excludePlanetId && sameResourceId(planetId, excludePlanetId)) {
+            continue;
+        }
+        const items = getPlanetHangarInventory(hangar, planetId);
+        if (items.length === 0) continue;
+        const totalTons = items.reduce((sum, item) => sum + item.tons, 0);
+        results.push({
+            planetId,
+            planetName: resolvePlanetName(planetId),
+            totalTons,
+            items,
+        });
+    }
+    results.sort((a, b) => (b.totalTons - a.totalTons) || a.planetName.localeCompare(b.planetName));
+    return results;
 }
 
 export function addPlanetHangarTons(
@@ -707,41 +744,74 @@ export function computeShipHangarDiscount(
     return undefined;
 }
 
-export function computeOutfitHangarDiscount(
+/**
+ * Arena base price for any cloaking device (`5,000,000 cr`). Expensive in pure
+ * cash so stealth feels earned, while storing 3t Exotic Matter in the local
+ * planet Hangar cuts the price by 65% to `1,750,000 cr`.
+ */
+export const ARENA_CLOAK_BASE_PRICE_CR = 5_000_000;
+export const ARENA_CLOAK_EXOTIC_DISCOUNT_PERCENT = 65;
+export const ARENA_CLOAK_EXOTIC_REQUIRED_TONS = 3;
+
+export function isCloakOutfitData(outfit: {
+    readonly id?: string;
+    readonly name?: string;
+    readonly cloak?: boolean;
+}): boolean {
+    if (outfit.cloak) {
+        return true;
+    }
+    const lowerName = (outfit.name ?? '').toLowerCase();
+    return lowerName.includes('cloak');
+}
+
+export function effectiveArenaOutfitPrice(
     outfit: {
-        readonly id: string;
+        readonly id?: string;
         readonly name?: string;
         readonly price: number;
-        readonly weapons?: Record<string, number>;
-        readonly physics?: {
-            readonly shield?: number;
-            readonly armor?: number;
-            readonly shieldRecharge?: number;
-            readonly armorRecharge?: number;
-            readonly acceleration?: number;
-            readonly speed?: number;
-            readonly turnRate?: number;
-            readonly energy?: number;
-            readonly energyRecharge?: number;
-        };
+        readonly cloak?: boolean;
     },
-    hangar: Record<string, Record<string, number>> | undefined,
-    planetId: string | undefined,
-    options?: { readonly isAmmo?: boolean },
-): HangarFabricationDiscount | undefined {
-    if (options?.isAmmo) {
-        return undefined;
+    arenaMode: boolean,
+): number {
+    if (arenaMode && isCloakOutfitData(outfit)) {
+        return ARENA_CLOAK_BASE_PRICE_CR;
     }
-    const basePrice = Math.max(0, Math.floor(outfit.price));
-    if (basePrice < MIN_HANGAR_DISCOUNT_SAVINGS_CR * 4 || !hangar || !planetId) {
-        return undefined;
-    }
-    const stock = getPlanetHangarStock(hangar, planetId);
-    if (Object.keys(stock).length === 0) {
-        return undefined;
-    }
+    return Math.max(0, Math.floor(outfit.price));
+}
 
+function resolveOutfitDiscountCandidates(outfit: {
+    readonly id: string;
+    readonly name?: string;
+    readonly price: number;
+    readonly cloak?: boolean;
+    readonly weapons?: Record<string, number>;
+    readonly physics?: {
+        readonly shield?: number;
+        readonly armor?: number;
+        readonly shieldRecharge?: number;
+        readonly armorRecharge?: number;
+        readonly acceleration?: number;
+        readonly speed?: number;
+        readonly turnRate?: number;
+        readonly energy?: number;
+        readonly energyRecharge?: number;
+    };
+}): RareMaterialProfile[] {
+    const basePrice = effectiveArenaOutfitPrice(outfit, true);
     const lowerName = (outfit.name ?? '').toLowerCase();
+    if (isCloakOutfitData(outfit)) {
+        const exotic = RARE_PROFILE_BY_LOWER.get('exotic matter');
+        if (!exotic) {
+            return [];
+        }
+        return [{
+            ...exotic,
+            discountPercent: ARENA_CLOAK_EXOTIC_DISCOUNT_PERCENT,
+            requiredTons: ARENA_CLOAK_EXOTIC_REQUIRED_TONS,
+            discountLabel: `-${ARENA_CLOAK_EXOTIC_DISCOUNT_PERCENT}% Cloaking (${ARENA_CLOAK_EXOTIC_REQUIRED_TONS}t)`,
+        }];
+    }
     const isLicense = outfit.id.startsWith('conquest:vellos_') || lowerName.includes('license');
     const isWeapon = Boolean(outfit.weapons && Object.keys(outfit.weapons).length > 0);
     const p = outfit.physics ?? {};
@@ -750,7 +820,7 @@ export function computeOutfitHangarDiscount(
         || (p.energy ?? 0) > 0 || (p.energyRecharge ?? 0) > 0
         || lowerName.includes('thruster') || lowerName.includes('reactor') || lowerName.includes('drive');
     const isHighTech = outfit.id === 'conquest:deep_space_scanner'
-        || lowerName.includes('scanner') || lowerName.includes('cloak') || basePrice >= 150_000;
+        || lowerName.includes('scanner') || basePrice >= 150_000;
 
     const candidates: RareMaterialProfile[] = [];
     if (isLicense) {
@@ -773,6 +843,45 @@ export function computeOutfitHangarDiscount(
         const salvage = RARE_PROFILE_BY_LOWER.get('salvage core');
         if (salvage) candidates.push(salvage);
     }
+    return candidates;
+}
+
+export function computeOutfitHangarDiscount(
+    outfit: {
+        readonly id: string;
+        readonly name?: string;
+        readonly price: number;
+        readonly cloak?: boolean;
+        readonly weapons?: Record<string, number>;
+        readonly physics?: {
+            readonly shield?: number;
+            readonly armor?: number;
+            readonly shieldRecharge?: number;
+            readonly armorRecharge?: number;
+            readonly acceleration?: number;
+            readonly speed?: number;
+            readonly turnRate?: number;
+            readonly energy?: number;
+            readonly energyRecharge?: number;
+        };
+    },
+    hangar: Record<string, Record<string, number>> | undefined,
+    planetId: string | undefined,
+    options?: { readonly isAmmo?: boolean },
+): HangarFabricationDiscount | undefined {
+    if (options?.isAmmo) {
+        return undefined;
+    }
+    const basePrice = effectiveArenaOutfitPrice(outfit, true);
+    if (basePrice < MIN_HANGAR_DISCOUNT_SAVINGS_CR * 4 || !hangar || !planetId) {
+        return undefined;
+    }
+    const stock = getPlanetHangarStock(hangar, planetId);
+    if (Object.keys(stock).length === 0) {
+        return undefined;
+    }
+
+    const candidates = resolveOutfitDiscountCandidates(outfit);
 
     for (const profile of candidates) {
         if (getStockTonsForMaterial(stock, profile.name) >= profile.requiredTons) {
@@ -887,40 +996,9 @@ export function getHangarDiscountHintForOutfit(
     options?: { readonly isAmmo?: boolean },
 ): HangarDiscountHint | undefined {
     if (options?.isAmmo) return undefined;
-    const basePrice = Math.max(0, Math.floor(outfit.price));
+    const basePrice = effectiveArenaOutfitPrice(outfit, true);
     if (basePrice < MIN_HANGAR_DISCOUNT_SAVINGS_CR * 4) return undefined;
-    const lowerName = (outfit.name ?? '').toLowerCase();
-    const isLicense = outfit.id.startsWith('conquest:vellos_') || lowerName.includes('license');
-    const isWeapon = Boolean(outfit.weapons && Object.keys(outfit.weapons).length > 0);
-    const p = outfit.physics ?? {};
-    const isDefense = (p.shield ?? 0) > 0 || (p.armor ?? 0) > 0 || (p.shieldRecharge ?? 0) > 0 || (p.armorRecharge ?? 0) > 0;
-    const isPropulsionOrReactor = (p.acceleration ?? 0) > 0 || (p.speed ?? 0) > 0 || (p.turnRate ?? 0) > 0
-        || (p.energy ?? 0) > 0 || (p.energyRecharge ?? 0) > 0
-        || lowerName.includes('thruster') || lowerName.includes('reactor') || lowerName.includes('drive');
-    const isHighTech = outfit.id === 'conquest:deep_space_scanner'
-        || lowerName.includes('scanner') || lowerName.includes('cloak') || basePrice >= 150_000;
-
-    const candidates: RareMaterialProfile[] = [];
-    if (isLicense) {
-        const exotic = RARE_PROFILE_BY_LOWER.get('exotic matter');
-        if (exotic) candidates.push(exotic);
-    }
-    if (isHighTech) {
-        const lattice = RARE_PROFILE_BY_LOWER.get('superconducting lattice');
-        if (lattice) candidates.push(lattice);
-    }
-    if (isWeapon || isDefense) {
-        const pgm = RARE_PROFILE_BY_LOWER.get('platinum-group metals');
-        if (pgm) candidates.push(pgm);
-    }
-    if (isPropulsionOrReactor) {
-        const he3 = RARE_PROFILE_BY_LOWER.get('helium-3 isotope');
-        if (he3) candidates.push(he3);
-    }
-    if (isWeapon) {
-        const salvage = RARE_PROFILE_BY_LOWER.get('salvage core');
-        if (salvage) candidates.push(salvage);
-    }
+    const candidates = resolveOutfitDiscountCandidates(outfit);
     if (candidates.length === 0) return undefined;
     const stock = getPlanetHangarStock(hangar, planetId);
     for (const profile of candidates) {

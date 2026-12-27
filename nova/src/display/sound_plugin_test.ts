@@ -627,14 +627,14 @@ describe('Web Audio spatial mixer and looping tracker', () => {
         expect(mock.compressors.length).toBe(1);
         expect(mock.sources.length).toBe(2);
 
-        // Bus creates 2 gains (input + masterGain); voice 1 is gains[2], voice 2 is gains[3]
-        expect(mock.gains[2]!.gain.value).toBeCloseTo(1, 4);
-        expect(mock.gains[3]!.gain.value).toBeCloseTo(distanceAttenuation(1_500), 4);
-        // Distant shot got both panner (>0 right) and lowpass filter (< max Hz)
+        // DSP bus creates 3 gains (input, cockpitInput, masterGain) + 1 EMP filter; voice 1 is gains[3], voice 2 is gains[4]
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(1, 4);
+        expect(mock.gains[4]!.gain.value).toBeCloseTo(distanceAttenuation(1_500), 4);
+        // Distant shot got both panner (>0 right) and lowpass filter (< max Hz) after bus empFilter
         expect(mock.panners.length).toBe(1);
         expect(mock.panners[0]!.pan.value).toBeGreaterThan(0.5);
-        expect(mock.filters.length).toBe(1);
-        expect(mock.filters[0]!.frequency.value).toBeCloseTo(worldSoundLowpassHz(1_500), 1);
+        expect(mock.filters.length).toBe(2);
+        expect(mock.filters[1]!.frequency.value).toBeCloseTo(worldSoundLowpassHz(1_500), 1);
 
         world.removePlugin(SoundPlugin);
     });
@@ -776,14 +776,14 @@ describe('Web Audio spatial mixer and looping tracker', () => {
         SoundEvent.emit(world.emit.bind(world), { id: 'nova:cached', position: { x: 2_000, y: 0 } });
         world.step();
         expect(mock.sources.length).toBe(1);
-        expect(mock.gains[2]!.gain.value).toBeCloseTo(distanceAttenuation(2_000), 4);
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(distanceAttenuation(2_000), 4);
 
         // setMasterVolume() updates active bus masterGain immediately
         const prevVol = getMasterVolume();
         try {
             setMasterVolume(0.25);
             expect(world.resources.get(VolumeResource)!.volume).toBeCloseTo(0.25, 4);
-            expect(mock.gains[1]!.gain.value).toBeCloseTo(0.25, 4);
+            expect(mock.gains[2]!.gain.value).toBeCloseTo(0.25, 4);
         } finally {
             setMasterVolume(prevVol);
         }
@@ -819,7 +819,7 @@ describe('Web Audio spatial mixer and looping tracker', () => {
 
         expect(mock.sources.length).toBe(1);
         expect(mock.sources[0]!.loop).toBeTrue();
-        expect(mock.gains[2]!.gain.value).toBeCloseTo(distanceAttenuation(2_000), 4);
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(distanceAttenuation(2_000), 4);
 
         // Player fires the same beam right at distance 0 -> existing loop ramps up to 1.0 instead of staying stuck quiet!
         fakeNow += 16;
@@ -828,7 +828,7 @@ describe('Web Audio spatial mixer and looping tracker', () => {
             .addComponent(MovementStateComponent, movement(0, 0, 0, 0)));
         world.step();
         expect(mock.sources.length).toBe(1);
-        expect(mock.gains[2]!.gain.value).toBeCloseTo(1, 4);
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(1, 4);
         expect(mock.panners[0]!.pan.value).toBeCloseTo(0, 4);
 
         // Remove both beams and advance past 120ms grace -> loop stops cleanly
@@ -909,12 +909,12 @@ describe('Web Audio spatial mixer and looping tracker', () => {
         SoundEvent.emit(world.emit.bind(world), { id: 'nova:beam-close', loop: true, position: { x: 0, y: 0 } });
         world.step();
         expect(mock.sources.length).toBe(1);
-        expect(mock.gains[2]!.gain.value).toBeCloseTo(1, 4);
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(1, 4);
 
         // Distant NPC fires the same beam at x = 2000 -> must NOT duck or pan the close player loop!
         SoundEvent.emit(world.emit.bind(world), { id: 'nova:beam-close', loop: true, position: { x: 2_000, y: 0 } });
         world.step();
-        expect(mock.gains[2]!.gain.value).toBeCloseTo(1, 4);
+        expect(mock.gains[3]!.gain.value).toBeCloseTo(1, 4);
         expect(mock.panners[0]!.pan.value).toBeCloseTo(0, 4);
 
         // 2. Uncached looping beam spawns far outside silence radius (5000u), then moves to 500u:

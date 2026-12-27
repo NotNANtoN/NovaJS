@@ -274,6 +274,13 @@ export interface AuxWingMemberSummary {
     readonly armorRatio?: number;
 }
 
+export interface AuxEscortSummary {
+    readonly count: number;
+    readonly avgHealthPct?: number;
+}
+
+export type AuxCloakStatus = 'active' | 'ready' | 'no_fuel';
+
 export interface AuxTacticalPanelInput {
     readonly mode: 'story' | 'conquest' | 'ffa' | 'ffa_mega';
     readonly matchNumber?: number;
@@ -284,6 +291,8 @@ export interface AuxTacticalPanelInput {
     readonly combatLadder?: readonly string[];
     readonly bounty?: number;
     readonly hullInsured?: boolean;
+    readonly cloakStatus?: AuxCloakStatus;
+    readonly escortSummary?: AuxEscortSummary;
     readonly federationScore?: number;
     readonly auroranScore?: number;
     readonly targetScore?: number;
@@ -291,6 +300,122 @@ export interface AuxTacticalPanelInput {
     readonly systemName?: string;
     readonly wingId?: string;
     readonly wingMembers?: readonly AuxWingMemberSummary[];
+}
+
+export interface NavigationSectorStatusInput {
+    readonly safeOrbit: boolean;
+    readonly spawnProtected: boolean;
+    readonly portAggroSec?: number;
+    readonly portAggroPlanetIds?: readonly string[];
+    readonly portAggroSecByPlanet?: Readonly<Record<string, number>>;
+    readonly portWarnPlanetId?: string;
+    readonly portWarnSec?: number;
+    readonly weaponsJammedSec?: number;
+}
+
+export interface FormattedNavigationSectorStatus {
+    readonly heading: string;
+    readonly value: string;
+    readonly headingColor: number;
+    readonly valueColor: number;
+}
+
+/**
+ * Formats the sidebar Navigation CRT well when no hyperspace route is plotted:
+ * shows named port hostility/caution timers and preserves port hostility alongside
+ * EMP weapon disruption so players always know which port is hostile and why.
+ */
+export function formatNavigationSectorStatus(
+    sectorStatus: NavigationSectorStatusInput | undefined,
+    resolvePortName: (planetId: string) => string | undefined,
+    dimColor: number,
+    brightColor: number,
+): FormattedNavigationSectorStatus | undefined {
+    if (!sectorStatus) {
+        return undefined;
+    }
+    const jammedSec = sectorStatus.weaponsJammedSec && sectorStatus.weaponsJammedSec > 0
+        ? Math.ceil(sectorStatus.weaponsJammedSec)
+        : 0;
+    const aggroIds = sectorStatus.portAggroPlanetIds ?? [];
+    const aggroSec = sectorStatus.portAggroSec && sectorStatus.portAggroSec > 0
+        ? Math.ceil(sectorStatus.portAggroSec)
+        : 0;
+    const warnSec = sectorStatus.portWarnSec && sectorStatus.portWarnSec > 0
+        ? Math.ceil(sectorStatus.portWarnSec)
+        : 0;
+
+    const primaryAggroName = aggroIds.length === 1
+        ? (resolvePortName(aggroIds[0]!) ?? 'PORT').toUpperCase()
+        : aggroIds.length > 1
+            ? `${aggroIds.length} PORTS`
+            : 'PORT';
+
+    if (jammedSec > 0 && aggroSec > 0) {
+        return {
+            heading: `EMP JAM ${jammedSec}s`,
+            value: `${clipText(primaryAggroName, 8)} HOSTILE ${aggroSec}s`,
+            headingColor: 0xe8df7a,
+            valueColor: 0xf4b4b4,
+        };
+    }
+    if (jammedSec > 0) {
+        const warnPort = sectorStatus.portWarnPlanetId
+            ? resolvePortName(sectorStatus.portWarnPlanetId)
+            : undefined;
+        return {
+            heading: 'EMP DISRUPTED',
+            value: warnPort
+                ? `WEAPONS OFF ${jammedSec}s (${clipText(warnPort, 6)})`
+                : `WEAPONS OFF ${jammedSec}s`,
+            headingColor: 0xe8df7a,
+            valueColor: 0xffffff,
+        };
+    }
+    if (aggroSec > 0) {
+        return {
+            heading: `${clipText(primaryAggroName, 10)} HOSTILE`,
+            value: `NO DOCKING ${aggroSec}s`,
+            headingColor: 0xe05252,
+            valueColor: 0xf4b4b4,
+        };
+    }
+    if (warnSec > 0) {
+        const warnPort = sectorStatus.portWarnPlanetId
+            ? (resolvePortName(sectorStatus.portWarnPlanetId) ?? 'PORT').toUpperCase()
+            : 'PORT';
+        return {
+            heading: `${clipText(warnPort, 10)} CAUTION`,
+            value: `HOLD FIRE ${warnSec}s`,
+            headingColor: 0xe8df7a,
+            valueColor: 0xfde68a,
+        };
+    }
+    if (sectorStatus.safeOrbit && sectorStatus.spawnProtected) {
+        return {
+            heading: 'SECTOR STATUS',
+            value: 'SAFE / PROT',
+            headingColor: dimColor,
+            valueColor: brightColor,
+        };
+    }
+    if (sectorStatus.safeOrbit) {
+        return {
+            heading: 'SECTOR STATUS',
+            value: 'SAFE ORBIT',
+            headingColor: dimColor,
+            valueColor: brightColor,
+        };
+    }
+    if (sectorStatus.spawnProtected) {
+        return {
+            heading: 'SECTOR STATUS',
+            value: 'PROTECTED',
+            headingColor: dimColor,
+            valueColor: brightColor,
+        };
+    }
+    return undefined;
 }
 
 function clipText(value: string, maxLen: number): string {
@@ -309,6 +434,24 @@ function formatCompactWingSummary(members: readonly AuxWingMemberSummary[]): str
         ? (first.shieldRatio !== undefined ? `${Math.round(first.shieldRatio * 100)}%` : 'Here')
         : clipText(first.systemName, 8);
     return `Wing: ${clipText(first.pilotName, 11)} (${status})${suffix}`;
+}
+
+function formatCloakAuxLine(status: AuxCloakStatus): AuxTacticalLine {
+    if (status === 'active') {
+        return { text: 'Cloak: ACTIVE [C]', fill: 0xe8df7a };
+    }
+    if (status === 'no_fuel') {
+        return { text: 'Cloak: NO FUEL [C]', fill: 0xe05858 };
+    }
+    return { text: 'Cloak: READY [C]', fill: 0x90d8a8 };
+}
+
+function formatEscortAuxLine(summary: AuxEscortSummary): AuxTacticalLine {
+    const pct = summary.avgHealthPct !== undefined ? ` (${Math.round(summary.avgHealthPct)}%)` : '';
+    return {
+        text: `Escorts: ${summary.count}${pct}`,
+        fill: 0xb8d4c8,
+    };
 }
 
 /**
@@ -345,7 +488,11 @@ export function formatAuxTacticalPanel(
                 fill: input.hullInsured ? 0x90d8a8 : 0xe05858,
             },
         ];
-        if (input.wingId) {
+        if (input.cloakStatus) {
+            lines.push(formatCloakAuxLine(input.cloakStatus));
+        } else if (input.escortSummary && input.escortSummary.count > 0) {
+            lines.push(formatEscortAuxLine(input.escortSummary));
+        } else if (input.wingId) {
             lines.push({
                 text: formatCompactWingSummary(input.wingMembers ?? []),
                 fill: 0xe8df7a,
@@ -385,7 +532,11 @@ export function formatAuxTacticalPanel(
                 fill: input.hullInsured ? 0x90d8a8 : 0xe05858,
             },
         ];
-        if (input.wingId) {
+        if (input.cloakStatus) {
+            lines.push(formatCloakAuxLine(input.cloakStatus));
+        } else if (input.escortSummary && input.escortSummary.count > 0) {
+            lines.push(formatEscortAuxLine(input.escortSummary));
+        } else if (input.wingId) {
             lines.push({
                 text: formatCompactWingSummary(input.wingMembers ?? []),
                 fill: 0xe8df7a,
@@ -413,6 +564,9 @@ export function formatAuxTacticalPanel(
                     fill: m.inSystem ? 0xffffff : 0x9ca3af,
                 };
             });
+        if (input.cloakStatus && lines.length < 5) {
+            lines.push(formatCloakAuxLine(input.cloakStatus));
+        }
         return {
             header: `WING (${members.length + 1})`,
             lines,
@@ -421,13 +575,20 @@ export function formatAuxTacticalPanel(
         };
     }
 
+    const storyLines: AuxTacticalLine[] = [
+        { text: `System: ${clipText(input.systemName || 'Deep Space', 16)}`, fill: 0xffffff },
+        { text: `Kills: ${input.kills}`, fill: 0xd4d4d8 },
+        { text: `Rating: ${clipText(rating, 16)}`, fill: 0xd4d4d8 },
+    ];
+    if (input.cloakStatus) {
+        storyLines.push(formatCloakAuxLine(input.cloakStatus));
+    }
+    if (input.escortSummary && input.escortSummary.count > 0) {
+        storyLines.push(formatEscortAuxLine(input.escortSummary));
+    }
     return {
         header: 'TACTICAL STATUS',
-        lines: [
-            { text: `System: ${clipText(input.systemName || 'Deep Space', 16)}`, fill: 0xffffff },
-            { text: `Kills: ${input.kills}`, fill: 0xd4d4d8 },
-            { text: `Rating: ${clipText(rating, 16)}`, fill: 0xd4d4d8 },
-        ],
+        lines: storyLines,
         footerLeft: '[F1] Controls',
         footerRight: '[F3] Roster',
     };

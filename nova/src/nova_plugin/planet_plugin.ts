@@ -23,6 +23,7 @@ import { AnimationComponent } from './animation_plugin';
 import {
     ArenaProtectionComponent,
     isPlanetHostileToStatus,
+    portHostileRemainingSec,
 } from './arena_protection_component';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { ConquestBotComponent, getOrCreateConquestBotBrain, isArenaMode } from './conquest_config';
@@ -541,12 +542,15 @@ const AttemptLandingSystem = new System({
                 planetName: candidate.name,
             });
         } else if (decision.action === 'refuse') {
+            const perPortHostileSec = decision.reason === 'hostile-port'
+                ? portHostileRemainingSec(arenaProtection, candidate.id)
+                : 0;
             emit(LandingResultEvent, {
                 outcome: 'rejected',
                 reason: decision.reason,
                 planetName: candidate.name,
-                ...(decision.reason === 'hostile-port' && arenaProtection?.portAggroSec
-                    ? { remainingSec: arenaProtection.portAggroSec }
+                ...(perPortHostileSec > 0
+                    ? { remainingSec: perPortHostileSec }
                     : {}),
             });
             emit(SoundEvent, { id: 'nova:153' });

@@ -19,6 +19,7 @@ import {
     MEGA_STATION_BONUS_PERCENT,
     planetaryHarvestYieldForPlanet,
     StellarRole,
+    totalPlanetHangarTons,
 } from '../nova_plugin/conquest_cargo';
 import {
     ConquestBotComponent,
@@ -34,7 +35,7 @@ import { DisabledComponent, PlayerDeathComponent } from '../nova_plugin/death_pl
 import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
 import { HiredEscortComponent } from '../nova_plugin/escort_plugin';
 import { GameDataResource } from '../nova_plugin/game_data_resource';
-import { getMegaHubSpec } from '../nova_plugin/mega_system_hubs';
+import { getMegaHubSpec, MegaHubFaction } from '../nova_plugin/mega_system_hubs';
 import {
     ALIEN_GUARDIAN_GOVT,
     getMegaMoonSpecForStellar,
@@ -283,9 +284,9 @@ export function buildPlanetInspectorSummary(params: {
     }
     const stored = getPlanetHangarInventory(playerHangar, planet.planetId ?? planet.uuid);
     if (stored.length > 0) {
-        const summary = stored.slice(0, 2).map(s => `${s.tons}t ${s.commodity}`).join(', ')
-            + (stored.length > 2 ? ` +${stored.length - 2}` : '');
-        lines.push({ text: `Hangar: ${summary}`, color: 0xffffff });
+        const summary = stored.slice(0, 4).map(s => `${s.tons}t ${s.profile?.symbol ?? s.commodity}`).join(', ')
+            + (stored.length > 4 ? ` +${stored.length - 4}` : '');
+        lines.push({ text: `Hangar: ${summary}`, color: 0xe8df7a });
     }
     lines.push({ text: 'Mining disabled — mine moons, belts, or comets', color: 0x8c8c94 });
     return {
@@ -1105,9 +1106,11 @@ export class MegaSystemMap {
         const overviewLines: Array<{ text: string; color: number }> = [
             { text: 'MAP KEY', color: 0xffffff },
             { text: '◆ Trade Station (+bonus)', color: 0xe8df7a },
-            { text: '○ Inhabited Port', color: 0xd4d4d8 },
+            { text: '○ Major Faction Hub', color: 0xd4d4d8 },
             { text: '□ Extraction Site', color: 0x9a9a9a },
+            { text: '■ Stored Hangar Vault', color: 0xe8df7a },
             { text: '▲ Alien Guardian', color: 0xd94848 },
+            { text: '· Rings: Inner / Main / Kuiper Belts', color: 0x7c828c },
         ];
         if (!sensor.fullSystem) {
             overviewLines.push({
@@ -1185,12 +1188,26 @@ export class MegaSystemMap {
         const cy = WELL_CENTER_Y;
         const scale = WELL_WORLD_SCALE;
 
-        // Draw orbital reference rings, crosshairs, and outer perimeter ring
+        // Draw Sol's 3 mining belt bands (Inner Rare 720-1420u, Main Belt 1750-2820u, Kuiper Belt 3000-4200u)
+        // plus orbital crosshairs and outer safe perimeter ring
         this.gridGraphics.clear();
-        for (const ringWorld of [1_500, 3_000]) {
+        const beltBands: ReadonlyArray<{ inner: number; outer: number; color: number; alpha: number }> = [
+            { inner: 720, outer: 1_420, color: 0x4b4232, alpha: 0.14 },
+            { inner: 1_750, outer: 2_820, color: 0x2d3440, alpha: 0.12 },
+            { inner: 3_000, outer: 4_200, color: 0x25323d, alpha: 0.14 },
+        ];
+        for (const band of beltBands) {
+            const midR = ((band.inner + band.outer) * 0.5) * scale;
+            const bandWidth = Math.max(2, (band.outer - band.inner) * scale);
             this.gridGraphics
-                .circle(cx, cy, ringWorld * scale)
-                .stroke({ width: 1, color: 0x252930, alpha: 0.65 });
+                .circle(cx, cy, midR)
+                .stroke({ width: bandWidth, color: band.color, alpha: band.alpha });
+            this.gridGraphics
+                .circle(cx, cy, band.inner * scale)
+                .stroke({ width: 0.8, color: 0x2a2f38, alpha: 0.55 });
+            this.gridGraphics
+                .circle(cx, cy, band.outer * scale)
+                .stroke({ width: 0.8, color: 0x2a2f38, alpha: 0.55 });
         }
         const safePx = MEGA_SAFE_RADIUS * scale;
         const playerDist = Math.hypot(playerPos.x, playerPos.y);
@@ -1279,13 +1296,26 @@ export class MegaSystemMap {
             const isMoon = isMegaSolMoonId(planet.planetId) || isMegaMoonName(planet.name);
             const isMinorBody = isDwarf || isMoon;
             const hubSpec = planet.isInhabited ? getMegaHubSpec(planet.planetId) : undefined;
-            const accent = planet.isStation
-                ? 0xe8df7a
-                : hubSpec
+            const factionAccent = (faction: MegaHubFaction | undefined): number | undefined => {
+                switch (faction) {
+                    case 'federation': return 0x8db8e8;
+                    case 'auroran': return 0xd9735a;
+                    case 'polaris': return 0x7ac7c4;
+                    case 'pirate': return 0xd9a84e;
+                    case 'rebel': return 0x8cc285;
+                    case 'frontier_outpost': return 0xb0b5be;
+                    default: return undefined;
+                }
+            };
+            const accent = factionAccent(hubSpec?.faction)
+                ?? (planet.isStation
                     ? 0xe8df7a
                     : planet.isInhabited
                         ? 0xd4d4d8
-                        : 0x8c929a;
+                        : 0x8c929a);
+            const hangarTonsHere = planet.isInhabited
+                ? totalPlanetHangarTons(params.playerHangar, planet.planetId ?? planet.uuid)
+                : 0;
             const tex = planet.texture;
             const hasTex = Boolean(tex && tex !== PIXI.Texture.EMPTY && tex.width > 1 && tex.height > 1);
             let iconRadius = isMinorBody ? 3.8 : (planet.isStation ? 5.5 : 6.8);
@@ -1341,6 +1371,15 @@ export class MegaSystemMap {
                         .rect(px - half, py - half, half * 2, half * 2)
                         .fill({ color: fill, alpha: 0.9 });
                 }
+            }
+
+            if (hangarTonsHere > 0) {
+                const vx = px + iconRadius + 2;
+                const vy = py - iconRadius - 2;
+                this.overlayGraphics
+                    .rect(vx - 2.5, vy - 2.5, 5, 5)
+                    .fill({ color: 0xe8df7a, alpha: 0.96 })
+                    .stroke({ width: 0.8, color: 0x181716, alpha: 1 });
             }
 
             if (isNav && targetBlink) {

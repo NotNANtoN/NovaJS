@@ -94,7 +94,7 @@ export function buildFlightGuideEntries(
         { key: ref.get('Fire primary') ?? 'Space', label: 'Fire Primary Weapons' },
         { key: ref.get('Fire secondary') ?? 'Left Shift', label: 'Fire Secondary' },
         { key: ref.get('Next secondary') ?? 'W', label: 'Cycle Secondary' },
-        { key: ref.get('Next target') ?? 'Tab', label: 'Cycle Target' },
+        { key: `${ref.get('Next target') ?? 'Tab'} / R`, label: 'Cycle / Nearest Target' },
         { key: ref.get('Land') ?? 'L', label: 'Land on Targeted Planet' },
         {
             key: ref.get('Map') ?? 'M',
@@ -103,9 +103,10 @@ export function buildFlightGuideEntries(
         inFfaMega
             ? { key: 'G', label: 'Orbital Planet Harvest' }
             : { key: ref.get('Hyperspace') ?? 'J', label: 'Hyperspace Jump' },
-        { key: ref.get('Hail target') ?? 'Y', label: 'Hail Ship / Planet' },
-        { key: ref.get('Small map') ?? 'H', label: 'Toggle Minimap' },
-        { key: ref.get('Board ship') ?? 'B', label: 'Board Disabled Ship' },
+        { key: ref.get('Cloak device') ?? 'C', label: 'Toggle Cloak (uses fuel)' },
+        { key: `${ref.get('Afterburner') ?? 'Z'} / A`, label: 'Afterburner / Point to Target' },
+        { key: `${ref.get('Hail target') ?? 'Y'} / B`, label: 'Hail / Board Disabled Ship' },
+        { key: `${ref.get('Small map') ?? 'H'} / P`, label: 'Minimap / Ship Info' },
         { key: 'Q', label: 'Tactical Command Dial' },
         { key: 'F2 / F3', label: 'Standings / Pilot Roster' },
         { key: 'F1', label: 'Toggle Flight Controls' },

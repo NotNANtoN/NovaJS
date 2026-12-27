@@ -38,7 +38,7 @@ Each active star system runs an independent `nova_ecs` `World` stepped at a fixe
 `MultiRoom` partitions star-system worlds by game-mode prefix (`realmRoomId` in `nova/src/nova_plugin/realm.ts`) so pilots in different modes never collide:
 
 - **Story Co-op (`story`):** Online EV Nova campaign using retail missions, NCB expressions/effects, governments, bar/spaceport services (including live spaceport bar chat in `nova/src/server/planet_bar_chat.ts`), co-op escort wings (`nova/src/nova_plugin/wing.ts`), and persistent pilots saved in `PlayerStore`.
-- **FFA Mega System (`ffa_mega`):** Giant single-system Sol arena orchestrated by `nova/src/nova_plugin/mega_system_plugin.ts` and `nova/src/nova_plugin/planetary_harvest_plugin.ts` (with inner safe zone, planetary resource harvesting, and live arena state persistence via `nova/src/server/arena_state_store.ts`).
+- **FFA Mega System (`ffa_mega`):** Giant single-system Sol arena orchestrated by `nova/src/nova_plugin/mega_system_plugin.ts`, `nova/src/nova_plugin/mega_system_hubs.ts` (7 Sol Faction Hubs & Frontier Outposts), `nova/src/nova_plugin/arena_protection.ts` (3-state orbital sentry defense, EMP weapon stun, and per-port hostile landing denial), `nova/src/nova_plugin/planetary_harvest_plugin.ts` (planetary resource extraction with live vein reserves), `nova/src/nova_plugin/conquest_market.ts` & `conquest_cargo.ts` (Sol provenance economy and per-planet Hangar vaults/discounts), Unified Pure-BitNet RL bots (`unified_ffa_brain.ts`, `bitnet_simd_wasm.ts`), and live arena state persistence via `nova/src/server/arena_state_store.ts`.
 - **Galactic Conquest (`conquest`) & FFA Arena (`ffa`):** Fast-paced territory-control, PvP, and bot-filled progression modes built on the same retail ship/weapon/system engine with sector capture, contracts, mining, and conquest upgrades (`nova/objects/Outfit/conquest%3A*.json`). Orchestrated by `nova/src/nova_plugin/conquest_mode.ts` across modular subsystems under `nova/src/nova_plugin/conquest/` (`runtime.ts`, `bot_spawning.ts`, `tactical_assess.ts`, `tactical_ai.ts`, `match_loop.ts`, `salvage.ts`), backed by `nova/src/server/arena_state_store.ts`.
 
 ## 5. Retail Data Pipeline
@@ -60,7 +60,7 @@ bun run verify
 `bun run verify` executes in sequence:
 1. `bun run typecheck` (`tsc --noEmit` — strict, blocking, zero errors)
 2. `bun run lint` (`oxlint --config .oxlintrc.json`)
-3. `bun run check:invariants` (`scripts/check_invariants.ts` — checks all 6 repo invariants, including `no-immer`)
+3. `bun run check:invariants` (`scripts/check_invariants.ts` — checks all 7 repo invariants, including `no-immer` and the browser import boundary)
 4. `bun run build` (`scripts/build.mjs` — esbuild browser bundle, parse worker, server)
 5. `bun run test` (`scripts/test.mjs` — parallel Jasmine test suite across all active `*_test.ts` files)
 

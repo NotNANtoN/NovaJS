@@ -17,7 +17,9 @@ import {
     PlanetHangarEntry,
     RARE_MATERIAL_PROFILES,
     removePlanetHangarTons,
+    summarizeOtherPlanetHangars,
 } from '../nova_plugin/conquest_cargo';
+import { getMegaHubSpec } from '../nova_plugin/mega_system_hubs';
 import { isFfaMegaMode } from '../nova_plugin/conquest_config';
 import { ControlEvent } from '../nova_plugin/controls_plugin';
 import { PlayerStateComponent } from '../nova_plugin/player_state';
@@ -514,11 +516,25 @@ export class HangarDialog extends Menu<Entity> {
 
         this.entries = getPlanetHangarInventory(playerState?.planetHangar, planetId);
         const totalTons = this.entries.reduce((sum, e) => sum + e.tons, 0);
+        const otherHangars = summarizeOtherPlanetHangars(
+            playerState?.planetHangar,
+            planetId,
+            id => getMegaHubSpec(id)?.name ?? this.gameData.data.Planet.getCached(id)?.name ?? id,
+        );
+        const otherSummaryCompact = otherHangars.length > 0
+            ? otherHangars.slice(0, 3).map(h => {
+                const top = h.items.slice(0, 2).map(it => `${it.tons}t ${it.profile?.symbol ?? it.commodity}`).join(', ');
+                return `${h.planetName}: ${top}${h.items.length > 2 ? '…' : ''}`;
+            }).join('  •  ')
+            : undefined;
 
         this.titleText.text = `${planetName} — Hangar Storage`;
         this.headerText.text = `Credits: ${formatPrice(Math.floor(playerState?.credits ?? 0))}   •   Stored at ${planetName}: ${totalTons}t`
             + (isStation ? `   •   Station +${stationPct}% Bonus` : '');
-        this.statusText.text = this.statusMessage || 'Select a collectible to inspect its 3D model, discount role, or sell manually.';
+        this.statusText.text = this.statusMessage
+            || (otherSummaryCompact
+                ? `Other Hangars: ${otherSummaryCompact}`
+                : 'Select a collectible to inspect its 3D model, discount role, or sell manually.');
         this.statusText.style.fill = this.statusMessage ? 0xffff00 : 0xd4d4d8;
 
         if (this.entries.length === 0) {
@@ -528,8 +544,15 @@ export class HangarDialog extends Menu<Entity> {
                 .stroke({ color: 0x3b4048, width: 1 });
             this.listContainer.addChild(emptyBox);
 
+            const otherVaultLines = otherHangars.length > 0
+                ? `\n\nVaulted at other ports:\n${otherHangars.map(h => {
+                    const list = h.items.map(it => `${it.tons}t ${it.commodity}`).join(', ');
+                    return `• ${h.planetName} (${h.totalTons}t): ${list}`;
+                }).join('\n')}`
+                : '';
+
             const emptyText = new PIXI.Text({
-                text: `No rare collectibles stored at ${planetName} yet.\n\nMine comets, Mercury, Charon, outer dwarf planets (Pluto, Haumea, Makemake, Eris, 2026 ED138),\nor combat salvage — rare drops auto-store here when you land!`,
+                text: `No rare collectibles stored at ${planetName} yet.\n\nMine comets, Mercury, Charon, outer dwarf planets (Pluto, Haumea, Makemake, Eris, 2026 ED138),\nor combat salvage — rare drops auto-store here when you land!${otherVaultLines}`,
                 style: {
                     ...CLASSIC_MAC_FONT,
                     fontSize: 10,
@@ -537,7 +560,7 @@ export class HangarDialog extends Menu<Entity> {
                     lineHeight: 17,
                     align: 'center',
                     wordWrap: true,
-                    wordWrapWidth: 500,
+                    wordWrapWidth: 520,
                 },
             });
             emptyText.anchor.set(0.5);

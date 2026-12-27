@@ -92,8 +92,8 @@ export class PlayerChatDialog extends Menu<Entity> {
         this.container.addChild(this.logMask, this.logViewport);
 
         this.inputBox.position.set(CHAT_INPUT_BOX.x, CHAT_INPUT_BOX.y);
-        this.inputBox.roundRect(0, 0, CHAT_INPUT_BOX.width, CHAT_INPUT_BOX.height, 3)
-            .fill({ color: 0x0a0a0a, alpha: 0.9 })
+        this.inputBox.rect(0, 0, CHAT_INPUT_BOX.width, CHAT_INPUT_BOX.height)
+            .fill({ color: 0x000000, alpha: 0.96 })
             .stroke({ width: 1, color: 0x555555 });
         this.container.addChild(this.inputBox);
 

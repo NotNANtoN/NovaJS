@@ -65,7 +65,12 @@ import {
     megaCustomPlanetSubtitle,
 } from "../nova_plugin/mega_system_layout";
 import { Stat } from "../nova_plugin/stat";
-import { CloakStateComponent } from "../nova_plugin/cloaking_plugin";
+import {
+    CloakDeviceComponent,
+    CloakRefusedEvent,
+    CloakStateComponent,
+} from "../nova_plugin/cloaking_plugin";
+import { getMegaHubSpec } from "../nova_plugin/mega_system_hubs";
 import { TargetComponent } from "../nova_plugin/target_component";
 import { PlanetComponent, PlanetTargetComponent, PlanetType } from "../nova_plugin/planet_plugin";
 import { targetableStellars } from "../nova_plugin/stellar_visibility";
@@ -87,12 +92,16 @@ import { ResizeEvent } from "./screen_size_plugin";
 import { STAGE_Z } from "./stage_layers";
 import { Stage } from "./stage_resource";
 import {
+    AuxCloakStatus,
+    AuxEscortSummary,
     AuxTacticalPanelContent,
     boardingOutcomeText,
     FACTION_CONSOLE_PICTS,
     formatAuxTacticalPanel,
+    formatNavigationSectorStatus,
     formatSecondaryWeaponLabel,
     isRadarTargetBlinkOn,
+    NavigationSectorStatusInput,
     resolveFactionConsolePictId,
     statusBarCargoText,
     statusBarNavigationText,
@@ -109,7 +118,9 @@ import {
     ArenaProtectionStatus,
     isPlanetHostileToStatus,
     isPlanetWarningStatus,
-} from "../nova_plugin/arena_protection";
+    portHostileRemainingSec,
+    portWarningRemainingSec,
+} from "../nova_plugin/arena_protection_component";
 import {
     CONQUEST_SYSTEM_LABELS,
     ConquestBotComponent,
@@ -1400,13 +1411,7 @@ class StatusBar {
     private lastSectorStatusKey?: string;
     drawNavigation(
         route: readonly string[],
-        sectorStatus?: {
-            safeOrbit: boolean;
-            spawnProtected: boolean;
-            portAggroSec?: number;
-            portWarnSec?: number;
-            weaponsJammedSec?: number;
-        },
+        sectorStatus?: NavigationSectorStatusInput,
     ) {
         const firstHop = route[0];
         const lastHop = route[route.length - 1];
@@ -1414,49 +1419,23 @@ class StatusBar {
             this.navigationHop = undefined;
             this.navigationFinalHop = undefined;
             this.navigationRequest++;
-            let heading: string | undefined;
-            let value: string | undefined;
-            let headingColor = this.readableDimColor();
-            let valueColor = this.statusBarData.colors.brightText;
-            if (sectorStatus?.weaponsJammedSec && sectorStatus.weaponsJammedSec > 0) {
-                heading = 'EMP DISRUPTED';
-                value = `WEAPONS OFF ${sectorStatus.weaponsJammedSec}s`;
-                headingColor = 0xffff00;
-                valueColor = 0xffffff;
-            } else if (sectorStatus?.portAggroSec && sectorStatus.portAggroSec > 0) {
-                heading = 'PORT HOSTILE';
-                value = `NO DOCKING ${sectorStatus.portAggroSec}s`;
-                headingColor = 0xe05252;
-                valueColor = 0xf4b4b4;
-            } else if (sectorStatus?.portWarnSec && sectorStatus.portWarnSec > 0) {
-                heading = 'PORT CAUTION';
-                value = `HOLD FIRE ${sectorStatus.portWarnSec}s`;
-                headingColor = 0xf5b82e;
-                valueColor = 0xfde68a;
-            } else if (sectorStatus?.safeOrbit && sectorStatus.spawnProtected) {
-                heading = 'SECTOR STATUS';
-                value = 'SAFE / PROT';
-                headingColor = this.readableDimColor();
-                valueColor = this.statusBarData.colors.brightText;
-            } else if (sectorStatus?.safeOrbit) {
-                heading = 'SECTOR STATUS';
-                value = 'SAFE ORBIT';
-                headingColor = this.readableDimColor();
-                valueColor = this.statusBarData.colors.brightText;
-            } else if (sectorStatus?.spawnProtected) {
-                heading = 'SECTOR STATUS';
-                value = 'PROTECTED';
-                headingColor = this.readableDimColor();
-                valueColor = this.statusBarData.colors.brightText;
-            }
-            const statusKey = heading ? `${heading}:${value}` : '';
+            const resolvePortName = (planetId: string): string | undefined =>
+                getMegaHubSpec(planetId)?.name
+                ?? this.gameData.data.Planet.getCached(planetId)?.name;
+            const formatted = formatNavigationSectorStatus(
+                sectorStatus,
+                resolvePortName,
+                this.readableDimColor(),
+                this.statusBarData.colors.brightText,
+            );
+            const statusKey = formatted ? `${formatted.heading}:${formatted.value}` : '';
             if (statusKey !== this.lastSectorStatusKey) {
                 this.lastSectorStatusKey = statusKey;
-                if (heading && value) {
-                    this.setTextIfChanged(this.text.navigationHeading, heading);
-                    this.setTextIfChanged(this.text.navigationDestination, value);
-                    this.text.navigationHeading.style.fill = headingColor;
-                    this.text.navigationDestination.style.fill = valueColor;
+                if (formatted) {
+                    this.setTextIfChanged(this.text.navigationHeading, formatted.heading);
+                    this.setTextIfChanged(this.text.navigationDestination, formatted.value);
+                    this.text.navigationHeading.style.fill = formatted.headingColor;
+                    this.text.navigationDestination.style.fill = formatted.valueColor;
                     this.navigationContainer.visible = true;
                 } else {
                     this.navigationContainer.visible = false;
@@ -2213,11 +2192,17 @@ const DrawStatusBarTarget = new System({
                 const customSubtitle = megaCustomPlanetSubtitle(planet.id);
                 const planetHostile = isPlanetHostileToStatus(localProtection, planet.id);
                 const planetWarn = !planetHostile && isPlanetWarningStatus(localProtection, planet.id);
+                const hostileSec = planetHostile ? portHostileRemainingSec(localProtection, planet.id) : 0;
+                const warnSec = planetWarn ? portWarningRemainingSec(localProtection, planet.id) : 0;
                 let subtitle: string;
                 if (planetHostile) {
-                    subtitle = 'HOSTILE — DOCKING DENIED';
+                    subtitle = hostileSec > 0
+                        ? `HOSTILE (${hostileSec}s) — DOCKING DENIED`
+                        : 'HOSTILE — DOCKING DENIED';
                 } else if (planetWarn) {
-                    subtitle = 'SECURITY CAUTION — HOLD FIRE';
+                    subtitle = warnSec > 0
+                        ? `CAUTION (${warnSec}s) — HOLD FIRE`
+                        : 'SECURITY CAUTION — HOLD FIRE';
                 } else if (customSubtitle) {
                     subtitle = customSubtitle;
                 } else if (planet.canLand === false) {
@@ -2284,6 +2269,17 @@ const ShowJumpRefusal = new System({
             statusBar.showLandingMessage('Hyperjump aborted: damage sustained', time.time);
         } else if (refusal.reason === 'mega_disabled') {
             statusBar.showLandingMessage(MEGA_JUMP_DISABLED_MESSAGE, time.time);
+        }
+    },
+});
+
+const ShowCloakRefusal = new System({
+    name: 'ShowCloakRefusal',
+    events: [CloakRefusedEvent],
+    args: [CloakRefusedEvent, StatusBarResource, TimeResource, SingletonComponent] as const,
+    step(refusal, statusBar, time) {
+        if (refusal.reason === 'no_fuel') {
+            statusBar.showLandingMessage('Insufficient fuel to engage cloaking device.', time.time);
         }
     },
 });
@@ -2408,15 +2404,59 @@ const UpdateStatusBarAuxAndConsole = new System({
         let playerShipData: ShipData | undefined;
         let playerOutfits: Map<string, { count: number }> | undefined;
         let playerOwner: string | undefined;
-        for (const entity of entities.values()) {
+        let playerUuid: string | undefined;
+        let playerCanCloak = false;
+        let playerCloaked = false;
+        for (const [uuid, entity] of entities) {
             if (entity.components.has(PlayerShipSelector)) {
+                playerUuid = uuid;
                 playerState = entity.components.get(PlayerStateComponent);
                 playerShipData = entity.components.get(ShipDataComponent);
                 playerOutfits = entity.components.get(OutfitsStateComponent);
                 playerOwner = entity.components.get(MultiplayerData)?.owner;
+                playerCanCloak = Boolean(entity.components.get(CloakDeviceComponent)?.canCloak);
+                playerCloaked = Boolean(entity.components.get(CloakStateComponent)?.cloaked);
                 break;
             }
         }
+
+        let cloakStatus: AuxCloakStatus | undefined;
+        if (playerCanCloak) {
+            const fuel = playerState?.combatResources?.fuel ?? playerState?.fuel ?? 0;
+            cloakStatus = playerCloaked
+                ? 'active'
+                : fuel > 0
+                    ? 'ready'
+                    : 'no_fuel';
+        }
+
+        let escortCount = 0;
+        let escortHealthSum = 0;
+        let escortHealthSamples = 0;
+        if (playerUuid) {
+            for (const entity of entities.values()) {
+                const escort = entity.components.get(HiredEscortComponent);
+                if (!escort || escort.ownerUuid !== playerUuid) {
+                    continue;
+                }
+                escortCount++;
+                const sh = entity.components.get(ShieldComponent);
+                const ar = entity.components.get(ArmorComponent);
+                const maxHp = (sh?.max ?? 0) + (ar?.max ?? 0);
+                if (maxHp > 0) {
+                    const curHp = Math.max(0, sh?.current ?? 0) + Math.max(0, ar?.current ?? 0);
+                    escortHealthSum += (curHp / maxHp) * 100;
+                    escortHealthSamples++;
+                }
+            }
+        }
+        const totalEscorts = Math.max(escortCount, playerState?.escorts?.length ?? 0);
+        const escortSummary: AuxEscortSummary | undefined = totalEscorts > 0
+            ? {
+                count: totalEscorts,
+                ...(escortHealthSamples > 0 ? { avgHealthPct: escortHealthSum / escortHealthSamples } : {}),
+            }
+            : undefined;
 
         const inArena = isArenaRealmMode(realmMode) || Boolean(playerState && isArenaMode(playerState));
         // Dynamic Faction PICT 700-706 console swapping in Arena / Sol modes
@@ -2466,6 +2506,8 @@ const UpdateStatusBarAuxAndConsole = new System({
             combatLadder: statusBar.getCombatLadder(),
             bounty: selfEntry?.bountyEarned ?? 0,
             hullInsured,
+            cloakStatus,
+            escortSummary,
             federationScore: isFfaRuleset(worldState?.ruleset) ? 0 : Math.round(worldState?.federationScore ?? 0),
             auroranScore: isFfaRuleset(worldState?.ruleset) ? 0 : Math.round(worldState?.auroranScore ?? 0),
             targetScore: worldState?.targetScore,
@@ -2567,6 +2609,7 @@ export const StatusBarPlugin: Plugin = {
         world.addSystem(DrawStatusBarTarget);
         world.addSystem(DrawLandingMessage);
         world.addSystem(ShowJumpRefusal);
+        world.addSystem(ShowCloakRefusal);
         world.addSystem(ExpireLandingMessage);
     },
     remove(world) {
@@ -2579,6 +2622,7 @@ export const StatusBarPlugin: Plugin = {
         world.removeSystem(DrawStatusBarTarget);
         world.removeSystem(DrawLandingMessage);
         world.removeSystem(ShowJumpRefusal);
+        world.removeSystem(ShowCloakRefusal);
         world.removeSystem(ExpireLandingMessage);
         // A system left behind keeps StatusBarResource in use, and removing
         // that resource then throws. A hyperjump rebuilds every plugin, so

@@ -82,8 +82,10 @@ import {
     conquestStationBonusPercent,
     type ConquestAutoSellReport,
     conquestCommodityInfo,
+    effectiveArenaOutfitPrice,
     evaluateConquestLandingAutoSell,
     type HangarFabricationDiscount,
+    isCloakOutfitData,
     isSpaceStationStellar,
     isStellarInhabited,
     isWormholeOrHypergateStellar,
@@ -2305,15 +2307,21 @@ export class CombatLedger {
                         && !(outfit.max > 0 && held >= outfit.max),
                         isAmmoOutfit ? 'Ammo unavailable' : 'Outfit unavailable',
                     );
+                    assert(
+                        !(isCloakOutfitData(outfit)
+                            && installed.some(([data, count]) => count > 0 && isCloakOutfitData(data))),
+                        'A cloaking device is already installed',
+                    );
                     const usedMass = installed.reduce((sum, [data, count]) => sum + (data.physics.freeMass ?? 0) * count, 0);
                     const flags = outfit.flags ?? 0;
                     const mounts = (mask: number) => installed.reduce((sum, [data, count]) => sum + (((data.flags ?? 0) & mask) !== 0 ? count : 0), 0);
                     assert((outfit.physics.freeMass ?? 0) <= Math.max(0, hull.physics.freeMass - usedMass)
                         && !((flags & 1) !== 0 && mounts(1) >= hull.maxGuns)
                         && !((flags & 2) !== 0 && mounts(2) >= hull.maxTurrets), 'No outfit capacity');
+                    const effectivePrice = effectiveArenaOutfitPrice(outfit, conquest);
                     const price = outfitDiscount
                         ? outfitDiscount.discountedPrice
-                        : Math.max(0, Math.floor(outfit.price));
+                        : effectivePrice;
                     assert(credits >= price, 'Insufficient credits');
                     credits -= price;
                     if (outfitDiscount) {
@@ -2347,7 +2355,7 @@ export class CombatLedger {
                             authority.installedOutfits.set(outfit.id, held - 1);
                         }
                     }
-                    credits += Math.floor(Math.max(0, outfit.price) * 0.25);
+                    credits += Math.floor(effectiveArenaOutfitPrice(outfit, conquest) * 0.25);
                 }
                 break;
             }

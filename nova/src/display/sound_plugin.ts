@@ -19,7 +19,8 @@ import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { OwnerComponent, VulnerableToPD } from '../nova_plugin/fire_weapon_plugin';
 import { ShipComponent } from '../nova_plugin/ship_plugin';
 import { headingError } from '../nova_plugin/flight_controller';
-import { ActiveSecondaryWeapon } from '../nova_plugin/weapon_plugin';
+import { ActiveSecondaryWeapon, ChangeSecondaryEvent } from '../nova_plugin/weapon_plugin';
+import { ArenaProtectionComponent } from '../nova_plugin/arena_protection_component';
 import {
     ProjectileComponent,
     ProjectileDataComponent,
@@ -51,6 +52,12 @@ import {
     setMasterVolume,
     sliderPercentToMasterVolume,
 } from './music';
+import {
+    connectVoiceToDspBus,
+    getOrCreateSfxDspBus,
+    syncSfxDspMasterVolume,
+    triggerEmpAudioMuffle,
+} from './sound_dsp';
 import { COMM_COLOR_NOTICE, CommStatusBarResource } from './comm_status_bar_plugin';
 import { isSpaceportOpen } from './spaceport_plugin';
 
@@ -68,64 +75,6 @@ interface WebAudioSoundLike {
             audioContext?: AudioContext;
         };
     };
-}
-
-interface SfxBus {
-    input: GainNode;
-    masterGain: GainNode;
-    lastVolume: number;
-}
-
-const sfxBusByContext = new WeakMap<AudioContext, SfxBus>();
-
-function getOrCreateSfxBus(ctx: AudioContext, initialMasterVolume: number): SfxBus {
-    const safeVolume = Math.max(0, Math.min(1, initialMasterVolume));
-    let bus = sfxBusByContext.get(ctx);
-    if (bus) {
-        if (Math.abs(bus.lastVolume - safeVolume) > 1e-4) {
-            bus.lastVolume = safeVolume;
-            try {
-                bus.masterGain.gain.setTargetAtTime(safeVolume, ctx.currentTime, 0.015);
-            } catch {
-                // Ignore closed context
-            }
-        }
-        return bus;
-    }
-    const input = ctx.createGain();
-    const masterGain = ctx.createGain();
-    masterGain.gain.setValueAtTime(safeVolume, ctx.currentTime);
-    if (typeof ctx.createDynamicsCompressor === 'function') {
-        const compressor = ctx.createDynamicsCompressor();
-        compressor.threshold.setValueAtTime(-14, ctx.currentTime);
-        compressor.knee.setValueAtTime(18, ctx.currentTime);
-        compressor.ratio.setValueAtTime(4, ctx.currentTime);
-        compressor.attack.setValueAtTime(0.004, ctx.currentTime);
-        compressor.release.setValueAtTime(0.12, ctx.currentTime);
-        input.connect(compressor);
-        compressor.connect(masterGain);
-    } else {
-        input.connect(masterGain);
-    }
-    masterGain.connect(ctx.destination);
-    bus = { input, masterGain, lastVolume: safeVolume };
-    sfxBusByContext.set(ctx, bus);
-    return bus;
-}
-
-function syncSfxBusMasterVolume(activeContexts: ReadonlySet<AudioContext>, volume: number): void {
-    const safeVolume = Math.max(0, Math.min(1, volume));
-    for (const ctx of activeContexts) {
-        const bus = sfxBusByContext.get(ctx);
-        if (bus) {
-            bus.lastVolume = safeVolume;
-            try {
-                bus.masterGain.gain.setTargetAtTime(safeVolume, ctx.currentTime, 0.015);
-            } catch {
-                // Ignore closed context
-            }
-        }
-    }
 }
 
 interface ActiveVoice {
@@ -156,6 +105,7 @@ interface SoundMixerState {
     readonly pendingSpecs: Map<string, PendingPlaySpec>;
     readonly activeContexts: Set<AudioContext>;
     readonly weaponLoopLastSeen: Map<string, number>;
+    wasEmpJammed: boolean;
     lastListenerPos?: { x: number; y: number };
     unsubscribeMasterVolume?: () => void;
 }
@@ -397,6 +347,7 @@ function playLoadedSound(params: {
     pan: number;
     lowpassHz: number;
     hasPosition: boolean;
+    spaceportOpen: boolean;
     masterVolume: number;
     loopingSounds: Map<string, Sound>;
     mixer: SoundMixerState;
@@ -409,6 +360,7 @@ function playLoadedSound(params: {
         pan,
         lowpassHz,
         hasPosition,
+        spaceportOpen,
         masterVolume,
         loopingSounds,
         mixer,
@@ -474,6 +426,7 @@ function playLoadedSound(params: {
         let filterNode: BiquadFilterNode | undefined;
         let pannerNode: StereoPannerNode | undefined;
         let gainNode: GainNode | undefined;
+        let sendGainNode: GainNode | undefined;
         let voice: ActiveVoice | undefined;
 
         const cleanup = () => {
@@ -491,6 +444,7 @@ function playLoadedSound(params: {
                 filterNode?.disconnect();
                 pannerNode?.disconnect();
                 gainNode?.disconnect();
+                sendGainNode?.disconnect();
             } catch {
                 // Already disconnected
             }
@@ -498,7 +452,7 @@ function playLoadedSound(params: {
 
         try {
             mixer.activeContexts.add(ctx);
-            const bus = getOrCreateSfxBus(ctx, masterVolume);
+            const bus = getOrCreateSfxDspBus(ctx, masterVolume);
             source = ctx.createBufferSource();
             source.buffer = buffer;
             source.loop = loop;
@@ -534,7 +488,16 @@ function playLoadedSound(params: {
             }
 
             head.connect(gainNode);
-            gainNode.connect(bus.input);
+            sendGainNode = connectVoiceToDspBus({
+                ctx,
+                bus,
+                gainNode,
+                id,
+                attenuation: safeAtten,
+                hasPosition,
+                spaceportOpen,
+                loop,
+            });
 
             const activeSource = source;
             const activeGain = gainNode;
@@ -725,7 +688,8 @@ const SoundSystem = new System({
         const listener = liveListener ?? mixer.lastListenerPos;
         const hasPosition = position !== undefined;
 
-        if (hasPosition && isSpaceportOpen(world)) {
+        const spaceportOpen = isSpaceportOpen(world);
+        if (hasPosition && spaceportOpen) {
             return;
         }
 
@@ -758,6 +722,7 @@ const SoundSystem = new System({
                 pan,
                 lowpassHz,
                 hasPosition,
+                spaceportOpen,
                 masterVolume,
                 loopingSounds,
                 mixer,
@@ -804,7 +769,8 @@ const SoundSystem = new System({
                 return;
             }
             const currentMasterVolume = world.resources.get(VolumeResource)?.volume ?? volumeResource.volume;
-            if (currentMasterVolume <= 0 || (spec.hasPosition && isSpaceportOpen(world))) {
+            const nowSpaceportOpen = isSpaceportOpen(world);
+            if (currentMasterVolume <= 0 || (spec.hasPosition && nowSpaceportOpen)) {
                 return;
             }
             playLoadedSound({
@@ -815,6 +781,7 @@ const SoundSystem = new System({
                 pan: spec.pan,
                 lowpassHz: spec.lowpassHz,
                 hasPosition: spec.hasPosition,
+                spaceportOpen: nowSpaceportOpen,
                 masterVolume: currentMasterVolume,
                 loopingSounds,
                 mixer,
@@ -1239,7 +1206,7 @@ const VolumeControlSystem = new System({
             Math.max(0, masterVolumeToSliderPercent(volume.volume) + deltaPercent),
         );
         volume.volume = setMasterVolume(sliderPercentToMasterVolume(nextPercent));
-        syncSfxBusMasterVolume(mixer.activeContexts, volume.volume);
+        syncSfxDspMasterVolume(mixer.activeContexts, volume.volume);
         commBar?.showNotice(
             `Master Volume: ${nextPercent}%`,
             time?.time ?? Date.now(),
@@ -1368,6 +1335,7 @@ const LoopingSoundTrackerSystem = new System({
                         pan,
                         lowpassHz,
                         hasPosition: true,
+                        spaceportOpen,
                         masterVolume: volumeResource.volume,
                         loopingSounds,
                         mixer,
@@ -1407,6 +1375,40 @@ const LoopingSoundTrackerSystem = new System({
     },
 });
 
+/**
+ * Triggers the WebAudio EMP hull-muffle low-pass sweep when the local pilot's
+ * weapons become jammed by an orbital sentry EMP pulse (or torpedo).
+ */
+export const EmpAudioMuffleSystem = new System({
+    name: 'EmpAudioMuffleSystem',
+    args: [PlayerShipSelector, Optional(ArenaProtectionComponent), SoundMixerResource] as const,
+    step(_player, protection, mixer) {
+        const jammedSec = protection?.weaponsJammedSec ?? 0;
+        const isJammed = jammedSec > 0;
+        if (isJammed && !mixer.wasEmpJammed) {
+            for (const ctx of mixer.activeContexts) {
+                triggerEmpAudioMuffle(ctx, jammedSec);
+            }
+        }
+        mixer.wasEmpJammed = isJammed;
+    },
+});
+
+/**
+ * Plays a crisp EV Nova UI tick (`nova:152`) whenever the pilot manually cycles
+ * or resets their active secondary weapon (`W` / `Alt+W` / `S`).
+ */
+export const SecondaryCycleSoundSystem = new System({
+    name: 'SecondaryCycleSoundSystem',
+    events: [ChangeSecondaryEvent],
+    args: [ChangeSecondaryEvent, Emit, SingletonComponent] as const,
+    step(active, emit) {
+        if (active.manual) {
+            emit(SoundEvent, { id: 'nova:152' });
+        }
+    },
+});
+
 export const SoundPlugin: Plugin = {
     name: 'SoundPlugin',
     build(world: World) {
@@ -1418,6 +1420,7 @@ export const SoundPlugin: Plugin = {
             pendingSpecs: new Map(),
             activeContexts: new Set(),
             weaponLoopLastSeen: new Map(),
+            wasEmpJammed: false,
         };
         const loadedSounds = new Map<string, Sound>();
         mixer.unsubscribeMasterVolume = onMasterVolumeChange(nextVol => {
@@ -1425,7 +1428,7 @@ export const SoundPlugin: Plugin = {
             if (currentVol) {
                 currentVol.volume = nextVol;
             }
-            syncSfxBusMasterVolume(mixer.activeContexts, nextVol);
+            syncSfxDspMasterVolume(mixer.activeContexts, nextVol);
             for (const sound of loadedSounds.values()) {
                 if (!(sound as unknown as WebAudioSoundLike).media) {
                     sound.volume = nextVol;
@@ -1454,6 +1457,8 @@ export const SoundPlugin: Plugin = {
         world.addSystem(LoopingSoundTrackerSystem);
         world.addSystem(VolumeControlSystem);
         world.addSystem(TargetSelectionSoundSystem);
+        world.addSystem(SecondaryCycleSoundSystem);
+        world.addSystem(EmpAudioMuffleSystem);
         world.addSystem(IncomingMissileWarningSystem);
         world.addSystem(TargetedWarningSystem);
         world.addSystem(ShipCrisisSoundSystem);
@@ -1481,6 +1486,8 @@ export const SoundPlugin: Plugin = {
         world.removeSystem(LoopingSoundTrackerSystem);
         world.removeSystem(VolumeControlSystem);
         world.removeSystem(TargetSelectionSoundSystem);
+        world.removeSystem(SecondaryCycleSoundSystem);
+        world.removeSystem(EmpAudioMuffleSystem);
         world.removeSystem(IncomingMissileWarningSystem);
         world.removeSystem(TargetedWarningSystem);
         world.removeSystem(ShipCrisisSoundSystem);

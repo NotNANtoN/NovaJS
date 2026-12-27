@@ -81,7 +81,7 @@ const START_MENU_CSS = `
   margin: 4px;
   padding: 6px 20px;
   border: 1px solid #2c0706;
-  border-radius: 999px;
+  border-radius: 3px;
   color: #ffffff;
   cursor: pointer;
   font: 700 13px/1.1 Charcoal, Geneva, Arial, sans-serif;

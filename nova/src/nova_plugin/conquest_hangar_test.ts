@@ -50,10 +50,10 @@ describe('Grounded Hard-SF Rare Materials, Per-Planet Hangar Storage & Fabricati
             expect(getRareMaterialProfile(profile.name)?.name).toBe(profile.name);
         }
 
-        // Exotic Matter canon framing: Flagships & Vell-os research tributes (not physical ore weaving)
+        // Exotic Matter canon framing: Flagships, cloaking, & Vell-os research tributes (not physical ore weaving)
         const exoticProfile = getRareMaterialProfile('Exotic Matter')!;
-        expect(exoticProfile.roleTag).toBe('Flagships & Attunement');
-        expect(exoticProfile.discountLabel).toBe('-35% Flagships & Vell-os Tributes (uses 2t)');
+        expect(exoticProfile.roleTag).toBe('Flagships, Cloak & Attunement');
+        expect(exoticProfile.discountLabel).toBe('-65% Cloaking (3t) · -35% Flagships & Vell-os (2t)');
         expect(exoticProfile.lore).toContain('Vell-os Conclave');
         expect(exoticProfile.lore).not.toContain('telepathic Vell-os weaves');
 

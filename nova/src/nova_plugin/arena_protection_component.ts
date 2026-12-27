@@ -64,6 +64,7 @@ export const ArenaProtectionCodec = t.intersection([
     t.partial({
         portAggroSec: t.number,
         portAggroPlanetIds: t.array(t.string),
+        portAggroSecByPlanet: t.record(t.string, t.number),
         portWarnPlanetId: t.string,
         portWarnSec: t.number,
         weaponsJammedSec: t.number,
@@ -770,7 +771,77 @@ export function arenaProtectionStatusEqual(
             }
         }
     }
+    const aMap = a.portAggroSecByPlanet;
+    const bMap = b.portAggroSecByPlanet;
+    const aKeys = aMap ? Object.keys(aMap) : [];
+    const bKeys = bMap ? Object.keys(bMap) : [];
+    if (aKeys.length !== bKeys.length) {
+        return false;
+    }
+    for (let i = 0; i < aKeys.length; i++) {
+        const k = aKeys[i]!;
+        if (aMap![k] !== bMap?.[k]) {
+            return false;
+        }
+    }
     return true;
+}
+
+export function activePortAggroSecByPlanet(
+    state: ArenaProtectionState | undefined,
+    uuid: string,
+    nowMs: number,
+): Record<string, number> | undefined {
+    if (!state) return undefined;
+    let map: Record<string, number> | undefined;
+    for (const entry of state.portAggroByKey.values()) {
+        if (entry.offenderUuid !== uuid || entry.expiresAt <= nowMs) {
+            continue;
+        }
+        const sec = Math.max(1, Math.ceil((entry.expiresAt - nowMs) / 1_000));
+        if (!map) map = {};
+        const prev = map[entry.planetId] ?? 0;
+        if (sec > prev) {
+            map[entry.planetId] = sec;
+        }
+    }
+    return map;
+}
+
+export function portHostileRemainingSec(
+    status: ArenaProtectionStatus | undefined,
+    planetId: string | undefined,
+): number {
+    if (!status || !planetId) return 0;
+    const perPort = status.portAggroSecByPlanet;
+    if (perPort) {
+        if (perPort[planetId] !== undefined && perPort[planetId]! > 0) {
+            return perPort[planetId]!;
+        }
+        for (const [id, sec] of Object.entries(perPort)) {
+            if (sec > 0 && sameResourceId(id, planetId)) {
+                return sec;
+            }
+        }
+    }
+    if (
+        status.portAggroPlanetIds?.some(id => sameResourceId(id, planetId))
+        && status.portAggroSec
+        && status.portAggroSec > 0
+    ) {
+        return status.portAggroSec;
+    }
+    return 0;
+}
+
+export function portWarningRemainingSec(
+    status: ArenaProtectionStatus | undefined,
+    planetId: string | undefined,
+): number {
+    if (!status || !planetId || !status.portWarnPlanetId || !status.portWarnSec || status.portWarnSec <= 0) {
+        return 0;
+    }
+    return sameResourceId(status.portWarnPlanetId, planetId) ? status.portWarnSec : 0;
 }
 
 export function buildArenaProtectionStatus(
@@ -787,6 +858,7 @@ export function buildArenaProtectionStatus(
     const aggroMs = activePortAggroRemainingMs(state, uuid, nowMs);
     const portAggroSec = aggroMs > 0 ? Math.ceil(aggroMs / 1_000) : undefined;
     const aggroIds = activePortAggroPlanetIds(state, uuid, nowMs);
+    const portAggroSecByPlanet = activePortAggroSecByPlanet(state, uuid, nowMs);
     const warn = activePortWarning(state, uuid, nowMs);
     const portWarnPlanetId = warn?.planetId;
     const portWarnSec = warn ? Math.max(1, Math.ceil((warn.expiresAt - nowMs) / 1_000)) : undefined;
@@ -808,6 +880,7 @@ export function buildArenaProtectionStatus(
         safeOrbit: base.safeOrbit,
         ...(portAggroSec !== undefined ? { portAggroSec } : {}),
         ...(aggroIds.length > 0 ? { portAggroPlanetIds: aggroIds } : {}),
+        ...(portAggroSecByPlanet ? { portAggroSecByPlanet } : {}),
         ...(portWarnPlanetId !== undefined ? { portWarnPlanetId, portWarnSec } : {}),
         ...(weaponsJammedSec !== undefined ? { weaponsJammedSec } : {}),
         ...(beam?.seq !== undefined ? {

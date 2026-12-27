@@ -9,7 +9,9 @@ import { formatCredits } from '../display/status_bar_content';
 import { isCombatAmmoId } from '../nova_plugin/combat_resources';
 import {
     computeOutfitHangarDiscount,
+    effectiveArenaOutfitPrice,
     getHangarDiscountHintForOutfit,
+    isCloakOutfitData,
     removePlanetHangarTons,
 } from '../nova_plugin/conquest_cargo';
 import { isArenaMode } from '../nova_plugin/conquest_config';
@@ -442,6 +444,19 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         if (vellosRejection) {
             return vellosRejection;
         }
+        if (isCloakOutfitData(outfit)) {
+            for (const [installedId, qty] of this.outfits) {
+                if (qty <= 0) continue;
+                const installedOutfit = this.outfitDataMap.get(installedId)
+                    ?? this.gameData.data.Outfit.getCached(installedId);
+                if (installedOutfit && isCloakOutfitData(installedOutfit)) {
+                    return {
+                        feedback: 'A cloaking device is already installed.',
+                        warn: `Ship already has cloaking device ${installedId} installed.`,
+                    };
+                }
+            }
+        }
         if (outfit.max > 0 && currentCount >= outfit.max) {
             return {
                 feedback: `Already at maximum (${outfit.max}).`,
@@ -485,7 +500,8 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
             return { feedback: 'Not sold at this spaceport.', warn: `Outfit ${outfit.id} is not available here.` };
         }
         const discount = this.getActiveOutfitDiscount(outfit);
-        const price = discount ? discount.discountedPrice : Math.max(0, Math.floor(outfit.price));
+        const basePrice = effectiveArenaOutfitPrice(outfit, isArenaMode(this.playerState));
+        const price = discount ? discount.discountedPrice : basePrice;
         if (this.playerState.credits < price) {
             return {
                 feedback: `Not enough credits (needs ${formatPrice(price)}).`,
@@ -553,7 +569,8 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                         break;
                     }
                 } else {
-                    const price = discount ? discount.discountedPrice : Math.max(0, Math.floor(outfit.price));
+                    const basePrice = effectiveArenaOutfitPrice(outfit, isArenaMode(player));
+                    const price = discount ? discount.discountedPrice : basePrice;
                     player.credits -= price;
                     if (discount && player.planetHangar && this.planetData) {
                         removePlanetHangarTons(
@@ -631,7 +648,8 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                         break;
                     }
                 } else {
-                    this.playerState.credits += Math.floor(Math.max(0, outfit.price) * 0.25);
+                    const basePrice = effectiveArenaOutfitPrice(outfit, isArenaMode(this.playerState));
+                    this.playerState.credits += Math.floor(basePrice * 0.25);
                 }
                 this.setOutfitCount(id, this.playerState.combatResources?.ammo[id] ?? currentCount - 1);
                 await this.runOutfitSetExpression(outfit.onSell, outfit);
@@ -696,9 +714,11 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                 availableAny = true;
 
                 const needed = max - currentCount;
+                const arenaMode = isArenaMode(this.playerState);
                 for (let i = 0; i < needed; i++) {
                     const mass = outfit.physics.freeMass ?? 0;
-                    const effectivePrice = this.getActiveOutfitDiscount(outfit)?.discountedPrice ?? outfit.price;
+                    const effectivePrice = this.getActiveOutfitDiscount(outfit)?.discountedPrice
+                        ?? effectiveArenaOutfitPrice(outfit, arenaMode);
                     if (this.playerState!.credits < effectivePrice || (mass > 0 && mass > this.getAvailableMass())) {
                         break;
                     }
@@ -753,8 +773,9 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         this.text.freeMass.visible = showMass;
         if (!outfitTile) return;
 
+        const arenaMode = isArenaMode(this.playerState);
         const discount = this.getActiveOutfitDiscount(outfitTile.item);
-        const hint = isArenaMode(this.playerState)
+        const hint = arenaMode
             ? getHangarDiscountHintForOutfit(
                 outfitTile.item,
                 this.playerState?.planetHangar,
@@ -763,10 +784,25 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
             )
             : undefined;
         const baseDesc = this.formatItemDescription(outfitTile.item);
-        this.text.description.text = hint
-            ? `${hint.summary}\n${hint.active ? `Saves ${formatPrice(hint.savedCredits)}\n` : ''}\n${baseDesc}`
+        const cloakHint = isCloakOutfitData(outfitTile.item)
+            ? 'Controls: Press [C] in flight to toggle cloak (drains 2 fuel/s; firing decloaks).'
+            : undefined;
+        const prefixLines: string[] = [];
+        if (hint) {
+            prefixLines.push(
+                hint.active
+                    ? `${hint.summary}\nSaves ${formatPrice(hint.savedCredits)}`
+                    : hint.summary,
+            );
+        }
+        if (cloakHint) {
+            prefixLines.push(cloakHint);
+        }
+        this.text.description.text = prefixLines.length > 0
+            ? `${prefixLines.join('\n')}\n\n${baseDesc}`
             : baseDesc;
-        const displayPrice = discount ? discount.discountedPrice : outfitTile.item.price;
+        const basePrice = effectiveArenaOutfitPrice(outfitTile.item, arenaMode);
+        const displayPrice = discount ? discount.discountedPrice : basePrice;
         this.text.price.style.fill = discount ? 0xe8df7a : 0xffffff;
         this.text.price.text = formatPrice(displayPrice);
         this.text.itemPrice.text = discount ? `-${discount.discountPercent}%:` : 'Item Price:';

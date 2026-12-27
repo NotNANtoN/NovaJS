@@ -1,6 +1,6 @@
 import { Emit, GetEntity } from 'nova_ecs/arg_types';
 import { Entity } from 'nova_ecs/entity';
-import { StepEvent } from 'nova_ecs/events';
+import { EcsEvent, StepEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
@@ -106,6 +106,8 @@ export const CloakDeviceProvider = new System({
 });
 CloakDeviceProvider.query.stepExcludeComponent = CloakDeviceComponent;
 
+export const CloakRefusedEvent = new EcsEvent<{ reason: 'no_fuel' }>('CloakRefusedEvent');
+
 /**
  * Handles player Cloak toggle (KeyC).
  */
@@ -131,7 +133,9 @@ export const PlayerCloakControlSystem = new System({
 
         const willCloak = !(cloakState?.cloaked ?? false);
         if (willCloak && playerState && (playerState.fuel ?? 0) <= 0) {
-            // Cannot cloak without energy/fuel
+            // Notify pilot and play refusal tone when attempting to cloak without fuel.
+            emit(CloakRefusedEvent, { reason: 'no_fuel' as const });
+            emit(SoundEvent, { id: 'nova:153' });
             return;
         }
 

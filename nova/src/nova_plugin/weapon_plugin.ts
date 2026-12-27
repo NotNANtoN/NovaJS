@@ -1751,6 +1751,7 @@ export const ReleaseWeaponTriggerSystem = new System({
 export type ActiveSecondary = {
     secondary: string | null /* id */,
     autoSelected?: boolean,
+    manual?: boolean,
     lastShipId?: string,
 };
 
@@ -2020,6 +2021,8 @@ const ControlPlayerWeapons = new System({
         const pressedReset = controlState.get('resetSecondary') === 'start';
         const pressedPrev = controlState.get('previousSecondary') === 'start';
         const pressedNext = controlState.get('nextSecondary') === 'start';
+        const manualCycle = pressedReset || pressedPrev || pressedNext;
+        activeSecondary.manual = manualCycle;
         if (pressedReset) {
             secondaryIndex = 0;
             activeSecondary.autoSelected = true;

@@ -8,11 +8,14 @@ import { Resource } from "nova_ecs/resource";
 import { System } from "nova_ecs/system";
 import { SingletonComponent, World } from "nova_ecs/world";
 import * as PIXI from "pixi.js";
+import { CONQUEST_SYSTEM_LABELS, isFfaMegaMode } from "../nova_plugin/conquest_config";
 import { EcsControlEvent } from "../nova_plugin/controls_plugin";
 import { ControlStateEvent } from "../nova_plugin/control_state_event";
 import { PlayerDeathComponent } from "../nova_plugin/death_plugin";
+import { GameDataResource } from "../nova_plugin/game_data_resource";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { PlayerStateComponent } from "../nova_plugin/player_state";
+import { isFfaMegaRealmMode, RealmModeResource } from "../nova_plugin/realm";
 import { domModalManager } from "../ui/dom_modal_manager";
 import { CLASSIC_HUD_FONT } from "./classic_hud_theme";
 import { ScreenSize } from "./screen_size_plugin";
@@ -183,15 +186,24 @@ function resolvePlayerEntity(world: World, provided?: Entity): Entity | undefine
     return findPlayerShip(world)?.entity ?? provided;
 }
 
+function resolveSystemDisplayName(world: World, systemId: string): string {
+    const cachedName = world.resources.get(GameDataResource)?.data?.System?.getCached?.(systemId)?.name;
+    if (cachedName && cachedName.trim().length > 0) {
+        return cachedName.trim();
+    }
+    return CONQUEST_SYSTEM_LABELS[systemId] ?? systemId;
+}
+
 export function sendDistressBeacon(world: World, playerEntity?: Entity) {
     const resolved = resolvePlayerEntity(world, playerEntity);
     const mov = resolved?.components.get(MovementStateComponent);
     const state = resolved?.components.get(PlayerStateComponent);
     const name = state?.pilotName || "Captain";
     const system = state?.currentSystem || "nova:130";
+    const systemLabel = resolveSystemDisplayName(world, system);
     const x = Math.round(mov?.position.x ?? 0);
     const y = Math.round(mov?.position.y ?? 0);
-    const text = `MAYDAY! Disabled at (${x}, ${y}) in ${system}! Requesting immediate assistance!`;
+    const text = `MAYDAY! Disabled at (${x}, ${y}) in ${systemLabel}! Requesting immediate assistance!`;
 
     broadcastChat(world, {
         to: "all",
@@ -209,9 +221,10 @@ export function shareLocation(world: World, playerEntity?: Entity) {
     const state = resolved?.components.get(PlayerStateComponent);
     const name = state?.pilotName || "Captain";
     const system = state?.currentSystem || "nova:130";
+    const systemLabel = resolveSystemDisplayName(world, system);
     const x = Math.round(mov?.position.x ?? 0);
     const y = Math.round(mov?.position.y ?? 0);
-    const text = `Current position in ${system}: (${x}, ${y})`;
+    const text = `Current position in ${systemLabel}: (${x}, ${y})`;
 
     broadcastChat(world, {
         to: "all",
@@ -401,6 +414,16 @@ export class RadialMenu {
     private viewport = { width: 1280, height: 720 };
     private consoleLoaded = false;
     private disposed = false;
+    private inFfaMega = false;
+
+    setFfaMegaMode(inMega: boolean) {
+        if (this.inFfaMega === inMega) return;
+        this.inFfaMega = inMega;
+        const mapIdx = RADIAL_OPTIONS.findIndex(opt => opt.id === "map");
+        if (mapIdx >= 0 && this.optionLabels[mapIdx]) {
+            this.optionLabels[mapIdx]!.text = inMega ? `${mapIdx + 1} SOL` : `${mapIdx + 1} GALAXY`;
+        }
+    }
 
     readonly innerRadius = RADIAL_HUB_INNER_RADIUS;
     readonly outerRadius = RADIAL_OUTER_RADIUS;
@@ -713,9 +736,10 @@ export class RadialMenu {
 
         if (this.selectedIndex >= 0) {
             const opt = RADIAL_OPTIONS[this.selectedIndex]!;
-            this.centerTitle.text = opt.label;
+            const isMapInMega = this.inFfaMega && opt.id === "map";
+            this.centerTitle.text = isMapInMega ? "SOL SYSTEM MAP" : opt.label;
             this.centerTitle.style.fill = 0xe8df7a;
-            this.centerSub.text = opt.sublabel;
+            this.centerSub.text = isMapInMega ? "Sol Map (M)" : opt.sublabel;
             this.centerSub.style.fill = 0xd4d4d8;
         } else {
             this.centerTitle.text = "COMMAND DIAL";
@@ -778,10 +802,15 @@ export const RadialMenuSystem = new System({
             if (menu.container.visible) {
                 menu.hide();
             } else if (!isRadialMenuBlocked(world)) {
+                const ship = findPlayerShip(world);
+                const realmMode = world.resources.get(RealmModeResource);
+                const inMega = isFfaMegaRealmMode(realmMode)
+                    || Boolean(ship && isFfaMegaMode(ship.entity.components.get(PlayerStateComponent)));
+                menu.setFfaMegaMode(inMega);
                 menu.show(screenSize.x / 2, screenSize.y / 2, screenSize.x, screenSize.y);
                 menu.onAction = (opt) => {
-                    const ship = findPlayerShip(world);
-                    opt.action(world, ship?.entity, ship?.uuid ?? '');
+                    const liveShip = findPlayerShip(world);
+                    opt.action(world, liveShip?.entity, liveShip?.uuid ?? '');
                 };
             }
         }

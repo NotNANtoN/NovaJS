@@ -358,6 +358,10 @@ export class Bar extends MissionBoard {
 
     private updateButtonVisibility(): void {
         const arena = this.isArenaPilot();
+        const storyRow1 = barButtonSlots([45, 48, 75]);
+        const storyRow2 = barButtonSlots([45, 50, 35]);
+        const arenaRow1 = barButtonSlots([82, 86]);
+        const arenaRow2 = barButtonSlots([82, 86]);
         if (arena) {
             this.gambleButton.container.visible = false;
             this.hireButton.container.visible = false;
@@ -365,6 +369,10 @@ export class Bar extends MissionBoard {
             this.holovidButton.container.visible = true;
             this.rumorsButton.container.visible = true;
             this.chatButton.container.visible = true;
+            this.holovidButton.container.position.set(arenaRow1[0]!.x, arenaRow1[0]!.y);
+            this.chatButton.container.position.set(arenaRow1[1]!.x, arenaRow1[1]!.y);
+            this.rumorsButton.container.position.set(arenaRow2[0]!.x, arenaRow2[0]!.y + 28);
+            this.doneButton.container.position.set(arenaRow2[1]!.x, arenaRow2[1]!.y + 28);
             this.chatButton.setText(this.chatActive ? 'Chat (Live)' : 'Lounge Chat');
             this.chatButton.state = this.chatActive ? 'clicked' : 'normal';
             this.doneButton.container.visible = true;
@@ -375,6 +383,10 @@ export class Bar extends MissionBoard {
             this.missionsButton.container.visible = true;
             this.rumorsButton.container.visible = true;
             this.chatButton.container.visible = false;
+            this.holovidButton.container.position.set(storyRow1[1]!.x, storyRow1[1]!.y);
+            this.chatButton.container.position.set(storyRow1[2]!.x, storyRow1[2]!.y);
+            this.rumorsButton.container.position.set(storyRow2[1]!.x, storyRow2[1]!.y + 28);
+            this.doneButton.container.position.set(storyRow2[2]!.x, storyRow2[2]!.y + 28);
             this.doneButton.container.visible = true;
         }
     }
@@ -414,21 +426,36 @@ export class Bar extends MissionBoard {
         const form = document.createElement('form');
         form.setAttribute('data-nova-bar-chat', 'true');
         form.style.position = 'fixed';
-        form.style.left = '50%';
-        form.style.top = `calc(50% + ${BAR_FRAME.height / 2 - 1}px)`;
+        // Anchor directly beneath the rendered PIXI Bar chassis when available
+        let anchorCenterX = typeof window !== 'undefined' ? window.innerWidth / 2 : 0;
+        let anchorBottomY = typeof window !== 'undefined' ? (window.innerHeight / 2 + BAR_FRAME.height / 2 - 1) : 0;
+        try {
+            const globalPos = this.container.getGlobalPosition?.();
+            if (globalPos && Number.isFinite(globalPos.x) && Number.isFinite(globalPos.y) && globalPos.x > 0 && globalPos.y > 0) {
+                anchorCenterX = globalPos.x;
+                anchorBottomY = globalPos.y + BAR_FRAME.height / 2 - 1;
+            }
+        } catch {
+            // Fall back to viewport center in headless environments
+        }
+        if (typeof window !== 'undefined' && window.innerHeight > 0) {
+            anchorBottomY = Math.min(window.innerHeight - 36, Math.max(8, anchorBottomY));
+        }
+        form.style.left = anchorCenterX > 0 ? `${Math.round(anchorCenterX)}px` : '50%';
+        form.style.top = anchorBottomY > 0 ? `${Math.round(anchorBottomY)}px` : `calc(50% + ${BAR_FRAME.height / 2 - 1}px)`;
         form.style.transform = 'translateX(-50%)';
         form.style.zIndex = '1200';
         form.style.display = 'flex';
         form.style.alignItems = 'stretch';
         form.style.gap = '4px';
         form.style.padding = '5px 6px';
-        form.style.background = '#282725';
-        form.style.borderTop = '1px solid #5a5753';
-        form.style.borderLeft = '1px solid #5a5753';
-        form.style.borderRight = '1px solid #1a1918';
-        form.style.borderBottom = '2px solid #1a1918';
+        form.style.background = 'linear-gradient(180deg, #4b4946 0%, #373532 55%, #2b2927 100%)';
+        form.style.borderTop = '1px solid #6e6b66';
+        form.style.borderLeft = '1px solid #6e6b66';
+        form.style.borderRight = '1px solid #181716';
+        form.style.borderBottom = '2px solid #181716';
         form.style.borderRadius = '0';
-        form.style.boxShadow = '0 3px 10px rgba(0, 0, 0, 0.75)';
+        form.style.boxShadow = '0 4px 12px rgba(0, 0, 0, 0.85)';
         form.style.width = `${BAR_FRAME.width}px`;
         form.style.boxSizing = 'border-box';
 
@@ -446,19 +473,20 @@ export class Bar extends MissionBoard {
         input.style.borderBottom = '1px solid #5a5753';
         input.style.borderRadius = '0';
         input.style.padding = '3px 5px';
-        input.style.fontFamily = 'Geneva, Chicago, Arial, sans-serif';
+        input.style.fontFamily = 'Geneva, Arial, sans-serif';
         input.style.fontSize = '11px';
         input.style.outline = 'none';
 
         const sendBtn = document.createElement('button');
         sendBtn.type = 'submit';
         sendBtn.textContent = 'Send';
-        sendBtn.style.background = 'linear-gradient(180deg, #7d2424 0%, #571515 55%, #3d0e0e 100%)';
+        sendBtn.style.background = 'linear-gradient(180deg, #8a1d19 0%, #571515 55%, #3b0807 100%)';
         sendBtn.style.color = '#ffffff';
-        sendBtn.style.borderTop = '1px solid #a84848';
-        sendBtn.style.borderLeft = '1px solid #8a3434';
-        sendBtn.style.borderRight = '1px solid #260909';
-        sendBtn.style.borderBottom = '1px solid #260909';
+        sendBtn.style.borderTop = '1px solid #a8403a';
+        sendBtn.style.borderLeft = '1px solid #8a2c28';
+        sendBtn.style.borderRight = '1px solid #240605';
+        sendBtn.style.borderBottom = '1px solid #240605';
+        sendBtn.style.boxShadow = '0 0 0 1px #141416';
         sendBtn.style.borderRadius = '0';
         sendBtn.style.padding = '3px 10px';
         sendBtn.style.fontFamily = 'Charcoal, Geneva, Arial, sans-serif';

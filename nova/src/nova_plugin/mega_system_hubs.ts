@@ -199,7 +199,7 @@ export const MEGA_HUB_SPECS: readonly MegaHubSpec[] = [
             183,                // Spun Diamond
             194, 196,           // Organic Shield & Shield Organelles
             235,                // Matter/Antimatter Reactor
-            268, 269,           // Cloaking Organ mk0 & mk2
+            269,                // Cloaking Organ (upgraded; omits duplicate mk0 268)
             276, 277,           // Polaron Multi-Torpedo Tube & Polaron Multi-Torpedo
         ]),
         allowsVellos: false,

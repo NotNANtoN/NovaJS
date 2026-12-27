@@ -1,4 +1,6 @@
 import { GovtData } from 'novadatainterface/GovtData';
+import { summarizeOtherPlanetHangars } from '../nova_plugin/conquest_cargo';
+import { getMegaHubSpec } from '../nova_plugin/mega_system_hubs';
 import {
     cargoTons,
     formatGameDate,
@@ -36,7 +38,14 @@ export function shipInfoFacts(
     const kills = state.kills ?? 0;
     const rating = combatRating(
         kills, ladders.combat ?? COMBAT_RATING_LADDER);
-    return [
+    const escortCount = state.escorts?.length ?? 0;
+    const vaultedPorts = summarizeOtherPlanetHangars(
+        state.planetHangar,
+        undefined,
+        id => getMegaHubSpec(id)?.name ?? id,
+    );
+    const totalVaultedTons = vaultedPorts.reduce((sum, p) => sum + p.totalTons, 0);
+    const lines = [
         row('Pilot', state.pilotName ?? 'Captain'),
         row('Ship', state.shipName || 'Unnamed'),
         row('Type', shipTypeName ?? state.shipId),
@@ -46,12 +55,17 @@ export function shipInfoFacts(
         row('System', systemName ?? state.currentSystem),
         '',
         row('Cargo', `${cargoTons(state)} of ${state.cargoCapacity} tons`),
+        ...(escortCount > 0 ? [row('Escorts', `${escortCount} active`)] : []),
+        ...(totalVaultedTons > 0
+            ? [row('Hangar Vault', `${totalVaultedTons}t across ${vaultedPorts.map(p => p.planetName).slice(0, 3).join(', ')}`)]
+            : []),
         row('Landings', String(state.landingCount ?? 0)),
         row('Systems seen', String((state.exploredSystems ?? []).length)),
         '',
         row('Combat rating', rating),
         row('Ships destroyed', String(kills)),
-    ].join('\n');
+    ];
+    return lines.join('\n');
 }
 
 /**

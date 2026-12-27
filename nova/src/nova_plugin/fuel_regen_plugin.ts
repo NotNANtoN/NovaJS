@@ -4,6 +4,7 @@ import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { System } from 'nova_ecs/system';
+import { CloakStateComponent } from './cloak_state';
 import { CombatAuthorityComponent } from './combat_resources';
 import {
     effectiveFuelCapacity,
@@ -62,6 +63,10 @@ export const VellosFuelRegenSystem = new System({
         }
         const authority = entity.components.get(CombatAuthorityComponent);
         if (authority?.landed) {
+            return;
+        }
+        // Cloaking fields divert reactor/solar output; fuel tanks cannot net-recharge while cloaked.
+        if (entity.components.get(CloakStateComponent)?.cloaked) {
             return;
         }
         const vellosRegen = VELLOS_FUEL_REGEN_PER_SEC[ship.id];
