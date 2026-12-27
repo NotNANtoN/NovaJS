@@ -8,7 +8,8 @@ import { GameDataResource } from './game_data_resource';
 import { OutfitsStateComponent } from './outfit_plugin';
 import { PlatformResource } from './platform_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
-import { createInitialPlayerState, PlayerStateComponent } from './player_state';
+import { createInitialPlayerState, PlayerStateComponent, PlayerStorePort } from './player_state';
+import { CombatAuthorityComponent, CombatLedger } from './combat_resources';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
 import { AdoptServerHullSystem, transferFlagship } from './flagship_swap';
 
@@ -30,6 +31,85 @@ describe('transferFlagship', () => {
         expect(state.escorts?.length).toBe(1);
         expect(state.escorts?.[0].shipId).toBe('nova:128');
         expect(state.escorts?.[0].dailyPay).toBe(10);
+    });
+
+    it('resets CombatAuthority installedOutfits and trims excess non-mission cargo when commandeering a smaller hull at max escorts', async () => {
+        const gameData = new MockGameData();
+        const heavyHauler = {
+            ...getDefaultShipData(),
+            id: 'nova:140',
+            name: 'Heavy Hauler',
+            cargoCapacity: 50,
+            fuelCapacity: 300,
+            outfits: {},
+        };
+        const interceptor = {
+            ...getDefaultShipData(),
+            id: 'nova:131',
+            name: 'Interceptor',
+            cargoCapacity: 5,
+            fuelCapacity: 200,
+            outfits: {},
+        };
+        const cargoExp = {
+            ...getDefaultOutfitData(),
+            id: 'nova:cargo-exp',
+            physics: { freeMass: 5, freeCargo: 10 },
+        };
+        gameData.data.Ship.map.set(heavyHauler.id, heavyHauler);
+        gameData.data.Ship.map.set(interceptor.id, interceptor);
+        gameData.data.Outfit.map.set(cargoExp.id, cargoExp);
+        await Promise.all([
+            gameData.data.Ship.get(heavyHauler.id),
+            gameData.data.Ship.get(interceptor.id),
+            gameData.data.Outfit.get(cargoExp.id),
+        ]);
+
+        const state = createInitialPlayerState();
+        state.gameMode = 'ffa_mega';
+        state.shipId = heavyHauler.id;
+        state.cargoCapacity = 60;
+        state.escorts = [];
+        state.holds = [
+            { commodity: 'Mission Packet', tons: 3, isMissionCargo: true },
+            { commodity: 'Refined Metal', tons: 40, isMissionCargo: false },
+        ];
+        const store = {
+            get: async () => structuredClone(state),
+            saveCombatResources: () => 1,
+        } as unknown as PlayerStorePort;
+        const ledger = new CombatLedger(store, gameData);
+        const authority = await ledger.get('commandeer-pilot', 'ffa_mega');
+        authority.installedOutfits.set(cargoExp.id, 1);
+        authority.installedOutfits.set('conquest:vellos_dart_license', 1);
+        const beforeBayEpoch = authority.bayResetEpoch;
+
+        const playerEntity = new Entity('player')
+            .addComponent(PlayerStateComponent, state)
+            .addComponent(ShipComponent, { id: heavyHauler.id })
+            .addComponent(ShipDataComponent, heavyHauler)
+            .addComponent(CombatAuthorityComponent, authority);
+
+        // maxEscorts = 0 simulates a full fleet where the old hull cannot be added as an escort
+        transferFlagship(state, playerEntity, interceptor.id, 'player-uuid', 0, {
+            newShipData: interceptor,
+            previousShipData: heavyHauler,
+            gameData,
+            reconciliation: ledger.reconciliation,
+            ownerPeer: 'peer-cmd',
+        });
+
+        expect(state.shipId).toBe(interceptor.id);
+        expect(state.cargoCapacity).toBe(5);
+        expect(state.holds).toEqual([
+            { commodity: 'Mission Packet', tons: 3, isMissionCargo: true },
+            { commodity: 'Refined Metal', tons: 2, isMissionCargo: false },
+        ]);
+        expect(authority.installedOutfits.has(cargoExp.id)).toBeFalse();
+        expect(authority.installedOutfits.get('conquest:vellos_dart_license')).toBe(1);
+        expect(authority.bayResetEpoch).toBeGreaterThan(beforeBayEpoch);
+        expect(authority.state.cargoCapacity).toBe(5);
+        expect(authority.state.holds).toEqual(state.holds);
     });
 });
 

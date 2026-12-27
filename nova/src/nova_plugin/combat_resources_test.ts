@@ -1975,21 +1975,35 @@ describe('authoritative combat resources', () => {
             revision: authority.balance.revision,
         });
         applyCombatReceipt(clientState, opened);
-        // Simulate landing advancing client gameDate by +1 before entering Bar
-        clientState.gameDate += 1;
+        // Server authoritatively incremented Arena gameDate on landing 'open' (10 -> 11)
+        expect(opened.gameDate).toBe(11);
+        expect(clientState.gameDate).toBe(11);
 
         // Hire 1st Cargo Drone -> credits 100,000 -> 99,000; cargoCapacity 10 -> 20
+        const hire1Revision = clientState.combatResources!.revision;
         const hired1 = await ledger.transact('escort-pilot', {
             action: 'hire_escort',
             planet: earth.id,
             item: cargoDrone.id,
             state: clientState,
-            revision: clientState.combatResources!.revision,
+            revision: hire1Revision,
         });
         expect(hired1.credits).toBe(99_000);
         expect(hired1.escorts?.length).toBe(1);
         expect(hired1.escorts?.[0]?.shipId).toBe(cargoDrone.id);
         expect(hired1.cargoCapacity).toBe(20);
+
+        // Retrying the exact same hire_escort revision is idempotent (no double-charge or double-hire)
+        const hired1Retry = await ledger.transact('escort-pilot', {
+            action: 'hire_escort',
+            planet: earth.id,
+            item: cargoDrone.id,
+            state: clientState,
+            revision: hire1Revision,
+        });
+        expect(hired1Retry.credits).toBe(99_000);
+        expect(hired1Retry.escorts?.length).toBe(1);
+        expect(hired1Retry.cargoCapacity).toBe(20);
         applyCombatReceipt(clientState, hired1);
         expect(clientState.cargoCapacity).toBe(20);
         expect(clientState.escorts?.length).toBe(1);
@@ -2102,5 +2116,220 @@ describe('authoritative combat resources', () => {
         const reloadedAuth = await reloadedLedger.get('escort-pilot', 'ffa_mega');
         expect(reloadedAuth.state.escorts?.length).toBe(4);
         expect(reloadedAuth.state.cargoCapacity).toBe(65);
+    });
+
+    it('blocks Arena cargo/gameDate forgery via forged outfits, OutfitsStateComponent capture, and mismatched stored ship; preserves Story refuel Cargo Expansions', async () => {
+        const gameData = new MockGameData();
+        const shuttle = {
+            ...getDefaultShipData(),
+            id: 'nova:128',
+            name: 'Shuttle',
+            cargoCapacity: 10,
+            fuelCapacity: 300,
+            cost: 10_000,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, freeMass: 20, freeCargo: 10 },
+        };
+        const starbridge = {
+            ...getDefaultShipData(),
+            id: 'nova:135',
+            name: 'Starbridge',
+            cargoCapacity: 25,
+            fuelCapacity: 400,
+            cost: 50_000,
+            outfits: {},
+            physics: { ...getDefaultShipData().physics, freeMass: 40, freeCargo: 25 },
+        };
+        const drone = {
+            ...getDefaultShipData(),
+            id: 'nova:130',
+            name: 'Cargo Drone',
+            cargoCapacity: 10,
+            cost: 2_000,
+            hireRandom: 100,
+            displayWeight: 2,
+            techLevel: 0,
+            outfits: {},
+        };
+        const cargoExp = {
+            ...getDefaultOutfitData(),
+            id: 'nova:cargo-exp',
+            name: 'Cargo Expansion',
+            price: 5_000,
+            max: 10,
+            flags: 0,
+            physics: { freeMass: 5, freeCargo: 10 },
+        };
+        const earth = {
+            ...getDefaultPlanetData(),
+            id: 'nova:128',
+            name: 'Earth',
+            canLand: true,
+            inhabited: true,
+            hasBar: true,
+            hasOutfitter: true,
+            hasShipyard: true,
+            techLevel: 10,
+            position: [0, 0] as [number, number],
+        };
+        gameData.data.Ship.map.set(shuttle.id, shuttle);
+        gameData.data.Ship.map.set(starbridge.id, starbridge);
+        gameData.data.Ship.map.set(drone.id, drone);
+        gameData.data.Outfit.map.set(cargoExp.id, cargoExp);
+        gameData.data.Planet.map.set(earth.id, earth);
+        gameData.data.System.map.set('nova:130', {
+            ...getDefaultSystemData(),
+            id: 'nova:130',
+            planets: [earth.id],
+        });
+        await Promise.all([
+            gameData.data.Ship.get(shuttle.id),
+            gameData.data.Ship.get(starbridge.id),
+            gameData.data.Ship.get(drone.id),
+            gameData.data.Outfit.get(cargoExp.id),
+        ]);
+
+        // 1) Arena: forged request.outfits on open/refuel/close AND forged OutfitsStateComponent in capture() MUST NOT mint cargo,
+        //    and spoofed gameDate MUST NOT advance Arena authority.state.gameDate.
+        const arenaInitial = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            shipId: shuttle.id,
+            currentSystem: 'nova:130',
+            credits: 50_000,
+            cargoCapacity: 10,
+            gameDate: 5,
+            fuel: 100,
+        };
+        const arenaStore = {
+            get: async () => structuredClone(arenaInitial),
+            saveCombatResources: () => 1,
+        } as unknown as PlayerStorePort;
+        const arenaLedger = new CombatLedger(arenaStore, gameData);
+        const arenaAuth = await arenaLedger.get('arena-attacker', 'ffa_mega');
+        arenaAuth.position = undefined;
+        arenaAuth.system = 'nova:130';
+
+        const forgedState = {
+            ...structuredClone(arenaInitial),
+            gameDate: 9_999,
+            combatResources: copyCombatResources(arenaAuth.balance),
+        };
+        const forgedOpen = await arenaLedger.transact('arena-attacker', {
+            action: 'open',
+            planet: earth.id,
+            outfits: [[cargoExp.id, 100]],
+            state: forgedState,
+            revision: arenaAuth.balance.revision,
+        });
+        expect(forgedOpen.cargoCapacity).toBe(10);
+        expect(forgedOpen.gameDate).toBe(6); // Server incremented 5 -> 6, ignoring spoofed 9999!
+
+        const forgedRefuel = await arenaLedger.transact('arena-attacker', {
+            action: 'refuel',
+            planet: earth.id,
+            outfits: [[cargoExp.id, 100]],
+            state: { ...forgedState, gameDate: 77_777, combatResources: forgedOpen.balance },
+            revision: arenaAuth.balance.revision,
+        });
+        expect(forgedRefuel.cargoCapacity).toBe(10);
+        expect(forgedRefuel.gameDate).toBe(6);
+
+        const forgedClose = await arenaLedger.transact('arena-attacker', {
+            action: 'close',
+            planet: earth.id,
+            outfits: [[cargoExp.id, 100]],
+            state: { ...forgedState, gameDate: 88_888, combatResources: forgedRefuel.balance },
+            revision: arenaAuth.balance.revision,
+        });
+        expect(forgedClose.cargoCapacity).toBe(10);
+        expect(forgedClose.gameDate).toBe(6);
+
+        // Forged client-writable OutfitsStateComponent + spoofed gameDate in flight capture() are ignored!
+        const liveArenaEntity = new Entity('arena-attacker')
+            .addComponent(PlayerStateComponent, {
+                ...structuredClone(arenaInitial),
+                gameDate: 42_000,
+                cargoCapacity: 999,
+                combatResources: copyCombatResources(arenaAuth.balance),
+            })
+            .addComponent(OutfitsStateComponent, new Map([[cargoExp.id, { count: 50 }]]))
+            .addComponent(CombatAuthorityComponent, arenaAuth);
+        arenaAuth.capture(liveArenaEntity, true);
+        expect(arenaAuth.state.cargoCapacity).toBe(10);
+        expect(arenaAuth.state.gameDate).toBe(6);
+        expect(liveArenaEntity.components.get(PlayerStateComponent)?.cargoCapacity).toBe(10);
+        expect(liveArenaEntity.components.get(PlayerStateComponent)?.gameDate).toBe(6);
+
+        // 2) Story Co-op: refuel with outfits omitted while carrying Cargo Expansion + escort MUST NOT wipe Cargo Expansion capacity!
+        const storyInitial = {
+            ...createInitialPlayerState(),
+            gameMode: 'story' as const,
+            shipId: shuttle.id,
+            currentSystem: 'nova:130',
+            credits: 10_000,
+            fuel: 100,
+            cargoCapacity: 30, // 10t Shuttle + 10t Cargo Exp + 10t Cargo Drone
+            escorts: [{ id: 'd1', shipId: drone.id, dailyPay: 100 }],
+        };
+        const storyStore = {
+            get: async () => structuredClone(storyInitial),
+            saveCombatResources: () => 1,
+        } as unknown as PlayerStorePort;
+        const storyLedger = new CombatLedger(storyStore, gameData);
+        const storyAuth = await storyLedger.get('story-pilot', 'story');
+        storyAuth.position = undefined;
+        storyAuth.system = 'nova:130';
+
+        const storyClient = {
+            ...structuredClone(storyInitial),
+            combatResources: copyCombatResources(storyAuth.balance),
+        };
+        const storyOpen = await storyLedger.transact('story-pilot', {
+            action: 'open',
+            planet: earth.id,
+            outfits: [[cargoExp.id, 1]],
+            state: storyClient,
+            revision: storyAuth.balance.revision,
+        });
+        applyCombatReceipt(storyClient, storyOpen);
+        expect(storyClient.cargoCapacity).toBe(30);
+
+        // Refuel with outfits omitted MUST NOT clobber Story Co-op cargoCapacity back to 20!
+        const storyRefuel = await storyLedger.transact('story-pilot', {
+            action: 'refuel',
+            planet: earth.id,
+            state: storyClient,
+            revision: storyClient.combatResources!.revision,
+        });
+        expect(storyRefuel.cargoCapacity).toBeUndefined();
+        applyCombatReceipt(storyClient, storyRefuel);
+        expect(storyClient.cargoCapacity).toBe(30);
+
+        // 3) CombatLedger.initialize ignores mismatched stored.ship outfits after a hull swap + restart!
+        const mismatchedStored = {
+            ...createInitialPlayerState(),
+            gameMode: 'ffa_mega' as const,
+            shipId: starbridge.id,
+            combatResources: { shipId: starbridge.id, fuel: 400, ammo: {}, revision: 5 },
+            escorts: [{ id: 'd1', shipId: drone.id, dailyPay: 100 }],
+            // Stale stored ship from previous Shuttle carrying 5x Cargo Expansions
+            ship: {
+                name: 'Shuttle',
+                components: [
+                    ['Ship', { id: shuttle.id }] as [string, unknown],
+                    ['OutfitsStateComponent', [[cargoExp.id, { count: 5 }]]] as [string, unknown],
+                ],
+            },
+        };
+        const mismatchedStore = {
+            get: async () => structuredClone(mismatchedStored),
+            saveCombatResources: () => 1,
+        } as unknown as PlayerStorePort;
+        const mismatchLedger = new CombatLedger(mismatchedStore, gameData);
+        const mismatchAuth = await mismatchLedger.get('mismatch-pilot', 'ffa_mega');
+        // Must be Starbridge (25t) + Cargo Drone (10t) = 35t, NOT +50t from stale Shuttle's Cargo Expansions!
+        expect(mismatchAuth.state.cargoCapacity).toBe(35);
+        expect(mismatchAuth.installedOutfits.has(cargoExp.id)).toBeFalse();
     });
 });

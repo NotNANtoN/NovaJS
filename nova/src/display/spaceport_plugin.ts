@@ -345,15 +345,18 @@ export const LandSystem = new System({
                     landingState.lastLandedPosition = landingPosition;
                 }
                 const outfits = playerShip.components.get(OutfitsStateComponent);
+                const beforeEscorts = landingState?.escorts?.length ?? 0;
                 // Mission/date side effects occur only after authorization.
                 const notices = landingState && missionRuntime && !isArenaMode(landingState)
                     ? await missionRuntime.processLanding(
                         landingState, id, ncbRuntime.setContext(playerShip, landingState)) : [];
                 if (landingState) {
                     if (isArenaMode(landingState)) {
-                        landingState.gameDate += 1;
+                        // Online Arena 'open' receipt already incremented gameDate authoritatively.
+                        if (!landingState.combatResources) {
+                            landingState.gameDate += 1;
+                        }
                     } else {
-                        const beforeEscorts = landingState.escorts?.length ?? 0;
                         advanceGameDate(landingState);
                         if ((landingState.escorts?.length ?? 0) !== beforeEscorts) {
                             const gameData = world.resources.get(GameDataResource);

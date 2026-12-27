@@ -611,6 +611,7 @@ export interface PlayerStorePort {
         gameMode?: PersistentPlayerState['gameMode'],
         escorts?: EscortContract[],
         cargoCapacity?: number,
+        gameDate?: number,
     ): number | void;
         /** Rebase only over intervening combat writes, preserving their balances. */
         saveFlightState?(token: string, state: PersistentPlayerState, expectedRevision?: number): Promise<number | void>;

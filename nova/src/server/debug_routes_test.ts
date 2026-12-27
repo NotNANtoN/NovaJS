@@ -403,8 +403,11 @@ describe('/debug routes', () => {
         authority.clearLandingState();
 
         // Post-round mutation MUST still persist cleanly without hitting conflicted=true!
+        // Note: Arena gameDate is server-authoritative (incremented on 'open' from 0 -> 1),
+        // so flight saves persist kills & exploredSystems while preserving authoritative gameDate.
         const liveState = entity.components.get(PlayerStateComponent)!;
         liveState.kills = 3;
+        liveState.exploredSystems = ['nova:128', 'nova:129'];
         liveState.gameDate = 42;
         roomWorld.step();
         await snapshots.get('ship-ffa')?.pending;
@@ -412,6 +415,7 @@ describe('/debug routes', () => {
         expect(snapshots.get('ship-ffa')?.conflicted).toBeFalsy();
         const persisted = await playerStore.get('ffa-pilot');
         expect(persisted?.kills).toBe(3);
-        expect(persisted?.gameDate).toBe(42);
+        expect(persisted?.exploredSystems).toEqual(['nova:128', 'nova:129']);
+        expect(persisted?.gameDate).toBe(openedAfterWipe.gameDate);
     });
 });

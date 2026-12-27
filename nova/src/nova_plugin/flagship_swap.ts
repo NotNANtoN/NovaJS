@@ -7,12 +7,13 @@ import type { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import type { ShipData } from 'novadatainterface/ShipData';
 import { EscortContract, PlayerState, PlayerStateComponent, setCargoCapacity } from './player_state';
 import { ShipComponent, ShipDataComponent } from './ship_plugin';
-import { CombatAuthorityComponent } from './combat_resources';
+import { CombatAuthorityComponent, resetAmmoToHullDefaults } from './combat_resources';
 import { isArenaMode } from './conquest_config';
 import {
     cloneEscorts,
     computeFleetCargoCapacitySync,
     shipBaseCargoCapacity,
+    trimExcessNonMissionCargo,
 } from './escort_terms';
 import { OutfitsStateComponent } from './outfit_plugin';
 import { PlayerShipSelector } from './player_ship_plugin';
@@ -69,6 +70,7 @@ export function transferFlagship(
     const prevHull = options?.previousShipData
         ?? entity.components.get(ShipDataComponent)
         ?? options?.gameData?.data.Ship.getCached?.(previousShipId);
+    let trimmedHolds = false;
     if (newHull) {
         const computed = computeFleetCargoCapacitySync(
             newHull,
@@ -88,18 +90,48 @@ export function transferFlagship(
                 - (addedEscort ? 0 : shipBaseCargoCapacity(prevHull));
             setCargoCapacity(playerState, Math.max(shipBaseCargoCapacity(newHull), playerState.cargoCapacity + delta));
         }
+        const trimmed = trimExcessNonMissionCargo(playerState.holds, playerState.cargoCapacity);
+        if (trimmed.trimmedTons > 0) {
+            playerState.holds = trimmed.holds;
+            trimmedHolds = true;
+        }
     }
 
     entity.components.set(PlayerStateComponent, playerState);
 
     const auth = entity.components.get(CombatAuthorityComponent);
     if (auth && !auth.retired) {
+        const carriedVellos = isArenaMode(auth.state)
+            ? [...auth.installedOutfits.entries()].filter(
+                ([id, count]) => id.startsWith('conquest:vellos_') && count > 0,
+            )
+            : [];
         auth.balance.shipId = newShipId;
+        if (newHull) {
+            auth.resetInstalledOutfits(newHull.outfits);
+            for (const [id, count] of carriedVellos) {
+                auth.installedOutfits.set(id, count);
+            }
+            resetAmmoToHullDefaults(auth.balance, newHull);
+        }
+        auth.bayResetEpoch++;
         auth.state.shipId = newShipId;
         auth.state.escorts = cloneEscorts(playerState.escorts);
         auth.state.cargoCapacity = playerState.cargoCapacity;
+        if (trimmedHolds) {
+            auth.state.holds = playerState.holds.map(h => ({ ...h }));
+            auth.holdsRevision = auth.balance.revision + 1;
+        }
         auth.escortsRevision = auth.balance.revision + 1;
         auth.commit();
+        if (trimmedHolds && options?.ownerPeer && options.ownerPeer !== 'server') {
+            options.reconciliation?.recordServerHolds(
+                options.ownerPeer,
+                auth,
+                auth.state.holds,
+                auth.balance.revision,
+            );
+        }
         auth.project(entity);
     }
     if (options?.ownerPeer && options.ownerPeer !== 'server') {
@@ -155,15 +187,14 @@ export const AdoptServerHullSystem = new System({
             return;
         }
         if (isArenaMode(state)) return;
-        const hull = shipData?.id === state.shipId
-            ? shipData
-            : gameData.data.Ship.getCached?.(state.shipId);
-        if (!hull) return;
+        // Wait until ShipDataComponent has loaded for the active hull so we never
+        // pair a newly swapped hull with the previous hull's OutfitsStateComponent.
+        if (!shipData || shipData.id !== state.shipId) return;
         const outfitEntries = outfits
             ? [...outfits.entries()].map(([id, val]) => [id, val.count] as const)
-            : Object.entries(hull.outfits);
+            : Object.entries(shipData.outfits);
         const computed = computeFleetCargoCapacitySync(
-            hull,
+            shipData,
             outfitEntries,
             state.escorts,
             id => {

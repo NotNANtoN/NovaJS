@@ -77,7 +77,7 @@ import { WeaponEntries } from "./nova_plugin/fire_weapon_plugin";
 import { makeShip } from "./nova_plugin/make_ship";
 import { makeBrowserSystem } from "./nova_plugin/make_browser_system";
 import { MultiRoomResource, NovaPlugin, SystemComponent } from "./nova_plugin/nova_plugin";
-import { loadFleetCargoCapacity } from "./nova_plugin/escort_terms";
+import { extractMatchingStoredOutfits, loadFleetCargoCapacity } from "./nova_plugin/escort_terms";
 import { OutfitsStateComponent } from "./nova_plugin/outfit_plugin";
 import { PlayerShipSelector } from "./nova_plugin/player_ship_plugin";
 import { CompatibilityProfile } from "./nova_plugin/entity_budget";
@@ -962,27 +962,9 @@ async function startGame(
         const shipId = ids.Ship.includes(requestedShip)
             ? requestedShip : INITIAL_PLAYER_STATE.shipId;
         const shipData = await raceCancel(gameData.data.Ship.get(shipId), signal);
-        const storedOutfitsRaw = selection.ship?.components.find(
-            ([name]) => name === 'OutfitsStateComponent',
-        )?.[1];
-        const initialOutfitEntries: Array<[string, number]> = [];
-        if (Array.isArray(storedOutfitsRaw)) {
-            for (const entry of storedOutfitsRaw) {
-                if (
-                    Array.isArray(entry)
-                    && typeof entry[0] === 'string'
-                    && typeof entry[1]?.count === 'number'
-                    && Number.isFinite(entry[1].count)
-                    && entry[1].count > 0
-                ) {
-                    initialOutfitEntries.push([entry[0], Math.floor(entry[1].count)]);
-                }
-            }
-        } else {
-            for (const [id, count] of Object.entries(shipData.outfits)) {
-                initialOutfitEntries.push([id, count]);
-            }
-        }
+        const matchingStoredOutfits = extractMatchingStoredOutfits(selection.ship, shipId);
+        const initialOutfitEntries: Array<[string, number]> = matchingStoredOutfits
+            ?? Object.entries(shipData.outfits);
         const initialCargoCapacity = await raceCancel(
             loadFleetCargoCapacity(shipData, initialOutfitEntries, playerState.escorts, gameData),
             signal,

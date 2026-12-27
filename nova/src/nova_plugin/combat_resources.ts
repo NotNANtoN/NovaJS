@@ -40,6 +40,7 @@ import {
     cloneEscorts,
     computeFleetCargoCapacitySync,
     escortsEqual,
+    extractMatchingStoredOutfits,
     loadFleetCargoCapacity,
     MAX_BAR_ESCORT_CANDIDATES,
     MAXIMUM_ESCORTS,
@@ -375,19 +376,23 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
     let authoritativeHolds: CargoHold[] | undefined;
     let authoritativeEscorts: EscortContract[] | undefined;
     let authoritativeCargoCapacity: number | undefined;
+    let authoritativeGameDate: number | undefined;
     if (serverHasRoundReset) {
         authoritativeHolds = cloneCargoHolds(authority!.state.holds);
         authoritativeEscorts = cloneEscorts(authority!.state.escorts);
         authoritativeCargoCapacity = authority!.state.cargoCapacity;
+        authoritativeGameDate = authority!.state.gameDate;
         reconciliation?.requestPlayerStateEcho(context.owner);
     } else if (conquestAuthoritative) {
         authoritativeHolds = mergeConquestAuthoritativeHolds(authority!.state.holds, remote.holds);
         authoritativeEscorts = cloneEscorts(authority!.state.escorts);
         authoritativeCargoCapacity = authority!.state.cargoCapacity;
+        authoritativeGameDate = authority!.state.gameDate;
         if (
             !cargoHoldsEqual(remote.holds, authoritativeHolds)
             || !escortsEqual(remote.escorts, authoritativeEscorts)
             || remote.cargoCapacity !== authoritativeCargoCapacity
+            || Math.floor(remote.gameDate ?? 0) !== Math.floor(authoritativeGameDate ?? 0)
         ) {
             reconciliation?.requestPlayerStateEcho(context.owner);
         }
@@ -449,6 +454,7 @@ export function mergeCombatPlayerState(local: PlayerState, remote: PlayerState,
         ...(authoritativeHolds !== undefined ? { holds: authoritativeHolds } : {}),
         ...(authoritativeEscorts !== undefined ? { escorts: authoritativeEscorts } : {}),
         ...(authoritativeCargoCapacity !== undefined ? { cargoCapacity: authoritativeCargoCapacity } : {}),
+        ...(authoritativeGameDate !== undefined ? { gameDate: authoritativeGameDate } : {}),
         planetHangar: authoritativePlanetHangar,
         combatResources: authority?.state.combatResources ?? local.combatResources,
     }), context.owner, remoteRevision, reconciliation);
@@ -636,6 +642,20 @@ export class CombatAuthority {
             }
         }
     }
+    /**
+     * Authoritative installed outfits + positive ammo counts tracked by this
+     * authority. Used in Arena modes so client-writable OutfitsStateComponent
+     * or HTTP request.outfits can never mint phantom cargo capacity.
+     */
+    authoritativeOutfitEntries(): Array<[string, number]> {
+        const merged = new Map<string, number>(this.installedOutfits);
+        for (const [ammoId, ammoCount] of Object.entries(this.balance.ammo)) {
+            if (ammoCount > 0) {
+                merged.set(ammoId, ammoCount);
+            }
+        }
+        return [...merged.entries()];
+    }
     clearPendingHealthProjection(): void {
         this.pendingShieldProjection = false;
         this.pendingArmorProjection = false;
@@ -779,6 +799,9 @@ export class CombatAuthority {
             && state.cargoCapacity !== this.state.cargoCapacity) {
             state.cargoCapacity = this.state.cargoCapacity;
         }
+        if (isArenaMode(this.state) && state.gameDate !== this.state.gameDate) {
+            state.gameDate = this.state.gameDate;
+        }
         const outfits = entity.components.get(OutfitsStateComponent);
         if (outfits) {
             for (const [id, count] of Object.entries(this.balance.ammo)) {
@@ -832,19 +855,23 @@ export class CombatAuthority {
         const conquest = isArenaMode(preservedGameMode);
         const preservedHolds = conquest ? cloneCargoHolds(this.state.holds) : undefined;
         const preservedEscorts = conquest ? cloneEscorts(this.state.escorts) : undefined;
+        const preservedGameDate = conquest ? this.state.gameDate : undefined;
         const effectiveEscorts = preservedEscorts ?? state.escorts;
         let preservedCargoCapacity = conquest ? this.state.cargoCapacity : undefined;
         if (conquest) {
             const cachedHull = this.ledger.gameData.data.Ship.getCached?.(this.balance.shipId);
             if (cachedHull) {
-                const outfits = entity.components.get(OutfitsStateComponent);
                 const computed = computeFleetCargoCapacitySync(
                     cachedHull,
-                    outfits
-                        ? [...outfits.entries()].map(([id, val]) => [id, val.count] as const)
-                        : Object.entries(cachedHull.outfits),
+                    this.authoritativeOutfitEntries(),
                     effectiveEscorts,
-                    id => this.ledger.gameData.data.Outfit.getCached?.(id),
+                    id => {
+                        const cached = this.ledger.gameData.data.Outfit.getCached?.(id);
+                        if (!cached) {
+                            void this.ledger.gameData.data.Outfit.get(id).catch(() => {});
+                        }
+                        return cached;
+                    },
                     id => {
                         const cached = this.ledger.gameData.data.Ship.getCached?.(id);
                         if (!cached) {
@@ -870,6 +897,9 @@ export class CombatAuthority {
             }
             if (preservedCargoCapacity !== undefined) {
                 this.state.cargoCapacity = preservedCargoCapacity;
+            }
+            if (preservedGameDate !== undefined) {
+                this.state.gameDate = preservedGameDate;
             }
         } else {
             // Hot combat checks only need scalar balances/context. Revalidating
@@ -1081,6 +1111,7 @@ export type CombatShopResult = {
     holds?: CargoHold[];
     escorts?: EscortContract[];
     cargoCapacity?: number;
+    gameDate?: number;
     planetHangar?: PlanetHangar;
     soldHangarCredits?: number;
     appliedDiscount?: HangarFabricationDiscount;
@@ -1259,20 +1290,18 @@ export class CombatLedger {
         const hull = await this.gameData.data.Ship.get(state.shipId);
         const stock = new Map(Object.entries(hull.outfits).map(([id, count]) => [id, { count }]));
         const loadedOutfits = new Map<string, { count: number }>();
-        const encoded = stored?.ship?.components.find(([name]) => name === 'OutfitsStateComponent')?.[1];
-        if (Array.isArray(encoded)) {
-            for (const entry of encoded) {
-                if (Array.isArray(entry) && typeof entry[0] === 'string' && Count.is(entry[1]?.count)) {
-                    loadedOutfits.set(entry[0], { count: entry[1].count });
-                    if (!saved) {
-                        stock.set(entry[0], { count: entry[1].count });
-                    }
+        const matchingStoredOutfits = extractMatchingStoredOutfits(stored?.ship, state.shipId);
+        if (matchingStoredOutfits !== undefined) {
+            for (const [id, count] of matchingStoredOutfits) {
+                loadedOutfits.set(id, { count });
+                if (!saved) {
+                    stock.set(id, { count });
                 }
             }
             if (isArenaMode(state) || (state.escorts && state.escorts.length > 0)) {
                 state.cargoCapacity = await this.loadCargoCapacity(
                     hull,
-                    [...loadedOutfits.entries()].map(([id, v]) => [id, v.count] as const),
+                    matchingStoredOutfits,
                     state.escorts,
                 );
             }
@@ -1286,10 +1315,8 @@ export class CombatLedger {
             if (balance.ammo[id] === undefined) balance.ammo[id] = saved ? 0 : Math.max(0, Math.floor(stock.get(id)?.count ?? 0));
         }
         const authority = new CombatAuthority(this, token, balance, toPersistentPlayerState(state) as PlayerState);
-        if (Array.isArray(encoded)) {
-            authority.resetInstalledOutfits(
-                [...loadedOutfits.entries()].map(([id, v]) => [id, v.count] as const),
-            );
+        if (matchingStoredOutfits !== undefined) {
+            authority.resetInstalledOutfits(matchingStoredOutfits);
         } else {
             authority.resetInstalledOutfits(hull.outfits);
         }
@@ -1349,6 +1376,7 @@ export class CombatLedger {
             normalizeRealmMode(authority.state.gameMode),
             escortsToSave,
             cargoCapacityToSave,
+            isArenaMode(authority.state) ? authority.state.gameDate : undefined,
         );
         if (typeof revision === 'number') authority.storeRevision = revision;
     }
@@ -1393,6 +1421,7 @@ export class CombatLedger {
                 ...(isArenaMode(authority.state) || authority.escortsRevision >= 0
                     ? { cargoCapacity: authority.state.cargoCapacity }
                     : {}),
+                ...(isArenaMode(authority.state) ? { gameDate: authority.state.gameDate } : {}),
                 ...(isArenaMode(authority.state) || authority.state.planetHangar !== undefined
                     ? { planetHangar: clonePlanetHangar(authority.state.planetHangar) }
                     : {}),
@@ -1483,11 +1512,9 @@ export class CombatLedger {
             ? await this.gameData.data.Ship.get(request.item) : undefined;
         const authGameDate = Math.floor(authority.state.gameDate ?? 0);
         const clientGameDate = Math.floor(sanitizedState.gameDate ?? authGameDate);
-        const hireCheckDate = conquest
-            ? ((clientGameDate === authGameDate || clientGameDate === authGameDate + 1)
-                ? clientGameDate
-                : authGameDate)
-            : clientGameDate;
+        // In Arena modes, gameDate is strictly server-authoritative (incremented
+        // on authoritative landing 'open' / jump), eliminating Bar reroll spoofing.
+        const hireCheckDate = conquest ? authGameDate : clientGameDate;
         const eligibleBarEscortShips = request.action === 'hire_escort'
             ? await selectBarEscortShips(
                 this.gameData,
@@ -1506,12 +1533,12 @@ export class CombatLedger {
             preloadedOutfits.set(data.id, data);
         }
         const outfitIdsToPreload = new Set<string>();
-        if (conquest || request.action === 'hire_escort') {
+        if (conquest || request.action === 'hire_escort' || sanitizedOutfits === undefined) {
             for (const id of authority.installedOutfits.keys()) {
                 if (!preloadedOutfits.has(id)) outfitIdsToPreload.add(id);
             }
         }
-        if (sanitizedOutfits !== undefined) {
+        if (!conquest && sanitizedOutfits !== undefined) {
             for (const id of inventory.keys()) {
                 if (!preloadedOutfits.has(id)) outfitIdsToPreload.add(id);
             }
@@ -2141,9 +2168,6 @@ export class CombatLedger {
                     dailyPay: terms.dailyPay,
                 });
                 escortsChanged = true;
-                if (conquest) {
-                    sanitizedState.gameDate = hireCheckDate;
-                }
                 break;
             }
             case 'sell_hangar': {
@@ -2184,46 +2208,28 @@ export class CombatLedger {
                 assertNever(request, 'Unknown combat shop action');
         }
 
-        const buildPostAuthoritativeOutfits = (): Map<string, number> => {
-            const post = new Map(authority.installedOutfits);
-            for (const [ammoId, ammoCount] of Object.entries(authority.balance.ammo)) {
-                if (ammoCount > 0) {
-                    post.set(ammoId, ammoCount);
-                }
-            }
-            return post;
-        };
-
         let authCargoCapacity: number | undefined;
         const postHull = (request.action === 'ship' || request.action === 'grant') && shipItem
             ? shipItem
             : hull;
+        const isHullSwapAction = request.action === 'ship' || request.action === 'grant';
         const shouldComputeCargoCapacity = conquest
             || escortsChanged
             || serverHasNewerEscorts
-            || activeEscorts.length > 0
-            || request.action === 'ship'
-            || request.action === 'grant';
+            || isHullSwapAction
+            || (activeEscorts.length > 0 && sanitizedOutfits !== undefined);
         if (shouldComputeCargoCapacity) {
             let cargoOutfits: Iterable<readonly [string, number]>;
-            if ((request.action === 'ship' || request.action === 'grant') && shipItem) {
-                cargoOutfits = conquest
-                    ? buildPostAuthoritativeOutfits().entries()
-                    : Object.entries(shipItem.outfits);
-            } else if (request.action === 'buy' || request.action === 'sell') {
-                cargoOutfits = conquest
-                    ? buildPostAuthoritativeOutfits().entries()
-                    : inventory.entries();
-            } else if (request.action === 'hire_escort') {
-                cargoOutfits = conquest
-                    ? buildPostAuthoritativeOutfits().entries()
-                    : (sanitizedOutfits !== undefined
-                        ? inventory.entries()
-                        : buildPostAuthoritativeOutfits().entries());
+            if (conquest) {
+                // Arena cargo capacity is strictly derived from server-authoritative
+                // installedOutfits + ammo; client-supplied outfits are never trusted.
+                cargoOutfits = authority.authoritativeOutfitEntries();
+            } else if (isHullSwapAction && shipItem) {
+                cargoOutfits = Object.entries(shipItem.outfits);
             } else if (sanitizedOutfits !== undefined) {
                 cargoOutfits = inventory.entries();
             } else {
-                cargoOutfits = buildPostAuthoritativeOutfits().entries();
+                cargoOutfits = authority.authoritativeOutfitEntries();
             }
             authCargoCapacity = this.computeCargoCapacitySync(
                 postHull,
@@ -2235,11 +2241,14 @@ export class CombatLedger {
         }
 
         if (conquest) {
-            // In Galactic Conquest, cargo holds and capacity are strictly server-authoritative
-            // across all HTTP spaceport transactions (open, close, ship, outfitter, refuel, hire_escort).
+            // In Arena modes, holds, escorts, cargoCapacity, and gameDate are strictly
+            // server-authoritative across all HTTP spaceport transactions.
             if (!authoritativeHoldsChanged) {
                 sanitizedState.holds = cloneCargoHolds(authority.state.holds);
             }
+            const nextArenaDate = Math.floor(authority.state.gameDate ?? 0)
+                + (request.action === 'open' ? 1 : 0);
+            sanitizedState.gameDate = nextArenaDate;
         }
         if (conquest || escortsChanged || serverHasNewerEscorts) {
             sanitizedState.escorts = cloneEscorts(activeEscorts);
@@ -2287,6 +2296,7 @@ export class CombatLedger {
             ...(authoritativeHoldsChanged || conquest ? { holds: cloneCargoHolds(sanitizedState.holds) } : {}),
             ...(includeEscortsInResult ? { escorts: cloneEscorts(activeEscorts) } : {}),
             ...(authCargoCapacity !== undefined ? { cargoCapacity: authCargoCapacity } : {}),
+            ...(conquest ? { gameDate: sanitizedState.gameDate } : {}),
             ...(conquest || hangarChanged || authority.state.planetHangar !== undefined
                 ? { planetHangar: clonePlanetHangar(authoritativeHangar) }
                 : {}),
@@ -2356,6 +2366,9 @@ export function applyCombatReceipt(state: PlayerState, result: CombatShopResult)
     }
     if (result.cargoCapacity !== undefined && Number.isFinite(result.cargoCapacity) && result.cargoCapacity >= 0) {
         state.cargoCapacity = Math.floor(result.cargoCapacity);
+    }
+    if (result.gameDate !== undefined && Number.isSafeInteger(result.gameDate)) {
+        state.gameDate = result.gameDate;
     }
     if (result.planetHangar !== undefined) {
         const clean = clonePlanetHangar(result.planetHangar);

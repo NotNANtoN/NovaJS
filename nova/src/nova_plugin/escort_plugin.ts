@@ -970,18 +970,28 @@ export const HandleEscortDestruction = new System({
             );
             removedFromState = playerState.escorts.length !== beforeLen;
             if (removedFromState) {
+                const authority = owner.components.get(CombatAuthorityComponent);
                 const ownerShipData = owner.components.get(ShipDataComponent)
                     ?? gameData?.data.Ship.getCached?.(playerState.shipId);
                 const ownerOutfits = owner.components.get(OutfitsStateComponent);
                 let nextCap: number;
                 if (ownerShipData) {
+                    const outfitEntries = (authority && !authority.retired && isArenaMode(authority.state))
+                        ? authority.authoritativeOutfitEntries()
+                        : (ownerOutfits
+                            ? [...ownerOutfits.entries()].map(([id, v]) => [id, v.count] as const)
+                            : Object.entries(ownerShipData.outfits));
                     const computed = computeFleetCargoCapacitySync(
                         ownerShipData,
-                        ownerOutfits
-                            ? [...ownerOutfits.entries()].map(([id, v]) => [id, v.count] as const)
-                            : Object.entries(ownerShipData.outfits),
+                        outfitEntries,
                         playerState.escorts,
-                        id => gameData?.data.Outfit.getCached?.(id),
+                        id => {
+                            const cached = gameData?.data.Outfit.getCached?.(id);
+                            if (!cached && gameData) {
+                                void gameData.data.Outfit.get(id).catch(() => {});
+                            }
+                            return cached;
+                        },
                         id => {
                             const cached = gameData?.data.Ship.getCached?.(id);
                             if (!cached && gameData) {
@@ -1009,7 +1019,6 @@ export const HandleEscortDestruction = new System({
                 if (trimmed.trimmedTons > 0) {
                     playerState.holds = trimmed.holds;
                 }
-                const authority = owner.components.get(CombatAuthorityComponent);
                 const ownerPeer = owner.components.get(MultiplayerData)?.owner;
                 if (authority && !authority.retired) {
                     authority.state.escorts = cloneEscorts(playerState.escorts);

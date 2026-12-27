@@ -486,6 +486,7 @@ describe('/player/state', () => {
     });
 
     it('rejects malformed ship payloads on POST /player/snapshots and protects authoritative credits/kills/gameMode', async () => {
+        gameData.data.Ship.map.set('nova:128', { ...getDefaultShipData(), id: 'nova:128', fuelCapacity: 300, cargoCapacity: 10 });
         const initial = createInitialPlayerState();
         initial.gameMode = 'ffa';
         initial.credits = 2_500;
@@ -523,13 +524,16 @@ describe('/player/state', () => {
         });
         expect(badReplaceShipRes.status).toBe(400);
 
-        // Non-fresh replaceCurrent cannot mint credits, inflate kills, or switch gameMode.
+        // Non-fresh replaceCurrent cannot mint credits, inflate kills, switch gameMode, forge Arena escorts, or spoof gameDate.
+        const liveAuth = await combatLedger(playerStore, gameData).get('pilot-guard', 'ffa');
         const tampered = {
             ...initial,
             gameDate: 25,
             credits: 99_999_999,
             kills: 500,
             gameMode: 'story',
+            cargoCapacity: 999,
+            escorts: [{ id: 'forged-carrier', shipId: 'nova:999', dailyPay: 0 }],
         };
         const replaceRes = await fetch(`${baseUrl}/player/snapshots`, {
             method: 'POST',
@@ -545,6 +549,10 @@ describe('/player/state', () => {
         expect(saved?.credits).toBe(2_500);
         expect(saved?.kills).toBe(4);
         expect(saved?.gameMode).toBe('ffa');
+        expect(saved?.gameDate).toBe(10);
+        expect(saved?.escorts ?? []).toEqual([]);
+        expect(liveAuth.state.escorts ?? []).toEqual([]);
+        expect(liveAuth.state.gameDate).toBe(10);
     });
 
     it('syncs live CombatAuthority and flight revision on snapshot restore so flight saves keep working', async () => {

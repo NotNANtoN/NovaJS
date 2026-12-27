@@ -3,6 +3,7 @@ import type { PlanetData } from 'novadatainterface/PlanetData';
 import type { ShipData } from 'novadatainterface/ShipData';
 import { fnv1aPercent } from '../common/hash';
 import { sameResourceId } from '../common/resource_id';
+import type { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import { isArenaMode, isFfaMegaMode } from './conquest_config';
 import type { EscortHireTerms } from './escort_plugin';
 import { applyMegaHubPlanetOverrides } from './mega_system_hubs';
@@ -112,6 +113,45 @@ export function shipBaseCargoCapacity(ship: CargoBearingShip | undefined): numbe
     }
     const raw = ship.cargoCapacity ?? ship.physics?.freeCargo ?? 0;
     return Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
+}
+
+/**
+ * Extract stored `OutfitsStateComponent` entries from an encoded ship ONLY when
+ * its encoded `Ship` hull matches `expectedShipId`. Prevents pairing stale
+ * outfits from a previous hull after a ship swap + reload.
+ */
+export function extractMatchingStoredOutfits(
+    storedShip: EncodedEntity | undefined,
+    expectedShipId: string,
+): Array<[string, number]> | undefined {
+    if (!storedShip || !Array.isArray(storedShip.components)) {
+        return undefined;
+    }
+    const shipComp = storedShip.components.find(([name]) => name === 'Ship')?.[1];
+    const storedHullId = typeof shipComp === 'object' && shipComp !== null && 'id' in shipComp
+        && typeof (shipComp as { id?: unknown }).id === 'string'
+        ? (shipComp as { id: string }).id
+        : undefined;
+    if (storedHullId !== undefined && !sameResourceId(storedHullId, expectedShipId)) {
+        return undefined;
+    }
+    const encoded = storedShip.components.find(([name]) => name === 'OutfitsStateComponent')?.[1];
+    if (!Array.isArray(encoded)) {
+        return undefined;
+    }
+    const entries: Array<[string, number]> = [];
+    for (const entry of encoded) {
+        if (
+            Array.isArray(entry)
+            && typeof entry[0] === 'string'
+            && typeof entry[1]?.count === 'number'
+            && Number.isSafeInteger(entry[1].count)
+            && entry[1].count >= 0
+        ) {
+            entries.push([entry[0], entry[1].count]);
+        }
+    }
+    return entries;
 }
 
 /**

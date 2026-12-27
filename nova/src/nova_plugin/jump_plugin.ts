@@ -39,7 +39,9 @@ import { LandingStateComponent } from "./landing_state";
 import { NpcAIComponent, NpcDepartureComponent } from "./npc_components";
 import { PlatformResource } from "./platform_plugin";
 import { PlayerShipSelector } from "./player_ship_plugin";
-import { advanceGameDate, PlayerState, PlayerStateComponent } from "./player_state";
+import { advanceGameDate, PlayerState, PlayerStateComponent, setCargoCapacity } from "./player_state";
+import { computeFleetCargoCapacitySync, trimExcessNonMissionCargo } from "./escort_terms";
+import { OutfitsStateComponent } from "./outfit_plugin";
 import { isFfaMegaRealmMode, RealmModeResource } from "./realm";
 import { ControlPlayerShip, ControlStateResource } from "./ship_controller_plugin";
 import { ShipComponent, ShipDataComponent } from "./ship_plugin";
@@ -881,7 +883,39 @@ export const JumpLifecycleSystem = new System({
                         // Hypergates and mission jumps move the ship without spending fuel.
                         playerState.fuel = spendJumpFuel(playerState.fuel ?? 0);
                     }
-                    advanceGameDate(playerState);
+                    if (isArenaMode(playerState)) {
+                        // Arena gameDate and escort roster are server-authoritative;
+                        // never run client-side escort payroll on jump.
+                        if (!playerState.combatResources) {
+                            playerState.gameDate += 1;
+                        }
+                    } else {
+                        const beforeEscorts = playerState.escorts?.length ?? 0;
+                        advanceGameDate(playerState);
+                        if ((playerState.escorts?.length ?? 0) !== beforeEscorts) {
+                            const hull = shipData ?? gameData.data.Ship.getCached?.(playerState.shipId);
+                            if (hull) {
+                                const outfits = entity.components.get(OutfitsStateComponent);
+                                const outfitEntries = outfits
+                                    ? [...outfits.entries()].map(([oid, v]) => [oid, v.count] as const)
+                                    : Object.entries(hull.outfits);
+                                const computed = computeFleetCargoCapacitySync(
+                                    hull,
+                                    outfitEntries,
+                                    playerState.escorts,
+                                    id => gameData.data.Outfit.getCached?.(id),
+                                    id => gameData.data.Ship.getCached?.(id),
+                                );
+                                if (computed.complete) {
+                                    setCargoCapacity(playerState, computed.total);
+                                    const trimmed = trimExcessNonMissionCargo(playerState.holds, computed.total);
+                                    if (trimmed.trimmedTons > 0) {
+                                        playerState.holds = trimmed.holds;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     playerState.currentSystem = state.to;
                     if (!playerState.exploredSystems.includes(state.to)) playerState.exploredSystems.push(state.to);
                 }

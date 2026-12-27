@@ -899,6 +899,51 @@ describe('player data safety', () => {
             const loaded = await reloaded.get('pilot-escort');
             expect(loaded?.cargoCapacity).toBe(30);
             expect(loaded?.escorts).toEqual(hiredEscorts);
+
+            // Story Co-op: stale saveFlightState MUST NOT resurrect pre-trim holds after HandleEscortDestruction,
+            // and restoreSnapshot MUST NOT resurrect destroyed escorts!
+            const storyRev0 = await reloaded.save('pilot-story-escort', {
+                ...stateFor(1),
+                gameMode: 'story',
+                credits: 10_000,
+                cargoCapacity: 30,
+                escorts: hiredEscorts,
+                holds: [{ commodity: 'Food', tons: 25, isMissionCargo: false }],
+            });
+            const preLossState = (await reloaded.get('pilot-story-escort'))!;
+            preLossState.combatResources = { shipId: 'nova:128', fuel: 300, ammo: {}, revision: 2 };
+            // Server destroys one drone, lowers capacity 30 -> 20, and trims holds 25t -> 20t
+            reloaded.saveCombatResources(
+                'pilot-story-escort',
+                { shipId: 'nova:128', fuel: 300, ammo: {}, revision: 3 },
+                10_000,
+                [{ commodity: 'Food', tons: 20, isMissionCargo: false }],
+                undefined,
+                'story',
+                [hiredEscorts[0]!],
+                20,
+            );
+            const snapWith2Drones = await reloaded.archiveSnapshot(
+                'pilot-story-escort',
+                { ...preLossState, escorts: hiredEscorts, cargoCapacity: 30 },
+                undefined,
+                'manual',
+            );
+            // Stale flight save from rev 2 carrying 25t Food MUST keep trimmed 20t holds & 1 escort!
+            await reloaded.saveFlightState(
+                'pilot-story-escort',
+                { ...preLossState, holds: [{ commodity: 'Food', tons: 25, isMissionCargo: false }] },
+                storyRev0,
+            );
+            const afterStaleFlight = await reloaded.get('pilot-story-escort');
+            expect(afterStaleFlight?.cargoCapacity).toBe(20);
+            expect(afterStaleFlight?.escorts).toEqual([hiredEscorts[0]!]);
+            expect(afterStaleFlight?.holds).toEqual([{ commodity: 'Food', tons: 20, isMissionCargo: false }]);
+
+            // Restoring the older 2-drone snapshot MUST NOT resurrect the destroyed drone!
+            const afterSnapRestore = await reloaded.restoreSnapshot('pilot-story-escort', snapWith2Drones.id);
+            expect(afterSnapRestore?.cargoCapacity).toBe(20);
+            expect(afterSnapRestore?.escorts).toEqual([hiredEscorts[0]!]);
         } finally {
             await store.flush();
             await fs.rm(directory, { recursive: true, force: true });

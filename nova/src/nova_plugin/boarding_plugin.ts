@@ -20,7 +20,7 @@ import { assert, assertNever } from '../common/assert';
 import type { BoardingDialog } from '../spaceport/boarding_dialog';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { CombatAuthorityComponent } from './combat_resources';
-import { ConquestBotComponent } from './conquest_config';
+import { ConquestBotComponent, isArenaMode } from './conquest_config';
 import {
     cloneEscorts,
     computeFleetCargoCapacitySync,
@@ -472,20 +472,35 @@ export const PlayerBoardingSystem = new System({
                         player.escorts = [...currentEscorts, {
                             id: `capture-${uuid}-${Date.now()}`, shipId: victimShipId, dailyPay,
                         }];
+                        const auth = entity.components.get(CombatAuthorityComponent);
                         const ownerHull = entity.components.get(ShipDataComponent)
                             ?? gameData?.data.Ship.getCached?.(player.shipId);
                         const ownerOutfits = entity.components.get(OutfitsStateComponent);
                         if (ownerHull) {
+                            const outfitEntries = (auth && !auth.retired && isArenaMode(auth.state))
+                                ? auth.authoritativeOutfitEntries()
+                                : (ownerOutfits
+                                    ? [...ownerOutfits.entries()].map(([id, v]) => [id, v.count] as const)
+                                    : Object.entries(ownerHull.outfits));
                             const computed = computeFleetCargoCapacitySync(
                                 ownerHull,
-                                ownerOutfits
-                                    ? [...ownerOutfits.entries()].map(([id, v]) => [id, v.count] as const)
-                                    : Object.entries(ownerHull.outfits),
+                                outfitEntries,
                                 player.escorts,
-                                id => gameData?.data.Outfit.getCached?.(id),
-                                id => (id === victimShipId && victimShipData
-                                    ? victimShipData
-                                    : gameData?.data.Ship.getCached?.(id)),
+                                id => {
+                                    const cached = gameData?.data.Outfit.getCached?.(id);
+                                    if (!cached && gameData) {
+                                        void gameData.data.Outfit.get(id).catch(() => {});
+                                    }
+                                    return cached;
+                                },
+                                id => {
+                                    if (id === victimShipId && victimShipData) return victimShipData;
+                                    const cached = gameData?.data.Ship.getCached?.(id);
+                                    if (!cached && gameData) {
+                                        void gameData.data.Ship.get(id).catch(() => {});
+                                    }
+                                    return cached;
+                                },
                             );
                             player.cargoCapacity = computed.complete
                                 ? computed.total
@@ -497,7 +512,6 @@ export const PlayerBoardingSystem = new System({
                             );
                         }
                         entity.components.set(PlayerStateComponent, player);
-                        const auth = entity.components.get(CombatAuthorityComponent);
                         if (auth && !auth.retired) {
                             auth.state.escorts = cloneEscorts(player.escorts);
                             auth.state.cargoCapacity = player.cargoCapacity;

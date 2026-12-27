@@ -28,6 +28,7 @@ import { CombatResources, CombatResourcesCodec, copyCombatResources } from '../n
 export { PlayerRevisionConflictError };
 import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import { isArenaMode } from '../nova_plugin/conquest_config';
+import { trimExcessNonMissionCargo } from '../nova_plugin/escort_terms';
 import { ALL_REALM_MODES, normalizeRealmMode, type RealmGameMode } from '../nova_plugin/realm';
 
 const PLAYER_DATA_DIRECTORY = 'NovaJS-data';
@@ -180,6 +181,7 @@ export class PlayerStore implements PlayerStorePort {
     // A flight save may rebase over combat-only revisions, never another
     // whole-state writer (reconnect, snapshot restore, or pilot replacement).
     private lastWholeStateRevision = new Map<string, number>();
+    private lastServerHoldsRevision = new Map<string, number>();
     private quarantinedPlayers = new Map<string, unknown>();
     private peerTokens = new Map<string, string>();
     private saveTimer?: NodeJS.Timeout;
@@ -352,6 +354,16 @@ export class PlayerStore implements PlayerStorePort {
                 persistedState.escorts = previous.escorts.map(e => ({ ...e }));
                 persistedState.cargoCapacity = previous.cargoCapacity;
             }
+            const holdsRev = this.lastServerHoldsRevision.get(token);
+            const incomingRev = persistedState.combatResources?.revision ?? -1;
+            if (holdsRev !== undefined && incomingRev < holdsRev) {
+                persistedState.holds = previous.holds.map(hold => ({ ...hold }));
+            } else if (previous.escorts !== undefined) {
+                persistedState.holds = trimExcessNonMissionCargo(
+                    persistedState.holds,
+                    persistedState.cargoCapacity,
+                ).holds;
+            }
         }
         // Whole-state saves are a legacy client projection, not authority to
         // mint ammo/fuel, switch realms, or erase a ledger established by the server.
@@ -366,6 +378,7 @@ export class PlayerStore implements PlayerStorePort {
                 persistedState.credits = previous.credits;
                 persistedState.holds = previous.holds.map(hold => ({ ...hold }));
                 persistedState.cargoCapacity = previous.cargoCapacity;
+                persistedState.gameDate = previous.gameDate;
                 if (previous.escorts !== undefined) {
                     persistedState.escorts = previous.escorts.map(e => ({ ...e }));
                 } else {
@@ -414,6 +427,7 @@ export class PlayerStore implements PlayerStorePort {
             revision: (previous?.revision ?? 0) + 1,
         });
         this.lastWholeStateRevision.set(token, (previous?.revision ?? 0) + 1);
+        this.lastServerHoldsRevision.delete(token);
         this.scheduleSave();
     }
 
@@ -453,6 +467,7 @@ export class PlayerStore implements PlayerStorePort {
             revision: nextRevision,
         });
         this.lastWholeStateRevision.set(token, nextRevision);
+        this.lastServerHoldsRevision.delete(token);
         this.scheduleSave();
         return nextRevision;
     }
@@ -466,6 +481,7 @@ export class PlayerStore implements PlayerStorePort {
         gameMode?: PersistentPlayerState['gameMode'],
         escorts?: PersistentPlayerState['escorts'],
         cargoCapacity?: number,
+        gameDate?: number,
     ): number {
         this.assertWritable(token);
         if (!CombatResourcesCodec.is(balance)) throw new Error('Invalid combat balances');
@@ -494,6 +510,7 @@ export class PlayerStore implements PlayerStorePort {
                     ? { originSystemId: hold.originSystemId }
                     : {}),
             }));
+            this.lastServerHoldsRevision.set(token, balance.revision);
         }
         if (escorts !== undefined) {
             player.escorts = escorts.map(contract => ({
@@ -504,6 +521,9 @@ export class PlayerStore implements PlayerStorePort {
         }
         if (cargoCapacity !== undefined && Number.isFinite(cargoCapacity) && cargoCapacity >= 0) {
             player.cargoCapacity = Math.floor(cargoCapacity);
+        }
+        if (gameDate !== undefined && Number.isSafeInteger(gameDate)) {
+            player.gameDate = gameDate;
         }
         if (planetHangar !== undefined) {
             const cleanHangar = clonePlanetHangar(planetHangar);
@@ -634,10 +654,20 @@ export class PlayerStore implements PlayerStorePort {
             restored.shipId = player.combatResources.shipId;
             restored.credits = player.credits;
             restored.gameMode = player.gameMode;
+            restored.cargoCapacity = player.cargoCapacity;
+            if (player.escorts !== undefined) {
+                restored.escorts = player.escorts.map(contract => ({ ...contract }));
+            } else {
+                delete restored.escorts;
+            }
             if (isArenaMode(player) || isArenaMode(restored)) {
                 restored.holds = player.holds.map(hold => ({ ...hold }));
-                restored.cargoCapacity = player.cargoCapacity;
-                restored.escorts = (player.escorts ?? []).map(contract => ({ ...contract }));
+                restored.gameDate = player.gameDate;
+            } else {
+                restored.holds = trimExcessNonMissionCargo(
+                    restored.holds,
+                    restored.cargoCapacity,
+                ).holds;
             }
             if (player.planetHangar !== undefined) {
                 restored.planetHangar = clonePlanetHangar(player.planetHangar);

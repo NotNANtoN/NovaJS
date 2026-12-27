@@ -134,6 +134,7 @@ export class Bar extends MissionBoard {
     private governmentName?: string;
     private chatActive = false;
     private barOpen = false;
+    private subDialogOpen = false;
     private chatSnapshot?: BarChatSnapshotDto;
     private chatStatus = '';
     private chatPollTimer?: ReturnType<typeof setInterval>;
@@ -612,8 +613,10 @@ export class Bar extends MissionBoard {
     }
 
     private async openGamble() {
+        if (this.subDialogOpen) return;
         const playerState = this.input?.components?.get(PlayerStateComponent);
         if (!playerState) return;
+        this.subDialogOpen = true;
         this.setChatActive(false);
         this.controls.unbind();
         try {
@@ -628,6 +631,7 @@ export class Bar extends MissionBoard {
                 },
             });
         } finally {
+            this.subDialogOpen = false;
             this.onUpdateShip?.(this.input);
             if (this.barOpen && !this.container.destroyed) {
                 this.showHub();
@@ -636,8 +640,10 @@ export class Bar extends MissionBoard {
     }
 
     private async openHireEscort() {
+        if (this.subDialogOpen) return;
         const playerState = this.input?.components?.get(PlayerStateComponent);
         if (!playerState) return;
+        this.subDialogOpen = true;
         this.setChatActive(false);
         this.controls.unbind();
         try {
@@ -737,6 +743,7 @@ export class Bar extends MissionBoard {
                 },
             });
         } finally {
+            this.subDialogOpen = false;
             this.onUpdateShip?.(this.input);
             if (this.barOpen && !this.container.destroyed) {
                 this.showHub();

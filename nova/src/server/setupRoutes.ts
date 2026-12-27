@@ -12,6 +12,7 @@ import { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import { combatLedger, CombatShopRequest, copyCombatResources, isShipGrantSource,
     makePlayerDataWithCombatResources as makePlayerData } from '../nova_plugin/combat_resources';
 import { isArenaMode } from '../nova_plugin/conquest_config';
+import { cloneEscorts } from '../nova_plugin/escort_terms';
 import { createInitialPlayerState, decodePlayerState, PlayerState, PlayerStateCodec, toPersistentPlayerState } from '../nova_plugin/player_state';
 import { syncFlightRecordRevision } from '../nova_plugin/server_plugin';
 import { negotiateEncoding, setupHttpLimiter, UNCOMPRESSIBLE_ASSET_PATTERN } from './http_limiter';
@@ -615,8 +616,17 @@ class GameDataServer {
                                     ? {
                                         holds: baseline.holds,
                                         cargoCapacity: baseline.cargoCapacity,
+                                        escorts: cloneEscorts(baseline.escorts),
+                                        gameDate: baseline.gameDate,
                                     }
-                                    : {}),
+                                    : (existing?.combatResources
+                                        ? {
+                                            cargoCapacity: baseline.cargoCapacity,
+                                            escorts: baseline.escorts !== undefined
+                                                ? cloneEscorts(baseline.escorts)
+                                                : undefined,
+                                        }
+                                        : {})),
                                 ...(existing?.planetHangar !== undefined
                                     ? { planetHangar: existing.planetHangar }
                                     : {}),
@@ -627,9 +637,12 @@ class GameDataServer {
                                 nextSavedState,
                                 encodedReplaceShip,
                             );
+                            const sanitizedPersisted = await this.playerStore!.get(token);
                             const liveAuthority = combatLedger(this.playerStore!, this.gameData).getSync(token);
                             if (liveAuthority && !liveAuthority.retired) {
-                                liveAuthority.state = nextSavedState as PlayerState;
+                                liveAuthority.state = (sanitizedPersisted
+                                    ? toPersistentPlayerState(sanitizedPersisted)
+                                    : nextSavedState) as PlayerState;
                                 liveAuthority.storeRevision = savedRevision;
                                 syncFlightRecordRevision(liveAuthority, savedRevision);
                             }

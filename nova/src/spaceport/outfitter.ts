@@ -469,7 +469,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         return undefined;
     }
 
-    private async commitOutfitTrade(soundId: string, selectedId?: string): Promise<void> {
+    private async recomputeLocalCargoCapacity(): Promise<void> {
         if (this.playerState && this.shipData && (!this.playerState.combatResources || !isArenaMode(this.playerState))) {
             const fleetCap = await loadFleetCargoCapacity(
                 this.shipData,
@@ -477,8 +477,14 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                 this.playerState.escorts,
                 this.gameData,
             );
-            setCargoCapacity(this.playerState, fleetCap);
+            if (!this.container.destroyed && this.playerState) {
+                setCargoCapacity(this.playerState, fleetCap);
+            }
         }
+    }
+
+    private async commitOutfitTrade(soundId: string, selectedId?: string): Promise<void> {
+        if (this.container.destroyed) return;
         this.setFeedback('');
         this.playUiSound(soundId);
         this.itemGrid?.setCounts(this.outfits);
@@ -541,10 +547,11 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                 boughtCount++;
                 if (removeAfterBuy) break;
             }
+            if (boughtCount > 0) {
+                await this.recomputeLocalCargoCapacity();
+                await this.commitOutfitTrade('nova:150', outfit.id);
+            }
         });
-        if (boughtCount > 0) {
-            await this.commitOutfitTrade('nova:150', outfit.id);
-        }
     }
 
     /**
@@ -604,10 +611,11 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
                 await this.runOutfitSetExpression(outfit.onSell, outfit);
                 soldCount++;
             }
+            if (soldCount > 0) {
+                await this.recomputeLocalCargoCapacity();
+                await this.commitOutfitTrade('nova:151', id);
+            }
         });
-        if (soldCount > 0) {
-            await this.commitOutfitTrade('nova:151', id);
-        }
     }
 
     private async collectOwnedAmmoIds(): Promise<Set<string>> {

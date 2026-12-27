@@ -791,7 +791,13 @@ export class Spaceport extends Menu<Entity> {
         if (state.combatResources) {
             this.combatBusy = true;
             try {
-                await combatShopTransaction(state, this.id, 'refuel');
+                await combatShopTransaction(
+                    state,
+                    this.id,
+                    'refuel',
+                    undefined,
+                    ship.components.get(OutfitsStateComponent),
+                );
             } catch (error) {
                 console.warn('Refuel rejected', error);
                 return;

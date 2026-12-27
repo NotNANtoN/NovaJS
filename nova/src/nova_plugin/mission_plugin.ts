@@ -10,6 +10,7 @@ import { AsyncSystem } from 'nova_ecs/async_system';
 import { v4 as uuid } from 'uuid';
 import { resourceId, sameResourceId } from '../common/resource_id';
 import { PlayerShipSelector } from './player_ship_plugin';
+import { isArenaMode } from './conquest_config';
 import { InitiateJumpEvent } from './jump_plugin';
 import { SoundEvent } from './sound_event';
 import { GameDataResource } from './game_data_resource';
@@ -407,7 +408,13 @@ function applyMissionCompletionRewards(
 ) {
     applyMissionPay(state, mission, governments);
     if (mission.datePostInc > 0) {
-        advanceGameDate(state, mission.datePostInc);
+        if (isArenaMode(state)) {
+            if (!state.combatResources) {
+                state.gameDate += mission.datePostInc;
+            }
+        } else {
+            advanceGameDate(state, mission.datePostInc);
+        }
     }
     changeCompRecord(state, mission, mission.compReward, governments);
 }
@@ -473,7 +480,13 @@ export function autoAbortMission(
 ) {
     runMissionSetExpression(mission.onAbort, state, options.logger, options.ncb, mission);
     if (mission.datePostInc > 0) {
-        advanceGameDate(state, mission.datePostInc);
+        if (isArenaMode(state)) {
+            if (!state.combatResources) {
+                state.gameDate += mission.datePostInc;
+            }
+        } else {
+            advanceGameDate(state, mission.datePostInc);
+        }
     }
     if (mission.flags2 & MISSION2_PAY_ON_AUTO_ABORT) {
         applyMissionPay(state, mission, options.governments);

@@ -944,7 +944,7 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
             expect(merged.holds).toEqual([{ commodity: 'Rare Crystals', tons: 4, isMissionCargo: false }]);
             expect(merged.cargoCapacity).toBe(10);
 
-            // Forging holds on transact('close') is also rejected; installing 1x cargo_exp updates capacity to 15t!
+            // Forging holds AND forging unowned outfits on transact('close') are BOTH rejected!
             const closeReceipt = await ledger.transact('pilot-restart', {
                 action: 'close',
                 planet: CONQUEST_SOL_PLANET,
@@ -953,7 +953,17 @@ describe('PR #19 — Conquest Physical Cargo, Hull-Contact Pickup, Planetary Har
                 outfits: [['cargo_exp', 1]],
             });
             expect(closeReceipt.holds).toEqual([{ commodity: 'Rare Crystals', tons: 4, isMissionCargo: false }]);
-            expect(closeReceipt.cargoCapacity).toBe(15);
+            expect(closeReceipt.cargoCapacity).toBe(10);
+
+            // Only server-authoritative installedOutfits grant extra cargo capacity on close.
+            authority.installedOutfits.set('cargo_exp', 1);
+            const authCloseReceipt = await ledger.transact('pilot-restart', {
+                action: 'close',
+                planet: CONQUEST_SOL_PLANET,
+                revision: authority.balance.revision,
+                state: { ...forgedRemote, combatResources: closeReceipt.balance },
+            });
+            expect(authCloseReceipt.cargoCapacity).toBe(15);
         });
     });
 
