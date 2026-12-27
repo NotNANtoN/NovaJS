@@ -350,6 +350,12 @@ const PlayerStateFields = t.intersection([
          * discounts or manual sale inside Spaceport Hangar.
          */
         planetHangar: t.record(t.string, t.record(t.string, CombatCount)),
+        /**
+         * Server-authoritative installed non-ammo outfit counts in Arena modes
+         * (weapons, upgrades, Escape Pods, Vell-os licenses) persisted so page
+         * reloads and server restarts never wipe purchased outfits.
+         */
+        installedOutfits: t.record(t.string, CombatCount),
     }),
 ]);
 export type PlanetHangar = Record<string, Record<string, number>>;
@@ -612,6 +618,7 @@ export interface PlayerStorePort {
         escorts?: EscortContract[],
         cargoCapacity?: number,
         gameDate?: number,
+        installedOutfits?: Record<string, number>,
     ): number | void;
         /** Rebase only over intervening combat writes, preserving their balances. */
         saveFlightState?(token: string, state: PersistentPlayerState, expectedRevision?: number): Promise<number | void>;

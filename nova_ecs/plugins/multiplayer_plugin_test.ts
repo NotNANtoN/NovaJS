@@ -6,7 +6,7 @@ import { Entities, UUID } from '../arg_types';
 import { Component } from '../component';
 import { Entity } from '../entity';
 import { System } from '../system';
-import { World } from '../world';
+import { SingletonComponent, World } from '../world';
 import { Angle } from '../datatypes/angle';
 import { Position } from '../datatypes/position';
 import { Vector } from '../datatypes/vector';
@@ -1993,5 +1993,76 @@ describe('Multiplayer Plugin', () => {
         expect(server.entities.has('ship-leave')).toBeFalse();
         // MovementDriverComponent must have been cleared by session.clearMovementLifecycle('ship-leave')!
         expect(ship.components.has(MovementDriverComponent)).toBeFalse();
+    });
+
+    it('enforces server-authoritative chat pilotName, server timestamps, and per-peer spam rate limits', () => {
+        const warnings: string[] = [];
+        const serverComm = new MockCommunicator('server');
+        const clientComm = new MockCommunicator('client');
+        const spammerComm = new MockCommunicator('spammer');
+        const peersMap = new Map([
+            ['server', serverComm],
+            ['client', clientComm],
+            ['spammer', spammerComm],
+        ]);
+        const peerSet = new Set(['server', 'client', 'spammer']);
+        for (const c of peersMap.values()) {
+            c.mockPeers = peersMap;
+            c.peers.current.next(peerSet);
+        }
+
+        const PlayerStateStub = new Component<{ pilotName: string }>('PlayerState');
+        const server = new World('server-chat-sec');
+        server.addPlugin(multiplayer(serverComm, msg => warnings.push(msg)));
+        server.addComponent(PlayerStateStub);
+        server.singletonEntity.components.get(Comms)!.admins = new Set(['server']);
+        server.entities.set('spammer-ship', new Entity()
+            .addComponent(MultiplayerData, { owner: 'spammer' })
+            .addComponent(PlayerStateStub, { pilotName: 'Real Pilot' }));
+
+        const client = new World('client-chat-sec');
+        client.addPlugin(multiplayer(clientComm, msg => warnings.push(msg)));
+        client.singletonEntity.components.get(Comms)!.admins = new Set(['server']);
+
+        const receivedChat: Array<{ from: string; fromName: string; time: number; text: string }> = [];
+        client.addSystem(new System({
+            name: 'ObserveHardenedChat',
+            events: [ChatMessageEvent],
+            args: [ChatMessageEvent, SingletonComponent] as const,
+            step(entry) {
+                receivedChat.push({
+                    from: entry.from,
+                    fromName: entry.fromName,
+                    time: entry.time,
+                    text: entry.text,
+                });
+            },
+        }));
+
+        // Spammer sends 8 messages in a burst with forged fromName and forged future timestamp.
+        const burst = Array.from({ length: 8 }, (_, idx) => ({
+            id: `burst-${idx}`,
+            from: 'server',
+            fromName: 'Impersonated Admin',
+            to: 'all',
+            text: `msg-${idx}`,
+            time: 99_999_999_999,
+            kind: 'chat' as const,
+        }));
+        server.singletonEntity.components.get(Comms)!.messages.push({
+            source: 'spammer',
+            message: { chat: burst },
+        });
+        server.step();
+        client.step();
+
+        // Sliding-window cap allows at most 5 messages per 3s window.
+        expect(receivedChat.length).toBe(5);
+        for (const msg of receivedChat) {
+            expect(msg.from).toBe('spammer');
+            expect(msg.fromName).toBe('Real Pilot');
+            expect(msg.time).not.toBe(99_999_999_999);
+        }
+        expect(warnings.some(w => w.includes('Rate-limited chat spam'))).toBeTrue();
     });
 });

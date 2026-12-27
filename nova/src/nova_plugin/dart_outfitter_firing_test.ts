@@ -439,6 +439,7 @@ async function createClientServerHarness(
     initial.fuel = shipData.fuelCapacity;
     initial.shipId = shipData.id;
     initial.currentSystem = 'nova:130';
+    initial.installedOutfits = { ...shipData.outfits, ...extraOutfits };
     await store.save(token, toPersistentPlayerState(initial));
 
     const ledger = new CombatLedger(store, serverGameData);
@@ -572,11 +573,15 @@ async function createClientServerHarness(
         });
         state.landingCount = (state.landingCount ?? 0) + 1;
 
-        // Exactly what Spaceport.showOutfitter does on Done:
+        // Exactly what Spaceport.showOutfitter does on Done (and server CombatLedger buy records):
         const currentOutfits = playerShip.components.get(OutfitsStateComponent) ?? new Map();
         const newOutfits: OutfitsState = new Map(currentOutfits);
         for (const outfitId of outfitIds) {
             newOutfits.set(outfitId, { count: (newOutfits.get(outfitId)?.count ?? 0) + 1 });
+            authority.installedOutfits.set(
+                outfitId,
+                (authority.installedOutfits.get(outfitId) ?? 0) + 1,
+            );
         }
         playerShip.components.set(OutfitsStateComponent, newOutfits);
         playerShip.components.set(PlayerStateComponent, state);

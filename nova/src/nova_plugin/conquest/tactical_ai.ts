@@ -44,13 +44,11 @@ import {
     CONQUEST_BASE_MAGNET_RADIUS,
     CONQUEST_BOT_MEMORY_REENGAGE_RADIUS,
     CONQUEST_BOT_RAID_IDLE_MS,
-    CONQUEST_MAGNET_ACCEL,
     CONQUEST_ORE_ABANDON_COOLDOWN_MS,
     CONQUEST_ORE_CHASE_TIMEOUT_MS,
     CONQUEST_ORE_HOSTILE_GUARD_RADIUS,
     CONQUEST_ORE_SCATTER_DELAY_MS,
     CONQUEST_REPAIR_DWELL_MS,
-    CONQUEST_UPGRADED_MAGNET_RADIUS,
     ConquestBotBrain,
     ConquestBotBrainComponent,
     ConquestBotCargoEntry,
@@ -60,6 +58,7 @@ import {
     ConquestBotState,
     ConquestSectorOwner,
     cloneActiveBotPilotMemory,
+    computeConquestTractorStats,
     computeRecentIncomingDps,
     conquestFactionFromGovt,
     conquestLinksFor,
@@ -291,18 +290,22 @@ export function oreRarityPriorityWeight(
     }
 }
 
-function isOreGuardedByHostile(
-    oreX: number,
-    oreY: number,
+/**
+ * Pre-extract active hostile ship coordinates once per bot tick so
+ * `tractorScoopAndSelectBestOre` does O(1) numeric checks per ore instead of
+ * re-evaluating faction/cloak/status tuple logic for every ore x ship pair.
+ */
+function collectHostileShipPositions(
     ships: ConquestShipsRows | undefined,
     botUuid: string | undefined,
     botFaction: number | undefined,
     isFfa: boolean,
     selfRogue: boolean,
     nowMs: number,
-): boolean {
+): Array<readonly [number, number]> {
+    const out: Array<readonly [number, number]> = [];
     if (!ships || ships.length === 0) {
-        return false;
+        return out;
     }
     for (let i = 0; i < ships.length; i++) {
         const row = ships[i]!;
@@ -319,14 +322,9 @@ function isOreGuardedByHostile(
         ) {
             continue;
         }
-        const otherMov = row[1];
-        const dx = wrappedDelta(oreX, otherMov.position.x);
-        const dy = wrappedDelta(oreY, otherMov.position.y);
-        if (dx * dx + dy * dy > ORE_HOSTILE_GUARD_RADIUS_SQ) {
-            continue;
-        }
         if (isFfa || selfRogue) {
-            return true;
+            out.push([row[1].position.x, row[1].position.y]);
+            continue;
         }
         const otherBot = row[7];
         const otherPlayer = row[5];
@@ -341,6 +339,22 @@ function isOreGuardedByHostile(
             || (botFaction !== undefined && otherGovt !== undefined && otherGovt !== botFaction)
             || (botFaction !== undefined && isConqPlayer && otherPlayerFaction !== botFaction);
         if (isHostile) {
+            out.push([row[1].position.x, row[1].position.y]);
+        }
+    }
+    return out;
+}
+
+function isOreNearAnyHostile(
+    oreX: number,
+    oreY: number,
+    hostilePositions: ReadonlyArray<readonly [number, number]>,
+): boolean {
+    for (let i = 0; i < hostilePositions.length; i++) {
+        const [hx, hy] = hostilePositions[i]!;
+        const dx = wrappedDelta(oreX, hx);
+        const dy = wrappedDelta(oreY, hy);
+        if (dx * dx + dy * dy <= ORE_HOSTILE_GUARD_RADIUS_SQ) {
             return true;
         }
     }
@@ -387,6 +401,7 @@ export function findBestValuableOre(params: {
     let bestRarity: ConquestCargoRarity = 'common';
     let bestScore = -Infinity;
     let bestDistSq = Infinity;
+    let hostileCoords: ReadonlyArray<readonly [number, number]> | undefined;
 
     for (let oIdx = 0; oIdx < ores.length; oIdx++) {
         const [oreUuid, ore, oreMov] = ores[oIdx]!;
@@ -403,16 +418,17 @@ export function findBestValuableOre(params: {
         const dy = wrappedDelta(posY, oreMov.position.y);
         const distSq = dx * dx + dy * dy;
         if (distSq > maxRadiusSq) continue;
-        if (isOreGuardedByHostile(
-            oreMov.position.x,
-            oreMov.position.y,
-            ships,
-            botUuid,
-            botFaction,
-            isFfa,
-            selfRogue,
-            nowMs,
-        )) {
+        if (hostileCoords === undefined) {
+            hostileCoords = collectHostileShipPositions(
+                ships,
+                botUuid,
+                botFaction,
+                isFfa,
+                selfRogue,
+                nowMs,
+            );
+        }
+        if (isOreNearAnyHostile(oreMov.position.x, oreMov.position.y, hostileCoords)) {
             continue;
         }
 
@@ -506,21 +522,23 @@ function tractorScoopAndSelectBestOre(
     const posY = movement.position.y;
     const fwdX = Math.sin(movement.rotation.angle);
     const fwdY = -Math.cos(movement.rotation.angle);
-    const hasMiningTractor = Boolean(
-        (selfOutfits?.get('conquest:mining_tractor')?.count ?? 0) > 0
-        || (botState.ownedOutfits?.['conquest:mining_tractor'] ?? 0) > 0,
+    const tractorCount = Math.max(
+        selfOutfits?.get('conquest:mining_tractor')?.count ?? 0,
+        botState.ownedOutfits?.['conquest:mining_tractor'] ?? 0,
     );
+    const tractorStats = computeConquestTractorStats(tractorCount);
     const pickupRadius = computeShipPickupRadius(botEntity);
     const pickupRadiusSq = pickupRadius * pickupRadius;
     const magnetRadius = Math.max(
         pickupRadius + 20,
-        hasMiningTractor
-            ? CONQUEST_UPGRADED_MAGNET_RADIUS
+        tractorCount > 0
+            ? tractorStats.radius
             : CONQUEST_BASE_MAGNET_RADIUS + botState.tier * 12,
     );
     const magnetRadiusSq = magnetRadius * magnetRadius;
     const maxRadiusSq = scanRadius * scanRadius;
     const dtOre = Math.min(0.05, Math.max(0.008, deltaSec || 0.016));
+    let cachedHostilePositions: Array<readonly [number, number]> | undefined;
 
     let currentCarried = carriedTons;
     let scoopedAny = false;
@@ -576,7 +594,7 @@ function tractorScoopAndSelectBestOre(
             const dirY = toShipY / dist;
             const span = Math.max(1, magnetRadius - pickupRadius);
             const closeness = 1 - Math.max(0, Math.min(1, (dist - pickupRadius) / span));
-            const radialAccel = CONQUEST_MAGNET_ACCEL * (1 + closeness * 2.2);
+            const radialAccel = tractorStats.accel * (1 + closeness * 2.2);
             const relVx = oreMov.velocity.x - movement.velocity.x;
             const relVy = oreMov.velocity.y - movement.velocity.y;
             const radialSpeed = relVx * dirX + relVy * dirY;
@@ -602,16 +620,17 @@ function tractorScoopAndSelectBestOre(
         ) {
             continue;
         }
-        if (isOreGuardedByHostile(
-            oreMov.position.x,
-            oreMov.position.y,
-            ships,
-            botUuid,
-            botState.factionGovt,
-            isFfa,
-            selfRogue,
-            nowMs,
-        )) {
+        if (cachedHostilePositions === undefined) {
+            cachedHostilePositions = collectHostileShipPositions(
+                ships,
+                botUuid,
+                botState.factionGovt,
+                isFfa,
+                selfRogue,
+                nowMs,
+            );
+        }
+        if (isOreNearAnyHostile(oreMov.position.x, oreMov.position.y, cachedHostilePositions)) {
             continue;
         }
 

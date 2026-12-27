@@ -16,7 +16,7 @@ import {
     CONQUEST_BASE_MAGNET_RADIUS,
     CONQUEST_BOT_OUTFIT_IDS,
     CONQUEST_ORE_SCATTER_DELAY_MS,
-    CONQUEST_UPGRADED_MAGNET_RADIUS,
+    computeConquestTractorStats,
     ConquestBotBrain,
     ConquestBotMode,
     ConquestBotState,
@@ -2040,15 +2040,16 @@ export function stepRlMinerControl(params: {
         : 9_999;
 
     if (due) {
-        const hasTractor = Boolean(
-            (selfOutfits?.get('conquest:mining_tractor')?.count ?? 0) > 0
-            || (botState.ownedOutfits?.['conquest:mining_tractor'] ?? 0) > 0,
+        const tractorCount = Math.max(
+            selfOutfits?.get('conquest:mining_tractor')?.count ?? 0,
+            botState.ownedOutfits?.['conquest:mining_tractor'] ?? 0,
         );
+        const tractorStats = computeConquestTractorStats(tractorCount);
         const pickupRadius = computeShipPickupRadius(botEntity);
         const magnetRadius = Math.max(
             pickupRadius + 20,
-            hasTractor
-                ? CONQUEST_UPGRADED_MAGNET_RADIUS
+            tractorCount > 0
+                ? tractorStats.radius
                 : CONQUEST_BASE_MAGNET_RADIUS + botState.tier * 12,
         );
 

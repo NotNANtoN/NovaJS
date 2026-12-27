@@ -1,4 +1,4 @@
-import { Entities } from 'nova_ecs/arg_types';
+import { Emit, Entities } from 'nova_ecs/arg_types';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
@@ -25,6 +25,7 @@ import {
 } from '../nova_plugin/planetary_harvest_plugin';
 import { PlayerShipSelector } from '../nova_plugin/player_ship_plugin';
 import { cargoTons, getFreeSpace, PlayerStateComponent } from '../nova_plugin/player_state';
+import { SoundEvent } from '../nova_plugin/sound_event';
 import { SystemIdResource } from '../nova_plugin/system_id_resource';
 import {
     COMM_COLOR_HARVEST,
@@ -53,6 +54,8 @@ const LocalHarvestPlayerQuery = new Query([
 interface HarvestDisplayState {
     beamLayer: PIXI.Graphics;
     hadBeams: boolean;
+    wasLocalHarvesting: boolean;
+    lastLocalExtractedTons: number;
 }
 
 const HarvestDisplayResource = new Resource<HarvestDisplayState>('HarvestDisplayState');
@@ -212,6 +215,8 @@ const HarvestPromptHudSystem = new System({
         HarvestPlanetsQuery,
         Optional(CommStatusBarResource),
         Optional(SystemIdResource),
+        Optional(HarvestDisplayResource),
+        Emit,
     ] as const,
     step(
         _singleton,
@@ -219,10 +224,9 @@ const HarvestPromptHudSystem = new System({
         planets,
         commBar,
         systemId,
+        display,
+        emit,
     ) {
-        if (!commBar) {
-            return;
-        }
         let promptText = '';
         let progress: number | undefined;
         let color = COMM_COLOR_HARVEST;
@@ -240,6 +244,24 @@ const HarvestPromptHudSystem = new System({
                 jump,
             ] = row;
 
+            const free = playerState ? getFreeSpace(playerState) : 0;
+            const used = playerState ? cargoTons(playerState) : 0;
+            if (display) {
+                if (beamState?.active) {
+                    if (display.wasLocalHarvesting && used > display.lastLocalExtractedTons) {
+                        emit(SoundEvent, { id: 'nova:150' });
+                    }
+                    display.wasLocalHarvesting = true;
+                    display.lastLocalExtractedTons = used;
+                } else if (display.wasLocalHarvesting) {
+                    if (playerState && free <= 0 && !destructionStarted && !playerDeath) {
+                        emit(SoundEvent, { id: 'nova:153' });
+                    }
+                    display.wasLocalHarvesting = false;
+                    display.lastLocalExtractedTons = used;
+                }
+            }
+
             if (
                 playerState
                 && isArenaMode(playerState)
@@ -248,9 +270,7 @@ const HarvestPromptHudSystem = new System({
                 && !cloak?.cloaked
                 && !jump
             ) {
-                const used = cargoTons(playerState);
                 const cap = playerState.cargoCapacity;
-                const free = getFreeSpace(playerState);
 
                 if (beamState?.active) {
                     const localHubPortName = isFfaMegaMode(playerState)
@@ -291,8 +311,14 @@ const HarvestPromptHudSystem = new System({
                     }
                 }
             }
+        } else if (display) {
+            display.wasLocalHarvesting = false;
+            display.lastLocalExtractedTons = 0;
         }
 
+        if (!commBar) {
+            return;
+        }
         if (!promptText) {
             commBar.setHarvest(undefined);
             return;
@@ -316,6 +342,8 @@ export const PlanetaryHarvestDisplayPlugin: Plugin = {
         world.resources.set(HarvestDisplayResource, {
             beamLayer,
             hadBeams: false,
+            wasLocalHarvesting: false,
+            lastLocalExtractedTons: 0,
         });
         world.addSystem(HarvestBeamRenderSystem);
         world.addSystem(HarvestPromptHudSystem);

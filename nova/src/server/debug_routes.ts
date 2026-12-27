@@ -3,10 +3,15 @@ import * as express from 'express';
 import { Express } from 'express';
 import { Entity } from 'nova_ecs/entity';
 import { EntityMap } from 'nova_ecs/entity_map';
+import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
+import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { World } from 'nova_ecs/world';
 import { GameDataInterface } from 'novadatainterface/GameDataInterface';
 import { PlanetData } from 'novadatainterface/PlanetData';
+import { OreComponent } from '../nova_plugin/asteroid_plugin';
+import { BayAmmoComponent, BayWeaponIdComponent } from '../nova_plugin/weapon_plugin';
+import { CloakStateComponent } from '../nova_plugin/cloaking_plugin';
 import {
     CombatAuthority,
     combatLedger,
@@ -19,21 +24,35 @@ import {
     ArenaProtectionComponent,
     ArenaProtectionStateResource,
     clearEntityPortHostility,
+    markArenaShipSpawned,
 } from '../nova_plugin/arena_protection_component';
 import { BoardingNoticeComponent } from '../nova_plugin/boarding_plugin';
 import {
     CONQUEST_STARTING_SHIP_ID,
     ensureConquestPocketState,
 } from '../nova_plugin/conquest_config';
+import {
+    DisabledComponent,
+    ExplodingComponent,
+    PlayerDeathComponent,
+} from '../nova_plugin/death_plugin';
+import { DestructionStartedComponent } from '../nova_plugin/destruction_state';
+import { DisabledLifecycleComponent } from '../nova_plugin/disabled_plugin';
 import { clampFuel } from '../nova_plugin/fuel';
 import { ArmorComponent, IonizationComponent, ShieldComponent } from '../nova_plugin/health_plugin';
+import { JumpStateComponent } from '../nova_plugin/jump_plugin';
 import { LandingStateComponent } from '../nova_plugin/landing_state';
+import { AlienGuardianComponent } from '../nova_plugin/alien_guardian_component';
 import { NcbRuntime, NcbRuntimeResource } from '../nova_plugin/ncb_runtime';
 import { OutfitsStateComponent, outfitsStateFromRecord } from '../nova_plugin/outfit_plugin';
+import { PlanetComponent } from '../nova_plugin/planet_plugin';
 import {
     HarvestBeamStateComponent,
     HarvestRequestComponent,
 } from '../nova_plugin/planetary_harvest_plugin';
+import { authorServerTeleport } from '../nova_plugin/server_teleport';
+import { TargetComponent } from '../nova_plugin/target_component';
+import { WeaponsStateComponent } from '../nova_plugin/weapons_state';
 import {
     cloneDecodedPlayerState,
     createInitialPlayerState,
@@ -257,6 +276,12 @@ export function arenaAdminForWorld(
                     continue;
                 }
                 const live = liveByToken.get(token);
+                const starterInstalledOutfits: Record<string, number> = {};
+                for (const [id, count] of Object.entries(starterHull.outfits)) {
+                    if (Number.isSafeInteger(count) && count > 0 && !isCombatAmmoId(id)) {
+                        starterInstalledOutfits[id] = count;
+                    }
+                }
                 const freshPersistent: PersistentPlayerState = {
                     ...toPersistentPlayerState(baseStarting),
                     pilotName: existing.pilotName || baseStarting.pilotName,
@@ -273,6 +298,7 @@ export function arenaAdminForWorld(
                     activeMissions: [],
                     kills: 0,
                     fuel: starterFuel,
+                    installedOutfits: starterInstalledOutfits,
                 };
                 delete freshPersistent.diedAt;
                 const fresh = withComputedFreeSpace(freshPersistent);
@@ -348,6 +374,47 @@ export function arenaAdminForWorld(
                     entity.components.delete(LandingStateComponent);
                     entity.components.delete(HarvestRequestComponent);
                     entity.components.delete(HarvestBeamStateComponent);
+                    entity.components.delete(PlayerDeathComponent);
+                    entity.components.delete(DestructionStartedComponent);
+                    entity.components.delete(ExplodingComponent);
+                    entity.components.delete(DisabledComponent);
+                    entity.components.delete(DisabledLifecycleComponent);
+                    entity.components.delete(JumpStateComponent);
+                    entity.components.delete(CloakStateComponent);
+                    entity.components.delete(BayAmmoComponent);
+                    const targetComp = entity.components.get(TargetComponent);
+                    if (targetComp) {
+                        targetComp.target = undefined;
+                    }
+                    const weaponsState = entity.components.get(WeaponsStateComponent);
+                    if (weaponsState) {
+                        for (const state of weaponsState.values()) {
+                            state.firing = false;
+                            state.target = undefined;
+                        }
+                    }
+                    const roomNow = room.resources.get(TimeResource)?.time ?? now;
+                    const movement = entity.components.get(MovementStateComponent);
+                    if (movement) {
+                        let spawnX = realm === 'ffa_mega' ? 1450 : 0;
+                        let spawnY = 0;
+                        const homePlanetId = fresh.lastLandedPlanet;
+                        if (homePlanetId) {
+                            for (const candidate of room.entities.values()) {
+                                const planetComp = candidate.components.get(PlanetComponent);
+                                const planetPos = candidate.components.get(MovementStateComponent)?.position;
+                                if (planetComp?.id === homePlanetId && planetPos) {
+                                    spawnX = planetPos.x;
+                                    spawnY = planetPos.y;
+                                    break;
+                                }
+                            }
+                        }
+                        authorServerTeleport(entity, movement, owner, roomNow, spawnX, spawnY);
+                    }
+                    if (protState) {
+                        markArenaShipSpawned(protState, entityUuid, roomNow);
+                    }
                     entity.components.set(ShipDataComponent, starterHull);
                     entity.components.set(ShipComponent, { id: starterHull.id });
                     entity.components.set(
@@ -389,6 +456,15 @@ export function arenaAdminForWorld(
             }
 
             for (const room of realmRooms) {
+                for (const [roomEntityId, roomEntity] of [...room.entities]) {
+                    if (
+                        roomEntity.components.has(BayWeaponIdComponent)
+                        || roomEntity.components.has(OreComponent)
+                        || roomEntity.components.has(AlienGuardianComponent)
+                    ) {
+                        room.entities.delete(roomEntityId);
+                    }
+                }
                 const protState = room.resources.get(ArenaProtectionStateResource);
                 if (protState) {
                     protState.portAggroByKey.clear();

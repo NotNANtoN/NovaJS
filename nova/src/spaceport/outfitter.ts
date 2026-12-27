@@ -6,6 +6,7 @@ import * as PIXI from 'pixi.js';
 import { Observable } from 'rxjs';
 import { GameData } from '../client/gamedata/GameData';
 import { formatCredits } from '../display/status_bar_content';
+import { isCombatAmmoId } from '../nova_plugin/combat_resources';
 import {
     computeOutfitHangarDiscount,
     getHangarDiscountHintForOutfit,
@@ -66,29 +67,36 @@ interface FilterTabSpec {
     readonly x: number;
 }
 
-const FULL_FILTER_TABS: readonly FilterTabSpec[] = [
-    { key: 'all', label: 'All', width: 46, x: -348 },
-    { key: 'weapons', label: 'Weapons', width: 72, x: -284 },
-    { key: 'defenses', label: 'Defenses', width: 74, x: -205 },
-    { key: 'upgrades', label: 'Upgrades', width: 76, x: -124 },
+export const FULL_FILTER_TABS: readonly FilterTabSpec[] = [
+    { key: 'all', label: 'All', width: 36, x: -373 },
+    { key: 'weapons', label: 'Weapons', width: 64, x: -305 },
+    { key: 'defenses', label: 'Defenses', width: 68, x: -209 },
+    { key: 'upgrades', label: 'Upgrades', width: 68, x: -109 },
 ];
 
-const WEAPON_FILTER_TABS: readonly FilterTabSpec[] = [
-    { key: 'all', label: 'All', width: 32, x: -372 },
-    { key: 'blasters', label: 'Blasters', width: 56, x: -312 },
-    { key: 'missiles', label: 'Missiles', width: 56, x: -228 },
-    { key: 'turrets', label: 'Turrets', width: 52, x: -144 },
-    { key: 'bays', label: 'Bays', width: 38, x: -64 },
-    { key: 'mining', label: 'Mining', width: 48, x: 2 },
+export const WEAPON_FILTER_TABS: readonly FilterTabSpec[] = [
+    { key: 'all', label: 'All', width: 28, x: -373 },
+    { key: 'blasters', label: 'Blasters', width: 56, x: -313 },
+    { key: 'missiles', label: 'Missiles', width: 54, x: -225 },
+    { key: 'turrets', label: 'Turrets', width: 50, x: -139 },
+    { key: 'bays', label: 'Bays', width: 38, x: -57 },
+    { key: 'mining', label: 'Mining', width: 48, x: 13 },
 ];
 
-const UPGRADE_FILTER_TABS: readonly FilterTabSpec[] = [
-    { key: 'all', label: 'All', width: 34, x: -372 },
-    { key: 'defenses', label: 'Defenses', width: 64, x: -310 },
-    { key: 'systems', label: 'Systems', width: 60, x: -218 },
-    { key: 'mining', label: 'Mining', width: 52, x: -130 },
-    { key: 'licenses', label: 'Licenses', width: 62, x: -50 },
+export const UPGRADE_FILTER_TABS: readonly FilterTabSpec[] = [
+    { key: 'all', label: 'All', width: 28, x: -373 },
+    { key: 'defenses', label: 'Defenses', width: 62, x: -313 },
+    { key: 'systems', label: 'Systems', width: 58, x: -219 },
+    { key: 'mining', label: 'Mining', width: 50, x: -129 },
+    { key: 'licenses', label: 'Licenses', width: 60, x: -47 },
 ];
+
+export const OUTFITTER_ACTION_BUTTONS = {
+    buy: { label: 'Buy', width: 50, x: -156, y: 126 },
+    sell: { label: 'Sell', width: 50, x: -72, y: 126 },
+    refill: { label: 'Refill Ammo', width: 80, x: 12, y: 126 },
+    done: { label: 'Done', width: 50, x: 126, y: 126 },
+} as const;
 
 function clickBatchQuantity(event?: { shiftKey?: boolean; altKey?: boolean }): number {
     if (event?.shiftKey && event?.altKey) return 50;
@@ -130,7 +138,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
             specs: readonly FilterTabSpec[],
             onSelect: (key: string) => void,
         ) => specs.map(spec => {
-            const button = new Button(gameData, spec.label, spec.width, { x: spec.x, y: -176 });
+            const button = new Button(gameData, spec.label, spec.width, { x: spec.x, y: -179 });
             button.click.subscribe(() => onSelect(spec.key));
             return { key: spec.key, button };
         });
@@ -142,10 +150,18 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         };
 
         const buttons: Record<string, Button> = {
-            buy: new Button(gameData, 'Buy', 50, { x: -140, y: 126 }),
-            sell: new Button(gameData, 'Sell', 50, { x: -50, y: 126 }),
-            refill: new Button(gameData, 'Refill Ammo', 80, { x: 50, y: 126 }),
-            done: new Button(gameData, 'Done', 50, { x: 145, y: 126 }),
+            buy: new Button(gameData, OUTFITTER_ACTION_BUTTONS.buy.label, OUTFITTER_ACTION_BUTTONS.buy.width, {
+                x: OUTFITTER_ACTION_BUTTONS.buy.x, y: OUTFITTER_ACTION_BUTTONS.buy.y,
+            }),
+            sell: new Button(gameData, OUTFITTER_ACTION_BUTTONS.sell.label, OUTFITTER_ACTION_BUTTONS.sell.width, {
+                x: OUTFITTER_ACTION_BUTTONS.sell.x, y: OUTFITTER_ACTION_BUTTONS.sell.y,
+            }),
+            refill: new Button(gameData, OUTFITTER_ACTION_BUTTONS.refill.label, OUTFITTER_ACTION_BUTTONS.refill.width, {
+                x: OUTFITTER_ACTION_BUTTONS.refill.x, y: OUTFITTER_ACTION_BUTTONS.refill.y,
+            }),
+            done: new Button(gameData, OUTFITTER_ACTION_BUTTONS.done.label, OUTFITTER_ACTION_BUTTONS.done.width, {
+                x: OUTFITTER_ACTION_BUTTONS.done.x, y: OUTFITTER_ACTION_BUTTONS.done.y,
+            }),
         };
         this.refillButton = buttons.refill;
 
@@ -174,7 +190,7 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
             [this.text.mass, 300, 94],
             [this.text.availableMass, 234, 106],
             [this.text.freeMass, 300, 106],
-            [this.text.feedback, -140, 158],
+            [this.text.feedback, -156, 154],
         ]);
     }
 
@@ -389,11 +405,21 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
         return count;
     }
 
+    private isAmmoOutfit(outfit: OutfitData): boolean {
+        return isCombatAmmoId(outfit.id)
+            || this.playerState?.combatResources?.ammo[outfit.id] !== undefined;
+    }
+
     private getActiveOutfitDiscount(outfit: OutfitData) {
         if (!this.playerState || !this.planetData || !isArenaMode(this.playerState)) {
             return undefined;
         }
-        return computeOutfitHangarDiscount(outfit, this.playerState.planetHangar, this.planetData.id);
+        return computeOutfitHangarDiscount(
+            outfit,
+            this.playerState.planetHangar,
+            this.planetData.id,
+            { isAmmo: this.isAmmoOutfit(outfit) },
+        );
     }
 
     private vellosHardwareRejection(outfit: OutfitData): BuyRejection | undefined {
@@ -729,7 +755,12 @@ export class Outfitter extends ShopMenuBase<OutfitsState, OutfitData> {
 
         const discount = this.getActiveOutfitDiscount(outfitTile.item);
         const hint = isArenaMode(this.playerState)
-            ? getHangarDiscountHintForOutfit(outfitTile.item, this.playerState?.planetHangar, this.planetData?.id)
+            ? getHangarDiscountHintForOutfit(
+                outfitTile.item,
+                this.playerState?.planetHangar,
+                this.planetData?.id,
+                { isAmmo: this.isAmmoOutfit(outfitTile.item) },
+            )
             : undefined;
         const baseDesc = this.formatItemDescription(outfitTile.item);
         this.text.description.text = hint

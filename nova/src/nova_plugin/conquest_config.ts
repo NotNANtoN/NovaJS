@@ -744,8 +744,32 @@ export function clearConquestBotTransfers(
  * Asteroid Scoop expands the tractor field to 380 units.
  */
 export const CONQUEST_BASE_MAGNET_RADIUS = 95;
-export const CONQUEST_UPGRADED_MAGNET_RADIUS = 380;
-export const CONQUEST_MAGNET_ACCEL = 220;
+export const CONQUEST_MAX_MINING_TRACTORS = 4;
+/** Stacked tractor pull radius table indexed by installed `conquest:mining_tractor` count (0..4). */
+export const CONQUEST_MAGNET_RADIUS_BY_STACK = [95, 155, 205, 245, 280] as const;
+/** Stacked tractor acceleration table indexed by installed `conquest:mining_tractor` count (0..4). */
+export const CONQUEST_MAGNET_ACCEL_BY_STACK = [140, 165, 185, 205, 220] as const;
+export const CONQUEST_UPGRADED_MAGNET_RADIUS = CONQUEST_MAGNET_RADIUS_BY_STACK[CONQUEST_MAX_MINING_TRACTORS];
+export const CONQUEST_MAGNET_ACCEL = CONQUEST_MAGNET_ACCEL_BY_STACK[CONQUEST_MAX_MINING_TRACTORS];
+
+/**
+ * Compute Arena magnetic ore attractor radius and pull acceleration from
+ * stacked `conquest:mining_tractor` coils (0..4) or a generic Cargo Scoop.
+ */
+export function computeConquestTractorStats(
+    tractorCount: number,
+    hasGenericScoop = false,
+): { radius: number; accel: number } {
+    const cleanCount = Number.isFinite(tractorCount) ? Math.max(0, Math.floor(tractorCount)) : 0;
+    const effectiveStack = Math.min(
+        CONQUEST_MAX_MINING_TRACTORS,
+        cleanCount > 0 ? cleanCount : (hasGenericScoop ? 1 : 0),
+    );
+    return {
+        radius: CONQUEST_MAGNET_RADIUS_BY_STACK[effectiveStack]!,
+        accel: CONQUEST_MAGNET_ACCEL_BY_STACK[effectiveStack]!,
+    };
+}
 export const CONQUEST_ORE_SCATTER_DELAY_MS = 650;
 export const CONQUEST_MIN_ASTEROID_DENSITY = 15;
 export const CONQUEST_FRONTIER_ASTEROID_DENSITY = 20;

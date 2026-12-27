@@ -62,6 +62,7 @@ export interface MultiplayerSession {
     readonly networkTiming: NetworkTiming;
     readonly lastOwnerMovementTime: Map<string, { source: string; at: number }>;
     readonly lastClockReplyAt: Map<string, number>;
+    readonly chatTimestampsByPeer: Map<string, number[]>;
     readonly interestedEntitiesByPeer: Map<string, Set<string>>;
     readonly deferredOwnerClientIntent: Map<string, Map<string, unknown>>;
     readonly movementSnapshotIntervalMs: number;
@@ -113,6 +114,7 @@ export function createMultiplayerSession(
     const networkTiming = new NetworkTiming();
     const lastOwnerMovementTime = new Map<string, { source: string; at: number }>();
     const lastClockReplyAt = new Map<string, number>();
+    const chatTimestampsByPeer = new Map<string, number[]>();
     const interestedEntitiesByPeer = new Map<string, Set<string>>();
     const deferredOwnerClientIntent = new Map<string, Map<string, unknown>>();
     const movementSnapshotIntervalMs = MOVEMENT_SNAPSHOT_INTERVAL_MS;
@@ -269,6 +271,7 @@ export function createMultiplayerSession(
         networkTiming,
         lastOwnerMovementTime,
         lastClockReplyAt,
+        chatTimestampsByPeer,
         interestedEntitiesByPeer,
         deferredOwnerClientIntent,
         movementSnapshotIntervalMs,

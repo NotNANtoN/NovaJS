@@ -45,6 +45,8 @@ import {
 } from './govt_relations';
 import { isCriminal, recordFor } from './legal_record';
 import { HiredEscortComponent } from './escort_plugin';
+import { ConquestBotComponent, isArenaMode } from './conquest_config';
+import { AlienGuardianComponent } from './alien_guardian_component';
 import {
     addNpcAIPhases,
     FollowAIPhase,
@@ -547,6 +549,12 @@ export const AssistanceRequestSystem = new System({
                 'player-jumped');
             return;
         }
+        if (isArenaMode(playerState)) {
+            setOutcome(
+                player, request.helper, request.sequence, 'failed',
+                'refused');
+            return;
+        }
         const governments = world.resources.get(
             GovernmentRelationResource);
 
@@ -564,6 +572,8 @@ export const AssistanceRequestSystem = new System({
         }
         if (!helper.components.has(NpcAIComponent)
             || helperMultiplayer?.owner !== 'server'
+            || helper.components.has(ConquestBotComponent)
+            || helper.components.has(AlienGuardianComponent)
             || !helper.components.has(MovementStateComponent)
             || !helper.components.has(MovementPhysicsComponent)) {
             setOutcome(

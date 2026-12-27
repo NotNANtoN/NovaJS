@@ -1,7 +1,7 @@
 import { PlanetData } from "novadatainterface/PlanetData";
 import { ShipData } from "novadatainterface/ShipData";
 import { StatusBarData, StatusBarDataArea } from "novadatainterface/StatusBarData";
-import { Entities, GetEntity, RunQuery, UUID } from "nova_ecs/arg_types";
+import { Emit, Entities, GetEntity, RunQuery, UUID } from "nova_ecs/arg_types";
 import { Component } from "nova_ecs/component";
 import { Position } from "nova_ecs/datatypes/position";
 import { Vector } from "nova_ecs/datatypes/vector";
@@ -27,6 +27,7 @@ import {
     PlanetDataComponent,
     landingResultMessage,
 } from "../nova_plugin/planet_plugin";
+import { CAPTURE_SOUND_ID, SoundEvent } from "../nova_plugin/sound_event";
 import { PlayerShipSelector } from "../nova_plugin/player_ship_plugin";
 import { AsteroidComponent, AsteroidDataComponent, OreComponent } from "../nova_plugin/asteroid_plugin";
 import {
@@ -2331,13 +2332,18 @@ const ShowBoardingOutcome = new System({
     name: 'ShowBoardingOutcome',
     args: [StatusBarResource, BoardingOutcomeComponent,
         Optional(ShownBoardingOutcome), TimeResource, GetEntity,
-        PlayerShipSelector] as const,
-    step(statusBar, outcome, shown, time, entity) {
+        Emit, PlayerShipSelector] as const,
+    step(statusBar, outcome, shown, time, entity, emit) {
         if (shown && shown.sequence >= outcome.sequence) {
             return;
         }
         entity.components.set(ShownBoardingOutcome,
             { sequence: outcome.sequence });
+        if (outcome.capturedShip) {
+            emit(SoundEvent, { id: CAPTURE_SOUND_ID });
+        } else if (outcome.selfDestruct) {
+            emit(SoundEvent, { id: 'nova:153' });
+        }
         statusBar.showLandingMessage(
             boardingOutcomeText(
                 outcome.cargo,

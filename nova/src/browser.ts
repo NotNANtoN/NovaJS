@@ -63,6 +63,7 @@ import {
 } from "./nova_plugin/jump_plugin";
 import {
     conquestLinksFor,
+    isArenaMode,
 } from "./nova_plugin/conquest_config";
 import { copyMovementState } from "nova_ecs/plugins/movement_plugin";
 import { variantIndexForCatalog } from "./nova_plugin/system_variants";
@@ -78,7 +79,7 @@ import { makeShip } from "./nova_plugin/make_ship";
 import { makeBrowserSystem } from "./nova_plugin/make_browser_system";
 import { MultiRoomResource, NovaPlugin, SystemComponent } from "./nova_plugin/nova_plugin";
 import { extractMatchingStoredOutfits, loadFleetCargoCapacity } from "./nova_plugin/escort_terms";
-import { OutfitsStateComponent } from "./nova_plugin/outfit_plugin";
+import { OutfitsStateComponent, outfitsStateFromRecord } from "./nova_plugin/outfit_plugin";
 import { PlayerShipSelector } from "./nova_plugin/player_ship_plugin";
 import { CompatibilityProfile } from "./nova_plugin/entity_budget";
 import {
@@ -962,7 +963,16 @@ async function startGame(
         const shipId = ids.Ship.includes(requestedShip)
             ? requestedShip : INITIAL_PLAYER_STATE.shipId;
         const shipData = await raceCancel(gameData.data.Ship.get(shipId), signal);
-        const matchingStoredOutfits = extractMatchingStoredOutfits(selection.ship, shipId);
+        const authoritativeArenaOutfits: Array<[string, number]> | undefined =
+            isArenaMode(playerState) && playerState.installedOutfits !== undefined
+                ? [
+                    ...Object.entries(playerState.installedOutfits),
+                    ...Object.entries(playerState.combatResources?.ammo ?? {})
+                        .filter(([, count]) => count > 0),
+                ]
+                : undefined;
+        const matchingStoredOutfits = authoritativeArenaOutfits
+            ?? extractMatchingStoredOutfits(selection.ship, shipId);
         const initialOutfitEntries: Array<[string, number]> = matchingStoredOutfits
             ?? Object.entries(shipData.outfits);
         const initialCargoCapacity = await raceCancel(
@@ -992,6 +1002,13 @@ async function startGame(
                 console.warn('Stored ship was unusable; using a fresh hull');
             }
             const shipEntity = result.entity;
+            if (authoritativeArenaOutfits !== undefined) {
+                const record: Record<string, number> = {};
+                for (const [id, count] of authoritativeArenaOutfits) {
+                    if (count > 0) record[id] = count;
+                }
+                shipEntity.components.set(OutfitsStateComponent, outfitsStateFromRecord(record));
+            }
             placeShipAtLanding(shipEntity, playerState.lastLandedPosition);
             shipEntity.components.set(PlayerStateComponent, playerState);
             shipEntity.components.set(MultiplayerData, {

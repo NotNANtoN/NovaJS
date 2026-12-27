@@ -21,6 +21,8 @@ import type { BoardingDialog } from '../spaceport/boarding_dialog';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { CombatAuthorityComponent } from './combat_resources';
 import { ConquestBotComponent, isArenaMode } from './conquest_config';
+import { HiredEscortComponent } from './fleet_lineage';
+import { AlienGuardianComponent } from './alien_guardian_component';
 import {
     cloneEscorts,
     computeFleetCargoCapacitySync,
@@ -434,9 +436,18 @@ export const PlayerBoardingSystem = new System({
                 case 'capture':
                 case 'commandeer': {
                     const isDerelict = Boolean(victimDerelict);
+                    const victimEntity = entities.get(request.target);
+                    if (
+                        isArenaMode(player)
+                        || victimEntity?.components.has(ConquestBotComponent)
+                        || victimEntity?.components.has(AlienGuardianComponent)
+                        || victimEntity?.components.has(HiredEscortComponent)
+                    ) {
+                        return { kind: 'resisted', action };
+                    }
                     if (victimPlayer || (!victimShip && !victimShipData)) {
                         if (isDerelict) {
-                            triggerVictimSelfDestruct(entities.get(request.target), request.target, time, emitNow);
+                            triggerVictimSelfDestruct(victimEntity, request.target, time, emitNow);
                             return { kind: 'self-destruct' };
                         }
                         return { kind: 'resisted', action };
@@ -581,8 +592,10 @@ export function isNpcCaptureTarget(
     if (boarderGovtId === undefined || (boarderShipData?.crew ?? 0) <= 0) return false;
     if (!victimEntity.components.has(NpcAIComponent)) return false;
     if (victimEntity.components.has(CommandedEscortComponent)) return false;
+    if (victimEntity.components.has(HiredEscortComponent)) return false;
     if (victimEntity.components.has(MissionShipComponent)) return false;
     if (victimEntity.components.has(ConquestBotComponent)) return false;
+    if (victimEntity.components.has(AlienGuardianComponent)) return false;
     if (victimEntity.components.has(PersComponent)) return false;
     if (victimEntity.components.get(GovtComponent)?.id === boarderGovtId) return false;
     const ai = victimShipData?.inherentAI;

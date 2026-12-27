@@ -13,7 +13,10 @@ import { System } from "nova_ecs/system";
 import { assert, assertNever } from "../common/assert";
 import { CloakStateComponent } from "./cloaking_plugin";
 import { ControlStateEvent } from "./control_state_event";
+import { PlayerDeathComponent } from "./death_plugin";
+import { DestructionStartedComponent } from "./destruction_state";
 import { OwnerComponent } from "./fire_weapon_plugin";
+import { HiredEscortComponent } from "./fleet_lineage";
 import { PlayerShipSelector } from "./player_ship_plugin";
 import { ShipComponent } from "./ship_plugin";
 import { Target, TargetComponent } from "./target_component";
@@ -29,7 +32,14 @@ const TargetIndexProvider = Provide({
 export const CycleTargetEvent = new EcsEvent<Target>('CycleTargetEvent');
 
 const TargetsQuery = new Query([
-    UUID, MovementStateComponent, Optional(OwnerComponent), ShipComponent, Optional(CloakStateComponent),
+    UUID,
+    MovementStateComponent,
+    Optional(OwnerComponent),
+    ShipComponent,
+    Optional(CloakStateComponent),
+    Optional(DestructionStartedComponent),
+    Optional(PlayerDeathComponent),
+    Optional(HiredEscortComponent),
 ] as const);
 
 type TargetAction = 'nearest' | 'next';
@@ -64,8 +74,13 @@ export const ChooseTargetSystem = new System({
                 : controlState.get('nextTarget') === 'start' ? 'next' : undefined;
         if (!action) return;
 
-        const validShips = ships.filter(([otherUuid, , owner, , cloak]) =>
-            otherUuid !== uuid && owner?.owner !== uuid && !(cloak?.cloaked && cloak.alpha < 0.5));
+        const validShips = ships.filter(([otherUuid, , owner, , cloak, destroying, playerDead, escort]) =>
+            otherUuid !== uuid
+            && owner?.owner !== uuid
+            && escort?.ownerUuid !== uuid
+            && !destroying
+            && !playerDead
+            && !(cloak?.cloaked && cloak.alpha < 0.5));
 
         switch (action) {
             case 'nearest': {

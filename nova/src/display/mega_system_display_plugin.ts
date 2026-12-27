@@ -59,6 +59,7 @@ interface MegaSystemDisplayState {
     kuiperDustGraphics?: PIXI.Graphics;
     kuiperMotes?: KuiperMote[];
     cometTailGraphics?: PIXI.Graphics;
+    hadCometTails?: boolean;
     perimeterAlertMode?: 'normal' | 'warning' | 'danger';
 }
 
@@ -466,6 +467,21 @@ const MegaSystemDisplaySystem = new System({
         publishMegaPerimeterWarning(commBar, warningText, warningDanger);
 
         // 3. Streaking icy comet coma & dust tails (oriented opposite velocity vector)
+        let hasActiveComet = false;
+        for (let i = 0; i < comets.length; i++) {
+            if (comets[i]![0].isComet) {
+                hasActiveComet = true;
+                break;
+            }
+        }
+        if (!hasActiveComet) {
+            if (state.hadCometTails && state.cometTailGraphics) {
+                state.cometTailGraphics.clear();
+                state.cometTailGraphics.visible = false;
+                state.hadCometTails = false;
+            }
+            return;
+        }
         if (!state.cometTailGraphics) {
             const tails = new PIXI.Graphics();
             tails.label = 'MegaSystemCometTails';
@@ -476,6 +492,7 @@ const MegaSystemDisplaySystem = new System({
         const tails = state.cometTailGraphics;
         tails.visible = true;
         tails.clear();
+        state.hadCometTails = true;
         for (let i = 0; i < comets.length; i++) {
             const [ast, mov] = comets[i]!;
             if (!ast.isComet) continue;

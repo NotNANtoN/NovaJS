@@ -168,7 +168,12 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
         if (!this.playerState || !this.planetData || !isArenaMode(this.playerState)) {
             return undefined;
         }
-        return computeShipHangarDiscount(ship, this.playerState.planetHangar, this.planetData.id);
+        return computeShipHangarDiscount(
+            ship,
+            this.playerState.planetHangar,
+            this.planetData.id,
+            this.getCurrentTradeInValue(),
+        );
     }
 
     protected override onItemSelected(shipTile: ItemTile<ShipData> | undefined) {
@@ -189,7 +194,12 @@ export class Shipyard extends ShopMenuBase<Entity, ShipData> {
         }
         const discount = this.getActiveShipDiscount(shipTile.item);
         const hint = isArenaMode(this.playerState)
-            ? getHangarDiscountHintForShip(shipTile.item, this.playerState?.planetHangar, this.planetData?.id)
+            ? getHangarDiscountHintForShip(
+                shipTile.item,
+                this.playerState?.planetHangar,
+                this.planetData?.id,
+                this.getCurrentTradeInValue(),
+            )
             : undefined;
         const baseDesc = this.formatItemDescription(shipTile.item);
         this.text.description.text = hint

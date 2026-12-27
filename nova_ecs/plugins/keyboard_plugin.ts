@@ -14,6 +14,28 @@ const prevented = new Set([
     ' ',
 ]);
 
+/**
+ * Keys bound to flight/combat/HUD actions that collide with browser shortcuts
+ * when ControlLeft/ControlRight is held to fire secondary weapons.
+ */
+const ctrlGameplayPrevented = new Set([
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l',
+    'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '-', '=', '`',
+]);
+
+function isEditableKeyboardTarget(target: EventTarget | null | undefined): boolean {
+    if (!target || typeof target !== 'object') {
+        return false;
+    }
+    const el = target as { tagName?: unknown; isContentEditable?: unknown };
+    if (el.isContentEditable === true) {
+        return true;
+    }
+    const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
 export const EcsKeyboardEvent = new EcsEvent<KeyboardEvent>('KeyboardEvent');
 const KeyReportResource = new Resource<(event: KeyboardEvent) => void>('KeyReportResource');
 const KeyboardCleanupResource = new Resource<() => void>(
@@ -138,9 +160,21 @@ export function shouldReportKeyboardEvent(
 }
 
 export function shouldPreventKeyboardDefault(
-    event: Pick<KeyboardEvent, 'key'>,
+    event: Pick<KeyboardEvent, 'key'> & Partial<Pick<KeyboardEvent, 'ctrlKey' | 'metaKey' | 'target'>>,
 ): boolean {
-    return prevented.has(event.key);
+    if (isEditableKeyboardTarget(event.target)) {
+        return false;
+    }
+    if (prevented.has(event.key)) {
+        return true;
+    }
+    if (event.ctrlKey && !event.metaKey) {
+        const lower = typeof event.key === 'string' ? event.key.toLowerCase() : '';
+        if (ctrlGameplayPrevented.has(lower)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 export const KeyboardPlugin: Plugin = {

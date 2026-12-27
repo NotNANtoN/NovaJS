@@ -428,6 +428,10 @@ export const ConquestSalvageDropSystem = new System({
                 if (!isFriendlyFire) {
                     killerPlayer.credits = Math.max(0, (killerPlayer.credits ?? 0) + bounty);
                     killerPlayer.kills = (killerPlayer.kills ?? 0) + 1;
+                    const killerAuthForKill = killerEnt.components.get(CombatAuthorityComponent);
+                    if (killerAuthForKill && !killerAuthForKill.retired) {
+                        killerAuthForKill.state.kills = killerPlayer.kills;
+                    }
 
                     const killerPilotId = resolveStableArenaPilotId(
                         killerEnt.components.get(MultiplayerData)?.owner,

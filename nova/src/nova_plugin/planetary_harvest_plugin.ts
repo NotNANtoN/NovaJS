@@ -257,11 +257,13 @@ export function planetaryHarvestMaxRange(planetRadius: number): number {
 export function harvestIntervalMs(outfits?: OutfitsState, veinMultiplier = 1): number {
     let interval = HARVEST_BASE_INTERVAL_MS;
     if (outfits) {
-        if ((outfits.get('conquest:mining_tractor')?.count ?? 0) > 0) {
-            interval *= 0.75;
+        const tractorCount = Math.min(4, Math.max(0, Math.floor(outfits.get('conquest:mining_tractor')?.count ?? 0)));
+        if (tractorCount > 0) {
+            interval *= Math.pow(0.92, tractorCount);
         }
-        if ((outfits.get('conquest:seismic_drill')?.count ?? 0) > 0) {
-            interval *= 0.70;
+        const drillCount = Math.min(3, Math.max(0, Math.floor(outfits.get('conquest:seismic_drill')?.count ?? 0)));
+        if (drillCount > 0) {
+            interval *= Math.pow(0.84, drillCount);
         }
     }
     const base = Math.max(HARVEST_MIN_INTERVAL_MS, Math.round(interval));
@@ -657,8 +659,11 @@ export const ServerPlanetaryHarvestSystem = new System({
             if (!request.active) {
                 runtime.haltedSequenceByShip.delete(shipUuid);
             }
+            const deadOrDying = Boolean(
+                destructionStarted || playerDeath || (armor && armor.current <= 0),
+            );
             const haltDueToState = Boolean(
-                request.active && (cloak?.cloaked || jump || isDescending || authority?.landed),
+                request.active && (deadOrDying || cloak?.cloaked || jump || isDescending || authority?.landed),
             );
             stopHarvest(haltDueToState);
             return;

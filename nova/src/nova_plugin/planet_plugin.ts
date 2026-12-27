@@ -191,6 +191,7 @@ export type LandingResult =
         outcome: 'rejected',
         reason: LandingRejectionReason,
         planetName?: string,
+        remainingSec?: number,
     };
 export const LandingResultEvent =
     new EcsEvent<LandingResult>('LandingResultEvent');
@@ -358,7 +359,9 @@ export function landingResultMessage(result: LandingResult): string {
         case 'spaceport-unavailable':
             return `${name}'s spaceport is unavailable.`;
         case 'hostile-port':
-            return `${name} Port Control denies landing — security hostile!`;
+            return result.remainingSec !== undefined && result.remainingSec > 0
+                ? `${name} Port Control denies landing — security hostile (${Math.ceil(result.remainingSec)}s)!`
+                : `${name} Port Control denies landing — security hostile!`;
         case 'aborted':
             return 'Landing aborted.';
         case 'damaged':
@@ -542,6 +545,9 @@ const AttemptLandingSystem = new System({
                 outcome: 'rejected',
                 reason: decision.reason,
                 planetName: candidate.name,
+                ...(decision.reason === 'hostile-port' && arenaProtection?.portAggroSec
+                    ? { remainingSec: arenaProtection.portAggroSec }
+                    : {}),
             });
             emit(SoundEvent, { id: 'nova:153' });
         } else {

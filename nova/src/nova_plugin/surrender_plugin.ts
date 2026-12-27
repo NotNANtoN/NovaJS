@@ -8,11 +8,14 @@ import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { MultiplayerData, replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { System } from 'nova_ecs/system';
 import { BoardingInventoryComponent, BoardingSetupSystem } from './boarding_plugin';
+import { ConquestBotComponent, isArenaMode } from './conquest_config';
 import { DisabledComponent } from './death_plugin';
 import { DestructionStartedComponent } from './destruction_state';
 import { ENERGY_TRANSFER_RANGE } from './energy_transfer_plugin';
+import { HiredEscortComponent } from './fleet_lineage';
 import { ArmorComponent } from './health_plugin';
 import { JumpStateComponent } from './jump_plugin';
+import { AlienGuardianComponent } from './alien_guardian_component';
 import { NpcAIComponent } from './npc_components';
 import { PlayerStateComponent } from './player_state';
 import { PlatformResource } from './platform_plugin';
@@ -56,10 +59,17 @@ export const SurrenderSystem = new System({
             reject('player-unavailable');
             return;
         }
+        if (isArenaMode(state)) {
+            reject('refused');
+            return;
+        }
         const target = entities.get(request.target);
         if (!target || request.target === uuid || !target.components.has(NpcAIComponent)
             || target.components.get(MultiplayerData)?.owner !== 'server'
-            || target.components.has(PlayerStateComponent)) {
+            || target.components.has(PlayerStateComponent)
+            || target.components.has(ConquestBotComponent)
+            || target.components.has(AlienGuardianComponent)
+            || target.components.has(HiredEscortComponent)) {
             reject('invalid-target');
             return;
         }

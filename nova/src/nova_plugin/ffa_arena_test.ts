@@ -849,7 +849,8 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
         const mergedStaleOutfits = mergeCombatOutfits(serverStarterOutfits, staleNonAmmoOutfits, mergeCtx);
         expect(mergedStaleOutfits.has('nova:150')).toBeFalse();
 
-        // Once the client acknowledges roundResetRevision, normal outfit writes succeed again
+        // Even after acknowledging roundResetRevision, unowned client outfit injection stays blocked in Arena;
+        // only server-authorized outfits owned in authority.installedOutfits are accepted.
         const ackedClient = createInitialPlayerState();
         ackedClient.gameMode = 'ffa';
         ackedClient.combatResources = {
@@ -859,8 +860,12 @@ describe('Admin Arena Reset Controls (/debug/action)', () => {
             revision: ffaAuthority.balance.revision,
         };
         mergeCombatPlayerState(liveFfaState, ackedClient, mergeCtx);
-        const mergedAckedOutfits = mergeCombatOutfits(serverStarterOutfits, staleNonAmmoOutfits, mergeCtx);
-        expect(mergedAckedOutfits.get('nova:150')?.count).toBe(3);
+        const mergedAckedUnowned = mergeCombatOutfits(serverStarterOutfits, staleNonAmmoOutfits, mergeCtx);
+        expect(mergedAckedUnowned.has('nova:150')).toBeFalse();
+        ffaAuthority.installedOutfits.set('nova:150', 3);
+        const mergedAckedOwned = mergeCombatOutfits(serverStarterOutfits, staleNonAmmoOutfits, mergeCtx);
+        expect(mergedAckedOwned.get('nova:150')?.count).toBe(3);
+        ffaAuthority.installedOutfits.delete('nova:150');
 
         // 2b. Landing in Frontier (ffa:nova:129) right after startNewRound succeeds cleanly (no 409 Not at this spaceport)!
         const openReceipt = await combatLedger(playerStore, gameData).transact('tok-ffa-online', {

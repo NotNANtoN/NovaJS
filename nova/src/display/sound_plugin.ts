@@ -47,9 +47,11 @@ import {
 import {
     MASTER_VOLUME_STEP,
     getMasterVolume,
+    masterVolumeToSliderPercent,
     onMasterVolumeChange,
     setMasterVolume,
 } from './music';
+import { COMM_COLOR_NOTICE, CommStatusBarResource } from './comm_status_bar_plugin';
 import { isSpaceportOpen } from './spaceport_plugin';
 
 export const SOUND_DEDUPE_WINDOW_MS = 45;
@@ -1205,9 +1207,15 @@ export const StellarSoundSystem = new System({
 const VolumeControlSystem = new System({
     name: 'VolumeControlSystem',
     events: [EcsControlEvent],
-    args: [EcsControlEvent, VolumeResource, SoundMixerResource,
-        SingletonComponent] as const,
-    step(events, volume, mixer) {
+    args: [
+        EcsControlEvent,
+        VolumeResource,
+        SoundMixerResource,
+        Optional(CommStatusBarResource),
+        Optional(TimeResource),
+        SingletonComponent,
+    ] as const,
+    step(events, volume, mixer, commBar, time) {
         let delta = 0;
         for (const event of events) {
             if (event.state === false) {
@@ -1226,6 +1234,12 @@ const VolumeControlSystem = new System({
 
         volume.volume = setMasterVolume(volume.volume + delta);
         syncSfxBusMasterVolume(mixer.activeContexts, volume.volume);
+        commBar?.showNotice(
+            `Master Volume: ${masterVolumeToSliderPercent(volume.volume)}%`,
+            time?.time ?? Date.now(),
+            1_500,
+            COMM_COLOR_NOTICE,
+        );
     }
 });
 

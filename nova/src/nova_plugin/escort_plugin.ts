@@ -127,6 +127,15 @@ export type EscortRoster = t.TypeOf<typeof EscortRosterData>;
 export const EscortRosterComponent =
     new Component<EscortRoster>('EscortRosterComponent');
 
+replicationPolicies.register(EscortRosterComponent, {
+    codec: EscortRosterData,
+    authority: 'server',
+});
+replicationPolicies.register(HiredEscortComponent, {
+    codec: HiredEscortData,
+    authority: 'server',
+});
+
 export interface EscortHireTerms extends EscortContract {
     hirePrice: number;
 }
@@ -797,6 +806,7 @@ export const EscortDefenseSystem = new System({
                 && !isSameConquestTeam(attackEnt)
                 && !isDisabledOrDying(attackEnt)
                 && !isArenaProtectedTarget(attackEnt)
+                && !isSafeZoneHoldFireTarget(attackTarget, attackEnt)
             ) {
                 target.target = attackTarget;
                 return;

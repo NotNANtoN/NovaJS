@@ -6,7 +6,9 @@ import { createInitialPlayerState } from '../nova_plugin/player_state';
 import type { EncodedEntity } from 'nova_ecs/plugins/serializer_plugin';
 import {
     getMasterVolume,
+    masterVolumeToSliderPercent,
     setMasterVolume,
+    sliderPercentToMasterVolume,
 } from '../display/music';
 import {
     clearCustomControlOverrides,
@@ -619,11 +621,10 @@ export class RetailMenuDialogs {
         volume.min = '0';
         volume.max = '100';
         volume.step = '1';
-        volume.value = String(Math.round(getMasterVolume() * 100));
+        volume.value = String(masterVolumeToSliderPercent(getMasterVolume()));
         volume.setAttribute('aria-valuetext', `${volume.value} percent`);
         volume.className = 'nova-prefs-range';
-        const updateVolume = () => {
-            const percent = Number(volume.value);
+        const syncVolumeDisplay = (percent: number) => {
             volumeValue.textContent = `${percent}%`;
             volume.setAttribute('aria-valuetext', `${percent} percent`);
             if (typeof volume.style.setProperty === 'function') {
@@ -631,11 +632,15 @@ export class RetailMenuDialogs {
                 volume.style.setProperty('--attr-max', volume.max || '100');
                 volume.style.setProperty('--control-value', String(percent));
             }
-            setMasterVolume(percent / 100);
+        };
+        const updateVolume = () => {
+            const percent = Number(volume.value);
+            syncVolumeDisplay(percent);
+            setMasterVolume(sliderPercentToMasterVolume(percent));
         };
         volumeLabel.appendChild(volumeValue);
         volumeBox.append(volumeLabel, volume);
-        updateVolume();
+        syncVolumeDisplay(Number(volume.value));
         volume.addEventListener('input', updateVolume);
 
         const displayBox = document.createElement('section');

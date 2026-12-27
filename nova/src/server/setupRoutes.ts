@@ -618,6 +618,9 @@ class GameDataServer {
                                         cargoCapacity: baseline.cargoCapacity,
                                         escorts: cloneEscorts(baseline.escorts),
                                         gameDate: baseline.gameDate,
+                                        ...(baseline.installedOutfits !== undefined
+                                            ? { installedOutfits: { ...baseline.installedOutfits } }
+                                            : {}),
                                     }
                                     : (existing?.combatResources
                                         ? {
@@ -682,7 +685,6 @@ class GameDataServer {
                         synced.credits = player.credits;
                         liveAuthority.state = synced;
                         liveAuthority.clearLandingState();
-                        liveAuthority.clearPortHostility();
                         liveAuthority.receipts.clear();
                         syncFlightRecordRevision(liveAuthority, player.revision);
                     }

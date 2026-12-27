@@ -366,6 +366,9 @@ async function createMultiplayerHarness(
     initial.shipId = serverFx.carrierHull.id;
     initial.fuel = serverFx.carrierHull.fuelCapacity;
     initial.currentSystem = 'nova:130';
+    if (gameMode === 'conquest') {
+        initial.installedOutfits = { ...serverFx.carrierHull.outfits, ...playerOutfits };
+    }
     await store.save(token, toPersistentPlayerState(initial));
 
     const ledger = new CombatLedger(store, serverFx.gameData);

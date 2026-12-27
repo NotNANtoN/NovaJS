@@ -36,6 +36,8 @@ import { applyInboundEntityDeltas, reconcilePredictionAndStateHashes } from './i
 
 const INITIAL_STATE_RETRY_MS = 500;
 const MAX_CHAT_ENTRIES_PER_MESSAGE = 10;
+const CHAT_RATE_LIMIT_MAX_PER_WINDOW = 5;
+const CHAT_RATE_LIMIT_WINDOW_MS = 3_000;
 const MAX_CHAT_TEXT_LENGTH = 500;
 const MAX_CHAT_FROM_NAME_LENGTH = 64;
 const MAX_CHAT_ID_LENGTH = 128;
@@ -57,21 +59,44 @@ function stripChatControlChars(raw: string, maxLen: number): string {
     return out.trim().slice(0, maxLen);
 }
 
+function resolvePeerPilotName(
+    entityMap: ReadonlyMap<string, { entity: Entity; data: { owner: string } }>,
+    source: string,
+): string | undefined {
+    for (const { entity, data } of entityMap.values()) {
+        if (data.owner !== source) continue;
+        const playerStateComp = findEntityComponentByName(entity, 'PlayerState');
+        if (!playerStateComp) continue;
+        const value = entity.components.get(playerStateComp) as { pilotName?: unknown } | undefined;
+        if (typeof value?.pilotName === 'string') {
+            const cleaned = stripChatControlChars(value.pilotName, MAX_CHAT_FROM_NAME_LENGTH);
+            if (cleaned) return cleaned;
+        }
+    }
+    return undefined;
+}
+
 function sanitizeInboundChatEntry(
     entry: ChatMessageEntry,
     source: string,
     peerIsAdmin: boolean,
     nowMs: number,
+    authoritativeFromName?: string,
+    stampServerTime = false,
 ): ChatMessageEntry | undefined {
     const text = stripChatControlChars(entry.text, MAX_CHAT_TEXT_LENGTH);
     if (!text) {
         return undefined;
     }
     const from = peerIsAdmin ? entry.from.slice(0, MAX_CHAT_ID_LENGTH) : source;
-    const fromName = stripChatControlChars(entry.fromName, MAX_CHAT_FROM_NAME_LENGTH) || 'Captain';
+    const fromName = (!peerIsAdmin && authoritativeFromName)
+        ? authoritativeFromName
+        : (stripChatControlChars(entry.fromName, MAX_CHAT_FROM_NAME_LENGTH) || 'Captain');
     const id = entry.id.slice(0, MAX_CHAT_ID_LENGTH);
     const to = entry.to.slice(0, MAX_CHAT_TO_LENGTH);
-    const time = Number.isFinite(entry.time) ? entry.time : nowMs;
+    const time = stampServerTime
+        ? nowMs
+        : (Number.isFinite(entry.time) ? entry.time : nowMs);
     const sanitized: ChatMessageEntry = {
         id,
         from,
@@ -109,6 +134,7 @@ export function createInboundMultiplayerSystem(session: MultiplayerSession) {
         networkTiming,
         lastOwnerMovementTime,
         lastClockReplyAt,
+        chatTimestampsByPeer,
         interestedEntitiesByPeer,
         deferredOwnerClientIntent,
         relayedDeltas,
@@ -465,15 +491,46 @@ export function createInboundMultiplayerSystem(session: MultiplayerSession) {
                         const limit = peerIsAdmin
                             ? message.chat.length
                             : Math.min(message.chat.length, MAX_CHAT_ENTRIES_PER_MESSAGE);
+                        const enforceServerChatPolicy = isAdmin && !peerIsAdmin;
+                        const authoritativeFromName = enforceServerChatPolicy
+                            ? resolvePeerPilotName(entityMap, source)
+                            : undefined;
+                        let peerHistory: number[] | undefined;
+                        if (enforceServerChatPolicy) {
+                            peerHistory = chatTimestampsByPeer.get(source) ?? [];
+                            const cutoff = localTime - CHAT_RATE_LIMIT_WINDOW_MS;
+                            while (peerHistory.length > 0 && peerHistory[0] <= cutoff) {
+                                peerHistory.shift();
+                            }
+                            if (chatTimestampsByPeer.size > 128) {
+                                for (const [peerId, hist] of chatTimestampsByPeer) {
+                                    if (peerId !== source && !communicator.peers.current.value.has(peerId)) {
+                                        chatTimestampsByPeer.delete(peerId);
+                                    } else if (hist.length === 0 || hist[hist.length - 1] <= cutoff) {
+                                        chatTimestampsByPeer.delete(peerId);
+                                    }
+                                }
+                            }
+                            chatTimestampsByPeer.set(source, peerHistory);
+                        }
                         for (let i = 0; i < limit; i++) {
+                            if (peerHistory && peerHistory.length >= CHAT_RATE_LIMIT_MAX_PER_WINDOW) {
+                                warn(`Rate-limited chat spam from peer '${source}'`);
+                                break;
+                            }
                             const sanitized = sanitizeInboundChatEntry(
                                 message.chat[i],
                                 source,
                                 peerIsAdmin,
                                 localTime,
+                                authoritativeFromName,
+                                enforceServerChatPolicy,
                             );
                             if (!sanitized) {
                                 continue;
+                            }
+                            if (peerHistory) {
+                                peerHistory.push(localTime);
                             }
                             if (isAdmin) {
                                 relayedChat.push(sanitized);

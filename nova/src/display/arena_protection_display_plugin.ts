@@ -662,6 +662,23 @@ class FxSpritePool {
     }
 }
 
+interface CachedInhabitedPortEntry {
+    id: string;
+    name: string;
+    x: number;
+    y: number;
+    govt?: number;
+    style: PortSentryStyleSpec;
+}
+
+interface CachedProtectedShipEntry {
+    uuid: string;
+    x: number;
+    y: number;
+    isLocal: boolean;
+    prot: ArenaProtectionStatus;
+}
+
 interface PortDefenseDisplayState {
     perimeterGraphics?: PIXI.Graphics;
     sentrySpriteContainer?: PIXI.Container;
@@ -674,6 +691,10 @@ interface PortDefenseDisplayState {
     seenUuids: Set<string>;
     beams: ActivePortBeam[];
     lastLocalSafeOrbit?: boolean;
+    hadVisiblePorts: boolean;
+    scratchInhabitedPorts: CachedInhabitedPortEntry[];
+    scratchShipEntries: CachedProtectedShipEntry[];
+    scratchShipPosByUuid: Map<string, { x: number; y: number }>;
 }
 
 const PortDefenseDisplayResource =
@@ -1525,14 +1546,8 @@ const PortDefenseBeamDisplaySystem = new System({
         }
 
         // Collect inhabited landable planets for sentry rendering & beam origin resolution
-        const inhabitedPorts: Array<{
-            id: string;
-            name: string;
-            x: number;
-            y: number;
-            govt?: number;
-            style: PortSentryStyleSpec;
-        }> = [];
+        const inhabitedPorts = state.scratchInhabitedPorts;
+        inhabitedPorts.length = 0;
         if (inArena) {
             const visiblePlanets = targetableStellars(planets, row => row[1].id, playerRow?.[2]);
             for (let i = 0; i < visiblePlanets.length; i++) {
@@ -1554,14 +1569,10 @@ const PortDefenseBeamDisplaySystem = new System({
         }
 
         // Snapshot visible ships with ArenaProtectionComponent once for sentry tracking + beam spawns
-        const shipEntries: Array<{
-            uuid: string;
-            x: number;
-            y: number;
-            isLocal: boolean;
-            prot: ArenaProtectionStatus;
-        }> = [];
-        const shipPosByUuid = new Map<string, { x: number; y: number }>();
+        const shipEntries = state.scratchShipEntries;
+        shipEntries.length = 0;
+        const shipPosByUuid = state.scratchShipPosByUuid;
+        shipPosByUuid.clear();
         const seen = state.seenUuids;
         seen.clear();
         for (let i = 0; i < ships.length; i++) {
@@ -1656,7 +1667,16 @@ const PortDefenseBeamDisplaySystem = new System({
 
         // 3. Draw orbiting sentry platforms & perimeter sweeps/cones for nearby inhabited Arena ports
         state.activeSpriteKeys.clear();
-        if (inhabitedPorts.length > 0) {
+        const cullSq = PORT_SENTRY_CULL_RADIUS ** 2;
+        let hasUnculledPort = false;
+        for (let p = 0; p < inhabitedPorts.length; p++) {
+            const port = inhabitedPorts[p]!;
+            if (!localPos || wrappedDistSq(port.x, port.y, localPos.x, localPos.y) <= cullSq) {
+                hasUnculledPort = true;
+                break;
+            }
+        }
+        if (hasUnculledPort) {
             if (!state.perimeterGraphics) {
                 const pg = new PIXI.Graphics();
                 pg.label = 'PortSentryPerimeters';
@@ -1686,9 +1706,9 @@ const PortDefenseBeamDisplaySystem = new System({
             pg.visible = true;
             sc.visible = true;
             sg.visible = true;
+            state.hadVisiblePorts = true;
 
             const pulse = 0.5 + 0.5 * Math.sin(now * 0.01);
-            const cullSq = PORT_SENTRY_CULL_RADIUS ** 2;
 
             for (let p = 0; p < inhabitedPorts.length; p++) {
                 const port = inhabitedPorts[p]!;
@@ -1902,7 +1922,15 @@ const PortDefenseBeamDisplaySystem = new System({
                     }
                 }
             }
-        } else {
+        } else if (state.hadVisiblePorts) {
+            state.hadVisiblePorts = false;
+            for (const [key, sprite] of state.sentrySprites) {
+                if (sprite.destroyed) {
+                    state.sentrySprites.delete(key);
+                } else {
+                    sprite.visible = false;
+                }
+            }
             if (state.perimeterGraphics?.visible) {
                 state.perimeterGraphics.clear();
                 state.perimeterGraphics.visible = false;
@@ -1996,6 +2024,10 @@ export const ArenaProtectionDisplayPlugin: Plugin = {
             lastSeqByUuid: new Map<string, number>(),
             seenUuids: new Set<string>(),
             beams: [],
+            hadVisiblePorts: false,
+            scratchInhabitedPorts: [],
+            scratchShipEntries: [],
+            scratchShipPosByUuid: new Map<string, { x: number; y: number }>(),
         });
         world.addSystem(PortDefenseBeamDisplaySystem);
         if (

@@ -1440,7 +1440,8 @@ export class Spaceport extends Menu<Entity> {
                             secondaryAction: {
                                 label: 'Sell All Collected',
                                 onAction: async () => {
-                                    if (sellAllCompleted) return;
+                                    if (sellAllCompleted || this.combatBusy) return;
+                                    this.combatBusy = true;
                                     sellAllCompleted = true;
                                     let totalEarned = 0;
                                     let totalTons = 0;
@@ -1449,38 +1450,42 @@ export class Spaceport extends Menu<Entity> {
                                     const stationMult = isSpaceStationStellar(this.data)
                                         ? (1 + stationBonusPct / 100)
                                         : 1;
-                                    for (const item of storedItems) {
-                                        try {
-                                            if (landedState.combatResources) {
-                                                const receipt = await combatSellHangarItem(
-                                                    landedState,
-                                                    planetIdForSale,
-                                                    item.commodity,
-                                                    item.tons,
-                                                );
-                                                totalEarned += receipt.soldHangarCredits ?? 0;
-                                                totalTons += item.tons;
-                                                soldItemCount++;
-                                            } else if (landedState.planetHangar) {
-                                                const removed = removePlanetHangarTons(
-                                                    landedState.planetHangar,
-                                                    planetIdForSale,
-                                                    item.commodity,
-                                                    item.tons,
-                                                );
-                                                if (removed > 0) {
-                                                    const unit = conquestCargoUnitPrice(item.commodity);
-                                                    const credits = Math.round(removed * unit * stationMult);
-                                                    landedState.credits += credits;
-                                                    totalEarned += credits;
-                                                    totalTons += removed;
+                                    try {
+                                        for (const item of storedItems) {
+                                            try {
+                                                if (landedState.combatResources) {
+                                                    const receipt = await combatSellHangarItem(
+                                                        landedState,
+                                                        planetIdForSale,
+                                                        item.commodity,
+                                                        item.tons,
+                                                    );
+                                                    totalEarned += receipt.soldHangarCredits ?? 0;
+                                                    totalTons += item.tons;
                                                     soldItemCount++;
+                                                } else if (landedState.planetHangar) {
+                                                    const removed = removePlanetHangarTons(
+                                                        landedState.planetHangar,
+                                                        planetIdForSale,
+                                                        item.commodity,
+                                                        item.tons,
+                                                    );
+                                                    if (removed > 0) {
+                                                        const unit = conquestCargoUnitPrice(item.commodity);
+                                                        const credits = Math.round(removed * unit * stationMult);
+                                                        landedState.credits += credits;
+                                                        totalEarned += credits;
+                                                        totalTons += removed;
+                                                        soldItemCount++;
+                                                    }
                                                 }
+                                            } catch (error) {
+                                                reportDialogFailure('sell all collected hangar items', error);
+                                                break;
                                             }
-                                        } catch (error) {
-                                            reportDialogFailure('sell all collected hangar items', error);
-                                            break;
                                         }
+                                    } finally {
+                                        this.combatBusy = false;
                                     }
                                     if (this.container.destroyed || this.rechargeNotice.destroyed || !this.container.visible) {
                                         return;

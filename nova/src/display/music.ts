@@ -1,7 +1,33 @@
 const MASTER_VOLUME_KEY = 'nova.masterVolume';
 export const DEFAULT_MASTER_VOLUME = 0.045;
 export const MASTER_VOLUME_STEP = 0.005;
+/**
+ * Maximum linear gain mapped to 100% on the perceptual UI slider.
+ * With a quadratic taper `gain = MAX_SLIDER_MASTER_VOLUME * (p/100)^2`,
+ * DEFAULT_MASTER_VOLUME (0.045) sits at exactly 30% on the slider instead of 5%,
+ * preventing an abrupt +21 dB loudness jump when dragging to 50%.
+ */
+export const MAX_SLIDER_MASTER_VOLUME = 0.5;
 export const TITLE_MUSIC_URL = '/music/Nova%20Music.mp3';
+
+export function sliderPercentToMasterVolume(percent: number): number {
+    if (!Number.isFinite(percent)) {
+        return DEFAULT_MASTER_VOLUME;
+    }
+    const norm = Math.min(1, Math.max(0, percent / 100));
+    return clampVolume(MAX_SLIDER_MASTER_VOLUME * norm * norm);
+}
+
+export function masterVolumeToSliderPercent(volume: number): number {
+    if (!Number.isFinite(volume)) {
+        return 30;
+    }
+    const clamped = clampVolume(volume);
+    if (clamped >= MAX_SLIDER_MASTER_VOLUME) {
+        return 100;
+    }
+    return Math.round(Math.sqrt(clamped / MAX_SLIDER_MASTER_VOLUME) * 100);
+}
 
 let masterVolume = readStoredVolume();
 const masterVolumeListeners = new Set<(volume: number) => void>();

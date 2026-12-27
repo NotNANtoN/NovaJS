@@ -174,6 +174,19 @@ export class PlayerDataFileQuarantinedError extends Error {
  * in-memory map is keyed by the client-provided persistent token; transport
  * peer IDs are tracked separately and are never written as player identity.
  */
+function cloneInstalledOutfitsRecord(
+    record: Readonly<Record<string, number>> | undefined,
+): Record<string, number> {
+    const out: Record<string, number> = {};
+    if (!record) return out;
+    for (const [id, raw] of Object.entries(record)) {
+        if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) {
+            out[id] = raw;
+        }
+    }
+    return out;
+}
+
 export class PlayerStore implements PlayerStorePort {
     readonly filePath: string;
     readonly ready: Promise<void>;
@@ -384,6 +397,11 @@ export class PlayerStore implements PlayerStorePort {
                 } else {
                     delete persistedState.escorts;
                 }
+                if (previous.installedOutfits !== undefined) {
+                    persistedState.installedOutfits = cloneInstalledOutfitsRecord(previous.installedOutfits);
+                } else {
+                    delete persistedState.installedOutfits;
+                }
             }
             if (previous.planetHangar !== undefined) {
                 persistedState.planetHangar = clonePlanetHangar(previous.planetHangar);
@@ -482,6 +500,7 @@ export class PlayerStore implements PlayerStorePort {
         escorts?: PersistentPlayerState['escorts'],
         cargoCapacity?: number,
         gameDate?: number,
+        installedOutfits?: Record<string, number>,
     ): number {
         this.assertWritable(token);
         if (!CombatResourcesCodec.is(balance)) throw new Error('Invalid combat balances');
@@ -524,6 +543,9 @@ export class PlayerStore implements PlayerStorePort {
         }
         if (gameDate !== undefined && Number.isSafeInteger(gameDate)) {
             player.gameDate = gameDate;
+        }
+        if (installedOutfits !== undefined) {
+            player.installedOutfits = cloneInstalledOutfitsRecord(installedOutfits);
         }
         if (planetHangar !== undefined) {
             const cleanHangar = clonePlanetHangar(planetHangar);
@@ -663,6 +685,11 @@ export class PlayerStore implements PlayerStorePort {
             if (isArenaMode(player) || isArenaMode(restored)) {
                 restored.holds = player.holds.map(hold => ({ ...hold }));
                 restored.gameDate = player.gameDate;
+                if (player.installedOutfits !== undefined) {
+                    restored.installedOutfits = cloneInstalledOutfitsRecord(player.installedOutfits);
+                } else {
+                    delete restored.installedOutfits;
+                }
             } else {
                 restored.holds = trimExcessNonMissionCargo(
                     restored.holds,

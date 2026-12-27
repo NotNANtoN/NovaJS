@@ -140,7 +140,8 @@ const ArenaProtectionTickSystem = new System({
 
         // Cache inhabited ports (including faction govt) strictly in Arena worlds
         // so Story Co-op escorts and Carrier bay fighters never hold fire near ports.
-        const ports: InhabitedPortRef[] = [];
+        const ports = state.inhabitedPorts;
+        ports.length = 0;
         if (hasAnyArenaShip) {
             for (let i = 0; i < planets.length; i++) {
                 const [planet, mov, data] = planets[i]!;
@@ -156,7 +157,6 @@ const ArenaProtectionTickSystem = new System({
                 });
             }
         }
-        state.inhabitedPorts = ports;
 
         // Prune expired pairwise outside-combat tags, warnings, and weapon jams
         for (const [k, at] of state.outsideCombatPairAt) {

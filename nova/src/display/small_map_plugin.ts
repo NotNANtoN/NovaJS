@@ -9,6 +9,7 @@ import { System } from "nova_ecs/system";
 import { SingletonComponent } from "nova_ecs/world";
 import * as PIXI from "pixi.js";
 import { EcsControlEvent } from "../nova_plugin/controls_plugin";
+import { CloakStateComponent } from "../nova_plugin/cloaking_plugin";
 import {
     ArenaProtectionComponent,
     isPlanetHostileToStatus,
@@ -565,6 +566,7 @@ const ShipsQuery = new Query([
     Optional(PlayerStateComponent),
     Optional(HiredEscortComponent),
     Optional(MissionShipComponent),
+    Optional(CloakStateComponent),
 ] as const);
 
 const PlanetsQuery = new Query([
@@ -655,8 +657,9 @@ export const DrawSmallMapSystem: System = new System({
             || Boolean(localState && isFfaMegaMode(localState));
 
         const shipEntries: Array<{ uuid: string; pos: { x: number; y: number }; isPlayer: boolean; isEscort: boolean; isHostile: boolean; isMission?: boolean }> = [];
-        for (const [uuid, movement, , target, playerState, escort, missionShip] of ships) {
+        for (const [uuid, movement, , target, playerState, escort, missionShip, cloak] of ships) {
             if (uuid === playerUuid) continue;
+            if (cloak?.cloaked && cloak.alpha < 0.5) continue;
             const isPlayer = Boolean(playerState);
             const isEscort = Boolean(escort && escort.ownerUuid === playerUuid);
             const isMission = Boolean(missionShip);

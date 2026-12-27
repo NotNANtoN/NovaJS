@@ -375,13 +375,11 @@ export function isPlanetHarvestable(
 const DWARF_PLANET_SPECIALTY_BY_ID: Readonly<Record<string, string>> = {
     'conquest:sol_mercury': 'platinum-group metals',
     'conquest:sol_venus': 'fuel isotopes',
-    'conquest:sol_mars': 'industrial alloys',
     'conquest:sol_jupiter': 'metallic hydrogen',
     'nova:159': 'metallic hydrogen',
     'conquest:sol_saturn': 'helium-3 isotope',
     'conquest:sol_uranus': 'helium-3 isotope',
     'conquest:sol_neptune': 'metallic hydrogen',
-    'conquest:dwarf_ceres': 'platinum-group metals',
     'conquest:dwarf_pluto': 'helium-3 isotope',
     'conquest:dwarf_haumea': 'superconducting lattice',
     'conquest:dwarf_makemake': 'metallic hydrogen',
@@ -393,12 +391,10 @@ const DWARF_PLANET_SPECIALTY_BY_ID: Readonly<Record<string, string>> = {
     'conquest:moon_io': 'industrial alloys',
     'conquest:moon_ganymede': 'water ice',
     'conquest:moon_callisto': 'water ice',
-    'conquest:moon_titan': 'fuel isotopes',
     'conquest:moon_enceladus': 'water ice',
     'conquest:moon_rhea': 'water ice',
     'conquest:moon_titania': 'water ice',
     'conquest:moon_miranda': 'silicates',
-    'conquest:moon_triton': 'helium-3 isotope',
     'conquest:moon_charon': 'platinum-group metals',
 };
 
@@ -661,13 +657,25 @@ function getStockTonsForMaterial(
     return total;
 }
 
+/**
+ * Minimum real credit savings required before auto-consuming rare Hangar stock,
+ * preventing cheap outfits/utilities or zero-cost trade-ins from burning rares.
+ */
+const MIN_HANGAR_DISCOUNT_SAVINGS_CR = 5_000;
+
 export function computeShipHangarDiscount(
     ship: { readonly id: string; readonly name?: string; readonly cost: number },
     hangar: Record<string, Record<string, number>> | undefined,
     planetId: string | undefined,
+    tradeInValue = 0,
 ): HangarFabricationDiscount | undefined {
     const baseCost = Math.max(0, Math.floor(ship.cost));
     if (baseCost <= 0 || !hangar || !planetId) {
+        return undefined;
+    }
+    const cleanTradeIn = Math.max(0, Math.floor(tradeInValue));
+    const baseNetCost = Math.max(0, baseCost - cleanTradeIn);
+    if (baseNetCost < MIN_HANGAR_DISCOUNT_SAVINGS_CR) {
         return undefined;
     }
     const stock = getPlanetHangarStock(hangar, planetId);
@@ -680,14 +688,18 @@ export function computeShipHangarDiscount(
     for (const profile of candidates) {
         if (getStockTonsForMaterial(stock, profile.name) >= profile.requiredTons) {
             const discountedPrice = Math.max(0, Math.round(baseCost * (1 - profile.discountPercent / 100)));
-            const savedCredits = Math.max(0, baseCost - discountedPrice);
+            const discountedNetCost = Math.max(0, discountedPrice - cleanTradeIn);
+            const actualSaved = Math.max(0, baseNetCost - discountedNetCost);
+            if (actualSaved < MIN_HANGAR_DISCOUNT_SAVINGS_CR) {
+                continue;
+            }
             return {
                 material: profile.name,
                 tonsRequired: profile.requiredTons,
                 discountPercent: profile.discountPercent,
                 originalPrice: baseCost,
                 discountedPrice,
-                savedCredits,
+                savedCredits: actualSaved,
                 label: `-${profile.discountPercent}% (${profile.requiredTons}t ${profile.name})`,
             };
         }
@@ -715,9 +727,13 @@ export function computeOutfitHangarDiscount(
     },
     hangar: Record<string, Record<string, number>> | undefined,
     planetId: string | undefined,
+    options?: { readonly isAmmo?: boolean },
 ): HangarFabricationDiscount | undefined {
+    if (options?.isAmmo) {
+        return undefined;
+    }
     const basePrice = Math.max(0, Math.floor(outfit.price));
-    if (basePrice <= 0 || !hangar || !planetId) {
+    if (basePrice < MIN_HANGAR_DISCOUNT_SAVINGS_CR * 4 || !hangar || !planetId) {
         return undefined;
     }
     const stock = getPlanetHangarStock(hangar, planetId);
@@ -749,7 +765,7 @@ export function computeOutfitHangarDiscount(
         const pgm = RARE_PROFILE_BY_LOWER.get('platinum-group metals');
         if (pgm) candidates.push(pgm);
     }
-    if (isPropulsionOrReactor || (!isWeapon && !isDefense && !isLicense)) {
+    if (isPropulsionOrReactor) {
         const he3 = RARE_PROFILE_BY_LOWER.get('helium-3 isotope');
         if (he3) candidates.push(he3);
     }
@@ -762,6 +778,9 @@ export function computeOutfitHangarDiscount(
         if (getStockTonsForMaterial(stock, profile.name) >= profile.requiredTons) {
             const discountedPrice = Math.max(0, Math.round(basePrice * (1 - profile.discountPercent / 100)));
             const savedCredits = Math.max(0, basePrice - discountedPrice);
+            if (savedCredits < MIN_HANGAR_DISCOUNT_SAVINGS_CR) {
+                continue;
+            }
             return {
                 material: profile.name,
                 tonsRequired: profile.requiredTons,
@@ -812,16 +831,23 @@ export function getHangarDiscountHintForShip(
     ship: { readonly id: string; readonly name?: string; readonly cost: number },
     hangar: Record<string, Record<string, number>> | undefined,
     planetId: string | undefined,
+    tradeInValue = 0,
 ): HangarDiscountHint | undefined {
     const baseCost = Math.max(0, Math.floor(ship.cost));
-    if (baseCost <= 0) return undefined;
+    const cleanTradeIn = Math.max(0, Math.floor(tradeInValue));
+    const baseNetCost = Math.max(0, baseCost - cleanTradeIn);
+    if (baseCost <= 0 || baseNetCost < MIN_HANGAR_DISCOUNT_SAVINGS_CR) return undefined;
     const candidates = resolveShipDiscountCandidates(ship);
     if (candidates.length === 0) return undefined;
     const stock = getPlanetHangarStock(hangar, planetId);
     for (const profile of candidates) {
         const have = getStockTonsForMaterial(stock, profile.name);
         if (have >= profile.requiredTons) {
-            const savedCredits = Math.max(0, baseCost - Math.round(baseCost * (1 - profile.discountPercent / 100)));
+            const discountedPrice = Math.max(0, Math.round(baseCost * (1 - profile.discountPercent / 100)));
+            const savedCredits = Math.max(0, baseNetCost - Math.max(0, discountedPrice - cleanTradeIn));
+            if (savedCredits < MIN_HANGAR_DISCOUNT_SAVINGS_CR) {
+                continue;
+            }
             const capNote = have > profile.requiredTons ? `, max ${profile.requiredTons}t used` : '';
             return {
                 active: true,
@@ -838,7 +864,9 @@ export function getHangarDiscountHintForShip(
     }
     const best = candidates[0]!;
     const have = getStockTonsForMaterial(stock, best.name);
-    const savedCredits = Math.max(0, baseCost - Math.round(baseCost * (1 - best.discountPercent / 100)));
+    const discountedPrice = Math.max(0, Math.round(baseCost * (1 - best.discountPercent / 100)));
+    const savedCredits = Math.max(0, baseNetCost - Math.max(0, discountedPrice - cleanTradeIn));
+    if (savedCredits < MIN_HANGAR_DISCOUNT_SAVINGS_CR) return undefined;
     return {
         active: false,
         material: best.name,
@@ -856,9 +884,11 @@ export function getHangarDiscountHintForOutfit(
     outfit: Parameters<typeof computeOutfitHangarDiscount>[0],
     hangar: Record<string, Record<string, number>> | undefined,
     planetId: string | undefined,
+    options?: { readonly isAmmo?: boolean },
 ): HangarDiscountHint | undefined {
+    if (options?.isAmmo) return undefined;
     const basePrice = Math.max(0, Math.floor(outfit.price));
-    if (basePrice <= 0) return undefined;
+    if (basePrice < MIN_HANGAR_DISCOUNT_SAVINGS_CR * 4) return undefined;
     const lowerName = (outfit.name ?? '').toLowerCase();
     const isLicense = outfit.id.startsWith('conquest:vellos_') || lowerName.includes('license');
     const isWeapon = Boolean(outfit.weapons && Object.keys(outfit.weapons).length > 0);
@@ -883,7 +913,7 @@ export function getHangarDiscountHintForOutfit(
         const pgm = RARE_PROFILE_BY_LOWER.get('platinum-group metals');
         if (pgm) candidates.push(pgm);
     }
-    if (isPropulsionOrReactor || (!isWeapon && !isDefense && !isLicense)) {
+    if (isPropulsionOrReactor) {
         const he3 = RARE_PROFILE_BY_LOWER.get('helium-3 isotope');
         if (he3) candidates.push(he3);
     }
@@ -897,6 +927,9 @@ export function getHangarDiscountHintForOutfit(
         const have = getStockTonsForMaterial(stock, profile.name);
         if (have >= profile.requiredTons) {
             const savedCredits = Math.max(0, basePrice - Math.round(basePrice * (1 - profile.discountPercent / 100)));
+            if (savedCredits < MIN_HANGAR_DISCOUNT_SAVINGS_CR) {
+                continue;
+            }
             const capNote = have > profile.requiredTons ? `, max ${profile.requiredTons}t used` : '';
             return {
                 active: true,

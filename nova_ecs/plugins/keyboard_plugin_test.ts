@@ -277,6 +277,22 @@ describe('KeyboardPlugin', () => {
         await destWorld.removePlugin(KeyboardPlugin);
     });
 
+    it('prevents destructive Ctrl+key browser shortcuts during flight while leaving editable inputs and Meta shortcuts alone', () => {
+        for (const key of ['w', 'r', 'l', 'h', 'j', 's', 'f', 'd', 'W', 'R']) {
+            expect(shouldPreventKeyboardDefault({ key, ctrlKey: true, metaKey: false })).toBeTrue();
+        }
+        // Meta/Cmd shortcuts remain intact on macOS
+        expect(shouldPreventKeyboardDefault({ key: 'r', ctrlKey: true, metaKey: true })).toBeFalse();
+        expect(shouldPreventKeyboardDefault({ key: 'w', ctrlKey: false, metaKey: true })).toBeFalse();
+        // Editable inputs are never hijacked
+        const inputTarget = { tagName: 'INPUT' } as unknown as EventTarget;
+        const textareaTarget = { tagName: 'TEXTAREA' } as unknown as EventTarget;
+        const editableTarget = { tagName: 'DIV', isContentEditable: true } as unknown as EventTarget;
+        expect(shouldPreventKeyboardDefault({ key: 'w', ctrlKey: true, target: inputTarget })).toBeFalse();
+        expect(shouldPreventKeyboardDefault({ key: 'ArrowLeft', target: textareaTarget })).toBeFalse();
+        expect(shouldPreventKeyboardDefault({ key: ' ', target: editableTarget })).toBeFalse();
+    });
+
     it('removes all listeners when the plugin is removed', async () => {
         await world.removePlugin(KeyboardPlugin);
         documentTarget.dispatch('keydown', keyboardEvent('ArrowUp', 'keydown'));

@@ -28,6 +28,7 @@ import {
 import { DestructionStartedComponent } from './destruction_state';
 import { ArmorComponent } from './health_plugin';
 import { cancelJumpFlight } from './jump_plugin';
+import { AlienGuardianComponent } from './alien_guardian_component';
 import { GameDataResource } from './game_data_resource';
 import { OutfitsStateComponent } from './outfit_plugin';
 import { Platform, PlatformResource } from './platform_plugin';
@@ -235,7 +236,8 @@ export const DisableOnDamageSystem = new System({
         multiplayer, platform, disabled, lifecycle, destructionStarted,
         emitNow, uuid) {
         if (platform !== 'node' || disabled || lifecycle
-            || destructionStarted || damage.armor <= 0 || armor.max <= 0
+            || destructionStarted || entity.components.has(AlienGuardianComponent)
+            || damage.armor <= 0 || armor.max <= 0
             || armor.current <= 0) {
             return;
         }

@@ -1,5 +1,5 @@
 import { Emit, GetEntity } from 'nova_ecs/arg_types';
-import { Component } from 'nova_ecs/component';
+import { Entity } from 'nova_ecs/entity';
 import { StepEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
@@ -11,10 +11,12 @@ import { System } from 'nova_ecs/system';
 import {
     CLOAK_TRANSITION_MS,
     CLOAKED_ALPHA,
+    CloakDeviceComponent,
     CloakState,
     CloakStateCodec,
     CloakStateComponent,
 } from './cloak_state';
+import { CombatAuthorityComponent } from './combat_resources';
 import { ControlStateEvent } from './control_state_event';
 import { GameDataResource } from './game_data_resource';
 import { OutfitsStateComponent } from './outfit_plugin';
@@ -28,12 +30,17 @@ import { WeaponsStateComponent } from './weapons_state';
 export {
     CLOAK_TRANSITION_MS,
     CLOAKED_ALPHA,
+    CloakDeviceComponent,
     CloakStateCodec,
     CloakStateComponent,
 };
 export type { CloakState };
 
-export const CloakDeviceComponent = new Component<{ canCloak: boolean }>('CloakDeviceComponent');
+const CLOAK_FUEL_SYNC_INTERVAL_MS = 500;
+const CLOAK_FUEL_SYNC_MIN_DELTA = 1;
+const cloakFuelSyncByEntity = new WeakMap<Entity, { lastSyncFuel: number; lastSyncAt: number }>();
+const lastLocalDecloakSoundAt = new WeakMap<Entity, number>();
+const lastObservedCloakState = new WeakMap<Entity, boolean>();
 
 export function computeCloakAlpha(
     cloaked: boolean,
@@ -136,6 +143,9 @@ export const PlayerCloakControlSystem = new System({
         entity.components.set(CloakStateComponent, newState);
 
         // Retail snd 381: Cloak On, snd 380: Cloak Off
+        if (!willCloak) {
+            lastLocalDecloakSoundAt.set(entity, time.time);
+        }
         emit(SoundEvent, { id: willCloak ? 'nova:381' : 'nova:380' });
     },
 });
@@ -168,6 +178,7 @@ export const DecloakOnFireSystem = new System({
             cloakState.cloaked = false;
             cloakState.transitionStartedAt = time.time;
             entity.components.set(CloakStateComponent, cloakState);
+            lastLocalDecloakSoundAt.set(entity, time.time);
             const pos = entity.components.get(MovementStateComponent)?.position;
             SoundEvent.emit(emit, { id: 'nova:380', ...(pos ? { position: pos } : {}) }); // Cloak Off
         }
@@ -187,8 +198,9 @@ export const CloakEnergyDrainSystem = new System({
         Emit,
         GetEntity,
         Optional(PlatformResource),
+        Optional(CombatAuthorityComponent),
     ] as const,
-    step(cloakState, playerState, time, emit, entity, platform) {
+    step(cloakState, playerState, time, emit, entity, platform, authority) {
         // Fuel/energy authority lives on the server ('node'); never drain fuel on browser clients.
         if (platform !== undefined && platform !== 'node') {
             return;
@@ -196,7 +208,11 @@ export const CloakEnergyDrainSystem = new System({
         if (!cloakState.cloaked || !playerState) {
             return;
         }
-        if ((playerState.fuel ?? 0) <= 0) {
+        const activeAuthority = authority && !authority.retired ? authority : undefined;
+        const currentFuel = activeAuthority
+            ? activeAuthority.balance.fuel
+            : (playerState.fuel ?? 0);
+        if (currentFuel <= 0) {
             cloakState.cloaked = false;
             cloakState.transitionStartedAt = time.time;
             entity.components.set(CloakStateComponent, cloakState);
@@ -207,14 +223,72 @@ export const CloakEnergyDrainSystem = new System({
 
         const deltaS = Math.max(0, time.delta_s);
         const fuelDrain = deltaS * CLOAK_FUEL_DRAIN_PER_SECOND;
-        playerState.fuel = Math.max(0, (playerState.fuel ?? 0) - fuelDrain);
+        const nextFuel = Math.max(0, currentFuel - fuelDrain);
 
-        if (playerState.fuel <= 0) {
+        if (activeAuthority) {
+            let prevSync = cloakFuelSyncByEntity.get(entity);
+            if (!prevSync) {
+                prevSync = {
+                    lastSyncFuel: activeAuthority.publishedFuel,
+                    lastSyncAt: time.time,
+                };
+                cloakFuelSyncByEntity.set(entity, prevSync);
+            } else if (currentFuel > prevSync.lastSyncFuel) {
+                prevSync.lastSyncFuel = currentFuel;
+            }
+            const depleted = nextFuel <= 0;
+            const drainedEnough = (prevSync.lastSyncFuel - nextFuel) >= CLOAK_FUEL_SYNC_MIN_DELTA;
+            const intervalElapsed = time.time < prevSync.lastSyncAt
+                || (time.time - prevSync.lastSyncAt) >= CLOAK_FUEL_SYNC_INTERVAL_MS;
+            const shouldPublish = depleted || drainedEnough || intervalElapsed;
+            const published = activeAuthority.drainFuel(nextFuel, shouldPublish);
+            if (published) {
+                playerState.fuel = activeAuthority.publishedFuel;
+                if (playerState.combatResources) {
+                    playerState.combatResources.fuel = activeAuthority.publishedFuel;
+                    if (activeAuthority.balance.fuelRevision !== undefined) {
+                        playerState.combatResources.fuelRevision = activeAuthority.balance.fuelRevision;
+                    }
+                }
+                prevSync.lastSyncFuel = activeAuthority.publishedFuel;
+                prevSync.lastSyncAt = time.time;
+            }
+        } else {
+            playerState.fuel = nextFuel;
+        }
+
+        if (nextFuel <= 0) {
             cloakState.cloaked = false;
             cloakState.transitionStartedAt = time.time;
             entity.components.set(CloakStateComponent, cloakState);
             const pos = entity.components.get(MovementStateComponent)?.position;
             SoundEvent.emit(emit, { id: 'nova:380', ...(pos ? { position: pos } : {}) }); // Cloak Off
+        }
+    },
+});
+
+/**
+ * Plays Cloak Off (`nova:380`) on the browser when server-authoritative fuel
+ * depletion drops the local pilot's cloak (since server SoundEvents are local).
+ */
+export const BrowserCloakAudioSystem = new System({
+    name: 'BrowserCloakAudioSystem',
+    after: [DecloakOnFireSystem],
+    args: [
+        CloakStateComponent,
+        TimeResource,
+        Emit,
+        GetEntity,
+        PlayerShipSelector,
+    ] as const,
+    step(cloakState, time, emit, entity) {
+        const prev = lastObservedCloakState.get(entity);
+        lastObservedCloakState.set(entity, cloakState.cloaked);
+        if (prev === true && !cloakState.cloaked) {
+            const lastLocalAt = lastLocalDecloakSoundAt.get(entity);
+            if (lastLocalAt === undefined || Math.abs(time.time - lastLocalAt) > 120) {
+                emit(SoundEvent, { id: 'nova:380' });
+            }
         }
     },
 });
@@ -252,7 +326,9 @@ export const CloakingPlugin: Plugin = {
         }
         world.addSystem(PlayerCloakControlSystem);
         world.addSystem(DecloakOnFireSystem);
-        if (world.resources.get(PlatformResource) !== 'browser') {
+        if (world.resources.get(PlatformResource) === 'browser') {
+            world.addSystem(BrowserCloakAudioSystem);
+        } else {
             world.addSystem(CloakEnergyDrainSystem);
         }
         world.addSystem(CloakAlphaSystem);

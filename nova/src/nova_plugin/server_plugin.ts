@@ -8,7 +8,6 @@ import { CombatAuthority, CombatAuthorityComponent, bindCombatOwner, combatLedge
 import { ShipComponent } from './ship_plugin';
 import { OutfitsStateComponent, outfitsStateFromRecord } from './outfit_plugin';
 import { ServerEnergyTransferSystem } from './energy_transfer_plugin';
-import { CloakEnergyDrainSystem } from './cloaking_plugin';
 import { Entity } from "nova_ecs/entity";
 import { EcsEvent } from 'nova_ecs/events';
 import { Optional } from 'nova_ecs/optional';
@@ -378,6 +377,7 @@ export const InitializeCombatResourcesSystem = new System({
         }
         const applyAuthority = (auth: CombatAuthority, target: Entity): boolean => {
             if (auth.retired) return false;
+            auth.applyLandedRepairOnReconnect();
             auth.clearLandingState();
             const currentSysId = world.resources.get(SystemIdResource) ?? arrivalState.currentSystem;
             if (currentSysId) {
@@ -438,6 +438,7 @@ export const InitializeCombatResourcesSystem = new System({
                 const roomComm = world.resources.get(CommunicatorResource);
                 if (roomComm && !roomComm.peers.current.value.has(owner)) return;
                 bindCombatOwner(owner, resolvedAuthority);
+                resolvedAuthority.applyLandedRepairOnReconnect();
                 resolvedAuthority.clearLandingState();
                 const currentSysId = world.resources.get(SystemIdResource) ?? arrivalState.currentSystem;
                 if (currentSysId) {
@@ -574,10 +575,6 @@ const ServerSystemPlugin: Plugin = {
         world.addComponent(CombatInitializing);
         world.addComponent(CombatInitRetryAt);
         world.addSystem(InitializeCombatResourcesSystem);
-        // Cloak currently drains in both worlds. Its browser debit now arrives
-        // as a deduplicated fuel intent; running the legacy server drain too
-        // would charge twice. Jump/cloak intent validation remains legacy.
-        world.removeSystem(CloakEnergyDrainSystem);
         world.addSystem(ManageClientsSystem);
         world.addSystem(PersistPlayerStateSystem);
         const subscription = communicator.peers.leave.subscribe(peer => {

@@ -64,10 +64,8 @@ import { Stat } from './stat';
 import { ExternalImpulsePlugin } from './external_impulse';
 import { CombatAuthorityComponent, noteServerHolds } from './combat_resources';
 import {
-    CONQUEST_BASE_MAGNET_RADIUS,
-    CONQUEST_MAGNET_ACCEL,
+    computeConquestTractorStats,
     CONQUEST_ORE_SCATTER_DELAY_MS,
-    CONQUEST_UPGRADED_MAGNET_RADIUS,
     isArenaMode,
 } from './conquest_config';
 import {
@@ -823,14 +821,16 @@ const OrePickupSystem = new System({
             }
             const conquest = isArenaMode(playerState);
             const hasScoopOutfit = Boolean(cargoScoop && cargoScoop.enabled);
+            const collectorAuthority = collectorEntity.components.get(CombatAuthorityComponent);
+            const tractorCount = (conquest && collectorAuthority && !collectorAuthority.retired)
+                ? (collectorAuthority.installedOutfits.get('conquest:mining_tractor') ?? 0)
+                : (collectorEntity.components.get(OutfitsStateComponent)?.get('conquest:mining_tractor')?.count ?? 0);
+            const tractorStats = conquest
+                ? computeConquestTractorStats(tractorCount, hasScoopOutfit)
+                : { radius: ORE_MAGNET_RADIUS, accel: ORE_MAGNET_ACCEL };
             const pickupRadius = computeShipPickupRadius(collectorEntity);
-            const magnetRadius = Math.max(
-                pickupRadius + 20,
-                conquest
-                    ? (hasScoopOutfit ? CONQUEST_UPGRADED_MAGNET_RADIUS : CONQUEST_BASE_MAGNET_RADIUS)
-                    : ORE_MAGNET_RADIUS,
-            );
-            const magnetAccel = conquest ? CONQUEST_MAGNET_ACCEL : ORE_MAGNET_ACCEL;
+            const magnetRadius = Math.max(pickupRadius + 20, tractorStats.radius);
+            const magnetAccel = tractorStats.accel;
 
             const delta = collectorMovement.position.subtract(movement.position);
             const distance = delta.length;

@@ -1,6 +1,4 @@
-import * as t from 'io-ts';
 import { EmitNow, Entities, UUID } from 'nova_ecs/arg_types';
-import { Component } from 'nova_ecs/component';
 import { Angle } from 'nova_ecs/datatypes/angle';
 import { Position } from 'nova_ecs/datatypes/position';
 import { Vector } from 'nova_ecs/datatypes/vector';
@@ -8,17 +6,18 @@ import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
 import { MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
-import {
-    excludeFromStateHash,
-    MultiplayerData,
-    replicationPolicies,
-} from 'nova_ecs/plugins/multiplayer_plugin';
+import { MultiplayerData } from 'nova_ecs/plugins/multiplayer_plugin';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
 import { Query } from 'nova_ecs/query';
 import { Resource } from 'nova_ecs/resource';
 import { System } from 'nova_ecs/system';
 import { SingletonComponent } from 'nova_ecs/world';
 import { v4 as uuid } from 'uuid';
+import {
+    AlienGuardianCodec,
+    AlienGuardianComponent,
+    AlienGuardianState,
+} from './alien_guardian_component';
 import { AsteroidComponent, enforceOreEntityCap, makeAsteroid, makeOre } from './asteroid_plugin';
 import { rollArenaAsteroidCargo, selectTopHalfCometTypes } from './asteroid_physics';
 import { BoardingNoticeComponent } from './boarding_notice';
@@ -71,22 +70,8 @@ import { markShipOutfitsHull, ShipComponent, ShipStatFloorComponent } from './sh
 import { Stat } from './stat';
 import { TargetComponent } from './target_component';
 
-export { ALIEN_GUARDIAN_GOVT };
-
-export const AlienGuardianCodec = t.type({
-    tier: t.number,
-    bountyCredits: t.number,
-    callsign: t.string,
-});
-export type AlienGuardianState = t.TypeOf<typeof AlienGuardianCodec>;
-export const AlienGuardianComponent =
-    new Component<AlienGuardianState>('AlienGuardianComponent');
-
-replicationPolicies.register(AlienGuardianComponent, {
-    codec: AlienGuardianCodec,
-    authority: 'server',
-});
-excludeFromStateHash(AlienGuardianComponent.name);
+export { ALIEN_GUARDIAN_GOVT, AlienGuardianCodec, AlienGuardianComponent };
+export type { AlienGuardianState };
 
 export interface AlienGuardianHullSpec {
     readonly id: string;
@@ -592,6 +577,13 @@ export const MegaSystemStarHazardSystem = new System({
                 }
             }
         }
+        if (runtime.lastCoronaNoticeByShip.size > 0) {
+            for (const [noticedUuid, noticedAt] of runtime.lastCoronaNoticeByShip) {
+                if (!entities.has(noticedUuid) || time.time - noticedAt > 30_000) {
+                    runtime.lastCoronaNoticeByShip.delete(noticedUuid);
+                }
+            }
+        }
     },
 });
 
@@ -750,6 +742,13 @@ export const MegaSystemBoundaryGuardianSystem = new System({
                 const dist = Math.sqrt(distSq);
                 if (!farthestIntruder || dist > farthestIntruder.dist) {
                     farthestIntruder = { uuid: shipUuid, x: mov.position.x, y: mov.position.y, dist };
+                }
+            }
+        }
+        if (runtime.lastPerimeterNoticeByShip.size > 0) {
+            for (const [noticedUuid, noticedAt] of runtime.lastPerimeterNoticeByShip) {
+                if (!entities.has(noticedUuid) || time.time - noticedAt > 30_000) {
+                    runtime.lastPerimeterNoticeByShip.delete(noticedUuid);
                 }
             }
         }
@@ -958,6 +957,7 @@ export const AlienGuardianDeathSystem = new System({
                 killerState.kills = (killerState.kills ?? 0) + 1;
                 if (killerAuthority && !killerAuthority.retired) {
                     killerAuthority.state.credits = killerState.credits;
+                    killerAuthority.state.kills = killerState.kills;
                     killerAuthority.commit();
                     killerAuthority.project(killer!);
                 }

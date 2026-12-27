@@ -13,7 +13,7 @@ import { EntityMap } from 'nova_ecs/entity_map';
 import { Optional } from 'nova_ecs/optional';
 import { Plugin } from 'nova_ecs/plugin';
 import { DeltaResource } from 'nova_ecs/plugins/delta_plugin';
-import { MovementState, MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
+import { MovementPhysicsComponent, MovementState, MovementStateComponent } from 'nova_ecs/plugins/movement_plugin';
 import { replicationPolicies } from 'nova_ecs/plugins/multiplayer_plugin';
 import { AdvanceNetworkPlaybackSystem, MovementPlayback, MovementPlaybackComponent, PeerClock } from 'nova_ecs/plugins/network_timing';
 import { TimeResource } from 'nova_ecs/plugins/time_plugin';
@@ -478,6 +478,19 @@ export abstract class WeaponEntry {
         if (isPointDefenseGuidance(this.data.guidance)) return undefined;
         const age = now - shot.at;
         if (!Number.isFinite(age) || age < -maxAgeMs || age > maxAgeMs) return undefined;
+        if (
+            !Number.isFinite(shot.position.x)
+            || !Number.isFinite(shot.position.y)
+            || !Number.isFinite(shot.rotation.angle)
+            || !Number.isFinite(shot.sourceVelocity.x)
+            || !Number.isFinite(shot.sourceVelocity.y)
+            || !Number.isFinite(shot.inaccuracy)
+        ) {
+            return undefined;
+        }
+        const accuracyRad = Math.max(0, this.data.accuracy) * (2 * Math.PI / 360);
+        if (Math.abs(shot.inaccuracy) > accuracyRad + 1e-4) return undefined;
+
         const result = this.runQuery(FireFromEntityQuery, source)[0];
         if (!result) return undefined;
 
@@ -489,6 +502,57 @@ export abstract class WeaponEntry {
         const dx = Math.abs(offset.x) > BOUNDARY ? BOUNDARY * 2 - Math.abs(offset.x) : offset.x;
         const dy = Math.abs(offset.y) > BOUNDARY ? BOUNDARY * 2 - Math.abs(offset.y) : offset.y;
         if (dx * dx + dy * dy > maxDistance * maxDistance) return undefined;
+
+        const physics = shooterEntity.components.get(MovementPhysicsComponent);
+        const maxAccel = Math.max(300, physics?.acceleration ?? 600);
+        const maxSpeed = Math.max(400, physics?.maxVelocity ?? 600);
+        const maxVelDelta = Math.max(250, maxAccel * 0.6 + maxSpeed * 0.5);
+        const maxAllowedSpeed = Math.max(movement.velocity.length + 200, maxSpeed * 2.0);
+        if (
+            shot.sourceVelocity.length > maxAllowedSpeed
+            || shot.sourceVelocity.subtract(movement.velocity).length > maxVelDelta
+        ) {
+            return undefined;
+        }
+
+        const effectiveLatencySec = Math.min(0.4, Math.max(0.12, Math.abs(age) / 1000 + 0.12));
+        const turnMargin = Math.min(Math.PI / 3, Math.max(1.5, physics?.turnRate ?? 6) * effectiveLatencySec);
+        const angleDiffFromNose = Math.abs(shot.rotation.subtract(movement.rotation).angle);
+        switch (this.data.guidance) {
+            case 'turret':
+            case 'beamTurret': {
+                const blindAllowance = Math.min(Math.PI / 4, turnMargin);
+                if (
+                    isAngleInTurretBlindSpot(movement.rotation, shot.rotation, this.data.turretBlindSpots)
+                    && isAngleInTurretBlindSpot(movement.rotation.add(blindAllowance), shot.rotation, this.data.turretBlindSpots)
+                    && isAngleInTurretBlindSpot(movement.rotation.add(-blindAllowance), shot.rotation, this.data.turretBlindSpots)
+                ) {
+                    return undefined;
+                }
+                break;
+            }
+            case 'frontQuadrant':
+                if (angleDiffFromNose > Math.PI / 4 + turnMargin + accuracyRad + 0.1) return undefined;
+                break;
+            case 'sidesQuadrant':
+                if (angleDiffFromNose > (3 * Math.PI) / 4 + turnMargin + accuracyRad + 0.1) return undefined;
+                break;
+            case 'rearQuadrant': {
+                const angleDiffFromRear = Math.abs(shot.rotation.subtract(movement.rotation.add(Math.PI)).angle);
+                if (angleDiffFromRear > Math.PI / 4 + turnMargin + accuracyRad + 0.1) return undefined;
+                break;
+            }
+            case 'unguided':
+            case 'guided':
+            case 'rocket':
+            case 'freefallBomb':
+            case 'beam':
+            case 'bay':
+                if (angleDiffFromNose > Math.min(Math.PI / 2, turnMargin + accuracyRad + 0.25)) return undefined;
+                break;
+            default:
+                return undefined;
+        }
 
         let target = shot.target ?? targetVal?.target;
         if (target && !entities.has(target)) target = undefined;

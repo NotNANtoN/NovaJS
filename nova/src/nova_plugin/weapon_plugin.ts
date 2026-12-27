@@ -51,6 +51,10 @@ import {
 } from './damage_events';
 import { BoardingNoticeComponent } from './boarding_notice';
 import { CloakStateComponent } from './cloak_state';
+import { SoundEvent } from './sound_event';
+
+const EMP_JAM_SOUND_COOLDOWN_MS = 600;
+const lastEmpJamBuzzAt = new WeakMap<Entity, number>();
 import { ConquestBotComponent, isBotRogue, isConquestMode } from './conquest_config';
 import { areSameFleet, resolveFleetRootUuid } from './fleet_lineage';
 import {
@@ -801,6 +805,13 @@ export const WeaponsSystem = new System({
             }
             if (!isPointDefense && isShipWeaponsJammed(protectionState, entity, uuid, time.time, platform)) {
                 localState.shotsOwed = Math.min(localState.shotsOwed ?? 0, 1);
+                if (platform === 'browser' && state.firing && entity.components.has(PlayerShipSelector)) {
+                    const lastBuzz = lastEmpJamBuzzAt.get(entity) ?? -Infinity;
+                    if (time.time < lastBuzz || time.time - lastBuzz >= EMP_JAM_SOUND_COOLDOWN_MS) {
+                        lastEmpJamBuzzAt.set(entity, time.time);
+                        emit(SoundEvent, { id: 'nova:153' });
+                    }
+                }
                 continue;
             }
 
