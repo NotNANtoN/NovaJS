@@ -63,7 +63,12 @@ import {
 import { ProjectileComponent } from '../projectile_data';
 import { BAY_WEAPON_FIGHTER_OUTFIT } from '../weapon_plugin';
 import { WeaponsState } from '../weapons_state';
-import { W1A1SimdArena, W1A1SimdLayerHandle } from './bitnet_simd_wasm';
+import {
+    F32SimdLayerHandle,
+    F32SimdScratchSlot,
+    W1A1SimdArena,
+    W1A1SimdLayerHandle,
+} from './bitnet_simd_wasm';
 import {
     extractShipWeaponCapabilities,
     SCRATCH_WEAPON_CAPS,
@@ -232,6 +237,35 @@ export interface UnifiedFfaWeightsJson {
     w2bBin: string; w2bAlpha: number[]; b2b: number[];
     // Optional v7 3rd Pure-BitNet 1-bit residual block (fc2c: H -> H)
     w2cBin?: string; w2cAlpha?: number[]; b2c?: number[];
+    // Optional v14 4th Pure-BitNet 1-bit residual block (fc2d: H -> H)
+    w2dBin?: string; w2dAlpha?: number[]; b2d?: number[];
+
+    // Optional v14 Block A: Post-Centered RMSNorm after SiLU (fixes negative-sink & bitH collapse)
+    postCenterNorm?: boolean;
+
+    // Optional v14 Block B: Full Depth-Wise Attention Residuals (FullAttnRes)
+    hasAttnRes?: boolean;
+    attnResSites?: number;
+    scaleAttnResQ?: number; attnResQ?: string;
+    attnResB?: number[];
+
+    // Optional v14 Block C: 20 Hz Dual-Router Continuous Soft-MoE (deletes 500ms argmax & FiLM!)
+    hasDualRouter?: boolean;
+    routerTau?: number;
+    scaleWNavH?: number; wNavH?: string;
+    scaleWNavG?: number; wNavG?: string;
+    scaleWNavCore?: number; wNavCore?: string;
+    bNav?: number[];
+    scaleWTacH?: number; wTacH?: string;
+    scaleWTacG?: number; wTacG?: string;
+    scaleWTacCore?: number; wTacCore?: string;
+    bTac?: number[];
+
+    // Optional v14 Block D: Explicit RL 5-Slot TargetPointerHead (4 ships + none/asteroid)
+    hasTargetPointer?: boolean;
+    scaleWTgtQg?: number; wTgtQg?: string;
+    scaleWTgtQe?: number; wTgtQe?: string;
+    wTgtNone?: number[]; bTgtNone?: number;
 
     // Optional 5-way Hierarchical Intent Head + FiLM gating on h3 (ZERO STE!)
     hasIntentHead?: boolean;
@@ -304,6 +338,30 @@ export interface UnifiedFfaRuntime {
     readonly wGBin: Int32Array; readonly wGAlpha: Float32Array;
     readonly w2bBin: Int32Array; readonly w2bAlpha: Float32Array; readonly b2b: Float32Array;
     readonly w2cBin?: Int32Array; readonly w2cAlpha?: Float32Array; readonly b2c?: Float32Array;
+    readonly w2dBin?: Int32Array; readonly w2dAlpha?: Float32Array; readonly b2d?: Float32Array;
+
+    readonly postCenterNorm: boolean;
+    readonly hasAttnRes: boolean;
+    readonly attnResSites: number;
+    readonly attnResQ?: Float32Array;
+    readonly attnResB?: Float32Array;
+
+    readonly hasDualRouter: boolean;
+    readonly routerTau: number;
+    readonly wNavH?: Float32Array;
+    readonly wNavG?: Float32Array;
+    readonly wNavCore?: Float32Array;
+    readonly bNav?: Float32Array;
+    readonly wTacH?: Float32Array;
+    readonly wTacG?: Float32Array;
+    readonly wTacCore?: Float32Array;
+    readonly bTac?: Float32Array;
+
+    readonly hasTargetPointer: boolean;
+    readonly wTgtQg?: Float32Array;
+    readonly wTgtQe?: Float32Array;
+    readonly wTgtNone?: Float32Array;
+    readonly bTgtNone: number;
 
     readonly hasIntentHead: boolean;
     readonly wIntH?: Float32Array;
@@ -332,6 +390,23 @@ export interface UnifiedFfaRuntime {
     readonly simdWG?: W1A1SimdLayerHandle;
     readonly simdW2b?: W1A1SimdLayerHandle;
     readonly simdW2c?: W1A1SimdLayerHandle;
+    readonly simdW2d?: W1A1SimdLayerHandle;
+    readonly simdCoreEnc?: F32SimdLayerHandle;
+    readonly simdWGh?: F32SimdLayerHandle;
+    readonly simdWFlight?: F32SimdLayerHandle;
+    readonly simdWGOut?: F32SimdLayerHandle;
+    readonly simdWIntH?: F32SimdLayerHandle;
+    readonly simdWNavH?: F32SimdLayerHandle;
+    readonly simdWTacH?: F32SimdLayerHandle;
+    readonly simdAttnQOffs?: readonly number[];
+    readonly simdAttnBOffs?: readonly number[];
+    readonly simdVStack?: F32SimdScratchSlot;
+    readonly simdHCur?: F32SimdScratchSlot;
+    readonly simdGruIn?: F32SimdScratchSlot;
+    readonly simdGruI?: F32SimdScratchSlot;
+    readonly simdGruH?: F32SimdScratchSlot;
+    readonly simdScores?: F32SimdScratchSlot;
+    readonly simdFlOut?: F32SimdScratchSlot;
 }
 
 // ── Decoders ────────────────────────────────────────────────────────────────
@@ -420,6 +495,55 @@ function centeredRmsNormSiLUInPlace(buf: Float32Array, len: number): void {
     }
 }
 
+function postCenteredRmsNormSiLUInPlace(buf: Float32Array, len: number): void {
+    let sq = 0;
+    for (let i = 0; i < len; i++) {
+        const v = buf[i]!;
+        sq += v * v;
+    }
+    const invRms0 = 1 / Math.sqrt(sq / len + 1e-5);
+    let mean = 0;
+    for (let i = 0; i < len; i++) {
+        const vt = fastSiLU(buf[i]! * invRms0);
+        buf[i] = vt;
+        mean += vt;
+    }
+    mean /= len;
+    let sq2 = 0;
+    for (let i = 0; i < len; i++) {
+        const d = buf[i]! - mean;
+        buf[i] = d;
+        sq2 += d * d;
+    }
+    const invRms1 = 1 / Math.sqrt(sq2 / len + 1e-5);
+    for (let i = 0; i < len; i++) {
+        buf[i] = buf[i]! * invRms1;
+    }
+}
+
+function applyTrunkNormActWasm(
+    arena: W1A1SimdArena,
+    slotOff: number,
+    slotView: Float32Array,
+    len: number,
+    postCenter: boolean,
+): void {
+    if (postCenter) {
+        arena.crmsNormInPlace(slotOff, len, false);
+        for (let i = 0; i < len; i++) {
+            const x = slotView[i]!;
+            slotView[i] = x >= 40 ? x : x <= -40 ? 0 : x / (1 + Math.exp(-x));
+        }
+        arena.crmsNormInPlace(slotOff, len, true);
+    } else {
+        arena.crmsNormInPlace(slotOff, len, true);
+        for (let i = 0; i < len; i++) {
+            const x = slotView[i]!;
+            slotView[i] = x >= 40 ? x : x <= -40 ? 0 : x / (1 + Math.exp(-x));
+        }
+    }
+}
+
 export function loadUnifiedFfaWeights(
     json: UnifiedFfaWeightsJson | undefined,
 ): UnifiedFfaRuntime | undefined {
@@ -462,16 +586,108 @@ export function loadUnifiedFfaWeights(
     const w2cBin = hasFc2c ? decodeBin32(json.w2cBin!) : undefined;
     const w2cAlpha = hasFc2c ? new Float32Array(json.w2cAlpha!) : undefined;
     const b2c = hasFc2c ? new Float32Array(json.b2c!) : undefined;
+    const hasFc2d = Boolean(json.w2dBin && json.w2dAlpha && json.b2d);
+    const w2dBin = hasFc2d ? decodeBin32(json.w2dBin!) : undefined;
+    const w2dAlpha = hasFc2d ? new Float32Array(json.w2dAlpha!) : undefined;
+    const b2d = hasFc2d ? new Float32Array(json.b2d!) : undefined;
 
-    const simdArena = W1A1SimdArena.create(Math.max(256 * 1024, H * H * (hasFc2c ? 3 : 2)));
+    const eb: 8 | 16 = json.encBits === 16 ? 16 : 8;
+    const coreEncW = hasCoreEnc ? decodeQuant(json.coreEncW!, json.scaleCoreEnc!, eb) : undefined;
+    const coreEncB = hasCoreEnc ? new Float32Array(json.coreEncB!) : undefined;
+    const wGh = decodeQuant(json.wGh, json.scaleWgh, eb);
+    const bGh = new Float32Array(json.bGh);
+    const wFlight = decodeQuant(json.wFlight, json.scaleWFlight, eb);
+    const bFlight = new Float32Array(json.bFlight);
+    const wGOut = decodeQuant(json.wGOut, json.scaleWGOut, eb);
+    const wSkip = decodeQuant(json.wSkip, json.scaleWSkip, eb);
+
+    const postCenterNorm = Boolean(json.postCenterNorm);
+    const nDepthBlocks = 2 + (hasFc2c ? 1 : 0) + (hasFc2d ? 1 : 0);
+    const attnResSites = json.attnResSites ?? nDepthBlocks;
+    const hasAttnRes = Boolean(json.hasAttnRes && json.attnResQ && json.scaleAttnResQ !== undefined && json.attnResB);
+    const attnResQ = hasAttnRes ? decodeQuant(json.attnResQ!, json.scaleAttnResQ!, eb) : undefined;
+    const attnResB = hasAttnRes ? new Float32Array(json.attnResB!) : undefined;
+
+    const hasDualRouter = Boolean(
+        json.hasDualRouter
+        && json.wNavH && json.scaleWNavH !== undefined
+        && json.wNavG && json.scaleWNavG !== undefined
+        && json.wNavCore && json.scaleWNavCore !== undefined
+        && json.bNav
+        && json.wTacH && json.scaleWTacH !== undefined
+        && json.wTacG && json.scaleWTacG !== undefined
+        && json.wTacCore && json.scaleWTacCore !== undefined
+        && json.bTac,
+    );
+    const routerTau = Math.max(0.05, json.routerTau ?? 1.0);
+    const wNavH = hasDualRouter ? decodeQuant(json.wNavH!, json.scaleWNavH!, eb) : undefined;
+    const wNavG = hasDualRouter ? decodeQuant(json.wNavG!, json.scaleWNavG!, eb) : undefined;
+    const wNavCore = hasDualRouter ? decodeQuant(json.wNavCore!, json.scaleWNavCore!, eb) : undefined;
+    const bNav = hasDualRouter ? new Float32Array(json.bNav!) : undefined;
+    const wTacH = hasDualRouter ? decodeQuant(json.wTacH!, json.scaleWTacH!, eb) : undefined;
+    const wTacG = hasDualRouter ? decodeQuant(json.wTacG!, json.scaleWTacG!, eb) : undefined;
+    const wTacCore = hasDualRouter ? decodeQuant(json.wTacCore!, json.scaleWTacCore!, eb) : undefined;
+    const bTac = hasDualRouter ? new Float32Array(json.bTac!) : undefined;
+
+    const hasTargetPointer = Boolean(
+        json.hasTargetPointer
+        && json.wTgtQg && json.scaleWTgtQg !== undefined
+        && json.wTgtQe && json.scaleWTgtQe !== undefined
+        && json.wTgtNone,
+    );
+    const wTgtQg = hasTargetPointer ? decodeQuant(json.wTgtQg!, json.scaleWTgtQg!, eb) : undefined;
+    const wTgtQe = hasTargetPointer ? decodeQuant(json.wTgtQe!, json.scaleWTgtQe!, eb) : undefined;
+    const wTgtNone = hasTargetPointer ? new Float32Array(json.wTgtNone!) : undefined;
+    const bTgtNone = json.bTgtNone ?? -6.0;
+
+    const hasIntentHead = Boolean(!hasDualRouter && json.hasIntentHead && json.wIntH && json.wIntG && json.bInt && json.wIntGate && json.wIntShift);
+    const wIntH = hasIntentHead && json.wIntH && json.scaleWIntH !== undefined ? decodeQuant(json.wIntH, json.scaleWIntH, eb) : undefined;
+
+    const simdArena = W1A1SimdArena.create(Math.max(512 * 1024, H * H * (hasFc2d ? 4 : (hasFc2c ? 3 : 2)) + 256 * 1024));
     const simdW1 = simdArena?.registerLayer(w1Bin, H, trunkIn, w1Alpha, b1);
     const simdWGi = simdArena?.registerLayer(wGiBin, 3 * G, H, wGiAlpha, bGi);
     const simdW2 = simdArena?.registerLayer(w2Bin, H, H, w2Alpha, b2);
     const simdWG = simdArena?.registerLayer(wGBin, H, G, wGAlpha);
     const simdW2b = simdArena?.registerLayer(w2bBin, H, H, w2bAlpha, b2b);
     const simdW2c = hasFc2c ? simdArena?.registerLayer(w2cBin!, H, H, w2cAlpha!, b2c!) : undefined;
+    const simdW2d = hasFc2d ? simdArena?.registerLayer(w2dBin!, H, H, w2dAlpha!, b2d!) : undefined;
+    const simdCoreEnc = hasCoreEnc && coreEncW && coreEncB
+        ? simdArena?.registerF32Layer(coreEncW, UNIFIED_CORE_EMB_DIM, coreDim, coreEncB)
+        : undefined;
+    const simdWGh = simdArena?.registerF32Layer(wGh, 3 * G, G, bGh);
+    const simdWFlight = simdArena?.registerF32Layer(wFlight, flightActDim, H, bFlight);
+    const simdWGOut = simdArena?.registerF32Layer(wGOut, flightActDim, G);
+    const simdWIntH = hasIntentHead && wIntH && json.bInt
+        ? simdArena?.registerF32Layer(wIntH, UNIFIED_INTENT_DIM, H, new Float32Array(json.bInt))
+        : undefined;
+    const simdWNavH = hasDualRouter && wNavH && bNav
+        ? simdArena?.registerF32Layer(wNavH, UNIFIED_INTENT_DIM, H, bNav)
+        : undefined;
+    const simdWTacH = hasDualRouter && wTacH && bTac
+        ? simdArena?.registerF32Layer(wTacH, UNIFIED_INTENT_DIM, H, bTac)
+        : undefined;
 
-    const eb: 8 | 16 = json.encBits === 16 ? 16 : 8;
+    let simdAttnQOffs: number[] | undefined;
+    let simdAttnBOffs: number[] | undefined;
+    if (simdArena && hasAttnRes && attnResQ && attnResB) {
+        simdAttnQOffs = [];
+        simdAttnBOffs = [];
+        let bOff = 0;
+        for (let s = 0; s < attnResSites; s++) {
+            const nSrc = s + 2;
+            simdAttnQOffs.push(simdArena.registerF32Vector(attnResQ.subarray(s * H, (s + 1) * H)));
+            simdAttnBOffs.push(simdArena.registerF32Vector(attnResB.subarray(bOff, bOff + nSrc)));
+            bOff += nSrc;
+        }
+    }
+    const simdVStack = simdArena?.allocF32Scratch((nDepthBlocks + 1) * H);
+    const simdHCur = simdArena?.allocF32Scratch(H);
+    const simdGruIn = simdArena?.allocF32Scratch(G);
+    const simdGruI = simdArena?.allocF32Scratch(3 * G);
+    const simdGruH = simdArena?.allocF32Scratch(3 * G);
+    const simdScores = simdArena?.allocF32Scratch(16);
+    const simdFlOut = simdArena?.allocF32Scratch(16);
+
     const sabArr = Array.isArray(json.sab) ? new Float32Array(json.sab) : new Float32Array([json.sab, 0]);
     const sabScalar = Array.isArray(json.sab) ? (json.sab[0] ?? 0) : json.sab;
     return {
@@ -513,38 +729,53 @@ export function loadUnifiedFfaWeights(
         plab: json.plab ?? 0,
         radW: isV4 && json.radW && json.scaleRad !== undefined ? decodeQuant(json.radW, json.scaleRad, eb) : undefined,
         radB: isV4 && json.radB ? new Float32Array(json.radB) : undefined,
-        coreEncW: hasCoreEnc ? decodeQuant(json.coreEncW!, json.scaleCoreEnc!, eb) : undefined,
-        coreEncB: hasCoreEnc ? new Float32Array(json.coreEncB!) : undefined,
+        coreEncW,
+        coreEncB,
         signedEnc: Boolean(json.signedEnc),
         zBias: json.zBias && json.zBias.length === trunkIn ? new Float32Array(json.zBias) : undefined,
 
         w1Bin, w1Alpha, b1,
         wGiBin, wGiAlpha, bGi,
-        wGh: decodeQuant(json.wGh, json.scaleWgh, eb), bGh: new Float32Array(json.bGh),
+        wGh, bGh,
         w2Bin, w2Alpha, b2,
         wGBin, wGAlpha,
         w2bBin, w2bAlpha, b2b,
         w2cBin, w2cAlpha, b2c,
+        w2dBin, w2dAlpha, b2d,
 
-        hasIntentHead: Boolean(json.hasIntentHead && json.wIntH && json.wIntG && json.bInt && json.wIntGate && json.wIntShift),
-        wIntH: json.wIntH && json.scaleWIntH !== undefined ? decodeQuant(json.wIntH, json.scaleWIntH, eb) : undefined,
-        wIntG: json.wIntG && json.scaleWIntG !== undefined ? decodeQuant(json.wIntG, json.scaleWIntG, eb) : undefined,
-        wIntCore: json.wIntCore && json.scaleWIntCore !== undefined ? decodeQuant(json.wIntCore, json.scaleWIntCore, eb) : undefined,
-        bInt: json.bInt ? new Float32Array(json.bInt) : undefined,
-        wIntGate: json.wIntGate && json.scaleWIntGate !== undefined ? decodeQuant(json.wIntGate, json.scaleWIntGate, eb) : undefined,
+        postCenterNorm,
+        hasAttnRes,
+        attnResSites,
+        attnResQ,
+        attnResB,
+
+        hasDualRouter,
+        routerTau,
+        wNavH, wNavG, wNavCore, bNav,
+        wTacH, wTacG, wTacCore, bTac,
+
+        hasTargetPointer,
+        wTgtQg, wTgtQe, wTgtNone, bTgtNone,
+
+        hasIntentHead,
+        wIntH,
+        wIntG: hasIntentHead && json.wIntG && json.scaleWIntG !== undefined ? decodeQuant(json.wIntG, json.scaleWIntG, eb) : undefined,
+        wIntCore: hasIntentHead && json.wIntCore && json.scaleWIntCore !== undefined ? decodeQuant(json.wIntCore, json.scaleWIntCore, eb) : undefined,
+        bInt: hasIntentHead && json.bInt ? new Float32Array(json.bInt) : undefined,
+        wIntGate: hasIntentHead && json.wIntGate && json.scaleWIntGate !== undefined ? decodeQuant(json.wIntGate, json.scaleWIntGate, eb) : undefined,
         wIntGateScaled: (() => {
-            if (!json.wIntGate || json.scaleWIntGate === undefined) return undefined;
+            if (!hasIntentHead || !json.wIntGate || json.scaleWIntGate === undefined) return undefined;
             const raw = decodeQuant(json.wIntGate, json.scaleWIntGate, eb);
             const scaled = new Float32Array(raw.length);
             for (let i = 0; i < raw.length; i++) scaled[i] = 0.5 + fastSigmoid(raw[i]!);
             return scaled;
         })(),
-        wIntShift: json.wIntShift && json.scaleWIntShift !== undefined ? decodeQuant(json.wIntShift, json.scaleWIntShift, eb) : undefined,
+        wIntShift: hasIntentHead && json.wIntShift && json.scaleWIntShift !== undefined ? decodeQuant(json.wIntShift, json.scaleWIntShift, eb) : undefined,
         wIntFlightBias: json.wIntFlightBias ? new Float32Array(json.wIntFlightBias) : undefined,
 
-        wFlight: decodeQuant(json.wFlight, json.scaleWFlight, eb), bFlight: new Float32Array(json.bFlight),
-        wGOut: decodeQuant(json.wGOut, json.scaleWGOut, eb),
-        wSkip: decodeQuant(json.wSkip, json.scaleWSkip, eb),
+        wFlight, bFlight,
+        wGOut,
+        wSkip,
 
         wD1: decodeQuant(json.wD1, json.scaleWD1, eb), bD1: new Float32Array(json.bD1),
         wD2: new Float32Array(json.wD2), bD2: json.bD2,
@@ -552,7 +783,10 @@ export function loadUnifiedFfaWeights(
         wSh1: decodeQuant(json.wSh1, json.scaleWSh1, eb), bSh1: new Float32Array(json.bSh1),
         wSh2: new Float32Array(json.wSh2), bSh2: json.bSh2,
 
-        simdArena, simdW1, simdWGi, simdW2, simdWG, simdW2b, simdW2c,
+        simdArena, simdW1, simdWGi, simdW2, simdWG, simdW2b, simdW2c, simdW2d,
+        simdCoreEnc, simdWGh, simdWFlight, simdWGOut, simdWIntH, simdWNavH, simdWTacH,
+        simdAttnQOffs, simdAttnBOffs,
+        simdVStack, simdHCur, simdGruIn, simdGruI, simdGruH, simdScores, simdFlOut,
     };
 }
 
@@ -567,6 +801,10 @@ const SCRATCH_U_LOGIT1 = new Float32Array(12);
 const SCRATCH_U_H1 = new Float32Array(512);
 const SCRATCH_U_H2 = new Float32Array(512);
 const SCRATCH_U_TMP = new Float32Array(512);
+const SCRATCH_U_V_JS = new Float32Array(5 * 512);
+const SCRATCH_U_CORE_EMB = new Float32Array(UNIFIED_CORE_EMB_DIM);
+const SCRATCH_U_SHIP_EMB = new Float32Array(UNIFIED_MAX_SHIPS * UNIFIED_ATTN_H);
+const SCRATCH_U_TGT_Q = new Float32Array(UNIFIED_ATTN_H);
 const SCRATCH_U_PACK = new Int32Array(16);
 const SCRATCH_U_PACK_G = new Int32Array(4);
 const SCRATCH_U_GRU_I = new Float32Array(3 * UNIFIED_MAX_GRU_H);
@@ -579,7 +817,12 @@ const SCRATCH_U_SHOP_H = new Float32Array(64);
 const SCRATCH_U_SHOP_FEAT = new Float32Array(UNIFIED_MAX_SHOP_FEAT_DIM);
 export const SCRATCH_U_RAW_LOGITS = new Float32Array(UNIFIED_MAX_FLIGHT_ACT_DIM);
 export const SCRATCH_U_INTENT_LOGITS = new Float32Array(UNIFIED_INTENT_DIM);
+export const SCRATCH_U_NAV_PROBS = new Float32Array(UNIFIED_INTENT_DIM);
+export const SCRATCH_U_TAC_PROBS = new Float32Array(UNIFIED_INTENT_DIM);
+export const SCRATCH_U_TGT_LOGITS = new Float32Array(UNIFIED_MAX_SHIPS + 1);
 export let scratchSelectedShipIdx = -1;
+export let scratchSelectedTargetSlot = -1;
+export let scratchValidTargetShipCount = 0;
 const SCRATCH_U_RAD_CONV = new Float32Array(UNIFIED_RADAR_SECTORS * UNIFIED_RADAR_OUT_CH);
 
 // ── Global Active Weights & Per-Bot Cache ───────────────────────────────────
@@ -735,6 +978,7 @@ function encodeAttentionSet2(
     outDst: Float32Array,
     outOff: number,
     signedOut = false,
+    embSaveDst?: Float32Array,
 ): void {
     const cnt = Math.min(maxItems, Math.max(0, Math.round(obs[cntOff]!)));
     const D = UNIFIED_ATTN_H;
@@ -773,6 +1017,7 @@ function encodeAttentionSet2(
                 + w2[row + 12]! * e12 + w2[row + 13]! * e13 + w2[row + 14]! * e14 + w2[row + 15]! * e15;
             const v = signedOut ? s : fastSiLU(s);
             SCRATCH_U_EMB[eBase + i] = v;
+            if (embSaveDst) embSaveDst[eBase + i] = v;
             if (n === 0 || v > outDst[outOff + i]!) outDst[outOff + i] = v;
             s0 += wa[i]! * v;
             s1 += wa[D + i]! * v;
@@ -841,6 +1086,7 @@ export function evalUnifiedFlightPolicy(
         currentIntent: number;
         reselect: boolean;
         selectIntent?: (logits: Float32Array) => number;
+        selectTarget?: (tgtLogits: Float32Array, validShipCount: number) => number;
     },
 ): number {
     if (!weights || !weights.trained) return -1;
@@ -859,48 +1105,62 @@ export function evalUnifiedFlightPolicy(
     const planetCntOff = weights.isV13 ? UNIFIED_V13_PLANET_CNT_OFF : (weights.isV12 ? UNIFIED_V12_PLANET_CNT_OFF : UNIFIED_PLANET_CNT_OFF);
     const planetDataOff = planetCntOff + 1;
     const radarOff = weights.isV13 ? UNIFIED_V13_RADAR_OFF : (weights.isV12 ? UNIFIED_V12_RADAR_OFF : UNIFIED_RADAR_OFF);
+    const arena = weights.simdArena;
 
     // 0) Core (+ optional v5 CoreEncoder) + Attention Sets (+ optional Planet Set & Polar Radar in v4/v5/v12) -> SCRATCH_U_TRUNK_IN
     let off: number;
     if (weights.coreEncW && weights.coreEncB) {
-        const cw = weights.coreEncW;
-        const cb = weights.coreEncB;
-        for (let i = 0; i < UNIFIED_CORE_EMB_DIM; i++) {
-            let s = cb[i]!;
-            const row = i * coreDim;
-            for (let j = 0; j < coreDim; j += 4) {
-                s += cw[row + j]! * obs[j]!
-                    + cw[row + j + 1]! * obs[j + 1]!
-                    + cw[row + j + 2]! * obs[j + 2]!
-                    + cw[row + j + 3]! * obs[j + 3]!;
+        if (arena && weights.simdCoreEnc) {
+            arena.runF32Layer(weights.simdCoreEnc, obs, SCRATCH_U_TRUNK_IN, false);
+        } else {
+            const cw = weights.coreEncW;
+            const cb = weights.coreEncB;
+            for (let i = 0; i < UNIFIED_CORE_EMB_DIM; i++) {
+                let s = cb[i]!;
+                const row = i * coreDim;
+                for (let j = 0; j < coreDim; j += 4) {
+                    s += cw[row + j]! * obs[j]!
+                        + cw[row + j + 1]! * obs[j + 1]!
+                        + cw[row + j + 2]! * obs[j + 2]!
+                        + cw[row + j + 3]! * obs[j + 3]!;
+                }
+                SCRATCH_U_TRUNK_IN[i] = s;
             }
-            SCRATCH_U_TRUNK_IN[i] = s;
         }
         centeredRmsNormSiLUInPlace(SCRATCH_U_TRUNK_IN, UNIFIED_CORE_EMB_DIM);
+        if (weights.hasTargetPointer) {
+            for (let i = 0; i < UNIFIED_CORE_EMB_DIM; i++) SCRATCH_U_CORE_EMB[i] = SCRATCH_U_TRUNK_IN[i]!;
+        }
         off = UNIFIED_CORE_EMB_DIM;
     } else {
         for (let i = 0; i < coreDim; i++) SCRATCH_U_TRUNK_IN[i] = obs[i]!;
         off = coreDim;
     }
+    let shipCnt = 0;
     if (weights.isV4 && weights.pl1 && weights.plb1 && weights.pl2 && weights.plb2 && weights.pla && weights.radW && weights.radB) {
         const sEnc = weights.signedEnc;
         encodeAttentionSet2(
             obs, shipCntOff, shipDataOff, UNIFIED_MAX_SHIPS, UNIFIED_SHIP_DIM,
             weights.s1, weights.sb1, weights.s2, weights.sb2, weights.sa, weights.sab,
             SCRATCH_U_TRUNK_IN, off, sEnc,
+            weights.hasTargetPointer ? SCRATCH_U_SHIP_EMB : undefined,
         );
-        const sCnt = Math.min(UNIFIED_MAX_SHIPS, Math.max(0, Math.round(obs[shipCntOff]!)));
-        let bestTargetIdx = -1;
-        let bestTargetWt = -1;
-        for (let k = 0; k < sCnt; k++) {
-            const isInvuln = obs[shipDataOff + k * UNIFIED_SHIP_DIM + 10]! > 0.5;
-            const wt = SCRATCH_U_LOGIT1[k]! * (isInvuln ? 1e-4 : 1);
-            if (wt > bestTargetWt) {
-                bestTargetWt = wt;
-                bestTargetIdx = k;
+        shipCnt = Math.min(UNIFIED_MAX_SHIPS, Math.max(0, Math.round(obs[shipCntOff]!)));
+        if (!weights.hasTargetPointer) {
+            let bestTargetIdx = -1;
+            let bestTargetWt = -1;
+            for (let k = 0; k < shipCnt; k++) {
+                const isInvuln = obs[shipDataOff + k * UNIFIED_SHIP_DIM + 10]! > 0.5;
+                const wt = SCRATCH_U_LOGIT1[k]! * (isInvuln ? 1e-4 : 1);
+                if (wt > bestTargetWt) {
+                    bestTargetWt = wt;
+                    bestTargetIdx = k;
+                }
             }
+            scratchSelectedShipIdx = bestTargetIdx;
+            scratchSelectedTargetSlot = -1;
+            scratchValidTargetShipCount = 0;
         }
-        scratchSelectedShipIdx = bestTargetIdx;
         off += UNIFIED_ATTN_H * (1 + UNIFIED_SHIP_HEADS);
         encodeAttentionSet2(
             obs, projCntOff, projDataOff, UNIFIED_MAX_PROJS, UNIFIED_PROJ_DIM,
@@ -962,6 +1222,8 @@ export function evalUnifiedFlightPolicy(
     } else {
         // v3 layout (obsDim=220, trunkIn=204): 1-head ships(9) + 2-head projs + asts + ores
         scratchSelectedShipIdx = -1;
+        scratchSelectedTargetSlot = -1;
+        scratchValidTargetShipCount = 0;
         encodeAttentionSet1(
             obs, UNIFIED_SHIP_CNT_OFF, UNIFIED_SHIP_DATA_OFF, UNIFIED_MAX_SHIPS, UNIFIED_V3_SHIP_DIM,
             weights.s1, weights.sb1, weights.s2, weights.sb2, weights.sa, weights.sabScalar,
@@ -996,105 +1258,445 @@ export function evalUnifiedFlightPolicy(
         }
     }
 
-    const arena = weights.simdArena;
-
-    // 1) Pure-BitNet fc1(trunkIn -> H) + centeredRmsNormSiLU
-    if (arena && weights.simdW1) {
-        arena.packInputSigns(SCRATCH_U_TRUNK_IN, weights.trunkIn);
-        arena.runLayer(weights.simdW1, SCRATCH_U_H1, false);
-    } else {
-        packSignBits(SCRATCH_U_TRUNK_IN, weights.trunkIn, SCRATCH_U_PACK);
-        runSwarBinLayer(weights.w1Bin, weights.w1Alpha, weights.b1, SCRATCH_U_PACK, H, weights.trunkIn, SCRATCH_U_H1, false);
-    }
-    centeredRmsNormSiLUInPlace(SCRATCH_U_H1, H);
-
-    // 2) GRU-32 with 1-bit gru_ih (H -> 96) + INT8 gru_hh (32 -> 96)
+    const postCenter = weights.postCenterNorm;
     const hIn = gruHidden ?? SCRATCH_U_GRU_ZERO;
     const hOut = gruHidden ?? SCRATCH_U_GRU_ZERO;
     const G3 = 3 * G;
-    if (arena && weights.simdWGi) {
-        arena.packInputSigns(SCRATCH_U_H1, H);
-        arena.runLayer(weights.simdWGi, SCRATCH_U_GRU_I, false);
+    const useWasmFast = Boolean(
+        arena && weights.simdW1 && weights.simdWGi && weights.simdW2 && weights.simdWG && weights.simdW2b
+        && weights.simdWGh && weights.simdWFlight && weights.simdWGOut
+        && weights.simdVStack && weights.simdHCur && weights.simdGruIn && weights.simdGruI && weights.simdGruH
+        && weights.simdScores && weights.simdFlOut,
+    );
+
+    let hFinalView: Float32Array;
+    let hFinalOff = -1;
+
+    if (useWasmFast && arena && weights.simdVStack && weights.simdHCur && weights.simdGruIn && weights.simdGruI && weights.simdGruH && weights.simdScores) {
+        const vBaseOff = weights.simdVStack.off;
+        const vStackView = weights.simdVStack.view;
+        const hCurOff = weights.simdHCur.off;
+        const hCurView = weights.simdHCur.view;
+        const gruInSlot = weights.simdGruIn;
+        const gruISlot = weights.simdGruI;
+        const gruHSlot = weights.simdGruH;
+        const scoresSlot = weights.simdScores;
+        const slotOff = (k: number) => vBaseOff + k * H * 4;
+        const applyNormSlot = (k: number) => {
+            const sOff = slotOff(k);
+            if (postCenter) {
+                arena.crmsNormInPlace(sOff, H, false);
+                arena.siluInPlace(sOff, H);
+                arena.crmsNormInPlace(sOff, H, true);
+            } else {
+                arena.crmsNormInPlace(sOff, H, true);
+                arena.siluInPlace(sOff, H);
+            }
+        };
+        const combineIntoHCur = (nSrc: number, siteIdx: number) => {
+            if (weights.hasAttnRes && weights.simdAttnQOffs && weights.simdAttnBOffs) {
+                arena.runF32GemvSlots(
+                    vBaseOff,
+                    weights.simdAttnQOffs[siteIdx]!,
+                    weights.simdAttnBOffs[siteIdx]!,
+                    scoresSlot.off,
+                    nSrc,
+                    H,
+                    false,
+                );
+                let mx = -1e9;
+                for (let i = 0; i < nSrc; i++) {
+                    const v = scoresSlot.view[i]!;
+                    if (v > mx) mx = v;
+                }
+                let sm = 0;
+                const aView = arena.alphaScratchView;
+                for (let i = 0; i < nSrc; i++) {
+                    const e = Math.exp(scoresSlot.view[i]! - mx);
+                    aView[i] = e;
+                    sm += e;
+                }
+                const inv = sm > 1e-12 ? 1 / sm : 1 / nSrc;
+                for (let i = 0; i < nSrc; i++) aView[i] = aView[i]! * inv;
+                arena.mixRows(vBaseOff, arena.alphaScratchOff, hCurOff, nSrc, H);
+            } else if (nSrc === 2) {
+                for (let i = 0; i < H; i++) hCurView[i] = vStackView[i]! + vStackView[H + i]!;
+            } else {
+                const addBase = (nSrc - 1) * H;
+                for (let i = 0; i < H; i++) hCurView[i] = hCurView[i]! + vStackView[addBase + i]!;
+            }
+        };
+
+        // 1) fc1 -> v[0]
+        arena.packInputSigns(SCRATCH_U_TRUNK_IN, weights.trunkIn);
+        arena.runLayerToSlot(weights.simdW1!, slotOff(0), false);
+        applyNormSlot(0);
+
+        // 2) GRU-64: gru_ih(v[0]) + gru_hh(hIn) (f32x4 WASM!)
+        arena.packInputSignsInPlace(slotOff(0), H);
+        arena.runLayerToSlot(weights.simdWGi!, gruISlot.off, false);
+        for (let i = 0; i < G; i++) gruInSlot.view[i] = hIn[i]!;
+        arena.runF32LayerFromSlot(weights.simdWGh!, gruInSlot.off, gruHSlot.off, false);
+        const giV = gruISlot.view;
+        const ghV = gruHSlot.view;
+        for (let k = 0; k < G; k++) {
+            const r = fastSigmoid(giV[k]! + ghV[k]!);
+            const z = fastSigmoid(giV[G + k]! + ghV[G + k]!);
+            const n = Math.tanh(giV[2 * G + k]! + r * ghV[2 * G + k]!);
+            const hn = (1 - z) * n + z * hIn[k]!;
+            hOut[k] = hn;
+            gruInSlot.view[k] = hn;
+        }
+
+        // 3) Block 1: v[1] = normAct(fc2(v[0]) + fc_g(hOut)) (v[0] is still packed in arena.xOff!)
+        arena.runLayerToSlot(weights.simdW2!, slotOff(1), false);
+        arena.packInputSignsInPlace(gruInSlot.off, G);
+        arena.runLayerToSlot(weights.simdWG!, slotOff(1), true);
+        applyNormSlot(1);
+
+        // 4) Block 2: fc2b -> v[2]
+        combineIntoHCur(2, 0);
+        arena.packInputSignsInPlace(hCurOff, H);
+        arena.runLayerToSlot(weights.simdW2b!, slotOff(2), false);
+        applyNormSlot(2);
+        let nSources = 3;
+
+        // 4b) Optional Block 3: fc2c -> v[3]
+        if (weights.simdW2c) {
+            combineIntoHCur(3, 1);
+            arena.packInputSignsInPlace(hCurOff, H);
+            arena.runLayerToSlot(weights.simdW2c, slotOff(3), false);
+            applyNormSlot(3);
+            nSources = 4;
+        }
+
+        // 4c) Optional v14 Block 4: fc2d -> v[4]
+        if (weights.simdW2d) {
+            combineIntoHCur(nSources, nSources - 2);
+            arena.packInputSignsInPlace(hCurOff, H);
+            arena.runLayerToSlot(weights.simdW2d, slotOff(nSources), false);
+            applyNormSlot(nSources);
+            nSources++;
+        }
+
+        // Final readout combination -> hCur
+        combineIntoHCur(nSources, nSources - 2);
+        hFinalView = hCurView;
+        hFinalOff = hCurOff;
     } else {
+        // Pure-JS fallback (zero WASM dependency)
+        const applyNormJs = (buf: Float32Array, len: number) => {
+            if (postCenter) postCenteredRmsNormSiLUInPlace(buf, len);
+            else centeredRmsNormSiLUInPlace(buf, len);
+        };
+        const combineJs = (nSrc: number, siteIdx: number) => {
+            if (weights.hasAttnRes && weights.attnResQ && weights.attnResB) {
+                const qOff = siteIdx * H;
+                let bOff = 0;
+                for (let s = 0; s < siteIdx; s++) bOff += s + 2;
+                let mx = -1e9;
+                for (let i = 0; i < nSrc; i++) {
+                    let s = weights.attnResB[bOff + i]!;
+                    const vOff = i * H;
+                    for (let c = 0; c < H; c++) s += weights.attnResQ[qOff + c]! * SCRATCH_U_V_JS[vOff + c]!;
+                    SCRATCH_U_LOGIT0[i] = s;
+                    if (s > mx) mx = s;
+                }
+                let sm = 0;
+                for (let i = 0; i < nSrc; i++) {
+                    const e = Math.exp(SCRATCH_U_LOGIT0[i]! - mx);
+                    SCRATCH_U_LOGIT0[i] = e;
+                    sm += e;
+                }
+                const inv = sm > 1e-12 ? 1 / sm : 1 / nSrc;
+                SCRATCH_U_H2.fill(0, 0, H);
+                for (let i = 0; i < nSrc; i++) {
+                    const a = SCRATCH_U_LOGIT0[i]! * inv;
+                    const vOff = i * H;
+                    for (let c = 0; c < H; c++) SCRATCH_U_H2[c] = SCRATCH_U_H2[c]! + a * SCRATCH_U_V_JS[vOff + c]!;
+                }
+            } else if (nSrc === 2) {
+                for (let c = 0; c < H; c++) SCRATCH_U_H2[c] = SCRATCH_U_V_JS[c]! + SCRATCH_U_V_JS[H + c]!;
+            } else {
+                const vOff = (nSrc - 1) * H;
+                for (let c = 0; c < H; c++) SCRATCH_U_H2[c] = SCRATCH_U_H2[c]! + SCRATCH_U_V_JS[vOff + c]!;
+            }
+        };
+
+        packSignBits(SCRATCH_U_TRUNK_IN, weights.trunkIn, SCRATCH_U_PACK);
+        runSwarBinLayer(weights.w1Bin, weights.w1Alpha, weights.b1, SCRATCH_U_PACK, H, weights.trunkIn, SCRATCH_U_H1, false);
+        applyNormJs(SCRATCH_U_H1, H);
+        SCRATCH_U_V_JS.set(SCRATCH_U_H1.subarray(0, H), 0);
+
         packSignBits(SCRATCH_U_H1, H, SCRATCH_U_PACK);
         runSwarBinLayer(weights.wGiBin, weights.wGiAlpha, weights.bGi, SCRATCH_U_PACK, G3, H, SCRATCH_U_GRU_I, false);
-    }
-    const wGh = weights.wGh, bGh = weights.bGh;
-    for (let i = 0; i < G3; i++) {
-        let s = bGh[i]!;
-        const rOff = i * G;
-        for (let j = 0; j < G; j += 4) {
-            s += wGh[rOff + j]! * hIn[j]!
-                + wGh[rOff + j + 1]! * hIn[j + 1]!
-                + wGh[rOff + j + 2]! * hIn[j + 2]!
-                + wGh[rOff + j + 3]! * hIn[j + 3]!;
+        const wGh = weights.wGh, bGh = weights.bGh;
+        for (let i = 0; i < G3; i++) {
+            let s = bGh[i]!;
+            const rOff = i * G;
+            for (let j = 0; j < G; j += 4) {
+                s += wGh[rOff + j]! * hIn[j]!
+                    + wGh[rOff + j + 1]! * hIn[j + 1]!
+                    + wGh[rOff + j + 2]! * hIn[j + 2]!
+                    + wGh[rOff + j + 3]! * hIn[j + 3]!;
+            }
+            SCRATCH_U_GRU_H[i] = s;
         }
-        SCRATCH_U_GRU_H[i] = s;
-    }
-    for (let k = 0; k < G; k++) {
-        const r = fastSigmoid(SCRATCH_U_GRU_I[k]! + SCRATCH_U_GRU_H[k]!);
-        const z = fastSigmoid(SCRATCH_U_GRU_I[G + k]! + SCRATCH_U_GRU_H[G + k]!);
-        const n = Math.tanh(SCRATCH_U_GRU_I[2 * G + k]! + r * SCRATCH_U_GRU_H[2 * G + k]!);
-        hOut[k] = (1 - z) * n + z * hIn[k]!;
-    }
+        for (let k = 0; k < G; k++) {
+            const r = fastSigmoid(SCRATCH_U_GRU_I[k]! + SCRATCH_U_GRU_H[k]!);
+            const z = fastSigmoid(SCRATCH_U_GRU_I[G + k]! + SCRATCH_U_GRU_H[G + k]!);
+            const n = Math.tanh(SCRATCH_U_GRU_I[2 * G + k]! + r * SCRATCH_U_GRU_H[2 * G + k]!);
+            hOut[k] = (1 - z) * n + z * hIn[k]!;
+        }
 
-    // 3) Residual Block 1: h2 = h1 + centeredRmsNormSiLU(fc2(h1) + fc_g(h_next))
-    // Note: SCRATCH_U_H1 is already packed into the WASM arena / SCRATCH_U_PACK from step 2 (gru_ih)!
-    if (arena && weights.simdW2 && weights.simdWG) {
-        if (!weights.simdWGi) arena.packInputSigns(SCRATCH_U_H1, H);
-        arena.runLayer(weights.simdW2, SCRATCH_U_TMP, false);
-        arena.packInputSigns(hOut, G);
-        arena.runLayer(weights.simdWG, SCRATCH_U_TMP, true);
-    } else {
         runSwarBinLayer(weights.w2Bin, weights.w2Alpha, weights.b2, SCRATCH_U_PACK, H, H, SCRATCH_U_TMP, false);
         packSignBits(hOut, G, SCRATCH_U_PACK_G);
         runSwarBinLayer(weights.wGBin, weights.wGAlpha, undefined, SCRATCH_U_PACK_G, H, G, SCRATCH_U_TMP, true);
-    }
-    centeredRmsNormSiLUInPlace(SCRATCH_U_TMP, H);
-    for (let i = 0; i < H; i++) SCRATCH_U_H2[i] = SCRATCH_U_H1[i]! + SCRATCH_U_TMP[i]!;
+        applyNormJs(SCRATCH_U_TMP, H);
+        SCRATCH_U_V_JS.set(SCRATCH_U_TMP.subarray(0, H), H);
 
-    // 4) Residual Block 2: h3 = h2 + centeredRmsNormSiLU(fc2b(h2))
-    if (arena && weights.simdW2b) {
-        arena.packInputSigns(SCRATCH_U_H2, H);
-        arena.runLayer(weights.simdW2b, SCRATCH_U_TMP, false);
-    } else {
+        combineJs(2, 0);
         packSignBits(SCRATCH_U_H2, H, SCRATCH_U_PACK);
         runSwarBinLayer(weights.w2bBin, weights.w2bAlpha, weights.b2b, SCRATCH_U_PACK, H, H, SCRATCH_U_TMP, false);
-    }
-    centeredRmsNormSiLUInPlace(SCRATCH_U_TMP, H);
-    for (let i = 0; i < H; i++) SCRATCH_U_H2[i] = SCRATCH_U_H2[i]! + SCRATCH_U_TMP[i]!;
+        applyNormJs(SCRATCH_U_TMP, H);
+        SCRATCH_U_V_JS.set(SCRATCH_U_TMP.subarray(0, H), 2 * H);
+        let nSources = 3;
 
-    // 4b) Optional v7 Residual Block 3: h4 = h3 + centeredRmsNormSiLU(fc2c(h3))
-    if (weights.w2cBin && weights.w2cAlpha && weights.b2c) {
-        if (arena && weights.simdW2c) {
-            arena.packInputSigns(SCRATCH_U_H2, H);
-            arena.runLayer(weights.simdW2c, SCRATCH_U_TMP, false);
-        } else {
+        if (weights.w2cBin && weights.w2cAlpha && weights.b2c) {
+            combineJs(3, 1);
             packSignBits(SCRATCH_U_H2, H, SCRATCH_U_PACK);
             runSwarBinLayer(weights.w2cBin, weights.w2cAlpha, weights.b2c, SCRATCH_U_PACK, H, H, SCRATCH_U_TMP, false);
+            applyNormJs(SCRATCH_U_TMP, H);
+            SCRATCH_U_V_JS.set(SCRATCH_U_TMP.subarray(0, H), 3 * H);
+            nSources = 4;
         }
-        centeredRmsNormSiLUInPlace(SCRATCH_U_TMP, H);
-        for (let i = 0; i < H; i++) SCRATCH_U_H2[i] = SCRATCH_U_H2[i]! + SCRATCH_U_TMP[i]!;
+        if (weights.w2dBin && weights.w2dAlpha && weights.b2d) {
+            combineJs(nSources, nSources - 2);
+            packSignBits(SCRATCH_U_H2, H, SCRATCH_U_PACK);
+            runSwarBinLayer(weights.w2dBin, weights.w2dAlpha, weights.b2d, SCRATCH_U_PACK, H, H, SCRATCH_U_TMP, false);
+            applyNormJs(SCRATCH_U_TMP, H);
+            SCRATCH_U_V_JS.set(SCRATCH_U_TMP.subarray(0, H), nSources * H);
+            nSources++;
+        }
+        combineJs(nSources, nSources - 2);
+        hFinalView = SCRATCH_U_H2;
     }
 
-    // 5) Optional Head 0 (5-way Hierarchical Intent) + FiLM modulation on h3
+    // 4d) Optional v14 Block D: Explicit RL 5-Slot TargetPointerHead (4 ships + none/asteroid)
+    if (weights.hasTargetPointer && weights.wTgtQg && weights.wTgtQe && weights.wTgtNone) {
+        const wQg = weights.wTgtQg;
+        const wQe = weights.wTgtQe;
+        const sa = weights.sa;
+        const bSa1 = weights.sab[1] ?? 0;
+        for (let d = 0; d < UNIFIED_ATTN_H; d++) {
+            let q = sa[UNIFIED_ATTN_H + d]!;
+            const oG = d * G;
+            for (let j = 0; j < G; j += 4) {
+                q += wQg[oG + j]! * hOut[j]!
+                    + wQg[oG + j + 1]! * hOut[j + 1]!
+                    + wQg[oG + j + 2]! * hOut[j + 2]!
+                    + wQg[oG + j + 3]! * hOut[j + 3]!;
+            }
+            const oE = d * UNIFIED_CORE_EMB_DIM;
+            for (let j = 0; j < UNIFIED_CORE_EMB_DIM; j += 4) {
+                q += wQe[oE + j]! * SCRATCH_U_CORE_EMB[j]!
+                    + wQe[oE + j + 1]! * SCRATCH_U_CORE_EMB[j + 1]!
+                    + wQe[oE + j + 2]! * SCRATCH_U_CORE_EMB[j + 2]!
+                    + wQe[oE + j + 3]! * SCRATCH_U_CORE_EMB[j + 3]!;
+            }
+            SCRATCH_U_TGT_Q[d] = q;
+        }
+        let validShips = 0;
+        for (let k = 0; k < UNIFIED_MAX_SHIPS; k++) {
+            if (k < shipCnt && obs[shipDataOff + k * UNIFIED_SHIP_DIM + 10]! <= 0.5) {
+                validShips++;
+                let dot = bSa1;
+                const eOff = k * UNIFIED_ATTN_H;
+                for (let d = 0; d < UNIFIED_ATTN_H; d++) {
+                    dot += SCRATCH_U_TGT_Q[d]! * SCRATCH_U_SHIP_EMB[eOff + d]!;
+                }
+                SCRATCH_U_TGT_LOGITS[k] = dot;
+            } else {
+                SCRATCH_U_TGT_LOGITS[k] = -1e9;
+            }
+        }
+        let noneLogit = weights.bTgtNone;
+        const wNone = weights.wTgtNone;
+        for (let j = 0; j < G; j++) noneLogit += wNone[j]! * hOut[j]!;
+        SCRATCH_U_TGT_LOGITS[UNIFIED_MAX_SHIPS] = noneLogit;
+        scratchValidTargetShipCount = validShips;
+
+        let chosenSlot = UNIFIED_MAX_SHIPS;
+        if (intentOpts?.selectTarget) {
+            chosenSlot = intentOpts.selectTarget(SCRATCH_U_TGT_LOGITS, validShips);
+        } else {
+            let bestV = SCRATCH_U_TGT_LOGITS[UNIFIED_MAX_SHIPS]!;
+            for (let k = 0; k < UNIFIED_MAX_SHIPS; k++) {
+                const v = SCRATCH_U_TGT_LOGITS[k]!;
+                if (v > bestV) { bestV = v; chosenSlot = k; }
+            }
+        }
+        scratchSelectedTargetSlot = chosenSlot;
+        scratchSelectedShipIdx = (
+            chosenSlot >= 0
+            && chosenSlot < shipCnt
+            && obs[shipDataOff + chosenSlot * UNIFIED_SHIP_DIM + 10]! <= 0.5
+        ) ? chosenSlot : -1;
+    }
+
+    // 5 & 6) Path A: v14 20 Hz Dual-Router Continuous Soft-MoE (ZERO 500ms lock, ZERO FiLM!)
+    if (
+        weights.hasDualRouter
+        && weights.wNavH && weights.wNavG && weights.wNavCore && weights.bNav
+        && weights.wTacH && weights.wTacG && weights.wTacCore && weights.bTac
+    ) {
+        const invTau = 1 / weights.routerTau;
+        const wNG = weights.wNavG, wNC = weights.wNavCore;
+        const wTG = weights.wTacG, wTC = weights.wTacCore;
+        const evalRouterProbs = (
+            simdH: F32SimdLayerHandle | undefined,
+            wH: Float32Array,
+            bR: Float32Array,
+            wRG: Float32Array,
+            wRC: Float32Array,
+            dstProbs: Float32Array,
+        ): number => {
+            const useS = Boolean(useWasmFast && arena && simdH && hFinalOff >= 0 && weights.simdScores);
+            if (useS && arena && simdH && weights.simdScores) {
+                arena.runF32LayerFromSlot(simdH, hFinalOff, weights.simdScores.off, false);
+            }
+            let maxL = -1e9;
+            let bestM = 0;
+            for (let m = 0; m < UNIFIED_INTENT_DIM; m++) {
+                let s: number;
+                if (useS && weights.simdScores) {
+                    s = weights.simdScores.view[m]!;
+                } else {
+                    s = bR[m]!;
+                    const oH = m * H;
+                    for (let j = 0; j < H; j += 4) {
+                        s += wH[oH + j]! * hFinalView[j]!
+                            + wH[oH + j + 1]! * hFinalView[j + 1]!
+                            + wH[oH + j + 2]! * hFinalView[j + 2]!
+                            + wH[oH + j + 3]! * hFinalView[j + 3]!;
+                    }
+                }
+                const oG = m * G;
+                for (let j = 0; j < G; j += 4) {
+                    s += wRG[oG + j]! * hOut[j]!
+                        + wRG[oG + j + 1]! * hOut[j + 1]!
+                        + wRG[oG + j + 2]! * hOut[j + 2]!
+                        + wRG[oG + j + 3]! * hOut[j + 3]!;
+                }
+                const oC = m * coreDim;
+                for (let j = 0; j < coreDim; j += 4) {
+                    s += wRC[oC + j]! * obs[j]!
+                        + wRC[oC + j + 1]! * obs[j + 1]!
+                        + wRC[oC + j + 2]! * obs[j + 2]!
+                        + wRC[oC + j + 3]! * obs[j + 3]!;
+                }
+                const scaled = s * invTau;
+                dstProbs[m] = scaled;
+                if (scaled > maxL) { maxL = scaled; bestM = m; }
+            }
+            let wSum = 0;
+            for (let m = 0; m < UNIFIED_INTENT_DIM; m++) {
+                const e = Math.exp(Math.max(-30, dstProbs[m]! - maxL));
+                dstProbs[m] = e;
+                wSum += e;
+            }
+            const invS = wSum > 1e-12 ? 1 / wSum : 1 / UNIFIED_INTENT_DIM;
+            for (let m = 0; m < UNIFIED_INTENT_DIM; m++) dstProbs[m] = dstProbs[m]! * invS;
+            return bestM;
+        };
+
+        const domNav = evalRouterProbs(weights.simdWNavH, weights.wNavH, weights.bNav, wNG, wNC, SCRATCH_U_NAV_PROBS);
+        evalRouterProbs(weights.simdWTacH, weights.wTacH, weights.bTac, wTG, wTC, SCRATCH_U_TAC_PROBS);
+
+        // Base flight logits: bFlight + W_flight @ h_out + W_g_out @ h_gru (WASM f32x4!)
+        const useFlWasm = Boolean(useWasmFast && arena && weights.simdWFlight && weights.simdWGOut && weights.simdFlOut && weights.simdGruIn && hFinalOff >= 0);
+        if (useFlWasm && arena && weights.simdWFlight && weights.simdWGOut && weights.simdFlOut && weights.simdGruIn) {
+            arena.runF32LayerFromSlot(weights.simdWFlight, hFinalOff, weights.simdFlOut.off, false);
+            arena.runF32LayerFromSlot(weights.simdWGOut, weights.simdGruIn.off, weights.simdFlOut.off, true);
+        }
+        const wF = weights.wFlight, bF = weights.bFlight, wGO = weights.wGOut, wSk = weights.wSkip;
+        const wIB = weights.wIntFlightBias;
+        const flOutV = weights.simdFlOut?.view;
+        for (let i = 0; i < actDim; i++) {
+            let s: number;
+            if (useFlWasm && flOutV) {
+                s = flOutV[i]!;
+            } else {
+                s = bF[i]!;
+                const offH = i * H;
+                for (let j = 0; j < H; j += 4) {
+                    s += wF[offH + j]! * hFinalView[j]!
+                        + wF[offH + j + 1]! * hFinalView[j + 1]!
+                        + wF[offH + j + 2]! * hFinalView[j + 2]!
+                        + wF[offH + j + 3]! * hFinalView[j + 3]!;
+                }
+                const offG = i * G;
+                for (let j = 0; j < G; j += 4) {
+                    s += wGO[offG + j]! * hOut[j]!
+                        + wGO[offG + j + 1]! * hOut[j + 1]!
+                        + wGO[offG + j + 2]! * hOut[j + 2]!
+                        + wGO[offG + j + 3]! * hOut[j + 3]!;
+                }
+            }
+            const probs = (i === 3 || i === 4 || i === 6) ? SCRATCH_U_TAC_PROBS : SCRATCH_U_NAV_PROBS;
+            for (let k = 0; k < UNIFIED_INTENT_DIM; k++) {
+                const pk = probs[k]!;
+                if (pk < 1e-6) continue;
+                let ks = wIB ? wIB[k * actDim + i]! : 0;
+                const offX = (k * actDim + i) * coreDim;
+                let j = 0;
+                for (; j <= coreDim - 4; j += 4) {
+                    ks += wSk[offX + j]! * obs[j]!
+                        + wSk[offX + j + 1]! * obs[j + 1]!
+                        + wSk[offX + j + 2]! * obs[j + 2]!
+                        + wSk[offX + j + 3]! * obs[j + 3]!;
+                }
+                for (; j < coreDim; j++) ks += wSk[offX + j]! * obs[j]!;
+                s += pk * ks;
+            }
+            SCRATCH_U_RAW_LOGITS[i] = s;
+            outActions[i] = i === 0 ? Math.tanh(s) : fastSigmoid(s);
+        }
+        for (let i = actDim; i < outActions.length; i++) {
+            outActions[i] = 0;
+            if (i < SCRATCH_U_RAW_LOGITS.length) SCRATCH_U_RAW_LOGITS[i] = 0;
+        }
+        return domNav;
+    }
+
+    // 5) Legacy Path B: Optional Head 0 (5-way Hierarchical Intent) + FiLM modulation on hFinal
     let activeIntent = intentOpts ? intentOpts.currentIntent : 0;
-    let hForFlight = SCRATCH_U_H2;
+    let hForFlight = hFinalView;
+    let hForFlightOff = hFinalOff;
     let skipBase = 0;
     let intBiasOff = -1;
     if (weights.hasIntentHead && weights.wIntH && weights.wIntG && weights.bInt && weights.wIntGate && weights.wIntShift) {
         if (!intentOpts || intentOpts.reselect) {
             const wIH = weights.wIntH, wIG = weights.wIntG, bI = weights.bInt;
+            const useIntWasm = Boolean(useWasmFast && arena && weights.simdWIntH && weights.simdScores && hFinalOff >= 0);
+            if (useIntWasm && arena && weights.simdWIntH && weights.simdScores) {
+                arena.runF32LayerFromSlot(weights.simdWIntH, hFinalOff, weights.simdScores.off, false);
+            }
             let bestI = 0;
             let bestV = -1e9;
             for (let m = 0; m < UNIFIED_INTENT_DIM; m++) {
-                let s = bI[m]!;
-                const oH = m * H;
-                for (let j = 0; j < H; j += 4) {
-                    s += wIH[oH + j]! * SCRATCH_U_H2[j]!
-                        + wIH[oH + j + 1]! * SCRATCH_U_H2[j + 1]!
-                        + wIH[oH + j + 2]! * SCRATCH_U_H2[j + 2]!
-                        + wIH[oH + j + 3]! * SCRATCH_U_H2[j + 3]!;
+                let s: number;
+                if (useIntWasm && weights.simdScores) {
+                    s = weights.simdScores.view[m]!;
+                } else {
+                    s = bI[m]!;
+                    const oH = m * H;
+                    for (let j = 0; j < H; j += 4) {
+                        s += wIH[oH + j]! * hFinalView[j]!
+                            + wIH[oH + j + 1]! * hFinalView[j + 1]!
+                            + wIH[oH + j + 2]! * hFinalView[j + 2]!
+                            + wIH[oH + j + 3]! * hFinalView[j + 3]!;
+                    }
                 }
                 const oG = m * G;
                 for (let j = 0; j < G; j += 4) {
@@ -1124,36 +1726,48 @@ export function evalUnifiedFlightPolicy(
         const wSh = weights.wIntShift;
         if (wGateScaled) {
             for (let j = 0; j < H; j++) {
-                SCRATCH_U_TMP[j] = SCRATCH_U_H2[j]! * wGateScaled[gOff + j]! + wSh[gOff + j]!;
+                hFinalView[j] = hFinalView[j]! * wGateScaled[gOff + j]! + wSh[gOff + j]!;
             }
         } else {
             const wGate = weights.wIntGate;
             for (let j = 0; j < H; j++) {
-                SCRATCH_U_TMP[j] = SCRATCH_U_H2[j]! * (0.5 + fastSigmoid(wGate[gOff + j]!)) + wSh[gOff + j]!;
+                hFinalView[j] = hFinalView[j]! * (0.5 + fastSigmoid(wGate[gOff + j]!)) + wSh[gOff + j]!;
             }
         }
-        hForFlight = SCRATCH_U_TMP;
+        hForFlight = hFinalView;
+        hForFlightOff = hFinalOff;
         skipBase = activeIntent * actDim * coreDim;
         if (weights.wIntFlightBias) intBiasOff = activeIntent * actDim;
     }
 
     // 6) Head 1: Flight Head + Direct Continuous GRU Skip + Direct Core Skip
+    const useFlWasmLegacy = Boolean(useWasmFast && arena && weights.simdWFlight && weights.simdWGOut && weights.simdFlOut && weights.simdGruIn && hForFlightOff >= 0);
+    if (useFlWasmLegacy && arena && weights.simdWFlight && weights.simdWGOut && weights.simdFlOut && weights.simdGruIn) {
+        arena.runF32LayerFromSlot(weights.simdWFlight, hForFlightOff, weights.simdFlOut.off, false);
+        arena.runF32LayerFromSlot(weights.simdWGOut, weights.simdGruIn.off, weights.simdFlOut.off, true);
+    }
     const wF = weights.wFlight, bF = weights.bFlight, wGO = weights.wGOut, wSk = weights.wSkip;
+    const flOutV = weights.simdFlOut?.view;
     for (let i = 0; i < actDim; i++) {
-        let s = bF[i]! + (intBiasOff >= 0 ? weights.wIntFlightBias![intBiasOff + i]! : 0);
-        const offH = i * H;
-        for (let j = 0; j < H; j += 4) {
-            s += wF[offH + j]! * hForFlight[j]!
-                + wF[offH + j + 1]! * hForFlight[j + 1]!
-                + wF[offH + j + 2]! * hForFlight[j + 2]!
-                + wF[offH + j + 3]! * hForFlight[j + 3]!;
-        }
-        const offG = i * G;
-        for (let j = 0; j < G; j += 4) {
-            s += wGO[offG + j]! * hOut[j]!
-                + wGO[offG + j + 1]! * hOut[j + 1]!
-                + wGO[offG + j + 2]! * hOut[j + 2]!
-                + wGO[offG + j + 3]! * hOut[j + 3]!;
+        let s: number;
+        if (useFlWasmLegacy && flOutV) {
+            s = flOutV[i]! + (intBiasOff >= 0 ? weights.wIntFlightBias![intBiasOff + i]! : 0);
+        } else {
+            s = bF[i]! + (intBiasOff >= 0 ? weights.wIntFlightBias![intBiasOff + i]! : 0);
+            const offH = i * H;
+            for (let j = 0; j < H; j += 4) {
+                s += wF[offH + j]! * hForFlight[j]!
+                    + wF[offH + j + 1]! * hForFlight[j + 1]!
+                    + wF[offH + j + 2]! * hForFlight[j + 2]!
+                    + wF[offH + j + 3]! * hForFlight[j + 3]!;
+            }
+            const offG = i * G;
+            for (let j = 0; j < G; j += 4) {
+                s += wGO[offG + j]! * hOut[j]!
+                    + wGO[offG + j + 1]! * hOut[j + 1]!
+                    + wGO[offG + j + 2]! * hOut[j + 2]!
+                    + wGO[offG + j + 3]! * hOut[j + 3]!;
+            }
         }
         const offX = skipBase + i * coreDim;
         let j = 0;
@@ -1246,6 +1860,11 @@ export interface UnifiedShopDecisionHook {
         botId: string,
         intentLogits: Float32Array,
     ) => number;
+    onSelectTarget?: (
+        botId: string,
+        tgtLogits: Float32Array,
+        validShipCount: number,
+    ) => number;
     recordFullObs344?: boolean;
     onFlightDecision?: (
         botId: string,
@@ -1256,6 +1875,8 @@ export interface UnifiedShopDecisionHook {
         intent: number,
         intentReselected: boolean,
         intentLogits: Float32Array,
+        targetSlot?: number,
+        validTargetShipCount?: number,
     ) => void;
 }
 
@@ -1698,6 +2319,7 @@ export interface UnifiedObsPackParams {
     readonly marketMultiplierForPlanet?: (planetId: string, commodity: string) => number;
     readonly dyingHazards?: readonly UnifiedDyingHazardSummary[];
     readonly currentTargetUuid?: string;
+    readonly useTargetUuidLead?: boolean;
     readonly obsDim?: number;
     readonly veinReserves?: PlanetaryVeinReserveState;
     readonly selfShipData?: ShipData;
@@ -2225,6 +2847,7 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
     let nearestHostileUuid: string | undefined;
     let maxNearbyThreatRating = 0;
     let leadPicked = false;
+    let leadMatchedCurrent = false;
     for (let k = 0; k < sCnt; k++) {
         const hs = p.hostileShips[SCRATCH_U_SP_IDX[k]!]!;
         SCRATCH_U_SHIP_UUIDS[k] = hs.uuid;
@@ -2267,8 +2890,12 @@ export function packUnifiedFfaObservation(p: UnifiedObsPackParams): {
             out[b + 10] = isInvuln;
             out[b + 11] = enemyAimingAtMe;
         }
-        if ((isV4 && !leadPicked && isInvuln === 0) || (!isV4 && k === 0)) {
+        const matchesCurrentTarget = Boolean(
+            p.useTargetUuidLead && p.currentTargetUuid && hs.uuid === p.currentTargetUuid && isInvuln === 0,
+        );
+        if (matchesCurrentTarget || (!leadMatchedCurrent && ((isV4 && !leadPicked && isInvuln === 0) || (!isV4 && k === 0)))) {
             leadPicked = true;
+            if (matchesCurrentTarget) leadMatchedCurrent = true;
             const tLead = Math.min(1.6, dist / shotSpeed);
             const ldx = dx + dvx * tLead;
             const ldy = dy + dvy * tLead;

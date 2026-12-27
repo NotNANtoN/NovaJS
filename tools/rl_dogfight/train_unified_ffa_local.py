@@ -164,8 +164,16 @@ def rms_norm_silu(x: torch.Tensor) -> torch.Tensor:
     return F.silu(x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-5))
 
 
+def post_centered_rms_norm_silu(x: torch.Tensor) -> torch.Tensor:
+    """Block A (v14): RMSNorm -> SiLU -> CenteredRMSNorm => exact mean=0, rms=1 at every block output!"""
+    y = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+    vt = F.silu(y)
+    vm = vt - vt.mean(dim=-1, keepdim=True)
+    return vm * torch.rsqrt(vm.pow(2).mean(dim=-1, keepdim=True) + 1e-5)
+
+
 class UnifiedFfaPureBitNet(nn.Module):
-    """Single Unified Zero-STE Pure-BitNet Brain (R=256..512, GRU-32..64, 3 event-triggered heads)."""
+    """Single Unified Zero-STE Pure-BitNet Brain (R=256..512, GRU-32..64, v13 & v14-AttnRes4)."""
 
     def __init__(
         self,
@@ -184,6 +192,11 @@ class UnifiedFfaPureBitNet(nn.Module):
         morris_snr: bool = False,
         ppg_aux: bool = False,
         simbav2_critics: bool = False,
+        post_center_norm: bool = False,
+        attn_res: bool = False,
+        dual_router: bool = False,
+        router_tau: float = 1.0,
+        target_pointer: bool = False,
     ):
         super().__init__()
         self.res_h = res_h
@@ -201,6 +214,11 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.morris_snr = morris_snr
         self.ppg_aux = ppg_aux
         self.simbav2_critics = simbav2_critics
+        self.post_center_norm = bool(post_center_norm)
+        self.attn_res = bool(attn_res)
+        self.dual_router = bool(dual_router)
+        self.router_tau = float(max(0.05, router_tau))
+        self.target_pointer = bool(target_pointer)
         self.shop_cat_critic = bool(simbav2_critics and v13)
         self.hl_codec = HLGaussCodec(num_bins=51, v_min=-4.0, v_max=4.5, sigma_ratio=0.75) if hl_gauss else None
         self.use_phase_critic = bool(hl_gauss or dtvb_smdp)
@@ -272,14 +290,62 @@ class UnifiedFfaPureBitNet(nn.Module):
         self.fc_g = PureBitLinear(gru_h, res_h, bias=False, **kw)
         self.fc2b = PureBitLinear(res_h, res_h, bias=True, **kw)
         self.fc2c = PureBitLinear(res_h, res_h, bias=True, **kw) if depth >= 3 else None
+        self.fc2d = PureBitLinear(res_h, res_h, bias=True, **kw) if depth >= 4 else None
 
-        # Head 0: 5-way Hierarchical Intent Head + FiLM Gating on h3 + Direct Core Skip (ZERO STE!)
-        self.int_h = nn.Linear(res_h, UNIFIED_INTENT_DIM)
-        self.int_g = nn.Linear(gru_h, UNIFIED_INTENT_DIM, bias=False)
-        self.int_core = nn.Linear(self.core_dim, UNIFIED_INTENT_DIM, bias=False)
-        nn.init.normal_(self.int_core.weight, mean=0.0, std=0.04)
-        self.int_gate = nn.Parameter(torch.zeros(UNIFIED_INTENT_DIM, res_h))
-        self.int_shift = nn.Parameter(torch.zeros(UNIFIED_INTENT_DIM, res_h))
+        # Optional v14 Block B: Full Depth-Wise Attention Residuals (FullAttnRes)
+        if self.attn_res:
+            self.attn_res_sites = int(depth)
+            self.attn_res_q = nn.Parameter(torch.zeros(self.attn_res_sites, res_h))
+            self.attn_res_b = nn.ParameterList([
+                nn.Parameter(torch.zeros(s + 2)) for s in range(self.attn_res_sites)
+            ])
+        else:
+            self.attn_res_sites = 0
+            self.attn_res_q = None
+            self.attn_res_b = None
+
+        # Optional v14 Block D: Explicit RL 5-Slot TargetPointerHead (residual on sa[1])
+        if self.target_pointer:
+            self.tgt_qg = nn.Linear(gru_h, UNIFIED_ATTN_H, bias=False)
+            self.tgt_qe = nn.Linear(UNIFIED_CORE_EMB_DIM, UNIFIED_ATTN_H, bias=False)
+            self.tgt_none = nn.Linear(gru_h, 1, bias=True)
+            nn.init.zeros_(self.tgt_qg.weight)
+            nn.init.zeros_(self.tgt_qe.weight)
+            nn.init.zeros_(self.tgt_none.weight)
+            nn.init.constant_(self.tgt_none.bias, -6.0)
+        else:
+            self.tgt_qg = None
+            self.tgt_qe = None
+            self.tgt_none = None
+
+        # Head 0: Either v14 20 Hz Continuous Dual-Router Soft-MoE OR legacy 5-way Hierarchical Intent + FiLM
+        if self.dual_router:
+            self.nav_h = nn.Linear(res_h, UNIFIED_INTENT_DIM)
+            self.nav_g = nn.Linear(gru_h, UNIFIED_INTENT_DIM, bias=False)
+            self.nav_core = nn.Linear(self.core_dim, UNIFIED_INTENT_DIM, bias=False)
+            self.tac_h = nn.Linear(res_h, UNIFIED_INTENT_DIM)
+            self.tac_g = nn.Linear(gru_h, UNIFIED_INTENT_DIM, bias=False)
+            self.tac_core = nn.Linear(self.core_dim, UNIFIED_INTENT_DIM, bias=False)
+            nn.init.normal_(self.nav_core.weight, mean=0.0, std=0.04)
+            nn.init.normal_(self.tac_core.weight, mean=0.0, std=0.04)
+            self.int_h = None
+            self.int_g = None
+            self.int_core = None
+            self.int_gate = None
+            self.int_shift = None
+        else:
+            self.nav_h = None
+            self.nav_g = None
+            self.nav_core = None
+            self.tac_h = None
+            self.tac_g = None
+            self.tac_core = None
+            self.int_h = nn.Linear(res_h, UNIFIED_INTENT_DIM)
+            self.int_g = nn.Linear(gru_h, UNIFIED_INTENT_DIM, bias=False)
+            self.int_core = nn.Linear(self.core_dim, UNIFIED_INTENT_DIM, bias=False)
+            nn.init.normal_(self.int_core.weight, mean=0.0, std=0.04)
+            self.int_gate = nn.Parameter(torch.zeros(UNIFIED_INTENT_DIM, res_h))
+            self.int_shift = nn.Parameter(torch.zeros(UNIFIED_INTENT_DIM, res_h))
         self.int_flight_bias = nn.Parameter(torch.zeros(UNIFIED_INTENT_DIM, self.flight_act_dim))
 
         # Head 1: Flight Head + Direct Continuous GRU Skip + Per-Intent Core Skip
@@ -329,7 +395,82 @@ class UnifiedFfaPureBitNet(nn.Module):
         layers = [self.fc1, self.gru_ih, self.fc2, self.fc_g, self.fc2b]
         if self.fc2c is not None:
             layers.append(self.fc2c)
+        if self.fc2d is not None:
+            layers.append(self.fc2d)
         return layers
+
+    def _trunk_norm_act(self, x: torch.Tensor) -> torch.Tensor:
+        if self.post_center_norm:
+            return post_centered_rms_norm_silu(x)
+        return centered_rms_norm_silu(x)
+
+    def _attnres_combine(self, vs: list[torch.Tensor], site_idx: int) -> torch.Tensor:
+        assert self.attn_res_q is not None and self.attn_res_b is not None
+        V = torch.stack(vs, dim=1)  # [N, K, H]
+        q = self.attn_res_q[site_idx]  # [H]
+        b = self.attn_res_b[site_idx]  # [K]
+        scores = torch.matmul(V, q) + b  # [N, K]
+        alpha = torch.softmax(scores, dim=-1)  # [N, K]
+        return (V * alpha.unsqueeze(-1)).sum(dim=1)  # [N, H]
+
+    def _compute_target_logits(
+        self,
+        obs_flat: torch.Tensor,
+        h_gru_flat: torch.Tensor,
+        core_emb_flat: torch.Tensor,
+        ship_emb_flat: torch.Tensor,
+    ) -> torch.Tensor:
+        assert self.tgt_qg is not None and self.tgt_qe is not None and self.tgt_none is not None
+        N = obs_flat.shape[0]
+        q = self.sa.weight[1].unsqueeze(0) + self.tgt_qg(h_gru_flat) + self.tgt_qe(core_emb_flat)  # [N, 16]
+        s_logits = torch.bmm(ship_emb_flat, q.unsqueeze(-1)).squeeze(-1) + self.sa.bias[1]  # [N, 4]
+        cnt = obs_flat[:, self.ship_cnt_off].clamp(0, UNIFIED_MAX_SHIPS).long()
+        k_rng = torch.arange(UNIFIED_MAX_SHIPS, device=obs_flat.device).unsqueeze(0)
+        items = obs_flat[:, self.ship_data_off : self.ship_data_off + UNIFIED_MAX_SHIPS * UNIFIED_SHIP_DIM].view(N, UNIFIED_MAX_SHIPS, UNIFIED_SHIP_DIM)
+        valid_ship = (k_rng < cnt.unsqueeze(1)) & (items[:, :, 10] <= 0.5)
+        s_logits = s_logits.masked_fill(~valid_ship, -1e9)
+        none_lg = self.tgt_none(h_gru_flat)  # [N, 1]
+        return torch.cat([s_logits, none_lg], dim=-1)  # [N, 5]
+
+    def _eval_flight_head(
+        self,
+        h_out_flat: torch.Tensor,
+        hs_flat: torch.Tensor,
+        core_flat: torch.Tensor,
+        it_flat: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if self.dual_router:
+            assert self.nav_h is not None and self.nav_g is not None and self.nav_core is not None
+            assert self.tac_h is not None and self.tac_g is not None and self.tac_core is not None
+            inv_tau = 1.0 / max(0.05, self.router_tau)
+            p_nav = torch.softmax((self.nav_h(h_out_flat) + self.nav_g(hs_flat) + self.nav_core(core_flat)) * inv_tau, dim=-1)  # [N, 5]
+            p_tac = torch.softmax((self.tac_h(h_out_flat) + self.tac_g(hs_flat) + self.tac_core(core_flat)) * inv_tau, dim=-1)  # [N, 5]
+            # Per-expert skip logits [N, 5, A]
+            # fc_skip: [5, A, C], core_flat: [N, C] -> einsum("kac,nc->nka")
+            skip_all = torch.einsum("kac,nc->nka", self.fc_skip, core_flat) + self.int_flight_bias.unsqueeze(0)
+            # Nav group: actions [0, 1, 2, 5]; Combat/Util group: actions [3, 4, 6]
+            w_nav = p_nav.unsqueeze(-1)  # [N, 5, 1]
+            w_tac = p_tac.unsqueeze(-1)  # [N, 5, 1]
+            A = self.flight_act_dim
+            tac_mask = torch.zeros(A, device=h_out_flat.device, dtype=h_out_flat.dtype)
+            for ai in (3, 4, 6):
+                if ai < A:
+                    tac_mask[ai] = 1.0
+            w_blend = w_nav * (1.0 - tac_mask.view(1, 1, A)) + w_tac * tac_mask.view(1, 1, A)
+            skip_out = (skip_all * w_blend).sum(dim=1)  # [N, A]
+            logits_flat = self.fc_flight(h_out_flat) + self.fc_g_out(hs_flat) + skip_out
+            return logits_flat, None
+        assert self.int_h is not None and self.int_g is not None and self.int_core is not None
+        assert self.int_gate is not None and self.int_shift is not None
+        int_logits_flat = self.int_h(h_out_flat) + self.int_g(hs_flat) + self.int_core(core_flat)
+        if it_flat is None:
+            it_flat = int_logits_flat.argmax(dim=-1)
+        gate = 0.5 + torch.sigmoid(self.int_gate[it_flat])
+        shift = self.int_shift[it_flat]
+        h_fl = h_out_flat * gate + shift
+        skip_out = torch.bmm(self.fc_skip[it_flat], core_flat.unsqueeze(-1)).squeeze(-1)
+        logits_flat = self.fc_flight(h_fl) + self.fc_g_out(hs_flat) + skip_out + self.int_flight_bias[it_flat]
+        return logits_flat, int_logits_flat
 
     def critic_params(self):
         params = (
@@ -359,7 +500,7 @@ class UnifiedFfaPureBitNet(nn.Module):
         att = (emb * aw.unsqueeze(-1)).sum(dim=1) * any_f
         return mx, att
 
-    def _enc_set2(self, obs, cnt_off, data_off, max_n, item_d, l1, l2, la):
+    def _enc_set2(self, obs, cnt_off, data_off, max_n, item_d, l1, l2, la, return_emb: bool = False):
         B = obs.shape[0]
         cnt = obs[:, cnt_off].clamp(0, max_n).long()
         items = obs[:, data_off : data_off + max_n * item_d].view(B, max_n, item_d)
@@ -371,13 +512,19 @@ class UnifiedFfaPureBitNet(nn.Module):
         aw = torch.softmax(la(emb).masked_fill(~msk.unsqueeze(-1), -1e9), dim=1) * msk.unsqueeze(-1).float()
         a0 = (emb * aw[:, :, 0:1]).sum(dim=1) * any_f
         a1 = (emb * aw[:, :, 1:2]).sum(dim=1) * any_f
+        if return_emb:
+            return mx, a0, a1, emb
         return mx, a0, a1
 
-    def encode_trunk(self, obs: torch.Tensor) -> torch.Tensor:
+    def encode_trunk(self, obs: torch.Tensor, return_target_ctx: bool = False):
         B = obs.shape[0]
         core = obs[:, :self.core_dim]
         core_emb = centered_rms_norm_silu(self.core_enc(core))
-        sm, sa0, sa1 = self._enc_set2(obs, self.ship_cnt_off, self.ship_data_off, UNIFIED_MAX_SHIPS, UNIFIED_SHIP_DIM, self.s1, self.s2, self.sa)
+        if return_target_ctx:
+            sm, sa0, sa1, ship_emb = self._enc_set2(obs, self.ship_cnt_off, self.ship_data_off, UNIFIED_MAX_SHIPS, UNIFIED_SHIP_DIM, self.s1, self.s2, self.sa, return_emb=True)
+        else:
+            sm, sa0, sa1 = self._enc_set2(obs, self.ship_cnt_off, self.ship_data_off, UNIFIED_MAX_SHIPS, UNIFIED_SHIP_DIM, self.s1, self.s2, self.sa)
+            ship_emb = None
         pm, pa0, pa1 = self._enc_set2(obs, self.proj_cnt_off, self.proj_data_off, UNIFIED_MAX_PROJS, UNIFIED_PROJ_DIM, self.p1, self.p2, self.pa)
         am, aa = self._enc_set1(obs, self.ast_cnt_off, self.ast_data_off, UNIFIED_MAX_ASTS, UNIFIED_AST_DIM, self.a1, self.a2, self.aa)
         om, oa = self._enc_set1(obs, self.ore_cnt_off, self.ore_data_off, UNIFIED_MAX_ORES, UNIFIED_ORE_DIM, self.o1, self.o2, self.oa)
@@ -392,12 +539,46 @@ class UnifiedFfaPureBitNet(nn.Module):
         z = torch.cat([core_emb, sm, sa0, sa1, pm, pa0, pa1, am, aa, om, oa, plm, pla, r_quad], dim=-1)
         if self.z_bias is not None:
             z = z + self.z_bias
+        if return_target_ctx:
+            return z, core_emb, ship_emb
         return z
 
+    def _run_trunk_blocks(self, h1_flat: torch.Tensor, h1_in: torch.Tensor, hs_in: torch.Tensor) -> torch.Tensor:
+        v0 = h1_flat
+        v1 = self._trunk_norm_act(self.fc2(h1_in) + self.fc_g(hs_in))
+        if self.attn_res:
+            vs = [v0, v1]
+            h_in2 = self._attnres_combine(vs, 0)
+            v2 = self._trunk_norm_act(self.fc2b(bl_sign_in(h_in2, self.training) if self.bl_sign else h_in2))
+            vs.append(v2)
+            site = 1
+            if self.fc2c is not None:
+                h_in3 = self._attnres_combine(vs, site)
+                v3 = self._trunk_norm_act(self.fc2c(bl_sign_in(h_in3, self.training) if self.bl_sign else h_in3))
+                vs.append(v3)
+                site += 1
+            if self.fc2d is not None:
+                h_in4 = self._attnres_combine(vs, site)
+                v4 = self._trunk_norm_act(self.fc2d(bl_sign_in(h_in4, self.training) if self.bl_sign else h_in4))
+                vs.append(v4)
+                site += 1
+            return self._attnres_combine(vs, site)
+        h_cur = v0 + v1
+        h_cur = h_cur + self._trunk_norm_act(self.fc2b(bl_sign_in(h_cur, self.training) if self.bl_sign else h_cur))
+        if self.fc2c is not None:
+            h_cur = h_cur + self._trunk_norm_act(self.fc2c(bl_sign_in(h_cur, self.training) if self.bl_sign else h_cur))
+        if self.fc2d is not None:
+            h_cur = h_cur + self._trunk_norm_act(self.fc2d(bl_sign_in(h_cur, self.training) if self.bl_sign else h_cur))
+        return h_cur
+
     def step_flight(self, obs: torch.Tensor, h_prev: torch.Tensor, intent_idx: torch.Tensor | None = None):
-        z = self.encode_trunk(obs)
+        if self.target_pointer:
+            z, core_emb, ship_emb = self.encode_trunk(obs, return_target_ctx=True)
+        else:
+            z = self.encode_trunk(obs)
+            core_emb = ship_emb = None
         z_in = bl_sign_in(z, self.training) if self.bl_sign else z
-        h1 = centered_rms_norm_silu(self.fc1(z_in))
+        h1 = self._trunk_norm_act(self.fc1(z_in))
         h1_in = bl_sign_in(h1, self.training) if self.bl_sign else h1
         gi = self.gru_ih(h1_in)
         gh = self.gru_hh(h_prev)
@@ -407,23 +588,14 @@ class UnifiedFfaPureBitNet(nn.Module):
         n = torch.tanh(gi[:, 2 * G :] + r * gh[:, 2 * G :])
         h_next = (1.0 - zg) * n + zg * h_prev
         h_next_in = bl_sign_in(h_next, self.training) if self.bl_sign else h_next
-        h2 = h1 + centered_rms_norm_silu(self.fc2(h1_in) + self.fc_g(h_next_in))
-        h2_in = bl_sign_in(h2, self.training) if self.bl_sign else h2
-        h3 = h2 + centered_rms_norm_silu(self.fc2b(h2_in))
-        if self.fc2c is not None:
-            h3_in = bl_sign_in(h3, self.training) if self.bl_sign else h3
-            h3 = h3 + centered_rms_norm_silu(self.fc2c(h3_in))
-
-        int_logits = self.int_h(h3) + self.int_g(h_next) + self.int_core(obs[:, :self.core_dim])
-        if intent_idx is None:
-            intent_idx = int_logits.argmax(dim=-1)
-        gate = 0.5 + torch.sigmoid(self.int_gate[intent_idx])
-        shift = self.int_shift[intent_idx]
-        h_fl = h3 * gate + shift
-        skip_w = self.fc_skip[intent_idx]  # [B, act_dim, core_dim]
-        skip_out = torch.bmm(skip_w, obs[:, :self.core_dim].unsqueeze(-1)).squeeze(-1)
-        logits = self.fc_flight(h_fl) + self.fc_g_out(h_next) + skip_out + self.int_flight_bias[intent_idx]
-        self._last_h3 = h3
+        h_out = self._run_trunk_blocks(h1, h1_in, h_next_in)
+        logits, int_logits = self._eval_flight_head(h_out, h_next, obs[:, :self.core_dim], intent_idx)
+        self._last_h3 = h_out
+        self._last_tgt_logits = (
+            self._compute_target_logits(obs, h_next, core_emb, ship_emb)
+            if (self.target_pointer and core_emb is not None and ship_emb is not None)
+            else None
+        )
         return logits, int_logits, h_next, z
 
     def forward_flight_seq(
@@ -434,6 +606,7 @@ class UnifiedFfaPureBitNet(nn.Module):
         intent_seq: torch.Tensor | None = None,
         burn_in: int = 0,
         return_h3: bool = False,
+        return_tgt: bool = False,
     ):
         """Vectorized batched sequence forward: encodes [B*T] in ONE pass, skips post-GRU trunk in burn_in!"""
         B, T_tot, O = obs_seq.shape
@@ -443,7 +616,7 @@ class UnifiedFfaPureBitNet(nn.Module):
             with torch.no_grad():
                 obs_bi = obs_seq[:, :burn_in].reshape(B * burn_in, O)
                 z_bi = self.encode_trunk(obs_bi)
-                h1_bi = centered_rms_norm_silu(self.fc1(z_bi))
+                h1_bi = self._trunk_norm_act(self.fc1(z_bi))
                 gi_bi = self.gru_ih(h1_bi).view(B, burn_in, 3 * G)
                 for t in range(burn_in):
                     h = h * (1.0 - new_ep_seq[:, t : t + 1])
@@ -461,9 +634,13 @@ class UnifiedFfaPureBitNet(nn.Module):
         for l in morris_ls:
             l.grad_accum_time_scale = float(T)
         try:
-            z_flat = self.encode_trunk(obs_act)
+            if self.target_pointer:
+                z_flat, core_emb_flat, ship_emb_flat = self.encode_trunk(obs_act, return_target_ctx=True)
+            else:
+                z_flat = self.encode_trunk(obs_act)
+                core_emb_flat = ship_emb_flat = None
             z_in = bl_sign_in(z_flat, self.training) if self.bl_sign else z_flat
-            h1_flat = centered_rms_norm_silu(self.fc1(z_in))
+            h1_flat = self._trunk_norm_act(self.fc1(z_in))
             h1_in = bl_sign_in(h1_flat, self.training) if self.bl_sign else h1_flat
             gi_all = self.gru_ih(h1_in).view(B, T, 3 * G)
 
@@ -481,33 +658,29 @@ class UnifiedFfaPureBitNet(nn.Module):
             hs_flat = hs.reshape(B * T, G)
             hs_in = bl_sign_in(hs_flat, self.training) if self.bl_sign else hs_flat
 
-            h2_flat = h1_flat + centered_rms_norm_silu(self.fc2(h1_in) + self.fc_g(hs_in))
-            h2_in = bl_sign_in(h2_flat, self.training) if self.bl_sign else h2_flat
-            h3_flat = h2_flat + centered_rms_norm_silu(self.fc2b(h2_in))
-            if self.fc2c is not None:
-                h3_in = bl_sign_in(h3_flat, self.training) if self.bl_sign else h3_flat
-                h3_flat = h3_flat + centered_rms_norm_silu(self.fc2c(h3_in))
+            h3_flat = self._run_trunk_blocks(h1_flat, h1_in, hs_in)
         finally:
             for l in morris_ls:
                 l.grad_accum_time_scale = 1.0
 
         core_flat = obs_act[:, :self.core_dim]
-        int_logits_flat = self.int_h(h3_flat) + self.int_g(hs_flat) + self.int_core(core_flat)
-        if intent_seq is not None:
-            it_flat = intent_seq[:, burn_in:].reshape(B * T)
-        else:
-            it_flat = int_logits_flat.argmax(dim=-1)
-        gate = 0.5 + torch.sigmoid(self.int_gate[it_flat])
-        shift = self.int_shift[it_flat]
-        h_fl = h3_flat * gate + shift
-        skip_out = torch.bmm(self.fc_skip[it_flat], core_flat.unsqueeze(-1)).squeeze(-1)
-        logits_flat = self.fc_flight(h_fl) + self.fc_g_out(hs_flat) + skip_out + self.int_flight_bias[it_flat]
+        it_flat = intent_seq[:, burn_in:].reshape(B * T) if (intent_seq is not None and not self.dual_router) else None
+        logits_flat, int_logits_flat = self._eval_flight_head(h3_flat, hs_flat, core_flat, it_flat)
+        tgt_logits = (
+            self._compute_target_logits(obs_act, hs_flat, core_emb_flat, ship_emb_flat).view(B, T, UNIFIED_MAX_SHIPS + 1)
+            if (self.target_pointer and core_emb_flat is not None and ship_emb_flat is not None)
+            else None
+        )
 
         logits = logits_flat.view(B, T, self.flight_act_dim)
-        ilg = int_logits_flat.view(B, T, UNIFIED_INTENT_DIM)
+        ilg = int_logits_flat.view(B, T, UNIFIED_INTENT_DIM) if int_logits_flat is not None else None
         zs = z_flat.view(B, T, -1)
+        if return_h3 and return_tgt:
+            return logits, ilg, hs, zs, h3_flat.view(B, T, self.res_h), tgt_logits
         if return_h3:
             return logits, ilg, hs, zs, h3_flat.view(B, T, self.res_h)
+        if return_tgt:
+            return logits, ilg, hs, zs, tgt_logits
         return logits, ilg, hs, zs
 
     def dock_logit(self, h: torch.Tensor, dock_obs: torch.Tensor) -> torch.Tensor:
@@ -694,12 +867,70 @@ class UnifiedFfaPureBitNet(nn.Module):
         wgb, wga = pack_bin(self.fc_g)
         w2bb, w2ba = pack_bin(self.fc2b)
         w2cb, w2ca = pack_bin(self.fc2c) if self.fc2c is not None else (None, None)
+        w2db, w2da = pack_bin(self.fc2d) if self.fc2d is not None else (None, None)
 
-        wih, sc_wih = q16(self.int_h.weight)
-        wig, sc_wig = q16(self.int_g.weight)
-        wic, sc_wic = q16(self.int_core.weight)
-        wigate, sc_wigate = q16(self.int_gate)
-        wishift, sc_wishift = q16(self.int_shift)
+        extra_v14: dict[str, Any] = {}
+        if self.post_center_norm:
+            extra_v14["postCenterNorm"] = True
+        if self.fc2d is not None and w2db is not None and w2da is not None:
+            extra_v14["w2dBin"] = w2db
+            extra_v14["w2dAlpha"] = w2da
+            extra_v14["b2d"] = r4(self.fc2d.bias)
+        if self.attn_res and self.attn_res_q is not None and self.attn_res_b is not None:
+            aq, sc_aq = q16(self.attn_res_q)
+            extra_v14["hasAttnRes"] = True
+            extra_v14["attnResSites"] = self.attn_res_sites
+            extra_v14["scaleAttnResQ"] = sc_aq
+            extra_v14["attnResQ"] = aq
+            extra_v14["attnResB"] = [round(float(x), 5) for p in self.attn_res_b for x in p.detach().cpu().numpy().ravel()]
+        if self.target_pointer and self.tgt_qg is not None and self.tgt_qe is not None and self.tgt_none is not None:
+            tqg, sc_tqg = q16(self.tgt_qg.weight)
+            tqe, sc_tqe = q16(self.tgt_qe.weight)
+            extra_v14["hasTargetPointer"] = True
+            extra_v14["scaleWTgtQg"] = sc_tqg
+            extra_v14["wTgtQg"] = tqg
+            extra_v14["scaleWTgtQe"] = sc_tqe
+            extra_v14["wTgtQe"] = tqe
+            extra_v14["wTgtNone"] = r4(self.tgt_none.weight)
+            extra_v14["bTgtNone"] = round(float(self.tgt_none.bias.item()), 5)
+
+        if self.dual_router and self.nav_h is not None and self.nav_g is not None and self.nav_core is not None and self.tac_h is not None and self.tac_g is not None and self.tac_core is not None:
+            wnh, sc_wnh = q16(self.nav_h.weight)
+            wng, sc_wng = q16(self.nav_g.weight)
+            wnc, sc_wnc = q16(self.nav_core.weight)
+            wth, sc_wth = q16(self.tac_h.weight)
+            wtg, sc_wtg = q16(self.tac_g.weight)
+            wtc, sc_wtc = q16(self.tac_core.weight)
+            head0_payload = {
+                "hasDualRouter": True,
+                "routerTau": round(float(self.router_tau), 5),
+                "scaleWNavH": sc_wnh, "wNavH": wnh,
+                "scaleWNavG": sc_wng, "wNavG": wng,
+                "scaleWNavCore": sc_wnc, "wNavCore": wnc,
+                "bNav": r4(self.nav_h.bias),
+                "scaleWTacH": sc_wth, "wTacH": wth,
+                "scaleWTacG": sc_wtg, "wTacG": wtg,
+                "scaleWTacCore": sc_wtc, "wTacCore": wtc,
+                "bTac": r4(self.tac_h.bias),
+                "wIntFlightBias": r4(self.int_flight_bias),
+            }
+        else:
+            assert self.int_h is not None and self.int_g is not None and self.int_core is not None and self.int_gate is not None and self.int_shift is not None
+            wih, sc_wih = q16(self.int_h.weight)
+            wig, sc_wig = q16(self.int_g.weight)
+            wic, sc_wic = q16(self.int_core.weight)
+            wigate, sc_wigate = q16(self.int_gate)
+            wishift, sc_wishift = q16(self.int_shift)
+            head0_payload = {
+                "hasIntentHead": True,
+                "scaleWIntH": sc_wih, "wIntH": wih,
+                "scaleWIntG": sc_wig, "wIntG": wig,
+                "scaleWIntCore": sc_wic, "wIntCore": wic,
+                "bInt": r4(self.int_h.bias),
+                "scaleWIntGate": sc_wigate, "wIntGate": wigate,
+                "scaleWIntShift": sc_wishift, "wIntShift": wishift,
+                "wIntFlightBias": r4(self.int_flight_bias),
+            }
 
         wfl, sc_wfl = q16(self.fc_flight.weight)
         wgout, sc_wgout = q16(self.fc_g_out.weight)
@@ -709,7 +940,7 @@ class UnifiedFfaPureBitNet(nn.Module):
         wsh1, sc_wsh1 = q16(self.sh1.weight)
 
         payload = {
-            "version": 12 if self.v12 else 1,
+            "version": 14 if (self.post_center_norm or self.attn_res or self.dual_router or self.target_pointer) else (12 if self.v12 else 1),
             "trained": True,
             "arch": "unified_ffa_w1a1_v1",
             "obsDim": self.obs_dim,
@@ -753,15 +984,8 @@ class UnifiedFfaPureBitNet(nn.Module):
             "wGBin": wgb, "wGAlpha": wga,
             "w2bBin": w2bb, "w2bAlpha": w2ba, "b2b": r4(self.fc2b.bias),
             **({"w2cBin": w2cb, "w2cAlpha": w2ca, "b2c": r4(self.fc2c.bias)} if self.fc2c is not None else {}),
-
-            "hasIntentHead": True,
-            "scaleWIntH": sc_wih, "wIntH": wih,
-            "scaleWIntG": sc_wig, "wIntG": wig,
-            "scaleWIntCore": sc_wic, "wIntCore": wic,
-            "bInt": r4(self.int_h.bias),
-            "scaleWIntGate": sc_wigate, "wIntGate": wigate,
-            "scaleWIntShift": sc_wishift, "wIntShift": wishift,
-            "wIntFlightBias": r4(self.int_flight_bias),
+            **extra_v14,
+            **head0_payload,
 
             "scaleWFlight": sc_wfl, "wFlight": wfl, "bFlight": r4(self.fc_flight.bias),
             "scaleWGOut": sc_wgout, "wGOut": wgout,
@@ -789,9 +1013,10 @@ def dataset_strides(
     act_dim: int = UNIFIED_FLIGHT_ACT_DIM,
     shop_dim: int = UNIFIED_SHOP_DIM,
     max_shop_cands: int = MAX_SHOP_CANDS,
+    fmt_ver: int = 1,
 ) -> tuple[int, int, int, int]:
     fl_tail = obs_dim + gru_h + 2 * act_dim
-    fl_stride = fl_tail + 6
+    fl_stride = fl_tail + (8 if fmt_ver >= 2 else 6)
     dk_stride = gru_h + UNIFIED_DOCK_DIM + 6
     sh_stride = gru_h + max_shop_cands * shop_dim + 8
     return fl_tail, fl_stride, dk_stride, sh_stride
@@ -801,6 +1026,7 @@ def read_binary_dataset(bin_path: Path):
     raw = bin_path.read_bytes()
     hdr = np.frombuffer(raw, dtype="<i4", count=10, offset=0)
     assert int(hdr[0]) == BIN_MAGIC, f"Bad magic in {bin_path}: {hex(int(hdr[0]))}"
+    fmt_ver = int(hdr[1])
     flight_n, dock_n, shop_n = int(hdr[2]), int(hdr[3]), int(hdr[4])
     obs_dim = int(hdr[5]) if int(hdr[5]) > 0 else UNIFIED_OBS_DIM
     gru_h = int(hdr[6]) if int(hdr[6]) > 0 else UNIFIED_GRU_H
@@ -808,7 +1034,7 @@ def read_binary_dataset(bin_path: Path):
     shop_dim = int(hdr[9]) if int(hdr[9]) > 0 else UNIFIED_SHOP_DIM
     # Backward-compatible header[8]: legacy wrote DOCK_WAIT_OBS_DIM=12, v12 writes MAX_SHOP_CANDS (16 or 24)
     max_shop_cands = int(hdr[8]) if int(hdr[8]) >= 16 else MAX_SHOP_CANDS
-    _, fl_stride, dk_stride, sh_stride = dataset_strides(gru_h, obs_dim, act_dim, shop_dim, max_shop_cands)
+    _, fl_stride, dk_stride, sh_stride = dataset_strides(gru_h, obs_dim, act_dim, shop_dim, max_shop_cands, fmt_ver=fmt_ver)
     f32 = np.frombuffer(raw, dtype="<f4", offset=40)
     off = 0
     fl = f32[off : off + flight_n * fl_stride].reshape(flight_n, fl_stride).copy() if flight_n > 0 else np.zeros((0, fl_stride), dtype=np.float32)
@@ -1253,6 +1479,8 @@ def evaluate_unified_tournament(
             for k in range(UNIFIED_INTENT_DIM)
         ],
         "firePriRate": float(np.mean([r.get("firePriRate", 0.0) for r in res])),
+        "navTacDivRate": float(np.mean([r.get("navTacDivRate", 0.0) for r in res])),
+        "tgtNonNearestRate": float(np.mean([r.get("tgtNonNearestRate", 0.0) for r in res])),
         "cloakAvailTicks": int(sum(r.get("cloakAvailTicks", 0) for r in res)),
         "cloakUseTicks": int(sum(r.get("cloakUseTicks", 0) for r in res)),
         "portDeaths": int(sum(r.get("portDeaths", 0) for r in res)),
@@ -1286,6 +1514,11 @@ def format_eval_summary(ev: dict[str, Any]) -> str:
     sb = ev["shopBuys"]
     ic = ev.get("intentCounts") or []
     fp = 100.0 * float(ev.get("firePriRate", 0.0))
+    ntd = 100.0 * float(ev.get("navTacDivRate", 0.0))
+    tnn = 100.0 * float(ev.get("tgtNonNearestRate", 0.0))
+    v14_diag = f" div={ntd:.0f}%" if ntd > 0.0 else ""
+    if tnn > 0.0:
+        v14_diag += f" tNN={tnn:.0f}%"
     pd = int(ev.get("portDeaths", 0))
     pa = int(ev.get("portAggros", 0))
     pw = int(ev.get("portWarns", 0))
@@ -1301,7 +1534,7 @@ def format_eval_summary(ev: dict[str, Any]) -> str:
     sh_str = ",".join(f"{k.replace('nova:', '')}:{v}" for v, k in top_ships)
     parts.append(
         f"shop=[H:{sb['hull']} O:{sb['outfit']} S:{sb['save']}] dock={ev['dockUndocks']}/{ev['dockCalls']} "
-        f"fire={fp:.1f}% pD={pd}(A:{pa}/W:{pw}) pod={pods} wpnO={wpns} cap={caps} clk={clk_str} hulls=[{sh_str}] int={ic}"
+        f"fire={fp:.1f}%{v14_diag} pD={pd}(A:{pa}/W:{pw}) pod={pods} wpnO={wpns} cap={caps} clk={clk_str} hulls=[{sh_str}] int={ic}"
     )
     return " | ".join(parts)
 
@@ -1418,6 +1651,14 @@ def run_phase1_ppo(
             pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
         for pg in opt_shop.param_groups:
             pg["lr"] = cur_shop_lr
+
+        # Smooth router temperature schedule for v14 Dual-Router (0.25 -> 1.0 over warmup updates)
+        if model.dual_router:
+            rel_u = max(0, upd - start_update - 1)
+            r_frac = min(1.0, rel_u / max(1, args.router_tau_warmup))
+            model.router_tau = args.router_tau_start + (args.router_tau_end - args.router_tau_start) * r_frac
+            if anchor_model is not None:
+                anchor_model.router_tau = model.router_tau
 
         # Export current binary weights for all parallel Bun workers
         model.export_w1a1_json(live_weights_path, {"update": upd})
@@ -1724,6 +1965,17 @@ def run_phase1_ppo(
         new_all_t = torch.from_numpy(fl_all[:, fl_tail + 3])
         int_all_t = torch.from_numpy(np.clip(np.round(fl_all[:, fl_tail + 4]).astype(np.int64), 0, UNIFIED_INTENT_DIM - 1))
         int_res_all_t = torch.from_numpy(fl_all[:, fl_tail + 5])
+        has_tgt_cols = fl_all.shape[1] >= fl_tail + 8
+        tgt_act_all_t = torch.from_numpy(
+            np.clip(np.round(fl_all[:, fl_tail + 6]).astype(np.int64), 0, UNIFIED_MAX_SHIPS)
+            if has_tgt_cols
+            else np.full(N, UNIFIED_MAX_SHIPS, dtype=np.int64)
+        )
+        tgt_mask_all_t = torch.from_numpy(
+            fl_all[:, fl_tail + 7].astype(np.float32)
+            if has_tgt_cols
+            else np.zeros(N, dtype=np.float32)
+        )
 
         if args.stratified_r2d2 or K_burn > 0:
             max_seqs_target = max(16, args.max_fl_samples // T)
@@ -1752,6 +2004,8 @@ def run_phase1_ppo(
             int_seq_full = int_all_t[off_w]
             int_seq = int_all_t[off_t]
             int_res_seq = int_res_all_t[off_t]
+            tgt_act_seq = tgt_act_all_t[off_t]
+            tgt_mask_seq = tgt_mask_all_t[off_t]
             act_seq = act_t[off_t]
             adv_seq = adv_t[off_t]
             ret_seq = ret_t[off_t]
@@ -1777,6 +2031,8 @@ def run_phase1_ppo(
             int_seq_full = int_all_t[:use_n].view(n_seq, T)
             int_seq = int_seq_full
             int_res_seq = int_res_all_t[:use_n].view(n_seq, T)
+            tgt_act_seq = tgt_act_all_t[:use_n].view(n_seq, T)
+            tgt_mask_seq = tgt_mask_all_t[:use_n].view(n_seq, T)
             max_seqs = min(n_seq, args.max_fl_samples // T)
             sel_seqs = torch.randperm(n_seq)[:max_seqs]
             seq_is_w_t = None
@@ -1786,12 +2042,15 @@ def run_phase1_ppo(
         inv_var_turn = 1.0 / (max(1e-4, turn_std) ** 2)
         anc_lg_sel: torch.Tensor | None = None
         anc_ilg_sel: torch.Tensor | None = None
+        anc_tlg_sel: torch.Tensor | None = None
+        old_ilg_sel: torch.Tensor | None = None
+        old_tlg_sel: torch.Tensor | None = None
         reuse_stage1_old_lg = bool(args.flip_then_project and not is_critic_warmup)
         if anchor_model is not None or not reuse_stage1_old_lg:
             with torch.no_grad():
-                old_lp_chunks, old_lg_chunks, old_ilg_chunks = [], [], []
-                anc_lg_chunks, anc_ilg_chunks = [], []
-                pre_bs = 256 if device.type == "mps" else 256
+                old_lp_chunks, old_lg_chunks, old_ilg_chunks, old_tlg_chunks = [], [], [], []
+                anc_lg_chunks, anc_ilg_chunks, anc_tlg_chunks = [], [], []
+                pre_bs = 256
                 for s0 in range(0, max_seqs, pre_bs):
                     ii = sel_seqs[s0 : min(max_seqs, s0 + pre_bs)]
                     ob_d = obs_seq[ii].to(device)
@@ -1799,27 +2058,40 @@ def run_phase1_ppo(
                     h0_d = h0_seq[ii].to(device)
                     itf_d = int_seq_full[ii].to(device)
                     if not reuse_stage1_old_lg:
-                        lg0, ilg0, _, _ = model.forward_flight_seq(ob_d, ne_d, h0_d, itf_d, burn_in=K_burn)
+                        lg0, ilg0, _, _, tlg0 = model.forward_flight_seq(ob_d, ne_d, h0_d, itf_d, burn_in=K_burn, return_tgt=True)
                         ac_d = act_seq[ii].to(device)
                         it_d = int_seq[ii].to(device)
                         ir_d = int_res_seq[ii].to(device)
                         lp_t0 = -0.5 * ((ac_d[:, :, 0] - lg0[:, :, 0]).pow(2) * inv_var_turn)
                         lp_b0 = -F.binary_cross_entropy_with_logits((lg0[:, :, 1:] * inv_bt).clamp(-14.0, 14.0), ac_d[:, :, 1:], reduction="none").sum(dim=-1)
-                        lp_i0 = F.log_softmax((ilg0 * inv_bt).clamp(-14.0, 14.0), dim=-1).gather(-1, it_d.unsqueeze(-1)).squeeze(-1) * ir_d
-                        old_lp_chunks.append((lp_t0 + lp_b0 + lp_i0).cpu())
+                        lp_tot0 = lp_t0 + lp_b0
+                        if ilg0 is not None:
+                            lp_tot0 = lp_tot0 + F.log_softmax((ilg0 * inv_bt).clamp(-14.0, 14.0), dim=-1).gather(-1, it_d.unsqueeze(-1)).squeeze(-1) * ir_d
+                            old_ilg_chunks.append(ilg0.cpu())
+                        if tlg0 is not None:
+                            ta_d = tgt_act_seq[ii].to(device)
+                            tm_d = tgt_mask_seq[ii].to(device)
+                            v_sl = tlg0 > -1e8
+                            lp_tot0 = lp_tot0 + F.log_softmax((tlg0 * inv_bt).masked_fill(~v_sl, -1e9), dim=-1).gather(-1, ta_d.unsqueeze(-1)).squeeze(-1) * tm_d
+                            old_tlg_chunks.append(tlg0.cpu())
+                        old_lp_chunks.append(lp_tot0.cpu())
                         old_lg_chunks.append(lg0.cpu())
-                        old_ilg_chunks.append(ilg0.cpu())
                     if anchor_model is not None:
-                        alg0, ailg0, _, _ = anchor_model.forward_flight_seq(ob_d, ne_d, h0_d, itf_d, burn_in=K_burn)
+                        alg0, ailg0, _, _, atlg0 = anchor_model.forward_flight_seq(ob_d, ne_d, h0_d, itf_d, burn_in=K_burn, return_tgt=True)
                         anc_lg_chunks.append(alg0.cpu())
-                        anc_ilg_chunks.append(ailg0.cpu())
+                        if ailg0 is not None:
+                            anc_ilg_chunks.append(ailg0.cpu())
+                        if atlg0 is not None:
+                            anc_tlg_chunks.append(atlg0.cpu())
                 if not reuse_stage1_old_lg:
                     old_lp_sel = torch.cat(old_lp_chunks, dim=0)
                     old_lg_sel = torch.cat(old_lg_chunks, dim=0)
-                    old_ilg_sel = torch.cat(old_ilg_chunks, dim=0)
+                    old_ilg_sel = torch.cat(old_ilg_chunks, dim=0) if old_ilg_chunks else None
+                    old_tlg_sel = torch.cat(old_tlg_chunks, dim=0) if old_tlg_chunks else None
                 if anchor_model is not None:
                     anc_lg_sel = torch.cat(anc_lg_chunks, dim=0)
-                    anc_ilg_sel = torch.cat(anc_ilg_chunks, dim=0)
+                    anc_ilg_sel = torch.cat(anc_ilg_chunks, dim=0) if anc_ilg_chunks else None
+                    anc_tlg_sel = torch.cat(anc_tlg_chunks, dim=0) if anc_tlg_chunks else None
 
         mb_seqs = max(8, args.minibatch_size // T)
         mb_stage1 = max(mb_seqs, 128 if device.type == "mps" else mb_seqs)
@@ -1846,7 +2118,7 @@ def run_phase1_ppo(
                 l.accum_enabled = True
                 l.clear_grad_accum()
             # Stage 1: Pure on-policy unclipped PG harvest (r === 1.0, unified loss w/ Stage 3 + reuses old_lg_sel!)
-            s1_lg_chunks, s1_ilg_chunks, s1_lp_chunks = [], [], []
+            s1_lg_chunks, s1_ilg_chunks, s1_tlg_chunks, s1_lp_chunks = [], [], [], []
             for s in range(0, max_seqs, mb_stage1):
                 pos = torch.arange(s, min(max_seqs, s + mb_stage1))
                 idx = sel_seqs[pos]
@@ -1857,32 +2129,46 @@ def run_phase1_ppo(
                 ac_d = act_seq[idx].to(device)
                 it_d = int_seq[idx].to(device)
                 ir_d = int_res_seq[idx].to(device)
+                ta_d = tgt_act_seq[idx].to(device)
+                tm_d = tgt_mask_seq[idx].to(device)
                 adv_d = adv_seq[idx].to(device)
 
                 opt_actor.zero_grad()
-                logits_s, ilg_s, _, _ = model.forward_flight_seq(ob_d, ne_d, h0_d, itf_d, burn_in=K_burn)
+                logits_s, ilg_s, _, _, tlg_s = model.forward_flight_seq(ob_d, ne_d, h0_d, itf_d, burn_in=K_burn, return_tgt=True)
                 # Cache Stage-1 logits as exact old_lg_sel (eliminates duplicate pre-pass!)
-                lg_det = logits_s.detach()
-                ilg_det = ilg_s.detach()
-                s1_lg_chunks.append(lg_det.cpu())
-                s1_ilg_chunks.append(ilg_det.cpu())
+                s1_lg_chunks.append(logits_s.detach().cpu())
+                if ilg_s is not None:
+                    s1_ilg_chunks.append(ilg_s.detach().cpu())
+                if tlg_s is not None:
+                    s1_tlg_chunks.append(tlg_s.detach().cpu())
 
                 l_b = (logits_s[:, :, 1:] * inv_bt).clamp(-14.0, 14.0)
-                l_i = F.log_softmax((ilg_s * inv_bt).clamp(-14.0, 14.0), dim=-1)
                 lp_t = -0.5 * ((ac_d[:, :, 0] - logits_s[:, :, 0]).pow(2) * inv_var_turn)
                 lp_b_per = -F.binary_cross_entropy_with_logits(l_b, ac_d[:, :, 1:], reduction="none")
                 lp_b = lp_b_per.sum(dim=-1)
-                lp_i = l_i.gather(-1, it_d.unsqueeze(-1)).squeeze(-1) * ir_d
-                s1_lp_chunks.append((lp_t + lp_b + lp_i).detach().cpu())
+                lp_i = logits_s.new_zeros(lp_t.shape)
+                ent_extra_s1 = logits_s.new_tensor(0.0)
+                if ilg_s is not None:
+                    l_i = F.log_softmax((ilg_s * inv_bt).clamp(-14.0, 14.0), dim=-1)
+                    lp_i = l_i.gather(-1, it_d.unsqueeze(-1)).squeeze(-1) * ir_d
+                    ent_extra_s1 = ent_extra_s1 + 0.25 * (-(l_i.exp() * l_i).sum(dim=-1)).mean()
+                lp_tgt = logits_s.new_zeros(lp_t.shape)
+                if tlg_s is not None:
+                    v_sl = tlg_s.detach() > -1e8
+                    l_t = F.log_softmax((tlg_s * inv_bt).masked_fill(~v_sl, -1e9), dim=-1)
+                    lp_tgt = l_t.gather(-1, ta_d.unsqueeze(-1)).squeeze(-1) * tm_d
+                    p_t = l_t.exp().masked_fill(~v_sl, 0.0)
+                    ent_extra_s1 = ent_extra_s1 + 0.15 * (-(p_t * l_t.clamp(min=-20.0)).sum(dim=-1) * tm_d).mean()
+                s1_lp_chunks.append((lp_t + lp_b + lp_i + lp_tgt).detach().cpu())
 
                 if pos.numel() < 8:
                     continue
                 if args.aspo_cispo:
                     # Unified action-group weighting matching Stage 3 ASPO!
                     n_bern = float(logits_s.shape[-1] - 1)
-                    pg_term = -(1.0 * lp_t + 1.5 * (lp_b / max(1.0, n_bern)) + 1.0 * lp_i) * adv_d
+                    pg_term = -(1.0 * lp_t + 1.5 * (lp_b / max(1.0, n_bern)) + 1.0 * lp_i + 0.5 * lp_tgt) * adv_d
                 else:
-                    pg_term = -(lp_t + lp_b + lp_i) * adv_d
+                    pg_term = -(lp_t + lp_b + lp_i + 0.5 * lp_tgt) * adv_d
                 if seq_is_w_t is not None:
                     pg_term = pg_term * seq_is_w_t[pos].to(device).unsqueeze(1)
 
@@ -1897,20 +2183,26 @@ def run_phase1_ppo(
                         safe_m = (ob_d[:, K_burn:, 60] > 0.5).float()
                         ew[:, :, 2:4] = ew[:, :, 2:4] * (1.0 - safe_m.unsqueeze(-1))
                     bern_ent = bern_ent * ew
-                ent_i = -(l_i.exp() * l_i).sum(dim=-1)
-                ent = bern_ent.mean() + 0.25 * ent_i.mean()
+                ent = bern_ent.mean() + ent_extra_s1
 
                 s1_loss = pg_term.mean() - ent_coef * ent
-                if anc_lg_sel is not None and anc_ilg_sel is not None and args.anchor_kl > 0.0:
+                if anc_lg_sel is not None and args.anchor_kl > 0.0:
                     anc_kl_s1, _ = exact_flight_kl(
-                        anc_lg_sel[pos].to(device), anc_ilg_sel[pos].to(device),
-                        logits_s, ilg_s, ir_d, turn_std, inv_bt, return_parts=False,
+                        anc_lg_sel[pos].to(device),
+                        anc_ilg_sel[pos].to(device) if anc_ilg_sel is not None else None,
+                        logits_s, ilg_s,
+                        ir_d if ilg_s is not None else None,
+                        turn_std, inv_bt, return_parts=False,
+                        tgt_lg0=anc_tlg_sel[pos].to(device) if anc_tlg_sel is not None else None,
+                        tgt_lg=tlg_s,
+                        tgt_mask=tm_d if tlg_s is not None else None,
                     )
                     s1_loss = s1_loss + args.anchor_kl * anc_kl_s1
                 s1_loss.backward()
             opt_actor.zero_grad()
             old_lg_sel = torch.cat(s1_lg_chunks, dim=0)
-            old_ilg_sel = torch.cat(s1_ilg_chunks, dim=0)
+            old_ilg_sel = torch.cat(s1_ilg_chunks, dim=0) if s1_ilg_chunks else None
+            old_tlg_sel = torch.cat(s1_tlg_chunks, dim=0) if s1_tlg_chunks else None
             old_lp_sel = torch.cat(s1_lp_chunks, dim=0)
 
             # Stage 2: Commit discrete Morris weights FIRST with exact linear-KL backtracking!
@@ -1922,8 +2214,10 @@ def run_phase1_ppo(
             probe_h0 = h0_seq[probe_idx].to(device)
             probe_itf = int_seq_full[probe_idx].to(device)
             probe_ir = int_res_seq[probe_idx].to(device)
+            probe_tm = tgt_mask_seq[probe_idx].to(device)
             probe_olg = old_lg_sel[:probe_n].to(device)
-            probe_oilg = old_ilg_sel[:probe_n].to(device)
+            probe_oilg = old_ilg_sel[:probe_n].to(device) if old_ilg_sel is not None else None
+            probe_otlg = old_tlg_sel[:probe_n].to(device) if old_tlg_sel is not None else None
             sr_try = cur_sr
             disc_kl_lim = 0.45 * args.target_kl
             for retry in range(3):
@@ -1933,10 +2227,16 @@ def run_phase1_ppo(
                     fl_try += int(fl_n)
                 model.clamp_morris_scales(args.min_scale, max_scale, max_med_ratio)
                 with torch.no_grad():
-                    lg_p, ilg_p, _, _ = model.forward_flight_seq(
-                        probe_ob, probe_ne, probe_h0, probe_itf, burn_in=K_burn,
+                    lg_p, ilg_p, _, _, tlg_p = model.forward_flight_seq(
+                        probe_ob, probe_ne, probe_h0, probe_itf, burn_in=K_burn, return_tgt=True,
                     )
-                    dkl_t, _ = exact_flight_kl(probe_olg, probe_oilg, lg_p, ilg_p, probe_ir, turn_std, inv_bt, return_parts=False)
+                    dkl_t, _ = exact_flight_kl(
+                        probe_olg, probe_oilg, lg_p, ilg_p,
+                        probe_ir if ilg_p is not None else None,
+                        turn_std, inv_bt, return_parts=False,
+                        tgt_lg0=probe_otlg, tgt_lg=tlg_p,
+                        tgt_mask=probe_tm if tlg_p is not None else None,
+                    )
                     disc_kl_val = float(dkl_t.item())
                 if disc_kl_val <= disc_kl_lim or retry == 2:
                     if disc_kl_val > args.target_kl:
@@ -2004,7 +2304,7 @@ def run_phase1_ppo(
                 if not is_critic_warmup:
                     opt_actor.zero_grad()
 
-                logits_s, ilg_s, hs_s, zs_s = model.forward_flight_seq(ob_d, ne_d, h0_d, itf_d, burn_in=K_burn)
+                logits_s, ilg_s, hs_s, zs_s, tlg_s = model.forward_flight_seq(ob_d, ne_d, h0_d, itf_d, burn_in=K_burn, return_tgt=True)
                 B_s = idx.numel()
                 if not skip_inline_critic:
                     vf_loss = model.value_space_loss(
@@ -2030,9 +2330,12 @@ def run_phase1_ppo(
                 ac_d = act_seq[idx].to(device)
                 it_d = int_seq[idx].to(device)
                 ir_d = int_res_seq[idx].to(device)
+                ta_d = tgt_act_seq[idx].to(device)
+                tm_d = tgt_mask_seq[idx].to(device)
                 adv_d = adv_seq[idx].to(device)
                 olg_d = old_lg_sel[pos].to(device)
-                oilg_d = old_ilg_sel[pos].to(device)
+                oilg_d = old_ilg_sel[pos].to(device) if old_ilg_sel is not None else None
+                otlg_d = old_tlg_sel[pos].to(device) if old_tlg_sel is not None else None
                 is_w_mb = seq_is_w_t[pos].to(device) if seq_is_w_t is not None else None
                 safe_mask_mb = (
                     (ob_d[:, K_burn:, 60] > 0.5).float()
@@ -2042,20 +2345,38 @@ def run_phase1_ppo(
                 if args.aspo_cispo:
                     pi_loss, ent = aspo_factorized_flight_loss(
                         logits_s, ilg_s, olg_d, oilg_d,
-                        ac_d, it_d, ir_d, adv_d,
+                        ac_d, it_d if ilg_s is not None else None, ir_d if ilg_s is not None else None, adv_d,
                         turn_std, inv_bt, seq_is_w=is_w_mb,
                         fire_ent_mult=args.fire_ent_mult,
                         safe_orbit_mask=safe_mask_mb,
+                        tgt_lg_s=tlg_s, old_tgt_lg_s=otlg_d,
+                        tgt_act_s=ta_d if tlg_s is not None else None,
+                        tgt_mask_s=tm_d if tlg_s is not None else None,
                     )
-                    ekl_t, _ = exact_flight_kl(olg_d, oilg_d, logits_s, ilg_s, ir_d, turn_std, inv_bt, return_parts=False)
+                    ekl_t, _ = exact_flight_kl(
+                        olg_d, oilg_d, logits_s, ilg_s,
+                        ir_d if ilg_s is not None else None,
+                        turn_std, inv_bt, return_parts=False,
+                        tgt_lg0=otlg_d, tgt_lg=tlg_s,
+                        tgt_mask=tm_d if tlg_s is not None else None,
+                    )
                     approx_kl = float(ekl_t.item())
                 else:
                     l_b = (logits_s[:, :, 1:] * inv_bt).clamp(-14.0, 14.0)
-                    l_i = F.log_softmax((ilg_s * inv_bt).clamp(-14.0, 14.0), dim=-1)
                     lp_t = -0.5 * ((ac_d[:, :, 0] - logits_s[:, :, 0]).pow(2) * inv_var_turn)
                     lp_b = -F.binary_cross_entropy_with_logits(l_b, ac_d[:, :, 1:], reduction="none").sum(dim=-1)
-                    lp_i = l_i.gather(-1, it_d.unsqueeze(-1)).squeeze(-1) * ir_d
-                    new_lp = lp_t + lp_b + lp_i
+                    new_lp = lp_t + lp_b
+                    ent_ext = logits_s.new_tensor(0.0)
+                    if ilg_s is not None:
+                        l_i = F.log_softmax((ilg_s * inv_bt).clamp(-14.0, 14.0), dim=-1)
+                        new_lp = new_lp + l_i.gather(-1, it_d.unsqueeze(-1)).squeeze(-1) * ir_d
+                        ent_ext = ent_ext + 0.25 * (-(l_i.exp() * l_i).sum(dim=-1)).mean()
+                    if tlg_s is not None:
+                        v_sl = (otlg_d if otlg_d is not None else tlg_s.detach()) > -1e8
+                        l_t = F.log_softmax((tlg_s * inv_bt).masked_fill(~v_sl, -1e9), dim=-1)
+                        new_lp = new_lp + l_t.gather(-1, ta_d.unsqueeze(-1)).squeeze(-1) * tm_d
+                        p_t = l_t.exp().masked_fill(~v_sl, 0.0)
+                        ent_ext = ent_ext + 0.15 * (-(p_t * l_t.clamp(min=-20.0)).sum(dim=-1) * tm_d).mean()
                     log_ratio = (new_lp - old_lp_sel[pos].to(device)).clamp(-4.0, 4.0)
                     ratio = torch.exp(log_ratio)
                     surr1 = ratio * adv_d
@@ -2066,9 +2387,15 @@ def run_phase1_ppo(
                     pi_loss = -j_min.mean()
                     p_b = torch.sigmoid(l_b)
                     bern_ent = F.softplus(-l_b) + (1.0 - p_b) * l_b
-                    ent = bern_ent.mean() + 0.25 * (-(l_i.exp() * l_i).sum(dim=-1)).mean()
+                    ent = bern_ent.mean() + ent_ext
                     if args.flip_then_project:
-                        ekl_t, _ = exact_flight_kl(olg_d, oilg_d, logits_s, ilg_s, ir_d, turn_std, inv_bt, return_parts=False)
+                        ekl_t, _ = exact_flight_kl(
+                            olg_d, oilg_d, logits_s, ilg_s,
+                            ir_d if ilg_s is not None else None,
+                            turn_std, inv_bt, return_parts=False,
+                            tgt_lg0=otlg_d, tgt_lg=tlg_s,
+                            tgt_mask=tm_d if tlg_s is not None else None,
+                        )
                         approx_kl = float(ekl_t.item())
                     else:
                         ekl_t = None
@@ -2077,15 +2404,21 @@ def run_phase1_ppo(
                 logit_reg = (
                     2.0e-3 * logits_s[:, :, 0].pow(2).mean()
                     + 1.5e-4 * logits_s[:, :, 1:].pow(2).mean()
-                    + 1.5e-4 * ilg_s.pow(2).mean()
+                    + (1.5e-4 * ilg_s.pow(2).mean() if ilg_s is not None else 0.0)
                 )
                 extra_loss = logit_reg
                 if args.flip_then_project and ekl_t is not None:
                     extra_loss = extra_loss + 0.05 * ekl_t
-                if anc_lg_sel is not None and anc_ilg_sel is not None and args.anchor_kl > 0.0:
+                if anc_lg_sel is not None and args.anchor_kl > 0.0:
                     anc_kl_t, _ = exact_flight_kl(
-                        anc_lg_sel[pos].to(device), anc_ilg_sel[pos].to(device),
-                        logits_s, ilg_s, ir_d, turn_std, inv_bt, return_parts=False,
+                        anc_lg_sel[pos].to(device),
+                        anc_ilg_sel[pos].to(device) if anc_ilg_sel is not None else None,
+                        logits_s, ilg_s,
+                        ir_d if ilg_s is not None else None,
+                        turn_std, inv_bt, return_parts=False,
+                        tgt_lg0=anc_tlg_sel[pos].to(device) if anc_tlg_sel is not None else None,
+                        tgt_lg=tlg_s,
+                        tgt_mask=tm_d if tlg_s is not None else None,
                     )
                     extra_loss = extra_loss + args.anchor_kl * anc_kl_t
                 if args.bl_sign:
@@ -2116,7 +2449,12 @@ def run_phase1_ppo(
                 if args.zero_mean_heads:
                     with torch.no_grad():
                         model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
-                        model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
+                        if model.int_h is not None:
+                            model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
+                        if model.nav_h is not None:
+                            model.nav_h.weight.sub_(model.nav_h.weight.mean(dim=1, keepdim=True))
+                        if model.tac_h is not None:
+                            model.tac_h.weight.sub_(model.tac_h.weight.mean(dim=1, keepdim=True))
 
                 with torch.no_grad():
                     pi_loss_sum += float(pi_loss.item())
@@ -2382,7 +2720,12 @@ def run_phase1_ppo(
                         if args.zero_mean_heads:
                             with torch.no_grad():
                                 model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
-                                model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
+                                if model.int_h is not None:
+                                    model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
+                                if model.nav_h is not None:
+                                    model.nav_h.weight.sub_(model.nav_h.weight.mean(dim=1, keepdim=True))
+                                if model.tac_h is not None:
+                                    model.tac_h.weight.sub_(model.tac_h.weight.mean(dim=1, keepdim=True))
             for l in model.morris_layers():
                 fl_n, _ = l.commit_morris_step(step_rate=0.6 * cur_sr, **morris_kw)
                 flips += int(fl_n)
@@ -2452,6 +2795,11 @@ def run_phase1_ppo(
             "signed_enc": model.signed_enc,
             "v12": model.v12,
             "v13": model.v13,
+            "post_center_norm": model.post_center_norm,
+            "attn_res": model.attn_res,
+            "dual_router": model.dual_router,
+            "router_tau": model.router_tau,
+            "target_pointer": model.target_pointer,
         }
         torch.save(
             {"model": model.state_dict(), "update": upd, "best_score": best_score, **ckpt_meta},
@@ -2565,6 +2913,14 @@ def main():
     ap.add_argument("--signed-enc", action="store_true")
     ap.add_argument("--v12", action="store_true")
     ap.add_argument("--v13", action="store_true")
+    ap.add_argument("--post-center-norm", action="store_true", help="v14 Block A: Post-centered RMSNorm after SiLU (cures negative-sink & bitH collapse)")
+    ap.add_argument("--attn-res", action="store_true", help="v14 Block B: Full depth-wise Attention Residuals across all W1A1 blocks")
+    ap.add_argument("--dual-router", action="store_true", help="v14 Block C: 20 Hz continuous Nav + Combat/Util Dual-Router Soft-MoE (deletes FiLM & discrete intent)")
+    ap.add_argument("--router-tau-start", type=float, default=0.25)
+    ap.add_argument("--router-tau-end", type=float, default=1.0)
+    ap.add_argument("--router-tau-warmup", type=int, default=12)
+    ap.add_argument("--target-pointer", action="store_true", help="v14 Block D: Explicit RL 5-slot TargetPointerHead + currentTargetUuid ballistic lead")
+    ap.add_argument("--warm-start-v13-to-v14", type=str, default="", help="Surgical warm-start converter from a v13 .pt checkpoint into v14-A/B/C")
     ap.add_argument("--warm-start-v11-pt", type=str, default="")
     ap.add_argument("--warm-start-v12-pt", type=str, default="")
     ap.add_argument("--init-v12-port-prior", action="store_true")
@@ -2698,10 +3054,132 @@ def main():
         morris_snr=args.morris_snr,
         ppg_aux=(args.ppg_aux_every > 0),
         simbav2_critics=args.simbav2_critics,
+        post_center_norm=args.post_center_norm,
+        attn_res=args.attn_res,
+        dual_router=args.dual_router,
+        router_tau=args.router_tau_start if args.dual_router else 1.0,
+        target_pointer=args.target_pointer,
     )
     start_update = 0
     best_score = -1e9
-    if args.warm_start_v12_pt:
+    if args.warm_start_v13_to_v14:
+        ckpt = torch.load(args.warm_start_v13_to_v14, map_location="cpu", weights_only=False)
+        src_sd = ckpt["model"]
+        dst_sd = model.state_dict()
+        copied = 0
+        with torch.no_grad():
+            for k, dst_t in dst_sd.items():
+                if k in src_sd and src_sd[k].shape == dst_t.shape and not k.startswith(("v_", "vd_", "vsh_", "v_aux")):
+                    dst_t.copy_(src_sd[k])
+                    copied += 1
+
+            # 1) Dual-Router warm-start: absorb mean FiLM gate/shift into fc_flight & copy int_* -> nav_* & tac_*
+            if model.dual_router and "int_h.weight" in src_sd:
+                assert model.nav_h is not None and model.nav_g is not None and model.nav_core is not None
+                assert model.tac_h is not None and model.tac_g is not None and model.tac_core is not None
+                if "int_gate" in src_sd and "int_shift" in src_sd:
+                    mean_gate = (0.5 + torch.sigmoid(src_sd["int_gate"])).mean(dim=0)
+                    mean_shift = src_sd["int_shift"].mean(dim=0)
+                    model.fc_flight.bias.add_(model.fc_flight.weight @ mean_shift)
+                    model.fc_flight.weight.mul_(mean_gate.unsqueeze(0))
+                model.nav_h.weight.copy_(src_sd["int_h.weight"])
+                model.nav_h.bias.copy_(src_sd["int_h.bias"])
+                model.nav_g.weight.copy_(src_sd["int_g.weight"])
+                model.nav_core.weight.copy_(src_sd["int_core.weight"])
+                model.tac_h.weight.copy_(src_sd["int_h.weight"])
+                model.tac_h.bias.copy_(src_sd["int_h.bias"])
+                model.tac_g.weight.copy_(src_sd["int_g.weight"])
+                model.tac_core.weight.copy_(src_sd["int_core.weight"])
+
+            # 2) Post-Centered Norm sink cure + empirical zero-shock readout calibration!
+            neutralized_rows = 0
+            if model.post_center_norm:
+                # Build reference v13 model on CPU to measure exact h_old distribution before neutralizing sinks
+                src_v13 = UnifiedFfaPureBitNet(
+                    res_h=int(ckpt.get("res_h", args.res_h)),
+                    depth=int(ckpt.get("depth", 3)),
+                    gru_h=int(ckpt.get("gru_h", args.gru_h)),
+                    dock_h=int(ckpt.get("dock_h", args.dock_h)),
+                    shop_h=int(ckpt.get("shop_h", args.shop_h)),
+                    signed_enc=bool(ckpt.get("signed_enc", True)),
+                    v12=bool(ckpt.get("v12", True)),
+                    v13=bool(ckpt.get("v13", True)),
+                )
+                src_v13.load_state_dict({k: v for k, v in src_sd.items() if k in src_v13.state_dict() and src_v13.state_dict()[k].shape == v.shape}, strict=False)
+                src_v13.eval()
+                # Neutralize rogue outlier rows (> 3x layer median) on inherited Morris layers
+                for layer in [model.fc1, model.fc2, model.fc2b, model.fc2c]:
+                    if layer is None:
+                        continue
+                    med = float(layer.scale.median().item())
+                    rogue = layer.scale > max(0.25, 3.0 * med)
+                    n_r = int(rogue.sum().item())
+                    if n_r > 0:
+                        neutralized_rows += n_r
+                        layer.scale.data[rogue] = med
+                        if layer.bias is not None:
+                            layer.bias.data[rogue] = 0.0
+                        if hasattr(layer, "fsm"):
+                            layer.fsm.data[rogue] = 0
+                cap_max = float(args.max_scale) if args.max_scale > 0.0 else 0.25
+                cap_med = float(args.max_scale_med_ratio) if args.max_scale_med_ratio > 0.0 else 3.0
+                model.clamp_morris_scales(args.min_scale, cap_max, cap_med)
+
+                # Smoothly initialize newly attached fc2d (if depth >= 4) & silence its readout beta=-4.0
+                if model.fc2d is not None:
+                    model.fc2d.scale.fill_(0.04)
+                    if model.fc2d.bias is not None:
+                        model.fc2d.bias.zero_()
+                if model.attn_res and model.attn_res_b is not None and model.fc2d is not None:
+                    model.attn_res_b[-1].data[-1] = -4.0
+
+                # Empirical readout calibration on realistic probe batch (zero DC/scale shock at step 0!)
+                g_p = torch.Generator().manual_seed(2026)
+                p_obs = torch.randn(256, model.obs_dim, generator=g_p) * 0.35
+                p_obs[:, [model.ship_cnt_off, model.proj_cnt_off, model.ast_cnt_off, model.ore_cnt_off, model.planet_cnt_off]] = torch.tensor([3.0, 1.0, 3.0, 2.0, 10.0])
+                p_h = torch.zeros(256, model.gru_h)
+                src_v13.step_flight(p_obs, p_h)
+                h_old = src_v13._last_h3
+                model.eval()
+                model.step_flight(p_obs, p_h)
+                h_new = model._last_h3
+                model.train()
+                mu_old = h_old.mean(dim=0)
+                rms_ratio = float(h_old.std().item()) / max(1e-4, float(h_new.std().item()))
+                # Absorb old h4 DC offset into biases & match trunk readout std!
+                model.fc_flight.bias.add_(model.fc_flight.weight @ mu_old)
+                model.fc_flight.weight.mul_(rms_ratio)
+                if model.dual_router and model.nav_h is not None and model.tac_h is not None:
+                    model.nav_h.bias.add_(model.nav_h.weight @ mu_old)
+                    model.nav_h.weight.mul_(rms_ratio)
+                    model.tac_h.bias.add_(model.tac_h.weight @ mu_old)
+                    model.tac_h.weight.mul_(rms_ratio)
+                elif model.int_h is not None:
+                    model.int_h.bias.add_(model.int_h.weight @ mu_old)
+                    model.int_h.weight.mul_(rms_ratio)
+                print(
+                    f"[WarmStart v13->v14] Loaded {args.warm_start_v13_to_v14}: {copied} tensors, neutralized {neutralized_rows} outlier sink rows, "
+                    f"readout rms_ratio={rms_ratio:.3f} (postCenter={model.post_center_norm}, attnRes={model.attn_res}, dualRouter={model.dual_router}, tgtPtr={model.target_pointer}, depth={model.depth})",
+                    flush=True,
+                )
+            else:
+                if model.attn_res:
+                    # Exact W1A1 tick-0 identity when post_center_norm=False: multiply readout by (depth_src + 1)
+                    mult = float(ckpt.get("depth", 3) + 1)
+                    model.fc_flight.weight.mul_(mult)
+                    if model.dual_router and model.nav_h is not None and model.tac_h is not None:
+                        model.nav_h.weight.mul_(mult)
+                        model.tac_h.weight.mul_(mult)
+                    elif model.int_h is not None:
+                        model.int_h.weight.mul_(mult)
+                    if model.attn_res_b is not None and model.fc2d is not None:
+                        model.attn_res_b[-1].data[-1] = -4.0
+                print(
+                    f"[WarmStart v13->v14] Loaded {args.warm_start_v13_to_v14}: {copied} tensors "
+                    f"(attnRes={model.attn_res}, dualRouter={model.dual_router}, tgtPtr={model.target_pointer}, depth={model.depth})",
+                    flush=True,
+                )
+    elif args.warm_start_v12_pt:
         ckpt = torch.load(args.warm_start_v12_pt, map_location="cpu", weights_only=False)
         src_sd = ckpt["model"]
         dst_sd = model.state_dict()
@@ -3073,37 +3551,45 @@ def main():
         print("[v12 CombatWake] Wired ATTACK intent/pri/sec/cloak + GATHER mining laser + ironclad obs[60] (-1.20) guard", flush=True)
 
     if args.zero_mean_heads:
-        # Exact DC absorption into scalar biases before enforcing row-wise zero-mean on fc_flight.weight & int_h.weight.
-        # Eliminates 150-425x Adam bias-amplification on the positive-mean SiLU residual sum h3 (mu_h3 ≈ +0.29)!
+        # Exact DC absorption into scalar biases before enforcing row-wise zero-mean on fc_flight & router/intent weights.
         with torch.no_grad():
             g_probe = torch.Generator().manual_seed(0)
             p_obs = torch.randn(128, model.obs_dim, generator=g_probe) * 0.4
             p_obs[:, [model.ship_cnt_off, model.proj_cnt_off, model.ast_cnt_off, model.ore_cnt_off, model.planet_cnt_off]] = torch.tensor([2.0, 2.0, 3.0, 2.0, 7.0])
             p_h = torch.zeros(128, model.gru_h)
-            pz = model.encode_trunk(p_obs)
-            ph1 = centered_rms_norm_silu(model.fc1(pz))
-            ph2 = ph1 + centered_rms_norm_silu(model.fc2(ph1) + model.fc_g(p_h))
-            ph3 = ph2 + centered_rms_norm_silu(model.fc2b(ph2))
-            if model.fc2c is not None:
-                ph3 = ph3 + centered_rms_norm_silu(model.fc2c(ph3))
+            model.eval()
+            model.step_flight(p_obs, p_h)
+            ph3 = model._last_h3
+            model.train()
             mu_h3 = float(ph3.mean().item())
-            mu_hfl_per_int = [
-                float((ph3 * (0.5 + torch.sigmoid(model.int_gate[it])) + model.int_shift[it]).mean().item())
-                for it in range(UNIFIED_INTENT_DIM)
-            ]
-            mu_hfl = float(sum(mu_hfl_per_int) / UNIFIED_INTENT_DIM)
-            int_dc = model.int_h.weight.sum(dim=1) * mu_h3
-            model.int_h.bias.add_(int_dc)
-            model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
-            fl_wsum = model.fc_flight.weight.sum(dim=1)
-            model.fc_flight.bias.add_(fl_wsum * mu_hfl)
-            model.fc_flight.bias[0] = 0.0  # Eliminate residual left/right turn DC pull!
-            for it in range(UNIFIED_INTENT_DIM):
-                model.int_flight_bias[it].add_(fl_wsum * (mu_hfl_per_int[it] - mu_hfl))
-                model.int_flight_bias[it, 0] = 0.0
-            model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
+            if model.dual_router and model.nav_h is not None and model.tac_h is not None:
+                model.nav_h.bias.add_(model.nav_h.weight.sum(dim=1) * mu_h3)
+                model.nav_h.weight.sub_(model.nav_h.weight.mean(dim=1, keepdim=True))
+                model.tac_h.bias.add_(model.tac_h.weight.sum(dim=1) * mu_h3)
+                model.tac_h.weight.sub_(model.tac_h.weight.mean(dim=1, keepdim=True))
+                model.fc_flight.bias.add_(model.fc_flight.weight.sum(dim=1) * mu_h3)
+                model.fc_flight.bias[0] = 0.0
+                model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
+                mu_hfl = mu_h3
+            else:
+                assert model.int_h is not None and model.int_gate is not None and model.int_shift is not None
+                mu_hfl_per_int = [
+                    float((ph3 * (0.5 + torch.sigmoid(model.int_gate[it])) + model.int_shift[it]).mean().item())
+                    for it in range(UNIFIED_INTENT_DIM)
+                ]
+                mu_hfl = float(sum(mu_hfl_per_int) / UNIFIED_INTENT_DIM)
+                int_dc = model.int_h.weight.sum(dim=1) * mu_h3
+                model.int_h.bias.add_(int_dc)
+                model.int_h.weight.sub_(model.int_h.weight.mean(dim=1, keepdim=True))
+                fl_wsum = model.fc_flight.weight.sum(dim=1)
+                model.fc_flight.bias.add_(fl_wsum * mu_hfl)
+                model.fc_flight.bias[0] = 0.0  # Eliminate residual left/right turn DC pull!
+                for it in range(UNIFIED_INTENT_DIM):
+                    model.int_flight_bias[it].add_(fl_wsum * (mu_hfl_per_int[it] - mu_hfl))
+                    model.int_flight_bias[it, 0] = 0.0
+                model.fc_flight.weight.sub_(model.fc_flight.weight.mean(dim=1, keepdim=True))
         print(
-            f"[ZeroMeanHeads] Absorbed exact DC (mu_h3={mu_h3:.3f}, mu_hfl={mu_hfl:.3f}) into biases & zeroed row means of fc_flight/int_h weights!",
+            f"[ZeroMeanHeads] Absorbed exact DC (mu_h3={mu_h3:.3f}, mu_hfl={mu_hfl:.3f}) into biases & zeroed row means of fc_flight/router weights!",
             flush=True,
         )
 

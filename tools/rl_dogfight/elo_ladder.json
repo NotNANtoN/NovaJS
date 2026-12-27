@@ -92,6 +92,26 @@
       "gauntlet": "24/24",
       "weights_path": "nova/src/nova_plugin/conquest/unified_ffa_weights.json",
       "highlight": "LIVE CHAMP: 24/24 Gauntlet sweep, 0 port deaths, dedicated shop critic"
+    },
+    "heuristic": {
+      "label": "Heuristic",
+      "generation": 0,
+      "date": "2026-12-27",
+      "deployed_live": false,
+      "is_current_live": false,
+      "gauntlet": "0/20",
+      "weights_path": "heuristic",
+      "highlight": "Fixed real-retail Sol Hub Heuristic bot (53d36c10 + 3-state sentry)"
+    },
+    "v13g_u024": {
+      "label": "v13g-u024",
+      "generation": 6,
+      "date": "2026-12-27",
+      "deployed_live": false,
+      "is_current_live": false,
+      "gauntlet": "19/20",
+      "weights_path": "tools/rl_dogfight/runs/unified_ffa_v13g_sentry_sovereign/v13g_u024.json",
+      "highlight": "Sentry-masked fire entropy (pD=0, Early 8/8 KD=13.4, Endg 16.1M)"
     }
   },
   "matches": [
@@ -103,9 +123,27 @@
       "ruleset": "ffa_mega_v13_pre_sentry",
       "mirrored": false,
       "phases": {
-        "early":   {"n": 8,  "tm_a": 6.0,  "tm_b": 2.0,  "w1_a": 6,  "w1_b": 2},
-        "midgame": {"n": 8,  "tm_a": 5.0,  "tm_b": 3.0,  "w1_a": 5,  "w1_b": 3},
-        "endgame": {"n": 8,  "tm_a": 6.0,  "tm_b": 2.0,  "w1_a": 6,  "w1_b": 2}
+        "early": {
+          "n": 8,
+          "tm_a": 6.0,
+          "tm_b": 2.0,
+          "w1_a": 6,
+          "w1_b": 2
+        },
+        "midgame": {
+          "n": 8,
+          "tm_a": 5.0,
+          "tm_b": 3.0,
+          "w1_a": 5,
+          "w1_b": 3
+        },
+        "endgame": {
+          "n": 8,
+          "tm_a": 6.0,
+          "tm_b": 2.0,
+          "w1_a": 6,
+          "w1_b": 2
+        }
       }
     },
     {
@@ -116,9 +154,27 @@
       "ruleset": "ffa_mega_v13_pre_sentry",
       "mirrored": false,
       "phases": {
-        "early":   {"n": 8,  "tm_a": 3.0,  "tm_b": 5.0,  "w1_a": 3,  "w1_b": 5},
-        "midgame": {"n": 8,  "tm_a": 6.0,  "tm_b": 2.0,  "w1_a": 6,  "w1_b": 2},
-        "endgame": {"n": 8,  "tm_a": 3.0,  "tm_b": 5.0,  "w1_a": 3,  "w1_b": 5}
+        "early": {
+          "n": 8,
+          "tm_a": 3.0,
+          "tm_b": 5.0,
+          "w1_a": 3,
+          "w1_b": 5
+        },
+        "midgame": {
+          "n": 8,
+          "tm_a": 6.0,
+          "tm_b": 2.0,
+          "w1_a": 6,
+          "w1_b": 2
+        },
+        "endgame": {
+          "n": 8,
+          "tm_a": 3.0,
+          "tm_b": 5.0,
+          "w1_a": 3,
+          "w1_b": 5
+        }
       }
     },
     {
@@ -129,9 +185,27 @@
       "ruleset": "ffa_mega_v13_pre_sentry",
       "mirrored": true,
       "phases": {
-        "early":   {"n": 16, "tm_a": 12.5, "tm_b": 3.5,  "w1_a": 12, "w1_b": 4},
-        "midgame": {"n": 16, "tm_a": 10.0, "tm_b": 6.0,  "w1_a": 8,  "w1_b": 8},
-        "endgame": {"n": 16, "tm_a": 12.0, "tm_b": 4.0,  "w1_a": 11, "w1_b": 5}
+        "early": {
+          "n": 16,
+          "tm_a": 12.5,
+          "tm_b": 3.5,
+          "w1_a": 12,
+          "w1_b": 4
+        },
+        "midgame": {
+          "n": 16,
+          "tm_a": 10.0,
+          "tm_b": 6.0,
+          "w1_a": 8,
+          "w1_b": 8
+        },
+        "endgame": {
+          "n": 16,
+          "tm_a": 12.0,
+          "tm_b": 4.0,
+          "w1_a": 11,
+          "w1_b": 5
+        }
       }
     },
     {
@@ -142,9 +216,27 @@
       "ruleset": "ffa_mega_v13_pre_sentry",
       "mirrored": true,
       "phases": {
-        "early":   {"n": 16, "tm_a": 6.0,  "tm_b": 10.0, "w1_a": 9,  "w1_b": 7},
-        "midgame": {"n": 16, "tm_a": 11.0, "tm_b": 5.0,  "w1_a": 11, "w1_b": 5},
-        "endgame": {"n": 16, "tm_a": 8.0,  "tm_b": 8.0,  "w1_a": 6,  "w1_b": 10}
+        "early": {
+          "n": 16,
+          "tm_a": 6.0,
+          "tm_b": 10.0,
+          "w1_a": 9,
+          "w1_b": 7
+        },
+        "midgame": {
+          "n": 16,
+          "tm_a": 11.0,
+          "tm_b": 5.0,
+          "w1_a": 11,
+          "w1_b": 5
+        },
+        "endgame": {
+          "n": 16,
+          "tm_a": 8.0,
+          "tm_b": 8.0,
+          "w1_a": 6,
+          "w1_b": 10
+        }
       }
     },
     {
@@ -155,9 +247,27 @@
       "ruleset": "ffa_mega_v13_pre_sentry",
       "mirrored": true,
       "phases": {
-        "early":   {"n": 16, "tm_a": 11.5, "tm_b": 4.5,  "w1_a": 8,  "w1_b": 8},
-        "midgame": {"n": 16, "tm_a": 12.0, "tm_b": 4.0,  "w1_a": 9,  "w1_b": 7},
-        "endgame": {"n": 16, "tm_a": 6.0,  "tm_b": 10.0, "w1_a": 6,  "w1_b": 10}
+        "early": {
+          "n": 16,
+          "tm_a": 11.5,
+          "tm_b": 4.5,
+          "w1_a": 8,
+          "w1_b": 8
+        },
+        "midgame": {
+          "n": 16,
+          "tm_a": 12.0,
+          "tm_b": 4.0,
+          "w1_a": 9,
+          "w1_b": 7
+        },
+        "endgame": {
+          "n": 16,
+          "tm_a": 6.0,
+          "tm_b": 10.0,
+          "w1_a": 6,
+          "w1_b": 10
+        }
       }
     },
     {
@@ -168,9 +278,27 @@
       "ruleset": "ffa_mega_v13_pre_sentry",
       "mirrored": true,
       "phases": {
-        "early":   {"n": 16, "tm_a": 10.0, "tm_b": 6.0,  "w1_a": 13, "w1_b": 3},
-        "midgame": {"n": 16, "tm_a": 11.0, "tm_b": 5.0,  "w1_a": 9,  "w1_b": 7},
-        "endgame": {"n": 16, "tm_a": 11.0, "tm_b": 5.0,  "w1_a": 10, "w1_b": 6}
+        "early": {
+          "n": 16,
+          "tm_a": 10.0,
+          "tm_b": 6.0,
+          "w1_a": 13,
+          "w1_b": 3
+        },
+        "midgame": {
+          "n": 16,
+          "tm_a": 11.0,
+          "tm_b": 5.0,
+          "w1_a": 9,
+          "w1_b": 7
+        },
+        "endgame": {
+          "n": 16,
+          "tm_a": 11.0,
+          "tm_b": 5.0,
+          "w1_a": 10,
+          "w1_b": 6
+        }
       }
     },
     {
@@ -181,9 +309,27 @@
       "ruleset": "ffa_mega_v13_3state_sentry",
       "mirrored": true,
       "phases": {
-        "early":   {"n": 16, "tm_a": 10.0, "tm_b": 6.0,  "w1_a": 8,  "w1_b": 8},
-        "midgame": {"n": 16, "tm_a": 11.0, "tm_b": 5.0,  "w1_a": 10, "w1_b": 6},
-        "endgame": {"n": 16, "tm_a": 9.0,  "tm_b": 7.0,  "w1_a": 11, "w1_b": 5}
+        "early": {
+          "n": 16,
+          "tm_a": 10.0,
+          "tm_b": 6.0,
+          "w1_a": 8,
+          "w1_b": 8
+        },
+        "midgame": {
+          "n": 16,
+          "tm_a": 11.0,
+          "tm_b": 5.0,
+          "w1_a": 10,
+          "w1_b": 6
+        },
+        "endgame": {
+          "n": 16,
+          "tm_a": 9.0,
+          "tm_b": 7.0,
+          "w1_a": 11,
+          "w1_b": 5
+        }
       }
     },
     {
@@ -194,9 +340,151 @@
       "ruleset": "ffa_mega_v13_3state_sentry",
       "mirrored": true,
       "phases": {
-        "early":   {"n": 16, "tm_a": 7.0,  "tm_b": 9.0,  "w1_a": 6,  "w1_b": 10},
-        "midgame": {"n": 16, "tm_a": 10.0, "tm_b": 6.0,  "w1_a": 9,  "w1_b": 7},
-        "endgame": {"n": 16, "tm_a": 8.0,  "tm_b": 8.0,  "w1_a": 8,  "w1_b": 8}
+        "early": {
+          "n": 16,
+          "tm_a": 7.0,
+          "tm_b": 9.0,
+          "w1_a": 6,
+          "w1_b": 10
+        },
+        "midgame": {
+          "n": 16,
+          "tm_a": 10.0,
+          "tm_b": 6.0,
+          "w1_a": 9,
+          "w1_b": 7
+        },
+        "endgame": {
+          "n": 16,
+          "tm_a": 8.0,
+          "tm_b": 8.0,
+          "w1_a": 8,
+          "w1_b": 8
+        }
+      }
+    },
+    {
+      "id": "heuristic_vs_v13c_u120_20261227",
+      "date": "2026-12-27",
+      "bot_a": "heuristic",
+      "bot_b": "v13c_u120",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 0.0,
+          "tm_b": 12.0,
+          "w1_a": 0,
+          "w1_b": 12
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 2.0,
+          "tm_b": 10.0,
+          "w1_a": 1,
+          "w1_b": 11
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 3.0,
+          "tm_b": 9.0,
+          "w1_a": 3,
+          "w1_b": 9
+        }
+      }
+    },
+    {
+      "id": "heuristic_vs_v13f_u048_20261227",
+      "date": "2026-12-27",
+      "bot_a": "heuristic",
+      "bot_b": "v13f_u048",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 12,
+          "tm_a": 0.0,
+          "tm_b": 12.0,
+          "w1_a": 0,
+          "w1_b": 12
+        },
+        "midgame": {
+          "n": 12,
+          "tm_a": 2.0,
+          "tm_b": 10.0,
+          "w1_a": 0,
+          "w1_b": 12
+        },
+        "endgame": {
+          "n": 12,
+          "tm_a": 0.0,
+          "tm_b": 12.0,
+          "w1_a": 0,
+          "w1_b": 12
+        }
+      }
+    },
+    {
+      "id": "v13g_u024_vs_v13f_u048_20261227",
+      "date": "2026-12-27",
+      "bot_a": "v13g_u024",
+      "bot_b": "v13f_u048",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 16,
+          "tm_a": 10.0,
+          "tm_b": 6.0,
+          "w1_a": 12,
+          "w1_b": 4
+        },
+        "midgame": {
+          "n": 16,
+          "tm_a": 4.5,
+          "tm_b": 11.5,
+          "w1_a": 7,
+          "w1_b": 9
+        },
+        "endgame": {
+          "n": 16,
+          "tm_a": 8.0,
+          "tm_b": 8.0,
+          "w1_a": 4,
+          "w1_b": 12
+        }
+      }
+    },
+    {
+      "id": "v13g_u024_vs_v13e_u072_20261227",
+      "date": "2026-12-27",
+      "bot_a": "v13g_u024",
+      "bot_b": "v13e_u072",
+      "ruleset": "ffa_mega_v13_3state_sentry",
+      "mirrored": true,
+      "phases": {
+        "early": {
+          "n": 16,
+          "tm_a": 11.5,
+          "tm_b": 4.5,
+          "w1_a": 12,
+          "w1_b": 4
+        },
+        "midgame": {
+          "n": 16,
+          "tm_a": 10.5,
+          "tm_b": 5.5,
+          "w1_a": 9,
+          "w1_b": 7
+        },
+        "endgame": {
+          "n": 16,
+          "tm_a": 7.0,
+          "tm_b": 9.0,
+          "w1_a": 10,
+          "w1_b": 6
+        }
       }
     }
   ]

@@ -172,15 +172,18 @@ def encoder_equilibrium_loss(
 
 def exact_flight_kl(
     lg0: torch.Tensor,
-    ilg0: torch.Tensor,
+    ilg0: Optional[torch.Tensor],
     lg: torch.Tensor,
-    ilg: torch.Tensor,
-    int_res: torch.Tensor,
+    ilg: Optional[torch.Tensor],
+    int_res: Optional[torch.Tensor],
     turn_std: float,
     inv_bt: float,
     return_parts: bool = False,
+    tgt_lg0: Optional[torch.Tensor] = None,
+    tgt_lg: Optional[torch.Tensor] = None,
+    tgt_mask: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
-    """Zero-variance analytical KL(pi_0 || pi) decomposed across turn, Bernoullis, and intent."""
+    """Zero-variance analytical KL(pi_0 || pi) decomposed across turn, Bernoullis, optional intent, and optional target pointer."""
     kl_turn = 0.5 * ((lg[..., 0] - lg0[..., 0]) / max(1e-4, turn_std)).pow(2)
 
     l0_b = (lg0[..., 1:] * inv_bt).clamp(-14.0, 14.0)
@@ -192,18 +195,31 @@ def exact_flight_kl(
         + (1.0 - p0_b) * (F.softplus(l1_b) - F.softplus(l0_b))
     ).sum(dim=-1)
 
-    q0_log = F.log_softmax((ilg0 * inv_bt).clamp(-14.0, 14.0), dim=-1)
-    q1_log = F.log_softmax((ilg * inv_bt).clamp(-14.0, 14.0), dim=-1)
-    q0 = torch.exp(q0_log)
-    kl_int = (q0 * (q0_log - q1_log)).sum(dim=-1) * int_res
+    kl_int = kl_turn.new_zeros(kl_turn.shape)
+    if ilg0 is not None and ilg is not None and int_res is not None:
+        q0_log = F.log_softmax((ilg0 * inv_bt).clamp(-14.0, 14.0), dim=-1)
+        q1_log = F.log_softmax((ilg * inv_bt).clamp(-14.0, 14.0), dim=-1)
+        q0 = torch.exp(q0_log)
+        kl_int = (q0 * (q0_log - q1_log)).sum(dim=-1) * int_res
 
-    tot = (kl_turn + kl_bern + kl_int).mean()
+    kl_tgt = kl_turn.new_zeros(kl_turn.shape)
+    if tgt_lg0 is not None and tgt_lg is not None and tgt_mask is not None:
+        valid_slot = tgt_lg0 > -1e8
+        t0 = (tgt_lg0 * inv_bt).masked_fill(~valid_slot, -1e9)
+        t1 = (tgt_lg * inv_bt).masked_fill(~valid_slot, -1e9)
+        t0_log = F.log_softmax(t0, dim=-1)
+        t1_log = F.log_softmax(t1, dim=-1)
+        p0_t = torch.exp(t0_log).masked_fill(~valid_slot, 0.0)
+        kl_tgt = (p0_t * (t0_log - t1_log).clamp(-20.0, 20.0)).sum(dim=-1) * tgt_mask
+
+    tot = (kl_turn + kl_bern + kl_int + kl_tgt).mean()
     if not return_parts:
         return tot, {}
     parts = {
         "kl_turn": float(kl_turn.mean().item()),
         "kl_bern": float(kl_bern.mean().item()),
         "kl_int": float(kl_int.mean().item()),
+        "kl_tgt": float(kl_tgt.mean().item()),
         "kl_tot": float(tot.item()),
     }
     return tot, parts
@@ -227,12 +243,12 @@ def _aspo_term(
 
 def aspo_factorized_flight_loss(
     logits_s: torch.Tensor,
-    ilg_s: torch.Tensor,
+    ilg_s: Optional[torch.Tensor],
     old_lg_s: torch.Tensor,
-    old_ilg_s: torch.Tensor,
+    old_ilg_s: Optional[torch.Tensor],
     act_s: torch.Tensor,
-    int_s: torch.Tensor,
-    int_res_s: torch.Tensor,
+    int_s: Optional[torch.Tensor],
+    int_res_s: Optional[torch.Tensor],
     adv_s: torch.Tensor,
     turn_std: float,
     inv_bt: float,
@@ -242,10 +258,15 @@ def aspo_factorized_flight_loss(
     w_turn: float = 1.0,
     w_bern: float = 1.5,
     w_int: float = 1.0,
+    w_tgt: float = 0.5,
     seq_is_w: Optional[torch.Tensor] = None,
     int_is_w: Optional[torch.Tensor] = None,
     fire_ent_mult: float = 1.0,
     safe_orbit_mask: Optional[torch.Tensor] = None,
+    tgt_lg_s: Optional[torch.Tensor] = None,
+    old_tgt_lg_s: Optional[torch.Tensor] = None,
+    tgt_act_s: Optional[torch.Tensor] = None,
+    tgt_mask_s: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Pure-functional Action-group factorized Asymmetric SPO loss + entropy (zero torch.distributions / zero MPS sync)."""
     inv_var = 1.0 / (max(1e-4, turn_std) ** 2)
@@ -261,18 +282,34 @@ def aspo_factorized_flight_loss(
     # GSPO-style geometric-mean ratio across the 6 Bernoulli controls prevents 6-dim ratio explosion
     lr_bern = (lp_b_new - lp_b_old).sum(dim=-1) / max(1.0, n_bern)
 
-    l_i_new = F.log_softmax((ilg_s * inv_bt).clamp(-14.0, 14.0), dim=-1)
-    l_i_old = F.log_softmax((old_ilg_s * inv_bt).clamp(-14.0, 14.0), dim=-1)
-    int_idx = int_s.unsqueeze(-1)
-    lr_int = (l_i_new.gather(-1, int_idx).squeeze(-1) - l_i_old.gather(-1, int_idx).squeeze(-1)) * int_res_s
-
     j_turn = _aspo_term(lr_turn, adv_s, eps_low, eps_high, dual_clip)
     j_bern = _aspo_term(lr_bern, adv_s, eps_low, eps_high, dual_clip)
-    j_int = _aspo_term(lr_int, adv_s, eps_low, eps_high, dual_clip) * int_res_s
-    if int_is_w is not None:
-        j_int = j_int * int_is_w
+    j_comb = w_turn * j_turn + w_bern * j_bern
 
-    j_comb = w_turn * j_turn + w_bern * j_bern + w_int * j_int
+    ent_extra = logits_s.new_tensor(0.0)
+    if ilg_s is not None and old_ilg_s is not None and int_s is not None and int_res_s is not None:
+        l_i_new = F.log_softmax((ilg_s * inv_bt).clamp(-14.0, 14.0), dim=-1)
+        l_i_old = F.log_softmax((old_ilg_s * inv_bt).clamp(-14.0, 14.0), dim=-1)
+        int_idx = int_s.unsqueeze(-1)
+        lr_int = (l_i_new.gather(-1, int_idx).squeeze(-1) - l_i_old.gather(-1, int_idx).squeeze(-1)) * int_res_s
+        j_int = _aspo_term(lr_int, adv_s, eps_low, eps_high, dual_clip) * int_res_s
+        if int_is_w is not None:
+            j_int = j_int * int_is_w
+        j_comb = j_comb + w_int * j_int
+        ent_extra = ent_extra + 0.25 * (-(l_i_new.exp() * l_i_new).sum(dim=-1)).mean()
+
+    if tgt_lg_s is not None and old_tgt_lg_s is not None and tgt_act_s is not None and tgt_mask_s is not None:
+        valid_slot = old_tgt_lg_s > -1e8
+        l_t_new = F.log_softmax((tgt_lg_s * inv_bt).masked_fill(~valid_slot, -1e9), dim=-1)
+        l_t_old = F.log_softmax((old_tgt_lg_s * inv_bt).masked_fill(~valid_slot, -1e9), dim=-1)
+        t_idx = tgt_act_s.unsqueeze(-1)
+        lr_tgt = (l_t_new.gather(-1, t_idx).squeeze(-1) - l_t_old.gather(-1, t_idx).squeeze(-1)) * tgt_mask_s
+        j_tgt = _aspo_term(lr_tgt, adv_s, eps_low, eps_high, dual_clip) * tgt_mask_s
+        j_comb = j_comb + w_tgt * j_tgt
+        p_t_new = torch.exp(l_t_new).masked_fill(~valid_slot, 0.0)
+        ent_t = -(p_t_new * l_t_new.clamp(min=-20.0)).sum(dim=-1) * tgt_mask_s
+        ent_extra = ent_extra + 0.15 * ent_t.mean()
+
     if seq_is_w is not None:
         j_comb = j_comb * seq_is_w.unsqueeze(1)
     pi_loss = -j_comb.mean()
@@ -288,8 +325,7 @@ def aspo_factorized_flight_loss(
             # Never reward firing entropy inside 220u orbital sentry perimeters (obs[60] > 0.5)!
             ew[:, :, 2:4] = ew[:, :, 2:4] * (1.0 - safe_orbit_mask.unsqueeze(-1))
         bern_ent = bern_ent * ew
-    ent_int = -(l_i_new.exp() * l_i_new).sum(dim=-1)
-    ent = bern_ent.mean() + 0.25 * ent_int.mean()
+    ent = bern_ent.mean() + ent_extra
     return pi_loss, ent
 
 

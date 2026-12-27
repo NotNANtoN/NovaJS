@@ -102,6 +102,9 @@ import {
     SCRATCH_U_RAW_LOGITS,
     SCRATCH_UNIFIED_OBS,
     scratchSelectedShipIdx,
+    scratchSelectedTargetSlot,
+    scratchValidTargetShipCount,
+    UNIFIED_MAX_SHIPS,
     UnifiedFfaRuntime,
     UnifiedShopSellCandidate,
     UnifiedShopShipCandidate,
@@ -1370,6 +1373,7 @@ export function stepUnifiedBrainControl(params: {
             marketMultiplierForPlanet: params.marketMultiplierForPlanet,
             dyingHazards: dyingShipHazardsScratch,
             currentTargetUuid: params.targetComp.target,
+            useTargetUuidLead: params.weights.hasTargetPointer,
             obsDim: params.weights.obsDim,
             veinReserves: params.veinReserves,
             selfShipData: params.selfShipData,
@@ -1399,6 +1403,9 @@ export function stepUnifiedBrainControl(params: {
                 reselect: reselectIntent,
                 selectIntent: hook?.onSelectIntent
                     ? (logits) => hook.onSelectIntent!(params.botKey, logits)
+                    : undefined,
+                selectTarget: hook?.onSelectTarget
+                    ? (tgtLogits, validShipCnt) => hook.onSelectTarget!(params.botKey, tgtLogits, validShipCnt)
                     : undefined,
             },
         );
@@ -1439,6 +1446,7 @@ export function stepUnifiedBrainControl(params: {
                     marketMultiplierForPlanet: params.marketMultiplierForPlanet,
                     dyingHazards: dyingShipHazardsScratch,
                     currentTargetUuid: params.targetComp.target,
+                    useTargetUuidLead: params.weights.hasTargetPointer,
                     obsDim: UNIFIED_OBS_DIM,
                     veinReserves: params.veinReserves,
                     selfShipData: params.selfShipData,
@@ -1457,10 +1465,13 @@ export function stepUnifiedBrainControl(params: {
                 cache.intent,
                 reselectIntent,
                 SCRATCH_U_INTENT_LOGITS,
+                scratchSelectedTargetSlot,
+                scratchValidTargetShipCount,
             );
         }
 
-        // Learned 4-ship target selection via Ship Attention Head 1 (NEVER locks onto safeOrbit / spawnProtected ships!)
+        // Learned 4-ship target selection (v14 TargetPointerHead or v13 Ship Attention Head 1; NEVER locks safeOrbit/spawnProtected!)
+        const explicitNoShipTarget = params.weights.hasTargetPointer && scratchSelectedTargetSlot === UNIFIED_MAX_SHIPS;
         const learnedTargetValid = scratchSelectedShipIdx >= 0
             && scratchSelectedShipIdx < packed.shipCount
             && packed.shipInvuln[scratchSelectedShipIdx] === 0;
@@ -1469,7 +1480,7 @@ export function stepUnifiedBrainControl(params: {
         if (learnedTargetUuid) {
             params.targetComp.target = learnedTargetUuid;
             targetIsCombatShip = true;
-        } else if (packed.nearestHostileUuid) {
+        } else if (!explicitNoShipTarget && packed.nearestHostileUuid) {
             params.targetComp.target = packed.nearestHostileUuid;
             targetIsCombatShip = true;
         } else if (packed.nearestAstUuid) {

@@ -69,6 +69,8 @@ import { upgradeCostForTier } from '../../nova/src/nova_plugin/conquest/runtime'
 import {
     clearAllUnifiedBotCaches,
     loadUnifiedFfaWeights,
+    SCRATCH_U_NAV_PROBS,
+    SCRATCH_U_TAC_PROBS,
     setUnifiedBrainHook,
     setUnifiedFfaWeights,
     setUnifiedTeacherRecorder,
@@ -84,7 +86,7 @@ import {
 import { loadRetailGameDataSync } from './retail_game_data';
 
 const MAGIC = 0x55464641; // 'UFFA'
-const FORMAT_VER = 1;
+const FORMAT_VER = 2;
 const MAX_SHOP_CANDS = 16;
 const MAX_SHOP_CANDS_V12 = 64;
 
@@ -376,7 +378,7 @@ function writeBinaryDataset(
     const dockN = allDock.length;
     const shopN = allShop.length;
 
-    const flightStride = obsDim + gruH + actDim + actDim + 6;
+    const flightStride = obsDim + gruH + actDim + actDim + 8;
     const dockStride = gruH + DOCK_WAIT_OBS_DIM + 6;
     const shopStride = gruH + maxShopCands * shopDim + 8;
 
@@ -416,6 +418,8 @@ function writeBinaryDataset(
                 f32[off++] = r.isNewEp;
                 f32[off++] = r.intent;
                 f32[off++] = r.intentResel;
+                f32[off++] = 4; // tgtSlot default (none)
+                f32[off++] = 0; // tgtActive default
             }
         }
     }
@@ -1098,7 +1102,7 @@ async function runPpoRollout(
     const flRewOff = flActOff + actDim;
     const flDoneOff = flRewOff + 2;
     const scratchSampled = new Float32Array(actDim);
-    const rolloutFlightStride = req.outBinPath ? (obsDim + gruDim + actDim + actDim + 6) : 0;
+    const rolloutFlightStride = req.outBinPath ? (obsDim + gruDim + actDim + actDim + 8) : 0;
     const initFlightCap = req.outBinPath ? Math.ceil(durationSec * 20) + 128 : 0;
     const makeRolloutTraj = () => makeBotTraj(rolloutFlightStride, initFlightCap);
 
@@ -1398,6 +1402,9 @@ async function runPpoRollout(
     let totalFlightTicks = 0;
     let cloakAvailTicks = 0;
     let cloakUseTicks = 0;
+    let navTacDivTicks = 0;
+    let tgtMultiShipTicks = 0;
+    let tgtNonNearestTicks = 0;
     for (const [sysId, w] of sim.worlds) {
         w.addSystem(new System({
             name: `UnifiedRolloutDamage_${sysId}`,
@@ -1524,9 +1531,55 @@ async function runPpoRollout(
                 intentCounts[picked]!++;
                 return picked;
             },
-            onFlightDecision(botId, obs, gruBefore, rawLogits, actionsOut, intent, intentResel) {
+            onSelectTarget(botId, tgtLogits, validShipCount) {
+                const nT = tgtLogits.length; // 5 (slots 0..3 + none=4)
+                if (deterministic || !unifiedSet.has(botId) || validShipCount <= 0) {
+                    let best = nT - 1;
+                    let bestV = tgtLogits[best]!;
+                    for (let i = 0; i < nT - 1; i++) {
+                        if (tgtLogits[i]! > bestV) { bestV = tgtLogits[i]!; best = i; }
+                    }
+                    return best;
+                }
+                const invT = 1 / bernTemp;
+                let maxL = -Infinity;
+                for (let i = 0; i < nT; i++) {
+                    if (tgtLogits[i]! <= -1e8) continue;
+                    const v = tgtLogits[i]! * invT;
+                    if (v > maxL) maxL = v;
+                }
+                let sum = 0;
+                const probs = new Float64Array(nT);
+                for (let i = 0; i < nT; i++) {
+                    if (tgtLogits[i]! <= -1e8) { probs[i] = 0; continue; }
+                    const p = Math.exp(Math.max(-30, tgtLogits[i]! * invT - maxL));
+                    probs[i] = p;
+                    sum += p;
+                }
+                let u = actRng() * sum;
+                let picked = nT - 1;
+                for (let i = 0; i < nT; i++) {
+                    if (probs[i]! <= 0) continue;
+                    u -= probs[i]!;
+                    if (u <= 0) { picked = i; break; }
+                }
+                return picked;
+            },
+            onFlightDecision(botId, obs, gruBefore, rawLogits, actionsOut, intent, intentResel, _intentLogits, targetSlot, validTargetShipCount) {
                 if (!unifiedSet.has(botId)) return;
                 const tr = trajs.get(botId)!;
+                if (unifiedW.hasDualRouter) {
+                    let bNav = 0, bTac = 0;
+                    for (let m = 1; m < 5; m++) {
+                        if (SCRATCH_U_NAV_PROBS[m]! > SCRATCH_U_NAV_PROBS[bNav]!) bNav = m;
+                        if (SCRATCH_U_TAC_PROBS[m]! > SCRATCH_U_TAC_PROBS[bTac]!) bTac = m;
+                    }
+                    if (bNav !== bTac) navTacDivTicks++;
+                }
+                if (unifiedW.hasTargetPointer && (validTargetShipCount ?? 0) >= 2) {
+                    tgtMultiShipTicks++;
+                    if (targetSlot !== undefined && targetSlot > 0 && targetSlot < 4) tgtNonNearestTicks++;
+                }
 
                 const sampled = scratchSampled;
                 if (deterministic) {
@@ -1714,6 +1767,8 @@ async function runPpoRollout(
                     dst[wOff++] = tr.pendingNewEp ? 1 : 0;
                     dst[wOff++] = intent;
                     dst[wOff++] = intentResel ? 1 : 0;
+                    dst[wOff++] = targetSlot !== undefined && targetSlot >= 0 ? targetSlot : 4;
+                    dst[wOff++] = (validTargetShipCount ?? 0) >= 1 ? 1 : 0;
                     tr.flatFlightCount++;
                     tr.pendingNewEp = false;
                 }
@@ -2076,6 +2131,8 @@ async function runPpoRollout(
         shopBuys,
         intentCounts,
         firePriRate: totalFlightTicks > 0 ? firePriTicks / totalFlightTicks : 0,
+        navTacDivRate: totalFlightTicks > 0 ? navTacDivTicks / totalFlightTicks : 0,
+        tgtNonNearestRate: tgtMultiShipTicks > 0 ? tgtNonNearestTicks / tgtMultiShipTicks : 0,
         cloakAvailTicks,
         cloakUseTicks,
         portDeaths,
